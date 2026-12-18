@@ -27,14 +27,9 @@ fn no_correction(
     target: &dyn BlockExcessTarget,
     axis_orders: &[usize],
 ) -> Result<BlockQuadratureMarginal, BlockQuadratureRefusal> {
-    let m = target.block_dim();
-    let rows = target
-        .base_neg_score()
-        .map_err(BlockQuadratureRefusal::Integration)?
-        .len();
+    let (m, rows) = (target.block_dim(), target.rows());
     Ok(BlockQuadratureMarginal {
         value: 0.0,
-        rho_gradient: Array1::zeros(target.rho_dim()),
         axis_orders: axis_orders.to_vec(),
         axis_quadrature_errors: vec![0.0; m],
         quadrature_error: 0.0,
@@ -295,11 +290,13 @@ fn the_remainder_has_no_quadratic_term_at_the_mode_784() {
         seen: |target: &dyn BlockExcessTarget, orders: Option<&[usize]>| {
             for (axis, curvature) in target.block_curvatures().iter().enumerate() {
                 let symmetric = |z: f64| {
-                    let mut at = Array1::<f64>::zeros(target.block_dim());
-                    at[axis] = z / curvature.sqrt();
-                    let back = at.mapv(|value| -value);
-                    let band = target.excess_rounding_band(&at) + target.excess_rounding_band(&back);
-                    ((target.excess(&at) + target.excess(&back)) / (z * z), band / (z * z))
+                    let mut both_ways = Array2::<f64>::zeros((target.block_dim(), 2));
+                    both_ways[(axis, 0)] = z / curvature.sqrt();
+                    both_ways[(axis, 1)] = -both_ways[(axis, 0)];
+                    let nodes = target.evaluate(&both_ways, NodeParts::ScoreAndBand);
+                    let excess = nodes[0].excess + nodes[1].excess;
+                    let band = nodes[0].rounding_band + nodes[1].rounding_band;
+                    (excess / (z * z), band / (z * z))
                 };
                 // One posterior standard deviation, the scale the correction integrates over.
                 let [(q1, b1), (q2, b2), (q4, b4)] = [1.0, 0.5, 0.25].map(symmetric);

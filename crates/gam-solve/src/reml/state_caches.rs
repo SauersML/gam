@@ -1,7 +1,6 @@
 use super::closed_rows::ClosedRows;
 use super::*;
 use gam_math::branch_free::{Row, RowKernel, sweep_rows};
-use crate::estimate::reml::block_quadrature_contract::BlockNodeEvaluation;
 use ndarray::ShapeBuilder;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
@@ -296,7 +295,7 @@ pub(crate) struct Gam784BlockTarget<'t> {
     /// the base the sampler moment channels are measured against.
     pub(crate) base_neg_score_at_mode: Array1<f64>,
     /// `Σ_i |D_i(eta_hat)/(2 phi)|`, the absolute sum the base half-deviance
-    /// accumulated, for [`BlockExcessTarget::excess_rounding_band`].
+    /// accumulated, for the rounding band of a node.
     pub(crate) base_absolute_half_deviance: f64,
 }
 
@@ -420,27 +419,21 @@ impl Gam784BlockTarget<'_> {
         &self,
         t: ArrayView1<'_, f64>,
         scratch: &mut NodeScratch,
-        keep_score: bool,
-        with_band: bool,
+        wanted: NodeParts,
     ) -> BlockNodeEvaluation {
+        let with_band = wanted == NodeParts::ScoreAndBand;
         let rows = 0..scratch.displacement.len();
         self.displacement(rows, t, &mut scratch.displacement);
         let evaluated = self
             .closed_node(t, scratch, with_band)
             .or_else(|| self.oracle_node(t, scratch, with_band).ok())
             .filter(|(excess, _)| excess.is_finite());
-        match evaluated {
-            Some((excess, rounding_band)) => BlockNodeEvaluation {
-                excess,
-                rounding_band,
-                displaced_neg_score: keep_score.then(|| Array1::from_vec(scratch.score.clone())),
-            },
-            None => BlockNodeEvaluation {
-                excess: f64::INFINITY,
-                rounding_band: 0.0,
-                displaced_neg_score: None,
-            },
-        }
+        let Some((excess, rounding_band)) = evaluated else {
+            return BlockNodeEvaluation::INFEASIBLE;
+        };
+        let displaced_neg_score =
+            (wanted != NodeParts::Excess).then(|| Array1::from_vec(scratch.score.clone()));
+        BlockNodeEvaluation { excess, rounding_band, displaced_neg_score }
     }
 
     /// [`Self::node`]'s excess and band from the closed form, with the displaced
@@ -466,7 +459,17 @@ impl Gam784BlockTarget<'_> {
         Some((excess, rows.excess_band(s, weights, moved, self.displacement_growth())))
     }
 
-    /// The relative rounding of `s` against `|X_t|·|V_b|·|t|`.
+    /// The relative rounding of `s = (X_t V_b) t` against `|X_t|·|V_b|·|t|`
+    /// ([`Gam784BlockDesign`]).
+    ///
+    /// The same computed `s` enters every term of the excess, so a move `ε_i` in `s_i`
+    /// moves it by `∂ΔF/∂s_i = ψ'(η̂_i + s_i) − ψ'(η̂_i) − W_i s_i` times it, to first
+    /// order in `ε_i`. The three pieces cancel to `O(s_i²)` near the mode; the computed
+    /// sensitivity carries their own rounding. Bounding the three moves apart, at
+    /// `|ψ'(η̂_i + s_i)| + |ψ'(η̂_i)| + |W_i s_i|` against
+    /// `γ_{p(m+1)}·Σ_j |x_ij|·‖δ‖∞`, made this term 99.7% of the composite rule's
+    /// rounding floor on the log-capital-gain axis of the adult census fit
+    /// (p = 96), and the rule refused.
     fn displacement_growth(&self) -> f64 {
         gam_linalg::roundoff::accumulation_growth(self.block_vecs.nrows() + self.block_vecs.ncols())
     }
@@ -505,29 +508,6 @@ impl Gam784BlockTarget<'_> {
         Ok((excess, band))
     }
 
-    /// Every column of `draws` as a node. The nodes run in parallel and each
-    /// sweeps its rows serially: a row sweep is arithmetic, and splitting it
-    /// costs the same order as doing it (measured on 960 binomial rows, a serial
-    /// node loop over parallel row sweeps took 205 s on 1 core and 556 s on 32).
-    fn node_batch(
-        &self,
-        draws: &Array2<f64>,
-        keep_score: bool,
-        with_band: bool,
-    ) -> Vec<BlockNodeEvaluation> {
-        (0..draws.ncols())
-            .into_par_iter()
-            .map_init(
-                || NodeScratch::new(self.eta_hat.len()),
-                |scratch, node| self.node(draws.column(node), scratch, keep_score, with_band),
-            )
-            .collect()
-    }
-
-    fn single_node(&self, t: &Array1<f64>, keep_score: bool, with_band: bool) -> BlockNodeEvaluation {
-        self.node(t.view(), &mut NodeScratch::new(self.eta_hat.len()), keep_score, with_band)
-    }
-
     /// The rounding band of an oracle node, from what its sums accumulate:
     /// - the displaced and base scaled half-deviances. Each is a compensated
     ///   sum ([`crate::pirls::stable_finite_signed_sum`]: one division per
@@ -541,7 +521,7 @@ impl Gam784BlockTarget<'_> {
     ///   `Σ_i W_i s_i²`, compensated sums of terms formed in one and two
     ///   roundings.
     /// - the three subtractions that combine those four sums.
-    /// - the displacement ([`BlockExcessTarget::excess_rounding_band`]).
+    /// - the displacement ([`Self::displacement_growth`]).
     fn oracle_band(
         &self,
         t: ArrayView1<'_, f64>,
@@ -738,57 +718,26 @@ impl BlockExcessTarget for Gam784BlockTarget<'_> {
         self.block_lambdas.len()
     }
 
-    fn rho_dim(&self) -> usize {
-        self.lambdas.len()
+    fn rows(&self) -> usize {
+        self.eta_hat.len()
     }
 
     fn block_curvatures(&self) -> &Array1<f64> {
         &self.block_lambdas
     }
 
-    fn excess(&self, t: &Array1<f64>) -> f64 {
-        self.single_node(t, false, false).excess
-    }
-
-    /// What the row surface rounds ([`ClosedRows::excess_band`],
-    /// `Gam784BlockTarget::oracle_band`), and what the displacement
-    /// `s = (X_t V_b) t` does: its entries round within `γ_{p+m}·(|X_t|·|V_b|·|t|)_i`
-    /// (Higham, *ASNA* 2nd ed., §3.5, for the two products in turn). The same
-    /// computed `s` enters every term, so a move `ε_i` in `s_i` moves the excess by
-    /// `∂ΔF/∂s_i = ψ'(η̂_i + s_i) − ψ'(η̂_i) − W_i s_i` times it, to first order in
-    /// `ε_i`. The three pieces cancel to `O(s_i²)` near the mode; the computed
-    /// sensitivity carries their own rounding. Bounding the three moves apart, at
-    /// `|ψ'(η̂_i + s_i)| + |ψ'(η̂_i)| + |W_i s_i|` against
-    /// `γ_{p(m+1)}·Σ_j |x_ij|·‖δ‖∞`, made this term 99.7% of the composite rule's
-    /// rounding floor on the log-capital-gain axis of the adult census fit
-    /// (p = 96), and the rule refused.
-    ///
-    /// A row surface that does not evaluate returns `+∞`, which no bar passes.
-    fn excess_rounding_band(&self, t: &Array1<f64>) -> f64 {
-        let node = self.single_node(t, false, true);
-        if node.excess.is_finite() { node.rounding_band } else { f64::INFINITY }
-    }
-
-    /// Zero: with `δ` held fixed in coefficient space, ρ reaches `ΔF` only
-    /// through the mode `β̂(ρ)` (see the type's derivation), and that motion is
-    /// the evaluator's mode channel, not an explicit one.
-    fn excess_rho_gradient(&self, t: &Array1<f64>) -> Array1<f64> {
-        assert_eq!(
-            t.len(),
-            self.block_dim(),
-            "#784 block displacement length must match the block dimension"
-        );
-        Array1::<f64>::zeros(self.lambdas.len())
-    }
-
-    fn displaced_neg_score(&self, t: &Array1<f64>) -> Result<Array1<f64>, String> {
-        self.single_node(t, true, false)
-            .displaced_neg_score
-            .ok_or_else(|| format!("#784 displaced score: a row does not evaluate at t = {t}"))
-    }
-
-    fn base_neg_score(&self) -> Result<Array1<f64>, String> {
-        Ok(self.base_neg_score_at_mode.clone())
+    /// The nodes run in parallel and each sweeps its rows serially: a row sweep is
+    /// arithmetic, and splitting it costs the same order as doing it (measured on 960
+    /// binomial rows, a serial node loop over parallel row sweeps took 205 s on 1 core
+    /// and 556 s on 32).
+    fn evaluate(&self, nodes: &Array2<f64>, wanted: NodeParts) -> Vec<BlockNodeEvaluation> {
+        (0..nodes.ncols())
+            .into_par_iter()
+            .map_init(
+                || NodeScratch::new(self.eta_hat.len()),
+                |scratch, node| self.node(nodes.column(node), scratch, wanted),
+            )
+            .collect()
     }
 
     /// A node's result entry and displaced score, and a whole [`NodeScratch`]:
@@ -802,35 +751,6 @@ impl BlockExcessTarget for Gam784BlockTarget<'_> {
             .checked_add(std::mem::size_of::<BlockNodeEvaluation>())
     }
 
-    fn excess_with_displaced_neg_score(&self, t: &Array1<f64>) -> (f64, Option<Array1<f64>>) {
-        let node = self.single_node(t, true, false);
-        (node.excess, node.displaced_neg_score)
-    }
-
-    fn excess_with_displaced_neg_score_batch(
-        &self,
-        draws: &Array2<f64>,
-    ) -> Vec<(f64, Option<Array1<f64>>)> {
-        self.node_batch(draws, true, false)
-            .into_iter()
-            .map(|node| (node.excess, node.displaced_neg_score))
-            .collect()
-    }
-
-    fn excess_batch(&self, nodes: &Array2<f64>) -> Vec<f64> {
-        self.node_batch(nodes, false, false)
-            .into_iter()
-            .map(|node| node.excess)
-            .collect()
-    }
-
-    fn excess_band_and_displaced_neg_score_batch(
-        &self,
-        draws: &Array2<f64>,
-    ) -> Vec<BlockNodeEvaluation> {
-        self.node_batch(draws, true, true)
-    }
-
     /// A one-axis block of a link whose row surface is defined only on `η > 0` (the
     /// reciprocal powers) or only on `η < 0` (a binomial's log link):
     /// [`crate::pirls::linear_predictor_domain`]. Along the axis
@@ -840,9 +760,8 @@ impl BlockExcessTarget for Gam784BlockTarget<'_> {
     /// `t = 0` because the mode is feasible.
     fn axis_truncation(
         &self,
-    ) -> Option<Box<dyn crate::estimate::reml::block_quadrature_contract::BlockAxisTruncation + '_>> {
+    ) -> Option<Box<dyn BlockAxisTruncation + '_>> {
         use gam_problem::EtaFeasibility;
-        use crate::estimate::reml::block_quadrature_contract::BlockAxisCut;
         let domain = crate::pirls::linear_predictor_domain(&self.likelihood, &self.inverse_link);
         if self.block_dim() != 1 || domain == EtaFeasibility::Unrestricted {
             return None;
@@ -894,16 +813,16 @@ struct BoundedDomainAxis<'a> {
     /// `Σ_i W_i xv_i²`, the curvature the Taylor remainder subtracts.
     curvature: f64,
     base_neg_score: &'a Array1<f64>,
-    lower: Option<crate::estimate::reml::block_quadrature_contract::BlockAxisCut>,
-    upper: Option<crate::estimate::reml::block_quadrature_contract::BlockAxisCut>,
+    lower: Option<BlockAxisCut>,
+    upper: Option<BlockAxisCut>,
 }
 
-impl crate::estimate::reml::block_quadrature_contract::BlockAxisTruncation for BoundedDomainAxis<'_> {
-    fn lower(&self) -> Option<crate::estimate::reml::block_quadrature_contract::BlockAxisCut> {
+impl BlockAxisTruncation for BoundedDomainAxis<'_> {
+    fn lower(&self) -> Option<BlockAxisCut> {
         self.lower
     }
 
-    fn upper(&self) -> Option<crate::estimate::reml::block_quadrature_contract::BlockAxisCut> {
+    fn upper(&self) -> Option<BlockAxisCut> {
         self.upper
     }
 
@@ -1034,9 +953,9 @@ mod block_target_tests {
                 weights = eta_hat.mapv(f64::exp);
             }
             let mut target = target(&x, two_directions(), eta_hat, weights, y, response, link);
-            let closed = target.excess_band_and_displaced_neg_score_batch(&nodes);
+            let closed = target.evaluate(&nodes, NodeParts::ScoreAndBand);
             assert!(target.closed_rows.take().is_some());
-            let summed = target.excess_band_and_displaced_neg_score_batch(&nodes);
+            let summed = target.evaluate(&nodes, NodeParts::ScoreAndBand);
             for (closed, summed) in closed.iter().zip(&summed) {
                 assert!(
                     (closed.excess - summed.excess).abs()
@@ -1084,12 +1003,15 @@ mod block_target_tests {
         let longer_sum = 1.0 + gam_linalg::roundoff::accumulation_growth(x_many.nrows());
         let longer_product = (3 + unmoved + 2) as f64 / (3 + 2) as f64;
         for t in [array![0.4, -0.7], array![-1.1, 0.3], array![2.0, 1.5]] {
+            let node = t.clone().insert_axis(Axis(1));
+            let [at_one, at_many, at_wide] = [&one, &many, &wide]
+                .map(|target| target.evaluate(&node, NodeParts::ScoreAndBand).remove(0));
             let [band, band_many, band_wide] =
-                [&one, &many, &wide].map(|target| target.excess_rounding_band(&t));
+                [&at_one, &at_many, &at_wide].map(|node| node.rounding_band);
             assert!(band.is_finite() && band > 0.0, "{band:e} at {t}");
             assert!(band_many <= r * band * longer_sum, "{band_many:e} from {band:e} at {t}");
             assert!(band_wide <= longer_product * band, "{band_wide:e} from {band:e} at {t}");
-            let gap = (many.excess(&t) - r * one.excess(&t)).abs();
+            let gap = (at_many.excess - r * at_one.excess).abs();
             assert!(gap <= band_many + r * band, "{gap:e} at {t}");
         }
     }
@@ -1126,7 +1048,7 @@ mod block_target_tests {
         target.penalty_scores = Arc::new(vec![array![3.0e-15, -3.0e-15]]);
         target.lambdas = vec![1.0e12];
         let draws = array![[0.4, -0.25, 0.05], [-0.3, 0.6, 0.02]];
-        let nodes = target.excess_band_and_displaced_neg_score_batch(&draws);
+        let nodes = target.evaluate(&draws, NodeParts::ScoreAndBand);
         for (t, node) in draws.columns().into_iter().zip(nodes) {
             let t = t.to_owned();
             let moved = objective(&(&beta_hat + &t)) - objective(&beta_hat);
@@ -1134,7 +1056,6 @@ mod block_target_tests {
             let allowed = 1.0e-12 * definition.abs().max(1.0) + node.rounding_band;
             let gap = (node.excess - definition).abs();
             assert!(gap <= allowed, "{:e}, not {definition:e} at {t}", node.excess);
-            assert!(target.excess_rho_gradient(&t).iter().all(|&slope| slope == 0.0));
         }
     }
 }
