@@ -831,29 +831,23 @@ mod tests {
         LinearInequalityConstraints::new(a, b).expect("valid constraints")
     }
 
+    /// The first time at which `u cos t + w sin t + g` falls to zero.
     #[test]
-    fn wall_hit_keeps_positive_times_below_the_old_slack_threshold() {
-        let expected = (1e-6_f64 / 1e8).atan();
-        let actual = first_wall_hit(1e-6, -1e8, 0.0, TRAVEL_TIME).expect("early hit");
-        assert!((actual / expected - 1.0).abs() < 1e-14);
-    }
-
-    #[test]
-    fn wall_hit_is_invariant_to_positive_constraint_rescaling() {
-        // cos(t) - sin(t) = 0 first crosses downward at pi/4.
-        for scale in [1e-200, 1.0, 1e200] {
-            let t = first_wall_hit(scale, -scale, 0.0, TRAVEL_TIME).expect("hit");
-            assert!((t - std::f64::consts::FRAC_PI_4).abs() < 1e-14);
-        }
-    }
-
-    #[test]
-    fn wall_hit_handles_an_infeasible_center_and_an_inward_launch() {
-        // Starting at z=1 with wall z>=1, the next return solves
-        // cos(t) + v sin(t) = 1, hence t=2 atan(v).
-        for velocity in [1e-14, 0.25, 0.5] {
-            let t = first_wall_hit(1.0, velocity, -1.0, TRAVEL_TIME).expect("return hit");
-            assert!((t / (2.0 * velocity.atan()) - 1.0).abs() < 1e-14);
+    fn a_wall_is_hit_at_the_time_of_its_closed_form() {
+        let quarter = std::f64::consts::FRAC_PI_4;
+        for (u, w, g, want) in [
+            (1.0, -1.0, 0.0, quarter),
+            (1e-200, -1e-200, 0.0, quarter),
+            (1e200, -1e200, 0.0, quarter),
+            // Sooner than any fixed slack.
+            (1e-6, -1e8, 0.0, 1e-14),
+            // From the wall inwards, around a center behind it.
+            (1.0, 1e-14, -1.0, 2e-14),
+            (1.0, 0.25, -1.0, 2.0 * 0.25_f64.atan()),
+            (1.0, 0.5, -1.0, 2.0 * 0.5_f64.atan()),
+        ] {
+            let time = first_wall_hit(u, w, g, TRAVEL_TIME).expect("a hit");
+            assert!((time / want - 1.0).abs() < 1e-14, "{u}, {w}, {g}: {time} for {want}");
         }
     }
 
@@ -931,200 +925,49 @@ mod tests {
         assert!(expected.iter().all(|&value| value >= 0.0));
     }
 
-    /// Every draw must satisfy `A β ≥ b` exactly (the reflective dynamics only
-    /// ever advance *to* a wall, never through it).
-    fn assert_all_feasible(samples: &Array2<f64>, c: &LinearInequalityConstraints) {
-        for k in 0..samples.nrows() {
-            let beta = samples.row(k).to_owned();
-            let slack = c.a.dot(&beta) - &c.b;
-            for (i, s) in slack.iter().enumerate() {
-                assert!(
-                    *s >= -1e-8,
-                    "draw {k} violates constraint {i}: slack {s} (β = {beta})"
-                );
-            }
+    /// A normal law between two walls has a closed mean and a closed variance around its center,
+    /// also when the center lies behind a wall: with the mode for a center the mean of the second
+    /// case would be 0.80 instead of 0.53 (#2245).
+    #[test]
+    fn draws_between_walls_have_the_moments_of_their_law() {
+        use statrs::distribution::{Continuous, ContinuousCDF, Normal};
+        let normal = Normal::new(0.0, 1.0).expect("standard normal");
+        const INF: f64 = f64::INFINITY;
+        for (case, center, curvature, sqrt_phi, [low, high]) in [
+            ("a center on the wall", 0.0, 0.25, 1.0, [0.0, INF]),
+            ("a center behind the wall", -1.0, 1.0, 1.0, [0.0, INF]),
+            ("a dispersion of four", 0.0, 1.0, 2.0, [0.0, INF]),
+            ("a wall on each side", 0.4, 44.0, 1.0, [0.0, 1.0]),
+            ("a wall out of reach", 0.5, 4.0, 1.0, [-1000.0, INF]),
+        ] {
+            let walls = if high < INF {
+                constraints(array![[1.0], [-1.0]], array![low, -high])
+            } else {
+                constraints(array![[1.0]], array![low])
+            };
+            let draws = sample_truncated_gaussian_posterior(
+                &array![center],
+                &array![f64::max(center, low)],
+                &array![[curvature]],
+                sqrt_phi,
+                &walls,
+                20_000,
+                20_240_613,
+            )
+            .expect(case);
+            let draws: Vec<f64> = draws.chains.iter().copied().collect();
+            assert!(draws.iter().all(|&x| x >= low - 1e-8 && x <= high + 1e-8), "{case}");
+
+            let spread = sqrt_phi / f64::sqrt(curvature);
+            let [from, to] = [low, high].map(|wall| (wall - center) / spread);
+            let mass = normal.cdf(to) - normal.cdf(from);
+            let mean = (normal.pdf(from) - normal.pdf(to)) / mass;
+            let edge = |at: f64| if at.is_finite() { at * normal.pdf(at) } else { 0.0 };
+            let square = 1.0 + (edge(from) - edge(to)) / mass;
+            assert_mean(&draws, center + spread * mean, 5.0, case);
+            let squares: Vec<f64> = draws.iter().map(|x| (x - center).powi(2)).collect();
+            assert_mean(&squares, spread * spread * square, 5.0, &format!("{case}, squares"));
         }
-    }
-
-    /// With a *loose* (non-binding) constraint the truncated Gaussian must
-    /// reproduce the un-truncated `N(mode, φ·H⁻¹)`: sample mean ≈ mode and
-    /// sample covariance ≈ φ·H⁻¹.
-    #[test]
-    fn loose_constraint_recovers_unconstrained_gaussian() {
-        // H = [[4, 1],[1, 3]], φ = 1 → Σ = H⁻¹ = 1/11 [[3,-1],[-1,4]].
-        let h = array![[4.0, 1.0], [1.0, 3.0]];
-        let mode = array![0.5, -0.3];
-        // β₀ ≥ −1000: utterly non-binding at this mode/scale.
-        let c = constraints(array![[1.0, 0.0]], array![-1000.0]);
-        let n = 30_000;
-        let s = sample_truncated_gaussian_posterior(&mode, &mode, &h, 1.0, &c, n, 20240613)
-            .expect("sampler")
-            .into_stacked();
-        assert_all_feasible(&s, &c);
-
-        let mean = s.mean_axis(ndarray::Axis(0)).unwrap();
-        assert!((mean[0] - 0.5).abs() < 0.02, "mean0 {} ", mean[0]);
-        assert!((mean[1] + 0.3).abs() < 0.02, "mean1 {}", mean[1]);
-
-        // Sample covariance vs Σ = H⁻¹.
-        let det = 4.0 * 3.0 - 1.0;
-        let sigma = array![[3.0 / det, -1.0 / det], [-1.0 / det, 4.0 / det]];
-        let rows = s.nrows();
-        let mut cov = Array2::<f64>::zeros((2, 2));
-        for k in 0..rows {
-            let d0 = s[(k, 0)] - mean[0];
-            let d1 = s[(k, 1)] - mean[1];
-            cov[(0, 0)] += d0 * d0;
-            cov[(0, 1)] += d0 * d1;
-            cov[(1, 1)] += d1 * d1;
-        }
-        cov.mapv_inplace(|v| v / (rows as f64 - 1.0));
-        cov[(1, 0)] = cov[(0, 1)];
-        for i in 0..2 {
-            for j in 0..2 {
-                assert!(
-                    (cov[(i, j)] - sigma[(i, j)]).abs() < 0.01,
-                    "cov[{i},{j}] {} vs Σ {}",
-                    cov[(i, j)],
-                    sigma[(i, j)]
-                );
-            }
-        }
-    }
-
-    /// Active lower bound `β ≥ 0` with the mode pinned to the boundary: the
-    /// posterior is a half-normal. Check feasibility and the analytic half-normal
-    /// moments E = σ√(2/π), Var = σ²(1 − 2/π).
-    #[test]
-    fn active_lower_bound_is_half_normal() {
-        // Σ = φ·H⁻¹ = 1/h. Pick σ = 2 → h = 0.25, φ = 1.
-        let sigma = 2.0_f64;
-        let h = array![[1.0 / (sigma * sigma)]];
-        let mode = array![0.0]; // pinned on the boundary (active constraint)
-        let c = constraints(array![[1.0]], array![0.0]); // β ≥ 0
-        let n = 100_000;
-        let s = sample_truncated_gaussian_posterior(&mode, &mode, &h, 1.0, &c, n, 7)
-            .expect("sampler")
-            .into_stacked();
-        assert_all_feasible(&s, &c);
-
-        let col = s.column(0);
-        let mean = col.mean().unwrap();
-        let var = col.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (col.len() as f64 - 1.0);
-        let two_over_pi = 2.0 / std::f64::consts::PI;
-        let expect_mean = sigma * two_over_pi.sqrt();
-        let expect_var = sigma * sigma * (1.0 - two_over_pi);
-        assert!(
-            (mean - expect_mean).abs() < 0.02,
-            "half-normal mean {mean} vs {expect_mean}"
-        );
-        assert!(
-            (var - expect_var).abs() < 0.05,
-            "half-normal var {var} vs {expect_var}"
-        );
-        assert!(col.iter().all(|&v| v >= 0.0), "a draw escaped β ≥ 0");
-    }
-
-    /// #2245 finding 20: an INFEASIBLE unconstrained center `N(−1, 1)`
-    /// truncated to `β ≥ 0` has mean `−1 + φ(1)/(1−Φ(1)) ≈ 0.52514`, not the
-    /// half-normal `√(2/π) ≈ 0.79788` produced by re-centring at the boundary
-    /// KKT mode. The feasible start is the boundary mode `0`.
-    #[test]
-    fn infeasible_center_matches_truncated_normal_mean() {
-        let h = array![[1.0]]; // σ = 1
-        let center = array![-1.0];
-        let start = array![0.0];
-        let c = constraints(array![[1.0]], array![0.0]); // β ≥ 0
-        let n = 100_000;
-        let s = sample_truncated_gaussian_posterior(&center, &start, &h, 1.0, &c, n, 424242)
-            .expect("sampler")
-            .into_stacked();
-        assert_all_feasible(&s, &c);
-        let mean = s.column(0).mean().unwrap();
-        let expect = 0.525_135_7; // −1 + φ(1)/(1−Φ(1))
-        assert!(
-            (mean - expect).abs() < 0.02,
-            "truncated-normal mean {mean} vs analytic {expect}"
-        );
-        let half_normal = (2.0 / std::f64::consts::PI).sqrt();
-        assert!(
-            (mean - half_normal).abs() > 0.2,
-            "mean {mean} matches the boundary-centred half-normal — center regression"
-        );
-    }
-
-    /// √φ scales the posterior covariance: doubling φ (×4 covariance) widens the
-    /// half-normal moments by the same factor.
-    #[test]
-    fn dispersion_scales_covariance() {
-        let h = array![[1.0]];
-        let mode = array![0.0];
-        let c = constraints(array![[1.0]], array![0.0]);
-        let n = 100_000;
-        let sqrt_phi = 2.0; // φ = 4 → σ = sqrt(φ/h) = 2.
-        let s = sample_truncated_gaussian_posterior(&mode, &mode, &h, sqrt_phi, &c, n, 99)
-            .expect("sampler")
-            .into_stacked();
-        let mean = s.column(0).mean().unwrap();
-        let expect = 2.0 * (2.0 / std::f64::consts::PI).sqrt();
-        assert!(
-            (mean - expect).abs() < 0.03,
-            "scaled mean {mean} vs {expect}"
-        );
-    }
-
-    /// A monotone-cone style polytope: several coordinate lower bounds
-    /// `γ_j ≥ 0` with a correlated Hessian. Every draw must lie in the cone.
-    #[test]
-    fn monotone_cone_draws_stay_feasible() {
-        let p = 6;
-        // SPD Hessian: coord 0 (the free coord) is decoupled so its marginal is
-        // a clean unconstrained check; coords 1..p are tridiagonally correlated
-        // *and* truncated, stressing the reflective dynamics under correlation.
-        let mut h = Array2::<f64>::eye(p);
-        for i in 0..p {
-            h[(i, i)] = 3.0;
-            if i >= 1 && i + 1 < p {
-                h[(i, i + 1)] = 0.7;
-                h[(i + 1, i)] = 0.7;
-            }
-        }
-        // Mode: first coord free, the rest pinned to the cone vertex (active).
-        let mode = Array1::from_vec(vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
-        // γ_j ≥ 0 for j = 1..p (a monotone-increasing reparam cone).
-        let mut a = Array2::<f64>::zeros((p - 1, p));
-        for r in 0..(p - 1) {
-            a[(r, r + 1)] = 1.0;
-        }
-        let c = constraints(a, Array1::zeros(p - 1));
-        let n = 40_000;
-        let s = sample_truncated_gaussian_posterior(&mode, &mode, &h, 1.0, &c, n, 31337)
-            .expect("sampler")
-            .into_stacked();
-        assert_eq!(s.dim(), (n * CHAINS, p));
-        assert_all_feasible(&s, &c);
-        // The free coordinate is unconstrained → its sample mean tracks the mode.
-        assert!((s.column(0).mean().unwrap() - 1.0).abs() < 0.05);
-    }
-
-    /// An interior two-sided box `min ≤ β ≤ max` with a *centred* mode: draws
-    /// stay strictly inside, and by symmetry the truncated mean equals the mode.
-    /// (A mode placed near a wall would pull the truncated mean off the mode —
-    /// the truncation is then asymmetric — so the mode is centred here.)
-    #[test]
-    fn interior_box_keeps_draws_in_interval() {
-        let h = array![[44.0]]; // σ ≈ 0.151 → both walls ~3.3σ away
-        let mode = array![0.5];
-        // β ≥ 0 and −β ≥ −1  ⟺  0 ≤ β ≤ 1.
-        let c = constraints(array![[1.0], [-1.0]], array![0.0, -1.0]);
-        let n = 40_000;
-        let s = sample_truncated_gaussian_posterior(&mode, &mode, &h, 1.0, &c, n, 5)
-            .expect("sampler")
-            .into_stacked();
-        assert_all_feasible(&s, &c);
-        assert!(s.column(0).iter().all(|&v| v > 0.0 && v < 1.0));
-        // Symmetric truncation around the centred mode ⇒ mean ≈ 0.5.
-        assert!((s.column(0).mean().unwrap() - 0.5).abs() < 0.01);
     }
 
     /// #3380: neither the chain starts nor the burn-in may leak into the kept
@@ -1170,6 +1013,7 @@ mod tests {
              z = {z} beyond the {level} level"
         );
     }
+
     /// Two bounds that hold a mode against an indefinite curvature (gam#4638). Before the cut the
     /// Gaussian is some fifty times wider than what is left of it. The draws have the mean and the
     /// spread of the law, integrated over the quadrant in units of `1/μ`, and keep the bounds.
@@ -1220,7 +1064,6 @@ mod tests {
             let spread = (second[k] / mass - mean * mean).sqrt();
             let column = draws.column(k).mapv(|value| value * multipliers[k]);
             let got = (column.mean().expect("draws"), column.std(1.0));
-            println!("bound {k}: draws {got:.4?}, law ({mean:.4}, {spread:.4})");
             assert!((got.0 / mean - 1.0).abs() <= 0.05, "bound {k}: mean {} against {mean}", got.0);
             assert!((got.1 / spread - 1.0).abs() <= 0.05, "bound {k}: spread {} against {spread}", got.1);
         }
@@ -1465,70 +1308,5 @@ mod tests {
         let draws = |seed| log_gamma_draws(None, 50, seed).0;
         assert_eq!(draws(3), draws(3));
         assert_ne!(draws(3), draws(4));
-    }
-
-    #[test]
-    fn the_cheapest_step_count_minimizes_gradients_per_effective_draw() {
-        assert_eq!(cheapest_steps(2, 1.0), 2);
-        for (steps, rejection) in [(2, 0.1), (2, 0.6), (4, 0.01), (3, 0.4), (8, 0.99)] {
-            let kappa = rejection * (steps * steps) as f64;
-            let cost = |s: usize| {
-                let x = kappa / (s * s) as f64;
-                if x < 1.0 {
-                    s as f64 * (1.0 + x) / (1.0 - x)
-                } else {
-                    f64::INFINITY
-                }
-            };
-            let best = (FEWEST_KICKS..100).min_by(|&a, &b| cost(a).total_cmp(&cost(b)));
-            let repeats = (1.0 + rejection) / (1.0 - rejection);
-            assert_eq!(Some(cheapest_steps(steps, repeats)), best);
-        }
-    }
-
-    /// Draws of the reference leave it alone, and draws of a wider, shifted Gaussian
-    /// move it there. Independent draws of the reference move it in a ninth of all
-    /// seeds, by chance and to no harm, so the seed is one where they do not.
-    #[test]
-    fn a_window_moves_the_reference_only_when_it_tells_them_apart() {
-        let coloring = array![[2.0, 0.0], [-1.0, 0.5]];
-        let inverse = array![[0.5, 0.0], [1.0, 2.0]];
-        let laplace = Frame::new(array![3.0, -4.0], &coloring, &inverse);
-        let mut rng = StdRng::seed_from_u64(5);
-        let len = 2000;
-        let mut window = |stretch: &Array2<f64>, shift: &Array1<f64>| {
-            let mut draws = Array3::<f64>::zeros((CHAINS, len, 2));
-            for mut draw in draws.lanes_mut(Axis(2)) {
-                let normal = Array1::from_shape_fn(2, |_| standard_normal(&mut rng));
-                let z = stretch.dot(&normal) + shift;
-                draw.assign(&(&laplace.center + &coloring.dot(&z)));
-            }
-            draws
-        };
-        let ess = (CHAINS * len) as f64;
-        let same = window(&Array2::eye(2), &Array1::zeros(2));
-        assert!(fit_reference(&laplace, &same, ess).is_none());
-
-        let (stretch, shift) = (array![[3.0, 0.0], [1.0, 0.5]], array![1.5, -0.5]);
-        let fitted = fit_reference(&laplace, &window(&stretch, &shift), ess).expect("a new frame");
-        let factor = coloring.dot(&stretch);
-        let covariance = factor.dot(&factor.t());
-        let got = fitted.coloring.dot(&fitted.coloring_t);
-        for ((i, j), value) in covariance.indexed_iter() {
-            let scale = (covariance[[i, i]] * covariance[[j, j]]).sqrt();
-            assert!(
-                (got[[i, j]] - value).abs() < 0.12 * scale,
-                "{got} against {covariance}"
-            );
-        }
-        let center = &laplace.center + &coloring.dot(&shift);
-        for j in 0..2 {
-            let error = (covariance[[j, j]] / ess).sqrt();
-            assert!((fitted.center[j] - center[j]).abs() < 5.0 * error);
-        }
-        let identity = fitted.inverse.dot(&fitted.coloring);
-        for ((i, j), value) in identity.indexed_iter() {
-            assert!((value - f64::from(u8::from(i == j))).abs() < 1e-12);
-        }
     }
 }

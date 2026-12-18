@@ -745,6 +745,41 @@ fn the_reported_log_likelihood_is_the_log_density() {
     }
 }
 
+/// A row as far out as a double reaches keeps the log-likelihood and the score that it has there. A
+/// window of ±700 on `η` once cut the posterior off (`None`: the value holds constants of `y`).
+#[test]
+fn a_row_far_out_keeps_its_log_likelihood() {
+    use StandardLink::{CLogLog, Log, Logit, Probit};
+    let gamma = LikelihoodScaleMetadata::FixedGammaShape { shape: 1.0 };
+    let gamma = scaled(ResponseFamily::Gamma, Log, gamma);
+    let beta = canonical(ResponseFamily::Beta { phi: 8.0 }, &standard(Logit));
+    let poisson = canonical(ResponseFamily::Poisson, &standard(Log));
+    let binary = |link| canonical(ResponseFamily::Binomial, &standard(link));
+    let at = |likelihood: &GlmLikelihoodSpec, y: f64, eta: f64| {
+        let (y, eta, weights) = (array![y], array![eta], array![1.0]);
+        let mut score = array![0.0];
+        eta_log_likelihood_value_and_score_into(
+            y.view(), &eta, likelihood, weights.view(), &mut score,
+        )
+        .map(|value| (value, score[0]))
+    };
+    for (likelihood, y, eta, value, score) in [
+        (&poisson, 0.0, -1000.0, Some(0.0), 0.0),
+        (&binary(Probit), 1.0, -30.0, Some(-454.321_243_956_343_2), 30.033_259_667_433_677),
+        (&binary(CLogLog), 1.0, -1000.0, Some(-1000.0), 1.0),
+        (&gamma, 1.0, 1e308, Some(-1e308), -1.0),
+        (&canonical(negative_binomial(1.0), &standard(Log)), 2.0, 1e308, Some(-1e308), -1.0),
+        (&beta, 0.2, -1000.0, None, 1.0),
+    ] {
+        let label = format!("{} at {eta:e}", likelihood.spec.pretty_name());
+        let found = at(likelihood, y, eta).unwrap_or_else(|error| panic!("{label}: {error}"));
+        assert!(found.0.is_finite(), "{label}: {found:?}");
+        assert_close(found.0, value.unwrap_or(found.0), 1e-14, &label);
+        assert_close(found.1, score, 1e-14, &label);
+    }
+    assert!(at(&poisson, 3.0, 710.0).is_err(), "a mean past every double");
+}
+
 /// A Gaussian whose variance has not been set has no density, not one of variance one.
 #[test]
 fn a_gaussian_without_a_variance_has_no_log_likelihood() {
