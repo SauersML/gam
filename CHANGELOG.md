@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **Very wide fits no longer compute with wrong matrix products.** On Intel and AMD processors with several
+  threads, a product of two matrices could have wrong entries in a few columns, without a message, when its
+  result was wider than a limit set by the third-level cache: from about 4,700 columns with 32 MB, 1,200 with
+  8 MB. The fault was in the matrix library, whose authors have withdrawn that version. gam now uses the
+  repaired one.
 - **The errors of a yes/no marginal slope belong to the length scale it ended on.** When the score depends on the
   covariates, the errors carry what its standardisation adds. That part was computed on the columns the search
   for a length scale had started from. It now uses those of the finished fit. Fits without such a search are
