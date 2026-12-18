@@ -99,7 +99,7 @@ pub(crate) fn optimize_external_design_with_specs(
     reject_prefit_unidentifiable_unpenalized_space(w, p, &canonical)?;
     let shape = ShapeSearch::of(opts, beta_logistic, &cfg, y, offset, w)?;
     if let Some(shape) = &shape {
-        cfg = shape.config_at(&cfg, ArrayView1::from(&shape.start()))?;
+        cfg = shape.config_at(&cfg, ArrayView1::from(&shape.neutral()))?;
     }
     let jeffreys_arming_evidence =
         arm_jeffreys_on_prefit_binomial_separation(&mut cfg, opts, y, w, &x_fit, &canonical)?;
@@ -191,8 +191,9 @@ pub(crate) fn optimize_external_design_with_specs(
     let mut outer = loop {
         let mut outer = match &shape {
             Some(shape) if restart.is_none() => {
+                let start = shape.start(opts.fit.start_likelihood.as_ref());
                 let (mut outer, probe) =
-                    search.over_rho_and_shape(&mut state, shape).map_err(refused)?;
+                    search.over_rho_and_shape(&mut state, shape, start).map_err(refused)?;
                 lower_face_probe = probe;
                 cfg = Arc::new(shape.config_at(&cfg, outer.rho.slice(s![k..]))?);
                 install_shape(&mut state, &cfg);

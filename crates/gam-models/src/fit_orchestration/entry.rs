@@ -48,6 +48,7 @@ pub fn canonical_standard_fit_options(
         linear_constraints: inputs.linear_constraints,
         firth_bias_reduction: inputs.firth_bias_reduction,
         start_log_strengths: config.start_log_strengths.clone(),
+        start_likelihood: config.start_likelihood.clone(),
         ..FitOptions::default()
     }
 }
