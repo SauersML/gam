@@ -220,31 +220,24 @@ pub trait OuterObjective {
     /// Restore to a clean baseline for the next multi-start candidate.
     fn reset(&mut self);
 
-    /// Whether this objective owns a terminal coefficient mode that fit assembly later binds bit
-    /// for bit against the certified outer value.
-    ///
-    /// The terminal state is installed twice at `result.rho`: by [`Self::finalize_outer_result`]
-    /// and by the evaluation inside `certify_outer_optimality`. With several inner modes the two
-    /// can settle in different ones, each warm-started from what the step before left behind, and
-    /// then the mode's objective and the certified value disagree by a whole basin. `true` forces
-    /// the terminal [`Self::reset`] (`terminal_state_is_reset`), so both start from the same clean
-    /// state; otherwise only `config.inner_progress` does. It doesn't change what
-    /// `inner_solve_converged` reads.
-    ///
-    /// The default is `false`: an objective without such a mode depends on the state its evaluation
-    /// at `result.rho` left and must not be reset.
-    fn owns_terminal_coefficient_mode(&self) -> bool {
-        false
-    }
-
     /// Give the inner solver its first iterate, for instance the `β` that a stored `(ρ, β)` brought
     /// back. The [`SeedOutcome`] says whether it was taken, so that the log claims no warm start
     /// that didn't happen.
     fn seed_inner_state(&mut self, beta: &Array1<f64>) -> Result<SeedOutcome, EstimationError>;
 
-    /// The order of the evaluation that installs the final state, whichever solver found `rho`. By
-    /// default BFGS ends with first order and ARC with second. An objective overrides it if only
-    /// one evaluator produces the mode that the fit is assembled from.
+    /// The order of the evaluation that installs the final state, from an objective that owns a
+    /// terminal coefficient mode: one that the fit is assembled from, bit for bit at the certified
+    /// value.
+    ///
+    /// The terminal state is installed twice at `result.rho`: by [`Self::finalize_outer_result`]
+    /// and by the evaluation inside `certify_outer_optimality`. With several inner modes the two
+    /// can settle in different ones, each warm-started from what the step before left behind, and
+    /// then the mode's objective and the certified value disagree by a whole basin. So an objective
+    /// that names an order gets a [`Self::reset`] before both (`terminal_state_is_reset`), as one
+    /// with `config.inner_progress` does.
+    ///
+    /// `None` without such a mode: BFGS then ends with first order and ARC with second, and the
+    /// objective keeps the state that its evaluation at `result.rho` left.
     fn terminal_eval_order(&self) -> Option<OuterEvalOrder> {
         None
     }
@@ -486,12 +479,6 @@ where
         if let Some(f) = self.reset_fn.as_mut() {
             f(&mut self.state);
         }
-    }
-
-    fn owns_terminal_coefficient_mode(&self) -> bool {
-        // A terminal order is only set to install the mode this objective owns, so it says that
-        // there is one.
-        self.terminal_eval_order.is_some()
     }
 }
 
@@ -1008,14 +995,6 @@ impl<'a> OuterObjective for CanonicalizedObjective<'a> {
 
     fn terminal_eval_order(&self) -> Option<OuterEvalOrder> {
         self.inner.terminal_eval_order()
-    }
-
-    fn owns_terminal_coefficient_mode(&self) -> bool {
-        // Forward through the canonicalizing permutation wrapper so a cap-less
-        // mode owner (e.g. a custom family) still gets the terminal reset when
-        // its outer search runs in a non-identity canonical coordinate layout
-        // (#2334). Ownership is coordinate-order-invariant.
-        self.inner.owns_terminal_coefficient_mode()
     }
 
     fn eval_cost(&mut self, rho: &Array1<f64>) -> Result<f64, EstimationError> {
