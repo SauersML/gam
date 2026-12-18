@@ -147,7 +147,7 @@
 use super::{
     AUTO_Z_CONDITIONAL_RAO_ALPHA, AUTO_Z_CONDITIONAL_RIDGE_REL, MarginalSlopeCovariance,
     build_intercept_basis, preconditioned_normal_pseudoinverse, robust_conditional_score_pvalue,
-    robust_score_contributions_pvalue,
+    ScoreReference, robust_score_contributions_pvalue,
 };
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use serde::{Deserialize, Serialize};
@@ -542,8 +542,12 @@ impl ConditionalScoreCovariance {
                     .sum::<f64>()
                     / total_weight;
                 let residual: Vec<f64> = products.iter().map(|&value| value - mean).collect();
-                let p_value =
-                    robust_conditional_score_pvalue(a_centered.view(), &residual, weights)?;
+                let p_value = robust_conditional_score_pvalue(
+                    a_centered.view(),
+                    &residual,
+                    weights,
+                    ScoreReference::LargeSample,
+                )?;
                 if let Some(p_value) = p_value {
                     pair_pvalues.push((left, right, p_value));
                     any_pair_fires |= p_value < AUTO_Z_CONDITIONAL_RAO_ALPHA;
@@ -773,7 +777,11 @@ fn coupling_interaction_pvalues(
         contributions -= &stage_influence.dot(&propagation);
         // `w_i·r_i·ζ_ik·ã_ij` takes three roundings, the length-`j` correction
         // `j + 2`, and the subtraction one.
-        p_values.push(robust_score_contributions_pvalue(&contributions, j + 6)?);
+        p_values.push(robust_score_contributions_pvalue(
+            &contributions,
+            j + 6,
+            ScoreReference::LargeSample,
+        )?);
     }
     Ok(p_values)
 }
@@ -841,7 +849,8 @@ fn fit_log_innovation(
         .iter()
         .map(|&value| value * value - homoskedastic)
         .collect();
-    let fires = robust_conditional_score_pvalue(a_centered, &bp_residual, weights)?
+    let fires =
+        robust_conditional_score_pvalue(a_centered, &bp_residual, weights, ScoreReference::LargeSample)?
         .is_some_and(|p_value| p_value < AUTO_Z_CONDITIONAL_RAO_ALPHA);
     if !fires {
         return Ok((constant, constant_range));
