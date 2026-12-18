@@ -2,6 +2,7 @@
 //! constrained posterior, the coefficient covariances and the smoothing
 //! correction.
 
+use super::averaged_law::{AveragedLaw, averaged_law};
 use super::inference_factor::{OriginalBasisHessianFactor, penalty_block_traces};
 use super::*;
 use crate::constrained_posterior::{ConstrainedPosteriorGeometry, constrained_posterior_correction};
@@ -10,8 +11,7 @@ use crate::estimate::penalty::{
     factorized_published_inverse_diagonal, factorized_standard_errors, scaled_covariance,
 };
 use crate::estimate::smoothing_correction::{
-    averaged_smoothing_correction, eigenpair_residual_bounds, first_order_correction,
-    smoothing_correction_gram,
+    eigenpair_residual_bounds, first_order_correction, smoothing_correction_gram, with_parabola,
 };
 use crate::model_types::{
     CovarianceRoots, FactorizedSmoothingCorrection, OuterCriterionCertificate,
@@ -79,6 +79,7 @@ pub(super) fn reserve_inference_memory(p: usize) -> (bool, Option<MemoryReservat
 #[derive(Clone, Copy)]
 pub(super) struct AcceptedFit<'a, 'data> {
     pub(super) state: &'a RemlState<'data>,
+    pub(super) config: &'a RemlConfig,
     pub(super) conditioning: &'a ParametricColumnConditioning,
     pub(super) outer: &'a OuterResult,
     pub(super) rho: &'a Array1<f64>,
@@ -295,7 +296,7 @@ impl<'h> ModeFactors<'h> {
 /// `√ε` the root comes from the rows of the design and of the penalties, whose squares sum to `H`:
 /// their condition number is the square root of `H`'s. With a negative weight or a Firth term `H`
 /// is no such sum, and an `H` that is singular has no triangle.
-fn inverse_root(
+pub(super) fn inverse_root(
     fit: &AcceptedFit<'_, '_>,
     factor: &OriginalBasisHessianFactor<'_>,
 ) -> Result<Array2<f64>, EstimationError> {
@@ -464,6 +465,8 @@ pub(super) struct CoefficientCovariance {
     /// The conditional standard errors of a fit that forms no covariance.
     pub(super) standard_errors: Option<Array1<f64>>,
     pub(super) correction: Option<Array2<f64>>,
+    /// The average behind the correction, where the likelihood is no parabola.
+    pub(super) averaged: Option<AveragedLaw>,
     pub(super) correction_method: Option<SmoothingCorrectionMethod>,
     pub(super) first_order_correction: Option<Array2<f64>>,
     pub(super) factorized_correction: Option<FactorizedSmoothingCorrection>,
@@ -495,10 +498,9 @@ impl CoefficientCovariance {
             )?;
             if posterior.is_none() {
                 let conditional = &inverse_root * dispersion.covariance_scale.sqrt();
-                covariance.roots.corrected = match averaged {
-                    Some(averaged) => Some(averaged.covariance_root(&inverse_root)),
-                    None => correction.map(|factor| root_of_the_sum(conditional.clone(), &factor)),
-                };
+                covariance.roots.corrected = averaged.or_else(|| {
+                    correction.map(|factor| root_of_the_sum(conditional.clone(), &factor))
+                });
                 covariance.roots.conditional = Some(conditional);
             }
             let slope = posterior
@@ -679,24 +681,60 @@ impl CoefficientCovariance {
     /// a constraint, the parameters of the constrained coefficients keep their part
     /// ([`ConstrainedPosteriorGeometry::averaged_correction`]).
     ///
-    /// Returns the averaged correction.
+    /// Returns a root of the averaged covariance about the coefficients, where no constraint cuts it.
     fn average_over_strengths(
         &mut self,
         fit: &AcceptedFit<'_, '_>,
         dispersion: &FittedDispersion,
         inverse_root: &Array2<f64>,
         constrained: Option<(&ConstrainedPosteriorGeometry, &Array2<f64>)>,
-    ) -> Result<Option<AveragedCorrection>, EstimationError> {
+    ) -> Result<Option<Array2<f64>>, EstimationError> {
         let (Some(rho_covariance), Some(slopes), false) =
             (&self.rho_covariance, &self.slopes, dispersion.is_zero)
         else {
+            return Ok(None);
+        };
+        let spec = &fit.config.likelihood.spec;
+        let curved = !spec.is_gaussian_identity() && !fit.config.firth_bias_reduction;
+        let (correction, method, root) = match (constrained, &self.conditional) {
+            (None, Some(conditional)) if curved => {
+                let scale = dispersion.covariance_scale;
+                let law = averaged_law(fit, scale, inverse_root, rho_covariance, slopes)?;
+                let root = law.root_about_the_mode(fit);
+                let correction = fast_ata(&root.t()) - conditional;
+                (correction, self.averaged.insert(law).method, Some(root))
+            }
+            _ => {
+                let averaged = self.average_at_fit(fit, dispersion, inverse_root, constrained)?;
+                let Some(averaged) = averaged else {
+                    return Ok(None);
+                };
+                let root = constrained.is_none().then(|| averaged.covariance_root(inverse_root));
+                (averaged.matrix, averaged.method, root)
+            }
+        };
+        self.first_order_correction = self.correction.replace(correction);
+        self.correction_method = Some(method);
+        Ok(root)
+    }
+
+    /// The average with the likelihood's parabola at the fit. It is the likelihood for a Gaussian. A Firth
+    /// term keeps the weights of separated rows, and constraints are where the fit meets them.
+    fn average_at_fit(
+        &self,
+        fit: &AcceptedFit<'_, '_>,
+        dispersion: &FittedDispersion,
+        inverse_root: &Array2<f64>,
+        constrained: Option<(&ConstrainedPosteriorGeometry, &Array2<f64>)>,
+    ) -> Result<Option<AveragedCorrection>, EstimationError> {
+        let (Some(rho_covariance), Some(slopes)) = (&self.rho_covariance, &self.slopes) else {
             return Ok(None);
         };
         let qs = &fit.pirls.reparam_result.qs;
         let gradient = qs.dot(&fit.pirls.penalized_gradient_transformed);
         let step = inverse_root.dot(&inverse_root.t().dot(&gradient));
         let average = |walls: Option<&Walls>| {
-            averaged_smoothing_correction(
+            with_parabola(
                 fit.state,
                 fit.pirls,
                 fit.lambdas,
@@ -704,20 +742,17 @@ impl CoefficientCovariance {
                 fit.hessian,
                 &step,
                 walls,
-                |quadratic| quadratic.averaged_correction(inverse_root, rho_covariance, slopes, walls),
+                |quadratic| {
+                    quadratic.averaged_correction(inverse_root, rho_covariance, slopes, walls)
+                },
             )
             .map_err(|error| error.to_string())
         };
-        let averaged = match constrained {
+        match constrained {
             Some((posterior, untruncated)) => posterior.averaged_correction(untruncated, average),
             None => average(None),
         }
-        .map_err(failed)?;
-        if let Some(averaged) = &averaged {
-            self.first_order_correction = self.correction.replace(averaged.matrix.clone());
-            self.correction_method = Some(averaged.method);
-        }
-        Ok(averaged)
+        .map_err(failed)
     }
 
     /// `Vp` where `Vb` is a matrix.
@@ -790,7 +825,7 @@ impl CoefficientCovariance {
         )?;
         let step = fit.pirls.reparam_result.qs.dot(&step.column(0));
         let average = |walls: Option<&Walls>| {
-            let averaged = averaged_smoothing_correction(
+            let averaged = with_parabola(
                 fit.state,
                 fit.pirls,
                 fit.lambdas,
