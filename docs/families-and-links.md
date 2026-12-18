@@ -172,7 +172,8 @@ fit(event.astype(float), link="flexible(logit)")
 ```
 
 Learned shapes are visible only when fitted probabilities get close to 0 or 1.
-With probabilities near one half, `sas` may fail to converge; use `logit`.
+`sas` can stop with an error, or settle on a link close to a step that fits worse than
+`probit`. Use `beta-logistic`, which learns the same two properties.
 
 **The fitted link never falls.** The correction is added to the linear
 predictor and is fitted together with the coefficients. It has no constant

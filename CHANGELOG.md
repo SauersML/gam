@@ -30,7 +30,10 @@
   that bend the link until the curvature of the likelihood cancels. The search followed them away from the
   data, and many fits with `sas` ended in an error. The criterion now reads the expected curvature, and
   the scale of the coefficients without a penalty no longer counts. The chosen shape, the smoothing and
-  `reml_score` of these fits change.
+  `reml_score` of these fits change. `sas` stays unreliable: of 18 made-up tables with 300 rows it refused
+  three, and on four its probabilities were two to eight times as far from the true ones as those of
+  `probit`. `beta-logistic` learns the same two properties and was never more than 1.5 times as far, but
+  took over a minute on one table with 19 events.
 - **`sample()` draws from the exact posterior of a competing-risks model.** The default and the Weibull
   survival models did so with one event type and drew from a normal approximation with several. The
   types are independent given the smoothing, so each now has its own run of the same sampler, and
