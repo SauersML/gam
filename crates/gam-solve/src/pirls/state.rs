@@ -127,22 +127,16 @@ impl WorkingState {
         self.firth.jeffreys_logdet()
     }
 
-    /// Scale-invariant relative gradient residual
-    /// `‖g‖ / (‖XᵀWη‖ + ‖XᵀWz‖ + ‖S·β‖)`.
+    /// Scale-invariant relative gradient residual `‖g‖ / (‖XᵀWη‖ + ‖XᵀWz‖ + ‖S·β‖)`.
     ///
-    /// `g_norm` is the projected/constrained stationarity residual in the
-    /// current PIRLS basis; the denominator is the natural magnitude of the
-    /// penalized gradient `g = score + S·β`, so the ratio carries no units: it
-    /// is unchanged when the objective is rescaled (`F → c·F`) and when the
-    /// coefficients are (`β → β/d`, which rescales every gradient by `d`). An
-    /// additive constant in the denominator (the former `1 + …`) would give the
-    /// ratio the gradient's own units, and then a response recorded in small
-    /// units, whose gradients are all tiny, would certify any iterate: a
-    /// canonical inverse-Gaussian fit stopped after two P-IRLS steps at edf
-    /// 1.4 where the same data in larger units took nine steps to its edf-13
-    /// mode, so its REML surface read the `λ → ∞` plateau. A zero residual is exactly stationary
-    /// whatever its scale; a nonzero residual on a zero natural scale is not
-    /// resolved by this ratio (it is infinite) and is left to the exact Newton
+    /// `g_norm` is the projected stationarity residual in the current P-IRLS basis; the denominator
+    /// is the natural magnitude of the penalized gradient. The ratio carries no units: it is
+    /// unchanged when the objective is rescaled and when the coefficients are. An additive constant
+    /// in the denominator would give it the gradient's units, and a response recorded in small
+    /// units would then certify any iterate.
+    ///
+    /// A zero residual is exactly stationary whatever its scale. A nonzero residual on a zero
+    /// natural scale is not resolved by this ratio (it is infinite) and is left to the exact Newton
     /// decrement.
     #[inline]
     pub fn relative_gradient_norm(&self, g_norm: f64) -> f64 {
@@ -164,15 +158,10 @@ impl WorkingState {
         self.relative_gradient_norm(g_norm) < tol
     }
 
-    /// Near-stationary band (10× the strict KKT tolerance) on the same
-    /// dimensionless residual. Used as a "good-enough" plateau check
-    /// that classifies a fit as `StalledAtValidMinimum` rather than as a
-    /// hard non-convergence. The band is `10 · tol` without a
-    /// floor — a caller asking for `tol = 1e-12` gets a 1e-11 band, not
-    /// the 1e-5 the old `tol.max(1e-6) * 10` formula silently widened it
-    /// to. The 1e-6 floor was masking real convergence regressions
-    /// (e.g. an LM-ridge induced 2.5e-8 bias visible only when the user
-    /// asked for sub-1e-6 precision).
+    /// Near-stationary band, 10 times the strict KKT tolerance, on the same dimensionless residual.
+    /// A plateau inside it is classified as `StalledAtValidMinimum` and not as a hard
+    /// non-convergence. It has no floor, so a caller who asks for `tol = 1e-12` gets a band of
+    /// 1e-11.
     #[inline]
     pub(crate) fn near_stationary_kkt(&self, g_norm: f64, tol: f64) -> bool {
         self.relative_gradient_norm(g_norm) <= tol * 10.0
@@ -273,11 +262,6 @@ pub struct WorkingModelPirlsResult {
     /// absent measurement stays absent rather than borrowing the configured
     /// tolerance as if it had decided something.
     pub final_kkt_tolerance: Option<f64>,
-    /// Levenberg-Marquardt damping coefficient at the last accepted
-    /// inner iter. Used by the REML runtime to seed the next PIRLS call
-    /// at the same outer fit, avoiding 4-6 iters of damping rediscovery
-    /// when the geometry calls for `λ_LM > 1e-6`.
-    pub final_lm_lambda: f64,
     /// Gain ratio (`actual_reduction / predicted_reduction`) at the
     /// last accepted inner iter. `None` when no step was accepted
     /// (rejection-exhausted, MaxIterationsReached without acceptance).
@@ -498,11 +482,6 @@ pub struct PirlsResult {
     pub last_step_halving: usize,
     pub hessian_curvature: HessianCurvatureKind,
     pub exported_laplace_curvature: ExportedLaplaceCurvature,
-    /// Levenberg-Marquardt damping coefficient at the converged inner
-    /// iter. Cached by the REML runtime so the next PIRLS call in the
-    /// same outer optimization can seed `λ_LM` to this value instead
-    /// of cold-starting at `MADSEN_DAMPING_FLOOR`. Mirrors `WorkingModelPirlsResult::final_lm_lambda`.
-    pub final_lm_lambda: f64,
     /// Gain ratio of the last accepted LM step inside this PIRLS solve,
     /// `None` when no step was accepted (e.g. zero-iteration synthesis,
     /// rejection-exhausted, MaxIterations without acceptance). Mirrors
@@ -641,7 +620,6 @@ impl PirlsResult {
             last_step_halving: self.last_step_halving,
             hessian_curvature: self.hessian_curvature,
             exported_laplace_curvature: self.exported_laplace_curvature.clone(),
-            final_lm_lambda: self.final_lm_lambda,
             final_accept_rho: self.final_accept_rho,
             constraint_kkt: self.constraint_kkt.clone(),
             linear_constraints_transformed: self.linear_constraints_transformed.clone(),
@@ -745,7 +723,6 @@ impl PirlsResult {
             last_step_halving: self.last_step_halving,
             hessian_curvature: self.hessian_curvature,
             exported_laplace_curvature: self.exported_laplace_curvature.clone(),
-            final_lm_lambda: self.final_lm_lambda,
             final_accept_rho: self.final_accept_rho,
             constraint_kkt: self.constraint_kkt.clone(),
             linear_constraints_transformed: self.linear_constraints_transformed.clone(),

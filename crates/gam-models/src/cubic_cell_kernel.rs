@@ -114,8 +114,7 @@ impl LocalSpanCubic {
 
 const INV_TWO_PI: f64 = 1.0 / std::f64::consts::TAU;
 
-/// The largest Gauss–Legendre rule a cell is integrated with, and the one the GPU cubic-cell kernel
-/// embeds.
+/// The largest Gauss–Legendre rule a cell is integrated with.
 pub const TERMINAL_GL_ORDER: usize = 384;
 
 /// Nodes of a rule taken at a time. Every rule has a multiple of them.
@@ -130,19 +129,6 @@ fn gl_rule(order: usize) -> &'static CertifiedGaussLegendreRule {
     static RULES: [std::sync::OnceLock<CertifiedGaussLegendreRule>; TERMINAL_GL_ORDER / GL_LANES] =
         [const { std::sync::OnceLock::new() }; TERMINAL_GL_ORDER / GL_LANES];
     RULES[order / GL_LANES - 1].get_or_init(|| gauss_legendre_certified(order))
-}
-
-/// Terminal Gauss–Legendre nodes, for the GPU cubic-cell kernel
-/// (`gpu_kernels/cubic_cell/kernel_src.rs`) to embed as `__constant__` device
-/// memory. Linux-only because the kernel emitter is Linux-only.
-#[cfg(target_os = "linux")]
-pub fn gl_nodes_for_gpu_kernel() -> &'static [f64] {
-    &gl_rule(TERMINAL_GL_ORDER).nodes
-}
-/// Companion weights to [`gl_nodes_for_gpu_kernel`].
-#[cfg(target_os = "linux")]
-pub fn gl_weights_for_gpu_kernel() -> &'static [f64] {
-    &gl_rule(TERMINAL_GL_ORDER).weights
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -195,10 +181,7 @@ pub struct DenestedPartitionCell {
     pub score_span: LocalSpanCubic,
     pub link_span: LocalSpanCubic,
     /// Provenance of the cell's boundaries: a fixed z location (score break
-    /// or ±∞ tail) or a link-knot crossing `z = (τ - a)/b`. Together with
-    /// `(score_span, link_span)` this identifies the cell's two-parameter
-    /// family in `(a, b)` across rows (see
-    /// [`crate::cell_moment_family`]).
+    /// or ±∞ tail) or a link-knot crossing `z = (τ - a)/b`.
     pub left_edge: PartitionEdge,
     pub right_edge: PartitionEdge,
 }
@@ -212,17 +195,6 @@ pub enum PartitionEdge {
     /// A link-knot crossing: the boundary sits at `z = (τ - a)/b` for the
     /// row's `(a, b)`.
     Crossing { tau: f64 },
-}
-
-impl PartitionEdge {
-    /// The boundary's z location at the row scalars `(a, b)`.
-    #[inline]
-    pub(crate) fn z_at(self, a: f64, b: f64) -> f64 {
-        match self {
-            Self::Fixed(z) => z,
-            Self::Crossing { tau } => (tau - a) / b,
-        }
-    }
 }
 
 pub const CELL_MOMENT_INLINE_CAPACITY: usize = 10;

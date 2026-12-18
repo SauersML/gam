@@ -1,6 +1,5 @@
 //! A level of `group(g)` that training never saw is a new draw from the groups. It is predicted as
-//! the model extended by that level predicts it, and its band covers the means of new groups. A
-//! model whose predictor adds no variance per row still gives its band.
+//! the model extended by that level predicts it, and its band covers the means of new groups.
 
 use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;
@@ -152,30 +151,4 @@ fn the_band_of_an_unseen_group_contains_its_slope() {
     }
     eprintln!("[new groups] with slopes a 95 % band covers {covered:.3?} at x = {points:?}");
     assert!(covered.iter().all(|share| (0.88..0.98).contains(share)), "{covered:?}");
-}
-
-/// The law of a fit under inequality constraints takes no further variance, wherever its rows lie.
-#[test]
-fn a_constrained_fit_with_a_measure_jet_term_gives_its_band() {
-    let mut rng = StdRng::seed_from_u64(11);
-    let mut records = Vec::new();
-    for row in 0..160 {
-        let x = f64::from(row) / 159.0;
-        let z: f64 = rng.random();
-        let noise: f64 = StandardNormal.sample(&mut rng);
-        let y = (6.0 * x).sin() + 2.0 * z + 0.3 * noise;
-        records.push(vec![y.to_string(), x.to_string(), z.to_string()].into());
-    }
-    let formula = "y ~ mjs(x, centers=12) + s(z, shape=monotone_increasing)";
-    let model = saved("gaussian", formula, &["y", "x", "z"], records);
-    let geometry = model.fit_result.as_ref().and_then(|fit| fit.geometry.as_ref());
-    assert!(geometry.is_some_and(|geometry| geometry.constrained_posterior.is_some()));
-    // The last row lies far outside the data.
-    let points = [[0.2, 0.5], [0.8, 0.1], [3.0, 0.5]];
-    let row = predicted(&model, &points, Some(0.95));
-    let edge = |name: &str| row.column(name).expect("a band has edges").to_vec();
-    let (lower, upper) = (edge("posterior_mean_lower"), edge("posterior_mean_upper"));
-    for (lower, upper) in lower.iter().zip(&upper) {
-        assert!(lower < upper && (upper - lower).is_finite(), "{lower} {upper}");
-    }
 }

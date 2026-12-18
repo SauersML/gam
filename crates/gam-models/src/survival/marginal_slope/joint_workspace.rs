@@ -1,6 +1,5 @@
 //! The joint-Hessian workspace of the composed frames and the ψ workspace of every single-slope
-//! frame. Every derivative in them is one call of [`RowComposition`] under the row measure of the
-//! workspace's options.
+//! frame. Every derivative in them is one call of [`RowComposition`].
 
 use super::*;
 use gam_problem::{DenseMatrixHyperOperator, HyperOperator};
@@ -9,7 +8,6 @@ pub(crate) struct SurvivalMarginalSlopePsiWorkspace {
     family: SurvivalMarginalSlopeFamily,
     block_states: Vec<ParameterBlockState>,
     hyper_layout: crate::custom_family::CustomFamilyHyperLayout,
-    options: BlockwiseFitOptions,
 }
 
 /// The joint terms at one coefficient state from one pass over the rows, and the state their
@@ -18,21 +16,18 @@ pub(crate) struct SurvivalMarginalSlopeExactNewtonJointHessianWorkspace {
     family: SurvivalMarginalSlopeFamily,
     block_states: Vec<ParameterBlockState>,
     joint: JointTerms,
-    options: BlockwiseFitOptions,
 }
 
 impl SurvivalMarginalSlopeExactNewtonJointHessianWorkspace {
     pub(crate) fn new(
         family: SurvivalMarginalSlopeFamily,
         block_states: Vec<ParameterBlockState>,
-        options: BlockwiseFitOptions,
     ) -> Result<Self, String> {
-        let joint = family.row_composition(&block_states)?.joint(&options)?;
+        let joint = family.row_composition(&block_states)?.joint()?;
         Ok(Self {
             family,
             block_states,
             joint,
-            options,
         })
     }
 }
@@ -62,7 +57,7 @@ impl ExactNewtonJointHessianWorkspace for SurvivalMarginalSlopeExactNewtonJointH
         let terms = self
             .family
             .row_composition(&self.block_states)?
-            .axis_terms(JointAxis::Coefficients(d_beta_flat), &self.options)?;
+            .axis_terms(JointAxis::Coefficients(d_beta_flat))?;
         Ok(terms.map(|(_, _, hessian)| hessian))
     }
 
@@ -72,7 +67,7 @@ impl ExactNewtonJointHessianWorkspace for SurvivalMarginalSlopeExactNewtonJointH
     ) -> Result<Vec<Option<Arc<dyn HyperOperator>>>, String> {
         let axes: Vec<_> = d_beta_flats.iter().map(JointAxis::Coefficients).collect();
         let composition = self.family.row_composition(&self.block_states)?;
-        let Some(terms) = composition.terms(&axes, &self.options)? else {
+        let Some(terms) = composition.terms(&axes)? else {
             return Ok(vec![None; axes.len()]);
         };
         let operator = |(_, _, matrix): JointTerms| -> Option<Arc<dyn HyperOperator>> {
@@ -84,7 +79,7 @@ impl ExactNewtonJointHessianWorkspace for SurvivalMarginalSlopeExactNewtonJointH
     fn directional_derivative_all_axes(&self) -> Result<Option<Vec<Array2<f64>>>, String> {
         self.family
             .row_composition(&self.block_states)?
-            .sweep(&[], &self.options)
+            .sweep(&[])
     }
 
     fn second_directional_derivative(
@@ -96,7 +91,7 @@ impl ExactNewtonJointHessianWorkspace for SurvivalMarginalSlopeExactNewtonJointH
         let terms = self
             .family
             .row_composition(&self.block_states)?
-            .pair_terms(axes, &self.options)?;
+            .pair_terms(axes)?;
         Ok(terms.map(|(_, _, hessian)| hessian))
     }
 
@@ -109,7 +104,7 @@ impl ExactNewtonJointHessianWorkspace for SurvivalMarginalSlopeExactNewtonJointH
     ) -> Result<Option<Array1<f64>>, String> {
         self.family
             .row_composition(&self.block_states)?
-            .second_correction_traces(factor, second_modes, directions, pairs, &self.options)
+            .second_correction_traces(factor, second_modes, directions, pairs)
             .map(Some)
     }
 }
@@ -119,14 +114,12 @@ impl SurvivalMarginalSlopePsiWorkspace {
         family: SurvivalMarginalSlopeFamily,
         block_states: Vec<ParameterBlockState>,
         hyper_layout: crate::custom_family::CustomFamilyHyperLayout,
-        options: BlockwiseFitOptions,
     ) -> Result<Self, String> {
         family.family_hyper.validate_layout(&hyper_layout)?;
         Ok(Self {
             family,
             block_states,
             hyper_layout,
-            options,
         })
     }
 
@@ -165,12 +158,12 @@ impl SurvivalMarginalSlopePsiWorkspace {
     /// `∂_ψ` of the joint Hessian's derivative along every coefficient axis.
     pub(crate) fn hessian_drifts(&self, psi_index: usize) -> Result<Option<Vec<Array2<f64>>>, String> {
         if let Some(axis) = self.axis(psi_index)? {
-            return self.composition()?.sweep(&[axis], &self.options);
+            return self.composition()?.sweep(&[axis]);
         }
         unit_vectors(block_slices(&self.family, &self.block_states).total)
             .map(|direction| {
                 self.family
-                    .sigma_joint_hessian_drift(&self.block_states, &direction, &self.options)
+                    .sigma_joint_hessian_drift(&self.block_states, &direction)
             })
             .collect::<Result<Vec<_>, _>>()
             .map(Some)
@@ -185,12 +178,12 @@ impl SurvivalMarginalSlopePsiWorkspace {
         let Some(axis) = self.axis(psi_index)? else {
             return self
                 .family
-                .sigma_joint_hessian_drift(&self.block_states, d_beta_flat, &self.options)
+                .sigma_joint_hessian_drift(&self.block_states, d_beta_flat)
                 .map(Some);
         };
         let terms = self
             .composition()?
-            .pair_terms([axis, JointAxis::Coefficients(d_beta_flat)], &self.options)?;
+            .pair_terms([axis, JointAxis::Coefficients(d_beta_flat)])?;
         Ok(terms.map(|(_, _, hessian)| hessian))
     }
 
@@ -207,22 +200,20 @@ impl SurvivalMarginalSlopePsiWorkspace {
         {
             Some(SurvivalMarginalSlopeFamilyHyperAxis::Baseline(axis)) => self
                 .family
-                .baseline_contracted_trace_hessian_psi_with_options(
+                .baseline_contracted_trace_hessian_psi(
                     &self.block_states,
                     axis,
                     weight,
                     direction,
-                    &self.options,
                 ),
             None => self
                 .family
-                .design_contracted_trace_hessian_psi_with_options(
+                .design_contracted_trace_hessian_psi(
                     &self.block_states,
                     self.hyper_layout.design_derivative_blocks(),
                     psi_index,
                     weight,
                     direction,
-                    &self.options,
                 ),
             Some(SurvivalMarginalSlopeFamilyHyperAxis::LogSigma) => Ok(None),
         }
@@ -244,8 +235,8 @@ impl ExactNewtonJointPsiWorkspace for SurvivalMarginalSlopePsiWorkspace {
         psi_index: usize,
     ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
         let terms = match self.axis(psi_index)? {
-            Some(axis) => self.composition()?.axis_terms(axis, &self.options)?,
-            None => Some(self.family.sigma_joint_terms(&self.block_states, false, &self.options)?),
+            Some(axis) => self.composition()?.axis_terms(axis)?,
+            None => Some(self.family.sigma_joint_terms(&self.block_states, false)?),
         };
         Ok(terms.map(first_order_psi_terms))
     }
@@ -260,7 +251,7 @@ impl ExactNewtonJointPsiWorkspace for SurvivalMarginalSlopePsiWorkspace {
         if axes.is_empty() {
             return Ok(Some(Vec::new()));
         }
-        let terms = self.composition()?.terms(&axes, &self.options)?;
+        let terms = self.composition()?.terms(&axes)?;
         Ok(terms.map(|terms| terms.into_iter().map(first_order_psi_terms).collect()))
     }
 
@@ -271,11 +262,10 @@ impl ExactNewtonJointPsiWorkspace for SurvivalMarginalSlopePsiWorkspace {
     ) -> Result<Option<ExactNewtonJointPsiSecondOrderTerms>, String> {
         let terms = match (self.axis(psi_i)?, self.axis(psi_j)?) {
             (None, None) => {
-                Some(self.family.sigma_joint_terms(&self.block_states, true, &self.options)?)
+                Some(self.family.sigma_joint_terms(&self.block_states, true)?)
             }
             _ => self.composition()?.pair_terms(
                 [self.composed_axis(psi_i)?, self.composed_axis(psi_j)?],
-                &self.options,
             )?,
         };
         Ok(terms.map(|(objective_psi_psi, score_psi_psi, hessian_psi_psi)| {
@@ -323,7 +313,7 @@ impl ExactNewtonJointPsiWorkspace for SurvivalMarginalSlopePsiWorkspace {
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Vec<Array2<f64>>>, String> {
         let axes = [self.composed_axis(psi_index)?, JointAxis::Coefficients(d_beta_flat)];
-        self.composition()?.sweep(&axes, &self.options)
+        self.composition()?.sweep(&axes)
     }
 
     fn contracted_trace_hessian_psi_axes(&self) -> Result<Vec<usize>, String> {
@@ -381,22 +371,20 @@ impl ExactNewtonJointPsiWorkspace for SurvivalMarginalSlopePsiWorkspace {
                 Some(SurvivalMarginalSlopeFamilyHyperAxis::Baseline(other_axis)),
             ) => self
                 .family
-                .baseline_contracted_trace_hessian_psi_pair_with_options(
+                .baseline_contracted_trace_hessian_psi_pair(
                     &self.block_states,
                     axis,
                     other_axis,
                     weight,
-                    &self.options,
                 ),
             (None, None) => self
                 .family
-                .design_contracted_trace_hessian_psi_pair_with_options(
+                .design_contracted_trace_hessian_psi_pair(
                     &self.block_states,
                     self.hyper_layout.design_derivative_blocks(),
                     psi_i,
                     psi_j,
                     weight,
-                    &self.options,
                 ),
             _ => Ok(None),
         }
@@ -408,6 +396,6 @@ impl ExactNewtonJointPsiWorkspace for SurvivalMarginalSlopePsiWorkspace {
         psi_j: usize,
     ) -> Result<Option<Vec<Array2<f64>>>, String> {
         let axes = [self.composed_axis(psi_i)?, self.composed_axis(psi_j)?];
-        self.composition()?.sweep(&axes, &self.options)
+        self.composition()?.sweep(&axes)
     }
 }

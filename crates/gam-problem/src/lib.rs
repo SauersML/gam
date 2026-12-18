@@ -51,6 +51,7 @@ pub mod saved_model;
 // naming its path (#2601).
 pub mod serde_finite;
 pub mod laplace_sampler_contract;
+pub mod row_reduction;
 #[cfg(test)]
 mod projected_factor_cache_tests;
 mod seeding;

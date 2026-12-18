@@ -33,6 +33,8 @@ use gam_test_support::rng::TestRng;
 use ndarray::Array2;
 
 const N: usize = 3_000;
+/// Rows of the test that holds a saved law against itself, where their number means nothing.
+const FEW: usize = 600;
 /// Planted per-score slopes on the probit survival index.
 const SLOPES: [f64; 2] = [1.1, 0.9];
 /// Marginal probit index at `t = 1`, and its drift per unit `log t`.
@@ -80,23 +82,23 @@ fn marginal_survival(alpha: f64, x: f64, plant: &dyn Fn(f64, f64) -> f64) -> f64
 /// Simulate `S(t | x, z) = Φ(−(α(t, x) + bᵀz))` with the anchor `α(t, x)` that makes
 /// the marginal survival `Φ(−q(t))` at every `x`: `q(t)·c(x)` for Gaussian scores.
 fn build_fixture(seed: u64) -> Fixture {
-    build_fixture_with(seed, |e, _| e)
+    build_fixture_with(N, seed, |e, _| e)
 }
 
 /// [`build_fixture`] with the first score's standard-normal innovation mapped
 /// through `plant` at its `x`, and the outcome simulated on the scores as planted.
-fn build_fixture_with(seed: u64, plant: impl Fn(f64, f64) -> f64) -> Fixture {
+fn build_fixture_with(n: usize, seed: u64, plant: impl Fn(f64, f64) -> f64) -> Fixture {
     let headers = ["time", "event", "x", "x2", "z0", "z1"]
         .iter()
         .map(|name| name.to_string())
         .collect::<Vec<_>>();
     let mut rng = TestRng::new(seed);
-    let mut rows = Vec::with_capacity(N);
-    let mut times = Vec::with_capacity(N);
-    let mut xs = Vec::with_capacity(N);
-    let mut scores = Vec::with_capacity(N);
-    let mut survival = Vec::with_capacity(N);
-    for _ in 0..N {
+    let mut rows = Vec::with_capacity(n);
+    let mut times = Vec::with_capacity(n);
+    let mut xs = Vec::with_capacity(n);
+    let mut scores = Vec::with_capacity(n);
+    let mut survival = Vec::with_capacity(n);
+    for _ in 0..n {
         let x = 2.0 * rng.unit() - 1.0;
         let radius = (-2.0 * rng.unit().ln()).sqrt();
         let angle = std::f64::consts::TAU * rng.unit();
@@ -345,7 +347,7 @@ fn declared_on_planted_scores(
     ),
     String,
 > {
-    let fixture = build_fixture_with(seed, |e, _| plant(e));
+    let fixture = build_fixture_with(N, seed, |e, _| plant(e));
     let result = fit_from_formula(
         "Surv(time, event) ~ 1",
         &fixture.data,
@@ -475,7 +477,7 @@ fn a_gaussian_declaration_on_a_skewed_k2_score_is_refused_beyond_noise_2968() {
 #[test]
 fn joint_law_is_persisted_and_replayed_at_prediction_2929() {
     install();
-    let fixture = build_fixture(0x2929_0000_0002);
+    let fixture = build_fixture_with(FEW, 0x2929_0000_0002, |e, _| e);
     let config = config("global-empirical");
     let formula = "Surv(time, event) ~ x + x2";
     let fitted = fit(&fixture.data, formula, &config);
@@ -505,7 +507,7 @@ fn joint_law_is_persisted_and_replayed_at_prediction_2929() {
     let mut factor = Array2::<f64>::zeros((k, k));
     let mut worst_gap = 0.0_f64;
     let mut worst_roundtrip = 0.0_f64;
-    for row in 0..N {
+    for row in 0..FEW {
         match law.conditional.as_ref() {
             Some(model) => model
                 .factor_into(fitted.marginal_design.row(row), &mut factor)
@@ -566,7 +568,7 @@ fn joint_law_is_persisted_and_replayed_at_prediction_2929() {
         );
     }
     eprintln!(
-        "[2929 replay] n={N} nodes={} conditional transport={} | max |η̂_saved − anchor of the \
+        "[2929 replay] n={FEW} nodes={} conditional transport={} | max |η̂_saved − anchor of the \
          persisted law| = {worst_gap:.3e} | max |η̂_saved − η̂_json_roundtrip| = {worst_roundtrip:.3e}",
         law.residual_nodes.len(),
         law.conditional.is_some(),
@@ -596,7 +598,7 @@ fn the_default_certifies_the_joint_law_a_moving_score_follows_2949() {
     install();
     let formula = "Surv(time, event) ~ x + x2";
     let moving = |seed: u64, plant: &dyn Fn(f64, f64) -> f64| {
-        let mut fixture = build_fixture_with(seed, plant);
+        let mut fixture = build_fixture_with(N, seed, plant);
         for row in 0..N {
             fixture.data.values[[row, 4]] = 0.6 * fixture.x[row] + 0.8 * fixture.scores[row][0];
         }

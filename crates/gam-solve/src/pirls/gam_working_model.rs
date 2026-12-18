@@ -275,14 +275,11 @@ impl<'a> GamWorkingModel<'a> {
         }
     }
 
-    /// Build (once) and return the β-independent Firth/Jeffreys design factor for
-    /// the current coordinate design (#1575). The factor is materialized in the
-    /// SAME coefficient basis the inner objective is optimized in — transformed
-    /// (`x_transformed`/`X·Qs`) when a reparameterization is in effect, original
-    /// otherwise — exactly as the previous per-iteration diagnostics path. It is
-    /// memoized on the working model and reused across the inner Newton
-    /// iterations of this solve, since the design and prior weights are constant
-    /// for the model's lifetime.
+    /// Build once and return the Firth/Jeffreys design factor for the current coordinate design
+    /// (#1575), in the coefficient basis the inner objective is optimized in: transformed
+    /// (`x_transformed` or `X·Qs`) when a reparameterization is in effect, original otherwise.
+    /// Design and prior weights are constant for the model's lifetime, so the inner Newton
+    /// iterations share it.
     fn ensure_firth_design_factor(&mut self) -> Result<Arc<FirthDesignFactor>, EstimationError> {
         if let Some(factor) = &self.firth_design_factor {
             return Ok(factor.clone());
@@ -807,25 +804,16 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
                     self.workspace.eta_buf.view(),
                 )?;
             self.last_firth_hessian = Some(firth_hessian);
-            // Turn the Jeffreys linear-predictor score `g_i = ∂Φ/∂η_i =
-            // ½ w'_i h_diag_i` into a working-response shift. PIRLS forms its
-            // score as `Xᵀ W (η − z)` with the SAME score weights
-            // `W_i = lastweights_i`, so the shift `Δ_i = g_i / W_i` adds exactly
-            // `Σ_i W_i Δ_i x_i = Xᵀ g = ∂Φ/∂β` — the Jeffreys score the
-            // objective value `−Φ` and the curvature `HΦ` differentiate.
+            // Turn the Jeffreys linear-predictor score `g_i = ∂Φ/∂η_i = ½ w'_i h_diag_i` into a
+            // shift of the working response. P-IRLS forms its score as `Xᵀ W (η − z)` with
+            // `W_i = lastweights_i`, so the shift `Δ_i = g_i / W_i` adds exactly `Xᵀ g = ∂Φ/∂β`,
+            // the score of the value `−Φ` and the curvature `HΦ`.
             //
-            // `W_i` is the prior-weighted Fisher weight `a_i w_i`, while
-            // `h_diag_i` already carries `a_i` once through the operator's
-            // `A^{1/2} X` design. A shift divided by the family weight `w_i`
-            // alone therefore scaled row i's Jeffreys score by `a_i` a second
-            // time: harmless for unit weights, but under any other prior weight
-            // the score no longer matched `Φ`, the Newton step stopped being a
-            // descent direction for the Firth-penalized objective, and the LM
-            // step search exhausted at every ρ. Dividing by the score weight
-            // itself keeps one prior weight per row, so a weight-2 row is
-            // exactly a duplicated row. For the canonical logit `Δ_i` is the
-            // historical `h_i (½ − μ_i)/w_i`; for probit / cloglog it carries
-            // the non-canonical `w'_i/w_i`.
+            // `W_i` is the prior-weighted Fisher weight `a_i w_i`, and `h_diag_i` already carries
+            // `a_i` once through the operator's design `A^{1/2} X`. Divided by the family weight
+            // `w_i` alone, row i's score would be scaled by `a_i` twice and would no longer be the
+            // score of `Φ`. This way a row of weight 2 is exactly a duplicated row. For the
+            // canonical logit `Δ_i` is `h_i (½ − μ_i)/w_i`.
             ndarray::Zip::from(&mut self.lastz)
                 .and(&eta_score)
                 .and(&self.lastweights)
@@ -1058,18 +1046,10 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
             )?;
             Ok(())
         } else {
-            // #2273 — the assembled Hessian is `XᵀWX + S`, which omits `HΦ`, so
-            // the direction has to be solved from the objective's own curvature.
-            // The root branch above folds `HΦ` in by congruence; this branch
-            // used to drop it, and dropping it is not a small error: with the
-            // Jeffreys score in the gradient and no Jeffreys curvature in the
-            // system, the iteration is not Newton for any objective and
-            // contracts LINEARLY. Measured on the issue's n=6 exactly-separated
-            // probit fixture — the branch every non-canonical binomial link
-            // reaches, because `Observed != Fisher` there — 23 iterations at a
-            // ratio of 0.4937 per step to `‖g‖ = 4.3e-7`, ending in
-            // `StalledAtValidMinimum` and a refused fit, at a β̂ that an
-            // independent reference confirms is the right one.
+            // The assembled Hessian is `XᵀWX + S` without `HΦ`, so the direction is solved from the
+            // objective's own curvature, as the root branch above does by congruence (#2273). With
+            // the Jeffreys score in the gradient and no Jeffreys curvature in the system the
+            // iteration is Newton for no objective and contracts only linearly.
             let curvature = objective_curvature_for_direction(
                 regularized_hessian,
                 self.objective_hessian_matrix_correction(),

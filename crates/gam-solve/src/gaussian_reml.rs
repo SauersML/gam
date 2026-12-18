@@ -6411,6 +6411,18 @@ mod tests {
         Edf,
     }
 
+    impl ForwardScalar {
+        fn of(self, fit: &GaussianRemlMultiResult) -> f64 {
+            match self {
+                Self::Lambda => fit.lambda,
+                Self::RemlScore => fit.reml_score,
+                Self::Coefficient(row, col) => fit.coefficients[[row, col]],
+                Self::Fitted(row, col) => fit.fitted[[row, col]],
+                Self::Edf => fit.edf,
+            }
+        }
+    }
+
     fn finite_difference_design() -> Array2<f64> {
         Array2::from_shape_fn((20, 5), |(row, col)| {
             let t = (row as f64 - 9.5) / 10.0;
@@ -6589,13 +6601,7 @@ mod tests {
             None,
         )
         .ok()?;
-        Some(match target {
-            ForwardScalar::Lambda => fit.lambda,
-            ForwardScalar::RemlScore => fit.reml_score,
-            ForwardScalar::Coefficient(row, col) => fit.coefficients[[row, col]],
-            ForwardScalar::Fitted(row, col) => fit.fitted[[row, col]],
-            ForwardScalar::Edf => fit.edf,
-        })
+        Some(target.of(&fit))
     }
 
     fn one_hot_objective(
@@ -7034,36 +7040,42 @@ mod tests {
             ForwardScalar::Fitted(4, 0),
             ForwardScalar::Edf,
         ];
-        for target in targets {
+        // One fit at a shifted table gives all targets, so the fits of one direction are kept.
+        let differences = |shifted: &dyn Fn(f64) -> [Array2<f64>; 2], weight_step: f64| {
+            let mut fits = std::collections::HashMap::new();
+            targets.map(|target| {
+                adaptive_central_difference(|delta| {
+                    let fit = fits.entry(delta.to_bits()).or_insert_with(|| {
+                        let [x, y] = shifted(delta);
+                        let weights = &weights + &(&w_direction * (weight_step * delta));
+                        gaussian_reml_multi_closed_form_with_cache(
+                            x.view(),
+                            y.view(),
+                            penalty.view(),
+                            Some(weights.view()),
+                            Some(0.85),
+                            None,
+                        )
+                        .expect("finite-difference forward fit")
+                    });
+                    target.of(fit)
+                })
+            })
+        };
+        let by_x = differences(&|delta| [&x + &(&x_direction * delta), y.clone()], 0.0);
+        let by_y = differences(&|delta| [x.clone(), &y + &(&y_direction * delta)], 0.0);
+        let by_weight = differences(&|_| [x.clone(), y.clone()], 1.0);
+        for (k, target) in targets.into_iter().enumerate() {
             let backward =
                 one_hot_backward(x.view(), y.view(), penalty.view(), weights.view(), target);
-            let fd_x = adaptive_central_difference(|delta| {
-                let candidate = &x + &(&x_direction * delta);
-                one_hot_objective(candidate.view(), y.view(), penalty.view(), weights.view(), target)
-            });
-            assert_fd_close(
-                &format!("p>n target={target:?} X direction"),
-                (&backward.grad_x * &x_direction).sum(),
-                fd_x,
-            );
-            let fd_y = adaptive_central_difference(|delta| {
-                let candidate = &y + &(&y_direction * delta);
-                one_hot_objective(x.view(), candidate.view(), penalty.view(), weights.view(), target)
-            });
-            assert_fd_close(
-                &format!("p>n target={target:?} y direction"),
-                (&backward.grad_y * &y_direction).sum(),
-                fd_y,
-            );
-            let fd_w = adaptive_central_difference(|delta| {
-                let candidate = &weights + &(&w_direction * delta);
-                one_hot_objective(x.view(), y.view(), penalty.view(), candidate.view(), target)
-            });
-            assert_fd_close(
-                &format!("p>n target={target:?} weight direction"),
-                backward.grad_weights.dot(&w_direction),
-                fd_w,
-            );
+            for (what, analytic, difference) in [
+                ("X", (&backward.grad_x * &x_direction).sum(), by_x[k]),
+                ("y", (&backward.grad_y * &y_direction).sum(), by_y[k]),
+                ("weight", backward.grad_weights.dot(&w_direction), by_weight[k]),
+            ] {
+                let label = format!("p>n target={target:?} {what} direction");
+                assert_fd_close(&label, analytic, difference);
+            }
         }
     }
 

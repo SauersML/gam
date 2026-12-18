@@ -1090,7 +1090,6 @@ mod tests {
             max_iterations: 100,
             convergence_tolerance: 1e-8,
             firth_bias_reduction: false,
-            initial_lm_lambda: None,
         };
 
         fit_model_for_fixed_rho(
@@ -2588,7 +2587,6 @@ mod tests {
             max_iterations: 100,
             convergence_tolerance: 1e-8,
             firth_bias_reduction: false,
-            initial_lm_lambda: None,
         };
 
         let (result, _) = fit_model_for_fixed_rho(
@@ -2708,7 +2706,6 @@ mod tests {
             max_iterations: 200,
             convergence_tolerance: 1e-8,
             firth_bias_reduction: false,
-            initial_lm_lambda: None,
         };
 
         let err = fit_model_for_fixed_rho(
@@ -2776,7 +2773,6 @@ mod tests {
                 max_iterations: 100,
                 convergence_tolerance: 1e-8,
                 firth_bias_reduction: false,
-                initial_lm_lambda: None,
             }
         };
         let phi = 0.7;
@@ -3343,7 +3339,6 @@ mod root_cause_tests {
                 a: array![[1.0]],
                 b: array![0.0],
             }),
-            initial_lm_lambda: None,
         };
 
         let summary =
@@ -3530,7 +3525,6 @@ mod root_cause_tests {
             firth_bias_reduction: false,
             coefficient_lower_bounds: None,
             linear_constraints: None,
-            initial_lm_lambda: None,
         };
         for start in [0.0_f64, -0.5, 3.0] {
             let initial_curvature = 3.0 * start * start - 1.0;
@@ -3596,7 +3590,6 @@ mod root_cause_tests {
             firth_bias_reduction: false,
             coefficient_lower_bounds: None,
             linear_constraints: None,
-            initial_lm_lambda: None,
         };
 
         let result =
@@ -3632,7 +3625,6 @@ mod root_cause_tests {
             firth_bias_reduction: false,
             coefficient_lower_bounds: None,
             linear_constraints: None,
-            initial_lm_lambda: None,
         };
 
         let result =
@@ -3660,7 +3652,6 @@ mod root_cause_tests {
             firth_bias_reduction: false,
             coefficient_lower_bounds: None,
             linear_constraints: None,
-            initial_lm_lambda: None,
         };
 
         let result =
@@ -3690,7 +3681,6 @@ mod root_cause_tests {
                 a: array![[1.0]],
                 b: array![-100.0],
             }),
-            initial_lm_lambda: None,
         };
 
         let result =
@@ -3723,7 +3713,6 @@ mod root_cause_tests {
             firth_bias_reduction: false,
             coefficient_lower_bounds: None,
             linear_constraints: None,
-            initial_lm_lambda: None,
         };
 
         let result =
@@ -3793,7 +3782,6 @@ mod root_cause_tests {
             max_iterations: 100,
             convergence_tolerance: 1e-8,
             firth_bias_reduction: false,
-            initial_lm_lambda: None,
         };
         // The Gram belongs to a given start, and only a solve that begins there reads it.
         let start = Coefficients::new(start_coefficients(
@@ -3929,7 +3917,6 @@ mod root_cause_tests {
             max_iterations: 100,
             convergence_tolerance: 1e-8,
             firth_bias_reduction: false,
-            initial_lm_lambda: None,
         };
         let w = Array1::ones(n);
         let offset = Array1::zeros(n);

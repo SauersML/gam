@@ -24,7 +24,7 @@ use super::{
 };
 use crate::estimate::EstimationError;
 use crate::loop_guard::{
-    FlatStreak, IterationBound, LoopVerdict, MADSEN_DAMPING_CAP, MADSEN_DAMPING_FLOOR,
+    FlatStreak, IterationBound, LoopVerdict, MADSEN_DAMPING_FLOOR,
     RejectEscalator,
 };
 use faer::Side;
@@ -833,15 +833,11 @@ where
         penalized_objective_value(state, dev_scale, options.firth_bias_reduction)
     };
 
-    // Initial Levenberg-Marquardt damping. A caller's `initial_lm_lambda` hint
-    // (the damping a previous solve ended on) is clamped into the window the
-    // arithmetic resolves, `MADSEN_DAMPING_FLOOR ..= MADSEN_DAMPING_CAP`; with
-    // no hint the loop tries the undamped Newton step first and damps only
-    // when a step is rejected.
-    let mut lambda = options
-        .initial_lm_lambda
-        .map(|v| v.clamp(MADSEN_DAMPING_FLOOR, MADSEN_DAMPING_CAP))
-        .unwrap_or(MADSEN_DAMPING_FLOOR);
+    // Every solve tries the undamped Newton step first and damps only when a step is rejected.
+    // The damping an earlier solve ended on says nothing about this one: at an optimum a trial
+    // is rejected on rounding alone, and a damping raised by many such solves in a row holds
+    // the next one where it starts.
+    let mut lambda = MADSEN_DAMPING_FLOOR;
     let lm_max_attempts = options.max_step_halving.max(1);
     // Convergence is decided by `WorkingState::certifies_kkt` /
     // `WorkingState::near_stationary_kkt` on the dimensionless residual
@@ -905,25 +901,15 @@ where
         // about where the final iterate sits.
         let mut feasibility_witness_this_iter: Option<FeasibilityWitness> = None;
         let curvature_start = std::time::Instant::now();
-        // The previous iter's LM accept path computed `accepted_state` via
-        // `evaluate_candidate(candidate_beta, state.hessian_curvature)` and
-        // stored it as `final_state`. The new iter starts at exactly that
-        // candidate_beta (line `beta = candidate_beta` in the accept branch),
-        // and the working model's `last_*` buffers (eta, mu, weights, ...)
-        // are already populated at this beta. Rebuilding the curvature here
-        // would reproduce identical numbers at the cost of a full sweep
-        // (XᵀWX assembly + PD ridge + gradient) — measured 23 s / iter on
-        // the large-scale duchon60 lane (n=320 K, p_eff=42), where it doubled
-        // wall-clock per iter on top of the candidate eval that already paid
-        // the same cost. Reuse `final_state` only when the cached curvature
-        // kind, Firth mode and exact coefficient bits match what this iter requests; the Hessian depends on
-        // the working weights/linearization point, so curvature kind alone is
-        // not a sufficient freshness predicate.
-        // Otherwise fall through to the rebuild path.
-        // Smoothing ρ/λ and penalty structure are fixed for this PIRLS call;
-        // outer REML constructs a new working model when they change.
-        // Iter 1 always rebuilds because no prior accept has populated
-        // `final_state`.
+        // The accept path of the previous iteration evaluated its candidate and stored it as
+        // `final_state`, and this iteration starts at exactly that candidate, with the working
+        // model's `last_*` buffers filled at it. Rebuilding the curvature would give identical
+        // numbers for another full sweep, so the state is reused.
+        //
+        // The Hessian depends on the working weights, so the curvature kind alone doesn't show that
+        // the state is fresh: kind, Firth mode and the exact bits of the coefficients must match.
+        // Otherwise, and in the first iteration, it is rebuilt. ρ and the penalty structure are
+        // fixed for this P-IRLS call.
         let requested_cache_key =
             PirlsAcceptedStateCacheKey::requested(&beta, preferred_curvature, options);
         let cached_state_matches = iter > 1
@@ -1018,14 +1004,7 @@ where
         // branch a pass takes. Distinct from the reject escalator by design;
         // see the loop_guard module docs.
         let mut lm_bound = IterationBound::new(lm_max_attempts);
-        // Snapshot the LM trajectory's starting λ for the
-        // `[PIRLS lm-trajectory]` log emitted at iter-end. This is what
-        // the runtime-layer adaptive clamp (commit 43be42be) selected for
-        // this iter, and the iter-end final λ (after Madsen accept-side
-        // shrink/expand) reveals how the LM trajectory moved this iter.
-        // Aggregating start→final ratios across a fit tells us whether
-        // the textbook LM updates (commits 58ae42d1, d37626e6) are
-        // actually moving λ in useful directions at large scale.
+        // The damping this iteration starts from, for the `[PIRLS lm-trajectory]` log at its end.
         let lm_start_lambda = lambda;
         // Track the gain ratio of the accepted step. Aggregating ρ
         // accepted across iters tells us whether the LM model is
@@ -1405,14 +1384,11 @@ where
                         } else if should_check_exact_nd
                             && !has_explicit_constraints
                         {
-                            // Certify the accepted state itself.  The root
-                            // solve used to produce this LM step described the
-                            // pre-step state and cannot be carried across the
-                            // coefficient update.  Models that retain an
-                            // augmented least-squares root recompute the bare
-                            // decrement here without ever forming the
-                            // cancellation-prone coefficient gradient; other
-                            // models use the assembled exact Hessian solve.
+                            // Certify the accepted state itself: the root solve behind this step
+                            // described the state before it. Models that keep an augmented
+                            // least-squares root compute the bare decrement here without forming
+                            // the coefficient gradient, whose terms cancel; other models use the
+                            // exact assembled Hessian.
                             let curvature_correction =
                                 model.objective_hessian_matrix_correction().cloned();
                             model
@@ -1520,35 +1496,18 @@ where
                             break 'pirls_loop;
                         }
 
-                        // Once the objective reduction is below its own
-                        // floating-point resolution, the gain ratio has no
-                        // information left with which to choose an LM radius.
-                        // Continuing from here can only accept neutral,
-                        // ever-more-damped steps: beta barely moves, the exact
-                        // decrement stays above the strict certificate, and the
-                        // loop can burn its entire iteration budget repeating
-                        // the same state. The beta-precision fixed-point fit in
-                        // #2616 exposed exactly that failure (295 identical
-                        // iterations after the first zero-reduction step).
+                        // Below the objective's own floating-point resolution the gain ratio has
+                        // nothing left to choose a damping with. Going on would only accept
+                        // neutral, ever more damped steps until the budget is gone (#2616).
                         //
-                        // A finite exact decrement proves that the bare
-                        // coefficient Hessian is available. Hand that state to
-                        // the bounded undamped Newton refinement below, whose
-                        // acceptance requires BOTH non-increasing objective and
-                        // strictly smaller stationarity. If refinement cannot
-                        // certify the mode, this non-converged status survives;
-                        // the handoff itself never mints convergence.
+                        // A finite exact decrement proves that the bare coefficient Hessian is
+                        // available. The state then goes to the bounded undamped Newton refinement
+                        // below, which accepts only a step with a non-increasing objective and a
+                        // strictly smaller stationarity. If it can't certify the mode, this
+                        // non-converged status stays; the handoff itself never claims convergence.
                         //
-                        // The handoff used to be refused whenever an inequality
-                        // was active, and a constrained plateau then had no exit
-                        // at all: the sample of
-                        // `convex_shape_smooth_does_not_park_in_linear_corner_at_collapsing_k`
-                        // sat at `lm_lambda = 1e-9` with `Δdev ∈ {0, −8.9e-16}`
-                        // for every one of its 300 iterations, 4 of 18 rows
-                        // active, and left with a stationarity residual of
-                        // 7.9e-8 against a 4.6e-9 certificate. The refinement
-                        // now steps on the active face, so the plateau hands
-                        // over regardless of the active set.
+                        // The active set doesn't matter: the refinement steps on the active face,
+                        // and without it a constrained plateau would have no exit.
                         if numerical_plateau
                             && exact_decrement_sq.is_some()
                         {
@@ -1834,24 +1793,15 @@ where
                 other_total.as_secs_f64(),
             );
         }
-        // Per-iter LM trajectory: validates that the textbook Madsen
-        // accept (commit 58ae42d1) and reject (d37626e6) updates plus
-        // the runtime adaptive λ clamp (43be42be) are moving the trust
-        // region in useful directions.
-        //   start_lambda  : λ at iter start (after runtime adaptive
-        //                   clamp; matches PIRLS's own safety clamp)
-        //   final_lambda  : λ written for the next iter (after Madsen
-        //                   accept-side shrink/expand, OR last
-        //                   loop_lambda if rejection-exhausted)
-        //   ratio         : final/start, log10 — distribution tells
-        //                   us the per-iter trust-region trajectory.
-        //                   Healthy Newton: ratio < 0 (shrink). Hard:
-        //                   ratio > 0 (expand). Mostly stationary:
-        //                   ratio ≈ 0.
-        //   accept_rho    : gain ratio of the accepted step. ≈1 means
-        //                   the quadratic model was faithful; <0.5
-        //                   means it overstated the predicted
-        //                   reduction. NaN on rejection-exhausted.
+        // One line per iteration on how the damping moved:
+        //
+        //   start_lambda  : at the start of the iteration, after the adaptive clamp
+        //   final_lambda  : for the next iteration, after an accepted step's shrink or
+        //                   expansion, or the last one tried if every step was rejected
+        //   ratio         : log10 of final/start; below 0 for healthy Newton steps
+        //   accept_rho    : gain ratio of the accepted step. Near 1 the quadratic model
+        //                   was faithful, below 0.5 it overstated the reduction. NaN if
+        //                   every step was rejected.
         if log::log_enabled!(log::Level::Debug) {
             let lambda_ratio_log10 = if lm_start_lambda > 0.0 && lambda > 0.0 {
                 (lambda / lm_start_lambda).log10()
@@ -1870,17 +1820,9 @@ where
             );
         }
 
-        // NOTE: there is deliberately NO wall-clock-driven "adaptive
-        // early-exit" here (formerly: accept convergence when an iter ran
-        // in <25% of the per-iter EMA while deviance/gradient sat within a
-        // 10× relaxed band). A convergence verdict keyed on wall-clock is
-        // non-deterministic under CPU contention — the same fit converges to
-        // a different β in a parallel sweep than it does run alone, which
-        // cascades into different outer search paths and load-unstable
-        // fire/collapse decisions downstream (gam#979). It also accepted
-        // iterates up to 10× outside `convergence_tolerance`, an
-        // unrequested weakening of the inner certificate. Convergence is
-        // certified only by the deterministic mathematical tests above.
+        // No exit depends on the clock: a verdict that does changes with the load of the machine,
+        // and with it β and the outer search's path (gam#979). Convergence is certified only by the
+        // tests above.
     }
 
     // Solve-end summary: one line per accepted (or rescued) PIRLS solve
@@ -2113,22 +2055,17 @@ where
                 options.coefficient_lower_bounds.as_ref(),
                 options.linear_constraints.as_ref(),
             );
-            // Commit ONLY on measured progress, and only when the polished
-            // objective did not increase (a quadratic Newton step cannot
-            // increase F, so this rejects nonlinear-family overshoot).
-            // Same dispersion scale `k` as the gain-ratio objective above.
+            // Commit only on measured progress, and only when the polished objective did not
+            // increase. A quadratic Newton step can't increase it, so this rejects the overshoot of
+            // a nonlinear family. The dispersion scale `k` is the one of the gain-ratio objective
+            // above.
             //
-            // Progress is either a strictly smaller stationarity residual or a
-            // decrease of the objective larger than the objective's own rounding
-            // band. The second is what an exact Newton step shows where the
-            // residual cannot: at a steep penalty (λ ≈ 1e8 on a shape face,
-            // #2668) the gradient `X'W(η − z) + λSβ` is formed by cancellation,
-            // so its norm sits at an arithmetic floor (2.26e-7 → 2.38e-7 across
-            // the step) while the same step lowered F by 1.46e-12, exactly the
-            // model's ½·gᵀH⁻¹g and twenty bands above resolution. Refusing that
-            // step left the solve one Newton step short of a certifiable mode.
-            // A machine-stationary fit still sees no committed step: its
-            // decrease is inside the band and its residual cannot shrink.
+            // Progress is a strictly smaller stationarity residual, or a decrease of the objective
+            // larger than its own rounding band. The second is what an exact Newton step shows
+            // where the residual can't: at a steep penalty the gradient `X'W(η − z) + λSβ` is
+            // formed by cancellation and its norm sits at an arithmetic floor, while the step still
+            // lowers the objective by the model's `½·gᵀH⁻¹g` (#2668). A machine-stationary fit
+            // commits no step: its decrease is inside the band and its residual can't shrink.
             let polish_dev_scale = model.penalized_deviance_scale()?;
             let obj_before = penalizedobjective(&state, polish_dev_scale);
             let obj_after = penalizedobjective(&polished_state, polish_dev_scale);
@@ -2429,7 +2366,6 @@ where
         max_abs_eta,
         min_penalized_deviance,
         final_kkt_tolerance: Some(kkt_tolerance),
-        final_lm_lambda: lambda,
         final_accept_rho: last_iter_accept_rho,
         exported_laplace_curvature,
     })

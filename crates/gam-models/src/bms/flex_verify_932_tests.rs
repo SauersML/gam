@@ -8,7 +8,6 @@
 //! the standard-normal gates climb the same ladder to orders three and four.
 
 use super::family::*;
-use super::flex_row::{CellMomentSource, HESSIAN_DEGREE};
 use super::hessian_paths::*;
 use super::*;
 use crate::probability::normal_cdf;
@@ -264,7 +263,6 @@ fn production_value(fx: &VFixture, p: &[f64]) -> f64 {
             beta_h,
             beta_w,
             &row_ctx,
-            CellMomentSource::default(),
             false,
             &mut scratch,
         )
@@ -300,7 +298,6 @@ fn production_grad_hess(fx: &VFixture, p: &[f64]) -> (f64, Vec<f64>, Vec<f64>) {
             beta_h,
             beta_w,
             &row_ctx,
-            CellMomentSource::default(),
             true,
             &mut scratch,
         )
@@ -816,14 +813,9 @@ fn standard_normal_flex_channels(
     let primary = &cache.primary;
     assert_eq!(direction.len(), primary.total);
     let row_ctx = BernoulliMarginalSlopeFamily::row_ctx(cache, row);
-    let moments = cache.cell_moments(row, HESSIAN_DEGREE);
-    assert!(
-        moments.cells.is_some(),
-        "real StandardNormal FLEX row must materialize degree-9 production moments"
-    );
     let mut scratch = BernoulliMarginalSlopeFlexRowScratch::new(primary.total);
     let value = family
-        .lower_flex_row(row, states, row_ctx, moments, true, &mut scratch)
+        .lower_flex_row(row, states, row_ctx, true, &mut scratch)
         .expect("canonical StandardNormal V/G/H lowering");
     let third = family
         .row_thirds(row, states, cache, std::slice::from_ref(direction))
@@ -1176,32 +1168,4 @@ fn standard_normal_flex_beta_hessian_directional_derivatives_match_finite_differ
         failures.len(),
         failures.join("\n")
     );
-}
-
-#[test]
-fn selected_gpu_consumers_cannot_retry_on_cpu_932() {
-    let device_source = include_str!("gpu/row.rs");
-    let rows_source = include_str!("joint_rows.rs");
-    let gated = "require_selected_gpu_result(";
-    let launches = rows_source.matches("gpu::row::launch_bms_flex_row_").count();
-    assert_eq!(launches, 4, "gradient, dense Hessian, product and diagonal");
-    assert_eq!(rows_source.matches(gated).count(), launches, "a device failure is an error");
-    for (file, source) in [
-        ("custom_family_impl.rs", include_str!("custom_family_impl.rs")),
-        ("expected_information.rs", include_str!("expected_information.rs")),
-        ("psi_rows.rs", include_str!("psi_rows.rs")),
-        ("row_primary_hessian.rs", include_str!("row_primary_hessian.rs")),
-    ] {
-        for launch in ["_joint_gradient(", "_dense(", "_hvp(", "_diagonal("] {
-            assert!(
-                !source.contains(&format!("launch_bms_flex_row{launch}")),
-                "{file} reduces device rows outside the gated file"
-            );
-        }
-    }
-    assert!(include_str!("exact_eval_cache.rs").contains("reject_device_cpu_recompute"));
-    assert!(device_source.contains("bms_flex_row_joint_gradient_partial"));
-    assert!(device_source.contains("bms_flex_row_joint_gradient_reduce"));
-    assert!(!device_source.contains("drop(d_neglog)"));
-    assert!(!device_source.contains("drop(d_grad)"));
 }

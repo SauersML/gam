@@ -68,7 +68,6 @@ fn survival_pirls_options(
         firth_bias_reduction: false,
         coefficient_lower_bounds: lower_bounds.cloned(),
         linear_constraints: None,
-        initial_lm_lambda: None,
     }
 }
 
@@ -520,30 +519,9 @@ fn prior_uncertainty(
 /// `realized_design` is the design an earlier stage already realized from this
 /// request, when one did (the exact Gaussian boundary certificate does).
 pub(crate) fn fit_standard_model(
-    mut request: StandardFitRequest<'_>,
+    request: StandardFitRequest<'_>,
     realized_design: Option<TermCollectionDesign>,
 ) -> Result<StandardFitResult, FitFailure> {
-    // #2750: resolve every AUTO measure-jet representer range against the
-    // response, once, before anything reads the spec.
-    //
-    // λ cannot move the span a range chooses, so every branch of the dispatch must
-    // start from the same one. A term the screen declines keeps the geometry rule.
-    let seeded = crate::fit_orchestration::drivers::seed_measure_jet_auto_ranges(
-        request.data.view(),
-        request.y.view(),
-        request.weights.view(),
-        &mut request.spec,
-    );
-    if seeded > 0 {
-        log::debug!(
-            "[#2750] screened the representer range of {seeded} auto measure-jet term(s) against \
-             the response before the standard-fit dispatch"
-        );
-    }
-    // A screened range is a different spec from the one the handed design was
-    // realized from.
-    let realized_design = realized_design.filter(|_| seeded == 0);
-
     // #1762/#2273/#3129: a separated binomial design has no finite maximum
     // likelihood. The solver decides that from the realized design before its
     // first solve and, on a Firth-capable family, fits under the Jeffreys prior
@@ -681,100 +659,6 @@ pub(crate) fn fit_standard_model(
     Ok(result)
 }
 
-/// Broken-out pieces of a location-scale fit request, family-agnostic.
-///
-/// Both the Gaussian and binomial location-scale requests are structurally the
-/// same — a borrowed data matrix, a family-specific term spec, an optional link
-/// wiggle config, and the two option bundles. The shared wiggle-pilot engine
-/// ([`fit_location_scale_with_optional_wiggle`]) consumes these parts; each
-/// family's request type lowers itself into them via
-/// [`LocationScaleWorkflowAdapter::into_parts`].
-struct LocationScaleWorkflowParts<'a, S, C> {
-    data: ArrayView2<'a, f64>,
-    spec: S,
-    /// Spec-derived quantities the assembled result records alongside the fit.
-    context: C,
-    wiggle: Option<LinkWiggleFormulaSpec>,
-    options: BlockwiseFitOptions,
-    kappa_options: SpatialLengthScaleOptimizationOptions,
-}
-
-/// Family-specific glue for the shared location-scale wiggle-pilot workflow.
-///
-/// The workflow policy (pilot fit — which also enforces any family wiggle
-/// compatibility guard — → select link wiggle basis from the pilot → refit with
-/// the selected wiggle → extract `beta_link_wiggle` and assemble; otherwise the
-/// plain non-wiggle fit) is identical across Gaussian and binomial
-/// location-scale models — only the family fit/select/refit functions and result
-/// type differ (#430). An adapter supplies exactly those family-specific
-/// operations; the engine owns the policy.
-trait LocationScaleWorkflowAdapter {
-    /// The owned term spec for this family (`GaussianLocationScaleTermSpec` /
-    /// `BinomialLocationScaleTermSpec`).
-    type Spec;
-    /// The borrowed request type the public model entry point receives.
-    type Request<'a>;
-    /// The family-specific fit result the engine assembles.
-    type Result;
-    /// Spec-derived quantities the assembled result records alongside the fit
-    /// (the Gaussian σ floor), computed once in [`Self::into_parts`] before any
-    /// solve.
-    type Context;
-
-    /// Lower the borrowed request into the family-agnostic workflow parts,
-    /// deriving the [`Self::Context`] from the spec the fits consume.
-    fn into_parts<'a>(
-        request: Self::Request<'a>,
-    ) -> Result<LocationScaleWorkflowParts<'a, Self::Spec, Self::Context>, FitFailure>;
-
-    /// Pilot fit on the bare (non-wiggle) spec, used to seed the wiggle-basis
-    /// selector. This is the first work the wiggle path performs, so any
-    /// family-specific wiggle compatibility guard (e.g. the binomial inverse
-    /// link must support a joint wiggle refit) is enforced here before fitting.
-    /// The adapter clones whatever spec fields the pilot consumes so the caller
-    /// retains ownership of `spec` for the subsequent refit.
-    fn fit_pilot(
-        data: ArrayView2<'_, f64>,
-        spec: &Self::Spec,
-        options: &BlockwiseFitOptions,
-        kappa_options: &SpatialLengthScaleOptimizationOptions,
-    ) -> Result<BlockwiseTermFitResult, FitFailure>;
-
-    /// Select the link-wiggle basis from the pilot, then refit the full model
-    /// with that selected wiggle block. Consumes `spec`.
-    fn refit_with_selected_wiggle(
-        data: ArrayView2<'_, f64>,
-        spec: Self::Spec,
-        pilot: &BlockwiseTermFitResult,
-        wiggle_cfg: &LinkWiggleFormulaSpec,
-        options: &BlockwiseFitOptions,
-        kappa_options: &SpatialLengthScaleOptimizationOptions,
-    ) -> Result<BlockwiseTermWiggleFitResult, FitFailure>;
-
-    /// Plain non-wiggle fit, used when no wiggle config is present. Consumes
-    /// `spec`.
-    fn fit_plain(
-        data: ArrayView2<'_, f64>,
-        spec: Self::Spec,
-        options: &BlockwiseFitOptions,
-        kappa_options: &SpatialLengthScaleOptimizationOptions,
-    ) -> Result<BlockwiseTermFitResult, FitFailure>;
-
-    /// Assemble the family result from a non-wiggle fit (knots/degree/wiggle
-    /// coefficients all absent).
-    fn assemble_plain(context: Self::Context, fit: BlockwiseTermFitResult) -> Self::Result;
-
-    /// Assemble the family result from a wiggle refit, carrying the selected
-    /// knots/degree and the extracted `beta_link_wiggle` block.
-    fn assemble_with_wiggle(
-        context: Self::Context,
-        fit: BlockwiseTermFitResult,
-        wiggle_knots: Array1<f64>,
-        wiggle_degree: usize,
-        beta_link_wiggle: Option<Vec<f64>>,
-    ) -> Self::Result;
-}
-
 /// A location-scale solve without covariance is acceptable only when the
 /// constrained-posterior layer retained an explicit moment decline. That is a
 /// converged diagnostic fit, not a predictive model: saved-model assembly and
@@ -803,310 +687,62 @@ fn require_location_scale_covariance_or_decline(
     ))
 }
 
-/// Shared wiggle-pilot workflow for Gaussian and binomial location-scale models
-/// (#430). The single source of truth for the policy; families differ only via
-/// their [`LocationScaleWorkflowAdapter`].
-fn fit_location_scale_with_optional_wiggle<A: LocationScaleWorkflowAdapter>(
-    request: A::Request<'_>,
-) -> Result<A::Result, FitFailure> {
-    let LocationScaleWorkflowParts {
-        data,
-        spec,
-        context,
-        wiggle,
-        options,
-        kappa_options,
-    } = A::into_parts(request)?;
+/// A location-scale fit, with its link wiggle where one was asked for.
+struct FittedLocationScale {
+    fit: BlockwiseTermFitResult,
+    wiggle_knots: Option<Array1<f64>>,
+    wiggle_degree: Option<usize>,
+    beta_link_wiggle: Option<Vec<f64>>,
+}
 
-    let Some(wiggle_cfg) = wiggle else {
-        // A location-scale model has two coupled predictors. For binomial
-        // location-scale, default response prediction integrates their
-        // nonlinear map over the joint Laplace posterior; for Gaussian
-        // location-scale, second-channel/delta-method uncertainty needs that
-        // same joint posterior. The fitted coefficient mode alone is therefore
-        // not a complete model. Request covariance at the final plain fit
-        // rather than making every low-level pilot pay for it.
-        let mut fit_options = options.clone();
-        fit_options.compute_covariance = true;
-        let fit = A::fit_plain(data, spec, &fit_options, &kappa_options)?;
-        require_location_scale_covariance_or_decline(
-            &fit.fit,
-            "plain location-scale fit",
-        )?;
-        return Ok(A::assemble_plain(context, fit));
+/// Fits a location-scale model. With a link wiggle, the plain fit is the pilot that selects the
+/// wiggle's basis, and `refit` fits the full model on it.
+///
+/// The published fit carries its joint posterior covariance, which the pilot has no use for: a
+/// binomial prediction integrates the nonlinear map of its two predictors over it, a Gaussian one
+/// needs it for the uncertainty of the scale, and a wiggle bends the response of either.
+fn fit_location_scale_with_optional_wiggle<S: Clone>(
+    spec: S,
+    wiggle: Option<LinkWiggleFormulaSpec>,
+    options: &BlockwiseFitOptions,
+    fit: impl Fn(S, &BlockwiseFitOptions) -> Result<BlockwiseTermFitResult, FitFailure>,
+    refit: impl FnOnce(
+        S,
+        &BlockwiseTermFitResult,
+        &LinkWiggleFormulaSpec,
+        &BlockwiseFitOptions,
+    ) -> Result<BlockwiseTermWiggleFitResult, FitFailure>,
+) -> Result<FittedLocationScale, FitFailure> {
+    let mut published = options.clone();
+    published.compute_covariance = true;
+    let Some(wiggle) = wiggle else {
+        let fit = fit(spec, &published)?;
+        require_location_scale_covariance_or_decline(&fit.fit, "plain location-scale fit")?;
+        return Ok(FittedLocationScale {
+            fit,
+            wiggle_knots: None,
+            wiggle_degree: None,
+            beta_link_wiggle: None,
+        });
     };
-
-    let pilot = A::fit_pilot(data, &spec, &options, &kappa_options)?;
-    let mut refit_options = options.clone();
-    // Link-wiggle response geometry is curved even when the surrounding
-    // location model uses an identity link. Its posterior mean therefore
-    // requires the complete cross-block covariance at prediction time.
-    refit_options.compute_covariance = true;
-    let solved = A::refit_with_selected_wiggle(
-        data,
-        spec,
-        &pilot,
-        &wiggle_cfg,
-        &refit_options,
-        &kappa_options,
-    )?;
-
-    // The selected link-wiggle basis is appended as the third blockwise term
-    // (after the mean/threshold and log-σ blocks), so its coefficients live in
-    // block 2 of the refit.
+    let pilot = fit(spec.clone(), options)?;
+    let solved = refit(spec, &pilot, &wiggle, &published)?;
     require_location_scale_covariance_or_decline(
         &solved.fit.fit,
         "location-scale link-wiggle fit",
     )?;
-    let beta_link_wiggle = solved
-        .fit
-        .fit
-        .block_states
-        .get(2)
-        .map(|b| b.beta.to_vec());
-    Ok(A::assemble_with_wiggle(
-        context,
-        solved.fit,
-        solved.wiggle_knots,
-        solved.wiggle_degree,
-        beta_link_wiggle,
-    ))
+    // The wiggle is the third block, after the location and the log scale.
+    let wiggle_block = solved.fit.fit.block_states.get(2);
+    Ok(FittedLocationScale {
+        beta_link_wiggle: wiggle_block.map(|block| block.beta.to_vec()),
+        fit: solved.fit,
+        wiggle_knots: Some(solved.wiggle_knots),
+        wiggle_degree: Some(solved.wiggle_degree),
+    })
 }
 
-/// Gaussian location-scale adapter for the shared wiggle-pilot workflow.
-struct GaussianLocationScaleWorkflow;
-
-impl LocationScaleWorkflowAdapter for GaussianLocationScaleWorkflow {
-    type Spec = GaussianLocationScaleTermSpec;
-    type Request<'a> = GaussianLocationScaleFitRequest<'a>;
-    type Result = GaussianLocationScaleFitResult;
-    type Context = f64;
-
-    /// The context is the σ floor of the response the fits consume
-    /// (`gaussian_resolution_sigma_floor`).
-    fn into_parts<'a>(
-        request: Self::Request<'a>,
-    ) -> Result<LocationScaleWorkflowParts<'a, Self::Spec, f64>, FitFailure> {
-        let sigma_floor = crate::sigma_link::gaussian_resolution_sigma_floor(
-            request.spec.y.view(),
-            request.spec.weights.view(),
-        )
-        .map_err(crate::gamlss::input_failure)?;
-        Ok(LocationScaleWorkflowParts {
-            data: request.data,
-            spec: request.spec,
-            context: sigma_floor,
-            wiggle: request.wiggle,
-            options: request.options,
-            kappa_options: request.kappa_options,
-        })
-    }
-
-    fn fit_pilot(
-        data: ArrayView2<'_, f64>,
-        spec: &Self::Spec,
-        options: &BlockwiseFitOptions,
-        kappa_options: &SpatialLengthScaleOptimizationOptions,
-    ) -> Result<BlockwiseTermFitResult, FitFailure> {
-        // Gaussian location-scale uses an identity mean link; the joint wiggle
-        // refit is always admissible, so the pilot fits with no extra guard.
-        fit_gaussian_location_scale_terms(
-            data,
-            GaussianLocationScaleTermSpec {
-                y: spec.y.clone(),
-                weights: spec.weights.clone(),
-                meanspec: spec.meanspec.clone(),
-                log_sigmaspec: spec.log_sigmaspec.clone(),
-                mean_offset: spec.mean_offset.clone(),
-                log_sigma_offset: spec.log_sigma_offset.clone(),
-            },
-            options,
-            kappa_options,
-        )
-    }
-
-    fn refit_with_selected_wiggle(
-        data: ArrayView2<'_, f64>,
-        spec: Self::Spec,
-        pilot: &BlockwiseTermFitResult,
-        wiggle_cfg: &LinkWiggleFormulaSpec,
-        options: &BlockwiseFitOptions,
-        kappa_options: &SpatialLengthScaleOptimizationOptions,
-    ) -> Result<BlockwiseTermWiggleFitResult, FitFailure> {
-        let selected_wiggle_basis = select_gaussian_location_scale_link_wiggle_basis_from_pilot(
-            pilot,
-            &WiggleBlockConfig::from(wiggle_cfg),
-            &wiggle_cfg.penalty_orders,
-        )?;
-        fit_gaussian_location_scale_terms_with_selected_wiggle(
-            data,
-            spec,
-            pilot,
-            selected_wiggle_basis,
-            options,
-            kappa_options,
-        )
-    }
-
-    fn fit_plain(
-        data: ArrayView2<'_, f64>,
-        spec: Self::Spec,
-        options: &BlockwiseFitOptions,
-        kappa_options: &SpatialLengthScaleOptimizationOptions,
-    ) -> Result<BlockwiseTermFitResult, FitFailure> {
-        fit_gaussian_location_scale_terms(data, spec, options, kappa_options)
-    }
-
-    fn assemble_plain(sigma_floor: f64, fit: BlockwiseTermFitResult) -> Self::Result {
-        GaussianLocationScaleFitResult {
-            fit,
-            wiggle_knots: None,
-            wiggle_degree: None,
-            beta_link_wiggle: None,
-            // The wiggle-pilot workflow fits in standardized response units; the
-            // Gaussian model wrapper (`fit_gaussian_location_scale_model`) maps
-            // the coefficients back to raw units and overwrites this with the
-            // applied factor. `1.0` here is the identity (no standardization).
-            response_scale: 1.0,
-            sigma_floor,
-        }
-    }
-
-    fn assemble_with_wiggle(
-        sigma_floor: f64,
-        fit: BlockwiseTermFitResult,
-        wiggle_knots: Array1<f64>,
-        wiggle_degree: usize,
-        beta_link_wiggle: Option<Vec<f64>>,
-    ) -> Self::Result {
-        GaussianLocationScaleFitResult {
-            fit,
-            wiggle_knots: Some(wiggle_knots),
-            wiggle_degree: Some(wiggle_degree),
-            beta_link_wiggle,
-            // See `assemble_plain`: raw-unit remapping happens in the Gaussian
-            // model wrapper, which overwrites this with the applied factor.
-            response_scale: 1.0,
-            sigma_floor,
-        }
-    }
-}
-
-/// Binomial location-scale adapter for the shared wiggle-pilot workflow.
-struct BinomialLocationScaleWorkflow;
-
-impl LocationScaleWorkflowAdapter for BinomialLocationScaleWorkflow {
-    type Spec = BinomialLocationScaleTermSpec;
-    type Request<'a> = BinomialLocationScaleFitRequest<'a>;
-    type Result = BinomialLocationScaleFitResult;
-    type Context = ();
-
-    fn into_parts<'a>(
-        request: Self::Request<'a>,
-    ) -> Result<LocationScaleWorkflowParts<'a, Self::Spec, ()>, FitFailure> {
-        Ok(LocationScaleWorkflowParts {
-            data: request.data,
-            spec: request.spec,
-            context: (),
-            wiggle: request.wiggle,
-            options: request.options,
-            kappa_options: request.kappa_options,
-        })
-    }
-
-    fn fit_pilot(
-        data: ArrayView2<'_, f64>,
-        spec: &Self::Spec,
-        options: &BlockwiseFitOptions,
-        kappa_options: &SpatialLengthScaleOptimizationOptions,
-    ) -> Result<BlockwiseTermFitResult, FitFailure> {
-        // Binomial location-scale requires an inverse link that supports the
-        // joint link-wiggle refit; gate it before any fitting work (the pilot
-        // runs only on the wiggle path).
-        require_inverse_link_supports_joint_wiggle(
-            &spec.link_kind,
-            "binomial location-scale link wiggle",
-        )
-        .map_err(|reason| FitFailure::raised(gam_problem::FailureCategory::Input, reason))?;
-        fit_binomial_location_scale_terms(
-            data,
-            BinomialLocationScaleTermSpec {
-                y: spec.y.clone(),
-                weights: spec.weights.clone(),
-                link_kind: spec.link_kind.clone(),
-                thresholdspec: spec.thresholdspec.clone(),
-                log_sigmaspec: spec.log_sigmaspec.clone(),
-                threshold_offset: spec.threshold_offset.clone(),
-                log_sigma_offset: spec.log_sigma_offset.clone(),
-            },
-            options,
-            kappa_options,
-        )
-    }
-
-    fn refit_with_selected_wiggle(
-        data: ArrayView2<'_, f64>,
-        spec: Self::Spec,
-        pilot: &BlockwiseTermFitResult,
-        wiggle_cfg: &LinkWiggleFormulaSpec,
-        options: &BlockwiseFitOptions,
-        kappa_options: &SpatialLengthScaleOptimizationOptions,
-    ) -> Result<BlockwiseTermWiggleFitResult, FitFailure> {
-        let selected_wiggle_basis = select_binomial_location_scale_link_wiggle_basis_from_pilot(
-            pilot,
-            &WiggleBlockConfig::from(wiggle_cfg),
-            &wiggle_cfg.penalty_orders,
-        )?;
-        fit_binomial_location_scale_terms_with_selected_wiggle(
-            data,
-            spec,
-            selected_wiggle_basis,
-            options,
-            kappa_options,
-        )
-    }
-
-    fn fit_plain(
-        data: ArrayView2<'_, f64>,
-        spec: Self::Spec,
-        options: &BlockwiseFitOptions,
-        kappa_options: &SpatialLengthScaleOptimizationOptions,
-    ) -> Result<BlockwiseTermFitResult, FitFailure> {
-        fit_binomial_location_scale_terms(data, spec, options, kappa_options)
-    }
-
-    fn assemble_plain((): (), fit: BlockwiseTermFitResult) -> Self::Result {
-        BinomialLocationScaleFitResult {
-            fit,
-            wiggle_knots: None,
-            wiggle_degree: None,
-            beta_link_wiggle: None,
-        }
-    }
-
-    fn assemble_with_wiggle(
-        (): (),
-        fit: BlockwiseTermFitResult,
-        wiggle_knots: Array1<f64>,
-        wiggle_degree: usize,
-        beta_link_wiggle: Option<Vec<f64>>,
-    ) -> Self::Result {
-        BinomialLocationScaleFitResult {
-            fit,
-            wiggle_knots: Some(wiggle_knots),
-            wiggle_degree: Some(wiggle_degree),
-            beta_link_wiggle,
-        }
-    }
-}
-
-/// Population standard deviation of a response column (divide by `n`, not
-/// `n-1`).
-///
-/// This is the single response-standardization factor for the Gaussian
-/// location-scale path, so the standardized fit is identical whether the
-/// request arrives from the library (`fit_from_formula` →
-/// `materialize_location_scale`), the FFI marshaller, or the CLI.
+/// Population standard deviation of a response column (divided by `n`): the factor by which a
+/// Gaussian location-scale fit standardizes its response.
 pub(crate) fn gaussian_response_sample_std(v: ArrayView1<'_, f64>) -> f64 {
     if v.is_empty() {
         return 0.0;
@@ -1125,35 +761,14 @@ pub(crate) fn gaussian_response_sample_std(v: ArrayView1<'_, f64>) -> f64 {
     var.max(0.0).sqrt()
 }
 
-/// Map a Gaussian location-scale fit fitted in *standardized* response units
-/// (`y / response_scale`) back to **raw** response units, in place.
+/// Maps a Gaussian location-scale fit of `y / s`, `s = response_scale`, back to the units of `y`,
+/// in place.
 ///
-/// The internal fit solves with `y_internal = y / s` where `s = response_scale`.
-/// Reconstructing raw outputs requires
-///
-///   μ_raw  = s · μ_internal           ⇒ scale every Location/Mean coefficient by `s`,
-///   σ_raw  = s · σ_internal           ⇒ since σ = b + exp(η_σ), shifting the
-///                                         log-σ **intercept** by `+ln(s)` turns
-///                                         `b + exp(η)` into `b + s·exp(η)`; the
-///                                         multiplicative `exp(η)` part is now
-///                                         correct, but the **floor must also be
-///                                         scaled** to `s·b` so the reconstructed
-///                                         σ = s·b + exp(η_raw) = s·σ_internal is
-///                                         response-scale-equivariant (#884). The
-///                                         floor cannot ride the intercept shift
-///                                         (it sits outside the exp), so consumers
-///                                         reconstruct with floor `s·sigma_floor`
-///                                         (see `GaussianLocationScalePredictor`).
-///                                         `sigma_floor` itself is dimensionless
-///                                         and is left unchanged here.
-///
-/// The link-wiggle lives on the mean (identity) channel, so its knots and
-/// coefficients scale by `s` exactly like the Location block. Doing the remap
-/// here — once, inside the single Gaussian model entry point — makes every
-/// caller (library `fit_from_formula`, the FFI marshaller, the CLI save path)
-/// observe raw-unit coefficients with **no** additional per-call rescaling,
-/// which is what keeps the σ-floor scale-relative (κ ≈ 1) without leaving the
-/// reconstruction half-applied in any one path.
+/// `μ = s·μ_internal`, so every location and link-wiggle coefficient and the wiggle's knots scale
+/// by `s`. `σ = floor + exp(η)`, so the intercept of log σ rises by `ln(s)` and the floor becomes
+/// `s·floor` (#884). The floor lies outside the exponential and cannot ride the intercept:
+/// `sigma_floor` stays dimensionless, and a reader multiplies it by `s`
+/// (`GaussianLocationScalePredictor`).
 pub(crate) fn rescale_gaussian_location_scale_to_raw(
     result: &mut GaussianLocationScaleFitResult,
     response_scale: f64,
@@ -1226,93 +841,48 @@ pub(crate) fn rescale_gaussian_location_scale_to_raw_with_units(
         "Gaussian location-scale response rescale must be finite and positive, got {s}"
     );
     let ln_s = s.ln();
-    // Intercept columns of the log-σ (Scale) design, expressed as offsets into
-    // the Scale block's coefficient vector (the block β is laid out in noise
-    // design column order). These are the only constant directions in η_σ
-    // (smooths are sum-to-zero), so shifting them adds `ln(s)` to η_σ uniformly.
-    let scale_intercept_range = result.fit.noise_design.intercept_range.clone();
-
-    // Per-block coefficient surgery. `blocks` is authoritative for
-    // `block_by_role` (predict, the FFI payload, and the reference tests all
-    // read it), and the joint `beta` / `block_states` mirror it.
-    let mut joint_offset = 0usize;
-    for (block_idx, block) in result.fit.fit.blocks.iter_mut().enumerate() {
-        let block_len = block.beta.len();
-        match block.role {
-            BlockRole::Mean | BlockRole::Location | BlockRole::LinkWiggle => {
-                block.beta.mapv_inplace(|v| v * s);
-                if result.fit.fit.beta.len() >= joint_offset + block_len {
-                    for i in 0..block_len {
-                        result.fit.fit.beta[joint_offset + i] *= s;
-                    }
-                }
-                if let Some(state) = result.fit.fit.block_states.get_mut(block_idx) {
-                    state.beta.mapv_inplace(|v| v * s);
-                }
-            }
-            BlockRole::Scale => {
-                for col in scale_intercept_range.clone() {
-                    if col < block.beta.len() {
-                        block.beta[col] += ln_s;
-                    }
-                    let joint_col = joint_offset + col;
-                    if joint_col < result.fit.fit.beta.len() {
-                        result.fit.fit.beta[joint_col] += ln_s;
-                    }
-                    if let Some(state) = result.fit.fit.block_states.get_mut(block_idx)
-                        && col < state.beta.len()
-                    {
-                        state.beta[col] += ln_s;
-                    }
-                }
-            }
-            BlockRole::Time | BlockRole::Threshold => {
-                // Survival-only roles are never produced by the Gaussian
-                // location-scale path; leave them untouched if ever present.
-            }
-        }
-        joint_offset += block_len;
-    }
-
-    // The link-wiggle knots/coefficients live on the mean (identity) channel.
-    if let Some(knots) = result.wiggle_knots.as_mut() {
-        knots.mapv_inplace(|v| v * s);
-    }
-    if let Some(beta_w) = result.beta_link_wiggle.as_mut() {
-        for coef in beta_w.iter_mut() {
-            *coef *= s;
-        }
-    }
-
-    // Conditional/corrected covariances were computed in standardized units.
-    // Var(s·β_loc) = s²·Var(β_loc); the Scale block only had a constant added to
-    // its intercept, which does not change its (co)variance. Cross terms between
-    // a Location and the Scale block pick up one factor of `s`. This is exactly
-    // a per-coefficient diagonal scaling D·Σ·D with D = s on Location/Mean/Wiggle
-    // rows and D = 1 on Scale rows.
-    //
-    // The same change of units is one affine map on the saved coefficients,
-    // `β_raw = D·β_internal + a`, with `a = ln(s)` on the Scale block's intercept
-    // columns (the shift the block surgery above applies) and zero elsewhere.
+    // The change of units is one affine map on the saved coefficients, `β_raw = D·β_internal + a`:
+    // `D` is `s` on the location and wiggle rows and 1 on the scale rows, `a` is `ln(s)` on the
+    // intercepts of log σ, its only constant directions, and 0 elsewhere. A covariance becomes
+    // `D·Σ·D`.
+    let scale_intercepts = result.fit.noise_design.intercept_range.clone();
     let mut row_factors: Vec<f64> = Vec::new();
     let mut raw_shift: Vec<f64> = Vec::new();
     for block in &result.fit.fit.blocks {
-        let f = match block.role {
-            BlockRole::Mean | BlockRole::Location | BlockRole::LinkWiggle => s,
-            BlockRole::Scale | BlockRole::Time | BlockRole::Threshold => 1.0,
-        };
-        let block_start = raw_shift.len();
-        row_factors.extend(std::iter::repeat_n(f, block.beta.len()));
-        raw_shift.extend(std::iter::repeat_n(0.0, block.beta.len()));
-        if matches!(block.role, BlockRole::Scale) {
-            for col in scale_intercept_range.clone() {
-                if col < block.beta.len() {
-                    raw_shift[block_start + col] = ln_s;
-                }
-            }
+        for column in 0..block.beta.len() {
+            let (factor, shift) = match block.role {
+                BlockRole::Mean | BlockRole::Location | BlockRole::LinkWiggle => (s, 0.0),
+                BlockRole::Scale if scale_intercepts.contains(&column) => (1.0, ln_s),
+                BlockRole::Scale | BlockRole::Time | BlockRole::Threshold => (1.0, 0.0),
+            };
+            row_factors.push(factor);
+            raw_shift.push(shift);
         }
     }
     let raw_shift = Array1::from(raw_shift);
+    let to_raw = |beta: &mut Array1<f64>, start: usize| {
+        let map = row_factors.iter().zip(&raw_shift).skip(start);
+        for (value, (factor, shift)) in beta.iter_mut().zip(map) {
+            *value = *value * factor + shift;
+        }
+    };
+    let fit = &mut result.fit.fit;
+    to_raw(&mut fit.beta, 0);
+    let mut start = 0;
+    for (index, block) in fit.blocks.iter_mut().enumerate() {
+        to_raw(&mut block.beta, start);
+        if let Some(state) = fit.block_states.get_mut(index) {
+            to_raw(&mut state.beta, start);
+        }
+        start += block.beta.len();
+    }
+    // The link wiggle bends the mean, so its knots are in the units of the response.
+    if let Some(knots) = result.wiggle_knots.as_mut() {
+        knots.mapv_inplace(|v| v * s);
+    }
+    if let Some(beta) = result.beta_link_wiggle.as_mut() {
+        beta.iter_mut().for_each(|value| *value *= s);
+    }
     if let Some(cov) = result.fit.fit.covariance_conditional.as_mut() {
         rescale_covariance_coordinates(cov, &row_factors);
     }
@@ -1320,25 +890,13 @@ pub(crate) fn rescale_gaussian_location_scale_to_raw_with_units(
         rescale_covariance_coordinates(cov, &row_factors);
     }
 
-    // Precision transforms contravariantly to covariance. If
-    // β_raw = D β_internal + shift, then
+    // A precision transforms the other way, `H_raw = D⁻¹·H_internal·D⁻¹`. Whatever solves a saved
+    // `H` against raw design rows, such as ALO, needs both in the same coordinates.
     //
-    //   H_raw = D^{-T} H_internal D^{-1}.
-    //
-    // The old remap transformed β and Cov(β) but left the saved penalized
-    // Hessian in the internal coordinate system. Any saved-model operation
-    // that solved that H against raw-coordinate design rows (notably ALO case
-    // deletion) therefore mixed parameter systems. Transform every persisted
-    // precision copy at the producer boundary so the saved model has one
-    // coordinate convention.
-    //
-    // That congruence holds only where the precision lives on the saved
-    // coordinates. A saved precision lives on the active coordinates of the
-    // geometry's coefficient gauge, `β_saved = T·θ + a`. When the custom-family
-    // identifiability audit drops aliased columns, `T` is rectangular and `H_θ`
-    // stays on the reduced frame. The change of units then moves the lift, not
-    // θ: it composes into the gauge, and every active-frame quantity stays as
-    // solved.
+    // That holds only where the precision lives on the saved coordinates. It lives on the active
+    // ones of the coefficient gauge, `β_saved = T·θ + a`, and `T` is rectangular where the
+    // identifiability audit drops aliased columns. The change of units then composes into the
+    // gauge, and everything in the active frame stays as solved.
     let precision_on_saved_frame = matches!(units, ActiveFrameUnits::RescalePrecision);
     if let Some(geometry) = result.fit.fit.geometry.as_mut() {
         if precision_on_saved_frame {
@@ -1406,59 +964,35 @@ pub(crate) fn rescale_gaussian_location_scale_to_raw_with_units(
     result.fit.fit.standard_deviation *= s;
     result.fit.fit.max_abs_eta *= s;
 
-    // Change-of-variables correction for the likelihood-scale summaries. The
-    // internal fit maximizes the density of y_internal = y/s; the raw-response
-    // density is p_raw(y) = p_internal(y/s)/s, so per observation
-    // log p_raw = log p_internal − ln(s), and the REML/LAML objective (which
-    // carries the data log-likelihood) shifts accordingly. The deviance is the
-    // classical weighted RSS `Σ w (y − μ)²` (#2786), which scales by `s²`
-    // rather than shifting. This keeps reported log-likelihood / deviance /
-    // REML in raw response units, matching what an un-standardized fit would
-    // report.
+    // The density of `y` is that of `y/s` divided by `s`: each observation's log-likelihood falls
+    // by `ln(s)`, and the REML/LAML objective moves with it. The deviance is `Σ w (y − μ)²` (#2786)
+    // and scales by `s²`.
     result.fit.fit.deviance *= s * s;
-    // The number of observations is the fitted eta length for any parameter
-    // block. Use the first block state instead of optional geometry so the
-    // public objective fields stay in one unit system even when covariance or
-    // ALO geometry was not retained.
-    if let Some(n_obs) = result
+    let rows = result.fit.fit.block_states.first().map_or(0, |state| state.eta.len());
+    let shift = rows as f64 * ln_s;
+    result.fit.fit.log_likelihood -= shift;
+    if let Some(mode_log_likelihood) = result
         .fit
         .fit
-        .block_states
-        .first()
-        .map(|state| state.eta.len() as f64)
-        .filter(|&n| n > 0.0)
+        .geometry
+        .as_mut()
+        .and_then(|geometry| geometry.constrained_posterior.as_mut())
+        .and_then(|constrained| constrained.mode_log_likelihood.as_mut())
     {
-        let ln_s = s.ln();
-        result.fit.fit.log_likelihood -= n_obs * ln_s;
-        if let Some(mode_log_likelihood) = result
-            .fit
-            .fit
-            .geometry
-            .as_mut()
-            .and_then(|geometry| geometry.constrained_posterior.as_mut())
-            .and_then(|constrained| constrained.mode_log_likelihood.as_mut())
-        {
-            *mode_log_likelihood -= n_obs * ln_s;
-        }
-        result.fit.fit.shift_criterion(n_obs * ln_s);
+        *mode_log_likelihood -= shift;
     }
+    result.fit.fit.shift_criterion(shift);
 
     result.response_scale = s;
     publish_raw_gaussian_location_scale_predictors(result, raw_offsets)
 }
 
-/// Publish each block's fitted linear predictor from the raw saved coefficients,
-/// through the saved model's own evaluation (#3001).
-///
-/// The fit ran on the standardized response. Rescaling its internal predictors
-/// (`s·η` for the mean and the wiggle, `η + ln s` for log σ) reaches the raw ones
-/// only to rounding, and the wiggle block's state was the engine's own
-/// contraction of its design. The saved model predicts `X_μ·β_μ + o_μ`, adds the
-/// link wiggle's share
-/// [`crate::inference::model::SavedLinkWiggleRuntime::contribution`] at that
-/// index, and predicts `X_σ·β_σ + o_σ`. The states are published here with the
-/// same designs, offsets and functions, so on the training rows a saved model
-/// predicts exactly the mean and scale its fit reports.
+/// Publishes each block's linear predictor from the raw coefficients through the saved model's own
+/// evaluation (#3001): `X_μ·β_μ + o_μ`, the link wiggle's share
+/// [`crate::inference::model::SavedLinkWiggleRuntime::contribution`] at that index, and `X_σ·β_σ +
+/// o_σ`. Rescaling the internal predictors reaches these only to rounding. With the same designs,
+/// offsets and functions, a saved model predicts on the training rows exactly the mean and scale
+/// its fit reports.
 fn publish_raw_gaussian_location_scale_predictors(
     result: &mut GaussianLocationScaleFitResult,
     raw_offsets: &GaussianLocationScaleRawOffsets,
@@ -1543,15 +1077,10 @@ pub(crate) fn fit_gaussian_location_scale_model(
         ));
     }
     let raw_offsets = GaussianLocationScaleRawOffsets::of(&request.spec);
-    // The raw remap carries `σ_raw = s·σ_internal` by shifting the log-σ
-    // intercept by `+ln(s)`. A log-σ design with no global intercept (`0 + x`,
-    // `x - 1`, or an anchored B-spline that gauges the level) has no column
-    // to carry that shift, so the standardized fit would solve a different
-    // model, `log σ_raw = ln(s) + Xβ`, and publish σ in standardized units.
-    // For that design the `−ln(s)` rides the log-σ offset instead:
-    // `y/s ~ N(μ/s, exp(o − ln s + Xβ))` is exactly the requested raw model,
-    // so the fitted β needs no shift and the published predictors (built from
-    // the raw offsets) are the raw ones.
+    // `σ_raw = s·σ_internal` adds `ln(s)` to the intercept of log σ. A design without one (`0 + x`,
+    // `x - 1`, an anchored B-spline) has no column for that shift, so `−ln(s)` goes into the log-σ
+    // offset instead: `y/s ~ N(μ/s, exp(o − ln s + Xβ))` is the raw model itself, and the fitted
+    // `β` needs no shift.
     let noise_has_intercept =
         gam_terms::smooth::term_collection_has_global_intercept(&request.spec.log_sigmaspec);
     // The score tests read the raw response against the raw fitted mean and σ
@@ -1580,8 +1109,42 @@ pub(crate) fn fit_gaussian_location_scale_model(
         }
     }
 
-    let mut result =
-        fit_location_scale_with_optional_wiggle::<GaussianLocationScaleWorkflow>(request)?;
+    let sigma_floor = crate::sigma_link::gaussian_resolution_sigma_floor(
+        request.spec.y.view(),
+        request.spec.weights.view(),
+    )
+    .map_err(crate::gamlss::input_failure)?;
+    let (data, kappa_options) = (request.data, request.kappa_options);
+    let fitted = fit_location_scale_with_optional_wiggle(
+        request.spec,
+        request.wiggle,
+        &request.options,
+        |spec, options| fit_gaussian_location_scale_terms(data, spec, options, &kappa_options),
+        |spec, pilot, wiggle, options| {
+            let basis = select_gaussian_location_scale_link_wiggle_basis_from_pilot(
+                pilot,
+                &WiggleBlockConfig::from(wiggle),
+                &wiggle.penalty_orders,
+            )?;
+            fit_gaussian_location_scale_terms_with_selected_wiggle(
+                data,
+                spec,
+                pilot,
+                basis,
+                options,
+                &kappa_options,
+            )
+        },
+    )?;
+    let mut result = GaussianLocationScaleFitResult {
+        fit: fitted.fit,
+        wiggle_knots: fitted.wiggle_knots,
+        wiggle_degree: fitted.wiggle_degree,
+        beta_link_wiggle: fitted.beta_link_wiggle,
+        // Still in standardized units; the remap below sets the factor it applies.
+        response_scale: 1.0,
+        sigma_floor,
+    };
     if noise_has_intercept == result.fit.noise_design.intercept_range.is_empty() {
         return Err(crate::gamlss::assembly_failure(format!(
             "gaussian location-scale raw remap: the log-σ spec {} a global intercept but its \
@@ -1702,25 +1265,47 @@ pub(crate) fn fit_dispersion_location_scale_model(
 pub(crate) fn fit_binomial_location_scale_model(
     request: BinomialLocationScaleFitRequest<'_>,
 ) -> Result<BinomialLocationScaleFitResult, FitFailure> {
-    fit_location_scale_with_optional_wiggle::<BinomialLocationScaleWorkflow>(request)
+    if request.wiggle.is_some() {
+        require_inverse_link_supports_joint_wiggle(
+            &request.spec.link_kind,
+            "binomial location-scale link wiggle",
+        )
+        .map_err(|reason| FitFailure::raised(gam_problem::FailureCategory::Input, reason))?;
+    }
+    let (data, kappa_options) = (request.data, request.kappa_options);
+    let fitted = fit_location_scale_with_optional_wiggle(
+        request.spec,
+        request.wiggle,
+        &request.options,
+        |spec, options| fit_binomial_location_scale_terms(data, spec, options, &kappa_options),
+        |spec, pilot, wiggle, options| {
+            let basis = select_binomial_location_scale_link_wiggle_basis_from_pilot(
+                pilot,
+                &WiggleBlockConfig::from(wiggle),
+                &wiggle.penalty_orders,
+            )?;
+            fit_binomial_location_scale_terms_with_selected_wiggle(
+                data,
+                spec,
+                basis,
+                options,
+                &kappa_options,
+            )
+        },
+    )?;
+    Ok(BinomialLocationScaleFitResult {
+        fit: fitted.fit,
+        wiggle_knots: fitted.wiggle_knots,
+        wiggle_degree: fitted.wiggle_degree,
+        beta_link_wiggle: fitted.beta_link_wiggle,
+    })
 }
 
-/// Penalized effective degrees of freedom for a survival transformation fit.
-///
-/// Uses exactly the mgcv definition `edf_total = p − Σ_k λ_k·tr(H⁻¹ S_k)`, where
-/// `H` is the converged penalized Hessian `X'W_HX + S(λ)` (held in
-/// `state.hessian`) and `S_k` is the penalty matrix of block `k` (without its
-/// `λ_k` factor, which is applied here). The per-block edf is
-/// `edf_k = block_cols_k − λ_k·tr(H⁻¹ S_k)`, clamped to `[0, block_cols_k]`.
-///
-/// Returned alongside the dense penalized Hessian so the caller can populate the
-/// inference block (`edf_total`, `edf_by_block`, `penalized_hessian`). This is the
-/// same trace formula `estimate.rs` uses for the standard GAM path; the survival
-/// Each per-penalty EDF starts from the structural `rank(S_k)`, not the width
-/// of the coefficient block that contains it. Several penalties may share a
-/// coefficient block, so block width is not a valid per-penalty rank proxy.
-/// The path runs its own `runworking_model_pirls` optimizer and therefore never
-/// reached that block, leaving edf uncomputed (issue #565).
+/// Penalized effective degrees of freedom of a survival transformation fit, `p − Σ_k λ_k·tr(H⁻¹
+/// S_k)`, with `H = X'W_H X + S(λ)` the converged penalized Hessian (`state.hessian`) and `S_k` the
+/// penalty of block `k` without its `λ_k`. The share of a penalty starts from `rank(S_k)`, not from
+/// the width of its coefficient block, because several penalties can share one. The dense `H` comes
+/// back with it for the inference block.
 fn survival_transformation_edf(
     state: &gam_solve::pirls::WorkingState,
     penalty_blocks: &[PenaltyBlock],
@@ -1744,27 +1329,15 @@ fn survival_edf_from_dense_hessian(
     penalty_blocks: &[PenaltyBlock],
 ) -> Result<(f64, Vec<f64>, Vec<f64>, Vec<gam_solve::estimate::EdfRankBound>), String> {
     let p = h_dense.nrows();
-    // EDF is an exact trace of the fitted (unperturbed) penalized Hessian.
-    // Factoring a different, ridged matrix silently changes the estimand, so a
-    // singular/indefinite fitted Hessian is an inference failure rather than a
-    // license to manufacture a nearby covariance. The Weibull anchor gauge that
-    // used to make this Hessian singular (#2301) is removed at design build — the
-    // redundant Linear time-basis constant column is dropped in
-    // `build_survival_time_basis` — so a singularity HERE is now a genuine defect
-    // and refuses with the named flat direction (diag a0a9771ca).
-    // `X'W_HX` is the observed information at the fitted mode, whose weights
-    // `W_H` need not be non-negative (the transformation baseline's
-    // box-constrained mode, #2901), so `H` may be indefinite. Its EDF trace
-    // `tr(H⁻¹ λS)` is still defined wherever `H` is nonsingular, and #2901
-    // publishes an indefinite `H`'s trace raw with its rank bound uncertified.
-    // `SymmetricMatrix::factorize` is the strict SPD gate (#3696) and refuses
-    // exactly that `H`, so the trace solves go through Bunch–Kaufman, which is
-    // backward stable for either sign. The trace band below is measured from each
-    // solve's own residual.
+    // The trace is that of the fitted Hessian itself: a ridged one would be another estimand, so a
+    // singular `H` is refused with its flat direction. `X'W_H X` is the observed information, whose
+    // weights can be negative, so `H` can be indefinite. Its trace is still defined and is
+    // published with its rank bound uncertified (#2901). So the solves go through Bunch–Kaufman,
+    // which is backward stable for either sign, and not through `SymmetricMatrix::factorize`, which
+    // refuses such an `H` (#3696). The band below comes from each solve's own residual.
     //
-    // The matrix factored is the Hessian's symmetric part, formed once here: a
-    // PSD-accumulation symmetry band would rest on every piece being PSD, which
-    // the signed `X'W_HX` is not.
+    // What is factored is the symmetric part, formed once here: a symmetry band for sums of
+    // positive semidefinite pieces would not hold for the signed `X'W_H X`.
     let symmetric_part = (h_dense + &h_dense.t()) * 0.5;
     let factor = gam_linalg::faer_ndarray::factorize_signed_symmetric(&symmetric_part)
         .map_err(|error| format!("survival edf: penalized-Hessian factorization failed: {error}"))?;
@@ -1789,13 +1362,10 @@ fn survival_edf_from_dense_hessian(
     };
     let inverse_one_norm = gam_linalg::condition::estimate_inverse_one_norm(p, solve, solve)
         .map_err(|error| format!("survival edf: inverse-norm estimate failed: {error}"))?;
-    // Per-block penalty traces, the rounding band of the solve behind each, and
-    // their ranks, handed to the shared accounting (#2470, #2901). The rank comes
-    // from the realized penalty root, NOT from the declared `block.nullspace_dim`:
-    // a declared nullity is a pre-transform statement that canonical pullback
-    // intentionally clears, so consulting it here can price a block against a
-    // rank the fitted penalty no longer has. `penalty_matrix_root` is the same
-    // oracle the REML criterion uses when it charges `rank(S_k)·rho_k`.
+    // Each block's trace, the rounding band of the solve behind it and its rank, for the shared
+    // accounting (#2470, #2901). The rank is that of the realized penalty root, as in the
+    // criterion's `rank(S_k)·ρ_k`. The declared `block.nullspace_dim` is from before the pull-back,
+    // which clears it.
     let mut raw_traces = vec![0.0_f64; penalty_blocks.len()];
     let mut trace_bands = vec![0.0_f64; penalty_blocks.len()];
     let mut rank_bounds = Vec::with_capacity(penalty_blocks.len());
@@ -1917,72 +1487,15 @@ fn survival_edf_from_dense_hessian(
     Ok((edf_total, edf_by_block, penalty_block_trace, bundle.rank_bound))
 }
 
-/// REML/LAML smoothing-parameter selection for the single-cause transformation
-/// survival baseline (issue #563).
-///
-/// The transformation path solves a constrained PIRLS (`γ ≥ 0` I-spline box) at
-/// a fixed time-penalty `λ`, which oversmooths: with `λ` pinned at its seed the
-/// monotone baseline collapses toward an affine log-cumulative-hazard and cannot
-/// recover real curvature (e.g. Gompertz convexity). This routine wraps that
-/// inner solve in a proper outer LAML optimization over `ρ = log λ` for every
-/// penalty block, exactly as the standard GAM path and mgcv/scam do. The inner
-/// solve still honors the structural box at every candidate `λ`, so the
-/// constrained optimum stays valid; only the outer `λ` becomes data-adaptive.
-/// Every block the working model carries is a REML-selected smoothing block:
-/// there is no fixed-λ term in the survival objective (a coefficient ridge at a
-/// hand-supplied λ was a penalty on the coefficients rather than on the
-/// function, and its value was chosen by no criterion — #2670; conditioning of
-/// the inner Newton path is the solver's Levenberg–Marquardt damping, see
-/// `WorkingModelSurvival::update_state`).
-///
-/// `model` is the working model at the seed `λ`; it is cloned per candidate so
-/// the proposal never corrupts the warm model. The returned vector has one
-/// REML-selected `λ_k` per penalty block. Returns `None` when there are no
-/// penalty blocks to select (e.g. the Weibull linear-time path), so the caller
-/// keeps the seed.
-///
-/// # No left-truncation box on the time baseline (issues #1790/#1791, #2670)
-///
-/// The transformation-survival LAML `−½·log|H|` term uses the **observed**
-/// information `H = X_exitᵀW_exit X_exit − X_entryᵀW_entry X_entry + (event/deriv)
-/// + S(λ)`. Under genuine left truncation the delayed-entry rows contribute the
-/// negative `−X_entryᵀW_entry X_entry` block, and below some time smoothing `λ`
-/// the inner mode's `H` is indefinite. While the criterion turned such an `H`
-/// into a spectrally regularised `log|H|`, shrinking the time `λ` was rewarded
-/// (the near-null time direction lowered the cost), the outer search railed the
-/// time block to its lower bound, and the under-smoothed baseline inflated into a
-/// covariate-flat constant offset — the degenerate fit #1790/#1791 report. The
-/// time blocks' outer lower bound was then floored at the seed `ρ` under left
-/// truncation, a hand box that let the selector only hold or over-smooth.
-///
-/// That box guarded a criterion that no longer exists: an indefinite observed
-/// `H` at a trial ρ is not a Laplace mode and is REFUSED by
-/// `unified_lamlobjective_and_rhogradient` (a `TrialPointRefused` the outer
-/// engine retreats from), never converted into a positive-subspace
-/// pseudo-objective; and the inner loop no longer returns a saddle step on an
-/// indefinite curvature (`newton_solve::descent_curvature`). So the ρ domain is
-/// the outer engine's own for every block, left-truncated or not; the
-/// heterogeneous-entry cohort of #2814 selects `ρ̂ = 10.5` for its time block
-/// through this window with the same certificate as before.
-/// Outcome of the survival smoothing-parameter selection: the selected λ plus
-/// the OUTER convergence evidence (#2301 defect D). The analytic
-/// stationarity certificate that `OuterProblem::run` mints is threaded through
-/// to the fit's `FitArtifacts` so assembly can certify the outer optimum, rather
-/// than being discarded (which left the assembly gate comparing the outer
-/// residual `against None` and refusing a converged fit).
+/// The selected strengths of a survival fit, with the evidence that their search converged, which
+/// assembly needs to certify the fit (#2301).
 struct SurvivalSmoothingSelection {
     lambdas: Vec<f64>,
     outer_iterations: usize,
     criterion_certificate: Option<gam_solve::estimate::OuterCriterionCertificate>,
-    /// The inner mode β̂ the selector certified at its last evaluation. The
-    /// outer engine's finalize re-runs the inner solve at the selected ρ, so
-    /// after a successful selection this is the strict-`Converged` coefficient
-    /// vector at `lambdas` itself. The fixed-λ solve that mints the fit starts
-    /// here and re-certifies it, instead of re-deriving it from the cold
-    /// structural seed: on a heterogeneous delayed-entry cohort the cold path
-    /// crawls from the corner of the `γ ≥ 0` box (396 iterations at the seed
-    /// ρ, a 20-step objective plateau exit at the selected ρ) and the fit was
-    /// refused although its certified mode already existed (#2670).
+    /// The inner mode at `lambdas`, certified by the search's last evaluation. The fixed-strength
+    /// solve that mints the fit starts here: from the cold start it can crawl along the bounds and
+    /// end uncertified (#2670).
     certified_mode: Array1<f64>,
     /// The analytic LAML ρ-Hessian the terminal mint evaluated at the selected
     /// ρ, which the fit's smoothing correction inverts (#2912).
@@ -2136,6 +1649,14 @@ fn survival_first_inner_start(
     }
 }
 
+/// Selects one `λ` per penalty block of a transformation survival fit by LAML, over `ρ = log λ`
+/// (#563). Every inner solve keeps the structural bounds `γ ≥ 0`. `None` without a penalty block.
+///
+/// The LAML reads the observed information `H = X_exit'W_exit X_exit − X_entry'W_entry X_entry +
+/// events + S(λ)`. Rows that enter late subtract, so below some `λ` it is indefinite at the inner
+/// mode. That is no Laplace mode, and `unified_lamlobjective_and_rhogradient` refuses the trial
+/// point. The search then moves away by itself, so the domain of `ρ` has no bound of its own for
+/// left truncation (#1790, #1791, #2670, #2814).
 fn optimize_survival_transformation_smoothing(
     model: &crate::survival::WorkingModelSurvival,
     penalty_blocks: &[PenaltyBlock],
@@ -2168,14 +1689,9 @@ fn optimize_survival_transformation_smoothing(
         .collect::<Result<Vec<_>, _>>()?;
     let seed_rho = Array1::from_vec(seed_log_lambdas);
 
-    // The ρ domain is not a private `seed ± 12` box: that box was measured
-    // binding on every survival fit (#2670) — the time block's λ sat at exactly
-    // `seed·e¹²` with the search reporting convergence at the wall, because on
-    // a log-linear baseline the second-difference penalty's honest optimum is
-    // `λ → ∞` (the block collapsing to its null space). It is derived per block
-    // from the exit design and the block's penalty (#2812): a search reaching
-    // an edge has found a block that is unpenalized or collapsed to its null
-    // space to working precision.
+    // Derived per block from the exit design and the block's penalty (#2812). At an edge the block
+    // is unpenalized, or collapsed to its null space, to working precision. That can be the honest
+    // optimum: on a log-linear baseline the time block's is `λ → ∞` (#2670).
     let (lower, upper) = model.resolvability_rho_domain();
     if lower.len() != num_smoothing {
         return Err(FitFailure::raised(
@@ -2188,58 +1704,29 @@ fn optimize_survival_transformation_smoothing(
         ));
     }
 
-    // Memoize every solved (ρ, cost, gradient) triple. The outer BFGS bridge
-    // queries this objective through TWO separate closures — a value-only probe
-    // (line search) and a value+gradient probe (accepted step) — and routinely
-    // re-asks for the SAME ρ across them (a successful line-search point becomes
-    // the next gradient evaluation). Each `eval_at` call re-runs the full
-    // constrained inner PIRLS over all n rows, so without memoization every
-    // accepted step pays for the identical inner solve twice. The memory
-    // collapses that duplicate to an equality check; the
-    // returned cost/gradient are bit-identical to recomputing, so the BFGS path
-    // and every asserted recovery bar are unchanged — only redundant inner
-    // solves are removed. This mirrors the gamlss outer evaluator's `last_eval`
-    // cache (`families::gamlss::builders`).
+    // Every solved point with its value, its gradient and its certified inner mode: an evaluation
+    // is an inner solve over all rows, and the search asks for the same `ρ` more than once.
     //
-    // The entry also carries the certified inner mode β̂ it was evaluated at. The
-    // terminal mint asks for curvature at the ρ it has just valued, and the cache
-    // holds no Hessian, so that request evaluates again (#2912). It evaluates at
-    // THIS mode: continuing P-IRLS from it stops at a second "converged" β̂ whose
-    // LAML differs from the valued one by more than the outer value-agreement
-    // audit admits (#1082 q26: 1.390e-4 against a 2.274e-5 bound), and the mint
-    // then refused a converged fit for pricing value and curvature at two modes.
-    // A line-search value probe stores no gradient, so a gradient request at its ρ
-    // evaluates at its mode instead of reading one.
+    // A request for curvature, or for a gradient where only the value was asked for, evaluates
+    // again at the stored mode. P-IRLS continued from it stops at a second converged mode, whose
+    // LAML can differ by more than the outer audit admits, and value and curvature would be priced
+    // at two modes (#1082, #2912).
     //
-    // The certificate follows the criterion away from its point and then asks for that
-    // point again. P-IRLS from the last mode out there can stop short of the certificate's
-    // mode, and a fit already certified was refused. So no solved point is forgotten, and
-    // one asked for again is priced at its own mode, which is also where the next solve
-    // and the published refit start.
+    // No point is forgotten. The certificate follows the criterion away from its point and then
+    // asks for that point again, and P-IRLS from the last mode out there can stop short of the
+    // certificate's.
     let solved_points: std::cell::RefCell<
         Vec<(Array1<f64>, f64, Option<Array1<f64>>, Array1<f64>)>,
     > = std::cell::RefCell::new(Vec::new());
-    // Warm-start chaining for the inner PIRLS across outer probes (#2298). The
-    // generic BFGS bridge evaluates this objective at a sequence of spatially
-    // adjacent ρ — line-search probes walk along one direction and accepted steps
-    // advance it — so the last CONVERGED β̂(ρ_prev) is a far better inner seed than
-    // the fixed cold β̂(ρ_seed). As the selector over-smooths the baseline out
-    // toward its box bound the probe ρ drift O(10) log-λ units from the seed,
-    // where the stale cold seed leaves the coupled constrained inner PIRLS
-    // non-convergent: `eval_at` then returns typed inner non-convergence, every
-    // line-search step reads +∞ cost, and BFGS starves — the observed death at ~5
-    // iterations with |Pg| ≫ tol and the baseline coordinate railed.
+    // The start of the next inner solve: the last mode the LAML valued. The search moves `ρ` in
+    // steps, so that mode is near, while the cold start leaves the bounded solve unconverged once
+    // `ρ` has moved by several units (#2298).
     //
-    // Without delayed entry the inner penalized likelihood is convex on the
-    // feasible (monotonicity) cone, so every certified solve at one ρ has the
-    // same objective value whatever its feasible seed, and chaining only restores
-    // the inner convergence at drifted ρ. With delayed entry it need not be
-    // convex: it can hold more than one certified mode at one ρ, and the seed
-    // decides which one a solve reaches (#4589). The chain then follows the
-    // branch of its first mode, which `survival_first_inner_start` selects. Only
-    // a mode the LAML values advances the seed (see below), so a refused probe
-    // cannot move the chain, or the published refit that starts from it, onto a
-    // branch where the criterion does not exist.
+    // Under delayed entry one `ρ` can have several certified modes, and the start decides which is
+    // reached (#4589). The search then stays on the branch of its first mode, which
+    // `survival_first_inner_start` selects. Only a mode the LAML values moves the start, so a
+    // refused trial cannot lead it, or the published refit, to a branch where the criterion does
+    // not exist.
     let (start_rho, first_inner_start) = if averaged.is_some() {
         (seed_rho.clone(), beta0.clone())
     } else {
@@ -2295,22 +1782,10 @@ fn optimize_survival_transformation_smoothing(
         let mut candidate = model.clone();
         candidate
             .set_penalty_lambdas(&physical_smoothing)
-            // A lambda THIS TRIAL RHO produced was refused by the model. The
-            // outer search's only lever is rho, and moving it is the right
-            // response, so the verdict must be per-trial-point, not per-problem
-            // (#2531/#2590): minting `InvalidInput` here graded the refusal
-            // Fatal (`is_trial_point_infeasible` is false for it) and killed the
-            // whole outer search instead of retreating from one rho.
-            //
-            // `set_penalty_lambdas`'s length-mismatch arm is structurally
-            // unreachable from this call site: the proposal has one coordinate
-            // per penalty block by construction (`OuterProblem::new(num_smoothing)`
-            // below). The only reachable arm is the lambda-VALUE arm, which is
-            // rho-local.
-            //
-            // `wrap_preserving_trial_point` is deliberately NOT used here: the
-            // source only ever produces `InvalidInput`, for which that helper is
-            // a no-op, so it would be a silent non-fix.
+            // The model refused a strength that this trial `ρ` produced. Another `ρ` can be fine,
+            // so the refusal belongs to the trial point and the search retreats (#2531, #2590). The
+            // other error, a length mismatch, cannot happen: there is one coordinate per penalty
+            // block.
             .map_err(|error| {
                 gam_solve::estimate::EstimationError::TrialPointRefused {
                     reason: format!("survival smoothing trial lambda rejected: {error}"),
@@ -2325,20 +1800,10 @@ fn optimize_survival_transformation_smoothing(
                     &survival_pirls_options(structural_lower_bounds),
                     "survival smoothing selection",
                 )?;
-                // The envelope gradient exists only at a certified beta optimum. A
-                // finite exhausted state is a checkpoint, not a derivative-bearing
-                // objective sample, so refuse this trial point and let the generic
-                // outer bridge retreat from this rho without fabricating a cost or a
-                // zero gradient.
-                //
-                // The refusal carries the solve's real terminal status. Mapping every
-                // non-`Converged` status to `PirlsDidNotConverge { max_iterations }`
-                // printed "did not converge within 400 iterations" for solves that had
-                // stopped after 2 to 9 iterations on a numerical plateau
-                // (`LmStepSearchExhausted`, exact decrement just above its threshold),
-                // pointing diagnosis at a budget that was never spent (#2705, #1561).
-                // Both variants grade as the same trial-point retreat
-                // (`EstimationError::is_trial_point_infeasible`, one table since #2593).
+                // The envelope gradient exists only at a certified optimum, so any other end is
+                // refused and the search retreats from this `ρ`. The refusal carries the solve's
+                // own status, because a solve can stop long before its iteration limit (#1561,
+                // #2705).
                 if !survival_pirls_status_is_certified(summary.status) {
                     // The exact decrement is the half of the certificate a plateau exit
                     // misses by, so the refusal reports it on the same monotonicity rows,
@@ -2397,23 +1862,8 @@ fn optimize_survival_transformation_smoothing(
             .map_err(|error| {
                 error.wrap_preserving_trial_point("survival smoothing LAML evaluation failed")
             })?;
-        // The gradient is ∂LAML/∂ρ over the active blocks, which are exactly the
-        // outer coordinates. A layout defect and a trial-point defect must not
-        // share a verdict, so the layout check comes FIRST and each gets the
-        // grading it earns.
-        //
-        // A gradient whose length is not the block count is a LAYOUT defect of
-        // the evaluator, not a property of this rho: no choice of rho changes a
-        // gradient's length. It stays Fatal `InvalidInput`.
-        //
-        // Recorded honestly, because it cuts the other way: the framework's own
-        // `OuterThetaLayout::validate_gradient_len`
-        // (`rho_optimizer/capability.rs`) grades a gradient-length mismatch
-        // RECOVERABLE. So the "the layer below already says so" argument that
-        // justifies the cost and gradient arms below points the OPPOSITE
-        // direction here. This keeps the pre-existing Fatal grading for the
-        // layout half and changes only the halves where the framework agrees;
-        // resolving which of the two sites is miscategorized is separate work.
+        // A gradient of the wrong length is a defect of the evaluator that no `ρ` mends, so it is
+        // fatal. It is checked before the values, whose defects belong to the trial point.
         if grad_full.len() != num_smoothing {
             return Err(gam_solve::estimate::EstimationError::InvalidInput(format!(
                 "survival smoothing LAML gradient has {} entries for \
@@ -2457,32 +1907,14 @@ fn optimize_survival_transformation_smoothing(
 
     let context =
         format!("survival transformation smoothing-parameter selection (dim={num_smoothing})");
-    // `OuterProblem::run` returns `Ok` only after its analytic projected-KKT
-    // certificate accepts the selected rho. Exhaustion is
-    // `EstimationError::RemlDidNotConverge`, whose rho checkpoint is preserved
-    // in the error; a seed or best-so-far smoothing value is never promoted to
-    // an estimator merely because a fixed-lambda inner solve was finite.
-    //
-    // A refused result is non-convergence, not an invitation to rebuild the
-    // search with an arbitrary caller-owned retry budget.
+    // `run` returns `Ok` only with its certificate. Exhaustion is
+    // `EstimationError::RemlDidNotConverge`, which carries the last `ρ`: a seed or a best-so-far
+    // strength is never published as an estimate.
     let problem = OuterProblem::new(num_smoothing)
         .with_problem_size(model.n_observations(), beta0.len())
         .with_gradient(Derivative::Analytic)
-        // The analytic LAML ρ-Hessian (#2912) drives the search: the planner
-        // routes an analytic gradient over a declared analytic Hessian to ARC,
-        // whose cubic model is the exact second-order expansion of this
-        // criterion, and `final_hessian` holds the ρ-Hessian at the selected ρ.
-        //
-        // Searching gradient-only BFGS and reading this Hessian only at the
-        // terminal mint (#2359's optimize-3/certify-4 split) was measured to
-        // stop short of the certificate here. On the Weibull-AFT `by`-factor
-        // fixtures (dim=6), the mint refused |Pg| = 3.173e-2 against a bound
-        // of 1.855e-3, and 2.718e-1 against 1.887e-3 on the curved twin, with
-        // `hessian_psd=yes`. Main's reference-quality runs flipped between
-        // refusal and pass across unrelated commits (#3201 row 3). A
-        // positive-definite secant model built along six coupled log-λ
-        // coordinates, several near a λ → ∞ null-space rail, is not the
-        // curvature the certificate judges. The exact Hessian is.
+        // The search uses the exact Hessian (#2912). On the gradient alone it stopped short of the
+        // certificate with six coupled strengths, several of them near `λ → ∞` (#3201).
         .with_hessian(gam_problem::DeclaredHessianForm::Dense)
         .with_bounds(lower.clone(), upper.clone())
         .with_initial_rho(start_rho);
@@ -2589,22 +2021,16 @@ fn survival_conditional_covariance_from_penalized_hessian(
     Ok(symm)
 }
 
-/// The cone-truncated posterior of a bound-constrained survival transformation
-/// fit (gam#3575).
+/// The posterior of a survival transformation fit with bounds, truncated to its cone (#3575).
 ///
-/// The inner solve minimizes `F(β) = −ℓ(β) + ½βᵀSβ` over `{β : β_j ≥ lb_j}`.
-/// Its second-order expansion at the returned mode `β̂`, with gradient `g` and
-/// Hessian `H`, is the Gaussian `N(β̂ − H⁻¹g, H⁻¹)`: at an interior mode `g = 0`
-/// and the centre is the mode, but on an active bound `g_j` is the bound's
-/// multiplier and the ambient centre sits outside the cone. The posterior is
-/// that Gaussian restricted to the cone, and its mean and covariance are the
-/// truncated-Gaussian moments the shared constrained-posterior construction
-/// computes — the same construction the custom-family and standard-GAM fits
-/// publish. Each finite bound is one row `e_jᵀβ ≥ lb_j`.
+/// The inner solve minimizes `F(β) = −ℓ(β) + ½β'Sβ` over `β_j ≥ lb_j`. To second order around its
+/// mode `β̂`, with gradient `g` and Hessian `H`, that is the Gaussian `N(β̂ − H⁻¹g, H⁻¹)`. On an
+/// active bound `g_j` is the bound's multiplier, and the centre lies outside the cone. The
+/// posterior is this Gaussian restricted to the cone, with the moments of the shared
+/// constrained-posterior construction. Each finite bound is one row `e_j'β ≥ lb_j`.
 ///
-/// `None` when nothing is bounded. Where no bound is within the ambient law's
-/// reach the moments are the Gaussian's and nothing is corrected, but the bounds
-/// stay with the fit: a functional can weight that law towards them.
+/// `None` without a bound. Where no bound is within reach the moments are the Gaussian's, but the
+/// bounds stay with the fit: a functional can weight that law towards them.
 fn survival_bound_truncated_posterior(
     ambient: &Array2<f64>,
     mode: &Array1<f64>,
@@ -2740,14 +2166,8 @@ fn survival_unified_fit_result(
             })
             .collect::<Result<Vec<_>, _>>()?,
     );
-    // #2301 defect E: the `UnifiedFitResult` invariant requires
-    // `exp(log_lambdas) == lambdas` BIT-exactly (the validator round-trips
-    // `checked_exp_log_strength(log_λ)` against `λ`), but `ln` then `exp` is not
-    // bit-stable, so deriving `log_lambdas = ln(λ)` from the raw penalty-block λ
-    // fails the round-trip. log-λ (= ρ) is the canonical source — the outer
-    // optimizer works in ρ-space — so re-derive `λ = exp(log_λ)` here to make the
-    // two fields bit-consistent (a ≤1-ulp change to the stored λ). This was masked
-    // until the certificate-wiring fix (defect D) let assembly reach the invariant.
+    // `UnifiedFitResult` requires `exp(log_lambdas) == lambdas` to the bit, and `exp(ln λ)` is not
+    // always `λ`. The search works in `ρ = log λ`, so `λ` is derived from it here (#2301).
     let lambdas = Array1::from_vec(
         log_lambdas
             .iter()
@@ -2794,17 +2214,10 @@ fn survival_unified_fit_result(
     // under a strength near its limit. The smooth-term score test reads it.
     let weighted_gram = likelihood.hessian.to_dense();
 
-    // #2373 defect C: a converged single-cause transformation/weibull survival
-    // fit carries the full observed-information penalized Hessian
-    // `H = X'W_H X + S(λ)` — the very matrix the EDF trace-solves above already
-    // factor — so the conditional Bayesian covariance `Vb = H⁻¹` (unit
-    // dispersion) is available and MUST be persisted. Without it `predict()`
-    // refuses every covariance-requiring mode with "fit result does not contain
-    // conditional covariance" (survival/predict.rs). The coefficient gauge here
-    // is the identity (`Gauge::identity(&[beta.len()])` below), so `H⁻¹` is
-    // already in the raw block coordinates β lives in — no gauge lift is needed
-    // (unlike the location-scale path's `lift_conditional_covariance`). The
-    // caller's `reml_score` has already refused a mode whose Hessian is not SPD.
+    // The conditional covariance `Vb = H⁻¹` at unit dispersion, from the `H` whose traces are taken
+    // above. Every prediction with an uncertainty reads it (#2373). The gauge is the identity, so
+    // it is in the coordinates of `β` already. A mode whose `H` is not positive definite was
+    // refused with its criterion.
     let ambient_conditional =
         survival_conditional_covariance_from_penalized_hessian(&penalized_hessian)?;
     // gam#3575: the inner solve enforced the baseline cone `β_j ≥ lb_j`, so the
@@ -2836,40 +2249,18 @@ fn survival_unified_fit_result(
     })?;
     let penalized_hessian = gam_problem::dispersion_cov::UnscaledPrecision::wrap(penalized_hessian);
 
-    // #2627: on the FIXED-lambda survival path, lambda is a CONSTANT of the model
-    // rather than an estimate, so `Vp = Vb` EXACTLY and the corrected covariance
-    // must be persisted too.
+    // Strengths that are constants of the model and no estimates (`outer_iterations == 0` without a
+    // certificate, as in a parametric Weibull fit) have no variance, so the corrected covariance is
+    // `Vp = Vb` exactly. It is published, because predictions ask for the corrected one by default
+    // (#2627).
     //
-    // The caller sets `outer_iterations = 0` with no certificate on exactly one
-    // branch, and says so there: "No smoothing coordinate was optimized (e.g.
-    // the fixed-lambda parametric Weibull baseline path): the fit is
-    // fixed-outer". With no rho estimated there is no rho-variance to integrate
-    // over, so the smoothing correction `J*V_rho*J'` is the zero matrix and
-    // `Vp = Vb + 0 = Vb`. This is an identity of the definition, not a fallback
-    // to a weaker uncertainty object -- it is the same one `gam-predict`'s
-    // `reported_covariance` applies when `lambdas.is_empty()`, stated on
-    // the ESTIMATOR instead of on the coordinate count, which is what this path
-    // needs: it carries penalty blocks (so `lambdas` is non-empty) whose lambdas
-    // were never selected.
-    //
-    // What the absence cost: `gam predict` defaults to `--mode posterior-mean
-    // --covariance-mode corrected`, so EVERY interval request on a fixed-lambda
-    // survival model died with "saved model does not contain smoothing-corrected
-    // covariance; refit before requesting --covariance-mode corrected" -- an
-    // instruction no refit could satisfy, because there was no correction to
-    // compute. The sibling conditional covariance right above was persisted for
-    // the same reason under #2373; this is the other half of that fix.
-    //
-    // A fit whose lambda WAS selected publishes `Vp = Vb + C`, the correction
-    // averaged over every lambda (`gam_solve::strength_average`), with `V_ρ` from
-    // the analytic LAML rho-Hessian the certificate judged (#2912). A lambda at
-    // its limit has no finite rho-variance (#2337 Thm 2.3), but the data still
-    // allow it smaller values, and the average carries those. The first-order
-    // correction `A·V_ρ·Aᵀ`, `A = Vb·U`, stays beside it for the corrected degrees
-    // of freedom. Column k of `U` is `∂(S_λ β̂)/∂ρ_k = λ_k S_k β̂` over block k's
-    // range, in the identity-gauge coordinates `Vb` lives in. A
-    // refused interior keeps the typed absence: handing back `Vb` under a
-    // corrected request would silently under-report every interval. Where draws meet the baseline
+    // Selected strengths give `Vp = Vb + C`, the correction averaged over every strength
+    // (`gam_solve::strength_average`), with `V_ρ` from the Hessian the certificate judged (#2912).
+    // A strength at its limit has no finite variance in `ρ` (#2337), but the data still allow it
+    // smaller values, and the average carries those. The first-order correction `A·V_ρ·A'`, `A =
+    // Vb·U`, stays beside it for the corrected degrees of freedom. Column `k` of `U` is `∂(S_λ
+    // β̂)/∂ρ_k = λ_k S_k β̂` over the range of block `k`. A refused interior keeps its typed
+    // absence: `Vb` in its place would under-report every interval. Where draws meet the baseline
     // cone, the strengths of the baseline keep the first-order correction
     // (`ConstrainedPosteriorGeometry::averaged_correction`).
     let lambda_is_fixed = outer_iterations == 0 && criterion_certificate.is_none();
@@ -3959,14 +3350,6 @@ pub(crate) fn fit_transformation_normal_model(
 
 #[cfg(test)]
 mod survival_edf_tests {
-    // The #2301 anchor gauge that used to make this Hessian singular is now
-    // removed at design build (the Weibull Linear time-basis dropped its redundant
-    // constant column), so `survival_edf_from_dense_hessian` is back to the exact
-    // factorize + trace-solve path. The earlier rank-certified-pseudoinverse gauge
-    // tests are therefore obsolete and dropped; the exact-solve contract retained
-    // here is a correct exact trace on a well-conditioned Hessian. The end-to-end
-    // healthy-fit gate is the Weibull ALO regression
-    // (tests/bug_hunt_2301_diagnose_alo_multiclass_test.rs).
     use super::*;
     use crate::survival::PenaltyBlock;
     use ndarray::array;

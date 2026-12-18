@@ -11,7 +11,6 @@
 
 use super::*;
 use crate::custom_family::{CustomFamilyBlockPsiDerivative, PsiDesignMap};
-use crate::row_kernel::RowSet;
 
 /// The primary-space directions a row's likelihood derivatives are contracted
 /// with: `pair` in the higher of two consecutive orders, `single` in the lower.
@@ -42,20 +41,17 @@ impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G
         &self,
         what: &str,
         weight: Option<&Array2<f64>>,
-        row_weights: &[f64],
         directions: &[&[f64]],
     ) -> Result<(), String> {
-        let (n, p) = (self.family.n, self.slices.total);
+        let p = self.slices.total;
         let finite = |d: &&[f64]| d.len() == p && d.iter().all(|x| x.is_finite());
         if weight.is_none_or(|weight| weight.dim() == (p, p))
-            && row_weights.len() == n
             && directions.iter().all(finite)
         {
             return Ok(());
         }
         Err(format!(
-            "survival {what} requires a ({p}, {p}) trace weight, {n} row weights and finite \
-             directions of length {p}"
+            "survival {what} requires a ({p}, {p}) trace weight and finite directions of length {p}"
         ))
     }
 
@@ -66,39 +62,31 @@ impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G
         Ok((primaries, inputs))
     }
 
-    /// The likelihood derivatives of total order `order` of every walked row, in walk order.
-    pub(super) fn row_derivatives(
-        &self,
-        rows: &RowSet,
-        order: usize,
-    ) -> Result<Vec<G::Derivative>, String> {
-        (0..rows.walk_len(self.family.n))
+    /// The likelihood derivatives of total order `order` of every row.
+    pub(super) fn row_derivatives(&self, order: usize) -> Result<Vec<G::Derivative>, String> {
+        (0..self.family.n)
             .into_par_iter()
-            .map(|position| {
-                let row = rows.row_at(position).0;
-                self.family.row_derivative::<P, G>(row, &self.block_states, order)
-            })
+            .map(|row| self.family.row_derivative::<P, G>(row, &self.block_states, order))
             .collect()
     }
 
-    /// `weight·(T⁽ᵏ⁺²⁾[x, y] + T⁽ᵏ⁺¹⁾[z])` of row `row` for `k = order`, with
+    /// `T⁽ᵏ⁺²⁾[x, y] + T⁽ᵏ⁺¹⁾[z]` of row `row` for `k = order`, with
     /// `(x, y)` the pair of `directions` and `z` its single one.
     fn contracted_row_derivative(
         &self,
         row: usize,
         order: usize,
-        weight: f64,
         directions: RowDirections<P>,
     ) -> Result<G::Derivative, String> {
         let (primaries, inputs) = self.row_point(row)?;
         let mut out = G::Derivative::zero(order);
         if let Some((x, y)) = directions.pair {
             let list = rigid_row_derivative::<P, G>(order + 2, &primaries, &inputs)?;
-            out.add_scaled(weight, &list.contract(&x).contract(&y));
+            out.add_scaled(1.0, &list.contract(&x).contract(&y));
         }
         if let Some(z) = directions.single {
             let list = rigid_row_derivative::<P, G>(order + 1, &primaries, &inputs)?;
-            out.add_scaled(weight, &list.contract(&z));
+            out.add_scaled(1.0, &list.contract(&z));
         }
         Ok(out)
     }
@@ -134,12 +122,12 @@ impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G
         u: &[f64],
         v: &[f64],
     ) -> Result<Vec<Array2<f64>>, String> {
-        self.check_request("third information derivative", None, &vec![1.0; self.family.n], &[u, v])?;
+        self.check_request("third information derivative", None, &[u, v])?;
         let tensors = (0..self.family.n)
             .into_par_iter()
             .map(|row| self.third_information_row_tensor(row, u, v))
             .collect::<Result<Vec<_>, String>>()?;
-        self.all_axes_primary_tensor_pullback(&RowSet::All, &tensors)
+        self.all_axes_primary_tensor_pullback(&tensors)
     }
 
     /// One row of [`Self::third_information_all_axes`], out of line so that its frame is not part of
@@ -153,7 +141,7 @@ impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G
     ) -> Result<[[[f64; P]; P]; P], String> {
         let pair = (self.jacobian_action(row, u), self.jacobian_action(row, v));
         let directions = RowDirections { pair: Some(pair), single: None };
-        Ok(self.contracted_row_derivative(row, 3, 1.0, directions)?.tensor())
+        Ok(self.contracted_row_derivative(row, 3, directions)?.tensor())
     }
 
     /// `∇²_β tr(W·H(β))` from every row's fourth derivatives at this kernel's
@@ -167,22 +155,17 @@ impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G
         self.chunked_pullback_reduce(weight, |row, projected| Ok(fourth[row].trace(projected).matrix()))
     }
 
-    /// `Σ_r w_r·Jᵀ⟨JWJᵀ, T⁶[x_r, y_r] + T⁵[z_r]⟩J`: the trace-contracted Hessian
+    /// `Σ_r Jᵀ⟨JWJᵀ, T⁶[x_r, y_r] + T⁵[z_r]⟩J`: the trace-contracted Hessian
     /// derivative `⟨W, D H²[e_a, e_b]⟩` along whatever moves the primaries by the
     /// given directions and leaves `J` fixed: coefficient directions (gam#2894) or
     /// a baseline chart's offsets (gam#2930).
     pub(crate) fn contracted_trace_hessian_along(
         &self,
         weight: &Array2<f64>,
-        row_weights: &[f64],
         directions: impl Fn(usize) -> Result<RowDirections<P>, String> + Sync,
     ) -> Result<Array2<f64>, String> {
-        self.check_request("contracted trace Hessian derivative", None, row_weights, &[])?;
-        self.chunked_pullback_reduce(weight, |row, projected| match row_weights[row] {
-            0.0 => Ok([[0.0; P]; P]),
-            row_weight => self
-                .contracted_row_derivative(row, 4, row_weight, directions(row)?)
-                .map(|list| list.trace(projected).matrix()),
+        self.chunked_pullback_reduce(weight, |row, projected| {
+            Ok(self.contracted_row_derivative(row, 4, directions(row)?)?.trace(projected).matrix())
         })
     }
 
@@ -195,17 +178,16 @@ impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G
         derivative_blocks: &[Vec<CustomFamilyBlockPsiDerivative>],
         psi_index: usize,
         weight: &Array2<f64>,
-        row_weights: &[f64],
         u: Option<&[f64]>,
     ) -> Result<Option<Array2<f64>>, String> {
         let Some(axis) = self.family.design_psi_map(derivative_blocks, psi_index)? else {
             return Ok(None);
         };
         let what = "design ψ contracted trace Hessian derivative";
-        self.check_request(what, Some(weight), row_weights, u.as_slice())?;
+        self.check_request(what, Some(weight), u.as_slice())?;
         let beta = flat_beta(&self.block_states)?;
         let u = u.map(ArrayView1::from);
-        self.row_sum(row_weights, |row| {
+        self.row_sum(|row| {
             let (primaries, inputs) = self.row_point(row)?;
             let list = |order| rigid_row_derivative::<P, G>(order, &primaries, &inputs);
             let (jacobian, motion) = (self.row_jacobian(row), self.design_motion(&axis, row)?);
@@ -239,7 +221,6 @@ impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G
         psi_i: usize,
         psi_j: usize,
         weight: &Array2<f64>,
-        row_weights: &[f64],
     ) -> Result<Option<Array2<f64>>, String> {
         let Some((axis_i, axis_j, axis_ij)) =
             self.family.design_psi_pair_maps(derivative_blocks, psi_i, psi_j)?
@@ -247,9 +228,9 @@ impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G
             return Ok(None);
         };
         let what = "design ψ-pair contracted trace Hessian derivative";
-        self.check_request(what, Some(weight), row_weights, &[])?;
+        self.check_request(what, Some(weight), &[])?;
         let beta = flat_beta(&self.block_states)?;
-        self.row_sum(row_weights, |row| {
+        self.row_sum(|row| {
             let (primaries, inputs) = self.row_point(row)?;
             let list = |order| rigid_row_derivative::<P, G>(order, &primaries, &inputs);
             let (fourth, fifth) = (list(4)?, list(5)?);
@@ -290,19 +271,17 @@ impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G
         .map(Some)
     }
 
-    /// `Σ_r w_r·M_r` over the rows the measure keeps.
+    /// `Σ_r M_r` over the rows.
     fn row_sum(
         &self,
-        row_weights: &[f64],
         matrix: impl Fn(usize) -> Result<Array2<f64>, String> + Sync,
     ) -> Result<Array2<f64>, String> {
         let p = self.slices.total;
-        let rows: Vec<usize> = (0..self.family.n).filter(|&row| row_weights[row] != 0.0).collect();
         chunked_row_reduction(
-            &rows,
+            self.family.n,
             || Array2::<f64>::zeros((p, p)),
             |row, total| {
-                total.scaled_add(row_weights[row], &matrix(row)?);
+                *total += &matrix(row)?;
                 Ok(())
             },
             |total, part| *total += &part,

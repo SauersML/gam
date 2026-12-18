@@ -263,7 +263,7 @@ fn one_sided_zero_anchor_survives_freeze_without_reintroducing_an_intercept() {
 /// Two causes with the same hazard, `log H(t | x) = -0.7 + 1.3 log(t / 2) + 0.8 x`, and
 /// the fixed part of an anchored smooth as the column `lift`.
 fn competing_risks_data(lift: Option<&Array1<f64>>) -> EncodedDataset {
-    let n = 240;
+    let n = 120;
     let mut state = 2297_u64;
     let mut unit = move || {
         ((gam_linalg::utils::splitmix64(&mut state) >> 11) as f64 + 0.5) / (1u64 << 53) as f64

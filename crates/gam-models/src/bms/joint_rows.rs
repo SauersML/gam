@@ -9,12 +9,11 @@
 
 use super::exact_eval_cache::*;
 use super::family::*;
-use super::flex_row::{GRADIENT_DEGREE, HESSIAN_DEGREE};
 use super::hessian_paths::*;
 use super::residual_repair_kernel::{ResidualDriveKernel, residual_hessian_dense};
 use super::row_kernel::*;
 use super::*;
-use crate::row_kernel::{RowKernelCache, RowSet};
+use crate::row_kernel::RowKernelCache;
 use gam_linalg::pairwise_reduce::par_deterministic_try_block_fold_by_work;
 use std::ops::Range;
 
@@ -95,12 +94,10 @@ impl BernoulliMarginalSlopeFamily {
             return Ok(state);
         }
         let neg_log_lik = if self.effective_flex_active(block_states)? {
-            let degree = if need_hessian { HESSIAN_DEGREE } else { GRADIENT_DEGREE };
             self.lower_flex_row(
                 row,
                 block_states,
                 Self::row_ctx(cache, row),
-                cache.cell_moments(row, degree),
                 need_hessian,
                 scratch,
             )?
@@ -171,74 +168,12 @@ impl BernoulliMarginalSlopeFamily {
         Ok(sums)
     }
 
-    /// The log-likelihood and score the device reduced from its resident rows, or
-    /// `None` when the rows live on the host. A failed launch is an error; it never
-    /// falls back to host rows.
-    #[cfg(target_os = "linux")]
-    pub(super) fn device_joint_gradient(
-        cache: &BernoulliMarginalSlopeExactEvalCache,
-    ) -> Result<Option<ExactNewtonJointGradientEvaluation>, String> {
-        let Some(device) = cache.row_primary_hessians.device() else {
-            return Ok(None);
-        };
-        let reduced = crate::bms::gpu::flex::require_selected_gpu_result(
-            "joint gradient",
-            crate::bms::gpu::row::launch_bms_flex_row_joint_gradient(device),
-        )?;
-        if reduced.gradient.len() != cache.slices.total {
-            return Err(format!(
-                "BMS joint gradient: the device returned {} coefficients for {}",
-                reduced.gradient.len(),
-                cache.slices.total
-            ));
-        }
-        Ok(Some(ExactNewtonJointGradientEvaluation {
-            log_likelihood: reduced.log_likelihood,
-            gradient: Array1::from_vec(reduced.gradient),
-        }))
-    }
-
-    /// The joint Hessian the device reduced from its resident rows, as
-    /// [`Self::device_joint_gradient`] reduces the score.
-    #[cfg(target_os = "linux")]
-    fn device_joint_hessian(
-        cache: &BernoulliMarginalSlopeExactEvalCache,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let Some(device) = cache.row_primary_hessians.device() else {
-            return Ok(None);
-        };
-        let total = cache.slices.total;
-        let flat = crate::bms::gpu::flex::require_selected_gpu_result(
-            "joint Hessian",
-            crate::bms::gpu::row::launch_bms_flex_row_dense(device),
-        )?;
-        Array2::from_shape_vec((total, total), flat)
-            .map(Some)
-            .map_err(|error| format!("BMS joint Hessian: device image for {total} coefficients: {error}"))
-    }
-
-    #[cfg(target_os = "linux")]
-    fn device_joint_hessian_product(
-        device: &crate::bms::gpu::row::DeviceResidentRowHess,
-        direction: &Array1<f64>,
-    ) -> Result<Array1<f64>, String> {
-        crate::bms::gpu::flex::require_selected_gpu_result(
-            "joint-Hessian product",
-            crate::bms::gpu::row::launch_bms_flex_row_hvp(device, &direction.to_vec()),
-        )
-        .map(Array1::from_vec)
-    }
-
     /// A flexible fit's log-likelihood and score.
     pub(super) fn flex_joint_gradient(
         &self,
         block_states: &[ParameterBlockState],
         cache: &BernoulliMarginalSlopeExactEvalCache,
     ) -> Result<ExactNewtonJointGradientEvaluation, String> {
-        #[cfg(target_os = "linux")]
-        if let Some(gradient) = Self::device_joint_gradient(cache)? {
-            return Ok(gradient);
-        }
         let sums = self.flex_row_sums(block_states, cache, false)?;
         Ok(ExactNewtonJointGradientEvaluation {
             log_likelihood: -sums.neg_log_lik,
@@ -252,12 +187,6 @@ impl BernoulliMarginalSlopeFamily {
         block_states: &[ParameterBlockState],
         cache: &BernoulliMarginalSlopeExactEvalCache,
     ) -> Result<ExactNewtonJointFusedDenseEvaluation, String> {
-        #[cfg(target_os = "linux")]
-        if let (Some(gradient), Some(hessian)) =
-            (Self::device_joint_gradient(cache)?, Self::device_joint_hessian(cache)?)
-        {
-            return Ok(ExactNewtonJointFusedDenseEvaluation { gradient, hessian });
-        }
         let sums = self.flex_row_sums(block_states, cache, true)?;
         Ok(ExactNewtonJointFusedDenseEvaluation {
             gradient: ExactNewtonJointGradientEvaluation {
@@ -302,8 +231,8 @@ impl BernoulliMarginalSlopeFamily {
         cache: &RowKernelCache<K>,
     ) -> ExactNewtonJointGradientEvaluation {
         ExactNewtonJointGradientEvaluation {
-            log_likelihood: row_kernel_log_likelihood(cache, &RowSet::All),
-            gradient: -row_kernel_gradient(kernel, cache, &RowSet::All),
+            log_likelihood: row_kernel_log_likelihood(cache),
+            gradient: -row_kernel_gradient(kernel, cache),
         }
     }
 
@@ -314,7 +243,7 @@ impl BernoulliMarginalSlopeFamily {
     ) -> Result<ExactNewtonJointFusedDenseEvaluation, String> {
         if self.residual_active() {
             let kernel = ResidualDriveKernel::new(self.clone(), block_states.to_vec())?;
-            let cache = build_row_kernel_cache(&kernel, &RowSet::All)?;
+            let cache = build_row_kernel_cache(&kernel)?;
             return Ok(ExactNewtonJointFusedDenseEvaluation {
                 gradient: Self::row_kernel_joint_gradient(&kernel, &cache),
                 hessian: residual_hessian_dense(&kernel, &cache)?,
@@ -322,10 +251,10 @@ impl BernoulliMarginalSlopeFamily {
         }
         if !self.effective_flex_active(block_states)? {
             let kernel = BernoulliRigidRowKernel::new(self.clone(), block_states.to_vec());
-            let cache = build_row_kernel_cache(&kernel, &RowSet::All)?;
+            let cache = build_row_kernel_cache(&kernel)?;
             return Ok(ExactNewtonJointFusedDenseEvaluation {
                 gradient: Self::row_kernel_joint_gradient(&kernel, &cache),
-                hessian: row_kernel_hessian_dense(&kernel, &cache, &RowSet::All)?,
+                hessian: row_kernel_hessian_dense(&kernel, &cache)?,
             });
         }
         let cache = self.build_exact_eval_cache(block_states)?;
@@ -360,29 +289,6 @@ impl BernoulliMarginalSlopeFamily {
 
     /// `H·v` for a flexible fit's joint Hessian, in one row pass.
     pub(super) fn joint_hessian_product(
-        &self,
-        direction: &Array1<f64>,
-        block_states: &[ParameterBlockState],
-        cache: &BernoulliMarginalSlopeExactEvalCache,
-    ) -> Result<Array1<f64>, String> {
-        #[cfg(target_os = "linux")]
-        {
-            if let Some(device) = cache.row_primary_hessians.device() {
-                return Self::device_joint_hessian_product(device, direction);
-            }
-            // A racing inner step applies both executors' states and returns the
-            // CPU executor's image; the race times each (gam#3024).
-            if let Some(racing) = cache.row_primary_hessians.race() {
-                return racing.race.apply(
-                    || self.host_joint_hessian_product(direction, block_states, cache),
-                    || Self::device_joint_hessian_product(&racing.device, direction).map(drop),
-                );
-            }
-        }
-        self.host_joint_hessian_product(direction, block_states, cache)
-    }
-
-    fn host_joint_hessian_product(
         &self,
         direction: &Array1<f64>,
         block_states: &[ParameterBlockState],
@@ -425,14 +331,6 @@ impl BernoulliMarginalSlopeFamily {
         block_states: &[ParameterBlockState],
         cache: &BernoulliMarginalSlopeExactEvalCache,
     ) -> Result<Array1<f64>, String> {
-        #[cfg(target_os = "linux")]
-        if let Some(device) = cache.row_primary_hessians.device() {
-            return crate::bms::gpu::flex::require_selected_gpu_result(
-                "joint-Hessian diagonal",
-                crate::bms::gpu::row::launch_bms_flex_row_diagonal(device),
-            )
-            .map(Array1::from_vec);
-        }
         let slices = &cache.slices;
         fold_rows(
             self.y.len(),
@@ -524,7 +422,6 @@ impl BernoulliMarginalSlopeFamily {
         directions: &[Array1<f64>],
         cache: &BernoulliMarginalSlopeExactEvalCache,
     ) -> Result<Vec<BernoulliBlockHessianAccumulator>, String> {
-        self.prewarm_flex_cell_bundle(block_states, cache, 15)?;
         let derivatives = self.pull_back_row_matrices(
             directions.len(),
             &cache.slices,
@@ -555,7 +452,6 @@ impl BernoulliMarginalSlopeFamily {
             .iter()
             .map(|&(u, v)| (position(u), position(v)))
             .collect::<Vec<_>>();
-        self.prewarm_flex_cell_bundle(block_states, cache, 21)?;
         let derivatives = self.pull_back_row_matrices(
             pairs.len(),
             &cache.slices,

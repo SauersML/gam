@@ -14,6 +14,27 @@ use super::{DeviationRuntime, EmpiricalZGrid};
 use crate::latent_anchor::{CalibrationTail, sum_calibration_tail};
 use ndarray::Array1;
 
+/// The ends of the stretches of the score axis on which a row's index is one polynomial:
+/// the score warp's breakpoints, and where `u = a + b·z` meets one of the link
+/// deviation's.
+pub(super) fn score_edges(
+    [score_warp, link_dev]: [Option<&DeviationRuntime>; 2],
+    a: f64,
+    b: f64,
+) -> Vec<f64> {
+    let mut edges = vec![f64::NEG_INFINITY, f64::INFINITY];
+    if let Some(runtime) = score_warp {
+        edges.extend(runtime.breakpoints());
+    }
+    if let Some(runtime) = link_dev.filter(|_| b != 0.0) {
+        let crossings = runtime.breakpoints().iter().map(|knot| (knot - a) / b);
+        edges.extend(crossings.filter(|z| z.is_finite()));
+    }
+    edges.sort_by(f64::total_cmp);
+    edges.dedup();
+    edges
+}
+
 /// A deviation at fixed coefficients.
 struct Curve<'a> {
     breakpoints: &'a [f64],

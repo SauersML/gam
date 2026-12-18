@@ -809,7 +809,6 @@ fn penalty_component_label(info: Option<&PenaltyBlockInfo>, pen_idx: usize) -> S
             Some(format!("separable {penalized_margins:?}"))
         }
         Some(PenaltySource::TensorGlobalRidge) => Some("ridge".to_string()),
-        Some(PenaltySource::MeasureJetScale { level }) => Some(format!("scale {level}")),
         Some(PenaltySource::Other(s)) => Some(s.clone()),
     };
     match role {

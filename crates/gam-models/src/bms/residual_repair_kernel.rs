@@ -51,9 +51,10 @@ use super::residual_repair::{
     mixture_anchor_node_sensitivity, residual_row_nll, residual_row_nll_perturbed,
 };
 use super::*;
-use crate::row_kernel::{RowKernel, RowKernelCache, RowSet};
+use crate::row_kernel::{RowKernel, RowKernelCache};
 use gam_math::jet_scalar::{JetScalar, SymmetricQuadraticCoefficients};
 use gam_math::jet_tower::RowProgram;
+use gam_problem::row_reduction::par_try_reduce_rows;
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::ops::Range;
@@ -184,18 +185,6 @@ fn add_symmetric_outer(target: &mut Array2<f64>, residual: &Range<usize>, mu_d: 
     }
 }
 
-/// `out += scale·J_iᵀ·v`.
-fn add_transpose_vector(
-    kern: &(impl ResidualDriveRows + ?Sized),
-    row: usize,
-    v: &[f64; 5],
-    scale: f64,
-    out: &mut [f64],
-) {
-    let scaled_v: [f64; 5] = std::array::from_fn(|a| scale * v[a]);
-    kern.jacobian_transpose_action(row, &scaled_v, out);
-}
-
 /// Elementwise `a + b` for two row-sum vectors of one length, either possibly
 /// empty because the sweep did not need it.
 fn add_row_sums(mut a: Vec<f64>, b: Vec<f64>) -> Vec<f64> {
@@ -212,9 +201,6 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 
 #[inline]
 fn scaled(h: &[[f64; 5]; 5], w: f64) -> [[f64; 5]; 5] {
-    if w == 1.0 {
-        return *h;
-    }
     std::array::from_fn(|a| std::array::from_fn(|b| w * h[a][b]))
 }
 
@@ -268,7 +254,7 @@ fn pullback_residual_block(
     [surface(0), surface(1)]
 }
 
-/// `acc[res+j, c] += w·μ_j·g_c` and `acc[c, res+j] += w·g_c·μ_j`.
+/// `acc[res+j, c] += μ_j·g_c` and `acc[c, res+j] += g_c·μ_j`.
 ///
 /// Through row and column views, not `acc[[i, j]]`: on a row-varying `Σ(a)` this
 /// runs `2·K·p` updates per row per direction, and the owned array's per-element
@@ -277,9 +263,8 @@ fn pullback_residual_block(
 /// the same products in the same order as a per-element loop: `[res+a, res+b]`
 /// takes `j = a` in the row pass and `j = b` in the column pass, so its updates
 /// still come in ascending `j`.
-fn add_rank_two(acc: &mut Array2<f64>, residual_start: usize, mu: &[f64], g: &[f64], w: f64) {
-    for (j, &m) in mu.iter().enumerate() {
-        let scale = w * m;
+fn add_rank_two(acc: &mut Array2<f64>, residual_start: usize, mu: &[f64], g: &[f64]) {
+    for (j, &scale) in mu.iter().enumerate() {
         if scale == 0.0 {
             continue;
         }
@@ -310,12 +295,12 @@ pub(super) fn residual_hessian_dense(
     let p = kern.n_coefficients();
     let residual = kern.residual_range();
     let invariant = kern.row_invariant_curvature();
-    let (mut hessian, curvature_weight) = RowSet::All.par_try_reduce_fold(
+    let (mut hessian, curvature_weight) = par_try_reduce_rows(
         n,
         || (Array2::<f64>::zeros((p, p)), 0.0_f64),
-        |(mut acc, mut curvature_weight), row, w| -> Result<_, String> {
-            kern.add_pullback_hessian(row, &scaled(&cache.hessians[row], w), &mut acc);
-            let scale = w * cache.gradients[row][V];
+        |(mut acc, mut curvature_weight), row| -> Result<_, String> {
+            kern.add_pullback_hessian(row, &cache.hessians[row], &mut acc);
+            let scale = cache.gradients[row][V];
             if invariant.is_some() {
                 curvature_weight += scale;
             } else {
@@ -348,22 +333,22 @@ pub(super) fn residual_hessian_directional_derivative(
     let invariant = kern.row_invariant_curvature();
     let invariant_mu_d = invariant.map(|curvature| invariant_curvature_action(curvature, &d_beta[residual.clone()]));
     let sums_len = if invariant.is_some() { p } else { 0 };
-    let (mut derivative, h_v_sum, curvature_weight) = RowSet::All.par_try_reduce_fold(
+    let (mut derivative, h_v_sum, curvature_weight) = par_try_reduce_rows(
         n,
         || (Array2::<f64>::zeros((p, p)), vec![0.0_f64; sums_len], 0.0_f64),
-        |(mut acc, mut h_v_sum, mut curvature_weight), row, w| -> Result<_, String> {
+        |(mut acc, mut h_v_sum, mut curvature_weight), row| -> Result<_, String> {
             let jd = kern.jacobian_action(row, d_beta);
             let (_, _, h) = kern.row_kernel(row)?;
             let third = kern.row_third_contracted(row, &jd)?;
-            kern.add_pullback_hessian(row, &scaled(&third, w), &mut acc);
-            let scale = w * dot(&h[V], &jd);
+            kern.add_pullback_hessian(row, &third, &mut acc);
+            let scale = dot(&h[V], &jd);
             if invariant.is_some() {
-                add_transpose_vector(kern, row, &h[V], w, &mut h_v_sum);
+                kern.jacobian_transpose_action(row, &h[V], &mut h_v_sum);
                 curvature_weight += scale;
             } else {
                 let mu_d = kern.curvature_action(row, &d_beta[residual.clone()]);
                 let h_v = transpose_vector(kern, row, &h[V]);
-                add_rank_two(&mut acc, residual.start, &mu_d, &h_v, w);
+                add_rank_two(&mut acc, residual.start, &mu_d, &h_v);
                 kern.add_curvature(row, scale, &mut acc);
             }
             Ok((acc, h_v_sum, curvature_weight))
@@ -371,7 +356,7 @@ pub(super) fn residual_hessian_directional_derivative(
         |(a, ha, wa), (b, hb, wb)| Ok((a + b, add_row_sums(ha, hb), wa + wb)),
     )?;
     if let (Some(curvature), Some(mu_d)) = (invariant, invariant_mu_d.as_deref()) {
-        add_rank_two(&mut derivative, residual.start, mu_d, &h_v_sum, 1.0);
+        add_rank_two(&mut derivative, residual.start, mu_d, &h_v_sum);
         add_invariant_curvature(&mut derivative, &residual, curvature, curvature_weight);
     }
     Ok(derivative)
@@ -404,9 +389,9 @@ pub(super) fn residual_hessian_second_directional_derivative(
     });
     let sums_len = if invariant.is_some() { p } else { 0 };
     // Under a row-invariant covariance the fold carries, besides the matrix,
-    // `Σ w·J_iᵀT³[Je][v,·]`, `Σ w·J_iᵀT³[Jd][v,·]`, the curvature weight of
-    // `2Σ_rr` and `Σ w·h_vv`.
-    let (mut derivative, third_e_sum, third_d_sum, curvature_weight, h_vv_sum) = RowSet::All.par_try_reduce_fold(
+    // `Σ J_iᵀT³[Je][v,·]`, `Σ J_iᵀT³[Jd][v,·]`, the curvature weight of
+    // `2Σ_rr` and `Σ h_vv`.
+    let (mut derivative, third_e_sum, third_d_sum, curvature_weight, h_vv_sum) = par_try_reduce_rows(
         n,
         || {
             (
@@ -417,12 +402,12 @@ pub(super) fn residual_hessian_second_directional_derivative(
                 0.0_f64,
             )
         },
-        |(mut acc, mut third_e_sum, mut third_d_sum, mut curvature_weight, mut h_vv_sum), row, w| -> Result<_, String> {
+        |(mut acc, mut third_e_sum, mut third_d_sum, mut curvature_weight, mut h_vv_sum), row| -> Result<_, String> {
             let jd = kern.jacobian_action(row, d_beta);
             let je = kern.jacobian_action(row, e_beta);
             let (_, _, h) = kern.row_kernel(row)?;
             let fourth = kern.row_fourth_contracted(row, &jd, &je)?;
-            kern.add_pullback_hessian(row, &scaled(&fourth, w), &mut acc);
+            kern.add_pullback_hessian(row, &fourth, &mut acc);
             let third_d = kern.row_third_contracted(row, &jd)?;
             let third_e = kern.row_third_contracted(row, &je)?;
             let (mu_d, mu_e) = match &invariant_mu {
@@ -435,18 +420,18 @@ pub(super) fn residual_hessian_second_directional_derivative(
             let kappa = dot(&d_beta[residual.clone()], &mu_e);
             if kappa != 0.0 {
                 let third_v = kern.row_third_contracted(row, &unit_v)?;
-                kern.add_pullback_hessian(row, &scaled(&third_v, w * kappa), &mut acc);
+                kern.add_pullback_hessian(row, &scaled(&third_v, kappa), &mut acc);
             }
-            let scale = w * (dot(&third_d[V], &je) + kappa * h[V][V]);
-            let h_vv = w * h[V][V];
+            let scale = dot(&third_d[V], &je) + kappa * h[V][V];
+            let h_vv = h[V][V];
             if invariant.is_some() {
-                add_transpose_vector(kern, row, &third_e[V], w, &mut third_e_sum);
-                add_transpose_vector(kern, row, &third_d[V], w, &mut third_d_sum);
+                kern.jacobian_transpose_action(row, &third_e[V], &mut third_e_sum);
+                kern.jacobian_transpose_action(row, &third_d[V], &mut third_d_sum);
                 curvature_weight += scale;
                 h_vv_sum += h_vv;
             } else {
-                add_rank_two(&mut acc, residual.start, &mu_d, &transpose_vector(kern, row, &third_e[V]), w);
-                add_rank_two(&mut acc, residual.start, &mu_e, &transpose_vector(kern, row, &third_d[V]), w);
+                add_rank_two(&mut acc, residual.start, &mu_d, &transpose_vector(kern, row, &third_e[V]));
+                add_rank_two(&mut acc, residual.start, &mu_e, &transpose_vector(kern, row, &third_d[V]));
                 kern.add_curvature(row, scale, &mut acc);
                 add_symmetric_outer(&mut acc, &residual, &mu_d, &mu_e, h_vv);
             }
@@ -457,8 +442,8 @@ pub(super) fn residual_hessian_second_directional_derivative(
         },
     )?;
     if let (Some(curvature), Some((mu_d, mu_e))) = (invariant, invariant_mu.as_ref()) {
-        add_rank_two(&mut derivative, residual.start, mu_d, &third_e_sum, 1.0);
-        add_rank_two(&mut derivative, residual.start, mu_e, &third_d_sum, 1.0);
+        add_rank_two(&mut derivative, residual.start, mu_d, &third_e_sum);
+        add_rank_two(&mut derivative, residual.start, mu_e, &third_d_sum);
         add_invariant_curvature(&mut derivative, &residual, curvature, curvature_weight);
         add_symmetric_outer(&mut derivative, &residual, mu_d, mu_e, h_vv_sum);
     }
@@ -1600,7 +1585,7 @@ mod residual_drive_kernel_tests {
     }
 
     fn cache_of(row: &DriveRow<'_>) -> RowKernelCache<5> {
-        crate::row_kernel::build_row_kernel_cache(row, &RowSet::All).unwrap()
+        crate::row_kernel::build_row_kernel_cache(row).unwrap()
     }
 
     /// `invariant` selects the assemblies' pooled-law path, which applies `2Σ_rr`
@@ -2045,9 +2030,9 @@ mod row_covariance_cache_tests {
         let p = kern.n_coefficients();
         let d: Vec<f64> = (0..p).map(|j| ((j as f64) * 0.53 + 0.8).sin()).collect();
         let e: Vec<f64> = (0..p).map(|j| ((j as f64) * 0.29 + 2.6).cos()).collect();
-        let cache = build_row_kernel_cache(kern, &RowSet::All).expect("row cache");
+        let cache = build_row_kernel_cache(kern).expect("row cache");
         let mut bits: Vec<u64> = cache.nll.iter().map(|v| v.to_bits()).collect();
-        bits.extend(row_kernel_gradient(kern, &cache, &RowSet::All).iter().map(|v| v.to_bits()));
+        bits.extend(row_kernel_gradient(kern, &cache).iter().map(|v| v.to_bits()));
         bits.extend(residual_hessian_dense(kern, &cache).expect("H").iter().map(|v| v.to_bits()));
         bits.extend(residual_hessian_directional_derivative(kern, &d).expect("H'").iter().map(|v| v.to_bits()));
         bits.extend(

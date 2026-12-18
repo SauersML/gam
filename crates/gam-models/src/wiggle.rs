@@ -550,6 +550,11 @@ impl CentredWarp {
         self.degree
     }
 
+    /// The number of its coefficients.
+    pub fn width(&self) -> usize {
+        self.chart.ncols()
+    }
+
     /// The derivative of the given order of every column at every point.
     pub fn basis(&self, index: ArrayView1<'_, f64>, order: usize) -> Result<Array2<f64>, String> {
         let mut raw =

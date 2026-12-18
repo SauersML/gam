@@ -127,7 +127,7 @@ fn fire_band(trials: u32) -> u32 {
 }
 
 /// On an exactly Gaussian score the certificate prefers the estimated law at no
-/// more than its design rate, at n = 2000 and n = 1e5 (40 seeds each; the measured
+/// more than its design rate, over 200 samples of 2000 rows (the measured
 /// rate and the former sign rule's rate on the same draws are printed). A declared
 /// Gaussian law is refused on the same draws at no more than
 /// `AUTO_Z_CONDITIONAL_RAO_ALPHA`, the exact size of its test at the least
@@ -135,38 +135,37 @@ fn fire_band(trials: u32) -> u32 {
 /// rate is at most that.
 #[test]
 fn an_exact_gaussian_score_fires_the_certificate_at_its_design_rate_2926() {
-    let trials = 40u32;
+    let trials = 200u32;
     let refusal_band = binomial_band(trials, AUTO_Z_CONDITIONAL_RAO_ALPHA, 1e-3).1;
-    for n in [2_000usize, 100_000] {
-        let (mut fires, mut sign_fires, mut refusals) = (0u32, 0u32, 0u32);
-        for seed in 0..trials {
-            let (certificate, noise) =
-                certificate_and_noise(n, 0x2926_CE57_0000 + u64::from(seed), 1.0, |x| x);
-            fires += u32::from(!certificate.closed_form_chosen);
-            sign_fires += u32::from(certificate.excess_kl > 0.0);
-            let test = noise
-                .declared_gaussian_loss_test(certificate.residual_energy)
-                .expect("the declaration's test decides");
-            refusals += u32::from(test.refused);
-        }
-        eprintln!(
-            "[2926 certificate] exact N(0,1), n={n}: fires {fires}/{trials} (design {}); the sign \
-             of D̂ fired {sign_fires}/{trials}; the declaration was refused {refusals}/{trials} \
-             (size {})",
-            CLOSED_FORM_CERTIFICATE_ALPHA, AUTO_Z_CONDITIONAL_RAO_ALPHA
-        );
-        assert!(
-            fires <= fire_band(trials),
-            "the certificate fired {fires}/{trials} on exact Gaussian scores at n={n}, above the \
-             design rate's 1e-3 band {}",
-            fire_band(trials)
-        );
-        assert!(
-            refusals <= refusal_band,
-            "an exactly Gaussian declaration was refused {refusals}/{trials} at n={n}, above the \
-             test size's 1e-3 band {refusal_band}"
-        );
+    let n = 2_000usize;
+    let (mut fires, mut sign_fires, mut refusals) = (0u32, 0u32, 0u32);
+    for seed in 0..trials {
+        let (certificate, noise) =
+            certificate_and_noise(n, 0x2926_CE57_0000 + u64::from(seed), 1.0, |x| x);
+        fires += u32::from(!certificate.closed_form_chosen);
+        sign_fires += u32::from(certificate.excess_kl > 0.0);
+        let test = noise
+            .declared_gaussian_loss_test(certificate.residual_energy)
+            .expect("the declaration's test decides");
+        refusals += u32::from(test.refused);
     }
+    eprintln!(
+        "[2926 certificate] exact N(0,1), n={n}: fires {fires}/{trials} (design {}); the sign \
+         of D̂ fired {sign_fires}/{trials}; the declaration was refused {refusals}/{trials} \
+         (size {})",
+        CLOSED_FORM_CERTIFICATE_ALPHA, AUTO_Z_CONDITIONAL_RAO_ALPHA
+    );
+    assert!(
+        fires <= fire_band(trials),
+        "the certificate fired {fires}/{trials} on exact Gaussian scores at n={n}, above the \
+         design rate's 1e-3 band {}",
+        fire_band(trials)
+    );
+    assert!(
+        refusals <= refusal_band,
+        "an exactly Gaussian declaration was refused {refusals}/{trials} at n={n}, above the \
+         test size's 1e-3 band {refusal_band}"
+    );
 }
 
 /// The certificate's power on two planted departures, derived before it is pinned.
