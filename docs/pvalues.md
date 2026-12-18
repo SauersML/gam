@@ -31,6 +31,11 @@ for row in model.summary().basis_checks:
   were smoothed. The price is some power: whatever the term shares with the others
   counts for neither, so a real effect needs more rows when the other terms have many
   coefficients.
+- **Beside `fs(x, site)`, write `s(x)` too** when the sites may share a curve. `fs` takes its
+  curves for random draws around zero, and a shared curve is not one. The tests of the other
+  terms allow for it, but the estimates do not: without `s(x)`, the slope of a covariate that
+  follows `x` takes a part of the shared curve over, with its standard error and, for an
+  unpenalized slope, its t test.
 - **A covariate that is constant within groups** is judged against the variation
   between the groups. With few groups its p-value can be too small. In 3,000 simulated
   datasets of 100 rows without an effect, 7.7% of the p-values of such a smooth were

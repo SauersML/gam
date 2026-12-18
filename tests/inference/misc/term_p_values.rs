@@ -491,6 +491,52 @@ fn a_real_ridged_linear_slope_is_detected() {
     }
 }
 
+/// `w` follows `z`, `y` is a wave of `z` that all groups share, plus `slope·w`, and no term says so.
+fn beside_random_curves(formula: &str, rep: u64, slope: f64) -> StandardFitResult {
+    let mut rng = StdRng::seed_from_u64(0xF5_0000 + rep);
+    let rows = (0..100).map(|i| {
+        let (a, b) = (normal(1.0, &mut rng), normal(1.0, &mut rng));
+        let (z, w, group) = (logistic(1.7 * a), 0.95 * a + 0.3 * b, i % 5);
+        let y = (3.0 * TAU * z).sin() + slope * w + normal(0.3, &mut rng);
+        let arm = (group % 2).to_string();
+        StringRecord::from(vec![z.to_string(), w.to_string(), format!("g{group}"), arm, y.to_string()])
+    });
+    let headers = ["z", "w", "g", "arm", "y"].map(String::from).to_vec();
+    let data = encode_recordswith_inferred_schema(headers, rows.collect()).expect("encode");
+    fit_standard(formula, &data, &config("gaussian"))
+}
+
+fn slope_row(fit: &StandardFitResult, name: &str) -> f64 {
+    let offset = SummaryBlockOffset::default();
+    let rows = parametric_term_summary_rows(&fit.design, &fit.resolvedspec, &fit.fit, offset);
+    let row = rows.iter().find(|row| row.name == name).expect("row of the slope");
+    let reason = row.pvalue_unavailable.map(|reason| reason.label());
+    row.pvalue.unwrap_or_else(|| panic!("{name}: no p-value, {reason:?}"))
+}
+
+/// Random curves are draws around zero, and a curve that all of them share is none. It went into
+/// `w`: four of five such tables had p < 0.05.
+#[test]
+fn a_curve_that_the_groups_share_is_no_effect_of_another_covariate() {
+    let formula = "y ~ w + s(z, g, bs=fs)";
+    let p_values = replicate(200, |rep| slope_row(&beside_random_curves(formula, rep, 0.0), "w"));
+    let rate = rejection_rate(&p_values, 0.05);
+    println!("without an effect: {rate} of 200");
+    assert!(rate <= 0.05 + 3.0 * standard_error(0.05, 200), "p < 0.05 in {rate} of the tables");
+    assert_power("w", |rep| slope_row(&beside_random_curves(formula, rep, 0.5), "w"));
+}
+
+/// A term of the curves' own covariates describes their average, and that stays in its test.
+#[test]
+fn a_term_of_the_curves_own_covariate_keeps_their_average() {
+    let fit = beside_random_curves("y ~ s(z) + s(z, g, bs=fs)", 0, 0.0);
+    let rows = smooth_term_summary_rows(&fit.design, &fit.fit, SummaryBlockOffset::default());
+    let shared = rows.iter().find(|row| row.name == "s(z)").expect("row of s(z)");
+    assert!(shared.pvalue.expect("p-value") < 1e-4, "{:?}", shared.pvalue);
+    let fit = beside_random_curves("y ~ arm + s(z, g, bs=fs, by=arm)", 0, 0.0);
+    assert_probability("arm", slope_row(&fit, "arm"));
+}
+
 /// What `basis`, which is orthonormal, leaves of `column`. The second pass keeps
 /// it orthogonal to rounding.
 fn residual(basis: &[Array1<f64>], column: &Array1<f64>) -> Array1<f64> {

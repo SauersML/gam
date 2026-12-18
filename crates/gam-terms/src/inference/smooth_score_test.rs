@@ -34,7 +34,14 @@
 //! The other exception is a genuine random effect (`group(g)`). Its levels are
 //! draws from the fitted prior, not fixed unknowns, so `β̃_o` keeps that prior
 //! `P` on them and `C` below carries their variance. Projecting them out would
-//! leave no score for any covariate that is constant within a group.
+//! leave no score for any covariate that is constant within a group. The curves of `fs(x, g)` are
+//! such draws too, or `s(x)` beside them would have no score.
+//!
+//! Their average over the levels is not a draw around zero: the levels can share a curve that the
+//! model has no term for, and a covariate that follows `x` would take it over. So the test of a
+//! term that has no covariate of theirs projects the average out
+//! ([`crate::smooth::CurveAverage`]), and only what the levels differ by keeps the prior. A term
+//! of `x` describes that average, which stays in its test.
 //!
 //! The fit estimates that prior, and `φ`, from the data. Of the ten group means behind a
 //! covariate that is constant within ten groups, a slope leaves eight degrees of freedom for the
