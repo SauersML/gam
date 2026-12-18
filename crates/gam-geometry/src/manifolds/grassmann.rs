@@ -103,24 +103,14 @@ impl RiemannianManifold for GrassmannManifold {
         p_to: ArrayView1<'_, f64>,
     ) -> GeometryResult<Array1<f64>> {
         if let Some(sphere) = self.as_sphere() {
-            // Gr(1,n) = ℝP^{n-1}: the line span(p_to) is represented equally by
-            // ±p_to, so before applying the sphere logarithm we pick the
-            // representative in p_from's hemisphere (p_from·q ≥ 0). Without this
-            // the sphere would report distance π−ε for two nearly-identical
-            // lines that are ε apart. At the projective cut locus p_from·p_to=0
-            // (principal angle π/2) the log is not unique, so we reject it —
-            // mirroring the (YᵀZ)⁻¹ singularity of the general-k branch below.
-            // At the projective cut locus p_from·p_to = 0 (principal angle
-            // pi/2) the minimal geodesic is non-unique, but the cut-locus
-            // distance is exactly pi/2 and at least one minimal geodesic always
-            // exists: it leaves p_from along the unit direction in span(p_to)
-            // orthogonal to p_from. Rather than abort — which strands an
-            // otherwise well-defined Frechet mean whenever two responses happen
-            // to be orthogonal lines — return that canonical length-pi/2
-            // tangent. It is a genuine Riemannian log (correct magnitude,
-            // tangent at p_from), so exp∘log round-trips and the Karcher descent
-            // converges; only the arbitrary choice among equivalent minimizers
-            // is fixed.
+            // Gr(1,n) = ℝP^{n-1}: ±p_to span the same line, so the sphere's logarithm takes the
+            // representative in p_from's hemisphere. Otherwise two lines ε apart would be π−ε apart.
+            // Orthogonal lines are the cut locus. Their distance is π/2 and they have more than one
+            // shortest geodesic. One of them, along the direction of p_to orthogonal to p_from, is
+            // the logarithm here, because a Fréchet mean exists also where two responses happen to
+            // be orthogonal lines.
+            check_len("Grassmann log_map base", p_from.len(), self.n)?;
+            check_len("Grassmann log_map target", p_to.len(), self.n)?;
             let c = dot(p_from, p_to);
             let n = p_from.len();
             let scale = (dot(p_from, p_from) * dot(p_to, p_to)).sqrt();
@@ -399,6 +389,27 @@ mod tests {
             for (got, want) in back.iter().zip(v.iter()) {
                 assert!((got - want).abs() < bound, "scale {scale:e}: {got} is not {want}");
             }
+        }
+    }
+
+    /// Orthogonal lines are the cut locus, at the distance `π/2`; the logarithm leads to the line.
+    #[test]
+    fn orthogonal_lines_have_a_logarithm_of_length_half_pi() {
+        let lines = GrassmannManifold::new(1, 3).expect("Gr(1,3)");
+        let (from, to) = (Array1::from(vec![1.0, 0.0, 0.0]), Array1::from(vec![0.0, 0.6, 0.8]));
+        let log = lines.log_map(from.view(), to.view()).expect("log");
+        assert!((log.dot(&log).sqrt() - std::f64::consts::FRAC_PI_2).abs() < 1e-14);
+        let back = lines.exp_map(from.view(), log.view()).expect("exp");
+        assert!((back.dot(&to).abs() - 1.0).abs() < 1e-14, "{back} is another line than {to}");
+    }
+
+    #[test]
+    fn a_line_in_another_space_is_refused() {
+        let lines = GrassmannManifold::new(1, 3).expect("Gr(1,3)");
+        let (three, two) = (Array1::from(vec![1.0, 0.0, 0.0]), Array1::from(vec![0.6, 0.8]));
+        for (from, to) in [(&three, &two), (&two, &three), (&two, &two)] {
+            let refused = lines.log_map(from.view(), to.view());
+            assert!(matches!(refused, Err(GeometryError::DimensionMismatch { .. })), "{refused:?}");
         }
     }
 
