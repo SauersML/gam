@@ -1679,8 +1679,7 @@ fn transient_footprint_bytes(order: usize, size: EvaluationSize) -> Result<f64, 
 
 fn preflight(order: usize, size: EvaluationSize) -> Result<(), EventHistoryError> {
     let bytes = transient_footprint_bytes(order, size)?;
-    let budget = gam_runtime::resource::ResourcePolicy::default_library()
-        .max_single_materialization_bytes as f64;
+    let budget = gam_runtime::resource::MemoryGovernor::global().single_materialization_cap_bytes() as f64;
     if bytes > budget {
         return Err(EventHistoryError::InvalidInput {
             reason: format!(
@@ -2150,7 +2149,7 @@ fn reference_tables(
     let rows = strata.strata().checked_mul(intervals + 1);
     let columns = widths.iter().try_fold(cohort.covariates.ncols() + 3, |sum, width| sum.checked_add(*width));
     let bytes = rows.zip(columns).and_then(|(rows, columns)| rows.checked_mul(columns)?.checked_mul(size_of::<f64>()));
-    let budget = gam_runtime::resource::ResourcePolicy::default_library().max_single_materialization_bytes;
+    let budget = gam_runtime::resource::MemoryGovernor::global().single_materialization_cap_bytes();
     if bytes.is_none_or(|bytes| bytes > budget) {
         return Err(EventHistoryError::NumericalFailure {
             reason: format!(

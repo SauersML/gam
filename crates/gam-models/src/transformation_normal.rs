@@ -67,7 +67,6 @@ pub(crate) use gam_terms::smooth::{
 };
 // #1521: relocated DOWN into gam_terms::smooth (was drivers::build_term_collection_design).
 pub(crate) use gam_problem::DriftDerivResult;
-pub(crate) use gam_runtime::resource::ResourcePolicy;
 pub(crate) use gam_terms::smooth::build_term_collection_design;
 pub(crate) use ndarray::{Array1, Array2, ArrayView1, ArrayView2, s};
 pub(crate) use std::cell::RefCell;

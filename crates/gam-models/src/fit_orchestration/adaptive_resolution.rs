@@ -4,7 +4,7 @@ use super::*;
 use crate::inference::model_payload_builders::standard_fit_comparable_reml_score;
 use gam_linalg::matrix::{DesignMatrix, LinearOperator};
 use gam_problem::FailureCategory;
-use gam_runtime::resource::ResourcePolicy;
+use gam_runtime::resource::MemoryGovernor;
 use gam_solve::rho_optimizer::OuterCriterionCertificate;
 use gam_terms::smooth::{AdaptiveResolution, NeededSizes, ScoredSize};
 use rayon::prelude::*;
@@ -890,7 +890,7 @@ fn spare_design_rank(result: &StandardFitResult, data: &Dataset) -> usize {
 }
 
 fn widest_dense_hessian() -> usize {
-    let bytes = ResourcePolicy::default_library().max_single_materialization_bytes;
+    let bytes = MemoryGovernor::global().single_materialization_cap_bytes();
     (bytes / size_of::<f64>()).isqrt()
 }
 

@@ -341,7 +341,7 @@ fn for_each_projected_row_chunk(
 }
 
 /// `X · F`, which every coordinate of a design needs, from `cache`. `None` when it is over the
-/// library's limit for one cached operator.
+/// memory budget.
 fn shared_projection(
     x_design: &DesignMatrix,
     factor: &Array2<f64>,
@@ -349,7 +349,7 @@ fn shared_projection(
 ) -> Option<Arc<Array2<f64>>> {
     let shape = (x_design.nrows(), factor.ncols());
     let bytes = shape.0.saturating_mul(shape.1).saturating_mul(size_of::<f64>());
-    let limit = gam_runtime::resource::ResourcePolicy::default_library().max_operator_cache_bytes;
+    let limit = gam_runtime::resource::MemoryGovernor::global().single_materialization_cap_bytes();
     let cache = cache.filter(|_| bytes <= limit)?;
     Some(cache.get_or_insert_with(design_product_key("XF", x_design, factor), || {
         let mut xf = Array2::<f64>::zeros(shape);

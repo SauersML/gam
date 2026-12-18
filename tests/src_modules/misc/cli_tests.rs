@@ -1523,7 +1523,7 @@ fn a_predicted_row_does_not_depend_on_its_chunk() {
     let (model, small) = weighted_fit("y ~ x + s(z)", 120);
     let width = model.fit_result.as_ref().expect("fit").beta.len();
     let rows = gam_runtime::resource::rows_for_target_bytes(
-        gam::ResourcePolicy::default_library().row_chunk_target_bytes,
+        gam_runtime::resource::LIBRARY_ROW_CHUNK_TARGET_BYTES,
         width,
     ) + 77;
     let mut tiled = small.clone();
