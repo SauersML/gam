@@ -1,1 +1,1 @@
-{"name": "driver-average-check", "run": "50331462472", "time": 1797612764, "state": "started", "sha": "4254a85fb6e9273c4fe450281211caad5ae5d553", "minutes": 8, "waited": 112}
+{"name": "driver-average-check", "run": "50331462472", "time": 1797612766, "state": "answered", "sha": "4254a85fb6e9273c4fe450281211caad5ae5d553", "minutes": 8, "waited": 112, "compiler": "rustc 1.97.1 (8bab26f4f 2026-07-14)", "machine": "4 x AMD EPYC 9V74 80-Core Processor", "exit": 101, "seconds": 18, "busy": 0.44, "built": [], "out": 1733, "free": 57090838528}

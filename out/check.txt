@@ -1,0 +1,28 @@
+    Checking gam-problem v0.3.157 (/home/runner/work/gam/gam/crates/gam-problem)
+   Compiling gam-build-identity v0.3.157 (/home/runner/work/gam/gam/crates/gam-build-identity)
+   Compiling gam-pyffi v0.1.277 (/home/runner/work/gam/gam/crates/gam-pyffi)
+    Checking gam-data v0.3.157 (/home/runner/work/gam/gam/crates/gam-data)
+    Checking gam-terms v0.3.157 (/home/runner/work/gam/gam/crates/gam-terms)
+    Checking gam-solve v0.3.157 (/home/runner/work/gam/gam/crates/gam-solve)
+    Checking gam-custom-family v0.3.157 (/home/runner/work/gam/gam/crates/gam-custom-family)
+error[E0560]: struct `CertificateCriterion` has no field named `inner_residual_energy`
+   --> crates/gam-custom-family/src/mode_average.rs:374:13
+    |
+374 |             inner_residual_energy: mean(&|one| one.criterion?.inner_residual_energy),
+    |             ^^^^^^^^^^^^^^^^^^^^^ `CertificateCriterion` does not have this field
+    |
+    = note: all struct fields are already assigned
+
+error[E0609]: no field `inner_residual_energy` on type `CertificateCriterion`
+   --> crates/gam-custom-family/src/mode_average.rs:374:63
+    |
+374 |             inner_residual_energy: mean(&|one| one.criterion?.inner_residual_energy),
+    |                                                               ^^^^^^^^^^^^^^^^^^^^^ unknown field
+    |
+    = note: available fields are: `cost`, `fixed_beta`, `logdet_h`, `logdet_s`, `kkt`
+
+Some errors have detailed explanations: E0560, E0609.
+For more information about an error, try `rustc --explain E0560`.
+error: could not compile `gam-custom-family` (lib) due to 2 previous errors
+warning: build failed, waiting for other jobs to finish...
+error: could not compile `gam-custom-family` (lib test) due to 2 previous errors
