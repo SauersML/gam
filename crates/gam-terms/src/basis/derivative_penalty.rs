@@ -1425,7 +1425,7 @@ mod tests {
         );
 
         let eval = |x: f64| -> f64 {
-            let pts = Array1::from(vec![crate::basis::cyclic::wrap_to_period(x, 0.0, period)]);
+            let pts = Array1::from(vec![x]);
             let b = PeriodicBsplineRows::new(0.0, period, degree, n, 0)
             .unwrap()
             .dense(pts.view());

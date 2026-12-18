@@ -1,33 +1,7 @@
-//! Cyclic (periodic) B-spline basis and discrete ring operators.
-//!
-//! For a periodic covariate — angle, time-of-day, day-of-year — December must
-//! meet January without a seam. The basis evaluation, half-open period fold,
-//! and circular distance therefore share one periodic-domain convention.
-//!
-//! This module owns the self-contained periodic-domain math for 1-D cyclic
-//! smooths. Cyclic penalties are always the exact function roughness
-//! integral assembled from the represented basis
-//! ([`super::cyclic_bspline_derivative_penalty_matrix`]); there is no
-//! coefficient-difference operator here (SPEC 5: penalties act on the final
-//! function, never on model coefficients).
+//! The knots of cyclic B-splines: splines of an angle, a time of day or a day of the year, on
+//! which December meets January without a seam.
 
 use ndarray::Array1;
-
-#[inline]
-pub(crate) fn wrap_to_period(x: f64, start: f64, period: f64) -> f64 {
-    // Keep wrapped values numerically inside the half-open period
-    // `[start, start + period)`. `rem_euclid` can return exactly `period`
-    // after extreme-roundoff cancellation (e.g. `(start + period - eps - start)`
-    // rounding up to `period`), which lifts the result to `start + period`
-    // and pushes basis evaluators that assume `x < start + period` over the
-    // right knot. Fold that boundary back to `start`.
-    let offset = (x - start).rem_euclid(period);
-    if offset >= period {
-        start
-    } else {
-        start + offset
-    }
-}
 
 /// The uniform knots of `num_basis` cyclic B-splines on `[start, end)`, extended
 /// by `degree` knots past each end and anchored at the domain origin.
