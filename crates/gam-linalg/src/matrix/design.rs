@@ -113,10 +113,6 @@ impl DenseDesignOperator for DesignMatrix {
         }
     }
 
-    fn compute_xtwy(&self, weights: &Array1<f64>, y: &Array1<f64>) -> Result<Array1<f64>, String> {
-        self.compute_xtwy_view(weights.view(), y.view())
-    }
-
     fn quadratic_form_diag(&self, middle: &Array2<f64>) -> Result<Array1<f64>, String> {
         if middle.nrows() != self.ncols() || middle.ncols() != self.ncols() {
             return Err(format!(
@@ -694,32 +690,6 @@ impl DesignMatrix {
             }
             Self::Dense(DenseDesignMatrix::Lazy(op)) => op.diag_gram(&weights.to_owned()),
             Self::Sparse(xs) => Ok(sparse_diag_gram(xs.by_rows(), weights)),
-        }
-    }
-
-    pub(super) fn compute_xtwy_view(
-        &self,
-        weights: ArrayView1<'_, f64>,
-        y: ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, String> {
-        if weights.len() != self.nrows() || y.len() != self.nrows() {
-            return Err(format!(
-                "compute_xtwy dimension mismatch: weights={}, y={}, nrows={}",
-                weights.len(),
-                y.len(),
-                self.nrows()
-            ));
-        }
-        FiniteSignedWeightsView::try_new(weights)
-            .map_err(|reason| format!("DesignMatrix::compute_xtwy_view: {reason}"))?;
-        match self {
-            Self::Dense(DenseDesignMatrix::Materialized(matrix)) => {
-                Ok(fast_atv(matrix, &(&weights * &y)))
-            }
-            Self::Dense(DenseDesignMatrix::Lazy(op)) => {
-                op.compute_xtwy(&weights.to_owned(), &y.to_owned())
-            }
-            Self::Sparse(xs) => Ok(sparse_transpose_matvec(xs, |row| weights[row] * y[row])),
         }
     }
 

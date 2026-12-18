@@ -2,9 +2,7 @@
 
 use crate::faer_ndarray::{FaerArrayView, array2_to_matmut, fast_ab};
 use super::gram::certify_signed_weights;
-use super::materialize::{
-    CHUNKED_DENSE_MATERIALIZATION_BYTES, dense_operator_to_dense_by_chunks,
-};
+use super::materialize::{dense_materialization_chunk_rows, dense_operator_to_dense_by_chunks};
 use super::sparse_factor::SparseFactor;
 use super::weights::FiniteSignedWeightsView;
 use faer::Accum;
@@ -109,6 +107,32 @@ pub(super) fn certified_quadratic_form_diag(
     Ok(diagonal)
 }
 
+/// `diag(X·M·Xᵀ)` from the rows of `design`, a chunk of them and of their product at a time.
+pub(super) fn quadratic_form_diag_by_rows<O: DenseDesignOperator + ?Sized>(
+    design: &O,
+    middle: &Array2<f64>,
+) -> Result<Array1<f64>, String> {
+    let (n, p) = (design.nrows(), design.ncols());
+    if middle.dim() != (p, p) {
+        return Err(format!(
+            "quadratic_form_diag dimension mismatch: {:?} for a design of {p} columns",
+            middle.dim()
+        ));
+    }
+    let mut out = Array1::<f64>::zeros(n);
+    let chunk_rows = dense_materialization_chunk_rows(n, 2 * p);
+    for start in (0..n).step_by(chunk_rows) {
+        let end = (start + chunk_rows).min(n);
+        let rows = design.try_row_chunk(start..end).map_err(|error| error.to_string())?;
+        let products = fast_ab(&rows, middle);
+        ndarray::Zip::from(out.slice_mut(ndarray::s![start..end]))
+            .and(rows.rows())
+            .and(products.rows())
+            .par_for_each(|out, row, product| *out = row.dot(&product));
+    }
+    certified_quadratic_form_diag("DenseDesignOperator", out)
+}
+
 /// Trait for dense-backed design operators that avoid eager materialization.
 ///
 /// Implement this trait for structured designs (multi-channel, rowwise-Kronecker,
@@ -139,40 +163,9 @@ pub trait DenseDesignOperator: LinearOperator + Send + Sync {
         Ok(self.apply_transpose(&wy))
     }
 
+    /// `diag(X·M·Xᵀ)`.
     fn quadratic_form_diag(&self, middle: &Array2<f64>) -> Result<Array1<f64>, String> {
-        // Default: diag(X M X') computed in chunks via row_chunk — avoids
-        // materializing the full n×p dense matrix at once.
-        if middle.nrows() != self.ncols() || middle.ncols() != self.ncols() {
-            return Err(format!(
-                "DenseDesignOperator::quadratic_form_diag dimension mismatch: {}x{} vs expected {}x{}",
-                middle.nrows(),
-                middle.ncols(),
-                self.ncols(),
-                self.ncols()
-            ));
-        }
-        let n = self.nrows();
-        let mut out = Array1::<f64>::zeros(n);
-        // Process in chunks to bound memory: ~8 MB working set.
-        // Two live buffers per chunk (`x_chunk` and `xm_chunk`), so the byte
-        // target is split in half. Uses this module's own constant rather
-        // than re-typing the literal it already holds (#2704).
-        let chunk_size = (CHUNKED_DENSE_MATERIALIZATION_BYTES / (self.ncols().max(1) * 8 * 2))
-            .max(16)
-            .min(n.max(1));
-        let mut start = 0;
-        while start < n {
-            let end = (start + chunk_size).min(n);
-            let x_chunk = self.try_row_chunk(start..end).map_err(|e| e.to_string())?;
-            let xm_chunk = fast_ab(&x_chunk, middle);
-            let mut chunk_out = out.slice_mut(ndarray::s![start..end]);
-            ndarray::Zip::from(&mut chunk_out)
-                .and(x_chunk.rows())
-                .and(xm_chunk.rows())
-                .par_for_each(|o, xr, xmr| *o = xr.dot(&xmr));
-            start = end;
-        }
-        certified_quadratic_form_diag("DenseDesignOperator", out)
+        quadratic_form_diag_by_rows(self, middle)
     }
 
     /// Fill a dense row chunk without materializing the full matrix.

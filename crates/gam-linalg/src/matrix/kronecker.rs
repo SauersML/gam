@@ -7,9 +7,7 @@ use crate::faer_ndarray::{
 use crate::products::fast_atv_into;
 use super::design::DesignMatrix;
 use super::gram::certify_signed_weights;
-use super::operator::{
-    DenseDesignOperator, LinearOperator, OPERATOR_ROW_CHUNK_SIZE, certified_quadratic_form_diag,
-};
+use super::operator::{DenseDesignOperator, LinearOperator};
 use super::weights::FiniteSignedWeightsView;
 use gam_runtime::resource::MatrixMaterializationError;
 use ndarray::{Array1, Array2, ArrayView2, ArrayViewMut2, Axis};
@@ -423,28 +421,6 @@ impl LinearOperator for TensorProductDesignOperator {
 }
 
 impl DenseDesignOperator for TensorProductDesignOperator {
-    fn quadratic_form_diag(&self, middle: &Array2<f64>) -> Result<Array1<f64>, String> {
-        if middle.nrows() != self.total_cols || middle.ncols() != self.total_cols {
-            return Err(format!(
-                "TensorProductDesignOperator::quadratic_form_diag dimension mismatch: {}x{} vs expected {}x{}",
-                middle.nrows(),
-                middle.ncols(),
-                self.total_cols,
-                self.total_cols
-            ));
-        }
-        let mut out = Array1::<f64>::zeros(self.n);
-        for start in (0..self.n).step_by(OPERATOR_ROW_CHUNK_SIZE) {
-            let end = (start + OPERATOR_ROW_CHUNK_SIZE).min(self.n);
-            let chunk = self.try_row_chunk(start..end).map_err(|e| e.to_string())?;
-            let chunk_m = fast_ab(&chunk, middle);
-            for local in 0..(end - start) {
-                out[start + local] = chunk.row(local).dot(&chunk_m.row(local));
-            }
-        }
-        certified_quadratic_form_diag("TensorProductDesignOperator", out)
-    }
-
     fn row_chunk_into(
         &self,
         rows: Range<usize>,
@@ -706,29 +682,6 @@ impl LinearOperator for RowwiseKroneckerOperator {
 }
 
 impl DenseDesignOperator for RowwiseKroneckerOperator {
-    fn quadratic_form_diag(&self, middle: &Array2<f64>) -> Result<Array1<f64>, String> {
-        let p_total = self.p_cov * self.p_time;
-        if middle.nrows() != p_total || middle.ncols() != p_total {
-            return Err(format!(
-                "RowwiseKroneckerOperator::quadratic_form_diag dimension mismatch: {}x{} vs expected {}x{}",
-                middle.nrows(),
-                middle.ncols(),
-                p_total,
-                p_total
-            ));
-        }
-        let mut out = Array1::<f64>::zeros(self.n);
-        for start in (0..self.n).step_by(OPERATOR_ROW_CHUNK_SIZE) {
-            let end = (start + OPERATOR_ROW_CHUNK_SIZE).min(self.n);
-            let chunk = self.try_row_chunk(start..end).map_err(|e| e.to_string())?;
-            let chunk_m = fast_ab(&chunk, middle);
-            for local in 0..(end - start) {
-                out[start + local] = chunk.row(local).dot(&chunk_m.row(local));
-            }
-        }
-        certified_quadratic_form_diag("RowwiseKroneckerOperator", out)
-    }
-
     fn row_chunk_into(
         &self,
         rows: Range<usize>,

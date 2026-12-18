@@ -1,12 +1,12 @@
 //! Dense designs: a materialized matrix or a lazy operator with a governed memo.
 
 use crate::faer_ndarray::{
-    fast_ab, fast_atv, fast_av, fast_xt_diag_x_with_parallelism, pool_parallelism,
+    fast_atv, fast_av, fast_xt_diag_x_with_parallelism, pool_parallelism,
 };
 use super::gram::{certify_signed_weights, dense_diag_gram};
 use super::materialize::{allow_dense, charged_dense, required};
 use super::operator::{
-    DenseDesignOperator, LinearOperator, certified_quadratic_form_diag, sequential_matmul_into,
+    DenseDesignOperator, LinearOperator, quadratic_form_diag_by_rows, sequential_matmul_into,
 };
 use super::sparse_design::SparseDesignMatrix;
 use super::sparse_factor::SparseFactor;
@@ -313,68 +313,9 @@ impl DenseDesignOperator for DenseDesignMatrix {
         }
     }
 
-    fn compute_xtwy(&self, weights: &Array1<f64>, y: &Array1<f64>) -> Result<Array1<f64>, String> {
-        if y.len() != self.nrows() {
-            return Err(format!(
-                "DenseDesignMatrix::compute_xtwy response length mismatch: y={}, nrows={}",
-                y.len(),
-                self.nrows()
-            ));
-        }
-        certify_signed_weights("DenseDesignMatrix::compute_xtwy", weights, self.nrows())?;
-        match self {
-            Self::Materialized(matrix) => Ok(fast_atv(matrix, &(weights * y))),
-            Self::Lazy(op) => op.compute_xtwy(weights, y),
-        }
-    }
-
     fn quadratic_form_diag(&self, middle: &Array2<f64>) -> Result<Array1<f64>, String> {
         match self {
-            Self::Materialized(matrix) => {
-                if middle.nrows() != matrix.ncols() || middle.ncols() != matrix.ncols() {
-                    return Err(format!(
-                        "quadratic_form_diag dimension mismatch: matrix is {}x{}, expected {}x{}",
-                        middle.nrows(),
-                        middle.ncols(),
-                        matrix.ncols(),
-                        matrix.ncols()
-                    ));
-                }
-                let xc = fast_ab(matrix, middle);
-                let n = matrix.nrows();
-                let p = matrix.ncols();
-                let mut out = Array1::<f64>::zeros(n);
-                if matrix.is_standard_layout()
-                    && xc.is_standard_layout()
-                    && let (Some(m_all), Some(xc_all), Some(out_slice)) =
-                        (matrix.as_slice(), xc.as_slice(), out.as_slice_mut())
-                {
-                    // Parallel per-row quadratic-form diagonal with
-                    // stride-1 reads from both row-major operands. Avoids the
-                    // per-row `Array1::dot` call's overhead at large-scale shapes
-                    // (n ≈ 2e5, p ≈ 33).
-                    use rayon::iter::{IndexedParallelIterator, ParallelIterator};
-                    use rayon::slice::ParallelSliceMut;
-                    out_slice
-                        .par_chunks_mut(1)
-                        .enumerate()
-                        .for_each(|(i, slot)| {
-                            let off = i * p;
-                            let m_row = &m_all[off..off + p];
-                            let xc_row = &xc_all[off..off + p];
-                            let mut acc = 0.0_f64;
-                            for j in 0..p {
-                                acc += m_row[j] * xc_row[j];
-                            }
-                            slot[0] = acc;
-                        });
-                } else {
-                    for i in 0..n {
-                        out[i] = matrix.row(i).dot(&xc.row(i));
-                    }
-                }
-                certified_quadratic_form_diag("DenseDesignMatrix", out)
-            }
+            Self::Materialized(_) => quadratic_form_diag_by_rows(self, middle),
             Self::Lazy(op) => op.quadratic_form_diag(middle),
         }
     }

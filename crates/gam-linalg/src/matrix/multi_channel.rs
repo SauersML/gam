@@ -115,28 +115,6 @@ impl DenseDesignOperator for MultiChannelOperator {
         })
     }
 
-    fn compute_xtwy(&self, weights: &Array1<f64>, y: &Array1<f64>) -> Result<Array1<f64>, String> {
-        let n = self.n_per_channel;
-        let total = self.nrows();
-        if weights.len() != total || y.len() != total {
-            return Err(format!(
-                "MultiChannelOperator::compute_xtwy: weights={}, y={}, nrows={}",
-                weights.len(),
-                y.len(),
-                total
-            ));
-        }
-        certify_signed_weights("MultiChannelOperator::compute_xtwy", weights, total)?;
-        let mut out = Array1::<f64>::zeros(self.p);
-        for (i, ch) in self.channels.iter().enumerate() {
-            out += &ch.compute_xtwy_view(
-                weights.slice(s![i * n..(i + 1) * n]),
-                y.slice(s![i * n..(i + 1) * n]),
-            )?;
-        }
-        Ok(out)
-    }
-
     fn quadratic_form_diag(&self, middle: &Array2<f64>) -> Result<Array1<f64>, String> {
         let n = self.n_per_channel;
         let mut out = Array1::<f64>::zeros(self.nrows());

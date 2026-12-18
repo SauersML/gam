@@ -392,24 +392,6 @@ impl DenseDesignOperator for BlockDesignOperator {
         })
     }
 
-    fn compute_xtwy(&self, weights: &Array1<f64>, y: &Array1<f64>) -> Result<Array1<f64>, String> {
-        if weights.len() != self.n || y.len() != self.n {
-            return Err(format!(
-                "BlockDesignOperator::compute_xtwy dimension mismatch: weights={}, y={}, nrows={}",
-                weights.len(),
-                y.len(),
-                self.n
-            ));
-        }
-        certify_signed_weights("BlockDesignOperator::compute_xtwy", weights, self.n)?;
-        let mut wy = Array1::<f64>::zeros(self.n);
-        ndarray::Zip::from(&mut wy)
-            .and(weights)
-            .and(y)
-            .par_for_each(|o, &w, &yi| *o = w * yi);
-        Ok(self.apply_transpose(&wy))
-    }
-
     fn quadratic_form_diag(&self, middle: &Array2<f64>) -> Result<Array1<f64>, String> {
         let mut out = Array1::<f64>::zeros(self.n);
         for (a, left) in self.blocks.iter().enumerate() {

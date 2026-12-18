@@ -91,12 +91,6 @@ impl DenseDesignOperator for ReparamOperator {
             .structured_row_energy(fast_ab(&self.qs, &factor).view())
     }
 
-    fn compute_xtwy(&self, weights: &Array1<f64>, y: &Array1<f64>) -> Result<Array1<f64>, String> {
-        // Qs^T · X^T(w ⊙ y)
-        let xtwy = self.x_original.compute_xtwy(weights, y)?;
-        Ok(fast_atv(&self.qs, &xtwy))
-    }
-
     fn quadratic_form_diag(&self, middle: &Array2<f64>) -> Result<Array1<f64>, String> {
         // diag(X Qs M Qs^T X^T) = diag(X · (Qs M Qs^T) · X^T)
         // Compute M_orig = Qs · M · Qs^T (p×p), then delegate to x_original.

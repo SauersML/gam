@@ -188,28 +188,6 @@ impl DenseDesignOperator for RandomEffectOperator {
 
     // Restored: the dead-code sweep (d484a091a) deleted this override; it is
     // reached only through the trait, so the sweep fell back to the default.
-    fn compute_xtwy(&self, weights: &Array1<f64>, y: &Array1<f64>) -> Result<Array1<f64>, String> {
-        if weights.len() != self.n || y.len() != self.n {
-            return Err(format!(
-                "RandomEffectOperator::compute_xtwy dimension mismatch: weights={}, y={}, nrows={}",
-                weights.len(),
-                y.len(),
-                self.n
-            ));
-        }
-        certify_signed_weights("RandomEffectOperator::compute_xtwy", weights, self.n)?;
-        let mut out = Array1::<f64>::zeros(self.num_groups);
-        for i in 0..self.n {
-            if let Some(g) = self.group_ids[i] {
-                let wi = weights[i];
-                out[g] += wi * y[i];
-            }
-        }
-        Ok(out)
-    }
-
-    // Restored: the dead-code sweep (d484a091a) deleted this override; it is
-    // reached only through the trait, so the sweep fell back to the default.
     /// diag(X M X') for one-hot X: out\[i\] = M[group\[i\], group\[i\]].
     fn quadratic_form_diag(&self, middle: &Array2<f64>) -> Result<Array1<f64>, String> {
         use rayon::prelude::*;
