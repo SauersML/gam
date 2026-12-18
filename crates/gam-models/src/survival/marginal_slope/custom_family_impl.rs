@@ -7,6 +7,25 @@ use super::*;
 use gam_problem::custom_family::CoefficientModeRefusal;
 use gam_problem::ConstraintSet;
 
+/// `along` each coefficient in turn: the per-score frame forms its derivatives one direction at
+/// a time.
+fn per_score_all_axes(
+    specs: &[ParameterBlockSpec],
+    along: impl Fn(&Array1<f64>) -> Result<Array2<f64>, String> + Sync,
+) -> Result<Vec<Array2<f64>>, String> {
+    use rayon::iter::{IntoParallelIterator, ParallelIterator};
+    let p = specs.iter().map(|spec| spec.design.ncols()).sum::<usize>();
+    let axes: Vec<Result<Array2<f64>, String>> = (0..p)
+        .into_par_iter()
+        .map(|axis| {
+            let mut unit = Array1::<f64>::zeros(p);
+            unit[axis] = 1.0;
+            gam_problem::with_nested_parallel(|| along(&unit))
+        })
+        .collect();
+    axes.into_iter().collect()
+}
+
 /// The rigid contracted trace Hessian at one coefficient snapshot (gam#2979). The
 /// fourth derivatives of the rows do not depend on the trace weight, so every
 /// weight shares them; the first contraction forms them.
@@ -450,8 +469,7 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
     }
 
     fn outer_hyper_hessian_dense_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        // One slope per score publishes no second derivative of the joint Hessian.
-        !self.per_z_slope_active() && parameter_block_specs_match_rows(specs, self.n)
+        parameter_block_specs_match_rows(specs, self.n)
     }
 
     fn outer_hyper_hessian_hvp_available(&self, specs: &[ParameterBlockSpec]) -> bool {
@@ -471,10 +489,8 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
         if self.per_z_slope_active() {
-            // gam#2929: the per-score frame's contracted third, closed form or
-            // anchored on the joint latent law.
             return self
-                .exact_newton_joint_hessian_directional_derivative_per_z(block_states, d_beta_flat)
+                .per_score_joint_hessian_along::<1, Rate>(block_states, [d_beta_flat])
                 .map(Some);
         }
         if self.composed() {
@@ -506,7 +522,12 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         d_beta_v_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
         if self.per_z_slope_active() {
-            return Ok(None);
+            return self
+                .per_score_joint_hessian_along::<2, Rate<Rate>>(
+                    block_states,
+                    [d_beta_u_flat, d_beta_v_flat],
+                )
+                .map(Some);
         }
         if self.composed() {
             let terms = self.row_composition(block_states)?.pair_terms(
@@ -562,27 +583,10 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
             });
         }
 
-        let p = specs.iter().map(|spec| spec.design.ncols()).sum::<usize>();
-        use rayon::iter::{IntoParallelIterator, ParallelIterator};
-        let results: Vec<Result<Option<Array2<f64>>, String>> = (0..p)
-            .into_par_iter()
-            .map(|axis_idx| {
-                let mut axis = Array1::<f64>::zeros(p);
-                axis[axis_idx] = 1.0;
-                gam_problem::with_nested_parallel(|| {
-                    self.exact_newton_joint_hessian_directional_derivative(block_states, &axis)
-                })
-            })
-            .collect();
-
-        let mut axes = Vec::with_capacity(p);
-        for result in results {
-            match result? {
-                Some(matrix) => axes.push(matrix),
-                None => return Ok(None),
-            }
-        }
-        Ok(Some(axes))
+        per_score_all_axes(specs, |axis| {
+            self.per_score_joint_hessian_along::<1, Rate>(block_states, [axis])
+        })
+        .map(Some)
     }
 
     fn joint_jeffreys_information_second_directional_all_axes_with_specs(
@@ -597,7 +601,13 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
             return Ok(None);
         }
         if self.per_z_slope_active() {
-            return Ok(None);
+            return per_score_all_axes(specs, |axis| {
+                self.per_score_joint_hessian_along::<2, Rate<Rate>>(
+                    block_states,
+                    [d_beta_u_flat, axis],
+                )
+            })
+            .map(Some);
         }
         if self.composed() {
             return self.row_composition(block_states)?.sweep(
