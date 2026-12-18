@@ -409,29 +409,6 @@ pub trait OuterObjective {
     /// propagate `Err`.
     fn seed_inner_state(&mut self, beta: &Array1<f64>) -> Result<SeedOutcome, EstimationError>;
 
-    /// Optional objective-owned hard upper domain for the outer coordinates.
-    ///
-    /// The generic optimizer intersects this vector with its configured box
-    /// before projecting seeds, constructing a solver, or opening reactive
-    /// continuation. Consequently the exact same upper endpoint is both the
-    /// solver's legal box face and the continuation path's literal rho entry.
-    /// `None` means the objective has no domain narrower than the configured
-    /// generic box. An advertised vector must have `capability().n_params`
-    /// finite entries; malformed contracts are typed runner errors.
-    fn outer_domain_upper_bound(&self) -> Result<Option<Array1<f64>>, EstimationError> {
-        Ok(None)
-    }
-
-    /// Optional objective-owned hard lower domain for the outer coordinates.
-    ///
-    /// This is intersected with the caller's configured box at the same single
-    /// runner seam as [`Self::outer_domain_upper_bound`], before any seed,
-    /// continuation waypoint, solver evaluation, or stationarity certificate can
-    /// observe an out-of-domain coordinate.
-    fn outer_domain_lower_bound(&self) -> Result<Option<Array1<f64>>, EstimationError> {
-        Ok(None)
-    }
-
     /// Typed scalar continuation contract for repairing a non-finite literal
     /// outer seed through [`crate::continuation_path::ContinuationPath`].
     ///

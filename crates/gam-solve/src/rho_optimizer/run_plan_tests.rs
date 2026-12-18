@@ -5489,14 +5489,6 @@ impl OuterObjective for ReactiveDomainObjective {
         Ok(SeedOutcome::NoSlot)
     }
 
-    fn outer_domain_upper_bound(&self) -> Result<Option<Array1<f64>>, EstimationError> {
-        Ok(Some(array![2.5]))
-    }
-
-    fn outer_domain_lower_bound(&self) -> Result<Option<Array1<f64>>, EstimationError> {
-        Ok(Some(array![-2.5]))
-    }
-
     fn reactive_domain_scalar_contract(
         &self,
     ) -> Result<Option<crate::continuation_path::ContinuationScalarContract>, EstimationError> {
@@ -5598,22 +5590,6 @@ fn reactive_domain_arrival_accepts_exact_finite_literal_seed() {
     assert!(
         reactive_arrival_postcondition(&state, &seed).is_ok(),
         "an exact finite literal-seed state must authorize arrival"
-    );
-}
-
-#[test]
-fn active_outer_domain_refuses_singleton_search_interval() {
-    let mut config = OuterConfig::default();
-    config.model_domain_bounds = Some((array![-1_000.0], array![1_000.0]));
-    let error = install_objective_domain(&mut config, 1, Some(array![700.0]), Some(array![700.0]))
-        .expect_err("an active optimizer coordinate needs a nonzero-width interval");
-    let message = error.to_string();
-    assert!(
-        message.contains("objective-domain intersection is empty or non-finite")
-            && message.contains("coordinate 0")
-            && message.contains("lower=700")
-            && message.contains("upper=700"),
-        "unexpected singleton-domain refusal: {message}"
     );
 }
 
@@ -5897,34 +5873,6 @@ fn model_upper_rail_projects_the_true_slope_in_screening_and_mint_2514() {
                 && call.theta.to_bits() == 5.0_f64.to_bits()
         }),
         "terminal mint must differentiate at the upper rail: {mint_calls:?}",
-    );
-}
-
-#[test]
-fn custom_box_and_seed_are_intersected_with_both_objective_faces() {
-    let problem = OuterProblem::new(1)
-        .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Unavailable)
-        .with_bounds(array![-1_000.0], array![1_000.0])
-        .with_initial_rho(array![-900.0])
-        .with_max_iter(1);
-    let mut objective = ReactiveDomainObjective::new(0.125, ReactiveDomainMode::FiniteAtColdSeed);
-    drop(problem.run(&mut objective, "two-sided objective-domain intersection"));
-    assert!(!objective.rho_value_evals.is_empty());
-    assert!(
-        objective
-            .rho_value_evals
-            .iter()
-            .all(|&rho| (-2.5..=2.5).contains(&rho)),
-        "configured box or seed leaked past objective domain: {:?}",
-        objective.rho_value_evals
-    );
-    assert!(
-        objective
-            .rho_value_evals
-            .iter()
-            .any(|rho| rho.to_bits() == (-2.5_f64).to_bits()),
-        "the out-of-domain initial seed must project onto the exact lower face"
     );
 }
 

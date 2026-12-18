@@ -884,12 +884,7 @@ impl OuterProblem {
         obj: &mut dyn OuterObjective,
         context: &str,
     ) -> Result<OuterResult, EstimationError> {
-        let mut config = self.config();
-        let objective_lower = obj.outer_domain_lower_bound()?;
-        let objective_upper = obj.outer_domain_upper_bound()?;
-        if objective_lower.is_some() || objective_upper.is_some() {
-            install_objective_domain(&mut config, self.n_params, objective_lower, objective_upper)?;
-        }
+        let config = self.config();
         match &self.seed_release {
             Some(release) => {
                 let domain = outer_model_domain_bounds_template(&config, self.n_params);
@@ -899,8 +894,7 @@ impl OuterProblem {
         }
     }
 
-    /// [`Self::run`] on `config`, whose feasible box already holds the
-    /// objective's own domain.
+    /// [`Self::run`] on `config`.
     fn run_configured(
         &self,
         obj: &mut dyn OuterObjective,
@@ -1683,11 +1677,11 @@ pub fn audit_stationary_point(
 }
 
 /// [`audit_stationary_point`] under a caller's configuration. The point is judged
-/// against the domain [`OuterProblem::run`] would search from that configuration:
-/// the objective's declared faces within the configured model domain.
+/// against the model domain [`OuterProblem::run`] would search from that
+/// configuration.
 pub(crate) fn audit_stationary_point_in(
     obj: &mut dyn OuterObjective,
-    mut config: OuterConfig,
+    config: OuterConfig,
     rho: Array1<f64>,
     context: &str,
 ) -> Result<OuterResult, OuterStationaryPointRejection> {
@@ -1698,19 +1692,6 @@ pub(crate) fn audit_stationary_point_in(
     // optimizer-produced terminal value exists to compare against it.
     let mut result = OuterResult::new(rho, f64::INFINITY, 0, false, selected_plan);
     result.origin = OuterResultOrigin::StationaryPointAudit;
-    let installed = obj
-        .outer_domain_lower_bound()
-        .and_then(|lower| obj.outer_domain_upper_bound().map(|upper| (lower, upper)))
-        .and_then(|(lower, upper)| {
-            if lower.is_some() || upper.is_some() {
-                install_objective_domain(&mut config, capability.n_params, lower, upper)
-            } else {
-                Ok(())
-            }
-        });
-    if let Err(source) = installed {
-        return Err(OuterStationaryPointRejection { result, source });
-    }
     match certify_outer_optimality(obj, &config, context, &mut result) {
         Ok(certificate) => {
             result.criterion_certificate = Some(certificate);
@@ -6971,86 +6952,6 @@ pub(crate) fn outer_search_bounds_template(
         .search_bounds_override
         .clone()
         .unwrap_or_else(|| outer_model_domain_bounds_template(config, n))
-}
-
-/// Intersect typed objective-domain faces with the caller's declared model
-/// domain. The resulting box is the immutable feasible set used by every
-/// stationarity certificate. Algorithmic active-set reduction is represented
-/// separately by `search_bounds_override` and cannot redefine this domain.
-pub(super) fn install_objective_domain(
-    config: &mut OuterConfig,
-    n_params: usize,
-    objective_lower: Option<Array1<f64>>,
-    objective_upper: Option<Array1<f64>>,
-) -> Result<(), EstimationError> {
-    let (mut lower, mut upper) = outer_model_domain_bounds_template(config, n_params);
-    if lower.len() != n_params || upper.len() != n_params {
-        return Err(EstimationError::InvalidInput(format!(
-            "outer configured bounds dimension mismatch: parameters={n_params}, lower={}, upper={}",
-            lower.len(),
-            upper.len(),
-        )));
-    }
-    if let Some(domain) = objective_lower.as_ref()
-        && domain.len() != n_params
-    {
-        return Err(EstimationError::InvalidInput(format!(
-            "outer objective-domain lower-bound dimension mismatch: parameters={n_params}, lower={}",
-            domain.len()
-        )));
-    }
-    if let Some(domain) = objective_upper.as_ref()
-        && domain.len() != n_params
-    {
-        return Err(EstimationError::InvalidInput(format!(
-            "outer objective-domain upper-bound dimension mismatch: parameters={n_params}, upper={}",
-            domain.len()
-        )));
-    }
-    for index in 0..n_params {
-        let native = native_coordinate(config.native_coordinate_order.as_deref(), index);
-        if let Some(domain) = objective_lower.as_ref() {
-            let value = domain[index];
-            if !value.is_finite() {
-                return Err(EstimationError::InvalidInput(format!(
-                    "outer objective-domain lower bound[{native}] must be finite; got {value}"
-                )));
-            }
-            if value > lower[index]
-                && let Some((faces, _)) = config.model_domain_limit_faces.as_mut()
-                && let Some(face) = faces.get_mut(index)
-            {
-                *face = false;
-            }
-            lower[index] = lower[index].max(value);
-        }
-        if let Some(domain) = objective_upper.as_ref() {
-            let value = domain[index];
-            if !value.is_finite() {
-                return Err(EstimationError::InvalidInput(format!(
-                    "outer objective-domain upper bound[{native}] must be finite; got {value}"
-                )));
-            }
-            if value < upper[index]
-                && let Some((_, faces)) = config.model_domain_limit_faces.as_mut()
-                && let Some(face) = faces.get_mut(index)
-            {
-                // The objective's own face cut the limit model's: the bound in
-                // force is no longer the limit model (#2954).
-                *face = false;
-            }
-            upper[index] = upper[index].min(value);
-        }
-        if !(lower[index].is_finite() && upper[index].is_finite() && lower[index] < upper[index]) {
-            return Err(EstimationError::InvalidInput(format!(
-                "outer objective-domain intersection is empty or non-finite at coordinate {native}: lower={}, upper={}",
-                lower[index], upper[index]
-            )));
-        }
-    }
-    config.model_domain_bounds = Some((lower, upper));
-    config.search_bounds_override = None;
-    Ok(())
 }
 
 pub(crate) fn outer_tolerance(value: f64) -> Result<Tolerance, EstimationError> {

@@ -760,14 +760,6 @@ impl OuterObjective for ReleasableSeed<'_> {
         self.inner.seed_inner_state(beta)
     }
 
-    fn outer_domain_upper_bound(&self) -> Result<Option<Array1<f64>>, EstimationError> {
-        self.inner.outer_domain_upper_bound()
-    }
-
-    fn outer_domain_lower_bound(&self) -> Result<Option<Array1<f64>>, EstimationError> {
-        self.inner.outer_domain_lower_bound()
-    }
-
     fn reactive_domain_scalar_contract(
         &self,
     ) -> Result<Option<crate::continuation_path::ContinuationScalarContract>, EstimationError> {
