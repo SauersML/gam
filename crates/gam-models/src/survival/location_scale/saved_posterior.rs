@@ -178,7 +178,7 @@ mod tests {
             ("s(x)", "x", None, None),
             ("s(x) + linkwiggle(internal_knots=3)", "x", None, None),
             ("x", "x", Some(4), None),
-            ("x", "1", None, Some(4)),
+            ("x", "1", Some(4), Some(4)),
             ("x + linear(g, double_penalty=false)", "1", None, None),
         ] {
             let without_events = terms.contains("linear(g");

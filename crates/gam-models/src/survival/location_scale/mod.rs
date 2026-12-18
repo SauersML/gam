@@ -24,6 +24,7 @@
 //! - `time_block`       — time-block identifiability, structural constraints, the
 //!                          reduced-AFT time-warp pinning, and projection helpers.
 //! - `moments`          — covariance factorization and the finalization gauge.
+//! - `event_rate`       — the event rate's bound as rows over the coefficients.
 //! - `family_solver`    — the `CustomFamily` impl, the parametric-AFT direct MLE,
 //!                          and the exact-Newton workspace.
 //! - `prepare`          — spec validation and prepared-model assembly / finalization.
@@ -106,6 +107,7 @@ mod channel_rows;
 mod constants;
 mod covariate_blocks;
 mod error;
+mod event_rate;
 mod family;
 mod family_solver;
 mod far_tail;

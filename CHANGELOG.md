@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **A survival location that varies in time has its bound in the model.** With `threshold_time_k` the location
+  can outrun the clock, and a row's survival would then rise at the time it leaves. The search met this only as
+  steps that the row refused. It is now a bound on the coefficients at every row's exit time: the fit can stop
+  on it, and the covariance and the smoothing criterion count it. A scale that varies in time (`sigma_time_k`)
+  has no such bound yet; its fits can still be refused, with the row in the message.
 - **The mean of a binomial location-scale prediction is more exact.** It is one integral over the logarithm of
   the scale now, where a rule for threshold and scale together was off by up to 0.015 when the threshold is
   uncertain against the scale. Bands, and models with a flexible link, keep that rule.
