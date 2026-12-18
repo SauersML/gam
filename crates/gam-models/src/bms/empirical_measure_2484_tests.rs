@@ -530,14 +530,14 @@ fn assert_unavailable_because(
 }
 
 #[test]
-fn the_ordinary_rigid_global_empirical_fit_is_correctable_2484() {
+fn a_global_empirical_fit_is_correctable_2484() {
     let build = clean_build();
     let measure = LatentMeasureKind::GlobalEmpirical {
         grid: build.grid.clone(),
     };
     assert!(
         matches!(
-            classify_empirical_generated_regressor_channel(&measure, Some(&build), false),
+            classify_empirical_generated_regressor_channel(&measure, Some(&build)),
             EmpiricalGeneratedRegressorChannel::Empirical(_)
         ),
         "gam#2484: this is the state the issue is about, and it is the one that must now be \
@@ -545,11 +545,7 @@ fn the_ordinary_rigid_global_empirical_fit_is_correctable_2484() {
     );
     assert!(
         matches!(
-            classify_empirical_generated_regressor_channel(
-                &LatentMeasureKind::StandardNormal,
-                None,
-                false
-            ),
+            classify_empirical_generated_regressor_channel(&LatentMeasureKind::StandardNormal, None),
             EmpiricalGeneratedRegressorChannel::ClosedForm
         ),
         "gam#2484: the standard-normal branch must be untouched"
@@ -563,19 +559,11 @@ fn the_shapes_with_no_channel_are_still_withheld_and_say_which_2484() {
         grid: build.grid.clone(),
     };
 
-    // A score-warp / link-deviation block sees the latent score through a basis
-    // as well as through the calibration intercept.
-    assert_unavailable_because(
-        classify_empirical_generated_regressor_channel(&global, Some(&build), true),
-        "global-empirical",
-        "score-warp",
-    );
-
     // A measure with no build record: the allocation behind its nodes is
     // unknown, so `D` cannot be formed. Correcting anyway would mean inventing
     // an allocation.
     assert_unavailable_because(
-        classify_empirical_generated_regressor_channel(&global, None, false),
+        classify_empirical_generated_regressor_channel(&global, None),
         "global-empirical",
         "no build record",
     );
@@ -589,7 +577,7 @@ fn the_shapes_with_no_channel_are_still_withheld_and_say_which_2484() {
         grid: tied.grid.clone(),
     };
     assert_unavailable_because(
-        classify_empirical_generated_regressor_channel(&tied_measure, Some(&tied), false),
+        classify_empirical_generated_regressor_channel(&tied_measure, Some(&tied)),
         "global-empirical",
         "not differentiable",
     );
@@ -606,7 +594,7 @@ fn the_shapes_with_no_channel_are_still_withheld_and_say_which_2484() {
         train_row_mixtures: std::sync::Arc::new(Vec::new()),
     };
     assert_unavailable_because(
-        classify_empirical_generated_regressor_channel(&local, Some(&build), false),
+        classify_empirical_generated_regressor_channel(&local, Some(&build)),
         "local-empirical",
         "no fit-time build record",
     );
