@@ -93,23 +93,9 @@ pub(crate) fn build_bspline_basis_1d_realizing(
     realize_penalties: bool,
 ) -> Result<BasisBuildResult, BasisError> {
     let functions = CurveFunctions::place(data, spec)?;
-    // The B-splines under the functions, and what makes natural cubic splines of them.
-    let (knots, degree, natural) = match &functions {
-        CurveFunctions::Open { knots, degree } => (knots.clone(), *degree, None),
-        CurveFunctions::Periodic { range: (start, end), degree, count } => {
-            (cyclic_uniform_knot_vector(*start, *end, *degree, *count), *degree, None)
-        }
-        CurveFunctions::NaturalCubic { knots } => {
-            let (knots, chart) = natural_cubic_chart(knots)?;
-            (knots, 3, Some(chart))
-        }
-    };
-    let rows: Arc<dyn BandedRows> = match functions {
-        CurveFunctions::Periodic { range: (start, end), degree, count } => {
-            Arc::new(PeriodicBsplineRows::new(start, end - start, degree, count, 0)?)
-        }
-        _ => Arc::new(BsplineRows::new(knots.view(), degree, 0)?.into_owned()),
-    };
+    let degree = functions.degree();
+    let (knots, natural) = functions.splines()?;
+    let rows = functions.rows(&knots, 0)?;
     let raw = BandedRowsDesign::new(data, rows).in_chart(natural.as_ref())?;
 
     // The endpoint conditions `C·β = c` leave `β = β_p + Z·γ`: `Z` starts the

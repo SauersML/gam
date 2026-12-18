@@ -3137,7 +3137,7 @@ fn factor_smooth_null_component_penalties(
         None => matrix,
     };
     let mass = functions.mass().map(in_chart)?;
-    let slope_energy = || functions.slope_energy().map(in_chart);
+    let slope_energy = || functions.derivative_energy(1).map(in_chart);
     let context = "factor-smooth null components";
     crate::basis::null_function_mass_components(marginal_penalty, &mass, slope_energy, context)?
         .into_iter()

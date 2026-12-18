@@ -101,35 +101,82 @@ impl CurveFunctions {
         }
     }
 
-    /// `∫ b(t)·b(t)ᵀ dt` over the interval, or once around the circle.
-    pub(crate) fn mass(&self) -> Result<Array2<f64>, BasisError> {
+    /// The degree of the B-splines under these functions.
+    pub(crate) fn degree(&self) -> usize {
         match self {
-            Self::Open { knots, degree } => bspline_function_gram(knots, *degree),
-            Self::Periodic { range: (start, end), degree, count } => {
-                Ok(fast_ata(&cyclic_mass_factor(*degree, *count, end - start)?))
-            }
-            Self::NaturalCubic { knots } => {
-                let (knots, chart) = natural_cubic_chart(knots)?;
-                Ok(fast_atb(&chart, &fast_ab(&bspline_function_gram(&knots, 3)?, &chart)))
-            }
+            Self::Open { degree, .. } | Self::Periodic { degree, .. } => *degree,
+            Self::NaturalCubic { .. } => 3,
         }
     }
 
-    /// `∫ b'(t)·b'(t)ᵀ dt` over the same range.
-    pub(crate) fn slope_energy(&self) -> Result<Array2<f64>, BasisError> {
-        match self {
-            Self::Open { knots, degree } => {
-                bspline_derivative_penalty_matrix(knots.view(), *degree, 1)
-            }
+    /// The knots of those B-splines, and the chart that makes natural cubic splines of them.
+    pub(crate) fn splines(&self) -> Result<(Array1<f64>, Option<Array2<f64>>), BasisError> {
+        Ok(match self {
+            Self::Open { knots, .. } => (knots.clone(), None),
             Self::Periodic { range: (start, end), degree, count } => {
-                cyclic_bspline_derivative_penalty_matrix(*degree, *count, end - start, 1)
+                (cyclic_uniform_knot_vector(*start, *end, *degree, *count), None)
             }
             Self::NaturalCubic { knots } => {
                 let (knots, chart) = natural_cubic_chart(knots)?;
-                let energy = bspline_derivative_penalty_matrix(knots.view(), 3, 1)?;
-                Ok(fast_atb(&chart, &fast_ab(&energy, &chart)))
+                (knots, Some(chart))
+            }
+        })
+    }
+
+    /// The rows of the B-splines on `knots`, those of [`Self::splines`], after `order` derivatives.
+    pub(crate) fn rows(
+        &self,
+        knots: &Array1<f64>,
+        order: usize,
+    ) -> Result<Arc<dyn BandedRows>, BasisError> {
+        if let Self::Periodic { range: (start, end), degree, count } = self {
+            let rows = PeriodicBsplineRows::new(*start, end - start, *degree, *count, order)?;
+            return Ok(Arc::new(rows));
+        }
+        Ok(Arc::new(BsplineRows::new(knots.view(), self.degree(), order)?.into_owned()))
+    }
+
+    /// The derivatives of one `order` at each point, with a column for every function.
+    pub(crate) fn partials(
+        &self,
+        points: ArrayView1<'_, f64>,
+        order: usize,
+    ) -> Result<Array2<f64>, BasisError> {
+        if let Self::Periodic { degree, .. } = self {
+            if order > *degree {
+                crate::bail_invalid_basis!(
+                    "a closed spline of degree {degree} has no derivative of order {order}"
+                );
+            }
+            if points.iter().any(|x| !x.is_finite()) {
+                crate::bail_invalid_basis!("the points of a closed spline must be finite");
             }
         }
+        let (knots, natural) = self.splines()?;
+        let splines = self.rows(&knots, order)?.dense(points);
+        Ok(match natural {
+            Some(chart) => fast_ab(&splines, &chart),
+            None => splines,
+        })
+    }
+
+    /// `∫ b(t)·b(t)ᵀ dt` over the interval, or once around the circle.
+    pub(crate) fn mass(&self) -> Result<Array2<f64>, BasisError> {
+        if let Self::Periodic { range: (start, end), degree, count } = self {
+            return Ok(fast_ata(&cyclic_mass_factor(*degree, *count, end - start)?));
+        }
+        let (knots, natural) = self.splines()?;
+        Ok(in_natural_chart(bspline_function_gram(&knots, self.degree())?, natural))
+    }
+
+    /// The same for the derivatives of one `order` from 1 on.
+    pub(crate) fn derivative_energy(&self, order: usize) -> Result<Array2<f64>, BasisError> {
+        if let Self::Periodic { range: (start, end), degree, count } = self {
+            return cyclic_bspline_derivative_penalty_matrix(*degree, *count, end - start, order);
+        }
+        let (knots, natural) = self.splines()?;
+        let energy = bspline_derivative_penalty_matrix(knots.view(), self.degree(), order)?;
+        Ok(in_natural_chart(energy, natural))
     }
 
     /// The roughness of the given order, which a natural cubic spline has fixed at 2, and the ridge
@@ -151,56 +198,47 @@ impl CurveFunctions {
     }
 }
 
+/// A quadratic form of B-splines as one of the natural cubic splines made of them.
+fn in_natural_chart(form: Array2<f64>, natural: Option<Array2<f64>>) -> Array2<f64> {
+    match natural {
+        Some(chart) => fast_atb(&chart, &fast_ab(&form, &chart)),
+        None => form,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ndarray::array;
 
-    /// The integrals agree with sums over the rows of the design on a fine grid, for every kind and
-    /// away from the unit interval.
+    /// They agree with sums over the rows on a fine grid, for every kind and away from the unit
+    /// interval.
     #[test]
-    fn mass_and_slope_energy_are_the_integrals_of_the_rows() {
+    fn mass_and_derivative_energies_are_the_integrals_of_the_rows() {
         let (start, end) = (2.0, 5.0);
         let cells = 60_000;
         let step = (end - start) / cells as f64;
-        let edges = Array1::from_shape_fn(cells + 1, |i| start + i as f64 * step);
-        let middles = Array1::from_shape_fn(cells, |i| start + (i as f64 + 0.5) * step);
-        for knotspec in [
-            BSplineKnotSpec::Provided(array![
-                2.0, 2.0, 2.0, 2.0, 2.4, 3.5, 3.9, 5.0, 5.0, 5.0, 5.0
-            ]),
-            BSplineKnotSpec::PeriodicUniform {
-                data_range: (start, end),
-                num_basis: 6,
-                adaptive: false,
-            },
-            BSplineKnotSpec::NaturalCubicRegression { knots: array![2.0, 2.3, 3.1, 4.4, 5.0] },
-        ] {
-            let spec = BSplineBasisSpec {
+        let points = Array1::from_shape_fn(cells, |i| start + (i as f64 + 0.5) * step);
+        for functions in [
+            CurveFunctions::Open {
+                knots: array![2.0, 2.0, 2.0, 2.0, 2.4, 3.5, 3.9, 5.0, 5.0, 5.0, 5.0],
                 degree: 3,
-                penalty_order: 2,
-                knotspec,
-                double_penalty: false,
-                identifiability: BSplineIdentifiability::None,
-                boundary: OneDimensionalBoundary::Open,
-                boundary_conditions: BSplineBoundaryConditions::default(),
-            };
-            let built = build_bspline_basis_1d(middles.view(), &spec).unwrap();
-            let BasisMetadata::Curve { functions, .. } = &built.metadata else {
-                panic!("{:?} is no curve", built.metadata);
-            };
-            let values = built.design.to_dense();
-            assert_eq!(values.ncols(), functions.count(), "{functions:?}");
-            let at_edges = build_bspline_basis_1d(edges.view(), &spec).unwrap().design.to_dense();
-            let slopes = (&at_edges.slice(s![1.., ..]) - &at_edges.slice(s![..cells, ..])) / step;
-            for (what, exact, rows) in [
-                ("mass", functions.mass().unwrap(), &values),
-                ("slope energy", functions.slope_energy().unwrap(), &slopes),
-            ] {
-                let sum = rows.t().dot(rows) * step;
+            },
+            CurveFunctions::Periodic { range: (start, end), degree: 3, count: 6 },
+            CurveFunctions::NaturalCubic { knots: array![2.0, 2.3, 3.1, 4.4, 5.0] },
+        ] {
+            for order in 0..=2 {
+                let exact = match order {
+                    0 => functions.mass().unwrap(),
+                    _ => functions.derivative_energy(order).unwrap(),
+                };
+                let rows = functions.partials(points.view(), order).unwrap();
+                assert_eq!(rows.ncols(), functions.count(), "{functions:?}");
+                let sum = rows.t().dot(&rows) * step;
                 let largest = exact.iter().fold(0.0_f64, |most, value| most.max(value.abs()));
+                assert_eq!(exact.dim(), sum.dim(), "{functions:?}");
                 for (got, want) in exact.iter().zip(&sum) {
-                    assert!((got - want).abs() < 1e-6 * largest, "{what} of {functions:?}");
+                    assert!((got - want).abs() < 1e-6 * largest, "order {order} of {functions:?}");
                 }
             }
         }

@@ -10,43 +10,6 @@
 use super::*;
 use gam_linalg::faer_ndarray::FaerLu;
 
-/// The natural cubic splines on fixed knots.
-#[derive(Clone, Debug)]
-pub struct CubicRegressionBasis {
-    pub knots: Array1<f64>,
-    /// The clamped B-spline knots and the chart of [`natural_cubic_chart`].
-    splines: Array1<f64>,
-    chart: Array2<f64>,
-}
-
-impl CubicRegressionBasis {
-    pub fn new(knots: Array1<f64>) -> Result<Self, BasisError> {
-        let (splines, chart) = natural_cubic_chart(&knots)?;
-        Ok(Self {
-            knots,
-            splines,
-            chart,
-        })
-    }
-
-    /// The roughness `∫ f''(x)² dx` as a quadratic form in the values at the knots.
-    pub fn penalty(&self) -> Result<Array2<f64>, BasisError> {
-        let factor = bspline_derivative_penalty_factor(self.splines.view(), 3, 2)?;
-        Ok(fast_ata(&fast_ab(&factor, &self.chart)))
-    }
-
-    /// The derivatives of one `order` (0, 1 or 2) of the `k` functions at each point, `n × k`.
-    /// Outside the knots the functions are straight lines, as in mgcv.
-    pub fn partials(
-        &self,
-        points: ArrayView1<'_, f64>,
-        order: usize,
-    ) -> Result<Array2<f64>, BasisError> {
-        let rows = BsplineRows::new(self.splines.view(), 3, order)?.dense(points);
-        Ok(fast_ab(&rows, &self.chart))
-    }
-}
-
 /// The clamped cubic B-spline knots of the natural splines on `knots`, and the
 /// `(k + 2) × k` map from a spline's values at the knots to its B-spline
 /// coefficients. The knots must be strictly increasing, at least two.

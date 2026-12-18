@@ -7,21 +7,10 @@ use super::*;
 use gam_linalg::matrix::dense_rowwise_kronecker;
 
 pub enum FixedBasis {
-    BSpline {
-        knots: Array1<f64>,
-        degree: usize,
+    Curve {
+        functions: CurveFunctions,
         penalty_order: usize,
     },
-    /// Splines on a circle, with evenly spaced knots.
-    ClosedBSpline {
-        /// Where the circle starts and ends.
-        domain: (f64, f64),
-        functions: usize,
-        degree: usize,
-        penalty_order: usize,
-    },
-    /// A cubic spline given by its values at the knots.
-    CubicRegression(CubicRegressionBasis),
     /// The products of one function of each axis; the function of the last axis varies fastest.
     Tensor(Vec<FixedBasis>),
     Duchon(FixedDuchonBasis),
@@ -45,11 +34,8 @@ impl FixedBasis {
         penalty_order: usize,
     ) -> Result<Self, BasisError> {
         validate_knots_for_degree(knots.view(), degree)?;
-        Ok(Self::BSpline {
-            knots,
-            degree,
-            penalty_order,
-        })
+        validate_knot_spans_nondegenerate(knots.view(), degree)?;
+        Ok(Self::Curve { functions: CurveFunctions::Open { knots, degree }, penalty_order })
     }
 
     pub fn closed_bspline(
@@ -70,10 +56,8 @@ impl FixedBasis {
                 degree + 1
             );
         }
-        Ok(Self::ClosedBSpline {
-            domain,
-            functions,
-            degree,
+        Ok(Self::Curve {
+            functions: CurveFunctions::Periodic { range: domain, degree, count: functions },
             penalty_order,
         })
     }
@@ -106,7 +90,7 @@ impl FixedBasis {
     /// How many coordinates a point has.
     pub fn dim(&self) -> usize {
         match self {
-            Self::BSpline { .. } | Self::ClosedBSpline { .. } | Self::CubicRegression(_) => 1,
+            Self::Curve { .. } => 1,
             Self::Tensor(margins) => margins.len(),
             Self::Duchon(basis) => basis.dim(),
             Self::Matern { centers, .. } => centers.ncols(),
@@ -117,35 +101,18 @@ impl FixedBasis {
     /// How many columns the design has.
     pub fn columns(&self) -> usize {
         match self {
-            Self::BSpline { knots, degree, .. } => knots.len() - degree - 1,
-            Self::ClosedBSpline { functions, .. } | Self::Sphere { functions, .. } => *functions,
-            Self::CubicRegression(basis) => basis.knots.len(),
+            Self::Curve { functions, .. } => functions.count(),
             Self::Tensor(margins) => margins.iter().map(Self::columns).product(),
             Self::Duchon(basis) => basis.columns(),
             Self::Matern { centers, .. } => centers.nrows(),
+            Self::Sphere { functions, .. } => *functions,
         }
     }
 
     /// The matrix `S` for which `βᵀSβ` is the roughness of the function with the coefficients `β`.
     pub fn penalty(&self) -> Result<Array2<f64>, BasisError> {
         match self {
-            Self::BSpline {
-                knots,
-                degree,
-                penalty_order,
-            } => bspline_derivative_penalty_matrix(knots.view(), *degree, *penalty_order),
-            Self::ClosedBSpline {
-                domain,
-                functions,
-                degree,
-                penalty_order,
-            } => cyclic_bspline_derivative_penalty_matrix(
-                *degree,
-                *functions,
-                domain.1 - domain.0,
-                *penalty_order,
-            ),
-            Self::CubicRegression(basis) => basis.penalty(),
+            Self::Curve { functions, penalty_order } => functions.derivative_energy(*penalty_order),
             Self::Tensor(_) => crate::bail_invalid_basis!(
                 "a tensor product has one penalty for each axis; take the penalty of a margin"
             ),
@@ -186,37 +153,8 @@ impl FixedBasis {
             crate::bail_invalid_basis!("a basis has derivatives up to the second, not {order}");
         }
         match self {
-            Self::BSpline { knots, degree, .. } => {
-                let options = match order {
-                    0 => BasisOptions::value(),
-                    1 => BasisOptions::first_derivative(),
-                    _ => BasisOptions::second_derivative(),
-                };
-                let source = KnotSource::Provided(knots.view());
-                let (design, _) = create_basis::<Dense>(points.column(0), source, *degree, options)?;
-                Ok(std::sync::Arc::unwrap_or_clone(design).insert_axis(Axis(2)))
-            }
-            Self::ClosedBSpline {
-                domain: (start, end),
-                functions,
-                degree,
-                ..
-            } => {
-                if order > *degree {
-                    crate::bail_invalid_basis!(
-                        "a closed spline of degree {degree} has no derivative of order {order}"
-                    );
-                }
-                let points = points.column(0);
-                if points.iter().any(|x| !x.is_finite()) {
-                    crate::bail_invalid_basis!("the points of a closed spline must be finite");
-                }
-                let rows =
-                    PeriodicBsplineRows::new(*start, end - start, *degree, *functions, order)?;
-                Ok(rows.dense(points).insert_axis(Axis(2)))
-            }
-            Self::CubicRegression(basis) => {
-                Ok(basis.partials(points.column(0), order)?.insert_axis(Axis(2)))
+            Self::Curve { functions, .. } => {
+                Ok(functions.partials(points.column(0), order)?.insert_axis(Axis(2)))
             }
             Self::Tensor(margins) => {
                 let dim = margins.len();
@@ -342,9 +280,9 @@ mod tests {
             || FixedBasis::closed_bspline((-0.1, 1.4), 6, 3, 2).expect("a closed spline");
         // The points reach beyond these knots.
         let values = || {
-            CubicRegressionBasis::new(Array1::from(vec![0.2, 0.35, 0.6, 0.75]))
-                .map(FixedBasis::CubicRegression)
-                .expect("a cubic regression spline")
+            let knots = Array1::from(vec![0.2, 0.35, 0.6, 0.75]);
+            let functions = CurveFunctions::NaturalCubic { knots };
+            FixedBasis::Curve { functions, penalty_order: 2 }
         };
         let line = |dim: usize| vec![None; dim];
         // Every kernel of the constructor: (centers, m, periods, length_scale, power).
