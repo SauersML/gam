@@ -403,7 +403,6 @@ fn binomial(link: StandardLink, weights: Array1<f64>) -> BinomialLocationScaleFa
         link_kind: InverseLink::Standard(link),
         threshold_design: None,
         log_sigma_design: None,
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         jeffreys_armed: false,
     }
 }
@@ -431,7 +430,6 @@ fn gaussian_design_motion_matches_differences_932() {
             mu_design: None,
             log_sigma_design: None,
             sigma_floor: SIGMA_FLOOR,
-            policy: gam_runtime::resource::ResourcePolicy::default_library(),
             cached_row_scalars: std::sync::RwLock::new(None),
         },
         predictors: location_scale_predictors(),
@@ -453,7 +451,6 @@ fn binomial_wiggle_design_motion_matches_differences_932() {
             log_sigma_design: None,
             wiggle_knots: wiggle_knots(),
             wiggle_degree: 3,
-            policy: gam_runtime::resource::ResourcePolicy::default_library(),
             jeffreys_armed: false,
         },
         predictors: location_scale_predictors(),
@@ -478,7 +475,6 @@ fn gaussian_wiggle_design_motion_matches_differences_932() {
             sigma_floor: SIGMA_FLOOR,
             wiggle_knots: wiggle_knots(),
             wiggle_degree: 3,
-            policy: gam_runtime::resource::ResourcePolicy::default_library(),
             jeffreys_armed: false,
         },
         predictors: location_scale_predictors(),
@@ -495,7 +491,6 @@ fn mean_wiggle(link: StandardLink, weights: Array1<f64>) -> BinomialMeanWiggleFa
         weights,
         link_kind: InverseLink::Standard(link),
         warp: CentredWarp::new(&wiggle_knots(), 3).expect("warp"),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         straight: false,
     }
 }
@@ -651,7 +646,6 @@ fn check_survival(distribution: ResidualDistribution, varying: bool, warped: boo
                 wiggle_degree: warped.then_some(4),
                 location_log_time: None,
                 entry_active: Arc::from(vec![true; N]),
-                policy: gam_runtime::resource::ResourcePolicy::default_library(),
                 jeffreys_armed: false,
                 baseline_theta_tangents: None,
             }

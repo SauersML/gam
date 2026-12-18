@@ -16,8 +16,6 @@ pub struct BinomialMeanWiggleFamily {
     pub weights: Array1<f64>,
     pub link_kind: InverseLink,
     pub warp: CentredWarp,
-    /// The memory policy of the designs that the length scales move.
-    pub policy: gam_runtime::resource::ResourcePolicy,
     /// Whether the joint Hessian takes `q` as straight in the coefficients. See
     /// [`CustomFamily::criterion_curvature_family`].
     pub(crate) straight: bool,
@@ -520,7 +518,6 @@ mod learned_link_tests {
             weights: Array1::ones(n),
             link_kind: InverseLink::Standard(StandardLink::Logit),
             warp,
-            policy: gam_runtime::resource::ResourcePolicy::default_library(),
             straight: false,
         };
         let spec = ParameterBlockSpec {
