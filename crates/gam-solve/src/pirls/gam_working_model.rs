@@ -669,6 +669,180 @@ impl<'a> GamWorkingModel<'a> {
         };
         Ok(self.last_rows)
     }
+
+    /// Under Firth, moves the working response by the score of the Jeffreys term and returns that
+    /// term's value, score and curvature at the current `η`.
+    fn shift_response_by_jeffreys_score(&mut self) -> Result<FirthDiagnostics, EstimationError> {
+        if !self.firth_bias_reduction {
+            return Ok(FirthDiagnostics::Inactive);
+        }
+        let link = &self.likelihood.spec.link;
+        if !link.has_fisher_weight_jet() {
+            crate::bail_invalid_estim!(
+                "Firth/Jeffreys PIRLS requested for unsupported inverse link {link:?}"
+            );
+        }
+        // IMPORTANT: Jeffreys/Firth bias reduction must be computed in the
+        // *same coefficient basis* as the inner objective being optimized by PIRLS.
+        //
+        // The working response (z) and the coefficients β are in the transformed
+        // basis when a reparameterization is used. The Jeffreys term is the
+        // identifiable-subspace Fisher logdet evaluated on a canonical
+        // orthonormal basis of the transformed design column space,
+        // not a raw-coordinate logdet. Its PIRLS hat-diagonal adjustment must
+        // therefore be computed from that same transformed-design Fisher
+        // matrix, otherwise the inner objective and the outer LAML
+        // derivatives disagree.
+        //
+        // This mismatch is subtle but severe: it leaves the analytic gradient
+        // differentiating a *different* objective than the one PIRLS actually
+        // solved, and the gradient check fails catastrophically.
+        //
+        // Rule: use X_transformed if available; fall back to X_original only
+        // when PIRLS is operating directly in the original basis.
+        //
+        // #1575: the design and prior weights are constant across the inner
+        // Newton iterations of this solve, so the β-independent Firth design
+        // factor (Gram, identifiable basis Q, reduced design X_r, retained
+        // spectrum S_r) is built once and memoized. The per-η operator
+        // rebuild then shares its reduced Fisher inverse and Hadamard-Gram
+        // contractions between the working-response diagnostics and the
+        // exact Jeffreys coefficient Hessian. The factor is built in the
+        // correct (transformed) coefficient basis.
+        let factor = self.ensure_firth_design_factor()?;
+        let (jeffreys_logdet, eta_score, hessian) =
+            jeffreys_pirls_diagnostics_and_hessian_from_factor(
+                &factor,
+                &self.likelihood.spec.link,
+                self.workspace.eta_buf.view(),
+            )?;
+        // Turn the Jeffreys linear-predictor score `g_i = ∂Φ/∂η_i = ½ w'_i h_diag_i` into a
+        // shift of the working response. P-IRLS forms its score as `Xᵀ W (η − z)` with
+        // `W_i = lastweights_i`, so the shift `Δ_i = g_i / W_i` adds exactly `Xᵀ g = ∂Φ/∂β`,
+        // the score of the value `−Φ` and the curvature `HΦ`.
+        //
+        // `W_i` is the prior-weighted Fisher weight `a_i w_i`, and `h_diag_i` already carries
+        // `a_i` once through the operator's design `A^{1/2} X`. Divided by the family weight
+        // `w_i` alone, row i's score would be scaled by `a_i` twice and would no longer be the
+        // score of `Φ`. This way a row of weight 2 is exactly a duplicated row. For the
+        // canonical logit `Δ_i` is `h_i (½ − μ_i)/w_i`.
+        ndarray::Zip::from(&mut self.lastz)
+            .and(&eta_score)
+            .and(&self.lastweights)
+            .into_par_iter()
+            .with_min_len(PRODUCT_ROWS_PER_TASK)
+            .for_each(|(zi, &score_i, &wi)| {
+                if wi > 0.0 {
+                    *zi += score_i / wi;
+                }
+            });
+        Ok(FirthDiagnostics::Active {
+            jeffreys_logdet,
+            eta_score,
+            hessian,
+        })
+    }
+
+    /// `XᵀWX + S_λ` at the weights of `hessian_curvature`, and the undamped root of the state at
+    /// `beta` where it is kept. The weights keep their signs: changing single row weights to make
+    /// the matrix positive definite would define a different likelihood surface. An indefinite
+    /// observed information is left to the Newton step, an indefinite Fisher matrix is refused.
+    fn assemble_hessian(
+        &mut self,
+        beta: &Coefficients,
+        hessian_curvature: HessianCurvatureKind,
+        data_score: &Array1<f64>,
+    ) -> Result<(gam_linalg::matrix::SymmetricMatrix, Option<ReducedRoot>), EstimationError> {
+        size_buffer(&mut self.workspace.matvec_buf, self.offset.len());
+        self.workspace.matvec_buf.assign(&self.lasthessian_weights);
+        let solver_weights = std::mem::take(&mut self.workspace.matvec_buf);
+
+        // #2273 — a Firth fit's omitted curvature term `HΦ` is a DENSE p×p
+        // matrix (`jeffreys_pirls_diagnostics_and_hessian_from_factor` builds it
+        // from the dense reduced design), so a sparse assembled Hessian cannot
+        // carry the fold-in the Newton direction needs. Assemble densely
+        // whenever Firth is active: the sparse-native route exists to avoid a
+        // dense `p²`, and Firth has already paid it — its design factor is a
+        // dense `n×p` and its Hessian a dense `p×p`, rebuilt every iteration —
+        // so this costs nothing sparsity was still buying.
+        let mut state_root = None;
+        let hessian = if let (Some(s_lambda), Some(x), false) = (
+            &self.sparse_penalty,
+            self.x_original.as_sparse(),
+            self.firth_bias_reduction,
+        ) {
+            let xtwx = x
+                .xt_diag_x_upper(&solver_weights)
+                .map_err(EstimationError::InvalidInput)?;
+            let h_sparse = add_symmetric_upper(&xtwx, s_lambda);
+            if self.keeps_state_root() {
+                let gram = gam_linalg::matrix::SymmetricMatrix::Sparse(xtwx).to_dense();
+                state_root = self.state_root(beta, &gram, &gram_column_norms(&gram), data_score);
+            }
+            let h_sparse = match hessian_curvature {
+                // `XᵀWX + S_λ` with `W ≥ 0` is SPD by construction, so a
+                // failed factorization is a defect of the assembly and is
+                // refused. The SPD-check factor is discarded: the LM Newton
+                // step factorizes `H + λD²`, a different matrix.
+                HessianCurvatureKind::Fisher => certify_sparse_penalized_hessian(h_sparse)?.0,
+                // The observed information of a non-canonical link is a signed
+                // matrix away from the mode; it is the Newton system of the
+                // iterate, not a failure (#3962). The LM step factorizes
+                // `H + λD²` and answers an indefinite `H` by raising `λ`, and
+                // the post-convergence export certifies the inertia of `H` at
+                // β̂. Only a non-finite assembly is a defect here.
+                HessianCurvatureKind::Observed => {
+                    let (_, values) = h_sparse.parts();
+                    if !values.iter().all(|value| value.is_finite()) {
+                        crate::bail_invalid_estim!(
+                            "PIRLS penalized Hessian: sparse observed-information assembly \
+                             contains non-finite entries; refusing to factor"
+                        );
+                    }
+                    h_sparse
+                }
+            };
+            gam_linalg::matrix::SymmetricMatrix::Sparse(h_sparse)
+        } else {
+            let (penalized_hessian, data_gram) = self.penalized_hessian(&solver_weights)?;
+            if let Some((gram, column_norms)) = data_gram {
+                state_root = self.state_root(beta, &gram, &column_norms, data_score);
+            }
+            // Asymmetry within the assembly's rounding is arithmetic: `n` row
+            // products and `p²` penalty and conjugation products at the matrix's
+            // own scale, the objective band's accounting. An absolute `1e-8`
+            // panicked on a large-scale Hessian's rounding alone (#2469).
+            let symmetry_band = gam_linalg::roundoff::accumulation_growth(
+                self.x_original.nrows() + penalized_hessian.nrows() * penalized_hessian.nrows(),
+            ) * penalized_hessian
+                .iter()
+                .fold(0.0_f64, |largest, value| largest.max(value.abs()));
+            assert_symmetric_tol(&penalized_hessian, "PIRLS penalized Hessian", symmetry_band);
+            match hessian_curvature {
+                // PSD by construction; a material negative eigenvalue is an
+                // assembly defect and is refused.
+                HessianCurvatureKind::Fisher => certify_positive_semidefinite_hessian(
+                    &penalized_hessian,
+                    "PIRLS penalized Hessian",
+                )?,
+                // A signed observed information is the iterate's own Newton
+                // system (#3962): the direction is taken on its Gill–Murray
+                // modification (`descent_curvature`), and the export certifies
+                // its inertia at β̂. Only a non-finite assembly is refused.
+                HessianCurvatureKind::Observed => {
+                    if !penalized_hessian.iter().all(|value| value.is_finite()) {
+                        crate::bail_invalid_estim!(
+                            "PIRLS penalized Hessian: observed-information assembly contains \
+                             non-finite entries; refusing to factor"
+                        );
+                    }
+                }
+            }
+            gam_linalg::matrix::SymmetricMatrix::Dense(penalized_hessian)
+        };
+        self.workspace.matvec_buf = solver_weights;
+        Ok((hessian, state_root))
+    }
 }
 
 impl<'a> WorkingModel for GamWorkingModel<'a> {
@@ -698,74 +872,7 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
     ) -> Result<WorkingState, EstimationError> {
         let n = self.offset.len();
         size_buffer(&mut self.workspace.weighted_residual, n);
-        let mut firth = FirthDiagnostics::Inactive;
-        if self.firth_bias_reduction {
-            let link = &self.likelihood.spec.link;
-            if !link.has_fisher_weight_jet() {
-                crate::bail_invalid_estim!(
-                    "Firth/Jeffreys PIRLS requested for unsupported inverse link {link:?}"
-                );
-            }
-            // IMPORTANT: Jeffreys/Firth bias reduction must be computed in the
-            // *same coefficient basis* as the inner objective being optimized by PIRLS.
-            //
-            // The working response (z) and the coefficients β are in the transformed
-            // basis when a reparameterization is used. The Jeffreys term is the
-            // identifiable-subspace Fisher logdet evaluated on a canonical
-            // orthonormal basis of the transformed design column space,
-            // not a raw-coordinate logdet. Its PIRLS hat-diagonal adjustment must
-            // therefore be computed from that same transformed-design Fisher
-            // matrix, otherwise the inner objective and the outer LAML
-            // derivatives disagree.
-            //
-            // This mismatch is subtle but severe: it leaves the analytic gradient
-            // differentiating a *different* objective than the one PIRLS actually
-            // solved, and the gradient check fails catastrophically.
-            //
-            // Rule: use X_transformed if available; fall back to X_original only
-            // when PIRLS is operating directly in the original basis.
-            //
-            // #1575: the design and prior weights are constant across the inner
-            // Newton iterations of this solve, so the β-independent Firth design
-            // factor (Gram, identifiable basis Q, reduced design X_r, retained
-            // spectrum S_r) is built once and memoized. The per-η operator
-            // rebuild then shares its reduced Fisher inverse and Hadamard-Gram
-            // contractions between the working-response diagnostics and the
-            // exact Jeffreys coefficient Hessian. The factor is built in the
-            // correct (transformed) coefficient basis.
-            let factor = self.ensure_firth_design_factor()?;
-            let (jeffreys_logdet, eta_score, hessian) =
-                jeffreys_pirls_diagnostics_and_hessian_from_factor(
-                    &factor,
-                    &self.likelihood.spec.link,
-                    self.workspace.eta_buf.view(),
-                )?;
-            // Turn the Jeffreys linear-predictor score `g_i = ∂Φ/∂η_i = ½ w'_i h_diag_i` into a
-            // shift of the working response. P-IRLS forms its score as `Xᵀ W (η − z)` with
-            // `W_i = lastweights_i`, so the shift `Δ_i = g_i / W_i` adds exactly `Xᵀ g = ∂Φ/∂β`,
-            // the score of the value `−Φ` and the curvature `HΦ`.
-            //
-            // `W_i` is the prior-weighted Fisher weight `a_i w_i`, and `h_diag_i` already carries
-            // `a_i` once through the operator's design `A^{1/2} X`. Divided by the family weight
-            // `w_i` alone, row i's score would be scaled by `a_i` twice and would no longer be the
-            // score of `Φ`. This way a row of weight 2 is exactly a duplicated row. For the
-            // canonical logit `Δ_i` is `h_i (½ − μ_i)/w_i`.
-            ndarray::Zip::from(&mut self.lastz)
-                .and(&eta_score)
-                .and(&self.lastweights)
-                .into_par_iter()
-                .with_min_len(PRODUCT_ROWS_PER_TASK)
-                .for_each(|(zi, &score_i, &wi)| {
-                    if wi > 0.0 {
-                        *zi += score_i / wi;
-                    }
-                });
-            firth = FirthDiagnostics::Active {
-                jeffreys_logdet,
-                eta_score,
-                hessian,
-            };
-        }
+        let firth = self.shift_response_by_jeffreys_score()?;
 
         let z = &self.lastz;
         // The score's operands `XᵀWη` and `XᵀWz` set the natural gradient scale:
@@ -800,98 +907,7 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         let hessian_curvature = self.update_hessian_curvature_arrays(requested_curvature)?;
         self.lasthessian_curvature = hessian_curvature;
 
-        // Assemble the exact signed statistical Hessian.  Positive-definiteness
-        // stabilization is applied only after X'WX + S has been assembled,
-        // through the explicit matrix ridge below; changing individual row
-        // weights would define a different likelihood surface.
-        size_buffer(&mut self.workspace.matvec_buf, n);
-        self.workspace.matvec_buf.assign(&self.lasthessian_weights);
-        let solver_weights = std::mem::take(&mut self.workspace.matvec_buf);
-
-        // #2273 — a Firth fit's omitted curvature term `HΦ` is a DENSE p×p
-        // matrix (`jeffreys_pirls_diagnostics_and_hessian_from_factor` builds it
-        // from the dense reduced design), so a sparse assembled Hessian cannot
-        // carry the fold-in the Newton direction needs. Assemble densely
-        // whenever Firth is active: the sparse-native route exists to avoid a
-        // dense `p²`, and Firth has already paid it — its design factor is a
-        // dense `n×p` and its Hessian a dense `p×p`, rebuilt every iteration —
-        // so this costs nothing sparsity was still buying.
-        let mut state_root = None;
-        let (penalized_hessian, sparsehessian) = if let (Some(s_lambda), Some(x), false) = (
-            &self.sparse_penalty,
-            self.x_original.as_sparse(),
-            self.firth_bias_reduction,
-        ) {
-            let xtwx = x
-                .xt_diag_x_upper(&solver_weights)
-                .map_err(EstimationError::InvalidInput)?;
-            let h_sparse = add_symmetric_upper(&xtwx, s_lambda);
-            if self.keeps_state_root() {
-                let gram = gam_linalg::matrix::SymmetricMatrix::Sparse(xtwx).to_dense();
-                state_root = self.state_root(beta, &gram, &gram_column_norms(&gram), &data_score);
-            }
-            let h_sparse = match hessian_curvature {
-                // `XᵀWX + S_λ` with `W ≥ 0` is SPD by construction, so a
-                // failed factorization is a defect of the assembly and is
-                // refused. The SPD-check factor is discarded: the LM Newton
-                // step factorizes `H + λD²`, a different matrix.
-                HessianCurvatureKind::Fisher => certify_sparse_penalized_hessian(h_sparse)?.0,
-                // The observed information of a non-canonical link is a signed
-                // matrix away from the mode; it is the Newton system of the
-                // iterate, not a failure (#3962). The LM step factorizes
-                // `H + λD²` and answers an indefinite `H` by raising `λ`, and
-                // the post-convergence export certifies the inertia of `H` at
-                // β̂. Only a non-finite assembly is a defect here.
-                HessianCurvatureKind::Observed => {
-                    let (_, values) = h_sparse.parts();
-                    if !values.iter().all(|value| value.is_finite()) {
-                        crate::bail_invalid_estim!(
-                            "PIRLS penalized Hessian: sparse observed-information assembly \
-                             contains non-finite entries; refusing to factor"
-                        );
-                    }
-                    h_sparse
-                }
-            };
-            (Array2::zeros((0, 0)), Some(h_sparse))
-        } else {
-            let (penalized_hessian, data_gram) = self.penalized_hessian(&solver_weights)?;
-            if let Some((gram, column_norms)) = data_gram {
-                state_root = self.state_root(beta, &gram, &column_norms, &data_score);
-            }
-            // Asymmetry within the assembly's rounding is arithmetic: `n` row
-            // products and `p²` penalty and conjugation products at the matrix's
-            // own scale, the objective band's accounting. An absolute `1e-8`
-            // panicked on a large-scale Hessian's rounding alone (#2469).
-            let symmetry_band = gam_linalg::roundoff::accumulation_growth(
-                self.x_original.nrows() + penalized_hessian.nrows() * penalized_hessian.nrows(),
-            ) * penalized_hessian
-                .iter()
-                .fold(0.0_f64, |largest, value| largest.max(value.abs()));
-            assert_symmetric_tol(&penalized_hessian, "PIRLS penalized Hessian", symmetry_band);
-            match hessian_curvature {
-                // PSD by construction; a material negative eigenvalue is an
-                // assembly defect and is refused.
-                HessianCurvatureKind::Fisher => certify_positive_semidefinite_hessian(
-                    &penalized_hessian,
-                    "PIRLS penalized Hessian",
-                )?,
-                // A signed observed information is the iterate's own Newton
-                // system (#3962): the direction is taken on its Gill–Murray
-                // modification (`descent_curvature`), and the export certifies
-                // its inertia at β̂. Only a non-finite assembly is refused.
-                HessianCurvatureKind::Observed => {
-                    if !penalized_hessian.iter().all(|value| value.is_finite()) {
-                        crate::bail_invalid_estim!(
-                            "PIRLS penalized Hessian: observed-information assembly contains \
-                             non-finite entries; refusing to factor"
-                        );
-                    }
-                }
-            }
-            (penalized_hessian, None)
-        };
-        self.workspace.matvec_buf = solver_weights;
+        let (hessian, state_root) = self.assemble_hessian(beta, hessian_curvature, &data_score)?;
 
         // The penalized objective carries no stabilization ridge (#2901 V22):
         //
@@ -912,11 +928,7 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
                 Array1::zeros(0),
             )),
             gradient,
-            hessian: match sparsehessian {
-                Some(h_sparse) => gam_linalg::matrix::SymmetricMatrix::Sparse(h_sparse),
-                None => gam_linalg::matrix::SymmetricMatrix::Dense(penalized_hessian),
-            },
-
+            hessian,
             log_likelihood: rows.log_likelihood,
             deviance: rows.deviance,
             deviance_magnitude: rows.deviance.abs(),
