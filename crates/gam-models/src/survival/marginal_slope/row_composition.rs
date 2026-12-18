@@ -1181,7 +1181,7 @@ impl<'f> RowComposition<'f> {
                 for row in range {
                     let zeta = self.row(row, 1)?;
                     let (nll, primary_gradient) = if family.flex_active() {
-                        let row = self.flex_row::<1>(row, &zeta)?;
+                        let row = self.flex_row(row, &zeta)?;
                         (row.value(), row.gradient())
                     } else {
                         let (nll, gradient, _) =
