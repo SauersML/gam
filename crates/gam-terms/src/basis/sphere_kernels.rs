@@ -71,45 +71,16 @@ pub(crate) fn wahba_sphere_kernel_sobolev(sep: HalfAngleSeparation, m: usize) ->
             };
             (-2.0 * li3_u - li2_one_minus_u + cross + 2.0 * ZETA3 + pi2_6 - 2.0) / four_pi
         }
-        _ => wahba_sphere_kernel_sobolev_spectral(sep.cos_gamma(), m),
+        _ => {
+            let coeffs = sobolev_s2_truncated_coefficients(SOBOLEV_SERIES_DEGREES, m);
+            legendre_series::<0>(sep.cos_gamma(), &coeffs)
+        }
     }
 }
 
-/// Truncation degree of the Sobolev spectral series, shared by the kernel value
-/// and its first and second derivatives so all three sum the same partial sum.
-fn sobolev_spectral_l_max(m: usize) -> usize {
-    match m {
-        1 => 4096,
-        2 => 256,
-        3 => 128,
-        _ => 96,
-    }
-}
-
-/// Spectral Legendre-series evaluation of the Sobolev kernel
-/// `K_m^{Sobolev}(gamma) = (1/4pi) sum_{l >= 1} (2l+1) *
-/// [l(l+1)]^{-m} * P_l(cos gamma)`.
-#[inline]
-pub(crate) fn wahba_sphere_kernel_sobolev_spectral(cos_gamma: f64, m: usize) -> f64 {
-    let l_max = sobolev_spectral_l_max(m);
-    let x = cos_gamma.clamp(-1.0, 1.0);
-    let m_i = m as i32;
-    let four_pi = 4.0 * std::f64::consts::PI;
-    let mut p_l_minus_1 = 1.0_f64;
-    let mut p_l = x;
-    let mut sum = 3.0 * p_l / (four_pi * 2.0_f64.powi(m_i));
-    for l in 1..l_max {
-        let p_l_plus_1 =
-            ((2 * l + 1) as f64 * x * p_l - (l as f64) * p_l_minus_1) / ((l + 1) as f64);
-        let ell = (l + 1) as f64;
-        let eigen = (ell * (ell + 1.0)).powi(m_i);
-        let weight = (2.0 * ell + 1.0) / four_pi;
-        sum += weight * p_l_plus_1 / eigen;
-        p_l_minus_1 = p_l;
-        p_l = p_l_plus_1;
-    }
-    sum
-}
+/// So many degrees of the sum are taken at `m = 4`, for the value and both derivatives. The rest
+/// is `2·10⁻¹²` of the kernel at its center.
+const SOBOLEV_SERIES_DEGREES: usize = 96;
 
 /// Evaluate the Wahba sphere reproducing kernel at a single half-angle
 /// separation.
@@ -201,13 +172,6 @@ fn wahba_sphere_kernel_sobolev_closed_form_derivative_dhav(
     m: usize,
 ) -> f64 {
     let four_pi = 4.0 * std::f64::consts::PI;
-    // No floor on `u` or `v`. The sole caller only reaches this closed form
-    // below the COINCIDENT pole, which bounds `u = sin²(γ/2)` away from `0`
-    // by `5e-11` — nine orders above the `f64::EPSILON * 1.0e-4` floor these
-    // lines used to carry (a factor of 2.3e9), so it could never bind.
-    // Flooring here was dead arithmetic that read as if the singularities were
-    // being handled (#2469, #2475 site 4).
-    //
     // `1 - u` is carried as the separation's own `v = cos²(γ/2)` rather than as
     // `1.0 - u`, because `v` is the quantity that vanishes at the ANTIPODE and
     // only this form resolves it. Going through `u` instead destroys the
@@ -217,16 +181,6 @@ fn wahba_sphere_kernel_sobolev_closed_form_derivative_dhav(
     // from the side where they are small and exact (#2489).
     let u = sep.u;
     let v = sep.v;
-    // Only `u > 0` is asserted. `v == 0` is the antipode, which is an ordinary
-    // interior point of all three closed forms — every one of them is finite
-    // and smooth there — and is handled by the removable-singularity arms
-    // below rather than excluded.
-    assert!(
-        u > 0.0,
-        "closed-form Sobolev derivative called at the coincident pole \
-         (u = sin²(γ/2) = {u}); the caller's POLE_LIMIT_THRESHOLD guard is \
-         supposed to make this unreachable"
-    );
     // `ln u`, taken from whichever of the two exact halves is the small one.
     // `ln_1p(-v)` keeps full relative accuracy as `v → 0` (where `ln u → 0` and
     // is about to be divided by `v`); `u.ln()` keeps it as `u → 0`, where
@@ -247,6 +201,8 @@ fn wahba_sphere_kernel_sobolev_closed_form_derivative_dhav(
     let dk_du = match m {
         1 => -1.0 / (four_pi * u),
         2 => ln_u_over_v / four_pi,
+        // `ln u` cancels at the center.
+        3 if u == 0.0 => -1.0 / four_pi,
         3 => {
             let li2_u = dilog_unit(u);
             // `ln(u)·ln(1-u)/u` is `0·(-∞)` at the antipode and vanishes there
@@ -273,101 +229,12 @@ pub(crate) fn wahba_sphere_kernel_sobolev_derivative_dhav(
     sep: HalfAngleSeparation,
     m: usize,
 ) -> f64 {
-    const POLE_LIMIT_THRESHOLD: f64 = 1.0e-10;
-    // `u = (1 − cos γ)/2`, so the historical `cos γ ≤ 1 − POLE_LIMIT_THRESHOLD`
-    // guard is exactly `u ≥ POLE_LIMIT_THRESHOLD/2`. Stating it in `u` keeps the
-    // boundary where it was while letting the caller hand in a `u` that is
-    // accurate below it (#2489) instead of one quantized to multiples of `ε/4`.
-    const POLE_LIMIT_U: f64 = 0.5 * POLE_LIMIT_THRESHOLD;
-
-    // m in {1,2,3} use the exact polylog closed-form derivative so the jet
-    // matches the closed-form forward kernel; m=4 falls back to the spectral
-    // series (the forward m=4 kernel is itself spectral). Leave the closed form
-    // near the COINCIDENT pole, where `dK/du` carries the genuine `1/u` (m=1)
-    // and `ln u` (m=2, m=3) singularities of the Sobolev kernel.
-    //
-    // The guard is ONE-SIDED, and used not to be. Only `cos γ → +1` is a pole
-    // of these kernels; `cos γ → -1` is an ordinary interior point where all
-    // three derivatives are finite, smooth, and elementary:
-    //
-    // ```text
-    //   m=1, m=2:  dK/d(cos γ)|_{cos γ = -1} = 1/(8π)          = 3.9788735772973834e-2
-    //   m=3:       dK/d(cos γ)|_{cos γ = -1} = (π²/6 - 1)/(8π) = 2.5661111176813525e-2
-    // ```
-    //
-    // Routing the antipode to the spectral branch was not a conservative
-    // choice, it was wrong, because term-by-term differentiation of a Legendre
-    // series need not converge where the series itself does. At `m = 1` the
-    // differentiated terms `(2ℓ+1)(-1)^{ℓ+1}/8π` GROW, so the branch summed a
-    // divergent alternating series and returned its `l_max`-th partial sum:
-    // `Σ_{ℓ≤L}(-1)^{ℓ+1}(2ℓ+1) = -L` exactly, i.e. `-4096/(8π) = -162.9747`
-    // where the answer is `+0.0397887`. Wrong sign, 4096x magnitude, and a pure
-    // function of the truncation constant — doubling `l_max` doubles it.
-    //
-    // The region is not measure-zero either: `|cos γ| > 1 - 1e-10` at the
-    // antipodal end is every pair within 1.4e-5 rad (~3 arcsec) of antipodal,
-    // and the previous behaviour stepped from `+0.0398` to `-162.97` across
-    // that boundary. Antipodal pairs are what farthest-point centre selection
-    // actively seeks out, which is the same reason the `Li₃` accuracy near
-    // `z = 1` mattered (see `polylog`'s module docs).
-    //
-    // m=4 keeps both poles: its differentiated terms decay like `ℓ^-4`, so the
-    // spectral limit converges there and is the only form available.
-    if (1..=3).contains(&m) && sep.u >= POLE_LIMIT_U {
+    if (1..=3).contains(&m) {
         return wahba_sphere_kernel_sobolev_closed_form_derivative_dhav(sep, m);
     }
-
-    let l_max = sobolev_spectral_l_max(m);
-    let x = sep.cos_gamma();
-    let m_i = m as i32;
-    let four_pi = 4.0 * std::f64::consts::PI;
-    // ONE sweep, valid on the closed interval including both poles. There is no
-    // pole special-case and no `1 - x²` floor, because the derivative is taken
-    // from the recurrence that has no pole:
-    //
-    // ```text
-    //   P'_ℓ(x) = (2ℓ - 1)·P_{ℓ-1}(x) + P'_{ℓ-2}(x),    P'_0 = 0, P'_1 = 1
-    // ```
-    //
-    // The form this replaces, `P'_ℓ = ℓ(P_{ℓ-1} - x·P_ℓ)/(1 - x²)`, is a
-    // removable `0/0` at `x = ±1` — which is why it needed a floor AND a
-    // separate pole branch — and it is already losing digits well before it
-    // gets there: its numerator subtracts two `O(1)` Legendre values to leave
-    // `O((ℓ+1)(1-x))`, so the relative error grows like `ε/(1-x²)`. Measured on
-    // a truncated Sobolev kernel (`lmax=64`, `m=2`) against a 40-digit
-    // reference:
-    //
-    // ```text
-    //   |x|          0.99      0.9999    1-1e-8    1-1e-9    1-1e-10
-    //   quotient    7.4e-16    1.5e-13   7.0e-10   3.3e-8    6.5e-8
-    //   recurrence  4.3e-16    1.3e-17   1.8e-15   3.0e-15   2.2e-15
-    // ```
-    //
-    // so the old code was handing the pole branch a value that had already
-    // decayed to eight digits by the time the threshold caught it. The
-    // recurrence needs no catching: at `x = ±1` it reproduces the closed pole
-    // formula `P'_ℓ(±1) = (±1)^{ℓ+1}·ℓ(ℓ+1)/2` to 5e-16, so the branch it
-    // replaces was computing the same number by a second route.
-    let mut p_prev = 1.0_f64; // P_{ℓ-2}, seeded at P_0
-    let mut p_curr = x; // P_{ℓ-1}, seeded at P_1
-    let mut d_prev = 0.0_f64; // P'_{ℓ-2}, seeded at P'_0
-    let mut d_curr = 1.0_f64; // P'_{ℓ-1}, seeded at P'_1
-    let mut sum = 3.0 * d_curr / (four_pi * 2.0_f64.powi(m_i));
-    for l in 2..=l_max {
-        let ell = l as f64;
-        let two_l_minus_1 = 2.0 * ell - 1.0;
-        let d_next = two_l_minus_1 * p_curr + d_prev;
-        let p_next = (two_l_minus_1 * x * p_curr - (ell - 1.0) * p_prev) / ell;
-        let eigen = (ell * (ell + 1.0)).powi(m_i);
-        let weight = (2.0 * ell + 1.0) / four_pi;
-        sum += weight * d_next / eigen;
-        p_prev = p_curr;
-        p_curr = p_next;
-        d_prev = d_curr;
-        d_curr = d_next;
-    }
-    // The spectral sweep produces `dK/d(cos γ)`; `d(cos γ)/du = −2`.
-    -2.0 * sum
+    let coeffs = sobolev_s2_truncated_coefficients(SOBOLEV_SERIES_DEGREES, m);
+    // `d(cos γ)/du = −2`.
+    -2.0 * legendre_series::<1>(sep.cos_gamma(), &coeffs)
 }
 
 /// Unified `dK/du` for any [`SphereWahbaKernel`] kind, against the half-angle
@@ -409,7 +276,7 @@ pub(crate) fn wahba_sphere_kernel_derivative_dhav_kind(
 /// derivative, which converges there.
 fn wahba_sphere_kernel_sobolev_second_derivative_dhav(sep: HalfAngleSeparation, m: usize) -> f64 {
     if !(1..=3).contains(&m) {
-        let coeffs = sobolev_s2_truncated_coefficients(sobolev_spectral_l_max(m), m);
+        let coeffs = sobolev_s2_truncated_coefficients(SOBOLEV_SERIES_DEGREES, m);
         // The sweep produces `d²K/d(cos γ)²`, and `(d(cos γ)/du)² = 4`.
         return 4.0 * legendre_series::<2>(sep.cos_gamma(), &coeffs);
     }
