@@ -176,7 +176,7 @@ impl<'a> RemlState<'a> {
         result.cost += correction.value;
         result.criterion_components.fixed_beta += correction.value;
         if let Some(correction_hess) = correction.hessian.as_ref() {
-            crate::objective_base::add_rho_block_dense_to_hessian(
+            crate::rho_prior_eval::add_rho_block_dense_to_hessian(
                 &mut result.hessian,
                 correction_hess,
             )
@@ -389,29 +389,18 @@ impl<'a> RemlState<'a> {
     // With the penalty's own `ν_p/2·log λ − λ(β−μ_p)ᵀS_p(β−μ_p)/2` the optimum is
     // `λ* = (a − 1 + ν_p/2) / (b + (β−μ_p)ᵀS_p(β−μ_p)/2)`, the MacKay/Tipping fixed point at
     // `(a, b) = (1, 0)`.
-    /// Evaluate the configured ρ prior through the shared
-    /// [`rho_prior_eval`](crate::rho_prior_eval) engine under the REML/LAML
-    /// invalid-prior policy
-    /// ([`Saturate`](crate::rho_prior_eval::InvalidPriorPolicy::Saturate)): a
-    /// malformed prior folds into the objective as `+inf` cost (and `NaN`
-    /// gradient/Hessian) so the outer optimizer steps away from it. The math
-    /// itself is shared with custom-family handling.
+    /// The configured prior at `rho`.
     pub(crate) fn evaluate_configured_rho_prior(
         &self,
         rho: &Array1<f64>,
-    ) -> crate::rho_prior_eval::RhoPriorEval {
+    ) -> Result<crate::rho_prior_eval::RhoPriorEval, EstimationError> {
         // At `ρ̃ = ρ − log g(w)`, so that a rescaling of all weights does not move λ̂ (#877,
         // [`rho_weight_anchor`](Self::rho_weight_anchor)). The anchor does not depend on ρ, so the
         // derivatives are those in ρ. It is 0 without weights.
         let anchor = self.rho_weight_anchor();
         let rho_anchored = (anchor != 0.0).then(|| rho.mapv(|r| r - anchor));
         let rho_eff: &Array1<f64> = rho_anchored.as_ref().unwrap_or(rho);
-        crate::rho_prior_eval::evaluate(
-            &self.rho_prior,
-            rho_eff,
-            crate::rho_prior_eval::InvalidPriorPolicy::Saturate,
-        )
-        .expect("Saturate policy never errors")
+        Ok(crate::rho_prior_eval::evaluate(&self.rho_prior, rho_eff)?)
     }
 
     /// `½·Σᵢ log wᵢ` over the rows with positive weight, the rows `n_observations` counts.

@@ -115,21 +115,6 @@ impl<'a> RemlState<'a> {
             );
             return Ok(eval.cost);
         }
-        // The prior costs `O(K)` and needs no solve. Outside its support it is `+∞`, and so is the
-        // sum, whatever the rest is: the solve is saved (#778).
-        let prior_cost = self.evaluate_configured_rho_prior(p).cost;
-        if !prior_cost.is_finite() {
-            log::trace!(
-                "[REML] eval#{} prior short-circuit | prior_cost {:.6e} | rejecting step \
-                 without inner solve | elapsed {:.1}ms",
-                cost_call_idx,
-                prior_cost,
-                t_eval_start.elapsed().as_secs_f64() * 1000.0
-            );
-            // Out-of-support ρ saturates the prior to `+∞` (never `−∞`/`NaN`,
-            // since the configured prior's Saturate policy folds to `+∞`).
-            return Ok(f64::INFINITY);
-        }
         let t_pirls = std::time::Instant::now();
         // A point whose inner solve is refused leaves as that refusal: the search reads
         // from its variant whether another rho can do better, and the reason gets out.
@@ -872,14 +857,14 @@ impl<'a> RemlState<'a> {
         &self,
         rho: &Array1<f64>,
         mode: super::reml_outer_engine::EvalMode,
-    ) -> Option<(f64, Array1<f64>, Option<Array2<f64>>)> {
+    ) -> Result<Option<(f64, Array1<f64>, Option<Array2<f64>>)>, EstimationError> {
         let crate::rho_prior_eval::RhoPriorEval {
             cost,
             gradient,
             hessian,
-        } = self.evaluate_configured_rho_prior(rho);
+        } = self.evaluate_configured_rho_prior(rho)?;
         if mode == super::reml_outer_engine::EvalMode::ValueOnly {
-            return (cost.abs() > 0.0).then(|| (cost, Array1::zeros(rho.len()), None));
+            return Ok((cost.abs() > 0.0).then(|| (cost, Array1::zeros(rho.len()), None)));
         }
 
         let hessian = hessian.filter(|hess| {
@@ -887,8 +872,8 @@ impl<'a> RemlState<'a> {
                 && hess.iter().any(|&v| v != 0.0)
         });
 
-        (cost.abs() > 0.0 || gradient.iter().any(|&v| v != 0.0))
-            .then_some((cost, gradient, hessian))
+        Ok((cost.abs() > 0.0 || gradient.iter().any(|&v| v != 0.0))
+            .then_some((cost, gradient, hessian)))
     }
 
     /// One rendering of the unified evaluator's typed verdicts (gam#2765).
@@ -948,7 +933,7 @@ impl<'a> RemlState<'a> {
             rho.as_slice()
                 .expect("rho is an owned standard-layout 1-D array"),
             mode,
-            self.build_prior(rho, mode),
+            self.build_prior(rho, mode)?,
         )
         .map_err(|error| Self::refused_trial_point(error, mode, "evaluation"))?;
         let laplace = LaplaceValue::of(&result, self.y.len(), solution.beta.len());
@@ -1371,17 +1356,6 @@ mod tests {
     use ndarray::array;
 
     #[test]
-    pub(crate) fn flat_deterministic_criterion_is_zero_for_every_rho_2623() {
-        use crate::rho_prior_eval::{InvalidPriorPolicy, evaluate};
-        let rho = array![-30.0, -20.0, -4.7, 0.0, 30.0];
-        let eval = evaluate(&RhoPrior::Flat, &rho, InvalidPriorPolicy::HardError)
-            .expect("Flat is valid at every finite rho");
-        assert_eq!(eval.cost, 0.0);
-        assert_eq!(eval.gradient, Array1::<f64>::zeros(rho.len()));
-        assert_eq!(eval.hessian, None);
-    }
-
-    #[test]
     pub(crate) fn reml_state_does_not_rewrite_flat_before_prior_evaluation_2623() {
         let y = array![0.0, 1.0, 0.0];
         let x = array![[1.0, -1.0], [1.0, 0.0], [1.0, 1.0]];
@@ -1421,7 +1395,7 @@ mod tests {
         // −4.7 lies below the former hidden barrier gate
         // `−2 ln(10) ≈ −4.605`. The configured criterion must still be exactly
         // flat here: no response-dependent threshold is part of REML/LAML.
-        let eval = state.evaluate_configured_rho_prior(&array![-4.7]);
+        let eval = state.evaluate_configured_rho_prior(&array![-4.7]).expect("a flat prior");
         assert_eq!(eval.cost, 0.0);
         assert_eq!(eval.gradient, array![0.0]);
         assert_eq!(eval.hessian, None);
