@@ -327,21 +327,6 @@ fn eval_seed_restoring_rays(
     }
 }
 
-/// The continuation's exact start curvature, only at the start it was measured
-/// at and only in this layout's dimension; see [`OuterConfig::initial_curvature`].
-pub(crate) fn bound_initial_curvature<'a>(
-    bound: Option<&'a BoundOuterCurvature>,
-    start: &Array1<f64>,
-    n_params: usize,
-) -> Option<&'a Array2<f64>> {
-    bound
-        .filter(|bound| outer_theta_bitwise_eq(&bound.theta, start))
-        .map(|bound| &bound.hessian)
-        .filter(|h| {
-            h.nrows() == n_params && h.ncols() == n_params && h.iter().all(|v| v.is_finite())
-        })
-}
-
 /// The solver's claimed stop, once it has cleared the analytic outer certificate.
 ///
 /// Keeping the winner slot typed this way prevents a solver status bit from
@@ -1500,103 +1485,18 @@ pub(crate) fn run_outer_with_plan(
                         // gate claim convergence while a different interior
                         // coordinate still has measurable descent (#2524).
                         .without_relative_stall();
-                    // First-step scaling. `opt::Bfgs` begins with an
-                    // UNSCALED identity inverse-Hessian (`B_inv = I`) on iter 0:
-                    // the search direction is the raw `d = -g`, so the unit
-                    // line-search step (`α = 1`) is `-g` in ρ-space. The
-                    // optimizer's Barzilai-Borwein self-scaling (`γ = sᵀy/yᵀy`)
-                    // only fires AFTER the first line search completes. When a
-                    // seed's residual gradient has a large component along a
-                    // weakly-curved (heavily penalized) log-lambda direction, the
-                    // raw `-g` step overshoots and the StrongWolfe search has to
-                    // bracket/zoom; in the SAE manifold objective each bracketing
-                    // probe is a full inner joint-Newton re-solve. K=1 circle
-                    // fits hit this especially hard because the saturated single
-                    // assignment gate leaves the outer objective nearly flat in
-                    // one direction but still returns a large scale gradient at
-                    // the seed.
-                    //
-                    // Seed the iter-0 metric with the one-point magnitude estimate
-                    // the `InitialMetric::Scalar` API is designed for ("a previous
-                    // run's gradient norm"): `H₀⁻¹ = (1/‖g₀‖)·I` makes the first
-                    // direction `d = -g₀/‖g₀‖` a unit-ℓ²-norm ρ step — bounded,
-                    // still exactly steepest-descent (so still a descent
-                    // direction), and almost always Wolfe-acceptable at `α = 1`.
-                    // This changes only the LINE-SEARCH PATH, never the accepted
-                    // optimum: BFGS converges to the same stationary point
-                    // `∇_ρ V(ρ*) = 0` under any symmetric-positive-definite initial
-                    // metric, and the gradient/KKT convergence tests are unchanged.
-                    // This scalar normalization is safe for every finite seed:
-                    // it changes only the line-search path, not the stationary
-                    // point. Dense transferred curvature stays gated on true warm
-                    // starts, because it is local to the parent fit. Every
-                    // warm-start mechanism pins `initial_rho`, so seed identity
-                    // is the complete authority for transferred curvature. The
-                    // scalar scale is clamped
-                    // to the same `[1e-3, 1e3]` band the optimizer applies to its
-                    // own BB estimate so a pathological seed gradient cannot
-                    // produce a degenerate metric.
-                    let is_warm_seed = config
-                        .initial_rho
-                        .as_ref()
-                        .is_some_and(|initial| outer_theta_bitwise_eq(initial, &stratum_start));
-                    let mut installed_initial_metric = false;
-                    if is_warm_seed {
-                        // Prefer the exact curvature a continuation search
-                        // carries for its start: its inverse makes the first
-                        // outer direction the quasi-Newton step `d = -H⁻¹g₀` rather
-                        // than the unscaled `-g₀`. Only an exact SPD Hessian
-                        // can seed the metric; an indefinite or singular one is
-                        // rejected without perturbing it and the scalar metric
-                        // is selected. Either way the converged optimum is
-                        // unchanged: BFGS reaches ∇V=0 under any SPD initial
-                        // metric, and the gradient/KKT tests are identical.
-                        let dense_metric = bound_initial_curvature(
-                            config.initial_curvature.as_ref(),
-                            &stratum_start,
-                            layout.n_params,
-                        )
-                            .and_then(|h| {
-                                // A BFGS metric is the symmetric part of the
-                                // transferred ρ-Hessian (Clairaut): its two
-                                // triangles may come from different derivative
-                                // formulas, so the metric is symmetrized here
-                                // and certified as mirrored (#4350).
-                                let mut metric = h.clone();
-                                gam_linalg::matrix::symmetrize_in_place(&mut metric);
-                                match gam_linalg::utils::certified_spd_inverse(
-                                    &metric,
-                                    gam_linalg::roundoff::SymmetricAssembly::Mirrored,
-                                    "transferred outer-Hessian BFGS metric",
-                                ) {
-                                    Ok(inverse) => Some(inverse.into_inverse()),
-                                    Err(error) => {
-                                        log::debug!(
-                                            "[OUTER] {context}: rejected transferred BFGS metric: {error}"
-                                        );
-                                        None
-                                    }
-                                }
-                            });
-                        if let Some(h_inv) = dense_metric {
-                            log::debug!(
-                                "[OUTER] {context}: warm-start BFGS metric = transferred \
-                                 H(θ̂)⁻¹ (dim={}); quasi-Newton first step",
-                                layout.n_params,
-                            );
-                            optimizer = optimizer
-                                .with_initial_metric(InitialMetric::DenseInverseHessian(h_inv));
-                            installed_initial_metric = true;
-                        }
-                    }
-                    if !installed_initial_metric {
-                        let g0_norm = stratum_eval.gradient.iter().map(|g| g * g).sum::<f64>().sqrt();
-                        // `H_0^{-1} = I/‖g₀‖` makes the first trial step unit length in
-                        // ρ; a norm with no finite positive reciprocal keeps opt's default.
-                        let scale = 1.0 / g0_norm;
-                        if scale.is_finite() && scale > 0.0 {
-                            optimizer = optimizer.with_initial_metric(InitialMetric::Scalar(scale));
-                        }
+                    // First-step scaling. `opt::Bfgs` begins with `B_inv = I`, so the
+                    // first direction is the raw `-g` and its unit step overshoots
+                    // along a weakly curved (heavily penalized) log-λ direction; the
+                    // Barzilai-Borwein scaling fires only after the first line
+                    // search. `H₀⁻¹ = I/‖g₀‖` is still steepest descent and makes the
+                    // first trial step unit length in ρ. It changes the path of the
+                    // line search, never the stationary point. A norm with no finite
+                    // positive reciprocal keeps opt's default.
+                    let g0_norm = stratum_eval.gradient.iter().map(|g| g * g).sum::<f64>().sqrt();
+                    let scale = 1.0 / g0_norm;
+                    if scale.is_finite() && scale > 0.0 {
+                        optimizer = optimizer.with_initial_metric(InitialMetric::Scalar(scale));
                     }
                     // The observer is installed UNCONDITIONALLY on this route
                     // (#2613). It used to be gated on `inner_progress`, the
