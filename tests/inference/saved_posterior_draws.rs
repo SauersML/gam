@@ -9,7 +9,7 @@ use gam::sample::sample_saved_model;
 use gam::smooth::build_term_collection_design;
 use gam::test_support::rng::{Distributions, TestRng};
 use gam_math::special::logistic;
-use ndarray::{Array2, ArrayView2, Axis, s};
+use ndarray::{Array2, ArrayView2, Axis, array, s};
 use std::f64::consts::TAU;
 
 /// One draw per row, given `rows` of the training columns.
@@ -138,8 +138,9 @@ fn draws_of_a_bounded_coefficient_follow_its_posterior() {
     }
 }
 
-/// The data pull one slope below zero and the other one has an interval. Each draw respects both,
-/// and the reported slopes are the means of the draws, the second one's in its logit.
+/// The data pull one slope below zero and the other one has an interval. Each draw respects both.
+/// For a Gaussian the draws have the means and spreads of a grid over both slopes, the second one's
+/// in its logit. Its posterior is skewed there, with a mean 0.3 spreads from the reported slope.
 #[test]
 fn draws_respect_a_bound_beside_a_bounded_coefficient() {
     let formula = "y ~ nonnegative(x) + bounded(z, min=0, max=1)";
@@ -160,10 +161,43 @@ fn draws_respect_a_bound_beside_a_bounded_coefficient() {
         let ratio = held.mean().expect("draws") / fit.beta[1];
         assert!((ratio - 1.0).abs() < 0.25, "{family}: the mean is {ratio} of the coefficient");
         assert!(inside.iter().all(|&d| 0.0 < d && d < 1.0), "{family}: a draw left its interval");
+        if family != "gaussian" {
+            continue;
+        }
+        let terms = model.resolved_termspec.as_ref().expect("saved terms");
+        let design = build_term_collection_design(data.values.view(), terms).expect("a design");
+        let ridges = [1, 2].map(|column| -> f64 {
+            let penalties = design.penalties.iter().zip(&fit.lambdas);
+            let own = penalties.filter(|(penalty, _)| penalty.col_range.start == column);
+            own.map(|(penalty, strength)| strength * penalty.local[[0, 0]]).sum()
+        });
+        // The level is integrated out, which leaves the columns about their means.
+        let columns = &data.values - &data.values.mean_axis(Axis(0)).expect("rows");
+        let products = columns.t().dot(&columns);
+        let nodes: Vec<[f64; 3]> = (0..400 * 1001)
+            .map(|node| {
+                let slope = 0.05 * fit.beta[1] * (f64::from(node / 1001) + 0.5);
+                let logit = 0.02 * f64::from(node % 1001 - 500);
+                let at = array![slope, logistic(logit), -1.0];
+                let ridge = ridges[0] * slope.powi(2) + ridges[1] * logit.powi(2);
+                let doubled = at.dot(&products.dot(&at)) + ridge;
+                [slope, logit, doubled / (2.0 * fit.standard_deviation.powi(2))]
+            })
+            .collect();
+        let least = nodes.iter().fold(f64::INFINITY, |least, node| least.min(node[2]));
+        let sum = |value: &dyn Fn(&[f64; 3]) -> f64| -> f64 {
+            nodes.iter().map(|node| value(node) * (least - node[2]).exp()).sum()
+        };
+        let mass = sum(&|_| 1.0);
         let logits = inside.mapv(|p| (p / (1.0 - p)).ln());
-        let centre = (fit.beta[2] / (1.0 - fit.beta[2])).ln();
-        let off = (logits.mean().expect("draws") - centre) / logits.std(1.0);
-        assert!(off.abs() < 0.2, "{family}: the mean is off by {off} of the spread");
+        for (column, drawn) in [&held, &logits].into_iter().enumerate() {
+            let mean = sum(&|node| node[column]) / mass;
+            let spread = (sum(&|node| (node[column] - mean).powi(2)) / mass).sqrt();
+            let off = (drawn.mean().expect("draws") - mean) / spread;
+            let wider = drawn.std(1.0) / spread;
+            assert!(off.abs() < 0.2, "slope {column}: the mean is off by {off} of the spread");
+            assert!((wider - 1.0).abs() < 0.2, "slope {column}: they spread {wider} times as far");
+        }
     }
 }
 
