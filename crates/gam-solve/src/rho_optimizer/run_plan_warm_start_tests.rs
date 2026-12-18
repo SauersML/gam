@@ -5,27 +5,10 @@ use super::*;
 use ndarray::array;
 
 #[test]
-fn transferred_hessian_requires_current_analytic_capability_2253() {
-    let hessian = array![[2.0_f64, 0.0], [0.0, 3.0]];
-    assert!(
-        eligible_transferred_outer_hessian(
-            Some(&hessian),
-            DeclaredHessianForm::Unavailable,
-            2,
-        )
-        .is_none()
-    );
-    assert!(
-        eligible_transferred_outer_hessian(Some(&hessian), DeclaredHessianForm::Dense, 2)
-            .is_some()
-    );
-}
-
-#[test]
 fn continuation_curvature_binds_only_at_its_own_start() {
-    // The #784 corrected continuation declares no outer Hessian, so the
-    // transferred-metric gate refuses; the Laplace optimum's exact Hessian
-    // still seeds its BFGS metric, but only at the optimum it was measured at.
+    // The #784 corrected continuation declares no outer Hessian; the Laplace
+    // optimum's exact Hessian still seeds its BFGS metric, but only at the
+    // optimum it was measured at.
     let theta = array![30.82, -1.25];
     let bound = BoundOuterCurvature {
         theta: theta.clone(),

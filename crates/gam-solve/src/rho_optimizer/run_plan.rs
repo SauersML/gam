@@ -327,22 +327,6 @@ fn eval_seed_restoring_rays(
     }
 }
 
-/// A transferred dense outer Hessian is eligible as a BFGS seed only when the
-/// current objective itself declares analytic second-order geometry. Shape and
-/// finiteness are necessary but cannot establish provenance (#2253).
-pub(crate) fn eligible_transferred_outer_hessian<'a>(
-    hessian: Option<&'a Array2<f64>>,
-    declared: DeclaredHessianForm,
-    n_params: usize,
-) -> Option<&'a Array2<f64>> {
-    if !declared.is_analytic() {
-        return None;
-    }
-    hessian.filter(|h| {
-        h.nrows() == n_params && h.ncols() == n_params && h.iter().all(|v| v.is_finite())
-    })
-}
-
 /// The continuation's exact start curvature, only at the start it was measured
 /// at and only in this layout's dimension; see [`OuterConfig::initial_curvature`].
 pub(crate) fn bound_initial_curvature<'a>(
@@ -846,12 +830,6 @@ pub(crate) fn run_outer_with_plan(
                         accepted_steps: Arc::clone(&accepted_steps),
                         census: Some(Arc::clone(&census)),
                     });
-                    if let Some(r) = sanitized_operator_trust_restart_radius(
-                        config.operator_initial_trust_radius,
-                    ) {
-                        solver = solver.with_initial_trust_radius(r);
-                    }
-
                     let mf_start = std::time::Instant::now();
                     let report = solver.run_report();
                     let mf_elapsed = mf_start.elapsed().as_secs_f64();
@@ -874,20 +852,11 @@ pub(crate) fn run_outer_with_plan(
                     // Translate the structured report into an `OuterResult`.
                     // `operator_stop_reason` wiring (read by the gam-side
                     // retry orchestrator in `run_outer_with_plan`) maps
-                    // directly from `OptimizationStatus`. opt 0.4.1
-                    // populates `final_trust_radius` so the
-                    // `operator_trust_radius` warm-start hook now works
-                    // for matrix-free retries: the budget-bumped retry
-                    // resumes from the geometry the previous attempt
-                    // already learned instead of redoing the trust-radius
-                    // adaptation from the configured initial radius.
+                    // directly from `OptimizationStatus`.
                     let outcome = match report.status {
                         OptimizationStatus::Converged
                         | OptimizationStatus::NumericallyConverged => {
-                            let mut result =
-                                solution_into_outer_result(report.solution, true, *the_plan);
-                            result.operator_trust_radius = final_radius;
-                            Ok(result)
+                            Ok(solution_into_outer_result(report.solution, true, *the_plan))
                         }
                         OptimizationStatus::MaxIterations => {
                             log::debug!(
@@ -900,10 +869,7 @@ pub(crate) fn run_outer_with_plan(
                                     None => "n/a".to_string(),
                                 },
                             );
-                            let mut result =
-                                solution_into_outer_result(report.solution, false, *the_plan);
-                            result.operator_trust_radius = final_radius;
-                            Ok(result)
+                            Ok(solution_into_outer_result(report.solution, false, *the_plan))
                         }
                         OptimizationStatus::TrustRegionRejectFloor => {
                             log::debug!(
@@ -917,15 +883,13 @@ pub(crate) fn run_outer_with_plan(
                             );
                             // The guard's own best feasible iterate is not published on
                             // this route, so the stopped iterate is the checkpoint.
-                            let mut result = stopped_run_checkpoint(
+                            Ok(stopped_run_checkpoint(
                                 context,
                                 "matrix-free TR reject-floor",
                                 report.solution,
                                 None,
                                 *the_plan,
-                            );
-                            result.operator_trust_radius = final_radius;
-                            Ok(result)
+                            ))
                         }
                         // opt 0.5.13 native cost-stall exits: `CostStallConverged`
                         // means the cost flatlined AND the bound-projected
@@ -939,10 +903,7 @@ pub(crate) fn run_outer_with_plan(
                         // (estimate/optimizer.rs) can still upgrade a
                         // score-relative near-stationary floor.
                         OptimizationStatus::CostStallConverged => {
-                            let mut result =
-                                solution_into_outer_result(report.solution, true, *the_plan);
-                            result.operator_trust_radius = final_radius;
-                            Ok(result)
+                            Ok(solution_into_outer_result(report.solution, true, *the_plan))
                         }
                         OptimizationStatus::CostStallFloor => {
                             log::debug!(
@@ -951,10 +912,7 @@ pub(crate) fn run_outer_with_plan(
                                 report.solution.final_value,
                                 report.solution.final_gradient_norm.unwrap_or(f64::NAN),
                             );
-                            let mut result =
-                                solution_into_outer_result(report.solution, false, *the_plan);
-                            result.operator_trust_radius = final_radius;
-                            Ok(result)
+                            Ok(solution_into_outer_result(report.solution, false, *the_plan))
                         }
                         // `opt` reports an objective failure without its
                         // message, so the bridge's stop slot is what tells the
@@ -973,7 +931,6 @@ pub(crate) fn run_outer_with_plan(
                                     result.origin =
                                         OuterResultOrigin::OperatorUnprogressingStallCheckpoint;
                                     result.domain_wall_refusals = exit.wall_refusals;
-                                    result.operator_trust_radius = final_radius;
                                     Ok(result)
                                 }
                                 None => Err(EstimationError::fatal_outer_evaluation(
@@ -1585,27 +1542,20 @@ pub(crate) fn run_outer_with_plan(
                         .is_some_and(|initial| outer_theta_bitwise_eq(initial, &stratum_start));
                     let mut installed_initial_metric = false;
                     if is_warm_seed {
-                        // Prefer the outer curvature transferred from the
-                        // sampled pilot: its inverse makes the first outer
-                        // direction the quasi-Newton step `d = -H⁻¹g₀` rather
+                        // Prefer the exact curvature a continuation search
+                        // carries for its start: its inverse makes the first
+                        // outer direction the quasi-Newton step `d = -H⁻¹g₀` rather
                         // than the unscaled `-g₀`. Only an exact SPD Hessian
                         // can seed the metric; an indefinite or singular one is
                         // rejected without perturbing it and the scalar metric
                         // is selected. Either way the converged optimum is
                         // unchanged: BFGS reaches ∇V=0 under any SPD initial
                         // metric, and the gradient/KKT tests are identical.
-                        let dense_metric = eligible_transferred_outer_hessian(
-                            config.warm_start_outer_hessian.as_ref(),
-                            cap.hessian,
+                        let dense_metric = bound_initial_curvature(
+                            config.initial_curvature.as_ref(),
+                            &stratum_start,
                             layout.n_params,
                         )
-                            .or_else(|| {
-                                bound_initial_curvature(
-                                    config.initial_curvature.as_ref(),
-                                    &stratum_start,
-                                    layout.n_params,
-                                )
-                            })
                             .and_then(|h| {
                                 // A BFGS metric is the symmetric part of the
                                 // transferred ρ-Hessian (Clairaut): its two
@@ -2305,8 +2255,7 @@ pub(crate) fn run_outer_with_plan(
         // is the final objective-state installer (that is what makes the sealed
         // terminal fit bind bitwise on a bimodal inner solve). Minting here as
         // well spent the order-four derivative tower TWICE on every
-        // analytic-Hessian fit, and on the sampled-pilot path three times —
-        // which is exactly what #2359 exists to prevent. Measured on
+        // analytic-Hessian fit, which is exactly what #2359 exists to prevent. Measured on
         // `optimize_three_certify_four_exactly_once_at_mint_2359`:
         // `ValueGradientHessian` calls 2 → 1, and the last order seen is the
         // mint's, by construction.

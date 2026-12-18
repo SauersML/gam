@@ -17,8 +17,6 @@ use super::zero_smoothing_face::{
     ZeroSmoothingFaceOutcome, ZeroSmoothingProof, certify_zero_smoothing_face,
 };
 
-pub(crate) const OPERATOR_TRUST_RESTART_RADIUS_FLOOR: f64 = 1.0e-6;
-
 /// Inner coefficient state bound to one exact outer seed.
 ///
 /// A cached coefficient vector is only a valid initialization for the outer
@@ -292,16 +290,8 @@ pub(crate) struct OuterConfig {
     /// inner mode, and the terminal certificate re-solves from a clean
     /// objective state. It never limits the inner iteration budget (#3536).
     pub(crate) inner_progress: Option<InnerProgressFeedback>,
-    pub(crate) operator_initial_trust_radius: Option<f64>,
     pub(crate) arc_initial_regularization: Option<f64>,
     pub(crate) problem_size: OuterProblemSize,
-    /// Exact outer Hessian at `initial_rho` from the sampled pilot this search
-    /// polishes, in the full θ layout. When SPD, the BFGS host path seeds its
-    /// iter-0 metric with `InitialMetric::DenseInverseHessian(H⁻¹)`, so the first
-    /// outer step is quasi-Newton instead of unscaled steepest descent. It never
-    /// changes the converged optimum: BFGS reaches `∇V=0` under any SPD initial
-    /// metric. `None` falls back to the scalar warm metric.
-    pub(crate) warm_start_outer_hessian: Option<Array2<f64>>,
     /// Per-ρ-coordinate structural keys, in the objective's NATIVE (formula)
     /// coordinate order, used to make the outer smoothing-parameter search
     /// invariant to the order the user wrote the smooth terms / tensor margins
@@ -399,10 +389,8 @@ impl Default for OuterConfig {
             initial_rho_is_prior_terminal_certificate: false,
             resume_value: None,
             inner_progress: None,
-            operator_initial_trust_radius: None,
             arc_initial_regularization: None,
             problem_size: OuterProblemSize::default(),
-            warm_start_outer_hessian: None,
             initial_curvature: None,
             rho_canonical_keys: None,
             native_coordinate_order: None,
@@ -443,7 +431,6 @@ pub struct OuterProblem {
     initial_curvature: Option<BoundOuterCurvature>,
     fallback_policy: FallbackPolicy,
     inner_progress: Option<InnerProgressFeedback>,
-    operator_initial_trust_radius: Option<f64>,
     arc_initial_regularization: Option<f64>,
     problem_size: OuterProblemSize,
     rho_canonical_keys: Option<Vec<u64>>,
@@ -487,7 +474,6 @@ impl OuterProblem {
             initial_curvature: None,
             fallback_policy: FallbackPolicy::Automatic,
             inner_progress: None,
-            operator_initial_trust_radius: None,
             arc_initial_regularization: None,
             problem_size: OuterProblemSize::default(),
             rho_canonical_keys: None,
@@ -774,10 +760,8 @@ impl OuterProblem {
             initial_rho_is_prior_terminal_certificate: false,
             resume_value: None,
             inner_progress: self.inner_progress.clone(),
-            operator_initial_trust_radius: self.operator_initial_trust_radius,
             arc_initial_regularization: self.arc_initial_regularization,
             problem_size: self.problem_size,
-            warm_start_outer_hessian: None,
             initial_curvature: self.initial_curvature.clone(),
             rho_canonical_keys: self.rho_canonical_keys.clone(),
             // Set only on the recursive canonical run's config (#2817).
@@ -821,7 +805,6 @@ impl OuterProblem {
             reset_fn,
             efs_fn,
             fixed_point_certificate_fn: None,
-            exact_polish_fn: None,
             rail_face_limit_fn: None,
             zero_smoothing_face_fn: None,
             criterion_invariance_fn: None,
@@ -863,7 +846,6 @@ impl OuterProblem {
             reset_fn,
             efs_fn,
             fixed_point_certificate_fn: None,
-            exact_polish_fn: None,
             rail_face_limit_fn: None,
             zero_smoothing_face_fn: None,
             criterion_invariance_fn: None,
@@ -1292,14 +1274,6 @@ pub struct OuterResult {
     termination: OuterTermination,
     /// Which plan was actually used (may differ from initial if fallback fired).
     pub plan_used: OuterPlan,
-    /// Final trust radius for the internal operator trust-region solver.
-    ///
-    /// A non-converged operator-ARC attempt may be restarted by the budget
-    /// ladder. Restarting only from the last θ but resetting the trust radius
-    /// is not a warm start: it replays the same rejected large trial steps.
-    /// Carry this globalization state so retries resume from the scale the
-    /// previous attempt already learned.
-    pub operator_trust_radius: Option<f64>,
     /// Why the internal operator trust-region solver stopped.
     ///
     /// Derived from `Self::termination` in
@@ -1475,7 +1449,6 @@ impl OuterResult {
             final_parts: Vec::new(),
             termination: OuterTermination::from_solver_claim(solver_claimed_convergence),
             plan_used,
-            operator_trust_radius: None,
             operator_stop_reason: None,
             solver_termination: None,
             criterion_certificate: None,
@@ -5949,37 +5922,6 @@ pub(crate) fn run_outer(
         return search_below_the_winner(obj, config, winner, walked, context);
     }
     let mut result = run_outer_uncertified(obj, config, context)?;
-    if obj.begin_exact_polish() {
-        // A sampled outer-derivative pilot is an optimization stage, never a
-        // certifiable objective. Continue from its best checkpoint on the
-        // family's exact full-data measure before the mandatory analytic
-        // certificate. This transition is unconditional whenever the family
-        // reports that a sample actually ran, so convergence before a nominal
-        // phase budget cannot strand the optimizer on the stochastic surface
-        // (#979: matrix-free TR stopped after 6 evaluations while the family
-        // waited for a 12-evaluation counter).
-        let pilot_iterations = result.iterations;
-        let mut exact_config = config.clone();
-        exact_config.initial_rho = Some(result.rho.clone());
-        exact_config.heuristic_log_lambdas = None;
-        // The pilot's checkpoint is the lowest state evaluated so far, and the polish starts
-        // at it.
-        exact_config.carried_checkpoint = None;
-        exact_config.operator_initial_trust_radius = result.operator_trust_radius;
-        exact_config.warm_start_outer_hessian = result.final_hessian.clone();
-        log::debug!(
-            "[OUTER] {context}: sampled derivative pilot completed after {} iteration(s); \
-             continuing from its checkpoint on the exact full-data measure",
-            pilot_iterations,
-        );
-        let mut polished = run_outer_uncertified(obj, &exact_config, context)?;
-        polished.iterations = polished.iterations.saturating_add(pilot_iterations);
-        polished.dominated_plateau = lowest_dominated_plateau(
-            result.dominated_plateau.take(),
-            polished.dominated_plateau.take(),
-        );
-        result = polished;
-    }
     // Mandatory analytic optimality certificate (#934): once at the selected
     // point, outside every hot loop, for every solver path and every iteration
     // budget. Missing or failed evidence is typed non-convergence; there is no
@@ -6160,11 +6102,6 @@ pub(crate) fn run_outer(
                 // re-run whose start is refused hand that older state back as its own stop
                 // (#2953).
                 retry_cfg.carried_checkpoint = None;
-                // Every reseed lands at a genuinely different point, so the refused
-                // checkpoint's metric (trust radius, outer Hessian) must not be
-                // transferred into the restart.
-                retry_cfg.operator_initial_trust_radius = None;
-                retry_cfg.warm_start_outer_hessian = None;
                 // A certified strict saddle latches the declared analytic Hessian into
                 // the search where its escape point is inside the gradient band, so a
                 // gradient-only restart would stop at iteration 0 (#2939), and at every
@@ -6287,21 +6224,6 @@ fn canonicalize_outer_config(config: &OuterConfig, perm: &[usize]) -> OuterConfi
     }
     if let Some((lower, upper)) = config.search_bounds_override.as_ref() {
         canonical.search_bounds_override = Some((permute_arr(lower), permute_arr(upper)));
-    }
-    // A transferred dense outer Hessian is in native coordinate order; permute
-    // it into canonical order so the BFGS warm metric stays aligned. (None on
-    // the cold-start canonicalized path, so this is usually a no-op.)
-    if let Some(h) = config.warm_start_outer_hessian.as_ref()
-        && h.nrows() == perm.len()
-        && h.ncols() == perm.len()
-    {
-        let mut hc = Array2::<f64>::zeros((perm.len(), perm.len()));
-        for (a, &ia) in perm.iter().enumerate() {
-            for (b, &ib) in perm.iter().enumerate() {
-                hc[[a, b]] = h[[ia, ib]];
-            }
-        }
-        canonical.warm_start_outer_hessian = Some(hc);
     }
     // A carried checkpoint and a multistart's winner are in native order. Mapping a result to
     // native order under the inverse permutation maps it to canonical order.
@@ -6561,10 +6483,8 @@ pub(crate) fn run_outer_uncertified(
             // this incumbent; the inner solve warm-starts from its own cache.
             attempt_config.initial_inner_seed = None;
             // A mid-run incumbent is not a terminal certificate imported from a
-            // prior fit, and a transferred Hessian is bound to the pilot's rho,
-            // not to this state.
+            // prior fit.
             attempt_config.initial_rho_is_prior_terminal_certificate = false;
-            attempt_config.warm_start_outer_hessian = None;
             log::debug!(
                 "[OUTER] {context}: resuming {the_plan} from the lowest finite state an \
                  earlier attempt of this ladder ended at ({:?}, {} iteration(s)): \
@@ -6589,11 +6509,6 @@ pub(crate) fn run_outer_uncertified(
             // provenance set could let the zero-iteration resume path accept
             // the checkpoint without ever running the promised BFGS polish.
             attempt_config.initial_rho_is_prior_terminal_certificate = false;
-            // A transferred Hessian is bound to the prior fit's terminal rho,
-            // not to this mid-run EFS incumbent.  BFGS must rebuild curvature
-            // from gradients at the continued point instead of combining two
-            // different checkpoints.
-            attempt_config.warm_start_outer_hessian = None;
             // The finite incumbent is the continuation's single start.
             log::debug!(
                 "[OUTER] {context}: resuming {the_plan} first from the last finite {:?} \
@@ -6619,7 +6534,6 @@ pub(crate) fn run_outer_uncertified(
             attempt_config.initial_rho = Some(checkpoint.rho.clone());
             attempt_config.initial_inner_seed = None;
             attempt_config.initial_rho_is_prior_terminal_certificate = false;
-            attempt_config.warm_start_outer_hessian = None;
             // The checkpoint is the continuation's single start.
             log::debug!(
                 "[OUTER] {context}: analytic screening refuted the {:?} fixed point; \
@@ -7305,12 +7219,6 @@ pub(crate) fn outer_certificate_band_at(
 pub(crate) fn outer_max_iterations(value: usize) -> Result<MaxIterations, EstimationError> {
     MaxIterations::new(value)
         .map_err(|err| EstimationError::InvalidInput(format!("outer max_iter is invalid: {err}")))
-}
-
-pub(crate) fn sanitized_operator_trust_restart_radius(radius: Option<f64>) -> Option<f64> {
-    radius
-        .filter(|value| value.is_finite() && *value > 0.0)
-        .map(|value| value.max(OPERATOR_TRUST_RESTART_RADIUS_FLOOR))
 }
 
 pub(crate) enum FixedPointOuterRunError {

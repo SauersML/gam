@@ -752,10 +752,6 @@ impl OuterObjective for ReleasableSeed<'_> {
         self.inner.owns_terminal_coefficient_mode()
     }
 
-    fn begin_exact_polish(&mut self) -> bool {
-        self.inner.begin_exact_polish()
-    }
-
     fn seed_inner_state(&mut self, beta: &Array1<f64>) -> Result<SeedOutcome, EstimationError> {
         self.inner.seed_inner_state(beta)
     }

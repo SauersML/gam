@@ -369,17 +369,6 @@ pub trait OuterObjective {
         false
     }
 
-    /// Transition an objective that actually used an approximate derivative
-    /// pilot to its exact full-data measure.
-    ///
-    /// The runner calls this once after the pilot solver returns a checkpoint.
-    /// `true` means the objective changed measure and must be optimized again
-    /// from that checkpoint before analytic certification. Exact objectives and
-    /// pilots that never installed a sample return `false`.
-    fn begin_exact_polish(&mut self) -> bool {
-        false
-    }
-
     /// Seed the inner-solver iterate before the first eval, e.g. when the
     /// outer-iterate cache restored a `(ρ, β)` pair from a prior run.
     ///
@@ -466,9 +455,6 @@ pub struct ClosureObjective<
     pub(crate) fixed_point_certificate_fn: Option<
         Box<dyn FnMut(&mut S, &Array1<f64>) -> Result<FixedPointCertificateEval, EstimationError>>,
     >,
-    /// Optional single-shot transition from an approximate derivative pilot to
-    /// the exact objective measure.
-    pub(crate) exact_polish_fn: Option<Box<dyn FnMut(&mut S) -> bool>>,
     /// Optional analytic λ→∞ rail-face limit hook (#2348 Inc 5). Installed by
     /// objectives whose criterion has an exact closed-form limit at an
     /// infinite-smoothing face; `None` means the outer certificate falls back
@@ -709,23 +695,9 @@ where
         // leaves it `None` and keeps the default `false`.
         self.terminal_eval_order.is_some()
     }
-
-    fn begin_exact_polish(&mut self) -> bool {
-        self.exact_polish_fn
-            .as_mut()
-            .is_some_and(|transition| transition(&mut self.state))
-    }
 }
 
 impl<S, Fc, Fe, Fr, Fefs, Feo, Fseed> ClosureObjective<S, Fc, Fe, Fr, Fefs, Feo, Fseed> {
-    pub fn with_exact_polish<Fpolish>(mut self, transition: Fpolish) -> Self
-    where
-        Fpolish: FnMut(&mut S) -> bool + 'static,
-    {
-        self.exact_polish_fn = Some(Box::new(transition));
-        self
-    }
-
     /// Force final state installation through one analytic evaluator order.
     /// Search-time solver selection remains unchanged.
     pub fn with_terminal_eval_order(mut self, order: OuterEvalOrder) -> Self {
@@ -830,7 +802,6 @@ where
             reset_fn: self.reset_fn,
             efs_fn: self.efs_fn,
             fixed_point_certificate_fn: self.fixed_point_certificate_fn,
-            exact_polish_fn: self.exact_polish_fn,
             rail_face_limit_fn: self.rail_face_limit_fn,
             zero_smoothing_face_fn: self.zero_smoothing_face_fn,
             criterion_invariance_fn: self.criterion_invariance_fn,
@@ -1587,10 +1558,6 @@ impl<'a> OuterObjective for CanonicalizedObjective<'a> {
 
     fn reset(&mut self) {
         self.inner.reset();
-    }
-
-    fn begin_exact_polish(&mut self) -> bool {
-        self.inner.begin_exact_polish()
     }
 
     fn seed_inner_state(&mut self, beta: &Array1<f64>) -> Result<SeedOutcome, EstimationError> {
