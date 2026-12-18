@@ -1,18 +1,13 @@
-#![cfg(test)]
-//! #2976 — a returned mode settles on the accumulation band of its row sum.
-//!
-//! One coefficient over `ROWS` rows with `ℓ = −½ Σᵢ (yᵢ − β)²`. The responses
-//! alternate `±1e6` about a small pattern, so near the mode every row's term is
-//! `O(1e6)` while their sum cancels. The computed residual then floors on that
-//! sum's rounding: far above an absolute target of `1e-11`, and far below the band
-//! the summands accumulate. The workspace serves the gradient, as the survival
-//! marginal-slope workspace does, and reports the absolute summands when
-//! `measures_summands` is set.
+//! A score that cannot reach its target because it rounds settles at that rounding: at the one of its
+//! row sum where the family measures the summands (#2976), and at the one of its predictors (#4592).
 use super::*;
 
 const ROWS: usize = 20_000;
 const INNER_TOL: f64 = 1.0e-11;
 
+/// One coefficient with `ℓ = −½Σᵢ(yᵢ − β)²` over responses near `±1e6`. At the mode every row's
+/// term is of order 1e6 while their sum cancels, so the score stays at the rounding of that sum, far
+/// above an absolute target of 1e-11.
 #[derive(Clone)]
 struct CancellingRowSumFamily {
     responses: Arc<Vec<f64>>,
@@ -137,164 +132,55 @@ impl CustomFamily for CancellingRowSumFamily {
     }
 }
 
-/// Fit from `start` under a cycle budget, returning `(converged, β̂)`.
-fn fit(family: &CancellingRowSumFamily, start: f64, inner_max_cycles: usize) -> (bool, f64) {
-    let result = fit_result(family, start, inner_max_cycles);
-    (result.converged, result.block_states[0].beta[0])
-}
-
-/// Fit from `start` under a cycle budget, returning the whole inner result.
-fn fit_result(
-    family: &CancellingRowSumFamily,
-    start: f64,
-    inner_max_cycles: usize,
-) -> BlockwiseInnerResult {
-    let spec = ParameterBlockSpec {
-        initial_beta: Some(array![start]),
-        ..spec_from_dense("location", array![[1.0]])
-    };
-    let options = BlockwiseFitOptions {
-        inner_max_cycles,
-        inner_tol: INNER_TOL,
-        ..BlockwiseFitOptions::default()
-    };
-    inner_blockwise_fit(family, &[spec], &[Array1::zeros(0)], &options, None)
-        .expect("a cancelling row-sum solve ends with an inner result, not a refusal")
-}
-
-/// (a) The stalled mode settles. Its residual is above the caller's target and
-/// within the band its summands accumulate, and the workspace measures them.
+/// A score at the rounding of its row sum settles where the workspace measures the summands. A score
+/// above that rounding does not: the model with four times the curvature removes a quarter of the
+/// error per cycle and is still far off after twelve. Without a measurement the solve ends before its
+/// budget, with a reason and the block that carries the residual (#2976, #2977, #2943).
 #[test]
-fn a_returned_mode_at_its_row_sum_floor_settles_on_the_summand_band_2976() {
-    let family = CancellingRowSumFamily::new(1.0, true);
-    let (converged, beta) = fit(&family, family.mode() + 0.5, 40);
-    let residual = family.row_sum(beta).gradient.abs();
-    let caller_target = INNER_TOL * (1.0 + residual);
-    let band = family.summand_band(beta);
-    println!(
-        "[2976] measured summands: converged={converged} residual={residual:.3e} \
-         caller_target={caller_target:.3e} summand_band={band:.3e}"
-    );
-    assert!(
-        residual > caller_target,
-        "the fixture must floor above the caller's target: residual {residual:.3e} against \
-         {caller_target:.3e}"
-    );
-    assert!(
-        converged && residual <= band,
-        "a decrement-certified mode within its summand band must settle: converged={converged}, \
-         residual {residual:.3e}, band {band:.3e}"
-    );
-}
-
-/// (b) Negative control: a mark whose residual is well above the summand band is
-/// still revoked. The model carries four times the objective's curvature, so each
-/// cycle removes a quarter of the error and twelve cycles leave the residual far
-/// above the band.
-#[test]
-fn a_mark_above_the_summand_band_is_still_revoked_2976() {
-    let family = CancellingRowSumFamily::new(4.0, true);
-    let (converged, beta) = fit(&family, family.mode() + 0.05, 12);
-    let residual = family.row_sum(beta).gradient.abs();
-    let band = family.summand_band(beta);
-    println!(
-        "[2976] above the band: converged={converged} residual={residual:.3e} \
-         summand_band={band:.3e}"
-    );
-    assert!(
-        residual > band,
-        "the control must end above the summand band: residual {residual:.3e} against {band:.3e}"
-    );
-    assert!(
-        !converged,
-        "a residual above the summand band must not settle: residual {residual:.3e}, band \
-         {band:.3e}"
-    );
-}
-
-/// (c) Positive control: the same stalled mode from a workspace that measures no
-/// summands keeps the assembled-gradient band, and no mark settles it.
-#[test]
-fn a_workspace_that_measures_no_summands_keeps_revoking_the_stalled_mode_2976() {
-    let family = CancellingRowSumFamily::new(1.0, false);
-    let (converged, beta) = fit(&family, family.mode() + 0.5, 40);
-    let residual = family.row_sum(beta).gradient.abs();
-    let caller_target = INNER_TOL * (1.0 + residual);
-    println!(
-        "[2976] no summands measured: converged={converged} residual={residual:.3e} \
-         caller_target={caller_target:.3e}"
-    );
-    assert!(
-        residual > caller_target,
-        "the control must floor above the caller's target: residual {residual:.3e} against \
-         {caller_target:.3e}"
-    );
-    assert!(
-        !converged,
-        "without a summand measurement the stalled mode must not settle: residual \
-         {residual:.3e} against {caller_target:.3e}"
-    );
-}
-
-/// #2977 — pin (c)'s stalled mode under the production cycle budget refuses by
-/// name, well inside the budget.
-///
-/// The residual floors above its target at a roundoff step, so no mark can
-/// settle. Before #2977 each cycle marked the state anyway, the next head revoked
-/// it, and the marked cycle never reached the stall accounting, so the solve
-/// cycled until the budget ended it (`termination=cycle budget`). A mark now asks
-/// the settlement's residual arm first, the declined certificate lets the stall
-/// accounting run, and the solve leaves on a typed stall or refusal reason.
-#[test]
-fn a_mode_parked_above_its_target_refuses_by_name_before_the_cycle_budget_2977() {
-    let family = CancellingRowSumFamily::new(1.0, false);
-    let budget = BlockwiseFitOptions::default().inner_max_cycles;
-    let result = fit_result(&family, family.mode() + 0.5, budget);
-    let beta = result.block_states[0].beta[0];
-    let residual = family.row_sum(beta).gradient.abs();
-    let caller_target = INNER_TOL * (1.0 + residual);
-    let reason = match result.terminal_convergence_state.as_ref() {
-        Some(gam_problem::InnerConvergenceTerminalState::JointNewton {
-            termination_reason, ..
-        }) => termination_reason.clone(),
-        other => panic!("the joint-Newton solve must record its terminal state, got {other:?}"),
-    };
-    println!(
-        "[2977] parked above its target: converged={} cycles={}/{budget} residual={residual:.3e} \
-         caller_target={caller_target:.3e} reason={reason:?}",
-        result.converged, result.cycles
-    );
-    assert!(
-        residual > caller_target,
-        "the fixture must park above the caller's target: residual {residual:.3e} against \
-         {caller_target:.3e}"
-    );
-    assert!(!result.converged, "a mode above its target must not settle");
-    assert!(
-        !matches!(reason, gam_problem::JointNewtonTerminalReason::CycleBudget),
-        "a solve parked above its target must refuse by a named stall or refusal, not by \
-         spending its budget: cycles {}/{budget}, reason {reason:?}",
-        result.cycles
-    );
-    assert!(
-        result.cycles < budget,
-        "the named refusal must come before the budget: cycles {}/{budget}",
-        result.cycles
-    );
-}
-
-/// An unconverged solve names the block carrying its residual (gam#2943, #2977).
-#[test]
-fn an_unconverged_solve_names_the_block_carrying_its_residual_2977() {
-    let family = CancellingRowSumFamily::new(1.0, false);
-    let budget = BlockwiseFitOptions::default().inner_max_cycles;
-    let result = fit_result(&family, family.mode() + 0.5, budget);
-    assert!(!result.converged, "a mode above its target must not settle");
-    assert_eq!(
-        result.terminal_carrying_block.as_deref(),
-        Some("location"),
-        "an unconverged solve must name the block carrying its residual"
-    );
+fn a_mode_settles_on_the_measured_rounding_of_its_row_sum_2976_2977() {
+    let production = BlockwiseFitOptions::default().inner_max_cycles;
+    for (model_scale, measures_summands, start, budget, settles) in [
+        (1.0, true, 0.5, 40, true),
+        (4.0, true, 0.05, 12, false),
+        (1.0, false, 0.5, production, false),
+    ] {
+        let family = CancellingRowSumFamily::new(model_scale, measures_summands);
+        let spec = ParameterBlockSpec {
+            initial_beta: Some(array![family.mode() + start]),
+            ..spec_from_dense("location", array![[1.0]])
+        };
+        let options = BlockwiseFitOptions {
+            inner_max_cycles: budget,
+            inner_tol: INNER_TOL,
+            ..BlockwiseFitOptions::default()
+        };
+        let result = inner_blockwise_fit(&family, &[spec], &[Array1::zeros(0)], &options, None)
+            .expect("the solve ends with an inner result");
+        let beta = result.block_states[0].beta[0];
+        let residual = family.row_sum(beta).gradient.abs();
+        let band = family.summand_band(beta);
+        let case = format!(
+            "model {model_scale}, measured {measures_summands}: residual {residual:.3e}, band \
+             {band:.3e}, {} cycles of {budget}, {:?}",
+            result.cycles, result.terminal_convergence_state
+        );
+        assert!(residual > INNER_TOL * (1.0 + residual), "the score reached its target: {case}");
+        assert_eq!(result.converged, settles, "{case}");
+        if measures_summands {
+            assert_eq!(residual <= band, settles, "{case}");
+        } else {
+            assert!(result.cycles < budget, "{case}");
+            let Some(gam_problem::InnerConvergenceTerminalState::JointNewton {
+                termination_reason, ..
+            }) = &result.terminal_convergence_state
+            else {
+                panic!("no terminal state: {case}");
+            };
+            let spent = gam_problem::JointNewtonTerminalReason::CycleBudget;
+            assert!(*termination_reason != spent, "{case}");
+            assert_eq!(result.terminal_carrying_block.as_deref(), Some("location"), "{case}");
+        }
+    }
 }
 
 /// Weights of 1e12 on nine responses within 1e-3 of a line. At the mode the score is the rounding

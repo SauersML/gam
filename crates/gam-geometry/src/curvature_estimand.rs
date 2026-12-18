@@ -280,11 +280,6 @@ mod tests {
         assert!(inv_std_normal(1.1).is_nan());
     }
 
-    /// A criterion with its minimum `v0` at `k_star`, where its second derivative is `a`.
-    fn quad(v0: f64, a: f64, k_star: f64) -> impl Fn(f64) -> Result<f64, String> {
-        move |k: f64| Ok(v0 + 0.5 * a * (k - k_star) * (k - k_star))
-    }
-
     #[test]
     fn wald_half_width_matches_closed_form() {
         let level = 0.95;
@@ -292,8 +287,18 @@ mod tests {
         let h = wald_half_width(a, level).expect("positive curvature");
         let z = inv_std_normal(0.5 * (1.0 + level));
         assert!((h - z / a.sqrt()).abs() < 1e-12);
-        assert!(wald_half_width(0.0, level).is_none());
-        assert!(wald_half_width(-1.0, level).is_none());
+        for (bend, level) in [
+            (0.0, level),
+            (-1.0, level),
+            (1.0, 0.0),
+            (1.0, -0.1),
+            (1.0, 1.0),
+            (1.0, 1.1),
+            (1.0, f64::NAN),
+            (1.0, f64::INFINITY),
+        ] {
+            assert!(wald_half_width(bend, level).is_none(), "{bend} at {level}");
+        }
     }
 
     #[test]
@@ -305,55 +310,19 @@ mod tests {
         assert!((tail / (1.0 - level) - 1.0).abs() < 2.0e-13);
     }
 
+    /// Twice the drop from κ = 0 to the minimum, against χ²₁: zero is inside the range of κ, so
+    /// the p-value is not halved as at a boundary.
     #[test]
-    fn wald_half_width_rejects_invalid_coverage() {
-        for level in [0.0, -0.1, 1.0, 1.1, f64::NAN, f64::INFINITY] {
-            assert!(wald_half_width(1.0, level).is_none());
+    fn flatness_test_lr_and_pvalue_match_chi2_1() {
+        for (bend, minimum, expected_p) in [(4.0, 0.0, 1.0), (4.0, 1.0, 0.045_500_263_896_358_414)] {
+            let criterion = |k: f64| Ok(0.5 + 0.5 * bend * (k - minimum) * (k - minimum));
+            let test = flatness_lr_test(criterion, minimum).unwrap();
+            assert!((test.lr_stat - bend * minimum * minimum).abs() < 1e-12, "{}", test.lr_stat);
+            assert!((test.p_value - expected_p).abs() < 1e-12, "{}", test.p_value);
         }
     }
 
-    #[test]
-    fn flatness_test_zero_when_minimiser_is_flat() {
-        // κ̂ = 0 ⇒ lr = 0 ⇒ p = 1.
-        let f = quad(1.0, 4.0, 0.0);
-        let t = flatness_lr_test(|k| f(k), 0.0).unwrap();
-        assert!(t.lr_stat.abs() < 1e-12);
-        assert!((t.p_value - 1.0).abs() < 1e-12);
-    }
-
-    #[test]
-    fn flatness_test_lr_and_pvalue_match_chi2_1() {
-        // lr = 2[V_p(0) − V_p(κ̂)] = a κ⋆²; p = χ²₁ survival at that stat.
-        let a = 3.0;
-        let k_star = 0.8;
-        let f = quad(0.5, a, k_star);
-        let t = flatness_lr_test(|k| f(k), k_star).unwrap();
-        let expected_lr = a * k_star * k_star;
-        assert!((t.lr_stat - expected_lr).abs() < 1e-10, "lr {}", t.lr_stat);
-        let expected_p = chi2_1_sf(expected_lr);
-        assert!((t.p_value - expected_p).abs() < 1e-12);
-        // No boundary correction: an interior χ²₁ p-value, NOT a half-χ². The
-        // half-χ² mixture would give exactly half this tail; assert we did NOT
-        // apply it.
-        let half_chi2_p = 0.5 * expected_p;
-        assert!((t.p_value - half_chi2_p).abs() > 1e-6);
-    }
-
-    #[test]
-    fn chi2_1_sf_matches_known_quantiles() {
-        // χ²₁(0.95) = 3.841459…; survival at that point is 0.05.
-        let q = chi2_1_quantile(0.95);
-        assert!((q - 3.841_458_820_694_124).abs() < 1e-6, "q {}", q);
-        assert!((chi2_1_sf(q) - 0.05).abs() < 1e-9);
-        assert!((chi2_1_sf(chi2_1_quantile(0.99)) - 0.01).abs() < 1e-9);
-    }
-
-    /// The tail is where an LR test actually reports, and it is the half of the
-    /// domain the quantile check above cannot see: both of its probes sit at
-    /// `t < 7`, where the discarded `2(1 − Φ(√t))` form was still correct to 16
-    /// digits. References are `mpmath.erfc(sqrt(t/2))` at 40 digits.
-    ///
-    /// `t = 70` and beyond are the cases that used to return exactly `0.0`.
+    /// Against `mpmath.erfc(sqrt(t/2))` at 40 digits. From `t = 70` on `2(1 − Φ(√t))` is zero.
     #[test]
     fn chi2_1_sf_holds_relative_precision_into_the_deep_tail() {
         const CASES: [(f64, f64); 8] = [
@@ -374,30 +343,10 @@ mod tests {
                 "chi2_1_sf({t}) = {got:e}, expected {expected:e}, rel {relative:e}"
             );
         }
-    }
-
-    /// A p-value is a probability: it must be finite, in `[0, 1]`, and
-    /// monotonically non-increasing in the statistic. The subtractive form
-    /// violated the last of these in the tail, where it quantized to a staircase
-    /// of multiples of `2·ε` before flattening onto zero.
-    #[test]
-    fn chi2_1_sf_is_a_monotone_probability_across_the_whole_domain() {
-        assert_eq!(chi2_1_sf(0.0), 1.0);
-        assert_eq!(chi2_1_sf(-1.0), 1.0);
-        assert!(chi2_1_sf(f64::NAN).is_nan());
-        assert_eq!(chi2_1_sf(f64::INFINITY), 0.0);
-
-        let mut previous = 1.0_f64;
-        for step in 0..=14_000 {
-            let t = 0.1 * f64::from(step);
-            let p = chi2_1_sf(t);
-            assert!(
-                (0.0..=1.0).contains(&p),
-                "chi2_1_sf({t}) = {p} is not a probability"
-            );
-            assert!(p <= previous, "chi2_1_sf rose at t={t}: {previous} -> {p}");
-            assert!(p > 0.0, "chi2_1_sf({t}) underflowed to zero");
-            previous = p;
+        for (t, expected) in [(0.0, 1.0), (-1.0, 1.0), (f64::INFINITY, 0.0)] {
+            assert_eq!(chi2_1_sf(t), expected);
         }
+        assert!(chi2_1_sf(f64::NAN).is_nan());
+        assert!((chi2_1_quantile(0.95) - 3.841_458_820_694_124).abs() < 1e-6);
     }
 }

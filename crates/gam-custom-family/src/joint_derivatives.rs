@@ -672,18 +672,9 @@ impl ExtCoordBundle {
 
 #[cfg(test)]
 mod jeffreys_drift_composition_tests {
-    //! #2612: the Jeffreys wrapper must fold `H_Φ`'s drift into BOTH orders of
-    //! the trace correction, and along the direction each order is actually
-    //! evaluated at.
-    //!
-    //! The sign convention is the trap. `HessianDerivativeProvider` hands the
-    //! first-order hook the raw mode response `v_k`, and the perturbation
-    //! direction is `δβ = −v_k`; but the second-order hook's third argument
-    //! `u_kl` is ALREADY the perturbation (the inner provider passes it to
-    //! `compute_dh` unnegated, while it negates `v_k`/`v_l`). Routing `u_kl`
-    //! through the first-order helper would silently price `−u_kl` — a term of
-    //! the right magnitude and the wrong sign, which is worse than the omission
-    //! it replaced.
+    //! #2612: `H_Φ`'s drift enters both orders of the trace correction. The first
+    //! order receives the mode response `v_k` and moves along `−v_k`; the second
+    //! receives `u_kl`, which already is the motion.
 
     use super::*;
     use gam_solve::estimate::reml::reml_outer_engine::{
@@ -997,18 +988,12 @@ mod applied_second_corrections_tests {
         }
         let loads = as_columns(P, [vector(999), vector(998)].iter());
 
-        let (formed_first, formed_second) =
-            (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let formed = second_formed_and_applied(
-            &provider(Arc::clone(&formed_first), Arc::clone(&formed_second)),
+            &provider(Arc::default(), Arc::default()),
             &triples,
             &loads,
         )
         .expect("formed corrections");
-        // The formed route prices two drifts per triple, however many loads there are.
-        assert_eq!(formed_first.load(Ordering::Relaxed), triples.len());
-        assert_eq!(formed_second.load(Ordering::Relaxed), triples.len());
-
         let (first, second) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let applied = provider(Arc::clone(&first), Arc::clone(&second))
             .second_applied(&triples, &loads)

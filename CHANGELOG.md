@@ -14,6 +14,8 @@
 - **Default thin-plate, Duchon and curved smooths compare fewer sizes.** Bases twice and four times as
   large as needed were built twice, which took most of the time of a Duchon smooth of three
   variables on 5,000 rows. A test of the residuals now decides whether to look at larger sizes at all.
+- **The length of a `matern()` on many rows is first learned on 20,000 of them.** With at least 40,000
+  rows, the search on all rows starts at the length and the smoothing found there. It is the same model.
 - **`mjs()` is gone.** Instead of this measure-jet smooth write `matern()` for points near a curve, a branching
   web or a rolled sheet in a larger space, `te()` for points that fill a plane, and `s()` for one covariate.
   In a comparison on seven such data sets each of these came closer to the truth than `mjs()` at its best

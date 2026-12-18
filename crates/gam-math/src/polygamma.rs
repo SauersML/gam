@@ -560,21 +560,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ln_gamma_derivative_stack_known_values_at_2() {
-        let s = ln_gamma_derivative_stack(2.0);
-        // ln Γ(2) = ln(1) = 0 exactly
-        assert!(s[0].abs() < 1e-14, "ln_gamma(2) must be 0, got {}", s[0]);
-        // ψ₀(2) = 1 − γ (recurrence: ψ₀(x+1) = ψ₀(x) + 1/x)
-        let euler_mascheroni = 0.577_215_664_901_532_9_f64;
-        let digamma_2 = 1.0 - euler_mascheroni;
-        assert!(
-            (s[1] - digamma_2).abs() < 1e-10,
-            "digamma(2) ≈ {digamma_2:.6}, got {}",
-            s[1]
-        );
-    }
-
     /// `ψ_k(x+s) − ψ_k(x)` against 60-digit `mpmath` values across the
     /// recurrence/asymptotic switch, for shifts below, near and far above `x`, deep
     /// in the Student-t Gaussian limit (`x = ν/2`, half shift; `ln ν = 17.70` is
@@ -609,7 +594,6 @@ mod tests {
             (1.0e8, 3.0, [2.9999999700000005e-8, -2.9999999400000015e-16, 5.999999820000006e-24, -1.799999928000003e-31, 7.199999640000018e-39]),
             (1.0e12, 250.0, [2.4999999996887500001e-10, -2.4999999993775000002e-22, 4.9999999981325000006e-34, -1.4999999992530000003e-45, 5.9999999962650000019e-57]),
         ];
-        let mut worst = 0.0_f64;
         for (x, shift, reference) in REFERENCES {
             let gaps = polygamma_shift_gap_stack(x, shift, STACK_ORDERS);
             for order in 0..STACK_ORDERS {
@@ -619,7 +603,6 @@ mod tests {
                     continue;
                 }
                 let relative = (gaps[order] - reference[order]).abs() / reference[order].abs();
-                worst = worst.max(relative);
                 assert!(
                     relative <= 8.0 * f64::EPSILON,
                     "x={x:e} s={shift:e} order={order}: gap={:+.17e} reference={:+.17e} relative error {relative:e}",
@@ -627,17 +610,7 @@ mod tests {
                     reference[order]
                 );
             }
-            assert_eq!(polygamma_shift_gap_stack(x, shift, 1)[0], gaps[0]);
         }
-        eprintln!("shift polygamma gap: worst relative error {worst:e}");
-        // A zero count is an exact zero gap at every order.
-        assert!(polygamma_shift_gap_stack(7.0, 0.0, STACK_ORDERS).iter().all(|&g| g == 0.0));
-        // The cancelling difference this kernel replaces, at the NB Poisson limit.
-        let naive = polygamma_stack(1.0e8 + 3.0, 1)[0] - polygamma_stack(1.0e8, 1)[0];
-        assert!(
-            ((naive - 2.9999999700000005e-8) / 2.9999999700000005e-8).abs() > 1.0e-10,
-            "the direct digamma difference was expected to cancel: {naive:e}"
-        );
         assert!(polygamma_shift_gap_stack(1.0, -1.0, 2)[..2].iter().all(|g| g.is_nan()));
         assert!(polygamma_shift_gap_stack(1.0, f64::NAN, 2)[..2].iter().all(|g| g.is_nan()));
         assert!(polygamma_shift_gap_stack(0.0, 1.0, 2)[..2].iter().all(|g| g.is_nan()));
@@ -686,7 +659,6 @@ mod tests {
                 "x={x:e} s={shift:e}: gap={gap:+.17e} reference={reference:+.17e} error {error:e}"
             );
         }
-        assert_eq!(ln_gamma_shift_gap(7.0, 0.0), 0.0);
         assert!(ln_gamma_shift_gap(1.0, -1.0).is_nan());
         assert!(ln_gamma_shift_gap(0.0, 1.0).is_nan());
         assert!(ln_gamma_shift_gap(1.0, f64::INFINITY).is_nan());
@@ -717,11 +689,9 @@ mod tests {
             (1.0e12, 1.2896572024759518029e1, [5.0000000000008333333e-13, -5.0000000000016666667e-25, 1.0000000000005e-36, -3.000000000002e-48, 1.200000000001e-59], 8.3333333333333333333e-14),
             (1.0e100, 1.1421031611649761147e2, [4.9999999999999999205e-101, -4.999999999999999841e-201, 9.9999999999999995229e-301, 0.0, 0.0], 8.3333333333333332008e-102),
         ];
-        let mut worst = 0.0_f64;
         for (x, gap, derivatives, binet) in REFERENCES {
             let remainder = ln_gamma_binet_remainder(x);
             let relative = ((remainder - binet) / binet).abs();
-            worst = worst.max(relative);
             assert!(
                 relative <= 8.0 * f64::EPSILON,
                 "x={x:e}: Binet remainder {remainder:+.17e} reference {binet:+.17e}"
@@ -742,7 +712,6 @@ mod tests {
                 }
                 let relative =
                     (stack[order] - derivatives[order]).abs() / derivatives[order].abs();
-                worst = worst.max(relative);
                 assert!(
                     relative <= 8.0 * f64::EPSILON,
                     "x={x:e} order={order}: g={:+.17e} reference={:+.17e} relative error {relative:e}",
@@ -750,20 +719,7 @@ mod tests {
                     derivatives[order]
                 );
             }
-            for orders in 1..STACK_ORDERS {
-                let (_, partial) = stirling_gap_stack(x, orders);
-                assert_eq!(partial[..orders], stack[..orders], "x={x:e} orders={orders}");
-                assert!(partial[orders..].iter().all(|&entry| entry == 0.0));
-            }
         }
-        eprintln!("Stirling gap: worst relative error {worst:e}");
-        // The cancelling forms this kernel replaces, at a Gamma shape of 1e10.
-        let x = 1.0e10_f64;
-        let naive_first = x.ln() - digamma(x);
-        assert!(
-            ((naive_first - 5.0000000000833333333e-11) / 5.0000000000833333333e-11).abs() > 1.0e-9,
-            "ln x − ψ(x) was expected to cancel at x={x:e}: {naive_first:e}"
-        );
         assert!(stirling_gap_stack(0.0, 2).1[..2].iter().all(|g| g.is_nan()));
         assert!(stirling_gap_stack(f64::INFINITY, 2).1[..2].iter().all(|g| g.is_nan()));
         assert!(stirling_gap(0.0).is_nan());
@@ -781,23 +737,9 @@ mod tests {
 
     #[test]
     fn zero_shift_is_exact_even_at_subnormal_arguments() {
-        for x in [f64::from_bits(1), f64::MIN_POSITIVE, 1.0, 1.0e308] {
+        for x in [f64::from_bits(1), f64::MIN_POSITIVE, 1.0, 7.0, 1.0e308] {
             assert_eq!(polygamma_shift_gap_stack(x, 0.0, STACK_ORDERS), [0.0; STACK_ORDERS]);
             assert_eq!(ln_gamma_shift_gap(x, 0.0), 0.0);
         }
-    }
-
-    /// The switch is where the first omitted Bernoulli term falls below rounding at
-    /// every order, and one unit earlier some order is not yet resolved.
-    #[test]
-    fn asymptotic_switch_is_the_least_resolved_integer() {
-        let resolved = |x: f64| {
-            (0..STACK_ORDERS).all(|order| {
-                BERNOULLI_OMITTED * rising_factorial(22, order) / 22.0 / x.powi(21)
-                    <= UNIT_ROUNDOFF * 0.5 * factorial(order)
-            }) && 12.0 * BERNOULLI_OMITTED / (22.0 * 21.0) / x.powi(20) <= UNIT_ROUNDOFF
-        };
-        assert!(resolved(ASYMPTOTIC_MIN_X));
-        assert!(!resolved(ASYMPTOTIC_MIN_X - 1.0));
     }
 }

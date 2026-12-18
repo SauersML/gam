@@ -296,9 +296,8 @@ mod descending_ray_reading_4592_tests {
 
     /// A coupled step: the unpenalized slope carries the descent
     /// (`∇(−ℓ)·δ = −0.02` there) while the time block climbs its likelihood
-    /// (`+5e-4`) and its penalty (`P_0 = 1e-3`). The block-local reading saw no
-    /// descending block; the whole step is closed by the time block at
-    /// `r_0 = −(L + P_1)/P_0 = 0.0195/0.001`.
+    /// (`+5e-4`) and its penalty (`P_0 = 1e-3`). The whole step is closed by the
+    /// time block at `r_0 = −(L + P_1)/P_0 = 0.0195/0.001`.
     #[test]
     fn a_coupled_ray_is_closed_by_the_block_whose_penalty_rises_4592() {
         let DescendingRayReading::Closable(ray) = read(1.0e-3, 0.1, 1.0e-2) else {
@@ -326,16 +325,11 @@ mod descending_ray_reading_4592_tests {
         assert_eq!(step_inf, 0.1);
     }
 
-    /// A solve parked at its resolution reads no ray from a rounding-scale
-    /// descent, however unpenalized its direction (gam#2977).
+    /// Neither a descent at the scale of rounding (gam#2977) nor a step that climbs
+    /// the penalized objective reads a ray.
     #[test]
-    fn an_unresolved_decrease_reads_no_ray_4592() {
+    fn an_unresolved_or_ascending_step_reads_no_ray_2977_4592() {
         assert!(matches!(read(-1.0e-3, 0.1, 1.0e-10), DescendingRayReading::NoRay));
-    }
-
-    /// A step that climbs the penalized objective descends no ray.
-    #[test]
-    fn an_ascending_step_reads_no_ray_4592() {
         assert!(matches!(read(0.0, -0.1, 1.0e-2), DescendingRayReading::NoRay));
     }
 
@@ -452,8 +446,8 @@ mod descending_ray_reading_4592_tests {
 
     /// The first solve of a separated survival table: the trust radius cut its steps and doubled
     /// after each, the objective fell from 718.6 to 550.2 in a window, and neither the residual
-    /// nor the larger decrement had. It was refused there. The same readings are a stall after
-    /// whole Newton steps, or where the objective falls by a thousandth of that.
+    /// nor the larger decrement did. The same readings are a stall after whole Newton steps, or
+    /// where the objective falls by a thousandth of that.
     #[test]
     fn a_falling_objective_is_progress_while_the_radius_cuts_the_steps_4592() {
         let targets = [2.7e-2, 2.9e-3, 2.2e-3];

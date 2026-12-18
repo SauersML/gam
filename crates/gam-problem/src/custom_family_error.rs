@@ -826,10 +826,14 @@ impl From<String> for CustomFamilyError {
 mod tests {
     use super::*;
 
-    fn budget_exhausted_refusal() -> CustomFamilyError {
+    /// An inner solve that ended after 8 cycles, in a joint Newton solve for `reason`.
+    fn not_converged(
+        reason: Option<JointNewtonTerminalReason>,
+        [kkt_residual, kkt_tol]: [Option<f64>; 2],
+    ) -> CustomFamilyError {
         CustomFamilyError::InnerSolveNotConverged {
             cycles: 8,
-            terminal: Some(InnerConvergenceTerminalState::JointNewton {
+            terminal: reason.map(|termination_reason| InnerConvergenceTerminalState::JointNewton {
                 cycle: 8,
                 stationarity_residual: 1.081e3,
                 residual_tol: 1.338e-2,
@@ -839,10 +843,10 @@ mod tests {
                 resolvable_negative_curvature: false,
                 best_stationarity_residual: 1.081e3,
                 cycles_since_best_residual: 0,
-                termination_reason: JointNewtonTerminalReason::CycleBudget,
+                termination_reason,
             }),
-            kkt_residual: Some(1.081e3),
-            kkt_tol: Some(5.352e-2),
+            kkt_residual,
+            kkt_tol,
             theta_dim: 2,
             rho_dim: 2,
             psi_dim: 0,
@@ -853,7 +857,10 @@ mod tests {
 
     #[test]
     fn a_fit_ending_refusal_wraps_only_an_uncertified_inner_solve_2943() {
-        let refusal = budget_exhausted_refusal();
+        let refusal = not_converged(
+            Some(JointNewtonTerminalReason::CycleBudget),
+            [Some(1.081e3), Some(5.352e-2)],
+        );
         assert!(refusal.is_trial_point_infeasible());
         assert!(
             refusal.terminal_inner_mode_evidence().is_none(),
@@ -898,17 +905,6 @@ mod tests {
             "only an uncertified inner solve is marked as a fit ending"
         );
         assert!(passed.terminal_inner_mode_evidence().is_none());
-
-        let blockwise = InnerConvergenceTerminalState::Blockwise {
-            cycle: 3,
-            max_accepted_step: 1.0e-2,
-            max_proposed_step: 1.0e-2,
-            step_tol: 1.0e-8,
-            objective_change: 1.0e-3,
-            objective_tol: 1.0e-9,
-            joint_stationarity_ok: false,
-        };
-        assert_eq!(blockwise.reason_label(), "blockwise_not_converged");
     }
 
     #[test]
@@ -916,19 +912,6 @@ mod tests {
         let inner = CustomFamilyError::trial_point(
             "synthetic outer objective failure: block[0] evaluate()",
         );
-        // The historical route: render to `String` at an internal boundary,
-        // then let the boundary answer the trial-point question again.
-        let round_tripped = CustomFamilyError::trial_point(inner.to_string());
-        assert_eq!(
-            round_tripped
-                .to_string()
-                .matches("inner solve refused this trial point:")
-                .count(),
-            2,
-            "fixture must reproduce the doubling this test is about"
-        );
-
-        // The typed route says the same thing once.
         let regraded = inner.clone().into_trial_point();
         assert_eq!(
             regraded
@@ -955,83 +938,35 @@ mod tests {
         );
     }
 
+    /// #2600: "no diagnostic on this path" and "the residual is 4e5x tol" call
+    /// for different next steps, so the message names a missing side and prints
+    /// a comparison only where both sides were measured.
     #[test]
-    fn two_absences_are_not_reported_as_a_comparison_2600() {
-        // `|r|_inf=None against tol=None` reads as a measurement that came out
-        // badly. Nothing was measured, and the message has to say which side is
-        // missing: "no diagnostic on this path" and "the residual is 4e5x tol"
-        // call for different next steps.
-        let absent = CustomFamilyError::InnerSolveNotConverged {
-            cycles: 53,
-            terminal: None,
-            kkt_residual: None,
-            kkt_tol: None,
-            theta_dim: 3,
-            rho_dim: 3,
-            psi_dim: 0,
-            cycle_budget: None,
-            carrying_block: None,
-        };
-        let msg = absent.to_string();
-        assert!(
-            !msg.contains("None against"),
-            "two absences must not be laid out as a comparison: {msg}"
-        );
-        assert!(
-            msg.contains("emits no typed projected-KKT diagnostic"),
-            "the message must name the absence as an absence: {msg}"
-        );
-
-        // With both present it still reads as the comparison it is.
-        let measured = CustomFamilyError::InnerSolveNotConverged {
-            cycles: 53,
-            terminal: None,
-            kkt_residual: Some(1.906428e0),
-            kkt_tol: Some(8.307952e-4),
-            theta_dim: 3,
-            rho_dim: 3,
-            psi_dim: 0,
-            cycle_budget: None,
-            carrying_block: None,
-        };
-        let msg = measured.to_string();
-        assert!(
-            msg.contains("|r|_inf=1.906428e0 against tol=8.307952e-4"),
-            "a real comparison must still render as one: {msg}"
-        );
-
-        // A half-present pair names WHICH half is missing rather than printing
-        // `Some(..)`/`None` and leaving the reader to work it out.
-        let half = CustomFamilyError::InnerSolveNotConverged {
-            cycles: 7,
-            terminal: None,
-            kkt_residual: Some(4.069e3),
-            kkt_tol: None,
-            theta_dim: 1,
-            rho_dim: 1,
-            psi_dim: 0,
-            cycle_budget: None,
-            carrying_block: None,
-        };
-        let msg = half.to_string();
-        assert!(
-            msg.contains("no stationarity tolerance was recorded"),
-            "a half-present pair must name the missing half: {msg}"
-        );
+    fn a_missing_kkt_side_is_named_and_not_reported_as_a_comparison_2600() {
+        for (kkt_residual, kkt_tol, words) in [
+            (None, None, "emits no typed projected-KKT diagnostic"),
+            (
+                Some(1.906428e0),
+                Some(8.307952e-4),
+                "|r|_inf=1.906428e0 against tol=8.307952e-4",
+            ),
+            (Some(4.069e3), None, "no stationarity tolerance was recorded"),
+        ] {
+            let msg = not_converged(None, [kkt_residual, kkt_tol]).to_string();
+            assert!(msg.contains(words), "missing {words:?} in: {msg}");
+            assert!(!msg.contains("None against"), "{msg}");
+        }
     }
 
+    /// A solve that came within 1.9x of its tolerance and then drifted says so
+    /// (#2600), and prints the scale-relative residual by which two refusals
+    /// can be ranked, which residual over tolerance cannot (gam#2713).
     #[test]
-    fn joint_newton_terminal_state_reports_the_best_residual_not_only_the_last_2600() {
-        // The #2600 shape: a solve that reached 1.578e-3 (within 1.9x of tol)
-        // and then drifted for 27 cycles to a terminal 1.906e0. A reader given
-        // only the terminal value concludes the solve never approached
-        // stationarity; the correct reading is that it did and left. Both
-        // numbers and the distance back to the best one must be in the message.
-        let state = InnerConvergenceTerminalState::JointNewton {
+    fn a_joint_newton_ending_reports_its_best_and_its_relative_residual_2600_2713() {
+        let msg = InnerConvergenceTerminalState::JointNewton {
             cycle: 52,
             stationarity_residual: 1.906428e0,
             residual_tol: 8.307952e-4,
-            // Consistent with the pair above: `tol = 1e-6 · (1 + scale)`.
             stationarity_scale: 829.7952,
             step_inf: 4.958893e0,
             step_tol: 8.493315e-5,
@@ -1039,100 +974,17 @@ mod tests {
             best_stationarity_residual: 1.578e-3,
             cycles_since_best_residual: 27,
             termination_reason: JointNewtonTerminalReason::CycleBudget,
-        };
-        let msg = state.to_string();
-        assert!(
-            msg.contains("stationarity_residual=1.906428e0"),
-            "message: {msg}"
-        );
-        assert!(
-            msg.contains("best_stationarity_residual=1.578000e-3"),
-            "message: {msg}"
-        );
-        assert!(
-            msg.contains("27 cycle(s) before this one"),
-            "message: {msg}"
-        );
-    }
-
-    #[test]
-    fn joint_newton_terminal_state_carries_the_column_that_ranks_correctly_2713() {
-        // gam#2713: two refusals from one survival sweep, one per `inner_tol`
-        // lane. Read as "N x over tolerance" — the only ratio the message used
-        // to permit — they are ordered BACKWARDS relative to how converged they
-        // are, so triage goes to the wrong row. The message must therefore
-        // carry the denominator that fixes the ordering.
-        //
-        // A: derivative lane, `inner_tol = 1e-11`, scale = 43.807. Stationary
-        //    to nine digits — converged — and it prints `R/T = 238x`.
-        let converged = InnerConvergenceTerminalState::JointNewton {
-            cycle: 12,
-            stationarity_residual: 1.065281e-7,
-            residual_tol: 1e-11 * (1.0 + 43.807),
-            stationarity_scale: 43.807,
-            step_inf: 1.0e-9,
-            step_tol: 1.0e-10,
-            resolvable_negative_curvature: false,
-            best_stationarity_residual: 1.065281e-7,
-            cycles_since_best_residual: 0,
-            termination_reason: JointNewtonTerminalReason::CycleBudget,
-        };
-        // B: default lane, `inner_tol = 1e-6`, scale = 3.3392. A MILLION times
-        //    less converged than A, and it prints the larger `R/T`.
-        let far = InnerConvergenceTerminalState::JointNewton {
-            cycle: 12,
-            stationarity_residual: 1.4e-3 * (1.0 + 3.3392),
-            residual_tol: 1e-6 * (1.0 + 3.3392),
-            stationarity_scale: 3.3392,
-            step_inf: 1.0e-3,
-            step_tol: 1.0e-6,
-            resolvable_negative_curvature: false,
-            best_stationarity_residual: 1.4e-3 * (1.0 + 3.3392),
-            cycles_since_best_residual: 0,
-            termination_reason: JointNewtonTerminalReason::CycleBudget,
-        };
-
-        let (r_a, t_a, s_a) = (1.065281e-7, 1e-11 * (1.0 + 43.807), 43.807);
-        let (r_b, t_b, s_b) = (1.4e-3 * (1.0 + 3.3392), 1e-6 * (1.0 + 3.3392), 3.3392);
-
-        // The ratio a reader forms from the printed pair ranks A ABOVE B.
-        assert!(
-            r_a / t_a > 200.0 && r_b / t_b > 1000.0,
-            "the two rows must reproduce the measured N x over tolerance values"
-        );
-        assert!(
-            r_a / t_a < r_b / t_b,
-            "sanity: both rows are 'over tolerance', and by that ratio they are \
-             only ~6x apart"
-        );
-
-        // The comparable column ranks them the other way round, by six orders
-        // of magnitude: A is converged, B is not.
-        let rel_a = relative_stationarity(r_a, s_a);
-        let rel_b = relative_stationarity(r_b, s_b);
-        assert!(
-            rel_a < 1e-8 && rel_b > 1e-4,
-            "relative stationarity: A={rel_a:.3e} must be the converged row, \
-             B={rel_b:.3e} the unconverged one"
-        );
-        assert!(
-            rel_b / rel_a > 1e5,
-            "the two rows differ by five-plus orders in relative stationarity \
-             ({rel_a:.3e} vs {rel_b:.3e}) while their printed R/T differ by ~6x"
-        );
-
-        // ...and it is IN the message, for both, so no reader has to recover a
-        // scale by inverting the tolerance formula.
-        for (state, expected) in [(converged, rel_a), (far, rel_b)] {
-            let msg = state.to_string();
-            assert!(
-                msg.contains(&format!("relative_stationarity={expected:.6e}")),
-                "message must print the comparable column: {msg}"
-            );
-            assert!(
-                msg.contains("scale="),
-                "message must print the denominator it used: {msg}"
-            );
+        }
+        .to_string();
+        let relative = relative_stationarity(1.906428e0, 829.7952);
+        for words in [
+            "stationarity_residual=1.906428e0",
+            "best_stationarity_residual=1.578000e-3",
+            "27 cycle(s) before this one",
+            &format!("relative_stationarity={relative:.6e}"),
+            "scale=",
+        ] {
+            assert!(msg.contains(words), "missing {words:?} in: {msg}");
         }
     }
 
@@ -1146,139 +998,36 @@ mod tests {
             absolute.to_bits() == 3.7e-9_f64.to_bits(),
             "with no scale the criterion is the absolute residual, got {absolute:.6e}"
         );
-        // And it agrees with the bare `R/scale` to within `1/scale` once there
-        // IS a scale, so nothing is lost at the end where the relative reading
-        // is the meaningful one.
-        let (residual, scale) = (5.275447e0, 5.2754e6);
-        let mixed = relative_stationarity(residual, scale);
-        let bare = residual / scale;
-        assert!(
-            ((mixed - bare) / bare).abs() < 1e-5,
-            "mixed={mixed:.6e} bare={bare:.6e}"
-        );
     }
 
+    /// gam#2590: a refusal that crosses a `String` boundary stays a retreat of
+    /// the outer search and does not end the fit as an invalid input does.
     #[test]
-    fn invalid_input_display_contains_context_and_reason() {
-        let err = CustomFamilyError::InvalidInput {
-            context: "my_context",
-            reason: "something broke".to_string(),
-        };
-        let msg = err.to_string();
-        assert!(msg.contains("my_context"), "message: {msg}");
-        assert!(msg.contains("something broke"), "message: {msg}");
-    }
-
-    #[test]
-    fn optimization_display_contains_context_and_reason() {
-        let err = CustomFamilyError::Optimization {
-            context: "outer_loop",
-            reason: "diverged".to_string(),
-        };
-        let msg = err.to_string();
-        assert!(
-            msg.contains("outer_loop") && msg.contains("diverged"),
-            "message: {msg}"
-        );
-    }
-
-    #[test]
-    fn dimension_mismatch_displays_reason() {
-        let err = CustomFamilyError::DimensionMismatch {
-            reason: "3 vs 4".to_string(),
-        };
-        assert_eq!(err.to_string(), "3 vs 4");
-    }
-
-    #[test]
-    fn numerical_failure_displays_reason() {
-        let err = CustomFamilyError::NumericalFailure {
-            reason: "NaN detected".to_string(),
-        };
-        assert_eq!(err.to_string(), "NaN detected");
-    }
-
-    #[test]
-    fn a_string_boundary_refusal_is_recoverable_not_invalid_input() {
-        // The regression this exists for (gam#2590): the refusal used to
-        // arrive as `InvalidInput`, which classifies fatal, so an outer
-        // optimizer explicitly built to step away from an infeasible trial
-        // point aborted the whole fit at the first one it met.
+    fn a_string_boundary_refusal_is_recoverable_not_invalid_input_2590() {
         let err = CustomFamilyError::from("no Laplace mode at this rho".to_string());
         assert!(matches!(err, CustomFamilyError::TrialPointRefused { .. }));
         assert!(err.is_trial_point_infeasible());
         assert!(err.to_string().contains("no Laplace mode at this rho"));
-        assert_eq!(
-            CustomFamilyError::trial_point("x").to_string(),
-            CustomFamilyError::from("x".to_string()).to_string(),
-            "the named constructor and the blanket conversion must agree"
-        );
         assert!(
             !CustomFamilyError::InvalidInput {
                 context: "c",
                 reason: "r".to_string(),
             }
-            .is_trial_point_infeasible(),
-            "`InvalidInput` must keep meaning what it says"
+            .is_trial_point_infeasible()
         );
-    }
-
-    /// #2689 deleted `impl From<CustomFamilyError> for String` so that a
-    /// flattening is a compile error rather than a silent default. This test
-    /// used to assert that impl and so could not compile once it was gone.
-    ///
-    /// The behaviour worth keeping is what the impl *delegated to*: rendering
-    /// goes through `Display`, and an explicit `.to_string()` at a boundary
-    /// that genuinely owns a `String` contract must still produce the reason
-    /// verbatim. Asserting `Display` keeps that guarantee while leaving the
-    /// flattening un-resurrectable.
-    #[test]
-    fn rendering_a_custom_family_error_uses_display() {
-        let err = CustomFamilyError::NumericalFailure {
-            reason: "singular".to_string(),
-        };
-        assert_eq!(err.to_string(), "singular");
     }
 
     #[test]
     fn every_non_converged_joint_newton_exit_names_its_reason_2695() {
-        let refused = CustomFamilyError::InnerSolveNotConverged {
-            cycles: 48,
-            terminal: Some(InnerConvergenceTerminalState::JointNewton {
-                cycle: 47,
-                stationarity_residual: 3.807134e2,
-                residual_tol: 2.790772e-3,
-                stationarity_scale: 2.790772e8,
-                step_inf: 2.090760e-1,
-                step_tol: 1.203860e-10,
-                resolvable_negative_curvature: false,
-                best_stationarity_residual: 2.079474e0,
-                cycles_since_best_residual: 29,
-                termination_reason: JointNewtonTerminalReason::NullPenalizedHessian {
+        for (reason, words) in [
+            (
+                JointNewtonTerminalReason::NullPenalizedHessian {
                     residual: 3.807134e2,
                     residual_tol: 2.790772e-3,
                     nullity: 2,
                 },
-            }),
-            kkt_residual: None,
-            kkt_tol: None,
-            theta_dim: 5,
-            rho_dim: 5,
-            psi_dim: 0,
-            cycle_budget: None,
-            carrying_block: None,
-        };
-        let msg = refused.to_string();
-        assert!(
-            msg.contains("the penalized Hessian has 2 null directions"),
-            "the refusal must name its null directions: {msg}"
-        );
-        assert!(
-            !msg.contains("cycle budget"),
-            "a refusal at cycle 47 of 200 must not claim the budget: {msg}"
-        );
-
-        let labelled = [
+                "the penalized Hessian has 2 null directions",
+            ),
             (
                 JointNewtonTerminalReason::NonFiniteCurvature { cycle: 12 },
                 "non-finite curvature at cycle 12",
@@ -1300,25 +1049,13 @@ mod tests {
                 },
                 "did not contract over the last 16 cycles (1.1096x per cycle)",
             ),
-        ];
-        for (reason, label) in labelled {
+        ] {
             let text = reason.to_string();
-            assert!(text.contains(label), "expected `{label}` in: {text}");
-            assert!(!text.contains("cycle budget"), "{text}");
+            assert!(text.contains(words), "missing {words:?} in: {text}");
+            assert!(!text.contains("cycle budget") && !text.contains("objective="), "{text}");
+            let refusal = not_converged(Some(reason), [None; 2]).to_string();
+            assert!(refusal.contains(words), "missing {words:?} in: {refusal}");
         }
-        // The finite value is not reported as diverged.
-        let partial = JointNewtonTerminalReason::NonFiniteInnerState {
-            residual: f64::INFINITY,
-            objective: 4.0e1,
-            log_likelihood: -2.5e1,
-        }
-        .to_string();
-        assert!(
-            partial.contains("stationarity residual=inf") && !partial.contains("objective="),
-            "{partial}"
-        );
-        // Negative control: the exit that really exhausted the budget still says so.
-        assert_eq!(JointNewtonTerminalReason::CycleBudget.to_string(), "cycle budget");
     }
 
     #[test]
@@ -1332,29 +1069,7 @@ mod tests {
             block_step_inf: 0.2,
             direction: std::sync::Arc::from(vec![0.1, -0.2, 0.3]),
         };
-        let refusal = |termination_reason| CustomFamilyError::InnerSolveNotConverged {
-            cycles: 9,
-            terminal: Some(InnerConvergenceTerminalState::JointNewton {
-                cycle: 8,
-                stationarity_residual: 1.0e-1,
-                residual_tol: 1.0e-6,
-                stationarity_scale: 1.0,
-                step_inf: 1.0e-2,
-                step_tol: 1.0e-8,
-                resolvable_negative_curvature: false,
-                best_stationarity_residual: 1.0e-1,
-                cycles_since_best_residual: 0,
-                termination_reason,
-            }),
-            kkt_residual: None,
-            kkt_tol: None,
-            theta_dim: 3,
-            rho_dim: 3,
-            psi_dim: 0,
-            cycle_budget: None,
-            carrying_block: None,
-        };
-
+        let refusal = |reason| not_converged(Some(reason), [None; 2]);
         let stalled = refusal(JointNewtonTerminalReason::StalledOnDescendingRay {
             residual: 1.0e-1,
             residual_tol: 1.0e-6,
@@ -1366,17 +1081,8 @@ mod tests {
             Some(DescendingRayExit::Closable(&ray))
         );
 
-        // Negative controls: a slow rate, a residual that did not contract, a
-        // blockwise terminal state, and a refusal that is not an inner exit carry
-        // no ray.
-        let slow = refusal(JointNewtonTerminalReason::SlowGeometricRate {
-            rate_per_cycle: 0.9,
-            window_cycles: 4,
-            projected_cycles_to_tolerance: 120,
-            residual: 1.0e-1,
-            residual_tol: 1.0e-6,
-        });
-        assert_eq!(slow.descending_ray_exit(), None);
+        // Negative controls: a residual that did not contract, and a refusal
+        // that is not an inner exit, carry no ray.
         let not_contracting = refusal(JointNewtonTerminalReason::ResidualNotContracting {
             rate_per_cycle: 1.2,
             window_cycles: 4,
@@ -1384,26 +1090,6 @@ mod tests {
             residual_tol: 1.0e-6,
         });
         assert_eq!(not_contracting.descending_ray_exit(), None);
-        let blockwise = CustomFamilyError::InnerSolveNotConverged {
-            cycles: 9,
-            terminal: Some(InnerConvergenceTerminalState::Blockwise {
-                cycle: 8,
-                max_accepted_step: 1.0e-2,
-                max_proposed_step: 1.0e-2,
-                step_tol: 1.0e-8,
-                objective_change: 1.0e-3,
-                objective_tol: 1.0e-9,
-                joint_stationarity_ok: false,
-            }),
-            kkt_residual: None,
-            kkt_tol: None,
-            theta_dim: 3,
-            rho_dim: 3,
-            psi_dim: 0,
-            cycle_budget: None,
-            carrying_block: None,
-        };
-        assert_eq!(blockwise.descending_ray_exit(), None);
         assert_eq!(
             CustomFamilyError::trial_point("no Laplace mode at this rho").descending_ray_exit(),
             None

@@ -281,8 +281,7 @@ impl BlockEffectiveJacobian for BoundedEffectiveJacobian {
             } else {
                 state.beta[term.col_idx]
             };
-            let (_, _, db_dtheta, _, _, _, _) =
-                bounded_latent_derivatives(term.logit(theta), term.min, term.max);
+            let [_, db_dtheta, ..] = bounded_map(term.logit(theta), term.min, term.max);
             if !(db_dtheta.is_finite() && db_dtheta > 0.0) {
                 return Err(format!(
                     "BoundedEffectiveJacobian::effective_jacobian_at: bounded column {} has unrepresentable derivative {db_dtheta} at theta={theta}",
@@ -312,18 +311,18 @@ struct BoundedLinearFamily {
     log_dispersion: Option<gam_problem::custom_family::OuterParameterDomain>,
 }
 
-fn bounded_latent_to_user(theta: f64, min: f64, max: f64) -> (f64, f64, f64) {
+/// `[b, b′, …, b⁽⁵⁾]` at `theta` of the interval map `b = min + (max − min)·σ`.
+fn bounded_map(theta: f64, min: f64, max: f64) -> [f64; 6] {
     let jet = logit_inverse_link_jet5(theta);
-    let z = jet.mu;
     let width = max - min;
-    let beta = min + width * z;
-    let db_dtheta = width * jet.d1;
-    (beta, z, db_dtheta)
+    let [mean, slopes @ ..] = [jet.mu, jet.d1, jet.d2, jet.d3, jet.d4, jet.d5].map(|d| width * d);
+    let [d1, d2, d3, d4, d5] = slopes;
+    [min + mean, d1, d2, d3, d4, d5]
 }
 
 /// Invert the bounded interval transform: given a user-scale coefficient
 /// `beta` in the open interval `(min, max)`, return the latent coordinate
-/// `theta` with `bounded_latent_to_user(theta, min, max).0 == beta`.
+/// `theta` with `bounded_map(theta, min, max)[0] == beta`.
 ///
 /// This is the exact inverse of the logistic interval map used by the bounded
 /// custom family.  The log-gap identity avoids first forming a normalized
@@ -436,7 +435,7 @@ pub fn sample_bounded_latent_posterior_internal(
             );
         }
         let theta_i = bounded_user_to_latent(beta_user[bc.col_idx], bc.min, bc.max);
-        let (_, _, db_dtheta) = bounded_latent_to_user(theta_i, bc.min, bc.max);
+        let [_, db_dtheta, ..] = bounded_map(theta_i, bc.min, bc.max);
         if !(theta_i.is_finite() && db_dtheta.is_finite() && db_dtheta > 0.0) {
             crate::bail_invalid_estim!(
                 "bounded posterior sampling column {} has unrepresentable latent geometry: theta={theta_i}, d_beta/d_theta={db_dtheta}",
@@ -488,8 +487,7 @@ pub fn sample_bounded_latent_posterior_internal(
         // representable image can equal an endpoint even though the latent
         // coordinate and its derivative remain finite.
         for bc in bounded_columns {
-            let (beta_draw, _, _) = bounded_latent_to_user(draws[(k, bc.col_idx)], bc.min, bc.max);
-            draws[(k, bc.col_idx)] = beta_draw;
+            draws[(k, bc.col_idx)] = bounded_map(draws[(k, bc.col_idx)], bc.min, bc.max)[0];
         }
     }
 
@@ -580,31 +578,6 @@ fn bounded_latent_representative(logit: f64) -> f64 {
     logit.clamp(-domain, domain)
 }
 
-fn bounded_latent_derivatives(
-    theta: f64,
-    min: f64,
-    max: f64,
-) -> (f64, f64, f64, f64, f64, f64, f64) {
-    let jet = logit_inverse_link_jet5(theta);
-    let z = jet.mu;
-    let width = max - min;
-    let beta = min + width * z;
-    let db_dtheta = width * jet.d1;
-    let d2b_dtheta2 = width * jet.d2;
-    let d3b_dtheta3 = width * jet.d3;
-    let d4b_dtheta4 = width * jet.d4;
-    let d5b_dtheta5 = width * jet.d5;
-    (
-        beta,
-        z,
-        db_dtheta,
-        d2b_dtheta2,
-        d3b_dtheta3,
-        d4b_dtheta4,
-        d5b_dtheta5,
-    )
-}
-
 /// The Beta shapes `(a, b)` of a bounded coefficient's prior on the normalized
 /// user-scale coefficient, or `None` when the coefficient carries no prior term.
 fn bounded_prior_shapes(prior: &BoundedCoefficientPriorSpec) -> Result<Option<(f64, f64)>, String> {
@@ -622,63 +595,155 @@ fn bounded_prior_shapes(prior: &BoundedCoefficientPriorSpec) -> Result<Option<(f
     Ok(Some((a, b)))
 }
 
-/// Third latent derivative of the prior's negative Hessian `(a+b)·σ'(θ)`, the
-/// prior's fifth derivative that the third information derivative reads (#2903).
-fn bounded_prior_neghess_third_derivative(
-    theta: f64,
-    prior: &BoundedCoefficientPriorSpec,
-) -> Result<f64, String> {
+/// `[log p, …, (log p)⁽⁵⁾]` at the logit coordinate `theta` of a bounded coefficient's prior.
+fn bounded_log_prior(theta: f64, prior: &BoundedCoefficientPriorSpec) -> Result<[f64; 6], String> {
     let Some((a, b)) = bounded_prior_shapes(prior)? else {
-        return Ok(0.0);
-    };
-    let value = (a + b) * logit_inverse_link_jet5(theta).d4;
-    if !value.is_finite() {
-        return Err(format!(
-            "bounded coefficient prior fifth derivative is not representable at theta={theta}: {value}"
-        ));
-    }
-    Ok(value)
-}
-
-fn bounded_prior_terms(
-    theta: f64,
-    prior: &BoundedCoefficientPriorSpec,
-) -> Result<(f64, f64, f64, f64, f64), String> {
-    if !theta.is_finite() {
-        return Err(format!(
-            "bounded coefficient prior requires a finite latent coordinate, got {theta}"
-        ));
-    }
-    let Some((a, b)) = bounded_prior_shapes(prior)? else {
-        return Ok((0.0, 0.0, 0.0, 0.0, 0.0));
+        return Ok([0.0; 6]);
     };
     let jet = logit_inverse_link_jet5(theta);
-    let z = jet.mu;
-    // log(sigmoid(theta)) = -softplus(-theta) and
-    // log(1-sigmoid(theta)) = -softplus(theta).  Evaluating the prior on
-    // these natural-coordinate tails keeps its value and derivative tower on
-    // one surface even after `z` itself rounds to an endpoint.
-    let logp = -a * gam_math::special::softplus(-theta) - b * gam_math::special::softplus(theta);
-    let grad = a - (a + b) * z;
-    let neghess = (a + b) * jet.d1;
-    let neghess_derivative = (a + b) * jet.d2;
-    let neghess_second_derivative = (a + b) * jet.d3;
-    let terms = (
-        logp,
-        grad,
-        neghess,
-        neghess_derivative,
-        neghess_second_derivative,
-    );
-    if [terms.0, terms.1, terms.2, terms.3, terms.4]
-        .iter()
-        .any(|value| !value.is_finite())
-    {
+    // log σ(θ) = −softplus(−θ) and log(1 − σ(θ)) = −softplus(θ) keep the value and its
+    // derivatives on one surface after `σ` itself rounds to an endpoint.
+    let value = -a * gam_math::special::softplus(-theta) - b * gam_math::special::softplus(theta);
+    let [d1, d2, d3, d4] = [jet.d1, jet.d2, jet.d3, jet.d4].map(|slope| -(a + b) * slope);
+    let terms = [value, a - (a + b) * jet.mu, d1, d2, d3, d4];
+    if terms.iter().any(|term| !term.is_finite()) {
         return Err(format!(
             "bounded coefficient prior geometry is not representable at theta={theta}: {terms:?}"
         ));
     }
     Ok(terms)
+}
+
+/// The sets of directions inside `set`. A set is a bit mask.
+fn subsets(set: usize) -> impl Iterator<Item = usize> {
+    (0..=set).filter(move |part| part & !set == 0)
+}
+
+/// A bounded fit at one point `θ` of its latent coefficients.
+///
+/// Its log-likelihood and prior are `Σ_i ℓ_i(η_i) + Σ_j log p_j(θ_j)` with
+/// `η = offset + Σ_j x_j b_j(θ_j)`: `b_j` is the interval map of a bounded coefficient and the
+/// identity of a free one.
+struct BoundedPoint<'a> {
+    design: &'a Array2<f64>,
+    eta: Array1<f64>,
+    rows: gam_solve::pirls::LikelihoodRows,
+    /// `[b_j, …, b_j⁽⁵⁾]` of every coefficient.
+    maps: Vec<[f64; 6]>,
+    /// `[log p_j, …, (log p_j)⁽⁵⁾]` of every coefficient.
+    priors: Vec<[f64; 6]>,
+}
+
+impl BoundedPoint<'_> {
+    fn log_prior(&self) -> f64 {
+        self.priors.iter().map(|prior| prior[0]).sum()
+    }
+
+    fn gradient(&self) -> Array1<f64> {
+        let mut gradient = fast_atv(self.design, &self.rows.score);
+        for ((slope, map), prior) in gradient.iter_mut().zip(&self.maps).zip(&self.priors) {
+            *slope = *slope * map[1] + prior[1];
+        }
+        gradient
+    }
+
+    /// The rows' score, differentiated `order` times in `η` and then along the directions of `set`:
+    /// the chain rule, summed over the partitions of the set. `eta` holds the derivative of `η`
+    /// along every set.
+    fn score_along(&self, eta: &[Array1<f64>], order: usize, set: usize) -> Array1<f64> {
+        if set == 0 {
+            return match order {
+                0 => self.rows.score.clone(),
+                _ => -&self.rows.observed[order - 1],
+            };
+        }
+        let first = set & set.wrapping_neg();
+        let rest = set ^ first;
+        let mut sum = Array1::zeros(self.eta.len());
+        for part in subsets(rest) {
+            sum += &(&eta[first | part] * &self.score_along(eta, order + 1, rest ^ part));
+        }
+        sum
+    }
+
+    /// The derivative of the negative Hessian `H` along up to three directions `d_t` at once
+    /// (#2903), and `H` itself without any.
+    ///
+    /// It is the coefficient of `ε_1 ε_2 ⋯` in `H(θ + Σ_t ε_t d_t)` when every `ε_t² = 0`. With
+    /// `B = diag(b′)`, the score `s` and its curvature `W`,
+    ///
+    /// ```text
+    /// H = B Xᵀdiag(W)X B − diag(Xᵀs · b″) − diag((log p)″).
+    /// ```
+    ///
+    /// Each factor has one coefficient for every set of directions, and a product of factors sums
+    /// over the ways to share a set out among them. So only `Xᵀdiag(W_S)X` for every set `S` goes
+    /// over the rows. `products` keeps them: those without the last direction come first, and a
+    /// caller that changes only this one computes them once.
+    fn hessian_along(
+        &self,
+        directions: &[&Array1<f64>],
+        products: &mut Vec<Array2<f64>>,
+    ) -> Array2<f64> {
+        let sets = 1_usize << directions.len();
+        let all = sets - 1;
+        // A function of the own coefficient of every column, differentiated `order` times and then
+        // along the directions of `set`.
+        let along = |derivatives: &[[f64; 6]], order: usize, set: usize| {
+            let order = order + set.count_ones() as usize;
+            let mut values: Array1<f64> = derivatives.iter().map(|column| column[order]).collect();
+            for (t, direction) in directions.iter().enumerate() {
+                if set >> t & 1 == 1 {
+                    values *= *direction;
+                }
+            }
+            values
+        };
+        let eta: Vec<Array1<f64>> =
+            (0..sets).map(|set| self.design.dot(&along(&self.maps, 0, set))).collect();
+        for set in products.len()..sets {
+            let curvature = -self.score_along(&eta, 1, set);
+            products.push(gam_linalg::faer_ndarray::fast_xt_diag_x(self.design, &curvature));
+        }
+
+        let slopes: Vec<Array1<f64>> = (0..sets).map(|set| along(&self.maps, 1, set)).collect();
+        let mut hessian = Array2::<f64>::zeros(products[0].raw_dim());
+        for left in 0..sets {
+            for right in subsets(all ^ left) {
+                let product = &products[all ^ left ^ right];
+                for (a, slope) in slopes[left].iter().enumerate().filter(|(_, slope)| **slope != 0.0) {
+                    for b in 0..=a {
+                        hessian[[a, b]] += slope * slopes[right][b] * product[[a, b]];
+                    }
+                }
+            }
+        }
+        let mut diagonal = -along(&self.priors, 2, all);
+        for set in 0..sets {
+            let score = fast_atv(self.design, &self.score_along(&eta, 0, set));
+            diagonal -= &(score * along(&self.maps, 2, all ^ set));
+        }
+        for a in 0..diagonal.len() {
+            hessian[[a, a]] += diagonal[a];
+            for b in 0..a {
+                hessian[[b, a]] = hessian[[a, b]];
+            }
+        }
+        hessian
+    }
+
+    /// The derivative of the negative Hessian along `u`, `v` and every coefficient axis.
+    fn hessian_along_axes(&self, u: &Array1<f64>, v: &Array1<f64>) -> Vec<Array2<f64>> {
+        let mut products = Vec::new();
+        let axes = (0..u.len()).map(|axis| {
+            let mut direction = Array1::<f64>::zeros(u.len());
+            direction[axis] = 1.0;
+            // The first four products are those of `u` and `v` alone.
+            products.truncate(4);
+            self.hessian_along(&[u, v, &direction], &mut products)
+        });
+        axes.collect()
+    }
 }
 
 fn expect_single_block_state<'a>(
@@ -704,359 +769,63 @@ fn expect_block_idx_zero(block_idx: usize, family_name: &str, context: &str) -> 
 }
 
 impl BoundedLinearFamily {
-    fn bounded_term_derivative_data(
-        &self,
-        latent_beta: &Array1<f64>,
-    ) -> Result<
-        (
-            Array1<f64>,
-            Array1<f64>,
-            Array1<f64>,
-            Array1<f64>,
-            Array1<f64>,
-        ),
-        String,
-    > {
-        let p = latent_beta.len();
-        if p != self.design.ncols() || latent_beta.iter().any(|value| !value.is_finite()) {
+    /// `[b_j, …, b_j⁽⁵⁾]` of every coefficient at the latent coefficients.
+    fn maps(&self, latent: &Array1<f64>) -> Result<Vec<[f64; 6]>, String> {
+        let p = self.design.ncols();
+        if latent.len() != p || latent.iter().any(|value| !value.is_finite()) {
             return Err(format!(
-                "bounded coefficient geometry requires {} finite latent coefficients, got {}",
-                self.design.ncols(),
-                p
+                "bounded coefficient geometry requires {p} finite latent coefficients, got {}",
+                latent.len()
             ));
         }
-        let mut beta_user = latent_beta.clone();
-        let mut jac_diag = Array1::<f64>::ones(p);
-        let mut second_diag = Array1::<f64>::zeros(p);
-        let mut third_diag = Array1::<f64>::zeros(p);
-        let mut priorthird = Array1::<f64>::zeros(p);
+        let mut maps: Vec<_> = latent.iter().map(|&free| [free, 1.0, 0.0, 0.0, 0.0, 0.0]).collect();
         for term in &self.bounded_terms {
-            let width = term.max - term.min;
-            if term.col_idx >= p
-                || !term.min.is_finite()
-                || !term.max.is_finite()
-                || !(width.is_finite() && width > 0.0)
-            {
+            let (column, min, max) = (term.col_idx, term.min, term.max);
+            if column >= p || !(min.is_finite() && max.is_finite() && min < max) {
                 return Err(format!(
-                    "bounded coefficient geometry has invalid column/bounds: col={}, p={p}, bounds=({}, {})",
-                    term.col_idx, term.min, term.max
+                    "bounded coefficient geometry has invalid column/bounds: col={column}, p={p}, bounds=({min}, {max})"
                 ));
             }
-            let (beta, _, db_dtheta, d2b_dtheta2, d3b_dtheta3, _, _) = bounded_latent_derivatives(
-                term.logit(latent_beta[term.col_idx]),
-                term.min,
-                term.max,
-            );
-            if [beta, db_dtheta, d2b_dtheta2, d3b_dtheta3]
-                .iter()
-                .any(|value| !value.is_finite())
-            {
+            maps[column] = bounded_map(term.logit(latent[column]), min, max);
+            if maps[column].iter().any(|value| !value.is_finite()) {
                 return Err(format!(
-                    "bounded coefficient transform is not representable at column {} and theta={}",
-                    term.col_idx, latent_beta[term.col_idx]
+                    "bounded coefficient transform is not representable at column {column} and theta={}",
+                    latent[column]
                 ));
             }
-            beta_user[term.col_idx] = beta;
-            jac_diag[term.col_idx] = db_dtheta;
-            second_diag[term.col_idx] = d2b_dtheta2;
-            third_diag[term.col_idx] = d3b_dtheta3;
-            let (_, _, _, prior_neghess_derivative, _) =
-                bounded_prior_terms(term.logit(latent_beta[term.col_idx]), &term.prior)?;
-            priorthird[term.col_idx] = prior_neghess_derivative;
         }
-        Ok((beta_user, jac_diag, second_diag, third_diag, priorthird))
+        Ok(maps)
     }
 
-    fn user_beta_and_jacobian(
-        &self,
-        latent_beta: &Array1<f64>,
-    ) -> Result<(Array1<f64>, Array1<f64>), String> {
-        let (beta_user, jac_diag, _, _, _) = self.bounded_term_derivative_data(latent_beta)?;
-        Ok((beta_user, jac_diag))
-    }
-
-    fn nonlinear_offset_from_latent(
-        &self,
-        latent_beta: &Array1<f64>,
-    ) -> Result<Array1<f64>, String> {
-        self.bounded_term_derivative_data(latent_beta)?;
-        let mut offset = self.offset.clone();
+    fn point(&self, latent: &Array1<f64>) -> Result<BoundedPoint<'_>, String> {
+        let maps = self.maps(latent)?;
+        let mut priors = vec![[0.0; 6]; maps.len()];
         for term in &self.bounded_terms {
-            let (beta, _, _) =
-                bounded_latent_to_user(term.logit(latent_beta[term.col_idx]), term.min, term.max);
-            offset.scaled_add(beta, &self.design.column(term.col_idx));
+            priors[term.col_idx] = bounded_log_prior(term.logit(latent[term.col_idx]), &term.prior)?;
         }
-        if offset.iter().any(|value| !value.is_finite()) {
-            return Err("bounded nonlinear offset is not representable".to_string());
-        }
-        Ok(offset)
+        let beta: Array1<f64> = maps.iter().map(|map| map[0]).collect();
+        let eta = self.design.dot(&beta) + &self.offset;
+        let (y, weights) = (self.y.view(), self.weights.view());
+        let rows = gam_solve::pirls::likelihood_rows(y, &eta, weights, &self.likelihood)
+            .map_err(|error| error.to_string())?;
+        Ok(BoundedPoint { design: &self.design, eta, rows, maps, priors })
     }
 
-    fn effective_design_for_latent(&self, jac_diag: &Array1<f64>) -> Array2<f64> {
-        let mut x_eff = self.design.clone();
-        for term in &self.bounded_terms {
-            x_eff
-                .column_mut(term.col_idx)
-                .mapv_inplace(|v| v * jac_diag[term.col_idx]);
-        }
-        x_eff
-    }
-
-    fn linear_predictor(&self, latent_beta: &Array1<f64>) -> Result<Array1<f64>, String> {
-        Ok(self.designzeroed.dot(latent_beta) + self.nonlinear_offset_from_latent(latent_beta)?)
-    }
-
-    fn exacthessian_andgradient(
+    fn joint_hessian_along(
         &self,
-        latent_beta: &Array1<f64>,
-    ) -> Result<
-        (
-            gam_solve::pirls::LikelihoodRows,
-            Array2<f64>,
-            Array1<f64>,
-            f64,
-            Array1<f64>,
-            Array1<f64>,
-            Array1<f64>,
-        ),
-        String,
-    > {
-        let (_, jac_diag, second_diag, third_diag, priorthird) =
-            self.bounded_term_derivative_data(latent_beta)?;
-        let x_eff = self.effective_design_for_latent(&jac_diag);
-        let obs = gam_solve::pirls::likelihood_rows(
-            self.y.view(),
-            &self.linear_predictor(latent_beta)?,
-            self.weights.view(),
-            &self.likelihood,
-        )
-        .map_err(|e| e.to_string())?;
-
-        let mut priorgrad = Array1::<f64>::zeros(latent_beta.len());
-        let mut prior_neghess = Array2::<f64>::zeros((latent_beta.len(), latent_beta.len()));
-        let mut prior_loglik = 0.0;
-        for term in &self.bounded_terms {
-            let (logp, grad, neghess, _, _) =
-                bounded_prior_terms(term.logit(latent_beta[term.col_idx]), &term.prior)?;
-            prior_loglik += logp;
-            priorgrad[term.col_idx] += grad;
-            prior_neghess[[term.col_idx, term.col_idx]] += neghess;
-        }
-
-        let mut hessian = xt_diag_x_dense(x_eff.view(), obs.observed[0].view())?;
-        let mut gradient = fast_atv(&x_eff, &obs.score);
-        for term in &self.bounded_terms {
-            let score_beta = self.design.column(term.col_idx).dot(&obs.score);
-            hessian[[term.col_idx, term.col_idx]] -= score_beta * second_diag[term.col_idx];
-        }
-        hessian += &prior_neghess;
-        gradient += &priorgrad;
-
-        Ok((
-            obs,
-            hessian,
-            gradient,
-            prior_loglik,
-            second_diag,
-            third_diag,
-            priorthird,
-        ))
-    }
-
-    fn evaluation_from_latent(
-        &self,
-        latent_beta: &Array1<f64>,
-    ) -> Result<
-        (
-            gam_solve::pirls::LikelihoodRows,
-            Array2<f64>,
-            Array1<f64>,
-            f64,
-        ),
-        String,
-    > {
-        let (obs, hessian, gradient, prior_loglik, _, _, _) =
-            self.exacthessian_andgradient(latent_beta)?;
-        Ok((obs, hessian, gradient, prior_loglik))
-    }
-
-    /// Exact `{D³H[u, v, e_a]}` over every coefficient axis of the latent joint
-    /// Hessian `H = Eᵀ·diag(W)·E − diag_b(x_bᵀ·score·b'') + diag_b(P'')` (#2903).
-    /// It is the Leibniz expansion of `Eᵀ·diag(W)·E` through the moving bounded
-    /// columns of `E` and the likelihood curvature `W(η)` up to `W'''`, plus the
-    /// bounded diagonal through `b⁽⁵⁾` and the prior's fifth derivative.
-    fn joint_hessian_third_directional_all_axes(
-        &self,
-        latent_beta: &Array1<f64>,
-        d_beta_u_flat: &Array1<f64>,
-        d_beta_v_flat: &Array1<f64>,
-    ) -> Result<Vec<Array2<f64>>, String> {
-        let p = latent_beta.len();
-        if d_beta_u_flat.len() != p || d_beta_v_flat.len() != p {
+        block_states: &[ParameterBlockState],
+        directions: &[&Array1<f64>],
+    ) -> Result<Array2<f64>, String> {
+        let latent = &expect_single_block_state(block_states, "bounded linear family")?.beta;
+        if let Some(direction) = directions.iter().find(|along| along.len() != latent.len()) {
             return Err(SmoothError::dimension_mismatch(format!(
-                "bounded linear family third directional derivative length mismatch: got {} and {}, expected {p}",
-                d_beta_u_flat.len(),
-                d_beta_v_flat.len()
+                "a direction of {} entries does not fit the {} coefficients of the bounded linear family",
+                direction.len(),
+                latent.len()
             ))
             .into());
         }
-        let (obs, _, _, _, second_diag, third_diag, _) =
-            self.exacthessian_andgradient(latent_beta)?;
-        let w3 = &obs.observed[3];
-        let (_, jac_diag, _, _, _) = self.bounded_term_derivative_data(latent_beta)?;
-        let x_eff = self.effective_design_for_latent(&jac_diag);
-        let mut fourth_diag = Array1::<f64>::zeros(p);
-        let mut fifth_diag = Array1::<f64>::zeros(p);
-        let mut prior_fifth = Array1::<f64>::zeros(p);
-        for term in &self.bounded_terms {
-            let col = term.col_idx;
-            let (_, _, _, _, _, d4b_dtheta4, d5b_dtheta5) =
-                bounded_latent_derivatives(term.logit(latent_beta[col]), term.min, term.max);
-            fourth_diag[col] = d4b_dtheta4;
-            fifth_diag[col] = d5b_dtheta5;
-            prior_fifth[col] =
-                bounded_prior_neghess_third_derivative(term.logit(latent_beta[col]), &term.prior)?;
-        }
-        let scaled_bounded_columns = |scale: &dyn Fn(usize) -> f64| {
-            let mut out = Array2::<f64>::zeros(x_eff.raw_dim());
-            for term in &self.bounded_terms {
-                let factor = scale(term.col_idx);
-                if factor != 0.0 {
-                    let mut col = out.column_mut(term.col_idx);
-                    col.assign(&self.design.column(term.col_idx));
-                    col.mapv_inplace(|value| value * factor);
-                }
-            }
-            out
-        };
-
-        let u = d_beta_u_flat;
-        let v = d_beta_v_flat;
-        let w = &obs.observed[0];
-        let w1 = &obs.observed[1];
-        let w2 = &obs.observed[2];
-        let deta_u = x_eff.dot(u);
-        let deta_v = x_eff.dot(v);
-        let deta_uv = &deta_u * &deta_v;
-        // The moving effective design: dE[s] scales bounded columns by b''·s,
-        // d²E[s, t] by b'''·s·t and d³E[u, v, t] by b''''·u·v·t.
-        let dx_u = scaled_bounded_columns(&|col| second_diag[col] * u[col]);
-        let dx_v = scaled_bounded_columns(&|col| second_diag[col] * v[col]);
-        let ddx_uv = scaled_bounded_columns(&|col| third_diag[col] * u[col] * v[col]);
-        let ddeta_uv = dx_v.dot(u);
-        let dw_u = w1 * &deta_u;
-        let dw_v = w1 * &deta_v;
-        let d2w_uv = &(w2 * &deta_uv) + &(w1 * &ddeta_uv);
-        let d_score_u = -(w * &deta_u);
-        let d_score_v = -(w * &deta_v);
-        let dd_score_uv = -(w1 * &deta_uv) - &(w * &ddeta_uv);
-
-        let mut axes = Vec::with_capacity(p);
-        for axis in 0..p {
-            let axis_bounded = self.bounded_terms.iter().any(|term| term.col_idx == axis);
-            let deta_w = x_eff.column(axis).to_owned();
-            let dx_w =
-                scaled_bounded_columns(&|col| if col == axis { second_diag[col] } else { 0.0 });
-            let ddx_uw = scaled_bounded_columns(&|col| {
-                if col == axis {
-                    third_diag[col] * u[col]
-                } else {
-                    0.0
-                }
-            });
-            let ddx_vw = scaled_bounded_columns(&|col| {
-                if col == axis {
-                    third_diag[col] * v[col]
-                } else {
-                    0.0
-                }
-            });
-            let dddx_uvw = scaled_bounded_columns(&|col| {
-                if col == axis {
-                    fourth_diag[col] * u[col] * v[col]
-                } else {
-                    0.0
-                }
-            });
-            let ddeta_uw = dx_w.dot(u);
-            let ddeta_vw = dx_w.dot(v);
-            let dddeta_uvw = ddx_vw.dot(u);
-            let second_first_sum =
-                &(&(&ddeta_uv * &deta_w) + &(&ddeta_uw * &deta_v)) + &(&ddeta_vw * &deta_u);
-            let d3w =
-                &(&(w3 * &(&deta_uv * &deta_w)) + &(w2 * &second_first_sum)) + &(w1 * &dddeta_uvw);
-            let d2w_vw = &(w2 * &(&deta_v * &deta_w)) + &(w1 * &ddeta_vw);
-            let d2w_uw = &(w2 * &(&deta_u * &deta_w)) + &(w1 * &ddeta_uw);
-            let dw_w = w1 * &deta_w;
-
-            let mut d3h = xt_diag_x_dense(x_eff.view(), d3w.view())?;
-            add_symmetric_weighted_cross(&mut d3h, &dx_u, &d2w_vw, &x_eff);
-            add_symmetric_weighted_cross(&mut d3h, &dx_v, &d2w_uw, &x_eff);
-            add_symmetric_weighted_cross(&mut d3h, &ddx_uv, &dw_w, &x_eff);
-            add_symmetric_weighted_cross(&mut d3h, &dx_u, &dw_w, &dx_v);
-            if axis_bounded {
-                add_symmetric_weighted_cross(&mut d3h, &dx_w, &d2w_uv, &x_eff);
-                add_symmetric_weighted_cross(&mut d3h, &ddx_uw, &dw_v, &x_eff);
-                add_symmetric_weighted_cross(&mut d3h, &ddx_vw, &dw_u, &x_eff);
-                add_symmetric_weighted_cross(&mut d3h, &dx_u, &dw_v, &dx_w);
-                add_symmetric_weighted_cross(&mut d3h, &dx_v, &dw_u, &dx_w);
-                add_symmetric_weighted_cross(&mut d3h, &dddx_uvw, w, &x_eff);
-                add_symmetric_weighted_cross(&mut d3h, &ddx_uv, w, &dx_w);
-                add_symmetric_weighted_cross(&mut d3h, &ddx_uw, w, &dx_v);
-                add_symmetric_weighted_cross(&mut d3h, &ddx_vw, w, &dx_u);
-            }
-
-            // Bounded diagonal: the third derivative of −(x_bᵀ·score)·b'' plus the
-            // prior's fifth derivative, with D score[s] = −W·dη[s].
-            let d_score_w = -(w * &deta_w);
-            let dd_score_uw = -(w1 * &(&deta_u * &deta_w)) - &(w * &ddeta_uw);
-            let dd_score_vw = -(w1 * &(&deta_v * &deta_w)) - &(w * &ddeta_vw);
-            let ddd_score =
-                -(w2 * &(&deta_uv * &deta_w)) - &(w1 * &second_first_sum) - &(w * &dddeta_uvw);
-            for term in &self.bounded_terms {
-                let col = term.col_idx;
-                let x_b = self.design.column(col);
-                let u_b = u[col];
-                let v_b = v[col];
-                let w_b = if col == axis { 1.0 } else { 0.0 };
-                d3h[[col, col]] -= x_b.dot(&ddd_score) * second_diag[col]
-                    + (x_b.dot(&dd_score_uv) * w_b
-                        + x_b.dot(&dd_score_uw) * v_b
-                        + x_b.dot(&dd_score_vw) * u_b)
-                        * third_diag[col]
-                    + (x_b.dot(&d_score_u) * v_b * w_b
-                        + x_b.dot(&d_score_v) * u_b * w_b
-                        + x_b.dot(&d_score_w) * u_b * v_b)
-                        * fourth_diag[col]
-                    + x_b.dot(&obs.score) * fifth_diag[col] * u_b * v_b * w_b;
-                d3h[[col, col]] += prior_fifth[col] * u_b * v_b * w_b;
-            }
-            axes.push(d3h);
-        }
-        Ok(axes)
-    }
-}
-
-/// `Aᵀ·diag(c)·B + Bᵀ·diag(c)·A` over the rows of two same-shape designs.
-fn add_symmetric_weighted_cross(
-    target: &mut Array2<f64>,
-    a: &Array2<f64>,
-    c: &Array1<f64>,
-    b: &Array2<f64>,
-) {
-    let cols = a.ncols();
-    for i in 0..a.nrows() {
-        let ci = c[i];
-        if ci == 0.0 {
-            continue;
-        }
-        for r in 0..cols {
-            let ar = a[[i, r]];
-            let br = b[[i, r]];
-            for s in 0..cols {
-                target[[r, s]] += ci * (ar * b[[i, s]] + br * a[[i, s]]);
-            }
-        }
+        Ok(self.point(latent)?.hessian_along(directions, &mut Vec::new()))
     }
 }
 
@@ -1069,7 +838,11 @@ impl crate::custom_family::JeffreysThirdInformationDerivative for BoundedLinearF
         d_beta_v_flat: &Array1<f64>,
     ) -> Result<Option<Vec<Array2<f64>>>, String> {
         let latent_beta = &expect_single_block_state(block_states, "bounded linear family")?.beta;
-        if specs.len() != 1 || specs[0].design.ncols() != latent_beta.len() {
+        if specs.len() != 1
+            || [specs[0].design.ncols(), d_beta_u_flat.len(), d_beta_v_flat.len()]
+                .iter()
+                .any(|&width| width != latent_beta.len())
+        {
             return Err(SmoothError::dimension_mismatch(format!(
                 "bounded linear family third information derivative expects one block spec of width {}, got {} spec(s)",
                 latent_beta.len(),
@@ -1077,8 +850,7 @@ impl crate::custom_family::JeffreysThirdInformationDerivative for BoundedLinearF
             ))
             .into());
         }
-        self.joint_hessian_third_directional_all_axes(latent_beta, d_beta_u_flat, d_beta_v_flat)
-            .map(Some)
+        Ok(Some(self.point(latent_beta)?.hessian_along_axes(d_beta_u_flat, d_beta_v_flat)))
     }
 }
 
@@ -1151,11 +923,10 @@ impl BoundedLinearFamily {
     }
 
     /// The rows' misfit `RSS/2φ`, and how many rows carry weight.
-    fn gaussian_misfit(observed: &gam_solve::pirls::LikelihoodRows) -> (f64, f64) {
-        observed
-            .score
+    fn gaussian_misfit(rows: &gam_solve::pirls::LikelihoodRows) -> (f64, f64) {
+        rows.score
             .iter()
-            .zip(&observed.expected)
+            .zip(&rows.expected)
             .filter(|(_, weight)| **weight > 0.0)
             .fold((0.0, 0.0), |(misfit, rows), (score, weight)| {
                 (misfit + 0.5 * score * score / weight, rows + 1.0)
@@ -1190,12 +961,12 @@ impl CustomFamily for BoundedLinearFamily {
             return Ok(None);
         };
         let latent = &expect_single_block_state(block_states, "bounded linear family")?.beta;
-        let (observed, hessian, gradient, _) = rows.evaluation_from_latent(latent)?;
-        let (misfit, rows) = Self::gaussian_misfit(&observed);
+        let point = rows.point(latent)?;
+        let (misfit, rows) = Self::gaussian_misfit(&point.rows);
         Ok(Some(gam_problem::ExactNewtonJointPsiTerms {
             objective_psi: 0.5 * rows - misfit,
-            score_psi: gradient,
-            hessian_psi: -hessian,
+            score_psi: point.gradient(),
+            hessian_psi: -point.hessian_along(&[], &mut Vec::new()),
             hessian_psi_operator: None,
         }))
     }
@@ -1214,11 +985,11 @@ impl CustomFamily for BoundedLinearFamily {
             return Ok(None);
         };
         let latent = &expect_single_block_state(block_states, "bounded linear family")?.beta;
-        let (observed, hessian, gradient, _) = rows.evaluation_from_latent(latent)?;
+        let point = rows.point(latent)?;
         Ok(Some(gam_problem::ExactNewtonJointPsiSecondOrderTerms {
-            objective_psi_psi: Self::gaussian_misfit(&observed).0,
-            score_psi_psi: -gradient,
-            hessian_psi_psi: hessian,
+            objective_psi_psi: Self::gaussian_misfit(&point.rows).0,
+            score_psi_psi: -point.gradient(),
+            hessian_psi_psi: point.hessian_along(&[], &mut Vec::new()),
             hessian_psi_psi_operator: None,
         }))
     }
@@ -1289,7 +1060,7 @@ impl CustomFamily for BoundedLinearFamily {
 
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
         let latent_beta = &expect_single_block_state(block_states, "bounded linear family")?.beta;
-        let (obs, hessian, gradient, prior_loglik) = self.evaluation_from_latent(latent_beta)?;
+        let point = self.point(latent_beta)?;
         // The rows leave out what the coefficients do not enter. The search over `φ` needs its
         // part of the density.
         let log_phi_part = match self.likelihood.resolved_scale().map_err(|e| e.to_string())? {
@@ -1300,10 +1071,10 @@ impl CustomFamily for BoundedLinearFamily {
             _ => 0.0,
         };
         Ok(FamilyEvaluation {
-            log_likelihood: obs.log_likelihood + log_phi_part + prior_loglik,
+            log_likelihood: point.rows.log_likelihood + log_phi_part + point.log_prior(),
             blockworking_sets: vec![BlockWorkingSet::ExactNewton {
-                gradient,
-                hessian: SymmetricMatrix::Dense(hessian),
+                gradient: point.gradient(),
+                hessian: SymmetricMatrix::Dense(point.hessian_along(&[], &mut Vec::new())),
             }],
         })
     }
@@ -1312,9 +1083,7 @@ impl CustomFamily for BoundedLinearFamily {
         &self,
         block_states: &[ParameterBlockState],
     ) -> Result<Option<Array2<f64>>, String> {
-        let latent_beta = &expect_single_block_state(block_states, "bounded linear family")?.beta;
-        let (_, hessian, _, _) = self.evaluation_from_latent(latent_beta)?;
-        Ok(Some(hessian))
+        self.joint_hessian_along(block_states, &[]).map(Some)
     }
 
     fn exact_newton_hessian_directional_derivative(
@@ -1332,146 +1101,19 @@ impl CustomFamily for BoundedLinearFamily {
         block_states: &[ParameterBlockState],
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        let latent_beta = &expect_single_block_state(block_states, "bounded linear family")?.beta;
-        if d_beta_flat.len() != latent_beta.len() {
-            return Err(SmoothError::dimension_mismatch(format!(
-                "bounded linear family directional derivative length mismatch: got {}, expected {}",
-                d_beta_flat.len(),
-                latent_beta.len()
-            ))
-            .into());
-        }
-
-        let (obs, _, _, _, second_diag, third_diag, priorthird) =
-            self.exacthessian_andgradient(latent_beta)?;
-
-        let (_, jac_diag, _, _, _) = self.bounded_term_derivative_data(latent_beta)?;
-        let x_eff = self.effective_design_for_latent(&jac_diag);
-        let deta = x_eff.dot(d_beta_flat);
-        let d_neghess_eta = &obs.observed[1] * &deta;
-
-        let mut dx_eff = Array2::<f64>::zeros(x_eff.raw_dim());
-        for term in &self.bounded_terms {
-            let scale = second_diag[term.col_idx] * d_beta_flat[term.col_idx];
-            if scale != 0.0 {
-                let mut col = dx_eff.column_mut(term.col_idx);
-                col.assign(&self.design.column(term.col_idx));
-                col.mapv_inplace(|v| v * scale);
-            }
-        }
-
-        let mut dhessian = xt_diag_x_dense(x_eff.view(), d_neghess_eta.view())?;
-        let mut wxdx = Array2::<f64>::zeros((x_eff.ncols(), x_eff.ncols()));
-        for i in 0..x_eff.nrows() {
-            let wi = obs.observed[0][i];
-            if wi == 0.0 {
-                continue;
-            }
-            for a in 0..x_eff.ncols() {
-                let xa = x_eff[[i, a]];
-                for b in 0..x_eff.ncols() {
-                    wxdx[[a, b]] += wi * (dx_eff[[i, a]] * x_eff[[i, b]] + xa * dx_eff[[i, b]]);
-                }
-            }
-        }
-        dhessian += &wxdx;
-
-        let d_score = -&obs.observed[0] * &deta;
-        for term in &self.bounded_terms {
-            let score_beta = self.design.column(term.col_idx).dot(&obs.score);
-            let d_score_beta = self.design.column(term.col_idx).dot(&d_score);
-            dhessian[[term.col_idx, term.col_idx]] -= d_score_beta * second_diag[term.col_idx]
-                + score_beta * third_diag[term.col_idx] * d_beta_flat[term.col_idx];
-            dhessian[[term.col_idx, term.col_idx]] +=
-                priorthird[term.col_idx] * d_beta_flat[term.col_idx];
-        }
-
-        Ok(Some(dhessian))
+        self.joint_hessian_along(block_states, &[d_beta_flat]).map(Some)
     }
 
-    /// Exact `D²H[u, v]` of the latent joint Hessian
-    /// `H = Eᵀ·diag(W)·E − diag_b(x_bᵀ·score·b'') + diag_b(P'')`, where `E` scales
-    /// each bounded column by `b'` (#2903). The family keeps the β-independent
-    /// default objective, so the trait's block default would return zeros for a
-    /// Hessian that moves through both the bounded transform and the likelihood
-    /// curvature `W(η)`.
+    /// The family keeps the β-independent default objective, so the trait's block default would
+    /// return zeros for a Hessian that moves through both the bounded transform and the likelihood
+    /// curvature `W(η)` (#2903).
     fn exact_newton_joint_hessiansecond_directional_derivative(
         &self,
         block_states: &[ParameterBlockState],
         d_beta_u_flat: &Array1<f64>,
         d_betav_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        let latent_beta = &expect_single_block_state(block_states, "bounded linear family")?.beta;
-        let p = latent_beta.len();
-        if d_beta_u_flat.len() != p || d_betav_flat.len() != p {
-            return Err(SmoothError::dimension_mismatch(format!(
-                "bounded linear family second directional derivative length mismatch: got {} and {}, expected {p}",
-                d_beta_u_flat.len(),
-                d_betav_flat.len()
-            ))
-            .into());
-        }
-
-        let (obs, _, _, _, second_diag, third_diag, _) =
-            self.exacthessian_andgradient(latent_beta)?;
-        let (_, jac_diag, _, _, _) = self.bounded_term_derivative_data(latent_beta)?;
-        let x_eff = self.effective_design_for_latent(&jac_diag);
-        let deta_u = x_eff.dot(d_beta_u_flat);
-        let deta_v = x_eff.dot(d_betav_flat);
-
-        // The moving effective design: dE[w] scales bounded columns by b''·w, and
-        // d²E[u, v] by b'''·u·v.
-        let scaled_bounded_columns = |scale: &dyn Fn(usize) -> f64| {
-            let mut out = Array2::<f64>::zeros(x_eff.raw_dim());
-            for term in &self.bounded_terms {
-                let factor = scale(term.col_idx);
-                if factor != 0.0 {
-                    let mut col = out.column_mut(term.col_idx);
-                    col.assign(&self.design.column(term.col_idx));
-                    col.mapv_inplace(|value| value * factor);
-                }
-            }
-            out
-        };
-        let dx_u = scaled_bounded_columns(&|col| second_diag[col] * d_beta_u_flat[col]);
-        let dx_v = scaled_bounded_columns(&|col| second_diag[col] * d_betav_flat[col]);
-        let ddx_uv =
-            scaled_bounded_columns(&|col| third_diag[col] * d_beta_u_flat[col] * d_betav_flat[col]);
-        // d²η[u, v] = Σ_b x_b·b''·u_b·v_b.
-        let ddeta_uv = dx_v.dot(d_beta_u_flat);
-
-        let w = &obs.observed[0];
-        let w1 = &obs.observed[1];
-        let w2 = &obs.observed[2];
-        let diag_eta = w2 * &(&deta_u * &deta_v) + w1 * &ddeta_uv;
-        let mut d2h = xt_diag_x_dense(x_eff.view(), diag_eta.view())?;
-        add_symmetric_weighted_cross(&mut d2h, &dx_v, &(w1 * &deta_u), &x_eff);
-        add_symmetric_weighted_cross(&mut d2h, &dx_u, &(w1 * &deta_v), &x_eff);
-        add_symmetric_weighted_cross(&mut d2h, &ddx_uv, w, &x_eff);
-        add_symmetric_weighted_cross(&mut d2h, &dx_u, w, &dx_v);
-
-        // Bounded diagonal: the second derivative of −(x_bᵀ·score)·b'' plus the
-        // prior's fourth derivative, with D score[w] = −W·dη[w].
-        let dd_score_uv = -(w1 * &(&deta_u * &deta_v)) - &(w * &ddeta_uv);
-        let d_score_u = -(w * &deta_u);
-        let d_score_v = -(w * &deta_v);
-        for term in &self.bounded_terms {
-            let col = term.col_idx;
-            let x_b = self.design.column(col);
-            let (_, _, _, _, _, d4b_dtheta4, _) =
-                bounded_latent_derivatives(term.logit(latent_beta[col]), term.min, term.max);
-            let (_, _, _, _, prior_neghess_second_derivative) =
-                bounded_prior_terms(term.logit(latent_beta[col]), &term.prior)?;
-            let u_b = d_beta_u_flat[col];
-            let v_b = d_betav_flat[col];
-            d2h[[col, col]] -= x_b.dot(&dd_score_uv) * second_diag[col]
-                + x_b.dot(&d_score_u) * third_diag[col] * v_b
-                + x_b.dot(&d_score_v) * third_diag[col] * u_b
-                + x_b.dot(&obs.score) * d4b_dtheta4 * u_b * v_b;
-            d2h[[col, col]] += prior_neghess_second_derivative * u_b * v_b;
-        }
-
-        Ok(Some(d2h))
+        self.joint_hessian_along(block_states, &[d_beta_u_flat, d_betav_flat]).map(Some)
     }
 
     /// Every likelihood's rows carry the third derivative of their curvature (#2903).
@@ -1494,9 +1136,11 @@ impl CustomFamily for BoundedLinearFamily {
                 self.offset.clone(),
             ));
         }
-        let offset = self.nonlinear_offset_from_latent(
-            &expect_single_block_state(block_states, "bounded linear family")?.beta,
-        )?;
+        let maps = self.maps(&expect_single_block_state(block_states, "bounded linear family")?.beta)?;
+        let mut offset = self.offset.clone();
+        for term in &self.bounded_terms {
+            offset.scaled_add(maps[term.col_idx][0], &self.design.column(term.col_idx));
+        }
         let x = if spec.design.ncols() == self.designzeroed.ncols() {
             self.designzeroed.clone()
         } else {
@@ -1638,43 +1282,17 @@ impl CustomFamily for BoundedLinearFamily {
             ))
             .into());
         }
-        let (_, jac_diag, _, _, _) = self.bounded_term_derivative_data(&block_states[0].beta)?;
+        let maps = self.maps(&block_states[0].beta)?;
         let mut d_offset = Array1::<f64>::zeros(self.offset.len());
-        let has_drift = self
-            .bounded_terms
-            .iter()
-            .any(|term| jac_diag[term.col_idx] != 0.0 && d_beta[term.col_idx] != 0.0);
-        if !has_drift {
-            return Ok(Some(BlockGeometryDirectionalDerivative {
-                d_design: None,
-                d_offset,
-            }));
-        }
         for term in &self.bounded_terms {
-            let col = term.col_idx;
-            let drift = jac_diag[col] * d_beta[col];
-            if drift != 0.0 {
-                d_offset.scaled_add(drift, &self.design.column(col));
-            }
+            let column = term.col_idx;
+            d_offset.scaled_add(maps[column][1] * d_beta[column], &self.design.column(column));
         }
         Ok(Some(BlockGeometryDirectionalDerivative {
             d_design: None,
             d_offset,
         }))
     }
-}
-
-/// `Xᵀ·diag(w)·X` through the shared streamed symmetric kernel
-/// ([`gam_linalg::faer_ndarray::fast_xt_diag_x`]), which accumulates one
-/// triangle and mirrors it (on every backend), so every Hessian and jet built
-/// here is exactly symmetric and certifies as
-/// [`gam_linalg::roundoff::SymmetricAssembly::Mirrored`] (#4350). Signed `w`
-/// (observed information) is kept exactly: no square root is taken.
-fn xt_diag_x_dense(x: ArrayView2<'_, f64>, w: ArrayView1<'_, f64>) -> Result<Array2<f64>, String> {
-    if x.nrows() != w.len() {
-        return Err(SmoothError::dimension_mismatch("xt_diag_x_dense row mismatch").into());
-    }
-    Ok(gam_linalg::faer_ndarray::fast_xt_diag_x(&x, &w))
 }
 
 /// Where the `ln φ` of a bounded Gaussian fit is searched. `None` when the response is constant up
@@ -1703,7 +1321,7 @@ fn bounded_log_dispersion_domain(
             Some((a, b)) => (a / b).ln(),
             None => term.logit(0.0),
         };
-        let (beta, _, _) = bounded_latent_to_user(centre, term.min, term.max);
+        let [beta, ..] = bounded_map(centre, term.min, term.max);
         residual.scaled_add(-beta, &design.column(term.col_idx));
     }
     let rows = weights.iter().filter(|weight| **weight > 0.0).count() as f64;
@@ -1913,7 +1531,7 @@ fn certified_bounded_posterior_covariance(
     precision: &Array2<f64>,
     label: &'static str,
 ) -> Result<Array2<f64>, EstimationError> {
-    // Every bounded precision is `xt_diag_x_dense` (mirrored) plus diagonal
+    // Every bounded precision is `hessian_along` (mirrored) plus diagonal
     // prior and bounded-curvature terms, scaled by φ, plus declared penalties
     // (exact-symmetry contract), and pushed through diagonal Jacobian scalings
     // that divide row `i` and column `i` in the same step, so both triangles
@@ -2223,21 +1841,18 @@ fn fit_bounded_term_collection_with_design(
     );
 
     let latent_beta = fit.block_states[0].beta.clone();
-    let (beta_user_internal, jac_diag) = family_adapter
-        .user_beta_and_jacobian(&latent_beta)
-        .map_err(EstimationError::InvalidInput)?;
-    let beta_user = conditioning.backtransform_beta(&beta_user_internal);
-
-    // `eta_state` is read at unit dispersion (working weights on the unscaled
+    // `point` is read at unit dispersion (working weights on the unscaled
     // contract); the precision is the fitted curvature lifted back
     // to unit dispersion, so a bounded prior's log-density keeps the weight the
     // fit gave it.
-    let (eta_state, _, _, _) = family_adapter
-        .evaluation_from_latent(&latent_beta)
-        .map_err(EstimationError::InvalidInput)?;
-    let (_, h_fit, _, _) = fit_adapter
-        .evaluation_from_latent(&latent_beta)
-        .map_err(EstimationError::InvalidInput)?;
+    let point = family_adapter.point(&latent_beta).map_err(EstimationError::InvalidInput)?;
+    let h_fit = fit_adapter
+        .point(&latent_beta)
+        .map_err(EstimationError::InvalidInput)?
+        .hessian_along(&[], &mut Vec::new());
+    let beta_user_internal: Array1<f64> = point.maps.iter().map(|map| map[0]).collect();
+    let jac_diag: Array1<f64> = point.maps.iter().map(|map| map[1]).collect();
+    let beta_user = conditioning.backtransform_beta(&beta_user_internal);
     let s_lambda_internal = bounded_penalty_sum(&fit_penalties, &lambdas, p_fit);
     let mut latent_precision = h_fit * fit_phi;
     latent_precision += &s_lambda_internal;
@@ -2301,12 +1916,9 @@ fn fit_bounded_term_collection_with_design(
     // quadratic form unchanged, and a latent shrinkage ridge reads the latent
     // coordinate it is centred on.
     let penalty_term = latent_beta.dot(&s_lambda_internal.dot(&latent_beta));
-    let eta = family_adapter
-        .linear_predictor(&latent_beta)
-        .map_err(EstimationError::InvalidInput)?;
     let deviance = gam_solve::pirls::calculate_deviance_from_eta(
         y,
-        &eta,
+        &point.eta,
         &glm_likelihood,
         &glm_likelihood.spec.link,
         weights,
@@ -2346,7 +1958,7 @@ fn fit_bounded_term_collection_with_design(
     let standard_deviation = dispersion.phi().sqrt();
     let (log_likelihood, log_likelihood_normalization) = gam_solve::pirls::fitted_log_likelihood(
         y,
-        eta.view(),
+        point.eta.view(),
         &glm_likelihood,
         standard_deviation,
         weights,
@@ -2427,13 +2039,11 @@ fn fit_bounded_term_collection_with_design(
         penalized_hessian: penalized_hessian.clone().into(),
         constrained_posterior: None,
         working: Some(gam_solve::estimate::WorkingGeometry {
-            weights: eta_state.expected,
-            response: eta_state.response,
+            weights: point.rows.expected,
+            response: point.rows.response,
         }),
     });
-    let max_abs_eta = eta
-        .iter()
-        .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    let max_abs_eta = point.eta.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
     Ok(FittedTermCollection {
         fit: {
             let inf = FitInference {

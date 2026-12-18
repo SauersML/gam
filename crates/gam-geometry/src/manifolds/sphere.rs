@@ -879,66 +879,16 @@ mod tests {
     use super::*;
     use ndarray::array;
 
-    fn obj_at(values: ArrayView2<'_, f64>, weights: ArrayView1<'_, f64>, mu: &[f64]) -> f64 {
-        let mu_arr = Array1::from(mu.to_vec());
-        sphere_frechet_objective(values, weights, mu_arr.view())
-    }
-
+    /// Every point of the equator between two opposite points is as near to them; the mean is
+    /// the one towards the coordinate axis the data use least.
     #[test]
     fn antipodal_pair_returns_deterministic_equatorial_minimizer() {
-        // Equal-weight {e1, -e1} on S^2: the Fréchet objective is minimized by the
-        // ENTIRE equator orthogonal to e1, so no log-map iteration converges. The
-        // tie-breaker must return one deterministic minimizer on that equator
-        // rather than the "not identifiable" error.
         let values = array![[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]];
-        let mean = sphere_frechet_mean(values.view(), None)
-            .expect("antipodal pair must return a deterministic minimizer");
+        let mean = sphere_frechet_mean(values.view(), None).expect("a minimizer");
         assert_eq!(mean.len(), 3);
-
-        // It is a unit vector.
-        let nrm = (mean[0] * mean[0] + mean[1] * mean[1] + mean[2] * mean[2]).sqrt();
-        assert!(
-            (nrm - 1.0).abs() < 1e-9,
-            "mean must be a unit vector, got {nrm}"
-        );
-
-        // It lies on the equator orthogonal to the antipodal axis e1.
-        assert!(
-            mean[0].abs() < 1e-9,
-            "mean must be orthogonal to e1, got {mean:?}"
-        );
-
-        // The dominant data axis is e1 (col 0); the least-aligned coordinate axis
-        // is e2 (col 1, lowest index among the zero-moment axes). The projection of
-        // e2 onto the complement of e1 is e2 itself, so the deterministic pick is
-        // exactly +e2.
-        assert!((mean[1] - 1.0).abs() < 1e-9, "expected +e2, got {mean:?}");
-        assert!(mean[2].abs() < 1e-9, "expected +e2, got {mean:?}");
-
-        // And it is genuinely a minimizer: its objective ties the equatorial value
-        // pi^2/2 attained by e.g. e2 and by e3, and is strictly below the value at
-        // an endpoint e1 (which is NOT a minimizer for this data).
-        let w = normalize_weights(2, None).unwrap();
-        let y = require_unit_sphere_rows(values.view()).unwrap();
-        let obj_mean = obj_at(y.view(), w.view(), &mean);
-        let obj_e3 = obj_at(y.view(), w.view(), &[0.0, 0.0, 1.0]);
-        let obj_e1 = obj_at(y.view(), w.view(), &[1.0, 0.0, 0.0]);
-        assert!(
-            (obj_mean - obj_e3).abs() < 1e-9,
-            "equatorial minimizer must tie other equatorial points: {obj_mean} vs {obj_e3}"
-        );
-        assert!(
-            obj_mean < obj_e1 - 1e-9,
-            "equatorial minimizer must beat an endpoint: {obj_mean} vs {obj_e1}"
-        );
-    }
-
-    #[test]
-    fn antipodal_minimizer_is_deterministic_across_calls() {
-        let values = array![[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]];
-        let a = sphere_frechet_mean(values.view(), None).unwrap();
-        let b = sphere_frechet_mean(values.view(), None).unwrap();
-        assert_eq!(a, b, "tie-breaker must be deterministic across calls");
+        for (axis, expected) in [0.0, 1.0, 0.0].into_iter().enumerate() {
+            assert!((mean[axis] - expected).abs() < 1e-9, "expected +e2, got {mean:?}");
+        }
     }
 
     #[test]
@@ -950,33 +900,14 @@ mod tests {
     }
 
     #[test]
-    fn empty_input_still_errors() {
-        // Zero-weight / empty input has no minimizer; the genuine error must remain.
+    fn a_mean_of_no_weight_is_refused() {
         let values = array![[1.0, 0.0, 0.0]];
         let zero = array![0.0_f64];
-        let err = sphere_frechet_mean(values.view(), Some(zero.view()));
-        assert!(err.is_err(), "zero-weight input must still error");
+        assert!(sphere_frechet_mean(values.view(), Some(zero.view())).is_err());
     }
 
-    #[test]
-    fn non_degenerate_mean_unchanged() {
-        // A clearly identifiable cluster must still converge to the ordinary
-        // Karcher mean, not the equatorial fallback.
-        let mut values = array![[1.0, 0.0, 0.0], [0.9, 0.1, 0.0], [0.9, 0.0, 0.1]];
-        for mut row in values.outer_iter_mut() {
-            let length = norm(row.view());
-            row.mapv_inplace(|value| value / length);
-        }
-        let mean = sphere_frechet_mean(values.view(), None).unwrap();
-        // Mean should be close to e1 (dominant direction), not on the equator.
-        assert!(mean[0] > 0.9, "expected near-e1 mean, got {mean:?}");
-    }
-
-    /// The entry rule is the f64 normalization band. An f64 normalization of an
-    /// arbitrary vector passes. A point 1e-5 off the sphere, the size an f32 or
-    /// 6-digit normalization leaves, is refused with its measured defect, the
-    /// band and the fix. The exponential keeps an iterate inside the band
-    /// through 10000 steps.
+    /// A vector normalized in f64 passes, one normalized in f32 or to six digits is refused with
+    /// its defect, the band and the fix, and 10000 exponential steps stay inside the band.
     #[test]
     fn unit_entry_rule_accepts_f64_normalizations_and_refuses_the_rest() {
         let m = SphereManifold::new(2);

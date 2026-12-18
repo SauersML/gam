@@ -177,68 +177,34 @@ mod validate_blockspec_tests {
         }
     }
 
+    /// gam#2667: a specification that is wrong at every theta is refused by a
+    /// structural variant, never by one the outer search steps away from.
     #[test]
-    fn a_duplicate_block_name_refuses_with_a_structural_variant_2667() {
-        // Two blocks with the same name is wrong at EVERY theta, so it must
-        // arrive as a structural variant and NOT as something
-        // `is_trial_point_infeasible()` invites the outer search to step away
-        // from. This used to be `.into()`d to text at the `return`, after
-        // which the blanket `From<String>` could only guess it back as
-        // `TrialPointRefused`: fatal, graded recoverable (gam#2667).
-        let error = super::validate_blockspec_consistency(&[block("dup"), block("dup")])
+    fn a_wrong_block_specification_refuses_with_a_structural_variant_2667() {
+        let duplicate = super::validate_blockspec_consistency(&[block("dup"), block("dup")])
             .expect_err("duplicate block names must be refused");
+        assert!(matches!(duplicate, CustomFamilyError::ConstraintViolation { .. }));
+        assert!(!duplicate.is_trial_point_infeasible());
         assert!(
-            matches!(error, CustomFamilyError::ConstraintViolation { .. }),
-            "a duplicate block name is structural, got: {error:?}"
+            duplicate.to_string().contains("duplicate parameter block name"),
+            "{duplicate}"
         );
-        assert!(
-            !error.is_trial_point_infeasible(),
-            "a refusal true at every theta must not be graded rho-local: {error}"
-        );
-        assert!(
-            error.to_string().contains("duplicate parameter block name"),
-            "the reason must survive the typed return: {error}"
-        );
-    }
 
-    #[test]
-    fn a_dimension_mismatch_refuses_with_a_structural_variant_2667() {
-        let mut spec = block("b0");
-        spec.offset = array![0.0, 0.0, 0.0];
-        let error = super::validate_blockspec_consistency(&[spec])
-            .expect_err("an offset/design row mismatch must be refused");
-        assert!(
-            matches!(error, CustomFamilyError::DimensionMismatch { .. }),
-            "an offset length mismatch is structural, got: {error:?}"
-        );
-        assert!(!error.is_trial_point_infeasible(), "{error}");
-    }
-
-    #[test]
-    fn a_nullspace_dims_length_mismatch_refuses_instead_of_falling_back() {
-        // A declared nullity list whose length disagrees with the penalty list
-        // used to pass validation and be silently ignored by the penalty-root
-        // assembly (`declared = len == penalties.len()`), so the structural
-        // nullities the caller supplied were replaced by eigenvalue rank
-        // detection without a word.
-        let mut spec = block("b0");
-        spec.nullspace_dims = vec![1];
-        let error = super::validate_blockspec_consistency(&[spec])
-            .expect_err("a nullspace_dims/penalties length mismatch must be refused");
-        assert!(
-            matches!(error, CustomFamilyError::DimensionMismatch { .. }),
-            "a nullspace_dims length mismatch is structural, got: {error:?}"
-        );
-        assert!(
-            error.to_string().contains("nullspace_dims length 1"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn consistent_specs_still_report_their_penalty_counts() {
-        let counts = super::validate_blockspec_consistency(&[block("a"), block("b")])
-            .expect("distinct, dimensionally consistent blocks must validate");
-        assert_eq!(counts, vec![0, 0]);
+        let mut long_offset = block("b0");
+        long_offset.offset = array![0.0, 0.0, 0.0];
+        // A nullity list that disagrees with the penalty list is refused and
+        // not replaced by eigenvalue rank detection.
+        let mut extra_nullity = block("b0");
+        extra_nullity.nullspace_dims = vec![1];
+        for (spec, words) in [(long_offset, "offset"), (extra_nullity, "nullspace_dims length 1")] {
+            let error = super::validate_blockspec_consistency(&[spec])
+                .expect_err("a length mismatch must be refused");
+            assert!(
+                matches!(error, CustomFamilyError::DimensionMismatch { .. }),
+                "a length mismatch is structural, got: {error:?}"
+            );
+            assert!(!error.is_trial_point_infeasible(), "{error}");
+            assert!(error.to_string().contains(words), "{error}");
+        }
     }
 }

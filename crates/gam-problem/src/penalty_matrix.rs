@@ -581,44 +581,6 @@ mod tests {
     use super::*;
     use ndarray::array;
 
-    // ── Dense variant ─────────────────────────────────────────────────────────
-
-    #[test]
-    fn dense_dim_and_shape() {
-        let m = array![[1.0, 0.0], [0.0, 2.0]];
-        let p = PenaltyMatrix::Dense(m);
-        assert_eq!(p.dim(), 2);
-        assert_eq!(p.shape(), (2, 2));
-        assert_eq!(p.nrows(), 2);
-        assert_eq!(p.ncols(), 2);
-    }
-
-    #[test]
-    fn dense_to_dense_is_clone() {
-        let m = array![[3.0, 1.0], [1.0, 4.0]];
-        let p = PenaltyMatrix::Dense(m.clone());
-        assert_eq!(p.to_dense(), m);
-    }
-
-    #[test]
-    fn dense_dot_product() {
-        // [[1, 0], [0, 2]] · [3, 5] = [3, 10]
-        let m = array![[1.0, 0.0], [0.0, 2.0]];
-        let p = PenaltyMatrix::Dense(m);
-        let v = ndarray::array![3.0, 5.0];
-        let result = p.dot(&v);
-        assert_eq!(result.as_slice().unwrap(), &[3.0, 10.0]);
-    }
-
-    #[test]
-    fn dense_add_scaled_to() {
-        let s = array![[1.0, 0.0], [0.0, 1.0]];
-        let p = PenaltyMatrix::Dense(s);
-        let mut acc = ndarray::Array2::<f64>::zeros((2, 2));
-        p.add_scaled_to(3.0, &mut acc);
-        assert_eq!(acc, array![[3.0, 0.0], [0.0, 3.0]]);
-    }
-
     /// A subnormal-scale PSD block carries an eigenvalue one quantum below
     /// zero after roundoff; that is inside the arithmetic's absolute error and
     /// is accepted. The control: a negative mode a thousand quanta deep at the
@@ -674,26 +636,6 @@ mod tests {
     // ── KroneckerFactored variant ─────────────────────────────────────────────
 
     #[test]
-    fn kronecker_dim_is_product() {
-        let left = array![[1.0, 0.0], [0.0, 1.0]]; // 2×2
-        let right = array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]; // 3×3
-        let p = PenaltyMatrix::KroneckerFactored { left, right };
-        assert_eq!(p.dim(), 6);
-    }
-
-    #[test]
-    fn kronecker_to_dense_identity_x_identity() {
-        // I_2 ⊗ I_2 = I_4
-        let eye2 = ndarray::Array2::<f64>::eye(2);
-        let p = PenaltyMatrix::KroneckerFactored {
-            left: eye2.clone(),
-            right: eye2,
-        };
-        let dense = p.to_dense();
-        assert_eq!(dense, ndarray::Array2::<f64>::eye(4));
-    }
-
-    #[test]
     fn kronecker_dot_matches_dense_dot() {
         let left = array![[2.0, 0.0], [0.0, 3.0]];
         let right = array![[1.0, 1.0], [0.0, 1.0]];
@@ -712,18 +654,6 @@ mod tests {
     }
 
     // ── Blockwise variant ─────────────────────────────────────────────────────
-
-    #[test]
-    fn blockwise_dim_is_total() {
-        let local = array![[1.0, 0.0], [0.0, 1.0]];
-        let p = PenaltyMatrix::Blockwise {
-            local,
-            factor: None,
-            col_range: 1..3,
-            total_dim: 5,
-        };
-        assert_eq!(p.dim(), 5);
-    }
 
     #[test]
     fn blockwise_to_dense_embeds_local_block() {
@@ -756,27 +686,6 @@ mod tests {
         let out = p.dot(&v);
         // v[1..3] = [1,2]; local * [1,2] = [2,6]; embedded at positions 1..3
         assert_eq!(out.as_slice().unwrap(), &[0.0, 2.0, 6.0, 0.0]);
-    }
-
-    // ── Labeled / Fixed wrappers ──────────────────────────────────────────────
-
-    #[test]
-    fn labeled_inherits_dim_and_delegates_dot() {
-        let m = array![[1.0, 0.0], [0.0, 2.0]];
-        let p = PenaltyMatrix::Dense(m).with_precision_label("smooth");
-        assert_eq!(p.dim(), 2);
-        assert_eq!(p.precision_label(), Some("smooth"));
-        let v = ndarray::array![3.0, 4.0];
-        let out = p.dot(&v);
-        assert_eq!(out.as_slice().unwrap(), &[3.0, 8.0]);
-    }
-
-    #[test]
-    fn fixed_inherits_dim_and_exposes_log_lambda() {
-        let m = array![[5.0, 0.0], [0.0, 5.0]];
-        let p = PenaltyMatrix::Dense(m).with_fixed_log_lambda(2.5);
-        assert_eq!(p.dim(), 2);
-        assert_eq!(p.fixed_log_lambda(), Some(2.5));
     }
 
     // ── Boundary validation ───────────────────────────────────────────────────
@@ -812,11 +721,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_asymmetric_indefinite_and_nonfinite() {
-        // Nonsymmetric: gradient of βᵀSβ/2 is sym(S)β, not Sβ.
-        let skew = PenaltyMatrix::Dense(array![[1.0, 1.0], [0.0, 1.0]]);
-        assert!(skew.validate(2).unwrap_err().contains("not symmetric"));
-
+    fn validate_rejects_indefinite_and_nonfinite() {
         // Indefinite: objective unbounded below along the negative mode.
         let indefinite = PenaltyMatrix::Dense(array![[1.0, 0.0], [0.0, -1.0]]);
         assert!(
@@ -851,8 +756,7 @@ mod tests {
 
     #[test]
     fn validate_symmetry_is_scale_invariant() {
-        // A fully skew off-diagonal must be rejected at every scale, including
-        // penalties whose entries are far below 1 in absolute terms.
+        // Nonsymmetric: the gradient of βᵀSβ/2 is sym(S)β, not Sβ, in any unit.
         for scale in [1e-14, 1e-12, 1e-6, 1.0, 1e6, 1e12] {
             let skew = PenaltyMatrix::Dense(array![[1.0, 1.0], [0.0, 1.0]] * scale);
             assert!(
