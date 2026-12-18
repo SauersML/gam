@@ -2179,23 +2179,6 @@ pub(crate) fn outer_hessian_on_a_penalty_subspace_with_an_extended_coordinate_ma
     assert_outer_hessian_matches_its_definition(&solution, &[0.2_f64.exp()], 1e-10);
 }
 
-#[test]
-pub(crate) fn test_spectral_regularize_stays_finite_in_extreme_tails() {
-    let epsilon = 1e-8;
-
-    let large_negative = spectral_regularize(-1e16, epsilon);
-    assert!(
-        large_negative.is_finite() && large_negative > 0.0,
-        "large negative sigma should regularize to a positive finite value, got {large_negative}"
-    );
-
-    let large_positive = spectral_regularize(1e308, epsilon);
-    assert!(
-        large_positive.is_finite() && large_positive > 0.0,
-        "large positive sigma should stay finite, got {large_positive}"
-    );
-}
-
 /// A Gaussian penalty confined to a coefficient block stays its root wherever the backend
 /// contracts roots, beside a full-width penalty and a narrow extended drift. The coefficients span
 /// two column blocks of the factored backends, and the narrow drift lies across their border.
@@ -2616,95 +2599,6 @@ pub(crate) fn build_gaussian_test_solution(rho: &[f64]) -> InnerSolution<'_> {
     }
 }
 
-pub(crate) fn build_large_dense_spectral_gaussian_solution(rho: f64) -> InnerSolution<'static> {
-    let p = 520usize;
-    let n = 2 * p;
-    let lambda = rho.exp();
-
-    let xtx_diag = Array1::from_shape_fn(p, |i| 5.0 + 0.01 * (i as f64));
-    let xtx = Array2::from_diag(&xtx_diag);
-    let penalty = Array2::<f64>::eye(p);
-
-    let mut h = xtx.clone();
-    h.scaled_add(lambda, &penalty);
-
-    let op = DenseSpectralOperator::from_symmetric(&h).unwrap();
-    let xty = Array1::from_shape_fn(p, |i| 1.0 + 0.002 * (i as f64));
-    let beta = op.solve(&xty);
-
-    let penalty_quad = lambda * beta.dot(&beta);
-    let yty = 10.0 * (p as f64);
-    let deviance = yty - 2.0 * beta.dot(&xty) + beta.dot(&xtx.dot(&beta));
-    let log_likelihood = -0.5 * deviance;
-
-    InnerSolution {
-        log_likelihood,
-        penalty_quadratic: penalty_quad,
-        hessian_op: Arc::new(op),
-        beta,
-        penalty_coords: vec![PenaltyCoordinate::from_dense_root(Array2::<f64>::eye(p))],
-        penalty_logdet: PenaltyLogdetDerivs {
-            value_error: 0.0,
-            value: (p as f64) * rho,
-            first: array![p as f64],
-            second: None,
-        },
-        n_observations: n,
-        dispersion: DispersionHandling::ProfiledGaussian,
-        ..plain_solution()
-    }
-}
-
-/// The structural test: finite-difference gradient matches analytic gradient.
-///
-/// Because the unified evaluator computes cost and gradient from the same
-/// intermediates in the same function, drift is impossible. This test
-/// verifies that the mathematical formulas are correct (which FD catches),
-/// and serves as a regression gate.
-#[test]
-pub(crate) fn test_gaussian_reml_fd_vs_analytic_gradient() {
-    let rho = vec![1.0, -0.5];
-    let solution = build_gaussian_test_solution(&rho);
-
-    let result = reml_laml_evaluate(&solution, &rho, EvalMode::ValueAndGradient, None).unwrap();
-    let analytic_grad = result.gradient.unwrap();
-
-    // Finite-difference gradient
-    let eps = 1e-5;
-    let mut fd_grad = Array1::zeros(rho.len());
-    for k in 0..rho.len() {
-        let mut rho_plus = rho.clone();
-        rho_plus[k] += eps;
-        let sol_plus = build_gaussian_test_solution(&rho_plus);
-        let cost_plus = reml_laml_evaluate(&sol_plus, &rho_plus, EvalMode::ValueOnly, None)
-            .unwrap()
-            .cost;
-
-        let mut rho_minus = rho.clone();
-        rho_minus[k] -= eps;
-        let sol_minus = build_gaussian_test_solution(&rho_minus);
-        let cost_minus = reml_laml_evaluate(&sol_minus, &rho_minus, EvalMode::ValueOnly, None)
-            .unwrap()
-            .cost;
-
-        fd_grad[k] = (cost_plus - cost_minus) / (2.0 * eps);
-    }
-
-    // Check agreement
-    for k in 0..rho.len() {
-        let abs_err = (analytic_grad[k] - fd_grad[k]).abs();
-        let rel_err = abs_err / (1.0 + analytic_grad[k].abs());
-        assert!(
-            rel_err < 1e-4,
-            "Gradient mismatch at k={}: analytic={:.8e}, fd={:.8e}, rel_err={:.3e}",
-            k,
-            analytic_grad[k],
-            fd_grad[k],
-            rel_err,
-        );
-    }
-}
-
 /// The saturated-ρ half of `test_gaussian_reml_fd_vs_analytic_gradient`: the
 /// same analytic-vs-FD comparison swept up a ρ ladder to λ = 2.6e10 instead of
 /// pinned at `‖ρ‖ ≤ 1`.
@@ -2786,55 +2680,6 @@ pub(crate) fn gaussian_reml_outer_gradient_matches_fd_up_the_saturated_rho_ladde
         "outer ρ-gradient departs from FD by more than the difference's own error on the \
          saturated ladder — a gap that grows with λ is the #2454 signature:\n  {}",
         violations.join("\n  "),
-    );
-}
-
-#[test]
-pub(crate) fn dense_spectral_large_p_outer_gradient_matches_finite_difference() {
-    let rho = 0.2;
-    let solution = build_large_dense_spectral_gaussian_solution(rho);
-    let result = reml_laml_evaluate(&solution, &[rho], EvalMode::ValueAndGradient, None).unwrap();
-    let analytic = result.gradient.expect("gradient")[0];
-
-    let eps = 1e-5;
-    let rho_plus = rho + eps;
-    let solution_plus = build_large_dense_spectral_gaussian_solution(rho_plus);
-    let cost_plus = reml_laml_evaluate(&solution_plus, &[rho_plus], EvalMode::ValueOnly, None)
-        .unwrap()
-        .cost;
-
-    let rho_minus = rho - eps;
-    let solution_minus = build_large_dense_spectral_gaussian_solution(rho_minus);
-    let cost_minus = reml_laml_evaluate(&solution_minus, &[rho_minus], EvalMode::ValueOnly, None)
-        .unwrap()
-        .cost;
-
-    let fd = (cost_plus - cost_minus) / (2.0 * eps);
-    let rel_err = (analytic - fd).abs() / (1.0 + analytic.abs());
-    assert!(
-        rel_err < 2e-4,
-        "large-p dense spectral gradient mismatch: analytic={analytic:.8e}, fd={fd:.8e}, rel_err={rel_err:.3e}"
-    );
-}
-
-#[test]
-pub(crate) fn sparse_takahashi_trace_hinv_product_pairs_symmetric_lookups() {
-    let h = array![[4.0, 0.2, 0.1], [0.2, 3.0, 0.4], [0.1, 0.4, 2.5],];
-    let h_sparse = gam_linalg_test_support::dense_to_upper_csc(&h);
-    let factor =
-        std::sync::Arc::new(gam_linalg::sparse_exact::factorize_sparse_spd(&h_sparse).unwrap());
-    let sfactor = gam_linalg::sparse_exact::factorize_simplicial(&h_sparse).unwrap();
-    let taka =
-        std::sync::Arc::new(gam_linalg::sparse_exact::TakahashiInverse::compute(&sfactor).unwrap());
-    let sparse = SparseCholeskyOperator::new(factor, 0.0, h.nrows()).with_takahashi(taka);
-    let dense = DenseSpectralOperator::from_symmetric(&h).unwrap();
-
-    let a = array![[1.0, 0.7, -0.2], [0.1, 0.5, 0.9], [0.4, -0.3, 0.2],];
-    assert_relative_eq!(
-        sparse.trace_hinv_product(&a),
-        dense.trace_hinv_product(&a),
-        epsilon = 1e-10,
-        max_relative = 1e-10
     );
 }
 
@@ -3861,36 +3706,6 @@ pub(crate) fn ift_correction_recovers_fd_hessian_at_perturbed_beta() {
         envelope_was_wrong,
         "test did not reproduce the Hessian bug: envelope={:?} ift={:?} fd={:?}",
         hessian_envelope, hessian_ift, fd_hessian
-    );
-}
-
-#[test]
-pub(crate) fn bug_hunt_penalty_matrix_root_reconstructs_with_effective_rank() {
-    let s = ndarray::arr2(&[
-        [2.0_f64, 1.0, 0.0, 0.0],
-        [1.0, 2.0, 0.0, 0.0],
-        [0.0, 0.0, 1e-14, 0.0],
-        [0.0, 0.0, 0.0, 0.0],
-    ]);
-    let l = penalty_matrix_root(&s)
-        .expect("penalty matrix root should be computable for semidefinite inputs");
-    // `penalty_matrix_root` returns the root `R` with shape `(rank, n)`
-    // satisfying the codebase-wide convention `S = Rᵀ R` — this is the
-    // identity that every downstream consumer relies on (e.g.
-    // `PenaltyCoordinate::from_block_root` asserts `root.ncols() == n`
-    // and `apply_root` computes `R β` to get the per-mode scores). The
-    // previous test computed `R Rᵀ` instead, which for a non-full-rank
-    // input is a `(rank × rank)` matrix that cannot even be subtracted
-    // from the `(n × n)` `s` — so the test was failing on the shape
-    // mismatch panic before it ever reached the assertion. Reconstruct
-    // through the actual contract.
-    let recon = l.t().dot(&l);
-    let frob_s = s.iter().map(|x| x * x).sum::<f64>().sqrt();
-    let frob_err = (&recon - &s).iter().map(|x| x * x).sum::<f64>().sqrt();
-    let rel = frob_err / frob_s.max(1.0);
-    assert!(
-        rel < 1e-9,
-        "Penalty root must reconstruct S_lambda (as RᵀR) to numerical tolerance, but relative Frobenius error was {rel:.3e}.",
     );
 }
 

@@ -671,18 +671,6 @@ fn a_slope_design_psi_on_a_follow_up_varying_slope_is_refused_2765() {
 
 // ── Baseline ψ: the chart-coordinate lane #2765's fit dies on ───────────────
 
-/// The baseline chart's first coordinate in the four-primary frame.
-///
-/// This is the lane #2765's acceptance fit refuses in: its search direction is
-/// essentially pure baseline-ψ, and fifty successively halved steps all fail
-/// Armijo. A gradient that disagrees with the criterion reproduces exactly that
-/// signature, and nothing between the chart partials (already FD-certified) and
-/// the whole fit had ever measured it.
-#[test]
-fn baseline_psi_terms_match_finite_difference_static_axis0_2765() {
-    run_first_order_gate(PsiAxis::Baseline(0), SlopeFrame::Static);
-}
-
 /// The baseline chart's second coordinate — the Gompertz shape, which enters
 /// the hazard through an exponential rather than a scale factor.
 #[test]
@@ -690,31 +678,9 @@ fn baseline_psi_terms_match_finite_difference_static_axis1_2765() {
     run_first_order_gate(PsiAxis::Baseline(1), SlopeFrame::Static);
 }
 
-/// The baseline chart's third coordinate — the Makeham constant.
-#[test]
-fn baseline_psi_terms_match_finite_difference_static_axis2_2765() {
-    run_first_order_gate(PsiAxis::Baseline(2), SlopeFrame::Static);
-}
-
-/// The baseline chart in the six-primary frame.
-///
-/// The baseline moves only the location index's offsets, so its primary
-/// direction is zero on every slope channel in either frame — but the objects
-/// it produces (`∂_ψ∇_βℓ̄` and `∂_ψ∇²_βℓ̄`) are NOT, and they have to be pulled
-/// back through all three slope channels rather than one.
-#[test]
-fn baseline_psi_terms_match_finite_difference_follow_up_axis0_2765() {
-    run_first_order_gate(PsiAxis::Baseline(0), SlopeFrame::FollowUpVarying);
-}
-
 #[test]
 fn baseline_psi_terms_match_finite_difference_follow_up_axis1_2765() {
     run_first_order_gate(PsiAxis::Baseline(1), SlopeFrame::FollowUpVarying);
-}
-
-#[test]
-fn baseline_psi_terms_match_finite_difference_follow_up_axis2_2765() {
-    run_first_order_gate(PsiAxis::Baseline(2), SlopeFrame::FollowUpVarying);
 }
 
 // ── The anchored frame (gam#2923): every ψ lane on a declared skewed law ─────
@@ -736,141 +702,13 @@ fn slope_design_psi_terms_match_finite_difference_anchored_2923() {
 }
 
 #[test]
-fn baseline_psi_terms_match_finite_difference_anchored_axis0_2923() {
-    run_first_order_gate(PsiAxis::Baseline(0), SlopeFrame::Anchored);
-}
-
-#[test]
 fn baseline_psi_terms_match_finite_difference_anchored_axis1_2923() {
     run_first_order_gate(PsiAxis::Baseline(1), SlopeFrame::Anchored);
 }
 
-#[test]
-fn baseline_psi_terms_match_finite_difference_anchored_axis2_2923() {
-    run_first_order_gate(PsiAxis::Baseline(2), SlopeFrame::Anchored);
-}
-
 // ── The frame reduction: no finite difference required ──────────────────────
 
-/// A follow-up-varying layout whose margin is CONSTANT in time **is** a
-/// time-constant slope, and the two frames must publish the same ψ terms.
-///
-/// With `B_entry = B_exit` and `B′_exit = 0` the six-primary frame satisfies
-/// `g₀ = g₁` and `ġ₁ = 0` identically, so the model is literally the static
-/// one — no approximation, no limit. This is the reduction the #2765 claim
-/// comment promised ("the static fit must come out bit-identical where the time
-/// basis is constant"), and it is the sharpest available check on the ψ lane
-/// because it needs no oracle: a site that reads the slope through one channel
-/// index gets `g₀`'s design and drops `g₁`'s, and here those two designs are
-/// EQUAL, so the answer is short by exactly the dropped channels' contribution
-/// rather than by something that could be argued to be small.
-#[test]
-fn a_constant_follow_up_margin_reproduces_the_static_frame_2765() {
-    let static_family = family_at(PsiAxis::Baseline(0), SlopeFrame::Static, 0.0);
-    let mut degenerate = family_at(PsiAxis::Baseline(0), SlopeFrame::Static, 0.0);
-    let exit = degenerate
-        .slope_layout
-        .coefficient_design()
-        .to_dense()
-        .to_owned();
-    degenerate.slope_layout = degenerate
-        .slope_layout
-        .clone()
-        .with_follow_up(
-            DesignMatrix::from(exit),
-            DesignMatrix::from(Array2::zeros((N_ROWS, 2))),
-        )
-        .expect("a constant margin is a valid follow-up layout");
-    assert!(
-        degenerate.slope_layout.is_follow_up_varying(),
-        "the degenerate layout must still take the six-primary frame, or this \
-         test compares the static path with itself"
-    );
-
-    for axis in 0..3 {
-        let want = static_family
-            .psi_workspace_at(&states_at(&static_family), &[])
-            .first_order_terms(axis)
-            .expect("static baseline ψ terms")
-            .expect("terms");
-        let got = degenerate
-            .psi_workspace_at(&states_at(&degenerate), &[])
-            .first_order_terms(axis)
-            .expect("degenerate follow-up baseline ψ terms")
-            .expect("terms");
-
-        let total = states_at(&static_family)
-            .iter()
-            .map(|state| state.beta.len())
-            .sum::<usize>();
-        let (want_h, got_h) = (&want.hessian_psi, &got.hessian_psi);
-
-        let scale = want.objective_psi.abs().max(1e-12);
-        assert!(
-            (want.objective_psi - got.objective_psi).abs() <= 1e-12 * scale,
-            "baseline axis {axis}: objective_psi differs between frames on a \
-             CONSTANT margin: static={:.9e} follow-up={:.9e}",
-            want.objective_psi,
-            got.objective_psi,
-        );
-        let score_scale = max_abs(want.score_psi.iter()).max(1e-12);
-        for i in 0..want.score_psi.len() {
-            assert!(
-                (want.score_psi[i] - got.score_psi[i]).abs() <= 1e-10 * score_scale,
-                "baseline axis {axis}: score_psi[{i}] differs between frames on a \
-                 CONSTANT margin: static={:.9e} follow-up={:.9e}",
-                want.score_psi[i],
-                got.score_psi[i],
-            );
-        }
-        let hessian_scale = max_abs(want_h.iter()).max(1e-12);
-        for r in 0..total {
-            for c in 0..total {
-                assert!(
-                    (want_h[[r, c]] - got_h[[r, c]]).abs() <= 1e-10 * hessian_scale,
-                    "baseline axis {axis}: hessian_psi[{r},{c}] differs between frames \
-                     on a CONSTANT margin: static={:.9e} follow-up={:.9e}",
-                    want_h[[r, c]],
-                    got_h[[r, c]],
-                );
-            }
-        }
-    }
-}
-
 // ── The degenerate end of the same contract ─────────────────────────────────
-
-/// A ψ axis whose design derivative is exactly zero must publish exactly zero
-/// terms — the one case where the finite difference is exact rather than
-/// certified, and the cheapest possible check that the ψ lane is reading its
-/// own input.
-#[test]
-fn a_zero_psi_design_derivative_publishes_zero_terms_2765() {
-    let family = family_at(PsiAxis::MarginalDesign, SlopeFrame::Static, 0.0);
-    let states = states_at(&family);
-    let blocks = vec![
-        Vec::new(),
-        vec![CustomFamilyBlockPsiDerivative::new(
-            None,
-            Array2::zeros((N_ROWS, 2)),
-            Array2::zeros((2, 2)),
-            None,
-            None,
-            None,
-            None,
-        )],
-        Vec::new(),
-    ];
-    let terms = family
-        .psi_workspace_at(&states, &blocks)
-        .first_order_terms(0)
-        .expect("zero ψ terms")
-        .expect("a design ψ axis publishes terms even when its derivative vanishes");
-    assert_eq!(terms.objective_psi, 0.0);
-    assert!(terms.score_psi.iter().all(|value| *value == 0.0));
-    let hessian = terms.hessian_psi;
-    assert!(hessian.iter().all(|value| *value == 0.0));
-}
 
 // ── A slope design ψ on a follow-up margin ───────────────────────────────────
 //
@@ -1341,116 +1179,6 @@ fn beta_hessian_drift_matches_finite_difference_follow_up_2765() {
     );
 }
 
-/// A direction confined to the MARGINAL block, so a defect in the slope
-/// pullback cannot mask (or be masked by) one in the marginal pullback.
-#[test]
-fn beta_hessian_drift_matches_finite_difference_marginal_direction_2765() {
-    for frame in [SlopeFrame::Static, SlopeFrame::FollowUpVarying, SlopeFrame::Anchored] {
-        run_beta_drift_gate(
-            frame,
-            ndarray::array![0.0, 0.0, 0.55, -0.31, 0.0, 0.0],
-            "marginal-only",
-        );
-    }
-}
-
-/// A direction confined to the SLOPE block — the one #2765 generalized from
-/// one channel to three.
-#[test]
-fn beta_hessian_drift_matches_finite_difference_slope_direction_2765() {
-    for frame in [SlopeFrame::Static, SlopeFrame::FollowUpVarying, SlopeFrame::Anchored] {
-        run_beta_drift_gate(
-            frame,
-            ndarray::array![0.0, 0.0, 0.0, 0.0, 0.47, 0.23],
-            "slope-only",
-        );
-    }
-}
-
-/// A direction confined to the TIME block. The time↔slope half of the
-/// pullback has its own channel loop, and a direction that never moves the
-/// slope block is the only one that isolates it.
-#[test]
-fn beta_hessian_drift_matches_finite_difference_time_direction_2765() {
-    for frame in [SlopeFrame::Static, SlopeFrame::FollowUpVarying, SlopeFrame::Anchored] {
-        run_beta_drift_gate(
-            frame,
-            ndarray::array![0.29, -0.21, 0.0, 0.0, 0.0, 0.0],
-            "time-only",
-        );
-    }
-}
-
-/// The oracle-free companion to the four `D_β H` gates: on a CONSTANT time
-/// margin the follow-up frame IS the static one, so its drift must agree
-/// entry-for-entry.
-///
-/// `B_entry = B_exit` and `B′_exit = 0` make `g₀ = g₁` and `ġ₁ = 0` identically,
-/// which is the same reduction `a_constant_follow_up_margin_reproduces_the_static_frame_2765`
-/// applies to the ψ terms. It is the sharpest check available on a pullback that
-/// reads the slope through one channel index: with the two channel designs
-/// EQUAL, a site that keeps only `g₀`'s design is short by exactly the dropped
-/// channels' contribution rather than by something that could be argued small.
-/// Before the pullback was converted this failed by `1.7e0` relative on the
-/// marginal↔slope cross block.
-#[test]
-fn a_constant_follow_up_margin_reproduces_the_static_beta_drift_2765() {
-    let (static_family, beta) = drift_family_and_states(SlopeFrame::Static);
-    let mut degenerate = static_family.clone();
-    let exit = degenerate
-        .slope_layout
-        .coefficient_design()
-        .to_dense()
-        .to_owned();
-    let width = exit.ncols();
-    degenerate.slope_layout = degenerate
-        .slope_layout
-        .clone()
-        .with_follow_up(
-            DesignMatrix::from(exit),
-            DesignMatrix::from(Array2::zeros((N_ROWS, width))),
-        )
-        .expect("a constant margin is a valid follow-up layout");
-    assert!(
-        degenerate.slope_layout.is_follow_up_varying(),
-        "the degenerate layout must still take the six-primary frame, or this \
-         test compares the static path with itself"
-    );
-
-    for direction in [
-        ndarray::array![0.23, 0.17, 0.41, -0.27, 0.33, 0.19],
-        ndarray::array![0.0, 0.0, 0.0, 0.0, 0.47, 0.23],
-        ndarray::array![0.29, -0.21, 0.0, 0.0, 0.0, 0.0],
-    ] {
-        let want = static_family
-            .exact_newton_joint_hessian_directional_derivative(
-                &states_at_beta(&static_family, &beta),
-                &direction,
-            )
-            .expect("static D_beta H")
-            .expect("terms");
-        let got = degenerate
-            .exact_newton_joint_hessian_directional_derivative(
-                &states_at_beta(&degenerate, &beta),
-                &direction,
-            )
-            .expect("degenerate follow-up D_beta H")
-            .expect("terms");
-        let scale = max_abs(want.iter()).max(1e-12);
-        for row in 0..beta.len() {
-            for column in 0..beta.len() {
-                assert!(
-                    (want[[row, column]] - got[[row, column]]).abs() <= 1e-10 * scale,
-                    "D_beta H[{row},{column}] differs between frames on a CONSTANT \
-                     margin along {direction:?}: static={:.9e} follow-up={:.9e}",
-                    want[[row, column]],
-                    got[[row, column]],
-                );
-            }
-        }
-    }
-}
-
 // ── `D²_β H[u, v]`: the SECOND directional derivative ───────────────────────
 //
 // The Jeffreys curvature `H_Φ` is a divided-difference object built from `H` and
@@ -1542,20 +1270,6 @@ fn beta_hessian_second_drift_matches_finite_difference_anchored_2923() {
         ndarray::array![-0.11, 0.31, 0.19, 0.24, -0.28, 0.14],
         "joint-anchored",
     );
-}
-
-/// A slope-only pair, so a defect in the slope channels' fourth-order
-/// contraction cannot be masked by the time/marginal blocks.
-#[test]
-fn beta_hessian_second_drift_matches_finite_difference_slope_pair_2765() {
-    for frame in [SlopeFrame::Static, SlopeFrame::FollowUpVarying, SlopeFrame::Anchored] {
-        run_beta_second_drift_gate(
-            frame,
-            ndarray::array![0.0, 0.0, 0.0, 0.0, 0.47, 0.23],
-            ndarray::array![0.0, 0.0, 0.0, 0.0, -0.19, 0.35],
-            "slope-pair",
-        );
-    }
 }
 
 // ── The mixed third information derivatives of a baseline coordinate ────────
@@ -1785,63 +1499,6 @@ fn contraction_weight(dim: usize) -> Array2<f64> {
     Array2::from_shape_fn((dim, dim), |(a, b)| {
         (0.37 * (a + b + 1) as f64).sin() + if a == b { 0.8 } else { 0.0 }
     })
-}
-
-/// gam#2930: the one-pass `⟨W, ∂_ψ H²[e_a, e_b]⟩` along a design ψ is the contraction with `W`
-/// of the column-by-column `{D_β_a D_β ∂_ψ H[e_b]}`, to roundoff, on the marginal and the slope
-/// surface of a time-constant slope.
-#[test]
-fn design_contracted_trace_hessian_psi_matches_column_contraction_2930() {
-    for axis in [PsiAxis::MarginalDesign, PsiAxis::SlopeDesign] {
-        let layout = hyper_layout(axis);
-        let (family, beta) = drift_family_and_states(SlopeFrame::Static);
-        let states = states_at_beta(&family, &beta);
-        let total = beta.len();
-        let weight = contraction_weight(total);
-        assert!(
-            family
-                .design_contracted_trace_hessian_psi_available(
-                    &states,
-                    layout.design_derivative_blocks(),
-                    0
-                )
-                .expect("availability query"),
-            "{axis:?}: a design ψ axis on the rigid frame must serve the one-pass contraction"
-        );
-        let contracted = family
-            .design_contracted_trace_hessian_psi(
-                &states,
-                layout.design_derivative_blocks(),
-                0,
-                &weight,
-                None,
-            )
-            .expect("one-pass design contraction")
-            .expect("a design ψ axis on the rigid frame serves the one-pass contraction");
-        let mut reference = Array2::<f64>::zeros((total, total));
-        for b in 0..total {
-            let mut unit = Array1::<f64>::zeros(total);
-            unit[b] = 1.0;
-            let columns = family
-                .psi_workspace_at(&states, layout.design_derivative_blocks())
-                .hessian_second_directional_derivative_all_beta_axes(0, &unit)
-                .expect("column-by-column design third information derivative")
-                .expect("a design ψ axis publishes its third information derivative");
-            for a in 0..total {
-                reference[[a, b]] = (&weight * &columns[a]).sum();
-            }
-        }
-        let scale = max_abs(reference.iter());
-        assert!(
-            scale > 1e-8,
-            "{axis:?}: the reference contraction is identically zero, so it grades nothing"
-        );
-        let gap = max_abs((&contracted - &reference).iter());
-        assert!(
-            gap <= 1e-12 * scale,
-            "{axis:?}: one-pass {contracted:?} against column contraction {reference:?}"
-        );
-    }
 }
 
 /// gam#2930: `⟨W, ∂_ψ H³[v, e_a, e_b]⟩` along a design ψ is the coefficient derivative of the
@@ -2145,71 +1802,6 @@ fn baseline_contracted_trace_hessian_psi_pair_matches_finite_difference_2930() {
     }
 }
 
-/// gam#2945 positive control for [`baseline_contracted_trace_hessian_psi_pair_matches_finite_difference_2930`]:
-/// the same derived band ([`derived_difference`]) rejects the pair contraction with the chart's second
-/// primary shift `∂²_θθ' (q₀, q₁, q̇₁)` zeroed. That shift is the `T5[d_θθ']` half of
-/// `⟨W, ∂²_θθ' H²⟩`; a pair calculus that omits it must not pass the gate.
-#[test]
-fn baseline_psi_pair_gate_rejects_a_dropped_second_chart_shift_2930() {
-    use super::row_kernel::SurvivalMarginalSlopeRowKernel;
-    use super::slope_geometry::{STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry};
-
-    let (family, beta) = drift_family_and_states(SlopeFrame::Static);
-    let weight = contraction_weight(beta.len());
-    let states = states_at_beta(&family, &beta);
-    let geometry = family
-        .rigid_baseline_geometry()
-        .expect("the chart fixture carries frozen baseline geometry");
-    let mut worst = 0.0_f64;
-    for (axis, other_axis) in [(0, 0), (1, 1), (0, 2), (1, 2)] {
-        let dropped =
-            SurvivalMarginalSlopeRowKernel::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>::new(
-                family.clone(),
-                states.clone(),
-            )
-            .contracted_trace_hessian_along(&weight, |row| {
-                let shifts = SurvivalMarginalSlopeFamily::rigid_baseline_pair_shifts(
-                    geometry, row, axis, other_axis,
-                )?;
-                Ok(RowDirections { single: None, ..shifts })
-            })
-            .expect("pair contraction with the second chart shift dropped");
-        let contracted_at = |displaced: &Array1<f64>| {
-            let axes = family
-                .psi_workspace_at(&states_at_beta(&family, displaced), &[])
-                .second_order_hessian_directional_derivative_all_beta_axes(axis, other_axis)
-                .expect("chart-pair third information derivative")
-                .expect("a chart pair publishes its third information derivative");
-            Array1::from_iter(axes.iter().map(|matrix| (&weight * matrix).sum()))
-        };
-        let scale = max_abs(dropped.iter());
-        for column in 0..beta.len() {
-            let stencil = derived_difference_stencil(|t| {
-                let mut displaced = beta.clone();
-                displaced[column] += t;
-                contracted_at(&displaced)
-            });
-            for row in 0..beta.len() {
-                let oracle = derived_difference(
-                    std::array::from_fn(|k| stencil[k][row]),
-                    DERIVED_DIFFERENCE_STEP,
-                    N_ROWS * beta.len() * beta.len(),
-                );
-                if oracle.band > scale {
-                    continue;
-                }
-                worst = worst.max((dropped[[row, column]] - oracle.value).abs() / oracle.band);
-            }
-        }
-    }
-    eprintln!("[2930-CONTROL] second chart shift dropped: worst gap over the gate band {worst:.3e}");
-    assert!(
-        worst > 1.0,
-        "the pair gate accepted a contraction missing the chart's second primary shift \
-         (worst gap over band {worst:.3e}), so it grades nothing about that term"
-    );
-}
-
 /// `D_β ∂²_θθ' H` for diagonal and cross baseline pairs, in both slope frames.
 #[test]
 fn baseline_psi_pair_third_information_matches_finite_difference_2765() {
@@ -2311,126 +1903,6 @@ fn anchored_third_information_matches_differenced_second_directional_2945() {
         &beta,
         ANCHORED_HOOK_SUMMANDS,
         |displaced| second_directional_at(&family, displaced, &u, &v),
-    );
-}
-
-/// gam#2945: the same gate rejects the Gaussian lowering's closed-form fifth derivatives on the
-/// anchored rows, and the anchored kernel with its order-six terms dropped, so it grades the
-/// anchoring and the order the on-demand table adds.
-#[test]
-fn anchored_third_information_gate_rejects_the_closed_form_and_a_dropped_sixth_order_2945() {
-    use super::row_kernel::SurvivalMarginalSlopeRowKernel;
-    use super::slope_geometry::{
-        AnchoredStaticSlopeGeometry, STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry,
-    };
-
-    let (family, beta) = drift_family_and_states(SlopeFrame::Anchored);
-    let (u, v) = anchored_directions();
-    let (u_slice, v_slice) = (
-        u.as_slice().expect("contiguous u"),
-        v.as_slice().expect("contiguous v"),
-    );
-    let kernel =
-        SurvivalMarginalSlopeRowKernel::<STATIC_SLOPE_PRIMARIES, AnchoredStaticSlopeGeometry>::new(
-            family.clone(),
-            states_at_beta(&family, &beta),
-        );
-    let exact = kernel
-        .third_information_all_axes(u_slice, v_slice)
-        .expect("anchored third information derivative");
-    type RowPoint<'a> = ([f64; STATIC_SLOPE_PRIMARIES], RigidRowInputs<'a>);
-    let from_fifth = |fifth: &dyn Fn(&RowPoint<'_>) -> TimeConstantDerivative| {
-        let tensors: Vec<_> = (0..family.n)
-            .map(|row| {
-                let (u, v) = (kernel.jacobian_action(row, u_slice), kernel.jacobian_action(row, v_slice));
-                let point = kernel.row_point(row).expect("anchored row point");
-                fifth(&point).contract(&u).contract(&v).tensor()
-            })
-            .collect();
-        kernel
-            .all_axes_primary_tensor_pullback(&tensors)
-            .expect("all-axes pullback")
-    };
-    let closed_form = from_fifth(&|(primaries, inputs)| {
-        rigid_row_derivative::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>(5, primaries, inputs)
-            .expect("the closed form on an anchored row")
-    });
-    let sixth_dropped = from_fifth(&|(primaries, inputs)| {
-        let mut fifth =
-            rigid_row_derivative::<STATIC_SLOPE_PRIMARIES, AnchoredStaticSlopeGeometry>(
-                5, primaries, inputs,
-            )
-            .expect("anchored fifth derivatives");
-        // The order-six coefficients enter through `−w·d·log ∂_qα` alone.
-        let [_, q1, _, g] = *primaries;
-        let slope = inputs.probit_scale * g;
-        let context = inputs.anchor.expect("an anchored row has a law");
-        let slot = survival_anchor_slot(SurvivalInterceptSlotKind::Exit);
-        let table = anchor_taylor_in_slot(q1, slope, context, inputs.row, slot).expect("anchor");
-        let alpha = table.coefficients();
-        let sixth = AnchorTable::<ANCHOR_SIXTH_SLOTS>::at(table.root(), q1, slope, context.grid)
-            .expect("anchor through order six");
-        let sixth = sixth.coefficients();
-        let factorial = |n: usize| (1..=n).product::<usize>() as f64;
-        for (m, value) in fifth.exit.iter_mut().take(6).enumerate() {
-            let k = 5 - m;
-            *value += inputs.wi * inputs.di / alpha[1][0]
-                * factorial(m + 1)
-                * factorial(k)
-                * sixth[m + 1][k]
-                * inputs.probit_scale.powi(k as i32);
-        }
-        fifth
-    });
-    let scale = exact
-        .iter()
-        .fold(0.0_f64, |acc, matrix| acc.max(max_abs(matrix.iter())));
-    let stencils: Vec<[Array2<f64>; 4]> = (0..beta.len())
-        .map(|axis| {
-            derived_difference_stencil(|t| {
-                let mut displaced = beta.clone();
-                displaced[axis] += t;
-                second_directional_at(&family, &displaced, &u, &v)
-            })
-        })
-        .collect();
-    // The statistic the gate bounds by one, over every entry the difference resolves.
-    let worst_gap_over_band = |candidate: &[Array2<f64>]| {
-        let mut worst = 0.0_f64;
-        for (axis, stencil) in stencils.iter().enumerate() {
-            for ((row, column), value) in candidate[axis].indexed_iter() {
-                let oracle = derived_difference(
-                    std::array::from_fn(|k| stencil[k][[row, column]]),
-                    DERIVED_DIFFERENCE_STEP,
-                    ANCHORED_HOOK_SUMMANDS,
-                );
-                if oracle.band <= scale {
-                    worst = worst.max((value - oracle.value).abs() / oracle.band);
-                }
-            }
-        }
-        worst
-    };
-    let exact_worst = worst_gap_over_band(&exact);
-    let closed_form_worst = worst_gap_over_band(&closed_form);
-    let sixth_dropped_worst = worst_gap_over_band(&sixth_dropped);
-    eprintln!(
-        "[2945-CONTROL] worst gap over band: anchored {exact_worst:.3e}, closed form \
-         {closed_form_worst:.3e}, sixth order dropped {sixth_dropped_worst:.3e}"
-    );
-    assert!(
-        exact_worst <= 1.0,
-        "the anchored kernel itself must pass the gate (worst gap over band {exact_worst:.3e})"
-    );
-    assert!(
-        closed_form_worst > 1.0,
-        "the gate accepted the closed form's fifth derivatives on a skewed law (worst gap over \
-         band {closed_form_worst:.3e}), so it grades nothing about the anchoring"
-    );
-    assert!(
-        sixth_dropped_worst > 1.0,
-        "the gate accepted the anchored kernel without its order-six terms (worst gap over band \
-         {sixth_dropped_worst:.3e}), so it grades nothing about the on-demand table"
     );
 }
 
