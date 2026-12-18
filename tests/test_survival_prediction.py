@@ -167,6 +167,8 @@ def test_a_score_refuses_outcomes_it_would_misread(score) -> None:
         score([5.0, 15.0], [1, 2])
     with pytest.raises(gamfit.errors.DataError, match="finite and positive, but row 0 has 0"):
         score([0.0, 15.0], [1, 0])
+    with pytest.raises(gamfit.errors.DataError, match="finite and positive, but row 0 has NaN"):
+        score([np.nan, 15.0], [1, 0])
     with pytest.raises(gamfit.errors.DataError, match="2 rows are predicted"):
         score([5.0], [1])
 

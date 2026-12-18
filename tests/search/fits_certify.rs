@@ -1,7 +1,7 @@
 //! Ordinary models that the outer search once refused. A fit is only returned with a
 //! certified optimum, so most cases ask for no more than a fit.
 
-use crate::common::covariance::assert_corrected;
+use crate::common::covariance::{assert_corrected, assert_covariance};
 use crate::common::{
     config, dataset, eta_at, fit_standard, grid, numbers, prediction_input, saved, table,
 };
@@ -28,7 +28,7 @@ fn certifies(formula: &str, data: &EncodedDataset, family: &str) -> StandardFitR
     fit
 }
 
-fn load(file: &str) -> EncodedDataset {
+pub(super) fn load(file: &str) -> EncodedDataset {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(file);
     load_csvwith_inferred_schema(&path).unwrap_or_else(|error| panic!("{file}: {error}"))
 }
@@ -53,6 +53,23 @@ fn small_binomial_samples_certify_3239() {
     ] {
         eprintln!("{file}");
         certifies(formula, &load(&format!("pygam_outer_certify/{file}.csv")), "binomial");
+    }
+}
+
+/// The mean of an inverse Gaussian response is `1/√η`, so its likelihood ends where a predictor
+/// reaches zero. A rule for the whole line never resolved the block correction there. With
+/// Student noise a row far from the curve has a negative curvature. Each accelerated step that
+/// was refused for it made the later steps shorter, and the search ended on a slope of 31.
+#[test]
+fn small_inverse_gaussian_and_student_samples_certify() {
+    for (file, formula, family) in [
+        ("inverse_gaussian_n100", "y ~ s(x0)", "inverse-gaussian"),
+        ("student_te_n100", "y ~ te(x0, x1)", "student-t"),
+    ] {
+        let fit = certifies(formula, &load(&format!("pygam_outer_certify/{file}.csv")), family);
+        assert!(fit.fit.log_lambdas.iter().all(|rho| rho.is_finite()), "{file}");
+        assert!(fit.fit.beta_covariance_corrected().is_some(), "{file}");
+        assert_covariance(&fit.fit);
     }
 }
 
@@ -88,10 +105,8 @@ fn surfaces_over_two_groups_of_places_certify_1066() {
     }
 }
 
-/// The criterion is corrected for skewness along several directions. That was once a sum over a
-/// grid of all of them, and a fit like this one did not end in a quarter of an hour.
-#[test]
-fn a_tensor_product_of_counts_certifies() {
+/// 2,000 counts whose rate waves over the unit square.
+pub(super) fn waves_of_counts() -> EncodedDataset {
     let mut rng = StdRng::seed_from_u64(0);
     let unit = Uniform::new(0.0_f64, 1.0).expect("uniform");
     let [mut x, mut z, mut count] = [const { Vec::new() }; 3];
@@ -101,8 +116,16 @@ fn a_tensor_product_of_counts_certifies() {
         let rate = (0.5 + 0.7 * (TAU * x[i]).sin() * (TAU * z[i]).cos()).exp();
         count.push(Poisson::new(rate).expect("a rate").sample(&mut rng));
     }
-    let data = dataset(&[("x", &x), ("z", &z), ("y", &count)]);
-    certifies("y ~ te(x, z, k=7)", &data, "poisson");
+    dataset(&[("x", &x), ("z", &z), ("y", &count)])
+}
+
+/// The criterion is corrected for skewness along several directions. That was once a sum over a
+/// grid of all of them, and a fit like this one did not end in a quarter of an hour.
+#[test]
+fn a_tensor_product_of_counts_certifies() {
+    let fit = certifies("y ~ te(x, z, k=7)", &waves_of_counts(), "poisson");
+    assert!(fit.fit.beta_covariance_corrected().is_some());
+    assert_covariance(&fit.fit);
 }
 
 /// One penalty for the trends along `x`, along `z` and of both together took most of the one
@@ -165,7 +188,7 @@ fn double_penalties_with_a_block_correction_certify_2748() {
 }
 
 /// 2,000 people with a debt and an income in dollars, of whom about 3% do not pay.
-fn defaults(seed: u64) -> EncodedDataset {
+pub(super) fn defaults(seed: u64) -> EncodedDataset {
     let mut rng = StdRng::seed_from_u64(seed);
     let unit = Uniform::new(0.0_f64, 1.0).expect("uniform");
     let normal = |mean, sd| Normal::<f64>::new(mean, sd).expect("normal");

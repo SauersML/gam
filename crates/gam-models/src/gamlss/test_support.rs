@@ -26,8 +26,8 @@ pub(crate) fn assert_jeffreys_walks(
     let basis = Array2::from_shape_fn((p, p.min(3)), |(i, j)| {
         (0.7 + 1.9 * i as f64 - 0.8 * j as f64).sin()
     });
+    let axis = |a: usize| Array1::from_shape_fn(p, |b| if a == b { 1.0 } else { 0.0 });
     let axes = |along: &dyn Fn(&Array1<f64>) -> Result<Option<Array2<f64>>, String>| {
-        let axis = |a: usize| Array1::from_shape_fn(p, |b| if a == b { 1.0 } else { 0.0 });
         (0..p)
             .map(|a| along(&axis(a)).expect("one direction").expect("the information moves"))
             .collect::<Vec<_>>()
@@ -107,7 +107,7 @@ pub(crate) fn assert_jeffreys_walks(
 
     let Some(third) = family.jeffreys_third_information_derivative() else { return };
     let [u, v] = &directions;
-    let axes = third
+    let every_axis = third
         .third_directional_all_axes(states, specs, u, v)
         .expect("third derivative")
         .expect("the family declares it");
@@ -115,7 +115,25 @@ pub(crate) fn assert_jeffreys_walks(
         .third_directional_rotated_all_axes(states, specs, u, v, basis.view())
         .expect("rotated third derivative")
         .expect("the family declares it");
-    close(&walk, &rotated(&axes), "third derivative");
+    close(&walk, &rotated(&every_axis), "third derivative");
+
+    // The families with a third derivative also contract the second one with a fixed matrix.
+    let contracted = family
+        .joint_jeffreys_information_contracted_trace_hessian_with_specs(states, specs, &kernels[0])
+        .expect("contracted trace")
+        .expect("the family contracts its information");
+    let mut traces = Array2::<f64>::zeros((p, p));
+    for a in 0..p {
+        let second = axes(&|b| {
+            family.joint_jeffreys_information_second_directional_derivative_with_specs(
+                states, specs, &axis(a), b,
+            )
+        });
+        for (b, second) in second.iter().enumerate() {
+            traces[[a, b]] = (second * &kernels[0]).sum();
+        }
+    }
+    close(&contracted, &traces, "contracted trace of the second derivative");
 }
 
 fn upper(matrix: [[f64; 2]; 2]) -> (f64, f64, f64) {
