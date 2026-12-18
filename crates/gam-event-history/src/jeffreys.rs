@@ -22,9 +22,10 @@ use super::EventHistoryFamily;
 use crate::cohort::SubjectNodes;
 use gam_custom_family::unpenalized_directions;
 use gam_linalg::faer_ndarray::fast_xt_diag_x;
-use gam_problem::custom_family::{JeffreysCompletionOuterDerivatives, JeffreysThirdInformationDerivative};
+use gam_problem::custom_family::Information;
 use gam_problem::{ParameterBlockSpec, ParameterBlockState};
-use ndarray::{Array1, Array2, Axis, Zip, s};
+use ndarray::{Array1, Array2, ArrayView2, Axis, Zip, s};
+use std::ops::Range;
 use std::sync::Arc;
 
 impl EventHistoryFamily {
@@ -61,20 +62,21 @@ impl EventHistoryFamily {
         self.nodes.subjects.iter().flat_map(of).collect()
     }
 
-    /// `Σ_n Δ_dn e^{η_dn} f_dn x_dn x_dnᵀ` in the block of every mark `d`, with
-    /// `f_dn` the product over `directions` of the predictor's move along each,
-    /// times `x_dnᵀ W x_dn` where a weight `W` is given: the information, its
-    /// derivatives along the directions, and their contractions with `W`.
-    pub(super) fn mark_information(
+    /// Hand every mark `d` to `visit` with its block, its design and
+    /// `Δ_dn e^{η_dn} f_dn` at the nodes, with `f_dn` the product over
+    /// `directions` of the predictor's move along each, times `x_dnᵀ W x_dn`
+    /// where a weight `W` is given. A mark where that is zero throughout is
+    /// left out.
+    fn each_mark(
         &self,
         states: &[ParameterBlockState],
         blocks: usize,
         weight: Option<&Array2<f64>>,
         directions: &[&Array1<f64>],
-    ) -> Result<Array2<f64>, String> {
+        mut visit: impl FnMut(Range<usize>, &Array2<f64>, Array1<f64>),
+    ) -> Result<(), String> {
         self.check_blocks(states, blocks)?;
         let offsets = self.block_offsets();
-        let mut information = Array2::zeros((self.total_width(), self.total_width()));
         for (d, design) in self.designs.iter().enumerate() {
             let block = offsets[d]..offsets[d + 1];
             let mut factor = match weight {
@@ -94,8 +96,25 @@ impl EventHistoryFamily {
                 .and(&self.at_nodes(|subject| subject.exposures.column(d).to_vec()))
                 .and(&states[d].eta)
                 .for_each(|f, exposure, eta| *f *= exposure * eta.exp());
-            information.slice_mut(s![block.clone(), block]).assign(&fast_xt_diag_x(&**design, &factor));
+            visit(block, design, factor);
         }
+        Ok(())
+    }
+
+    /// `Σ_n Δ_dn e^{η_dn} f_dn x_dn x_dnᵀ` in the block of every mark `d`, with
+    /// `f_dn` as in [`Self::each_mark`]: the information, its derivatives along
+    /// the directions, and their contractions with `W`.
+    pub(super) fn mark_information(
+        &self,
+        states: &[ParameterBlockState],
+        blocks: usize,
+        weight: Option<&Array2<f64>>,
+        directions: &[&Array1<f64>],
+    ) -> Result<Array2<f64>, String> {
+        let mut information = Array2::zeros((self.total_width(), self.total_width()));
+        self.each_mark(states, blocks, weight, directions, |block, design, factor| {
+            information.slice_mut(s![block.clone(), block]).assign(&fast_xt_diag_x(design, &factor));
+        })?;
         Ok(information)
     }
 
@@ -110,44 +129,66 @@ impl EventHistoryFamily {
     }
 }
 
-impl JeffreysThirdInformationDerivative for EventHistoryFamily {
-    fn third_directional_all_axes(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        d_beta_u_flat: &Array1<f64>,
-        d_beta_v_flat: &Array1<f64>,
-    ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        let width = self.total_width();
-        (0..width)
-            .map(|axis| {
-                let along = Array1::from_shape_fn(width, |i| f64::from(i == axis));
-                self.mark_information(block_states, specs.len(), None, &[d_beta_u_flat, d_beta_v_flat, &along])
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map(Some)
-    }
-
-    fn contracted_trace_hessian_directional(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        weight: &Array2<f64>,
-        d_beta_u_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        self.mark_information(block_states, specs.len(), Some(weight), &[d_beta_u_flat]).map(Some)
-    }
+/// The marks' information at one set of block states.
+pub(crate) struct MarkInformation {
+    pub(crate) family: EventHistoryFamily,
+    pub(crate) states: Vec<ParameterBlockState>,
+    pub(crate) blocks: usize,
 }
 
-impl JeffreysCompletionOuterDerivatives for EventHistoryFamily {
-    fn contracted_trace_hessian_second_directional(
+impl Information for MarkInformation {
+    fn matrix(&self, along: &[&Array1<f64>]) -> Result<Array2<f64>, String> {
+        self.family.mark_information(&self.states, self.blocks, None, along)
+    }
+
+    fn along_each_within(
         &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
+        along: &[&Array1<f64>],
+        basis: ArrayView2<'_, f64>,
+    ) -> Result<Array2<f64>, String> {
+        let mut rows = Array2::zeros((self.family.total_width(), basis.ncols().pow(2)));
+        self.family.each_mark(&self.states, self.blocks, None, along, |block, design, factor| {
+            let within = design.dot(&basis.slice(s![block.clone(), ..]));
+            for (a, column) in block.zip(design.columns()) {
+                let moved = fast_xt_diag_x(&within, &(&factor * &column));
+                for (entry, value) in rows.row_mut(a).iter_mut().zip(moved.iter()) {
+                    *entry = *value;
+                }
+            }
+        })?;
+        Ok(rows)
+    }
+
+    fn trace_gradient(&self, weight: &Array2<f64>) -> Result<Option<Array1<f64>>, String> {
+        let mut gradient = Array1::zeros(self.family.total_width());
+        self.family.each_mark(&self.states, self.blocks, Some(weight), &[], |block, design, factor| {
+            gradient.slice_mut(s![block]).assign(&design.t().dot(&factor));
+        })?;
+        Ok(Some(gradient))
+    }
+
+    fn trace_curvature(
+        &self,
         weight: &Array2<f64>,
-        d_beta_u_flat: &Array1<f64>,
-        d_beta_w_flat: &Array1<f64>,
+        along: &[&Array1<f64>],
     ) -> Result<Option<Array2<f64>>, String> {
-        self.mark_information(block_states, specs.len(), Some(weight), &[d_beta_u_flat, d_beta_w_flat]).map(Some)
+        self.family.mark_information(&self.states, self.blocks, Some(weight), along).map(Some)
+    }
+
+    fn along_each_against(
+        &self,
+        _: &[Array1<f64>],
+        _: &dyn Fn() -> Vec<Array2<f64>>,
+    ) -> Result<Option<Vec<Array2<f64>>>, String> {
+        Ok(None)
+    }
+
+    fn traced_along_each(
+        &self,
+        _: ArrayView2<'_, f64>,
+        _: &Array2<f64>,
+        _: &Array2<f64>,
+    ) -> Result<Option<(Array1<f64>, Array2<f64>)>, String> {
+        Ok(None)
     }
 }
