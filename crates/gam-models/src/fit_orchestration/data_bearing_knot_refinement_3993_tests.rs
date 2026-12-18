@@ -15,7 +15,7 @@ use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;
 use gam_terms::basis::{
     BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotPlacement,
-    BSplineKnotSpec, BasisMetadata, CurveFunctions, OneDimensionalBoundary,
+    BSplineKnotSpec, BasisMetadata, CurveFunctions,
     build_bspline_basis_1d, generate_full_knot_vector,
 };
 use gam_terms::smooth::build_term_collection_design;
@@ -46,7 +46,6 @@ fn chain_internal_knots(x: &[f64], num_internal_knots: usize) -> Vec<f64> {
         },
         double_penalty: false,
         identifiability: BSplineIdentifiability::None,
-        boundary: OneDimensionalBoundary::Open,
         boundary_conditions: BSplineBoundaryConditions::default(),
     };
     let data = Array1::from_vec(x.to_vec());

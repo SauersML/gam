@@ -206,6 +206,8 @@ pub(crate) struct JointPosteriorAssembly {
     pub(crate) improper_penalty_null_posterior:
         Option<gam_problem::jeffreys_arming::JeffreysArmingEvidence>,
     pub(crate) likelihood: LikelihoodQuadratic,
+    /// [`gam_solve::model_types::FitArtifacts::curvature_beside_penalties`].
+    pub(crate) curvature_beside_penalties: Option<Array2<f64>>,
 }
 
 /// The likelihood as a quadratic at the mode `β̂`, with the Jeffreys term `Φ` in it:
@@ -215,6 +217,8 @@ pub(crate) struct JointPosteriorAssembly {
 pub struct LikelihoodQuadratic {
     pub mode: Array1<f64>,
     pub gram: Array2<f64>,
+    /// How many rows `gram` is a sum over.
+    pub rows: usize,
     pub response: Array1<f64>,
     /// The curvature the criterion reads, where the family has another for it
     /// ([`CustomFamily::criterion_curvature_family`]).
@@ -358,6 +362,7 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
         response: gram.dot(&mode) + penalty_gradient - &inner.gradient,
         mode: mode.clone(),
         gram,
+        rows: specs.iter().map(|spec| spec.design.nrows()).max().unwrap_or(0),
         criterion_gram,
     };
 
@@ -365,6 +370,7 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
     let constraints =
         assemble_joint_linear_constraints(&block_constraints, &ranges, p)?;
     let mut improper_posterior = None;
+    let mut curvature_beside_penalties = certified.jeffreys.clone();
     let (covariance, constrained_posterior, reported_beta) = match constraints {
         None => {
             if !family.joint_jeffreys_term_required() {
@@ -412,6 +418,10 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
                     let shift = &raised.precision - &precision;
                     likelihood.response += &shift.dot(&mode);
                     likelihood.gram += &shift;
+                    curvature_beside_penalties = Some(match curvature_beside_penalties {
+                        Some(jeffreys) => jeffreys + &shift,
+                        None => shift,
+                    });
                     precision = raised.precision;
                     added = Some(gam_solve::constrained_posterior::AddedCurvature {
                         lowest: raised.lowest,
@@ -461,6 +471,7 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
         reported_beta,
         improper_penalty_null_posterior: improper_posterior,
         likelihood,
+        curvature_beside_penalties,
     })
 }
 
@@ -512,9 +523,9 @@ pub(crate) fn install_reported_posterior_mean<F: CustomFamily + Clone + Send + S
 /// normalizer of a constrained mode integrates the face alone, so there value and kernel are those
 /// of `Zᵀ M Z` (gam#2894); with `Z = I` they are the full-space ones bit for bit.
 ///
-/// Where the factor of its parts proves `M` positive definite, every direction counts and value and
-/// kernel come from that factor (#3209). Elsewhere they come from the eigenpairs of the sum, of
-/// which at least the penalty's rank on the same geometry is kept, since `Zᵀ M Z ⪰ Zᵀ S_λ Z`.
+/// Value and kernel come from the factor of `M`'s parts, on every direction that a penalty reaches or
+/// along which the other curvature is more than its own rounding
+/// ([`PenalizedCurvature::identified_kernel`]).
 pub(crate) fn projected_log_determinant(
     precision: &PenalizedCurvature,
     penalty: &Array2<f64>,
@@ -524,48 +535,16 @@ pub(crate) fn projected_log_determinant(
         return Ok(None);
     }
     let on_face = face_tangent.map(|z| precision.on_tangent(z));
-    let precision = on_face.as_ref().unwrap_or(precision);
-    let in_full_space = |basis: Array2<f64>| match face_tangent {
-        Some(z) => z.dot(&basis),
-        None => basis,
-    };
-    if let Some((log_determinant, mut kernel)) = precision.resolved_kernel() {
-        kernel.u_s = in_full_space(kernel.u_s);
-        kernel.dropped_basis = in_full_space(kernel.dropped_basis);
-        return Ok(Some((log_determinant, kernel)));
+    let mut priced = on_face
+        .as_ref()
+        .unwrap_or(precision)
+        .identified_kernel()
+        .map_err(|reason| CustomFamilyError::trial_point(format!("joint precision: {reason}")))?;
+    if let (Some(z), Some((_, kernel))) = (face_tangent, priced.as_mut()) {
+        kernel.u_s = z.dot(&kernel.u_s);
+        kernel.dropped_basis = z.dot(&kernel.dropped_basis);
     }
-    let penalty_rank = match face_tangent {
-        Some(z) => penalty_rank_at_rounding_band(&z.t().dot(penalty).dot(z)),
-        None => penalty_rank_at_rounding_band(penalty),
-    }
-    .map_err(|error| CustomFamilyError::trial_point(format!("projected penalty: {error}")))?;
-    let (eigenvalues, eigenvectors) = precision
-        .sum()
-        .eigh(Side::Lower)
-        .map_err(|error| format!("projected log-determinant: {error}"))?;
-    let spectrum = eigenvalues.as_slice().expect("eigh returns contiguous eigenvalues");
-    let kept = laplace_precision_kept_eigenpairs(spectrum, penalty_rank).map_err(|reason| {
-        CustomFamilyError::trial_point(format!("joint penalty subspace: {reason}"))
-    })?;
-    if kept.is_empty() {
-        return Ok(None);
-    }
-    // The derivative of the kernel couples the eigenpairs it drops to the kept ones
-    // (`PenaltySubspaceTrace::pseudo_inverse_rotation`).
-    let dropped: Vec<usize> = (0..spectrum.len()).filter(|index| !kept.contains(index)).collect();
-    let basis = |indices: &[usize]| in_full_space(eigenvectors.select(ndarray::Axis(1), indices));
-    let kept_eigenvalues = eigenvalues.select(ndarray::Axis(0), &kept);
-    Ok(Some((
-        kept_eigenvalues.iter().map(|value| value.ln()).sum(),
-        PenaltySubspaceTrace {
-            u_s: basis(&kept),
-            h_proj_inverse: Array2::from_diag(&kept_eigenvalues.mapv(f64::recip)),
-            dropped_basis: basis(&dropped),
-            dropped_eigenvalues: eigenvalues.select(ndarray::Axis(0), &dropped),
-            // The caller holds the operator whose log-determinant this one replaces.
-            logdet_correction: 0.0,
-        },
-    )))
+    Ok(priced)
 }
 
 /// A fit's covariance corrected for the uncertainty of its outer coordinates.
@@ -696,7 +675,7 @@ pub fn smoothing_corrected(
             ));
         }
     };
-    let LikelihoodQuadratic { mode, gram, response, criterion_gram } = likelihood;
+    let LikelihoodQuadratic { mode, gram, rows, response, criterion_gram } = likelihood;
     let OuterOptimum { strengths, penalties, .. } = outer;
     let (p, count) = (mode.len(), outer.searched);
     let no_scores = Array2::<f64>::zeros((p, 0));
@@ -777,6 +756,7 @@ pub fn smoothing_corrected(
     let average = |walls: Option<&Walls>| {
         QuadraticFit {
             gram: &gram,
+            rows,
             response: &response,
             penalties,
             strengths,

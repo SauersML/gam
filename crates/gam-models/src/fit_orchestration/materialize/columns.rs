@@ -308,8 +308,8 @@ mod factor_columns_tests {
             noise_formula: Some(formula.to_string()),
             ..FitConfig::default()
         };
-        assert_eq!(factors("y ~ s(x)", noise("y ~ group(site)")), ["site"]);
-        assert_eq!(factors("y ~ group(year)", noise("y ~ s(year)")), [] as [&str; 0]);
+        assert_eq!(factors("y ~ s(x)", noise("group(site)")), ["site"]);
+        assert_eq!(factors("y ~ group(year)", noise("s(year)")), [] as [&str; 0]);
         let weighted = FitConfig { weight_column: Some("n".into()), ..FitConfig::default() };
         assert_eq!(factors("y ~ group(n) + group(site)", weighted), ["site"]);
         let classes = FitConfig { family: Some(" Multinomial ".into()), ..FitConfig::default() };

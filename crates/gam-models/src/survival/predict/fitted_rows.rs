@@ -68,6 +68,10 @@ pub enum FittedSurvivalBlocks {
 /// The log cumulative hazard, on each cause's own coefficients.
 pub struct LogHazardRows {
     pub causes: Vec<Range<usize>>,
+    /// The first of each cause's coefficients, whose columns change along follow-up.
+    pub time_columns: usize,
+    /// The entry and the exit of each row.
+    pub ages: [Array1<f64>; 2],
     pub log_hazard: EntryExitBlock,
 }
 

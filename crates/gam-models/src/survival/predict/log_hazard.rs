@@ -156,6 +156,8 @@ impl<'a> LogHazardModel<'a> {
         log_hazard.exit_offset += &self.offset;
         Ok(LogHazardRows {
             causes: self.blocks.clone(),
+            time_columns: self.time.width,
+            ages: [entry.clone(), exit.clone()],
             log_hazard,
         })
     }

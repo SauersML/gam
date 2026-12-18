@@ -28,11 +28,10 @@ use gam_solve::constrained_posterior::{
 /// Slack allowed when checking the stored removed variance against the
 /// constraint-normal variance reconstructed here.
 ///
-/// The removed variance comes from the `1e-3`-relative orthant cubature and the
-/// other is rebuilt from the ambient covariance, so they can disagree
-/// by that much without anything being wrong. This is a frame/scale guard, not
-/// a precision claim: a covariance that arrived on the wrong scale misses by a
-/// FACTOR, not by a part in a thousand.
+/// The removed variance comes from the orthant cubature, whose relative tolerance is `3e-3`, and
+/// the other is rebuilt from the ambient covariance, so they can disagree by that much without
+/// anything being wrong. This is a frame/scale guard, not a precision claim: a covariance that
+/// arrived on the wrong scale misses by a FACTOR, not by a few parts in a thousand.
 const ORTHANT_REMOVED_VARIANCE_SLACK: f64 = 1e-2;
 
 /// The truncated law in the raw (reported) coefficient frame, as a rule over whole coefficient
@@ -436,6 +435,48 @@ mod tests {
     use gam_solve::model_types::InferenceCovarianceMode;
     use ndarray::array;
 
+    /// A fit without a warp and without strengths, of which a law of the coefficients reads the
+    /// blocks, the covariance and the geometry.
+    fn fit_parts(
+        [time, threshold, log_sigma]: [Array1<f64>; 3],
+        covariance: &Array2<f64>,
+        geometry: Option<FitGeometry>,
+    ) -> SurvivalLocationScaleFitResultParts {
+        SurvivalLocationScaleFitResultParts {
+            training_sample_size: 32,
+            log_lambdas: Array1::zeros(0),
+            block_edf: [&time, &threshold, &log_sigma].map(|block| block.len() as f64).to_vec(),
+            beta_time: time,
+            beta_threshold: threshold,
+            beta_log_sigma: log_sigma,
+            beta_link_wiggle: None,
+            link_wiggle_knots: None,
+            link_wiggle_degree: None,
+            lambdas_time: Array1::zeros(0),
+            lambdas_threshold: Array1::zeros(0),
+            lambdas_log_sigma: Array1::zeros(0),
+            lambdas_linkwiggle: None,
+            log_likelihood: 0.0,
+            reml_score: Some(0.0),
+            stable_penalty_term: 0.0,
+            penalized_objective: Some(0.0),
+            outer_iterations: 0,
+            outer_gradient_norm: None,
+            criterion_certificate: None,
+            covariance_conditional: Some(covariance.clone()),
+            covariance_corrected: None,
+            smoothing_correction: None,
+            smoothing_correction_first_order: None,
+            smoothing_correction_absence: None,
+            geometry,
+            penalty_block_trace: Vec::new(),
+            edf_by_block: Vec::new(),
+            edf_rank_bound: Vec::new(),
+            coefficient_mode_selection: Default::default(),
+            weighted_gram: None,
+        }
+    }
+
     /// gam#2679: the posterior mean and spread of a response are integrated against the
     /// CONE-TRUNCATED law, not against the normal that carries its first two moments.
     ///
@@ -485,39 +526,15 @@ mod tests {
             .expect("the covariance under the cone");
         let beta_pi = correction.posterior_mean(&center);
 
+        let block = |k: usize| beta_pi.slice(s![2 * k..2 * k + 2]).to_owned();
         let make_fit = |geometry: Option<FitGeometry>| -> UnifiedFitResult {
             let mut fit = survival_fit_from_parts(SurvivalLocationScaleFitResultParts {
-                training_sample_size: 32,
-                log_lambdas: Array1::zeros(0),
-                beta_time: beta_pi.slice(s![0..2]).to_owned(),
-                beta_threshold: beta_pi.slice(s![2..4]).to_owned(),
-                beta_log_sigma: beta_pi.slice(s![4..6]).to_owned(),
-                beta_link_wiggle: Some(beta_pi.slice(s![6..8]).to_owned()),
+                beta_link_wiggle: Some(block(3)),
                 link_wiggle_knots: Some(array![-2.0, -2.0, 0.0, 2.0, 2.0]),
                 link_wiggle_degree: Some(2),
-                lambdas_time: Array1::zeros(0),
-                lambdas_threshold: Array1::zeros(0),
-                lambdas_log_sigma: Array1::zeros(0),
                 lambdas_linkwiggle: Some(Array1::zeros(0)),
-                log_likelihood: 0.0,
-                reml_score: Some(0.0),
-                stable_penalty_term: 0.0,
-                penalized_objective: Some(0.0),
-                outer_iterations: 0,
-                outer_gradient_norm: None,
-                criterion_certificate: None,
-                covariance_conditional: Some(sigma_pi.clone()),
-                covariance_corrected: None,
-                smoothing_correction: None,
-                smoothing_correction_first_order: None,
-                smoothing_correction_absence: None,
-                geometry,
                 block_edf: vec![2.0; 4],
-                penalty_block_trace: Vec::new(),
-                edf_by_block: Vec::new(),
-                edf_rank_bound: Vec::new(),
-                coefficient_mode_selection: Default::default(),
-                weighted_gram: None,
+                ..fit_parts([block(0), block(1), block(2)], &sigma_pi, geometry)
             })
             .expect("valid survival test fit");
             fit.covariance_conditional = Some(sigma_pi.clone());
@@ -623,14 +640,6 @@ mod tests {
         let truncated = moments(&truncated_fit);
         let mean_error = |law: &[PosteriorMoment]| (law[0].mean() - reference_mean).abs();
         let sd_error = |law: &[PosteriorMoment]| (law[0].variance().sqrt() - reference_sd).abs();
-        eprintln!(
-            "[2679] reference mean {reference_mean:.9e} sd {reference_sd:.9e}; normal errors \
-             {:.3e}/{:.3e}, truncated errors {:.3e}/{:.3e}",
-            mean_error(&normal),
-            sd_error(&normal),
-            mean_error(&truncated),
-            sd_error(&truncated)
-        );
         // The rule certifies a moment to this much. The spread of the moment-matched normal is off
         // by more than three times as much, its mean by less.
         let certified = RELATIVE_ACCURACY * reference_sd;
@@ -669,27 +678,16 @@ mod tests {
         let (ambient, law) = posterior
             .smoothing_corrected(&conditional, &smoothing, &Array1::zeros(3))
             .expect("the corrected law");
+        let geometry = FitGeometry {
+            coefficient_gauge: Gauge::identity(&[1, 1, 1]),
+            penalized_hessian: Array2::from_diag(&conditional.diag().mapv(f64::recip)).into(),
+            constrained_posterior: Some(posterior),
+            working: None,
+        };
+        let blocks = [0, 1, 2].map(|at| array![center[at]]);
         let fit = survival_fit_from_parts(SurvivalLocationScaleFitResultParts {
-            training_sample_size: 32,
             log_lambdas: array![0.0],
-            beta_time: center.slice(s![0..1]).to_owned(),
-            beta_threshold: center.slice(s![1..2]).to_owned(),
-            beta_log_sigma: center.slice(s![2..3]).to_owned(),
-            beta_link_wiggle: None,
-            link_wiggle_knots: None,
-            link_wiggle_degree: None,
             lambdas_time: array![1.0],
-            lambdas_threshold: Array1::zeros(0),
-            lambdas_log_sigma: Array1::zeros(0),
-            lambdas_linkwiggle: None,
-            log_likelihood: 0.0,
-            reml_score: Some(0.0),
-            stable_penalty_term: 0.0,
-            penalized_objective: Some(0.0),
-            outer_iterations: 0,
-            outer_gradient_norm: None,
-            criterion_certificate: None,
-            covariance_conditional: Some(conditional.clone()),
             covariance_corrected: Some(law.covariance(&ambient).expect("its covariance")),
             smoothing_correction: Some((
                 smoothing.clone(),
@@ -698,22 +696,12 @@ mod tests {
                     rho_dimension: 1,
                 },
             )),
-            smoothing_correction_first_order: None,
-            smoothing_correction_absence: None,
-            geometry: Some(FitGeometry {
-                coefficient_gauge: Gauge::identity(&[1, 1, 1]),
-                penalized_hessian: Array2::from_diag(&conditional.diag().mapv(f64::recip)).into(),
-                constrained_posterior: Some(posterior),
-                working: None,
-            }),
-            block_edf: vec![1.0; 3],
             penalty_block_trace: vec![0.0],
             edf_by_block: vec![1.0],
             edf_rank_bound: vec![gam_solve::estimate::EdfRankBound::Certified(
                 gam_solve::estimate::EdfRankCertificate::Structural,
             )],
-            coefficient_mode_selection: Default::default(),
-            weighted_gram: None,
+            ..fit_parts(blocks, &conditional, Some(geometry))
         })
         .expect("valid survival test fit");
         let fitted = CoefficientLaw::of_fit(&fit, InferenceCovarianceMode::Conditional)

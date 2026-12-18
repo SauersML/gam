@@ -791,14 +791,14 @@ pub fn survival_fit_from_parts(
             lower_face_probe: None,
             rho_covariance: None,
             joint_log_lambdas: None,
-            // Survival location-scale fits optimize the plain penalized
-            // likelihood; the Firth/Jeffreys adjustment is a binary-separation
-            // remedy and is never engaged here.
+            // A fit of this family records an armed Jeffreys prior by its evidence below.
             firth_bias_reduction: false,
             // Survival location-scale never reaches the BMS generated-regressor
             // seam, so it never withholds a covariance it could have published.
             covariance_declined: None,
             jeffreys_arming_evidence: None,
+            jeffreys_span: None,
+            curvature_beside_penalties: None,
             improper_penalty_null_posterior: None,
             criterion_correction_trace: None,
             // Assembled outside the custom-family outer search, so it records no

@@ -284,3 +284,92 @@ fn an_exponential_variance_standardizes_the_score_everywhere_4019() {
         assert!((size - 1.0).abs() <= bound, "{stretch:?}, {count} rows: {size}, bound {bound}");
     }
 }
+
+/// A score is calibrated where its mean moves with a covariate, and then no longer moves with it
+/// (#905). The span may hold the covariate four times and the intercept three times: a direction
+/// that the first stage cannot see adds no variance. A score that does not move is left alone.
+#[test]
+fn a_score_is_calibrated_where_its_mean_moves_905() {
+    const ROWS: usize = 400;
+    let a = Array1::linspace(-1.0, 1.0, ROWS);
+    let residual = Array1::from_shape_fn(ROWS, |i| if i % 2 == 0 { 0.35 } else { -0.35 });
+    let z = &a * 0.8 + &residual;
+    let weights = Array1::ones(ROWS);
+    let calibrate = |z: &Array1<f64>, span: &Array2<f64>| {
+        fit_conditional_latent_calibration_if_needed(z, &weights, span.view()).expect("a decision")
+    };
+    let once = a.clone().insert_axis(Axis(1));
+    let often = Array2::from_shape_fn((ROWS, 8), |(i, j)| if j < 4 { a[i] } else { 1.0 });
+    for (span, bar) in [(&once, 1e-6), (&often, 1e-4)] {
+        let width = span.ncols();
+        let fitted = calibrate(&z, span).expect("the mean moves");
+        assert_eq!(fitted.basis_ncols, width);
+        let zeta = fitted.apply(z.view(), span.view()).expect("a score");
+        let left = a.dot(&zeta) / ROWS as f64;
+        assert!(left.abs() < bar && fitted.post_mean.abs() < bar, "{width} columns: {left}");
+        let variances = fitted.theta1_cov.diag();
+        assert!(fitted.theta1_cov.iter().all(|v| v.is_finite()), "{width} columns");
+        assert!(variances.iter().all(|&v| v >= -1e-12), "{width} columns: {variances}");
+    }
+    assert!(calibrate(&residual, &once).is_none());
+}
+
+/// The sensitivity `∂β̂/∂θ₁ = Vb·G` of a slope to the first stage that its score comes from is that
+/// of refits beside a moved first stage, with its sign: the correction is a square of it and would
+/// not notice (#1131).
+#[test]
+fn a_slope_moves_with_its_first_stage_as_refits_do_1131() {
+    const ROWS: usize = 400;
+    const STEP: f64 = 1e-5;
+    let a = Array1::linspace(-1.0, 1.0, ROWS);
+    let wave = |rate: f64| {
+        Array1::from_shape_fn(ROWS, |i| std::f64::consts::SQRT_2 * (rate * i as f64 + 0.4).sin())
+    };
+    let own = wave(2.3);
+    let z = &a * 0.9 + &own * 0.8;
+    let y = &own * 1.2 + &wave(1.1) * 0.4;
+    let span = a.insert_axis(Axis(1));
+    let first = fit_conditional_latent_calibration_if_needed(&z, &Array1::ones(ROWS), span.view())
+        .expect("a decision")
+        .expect("the mean moves");
+    let refit = |first: &LatentZConditionalCalibration| {
+        let zeta = first.apply(z.view(), span.view()).expect("a score");
+        [zeta.dot(&y) / zeta.dot(&zeta), 1.0 / zeta.dot(&zeta)]
+    };
+
+    // Where the residual variance is one, a row's log-likelihood has `∂²/∂β∂ζ = y − 2βζ`, and the
+    // slope has the variance `1/Σζ²`.
+    let [slope, variance] = refit(&first);
+    let zeta = first.apply(z.view(), span.view()).expect("a score");
+    let by_score = (&y - &(&zeta * (2.0 * slope))).insert_axis(Axis(1));
+    let width = first.theta1_dim();
+    let rows: Vec<f64> =
+        (0..ROWS).flat_map(|i| first.zeta_theta1_jacobian_row(z[i], span.row(i))).collect();
+    let by_first = Array2::from_shape_vec((ROWS, width), rows).expect("a row for each score");
+    let found = first
+        .beta_theta1_sensitivity(by_score.view(), by_first.view(), array![[variance]].view())
+        .expect("a sensitivity");
+    assert_eq!(found.dim(), (1, width));
+
+    // The coefficients of the mean come first, then those of the log-variance or the log of a
+    // constant variance.
+    let means = first.mean_coeffs.len();
+    let moved = |k: usize, by: f64| {
+        let mut first = first.clone();
+        if k < means {
+            first.mean_coeffs[k] += by;
+        } else if first.log_var_coeffs.is_empty() {
+            first.homoskedastic_var *= by.exp();
+        } else {
+            first.log_var_coeffs[k - means] += by;
+        }
+        refit(&first)[0]
+    };
+    let mut largest = 0.0_f64;
+    for (k, &found) in found.iter().enumerate() {
+        let want = (moved(k, STEP) - moved(k, -STEP)) / (2.0 * STEP);
+        assert!((found - want).abs() <= 1e-7 * (1.0 + want.abs()), "{k}: {found}, not {want}");
+        largest = largest.max(want.abs());
+    }
+    assert!(largest > 0.1, "the slope hardly moves: {largest:e}");
+}

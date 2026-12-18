@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{ByVariableSpec, SmoothBasisSpec};
 use crate::basis::{
-    BSplineKnotPlacement, BSplineKnotSpec, BasisMetadata, CenterStrategy, OneDimensionalBoundary,
+    BSplineKnotPlacement, BSplineKnotSpec, BasisMetadata, CenterStrategy,
     SPHERICAL_HARMONIC_MAX_DEGREE, SphereMethod, center_strategy_is_auto,
     center_strategy_spectral_basis, center_strategy_with_num_centers, count_unique_coordinate_rows,
     default_num_centers, default_spherical_harmonic_degree,
@@ -293,7 +293,6 @@ fn same_penalty(a: &crate::basis::BSplineBasisSpec, b: &crate::basis::BSplineBas
     a.degree == b.degree
         && a.penalty_order == b.penalty_order
         && a.double_penalty == b.double_penalty
-        && std::mem::discriminant(&a.boundary) == std::mem::discriminant(&b.boundary)
 }
 
 /// Whether the knots of two B-splines of one kind cover the same range.
@@ -364,7 +363,6 @@ pub fn realized_basis_nests(coarse: &SmoothBasisSpec, fine: &SmoothBasisSpec) ->
             },
         ) => {
             cols_a == cols_b
-                && a.periods == b.periods
                 && a.double_penalty == b.double_penalty
                 && std::mem::discriminant(&a.identifiability)
                     == std::mem::discriminant(&b.identifiability)
@@ -467,22 +465,18 @@ pub fn adaptive_resolution_of(basis: &SmoothBasisSpec) -> Option<AdaptiveResolut
         ));
     }
     match basis {
-        B::BSpline1D { spec, .. } => match (&spec.knotspec, &spec.boundary) {
-            (
-                BSplineKnotSpec::Automatic { num_internal_knots: knots, placement, adaptive },
-                OneDimensionalBoundary::Open,
-            ) if *adaptive || only_places_are_open(basis) => Some(match placement {
-                BSplineKnotPlacement::Uniform => AdaptiveResolution::EvenKnots(*knots),
-                _ => AdaptiveResolution::InternalKnots(*knots),
-            }),
-            (
-                BSplineKnotSpec::PeriodicUniform {
-                    num_basis,
-                    adaptive: true,
-                    ..
-                },
-                OneDimensionalBoundary::Cyclic { .. },
-            ) => Some(AdaptiveResolution::PeriodicBasis(*num_basis)),
+        B::BSpline1D { spec, .. } => match &spec.knotspec {
+            BSplineKnotSpec::Automatic { num_internal_knots: knots, placement, adaptive }
+                if *adaptive || only_places_are_open(basis) =>
+            {
+                Some(match placement {
+                    BSplineKnotPlacement::Uniform => AdaptiveResolution::EvenKnots(*knots),
+                    _ => AdaptiveResolution::InternalKnots(*knots),
+                })
+            }
+            BSplineKnotSpec::PeriodicUniform { num_basis, adaptive: true, .. } => {
+                Some(AdaptiveResolution::PeriodicBasis(*num_basis))
+            }
             _ => None,
         },
         B::FactorSmooth { spec } if spec.adaptive => {

@@ -21,7 +21,7 @@ use super::{AdaptiveResolution, FactorSmoothFlavour, SmoothBasisSpec};
 use crate::basis::{
     BSplineBasisSpec, BSplineBoundaryConditions, BSplineEndpointBoundaryCondition,
     BSplineKnotPlacement, BSplineKnotSpec, BandedRows, BasisError, BsplineRows,
-    OneDimensionalBoundary, automatic_knot_vector, refined_internal_knots,
+    automatic_knot_vector, refined_internal_knots,
 };
 use gam_math::roundoff::accumulation_growth;
 use gam_math::special::gauss_legendre;
@@ -87,7 +87,6 @@ fn scores_sizes_of(spec: &BSplineBasisSpec, internal_knots: usize) -> bool {
     let lost = Ends::new(spec.boundary_conditions).lost;
     spec.penalty_order == 2
         && spec.degree >= 2
-        && matches!(spec.boundary, OneDimensionalBoundary::Open)
         && !spec.boundary_conditions.has_nonzero_anchor()
         && internal_knots >= lost[0] + lost[1]
 }
@@ -1438,7 +1437,6 @@ mod tests {
                 },
                 double_penalty: false,
                 identifiability: BSplineIdentifiability::None,
-                boundary: OneDimensionalBoundary::Open,
                 boundary_conditions: Default::default(),
             },
         }

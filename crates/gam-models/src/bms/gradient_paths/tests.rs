@@ -199,6 +199,23 @@ fn probit_map(eta: f64) -> BernoulliMarginalLinkMap {
         .expect("link map")
 }
 
+/// The marginal index is the linear predictor itself, however far out. A clamp there once had no
+/// slope, and searches ended on it (#2978). Another link has no closed form.
+#[test]
+fn the_probit_link_is_exact_in_both_tails_2978() {
+    for eta in [-32.84, -12.31, -8.0, 0.0, 7.66, 12.31, 32.84] {
+        let map = probit_map(eta);
+        assert_eq!([map.q, map.q1, map.q2, map.q3, map.q4], [eta, 1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(map.mu, normal_cdf(eta));
+    }
+    let probit = InverseLink::Standard(StandardLink::Probit);
+    for eta in [f64::INFINITY, f64::NAN] {
+        assert!(bernoulli_marginal_link_map(&probit, eta).is_err(), "{eta}");
+    }
+    let logit = bernoulli_marginal_link_map(&InverseLink::Standard(StandardLink::Logit), 0.5);
+    assert!(logit.expect_err("a refusal").contains("requires link(type=probit)"));
+}
+
 /// Every channel that is compiled from the row's one expression, in every order of its indices,
 /// against the same row in the generic Taylor algebra, whose products run in another order. The
 /// scale is one near zero, where terms cancel.

@@ -5,9 +5,10 @@ use super::family::{BernoulliMarginalSlopeFamily, new_intercept_warm_start_cache
 use crate::custom_family::ExactNewtonJointGradientEvaluation;
 use crate::model_types::UnifiedFitResult;
 use crate::saved_prior::SavedPrior;
+use gam_custom_family::FittedJeffreysPrior;
 use gam_linalg::matrix::DesignMatrix;
 use gam_problem::ParameterBlockState;
-use ndarray::{Array1, s};
+use ndarray::{Array1, Array2, s};
 
 /// The log posterior in the saved coefficients: those of the marginal index, of the slope, of the
 /// residual columns, of the score warp and of the link deviation, in this order. The law of the
@@ -17,6 +18,7 @@ pub struct BernoulliMarginalSlopePosterior {
     at_fit: Vec<ParameterBlockState>,
     /// What the marginal index and the slope have beside their coefficients.
     offsets: [Array1<f64>; 2],
+    jeffreys: FittedJeffreysPrior,
     prior: SavedPrior,
 }
 
@@ -33,6 +35,7 @@ impl BernoulliMarginalSlopePosterior {
                 fit.beta.len()
             ));
         }
+        family.jeffreys_armed = fit.artifacts.jeffreys_arming_evidence.is_some();
         let anchors =
             new_intercept_warm_start_cache_on_law(&family.latent_measure, at_fit[0].eta.len())?;
         family.intercept_warm_starts = Some(anchors);
@@ -43,12 +46,20 @@ impl BernoulliMarginalSlopePosterior {
             beside(&family.marginal_design, &at_fit[0]),
             beside(&family.slope_design, &at_fit[1]),
         ];
-        let posterior = Self { family, at_fit, offsets, prior: SavedPrior::of_fit(fit)? };
+        let mut designs = vec![family.marginal_design.clone(), family.slope_design.clone()];
+        // The family reads only the width of these.
+        designs.extend(at_fit[2..].iter().map(|block| {
+            DesignMatrix::from(Array2::<f64>::zeros((block.eta.len(), block.beta.len())))
+        }));
+        let jeffreys = FittedJeffreysPrior::of_fit(fit, designs)?;
+        let prior = SavedPrior::of_fit(fit)?;
+        let posterior = Self { family, at_fit, offsets, jeffreys, prior };
         // A sampler only learns that a point has no density. Why the fitted one has none is said
         // here.
         posterior
             .log_likelihood(&posterior.family, &fit.beta)
-            .map_err(|error| format!("the likelihood at the fitted coefficients: {error}"))?;
+            .map_err(|error| format!("the likelihood at the fitted coefficients: {error}"))?
+            .ok_or("the Jeffreys prior of the fit is zero at its coefficients")?;
         Ok(posterior)
     }
 
@@ -62,16 +73,17 @@ impl BernoulliMarginalSlopePosterior {
         family.intercept_warm_starts =
             self.family.intercept_warm_starts.as_ref().map(|anchors| anchors.empty_like());
         move |beta: &Array1<f64>, gradient: &mut Array1<f64>| {
-            let likelihood = self.log_likelihood(&family, beta).ok()?;
+            let likelihood = self.log_likelihood(&family, beta).ok()??;
             self.prior.log_posterior(beta, likelihood, gradient)
         }
     }
 
+    /// With the Jeffreys prior of a fit that armed it. `None` where that prior has no density.
     fn log_likelihood(
         &self,
         family: &BernoulliMarginalSlopeFamily,
         beta: &Array1<f64>,
-    ) -> Result<(f64, Array1<f64>), String> {
+    ) -> Result<Option<(f64, Array1<f64>)>, String> {
         let mut blocks = self.at_fit.clone();
         let mut start = 0;
         for block in &mut blocks {
@@ -83,7 +95,9 @@ impl BernoulliMarginalSlopePosterior {
         blocks[1].eta = family.slope_design.dot(&blocks[1].beta) + &self.offsets[1];
         let ExactNewtonJointGradientEvaluation { log_likelihood, gradient } =
             family.joint_gradient(&blocks)?;
-        Ok((log_likelihood, gradient))
+        self.jeffreys
+            .add_to(family, &blocks, (log_likelihood, gradient))
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -96,15 +110,18 @@ mod tests {
     use crate::saved_prior::assert_posterior_of_fit;
 
     /// Rows with weights and offsets, for a normal score, for one whose law the fit takes from the
-    /// data, and with a deviation of the link and a warp of the score.
+    /// data, with a deviation of the link and a warp of the score, and for a score that decides the
+    /// response, where the slope has no finite estimate without the Jeffreys prior.
     #[test]
     fn saved_marginal_slope_posterior_has_the_slope_and_curvature_of_the_fit() {
-        for (formula, slope_formula, skewed) in [
-            ("y ~ x", "x", false),
-            ("y ~ x", "1", true),
-            ("y ~ x + linkwiggle()", "1 + linkwiggle()", false),
+        for (formula, slope_formula, skewed, decided) in [
+            ("y ~ x", "x", false, false),
+            ("y ~ x", "1", true, false),
+            ("y ~ x + linkwiggle()", "1 + linkwiggle()", false, false),
+            ("y ~ x", "1", false, true),
         ] {
-            let name = format!("{formula}, slope {slope_formula}, skewed {skewed}");
+            let name =
+                format!("{formula}, slope {slope_formula}, skewed {skewed}, decided {decided}");
             let rows = (0..600).map(|i| {
                 let at = f64::from(i);
                 let uniform = |step: f64| (0.5 + step * at).fract();
@@ -112,9 +129,14 @@ mod tests {
                 let score = standard_normal_quantile(uniform(0.618_033_988_75))
                     .expect("a probability inside (0, 1)");
                 let z = if skewed { (0.8 * score).exp() } else { score };
-                let [offset, slope_offset] = [0.2 * f64::from(i % 3), 0.1 * f64::from(i % 2)];
+                let slope_offset = 0.1 * f64::from(i % 2);
+                let offset = if decided { -x } else { 0.2 * f64::from(i % 3) };
                 let index = -0.3 + 0.5 * x + offset + (0.4 + slope_offset) * score;
-                let y = f64::from(u8::from(uniform(0.754_877_666_25) < normal_cdf(index)));
+                let y = f64::from(u8::from(if decided {
+                    score > x
+                } else {
+                    uniform(0.754_877_666_25) < normal_cdf(index)
+                }));
                 [y, x, z, f64::from(1 + i % 2), offset, slope_offset]
                     .map(|value| format!("{value:.17e}"))
                     .to_vec()
@@ -151,6 +173,8 @@ mod tests {
             )
             .unwrap_or_else(|error| panic!("{name}: {error}"));
             let fit = model.unified().expect("a saved fit");
+            let armed = fit.artifacts.jeffreys_arming_evidence.is_some();
+            assert_eq!(armed, decided, "{name}: the armed prior");
             let posterior = model
                 .bernoulli_marginal_slope_predictor()
                 .expect("the predictor of the fit")

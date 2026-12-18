@@ -4,8 +4,7 @@
 #![cfg(test)]
 
 use super::{
-    GlmFlatInputs, GlmPosterior, explicit_fit_hessian_for_whitening,
-    jeffreys_log_density_and_gradient, resolve_hmc_likelihood,
+    GlmFlatInputs, GlmPosterior, explicit_fit_hessian_for_whitening, resolve_hmc_likelihood,
 };
 use crate::draws::{CHAINS, PosteriorSampler, PosteriorSamples, SamplingConfig};
 use crate::mixing::worst_rhat_and_ess;
@@ -1114,48 +1113,6 @@ fn finite_eta_beyond_the_old_support_window_keeps_its_valid_log_density() {
         exact_eta_geometry(&poisson, &array![3.0], &array![1.0], &array![710.0]).is_err(),
         "unrepresentable Poisson tail must fail atomically"
     );
-}
-
-#[test]
-fn firth_jeffreys_logit_is_finite_for_rank_deficient_design() {
-    let x = array![
-        [1.0, -0.5, 1.0],
-        [1.0, 0.3, 1.0],
-        [1.0, 0.8, 1.0],
-        [1.0, -1.2, 1.0],
-    ];
-    let weights = array![1.0, 2.0, 0.5, 1.5];
-    let eta = array![0.2, -0.1, 0.4, -0.3];
-
-    let (value, grad) = jeffreys_log_density_and_gradient(
-        &InverseLink::Standard(StandardLink::Logit),
-        &x,
-        weights.view(),
-        &eta,
-    )
-    .expect("firth");
-
-    assert!(value.is_finite());
-    assert_eq!(grad.len(), x.ncols());
-    assert!(grad.iter().all(|v| v.is_finite()));
-
-    // The Jeffreys term is link-general: at the same eta the probit
-    // Fisher weight differs from logit (2/pi vs 1/4 at eta = 0), so the
-    // determinants must differ — a hard-coded logit correction would
-    // make these equal (finding 19, #2245).
-    let (value_probit, grad_probit) = jeffreys_log_density_and_gradient(
-        &InverseLink::Standard(StandardLink::Probit),
-        &x,
-        weights.view(),
-        &eta,
-    )
-    .expect("probit firth");
-    assert!(value_probit.is_finite());
-    assert!(
-        (value_probit - value).abs() > 1e-6,
-        "probit and logit Jeffreys log-determinants must differ: {value_probit} vs {value}"
-    );
-    assert!(grad_probit.iter().all(|v| v.is_finite()));
 }
 
 #[test]

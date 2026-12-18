@@ -641,7 +641,6 @@ fn a_root_priced_rho_gradient_matches_its_value_2959() {
             knotspec: BSplineKnotSpec::Generate { data_range: (0.0, 1.0), num_internal_knots: 4 },
             double_penalty: true,
             identifiability: BSplineIdentifiability::None,
-            boundary: OneDimensionalBoundary::Open,
             boundary_conditions: BSplineBoundaryConditions::default(),
         },
     });

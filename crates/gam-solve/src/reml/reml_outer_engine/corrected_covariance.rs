@@ -61,6 +61,6 @@ pub(crate) fn spectral_regularize(sigma: f64, epsilon: f64) -> f64 {
 /// meaningful eigenvalue (for p ≤ 10⁶, ε ≤ 1.5e-2; well-conditioned
 /// problems have min σ ≫ ε and are unaffected).
 #[inline]
-pub(crate) fn spectral_epsilon(eigenvalues: &[f64]) -> f64 {
-    f64::EPSILON.sqrt() * (eigenvalues.len() as f64).max(1.0)
+pub(crate) fn spectral_epsilon(dimension: usize) -> f64 {
+    f64::EPSILON.sqrt() * (dimension as f64).max(1.0)
 }

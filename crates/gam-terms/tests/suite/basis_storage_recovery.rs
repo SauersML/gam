@@ -2,8 +2,8 @@
 
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
 use gam_terms::basis::{
-    BasisMetadata, BasisWorkspace, CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder,
-    OneDimensionalBoundary, SpatialIdentifiability, build_duchon_basiswithworkspace,
+    BasisMetadata, CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder,
+    OneDimensionalBoundary, SpatialIdentifiability, build_duchon_basis_within,
 };
 use ndarray::{Array1, Array2};
 
@@ -36,8 +36,7 @@ fn the_storage_route_changes_how_the_basis_is_carried_not_which_basis_it_is_2684
         radial_reparam: None,
     };
     let build = |spec: &DuchonBasisSpec, dense_limit: usize| {
-        let mut workspace = BasisWorkspace::with_dense_limit(dense_limit);
-        build_duchon_basiswithworkspace(data.view(), spec, &mut workspace).expect("a basis")
+        build_duchon_basis_within(data.view(), spec, dense_limit).expect("a basis")
     };
     let stored = build(&spec, 1 << 30);
     // Two builds may turn the columns in two ways, so the second one is given the way of the first.

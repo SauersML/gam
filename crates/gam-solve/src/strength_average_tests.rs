@@ -139,6 +139,7 @@ impl Example {
 
     fn average(&self, strengths: &Array1<f64>, index: usize, noise: NoiseVariance) -> StrengthAverage {
         QuadraticFit {
+            rows: 8,
             gram: &self.gram,
             response: &self.response,
             penalties: &self.penalties,
@@ -248,6 +249,7 @@ fn a_steep_slope_keeps_its_strength_far_below_the_data() {
     let best = (noise / slope).powi(2);
     let (away, factor, deviance) = refit(best);
     let average = QuadraticFit {
+        rows: 8,
         gram: &array![[rows]],
         response: &array![rows * slope],
         penalties: &[penalty(array![[1.0]], 0, 1)],
@@ -305,6 +307,7 @@ fn a_strength_beside_one_at_its_limit_has_its_average() {
     };
     let strengths = array![1.5e-3, 1e13];
     let [plain, seen] = [&example, &turned].map(|example| QuadraticFit {
+        rows: 8,
         gram: &example.gram,
         response: &example.response,
         penalties: &example.penalties,
@@ -354,6 +357,7 @@ fn the_curves_of_a_group_smooth_have_their_own_shared_directions() {
         let penalties = roots.each_ref().map(|root| penalty(root.dot(mix), 1, columns + 1));
         let noise = NoiseVariance::Known(1.0);
         let fit = QuadraticFit {
+            rows: 8,
             gram: &gram,
             response: &response,
             penalties: &penalties,
@@ -419,20 +423,53 @@ fn one_strength_gets_its_average() {
         let law = &inverse * average.noise
             + average.directions.dot(&spread).dot(&average.directions.t())
             + shift.dot(&shift.t());
-        let correction = QuadraticFit {
+        let fit = QuadraticFit {
+            rows: 8,
             gram: &example.gram,
             response: &example.response,
             penalties: &example.penalties,
             strengths: &strengths,
             noise,
-        }
-        .smoothing_correction(&root_of(&inverse), &array![[0.5]], &Array2::ones((4, 1)), None)
-        .expect("a correction");
+        };
+        // The small variances of `inverse` are rounded at its largest one, and a root of it has that.
+        let inverse_root = fit.root();
+        let correction = fit
+            .smoothing_correction(&inverse_root, &array![[0.5]], &Array2::ones((4, 1)), None)
+            .expect("a correction");
         assert_close(&(&inverse * 0.4 + &correction.matrix), &law, 1e-8);
-        let root = correction.covariance_root(&root_of(&inverse));
+        let root = correction.covariance_root(&inverse_root);
         assert_close(&root.dot(&root.t()), &law, 1e-8);
     }
     assert!(narrowed > 0, "no strength narrowed a direction");
+}
+
+/// A level is the sum of two groups' indicators, so no row sees the direction in which it goes up and
+/// they go down. The sums over the rows leave rounding there, negative as often as not, and the
+/// groups' strength has its average all the same.
+#[test]
+fn a_direction_that_only_rounding_sees_takes_no_average_away() {
+    let rows = 20_000;
+    for case in 0..6 {
+        let mut gram = Array2::<f64>::zeros((3, 3));
+        for row in 0..rows {
+            let weight = 0.03 + 0.02 * ((1.7 + f64::from(case)) * row as f64).sin();
+            let group = if row % 3 == 0 { 1 } else { 2 };
+            for (one, other) in [(0, 0), (0, group), (group, 0), (group, group)] {
+                gram[[one, other]] += weight;
+            }
+        }
+        let fit = QuadraticFit {
+            gram: &gram,
+            rows,
+            response: &array![20.0, 5.0, 15.0],
+            penalties: &[penalty(Array2::eye(2), 1, 3)],
+            strengths: &array![1.5],
+            noise: NoiseVariance::Known(1.0),
+        };
+        let average = fit.averaged(0, None).unwrap_or_else(|| panic!("no average in case {case}"));
+        let seen = average.directions.column(0).mapv(f64::abs).sum() > 0.0;
+        assert!(seen && average.within.iter().all(|variance| *variance > 0.0), "{}", average.within);
+    }
 }
 
 /// Six equal penalties on two directions, and the response pulls along the first alone. Each average
@@ -445,6 +482,7 @@ fn many_strengths_on_the_same_directions_leave_a_positive_variance() {
     let penalties = vec![penalty(Array2::eye(2), 0, 2); 6];
     let strengths = Array1::from_elem(6, 4.0 / 18.0);
     let fit = QuadraticFit {
+        rows: 8,
         gram: &gram,
         response: &response,
         penalties: &penalties,
@@ -478,6 +516,7 @@ fn the_covariance_of_averaged_parameters_does_not_matter() {
     let strengths = array![1.5, 0.6];
     let inverse = example.at(&strengths).1;
     let fit = QuadraticFit {
+        rows: 8,
         gram: &example.gram,
         response: &example.response,
         penalties: &example.penalties,
@@ -512,6 +551,7 @@ fn data_without_noise_leave_nothing_to_average() {
         .expect("a positive definite Hessian")
         .solve_mat_in_place(&mut inverse);
     let correction = QuadraticFit {
+        rows: 8,
         gram: &gram,
         response: &(&example.response * precision),
         penalties: &example.penalties,
@@ -534,6 +574,7 @@ fn a_penalty_that_restrains_nothing_changes_nothing() {
     let corrected = |example: &Example| {
         let count = example.penalties.len();
         let averaged = QuadraticFit {
+            rows: 8,
             gram: &example.gram,
             response: &example.response,
             penalties: &example.penalties,
@@ -561,6 +602,7 @@ fn a_penalty_that_restrains_nothing_changes_nothing() {
 fn a_penalty_without_data_has_no_average() {
     let gram = array![[3.0, 0.0], [0.0, 0.0]];
     let averaged = QuadraticFit {
+        rows: 8,
         gram: &gram,
         response: &array![1.0, 0.0],
         penalties: &[penalty(array![[1.0]], 1, 2)],
@@ -578,6 +620,7 @@ fn a_likelihood_without_a_mode_of_its_own_keeps_the_first_order_part() {
     let gram = Array2::from_diag(&array![3.0, 5.0, -0.2]);
     let response = array![1.0, 2.0, 0.5];
     let fit = QuadraticFit {
+        rows: 8,
         gram: &gram,
         response: &response,
         penalties: &[penalty(Array2::eye(2), 1, 3)],
@@ -604,6 +647,7 @@ fn a_strength_of_a_constrained_coefficient_has_no_average() {
     let penalties = [penalty(array![[1.0]], 0, 2), penalty(array![[1.0]], 1, 2)];
     let strengths = array![1.0, 2.0];
     let fit = QuadraticFit {
+        rows: 8,
         gram: &gram,
         response: &response,
         penalties: &penalties,
@@ -647,6 +691,7 @@ fn a_held_coefficient_is_an_offset_of_the_others() {
     for wall in [0.0, 0.7] {
         let offset = response.select(Axis(0), &kept) - &(gram.column(1).select(Axis(0), &kept) * wall);
         let whole = QuadraticFit {
+            rows: 8,
             gram: &gram,
             response: &response,
             penalties: &[penalty(array![[1.0]], 2, 3), penalty(array![[1.0]], 1, 3)],
@@ -654,6 +699,7 @@ fn a_held_coefficient_is_an_offset_of_the_others() {
             noise: NoiseVariance::Known(1.0),
         };
         let without = QuadraticFit {
+            rows: 8,
             gram: &rest,
             response: &offset,
             penalties: &[penalty(array![[1.0]], 1, 2)],
@@ -708,6 +754,7 @@ fn a_held_coefficient_takes_no_part_in_what_the_others_lose() {
         free: array![[1.0, 0.0], [0.0, 0.0], [0.0, 1.0]],
     };
     let whole = QuadraticFit {
+        rows: 8,
         gram: &gram,
         response: &response,
         penalties: &[penalty(array![[1.0]], 2, 3), penalty(array![[1.0]], 1, 3)],
@@ -716,6 +763,7 @@ fn a_held_coefficient_takes_no_part_in_what_the_others_lose() {
     };
     let held = lost(whole, [0.0, 1.7, 1e-3], Some(&walls));
     let without = QuadraticFit {
+        rows: 8,
         gram: &part(&gram),
         response: &response.select(Axis(0), &kept),
         penalties: &[penalty(array![[1.0]], 1, 2)],
@@ -734,6 +782,7 @@ fn the_factors_give_the_same_covariance_as_the_matrix() {
     let gram = array![[8.0, 1.5, 2.0], [1.5, 6.0, 2.5], [2.0, 2.5, 7.0]];
     let strengths = array![1e-3, 1.7];
     let fit = QuadraticFit {
+        rows: 8,
         gram: &gram,
         response: &array![3.0, -4.0, 5.0],
         penalties: &[penalty(array![[1.0]], 2, 3), penalty(array![[1.0]], 1, 3)],
@@ -790,6 +839,7 @@ fn columns_that_are_almost_the_same_have_an_average() {
         );
         let inverse_root = inverse_of_upper(&householder_r(stacked(design.view(), penalized.view())));
         let fit = QuadraticFit {
+            rows: 8,
             gram: &example.gram,
             response: &example.response,
             penalties: &example.penalties,

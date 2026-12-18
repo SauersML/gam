@@ -41,7 +41,6 @@ mod spatial_search_tests {
                 double_penalty,
                 identifiability: BSplineIdentifiability::None,
                 boundary_conditions: BSplineBoundaryConditions::default(),
-                boundary: OneDimensionalBoundary::Open,
             },
         }
     }

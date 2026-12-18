@@ -1,5 +1,4 @@
 use super::*;
-use gam_linalg::matrix::DenseDesignOperator;
 
 // ════ The Hessian as its eigenpairs
 
@@ -203,9 +202,7 @@ impl DenseSpectralOperator {
         let epsilon = if mode == PseudoLogdetMode::PositiveDefinite {
             0.0
         } else {
-            spectral_epsilon(eigenvalues.as_slice().ok_or_else(|| {
-                "dense spectral pseudo-logdet: the eigenvalue array is not contiguous".to_string()
-            })?)
+            spectral_epsilon(n)
         };
 
         // Which eigenpairs count in the log-determinant, every trace and every solve.

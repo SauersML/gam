@@ -23,12 +23,16 @@ impl CurveFunctions {
         spec: &BSplineBasisSpec,
     ) -> Result<Self, BasisError> {
         let degree = spec.degree;
-        let circle = match spec.boundary {
-            OneDimensionalBoundary::Open => None,
-            OneDimensionalBoundary::Cyclic { start, end } => Some((start, end)),
-        };
-        let (range, count) = match (&spec.knotspec, circle) {
-            (BSplineKnotSpec::NaturalCubicRegression { knots }, _) => {
+        let open = |knots| Ok(Self::Open { knots, degree });
+        let (range, count) = match &spec.knotspec {
+            BSplineKnotSpec::Generate { data_range, num_internal_knots } => {
+                return open(generate_full_knot_vector(*data_range, *num_internal_knots, degree)?);
+            }
+            BSplineKnotSpec::Automatic { num_internal_knots, placement, .. } => {
+                return open(automatic_knot_vector(data, *num_internal_knots, *placement, degree)?);
+            }
+            BSplineKnotSpec::Provided(knots) => return open(knots.clone()),
+            BSplineKnotSpec::NaturalCubicRegression { knots } => {
                 if matches!(spec.identifiability, BSplineIdentifiability::RemoveLinearTrend) {
                     crate::bail_invalid_basis!(
                         "natural cubic regression spline (bs=\"cr\"/\"cs\") does not support \
@@ -44,38 +48,8 @@ impl CurveFunctions {
                 }
                 return Ok(Self::NaturalCubic { knots: knots.clone() });
             }
-            (BSplineKnotSpec::Generate { data_range, num_internal_knots }, None) => {
-                let knots = generate_full_knot_vector(*data_range, *num_internal_knots, degree)?;
-                return Ok(Self::Open { knots, degree });
-            }
-            (BSplineKnotSpec::Automatic { num_internal_knots, placement, .. }, None) => {
-                let knots = automatic_knot_vector(data, *num_internal_knots, *placement, degree)?;
-                return Ok(Self::Open { knots, degree });
-            }
-            (BSplineKnotSpec::Provided(knots), None) => {
-                return Ok(Self::Open { knots: knots.clone(), degree });
-            }
-            (BSplineKnotSpec::PeriodicUniform { data_range, num_basis, .. }, circle) => {
-                if let Some((start, end)) = circle {
-                    let tol = 1e-12 * (end - start).abs().max(1.0);
-                    if (data_range.0 - start).abs() > tol || (data_range.1 - end).abs() > tol {
-                        crate::bail_invalid_basis!(
-                            "periodic B-spline knot range ({}, {}) conflicts with cyclic boundary \
-                             ({start}, {end})",
-                            data_range.0,
-                            data_range.1
-                        );
-                    }
-                }
+            BSplineKnotSpec::PeriodicUniform { data_range, num_basis, .. } => {
                 (*data_range, *num_basis)
-            }
-            (
-                BSplineKnotSpec::Generate { num_internal_knots, .. }
-                | BSplineKnotSpec::Automatic { num_internal_knots, .. },
-                Some(circle),
-            ) => (circle, num_internal_knots + degree + 1),
-            (BSplineKnotSpec::Provided(knots), Some(circle)) => {
-                (circle, knots.len().saturating_sub(degree + 1))
             }
         };
         if range.1 <= range.0 {

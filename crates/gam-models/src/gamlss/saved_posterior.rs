@@ -8,6 +8,7 @@ use crate::inference::model::{
 };
 use crate::saved_prior::SavedPrior;
 use crate::survival::predict::resolve_termspec_for_prediction;
+use gam_custom_family::FittedJeffreysPrior;
 use std::collections::HashMap;
 
 /// The rows a saved model was fitted to.
@@ -49,12 +50,13 @@ enum Family {
     Dispersion(DispersionGlmLocationScaleFamily),
 }
 
-/// The log likelihood and the prior of a fit in its saved coefficients: those of the location, of
+/// The log likelihood and the priors of a fit in its saved coefficients: those of the location, of
 /// the log scale (or log precision) and of the link wiggle, in this order.
 pub struct LocationScalePosterior {
     family: Family,
     designs: [SharedDesign; 2],
     offsets: [Array1<f64>; 2],
+    jeffreys: FittedJeffreysPrior,
     prior: SavedPrior,
 }
 
@@ -86,8 +88,15 @@ impl LocationScalePosterior {
                 fit.beta.len()
             ));
         }
+        let designs = [location, log_scale].map(SharedDesign::new);
+        let mut blocks: Vec<DesignMatrix> = designs.iter().map(|x| x.matrix().clone()).collect();
+        // The rows evaluate the wiggle at their own index. Its block has no fixed design.
+        if let Some(warp) = &warp {
+            blocks.push(Array2::<f64>::zeros((rows.response.len(), warp.beta.len())).into());
+        }
         let knots = warp.map(|warp| (Array1::from_vec(warp.knots), warp.degree));
 
+        let jeffreys_armed = fit.artifacts.jeffreys_arming_evidence.is_some();
         let (y, weights) = (rows.response, rows.prior_weights);
         let family = if class == PredictModelClass::DispersionLocationScale {
             let response = model.likelihood().response;
@@ -97,7 +106,7 @@ impl LocationScalePosterior {
                 kind,
                 y,
                 weights,
-                jeffreys_armed: false,
+                jeffreys_armed,
             })
         } else if class == PredictModelClass::GaussianLocationScale {
             let scale = gaussian_location_scale_saved_response_scale(model.payload())
@@ -123,7 +132,7 @@ impl LocationScalePosterior {
                         sigma_floor,
                         wiggle_knots,
                         wiggle_degree,
-                        jeffreys_armed: false,
+                        jeffreys_armed,
                     })
                 }
             }
@@ -139,7 +148,7 @@ impl LocationScalePosterior {
                     link_kind,
                     threshold_design: None,
                     log_sigma_design: None,
-                    jeffreys_armed: false,
+                    jeffreys_armed,
                 }),
                 Some((wiggle_knots, wiggle_degree)) => {
                     Family::WarpedBinomial(BinomialLocationScaleWiggleFamily {
@@ -150,7 +159,7 @@ impl LocationScalePosterior {
                         log_sigma_design: None,
                         wiggle_knots,
                         wiggle_degree,
-                        jeffreys_armed: false,
+                        jeffreys_armed,
                     })
                 }
             }
@@ -159,8 +168,9 @@ impl LocationScalePosterior {
         };
         let posterior = Self {
             family,
-            designs: [location, log_scale].map(SharedDesign::new),
+            designs,
             offsets: [location_offset, log_scale_offset],
+            jeffreys: FittedJeffreysPrior::of_fit(fit, blocks)?,
             prior: SavedPrior::of_fit(fit)?,
         };
         // A sampler only learns that a point has no density. Why the fitted one has none is said
@@ -173,11 +183,15 @@ impl LocationScalePosterior {
 
     /// The log density at `beta` up to a constant, with its gradient. `None` where there is none.
     pub fn log_density(&self, beta: &Array1<f64>, gradient: &mut Array1<f64>) -> Option<f64> {
-        let likelihood = self.log_likelihood(beta).ok()?;
+        let likelihood = self.log_likelihood(beta).ok()??;
         self.prior.log_posterior(beta, likelihood, gradient)
     }
 
-    fn log_likelihood(&self, beta: &Array1<f64>) -> Result<(f64, Array1<f64>), String> {
+    /// With the Jeffreys prior of a fit that armed it. `None` where that one has no density.
+    fn log_likelihood(
+        &self,
+        beta: &Array1<f64>,
+    ) -> Result<Option<(f64, Array1<f64>)>, String> {
         let [location, log_scale] = &self.designs;
         let (first, rest) = beta.view().split_at(Axis(0), location.matrix().ncols());
         let (second, warp) = rest.split_at(Axis(0), log_scale.matrix().ncols());
@@ -201,7 +215,10 @@ impl LocationScalePosterior {
             Family::Dispersion(family) => {
                 let (value, [mean, precision]) = family.log_likelihood_and_scores(&states)?;
                 let scores = [location.transpose_times(&mean), log_scale.transpose_times(&precision)];
-                Ok((value, ndarray::concatenate![Axis(0), scores[0], scores[1]]))
+                let slopes = ndarray::concatenate![Axis(0), scores[0], scores[1]];
+                self.jeffreys
+                    .add_to(family, &states, (value, slopes))
+                    .map_err(|error| error.to_string())
             }
             Family::WarpedGaussian(family) => {
                 states.push(bend(family.wiggle_design(states[0].eta.view())?));
@@ -223,9 +240,11 @@ impl LocationScalePosterior {
         &self,
         family: &F,
         states: &[ParameterBlockState],
-    ) -> Result<(f64, Array1<f64>), String> {
+    ) -> Result<Option<(f64, Array1<f64>)>, String> {
         let loss = family.likelihood_rows(states, 0)?.derivatives(&self.designs)?.gradient()?;
-        Ok((family.log_likelihood_only(states)?, -loss))
+        self.jeffreys
+            .add_to(family, states, (family.log_likelihood_only(states)?, -loss))
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -236,7 +255,8 @@ mod tests {
     use crate::saved_prior::assert_posterior_of_fit;
 
     /// Rows that weigh differently and carry offsets, for each family and, where the formula takes
-    /// one, with a link wiggle.
+    /// one, with a link wiggle. `x` separates the yes from the no under the logit link, and that fit
+    /// arms its Jeffreys prior.
     #[test]
     fn saved_location_scale_posterior_has_the_slope_and_curvature_of_the_fit() {
         let gaussian = ("gaussian", None, 500.0);
@@ -246,6 +266,7 @@ mod tests {
             (gaussian, "y ~ s(x)"),
             (binomial, "y ~ s(x)"),
             (binomial, "y ~ s(x) + linkwiggle(internal_knots=4)"),
+            (("binomial", Some("logit"), 1.0), "y ~ linear(x, double_penalty=false)"),
             (other("gamma"), "y ~ s(x)"),
             (other("negative-binomial"), "y ~ s(x)"),
             (other("beta"), "y ~ s(x)"),
@@ -264,6 +285,7 @@ mod tests {
                     "negative-binomial" => (1.0 + latent + deviation).exp().floor(),
                     "beta" => (1.0 + (latent + deviation).exp()).recip(),
                     "tweedie(1.5)" => ((latent + deviation).exp() - 0.5).max(0.0),
+                    "binomial" if link == Some("logit") => f64::from(u8::from(x > 0.3)),
                     _ => f64::from(u8::from(latent * (-0.3 * x - noise_offset).exp() < noise)),
                 };
                 let weight = f64::from(1 + i % 2);
@@ -304,6 +326,8 @@ mod tests {
             .expect("its posterior");
 
             let fit = model.unified().expect("a saved fit");
+            let armed = fit.artifacts.jeffreys_arming_evidence.is_some();
+            assert_eq!(armed, link == Some("logit"), "{family}, {formula}: the armed prior");
             assert_posterior_of_fit(&format!("{family}, {formula}"), fit, |beta, gradient| {
                 posterior.log_density(beta, gradient)
             });

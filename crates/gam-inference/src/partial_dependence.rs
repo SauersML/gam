@@ -474,7 +474,6 @@ mod tests {
     use super::*;
     use gam_terms::basis::{
         BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotSpec,
-        OneDimensionalBoundary,
     };
     use gam_terms::smooth::{
         FactorSmoothFlavour, FactorSmoothSpec, LinearCoefficientGeometry, LinearTermSpec, RandomEffectTermSpec,
@@ -517,7 +516,6 @@ mod tests {
             },
             double_penalty: false,
             identifiability: BSplineIdentifiability::None,
-            boundary: OneDimensionalBoundary::Open,
             boundary_conditions: BSplineBoundaryConditions::default(),
         }
     }

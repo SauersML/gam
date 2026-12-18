@@ -20,7 +20,7 @@ use crate::survival::location_scale::{
 };
 use crate::survival::lognormal_kernel::HazardLoading;
 use crate::survival::marginal_slope::DEFAULT_SURVIVAL_MARGINAL_SLOPE_DERIVATIVE_GUARD;
-use crate::wiggle::{monotone_wiggle_basis_with_derivative_order, split_wiggle_penalty_orders};
+use crate::wiggle::split_wiggle_penalty_orders;
 use gam_linalg::matrix::{
     DenseDesignMatrix, DesignMatrix, SparseDesignMatrix, symmetrize_in_place,
 };
@@ -29,7 +29,7 @@ use gam_problem::{InverseLink, StandardLink};
 use gam_solve::mixture_link::state_fromspec;
 use gam_terms::basis::{
     BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotSpec,
-    BasisMetadata, BasisOptions, CurveFunctions, Dense, KnotSource, OneDimensionalBoundary,
+    BasisMetadata, BasisOptions, CurveFunctions, Dense, KnotSource,
     bspline_derivative_penalty_matrix, build_bspline_basis_1d, create_basis,
     generate_full_knot_vector_quantile, ispline_columns_varying_on, ispline_modelling_interval,
     ispline_value_and_first_derivative, quantile_knot_support,
@@ -1255,7 +1255,6 @@ fn ispline_time_penalties(
             knotspec: BSplineKnotSpec::Provided(knots.clone()),
             double_penalty: false,
             identifiability: BSplineIdentifiability::None,
-            boundary: OneDimensionalBoundary::Open,
             boundary_conditions: BSplineBoundaryConditions::default(),
         },
     )
@@ -2899,23 +2898,6 @@ pub(crate) fn build_latent_survival_baseline_offsets(
 // Time wiggle construction
 // ---------------------------------------------------------------------------
 
-pub fn build_survival_timewiggle_derivative_design(
-    eta_exit: &Array1<f64>,
-    derivative_exit: &Array1<f64>,
-    knots: &Array1<f64>,
-    degree: usize,
-) -> Result<Array2<f64>, String> {
-    let mut design_derivative_exit =
-        monotone_wiggle_basis_with_derivative_order(eta_exit.view(), knots, degree, 1)?;
-    for i in 0..design_derivative_exit.nrows() {
-        let chain = derivative_exit[i];
-        for j in 0..design_derivative_exit.ncols() {
-            design_derivative_exit[[i, j]] *= chain;
-        }
-    }
-    Ok(design_derivative_exit)
-}
-
 /// Build the dynamic "baseline as prior" timewiggle runtime.
 ///
 /// The baseline offsets are used only to initialize the wiggle knot placement
@@ -3268,7 +3250,6 @@ fn time_margin_template(
             knotspec: knots,
             double_penalty: false,
             identifiability: BSplineIdentifiability::None,
-            boundary: OneDimensionalBoundary::Open,
             boundary_conditions: BSplineBoundaryConditions::default(),
         },
     )

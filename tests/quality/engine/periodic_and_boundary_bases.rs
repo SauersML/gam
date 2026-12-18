@@ -5,7 +5,7 @@ use gam::basis::{
     BSplineBasisSpec, BSplineBoundaryConditions, BSplineEndpointBoundaryCondition,
     BSplineIdentifiability, BSplineKnotSpec, BasisBuildResult, BasisError, BasisMetadata,
     BasisOptions, CenterStrategy, CurveFunctions, Dense, FixedBasis, KnotSource,
-    OneDimensionalBoundary, SphereMethod, SphericalSplineBasisSpec, build_bspline_basis_1d,
+    SphereMethod, SphericalSplineBasisSpec, build_bspline_basis_1d,
     build_spherical_spline_basis, create_basis, cyclic_bspline_derivative_penalty_matrix,
 };
 use ndarray::{Array1, Array2, Axis, array};
@@ -113,7 +113,6 @@ fn at_ends(
         },
         double_penalty: false,
         identifiability: BSplineIdentifiability::None,
-        boundary: OneDimensionalBoundary::Open,
         boundary_conditions: BSplineBoundaryConditions { left, right },
     };
     // The basis never has more functions than distinct points.

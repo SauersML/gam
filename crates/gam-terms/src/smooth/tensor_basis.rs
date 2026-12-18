@@ -11,8 +11,8 @@
 
 use super::*;
 use crate::basis::{
-    CanonicalPenaltyBlock, CurveFunctions, OneDimensionalBoundary, analyze_penalty_block,
-    charted_design, constructive_ridge_from_null_metric_factor,
+    CanonicalPenaltyBlock, CurveFunctions, analyze_penalty_block, charted_design,
+    constructive_ridge_from_null_metric_factor,
     cyclic_bspline_derivative_penalty_factor, sum_to_zero_transform,
 };
 use faer::Side;
@@ -41,30 +41,10 @@ impl TensorMargin {
         dim: usize,
         x: ArrayView1<'_, f64>,
         spec: &BSplineBasisSpec,
-        declared_period: Option<f64>,
     ) -> Result<Self, BasisError> {
         let mut spec = spec.clone();
         // The chart of the product decides what is identifiable. A margin keeps all its columns.
         spec.identifiability = BSplineIdentifiability::None;
-        if let Some(period) = declared_period
-            && !matches!(spec.knotspec, BSplineKnotSpec::PeriodicUniform { .. })
-            && spec.boundary.period().is_none()
-        {
-            let BSplineKnotSpec::Generate { data_range: (start, _), .. } = spec.knotspec else {
-                crate::bail_invalid_basis!(
-                    "TensorBSpline margin {dim} declares period {period} but its knot \
-                     specification has no generated range to anchor the period on; use a \
-                     PeriodicUniform marginal knotspec"
-                );
-            };
-            if !(period.is_finite() && period > 0.0) {
-                crate::bail_invalid_basis!(
-                    "TensorBSpline margin {dim} period must be positive and finite, got {period}"
-                );
-            }
-            spec.boundary = OneDimensionalBoundary::Cyclic { start, end: start + period };
-        }
-
         let built = build_bspline_basis_1d(x, &spec)?;
         let BasisMetadata::Curve { functions, .. } = built.metadata else {
             crate::bail_invalid_basis!("internal: margin {dim} of a tensor smooth is no curve");
@@ -677,12 +657,6 @@ pub(super) fn build_tensor_bspline_basis(
             spec.marginalspecs.len()
         );
     }
-    if !spec.periods.is_empty() && spec.periods.len() != count {
-        crate::bail_dim_basis!(
-            "TensorBSpline periods length {} does not match feature count {count}",
-            spec.periods.len()
-        );
-    }
     let anchored = |margin: &BSplineBasisSpec| margin.boundary_conditions.has_nonzero_anchor();
     if let Some(margin) = spec.marginalspecs.iter().position(anchored) {
         crate::bail_invalid_basis!(
@@ -703,10 +677,7 @@ pub(super) fn build_tensor_bspline_basis(
         .iter()
         .zip(&spec.marginalspecs)
         .enumerate()
-        .map(|(dim, (&column, margin))| {
-            let declared_period = spec.periods.get(dim).copied().flatten();
-            TensorMargin::build(dim, data.column(column), margin, declared_period)
-        })
+        .map(|(dim, (&column, margin))| TensorMargin::build(dim, data.column(column), margin))
         .collect::<Result<Vec<_>, _>>()?;
     let design = product_design(&margins)?;
     let chart = identifiability_chart(&spec.identifiability, &margins, &design)?;

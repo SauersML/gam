@@ -365,7 +365,6 @@ mod tests {
             knotspec,
             double_penalty: true,
             identifiability: BSplineIdentifiability::default(),
-            boundary: OneDimensionalBoundary::Open,
             boundary_conditions: BSplineBoundaryConditions::default(),
         }
     }

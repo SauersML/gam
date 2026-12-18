@@ -5,6 +5,7 @@ use super::*;
 use crate::inference::model::FittedModel;
 use crate::saved_prior::SavedPrior;
 use crate::survival::predict::{FittedSurvivalBlocks, FittedSurvivalRows};
+use gam_custom_family::FittedJeffreysPrior;
 
 /// The log posterior in the saved coefficients: those of the time transform, of the marginal
 /// index, of the slope of each score, of the score warp and of the link deviation, in this order.
@@ -15,6 +16,7 @@ pub struct SurvivalMarginalSlopePosterior {
     /// What the time block at the exit, the marginal index and the slope have beside their
     /// coefficients.
     offsets: [Array1<f64>; 3],
+    jeffreys: FittedJeffreysPrior,
     prior: SavedPrior,
 }
 
@@ -29,17 +31,26 @@ impl SurvivalMarginalSlopePosterior {
         let FittedSurvivalBlocks::MarginalSlope(blocks) = rows.blocks else {
             return Err("these are the rows of another survival likelihood".to_string());
         };
-        let (family, at_fit) =
+        let (mut family, at_fit) =
             saved_family_of_model(model, &blocks, &rows.entry_at_origin, events, prior_weights)?;
         let fit = model.unified().ok_or("a marginal-slope posterior needs the saved fit")?;
+        family.jeffreys_armed = fit.artifacts.jeffreys_arming_evidence.is_some();
         let designs = Self::designs(&family);
         let offsets = std::array::from_fn(|k| &at_fit[k].eta - &designs[k].dot(&at_fit[k].beta));
-        let posterior = Self { family, at_fit, offsets, prior: SavedPrior::of_fit(fit)? };
+        let mut designs = designs.map(DesignMatrix::clone).to_vec();
+        // The family reads only the width of these.
+        designs.extend(at_fit[3..].iter().map(|block| {
+            DesignMatrix::from(Array2::<f64>::zeros((block.eta.len(), block.beta.len())))
+        }));
+        let jeffreys = FittedJeffreysPrior::of_fit(fit, designs)?;
+        let prior = SavedPrior::of_fit(fit)?;
+        let posterior = Self { family, at_fit, offsets, jeffreys, prior };
         // A sampler only learns that a point has no density. Why the fitted one has none is said
         // here.
         posterior
             .log_likelihood(&fit.beta)
-            .map_err(|error| format!("the likelihood at the fitted coefficients: {error}"))?;
+            .map_err(|error| format!("the likelihood at the fitted coefficients: {error}"))?
+            .ok_or("the Jeffreys prior of the fit is zero at its coefficients")?;
         Ok(posterior)
     }
 
@@ -53,11 +64,15 @@ impl SurvivalMarginalSlopePosterior {
 
     /// The log density at `beta` up to a constant, with its gradient. `None` where there is none.
     pub fn log_density(&self, beta: &Array1<f64>, gradient: &mut Array1<f64>) -> Option<f64> {
-        let likelihood = self.log_likelihood(beta).ok()?;
+        let likelihood = self.log_likelihood(beta).ok()??;
         self.prior.log_posterior(beta, likelihood, gradient)
     }
 
-    fn log_likelihood(&self, beta: &Array1<f64>) -> Result<(f64, Array1<f64>), String> {
+    /// With the Jeffreys prior of a fit that armed it. `None` where that prior has no density.
+    fn log_likelihood(
+        &self,
+        beta: &Array1<f64>,
+    ) -> Result<Option<(f64, Array1<f64>)>, String> {
         let mut blocks = self.at_fit.clone();
         let mut start = 0;
         for block in &mut blocks {
@@ -71,7 +86,9 @@ impl SurvivalMarginalSlopePosterior {
         }
         let ExactNewtonJointGradientEvaluation { log_likelihood, gradient } =
             self.family.joint_gradient(&blocks)?;
-        Ok((log_likelihood, gradient))
+        self.jeffreys
+            .add_to(&self.family, &blocks, (log_likelihood, gradient))
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -88,9 +105,11 @@ mod tests {
 
     /// Rows that enter late, are censored, weigh differently and carry offsets: the posterior has the
     /// slope and the curvature of their fit, and the rows leave-one-out reads add up to the gradient
-    /// of the likelihood.
+    /// of the likelihood. A formula with `g` has a group without events, whose coefficient has no
+    /// finite estimate without the Jeffreys prior.
     fn check(formula: &str, slope_formula: &str, skewed: bool, slope_time_k: Option<usize>) {
         let name = format!("{formula}, slope {slope_formula} over {slope_time_k:?}, {skewed}");
+        let without_events = formula.contains("linear(g");
         let rows = (0..400).map(|i| {
             let at = f64::from(i);
             let uniform = |step: f64| (0.5 + step * at).fract();
@@ -107,13 +126,15 @@ mod tests {
             let window = 1.0 + 9.0 * uniform(0.569_840_290_99);
             let exit = failure.min(window).max(1e-3);
             let entry = if i % 4 == 0 { 0.3 * exit } else { 0.0 };
-            let event = f64::from(u8::from(failure <= window));
-            [entry, exit, event, x, z, z2, f64::from(1 + i % 2), offset, slope_offset]
+            let g = i % 5 == 2;
+            let event = f64::from(u8::from(failure <= window && !(g && without_events)));
+            let [g, weight] = [f64::from(u8::from(g)), f64::from(1 + i % 2)];
+            [entry, exit, event, x, z, z2, weight, offset, slope_offset, g]
                 .map(|value| format!("{value:.17e}"))
                 .to_vec()
                 .into()
         });
-        let headers = ["entry", "exit", "event", "x", "z", "z2", "w", "o", "os"];
+        let headers = ["entry", "exit", "event", "x", "z", "z2", "w", "o", "os", "g"];
         let data = gam_data::encode_recordswith_inferred_schema(
             headers.map(str::to_string).to_vec(),
             rows.collect(),
@@ -155,11 +176,14 @@ mod tests {
         )
         .unwrap_or_else(|error| panic!("{name}: {error}"));
         let fit = model.unified().expect("a saved fit");
+        let armed = fit.artifacts.jeffreys_arming_evidence.is_some();
+        assert_eq!(armed, without_events, "{name}: the armed prior");
         assert_posterior_of_fit(&name, fit, |beta, gradient| {
             posterior.log_density(beta, gradient)
         });
 
-        let (_, gradient) = posterior.log_likelihood(&fit.beta).expect("a likelihood");
+        let ExactNewtonJointGradientEvaluation { gradient, .. } =
+            posterior.family.joint_gradient(&posterior.at_fit).expect("a likelihood");
         let by_row = row_program(posterior.family.clone(), posterior.at_fit.clone())
             .unwrap_or_else(|error| panic!("{name}: {error}"));
         let mut summed = Array1::<f64>::zeros(gradient.len());
@@ -185,6 +209,12 @@ mod tests {
     #[test]
     fn saved_survival_marginal_slope_posterior_of_a_slope_along_follow_up() {
         check("Surv(entry, exit, event) ~ x", "1", false, Some(4));
+    }
+
+    #[test]
+    fn saved_survival_marginal_slope_posterior_of_a_group_without_events() {
+        let formula = "Surv(entry, exit, event) ~ x + linear(g, double_penalty=false)";
+        check(formula, "1", false, None);
     }
 
     #[test]
