@@ -15,6 +15,7 @@ use crate::estimate::reml::block_quadrature_contract::{
     NodeParts,
 };
 use ndarray::{Array1, Array2, ArrayView2, s};
+use std::ops::Range;
 
 /// Directional cubic non-Gaussianity diagnostic for the Laplace approximation.
 ///
@@ -118,72 +119,51 @@ fn directional_cubic_contractions(
 ) -> Array1<f64> {
     let k = directions.ncols();
     let mut cubics = Array1::<f64>::zeros(k);
-    if k == 0 {
+    let rows = design.nrows().min(c_weights.len());
+    if k == 0 || rows == 0 {
         return cubics;
     }
-    match design.as_sparse() {
-        Some(x_sparse) => {
-            // One structural pass over the CSC nonzeros scatters into all k
-            // projection columns at once, instead of k passes that each walk
-            // the same index arrays.
+    let project: Box<dyn Fn(Range<usize>) -> Array2<f64> + '_> = match design.as_sparse() {
+        // One structural pass over the CSC nonzeros scatters into all k
+        // projection columns at once, instead of k passes that each walk
+        // the same index arrays.
+        Some(x_sparse) => Box::new(move |panel: Range<usize>| {
             let (symbolic, values) = x_sparse.as_ref().parts();
             let col_ptr = symbolic.col_ptr();
             let row_idx = symbolic.row_idx();
-            let rows = x_sparse.nrows().min(c_weights.len());
-            if rows == 0 {
-                return cubics;
-            }
-            let panel = (CUBIC_PANEL_DOUBLES / k).clamp(1, rows);
-            let mut start = 0;
-            while start < rows {
-                let stop = (start + panel).min(rows);
-                let mut projections = Array2::<f64>::zeros((stop - start, k));
-                for col in 0..x_sparse.ncols() {
-                    let coeffs = directions.row(col);
-                    for ptr in col_ptr[col]..col_ptr[col + 1] {
-                        let row = row_idx[ptr];
-                        if row < start || row >= stop {
-                            continue;
-                        }
-                        let value = values[ptr];
-                        let mut target = projections.row_mut(row - start);
-                        for r in 0..k {
-                            target[r] += value * coeffs[r];
-                        }
+            let mut projections = Array2::<f64>::zeros((panel.len(), k));
+            for col in 0..x_sparse.ncols() {
+                let coeffs = directions.row(col);
+                for ptr in col_ptr[col]..col_ptr[col + 1] {
+                    let row = row_idx[ptr];
+                    if !panel.contains(&row) {
+                        continue;
                     }
-                }
-                for (offset, i) in (start..stop).enumerate() {
-                    let weight = c_weights[i];
-                    let row = projections.row(offset);
+                    let value = values[ptr];
+                    let mut target = projections.row_mut(row - panel.start);
                     for r in 0..k {
-                        cubics[r] += weight * row[r].powi(3);
+                        target[r] += value * coeffs[r];
                     }
                 }
-                start = stop;
             }
-        }
+            projections
+        }),
         None => {
             let x_dense = design.to_dense_arc();
-            let x_dense = x_dense.as_ref();
-            let rows = x_dense.nrows().min(c_weights.len());
-            if rows == 0 {
-                return cubics;
-            }
-            let panel = (CUBIC_PANEL_DOUBLES / k).clamp(1, rows);
-            let mut start = 0;
-            while start < rows {
-                let stop = (start + panel).min(rows);
-                let projections = fast_ab(&x_dense.slice(s![start..stop, ..]), directions);
-                for (offset, i) in (start..stop).enumerate() {
-                    let weight = c_weights[i];
-                    let row = projections.row(offset);
-                    for r in 0..k {
-                        cubics[r] += weight * row[r].powi(3);
-                    }
-                }
-                start = stop;
+            Box::new(move |panel: Range<usize>| fast_ab(&x_dense.slice(s![panel, ..]), directions))
+        }
+    };
+    let panel = (CUBIC_PANEL_DOUBLES / k).clamp(1, rows);
+    let mut start = 0;
+    while start < rows {
+        let stop = (start + panel).min(rows);
+        let projections = project(start..stop);
+        for (row, &weight) in projections.rows().into_iter().zip(c_weights.slice(s![start..stop])) {
+            for r in 0..k {
+                cubics[r] += weight * row[r].powi(3);
             }
         }
+        start = stop;
     }
     for value in cubics.iter_mut() {
         if !value.is_finite() {
@@ -653,24 +633,13 @@ fn block_quadrature_marginal_correction_in_chunks<T: BlockExcessTarget + ?Sized>
             })?)
         })
         .ok_or_else(|| working_memory_refusal("the accumulators' working bytes overflow usize"))?;
-    let governor = gam_runtime::resource::MemoryGovernor::global();
-    let mut chunk = chunk_limit.min(node_count);
-    let working_memory = loop {
-        let admitted = governor.remaining_bytes().saturating_sub(fixed_bytes) / node_bytes;
-        chunk = chunk.min(admitted).max(1);
-        let requested = node_bytes
-            .checked_mul(chunk)
-            .and_then(|bytes| bytes.checked_add(fixed_bytes))
-            .ok_or_else(|| working_memory_refusal("the chunk's working bytes overflow usize"))?;
-        match governor.try_reserve(requested, "#784 block Gauss–Hermite product rule chunk") {
-            Ok(reservation) => break reservation,
-            Err(error) if chunk == 1 => return Err(working_memory_refusal(&error.to_string())),
-            // Another reservation landed between reading the remaining budget and
-            // reserving; the next width is re-read against the new remainder and is
-            // strictly narrower, so this ends at a one-node chunk.
-            Err(_) => chunk -= 1,
-        }
-    };
+    let (working_memory, chunk) = reserve_chunk(
+        fixed_bytes,
+        node_bytes,
+        chunk_limit.min(node_count),
+        "#784 block Gauss–Hermite product rule chunk",
+    )
+    .map_err(|reason| working_memory_refusal(&reason))?;
     let reservation_bytes = working_memory.bytes();
 
     // Streaming, numerically-stable accumulation of the weighted log-sum-exp value and
@@ -1360,13 +1329,14 @@ fn combine_composite_sums(
     })
 }
 
-/// Reserve one chunk of a composite rule's node evaluations beside `fixed_bytes`: the
-/// widest chunk of at most `wanted` nodes the memory governor admits. `Err` carries
-/// the governor's reason when not even one node is admitted.
-fn reserve_composite_chunk(
+/// Reserve one chunk of a rule's node evaluations beside `fixed_bytes`: the widest chunk
+/// of at most `wanted` nodes the memory governor admits, under the name `what`. `Err`
+/// carries the governor's reason when not even one node is admitted.
+pub(super) fn reserve_chunk(
     fixed_bytes: usize,
     node_bytes: usize,
     wanted: usize,
+    what: &str,
 ) -> Result<(gam_runtime::resource::MemoryReservation, usize), String> {
     let governor = gam_runtime::resource::MemoryGovernor::global();
     let mut chunk = wanted.max(1);
@@ -1377,7 +1347,7 @@ fn reserve_composite_chunk(
             .checked_mul(chunk)
             .and_then(|bytes| bytes.checked_add(fixed_bytes))
             .ok_or_else(|| "the chunk's working bytes overflow usize".to_string())?;
-        match governor.try_reserve(requested, "#784 composite Gauss–Kronrod chunk") {
+        match governor.try_reserve(requested, what) {
             Ok(reservation) => return Ok((reservation, chunk)),
             Err(error) if chunk == 1 => return Err(error.to_string()),
             // Another reservation landed between reading the budget and reserving; the
@@ -1554,7 +1524,7 @@ fn composite_axis_rule<T: BlockExcessTarget + ?Sized>(
      -> Result<Vec<(CompositeCellSums, f64, CompositeCellMoments)>, BlockQuadratureRefusal> {
         let nodes = cells.len() * rule.len();
         let (reservation, chunk) =
-            reserve_composite_chunk(fixed_bytes, node_bytes, nodes)
+            reserve_chunk(fixed_bytes, node_bytes, nodes, "#784 composite Gauss–Kronrod chunk")
                 .map_err(|reason| working_memory(nodes, reason))?;
         chunk_nodes = chunk_nodes.max(chunk);
         reservation_bytes = reservation_bytes.max(reservation.bytes());

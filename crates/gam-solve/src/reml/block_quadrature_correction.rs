@@ -3,7 +3,9 @@
 //! axis with the mixed-axis part ([`MixedAxisRule`]), and the channels of its exact gradient.
 
 use super::block_axes::BlockAxes;
-use super::block_quadrature::{BlockQuadrature, hermite_axis_marginal_correction};
+use super::block_quadrature::{
+    BlockQuadrature, hermite_axis_marginal_correction, reserve_chunk,
+};
 use super::*;
 use gam_problem::estimation_error::BlockQuadratureCorrectionStage;
 use crate::estimate::reml::block_quadrature_contract::{
@@ -1564,26 +1566,14 @@ pub(super) fn visit_mixed_axis_nodes<T: BlockExcessTarget + ?Sized>(
         .node_working_bytes()
         .and_then(|bytes| bytes.checked_add(m.checked_mul(std::mem::size_of::<f64>())?))
         .ok_or_else(|| refusal("a node's working bytes overflow usize"))?;
-    let governor = gam_runtime::resource::MemoryGovernor::global();
     let mut start = 0;
     let mut chunk = q;
     while start < q {
-        chunk = chunk.min(q - start);
-        let reservation = loop {
-            let admitted = governor.remaining_bytes().saturating_sub(fixed_bytes) / node_bytes;
-            chunk = chunk.min(admitted).max(1);
-            let requested = node_bytes
-                .checked_mul(chunk)
-                .and_then(|bytes| bytes.checked_add(fixed_bytes))
-                .ok_or_else(|| refusal("the chunk's working bytes overflow usize"))?;
-            match governor.try_reserve(requested, "#784 mixed-axis rule chunk") {
-                Ok(reservation) => break reservation,
-                Err(error) if chunk == 1 => return Err(refusal(&error.to_string())),
-                // Another reservation landed between reading the remainder and
-                // reserving; the next width is re-read and strictly narrower.
-                Err(_) => chunk -= 1,
-            }
-        };
+        let wanted_nodes = chunk.min(q - start);
+        let (reservation, admitted) =
+            reserve_chunk(fixed_bytes, node_bytes, wanted_nodes, "#784 mixed-axis rule chunk")
+                .map_err(|reason| refusal(&reason))?;
+        chunk = admitted;
         let nodes = &rule.nodes[start..start + chunk];
         let mut draws = Array2::<f64>::zeros((m, chunk));
         for (mut draw, moved) in draws.columns_mut().into_iter().zip(nodes) {

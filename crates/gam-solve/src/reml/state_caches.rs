@@ -1,6 +1,7 @@
 use super::closed_rows::ClosedRows;
 use super::*;
 use gam_math::branch_free::{Row, RowKernel, sweep_rows};
+use gam_math::roundoff::CompensatedSum;
 use ndarray::ShapeBuilder;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
@@ -511,7 +512,7 @@ impl Gam784BlockTarget<'_> {
     /// The rounding band of an oracle node, from what its sums accumulate:
     /// - the displaced and base scaled half-deviances. Each is a compensated
     ///   sum ([`crate::pirls::stable_finite_signed_sum`]: one division per
-    ///   term, a Neumaier pass, one rescaling product), within
+    ///   term, a compensated pass, one rescaling product), within
     ///   `compensated_band(2, Σ|row|)` at any row count, plus the rounding each
     ///   row oracle commits forming its row: within
     ///   `γ_{ROW_ORACLE_FORMATION_ROUNDINGS}·(|row| + |ψ'_i|)` (see that count).
@@ -581,7 +582,7 @@ impl Gam784BlockTarget<'_> {
         Ok(value_diff - self.linear_taylor_term(s) - 0.5 * curv)
     }
 
-    /// `ψ'(η̂)·s`, one deterministic Neumaier pass.
+    /// `ψ'(η̂)·s`, one deterministic compensated pass.
     ///
     /// Near the mode the products are `O(1)` per row while the excess they cancel
     /// against is small, so a plain inner product's `γ_n·Σ|ψ'_i s_i|` rounding
@@ -594,22 +595,14 @@ impl Gam784BlockTarget<'_> {
             self.base_neg_score_at_mode.len(),
             "#784 displacement score length must match the mode score"
         );
-        let mut sum = 0.0_f64;
-        let mut compensation = 0.0_f64;
+        let mut sum = CompensatedSum::default();
         for (&score, &value) in self.base_neg_score_at_mode.iter().zip(s.iter()) {
-            let term = score * value;
-            let next = sum + term;
-            compensation += if sum.abs() >= term.abs() {
-                (sum - next) + term
-            } else {
-                (term - next) + sum
-            };
-            sum = next;
+            sum.add(score * value);
         }
-        sum + compensation
+        sum.value()
     }
 
-    /// `sum_i W_i s_i^2`, one deterministic Neumaier pass that preserves signed
+    /// `sum_i W_i s_i^2`, one deterministic compensated pass that preserves signed
     /// observed-curvature cancellation.
     ///
     /// Each term is formed as `(W_i s_i) s_i`, so a tiny `W_i` never meets a
@@ -629,8 +622,7 @@ impl Gam784BlockTarget<'_> {
                 self.weights_obs.len()
             )));
         }
-        let mut sum = 0.0_f64;
-        let mut compensation = 0.0_f64;
+        let mut sum = CompensatedSum::default();
         let mut direct = true;
         for (&weight, &value) in self.weights_obs.iter().zip(s.iter()) {
             if weight == 0.0 || value == 0.0 {
@@ -642,15 +634,9 @@ impl Gam784BlockTarget<'_> {
                 direct = false;
                 break;
             }
-            let next = sum + term;
-            compensation += if sum.abs() >= term.abs() {
-                (sum - next) + term
-            } else {
-                (term - next) + sum
-            };
-            sum = next;
+            sum.add(term);
         }
-        let value = sum + compensation;
+        let value = sum.value();
         if direct && value.is_finite() {
             return Ok(value);
         }
@@ -682,23 +668,15 @@ impl Gam784BlockTarget<'_> {
         if max_log == f64::NEG_INFINITY {
             return Ok(0.0);
         }
-        let mut sum = 0.0_f64;
-        let mut compensation = 0.0_f64;
+        let mut sum = CompensatedSum::default();
         for i in 0..s.len() {
             if self.weights_obs[i] == 0.0 || s[i] == 0.0 {
                 continue;
             }
             let log_term = self.weights_obs_log_abs[i] + 2.0 * s[i].abs().ln();
-            let term = self.weights_obs[i].signum() * (log_term - max_log).exp();
-            let next = sum + term;
-            compensation += if sum.abs() >= term.abs() {
-                (sum - next) + term
-            } else {
-                (term - next) + sum
-            };
-            sum = next;
+            sum.add(self.weights_obs[i].signum() * (log_term - max_log).exp());
         }
-        let normalized = sum + compensation;
+        let normalized = sum.value();
         if normalized == 0.0 {
             return Ok(0.0);
         }

@@ -192,32 +192,13 @@ pub fn evaluate(
 /// in [`evaluate`].
 pub(crate) fn evaluate_strict(prior: &RhoPrior, rho: &Array1<f64>) -> Result<RhoPriorEval, RhoPriorError> {
     let len = rho.len();
-    match prior {
-        RhoPrior::Flat => Ok(RhoPriorEval {
-            cost: 0.0,
-            gradient: Array1::zeros(len),
-            hessian: None,
-        }),
+    let coordinates: Vec<(&RhoPrior, String)> = match prior {
+        RhoPrior::Flat => {
+            return Ok(RhoPriorEval { cost: 0.0, gradient: Array1::zeros(len), hessian: None });
+        }
         RhoPrior::Normal { .. }
         | RhoPrior::GammaPrecision { .. }
-        | RhoPrior::PenalizedComplexity { .. } => {
-            let mut cost = 0.0;
-            let mut gradient = Array1::<f64>::zeros(len);
-            let mut hessian = Array2::<f64>::zeros((len, len));
-            let mut any_hessian = false;
-            for (idx, &r) in rho.iter().enumerate() {
-                let (c, g, h) = scalar_terms(prior, r, "rho prior")?;
-                cost += c;
-                gradient[idx] = g;
-                hessian[[idx, idx]] = h;
-                any_hessian |= h != 0.0;
-            }
-            Ok(RhoPriorEval {
-                cost,
-                gradient,
-                hessian: any_hessian.then_some(hessian),
-            })
-        }
+        | RhoPrior::PenalizedComplexity { .. } => vec![(prior, "rho prior".to_string()); len],
         RhoPrior::Independent(priors) => {
             if priors.len() != len {
                 return Err(RhoPriorError::dimension_mismatch(format!(
@@ -226,24 +207,22 @@ pub(crate) fn evaluate_strict(prior: &RhoPrior, rho: &Array1<f64>) -> Result<Rho
                     len
                 )));
             }
-            let mut cost = 0.0;
-            let mut gradient = Array1::<f64>::zeros(len);
-            let mut hessian = Array2::<f64>::zeros((len, len));
-            let mut any_hessian = false;
-            for (idx, (prior, &r)) in priors.iter().zip(rho.iter()).enumerate() {
-                let (c, g, h) = scalar_terms(prior, r, &format!("rho prior coordinate {idx}"))?;
-                cost += c;
-                gradient[idx] = g;
-                hessian[[idx, idx]] = h;
-                any_hessian |= h != 0.0;
-            }
-            Ok(RhoPriorEval {
-                cost,
-                gradient,
-                hessian: any_hessian.then_some(hessian),
-            })
+            let own = priors.iter().enumerate();
+            own.map(|(idx, prior)| (prior, format!("rho prior coordinate {idx}"))).collect()
         }
+    };
+    let mut cost = 0.0;
+    let mut gradient = Array1::<f64>::zeros(len);
+    let mut hessian = Array2::<f64>::zeros((len, len));
+    let mut any_hessian = false;
+    for (idx, ((prior, name), &r)) in coordinates.iter().zip(rho.iter()).enumerate() {
+        let (c, g, h) = scalar_terms(prior, r, name)?;
+        cost += c;
+        gradient[idx] = g;
+        hessian[[idx, idx]] = h;
+        any_hessian |= h != 0.0;
     }
+    Ok(RhoPriorEval { cost, gradient, hessian: any_hessian.then_some(hessian) })
 }
 
 #[cfg(test)]

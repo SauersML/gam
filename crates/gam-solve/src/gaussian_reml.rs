@@ -2021,17 +2021,7 @@ fn validate_gaussian_reml_design(
     if x.iter().chain(penalty.iter()).any(|v| !v.is_finite()) {
         crate::bail_invalid_estim!("Gaussian REML inputs must be finite");
     }
-    if let Some(w) = weights {
-        if w.len() != n {
-            crate::bail_invalid_estim!(
-                "Gaussian REML weights length mismatch: expected {n}, got {}",
-                w.len()
-            );
-        }
-        if w.iter().any(|value| !value.is_finite() || *value < 0.0) {
-            crate::bail_invalid_estim!("Gaussian REML weights must be finite and non-negative");
-        }
-    }
+    gaussian_reml_weights(n, weights)?;
     Ok(())
 }
 
