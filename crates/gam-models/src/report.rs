@@ -276,640 +276,60 @@ pub fn write_report(
     Ok(out)
 }
 
+/// The report as one HTML page.
 pub fn render_html(input: &ReportInput) -> Result<String, String> {
-    let json = |v: &[f64]| serde_json::to_string(v).map_err(|e| e.to_string());
-
-    let mut scripts = Vec::new();
-    let plot_cfg =
-        "responsive:true,displaylogo:false,modeBarButtonsToRemove:['lasso2d','select2d']";
-    let plot_style = |title: &str, xtitle: &str, ytitle: &str| {
-        format!(
-            "{{margin:{{t:44,b:48,l:56,r:24}},\
-             font:{{family:'Inter,system-ui,sans-serif'}},\
-             title:{{text:'{title}',font:{{size:14,color:'#1e293b'}}}},\
-             xaxis:{{title:'{xtitle}',gridcolor:'#f0f0f0',zeroline:false}},\
-             yaxis:{{title:'{ytitle}',gridcolor:'#f0f0f0',zeroline:false}},\
-             plot_bgcolor:'#fafafa',paper_bgcolor:'white',hoverlabel:{{font:{{size:12}}}}}}"
-        )
-    };
-    let marker = "marker:{color:'#6366f1',size:4,opacity:0.6}";
-
-    if let Some(diag) = &input.diagnostics {
-        if let Some(resid) = &diag.residuals {
-            // QQ plot: residuals are already on the N(0,1) scale, so the
-            // standard-normal reference line is the calibration target for
-            // every family, not just Gaussian.
-            scripts.push(format!(
-                "Plotly.newPlot('qq_plot',\
-                 [{{x:{theo},y:{res},mode:'markers',type:'scattergl',{marker}}},\
-                 {{x:{theo},y:{theo},mode:'lines',showlegend:false,\
-                 line:{{color:'#cbd5e1',width:1,dash:'dash'}}}}],\
-                 {layout},{{{cfg}}});",
-                theo = json(&resid.theoretical_quantiles)?,
-                res = json(&resid.sorted)?,
-                marker = marker,
-                layout = plot_style(
-                    "Normal Q-Q",
-                    "Theoretical Quantile",
-                    &format!("Sample Quantile ({})", js_escape(&resid.label))
-                ),
-                cfg = plot_cfg,
-            ));
-
-            // Residuals vs fitted
-            let fit_min = diag
-                .y_predicted
-                .iter()
-                .copied()
-                .fold(f64::INFINITY, f64::min);
-            let fit_max = diag
-                .y_predicted
-                .iter()
-                .copied()
-                .fold(f64::NEG_INFINITY, f64::max);
-            scripts.push(format!(
-                "Plotly.newPlot('resid_fitted',\
-                 [{{x:{fitted},y:{resid},mode:'markers',type:'scattergl',{marker}}}],\
-                 Object.assign({layout},{{shapes:[{{type:'line',x0:{fit_min},x1:{fit_max},\
-                 y0:0,y1:0,line:{{color:'#cbd5e1',width:1,dash:'dash'}}}}]}}),\
-                 {{{cfg}}});",
-                fitted = json(&diag.y_predicted)?,
-                resid = json(&resid.values)?,
-                marker = marker,
-                layout = plot_style(
-                    "Residuals vs Fitted",
-                    "Fitted Value",
-                    &js_escape(&resid.label)
-                ),
-                fit_min = fit_min,
-                fit_max = fit_max,
-                cfg = plot_cfg,
-            ));
-        }
-
-        // Observed vs Predicted
-        let range_min = diag
-            .y_observed
-            .iter()
-            .chain(diag.y_predicted.iter())
-            .copied()
-            .fold(f64::INFINITY, f64::min);
-        let range_max = diag
-            .y_observed
-            .iter()
-            .chain(diag.y_predicted.iter())
-            .copied()
-            .fold(f64::NEG_INFINITY, f64::max);
-        scripts.push(format!(
-            "Plotly.newPlot('obs_pred',\
-             [{{x:{pred},y:{obs},mode:'markers',type:'scattergl',{marker}}},\
-             {{x:[{lo},{hi}],y:[{lo},{hi}],mode:'lines',\
-             line:{{color:'#cbd5e1',width:1,dash:'dash'}},showlegend:false}}],\
-             {layout},{{{cfg}}});",
-            pred = json(&diag.y_predicted)?,
-            obs = json(&diag.y_observed)?,
-            marker = marker,
-            lo = range_min,
-            hi = range_max,
-            layout = plot_style("Observed vs Predicted", "Predicted", "Observed"),
-            cfg = plot_cfg,
-        ));
-
-        if let Some(resid) = &diag.residuals {
-            // Residual histogram
-            scripts.push(format!(
-                "Plotly.newPlot('resid_hist',\
-                 [{{x:{resid},type:'histogram',\
-                 marker:{{color:'#6366f1',line:{{color:'#4f46e5',width:0.5}}}},opacity:0.85}}],\
-                 {layout},{{{cfg}}});",
-                resid = json(&resid.values)?,
-                layout = plot_style(
-                    "Residual Distribution",
-                    &js_escape(&resid.label),
-                    "Frequency"
-                ),
-                cfg = plot_cfg,
-            ));
-
-            // Scale-location plot: sqrt(|residual|) vs fitted. The residuals
-            // are already standardized to unit scale by their family-specific
-            // definition, so no further sample-SD rescaling is applied — a
-            // trend here is genuine scale misfit, not the variance function.
-            let sqrt_abs = resid
-                .values
-                .iter()
-                .map(|r| r.abs().sqrt())
-                .collect::<Vec<_>>();
-            scripts.push(format!(
-                "Plotly.newPlot('scale_loc',\
-                 [{{x:{fitted},y:{sqrt_abs},mode:'markers',type:'scattergl',{marker}}}],\
-                 {layout},{{{cfg}}});",
-                fitted = json(&diag.y_predicted)?,
-                sqrt_abs = json(&sqrt_abs)?,
-                marker = marker,
-                layout = plot_style(
-                    "Scale-Location",
-                    "Fitted Value",
-                    &format!("&radic;|{}|", js_escape(&resid.label))
-                ),
-                cfg = plot_cfg,
-            ));
-        }
-
-        // Calibration (binary only)
-        if let Some(cal) = &diag.calibration {
-            scripts.push(format!(
-                "Plotly.newPlot('cal_plot',\
-                 [{{x:{x},y:{y},mode:'markers+lines',type:'scatter',\
-                 marker:{{color:'#6366f1',size:7}},line:{{color:'#6366f1',width:2}}}},\
-                 {{x:[0,1],y:[0,1],mode:'lines',showlegend:false,\
-                 line:{{color:'#cbd5e1',width:1,dash:'dash'}}}}],\
-                 Object.assign({layout},\
-                 {{xaxis:{{title:'Mean Predicted',range:[-0.02,1.02],gridcolor:'#f0f0f0'}},\
-                 yaxis:{{title:'Observed Rate',range:[-0.02,1.02],gridcolor:'#f0f0f0'}}}}),\
-                 {{{cfg}}});",
-                x = json(&cal.mean_predicted)?,
-                y = json(&cal.observed_rate)?,
-                layout = plot_style("Calibration (Deciles)", "Mean Predicted", "Observed Rate"),
-                cfg = plot_cfg,
-            ));
-        }
-    }
-
-    // Smooth term partial-effect plots
-    for sp in &input.smooth_plots {
-        let div_id = format!("smooth_{}", to_html_id(&sp.name));
-        scripts.push(format!(
-            "Plotly.newPlot('{div_id}',\
-             [{{x:{x},y:{y},mode:'lines',type:'scatter',\
-             line:{{color:'#6366f1',width:2.5}}}}],\
-             {layout},{{{cfg}}});",
-            div_id = div_id,
-            x = json(&sp.x)?,
-            y = json(&sp.y)?,
-            layout = plot_style(
-                &format!("s({})", js_escape(&sp.name)),
-                &js_escape(&sp.name),
-                "Partial Effect",
-            ),
-            cfg = plot_cfg,
-        ));
-    }
-
-    // HTML sections
-    let notes_html = if input.notes.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "<div class=\"alert\">{}</div>",
-            input
-                .notes
-                .iter()
-                .map(|n| esc(n))
-                .collect::<Vec<_>>()
-                .join("<br/>")
-        )
-    };
-
-    // Summary card: key-value pairs, 2-column grid
-    let mut summary_pairs: Vec<(&str, String)> = vec![
-        ("Family", esc(&input.family_name)),
-        ("Model Class", esc(&input.model_class)),
-    ];
-    if let Some(n) = input.n_obs {
-        summary_pairs.push(("Observations", format!("{}", n)));
-    }
-    summary_pairs.push(("Deviance", format_significant(input.deviance)));
-    summary_pairs.push((
-        "REML / LAML",
-        criterion_row(input.reml_score, input.raw_reml_score, format_significant),
-    ));
-    if let Some(r2) = input.r_squared {
-        summary_pairs.push(("R-squared", format!("{:.6}", r2)));
-    }
-    summary_pairs.push((
-        "EDF (total)",
-        match input.edf_total {
-            Some(edf) => format_significant(edf),
-            None => "not retained by this fit".to_string(),
-        },
-    ));
-    summary_pairs.push(("Outer Iterations", format!("{}", input.iterations)));
-    summary_pairs.push((
-        "Convergence",
-        format!("<span class=\"conv-ok\">{}</span>", esc(&input.convergence_status)),
-    ));
-    if let Some(g) = input.outer_gradient_norm {
-        summary_pairs.push(("Outer Gradient Norm", format!("{g:.3e}")));
-    }
-    // Optimality certificate (#934): the fit's analytic KKT self-audit at the
-    // optimum. A stationarity flag here names the broken criterion the moment
-    // it is introduced, so surface it loudly.
-    if let Some(cert) = &input.criterion_certificate {
-        let cert_value = if cert.clean {
-            format!(
-                "<span class=\"conv-ok\">stationary</span> ({})",
-                cert.stationarity.rendered_metrics(true)
-            )
-        } else {
-            let mut flags = Vec::new();
-            if !cert.stationary {
-                flags.push(format!(
-                    "non-stationary ({})",
-                    cert.stationarity.rendered_metrics(false)
-                ));
-            }
-            if cert.hessian_psd == Some(false) {
-                flags.push("outer Hessian not positive semidefinite".to_string());
-            }
-            if !cert.lambdas_railed.is_empty() {
-                let detail = cert
-                    .railed_facts
-                    .iter()
-                    .map(|(index, theta, lower, upper, margin)| {
-                        format!(
-                            "#{index} \u{3B8}={theta:.4e} box=[{lower:.4e}, {upper:.4e}] \
-                             margin={margin:.2e}"
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                flags.push(if detail.is_empty() {
-                    format!("\u{03BB} railed at bound: {:?}", cert.lambdas_railed)
-                } else {
-                    format!(
-                        "\u{03BB} railed at bound: {:?} ({})",
-                        cert.lambdas_railed,
-                        detail.join("; ")
-                    )
-                });
-            }
-            format!(
-                "<span class=\"conv-warn\">\u{26A0} {}</span>",
-                esc(&flags.join("; "))
-            )
-        };
-        summary_pairs.push(("Optimality Certificate", cert_value));
-    }
-
-    let summary_items = summary_pairs
-        .iter()
-        .map(|(k, v)| format!("<div class=\"stat-item\"><span class=\"stat-label\">{k}</span><span class=\"stat-value\">{v}</span></div>"))
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    let formula_html = format!("<code class=\"formula\">{}</code>", esc(&input.formula));
-
-    // Coefficients table — collapsible if > 20 rows
-    let n_coef = input.coefficients.len();
-    let coef_rows = input
-        .coefficients
-        .iter()
-        .map(|c| {
-            let se_str = c.std_error.map(|v| format!("{v:.6e}")).unwrap_or_else(|| "\u{2014}".to_string());
-            let z_str = c.std_error
-                .filter(|&se| se != 0.0)
-                .map(|se| format!("{:.3}", c.estimate / se))
-                .unwrap_or_else(|| "\u{2014}".to_string());
-            format!(
-                "<tr><td class=\"mono\">{}</td><td class=\"num\">{:.6e}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
-                c.index, c.estimate, se_str, z_str
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let coef_table = format!(
-        "<div class=\"table-wrap\"><table>\n\
-         <thead><tr><th>#</th><th>Estimate</th><th>Std. Error</th><th>z</th></tr></thead>\n\
-         <tbody>\n{coef_rows}\n</tbody>\n</table></div>"
-    );
-    let coef_body = if n_coef > 20 {
-        format!(
-            "<details><summary class=\"toggle\">{n_coef} coefficients (click to expand)</summary>\n{coef_table}\n</details>"
-        )
-    } else {
-        format!("<p class=\"muted\">{n_coef} parameters</p>\n{coef_table}")
-    };
-
-    let edf_rows = input
-        .edf_blocks
-        .iter()
-        .enumerate()
-        .map(|(index, block)| {
-            let lambdas: Vec<_> = block.lambdas.iter().copied().map(format_significant).collect();
-            format!(
-                "<tr><td class=\"mono\">{index}</td><td>{}</td><td class=\"num\">{:.4}</td>\
-                 <td class=\"mono\">{}</td></tr>",
-                esc(&block.role),
-                block.edf,
-                lambdas.join(", ")
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let edf_section = format!(
-        "<section class=\"card\" id=\"sec-edf\">\n\
-         <h2>EDF by Coefficient Block</h2>\n\
-         <div class=\"table-wrap\"><table>\n\
-         <thead><tr><th>Block</th><th>Role</th><th>EDF</th><th>Smoothing parameters</th></tr></thead>\n\
-         <tbody>{edf_rows}</tbody>\n\
-         </table></div>\n\
-         </section>"
-    );
-
-    // Continuous smoothness order (only if present)
-    let continuous_section = if input.continuous_order.is_empty() {
-        String::new()
-    } else {
-        let rows = input
-            .continuous_order
-            .iter()
-            .map(|c| {
-                let f = |v: Option<f64>| {
-                    v.map(|x| format!("{x:.4e}"))
-                        .unwrap_or_else(|| "\u{2014}".to_string())
-                };
-                format!(
-                    "<tr><td>{}</td><td class=\"num\">{:.4e}</td><td class=\"num\">{:.4e}</td>\
-                 <td class=\"num\">{:.4e}</td><td class=\"num\">{}</td><td class=\"num\">{}</td>\
-                 <td class=\"num\">{}</td><td class=\"status\">{}</td></tr>",
-                    esc(&c.name),
-                    c.lambda0,
-                    c.lambda1,
-                    c.lambda2,
-                    f(c.r_ratio),
-                    f(c.nu),
-                    f(c.kappa2),
-                    esc(&c.status),
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        format!(
-            "<section class=\"card\" id=\"sec-cont-order\">\n\
-             <h2>Continuous Smoothness Order</h2>\n\
-             <div class=\"table-wrap\"><table>\n\
-             <thead><tr><th>Term</th><th>&lambda;<sub>0</sub></th><th>&lambda;<sub>1</sub></th>\
-             <th>&lambda;<sub>2</sub></th><th>R</th><th>&nu;</th><th>&kappa;&sup2;</th><th>Status</th></tr></thead>\n\
-             <tbody>{rows}</tbody>\n</table></div>\n</section>"
-        )
-    };
-
-    // Anisotropic spatial geometry section
-    let aniso_section = if input.anisotropic_scales.is_empty() {
-        String::new()
-    } else {
-        let rows = input
-            .anisotropic_scales
-            .iter()
-            .flat_map(|row| {
-                let header = match row.global_length_scale {
-                    Some(length_scale) => format!(
-                        "{} (global \u{2113}={length_scale:.4})",
-                        esc(&row.term_name),
-                    ),
-                    None => format!(
-                        "{} (pure Duchon shape-only anisotropy)",
-                        esc(&row.term_name)
-                    ),
-                };
-                let mut out = vec![format!(
-                    "<tr><td colspan=\"5\" style=\"font-weight:600\">{header}</td></tr>"
-                )];
-                for &(axis, eta, length, kappa) in &row.axes {
-                    let length = length
-                        .map(|value| format!("{value:.4}"))
-                        .unwrap_or_else(|| "\u{2014}".to_string());
-                    let kappa = kappa
-                        .map(|value| format!("{value:.4}"))
-                        .unwrap_or_else(|| "\u{2014}".to_string());
-                    out.push(format!(
-                        "<tr><td style=\"padding-left:2em\">axis {axis}</td>\
-                         <td class=\"num\">{eta:+.4}</td>\
-                         <td class=\"num\">{length}</td>\
-                         <td class=\"num\">{kappa}</td>\
-                         <td></td></tr>"
-                    ));
-                }
-                out
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        format!(
-            "<section class=\"card\" id=\"sec-aniso-scales\">\n\
-             <h2>Anisotropic Spatial Geometry</h2>\n\
-             <p class=\"muted\">Pure Duchon terms are scale-free, so only the centered axis contrasts (&eta;) are reported; \u{2113} and &kappa; are shown only for terms with a global length scale.</p>\n\
-             <div class=\"table-wrap\"><table>\n\
-             <thead><tr><th>Term / Axis</th><th>&eta;</th><th>\u{2113}</th><th>&kappa;</th><th></th></tr></thead>\n\
-             <tbody>{rows}</tbody>\n</table></div>\n</section>"
-        )
-    };
-
-    // Diagnostics plots grid: residual plots only exist when a residual
-    // definition with a standard-normal null is available for the family.
-    let diagnostics_section = if let Some(diag) = &input.diagnostics {
-        let resid_divs = if diag.residuals.is_some() {
-            "<div id=\"qq_plot\" class=\"plot\"></div>\n\
-               <div id=\"resid_fitted\" class=\"plot\"></div>\n\
-               <div id=\"resid_hist\" class=\"plot\"></div>\n\
-               <div id=\"scale_loc\" class=\"plot\"></div>\n"
-        } else {
-            ""
-        };
-        let cal_div = if diag.calibration.is_some() {
-            "<div id=\"cal_plot\" class=\"plot\"></div>"
-        } else {
-            ""
-        };
-        format!(
-            "<section class=\"card\" id=\"sec-diagnostics\">\n\
-             <h2>Diagnostics</h2>\n\
-             <div class=\"plot-grid\">\n\
-               {resid_divs}\
-               <div id=\"obs_pred\" class=\"plot\"></div>\n\
-               {cal_div}\n\
-             </div>\n</section>"
-        )
-    } else {
-        String::new()
-    };
-
-    // Smooth term plots
-    let smooth_section = if input.smooth_plots.is_empty() {
-        String::new()
-    } else {
-        let divs = input
-            .smooth_plots
-            .iter()
-            .map(|sp| {
-                format!(
-                    "<div id=\"smooth_{}\" class=\"plot\"></div>",
-                    to_html_id(&sp.name)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        format!(
-            "<section class=\"card\" id=\"sec-smooth\">\n\
-             <h2>Smooth Terms</h2>\n\
-             <div class=\"plot-grid\">{divs}</div>\n</section>"
-        )
-    };
-
-    // Basis-adequacy table (#2774), only when the fit measured one. This is the
-    // question `Convergence` does not answer: the certificate covers the
-    // optimizer, not whether the basis it converged on can represent what it was
-    // asked to model.
-    let basis_check_section = if input.basis_checks.is_empty() {
-        String::new()
-    } else {
-        let rows = input
-            .basis_checks
-            .iter()
-            .map(|row| {
-                let optional = |value: Option<f64>| {
-                    value.map_or_else(|| "&mdash;".to_string(), |v| format!("{v:.4}"))
-                };
-                let rank = row
-                    .enrichment_rank
-                    .map_or_else(|| "&mdash;".to_string(), |v| v.to_string());
-                // The p-value is the evidence and the table prints it with no
-                // verdict attached: the fit carries no test level, so any
-                // cutoff drawn here would be a level the report invented and
-                // the reader never chose.
-                let p_cell = row
-                    .p_value
-                    .map_or_else(|| "&mdash;".to_string(), |p| format!("{p:.3e}"));
-                format!(
-                    "<tr><td class=\"mono\">{}</td><td class=\"num\">{}</td>\
-                     <td class=\"num\">{}</td><td class=\"num\">{}</td>\
-                     <td class=\"num\">{rank}</td><td class=\"num\">{}</td>\
-                     <td class=\"num\">{p_cell}</td><td class=\"mono\">{}</td></tr>",
-                    esc(&row.name),
-                    row.basis_dim,
-                    row.nullspace_dim,
-                    optional(row.edf),
-                    optional(row.statistic),
-                    esc(&row.provenance),
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        format!(
-            "<section class=\"card\" id=\"sec-basis-adequacy\">\n\
-             <h2>Basis Adequacy</h2>\n\
-             <p class=\"muted\">Do the fit&rsquo;s residuals still carry structure in each \
-             smooth&rsquo;s own covariates that its realized basis cannot represent? A small \
-             p-value means the basis is too small &mdash; not that the smoothing parameter is \
-             too large; the statistic is constructed to be blind to shrinkage. The convergence \
-             certificate above covers the optimizer only and makes no claim about this \
-             (gam#2774).</p>\n\
-             <p class=\"muted\">Read EDF against <em>k&prime; &minus; null</em>, not against \
-             <em>k&prime;</em>: a radial smooth&rsquo;s weakly-penalized polynomial block carries \
-             most of its effective dimension and makes an EDF reading look saturated on a fit \
-             whose problem is its basis&rsquo;s span.</p>\n\
-             <div class=\"table-wrap\"><table>\n\
-             <thead><tr><th>Term</th><th>k&prime;</th><th>null</th><th>EDF</th>\
-             <th>alt. d.f.</th><th>statistic</th><th>p-value</th><th>provenance</th></tr></thead>\n\
-             <tbody>{rows}</tbody>\n</table></div>\n</section>"
-        )
-    };
-
-    // ALO diagnostics table (only if present)
-    let alo_section = if let Some(alo) = &input.alo {
-        if alo.coordinate_names.is_empty() {
-            return Err("ALO report data requires at least one coordinate name".to_string());
-        }
-        for row in &alo.rows {
-            if row.eta_tilde.len() != alo.coordinate_names.len()
-                || row.standard_errors.len() != alo.coordinate_names.len()
-            {
-                return Err(format!(
-                    "ALO report row {} has coordinate lengths eta={}, se={}; expected {}",
-                    row.index,
-                    row.eta_tilde.len(),
-                    row.standard_errors.len(),
-                    alo.coordinate_names.len()
-                ));
-            }
-        }
-        let max_show = 100;
-        let n_show = alo.rows.len().min(max_show);
-        let rows = alo.rows[..n_show]
-            .iter()
-            .map(|r| {
-                let coordinates = alo
-                    .coordinate_names
-                    .iter()
-                    .zip(&r.eta_tilde)
-                    .map(|(name, value)| format!("{}={value:.6e}", esc(name)))
-                    .collect::<Vec<_>>()
-                    .join("<br>");
-                let standard_errors = alo
-                    .coordinate_names
-                    .iter()
-                    .zip(&r.standard_errors)
-                    .map(|(name, value)| format!("{}={value:.6e}", esc(name)))
-                    .collect::<Vec<_>>()
-                    .join("<br>");
-                format!(
-                    "<tr><td class=\"mono\">{}</td><td class=\"num\">{:.6e}</td>\
-                 <td class=\"num\">{coordinates}</td><td class=\"num\">{standard_errors}</td>\
-                 <td class=\"num\">{:.6e}</td></tr>",
-                    r.index, r.leverage, r.cook_distance
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        let truncation_note = if alo.rows.len() > max_show {
-            format!(
-                "<p class=\"muted\">Showing first {n_show} of {} rows</p>",
-                alo.rows.len()
-            )
-        } else {
-            String::new()
-        };
-        format!(
-            "<section class=\"card\" id=\"sec-alo\">\n\
-             <h2>ALO Diagnostics</h2>\n\
-             {truncation_note}\n\
-             <div class=\"table-wrap\"><table>\n\
-             <thead><tr><th>Row</th><th>Leverage</th><th>Deleted-row coordinates</th><th>ALO SE</th><th>Cook distance</th></tr></thead>\n\
-             <tbody>{rows}</tbody>\n</table></div>\n</section>"
-        )
-    } else {
-        String::new()
-    };
-
-    // Build nav links for present sections
-    let mut nav_items = vec![
-        ("sec-summary", "Summary"),
-        ("sec-coef", "Coefficients"),
-        ("sec-edf", "EDF"),
+    let mut sections = vec![
+        summary_section(input),
+        coefficient_section(&input.coefficients),
+        edf_section(&input.edf_blocks),
     ];
     if !input.continuous_order.is_empty() {
-        nav_items.push(("sec-cont-order", "Smoothness Order"));
+        sections.push(continuous_order_section(&input.continuous_order));
     }
     if !input.anisotropic_scales.is_empty() {
-        nav_items.push(("sec-aniso-scales", "Anisotropy"));
+        sections.push(anisotropy_section(&input.anisotropic_scales));
     }
     if !input.basis_checks.is_empty() {
-        nav_items.push(("sec-basis-adequacy", "Basis Adequacy"));
+        sections.push(basis_check_section(&input.basis_checks));
     }
-    if input.diagnostics.is_some() {
-        nav_items.push(("sec-diagnostics", "Diagnostics"));
+    let mut plots = Vec::new();
+    if let Some(diagnostics) = &input.diagnostics {
+        let new = diagnostic_plots(diagnostics)?;
+        sections.push(Section {
+            id: "sec-diagnostics",
+            nav: "Diagnostics",
+            heading: "Diagnostics",
+            body: plot_grid(&new),
+        });
+        plots.extend(new);
     }
     if !input.smooth_plots.is_empty() {
-        nav_items.push(("sec-smooth", "Smooth Terms"));
+        let new = input.smooth_plots.iter().map(smooth_plot).collect::<Result<Vec<_>, _>>()?;
+        sections.push(Section {
+            id: "sec-smooth",
+            nav: "Smooth Terms",
+            heading: "Smooth Terms",
+            body: plot_grid(&new),
+        });
+        plots.extend(new);
     }
-    if input.alo.is_some() {
-        nav_items.push(("sec-alo", "ALO"));
+    if let Some(alo) = &input.alo {
+        sections.push(alo_section(alo)?);
     }
-    let nav_links = nav_items
-        .iter()
-        .map(|(id, label)| format!("<a href=\"#{id}\">{label}</a>"))
-        .collect::<Vec<_>>()
-        .join("");
 
+    let notes = if input.notes.is_empty() {
+        String::new()
+    } else {
+        let lines: Vec<String> = input.notes.iter().map(|note| esc(note)).collect();
+        format!("<div class=\"alert\">{}</div>", lines.join("<br/>"))
+    };
+    let nav: String = sections
+        .iter()
+        .map(|section| format!("<a href=\"#{}\">{}</a>", section.id, section.nav))
+        .collect();
+    let body = lines(sections.iter().map(|Section { id, heading, body, .. }| {
+        format!("<section class=\"card\" id=\"{id}\">\n<h2>{heading}</h2>\n{body}\n</section>\n")
+    }));
     Ok(format!(
         r##"<!doctype html>
 <html lang="en"><head>
@@ -918,125 +338,7 @@ pub fn render_html(input: &ReportInput) -> Result<String, String> {
 <title>GAM Report</title>
 <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
 <style>
-:root {{
-  --bg: #f8fafc; --card: #fff; --border: #e2e8f0;
-  --accent: #6366f1; --accent-light: #eef2ff; --accent-dark: #4f46e5;
-  --text: #1e293b; --text2: #475569; --text3: #94a3b8;
-  --font: 'Inter',ui-sans-serif,system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;
-  --mono: 'SF Mono','JetBrains Mono','Fira Code',ui-monospace,monospace;
-  --shadow: 0 1px 3px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.04);
-  --radius: 10px;
-}}
-*,*::before,*::after {{ margin:0;padding:0;box-sizing:border-box; }}
-html {{ scroll-behavior:smooth; }}
-body {{ font-family:var(--font);background:var(--bg);color:var(--text);line-height:1.6;-webkit-font-smoothing:antialiased; }}
-
-.header {{
-  background:linear-gradient(135deg,#1e293b 0%,#334155 100%);
-  color:#f8fafc; padding:28px 32px 20px;
-}}
-.header h1 {{ font-size:24px;font-weight:700;letter-spacing:-.03em; }}
-.header .subtitle {{ color:var(--text3);font-size:13px;margin-top:2px; }}
-.nav {{
-  display:flex;gap:2px;margin-top:16px;flex-wrap:wrap;
-}}
-.nav a {{
-  color:#cbd5e1;text-decoration:none;font-size:12px;font-weight:500;
-  padding:5px 12px;border-radius:6px;transition:all .15s;
-}}
-.nav a:hover {{ background:rgba(255,255,255,.1);color:#f1f5f9; }}
-
-.container {{ max-width:1200px;margin:0 auto;padding:20px 24px 48px; }}
-
-.card {{
-  background:var(--card);border:1px solid var(--border);
-  border-radius:var(--radius);padding:24px;margin-bottom:16px;
-  box-shadow:var(--shadow);
-}}
-.card h2 {{
-  font-size:15px;font-weight:600;color:var(--text);
-  margin-bottom:16px;padding-bottom:10px;
-  border-bottom:2px solid var(--accent-light);
-  display:flex;align-items:center;gap:8px;
-}}
-
-.formula {{
-  font-family:var(--mono);font-size:13px;
-  background:var(--accent-light);color:var(--accent-dark);
-  padding:8px 14px;border-radius:6px;display:block;
-  margin-bottom:4px;word-break:break-word;line-height:1.8;
-}}
-
-.stat-grid {{
-  display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:12px;
-}}
-.stat-item {{
-  display:flex;flex-direction:column;padding:10px 14px;
-  border-radius:8px;background:var(--bg);border:1px solid var(--border);
-}}
-.stat-label {{ font-size:11px;font-weight:600;color:var(--text3);text-transform:uppercase;letter-spacing:.05em; }}
-.stat-value {{ font-size:15px;font-weight:600;color:var(--text);font-variant-numeric:tabular-nums;margin-top:2px; }}
-.conv-ok {{ color:#15803d; }}
-.conv-warn {{ color:#b45309;font-weight:700; }}
-
-.alert {{
-  background:#fffbeb;border:1px solid #fde68a;border-radius:var(--radius);
-  padding:12px 16px;margin-bottom:16px;font-size:13px;color:#92400e;line-height:1.5;
-}}
-
-.table-wrap {{ overflow-x:auto;border-radius:8px;border:1px solid var(--border); }}
-table {{ border-collapse:collapse;width:100%;font-size:13px; }}
-thead th {{
-  background:var(--accent-light);color:var(--accent-dark);
-  font-weight:600;text-align:left;padding:9px 12px;
-  border-bottom:2px solid var(--border);white-space:nowrap;
-  position:sticky;top:0;
-}}
-tbody td {{ padding:7px 12px;border-bottom:1px solid #f1f5f9; }}
-tbody tr:last-child td {{ border-bottom:none; }}
-tbody tr:hover {{ background:#fafbfc; }}
-td.num {{ text-align:right;font-variant-numeric:tabular-nums;font-family:var(--mono);font-size:12px; }}
-td.mono,.mono {{ font-family:var(--mono);font-size:12px; }}
-td.status {{
-  font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.04em;
-  color:var(--accent);
-}}
-
-.plot-grid {{ display:grid;grid-template-columns:repeat(2,1fr);gap:12px; }}
-.plot {{
-  width:100%;height:340px;border-radius:8px;
-  border:1px solid var(--border);background:white;
-}}
-
-.toggle {{
-  cursor:pointer;font-size:13px;font-weight:500;color:var(--accent);
-  padding:8px 0;list-style:none;user-select:none;
-}}
-.toggle::-webkit-details-marker {{ display:none; }}
-.toggle::before {{ content:'\25B6\FE0E  ';font-size:10px;transition:transform .2s; }}
-details[open] .toggle::before {{ content:'\25BC\FE0E  '; }}
-
-.muted {{ color:var(--text3);font-size:12px;margin-bottom:8px; }}
-
-.footer {{
-  text-align:center;padding:32px 0 8px;color:var(--text3);font-size:11px;
-  border-top:1px solid var(--border);margin-top:24px;
-}}
-.footer strong {{ color:var(--text2);font-weight:600; }}
-
-@media (max-width:768px) {{
-  .plot-grid {{ grid-template-columns:1fr; }}
-  .stat-grid {{ grid-template-columns:1fr 1fr; }}
-  .container {{ padding:12px 12px 24px; }}
-  .nav {{ display:none; }}
-}}
-@media print {{
-  .header {{ background:#1e293b !important;-webkit-print-color-adjust:exact;print-color-adjust:exact; }}
-  .card {{ break-inside:avoid;box-shadow:none; }}
-  .plot {{ height:280px; }}
-  .nav {{ display:none; }}
-}}
-</style></head>
+{style}</style></head>
 <body>
 <div class="header">
   <h1>GAM Report</h1>
@@ -1046,28 +348,7 @@ details[open] .toggle::before {{ content:'\25BC\FE0E  '; }}
 <div class="container">
 {notes}
 
-<section class="card" id="sec-summary">
-<h2>Model Summary</h2>
-{formula}
-<div class="stat-grid">
-{summary_items}
-</div>
-</section>
-
-<section class="card" id="sec-coef">
-<h2>Coefficients</h2>
-{coef_body}
-</section>
-
-{edf_section}
-
-{continuous_section}
-{aniso_section}
-{basis_check_section}
-{diagnostics_section}
-{smooth_section}
-{alo_section}
-
+{body}
 <div class="footer">
   Generated by <strong>gam</strong>
 </div>
@@ -1076,20 +357,485 @@ details[open] .toggle::before {{ content:'\25BC\FE0E  '; }}
 {scripts}
 </script>
 </body></html>"##,
+        style = include_str!("report/style.css"),
         model_path = esc(&input.model_path),
-        nav = nav_links,
-        notes = notes_html,
-        formula = formula_html,
-        summary_items = summary_items,
-        coef_body = coef_body,
-        edf_section = edf_section,
-        continuous_section = continuous_section,
-        aniso_section = aniso_section,
-        basis_check_section = basis_check_section,
-        diagnostics_section = diagnostics_section,
-        smooth_section = smooth_section,
-        alo_section = alo_section,
-        scripts = scripts.join("\n"),
+        scripts = lines(plots.into_iter().map(|plot| plot.script)),
+    ))
+}
+
+/// One part of the page: its anchor, its name in the navigation, its heading, its HTML.
+struct Section {
+    id: &'static str,
+    nav: &'static str,
+    heading: &'static str,
+    body: String,
+}
+
+fn lines(items: impl IntoIterator<Item = String>) -> String {
+    items.into_iter().collect::<Vec<_>>().join("\n")
+}
+
+/// A table row of cells `(class, HTML)`; an empty class writes none.
+fn row<const N: usize>(cells: [(&str, String); N]) -> String {
+    let cells: String = cells
+        .iter()
+        .map(|(class, html)| match *class {
+            "" => format!("<td>{html}</td>"),
+            class => format!("<td class=\"{class}\">{html}</td>"),
+        })
+        .collect();
+    format!("<tr>{cells}</tr>")
+}
+
+fn table(columns: &[&str], rows: impl IntoIterator<Item = String>) -> String {
+    let head: String = columns.iter().map(|column| format!("<th>{column}</th>")).collect();
+    format!(
+        "<div class=\"table-wrap\"><table>\n<thead><tr>{head}</tr></thead>\n\
+         <tbody>\n{}\n</tbody>\n</table></div>",
+        lines(rows)
+    )
+}
+
+fn or_dash(value: Option<f64>, write: impl Fn(f64) -> String) -> String {
+    value.map_or_else(|| "\u{2014}".to_string(), write)
+}
+
+fn summary_section(input: &ReportInput) -> Section {
+    let mut pairs: Vec<(&str, String)> = vec![
+        ("Family", esc(&input.family_name)),
+        ("Model Class", esc(&input.model_class)),
+    ];
+    if let Some(n) = input.n_obs {
+        pairs.push(("Observations", n.to_string()));
+    }
+    pairs.push(("Deviance", format_significant(input.deviance)));
+    pairs.push((
+        "REML / LAML",
+        criterion_row(input.reml_score, input.raw_reml_score, format_significant),
+    ));
+    if let Some(r2) = input.r_squared {
+        pairs.push(("R-squared", format!("{r2:.6}")));
+    }
+    pairs.push((
+        "EDF (total)",
+        input
+            .edf_total
+            .map_or_else(|| "not retained by this fit".to_string(), format_significant),
+    ));
+    pairs.push(("Outer Iterations", input.iterations.to_string()));
+    pairs.push((
+        "Convergence",
+        format!("<span class=\"conv-ok\">{}</span>", esc(&input.convergence_status)),
+    ));
+    if let Some(g) = input.outer_gradient_norm {
+        pairs.push(("Outer Gradient Norm", format!("{g:.3e}")));
+    }
+    if let Some(certificate) = &input.criterion_certificate {
+        pairs.push(("Optimality Certificate", certificate.html()));
+    }
+    let items = lines(pairs.iter().map(|(label, value)| {
+        format!(
+            "<div class=\"stat-item\"><span class=\"stat-label\">{label}</span>\
+             <span class=\"stat-value\">{value}</span></div>"
+        )
+    }));
+    Section {
+        id: "sec-summary",
+        nav: "Summary",
+        heading: "Model Summary",
+        body: format!(
+            "<code class=\"formula\">{}</code>\n<div class=\"stat-grid\">\n{items}\n</div>",
+            esc(&input.formula)
+        ),
+    }
+}
+
+impl CriterionCertificateRow {
+    /// The verdict, with every fact that spoils a clean one.
+    fn html(&self) -> String {
+        if self.clean {
+            return format!(
+                "<span class=\"conv-ok\">stationary</span> ({})",
+                self.stationarity.rendered_metrics(true)
+            );
+        }
+        let mut flags = Vec::new();
+        if !self.stationary {
+            flags.push(format!("non-stationary ({})", self.stationarity.rendered_metrics(false)));
+        }
+        if self.hessian_psd == Some(false) {
+            flags.push("outer Hessian not positive semidefinite".to_string());
+        }
+        if !self.lambdas_railed.is_empty() {
+            let mut flag = format!("\u{03BB} railed at bound: {:?}", self.lambdas_railed);
+            if !self.railed_facts.is_empty() {
+                let facts: Vec<String> = self
+                    .railed_facts
+                    .iter()
+                    .map(|(index, theta, lower, upper, margin)| {
+                        format!(
+                            "#{index} \u{3B8}={theta:.4e} box=[{lower:.4e}, {upper:.4e}] \
+                             margin={margin:.2e}"
+                        )
+                    })
+                    .collect();
+                flag += &format!(" ({})", facts.join("; "));
+            }
+            flags.push(flag);
+        }
+        format!("<span class=\"conv-warn\">\u{26A0} {}</span>", esc(&flags.join("; ")))
+    }
+}
+
+fn coefficient_section(coefficients: &[CoefficientRow]) -> Section {
+    let n = coefficients.len();
+    let table = table(
+        &["#", "Estimate", "Std. Error", "z"],
+        coefficients.iter().map(|c| {
+            let z = c.std_error.filter(|&se| se != 0.0).map(|se| c.estimate / se);
+            row([
+                ("mono", c.index.to_string()),
+                ("num", format!("{:.6e}", c.estimate)),
+                ("num", or_dash(c.std_error, |v| format!("{v:.6e}"))),
+                ("num", or_dash(z, |v| format!("{v:.3}"))),
+            ])
+        }),
+    );
+    Section {
+        id: "sec-coef",
+        nav: "Coefficients",
+        heading: "Coefficients",
+        body: if n > 20 {
+            format!(
+                "<details><summary class=\"toggle\">{n} coefficients (click to expand)</summary>\n\
+                 {table}\n</details>"
+            )
+        } else {
+            format!("<p class=\"muted\">{n} parameters</p>\n{table}")
+        },
+    }
+}
+
+fn edf_section(blocks: &[EdfBlockRow]) -> Section {
+    Section {
+        id: "sec-edf",
+        nav: "EDF",
+        heading: "EDF by Coefficient Block",
+        body: table(
+            &["Block", "Role", "EDF", "Smoothing parameters"],
+            blocks.iter().enumerate().map(|(index, block)| {
+                let lambdas: Vec<_> =
+                    block.lambdas.iter().copied().map(format_significant).collect();
+                row([
+                    ("mono", index.to_string()),
+                    ("", esc(&block.role)),
+                    ("num", format!("{:.4}", block.edf)),
+                    ("mono", lambdas.join(", ")),
+                ])
+            }),
+        ),
+    }
+}
+
+fn continuous_order_section(orders: &[ContinuousOrderRow]) -> Section {
+    let number = |v: f64| format!("{v:.4e}");
+    Section {
+        id: "sec-cont-order",
+        nav: "Smoothness Order",
+        heading: "Continuous Smoothness Order",
+        body: table(
+            &[
+                "Term",
+                "&lambda;<sub>0</sub>",
+                "&lambda;<sub>1</sub>",
+                "&lambda;<sub>2</sub>",
+                "R",
+                "&nu;",
+                "&kappa;&sup2;",
+                "Status",
+            ],
+            orders.iter().map(|c| {
+                row([
+                    ("", esc(&c.name)),
+                    ("num", number(c.lambda0)),
+                    ("num", number(c.lambda1)),
+                    ("num", number(c.lambda2)),
+                    ("num", or_dash(c.r_ratio, number)),
+                    ("num", or_dash(c.nu, number)),
+                    ("num", or_dash(c.kappa2, number)),
+                    ("status", esc(&c.status)),
+                ])
+            }),
+        ),
+    }
+}
+
+fn anisotropy_section(terms: &[AnisotropicScalesRow]) -> Section {
+    let mut rows = Vec::new();
+    for term in terms {
+        let name = esc(&term.term_name);
+        let scale = term.global_length_scale.map_or_else(
+            || "pure Duchon shape-only anisotropy".to_string(),
+            |length_scale| format!("global \u{2113}={length_scale:.4}"),
+        );
+        rows.push(format!(
+            "<tr><td colspan=\"5\" style=\"font-weight:600\">{name} ({scale})</td></tr>"
+        ));
+        for &(axis, eta, length, kappa) in &term.axes {
+            rows.push(format!(
+                "<tr><td style=\"padding-left:2em\">axis {axis}</td><td class=\"num\">{eta:+.4}</td>\
+                 <td class=\"num\">{}</td><td class=\"num\">{}</td><td></td></tr>",
+                or_dash(length, |v| format!("{v:.4}")),
+                or_dash(kappa, |v| format!("{v:.4}")),
+            ));
+        }
+    }
+    let table = table(&["Term / Axis", "&eta;", "\u{2113}", "&kappa;", ""], rows);
+    Section {
+        id: "sec-aniso-scales",
+        nav: "Anisotropy",
+        heading: "Anisotropic Spatial Geometry",
+        body: format!(
+            "<p class=\"muted\">Pure Duchon terms are scale-free, so only the centered axis \
+             contrasts (&eta;) are reported; \u{2113} and &kappa; are shown only for terms with a \
+             global length scale.</p>\n{table}"
+        ),
+    }
+}
+
+/// The question the optimality certificate does not answer: whether the basis the
+/// optimizer converged on can represent what it was asked to model (#2774). The
+/// p-value stands without a verdict, because the fit carries no test level and a
+/// cutoff drawn here would be one the reader never chose.
+fn basis_check_section(checks: &[BasisCheckRow]) -> Section {
+    let table = table(
+        &[
+            "Term",
+            "k&prime;",
+            "null",
+            "EDF",
+            "alt. d.f.",
+            "statistic",
+            "p-value",
+            "provenance",
+        ],
+        checks.iter().map(|check| {
+            let rank = check.enrichment_rank;
+            row([
+                ("mono", esc(&check.name)),
+                ("num", check.basis_dim.to_string()),
+                ("num", check.nullspace_dim.to_string()),
+                ("num", or_dash(check.edf, |v| format!("{v:.4}"))),
+                ("num", rank.map_or_else(|| "\u{2014}".to_string(), |rank| rank.to_string())),
+                ("num", or_dash(check.statistic, |v| format!("{v:.4}"))),
+                ("num", or_dash(check.p_value, |v| format!("{v:.3e}"))),
+                ("mono", esc(&check.provenance)),
+            ])
+        }),
+    );
+    Section {
+        id: "sec-basis-adequacy",
+        nav: "Basis Adequacy",
+        heading: "Basis Adequacy",
+        body: format!(
+            "<p class=\"muted\">Do the fit&rsquo;s residuals still carry structure in each \
+             smooth&rsquo;s own covariates that its realized basis cannot represent? A small \
+             p-value means the basis is too small &mdash; not that the smoothing parameter is \
+             too large; the statistic is constructed to be blind to shrinkage. The convergence \
+             certificate above covers the optimizer only and makes no claim about this \
+             (gam#2774).</p>\n\
+             <p class=\"muted\">Read EDF against <em>k&prime; &minus; null</em>, not against \
+             <em>k&prime;</em>: a radial smooth&rsquo;s weakly-penalized polynomial block carries \
+             most of its effective dimension and makes an EDF reading look saturated on a fit \
+             whose problem is its basis&rsquo;s span.</p>\n{table}"
+        ),
+    }
+}
+
+fn alo_section(alo: &AloData) -> Result<Section, String> {
+    const SHOWN: usize = 100;
+    let names = &alo.coordinate_names;
+    if names.is_empty() {
+        return Err("ALO report data requires at least one coordinate name".to_string());
+    }
+    for row in &alo.rows {
+        if row.eta_tilde.len() != names.len() || row.standard_errors.len() != names.len() {
+            return Err(format!(
+                "ALO report row {} has coordinate lengths eta={}, se={}; expected {}",
+                row.index,
+                row.eta_tilde.len(),
+                row.standard_errors.len(),
+                names.len()
+            ));
+        }
+    }
+    let named = |values: &[f64]| {
+        let values: Vec<String> = names
+            .iter()
+            .zip(values)
+            .map(|(name, value)| format!("{}={value:.6e}", esc(name)))
+            .collect();
+        values.join("<br>")
+    };
+    let table = table(
+        &["Row", "Leverage", "Deleted-row coordinates", "ALO SE", "Cook distance"],
+        alo.rows.iter().take(SHOWN).map(|r| {
+            row([
+                ("mono", r.index.to_string()),
+                ("num", format!("{:.6e}", r.leverage)),
+                ("num", named(&r.eta_tilde)),
+                ("num", named(&r.standard_errors)),
+                ("num", format!("{:.6e}", r.cook_distance)),
+            ])
+        }),
+    );
+    let total = alo.rows.len();
+    Ok(Section {
+        id: "sec-alo",
+        nav: "ALO",
+        heading: "ALO Diagnostics",
+        body: if total > SHOWN {
+            format!("<p class=\"muted\">Showing first {SHOWN} of {total} rows</p>\n{table}")
+        } else {
+            table
+        },
+    })
+}
+
+/// A chart: the element that shows it and the call that draws it.
+struct Plot {
+    id: String,
+    script: String,
+}
+
+/// Plotly's words for a cloud of points and for a line to compare them with.
+const POINTS: &str = "mode:'markers',type:'scattergl',marker:{color:'#6366f1',size:4,opacity:0.6}";
+const REFERENCE: &str =
+    "mode:'lines',showlegend:false,line:{color:'#cbd5e1',width:1,dash:'dash'}";
+
+impl Plot {
+    /// `layout` is laid over the layout all charts share; it and the `traces` are in
+    /// Plotly's notation, the title and the names of the axes are plain text.
+    fn new(id: &str, [title, x, y]: [&str; 3], traces: &[String], layout: &str) -> Self {
+        let script = format!(
+            "Plotly.newPlot('{id}',[{traces}],Object.assign({{margin:{{t:44,b:48,l:56,r:24}},\
+             font:{{family:'Inter,system-ui,sans-serif'}},\
+             title:{{text:'{title}',font:{{size:14,color:'#1e293b'}}}},\
+             xaxis:{{title:'{x}',gridcolor:'#f0f0f0',zeroline:false}},\
+             yaxis:{{title:'{y}',gridcolor:'#f0f0f0',zeroline:false}},\
+             plot_bgcolor:'#fafafa',paper_bgcolor:'white',hoverlabel:{{font:{{size:12}}}}}},\
+             {{{layout}}}),{{responsive:true,displaylogo:false,\
+             modeBarButtonsToRemove:['lasso2d','select2d']}});",
+            traces = traces.join(","),
+            title = js_escape(title),
+            x = js_escape(x),
+            y = js_escape(y),
+        );
+        Self { id: id.to_string(), script }
+    }
+}
+
+fn plot_grid(plots: &[Plot]) -> String {
+    let elements =
+        lines(plots.iter().map(|plot| format!("<div id=\"{}\" class=\"plot\"></div>", plot.id)));
+    format!("<div class=\"plot-grid\">\n{elements}\n</div>")
+}
+
+fn json(values: &[f64]) -> Result<String, String> {
+    serde_json::to_string(values).map_err(|e| e.to_string())
+}
+
+fn trace(x: &[f64], y: &[f64], style: &str) -> Result<String, String> {
+    Ok(format!("{{x:{},y:{},{style}}}", json(x)?, json(y)?))
+}
+
+fn range<'a>(values: impl Iterator<Item = &'a f64>) -> [f64; 2] {
+    values.fold([f64::INFINITY, f64::NEG_INFINITY], |[low, high], &value| {
+        [low.min(value), high.max(value)]
+    })
+}
+
+/// The residuals are on the N(0, 1) scale by their family's own definition. So the
+/// standard normal is the reference for every family, and a trend in the
+/// scale-location chart is misfit of the scale, not the variance function.
+fn diagnostic_plots(diagnostics: &DiagnosticsInput) -> Result<Vec<Plot>, String> {
+    let (observed, fitted) = (&diagnostics.y_observed, &diagnostics.y_predicted);
+    let mut plots = Vec::new();
+    if let Some(residuals) = &diagnostics.residuals {
+        let label = residuals.label.as_str();
+        let normal = &residuals.theoretical_quantiles;
+        plots.push(Plot::new(
+            "qq_plot",
+            ["Normal Q-Q", "Theoretical Quantile", &format!("Sample Quantile ({label})")],
+            &[trace(normal, &residuals.sorted, POINTS)?, trace(normal, normal, REFERENCE)?],
+            "",
+        ));
+        let [low, high] = range(fitted.iter());
+        plots.push(Plot::new(
+            "resid_fitted",
+            ["Residuals vs Fitted", "Fitted Value", label],
+            &[trace(fitted, &residuals.values, POINTS)?],
+            &format!(
+                "shapes:[{{type:'line',x0:{low},x1:{high},y0:0,y1:0,\
+                 line:{{color:'#cbd5e1',width:1,dash:'dash'}}}}]"
+            ),
+        ));
+        plots.push(Plot::new(
+            "resid_hist",
+            ["Residual Distribution", label, "Frequency"],
+            &[format!(
+                "{{x:{},type:'histogram',\
+                 marker:{{color:'#6366f1',line:{{color:'#4f46e5',width:0.5}}}},opacity:0.85}}",
+                json(&residuals.values)?
+            )],
+            "",
+        ));
+        let sqrt_abs: Vec<f64> = residuals.values.iter().map(|r| r.abs().sqrt()).collect();
+        plots.push(Plot::new(
+            "scale_loc",
+            ["Scale-Location", "Fitted Value", &format!("&radic;|{label}|")],
+            &[trace(fitted, &sqrt_abs, POINTS)?],
+            "",
+        ));
+    }
+    let both = range(observed.iter().chain(fitted));
+    plots.push(Plot::new(
+        "obs_pred",
+        ["Observed vs Predicted", "Predicted", "Observed"],
+        &[trace(fitted, observed, POINTS)?, trace(&both, &both, REFERENCE)?],
+        "",
+    ));
+    if let Some(calibration) = &diagnostics.calibration {
+        plots.push(Plot::new(
+            "cal_plot",
+            ["Calibration (Deciles)", "Mean Predicted", "Observed Rate"],
+            &[
+                trace(
+                    &calibration.mean_predicted,
+                    &calibration.observed_rate,
+                    "mode:'markers+lines',type:'scatter',\
+                     marker:{color:'#6366f1',size:7},line:{color:'#6366f1',width:2}",
+                )?,
+                trace(&[0.0, 1.0], &[0.0, 1.0], REFERENCE)?,
+            ],
+            "xaxis:{title:'Mean Predicted',range:[-0.02,1.02],gridcolor:'#f0f0f0'},\
+             yaxis:{title:'Observed Rate',range:[-0.02,1.02],gridcolor:'#f0f0f0'}",
+        ));
+    }
+    Ok(plots)
+}
+
+fn smooth_plot(smooth: &SmoothPlotData) -> Result<Plot, String> {
+    let name = smooth.name.as_str();
+    Ok(Plot::new(
+        &format!("smooth_{}", to_html_id(name)),
+        [&format!("s({name})"), name, "Partial Effect"],
+        &[trace(
+            &smooth.x,
+            &smooth.y,
+            "mode:'lines',type:'scatter',line:{color:'#6366f1',width:2.5}",
+        )?],
+        "",
     ))
 }
 
