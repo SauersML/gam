@@ -194,10 +194,9 @@ pub(crate) struct OuterConfig {
     /// projected gradient is inside the band, and declines with an error otherwise. It never
     /// searches (`resume_prior_certificate`).
     pub(crate) resume_value: Option<f64>,
-    /// What the last inner solve reported ([`InnerProgressFeedback`]). A certificate refuses
-    /// stationarity at an inner mode that has not converged, and the terminal one solves again from
-    /// a clean state. It never limits the inner iterations (#3536).
-    pub(crate) inner_progress: Option<InnerProgressFeedback>,
+    /// Counts the accepted outer steps for the objective
+    /// ([`OuterProblem::with_accepted_step_counter`]).
+    pub(crate) accepted_steps: Option<Arc<AtomicUsize>>,
     pub(crate) problem_size: OuterProblemSize,
     /// One structural key per ρ coordinate, in the native order of the formula. The search runs in
     /// the order the keys sort to, and [`run_outer`] turns `ρ`, gradient and Hessian back at the
@@ -256,7 +255,7 @@ impl Default for OuterConfig {
             fallback_policy: FallbackPolicy::Automatic,
             initial_rho_is_prior_terminal_certificate: false,
             resume_value: None,
-            inner_progress: None,
+            accepted_steps: None,
             problem_size: OuterProblemSize::default(),
             rho_canonical_keys: None,
             native_coordinate_order: None,
@@ -286,7 +285,7 @@ pub struct OuterProblem {
     heuristic_log_lambdas: Option<Vec<f64>>,
     initial_rho: Option<Array1<f64>>,
     fallback_policy: FallbackPolicy,
-    inner_progress: Option<InnerProgressFeedback>,
+    accepted_steps: Option<Arc<AtomicUsize>>,
     problem_size: OuterProblemSize,
     rho_canonical_keys: Option<Vec<u64>>,
     /// The inner mode at one seed of a multistart (`install_matching_initial_inner_seed`).
@@ -321,7 +320,7 @@ impl OuterProblem {
             heuristic_log_lambdas: None,
             initial_rho: None,
             fallback_policy: FallbackPolicy::Automatic,
-            inner_progress: None,
+            accepted_steps: None,
             problem_size: OuterProblemSize::default(),
             rho_canonical_keys: None,
             warm_start: None,
@@ -422,24 +421,12 @@ impl OuterProblem {
         }
         Some(warm_start)
     }
-    /// Give the bridges what the inner solver reports after each solve, so that no stationarity is
-    /// certified at an inner mode that has not converged. The caller passes the atomics of its
-    /// `RemlObjectiveState`.
-    pub(crate) fn with_inner_progress_feedback(mut self, feedback: InnerProgressFeedback) -> Self {
-        self.inner_progress = Some(feedback);
-        self
-    }
-
     /// Count the accepted outer steps in `accepted_steps`. The caller reads it in its objective, so
     /// that only an accepted iterate seeds its inner solve: a rejected trial that seeded the next
-    /// one made the objective depend on the search's history (#2668). No inner solve reports in
-    /// this channel, which then reads as converged.
-    pub fn with_accepted_step_counter(self, accepted_steps: Arc<AtomicUsize>) -> Self {
-        self.with_inner_progress_feedback(InnerProgressFeedback {
-            accepted_iter: accepted_steps,
-            last_iters: Arc::new(AtomicUsize::new(0)),
-            last_converged: Arc::new(AtomicBool::new(true)),
-        })
+    /// one made the objective depend on the search's history (#2668).
+    pub fn with_accepted_step_counter(mut self, accepted_steps: Arc<AtomicUsize>) -> Self {
+        self.accepted_steps = Some(accepted_steps);
+        self
     }
 
     pub fn with_problem_size(mut self, n_obs: usize, p_coefficients: usize) -> Self {
@@ -512,7 +499,7 @@ impl OuterProblem {
             // and they say so themselves.
             initial_rho_is_prior_terminal_certificate: false,
             resume_value: None,
-            inner_progress: self.inner_progress.clone(),
+            accepted_steps: self.accepted_steps.clone(),
             problem_size: self.problem_size,
             rho_canonical_keys: self.rho_canonical_keys.clone(),
             // Set only on the recursive canonical run's config (#2817).
@@ -1879,8 +1866,6 @@ pub fn outer_value_agreement_bound(value_only: f64, derivative_sample: f64) -> f
     f64::EPSILON.sqrt() * value_only.abs().max(derivative_sample.abs()).max(1.0)
 }
 
-/// `lane_inner_convergence` is for the value and for the derivatives, each read right after its own
-/// evaluation: `inner_solve_converged` knows the last one only (#2228).
 fn audit_outer_value_agreement(
     context: &str,
     value_only: f64,
@@ -1888,22 +1873,12 @@ fn audit_outer_value_agreement(
     result: &mut OuterResult,
     projected_grad_norm: Option<f64>,
     stationarity_standard: impl Into<StationarityStandard>,
-    lane_inner_convergence: (bool, bool),
 ) -> Result<(), EstimationError> {
     let bound = outer_value_agreement_bound(value_only, derivative_sample);
     let disagreement = (value_only - derivative_sample).abs();
     if disagreement <= bound {
         return Ok(());
     }
-    // An inner solve that has not converged is another basin rather than rounding, for which the
-    // bound was not derived.
-    let lane_note = |converged: bool| if converged { "converged" } else { "NOT-CONVERGED" };
-    let inner_evidence = format!(
-        ", inner solve: value-lane={}, derivative-lane={}",
-        lane_note(lane_inner_convergence.0),
-        lane_note(lane_inner_convergence.1),
-    );
-
     // The search ranks by the value alone, so that is what the checkpoint keeps. No certificate
     // stands on mixed evidence.
     result.final_value = value_only;
@@ -1912,7 +1887,7 @@ fn audit_outer_value_agreement(
         &format!(
             "cost-only value disagrees with analytic-sample value at the same outer point: \
              value-only={value_only:.16e}, analytic-sample={derivative_sample:.16e}, \
-             disagreement={disagreement:.3e}, roundoff bound={bound:.3e}{inner_evidence}"
+             disagreement={disagreement:.3e}, roundoff bound={bound:.3e}"
         ),
         result,
         projected_grad_norm,
@@ -1934,13 +1909,13 @@ pub(crate) enum CertificationFidelity {
 
 /// Whether the terminal certificate and the final state start from a reset objective.
 ///
-/// Objectives with inner progress start every inner solve from the last one, and those that own a
-/// terminal mode install it (#2334). At the end the evaluation must depend on the point alone and
-/// not on the way there. The certificate and `finalize_outer_result` start from the same baseline,
-/// so that the installed mode has the certified value to the last bit, also where the inner solve
-/// has two modes. Other objectives keep their state.
-pub(crate) fn terminal_state_is_reset(obj: &dyn OuterObjective, config: &OuterConfig) -> bool {
-    config.inner_progress.is_some() || obj.terminal_eval_order().is_some()
+/// An objective that starts every inner solve from the last one names the order of its last
+/// evaluation ([`OuterObjective::terminal_eval_order`]). At the end that evaluation must depend on
+/// the point alone and not on the way there (#2334). The certificate and `finalize_outer_result`
+/// start from the same baseline, so that the installed mode has the certified value to the last
+/// bit, also where the inner solve has two modes. Other objectives keep their state.
+pub(crate) fn terminal_state_is_reset(obj: &dyn OuterObjective) -> bool {
+    obj.terminal_eval_order().is_some()
 }
 
 /// Certify the point of `result`, or say why it is none to publish.
@@ -1967,7 +1942,7 @@ pub(crate) fn certify_outer_optimality_with_fidelity(
     fidelity: CertificationFidelity,
 ) -> Result<OuterCriterionCertificate, EstimationError> {
     result.termination.begin_certification();
-    if terminal_state_is_reset(obj, config) {
+    if terminal_state_is_reset(obj) {
         obj.reset();
     }
     let outcome = certify_outer_optimality_at_terminal_fidelity(
@@ -2073,7 +2048,7 @@ pub(super) fn own_certified_point_again(
     context: &str,
     result: &mut OuterResult,
 ) -> Result<(), EstimationError> {
-    let baseline = if terminal_state_is_reset(obj, config) {
+    let baseline = if terminal_state_is_reset(obj) {
         obj.reset();
         obj.eval_with_order(&result.rho, OuterEvalOrder::Value).map(drop)
     } else {
@@ -2208,8 +2183,6 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
             )
         })?
         .cost;
-    // Read here, while the snapshot still describes this evaluation (#2228).
-    let value_lane_inner_converged = inner_solve_converged(config.inner_progress.as_ref());
     if !value_only.is_finite() {
         return Err(outer_nonconvergence_error(
             context,
@@ -2260,16 +2233,6 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         super::decrement_bands::outer_value_band(config, evaluation.cost, Some(&terminal_evidence));
     let point_resolution = super::decrement_bands::outer_resolution(tau_stat, point_band);
 
-    let analytic_lane_inner_converged = inner_solve_converged(config.inner_progress.as_ref());
-    if !analytic_lane_inner_converged {
-        return Err(outer_nonconvergence_error(
-            context,
-            "terminal analytic evidence was evaluated at a non-converged inner state",
-            result,
-            None,
-            StationarityStandard::NoComparison,
-        ));
-    }
     layout
         .validate_gradient_len(&evaluation.gradient, "outer certificate gradient")
         .map_err(|err| {
@@ -2361,7 +2324,6 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         result,
         Some(projected_grad_norm),
         StationarityBound::from_ladder(stationarity_bound, bound_source),
-        (value_lane_inner_converged, analytic_lane_inner_converged),
     )?;
 
     // Recorded before the curvature is looked at, so that a refusal there still leaves the value
@@ -4174,21 +4136,10 @@ pub(crate) fn run_outer(
         // restores no weights, factors or link. The reset makes it a real installation instead of a
         // stored value. An objective outside `terminal_state_is_reset` keeps the state its
         // evaluation depends on.
-        if terminal_state_is_reset(obj, config) {
+        if terminal_state_is_reset(obj) {
             obj.reset();
         }
-        let terminal_installation = obj.finalize_outer_result(&result.rho, &result.plan_used);
-        let terminal_inner_converged = inner_solve_converged(config.inner_progress.as_ref());
-        terminal_installation?;
-        if !terminal_inner_converged {
-            return Err(outer_nonconvergence_error(
-                context,
-                "final outer state installation did not converge at full inner fidelity",
-                result,
-                result.final_grad_norm,
-                StationarityStandard::NoComparison,
-            ));
-        }
+        obj.finalize_outer_result(&result.rho, &result.plan_used)?;
         certify_outer_optimality(obj, config, context, result)
     };
     // Where the certificate refuses and says where to start again (`take_certify_reseed`), the

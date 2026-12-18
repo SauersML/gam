@@ -254,9 +254,9 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
     /// construction design, before any trial point has moved the surface.
     /// `reset_surface` keeps the freeze, and later calls return without solving.
     ///
-    /// The shared anchor clears every in-memory predictor and adaptive signal
-    /// before solving, which makes the resulting nuisance a function of the data,
-    /// the model spec and the construction design alone.
+    /// The shared anchor clears every in-memory predictor before solving, which
+    /// makes the resulting nuisance a function of the data, the model spec and
+    /// the construction design alone.
     fn anchor_fit_nuisance(
         &self,
         external_hyper_count: usize,

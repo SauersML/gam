@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 use std::sync::Mutex;
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub mod asymptote_certificate;
 mod bridges;
@@ -53,7 +53,6 @@ pub mod rail_face;
 mod rail_projection_tests;
 mod run;
 mod run_plan;
-mod inner_progress;
 mod saddle_escape_latch;
 pub mod zero_smoothing_face;
 
@@ -89,4 +88,3 @@ pub use run::{
     outer_value_agreement_bound,
 };
 pub(crate) use run_plan::*;
-pub(crate) use inner_progress::*;

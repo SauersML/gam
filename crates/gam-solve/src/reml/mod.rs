@@ -5,7 +5,7 @@ use gam_problem::{CustomFamilyPsiDerivativeOperator, OuterEval, PsiDerivative};
 use ndarray::{Array1, Array2, s};
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 pub mod assembly;
@@ -1113,12 +1113,6 @@ pub(crate) struct RemlState<'a> {
     pub(crate) skewed_directions: Mutex<outer_eval::SkewedDirections>,
     pub(crate) skewness_corrections: outer_eval::CorrectionStore,
     pub(crate) warm_start_enabled: AtomicBool,
-    /// How the last inner solve ended: its iterations, `0` before the first one, and whether it
-    /// converged. The outer search reads the second (`InnerProgressFeedback`), so that no point is
-    /// certified at a mode that did not converge. The inner budget never depends on them (#3536).
-    pub(crate) last_inner_iters: Arc<AtomicUsize>,
-    pub(crate) last_inner_converged: Arc<AtomicBool>,
-
     /// The estimated scale every inner solve of the λ search holds, as bits, `0` before it is set:
     /// the negative-binomial `θ`, the gamma shape, the beta precision, or the `φ` of a Tweedie,
     /// inverse Gaussian or non-identity Gaussian. The criterion is a function of it, and one that

@@ -233,8 +233,7 @@ pub trait OuterObjective {
     /// and by the evaluation inside `certify_outer_optimality`. With several inner modes the two
     /// can settle in different ones, each warm-started from what the step before left behind, and
     /// then the mode's objective and the certified value disagree by a whole basin. So an objective
-    /// that names an order gets a [`Self::reset`] before both (`terminal_state_is_reset`), as one
-    /// with `config.inner_progress` does.
+    /// that names an order gets a [`Self::reset`] before both (`terminal_state_is_reset`).
     ///
     /// `None` without such a mode: BFGS then ends with first order and ARC with second, and the
     /// objective keeps the state that its evaluation at `result.rho` left.
