@@ -11,7 +11,8 @@ use crate::estimate::penalty::{
     factorized_published_inverse_diagonal, factorized_standard_errors, scaled_covariance,
 };
 use crate::estimate::smoothing_correction::{
-    eigenpair_residual_bounds, first_order_correction, smoothing_correction_gram, with_parabola,
+    data_curvature, eigenpair_residual_bounds, first_order_correction, smoothing_correction_gram,
+    with_parabola,
 };
 use crate::model_types::{
     FactorizedSmoothingCorrection, OuterCriterionCertificate, SmoothingCorrectionAbsence,
@@ -514,17 +515,8 @@ impl CoefficientCovariance {
         }
         self.conditional = Some(conditional);
 
-        // `S(λ)` from the penalties `H` carries, through the congruence that
-        // carried `H` (gam#1027).
         let qs = &fit.pirls.reparam_result.qs;
-        let mut penalty = Array2::<f64>::zeros((qs.ncols(), qs.ncols()));
-        for (block, &lambda) in applied_penalties(fit.pirls)?.iter().zip(fit.lambdas) {
-            let range = block.col_range.clone();
-            penalty
-                .slice_mut(s![range.clone(), range])
-                .scaled_add(lambda, &block.local_ref());
-        }
-        let mut gram = fit.hessian - &qs.dot(&penalty).dot(&qs.t());
+        let mut gram = data_curvature(fit.state, fit.pirls, fit.lambdas, fit.hessian)?;
         gam_linalg::matrix::symmetrize_in_place(&mut gram);
         // `F = H⁻¹XᵀWX` is not symmetric and must stay so: `Ve = φ·H⁻¹Fᵀ` and the
         // reference degrees of freedom `tr(F²)` read it (gam#1027).
