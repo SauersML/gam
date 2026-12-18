@@ -2165,7 +2165,7 @@ fn flex_contracted_tower_matches_independent_rigid_tower_and_catches_sign_flip()
 ///
 /// To DE-RISK the witness (a witness-side re-derivation error would masquerade as
 /// a production disagreement), the witness scalar NLL is first self-validated
-/// against the production `row_neglog_flex_value` at the SAME non-zero β; only
+/// against the production `flex_row_value` at the SAME non-zero β; only
 /// then is it finite-differenced (Richardson O(h⁴)) and compared to the
 /// production `row_flex_primary_{third,fourth}_contracted_exact`. A planted sign
 /// flip on a deviation-touching cross block must leave the band.
@@ -2453,7 +2453,7 @@ fn flex_contracted_tower_matches_independent_fd_witness_nonzero_deviation() {
         },
     ];
     let prod_value = family
-        .row_neglog_flex_value(0, &block_states)
+        .flex_row_value(0, &block_states)
         .expect("production flex row value");
     let wit_value = witness_nll(&p0);
     assert!(
@@ -7401,9 +7401,13 @@ fn link_deviation_row_likelihood_is_c1_across_its_support_end_2971() {
         a1 + gv * z_obs
     };
     let neglog = |q1: f64| -> f64 {
-        family
-            .row_neglog_flex_value_from_parts(0, q0v, q1, qd1v, gv, Some(&beta_h), Some(&beta_w))
-            .expect("row neglog")
+        let point = timepoint_exact::flex_row::FlexRowPoint {
+            q: [q0v, q1, qd1v],
+            slope: gv,
+            beta_h: Some(&beta_h),
+            beta_w: Some(&beta_w),
+        };
+        family.flex_row_value_at(0, &point).expect("row neglog")
     };
 
     // The argument rises with q₁; bisect until the bracket stops shrinking.

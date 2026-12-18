@@ -72,6 +72,12 @@ pub(crate) struct FlexIndex<'a> {
 }
 
 impl SurvivalMarginalSlopeFamily {
+    /// The declared finite law the flexible program anchors on at `row`, or `None` on the Gaussian
+    /// law (gam#2948).
+    pub(crate) fn flex_law_grid(&self, row: Option<usize>) -> Result<Option<AnchorGrid<'_>>, String> {
+        self.latent_law.as_deref().map(|law| law.scalar_grid(row)).transpose()
+    }
+
     /// The index at the slope `slope` and the deviations' coefficients.
     pub(crate) fn flex_index<'a>(
         &'a self,
