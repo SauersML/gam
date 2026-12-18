@@ -976,6 +976,31 @@ mod tests {
         }
     }
 
+    /// Rows of length `1e8` see one direction and a penalty of size one alone the other, so `log|H|` is a
+    /// constant and `ln λ`. On the way down the penalty goes through the rounding of the rows.
+    #[test]
+    fn the_criterion_follows_a_strength_that_nothing_else_sees() {
+        let (sin, cos) = 0.7_f64.sin_cos();
+        let design = Array2::from_shape_fn((5, 2), |(i, j)| {
+            1e8 * (0.3 * i as f64).cos() * [cos, sin][j]
+        });
+        let whole: f64 = (0..5).map(|i| (1e8 * (0.3 * i as f64).cos()).powi(2)).sum();
+        let ones = Array1::ones(5);
+        let rows = RowTriangle::new(&DesignMatrix::from(design), ones.view(), ones.view())
+            .expect("the rows");
+        let canonical = [CanonicalPenalty::from_dense_root(array![[-sin, cos]], 2)];
+        for log_strength in -80..=0 {
+            let lambdas = [f64::from(log_strength).exp()];
+            let components =
+                PenaltyComponents { canonical: &canonical, projected: None, lambdas: &lambdas };
+            let (root, _) = PenalizedRoot::new(&rows, &components).expect("the factorization");
+            let gap = root.logdet() - whole.ln() - f64::from(log_strength);
+            assert!(gap.abs() < 1e-7, "{gap:e} at ln λ = {log_strength}");
+            let slope = root.penalty_range(0, lambdas[0]).expect("the penalty's row").trace();
+            assert!((slope - 1.0).abs() < 1e-7, "{slope} at ln λ = {log_strength}");
+        }
+    }
+
     /// `H = v·vᵀ` with `v = (cos t, sin t)` turns and keeps its determinant. Its own curvature gives
     /// −2 for the second derivative of `log|H|₊`, and what moves into the direction left out gives 2.
     #[test]
