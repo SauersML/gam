@@ -819,16 +819,6 @@ pub(crate) fn duchon_hybrid_s_order(power: f64) -> Result<usize, BasisError> {
     Ok(power as usize)
 }
 
-/// `power` for the kernel routines that ask for an integer. Only a kernel with a length scale reads
-/// it, and [`duchon_hybrid_s_order`] has checked that one. The others read `power` itself.
-pub(crate) fn duchon_power_to_usize(power: f64) -> usize {
-    if power.is_finite() && power >= 0.0 && power.fract() == 0.0 {
-        power as usize
-    } else {
-        0
-    }
-}
-
 /// The penalties on a Duchon spline's values, first and second derivatives, beside the one of its
 /// kernel. They belong to a spline without a length scale.
 #[derive(Clone, Debug, Serialize, Deserialize)]

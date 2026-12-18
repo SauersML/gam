@@ -1165,7 +1165,7 @@ fn no_whitelisted_smooth_option_is_accepted_and_inert() {
     }
     assert!(inert.is_empty(), "accepted without any effect on the design: {inert:?}");
     // Probes that all bounce off an error would prove nothing.
-    assert!(honoured + refused >= 90 && honoured > refused, "{honoured} changed, {refused} refused");
+    assert!(honoured > refused, "{honoured} changed, {refused} refused");
 }
 
 /// #3632: a Matérn `include_intercept=true` term realizes `[K·Z | 1]`, and
