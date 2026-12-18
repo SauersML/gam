@@ -205,14 +205,14 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
             // gradient pullback is exact; only the Hessian channels carry the
             // curvature of `v`.
             let kernel = ResidualDriveKernel::new(self.clone(), block_states.to_vec())?;
-            let cache = build_row_kernel_cache(&kernel, &crate::row_kernel::RowSet::All)?;
+            let cache = build_row_kernel_cache(&kernel)?;
             Self::row_kernel_joint_gradient(&kernel, &cache)
         } else if self.effective_flex_active(block_states)? {
             let cache = self.build_exact_eval_cache(block_states)?;
             self.flex_joint_gradient(block_states, &cache)?
         } else {
             let kernel = BernoulliRigidRowKernel::new(self.clone(), block_states.to_vec());
-            let cache = build_row_kernel_cache(&kernel, &crate::row_kernel::RowSet::All)?;
+            let cache = build_row_kernel_cache(&kernel)?;
             Self::row_kernel_joint_gradient(&kernel, &cache)
         };
         Ok(Some(gradient))
@@ -228,8 +228,8 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
         })?;
         if self.residual_active() {
             // The residual kernel's Hessian carries the curvature of its
-            // quadratic primary, which the generic matrix-free workspace does
-            // not see; the exact dense channels serve the solver instead.
+            // quadratic primary, which the generic workspace does not
+            // see; the exact dense channels serve the solver instead.
             return Ok(None);
         }
         if !self.effective_flex_active(block_states)? {
@@ -268,13 +268,13 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
         // `exact_newton_joint_psi_terms`; the joint mode response H u_k = −g_k
         // is solved through the inner Hv workspace. The generic exact
         // joint-hyper assembler in `custom_family::outer_objective` consumes
-        // these directional kernels to produce an
-        // `HessianOperator`, so advertising this capability lifts the
+        // these directional kernels to produce the
+        // exact outer Hessian, so advertising this capability lifts the
         // outer-derivative order to `Second` and routes the planner to ARC /
         // exact outer Newton instead of BFGS — converging the outer ρ-loop in
         // ≤ a couple of iterations rather than several BFGS line searches, each
-        // of which costs a full inner re-solve. The operator is the EXACT
-        // analytic θ-HVP (no finite differences, no quasi-Newton surrogate),
+        // of which costs a full inner re-solve. The Hessian is the EXACT
+        // analytic one (no finite differences, no quasi-Newton surrogate),
         // so the REML/LAML optimum is bit-identical to the first-order path.
         parameter_block_specs_match_rows(specs, self.y.len())
     }
@@ -304,7 +304,6 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
             let sl = d_beta_flat.as_slice().ok_or("non-contiguous d_beta")?;
             crate::row_kernel::row_kernel_directional_derivative(
                 &kern,
-                &crate::row_kernel::RowSet::All,
                 sl,
             )
             .map(Some)
@@ -337,7 +336,6 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
             let sv = d_beta_v_flat.as_slice().ok_or("non-contiguous d_beta_v")?;
             crate::row_kernel::row_kernel_second_directional_derivative(
                 &kern,
-                &crate::row_kernel::RowSet::All,
                 su,
                 sv,
             )
@@ -952,7 +950,7 @@ impl BernoulliMarginalSlopeExactNewtonJointHessianWorkspace {
         block_states: Vec<ParameterBlockState>,
     ) -> Result<Self, String> {
         // Build, or reuse at a bit-identical β, the cache with the row primary
-        // Hessians, which every product at this β contracts again.
+        // Hessians, which every pass at this β reads again.
         let cache = family.build_or_reuse_shared_exact_cache(&block_states, true)?;
         Ok(Self {
             family,
@@ -997,22 +995,6 @@ impl ExactNewtonJointHessianWorkspace for BernoulliMarginalSlopeExactNewtonJoint
                 gradient: fused.gradient.gradient.clone(),
             })
         })
-    }
-
-    fn hessian_matvec_available(&self) -> bool {
-        true
-    }
-
-    fn hessian_matvec(&self, beta_flat: &Array1<f64>) -> Result<Option<Array1<f64>>, String> {
-        self.family
-            .joint_hessian_product(beta_flat, &self.block_states, &self.cache)
-            .map(Some)
-    }
-
-    fn hessian_diagonal(&self) -> Result<Option<Array1<f64>>, String> {
-        self.family
-            .joint_hessian_diagonal(&self.block_states, &self.cache)
-            .map(Some)
     }
 
     fn projected_second_correction_traces(

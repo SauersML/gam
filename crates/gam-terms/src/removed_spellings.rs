@@ -34,9 +34,8 @@ pub(crate) const SMOOTH_TYPES: &[RemovedSpelling] = &[
     ("curvature", "curv"),
     ("constant_curvature", "curv"),
     ("mkappa", "curv"),
-    ("measurejet", "mjs"),
-    ("measure_jet", "mjs"),
-    ("web", "mjs"),
+    // A smooth of its own once; `duchon` serves the data it was for.
+    ("mjs", "duchon"),
 ];
 
 /// Option keys of smooth terms.
@@ -137,9 +136,8 @@ pub(crate) const TERM_FUNCTIONS: &[RemovedSpelling] = &[
     ("periodic", "cyclic"),
     ("cc", "cyclic"),
     ("cp", "cyclic"),
-    ("measurejet", "mjs"),
-    ("measure_jet", "mjs"),
-    ("web", "mjs"),
+    // A smooth of its own once; `duchon` serves the data it was for.
+    ("mjs", "duchon"),
     ("curvature", "curv"),
     ("constant_curvature", "curv"),
     ("mkappa", "curv"),

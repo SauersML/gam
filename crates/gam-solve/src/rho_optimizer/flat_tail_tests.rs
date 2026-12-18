@@ -10,7 +10,7 @@ use crate::estimate::outer_eval_capture::{
 };
 use crate::rho_optimizer::bridges::evaluate_with_certificate_evidence;
 use crate::rho_optimizer::{
-    CertifiedOuterResult, DeclaredHessianForm, Derivative, EfsEval, HessianValue, OuterEval,
+    CertifiedOuterResult, Derivative, EfsEval, OuterEval,
     OuterEvalOrder, OuterObjective, OuterProblem, OuterResult, plan,
 };
 use ndarray::{Array1, array};
@@ -42,7 +42,7 @@ fn on_contrasts<R>(
     let dim = contrasts.len();
     let problem = OuterProblem::new(dim)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .with_problem_size(rows, dim)
         .with_initial_rho(start)
         .with_bounds(Array1::from_elem(dim, -30.0), Array1::from_elem(dim, 30.0));
@@ -68,7 +68,7 @@ fn on_contrasts<R>(
             Ok(OuterEval {
                 cost: state.1 + terms.iter().map(|term| term.0).sum::<f64>(),
                 gradient: terms.iter().map(|term| term.1).collect(),
-                hessian: HessianValue::Dense(ndarray::Array2::from_diag(
+                hessian: Some(ndarray::Array2::from_diag(
                     &terms.iter().map(|term| term.2).collect::<Array1<f64>>(),
                 )),
                 inner_beta_hint: None,
@@ -118,7 +118,7 @@ fn one_look_counted(
         let at_start = at_start.expect("the start evaluates");
         let plan = plan(&obj.capability());
         let mut point = OuterResult::new(start.clone(), at_start.cost, 0, true, plan);
-        point.final_hessian = at_start.hessian.materialize_dense().expect("a dense Hessian");
+        point.final_hessian = at_start.hessian.clone();
         point.final_parts = evidence.parts;
         point.record_measurement_at_rho(at_start.cost, at_start.gradient);
         match walk_tails(obj, &problem.config(), "tails", &point, None) {
@@ -135,7 +135,7 @@ fn one_look_counted(
 fn the_certified_point_is_taken_again_in_the_certificates_order() {
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .with_problem_size(100, 1);
     let mut obj = problem
         .build_objective(
@@ -152,7 +152,7 @@ fn the_certified_point_is_taken_again_in_the_certificates_order() {
                 Ok(OuterEval {
                     cost,
                     gradient: array![slope],
-                    hessian: HessianValue::Dense(array![[bend]]),
+                    hessian: Some(array![[bend]]),
                     inner_beta_hint: None,
                 })
             },

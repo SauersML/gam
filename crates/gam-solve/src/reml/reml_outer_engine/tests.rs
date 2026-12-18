@@ -1683,7 +1683,7 @@ impl TripwireOuterObjective {
         Ok(gam_problem::OuterEval {
             cost: result.cost,
             gradient,
-            hessian: gam_problem::HessianValue::Unavailable,
+            hessian: None,
             inner_beta_hint: None,
         })
     }
@@ -1693,7 +1693,7 @@ impl crate::rho_optimizer::OuterObjective for TripwireOuterObjective {
     fn capability(&self) -> crate::rho_optimizer::OuterCapability {
         crate::rho_optimizer::OuterCapability {
             gradient: gam_problem::Derivative::Analytic,
-            hessian: gam_problem::DeclaredHessianForm::Unavailable,
+            hessian: gam_problem::Derivative::Unavailable,
             n_params: 1,
             psi_dim: 0,
             fixed_point_available: false,
@@ -3818,8 +3818,8 @@ pub(crate) fn ift_correction_recovers_fd_hessian_at_perturbed_beta() {
             .unwrap()
             .hessian
         {
-            gam_problem::HessianValue::Dense(hessian) => hessian,
-            gam_problem::HessianValue::Operator(_) | gam_problem::HessianValue::Unavailable => {
+            Some(hessian) => hessian,
+            None => {
                 panic!("expected dense analytic Hessian")
             }
         };
@@ -3829,8 +3829,8 @@ pub(crate) fn ift_correction_recovers_fd_hessian_at_perturbed_beta() {
         .unwrap()
         .hessian
     {
-        gam_problem::HessianValue::Dense(hessian) => hessian,
-        gam_problem::HessianValue::Operator(_) | gam_problem::HessianValue::Unavailable => {
+        Some(hessian) => hessian,
+        None => {
             panic!("expected dense analytic Hessian")
         }
     };
@@ -5012,8 +5012,8 @@ impl ConeFaceSwitchFixture {
     fn hessian(&self, rho: &[f64], priced: bool) -> Array2<f64> {
         let evaluated = self.evaluate(rho, EvalMode::ValueGradientHessian, priced);
         match evaluated.hessian {
-            gam_problem::HessianValue::Dense(hessian) => hessian,
-            gam_problem::HessianValue::Operator(_) | gam_problem::HessianValue::Unavailable => {
+            Some(hessian) => hessian,
+            None => {
                 panic!("the fixture assembles a dense outer Hessian at {rho:?}")
             }
         }

@@ -181,10 +181,7 @@ pub struct DenestedPartitionCell {
     pub score_span: LocalSpanCubic,
     pub link_span: LocalSpanCubic,
     /// Provenance of the cell's boundaries: a fixed z location (score break
-    /// or ±∞ tail) or a link-knot crossing `z = (τ - a)/b`. Together with
-    /// `(score_span, link_span)` this identifies the cell's two-parameter
-    /// family in `(a, b)` across rows (see
-    /// [`crate::cell_moment_family`]).
+    /// or ±∞ tail) or a link-knot crossing `z = (τ - a)/b`.
     pub left_edge: PartitionEdge,
     pub right_edge: PartitionEdge,
 }
@@ -198,17 +195,6 @@ pub enum PartitionEdge {
     /// A link-knot crossing: the boundary sits at `z = (τ - a)/b` for the
     /// row's `(a, b)`.
     Crossing { tau: f64 },
-}
-
-impl PartitionEdge {
-    /// The boundary's z location at the row scalars `(a, b)`.
-    #[inline]
-    pub(crate) fn z_at(self, a: f64, b: f64) -> f64 {
-        match self {
-            Self::Fixed(z) => z,
-            Self::Crossing { tau } => (tau - a) / b,
-        }
-    }
 }
 
 pub const CELL_MOMENT_INLINE_CAPACITY: usize = 10;

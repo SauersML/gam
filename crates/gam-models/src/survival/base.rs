@@ -3301,7 +3301,7 @@ impl WorkingModelSurvival {
         state: &WorkingState,
         rho: &Array1<f64>,
         mode: gam_problem::EvalMode,
-    ) -> Result<(f64, Array1<f64>, gam_problem::HessianValue, f64), EstimationError> {
+    ) -> Result<(f64, Array1<f64>, Option<Array2<f64>>, f64), EstimationError> {
         use gam_problem::PseudoLogdetMode;
         use gam_solve::estimate::reml::assembly::InnerAssembly;
         use gam_solve::estimate::reml::reml_outer_engine::{
@@ -5390,7 +5390,6 @@ mod tests {
             firth_bias_reduction: false,
             coefficient_lower_bounds: None,
             linear_constraints: None,
-            initial_lm_lambda: None,
         };
         let laml = |rho: &Array1<f64>, mode: gam_problem::EvalMode| {
             let mut candidate = model.clone();
@@ -5417,10 +5416,7 @@ mod tests {
         };
         let rho = array![0.3_f64, -0.4];
         let (_, _, hessian, _) = laml(&rho, gam_problem::EvalMode::ValueGradientHessian);
-        let hessian = hessian
-            .materialize_dense()
-            .expect("rho-Hessian materializes")
-            .expect("the rho-Hessian was requested");
+        let hessian = hessian.expect("the rho-Hessian was requested");
         assert!(
             hessian.iter().any(|value| value.abs() > 1e-3),
             "the fixture must exercise a non-zero rho-Hessian: {hessian:?}"

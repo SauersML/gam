@@ -5,7 +5,7 @@ use super::*;
 use super::structure_analysis::smooth_has_frozen_identifiability;
 use crate::basis::{
     BSplineBoundaryConditions, ConstantCurvatureIdentifiability, FixedRowSpaceProjector,
-    MaternIdentifiability, MeasureJetIdentifiability, OneDimensionalBoundary,
+    MaternIdentifiability, OneDimensionalBoundary,
     SphericalSplineIdentifiability, coefficients_orthogonal_to, design_constraint_cross,
     positive_spectral_frame_from_gram,
 };
@@ -1001,10 +1001,6 @@ fn basis_local_identifiability_transform(metadata: &BasisMetadata) -> Option<Arr
         | BasisMetadata::ConstantCurvature {
             constraint_transform,
             ..
-        }
-        | BasisMetadata::MeasureJet {
-            constraint_transform,
-            ..
         } => constraint_transform.clone(),
         BasisMetadata::Pca { .. }
         | BasisMetadata::FactorSmooth { .. } => None,
@@ -1956,9 +1952,6 @@ fn smooth_requires_parametric_orthogonality(basis: &SmoothBasisSpec) -> bool {
         SmoothBasisSpec::ConstantCurvature { spec, .. } => {
             matches!(spec.identifiability, ConstantCurvatureIdentifiability::CenterSumToZero)
         }
-        SmoothBasisSpec::MeasureJet { spec, .. } => {
-            matches!(spec.identifiability, MeasureJetIdentifiability::CenterSumToZero)
-        }
         SmoothBasisSpec::BSpline1D { .. }
         | SmoothBasisSpec::TensorBSpline { .. }
         | SmoothBasisSpec::Pca { .. }
@@ -2025,8 +2018,7 @@ pub(super) fn chart_slot(metadata: &mut BasisMetadata) -> Option<&mut Option<Arr
         | BasisMetadata::Duchon { identifiability_transform: chart, .. }
         | BasisMetadata::TensorBSpline { identifiability_transform: chart, .. }
         | BasisMetadata::Sphere { constraint_transform: chart, .. }
-        | BasisMetadata::ConstantCurvature { constraint_transform: chart, .. }
-        | BasisMetadata::MeasureJet { constraint_transform: chart, .. } => Some(chart),
+        | BasisMetadata::ConstantCurvature { constraint_transform: chart, .. } => Some(chart),
         BasisMetadata::FactorSmooth { .. } | BasisMetadata::Pca { .. } => None,
     }
 }
@@ -2075,16 +2067,16 @@ mod gauged_ridge_tests {
     use super::*;
     use ndarray::array;
 
-    /// Two curvature penalties and a ridge beside them, as `bs="sz"` has for its levels and a
-    /// measure-jet smooth for its scales. In the gauge only `e₂` is free of both curvatures,
-    /// and there the ridge charges what it did: `‖R^½ Z e₂‖² = 2`. A rebuild on the null
-    /// space of one of the curvatures alone also charges the other's directions.
-    fn assert_gauged_ridge_charges_no_curvature(curvatures: [PenaltySource; 2]) {
-        let [first, second] = curvatures;
+    /// Two curvature penalties and a ridge beside them, as `bs="sz"` has for its levels. In the
+    /// gauge only `e₂` is free of both curvatures, and there the ridge charges what it did:
+    /// `‖R^½ Z e₂‖² = 2`. A rebuild on the null space of one of the curvatures alone also charges
+    /// the other's directions.
+    #[test]
+    fn a_gauged_ridge_charges_no_level_s_curvature() {
         let z = array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0, 1.0]];
         let candidates = [
-            (array![1.0, 0.0, 0.0, 0.0], first),
-            (array![0.0, 0.0, 1.0, 0.0], second),
+            (array![1.0, 0.0, 0.0, 0.0], PenaltySource::Primary),
+            (array![0.0, 0.0, 1.0, 0.0], PenaltySource::Primary),
             (array![0.0, 1.0, 0.0, 1.0], PenaltySource::DoublePenaltyNullspace),
         ]
         .into_iter()
@@ -2104,17 +2096,6 @@ mod gauged_ridge_tests {
         for (got, want) in ridge.iter().zip(&expected) {
             assert!((got - want).abs() < 1e-12, "{ridge:?}");
         }
-    }
-
-    #[test]
-    fn a_gauged_ridge_charges_no_level_s_curvature() {
-        assert_gauged_ridge_charges_no_curvature([PenaltySource::Primary, PenaltySource::Primary]);
-    }
-
-    #[test]
-    fn a_gauged_ridge_charges_no_measure_jet_scale() {
-        let scale = |level| PenaltySource::MeasureJetScale { level };
-        assert_gauged_ridge_charges_no_curvature([scale(0), scale(1)]);
     }
 }
 

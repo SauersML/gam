@@ -150,40 +150,6 @@ pub(crate) struct PsiMotion {
     pub(crate) curvature: Array2<f64>,
 }
 
-/// The rows the information's ψ motion is read from (gam#4313).
-///
-/// `Φ` is a log-determinant of the full-data information, not a row sum, so reweighting a
-/// subsample of its rows estimates neither `Φ` nor its motion. The likelihood's ψ terms may
-/// follow the outer score subsample; the Jeffreys terms differentiate the `Φ` that is priced.
-pub(crate) enum JeffreysPsiWorkspace {
-    /// The likelihood's ψ workspace reads every row and serves `Φ` too.
-    Likelihood,
-    /// The likelihood's reads a subsample. `Φ` reads this one, or the family's per-axis hooks.
-    FullData(Option<Arc<dyn ExactNewtonJointPsiWorkspace>>),
-}
-
-impl JeffreysPsiWorkspace {
-    pub(crate) fn for_evaluation<F: CustomFamily + ?Sized>(
-        family: &F,
-        states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        layout: &CustomFamilyHyperLayout,
-        options: &BlockwiseFitOptions,
-        likelihood: Option<&Arc<dyn ExactNewtonJointPsiWorkspace>>,
-    ) -> Result<Self, CustomFamilyError> {
-        if likelihood.is_none()
-            || options.outer_score_subsample.is_none()
-            || !family.joint_jeffreys_term_required()
-            || !family.joint_jeffreys_information_matches_observed_hessian()
-        {
-            return Ok(Self::Likelihood);
-        }
-        Ok(Self::FullData(
-            family.exact_newton_joint_psi_workspace(states, specs, layout)?,
-        ))
-    }
-}
-
 /// One direction's first derivative of the information, and the share of every pair it enters.
 struct Along {
     information: Array2<f64>,
@@ -630,12 +596,11 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
     /// term along every ψ axis (gam#1607, gam#854). The curvature's includes the completion's
     /// with `completion`; `second_order` keeps what the pairs read.
     ///
-    /// `likelihood` holds the likelihood's first-order terms, which `∂_ψ I` is read from when
-    /// both read the same rows.
+    /// `likelihood` holds the likelihood's first-order terms, which `∂_ψ I` is read from when the
+    /// information is the observed Hessian.
     pub(crate) fn psi_motion(
         &self,
         layout: &SharedCustomFamilyHyperLayout,
-        rows: &JeffreysPsiWorkspace,
         likelihood_workspace: Option<&Arc<dyn ExactNewtonJointPsiWorkspace>>,
         likelihood: &[ExactNewtonJointPsiTerms],
         completion: bool,
@@ -643,41 +608,27 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
     ) -> Result<Vec<PsiMotion>, CustomFamilyError> {
         let total = self.total;
         let base = &self.base;
-        let dense = |terms: &[ExactNewtonJointPsiTerms]| -> Vec<Array2<f64>> {
-            terms
+        let (workspace, first) = if self.observed() {
+            let first = likelihood
                 .iter()
                 .map(|terms| dense_hessian(&terms.hessian_psi, terms.hessian_psi_operator.as_ref()))
-                .collect()
-        };
-        let (workspace, first) = match rows {
-            _ if !self.observed() => {
-                let first = (0..layout.len())
-                    .map(|psi| {
-                        published(
-                            self.family.joint_jeffreys_information_psi_derivative(
-                                &self.states,
-                                &self.specs,
-                                layout,
-                                psi,
-                            )?,
+                .collect::<Vec<_>>();
+            (likelihood_workspace.cloned(), first)
+        } else {
+            let first = (0..layout.len())
+                .map(|psi| {
+                    published(
+                        self.family.joint_jeffreys_information_psi_derivative(
+                            &self.states,
+                            &self.specs,
+                            layout,
                             psi,
-                        )
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                (None, first)
-            }
-            JeffreysPsiWorkspace::Likelihood => (likelihood_workspace.cloned(), dense(likelihood)),
-            JeffreysPsiWorkspace::FullData(workspace) => {
-                let terms = first_order_terms(
-                    &self.family,
-                    &self.states,
-                    &self.specs,
-                    layout,
-                    workspace.as_ref(),
-                    total,
-                )?;
-                (workspace.clone(), dense(&terms))
-            }
+                        )?,
+                        psi,
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            (None, first)
         };
         let weights = first
             .iter()

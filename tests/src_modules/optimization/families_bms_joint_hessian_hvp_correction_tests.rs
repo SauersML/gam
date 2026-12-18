@@ -515,19 +515,9 @@ fn profiled_theta_hvp_outer_hessian_matches_fd_of_gradient_psi_and_mixed() {
         psi_dim >= 1,
         "fixture must expose at least one spatial ψ axis"
     );
-    // #740 forces a matrix-free OPERATOR route when the contracted ψψ hook is present. That
-    // hook prices the explicit Jeffreys ψψ term from the observed `hessian_psi`, and this
-    // fixture arms BMS's Jeffreys term on the expected information, so the exact per-pair
-    // route runs and returns the dense outer Hessian (gam#2922). The finite-difference gate
-    // below checks that representation.
-    assert!(
-        matches!(&hess0, gam_problem::HessianValue::Dense(_)),
-        "an armed expected-information Jeffreys term keeps the per-pair ψψ route, got {hess0:?}"
-    );
-    let hess0_dense = hess0
-        .materialize_dense()
-        .expect("materialize outer Hessian")
-        .expect("outer Hessian over (ρ,ψ) present");
+    // This fixture arms BMS's Jeffreys term on the expected information, so the ψψ block is
+    // priced pair by pair (gam#2922).
+    let hess0_dense = hess0.expect("outer Hessian over (ρ,ψ) present");
 
     let eps = 1e-4_f64;
 
@@ -600,7 +590,7 @@ fn profiled_theta_hvp_outer_hessian_matches_fd_of_gradient_psi_and_mixed() {
 #[test]
 fn bernoulli_rigid_batched_all_axes_derivatives_match_the_per_axis_scatter() {
     use crate::row_kernel::{
-        RowSet, row_kernel_directional_derivative, row_kernel_directional_derivative_all_axes,
+        row_kernel_directional_derivative, row_kernel_directional_derivative_all_axes,
         row_kernel_second_directional_derivative,
         row_kernel_second_directional_derivative_all_axes,
     };
@@ -633,19 +623,19 @@ fn bernoulli_rigid_batched_all_axes_derivatives_match_the_per_axis_scatter() {
             ..make_rigid_test_family(n)
         };
         let kernel = super::row_kernel::BernoulliRigidRowKernel::new(family, states.clone());
-        let first = row_kernel_directional_derivative_all_axes(&kernel, &RowSet::All)
+        let first = row_kernel_directional_derivative_all_axes(&kernel)
             .expect("batched first derivatives");
         let second =
-            row_kernel_second_directional_derivative_all_axes(&kernel, &RowSet::All, &delta)
+            row_kernel_second_directional_derivative_all_axes(&kernel, &delta)
                 .expect("batched second derivatives");
         assert_eq!((first.len(), second.len()), (p, p));
         for a in 0..p {
             let mut axis = vec![0.0_f64; p];
             axis[a] = 1.0;
-            let first_scatter = row_kernel_directional_derivative(&kernel, &RowSet::All, &axis)
+            let first_scatter = row_kernel_directional_derivative(&kernel, &axis)
                 .expect("first derivative along one axis");
             let second_scatter =
-                row_kernel_second_directional_derivative(&kernel, &RowSet::All, &delta, &axis)
+                row_kernel_second_directional_derivative(&kernel, &delta, &axis)
                     .expect("second derivative along one axis");
             for (order, batched, scatter) in [
                 ("first", &first[a], &first_scatter),

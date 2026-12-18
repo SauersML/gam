@@ -52,7 +52,7 @@ fn drive_first_order_bridge_2613(
     let table = Arc::new(schedule.clone());
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Unavailable);
+        .with_hessian(Derivative::Unavailable);
     let mut obj = problem.build_objective(
         (),
         |_: &mut (), _: &Array1<f64>| Ok(0.0),
@@ -65,7 +65,7 @@ fn drive_first_order_bridge_2613(
                 Ok(OuterEval {
                     cost,
                     gradient: array![grad],
-                    hessian: HessianValue::Unavailable,
+                    hessian: None,
                     inner_beta_hint: None,
                 })
             }
@@ -714,9 +714,9 @@ fn certify_quadratic_at_declared_curvature_2458(
     let mut obj = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
         .with_hessian(if declares_hessian {
-            DeclaredHessianForm::Dense
+            Derivative::Analytic
         } else {
-            DeclaredHessianForm::Unavailable
+            Derivative::Unavailable
         })
         .build_objective(
             (),
@@ -726,9 +726,9 @@ fn certify_quadratic_at_declared_curvature_2458(
                     cost: 0.5 * rho[0] * rho[0],
                     gradient: array![rho[0]],
                     hessian: if declares_hessian {
-                        HessianValue::Dense(array![[1.0]])
+                        Some(array![[1.0]])
                     } else {
-                        HessianValue::Unavailable
+                        None
                     },
                     inner_beta_hint: None,
                 })
@@ -753,7 +753,7 @@ fn certify_quadratic_at_declared_curvature_2458(
 /// and one that supplies none is REFUSED and says so in its rung.
 ///
 /// The two certificates below judge the SAME point with the SAME criterion and
-/// differ only in `DeclaredHessianForm`. That is deliberately still a
+/// differ only in `Derivative`. That is deliberately still a
 /// difference in outcome, and this test pins which difference is acceptable.
 ///
 /// The rejected repair was to close the gap inside the certifier by

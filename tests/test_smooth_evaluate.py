@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 import gamfit
-from gamfit.smooth import BSpline, Duchon, Matern, MeasureJet, Smooth, Sphere, TensorBSpline
+from gamfit.smooth import BSpline, Duchon, Matern, Smooth, Sphere, TensorBSpline
 
 RNG = np.random.default_rng(0)
 CLAMPED = np.array([0.0] * 4 + [0.25, 0.5, 0.75] + [1.0] * 4)
@@ -215,7 +215,6 @@ def test_matern_is_the_closed_form_kernel(nu: float) -> None:
         (Matern(centers=CENTERS), PLANE.T, "length_scale"),
         (Sphere(degree=50), PLANE.T, "between 1 and 32"),
         (Sphere(degree=4, centers=CENTERS), PLANE.T, "have no centers"),
-        (MeasureJet(centers=CENTERS), PLANE.T, "only in a fit"),
     ],
 )
 def test_a_basis_that_cannot_be_evaluated_says_why(smooth: Any, coords: Any, match: str) -> None:

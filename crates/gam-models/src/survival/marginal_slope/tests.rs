@@ -1989,7 +1989,7 @@ fn validate_time_qd1_accepts_scaled_boundary_overshoot_rejects_real_violation() 
 /// tree, so the assembled Hessian is the same bits whatever the worker count.
 #[test]
 fn survival_dense_hessian_is_bitwise_invariant_to_the_worker_count_2337() {
-    use crate::row_kernel::{RowKernel, RowSet};
+    use crate::row_kernel::RowKernel;
 
     let n = 20_000usize;
     let z: Vec<f64> = (0..n).map(|r| ((r as f64) * 0.37).sin() * 1.1).collect();
@@ -2026,14 +2026,14 @@ fn survival_dense_hessian_is_bitwise_invariant_to_the_worker_count_2337() {
         family,
         block_states,
     );
-    let cache = crate::row_kernel::build_row_kernel_cache(&kernel, &RowSet::All)
+    let cache = crate::row_kernel::build_row_kernel_cache(&kernel)
         .expect("rigid row-kernel cache");
     let assemble = |workers: usize| {
         rayon::ThreadPoolBuilder::new()
             .num_threads(workers)
             .build()
             .expect("test worker pool")
-            .install(|| crate::row_kernel::row_kernel_hessian_dense(&kernel, &cache, &RowSet::All))
+            .install(|| crate::row_kernel::row_kernel_hessian_dense(&kernel, &cache))
             .expect("dense survival Hessian")
     };
     let one_worker = assemble(1);
@@ -2055,7 +2055,7 @@ fn survival_dense_hessian_is_bitwise_invariant_to_the_worker_count_2337() {
 #[test]
 fn rigid_survival_all_axes_build_once_equals_per_axis_sweep_979() {
     use crate::row_kernel::{
-        RowKernel, RowSet, row_kernel_directional_derivative,
+        RowKernel, row_kernel_directional_derivative,
         row_kernel_directional_derivative_all_axes, row_kernel_second_directional_derivative,
         row_kernel_second_directional_derivative_all_axes,
     };
@@ -2128,13 +2128,12 @@ fn rigid_survival_all_axes_build_once_equals_per_axis_sweep_979() {
         // sum, so equality is numerical rather than bitwise; the allowed error
         // is scaled to the largest entry instead of hiding a structural block
         // or sign error behind a fixed absolute tolerance.
-        let cache = crate::row_kernel::build_row_kernel_cache(&kernel, &RowSet::All)
+        let cache = crate::row_kernel::build_row_kernel_cache(&kernel)
             .expect("rigid row-kernel cache");
-        let blas3 = crate::row_kernel::row_kernel_hessian_dense(&kernel, &cache, &RowSet::All)
+        let blas3 = crate::row_kernel::row_kernel_hessian_dense(&kernel, &cache)
             .expect("dense-design BLAS-3 Hessian");
         let scalar = crate::row_kernel::row_kernel_hessian_dense_generic(
             &kernel,
-            &RowSet::All,
             &cache.hessians,
         );
         let scale = scalar
@@ -2152,7 +2151,7 @@ fn rigid_survival_all_axes_build_once_equals_per_axis_sweep_979() {
         );
 
         // ---- FIRST directional derivative: override vs per-axis sweep --------
-        let batched = row_kernel_directional_derivative_all_axes(&kernel, &RowSet::All)
+        let batched = row_kernel_directional_derivative_all_axes(&kernel)
             .expect("build-once all-axes first directional derivative");
         assert_eq!(
             batched.len(),
@@ -2162,7 +2161,7 @@ fn rigid_survival_all_axes_build_once_equals_per_axis_sweep_979() {
         for a in 0..p {
             let mut e_a = vec![0.0_f64; p];
             e_a[a] = 1.0;
-            let per_axis = row_kernel_directional_derivative(&kernel, &RowSet::All, &e_a)
+            let per_axis = row_kernel_directional_derivative(&kernel, &e_a)
                 .expect("per-axis first directional derivative");
             assert_eq!(batched[a].dim(), (p, p));
             assert_eq!(per_axis.dim(), (p, p));
@@ -2184,7 +2183,7 @@ fn rigid_survival_all_axes_build_once_equals_per_axis_sweep_979() {
         // Fix a non-trivial direction `u` touching every block.
         let d_u = vec![0.5, 0.3, -0.7, 0.9, -0.4];
         let batched2 =
-            row_kernel_second_directional_derivative_all_axes(&kernel, &RowSet::All, &d_u)
+            row_kernel_second_directional_derivative_all_axes(&kernel, &d_u)
                 .expect("build-once all-axes second directional derivative");
         assert_eq!(
             batched2.len(),
@@ -2195,7 +2194,7 @@ fn rigid_survival_all_axes_build_once_equals_per_axis_sweep_979() {
             let mut e_a = vec![0.0_f64; p];
             e_a[a] = 1.0;
             let per_axis =
-                row_kernel_second_directional_derivative(&kernel, &RowSet::All, &d_u, &e_a)
+                row_kernel_second_directional_derivative(&kernel, &d_u, &e_a)
                     .expect("per-axis second directional derivative");
             let mut max_gap = 0.0_f64;
             for r in 0..p {
@@ -2218,7 +2217,7 @@ fn rigid_survival_all_axes_build_once_equals_per_axis_sweep_979() {
                 ((row + 3 * (a + b + c)) as f64 * 0.17).sin()
             })))
         }).collect();
-        let assembled = kernel.all_axes_primary_tensor_pullback(&RowSet::All, &tensors).unwrap();
+        let assembled = kernel.all_axes_primary_tensor_pullback(&tensors).unwrap();
         for axis in 0..p {
             let mut direction = vec![0.0; p];
             direction[axis] = 1.0;

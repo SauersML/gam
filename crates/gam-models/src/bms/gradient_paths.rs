@@ -1132,7 +1132,8 @@ pub(super) fn rigid_prescale_intercept_derivative_abs(
     probit_scale: f64,
 ) -> f64 {
     let c = rigid_observed_scale(slope, probit_scale);
-    probit_scale * normal_pdf(marginal_eta) / c
+    let unit = crate::latent_anchor::CalibrationUnit::new(marginal_eta);
+    probit_scale * unit.density(marginal_eta) / c
 }
 
 #[inline]
@@ -2950,7 +2951,7 @@ mod flex_primary_hessian_oracle_tests {
 
     use super::*;
     use super::family::*;
-    use super::flex_row::{CellMomentSource, HESSIAN_DEGREE};
+    use super::flex_row::HESSIAN_DEGREE;
     use gam_linalg::matrix::DenseDesignMatrix;
     use ndarray::Array1;
     use ndarray::Array2;
@@ -3113,7 +3114,7 @@ mod flex_primary_hessian_oracle_tests {
         let mut scratch =
             super::super::hessian_paths::BernoulliMarginalSlopeFlexRowScratch::new(primary.total);
         perturbed
-            .lower_flex_row(row, states, &row_ctx, CellMomentSource::default(), false, &mut scratch)
+            .lower_flex_row(row, states, &row_ctx, false, &mut scratch)
             .expect("z-perturbed flex gradient");
         scratch.grad
     }

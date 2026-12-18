@@ -618,7 +618,7 @@ impl<const P: usize, G: SlopeRowGeometry<P>> RowKernel<P>
             .add_pullback_primary_hessian(target, row, &self.slices, &h_arr);
     }
 
-    /// The rigid joint Hessian `Σ_r w_r J_rᵀ H_r J_r`, block by block.
+    /// The rigid joint Hessian `Σ_r J_rᵀ H_r J_r`, block by block.
     ///
     /// Each leaf of the row fold weighs its design rows by the primary Hessians
     /// and closes every block with sequential matrix products, so the rows are
@@ -627,19 +627,18 @@ impl<const P: usize, G: SlopeRowGeometry<P>> RowKernel<P>
     /// leaves costs less than forming them.
     fn hessian_dense_override(
         &self,
-        rows: &crate::row_kernel::RowSet,
         row_hessians: &[[[f64; P]; P]],
     ) -> Option<Result<Array2<f64>, String>> {
         let total = self.slices.total;
         let blocks = self.hessian_blocks();
-        let count = rows.walk_len(self.family.n);
+        let count = self.family.n;
         let leaf = total.max(gam_linalg::pairwise_reduce::BASE_CHUNK);
         let folded = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold_by_work(
             count.div_ceil(leaf),
             leaf,
             |leaves| {
-                let positions = leaves.start * leaf..(leaves.end * leaf).min(count);
-                self.hessian_leaf(&blocks, rows, positions, row_hessians)
+                let rows = leaves.start * leaf..(leaves.end * leaf).min(count);
+                self.hessian_leaf(&blocks, rows, row_hessians)
             },
             |left, right| Ok::<_, String>(left + right),
         );
@@ -709,10 +708,9 @@ impl<const P: usize, G: SlopeRowGeometry<P>> RowKernel<P>
     }
 
     /// The directional derivatives of the joint Hessian along every coefficient
-    /// axis, from one list of third derivatives per walked row (gam#979).
+    /// axis, from one list of third derivatives per row (gam#979).
     fn directional_derivative_all_axes_dense_override(
         &self,
-        rows: &crate::row_kernel::RowSet,
         p: usize,
     ) -> Option<Result<Vec<Array2<f64>>, String>> {
         if p != self.n_coefficients() {
@@ -722,9 +720,9 @@ impl<const P: usize, G: SlopeRowGeometry<P>> RowKernel<P>
                 self.n_coefficients(),
             )));
         }
-        Some(self.row_derivatives(rows, 3).and_then(|third| {
+        Some(self.row_derivatives(3).and_then(|third| {
             let tensors: Vec<_> = third.iter().map(|list| list.tensor()).collect();
-            self.all_axes_primary_tensor_pullback(rows, &tensors)
+            self.all_axes_primary_tensor_pullback(&tensors)
         }))
     }
 
@@ -732,7 +730,6 @@ impl<const P: usize, G: SlopeRowGeometry<P>> RowKernel<P>
     /// and every coefficient axis (gam#979).
     fn second_directional_derivative_all_axes_dense_override(
         &self,
-        rows: &crate::row_kernel::RowSet,
         d_beta_u: &[f64],
     ) -> Option<Result<Vec<Array2<f64>>, String>> {
         if d_beta_u.len() != self.n_coefficients() {
@@ -743,8 +740,8 @@ impl<const P: usize, G: SlopeRowGeometry<P>> RowKernel<P>
                 self.n_coefficients(),
             )));
         }
-        Some(self.row_derivatives(rows, 4).and_then(|fourth| {
-            self.second_directional_derivative_from_lists(rows, d_beta_u, &fourth)
+        Some(self.row_derivatives(4).and_then(|fourth| {
+            self.second_directional_derivative_from_lists(d_beta_u, &fourth)
         }))
     }
 }
@@ -836,50 +833,38 @@ impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G
         ]
     }
 
-    /// The upper blocks of the joint Hessian over the walk positions `positions`.
+    /// The upper blocks of the joint Hessian over the rows `rows`.
     fn hessian_leaf(
         &self,
         blocks: &[HessianBlock<'_>; 3],
-        rows: &crate::row_kernel::RowSet,
-        positions: core::ops::Range<usize>,
+        rows: core::ops::Range<usize>,
         row_hessians: &[[[f64; P]; P]],
     ) -> Result<Array2<f64>, String> {
         // A sparse design whose dense form exceeds this adds its stored entries'
         // outer products; every other design is read as dense rows.
         const SPARSE_PANEL_BYTES: usize = 64 << 20;
-        let row_count = rows.walk_len(self.family.n);
-        let walked: Vec<(usize, f64)> =
-            positions.clone().map(|position| rows.row_at(position)).collect();
         let panels = blocks
             .iter()
             .flat_map(|(_, members)| members)
             .map(|&(_, design)| {
                 if design.is_sparse()
-                    && gam_runtime::resource::dense_f64_bytes(row_count, design.ncols())
+                    && gam_runtime::resource::dense_f64_bytes(self.family.n, design.ncols())
                         .is_none_or(|bytes| bytes > SPARSE_PANEL_BYTES)
                 {
                     return Ok(None);
                 }
-                match rows {
-                    crate::row_kernel::RowSet::All => super::block_jacobians::design_row_block(
-                        design,
-                        positions.clone(),
-                        "survival marginal-slope joint Hessian",
-                    ),
-                    crate::row_kernel::RowSet::Subsample { .. } => design
-                        .try_row_gather(&walked.iter().map(|&(row, _)| row).collect::<Vec<_>>())
-                        .map(Into::into)
-                        .map_err(|error| {
-                            format!("survival marginal-slope joint Hessian: design row gather failed: {error}")
-                        }),
-                }
+                super::block_jacobians::design_row_block(
+                    design,
+                    rows.clone(),
+                    "survival marginal-slope joint Hessian",
+                )
                 .map(Some)
             })
             .collect::<Result<Vec<_>, String>>()?;
-        let weight = |at: usize, left: &[usize], right: &[usize]| {
-            let (row, row_weight) = walked[at];
-            let entries = left.iter().map(|&a| right.iter().map(|&b| row_hessians[row][a][b]).sum::<f64>());
-            row_weight * entries.sum::<f64>()
+        let weight = |row: usize, left: &[usize], right: &[usize]| {
+            left.iter()
+                .map(|&a| right.iter().map(|&b| row_hessians[row][a][b]).sum::<f64>())
+                .sum::<f64>()
         };
         let mut dense = Array2::<f64>::zeros((self.slices.total, self.slices.total));
         let mut left_at = 0;
@@ -890,10 +875,10 @@ impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G
                 let right_panels = &panels[right_at..right_at + right_members.len()];
                 let mut target = dense.slice_mut(s![left_columns.clone(), right_columns.clone()]);
                 for ((left, left_design), left_panel) in left_members.iter().zip(left_panels) {
-                    let mut weighted = Array2::<f64>::zeros((walked.len(), right_columns.len()));
+                    let mut weighted = Array2::<f64>::zeros((rows.len(), right_columns.len()));
                     for ((right, right_design), right_panel) in right_members.iter().zip(right_panels) {
-                        for (local, &(row, _)) in walked.iter().enumerate() {
-                            let weight = weight(local, left, right);
+                        for (local, row) in rows.clone().enumerate() {
+                            let weight = weight(row, left, right);
                             match (left_panel, right_panel) {
                                 (Some(_), Some(panel)) => {
                                     weighted.row_mut(local).scaled_add(weight, &panel.row(local))
@@ -984,11 +969,10 @@ impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G
     /// ([`crate::row_kernel::all_axes_symmetric_tensor_pullback`]).
     pub(super) fn all_axes_primary_tensor_pullback(
         &self,
-        rows: &crate::row_kernel::RowSet,
         tensors: &[[[[f64; P]; P]; P]],
     ) -> Result<Vec<Array2<f64>>, String> {
         use crate::row_kernel::AllAxesPullbackError;
-        crate::row_kernel::all_axes_symmetric_tensor_pullback(self, rows, tensors).map_err(|error| match error {
+        crate::row_kernel::all_axes_symmetric_tensor_pullback(self, tensors).map_err(|error| match error {
             AllAxesPullbackError::TensorRowCount { .. } => {
                 "survival all-axes primary tensor row count mismatch".to_string()
             }
@@ -999,22 +983,21 @@ impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G
     }
 
     /// The second directional derivatives along `direction` and every coefficient
-    /// axis, from the fourth derivatives of the walked rows.
+    /// axis, from the fourth derivatives of the rows.
     fn second_directional_derivative_from_lists(
         &self,
-        rows: &crate::row_kernel::RowSet,
         direction: &[f64],
         fourth: &[G::Derivative],
     ) -> Result<Vec<Array2<f64>>, String> {
         let tensors: Vec<_> = fourth
             .par_iter()
             .enumerate()
-            .map(|(position, list)| {
-                let along = self.jacobian_action(rows.row_at(position).0, direction);
+            .map(|(row, list)| {
+                let along = self.jacobian_action(row, direction);
                 list.contract(&along).tensor()
             })
             .collect();
-        self.all_axes_primary_tensor_pullback(rows, &tensors)
+        self.all_axes_primary_tensor_pullback(&tensors)
     }
 
     /// The second directional derivatives along each of `directions` and every
@@ -1033,10 +1016,9 @@ impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G
                 direction.len()
             ));
         }
-        let rows = crate::row_kernel::RowSet::All;
-        let fourth = self.row_derivatives(&rows, 4)?;
+        let fourth = self.row_derivatives(4)?;
         for (index, direction) in directions.iter().enumerate() {
-            consume(index, self.second_directional_derivative_from_lists(&rows, direction, &fourth)?)?;
+            consume(index, self.second_directional_derivative_from_lists(direction, &fourth)?)?;
         }
         Ok(())
     }

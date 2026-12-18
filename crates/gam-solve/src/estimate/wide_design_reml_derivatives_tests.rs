@@ -239,23 +239,7 @@ fn hessian(family: &ResponseFamily, rho: &Array1<f64>) -> Array2<f64> {
         rho,
         crate::rho_optimizer::OuterEvalOrder::ValueGradientHessian,
     );
-    match eval.hessian {
-        gam_problem::HessianValue::Dense(matrix) => matrix,
-        gam_problem::HessianValue::Operator(op) => {
-            let dim = op.dim();
-            let mut matrix = Array2::<f64>::zeros((dim, dim));
-            for col in 0..dim {
-                let mut unit = Array1::<f64>::zeros(dim);
-                unit[col] = 1.0;
-                let image = op.apply(&unit).expect("the Hessian operator applies");
-                matrix.column_mut(col).assign(&image);
-            }
-            matrix
-        }
-        gam_problem::HessianValue::Unavailable => {
-            panic!("ValueGradientHessian must return the analytic outer Hessian")
-        }
-    }
+    eval.hessian.expect("ValueGradientHessian must return the analytic outer Hessian")
 }
 
 /// A probe away from both rails, different in every coordinate so no symmetry

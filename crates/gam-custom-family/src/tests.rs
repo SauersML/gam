@@ -10,7 +10,7 @@ use crate::test_support::{
 use gam_linalg::matrix::{FiniteSignedWeightsView, SymmetricMatrix};
 use gam_problem::test_support::spec_from_dense;
 
-/// The ψ coordinates of `family` on the row measures given, with its Jeffreys term where it has
+/// The ψ coordinates of `family` on the workspace given, with its Jeffreys term where it has
 /// one, and their callbacks with `second_order`.
 fn psi_coordinates<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
@@ -18,7 +18,6 @@ fn psi_coordinates<F: CustomFamily + Clone + Send + Sync + 'static>(
     specs: &[ParameterBlockSpec],
     layout: CustomFamilyHyperLayout,
     likelihood: Arc<dyn ExactNewtonJointPsiWorkspace>,
-    jeffreys_rows: JeffreysPsiWorkspace,
     second_order: bool,
 ) -> Result<ExtCoordBundle, CustomFamilyError> {
     let jeffreys = OuterJeffreys::at(family, states, specs)?
@@ -32,7 +31,6 @@ fn psi_coordinates<F: CustomFamily + Clone + Send + Sync + 'static>(
         &Arc::new(layout),
         &unpenalized,
         Some(likelihood),
-        jeffreys_rows,
         jeffreys.as_ref(),
         false,
         second_order,
@@ -935,7 +933,6 @@ pub(crate) fn the_inner_prevalidation_refuses_a_non_finite_consumed_source_in_a_
 struct LinearInformationFamily {
     information: Array2<f64>,
     drift: fn(usize) -> Array2<f64>,
-    full_data_psi: Option<Arc<dyn ExactNewtonJointPsiWorkspace>>,
 }
 
 impl CustomFamily for LinearInformationFamily {
@@ -990,17 +987,6 @@ impl CustomFamily for LinearInformationFamily {
         Ok(Some(Array2::zeros(weight.dim())))
     }
 
-    fn exact_newton_joint_psi_workspace(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &CustomFamilyHyperLayout,
-    ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
-        assert_hook_inputs(block_states, specs, "linear information psi workspace");
-        assert!(hyper_layout.len() > 0);
-        Ok(self.full_data_psi.clone())
-    }
-
     fn exact_newton_joint_psihessian_directional_derivative(
         &self,
         block_states: &[ParameterBlockState],
@@ -1028,20 +1014,17 @@ fn seeded_symmetric(seed: f64) -> Array2<f64> {
     (&raw + &raw.t()).mapv(|value| 0.5 * value)
 }
 
-/// Full-data `∂_ψ D_βH[e_a]` of the two tests below.
+/// `∂_ψ D_βH[e_a]` of the two tests below.
 fn mixed_axis_tensor(psi: usize, axis: usize) -> Array2<f64> {
     seeded_symmetric(20.0 + 3.0 * psi as f64 + 1.7 * axis as f64)
 }
 
 /// A family whose smallest information is half an observation, where both explicit-psi Jeffreys
 /// terms are active.
-fn soft_information_family(
-    full_data_psi: Option<Arc<dyn ExactNewtonJointPsiWorkspace>>,
-) -> LinearInformationFamily {
+fn soft_information_family() -> LinearInformationFamily {
     LinearInformationFamily {
         information: array![[30.0, 1.0, 0.2], [1.0, 12.0, 0.1], [0.2, 0.1, 0.5]],
         drift: |axis| seeded_symmetric(1.0 + axis as f64),
-        full_data_psi,
     }
 }
 
@@ -1158,12 +1141,11 @@ pub(crate) fn contracted_explicit_jeffreys_psi_route_matches_materialized_route_
             contraction_calls: Arc::clone(&contraction_calls),
         };
         let coords = psi_coordinates(
-            &soft_information_family(None),
+            &soft_information_family(),
             &[state],
             &[spec],
             layout,
             Arc::new(workspace),
-            JeffreysPsiWorkspace::Likelihood,
             false,
         )
         .expect("explicit-psi Jeffreys coordinates")
@@ -1244,15 +1226,14 @@ pub(crate) fn contracted_explicit_jeffreys_psi_route_matches_materialized_route_
     }
 }
 
-/// gam#4313: `Φ = ½ log|Z_Jᵀ H_info Z_J|₊` is priced on the full-data information, so its
-/// explicit ψ derivatives read the full-data ψ motion of `H_info` even when the likelihood ψ
-/// workspace reads an outer score subsample. The likelihood ψ terms stay subsampled.
+/// The explicit ψ derivatives of `−Φ`, `Φ = ½ log|Z_Jᵀ H Z_J|₊`, are the central differences of
+/// `Φ` along the information's own ψ motion, for one axis and for a pair (gam#4313).
 #[test]
-pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
+pub(crate) fn jeffreys_psi_motion_is_the_derivative_of_its_log_determinant_4313() {
     const P: usize = 3;
     const PSI: usize = 2;
 
-    // Full-data `∂_ψH_info` and `∂_ψ∂_ψH_info`.
+    // `∂_ψH` and `∂_ψ∂_ψH`.
     fn first(psi: usize) -> Array2<f64> {
         seeded_symmetric(7.0 + 2.0 * psi as f64)
     }
@@ -1260,34 +1241,16 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
         seeded_symmetric(40.0 + (psi_i + psi_j) as f64).mapv(|value| 0.5 * value)
     }
 
-    /// The same ψ calculus on every row (`subsampled == false`) or a reweighted subsample
-    /// whose Hessian motion differs from the full-data one.
-    struct RowPsi {
-        subsampled: bool,
-    }
+    /// A likelihood whose value and score do not move, so the coordinates hold `Φ`'s motion alone.
+    struct MovingInformation;
 
-    fn reweight(subsampled: bool, full: Array2<f64>, seed: f64) -> Array2<f64> {
-        if subsampled {
-            full.mapv(|value| 0.6 * value) + seeded_symmetric(seed).mapv(|value| 0.3 * value)
-        } else {
-            full
-        }
-    }
-    fn pair_curvature(subsampled: bool, psi_i: usize, psi_j: usize) -> Array2<f64> {
-        reweight(subsampled, second(psi_i, psi_j), 70.0 + (psi_i + psi_j) as f64)
-    }
-
-    impl ExactNewtonJointPsiWorkspace for RowPsi {
+    impl ExactNewtonJointPsiWorkspace for MovingInformation {
         fn first_order_terms_all(&self) -> Result<Option<Vec<ExactNewtonJointPsiTerms>>, String> {
             Ok(Some(
                 (0..PSI)
                     .map(|psi| {
                         let mut terms = ExactNewtonJointPsiTerms::zeros(P);
-                        terms.hessian_psi = reweight(self.subsampled, first(psi), 50.0 + psi as f64);
-                        if self.subsampled {
-                            terms.objective_psi = 1.25 + psi as f64;
-                            terms.score_psi = array![0.1, -0.2, 0.3].mapv(|v| v * (psi + 1) as f64);
-                        }
+                        terms.hessian_psi = first(psi);
                         terms
                     })
                     .collect(),
@@ -1301,9 +1264,9 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
         ) -> Result<Option<ExactNewtonJointPsiSecondOrderTerms>, String> {
             assert!(psi_i < PSI && psi_j < PSI);
             Ok(Some(ExactNewtonJointPsiSecondOrderTerms {
-                objective_psi_psi: if self.subsampled { 0.7 } else { 0.0 },
+                objective_psi_psi: 0.0,
                 score_psi_psi: Array1::zeros(P),
-                hessian_psi_psi: pair_curvature(self.subsampled, psi_i, psi_j),
+                hessian_psi_psi: second(psi_i, psi_j),
                 hessian_psi_psi_operator: None,
             }))
         }
@@ -1316,14 +1279,7 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
             assert!(psi_index < PSI);
             let mut derivative = Array2::<f64>::zeros((P, P));
             for (axis, &weight) in direction.iter().enumerate() {
-                derivative.scaled_add(
-                    weight,
-                    &reweight(
-                        self.subsampled,
-                        mixed_axis_tensor(psi_index, axis),
-                        90.0 + axis as f64,
-                    ),
-                );
+                derivative.scaled_add(weight, &mixed_axis_tensor(psi_index, axis));
             }
             Ok(Some(DriftDerivResult::Dense(derivative)))
         }
@@ -1335,134 +1291,29 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
         ) -> Result<Option<Vec<Array2<f64>>>, String> {
             Ok(Some(
                 (0..P)
-                    .map(|axis| {
-                        let full = seeded_symmetric(60.0 + (psi_i + psi_j) as f64 + 1.3 * axis as f64);
-                        reweight(self.subsampled, full, 80.0 + axis as f64)
-                    })
+                    .map(|axis| seeded_symmetric(60.0 + (psi_i + psi_j) as f64 + 1.3 * axis as f64))
                     .collect(),
             ))
         }
     }
 
-    let full_data: Arc<dyn ExactNewtonJointPsiWorkspace> = Arc::new(RowPsi { subsampled: false });
-    let family = soft_information_family(Some(Arc::clone(&full_data)));
+    let family = soft_information_family();
     let information = &family.information;
-    let spec = spec_from_dense("full-data-jeffreys", array![[1.0, 0.5, -0.25]]);
-    let specs = vec![spec];
-    let beta = array![0.2, -0.1, 0.3];
+    let specs = vec![spec_from_dense("moving-information", array![[1.0, 0.5, -0.25]])];
     let states = vec![ParameterBlockState {
         eta: array![0.075],
-        beta: beta.clone(),
+        beta: array![0.2, -0.1, 0.3],
     }];
     let layout = CustomFamilyHyperLayout::new(vec![Vec::new()], vec![0, 1], array![0.0, 0.0])
         .expect("two explicit family axes");
-    let subsampled: Arc<dyn ExactNewtonJointPsiWorkspace> = Arc::new(RowPsi { subsampled: true });
-
-    // The evaluation routes Φ to the full-data rows exactly when the likelihood is subsampled.
-    let full_options = BlockwiseFitOptions::default();
-    let subsample_options = BlockwiseFitOptions {
-        outer_score_subsample: Some(Arc::new(
-            gam_problem::outer_subsample::OuterScoreSubsample::from_uniform_inclusion_mask(vec![0], 2, 4313),
-        )),
-        ..BlockwiseFitOptions::default()
-    };
-    let route = |options: &BlockwiseFitOptions| {
-        JeffreysPsiWorkspace::for_evaluation(
-            &family,
-            &states,
-            &specs,
-            &layout,
-            options,
-            Some(&subsampled),
-        )
-        .expect("Jeffreys psi workspace route")
-    };
-    assert!(matches!(route(&full_options), JeffreysPsiWorkspace::Likelihood));
-    assert!(matches!(
-        route(&subsample_options),
-        JeffreysPsiWorkspace::FullData(Some(_))
-    ));
-
-    let bundle_with = |likelihood: &Arc<dyn ExactNewtonJointPsiWorkspace>,
-                       jeffreys_rows: JeffreysPsiWorkspace| {
-        let bundle = psi_coordinates(
-            &family,
-            &states,
-            &specs,
-            layout.clone(),
-            Arc::clone(likelihood),
-            jeffreys_rows,
-            true,
-        )
+    let bundle = psi_coordinates(&family, &states, &specs, layout, Arc::new(MovingInformation), true)
         .expect("explicit-psi Jeffreys coordinates");
-        (bundle.coords, bundle.ext_ext_fn.expect("psi pairs"))
-    };
-    let (candidate, candidate_pairs) = bundle_with(&subsampled, route(&subsample_options));
-    let (reference, reference_pairs) = bundle_with(&full_data, JeffreysPsiWorkspace::Likelihood);
-    let (pre_fix, _) = bundle_with(&subsampled, JeffreysPsiWorkspace::Likelihood);
-    let likelihood_terms = subsampled
-        .first_order_terms_all()
-        .expect("subsampled terms")
-        .expect("subsampled terms present");
+    let pairs = bundle.ext_ext_fn.expect("psi pairs");
 
     let z = build_joint_jeffreys_subspace(&family, &specs)
         .expect("Jeffreys span")
         .expect("Jeffreys span present");
-    let phi = |h: &Array2<f64>| {
-        gam_solve::estimate::reml::jeffreys_subspace::JointJeffreysPlan::prepare(h.view(), z.view())
-            .expect("Jeffreys plan")
-            .value()
-    };
-    let step = 1e-4;
-    let max_abs = |values: &Array2<f64>| values.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
-
-    for psi in 0..PSI {
-        // The likelihood ψ terms keep the subsample; the Jeffreys part is the full-data one.
-        let jeffreys_value = candidate[psi].a - likelihood_terms[psi].objective_psi;
-        assert!(
-            (jeffreys_value - reference[psi].a).abs() <= 1e-12 * reference[psi].a.abs().max(1.0),
-            "psi axis {psi}: Jeffreys value derivative {jeffreys_value} against full-data {}",
-            reference[psi].a
-        );
-        let fd = -(phi(&(information + &first(psi).mapv(|v| v * step)))
-            - phi(&(information - &first(psi).mapv(|v| v * step))))
-            / (2.0 * step);
-        assert!(
-            (reference[psi].a - fd).abs() <= 1e-6 * fd.abs().max(1.0),
-            "psi axis {psi}: -dPhi/dpsi {} against central difference {fd}",
-            reference[psi].a
-        );
-        let pre_fix_value = pre_fix[psi].a - likelihood_terms[psi].objective_psi;
-        assert!(
-            (pre_fix_value - fd).abs() > 1e-3 * fd.abs().max(1.0),
-            "psi axis {psi}: the fixture must separate subsampled from full-data Jeffreys motion"
-        );
-
-        let jeffreys_score = &candidate[psi].g - &likelihood_terms[psi].score_psi;
-        let score_gap = (&jeffreys_score - &reference[psi].g)
-            .iter()
-            .fold(0.0_f64, |acc, v| acc.max(v.abs()));
-        let score_scale = reference[psi].g.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
-        assert!(score_scale > 1e-8, "psi axis {psi}: Jeffreys score correction not exercised");
-        assert!(
-            score_gap <= 1e-10 * score_scale,
-            "psi axis {psi}: Jeffreys score differs by {score_gap:e} (max {score_scale:e})"
-        );
-
-        let candidate_drift = candidate[psi].drift.dense.as_ref().expect("candidate drift")
-            - &likelihood_terms[psi].hessian_psi;
-        let reference_drift = reference[psi].drift.dense.as_ref().expect("reference drift")
-            - &first(psi);
-        let drift_scale = max_abs(&reference_drift);
-        assert!(drift_scale > 1e-8, "psi axis {psi}: Jeffreys curvature drift not exercised");
-        assert!(
-            max_abs(&(&candidate_drift - &reference_drift)) <= 1e-10 * drift_scale,
-            "psi axis {psi}: Jeffreys curvature drift differs from the full-data one"
-        );
-    }
-
-    // ψψ: the pair carries the subsampled likelihood `V_ij` and the full-data motion of `Φ`.
-    let information_at = |psi: [f64; PSI]| {
+    let phi = |psi: [f64; PSI]| {
         let mut h = information.clone();
         for k in 0..PSI {
             h.scaled_add(psi[k], &first(k));
@@ -1470,48 +1321,36 @@ pub(crate) fn subsampled_likelihood_keeps_full_data_jeffreys_psi_motion_4313() {
                 h.scaled_add(0.5 * psi[k] * psi[l], &second(k, l));
             }
         }
-        h
+        gam_solve::estimate::reml::jeffreys_subspace::JointJeffreysPlan::prepare(h.view(), z.view())
+            .expect("Jeffreys plan")
+            .value()
     };
+    let step = 1e-4;
     for psi_i in 0..PSI {
+        let at = |s: f64| {
+            let mut psi = [0.0; PSI];
+            psi[psi_i] = s * step;
+            phi(psi)
+        };
+        let fd = -(at(1.0) - at(-1.0)) / (2.0 * step);
+        let value = bundle.coords[psi_i].a;
+        assert!(
+            (value - fd).abs() <= 1e-6 * fd.abs().max(1.0),
+            "psi axis {psi_i}: -dPhi/dpsi {value} against central difference {fd}"
+        );
         for psi_j in 0..PSI {
-            let candidate = candidate_pairs(psi_i, psi_j).expect("candidate pair");
-            let reference = reference_pairs(psi_i, psi_j).expect("reference pair");
-            let jeffreys_curvature = |pair: &HyperCoordPair, subsampled: bool| {
-                &pair.b_mat - &pair_curvature(subsampled, psi_i, psi_j)
-            };
-            let curvature = jeffreys_curvature(&reference, false);
-            assert!(max_abs(&curvature) > 1e-8, "psi pair ({psi_i}, {psi_j}): no Jeffreys motion");
-            assert!(
-                max_abs(&(&jeffreys_curvature(&candidate, true) - &curvature))
-                    <= 1e-10 * max_abs(&curvature),
-                "psi pair ({psi_i}, {psi_j}): Jeffreys curvature differs from the full-data one"
-            );
-            let score_scale = reference.g.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
-            assert!(score_scale > 1e-8, "psi pair ({psi_i}, {psi_j}): no Jeffreys score");
-            assert!(
-                (&candidate.g - &reference.g)
-                    .iter()
-                    .all(|gap| gap.abs() <= 1e-10 * score_scale),
-                "psi pair ({psi_i}, {psi_j}): Jeffreys score differs from the full-data one"
-            );
-            let candidate_a = candidate.a - 0.7;
-            let reference_a = reference.a;
-            assert!(
-                (candidate_a - reference_a).abs() <= 1e-12 * reference_a.abs().max(1.0),
-                "psi pair ({psi_i}, {psi_j}): Jeffreys value {candidate_a} against full-data \
-                 {reference_a}"
-            );
             let at = |si: f64, sj: f64| {
                 let mut psi = [0.0; PSI];
                 psi[psi_i] += si * step;
                 psi[psi_j] += sj * step;
-                phi(&information_at(psi))
+                phi(psi)
             };
             let fd = -(at(1.0, 1.0) - at(1.0, -1.0) - at(-1.0, 1.0) + at(-1.0, -1.0))
                 / (4.0 * step * step);
+            let value = pairs(psi_i, psi_j).expect("psi pair").a;
             assert!(
-                (reference_a - fd).abs() <= 1e-4 * fd.abs().max(1.0),
-                "psi pair ({psi_i}, {psi_j}): -d2Phi {reference_a} against central difference {fd}"
+                (value - fd).abs() <= 1e-4 * fd.abs().max(1.0),
+                "psi pair ({psi_i}, {psi_j}): -d2Phi {value} against central difference {fd}"
             );
         }
     }
@@ -1601,7 +1440,7 @@ pub(crate) fn default_custom_family_exact_hessian_hooks_drive_profiled_outer_hes
 
     assert_eq!(result.gradient.len(), 1);
     let analytic = match &result.outer_hessian {
-        gam_problem::HessianValue::Dense(hessian) => {
+        Some(hessian) => {
             assert_eq!(hessian.dim(), (1, 1));
             hessian[[0, 0]]
         }
@@ -1767,14 +1606,14 @@ pub(crate) fn generic_single_block_fallback_includes_nonzero_d2h_drift() {
     .expect("single-block fallback with zero d2H should evaluate");
 
     let h_with = match with_d2.outer_hessian {
-        gam_problem::HessianValue::Dense(hessian) => hessian,
-        gam_problem::HessianValue::Operator(_) | gam_problem::HessianValue::Unavailable => {
+        Some(hessian) => hessian,
+        None => {
             panic!("expected dense analytic Hessian")
         }
     };
     let h_without = match without_d2_contribution.outer_hessian {
-        gam_problem::HessianValue::Dense(hessian) => hessian,
-        gam_problem::HessianValue::Operator(_) | gam_problem::HessianValue::Unavailable => {
+        Some(hessian) => hessian,
+        None => {
             panic!("expected dense analytic Hessian")
         }
     };
@@ -3514,7 +3353,7 @@ pub(crate) fn certified_test_outer(
     let gradient_center = theta.clone();
     let problem = gam_solve::rho_optimizer::OuterProblem::new(dimension)
         .with_gradient(gam_problem::Derivative::Analytic)
-        .with_hessian(gam_problem::DeclaredHessianForm::Dense)
+        .with_hessian(gam_problem::Derivative::Analytic)
         .with_disable_fixed_point(true)
         .with_fallback_policy(gam_solve::rho_optimizer::FallbackPolicy::Disabled)
         .with_initial_rho(theta);
@@ -3529,7 +3368,7 @@ pub(crate) fn certified_test_outer(
             Ok(gam_problem::OuterEval {
                 cost: objective + displacement.dot(&displacement),
                 gradient: displacement.mapv(|value| 2.0 * value),
-                hessian: gam_problem::HessianValue::Dense(Array2::from_shape_fn(
+                hessian: Some(Array2::from_shape_fn(
                     (dimension, dimension),
                     |(row, column)| if row == column { 2.0 } else { 0.0 },
                 )),
@@ -4308,7 +4147,7 @@ pub(crate) fn completion_priced_outer_hessian_matches_central_differences_2905()
     .expect("Jeffreys plan at the mode");
     assert!(plan.is_active(), "the Jeffreys term must act at the mode");
     let analytic_hessian = match &at.outer_hessian {
-        gam_problem::HessianValue::Dense(hessian) => {
+        Some(hessian) => {
             assert_eq!(hessian.dim(), (1, 1));
             hessian[[0, 0]]
         }

@@ -1,3 +1,4 @@
+use crate::roundoff::accumulation_growth;
 use dyn_stack::{MemBuffer, MemStack};
 use faer::diag::{Diag, DiagRef};
 use faer::linalg::solvers;
@@ -1561,6 +1562,7 @@ impl<S: Data<Elem = f64>> FaerEigh for ArrayBase<S, Ix2> {
     }
 }
 
+#[derive(Clone)]
 pub struct FaerCholeskyFactor {
     factor: FaerLlt<f64>,
 }
@@ -1643,6 +1645,21 @@ impl<S: Data<Elem = f64>> FaerCholesky for ArrayBase<S, Ix2> {
         let factor = FaerLlt::new(faerview.as_ref(), side).map_err(FaerLinalgError::Cholesky)?;
         Ok(FaerCholeskyFactor { factor })
     }
+}
+
+/// The Cholesky factor of a symmetric matrix that is positive definite beyond rounding, read from
+/// its lower triangle.
+///
+/// A pivot `a_jj − Σ_{k<j} l_jk²` is one rounded square and one subtraction per term, so it is told
+/// from zero only above `γ_{2j+1}·(a_jj + Σ_{k<j} l_jk²)`. That is a test of definiteness and not of
+/// conditioning: `[[1e-16]]` and `diag(1, 1e-13)` have a factor, a singular matrix has none.
+pub fn definite_cholesky(a: &Array2<f64>) -> Option<FaerCholeskyFactor> {
+    let factor = a.cholesky(Side::Lower).ok()?;
+    let resolved = factor.diag().iter().zip(a.diag()).enumerate().all(|(j, (root, diagonal))| {
+        let pivot = root * root;
+        pivot > accumulation_growth(2 * j + 1) * (2.0 * diagonal - pivot)
+    });
+    resolved.then_some(factor)
 }
 
 pub trait FaerQr {
@@ -2102,6 +2119,31 @@ mod tests {
                 (2, n - 2),
                 "scale {scale:e}: spectrum {spectrum:?} against band {band:e}"
             );
+        }
+    }
+
+    /// A factor exists at any scale of the matrix and of its pivots, and only where every pivot is
+    /// told from zero.
+    #[test]
+    fn a_definite_matrix_has_a_factor_and_a_singular_one_has_none() {
+        for definite in [
+            array![[1.0e-16]],
+            array![[1.0, 0.0], [0.0, 1.0e-13]],
+            array![[4.0, 2.0], [2.0, 3.0]],
+        ] {
+            let lower = definite_cholesky(&definite).expect("definite").lower_triangular();
+            let gap = lower.dot(&lower.t()) - &definite;
+            assert!(gap.iter().all(|value| value.abs() <= 1.0e-15 * definite[[0, 0]]));
+        }
+        // The points (i, 0.1·i) span one direction: the second pivot is rounding.
+        let line = Array2::from_shape_fn((7, 2), |(i, j)| i as f64 * [1.0, 0.1][j]);
+        for refused in [
+            array![[0.0]],
+            array![[1.0, 2.0], [2.0, 1.0]],
+            array![[1.0, 0.0], [f64::NAN, 1.0]],
+            line.t().dot(&line),
+        ] {
+            assert!(definite_cholesky(&refused).is_none(), "{refused}");
         }
     }
 

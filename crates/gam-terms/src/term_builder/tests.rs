@@ -112,28 +112,6 @@ fn duchon_2d_default_is_low_rank_not_generic_spatial_width_1757() {
     );
 }
 
-/// #2761: REML chooses the range of a measure-jet smooth. The default was switched off once
-/// without a test noticing: λ shrinks inside a span and cannot move one, so a range frozen at its
-/// start cost a factor of 13 in held-out error. A typed `length_scale=` pins the range, and
-/// `learn_length_scale=` beats both.
-#[test]
-fn measure_jet_reml_selects_the_representer_range_by_default_2761() {
-    let ds = square(40);
-    for (options, learned) in [
-        ("", true),
-        (", length_scale=0.3", false),
-        (", learn_length_scale=false", false),
-        (", length_scale=0.3, learn_length_scale=true", true),
-    ] {
-        let terms = build_formula(&format!("y ~ mjs(x, z, centers=8{options})"), &ds);
-        let SmoothBasisSpec::MeasureJet { spec, .. } = &terms.smooth_terms[0].basis else {
-            panic!("expected a measure-jet smooth");
-        };
-        assert_eq!(spec.learn_length_scale, learned, "{options}");
-        assert_eq!(crate::smooth::measure_jet_psi_dim(spec), usize::from(learned), "{options}");
-    }
-}
-
 /// #3764: these specs store "auto" as 0, so a typed zero was silently replaced by the
 /// data-derived start; for `curv` it even pinned the range there.
 #[test]
@@ -144,9 +122,6 @@ fn explicit_zero_kernel_range_or_order_is_rejected_not_read_as_auto_3764() {
         "tps(x, z, length_scale=-1)",
         "curv(x, z, centers=8, length_scale=0)",
         "curv(x, z, centers=8, length_scale=-0.5)",
-        "mjs(x, z, centers=8, length_scale=0)",
-        "mjs(x, z, centers=8, s=0)",
-        "mjs(x, z, centers=8, s=2)",
     ] {
         let error = formula_error(&format!("y ~ {body}"), &ds);
         assert!(error.contains("omitted for auto"), "'{body}': {error}");
@@ -161,10 +136,6 @@ fn explicit_zero_kernel_range_or_order_is_rejected_not_read_as_auto_3764() {
         };
         assert_eq!((spec.length_scale, spec.length_scale_fixed), (length_scale, pinned), "{body}");
     }
-    let SmoothBasisSpec::MeasureJet { spec, .. } = basis("mjs(x, z, centers=8)") else {
-        panic!("expected a measure-jet smooth");
-    };
-    assert_eq!((spec.order_s, spec.length_scale, spec.learn_length_scale), (0.0, 0.0, true));
     let SmoothBasisSpec::ThinPlate { spec, .. } = basis("tps(x, z)") else {
         panic!("expected a thin-plate smooth");
     };
@@ -321,22 +292,19 @@ fn a_sphere_over_one_meridian_is_refused() {
 #[test]
 fn only_a_requested_center_count_is_kept() {
     let ds = square(64);
-    for kind in ["curv", "mjs"] {
-        let centers = |options: &str| {
-            match &build_formula(&format!("y ~ {kind}(x, z{options})"), &ds).smooth_terms[0].basis {
-                SmoothBasisSpec::ConstantCurvature { spec, .. } => spec.center_strategy.clone(),
-                SmoothBasisSpec::MeasureJet { spec, .. } => spec.center_strategy.clone(),
-                other => panic!("expected {kind}, got {other:?}"),
-            }
-        };
-        let default = centers("");
-        assert!(matches!(default, CenterStrategy::Auto(_)), "{kind}: {default:?}");
-        assert_eq!(default.planned_num_centers(2), default_num_centers(64, 2), "{kind}");
-        for option in [", centers=7", ", k=7"] {
-            let asked = centers(option);
-            assert!(!matches!(asked, CenterStrategy::Auto(_)), "{kind}{option}: {asked:?}");
-            assert_eq!(asked.planned_num_centers(2), 7, "{kind}{option}");
+    let centers = |options: &str| {
+        match &build_formula(&format!("y ~ curv(x, z{options})"), &ds).smooth_terms[0].basis {
+            SmoothBasisSpec::ConstantCurvature { spec, .. } => spec.center_strategy.clone(),
+            other => panic!("expected curv, got {other:?}"),
         }
+    };
+    let default = centers("");
+    assert!(matches!(default, CenterStrategy::Auto(_)), "{default:?}");
+    assert_eq!(default.planned_num_centers(2), default_num_centers(64, 2));
+    for option in [", centers=7", ", k=7"] {
+        let asked = centers(option);
+        assert!(!matches!(asked, CenterStrategy::Auto(_)), "{option}: {asked:?}");
+        assert_eq!(asked.planned_num_centers(2), 7, "{option}");
     }
 }
 
@@ -781,8 +749,7 @@ fn weighted_rows_start_the_loop_where_their_replication_does() {
 
 /// The growth loop compares a fit with one on the next level of its basis only if that contains
 /// the basis it has. Where it doesn't, the smooth keeps the small size it started with. Grids are
-/// the hard case, because many points are equally far from the centers chosen so far. A
-/// measure-jet smooth is not here: the loop leaves it at its default size.
+/// the hard case, because many points are equally far from the centers chosen so far.
 #[test]
 fn every_default_basis_is_contained_in_its_next_level() {
     use crate::smooth::{
@@ -1302,8 +1269,6 @@ fn no_whitelisted_smooth_option_is_accepted_and_inert() {
         (_, "bs") => true,
         // The fit learns the anisotropy; the design starts at none.
         ("duchon", "scale_dims") => true,
-        // Says whether the fit searches the range, not where it starts.
-        ("measurejet", "learn_length_scale") => true,
         _ => false,
     };
 
@@ -1338,17 +1303,11 @@ fn no_whitelisted_smooth_option_is_accepted_and_inert() {
             (_, "power") => &["1.5"],
             (_, "nu") => &["1.5"],
             (_, "kappa") => &["0.5"],
-            (_, "alpha") => &["0.5"],
-            // The order of the jet, in (0, 2); 1.5 is the default.
-            (_, "s") => &["1.2"],
-            (_, "scales") => &["3"],
             (_, "length_scale") => &["0.4"],
             (_, "double_penalty") => &["false", "true"],
             (_, "identifiability") => &["none"],
             (_, "include_intercept") => &["true"],
             (_, "scale_dims") => &["true"],
-            (_, "multiscale") => &["true"],
-            (_, "learn_length_scale") => &["false"],
             (_, "radians") => &["true"],
             (_, "method") => &["harmonic"],
             other => panic!("no probe value for {other:?}: add one"),
@@ -1400,7 +1359,6 @@ fn no_whitelisted_smooth_option_is_accepted_and_inert() {
         ("duchon", "duchon(x, zbig", DUCHON_SMOOTH_OPTION_KEYS),
         ("sphere", "sphere(lat, lon", SPHERE_SMOOTH_OPTION_KEYS),
         ("curvature", "curv(x, zbig", CURVATURE_SMOOTH_OPTION_KEYS),
-        ("measurejet", "mjs(x, zbig", MEASURE_JET_SMOOTH_OPTION_KEYS),
         ("tensor", "te(x, z", TENSOR_SMOOTH_OPTION_KEYS),
         ("fs", "s(x, g, bs='fs'", FACTOR_SMOOTH_OPTION_KEYS),
         ("sz", "s(x, g, bs='sz'", FACTOR_SMOOTH_OPTION_KEYS),
@@ -2790,7 +2748,7 @@ fn prediction_design_matches_full_build_without_realizing_penalties() {
     }
 }
 
-const PREDICTED_TERMS: [&str; 51] = [
+const PREDICTED_TERMS: [&str; 49] = [
     "s(x) + g",
     "x + s(x) + s(z)",
     "s(x, double_penalty=true)",
@@ -2808,7 +2766,6 @@ const PREDICTED_TERMS: [&str; 51] = [
     "matern(x, z)",
     "duchon(x, z)",
     "curv(x, z, centers=12)",
-    "mjs(x, z, centers=12)",
     "g + s(x, by=g)",
     "s(x, g, bs=fs)",
     "s(x, g, bs=re)",
@@ -2831,7 +2788,6 @@ const PREDICTED_TERMS: [&str; 51] = [
     "te(x, z, bs=['cyclic','ps'])",
     "te(x, z, by=g)",
     "s(x, bs=curv)",
-    "mjs(x)",
     "sphere(x, z, radians=true)",
     "sphere(x, z, radians=true, method=harmonic)",
     "pca(x, z, basis=[[1, 0.5], [-2, 1]])",
@@ -2890,19 +2846,12 @@ fn a_smooth_moved_by_a_search_is_centred_where_it_moved_to() {
     let train = prediction_design_dataset(160);
     let data = train.values.view();
     let ones = Array2::<f64>::ones((160, 1));
-    for formula in
-        ["y ~ matern(x, z, centers=12)", "y ~ mjs(x, z, centers=12)", "y ~ curv(x, z, centers=12)"]
-    {
+    for formula in ["y ~ matern(x, z, centers=12)", "y ~ curv(x, z, centers=12)"] {
         let (fitted, mut moved) = fitted_and_frozen(formula, &train);
         let changed = match &moved.smooth_terms[0].basis {
             Basis::Matern { spec, .. } => {
                 let length = spec.length_scale.resolved().expect("a frozen length scale");
                 sm::set_spatial_length_scale(&mut moved, 0, 2.0 * length).map(|()| true)
-            }
-            Basis::MeasureJet { spec, .. } => {
-                let psi: Vec<f64> =
-                    sm::measure_jet_psi_seed(spec).iter().map(|value| value + 0.7).collect();
-                sm::set_measure_jet_psi_dials(&mut moved, 0, &psi)
             }
             Basis::ConstantCurvature { .. } => {
                 let (_, largest) = sm::constant_curvature_kappa_bounds(data, &moved, 0);

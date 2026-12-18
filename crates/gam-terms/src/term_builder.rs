@@ -1325,7 +1325,6 @@ pub fn enable_scale_dimensions(spec: &mut TermCollectionSpec) {
             | SmoothBasisSpec::ThinPlate { .. }
             | SmoothBasisSpec::Sphere { .. }
             | SmoothBasisSpec::ConstantCurvature { .. }
-            | SmoothBasisSpec::MeasureJet { .. }
             | SmoothBasisSpec::Pca { .. }
             | SmoothBasisSpec::TensorBSpline { .. } => {}
         }

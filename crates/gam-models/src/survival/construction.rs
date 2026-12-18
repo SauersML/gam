@@ -1115,7 +1115,7 @@ where
     let problem = OuterProblem::new(dim)
         .with_problem_size(age_exit.len(), dim)
         .with_gradient(gam_problem::Derivative::Analytic)
-        .with_hessian(gam_problem::DeclaredHessianForm::Dense)
+        .with_hessian(gam_problem::Derivative::Analytic)
         .with_bounds(lower, upper)
         .with_initial_rho(seed.clone());
     let mut obj = problem.build_objective(
@@ -1188,7 +1188,7 @@ where
                 theta.len()
             )));
         }
-        if let gam_problem::HessianValue::Dense(ref h) = eval.hessian {
+        if let Some(ref h) = eval.hessian {
             if h.nrows() != theta.len() || h.ncols() != theta.len() {
                 return Err(crate::model_types::EstimationError::InvalidInput(format!(
                     "{engine_context}: baseline Hessian dimension mismatch: got {}x{}, expected {}x{}",
@@ -1312,13 +1312,13 @@ pub fn optimize_survival_baseline_config<F>(
 where
     F: FnMut(&SurvivalBaselineConfig) -> Result<(f64, Array1<f64>, Array2<f64>), String>,
 {
-    use gam_problem::{HessianValue, OuterEval};
+    use gam_problem::OuterEval;
     run_baseline_theta_optimizer_with_eval(initial, age_exit, context, move |cfg| {
         let (cost, gradient, hessian) = objective(cfg)?;
         Ok(OuterEval {
             cost,
             gradient,
-            hessian: HessianValue::Dense(hessian),
+            hessian: Some(hessian),
             inner_beta_hint: None,
         })
     })
@@ -1924,308 +1924,306 @@ pub fn center_survival_time_designs_at_anchor(
 // Baseline evaluation (Gompertz, Weibull, Gompertz-Makeham)
 // ---------------------------------------------------------------------------
 
-/// Partial derivatives of the baseline offsets `(eta_target, d_eta_target/dt)`
-/// with respect to the θ-parameters in the same parameterization that
-/// [`survival_baseline_theta_from_config`] / [`survival_baseline_config_from_theta`]
-/// use:
-///
-/// - **Weibull**: θ = (b, l), the chart coordinates of `weibull_chart_theta`
-///   (#2969).  `eta = ln H = k·ln t + 2u` with `k = e^l` and
-///   `u = b − l + ½ln 2`, `o_D = k/t`.
-/// - **Gompertz**: θ = (log_rate, shape).  `eta = log H_G(t)` with
-///   `H_G(t) = (rate/shape)·(exp(shape·t) − 1)`, `o_D = h_G(t)/H_G(t) =
-///   shape·E/(E−1)` where `E = exp(shape·t)`.
-/// - **Gompertz–Makeham**: θ = (log_rate, shape, log_makeham).
-///   `eta = log H(t)` with `H(t) = makeham·t + H_G(t)`,
-///   `o_D = (makeham + h_G(t)) / H(t)`.
-///
-/// Returns a flat `(d_eta/dθ_k, d_oD/dθ_k)` pair for each component of θ,
-/// in the same order as `survival_baseline_theta_from_config`.  Linear has
-/// no θ-parameters so returns `Ok(None)`.
-///
-/// The `eta`-channel derivatives are closed-form for every branch.  The
-/// `o_D`-channel derivatives use the log-derivative identity
-/// `∂o_D/∂θ = o_D · ∂log(o_D)/∂θ` which is more numerically stable near
-/// the small-shape limit (shape·t → 0).  Near `shape·t = 0` the shape channel
-/// falls back to a Taylor expansion, switched on `shape·t` where its error
-/// crosses the closed form's (`gompertz_offset_shape_series_switch`), keeping
-/// agreement with the linear-hazard limit exact at shape = 0.
-pub fn baseline_offset_theta_partials(
-    age: f64,
-    cfg: &SurvivalBaselineConfig,
-) -> Result<Option<Vec<(f64, f64)>>, String> {
-    let Some(params) = validated_baseline_params(age, cfg, "baseline derivative evaluation")?
-    else {
-        return Ok(None);
-    };
+/// A quantity of age and its time derivative, `(f, ∂f/∂t)`, with their first and second partials in
+/// the coordinates of [`survival_baseline_theta_from_config`].
+#[derive(Clone, Debug)]
+pub(crate) struct BaselineJet {
+    pub value: (f64, f64),
+    pub first: Vec<(f64, f64)>,
+    pub second: Vec<Vec<(f64, f64)>>,
+}
 
-    match params {
-        ValidatedBaselineTarget::Weibull { shape, .. } => {
-            // eta = ln H = k·ln t + 2u and o_D = k/t in the chart coordinates
-            // `θ = (b, l)` ([`weibull_chart_theta`], #2969), with `k = e^l`,
-            // `u = b − l + ½ln 2` and `κ = k·ln t`:
-            //   ∂eta/∂b = 2            ∂o_D/∂b = 0
-            //   ∂eta/∂l = κ − 2        ∂o_D/∂l = k/t = o_D
-            let o_d = shape / age;
-            let kappa = shape * age.ln();
-            Ok(Some(vec![(2.0, 0.0), (kappa - 2.0, o_d)]))
+impl BaselineJet {
+    fn zero(dim: usize) -> Self {
+        Self {
+            value: (0.0, 0.0),
+            first: vec![(0.0, 0.0); dim],
+            second: vec![vec![(0.0, 0.0); dim]; dim],
         }
-        ValidatedBaselineTarget::Gompertz { shape, .. } => {
-            // θ = (log_rate, shape):
-            //   Rate cancels in o_D = h/H for Gompertz, so ∂o_D/∂log_rate = 0
-            //   and ∂eta/∂log_rate = 1. The shape channel uses
-            //     ∂eta/∂shape   = −1/shape + t·E/(E−1)
-            //     ∂log(o_D)/∂shape = 1/shape − t/(E−1)
-            //     ∂o_D/∂shape  = o_D · ∂log(o_D)/∂shape
-            //   Near shape·t = 0 both numerators are 1/shape cancellations, so
-            //   `gompertz_shape_derivatives` switches to their Taylor expansions
-            //   at the derived crossing of the two routes' errors.
-            let (d_eta_d_shape, d_od_d_shape) = gompertz_shape_derivatives(age, shape);
-            Ok(Some(vec![(1.0, 0.0), (d_eta_d_shape, d_od_d_shape)]))
-        }
-        ValidatedBaselineTarget::GompertzMakeham {
-            rate,
-            shape,
-            makeham,
-        } => {
-            // H(t) = M·t + H_G(t),   H_G(t) = (rate/shape)·(E−1),  E = exp(shape·t)
-            // h(t) = M + h_G(t),     h_G(t) = rate·E
-            // o_D  = h/H
-            //
-            // θ = (log_rate, shape, log_makeham):
-            //   ∂H/∂log_rate    = rate · ∂H/∂rate = H_G               (scales with rate)
-            //   ∂H/∂shape       = H_G_shape                            (closed form below)
-            //   ∂H/∂log_makeham = makeham · t                          (linear in makeham)
-            //   ∂h/∂log_rate    = rate · ∂h/∂rate = h_G
-            //   ∂h/∂shape       = h_G_shape = rate·t·E + 0              (= rate·t·E)
-            //   ∂h/∂log_makeham = makeham
-            //   ∂eta/∂θ = (∂H/∂θ) / H
-            //   ∂o_D/∂θ = (∂h/∂θ − o_D · ∂H/∂θ) / H
-            //           = (∂h/∂θ)/H − o_D · (∂H/∂θ)/H
-            let (cum_g, inst_g) = gompertz_hazard_components(age, rate, shape);
-            let cum_total = makeham * age + cum_g;
-            if cum_total <= 0.0 || !cum_total.is_finite() {
-                return Err(SurvivalConstructionError::DataValidationFailed {
-                    reason: "gm baseline produced non-positive cumulative hazard".to_string(),
-                }
-                .into());
-            }
-            let inst_total = makeham + inst_g;
-            let o_d = inst_total / cum_total;
-            let inv_cum = 1.0 / cum_total;
-            // Each channel: ∂cum/∂θ and ∂inst/∂θ → ∂eta/∂θ = ∂cum/∂θ / cum
-            //                                       ∂o_D/∂θ = (∂inst/∂θ − o_D·∂cum/∂θ) / cum
-            // log_rate channel: cum is linear in rate through H_G; ∂cum/∂rate = H_G/rate,
-            //   so ∂cum/∂log_rate = H_G (= cum_g here). Similarly ∂inst/∂log_rate = h_G (= inst_g).
-            let d_cum_dlr = cum_g;
-            let d_inst_dlr = inst_g;
-            let d_eta_dlr = d_cum_dlr * inv_cum;
-            let d_od_dlr = (d_inst_dlr - o_d * d_cum_dlr) * inv_cum;
-            // shape channel: only H_G and h_G have shape dependence.
-            let (d_cum_dshape, d_inst_dshape) =
-                gompertz_cumulative_shape_derivative(age, rate, shape);
-            let d_eta_dshape = d_cum_dshape * inv_cum;
-            let d_od_dshape = (d_inst_dshape - o_d * d_cum_dshape) * inv_cum;
-            // log_makeham channel: cum contributes M·t, inst contributes M.
-            //   ∂cum/∂log_makeham = makeham·t,  ∂inst/∂log_makeham = makeham.
-            let d_cum_dlm = makeham * age;
-            let d_inst_dlm = makeham;
-            let d_eta_dlm = d_cum_dlm * inv_cum;
-            let d_od_dlm = (d_inst_dlm - o_d * d_cum_dlm) * inv_cum;
-            Ok(Some(vec![
-                (d_eta_dlr, d_od_dlr),
-                (d_eta_dshape, d_od_dshape),
-                (d_eta_dlm, d_od_dlm),
-            ]))
-        }
+    }
+
+    fn is_finite(&self) -> bool {
+        std::iter::once(&self.value)
+            .chain(&self.first)
+            .chain(self.second.iter().flatten())
+            .all(|(value, slope)| value.is_finite() && slope.is_finite())
     }
 }
 
-/// Shared chain-rule θ-gradient contraction for baseline offsets.
-///
-/// [`baseline_chain_rule_gradient`] (RP eta offsets) is the contraction of
-/// [`OffsetChannelResiduals`] against per-age baseline θ-partials supplied by
-/// the `partials` provider. This engine owns the length
-/// checks, the θ-dim probe, the parallel per-row reduction, the entry gating, and
-/// the error handling. Each provider returns, per age, a length-`theta_dim` vector
-/// of `(∂eta/∂θ_k, ∂(d eta/dt)/∂θ_k)` pairs (or `(∂q/∂θ_k, ∂(dq/dt)/∂θ_k)` for the
-/// probit channel), and `None` when `cfg` has no θ-parameters (`Linear` target).
-///
-/// Contract (envelope theorem at converged β; the penalty has no θ dependence):
-///
-///   d[0.5·deviance + 0.5·βᵀS_λβ] / dθ_k
-///     = Σᵢ r_X[i]·(∂o_X_i/∂θ_k) + r_D[i]·(∂o_D_i/∂θ_k) + r_E[i]·(∂o_E_i/∂θ_k)
-///       + r_R[i]·(∂o_R_i/∂θ_k)
-///
-/// where `r_X = residuals.exit`, `r_D = residuals.derivative`, `r_E =
-/// residuals.entry`, `r_R = residuals.right` (all sampleweight-scaled already).
-/// Exit and derivative partials both come from the `age_exit[i]` evaluation;
-/// the entry partial from `age_entry[i]`; the interval upper-bound (`R`)
-/// η-partial from `age_right[i]`. Origin-entry rows have `r_E[i] == 0` exactly
-/// and non-interval rows have `r_R[i] == 0` exactly, so those partials are
-/// skipped for those rows (avoiding the `age > 0` precondition failure when an
-/// inactive boundary age is 0 / a placeholder).
-///
-/// Returns `Ok(None)` when the provider reports no θ-parameters.
-fn baseline_chain_rule_gradient_with_partials<F>(
-    label: &'static str,
-    age_entry: ndarray::ArrayView1<'_, f64>,
-    age_exit: ndarray::ArrayView1<'_, f64>,
-    age_right: ndarray::ArrayView1<'_, f64>,
-    cfg: &SurvivalBaselineConfig,
-    residuals: &crate::survival::OffsetChannelResiduals,
-    partials: F,
-) -> Result<Option<Array1<f64>>, String>
-where
-    F: Fn(f64, &SurvivalBaselineConfig) -> Result<Option<Vec<(f64, f64)>>, String> + Sync,
-{
-    let n = age_exit.len();
-    if age_entry.len() != n
-        || age_right.len() != n
-        || residuals.exit.len() != n
-        || residuals.entry.len() != n
-        || residuals.derivative.len() != n
-        || residuals.right.len() != n
-    {
-        return Err(format!(
-            "{label}: length mismatch (age_entry={}, age_exit={}, age_right={}, r_exit={}, r_entry={}, r_deriv={}, r_right={})",
-            age_entry.len(),
-            n,
-            age_right.len(),
-            residuals.exit.len(),
-            residuals.entry.len(),
-            residuals.derivative.len(),
-            residuals.right.len(),
-        ));
-    }
-    // Probe θ-dim via any valid positive age. If the provider returns None the
-    // config carries no θ-parameters (Linear target) and there is no θ-gradient.
-    let probe_age = age_exit.iter().copied().find(|v| v.is_finite() && *v > 0.0);
-    let theta_dim = match probe_age {
-        Some(t) => match partials(t, cfg)? {
-            None => return Ok(None),
-            Some(v) => v.len(),
-        },
-        None => {
-            return Err(format!("{label}: no valid positive age for dim probe"));
-        }
-    };
-    // Per-row partial contractions are independent, but each row's
-    // contribution is a `theta_dim`-vector of `O(theta_dim · partial_cost)`
-    // flops — small enough that the rayon parallel reduction's split
-    // overhead dominates for any plausible `theta_dim`, *and* the
-    // non-associative IEEE-754 sum order across thread chunks made the
-    // engine drift in the low-order bits from row to row. The serial
-    // accumulator below mirrors the inline reference exactly (and remains
-    // ~memory-bandwidth-bound at large-scale `n`), so the engine is now a
-    // bit-for-bit replacement for the legacy path, not just a
-    // floating-point-noise-equivalent one.
-    let mut grad = Array1::<f64>::zeros(theta_dim);
-    for i in 0..n {
-        // Exit + derivative partials both come from the age_exit evaluation.
-        let partials_exit = partials(age_exit[i], cfg)?
-            .ok_or_else(|| format!("{label}: unexpected None from partials at exit"))?;
-        if partials_exit.len() != theta_dim {
+/// The hazard of a parametric baseline, with its parameters in their domain.
+#[derive(Clone, Copy, Debug)]
+enum BaselineHazard {
+    /// `H = (t/scale)^shape`.
+    Weibull { scale: f64, shape: f64 },
+    /// `h = rate·e^{shape·t}`, plus the constant `makeham` of a Gompertz–Makeham baseline.
+    Gompertz {
+        rate: f64,
+        shape: f64,
+        makeham: Option<f64>,
+    },
+}
+
+impl BaselineHazard {
+    /// The hazard of `cfg` for use at `age`; `None` for the linear baseline, which has none.
+    fn new(age: f64, cfg: &SurvivalBaselineConfig) -> Result<Option<Self>, String> {
+        if !age.is_finite() || age <= 0.0 {
             return Err(format!(
-                "{label}: theta_dim drifted ({} != {})",
-                partials_exit.len(),
-                theta_dim
+                "survival ages must be finite and positive for a parametric baseline, got {age}"
             ));
         }
-        let r_x = residuals.exit[i];
-        let r_d = residuals.derivative[i];
-        for k in 0..theta_dim {
-            let (d_eta_dk, d_od_dk) = partials_exit[k];
-            grad[k] += r_x * d_eta_dk + r_d * d_od_dk;
-        }
-        // Entry channel is nonzero only for rows with a positive entry
-        // interval; for origin-entry rows age_entry may be 0 and calling
-        // the provider would error. Gate on residual==0.
-        let r_e = residuals.entry[i];
-        if r_e != 0.0 {
-            let partials_entry = partials(age_entry[i], cfg)?
-                .ok_or_else(|| format!("{label}: unexpected None from partials at entry"))?;
-            for k in 0..theta_dim {
-                grad[k] += r_e * partials_entry[k].0;
+        let name = survival_baseline_targetname(cfg.target);
+        let required = |value: Option<f64>, parameter: &str| {
+            value.ok_or_else(|| format!("{name} missing {parameter}"))
+        };
+        let positive = |value: f64| value.is_finite() && value > 0.0;
+        match cfg.target {
+            SurvivalBaselineTarget::Linear => Ok(None),
+            SurvivalBaselineTarget::Weibull => {
+                let scale = required(cfg.scale, "scale")?;
+                let shape = required(cfg.shape, "shape")?;
+                if !(positive(scale) && positive(shape)) {
+                    return Err(SurvivalConstructionError::InvalidConfig {
+                        reason: "weibull baseline requires finite positive scale and shape"
+                            .to_string(),
+                    }
+                    .into());
+                }
+                Ok(Some(Self::Weibull { scale, shape }))
             }
-        }
-        // Interval upper-bound (`R`) channel: `q_right = X_time(R)·β + o_R(θ)`
-        // carries its own baseline-θ η-offset evaluated at `age_right[i]`. It is
-        // an η-level offset with NO time-derivative channel (the interval
-        // likelihood `log[S(L) − S(R)]` has no hazard-derivative term), so it
-        // contracts against the η-partial `.0` only. Nonzero only for
-        // interval-censored latent rows; for every other channel/model
-        // `r_right[i] == 0` exactly, so the (possibly placeholder) `age_right[i]`
-        // partial is never consulted.
-        let r_r = residuals.right[i];
-        if r_r != 0.0 {
-            let partials_right = partials(age_right[i], cfg)?.ok_or_else(|| {
-                format!("{label}: unexpected None from partials at right boundary")
-            })?;
-            if partials_right.len() != theta_dim {
-                return Err(format!(
-                    "{label}: theta_dim drifted at right boundary ({} != {})",
-                    partials_right.len(),
-                    theta_dim
-                ));
-            }
-            for k in 0..theta_dim {
-                grad[k] += r_r * partials_right[k].0;
+            SurvivalBaselineTarget::Gompertz | SurvivalBaselineTarget::GompertzMakeham => {
+                let rate = required(cfg.rate, "rate")?;
+                let shape = required(cfg.shape, "shape")?;
+                let makeham = if cfg.target == SurvivalBaselineTarget::GompertzMakeham {
+                    Some(required(cfg.makeham, "makeham")?)
+                } else {
+                    None
+                };
+                if !(positive(rate) && shape.is_finite() && makeham.is_none_or(positive)) {
+                    return Err(format!(
+                        "{name} baseline requires finite positive rates and a finite shape"
+                    ));
+                }
+                Ok(Some(Self::Gompertz {
+                    rate,
+                    shape,
+                    makeham,
+                }))
             }
         }
     }
-    Ok(Some(grad))
+
+    /// `(H(t), h(t))`.
+    fn at(self, age: f64) -> (f64, f64) {
+        match self {
+            Self::Weibull { scale, shape } => weibull_hazard_components(age, scale, shape),
+            Self::Gompertz {
+                rate,
+                shape,
+                makeham,
+            } => {
+                let (cumulative, instant) = gompertz_hazard_components(age, rate, shape);
+                match makeham {
+                    Some(makeham) => (makeham * age + cumulative, makeham + instant),
+                    None => (cumulative, instant),
+                }
+            }
+        }
+    }
+
+    /// `(∂H/∂θ_k, ∂h/∂θ_k)`.
+    fn first(self, age: f64) -> Vec<(f64, f64)> {
+        match self {
+            // In `θ = (b, l)` of [`weibull_chart_theta`], `ln H = κ + 2(b − l) + ln 2` and
+            // `ln h = ln H + l − ln t`, with `κ = shape·ln t` and `∂κ/∂l = κ`. The scale, which can
+            // lie far below the range of f64 while `H` is of order one, does not appear (#2969).
+            Self::Weibull { scale, shape } => {
+                let (cumulative, instant) = weibull_hazard_components(age, scale, shape);
+                let kappa = shape * age.ln();
+                vec![
+                    (2.0 * cumulative, 2.0 * instant),
+                    ((kappa - 2.0) * cumulative, (kappa - 1.0) * instant),
+                ]
+            }
+            // `θ = (log rate, shape, log makeham)`: each part of the hazard is linear in its rate.
+            Self::Gompertz {
+                rate,
+                shape,
+                makeham,
+            } => {
+                let mut first = vec![
+                    gompertz_hazard_components(age, rate, shape),
+                    gompertz_cumulative_shape_derivative(age, rate, shape),
+                ];
+                first.extend(makeham.map(|makeham| (makeham * age, makeham)));
+                first
+            }
+        }
+    }
+
+    /// `H` and `h` with their first and second partials.
+    fn jet(self, age: f64) -> BaselineJet {
+        let first = self.first(age);
+        let second = match self {
+            Self::Weibull { scale, shape } => {
+                let (cumulative, instant) = weibull_hazard_components(age, scale, shape);
+                let kappa = shape * age.ln();
+                let (cumulative_l, instant_l) = (kappa - 2.0, kappa - 1.0);
+                let mixed = (
+                    2.0 * cumulative_l * cumulative,
+                    2.0 * instant_l * instant,
+                );
+                let shape_twice = (
+                    (cumulative_l * cumulative_l + kappa) * cumulative,
+                    (instant_l * instant_l + kappa) * instant,
+                );
+                vec![
+                    vec![(4.0 * cumulative, 4.0 * instant), mixed],
+                    vec![mixed, shape_twice],
+                ]
+            }
+            Self::Gompertz { rate, shape, .. } => {
+                let mut second = BaselineJet::zero(first.len()).second;
+                second[0][0] = first[0];
+                second[0][1] = first[1];
+                second[1][0] = first[1];
+                second[1][1] = gompertz_cumulative_shape_second_derivative(age, rate, shape);
+                if let Some(&makeham) = first.get(2) {
+                    second[2][2] = makeham;
+                }
+                second
+            }
+        };
+        BaselineJet {
+            value: self.at(age),
+            first,
+            second,
+        }
+    }
+
+    /// The probit index whose marginal survival is `S(t) = exp(−H(t))`.
+    fn probit_point(self, age: f64) -> Result<ProbitBaselinePoint, String> {
+        let (cumulative, instant) = self.at(age);
+        if !(cumulative.is_finite() && cumulative > 0.0 && instant.is_finite() && instant > 0.0) {
+            return Err(format!(
+                "marginal-slope baseline {self:?} has cumulative hazard {cumulative:e} and hazard \
+                 {instant:e} at age {age:e}; both must be finite and positive"
+            ));
+        }
+        // q = −Φ⁻¹(S), read where it loses nothing. For S > ½ from the event probability
+        // F = −expm1(−H): S itself rounds to 1 once H < 2⁻⁵⁴, which a row without delayed entry
+        // reaches at SURVIVAL_TIME_FLOOR (#2930). Otherwise from ln S = −H: S underflows once
+        // H > 745, where q ≈ √(2H) is still finite, and the Weibull chart goes there (#2969).
+        let q = if cumulative < std::f64::consts::LN_2 {
+            standard_normal_quantile(-(-cumulative).exp_m1())
+        } else {
+            standard_normal_quantile_from_log_cdf(-cumulative).map(|x| -x)
+        }
+        .map_err(|e| {
+            format!(
+                "marginal-slope baseline {self:?} has no probit index at cumulative hazard \
+                 {cumulative}: {e}"
+            )
+        })?;
+        // S/φ(q) = Φ(−q)/φ(q) is the reciprocal of the Mills ratio, whose erfcx form stays accurate
+        // where S and φ(q) both underflow.
+        let (_, mills_ratio) = signed_probit_logcdf_and_mills_ratio(-q);
+        let survival_over_density = mills_ratio.recip();
+        if !(survival_over_density.is_finite() && survival_over_density > 0.0) {
+            return Err(format!(
+                "marginal-slope baseline {self:?} has survival-to-density ratio \
+                 {survival_over_density} at q={q}"
+            ));
+        }
+        Ok(ProbitBaselinePoint {
+            instant,
+            q,
+            survival_over_density,
+        })
+    }
+
+    /// `(q, ∂q/∂t)` with first and second partials.
+    fn probit_jet(self, age: f64) -> Result<BaselineJet, String> {
+        let point = self.probit_point(age)?;
+        let BaselineJet {
+            first: hazard_first,
+            second: hazard_second,
+            ..
+        } = self.jet(age);
+        let a = point.survival_over_density;
+        // `∂a/∂H = a·b` and `∂b/∂H = a·(a + q·b)`.
+        let b = point.q * a - 1.0;
+        let b_factor = a + point.q * b;
+        let dim = hazard_first.len();
+        let mut second = BaselineJet::zero(dim).second;
+        for i in 0..dim {
+            for j in i..dim {
+                let (h_i, inst_i) = hazard_first[i];
+                let (h_j, inst_j) = hazard_first[j];
+                let (h_ij, inst_ij) = hazard_second[i][j];
+                let a_j = a * b * h_j;
+                let b_j = a * h_j * b_factor;
+                let q_ij = a * h_ij + a * b * h_i * h_j;
+                let slope_ij = a_j * (inst_i + point.instant * b * h_i)
+                    + a * (inst_ij + inst_j * b * h_i + point.instant * (b_j * h_i + b * h_ij));
+                second[i][j] = (q_ij, slope_ij);
+                second[j][i] = (q_ij, slope_ij);
+            }
+        }
+        Ok(BaselineJet {
+            value: point.value(),
+            first: point.first(&hazard_first),
+            second,
+        })
+    }
 }
 
-/// Contract `OffsetChannelResiduals` against `baseline_offset_theta_partials`
-/// to produce the closed-form θ-gradient of the unpenalized NLL at converged β.
+/// The probit index `q(t)` of a baseline at one age: `Φ(−q) = exp(−H)`.
+#[derive(Clone, Copy, Debug)]
+struct ProbitBaselinePoint {
+    instant: f64,
+    q: f64,
+    /// `A = S/φ(q)`, the factor `∂q/∂H`.
+    survival_over_density: f64,
+}
+
+impl ProbitBaselinePoint {
+    /// `(q, ∂q/∂t)`.
+    fn value(self) -> (f64, f64) {
+        (self.q, self.instant * self.survival_over_density)
+    }
+
+    /// `∂q/∂θ = A·∂H/∂θ` and `∂q′/∂θ = A·(∂h/∂θ + h·(q·A − 1)·∂H/∂θ)`.
+    fn first(self, hazard_first: &[(f64, f64)]) -> Vec<(f64, f64)> {
+        let a = self.survival_over_density;
+        let b = self.q * a - 1.0;
+        hazard_first
+            .iter()
+            .map(|&(cumulative, instant)| {
+                (
+                    a * cumulative,
+                    a * (instant + self.instant * b * cumulative),
+                )
+            })
+            .collect()
+    }
+}
+
+/// `(H(t), h(t))` of a Weibull baseline.
 ///
-/// Derivation (envelope theorem on the penalized objective, β* minimizes the
-/// same cost wrt β and the penalty has no θ dependence):
-///
-///   d[0.5·deviance + 0.5·βᵀS_λβ] / dθ_k
-///     = d[NLL(β*; o(θ))] / dθ_k
-///     = Σᵢ (∂NLL_i/∂o_X\[i\])·(∂o_X_i/∂θ_k)
-///       + (∂NLL_i/∂o_E\[i\])·(∂o_E_i/∂θ_k)
-///       + (∂NLL_i/∂o_D\[i\])·(∂o_D_i/∂θ_k)
-///       + (∂NLL_i/∂o_R\[i\])·(∂o_R_i/∂θ_k)
-///
-/// The four `∂NLL_i/∂o_channel` terms are the `exit`, `entry`, `derivative`,
-/// `right` fields of `OffsetChannelResiduals` (sampleweight-scaled already).
-/// The `∂o/∂θ_k` terms come from [`baseline_offset_theta_partials`] per obs at
-/// the appropriate age.
-///
-/// Per the RP offset convention:
-///   o_E\[i\] = eta_target(age_entry\[i\])
-///   o_X\[i\] = eta_target(age_exit\[i\])
-///   o_D\[i\] = d/dt eta_target(t) |_{t=age_exit\[i\]}
-///   o_R\[i\] = eta_target(age_right\[i\])   (interval upper bound `R`; η-level only)
-///
-/// so the exit and derivative partials are both evaluated at `age_exit[i]`,
-/// the entry partial at `age_entry[i]`, and the interval-right η-partial at
-/// `age_right[i]`. The origin-entry case (`entry_at_origin[i]`) has
-/// `r_entry[i] = 0` exactly and every non-interval row has `r_right[i] = 0`
-/// exactly, so we skip the `baseline_offset_theta_partials(age, ..)` call for
-/// those rows (avoiding the `age > 0` precondition failure when an inactive
-/// boundary age is 0 / a placeholder).
-///
-/// Returns `Ok(None)` when `cfg.target == Linear` (no θ-parameters).
-pub fn baseline_chain_rule_gradient(
-    age_entry: ndarray::ArrayView1<'_, f64>,
-    age_exit: ndarray::ArrayView1<'_, f64>,
-    age_right: ndarray::ArrayView1<'_, f64>,
-    cfg: &SurvivalBaselineConfig,
-    residuals: &crate::survival::OffsetChannelResiduals,
-) -> Result<Option<Array1<f64>>, String> {
-    baseline_chain_rule_gradient_with_partials(
-        "baseline_chain_rule_gradient",
-        age_entry,
-        age_exit,
-        age_right,
-        cfg,
-        residuals,
-        baseline_offset_theta_partials,
-    )
+/// `H = (t/scale)^shape` where the ratio is a normal f64. It rounds once in the ratio and once in
+/// the power; `exp(shape·(ln t − ln scale))` turns the exponent's absolute error into a relative one
+/// of `H` and is about 13 times worse at the entry floor, where the probit chart's partials cancel
+/// 15 to 26 fold. The log form serves the members whose ratio overflows or is subnormal while `H`
+/// is of order one (#2969).
+#[inline]
+fn weibull_hazard_components(age: f64, scale: f64, shape: f64) -> (f64, f64) {
+    let ratio = age / scale;
+    let cumulative_hazard = if ratio.is_finite() && ratio >= f64::MIN_POSITIVE {
+        ratio.powf(shape)
+    } else {
+        (shape * (age.ln() - scale.ln())).exp()
+    };
+    (cumulative_hazard, shape * cumulative_hazard / age)
 }
 
 /// Shared Gompertz hazard components `(H_G(t), h_G(t))`, with
@@ -2287,664 +2285,234 @@ fn gompertz_second_shape_series_switch() -> f64 {
     (108.0 * f64::EPSILON).powf(0.2)
 }
 
-/// Partials of `(H_G(t), h_G(t))` with respect to the shape parameter.
+/// `(∂H_G/∂shape, ∂h_G/∂shape)`:
+/// `∂H_G/∂shape = rate·(t·E·shape − (E − 1))/shape²` with `E = e^{shape·t}`, and
+/// `∂h_G/∂shape = rate·t·E`.
 ///
-/// H_G(t) = (rate/shape)·(E−1),  h_G(t) = rate·E,  E = exp(shape·t)
-///
-/// ∂H_G/∂shape  = −(rate/shape²)·(E−1) + (rate/shape)·t·E
-///              = rate·[t·E/shape − (E−1)/shape²]
-///              = rate·[t·E·shape − (E−1)] / shape²
-/// ∂h_G/∂shape  = rate·t·E
-///
-/// Near shape=0 the first expression has a 1/shape² singularity that
-/// cancels analytically. Using the series E−1 = Σₖ≥₁ (shape·t)ᵏ/k!:
-///   t·E·shape − (E−1) = Σₖ≥₁ (shape·t)ᵏ·(k−1)/k!·shape⁰  [after simplification]
-///                     = (shape·t)²/2 + 2(shape·t)³/6 + 3(shape·t)⁴/24 + ...
-/// so ∂H_G/∂shape at shape→0 = rate·[t²/2 + shape·t³/3 + shape²·t⁴/8 + ...].
-/// We use that Taylor expansion in the small-shape branch.
+/// The first is a difference whose leading terms cancel for small `x = shape·t`; there it takes its
+/// series `rate·t²·(1/2 + x/3 + x²/8 + …)`.
 #[inline]
 fn gompertz_cumulative_shape_derivative(age: f64, rate: f64, shape: f64) -> (f64, f64) {
     let x = shape * age;
-    let dinstg_dshape = rate * age * x.exp();
-    // The exact form rate·[t·E·shape − (E−1)]/shape² is a difference of two
-    // O(1/shape) quantities whose leading terms cancel, so its accuracy is
-    // governed by the dimensionless product x = shape·age, NOT by `shape`
-    // alone. Pivoting on `shape < 1e-10` ignored `age`: for large ages a small
-    // shape still yields a small x where the catastrophic cancellation has
-    // already corrupted the difference. Pivot on x instead, at the crossing of the
-    // two routes' errors (`gompertz_first_shape_series_switch`).
-    let dhg_dshape = if x.abs() < gompertz_first_shape_series_switch() {
-        let t = age;
-        // Truncated to O(x³): t²/2 + x·t²/3 + x²·t²/8
-        rate * t * t * (0.5 + x / 3.0 + x * x / 8.0)
+    let e = x.exp();
+    let cumulative = if x.abs() < gompertz_first_shape_series_switch() {
+        rate * age * age * (0.5 + x / 3.0 + x * x / 8.0)
     } else {
-        // t·E·shape − (E−1) = t·e^x·shape − expm1(x)
-        let e = x.exp();
-        let em1 = x.exp_m1();
-        let numerator = age * e * shape - em1;
+        let numerator = age * e * shape - x.exp_m1();
         rate * numerator / (shape * shape)
     };
-    (dhg_dshape, dinstg_dshape)
+    (cumulative, rate * age * e)
 }
 
-/// Partials `(∂eta/∂shape, ∂o_D/∂shape)` for the pure Gompertz baseline.
-/// Pure Gompertz has rate cancelling in o_D, so there is no log_rate
-/// contribution in o_D. The rate channel for eta is trivially 1; this
-/// helper only covers the shape channel.
+/// `(∂²H_G/∂shape², ∂²h_G/∂shape²)`:
+/// `∂²H_G/∂shape² = rate·(t²·E/shape − 2·(shape·t·E − (E − 1))/shape³)`, which cancels for small
+/// `x = shape·t` more strongly than the first derivative and has the series
+/// `rate·t³·(1/3 + x/4 + x²/10 + …)`; and `∂²h_G/∂shape² = rate·t²·E`.
+#[inline]
+fn gompertz_cumulative_shape_second_derivative(age: f64, rate: f64, shape: f64) -> (f64, f64) {
+    let x = shape * age;
+    let e = x.exp();
+    let cumulative = if x.abs() < gompertz_second_shape_series_switch() {
+        rate * age * age * age * (1.0 / 3.0 + x / 4.0 + x * x / 10.0)
+    } else {
+        let numerator = shape * age * e - x.exp_m1();
+        rate * (age * age * e / shape - 2.0 * numerator / (shape * shape * shape))
+    };
+    (cumulative, rate * age * age * e)
+}
+
+/// `(∂η/∂shape, ∂η′/∂shape)` of the pure Gompertz `η = ln H_G`, in which the rate cancels from
+/// `η′ = h_G/H_G = shape·E/(E − 1)`:
+/// `∂η/∂shape = t·E/(E − 1) − 1/shape` and `∂ln η′/∂shape = 1/shape − t/(E − 1)`.
+///
+/// Both cancel for small `x = shape·t`. There they take their series, from
+/// `x·E/(E − 1) = 1 + x/2 + x²/12 + …`.
 #[inline]
 fn gompertz_shape_derivatives(age: f64, shape: f64) -> (f64, f64) {
-    // The closed forms below cancel in `x = shape·t`, not in `shape` alone, so the
-    // pivot is on `x`, at the crossing of the two routes' errors.
-    if (shape * age).abs() < gompertz_offset_shape_series_switch() {
-        // Closed-form limits from the series t·E/(E−1) = 1/x + 1/2 + x/12 + ...
-        // with E = e^x, x = shape·t:
-        //   ∂eta/∂shape  = −1/shape + t·E/(E−1)
-        //                = t/2 + shape·t²/12 + O(shape²)
-        //   o_D         = shape·E/(E−1)
-        //                = 1/t + shape/2 + shape²·t/12 + O(shape³)
-        //   ∂log(o_D)/∂shape = 1/shape − t/(E−1)
-        //                = t/2 − shape·t²/12 + O(shape²)
-        //   ∂o_D/∂shape = o_D · ∂log(o_D)/∂shape
-        let t = age;
-        let d_eta = 0.5 * t + shape * t * t / 12.0;
-        let dlog_od = 0.5 * t - shape * t * t / 12.0;
-        let o_d = 1.0 / t + 0.5 * shape + shape * shape * t / 12.0;
-        (d_eta, o_d * dlog_od)
-    } else {
-        let x = shape * age;
-        let e = x.exp();
-        let em1 = x.exp_m1(); // E − 1 via expm1 for accuracy at small x
-        let d_eta = -1.0 / shape + age * e / em1;
-        // o_D = shape · E/(E−1); ∂log(o_D)/∂shape = 1/shape − t/(E−1)
-        let o_d = shape * e / em1;
-        let dlog_od = 1.0 / shape - age / em1;
-        (d_eta, o_d * dlog_od)
-    }
-}
-
-/// Per-target baseline parameters after the shared age guard and the per-target
-/// required-field extraction + finiteness/positivity validation have passed.
-///
-/// This is the single source of truth for *which* config fields each baseline
-/// target requires and *what* domain each must satisfy. Both the hazard-value
-/// evaluator (`survival_cumulative_and_instant_hazard`) and the θ-partials
-/// evaluator (`survival_hazard_theta_partials`) consume it and only differ in how
-/// they assemble their (value vs derivative) outputs from these checked scalars.
-#[derive(Clone, Copy, Debug)]
-enum ValidatedBaselineTarget {
-    Weibull { scale: f64, shape: f64 },
-    Gompertz { rate: f64, shape: f64 },
-    GompertzMakeham { rate: f64, shape: f64, makeham: f64 },
-}
-
-/// Shared prologue for the survival baseline hazard evaluators: validate the age,
-/// then extract and domain-check the per-target parameters from `cfg`.
-///
-/// `Ok(None)` is the `Linear` target (no parametric baseline). `context` is woven
-/// into the age-guard error so each caller keeps its specific phrasing.
-fn validated_baseline_params(
-    age: f64,
-    cfg: &SurvivalBaselineConfig,
-    context: &str,
-) -> Result<Option<ValidatedBaselineTarget>, String> {
-    if !age.is_finite() || age <= 0.0 {
-        return Err(format!(
-            "survival ages must be finite and positive for {context}"
-        ));
-    }
-
-    match cfg.target {
-        SurvivalBaselineTarget::Linear => Ok(None),
-        SurvivalBaselineTarget::Weibull => {
-            let scale = cfg
-                .scale
-                .ok_or_else(|| "weibull missing scale".to_string())?;
-            let shape = cfg
-                .shape
-                .ok_or_else(|| "weibull missing shape".to_string())?;
-            if !(scale.is_finite() && shape.is_finite() && scale > 0.0 && shape > 0.0) {
-                return Err(SurvivalConstructionError::InvalidConfig {
-                    reason: "weibull baseline requires finite positive scale and shape".to_string(),
-                }
-                .into());
-            }
-            Ok(Some(ValidatedBaselineTarget::Weibull { scale, shape }))
-        }
-        SurvivalBaselineTarget::Gompertz => {
-            let rate = cfg
-                .rate
-                .ok_or_else(|| "gompertz missing rate".to_string())?;
-            let shape = cfg
-                .shape
-                .ok_or_else(|| "gompertz missing shape".to_string())?;
-            if !(rate.is_finite() && shape.is_finite() && rate > 0.0) {
-                return Err(
-                    "gompertz baseline requires finite positive rate and finite shape".to_string(),
-                );
-            }
-            Ok(Some(ValidatedBaselineTarget::Gompertz { rate, shape }))
-        }
-        SurvivalBaselineTarget::GompertzMakeham => {
-            let rate = cfg
-                .rate
-                .ok_or_else(|| "gompertz-makeham missing rate".to_string())?;
-            let shape = cfg
-                .shape
-                .ok_or_else(|| "gompertz-makeham missing shape".to_string())?;
-            let makeham = cfg
-                .makeham
-                .ok_or_else(|| "gompertz-makeham missing makeham".to_string())?;
-            if !(rate.is_finite()
-                && shape.is_finite()
-                && makeham.is_finite()
-                && rate > 0.0
-                && makeham > 0.0)
-            {
-                return Err(
-                    "gompertz-makeham baseline requires finite positive rate, makeham, and finite shape"
-                        .to_string(),
-                );
-            }
-            Ok(Some(ValidatedBaselineTarget::GompertzMakeham {
-                rate,
-                shape,
-                makeham,
-            }))
-        }
-    }
-}
-
-/// `(H(t), h(t))` of a Weibull baseline, in the form the member admits.
-///
-/// `H = (t/λ)^k` wherever the ratio `t/λ` is a NORMAL f64, and
-/// `H = exp(k·(ln t − ln λ))` where it is not.
-///
-/// The two are the same quantity and not the same rounding. The ratio form
-/// rounds once in the ratio and once in the power; the log form rounds `ln t`,
-/// `ln λ`, their difference and the product, and `exp` then multiplies the
-/// exponent's ABSOLUTE error into `H` as a relative one — so its error grows
-/// with `|k·ln(t/λ)|`, which is about 37 at the gam#2930 entry floor and puts
-/// `H` about 13 times further from the exact value than the ratio form does.
-/// That matters because the chart's consumers are graded against bands derived
-/// from the value's own rounding: the entry-floor θ partials of `q′` sit on a
-/// 15-to-26-fold cancellation (`∂q′/∂θ = A(∂h/∂θ + h(qA − 1)∂H/∂θ)`, whose two
-/// terms nearly annihilate there), which multiplies any error in `H` by the
-/// same factor before it reaches a finite-difference bar.
-///
-/// So the ratio form is the rule wherever it can be formed, and it is formed on
-/// exactly the members the chart could evaluate before gam#2969 — every fit
-/// that ran then reads the same bits now. The log form exists for the members
-/// that reparameterization reaches and the old chart could not: the limit's far
-/// end publishes a `λ` at the bottom of the normal f64 range, where `t/λ`
-/// overflows to infinity while `H` is O(1), and a small `t` against a large `λ`
-/// where the ratio underflows to zero while `H` is not zero. A subnormal ratio
-/// takes the log form too: its own relative error is already unbounded, so it
-/// is not the accurate form there either.
-#[inline]
-fn weibull_hazard_components(age: f64, scale: f64, shape: f64) -> (f64, f64) {
-    let ratio = age / scale;
-    let cumulative_hazard = if ratio.is_finite() && ratio >= f64::MIN_POSITIVE {
-        ratio.powf(shape)
-    } else {
-        (shape * (age.ln() - scale.ln())).exp()
-    };
-    (cumulative_hazard, shape * cumulative_hazard / age)
-}
-
-fn survival_hazard_theta_partials(
-    age: f64,
-    cfg: &SurvivalBaselineConfig,
-) -> Result<Option<Vec<(f64, f64)>>, String> {
-    let Some(params) = validated_baseline_params(age, cfg, "baseline hazard partials")? else {
-        return Ok(None);
-    };
-
-    match params {
-        ValidatedBaselineTarget::Weibull { scale, shape } => {
-            // The chart coordinates are `(b, l)` ([`weibull_chart_theta`]), in
-            // which `ln H = k·ln t + 2u` with `k = e^l` and `u = b − l + ½ln 2`,
-            // and `h = k·H/t`. Writing `κ = k·ln t`:
-            //
-            //   ∂ln H/∂b = 2,       ∂ln H/∂l = κ − 2,
-            //   ∂ln h/∂b = 2,       ∂ln h/∂l = κ − 1.
-            //
-            // No `λ` appears: the chart's far members have `ln λ` far below the
-            // f64 exponent range while `H` stays O(1) (#2969).
-            let (cumulative_hazard, instant_hazard) = weibull_hazard_components(age, scale, shape);
-            let kappa = shape * age.ln();
-            Ok(Some(vec![
-                (2.0 * cumulative_hazard, 2.0 * instant_hazard),
-                (
-                    (kappa - 2.0) * cumulative_hazard,
-                    (kappa - 1.0) * instant_hazard,
-                ),
-            ]))
-        }
-        ValidatedBaselineTarget::Gompertz { rate, shape } => {
-            let (cumulative_hazard, instant_hazard) = gompertz_hazard_components(age, rate, shape);
-            let (d_cum_dshape, d_inst_dshape) =
-                gompertz_cumulative_shape_derivative(age, rate, shape);
-            Ok(Some(vec![
-                (cumulative_hazard, instant_hazard),
-                (d_cum_dshape, d_inst_dshape),
-            ]))
-        }
-        ValidatedBaselineTarget::GompertzMakeham {
-            rate,
-            shape,
-            makeham,
-        } => {
-            let (cum_gompertz, inst_gompertz) = gompertz_hazard_components(age, rate, shape);
-            let (d_cum_dshape, d_inst_dshape) =
-                gompertz_cumulative_shape_derivative(age, rate, shape);
-            Ok(Some(vec![
-                (cum_gompertz, inst_gompertz),
-                (d_cum_dshape, d_inst_dshape),
-                (makeham * age, makeham),
-            ]))
-        }
-    }
-}
-
-fn survival_cumulative_and_instant_hazard(
-    age: f64,
-    cfg: &SurvivalBaselineConfig,
-) -> Result<Option<(f64, f64)>, String> {
-    let Some(params) = validated_baseline_params(age, cfg, "baseline hazard evaluation")? else {
-        return Ok(None);
-    };
-
-    match params {
-        ValidatedBaselineTarget::Weibull { scale, shape } => {
-            Ok(Some(weibull_hazard_components(age, scale, shape)))
-        }
-        ValidatedBaselineTarget::Gompertz { rate, shape } => {
-            let (cumulative_hazard, instant_hazard) = gompertz_hazard_components(age, rate, shape);
-            Ok(Some((cumulative_hazard, instant_hazard)))
-        }
-        ValidatedBaselineTarget::GompertzMakeham {
-            rate,
-            shape,
-            makeham,
-        } => {
-            let (h_gompertz, inst_gompertz) = gompertz_hazard_components(age, rate, shape);
-            Ok(Some((makeham * age + h_gompertz, makeham + inst_gompertz)))
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct MarginalSlopeBaselinePoint {
-    instant_hazard: f64,
-    q: f64,
-    /// `A = S/φ(q)`, the factor every θ partial of the chart carries.
-    survival_over_density: f64,
-    q_t: f64,
-}
-
-fn evaluate_marginal_slope_baseline_point(
-    age: f64,
-    cfg: &SurvivalBaselineConfig,
-) -> Result<Option<MarginalSlopeBaselinePoint>, String> {
-    let Some((cumulative_hazard, instant_hazard)) =
-        survival_cumulative_and_instant_hazard(age, cfg)?
-    else {
-        return Ok(None);
-    };
-    if !(cumulative_hazard.is_finite() && cumulative_hazard > 0.0) {
-        return Err(format!(
-            "{} marginal-slope baseline produced non-positive cumulative hazard",
-            survival_baseline_targetname(cfg.target)
-        ));
-    }
-    if !(instant_hazard.is_finite() && instant_hazard > 0.0) {
-        return Err(format!(
-            "{} marginal-slope baseline produced non-positive instant hazard",
-            survival_baseline_targetname(cfg.target)
-        ));
-    }
-    // q = −Φ⁻¹(S). While S > ½ the small quantity is the event probability
-    // F = 1 − S = −expm1(−H), and q = Φ⁻¹(F) reads it in the quantile's lower
-    // tail at full relative accuracy. Forming S first loses F to cancellation
-    // and rounds S to exactly 1 once H < 2⁻⁵⁴, where q is still finite. Every
-    // row without delayed entry enters at SURVIVAL_TIME_FLOOR = 1e-9, and a
-    // Weibull chart with scale 3.35 and shape 1.71 already puts H there below
-    // 2⁻⁵⁴: the #2930 fixture's outer search refused 135 such probes around its
-    // planted law and certified a railed model instead.
-    //
-    // Otherwise the quantile reads ln S = −H, which is exact for every finite H.
-    // S = exp(−H) itself underflows to zero once H exceeds 745, where q ≈ √(2H)
-    // is still finite: the Weibull chart's k → 0, λ → 0 limit crosses that point
-    // (#2969), and forming S refused every probe beyond it.
-    let q = if cumulative_hazard < std::f64::consts::LN_2 {
-        standard_normal_quantile(-(-cumulative_hazard).exp_m1())
-    } else {
-        standard_normal_quantile_from_log_cdf(-cumulative_hazard).map(|x| -x)
-    }
-    .map_err(|e| {
-        format!(
-            "{} marginal-slope baseline failed to invert the survival probability at cumulative hazard {cumulative_hazard}: {e}",
-            survival_baseline_targetname(cfg.target)
+    let x = shape * age;
+    let (eta, log_slope, slope) = if x.abs() < gompertz_offset_shape_series_switch() {
+        (
+            0.5 * age + shape * age * age / 12.0,
+            0.5 * age - shape * age * age / 12.0,
+            1.0 / age + 0.5 * shape + shape * shape * age / 12.0,
         )
-    })?;
-    // A = S/φ(q) = Φ(−q)/φ(q) is the reciprocal of the Mills ratio φ(−q)/Φ(−q),
-    // which the erfcx form keeps finite and relatively accurate where S and φ(q)
-    // both underflow.
-    let (_, mills_ratio) = signed_probit_logcdf_and_mills_ratio(-q);
-    let survival_over_density = mills_ratio.recip();
-    if !(survival_over_density.is_finite() && survival_over_density > 0.0) {
-        return Err(format!(
-            "{} marginal-slope baseline produced a non-positive survival-to-density ratio {survival_over_density} at q={q}",
-            survival_baseline_targetname(cfg.target)
-        ));
-    }
-    Ok(Some(MarginalSlopeBaselinePoint {
-        instant_hazard,
-        q,
-        survival_over_density,
-        q_t: instant_hazard * survival_over_density,
-    }))
+    } else {
+        let e = x.exp();
+        let em1 = x.exp_m1();
+        (
+            -1.0 / shape + age * e / em1,
+            1.0 / shape - age / em1,
+            shape * e / em1,
+        )
+    };
+    (eta, slope * log_slope)
 }
 
-/// Evaluate the parametric baseline target at a given age.
-/// Returns `(eta_target(age), d eta_target / d age)` on the log-cumulative-hazard scale.
+/// `(η, η′)` of the parametric baseline at `age`, `η = ln H`, or zeros for the linear one.
 pub fn evaluate_survival_baseline(
     age: f64,
     cfg: &SurvivalBaselineConfig,
 ) -> Result<(f64, f64), String> {
-    if !age.is_finite() || age < 0.0 {
-        return Err(
-            "survival ages must be finite and non-negative for baseline target evaluation"
-                .to_string(),
-        );
-    }
-
-    // At t = 0 every parametric cumulative-hazard target satisfies H(0) = 0
-    // exactly (this is the defining property of a cumulative hazard:
-    // S(0) = 1 ⇒ H(0) = -log S(0) = 0). The log-cumulative-hazard offset is
-    // therefore eta(0) = log H(0) = -inf, and we report a zero log-derivative
-    // since `exp(eta(0)) = H(0) = 0` is the only physically valid value.
-    // Returning `Ok((-inf, 0.0))` keeps the baseline cumulative hazard exactly
-    // zero at the origin; downstream callers that need to multiply this offset
-    // into a linear predictor are responsible for handling the origin row via
-    // the `entry_at_origin` / `exit_at_origin` gating already wired through the
-    // engine.
+    // `H(0) = 0` for every parametric baseline. The slope is reported as zero, and callers that add
+    // the offset to a predictor handle rows at the origin themselves.
     if age == 0.0 {
-        return match cfg.target {
-            SurvivalBaselineTarget::Linear => Ok((0.0, 0.0)),
-            SurvivalBaselineTarget::Weibull
-            | SurvivalBaselineTarget::Gompertz
-            | SurvivalBaselineTarget::GompertzMakeham => Ok((f64::NEG_INFINITY, 0.0)),
-        };
+        return Ok(match cfg.target {
+            SurvivalBaselineTarget::Linear => (0.0, 0.0),
+            _ => (f64::NEG_INFINITY, 0.0),
+        });
     }
-
-    let Some(params) = validated_baseline_params(age, cfg, "baseline target evaluation")? else {
+    let Some(hazard) = BaselineHazard::new(age, cfg)? else {
         return Ok((0.0, 0.0));
     };
-
-    match params {
-        ValidatedBaselineTarget::Weibull { scale, shape } => {
-            let eta = shape * (age.ln() - scale.ln());
-            let derivative = shape / age;
-            Ok((eta, derivative))
-        }
-        ValidatedBaselineTarget::Gompertz { rate, shape } => {
-            let (h, inst) = gompertz_hazard_components(age, rate, shape);
-            if h <= 0.0 || !h.is_finite() {
-                return Err(format!(
-                    "gompertz baseline produced a non-positive or non-finite cumulative hazard \
-                     {h:e} at age {age:e} (rate {rate:e}, shape {shape:e})"
-                ));
-            }
-            let derivative = inst / h;
-            Ok((h.ln(), derivative))
-        }
-        ValidatedBaselineTarget::GompertzMakeham {
-            rate,
-            shape,
-            makeham,
-        } => {
-            let (h_gompertz, inst_gompertz) = gompertz_hazard_components(age, rate, shape);
-            let h = makeham * age + h_gompertz;
-            if h <= 0.0 || !h.is_finite() {
-                return Err(
-                    "gompertz-makeham baseline produced non-positive cumulative hazard".to_string(),
-                );
-            }
-            let inst = makeham + inst_gompertz;
-            let derivative = inst / h;
-            Ok((h.ln(), derivative))
-        }
+    if let BaselineHazard::Weibull { scale, shape } = hazard {
+        return Ok((shape * (age.ln() - scale.ln()), shape / age));
     }
+    let (cumulative, instant) = hazard.at(age);
+    if !(cumulative.is_finite() && cumulative > 0.0) {
+        return Err(format!(
+            "survival baseline {hazard:?} has cumulative hazard {cumulative:e} at age {age:e}; it \
+             must be finite and positive"
+        ));
+    }
+    Ok((cumulative.ln(), instant / cumulative))
 }
 
-/// Evaluate the parametric baseline as the probit index whose marginal
-/// survival is the true hazard survival `exp(-H0(t))`.
+/// The partials `(∂η/∂θ_k, ∂η′/∂θ_k)` of [`evaluate_survival_baseline`] in the coordinates of
+/// [`survival_baseline_theta_from_config`]; `None` for the linear baseline.
+pub fn baseline_offset_theta_partials(
+    age: f64,
+    cfg: &SurvivalBaselineConfig,
+) -> Result<Option<Vec<(f64, f64)>>, String> {
+    let Some(hazard) = BaselineHazard::new(age, cfg)? else {
+        return Ok(None);
+    };
+    Ok(Some(match hazard {
+        // `η = shape·ln t + 2(b − l) + ln 2` and `η′ = shape/t`, with `shape = e^l`.
+        BaselineHazard::Weibull { shape, .. } => {
+            vec![(2.0, 0.0), (shape * age.ln() - 2.0, shape / age)]
+        }
+        BaselineHazard::Gompertz {
+            shape,
+            makeham: None,
+            ..
+        } => vec![(1.0, 0.0), gompertz_shape_derivatives(age, shape)],
+        BaselineHazard::Gompertz { .. } => {
+            let (cumulative, instant) = hazard.at(age);
+            if !(cumulative.is_finite() && cumulative > 0.0) {
+                return Err(SurvivalConstructionError::DataValidationFailed {
+                    reason: format!(
+                        "survival baseline {hazard:?} has cumulative hazard {cumulative:e} at age \
+                         {age:e}; it must be finite and positive"
+                    ),
+                }
+                .into());
+            }
+            let slope = instant / cumulative;
+            let inverse = 1.0 / cumulative;
+            hazard
+                .first(age)
+                .into_iter()
+                .map(|(cumulative_k, instant_k)| {
+                    (
+                        cumulative_k * inverse,
+                        (instant_k - slope * cumulative_k) * inverse,
+                    )
+                })
+                .collect()
+        }
+    }))
+}
+
+/// The θ-gradient of the unpenalized NLL at converged `β`, or `None` for the linear baseline.
 ///
-/// Returns `(q(age), dq / d age)` such that `Phi(-q(age)) = exp(-H0(age))`.
-/// The derivative is `h0(t) * exp(-H0(t)) / phi(q(t))`.
+/// By the envelope theorem θ acts through the offsets alone:
+///
+/// ```text
+///   dNLL/dθ_k = Σᵢ r_X·∂η(t_exit)/∂θ_k + r_D·∂η′(t_exit)/∂θ_k
+///                + r_E·∂η(t_entry)/∂θ_k + r_R·∂η(t_right)/∂θ_k
+/// ```
+///
+/// with the residuals `∂NLL/∂offset` of `OffsetChannelResiduals`. The entry residual of a row
+/// without delayed entry and the right residual of a row without an interval are exactly zero; their
+/// ages are placeholders and are not evaluated.
+pub fn baseline_chain_rule_gradient(
+    age_entry: ndarray::ArrayView1<'_, f64>,
+    age_exit: ndarray::ArrayView1<'_, f64>,
+    age_right: ndarray::ArrayView1<'_, f64>,
+    cfg: &SurvivalBaselineConfig,
+    residuals: &crate::survival::OffsetChannelResiduals,
+) -> Result<Option<Array1<f64>>, String> {
+    let n = age_exit.len();
+    let lengths = [
+        age_entry.len(),
+        age_right.len(),
+        residuals.exit.len(),
+        residuals.entry.len(),
+        residuals.derivative.len(),
+        residuals.right.len(),
+    ];
+    if lengths.iter().any(|&length| length != n) {
+        return Err(format!(
+            "baseline_chain_rule_gradient: length mismatch: {n} exit ages, and {lengths:?} entry \
+             ages, right ages and exit, entry, derivative and right residuals"
+        ));
+    }
+    let dim = match cfg.target {
+        SurvivalBaselineTarget::Linear => return Ok(None),
+        SurvivalBaselineTarget::Weibull | SurvivalBaselineTarget::Gompertz => 2,
+        SurvivalBaselineTarget::GompertzMakeham => 3,
+    };
+    let partials = |age: f64| {
+        baseline_offset_theta_partials(age, cfg)?
+            .ok_or_else(|| "a parametric baseline has θ-partials".to_string())
+    };
+    let mut gradient = Array1::<f64>::zeros(dim);
+    for i in 0..n {
+        for (total, (eta, slope)) in gradient.iter_mut().zip(partials(age_exit[i])?) {
+            *total += residuals.exit[i] * eta + residuals.derivative[i] * slope;
+        }
+        for (residual, age) in [
+            (residuals.entry[i], age_entry[i]),
+            (residuals.right[i], age_right[i]),
+        ] {
+            if residual != 0.0 {
+                for (total, (eta, _)) in gradient.iter_mut().zip(partials(age)?) {
+                    *total += residual * eta;
+                }
+            }
+        }
+    }
+    Ok(Some(gradient))
+}
+
+/// `(q, q′)` of the probit index with `Φ(−q(t)) = exp(−H(t))`, or zeros for the linear baseline.
+///
+/// At the origin `q = −∞`. The survival surfaces set `S(0) = 1` themselves, so the offset is zero
+/// there and a prediction grid may begin at the origin (#1024).
 pub(crate) fn evaluate_survival_marginal_slope_baseline(
     age: f64,
     cfg: &SurvivalBaselineConfig,
 ) -> Result<(f64, f64), String> {
-    // Survival-curve origin. Every cumulative-hazard baseline satisfies
-    // `H0(0) = 0` (`S0(0) = exp(-H0(0)) = 1`), so the probit index
-    // `q(0) = -Phi^{-1}(S0(0)) = -Phi^{-1}(1) = -inf`: there is no *finite*
-    // probit-survival offset at the origin. The survival surface anchors
-    // `S(0) = 1` directly (see the `t <= 0` origin handling in the survival
-    // predict paths), so the baseline contributes nothing here — report the
-    // zero offset rather than aborting in the `age <= 0` hazard guard. This
-    // mirrors `evaluate_survival_baseline`'s explicit `age == 0` branch on the
-    // log-cumulative-hazard channel; without it the probit/marginal-slope
-    // baseline path (location-scale + marginal-slope likelihoods) could not be
-    // evaluated on a prediction grid whose first node is the origin (#1024).
     if age == 0.0 {
         return Ok((0.0, 0.0));
     }
-    let Some(point) = evaluate_marginal_slope_baseline_point(age, cfg)? else {
-        return Ok((0.0, 0.0));
-    };
-    Ok((point.q, point.q_t))
+    match BaselineHazard::new(age, cfg)? {
+        Some(hazard) => Ok(hazard.probit_point(age)?.value()),
+        None => Ok((0.0, 0.0)),
+    }
 }
 
-/// Partial derivatives of the true survival marginal-slope probit offsets
-/// `(q(t), dq(t)/dt)` with respect to the baseline θ-parameters.
-///
-/// The returned channels match `survival_baseline_theta_from_config`.  For
-/// Gompertz-Makeham, θ is `(log_rate, shape, log_makeham)`.  If
-/// `S(t)=exp(-H(t))`, `q(t)=-Phi^-1(S(t))`, `A(t)=S(t)/phi(q(t))`, and
-/// `h(t)=dH/dt`, then
-///
-///   dq/dθ      = A * dH/dθ
-///   d(q')/dθ   = A * (dh/dθ + h * (q*A - 1) * dH/dθ)
-///
-/// which keeps the probit transform and the hazard baseline analytically tied.
+/// The partials `(∂q/∂θ_k, ∂q′/∂θ_k)` of [`evaluate_survival_marginal_slope_baseline`], or `None`
+/// for the linear baseline.
 pub fn marginal_slope_baseline_offset_theta_partials(
     age: f64,
     cfg: &SurvivalBaselineConfig,
 ) -> Result<Option<Vec<(f64, f64)>>, String> {
-    let Some(point) = evaluate_marginal_slope_baseline_point(age, cfg)? else {
+    let Some(hazard) = BaselineHazard::new(age, cfg)? else {
         return Ok(None);
     };
-    let hazard_partials = survival_hazard_theta_partials(age, cfg)?
-        .ok_or_else(|| "unexpected missing hazard partials for nonlinear baseline".to_string())?;
-    let a = point.survival_over_density;
-    let a_log_derivative_factor = point.q * a - 1.0;
-    Ok(Some(
-        hazard_partials
-            .into_iter()
-            .map(|(d_h_cum, d_h_inst)| {
-                (
-                    a * d_h_cum,
-                    a * (d_h_inst + point.instant_hazard * a_log_derivative_factor * d_h_cum),
-                )
-            })
-            .collect(),
-    ))
-}
-
-/// Complete analytic baseline chart at one age for survival marginal-slope.
-///
-/// `value` is `(q(t), dq(t)/dt)`. `first[k]` and `second[k][l]` are the
-/// corresponding first and second partials with respect to the nonlinear
-/// baseline coordinates returned by [`survival_baseline_theta_from_config`].
-/// A nonlinear baseline evaluated at the survival origin has identically zero
-/// value and derivatives because origin rows are anchored outside the finite
-/// probit chart. Linear baselines have no coordinates and return `None`.
-#[derive(Clone, Debug)]
-pub(crate) struct MarginalSlopeBaselineOffsetThetaGeometry {
-    pub value: (f64, f64),
-    pub first: Vec<(f64, f64)>,
-    pub second: Vec<Vec<(f64, f64)>>,
-}
-
-pub(crate) fn marginal_slope_baseline_offset_theta_geometry(
-    age: f64,
-    cfg: &SurvivalBaselineConfig,
-) -> Result<Option<MarginalSlopeBaselineOffsetThetaGeometry>, String> {
-    if age == 0.0 {
-        let Some(theta) = survival_baseline_theta_from_config(cfg)? else {
-            return Ok(None);
-        };
-        let dim = theta.len();
-        return Ok(Some(MarginalSlopeBaselineOffsetThetaGeometry {
-            value: (0.0, 0.0),
-            first: vec![(0.0, 0.0); dim],
-            second: vec![vec![(0.0, 0.0); dim]; dim],
-        }));
-    }
-    let Some(point) = evaluate_marginal_slope_baseline_point(age, cfg)? else {
-        return Ok(None);
-    };
-    let Some((hazard, first, second)) = survival_hazard_theta_first_second(age, cfg)? else {
-        return Ok(None);
-    };
-    let (_, instant_hazard) = hazard;
-    let a = point.survival_over_density;
-    let b = point.q * a - 1.0;
-    let b_factor = a + point.q * b;
-    let dim = first.len();
-    let mut first_out = Vec::with_capacity(dim);
-    let mut second_out = vec![vec![(0.0, 0.0); dim]; dim];
-    for i in 0..dim {
-        let (h_i, inst_i) = first[i];
-        first_out.push((a * h_i, a * (inst_i + instant_hazard * b * h_i)));
-    }
-    for i in 0..dim {
-        for j in i..dim {
-            let (h_i, inst_i) = first[i];
-            let (h_j, inst_j) = first[j];
-            let (h_ij, inst_ij) = second[i][j];
-            let a_j = a * b * h_j;
-            let b_j = a * h_j * b_factor;
-            let q_ij = a * h_ij + a * b * h_i * h_j;
-            let qt_inner_i = inst_i + instant_hazard * b * h_i;
-            let qt_ij = a_j * qt_inner_i
-                + a * (inst_ij + inst_j * b * h_i + instant_hazard * (b_j * h_i + b * h_ij));
-            let mixed = (q_ij, qt_ij);
-            second_out[i][j] = mixed;
-            second_out[j][i] = mixed;
-        }
-    }
-    Ok(Some(MarginalSlopeBaselineOffsetThetaGeometry {
-        value: (point.q, point.q_t),
-        first: first_out,
-        second: second_out,
-    }))
-}
-
-type HazardFirstSecond = ((f64, f64), Vec<(f64, f64)>, Vec<Vec<(f64, f64)>>);
-
-fn survival_hazard_theta_first_second(
-    age: f64,
-    cfg: &SurvivalBaselineConfig,
-) -> Result<Option<HazardFirstSecond>, String> {
-    let Some(hazard) = survival_cumulative_and_instant_hazard(age, cfg)? else {
-        return Ok(None);
-    };
-    let first = survival_hazard_theta_partials(age, cfg)?
-        .ok_or_else(|| "unexpected missing hazard partials".to_string())?;
-    let dim = first.len();
-    let mut second = vec![vec![(0.0, 0.0); dim]; dim];
-    match cfg.target {
-        SurvivalBaselineTarget::Linear => return Ok(None),
-        SurvivalBaselineTarget::Weibull => {
-            let shape = cfg
-                .shape
-                .ok_or_else(|| "weibull missing shape".to_string())?;
-            let cumulative_hazard = hazard.0;
-            let instant_hazard = hazard.1;
-            // In the chart coordinates `θ = (b, l)` ([`weibull_chart_theta`],
-            // #2969), `ln H = κ + 2u` and `ln h = ln H + l − ln t` with
-            // `κ = k·ln t`, `u = b − l + ½ln 2` and `∂κ/∂l = κ`, so
-            //   H_b = 2H,        H_l = (κ − 2)H,
-            //   H_bb = 4H,       H_bl = 2(κ − 2)H,   H_ll = [(κ − 2)² + κ]H,
-            //   h_b = 2h,        h_l = (κ − 1)h,
-            //   h_bb = 4h,       h_bl = 2(κ − 1)h,   h_ll = [(κ − 1)² + κ]h.
-            let kappa = shape * age.ln();
-            let cum_l = kappa - 2.0;
-            let inst_l = kappa - 1.0;
-            second[0][0] = (4.0 * cumulative_hazard, 4.0 * instant_hazard);
-            second[0][1] = (
-                2.0 * cum_l * cumulative_hazard,
-                2.0 * inst_l * instant_hazard,
-            );
-            second[1][0] = second[0][1];
-            second[1][1] = (
-                (cum_l * cum_l + kappa) * cumulative_hazard,
-                (inst_l * inst_l + kappa) * instant_hazard,
-            );
-        }
-        SurvivalBaselineTarget::Gompertz => {
-            let rate = cfg
-                .rate
-                .ok_or_else(|| "gompertz missing rate".to_string())?;
-            let shape = cfg
-                .shape
-                .ok_or_else(|| "gompertz missing shape".to_string())?;
-            second[0][0] = first[0];
-            second[0][1] = first[1];
-            second[1][0] = first[1];
-            second[1][1] = gompertz_cumulative_shape_second_derivative(age, rate, shape);
-        }
-        SurvivalBaselineTarget::GompertzMakeham => {
-            let rate = cfg.rate.ok_or_else(|| "gm missing rate".to_string())?;
-            let shape = cfg.shape.ok_or_else(|| "gm missing shape".to_string())?;
-            second[0][0] = first[0];
-            second[0][1] = first[1];
-            second[1][0] = first[1];
-            second[1][1] = gompertz_cumulative_shape_second_derivative(age, rate, shape);
-            second[2][2] = first[2];
-        }
-    }
-    Ok(Some((hazard, first, second)))
-}
-
-#[inline]
-fn gompertz_cumulative_shape_second_derivative(age: f64, rate: f64, shape: f64) -> (f64, f64) {
-    let x = shape * age;
-    // ∂²H_G/∂shape² = rate·[t²·E/shape − 2·(shape·t·E − (E−1))/shape³]. This is
-    // a difference of O(1/shape³) terms whose leading parts cancel, so its
-    // floating-point accuracy is governed by x = shape·age — and the
-    // cancellation is FAR worse than the first derivative's 1/shape² form.
-    // Empirically the exact branch is already garbage for |x| < ~1e-4 (e.g.
-    // x=1e-9 gives a ~98% relative error; x=1e-10 a ~9700% error). The old
-    // `shape < 1e-10` pivot ignored `age` and so routed those small-x cases
-    // through the cancelling exact form, corrupting the marginal-slope baseline
-    // Hessian near small shape. Pivot on x, at the crossing of the two routes'
-    // errors (`gompertz_second_shape_series_switch`). `∂²h_G/∂shape² = rate·t²·eˣ`
-    // carries no cancellation, so it takes the closed form on both sides.
-    let e = x.exp();
-    let d2_instant = rate * age * age * e;
-    let d2_cumulative = if x.abs() < gompertz_second_shape_series_switch() {
-        let t = age;
-        rate * t * t * t * (1.0 / 3.0 + x / 4.0 + x * x / 10.0)
-    } else {
-        let em1 = x.exp_m1();
-        let n = shape * age * e - em1;
-        rate * (age * age * e / shape - 2.0 * n / (shape * shape * shape))
-    };
-    (d2_cumulative, d2_instant)
+    let point = hazard.probit_point(age)?;
+    Ok(Some(point.first(&hazard.first(age))))
 }
 
 // ---------------------------------------------------------------------------
@@ -3096,38 +2664,6 @@ pub struct SurvivalMarginalSlopeOffsetGeometry {
     pub derivative_offset_exit_theta_second: Array3<f64>,
 }
 
-fn validate_marginal_slope_baseline_row_geometry(
-    row: &MarginalSlopeBaselineOffsetThetaGeometry,
-    dim: usize,
-    channel: &str,
-) -> Result<(), String> {
-    if row.first.len() != dim
-        || row.second.len() != dim
-        || row.second.iter().any(|axis| axis.len() != dim)
-    {
-        return Err(format!(
-            "survival marginal-slope baseline {channel} theta dimension drifted"
-        ));
-    }
-    if !row.value.0.is_finite()
-        || !row.value.1.is_finite()
-        || row
-            .first
-            .iter()
-            .any(|&(value, derivative)| !value.is_finite() || !derivative.is_finite())
-        || row
-            .second
-            .iter()
-            .flatten()
-            .any(|&(value, derivative)| !value.is_finite() || !derivative.is_finite())
-    {
-        return Err(format!(
-            "survival marginal-slope baseline {channel} geometry must be finite"
-        ));
-    }
-    Ok(())
-}
-
 /// Evaluate the nonlinear parametric baseline on every marginal-slope row.
 ///
 /// This function evaluates only baseline-dependent offset geometry. It never
@@ -3198,52 +2734,34 @@ pub(crate) fn build_survival_marginal_slope_baseline_geometry_at_theta(
     // This validates every target-specific config value even when `n == 0`.
     survival_baseline_config_from_theta(cfg.target, &theta)?;
     let dim = theta.len();
-    let zero = || MarginalSlopeBaselineOffsetThetaGeometry {
-        value: (0.0, 0.0),
-        first: vec![(0.0, 0.0); dim],
-        second: vec![vec![(0.0, 0.0); dim]; dim],
+    let jet_at = |age: f64, channel: &str, row: usize| -> Result<BaselineJet, String> {
+        if !age.is_finite() || age < 0.0 {
+            return Err(format!(
+                "survival marginal-slope {channel} age must be finite and non-negative at row {row}"
+            ));
+        }
+        // The origin is anchored outside the probit chart.
+        if age == 0.0 {
+            return Ok(BaselineJet::zero(dim));
+        }
+        let jet = BaselineHazard::new(age, cfg)?
+            .ok_or_else(|| "a linear survival baseline has no θ geometry".to_string())?
+            .probit_jet(age)?;
+        if !jet.is_finite() {
+            return Err(format!(
+                "survival marginal-slope baseline {channel} geometry must be finite"
+            ));
+        }
+        Ok(jet)
     };
     let rows = (0..age_exit.len())
         .into_par_iter()
-        .map(
-            |row_index| -> Result<
-                (
-                    MarginalSlopeBaselineOffsetThetaGeometry,
-                    MarginalSlopeBaselineOffsetThetaGeometry,
-                ),
-                String,
-            > {
-                let entry_age = age_entry[row_index];
-                if !entry_age.is_finite() || entry_age < 0.0 {
-                    return Err(format!(
-                        "survival marginal-slope entry age must be finite and non-negative at row {row_index}"
-                    ));
-                }
-                let exit_age = age_exit[row_index];
-                if !exit_age.is_finite() || exit_age < 0.0 {
-                    return Err(format!(
-                        "survival marginal-slope exit age must be finite and non-negative at row {row_index}"
-                    ));
-                }
-                let entry = if entry_age == 0.0 {
-                    zero()
-                } else {
-                    marginal_slope_baseline_offset_theta_geometry(entry_age, cfg)?.ok_or_else(
-                        || {
-                            "nonlinear survival baseline unexpectedly has no entry geometry"
-                                .to_string()
-                        },
-                    )?
-                };
-                let exit = marginal_slope_baseline_offset_theta_geometry(exit_age, cfg)?
-                    .ok_or_else(|| {
-                        "nonlinear survival baseline unexpectedly has no exit geometry".to_string()
-                    })?;
-                validate_marginal_slope_baseline_row_geometry(&entry, dim, "entry")?;
-                validate_marginal_slope_baseline_row_geometry(&exit, dim, "exit")?;
-                Ok((entry, exit))
-            },
-        )
+        .map(|row| -> Result<(BaselineJet, BaselineJet), String> {
+            Ok((
+                jet_at(age_entry[row], "entry", row)?,
+                jet_at(age_exit[row], "exit", row)?,
+            ))
+        })
         .collect::<Result<Vec<_>, String>>()?;
 
     let n = rows.len();
@@ -3750,7 +3268,7 @@ impl LatentSurvivalFrozenOffsetChart {
             fixed_derivative_offset_exit: prepared_derivative_offset_exit.clone(),
             fixed_offset_right: prepared_offset_right.clone(),
         };
-        let seed = chart.baseline_geometry(&initial_theta)?;
+        let seed = chart.baseline_geometry(initial_config, &initial_theta)?;
         chart.fixed_offset_entry -= &seed.offset_entry;
         chart.fixed_offset_exit -= &seed.offset_exit;
         chart.fixed_derivative_offset_exit -= &seed.derivative_offset_exit;
@@ -3772,7 +3290,8 @@ impl LatentSurvivalFrozenOffsetChart {
         &self,
         theta: &Array1<f64>,
     ) -> Result<LatentSurvivalOffsetGeometry, String> {
-        let mut geometry = self.baseline_geometry(theta)?;
+        let config = survival_baseline_config_from_theta(self.target, theta)?;
+        let mut geometry = self.baseline_geometry(&config, theta)?;
         geometry.offset_entry += &self.fixed_offset_entry;
         geometry.offset_exit += &self.fixed_offset_exit;
         geometry.derivative_offset_exit += &self.fixed_derivative_offset_exit;
@@ -3780,7 +3299,7 @@ impl LatentSurvivalFrozenOffsetChart {
         Ok(geometry)
     }
 
-    /// The parametric baseline alone at `theta`: `(η, ∂η/∂t)` from
+    /// The parametric baseline `config` alone, whose coordinates are `theta`: `(η, ∂η/∂t)` from
     /// `evaluate_survival_baseline` and the chart partials from
     /// `baseline_offset_theta_partials`, per row and channel.
     ///
@@ -3789,10 +3308,10 @@ impl LatentSurvivalFrozenOffsetChart {
     /// Makeham background as unloaded components linear in `m`.
     fn baseline_geometry(
         &self,
+        config: &SurvivalBaselineConfig,
         theta: &Array1<f64>,
     ) -> Result<LatentSurvivalOffsetGeometry, String> {
         type Channel = ((f64, f64), Vec<(f64, f64)>);
-        let config = survival_baseline_config_from_theta(self.target, theta)?;
         let dim = theta.len();
         let n = self.age_exit.len();
         let (loaded_config, makeham) = match self.loading {
@@ -3948,10 +3467,13 @@ fn log_cumulative_hazard_offset_theta_second_partials(
     age: f64,
     cfg: &SurvivalBaselineConfig,
 ) -> Result<Vec<Vec<(f64, f64)>>, String> {
-    let ((cumulative, instant), first, second) = survival_hazard_theta_first_second(age, cfg)?
-        .ok_or_else(|| {
-            "latent survival nonlinear baseline chart lost its hazard second partials".to_string()
-        })?;
+    let BaselineJet {
+        value: (cumulative, instant),
+        first,
+        second,
+    } = BaselineHazard::new(age, cfg)?
+        .ok_or_else(|| "a linear survival baseline has no θ geometry".to_string())?
+        .jet(age);
     let rate = instant / cumulative;
     let rate_first: Vec<f64> = first
         .iter()
@@ -5923,89 +5445,6 @@ mod tests {
         );
     }
 
-    /// Parity guard for the `baseline_chain_rule_gradient_with_partials`
-    /// engine (issue #429). This test reimplements the inline contraction (the
-    /// serial reference) and asserts bit-for-bit equality against the engine's
-    /// output for the RP-eta provider (`baseline_offset_theta_partials`). Any drift in
-    /// the extracted contraction (length checks, theta-dim probe, exit/derivative
-    /// combination, or entry gating) breaks this with an exact (0.0) tolerance.
-    #[test]
-    fn baseline_chain_rule_gradient_engine_matches_inline_reference() {
-        let cfg = SurvivalBaselineConfig {
-            target: SurvivalBaselineTarget::GompertzMakeham,
-            scale: None,
-            shape: Some(0.028),
-            rate: Some(0.011),
-            makeham: Some(0.0025),
-        };
-        // Mixed entry interval: row 1 is origin-entry (age_entry==0, r_entry==0)
-        // to exercise the entry-gating branch in the shared engine.
-        let age_entry = array![3.0, 0.0, 5.5];
-        let age_exit = array![8.0, 12.0, 16.0];
-        let residuals = OffsetChannelResiduals {
-            exit: array![0.7, -0.2, 0.45],
-            entry: array![0.1, 0.0, -0.3],
-            derivative: array![1.3, -0.6, 0.2],
-            right: Array1::<f64>::zeros(3),
-        };
-
-        // Serial reference contraction matching the original inline body. Mirrors
-        // the engine's exit+derivative/entry split and origin-entry gating.
-        let reference_gradient = |partials: &dyn Fn(
-            f64,
-            &SurvivalBaselineConfig,
-        )
-            -> Result<Option<Vec<(f64, f64)>>, String>|
-         -> Array1<f64> {
-            let theta_dim = partials(age_exit[0], &cfg)
-                .expect("probe partials")
-                .expect("nonlinear")
-                .len();
-            let mut acc = Array1::<f64>::zeros(theta_dim);
-            for i in 0..age_exit.len() {
-                let p_exit = partials(age_exit[i], &cfg)
-                    .expect("exit partials")
-                    .expect("nonlinear");
-                let r_x = residuals.exit[i];
-                let r_d = residuals.derivative[i];
-                for k in 0..theta_dim {
-                    acc[k] += r_x * p_exit[k].0 + r_d * p_exit[k].1;
-                }
-                let r_e = residuals.entry[i];
-                if r_e != 0.0 {
-                    let p_entry = partials(age_entry[i], &cfg)
-                        .expect("entry partials")
-                        .expect("nonlinear");
-                    for k in 0..theta_dim {
-                        acc[k] += r_e * p_entry[k].0;
-                    }
-                }
-            }
-            acc
-        };
-
-        // RP-eta provider parity.
-        let rp_engine = baseline_chain_rule_gradient(
-            age_entry.view(),
-            age_exit.view(),
-            age_exit.view(),
-            &cfg,
-            &residuals,
-        )
-        .expect("rp gradient")
-        .expect("rp nonlinear");
-        let rp_reference = reference_gradient(&baseline_offset_theta_partials);
-        assert_eq!(rp_engine.len(), rp_reference.len());
-        for k in 0..rp_engine.len() {
-            assert_close(
-                rp_engine[k],
-                rp_reference[k],
-                0.0,
-                &format!("rp engine vs inline reference theta[{k}]"),
-            );
-        }
-    }
-
     /// Finite-difference verification of the analytic θ-gradient used by the
     /// survival transformation workflow path.
     ///
@@ -6514,14 +5953,8 @@ mod tests {
     }
 
     // ----------------------------------------------------------------------
-    // Gompertz hazard-channel shape derivatives: FD oracle + Taylor-branch
-    // continuity. These feed `survival_hazard_theta_partials` /
-    // `survival_hazard_theta_first_second` (the marginal-slope probit
-    // baseline). Before this test, the only coverage of
-    // `gompertz_cumulative_shape_{,second_}derivative` was the indirect
-    // marginal-slope Hessian FD at shape=0.025, which never touches the
-    // small-shape (`|shape| < 1e-10`) Taylor branch nor directly FD-checks
-    // these analytic shape derivatives.
+    // The shape partials of the Gompertz hazard, on both sides of their series
+    // switches, against finite differences.
     // ----------------------------------------------------------------------
 
     #[test]
@@ -6803,9 +6236,11 @@ mod tests {
                 makeham: None,
             };
             for age in [1.5_f64, 7.0, 40.0] {
-                let (_, first, second) = super::survival_hazard_theta_first_second(age, &cfg)
-                    .expect("hazard partials")
-                    .expect("a nonlinear baseline");
+                let super::BaselineJet { first, second, .. } =
+                    super::BaselineHazard::new(age, &cfg)
+                        .expect("hazard partials")
+                        .expect("a nonlinear baseline")
+                        .jet(age);
                 let step = f64::EPSILON.powf(0.25) * (1.0 + b.abs().max(l.abs()));
                 let at = |theta: &[f64; 2]| -> (f64, f64) {
                     let (scale, shape) = super::weibull_chart_scale_shape(theta[0], theta[1])
@@ -6817,9 +6252,10 @@ mod tests {
                         rate: None,
                         makeham: None,
                     };
-                    super::survival_cumulative_and_instant_hazard(age, &cfg)
+                    super::BaselineHazard::new(age, &cfg)
                         .expect("hazard")
                         .expect("a nonlinear baseline")
+                        .at(age)
                 };
                 let base = [b, l];
                 for axis in 0..2 {
@@ -6854,10 +6290,10 @@ mod tests {
                             rate: None,
                             makeham: None,
                         };
-                        super::survival_hazard_theta_first_second(age, &cfg)
+                        super::BaselineHazard::new(age, &cfg)
                             .expect("hazard partials")
                             .expect("a nonlinear baseline")
-                            .1
+                            .first(age)
                     };
                     let first_minus = {
                         let (scale, shape) = super::weibull_chart_scale_shape(minus[0], minus[1])
@@ -6869,10 +6305,10 @@ mod tests {
                             rate: None,
                             makeham: None,
                         };
-                        super::survival_hazard_theta_first_second(age, &cfg)
+                        super::BaselineHazard::new(age, &cfg)
                             .expect("hazard partials")
                             .expect("a nonlinear baseline")
-                            .1
+                            .first(age)
                     };
                     for other in 0..2 {
                         assert_close(

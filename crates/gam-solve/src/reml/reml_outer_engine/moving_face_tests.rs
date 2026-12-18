@@ -324,7 +324,7 @@ fn no_second_order() -> HyperCoordPair {
 fn assert_derivatives_match(name: &str, system: &MovingRows) {
     let base = system.evaluate(&POINT, EvalMode::ValueGradientHessian);
     let gradient = base.gradient.expect("a gradient");
-    let gam_problem::HessianValue::Dense(hessian) = base.hessian else {
+    let Some(hessian) = base.hessian else {
         panic!("{name}: no dense outer Hessian")
     };
     for axis in 0..POINT.len() {

@@ -73,7 +73,7 @@ use gam_linalg::roundoff::{
 use gam_linalg::utils::validate_finite_symmetric_matrix;
 use gam_linalg::utils::frobenius_norm;
 use gam_math::sparse_grid::CompensatedSum;
-use gam_problem::{DeclaredHessianForm, Derivative, HessianValue, OuterEval};
+use gam_problem::{Derivative, OuterEval};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 
 use crate::estimate::EstimationError;
@@ -912,7 +912,7 @@ impl GaussianRemlMultiPenaltyProblem {
         }
         let problem = OuterProblem::new(penalty_count)
             .with_gradient(Derivative::Analytic)
-            .with_hessian(DeclaredHessianForm::Dense)
+            .with_hessian(Derivative::Analytic)
             .with_prefer_gradient_only(false)
             .with_disable_fixed_point(true)
             .with_bounds(lower.clone(), upper.clone())
@@ -996,7 +996,7 @@ fn multi_penalty_outer_eval(
     Ok(OuterEval {
         cost: evaluation.reml_score,
         gradient: evaluation.reml_gradient,
-        hessian: HessianValue::Dense(evaluation.reml_hessian),
+        hessian: Some(evaluation.reml_hessian),
         inner_beta_hint: None,
     })
 }

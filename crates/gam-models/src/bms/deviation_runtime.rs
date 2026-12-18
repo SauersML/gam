@@ -827,15 +827,6 @@ impl DeviationRuntime {
         })
     }
 
-    /// The deviation's own cubic at `value`.
-    pub(crate) fn local_cubic_at(
-        &self,
-        beta: ArrayView1<'_, f64>,
-        value: f64,
-    ) -> Result<exact_kernel::LocalSpanCubic, String> {
-        self.local_polynomial_at::<4>(beta, value).map(Into::into)
-    }
-
     // ── tail value helpers ──
 
     /// Left-tail constant: deviation value at the leftmost breakpoint.
@@ -1005,7 +996,7 @@ mod degree_tests {
                 assert!((at(&own) - expected).abs() <= 1e-12, "degree {degree} at {value}");
                 assert!((sum - expected).abs() <= 1e-12, "degree {degree} at {value}");
             }
-            assert_eq!(runtime.local_cubic_at(beta.view(), 0.0).is_ok(), degree == 3);
+            assert_eq!(runtime.local_polynomial_at::<4>(beta.view(), 0.0).is_ok(), degree == 3);
         }
     }
 

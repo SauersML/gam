@@ -1,6 +1,6 @@
 //! Outer-score row subsampling and the model-layer row-measure bridge.
 //!
-//! The canonical definitions of [`OuterScoreSubsample`], [`RowSet`], and
+//! The canonical definitions of [`OuterScoreSubsample`] and
 //! [`WeightedOuterRow`] are neutral low-layer primitives that live in the
 //! `gam-problem` crate so the `CustomFamily` trait layer (and the model
 //! families above it) can depend on them downward without duplication. This

@@ -3,6 +3,8 @@
 //! from it, and share nothing with the module.
 
 use super::*;
+use faer::Side;
+use gam_linalg::faer_ndarray::FaerCholesky;
 use gam_math::probability::normal_cdf;
 use ndarray::array;
 use rand::{SeedableRng, rngs::StdRng};
@@ -456,11 +458,7 @@ fn intervals_beside_two_walls_leave_the_tails_of_independent_draws() {
         array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.5, -0.3, 0.8], [-1.0, 1.0, 0.0]];
     let together = intervals(&covariance, &center, &constraints, mode.clone(), &contrasts);
 
-    let factor = gam_linalg::triangular::cholesky_factor_in_place(
-        covariance.view(),
-        gam_linalg::triangular::CholeskyGuard::FiniteStrict,
-    )
-    .expect("a covariance");
+    let factor = covariance.cholesky(Side::Lower).expect("a covariance").lower_triangular();
     let mut rng = StdRng::seed_from_u64(20_260_919);
     let mut draws = Vec::new();
     while draws.len() < 400_000 {

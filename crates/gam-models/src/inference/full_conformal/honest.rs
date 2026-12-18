@@ -99,12 +99,14 @@ use faer::Side;
 use ndarray::{Array1, Array2};
 
 use gam_linalg::faer_ndarray::{FaerCholesky, FaerEigh};
+use gam_linalg::triangular::{
+    back_substitution_lower_transpose_matrix, forward_substitution_lower_matrix,
+};
 use gam_math::special::softplus;
 
 use super::{
     ConformalInterval, ExactGaussianFullConformal, FullConformalSet, required_dominating_count,
-    response_solve_growth, solve_lower_triangular, solve_lower_triangular_transposed,
-    validate_inputs, validate_tie_uniform,
+    response_solve_growth, validate_inputs, validate_tie_uniform,
 };
 
 /// Why a row's set is the frozen-ρ set rather than the honest one.
@@ -427,12 +429,12 @@ impl Basis {
             format!("honest full conformal: augmented normal matrix not SPD: {e:?}")
         })?;
         let lower = chol.lower_triangular();
-        let w = solve_lower_triangular(&lower, s_lambda);
-        let congruence = symmetrized(&solve_lower_triangular(&lower, &w.t().to_owned()));
+        let w = forward_substitution_lower_matrix(&lower, s_lambda);
+        let congruence = symmetrized(&forward_substitution_lower_matrix(&lower, w.t()));
         let (_, u) = congruence.eigh(Side::Lower).map_err(|e| {
             format!("honest full conformal: penalty eigendecomposition failed: {e:?}")
         })?;
-        let mut v = solve_lower_triangular_transposed(&lower, &u);
+        let mut v = back_substitution_lower_transpose_matrix(&lower, &u);
 
         // Rayleigh quotients against the matrices themselves, not the
         // eigenvalues: a mode the data barely see has `ν_k` formed from its own
@@ -1568,7 +1570,7 @@ fn refit_at(
     s: f64,
     required: usize,
 ) -> Result<RefitCheck, String> {
-    use gam_problem::{Derivative, HessianValue, OuterEval};
+    use gam_problem::{Derivative, OuterEval};
     use gam_solve::estimate::EstimationError;
     use gam_solve::rho_optimizer::OuterProblem;
 
@@ -1599,7 +1601,7 @@ fn refit_at(
     let problem = OuterProblem::new(1)
         .with_problem_size(basis.n + 1, basis.p)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(gam_problem::DeclaredHessianForm::Dense)
+        .with_hessian(gam_problem::Derivative::Analytic)
         .with_bounds(Array1::from_elem(1, lower), Array1::from_elem(1, upper));
     let mut objective = problem.build_objective(
         (),
@@ -1609,7 +1611,7 @@ fn refit_at(
             Ok(OuterEval {
                 cost: value,
                 gradient: Array1::from_vec(vec![grad]),
-                hessian: HessianValue::Dense(Array2::from_elem((1, 1), hess)),
+                hessian: Some(Array2::from_elem((1, 1), hess)),
                 inner_beta_hint: None,
             })
         },

@@ -19,10 +19,6 @@ mod sphere_centers;
 mod sphere_kernels;
 mod sphere_spec;
 
-// ---- Measure-jet smooth (V0 / V∞) ----
-mod measure_jet_predict;
-mod measure_jet_smooth;
-
 // ---- Scalar math primitives ----
 mod polylog;
 
@@ -41,7 +37,9 @@ mod duchon_radial_profile;
 mod duchon_thinplate;
 mod fixed;
 mod fixed_duchon;
+mod fixed_row_space;
 mod implicit_psi_derivative;
+mod radial_pairs;
 pub mod ispline_boundary;
 pub mod ispline_ramp;
 mod internal;
@@ -73,24 +71,6 @@ pub use constant_curvature_smooth::{
 
 pub(crate) use constant_curvature_smooth::constant_curvature_chart_radius2;
 
-pub use measure_jet_predict::{
-    MeasureJetExtrapolationSpectrum, measure_jet_ambient_gradient,
-    measure_jet_extrapolation_variance,
-};
-
-pub use measure_jet_smooth::{
-    MeasureJetBand, MeasureJetBasisSpec, MeasureJetFrozenQuadrature,
-    MeasureJetIdentifiability, MeasureJetRangeBracket, affine_function_nullspace_form,
-    build_measure_jet_basis, build_measure_jet_basis_psi_derivatives, measure_jet_affine_head_lift,
-    measure_jet_band,
-    measure_jet_energy_form, measure_jet_ln_range_window, measure_jet_multiscale_mode,
-    measure_jet_quadrature_nodes, measure_jet_range_bracket,
-    measure_jet_range_feasibility_ceiling, measure_jet_support_curve,
-    realized_measure_jet_length_scale,
-};
-
-pub(crate) use measure_jet_smooth::measure_jet_alpha_window;
-
 pub use sphere_spec::{
     SphereMethod, SphereWahbaKernel, SphericalSplineBasisSpec, SphericalSplineIdentifiability,
 };
@@ -115,7 +95,9 @@ pub use duchon_psi_derivatives::*;
 pub use duchon_thinplate::*;
 pub use fixed::FixedBasis;
 pub use fixed_duchon::FixedDuchonBasis;
+pub use fixed_row_space::*;
 pub use implicit_psi_derivative::*;
+pub(crate) use radial_pairs::*;
 pub use ispline_boundary::*;
 pub use ispline_ramp::*;
 pub use matern_kernel::*;
