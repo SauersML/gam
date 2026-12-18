@@ -395,6 +395,10 @@ fn validate_known_options_lists_valid_option_names_for_unknown_parameter() {
         err.contains("Valid options: ["),
         "error should list valid option names, got: {err}"
     );
+    let letter = BTreeMap::from([("e".to_string(), "2".to_string())]);
+    let err = validate_known_options("matern", &letter, &["centers", "length_scale"])
+        .expect_err("unknown smooth option should be rejected");
+    assert!(!err.contains("Did you mean"), "one letter hints at no option, got: {err}");
     // No name is let through because of how it is spelled.
     let underscored = BTreeMap::from([("__default_sizing_rows".to_string(), "2".to_string())]);
     validate_known_options("matern", &underscored, &["centers"])

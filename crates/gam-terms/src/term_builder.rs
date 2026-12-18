@@ -1848,12 +1848,16 @@ pub(crate) fn validate_known_options(
         return Ok(());
     };
     let typed = key.to_ascii_lowercase();
-    // One name in the other, or three letters in common at the start.
+    // One name in the other, or three letters in common at the start. A single letter is in
+    // half of all names and hints at none.
+    fn within(part: &str, whole: &str) -> bool {
+        part.len() > 1 && whole.contains(part)
+    }
     let near: Vec<String> = known
         .iter()
         .filter(|name| {
             let common = typed.bytes().zip(name.bytes()).take_while(|(a, b)| a == b).count();
-            common >= 3 || name.len() > 1 && (name.contains(&typed) || typed.contains(**name))
+            common >= 3 || within(&typed, name) || within(name, &typed)
         })
         .map(|name| format!("`{name}`"))
         .collect();
