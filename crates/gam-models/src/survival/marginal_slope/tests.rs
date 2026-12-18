@@ -474,7 +474,7 @@ fn flex_gate_spec(score_dim: usize, score_warp: bool) -> SurvivalMarginalSlopeTe
             monotonicity_eps: 1e-4,
         }),
         link_dev: None,
-        latent_z_policy: LatentZPolicy::default(),
+        latent_measure: LatentMeasureSpec::default(),
         declared_latent_law: None,
     }
 }

@@ -3,9 +3,7 @@
 //! score fails it at no more than the design rate at every `n`, and a planted
 //! departure is caught once `n` resolves it.
 
-use super::{
-    AUTO_Z_NORMAL_SCREEN_ALPHA, LatentNormalAdequacy, LatentZPolicy, latent_z_normal_adequacy,
-};
+use super::{AUTO_Z_NORMAL_SCREEN_ALPHA, LatentNormalAdequacy, latent_z_normal_adequacy};
 use crate::probability::normal_two_sided_probability;
 use gam_test_support::rng::TestRng;
 use ndarray::Array1;
@@ -17,7 +15,7 @@ fn scores(n: usize, seed: u64, plant: impl Fn(f64) -> f64) -> Array1<f64> {
 }
 
 fn screen(z: &Array1<f64>) -> LatentNormalAdequacy {
-    latent_z_normal_adequacy(z, &Array1::ones(z.len()), &LatentZPolicy::default())
+    latent_z_normal_adequacy(z, &Array1::ones(z.len()))
         .expect("the screen measures a finite sample")
 }
 

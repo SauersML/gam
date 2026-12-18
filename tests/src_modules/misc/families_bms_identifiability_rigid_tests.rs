@@ -320,7 +320,7 @@ fn base_spec(
         frailty: FrailtySpec::None,
         score_warp: None,
         link_dev: None,
-        latent_z_policy: LatentZPolicy::default(),
+        latent_measure: LatentMeasureSpec::default(),
         residual: None,
         outer_start_levels: None,
         declared_latent_law: None,
@@ -532,7 +532,7 @@ fn bernoulli_marginal_slope_rejects_nonprobit_base_link() {
         frailty: FrailtySpec::None,
         score_warp: None,
         link_dev: None,
-        latent_z_policy: LatentZPolicy::default(),
+        latent_measure: LatentMeasureSpec::default(),
         residual: None,
         outer_start_levels: None,
         declared_latent_law: None,
@@ -847,36 +847,16 @@ fn flex_block_gradients_match_loglik_finite_differences() {
     }
 }
 
-#[test]
-fn latent_z_normalization_rejects_extreme_non_gaussian_scores() {
-    let z = array![0.0, 0.0, 0.0, 0.0, 10.0, -10.0];
-    let weights = Array1::from_elem(6, 1.0);
-    let strict_policy = LatentZPolicy {
-        check_mode: LatentZCheckMode::Strict,
-        ..LatentZPolicy::default()
-    };
-    let err =
-        standardize_latent_z_with_policy(&z, &weights, "bernoulli-marginal-slope", &strict_policy)
-            .expect_err("expected non-gaussian rejection");
-    assert!(err.contains("approximately latent N(0,1)"));
-}
-
 fn decide_latent_law(
     z: &Array1<f64>,
     weights: &Array1<f64>,
     latent_measure: LatentMeasureSpec,
     conditioning: Option<ArrayView2<'_, f64>>,
 ) -> Result<LatentMeasureDecision, String> {
-    let policy = LatentZPolicy {
-        check_mode: LatentZCheckMode::Off,
-        normalization: LatentZNormalizationMode::None,
-        latent_measure,
-        ..LatentZPolicy::default()
-    };
     build_latent_measure_decision(
         z,
         weights,
-        &policy,
+        latent_measure,
         conditioning,
         None,
         EmpiricalLatentMeasureSupport::Available,
@@ -1389,12 +1369,6 @@ fn a_conditional_shift_is_a_moving_law_by_default_and_location_scale_by_declarat
     // With the covariate as context the default fits the simplest admissible
     // location-scale arm first, carrying the certificate's candidates, and its local
     // arm tracks the conditional mean `0.8·c` across the span.
-    let policy = LatentZPolicy {
-        check_mode: LatentZCheckMode::Off,
-        normalization: LatentZNormalizationMode::None,
-        latent_measure: LatentMeasureSpec::Auto { grid_size: 5 },
-        ..LatentZPolicy::default()
-    };
     let context = estimated_latent_law::LocalLawContext {
         features: a_block.view(),
         feature_cols: vec![0],
@@ -1402,7 +1376,7 @@ fn a_conditional_shift_is_a_moving_law_by_default_and_location_scale_by_declarat
     let provisional = build_latent_measure_decision(
         &z,
         &weights,
-        &policy,
+        LatentMeasureSpec::Auto { grid_size: 5 },
         Some(a_block.view()),
         Some(&context),
         EmpiricalLatentMeasureSupport::Available,
