@@ -255,23 +255,6 @@ fn the_roughest_matern_kernel_has_no_ratio_at_a_center() {
 }
 
 #[test]
-fn collocation_matrices_are_finite_at_centers() {
-    let centers = array![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
-    let duchon = duchon_collocation(
-        centers.view(),
-        centers.view(),
-        0.5,
-        DuchonNullspaceOrder::Linear,
-        None,
-        2,
-        None,
-        &mut BasisWorkspace::default(),
-    )
-    .expect("the matrices");
-    assert!(duchon.d1.iter().chain(&duchon.d2).all(|v| v.is_finite()));
-}
-
-#[test]
 fn matern_penalties_have_mixed_derivatives_for_two_axes() {
     let data = array![[0.0, 0.0], [1.0, 0.2], [0.3, 1.1], [0.9, 0.8], [0.4, 0.5], [0.7, 0.1]];
     let spec = MaternBasisSpec {

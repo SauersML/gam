@@ -277,7 +277,11 @@ impl FixedDuchonBasis {
 }
 
 /// The derivative of `Π point[a]^exponents[a]` in `axes`.
-fn monomial_partial(exponents: &[usize], point: ArrayView1<'_, f64>, axes: &[usize]) -> f64 {
+pub(super) fn monomial_partial(
+    exponents: &[usize],
+    point: ArrayView1<'_, f64>,
+    axes: &[usize],
+) -> f64 {
     exponents
         .iter()
         .zip(point)

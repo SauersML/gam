@@ -477,24 +477,21 @@ fn build_duchon_basis_uncached(
     };
     // Each penalty has its own λ: the norm of the kernel (`Primary`), the slopes of the polynomials
     // (`DoublePenaltyNullspace`) and the lower orders.
+    let z = rotated(&radial_reparam);
     let mut candidates = duchon_native_penalty_candidates(
         &kernel,
-        &rotated(&radial_reparam),
+        &z,
         identifiability_transform.as_ref(),
         spectral_bending_penalty.as_ref(),
     )?;
     if spec.operator_penalties.any_active() {
         let count = (DUCHON_COLLOCATION_OVERSAMPLE * centers.nrows()).min(data.nrows());
         candidates.extend(duchon_operator_penalty_candidates(
+            &kernel,
             select_thin_plate_knots(data, count)?.view(),
-            centers.view(),
-            &spec.operator_penalties,
-            spec.power,
-            spec.nullspace_order,
-            aniso.is_some(),
+            &z,
             identifiability_transform.as_ref(),
-            radial_reparam.as_ref(),
-            workspace,
+            aniso.is_some(),
         )?);
     }
     let filtered = filter_penalty_candidates(candidates)?;

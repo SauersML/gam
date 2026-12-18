@@ -398,108 +398,65 @@ pub(crate) fn build_duchon_native_penalty_psi_derivatives_in_directions(
         .collect()
 }
 
-/// Farthest-point collocation points per basis center for the lower-order
-/// (mass / tension) operator penalties. The sample is space-filling over the
-/// data SUPPORT (density-blind — sparse and dense regions weighted alike, which
-/// is the regularization you want), `m = OVERSAMPLE·k` capped at `n`: dense
-/// enough to resolve the `k`-bump basis, independent of `n`.
+/// For each center this many points of the data's support carry the penalties on values and slopes.
+/// They are spread evenly, whatever the density of the rows, and enough to see what the columns do
+/// between the centers.
 pub(crate) const DUCHON_COLLOCATION_OVERSAMPLE: usize = 3;
 
-/// The lower orders of a Duchon spline without a length scale, as penalties on the function:
+/// The penalties on the values and the slopes of a Duchon spline without a length scale:
 ///   * `mass = Σ(f − f̄)²`, which leaves the mean free,
-///   * `tension = Σ‖∇f‖²`, or one `Σ(∂f/∂x_a)²` for each axis with `per_axis_relevance`, so that
-///     an axis without a signal gets flat by itself,
-///   * `stiffness = Σ‖∇²f‖²`.
+///   * `tension = Σ‖∇f‖²`, or `per_axis` one `Σ(∂f/∂x_a)²` for each, so that an axis without a
+///     signal gets flat by itself. A kernel that has no slope at its center has none.
 ///
-/// The sums run over `collocation_points`. An integral over all of space does not exist: the
-/// kernel `r^β` with `β = 4(p + s) − 2q − d` is positive on `Z` only if `β < 2p`, a derivative of
-/// order `q` at a center needs `β > d`, and convergence far away needs `d > 4p − 2q`. Together
-/// `p < q`, which `2p > q` excludes for `q ≤ 2`.
-///
-/// The distances are those without `aniso_log_scales`, which act on the kernel's own penalty alone.
-/// An order whose derivative the kernel does not have at a center is left out.
+/// The sums run over `points` and not over the centers alone, where they would miss what the
+/// columns do in between and explode. An integral over all of space does not exist: the kernel
+/// `r^β` with `β = 4(p + s) − 2q − d` is positive on `Z` only if `β < 2p`, a derivative of order `q`
+/// at a center needs `β > d`, and convergence far away needs `d > 4p − 2q`. Together `p < q`, and
+/// here `q ≤ 1 ≤ p`.
 pub(crate) fn duchon_operator_penalty_candidates(
-    collocation_points: ArrayView2<'_, f64>,
-    centers: ArrayView2<'_, f64>,
-    operator_penalties: &DuchonOperatorPenaltySpec,
-    power: f64,
-    nullspace_order: DuchonNullspaceOrder,
-    per_axis_relevance: bool,
+    kernel: &DuchonKernel,
+    points: ArrayView2<'_, f64>,
+    z: &Array2<f64>,
     identifiability_transform: Option<&Array2<f64>>,
-    radial_reparam: Option<&Array2<f64>>,
-    workspace: &mut BasisWorkspace,
+    per_axis: bool,
 ) -> Result<Vec<PenaltyCandidate>, BasisError> {
-    let dim = centers.ncols();
-    let smoothness = 2.0 * (duchon_p_from_nullspace_order(nullspace_order) as f64 + power);
-    let wanted = |penalty: &OperatorPenaltySpec, order: usize| {
-        matches!(penalty, OperatorPenaltySpec::Active { .. })
-            && (order == 0 || smoothness > (dim + order) as f64)
+    let of_the_term = |columns: Array2<f64>| match identifiability_transform {
+        Some(transform) => fast_ab(&columns, transform),
+        None => columns,
     };
-    let mass = wanted(&operator_penalties.mass, 0);
-    let tension = wanted(&operator_penalties.tension, 1);
-    let stiffness = wanted(&operator_penalties.stiffness, 2);
-    if !mass && !tension && !stiffness {
-        return Ok(Vec::new());
-    }
-    let operators = duchon_collocation(
-        centers,
-        collocation_points,
-        power,
-        nullspace_order,
-        identifiability_transform,
-        if stiffness { 2 } else { usize::from(tension) },
-        radial_reparam,
-        workspace,
-    )?;
     let sum_of_squares = |factor: Array2<f64>, source: PenaltySource| {
         let quadratic = ConstructiveQuadratic::from_energy_factor(factor, "Duchon operator")?;
         normalize_constructive_penalty_candidate(quadratic, source)
     };
-    let mut candidates = Vec::new();
-    if mass {
-        let deviations = centered_columns(&operators.d0);
-        candidates.push(sum_of_squares(deviations, PenaltySource::OperatorMass)?);
-    }
-    if tension && !per_axis_relevance {
-        candidates.push(sum_of_squares(operators.d1.clone(), PenaltySource::OperatorTension)?);
-    }
-    if stiffness {
-        candidates.push(sum_of_squares(operators.d2, PenaltySource::OperatorStiffness)?);
-    }
-    if tension && per_axis_relevance {
-        for axis in 0..dim {
-            candidates.push(duchon_axis_relevance_candidate(&operators.d1, dim, axis)?);
+    let values = of_the_term(kernel.design(points, z)?);
+    let mut candidates =
+        vec![sum_of_squares(centered_columns(&values), PenaltySource::OperatorMass)?];
+    if let Some(slopes) = kernel.slopes(points, z)?.map(of_the_term) {
+        if per_axis {
+            for axis in 0..points.ncols() {
+                candidates.push(duchon_axis_relevance_candidate(&slopes, points.ncols(), axis)?);
+            }
+        } else {
+            candidates.push(sum_of_squares(slopes, PenaltySource::OperatorTension)?);
         }
     }
     Ok(candidates)
 }
 
-/// Axis `a`'s relevance penalty `Σ(∂f/∂x_a)²`, emitted from its collocation
-/// factor.
+/// `Σ(∂f/∂x_a)²` for one axis, whose rows in `slopes` are `a, a + dim, a + 2·dim, …`.
 ///
-/// `D1` rows are indexed `collocation_i · dim + axis`, so axis `a` owns the
-/// strided row set `a, a+dim, a+2·dim, …`. That slice `D_a` is the
-/// density-blind support quadrature factor of `∫(∂f/∂x_a)²` in the final
-/// β-basis, so the block is `D_aᵀD_a` by construction and its rank is the
-/// factor's.
-///
-/// Forming the Gram first and passing it through
-/// `ConstructiveQuadratic::try_from_dense_psd` dropped every mode below that
-/// bridge's `dim·1e-10·λ_max` cutoff, which is a topology decision relative to
-/// the spectrum. On the #2735 stress term each axis's factor
-/// resolved 494 modes, and so did its Gram, but the bridge kept 488 or 483
-/// (axis 1: 484). The kept count then flipped 484 ↔ 483 as ℓ moved by 0.4%,
-/// because λ₄₈₃/λ_max went 5.057e-8 → 4.958e-8 across the 5.000e-8 cutoff, and
-/// every trial on the short side was refused at the frozen rank.
+/// It is made of those rows and not of their Gram matrix. `ConstructiveQuadratic::try_from_dense_psd`
+/// drops the modes of a Gram matrix below a part of the largest, and their number changed with the
+/// length scale: at 0.4% less it was 483 and not 484, and the fit refused the step (#2735).
 fn duchon_axis_relevance_candidate(
-    d1: &Array2<f64>,
+    slopes: &Array2<f64>,
     dim: usize,
     axis: usize,
 ) -> Result<PenaltyCandidate, BasisError> {
-    let d1_axis = d1.slice(s![axis..; dim, ..]).to_owned();
+    let along = slopes.slice(s![axis..; dim, ..]).to_owned();
     normalize_constructive_penalty_candidate(
         ConstructiveQuadratic::from_energy_factor(
-            d1_axis,
+            along,
             "Duchon operator per-axis relevance penalty",
         )?,
         PenaltySource::OperatorRelevance { axis },
