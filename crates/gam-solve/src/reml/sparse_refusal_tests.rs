@@ -79,6 +79,34 @@ fn a_factor_of_many_levels_beside_a_smooth_goes_to_the_sparse_route() {
     assert!(matches!(decision.geometry, RemlGeometry::SparseExactSpd), "{}", decision.basis());
 }
 
+/// Two events in 64 rows, so that directions are integrated. They are chosen from the Hessian, which
+/// a sparse fit holds only as its factor. The columns differ in size, so that no two directions tie.
+#[test]
+fn few_events_have_one_criterion_on_the_sparse_and_the_dense_route_2748() {
+    let x = Array2::from_shape_fn((2 * LEVELS, LEVELS), |(row, level)| {
+        if row % LEVELS == level { 1.0 + level as f64 / LEVELS as f64 } else { 0.0 }
+    });
+    let y = Array1::from_shape_fn(2 * LEVELS, |row| f64::from(u8::from(row == 3 || row == 20)));
+    let logit = InverseLink::Standard(StandardLink::Logit);
+    let binomial = LikelihoodSpec::new(ResponseFamily::Binomial, logit);
+    let penalties = vec![(BlockwisePenalty::new(0..LEVELS, Array2::eye(LEVELS)), 0)];
+    let sparse =
+        CriterionFixture { sparse: true, ..CriterionFixture::new(x, y, penalties, binomial) };
+    let dense = CriterionFixture { sparse: false, ..sparse.clone() };
+    let [sparse, dense] = [(&sparse, true), (&dense, false)].map(|(fit, on_the_factor)| {
+        let state = fit.state();
+        let route = evaluated(&state).expect("a mode").geometry.geometry;
+        assert_eq!(matches!(route, RemlGeometry::SparseExactSpd), on_the_factor);
+        let order = crate::rho_optimizer::OuterEvalOrder::ValueGradientHessian;
+        let read = state.compute_outer_eval_with_order(&array![0.0], order).expect("a criterion");
+        assert!(state.integrates_directions(), "no direction is integrated");
+        [read.cost, read.gradient[0], read.hessian.expect("a Hessian")[[0, 0]]]
+    });
+    for (sparse, dense) in sparse.into_iter().zip(dense) {
+        assert!((sparse - dense).abs() < 1e-7 * (1.0 + dense.abs()), "{sparse} against {dense}");
+    }
+}
+
 #[test]
 fn a_sparse_mode_is_the_exact_one_and_the_dense_route_agrees() {
     let fit = levels();

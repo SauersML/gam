@@ -222,8 +222,12 @@ impl<'a> RemlState<'a> {
                 (raw.clone(), vectors, left_out)
             }
             None => {
-                let hessian = bundle.h_total.as_ref();
-                let symmetric = (hessian + &hessian.t()) * 0.5;
+                // A sparse bundle holds no dense Hessian, only the factor its criterion is priced on.
+                let hessian = match &bundle.sparse_exact {
+                    Some(sparse) => Arc::new(sparse.factor.assemble_dense()),
+                    None => Arc::clone(&bundle.h_total),
+                };
+                let symmetric = (&*hessian + &hessian.t()) * 0.5;
                 let (values, vectors) = symmetric.eigh(Side::Lower).map_err(|error| {
                     EstimationError::InvalidInput(format!("the eigenpairs of the Hessian: {error}"))
                 })?;
