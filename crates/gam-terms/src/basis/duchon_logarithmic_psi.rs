@@ -24,8 +24,8 @@ impl DuchonLogarithmicPsiCorrection {
     ) -> Option<Arc<Self>> {
         let coefficients = Self::coefficients(kind)?;
         Some(Arc::new(Self {
-            data: shared_owned_data_matrix_from_view(data),
-            centers: shared_owned_centers_matrix_from_view(centers),
+            data: Arc::new(data.to_owned()),
+            centers: Arc::new(centers.to_owned()),
             metric: centered_aniso_metric_weights(eta),
             coefficients,
         }))
@@ -74,27 +74,21 @@ impl DuchonLogarithmicPsiCorrection {
 }
 
 impl ImplicitDesignPsiDerivative {
-    fn with_logarithmic_correction(
-        mut self,
-        correction: Option<Arc<DuchonLogarithmicPsiCorrection>>,
-    ) -> Self {
-        self.logarithmic_correction = correction;
-        self
-    }
-
+    /// Adds the missing jets, of a first derivative for the centers and of a second one for the
+    /// columns.
     fn add_logarithmic_correction(
         &self,
-        key: ProjectedJetKey,
+        derivative: PsiDerivative,
         rows: std::ops::Range<usize>,
         matrix: &mut Array2<f64>,
     ) {
         let Some(correction) = self.logarithmic_correction.as_ref() else {
             return;
         };
-        let mut raw = Array2::<f64>::zeros((rows.len(), self.n_knots));
-        let mut components = vec![0.0; self.n_axes];
+        let mut raw = Array2::<f64>::zeros((rows.len(), self.centers));
+        let mut components = vec![0.0; self.n_axes()];
         for (local, row) in rows.enumerate() {
-            for center in 0..self.n_knots {
+            for center in 0..self.centers {
                 for (axis, component) in components.iter_mut().enumerate() {
                     let displacement =
                         correction.data[[row, axis]] - correction.centers[[center, axis]];
@@ -107,71 +101,52 @@ impl ImplicitDesignPsiDerivative {
                     continue;
                 }
                 let (value, radial) = correction.radial(r2);
-                let scalar = match key {
-                    ProjectedJetKey::FirstRaw(_) => value,
-                    ProjectedJetKey::SecondDiagonal(axis) => {
-                        2.0 * (radial * components[axis] + self.effective_share(axis) * value)
-                    }
-                    ProjectedJetKey::SecondCross(a, b) => {
+                let scalar = match derivative {
+                    PsiDerivative::First(_) => value,
+                    PsiDerivative::Second(a, b) => {
                         radial * (components[a] + components[b])
-                            + value * (self.effective_share(a) + self.effective_share(b))
+                            + value * (self.share[a] + self.share[b])
                     }
                 };
-                raw[[local, center]] = self.chart_scale * scalar / self.n_axes as f64;
+                raw[[local, center]] = self.amplitude * scalar / self.n_axes() as f64;
             }
         }
-        match key {
-            ProjectedJetKey::FirstRaw(_) => *matrix += &raw,
-            ProjectedJetKey::SecondDiagonal(_) | ProjectedJetKey::SecondCross(_, _) => {
-                *matrix += &self.project_matrix_rows(raw);
-            }
-        }
-    }
-
-    fn logarithmic_jet_chunk(
-        &self,
-        key: ProjectedJetKey,
-        rows: std::ops::Range<usize>,
-    ) -> Result<Array2<f64>, BasisError> {
-        match key {
-            ProjectedJetKey::FirstRaw(axis) => self.row_chunk_first_raw(axis, rows),
-            ProjectedJetKey::SecondDiagonal(axis) => self.row_chunk_second_diag(axis, rows),
-            ProjectedJetKey::SecondCross(a, b) => self.row_chunk_second_cross(a, b, rows),
-        }
+        *matrix += &match derivative {
+            PsiDerivative::First(_) => raw,
+            PsiDerivative::Second(..) => self.to_columns(raw),
+        };
     }
 
     fn logarithmic_transpose(
         &self,
-        key: ProjectedJetKey,
+        derivative: PsiDerivative,
         v: &ArrayView1<f64>,
     ) -> Result<Array1<f64>, BasisError> {
-        assert_eq!(v.len(), self.n);
-        let width = match key {
-            ProjectedJetKey::FirstRaw(_) => self.n_knots,
-            _ => self.p_out(),
-        };
-        let mut result = Array1::<f64>::zeros(width);
-        for start in (0..self.n).step_by(IMPLICIT_MATVEC_CHUNK_SIZE) {
-            let end = (start + IMPLICIT_MATVEC_CHUNK_SIZE).min(self.n);
-            result += &self
-                .logarithmic_jet_chunk(key, start..end)?
-                .t()
-                .dot(&v.slice(ndarray::s![start..end]));
+        assert_eq!(v.len(), self.rows);
+        let is_first = matches!(derivative, PsiDerivative::First(_));
+        let mut result = Array1::zeros(if is_first { self.centers } else { self.p_out() });
+        for start in (0..self.rows).step_by(PRODUCT_ROWS) {
+            let end = (start + PRODUCT_ROWS).min(self.rows);
+            let chunk = self.corrected_rows(derivative, start..end)?;
+            result += &chunk.t().dot(&v.slice(s![start..end]));
         }
-        Ok(result)
+        Ok(if is_first { self.row_to_columns(result) } else { result })
     }
 
     fn logarithmic_forward(
         &self,
-        key: ProjectedJetKey,
+        derivative: PsiDerivative,
         u: &ArrayView1<f64>,
     ) -> Result<Array1<f64>, BasisError> {
-        let mut result = Array1::<f64>::zeros(self.n);
-        for start in (0..self.n).step_by(IMPLICIT_MATVEC_CHUNK_SIZE) {
-            let end = (start + IMPLICIT_MATVEC_CHUNK_SIZE).min(self.n);
-            result
-                .slice_mut(ndarray::s![start..end])
-                .assign(&self.logarithmic_jet_chunk(key, start..end)?.dot(u));
+        let u = match derivative {
+            PsiDerivative::First(_) => self.to_centers(u),
+            PsiDerivative::Second(..) => u.to_owned(),
+        };
+        let mut result = Array1::<f64>::zeros(self.rows);
+        for start in (0..self.rows).step_by(PRODUCT_ROWS) {
+            let end = (start + PRODUCT_ROWS).min(self.rows);
+            let chunk = self.corrected_rows(derivative, start..end)?;
+            result.slice_mut(s![start..end]).assign(&chunk.dot(&u));
         }
         Ok(result)
     }
