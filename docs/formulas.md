@@ -160,9 +160,9 @@ for formula in ["y ~ s(x, k=12)", "y ~ s(x)"]:
 ```
 
 `te`, `cyclic`, `fs`, `sz` and `sphere` grow by themselves too, as do
-thin-plate and Duchon smooths of up to three variables. With `by=site`, each level
+thin-plate, Duchon and Matérn smooths of up to three variables. With `by=site`, each level
 gets the size that its own rows need. These do not grow: anything with an explicit
-size, `matern`, `mjs`, and larger radial smooths. Check those, and raise `k` when the
+size, `mjs`, and larger radial smooths. Check those, and raise `k` when the
 p-value is small.
 
 ### Shape constraints {#shape-constrained-smooths}

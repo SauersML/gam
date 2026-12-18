@@ -150,10 +150,12 @@ fn radial_center_strategy_any(basis: &SmoothBasisSpec) -> Option<(&CenterStrateg
         B::Sphere { feature_cols, spec } if matches!(spec.method, SphereMethod::Wahba) => {
             Some((&spec.center_strategy, feature_cols.as_slice()))
         }
-        // Matérn's learned range changes both its basin and its realized
-        // kernel rank as centers move; it has no validated saturation
-        // contract, so the resolution loop does not claim it. A measure-jet
-        // moves every center to the middle of the rows nearest to it, so more
+        // Each size has the length that suits it best. Its evidence is still that of one prior on
+        // the same rows, because a Matérn smooth leaves no function unpenalized.
+        B::Matern {
+            feature_cols, spec, ..
+        } => Some((&spec.center_strategy, feature_cols.as_slice())),
+        // A measure-jet moves every center to the middle of the rows nearest to it, so more
         // centers move the ones it has and no size contains a smaller one.
         _ => None,
     }
@@ -168,6 +170,9 @@ fn radial_center_strategy_mut(
             feature_cols, spec, ..
         } => Some((&mut spec.center_strategy, feature_cols.clone())),
         B::Duchon {
+            feature_cols, spec, ..
+        } => Some((&mut spec.center_strategy, feature_cols.clone())),
+        B::Matern {
             feature_cols, spec, ..
         } => Some((&mut spec.center_strategy, feature_cols.clone())),
         B::ConstantCurvature { feature_cols, spec } => {
@@ -510,8 +515,8 @@ const SCORED_SPLINE_START: usize = 7;
 ///   smallest group's covariate resolution;
 /// * radial centers: the polynomial null space plus the penalized resolution
 ///   rank of the minimal embedding order (a 1-D Duchon also at least the pilot
-///   `s(x)`, #1867); a 1-D thin-plate or curvature smooth starts at its
-///   formula default;
+///   `s(x)`, #1867); a Matérn smooth and a 1-D thin-plate or curvature smooth
+///   start at their formula default;
 /// * Wahba sphere centers: the constant plus the order-`m` rank on the 2-D
 ///   sphere;
 /// * harmonic degree: the least degree whose span holds the order-`m` rank.

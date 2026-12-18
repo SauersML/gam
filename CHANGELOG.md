@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **A default `matern(x, z)` has as many centers as its surface needs.** It kept its first size, 14 for
+  300 rows, where `duchon(x, z)` and `s(x, z)` grow. On one period of a sine wave across a cosine, with a
+  noise of 0.15, its error was 0.14, three times that of `duchon(x, z)`. It now doubles its centers while its
+  residuals follow the ones it would add and the evidence is better with them, in up to three
+  variables. `centers=` still sets the number.
 - **`sample()` draws from the exact posterior of a competing-risks model.** The default and the Weibull
   survival models did so with one event type and drew from a normal approximation with several. The
   types are independent given the smoothing, so each now has its own run of the same sampler, and
