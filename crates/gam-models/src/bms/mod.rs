@@ -3701,7 +3701,6 @@ pub(super) const BMS_ROW_PRIMARY_HESSIAN_GLOBAL_FRACTION_DEN: u64 = 2;
 pub(crate) mod block_specs;
 pub mod conditional_score_covariance;
 pub(crate) mod estimated_latent_law;
-mod axis_rows;
 pub(crate) mod exact_eval_cache;
 mod expected_information;
 pub(crate) mod family;
@@ -4097,8 +4096,6 @@ mod local_law_replay_2929_tests;
 mod multistart_member_2359_tests;
 #[cfg(test)]
 mod normal_screen_2926_tests;
-#[cfg(test)]
-mod psi_axis_contractions_979_tests;
 #[cfg(test)]
 mod residual_score_zeta_2985_tests;
 #[cfg(test)]

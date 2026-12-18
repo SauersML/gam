@@ -435,34 +435,6 @@ fn rigid_standard_normal_generated_full_tensors_match_tower_oracle_932() {
     }
 }
 
-/// Build a tiny synthetic rigid-probit family with `n` rows. The marginal
-/// and slope blocks each carry a single all-ones column so the
-/// per-row eta is simply the scalar block beta. No flex deviations are
-/// active, so `log_likelihood_only` takes the closed-form rigid path.
-fn make_rigid_test_family(n: usize) -> BernoulliMarginalSlopeFamily {
-    let y: Array1<f64> =
-        Array1::from_iter((0..n).map(|i| if (i * 31 + 7) % 5 >= 3 { 1.0 } else { 0.0 }));
-    let weights: Array1<f64> =
-        Array1::from_iter((0..n).map(|i| 0.5 + ((i * 13 + 4) % 7) as f64 * 0.1));
-    let z: Array1<f64> = Array1::from_iter(
-        (0..n).map(|i| -1.5 + 3.0 * (((i * 17 + 5) % n) as f64 + 0.5) / (n as f64)),
-    );
-    let ones_col = Array2::from_shape_fn((n, 1), |_| 1.0);
-    test_family_with_dense_designs(y, weights, z, ones_col.clone(), ones_col)
-}
-
-/// The largest `|a - b| / max(|b|, 1)`, or NaN if any entry is NaN.
-fn rel_diff<D: ndarray::Dimension>(
-    a: &ndarray::Array<f64, D>,
-    b: &ndarray::Array<f64, D>,
-) -> f64 {
-    assert_eq!(a.shape(), b.shape());
-    a.iter().zip(b).fold(0.0, |max, (a, b)| {
-        let gap = (a - b).abs() / b.abs().max(1.0);
-        if gap.is_nan() || gap > max { gap } else { max }
-    })
-}
-
 fn build_test_link_deviation_block_from_seed(
     seed: &Array1<f64>,
     cfg: &DeviationBlockConfig,
@@ -1359,19 +1331,4 @@ fn a_standard_normal_score_passes_the_gaussian_declaration() {
         rigid_intercept_from_marginal(target_q, slope, scale),
         target_q * (1.0 + (scale * slope).powi(2)).sqrt()
     );
-}
-
-/// `make_rigid_test_family` with one varying column in each design, so the
-/// linear predictors differ between rows.
-fn make_block_psi_test_family(n: usize) -> BernoulliMarginalSlopeFamily {
-    let column = |low: f64, width: f64, step: usize, shift: usize| {
-        dense_design(Array2::from_shape_fn((n, 1), |(i, _)| {
-            low + width * ((i * step + shift) % n) as f64 / n as f64
-        }))
-    };
-    BernoulliMarginalSlopeFamily {
-        marginal_design: column(0.3, 0.4, 29, 11),
-        slope_design: column(0.2, 0.5, 37, 9),
-        ..make_rigid_test_family(n)
-    }
 }

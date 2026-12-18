@@ -904,77 +904,6 @@ pub(crate) fn signed_probit_neglog_unary_stack(signed_margin: f64, weight: f64) 
     ]
 }
 
-#[inline]
-pub(super) fn signed_probit_neglog_unary_stack_fifth(signed_margin: f64, weight: f64) -> [f64; 6] {
-    if weight == 0.0 || signed_margin == f64::INFINITY {
-        return [0.0; 6];
-    }
-    gam_math::probability::normal_logcdf_derivatives_through_fifth(signed_margin)
-        .map(|derivative| -weight * derivative)
-}
-
-// The fifth Bell remainder of a unary function composed with an implicit
-// intercept whose derivatives through order four are already known. This
-// polynomial has no fifth coefficient: the missing intercept derivative enters
-// the constraint linearly through F_a and is solved analytically by the caller.
-row_program! {
-    fn implicit_fourth_polynomial(q, g;
-        a10, a01, a20, a11, a02, a30, a21, a12, a03,
-        a40, a31, a22, a13, a04, f0, f1, f2, f3, f4, f5
-    )
-    emit [fifth];
-    leaves { supplied_function => supplied }
-    witnesses [];
-    {
-        let q2 = mul(q, q);
-        let q3 = mul(q2, q);
-        let q4 = mul(q3, q);
-        let g2 = mul(g, g);
-        let g3 = mul(g2, g);
-        let g4 = mul(g3, g);
-        let linear = add(scale(q, a10), scale(g, a01));
-        let quadratic = add(add(scale(q2, a20), scale(mul(q, g), a11)), scale(g2, a02));
-        let cubic = add(add(scale(q3, a30), scale(mul(q2, g), a21)),
-            add(scale(mul(q, g2), a12), scale(g3, a03)));
-        let quartic = add(add(scale(q4, a40), scale(mul(q3, g), a31)),
-            add(scale(mul(q2, g2), a22), add(scale(mul(q, g3), a13), scale(g4, a04))));
-        let polynomial = add(add(linear, quadratic), add(cubic, quartic));
-        return compose(supplied_function, polynomial, f0, f1, f2, f3, f4, f5);
-    }
-}
-
-pub(super) fn implicit_intercept_fifth_composition(
-    intercept: &gam_math::jet_tower::Tower4<2>,
-    slope_coefficient: f64,
-    stack: [f64; 6],
-) -> [[[[[f64; 2]; 2]; 2]; 2]; 2] {
-    let a = intercept;
-    implicit_fourth_polynomial_fifth_full(
-        0.0,
-        0.0,
-        a.g[0],
-        a.g[1] + slope_coefficient,
-        a.h[0][0] / 2.0,
-        a.h[0][1],
-        a.h[1][1] / 2.0,
-        a.t3[0][0][0] / 6.0,
-        a.t3[0][0][1] / 2.0,
-        a.t3[0][1][1] / 2.0,
-        a.t3[1][1][1] / 6.0,
-        a.t4[0][0][0][0] / 24.0,
-        a.t4[0][0][0][1] / 6.0,
-        a.t4[0][0][1][1] / 4.0,
-        a.t4[0][1][1][1] / 6.0,
-        a.t4[1][1][1][1] / 24.0,
-        stack[0],
-        stack[1],
-        stack[2],
-        stack[3],
-        stack[4],
-        stack[5],
-    )
-}
-
 /// The OBSERVED slope `b = s·g`. Identity in `g`, exactly as in the survival
 /// family — see `survival::marginal_slope::row_math::rigid_observed_slope` for
 /// why the block's former `logslope` name was the thing that was wrong here
@@ -1594,15 +1523,6 @@ fn rigid_observed_scale_stack(observed_slope: f64) -> [f64; 5] {
     ]
 }
 
-#[inline(always)]
-fn rigid_observed_scale_stack_fifth(observed_slope: f64) -> [f64; 6] {
-    let d = rigid_observed_scale_stack(observed_slope);
-    let inverse = d[0].recip();
-    let fifth =
-        15.0 * observed_slope * (3.0 - 4.0 * observed_slope * observed_slope) * inverse.powi(9);
-    [d[0], d[1], d[2], d[3], d[4], fifth]
-}
-
 row_program! {
     fn rigid_standard_normal_program(
         marginal_eta,
@@ -1617,13 +1537,13 @@ row_program! {
         outcome_sign: sign,
         weight
     )
-    emit [generic, order2, fifth, full];
+    emit [generic, order2, full];
     leaves {
         // The marginal-link stack `[q, q1, q2, q3, q4]` is supplied: the map's
         // constructor evaluated it at the same `eta` the program composes at.
         supplied_link => supplied,
-        observed_scale => rigid_observed_scale_stack => rigid_observed_scale_stack_fifth,
-        signed_probit => signed_probit_neglog_unary_stack => signed_probit_neglog_unary_stack_fifth,
+        observed_scale => rigid_observed_scale_stack,
+        signed_probit => signed_probit_neglog_unary_stack,
     }
     // The signed margin is the one intermediate a caller must inspect (a NaN or
     // `-inf` margin is a domain error, not a curvature to erase), so the program
@@ -1637,8 +1557,7 @@ row_program! {
             marginal_q1,
             marginal_q2,
             marginal_q3,
-            marginal_q4,
-            0.0
+            marginal_q4
         );
         let observed_slope = scale(slope, probit_scale);
         let observed_scale_value = compose(observed_scale, observed_slope);
@@ -2089,44 +2008,6 @@ pub(super) fn rigid_standard_normal_fourth_full(
     ))
 }
 
-/// Fifth likelihood derivatives for the third observed-information drift.
-/// The row compiler evaluates the six distinct symmetric components as scalar
-/// expressions; no runtime differentiation or fifth-order tensor arithmetic is
-/// used to evaluate the row.
-pub(super) fn rigid_standard_normal_fifth_full(
-    marginal: BernoulliMarginalLinkMap,
-    g: f64,
-    z: f64,
-    y: f64,
-    w: f64,
-    probit_scale: f64,
-) -> Result<[[[[[f64; 2]; 2]; 2]; 2]; 2], String> {
-    if w == 0.0 {
-        return Ok([[[[[0.0; 2]; 2]; 2]; 2]; 2]);
-    }
-    let outcome_sign = 2.0 * y - 1.0;
-    let signed_margin =
-        outcome_sign * marginal_slope_standard_normal_scalar_eta(marginal.q, g, z, probit_scale);
-    if !(signed_margin > f64::NEG_INFINITY) {
-        return Err(format!(
-            "non-finite signed margin in rigid probit fifth derivative: {signed_margin}"
-        ));
-    }
-    Ok(rigid_standard_normal_program_fifth_full(
-        marginal.eta_value(),
-        g,
-        marginal.q,
-        marginal.q1,
-        marginal.q2,
-        marginal.q3,
-        marginal.q4,
-        probit_scale,
-        z,
-        outcome_sign,
-        w,
-    ))
-}
-
 /// Contract a symmetric 4-tensor on its last two indices with two
 /// primary-space directions `u = (u_eta, u_g)` and `v = (v_eta, v_g)`,
 /// producing the symmetric 2×2 matrix the outer-Hessian pipeline expects:
@@ -2351,56 +2232,6 @@ mod jet_tower_oracle_tests {
     use super::*;
 
     use crate::bms::test_support::rigid_standard_normal_tower;
-
-    #[test]
-    fn rigid_fifth_tensor_matches_derivative_of_fourth_979() {
-        let link = InverseLink::Standard(gam_problem::StandardLink::Probit);
-        for (eta, slope, z, y, weight) in [
-            (0.3, 0.2, 0.4, 1.0, 1.0),
-            (-0.7, -0.5, -1.1, 0.0, 0.8),
-            (-3.0, 0.7, -0.5, 1.0, 1.4),
-            (2.5, -1.0, 0.8, 0.0, 0.6),
-        ] {
-            let marginal = bernoulli_marginal_link_map(&link, eta).unwrap();
-            let fifth =
-                rigid_standard_normal_fifth_full(marginal, slope, z, y, weight, 0.8).unwrap();
-            for axis in 0..2 {
-                let h = 2.0e-5;
-                let mut plus = [eta, slope];
-                let mut minus = plus;
-                plus[axis] += h;
-                minus[axis] -= h;
-                let eval = |point: [f64; 2]| {
-                    rigid_standard_normal_fourth_full(
-                        bernoulli_marginal_link_map(&link, point[0]).unwrap(),
-                        point[1],
-                        z,
-                        y,
-                        weight,
-                        0.8,
-                    )
-                    .unwrap()
-                };
-                let fp = eval(plus);
-                let fm = eval(minus);
-                for a in 0..2 {
-                    for b in 0..2 {
-                        for c in 0..2 {
-                            for d in 0..2 {
-                                let fd = (fp[a][b][c][d] - fm[a][b][c][d]) / (2.0 * h);
-                                let exact = fifth[a][b][c][d][axis];
-                                let band = 2.0e-7 * (1.0 + fd.abs());
-                                assert!(
-                                    (fd - exact).abs() < band,
-                                    "eta={eta} slope={slope} axes={a}{b}{c}{d}{axis}: exact={exact} fd={fd}"
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
 
     #[test]
     fn signed_probit_stack_preserves_extreme_tail_derivatives_and_weight_sign() {

@@ -360,17 +360,14 @@ impl JeffreysHphiDriftBase {
         Self::closed(drift * -0.5, "second completion drift")
     }
 
-    /// `∂_u ∇Φ` at fixed coefficients, from `∂_u I` and `{∂_u D I[e_a]}`. Without the axes it is
-    /// the part `∂_u I` gives, for a caller that contracts the axes itself.
+    /// `∂_u ∇Φ` at fixed coefficients, from `∂_u I` and `{∂_u D I[e_a]}`.
     pub fn explicit_score(
         &self,
         information: &Array2<f64>,
-        axes: Option<&JeffreysRotatedAxes>,
+        axes: &JeffreysRotatedAxes,
     ) -> Result<Array1<f64>, String> {
-        let mut score = self.weighted.dot(&vectorized(&self.rotated(information)?));
-        if let Some(axes) = axes {
-            score += &axes.rows.dot(&vectorized(&self.kernel()));
-        }
+        let score = self.weighted.dot(&vectorized(&self.rotated(information)?))
+            + axes.rows.dot(&vectorized(&self.kernel()));
         finite(score * 0.5, "explicit score")
     }
 
