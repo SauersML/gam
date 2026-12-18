@@ -2734,6 +2734,42 @@ fn a_categorical_column_is_refused_as_a_numeric_coordinate() {
     }
 }
 
+/// `s(x, by=g)` and `g:x` multiply by a number. Beside `group(g)` they may mean a curve and a
+/// slope per level, so the formula has to say which. A factor of numbers alone says too little.
+#[test]
+fn numbers_that_are_also_a_group_multiply_nothing() {
+    let data = |levels: &'static [&'static str]| {
+        let rows = (0..60).map(|i| vec![i as f64 / 59.0, (i % 3) as f64, (i as f64).cos()]);
+        mixed_dataset(&[("x", &[]), ("g", levels), ("y", &[])], rows.collect())
+    };
+    let (numbers, labels) = (data(&[]), data(&["1", "2", "3"]));
+    for (terms, term, group) in [
+        ("s(x, by=g) + group(g)", "`s(x, by=g)`", "group(g)"),
+        ("x + g:x + factor(g)", "`g:x`", "factor(g)"),
+        ("g*x + group(g)", "`g:x`", "group(g)"),
+    ] {
+        let formula = format!("y ~ {terms}");
+        let error = formula_error(&formula, &numbers);
+        for part in ["`g` is a column of numbers", term, group, "levels of `g` as text"] {
+            assert!(error.contains(part), "{terms}, {part}: {error}");
+        }
+    }
+    for (terms, data) in [
+        ("s(x, by=g) + group(g)", &labels),
+        ("x + g:x + factor(g)", &labels),
+        ("s(x, by=g)", &numbers),
+        ("g*x", &numbers),
+        ("g + group(g)", &numbers),
+    ] {
+        build_formula(&format!("y ~ {terms}"), data);
+    }
+    for (term, place) in [("fs(x, g)", "second"), ("sz(g, x)", "first")] {
+        let error = formula_error(&format!("y ~ {term}"), &numbers);
+        let advice = format!("Write the group {place}, and add group(g)");
+        assert!(error.contains(&advice), "{term}: {error}");
+    }
+}
+
 /// One stray text makes a column of numbers categorical: the error says where it is.
 #[test]
 fn a_stray_string_in_a_numeric_column_is_reported_with_its_row() {

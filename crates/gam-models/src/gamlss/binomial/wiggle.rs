@@ -346,6 +346,18 @@ impl ChannelRowFamily<6> for BinomialLocationScaleWiggleFamily {
     ) -> Result<LikelihoodRows<BinomialLsWiggleRow>, String> {
         self.likelihood_rows_over(&self.core(block_states)?, block_states, directions)
     }
+
+    /// The expected information. The observed one grows on saturated misclassified rows exactly
+    /// where the expected one collapses and the prior must act (gam#1020).
+    fn jeffreys_information(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        directions: usize,
+    ) -> Result<Box<dyn JeffreysInformation>, String> {
+        let designs = likelihood_rows::predictor_designs(self, specs)?;
+        self.information_rows(block_states, directions)?.information::<6>(&designs)
+    }
 }
 
 #[cfg(test)]

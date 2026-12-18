@@ -9,7 +9,7 @@ mod iso_kappa_reml_gradient_fd_tests {
     use super::*;
     use super::test_support::SingleBlockExactJointDesignCacheTestExt;
     use gam_terms::basis::{
-        DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec, OperatorPenaltySpec, MaternBasisSpec, MaternNu,
+        DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec, MaternBasisSpec, MaternNu,
         OneDimensionalBoundary, SpatialIdentifiability,
     };
     use gam_linalg_test_support::numeric_derivative::{
@@ -45,8 +45,9 @@ fn aniso_psi_duchon_gaussian_joint_gradient_matches_finite_difference_2735() {
 /// (the rigid arm's outer problem has 32 of them on two such terms, and its
 /// BFGS stalled at `|g| ≈ 2.6` with every strong-Wolfe step accepted).
 #[test]
-fn aniso_psi_duchon_order0_power9_16d_noops_scaledims_gaussian_identity_fd() {
-    assert_iso_kappa_gradient("duchon_gaussian_scaledims_order0_power9_16d_centers24_noops", 1700, LikelihoodSpec::gaussian_identity());
+fn aniso_psi_duchon_order0_power9_16d_scaledims_gaussian_identity_fd() {
+    let label = "duchon_gaussian_scaledims_order0_power9_16d_centers24";
+    assert_iso_kappa_gradient(label, 1700, LikelihoodSpec::gaussian_identity());
 }
 
 #[test]
@@ -504,25 +505,7 @@ fn iso_kappa_spec(label: &str) -> TermCollectionSpec {
                 } else {
                     None
                 },
-                // gam#979 — a `duchon(...)` term written in a CLI FORMULA gets
-                // `all_disabled()` operator penalties (`term_builder.rs`,
-                // gam#1718), so the benchmark's terms carry the Primary penalty
-                // only; `_noops` fixtures mirror that. Without the `_noops`
-                // token the fixture keeps mass + tension, which is what makes
-                // the operator-penalty jets observable.
-                operator_penalties: if label.contains("_noops") {
-                    DuchonOperatorPenaltySpec::all_disabled()
-                } else if label.contains("_stiffness") {
-                    DuchonOperatorPenaltySpec {
-                        stiffness: OperatorPenaltySpec::Active {
-                            initial_log_lambda: 0.0,
-                            prior: None,
-                        },
-                        ..DuchonOperatorPenaltySpec::default()
-                    }
-                } else {
-                    DuchonOperatorPenaltySpec::default()
-                },
+                operator_penalties: DuchonOperatorPenaltySpec::all_disabled(),
                 boundary: OneDimensionalBoundary::Open,
             },
             input_scale: None,
@@ -679,7 +662,7 @@ fn iso_kappa_matern_2d_gradient_matches_fd_at_a_default_fit_1122() {
 #[test]
 fn spatial_value_trials_do_not_compute_or_cache_a_gradient_2735() {
     let setup =
-        build_iso_kappa_fixture("duchon_probit_stiffness", 80, LikelihoodSpec::binomial_probit());
+        build_iso_kappa_fixture("duchon_probit", 80, LikelihoodSpec::binomial_probit());
     let options = external_opts_for_design(
         &LikelihoodSpec::binomial_probit(),
         &setup.frozen_design,

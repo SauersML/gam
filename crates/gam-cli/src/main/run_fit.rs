@@ -66,27 +66,21 @@ pub(crate) fn resolve_fit_invocation(
     crate::config_resolve::resolve_fit_request_document(fit_request_document(args)?)
 }
 
-/// Load the columns a fit reads, with grouping columns forced to factors: an
-/// untyped file cannot say that a numeric-coded `group(g)` is categorical, as a
-/// data frame can.
+/// Load the columns a fit reads.
 pub(crate) fn load_fit_dataset(
     path: &Path,
     formula: &str,
     config: &FitConfig,
-    response_is_categorical: bool,
 ) -> CliResult<Dataset> {
-    use gam::terms::inference::automatic_formula::{
-        formula_has_automatic_term, formula_without_automatic_term,
-    };
-    let (parsed, columns) = if formula_has_automatic_term(formula)? {
+    let automatic = gam::terms::inference::automatic_formula::formula_has_automatic_term(formula)?;
+    let columns = if automatic {
         // `.` ranges over the whole table, and an empty request loads all of it.
-        (parse_formula(&formula_without_automatic_term(formula)?)?, Vec::new())
+        Vec::new()
     } else {
-        let parsed = parse_formula(formula)?;
-        let columns = fit_required_columns(&parsed, config)?.into_iter().collect();
-        (parsed, columns)
+        fit_required_columns(&parse_formula(formula)?, config)?.into_iter().collect()
     };
-    let dataset = load_fit_dataset_with_roles(path, &columns, &parsed, response_is_categorical)?;
+    let factors = fit_factor_columns(formula, config)?;
+    let dataset = load_dataset_with_factors(path, &columns, &factors)?;
     require_dataset_rows("fit", path, dataset.values.nrows())?;
     Ok(dataset)
 }
@@ -123,11 +117,7 @@ pub(crate) fn run_fit(args: FitArgs) -> CliResult<()> {
         .out
         .as_ref()
         .ok_or("fit requires --out; refusing to run a training job that writes no model")?;
-    let categorical_response = fit_config
-        .family
-        .as_deref()
-        .is_some_and(gam::families::fit_orchestration::is_multinomial_family_name);
-    let dataset = load_fit_dataset(&args.data, &formula, &fit_config, categorical_response)?;
+    let dataset = load_fit_dataset(&args.data, &formula, &fit_config)?;
     let model = Model::fit(&formula, &dataset, &fit_config)
         .map_err(|error| CliError::from(error).context("formula fit failed"))?;
     match &model {

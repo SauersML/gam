@@ -466,7 +466,6 @@ pub(crate) fn build_closed_duchon_basis(
             identifiability_transform,
             input_scale: crate::IsotropicScale::ONE,
             aniso_log_scales: None,
-            operator_collocation_points: None,
             radial_reparam: None,
             spectral_basis: None,
         },

@@ -1333,12 +1333,15 @@ pub(crate) fn ctn_scop_curvature_producers_match_exact_derivatives_of_the_likeli
     let trace = |matrix: &Array2<f64>| (&factor * &matrix.dot(&factor)).sum();
     assert_vector(
         "tr F'(dH[u] + d2H[u,v]) F",
-        &present(workspace.projected_second_correction_traces(
-            &factor,
-            &columns(&[&u]),
-            &columns(&[&u, &v]),
-            &[(0, 1)],
-        )),
+        &workspace
+            .projected_second_correction_traces(
+                &factor,
+                &columns(&[&u]),
+                &columns(&[&u, &v]),
+                &[(0, 1)],
+            )
+            .expect("workspace traces")
+            .expect("workspace traces present"),
         &array![trace(hessian_u) + trace(hessian_uv)],
     );
 

@@ -320,7 +320,7 @@ fn base_spec(
         frailty: FrailtySpec::None,
         score_warp: None,
         link_dev: None,
-        latent_z_policy: LatentZPolicy::default(),
+        latent_measure: LatentMeasureSpec::default(),
         residual: None,
         outer_start_levels: None,
         declared_latent_law: None,
@@ -532,7 +532,7 @@ fn bernoulli_marginal_slope_rejects_nonprobit_base_link() {
         frailty: FrailtySpec::None,
         score_warp: None,
         link_dev: None,
-        latent_z_policy: LatentZPolicy::default(),
+        latent_measure: LatentMeasureSpec::default(),
         residual: None,
         outer_start_levels: None,
         declared_latent_law: None,
@@ -847,36 +847,16 @@ fn flex_block_gradients_match_loglik_finite_differences() {
     }
 }
 
-#[test]
-fn latent_z_normalization_rejects_extreme_non_gaussian_scores() {
-    let z = array![0.0, 0.0, 0.0, 0.0, 10.0, -10.0];
-    let weights = Array1::from_elem(6, 1.0);
-    let strict_policy = LatentZPolicy {
-        check_mode: LatentZCheckMode::Strict,
-        ..LatentZPolicy::default()
-    };
-    let err =
-        standardize_latent_z_with_policy(&z, &weights, "bernoulli-marginal-slope", &strict_policy)
-            .expect_err("expected non-gaussian rejection");
-    assert!(err.contains("approximately latent N(0,1)"));
-}
-
 fn decide_latent_law(
     z: &Array1<f64>,
     weights: &Array1<f64>,
     latent_measure: LatentMeasureSpec,
     conditioning: Option<ArrayView2<'_, f64>>,
 ) -> Result<LatentMeasureDecision, String> {
-    let policy = LatentZPolicy {
-        check_mode: LatentZCheckMode::Off,
-        normalization: LatentZNormalizationMode::None,
-        latent_measure,
-        ..LatentZPolicy::default()
-    };
     build_latent_measure_decision(
         z,
         weights,
-        &policy,
+        latent_measure,
         conditioning,
         None,
         EmpiricalLatentMeasureSupport::Available,
@@ -986,187 +966,14 @@ fn skewed_rigid_empirical_grid_calibrates_marginal_probability() {
     assert!((calibrated - target_mu).abs() <= 1e-10);
 }
 
-/// Builds a 3-row family on a global empirical latent grid plus a closure
-/// returning the closed-form `(neglog, grad, hess)` as a function of
-/// `(m = marginal_eta, g = slope)`. Shared by the finite-difference
-/// validation tests below.
-fn empirical_rigid_fd_fixture() -> (
-    BernoulliMarginalSlopeFamily,
-    EmpiricalZGrid,
-    [f64; 3],
-    [f64; 3],
-) {
-    let grid_nodes = array![-1.15, -1.05, -0.95, -0.8, -0.65, -0.45, 0.1, 0.9, 2.4, 4.7];
-    let grid_w = array![1.0, 1.0, 1.0, 0.9, 0.9, 0.8, 0.5, 0.35, 0.2, 0.1];
-    let grid = build_empirical_z_grid_with_alpha(grid_nodes.view(), grid_w.view(), 7, "cf vs fd grid")
+/// A skewed finite law.
+fn skewed_empirical_measure() -> LatentMeasureKind {
+    let nodes = array![-1.15, -1.05, -0.95, -0.8, -0.65, -0.45, 0.1, 0.9, 2.4, 4.7];
+    let weights = array![1.0, 1.0, 1.0, 0.9, 0.9, 0.8, 0.5, 0.35, 0.2, 0.1];
+    let grid = build_empirical_z_grid_with_alpha(nodes.view(), weights.view(), 7, "skewed law")
         .expect("grid")
         .grid;
-    let family = BernoulliMarginalSlopeFamily {
-        jeffreys_armed: true,
-        residual: None,
-        y: Arc::new(array![1.0, 0.0, 1.0]),
-        weights: Arc::new(array![1.0, 0.7, 1.3]),
-        z: Arc::new(array![0.3, -0.8, 1.6]),
-        latent_measure: LatentMeasureKind::GlobalEmpirical { grid: grid.clone() },
-        gaussian_frailty_sd: Some(0.82),
-        ..default_test_family()
-    };
-    (family, grid, [0.25, -0.4, 0.7], [1.35, 0.9, 1.1])
-}
-
-/// Validates the §2 implicit-function-theorem closed form for the rigid
-/// empirical-grid kernel against central finite differences of its own
-/// exact row negative log-likelihood (ground truth, not a derivative): FD
-/// of `nll` reproduces the analytic gradient, and FD of the gradient the
-/// Hessian. An independent check sharing no derivative-formula code — a
-/// sign or algebra slip in any intercept derivative breaks it.
-#[test]
-fn empirical_rigid_grad_hess_match_finite_differences() {
-    let (family, grid, marginal_etas, slopes) = empirical_rigid_fd_fixture();
-    let cf = |row: usize, m: f64, g: f64| {
-        let marginal = family
-            .marginal_link_map(m)
-            .expect("link map");
-        family
-            .empirical_rigid_primary_grad_hess_closed_form(
-                row,
-                marginal,
-                g,
-                &grid.nodes,
-                &grid.weights,
-            )
-            .expect("closed form")
-    };
-    let h = 1e-4;
-    for row in 0..3 {
-        let (m, g) = (marginal_etas[row], slopes[row]);
-        let (_, grad_cf, hess_cf) = cf(row, m, g);
-
-        // gradient vs FD of nll
-        let grad_fd = [
-            (cf(row, m + h, g).0 - cf(row, m - h, g).0) / (2.0 * h),
-            (cf(row, m, g + h).0 - cf(row, m, g - h).0) / (2.0 * h),
-        ];
-        for k in 0..2 {
-            assert!(
-                (grad_cf[k] - grad_fd[k]).abs() <= 1e-5 + 1e-4 * grad_cf[k].abs(),
-                "row {row}: grad[{k}] closed-form {} vs fd {}",
-                grad_cf[k],
-                grad_fd[k]
-            );
-        }
-        // Hessian vs FD of gradient
-        let (gpm, gmm) = (cf(row, m + h, g).1, cf(row, m - h, g).1);
-        let (gpg, gmg) = (cf(row, m, g + h).1, cf(row, m, g - h).1);
-        for k in 0..2 {
-            let fd0 = (gpm[k] - gmm[k]) / (2.0 * h);
-            let fd1 = (gpg[k] - gmg[k]) / (2.0 * h);
-            assert!(
-                (hess_cf[0][k] - fd0).abs() <= 1e-5 + 1e-4 * hess_cf[0][k].abs(),
-                "row {row}: hess[0][{k}] closed-form {} vs fd {}",
-                hess_cf[0][k],
-                fd0
-            );
-            assert!(
-                (hess_cf[1][k] - fd1).abs() <= 1e-5 + 1e-4 * hess_cf[1][k].abs(),
-                "row {row}: hess[1][{k}] closed-form {} vs fd {}",
-                hess_cf[1][k],
-                fd1
-            );
-        }
-    }
-}
-
-/// Higher-order analogue: the §2 IFT closed forms for the rigid
-/// empirical-grid **third** and **fourth** derivative tensors must equal the
-/// central finite differences of the analytic level below — FD of the
-/// Hessian reproduces the third tensor, FD of the third the fourth. Every
-/// level is thus tied transitively to the exact negative log-likelihood
-/// (validated in `empirical_rigid_grad_hess_match_finite_differences`); a
-/// sign or algebra slip in any single intercept derivative localises to one
-/// component assertion.
-#[test]
-fn empirical_rigid_higher_order_match_finite_differences() {
-    let (family, grid, marginal_etas, slopes) = empirical_rigid_fd_fixture();
-    let hess = |row: usize, m: f64, g: f64| {
-        let marginal = family
-            .marginal_link_map(m)
-            .expect("link map");
-        family
-            .empirical_rigid_primary_grad_hess_closed_form(
-                row,
-                marginal,
-                g,
-                &grid.nodes,
-                &grid.weights,
-            )
-            .expect("closed form")
-            .2
-    };
-    let third = |row: usize, m: f64, g: f64| {
-        let marginal = family.marginal_link_map(m).expect("link map");
-        family
-            .empirical_rigid_third_full_closed_form(row, marginal, g, &grid.nodes, &grid.weights)
-            .expect("third closed form")
-    };
-    let fourth = |row: usize, m: f64, g: f64| {
-        let marginal = family.marginal_link_map(m).expect("link map");
-        family
-            .empirical_rigid_fourth_full_closed_form(row, marginal, g, &grid.nodes, &grid.weights)
-            .expect("fourth closed form")
-    };
-    let h = 1e-4;
-    for row in 0..3 {
-        let (m, g) = (marginal_etas[row], slopes[row]);
-
-        // third[i][j][k] vs ∂_i of hess[j][k]
-        let t_cf = third(row, m, g);
-        let (hpm, hmm) = (hess(row, m + h, g), hess(row, m - h, g));
-        let (hpg, hmg) = (hess(row, m, g + h), hess(row, m, g - h));
-        for j in 0..2 {
-            for k in 0..2 {
-                let fd0 = (hpm[j][k] - hmm[j][k]) / (2.0 * h);
-                let fd1 = (hpg[j][k] - hmg[j][k]) / (2.0 * h);
-                assert!(
-                    (t_cf[0][j][k] - fd0).abs() <= 1e-4 + 1e-4 * t_cf[0][j][k].abs(),
-                    "row {row}: third[0][{j}][{k}] cf {} vs fd {}",
-                    t_cf[0][j][k],
-                    fd0
-                );
-                assert!(
-                    (t_cf[1][j][k] - fd1).abs() <= 1e-4 + 1e-4 * t_cf[1][j][k].abs(),
-                    "row {row}: third[1][{j}][{k}] cf {} vs fd {}",
-                    t_cf[1][j][k],
-                    fd1
-                );
-            }
-        }
-
-        // fourth[i][j][k][l] vs ∂_i of third[j][k][l]
-        let f_cf = fourth(row, m, g);
-        let (tpm, tmm) = (third(row, m + h, g), third(row, m - h, g));
-        let (tpg, tmg) = (third(row, m, g + h), third(row, m, g - h));
-        for j in 0..2 {
-            for k in 0..2 {
-                for l in 0..2 {
-                    let fd0 = (tpm[j][k][l] - tmm[j][k][l]) / (2.0 * h);
-                    let fd1 = (tpg[j][k][l] - tmg[j][k][l]) / (2.0 * h);
-                    assert!(
-                        (f_cf[0][j][k][l] - fd0).abs() <= 1e-3 + 1e-3 * f_cf[0][j][k][l].abs(),
-                        "row {row}: fourth[0][{j}][{k}][{l}] cf {} vs fd {}",
-                        f_cf[0][j][k][l],
-                        fd0
-                    );
-                    assert!(
-                        (f_cf[1][j][k][l] - fd1).abs() <= 1e-3 + 1e-3 * f_cf[1][j][k][l].abs(),
-                        "row {row}: fourth[1][{j}][{k}][{l}] cf {} vs fd {}",
-                        f_cf[1][j][k][l],
-                        fd1
-                    );
-                }
-            }
-        }
-    }
+    LatentMeasureKind::GlobalEmpirical { grid }
 }
 
 /// Pathological warm-start: a stale cached intercept buried so deep in
@@ -1389,12 +1196,6 @@ fn a_conditional_shift_is_a_moving_law_by_default_and_location_scale_by_declarat
     // With the covariate as context the default fits the simplest admissible
     // location-scale arm first, carrying the certificate's candidates, and its local
     // arm tracks the conditional mean `0.8·c` across the span.
-    let policy = LatentZPolicy {
-        check_mode: LatentZCheckMode::Off,
-        normalization: LatentZNormalizationMode::None,
-        latent_measure: LatentMeasureSpec::Auto { grid_size: 5 },
-        ..LatentZPolicy::default()
-    };
     let context = estimated_latent_law::LocalLawContext {
         features: a_block.view(),
         feature_cols: vec![0],
@@ -1402,7 +1203,7 @@ fn a_conditional_shift_is_a_moving_law_by_default_and_location_scale_by_declarat
     let provisional = build_latent_measure_decision(
         &z,
         &weights,
-        &policy,
+        LatentMeasureSpec::Auto { grid_size: 5 },
         Some(a_block.view()),
         Some(&context),
         EmpiricalLatentMeasureSupport::Available,

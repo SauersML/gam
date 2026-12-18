@@ -2,7 +2,11 @@
 mod design_assembly_constraint_tests {
     use super::*;
     use super::test_support::SingleBlockExactJointDesignCacheTestExt;
-    use gam_terms::basis::{BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotSpec, DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec, MaternBasisSpec, MaternNu, OneDimensionalBoundary, SpatialIdentifiability, ThinPlateBasisSpec, build_bspline_basis_1d};
+    use gam_terms::basis::{
+        BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotSpec,
+        DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec, MaternBasisSpec, MaternNu,
+        OneDimensionalBoundary, SpatialIdentifiability, ThinPlateBasisSpec, build_bspline_basis_1d,
+    };
     use ndarray::array;
     use rand::RngExt as _;
     use rand::SeedableRng as _;
@@ -120,7 +124,6 @@ fn assert_frozen_replay_matches_fit(
                     BasisMetadata::Duchon {
                         centers,
                         identifiability_transform,
-                        operator_collocation_points,
                         radial_reparam,
                         aniso_log_scales,
                         ..
@@ -143,7 +146,6 @@ fn assert_frozen_replay_matches_fit(
                         ),
                         ("centers", Some(centers.clone())),
                         ("identifiability_transform", identifiability_transform.clone()),
-                        ("operator_collocation_points", operator_collocation_points.clone()),
                         ("radial_reparam", radial_reparam.clone()),
                     ],
                     BasisMetadata::ThinPlate {
@@ -743,7 +745,7 @@ fn hierarchical_smooth_ownership_is_order_independent_for_bspline_and_duchon() {
                 nullspace_order: DuchonNullspaceOrder::Linear,
                 identifiability: SpatialIdentifiability::default(),
                 aniso_log_scales: None,
-                operator_penalties: DuchonOperatorPenaltySpec::default(),
+                operator_penalties: DuchonOperatorPenaltySpec::all_disabled(),
                 boundary: OneDimensionalBoundary::Open,
             },
             input_scale: None,
@@ -894,7 +896,7 @@ fn frozen_spatial_replay_preserves_standardized_length_scale_compensation() {
                     nullspace_order: DuchonNullspaceOrder::Linear,
                     identifiability: SpatialIdentifiability::OrthogonalToParametric,
                     aniso_log_scales: None,
-                    operator_penalties: DuchonOperatorPenaltySpec::default(),
+                    operator_penalties: DuchonOperatorPenaltySpec::all_disabled(),
                     boundary: OneDimensionalBoundary::Open,
                 },
                 input_scale: None,
@@ -1561,7 +1563,7 @@ fn a_trial_the_collection_gauge_cannot_place_refuses_instead_of_failing_2959() {
                     nullspace_order: DuchonNullspaceOrder::Linear,
                     identifiability: SpatialIdentifiability::default(),
                     aniso_log_scales: None,
-                    operator_penalties: DuchonOperatorPenaltySpec::default(),
+                    operator_penalties: DuchonOperatorPenaltySpec::all_disabled(),
                     boundary: OneDimensionalBoundary::Open,
                 },
                 input_scale: None,

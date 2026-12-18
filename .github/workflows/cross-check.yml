@@ -75,11 +75,11 @@ jobs:
           sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
           rustup target add x86_64-pc-windows-gnu
       - uses: mozilla-actions/sccache-action@v0.0.9
-      - name: Cross-check workspace (deny warnings)
+      - name: Cross-check workspace (warnings refused)
         env:
           SCCACHE_GHA_ENABLED: "true"
           RUSTC_WRAPPER: sccache
-          RUSTFLAGS: "-D warnings"
+          CARGO_BUILD_WARNINGS: deny
           CARGO_INCREMENTAL: "0"
         run: |
           cargo check --workspace --exclude gam-pyffi --all-targets --keep-going --target x86_64-pc-windows-gnu

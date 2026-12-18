@@ -104,10 +104,8 @@ pub fn survival_location_scale_time_wiggle_basis_authority(
 pub(crate) struct SurvivalWiggleGeometry {
     pub(crate) basis: Array2<f64>,
     pub(crate) basis_d1: Array2<f64>,
-    pub(crate) basis_d2: Array2<f64>,
     pub(crate) dq_dq0: Array1<f64>,
     pub(crate) d2q_dq02: Array1<f64>,
-    pub(crate) d3q_dq03: Array1<f64>,
 }
 
 #[derive(Clone, Copy)]
@@ -307,16 +305,16 @@ pub(crate) struct SurvivalDynamicGeometry {
     pub(crate) hs_exit: Array1<f64>,
     pub(crate) hs_entry: Array1<f64>,
     pub(crate) time_rate_exit: Array1<f64>,
+    /// The time transform at exit and entry and its rate at exit before the time wiggle
+    /// bends them. The rows of a family with a wiggle bend them themselves.
+    pub(crate) h_base_exit: Array1<f64>,
+    pub(crate) h_base_entry: Array1<f64>,
     pub(crate) time_base_derivative_exit: Array1<f64>,
+    /// The time wiggle's current coefficients, where the family has one.
+    pub(crate) time_wiggle_beta: Option<Array1<f64>>,
     pub(crate) time_jac_entry: Array2<f64>,
     pub(crate) time_jac_exit: Array2<f64>,
     pub(crate) time_jac_deriv: Array2<f64>,
-    pub(crate) time_wiggle_basis_d1_entry: Option<Array2<f64>>,
-    pub(crate) time_wiggle_basis_d1_exit: Option<Array2<f64>>,
-    pub(crate) time_wiggle_basis_d2_exit: Option<Array2<f64>>,
-    pub(crate) time_wiggle_d2_entry: Option<Array1<f64>>,
-    pub(crate) time_wiggle_d2_exit: Option<Array1<f64>>,
-    pub(crate) time_wiggle_d3_exit: Option<Array1<f64>>,
     pub(crate) eta_ls_exit: Array1<f64>,
     pub(crate) eta_ls_entry: Array1<f64>,
     /// Unwarped AFT index `q0 = -eta_t exp(-eta_ls)` at exit/entry. Link-wiggle
@@ -347,94 +345,6 @@ pub(crate) struct SurvivalDynamicGeometry {
     pub(crate) wiggle_qdot_basis_exit: Option<Array2<f64>>,
     /// The link wiggle's current coefficients, where the family has one.
     pub(crate) wiggle_beta: Option<Array1<f64>>,
-}
-
-impl SurvivalDynamicGeometry {
-    pub(crate) fn validate_precomputed_channels(&self) -> Result<(), String> {
-        let n = self.h_exit.len();
-        if self.time_base_derivative_exit.len() != n {
-            return Err(SurvivalLocationScaleError::DimensionMismatch { reason: format!(
-                "survival dynamic geometry derivative length mismatch: base_derivative={}, rows={n}",
-                self.time_base_derivative_exit.len()
-            ) }.into());
-        }
-        for (channel, len) in [
-            ("hs_exit", self.hs_exit.len()),
-            ("hs_entry", self.hs_entry.len()),
-            ("time_rate_exit", self.time_rate_exit.len()),
-            ("q_base_exit", self.q_base_exit.len()),
-            ("q_base_entry", self.q_base_entry.len()),
-            ("eta_t_deriv_exit", self.eta_t_deriv_exit.len()),
-            ("eta_ls_deriv_exit", self.eta_ls_deriv_exit.len()),
-        ] {
-            if len != n {
-                return Err(SurvivalLocationScaleError::DimensionMismatch {
-                    reason: format!(
-                        "survival dynamic geometry {channel} length mismatch: len={len}, expected {n}"
-                    ),
-                }
-                .into());
-            }
-        }
-        if let Some(basis) = self.time_wiggle_basis_d1_entry.as_ref()
-            && basis.nrows() != n
-        {
-            return Err(SurvivalLocationScaleError::DimensionMismatch {
-                reason: format!(
-                    "survival dynamic geometry wiggle d1 entry row mismatch: rows={}, expected {n}",
-                    basis.nrows()
-                ),
-            }
-            .into());
-        }
-        if let Some(basis) = self.time_wiggle_basis_d1_exit.as_ref()
-            && basis.nrows() != n
-        {
-            return Err(SurvivalLocationScaleError::DimensionMismatch {
-                reason: format!(
-                    "survival dynamic geometry wiggle d1 exit row mismatch: rows={}, expected {n}",
-                    basis.nrows()
-                ),
-            }
-            .into());
-        }
-        if let Some(basis) = self.time_wiggle_basis_d2_exit.as_ref()
-            && basis.nrows() != n
-        {
-            return Err(SurvivalLocationScaleError::DimensionMismatch {
-                reason: format!(
-                    "survival dynamic geometry wiggle d2 exit row mismatch: rows={}, expected {n}",
-                    basis.nrows()
-                ),
-            }
-            .into());
-        }
-        if let Some(values) = self.time_wiggle_d2_entry.as_ref()
-            && values.len() != n
-        {
-            return Err(SurvivalLocationScaleError::DimensionMismatch { reason: format!(
-                    "survival dynamic geometry wiggle d2 entry length mismatch: len={}, expected {n}",
-                    values.len()
-                ) }.into());
-        }
-        if let Some(values) = self.time_wiggle_d2_exit.as_ref()
-            && values.len() != n
-        {
-            return Err(SurvivalLocationScaleError::DimensionMismatch { reason: format!(
-                    "survival dynamic geometry wiggle d2 exit length mismatch: len={}, expected {n}",
-                    values.len()
-                ) }.into());
-        }
-        if let Some(values) = self.time_wiggle_d3_exit.as_ref()
-            && values.len() != n
-        {
-            return Err(SurvivalLocationScaleError::DimensionMismatch { reason: format!(
-                    "survival dynamic geometry wiggle d3 exit length mismatch: len={}, expected {n}",
-                    values.len()
-                ) }.into());
-        }
-        Ok(())
-    }
 }
 
 /// The composed warp basis and its derivatives in order, from the value on. Each
@@ -519,8 +429,8 @@ impl SurvivalLocationScaleFamily {
     ) -> Result<SurvivalDynamicGeometry, String> {
         let n = self.n;
         let joint_states = self.validate_joint_states(block_states)?;
-        let h_entry_base = joint_states.0.to_owned();
-        let h_exit_base = joint_states.1.to_owned();
+        let h_base_entry = joint_states.0.to_owned();
+        let h_base_exit = joint_states.1.to_owned();
         let d_base = joint_states.2.to_owned();
         let eta_t_exit_view = joint_states.3;
         let eta_ls_exit = joint_states.4;
@@ -578,12 +488,12 @@ impl SurvivalLocationScaleFamily {
             None
         };
         let time_wiggle_entry = if let Some(beta_w) = beta_time_w {
-            self.time_wiggle_geometry(h_entry_base.view(), beta_w)?
+            self.time_wiggle_geometry(h_base_entry.view(), beta_w)?
         } else {
             None
         };
         let time_wiggle_exit = if let Some(beta_w) = beta_time_w {
-            self.time_wiggle_geometry(h_exit_base.view(), beta_w)?
+            self.time_wiggle_geometry(h_base_exit.view(), beta_w)?
         } else {
             None
         };
@@ -618,26 +528,20 @@ impl SurvivalLocationScaleFamily {
             .into());
         }
 
-        let mut h_entry = h_entry_base.clone();
-        let mut h_exit = h_exit_base.clone();
+        let mut h_entry = h_base_entry.clone();
+        let mut h_exit = h_base_exit.clone();
         let mut hdot_exit = d_base.clone();
         let mut time_jac_entry = self.x_time_entry.as_ref().clone();
         let mut time_jac_exit = self.x_time_exit.as_ref().clone();
         let mut time_jac_deriv = self.x_time_deriv.as_ref().clone();
-        let mut time_wiggle_basis_d1_entry = None;
-        let mut time_wiggle_basis_d1_exit = None;
-        let mut time_wiggle_basis_d2_exit = None;
-        let mut time_wiggle_d2_entry = None;
-        let mut time_wiggle_d2_exit = None;
-        let mut time_wiggle_d3_exit = None;
 
         if let (Some(wig_entry), Some(wig_exit), Some(beta_w)) = (
             time_wiggle_entry.as_ref(),
             time_wiggle_exit.as_ref(),
             beta_time_w,
         ) {
-            h_entry = &h_entry_base + &fast_av(&wig_entry.basis, &beta_w);
-            h_exit = &h_exit_base + &fast_av(&wig_exit.basis, &beta_w);
+            h_entry = &h_base_entry + &fast_av(&wig_entry.basis, &beta_w);
+            h_exit = &h_base_exit + &fast_av(&wig_exit.basis, &beta_w);
             hdot_exit = &wig_exit.dq_dq0 * &d_base;
             time_jac_entry = scale_dense_rows(self.x_time_entry.as_ref(), &wig_entry.dq_dq0)?;
             time_jac_exit = scale_dense_rows(self.x_time_exit.as_ref(), &wig_exit.dq_dq0)?;
@@ -677,12 +581,6 @@ impl SurvivalLocationScaleFamily {
                 .assign(
                     &wiggle_qdot_full.slice(s![.., time_wiggle_range.start..time_wiggle_range.end]),
                 );
-            time_wiggle_basis_d1_entry = Some(wig_entry.basis_d1.clone());
-            time_wiggle_basis_d1_exit = Some(wig_exit.basis_d1.clone());
-            time_wiggle_basis_d2_exit = Some(wig_exit.basis_d2.clone());
-            time_wiggle_d2_entry = Some(wig_entry.d2q_dq02.clone());
-            time_wiggle_d2_exit = Some(wig_exit.d2q_dq02.clone());
-            time_wiggle_d3_exit = Some(wig_exit.d3q_dq03.clone());
         }
 
         let mut q_exit = Array1::<f64>::zeros(n);
@@ -780,23 +678,20 @@ impl SurvivalLocationScaleFamily {
         let hs_entry = &h_entry * &inv_sigma_entry;
         let hs_exit = &h_exit * &inv_sigma_exit;
         let time_rate_exit = &hdot_exit - &(&h_exit * &eta_ls_deriv_exit);
-        let dynamic = SurvivalDynamicGeometry {
+        Ok(SurvivalDynamicGeometry {
             h_exit,
             h_entry,
             hdot_exit,
             hs_exit,
             hs_entry,
             time_rate_exit,
+            h_base_exit,
+            h_base_entry,
             time_base_derivative_exit: d_base,
+            time_wiggle_beta: beta_time_w.map(|beta| beta.to_owned()),
             time_jac_entry,
             time_jac_exit,
             time_jac_deriv,
-            time_wiggle_basis_d1_entry,
-            time_wiggle_basis_d1_exit,
-            time_wiggle_basis_d2_exit,
-            time_wiggle_d2_entry,
-            time_wiggle_d2_exit,
-            time_wiggle_d3_exit,
             eta_ls_exit: eta_ls_exit.to_owned(),
             eta_ls_entry: eta_ls_entry.to_owned(),
             q_base_exit: q0_exit,
@@ -826,8 +721,6 @@ impl SurvivalLocationScaleFamily {
             } else {
                 None
             },
-        };
-        dynamic.validate_precomputed_channels()?;
-        Ok(dynamic)
+        })
     }
 }

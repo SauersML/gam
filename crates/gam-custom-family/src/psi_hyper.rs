@@ -286,6 +286,17 @@ pub struct CustomFamilyJointHyperModeSelection {
     pub(crate) mode: CustomFamilyOwnedMode,
 }
 
+impl CustomFamilyJointHyperModeSelection {
+    /// The selection without the caches over the rows that its evaluation built. A later
+    /// evaluation at the mode builds them again, so a caller that keeps many modes keeps them
+    /// like this.
+    pub fn without_row_caches(mut self) -> Self {
+        self.mode.inner.joint_workspace = None;
+        self.mode.inner.cone_normalizer = None;
+        self
+    }
+}
+
 /// Preserve the scalar value that ranked a coefficient-mode candidate while
 /// proving that derivative assembly still describes that same objective.
 ///

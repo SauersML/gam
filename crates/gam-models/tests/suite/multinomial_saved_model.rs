@@ -126,7 +126,7 @@ fn the_saved_penalty_is_the_one_of_the_saved_influence_2612() {
 #[test]
 fn the_correction_for_smoothing_widens_the_bands_by_its_share_2612() {
     let model = fit(THREE);
-    let correction = model.smoothing_correction().expect("the correction");
+    let correction = model.smoothing_correction().expect("a matrix").expect("the correction");
     let conditional = model.coefficient_covariance().expect("the covariance");
     assert_eq!(correction.dim(), conditional.dim());
     let largest = correction.iter().fold(0.0_f64, |most, value| most.max(value.abs()));

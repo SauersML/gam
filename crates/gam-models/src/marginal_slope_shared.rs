@@ -1,7 +1,7 @@
 //! Shared kernels and outer-evaluation infrastructure for the
 //! marginal-slope family of GAMs (BMS, survival, latent survival).
 
-use crate::custom_family::{CustomFamilyBlockPsiDerivative, ParameterBlockSpec};
+use crate::custom_family::CustomFamilyBlockPsiDerivative;
 use crate::survival::lognormal_kernel::probit_frailty_scale_components;
 use ndarray::{Array1, Array2};
 use std::sync::Arc;
