@@ -3,7 +3,6 @@
 use faer::Side;
 use gam::faer_ndarray::{FaerEigh, fast_xt_diag_y};
 use gam::linalg::faer_ndarray::{array1_to_col_matmut, factorize_signed_symmetric};
-use gam::linalg::matrix::FactorizedSystem;
 use gam::linalg::pairwise_reduce::{BASE_CHUNK, pairwise_sum};
 use gam::linalg::sparse_exact::{assemble_sparse_factor_h_dense, factorize_sparse_spd};
 use gam::test_support::dense_to_upper_csc;
