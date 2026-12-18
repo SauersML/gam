@@ -370,137 +370,8 @@ fn exact_joint_spatial_seed(
 ) -> Result<ExactJointSpatialSeed, EstimationError> {
     let rho_dim = best.fit.lambdas.len();
 
-    // #1464 used to widen the over-smoothing side of a hand `±12` box to the
-    // engine's `±30` rail when a constant-curvature `curv()` term was present,
-    // because that kernel's REML optimum at the +κ side is a large smoothing
-    // λ. The joint ρ domain is now derived per coordinate from the term's own
-    // spectrum (`joint_rho_resolvability_domain`, #2812), so that basin is
-    // inside the domain whenever the data resolve it, for every term alike.
-
-    // Compute per-term dimensionality for anisotropic terms.
-    let dims_per_term = spatial_dims_per_term(resolvedspec, spatial_terms);
-    let use_aniso = has_aniso_terms(resolvedspec, spatial_terms);
-
-    // Build initial ψ values and bounds, using aniso-aware constructors
-    // when any term has d > 1 axes. Bounds are tied to each term's center
-    // geometry (r_min, r_max) so κ cannot saturate at an upper bound that
-    // has no relationship to the data's distance scale.
-    let log_kappa0 = if use_aniso {
-        SpatialLogKappaCoords::from_length_scales_aniso(resolvedspec, spatial_terms)
-    } else {
-        SpatialLogKappaCoords::from_length_scales(resolvedspec, spatial_terms)
-    };
-    // If the user/spec did not set a length_scale, re-seed ψ at the midpoint
-    // of the data-derived window instead of the constructors' placeholder.
-    let mut log_kappa0 = log_kappa0
-        .reseed_from_data(data, resolvedspec, spatial_terms)
-        .map_err(EstimationError::BasisError)?;
-    // Constant curvature is selected once, continuously, before the baseline
-    // fit. The full joint solve therefore profiles only nuisance ρ (and any
-    // non-curvature spatial coordinates) at that certified κ. User-pinned and
-    // estimated values share the same fixed-coordinate treatment, including κ=0.
-    let has_constant_curvature_term = !constant_curvature_term_indices(resolvedspec).is_empty();
-    let mut cc_profiled_values: Vec<(usize, f64)> = Vec::new();
-    if has_constant_curvature_term {
-        for (slot, &term_idx) in spatial_terms.iter().enumerate() {
-            if constant_curvature_term_spec(resolvedspec, term_idx).is_none() {
-                continue;
-            }
-            let kappa = get_constant_curvature_kappa(resolvedspec, term_idx)
-                .expect("constant-curvature term exposes its kappa");
-            log_kappa0.set_scalar_slot(slot, kappa);
-            cc_profiled_values.push((slot, kappa));
-        }
-    }
-    let log_kappa_lower = if use_aniso {
-        SpatialLogKappaCoords::lower_bounds_aniso_from_data(
-            data,
-            resolvedspec,
-            spatial_terms,
-            &dims_per_term,
-        )
-    } else {
-        SpatialLogKappaCoords::lower_bounds_from_data(data, resolvedspec, spatial_terms)
-    }
-    .map_err(EstimationError::BasisError)?;
-    let log_kappa_upper = if use_aniso {
-        SpatialLogKappaCoords::upper_bounds_aniso_from_data(
-            data,
-            resolvedspec,
-            spatial_terms,
-            &dims_per_term,
-        )
-    } else {
-        SpatialLogKappaCoords::upper_bounds_from_data(data, resolvedspec, spatial_terms)
-    }
-    .map_err(EstimationError::BasisError)?;
-    let mut log_kappa_lower = log_kappa_lower;
-    let mut log_kappa_upper = log_kappa_upper;
-    for &(slot, kappa) in &cc_profiled_values {
-        log_kappa_lower.set_scalar_slot(slot, kappa);
-        log_kappa_upper.set_scalar_slot(slot, kappa);
-        log::debug!("[spatial-kappa] slot {slot}: profiling rho at certified kappa={kappa}");
-    }
-    // Project seed onto data-derived bounds; spec.length_scale is a hint,
-    // not a hard constraint. BFGS requires theta0 ∈ [lower, upper].
-    // `{lower,upper}_bounds*_from_data` build the SEARCH box, which already
-    // contains the incumbent length scale (#2454), and `reseed_from_data` puts
-    // every unscaled term at the window midpoint, so for a log-κ slot this
-    // projection has nothing to do.
-    let log_kappa0 = log_kappa0.clamp_to_bounds(&log_kappa_lower, &log_kappa_upper);
-
-    // #2726: ASSERT the `AT THE SAME POINT theta0` premise instead of stating it
-    // in prose. The monotonicity certificate below grades this route's criterion
-    // at θ0 against `fit_score(&best.fit)`, the scalar-ρ incumbent — a comparison
-    // that only means anything if the ψ half of θ0 is the ψ `best` was realized
-    // at. It once was not: the seed constructors projected `length_scale` onto a
-    // caller window while `best` was fit from the raw value, so the two routes
-    // sat `ln 10` apart and the refusal reported a criterion defect for a
-    // feasible-set mismatch. `resolvedspec` is frozen from `best.design`, so its
-    // `length_scale` IS the incumbent's realized scale, and with no caller window
-    // (#2902) the seed is −ln of that scale. This check therefore passes by
-    // construction, and any projection site reintroduced between the incumbent
-    // and the seed fails here instead of twelve orders of magnitude downstream.
-    for (slot, &term_idx) in spatial_terms.iter().enumerate() {
-        if constant_curvature_term_spec(resolvedspec, term_idx).is_some() {
-            continue;
-        }
-        let Some(incumbent) = get_spatial_length_scale(resolvedspec, term_idx) else {
-            // No explicit incumbent scale: `reseed_from_data` owns this seed and
-            // there is no realized ψ for it to be equal to.
-            continue;
-        };
-        if !(incumbent.is_finite() && incumbent > 0.0) {
-            continue;
-        }
-        let psi_incumbent = -incumbent.ln();
-        let axes = log_kappa0.term_slice(slot);
-        if axes.is_empty() {
-            continue;
-        }
-        let psi_bar = axes.iter().sum::<f64>() / axes.len() as f64;
-        // Forward-error bound for the arithmetic actually performed: the d-term
-        // mean above (η_a are centered, so ψ̄ is exact for a scalar axis and
-        // accumulates only summation roundoff otherwise), plus one rounding for
-        // the box projection, which can move the seed to the nearest
-        // representable edge when the incumbent sits exactly on a face. Not a
-        // tolerance knob — the failure it guards against is a whole projection
-        // step, `ln 10` in the measured case, some 5e14x above this bound.
-        let max_abs_axis = axes.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
-        let mean_roundoff =
-            (axes.len() as f64 + 1.0) * f64::EPSILON * (max_abs_axis + psi_incumbent.abs());
-        if (psi_bar - psi_incumbent).abs() > mean_roundoff {
-            return Err(EstimationError::RemlOptimizationFailed(format!(
-                "exact joint spatial optimization would grade its criterion at a psi the \
-                 scalar-rho incumbent was never realized at (term {term_idx}): \
-                 seed_psi_bar={psi_bar:.17e}, incumbent_psi={psi_incumbent:.17e}, \
-                 delta={:.6e}, incumbent_length_scale={incumbent:.17e}. theta0 is \
-                 not shared, so the monotonicity certificate below would compare two \
-                 different functions (#2726).",
-                psi_bar - psi_incumbent,
-            )));
-        }
-    }
+    let search = SpatialSearchBox::new(data, &[(resolvedspec, spatial_terms)])?;
+    let dims_per_term = search.start.dims_per_term().to_vec();
 
     // The joint ρ domain is derived from the incumbent's own design and
     // penalties (#2812), and the setup projects the incumbent's seed into it.
@@ -513,9 +384,7 @@ fn exact_joint_spatial_seed(
         rho_seed,
         rho_lower,
         rho_upper,
-        log_kappa0,
-        log_kappa_lower,
-        log_kappa_upper,
+        search,
     );
     let theta0 = setup.theta0();
     let lower = setup.lower();
@@ -526,7 +395,7 @@ fn exact_joint_spatial_seed(
         upper.iter().take(rho_dim).copied().collect::<Vec<_>>(),
         theta0.iter().take(rho_dim).copied().collect::<Vec<_>>(),
     );
-    let kind = if use_aniso {
+    let kind = if has_aniso_terms(resolvedspec, spatial_terms) {
         SpatialHyperKind::Anisotropic
     } else {
         SpatialHyperKind::Isotropic
@@ -1832,9 +1701,7 @@ pub struct ExactJointHyperSetup {
     /// coordinate is searched without one (#2902 item 15).
     rho_lower: Array1<f64>,
     rho_upper: Array1<f64>,
-    log_kappa0: SpatialLogKappaCoords,
-    log_kappa_lower: SpatialLogKappaCoords,
-    log_kappa_upper: SpatialLogKappaCoords,
+    log_kappa: SpatialSearchBox,
     auxiliary0: Array1<f64>,
     auxiliary_lower: Array1<f64>,
     auxiliary_upper: Array1<f64>,
@@ -1881,14 +1748,12 @@ impl ExactJointHyperSetup {
     }
 
     /// The setup of a ρ seed on the domain its builder derived for it, and of
-    /// the κ coordinates on their bounds. The seed is projected into the domain.
+    /// the length scales in their box. The seed is projected into the domain.
     pub(crate) fn new(
         rho0: Array1<f64>,
         rho_lower: Array1<f64>,
         rho_upper: Array1<f64>,
-        log_kappa0: SpatialLogKappaCoords,
-        log_kappa_lower: SpatialLogKappaCoords,
-        log_kappa_upper: SpatialLogKappaCoords,
+        log_kappa: SpatialSearchBox,
     ) -> Self {
         assert_eq!(rho_lower.len(), rho0.len(), "rho domain lower length mismatch");
         assert_eq!(rho_upper.len(), rho0.len(), "rho domain upper length mismatch");
@@ -1901,9 +1766,7 @@ impl ExactJointHyperSetup {
             rho0,
             rho_lower,
             rho_upper,
-            log_kappa0,
-            log_kappa_lower,
-            log_kappa_upper,
+            log_kappa,
             auxiliary0: Array1::zeros(0),
             auxiliary_lower: Array1::zeros(0),
             auxiliary_upper: Array1::zeros(0),
@@ -1952,7 +1815,7 @@ impl ExactJointHyperSetup {
     }
 
     pub(crate) fn log_kappa_dim(&self) -> usize {
-        self.log_kappa0.len()
+        self.log_kappa.start.len()
     }
 
     pub(crate) fn auxiliary_dim(&self) -> usize {
@@ -1964,7 +1827,7 @@ impl ExactJointHyperSetup {
             Array1::<f64>::zeros(self.rho_dim() + self.log_kappa_dim() + self.auxiliary_dim());
         out.slice_mut(s![..self.rho_dim()]).assign(&self.rho0);
         out.slice_mut(s![self.rho_dim()..self.rho_dim() + self.log_kappa_dim()])
-            .assign(self.log_kappa0.as_array());
+            .assign(self.log_kappa.start.as_array());
         out.slice_mut(s![self.rho_dim() + self.log_kappa_dim()..])
             .assign(&self.auxiliary0);
         out
@@ -1976,7 +1839,7 @@ impl ExactJointHyperSetup {
             Array1::<f64>::zeros(self.rho_dim() + self.log_kappa_dim() + self.auxiliary_dim());
         out.slice_mut(s![..self.rho_dim()]).assign(&self.rho_lower);
         out.slice_mut(s![self.rho_dim()..self.rho_dim() + self.log_kappa_dim()])
-            .assign(self.log_kappa_lower.as_array());
+            .assign(&self.log_kappa.lower);
         out.slice_mut(s![self.rho_dim() + self.log_kappa_dim()..])
             .assign(&self.auxiliary_lower);
         out
@@ -1987,7 +1850,7 @@ impl ExactJointHyperSetup {
             Array1::<f64>::zeros(self.rho_dim() + self.log_kappa_dim() + self.auxiliary_dim());
         out.slice_mut(s![..self.rho_dim()]).assign(&self.rho_upper);
         out.slice_mut(s![self.rho_dim()..self.rho_dim() + self.log_kappa_dim()])
-            .assign(self.log_kappa_upper.as_array());
+            .assign(&self.log_kappa.upper);
         out.slice_mut(s![self.rho_dim() + self.log_kappa_dim()..])
             .assign(&self.auxiliary_upper);
         out
@@ -1995,7 +1858,7 @@ impl ExactJointHyperSetup {
 
     /// Per-term dimensionality layout for the psi block.
     pub(crate) fn log_kappa_dims_per_term(&self) -> Vec<usize> {
-        self.log_kappa0.dims_per_term().to_vec()
+        self.log_kappa.start.dims_per_term().to_vec()
     }
 }
 

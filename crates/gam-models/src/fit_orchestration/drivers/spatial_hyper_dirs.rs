@@ -233,27 +233,6 @@ fn try_build_spatial_log_kappa_hyper_dirs(
     Ok(Some(directions))
 }
 
-/// Compute `dims_per_term` for a list of spatial term indices.
-///
-/// Returns a vector where entry i is the number of stored ψ values for
-/// spatial term i: `d` for terms that enroll per-axis anisotropy in the
-/// REML joint vector (`spatial_term_uses_per_axis_psi`), `1` otherwise.
-pub(crate) fn spatial_dims_per_term(
-    resolvedspec: &TermCollectionSpec,
-    spatial_terms: &[usize],
-) -> Vec<usize> {
-    spatial_terms
-        .iter()
-        .map(|&term_idx| {
-            if spatial_term_uses_per_axis_psi(resolvedspec, term_idx) {
-                get_spatial_feature_dim(resolvedspec, term_idx).unwrap_or(1)
-            } else {
-                1
-            }
-        })
-        .collect()
-}
-
 /// Check whether any spatial terms enroll per-axis anisotropic ψ in the joint
 /// outer vector. Mirrors the hyper_dirs builder's enrollment predicate so the
 /// outer θ-layout cannot drift from the inner evaluator's ψ count.

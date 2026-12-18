@@ -63,11 +63,11 @@ use crate::probability::{normal_logcdf, normal_logsf, standard_normal_quantile};
 use crate::fit_orchestration::drivers::{
     SpatialFitProvenance,
     freeze_term_collection_from_design, optimize_spatial_length_scale_exact_joint_typed,
-    spatial_dims_per_term, spatial_length_scale_term_indices,
+    spatial_length_scale_term_indices,
 };
 use gam_terms::smooth::{
-    SpatialLengthScaleOptimizationOptions, SpatialLogKappaCoords, TermCollectionDesign,
-    TermCollectionSpec,
+    SpatialLengthScaleOptimizationOptions, SpatialLogKappaCoords, SpatialSearchBox,
+    TermCollectionDesign, TermCollectionSpec,
 };
 use gam_terms::smooth::build_term_collection_design;
 

@@ -1267,26 +1267,9 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
         });
     }
 
-    let dims_per_term = spatial_dims_per_term(pilot_spec, &spatial_terms);
-    let log_kappa0 = SpatialLogKappaCoords::from_length_scales_aniso(pilot_spec, &spatial_terms)
-        .reseed_from_data(data, pilot_spec, &spatial_terms)
+    let search = SpatialSearchBox::new(data, &[(pilot_spec, &spatial_terms[..])])
         .map_err(|error| error.to_string())?;
-    let log_kappa_lower = SpatialLogKappaCoords::lower_bounds_aniso_from_data(
-        data,
-        pilot_spec,
-        &spatial_terms,
-        &dims_per_term,
-    )
-    .map_err(|error| error.to_string())?;
-    let log_kappa_upper = SpatialLogKappaCoords::upper_bounds_aniso_from_data(
-        data,
-        pilot_spec,
-        &spatial_terms,
-        &dims_per_term,
-    )
-    .map_err(|error| error.to_string())?;
-    // Project seed onto bounds; spec.length_scale is a hint, not a constraint.
-    let log_kappa0 = log_kappa0.clamp_to_bounds(&log_kappa_lower, &log_kappa_upper);
+    let dims_per_term = search.start.dims_per_term().to_vec();
 
     let eta_penalty_count = pilot_design.penalties.len();
     let wiggle_log_lambdas = initial_log_lambdas_orzeros(&wiggle_block)?;
@@ -1300,19 +1283,20 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
         }
         .into());
     }
-    let start_spec = log_kappa0
+    let start_spec = search
+        .start
         .apply_tospec(pilot_spec, &spatial_terms)
         .map_err(|e| e.to_string())?;
     let start_design =
         build_term_collection_design(data, &start_spec).map_err(|e| e.to_string())?;
-    let theta_dim = rho_dim + log_kappa0.len();
+    let theta_dim = rho_dim + search.start.len();
 
     // The domain of every smoothing parameter follows from its penalty and the design (#2812).
     let (rho_lower, rho_upper) =
         joint_rho_resolvability_domain(&start_design.design, &start_design.penalties, rho_dim);
-    let [lower, upper] = [(&rho_lower, &log_kappa_lower), (&rho_upper, &log_kappa_upper)]
-        .map(|(rho, log_kappa)| Array1::from_iter(rho.iter().chain(log_kappa.as_array()).copied()));
-    let start = pilot_log_lambdas.iter().chain(&wiggle_log_lambdas).chain(log_kappa0.as_array());
+    let [lower, upper] = [(&rho_lower, &search.lower), (&rho_upper, &search.upper)]
+        .map(|(rho, log_kappa)| Array1::from_iter(rho.iter().chain(log_kappa).copied()));
+    let start = pilot_log_lambdas.iter().chain(&wiggle_log_lambdas).chain(search.start.as_array());
     let theta0: Array1<f64> = start
         .zip(lower.iter().zip(&upper))
         .map(|(&start, (&low, &high))| start.clamp(low, high))

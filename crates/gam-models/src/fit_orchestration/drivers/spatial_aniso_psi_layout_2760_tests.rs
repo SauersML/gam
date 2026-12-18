@@ -82,7 +82,11 @@ mod spatial_aniso_psi_layout_2760_tests {
         let design = build_term_collection_design(x.view(), &spec).expect("collection design");
         let frozen = freeze_term_collection_from_design(&spec, &design).expect("freeze");
         let spatial_terms = spatial_length_scale_term_indices(&frozen);
-        let dims_per_term = spatial_dims_per_term(&frozen, &spatial_terms);
+        let layout = |spec: &TermCollectionSpec| {
+            let search = SpatialSearchBox::new(x.view(), &[(spec, &spatial_terms[..])]);
+            search.expect("a box").start.dims_per_term
+        };
+        let dims_per_term = layout(&frozen);
         assert_eq!(
             dims_per_term,
             vec![AXES],
@@ -117,7 +121,7 @@ mod spatial_aniso_psi_layout_2760_tests {
         // The decision itself: the same on the spec that sized θ and on the
         // spec that builds the directions.
         assert_eq!(
-            spatial_dims_per_term(cache.spec(), &spatial_terms),
+            layout(cache.spec()),
             dims_per_term,
             "the ψ layout must not depend on which realization path built the spec"
         );

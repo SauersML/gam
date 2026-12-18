@@ -139,29 +139,29 @@ mod term_specs_tests {
         }
     }
 
-    /// The range that is searched holds the length scale the search starts from, or the best one of
-    /// the range could be worse than the start (#2454). Only then is it wider than the data's.
+    /// A search starts from the length scale of the model, each axis moved by its contrast, and its
+    /// box holds that point, or the best one of the box could be worse than the start (#2454,
+    /// #2726). Only then is the box wider than the range of the data.
     #[test]
     fn the_searched_range_holds_the_length_scale_it_starts_from_2454() {
         let rows = places();
-        let ranges = |length_scale: f64| {
-            let spec = matern(&rows, length_scale);
-            (
-                spatial_term_psi_bounds(rows.view(), &spec, 0).expect("the range of the data"),
-                spatial_term_psi_search_box(rows.view(), &spec, 0).expect("the searched range"),
-            )
+        let searched = |length_scale: f64| {
+            let mut spec = matern(&rows, length_scale);
+            set_spatial_aniso_log_scales(&mut spec, 0, vec![0.25, -0.25]).expect("contrasts");
+            let of_data = spatial_term_psi_bounds(rows.view(), &spec, 0).expect("the data's range");
+            let search = SpatialSearchBox::new(rows.view(), &[(&spec, &[0][..])]).expect("a box");
+            (of_data, search)
         };
-        let ((least, most), _) = ranges(1.0);
-        let far = (1.0 - least).exp();
-        let (of_data, searched) = ranges(far);
-        let start = -far.ln();
-        assert!(start < of_data.0, "{start} is within {of_data:?}");
-        assert!(
-            searched.0 <= start && searched.1 == of_data.1,
-            "{searched:?} for the start {start} and the data's {of_data:?}"
-        );
-        let (of_data, searched) = ranges((-0.5 * (least + most)).exp());
-        assert_eq!(searched, of_data);
+        let on_both_axes = |psi: f64| array![psi + 0.25, psi - 0.25];
+        let ((least, most), _) = searched(1.0);
+        for length_scale in [(1.0 - least).exp(), (-0.5 * (least + most)).exp()] {
+            let ((least, most), search) = searched(length_scale);
+            let start = -length_scale.ln();
+            assert_eq!(search.start.dims_per_term(), [2]);
+            assert_eq!(*search.start.as_array(), on_both_axes(start));
+            assert_eq!(search.lower, on_both_axes(least.min(start)));
+            assert_eq!(search.upper, on_both_axes(most));
+        }
     }
 
     #[test]
