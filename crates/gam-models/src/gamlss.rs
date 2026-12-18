@@ -106,8 +106,8 @@ use wiggle_basis::MonotoneWiggleFamily;
 
 mod dispersion_family;
 pub use dispersion_family::{
-    DispersionAloRowGeometry, DispersionFamilyKind, DispersionGlmLocationScaleTermSpec,
-    FAMILY_BETA_LOCATION_SCALE, FAMILY_GAMMA_LOCATION_SCALE, FAMILY_NEGBIN_LOCATION_SCALE,
+    DispersionAloRowGeometry, DispersionFamilyKind, FAMILY_BETA_LOCATION_SCALE,
+    FAMILY_GAMMA_LOCATION_SCALE, FAMILY_NEGBIN_LOCATION_SCALE,
     FAMILY_TWEEDIE_LOCATION_SCALE, dispersion_alo_row_geometry,
     fit_dispersion_glm_location_scale_terms,
 };
@@ -119,8 +119,8 @@ use binomial_q_derivs::{
 
 mod validation;
 use validation::{
-    validate_binomial_location_scale_termspec, validate_binomial_response,
-    validate_gaussian_location_scale_termspec, validate_selected_wiggle, validate_term_weights,
+    validate_binomial_location_scale_terms, validate_binomial_response,
+    validate_location_scale_terms, validate_selected_wiggle, validate_term_weights,
 };
 
 pub(crate) mod channel_rows;

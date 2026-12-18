@@ -15,7 +15,7 @@ use super::fit_model;
 use super::LinkWiggleFormulaSpec;
 use super::request::{FitRequest, FitResult, GaussianLocationScaleFitRequest};
 use crate::custom_family::BlockwiseFitOptions;
-use crate::gamlss::{GaussianLocationScaleFitResult, GaussianLocationScaleTermSpec};
+use crate::gamlss::{GaussianLocationScaleFitResult, LocationScaleTermSpec};
 use gam_solve::model_types::CurvatureAdmissibility;
 use gam_problem::WigglePenaltyConfig;
 use gam_terms::basis::{
@@ -145,13 +145,13 @@ fn fit(
     let spec = termspec(request);
     let fit_request = GaussianLocationScaleFitRequest {
         data: table.data.view(),
-        spec: GaussianLocationScaleTermSpec {
+        spec: LocationScaleTermSpec {
             y: table.y.clone(),
             weights: Array1::ones(ROWS),
             meanspec: spec.clone(),
-            log_sigmaspec: spec,
+            noisespec: spec,
             mean_offset: Array1::zeros(ROWS),
-            log_sigma_offset: Array1::zeros(ROWS),
+            noise_offset: Array1::zeros(ROWS),
         },
         wiggle,
         options: BlockwiseFitOptions {

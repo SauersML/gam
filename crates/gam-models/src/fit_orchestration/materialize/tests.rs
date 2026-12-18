@@ -1256,7 +1256,7 @@ fn small_wiggle_cfg() -> LinkWiggleFormulaSpec {
 /// engine — both standardize, fit the longhand pilot/refit terms, then rescale
 /// back to raw units — so the engine-vs-reference equivalence stays an honest
 /// orchestration check rather than comparing two different σ-floor models.
-fn standardize_gaussian_spec_like_engine(spec: &mut GaussianLocationScaleTermSpec) -> f64 {
+fn standardize_gaussian_spec_like_engine(spec: &mut LocationScaleTermSpec) -> f64 {
     let s = gaussian_response_sample_std(spec.y.view()).max(1e-6);
     if s != 1.0 {
         spec.y.mapv_inplace(|v| v / s);
@@ -1699,7 +1699,7 @@ fn gaussian_location_scale_wiggle_face_criterion_gradient_matches_central_differ
     let wiggle_cfg = small_wiggle_cfg();
     let pilot = fit_gaussian_location_scale_terms(req_data, spec.clone(), &options, &kappa_options)
         .expect("face fixture pilot");
-    let refit = |spec: GaussianLocationScaleTermSpec| {
+    let refit = |spec: LocationScaleTermSpec| {
         let basis = select_gaussian_location_scale_link_wiggle_basis_from_pilot(
             &pilot,
             &WiggleBlockConfig::from(&wiggle_cfg),
@@ -2482,7 +2482,7 @@ fn gaussian_location_scale_no_intercept_noise_formula_fits_the_raw_model() {
         ..
     } = request;
     assert!(
-        !gam_terms::smooth::term_collection_has_global_intercept(&spec.log_sigmaspec),
+        !gam_terms::smooth::term_collection_has_global_intercept(&spec.noisespec),
         "`0 + x` must realize a log-σ design without a global intercept"
     );
     // Put the response far from unit spread so the standardization matters.
@@ -2502,7 +2502,7 @@ fn gaussian_location_scale_no_intercept_noise_formula_fits_the_raw_model() {
     let mut standardized = spec.clone();
     standardized.y.mapv_inplace(|v| v / s);
     standardized.mean_offset.mapv_inplace(|v| v / s);
-    standardized.log_sigma_offset.mapv_inplace(|v| v - s.ln());
+    standardized.noise_offset.mapv_inplace(|v| v - s.ln());
     let reference = fit_gaussian_location_scale_model(GaussianLocationScaleFitRequest {
         data: req_data,
         spec: standardized,

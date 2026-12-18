@@ -793,10 +793,10 @@ pub(crate) struct GaussianLocationScaleRawOffsets {
 }
 
 impl GaussianLocationScaleRawOffsets {
-    pub(crate) fn of(spec: &GaussianLocationScaleTermSpec) -> Self {
+    pub(crate) fn of(spec: &LocationScaleTermSpec) -> Self {
         Self {
             mean: spec.mean_offset.clone(),
-            log_sigma: spec.log_sigma_offset.clone(),
+            log_sigma: spec.noise_offset.clone(),
         }
     }
 }
@@ -1079,7 +1079,7 @@ pub(crate) fn fit_gaussian_location_scale_model(
     // offset instead: `y/s ~ N(μ/s, exp(o − ln s + Xβ))` is the raw model itself, and the fitted
     // `β` needs no shift.
     let noise_has_intercept =
-        gam_terms::smooth::term_collection_has_global_intercept(&request.spec.log_sigmaspec);
+        gam_terms::smooth::term_collection_has_global_intercept(&request.spec.noisespec);
     // The score tests read the raw response against the raw fitted mean and σ
     // the remap below publishes.
     let raw_y = request.spec.y.clone();
@@ -1102,7 +1102,7 @@ pub(crate) fn fit_gaussian_location_scale_model(
         // response rescale reaches it only when no intercept absorbs it.
         if !noise_has_intercept {
             let ln_s = response_scale.ln();
-            request.spec.log_sigma_offset.mapv_inplace(|v| v - ln_s);
+            request.spec.noise_offset.mapv_inplace(|v| v - ln_s);
         }
     }
 
@@ -1245,13 +1245,14 @@ fn location_scale_working_model(
 pub(crate) fn fit_dispersion_location_scale_model(
     request: DispersionLocationScaleFitRequest<'_>,
 ) -> Result<DispersionLocationScaleFitResult, FitFailure> {
-    let kind = request.spec.kind;
+    let kind = request.kind;
     // The joint (mean + log-precision) posterior covariance / EDF is requested
     // unconditionally inside `fit_dispersion_glm_location_scale_terms`, which is
     // the shared entry for all four genuine-dispersion mean families (gam#1119),
     // so no per-request override is needed here.
     let fit = fit_dispersion_glm_location_scale_terms(
         request.data,
+        kind,
         request.spec,
         &request.options,
         &request.kappa_options,
@@ -1264,17 +1265,20 @@ pub(crate) fn fit_binomial_location_scale_model(
 ) -> Result<BinomialLocationScaleFitResult, FitFailure> {
     if request.wiggle.is_some() {
         require_inverse_link_supports_joint_wiggle(
-            &request.spec.link_kind,
+            &request.link_kind,
             "binomial location-scale link wiggle",
         )
         .map_err(|reason| FitFailure::raised(gam_problem::FailureCategory::Input, reason))?;
     }
     let (data, kappa_options) = (request.data, request.kappa_options);
+    let link = request.link_kind;
     let fitted = fit_location_scale_with_optional_wiggle(
         request.spec,
         request.wiggle,
         &request.options,
-        |spec, options| fit_binomial_location_scale_terms(data, spec, options, &kappa_options),
+        |spec, options| {
+            fit_binomial_location_scale_terms(data, spec, link.clone(), options, &kappa_options)
+        },
         |spec, pilot, wiggle, options| {
             let basis = select_binomial_location_scale_link_wiggle_basis_from_pilot(
                 pilot,
@@ -1284,6 +1288,7 @@ pub(crate) fn fit_binomial_location_scale_model(
             fit_binomial_location_scale_terms_with_selected_wiggle(
                 data,
                 spec,
+                link.clone(),
                 basis,
                 options,
                 &kappa_options,

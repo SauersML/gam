@@ -123,7 +123,7 @@ fn the_frozen_term_collection_rebuilds_its_design_bit_for_bit_3001() {
     };
     for (channel, spec) in [
         ("location", &request.spec.meanspec),
-        ("log-σ", &request.spec.log_sigmaspec),
+        ("log-σ", &request.spec.noisespec),
     ] {
         let built = build_term_collection_design(request.data, spec).expect("build the design");
         assert!(

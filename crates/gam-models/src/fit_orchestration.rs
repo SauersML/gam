@@ -15,10 +15,9 @@ use crate::bms::{
 };
 
 use crate::gamlss::{
-    BinomialLocationScaleFitResult, BinomialLocationScaleTermSpec, BlockwiseTermFitResult,
-    BlockwiseTermWiggleFitResult, DispersionFamilyKind,
-    DispersionGlmLocationScaleTermSpec, GaussianLocationScaleFitResult,
-    GaussianLocationScaleTermSpec, fit_binomial_location_scale_terms,
+    BinomialLocationScaleFitResult, BlockwiseTermFitResult, BlockwiseTermWiggleFitResult,
+    DispersionFamilyKind, GaussianLocationScaleFitResult, LocationScaleTermSpec,
+    fit_binomial_location_scale_terms,
     fit_binomial_location_scale_terms_with_selected_wiggle,
     fit_binomial_mean_wiggle_terms_with_selected_basis, fit_dispersion_glm_location_scale_terms,
     fit_gaussian_location_scale_terms, fit_gaussian_location_scale_terms_with_selected_wiggle,

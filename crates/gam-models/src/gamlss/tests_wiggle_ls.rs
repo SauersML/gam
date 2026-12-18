@@ -1371,18 +1371,18 @@ pub(crate) fn binomial_location_scalewiggle_termswith_matern_spatial_blocks_fit_
     let y = Array1::from_iter((0..n).map(|i| if i % 4 == 0 || i % 9 == 0 { 1.0 } else { 0.0 }));
     let weights = Array1::from_elem(n, 1.0);
     let q_seed = Array1::linspace(-1.5, 1.5, n);
-    let spec = BinomialLocationScaleTermSpec {
+    let spec = LocationScaleTermSpec {
         y,
         weights,
-        link_kind: InverseLink::Standard(StandardLink::Probit),
-        thresholdspec: simple_matern_term_collection(&[0, 1], 0.45),
-        log_sigmaspec: single_linear_term_collection("t", 0),
-        threshold_offset: Array1::zeros(n),
-        log_sigma_offset: Array1::zeros(n),
+        meanspec: simple_matern_term_collection(&[0, 1], 0.45),
+        noisespec: single_linear_term_collection("t", 0),
+        mean_offset: Array1::zeros(n),
+        noise_offset: Array1::zeros(n),
     };
     let fit = fit_binomial_location_scale_terms_with_selected_wiggle(
         data.view(),
         spec,
+        InverseLink::Standard(StandardLink::Probit),
         clamped_wiggle(q_seed.view()),
         &spatial_fit_smoke_options(),
         &SpatialLengthScaleOptimizationOptions::default(),
@@ -1425,14 +1425,13 @@ pub(crate) fn binomial_location_scalewiggle_optimum_is_budget_independent_2647()
     let q_seed = Array1::linspace(-1.5, 1.5, n);
 
     let fit_at = |inner_max_cycles: usize| -> f64 {
-        let spec = BinomialLocationScaleTermSpec {
+        let spec = LocationScaleTermSpec {
             y: y.clone(),
             weights: weights.clone(),
-            link_kind: InverseLink::Standard(StandardLink::Probit),
-            thresholdspec: simple_matern_term_collection(&[0, 1], 0.45),
-            log_sigmaspec: single_linear_term_collection("t", 0),
-            threshold_offset: Array1::zeros(n),
-            log_sigma_offset: Array1::zeros(n),
+            meanspec: simple_matern_term_collection(&[0, 1], 0.45),
+            noisespec: single_linear_term_collection("t", 0),
+            mean_offset: Array1::zeros(n),
+            noise_offset: Array1::zeros(n),
         };
         let options = BlockwiseFitOptions {
             inner_max_cycles,
@@ -1441,6 +1440,7 @@ pub(crate) fn binomial_location_scalewiggle_optimum_is_budget_independent_2647()
         let fit = fit_binomial_location_scale_terms_with_selected_wiggle(
             data.view(),
             spec,
+            InverseLink::Standard(StandardLink::Probit),
             clamped_wiggle(q_seed.view()),
             &options,
             &SpatialLengthScaleOptimizationOptions::default(),

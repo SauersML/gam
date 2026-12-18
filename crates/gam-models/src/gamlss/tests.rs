@@ -766,13 +766,13 @@ fn a_location_scale_fit_refuses_wrong_input_by_name() {
 
     let mut weights = Array1::ones(n);
     weights[2] = -0.5;
-    let spec = GaussianLocationScaleTermSpec {
+    let spec = LocationScaleTermSpec {
         y: Array1::zeros(n),
         weights,
         meanspec: matern(),
-        log_sigmaspec: matern(),
+        noisespec: matern(),
         mean_offset: Array1::zeros(n),
-        log_sigma_offset: Array1::zeros(n),
+        noise_offset: Array1::zeros(n),
     };
     let refusal = fit_gaussian_location_scale_terms(data.view(), spec, &options, &kappa_options)
         .err()
@@ -781,7 +781,7 @@ fn a_location_scale_fit_refuses_wrong_input_by_name() {
 
     let mut two = labels();
     two[3] = 2.0;
-    for (link, rows, y, log_sigmaspec, reason) in [
+    for (link, rows, y, noisespec, reason) in [
         (StandardLink::Probit, n, two, matern(), "binomial response must be finite in [0,1]"),
         (StandardLink::Probit, n - 1, labels(), matern(), "data row count must match response"),
         (StandardLink::Logit, n, labels(), matern(), "cannot have smooth, group or factor terms"),
@@ -793,19 +793,20 @@ fn a_location_scale_fit_refuses_wrong_input_by_name() {
             "intercept-only log_sigma is not a binomial scale model",
         ),
     ] {
-        let spec = BinomialLocationScaleTermSpec {
+        let spec = LocationScaleTermSpec {
             y,
             weights: Array1::ones(n),
-            link_kind: InverseLink::Standard(link),
-            thresholdspec: matern(),
-            log_sigmaspec,
-            threshold_offset: Array1::zeros(n),
-            log_sigma_offset: Array1::zeros(n),
+            meanspec: matern(),
+            noisespec,
+            mean_offset: Array1::zeros(n),
+            noise_offset: Array1::zeros(n),
         };
         let observed = data.slice(s![..rows, ..]);
-        let refusal = fit_binomial_location_scale_terms(observed, spec, &options, &kappa_options)
-            .err()
-            .map(|err| (err.category(), err.to_string()));
+        let link = InverseLink::Standard(link);
+        let refusal =
+            fit_binomial_location_scale_terms(observed, spec, link, &options, &kappa_options)
+                .err()
+                .map(|err| (err.category(), err.to_string()));
         check(refusal, reason);
     }
 }
@@ -848,13 +849,13 @@ pub(crate) fn gaussian_location_scale_termswith_matern_spatial_blocks_fit_finite
         true_mean + true_log_sigma.exp() * z
     }));
     let weights = Array1::from_elem(n, 1.0);
-    let spec = GaussianLocationScaleTermSpec {
+    let spec = LocationScaleTermSpec {
         y,
         weights,
         meanspec: simple_matern_term_collection(&[0, 1], 0.35),
-        log_sigmaspec: simple_matern_term_collection(&[0, 1], 0.6),
+        noisespec: simple_matern_term_collection(&[0, 1], 0.6),
         mean_offset: Array1::zeros(n),
-        log_sigma_offset: Array1::zeros(n),
+        noise_offset: Array1::zeros(n),
     };
     // Production-sized outer budget: with genuine interior signal the REML
     // optimum is a real stationary point, so give the outer enough iterations to
@@ -982,18 +983,18 @@ pub(crate) fn binomial_location_scale_termswith_matern_spatial_blocks_fit_finite
     }
     let y = Array1::from_iter((0..n).map(|i| if i % 5 == 0 || i % 7 == 0 { 1.0 } else { 0.0 }));
     let weights = Array1::from_elem(n, 1.0);
-    let spec = BinomialLocationScaleTermSpec {
+    let spec = LocationScaleTermSpec {
         y,
         weights,
-        link_kind: InverseLink::Standard(StandardLink::Probit),
-        thresholdspec: simple_matern_term_collection(&[0, 1], 0.4),
-        log_sigmaspec: empty_term_collection(),
-        threshold_offset: Array1::zeros(n),
-        log_sigma_offset: data.column(0).to_owned(),
+        meanspec: simple_matern_term_collection(&[0, 1], 0.4),
+        noisespec: empty_term_collection(),
+        mean_offset: Array1::zeros(n),
+        noise_offset: data.column(0).to_owned(),
     };
     let fit = fit_binomial_location_scale_terms(
         data.view(),
         spec,
+        InverseLink::Standard(StandardLink::Probit),
         &spatial_fit_smoke_options(),
         &SpatialLengthScaleOptimizationOptions::default(),
     )

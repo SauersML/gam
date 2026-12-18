@@ -309,25 +309,17 @@ mod warm_start_prevalence_tests {
     }
 }
 
+/// What every location-scale model is made of, whatever its likelihood: a response with its prior
+/// weights, and a formula with its offset for the location and for the scale. The scale is on its
+/// logarithm; a dispersion family has the logarithm of the precision there.
 #[derive(Clone)]
-pub struct GaussianLocationScaleTermSpec {
+pub struct LocationScaleTermSpec {
     pub y: Array1<f64>,
     pub weights: Array1<f64>,
     pub meanspec: TermCollectionSpec,
-    pub log_sigmaspec: TermCollectionSpec,
+    pub noisespec: TermCollectionSpec,
     pub mean_offset: Array1<f64>,
-    pub log_sigma_offset: Array1<f64>,
-}
-
-#[derive(Clone)]
-pub struct BinomialLocationScaleTermSpec {
-    pub y: Array1<f64>,
-    pub weights: Array1<f64>,
-    pub link_kind: InverseLink,
-    pub thresholdspec: TermCollectionSpec,
-    pub log_sigmaspec: TermCollectionSpec,
-    pub threshold_offset: Array1<f64>,
-    pub log_sigma_offset: Array1<f64>,
+    pub noise_offset: Array1<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -557,18 +549,6 @@ fn mean_wiggle_specs(
         eta_block.intospec("eta")?,
         wiggle_block.intospec_with_gauge_priority("wiggle", LINK_WIGGLE_GAUGE_PRIORITY)?,
     ])
-}
-
-/// What every location-scale model is made of, whatever its likelihood: a response with its prior
-/// weights, and a formula with its offset for the location and for the scale. The scale is on its
-/// logarithm; a dispersion family has the logarithm of the precision there.
-pub(crate) struct LocationScaleTermSpec {
-    pub(crate) y: Array1<f64>,
-    pub(crate) weights: Array1<f64>,
-    pub(crate) meanspec: TermCollectionSpec,
-    pub(crate) noisespec: TermCollectionSpec,
-    pub(crate) mean_offset: Array1<f64>,
-    pub(crate) noise_offset: Array1<f64>,
 }
 
 /// A solver for the blocks of `F`.
@@ -1098,36 +1078,25 @@ impl LocationScaleLikelihood for BinomialLocationScaleWiggle {
     }
 }
 
-/// The Gaussian spec as [`fit_location_scale_terms`] takes it, checked, with the σ floor of its
-/// response.
-fn gaussian_terms(
+/// Refuses a Gaussian spec that cannot be fitted, and gives the σ floor of its response.
+fn gaussian_sigma_floor(
     data: ndarray::ArrayView2<'_, f64>,
-    spec: GaussianLocationScaleTermSpec,
+    spec: &LocationScaleTermSpec,
     context: &str,
-) -> Result<(LocationScaleTermSpec, f64), FitFailure> {
-    validate_gaussian_location_scale_termspec(data, &spec, context).map_err(input_failure)?;
-    let sigma_floor = gaussian_resolution_sigma_floor(spec.y.view(), spec.weights.view())
-        .map_err(input_failure)?;
-    let terms = LocationScaleTermSpec {
-        y: spec.y,
-        weights: spec.weights,
-        meanspec: spec.meanspec,
-        noisespec: spec.log_sigmaspec,
-        mean_offset: spec.mean_offset,
-        noise_offset: spec.log_sigma_offset,
-    };
-    Ok((terms, sigma_floor))
+) -> Result<f64, FitFailure> {
+    validate_location_scale_terms(data, spec, context).map_err(input_failure)?;
+    gaussian_resolution_sigma_floor(spec.y.view(), spec.weights.view()).map_err(input_failure)
 }
 
 pub(crate) fn fit_gaussian_location_scale_terms(
     data: ndarray::ArrayView2<'_, f64>,
-    spec: GaussianLocationScaleTermSpec,
+    spec: LocationScaleTermSpec,
     options: &BlockwiseFitOptions,
     kappa_options: &SpatialLengthScaleOptimizationOptions,
 ) -> Result<BlockwiseTermFitResult, FitFailure> {
-    let (terms, sigma_floor) = gaussian_terms(data, spec, "fit_gaussian_location_scale_terms")?;
+    let sigma_floor = gaussian_sigma_floor(data, &spec, "fit_gaussian_location_scale_terms")?;
     let likelihood = GaussianLocationScale { sigma_floor };
-    fit_location_scale_terms(data, terms, likelihood, None, options, kappa_options)
+    fit_location_scale_terms(data, spec, likelihood, None, options, kappa_options)
 }
 
 pub(crate) fn select_gaussian_location_scale_link_wiggle_basis_from_pilot(
@@ -1145,7 +1114,7 @@ pub(crate) fn select_gaussian_location_scale_link_wiggle_basis_from_pilot(
 /// log-σ blocks (`LocationScaleNestedStart`, #2940).
 pub(crate) fn fit_gaussian_location_scale_terms_with_selected_wiggle(
     data: ndarray::ArrayView2<'_, f64>,
-    spec: GaussianLocationScaleTermSpec,
+    spec: LocationScaleTermSpec,
     pilot: &BlockwiseTermFitResult,
     wiggle: SelectedWiggleBasis,
     options: &BlockwiseFitOptions,
@@ -1154,11 +1123,11 @@ pub(crate) fn fit_gaussian_location_scale_terms_with_selected_wiggle(
     let context = "fit_gaussian_location_scale_terms_with_selected_wiggle";
     let start = LocationScaleNestedStart::from_pilot(pilot)?;
     validate_selected_wiggle(spec.y.len(), &wiggle, context).map_err(input_failure)?;
-    let (terms, sigma_floor) = gaussian_terms(data, spec, context)?;
+    let sigma_floor = gaussian_sigma_floor(data, &spec, context)?;
     let (wiggle_knots, wiggle_degree) = (wiggle.knots.clone(), wiggle.degree);
     let likelihood = GaussianLocationScaleWiggle { sigma_floor, wiggle };
     let fit =
-        fit_location_scale_terms(data, terms, likelihood, Some(start), options, kappa_options)?;
+        fit_location_scale_terms(data, spec, likelihood, Some(start), options, kappa_options)?;
     Ok(BlockwiseTermWiggleFitResult { fit, wiggle_knots, wiggle_degree })
 }
 
@@ -1195,34 +1164,27 @@ pub(crate) fn binomial_log_sigma_gauge_spec(mut spec: TermCollectionSpec) -> Ter
     spec
 }
 
-/// The binomial spec as [`fit_location_scale_terms`] takes it, checked, with its scale's gauge
-/// pinned.
+/// The binomial spec, checked, with its scale's gauge pinned.
 fn binomial_terms(
     data: ndarray::ArrayView2<'_, f64>,
-    spec: BinomialLocationScaleTermSpec,
+    mut spec: LocationScaleTermSpec,
     context: &str,
-) -> Result<(LocationScaleTermSpec, InverseLink), FitFailure> {
-    validate_binomial_location_scale_termspec(data, &spec, context).map_err(input_failure)?;
-    let terms = LocationScaleTermSpec {
-        y: spec.y,
-        weights: spec.weights,
-        meanspec: spec.thresholdspec,
-        noisespec: binomial_log_sigma_gauge_spec(spec.log_sigmaspec),
-        mean_offset: spec.threshold_offset,
-        noise_offset: spec.log_sigma_offset,
-    };
-    Ok((terms, spec.link_kind))
+) -> Result<LocationScaleTermSpec, FitFailure> {
+    validate_binomial_location_scale_terms(data, &spec, context).map_err(input_failure)?;
+    spec.noisespec = binomial_log_sigma_gauge_spec(spec.noisespec);
+    Ok(spec)
 }
 
 pub(crate) fn fit_binomial_location_scale_terms(
     data: ndarray::ArrayView2<'_, f64>,
-    spec: BinomialLocationScaleTermSpec,
+    spec: LocationScaleTermSpec,
+    link_kind: InverseLink,
     options: &BlockwiseFitOptions,
     kappa_options: &SpatialLengthScaleOptimizationOptions,
 ) -> Result<BlockwiseTermFitResult, FitFailure> {
-    let (terms, link_kind) = binomial_terms(data, spec, "fit_binomial_location_scale_terms")?;
+    let spec = binomial_terms(data, spec, "fit_binomial_location_scale_terms")?;
     let likelihood = BinomialLocationScale { link_kind };
-    fit_location_scale_terms(data, terms, likelihood, None, options, kappa_options)
+    fit_location_scale_terms(data, spec, likelihood, None, options, kappa_options)
 }
 
 pub(crate) fn select_binomial_location_scale_link_wiggle_basis_from_pilot(
@@ -1239,22 +1201,23 @@ pub(crate) fn select_binomial_location_scale_link_wiggle_basis_from_pilot(
 
 pub(crate) fn fit_binomial_location_scale_terms_with_selected_wiggle(
     data: ndarray::ArrayView2<'_, f64>,
-    spec: BinomialLocationScaleTermSpec,
+    spec: LocationScaleTermSpec,
+    link_kind: InverseLink,
     wiggle: SelectedWiggleBasis,
     options: &BlockwiseFitOptions,
     kappa_options: &SpatialLengthScaleOptimizationOptions,
 ) -> Result<BlockwiseTermWiggleFitResult, FitFailure> {
     let context = "fit_binomial_location_scale_terms_with_selected_wiggle";
     gam_terms::inference::formula_dsl::require_binomial_inverse_link_supports_joint_wiggle(
-        &spec.link_kind,
+        &link_kind,
         context,
     )
     .map_err(input_failure)?;
     validate_selected_wiggle(spec.y.len(), &wiggle, context).map_err(input_failure)?;
-    let (terms, link_kind) = binomial_terms(data, spec, context)?;
+    let spec = binomial_terms(data, spec, context)?;
     let (wiggle_knots, wiggle_degree) = (wiggle.knots.clone(), wiggle.degree);
     let likelihood = BinomialLocationScaleWiggle { link_kind, wiggle };
-    let fit = fit_location_scale_terms(data, terms, likelihood, None, options, kappa_options)?;
+    let fit = fit_location_scale_terms(data, spec, likelihood, None, options, kappa_options)?;
     Ok(BlockwiseTermWiggleFitResult { fit, wiggle_knots, wiggle_degree })
 }
 

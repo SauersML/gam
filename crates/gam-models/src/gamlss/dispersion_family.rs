@@ -1660,19 +1660,6 @@ impl CustomFamily for DispersionGlmLocationScaleFamily {
     jeffreys_information_hooks!();
 }
 
-/// Term spec consumed by [`fit_dispersion_glm_location_scale_terms`]; mirrors
-/// [`GaussianLocationScaleTermSpec`](super::GaussianLocationScaleTermSpec) with
-/// the dispersion channel in place of the Gaussian log-σ channel.
-pub struct DispersionGlmLocationScaleTermSpec {
-    pub kind: DispersionFamilyKind,
-    pub y: Array1<f64>,
-    pub weights: Array1<f64>,
-    pub meanspec: TermCollectionSpec,
-    pub log_dispspec: TermCollectionSpec,
-    pub mean_offset: Array1<f64>,
-    pub log_disp_offset: Array1<f64>,
-}
-
 /// Warm start for a dispersion location-scale fit: each channel's target is the
 /// iteratively reweighted least-squares working response of its link, projected
 /// onto the channel's block; the block-cyclic IRLS then refines both jointly.
@@ -1956,11 +1943,12 @@ fn validate_dispersion_spatial_hyperparameter_request(
 /// likelihood lives in `dispersion_row_kernel`.
 pub fn fit_dispersion_glm_location_scale_terms(
     data: ndarray::ArrayView2<'_, f64>,
-    spec: DispersionGlmLocationScaleTermSpec,
+    kind: DispersionFamilyKind,
+    spec: LocationScaleTermSpec,
     options: &BlockwiseFitOptions,
     kappa_options: &SpatialLengthScaleOptimizationOptions,
 ) -> Result<BlockwiseTermFitResult, FitFailure> {
-    if let DispersionFamilyKind::Tweedie { p } = spec.kind {
+    if let DispersionFamilyKind::Tweedie { p } = kind {
         if !(p.is_finite() && p > 1.0 && p < 2.0) {
             return Err(input_failure(format!(
                 "Tweedie location-scale requires a variance power strictly in (1, 2); got p={p}"
@@ -1968,11 +1956,11 @@ pub fn fit_dispersion_glm_location_scale_terms(
         }
     }
     // Both validators refuse only what the caller supplied (#2937).
-    validate_dispersion_family_data(spec.kind, &spec.y, &spec.weights).map_err(input_failure)?;
+    validate_dispersion_family_data(kind, &spec.y, &spec.weights).map_err(input_failure)?;
     validate_dispersion_spatial_hyperparameter_request(
-        spec.kind,
+        kind,
         &spec.meanspec,
-        &spec.log_dispspec,
+        &spec.noisespec,
         kappa_options,
     )
     .map_err(|err| input_failure(err.to_string()))?;
@@ -1993,15 +1981,7 @@ pub fn fit_dispersion_glm_location_scale_terms(
     // requires.
     let mut options = options.clone();
     options.compute_covariance = true;
-    let terms = LocationScaleTermSpec {
-        y: spec.y,
-        weights: spec.weights,
-        meanspec: spec.meanspec,
-        noisespec: spec.log_dispspec,
-        mean_offset: spec.mean_offset,
-        noise_offset: spec.log_disp_offset,
-    };
-    fit_location_scale_terms(data, terms, spec.kind, None, &options, kappa_options)
+    fit_location_scale_terms(data, spec, kind, None, &options, kappa_options)
 }
 
 #[cfg(test)]
@@ -2116,14 +2096,14 @@ mod tests {
         let n = 8;
         let public_error = match fit_dispersion_glm_location_scale_terms(
             Array2::zeros((n, 2)).view(),
-            DispersionGlmLocationScaleTermSpec {
-                kind: DispersionFamilyKind::Gamma,
+            DispersionFamilyKind::Gamma,
+            LocationScaleTermSpec {
                 y: Array1::from_elem(n, 1.0),
                 weights: Array1::from_elem(n, 1.0),
                 meanspec: meanspec.clone(),
-                log_dispspec: log_dispspec.clone(),
+                noisespec: log_dispspec.clone(),
                 mean_offset: Array1::zeros(n),
-                log_disp_offset: Array1::zeros(n),
+                noise_offset: Array1::zeros(n),
             },
             &BlockwiseFitOptions::default(),
             &enabled,

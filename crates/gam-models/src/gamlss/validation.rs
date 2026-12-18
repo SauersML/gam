@@ -1,9 +1,7 @@
 //! Input checks the location-scale fitters run before any design assembly:
 //! lengths, finiteness, response domains, and wiggle degree and knot count.
 
-use super::{
-    BinomialLocationScaleTermSpec, GamlssError, GaussianLocationScaleTermSpec, SelectedWiggleBasis,
-};
+use super::{GamlssError, LocationScaleTermSpec, SelectedWiggleBasis};
 use gam_terms::smooth::TermCollectionSpec;
 use ndarray::Array1;
 
@@ -114,27 +112,25 @@ pub(super) fn validate_selected_wiggle(
     Ok(())
 }
 
-pub(super) fn validate_gaussian_location_scale_termspec(
+/// What every likelihood asks of a location-scale model's rows, weights and offsets.
+pub(super) fn validate_location_scale_terms(
     data: ndarray::ArrayView2<'_, f64>,
-    spec: &GaussianLocationScaleTermSpec,
+    spec: &LocationScaleTermSpec,
     context: &str,
 ) -> Result<(), String> {
     validate_term_weights(data, spec.y.len(), &spec.weights, context)?;
     validate_term_offset(spec.y.len(), &spec.mean_offset, "mean_offset")?;
-    validate_term_offset(spec.y.len(), &spec.log_sigma_offset, "log_sigma_offset")
+    validate_term_offset(spec.y.len(), &spec.noise_offset, "noise_offset")
 }
 
-pub(super) fn validate_binomial_location_scale_termspec(
+pub(super) fn validate_binomial_location_scale_terms(
     data: ndarray::ArrayView2<'_, f64>,
-    spec: &BinomialLocationScaleTermSpec,
+    spec: &LocationScaleTermSpec,
     context: &str,
 ) -> Result<(), String> {
-    validate_term_weights(data, spec.y.len(), &spec.weights, context)?;
-    validate_term_offset(spec.y.len(), &spec.threshold_offset, "threshold_offset")?;
-    validate_term_offset(spec.y.len(), &spec.log_sigma_offset, "log_sigma_offset")?;
+    validate_location_scale_terms(data, spec, context)?;
     validate_binomial_response(&spec.y, context)?;
-    validate_binomial_log_sigma_identifiable(&spec.log_sigmaspec, &spec.log_sigma_offset, context)?;
-    Ok(())
+    validate_binomial_log_sigma_identifiable(&spec.noisespec, &spec.noise_offset, context)
 }
 
 /// What Bernoulli data identify of log-σ: `q = −η_t·e^{−η_σ}` fixes a parametric
