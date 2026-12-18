@@ -1,12 +1,5 @@
-//! Outer driver for a single fixed-ρ PIRLS fit.
-//!
-//! Owns:
-//! - `fit_model_for_fixed_rho` and `fit_model_for_fixed_rho_configured`
-//!   — build the working model, run the inner LM loop, assemble the final result.
-//! - `PirlsProblem`, `PenaltyConfig`, `PirlsConfig` — the configuration types.
-//! - Helper functions exclusive to the fixed-ρ fitting path: constraint
-//!   transformation, sparse-native decision, reparam materialisation, prior
-//!   shift assembly, initial-β guess, Gaussian short-circuit assembly, etc.
+//! One fit at fixed smoothing parameters: the configuration, the working model, the inner loop with
+//! its scale, and the assembled result.
 
 use super::{
     // state re-exports
@@ -61,33 +54,18 @@ use gam_problem::{
 use ndarray::{ArcArray1, Array1, Array2, ArrayView1, ArrayView2, s};
 use std::sync::Arc;
 
-/// The stationarity band a converged-η scale refresh holds the reported pair
-/// `(β̂, scale)` to.
+/// The stationarity band for the reported pair `(β̂, scale)` after the scale was estimated again at
+/// the converged η.
 ///
-/// A refresh installs a scale estimated at the converged η and then has to
-/// answer whether the coefficients it will be reported with are still
-/// stationary THERE. That is the question the inner solve already answered when
-/// it accepted β̂, so it is asked with the same certificate and at the same
-/// band: the dimensionless residual `‖g‖ / ‖natural scale‖`
-/// ([`WorkingState::relative_gradient_norm`]) against the tolerance THIS solve
-/// decided against (`final_kkt_tolerance`, which since #3536 is just
-/// `WorkingModelPirlsOptions::convergence_tolerance`: the outer loop supplies no
-/// per-evaluation KKT schedule), widened to the
-/// near-stationary band `10·tol` exactly when that is the band the solve itself
-/// was accepted under ([`WorkingState::near_stationary_kkt`], the
-/// `StalledAtValidMinimum` acceptance).
+/// The refresh asks what the inner solve asked when it accepted β̂, so it uses the same residual
+/// ([`WorkingState::relative_gradient_norm`]) and the same tolerance (`final_kkt_tolerance`),
+/// widened to `10·tol` exactly where the solve was accepted under that band
+/// ([`WorkingState::near_stationary_kkt`]).
 ///
-/// Floored at the residual β̂ already carries: the refreshed gradient differs
-/// from the reported one only by the scale-induced term, so no band below the
-/// residual already present is reachable however little the scale moved, and a
-/// band below it would refuse every fit. This is the `max(τ, ε + γ_n)` floor —
-/// the certificate cannot demand more precision than the state it is reading
-/// was produced with. The check re-reads `ε` from a freshly evaluated gradient,
-/// an `n`-term accumulation, so a re-read at an unmoved scale differs from the
-/// carried value by up to `γ_n` of the gradient's natural scale (`resolution`,
-/// the same Wilkinson band as [`scale_estimator_resolution`]); without it a
-/// scale that has converged to its own resolution is refused on the last ulps
-/// of the gradient sum.
+/// The band is never below the residual β̂ already carries: the refreshed gradient differs from it
+/// by the scale's term only. `resolution` is added to that floor, the rounding `γ_n` of the re-read
+/// sum over `n` rows. Without it a scale that has converged as far as it can is refused on the last
+/// digits of the gradient.
 fn converged_eta_refresh_band(
     summary: &WorkingModelPirlsResult,
     options: &WorkingModelPirlsOptions,
@@ -111,23 +89,15 @@ fn converged_eta_refresh_band(
     }
 }
 
-/// Whether a converged-η refresh of a scale that MULTIPLIES the data term
-/// (the Gamma shape, a Tweedie or dispersion `φ`) certifies the reported pair.
+/// Whether the pair certifies after a refresh of a scale that multiplies the data term (the Gamma
+/// shape, a Tweedie or dispersion `φ`): β̂ is stationary at the new scale to `band`.
 ///
-/// The pair certifies when β̂ is stationary at the refreshed scale to `band`.
-/// Where the refresh moved the scale by no more than its estimator's
-/// `resolution`, the refreshed and the carried scale are one estimate to that
-/// resolution, so the stationarity residual itself is known only to what that
-/// indistinguishable movement induces. The scale enters the penalized gradient
-/// `g = c·XᵀW(η − z) + S_λβ` only as the multiplier `c` of the data term, whose
-/// norm is at most the natural scale `‖XᵀWη‖ + ‖XᵀWz‖ + ‖S_λβ‖` the residual is
-/// denominated in. So a relative movement of `c` by `resolution` moves the
-/// relative residual by at most `resolution`, and a residual within
-/// `band + resolution` is the certified one read at a scale the estimator cannot
-/// tell from it. On the te(2-D) Gamma fit of the reference-quality suite the
-/// shape had converged to a relative change of 8.5e-16 while the re-read
-/// residual, 1.5705809419e-10, sat 1.3e-18 above its band 1.5705809293e-10, and
-/// the fit was refused as not a fixed point (gam#1561).
+/// Where the scale moved by no more than its estimator's `resolution`, old and new are one
+/// estimate, and the residual is only known to what that movement induces. The scale enters
+/// `g = c·XᵀW(η − z) + S_λβ` as the factor `c` of the data term, whose norm is at most the natural
+/// scale `‖XᵀWη‖ + ‖XᵀWz‖ + ‖S_λβ‖` of the residual. So the residual moves by at most `resolution`,
+/// and one within `band + resolution` certifies. A Gamma fit whose shape had settled to 8.5e-16 was
+/// once refused for a residual 1.3e-18 above its band (gam#1561).
 fn multiplier_refresh_certifies(
     relative_residual: f64,
     band: f64,
@@ -138,24 +108,15 @@ fn multiplier_refresh_certifies(
         || (relative_change <= resolution && relative_residual <= band + resolution)
 }
 
-/// Rebuild the reported working state at the scale a converged-η refresh has
-/// just installed, and certify the reported coefficients against it.
+/// The working state at the unchanged β̂ and the newly installed scale, certified against it.
 ///
-/// The scale is not a free multiplier of the objective for every family — for
-/// the Beta precision and the negative-binomial θ it enters the mean score
-/// itself — so the stationarity residual a refresh induces is READ, not
-/// predicted: one working-state evaluation at the unchanged β̂ under the
-/// installed scale gives the exact penalized gradient, Hessian, working
-/// weights and deviance of the pair that is about to be reported. η is a
-/// function of β̂ and the offset alone, so this evaluation cannot move it, and
-/// the installed scale therefore remains the estimate at the reported η — the
-/// invariant every one of these refreshes publishes. The check is the same one
-/// [`GamWorkingModel::refresh_working_arrays_for_state`] makes.
+/// In some families the scale is no plain factor: the Beta precision and the negative-binomial θ
+/// enter the mean's score. So the residual is evaluated and not predicted. η depends on β̂ and the
+/// offset alone and doesn't move, so the installed scale remains the estimate at the reported η.
+/// [`GamWorkingModel::refresh_working_arrays_for_state`] makes the same check.
 ///
-/// The returned state is the one to report when it certifies: the same
-/// coefficients, read at the installed scale, with `Vb = H⁻¹`, the EDF, the
-/// deviance and every reported weight assembled from THAT scale rather than the
-/// previous one.
+/// A state that certifies is the one to report: `Vb = H⁻¹`, the degrees of freedom, the deviance
+/// and the weights then all come from the installed scale.
 fn certify_converged_eta_scale(
     working_model: &mut GamWorkingModel<'_>,
     summary: &WorkingModelPirlsResult,
@@ -360,11 +321,8 @@ fn settle_scale(
     }
 }
 
-/// The relative band the converged-η scale estimators can resolve: every one of
-/// them accumulates `n` per-row terms from η̂, so `γ_n` — Wilkinson's growth
-/// factor for an `n`-term accumulation, the unit roundoff already inside it —
-/// is the movement below which two estimates differ by arithmetic rather than
-/// by the alternation.
+/// What the scale estimators can resolve, relative to the scale: each adds up `n` terms from η̂, so
+/// two estimates closer than `γ_n` differ by arithmetic only.
 #[inline]
 fn scale_estimator_resolution(n: usize) -> f64 {
     gam_linalg::roundoff::accumulation_growth(n)
@@ -379,26 +337,13 @@ pub struct PirlsProblem<'a, X> {
     pub offset: ArrayView1<'a, f64>,
     pub y: ArrayView1<'a, f64>,
     pub priorweights: ArrayView1<'a, f64>,
-    /// When set, the inner PLS solver reuses the precomputed `XᵀWX` and
-    /// `XᵀW(y − offset)` in *original* coordinates instead of streaming the
-    /// O(N·p²) GEMM and the O(N·p) matvec on every outer REML iteration.
-    ///
-    /// Valid only when the family is Gaussian + Identity link, prior weights
-    /// are constant across outer iterations (always true in the REML outer
-    /// loop), no Firth bias reduction, and no inequality / lower-bound
-    /// constraints (matching the existing Identity short-circuit at
-    /// `pirls.rs:6237`). The penalty `λ·S` is still added per-λ on top of
-    /// the cached `XᵀWX`.
+    /// `XᵀWX` and `XᵀW(y − offset)` in original coordinates, which the solve then reads instead of
+    /// a pass over the rows at every ρ. Only for a Gaussian fit with the identity link, fixed prior
+    /// weights and no constraints. The penalty is added at each λ.
     pub gaussian_fixed_cache: Option<&'a GaussianFixedCache>,
-    /// Frozen-weight first-Fisher-step data-fit Gram `XᵀWX` for a GLM
-    /// design-moving ψ-trial (#1111 / #1033 mechanism (c)), in *original*
-    /// (conditioned `x_fit`) coordinates. When set, the iterative GLM P-IRLS
-    /// serves its FIRST Fisher-scoring iteration's `XᵀWX` from this matrix
-    /// instead of streaming the O(N·p²) weighted cross-product; every later
-    /// iteration restreams the true moving `W`, so the converged β̂ is
-    /// unchanged. Mutually distinct from `gaussian_fixed_cache` (which is the
-    /// Gaussian-identity converged-objective short-circuit); this is the GLM
-    /// first-step lane and never short-circuits the iteration count.
+    /// `XᵀWX` at the start of a GLM solve whose design moves with ψ, in original coordinates
+    /// (#1111, #1033). It serves the first Fisher step only. Every later one forms the true `W`, so
+    /// β̂ is unchanged.
     pub glm_first_step_gram: Option<&'a Array2<f64>>,
 }
 
@@ -417,20 +362,9 @@ pub struct PenaltyConfig<'a> {
     pub linear_constraints_original: Option<&'a LinearInequalityConstraints>,
 }
 
-/// P-IRLS solver that follows mgcv's architecture exactly
-///
-/// This function implements the complete algorithm from mgcv's gam.fit3 function
-/// for fitting a GAM model with a fixed set of smoothing parameters:
-///
-/// - Perform stable reparameterization ONCE at the beginning (mgcv's gam.reparam)
-/// - Transform the design matrix into this stable basis
-/// - Extract a single penalty square root from the transformed penalty
-/// - Run the P-IRLS loop entirely in the transformed basis
-/// - Transform the coefficients back to the original basis only when returning
-/// - Reuse a cached balanced penalty root when available to avoid repeated eigendecompositions
-///
-/// This architecture ensures optimal numerical stability throughout the entire
-/// fitting process by working in a well-conditioned parameter space.
+/// Fits the coefficients at fixed smoothing parameters by P-IRLS, along the lines of mgcv's
+/// `gam.fit3`: one stable reparameterization at the beginning, the loop in that basis with one root
+/// of the penalty, and the way back at the end.
 pub fn fit_model_for_fixed_rho<'a, X: Into<DesignMatrix> + Clone>(
     rho: LogSmoothingParamsView<'_>,
     problem: PirlsProblem<'a, X>,
@@ -449,27 +383,14 @@ pub fn fit_model_for_fixed_rho<'a, X: Into<DesignMatrix> + Clone>(
     )
 }
 
-/// `refine_dispersion_at_converged_eta`: when `true`, after the inner P-IRLS
-/// solve converges, re-estimate the family's estimated dispersion nuisance — the
-/// Gamma shape ν = 1/φ or the Beta precision φ — at the *converged* linear
-/// predictor and iterate the (β, dispersion) pair to its joint fixed point at the
-/// current λ (see the in-body comments at each refresh loop). This is ON only for
-/// the single final, reported fit at the REML-selected λ (#678 for Gamma, #769
-/// for Beta). It is deliberately OFF for every REML cost / sigma-point evaluation:
-/// re-profiling the dispersion against each trial λ's converged residuals would
-/// couple the scale to the smoothing parameter (a flat over-smoothed μ inflates
-/// the deviance ⇒ a smaller effective precision ⇒ a smaller `deviance/(2φ)` REML
-/// term), perversely rewarding over-smoothing and biasing λ selection. mgcv
-/// likewise estimates the scale at the converged fit, not inside the λ search.
+/// `refine_dispersion_at_converged_eta` brings an estimated scale and the coefficients to their
+/// joint fixed point at this λ. Only the reported fit asks for it (#678, #769). In the search for λ
+/// it would let each trial's residuals set its scale: an oversmoothed mean inflates the deviance,
+/// lowers the precision, and is rewarded for it. mgcv too estimates the scale at the converged fit.
 ///
-/// The Gamma and Beta cases differ in what the re-solve buys. For Gamma the shape
-/// is a pure nuisance — β̂ is essentially scale-free — so the re-solve only keeps
-/// the reported dispersion and SEs self-consistent. For Beta the precision φ
-/// enters the *mean* score through the digamma terms
-/// `μ*ᵢ = ψ(μᵢφ) − ψ((1−μᵢ)φ)`, so a φ measured at the cold null predictor
-/// (μ ≈ 0.5) attenuates every slope toward zero; here the fixed point is
-/// load-bearing — it is what recovers the correct mean coefficients (the betareg
-/// alternating mean-fit ↔ φ-estimate scheme).
+/// For the Gamma shape this only makes scale and standard errors consistent. The Beta precision φ
+/// enters the mean's score through `ψ(μᵢφ) − ψ((1−μᵢ)φ)`, and a φ measured at the cold start (μ ≈
+/// 0.5) pulls every slope toward zero.
 pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clone>(
     rho: LogSmoothingParamsView<'_>,
     problem: PirlsProblem<'a, X>,
@@ -477,12 +398,9 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
     config: &PirlsConfig,
     warm_start_beta: Option<&Coefficients>,
     refine_dispersion_at_converged_eta: bool,
-    // Shared invariant row carrier for a Gaussian value-only evaluation.
-    //
-    // `Some` requests sufficient-statistic-only result synthesis: beta,
-    // deviance, gradient, and curvature remain exact, while observation-scale
-    // fields share these placeholders instead of recomputing `X beta`.
-    // Full gradients and accepted fits always pass `None`.
+    // Shared placeholders for the arrays over the rows, in a Gaussian evaluation of the value
+    // alone: coefficients, deviance, gradient and curvature are exact, and `X beta` isn't formed.
+    // `None` for a gradient and for an accepted fit.
     cost_only_gaussian_rows: Option<&Arc<GaussianFrozenRows>>,
 ) -> Result<(PirlsResult, WorkingModelPirlsResult), EstimationError> {
     let PirlsProblem {
@@ -510,14 +428,9 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
     use gam_terms::construction::{PenaltyFrame, stable_reparameterization};
 
     let x_original: DesignMatrix = x.into();
-    // Auto-detect sparse structure in dense designs so the sparse-native path
-    // can engage for structurally sparse models that happen to be stored dense.
-    //
-    // A Gaussian value-only probe already owns the exact dense coefficient
-    // statistics consumed by its solve. Scanning all design rows here to
-    // rediscover a sparse representation cannot change that solve and would
-    // make every rho candidate O(n) before the sufficient-statistic lane even
-    // begins (#2435).
+    // A dense design that is mostly zeros takes the sparse path. A Gaussian value-only solve
+    // already has the products it needs, and a scan of all rows would make each ρ cost O(n)
+    // (#2435).
     let x_original = if cost_only_gaussian_rows.is_some() {
         x_original
     } else {
@@ -890,7 +803,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             x_transformed: x_original,
             coordinate_frame,
             cache_compacted: false,
-            min_penalized_deviance: working_summary.min_penalized_deviance,
             penalized_root,
         };
 
@@ -935,25 +847,16 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         penalty_active.clone(),
         config.likelihood.clone(),
         config.link_kind.clone(),
-        // Inner Firth/Jeffreys activation must agree with the caller-requested
-        // mode. The REML *outer* analytic derivative assembly only carries the
-        // Jeffreys score/curvature term when `firth_bias_reduction` is set
-        // (`reml_robust_jeffreys_link` returns `None` otherwise), so arming the
-        // inner penalty unconditionally would converge the inner mode to the
-        // Firth-penalized stationary point while the outer H/u/IFT stayed
-        // non-Firth — the two would then disagree by exactly the Jeffreys
-        // contribution (broken τ-τ Hessian-vs-FD and stationarity-cancellation
-        // identities, #825). Gate on `firth_bias_reduction` so inner and outer
-        // are the same objective.
+        // Under Firth exactly when the caller asked for it: the outer derivatives carry the
+        // Jeffreys term only then (`reml_robust_jeffreys_link`), and the inner mode must belong to
+        // the same objective (#825).
         config.firth_bias_reduction
             && matches!(config.likelihood.spec.response, ResponseFamily::Binomial)
             && config.link_kind.has_fisher_weight_jet(),
         transform_active.clone(),
-        // #1111 / #1033 mechanism (c): frozen-W first-Fisher-step XᵀWX in the
-        // original (conditioned x_fit) frame, served n-free on the first inner
-        // iteration. Suppressed under Firth bias reduction, which shifts the
-        // working response per iteration (the installer also gates Firth off). It is the Gram at
-        // the given start and serves no other.
+        // The Gram of the first Fisher step, in the original frame. Not under Firth, which shifts
+        // the working response at every step. It is the Gram at the given start and serves no
+        // other.
         if config.firth_bias_reduction || warm.is_none() {
             None
         } else {
@@ -965,32 +868,17 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
     if let Some(lb) = penalty.coefficient_lower_bounds {
         project_coefficients_to_lower_bounds(&mut start, lb);
     }
-    // Inner P-IRLS Firth activation. The inner penalized objective must match
-    // the objective the REML outer derivatives are assembled against: the outer
-    // path carries the Jeffreys/Firth score+curvature only when the caller set
-    // `firth_bias_reduction` (`reml_robust_jeffreys_link` is `None` otherwise),
-    // so the inner Firth term is armed iff the caller requested it AND the link
-    // exposes a Fisher-weight jet (#825). Forcing it on unconditionally desynced
-    // the Firth-penalized inner mode from the non-Firth outer assembly.
     let firth_active = config.firth_bias_reduction
         && matches!(config.likelihood.spec.response, ResponseFamily::Binomial)
         && config.link_kind.has_fisher_weight_jet();
     let base_max_step_halving = if firth_active { 60 } else { 30 };
     let options = WorkingModelPirlsOptions {
-        // The Firth-penalized P-IRLS converges at the same iteration count as
-        // the unpenalized fit — the Jeffreys term is a smooth, bounded addition
-        // to a Newton system that is already well conditioned (the additional
-        // per-iteration LM step-halving budget above absorbs the early-iteration
-        // curvature change). Bumping the outer-iteration cap to mask a
-        // mis-conditioned step would only hide non-convergence, so the cap stays
-        // the caller's `max_iterations` and trips as a hard error if exceeded.
+        // The Jeffreys term is smooth and bounded, so a Firth fit gets no more iterations than
+        // another. More of them would only hide that it does not converge.
         max_iterations: config.max_iterations,
         convergence_tolerance: config.convergence_tolerance,
-        // LM step-halving is a per-iteration damping retry budget; it is
-        // independent of the total outer-iteration cap. Tying the two
-        // together collapsed step halving to 3 under a low outer-imposed
-        // iteration cap, turning recoverable
-        // damping into spurious failures.
+        // The retries of one damped step do not depend on the cap of all iterations: tied to a low
+        // cap they were three, and steps that more damping would have saved failed.
         max_step_halving: base_max_step_halving,
         firth_bias_reduction: firth_active,
         coefficient_lower_bounds: None,
@@ -1025,11 +913,8 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         )?;
     }
 
-    // Candidate screens and a rejected post-loop polish are speculative
-    // mutations of the model's row-space scratch. Reinstall the certified
-    // coefficient state's arrays only when that scratch no longer carries its
-    // exact coefficient identity; the common accepted-state path is an O(p)
-    // bit comparison and performs no extra curvature work.
+    // Screened candidates and a refused polish leave their own arrays over the rows. The certified
+    // state's are put back where the coefficients differ, which is a comparison of bits.
     working_model.refresh_working_arrays_for_state(
         &working_summary.beta,
         &working_summary.state,
@@ -1120,7 +1005,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         x_transformed: x_transformed_final,
         coordinate_frame,
         cache_compacted: false,
-        min_penalized_deviance: working_summary.min_penalized_deviance,
         penalized_root: None,
     };
 
