@@ -1609,6 +1609,15 @@ impl WorkingModelSurvival {
         }
     }
 
+    /// `η` at entry, `η` at exit and `dη/dt` at exit, one value per row.
+    fn row_predictors(&self, beta: &Array1<f64>) -> (Array1<f64>, Array1<f64>, Array1<f64>) {
+        (
+            self.entry_dot(beta) + &self.offset_eta_entry,
+            self.exit_dot(beta) + &self.offset_eta_exit,
+            self.derivative_dot(beta) + &self.offset_derivative_exit,
+        )
+    }
+
     fn fill_entry_row(&self, i: usize, out: &mut [f64]) {
         let time_mat = match &self.design {
             SurvivalDesign::Flat { x_entry, .. } => x_entry,
@@ -2709,10 +2718,7 @@ impl WorkingModelSurvival {
         // Total predictor = target offset + learned deviation.
         // This is the same architecture used for flexible binary links:
         // principled default, plus penalized wiggle/deviation.
-        let eta_entry = self.entry_dot(beta) + &self.offset_eta_entry;
-        let eta_exit = self.exit_dot(beta) + &self.offset_eta_exit;
-        let derivative_raw = self.derivative_dot(beta) + &self.offset_derivative_exit;
-
+        let (eta_entry, eta_exit, derivative_raw) = self.row_predictors(beta);
         let bands = self.predictor_bands(beta);
         let mut workspace = self
             .workspace
@@ -2837,163 +2843,68 @@ impl WorkingModelSurvival {
         })
     }
 
-    /// Directional derivative `D_β H[u_k]` of the unpenalized NLL Hessian along
-    /// the mode response `u_k = -H^{-1} A_k beta_hat`. The returned matrix B
-    /// satisfies `dH/drho_k = A_k + B`.
+    /// The derivative of the unpenalized NLL Hessian in β: `D_β H[u]` along one
+    /// direction, `D²_β H[u, v]` along two (#2912).
     ///
-    /// On the linear Royston-Parmar row
+    /// On the Royston-Parmar row
     /// `w·[exp(η1) − 1{has_entry}·exp(η0) − δ·(η1 + log s)]` the Hessian is
-    /// `exp(η1)·a1a1ᵀ − 1{has_entry}·exp(η0)·a0a0ᵀ + δ·ddᵀ/s²`, so
-    /// `D H[u] = exp(η1)(a1ᵀu)·a1a1ᵀ − 1{has_entry}·exp(η0)(a0ᵀu)·a0a0ᵀ
-    /// − 2δ·(dᵀu)·ddᵀ/s³`. On the floored clamp branch (slope 0) the event
-    /// Hessian block is identically zero in a neighborhood of β, so its
-    /// directional derivative vanishes and the event term is absent.
-    ///
-    /// Called via [`SurvivalDerivProvider`] which adapts the sign convention
-    /// from the unified `HessianDerivativeProvider` trait (positive `v_k`) to
-    /// the negated `u_k` used here.
-    pub(crate) fn survival_hessian_derivative_correction(
-        &self,
-        beta: &Array1<f64>,
-        u_k: &Array1<f64>,
-    ) -> Result<Array2<f64>, EstimationError> {
-        let p = beta.len();
-        let n = self.nrows();
-
-        let eta_entry = self.entry_dot(beta) + &self.offset_eta_entry;
-        let eta_exit = self.exit_dot(beta) + &self.offset_eta_exit;
-        let deriv_raw = self.derivative_dot(beta) + &self.offset_derivative_exit;
-        let guard = self.derivative_guard();
-        let derivative_band = self.predictor_bands(beta).derivative;
-
-        let mut row_exit = vec![0.0_f64; p];
-        let mut row_entry = vec![0.0_f64; p];
-        let mut row_derivative = vec![0.0_f64; p];
-        let mut b_dir = Array2::<f64>::zeros((p, p));
-
-        for i in 0..n {
-            let w_i = self.sampleweight[i];
-            if w_i <= 0.0 {
-                continue;
-            }
-            self.fill_exit_row(i, &mut row_exit);
-            self.fill_entry_row(i, &mut row_entry);
-            self.fill_derivative_row(i, &mut row_derivative);
-
-            let exit_scale = w_i * eta_exit[i].exp() * survival_row_dot(&row_exit, u_k);
-            add_scaled_row_outer(&mut b_dir, &row_exit, exit_scale);
-            if !self.entry_at_origin[i] {
-                let entry_scale = w_i * eta_entry[i].exp() * survival_row_dot(&row_entry, u_k);
-                add_scaled_row_outer(&mut b_dir, &row_entry, -entry_scale);
-            }
-
-            let (s_i, s_slope) = self
-                .stabilized_structural_derivative(deriv_raw[i], derivative_band[i])
-                .unwrap_or((deriv_raw[i], 1.0));
-            if !s_i.is_finite() {
-                return Err(EstimationError::ParameterConstraintViolation(format!(
-                    "survival monotonicity violated in unified trace contraction at row {i}: \
-                     d_eta/dt={s_i:.3e} <= tolerance={guard:.3e}",
-                )));
-            }
-            if self.event_target[i] > 0 && s_slope != 0.0 {
-                if s_i < self.derivative_floor(true, derivative_band[i]) {
-                    return Err(EstimationError::ParameterConstraintViolation(format!(
-                        "survival monotonicity violated in unified trace contraction at row {i}: \
-                         d_eta/dt={s_i:.3e} <= tolerance={guard:.3e} (band {:.3e})",
-                        derivative_band[i]
-                    )));
-                }
-                let inv_s = 1.0 / s_i;
-                let event_scale =
-                    -2.0 * w_i * survival_row_dot(&row_derivative, u_k) * inv_s * inv_s * inv_s;
-                add_scaled_row_outer(&mut b_dir, &row_derivative, event_scale);
-            }
-        }
-
-        Ok(b_dir)
-    }
-
-    /// Second directional derivative `D²_β H[u, v]` of the unpenalized NLL
-    /// Hessian: the survival term of the outer LAML ρ-Hessian (#2912).
-    ///
-    /// On the linear Royston-Parmar row
-    /// `w·[exp(η1) − 1{has_entry}·exp(η0) − δ·(η1 + log s)]` the Hessian is
-    /// `exp(η1)·a1a1ᵀ − 1{has_entry}·exp(η0)·a0a0ᵀ + δ·ddᵀ/s²`, so
-    /// `D²H[u, v] = exp(η1)(a1ᵀu)(a1ᵀv)·a1a1ᵀ − 1{has_entry}·exp(η0)(a0ᵀu)(a0ᵀv)·a0a0ᵀ
-    /// + 6δ·(dᵀu)(dᵀv)·ddᵀ/s⁴`. The event term is absent on the floored clamp
-    /// branch, exactly as in [`Self::survival_hessian_derivative_correction`].
-    pub(crate) fn survival_hessian_second_derivative_correction(
+    /// `exp(η1)·a1a1ᵀ − 1{has_entry}·exp(η0)·a0a0ᵀ + δ·ddᵀ/s²`, so each
+    /// direction multiplies the interval terms by its own `a1ᵀu` and `a0ᵀu`, and
+    /// the event term becomes `−2δ·(dᵀu)·ddᵀ/s³` and then
+    /// `6δ·(dᵀu)(dᵀv)·ddᵀ/s⁴`. On the floored clamp branch (slope 0) the event
+    /// term of the Hessian is zero in a neighborhood of β, and so are these.
+    pub(crate) fn hessian_drift(
         &self,
         beta: &Array1<f64>,
         u: &Array1<f64>,
-        v: &Array1<f64>,
+        v: Option<&Array1<f64>>,
     ) -> Result<Array2<f64>, EstimationError> {
         let p = beta.len();
-        let n = self.nrows();
-
-        let eta_entry = self.entry_dot(beta) + &self.offset_eta_entry;
-        let eta_exit = self.exit_dot(beta) + &self.offset_eta_exit;
-        let deriv_raw = self.derivative_dot(beta) + &self.offset_derivative_exit;
-        let guard = self.derivative_guard();
+        let (eta_entry, eta_exit, derivative_raw) = self.row_predictors(beta);
         let derivative_band = self.predictor_bands(beta).derivative;
+        let along = |weight: f64, row: &[f64]| {
+            let first = weight * survival_row_dot(row, u);
+            v.map_or(first, |v| first * survival_row_dot(row, v))
+        };
 
-        let mut row_exit = vec![0.0_f64; p];
-        let mut row_entry = vec![0.0_f64; p];
-        let mut row_derivative = vec![0.0_f64; p];
-        let mut d2h = Array2::<f64>::zeros((p, p));
-
-        for i in 0..n {
-            let w_i = self.sampleweight[i];
-            if w_i <= 0.0 {
+        let mut row = vec![0.0_f64; p];
+        let mut drift = Array2::<f64>::zeros((p, p));
+        for i in 0..self.nrows() {
+            let w = self.sampleweight[i];
+            if w <= 0.0 {
                 continue;
             }
-            self.fill_exit_row(i, &mut row_exit);
-            self.fill_entry_row(i, &mut row_entry);
-            self.fill_derivative_row(i, &mut row_derivative);
-
-            let exit_scale = w_i
-                * eta_exit[i].exp()
-                * survival_row_dot(&row_exit, u)
-                * survival_row_dot(&row_exit, v);
-            add_scaled_row_outer(&mut d2h, &row_exit, exit_scale);
+            self.fill_exit_row(i, &mut row);
+            add_scaled_row_outer(&mut drift, &row, along(w * eta_exit[i].exp(), &row));
             if !self.entry_at_origin[i] {
-                let entry_scale = w_i
-                    * eta_entry[i].exp()
-                    * survival_row_dot(&row_entry, u)
-                    * survival_row_dot(&row_entry, v);
-                add_scaled_row_outer(&mut d2h, &row_entry, -entry_scale);
+                self.fill_entry_row(i, &mut row);
+                add_scaled_row_outer(&mut drift, &row, -along(w * eta_entry[i].exp(), &row));
             }
 
-            let (s_i, s_slope) = self
-                .stabilized_structural_derivative(deriv_raw[i], derivative_band[i])
-                .unwrap_or((deriv_raw[i], 1.0));
-            if !s_i.is_finite() {
+            let band = derivative_band[i];
+            let (s, slope) = self
+                .stabilized_structural_derivative(derivative_raw[i], band)
+                .unwrap_or((derivative_raw[i], 1.0));
+            let curved = self.event_target[i] > 0 && slope != 0.0;
+            if !s.is_finite() || (curved && s < self.derivative_floor(true, band)) {
                 return Err(EstimationError::ParameterConstraintViolation(format!(
-                    "survival monotonicity violated in unified second-order contraction at row {i}: \
-                     d_eta/dt={s_i:.3e} <= tolerance={guard:.3e}",
+                    "survival monotonicity violated in the Hessian drift at row {i}: \
+                     d_eta/dt={s:.3e} <= tolerance={:.3e} (band {band:.3e})",
+                    self.derivative_guard()
                 )));
             }
-            if self.event_target[i] > 0 && s_slope != 0.0 {
-                if s_i < self.derivative_floor(true, derivative_band[i]) {
-                    return Err(EstimationError::ParameterConstraintViolation(format!(
-                        "survival monotonicity violated in unified second-order contraction at row {i}: \
-                         d_eta/dt={s_i:.3e} <= tolerance={guard:.3e} (band {:.3e})",
-                        derivative_band[i]
-                    )));
-                }
-                let inv_s2 = 1.0 / (s_i * s_i);
-                let event_scale = 6.0
-                    * w_i
-                    * survival_row_dot(&row_derivative, u)
-                    * survival_row_dot(&row_derivative, v)
-                    * inv_s2
-                    * inv_s2;
-                add_scaled_row_outer(&mut d2h, &row_derivative, event_scale);
+            if curved {
+                self.fill_derivative_row(i, &mut row);
+                let inv_s = 1.0 / s;
+                let inv_s2 = 1.0 / (s * s);
+                let scale = match v {
+                    None => along(-2.0 * w, &row) * inv_s * inv_s * inv_s,
+                    Some(_) => along(6.0 * w, &row) * inv_s2 * inv_s2,
+                };
+                add_scaled_row_outer(&mut drift, &row, scale);
             }
         }
-
-        Ok(d2h)
+        Ok(drift)
     }
 
     /// Per-observation gradients of the unpenalized survival NLL with respect
@@ -3025,14 +2936,9 @@ impl WorkingModelSurvival {
     /// exactly (no IFT back-solve required), because β* is a stationary point
     /// of the penalized objective wrt β and the penalty has no θ dependence.
     ///
-    /// Rows with `sampleweight[i] ≤ 0` and non-event rows for `r_D` are
-    /// returned as exact 0.0 so the output can be dot-producted against a
-    /// per-obs baseline-partials array without a mask.
-    ///
-    /// Structural-monotonicity stabilization on `s_i` (see
-    /// `stabilized_structural_derivative`) is applied identically to the
-    /// existing `update_state` path so the residual agrees with the
-    /// NLL that `update_state` evaluates.
+    /// Rows with `sampleweight[i] ≤ 0`, and non-event rows for `r_D`, are zero, so
+    /// the output can be dot-producted against a per-obs baseline-partials array
+    /// without a mask.
     pub fn offset_channel_residuals(
         &self,
         beta: &Array1<f64>,
@@ -3051,7 +2957,7 @@ impl WorkingModelSurvival {
     /// term is linear in `η_X`), and `∂²/∂o_D² = w·δ·(slope/s)²` for the
     /// structural clamp's slope, which is 0 on the floored branch where
     /// `ln s` is locally constant. These are the weights `update_state`
-    /// forms the β-Hessian from, read in the offset coordinates.
+    /// forms the score and the β-Hessian from, read in the offset coordinates.
     pub fn offset_channel_derivatives(
         &self,
         beta: &Array1<f64>,
@@ -3062,78 +2968,25 @@ impl WorkingModelSurvival {
             );
         }
         let n = self.nrows();
-        let eta_entry = self.entry_dot(beta) + &self.offset_eta_entry;
-        let eta_exit = self.exit_dot(beta) + &self.offset_eta_exit;
-        let derivative_raw = self.derivative_dot(beta) + &self.offset_derivative_exit;
-
-        let derivative_band = self.predictor_bands(beta).derivative;
-        let mut r_exit = Array1::<f64>::zeros(n);
-        let mut r_entry = Array1::<f64>::zeros(n);
-        let mut r_deriv = Array1::<f64>::zeros(n);
-        let mut curvatures = vec![[[0.0_f64; 3]; 3]; n];
-
-        for i in 0..n {
-            let w = self.sampleweight[i];
-            if w <= 0.0 {
-                continue;
-            }
-            let entry_age = self.age_entry[i];
-            let exit_age = self.age_exit[i];
-            if !entry_age.is_finite() || !exit_age.is_finite() || exit_age < entry_age {
-                crate::bail_invalid_estim!(
-                    "survival ages must be finite with age_exit >= age_entry"
-                );
-            }
-            let has_entry_interval = !self.entry_at_origin[i];
-            let d = f64::from(self.event_target[i]);
-            // Phase-1 values matching update_state:
-            //   w_exit_i  = w · exp(eta_exit)                    → ∂NLL/∂o_X before − δ·w term
-            //   w_entry_i = w · exp(eta_entry) · 1{has_entry}    → matches −∂NLL/∂o_E sign
-            let w_exit_i = w * eta_exit[i].exp();
-            let w_entry_i = if has_entry_interval {
-                w * eta_entry[i].exp()
-            } else {
-                0.0
-            };
-            if !w_exit_i.is_finite() {
-                crate::bail_invalid_estim!(
-                    "offset_channel_derivatives: w*exp(eta_exit)={w_exit_i:.3e} non-finite at row {i}"
-                );
-            }
-            r_exit[i] = w_exit_i - d * w;
-            r_entry[i] = -w_entry_i;
-            curvatures[i][0][0] = -w_entry_i;
-            curvatures[i][1][1] = w_exit_i;
-            // Same per-row monotonicity rule as `update_state`: a strictly
-            // negative derivative at any observed exit time (event or
-            // censored) falsifies S(t); event rows additionally need
-            // `deriv > guard` because `1/deriv` enters their score.
-            let deriv_raw = derivative_raw[i];
-            let (deriv, deriv_slope) = self
-                .stabilized_structural_derivative(deriv_raw, derivative_band[i])
-                .unwrap_or((deriv_raw, 1.0));
-            let mono_floor = self.derivative_floor(d > 0.0, derivative_band[i]);
-            if !deriv.is_finite() || deriv < mono_floor || (d > 0.0 && !(deriv > 0.0)) {
-                return Err(EstimationError::ParameterConstraintViolation(format!(
-                    "offset_channel_derivatives: derivative ≤ numerical guard at row {i}: {deriv:.3e}"
-                )));
-            }
-            if d > 0.0 {
-                // The clamp slope zeroes the residual on the floored branch,
-                // matching update_state's flat `ln(deriv)` value there.
-                let inv_deriv = deriv_slope / deriv;
-                r_deriv[i] = -w * d * inv_deriv;
-                curvatures[i][2][2] = w * d * inv_deriv * inv_deriv;
-            }
-        }
-
-        let right = Array1::<f64>::zeros(r_exit.len());
+        let (eta_entry, eta_exit, derivative_raw) = self.row_predictors(beta);
+        let bands = self.predictor_bands(beta);
+        let mut rows = SurvivalWorkspace::new(n);
+        self.accumulate_rows(&eta_entry, &eta_exit, &derivative_raw, &bands, &mut rows)?;
+        let curvatures = (0..n)
+            .map(|i| {
+                [
+                    [-rows.w_hess_entry[i], 0.0, 0.0],
+                    [0.0, rows.w_hess_exit[i], 0.0],
+                    [0.0, 0.0, rows.w_event_outer[i]],
+                ]
+            })
+            .collect();
         Ok((
             OffsetChannelResiduals {
-                exit: r_exit,
-                entry: r_entry,
-                derivative: r_deriv,
-                right,
+                exit: &rows.w_hess_exit - &rows.w_event,
+                entry: -&rows.w_hess_entry,
+                derivative: -&rows.w_event_inv_deriv,
+                right: Array1::zeros(n),
             },
             OffsetChannelCurvatures { rows: curvatures },
         ))
@@ -3733,14 +3586,8 @@ impl WorkingModelSurvival {
 
 }
 
-/// Derivative provider that adapts survival third-derivative Hessian corrections
-/// to the unified [`HessianDerivativeProvider`](gam_solve::estimate::reml::reml_outer_engine::HessianDerivativeProvider)
-/// trait.
-///
-/// The unified trait supplies `v_k = H^{-1}(A_k beta_hat)` (positive sign),
-/// whereas the survival engine's
-/// [`survival_hessian_derivative_correction`](WorkingModelSurvival::survival_hessian_derivative_correction)
-/// expects `u_k = -v_k`. This provider handles the sign conversion.
+/// [`WorkingModelSurvival::hessian_drift`] at the inner mode, for the unified
+/// REML/LAML evaluator.
 pub(crate) struct SurvivalDerivProvider {
     model: WorkingModelSurvival,
     beta: Array1<f64>,
@@ -3759,16 +3606,11 @@ impl gam_solve::estimate::reml::reml_outer_engine::HessianDerivativeProvider
         &self,
         v_k: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        // The trait provides v_k = H^{-1}(A_k beta_hat) (positive).
-        // The survival method expects u_k = -H^{-1} A_k beta_hat = -v_k.
-        let u_k = -v_k;
-        match self
-            .model
-            .survival_hessian_derivative_correction(&self.beta, &u_k)
-        {
-            Ok(correction) => Ok(Some(correction)),
-            Err(e) => Err(e.to_string()),
-        }
+        // The trait gives `v_k = H⁻¹(A_k β̂)`; the mode moves by `−v_k`.
+        self.model
+            .hessian_drift(&self.beta, &-v_k, None)
+            .map(Some)
+            .map_err(|e| e.to_string())
     }
 
     /// The outer-Hessian drift for the ρ pair `(k, l)`: `D_β H[u_kl]` plus
@@ -3780,15 +3622,12 @@ impl gam_solve::estimate::reml::reml_outer_engine::HessianDerivativeProvider
         v_l: &Array1<f64>,
         u_kl: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        let mut correction = self
-            .model
-            .survival_hessian_derivative_correction(&self.beta, u_kl)
-            .map_err(|e| e.to_string())?;
-        correction += &self
-            .model
-            .survival_hessian_second_derivative_correction(&self.beta, v_k, v_l)
-            .map_err(|e| e.to_string())?;
-        Ok(Some(correction))
+        let drift = |u: &Array1<f64>, v: Option<&Array1<f64>>| {
+            self.model
+                .hessian_drift(&self.beta, u, v)
+                .map_err(|e| e.to_string())
+        };
+        Ok(Some(drift(u_kl, None)? + &drift(v_k, Some(v_l))?))
     }
 
     fn has_corrections(&self) -> bool {
@@ -5305,14 +5144,14 @@ mod tests {
         let u = array![0.3_f64, -0.2];
         let v = array![-0.15_f64, 0.25];
         let analytic = model
-            .survival_hessian_second_derivative_correction(&beta, &u, &v)
+            .hessian_drift(&beta, &u, Some(&v))
             .expect("second-order drift");
         let h = 1e-5;
         let plus = model
-            .survival_hessian_derivative_correction(&(&beta + &(&v * h)), &u)
+            .hessian_drift(&(&beta + &(&v * h)), &u, None)
             .expect("first-order drift at beta + h v");
         let minus = model
-            .survival_hessian_derivative_correction(&(&beta - &(&v * h)), &u)
+            .hessian_drift(&(&beta - &(&v * h)), &u, None)
             .expect("first-order drift at beta - h v");
         let fd = (plus - minus) / (2.0 * h);
         assert!(
