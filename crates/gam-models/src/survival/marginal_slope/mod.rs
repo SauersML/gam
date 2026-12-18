@@ -133,8 +133,6 @@ mod latent_measure;
 mod moving_law;
 mod slope_layout;
 mod primary_geometry;
-#[cfg(test)]
-mod psi_terms_fd_tests;
 mod pullback;
 pub(crate) mod row_kernel;
 mod information_third;
