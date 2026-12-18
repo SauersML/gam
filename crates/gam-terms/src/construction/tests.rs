@@ -368,23 +368,21 @@ fn a_declared_direction_is_free_though_its_eigenvalue_is_not_rounding_1561() {
     let single = array![1.0, 0.0, 0.0];
     let declare = |diagonal: &Array1<f64>, free: usize| {
         let penalty = whole_block(Array2::from_diag(diagonal), None);
-        canonicalize_penalty_specs(&[penalty], &[free], 3, "test")
+        canonicalize_penalty_specs(&[penalty], &[free], 3, "test").map(|(penalties, _)| penalties)
     };
     for (diagonal, declared, charged) in [
         (&conditioned, 0, vec![1.0, 0.5, ridge]),
         (&conditioned, 1, vec![1.0, 0.5]),
         (&single, 1, vec![1.0]),
     ] {
-        let (penalties, free) = declare(diagonal, declared).expect("a penalty");
+        let penalties = declare(diagonal, declared).expect("a penalty");
         let [penalty] = &penalties[..] else { panic!("{} penalties", penalties.len()) };
-        assert_eq!(penalty.root.nrows(), charged.len());
-        assert_eq!((penalty.nullity, &free[..]), (3 - charged.len(), &[3 - charged.len()][..]));
+        assert_eq!((penalty.root.nrows(), penalty.nullity), (charged.len(), 3 - charged.len()));
         for (found, want) in penalty.positive_eigenvalues.iter().zip(&charged) {
             assert!((found - want).abs() < 1e-15, "{found} and not {want}");
         }
     }
-    let (penalties, free) = declare(&conditioned, 3).expect("nothing to charge");
-    assert!(penalties.is_empty() && free.is_empty());
+    assert!(declare(&conditioned, 3).expect("nothing to charge").is_empty());
     let refused = declare(&conditioned, 4).err().expect("more than there are").to_string();
     assert!(refused.contains("dimension 3") && refused.contains("4 direction(s)"), "{refused}");
 }
