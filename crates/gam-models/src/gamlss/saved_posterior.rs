@@ -1,5 +1,6 @@
 //! The posterior of a saved location-scale fit at its smoothing parameters.
 
+use super::dispersion_family::DispersionGlmLocationScaleFamily;
 use super::*;
 use crate::inference::model::{
     FittedEstimator, FittedModel, PredictModelClass, gaussian_location_scale_saved_response_scale,
