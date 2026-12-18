@@ -449,8 +449,9 @@ mod tests {
             let partials = |order| matern(nu).partials(center, order).expect("the partials");
             assert_eq!(partials(0)[[0, 2, 0]], 1.0);
             assert_eq!(partials(1).slice(s![0, 2, ..]), Array1::<f64>::zeros(2));
-            let bend = partials(2).slice_move(s![0, 2, ..]);
-            assert!(bend[0] < 0.0 && bend[0] == bend[3] && bend[1] == 0.0 && bend[2] == 0.0);
+            let bends = partials(2);
+            let [xx, xz, zx, zz] = [0, 1, 2, 3].map(|part| bends[[0, 2, part]]);
+            assert!(xx < 0.0 && xx == zz && xz == 0.0 && zx == 0.0, "{nu:?}: {bends}");
         }
         assert!(matern(MaternNu::Half).partials(center, 1).is_ok());
         assert!(matern(MaternNu::Half).partials(center, 2).is_err());
