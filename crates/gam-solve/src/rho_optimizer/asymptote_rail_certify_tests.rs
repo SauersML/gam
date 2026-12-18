@@ -5,7 +5,7 @@
 use super::*;
 use crate::estimate::outer_eval_capture::record_certificate_parts;
 use crate::rho_optimizer::rail_face::RailFaceLimit;
-use crate::rho_optimizer::zero_smoothing_face::{ZeroSmoothingFace, ZeroSmoothingFaceOutcome};
+use crate::rho_optimizer::zero_smoothing_face::ZeroSmoothingFace;
 use ndarray::array;
 
 /// 100 rows, so that values are told apart to `1/200`, and 5 coefficients.
@@ -78,7 +78,7 @@ fn a_proven_limit_certifies_a_rail_without_an_evaluation_2348() {
     let mut objective = unasked().with_rail_face_limit(
         move |_: &mut (), _: &Array1<f64>, face: &[usize]| {
             assert_eq!(face, [0]);
-            Ok(RailFaceLimitOutcome::Available(Box::new(infinite.clone())))
+            Ok(infinite.clone())
         },
     );
     let rails = verdict(&mut objective, array![end], array![[2.0 * left]], 0).expect("proven");
@@ -98,7 +98,7 @@ fn a_proven_limit_certifies_a_rail_without_an_evaluation_2348() {
     let mut objective = unasked().with_zero_smoothing_face(
         move |_: &mut (), _: &Array1<f64>, face: &[usize]| {
             assert_eq!(face, [0]);
-            Ok(ZeroSmoothingFaceOutcome::Available(Box::new(zero.clone())))
+            Ok(zero.clone())
         },
     );
     let rails = verdict(&mut objective, array![-end], array![[3.0 * left]], 0).expect("proven");

@@ -41,12 +41,10 @@
 
 use super::*;
 use crate::rho_optimizer::rail_face::{
-    LamlFaceParts, RailFaceLimitOutcome, face_release_bases, gaussian_rail_face_limit,
+    FaceDecline, LamlFaceParts, RailFaceLimit, face_release_bases, gaussian_rail_face_limit,
     laml_rail_face_limit, released_rank, split_face_penalties,
 };
-use crate::rho_optimizer::zero_smoothing_face::{
-    ZeroSmoothingFaceOutcome, gaussian_zero_smoothing_face,
-};
+use crate::rho_optimizer::zero_smoothing_face::{ZeroSmoothingFace, gaussian_zero_smoothing_face};
 
 impl RemlState<'_> {
     /// Build the analytic λ→∞ limit data for the rail face `face` (ρ-block
@@ -60,7 +58,7 @@ impl RemlState<'_> {
         &self,
         rho: &Array1<f64>,
         face: &[usize],
-    ) -> Result<RailFaceLimitOutcome, EstimationError> {
+    ) -> Result<RailFaceLimit, FaceDecline> {
         let mut outside = self.outside_every_closed_form();
         // Not `matches!(prior, Flat)`: `Gamma(1, 0)` is the same flat
         // coordinate spelled differently, and an `Independent` prior can be
@@ -74,23 +72,21 @@ impl RemlState<'_> {
             ));
         }
         if let Some(reason) = outside {
-            return Ok(RailFaceLimitOutcome::OutsideClosedForm {
-                reason: reason.to_string(),
-            });
+            return Err(FaceDecline::OutsideClosedForm(reason.to_string()));
         }
         let design = self
             .x
             .try_to_dense_by_chunks("rail face limit")
             .map_err(EstimationError::RemlOptimizationFailed)?;
         if self.config.likelihood.spec.is_gaussian_identity() {
-            return Ok(gaussian_rail_face_limit(
+            return gaussian_rail_face_limit(
                 design.view(),
                 (&self.y - &self.offset).view(),
                 self.weights,
                 self.canonical_penalties.as_slice(),
                 rho,
                 face,
-            ));
+            );
         }
 
         // ── the LAML closed form ────────────────────────────────────────
@@ -101,26 +97,26 @@ impl RemlState<'_> {
             self.config.likelihood.spec.response,
             ResponseFamily::Binomial | ResponseFamily::Poisson
         ) {
-            return Ok(RailFaceLimitOutcome::OutsideClosedForm {
-                reason: "the LAML closed form is derived for fixed-unit-dispersion families \
-                         (binomial, poisson); this family's dispersion enters the criterion \
-                         through terms the form does not carry"
-                    .to_string(),
-            });
+            return Err(FaceDecline::OutsideClosedForm(
+                "the LAML closed form is derived for fixed-unit-dispersion families \
+                 (binomial, poisson); this family's dispersion enters the criterion \
+                 through terms the form does not carry"
+                    .into(),
+            ));
         }
         if self.config.firth_bias_reduction {
-            return Ok(RailFaceLimitOutcome::OutsideClosedForm {
-                reason: "the Jeffreys/Firth term is armed: the criterion carries a logdet \
-                         prior this closed form does not model"
-                    .to_string(),
-            });
+            return Err(FaceDecline::OutsideClosedForm(
+                "the Jeffreys/Firth term is armed: the criterion carries a logdet \
+                 prior this closed form does not model"
+                    .into(),
+            ));
         }
         if self.block_correction_latched() {
-            return Ok(RailFaceLimitOutcome::OutsideClosedForm {
-                reason: "the criterion carries the block quadrature correction, whose lambda -> \
-                         infinity limit and slope this closed form does not model"
-                    .to_string(),
-            });
+            return Err(FaceDecline::OutsideClosedForm(
+                "the criterion carries the block quadrature correction, whose lambda -> \
+                 infinity limit and slope this closed form does not model"
+                    .into(),
+            ));
         }
         self.laml_rail_face_limit_via_limit_fit(&design, rho, face)
     }
@@ -152,7 +148,7 @@ impl RemlState<'_> {
         &self,
         rho: &Array1<f64>,
         face: &[usize],
-    ) -> Result<ZeroSmoothingFaceOutcome, EstimationError> {
+    ) -> Result<ZeroSmoothingFace, FaceDecline> {
         let mut outside = self.outside_every_closed_form();
         if !self.config.likelihood.spec.is_gaussian_identity() {
             outside = outside.or(Some(
@@ -161,22 +157,18 @@ impl RemlState<'_> {
             ));
         }
         if let Some(reason) = outside {
-            return Ok(ZeroSmoothingFaceOutcome::OutsideClosedForm {
-                reason: reason.to_string(),
-            });
+            return Err(FaceDecline::OutsideClosedForm(reason.to_string()));
         }
         let mut prior_rates = Vec::with_capacity(face.len());
         for &coordinate in face.iter() {
             match self.rho_prior.lower_tail_linear_rate(coordinate) {
                 Some(rate) => prior_rates.push(rate),
                 None => {
-                    return Ok(ZeroSmoothingFaceOutcome::OutsideClosedForm {
-                        reason: format!(
-                            "the rho-prior on coordinate {coordinate} is not linear in lambda, so \
-                             its gradient does not vanish into the lambda -> 0 tail and there is \
-                             no zero-smoothing face for the closed form to describe"
-                        ),
-                    });
+                    return Err(FaceDecline::OutsideClosedForm(format!(
+                        "the rho-prior on coordinate {coordinate} is not linear in lambda, so \
+                         its gradient does not vanish into the lambda -> 0 tail and there is \
+                         no zero-smoothing face for the closed form to describe"
+                    )));
                 }
             }
         }
@@ -184,7 +176,7 @@ impl RemlState<'_> {
             .x
             .try_to_dense_by_chunks("zero-smoothing face")
             .map_err(EstimationError::RemlOptimizationFailed)?;
-        Ok(gaussian_zero_smoothing_face(
+        gaussian_zero_smoothing_face(
             design.view(),
             (&self.y - &self.offset).view(),
             self.weights,
@@ -192,7 +184,7 @@ impl RemlState<'_> {
             rho,
             face,
             &prior_rates,
-        ))
+        )
     }
 
     /// Solve the λ=∞ limit model — the fit restricted to the face's common
@@ -204,23 +196,16 @@ impl RemlState<'_> {
         design: &Array2<f64>,
         rho: &Array1<f64>,
         face: &[usize],
-    ) -> Result<RailFaceLimitOutcome, EstimationError> {
+    ) -> Result<RailFaceLimit, FaceDecline> {
         let split =
-            match split_face_penalties(self.canonical_penalties.as_slice(), rho, face, self.p) {
-                Ok(split) => split,
-                Err(outcome) => return Ok(outcome),
-            };
-        let bases = match face_release_bases(&split.s_face_unit) {
-            Ok(bases) => bases,
-            Err(outcome) => return Ok(outcome),
-        };
+            split_face_penalties(self.canonical_penalties.as_slice(), rho, face, self.p)?;
+        let bases = face_release_bases(&split.s_face_unit)?;
         let pinned = bases.z_basis.ncols();
         if pinned == 0 {
-            return Ok(RailFaceLimitOutcome::FaceUnavailable {
-                reason:
-                    "the face releases every direction: the lambda=infinity limit model is empty"
-                        .to_string(),
-            });
+            return Err(FaceDecline::FaceUnavailable(
+                "the face releases every direction: the lambda=infinity limit model is empty"
+                    .into(),
+            ));
         }
 
         // The limit model's penalties: `ZᵀS_jZ` for each survivor at its own
@@ -242,10 +227,7 @@ impl RemlState<'_> {
                 }
             }
             let reduced = bases.z_basis.t().dot(&full).dot(&bases.z_basis);
-            let rank = match released_rank(&reduced) {
-                Ok(rank) => rank,
-                Err(reason) => return Ok(RailFaceLimitOutcome::FaceUnavailable { reason }),
-            };
+            let rank = released_rank(&reduced).map_err(FaceDecline::FaceUnavailable)?;
             if rank == 0 {
                 continue;
             }
@@ -263,10 +245,9 @@ impl RemlState<'_> {
             // We filtered rank-0 blocks ourselves, so canonicalization must
             // keep every spec; a drop here means the two rank scans disagree
             // and the reduced ρ vector would be misaligned.
-            return Ok(RailFaceLimitOutcome::FaceUnavailable {
-                reason: "reduced-penalty canonicalization dropped a block the rank scan kept"
-                    .to_string(),
-            });
+            return Err(FaceDecline::FaceUnavailable(
+                "reduced-penalty canonicalization dropped a block the rank scan kept".into(),
+            ));
         }
 
         let pirls_config = self.config.as_pirls_config();
@@ -285,7 +266,8 @@ impl RemlState<'_> {
             linear_constraints_original: None,
         };
         let reduced_rho = Array1::from(reduced_rho);
-        let rho_view = gam_problem::LogSmoothingParamsView::new(reduced_rho.view())?;
+        let rho_view = gam_problem::LogSmoothingParamsView::new(reduced_rho.view())
+            .map_err(EstimationError::from)?;
         let limit_fit = match crate::pirls::fit_model_for_fixed_rho(
             rho_view,
             problem,
@@ -299,18 +281,16 @@ impl RemlState<'_> {
                 // face (LIMIT_INNER_DIVERGED in the design's taxonomy), not
                 // an error in the caller's fit: decline and leave the
                 // measured-tail path its authority.
-                return Ok(RailFaceLimitOutcome::FaceUnavailable {
-                    reason: format!("the lambda=infinity limit fit did not solve: {err}"),
-                });
+                return Err(FaceDecline::FaceUnavailable(format!(
+                    "the lambda=infinity limit fit did not solve: {err}"
+                )));
             }
         };
         if !matches!(limit_fit.status, crate::pirls::PirlsStatus::Converged) {
-            return Ok(RailFaceLimitOutcome::FaceUnavailable {
-                reason: format!(
-                    "the lambda=infinity limit fit did not converge: {:?}",
-                    limit_fit.status
-                ),
-            });
+            return Err(FaceDecline::FaceUnavailable(format!(
+                "the lambda=infinity limit fit did not converge: {:?}",
+                limit_fit.status
+            )));
         }
         // Both honest labels are inside the form. `ObservedExact` is the
         // exact Laplace curvature; `ExpectedInformationSurrogate` on these
@@ -323,13 +303,11 @@ impl RemlState<'_> {
         if let crate::pirls::ExportedLaplaceCurvature::InvalidObservedCurvature { .. } =
             limit_fit.exported_laplace_curvature
         {
-            return Ok(RailFaceLimitOutcome::FaceUnavailable {
-                reason: format!(
-                    "the limit fit's observed curvature is invalid ({:?}); its Laplace \
-                     logdet is not trustworthy",
-                    limit_fit.exported_laplace_curvature
-                ),
-            });
+            return Err(FaceDecline::FaceUnavailable(format!(
+                "the limit fit's observed curvature is invalid ({:?}); its Laplace \
+                 logdet is not trustworthy",
+                limit_fit.exported_laplace_curvature
+            )));
         }
 
         // Reduced coefficients back to the reduced-original basis, then to
@@ -349,7 +327,7 @@ impl RemlState<'_> {
             score_residuals[i] = limit_fit.solveweights[i]
                 * (limit_fit.solveworking_response[i] - limit_fit.final_eta[i]);
         }
-        Ok(laml_rail_face_limit(
+        laml_rail_face_limit(
             design.view(),
             self.canonical_penalties.as_slice(),
             rho,
@@ -361,7 +339,7 @@ impl RemlState<'_> {
                 weight_eta_derivatives: limit_fit.solve_c_array.view(),
                 convergence_tolerance: pirls_config.convergence_tolerance,
             },
-        ))
+        )
     }
 }
 
@@ -370,9 +348,7 @@ mod rail_face_limit_tests {
     use super::*;
     use crate::rho_optimizer::OuterEvalOrder;
     use gam_problem::{LikelihoodSpec, StandardLink};
-    use crate::rho_optimizer::rail_face::{
-        FaceCoordinateKind, RailFaceLimit, RailFaceProof, RailFaceVerdict, certify_rail_face,
-    };
+    use crate::rho_optimizer::rail_face::{FaceCoordinateKind, RailFaceProof, certify_rail_face};
 
     /// A response on the columns `1, t, t², t³`.
     struct Cubic {
@@ -471,17 +447,11 @@ mod rail_face_limit_tests {
     }
 
     fn limit(state: &RemlState<'_>, face: &[usize], depth: f64) -> RailFaceLimit {
-        match state.rail_face_limit(&point(state, face, depth), face).expect("a gate, no error") {
-            RailFaceLimitOutcome::Available(limit) => *limit,
-            other => panic!("{other:?}"),
-        }
+        state.rail_face_limit(&point(state, face, depth), face).expect("a limit")
     }
 
     fn proof(state: &RemlState<'_>, face: &[usize], depth: f64) -> RailFaceProof {
-        match certify_rail_face(&limit(state, face, depth)) {
-            RailFaceVerdict::Certified(proof) => proof,
-            RailFaceVerdict::Refused { reason } => panic!("{reason}"),
-        }
+        certify_rail_face(&limit(state, face, depth)).expect("a proof")
     }
 
     /// `∂V/∂ρ` on the face.
@@ -567,12 +537,8 @@ mod rail_face_limit_tests {
             (gaussian.state(vec![ridge(BEND), ridge(SLOPE)]), 12.0),
             (binomial.state(vec![ridge(BEND)]), 11.0),
         ] {
-            match certify_rail_face(&limit(&state, &[0], depth)) {
-                RailFaceVerdict::Refused { reason } => {
-                    assert!(reason.contains("lowers the criterion"), "{reason}");
-                }
-                RailFaceVerdict::Certified(proof) => panic!("{proof:?}"),
-            }
+            let reason = certify_rail_face(&limit(&state, &[0], depth)).expect_err("a refusal");
+            assert!(reason.contains("lowers the criterion"), "{reason}");
             assert!(slopes(&state, &[0], depth)[0] > 0.0);
         }
     }
@@ -597,7 +563,7 @@ mod rail_face_limit_tests {
         let constant = half_trace(&released, &found.first_order_form);
         let measured = -12.0_f64.exp() * slopes(&state, &[0, 1], 12.0).iter().sum::<f64>();
         assert!(close(measured, constant, 1e-3), "{measured} against {constant}");
-        assert!(matches!(certify_rail_face(&found), RailFaceVerdict::Refused { .. }));
+        assert!(certify_rail_face(&found).is_err());
     }
 
     /// The weights of a binomial fit move with its coefficients, which adds `g dᵀ + d gᵀ` to the
@@ -640,8 +606,8 @@ mod rail_face_limit_tests {
             (&firth.state(vec![ridge(BEND)]), "Firth"),
             (&corrected, "block quadrature"),
         ] {
-            match state.rail_face_limit(&point(state, &[0], 12.0), &[0]).expect("a gate, no error") {
-                RailFaceLimitOutcome::OutsideClosedForm { reason } => {
+            match state.rail_face_limit(&point(state, &[0], 12.0), &[0]) {
+                Err(FaceDecline::OutsideClosedForm(reason)) => {
                     assert!(reason.contains(term), "{reason}");
                 }
                 other => panic!("{term}: {other:?}"),
@@ -658,10 +624,7 @@ mod rail_face_limit_tests {
         let data = Cubic::gaussian(95, 6.0);
         let state = data.state(vec![ridge(BEND), ridge([0.0, 1.0, 1.0, 1.0])]);
         for (depth, tolerance) in [(-10.0_f64, 1e-3), (-14.0, 2e-5)] {
-            let law = match state.zero_smoothing_face(&point(&state, &[0], depth), &[0]) {
-                Ok(ZeroSmoothingFaceOutcome::Available(law)) => law,
-                other => panic!("{other:?}"),
-            };
+            let law = state.zero_smoothing_face(&point(&state, &[0], depth), &[0]).expect("a law");
             let measured = (-depth).exp() * slopes(&state, &[0], depth)[0];
             assert!(law.slopes[0] > law.slope_bands[0]);
             assert!(close(measured, law.slopes[0], tolerance), "{measured}, {}", law.slopes[0]);
@@ -679,7 +642,7 @@ mod rail_face_limit_tests {
             (line.state(vec![ridge(BEND), ridge([0.0, 0.0, 1.0, 1.0])]), "exact"),
         ] {
             match state.zero_smoothing_face(&point(&state, &[0], -12.0), &[0]) {
-                Ok(ZeroSmoothingFaceOutcome::FaceUnavailable { reason }) => {
+                Err(FaceDecline::FaceUnavailable(reason)) => {
                     assert!(reason.contains(word), "{reason}");
                 }
                 other => panic!("{word}: {other:?}"),

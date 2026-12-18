@@ -170,7 +170,7 @@ use faer::Side;
 use gam_linalg::faer_ndarray::FaerEigh;
 use gam_linalg::matrix::symmetrize;
 use gam_linalg::roundoff::accumulation_growth;
-use crate::model_types::FacePositivityRoute;
+use crate::model_types::{EstimationError, FacePositivityRoute};
 use gam_terms::construction::CanonicalPenalty;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
 
@@ -267,18 +267,6 @@ pub(crate) struct RailFaceProof {
     pub estimand_travel: f64,
 }
 
-/// Verdict of the analytic face certificate.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum RailFaceVerdict {
-    /// The first-order expansion `½tr((Σ_j A_j/t_j)⁻¹C)` is strictly positive
-    /// for every way of coming off the face: the criterion strictly increases
-    /// for every finite smoothing parameter on the face and on every sub-face.
-    Certified(RailFaceProof),
-    /// The analytic data does not prove the face. Carries the measured
-    /// evidence, never a bare flag.
-    Refused { reason: String },
-}
-
 /// Eigenvectors of a PSD matrix whose eigenvalues are indistinguishable from
 /// zero — an orthonormal basis of its null space. Returns `q×m`.
 fn null_space_basis(matrix: &Array2<f64>) -> Result<Array2<f64>, String> {
@@ -372,14 +360,13 @@ fn half_trace_inverse_product(a: &Array2<f64>, c: &Array2<f64>) -> Result<f64, S
 /// route. Every sign decision clears its own rounding band, derived from the
 /// limit's [`RailFaceLimit::form_error_bound`]; refusals carry the measured
 /// statistic and band so a declined face explains itself.
-pub(crate) fn certify_rail_face(limit: &RailFaceLimit) -> RailFaceVerdict {
-    let refuse = |reason: String| RailFaceVerdict::Refused { reason };
+pub(crate) fn certify_rail_face(limit: &RailFaceLimit) -> Result<RailFaceProof, String> {
     let q = limit.first_order_form.nrows();
     if limit.face.is_empty() {
-        return refuse("empty rail face".to_string());
+        return Err("empty rail face".to_string());
     }
     if q == 0 {
-        return refuse("the face releases no direction".to_string());
+        return Err("the face releases no direction".to_string());
     }
     if limit.first_order_form.ncols() != q
         || limit.released_score.len() != q
@@ -390,7 +377,7 @@ pub(crate) fn certify_rail_face(limit: &RailFaceLimit) -> RailFaceVerdict {
             .iter()
             .any(|a| a.nrows() != q || a.ncols() != q)
     {
-        return refuse("face limit data has inconsistent dimensions".to_string());
+        return Err("face limit data has inconsistent dimensions".to_string());
     }
     if limit.first_order_form.iter().any(|v| !v.is_finite())
         || limit.released_score.iter().any(|v| !v.is_finite())
@@ -399,21 +386,20 @@ pub(crate) fn certify_rail_face(limit: &RailFaceLimit) -> RailFaceVerdict {
             .iter()
             .any(|a| a.iter().any(|v| !v.is_finite()))
     {
-        return refuse("face limit data is not finite".to_string());
+        return Err("face limit data is not finite".to_string());
     }
 
     if !limit.form_error_bound.is_finite() || limit.form_error_bound < 0.0 {
-        return refuse(format!(
+        return Err(format!(
             "face limit form error bound {:.3e} is not a finite non-negative number",
             limit.form_error_bound
         ));
     }
 
     let form = symmetrize(&limit.first_order_form);
-    let (values, form_vectors) = match form.eigh(Side::Lower) {
-        Ok(pair) => pair,
-        Err(err) => return refuse(format!("first-order form eigendecomposition failed: {err}")),
-    };
+    let (values, form_vectors) = form
+        .eigh(Side::Lower)
+        .map_err(|err| format!("first-order form eigendecomposition failed: {err}"))?;
     let min_curvature = values.iter().fold(f64::INFINITY, |acc, v| acc.min(*v));
     let form_norm = values.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
     // `λ_min(C)` is a measured fact only outside the error of forming `C`
@@ -435,20 +421,14 @@ pub(crate) fn certify_rail_face(limit: &RailFaceLimit) -> RailFaceVerdict {
     let mut coordinate_kinds = Vec::with_capacity(limit.face.len());
     let mut released_ranks = Vec::with_capacity(limit.face.len());
     for idx in 0..limit.face.len() {
-        match released_rank(&limit.released_penalties[idx]) {
-            Ok(rank) => released_ranks.push(rank),
-            Err(err) => return refuse(err),
-        }
+        released_ranks.push(released_rank(&limit.released_penalties[idx])?);
         let mut rest = Array2::<f64>::zeros((q, q));
         for (other, penalty) in limit.released_penalties.iter().enumerate() {
             if other != idx {
                 rest += penalty;
             }
         }
-        let free = match null_space_basis(&rest) {
-            Ok(basis) => basis,
-            Err(err) => return refuse(err),
-        };
+        let free = null_space_basis(&rest)?;
         if free.ncols() == 0 {
             tail_constants.push(0.0);
             tail_bands.push(0.0);
@@ -456,10 +436,7 @@ pub(crate) fn certify_rail_face(limit: &RailFaceLimit) -> RailFaceVerdict {
             continue;
         }
         let own = free.t().dot(&limit.released_penalties[idx]).dot(&free);
-        let (own_basis, own_values) = match range_eigenpairs(&own) {
-            Ok(pair) => pair,
-            Err(err) => return refuse(err),
-        };
+        let (own_basis, own_values) = range_eigenpairs(&own)?;
         if own_values.is_empty() {
             tail_constants.push(0.0);
             tail_bands.push(0.0);
@@ -483,7 +460,7 @@ pub(crate) fn certify_rail_face(limit: &RailFaceLimit) -> RailFaceVerdict {
         let tau_j =
             0.5 * inverse_trace * curvature_band + c_j.abs() * gamma_q * own_conditioning;
         if !c_j.is_finite() || !tau_j.is_finite() {
-            return refuse(format!(
+            return Err(format!(
                 "face coordinate {} has a non-finite analytic pencil constant {c_j:.3e} \
                  (band {tau_j:.3e})",
                 limit.face[idx]
@@ -493,7 +470,7 @@ pub(crate) fn certify_rail_face(limit: &RailFaceLimit) -> RailFaceVerdict {
             // A measured NEGATIVE slope: `f(t) = c_j t_j` along this
             // coordinate's own release, so pulling it back from λ=∞ lowers
             // the criterion. This refutes the face on every route.
-            return refuse(format!(
+            return Err(format!(
                 "releasing face coordinate {} alone lowers the criterion at first order: \
                  c={c_j:.6e} < −τ={:.3e} — λ=∞ is not a minimizer on this face",
                 limit.face[idx], tau_j
@@ -514,7 +491,7 @@ pub(crate) fn certify_rail_face(limit: &RailFaceLimit) -> RailFaceVerdict {
             coordinate_kinds[idx] == FaceCoordinateKind::StrictOutward
                 && !(tail_constants[idx] > 0.0)
         }) {
-            return refuse(format!(
+            return Err(format!(
                 "face coordinate {} has a non-positive analytic pencil constant {:.6e} \
                  against a positive-definite face form — released geometry is degenerate",
                 limit.face[idx], tail_constants[idx]
@@ -535,7 +512,7 @@ pub(crate) fn certify_rail_face(limit: &RailFaceLimit) -> RailFaceVerdict {
             }
             let (c_j, tau_j) = (tail_constants[idx], tail_bands[idx]);
             if !(c_j > tau_j) {
-                return refuse(format!(
+                return Err(format!(
                     "face coordinate {} has an unresolved first-order slope: |c|={:.3e} ≤ \
                      τ={tau_j:.3e}, so its sign is not a measured fact; the face's first-order \
                      form is indefinite (λ_min(C)={min_curvature:.6e} ≤ band \
@@ -549,13 +526,13 @@ pub(crate) fn certify_rail_face(limit: &RailFaceLimit) -> RailFaceVerdict {
             }
         }
         let Some((c_bind, tau_bind)) = binding else {
-            return refuse("no face coordinate carries an identified first-order slope".to_string());
+            return Err("no face coordinate carries an identified first-order slope".to_string());
         };
         (FacePositivityRoute::IndependentRanges, c_bind, tau_bind)
     } else if released_rank_total < q {
         // The ranks sum below `q`, so their union cannot span the released
         // subspace: some released direction is penalized by no face member.
-        return refuse(format!(
+        return Err(format!(
             "the face's released ranges do not span the released subspace (Σ rank A_j = \
              {released_rank_total} < q = {q})"
         ));
@@ -578,7 +555,7 @@ pub(crate) fn certify_rail_face(limit: &RailFaceLimit) -> RailFaceVerdict {
         match certify_overlapping_face(&overlap, curvature_band) {
             Ok((lower, cell_band)) => (FacePositivityRoute::SimplexBound, lower, cell_band),
             Err(reason) => {
-                return refuse(format!(
+                return Err(format!(
                     "face first-order form is indefinite (λ_min(C)={min_curvature:.6e} ≤ band \
                      {curvature_band:.3e}, ‖C‖={form_norm:.3e}) and the face's released ranges \
                      overlap (Σ rank A_j = {released_rank_total} > q = {q}); on the release \
@@ -593,10 +570,8 @@ pub(crate) fn certify_rail_face(limit: &RailFaceLimit) -> RailFaceVerdict {
     for penalty in limit.released_penalties.iter() {
         unit_face += penalty;
     }
-    let joint_tail_constant = match half_trace_inverse_product(&unit_face, &form) {
-        Ok(value) => value,
-        Err(err) => return refuse(format!("joint face law unavailable: {err}")),
-    };
+    let joint_tail_constant = half_trace_inverse_product(&unit_face, &form)
+        .map_err(|err| format!("joint face law unavailable: {err}"))?;
 
     // Price the shipped point: `V(ρ̂) − V_∞ = ½tr((Σ_j λ_j QᵀS_jQ)⁻¹C)` and the
     // matching coefficient offset `(Σ_j λ_j QᵀS_jQ)⁻¹Qᵀg_c`.
@@ -604,7 +579,7 @@ pub(crate) fn certify_rail_face(limit: &RailFaceLimit) -> RailFaceVerdict {
     for (penalty, &rho) in limit.released_penalties.iter().zip(limit.face_rho.iter()) {
         let lambda = rho.exp();
         if !lambda.is_finite() || lambda <= 0.0 {
-            return refuse(format!(
+            return Err(format!(
                 "face coordinate ρ={rho:.3e} does not exponentiate to a usable λ"
             ));
         }
@@ -613,37 +588,30 @@ pub(crate) fn certify_rail_face(limit: &RailFaceLimit) -> RailFaceVerdict {
             .zip(penalty.iter())
             .for_each(|(dst, src)| *dst += lambda * src);
     }
-    let value_gap = match half_trace_inverse_product(&certified_face, &form) {
-        Ok(value) => value,
-        Err(err) => return refuse(format!("value gap at the certified point unavailable: {err}")),
-    };
-    let estimand_travel = match range_eigenpairs(&certified_face) {
-        Ok((basis, values)) if values.len() == q => {
-            let mut offset = Array1::<f64>::zeros(q);
-            for (col, &sigma) in values.iter().enumerate() {
-                let u = basis.column(col);
-                let coeff = u.dot(&limit.released_score) / sigma;
-                for row in 0..q {
-                    offset[row] += coeff * u[row];
-                }
-            }
-            offset.dot(&offset).sqrt()
+    let value_gap = half_trace_inverse_product(&certified_face, &form)
+        .map_err(|err| format!("value gap at the certified point unavailable: {err}"))?;
+    let (basis, values) = range_eigenpairs(&certified_face)?;
+    if values.len() != q {
+        return Err(
+            "the certified-point face penalty is singular on the released subspace".to_string(),
+        );
+    }
+    let mut offset = Array1::<f64>::zeros(q);
+    for (col, &sigma) in values.iter().enumerate() {
+        let u = basis.column(col);
+        let coeff = u.dot(&limit.released_score) / sigma;
+        for row in 0..q {
+            offset[row] += coeff * u[row];
         }
-        Ok(_) => {
-            return refuse(
-                "the certified-point face penalty is singular on the released subspace"
-                    .to_string(),
-            );
-        }
-        Err(err) => return refuse(err),
-    };
+    }
+    let estimand_travel = offset.dot(&offset).sqrt();
     if !value_gap.is_finite() || !estimand_travel.is_finite() || value_gap < 0.0 {
-        return refuse(format!(
+        return Err(format!(
             "face pricing is not usable: value_gap={value_gap:.3e} travel={estimand_travel:.3e}"
         ));
     }
 
-    RailFaceVerdict::Certified(RailFaceProof {
+    Ok(RailFaceProof {
         route,
         statistic,
         band,
@@ -1073,9 +1041,16 @@ fn certify_overlapping_face(
     binding.ok_or_else(|| "the release simplex produced no certified cell".to_string())
 }
 
-/// Self-adjoint eigendecomposition of an exactly-symmetrized copy.
-pub(super) fn symmetric_eigh(matrix: &Array2<f64>) -> Option<(Array1<f64>, Array2<f64>)> {
-    symmetrize(matrix).eigh(Side::Lower).ok()
+/// Self-adjoint eigendecomposition of an exactly-symmetrized copy of `matrix`, which a decline
+/// calls `name`.
+pub(super) fn symmetric_eigh(
+    matrix: &Array2<f64>,
+    name: &str,
+) -> Result<(Array1<f64>, Array2<f64>), FaceDecline> {
+    symmetrize(matrix).eigh(Side::Lower).map_err(|error| {
+        let reason = format!("a symmetric eigendecomposition of {name} failed: {error}");
+        FaceDecline::FaceUnavailable(reason)
+    })
 }
 
 /// [`subspace_split_threshold`] applied to an already-computed spectrum.
@@ -1115,37 +1090,37 @@ fn spectral_pseudo_inverse(values: &Array1<f64>, vectors: &Array2<f64>, cut: f64
     out
 }
 
-/// What a closed form says about a face of the box of smoothing parameters.
-///
-/// Not an `Option`, because its two declines call for opposite responses. There is more than one
-/// closed form (profiled Gaussian; LAML, where the working weights move with `β̂`), so outside one of
-/// them another may still apply, while a face that is unusable is so in every form.
-#[derive(Clone, Debug)]
-pub enum FaceOutcome<T> {
-    /// The criterion's behaviour at the face was formed.
-    Available(Box<T>),
-    /// The criterion is outside the closed form that was asked for. Says nothing about the face.
-    OutsideClosedForm {
-        /// Which clause of the form's scope failed.
-        reason: String,
-    },
-    /// The closed form applies, but the face cannot be used: it releases no direction, is not
-    /// covered, its model is not identified or fits exactly, or a check of the ranks did not hold.
-    FaceUnavailable {
-        /// The measured evidence behind the refusal.
-        reason: String,
-    },
+/// Why no closed form describes a face of the box of smoothing parameters.
+#[derive(Debug)]
+pub enum FaceDecline {
+    /// The criterion is outside the form that was asked for. There is more than one (profiled
+    /// Gaussian; LAML, where the working weights move with `β̂`), and another may still apply.
+    OutsideClosedForm(String),
+    /// The face cannot be used, in any form: it releases no direction, is not covered, its model is
+    /// not identified or fits exactly, or a check of the ranks did not hold.
+    FaceUnavailable(String),
+    /// The criterion could not be evaluated.
+    Failed(EstimationError),
 }
 
-/// The limit at `λ → ∞` along a face.
-pub type RailFaceLimitOutcome = FaceOutcome<RailFaceLimit>;
+impl From<EstimationError> for FaceDecline {
+    fn from(error: EstimationError) -> Self {
+        Self::Failed(error)
+    }
+}
 
-impl<T> FaceOutcome<T> {
-    /// What was formed, if anything was.
-    pub fn available(self) -> Option<T> {
+impl FaceDecline {
+    /// What a certificate says of it, for the closed form `form` and the end `λ = end`, or the
+    /// error that ended the question.
+    pub(crate) fn told(self, form: &str, end: &str) -> Result<String, EstimationError> {
         match self {
-            Self::Available(formed) => Some(*formed),
-            _ => None,
+            Self::OutsideClosedForm(reason) => {
+                Ok(format!("outside the {form} closed form: {reason}"))
+            }
+            Self::FaceUnavailable(reason) => {
+                Ok(format!("the λ={end} face is unavailable: {reason}"))
+            }
+            Self::Failed(error) => Err(error),
         }
     }
 }
@@ -1168,19 +1143,18 @@ pub(crate) struct FacePenaltySplit {
     pub(crate) face_penalties: Vec<Array2<f64>>,
 }
 
-/// Split the canonical penalties around a face. `Err` carries the typed
-/// decline the caller returns verbatim.
+/// Split the canonical penalties around a face.
 pub(crate) fn split_face_penalties(
     penalties: &[CanonicalPenalty],
     rho: &Array1<f64>,
     face: &[usize],
     p: usize,
-) -> Result<FacePenaltySplit, RailFaceLimitOutcome> {
+) -> Result<FacePenaltySplit, FaceDecline> {
     let n_penalties = penalties.len();
     if p == 0 || n_penalties == 0 || face.is_empty() || rho.len() < n_penalties {
-        return Err(RailFaceLimitOutcome::OutsideClosedForm {
-            reason: "face-limit inputs are shape-inconsistent or empty".to_string(),
-        });
+        return Err(FaceDecline::OutsideClosedForm(
+            "face-limit inputs are shape-inconsistent or empty".into(),
+        ));
     }
     let mut face_sorted = face.to_vec();
     face_sorted.sort_unstable();
@@ -1188,10 +1162,9 @@ pub(crate) fn split_face_penalties(
     if face_sorted.len() != face.len()
         || face_sorted.last().copied().unwrap_or(usize::MAX) >= n_penalties
     {
-        return Err(RailFaceLimitOutcome::FaceUnavailable {
-            reason: "the face repeats a coordinate or indexes outside the penalty layout"
-                .to_string(),
-        });
+        return Err(FaceDecline::FaceUnavailable(
+            "the face repeats a coordinate or indexes outside the penalty layout".into(),
+        ));
     }
 
     let mut s_face_unit = Array2::<f64>::zeros((p, p));
@@ -1204,16 +1177,15 @@ pub(crate) fn split_face_penalties(
     for (j, penalty) in penalties.iter().enumerate() {
         let lambda = rho[j].exp();
         if !lambda.is_finite() || lambda <= 0.0 {
-            return Err(RailFaceLimitOutcome::OutsideClosedForm {
-                reason: "a smoothing parameter does not exponentiate to a usable lambda"
-                    .to_string(),
-            });
+            return Err(FaceDecline::OutsideClosedForm(
+                "a smoothing parameter does not exponentiate to a usable lambda".into(),
+            ));
         }
         let cols = penalty.col_range.clone();
         if cols.end > p {
-            return Err(RailFaceLimitOutcome::OutsideClosedForm {
-                reason: "a penalty's column range runs past the coefficient layout".to_string(),
-            });
+            return Err(FaceDecline::OutsideClosedForm(
+                "a penalty's column range runs past the coefficient layout".into(),
+            ));
         }
         let slot = face_sorted.iter().position(|&f| f == j);
         for (li, gi) in cols.clone().enumerate() {
@@ -1266,17 +1238,8 @@ pub(crate) struct FaceBases {
     pub(crate) z_basis: Array2<f64>,
 }
 
-pub(crate) fn face_release_bases(
-    s_face_unit: &Array2<f64>,
-) -> Result<FaceBases, RailFaceLimitOutcome> {
-    let (face_values, face_vectors) = match symmetric_eigh(s_face_unit) {
-        Some(pair) => pair,
-        None => {
-            return Err(RailFaceLimitOutcome::FaceUnavailable {
-                reason: "a symmetric eigendecomposition of the face geometry failed".to_string(),
-            });
-        }
-    };
+pub(crate) fn face_release_bases(s_face_unit: &Array2<f64>) -> Result<FaceBases, FaceDecline> {
+    let (face_values, face_vectors) = symmetric_eigh(s_face_unit, "the face geometry")?;
     let face_cut = range_null_split(&face_values);
     let released_cols: Vec<usize> = (0..face_values.len())
         .filter(|&i| face_values[i] > face_cut)
@@ -1287,9 +1250,11 @@ pub(crate) fn face_release_bases(
     if released_cols.is_empty() {
         // The face penalizes nothing: λ=∞ there is not a statement about
         // the model at all.
-        return Err(RailFaceLimitOutcome::FaceUnavailable {
-            reason: "the face's penalties release no direction: lambda=infinity there says nothing about the model".to_string(),
-        });
+        return Err(FaceDecline::FaceUnavailable(
+            "the face's penalties release no direction: lambda=infinity there says nothing \
+             about the model"
+                .into(),
+        ));
     }
     Ok(FaceBases {
         q_basis: basis_columns(&face_vectors, &released_cols),
@@ -1309,29 +1274,21 @@ pub(crate) struct PinnedBlock {
 pub(crate) fn pinned_block_eigenpairs(
     k_matrix: &Array2<f64>,
     z_basis: &Array2<f64>,
-) -> Result<Option<PinnedBlock>, RailFaceLimitOutcome> {
+) -> Result<Option<PinnedBlock>, FaceDecline> {
     if z_basis.ncols() == 0 {
         return Ok(None);
     }
     let kzz = z_basis.t().dot(k_matrix).dot(z_basis);
-    let (values, vectors) = match symmetric_eigh(&kzz) {
-        Some(pair) => pair,
-        None => {
-            return Err(RailFaceLimitOutcome::FaceUnavailable {
-                reason: "a symmetric eigendecomposition of the face geometry failed".to_string(),
-            });
-        }
-    };
+    let (values, vectors) = symmetric_eigh(&kzz, "the face geometry")?;
     let largest = values.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
     let smallest = values.iter().fold(f64::INFINITY, |acc, v| acc.min(*v));
     if !(smallest > f64::EPSILON.sqrt() * largest) || !(largest > 0.0) {
         // The λ=∞ model is not identified; there is no limit fit to
         // certify against.
-        return Err(RailFaceLimitOutcome::FaceUnavailable {
-            reason: format!(
-                "the lambda=infinity model is not identified: reduced Hessian spectrum spans {smallest:.3e}..{largest:.3e}"
-            ),
-        });
+        return Err(FaceDecline::FaceUnavailable(format!(
+            "the lambda=infinity model is not identified: reduced Hessian spectrum spans \
+             {smallest:.3e}..{largest:.3e}"
+        )));
     }
     Ok(Some(PinnedBlock {
         conditioning: largest / smallest,
@@ -1368,7 +1325,7 @@ struct FaceLimitAssembly<'a> {
 /// The shared tail of both closed forms: pinned-stationarity check, the two
 /// Schur complements, the pseudo-determinant rank bookkeeping, and the
 /// first-order form itself.
-fn assemble_face_limit(input: FaceLimitAssembly<'_>) -> RailFaceLimitOutcome {
+fn assemble_face_limit(input: FaceLimitAssembly<'_>) -> Result<RailFaceLimit, FaceDecline> {
     let FaceLimitAssembly {
         rho,
         split,
@@ -1399,12 +1356,11 @@ fn assemble_face_limit(input: FaceLimitAssembly<'_>) -> RailFaceLimitOutcome {
         // hold, so the rest of the algebra is not trustworthy either.
         let pinned_residual = z_basis.t().dot(&limit_score);
         if pinned_residual.dot(&pinned_residual).sqrt() > stationarity_tolerance {
-            return RailFaceLimitOutcome::FaceUnavailable {
-                reason: format!(
-                    "the limit fit is not stationary in the pinned directions: residual {:.3e} against tolerance {stationarity_tolerance:.3e} (scale {score_scale:.3e})",
-                    pinned_residual.dot(&pinned_residual).sqrt()
-                ),
-            };
+            return Err(FaceDecline::FaceUnavailable(format!(
+                "the limit fit is not stationary in the pinned directions: residual {:.3e} against \
+                 tolerance {stationarity_tolerance:.3e} (scale {score_scale:.3e})",
+                pinned_residual.dot(&pinned_residual).sqrt()
+            )));
         }
     }
     let released_score = q_basis.t().dot(&limit_score);
@@ -1432,15 +1388,7 @@ fn assemble_face_limit(input: FaceLimitAssembly<'_>) -> RailFaceLimitOutcome {
         (qsq, 0usize, 1.0_f64)
     } else {
         let zsz = z_basis.t().dot(&s_rest).dot(&z_basis);
-        let (values, vectors) = match symmetric_eigh(&zsz) {
-            Some(pair) => pair,
-            None => {
-                return RailFaceLimitOutcome::FaceUnavailable {
-                    reason: "a symmetric eigendecomposition of the face geometry failed"
-                        .to_string(),
-                };
-            }
-        };
+        let (values, vectors) = symmetric_eigh(&zsz, "the face geometry")?;
         let cut = range_null_split(&values);
         let kept: Vec<f64> = values.iter().copied().filter(|v| *v > cut).collect();
         let cond = match (
@@ -1458,22 +1406,14 @@ fn assemble_face_limit(input: FaceLimitAssembly<'_>) -> RailFaceLimitOutcome {
     // log|Schur_Q(S_λ)|₊` needs the ranks to add up. That is an identity
     // (`dim(range S_R + range S_F) = q + dim P_N range S_R`), so a
     // mismatch means a rank determination is unreliable here.
-    let (all_values, _) = match symmetric_eigh(&s_unit_all) {
-        Some(pair) => pair,
-        None => {
-            return RailFaceLimitOutcome::FaceUnavailable {
-                reason: "a symmetric eigendecomposition of the face geometry failed".to_string(),
-            };
-        }
-    };
+    let (all_values, _) = symmetric_eigh(&s_unit_all, "the face geometry")?;
     let all_cut = range_null_split(&all_values);
     let penalty_rank = all_values.iter().filter(|v| **v > all_cut).count();
     if penalty_rank != released + surviving_rank {
-        return RailFaceLimitOutcome::FaceUnavailable {
-            reason: format!(
-                "rank bookkeeping does not close: rank(S_lambda)={penalty_rank} but released={released} + surviving={surviving_rank}"
-            ),
-        };
+        return Err(FaceDecline::FaceUnavailable(format!(
+            "rank bookkeeping does not close: rank(S_lambda)={penalty_rank} but \
+             released={released} + surviving={surviving_rank}"
+        )));
     }
 
     // ── the first-order form ────────────────────────────────────────────
@@ -1496,9 +1436,9 @@ fn assemble_face_limit(input: FaceLimitAssembly<'_>) -> RailFaceLimitOutcome {
         }
     }
     if first_order_form.iter().any(|v| !v.is_finite()) {
-        return RailFaceLimitOutcome::FaceUnavailable {
-            reason: "the assembled first-order form is not finite".to_string(),
-        };
+        return Err(FaceDecline::FaceUnavailable(
+            "the assembled first-order form is not finite".into(),
+        ));
     }
 
     let released_penalties: Vec<Array2<f64>> = face_penalties
@@ -1520,12 +1460,12 @@ fn assemble_face_limit(input: FaceLimitAssembly<'_>) -> RailFaceLimitOutcome {
             + score_norm * score_norm / dispersion
             + 2.0 * score_norm * drift_norm);
     if !form_error_bound.is_finite() {
-        return RailFaceLimitOutcome::FaceUnavailable {
-            reason: "the assembled first-order form's rounding bound is not finite".to_string(),
-        };
+        return Err(FaceDecline::FaceUnavailable(
+            "the assembled first-order form's rounding bound is not finite".into(),
+        ));
     }
 
-    RailFaceLimitOutcome::Available(Box::new(RailFaceLimit {
+    Ok(RailFaceLimit {
         face: face_sorted,
         face_rho,
         first_order_form,
@@ -1535,7 +1475,7 @@ fn assemble_face_limit(input: FaceLimitAssembly<'_>) -> RailFaceLimitOutcome {
         limit_beta,
         limit_dispersion: dispersion,
         released_curvature_drift,
-    }))
+    })
 }
 
 /// `n − M_p`, the degrees of freedom the profiled-Gaussian criterion divides its deviance by.
@@ -1550,7 +1490,7 @@ pub(super) fn criterion_residual_dof(
     weights: ArrayView1<'_, f64>,
     penalties: &[CanonicalPenalty],
     p: usize,
-) -> Result<f64, String> {
+) -> Result<f64, FaceDecline> {
     let observations = weights.iter().filter(|&&weight| weight > 0.0).count();
     let penalty_rank = gam_terms::construction::balanced_penalty_structural_rank(
         penalties
@@ -1558,12 +1498,15 @@ pub(super) fn criterion_residual_dof(
             .map(|penalty| (penalty.local_ref().view(), penalty.col_range.clone())),
         p,
     )
-    .map_err(|error| format!("the criterion's joint penalty rank is unavailable: {error}"))?;
+    .map_err(|error| {
+        let reason = format!("the criterion's joint penalty rank is unavailable: {error}");
+        FaceDecline::FaceUnavailable(reason)
+    })?;
     let null_dim = p.saturating_sub(penalty_rank);
     if observations <= null_dim {
-        return Err(format!(
+        return Err(FaceDecline::FaceUnavailable(format!(
             "no residual degrees of freedom at the limit: n={observations} <= M_p={null_dim}"
-        ));
+        )));
     }
     Ok((observations - null_dim) as f64)
 }
@@ -1594,27 +1537,21 @@ pub(crate) fn gaussian_rail_face_limit(
     penalties: &[CanonicalPenalty],
     rho: &Array1<f64>,
     face: &[usize],
-) -> RailFaceLimitOutcome {
+) -> Result<RailFaceLimit, FaceDecline> {
     let p = design.ncols();
     let n = design.nrows();
     if p == 0 || n == 0 || response.len() != n || weights.len() != n {
-        return RailFaceLimitOutcome::OutsideClosedForm {
-            reason: "face-limit inputs are shape-inconsistent or empty".to_string(),
-        };
+        return Err(FaceDecline::OutsideClosedForm(
+            "face-limit inputs are shape-inconsistent or empty".into(),
+        ));
     }
     if weights.iter().any(|w| !w.is_finite() || *w < 0.0) {
-        return RailFaceLimitOutcome::OutsideClosedForm {
-            reason: "prior weights are not finite and non-negative".to_string(),
-        };
+        return Err(FaceDecline::OutsideClosedForm(
+            "prior weights are not finite and non-negative".into(),
+        ));
     }
-    let split = match split_face_penalties(penalties, rho, face, p) {
-        Ok(split) => split,
-        Err(outcome) => return outcome,
-    };
-    let bases = match face_release_bases(&split.s_face_unit) {
-        Ok(bases) => bases,
-        Err(outcome) => return outcome,
-    };
+    let split = split_face_penalties(penalties, rho, face, p)?;
+    let bases = face_release_bases(&split.s_face_unit)?;
     let pinned = bases.z_basis.ncols();
 
     // ── weighted design cross-products ──────────────────────────────────
@@ -1622,10 +1559,7 @@ pub(crate) fn gaussian_rail_face_limit(
     let k_matrix = &xtwx + &split.s_rest;
 
     // ── the limit fit: the model restricted to the pinned subspace ──────
-    let pinned_block = match pinned_block_eigenpairs(&k_matrix, &bases.z_basis) {
-        Ok(block) => block,
-        Err(outcome) => return outcome,
-    };
+    let pinned_block = pinned_block_eigenpairs(&k_matrix, &bases.z_basis)?;
     let mut limit_beta = Array1::<f64>::zeros(p);
     if let Some(block) = pinned_block.as_ref() {
         let rhs = bases.z_basis.t().dot(&xtwy);
@@ -1646,18 +1580,15 @@ pub(crate) fn gaussian_rail_face_limit(
     }
     let penalty_energy = limit_beta.dot(&split.s_rest.dot(&limit_beta));
     let penalized_deviance = weighted_rss + penalty_energy;
-    let residual_dof = match criterion_residual_dof(weights, penalties, p) {
-        Ok(dof) => dof,
-        Err(reason) => return RailFaceLimitOutcome::FaceUnavailable { reason },
-    };
+    let residual_dof = criterion_residual_dof(weights, penalties, p)?;
     // The REML profiled scale, `D_p/(n − M_p)`, evaluated AT the limit fit.
     // `M_p` does not move along the face, so the same denominator holds at
     // ρ̂ and at λ=∞.
     let dispersion = penalized_deviance / residual_dof;
     if !dispersion.is_finite() || dispersion <= 0.0 {
-        return RailFaceLimitOutcome::FaceUnavailable {
-            reason: format!("the limit fit's profiled dispersion is unusable: {dispersion:.3e}"),
-        };
+        return Err(FaceDecline::FaceUnavailable(format!(
+            "the limit fit's profiled dispersion is unusable: {dispersion:.3e}"
+        )));
     }
 
     // ── the limit score ─────────────────────────────────────────────────
@@ -1726,7 +1657,7 @@ pub(crate) fn laml_rail_face_limit(
     rho: &Array1<f64>,
     face: &[usize],
     parts: LamlFaceParts<'_>,
-) -> RailFaceLimitOutcome {
+) -> Result<RailFaceLimit, FaceDecline> {
     let p = design.ncols();
     let n = design.nrows();
     if p == 0
@@ -1736,33 +1667,21 @@ pub(crate) fn laml_rail_face_limit(
         || parts.score_residuals.len() != n
         || parts.weight_eta_derivatives.len() != n
     {
-        return RailFaceLimitOutcome::OutsideClosedForm {
-            reason: "face-limit inputs are shape-inconsistent or empty".to_string(),
-        };
+        return Err(FaceDecline::OutsideClosedForm(
+            "face-limit inputs are shape-inconsistent or empty".into(),
+        ));
     }
     if parts.limit_beta.iter().any(|v| !v.is_finite())
         || parts.working_weights.iter().any(|v| !v.is_finite())
         || parts.score_residuals.iter().any(|v| !v.is_finite())
         || parts.weight_eta_derivatives.iter().any(|v| !v.is_finite())
     {
-        return RailFaceLimitOutcome::OutsideClosedForm {
-            reason: "the limit fit's row bundle is not finite".to_string(),
-        };
+        return Err(FaceDecline::OutsideClosedForm(
+            "the limit fit's row bundle is not finite".into(),
+        ));
     }
-    let split = match split_face_penalties(penalties, rho, face, p) {
-        Ok(split) => split,
-        Err(outcome) => return outcome,
-    };
-    let bases = match face_release_bases(&split.s_face_unit) {
-        Ok(bases) => bases,
-        Err(outcome) => return outcome,
-    };
-    if bases.z_basis.ncols() == 0 {
-        return RailFaceLimitOutcome::FaceUnavailable {
-            reason: "the face releases every direction: the lambda=infinity limit model is empty"
-                .to_string(),
-        };
-    }
+    let split = split_face_penalties(penalties, rho, face, p)?;
+    let bases = face_release_bases(&split.s_face_unit)?;
 
     // I(β̂_∞) = Xᵀ·diag(w)·X, formed WITHOUT a square-root split: observed
     // weights may be negative on non-canonical links, and `H ≻ 0` is a
@@ -1778,18 +1697,10 @@ pub(crate) fn laml_rail_face_limit(
     // carry into the pinned block.
     let k_matrix = &information + &split.s_rest;
 
-    let pinned_block = match pinned_block_eigenpairs(&k_matrix, &bases.z_basis) {
-        Ok(Some(block)) => block,
-        // `z_basis.ncols() > 0` was checked above, so this arm is dead — but
-        // a decline is the right dead-arm behavior for a certificate: never
-        // abort a fit over an internal expectation.
-        Ok(None) => {
-            return RailFaceLimitOutcome::FaceUnavailable {
-                reason: "the face releases every direction: the lambda=infinity limit model is empty"
-                    .to_string(),
-            };
-        }
-        Err(outcome) => return outcome,
+    let Some(pinned_block) = pinned_block_eigenpairs(&k_matrix, &bases.z_basis)? else {
+        return Err(FaceDecline::FaceUnavailable(
+            "the face releases every direction: the lambda=infinity limit model is empty".into(),
+        ));
     };
 
     // g_c = ∇ℓ(β̂_∞) − S_R β̂_∞: the Lagrange force the face carries.
@@ -1804,9 +1715,9 @@ pub(crate) fn laml_rail_face_limit(
         .max(limit_score.dot(&limit_score).sqrt())
         .max(1.0);
     if !(parts.convergence_tolerance.is_finite() && parts.convergence_tolerance > 0.0) {
-        return RailFaceLimitOutcome::OutsideClosedForm {
-            reason: "the limit fit's convergence tolerance is not usable".to_string(),
-        };
+        return Err(FaceDecline::OutsideClosedForm(
+            "the limit fit's convergence tolerance is not usable".into(),
+        ));
     }
     // The inner solver certified `‖g‖ ≤ tol·(1 + natural scale)` in its own
     // frame; apply the identical scale-invariant standard to the rebuilt
@@ -1890,20 +1801,13 @@ mod rail_face_tests {
     }
 
     fn proven(limit: &RailFaceLimit) -> RailFaceProof {
-        match certify_rail_face(limit) {
-            RailFaceVerdict::Certified(proof) => proof,
-            other => panic!("not proven: {other:?}"),
-        }
+        certify_rail_face(limit).expect("a proof")
     }
 
     /// The refusal, which has to name each of `reasons`.
     fn refused(limit: &RailFaceLimit, reasons: &[&str]) {
-        match certify_rail_face(limit) {
-            RailFaceVerdict::Refused { reason } => {
-                assert!(reasons.iter().all(|part| reason.contains(part)), "{reasons:?}: {reason}");
-            }
-            other => panic!("not refused for {reasons:?}: {other:?}"),
-        }
+        let reason = certify_rail_face(limit).expect_err("a refusal");
+        assert!(reasons.iter().all(|part| reason.contains(part)), "{reasons:?}: {reason}");
     }
 
     fn close(value: f64, expected: f64) {
@@ -2085,7 +1989,6 @@ mod rail_face_tests {
                 convergence_tolerance: f64::EPSILON,
             };
             let limit = laml_rail_face_limit(design.view(), &penalties, &array![20.0], &[0], parts)
-                .available()
                 .expect("a limit in closed form");
             let measured = limit.released_curvature_drift.as_ref().expect("the weights' change")[0];
             assert!((measured.abs() - drift.abs()).abs() <= 1.0e-12 * drift.abs(), "{measured}");

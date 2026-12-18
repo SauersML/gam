@@ -10,12 +10,8 @@ use super::asymptote_certificate::{
     AsymptoteSample, AsymptoteSide, AsymptoteVerdict, AsymptoteWindow, MIN_TAIL_SAMPLES,
     assess_coordinate,
 };
-use super::rail_face::{
-    RailFaceLimitOutcome, RailFaceProof, RailFaceVerdict, certify_rail_face,
-};
-use super::zero_smoothing_face::{
-    ZeroSmoothingFaceOutcome, ZeroSmoothingProof, certify_zero_smoothing_face,
-};
+use super::rail_face::{RailFaceProof, certify_rail_face};
+use super::zero_smoothing_face::{ZeroSmoothingProof, certify_zero_smoothing_face};
 
 /// Inner coefficients and the one outer point they belong to, so that no seed of a multistart
 /// starts from another basin's coefficients.
@@ -3614,19 +3610,13 @@ fn try_certify_face_analytically(
     inputs: &AsymptoteRailInputs<'_>,
     upper_face: &[usize],
 ) -> Result<Result<(Vec<RailCoordinate>, RailFaceProof), String>, EstimationError> {
-    // Which of the two it is matters to the reader: another closed form may cover the first.
-    let limit = match obj.rail_face_limit(inputs.rho, upper_face)? {
-        RailFaceLimitOutcome::Available(limit) => *limit,
-        RailFaceLimitOutcome::OutsideClosedForm { reason } => {
-            return Ok(Err(format!("outside the analytic closed form: {reason}")));
-        }
-        RailFaceLimitOutcome::FaceUnavailable { reason } => {
-            return Ok(Err(format!("the λ=∞ face is unavailable: {reason}")));
-        }
+    let limit = match obj.rail_face_limit(inputs.rho, upper_face) {
+        Ok(limit) => limit,
+        Err(decline) => return decline.told("analytic", "∞").map(Err),
     };
     let proof = match certify_rail_face(&limit) {
-        RailFaceVerdict::Certified(proof) => proof,
-        RailFaceVerdict::Refused { reason } => return Ok(Err(reason)),
+        Ok(proof) => proof,
+        Err(reason) => return Ok(Err(reason)),
     };
     // An optimal limit does not make this fit the limit. What is left on the way there,
     // `V(ρ̂) − V_∞`, has to be below what the data resolve, as for a measured tail. A tolerance on
@@ -3670,16 +3660,9 @@ fn try_certify_zero_smoothing_face_analytically(
     inputs: &AsymptoteRailInputs<'_>,
     lower_face: &[usize],
 ) -> Result<Result<(Vec<RailCoordinate>, ZeroSmoothingProof), String>, EstimationError> {
-    let law = match obj.zero_smoothing_face(inputs.rho, lower_face)? {
-        ZeroSmoothingFaceOutcome::Available(law) => *law,
-        ZeroSmoothingFaceOutcome::OutsideClosedForm { reason } => {
-            return Ok(Err(format!(
-                "outside the zero-smoothing closed form: {reason}"
-            )));
-        }
-        ZeroSmoothingFaceOutcome::FaceUnavailable { reason } => {
-            return Ok(Err(format!("the λ=0 face is unavailable: {reason}")));
-        }
+    let law = match obj.zero_smoothing_face(inputs.rho, lower_face) {
+        Ok(law) => law,
+        Err(decline) => return decline.told("zero-smoothing", "0").map(Err),
     };
     let proof = match certify_zero_smoothing_face(&law) {
         Ok(proof) => proof,
