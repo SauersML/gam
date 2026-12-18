@@ -257,7 +257,7 @@ impl ParametricColumnConditioning {
     /// ```
     /// and is the identity elsewhere. Acts on each column of `mat_internal`
     /// the same way `backtransform_beta` acts on a single vector.
-    pub(crate) fn left_multiply_by_m(&self, mat_internal: &Array2<f64>) -> Array2<f64> {
+    pub fn left_multiply_by_m(&self, mat_internal: &Array2<f64>) -> Array2<f64> {
         self.multiply_by_m(mat_internal, Axis(0))
     }
 

@@ -15,7 +15,7 @@ use crate::estimate::smoothing_correction::{
     with_parabola,
 };
 use crate::model_types::{
-    CovarianceRoots, FactorizedSmoothingCorrection, OuterCriterionCertificate,
+    CovarianceRoots, FactorizedSmoothingCorrection, NormalLaw, OuterCriterionCertificate,
     SmoothingCorrectionAbsence, SmoothingCorrectionMethod, SmoothingFactors,
 };
 use crate::rho_optimizer::OuterResult;
@@ -303,6 +303,9 @@ pub(super) struct CoefficientCovariance {
     pub(super) correction: Option<Array2<f64>>,
     /// The average behind the correction, where no constraint cuts it.
     pub(super) averaged: Option<AveragedLaw>,
+    /// Where constraints cut it, how far it moves their Gaussian, and the law that is left.
+    pub(super) averaged_shift: Option<Array1<f64>>,
+    pub(super) truncated: Option<NormalLaw>,
     pub(super) correction_method: Option<SmoothingCorrectionMethod>,
     pub(super) first_order_correction: Option<Array2<f64>>,
     pub(super) factorized_correction: Option<FactorizedSmoothingCorrection>,
@@ -541,6 +544,8 @@ impl CoefficientCovariance {
                 if constrained.is_none() {
                     let own = averaged.root_and_shift(inverse.root());
                     self.averaged = Some(AveragedLaw::of_a_parabola(averaged.method, own));
+                } else {
+                    self.averaged_shift = Some(averaged.shift().clone());
                 }
                 (averaged.matrix, averaged.method, root)
             }
@@ -602,11 +607,12 @@ impl CoefficientCovariance {
             return Ok(());
         };
         let corrected = if let Some(((posterior, untruncated), slope)) = constrained {
-            let law = posterior
-                .smoothing_corrected(untruncated, correction, &slope)
-                .and_then(|(ambient, law)| law.covariance(&ambient));
-            match law {
-                Ok(covariance) => covariance,
+            let averaged = posterior.clone().with_averaged_shift(self.averaged_shift.clone());
+            match averaged.published_average(untruncated, correction, &slope) {
+                Ok((covariance, law)) => {
+                    self.truncated = Some(law);
+                    covariance
+                }
                 Err(detail) => {
                     self.correction_absence = Some(
                         SmoothingCorrectionAbsence::ConstrainedTruncationRefused { detail },

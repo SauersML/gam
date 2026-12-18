@@ -8,6 +8,7 @@
 //! closed-form posterior, conditioning on the training fit rather than any
 //! prediction rows supplied by the caller.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use faer::Side;
@@ -1063,20 +1064,39 @@ fn sample_bent_posterior<'a>(
             Some(back) => back.dot(covariance).dot(&back.t()),
             None => covariance.clone(),
         };
-        let corrected = fit.beta_covariance_corrected();
-        if let Some(published) = corrected.or(fit.beta_covariance()) {
-            let spread = penalized_hessian
-                .cholesky(Side::Lower)
-                .map_err(|error| {
-                    FitFailure::numerical(format!("posterior draws: the saved curvature: {error:?}"))
-                })?
-                .solve_mat(&(Array2::eye(p) * sqrt_scale.powi(2)));
-            let published = active(published);
+        // Without a centre of its normal law a posterior can be drawn from all the same, and the
+        // published covariances are about the coefficients.
+        let moments = |mode, published: Option<&'_ Array2<f64>>| {
+            fit.posterior_moments(mode).unwrap_or_else(|_| {
+                published.map(|covariance| (fit.beta.clone(), Cow::Owned(covariance.clone())))
+            })
+        };
+        let conditional = moments(InferenceCovarianceMode::Conditional, fit.beta_covariance());
+        let corrected =
+            moments(InferenceCovarianceMode::SmoothingCorrected, fit.beta_covariance_corrected());
+        if let Some((mean, published)) = corrected.as_ref().or(conditional.as_ref()) {
+            let own = fit.posterior_root(InferenceCovarianceMode::Conditional);
+            let spread = match own {
+                Some(root) => active(&root.dot(&root.t())),
+                None => penalized_hessian
+                    .cholesky(Side::Lower)
+                    .map_err(|error| {
+                        let reason = format!("posterior draws: the saved curvature: {error:?}");
+                        FitFailure::numerical(reason)
+                    })?
+                    .solve_mat(&(Array2::eye(p) * sqrt_scale.powi(2))),
+            };
             recolor_to_smoothing_corrected_covariance(
                 &mut result,
                 Some(&spread),
-                Some(&published),
+                Some(&active(published)),
             )?;
+            // The draws have the mean at the fitted strengths. The average over them has its own.
+            if let Some((at_fit, _)) = &conditional {
+                let away = mean - at_fit;
+                let away = back.as_ref().map_or_else(|| away.clone(), |back| back.dot(&away));
+                result.set_samples(&result.samples + &away);
+            }
         }
         if corrected.is_none() {
             result.covariance = InferenceCovarianceMode::Conditional;

@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
 use crate::model_types::{Dispersion, EstimationError};
+use crate::strength_average::root_of;
 use gam_linalg::faer_ndarray::FaerCholesky;
 use gam_linalg::utils::stack_offsets;
 use gam_terms::inference::smooth_score_test::WorkingModel;
@@ -1303,6 +1304,14 @@ pub enum PosteriorCenter {
 }
 
 impl PosteriorCenter {
+    /// The published law at the fitted smoothing parameters, and `law` averaged over them.
+    pub fn averaged(law: NormalLaw) -> Self {
+        if law == NormalLaw::default() {
+            return Self::AtCoefficients;
+        }
+        Self::Beside { conditional: NormalLaw::default(), corrected: Some(law) }
+    }
+
     /// Moves the laws to other coordinates of the coefficients, their shifts by `vector` and their
     /// roots by `matrix`.
     pub fn carry(
@@ -3571,17 +3580,32 @@ impl UnifiedFitResult {
         // Both are judged before either is assigned, so a refused correction leaves the fit as it
         // was (gam#2929).
         let conditional = corrected("conditional", &self.covariance_conditional)?;
-        self.covariance_corrected = corrected("smoothing-corrected", &self.covariance_corrected)?;
+        let averaged = corrected("smoothing-corrected", &self.covariance_corrected)?;
+        // What is added comes from beside the smoothing parameters. It widens the average over them
+        // and leaves its mean.
+        if let PosteriorCenter::Beside { corrected: Some(law), .. } =
+            &mut self.artifacts.posterior_center
+            && let Some(root) = law.root.as_mut()
+        {
+            *root = root_of(&(root.dot(&root.t()) + correction))
+                .map_err(EstimationError::InvalidInput)?;
+        }
+        self.covariance_corrected = averaged;
         self.covariance_conditional = conditional;
         self.artifacts.covariance_roots = CovarianceRoots::default();
-        // The published covariances are about the coefficients, and what is added is known for them
-        // alone.
-        if let PosteriorCenter::Beside { conditional, corrected } =
-            &mut self.artifacts.posterior_center
-        {
-            *corrected = corrected.take().map(|_| conditional.clone());
-        }
         Ok(())
+    }
+
+    /// Takes the covariances away, with every law and standard error made of them, and says why.
+    pub fn withhold_covariance(&mut self, declined: CovarianceDeclined) {
+        self.covariance_conditional = None;
+        self.covariance_corrected = None;
+        if let Some(inference) = self.inference.as_mut() {
+            inference.factorized_standard_errors = None;
+            inference.smoothing_correction_factorized = None;
+        }
+        self.artifacts.posterior_center = PosteriorCenter::default();
+        self.artifacts.covariance_declined = Some(declined);
     }
 
     /// Move the whole fit from the solver's frame θ to the saved frame `β = J·θ + a` of `frame`

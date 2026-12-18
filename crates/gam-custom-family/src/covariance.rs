@@ -558,8 +558,12 @@ pub struct SmoothingCorrected {
     pub first_order: Option<Array2<f64>>,
     /// See [`gam_solve::model_types::FitArtifacts::criterion_correction_trace`].
     pub criterion_trace: Option<f64>,
-    /// `Σ + correction`, truncated to the constraints of a constrained fit.
+    /// `Σ + correction`, truncated to the constraints of a constrained fit, about the coefficients.
     pub covariance: Array2<f64>,
+    /// The corrected law itself, whose mean is beside them.
+    pub law: gam_solve::model_types::NormalLaw,
+    /// How far the average moves the Gaussian that the constraints cut.
+    pub averaged_shift: Option<Array1<f64>>,
 }
 
 /// A certified optimum over the outer coordinates `θ = [ρ | ψ]`: the log strengths, and the
@@ -727,7 +731,7 @@ pub fn smoothing_corrected(
 
     // `V_θ = Var(ρ | ψ) + Var(ψ, with ρ following)`. The average takes the place of the first.
     let mut rho_covariance = theta_covariance.slice(s![..count, ..count]).to_owned();
-    let mut own = Array2::<f64>::zeros((p, p));
+    let mut own = Array2::<f64>::zeros((p, 0));
     if dimension > count {
         let columns = theta_covariance.slice(s![.., count..]);
         let (variances, axes) = columns
@@ -743,8 +747,7 @@ pub fn smoothing_corrected(
         let deviations = columns.dot(&axes) * &scales;
         let following = deviations.slice(s![..count, ..]);
         rho_covariance -= &following.dot(&following.t());
-        let shifts = slopes.dot(&deviations);
-        own = shifts.dot(&shifts.t());
+        own = slopes.dot(&deviations);
     }
     let inverse_root = gam_linalg::utils::certified_spd_factorize(
         geometry.penalized_hessian.as_array(),
@@ -769,9 +772,14 @@ pub fn smoothing_corrected(
         None => average(None),
     }
     .map_err(CustomFamilyError::trial_point)?;
+    let averaged = averaged.filter(|_| count > 0);
+    let averaged_shift = averaged.as_ref().map(|averaged| averaged.shift().clone());
+    let law = averaged.as_ref().map(|averaged| averaged.law(&inverse_root, &own));
     let (mut correction, method, first_order) = match averaged {
-        Some(averaged) if count > 0 => (own + &averaged.matrix, averaged.method, Some(first_order)),
-        _ => {
+        Some(averaged) => {
+            (own.dot(&own.t()) + &averaged.matrix, averaged.method, Some(first_order))
+        }
+        None => {
             let method = SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
                 active_rank: inverted.root.ncols(),
                 rho_dimension: dimension,
@@ -781,20 +789,24 @@ pub fn smoothing_corrected(
     };
     symmetrize_in_place(&mut correction);
 
-    let truncated = match posterior {
+    let published = match posterior {
         Some(posterior) => posterior
             .slope_at_mode(geometry.penalized_hessian.as_array(), 1.0)
-            .and_then(|slope| posterior.smoothing_corrected(&ambient, &correction, &slope))
-            .and_then(|(ambient, law)| law.covariance(&ambient)),
-        None => Ok(ambient + &correction),
+            .and_then(|slope| {
+                let averaged = posterior.clone().with_averaged_shift(averaged_shift.clone());
+                averaged.published_average(&ambient, &correction, &slope)
+            }),
+        None => Ok((ambient + &correction, law.unwrap_or_default())),
     };
-    Ok(truncated
-        .map(|covariance| SmoothingCorrected {
+    Ok(published
+        .map(|(covariance, law)| SmoothingCorrected {
             correction,
             method,
             first_order,
             criterion_trace,
             covariance,
+            law,
+            averaged_shift,
         })
         .map_err(|detail| SmoothingCorrectionAbsence::ConstrainedTruncationRefused { detail }))
 }

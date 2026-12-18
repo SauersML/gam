@@ -1334,12 +1334,7 @@ fn publish_expectile_sandwich_covariance(
                 coefficients: fit.beta.len(),
             };
         log::debug!("[expectile] {}", declined.explain());
-        fit.covariance_corrected = None;
-        if let Some(inference) = fit.inference.as_mut() {
-            inference.factorized_standard_errors = None;
-            inference.smoothing_correction_factorized = None;
-        }
-        fit.artifacts.covariance_declined = Some(declined);
+        fit.withhold_covariance(declined);
         return Ok(());
     };
     let n = design.nrows();

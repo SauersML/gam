@@ -342,7 +342,7 @@ pub(crate) fn optimize_external_design_with_specs(
     };
     let dispersion =
         FittedDispersion::of(&accepted.likelihood, mode_deviance, rows as f64 - edf)?;
-    let constrained_posterior = match (&constraints, &nearest) {
+    let mut constrained_posterior = match (&constraints, &nearest) {
         (Some(constraints), Some(nearest)) if !opts.fit.evidence_only => {
             Some(inference::constrained_posterior(
                 accepted,
@@ -397,6 +397,11 @@ pub(crate) fn optimize_external_design_with_specs(
                 &dispersion,
                 constrained_posterior.as_ref(),
             )?;
+        }
+        if let Some(law) = covariance.truncated.take() {
+            let shift = covariance.averaged_shift.take();
+            constrained_posterior = constrained_posterior.map(|law| law.with_averaged_shift(shift));
+            posterior_center = PosteriorCenter::averaged(law);
         }
         if nearest.is_none() && !dispersion.is_zero {
             posterior_center = posterior_center::posterior_center(

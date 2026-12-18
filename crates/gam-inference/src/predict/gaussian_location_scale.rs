@@ -3,7 +3,7 @@
 use crate::predict::PredictInput;
 use crate::predict::linalg::{PredictionCovarianceBackend, block_gradient, rowwise_covariances};
 use crate::predict::linear_block::{LinearBlock, second_design, second_predictor};
-use crate::predict::predictor::{FittedScale, Predictor, ScaleMoments};
+use crate::predict::predictor::{FittedScale, Predictor, ScaleMoments, add_to};
 use gam_models::family_runtime::{ResolvedFamilyStrategy, strategy_for_spec};
 use gam_models::inference::model::SavedLinkWiggleRuntime;
 use gam_models::sigma_link::{
@@ -17,6 +17,7 @@ use std::ops::Range;
 /// shifts the log-σ intercept by `ln(response_scale)`, so `exp(η_σ)` carries that factor already.
 /// The floor sits outside the exponential and stays in standardized units, so it alone is multiplied
 /// by `response_scale` here (gam#1874, gam#1928).
+#[derive(Clone)]
 pub struct GaussianLocationScalePredictor {
     pub beta_mu: Array1<f64>,
     pub beta_noise: Array1<f64>,
@@ -56,6 +57,12 @@ impl Predictor for GaussianLocationScalePredictor {
         self.beta_mu.len()
             + self.beta_noise.len()
             + self.link_wiggle.as_ref().map_or(0, |warp| warp.beta.len())
+    }
+
+    fn moved(&self, shift: &Array1<f64>) -> Box<dyn Predictor> {
+        let mut moved = self.clone();
+        add_to(moved.beta_mu.iter_mut().chain(&mut moved.beta_noise).chain(moved.link_wiggle.iter_mut().flat_map(|warp| &mut warp.beta)), shift);
+        Box::new(moved)
     }
 
     fn linear_predictor(&self, input: &PredictInput) -> Result<Array1<f64>, EstimationError> {

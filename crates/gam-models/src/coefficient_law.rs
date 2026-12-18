@@ -180,13 +180,18 @@ impl CoefficientLaw {
                 covariance.dim()
             )));
         }
+        // What it published is about its coefficients, and the average over the smoothing has its own
+        // mean.
+        let (mut mean, covariance) = match (fit.posterior_mean(mode)?, fit.posterior_root(mode)) {
+            (mean, Some(root)) => (mean, root.dot(&root.t())),
+            (mean, None) => (mean, covariance),
+        };
         // A fit whose smoothing was fixed reports one posterior under both names.
         let mode = if fit.beta_covariance() == Some(&covariance) {
             InferenceCovarianceMode::Conditional
         } else {
             mode
         };
-        let mut mean = fit.beta.clone();
         let constrained = fit
             .geometry
             .as_ref()

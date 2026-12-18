@@ -168,7 +168,7 @@ impl SharedLaw {
 }
 
 /// The law a predictor's rows share, prepared by the first row that asks for it.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct PreparedLaw(RayonSafeOnce<Arc<SharedLaw>>);
 
 /// The declared finite law of one prediction row.
@@ -313,6 +313,7 @@ impl AnchoredRowKernel {
     }
 }
 
+#[derive(Clone)]
 pub struct BernoulliMarginalSlopePredictor {
     pub beta_marginal: Array1<f64>,
     pub beta_slope: Array1<f64>,

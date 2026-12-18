@@ -50,7 +50,7 @@
 use crate::estimate::reml::reml_outer_engine::positive_eigenvalue_threshold;
 use crate::estimate::smooth_floor_dp;
 use crate::line_average::{Line, LineError, LinePoint, average_over_line};
-use crate::model_types::{SmoothingCorrectionMethod, SmoothingFactors};
+use crate::model_types::{NormalLaw, SmoothingCorrectionMethod, SmoothingFactors};
 use crate::penalty_directions::{PenaltyDirections, Whitened};
 use faer::Side;
 use gam_linalg::faer_ndarray::{
@@ -126,6 +126,17 @@ impl AveragedCorrection {
     pub(crate) fn root_and_shift(&self, inverse_root: &Array2<f64>) -> (Array2<f64>, Array1<f64>) {
         let root = root_of_the_law(inverse_root, self.noise, &self.narrowing, &self.spread);
         (root, self.shift.clone())
+    }
+
+    /// The average as a law of the coefficients, with `spread·spreadᵀ` more covariance.
+    pub fn law(&self, inverse_root: &Array2<f64>, spread: &Array2<f64>) -> NormalLaw {
+        let (root, shift) = self.root_and_shift(inverse_root);
+        NormalLaw { shift: Some(shift), root: Some(root_of_the_sum(root, spread)) }
+    }
+
+    /// Its mean less the coefficients.
+    pub fn shift(&self) -> &Array1<f64> {
+        &self.shift
     }
 }
 
@@ -222,6 +233,14 @@ impl AveragedLaw {
 /// `R`, no wider than it is high, with `R·Rᵀ = A·Aᵀ + B·Bᵀ`.
 pub(crate) fn root_of_the_sum(a: Array2<f64>, b: &Array2<f64>) -> Array2<f64> {
     householder_r(stacked(a.t(), b.t())).reversed_axes()
+}
+
+/// `R` with `R·Rᵀ = covariance`. A negative variance along an axis counts as zero.
+pub(crate) fn root_of(covariance: &Array2<f64>) -> Result<Array2<f64>, String> {
+    let (variances, axes) = covariance
+        .eigh(Side::Lower)
+        .map_err(|error| format!("the root of a covariance: {error}"))?;
+    Ok(axes * variances.mapv(|variance| variance.max(0.0).sqrt()))
 }
 
 /// A matrix with the same product with its transpose, and with no more columns than rows.

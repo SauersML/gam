@@ -176,8 +176,12 @@ impl UnifiedFitResult {
         mode: InferenceCovarianceMode,
     ) -> Result<(Array2<f64>, ConstrainedPosteriorGeometry), EstimationError> {
         let SolvedLaw { geometry, posterior, gaussian: conditional, scale } = self.solved_law()?;
+        let mut posterior = posterior.clone();
+        if mode == InferenceCovarianceMode::Conditional {
+            posterior = posterior.with_averaged_shift(None);
+        }
         let gauge = &geometry.coefficient_gauge;
-        let added = self.added_covariance(gauge, &conditional, posterior)?;
+        let added = self.added_covariance(gauge, &conditional, &posterior)?;
         // `C`, kept whole or as factors beside the Hessian (#3283).
         let smoothing = if mode == InferenceCovarianceMode::Conditional {
             None
@@ -201,7 +205,7 @@ impl UnifiedFitResult {
         let correction = match (added, smoothing) {
             (Some(added), Some(smoothing)) => added + smoothing,
             (Some(one), None) | (None, Some(one)) => one,
-            (None, None) => return Ok((conditional, posterior.clone())),
+            (None, None) => return Ok((conditional, posterior)),
         };
         posterior
             .slope_at_mode(geometry.penalized_hessian.as_array(), scale)

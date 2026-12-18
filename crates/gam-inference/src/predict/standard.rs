@@ -3,7 +3,7 @@
 use crate::predict::PredictInput;
 use crate::predict::linear_block::LinearBlock;
 use crate::predict::observation::MeanMoments;
-use crate::predict::predictor::{EtaPosterior, Predictor, law_moments};
+use crate::predict::predictor::{EtaPosterior, Predictor, add_to, law_moments};
 use gam_models::family_runtime::{
     ResolvedFamilyStrategy, strategy_for_spec, strategy_from_fit,
 };
@@ -16,6 +16,7 @@ use gam_solve::model_types::{FittedLinkState, UnifiedFitResult};
 use ndarray::{Array1, Array2, array};
 use std::ops::Range;
 
+#[derive(Clone)]
 pub(crate) struct StandardPredictor {
     beta: Array1<f64>,
     warp: Option<SavedLinkWiggleRuntime>,
@@ -104,6 +105,12 @@ impl Predictor for StandardPredictor {
 
     fn coefficients(&self) -> usize {
         self.beta.len() + self.warp.as_ref().map_or(0, |warp| warp.beta.len())
+    }
+
+    fn moved(&self, shift: &Array1<f64>) -> Box<dyn Predictor> {
+        let mut moved = self.clone();
+        add_to(moved.beta.iter_mut().chain(moved.warp.iter_mut().flat_map(|warp| &mut warp.beta)), shift);
+        Box::new(moved)
     }
 
     fn linear_predictor(&self, input: &PredictInput) -> Result<Array1<f64>, EstimationError> {

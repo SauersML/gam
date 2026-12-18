@@ -18,6 +18,8 @@ mod fit_data_boundary;
 #[cfg(test)]
 mod fit;
 #[cfg(test)]
+mod flattened_curve;
+#[cfg(test)]
 mod formula_dsl_surface;
 #[cfg(test)]
 mod frontend_payload_parity_2470;

@@ -11,13 +11,16 @@
 use crate::predict::PredictInput;
 use crate::predict::linalg::{PredictionCovarianceBackend, block_gradient};
 use crate::predict::linear_block::{LinearBlock, second_design, second_predictor};
-use crate::predict::predictor::{FittedScale, Predictor, ScaleMoments, bivariate_expectations};
+use crate::predict::predictor::{
+    FittedScale, Predictor, ScaleMoments, add_to, bivariate_expectations,
+};
 use gam_models::family_runtime::{ResolvedFamilyStrategy, strategy_for_spec};
 use gam_problem::{EstimationError, LikelihoodSpec, ResponseFamily};
 use ndarray::{Array1, Array2};
 use std::ops::Range;
 
 /// The coefficients are `[mean | log precision]`.
+#[derive(Clone)]
 pub(crate) struct DispersionLocationScalePredictor {
     pub(crate) beta_mu: Array1<f64>,
     pub(crate) beta_noise: Array1<f64>,
@@ -60,6 +63,12 @@ impl Predictor for DispersionLocationScalePredictor {
 
     fn coefficients(&self) -> usize {
         self.beta_mu.len() + self.beta_noise.len()
+    }
+
+    fn moved(&self, shift: &Array1<f64>) -> Box<dyn Predictor> {
+        let mut moved = self.clone();
+        add_to(moved.beta_mu.iter_mut().chain(&mut moved.beta_noise), shift);
+        Box::new(moved)
     }
 
     fn linear_predictor(&self, input: &PredictInput) -> Result<Array1<f64>, EstimationError> {
