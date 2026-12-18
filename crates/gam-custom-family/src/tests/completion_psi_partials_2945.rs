@@ -189,9 +189,7 @@ impl JeffreysThirdInformationDerivative for ScaledRows {
             Array2::from_shape_fn((count, count), |(k, l)| met(&[&columns[k], &columns[l]])),
         )))
     }
-}
 
-impl JeffreysCompletionOuterDerivatives for ScaledRows {
     fn contracted_trace_hessian_directional(
         &self,
         block_states: &[ParameterBlockState],
@@ -202,7 +200,9 @@ impl JeffreysCompletionOuterDerivatives for ScaledRows {
         assert_specs_consistent(specs, "scaled-rows directional contracted trace");
         Ok(Some(self.moved_trace(0, &block_states[0].eta, weight, &[d_beta_u_flat])))
     }
+}
 
+impl JeffreysCompletionOuterDerivatives for ScaledRows {
     fn contracted_trace_hessian_second_directional(
         &self,
         block_states: &[ParameterBlockState],

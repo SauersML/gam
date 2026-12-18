@@ -3,7 +3,7 @@
 
 use crate::errors::{
     DataError, FormulaError, detach_py_result, detach_typed_py_result, frame_error_to_pyerr,
-    py_value_error,
+    py_value_error, workflow_error_to_pyerr,
 };
 use crate::PyObject;
 use crate::saved_model::PyFittedModel;
@@ -399,9 +399,14 @@ fn residuals_table<'py>(
         .map_err(py_value_error)?;
     let model = Arc::clone(&model.model);
     let dataset = rows.training_rows(py, &model)?;
-    let residuals = detach_py_result(py, "residuals_table", move || {
-        gam::families::inference::saved_residuals::saved_model_residuals(&model, &dataset, kind)
-    })?;
+    let residuals = detach_typed_py_result(
+        py,
+        "residuals_table",
+        move || {
+            gam::families::inference::saved_residuals::saved_model_residuals(&model, &dataset, kind)
+        },
+        workflow_error_to_pyerr,
+    )?;
     Ok(residuals.into_pyarray(py).unbind())
 }
 

@@ -64,11 +64,11 @@ gamfit picks it; `posterior.method` names it.
 
 | `method` | Used for | Draws from |
 | --- | --- | --- |
-| `"hmc"` | Every GLM that is not Gaussian, also with a shape constraint, a slope kept in a range by `min=` or `max=`, or a `flexible(...)` link; models with a `bounded(...)` term; models with a `noise_formula`; marginal-slope models of a yes/no response; transformation-normal models; the default, the Weibull, the location-scale and the latent survival models, the first two also with several event types | the exact posterior |
+| `"hmc"` | Every GLM that is not Gaussian, also with a shape constraint, a slope kept in a range by `min=` or `max=`, or a `flexible(...)` link; models with a `bounded(...)` term; models with a `noise_formula`; marginal-slope models; transformation-normal models; the default, the Weibull, the location-scale and the latent survival models, the first two also with several event types | the exact posterior |
 | `"laplace"` | Gaussian models | the exact posterior, which is normal |
-| `"laplace"` | Marginal-slope survival models; a joint fit of several expectiles; a marginal slope or a `bounded(...)` term in a fit that needed the Jeffreys prior | a normal approximation |
+| `"laplace"` | A joint fit of several expectiles; a marginal slope or a `bounded(...)` term in a fit that needed the Jeffreys prior | a normal approximation |
 | `"truncated-laplace"` | Gaussian models with such a constraint | the exact posterior |
-| `"truncated-laplace"` | Marginal-slope survival models with one or with a `flexible(...)` link | a normal distribution, cut to the constraint |
+| `"truncated-laplace"` | Marginal-slope survival models with several scores, or in a fit that needed the Jeffreys prior | a normal distribution, cut to the constraint |
 
 The default survival model stays with `"hmc"` though its time coefficients are
 constrained: every draw has an increasing cumulative hazard.

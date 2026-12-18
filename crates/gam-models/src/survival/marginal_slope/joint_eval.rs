@@ -32,6 +32,30 @@ impl SurvivalMarginalSlopeFamily {
         })
     }
 
+    /// The log-likelihood and its coefficient gradient.
+    pub(crate) fn joint_gradient(
+        &self,
+        block_states: &[ParameterBlockState],
+    ) -> Result<ExactNewtonJointGradientEvaluation, String> {
+        let (log_likelihood, gradient) = if self.per_z_slope_active() {
+            let (log_likelihood, gradient, _) =
+                self.evaluate_exact_newton_joint_dense_per_z(block_states)?;
+            (log_likelihood, gradient)
+        } else if self.composed() {
+            self.row_composition(block_states)?.joint_gradient()?
+        } else {
+            in_slope_frame!(self, P, Frame, {
+                let kernel = SurvivalMarginalSlopeRowKernel::<P, Frame>::new(
+                    self.clone(),
+                    block_states.to_vec(),
+                );
+                let cache = build_row_kernel_cache(&kernel)?;
+                (row_kernel_log_likelihood(&cache), -row_kernel_gradient(&kernel, &cache))
+            })
+        };
+        Ok(ExactNewtonJointGradientEvaluation { log_likelihood, gradient })
+    }
+
     pub(crate) fn evaluate_blockwise_exact_newton(
         &self,
         block_states: &[ParameterBlockState],

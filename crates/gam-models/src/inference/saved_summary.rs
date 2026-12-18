@@ -7,8 +7,7 @@
 
 use crate::inference::coefficient_layout::coefficient_names;
 use crate::inference::model::{
-    FittedFamily, FittedModel, FittedModelError, GroupMetadata, PredictModelClass,
-    SavedDeploymentExtension,
+    FittedFamily, FittedModel, GroupMetadata, PredictModelClass, SavedDeploymentExtension,
 };
 use crate::survival::predict::{fit_result_from_saved_model_for_prediction, saved_fit_result};
 use crate::report::{
@@ -763,7 +762,7 @@ fn summary_information_criteria(
 /// convergence certificate.
 ///
 /// The error keeps the category of the step that refused: a saved payload this
-/// binary cannot read is a [`FittedModelError`] (a data refusal), a dispersion
+/// binary cannot read is a data refusal, a dispersion
 /// or criterion the engine cannot form is the engine's own [`EstimationError`],
 /// and a fit whose recorded evidence contradicts itself is a fit-result
 /// invariant. Front ends classify the failure from that category (gam#4471).
@@ -771,8 +770,7 @@ pub fn saved_model_summary(model: &FittedModel) -> Result<SummaryPayload, Estima
     if let Some((feature_columns, fit)) = model.saved_residual_cascade()? {
         return Ok(residual_cascade_summary(model, feature_columns, &fit));
     }
-    let fit = fit_result_from_saved_model_for_prediction(model)
-        .map_err(|reason| FittedModelError::MissingField { reason })?;
+    let fit = fit_result_from_saved_model_for_prediction(model)?;
     let tables = summary_term_tables(model, &fit);
     let (parametric_terms, parametric_terms_unavailable) = match tables.parametric {
         Ok(rows) => (rows, None),

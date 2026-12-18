@@ -12,7 +12,7 @@ use gam_models::survival::{
     CauseSpecificSurvivalAloRowInput, LatentBinaryAloRowInput, LatentSurvivalAloRowInput,
     LatentSurvivalAloSigma, SurvivalLikelihoodMode, SurvivalLocationScaleAloRowInput,
     SurvivalLocationScaleAloWiggleInput,
-    SurvivalMarginalSlopeSavedAloReplayInput, cause_specific_survival_alo_row_geometry,
+    cause_specific_survival_alo_row_geometry,
     latent_binary_alo_row_geometry, latent_survival_alo_row_geometry,
     replay_saved_survival_marginal_slope_alo, require_saved_survival_likelihood_mode,
     survival_derivative_guard_for_likelihood, survival_event_code_from_value,
@@ -370,180 +370,20 @@ fn marginal_slope_alo(
     entry_at_origin: &Array1<bool>,
     observations: &SavedAloObservations,
 ) -> Result<SavedModelAloDiagnostics, EstimationError> {
-    let MarginalSlopeRows {
-        time,
-        marginal,
-        marginal_offset,
-        slope,
-        slope_follow_up,
-        slope_offset,
-        score,
-        local_law_conditioning,
-    } = rows;
     let event = Array1::from_iter(event_codes(observations, 1)?.into_iter().map(f64::from));
     let n = event.len();
-
-    let payload = model.payload();
-    let fit = fitted(model)?;
-    let runtime = model.saved_prediction_runtime().map_err(|error| {
-        invalid(format!(
-            "saved survival marginal-slope ALO runtime: {error}"
-        ))
-    })?;
-    let expected_blocks = 3
-        + usize::from(runtime.score_warp.is_some())
-        + usize::from(runtime.link_deviation.is_some());
-    if fit.blocks.len() != expected_blocks {
-        return Err(invalid(format!(
-            "saved survival marginal-slope ALO expects {expected_blocks} coefficient blocks, got {}",
-            fit.blocks.len(),
-        )));
-    }
-    let time_beta = &fit.blocks[0].beta;
-    let marginal_beta = &fit.blocks[1].beta;
-    let slope_beta = &fit.blocks[2].beta;
-    if time.entry.ncols() != time_beta.len()
-        || marginal.ncols() != marginal_beta.len()
-        || slope.ncols() != slope_beta.len()
-    {
-        return Err(invalid(format!(
-            "saved survival marginal-slope ALO raw design/beta mismatch: time={}/{}, marginal={}/{}, slope={}/{}",
-            time.entry.ncols(),
-            time_beta.len(),
-            marginal.ncols(),
-            marginal_beta.len(),
-            slope.ncols(),
-            slope_beta.len(),
-        )));
-    }
-    let mut cursor = 3usize;
-    let score_warp_beta = runtime.score_warp.as_ref().map(|_| {
-        let beta = &fit.blocks[cursor].beta;
-        cursor += 1;
-        beta
-    });
-    let link_deviation_beta = runtime.link_deviation.as_ref().map(|_| {
-        let beta = &fit.blocks[cursor].beta;
-        cursor += 1;
-        beta
-    });
-    if cursor != fit.blocks.len() {
-        return Err(invalid(
-            "saved survival marginal-slope ALO coefficient topology did not consume every fitted block",
-        ));
-    }
-
-    // gam#2768: the fitted coefficients are defined on the CALIBRATED latent
-    // axis, so an ALO replay that stopped at the normalization would replay a
-    // different model than the one that was fitted. The replay reads each row's
-    // score through the saved model's own map (gam#3016), with the conditioning
-    // span the ALO input's own marginal design — the same block the fit regressed
-    // z on, and the same one the predictor slices out of its q-design.
-    let normalized_z = model
-        .fitted_latent_score(
-            score,
-            marginal,
-            "saved survival marginal-slope ALO",
-        )
-        .map_err(|error| invalid(error.to_string()))?;
-    let time_wiggle_knots = payload
-        .baseline_timewiggle_knots
-        .as_ref()
-        .map(|knots| Array1::from_vec(knots.clone()));
-    let time_wiggle_ncols = payload
-        .beta_baseline_timewiggle
-        .as_ref()
-        .map_or(0, Vec::len);
-    if payload.survival_marginal_slope_joint_latent_law.is_some() {
-        return Err(invalid(
-            "saved survival marginal-slope ALO does not replay a model anchored on the joint \
-             latent law of K ≥ 2 scores: its row program is the per-score anchored vector \
-             program, which this single-score replay does not build (gam#2929)",
-        ));
-    }
-    let saved_score_covariance = payload
-        .survival_marginal_slope_score_covariance
-        .as_ref()
-        .ok_or_else(|| {
-            invalid(
-                "saved survival marginal-slope ALO is missing its exact scalar score covariance",
-            )
-        })?;
-    if saved_score_covariance.len() != 1 || saved_score_covariance[0].len() != 1 {
-        return Err(invalid(format!(
-            "saved survival marginal-slope ALO scalar score covariance must be 1x1, got {} rows with widths {:?}",
-            saved_score_covariance.len(),
-            saved_score_covariance
-                .iter()
-                .map(Vec::len)
-                .collect::<Vec<_>>(),
-        )));
-    }
-    let score_variance = saved_score_covariance[0][0];
-    let gaussian_frailty_sd = payload
-        .family_state
-        .frailty()
-        .ok_or_else(|| invalid("saved survival marginal-slope ALO is missing its fitted frailty state"))?
-        .fixed_gaussian_shift_sd()
-        .map_err(invalid)?;
-
-    let replay =
-        replay_saved_survival_marginal_slope_alo(SurvivalMarginalSlopeSavedAloReplayInput {
-            design_entry: &time.entry,
-            design_exit: &time.exit,
-            design_derivative_exit: &time.exit_rate,
-            offset_entry: &time.entry_offset,
-            offset_exit: &time.exit_offset,
-            derivative_offset_exit: &time.exit_rate_offset,
-            entry_at_origin,
-            marginal_design: marginal,
-            marginal_offset,
-            slope_design: slope,
-            slope_follow_up: slope_follow_up
-                .as_ref()
-                .map(|(entry, derivative_exit)| (entry, derivative_exit)),
-            slope_offset,
-            latent_z: &normalized_z,
-            event: &event,
-            prior_weights: &observations.prior_weights,
-            score_variance,
-            derivative_guard: survival_derivative_guard_for_likelihood(
-                SurvivalLikelihoodMode::MarginalSlope,
-            ),
-            time_wiggle_knots: time_wiggle_knots.as_ref(),
-            time_wiggle_degree: payload.baseline_timewiggle_degree,
-            time_wiggle_ncols,
-            time_beta,
-            marginal_beta,
-            slope_beta,
-            score_warp_beta,
-            link_deviation_beta,
-            score_warp_runtime: runtime.score_warp.as_ref(),
-            link_deviation_runtime: runtime.link_deviation.as_ref(),
-            gaussian_frailty_sd,
-            latent_measure: payload.latent_measure.as_ref(),
-            local_law_conditioning: local_law_conditioning.as_ref(),
-        })
-        .map_err(|reason| {
-            invalid(format!(
-                "saved survival marginal-slope ALO replay: {reason}"
-            ))
-        })?;
-    let labels = ["time", "marginal", "slope"]
-        .into_iter()
-        .chain(runtime.score_warp.is_some().then_some("score-warp"))
-        .chain(runtime.link_deviation.is_some().then_some("link-deviation"));
-    let mut coordinates = Vec::with_capacity(fit.beta.len());
-    for (label, &width) in labels.zip(&replay.block_dimensions) {
+    let replay = replay_saved_survival_marginal_slope_alo(
+        model,
+        rows,
+        entry_at_origin,
+        &event,
+        &observations.prior_weights,
+    )
+    .map_err(invalid)?;
+    let mut coordinates = Vec::new();
+    for (label, width) in replay.blocks {
         let start = coordinates.len();
         coordinates.extend(coefficient_coordinates(n, label, start..start + width));
-    }
-    if coordinates.len() != fit.beta.len() {
-        return Err(invalid(format!(
-            "saved survival marginal-slope ALO row program has {} raw coefficients; fit has {}",
-            coordinates.len(),
-            fit.beta.len(),
-        )));
     }
     multicoordinate_alo(model, n, coordinates, replay.row)
 }
