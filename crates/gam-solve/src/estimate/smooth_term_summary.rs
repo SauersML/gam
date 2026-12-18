@@ -23,7 +23,7 @@ use crate::model_types::result_types::UnifiedFitResult;
 use gam_linalg::faer_ndarray::{
     FaerArrayView, col_piv_qr_solve_lstsq, rrqr_nullspace_basis, rrqr_with_permutation,
 };
-use gam_terms::basis::{ActivePenalty, BasisMetadata, PenaltySource};
+use gam_terms::basis::{ActivePenalty, PenaltySource};
 use gam_terms::inference::smooth_score_test::{
     EffectPrior, KeptPrior, NeighbourSmooth, PriorStrength, PriorUncertainty, ScoreTestScale,
     SmoothScoreTestInput, SmoothTestResult, WorkingModel, smooth_score_test,
@@ -243,12 +243,6 @@ pub fn smooth_term_summary_rows(
                 term_penalty_start - offset.penalties,
                 k,
             ),
-            basis_note: match &term.metadata {
-                BasisMetadata::BSpline1D {
-                    auto_shrink_note, ..
-                } => auto_shrink_note.clone(),
-                _ => None,
-            },
             ..term_row(term.name.clone(), edf, edf_rank_bound, lambdas, test)
         });
     }
@@ -275,7 +269,6 @@ fn term_row(
         chi_sq: test.as_ref().map(|test| test.statistic),
         pvalue: test.as_ref().map(|test| test.p_value),
         continuous_order: None,
-        basis_note: None,
         edf_rank_bound,
         lambdas,
         pvalue_unavailable,

@@ -1798,12 +1798,14 @@ fn explicit_knot_placement(
 /// where the count or the span is given.
 fn resolve_nonperiodic_bspline_knotspec(
     options: &BTreeMap<String, String>,
+    names: &str,
     data: ArrayView1<'_, f64>,
     data_range: (f64, f64),
     domain: Option<(f64, f64)>,
     degree: usize,
     n_knots: usize,
     adaptive: bool,
+    notes: &mut dyn FitNoteSink,
 ) -> Result<BSplineKnotSpec, String> {
     use crate::basis::{BSplineKnotPlacement, clamped_knot_vector_from_internal_positions};
     let knot_range = domain.unwrap_or(data_range);
@@ -1821,25 +1823,14 @@ fn resolve_nonperiodic_bspline_knotspec(
     }
     let declared = explicit_knot_placement(options)?;
     if adaptive && domain.is_none() {
-        let placement = declared.unwrap_or(BSplineKnotPlacement::Fullest);
-        if placement == BSplineKnotPlacement::Quantile {
-            // Validate the column up-front so an unfittable request surfaces a
-            // user-correctable error at parse time rather than deep in basis
-            // construction. The same data drives the eventual quantile knots.
-            crate::basis::auto_knot_vector_1d_quantile(data, n_knots, degree)
-                .map_err(|e| e.to_string())?;
-        }
         return Ok(BSplineKnotSpec::Automatic {
             num_internal_knots: n_knots,
-            placement,
+            placement: declared.unwrap_or(BSplineKnotPlacement::Fullest),
             adaptive: true,
         });
     }
     if declared == Some(BSplineKnotPlacement::Quantile) {
-        // Building the quantile vector up-front also validates the column, so
-        // an unfittable request surfaces a user-correctable error at parse
-        // time rather than deep in basis construction.
-        quantile_bspline_knotspec(data, n_knots, degree, domain)
+        quantile_bspline_knotspec(names, data, n_knots, degree, domain, notes)
     } else {
         // `knot_placement=` parses to uniform or quantile only.
         Ok(BSplineKnotSpec::Generate {
@@ -2161,19 +2152,30 @@ fn widen_cr_knots_to_domain(knots: &mut Array1<f64>, domain: Option<(f64, f64)>)
     }
 }
 
-/// Quantile-placed B-spline knots. Without a domain the placement stays
-/// automatic (resolved from the data at basis construction); with one the
-/// interior knots are the data quantiles and the clamped boundary knots are the
-/// domain bounds.
+/// Quantile-placed B-spline knots, at most one for each distinct value of `data` between its
+/// extremes. Without a domain the placement stays automatic (resolved from the data at basis
+/// construction); with one the interior knots are the data quantiles and the clamped boundary
+/// knots are the domain bounds.
 fn quantile_bspline_knotspec(
+    names: &str,
     data: ArrayView1<'_, f64>,
-    num_internal_knots: usize,
+    requested: usize,
     degree: usize,
     domain: Option<(f64, f64)>,
+    notes: &mut dyn FitNoteSink,
 ) -> Result<BSplineKnotSpec, String> {
     use crate::basis::{BSplineKnotPlacement, clamped_knot_vector_from_internal_positions};
-    let auto = crate::basis::auto_knot_vector_1d_quantile(data, num_internal_knots, degree)
+    let knots = crate::basis::generate_full_knot_vector_quantile(data, requested, degree)
         .map_err(|e| e.to_string())?;
+    let interior = knots.slice(ndarray::s![degree + 1..knots.len() - degree - 1]);
+    let num_internal_knots = interior.len();
+    if num_internal_knots < requested {
+        notes.advise(format!(
+            "Smooth '{names}': knot_placement=quantile has at most one internal knot for each \
+             distinct value of the covariate between its extremes. That makes \
+             {num_internal_knots}, not the {requested} asked for."
+        ));
+    }
     let Some(domain) = domain else {
         return Ok(BSplineKnotSpec::Automatic {
             num_internal_knots,
@@ -2181,18 +2183,7 @@ fn quantile_bspline_knotspec(
             adaptive: false,
         });
     };
-    if auto.shrunk {
-        return Err(TermBuilderError::invalid_option(format!(
-            "knot_placement=quantile with domain=: the data has too few rows for \
-             {num_internal_knots} quantile knots of a degree-{degree} basis"
-        ))
-        .to_string());
-    }
-    let interior = auto
-        .knots
-        .slice(ndarray::s![degree + 1..auto.knots.len() - degree - 1])
-        .to_vec();
-    clamped_knot_vector_from_internal_positions(domain, &interior, degree)
+    clamped_knot_vector_from_internal_positions(domain, &interior.to_vec(), degree)
         .map(BSplineKnotSpec::Provided)
         .map_err(|e| e.to_string())
 }

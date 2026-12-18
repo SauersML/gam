@@ -111,8 +111,8 @@ pub(crate) fn build_smooth_basis(
     let basis = smooth_basis_name(kind, cols.len(), options);
     smooth.refuse_constant_coordinates(basis == "sphere")?;
     match basis.as_str() {
-        "fs" => smooth.factor_smooth("fs", FactorSmoothFlavour::Fs),
-        "sz" => smooth.factor_smooth("sz", FactorSmoothFlavour::Sz),
+        "fs" => smooth.factor_smooth("fs", FactorSmoothFlavour::Fs, notes),
+        "sz" => smooth.factor_smooth("sz", FactorSmoothFlavour::Sz, notes),
         "ps" => smooth.open_spline(false, notes),
         "cr" => smooth.open_spline(true, notes),
         "cyclic" => smooth.cyclic_spline(),
@@ -262,6 +262,7 @@ impl Smooth<'_> {
         &self,
         name: &str,
         flavour: FactorSmoothFlavour,
+        notes: &mut dyn FitNoteSink,
     ) -> Result<SmoothBasisSpec, String> {
         validate_known_options(name, self.options, FACTOR_SMOOTH_OPTION_KEYS)?;
         let &[first, second] = self.cols else {
@@ -278,12 +279,14 @@ impl Smooth<'_> {
         let size = self.spline_size(x, FACTOR_SMOOTH_PROVISIONED_BASIS_DIM, support)?;
         let knotspec = resolve_nonperiodic_bspline_knotspec(
             self.options,
+            &self.names(),
             x,
             col_minmax(x)?,
             None,
             size.degree,
             size.internal_knots,
             false,
+            notes,
         )?;
         Ok(SmoothBasisSpec::FactorSmooth {
             spec: FactorSmoothSpec {
@@ -344,12 +347,14 @@ impl Smooth<'_> {
             let size = self.spline_size(x, usize::MAX, unique_count_column(x))?;
             let knotspec = resolve_nonperiodic_bspline_knotspec(
                 self.options,
+                &self.names(),
                 x,
                 range,
                 domain,
                 size.degree,
                 size.internal_knots,
                 size.inferred,
+                notes,
             )?;
             (size.degree, size.penalty_order, knotspec)
         };
@@ -562,7 +567,16 @@ impl Smooth<'_> {
                 .to_string());
             }
             // A binary margin of `te(age, flag, k=5)` is linear.
-            let k = k.min(unique_count_column(x)).max(2);
+            let distinct = unique_count_column(x).max(2);
+            if requested_k[axis].is_some_and(|requested| requested > distinct) {
+                notes.advise(format!(
+                    "Tensor smooth '{}': '{}' has {distinct} distinct values, so its margin has \
+                     {distinct} functions and not the {k} asked for.",
+                    self.names(),
+                    self.vars[axis]
+                ));
+            }
+            let k = k.min(distinct);
             let requested = degrees[axis].unwrap_or(DEFAULT_BSPLINE_DEGREE);
             validate_spline_degree(&format!("degree[{axis}]"), requested)?;
             let degree = requested.min(k - 1);
@@ -603,7 +617,10 @@ impl Smooth<'_> {
                 widen_cr_knots_to_domain(&mut knots, domain);
                 BSplineKnotSpec::NaturalCubicRegression { knots }
             } else if placement == Some(crate::basis::BSplineKnotPlacement::Quantile) {
-                quantile_bspline_knotspec(x, k - degree - 1, degree, domain)?
+                let internal = k - degree - 1;
+                quantile_bspline_knotspec(
+                    &self.vars[axis], x, internal, degree, domain, notes,
+                )?
             } else {
                 BSplineKnotSpec::Generate {
                     data_range: domain.unwrap_or(range),

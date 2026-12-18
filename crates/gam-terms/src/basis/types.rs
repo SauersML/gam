@@ -1348,20 +1348,9 @@ pub enum BasisMetadata {
         knots: Array1<f64>,
         identifiability_transform: Option<Array2<f64>>,
         periodic: Option<(f64, f64, usize)>,
-        /// Effective B-spline polynomial degree carried by `knots`.
-        ///
-        /// Persisted alongside `knots` so prediction can reconstruct an
-        /// evaluator that matches fit-time geometry, even when the fit-time
-        /// auto-shrink (issue #340) reduced the user's requested degree to
-        /// fit the available data (`n` too small for cubic ⇒ quadratic ⇒
-        /// linear). When `None` the consumer should fall back to the
-        /// upstream `BSplineBasisSpec.degree` (legacy / non-shrunk path).
+        /// The degree of the B-splines on `knots`. `None` stands for the degree of the
+        /// `BSplineBasisSpec`.
         degree: Option<usize>,
-        /// Human-readable description of an automatic basis shrink (issue #340)
-        /// when the user's requested `(degree, num_internal_knots)` exceeded the
-        /// available evaluation count `n`. `Some(note)` records the before→after
-        /// configuration; `None` means no auto-shrink occurred for this basis.
-        auto_shrink_note: Option<String>,
         /// Raw-basis particular-solution coefficients `β_p` for a *non-zero*
         /// endpoint anchor (#2297), if any. The term carries a fixed affine
         /// offset function `B_raw(x) · β_p` in addition to its constrained

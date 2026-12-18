@@ -1762,8 +1762,9 @@ fn test_build_bspline_basis_1d_default_identifiability_densifies_via_orthonormal
     assert!(matches!(built.design, DesignMatrix::Dense(_)));
 }
 
+/// Without a value between the extremes there is no internal knot, and the basis is the polynomials.
 #[test]
-fn test_build_bspline_basis_1d_quantile_rejects_missing_interior_support() {
+fn test_build_bspline_basis_1d_quantile_without_interior_values_has_no_internal_knot() {
     let x = array![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
     let spec = BSplineBasisSpec {
         degree: 2,
@@ -1779,12 +1780,11 @@ fn test_build_bspline_basis_1d_quantile_rejects_missing_interior_support() {
         boundary_conditions: BSplineBoundaryConditions::default(),
     };
 
-    match build_bspline_basis_1d(x.view(), &spec).unwrap_err() {
-        BasisError::InvalidInput(msg) => {
-            assert!(msg.contains("distinct interior support"));
-        }
-        err => panic!("expected InvalidInput for missing interior support, got {err:?}"),
-    }
+    let built = build_bspline_basis_1d(x.view(), &spec).expect("two distinct values");
+    let BasisMetadata::BSpline1D { knots, .. } = built.metadata else {
+        panic!("expected BSpline1D metadata");
+    };
+    assert_eq!(knots.to_vec(), [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
 }
 
 #[test]
