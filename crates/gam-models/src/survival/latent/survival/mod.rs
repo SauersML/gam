@@ -4087,6 +4087,23 @@ fn latent_baseline_theta_family_axis(
     }
 }
 
+/// Specs and states are parallel per-block arrays: different lengths mean that the caller assembled an
+/// inconsistent partition of the parameters.
+fn require_one_spec_per_state(
+    hook: &str,
+    specs: &[ParameterBlockSpec],
+    block_states: &[ParameterBlockState],
+) -> Result<(), String> {
+    if specs.len() == block_states.len() {
+        return Ok(());
+    }
+    Err(format!(
+        "{hook}: {} parameter-block specs for {} block states",
+        specs.len(),
+        block_states.len()
+    ))
+}
+
 /// The time guard's motion `(0, −∂o/s)` when a chart axis or a pair of them
 /// moves the guarded offsets at `offset_rate` (gam#3171).
 fn latent_time_guard_motion(
@@ -4096,13 +4113,7 @@ fn latent_time_guard_motion(
     is_time_block: bool,
     offset_rate: &Array1<f64>,
 ) -> Result<Option<ConstraintSet>, String> {
-    if specs.len() != block_states.len() {
-        return Err(format!(
-            "latent time guard motion: {} parameter-block specs for {} block states",
-            specs.len(),
-            block_states.len()
-        ));
-    }
+    require_one_spec_per_state("latent time guard motion", specs, block_states)?;
     Ok(guard
         .filter(|_| is_time_block)
         .map(|rows| ConstraintSet::Dense(rows.offset_motion(offset_rate.view()))))
@@ -4376,11 +4387,6 @@ where
     }
 }
 
-type LatentSurvivalHessianWorkspace = LatentHessianWorkspace<LatentSurvivalFamily>;
-type LatentBinaryHessianWorkspace = LatentHessianWorkspace<LatentBinaryFamily>;
-
-/// `CustomFamily` for both latent families. Lexically split out (#2601)
-/// when this file hit the 10,000-line ceiling; see `survival/custom_family.rs`.
 mod baseline_chart_pairs;
 mod custom_family;
 mod jeffreys_rotated;
