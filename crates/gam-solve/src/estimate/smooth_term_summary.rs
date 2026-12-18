@@ -14,6 +14,7 @@
 //! quantity comes from the fit, also whether the scale was estimated and the residual it is then
 //! tested against (`FitArtifacts::working_model`, #3832).
 
+use super::strengths_beside_average::{ModelAtMode, Noise, StrengthsBesideAverage};
 use crate::constrained_posterior::ConstrainedPosteriorGeometry;
 use crate::estimate::summary::{
     PValueUnavailable, SmoothTermSummary, compute_continuous_smoothness_order,
@@ -24,7 +25,7 @@ use gam_linalg::faer_ndarray::{
 };
 use gam_terms::basis::{ActivePenalty, BasisMetadata, PenaltySource};
 use gam_terms::inference::smooth_score_test::{
-    EffectPrior, KeptPrior, NeighbourSmooth, PriorUncertainty, ScoreTestScale,
+    EffectPrior, KeptPrior, NeighbourSmooth, PriorStrength, PriorUncertainty, ScoreTestScale,
     SmoothScoreTestInput, SmoothTestResult, WorkingModel, smooth_score_test,
 };
 use gam_terms::smooth::{
@@ -33,7 +34,9 @@ use gam_terms::smooth::{
 };
 use ndarray::{Array1, Array2, Axis, concatenate, s};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::ops::Range;
+use std::rc::Rc;
 
 /// Where the presented design's predictor block sits in the fit's flat
 /// coefficient and penalty layouts.
@@ -344,10 +347,15 @@ pub(crate) struct ScoreTestFit<'a> {
     averages: Vec<FreeAverage>,
     /// The saved coefficients at the mode, without `β₀`.
     mode: Array1<f64>,
+    rows: usize,
     /// What an estimated scale is read from, with `Xᵀu` at the mode.
-    residual: Option<(&'a WorkingModel, Array1<f64>)>,
+    residual: Option<(Cow<'a, WorkingModel>, Array1<f64>)>,
     /// The scale where no neighbour keeps a prior.
     scale: Result<ScoreTestScale, PValueUnavailable>,
+    /// The strengths of the random effects where an average is free, in place of the fit's.
+    strengths: Option<StrengthsBesideAverage>,
+    /// The same inputs with some of `averages` free, by their places there.
+    freed: RefCell<Vec<(Vec<usize>, Rc<ScoreTestFit<'a>>)>>,
 }
 
 impl<'a> ScoreTestFit<'a> {
@@ -374,8 +382,9 @@ impl<'a> ScoreTestFit<'a> {
         if working.moment.len() != fit.beta.len() {
             return Err(UNAVAILABLE);
         }
-        let residual = (offset.coefficients < expected.mean)
-            .then(|| (working, working.gradient.slice(s![..expected.mean]).to_owned()));
+        let residual = (offset.coefficients < expected.mean).then(|| {
+            (Cow::Borrowed(working), working.gradient.slice(s![..expected.mean]).to_owned())
+        });
         let scale = match &residual {
             Some((working, gradient)) => {
                 let mean = s![..expected.mean, ..expected.mean];
@@ -397,8 +406,11 @@ impl<'a> ScoreTestFit<'a> {
             neighbours: offset.neighbours(design, fit, working.rows),
             averages: offset.averages(design, fit.beta.len()),
             mode: fit.beta.clone(),
+            rows: working.rows,
             residual,
             scale,
+            strengths: None,
+            freed: RefCell::default(),
         })
     }
 
@@ -486,7 +498,7 @@ impl<'a> ScoreTestFit<'a> {
                 Some(lift) => lift.t().dot(&working.gradient),
                 None => working.gradient.clone(),
             };
-            Some((working, gradient))
+            Some((Cow::Borrowed(working), gradient))
         } else {
             None
         };
@@ -526,8 +538,11 @@ impl<'a> ScoreTestFit<'a> {
             neighbours: Vec::new(),
             averages: Vec::new(),
             mode,
+            rows: working.map_or(0, |working| working.rows),
             residual,
             scale,
+            strengths: None,
+            freed: RefCell::default(),
         })
     }
 
@@ -541,23 +556,35 @@ impl<'a> ScoreTestFit<'a> {
             let term = 0..coeff_range.len();
             return self.in_saved_coefficients(lift, coeff_range)?.test(term, prior);
         }
-        let beside = self.averages.iter().filter(|average| average.is_beside(&coeff_range));
-        let beside: Vec<_> = beside.map(|average| average.directions.view()).collect();
+        let beside = |&i: &usize| self.averages[i].is_beside(&coeff_range);
+        let beside: Vec<usize> = (0..self.averages.len()).filter(beside).collect();
         if !beside.is_empty() {
-            let directions = concatenate(Axis(1), &beside).map_err(|_| UNAVAILABLE)?;
-            return self.with_coefficients_along(&directions).test(coeff_range, prior);
+            return self.with_free_averages(beside)?.test(coeff_range, prior);
         }
         let gram: &Array2<f64> = &self.weighted_gram;
         let kept =
             KeptPrior::beside(&coeff_range, &self.neighbours, &self.penalized_hessian, gram)?;
-        let scale = match (&self.residual, &kept) {
-            (Some((working, gradient)), Some(kept)) => {
+        let charged = match &self.strengths {
+            Some(strengths) => strengths.charged(&coeff_range, kept.clone()),
+            None => kept.clone(),
+        };
+        let mut scale = match (&self.residual, &charged) {
+            (Some((working, gradient)), Some(charged)) => {
                 let block = s![..gradient.len(), ..gradient.len()];
                 let gram = gram.slice(block).to_owned();
-                working.residual_beside(gradient, &gram, Some((kept, &self.mode)))?
+                working.residual_beside(gradient, &gram, Some((charged, &self.mode)))?
             }
             _ => self.scale?,
         };
+        let mut prior_uncertainty = self.prior_uncertainty.as_deref().map(Cow::Borrowed);
+        if let Some(strengths) = &self.strengths {
+            let (known, moved) = strengths.uncertainty(&coeff_range);
+            prior_uncertainty = Some(Cow::Owned(known));
+            if let ScoreTestScale::Estimated { deviance, df } = scale {
+                let less = 1.0 / (1.0 + df * moved);
+                scale = ScoreTestScale::Estimated { deviance: deviance * less, df: df * less };
+            }
+        }
         Ok(smooth_score_test(SmoothScoreTestInput {
             working_moment: self.working_moment.view(),
             penalized_hessian: &self.penalized_hessian,
@@ -567,9 +594,75 @@ impl<'a> ScoreTestFit<'a> {
             prior,
             random_effects: &self.random_effects,
             kept_prior: kept.as_ref(),
-            prior_uncertainty: self.prior_uncertainty.as_deref(),
+            prior_uncertainty: prior_uncertainty.as_deref(),
             scale,
         })?)
+    }
+
+    /// The same inputs with the averages at `beside` free, and the priors of the random effects as
+    /// that model has them. A fit that doesn't record their strengths keeps the priors it has.
+    fn with_free_averages(
+        &self,
+        beside: Vec<usize>,
+    ) -> Result<Rc<ScoreTestFit<'a>>, PValueUnavailable> {
+        if let Some((_, fit)) = self.freed.borrow().iter().find(|(own, _)| *own == beside) {
+            return Ok(Rc::clone(fit));
+        }
+        let directions: Vec<_> =
+            beside.iter().map(|&i| self.averages[i].directions.view()).collect();
+        let directions = concatenate(Axis(1), &directions).map_err(|_| UNAVAILABLE)?;
+        let mut fit = self.with_coefficients_along(&directions);
+        fit.find_strengths()?;
+        let fit = Rc::new(fit);
+        self.freed.borrow_mut().push((beside, Rc::clone(&fit)));
+        Ok(fit)
+    }
+
+    /// Finds the strengths of the random effects again and moves to the mode they give.
+    fn find_strengths(&mut self) -> Result<(), PValueUnavailable> {
+        let Some(known) = &self.prior_uncertainty else {
+            return Ok(());
+        };
+        let gram: &Array2<f64> = &self.weighted_gram;
+        let (gradient, noise) = match (&self.residual, self.scale) {
+            // The scale is that of one predictor of two.
+            (Some((_, gradient)), _) if gradient.len() < self.mode.len() => return Ok(()),
+            (Some((working, gradient)), _) => {
+                (Cow::Borrowed(gradient), Noise::Estimated(working.weighted_norm))
+            }
+            (None, Ok(ScoreTestScale::Known { covariance_scale })) => {
+                let gradient = &self.working_moment - &gram.dot(&self.mode);
+                (Cow::Owned(gradient), Noise::Known(covariance_scale))
+            }
+            (None, scale) => return scale.map(|_| ()),
+        };
+        let kept = KeptPrior::beside(&(0..0), &self.neighbours, &self.penalized_hessian, gram)?;
+        let model = ModelAtMode {
+            gram,
+            gradient: &gradient,
+            mode: &self.mode,
+            rows: self.rows,
+            kept: kept.as_ref(),
+            noise,
+        };
+        let found = StrengthsBesideAverage::find(&model, known, &self.random_effects)?;
+        let hessian = self.penalized_hessian.to_mut();
+        for PriorStrength { columns, .. } in &known.strengths {
+            for (&row, &column) in columns.iter().flat_map(|row| columns.iter().map(move |c| (row, c))) {
+                hessian[[row, column]] = gram[[row, column]];
+            }
+        }
+        for (_, prior) in &found.effects {
+            *hessian += &prior.precision;
+        }
+        if let Some((working, gradient)) = &mut self.residual {
+            let fall = self.weighted_gram.dot(&found.step);
+            working.to_mut().weighted_norm += found.step.dot(&(&fall - &(2.0 * &*gradient)));
+            *gradient -= &fall;
+        }
+        self.mode += &found.step;
+        self.strengths = Some(found);
+        Ok(())
     }
 
     /// The same inputs with a coefficient more for each of `directions`, without a prior.
@@ -588,8 +681,17 @@ impl<'a> ScoreTestFit<'a> {
             neighbours: self.neighbours.clone(),
             averages: Vec::new(),
             mode: concatenate![Axis(0), self.mode.view(), Array1::zeros(along.len()).view()],
-            residual: self.residual.clone(),
+            rows: self.rows,
+            residual: self.residual.clone().map(|(working, gradient)| {
+                if gradient.len() < self.mode.len() {
+                    return (working, gradient);
+                }
+                let along = directions.t().dot(&gradient);
+                (working, concatenate![Axis(0), gradient, along])
+            }),
             scale: self.scale,
+            strengths: None,
+            freed: RefCell::default(),
         }
     }
 
@@ -668,10 +770,11 @@ impl<'a> ScoreTestFit<'a> {
                 })
                 .collect(),
             mode: self.mode.select(Axis(0), &saved),
+            rows: self.rows,
             residual: self
                 .residual
                 .as_ref()
-                .map(|(working, gradient)| (*working, frame.t().dot(gradient))),
+                .map(|(working, gradient)| (working.clone(), frame.t().dot(gradient))),
             working_moment: frame.t().dot(&self.working_moment),
             penalized_hessian: restrict(&self.penalized_hessian),
             weighted_gram: restrict(&self.weighted_gram),
@@ -685,6 +788,8 @@ impl<'a> ScoreTestFit<'a> {
                 .collect(),
             prior_uncertainty,
             scale: self.scale,
+            strengths: None,
+            freed: RefCell::default(),
         })
     }
 }

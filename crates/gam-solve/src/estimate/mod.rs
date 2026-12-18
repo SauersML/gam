@@ -75,6 +75,7 @@ pub mod rho_domain;
 mod search_start;
 pub(crate) mod smooth_term_summary;
 pub(crate) mod smoothing_correction;
+mod strengths_beside_average;
 mod summary;
 
 pub use crate::model_types::result_types::dispersion_from_likelihood;
