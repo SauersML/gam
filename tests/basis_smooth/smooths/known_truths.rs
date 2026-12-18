@@ -3,14 +3,14 @@
 
 use crate::common::recovery::{Truth, assert_best_fit, assert_recovery};
 use crate::common::{
-    config, dataset, eta_at, fit_standard, grid, numbers, refusal, table, term_spec,
+    config, dataset, eta_at, fit_standard, grid, noisy_curve, numbers, refusal, table, term_spec,
 };
-use gam::basis::DuchonNullspaceOrder;
+use gam::basis::{DuchonNullspaceOrder, MaternLengthScale};
 use gam::data::EncodedDataset;
 use gam::smooth::{SmoothBasisSpec, build_term_collection_design};
 use gam::test_support::reference::rmse;
 use gam::test_support::rng::TestRng;
-use gam::{ErrorCategory, fit_from_formula};
+use gam::{ErrorCategory, FitRequest, FitResult, fit_from_formula, fit_model, materialize};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal};
@@ -162,6 +162,58 @@ fn smooths_of_one_covariate_follow_fast_waves() {
         ("y ~ duchon(x, centers=50)", eight),
     ];
     assert_recovery(&["x"], &cube(300, 1), &probes(), 0.05, &cases);
+}
+
+/// The search has two orders of magnitude to cross from the first start or from the last.
+#[test]
+fn the_range_of_a_matern_kernel_is_found_from_every_start() {
+    let wave = |x: f64| (TAU * x).sin();
+    let [x, y] = noisy_curve(240, 19, 0.1, wave);
+    let data = dataset(&[("x", &x), ("y", &y)]);
+    let at = grid(400);
+    let truth: Vec<f64> = at.iter().map(|&x| wave(x)).collect();
+    for start in [0.02, 0.05, 0.1, 0.25, 0.5, 1.0] {
+        let model = materialize("y ~ matern(x, centers=20)", &data, &config("gaussian"));
+        let FitRequest::Standard(mut request) = model.expect("a model").request else {
+            panic!("not a standard model");
+        };
+        let SmoothBasisSpec::Matern { spec, .. } = &mut request.spec.smooth_terms[0].basis else {
+            panic!("not a Matérn kernel");
+        };
+        spec.length_scale = MaternLengthScale::auto_resolved(start);
+        let result = fit_model(FitRequest::Standard(request));
+        let FitResult::Standard(fit) = result.expect("a fit") else { panic!("another fit") };
+        let error = rmse(&eta_at(&fit, 2, &[(0, &at)]), &truth);
+        assert!(error < 0.05, "from {start}: the error is {error}");
+    }
+}
+
+/// The error falls with the number of rows, and the band has to become as narrow.
+#[test]
+fn a_duchon_spline_recovers_the_truth_from_thousands_of_rows() {
+    let wave: Truth = |x| (TAU * x[0]).sin();
+    let surface: Truth = |x| (TAU * x[0]).sin() * (TAU * x[1]).cos();
+    for n in [2_000, 10_000, 40_000] {
+        assert_recovery(&["x"], &cube(n, 1), &probes(), 0.05, &[("y ~ duchon(x, k=40)", wave)]);
+    }
+    let case = [("y ~ duchon(x, z, k=120)", surface)];
+    assert_recovery(&["x", "z"], &cube(4_000, 2), &lattice(12), 0.05, &case);
+}
+
+/// Thirty-four functions are few for ten covariates.
+#[test]
+fn a_matern_surface_of_ten_covariates_does_what_its_basis_can() {
+    let truth: Truth = |x| {
+        let away = |j: usize| (x[j] - 0.25 + 0.06 * j as f64).powi(2);
+        let bump = (-(0..10).map(away).sum::<f64>() / 0.605).exp();
+        0.65 * x[0] - 0.4 * x[1] + 1.2 * bump + 0.35 * (1.7 * x[2]).sin()
+    };
+    let rows = |n: usize| -> Vec<Vec<f64>> {
+        cube(n, 10).iter().map(|row| row.iter().map(|u| 2.0 * u - 1.0).collect()).collect()
+    };
+    let names = ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9"];
+    let formula = format!("y ~ matern({}, centers=34, length_scale=0.95)", names.join(", "));
+    assert_best_fit(&names, &rows(850), &rows(60), 0.1, &[(&formula, truth)]);
 }
 
 /// From nearly separate points, which leave the mean, to nearly a line.

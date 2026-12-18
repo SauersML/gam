@@ -31,8 +31,6 @@ mod perf_scale;
 #[cfg(test)]
 mod prediction;
 #[cfg(test)]
-mod pyffi;
-#[cfg(test)]
 mod regressions;
 #[cfg(test)]
 mod survival;

@@ -2,7 +2,7 @@
 //! for their error, which intervals use by default.
 
 use crate::common::covariance::{assert_averaged, assert_corrected, assert_covariance};
-use crate::common::{config, dataset, fit_standard, grid, numbers, table};
+use crate::common::{config, dataset, design_at, fit_standard, grid, numbers, table};
 use gam::data::EncodedDataset;
 use gam::estimate::{FitOptions, UnifiedFitResult, fit_gamwith_heuristic_log_lambdas};
 use gam::model_types::SmoothingCorrectionMethod;
@@ -11,7 +11,7 @@ use gam::test_support::rng::{Distributions, TestRng};
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use gam::{FitConfig, FitResult, fit_from_formula};
 use ndarray::{Array1, Array2, array};
-use std::f64::consts::TAU;
+use std::f64::consts::{PI, TAU};
 
 /// The bounded coefficient is fitted in a latent coordinate, and the correction once stayed
 /// there.
@@ -113,6 +113,48 @@ fn groups_without_an_effect_have_a_corrected_covariance() {
         eprintln!("group {i}: {} times {ratio}", error(conditional));
         assert!((1.0 - 1e-9..6.0_f64.sqrt()).contains(&ratio), "group {i}: {ratio} times");
     }
+}
+
+/// Some of the penalties on the slope along each axis go to their end. Along such a direction the
+/// correction once made the standard errors eleven times the spread of the fit (#2728). The rows
+/// stay the same here and only the noise is new, so the spread is what the errors have to tell.
+/// They also hold the bias of smoothing, which makes them larger.
+#[test]
+fn the_errors_of_a_surface_of_four_covariates_are_near_its_spread_2728() {
+    const FITS: usize = 16;
+    let mut rng = TestRng::new(2728);
+    let mut sample =
+        |n: usize| [(); 4].map(|()| (0..n).map(|_| rng.normal()).collect::<Vec<f64>>());
+    let ([a, b, c, d], new) = (sample(4_000), sample(400));
+    let truth = |i: usize| {
+        let away = (a[i] - 0.3).powi(2) + (b[i] + 0.2).powi(2) + (c[i] - 0.1).powi(2) + d[i] * d[i];
+        let line = 0.55 * a[i] - 0.4 * b[i] + 0.3 * c[i] + 0.2 * d[i];
+        line + (-away / 1.28).exp() + 0.4 * (PI * a[i]).sin()
+    };
+    let at: Vec<(usize, &[f64])> = new.iter().map(Vec::as_slice).enumerate().collect();
+    let formula = "y ~ duchon(a, b, c, d, power=1, centers=80, scale_dims=true)";
+    let mut variance: f64 = 0.0;
+    let mut surfaces = Vec::new();
+    for draw in 0..FITS {
+        let y: Vec<f64> = (0..a.len()).map(|i| truth(i) + 0.3 * rng.normal()).collect();
+        let data = dataset(&[("a", &a), ("b", &b), ("c", &c), ("d", &d), ("y", &y)]);
+        let fit = fit_standard(formula, &data, &config("gaussian"));
+        let design = design_at(&fit, 5, &at).to_dense();
+        if draw == 0 {
+            assert_averaged(&fit.fit);
+            let covariance = fit.fit.beta_covariance_corrected().expect("checked above");
+            variance = design.outer_iter().map(|row| row.dot(&covariance.dot(&row))).sum();
+        }
+        surfaces.push(design.dot(&fit.fit.beta));
+    }
+    let spread = |i: usize| {
+        let mean = surfaces.iter().map(|surface| surface[i]).sum::<f64>() / FITS as f64;
+        let squares = surfaces.iter().map(|surface| (surface[i] - mean).powi(2));
+        squares.sum::<f64>() / (FITS - 1) as f64
+    };
+    let ratio = (variance / (0..new[0].len()).map(spread).sum::<f64>()).sqrt();
+    eprintln!("the standard errors are {ratio:.3} times the spread");
+    assert!((0.9..3.0).contains(&ratio), "the standard errors are {ratio} times the spread");
 }
 
 /// The response is exact, so the smoothing parameter goes to its bound. A parameter that is not

@@ -163,6 +163,21 @@ fn mean_models() {
     }
 }
 
+/// Links whose parameters the fit finds or the frailty gives.
+#[test]
+fn links_with_parameters() {
+    for link in ["beta-logistic", "blended(logit, probit)"] {
+        let formula = format!("binary ~ x + link(type={link})");
+        round_trips(&formula, PredictModelClass::Standard, family("binomial"));
+    }
+    let frailty = FrailtySpec::HazardMultiplier {
+        scale: FrailtyScale::Fixed { sigma: 0.65 },
+        loading: HazardLoading::Full,
+    };
+    let config = FitConfig { frailty, ..family("latent-cloglog-binomial") };
+    round_trips("binary ~ s(x, k=6)", PredictModelClass::Standard, config);
+}
+
 #[test]
 fn binomial_link_wiggle() {
     round_trips("binary ~ s(x, k=6) + linkwiggle()", PredictModelClass::Standard, family("binomial"));
@@ -227,14 +242,24 @@ fn competing_risks() {
     }
 }
 
+/// The slope is one number or changes along follow-up.
 #[test]
 fn survival_marginal_slope() {
-    let config = FitConfig {
-        slope_formula: Some("1".to_string()),
-        z_column: Some("z".to_string()),
-        ..survival("marginal-slope")
-    };
-    round_trips("Surv(entry, exit, event) ~ x", PredictModelClass::Survival, config);
+    let data = table_of(400);
+    for slope_time_k in [None, Some(4)] {
+        let config = FitConfig {
+            slope_formula: Some("1".to_string()),
+            z_column: Some("z".to_string()),
+            slope_time_k,
+            time_num_internal_knots: 3,
+            weight_column: Some("w".to_string()),
+            ..survival("marginal-slope")
+        };
+        let formula = "Surv(entry, exit, event) ~ x".to_string();
+        let payload = fit_formula_to_payload(formula, &data, &config).expect("fit");
+        assert_eq!(payload.slope_time_basis.is_some(), slope_time_k.is_some());
+        model_round_trips(FittedModel::from_payload(payload), PredictModelClass::Survival, &data);
+    }
 }
 
 /// The fits are slow in their rows.

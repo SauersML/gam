@@ -1,12 +1,6 @@
 mod competing_risks;
 mod location_scale_fits;
-mod survival_marginal_slope_jacobian_hyperbolic_correction;
-mod survival_marginal_slope_1040_convergence;
-mod survival_marginal_slope_conditional_latent_2768;
-mod survival_marginal_slope_follow_up_slope_replay_2765;
-mod survival_marginal_slope_shared_smooth;
-mod survival_marginal_slope_stall;
-mod survival_multi_z_marginal_slope;
-mod owed_1388;
+mod marginal_slope_fits;
 mod survival_interval_coverage;
+mod survival_multi_z_marginal_slope;
 mod time_block;

@@ -6,7 +6,6 @@ mod wps_weighted_gram_invariants;
 mod bms_residual_repair_2924;
 mod bms_estimated_latent_law_2926;
 mod bms_moving_law_certificate_2926;
-mod corrected_covariance_saturated_direction_2728;
 mod regression_2644_outer_criterion_conditioning;
 mod regression_block_correction_outer_hessian_fd;
 mod zero_weight_rows_not_equivalent_to_absent_rows;

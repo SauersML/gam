@@ -1,9 +1,6 @@
 mod default_bspline_resolution_grows_with_n;
-mod duchon_scale_and_memory;
 mod formula_terms;
 mod matern_aniso_psi_derivative_fd;
-mod matern_integration;
-mod matern_length_scale_sensitivity;
 mod smooth_rejects_constant_input;
 mod single_penalty_smooth_at_scale;
 mod thinplate_double_penalty_constrained_chart;
