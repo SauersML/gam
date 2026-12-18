@@ -445,38 +445,9 @@ impl DesignMatrix {
         alpha: f64,
         out: &mut ArrayViewMut1<'_, f64>,
     ) -> Result<(), String> {
-        self.axpy_row_into_impl(row, alpha, out, false, "axpy_row_into")
-    }
-
-    /// Add `alpha * X[row, :]^2` elementwise into `out` without allocating a
-    /// standalone row buffer.
-    pub fn squared_axpy_row_into(
-        &self,
-        row: usize,
-        alpha: f64,
-        out: &mut ArrayViewMut1<'_, f64>,
-    ) -> Result<(), String> {
-        self.axpy_row_into_impl(row, alpha, out, true, "squared_axpy_row_into")
-    }
-
-    /// Shared kernel for [`axpy_row_into`](Self::axpy_row_into) and
-    /// [`squared_axpy_row_into`](Self::squared_axpy_row_into): adds
-    /// `alpha * X[row, :]` (when `square` is `false`) or
-    /// `alpha * X[row, :]^2` elementwise (when `square` is `true`) into `out`
-    /// without allocating a row buffer. `method` names the public entry point
-    /// in error messages.
-    #[inline]
-    fn axpy_row_into_impl(
-        &self,
-        row: usize,
-        alpha: f64,
-        out: &mut ArrayViewMut1<'_, f64>,
-        square: bool,
-        method: &str,
-    ) -> Result<(), String> {
         if out.len() != self.ncols() {
             return Err(format!(
-                "DesignMatrix::{method} length mismatch: out={}, ncols={}",
+                "DesignMatrix::axpy_row_into length mismatch: out={}, ncols={}",
                 out.len(),
                 self.ncols()
             ));
@@ -484,165 +455,25 @@ impl DesignMatrix {
         if alpha == 0.0 {
             return Ok(());
         }
-        // Per-element scaling: `alpha * v` (axpy) or `alpha * v^2` (squared).
-        let scale = |value: f64| {
-            if square {
-                alpha * value * value
-            } else {
-                alpha * value
-            }
-        };
         match self {
             Self::Dense(matrix) => {
                 if let Some(dense) = matrix.as_dense_ref() {
-                    for (dst, &value) in out.iter_mut().zip(dense.row(row).iter()) {
-                        *dst += scale(value);
-                    }
+                    out.scaled_add(alpha, &dense.row(row));
                 } else {
                     let chunk = matrix
                         .try_row_chunk(row..row + 1)
-                        .map_err(|e| format!("DesignMatrix::{method}: {e}"))?;
-                    for (dst, &value) in out.iter_mut().zip(chunk.row(0).iter()) {
-                        *dst += scale(value);
-                    }
+                        .map_err(|e| format!("DesignMatrix::axpy_row_into: {e}"))?;
+                    out.scaled_add(alpha, &chunk.row(0));
                 }
             }
             Self::Sparse(matrix) => {
-                // SAFETY: `to_csr_arc` returns `None` only if csc→csr conversion
-                // fails, which is infallible for the well-formed sparse matrices
-                // that `SparseDesignMatrix` is contractually allowed to hold.
-                // SAFETY: SparseDesignMatrix invariants guarantee csc→csr conversion succeeds.
                 let csr = matrix
                     .csr_ref()
-                    .ok_or_else(|| format!("DesignMatrix::{method}: failed to obtain CSR view"))?;
+                    .ok_or("DesignMatrix::axpy_row_into: failed to obtain CSR view")?;
                 let sym = csr.symbolic();
-                let row_ptr = sym.row_ptr();
-                let col_idx = sym.col_idx();
-                let vals = csr.val();
+                let (row_ptr, col_idx, vals) = (sym.row_ptr(), sym.col_idx(), csr.val());
                 for ptr in row_ptr[row]..row_ptr[row + 1] {
-                    out[col_idx[ptr]] += scale(vals[ptr]);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Add `alpha * self[row, :] * other[row, :]` elementwise into `out`.
-    ///
-    /// Both matrices must have the same number of columns (== `out.len()`).
-    /// For Sparse×Sparse this runs in O(nnz_lhs + nnz_rhs) via sorted
-    /// merge-intersection on the CSR column indices — no dense expansion.
-    pub fn crossdiag_axpy_row_into(
-        &self,
-        row: usize,
-        other: &DesignMatrix,
-        alpha: f64,
-        out: &mut ArrayViewMut1<'_, f64>,
-    ) -> Result<(), String> {
-        assert_eq!(self.ncols(), other.ncols());
-        assert_eq!(out.len(), self.ncols());
-        if alpha == 0.0 {
-            return Ok(());
-        }
-        match (self, other) {
-            (Self::Dense(lhs), Self::Dense(rhs)) => {
-                let lhs_chunk;
-                let rhs_chunk;
-                let x = if let Some(lhs_dense) = lhs.as_dense_ref() {
-                    lhs_dense.row(row)
-                } else {
-                    lhs_chunk = lhs
-                        .try_row_chunk(row..row + 1)
-                        .map_err(|e| format!("crossdiag_axpy_row_into lhs: {e}"))?;
-                    lhs_chunk.row(0)
-                };
-                let y = if let Some(rhs_dense) = rhs.as_dense_ref() {
-                    rhs_dense.row(row)
-                } else {
-                    rhs_chunk = rhs
-                        .try_row_chunk(row..row + 1)
-                        .map_err(|e| format!("crossdiag_axpy_row_into rhs: {e}"))?;
-                    rhs_chunk.row(0)
-                };
-                for (dst, (&xi, &yi)) in out.iter_mut().zip(x.iter().zip(y.iter())) {
-                    *dst += alpha * xi * yi;
-                }
-            }
-            (Self::Sparse(lhs), Self::Sparse(rhs)) => {
-                // `to_csr_arc` returns `None` only if csc→csr conversion fails;
-                // `SparseDesignMatrix`'s validation invariants make that
-                // structurally impossible, but the function returns `Result`
-                // so propagate rather than panic if a future invariant break
-                // surfaces here.
-                let lhs_csr = lhs.csr_ref().ok_or_else(|| {
-                    "crossdiag_axpy_row_into: failed to obtain lhs CSR view".to_string()
-                })?;
-                let rhs_csr = rhs.csr_ref().ok_or_else(|| {
-                    "crossdiag_axpy_row_into: failed to obtain rhs CSR view".to_string()
-                })?;
-                let lhs_sym = lhs_csr.symbolic();
-                let rhs_sym = rhs_csr.symbolic();
-                let lhs_rp = lhs_sym.row_ptr();
-                let rhs_rp = rhs_sym.row_ptr();
-                let lhs_ci = lhs_sym.col_idx();
-                let rhs_ci = rhs_sym.col_idx();
-                let lhs_v = lhs_csr.val();
-                let rhs_v = rhs_csr.val();
-                // Merge-intersection: both col_idx slices are sorted.
-                let mut li = lhs_rp[row];
-                let mut ri = rhs_rp[row];
-                let l_end = lhs_rp[row + 1];
-                let r_end = rhs_rp[row + 1];
-                while li < l_end && ri < r_end {
-                    let lc = lhs_ci[li];
-                    let rc = rhs_ci[ri];
-                    if lc == rc {
-                        out[lc] += alpha * lhs_v[li] * rhs_v[ri];
-                        li += 1;
-                        ri += 1;
-                    } else if lc < rc {
-                        li += 1;
-                    } else {
-                        ri += 1;
-                    }
-                }
-            }
-            _ => {
-                // Mixed dense/sparse: iterate the sparse side, index into dense.
-                let (sparse_mat, dense_mat) = match (self, other) {
-                    (Self::Sparse(s), Self::Dense(d)) => (s, d),
-                    (Self::Dense(d), Self::Sparse(s)) => (s, d),
-                    // Outer match's first two arms already handled (Dense,Dense)
-                    // and (Sparse,Sparse); only mixed pairs reach this fallback.
-                    _ => {
-                        return Err(
-                            "crossdiag_axpy_row_into: mixed-arm dispatch reached non-mixed pair"
-                                .to_string(),
-                        );
-                    }
-                };
-                // Same CSR conversion contract as the (Sparse, Sparse) arm
-                // above — propagate the (structurally impossible) failure
-                // through this fn's `Result` rather than panicking.
-                let csr = sparse_mat.csr_ref().ok_or_else(|| {
-                    "crossdiag_axpy_row_into: failed to obtain CSR view".to_string()
-                })?;
-                let sym = csr.symbolic();
-                let row_ptr = sym.row_ptr();
-                let col_idx = sym.col_idx();
-                let vals = csr.val();
-                let dense_chunk;
-                let dense_row = if let Some(dense_ref) = dense_mat.as_dense_ref() {
-                    dense_ref.row(row)
-                } else {
-                    dense_chunk = dense_mat
-                        .try_row_chunk(row..row + 1)
-                        .map_err(|e| format!("crossdiag_axpy_row_into dense chunk: {e}"))?;
-                    dense_chunk.row(0)
-                };
-                for ptr in row_ptr[row]..row_ptr[row + 1] {
-                    let c = col_idx[ptr];
-                    out[c] += alpha * vals[ptr] * dense_row[c];
+                    out[col_idx[ptr]] += alpha * vals[ptr];
                 }
             }
         }

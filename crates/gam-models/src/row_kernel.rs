@@ -14,8 +14,8 @@
 //!   - the Jacobian wiring (forward, adjoint, quadratic pullback, diagonal)
 //!   - higher-order contracted derivatives (3rd, 4th) for REML outer
 //!
-//! All assembly — gradient, matvec, diagonal, dense Hessian, directional
-//! derivatives — is then generic over any `RowKernel<K>`.
+//! All assembly — gradient, dense Hessian, directional derivatives — is then generic over any
+//! `RowKernel<K>`.
 
 use crate::custom_family::{
     ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, GradientAccumulation,
@@ -94,8 +94,8 @@ where
 /// pinned against the inherited program; it can no longer implement a kernel
 /// without supplying the common source.
 ///
-/// All coefficient-space assembly (gradient, matvec, diagonal, dense Hessian,
-/// directional derivatives) is derived generically.
+/// All coefficient-space assembly (gradient, dense Hessian, directional derivatives) is derived
+/// generically.
 pub trait RowKernel<const K: usize>: gam_math::jet_tower::RowProgram<K> + Send + Sync {
     /// Total number of coefficients (flat β dimension).
     fn n_coefficients(&self) -> usize;
@@ -406,7 +406,7 @@ pub(crate) fn row_kernel_pack_jf_axes<const K: usize>(
 
 /// Cached row-level kernel outputs (NLL + gradient + Hessian in primary space).
 ///
-/// Built once per β update, reused for matvec / diagonal / dense assembly.
+/// Built once per β update, reused for the gradient and the dense Hessian.
 pub struct RowKernelCache<const K: usize> {
     pub n: usize,
     pub p: usize,
