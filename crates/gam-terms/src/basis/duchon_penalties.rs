@@ -1020,8 +1020,7 @@ mod hybrid_high_dim_psd_tests {
     //! alternating partial-fraction sum whose individually-huge polyharmonic /
     //! Matérn blocks cancelled to the float noise floor; for d=16, p=2, s=7 the
     //! constrained spectrum was λ_min ≈ −0.264 after normalization. The
-    //! cancellation-free single-integral kernel evaluation
-    //! (`duchon_hybrid_kernel_stable_integral`) restores genuine PSD-ness.
+    //! single integral of `DuchonHybridEvaluator` has no such cancellation.
     use super::*;
     use faer::Side;
     use gam_linalg::faer_ndarray::FaerEigh;
