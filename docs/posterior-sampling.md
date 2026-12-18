@@ -68,7 +68,7 @@ gamfit picks it; `posterior.method` names it.
 | `"laplace"` | Gaussian models | the exact posterior, which is normal |
 | `"laplace"` | A joint fit of several expectiles; a survival model, a marginal slope, a `noise_formula` or a `bounded(...)` term in a fit that needed the Jeffreys prior | a normal approximation |
 | `"truncated-laplace"` | Gaussian models with such a constraint | the exact posterior |
-| `"truncated-laplace"` | Marginal-slope survival models with several scores, or in a fit that needed the Jeffreys prior | a normal distribution, cut to the constraint |
+| `"truncated-laplace"` | Models with such a constraint in a fit that needed the Jeffreys prior | a normal distribution, cut to the constraint |
 
 The default survival model stays with `"hmc"` though its time coefficients are
 constrained: every draw has an increasing cumulative hazard.
