@@ -459,10 +459,6 @@ fn bspline_identifiability_transform(
     })
 }
 
-pub(crate) fn symmetrize_penalty(penalty: &Array2<f64>) -> Array2<f64> {
-    gam_linalg::matrix::symmetrize(penalty)
-}
-
 /// How far below 0 an eigenvalue of a penalty may lie, relative to the largest one, and still be
 /// rounding ([`spectral_noise_tolerance`]).
 pub(crate) const SPECTRAL_NOISE_RELATIVE_TOLERANCE: f64 = 1e-10;
@@ -543,7 +539,7 @@ pub fn coupled_coefficients(sym: &Array2<f64>) -> Vec<Vec<usize>> {
 pub(crate) fn spectral_summary(
     penalty: &Array2<f64>,
 ) -> Result<(Array2<f64>, Array1<f64>, Array2<f64>), BasisError> {
-    let sym = symmetrize_penalty(penalty);
+    let sym = symmetrize(penalty);
     let n = sym.nrows();
     let sets = coupled_coefficients(&sym);
     if sets.len() == 1 && n > 1 {
@@ -956,7 +952,7 @@ fn generalized_nullspace_basis(
         return Ok(None);
     }
 
-    let metric_sym = symmetrize_penalty(metric);
+    let metric_sym = symmetrize(metric);
     let factor = gam_linalg::faer_ndarray::FaerCholesky::cholesky(&metric_sym, Side::Lower)
         .map_err(|error| {
             BasisError::InvalidInput(format!(
@@ -964,12 +960,12 @@ fn generalized_nullspace_basis(
             ))
         })?;
     let lower = factor.lower_triangular();
-    let penalty_sym = symmetrize_penalty(penalty);
+    let penalty_sym = symmetrize(penalty);
     let left =
         gam_linalg::triangular::forward_substitution_lower_matrix(lower.view(), penalty_sym.view());
     let whitened =
         gam_linalg::triangular::forward_substitution_lower_matrix(lower.view(), left.t());
-    let whitened = symmetrize_penalty(&whitened);
+    let whitened = symmetrize(&whitened);
     let (evals, evecs) = FaerEigh::eigh(&whitened, Side::Lower).map_err(BasisError::LinalgError)?;
     let tol = generalized_spectral_tolerance(&evals, &whitened);
     let mut zero_idx = Vec::new();
@@ -1053,7 +1049,7 @@ pub(crate) fn null_function_mass_components(
     let Some(frame) = generalized_nullspace_basis(penalty, gram, context)? else {
         return Ok(Vec::new());
     };
-    let gram_sym = symmetrize_penalty(gram);
+    let gram_sym = symmetrize(gram);
     if frame.ncols() == 1 {
         return Ok(vec![gram_sym.dot(&frame).reversed_axes()]);
     }
@@ -1067,7 +1063,7 @@ pub(crate) fn null_function_mass_components(
             gram.ncols()
         );
     }
-    let restricted = symmetrize_penalty(&frame.t().dot(&symmetrize_penalty(&slope).dot(&frame)));
+    let restricted = symmetrize(&frame.t().dot(&symmetrize(&slope).dot(&frame)));
     let (evals, evecs) =
         FaerEigh::eigh(&restricted, Side::Lower).map_err(BasisError::LinalgError)?;
     let tol = generalized_spectral_tolerance(&evals, &restricted);
@@ -1173,7 +1169,7 @@ pub(crate) fn constructive_nullspace_basis(
     if quadratic.factor().nrows() == 0 {
         return Ok(Some(Array2::eye(coefficient_dim)));
     }
-    let sym = symmetrize_penalty(quadratic.dense());
+    let sym = symmetrize(quadratic.dense());
     let (evals, _) = FaerEigh::eigh(&sym, Side::Lower).map_err(BasisError::LinalgError)?;
     let singular_cutoff = spectral_tolerance(&evals).sqrt();
     let factor_transpose = quadratic.factor().t().to_owned();

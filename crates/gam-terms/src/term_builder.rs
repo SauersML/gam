@@ -382,7 +382,7 @@ pub fn build_termspec(
     };
     // A feature in both a smooth and a linear term, nested smooths, or several curves where one
     // surface was meant change what a term means.
-    for warning in crate::smooth::collect_smooth_structure_warnings(&spec, &ds.headers, "model") {
+    for warning in crate::smooth::collect_smooth_structure_warnings(&spec, &ds.headers) {
         inference_notes.advise(warning);
     }
     Ok(spec)

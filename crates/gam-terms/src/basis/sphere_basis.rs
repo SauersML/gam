@@ -145,7 +145,7 @@ fn build_wahba_basis(
     let mut candidates = Vec::new();
     if realize_penalties {
         let roughness = ConstructiveQuadratic::try_from_dense_psd(
-            symmetrize_penalty(&basis.roughness()),
+            symmetrize(&basis.roughness()),
             "Wahba sphere raw roughness",
         )?
         .with_structural_null_frame(basis.free_functions(), "harmonics of the Wahba sphere")?

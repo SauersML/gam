@@ -1029,6 +1029,31 @@ fn shaped_tensor_defaults_every_margin_to_a_bspline_and_refuses_cr() {
     assert!(error.contains("negative values"), "{error}");
 }
 
+/// The notes on terms that share variables say what the fit does. `ti()` leaves nothing to the
+/// curves beside it, a smooth with a shape keeps everything, and all levels of a `by=` have the
+/// same variable.
+#[test]
+fn notes_on_shared_variables_say_what_the_fit_does() {
+    let notes = |formula: &str, ds: &Dataset| {
+        let terms = parse_formula(formula).expect("a formula").terms;
+        let mut notes = crate::fit_notes::FitNotes::default();
+        build_termspec(&terms, ds, &ds.column_map(), &mut notes).expect("a model");
+        notes.advisories.join("\n")
+    };
+    let plane = square(200);
+    let anova = notes("y ~ s(x) + s(z) + ti(x, z)", &plane);
+    assert!(!anova.contains("has the variables of"), "{anova}");
+    let nested = notes("y ~ s(x) + te(x, z)", &plane);
+    assert!(nested.contains("only the rest of the effect of its variables"), "{nested}");
+    let shaped = notes("y ~ x + s(x, shape=monotone_increasing)", &plane);
+    assert!(shaped.contains("leave out the linear `x`"), "{shaped}");
+    assert!(!shaped.contains("leaves `x`"), "{shaped}");
+    let curves = notes("y ~ s(x, bs=tps) + s(z, bs=tps)", &plane);
+    assert!(curves.contains("write `tps(x, z)`"), "{curves}");
+    let by_level = notes("y ~ s(x, by=g, bs=tps)", &factor_dataset());
+    assert!(!by_level.contains("one curve for each variable"), "{by_level}");
+}
+
 /// #2781, #2782, #2783: an option that a smooth's list of options lets through has to change the
 /// design or be refused. In all three an option was listed and then never read, so the fit came
 /// back bit-identical without a word.

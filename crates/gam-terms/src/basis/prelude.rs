@@ -8,7 +8,7 @@ use gam_math::roundoff::CompensatedSum;
 
 use crate::chunked_kernel_design::ChunkedKernelDesignOperator;
 use gam_linalg::matrix::{
-    CoefficientTransformOperator, DenseDesignOperator, DesignMatrix, LinearOperator,
+    CoefficientTransformOperator, DenseDesignOperator, DesignMatrix, LinearOperator, symmetrize,
 };
 
 use gam_math::special::{

@@ -1302,12 +1302,10 @@ fn warns_for_repeated_univariate_duchon_spatial_terms() {
     };
     let headers = vec!["pc1".to_string(), "pc2".to_string(), "pc3".to_string()];
 
-    let warnings = collect_smooth_structure_warnings(&spec, &headers, "model");
+    let warnings = collect_smooth_structure_warnings(&spec, &headers);
 
     assert_eq!(warnings.len(), 1);
-    assert!(warnings[0].contains("3 separate 1D duchon spatial smooths"));
-    assert!(warnings[0].contains("[pc1, pc2, pc3]"));
-    assert!(warnings[0].contains("TIP:"));
+    assert!(warnings[0].contains("one curve for each variable"));
     assert!(
         warnings[0].contains("s(pc1, bs=duchon) + s(pc2, bs=duchon) + s(pc3, bs=duchon)")
     );
@@ -1341,7 +1339,7 @@ fn does_notwarn_for_singlemultivariate_matern_spatial_term() {
     };
     let headers = vec!["pc1".to_string(), "pc2".to_string(), "pc3".to_string()];
 
-    let warnings = collect_smooth_structure_warnings(&spec, &headers, "model");
+    let warnings = collect_smooth_structure_warnings(&spec, &headers);
 
     assert!(warnings.is_empty());
 }
@@ -1384,7 +1382,7 @@ fn warns_for_linear_terms_overlappingwith_smoothvariables() {
     };
     let headers = vec!["pc1".to_string(), "pc2".to_string(), "pc3".to_string()];
 
-    let warnings = collect_smooth_structure_warnings(&spec, &headers, "model");
+    let warnings = collect_smooth_structure_warnings(&spec, &headers);
 
     assert_eq!(warnings.len(), 1);
     assert!(warnings[0].contains("`duchon(pc1, pc2, pc3)` leaves `pc1` to the linear terms"));
@@ -1392,7 +1390,7 @@ fn warns_for_linear_terms_overlappingwith_smoothvariables() {
     // `pc1:x` is no function of the smooth's variables, so nothing is shared.
     let mut interaction = spec;
     interaction.linear_terms[0].feature_cols = vec![0, 3];
-    assert!(collect_smooth_structure_warnings(&interaction, &headers, "model").is_empty());
+    assert!(collect_smooth_structure_warnings(&interaction, &headers).is_empty());
 }
 
 #[test]
@@ -1447,13 +1445,15 @@ fn warns_for_nested_smooth_terms_with_hierarchical_ownership() {
     };
     let headers = vec!["pc1".to_string(), "pc2".to_string()];
 
-    let warnings = collect_smooth_structure_warnings(&spec, &headers, "model");
+    let warnings = collect_smooth_structure_warnings(&spec, &headers);
 
     assert_eq!(warnings.len(), 1);
-    assert!(warnings[0].contains("duchon(pc1, pc2)"));
-    assert!(warnings[0].contains("s(pc1)"));
-    assert!(warnings[0].contains("automatic hierarchical ownership"));
-    assert!(warnings[0].contains("residualized against that overlap"));
+    assert!(
+        warnings[0].starts_with("`duchon(pc1, pc2)` has the variables of `s(pc1)` too"),
+        "{}",
+        warnings[0]
+    );
+    assert!(warnings[0].contains("only the rest of the effect of its variables"));
 }
 
 #[test]
