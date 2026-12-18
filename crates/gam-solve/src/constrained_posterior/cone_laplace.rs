@@ -119,17 +119,132 @@
 use super::normal_lift::{BindingFace, ConvergedSites, LiftedPosterior, NormalLift, NormalLiftRate, RaisedPrecision};
 use crate::estimate::reml::reml_outer_engine::SignedRows;
 use faer::Side;
-use gam_linalg::faer_ndarray::{FaerArrayView, FaerCholesky, FaerLu, array1_to_col_matmut};
+use gam_linalg::faer_ndarray::{
+    FaerArrayView, FaerCholesky, FaerLu, array1_to_col_matmut, array2_to_matmut, fast_ab, fast_abt,
+    fast_atb, fast_xt_diag_x,
+};
 use gam_linalg::matrix::symmetrize;
 use gam_math::gaussian_reciprocal::half_line_gaussian_log_jet;
 use gam_math::probability::standard_normal_quantile;
 use gam_math::roundoff::accumulation_growth;
 use ndarray::linalg::general_mat_mul;
 use ndarray::{Array1, Array2, Axis, s};
+use std::ops::Range;
 
-/// Sites an EP sweep moves between two updates of `Λ⁻¹`. The sites of a block still read each
-/// other's moves; the block only turns the `O(p²)` work per site into matrix products.
+/// Sites an EP sweep moves between two updates of a group's part of `Λ⁻¹`. The sites of a block
+/// still read each other's moves; the block only turns the work per site into matrix products.
 const SWEEP_BLOCK: usize = 32;
+
+/// Neighbouring constraint rows, over the coefficients that some of them read.
+#[derive(Clone, Debug)]
+struct RowGroup {
+    rows: Range<usize>,
+    /// The coefficients, ascending.
+    support: Vec<usize>,
+    reads: Array2<f64>,
+}
+
+impl RowGroup {
+    /// The part of a `p × p` matrix that these rows read.
+    fn part(&self, matrix: &Array2<f64>) -> Array2<f64> {
+        matrix.select(Axis(0), &self.support).select(Axis(1), &self.support)
+    }
+
+    /// Those of `pairs` that lie in the support: the place among `pairs`, and both places here.
+    fn pairs(&self, pairs: &[(usize, usize)]) -> Vec<(usize, usize, usize)> {
+        let place = |coefficient: usize| self.support.binary_search(&coefficient).ok();
+        let own = |(index, &(a, c)): (usize, &(usize, usize))| Some((index, place(a)?, place(c)?));
+        pairs.iter().enumerate().filter_map(own).collect()
+    }
+}
+
+/// Constraint rows, with the groups that a product over all of them goes through.
+///
+/// A row of a transformation-normal monotonicity system reads 13 of 156 coefficients, and there are
+/// thousands of them. What a site reads off `Λ⁻¹` and adds to `Λ` lies in those 13.
+#[derive(Clone, Debug)]
+struct ConstraintRows {
+    matrix: Array2<f64>,
+    groups: Vec<RowGroup>,
+}
+
+impl std::ops::Deref for ConstraintRows {
+    type Target = Array2<f64>;
+
+    fn deref(&self) -> &Array2<f64> {
+        &self.matrix
+    }
+}
+
+impl ConstraintRows {
+    /// Rows that read the same coefficients are one group where they follow each other, as
+    /// [`distinct_unit_rows`] puts them. Neighbouring groups are joined while a sweep inside them,
+    /// `rows × support²`, costs less than taking its moves over into `Λ⁻¹`, `p² × support`.
+    fn new(matrix: Array2<f64>) -> Self {
+        let p = matrix.ncols();
+        let mut alike: Vec<(Range<usize>, Vec<usize>)> = Vec::new();
+        for (i, row) in matrix.rows().into_iter().enumerate() {
+            let support: Vec<usize> = (0..p).filter(|&a| row[a] != 0.0).collect();
+            match alike.last_mut() {
+                Some((rows, before)) if *before == support => rows.end = i + 1,
+                _ => alike.push((i..i + 1, support)),
+            }
+        }
+        let mut joined: Vec<(Range<usize>, Vec<usize>)> = Vec::new();
+        for (rows, support) in alike {
+            if let Some((before, held)) = joined.last_mut() {
+                let both: std::collections::BTreeSet<usize> = held.iter().chain(&support).copied().collect();
+                if (rows.end - before.start) * both.len() <= p * p {
+                    before.end = rows.end;
+                    *held = both.into_iter().collect();
+                    continue;
+                }
+            }
+            joined.push((rows, support));
+        }
+        let groups = joined
+            .into_iter()
+            .map(|(rows, support)| RowGroup {
+                reads: matrix.slice(s![rows.clone(), ..]).select(Axis(1), &support),
+                rows,
+                support,
+            })
+            .collect();
+        Self { matrix, groups }
+    }
+
+    /// `Aᵀdiag(weights)A`, exactly symmetric.
+    fn gram(&self, weights: &Array1<f64>) -> Array2<f64> {
+        let mut gram = Array2::zeros((self.ncols(), self.ncols()));
+        for group in &self.groups {
+            let own = fast_xt_diag_x(&group.reads, &weights.slice(s![group.rows.clone()]));
+            for ((i, j), value) in own.indexed_iter() {
+                gram[[group.support[i], group.support[j]]] += value;
+            }
+        }
+        gram
+    }
+
+    /// `a_iᵀΛ⁻¹a_i` of every row.
+    fn variances(&self, inverse: &Array2<f64>) -> Array1<f64> {
+        let mut variances = Array1::zeros(self.nrows());
+        for group in &self.groups {
+            let read = fast_ab(&group.reads, &group.part(inverse)) * &group.reads;
+            variances.slice_mut(s![group.rows.clone()]).assign(&read.sum_axis(Axis(1)));
+        }
+        variances
+    }
+
+    /// `Λ⁻¹Aᵀ`, `p × q`.
+    fn solves(&self, inverse: &Array2<f64>) -> Array2<f64> {
+        let mut solves = Array2::zeros((self.ncols(), self.nrows()));
+        for group in &self.groups {
+            let own = fast_abt(&inverse.select(Axis(1), &group.support), &group.reads);
+            solves.slice_mut(s![.., group.rows.clone()]).assign(&own);
+        }
+        solves
+    }
+}
 
 /// The continued tilted variance changes sign at `τ_c = −CONTINUED_VARIANCE_ZERO·ν_c²`. With
 /// `z = |ν_c|/√(2|τ_c|)` the continued mass is `√(2/|τ_c|)` times Dawson's function of `z`, and the
@@ -337,7 +452,6 @@ struct GaussianPart {
     log_det: f64,
     h: Array1<f64>,
     mean_offset: Array1<f64>,
-    normal_solves: Array2<f64>,
     variance: Array1<f64>,
     posterior_mean: Array1<f64>,
     /// `(max L_ii / min L_ii)²` of `Λ`'s Cholesky: a lower bound on `κ₂(Λ)`.
@@ -372,7 +486,7 @@ struct SitePrecision {
 fn site_precision(
     precision_m: &Array2<f64>,
     gradient: &Array1<f64>,
-    rows: &Array2<f64>,
+    rows: &ConstraintRows,
     slack: &Array1<f64>,
     tau: &Array1<f64>,
     nu: &Array1<f64>,
@@ -380,10 +494,7 @@ fn site_precision(
 ) -> Result<SitePrecision, ConeLaplaceRefusal> {
     let p = precision_m.nrows();
     let q = rows.nrows();
-    let moved: Vec<usize> = (0..q).filter(|&i| tau[i] != 0.0).collect();
-    let moved_rows = rows.select(Axis(0), &moved);
-    let weighted = &moved_rows * &tau.select(Axis(0), &moved).insert_axis(Axis(1));
-    let precision = symmetrize(&(precision_m + &moved_rows.t().dot(&weighted)));
+    let precision = symmetrize(&(precision_m + &rows.gram(tau)));
     let factor = precision
         .cholesky(Side::Lower)
         .map_err(|_| ConeLaplaceRefusal::NotPositiveDefinite { sweep })?;
@@ -412,7 +523,7 @@ fn site_precision(
         return Err(ConeLaplaceRefusal::NonFinite { what: "posterior of the sites" });
     }
     let lower = factor.lower_triangular().mapv(f64::abs);
-    let factor_product = lower.dot(&lower.t());
+    let factor_product = fast_abt(&lower, &lower);
     let log_det_error = accumulation_growth(p + 1)
         * inverse
             .iter()
@@ -432,7 +543,7 @@ fn site_precision(
 fn gaussian_part(
     precision_m: &Array2<f64>,
     gradient: &Array1<f64>,
-    rows: &Array2<f64>,
+    rows: &ConstraintRows,
     slack: &Array1<f64>,
     tau: &Array1<f64>,
     nu: &Array1<f64>,
@@ -440,8 +551,7 @@ fn gaussian_part(
 ) -> Result<GaussianPart, ConeLaplaceRefusal> {
     let SitePrecision { inverse, log_det, h, mean_offset, condition_floor, value_forward_error } =
         site_precision(precision_m, gradient, rows, slack, tau, nu, sweep)?;
-    let normal_solves = inverse.dot(&rows.t());
-    let variance = (rows * &normal_solves.t()).sum_axis(Axis(1));
+    let variance = rows.variances(&inverse);
     let posterior_mean = rows.dot(&mean_offset) + slack;
     if !variance.iter().all(|value| value.is_finite()) {
         return Err(ConeLaplaceRefusal::NonFinite { what: "posterior of the sites" });
@@ -451,7 +561,6 @@ fn gaussian_part(
         log_det,
         h,
         mean_offset,
-        normal_solves,
         variance,
         posterior_mean,
         condition_floor,
@@ -632,14 +741,18 @@ enum SiteMotionRoute {
 
 impl SiteMotionRoute {
     /// The route with the smaller leading flop count at `q` sites over `m` coordinates: the
-    /// direct LU costs `(2/3)(2q)³`, the capacitance `2q·m²` to form and `(2/3)m³` to factor. Both
+    /// direct LU costs `(2/3)(2q)³`, the capacitance `(2/3)m³` to factor and, to form, `2m` for every
+    /// site and each coordinate its group moves. Both
     /// are exact, so the choice moves cost and rounding, not the quantity. The capacitance is also
     /// the one whose memory, `m²` against `(2q)²`, stays bounded as `q` grows to the full
     /// constraint count.
-    fn cheaper(rows: &Array2<f64>) -> Self {
-        let (q, m) = (rows.nrows() as f64, (coupled_pairs(rows).len() + rows.ncols()) as f64);
+    fn cheaper(rows: &ConstraintRows) -> Self {
+        let pairs = coupled_pairs(rows);
+        let (q, m) = (rows.nrows() as f64, (pairs.len() + rows.ncols()) as f64);
+        let moved = |group: &RowGroup| group.rows.len() * (group.pairs(&pairs).len() + group.support.len());
         let direct = 2.0 / 3.0 * (2.0 * q).powi(3);
-        let capacitance = 2.0 * q * m * m + 2.0 / 3.0 * m.powi(3);
+        let capacitance =
+            2.0 * m * rows.groups.iter().map(moved).sum::<usize>() as f64 + 2.0 / 3.0 * m.powi(3);
         if capacitance < direct { Self::Capacitance } else { Self::Direct }
     }
 }
@@ -652,7 +765,7 @@ pub struct ConeLaplace {
     log_det_half: f64,
     band: f64,
     /// Unit-scaled rows inside the horizon, `q × p`.
-    rows: Array2<f64>,
+    rows: ConstraintRows,
     /// The caller's row each was read from, its norm there, and how many rows the caller passed.
     sources: Vec<usize>,
     norms: Vec<f64>,
@@ -676,7 +789,8 @@ pub struct ConeLaplace {
     site_motion_system: std::sync::OnceLock<Result<SiteMotionSystem, ConeLaplaceRefusal>>,
 }
 
-/// The distinct unit rows of `rows · β ≥ bounds`, one per half-space.
+/// The distinct unit rows of `rows · β ≥ bounds`, one per half-space, and those that read the same
+/// coefficients next to each other.
 struct DistinctRows {
     units: Vec<Array1<f64>>,
     /// The slack of each at `β`, with its rounding band.
@@ -695,7 +809,10 @@ fn distinct_unit_rows(rows: &Array2<f64>, bounds: &Array1<f64>, beta: &Array1<f6
     let mut norms = Vec::new();
     let mut half_spaces = std::collections::HashSet::<Vec<u64>>::new();
     let p = beta.len();
-    for row in 0..rows.nrows() {
+    let support = |row: usize| (0..p).filter(|&a| rows[[row, a]] != 0.0).collect::<Vec<_>>();
+    let mut order: Vec<usize> = (0..rows.nrows()).collect();
+    order.sort_by_cached_key(|&row| support(row));
+    for row in order {
         let norm = rows.row(row).dot(&rows.row(row)).sqrt();
         if !(norm > 0.0) {
             continue;
@@ -814,7 +931,7 @@ fn next_fraction(fraction: f64, step: f64, previous_step: f64) -> f64 {
 struct ModeSites<'a> {
     precision_m: &'a Array2<f64>,
     gradient: &'a Array1<f64>,
-    rows: &'a Array2<f64>,
+    rows: &'a ConstraintRows,
     slack: &'a Array1<f64>,
     growth: f64,
     sweep: usize,
@@ -831,10 +948,14 @@ struct ModeSites<'a> {
 /// The sweep carries `Λ⁻¹` and `δ̄` of `part` from site to site by the rank-one update a site's move
 /// makes to `Λ`, and leaves the rest of `part` behind. With `w = Λ⁻¹a_j`, `Σ_jj = a_jᵀw`,
 /// `ū_j = a_jᵀδ̄ + d_j` and `c = Δτ̃/(1 + Δτ̃ Σ_jj)`, `Λ⁻¹ ← Λ⁻¹ − c wwᵀ` and
-/// `δ̄ ← δ̄ + w(Δν̃ − Δτ̃ ū_j)/(1 + Δτ̃ Σ_jj)`. A site costs `O(p²)`, where carrying the `q × q`
-/// covariance of the rows would cost `O(q²)` and `q` is in the thousands on a
-/// transformation-normal monotonicity system. Within a block the later sites' `w` and `Σ_jk` take
+/// `δ̄ ← δ̄ + w(Δν̃ − Δτ̃ ū_j)/(1 + Δτ̃ Σ_jj)`. Within a block the later sites' `w` and `Σ_jk` take
 /// each move at once, and `Λ⁻¹` takes the block's moves together.
+///
+/// The sites of a group read only the part of both over their own `s` coefficients `S`, so a site
+/// costs `O(s²)`. The rest takes the moves of the whole group at once. They add
+/// `K = Σ_j Δτ̃_j a_ja_jᵀ` to `Λ` and, at the means `ū_j` before them, pull `δ̄` by
+/// `e = Σ_j (Δν̃_j − Δτ̃_jū_j)a_j`, so that with `C = Λ⁻¹_{·S}` and `B = I + KΛ⁻¹_{SS}`,
+/// `Λ⁻¹ ← Λ⁻¹ − C B⁻¹K Cᵀ` and `δ̄ ← δ̄ + C B⁻¹e`.
 fn sweep_sites(
     mode: &ModeSites<'_>,
     part: &mut GaussianPart,
@@ -842,50 +963,77 @@ fn sweep_sites(
     nu: &mut Array1<f64>,
     fraction: f64,
 ) -> Result<(f64, bool), ConeLaplaceRefusal> {
-    let (q, sweep) = (tau.len(), mode.sweep);
+    let sweep = mode.sweep;
     let relative = |delta: f64, rounding: f64| if delta == 0.0 { 0.0 } else { delta.abs() / rounding };
     let (mut step, mut moved) = (0.0_f64, false);
-    for start in (0..q).step_by(SWEEP_BLOCK) {
-        let block = mode.rows.slice(s![start..(start + SWEEP_BLOCK).min(q), ..]);
-        let mut solves = block.dot(&part.inverse);
-        let mut covariance = solves.dot(&block.t());
-        let mut moves = Array2::<f64>::zeros(solves.dim());
-        for i in 0..block.nrows() {
-            let j = start + i;
-            let s_jj = covariance[[i, i]];
-            let mean_j = block.row(i).dot(&part.mean_offset) + mode.slack[j];
-            let tau_c = 1.0 / s_jj - tau[j];
-            let nu_c = mean_j / s_jj - nu[j];
-            let update = site_update(j, tau_c, nu_c, tau[j], s_jj, part.condition_floor, sweep)?;
-            let tau_rounding = mode.growth * (tau_c.abs() + (tau_c + update.tau).abs());
-            let nu_rounding = mode.growth * (nu_c.abs() + (nu_c + update.nu).abs());
-            step = step
-                .max(relative(update.tau - tau[j], tau_rounding))
-                .max(relative(update.nu - nu[j], nu_rounding));
-            let new_tau = (1.0 - fraction) * tau[j] + fraction * update.tau;
-            let new_nu = (1.0 - fraction) * nu[j] + fraction * update.nu;
-            moved |= new_tau != tau[j] || new_nu != nu[j];
-            let (d_tau, d_nu) = (new_tau - tau[j], new_nu - nu[j]);
-            tau[j] = new_tau;
-            nu[j] = new_nu;
-            let denominator = 1.0 + d_tau * s_jj;
-            if !(denominator > 0.0) {
-                return Err(ConeLaplaceRefusal::NotPositiveDefinite { sweep });
+    for group in &mode.rows.groups {
+        let RowGroup { rows, support, reads } = group;
+        let own = s![rows.clone()];
+        let [tau_before, nu_before] = [&*tau, &*nu].map(|sites| sites.slice(own).to_owned());
+        let (inverse_before, mean_before) =
+            (group.part(&part.inverse), part.mean_offset.select(Axis(0), support));
+        let (mut inverse, mut mean_offset) = (inverse_before.clone(), mean_before.clone());
+        for (block, start) in
+            reads.axis_chunks_iter(Axis(0), SWEEP_BLOCK).zip(rows.clone().step_by(SWEEP_BLOCK))
+        {
+            let mut solves = block.dot(&inverse);
+            let mut covariance = solves.dot(&block.t());
+            let mut moves = Array2::<f64>::zeros(solves.dim());
+            for i in 0..block.nrows() {
+                let j = start + i;
+                let s_jj = covariance[[i, i]];
+                let mean_j = block.row(i).dot(&mean_offset) + mode.slack[j];
+                let tau_c = 1.0 / s_jj - tau[j];
+                let nu_c = mean_j / s_jj - nu[j];
+                let update = site_update(j, tau_c, nu_c, tau[j], s_jj, part.condition_floor, sweep)?;
+                let tau_rounding = mode.growth * (tau_c.abs() + (tau_c + update.tau).abs());
+                let nu_rounding = mode.growth * (nu_c.abs() + (nu_c + update.nu).abs());
+                step = step
+                    .max(relative(update.tau - tau[j], tau_rounding))
+                    .max(relative(update.nu - nu[j], nu_rounding));
+                let new_tau = (1.0 - fraction) * tau[j] + fraction * update.tau;
+                let new_nu = (1.0 - fraction) * nu[j] + fraction * update.nu;
+                moved |= new_tau != tau[j] || new_nu != nu[j];
+                let (d_tau, d_nu) = (new_tau - tau[j], new_nu - nu[j]);
+                tau[j] = new_tau;
+                nu[j] = new_nu;
+                let denominator = 1.0 + d_tau * s_jj;
+                if !(denominator > 0.0) {
+                    return Err(ConeLaplaceRefusal::NotPositiveDefinite { sweep });
+                }
+                let (settled, mut later) = solves.view_mut().split_at(Axis(0), i + 1);
+                let solved = settled.row(i);
+                mean_offset.scaled_add((d_nu - d_tau * mean_j) / denominator, &solved);
+                let shrink = d_tau / denominator;
+                moves.row_mut(i).scaled_add(shrink, &solved);
+                let (settled, mut later_covariance) = covariance.view_mut().split_at(Axis(0), i + 1);
+                let coupling = settled.row(i);
+                for (k, mut later_solve) in later.rows_mut().into_iter().enumerate() {
+                    let share = -shrink * coupling[i + 1 + k];
+                    later_solve.scaled_add(share, &solved);
+                    later_covariance.row_mut(k).scaled_add(share, &coupling);
+                }
             }
-            let (settled, mut later) = solves.view_mut().split_at(Axis(0), i + 1);
-            let solved = settled.row(i);
-            part.mean_offset.scaled_add((d_nu - d_tau * mean_j) / denominator, &solved);
-            let shrink = d_tau / denominator;
-            moves.row_mut(i).scaled_add(shrink, &solved);
-            let (settled, mut later_covariance) = covariance.view_mut().split_at(Axis(0), i + 1);
-            let coupling = settled.row(i);
-            for (k, mut later_solve) in later.rows_mut().into_iter().enumerate() {
-                let share = -shrink * coupling[i + 1 + k];
-                later_solve.scaled_add(share, &solved);
-                later_covariance.row_mut(k).scaled_add(share, &coupling);
-            }
+            general_mat_mul(-1.0, &solves.t(), &moves, 1.0, &mut inverse);
         }
-        general_mat_mul(-1.0, &solves.t(), &moves, 1.0, &mut part.inverse);
+        if support.len() == mode.rows.ncols() {
+            (part.inverse, part.mean_offset) = (inverse, mean_offset);
+            continue;
+        }
+        let d_tau = &tau.slice(own) - &tau_before;
+        let means = reads.dot(&mean_before) + mode.slack.slice(own);
+        let pull = reads.t().dot(&(&nu.slice(own) - &nu_before - &d_tau * &means));
+        let curvature = fast_xt_diag_x(reads, &d_tau);
+        let mut system = curvature.dot(&inverse_before);
+        system.diag_mut().mapv_inplace(|value| value + 1.0);
+        let factor = FaerLu::new(FaerArrayView::new(&system).as_ref())
+            .map_err(|_| ConeLaplaceRefusal::NotPositiveDefinite { sweep })?;
+        let mut change = ndarray::concatenate![Axis(1), curvature, pull.insert_axis(Axis(1))];
+        factor.solve_in_place(array2_to_matmut(&mut change));
+        let through = part.inverse.select(Axis(1), support);
+        part.mean_offset += &through.dot(&change.column(support.len()));
+        let shrunk = symmetrize(&change.slice(s![.., ..support.len()]));
+        part.inverse -= &fast_abt(&fast_ab(&through, &shrunk), &through);
     }
     Ok((step, moved))
 }
@@ -969,11 +1117,12 @@ fn newton_probe(
     sites.slice_mut(s![0..q]).assign(tau);
     sites.slice_mut(s![q..2 * q]).assign(nu);
     let current = scaled_residual(&update, &sites, &units);
+    let normal_solves = mode.rows.solves(&part.inverse);
     let point = SiteFixedPoint {
         rows: mode.rows,
         variance: &part.variance,
         posterior_mean: &part.posterior_mean,
-        normal_solves: &part.normal_solves,
+        normal_solves: &normal_solves,
         tau,
         nu,
         condition_floor: part.condition_floor,
@@ -1064,59 +1213,40 @@ impl ConeLaplace {
         let lift = NormalLift::at(precision, face, gradient)?;
         let lifted_precision = lift.as_ref().map(|lift| precision + &lift.added_precision());
         let precision = lifted_precision.as_ref().unwrap_or(precision);
-        let mut start_tau = vec![0.0_f64; total];
-        let mut start_nu = vec![0.0_f64; total];
+        let mut start_tau = Array1::<f64>::zeros(total);
+        let mut start_nu = Array1::<f64>::zeros(total);
         for (k, &i) in zero.iter().enumerate() {
             if multipliers[k] > 0.0 {
                 start_tau[i] = multipliers[k] * multipliers[k];
                 start_nu[i] = 2.0 * multipliers[k];
             }
         }
-        let all_rows = stack_rows(units, &(0..total).collect::<Vec<_>>(), p);
+        let all_rows = ConstraintRows::new(stack_rows(units, &(0..total).collect::<Vec<_>>(), p));
         let all_slack = Array1::from(slacks.clone());
-        let SitePrecision { inverse: start_inverse, mean_offset: start_offset, .. } = site_precision(
-            precision,
-            gradient,
-            &all_rows,
-            &all_slack,
-            &Array1::from(start_tau.clone()),
-            &Array1::from(start_nu.clone()),
-            0,
-        )?;
-        // Every row's standardized posterior slack `ū_i/√(a_iᵀΛ⁻¹a_i)`, read through one product
-        // `AΛ⁻¹` over all the distinct rows, which number in the tens of thousands on a
-        // transformation-normal monotonicity system, rather than through a matvec per row.
+        let SitePrecision { inverse: start_inverse, mean_offset: start_offset, .. } =
+            site_precision(precision, gradient, &all_rows, &all_slack, &start_tau, &start_nu, 0)?;
+        // Every row's standardized posterior slack `ū_i/√(a_iᵀΛ⁻¹a_i)`.
         let standardized = |inverse: &Array2<f64>, offset: &Array1<f64>| {
-            let solved = all_rows.dot(inverse);
-            let means = all_rows.dot(offset);
-            Array1::from_shape_fn(total, |i| (means[i] + slacks[i]) / solved.row(i).dot(&all_rows.row(i)).sqrt())
+            (all_rows.dot(offset) + &all_slack) / all_rows.variances(inverse).mapv(f64::sqrt)
         };
         let mode = ModeInputs { precision, gradient, beta, distinct: &distinct, caller_rows: rows.nrows() };
-        let start_standardized = standardized(&start_inverse, &start_offset);
-        let mut chosen: Vec<usize> =
-            (0..total).filter(|&i| start_tau[i] > 0.0 || start_standardized[i] < horizon).collect();
-        let mut tau: Vec<f64> = chosen.iter().map(|&i| start_tau[i]).collect();
-        let mut nu: Vec<f64> = chosen.iter().map(|&i| start_nu[i]).collect();
+        let mut inside = standardized(&start_inverse, &start_offset).mapv(|distance| distance < horizon);
+        inside.zip_mut_with(&start_tau, |inside, &tau| *inside |= tau > 0.0);
         loop {
-            let term = Self::converge(&mode, &chosen, &tau, &nu)?;
-            let mut added = false;
-            let term_standardized = standardized(&term.inverse, &term.mean_offset);
-            for i in 0..total {
-                if !chosen.contains(&i) && term_standardized[i] < horizon {
-                    chosen.push(i);
-                    added = true;
-                }
-            }
-            if !added {
+            let chosen: Vec<usize> = (0..total).filter(|&i| inside[i]).collect();
+            let [tau, nu] = [&start_tau, &start_nu].map(|start| start.select(Axis(0), &chosen));
+            let term = Self::converge(&mode, &chosen, tau, nu)?;
+            let distances = standardized(&term.inverse, &term.mean_offset);
+            inside.zip_mut_with(&distances, |inside, &distance| *inside |= distance < horizon);
+            if inside.iter().filter(|&&inside| inside).count() == chosen.len() {
                 return Ok(match lift {
                     Some(lift) => term.with_lift(lift),
                     None => term,
                 });
             }
-            tau = term.tau.to_vec();
-            nu = term.nu.to_vec();
-            tau.resize(chosen.len(), 0.0);
-            nu.resize(chosen.len(), 0.0);
+            for (k, &i) in chosen.iter().enumerate() {
+                (start_tau[i], start_nu[i]) = (term.tau[k], term.nu[k]);
+            }
         }
     }
 
@@ -1141,16 +1271,14 @@ impl ConeLaplace {
     fn converge(
         mode: &ModeInputs<'_>,
         chosen: &[usize],
-        tau: &[f64],
-        nu: &[f64],
+        mut tau: Array1<f64>,
+        mut nu: Array1<f64>,
     ) -> Result<Self, ConeLaplaceRefusal> {
         let ModeInputs { precision: precision_m, gradient, beta, distinct, caller_rows } = *mode;
         let p = gradient.len();
         let q = chosen.len();
-        let rows = stack_rows(&distinct.units, chosen, p);
+        let rows = ConstraintRows::new(stack_rows(&distinct.units, chosen, p));
         let slack = Array1::from_shape_fn(q, |i| distinct.slacks[chosen[i]]);
-        let mut tau = Array1::from(tau.to_vec());
-        let mut nu = Array1::from(nu.to_vec());
         // Every term of `L`, and every site's cavity, is formed in at most `p² + 4q² + 8q` rounded
         // operations: the Cholesky pivots and solves accumulate `p` products per entry over `p`
         // entries, and a sweep carries one rank-one update per site, `q` in all, into each entry of
@@ -1229,6 +1357,7 @@ impl ConeLaplace {
                     value,
                     log_det_half: 0.5 * part.log_det,
                     band,
+                    normal_solves: rows.solves(&part.inverse),
                     rows,
                     sources: chosen.iter().map(|&i| distinct.sources[i]).collect(),
                     norms: chosen.iter().map(|&i| distinct.norms[i]).collect(),
@@ -1238,7 +1367,6 @@ impl ConeLaplace {
                     nu,
                     inverse: part.inverse,
                     mean_offset: part.mean_offset,
-                    normal_solves: part.normal_solves,
                     variance: part.variance,
                     posterior_mean: part.posterior_mean,
                     condition_floor: part.condition_floor,
@@ -1354,7 +1482,7 @@ impl ConeLaplace {
 
     /// `T̃A`.
     fn site_weighted_rows(&self) -> Array2<f64> {
-        &self.rows * &self.tau.view().insert_axis(Axis(1))
+        &self.rows.matrix * &self.tau.view().insert_axis(Axis(1))
     }
 
     /// `Σ_i τ̃_i x_iᵀy_i` over the columns of two `p × q` matrices.
@@ -1373,7 +1501,7 @@ impl ConeLaplace {
             Some(constraint_rate) => {
                 let (rows, bounds) = self.retained_rate(constraint_rate)?;
                 slack_rate += &(rows.dot(&(&self.mode + &self.mean_offset)) - &bounds);
-                let solved = self.inverse.dot(&rows.t());
+                let solved = fast_abt(&self.inverse, &rows);
                 Some(RetainedRowRate { rows, solved })
             }
         };
@@ -1415,7 +1543,8 @@ impl ConeLaplace {
             + self.rows.dot(&self.normal_solves.dot(&tau_slack_rate));
         if let Some(rate) = &row_rate {
             // With `C = ȦR`, `Σ_i τ̃_iΣ_ijC_ij = r_jᵀ(AᵀT̃Ȧ)r_j`.
-            let weighted = self.site_weighted_rows().t().dot(&rate.rows).dot(&self.normal_solves);
+            let weighted =
+                fast_ab(&fast_atb(&self.site_weighted_rows(), &rate.rows), &self.normal_solves);
             for j in 0..q {
                 let solve = self.normal_solves.column(j);
                 let own = rate.rows.row(j).dot(&solve);
@@ -1483,8 +1612,9 @@ impl ConeLaplace {
             // `Σ_i τ̃_i (B − BT̃Σ_u − C_kT̃C_l)_ii` with `B = Ȧ_kΛ⁻¹Ȧ_lᵀ`.
             // `C_l = Ȧ_lR` and `Σ_u = AR`, so both products over sites read through `R`.
             let weighted_solves = &self.normal_solves * &self.tau;
-            let through = rate_l.solved.dot(&self.site_weighted_rows()) + weighted_solves.dot(&rate_l.rows);
-            let sites = rate_k.rows.dot(&through);
+            let through = fast_ab(&rate_l.solved, &self.site_weighted_rows())
+                + fast_ab(&weighted_solves, &rate_l.rows);
+            let sites = fast_ab(&rate_k.rows, &through);
             for i in 0..q {
                 let own = rate_k.rows.row(i).dot(&rate_l.solved.column(i));
                 trace += self.tau[i] * (own - sites.row(i).dot(&self.normal_solves.column(i)));
@@ -1580,7 +1710,7 @@ impl ConeLaplace {
 /// ([`ConeLaplace::first_order`]), and so does EP's Newton step toward the fixed point
 /// ([`ConeLaplace::converge`]).
 struct SiteFixedPoint<'a> {
-    rows: &'a Array2<f64>,
+    rows: &'a ConstraintRows,
     variance: &'a Array1<f64>,
     posterior_mean: &'a Array1<f64>,
     normal_solves: &'a Array2<f64>,
@@ -1607,8 +1737,7 @@ impl SiteFixedPoint<'_> {
                     x_nu[j] = a[2] * rhs[j] + a[3] * rhs[q + j];
                 }
                 // V x₀ = [upper(Aᵀdiag(x_τ)A); Aᵀ(x_ν − ū∘x_τ)].
-                let weighted = Array2::from_shape_fn((q, p), |(j, a)| x_tau[j] * self.rows[[j, a]]);
-                let gram = self.rows.t().dot(&weighted);
+                let gram = self.rows.gram(&x_tau);
                 let mut moved = Array1::<f64>::zeros(quad + p);
                 for (value, &pair) in moved.iter_mut().zip(pairs) {
                     *value = gram[pair];
@@ -1623,7 +1752,7 @@ impl SiteFixedPoint<'_> {
                     z_matrix[[c, a]] = value;
                 }
                 let z_linear = moved.slice(s![quad..]);
-                let quadratic = z_matrix.dot(self.normal_solves);
+                let quadratic = fast_ab(&z_matrix, self.normal_solves);
                 for j in 0..q {
                     let w = self.normal_solves.column(j);
                     let read_variance = -quadratic.column(j).dot(&w);
@@ -1650,7 +1779,7 @@ impl SiteFixedPoint<'_> {
         }
         let solver = match route {
             SiteMotionRoute::Direct => {
-                let sigma = symmetrize(&self.rows.dot(self.normal_solves));
+                let sigma = symmetrize(&fast_ab(&self.rows.matrix, self.normal_solves));
                 let mut system = Array2::<f64>::eye(2 * q);
                 for j in 0..q {
                     let [dt_dtc, dt_dnc, dn_dtc, dn_dnc] = jacobians[j];
@@ -1715,36 +1844,49 @@ impl SiteFixedPoint<'_> {
                 }
                 // `I_m − Σ_j V_jP_jR_{d,j}`, where site j's columns of V are
                 // τ̃_j → [upper(a_ja_jᵀ); −ū_ja_j] and ν̃_j → [0; a_j], and its rows of R_d read
-                // (dΣ_jj, dū_j) as [−(2 − δ_ac)w_aw_c; 0] and [0; w_j]. It is accumulated over
-                // blocks of `p` sites, so no intermediate is larger than `m × 2p`.
+                // (dΣ_jj, dū_j) as [−(2 − δ_ac)w_aw_c; 0] and [0; w_j]. The sites of a group move
+                // only the coordinates that the group reads. It is accumulated over blocks of `p`
+                // sites, so no intermediate is larger than `m × p`.
                 let mut capacitance = Array2::<f64>::eye(m);
-                let block = p.max(1);
-                let mut start = 0;
-                while start < q {
-                    let end = (start + block).min(q);
-                    let n = end - start;
-                    let mut v = Array2::<f64>::zeros((m, 2 * n));
-                    let mut read = Array2::<f64>::zeros((2 * n, m));
-                    for (i, j) in (start..end).enumerate() {
-                        let row = self.rows.row(j);
-                        let w = self.normal_solves.column(j);
-                        let [p00, p01, p10, p11] = coupling[j];
-                        for (index, &(a, c)) in pairs.iter().enumerate() {
-                            v[[index, 2 * i]] = row[a] * row[c];
-                            let weight = if a == c { 1.0 } else { 2.0 };
-                            let spread = weight * w[a] * w[c];
-                            read[[2 * i, index]] = -p00 * spread;
-                            read[[2 * i + 1, index]] = -p10 * spread;
+                for group in &self.rows.groups {
+                    let own = group.pairs(&pairs);
+                    let moved: Vec<usize> = own
+                        .iter()
+                        .map(|&(index, ..)| index)
+                        .chain(group.support.iter().map(|&a| quad + a))
+                        .collect();
+                    for (reads, start) in
+                        group.reads.axis_chunks_iter(Axis(0), p).zip(group.rows.clone().step_by(p))
+                    {
+                        let n = reads.nrows();
+                        let solves = self.normal_solves.slice(s![.., start..start + n]).reversed_axes();
+                        let mut through_variance = Array2::<f64>::zeros((moved.len(), n));
+                        let mut through_mean = through_variance.clone();
+                        let mut spread = Array2::<f64>::zeros((n, quad));
+                        for (i, row) in reads.rows().into_iter().enumerate() {
+                            let [p00, p01, p10, p11] = coupling[start + i];
+                            let mean = mean[start + i];
+                            for (k, &(_, a, c)) in own.iter().enumerate() {
+                                through_variance[[k, i]] = -p00 * row[a] * row[c];
+                                through_mean[[k, i]] = p01 * row[a] * row[c];
+                            }
+                            for (k, &read) in row.iter().enumerate() {
+                                through_variance[[own.len() + k, i]] = (p00 * mean - p10) * read;
+                                through_mean[[own.len() + k, i]] = (p11 - p01 * mean) * read;
+                            }
+                            let w = solves.row(i);
+                            for (value, &(a, c)) in spread.row_mut(i).iter_mut().zip(&pairs) {
+                                *value = if a == c { w[a] * w[a] } else { 2.0 * w[a] * w[c] };
+                            }
                         }
-                        for a in 0..p {
-                            v[[quad + a, 2 * i]] = -mean[j] * row[a];
-                            v[[quad + a, 2 * i + 1]] = row[a];
-                            read[[2 * i, quad + a]] = p01 * w[a];
-                            read[[2 * i + 1, quad + a]] = p11 * w[a];
+                        let on_pairs = fast_ab(&through_variance, &spread);
+                        let on_means = fast_ab(&through_mean, &solves);
+                        for (k, &index) in moved.iter().enumerate() {
+                            let mut row = capacitance.row_mut(index);
+                            row.slice_mut(s![..quad]).scaled_add(-1.0, &on_pairs.row(k));
+                            row.slice_mut(s![quad..]).scaled_add(-1.0, &on_means.row(k));
                         }
                     }
-                    capacitance -= &v.dot(&read);
-                    start = end;
                 }
                 let factor = FaerLu::new(FaerArrayView::new(&capacitance).as_ref()).map_err(|column| {
                     ConeLaplaceRefusal::Singular {

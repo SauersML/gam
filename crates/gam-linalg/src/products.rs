@@ -88,7 +88,7 @@ macro_rules! compiled_for_fma {
 
 /// `a + b` and its rounding error.
 #[inline(always)]
-fn two_sum(a: f64, b: f64) -> (f64, f64) {
+pub(crate) fn two_sum(a: f64, b: f64) -> (f64, f64) {
     let total = a + b;
     let added = total - a;
     (total, (a - (total - added)) + (b - added))

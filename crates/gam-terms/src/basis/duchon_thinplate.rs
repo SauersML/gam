@@ -9,35 +9,14 @@ use super::invariant_tie_break::resolve_sorted_profile_tie;
 /// returns the same numbers as a build.
 type DuchonBasisCacheKey = (u64, u64);
 
-#[derive(Clone)]
-struct CachedDuchonBasis {
-    result: BasisBuildResult,
-    /// Whether the limit it was built under streams a design of this shape.
-    ///
-    /// This is not part of the key: a memory limit does not say which basis it is (#2684). A hit is
-    /// served where the asking workspace takes the same route ([`route_matches`]).
-    route_lazy: bool,
-}
-
-impl gam_runtime::resource::ResidentBytes for CachedDuchonBasis {
+impl gam_runtime::resource::ResidentBytes for BasisBuildResult {
     fn resident_bytes(&self) -> usize {
         // An estimate is enough, since it bounds the cache and nothing else.
-        let design_bytes = self
-            .result
-            .design
-            .nrows()
-            .saturating_mul(self.result.design.ncols())
-            .saturating_mul(std::mem::size_of::<f64>());
+        let design_bytes = dense_design_bytes(self.design.nrows(), self.design.ncols());
         let penalty_bytes: usize = self
-            .result
             .active_penalties
             .iter()
-            .map(|penalty| {
-                penalty
-                    .matrix
-                    .len()
-                    .saturating_mul(std::mem::size_of::<f64>())
-            })
+            .map(|penalty| dense_design_bytes(penalty.matrix.nrows(), penalty.matrix.ncols()))
             .sum();
         design_bytes
             .saturating_add(penalty_bytes)
@@ -47,19 +26,18 @@ impl gam_runtime::resource::ResidentBytes for CachedDuchonBasis {
 
 /// At most 1 GiB. A sweep over the outcomes of one cohort needs a single entry.
 fn duchon_basis_cache()
--> &'static gam_runtime::resource::ByteLruCache<DuchonBasisCacheKey, CachedDuchonBasis> {
+-> &'static gam_runtime::resource::ByteLruCache<DuchonBasisCacheKey, BasisBuildResult> {
     static CACHE: std::sync::OnceLock<
-        gam_runtime::resource::ByteLruCache<DuchonBasisCacheKey, CachedDuchonBasis>,
+        gam_runtime::resource::ByteLruCache<DuchonBasisCacheKey, BasisBuildResult>,
     > = std::sync::OnceLock::new();
     CACHE.get_or_init(|| gam_runtime::resource::ByteLruCache::new(1 << 30))
 }
 
-/// The key of `(data, spec)`: 128 bits from two hashers, over the shape, the bits of every value,
-/// the serialized spec and the storage mode.
+/// The key of `(data, spec)`: 128 bits from two hashers, over the shape, the bits of every value
+/// and the serialized spec.
 ///
-/// The mode is part of it because the caller chooses it: whoever asks for operators alone wants
-/// another artifact. The memory limit is not. Two processes with the same `(data, spec)` have the
-/// same basis, whatever their limits are (#2684).
+/// The memory limit is not part of it. Two processes with the same `(data, spec)` have the same
+/// basis, whatever their limits are (#2684).
 fn duchon_basis_fingerprint(
     data: ArrayView2<'_, f64>,
     spec: &DuchonBasisSpec,
@@ -90,45 +68,22 @@ fn duchon_basis_fingerprint(
     Some((lo.finish(), hi.finish()))
 }
 
-/// Whether a design of this shape is streamed where a matrix may take `dense_limit` bytes.
+/// A Duchon spline at `data`: the design, the penalties and what a prediction needs.
 ///
-/// Insertion and lookup both ask this about the finished design. The builder decided on the width
-/// before the identifiability transform, and a lookup that asked about that one could miss forever.
-fn realized_route_is_lazy(result: &BasisBuildResult, dense_limit: usize) -> bool {
-    should_use_lazy_spatial_design(result.design.nrows(), result.design.ncols(), dense_limit)
-}
-
-/// Whether a workspace with this limit carries the basis as the cached one is carried.
-///
-/// It does not ask whether the limit is at least as high, for then a caller would get a dense or a
-/// streamed design according to who came first.
-fn route_matches(cached: &CachedDuchonBasis, dense_limit: usize) -> bool {
-    realized_route_is_lazy(&cached.result, dense_limit) == cached.route_lazy
-}
-
-pub fn build_duchon_basiswithworkspace(
+/// The process keeps what it has built ([`DuchonBasisCacheKey`]).
+pub fn build_duchon_basis(
     data: ArrayView2<'_, f64>,
     spec: &DuchonBasisSpec,
-    workspace: &mut BasisWorkspace,
 ) -> Result<BasisBuildResult, BasisError> {
-    if let Some(key) = duchon_basis_fingerprint(data, spec) {
-        if let Some(hit) = duchon_basis_cache().get(&key) {
-            if route_matches(&hit, workspace.dense_limit) {
-                return Ok(hit.result);
-            }
-        }
-        let result = build_duchon_basis_uncached(data, spec, workspace)?;
-        let route_lazy = realized_route_is_lazy(&result, workspace.dense_limit);
-        duchon_basis_cache().insert(
-            key,
-            CachedDuchonBasis {
-                result: result.clone(),
-                route_lazy,
-            },
-        );
-        return Ok(result);
+    let Some(key) = duchon_basis_fingerprint(data, spec) else {
+        return build_duchon_basis_within(data, spec, memory_budget());
+    };
+    if let Some(built) = duchon_basis_cache().get(&key) {
+        return Ok(built);
     }
-    build_duchon_basis_uncached(data, spec, workspace)
+    let built = build_duchon_basis_within(data, spec, memory_budget())?;
+    duchon_basis_cache().insert(key, built.clone());
+    Ok(built)
 }
 
 /// A Duchon regression spline of low rank, as in mgcv: the `rank` eigenvectors of the center kernel
@@ -249,10 +204,12 @@ mod duchon_spectral_basis_tests {
     }
 }
 
-fn build_duchon_basis_uncached(
+/// [`build_duchon_basis`] where a design of more than `dense_limit` bytes is streamed. The limit
+/// changes how the design is carried and not which basis it is (#2684).
+pub fn build_duchon_basis_within(
     data: ArrayView2<'_, f64>,
     spec: &DuchonBasisSpec,
-    workspace: &mut BasisWorkspace,
+    dense_limit: usize,
 ) -> Result<BasisBuildResult, BasisError> {
     let hybrid_length_scale = spec.hybrid_length_scale()?;
     let penalizes_values_and_slopes =
@@ -269,7 +226,7 @@ fn build_duchon_basis_uncached(
     // A cyclic boundary is a closed axis. Only its length matters, because the kernel depends on
     // the distance around the circle.
     let periods = match spec.boundary.period() {
-        Some((_, _, period)) => vec![Some(period)],
+        Some(period) => vec![Some(period)],
         None => spec.periodic.clone().unwrap_or_default(),
     };
     if periods.iter().any(Option::is_some) {
@@ -363,11 +320,7 @@ fn build_duchon_basis_uncached(
         });
         chart.kernel_transform
     } else {
-        kernel_constraint_nullspace(
-            centers.view(),
-            spec.nullspace_order,
-            &mut workspace.cache,
-        )?
+        duchon_side_conditions(centers.view(), spec.nullspace_order)?
     };
     let kernel_cols = z.ncols();
     let base_cols = kernel_cols + poly_cols;
@@ -389,15 +342,16 @@ fn build_duchon_basis_uncached(
     };
     let mut radial_reparam = spec.radial_reparam.clone();
     let needs_rotation = spectral_basis.is_none() && radial_reparam.is_none();
-    let use_lazy = should_use_lazy_spatial_design(data.nrows(), base_cols, workspace.dense_limit);
+    let dense_bytes = dense_design_bytes(data.nrows(), base_cols);
+    let use_lazy = dense_bytes > dense_limit;
     let (design, identifiability_transform) = if use_lazy {
         // log::debug! — deliberate memory-saving choice, not an anomaly.
         log::debug!(
             "Duchon basis switching to lazy chunked design: n={} p={base_cols} ({:.1} MiB dense)",
             data.nrows(),
-            dense_design_bytes(data.nrows(), base_cols) as f64 / (1024.0 * 1024.0),
+            dense_bytes as f64 / (1024.0 * 1024.0),
         );
-        let shared_data = shared_owned_data_matrix(data, &workspace.cache);
+        let shared_data = Arc::new(data.to_owned());
         let polynomials = Arc::new(kernel.polynomials(data));
         let streamed = Arc::new(kernel.clone());
         let evaluator: Arc<dyn crate::chunked_kernel_design::SpatialKernelEvaluator> =
@@ -1422,12 +1376,11 @@ impl ThinPlateOrder {
     }
 }
 
-pub(crate) fn create_thin_plate_spline_basis_scaledwithworkspace(
+pub(crate) fn create_thin_plate_spline_basis_scaled(
     data: ArrayView2<f64>,
     knots: ArrayView2<f64>,
     length_scale: f64,
     frozen_radial_reparam: Option<&Array2<f64>>,
-    workspace: &mut BasisWorkspace,
 ) -> Result<ThinPlateSplineBasis, BasisError> {
     let n = data.nrows();
     let k = knots.nrows();
@@ -1453,8 +1406,8 @@ pub(crate) fn create_thin_plate_spline_basis_scaledwithworkspace(
     let data_centered = from_mean_of(knots, data);
     let knots_centered = from_mean_of(knots, knots);
     // This centers the knots itself. It gets them as they are, like everybody who has only those a
-    // saved smooth holds, and shares one cache entry with them.
-    let (order, z) = thin_plate_side_conditions(knots, &mut workspace.cache)?;
+    // saved smooth holds.
+    let (order, z) = thin_plate_side_conditions(knots)?;
     let poly_cols = order.polynomials();
     let data = data_centered.view();
     let knots = knots_centered.view();

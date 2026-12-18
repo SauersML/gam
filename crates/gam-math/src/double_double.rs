@@ -9,7 +9,7 @@
 //! and on no published double-word constant:
 //! - [`DoubleDouble::two_sum`] (Knuth, *TAOCP* Vol. 2, §4.2.2; Møller 1965) gives `s + t = a + b`
 //!   exactly.
-//! - A fused product forms `p = fl(ab)` and `e = fma(a, b, −p)`. The fused multiply-add is
+//! - [`DoubleDouble::product`] forms `p = fl(ab)` and `e = fma(a, b, −p)`. The fused multiply-add is
 //!   correctly rounded, so `|p + e − ab|` is at most `η/2` with `η = 2⁻¹⁰⁷⁴`, and zero while
 //!   `|ab| ≥ 2⁻⁹⁷⁰`.
 //! - Any other correctly rounded `+ − × ÷ √` errs by at most `u·|x| + η/2` of its exact result `x`,
@@ -22,25 +22,35 @@
 //! returns its formula times `1 + γ_{m+3}`; the three extra operations cover forming that factor
 //! and the product. Each operation's comment states its `m`.
 
+use std::ops::{Add, Div, Mul, Neg, Sub};
+
 /// The smallest positive subnormal, `η = 2⁻¹⁰⁷⁴`: twice the most any correctly rounded operation or
 /// fused remainder errs by beyond its relative band.
 pub(crate) const SMALLEST_SUBNORMAL: f64 = f64::from_bits(1);
 
-/// A double-double number `high + low` with `|low| ≤ ulp(high)/2`. It carries no error bound.
+/// A double-double number `high + low` with `|low| ≤ ulp(high)/2`: about 32 decimal digits. It carries
+/// no error bound.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct DoubleDouble {
-    pub(crate) high: f64,
-    pub(crate) low: f64,
+pub struct DoubleDouble {
+    pub high: f64,
+    pub low: f64,
 }
 
 impl DoubleDouble {
-    pub(crate) fn from_f64(value: f64) -> Self {
+    pub const ZERO: Self = Self { high: 0.0, low: 0.0 };
+
+    pub fn from_f64(value: f64) -> Self {
         Self { high: value, low: 0.0 }
+    }
+
+    /// The nearest `f64`.
+    pub fn to_f64(self) -> f64 {
+        self.high + self.low
     }
 
     /// Knuth's `2Sum`: `high + low = a + b` exactly, whatever the magnitudes.
     #[inline(always)]
-    pub(crate) fn two_sum(a: f64, b: f64) -> Self {
+    pub fn two_sum(a: f64, b: f64) -> Self {
         let sum = a + b;
         let virtual_b = sum - a;
         Self {
@@ -48,14 +58,19 @@ impl DoubleDouble {
             low: (a - (sum - virtual_b)) + (b - virtual_b),
         }
     }
-}
 
-/// The arithmetic of the Gauss-Legendre rule (`special::gauss_legendre`). `add` is the sloppy form: it
-/// can lose all relative accuracy under cancellation. A root's own correction shrinks what that costs,
-/// and the weight is a sum of positive terms.
-impl DoubleDouble {
+    /// `2Prod`: `high + low = ab` within `η/2`, by one fused multiply-add.
+    #[inline(always)]
+    pub fn product(a: f64, b: f64) -> Self {
+        let product = a * b;
+        Self {
+            high: product,
+            low: a.mul_add(b, -product),
+        }
+    }
+
     /// Fast2Sum: `high + low` renormalized, for `|high| ≥ |low|`.
-    pub(crate) fn renormalized(high: f64, low: f64) -> Self {
+    fn renormalized(high: f64, low: f64) -> Self {
         let sum = high + low;
         Self {
             high: sum,
@@ -63,34 +78,66 @@ impl DoubleDouble {
         }
     }
 
-    pub(crate) fn add(self, other: Self) -> Self {
+    /// One Newton correction on the `f64` root, which doubles its digits. Zero for a value that isn't
+    /// positive: a difference that is zero can round to just below it.
+    pub fn sqrt(self) -> Self {
+        if self.high <= 0.0 {
+            return Self::ZERO;
+        }
+        let root = self.high.sqrt();
+        let remainder = self - Self::product(root, root);
+        Self::renormalized(root, remainder.to_f64() / (2.0 * root))
+    }
+}
+
+/// The sloppy sum. Its error is relative to `|self| + |other|`, so under cancellation the result can
+/// lose all relative accuracy.
+impl Add for DoubleDouble {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
         let head = Self::two_sum(self.high, other.high);
         Self::renormalized(head.high, head.low + self.low + other.low)
     }
+}
 
-    pub(crate) fn negated(self) -> Self {
+impl Neg for DoubleDouble {
+    type Output = Self;
+
+    fn neg(self) -> Self {
         Self {
             high: -self.high,
             low: -self.low,
         }
     }
+}
 
-    pub(crate) fn sub(self, other: Self) -> Self {
-        self.add(other.negated())
+impl Sub for DoubleDouble {
+    type Output = Self;
+
+    fn sub(self, other: Self) -> Self {
+        self + -other
     }
+}
 
-    pub(crate) fn mul(self, other: Self) -> Self {
-        let product = self.high * other.high;
-        let residual = self.high.mul_add(other.high, -product);
-        Self::renormalized(product, residual + (self.high * other.low + self.low * other.high))
+impl Mul for DoubleDouble {
+    type Output = Self;
+
+    fn mul(self, other: Self) -> Self {
+        let head = Self::product(self.high, other.high);
+        Self::renormalized(head.high, head.low + (self.high * other.low + self.low * other.high))
     }
+}
 
-    /// Three quotient digits, each divided off the remainder.
-    pub(crate) fn div(self, other: Self) -> Self {
+/// Three quotient digits, each divided off the remainder.
+impl Div for DoubleDouble {
+    type Output = Self;
+
+    fn div(self, other: Self) -> Self {
         let first = self.high / other.high;
-        let remainder = self.sub(other.mul(Self::from_f64(first)));
+        let remainder = self - other * Self::from_f64(first);
         let second = remainder.high / other.high;
-        let rest = remainder.sub(other.mul(Self::from_f64(second)));
-        Self::renormalized(first, second).add(Self::from_f64(rest.high / other.high))
+        let rest = remainder - other * Self::from_f64(second);
+        Self::renormalized(first, second) + Self::from_f64(rest.high / other.high)
     }
 }

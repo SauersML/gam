@@ -6,8 +6,8 @@
 //! rebuild `Z` from the RAW frozen centers and apply that `V`. With the RRQR pivots depending on the coordinate
 //! location, an offset domain rotated `Z` under the frozen `V`.
 use crate::basis::{
-    BasisMetadata, BasisWorkspace, CenterStrategy, PenaltySource, SpatialIdentifiability,
-    ThinPlateBasisSpec, build_thin_plate_basiswithworkspace, build_thin_plate_penalty_matrices,
+    BasisMetadata, CenterStrategy, PenaltySource, SpatialIdentifiability,
+    ThinPlateBasisSpec, build_thin_plate_basis, build_thin_plate_penalty_matrices,
     from_mean_of, thin_plate_side_conditions,
 };
 use faer::Side;
@@ -39,13 +39,9 @@ fn thin_plate_constraint_frame_is_translation_invariant() {
     for &(offset, scale) in &[(0.0, 1.0), (0.0, 10.0), (100.0, 1.0), (-37.5, 4.0)] {
         let centers = scattered_cloud(20, offset, scale);
         let centered = from_mean_of(centers.view(), centers.view());
-        let mut ws_raw = BasisWorkspace::default();
-        let mut ws_centered = BasisWorkspace::default();
-        let (_, z_raw) = thin_plate_side_conditions(centers.view(), &mut ws_raw.cache)
-            .expect("raw-center frame");
+        let (_, z_raw) = thin_plate_side_conditions(centers.view()).expect("raw-center frame");
         let (_, z_centered) =
-            thin_plate_side_conditions(centered.view(), &mut ws_centered.cache)
-                .expect("centered-center frame");
+            thin_plate_side_conditions(centered.view()).expect("centered-center frame");
         let diff = max_abs_diff(&z_raw, &z_centered);
         assert!(
             diff <= 1e-9,
@@ -68,9 +64,7 @@ fn a_thin_plate_penalty_times_its_scale_is_the_penalty() {
         double_penalty: true,
         radial_reparam: None,
     };
-    let mut workspace = BasisWorkspace::default();
-    let built = build_thin_plate_basiswithworkspace(data.view(), &spec, &mut workspace)
-        .expect("thin-plate build");
+    let built = build_thin_plate_basis(data.view(), &spec).expect("thin-plate build");
     let BasisMetadata::ThinPlate {
         centers,
         identifiability_transform: Some(chart),
@@ -81,7 +75,7 @@ fn a_thin_plate_penalty_times_its_scale_is_the_penalty() {
         panic!("a thin-plate build records its charts");
     };
     let (order, side_conditions) =
-        thin_plate_side_conditions(centers.view(), &mut workspace.cache).expect("side conditions");
+        thin_plate_side_conditions(centers.view()).expect("side conditions");
     let kernel = side_conditions.dot(radial);
     let (bending, ridge) =
         build_thin_plate_penalty_matrices(centers.view(), length_scale, order, &kernel, true)

@@ -424,59 +424,8 @@ fn root_term_value(
 #[cfg(test)]
 mod block_penalty_roots_tests {
     use super::*;
+    use gam_math::double_double::DoubleDouble;
     use ndarray::array;
-
-    /// Double-double accumulation for the reference below: the second word keeps
-    /// each partial result's rounding.
-    #[derive(Clone, Copy)]
-    struct DoubleDouble {
-        hi: f64,
-        lo: f64,
-    }
-
-    impl DoubleDouble {
-        const ZERO: Self = Self { hi: 0.0, lo: 0.0 };
-
-        fn two_sum(a: f64, b: f64) -> Self {
-            let hi = a + b;
-            let bb = hi - a;
-            Self {
-                hi,
-                lo: (a - (hi - bb)) + (b - bb),
-            }
-        }
-
-        fn add(self, other: Self) -> Self {
-            let s = Self::two_sum(self.hi, other.hi);
-            let lo = s.lo + self.lo + other.lo;
-            Self::two_sum(s.hi, lo)
-        }
-
-        fn product(a: f64, b: f64) -> Self {
-            let hi = a * b;
-            Self {
-                hi,
-                lo: a.mul_add(b, -hi),
-            }
-        }
-
-        fn mul(self, other: Self) -> Self {
-            let p = Self::product(self.hi, other.hi);
-            let lo = p.lo + self.hi * other.lo + self.lo * other.hi;
-            Self::two_sum(p.hi, lo)
-        }
-
-        fn scale(self, factor: f64) -> Self {
-            self.mul(Self {
-                hi: factor,
-                lo: 0.0,
-            })
-        }
-
-        fn value(self) -> f64 {
-            self.hi + self.lo
-        }
-    }
 
     fn dd_rows(root: &Array2<f64>, vector: &Array1<f64>) -> Vec<DoubleDouble> {
         root.rows()
@@ -485,7 +434,7 @@ mod block_penalty_roots_tests {
                 row.iter()
                     .zip(vector.iter())
                     .fold(DoubleDouble::ZERO, |acc, (&r, &v)| {
-                        acc.add(DoubleDouble::product(r, v))
+                        acc + DoubleDouble::product(r, v)
                     })
             })
             .collect()
@@ -782,11 +731,10 @@ mod block_penalty_roots_tests {
             let evaluated = roots.value(&at(&beta));
             let term = &roots.terms[0];
             assert_eq!(term.root.nrows(), 6, "declared nullity 1 keeps rank 6");
-            let reference = dd_rows(&term.root, &beta)
+            let square = dd_rows(&term.root, &beta)
                 .into_iter()
-                .fold(DoubleDouble::ZERO, |acc, y| acc.add(y.mul(y)))
-                .scale(0.5 * term.lambda)
-                .value();
+                .fold(DoubleDouble::ZERO, |acc, y| acc + y * y);
+            let reference = (square * DoubleDouble::from_f64(0.5 * term.lambda)).to_f64();
             let gap = (evaluated.value - reference).abs();
             assert!(
                 gap <= band(&evaluated),

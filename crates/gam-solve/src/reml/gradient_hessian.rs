@@ -176,7 +176,7 @@ impl<'a> RemlState<'a> {
         result.cost += correction.value;
         result.criterion_components.fixed_beta += correction.value;
         if let Some(correction_hess) = correction.hessian.as_ref() {
-            crate::objective_base::add_rho_block_dense_to_hessian(
+            crate::rho_prior_eval::add_rho_block_dense_to_hessian(
                 &mut result.hessian,
                 correction_hess,
             )
@@ -201,33 +201,10 @@ impl<'a> RemlState<'a> {
         Ok(result)
     }
 
-    /// The inverse link at the current link state.
-    pub(crate) fn runtime_inverse_link(&self) -> InverseLink {
-        if let Some(state) = self.runtime_mixture_link_state.clone() {
-            InverseLink::Mixture(state)
-        } else if let Some(state) = self.runtime_beta_logistic_state {
-            InverseLink::BetaLogistic(state)
-        } else {
-            self.config.link_kind.clone()
-        }
-    }
-
-    pub(super) fn should_compute_hot_diagnostics(&self, eval_idx: u64) -> bool {
-        // Logged at the first evaluation and then once in this many.
-        const HOT_DIAGNOSTIC_EVAL_INTERVAL: u64 = 200;
-        log::log_enabled!(log::Level::Debug)
-            && (eval_idx == 1 || eval_idx.is_multiple_of(HOT_DIAGNOSTIC_EVAL_INTERVAL))
-    }
-
-    pub(crate) fn invalidate_link_dependent_state(&self) {
-        self.cache_manager.clear_eval_and_factor_caches();
-        self.cache_manager
-            .pirls_cache
-            .write()
-            .expect("PIRLS result cache lock poisoned")
-            .clear();
-        // Another link has other working weights: β, damping and iteration count of the last solve
-        // no longer fit.
+    /// Forget every solve of another link or surface. Its working weights were others, so β,
+    /// damping and iteration count of the last one no longer fit either.
+    fn forget_solves(&self) {
+        self.cache_manager.clear();
         self.clear_warm_start_mode();
         self.clear_warm_start_adaptive_signals();
     }
@@ -266,45 +243,22 @@ impl<'a> RemlState<'a> {
         self.last_inner_converged.store(false, Ordering::Relaxed);
     }
 
-    pub(crate) fn set_link_states(
-        &mut self,
-        mixture_link_state: Option<gam_problem::MixtureLinkState>,
-        beta_logistic_state: Option<BetaLogisticState>,
-    ) {
-        let changed = self.runtime_mixture_link_state != mixture_link_state
-            || self.runtime_beta_logistic_state != beta_logistic_state;
-        if !changed {
+    /// Take every later evaluation at what `cfg` has of the parameters that are searched with ρ:
+    /// the shape of a learned link, the `(σ, ν)` of a Student-t response or the `θ` of an estimated
+    /// negative binomial. A change of any moves the working weights.
+    pub(crate) fn install_shape(&mut self, cfg: &RemlConfig) {
+        let likelihood = &cfg.likelihood;
+        // Every inner solve holds `θ` where this pins it.
+        if let ResponseFamily::NegativeBinomial { theta, theta_fixed: false } =
+            likelihood.spec.response
+        {
+            self.frozen_scale.store(theta.to_bits(), Ordering::Relaxed);
+        }
+        if self.config.likelihood.spec == likelihood.spec {
             return;
         }
-        self.runtime_mixture_link_state = mixture_link_state;
-        self.runtime_beta_logistic_state = beta_logistic_state;
-        self.invalidate_link_dependent_state();
-    }
-
-    /// Take the next evaluation at the parameters of `likelihood` that are searched
-    /// with ρ, the Student-t `(σ, ν)` or an estimated negative-binomial `θ`; a no-op
-    /// for every other family. They are outer hyperparameters on the same footing
-    /// as a flexible link's shape, so a change invalidates exactly what
-    /// [`Self::set_link_states`] does.
-    pub(crate) fn set_likelihood_parameters(&mut self, likelihood: &GlmLikelihoodSpec) {
-        match likelihood.spec.response {
-            ResponseFamily::StudentT { .. } => {}
-            // Every inner solve holds `θ` where this pins it.
-            ResponseFamily::NegativeBinomial {
-                theta,
-                theta_fixed: false,
-            } => self
-                .frozen_scale
-                .store(theta.to_bits(), Ordering::Relaxed),
-            _ => return,
-        }
-        if self.config.likelihood.spec.response == likelihood.spec.response {
-            return;
-        }
-        let mut config = self.config.as_ref().clone();
-        config.likelihood = likelihood.clone();
-        self.config = Arc::new(config);
-        self.invalidate_link_dependent_state();
+        Arc::make_mut(&mut self.config).likelihood = likelihood.clone();
+        self.forget_solves();
     }
 
     /// `W` and its derivatives `c = dW/dη`, `d = d²W/dη²` on the Hessian surface PIRLS accepted
@@ -389,29 +343,18 @@ impl<'a> RemlState<'a> {
     // With the penalty's own `ν_p/2·log λ − λ(β−μ_p)ᵀS_p(β−μ_p)/2` the optimum is
     // `λ* = (a − 1 + ν_p/2) / (b + (β−μ_p)ᵀS_p(β−μ_p)/2)`, the MacKay/Tipping fixed point at
     // `(a, b) = (1, 0)`.
-    /// Evaluate the configured ρ prior through the shared
-    /// [`rho_prior_eval`](crate::rho_prior_eval) engine under the REML/LAML
-    /// invalid-prior policy
-    /// ([`Saturate`](crate::rho_prior_eval::InvalidPriorPolicy::Saturate)): a
-    /// malformed prior folds into the objective as `+inf` cost (and `NaN`
-    /// gradient/Hessian) so the outer optimizer steps away from it. The math
-    /// itself is shared with custom-family handling.
+    /// The configured prior at `rho`.
     pub(crate) fn evaluate_configured_rho_prior(
         &self,
         rho: &Array1<f64>,
-    ) -> crate::rho_prior_eval::RhoPriorEval {
+    ) -> Result<crate::rho_prior_eval::RhoPriorEval, EstimationError> {
         // At `ρ̃ = ρ − log g(w)`, so that a rescaling of all weights does not move λ̂ (#877,
         // [`rho_weight_anchor`](Self::rho_weight_anchor)). The anchor does not depend on ρ, so the
         // derivatives are those in ρ. It is 0 without weights.
         let anchor = self.rho_weight_anchor();
         let rho_anchored = (anchor != 0.0).then(|| rho.mapv(|r| r - anchor));
         let rho_eff: &Array1<f64> = rho_anchored.as_ref().unwrap_or(rho);
-        crate::rho_prior_eval::evaluate(
-            &self.rho_prior,
-            rho_eff,
-            crate::rho_prior_eval::InvalidPriorPolicy::Saturate,
-        )
-        .expect("Saturate policy never errors")
+        Ok(crate::rho_prior_eval::evaluate(&self.rho_prior, rho_eff)?)
     }
 
     /// `½·Σᵢ log wᵢ` over the rows with positive weight, the rows `n_observations` counts.
@@ -580,7 +523,7 @@ impl<'a> RemlState<'a> {
     pub(crate) fn rho_weight_anchor(&self) -> f64 {
         // No profiled scale takes up the size of the weights here, and an anchor would tell a
         // weight of `c` from `c` copies of a row (#893).
-        if !reml_is_gaussian_identity(&self.config.likelihood) {
+        if !self.config.likelihood.spec.is_gaussian_identity() {
             return 0.0;
         }
         // The anchor is a sufficient statistic of immutable prior weights, not
@@ -651,72 +594,24 @@ impl<'a> RemlState<'a> {
         Ok(h)
     }
 
-    pub(crate) fn newwith_offset<X>(
+    pub(crate) fn new(
         y: ArrayView1<'a, f64>,
-        x: X,
+        x: impl Into<DesignMatrix>,
         weights: ArrayView1<'a, f64>,
         offset: ArrayView1<'_, f64>,
-        canonical_penalties: Vec<gam_terms::construction::CanonicalPenalty>,
-        p: usize,
-        config: &'a RemlConfig,
-        nullspace_dims: Option<Vec<usize>>,
+        canonical_penalties: impl Into<Arc<Vec<gam_terms::construction::CanonicalPenalty>>>,
+        config: impl Into<Arc<RemlConfig>>,
         linear_constraints: Option<crate::pirls::LinearInequalityConstraints>,
-    ) -> Result<Self, EstimationError>
-    where
-        X: Into<DesignMatrix>,
-    {
-        Self::newwith_offset_shared(
-            y,
-            x,
-            weights,
-            offset,
-            Arc::new(canonical_penalties),
-            p,
-            Arc::new(config.clone()),
-            nullspace_dims,
-            linear_constraints,
-        )
-    }
-
-    pub(crate) fn newwith_offset_shared<X>(
-        y: ArrayView1<'a, f64>,
-        x: X,
-        weights: ArrayView1<'a, f64>,
-        offset: ArrayView1<'_, f64>,
-        canonical_penalties: Arc<Vec<gam_terms::construction::CanonicalPenalty>>,
-        p: usize,
-        config: Arc<RemlConfig>,
-        nullspace_dims: Option<Vec<usize>>,
-        linear_constraints: Option<crate::pirls::LinearInequalityConstraints>,
-    ) -> Result<Self, EstimationError>
-    where
-        X: Into<DesignMatrix>,
-    {
-        let x = x.into();
-
-        let expected_len = canonical_penalties.len();
-        let nullspace_dims = match nullspace_dims {
-            Some(dims) => {
-                if dims.len() != expected_len {
-                    crate::bail_invalid_estim!(
-                        "nullspace_dims length {} does not match penalties {}",
-                        dims.len(),
-                        expected_len
-                    );
-                }
-                dims
-            }
-            None => vec![0; expected_len],
-        };
-
+    ) -> Result<Self, EstimationError> {
+        let (x, config) = (x.into(), config.into());
+        let canonical_penalties = canonical_penalties.into();
+        let p = x.ncols();
         let reparam_invariant =
             precompute_reparam_invariant_from_canonical(&canonical_penalties, p)?;
 
         let sparse_penalty_block_count =
-            sparse_penalty_block_count_from_canonical(canonical_penalties.as_ref(), p)?;
+            sparse_penalty_block_count_from_canonical(&canonical_penalties, p)?;
 
-        let runtime_mixture_link_state = config.link_kind.mixture_state().cloned();
-        let runtime_beta_logistic_state = config.link_kind.beta_logistic_state().copied();
         let pirls_cache_budget = pirls_cache_byte_budget(&x);
 
         Ok(Self {
@@ -729,9 +624,6 @@ impl<'a> RemlState<'a> {
             sparse_penalty_block_count,
             p,
             config,
-            runtime_mixture_link_state,
-            runtime_beta_logistic_state,
-            nullspace_dims,
             linear_constraints,
             rho_prior: RhoPrior::Flat,
             cache_manager: EvalCacheManager::new(pirls_cache_budget),
@@ -793,37 +685,23 @@ impl<'a> RemlState<'a> {
         }
     }
 
-    pub(in crate::estimate) fn reset_surface<X>(
+    pub(in crate::estimate) fn reset_surface(
         &mut self,
-        x: X,
-        canonical_penalties: Arc<Vec<gam_terms::construction::CanonicalPenalty>>,
-        p: usize,
-        nullspace_dims: Vec<usize>,
+        x: DesignMatrix,
+        canonical_penalties: Vec<gam_terms::construction::CanonicalPenalty>,
         linear_constraints: Option<crate::pirls::LinearInequalityConstraints>,
-    ) -> Result<(), EstimationError>
-    where
-        X: Into<DesignMatrix>,
-    {
-        let expected_len = canonical_penalties.len();
-        if nullspace_dims.len() != expected_len {
-            crate::bail_invalid_estim!(
-                "nullspace_dims length {} does not match penalties {}",
-                nullspace_dims.len(),
-                expected_len
-            );
-        }
-
+    ) -> Result<(), EstimationError> {
+        let p = x.ncols();
         let reparam_invariant =
             precompute_reparam_invariant_from_canonical(&canonical_penalties, p)?;
         let sparse_penalty_block_count =
-            sparse_penalty_block_count_from_canonical(canonical_penalties.as_ref(), p)?;
+            sparse_penalty_block_count_from_canonical(&canonical_penalties, p)?;
 
-        self.x = x.into();
-        self.canonical_penalties = canonical_penalties;
+        self.x = x;
+        self.canonical_penalties = Arc::new(canonical_penalties);
         self.reparam_invariant = reparam_invariant;
         self.sparse_penalty_block_count = sparse_penalty_block_count;
         self.p = p;
-        self.nullspace_dims = nullspace_dims;
         self.block_corrections = Default::default();
         self.linear_constraints = linear_constraints;
         // The Gaussian-fixed cache is keyed to (X, y, w, offset); replacing the
@@ -838,15 +716,7 @@ impl<'a> RemlState<'a> {
             .flat_glm_first_step_gram
             .write()
             .expect("flat-GLM first-step Gram cache lock poisoned") = None;
-        self.cache_manager.clear_eval_and_factor_caches();
-        self.cache_manager
-            .pirls_cache
-            .write()
-            .expect("PIRLS result cache lock poisoned")
-            .clear();
-        // On another surface every start of the last one is stale.
-        self.clear_warm_start_mode();
-        self.clear_warm_start_adaptive_signals();
+        self.forget_solves();
         // The frozen nuisances stay: they define the criterion for the whole search, a moving
         // design included (`ExternalJointHyperEvaluator::anchor_fit_nuisance`, #1074, #1082, #1477,
         // #2369). Frozen again on each surface, the value would read `ν(ψ)` while the ψ-gradient
@@ -1232,10 +1102,7 @@ impl<'a> RemlState<'a> {
 
     fn update_flat_glm_first_step_gram_from(&self, pr: &PirlsResult) {
         if self.config.firth_bias_reduction
-            || matches!(
-                reml_spec(&self.config.likelihood).response,
-                ResponseFamily::Gaussian
-            )
+            || matches!(self.config.likelihood.spec.response, ResponseFamily::Gaussian)
             || pr.cache_compacted
             || pr.reparam_result.s_transformed.nrows() != pr.penalized_hessian_transformed.nrows()
             || pr.reparam_result.s_transformed.ncols() != pr.penalized_hessian_transformed.ncols()
@@ -1358,8 +1225,7 @@ impl<'a> RemlState<'a> {
             .map(f64::to_bits);
         InnerProblemIdentity {
             frozen_scale: self.frozen_scale.load(Ordering::Relaxed),
-            mixture_link: self.runtime_mixture_link_state.clone(),
-            beta_logistic: self.runtime_beta_logistic_state,
+            link: self.config.likelihood.spec.link.clone(),
             student_t: match self.config.likelihood.student_t_parameters() {
                 Some(Ok((sigma, nu))) => Some((sigma.to_bits(), nu.to_bits())),
                 _ => None,
@@ -1436,23 +1302,21 @@ impl<'a> RemlState<'a> {
                 }
             };
             if let Some(solved) = solved {
-                let solved = if solved.cache_compacted {
-                    let mut pirls_config = self.config.as_pirls_config();
-                    pirls_config.link_kind = self.runtime_inverse_link();
-                    Arc::new(solved.rehydrate_after_reml_cache(
-                        self.x(),
-                        self.y,
-                        self.weights,
-                        self.offset.view(),
-                        &pirls_config.link_kind,
-                    )?)
-                } else {
-                    solved
-                };
+                let solved = self.with_rows(solved)?;
                 self.adopt_seed_independent_solve(rho, solved.as_ref());
             }
         }
         Ok(Some(eval))
+    }
+
+    /// A solve from the cache, with the row arrays it was stored without.
+    fn with_rows(&self, solved: Arc<PirlsResult>) -> Result<Arc<PirlsResult>, EstimationError> {
+        if !solved.cache_compacted {
+            return Ok(solved);
+        }
+        solved
+            .rehydrate_after_reml_cache(self.x(), self.y, self.weights, self.offset.view())
+            .map(Arc::new)
     }
 
     /// Whether the inner mode at a key is a function of that key and the frozen
@@ -1473,14 +1337,7 @@ impl<'a> RemlState<'a> {
     /// everything the criterion needs (`gaussian_fixed_cache_if_eligible`,
     /// `solve_penalized_least_squares_implicit`).
     pub(crate) fn gaussian_fixed_cache_eligible(&self) -> bool {
-        let spec = reml_spec(&self.config.likelihood);
-        let family_ok = matches!(spec.response, ResponseFamily::Gaussian);
-        let link_ok = matches!(
-            self.config.link_kind,
-            gam_problem::InverseLink::Standard(StandardLink::Identity)
-        );
-        family_ok
-            && link_ok
+        self.config.likelihood.spec.is_gaussian_identity()
             && !self.config.firth_bias_reduction
             && self.linear_constraints.is_none()
     }
@@ -1613,7 +1470,6 @@ impl<'a> RemlState<'a> {
             self.y,
             self.weights,
             &self.config.likelihood,
-            &self.runtime_inverse_link(),
         )?);
         *guard = Some(Arc::clone(&rows));
         Ok(Some(rows))
@@ -1625,13 +1481,12 @@ impl<'a> RemlState<'a> {
 
     /// The Jeffreys operator at `pirls_result`'s mode on the original design, or
     /// `None` for a fit without the Jeffreys term. Each evaluation bundle builds
-    /// it once and every consumer shares it. It reads the link state P-IRLS
-    /// solved with, which a flexible link moves away from the configured one.
+    /// it once and every consumer shares it.
     fn jeffreys_operator_at_mode(
         &self,
         pirls_result: &PirlsResult,
     ) -> Result<Option<Arc<FirthDenseOperator>>, EstimationError> {
-        if reml_robust_jeffreys_link(&self.config).is_none() {
+        if !self.config.carries_jeffreys() {
             return Ok(None);
         }
         let x_dense = self
@@ -1639,7 +1494,7 @@ impl<'a> RemlState<'a> {
             .try_to_dense_arc("the Jeffreys operator requires a dense design")
             .map_err(EstimationError::InvalidInput)?;
         FirthDenseOperator::build_with_observation_weights_for_link(
-            &self.runtime_inverse_link(),
+            &self.config.likelihood.spec.link,
             x_dense.as_ref(),
             &pirls_result.final_eta.to_owned(),
             self.weights,
@@ -1841,19 +1696,7 @@ impl<'a> RemlState<'a> {
         {
             // A hit does not replace the start: a line search returns to older points, and their
             // modes are farther away.
-            let cached = if cached.cache_compacted {
-                let mut pirls_config = self.config.as_pirls_config();
-                pirls_config.link_kind = self.runtime_inverse_link();
-                Arc::new(cached.rehydrate_after_reml_cache(
-                    self.x(),
-                    self.y,
-                    self.weights,
-                    self.offset.view(),
-                    &pirls_config.link_kind,
-                )?)
-            } else {
-                cached
-            };
+            let cached = self.with_rows(cached)?;
             if replays_cold_solve {
                 self.adopt_seed_independent_solve(rho, cached.as_ref());
             }
@@ -1893,7 +1736,6 @@ impl<'a> RemlState<'a> {
             pirls_config.convergence_tolerance = pirls_config
                 .convergence_tolerance
                 .min(self.config.reml_convergence_tolerance / INNER_KKT_REML_DIVISOR);
-            pirls_config.link_kind = self.runtime_inverse_link();
             self.hold_search_scale(&mut pirls_config.likelihood)?;
             // Gaussian + Identity outer REML reuses a precomputed XᵀWX and
             // XᵀW(y − offset) across every inner solve; for other families /
@@ -2089,7 +1931,6 @@ mod stateless_pirls_tests {
             rho: &Array1<f64>,
         ) -> Result<Arc<PirlsResult>, EstimationError> {
             let mut pirls_config = self.config.as_pirls_config();
-            pirls_config.link_kind = self.runtime_inverse_link();
             self.hold_search_scale(&mut pirls_config.likelihood)?;
 
             // The products belong to the surface and not to the search, so reading them here

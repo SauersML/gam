@@ -421,14 +421,6 @@ impl InverseLink {
     }
 
     #[inline]
-    pub const fn mixture_state(&self) -> Option<&MixtureLinkState> {
-        match self {
-            Self::Mixture(state) => Some(state),
-            _ => None,
-        }
-    }
-
-    #[inline]
     pub const fn beta_logistic_state(&self) -> Option<&BetaLogisticState> {
         match self {
             Self::BetaLogistic(state) => Some(state),
@@ -436,11 +428,12 @@ impl InverseLink {
         }
     }
 
-    #[inline]
-    pub const fn latent_cloglog_state(&self) -> Option<&LatentCLogLogState> {
+    /// How many shape parameters the link has.
+    pub fn shape_dim(&self) -> usize {
         match self {
-            Self::LatentCLogLog(state) => Some(state),
-            _ => None,
+            Self::Standard(_) | Self::LatentCLogLog(_) => 0,
+            Self::BetaLogistic(_) => 2,
+            Self::Mixture(state) => state.rho.len(),
         }
     }
 

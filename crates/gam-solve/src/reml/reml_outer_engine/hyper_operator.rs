@@ -371,6 +371,35 @@ fn shared_projection(
     }))
 }
 
+/// `‖(XF)_i‖²` for every row `i`: the leverages, for `H₊⁻¹ = F·Fᵀ`.
+pub(crate) fn row_energies(
+    x: &DesignMatrix,
+    factor: &Array2<f64>,
+    cache: Option<&ProjectedFactorCache>,
+) -> Array1<f64> {
+    if let Some(rows) = x.sparse_rows() {
+        return rows.row_energies(factor.view());
+    }
+    let mut energies = Array1::<f64>::zeros(x.nrows());
+    for_each_shared_projected_row_chunk(x, factor, cache, |rows, xf| {
+        energies.slice_mut(ndarray::s![rows]).assign(&row_dots(xf, xf));
+    });
+    energies
+}
+
+/// [`row_energies`] as one column from `cache`, for they serve every coordinate. `shared` is where
+/// `XF` itself is kept, if something reads it again.
+pub(crate) fn kept_row_energies(
+    x: &DesignMatrix,
+    factor: &Array2<f64>,
+    cache: &ProjectedFactorCache,
+    shared: Option<&ProjectedFactorCache>,
+) -> Arc<Array2<f64>> {
+    cache.get_or_insert_with(design_product_key("row energies", x, factor), || {
+        row_energies(x, factor, shared).insert_axis(ndarray::Axis(1))
+    })
+}
+
 /// Visit `(X · F)[rows, ·]` one row chunk at a time, through [`shared_projection`] where it is
 /// kept.
 pub(crate) fn for_each_shared_projected_row_chunk(
@@ -493,8 +522,8 @@ impl HyperOperator for DesignDriftOperator {
         out
     }
 
-    /// `B·F` by columns, except where `X` alone is multiplied and is dense: then it takes two
-    /// products per row chunk. A row chunk of a sparse design is mostly zeros.
+    /// `B·F` by columns, except where `X` alone is multiplied and is not a sparse matrix: then it
+    /// takes two products per row chunk. A row chunk of a sparse matrix is mostly zeros.
     fn mul_mat(&self, factor: &Array2<f64>) -> Array2<f64> {
         if !self.moved.is_empty() || matches!(&*self.x, DesignMatrix::Sparse(_)) {
             return gam_problem::mul_mat_by_columns(self, factor);
@@ -504,6 +533,9 @@ impl HyperOperator for DesignDriftOperator {
             |penalty| penalty.total.dot(factor),
         );
         if let Some(c) = self.curvature.as_ref() {
+            if let Some(rows) = self.x.sparse_rows() {
+                return out + rows.normal_product(c, factor.view());
+            }
             for_each_projected_row_chunk(&self.x, factor, |rows, xf, start| {
                 let mut weighted = Array2::<f64>::zeros(xf.raw_dim());
                 let c = c.slice(ndarray::s![start..start + xf.nrows()]);
@@ -577,18 +609,6 @@ impl DesignDriftOperator {
         });
     }
 
-    /// `‖(XF)_i‖²` for every row `i`.
-    fn row_energies(&self, factor: &Array2<f64>, cache: Option<&ProjectedFactorCache>) -> Array1<f64> {
-        if let Some(energies) = self.x.structured_row_energy(factor.view()) {
-            return energies;
-        }
-        let mut energies = Array1::<f64>::zeros(self.x.nrows());
-        for_each_shared_projected_row_chunk(&self.x, factor, cache, |rows, xf| {
-            energies.slice_mut(ndarray::s![rows]).assign(&row_dots(xf, xf));
-        });
-        energies
-    }
-
     /// `tr(FᵀBF)`, a contraction of the weights with row products that do not depend on them.
     ///
     /// The energies serve every coordinate. `⟨(D_kF)_i, (XF)_i⟩` serves every drift with `D_k`: the
@@ -598,30 +618,30 @@ impl DesignDriftOperator {
         let n = self.x.nrows();
         // `XF` is worth keeping only where a `D_k` reads it again.
         let shared = cache.filter(|_| !self.moved.is_empty());
-        let kept = |product: (&str, u64), form: &dyn Fn() -> Array1<f64>| {
-            let form = || form().insert_axis(ndarray::Axis(1));
-            match cache {
-                Some(cache) => {
-                    cache.get_or_insert_with(design_product_key(product, &self.x, factor), form)
-                }
-                None => Arc::new(form()),
-            }
-        };
         let mut trace = self.penalty.as_ref().map_or(0.0, |penalty| penalty.trace_within(factor));
         if let Some(c) = self.curvature.as_ref() {
-            let energies = kept(("row energies", 0), &|| self.row_energies(factor, shared));
-            trace += c.dot(&energies.column(0));
+            trace += match cache {
+                Some(cache) => {
+                    c.dot(&kept_row_energies(&self.x, factor, cache, shared).column(0))
+                }
+                None => c.dot(&row_energies(&self.x, factor, None)),
+            };
         }
         for (derivative, w) in &self.moved {
             let Some(w) = w else { continue };
-            let products = kept(("moved rows", derivative.token()), &|| {
-                let mut products = Array1::<f64>::zeros(n);
+            let form = || {
+                let mut products = Array2::<f64>::zeros((n, 1));
                 for_each_shared_projected_row_chunk(&self.x, factor, shared, |rows, xf| {
                     let moved = derivative.dense_rows_times(rows.clone(), factor);
-                    products.slice_mut(ndarray::s![rows]).assign(&row_dots(moved.view(), xf));
+                    products.slice_mut(ndarray::s![rows, 0]).assign(&row_dots(moved.view(), xf));
                 });
                 products
-            });
+            };
+            let key = || design_product_key(("moved rows", derivative.token()), &self.x, factor);
+            let products = match cache {
+                Some(cache) => cache.get_or_insert_with(key(), form),
+                None => Arc::new(form()),
+            };
             trace += 2.0 * w.dot(&products.column(0));
         }
         if let Some((a, b, w)) = self.cross.as_ref() {
@@ -644,6 +664,10 @@ impl DesignDriftOperator {
     ) -> Array2<f64> {
         let mut gram = Array2::<f64>::zeros((factor.ncols(), factor.ncols()));
         let Some(c) = self.curvature.as_ref() else { return gram };
+        let by_nonzeros = self.x.sparse_rows();
+        if let Some(gram) = by_nonzeros.and_then(|rows| rows.projected_gram(c, factor.view())) {
+            return gram;
+        }
         if let Some(xf) = shared_projection(&self.x, factor, cache) {
             return gam_linalg::faer_ndarray::fast_xt_diag_x(&*xf, &**c);
         }

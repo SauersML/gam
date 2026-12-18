@@ -14,7 +14,6 @@ use gam::smooth::{
 };
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use gam::{FitRequest, FitResult, StandardFitRequest};
-use gam_terms::basis::BasisWorkspace;
 use gam_terms::smooth::build_single_local_smooth_term;
 use ndarray::{Array1, Array2};
 use std::sync::Arc;
@@ -65,8 +64,7 @@ fn a_rebuilt_duchon_term_has_the_penalties_of_the_design_2433() {
             spec.length_scale = Some(MaternLengthScale::auto_resolved(scale));
         }
         let rebuilt =
-            build_single_local_smooth_term(data.view(), &term, &mut BasisWorkspace::default())
-                .expect("the rebuilt term");
+            build_single_local_smooth_term(data.view(), &term).expect("the rebuilt term");
         assert_eq!(sources(&rebuilt.active_penalties), sources(penalties), "at {scale:?}");
     }
 

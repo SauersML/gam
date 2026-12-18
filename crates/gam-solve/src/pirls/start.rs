@@ -14,8 +14,7 @@ use gam_math::probability::standard_normal_quantile;
 /// itself, instead of starting from an invented floor (#2469).
 pub(crate) fn start_coefficients(
     x: &DesignMatrix,
-    response: &ResponseFamily,
-    inverse_link: &InverseLink,
+    spec: &LikelihoodSpec,
     y: ArrayView1<f64>,
     priorweights: ArrayView1<f64>,
 ) -> Array1<f64> {
@@ -25,7 +24,7 @@ pub(crate) fn start_coefficients(
         .zip(priorweights)
         .fold((0.0, 0.0), |(sum, total), (&yi, &wi)| (sum + wi * yi, total + wi));
     if total > 0.0 {
-        beta[0] = start_intercept(response, inverse_link, weighted_sum, total).unwrap_or(0.0);
+        beta[0] = start_intercept(spec, weighted_sum, total).unwrap_or(0.0);
     }
     if beta[0] != 0.0 {
         let (sum, squares) = x
@@ -41,16 +40,12 @@ pub(crate) fn start_coefficients(
 /// The linear predictor of the mean response. A probability is smoothed to
 /// `(Σwy + ½)/(Σw + 1)`, which lies strictly inside `(0, 1)` for any response in
 /// `[0, 1]` (until `Σw` nears 2⁵²), so no transform needs a clamp.
-fn start_intercept(
-    response: &ResponseFamily,
-    inverse_link: &InverseLink,
-    weighted_sum: f64,
-    total: f64,
-) -> Option<f64> {
+fn start_intercept(spec: &LikelihoodSpec, weighted_sum: f64, total: f64) -> Option<f64> {
+    let LikelihoodSpec { response, link } = spec;
     let mean = weighted_sum / total;
     let positive_mean = (mean > 0.0).then_some(mean);
     let prevalence = (weighted_sum + 0.5) / (total + 1.0);
-    match inverse_link {
+    match link {
         InverseLink::Standard(StandardLink::Identity) => Some(mean),
         InverseLink::Standard(StandardLink::Log) if matches!(response, ResponseFamily::Binomial) => {
             Some(prevalence.ln())
@@ -71,7 +66,7 @@ fn start_intercept(
             Some((std::f64::consts::PI * (prevalence - 0.5)).tan())
         }
         InverseLink::BetaLogistic(_) | InverseLink::Mixture(_) => {
-            intercept_by_bisection(inverse_link, prevalence)
+            intercept_by_bisection(link, prevalence)
                 .or_else(|| standard_normal_quantile(prevalence).ok())
         }
     }
@@ -125,15 +120,9 @@ pub(crate) fn start_working_weights(
     offset: ArrayView1<'_, f64>,
     config: &PirlsConfig,
 ) -> Result<Array1<f64>, EstimationError> {
-    let beta = start_coefficients(
-        x,
-        &config.likelihood.spec.response,
-        &config.link_kind,
-        y,
-        priorweights,
-    );
+    let beta = start_coefficients(x, &config.likelihood.spec, y, priorweights);
     let eta = x.matrixvectormultiply(&beta) + &offset;
-    Ok(working_rows(y, &eta, priorweights, &config.likelihood, &config.link_kind)?.0)
+    Ok(working_rows(y, &eta, priorweights, &config.likelihood)?.0)
 }
 
 /// The Fisher working weights and the working response at the linear predictor `eta`. The score
@@ -143,12 +132,11 @@ pub(crate) fn working_rows(
     eta: &Array1<f64>,
     priorweights: ArrayView1<'_, f64>,
     likelihood: &GlmLikelihoodSpec,
-    inverse_link: &InverseLink,
 ) -> Result<(Array1<f64>, Array1<f64>), EstimationError> {
     let mut mu = Array1::<f64>::zeros(eta.len());
     let mut weights = mu.clone();
     let mut z = mu.clone();
-    WorkingRowRule::new(likelihood, inverse_link)?
-        .fill(y, eta, priorweights, &mut mu, &mut weights, &mut z, None)?;
+    let rule = WorkingRowRule::new(likelihood)?;
+    rule.fill(y, eta, priorweights, &mut mu, &mut weights, &mut z, None)?;
     Ok((weights, z))
 }

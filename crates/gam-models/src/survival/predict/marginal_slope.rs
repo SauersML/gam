@@ -505,7 +505,6 @@ impl MarginalSlopeModel {
             }
             (Anchor::OneScore(_), None) => None,
             (Anchor::Joint { scores, probit_scale, law }, _) => {
-                let mut workspace = None;
                 for node in 0..nodes.nrows() {
                     for (cell, row, _) in layout.iter() {
                         let table_row = chunk.rows.start + row;
@@ -518,7 +517,6 @@ impl MarginalSlopeModel {
                                 &b,
                                 &scores.row(table_row).to_vec(),
                                 *probit_scale,
-                                &mut workspace,
                             )?;
                     }
                 }

@@ -10,7 +10,7 @@ use super::operator::{
     sequential_matmul_into,
 };
 use super::sparse_design::SparseDesignMatrix;
-use super::sparse_factor::SparseFactor;
+use super::sparse_factor::{SparseFactor, SparseFactorDesign};
 use gam_runtime::resource::{Governed, MatrixMaterializationError};
 use ndarray::{Array1, Array2, ArrayView2, ArrayViewMut2, s};
 use std::ops::Range;
@@ -319,10 +319,10 @@ impl DenseDesignOperator for DenseDesignMatrix {
         }
     }
 
-    fn structured_row_energy(&self, factor: ArrayView2<'_, f64>) -> Option<Array1<f64>> {
+    fn sparse_rows(&self) -> Option<SparseFactorDesign> {
         match self {
             Self::Materialized(_) => None,
-            Self::Lazy(lazy) => lazy.op.structured_row_energy(factor),
+            Self::Lazy(lazy) => lazy.op.sparse_rows(),
         }
     }
 

@@ -156,15 +156,6 @@ pub(crate) fn duchon_frozen_radial_chart(
     Ok(fast_ab(&z_kernel, v))
 }
 
-/// Generic Duchon builder returning design + penalty list.
-pub fn build_duchon_basis(
-    data: ArrayView2<'_, f64>,
-    spec: &DuchonBasisSpec,
-) -> Result<BasisBuildResult, BasisError> {
-    let mut workspace = BasisWorkspace::default();
-    build_duchon_basiswithworkspace(data, spec, &mut workspace)
-}
-
 #[cfg(test)]
 mod end_to_end_1604_tests {
     use super::*;
@@ -225,11 +216,10 @@ fn duchon_design_psi_derivatives(
     spec: &DuchonBasisSpec,
     per_axis: bool,
     identifiability_transform: Option<&Array2<f64>>,
-    workspace: &mut BasisWorkspace,
 ) -> Result<ImplicitDesignPsiDerivative, BasisError> {
     let (kernel, blended) = DuchonKernel::in_search(centers, spec)?;
     let z = duchon_frozen_radial_chart(
-        kernel_constraint_nullspace(centers, spec.nullspace_order, &mut workspace.cache)?,
+        duchon_side_conditions(centers, spec.nullspace_order)?,
         spec,
         "design",
     )?;
@@ -266,7 +256,6 @@ pub fn build_duchon_basis_log_kappa_aniso_derivatives(
     spec: &DuchonBasisSpec,
     centers: ArrayView2<'_, f64>,
     identifiability_transform: Option<&Array2<f64>>,
-    workspace: &mut BasisWorkspace,
 ) -> Result<AnisoBasisPsiDerivatives, BasisError> {
     let dim = data.ncols();
     if !duchon_spec_supports_axis_psi(spec, dim) {
@@ -284,14 +273,12 @@ pub fn build_duchon_basis_log_kappa_aniso_derivatives(
         spec,
         true,
         identifiability_transform,
-        workspace,
     )?;
     let directions: Vec<DuchonPsiDirection> = (0..dim).map(DuchonPsiDirection::Axis).collect();
     let penalties = build_duchon_native_penalty_psi_derivatives_in_directions(
         centers,
         spec,
         identifiability_transform,
-        workspace,
         &directions,
     )?;
     let as_derivatives = |penalties: Vec<Array2<f64>>| -> Vec<PenaltyPsiDerivative> {
@@ -318,7 +305,6 @@ pub fn build_duchon_basis_log_kappa_derivatives(
     spec: &DuchonBasisSpec,
     centers: ArrayView2<'_, f64>,
     identifiability_transform: Option<&Array2<f64>>,
-    workspace: &mut BasisWorkspace,
 ) -> Result<BasisPsiDerivativeBundle, BasisError> {
     let design = duchon_design_psi_derivatives(
         data,
@@ -326,13 +312,11 @@ pub fn build_duchon_basis_log_kappa_derivatives(
         spec,
         false,
         identifiability_transform,
-        workspace,
     )?;
     let penalties = build_duchon_native_penalty_psi_derivatives_in_directions(
         centers,
         spec,
         identifiability_transform,
-        workspace,
         &[DuchonPsiDirection::Global],
     )?
     .remove(0);

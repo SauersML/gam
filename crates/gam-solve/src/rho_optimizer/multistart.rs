@@ -34,6 +34,8 @@
 //! (#3238).
 
 use super::*;
+use crate::rho_optimizer::rail_face::{FaceDecline, RailFaceLimit};
+use crate::rho_optimizer::zero_smoothing_face::ZeroSmoothingFace;
 
 /// One parallel multistart: the seeds, each run's outcome, the keep-best winner
 /// among the certified runs, the one payload a caller publishes, and how they
@@ -711,7 +713,7 @@ impl OuterObjective for ReleasableSeed<'_> {
         &mut self,
         rho: &Array1<f64>,
         face: &[usize],
-    ) -> Result<RailFaceLimitOutcome, EstimationError> {
+    ) -> Result<RailFaceLimit, FaceDecline> {
         self.inner.rail_face_limit(rho, face)
     }
 
@@ -719,7 +721,7 @@ impl OuterObjective for ReleasableSeed<'_> {
         &mut self,
         rho: &Array1<f64>,
         face: &[usize],
-    ) -> Result<ZeroSmoothingFaceOutcome, EstimationError> {
+    ) -> Result<ZeroSmoothingFace, FaceDecline> {
         self.inner.zero_smoothing_face(rho, face)
     }
 

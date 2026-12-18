@@ -50,7 +50,6 @@ impl CriterionFixture {
         let (specs, free): (Vec<_>, Vec<_>) = self.penalties.iter().cloned().unzip();
         gam_terms::construction::canonicalize_penalty_specs(&specs, &free, self.x.ncols(), "test")
             .expect("penalties on the columns of the design")
-            .0
     }
 
     fn design(&self) -> DesignMatrix {
@@ -66,21 +65,17 @@ impl CriterionFixture {
 
     /// The criterion, which has solved nothing yet.
     pub fn state(&self) -> RemlState<'_> {
-        let mut state = RemlState::newwith_offset(
+        let mut state = RemlState::new(
             self.y.view(),
             self.design(),
             self.weights.view(),
             self.offset.view(),
             self.canonical_penalties(),
-            self.x.ncols(),
-            &self.config,
-            Some(self.penalties.iter().map(|&(_, free)| free).collect()),
+            self.config.clone(),
             self.constraints.clone(),
         )
         .expect("a design with its penalties");
-        let link = &self.config.link_kind;
-        state.set_link_states(link.mixture_state().cloned(), link.beta_logistic_state().copied());
-        state.set_likelihood_parameters(&self.config.likelihood);
+        state.install_shape(&self.config);
         state
     }
 }

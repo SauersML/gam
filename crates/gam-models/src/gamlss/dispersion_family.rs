@@ -1556,17 +1556,15 @@ impl CustomFamily for DispersionGlmLocationScaleFamily {
                     (ResponseFamily::Tweedie { p }, StandardLink::Log)
                 }
             };
-            let inverse_link = InverseLink::Standard(link);
             let likelihood = gam_problem::GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
                 response,
-                inverse_link.clone(),
+                InverseLink::Standard(link),
             ));
             let row = gam_solve::pirls::deviance_eta_row_with_log_measure_scale(
                 i,
                 self.y[i],
                 eta_mu[i],
                 &likelihood,
-                &inverse_link,
                 self.weights[i],
                 0.0,
             )
