@@ -363,7 +363,8 @@ impl ResidualBlockRuntime {
             let u: Vec<f64> = spec.features.column(col).to_vec();
             // A test with no usable direction has not tested the column, so it
             // refuses rather than passing the column as centred.
-            let p_value = robust_conditional_score_pvalue(basis.view(), &u, weights)
+            let reference = super::ScoreReference::FreeSigns;
+            let p_value = robust_conditional_score_pvalue(basis.view(), &u, weights, reference)
                 .map_err(|reason| ResidualRepairRefusal::CentringTestUnavailable {
                     column: name.clone(),
                     reason,
