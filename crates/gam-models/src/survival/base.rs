@@ -2909,6 +2909,7 @@ impl WorkingModelSurvival {
         use gam_solve::estimate::reml::penalty_logdet::PenaltyPseudologdet;
         use gam_solve::estimate::reml::reml_outer_engine::{
             ConeNormalizerInput, DenseSpectralOperator, DispersionHandling, HessianFactorization,
+            InnerSolution,
         };
         use gam_terms::construction::{
             PenaltyFrame, canonicalize_penalty_specs, stable_reparameterization,
@@ -3075,44 +3076,32 @@ impl WorkingModelSurvival {
             .map(|cp| cp.to_penalty_coordinate())
             .collect::<Vec<_>>();
 
-        let mut result = InnerAssembly {
-            cone_normalizer,
-            log_likelihood: state.log_likelihood,
-            // The full `βᵀSβ` in both contracts, and the same in either frame (#2301).
-            penalty_quadratic: state.penalty_term,
-            beta: turned_beta,
-            n_observations: self.nrows(),
-            hessian_op: std::sync::Arc::new(hop),
-            // The survival lane prices its logdet on the operator its inner
-            // solve converged against (#2612).
-            mode_response_op: None,
-            penalty_coords,
-            penalty_logdet,
-            dispersion: DispersionHandling::Fixed {
-                phi: 1.0,
-                include_logdet_h: true,
-                include_logdet_s: true,
-            },
-            rho_curvature_scale: 1.0,
-            hessian_logdet_correction: 0.0,
-            penalty_subspace_trace: None,
-            free_curvature: None,
-            deriv_provider: Some(std::sync::Arc::new(SurvivalDerivProvider {
+        let solution = InnerSolution {
+            deriv_provider: std::sync::Arc::new(SurvivalDerivProvider {
                 model: self.clone(),
                 beta: beta.clone(),
                 frame: qs.clone(),
-            })),
-            firth: None,
-            nullspace_dim: None,
-            ext_coords: Vec::new(),
-            ext_coord_pair_fn: None,
-            rho_ext_pair_fn: None,
-            fixed_drift_deriv: None,
-            contracted_psi_second_order: None,
-            // The mode is certified above, so the envelope has no residual term.
-            kkt_residual: None,
+            }),
             active_constraints,
-        }
+            // The mode is certified above, so the envelope has no residual term. The determinant is
+            // priced on the operator the inner solve converged against (#2612).
+            ..InnerSolution::new(
+                state.log_likelihood,
+                // The full `βᵀSβ` in both contracts, and the same in either frame (#2301).
+                state.penalty_term,
+                turned_beta,
+                self.nrows(),
+                std::sync::Arc::new(hop),
+                penalty_coords,
+                penalty_logdet,
+                DispersionHandling::Fixed {
+                    phi: 1.0,
+                    include_logdet_h: true,
+                    include_logdet_s: true,
+                },
+            )
+        };
+        let mut result = InnerAssembly { solution, cone: cone_normalizer }
         .evaluate(
             rho.as_slice().expect("rho must be contiguous"),
             mode,

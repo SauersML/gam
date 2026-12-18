@@ -239,7 +239,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
                 }) as ContractedPsiSecondOrderFn
             }),
             drift_fn: family.exact_newton_joint_hessian_beta_dependent().then(|| {
-                Box::new(move |psi: usize, direction: &Array1<f64>| {
+                Arc::new(move |psi: usize, direction: &Array1<f64>| {
                     calculus.drift(psi, direction).map_err(|error| error.to_string())
                 }) as FixedDriftDerivFn
             }),

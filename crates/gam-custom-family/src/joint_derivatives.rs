@@ -668,7 +668,7 @@ impl ExtCoordBundle {
             ext_ext_fn: self.ext_ext_fn.map(scale_pairs),
             rho_ext_fn: self.rho_ext_fn.map(scale_pairs),
             drift_fn: self.drift_fn.map(|callback| {
-                Box::new(move |psi: usize, direction: &Array1<f64>| {
+                Arc::new(move |psi: usize, direction: &Array1<f64>| {
                     Ok(callback(psi, direction)?.map(|drift| scale_drift_deriv_result(drift, scale)))
                 }) as FixedDriftDerivFn
             }),

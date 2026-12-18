@@ -497,6 +497,7 @@ fn every_firth_link_prices_the_laplace_remainder() {
         let remainder = state
             .build_auto_assembly(&rho, &bundle, EvalMode::ValueOnly, false)
             .expect("Firth assembly")
+            .solution
             .firth
             .and_then(|term| term.laplace)
             .expect("a Firth criterion carries its Laplace remainder")

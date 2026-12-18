@@ -118,6 +118,7 @@ fn requests_at_one_rho_price_one_spectral_operator() {
         state
             .build_auto_assembly(&rho, &bundle, mode, false)
             .expect("assembly")
+            .solution
             .hessian_op
     };
     let value = operator(EvalMode::ValueOnly);

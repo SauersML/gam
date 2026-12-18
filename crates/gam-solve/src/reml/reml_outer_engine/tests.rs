@@ -2014,35 +2014,10 @@ fn priced_cone_solution(
     hessian_op: Arc<dyn HessianFactorization>,
     cone: ConeNormalizerInput,
 ) -> InnerSolution<'static> {
-    let plain = fit.at(&SWITCH, beta);
-    crate::estimate::reml::assembly::InnerAssembly {
-        log_likelihood: plain.log_likelihood,
-        penalty_quadratic: plain.penalty_quadratic,
-        beta: plain.beta,
-        n_observations: plain.n_observations,
-        hessian_op,
-        mode_response_op: None,
-        penalty_coords: plain.penalty_coords,
-        penalty_logdet: plain.penalty_logdet,
-        dispersion: LAPLACE,
-        rho_curvature_scale: 1.0,
-        hessian_logdet_correction: 0.0,
-        penalty_subspace_trace: None,
-        free_curvature: None,
-        deriv_provider: None,
-        firth: None,
-        nullspace_dim: None,
-        kkt_residual: None,
-        active_constraints: None,
-        cone_normalizer: Some(Arc::new(cone)),
-        ext_coords: Vec::new(),
-        ext_coord_pair_fn: None,
-        rho_ext_pair_fn: None,
-        fixed_drift_deriv: None,
-        contracted_psi_second_order: None,
-    }
-    .build()
-    .unwrap_or_else(|error| panic!("the constrained mode prices its term: {error}"))
+    let solution = InnerSolution { hessian_op, dispersion: LAPLACE, ..fit.at(&SWITCH, beta) };
+    crate::estimate::reml::assembly::InnerAssembly { solution, cone: Some(Arc::new(cone)) }
+        .build()
+        .unwrap_or_else(|error| panic!("the constrained mode prices its term: {error}"))
 }
 
 /// gam#3209: a penalty of strength `e³¹` along no axis leaves the constrained term's
