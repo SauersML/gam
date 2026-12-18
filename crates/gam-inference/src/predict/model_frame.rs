@@ -16,7 +16,8 @@ use gam_terms::inference::formula_dsl::formula_response_column;
 use ndarray::{Array1, Axis};
 
 use crate::predict::input::build_predict_input_for_model;
-use crate::predict::{AffineDesign, affine_design_unavailable_reason};
+use crate::predict::AffineDesign;
+use crate::predict::affine_design::fitted_standard_affine_design;
 
 fn needed_columns(model: &FittedModel) -> Result<BTreeSet<String>, WorkflowError> {
     Ok(model.prediction_required_columns().map_err(FitFailure::input)?)
@@ -217,19 +218,22 @@ fn project_columns(
 }
 
 /// The model's affine predictor design at the rows of a frame already projected onto
-/// its schema ([`project_to_model_schema`]). Which fitted models have no affine
-/// coefficient frame, and the wording of that refusal, is decided before any row is
-/// built ([`affine_design_unavailable_reason`]).
+/// its schema ([`project_to_model_schema`]).
 pub fn affine_design_for_model_frame(
     model: &FittedModel,
     dataset: &EncodedDataset,
-) -> Result<AffineDesign, String> {
-    if let Some(reason) = affine_design_unavailable_reason(model)? {
-        return Err(reason);
+) -> Result<AffineDesign, WorkflowError> {
+    let class = model.predict_model_class();
+    if class != PredictModelClass::Standard {
+        return Err(format!(
+            "design_matrix supports standard GAM models; got '{}'. For other classes use \
+             Model.predict, whose saved predictor can contain multiple coupled parameter surfaces.",
+            class.name()
+        )
+        .into());
     }
     let col_map = dataset.column_map();
-    let offset = resolve_offset_column(dataset, &col_map, model.offset_column.as_deref())
-        .map_err(|error| error.to_string())?;
+    let offset = resolve_offset_column(dataset, &col_map, model.offset_column.as_deref())?;
     let offset_noise = Array1::zeros(dataset.values.nrows());
     let input = build_predict_input_for_model(
         model,
@@ -240,7 +244,7 @@ pub fn affine_design_for_model_frame(
         &offset_noise,
         false,
     )?;
-    crate::predict::fitted_standard_affine_design(model, &input)
+    fitted_standard_affine_design(model, &input)
 }
 
 #[cfg(test)]
