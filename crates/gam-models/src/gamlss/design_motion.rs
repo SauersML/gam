@@ -158,31 +158,13 @@ impl<const K: usize, F: ChannelRowFamily<K>> DesignMotionWorkspace<K, F> {
     }
 
     fn channels(&self, rows: &LikelihoodRows<F::Row>) -> Channels {
-        let start = |block: usize| -> usize {
-            self.block_states[..block].iter().map(|state| state.beta.len()).sum()
-        };
-        let predictors = self.designs.iter();
-        let predictors = predictors.map(|channel| (start(channel.block), channel.design.clone()));
-        let wiggle = rows.basis.iter();
-        let wiggle = wiggle.map(|basis| (start(F::PREDICTORS), SharedDesign::new(basis.clone())));
-        Channels::reading(predictors.chain(wiggle))
-    }
-
-    /// `term` along the unit vector of every coefficient.
-    fn along_every_axis(
-        channels: &Channels,
-        term: impl Fn(&Array1<f64>) -> Result<Array2<f64>, String> + Sync,
-    ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        let total = channels.coefficient_count();
-        (0..total)
-            .into_par_iter()
-            .map(|axis| {
-                let mut unit = Array1::zeros(total);
-                unit[axis] = 1.0;
-                term(&unit)
-            })
-            .collect::<Result<_, _>>()
-            .map(Some)
+        let mut starts = Vec::with_capacity(self.block_states.len());
+        let mut end = 0;
+        for state in &self.block_states {
+            starts.push(end);
+            end += state.beta.len();
+        }
+        rows.reading(&self.designs, &starts)
     }
 }
 
@@ -236,9 +218,10 @@ impl<const K: usize, F: ChannelRowFamily<K>> ExactNewtonJointPsiWorkspace
         };
         let rows = self.rows(3)?;
         let channels = self.channels(rows);
-        Self::along_every_axis(&channels, |axis| {
+        let along = |axis: &Array1<f64>| {
             channel_rows::hessian_second_drift(&channels, motion, u, axis, &rows.rows)
-        })
+        };
+        channels.along_every_axis(along).map(Some)
     }
 
     fn second_order_hessian_directional_derivative_all_beta_axes(
@@ -255,9 +238,10 @@ impl<const K: usize, F: ChannelRowFamily<K>> ExactNewtonJointPsiWorkspace
         let rows = self.rows(3)?;
         let channels = self.channels(rows);
         let motions = [first, second, &both];
-        Self::along_every_axis(&channels, |axis| {
+        let along = |axis: &Array1<f64>| {
             channel_rows::second_order_drift(&channels, motions, axis, &rows.rows)
-        })
+        };
+        channels.along_every_axis(along).map(Some)
     }
 }
 
