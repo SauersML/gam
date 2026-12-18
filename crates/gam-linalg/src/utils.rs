@@ -1845,6 +1845,8 @@ mod tests {
         boundary_hit_step_fraction, solve_spd_pcg_with_info,
         solve_spd_pcg_with_info_into, splitmix64, splitmix64_hash,
     };
+    use crate::faer_ndarray::FaerCholesky;
+    use faer::Side;
     use ndarray::{Array1, array};
 
     /// Pin the canonical SplitMix64 stream to Vigna's reference sequence so the
