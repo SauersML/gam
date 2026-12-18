@@ -18,8 +18,8 @@ use gam::solver::constrained_gaussian_reml::{
 use gam::solver::estimate::EstimationError;
 use gam::solver::gaussian_reml::{
     GaussianRemlBackwardResult, GaussianRemlMultiResult,
-    gaussian_reml_blocks_orthogonal_shared_scale, gaussian_reml_fit_blocks_backward_analytic,
-    gaussian_reml_fit_blocks_exact, gaussian_reml_multi_closed_form_backward,
+    gaussian_reml_fit_blocks_backward_analytic, gaussian_reml_fit_blocks_exact,
+    gaussian_reml_multi_closed_form_backward,
 };
 use gam::solver::pirls::LinearInequalityConstraints;
 use gam::solver::segmented_gaussian_reml::{Gate, SegmentCotangents, SegmentedGaussianReml};
@@ -35,7 +35,6 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(gaussian_reml_fit_batched, module)?)?;
     module.add_function(wrap_pyfunction!(gaussian_reml_fit_constrained, module)?)?;
     module.add_function(wrap_pyfunction!(gaussian_reml_fit_blocks, module)?)?;
-    module.add_function(wrap_pyfunction!(gaussian_reml_fit_blocks_orthogonal, module)?)?;
     module.add_class::<GaussianRemlState>()?;
     module.add_class::<ConstrainedGaussianRemlState>()?;
     module.add_class::<BlockGaussianRemlState>()?;
@@ -556,37 +555,4 @@ fn arrays(py: Python<'_>, blocks: Vec<Array2<f64>>) -> Vec<Bound<'_, PyArray2<f6
         .into_iter()
         .map(|block| block.into_pyarray(py))
         .collect()
-}
-
-/// See `gamfit.reml.gaussian_reml_fit_blocks_orthogonal`.
-#[pyfunction(signature = (designs, penalties, y, weights = None, init_lambdas = None))]
-fn gaussian_reml_fit_blocks_orthogonal<'py>(
-    py: Python<'py>,
-    designs: Vec<Numbers>,
-    penalties: Vec<Numbers>,
-    y: Numbers,
-    weights: Option<Numbers>,
-    init_lambdas: Option<Numbers>,
-) -> PyResult<Bound<'py, PyDict>> {
-    let designs = matrices(designs, "designs")?;
-    let penalties = matrices(penalties, "penalties")?;
-    let y = y.matrix("y")?;
-    let weights = optional_vector(weights, "weights")?;
-    let start = log_strengths(init_lambdas, "init_lambdas")?;
-    let fit = detach_estimation_result(py, "gaussian_reml_fit_blocks_orthogonal", || {
-        gaussian_reml_blocks_orthogonal_shared_scale(
-            &designs,
-            &penalties,
-            y.view(),
-            weights.as_ref().map(|weights| weights.view()),
-            start.as_deref(),
-        )
-    })?;
-    let out = PyDict::new(py);
-    out.set_item("lambdas", fit.lambdas.into_pyarray(py))?;
-    out.set_item("coefficients", arrays(py, fit.coefficients))?;
-    out.set_item("fitted", fit.fitted.into_pyarray(py))?;
-    out.set_item("reml_score", fit.reml_score)?;
-    out.set_item("edf", fit.edf.into_pyarray(py))?;
-    Ok(out)
 }

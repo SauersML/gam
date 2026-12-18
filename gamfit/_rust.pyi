@@ -50,7 +50,6 @@ __all__ = [
     "gaussian_reml_fit",
     "gaussian_reml_fit_batched",
     "gaussian_reml_fit_blocks",
-    "gaussian_reml_fit_blocks_orthogonal",
     "gaussian_reml_fit_constrained",
     "gaussian_weighted_ridge",
     "gaussian_weighted_ridge_batch",
@@ -307,8 +306,6 @@ def gaussian_reml_fit(x: ArrayLike, y: ArrayLike, penalty: ArrayLike, weights: A
 def gaussian_reml_fit_batched(x: ArrayLike, y: ArrayLike, row_offsets: ArrayLike, penalty: ArrayLike, weights: ArrayLike | None = ..., by: ArrayLike | None = ..., by_start_col: int = ...) -> dict[Any, Any]: ...
 
 def gaussian_reml_fit_blocks(designs: Sequence[ArrayLike], penalties: Sequence[ArrayLike], y: ArrayLike, weights: ArrayLike | None = ..., init_lambdas: ArrayLike | None = ...) -> dict[Any, Any]: ...
-
-def gaussian_reml_fit_blocks_orthogonal(designs: Sequence[ArrayLike], penalties: Sequence[ArrayLike], y: ArrayLike, weights: ArrayLike | None = ..., init_lambdas: ArrayLike | None = ...) -> dict[Any, Any]: ...
 
 def gaussian_reml_fit_constrained(x: ArrayLike, y: ArrayLike, penalty: ArrayLike, a_inequality: ArrayLike, b_inequality: ArrayLike, weights: ArrayLike | None = ...) -> dict[Any, Any]: ...
 

@@ -24,7 +24,6 @@ __all__ = [
     "gaussian_reml_fit",
     "gaussian_reml_fit_batched",
     "gaussian_reml_fit_blocks",
-    "gaussian_reml_fit_blocks_orthogonal",
     "gaussian_reml_fit_constrained",
     "gaussian_weighted_ridge",
     "gaussian_weighted_ridge_batch",
@@ -121,25 +120,6 @@ def gaussian_reml_fit_blocks(
         ``grad_weights``.
     """
     return rust_module().gaussian_reml_fit_blocks(designs, penalties, y, weights, init_lambdas)
-
-
-def gaussian_reml_fit_blocks_orthogonal(
-    designs: Sequence[ArrayLike],
-    penalties: Sequence[ArrayLike],
-    y: ArrayLike,
-    *,
-    weights: ArrayLike | None = None,
-    init_lambdas: ArrayLike | None = None,
-) -> dict[str, Any]:
-    """:func:`gaussian_reml_fit_blocks` for blocks that are orthogonal under ``weights``.
-
-    It solves each block on its own, so it is much faster with many blocks, and it takes several
-    columns in ``y``, which share the smoothing parameters. ``coefficients`` has one array per
-    block, and there is no ``state``.
-    """
-    return rust_module().gaussian_reml_fit_blocks_orthogonal(
-        designs, penalties, y, weights, init_lambdas
-    )
 
 
 def gaussian_reml_fit_constrained(

@@ -185,19 +185,6 @@ def test_a_constraint_that_binds_holds_with_equality() -> None:
     np.testing.assert_allclose(fit["coefficients"][1], 3.0, atol=1e-8)
 
 
-def test_orthogonal_blocks_have_the_fit_of_any_blocks() -> None:
-    basis = np.linalg.qr(np.random.default_rng(2).standard_normal((ROWS, 7)))[0]
-    designs, penalties = [basis[:, :4], basis[:, 4:]], [np.diag([1.0, 2.0, 3.0, 4.0]), np.eye(3)]
-    y = basis @ np.array([2.0, -1.0, 0.5, 0.3, 1.0, -2.0, 0.8]) + 0.05 * _response()[:, 0]
-    joint = reml.gaussian_reml_fit_blocks(designs, penalties, y)
-    apart = reml.gaussian_reml_fit_blocks_orthogonal(designs, penalties, y)
-    np.testing.assert_allclose(
-        np.concatenate(apart["coefficients"]), joint["coefficients"], rtol=1e-5
-    )
-    for name in ("lambdas", "fitted", "reml_score", "edf"):
-        np.testing.assert_allclose(apart[name], joint[name], rtol=1e-5, err_msg=name)
-
-
 def test_a_ridge_fit_solves_its_normal_equations() -> None:
     x, y = np.stack([_design(), _design(0.4)]), np.stack([_response(2)] * 2)
     weights, counts = np.stack([WEIGHTS, WEIGHTS[::-1]]), [ROWS, 30]
