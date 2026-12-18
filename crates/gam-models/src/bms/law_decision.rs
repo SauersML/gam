@@ -437,7 +437,6 @@ pub(crate) fn build_latent_measure_decision(
                         evidence,
                         adequacy: None,
                         residual: None,
-                        uncertified: None,
                     },
                 ));
             }
@@ -466,7 +465,6 @@ pub(crate) fn build_latent_measure_decision(
                         evidence,
                         adequacy: Some(adequacy),
                         residual: None,
-                        uncertified: None,
                     },
                 )
             })

@@ -750,29 +750,15 @@ impl<'a> FitProblem<'a> {
         Ok(Converged { specs: solved.resolved_specs, designs: solved.designs, fit, sigma })
     }
 
-    /// gam#2926: certifies a closed form the adequacy screen chose, by the error it controls. One
-    /// pass over the rows of the converged fit measures each row's intercept under the closed form,
-    /// its anchoring residual `Σ_k w_k Φ(η_k) − π` under the estimated law, and its sampling error.
-    /// Where their excess-KL estimate prefers that law, the fit is solved again on it from these
-    /// coefficients. A declared Gaussian law whose score failed the screen is measured the same way:
-    /// refused when its excess anchoring loss is beyond that measurement's sampling noise at its
-    /// least-favourable null law (gam#2968), and kept otherwise.
+    /// Measures the closed form of the converged fit, where that is due, by the anchoring residual of
+    /// each row under the estimated law, and settles it (gam#2926). `Some` is that law, with these
+    /// coefficients to start from.
     fn certify_closed_form(
         &self,
         converged: &Converged,
         consumed: &mut LatentLawConsumed,
     ) -> Result<Option<PreferredLaw>, FitFailure> {
-        let pending = matches!(
-            &*consumed,
-            LatentLawConsumed::EstimatedGaussianAdequate { residual: None, .. }
-                | LatentLawConsumed::DeclaredGaussian {
-                    adequacy: Some(_),
-                    residual: None,
-                    uncertified: None,
-                    ..
-                }
-        );
-        if !pending {
+        if !consumed.awaits_closed_form_certificate() {
             return Ok(None);
         }
         let law = self.law.certificate_law.as_ref().ok_or_else(|| {
@@ -785,20 +771,10 @@ impl<'a> FitProblem<'a> {
         let states = &converged.fit.block_states;
         let beta_h = family.score_beta(states).map_err(FitFailure::invariant)?;
         let beta_w = family.link_beta(states).map_err(FitFailure::invariant)?;
-        let row_weights = self.weights.as_slice().ok_or_else(|| {
-            FitFailure::invariant("bernoulli marginal-slope: the row weights are not contiguous")
-        })?;
-        // The estimated law was compressed from these weighted scores, so its sampling error scales
-        // with their Kish effective size.
-        let root_effective_n = row_weights.iter().sum::<f64>()
-            / row_weights.iter().map(|w| w * w).sum::<f64>().sqrt();
-        let effective_n = root_effective_n * root_effective_n;
         let residual = self.residual.as_deref();
-        let (rows, noise) = closed_form_certificate_pass(
-            row_weights.len(),
-            row_weights,
+        let measured = closed_form_certificate(
+            self.weights.view(),
             &law.weights,
-            effective_n,
             || Ok(()),
             |_, row| -> Result<[(f64, f64, f64, Vec<f64>); 1], String> {
                 // gam#2985: with a residual block the row anchors on the joint (z, r) law; under the
@@ -827,75 +803,21 @@ impl<'a> FitProblem<'a> {
             },
         )
         .map_err(FitFailure::numerical)?;
-        let certificate =
-            ClosedFormAnchorResidual::from_rows(&rows, &noise, law.nodes.len(), effective_n)
-                .map_err(FitFailure::numerical)?;
-        match consumed {
-            LatentLawConsumed::DeclaredGaussian { adequacy: Some(adequacy), residual, .. } => {
-                let test = noise
-                    .declared_gaussian_loss_test(certificate.residual_energy)
-                    .map_err(FitFailure::numerical)?;
-                if test.refused {
-                    return Err(FitFailure::input(
-                        LatentLawRefusal::DeclaredGaussianAnchoringLoss {
-                            context: CONTEXT.to_string(),
-                            certificate,
-                            test,
-                            adequacy: adequacy.ledger(),
-                        }
-                        .to_string(),
-                    ));
-                }
-                log::debug!(
-                    "[{CONTEXT} latent-z] the declared Gaussian law is fitted although the score \
-                     fails the standard-normal adequacy screen (adequacy ledger, x = statistic / \
-                     bound, x<=1 passed: {}); the declaration's estimated excess anchoring loss at \
-                     the converged fit: {}; {} (gam#2926, gam#2968)",
-                    adequacy.ledger(),
-                    certificate.summary(),
-                    test.summary()
-                );
-                *residual = Some(certificate);
-                Ok(None)
-            }
-            LatentLawConsumed::EstimatedGaussianAdequate { residual, .. }
-                if certificate.closed_form_chosen =>
-            {
-                log::debug!(
-                    "[{CONTEXT} latent-z] the closed form is certified at the converged fit: {} \
-                     (gam#2926)",
-                    certificate.summary()
-                );
-                *residual = Some(certificate);
-                Ok(None)
-            }
-            LatentLawConsumed::EstimatedGaussianAdequate { evidence, adequacy, .. } => {
-                log::debug!(
-                    "[{CONTEXT} latent-z] at the converged closed-form fit the estimated law is \
-                     expected to be the more accurate anchor ({}); re-solving on it from the \
-                     closed-form coefficients (gam#2926)",
-                    certificate.summary()
-                );
-                Ok(Some(PreferredLaw {
-                    decision: LatentMeasureDecision::uncalibrated(
-                        LatentMeasureKind::GlobalEmpirical { grid: law.clone() },
-                        LatentLawConsumed::EstimatedGlobalByResidual {
-                            evidence: evidence.clone(),
-                            adequacy: adequacy.clone(),
-                            residual: certificate,
-                        },
-                    ),
-                    // The closed form reads the score as given; the finite law is solved in its
-                    // standard units.
-                    hints: across_score_axes(
-                        self.coefficients(states),
-                        Some((0.0, 1.0)),
-                        Some(self.standard_units),
-                    ),
-                }))
-            }
-            _ => Ok(None),
-        }
+        let Some(consumed) = consumed.settle_closed_form(CONTEXT, measured, None)? else {
+            return Ok(None);
+        };
+        Ok(Some(PreferredLaw {
+            decision: LatentMeasureDecision::uncalibrated(
+                LatentMeasureKind::GlobalEmpirical { grid: law.clone() },
+                consumed,
+            ),
+            // The closed form reads the score as given; the finite law is solved in its standard units.
+            hints: across_score_axes(
+                self.coefficients(states),
+                Some((0.0, 1.0)),
+                Some(self.standard_units),
+            ),
+        }))
     }
 
     /// gam#2926: certifies the arm a moving law was fitted on against the other arms, by their

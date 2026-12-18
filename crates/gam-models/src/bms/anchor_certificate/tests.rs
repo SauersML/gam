@@ -18,34 +18,9 @@ fn law_of(z: &Array1<f64>) -> EmpiricalZGrid {
     .expect("a law")
 }
 
-/// The pass of a fit over `rows` people of weight one with one anchor each: its target, the scale
-/// of its error, and its probability at a score.
-fn pass<P: Fn(f64) -> f64>(
-    law: &EmpiricalZGrid,
-    rows: usize,
-    anchor: impl Fn(usize) -> (f64, f64, P) + Sync,
-) -> (Vec<(f64, f64, f64, f64)>, AnchorNoiseGram) {
-    let mean = |values: &[f64]| law.weights.iter().zip(values).map(|(w, v)| w * v).sum::<f64>();
-    closed_form_certificate_pass(
-        rows,
-        &vec![1.0; rows],
-        &law.weights,
-        rows as f64,
-        || Ok(()),
-        |_, row| {
-            let (target, scale, probability) = anchor(row);
-            let values: Vec<f64> = law.nodes.iter().map(|&u| probability(u)).collect();
-            let center = mean(&values);
-            let squares: Vec<f64> = values.iter().map(|v| (v - center) * (v - center)).collect();
-            Ok([(center - target, mean(&squares).sqrt(), scale, values)])
-        },
-    )
-    .expect("a pass")
-}
-
-/// The certificate of a Bernoulli fit of slope one whose scores are normal draws through `plant`.
-/// The marginal index `q` of a person is independent of the score, and the anchor is the closed
-/// form's `Φ(√2·q + u)` for the risk `Φ(q)`.
+/// The certificate of a Bernoulli fit of slope one to `rows` people of weight one, whose scores are
+/// normal draws through `plant`. The marginal index `q` of a person is independent of the score, and
+/// the anchor is the closed form's `Φ(√2·q + u)` for the risk `Φ(q)`.
 fn certificate(
     rows: usize,
     seed: u64,
@@ -55,14 +30,23 @@ fn certificate(
     let law = law_of(&Array1::from_shape_simple_fn(rows, || plant(rng.normal())));
     let mut rng = TestRng::new(seed ^ 0xC0FF_EE00);
     let index: Vec<f64> = (0..rows).map(|_| 0.6 * rng.normal()).collect();
-    let (anchors, noise) = pass(&law, rows, |row| {
-        let (q, risk) = (index[row], normal_cdf(index[row]));
-        (risk, risk * (1.0 - risk), move |u: f64| normal_cdf(q * 2.0_f64.sqrt() + u))
-    });
-    let certificate =
-        ClosedFormAnchorResidual::from_rows(&anchors, &noise, law.nodes.len(), rows as f64)
-            .expect("a certificate");
-    (certificate, noise)
+    let mean = |values: &[f64]| law.weights.iter().zip(values).map(|(w, v)| w * v).sum::<f64>();
+    let weights = Array1::<f64>::ones(rows);
+    closed_form_certificate(
+        weights.view(),
+        &law.weights,
+        || Ok(()),
+        |_, row| {
+            let (q, risk) = (index[row], normal_cdf(index[row]));
+            let probabilities: Vec<f64> =
+                law.nodes.iter().map(|&u| normal_cdf(q * 2.0_f64.sqrt() + u)).collect();
+            let center = mean(&probabilities);
+            let squares: Vec<f64> =
+                probabilities.iter().map(|p| (p - center) * (p - center)).collect();
+            Ok([(center - risk, mean(&squares).sqrt(), risk * (1.0 - risk), probabilities)])
+        },
+    )
+    .expect("a certificate")
 }
 
 /// On a Gaussian score the estimated law is preferred no more often than the design says, and a
@@ -116,8 +100,13 @@ fn the_nodes_keep_the_null_law_of_linear_anchors_2926() {
     let even = vec![1.0 / ROWS as f64; ROWS];
     let sample = EmpiricalZGrid::new(sorted, even, "a test").expect("a law");
     let moments = |law: &EmpiricalZGrid| {
-        let linear = |row: usize| (0.0, 1.0, move |u: f64| (1.0 + 0.01 * row as f64) * u);
-        let modes = pass(law, ROWS, linear).1.null_weights().expect("modes");
+        let mut noise = AnchorNoiseGram::new(law.nodes.len());
+        for row in 0..ROWS {
+            let slope = 1.0 + 0.01 * row as f64;
+            let linear: Vec<f64> = law.nodes.iter().map(|u| slope * u).collect();
+            noise.add_anchor(1.0, &law.weights, &linear, ROWS as f64).expect("an anchor");
+        }
+        let modes = noise.null_weights().expect("modes");
         let squares: f64 = modes.iter().map(|mode| mode * mode).sum();
         [modes.iter().sum::<f64>(), squares.sqrt()]
     };

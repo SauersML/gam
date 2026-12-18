@@ -2,6 +2,7 @@
 //! converged fit (gam#2926).
 
 use super::*;
+use crate::fit_orchestration::FitFailure;
 
 /// The closed form's anchoring choice at a converged fit (gam#2926): whichever of
 /// the closed form and the estimated law's own anchor is expected to be the more
@@ -420,11 +421,10 @@ impl DeclaredGaussianLossTest {
 }
 
 impl ClosedFormAnchorResidual {
-    /// Aggregate per-anchor `(residual, standard error, π(1−π), prior weight)`
-    /// beside the anchors' noise Gram on the law's atoms. Anchors whose `π(1−π)` is
-    /// zero carry no probability to anchor and are not measured, and the caller adds
-    /// none of them to `noise`.
-    pub(crate) fn from_rows(
+    /// The certificate from `(residual, standard error, π(1−π), prior weight)` of every anchor and the
+    /// noise Gram of those with a positive weight and `π(1−π)`. The others have no probability to
+    /// anchor and are not measured.
+    fn from_rows(
         rows: &[(f64, f64, f64, f64)],
         noise: &AnchorNoiseGram,
         nodes: usize,
@@ -530,20 +530,21 @@ impl ClosedFormAnchorResidual {
 /// any thread count.
 const CERTIFICATE_ROW_CHUNK: usize = 256;
 
-/// The closed-form certificate's pass over `rows` training rows (gam#2926):
-/// `measure(workspace, row)` gives the row's `K` anchors as `(residual, law sd,
-/// π(1−π), probabilities at the law's atoms)`. Each becomes a
-/// [`ClosedFormAnchorResidual::from_rows`] row `(residual, law sd/√n_eff, π(1−π),
-/// weight)`, and each measured one (positive weight and `π(1−π)`) a term of the
-/// anchors' [`AnchorNoiseGram`]. `init` builds one workspace per chunk.
-pub(crate) fn closed_form_certificate_pass<const K: usize, W>(
-    rows: usize,
-    row_weights: &[f64],
+/// Measures the closed form on the training rows of a converged fit (gam#2926).
+///
+/// `measure(workspace, row)` gives the row's `K` anchors as `(residual, law sd, π(1−π), probabilities
+/// at the law's atoms)`, and `init` builds one workspace per chunk. The law was compressed from the
+/// weighted scores, so its sampling error is `law sd/√n_eff` at their Kish effective size `n_eff`.
+pub(crate) fn closed_form_certificate<const K: usize, W>(
+    row_weights: ArrayView1<'_, f64>,
     law_weights: &[f64],
-    effective_n: f64,
     init: impl Fn() -> Result<W, String> + Sync,
     measure: impl Fn(&mut W, usize) -> Result<[(f64, f64, f64, Vec<f64>); K], String> + Sync,
-) -> Result<(Vec<(f64, f64, f64, f64)>, AnchorNoiseGram), String> {
+) -> Result<(ClosedFormAnchorResidual, AnchorNoiseGram), String> {
+    let rows = row_weights.len();
+    let root_effective_n =
+        row_weights.iter().sum::<f64>() / row_weights.iter().map(|w| w * w).sum::<f64>().sqrt();
+    let effective_n = root_effective_n * root_effective_n;
     let root_n = effective_n.sqrt();
     let atoms = law_weights.len();
     let partials = (0..rows.div_ceil(CERTIFICATE_ROW_CHUNK))
@@ -572,7 +573,94 @@ pub(crate) fn closed_form_certificate_pass<const K: usize, W>(
         measured.extend(chunk);
         noise.merge(&gram);
     }
-    Ok((measured, noise))
+    let certificate =
+        ClosedFormAnchorResidual::from_rows(&measured, &noise, atoms, effective_n)?;
+    Ok((certificate, noise))
+}
+
+impl LatentLawConsumed {
+    /// Whether the closed form is still to be measured at the converged fit: the default's, and a
+    /// declared one whose score failed the adequacy screen.
+    pub(crate) fn awaits_closed_form_certificate(&self) -> bool {
+        matches!(
+            self,
+            Self::EstimatedGaussianAdequate { residual: None, .. }
+                | Self::DeclaredGaussian { adequacy: Some(_), residual: None, .. }
+        )
+    }
+
+    /// Settles a closed form by what [`closed_form_certificate`] measured (gam#2926).
+    ///
+    /// A declaration is refused when its excess loss is beyond the measurement's noise at the least
+    /// favourable null law (gam#2968), and kept otherwise. The default keeps the closed form that the
+    /// certificate chose; where it chose the estimated law, `Some` is the record of the fit to solve on
+    /// that law, or `no_finite_law` says why this kernel can't and the closed form stays uncertified.
+    pub(crate) fn settle_closed_form(
+        &mut self,
+        context: &str,
+        (certificate, noise): (ClosedFormAnchorResidual, AnchorNoiseGram),
+        no_finite_law: Option<&str>,
+    ) -> Result<Option<Self>, FitFailure> {
+        log::debug!(
+            "[{context} latent-z] the closed form at the converged fit: {} (gam#2926)",
+            certificate.summary()
+        );
+        match self {
+            Self::DeclaredGaussian { adequacy: Some(adequacy), residual, .. } => {
+                let test = noise
+                    .declared_gaussian_loss_test(certificate.residual_energy)
+                    .map_err(FitFailure::numerical)?;
+                let adequacy = adequacy.ledger();
+                if test.refused {
+                    return Err(FitFailure::input(
+                        LatentLawRefusal::DeclaredGaussianAnchoringLoss {
+                            context: context.to_string(),
+                            certificate,
+                            test,
+                            adequacy,
+                        }
+                        .to_string(),
+                    ));
+                }
+                log::debug!(
+                    "[{context} latent-z] the declared Gaussian law is kept although the score fails \
+                     the standard-normal adequacy screen (statistic / bound, at most 1 passes: \
+                     {adequacy}); {} (gam#2968)",
+                    test.summary()
+                );
+                *residual = Some(certificate);
+                Ok(None)
+            }
+            Self::EstimatedGaussianAdequate { residual, .. } if certificate.closed_form_chosen => {
+                *residual = Some(certificate);
+                Ok(None)
+            }
+            Self::EstimatedGaussianAdequate { evidence, adequacy, .. } => {
+                let (evidence, adequacy) = (evidence.clone(), adequacy.clone());
+                let Some(reason) = no_finite_law else {
+                    return Ok(Some(Self::EstimatedGlobalByResidual {
+                        evidence,
+                        adequacy,
+                        residual: certificate,
+                    }));
+                };
+                let missing = format!(
+                    "at the converged closed-form fit the estimated law is expected to be the more \
+                     accurate anchor ({}), and nothing on this configuration can re-solve on it: \
+                     {reason}",
+                    certificate.summary()
+                );
+                *self = Self::GaussianUncertified {
+                    evidence,
+                    adequacy: Some(adequacy),
+                    certificate: Some(certificate),
+                    missing,
+                };
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
 }
 
 #[cfg(test)]
