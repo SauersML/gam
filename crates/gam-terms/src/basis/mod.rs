@@ -28,6 +28,7 @@ mod bspline_eval;
 mod bspline_rows;
 mod center_selection;
 mod cubic_regression;
+mod curve;
 mod curve_penalties;
 mod derivative_penalty;
 mod duchon_kernel;
@@ -96,6 +97,7 @@ pub(crate) use bspline_rows::{
 pub(crate) use center_selection::*;
 pub use cubic_regression::CubicRegressionBasis;
 pub(crate) use cubic_regression::natural_cubic_chart;
+pub use curve::CurveFunctions;
 pub(crate) use curve_penalties::{CurvePenalties, with_placed_curve_ridge};
 pub use derivative_penalty::*;
 pub use duchon_kernel::*;

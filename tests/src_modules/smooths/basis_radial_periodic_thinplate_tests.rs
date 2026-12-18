@@ -46,10 +46,9 @@ fn test_thin_plate_kernel_matches_dimensionspecific_forms() {
 /// and `φ = (e_p − e₁)/(b − a)` is read off the knot vector without evaluating the
 /// basis.
 fn assert_ridge_range_is_mean_slope(result: &BasisBuildResult, label: &str) {
-    let BasisMetadata::BSpline1D {
-        knots,
+    let BasisMetadata::Curve {
+        functions: CurveFunctions::Open { knots, degree },
         identifiability_transform: Some(transform),
-        degree: Some(degree),
         ..
     } = &result.metadata
     else {

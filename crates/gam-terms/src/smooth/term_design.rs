@@ -716,21 +716,24 @@ fn smooth_term_first_derivative_block(
         )));
     }
 
-    let (knots, degree, transform, periodic, anchor_offset_coeffs) = match &term_value.metadata {
-        BasisMetadata::BSpline1D {
-            knots,
-            degree,
+    let (knots, degree, transform, anchor_offset_coeffs) = match &term_value.metadata {
+        BasisMetadata::Curve {
+            functions: CurveFunctions::Open { knots, degree },
             identifiability_transform,
-            periodic,
             anchor_offset_coeffs,
-            ..
         } => (
             knots,
             *degree,
             identifiability_transform.as_ref(),
-            periodic,
             anchor_offset_coeffs.as_ref(),
         ),
+        BasisMetadata::Curve { functions: CurveFunctions::Periodic { .. }, .. } => {
+            return Err(BasisError::InvalidInput(format!(
+                "analytic average-derivative design does not support periodic/cyclic B-spline \
+                 term '{}'",
+                termspec.name
+            )));
+        }
         other => {
             return Err(BasisError::InvalidInput(format!(
                 "analytic average-derivative design expected B-spline metadata for term '{}', \
@@ -739,19 +742,6 @@ fn smooth_term_first_derivative_block(
             )));
         }
     };
-    if periodic.is_some() {
-        return Err(BasisError::InvalidInput(format!(
-            "analytic average-derivative design does not support periodic/cyclic B-spline \
-             term '{}'",
-            termspec.name
-        )));
-    }
-    let degree = degree.ok_or_else(|| {
-        BasisError::InvalidInput(format!(
-            "B-spline term '{}' metadata is missing its effective degree",
-            termspec.name
-        ))
-    })?;
 
     // Raw B-spline basis FIRST DERIVATIVE on the frozen knot geometry.
     let (deriv_basis_arc, _) = crate::basis::create_basis::<crate::basis::Dense>(
@@ -1799,8 +1789,7 @@ pub(crate) fn with_replaced_identifiability_transform(
 /// Where a basis keeps its chart. A kind without one is listed, so a new kind has to answer.
 pub(super) fn chart_slot(metadata: &mut BasisMetadata) -> Option<&mut Option<Array2<f64>>> {
     match metadata {
-        BasisMetadata::BSpline1D { identifiability_transform: chart, .. }
-        | BasisMetadata::CubicRegression1D { identifiability_transform: chart, .. }
+        BasisMetadata::Curve { identifiability_transform: chart, .. }
         | BasisMetadata::ThinPlate { identifiability_transform: chart, .. }
         | BasisMetadata::Matern { identifiability_transform: chart, .. }
         | BasisMetadata::Duchon { identifiability_transform: chart, .. }

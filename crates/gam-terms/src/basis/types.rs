@@ -828,19 +828,13 @@ impl DuchonOperatorPenaltySpec {
 /// What a built basis must remember, so that a prediction builds the same one.
 #[derive(Debug, Clone)]
 pub enum BasisMetadata {
-    BSpline1D {
-        knots: Array1<f64>,
+    /// A smooth of one covariate.
+    Curve {
+        functions: CurveFunctions,
         identifiability_transform: Option<Array2<f64>>,
-        periodic: Option<(f64, f64, usize)>,
-        /// The degree on `knots`; `None` stands for that of the `BSplineBasisSpec`.
-        degree: Option<usize>,
         /// The coefficients `β_p` of the fixed offset `B(x)·β_p` that an end with a value other
         /// than zero needs beside its design `B(x)·Z` (#2297).
         anchor_offset_coeffs: Option<Array1<f64>>,
-    },
-    CubicRegression1D {
-        knots: Array1<f64>,
-        identifiability_transform: Option<Array2<f64>>,
     },
     ThinPlate {
         /// In the STANDARDIZED frame, `x / input_scale`.
@@ -909,20 +903,14 @@ pub enum BasisMetadata {
     },
     TensorBSpline {
         feature_cols: Vec<usize>,
-        knots: Vec<Array1<f64>>,
-        degrees: Vec<usize>,
-        periods: Vec<Option<f64>>,
-        /// Which margins are natural cubic regression splines (`bs="cr"`) and not B-splines.
-        is_cr: Vec<bool>,
+        margins: Vec<CurveFunctions>,
         identifiability_transform: Option<Array2<f64>>,
     },
-    /// The B-spline and the levels of `s(x, g, bs="fs"|"sz")`.
+    /// The functions of each curve and the levels of `s(x, g, bs="fs"|"sz")`.
     FactorSmooth {
         feature_col: usize,
         group_col: usize,
-        knots: Array1<f64>,
-        degree: usize,
-        periodic: Option<(f64, f64, usize)>,
+        functions: CurveFunctions,
         group_levels: Vec<u64>,
     },
 }

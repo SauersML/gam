@@ -11,10 +11,9 @@
 
 use super::*;
 use crate::basis::{
-    CanonicalPenaltyBlock, OneDimensionalBoundary, analyze_penalty_block, bspline_function_gram,
-    charted_design, constructive_ridge_from_null_metric_factor, cubic_regression_function_gram,
-    cyclic_bspline_derivative_penalty_factor, periodic_bspline_function_gram,
-    sum_to_zero_transform,
+    CanonicalPenaltyBlock, CurveFunctions, OneDimensionalBoundary, analyze_penalty_block,
+    charted_design, constructive_ridge_from_null_metric_factor,
+    cyclic_bspline_derivative_penalty_factor, sum_to_zero_transform,
 };
 use faer::Side;
 use faer::sparse::SparseRowMat;
@@ -34,13 +33,7 @@ struct TensorMargin {
     roughness_scale: f64,
     /// `G = ∫ b(t) b(t)ᵀ dt`.
     gram: Array2<f64>,
-    /// The knots of a B-spline, the places whose values are the coefficients of a natural cubic
-    /// spline (#1074), or the first and last place and all between them on a circle.
-    knots: Array1<f64>,
-    degree: usize,
-    is_cr: bool,
-    /// Set for every margin on a circle, so that a prediction wraps as the fit did.
-    period: Option<f64>,
+    functions: CurveFunctions,
 }
 
 impl TensorMargin {
@@ -53,14 +46,8 @@ impl TensorMargin {
         let mut spec = spec.clone();
         // The chart of the product decides what is identifiable. A margin keeps all its columns.
         spec.identifiability = BSplineIdentifiability::None;
-        let circle = match spec.knotspec {
-            BSplineKnotSpec::PeriodicUniform { data_range, num_basis, .. } => {
-                Some((data_range, num_basis))
-            }
-            _ => None,
-        };
         if let Some(period) = declared_period
-            && circle.is_none()
+            && !matches!(spec.knotspec, BSplineKnotSpec::PeriodicUniform { .. })
             && spec.boundary.period().is_none()
         {
             let BSplineKnotSpec::Generate { data_range: (start, _), .. } = spec.knotspec else {
@@ -79,38 +66,27 @@ impl TensorMargin {
         }
 
         let built = build_bspline_basis_1d(x, &spec)?;
-        let (knots, degree, is_cr, periodic) = match built.metadata {
-            BasisMetadata::BSpline1D { knots, periodic, degree, .. } => {
-                (knots, degree.unwrap_or(spec.degree), false, periodic)
-            }
-            BasisMetadata::CubicRegression1D { knots, .. } => (knots, spec.degree, true, None),
-            _ => crate::bail_invalid_basis!(
-                "internal: margin {dim} of a tensor smooth is neither a B-spline nor a natural \
-                 cubic spline"
-            ),
+        let BasisMetadata::Curve { functions, .. } = built.metadata else {
+            crate::bail_invalid_basis!("internal: margin {dim} of a tensor smooth is no curve");
         };
-        let gram = match periodic {
-            Some((start, period, sites)) => {
-                periodic_bspline_function_gram(start, start + period, degree, sites)?
-            }
-            None if is_cr => cubic_regression_function_gram(&knots)?,
-            None => bspline_function_gram(&knots, degree)?,
-        };
-        let roughness = match periodic {
+        let gram = functions.mass()?;
+        let roughness = match functions {
             // The plain `∮ (f^(m))²`, and not the harmonic roughness of a smooth on a circle.
             // That one leaves the fundamental wave free and says so in a structural frame. A
             // product reads what is free from the matrix, so the wave times what the other
             // margins leave free would be held by the error of the spline alone.
-            Some((_, period, sites)) => ConstructiveQuadratic::from_energy_factor(
-                cyclic_bspline_derivative_penalty_factor(
-                    degree,
-                    sites,
-                    period,
-                    spec.penalty_order,
-                )?,
-                "roughness of a periodic tensor margin",
-            )?,
-            None => built
+            CurveFunctions::Periodic { range: (start, end), degree, count } => {
+                ConstructiveQuadratic::from_energy_factor(
+                    cyclic_bspline_derivative_penalty_factor(
+                        degree,
+                        count,
+                        end - start,
+                        spec.penalty_order,
+                    )?,
+                    "roughness of a periodic tensor margin",
+                )?
+            }
+            _ => built
                 .active_penalties
                 .first()
                 .ok_or_else(|| {
@@ -130,26 +106,7 @@ impl TensorMargin {
             );
         }
         let (roughness, roughness_scale) = roughness.normalized();
-
-        let (knots, period) = match (circle, periodic) {
-            (Some(((start, end), sites)), _) => {
-                (Array1::linspace(start, end, sites), Some(end - start))
-            }
-            (None, Some((start, period, sites))) if declared_period.is_some() => {
-                (Array1::linspace(start, start + period, sites), declared_period)
-            }
-            _ => (knots, declared_period),
-        };
-        Ok(Self {
-            design: built.design,
-            roughness,
-            roughness_scale,
-            gram,
-            knots,
-            degree,
-            is_cr,
-            period,
-        })
+        Ok(Self { design: built.design, roughness, roughness_scale, gram, functions })
     }
 
     /// Split the margin's functions into those its roughness leaves free and the rest.
@@ -769,10 +726,7 @@ pub(super) fn build_tensor_bspline_basis(
         dropped_penalties: filtered.dropped,
         metadata: BasisMetadata::TensorBSpline {
             feature_cols: feature_cols.to_vec(),
-            degrees: margins.iter().map(|margin| margin.degree).collect(),
-            periods: margins.iter().map(|margin| margin.period).collect(),
-            is_cr: margins.iter().map(|margin| margin.is_cr).collect(),
-            knots: margins.into_iter().map(|margin| margin.knots).collect(),
+            margins: margins.into_iter().map(|margin| margin.functions).collect(),
             identifiability_transform: chart,
         },
     })
