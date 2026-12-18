@@ -29,6 +29,7 @@ pub mod fit_orchestration;
 pub mod fit_request;
 pub mod report;
 pub mod response_geometry;
+pub(crate) mod saved_prior;
 
 pub mod bernoulli_link;
 pub mod block_layout;
