@@ -27,10 +27,11 @@ use rayon::prelude::*;
 ///   same penalty order (checked on the realized, frozen knots and centers,
 ///   not on the request), so the evidence difference is a Bayes factor between
 ///   two smoothing priors on nested spaces rather than a difference of two
-///   unrelated improper-prior normalizers. The penalties of a tensor are integrals
-///   of the surface, whatever its knots, so its two sizes have priors of one kind without
-///   being nested: they only have to cover the same ranges with the same penalties and
-///   null space ([`gam_terms::smooth::realized_basis_nests`]);
+///   unrelated improper-prior normalizers. The penalties of a curve or a tensor are integrals
+///   of the curve or surface, whatever its knots, so its two sizes have priors of one kind
+///   without being nested: they only have to cover the same ranges with the same penalties and
+///   null space ([`gam_terms::smooth::realized_basis_nests`]). So a curve on the fullest
+///   intervals can change to fewer even knots;
 /// * the candidate's ceiling lies below the incumbent's floor
 ///   ([`CriterionBounds`]), both at the scale that the rows show
 ///   ([`certified_gain`]); a difference inside their errors is not evidence
@@ -236,9 +237,9 @@ fn certified_refinement(
                     None,
                 ));
             };
-            // Evidence is compared only between truly nested bases. A realized
+            // Evidence is compared only where `realized_basis_nests` allows it. A realized
             // refinement that is not nested (farthest-point tie orbits capped
-            // differently, a knot that moved) is never compared, and its terms
+            // differently, a range that moved) is never compared, and its terms
             // are closed: there is no valid evidence statement about them.
             let not_nested =
                 non_nested_refinements(current_standard, candidate_standard, &attempt)?;
@@ -949,7 +950,10 @@ fn open_term(
         gam_terms::smooth::adaptive_resolution_width(basis, values, resolution)
     };
     let limit = match (&current, &support) {
-        (AdaptiveResolution::InternalKnots(now), AdaptiveResolution::InternalKnots(most)) => {
+        (
+            AdaptiveResolution::InternalKnots(now) | AdaptiveResolution::EvenKnots(now),
+            AdaptiveResolution::InternalKnots(most),
+        ) => {
             // A knot adds a coefficient to the curve of every group of an `fs` smooth.
             let more = width(&AdaptiveResolution::InternalKnots(now + 1));
             let each = more.saturating_sub(width(&current)).max(1);
@@ -1162,7 +1166,7 @@ mod adaptive_spatial_resolution_tests {
 
     fn width(resolution: &AdaptiveResolution) -> usize {
         match resolution {
-            AdaptiveResolution::InternalKnots(k) => k + 4,
+            AdaptiveResolution::InternalKnots(k) | AdaptiveResolution::EvenKnots(k) => k + 4,
             AdaptiveResolution::Centers(c) | AdaptiveResolution::PeriodicBasis(c) => *c,
             AdaptiveResolution::HarmonicDegree(l) => l * (l + 2),
             AdaptiveResolution::TensorIntervals(m) => m.iter().map(|m| m + 1).product(),
@@ -1205,10 +1209,7 @@ mod adaptive_spatial_resolution_tests {
             let found = adaptive_refinements(fit, &data, &mut [open], &mut Vec::new());
             found.expect("a matching term list").pop()
         };
-        let knots = |resolution: &AdaptiveResolution| match resolution {
-            AdaptiveResolution::InternalKnots(knots) => *knots,
-            _ => 0,
-        };
+        let knots = |resolution: &AdaptiveResolution| resolution.scalar().unwrap_or(0);
         let first = ask(usize::MAX).expect("the tone needs a larger basis");
         let (current, declined) = (knots(&first.current), knots(&first.proposed));
         let next_level = gam_terms::basis::refined_internal_knots(current);

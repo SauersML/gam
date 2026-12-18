@@ -181,6 +181,9 @@ pub enum BSplineKnotPlacement {
     /// bulk coarse. An interval that holds one value is never split, because a knot there separates
     /// nothing. `K` can reach `u − degree − 1` for `u` distinct values: `K + 1` intervals always
     /// leave one that holds two.
+    ///
+    /// A thin tail gets its knots last. A smooth that bends there changes to [`Self::Uniform`] when
+    /// it grows, if fewer even knots do.
     Fullest,
 }
 

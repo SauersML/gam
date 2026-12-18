@@ -146,7 +146,9 @@
 - **The knots of `s(x)` without a size go where the rows are.** The first ones were spread evenly over
   the range, so a skewed variable had nearly all of them in its thin tail, and the fit had to try many
   larger sizes. Now each knot splits the interval that holds the most different values. Evenly spread
-  data get almost the same knots as before. `knot_placement=uniform` now keeps even knots at every size.
+  data get almost the same knots as before. A curve that bends in the thin tail as well would need very
+  many of them, so a smooth that grows takes even knots where fewer of those do as well.
+  `knot_placement=uniform` now keeps even knots at every size.
 
 - **A learned link beside smooths of default size is no longer fitted several times over.** The whole
   model was fitted again for every size that a smooth might need, and once more at the size chosen.
