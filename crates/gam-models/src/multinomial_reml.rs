@@ -64,8 +64,8 @@ use crate::block_layout::block_count::validate_block_count;
 use crate::custom_family::{
     AdditiveBlockJacobian, BlockEffectiveJacobian, BlockWorkingSet, CustomFamily,
     ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, FamilyEvaluation,
-    FamilyLinearizationState, GradientAccumulation, ParameterBlockSpec, ParameterBlockState,
-    PenaltyMatrix,
+    FamilyLinearizationState, GradientAccumulation, JeffreysRotatedFirstDerivative,
+    JeffreysThirdInformationDerivative, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix,
 };
 use crate::vector_response::{
     MultinomialLogitLikelihood, validate_multinomial_simplex,
@@ -78,7 +78,7 @@ use gam_problem::{HyperOperator, PseudoLogdetMode};
 use gam_solve::pirls::dense_block_xtwx;
 use ndarray::{Array1, Array2, Array3, ArrayView2};
 use rayon::prelude::*;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 #[inline]
 fn multinomial_stable_shift(eta: &[f64]) -> f64 {
@@ -1022,28 +1022,6 @@ pub struct MultinomialFamily {
     /// Cached likelihood evaluator. Constructed once with the same row
     /// weights as `weights` and reused across every `evaluate` call.
     likelihood: MultinomialLogitLikelihood,
-    /// Memo for the FULL set of canonical-axis joint-Hessian directional
-    /// derivatives `{ Hdot[e_k] }_{k=0..(K-1)·P}` at one frozen `β`.
-    ///
-    /// The Tier-B Jeffreys/Firth term drives the inner
-    /// loop `for k in 0..p { hessian_dir(e_k) }`, calling
-    /// [`Self::exact_newton_joint_hessian_directional_derivative`] once PER
-    /// canonical axis at the SAME `block_states`. Each call independently
-    /// recomputed the full `(N,K)` softmax and re-formed a generic
-    /// `dense_block_xtwx` Gram — `O(p)` redundant softmax passes per term, and
-    /// the term itself is rebuilt at every accepted inner-Newton β and every
-    /// outer LAML eval (#715/#722/#753: the multinomial Firth grind). This memo
-    /// assembles the WHOLE axis set in one softmax pass the first time an axis
-    /// is requested at a given β, then serves every subsequent axis (the rest of
-    /// that Jeffreys loop) from the cache. Keyed on an η fingerprint so a moved
-    /// β recomputes; a single-slot cache suffices because the Jeffreys loop
-    /// requests all `p` axes consecutively before β changes.
-    ///
-    /// `Arc<Mutex<…>>` (interior mutability) because the family is shared
-    /// `&self` and `Clone`; the per-axis derivative is a pure function of the
-    /// frozen `β`, so a stale clone simply recomputes — never returns a wrong
-    /// value. Cheap clones share the slot.
-    axis_derivative_cache: Arc<Mutex<Option<AxisDerivativeCache>>>,
     /// Whether this family instance contributes the full-span Jeffreys/Firth
     /// correction to the coupled custom-family solve.
     ///
@@ -1085,47 +1063,6 @@ pub struct MultinomialFamily {
     /// `Arc` because the family is cloned per homotopy waypoint and per outer
     /// evaluation, and this basis never changes within a fit.
     joint_jeffreys_span: Option<Arc<Array2<f64>>>,
-}
-
-/// One frozen-`β` snapshot of every canonical-axis joint-Hessian directional
-/// derivative, shared across the `p` sequential per-axis requests the Tier-B
-/// Jeffreys loop makes at that `β` (see [`MultinomialFamily::axis_derivative_cache`]).
-#[derive(Clone, Debug)]
-struct AxisDerivativeCache {
-    /// Fingerprint of the stacked per-class `η` the derivatives were built at.
-    eta_key: EtaFingerprint,
-    /// `Hdot[e_k]` for every canonical axis `k = a·P + i`, laid out in the same
-    /// output-major flat order as the joint Hessian.
-    derivatives: Vec<Array2<f64>>,
-}
-
-/// Cheap, exact fingerprint of a stacked `(N, M)` η matrix: its raw `f64` bit
-/// patterns hashed. Two identical `β` snapshots produce identical η bit-for-bit
-/// (the Jeffreys loop never perturbs β between axis requests), so this keys the
-/// single-slot axis-derivative memo without storing the whole η.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct EtaFingerprint {
-    rows: usize,
-    cols: usize,
-    hash: u64,
-}
-
-impl EtaFingerprint {
-    fn of(eta: ArrayView2<'_, f64>) -> Self {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        let (rows, cols) = eta.dim();
-        rows.hash(&mut hasher);
-        cols.hash(&mut hasher);
-        for &v in eta.iter() {
-            v.to_bits().hash(&mut hasher);
-        }
-        EtaFingerprint {
-            rows,
-            cols,
-            hash: hasher.finish(),
-        }
-    }
 }
 
 impl MultinomialFamily {
@@ -2000,8 +1937,7 @@ impl MultinomialFamily {
     /// Per-row `M×M` first-directional Fisher jet `Ĵ[row]` from frozen row
     /// probabilities (issue #932 matrix-free port).
     ///
-    /// This is the *un-scattered* kernel of
-    /// `assemble_directional_derivatives_from_probs`: it returns the
+    /// Returns the
     /// per-row `M×M` block `Ĵ[row,a,b]` such that the dense directional
     /// derivative is exactly `B_d[(a,i),(b,j)] = Σ_row Ĵ[row,a,b]·X[row,i]·X[row,j]`.
     /// Its derivative arithmetic comes from [`softmax_fisher_perturbation`], the
@@ -2063,11 +1999,8 @@ impl MultinomialFamily {
     }
 
     /// Per-row `M×M` second-directional Fisher jet from frozen row probabilities
-    /// (issue #932 matrix-free port). The un-scattered kernel of
-    /// `assemble_second_directional_derivatives_from_probs`, with
-    /// per-row arithmetic byte-identical to the dense assembly so the
-    /// matrix-free `Fᵀ B_{uv} F` projection matches the dense path up to row-sum
-    /// associativity.
+    /// (issue #932 matrix-free port), the second-order sibling of
+    /// [`Self::directional_fisher_jet_rows`].
     fn second_directional_fisher_jet_rows(
         &self,
         probs_full: ArrayView2<'_, f64>,
@@ -2321,160 +2254,8 @@ impl MultinomialFamily {
             .map_err(|error| format!("multinomial contracted Fisher trace Hessian: {error}"))
     }
 
-    /// Materialize every canonical-axis derivative from its row-local
-    /// `M × M` Fisher kernel using one third-moment GEMM per active class.
-    ///
-    /// For a fixed moving class `a`, every requested axis has the form
-    ///
-    /// ```text
-    /// D H[e_(a,k)]_(c,i),(d,j)
-    ///   = Σ_r J_a[r,c,d] X[r,k] X[r,i] X[r,j].
-    /// ```
-    ///
-    /// The previous axis-parallel implementation evaluated that scalar nest
-    /// literally, performing `M·P` bounds-checked `O(N·M²·P²)` sweeps. The
-    /// arithmetic is a single matrix product after forming the row quadratics:
-    ///
-    /// ```text
-    /// Q_a[r,(c,d,i,j)] = J_a[r,c,d] X[r,i] X[r,j]
-    /// T_a = Xᵀ Q_a.
-    /// ```
-    ///
-    /// `T_a[k,(c,d,i,j)]` is exactly the requested entry. This retains the full
-    /// derivative object—no approximation or contraction—but routes its
-    /// unavoidable third-moment work through the repository's SIMD/parallel
-    /// matrix kernel. Peak scratch is `N·M²·P²` doubles, reused across `a`;
-    /// the returned `M·P` matrices already require `M·P·(M·P)²` doubles.
-    fn assemble_all_axis_derivatives_from_row_kernel(
-        &self,
-        mut fill_row_kernel: impl FnMut(usize, usize, &mut [f64]),
-    ) -> Vec<Array2<f64>> {
-        let n = self.weights.len();
-        let p = self.design.ncols();
-        let m = self.active_classes();
-        let dim = m * p;
-        let p_squared = p * p;
-        let kernel_columns = m * m * p_squared;
-        let design = self
-            .design
-            .as_slice()
-            .expect("multinomial design is contiguous");
-        let mut row_quadratics = Array2::<f64>::zeros((n, kernel_columns));
-        let mut axes = Vec::with_capacity(dim);
-        let mut row_kernel = vec![0.0_f64; m * m];
-
-        for moving_class in 0..m {
-            row_quadratics.fill(0.0);
-            let quadratics = row_quadratics
-                .as_slice_mut()
-                .expect("row-quadratic workspace is contiguous");
-            for row in 0..n {
-                if self.weights[row] == 0.0 {
-                    continue;
-                }
-                fill_row_kernel(row, moving_class, &mut row_kernel);
-                let x = &design[row * p..(row + 1) * p];
-                let output = &mut quadratics[row * kernel_columns..(row + 1) * kernel_columns];
-                for (class_pair, &kernel) in row_kernel.iter().enumerate() {
-                    let block = &mut output[class_pair * p_squared..(class_pair + 1) * p_squared];
-                    for (i, &x_i) in x.iter().enumerate() {
-                        let block_row = &mut block[i * p..(i + 1) * p];
-                        let scale = kernel * x_i;
-                        for (entry, &x_j) in block_row.iter_mut().zip(x) {
-                            *entry = scale * x_j;
-                        }
-                    }
-                }
-            }
-
-            let moments = fast_atb(self.design.as_ref(), &row_quadratics);
-            let moments = moments
-                .as_slice()
-                .expect("third-moment GEMM output is contiguous");
-            for moving_column in 0..p {
-                let moment_row =
-                    &moments[moving_column * kernel_columns..(moving_column + 1) * kernel_columns];
-                let mut matrix = vec![0.0_f64; dim * dim];
-                for c in 0..m {
-                    for d in 0..m {
-                        let class_pair = c * m + d;
-                        let block =
-                            &moment_row[class_pair * p_squared..(class_pair + 1) * p_squared];
-                        for i in 0..p {
-                            let output_start = (c * p + i) * dim + d * p;
-                            matrix[output_start..output_start + p]
-                                .copy_from_slice(&block[i * p..(i + 1) * p]);
-                        }
-                    }
-                }
-                for i in 0..dim {
-                    for j in (i + 1)..dim {
-                        let upper = i * dim + j;
-                        let lower = j * dim + i;
-                        let average = 0.5 * (matrix[upper] + matrix[lower]);
-                        matrix[upper] = average;
-                        matrix[lower] = average;
-                    }
-                }
-                axes.push(
-                    Array2::<f64>::from_shape_vec((dim, dim), matrix)
-                        .expect("axis derivative buffer is dim·dim"),
-                );
-            }
-        }
-        axes
-    }
-
-    /// Assemble the FULL set of canonical-axis joint-Hessian directional
-    /// derivatives `{ Hdot[e_k] }` for every axis `k = a0·P + i0`, in a SINGLE
-    /// shared softmax pass and one fused parallel row sweep — the exact value
-    /// the Tier-B Jeffreys loop needs (it calls
-    /// [`Self::exact_newton_joint_hessian_directional_derivative`] once per
-    /// canonical axis at the SAME `β`).
-    ///
-    /// EXACTNESS. For the canonical axis `e_{(a0,i0)}` the design-projected
-    /// η-direction is `d_η[row, b] = X[row, i0]·δ_{b,a0}` (only class `a0`'s
-    /// channel moves, by `X[row, i0]`). Substituting into
-    /// [`Self::directional_fisher_jet`] the per-row scalar collapses to
-    /// `s = p_{a0}·X[row, i0]` and `∂p_c/∂t = p_c·X[row, i0]·(δ_{c,a0} − p_{a0})`,
-    /// so the directional Fisher jet for this axis is `X[row, i0]·Ĵ_{a0}[row]`
-    /// with `Ĵ_{a0}` the `M×M` per-row jet built from `dp̂_c = p_c (δ_{c,a0} −
-    /// p_{a0})` (the `X[row, i0]` factor pulled out). Contracting through
-    /// [`dense_block_xtwx`]'s `Σ_row J[c,d] X[row,i] X[row,j]` then gives
-    ///
-    /// ```text
-    ///   Hdot[e_{(a0,i0)}][(c,i),(d,j)] = Σ_row Ĵ_{a0}[row,c,d] · X[row,i0] X[row,i] X[row,j].
-    /// ```
-    ///
-    /// This is algebraically identical to the per-axis
-    /// `directional_fisher_jet → dense_block_xtwx` path it replaces, up to the
-    /// GEMM reduction order. [`Self::assemble_all_axis_derivatives_from_row_kernel`]
-    /// forms the shared row quadratics once per moving class and closes every
-    /// coefficient axis through one SIMD/parallel third-moment GEMM
-    /// (#715/#722/#753/#2612 Firth grind).
-    fn assemble_all_axis_directional_derivatives(
-        &self,
-        eta: ArrayView2<'_, f64>,
-    ) -> Vec<Array2<f64>> {
-        let m = self.active_classes();
-        let probs_full = self.row_probabilities(eta);
-        let mut normalized = vec![0.0; m];
-        self.assemble_all_axis_derivatives_from_row_kernel(|row, moving_class, row_kernel| {
-            softmax_fisher_perturbation::<OneSeed<0>>(
-                m,
-                self.weights[row],
-                |class| probs_full[[row, class]],
-                |class| if class == moving_class { 1.0 } else { 0.0 },
-                |_| 0.0,
-                &mut normalized,
-                row_kernel,
-            );
-        })
-    }
-
-    /// `vec(sym(Uᵀ Hdot[e_a] U))` for every coefficient axis `a`, through the row kernel of
-    /// [`Self::assemble_all_axis_directional_derivatives`] but without its `(M·P)×(M·P)` axis
-    /// matrices (#1082). `probs_full` is [`Self::row_probabilities`] at the snapshot.
+    /// `vec(sym(Uᵀ Hdot[e_a] U))` for every coefficient axis `a`. `probs_full` is
+    /// [`Self::row_probabilities`] at the snapshot.
     fn assemble_rotated_all_axis_directional_derivatives(
         &self,
         probs_full: &Array2<f64>,
@@ -2498,66 +2279,8 @@ impl MultinomialFamily {
         )
     }
 
-    /// Assemble the FULL set of second-directional joint-Hessian derivatives
-    /// `{ H²dot[δ, e_a] }` for a FIXED first direction `δ = d_beta_u` and every
-    /// canonical second axis `a = a0·P + i0`, in a SINGLE shared softmax pass and
-    /// one fused parallel row sweep — the value the Tier-B Jeffreys drift needs
-    /// (it requests every canonical second axis at the same `β` and `δ`).
-    ///
-    /// EXACTNESS / FACTORISATION. For the canonical second axis `e_{(a0,i0)}` the
-    /// design-projected v-direction is `d_η_v[row,b] = X[row,i0]·δ_{b,a0}`, so the
-    /// per-row second-directional Fisher jet from
-    /// [`Self::second_directional_fisher_jet`] factors as
-    /// `X[row,i0]·Ĵ²_{a0,δ}[row]`, where the `X[row,i0]`-free per-row `M×M` jet
-    /// `Ĵ²_{a0,δ}` is built from the SAME closed form with the `X[row,i0]` factor
-    /// pulled out of the v-side quantities:
-    /// ```text
-    ///   s_u       = Σ_c p_c d_η^u_c                           (shared, δ-only)
-    ///   dp_u[c]   = p_c (d_η^u_c − s_u)                        (shared, δ-only)
-    ///   dp̂_v[c]   = p_c (δ_{c,a0} − p_{a0})                    (a0-only, X-free)
-    ///   dŝ_u_dv   = Σ_c dp̂_v[c] d_η^u_c                        (a0,δ)
-    ///   ddp̂[c]    = dp̂_v[c] (d_η^u_c − s_u) − p_c · dŝ_u_dv     (a0,δ)
-    ///   Ĵ²[a,a]   = w ( ddp̂[a](1 − 2p_a) − 2 dp_u[a] dp̂_v[a] )
-    ///   Ĵ²[a,b]   = −w ( ddp̂[a] p_b + dp_u[a] dp̂_v[b] + dp̂_v[a] dp_u[b] + p_a ddp̂[b] )
-    /// ```
-    /// Contracting through [`dense_block_xtwx`]'s `Σ_row J[c,d] X[row,i] X[row,j]`
-    /// then gives
-    /// ```text
-    ///   H²dot[δ, e_{(a0,i0)}][(c,i),(d,j)] = Σ_row Ĵ²_{a0,δ}[row,c,d] · X[row,i0] X[row,i] X[row,j].
-    /// ```
-    /// This is algebraically identical to the per-axis
-    /// `second_directional_fisher_jet → dense_block_xtwx` path the trait default
-    /// runs, up to the GEMM reduction order. The shared third-moment assembly
-    /// closes every `p = M·P` axis without the bounds-checked scalar scatter—the
-    /// #1082/#979/#2612 outer-Jeffreys hotspot measured directly in production.
-    fn assemble_all_axis_second_directional_derivatives(
-        &self,
-        eta: ArrayView2<'_, f64>,
-        d_beta_u: &Array1<f64>,
-    ) -> Result<Vec<Array2<f64>>, String> {
-        let m = self.active_classes();
-        let probs_full = self.row_probabilities(eta);
-        let d_eta_u = self.d_eta_from_d_beta(d_beta_u)?;
-        let mut normalized = vec![[0.0; 3]; m];
-        Ok(
-            self.assemble_all_axis_derivatives_from_row_kernel(|row, moving_class, row_kernel| {
-                softmax_fisher_perturbation::<TwoSeed<0>>(
-                    m,
-                    self.weights[row],
-                    |class| probs_full[[row, class]],
-                    |class| d_eta_u[[row, class]],
-                    |class| if class == moving_class { 1.0 } else { 0.0 },
-                    &mut normalized,
-                    row_kernel,
-                );
-            }),
-        )
-    }
-
-    /// `vec(sym(Uᵀ H²[δ, e_a] U))` for every coefficient axis `a`, through the same row
-    /// kernel as [`Self::assemble_all_axis_second_directional_derivatives`] but without
-    /// its `(M·P)×(M·P)` axis matrices (#1082). `probs_full` is the snapshot's row
-    /// probabilities, shared by every direction of a batch.
+    /// `vec(sym(Uᵀ H²[δ, e_a] U))` for every coefficient axis `a`. `probs_full` is the
+    /// snapshot's row probabilities, shared by every direction of a batch.
     fn assemble_rotated_all_axis_second_directional_derivatives(
         &self,
         probs_full: &Array2<f64>,
@@ -2583,27 +2306,7 @@ impl MultinomialFamily {
         )
     }
 
-    /// Third Fisher derivative, using centered categorical moments through
-    /// order three. Differentiating diag(p)-pp' needs only the probability
-    /// derivatives below; the coefficient pullback reuses the same batched
-    /// third-moment Gram assembly as lower information derivatives.
-    fn assemble_all_axis_third_directional_derivatives(
-        &self,
-        eta: ArrayView2<'_, f64>,
-        beta_u: &Array1<f64>,
-        beta_v: &Array1<f64>,
-    ) -> Result<Vec<Array2<f64>>, String> {
-        let probs = self.row_probabilities(eta);
-        let eta_u = self.d_eta_from_d_beta(beta_u)?;
-        let eta_v = self.d_eta_from_d_beta(beta_v)?;
-        Ok(self.assemble_all_axis_derivatives_from_row_kernel(
-            self.third_directional_row_kernel(&probs, &eta_u, &eta_v),
-        ))
-    }
-
-    /// `vec(sym(Uᵀ D³H[u, v, e_a] U))` for every coefficient axis `a`, through the same
-    /// row kernel as [`Self::assemble_all_axis_third_directional_derivatives`] but
-    /// without its `(M·P)×(M·P)` axis matrices (#1082).
+    /// `vec(sym(Uᵀ D³H[u, v, e_a] U))` for every coefficient axis `a`.
     fn assemble_rotated_all_axis_third_directional_derivatives(
         &self,
         eta: ArrayView2<'_, f64>,
@@ -2620,18 +2323,26 @@ impl MultinomialFamily {
         )
     }
 
-    /// The rotated form of [`Self::assemble_all_axis_derivatives_from_row_kernel`]:
-    /// row `a = moving_class·P + column` is `vec(sym(Uᵀ A_a U))` with `U = basis`.
-    /// With the class blocks of the basis projected through the design once,
-    /// `Z_c = X U_c` (`n × r`),
+    /// `vec(sym(Uᵀ A_a U))` with `U = basis`, for the derivative `A_a` along every coefficient
+    /// axis `a = moving_class·P + column`.
+    ///
+    /// The axis moves only the predictor of `moving_class`, by `X[row, column]` on each row. That
+    /// factor leaves the derivative of the row's Fisher block, so one row kernel per moving class
+    /// serves all of its `P` axes:
+    ///
+    /// ```text
+    /// A_a[(c,i), (d,j)] = Σ_row kernel_cd(row) · X[row, column] · X[row, i] · X[row, j].
+    /// ```
+    ///
+    /// With the class blocks of the basis projected through the design once, `Z_c = X U_c`
+    /// (`n × r`),
     ///
     /// ```text
     /// Uᵀ A_a U = Σ_row X[row, column] · Σ_{c,d} kernel_cd(row) · Z_c[row]ᵀ Z_d[row],
     /// ```
     ///
-    /// so no axis matrix is formed: `O(n·M²·r²)` row work per moving class and one
-    /// `P × n × r²` product, against the materialized path's `n × (M·P)²` row
-    /// quadratics per moving class.
+    /// so no `(M·P) × (M·P)` axis matrix is formed (#1082): `O(n·M²·r²)` row work per moving
+    /// class and one `P × n × r²` product.
     fn assemble_rotated_all_axis_derivatives_from_row_kernel(
         &self,
         basis: ArrayView2<'_, f64>,
@@ -2761,62 +2472,6 @@ impl MultinomialFamily {
         }
     }
 
-    /// Index of the single canonical axis `k` if `d_beta_flat` is the unit
-    /// vector `e_k` (the Tier-B Jeffreys loop's request shape), else `None`.
-    fn canonical_axis_index(&self, d_beta_flat: &Array1<f64>) -> Option<usize> {
-        let mut axis: Option<usize> = None;
-        for (k, &v) in d_beta_flat.iter().enumerate() {
-            if v == 0.0 {
-                continue;
-            }
-            if v != 1.0 || axis.is_some() {
-                return None;
-            }
-            axis = Some(k);
-        }
-        axis
-    }
-
-    /// Joint-Hessian directional derivative along a single canonical axis `e_k`,
-    /// served from the shared per-`β` memo. The first axis requested at a fresh
-    /// `β` assembles the WHOLE set in one softmax pass
-    /// ([`Self::assemble_all_axis_directional_derivatives`]); every subsequent
-    /// axis of that Jeffreys loop is a cache read — turning the term's `O(p)`
-    /// redundant softmax/Gram rebuilds into a single shared pass (#715/#722).
-    fn cached_axis_directional_derivative(
-        &self,
-        eta: ArrayView2<'_, f64>,
-        axis: usize,
-    ) -> Array2<f64> {
-        let key = EtaFingerprint::of(eta);
-        {
-            let guard = self
-                .axis_derivative_cache
-                .lock()
-                .expect("axis derivative cache mutex poisoned");
-            if let Some(cache) = guard.as_ref()
-                && cache.eta_key == key
-            {
-                return cache.derivatives[axis].clone();
-            }
-        }
-        // Cache miss (fresh β): assemble the full axis set ONCE, store it, return
-        // the requested axis. Assembly happens outside the lock so concurrent
-        // requesters at the same β never block on each other's full sweep — a
-        // redundant assemble is wasteful but never wrong (pure function of β).
-        let derivatives = self.assemble_all_axis_directional_derivatives(eta);
-        let result = derivatives[axis].clone();
-        let mut guard = self
-            .axis_derivative_cache
-            .lock()
-            .expect("axis derivative cache mutex poisoned");
-        *guard = Some(AxisDerivativeCache {
-            eta_key: key,
-            derivatives,
-        });
-        result
-    }
-
     /// Validate inputs and construct the family.
     ///
     /// All shape and finiteness invariants are checked here so the
@@ -2898,7 +2553,6 @@ impl MultinomialFamily {
             design,
             penalties,
             likelihood,
-            axis_derivative_cache: Arc::new(Mutex::new(None)),
             joint_jeffreys_term_strength: 1.0,
             initial_log_lambda: 0.0,
             joint_initial_log_lambdas: None,
@@ -2907,7 +2561,7 @@ impl MultinomialFamily {
     }
 }
 
-impl crate::custom_family::JeffreysThirdInformationDerivative for MultinomialFamily {
+impl JeffreysThirdInformationDerivative for MultinomialFamily {
     fn third_directional_all_axes(
         &self,
         block_states: &[ParameterBlockState],
@@ -2915,13 +2569,15 @@ impl crate::custom_family::JeffreysThirdInformationDerivative for MultinomialFam
         u: &Array1<f64>,
         v: &Array1<f64>,
     ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        let eta = self.collect_eta_matrix(block_states)?;
-        let axes = self.assemble_all_axis_third_directional_derivatives(eta.view(), u, v)?;
-        let p: usize = specs.iter().map(|spec| spec.design.ncols()).sum();
-        if axes.len() != p {
-            return Err(format!("multinomial third information has {} axes, expected {p}", axes.len()));
-        }
-        Ok(Some(axes))
+        let p = self.beta_flat_dim();
+        self.third_directional_rotated_all_axes(block_states, specs, u, v, Array2::eye(p).view())?
+            .map(|rows| {
+                rows.outer_iter()
+                    .map(|axis| axis.to_owned().into_shape_with_order((p, p)))
+                    .collect::<Result<_, _>>()
+                    .map_err(|error| error.to_string())
+            })
+            .transpose()
     }
 
     fn third_directional_rotated_all_axes(
@@ -2942,7 +2598,7 @@ impl crate::custom_family::JeffreysThirdInformationDerivative for MultinomialFam
     }
 }
 
-impl crate::custom_family::JeffreysRotatedFirstDerivative for MultinomialFamily {
+impl JeffreysRotatedFirstDerivative for MultinomialFamily {
     /// #1082: the Jeffreys term reads only `vec(sym(Uᵀ Hdot[e_a] U))`, so the rows are formed
     /// through the row kernel instead of from `p` dense axis matrices.
     fn first_directional_rotated_all_axes(
@@ -3281,92 +2937,16 @@ impl CustomFamily for MultinomialFamily {
                 self.beta_flat_dim()
             ));
         }
-        // FAST PATH (the Tier-B Jeffreys/Firth loop): the term requests every
-        // canonical axis `e_k` at the same β. Serve from the shared per-β memo so
-        // the full set is assembled in ONE softmax pass and each axis is a cache
-        // read, instead of `p` independent softmax + `dense_block_xtwx` rebuilds
-        // (#715/#722/#753). The cached value is bit-faithful to the generic path
-        // up to row-sum associativity.
-        if let Some(axis) = self.canonical_axis_index(d_beta_flat) {
-            return Ok(Some(
-                self.cached_axis_directional_derivative(eta.view(), axis),
-            ));
-        }
-        // General direction (e.g. the outer mode-response drift `Hdot[δ]`): the
-        // exact per-direction jet → dense contraction.
         let dh_fisher = self.directional_fisher_jet(eta.view(), d_beta_flat)?;
         let dh = dense_block_xtwx(self.design.view(), dh_fisher.view(), None)
             .map_err(|e| format!("MultinomialFamily directional H assembly: {e}"))?;
         Ok(Some(dh))
     }
 
-    fn joint_jeffreys_information_directional_derivative_all_axes_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-    ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        // BATCHED all-axes fast path for the Tier-B Jeffreys/Firth loop
-        // (#979). The generic trait default queries `Hdot[e_a]` `p = (K−1)·P`
-        // separate times through the per-axis hook; each call takes the
-        // axis-derivative cache Mutex and CLONES a full `dim×dim` matrix out
-        // of the memo, and the default sweep runs SERIALLY. Multinomial
-        // already assembles the WHOLE axis set from shared row kernels and a
-        // third-moment GEMM. Wire that directly here: one batched build, returned
-        // by move with no per-axis Mutex traffic or `dim×dim` clones. The
-        // β-fixed `η` comes from `block_states` exactly as the per-axis
-        // `exact_newton_joint_hessian_directional_derivative` does.
-        let eta = self.collect_eta_matrix(block_states)?;
-        let axes = self.assemble_all_axis_directional_derivatives(eta.view());
-        // The caller indexes the returned Vec by canonical axis a ∈ 0..p, where
-        // p = Σ spec.design.ncols() is the joint coefficient dimension across the
-        // coupled softmax blocks. A mismatch means the derivative object is in a
-        // different coordinate space and must be refused rather than indexed.
-        let p: usize = specs.iter().map(|spec| spec.design.ncols()).sum();
-        if axes.len() != p {
-            return Err(format!(
-                "multinomial all-axes Jeffreys derivative produced {} axes but the block specs \
-                 describe p={p} joint coefficients",
-                axes.len(),
-            ));
-        }
-        Ok(Some(axes))
-    }
-
     fn jeffreys_rotated_first_derivative(
         &self,
-    ) -> Option<&dyn crate::custom_family::JeffreysRotatedFirstDerivative> {
+    ) -> Option<&dyn JeffreysRotatedFirstDerivative> {
         Some(self)
-    }
-
-    fn joint_jeffreys_information_second_directional_all_axes_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        d_beta_u_flat: &Array1<f64>,
-    ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        // BATCHED all-axes SECOND-directional fast path for the Tier-B Jeffreys
-        // outer drift (#1082 / #979). The generic trait default queries
-        // `H²dot[δ, e_a]` `p = (M·P)` separate times, each rebuilding the full
-        // `O(n·M²·P²)` coupled Gram through `dense_block_xtwx` — the profile-pinned
-        // outer hot spot (≈half the smooth-by-factor wall-clock; the drift batch
-        // calls this once per mode-response direction). Multinomial forms the
-        // `X[row,i0]`-factored row quadratics once and closes the WHOLE
-        // second-axis set through the shared third-moment GEMM.
-        let eta = self.collect_eta_matrix(block_states)?;
-        let axes =
-            self.assemble_all_axis_second_directional_derivatives(eta.view(), d_beta_u_flat)?;
-        // Same canonical-axis contract as the first-directional batch: the caller
-        // indexes by a ∈ 0..p with p = Σ spec.design.ncols(). A mismatch is a
-        // coordinate-space defect, not a derivative batch the caller can use.
-        let p: usize = specs.iter().map(|spec| spec.design.ncols()).sum();
-        if axes.len() != p {
-            return Err(format!(
-                "multinomial all-axes second Jeffreys derivative produced {} axes but the block \
-                 specs describe p={p} joint coefficients",
-                axes.len(),
-            ));
-        }
-        Ok(Some(axes))
     }
 
     fn joint_jeffreys_information_second_directional_rotated_all_axes_each_with_specs(
@@ -3398,7 +2978,7 @@ impl CustomFamily for MultinomialFamily {
 
     fn jeffreys_third_information_derivative(
         &self,
-    ) -> Option<&dyn crate::custom_family::JeffreysThirdInformationDerivative> {
+    ) -> Option<&dyn JeffreysThirdInformationDerivative> {
         Some(self)
     }
 
@@ -3641,9 +3221,7 @@ impl MultinomialClassProjection {
 /// outer-Hessian directional terms (the dense `DenseMatrixHyperOperator`
 /// assembly was cut over to this operator).
 ///
-/// The former dense path (`assemble_directional_derivatives_from_probs` →
-/// `DenseMatrixHyperOperator`, now retained only as the parity oracle's
-/// reference) materializes the full `(M·P)×(M·P)` block matrix
+/// The dense form would materialize the full `(M·P)×(M·P)` block matrix
 ///
 /// ```text
 ///   B_d[(a,i),(b,j)] = Σ_row Ĵ[row,a,b] · X[row,i] · X[row,j]
@@ -4404,828 +3982,6 @@ mod tests {
                 std::panic::resume_unwind(payload);
             }
         }
-
-        struct FirstFisherBuffers {
-            normalized: Vec<f64>,
-            derivative: Vec<f64>,
-            fisher: Vec<f64>,
-        }
-
-        impl FirstFisherBuffers {
-            fn new(m: usize) -> Self {
-                Self {
-                    normalized: vec![0.0; m],
-                    derivative: vec![0.0; m],
-                    fisher: vec![0.0; m * m],
-                }
-            }
-        }
-
-        struct SecondFisherBuffers {
-            normalized: Vec<[f64; 3]>,
-            derivative_u: Vec<f64>,
-            derivative_v: Vec<f64>,
-            mixed_derivative: Vec<f64>,
-            fisher: Vec<f64>,
-        }
-
-        impl SecondFisherBuffers {
-            fn new(m: usize) -> Self {
-                Self {
-                    normalized: vec![[0.0; 3]; m],
-                    derivative_u: vec![0.0; m],
-                    derivative_v: vec![0.0; m],
-                    mixed_derivative: vec![0.0; m],
-                    fisher: vec![0.0; m * m],
-                }
-            }
-        }
-
-        #[inline(never)]
-        fn compiled_first_fisher<const M: usize>(
-            probability: &[f64; M],
-            direction: &[f64; M],
-            weight: f64,
-            buffers: &mut FirstFisherBuffers,
-        ) {
-            softmax_fisher_perturbation::<OneSeed<0>>(
-                M,
-                weight,
-                |axis| probability[axis],
-                |axis| direction[axis],
-                |_| 0.0,
-                &mut buffers.normalized,
-                &mut buffers.fisher,
-            );
-        }
-
-        /// Direct, non-abstracted first directional derivative of
-        /// `weight * (diag(p) - p p')`. The observation weight is folded into
-        /// the probability derivative before matrix assembly, and the output
-        /// loop uses the same ISA-optimal triangular/full-row choice available
-        /// to a manually tuned implementation.
-        #[inline(never)]
-        fn strongest_hand_first_fisher<const M: usize>(
-            probability: &[f64; M],
-            direction: &[f64; M],
-            weight: f64,
-            buffers: &mut FirstFisherBuffers,
-        ) {
-            let mut mean = 0.0;
-            for axis in 0..M {
-                mean += probability[axis] * direction[axis];
-            }
-            for axis in 0..M {
-                buffers.derivative[axis] = weight * probability[axis] * (direction[axis] - mean);
-            }
-            if fisher_output_schedule::<OneSeed<0>>(M) == FisherOutputSchedule::ContiguousFull {
-                for row in 0..M {
-                    let probability_row = probability[row];
-                    let derivative_row = buffers.derivative[row];
-                    for column in 0..M {
-                        buffers.fisher[row * M + column] = -(derivative_row * probability[column]
-                            + probability_row * buffers.derivative[column]);
-                    }
-                    buffers.fisher[row * M + row] += derivative_row;
-                }
-                return;
-            }
-            for row in 0..M {
-                let probability_row = probability[row];
-                let derivative_row = buffers.derivative[row];
-                buffers.fisher[row * M + row] =
-                    derivative_row - 2.0 * derivative_row * probability_row;
-                for column in (row + 1)..M {
-                    let coefficient = -(derivative_row * probability[column]
-                        + probability_row * buffers.derivative[column]);
-                    buffers.fisher[row * M + column] = coefficient;
-                    buffers.fisher[column * M + row] = coefficient;
-                }
-            }
-        }
-
-        #[inline(never)]
-        fn compiled_second_fisher<const M: usize>(
-            probability: &[f64; M],
-            direction_u: &[f64; M],
-            direction_v: &[f64; M],
-            weight: f64,
-            buffers: &mut SecondFisherBuffers,
-        ) {
-            softmax_fisher_perturbation::<TwoSeed<0>>(
-                M,
-                weight,
-                |axis| probability[axis],
-                |axis| direction_u[axis],
-                |axis| direction_v[axis],
-                &mut buffers.normalized,
-                &mut buffers.fisher,
-            );
-        }
-
-        /// Direct, non-abstracted mixed second directional derivative of
-        /// `weight * (diag(p) - p p')`. Every probability derivative is
-        /// materialized exactly once, and symmetry halves the matrix work.
-        #[inline(never)]
-        fn strongest_hand_second_fisher<const M: usize>(
-            probability: &[f64; M],
-            direction_u: &[f64; M],
-            direction_v: &[f64; M],
-            weight: f64,
-            buffers: &mut SecondFisherBuffers,
-        ) {
-            let mut mean_u = 0.0;
-            let mut mean_v = 0.0;
-            for axis in 0..M {
-                mean_u += probability[axis] * direction_u[axis];
-                mean_v += probability[axis] * direction_v[axis];
-            }
-            for axis in 0..M {
-                buffers.derivative_u[axis] = probability[axis] * (direction_u[axis] - mean_u);
-                buffers.derivative_v[axis] = probability[axis] * (direction_v[axis] - mean_v);
-            }
-            let mut mixed_mean = 0.0;
-            for axis in 0..M {
-                mixed_mean += buffers.derivative_v[axis] * direction_u[axis];
-            }
-            for axis in 0..M {
-                buffers.mixed_derivative[axis] = buffers.derivative_v[axis]
-                    * (direction_u[axis] - mean_u)
-                    - probability[axis] * mixed_mean;
-            }
-            for row in 0..M {
-                let probability_row = probability[row];
-                let derivative_u_row = buffers.derivative_u[row];
-                let derivative_v_row = buffers.derivative_v[row];
-                let mixed_row = buffers.mixed_derivative[row];
-                buffers.fisher[row * M + row] = weight
-                    * (mixed_row
-                        - 2.0 * mixed_row * probability_row
-                        - 2.0 * derivative_u_row * derivative_v_row);
-                for column in (row + 1)..M {
-                    let coefficient = weight
-                        * (-(mixed_row * probability[column]
-                            + derivative_u_row * buffers.derivative_v[column]
-                            + derivative_v_row * buffers.derivative_u[column]
-                            + probability_row * buffers.mixed_derivative[column]));
-                    buffers.fisher[row * M + column] = coefficient;
-                    buffers.fisher[column * M + row] = coefficient;
-                }
-            }
-        }
-
-        fn fisher_checksum(values: &[f64]) -> f64 {
-            values
-                .iter()
-                .enumerate()
-                .map(|(index, value)| value * (1 + index % 17) as f64)
-                .sum()
-        }
-
-        /// Binding #932 release gate for multinomial higher-order production.
-        ///
-        /// `softmax_fisher_perturbation` differentiates one canonical
-        /// normalized-mass/Fisher expression and demand-prunes it to either the
-        /// first or mixed-second directional coefficient. The opponents below
-        /// are independent direct analytic schedules with no jet, scalar-field,
-        /// or compiler abstraction. They cache every probability derivative
-        /// once, exploit matrix symmetry where profitable, and select the same
-        /// ISA-shaped full-row schedule as production for large first-order
-        /// blocks.
-        ///
-        /// Both sides cross the same outlined ABI, receive the same 256 varied
-        /// rows, reuse caller-owned scratch, and return the complete `M*M`
-        /// matrix. Every matrix channel enters a feedback-coupled checksum;
-        /// seven samples alternate contender order and the paired medians must
-        /// be strict production wins at every representative width.
-        /// Not `#[ignore]`d. The parity block below is build-independent and
-        /// was dead coverage for as long as this test was ignored; it now runs
-        /// in every build. The timing gate is reached only under `--release`,
-        /// matching `release_measure_multinomial_specialized_vs_generic_tower_932`
-        /// directly below, which is also a #932 release timing gate and is
-        /// likewise not ignored.
-        #[test]
-        fn release_measure_multinomial_fisher_vs_strongest_hand_932() {
-            use gam_math::paired_timing::{SpeedGate, paired_interleaved};
-
-            fn measure<const M: usize>(gate: Option<&mut SpeedGate>, seed: u64, repetitions: usize) {
-                const ROWS: usize = 256;
-                let mut rng = Lcg(seed);
-                let probability: Vec<[f64; M]> = (0..ROWS)
-                    .map(|_| {
-                        let raw: [f64; M] = std::array::from_fn(|_| rng.uniform(0.1, 1.0));
-                        let scale = rng.uniform(0.35, 0.95) / raw.iter().sum::<f64>();
-                        raw.map(|mass| mass * scale)
-                    })
-                    .collect();
-                let direction_u: Vec<[f64; M]> = (0..ROWS)
-                    .map(|_| std::array::from_fn(|_| rng.uniform(-0.8, 0.8)))
-                    .collect();
-                let direction_v: Vec<[f64; M]> = (0..ROWS)
-                    .map(|_| std::array::from_fn(|_| rng.uniform(-0.8, 0.8)))
-                    .collect();
-                let weights: Vec<f64> = (0..ROWS).map(|_| rng.uniform(0.25, 2.5)).collect();
-
-                let mut compiled_first = FirstFisherBuffers::new(M);
-                let mut hand_first = FirstFisherBuffers::new(M);
-                let mut compiled_second = SecondFisherBuffers::new(M);
-                let mut hand_second = SecondFisherBuffers::new(M);
-
-                for row in 0..ROWS {
-                    compiled_first_fisher(
-                        &probability[row],
-                        &direction_u[row],
-                        weights[row],
-                        &mut compiled_first,
-                    );
-                    strongest_hand_first_fisher(
-                        &probability[row],
-                        &direction_u[row],
-                        weights[row],
-                        &mut hand_first,
-                    );
-                    compiled_second_fisher(
-                        &probability[row],
-                        &direction_u[row],
-                        &direction_v[row],
-                        weights[row],
-                        &mut compiled_second,
-                    );
-                    strongest_hand_second_fisher(
-                        &probability[row],
-                        &direction_u[row],
-                        &direction_v[row],
-                        weights[row],
-                        &mut hand_second,
-                    );
-                    for index in 0..M * M {
-                        close(
-                            compiled_first.fisher[index],
-                            hand_first.fisher[index],
-                            3.0e-15,
-                            &format!("M={M} first strongest-hand parity[{row},{index}]"),
-                        );
-                        close(
-                            compiled_second.fisher[index],
-                            hand_second.fisher[index],
-                            5.0e-15,
-                            &format!("M={M} second strongest-hand parity[{row},{index}]"),
-                        );
-                    }
-                }
-
-                // Everything above is a parity assertion and holds in any
-                // build. The sweeps below cost roughly four million row
-                // evaluations per width, and a hand-vs-compiled ratio measured
-                // without optimization would gate on noise, so debug stops
-                // here rather than asserting something it cannot observe.
-                // Parity above runs in every build; the speed contract only when
-                // the gate is open (release profile).
-                let Some(gate) = gate else {
-                    return;
-                };
-
-                let compiled_first_sweep = |nudge: f64, buffers: &mut FirstFisherBuffers| {
-                    let mut checksum = nudge;
-                    for row in 0..ROWS {
-                        compiled_first_fisher(
-                            &probability[row],
-                            &direction_u[row],
-                            weights[row] + checksum * 1.0e-18,
-                            buffers,
-                        );
-                        checksum += fisher_checksum(&buffers.fisher);
-                    }
-                    checksum
-                };
-                let hand_first_sweep = |nudge: f64, buffers: &mut FirstFisherBuffers| {
-                    let mut checksum = nudge;
-                    for row in 0..ROWS {
-                        strongest_hand_first_fisher(
-                            &probability[row],
-                            &direction_u[row],
-                            weights[row] + checksum * 1.0e-18,
-                            buffers,
-                        );
-                        checksum += fisher_checksum(&buffers.fisher);
-                    }
-                    checksum
-                };
-                let compiled_second_sweep = |nudge: f64, buffers: &mut SecondFisherBuffers| {
-                    let mut checksum = nudge;
-                    for row in 0..ROWS {
-                        compiled_second_fisher(
-                            &probability[row],
-                            &direction_u[row],
-                            &direction_v[row],
-                            weights[row] + checksum * 1.0e-18,
-                            buffers,
-                        );
-                        checksum += fisher_checksum(&buffers.fisher);
-                    }
-                    checksum
-                };
-                let hand_second_sweep = |nudge: f64, buffers: &mut SecondFisherBuffers| {
-                    let mut checksum = nudge;
-                    for row in 0..ROWS {
-                        strongest_hand_second_fisher(
-                            &probability[row],
-                            &direction_u[row],
-                            &direction_v[row],
-                            weights[row] + checksum * 1.0e-18,
-                            buffers,
-                        );
-                        checksum += fisher_checksum(&buffers.fisher);
-                    }
-                    checksum
-                };
-
-                // One paired, interleaved, order-RANDOMISED measurement per
-                // channel. This gate was already the best-built of the #932
-                // population: it interleaved by round with `(round + side) % 2`
-                // and took a MEDIAN, not a minimum. What it still did was divide
-                // two PER-ARM medians -- so the pairing the interleave created
-                // was discarded at the last step, and nothing reported whether a
-                // verdict cleared the measurement's own resolution.
-                let sweeps = (repetitions / 2).max(1);
-                let first = paired_interleaved(
-                    15,
-                    sweeps,
-                    seed ^ 0x1111_1111,
-                    |nudge| compiled_first_sweep(nudge, &mut compiled_first),
-                    |nudge| hand_first_sweep(nudge, &mut hand_first),
-                );
-                let second = paired_interleaved(
-                    15,
-                    sweeps,
-                    seed ^ 0x2222_2222,
-                    |nudge| compiled_second_sweep(nudge, &mut compiled_second),
-                    |nudge| hand_second_sweep(nudge, &mut hand_second),
-                );
-                // `median_ratio` is hand / compiled, so above 1 means the
-                // compiled lowering is faster -- the same orientation as the
-                // `hand_over_compiled` token this gate has always printed. The
-                // unit is ns per SWEEP over ROWS rows, not the historical
-                // ns/row; the ratio the verdict rests on is unit-free either way.
-                // CONTRACT UNCHANGED: the compiled lowering must beat the
-                // strongest hand restatement, on both channels. The bar is
-                // `median_ratio` ALONE: `wins_fraction` is a within-run
-                // confidence statement at the host's noise level, so as a
-                // gating conjunct it can only manufacture failures on a busy
-                // runner. It stays on the summary lines above as evidence.
-                gate.faster(
-                    &format!("M={M} rows={ROWS} channel=first"),
-                    &first,
-                    "compiled",
-                    "strongest_hand",
-                );
-                gate.faster(
-                    &format!("M={M} rows={ROWS} channel=second"),
-                    &second,
-                    "compiled",
-                    "strongest_hand",
-                );
-            }
-
-            let mut gate = (!cfg!(debug_assertions)).then(|| SpeedGate::open("MULTINOMIAL-HAND-932"));
-            measure::<2>(gate.as_mut(), 0x9322_0002_face_cafe, 2_000);
-            measure::<3>(gate.as_mut(), 0x9323_0003_face_cafe, 2_000);
-            measure::<8>(gate.as_mut(), 0x9328_0008_face_cafe, 600);
-            measure::<32>(gate.as_mut(), 0x9332_0032_face_cafe, 80);
-            measure::<64>(gate.as_mut(), 0x9364_0064_face_cafe, 24);
-            if let Some(gate) = gate {
-                gate.finish();
-            }
-        }
-
-        /// #932 release speed gate for the multinomial-logit row. Production
-        /// is the structure-compiled softmax lowering
-        /// ([`MultinomialLogitRowProgram::value_gradient_hessian_into`], with
-        /// const-hinted small-`M` shapes of its single body), timed against
-        /// the generic gam-math forward-mode jet tower
-        /// ([`program_row_kernel`]) — the naive automatic-differentiation
-        /// baseline the retained specialization must beat, since #932 removed
-        /// this family's `cfg(test)` hand restatement. Emits the diagnostic
-        /// `generic_tower_over_production` (generic-tower time over production
-        /// time) per active-class width. This validates the specialization
-        /// against its generic oracle, but is deliberately not strongest-hand
-        /// closure evidence.
-        ///
-        /// The batch of distinct rows supplies genuine per-row input variation, so
-        /// the optimizer cannot hoist the pure row call out of the sweep, and the
-        /// finite checksum over every returned channel keeps the whole sweep live
-        /// without `std::hint::black_box`.
-        #[test]
-        fn release_measure_multinomial_specialized_vs_generic_tower_932() {
-            use gam_math::paired_timing::{SpeedGate, paired_interleaved};
-
-            fn measure<const M: usize>(gate: Option<&mut SpeedGate>, seed: u64) {
-                const ROWS: usize = 512;
-                let mut rng = Lcg(seed);
-                let mut etas: Vec<[f64; M]> = Vec::with_capacity(ROWS);
-                let mut responses: Vec<Vec<f64>> = Vec::with_capacity(ROWS);
-                let mut weights: Vec<f64> = Vec::with_capacity(ROWS);
-                for row in 0..ROWS {
-                    let eta: [f64; M] = std::array::from_fn(|_| rng.uniform(-2.5, 2.5));
-                    let observed = row % (M + 1);
-                    let mut response = vec![0.0; M + 1];
-                    response[observed] = 1.0;
-                    etas.push(eta);
-                    responses.push(response);
-                    weights.push(rng.uniform(0.25, 2.5));
-                }
-                let programs: Vec<MultinomialLogitRowProgram> = (0..ROWS)
-                    .map(|row| {
-                        MultinomialLogitRowProgram::new(&etas[row], &responses[row], weights[row])
-                            .expect("valid multinomial batch row")
-                    })
-                    .collect();
-
-                let mut probabilities = vec![0.0_f64; M + 1];
-                let mut gradient = vec![0.0_f64; M];
-                let mut hessian = vec![0.0_f64; M * M];
-
-                // Warm both paths and pin that the production lowering and the
-                // generic tower emit the same V/G/H, so the two timings measure
-                // equal work.
-                for program in &programs {
-                    let (tower_value, tower_gradient, tower_hessian) =
-                        program_row_kernel::<M, _>(program, 0).expect("tower warm kernel");
-                    let production_value = program.value_gradient_hessian_into(
-                        &mut probabilities,
-                        &mut gradient,
-                        &mut hessian,
-                    );
-                    close(
-                        tower_value,
-                        production_value,
-                        JET_TOL,
-                        &format!("M={M} release-measure value parity"),
-                    );
-                    for a in 0..M {
-                        close(
-                            tower_gradient[a],
-                            gradient[a],
-                            JET_TOL,
-                            &format!("M={M} release-measure gradient[{a}] parity"),
-                        );
-                        for b in 0..M {
-                            close(
-                                tower_hessian[a][b],
-                                hessian[a * M + b],
-                                JET_TOL,
-                                &format!("M={M} release-measure hessian[{a}][{b}] parity"),
-                            );
-                        }
-                    }
-                }
-
-                // Parity above runs in every build; the speed contract below only
-                // when the gate is open (release profile). One arm call is one
-                // sweep over the batch of distinct rows; the nudge enters the
-                // fold, since the programs hold their rows immutably.
-                let Some(gate) = gate else {
-                    return;
-                };
-                let timing = paired_interleaved(
-                    15,
-                    20,
-                    seed ^ 0x9320_0000,
-                    |nudge| {
-                        let mut checksum = nudge;
-                        for program in &programs {
-                            let value = program.value_gradient_hessian_into(
-                                &mut probabilities,
-                                &mut gradient,
-                                &mut hessian,
-                            );
-                            checksum += value + gradient[0] + hessian[0];
-                        }
-                        checksum
-                    },
-                    |nudge| {
-                        let mut checksum = nudge;
-                        for program in &programs {
-                            let (value, tower_gradient, tower_hessian) =
-                                program_row_kernel::<M, _>(program, 0).expect("tower kernel");
-                            checksum += value + tower_gradient[0] + tower_hessian[0][0];
-                        }
-                        checksum
-                    },
-                );
-                gate.faster(
-                    &format!("M={M} rows={ROWS}"),
-                    &timing,
-                    "production",
-                    "generic_tower",
-                );
-            }
-
-            let mut gate = (!cfg!(debug_assertions)).then(|| SpeedGate::open("MULTINOMIAL-RELEASE-932"));
-            measure::<2>(gate.as_mut(), 0x9322_2020_0715_face);
-            measure::<3>(gate.as_mut(), 0x0bad_c0de_0715_2020);
-            measure::<4>(gate.as_mut(), 0x5eed_4444_0722_beef);
-            measure::<8>(gate.as_mut(), 0x1234_5678_0715_abcd);
-            if let Some(gate) = gate {
-                gate.finish();
-            }
-        }
-    }
-
-    impl MultinomialFamily {
-        /// Test-only convenience wrapper: assemble the batched first-directional
-        /// derivatives directly from `eta`, computing the row probabilities
-        /// internally. Production callers already hold the probabilities and use
-        /// `assemble_directional_derivatives_from_probs`; the parity tests in this
-        /// module drive the family from raw `eta`.
-        fn assemble_directional_derivatives(
-            &self,
-            eta: ArrayView2<'_, f64>,
-            directions: &[Array1<f64>],
-        ) -> Result<Vec<Array2<f64>>, String> {
-            let probs = self.row_probabilities(eta);
-            self.assemble_directional_derivatives_from_probs(probs.view(), directions)
-        }
-
-        /// Assemble `D_beta H[d_j]` for an arbitrary batch of coefficient
-        /// directions in one shared softmax/probability pass.
-        ///
-        /// This is the outer-LAML mode-response counterpart to
-        /// [`Self::assemble_all_axis_directional_derivatives`]: the directions are
-        /// not canonical axes, but the row probabilities and design outer products
-        /// are identical for every `d_j` at a frozen beta. Sharing that row sweep is
-        /// the #1082 penguin lever; the old path rebuilt the softmax jet and dense
-        /// Gram once per outer coordinate.
-        ///
-        /// #932 cutover: this dense block assembly is no longer on the production
-        /// outer-Hessian path (the matrix-free `MultinomialDirectionalHyperOperator`
-        /// replaced it). It lives here in the test module as the reference the
-        /// ≤1e-10 parity oracle contracts the matrix-free operator against.
-        fn assemble_directional_derivatives_from_probs(
-            &self,
-            probs_full: ArrayView2<'_, f64>,
-            directions: &[Array1<f64>],
-        ) -> Result<Vec<Array2<f64>>, String> {
-            use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
-
-            let n_dirs = directions.len();
-            if n_dirs == 0 {
-                return Ok(Vec::new());
-            }
-            let n = self.weights.len();
-            let p = self.design.ncols();
-            let m = self.active_classes();
-            let dim = m * p;
-            for (idx, direction) in directions.iter().enumerate() {
-                if direction.len() != dim {
-                    return Err(format!(
-                        "MultinomialFamily batched direction {idx} length {} != (K-1)·P = {dim}",
-                        direction.len()
-                    ));
-                }
-            }
-            let design = self.design.view();
-            // #1082: parallelise over the DIRECTION batch instead of rows, dropping
-            // the `n_dirs·dim·dim` per-worker accumulator + `reduce` (see the note on
-            // `assemble_all_axis_directional_derivatives`). Each direction owns one
-            // `dim·dim` block and scans all rows independently; the per-row
-            // arithmetic is unchanged (only the row-summation order differs, admitted
-            // to 1e-10 by the batched-vs-per-direction parity test).
-            let out: Vec<Array2<f64>> = directions
-                .par_iter()
-                .map(|direction| {
-                    let mut mat = vec![0.0_f64; dim * dim];
-                    let mut d_eta = vec![0.0_f64; m];
-                    let mut dp = vec![0.0_f64; m];
-                    for row in 0..n {
-                        let w = self.weights[row];
-                        if w == 0.0 {
-                            continue;
-                        }
-                        let mut s = 0.0_f64;
-                        for a in 0..m {
-                            let base = a * p;
-                            let mut eta_dir = 0.0_f64;
-                            for i in 0..p {
-                                eta_dir += design[[row, i]] * direction[base + i];
-                            }
-                            d_eta[a] = eta_dir;
-                            s += probs_full[[row, a]] * eta_dir;
-                        }
-                        for a in 0..m {
-                            dp[a] = probs_full[[row, a]] * (d_eta[a] - s);
-                        }
-
-                        for a in 0..m {
-                            let pa = probs_full[[row, a]];
-                            let row_a = a * p;
-                            let jaa = w * (dp[a] - 2.0 * dp[a] * pa);
-                            if jaa != 0.0 {
-                                for i in 0..p {
-                                    let xi = design[[row, i]];
-                                    if xi == 0.0 {
-                                        continue;
-                                    }
-                                    let scaled = jaa * xi;
-                                    let out_row = (row_a + i) * dim;
-                                    for j in 0..p {
-                                        mat[out_row + row_a + j] += scaled * design[[row, j]];
-                                    }
-                                }
-                            }
-                            for b in (a + 1)..m {
-                                let pb = probs_full[[row, b]];
-                                let jab = w * (-(dp[a] * pb + pa * dp[b]));
-                                if jab == 0.0 {
-                                    continue;
-                                }
-                                let row_b = b * p;
-                                for i in 0..p {
-                                    let xi = design[[row, i]];
-                                    if xi == 0.0 {
-                                        continue;
-                                    }
-                                    let scaled = jab * xi;
-                                    let out_a = (row_a + i) * dim;
-                                    let out_b = (row_b + i) * dim;
-                                    for j in 0..p {
-                                        let xj = design[[row, j]];
-                                        let value = scaled * xj;
-                                        mat[out_a + row_b + j] += value;
-                                        mat[out_b + row_a + j] += value;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let mut mat = Array2::<f64>::from_shape_vec((dim, dim), mat)
-                        .expect("batched direction derivative buffer is dim·dim");
-                    for i in 0..dim {
-                        for j in (i + 1)..dim {
-                            let avg = 0.5 * (mat[[i, j]] + mat[[j, i]]);
-                            mat[[i, j]] = avg;
-                            mat[[j, i]] = avg;
-                        }
-                    }
-                    mat
-                })
-                .collect();
-            Ok(out)
-        }
-
-        /// Assemble `D²_beta H[u_j, v_j]` for an arbitrary batch of coefficient
-        /// direction pairs in one shared probability/design row sweep.
-        ///
-        /// The exact outer Hessian asks for one correction per ρ-pair, where both
-        /// directions are mode responses rather than canonical axes. The old
-        /// workspace default delegated each pair to
-        /// [`Self::second_directional_fisher_jet`] plus `dense_block_xtwx`, rebuilding
-        /// the same softmax probabilities and design Gram scatter for every pair.
-        /// This fused path keeps the singular formula but amortizes the row walk
-        /// across the whole `K(K+1)/2` pair batch (#1082).
-        ///
-        /// #932 cutover: test-module reference, the parity oracle's dense
-        /// reference (see `assemble_directional_derivatives_from_probs`).
-        fn assemble_second_directional_derivatives_from_probs(
-            &self,
-            probs_full: ArrayView2<'_, f64>,
-            pairs: &[(Array1<f64>, Array1<f64>)],
-        ) -> Result<Vec<Array2<f64>>, String> {
-            use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
-
-            let n_pairs = pairs.len();
-            if n_pairs == 0 {
-                return Ok(Vec::new());
-            }
-            let n = self.weights.len();
-            let p = self.design.ncols();
-            let m = self.active_classes();
-            let dim = m * p;
-            for (idx, (u, v)) in pairs.iter().enumerate() {
-                if u.len() != dim || v.len() != dim {
-                    return Err(format!(
-                        "MultinomialFamily batched second-directional pair {idx} lengths {} and {} != (K-1)·P = {dim}",
-                        u.len(),
-                        v.len()
-                    ));
-                }
-            }
-
-            let design = self.design.view();
-            // #1082: parallelise over the PAIR batch instead of rows, dropping the
-            // `n_pairs·dim·dim` per-worker accumulator + `reduce` (this is the exact
-            // outer Hessian's `K(K+1)/2` pair walk; see the note on
-            // `assemble_all_axis_directional_derivatives`). Each pair owns one
-            // `dim·dim` block and scans all rows independently; the per-row
-            // arithmetic is unchanged (only the row-summation order differs, admitted
-            // to 1e-10 by the workspace-batched-vs-per-pair parity test).
-            let out: Vec<Array2<f64>> = pairs
-                .par_iter()
-                .map(|(u, v)| {
-                    let mut mat = vec![0.0_f64; dim * dim];
-                    let mut d_eta_u = vec![0.0_f64; m];
-                    let mut d_eta_v = vec![0.0_f64; m];
-                    let mut dp_u = vec![0.0_f64; m];
-                    let mut dp_v = vec![0.0_f64; m];
-                    let mut ddp = vec![0.0_f64; m];
-                    for row in 0..n {
-                        let w = self.weights[row];
-                        if w == 0.0 {
-                            continue;
-                        }
-                        let mut s_u = 0.0_f64;
-                        let mut s_v = 0.0_f64;
-                        for a in 0..m {
-                            let base = a * p;
-                            let mut eta_u = 0.0_f64;
-                            let mut eta_v = 0.0_f64;
-                            for i in 0..p {
-                                let x = design[[row, i]];
-                                eta_u += x * u[base + i];
-                                eta_v += x * v[base + i];
-                            }
-                            d_eta_u[a] = eta_u;
-                            d_eta_v[a] = eta_v;
-                            s_u += probs_full[[row, a]] * eta_u;
-                            s_v += probs_full[[row, a]] * eta_v;
-                        }
-
-                        for a in 0..m {
-                            let pa = probs_full[[row, a]];
-                            dp_u[a] = pa * (d_eta_u[a] - s_u);
-                            dp_v[a] = pa * (d_eta_v[a] - s_v);
-                        }
-
-                        let mut ds_u_dv = 0.0_f64;
-                        for a in 0..m {
-                            ds_u_dv += dp_v[a] * d_eta_u[a];
-                        }
-                        for a in 0..m {
-                            let pa = probs_full[[row, a]];
-                            ddp[a] = dp_v[a] * (d_eta_u[a] - s_u) - pa * ds_u_dv;
-                        }
-
-                        for a in 0..m {
-                            let pa = probs_full[[row, a]];
-                            let row_a = a * p;
-                            let jaa = w * (ddp[a] - 2.0 * ddp[a] * pa - 2.0 * dp_u[a] * dp_v[a]);
-                            if jaa != 0.0 {
-                                for i in 0..p {
-                                    let xi = design[[row, i]];
-                                    if xi == 0.0 {
-                                        continue;
-                                    }
-                                    let scaled = jaa * xi;
-                                    let out_row = (row_a + i) * dim;
-                                    for j in 0..p {
-                                        mat[out_row + row_a + j] += scaled * design[[row, j]];
-                                    }
-                                }
-                            }
-
-                            for b in (a + 1)..m {
-                                let pb = probs_full[[row, b]];
-                                let jab = -w
-                                    * (ddp[a] * pb
-                                        + dp_u[a] * dp_v[b]
-                                        + dp_v[a] * dp_u[b]
-                                        + pa * ddp[b]);
-                                if jab == 0.0 {
-                                    continue;
-                                }
-                                let row_b = b * p;
-                                for i in 0..p {
-                                    let xi = design[[row, i]];
-                                    if xi == 0.0 {
-                                        continue;
-                                    }
-                                    let scaled = jab * xi;
-                                    let out_a = (row_a + i) * dim;
-                                    let out_b = (row_b + i) * dim;
-                                    for j in 0..p {
-                                        let xj = design[[row, j]];
-                                        let value = scaled * xj;
-                                        mat[out_a + row_b + j] += value;
-                                        mat[out_b + row_a + j] += value;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let mut mat = Array2::<f64>::from_shape_vec((dim, dim), mat)
-                        .expect("batched second-directional buffer is dim·dim");
-                    for i in 0..dim {
-                        for j in (i + 1)..dim {
-                            let avg = 0.5 * (mat[[i, j]] + mat[[j, i]]);
-                            mat[[i, j]] = avg;
-                            mat[[j, i]] = avg;
-                        }
-                    }
-                    mat
-                })
-                .collect();
-            Ok(out)
-        }
     }
 
     fn toy_family_with_penalties(
@@ -5849,225 +4605,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn batched_second_directional_all_axes_matches_per_axis() {
-        // The #1082 fix: `assemble_all_axis_second_directional_derivatives`
-        // (one Gram-assembly pass for all p axes) must equal the per-axis route
-        // `exact_newton_joint_hessiansecond_directional_derivative(e_a)` the
-        // generic trait default loops, axis-by-axis, to bit-tight tolerance.
-        let family = toy_family(9, 3, 4);
-        let p = family.design.ncols();
-        let m = family.active_classes();
-        let n = family.weights.len();
-        let design = family.design.view();
-        let block_states: Vec<ParameterBlockState> = (0..m)
-            .map(|a| {
-                let beta = Array1::<f64>::from_shape_fn(p, |i| {
-                    0.25 * ((a + 1) as f64) - 0.13 * (i as f64)
-                });
-                let eta = Array1::<f64>::from_shape_fn(n, |row| {
-                    (0..p).map(|i| design[[row, i]] * beta[i]).sum()
-                });
-                ParameterBlockState { beta, eta }
-            })
-            .collect();
-        let specs = family.build_block_specs();
-        let dim = m * p;
-
-        // A non-trivial first direction δ (not a canonical axis).
-        let delta = Array1::<f64>::from_shape_fn(dim, |i| {
-            0.4 - 0.07 * (i as f64) + 0.03 * ((i * i) as f64).cos()
-        });
-
-        // Batched: all axes in one pass.
-        let batched = family
-            .joint_jeffreys_information_second_directional_all_axes_with_specs(
-                &block_states,
-                &specs,
-                &delta,
-            )
-            .expect("batched second-directional must succeed")
-            .expect("batched second-directional must be present");
-        assert_eq!(batched.len(), dim, "one matrix per canonical axis");
-
-        // Per-axis reference: the route the generic trait default takes.
-        for axis in 0..dim {
-            let mut e_a = Array1::<f64>::zeros(dim);
-            e_a[axis] = 1.0;
-            let per_axis = family
-                .exact_newton_joint_hessiansecond_directional_derivative(
-                    &block_states,
-                    &delta,
-                    &e_a,
-                )
-                .expect("per-axis second-directional must succeed")
-                .expect("per-axis second-directional must be present");
-            assert_eq!(batched[axis].dim(), (dim, dim));
-            for r in 0..dim {
-                for c in 0..dim {
-                    let a = batched[axis][[r, c]];
-                    let b = per_axis[[r, c]];
-                    assert!(
-                        (a - b).abs() <= 1e-10 * (1.0 + b.abs()),
-                        "axis {axis} entry ({r},{c}): batched {a} != per-axis {b}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn batched_general_directional_derivatives_match_per_direction() {
-        // The penguin #1082 timeout spends each exact outer-gradient eval
-        // rebuilding `D_beta H[delta_j]` for many non-canonical mode-response
-        // directions. The workspace batch must preserve the old per-direction
-        // arithmetic while sharing the row/probability sweep.
-        let family = toy_family(11, 4, 3);
-        let p = family.design.ncols();
-        let m = family.active_classes();
-        let n = family.weights.len();
-        let dim = m * p;
-        let design = family.design.view();
-        let block_states: Vec<ParameterBlockState> = (0..m)
-            .map(|a| {
-                let beta = Array1::<f64>::from_shape_fn(p, |i| {
-                    0.18 * ((a + 2) as f64) + 0.09 * ((i + 1) as f64).sin()
-                });
-                let eta = Array1::<f64>::from_shape_fn(n, |row| {
-                    (0..p).map(|i| design[[row, i]] * beta[i]).sum()
-                });
-                ParameterBlockState { beta, eta }
-            })
-            .collect();
-        let eta = family
-            .collect_eta_matrix(&block_states)
-            .expect("eta collection must succeed");
-        let directions: Vec<Array1<f64>> = (0..5)
-            .map(|seed| {
-                Array1::<f64>::from_shape_fn(dim, |idx| {
-                    0.31 * ((seed + 1 + idx) as f64).sin()
-                        - 0.07 * ((seed * 3 + idx + 2) as f64).cos()
-                })
-            })
-            .collect();
-
-        let batched = family
-            .assemble_directional_derivatives(eta.view(), &directions)
-            .expect("batched first directional derivatives must succeed");
-        assert_eq!(batched.len(), directions.len());
-        for (dir_idx, direction) in directions.iter().enumerate() {
-            let per_direction = family
-                .exact_newton_joint_hessian_directional_derivative(&block_states, direction)
-                .expect("per-direction derivative must succeed")
-                .expect("per-direction derivative must be present");
-            for r in 0..dim {
-                for c in 0..dim {
-                    let a = batched[dir_idx][[r, c]];
-                    let b = per_direction[[r, c]];
-                    assert!(
-                        (a - b).abs() <= 1e-10 * (1.0 + b.abs()),
-                        "direction {dir_idx} entry ({r},{c}): batched {a} != per-direction {b}"
-                    );
-                }
-            }
-        }
-
-        let specs = family.build_block_specs();
-        let workspace = family
-            .exact_newton_joint_hessian_workspace(&block_states, &specs)
-            .expect("workspace build must succeed")
-            .expect("workspace must be present");
-        let operators = workspace
-            .directional_derivative_operators(&directions)
-            .expect("workspace batched operators must succeed");
-        assert_eq!(operators.len(), directions.len());
-        for (dir_idx, maybe_operator) in operators.into_iter().enumerate() {
-            let dense = maybe_operator
-                .expect("workspace must return a derivative operator")
-                .to_dense();
-            for r in 0..dim {
-                for c in 0..dim {
-                    let a = dense[[r, c]];
-                    let b = batched[dir_idx][[r, c]];
-                    assert!(
-                        (a - b).abs() <= 1e-12 * (1.0 + b.abs()),
-                        "operator direction {dir_idx} entry ({r},{c}): {a} != {b}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn workspace_batched_second_directional_pairs_match_per_pair() {
-        // The exact outer Hessian sends arbitrary mode-response pairs through
-        // `second_directional_derivative_operators`. This is the #1082 penguin
-        // hot path: all pair corrections must be fused without changing the
-        // old per-pair second-directional operator values.
-        let family = toy_family(10, 4, 4);
-        let p = family.design.ncols();
-        let m = family.active_classes();
-        let n = family.weights.len();
-        let dim = m * p;
-        let design = family.design.view();
-        let block_states: Vec<ParameterBlockState> = (0..m)
-            .map(|a| {
-                let beta = Array1::<f64>::from_shape_fn(p, |i| {
-                    0.11 * ((a + 3) as f64) - 0.06 * ((i + 2) as f64).cos()
-                });
-                let eta = Array1::<f64>::from_shape_fn(n, |row| {
-                    (0..p).map(|i| design[[row, i]] * beta[i]).sum()
-                });
-                ParameterBlockState { beta, eta }
-            })
-            .collect();
-        let specs = family.build_block_specs();
-        let workspace = family
-            .exact_newton_joint_hessian_workspace(&block_states, &specs)
-            .expect("workspace build must succeed")
-            .expect("workspace must be present");
-        let pairs: Vec<(Array1<f64>, Array1<f64>)> = (0..7)
-            .map(|seed| {
-                let u = Array1::<f64>::from_shape_fn(dim, |idx| {
-                    0.19 * ((seed + idx + 1) as f64).sin()
-                        + 0.05 * ((2 * seed + idx + 3) as f64).cos()
-                });
-                let v = Array1::<f64>::from_shape_fn(dim, |idx| {
-                    -0.17 * ((seed + 2 * idx + 5) as f64).cos()
-                        + 0.04 * ((seed + idx + 7) as f64).sin()
-                });
-                (u, v)
-            })
-            .collect();
-
-        let batched = workspace
-            .second_directional_derivative_operators(&pairs)
-            .expect("workspace batched second-directional operators must succeed");
-        assert_eq!(batched.len(), pairs.len());
-
-        for (pair_idx, ((u, v), maybe_operator)) in
-            pairs.iter().zip(batched.into_iter()).enumerate()
-        {
-            let dense = maybe_operator
-                .expect("workspace must return a second-directional operator")
-                .to_dense();
-            let per_pair = family
-                .exact_newton_joint_hessiansecond_directional_derivative(&block_states, u, v)
-                .expect("per-pair second-directional must succeed")
-                .expect("per-pair second-directional must be present");
-            for r in 0..dim {
-                for c in 0..dim {
-                    let a = dense[[r, c]];
-                    let b = per_pair[[r, c]];
-                    assert!(
-                        (a - b).abs() <= 1e-10 * (1.0 + b.abs()),
-                        "pair {pair_idx} entry ({r},{c}): batched {a} != per-pair {b}"
-                    );
-                }
-            }
-        }
-    }
-
     /// Issue #932 ORACLE: the matrix-free directional / second-directional
     /// joint-Hessian operator must reproduce the dense
     /// `DenseMatrixHyperOperator` path to ≤1e-10 on every consumed surface —
@@ -6128,12 +4665,12 @@ mod tests {
                 .collect();
 
             // First-directional: dense vs matrix-free.
-            let dense_mats = family
-                .assemble_directional_derivatives_from_probs(probs.view(), &directions)
-                .expect("dense directional assembly must succeed");
             for (idx, direction) in directions.iter().enumerate() {
                 let dense = DenseMatrixHyperOperator {
-                    matrix: dense_mats[idx].clone(),
+                    matrix: family
+                        .exact_newton_joint_hessian_directional_derivative(&block_states, direction)
+                        .expect("a dense directional derivative")
+                        .expect("a derivative"),
                 };
                 let mf = family
                     .directional_hyper_operator(
@@ -6163,12 +4700,12 @@ mod tests {
                     (u, v)
                 })
                 .collect();
-            let dense_pairs = family
-                .assemble_second_directional_derivatives_from_probs(probs.view(), &pairs)
-                .expect("dense second-directional assembly must succeed");
             for (idx, (u, v)) in pairs.iter().enumerate() {
                 let dense = DenseMatrixHyperOperator {
-                    matrix: dense_pairs[idx].clone(),
+                    matrix: family
+                        .exact_newton_joint_hessiansecond_directional_derivative(&block_states, u, v)
+                        .expect("a dense second directional derivative")
+                        .expect("a second derivative"),
                 };
                 let mf = family
                     .second_directional_hyper_operator(
@@ -6241,177 +4778,6 @@ mod tests {
             assert!(
                 (a - b).abs() <= 1e-10 * (1.0 + a.abs()),
                 "{ctx}: to_dense[{r},{c}] dense {a} != matrix-free {b}"
-            );
-        }
-    }
-
-    /// #1082: the rotated third information derivative formed through the row kernel
-    /// equals the materialized axes rotated by the drift's congruence.
-    #[test]
-    fn rotated_third_information_axes_match_rotated_materialized_axes_1082() {
-        for &(n, p, k, rank) in &[(11, 4, 3, 2), (17, 10, 3, 7), (13, 3, 5, 5)] {
-            let family = toy_family(n, p, k);
-            let m = family.active_classes();
-            let dim = m * p;
-            let design = family.design.view();
-            let block_states: Vec<ParameterBlockState> = (0..m)
-                .map(|a| {
-                    let beta = Array1::<f64>::from_shape_fn(p, |i| {
-                        0.13 * ((a + 2) as f64) - 0.08 * ((i + 1) as f64).cos()
-                    });
-                    let eta = Array1::<f64>::from_shape_fn(n, |row| {
-                        (0..p).map(|i| design[[row, i]] * beta[i]).sum()
-                    });
-                    ParameterBlockState { beta, eta }
-                })
-                .collect();
-            let eta = family
-                .collect_eta_matrix(&block_states)
-                .expect("eta collection must succeed");
-            let u = Array1::<f64>::from_shape_fn(dim, |idx| 0.23 * ((idx + 1) as f64).sin());
-            let v = Array1::<f64>::from_shape_fn(dim, |idx| -0.17 * ((2 * idx + 3) as f64).cos());
-            let basis = Array2::<f64>::from_shape_fn((dim, rank), |(r, c)| {
-                0.31 * ((r + 3 * c + 1) as f64).sin() + 0.07 * ((2 * r + c + 2) as f64).cos()
-            });
-            let materialized = family
-                .assemble_all_axis_third_directional_derivatives(eta.view(), &u, &v)
-                .expect("materialized third information derivatives");
-            let expected = gam_problem::custom_family::jeffreys_rotated_axis_rows(&materialized, basis.view())
-                .expect("rotated materialized axes");
-            let actual = family
-                .assemble_rotated_all_axis_third_directional_derivatives(
-                    eta.view(),
-                    &u,
-                    &v,
-                    basis.view(),
-                )
-                .expect("row-kernel rotated axes");
-            assert_eq!(actual.dim(), (dim, rank * rank), "n={n} p={p} k={k}");
-            let scale = expected.iter().fold(0.0_f64, |acc, x| acc.max(x.abs()));
-            assert!(
-                scale > 1e-6,
-                "positive control: the rotated third derivative must not vanish (n={n} p={p} k={k})"
-            );
-            for ((index, &want), &got) in expected.indexed_iter().zip(actual.iter()) {
-                assert!(
-                    (want - got).abs() <= 1e-11 * (1.0 + scale),
-                    "n={n} p={p} k={k} row {index:?}: materialized {want} != row-kernel {got}"
-                );
-            }
-        }
-    }
-
-    /// #1082: the rotated second information derivative formed through the row kernel
-    /// equals the materialized axes rotated by the drift's congruence.
-    #[test]
-    fn rotated_second_information_axes_match_rotated_materialized_axes_1082() {
-        for &(n, p, k, rank) in &[(11, 4, 3, 2), (17, 10, 3, 7), (13, 3, 5, 5)] {
-            let family = toy_family(n, p, k);
-            let m = family.active_classes();
-            let dim = m * p;
-            let design = family.design.view();
-            let block_states: Vec<ParameterBlockState> = (0..m)
-                .map(|a| {
-                    let beta = Array1::<f64>::from_shape_fn(p, |i| {
-                        0.13 * ((a + 2) as f64) - 0.08 * ((i + 1) as f64).cos()
-                    });
-                    let eta = Array1::<f64>::from_shape_fn(n, |row| {
-                        (0..p).map(|i| design[[row, i]] * beta[i]).sum()
-                    });
-                    ParameterBlockState { beta, eta }
-                })
-                .collect();
-            let eta = family
-                .collect_eta_matrix(&block_states)
-                .expect("eta collection must succeed");
-            let u = Array1::<f64>::from_shape_fn(dim, |idx| 0.23 * ((idx + 1) as f64).sin());
-            let basis = Array2::<f64>::from_shape_fn((dim, rank), |(r, c)| {
-                0.31 * ((r + 3 * c + 1) as f64).sin() + 0.07 * ((2 * r + c + 2) as f64).cos()
-            });
-            let materialized = family
-                .assemble_all_axis_second_directional_derivatives(eta.view(), &u)
-                .expect("materialized second information derivatives");
-            let expected = gam_problem::custom_family::jeffreys_rotated_axis_rows(&materialized, basis.view())
-                .expect("rotated materialized axes");
-            let probs = family.row_probabilities(eta.view());
-            let actual = family
-                .assemble_rotated_all_axis_second_directional_derivatives(&probs, &u, basis.view())
-                .expect("row-kernel rotated axes");
-            assert_eq!(actual.dim(), (dim, rank * rank), "n={n} p={p} k={k}");
-            let scale = expected.iter().fold(0.0_f64, |acc, x| acc.max(x.abs()));
-            assert!(
-                scale > 1e-6,
-                "positive control: the rotated second derivative must not vanish (n={n} p={p} k={k})"
-            );
-            for ((index, &want), &got) in expected.indexed_iter().zip(actual.iter()) {
-                assert!(
-                    (want - got).abs() <= 1e-11 * (1.0 + scale),
-                    "n={n} p={p} k={k} row {index:?}: materialized {want} != row-kernel {got}"
-                );
-            }
-        }
-    }
-
-    /// #1082: the rotated first information derivative formed through the row kernel
-    /// equals the materialized axes rotated by the drift's congruence.
-    #[test]
-    fn rotated_first_information_axes_match_rotated_materialized_axes_1082() {
-        for &(n, p, k, rank) in &[(11, 4, 3, 2), (17, 10, 3, 7), (13, 3, 5, 5)] {
-            let family = toy_family(n, p, k);
-            let m = family.active_classes();
-            let dim = m * p;
-            let design = family.design.view();
-            let block_states: Vec<ParameterBlockState> = (0..m)
-                .map(|a| {
-                    let beta = Array1::<f64>::from_shape_fn(p, |i| {
-                        0.13 * ((a + 2) as f64) - 0.08 * ((i + 1) as f64).cos()
-                    });
-                    let eta = Array1::<f64>::from_shape_fn(n, |row| {
-                        (0..p).map(|i| design[[row, i]] * beta[i]).sum()
-                    });
-                    ParameterBlockState { beta, eta }
-                })
-                .collect();
-            let eta = family
-                .collect_eta_matrix(&block_states)
-                .expect("eta collection must succeed");
-            let basis = Array2::<f64>::from_shape_fn((dim, rank), |(r, c)| {
-                0.31 * ((r + 3 * c + 1) as f64).sin() + 0.07 * ((2 * r + c + 2) as f64).cos()
-            });
-            let materialized = family.assemble_all_axis_directional_derivatives(eta.view());
-            let expected = gam_problem::custom_family::jeffreys_rotated_axis_rows(&materialized, basis.view())
-                .expect("rotated materialized axes");
-            let probs = family.row_probabilities(eta.view());
-            let actual = family
-                .assemble_rotated_all_axis_directional_derivatives(&probs, basis.view())
-                .expect("row-kernel rotated axes");
-            assert_eq!(actual.dim(), (dim, rank * rank), "n={n} p={p} k={k}");
-            let scale = expected.iter().fold(0.0_f64, |acc, x| acc.max(x.abs()));
-            let tolerance = 1e-11 * (1.0 + scale);
-            assert!(
-                scale > 1e3 * tolerance,
-                "positive control: the rotated first derivative must exceed the agreement bar by three \
-                 orders (n={n} p={p} k={k}, scale {scale:e}, bar {tolerance:e})"
-            );
-            for ((index, &want), &got) in expected.indexed_iter().zip(actual.iter()) {
-                assert!(
-                    (want - got).abs() <= tolerance,
-                    "n={n} p={p} k={k} row {index:?}: materialized {want} != row-kernel {got}"
-                );
-            }
-            // Negative control: rows rotated by a slightly different basis must not agree.
-            let perturbed = &basis * 1.001;
-            let wrong = family
-                .assemble_rotated_all_axis_directional_derivatives(&probs, perturbed.view())
-                .expect("row-kernel rotated axes, perturbed basis");
-            let gap = expected
-                .iter()
-                .zip(wrong.iter())
-                .fold(0.0_f64, |acc, (want, got)| acc.max((want - got).abs()));
-            assert!(
-                gap > 1e3 * tolerance,
-                "negative control: a perturbed basis must break agreement (n={n} p={p} k={k}, gap \
-                 {gap:e}, bar {tolerance:e})"
             );
         }
     }
@@ -7056,191 +5422,84 @@ mod tests {
         );
     }
 
-    // ----------------------------------------------------------------------
-    // #932 doctrine oracle for the softmax directional / second-directional
-    // joint-Hessian assembly.
-    //
-    // The production generated path builds the per-canonical-axis derivatives of the
-    // joint softmax Fisher Hessian `H(β) = block(Xᵀ W(β) X)`,
-    // `W = diag(p) − p pᵀ`, in one fused row sweep
-    // (`assemble_all_axis_directional_derivatives`,
-    // `assemble_all_axis_second_directional_derivatives`). Their
-    // `diag(p)−ppᵀ` coefficients come from the same normalized-softmax
-    // perturbation expression as the general-direction path. This independent
-    // finite-difference oracle catches a dropped or mis-weighted coefficient
-    // (the #736/#947 bug genus), not divergence between production formulas.
-    //
-    // MECHANICAL SOURCE (independent of the assembly under test):
-    //  * `H(β) = exact_newton_joint_hessian(β)` is the STATIC joint Fisher
-    //    Hessian — the assembly's own zeroth order. Its derivative along the
-    //    canonical axis `e_{(a0,i0)}` is `∂H/∂β_{a0,i0}`, which we take by a
-    //    central finite difference of `H` (a quantity that never calls the
-    //    directional assembly). This pins the FIRST-directional set.
-    //  * `Hdot[δ](β) = exact_newton_joint_hessian_directional_derivative(β, δ)`
-    //    via the per-direction `directional_fisher_jet` → `dense_block_xtwx`
-    //    route (the GENERAL-direction branch, NOT the canonical-axis memo). Its
-    //    derivative along canonical axis `e_a` is `∂Hdot[δ]/∂β_a`, taken by a
-    //    central FD of `Hdot[δ]`. This pins the SECOND-directional set against a
-    //    different assembly than the one under test.
-    // ----------------------------------------------------------------------
-
-    /// Perturb a stacked β set by `factor·X·e_{(a0,i0)}` in the η domain: add
-    /// `factor` to coefficient `i0` of class `a0` and rebuild the η states.
-    fn perturb_axis(
-        family: &MultinomialFamily,
-        betas: &[Array1<f64>],
-        a0: usize,
-        i0: usize,
-        factor: f64,
-    ) -> Vec<ParameterBlockState> {
-        let mut shifted = betas.to_vec();
-        shifted[a0][i0] += factor;
-        states_at_betas(family, &shifted)
-    }
-
+    /// Each derivative of the information is the central difference quotient of the one before it:
+    /// the first of the Hessian, the second of the first, the third of the second. The batches over
+    /// all axes, which the Jeffreys term reads in the basis `U`, are the same derivatives rotated
+    /// (#932, #979, #1082).
     #[test]
-    fn all_axis_directional_derivatives_match_static_hessian_finite_difference() {
-        // K = 4 ⇒ M = 3 active classes with genuine off-diagonal softmax
-        // coupling; p = 3 coefficients per class.
-        let n = 11;
-        let p = 3;
-        let k = 4;
-        let family = family_with_weights(
-            n,
-            p,
-            k,
-            Array1::from_shape_fn(n, |i| 0.5 + 0.4 * ((i as f64) * 0.41).sin().abs()),
-        );
-        let m = family.active_classes();
-        let total = m * p;
-        let betas = sample_betas(m, p, 0.6);
-        let states = states_at_betas(&family, &betas);
-        let eta = family.collect_eta_matrix(&states).expect("eta collect");
-
-        let hand = family.assemble_all_axis_directional_derivatives(eta.view());
-        assert_eq!(
-            hand.len(),
-            total,
-            "one directional matrix per canonical axis"
-        );
-
-        let eps = 1.0e-6;
-        let mut max_rel = 0.0_f64;
-        for a0 in 0..m {
-            for i0 in 0..p {
-                let axis = a0 * p + i0;
-                let h_plus = family
-                    .exact_newton_joint_hessian(&perturb_axis(&family, &betas, a0, i0, eps))
-                    .expect("H+")
-                    .expect("H+ some");
-                let h_minus = family
-                    .exact_newton_joint_hessian(&perturb_axis(&family, &betas, a0, i0, -eps))
-                    .expect("H-")
-                    .expect("H- some");
-                let hand_axis = &hand[axis];
-                for r in 0..total {
-                    for c in 0..total {
-                        let fd = (h_plus[[r, c]] - h_minus[[r, c]]) / (2.0 * eps);
-                        let scale = fd.abs().max(hand_axis[[r, c]].abs()).max(1.0);
-                        max_rel = max_rel.max((hand_axis[[r, c]] - fd).abs() / scale);
-                    }
-                }
-            }
-        }
-        assert!(
-            max_rel <= 1.0e-6,
-            "softmax all-axis directional assembly drifted from the static-Hessian \
-             finite difference by relative {max_rel:.3e}"
-        );
-    }
-
-    #[test]
-    fn all_axis_second_directional_derivatives_match_directional_finite_difference() {
-        let n = 10;
-        let p = 3;
-        let k = 4;
-        let family = family_with_weights(
-            n,
-            p,
-            k,
-            Array1::from_shape_fn(n, |i| 0.6 + 0.3 * ((i as f64) * 0.53).cos().abs()),
-        );
-        let m = family.active_classes();
-        let total = m * p;
-        let betas = sample_betas(m, p, 0.5);
-        let states = states_at_betas(&family, &betas);
-        let eta = family.collect_eta_matrix(&states).expect("eta collect");
-
-        // Fixed first direction δ (the u-direction), a non-canonical mode so the
-        // mechanical witness exercises the general directional jet branch.
-        let delta = Array1::from_shape_fn(total, |idx| 0.4 * ((idx as f64 * 1.7 + 0.3).sin()));
-
-        let hand = family
-            .assemble_all_axis_second_directional_derivatives(eta.view(), &delta)
-            .expect("second-directional assembly");
-        assert_eq!(hand.len(), total, "one second-directional matrix per axis");
-
-        // Mechanical witness: Hdot[δ](β) by the per-direction jet route, FD'd
-        // along each canonical axis. Force the GENERAL-direction branch (not the
-        // canonical-axis memo) — δ is a dense mode, so the branch is taken.
-        let hdot_at = |st: &[ParameterBlockState]| -> Array2<f64> {
-            family
-                .exact_newton_joint_hessian_directional_derivative(st, &delta)
-                .expect("Hdot")
-                .expect("Hdot some")
-        };
-
-        let eps = 1.0e-6;
-        let mut max_rel = 0.0_f64;
-        for a0 in 0..m {
-            for i0 in 0..p {
-                let axis = a0 * p + i0;
-                let hd_plus = hdot_at(&perturb_axis(&family, &betas, a0, i0, eps));
-                let hd_minus = hdot_at(&perturb_axis(&family, &betas, a0, i0, -eps));
-                let hand_axis = &hand[axis];
-                for r in 0..total {
-                    for c in 0..total {
-                        let fd = (hd_plus[[r, c]] - hd_minus[[r, c]]) / (2.0 * eps);
-                        let scale = fd.abs().max(hand_axis[[r, c]].abs()).max(1.0);
-                        max_rel = max_rel.max((hand_axis[[r, c]] - fd).abs() / scale);
-                    }
-                }
-            }
-        }
-        assert!(
-            max_rel <= 1.0e-5,
-            "softmax all-axis second-directional assembly drifted from the directional \
-             finite difference by relative {max_rel:.3e}"
-        );
-    }
-
-    #[test]
-    fn multinomial_third_information_matches_second_fd_979() {
-        let (n, p, k) = (10, 3, 4);
+    fn each_information_derivative_is_the_difference_quotient_of_the_one_before_it() {
+        let (n, p, k, rank) = (10, 3, 4, 5);
         let family = family_with_weights(n, p, k, Array1::from_shape_fn(n, |i| 0.6 + i as f64 / 20.0));
-        let m = family.active_classes();
-        let total = m * p;
-        let u = Array1::from_shape_fn(total, |i| (0.3 + i as f64).sin());
-        let v = Array1::from_shape_fn(total, |i| (0.7 + 0.4 * i as f64).cos());
+        let specs = family.build_block_specs();
+        let dim = family.beta_flat_dim();
+        let u = Array1::from_shape_fn(dim, |i| (0.3 + i as f64).sin());
+        let v = Array1::from_shape_fn(dim, |i| (0.7 + 0.4 * i as f64).cos());
+        let basis = Array2::from_shape_fn((dim, rank), |(r, c)| {
+            0.31 * ((r + 3 * c + 1) as f64).sin() + 0.07 * ((2 * r + c + 2) as f64).cos()
+        });
+        let hessian = |at: &[ParameterBlockState]| family.exact_newton_joint_hessian(at).unwrap().unwrap();
+        let first = |at: &[ParameterBlockState], along: &Array1<f64>| {
+            family.exact_newton_joint_hessian_directional_derivative(at, along).unwrap().unwrap()
+        };
+        let second = |at: &[ParameterBlockState], along: &Array1<f64>| {
+            family
+                .exact_newton_joint_hessiansecond_directional_derivative(at, &u, along)
+                .unwrap()
+                .unwrap()
+        };
         for scale in [0.5, 6.0] {
-            let betas = sample_betas(m, p, scale);
+            let betas = sample_betas(family.active_classes(), p, scale);
             let states = states_at_betas(&family, &betas);
-            let eta = family.collect_eta_matrix(&states).unwrap();
-            let exact = family.assemble_all_axis_third_directional_derivatives(eta.view(), &u, &v).unwrap();
-            let h = 1.0e-5;
-            for class in 0..m { for column in 0..p {
-                let axis = class*p + column;
-                let eval = |step| family.exact_newton_joint_hessiansecond_directional_derivative(
-                    &perturb_axis(&family, &betas, class, column, step), &u, &v,
-                ).unwrap().unwrap();
-                let plus = eval(h);
-                let minus = eval(-h);
-                for a in 0..total { for b in 0..total {
-                    let fd = (plus[[a,b]] - minus[[a,b]]) / (2.0*h);
-                    assert!((exact[axis][[a,b]] - fd).abs() < 2.0e-7*(1.0+fd.abs()),
-                        "scale={scale} axis={axis} row={a} col={b}: third={} fd={fd}", exact[axis][[a,b]]);
-                }}
-            }}
+            let quotients = |before: &dyn Fn(&[ParameterBlockState]) -> Array2<f64>| -> Vec<Array2<f64>> {
+                let step = 1.0e-5;
+                (0..dim)
+                    .map(|a| {
+                        let axis = Array1::from_shape_fn(dim, |i| f64::from(u8::from(i == a)));
+                        let at = |by| before(&states_at_betas(&family, &perturb(&betas, &axis, by)));
+                        (at(step) - at(-step)) / (2.0 * step)
+                    })
+                    .collect()
+            };
+            let near = |what: &str, found: &Array2<f64>, expected: &Array2<f64>| {
+                assert_eq!(found.dim(), expected.dim(), "{what}");
+                let largest = expected.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+                assert!(largest > 1.0e-4, "{what} vanishes at scale {scale}: {largest:e}");
+                for (found, expected) in found.iter().zip(expected) {
+                    assert!(
+                        (found - expected).abs() <= 1.0e-6 * (1.0 + largest),
+                        "{what} at scale {scale}: {found} against {expected}"
+                    );
+                }
+            };
+            let rotated = |axes: &[Array2<f64>]| {
+                gam_problem::custom_family::jeffreys_rotated_axis_rows(axes, basis.view()).unwrap()
+            };
+
+            let of_hessian = quotients(&hessian);
+            let of_first = quotients(&|at| first(at, &u));
+            let of_second = quotients(&|at| second(at, &v));
+            for (a, (one, two)) in of_hessian.iter().zip(&of_first).enumerate() {
+                let axis = Array1::from_shape_fn(dim, |i| f64::from(u8::from(i == a)));
+                near("the first derivative", &first(&states, &axis), one);
+                near("the second derivative", &second(&states, &axis), two);
+            }
+            let batch = family.first_directional_rotated_all_axes(&states, &specs, basis.view());
+            near("the first derivatives in the basis", &batch.unwrap(), &rotated(&of_hessian));
+            let given = family
+                .joint_jeffreys_information_second_directional_rotated_all_axes_each_with_specs(
+                    &states,
+                    &specs,
+                    std::slice::from_ref(&u),
+                    basis.view(),
+                    &mut |_, rows| {
+                        near("the second derivatives in the basis", &rows, &rotated(&of_first));
+                        Ok(())
+                    },
+                );
+            assert_eq!(given, Ok(true));
+            let batch =
+                family.third_directional_rotated_all_axes(&states, &specs, &u, &v, basis.view());
+            near("the third derivatives in the basis", &batch.unwrap().unwrap(), &rotated(&of_second));
         }
     }
 
