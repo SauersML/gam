@@ -17,7 +17,8 @@ pub(super) struct SearchProblem<'a> {
     pub(super) cfg: Arc<RemlConfig>,
     pub(super) weights: ArrayView1<'a, f64>,
     pub(super) columns: usize,
-    pub(super) scale: gam_problem::ResolvedLikelihoodScale,
+    /// [`outer_information_count`] of the fit.
+    pub(super) information_count: f64,
     /// The caller's ρ, when it has one coordinate per penalty.
     pub(super) heuristic: Option<ArrayView1<'a, f64>>,
     /// `XᵀWX` on each penalty's columns at the cold P-IRLS start.
@@ -49,7 +50,7 @@ impl SearchProblem<'_> {
             .with_hessian(Derivative::Analytic)
             .with_tolerance(self.cfg.reml_convergence_tolerance)
             .with_problem_size(self.weights.len(), self.columns)
-            .with_information_count(outer_information_count(self.scale, self.weights))
+            .with_information_count(self.information_count)
             .with_bounds(joint(&domain.lower, lower), joint(&domain.upper, upper))
             .with_limit_faces(limits(&domain.lower_is_limit), limits(&domain.upper_is_limit))
             // One coordinate layout for every order the terms and tensor margins
@@ -109,7 +110,7 @@ impl SearchProblem<'_> {
             gradient,
             Some(&crate::rho_optimizer::rail_relaxed_bounds(&bounds)),
         );
-        let resolution = 0.5 / outer_information_count(self.scale, self.weights);
+        let resolution = 0.5 / self.information_count;
         let error = outer
             .criterion_certificate
             .as_mut()
@@ -509,25 +510,17 @@ impl ShapeSearch {
 /// under.
 pub(crate) fn freeze_lambda_search_nuisance_at_canonical_anchor(
     reml_state: &RemlState<'_>,
-    resolved_likelihood_scale: &gam_problem::ResolvedLikelihoodScale,
-    k: usize,
     external_hyper_count: usize,
 ) -> Result<(), EstimationError> {
-    let family = match resolved_likelihood_scale {
-        gam_problem::ResolvedLikelihoodScale::Gamma {
-            estimated: true, ..
-        } => "gamma shape",
-        gam_problem::ResolvedLikelihoodScale::Tweedie {
-            estimated: true, ..
-        } => "tweedie dispersion",
-        gam_problem::ResolvedLikelihoodScale::BetaPrecision {
-            estimated: true, ..
-        } => "beta precision",
-        gam_problem::ResolvedLikelihoodScale::Dispersion {
-            estimated: true, ..
-        } => "dispersion",
+    use gam_problem::ResolvedLikelihoodScale as Scale;
+    let family = match reml_state.config.likelihood.resolved_scale()? {
+        Scale::Gamma { estimated: true, .. } => "gamma shape",
+        Scale::Tweedie { estimated: true, .. } => "tweedie dispersion",
+        Scale::BetaPrecision { estimated: true, .. } => "beta precision",
+        Scale::Dispersion { estimated: true, .. } => "dispersion",
         _ => return Ok(()),
     };
+    let k = reml_state.canonical_penalties().len();
     let frozen = &reml_state.frozen_scale;
     if k == 0 || frozen.load(Ordering::Relaxed) != 0 {
         return Ok(());
@@ -614,7 +607,7 @@ mod newton_decrement_4595_tests {
 ///
 /// The match is exhaustive on purpose: a new scale variant has to decide
 /// whether it absorbs the weights.
-fn outer_information_count(
+pub(super) fn outer_information_count(
     scale: gam_problem::ResolvedLikelihoodScale,
     prior_weights: ndarray::ArrayView1<'_, f64>,
 ) -> f64 {

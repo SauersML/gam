@@ -110,7 +110,7 @@ impl StudentTScale {
     pub(crate) fn from_likelihood(likelihood: &GlmLikelihoodSpec) -> Result<Self, EstimationError> {
         match likelihood.student_t_parameters() {
             Some(Ok((sigma, nu))) => Self::new(sigma, nu),
-            Some(Err(error)) => Err(EstimationError::InvalidInput(error.to_string())),
+            Some(Err(error)) => Err(error.into()),
             None => Err(EstimationError::InvalidInput(format!(
                 "Student-t row geometry requested for the {} family",
                 likelihood.spec.response.name()

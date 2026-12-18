@@ -512,17 +512,14 @@ impl<'a> RemlState<'a> {
         &self,
         likelihood: &mut GlmLikelihoodSpec,
     ) -> Result<(), EstimationError> {
-        let invalid = |error: gam_problem::InvalidLikelihoodScale| {
-            EstimationError::InvalidInput(error.to_string())
-        };
-        let estimated = likelihood.estimated_scale().map_err(invalid)?.is_some();
+        let estimated = likelihood.estimated_scale()?.is_some();
         let bits = self.frozen_scale.load(Ordering::Relaxed);
         if !estimated || bits == 0 {
             return Ok(());
         }
         // Checked again with its new value, which must be finite and positive.
         *likelihood = likelihood.clone().with_scale_held(f64::from_bits(bits));
-        likelihood.resolved_scale().map_err(invalid)?;
+        likelihood.resolved_scale()?;
         Ok(())
     }
 
@@ -1445,12 +1442,7 @@ impl<'a> RemlState<'a> {
         // the anchor at ρ = 0, before any warm start
         // (`freeze_lambda_search_nuisance_at_canonical_anchor`), so the scale depends on data and
         // model alone (#2363).
-        let estimated = pirls_result
-            .likelihood
-            .estimated_scale()
-            .map_err(|error| EstimationError::InvalidInput(error.to_string()))?
-            .is_some();
-        if estimated
+        if pirls_result.likelihood.estimated_scale()?.is_some()
             && self.frozen_scale.load(Ordering::Relaxed) == 0
             && pirls_result.status.is_converged()
         {

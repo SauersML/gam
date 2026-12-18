@@ -2260,21 +2260,6 @@ impl ResolvedLikelihoodScale {
         }
     }
 
-    pub fn tweedie_phi(self) -> Result<f64, InvalidLikelihoodScale> {
-        match self {
-            Self::Tweedie { phi, .. } => Ok(phi.value()),
-            other => Err(other.wrong_family("a Tweedie dispersion")),
-        }
-    }
-
-    /// `φ` of [`Self::Dispersion`].
-    pub fn dispersion_phi(self) -> Result<f64, InvalidLikelihoodScale> {
-        match self {
-            Self::Dispersion { phi, .. } => Ok(phi.value()),
-            other => Err(other.wrong_family("an exponential-dispersion phi")),
-        }
-    }
-
     /// `ln φ` of [`Self::Dispersion`].
     pub fn dispersion_log_phi(self) -> Result<f64, InvalidLikelihoodScale> {
         match self {

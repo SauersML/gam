@@ -1226,6 +1226,12 @@ mod trial_point_classification_tests {
     }
 }
 
+impl From<crate::InvalidLikelihoodScale> for EstimationError {
+    fn from(error: crate::InvalidLikelihoodScale) -> Self {
+        Self::InvalidInput(error.to_string())
+    }
+}
+
 impl From<LinalgError> for EstimationError {
     fn from(error: LinalgError) -> Self {
         match error {

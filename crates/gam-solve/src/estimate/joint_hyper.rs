@@ -238,23 +238,10 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
     /// The shared anchor clears every in-memory predictor before solving, which
     /// makes the resulting nuisance a function of the data, the model spec and
     /// the construction design alone.
-    fn anchor_fit_nuisance(
-        &self,
-        external_hyper_count: usize,
-    ) -> Result<(), EstimationError> {
-        let resolved_likelihood_scale = self
-            .reml_state
-            .config
-            .likelihood
-            .resolved_scale()
-            .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-        let k = self.reml_state.canonical_penalties.len();
-
+    fn anchor_fit_nuisance(&self, designs: usize) -> Result<(), EstimationError> {
         super::optimizer::freeze_lambda_search_nuisance_at_canonical_anchor(
             &self.reml_state,
-            &resolved_likelihood_scale,
-            k,
-            external_hyper_count,
+            designs,
         )
     }
 

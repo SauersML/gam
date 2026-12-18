@@ -120,7 +120,7 @@ impl<'a> RemlState<'a> {
             let (_, c_array, d_array) = self.hessian_surface_arrays(pirls_result)?;
             (
                 DispersionHandling::Fixed {
-                    phi: reml_fixed_glm_dispersion(&pirls_result.likelihood)?,
+                    phi: crate::pirls::fixed_glm_dispersion(&pirls_result.likelihood)?,
                     include_logdet_h: true,
                     include_logdet_s: true,
                 },
@@ -168,7 +168,7 @@ impl<'a> RemlState<'a> {
         }
         let (w, c, d) = self.hessian_surface_arrays(pirls_result)?;
         let link = &likelihood.spec.link;
-        let phi = reml_fixed_glm_dispersion(likelihood)?;
+        let phi = crate::pirls::fixed_glm_dispersion(likelihood)?;
         let eta = &pirls_result.final_eta;
         let rows = crate::pirls::par_certified_rows(eta.len(), |row| {
             let [_, _, _, e, f] = crate::pirls::bernoulli_observed_information_jet(

@@ -46,7 +46,7 @@ use inference::{
     AcceptedFit, CoefficientCovariance, FittedDispersion, ModeFactors, NearestFeasible,
     reserve_inference_memory,
 };
-use search::{SearchProblem, ShapeSearch};
+use search::{SearchProblem, ShapeSearch, outer_information_count};
 
 /// Fit an external design. `heuristic_log_lambdas` is where the smoothing search
 /// starts, when it has one value for each penalty.
@@ -143,12 +143,8 @@ pub(crate) fn optimize_external_design_with_specs(
     // The directions to integrate are chosen once, at the certified optimum of Laplace's
     // criterion (#1082).
     state.set_skewed_directions(super::reml::outer_eval::SkewedDirections::Deferred);
-    let scale = cfg
-        .likelihood
-        .resolved_scale()
-        .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
     // Before any warm start can reach the state (#2363).
-    freeze_lambda_search_nuisance_at_canonical_anchor(&state, &scale, k, 0)?;
+    freeze_lambda_search_nuisance_at_canonical_anchor(&state, 0)?;
     // `W` is the working weight at the cold P-IRLS start under the frozen
     // nuisance, so the domain follows the response's units (#2812, #2902). It
     // needs no inner solve.
@@ -171,7 +167,7 @@ pub(crate) fn optimize_external_design_with_specs(
         cfg: Arc::clone(&cfg),
         weights: w,
         columns: p,
-        scale,
+        information_count: outer_information_count(cfg.likelihood.resolved_scale()?, w),
         heuristic: heuristic_log_lambdas
             .filter(|given| given.len() == k)
             .map(ArrayView1::from),

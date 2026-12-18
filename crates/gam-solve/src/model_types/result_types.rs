@@ -2945,8 +2945,7 @@ impl UnifiedFitResult {
         validate_likelihood_scale_estimation(self.likelihood_scale)?;
         if let Some(spec) = self.likelihood_family.as_ref() {
             GlmLikelihoodSpec { spec: spec.clone(), scale: self.likelihood_scale }
-                .resolved_scale()
-                .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
+                .resolved_scale()?;
         }
         finite("log_likelihood", [&self.log_likelihood])?;
         finite("deviance", [&self.deviance])?;
@@ -3319,9 +3318,7 @@ impl UnifiedFitResult {
             return Ok(None);
         };
         let likelihood = GlmLikelihoodSpec { spec, scale: self.likelihood_scale };
-        let scale = likelihood
-            .resolved_scale()
-            .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
+        let scale = likelihood.resolved_scale()?;
         let dispersion = match scale {
             Unspecified => None,
             ProfiledGaussian => {
@@ -3381,9 +3378,8 @@ impl UnifiedFitResult {
             return Ok(1.0);
         };
         // A family without a dispersion has the unit scale that its likelihood states (gam#3568).
-        likelihood
-            .coefficient_covariance_scale(dispersion.map_or(1.0, |dispersion| dispersion.phi()))
-            .map_err(|error| EstimationError::InvalidInput(error.to_string()))
+        let phi = dispersion.map_or(1.0, |dispersion| dispersion.phi());
+        Ok(likelihood.coefficient_covariance_scale(phi)?)
     }
 
     /// Whether this fit selected any smoothing coordinate. `lambdas` doesn't say so: a
