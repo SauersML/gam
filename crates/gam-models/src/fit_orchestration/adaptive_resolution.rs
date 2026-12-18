@@ -862,12 +862,26 @@ fn widest_dense_hessian() -> usize {
     (bytes / size_of::<f64>()).isqrt()
 }
 
-/// The most centers that a smooth without a size of its own grows to. Every center is a dense
-/// column: a size costs `n·k²` operations to score and `k³` at each strength of its fit, so from
-/// here one more doubling takes three to seven times as long as all smaller sizes together. A
-/// smooth that starts with more keeps them, and `k=` sets any number. A wave with twelve periods
-/// around a sphere needs 512 in 3,000 rows: 256 show nothing of it.
-const MOST_GROWN_CENTERS: usize = 512;
+/// The most work ([`work_of_a_fit`]) for which a smooth without a size of its own grows. It takes
+/// about ten seconds on four cores, whatever the shape of the table: 520 centers in 2,000 rows, 350
+/// in 50,000, 200 in 200,000. A smooth that starts with more keeps them, and `k=` sets any number.
+/// A wave with twelve periods around a sphere needs 512 in 3,000 rows: 256 show nothing of it.
+const WORK_OF_THE_LARGEST_GROWTH: f64 = 9e9;
+
+/// The operations of a fit with `centers` dense columns, up to one common factor: `n·k²` for their
+/// products, and `k³` at each strength that the search visits. Fits of a sphere with 200 and 400
+/// centers in 2,000 rows and of a surface with 108 to 432 in 50,000 put the weight of the second
+/// near sixty.
+fn work_of_a_fit(rows: usize, centers: usize) -> f64 {
+    let (rows, centers) = (rows as f64, centers as f64);
+    centers * centers * (rows + 60.0 * centers)
+}
+
+/// The most centers that a smooth in a table with `rows` grows to.
+fn most_grown_centers(rows: usize) -> usize {
+    let affordable = |&centers: &usize| work_of_a_fit(rows, centers) <= WORK_OF_THE_LARGEST_GROWTH;
+    (1..).take_while(affordable).last().unwrap_or(0)
+}
 
 /// The next nested chain level of every `open` adaptive term of the converged
 /// `result`, in formula order, in each of its [`growth_directions`] that the fit
@@ -932,7 +946,8 @@ fn adaptive_refinements(
             let grown = |support: &AdaptiveResolution| {
                 gam_terms::smooth::refined_adaptive_resolution(&current, support).exceeds(&current)
             };
-            let within_reach = support.clone().at_most(MOST_GROWN_CENTERS.max(centers));
+            let most = most_grown_centers(values.nrows()).max(centers);
+            let within_reach = support.clone().at_most(most);
             if grown(&support) && !grown(&within_reach) {
                 let note = format!(
                     "Adaptive resolution: '{term_name}' has {current}, and a smooth without a size \
@@ -1206,6 +1221,16 @@ mod adaptive_spatial_resolution_tests {
         // A second look is for tables where it is cheap.
         let ahead = |rows, centers| sizes_looked_ahead(rows, &AdaptiveResolution::Centers(centers));
         assert_eq!([ahead(3_000, 512), ahead(50_000, 216), ahead(50_000, 432)], [2, 1, 1]);
+    }
+
+    /// A small table follows a fine wave on a sphere, which needs 512 centers. A large one stops
+    /// before a fit takes minutes, and a few thousand rows more never allow more centers.
+    #[test]
+    fn a_smooth_grows_as_far_as_one_fit_is_affordable() {
+        let most = [2_000, 3_000, 20_000, 50_000, 200_000, 1_000_000].map(most_grown_centers);
+        assert!(most.is_sorted_by(|a, b| a > b), "{most:?}");
+        assert!((512..896).contains(&most[1]) && most[0] < 896, "{most:?}");
+        assert!((216..432).contains(&most[3]), "{most:?}");
     }
 
     /// A trial size under constraints is judged by its evidence and forms no moments, whatever
