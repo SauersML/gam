@@ -159,6 +159,13 @@ def ahead():
     return subprocess.Popen(asker("bash", "-c", USUAL), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, start_new_session=True)
 
 
+def processors():
+    """(time spent, time idle) of all processors so far; nothing where there is no /proc."""
+    if not os.path.exists("/proc/stat"): return 0, 0
+    n = [int(x) for x in open("/proc/stat").readline().split()[1:9]]; idle = n[3] + n[4]
+    return sum(n) - idle, idle
+
+
 def answer(name, oid, old):
     global here
     part = lambda f: mail("show", f"{oid}:{f}").stdout
@@ -166,7 +173,7 @@ def answer(name, oid, old):
     facts = {"sha": sha, "minutes": minutes, "waited": int(time.time()) - asked}
     claim = commit(state(name, state="started", **facts), old)
     if mail("push", "-q", f"--force-with-lease=refs/ask/answers/{name}:{old}", ORIGIN, f"{claim}:refs/ask/answers/{name}").returncode: return  # another runner was faster
-    began = time.time(); print(f"== {name} at {sha}, waited {facts['waited']} s", flush=True)
+    began = time.time(); busy, idle = processors(); print(f"== {name} at {sha}, waited {facts['waited']} s", flush=True)
     folder = state(name, state="answered", **facts); out = TEMP + "/out"; tmp = TEMP + "/tmp"
     for d in (out, tmp): shutil.rmtree(d, ignore_errors=True); os.makedirs(d); own(d, AS)
     here = sha
@@ -182,13 +189,14 @@ def answer(name, oid, old):
             except subprocess.TimeoutExpired: code = "cut off"
             end(p, 10 if code == "cut off" else 1)
     for d in (out, tmp): own(d, "")
+    busy, idle = (b - a for a, b in zip((busy, idle), processors()))
     text = open(folder + "/log", errors="replace").read()
     if len(text) > 4e6: text = text[:1_000_000] + "\n[... cut ...]\n" + text[-3_000_000:]; open(folder + "/log", "w").write(text)
     size = sum(os.path.getsize(os.path.join(d, x)) for d, _, names in os.walk(out) for x in names)
     if size < 50e6: shutil.copytree(out, folder + "/out", symlinks=True)
     s = json.load(open(folder + "/state.json"))
     first = lambda *args: subprocess.run(asker(*args), capture_output=True, text=True).stdout.strip()
-    s |= {"compiler": first("rustc", "--version"), "machine": f"{os.cpu_count()} x " + first("sed", "-n", "s/^model name.*: //p;T;q", "/proc/cpuinfo"), "exit": code, "seconds": round(time.time() - began), "built": re.findall(r"Finished .* in ([\dmhs. ]+)", text), "out": size, "free": shutil.disk_usage(".").free}
+    s |= {"compiler": first("rustc", "--version"), "machine": f"{os.cpu_count()} x " + first("sed", "-n", "s/^model name.*: //p;T;q", "/proc/cpuinfo"), "exit": code, "seconds": round(time.time() - began), "busy": round(busy / max(1, busy + idle), 2), "built": re.findall(r"Finished .* in ([\dmhs. ]+)", text), "out": size, "free": shutil.disk_usage(".").free}
     with open(folder + "/state.json", "w") as f: json.dump(s, f)
     print(text[-20000:]); print(f"== {name}: {code}, {s['seconds']} s, built in {s['built']}, {s['free'] / 1e9:.1f} GB free", flush=True)
     if part("verdict") and code != "cut off": write_on_commit(part("verdict").strip(), sha, code == 0, text)
