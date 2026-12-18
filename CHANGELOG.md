@@ -98,6 +98,11 @@
   score. Predictions, their errors, leave-one-out results and the conditional residual of such models change.
   The saved file now carries the first columns as well, so models saved before have to be fitted again. Fits
   without such a search predict as before.
+- **A value far out no longer stops a yes/no marginal slope.** The fit ended with "runaway detected" as soon as
+  the predictor of one row reached 35. One row with a very large covariate does that in a sound fit, and one
+  try of the smoothing search was enough to end it. Separation is told from the likelihood itself, and the fit
+  then takes the Jeffreys prior. The old rule stood before that and refused such data too. Fits that ended well
+  are unchanged.
 - **A survival marginal slope whose length scale is searched can be saved.** When the score depends on the
   covariates and the main formula has a smooth without `length_scale=`, saving was refused, because the saved
   model could not rebuild the columns its score was standardised on. It now carries them, as the yes/no model
