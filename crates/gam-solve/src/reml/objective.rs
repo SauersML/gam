@@ -461,21 +461,21 @@ impl<'a> RemlState<'a> {
     /// the error the mode leaves in `V`.
     fn presented_inner_kkt_residual(
         &self,
-        residual: Option<crate::model_types::ProjectedKktResidual>,
+        pirls_result: &PirlsResult,
         populate: bool,
     ) -> Option<crate::model_types::ProjectedKktResidual> {
-        if let Some(residual) = residual.as_ref() {
-            let source = if self.gaussian_fixed_cache_eligible() {
-                crate::estimate::outer_eval_capture::InnerResidualSource::NormalEquations
-            } else {
-                crate::estimate::outer_eval_capture::InnerResidualSource::InnerGradient
-            };
-            crate::estimate::outer_eval_capture::stash_certificate_band_residual(
-                residual.clone(),
-                source,
-            );
+        use crate::estimate::outer_eval_capture as capture;
+        if !populate && !capture::certificate_parts_capture_enabled() {
+            return None;
         }
-        residual.filter(|_| populate)
+        let residual = self.inner_kkt_residual_original_basis(pirls_result)?;
+        let source = if self.gaussian_fixed_cache_eligible() {
+            capture::InnerResidualSource::NormalEquations
+        } else {
+            capture::InnerResidualSource::InnerGradient
+        };
+        capture::stash_certificate_band_residual(residual.clone(), source);
+        populate.then_some(residual)
     }
 
     pub(crate) fn finish_assembly(
@@ -641,15 +641,8 @@ impl<'a> RemlState<'a> {
         // with `HessianNotPositiveDefinite`, and the Gershgorin bound only describes it (#2657).
         //
         // β, `H` and the residual are in the original basis here. Sparse fits have no constraints.
-        let presented = populate_inner_kkt
-            || crate::estimate::outer_eval_capture::certificate_parts_capture_enabled();
-        let inner_kkt_residual = if presented {
-            self.inner_kkt_residual_original_basis(pirls_result)
-        } else {
-            None
-        };
         let inner_kkt_residual =
-            self.presented_inner_kkt_residual(inner_kkt_residual, populate_inner_kkt);
+            self.presented_inner_kkt_residual(pirls_result, populate_inner_kkt);
         self.finish_assembly(
             pirls_result,
             ctx,
@@ -708,72 +701,18 @@ impl<'a> RemlState<'a> {
             None => root,
         };
 
-        // #1271 diagnostic: the REML log-determinant internals of each dense
-        // evaluation, read by a test-installed logger.
         if log::log_enabled!(log::Level::Debug) {
-            use faer::Side;
-            use gam_linalg::faer_ndarray::FaerEigh;
-            let h_logdet = hessian_op.logdet();
-            let decision = self.dense_rank_decision(rho, bundle, penalty_rank)?;
-            let mut h_eigs = decision.operator.raw_spectrum().to_vec();
-            h_eigs.sort_by(|a, b| b.total_cmp(a));
-            let h_above_one = h_eigs.iter().filter(|&&s| s > 1.0).count();
-            let h_max = h_eigs.first().copied().unwrap_or(f64::NEG_INFINITY);
-            let h_min = h_eigs.last().copied().unwrap_or(f64::INFINITY);
-            let h_eig_str = h_eigs
-                .iter()
-                .map(|v| format!("{v:.3e}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            // Penalty Sλ = EᵀE eigenvalues (the SAME e_for_logdet that feeds
-            // log|S|+). Sorted spectrum is basis-invariant; compare per-mode λ·d_i
-            // against the sorted H spectrum to see which modes are data-dominated
-            // (high EDF: λ·d ≪ H eig) vs penalty-crushed (λ·d ≈ H eig).
-            let s_eig_str = {
-                let s_lambda = e_for_logdet.t().dot(e_for_logdet);
-                match s_lambda.eigh(Side::Lower) {
-                    Ok((mut evals, _)) => {
-                        let v = evals
-                            .as_slice_mut()
-                            .expect("eigh returns an owned standard-layout eigenvalue vector");
-                        v.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-                        v.iter()
-                            .map(|x| format!("{x:.3e}"))
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    }
-                    Err(_) => String::from("err"),
-                }
-            };
-            let rho_str = rho
-                .iter()
-                .map(|r| format!("{r:.4}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            let lam_str = rho
-                .iter()
-                .map(|r| format!("{:.3e}", r.exp()))
-                .collect::<Vec<_>>()
-                .join(",");
-            let rss = pirls_result.deviance;
-            let pen = pirls_result.stable_penalty_term;
-            let dp = rss + pen;
-            let pedf = pirls_result.edf;
+            let log_s = penalty_logdet.value;
+            let log_h = hessian_op.logdet();
             log::debug!(
-                "[#1271-diag] path=orig p={p} penalty_rank={pr} nullspace_dim={nd} \
-                 rss={rss:.6} pen={pen:.6} Dp={dp:.6} pirls_edf={pedf:.4} \
-                 logS={ls:.6} logH={lh:.6} half_diff={hd:.6} \
-                 h_above1={ha} h_min={hmin:.3e} h_max={hmax:.3e} \
-                 rho=[{rho_str}] lambda=[{lam_str}]\n  H_eig=[{h_eig_str}]\n  Slam_eig=[{s_eig_str}]",
-                p = beta.len(),
-                pr = penalty_rank,
-                nd = nullspace_dim,
-                ls = penalty_logdet.value,
-                lh = h_logdet,
-                hd = 0.5 * (h_logdet - penalty_logdet.value),
-                ha = h_above_one,
-                hmin = h_min,
-                hmax = h_max,
+                "[LAML parts] rho={rho:.4} p={} penalty_rank={penalty_rank} \
+                 nullspace_dim={nullspace_dim} deviance={:.6} penalty={:.6} edf={:.4} \
+                 logS={log_s:.6} logH={log_h:.6} half_diff={:.6}",
+                beta.len(),
+                pirls_result.deviance,
+                pirls_result.stable_penalty_term,
+                pirls_result.edf,
+                0.5 * (log_h - log_s),
             );
         }
 
@@ -801,15 +740,8 @@ impl<'a> RemlState<'a> {
             self.build_derivative_context(pirls_result, firth.as_ref().map(|(laplace, _)| laplace))?;
         let cone_normalizer =
             self.standard_cone_normalizer_input(pirls_result, &ctx, nullspace_dim)?;
-        let presented = populate_inner_kkt
-            || crate::estimate::outer_eval_capture::certificate_parts_capture_enabled();
-        let inner_kkt_residual = if presented {
-            self.inner_kkt_residual_original_basis(pirls_result)
-        } else {
-            None
-        };
         let inner_kkt_residual =
-            self.presented_inner_kkt_residual(inner_kkt_residual, populate_inner_kkt);
+            self.presented_inner_kkt_residual(pirls_result, populate_inner_kkt);
         let mut assembly = self.finish_assembly(
             pirls_result,
             ctx,

@@ -980,13 +980,6 @@ pub(crate) enum EigenbasisDrift<'a> {
     },
 }
 
-impl DenseSpectralOperator {
-    /// Raw eigenvalues in eigenpair order.
-    pub(crate) fn raw_spectrum(&self) -> &[f64] {
-        &self.raw_eigenvalues
-    }
-}
-
 impl HessianFactorization for DenseSpectralOperator {
     fn logdet(&self) -> f64 {
         match self.factored_logdet {

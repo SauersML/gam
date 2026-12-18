@@ -108,7 +108,7 @@ fn graded_hessian_logdet_is_priced_inside_its_certified_band() {
     );
     // Traces, solves and the logdet derivatives stay on the eigenpairs.
     assert_eq!(factored.active_rank(), DIMENSION);
-    assert_eq!(factored.raw_spectrum(), spectral.raw_spectrum());
+    assert_eq!(factored.raw_eigenvalues, spectral.raw_eigenvalues);
 }
 
 #[test]
