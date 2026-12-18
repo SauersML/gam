@@ -286,3 +286,39 @@ pub(crate) fn gaussian_diagonal_row_kernel(
         kappa,
     })
 }
+
+/// Every row at the location `location(i)`, in row order. Of several rows that fail, the first is
+/// reported, whatever the number of threads.
+pub(crate) fn gaussian_diagonal_rows(
+    y: &Array1<f64>,
+    location: impl Fn(usize) -> f64 + Sync,
+    eta_log_sigma: &Array1<f64>,
+    weights: &Array1<f64>,
+    sigma_floor: f64,
+) -> Result<Vec<GaussianDiagonalRowKernel>, String> {
+    let ln2pi = (2.0 * std::f64::consts::PI).ln();
+    let rows: Vec<Result<GaussianDiagonalRowKernel, String>> = (0..y.len())
+        .into_par_iter()
+        .map(|i| {
+            let (eta, weight) = (eta_log_sigma[i], weights[i]);
+            gaussian_diagonal_row_kernel(i, y[i], location(i), eta, weight, sigma_floor, ln2pi)
+        })
+        .collect();
+    rows.into_iter().collect()
+}
+
+/// The log-likelihood of `rows`, summed in row order.
+pub(crate) fn gaussian_rows_log_likelihood(
+    rows: &[GaussianDiagonalRowKernel],
+    eta_log_sigma: &Array1<f64>,
+) -> Result<f64, String> {
+    let mut sum = 0.0;
+    for (i, row) in rows.iter().enumerate() {
+        sum += row.log_likelihood;
+        if !sum.is_finite() {
+            let quantity = "Gaussian cumulative log likelihood";
+            return Err(GamlssError::row_geometry_unrepresentable(i, quantity, eta_log_sigma[i], sum));
+        }
+    }
+    Ok(sum)
+}
