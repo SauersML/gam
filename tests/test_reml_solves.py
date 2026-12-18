@@ -40,7 +40,7 @@ FAST = np.sin(np.outer(np.arange(ROWS) / ROWS, [14.0, 19.0, 25.0]))
 BLOCKS = {
     "designs": [_design(), FAST],
     "penalties": [PENALTY, np.diag([0.5, 1.0, 2.0])],
-    "y": _response() + FAST @ [[0.4], [-0.3], [0.2]],
+    "y": _response(2) + FAST @ [[0.4, 0.1], [-0.3, 0.5], [0.2, -0.2]],
     "weights": WEIGHTS,
 }
 OUTPUTS = ("lambda", "coefficients", "fitted", "reml_score", "edf")
@@ -258,7 +258,7 @@ def test_a_wrong_input_of_the_other_fits_is_named() -> None:
     with pytest.raises(ValueError, match=r"row_offsets\[1\] must be a whole number"):
         reml.gaussian_reml_fit_batched(_design(), _response(), [0, 20.5, ROWS], PENALTY)
     with pytest.raises(ValueError, match="y must have one column"):
-        reml.gaussian_reml_fit_blocks(**BLOCKS | {"y": _response(2)})
+        _constrained(3.0)(**ONE)
     with pytest.raises(ValueError, match=r"designs\[1\]\[0, 0\] must be finite; got inf"):
         designs = [_design(), np.full((ROWS, 3), np.inf)]
         reml.gaussian_reml_fit_blocks(**BLOCKS | {"designs": designs})

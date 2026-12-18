@@ -235,7 +235,7 @@ fn multi_output_weight_score_vjp_matches_observed_likelihood() {
 
 #[test]
 fn exact_block_scores_and_weight_vjp_use_the_same_measure() {
-    let (x, response, penalty, weights) = inputs();
+    let (x, y, penalty, weights) = inputs();
     let designs = vec![
         x.clone(),
         Array2::from_shape_fn((18, 1), |(row, _)| {
@@ -243,7 +243,6 @@ fn exact_block_scores_and_weight_vjp_use_the_same_measure() {
         }),
     ];
     let penalties = vec![penalty, array![[1.8]]];
-    let y = response.column(0).to_owned();
     let fit =
         gaussian_reml_fit_blocks_exact(&designs, &penalties, y.view(), Some(weights.view()), None)
             .expect("exact block fit");
@@ -251,7 +250,7 @@ fn exact_block_scores_and_weight_vjp_use_the_same_measure() {
         .iter()
         .map(|design| whiten(design, &weights))
         .collect::<Vec<_>>();
-    let white_y = &y * &weights.mapv(f64::sqrt);
+    let white_y = whiten(&y, &weights);
     let white = gaussian_reml_fit_blocks_exact(
         &white_designs,
         &penalties,
@@ -262,7 +261,7 @@ fn exact_block_scores_and_weight_vjp_use_the_same_measure() {
     .expect("whitened exact block fit");
     assert_close(
         fit.reml_score,
-        white.reml_score - 0.5 * weights.iter().map(|w| w.ln()).sum::<f64>(),
+        white.reml_score - weights.iter().map(|w| w.ln()).sum::<f64>(),
         1e-9,
     );
     let backward = gaussian_reml_fit_blocks_backward_analytic(

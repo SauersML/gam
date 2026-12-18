@@ -1,5 +1,8 @@
 ## Unreleased
 
+- **`gamfit.reml.gaussian_reml_fit_blocks` takes several responses.** The columns of `y` share the smoothing
+  parameters and each has its own variance, as in `gaussian_reml_fit`. The gradients in `state` cover them
+  all.
 - **`mjs()` is gone; use `duchon()`.** The measure-jet smooth was for points near a curve or a sheet in a
   larger space. On five such shapes, a plane and a line, `matern()` with a suitable number of centers came
   closer to the truth every time, and the default `mjs()` missed the spiral, the rolled sheet and the plane

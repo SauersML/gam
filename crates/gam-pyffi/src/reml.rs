@@ -465,9 +465,9 @@ fn gaussian_reml_fit_blocks<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let designs = matrices(designs, "designs")?;
     let penalties = matrices(penalties, "penalties")?;
-    let y = one_column(y)?.remove_axis(Axis(1));
+    let y = y.matrix("y")?;
     let weights =
-        optional_vector(weights, "weights")?.unwrap_or_else(|| Array1::ones(y.len()));
+        optional_vector(weights, "weights")?.unwrap_or_else(|| Array1::ones(y.nrows()));
     let start = log_strengths(init_lambdas, "init_lambdas")?;
     let fit = detach_estimation_result(py, "gaussian_reml_fit_blocks", || {
         gaussian_reml_fit_blocks_exact(
@@ -499,7 +499,7 @@ fn gaussian_reml_fit_blocks<'py>(
 pub(crate) struct BlockGaussianRemlState {
     designs: Vec<Array2<f64>>,
     penalties: Vec<Array2<f64>>,
-    y: Array1<f64>,
+    y: Array2<f64>,
     weights: Array1<f64>,
     log_lambdas: Vec<f64>,
 }
