@@ -11,7 +11,7 @@ use crate::rho_optimizer::{
     InnerProgressFeedback, OuterEvalOrder, OuterProblem, OuterResult, SeedOutcome,
     probe_face_for_a_lower_basin,
 };
-use gam_problem::{DeclaredHessianForm, Derivative, HessianValue, OrderedRhoBounds, OuterEval};
+use gam_problem::{DeclaredHessianForm, Derivative, EfsEval, HessianValue, OrderedRhoBounds, OuterEval};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 /// What every search of one fit reads.
@@ -289,10 +289,7 @@ impl SearchProblem<'_> {
                     state.reset_outer_seed_state();
                     install_shape(state, &self.cfg);
                 }),
-                Some(|state: &mut &mut RemlState<'_>, theta: &Array1<f64>| {
-                    let rho = at(state, theta)?;
-                    state.compute_efs_steps_with_link_ext(&rho)
-                }),
+                None::<fn(&mut &mut RemlState<'_>, &Array1<f64>) -> Result<EfsEval, EstimationError>>,
             )
             .with_criterion_invariance(|state: &mut &mut RemlState<'_>, rho: &Array1<f64>| {
                 state.criterion_invariant_directions(rho)

@@ -1771,19 +1771,6 @@ mod tests {
             rel < 1.0e-3,
             "Firth penalty-only directional gradient mismatch: analytic={gradient:.12e}, fd={fd:.12e}, rel={rel:.3e}"
         );
-
-        let efs_hyper = DirectionalHyperParam::single_penalty(
-            0,
-            Array2::<f64>::zeros((x.nrows(), x.ncols())),
-            array![[0.0, 0.0, 0.0], [0.0, 0.2, 0.03], [0.0, 0.03, 0.12],],
-            None,
-            None,
-        )
-        .expect("single-penalty EFS hyper direction");
-        let efs = state
-            .compute_efs_steps_with_psi_ext(&rho, &[efs_hyper])
-            .expect("Firth penalty-only EFS should use analytic TK propagation");
-        assert!(efs.cost.is_finite(), "efs cost={}", efs.cost);
     }
 
     /// Regression for gam#1821: the analytic ρ-gradient of the Firth-corrected
@@ -2083,56 +2070,6 @@ mod tests {
             rel < 2.0e-2,
             "Firth design-moving directional gradient mismatch: analytic={gradient:.12e}, fd={fd:.12e}, rel={rel:.3e}"
         );
-    }
-
-    #[test]
-    pub(crate) fn firth_logit_hybrid_efs_accepts_full_tk_psi_gradient() {
-        let y = array![0.0, 1.0, 0.0, 1.0, 0.0, 1.0];
-        let w = Array1::<f64>::ones(y.len());
-        let x = array![
-            [1.0, -1.1, 0.2],
-            [1.0, -0.6, -0.3],
-            [1.0, -0.1, 0.5],
-            [1.0, 0.3, -0.7],
-            [1.0, 0.8, 0.1],
-            [1.0, 1.2, -0.4],
-        ];
-        let s0 = array![[0.0, 0.0, 0.0], [0.0, 1.0, 0.1], [0.0, 0.1, 0.8],];
-        let hyper_dirs = vec![
-            DirectionalHyperParam::single_penalty(
-                0,
-                Array2::from_shape_fn((x.nrows(), x.ncols()), |(i, j)| {
-                    1e-3 * ((i + 1) as f64) * ((j + 2) as f64)
-                }),
-                Array2::<f64>::zeros((x.ncols(), x.ncols())),
-                None,
-                None,
-            )
-            .expect("design-moving hyper direction"),
-        ];
-        let rho = array![0.0];
-        let cfg = RemlConfig::external(binomial_logit_glm_spec(), 1e-8, true);
-        let state = build_logit_state(&y, &w, &x, &s0, &cfg);
-
-        let full = state
-            .evaluate_unified_with_psi_ext(
-                &rho,
-                None,
-                crate::estimate::reml::reml_outer_engine::EvalMode::ValueAndGradient,
-                &hyper_dirs,
-            )
-            .expect("full Firth psi gradient should use analytic TK propagation");
-        assert!(full.cost.is_finite(), "full cost={}", full.cost);
-        let full_grad = full.gradient.expect("gradient should be present");
-        assert!(
-            full_grad.iter().all(|value| value.is_finite()),
-            "full gradient={full_grad:?}"
-        );
-
-        let efs = state
-            .compute_efs_steps_with_psi_ext(&rho, &hyper_dirs)
-            .expect("hybrid EFS should use analytic TK propagation");
-        assert!(efs.cost.is_finite(), "efs cost={}", efs.cost);
     }
 
     #[test]

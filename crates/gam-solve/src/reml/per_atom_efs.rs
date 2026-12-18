@@ -65,7 +65,7 @@ pub(crate) fn is_frontier_rho_scale(rho_dim: usize) -> bool {
 /// benefit from — the per-atom decoupled EFS primary.
 ///
 /// Requires: all coordinates penalty-like (no ψ design-moving coords, which
-/// EFS cannot resolve; those still route to HybridEFS / BFGS), a working
+/// EFS cannot resolve; those search on the gradient), a working
 /// fixed-point hook (`eval_efs`), fixed-point not disabled by the caller, and
 /// a frontier-scale ρ-dimension.
 pub(crate) fn per_atom_efs_eligible(cap: &OuterCapability) -> bool {
@@ -258,8 +258,7 @@ pub fn run_per_atom_efs(
     let mut final_step_inf = f64::INFINITY;
     let mut last_cost = f64::INFINITY;
     let mut converged = false;
-    // The progress certificate the dense fixed-point walk carries (#2817,
-    // #3176): an evaluation that bought no resolved improvement and no smaller
+    // The progress certificate (#2817, #3176): an evaluation that bought no resolved improvement and no smaller
     // step ends the walk as a stall, instead of the iteration count.
     let mut progress = crate::rho_optimizer::FixedPointProgress::new();
 
@@ -311,10 +310,7 @@ pub fn run_per_atom_efs(
             }
             None => {
                 // No halving decreased the cost: the multiplicative surrogate is
-                // not descent-correlated here. Stop and report non-convergence;
-                // the coordinator's fallback ladder routes a stalled frontier
-                // fit to a gradient-based primary, exactly as the EFS bridge
-                // does for the dense-K path.
+                // not descent-correlated here. Stop and report non-convergence.
                 log::debug!(
                     "[PER-ATOM-EFS] step rejected at every resolvable halving \
                      (step_inf={:.3e}, tolerance={:.3e}) at cost={:.6e} \
@@ -399,9 +395,6 @@ mod tests {
                 cost: self.cost(rho),
                 steps,
                 beta: None,
-                psi_gradient: None,
-                psi_indices: None,
-                consecutive_restored_incumbents: None,
             })
         }
         fn reset(&mut self) {}

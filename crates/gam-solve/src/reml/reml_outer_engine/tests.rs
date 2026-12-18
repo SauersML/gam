@@ -4186,40 +4186,6 @@ pub(crate) fn efs_step_is_zero_at_scalar_optimum() {
     );
 }
 
-/// The pure-EFS stepper (`compute_efs_update`) and the hybrid stepper
-/// (`compute_hybrid_efs_update`) must produce BIT-FOR-BIT identical ρ/τ steps
-/// whenever there are no ψ (design-moving) coordinates.
-#[test]
-pub(crate) fn efs_update_and_hybrid_agree_bit_for_bit_without_psi() {
-    // Two-ρ Gaussian solution, no ext coords (no ψ): the hybrid path's ψ block
-    // is empty, so its output is exactly the penalty-like block.
-    let rho = [0.3_f64, -0.7_f64];
-    let solution = build_gaussian_test_solution(&rho);
-    assert!(
-        solution.ext_coords.is_empty(),
-        "fixture must have no ext coords so hybrid == pure EFS"
-    );
-
-    // An off-optimum gradient so the steps are non-trivial and the comparison
-    // exercises the actual `log(1 − 2g/q_eff)` arithmetic, not just `log 1 = 0`.
-    for gradient in [[0.11_f64, -0.04_f64], [0.0, 0.0], [-0.25, 0.18]] {
-        let pure = compute_efs_update(&solution, &rho, &gradient).expect("pure EFS");
-        let hybrid = compute_hybrid_efs_update(&solution, &rho, &gradient).expect("hybrid EFS");
-        assert_eq!(pure.len(), hybrid.steps.len());
-        assert!(
-            hybrid.psi_indices.is_empty() && hybrid.psi_gradient.is_empty(),
-            "no ψ coords ⇒ empty ψ metadata"
-        );
-        for (i, (&p, &h)) in pure.iter().zip(hybrid.steps.iter()).enumerate() {
-            assert_eq!(
-                p.to_bits(),
-                h.to_bits(),
-                "coord {i}: pure EFS step {p} != hybrid step {h} (gradient {gradient:?})"
-            );
-        }
-    }
-}
-
 /// `efs_log_step_from_grad` recovers the canonical
 /// `log((d − t)/q_eff)` Wood–Fasiolo step when the gradient is the
 /// pure REML/LAML stationarity gradient `g_base = (q_eff + t − d)/2`,
@@ -5708,33 +5674,6 @@ pub(crate) fn test_fixed_nullspace_correction_vanishes() {
     );
 }
 
-#[test]
-pub(crate) fn test_pseudoinverse_times_vec_identity() {
-    let eye = Array2::<f64>::eye(3);
-    let v = Array1::from_vec(vec![1.0, 2.0, 3.0]);
-    let result = pseudoinverse_times_vec(&eye, v.as_slice().expect("contiguous test vector"))
-        .expect("pseudoinverse");
-    for i in 0..3 {
-        assert!((result[i] - v[i]).abs() < 1e-12, "G=I: G⁺v should equal v");
-    }
-}
-
-#[test]
-pub(crate) fn test_pseudoinverse_times_vec_singular() {
-    // Rank-1 matrix: G = [1 1; 1 1]. Pseudoinverse G⁺ = [0.25 0.25; 0.25 0.25].
-    let mut g = Array2::<f64>::zeros((2, 2));
-    g[[0, 0]] = 1.0;
-    g[[0, 1]] = 1.0;
-    g[[1, 0]] = 1.0;
-    g[[1, 1]] = 1.0;
-    let v = Array1::from_vec(vec![2.0, 0.0]);
-    let result = pseudoinverse_times_vec(&g, v.as_slice().expect("contiguous test vector"))
-        .expect("pseudoinverse");
-    // G⁺ v = [0.25*2 + 0.25*0; 0.25*2 + 0.25*0] = [0.5; 0.5]
-    assert!((result[0] - 0.5).abs() < 1e-10);
-    assert!((result[1] - 0.5).abs() < 1e-10);
-}
-
 fn moving_penalty(
     lambda: f64,
     derivative: impl Into<crate::estimate::reml::HyperPenaltyDerivative>,
@@ -5957,16 +5896,6 @@ pub(crate) fn design_drift_through_implicit_rows_matches_the_written_out_matrix_
         let columns = want.dot(&factor);
         assert_design_drift_projections_agree(&op, &factor, &columns, band, &cache);
     }
-}
-
-#[test]
-pub(crate) fn test_pseudoinverse_scalar() {
-    let mut g = Array2::<f64>::zeros((1, 1));
-    g[[0, 0]] = 4.0;
-    let v = Array1::from_vec(vec![8.0]);
-    let result = pseudoinverse_times_vec(&g, v.as_slice().expect("contiguous test vector"))
-        .expect("pseudoinverse");
-    assert!((result[0] - 2.0).abs() < 1e-12);
 }
 
 // ------------------------------------------------------------------------

@@ -182,8 +182,6 @@ pub use solver_contract::{
     DeclaredHessianForm,
     Derivative,
     EfsEval,
-    FixedPointCertificateEval,
-    FixedPointCoordinateCertificate,
     HessianMaterialization,
     HessianOperator,
     HessianValue,

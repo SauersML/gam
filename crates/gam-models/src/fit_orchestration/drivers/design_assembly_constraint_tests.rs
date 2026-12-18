@@ -3222,48 +3222,6 @@ fn external_joint_evaluator_reuse_matches_fresh_state_after_theta_update() {
             let hess_diff = max_abs_diff_matrix(&reused_hess, &fresh_hess);
             assert!(hess_diff <= 1e-9, "hessian mismatch: {hess_diff}");
 
-            let reused_efs = evaluate_joint_reml_efs_at_theta(
-                reused,
-                cache.design(),
-                theta,
-                rho_dim,
-                build_hyper_dirs(),
-                None,
-                None,
-            )
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "reused EFS eval", e));
-
-            let mut fresh_efs_eval = gam_solve::estimate::ExternalJointHyperEvaluator::new(
-                y.view(),
-                weights.view(),
-                &cache.design().design,
-                offset.view(),
-                &cache.design().penalties,
-                &fresh_opts,
-                "fresh EFS evaluator",
-            )
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "fresh EFS evaluator", e));
-            let fresh_efs = evaluate_joint_reml_efs_at_theta(
-                &mut fresh_efs_eval,
-                cache.design(),
-                theta,
-                rho_dim,
-                build_hyper_dirs(),
-                None,
-                None,
-            )
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "fresh EFS eval", e));
-
-            let efs_cost_diff = (reused_efs.cost - fresh_efs.cost).abs();
-            assert!(efs_cost_diff <= 1e-10, "EFS cost mismatch: {efs_cost_diff}");
-            assert_eq!(reused_efs.steps.len(), fresh_efs.steps.len());
-            let efs_step_diff = reused_efs
-                .steps
-                .iter()
-                .zip(fresh_efs.steps.iter())
-                .map(|(left, right)| (left - right).abs())
-                .fold(0.0_f64, f64::max);
-            assert!(efs_step_diff <= 1e-9, "EFS step mismatch: {efs_step_diff}");
         };
 
     compare_eval(&theta0, &mut cache, &mut reused);

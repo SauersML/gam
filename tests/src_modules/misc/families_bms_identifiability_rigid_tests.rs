@@ -2627,9 +2627,7 @@ fn bms_advertises_exact_outer_hvp_and_plans_arc_outer_newton() {
 
     let arc_plan = |hessian: DeclaredHessianForm, n_params: usize, psi_dim: usize| {
         // `(Analytic, Either)` is matched as `(Analytic, Analytic)` by the
-        // planner's `declared_hessian_for_planning`, which is the FIRST match
-        // arm — so it routes to ARC regardless of EFS/HybridEfs eligibility
-        // (the flex case carries ψ coords and would otherwise reach HybridEfs).
+        // planner's `declared_hessian_for_planning`, so it routes to ARC.
         let cap = OuterCapability {
             gradient: Derivative::Analytic,
             hessian,

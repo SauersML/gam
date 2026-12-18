@@ -448,9 +448,6 @@ pub(crate) fn joint_outer_evaluate_efs(
         cost: result.cost,
         steps: compute_efs_update(&solution, &coordinates, &gradient)?,
         beta: Some(solution.beta.clone()),
-        psi_gradient: None,
-        psi_indices: None,
-        consecutive_restored_incumbents: None,
     })
 }
 
@@ -509,9 +506,6 @@ pub(crate) fn outerobjectiveefs<F: CustomFamily + Clone + Send + Sync + 'static>
             )?,
             steps: vec![0.0; rho.len()],
             beta: None,
-            psi_gradient: None,
-            psi_indices: None,
-            consecutive_restored_incumbents: None,
         };
         return Ok((eval, constrained_warm_start_from_inner(rho, &inner), false, inner));
     }

@@ -152,51 +152,6 @@ fn run_starts_solver_with_direct_startup_eval() {
 }
 
 #[test]
-fn run_typed_efs_runtime_fallback_degrades_to_bfgs_immediately() {
-    let efs_calls = Arc::new(AtomicUsize::new(0));
-    let problem = OuterProblem::new(12)
-        .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Unavailable)
-        .with_initial_rho(Array1::zeros(12))
-        .with_max_iter(5);
-    let mut obj = problem.build_objective(
-        (),
-        |_: &mut (), theta: &Array1<f64>| Ok(0.5 * theta.dot(theta)),
-        |_: &mut (), theta: &Array1<f64>| {
-            Ok(OuterEval {
-                cost: 0.5 * theta.dot(theta),
-                gradient: theta.clone(),
-                hessian: HessianValue::Unavailable,
-                inner_beta_hint: None,
-            })
-        },
-        None::<fn(&mut ())>,
-        {
-            let efs_calls = Arc::clone(&efs_calls);
-            Some(move |_: &mut (), _: &Array1<f64>| {
-                efs_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                // The EFS bridge translates typed gradient unavailability into
-                // a typed first-order fallback request; no message token
-                // participates in routing.
-                Err(EstimationError::GradientUnavailable {
-                    context: "synthetic EFS runtime escape hatch",
-                    mode: "efs runtime escape hatch",
-                })
-            })
-        },
-    );
-    let result = problem
-        .run(&mut obj, "EFS runtime fallback request")
-        .expect("runtime EFS escape hatch should degrade to BFGS");
-    assert_eq!(result.plan_used.solver, Solver::Bfgs);
-    assert_eq!(
-        efs_calls.load(std::sync::atomic::Ordering::Relaxed),
-        1,
-        "runtime fallback request should abort the EFS attempt immediately"
-    );
-}
-
-#[test]
 fn run_rejects_invalid_theta_layout() {
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)

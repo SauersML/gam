@@ -485,15 +485,6 @@ pub enum OuterStationarityCertificate {
         /// says nothing about which standard it came from.
         rung: CertifiedRung,
     },
-    /// KKT-projected, root-equivalent analytic fixed-point equations.
-    FixedPoint {
-        residual_inf_norm: f64,
-        projected_residual_inf_norm: f64,
-        bound: f64,
-        /// Which rung produced `bound` (#2530).
-        rung: CertifiedRung,
-        covered_coordinates: usize,
-    },
     /// Stationary-at-asymptote (#2348 Inc 1): the interior (non-railed)
     /// coordinates are gradient-stationary, and every coordinate whose gradient
     /// stays above the fixed bound all the way to a box rail is certified on a
@@ -514,9 +505,6 @@ impl OuterStationarityCertificate {
     pub fn raw_norm(&self) -> f64 {
         match self {
             Self::AnalyticGradient { grad_norm, .. } => *grad_norm,
-            Self::FixedPoint {
-                residual_inf_norm, ..
-            } => *residual_inf_norm,
             // The load-bearing residual is the interior (non-railed) projected
             // gradient; the railed coordinates are certified by their tails, not
             // by a vanishing residual.
@@ -533,10 +521,6 @@ impl OuterStationarityCertificate {
                 projected_grad_norm,
                 ..
             } => *projected_grad_norm,
-            Self::FixedPoint {
-                projected_residual_inf_norm,
-                ..
-            } => *projected_residual_inf_norm,
             Self::AsymptoteRail {
                 interior_projected_grad_norm,
                 ..
@@ -547,7 +531,6 @@ impl OuterStationarityCertificate {
     pub fn bound(&self) -> f64 {
         match self {
             Self::AnalyticGradient { bound, .. }
-            | Self::FixedPoint { bound, .. }
             | Self::AsymptoteRail { bound, .. } => *bound,
         }
     }
@@ -556,7 +539,6 @@ impl OuterStationarityCertificate {
     pub fn rung(&self) -> &CertifiedRung {
         match self {
             Self::AnalyticGradient { rung, .. }
-            | Self::FixedPoint { rung, .. }
             | Self::AsymptoteRail { rung, .. } => rung,
         }
     }
@@ -805,7 +787,7 @@ impl std::fmt::Display for CurvatureEvidence {
 
 /// What second-order admissibility a certificate can claim (#2578). `Unevaluated` is the
 /// absence of evidence: it does not refuse, because a route with no analytic Hessian
-/// (EFS/fixed-point, the support-sparse grouped-LAML lane) is legitimate, but a consumer that
+/// (the support-sparse grouped-LAML lane) is legitimate, but a consumer that
 /// needs a second-order guarantee can tell it from `Admissible`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CurvatureAdmissibility {
@@ -1106,15 +1088,6 @@ impl OuterCriterionCertificate {
                 rung,
             } => format!(
                 "gradient |g|={grad_norm:.3e} |Pg|={projected_grad_norm:.3e} bound={bound:.3e} ({rung})"
-            ),
-            OuterStationarityCertificate::FixedPoint {
-                residual_inf_norm,
-                projected_residual_inf_norm,
-                bound,
-                rung,
-                covered_coordinates,
-            } => format!(
-                "fixed-point |r|inf={residual_inf_norm:.3e} |Pr|inf={projected_residual_inf_norm:.3e} bound={bound:.3e} ({rung}) covered={covered_coordinates}"
             ),
             OuterStationarityCertificate::AsymptoteRail {
                 interior_projected_grad_norm,

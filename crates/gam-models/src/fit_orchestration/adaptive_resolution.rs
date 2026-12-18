@@ -531,8 +531,6 @@ fn criterion_bounds(
     let band = error.map(|error| error.value_band).or(certificate.value_band)?;
     let decrease_left = match (error, &certificate.stationarity) {
         (Some(error), _) => error.decrease_left,
-        // Its residual is not the criterion's slope.
-        (None, OuterStationarityCertificate::FixedPoint { .. }) => f64::INFINITY,
         (None, slopes) => {
             (strengths as f64).sqrt() * slopes.raw_norm()
                 + slopes.rails().iter().map(|rail| rail.value_gap).sum::<f64>()
