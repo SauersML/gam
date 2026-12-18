@@ -23,9 +23,13 @@
 //! (`crate::penalty_directions`).
 //!
 //! # The prior
-//! Every number of degrees of freedom that the term can have is equally likely. The density of `d`
-//! is then the slope of those degrees of freedom, `Σ 2d·(WᵀGW)_ii/(a_i d² + θ_i)²`, and it has no
-//! scale to choose.
+//! `√φ·d` is the standard deviation that the penalty gives a direction. It is half-Cauchy, with the
+//! density `1/(1 + d²/m²)` and the median `m`, and `m` is where the term has half of the degrees of
+//! freedom that the data can give it, `Σ d²·(WᵀGW)_ii/(θ_i(a_i d² + θ_i))`. So more than half is as
+//! likely as less, and no scale is left to choose. Of a single coefficient the degrees of freedom have
+//! the arcsine law: nearly none and nearly all are the likeliest. A prior under which every number of
+//! them is equally likely has no density at the limit. In simulations its bands were narrower around a
+//! weak bend, which they held less often, and wider around a strong one.
 //!
 //! # Several strengths
 //! Each is averaged with the others at their optimum. What an average adds to the variance of a
@@ -275,6 +279,28 @@ impl Directions {
     fn denominators(&self, squared: f64) -> Array1<f64> {
         &self.free * squared + &self.held
     }
+
+    /// The `d²` at which the directions have half of the degrees of freedom that data with this
+    /// `curvature` along them can give them. Direction `i` has `w_i·d²/(d² + r_i)`, with `r = θ/a` and
+    /// `w = (WᵀGW)_ii/(aθ)`. Where `a` is within `rounding`, the data see nothing.
+    fn half_used(&self, curvature: &Array1<f64>, rounding: f64) -> f64 {
+        let seen: Vec<(f64, f64)> = curvature
+            .iter()
+            .zip(self.free.iter().zip(&self.held))
+            .filter(|&(_, (&free, _))| free > rounding)
+            .map(|(curvature, (free, held))| (curvature / (free * held), (held / free).ln()))
+            .collect();
+        let half = 0.5 * seen.iter().map(|(all, _)| all).sum::<f64>();
+        // It rises with `d²`, and is below half of it all before the first `r_i` and above behind the last.
+        let mut low = seen.iter().map(|&(_, place)| place).fold(f64::INFINITY, f64::min);
+        let mut high = seen.iter().map(|&(_, place)| place).fold(f64::NEG_INFINITY, f64::max);
+        while high - low > RESOLUTION * RESOLUTION {
+            let middle = 0.5 * (low + high);
+            let used: f64 = seen.iter().map(|(all, place)| all / (1.0 + (place - middle).exp())).sum();
+            *if used < half { &mut low } else { &mut high } = middle;
+        }
+        (0.5 * (low + high)).exp()
+    }
 }
 
 /// The directions of one penalty and the curvature of the data along them.
@@ -390,9 +416,9 @@ impl QuadraticFit<'_> {
     /// The average over each of the first `searched` strengths, the others where they are.
     /// `inverse_root` is a `Z` with `Z·Zᵀ = H⁻¹`.
     ///
-    /// The prior counts degrees of freedom of data with the curvature `information`, and with that of
-    /// the likelihood where there is none. A curved likelihood has less curvature the farther a weak
-    /// penalty lets the curve go, and a prior that follows it down has its mass wherever the fit is.
+    /// The prior's median is read off data with the curvature `information`, and with that of the
+    /// likelihood where there is none. A curved likelihood has less curvature the farther a weak penalty
+    /// lets the curve go, and a prior that follows it down has its mass wherever the fit is.
     pub(crate) fn averages(
         &self,
         inverse_root: &Array2<f64>,
@@ -553,8 +579,8 @@ impl QuadraticFit<'_> {
         }))
     }
 
-    /// The average along the directions `seen`. The prior counts the degrees of freedom of `counted`,
-    /// or of `seen` where there is none.
+    /// The average along the directions `seen`. The prior's median is that of `counted`, or of `seen`
+    /// where there is none.
     fn averaged_along(
         &self,
         index: usize,
@@ -563,11 +589,12 @@ impl QuadraticFit<'_> {
         counted: Option<Seen>,
     ) -> Result<StrengthAverage, LineError<String>> {
         let Seen { directions, forces, pull, curvature, own } = seen;
-        let (curvature, counted) = match &counted {
-            Some(counted) => (&counted.curvature, &counted.own),
-            None => (&curvature, &own),
-        };
         let p = directions.nrows();
+        let rounding = accumulation_growth(p);
+        let half = match &counted {
+            Some(counted) => counted.own.half_used(&counted.curvature, rounding),
+            None => own.half_used(&curvature, rounding),
+        };
         let shared = self.shared_directions(index, reference).map_err(LineError::Point)?;
 
         // What the penalty adds to the deviance. As a sum of positive terms it falls with `d` in
@@ -575,7 +602,6 @@ impl QuadraticFit<'_> {
         // the pull and `a` can both be rounding, and the square of the one over the other larger
         // than the deviance. With so small an `a` a term is the same up to `d² = θ/a`, which is far
         // beyond every place that counts, so it is left out.
-        let rounding = accumulation_growth(p);
         let penalized = |denominators: &Array1<f64>| -> f64 {
             let terms = pull.iter().zip(&own.free).zip(denominators);
             terms
@@ -604,15 +630,10 @@ impl QuadraticFit<'_> {
                     (0.5 * degrees * here.ln(), estimate * here / there)
                 }
             };
-            let density: f64 = curvature
-                .iter()
-                .zip(&counted.denominators(squared))
-                .map(|(curvature, under)| 2.0 * d * curvature / (under * under))
-                .sum();
             let volume = denominators.mapv(f64::ln).sum()
                 - shared.denominators(squared).mapv(f64::ln).sum();
             LinePoint {
-                cost: misfit + 0.5 * volume - density.ln(),
+                cost: misfit + 0.5 * volume + (squared / half).ln_1p(),
                 mean: moved * &pull,
                 variance: excess * noise,
                 carried: noise,
