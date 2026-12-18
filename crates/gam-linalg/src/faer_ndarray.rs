@@ -981,10 +981,11 @@ struct RankedQr {
 impl RankedQr {
     /// The rows of `a` stand in the order of their length. Row `i` was rounded at `rounded_at[i]`.
     ///
-    /// A pivot counts when it is above `growth` times the length of the rows that are left. What most
-    /// of these still hold is their own rounding, and they are done. A row that holds more is only too
-    /// weak beside them. Those rows go on alone, so a direction counts however weak the only row is
-    /// that sees it.
+    /// A row that holds no more than `growth` times that is done. A pivot counts when it is above
+    /// `growth` times the length of the rows that are left. But the rounding of the rows that are done
+    /// is in it too, with its square beside the pivot's. Where that could show, the rows that are not
+    /// done go on alone. So a direction counts however weak the only row is that sees it, and it
+    /// counts for what that row holds.
     fn new(a: MatRef<'_, f64>, b: &[f64], rounded_at: &[f64], growth: f64) -> Self {
         let (m, n) = a.shape();
         let qr = ColumnPivotedQr::new(a);
@@ -993,18 +994,35 @@ impl RankedQr {
         for k in (0..m).rev() {
             left[k] = left[k + 1].hypot(rounded_at[k]);
         }
-        let rank = (0..m.min(n)).take_while(|&k| r[(k, k)].abs() > growth * left[k]).count();
+        let above = |share: f64| {
+            (0..m.min(n)).take_while(|&k| r[(k, k)].abs() > share * left[k]).count()
+        };
+        let reflectors = |rank: usize| {
+            let coeff = qr.coeff.as_ref();
+            (qr.basis.as_ref().submatrix(0, 0, m, rank), coeff.submatrix(0, 0, coeff.nrows(), rank))
+        };
+        // What the first `rank` pivots leave of the other columns and of `b`, and the rows below them
+        // that are not done.
+        let after = |rank: usize| {
+            let free = n - rank;
+            let mut rest = Mat::<f64>::from_fn(m, free + 1, |i, j| {
+                if j < free { a[(i, qr.forward[rank + j])] } else { b[i] }
+            });
+            let (basis, coeff) = reflectors(rank);
+            apply_householder_transpose_on_the_left(basis, coeff, rest.as_mut());
+            let holds = |i: usize| (0..free).fold(0.0_f64, |held, j| held.hypot(rest[(i, j)]));
+            let weak: Vec<usize> =
+                (rank..m).filter(|&i| holds(i) > growth * rounded_at[i]).collect();
+            (rest, weak)
+        };
+        let (clear, counted) = (above(growth / f64::EPSILON.sqrt()), above(growth));
+        let mut rank = clear;
+        let (mut rest, mut weak) = after(rank);
+        if clear < counted && weak.len() == m - clear {
+            rank = counted;
+            (rest, weak) = after(rank);
+        }
         let free = n - rank;
-        let basis = qr.basis.as_ref().submatrix(0, 0, m, rank);
-        let coeff = qr.coeff.as_ref().submatrix(0, 0, qr.coeff.nrows(), rank);
-        let mut rest = Mat::<f64>::from_fn(m, free + 1, |i, j| {
-            if j < free { a[(i, qr.forward[rank + j])] } else { b[i] }
-        });
-        apply_householder_transpose_on_the_left(basis, coeff, rest.as_mut());
-
-        let holds = |i: usize| (0..free).fold(0.0_f64, |held, j| held.hypot(rest[(i, j)]));
-        let mut weak: Vec<usize> =
-            (rank..m).filter(|&i| holds(i) > growth * rounded_at[i]).collect();
         if weak.len() == m {
             // No pivot counted and no row is done: together they hold no more than rounding.
             weak.clear();
@@ -1045,6 +1063,7 @@ impl RankedQr {
                 }
             }
         }
+        let (basis, coeff) = reflectors(rank);
         apply_householder_on_the_left(basis, coeff, range.as_mut());
         Self { range, factor, order, turned }
     }
@@ -2055,7 +2074,7 @@ mod tests {
     /// far shorter than the rounding, and decides about it all the same.
     #[test]
     fn a_direction_counts_however_weak_its_only_row_is() {
-        let (one, two) = (array![1.0, 2.0, -1.0], array![0.3, -0.7, 0.2]);
+        let (one, two) = (array![1.0_f64, 2.0, -1.0], array![0.3_f64, -0.7, 0.2]);
         let both = &one * 0.6 - &two * 1.3;
         let across = array![
             one[1] * two[2] - one[2] * two[1],
@@ -2065,8 +2084,8 @@ mod tests {
         // `|det|` of the three rows in their plane, from the areas of the pairs.
         let plane = across.dot(&across).sqrt() * (1.0_f64 + 0.6 * 0.6 + 1.3 * 1.3).sqrt();
         let expected = array![1.5, -2.0, 0.25];
-        for weight in [1e-10, 1e-20, 1e-100] {
-            let weak = array![0.2, 0.5, 1.0] * weight;
+        for weight in [1e-10_f64, 1e-20, 1e-100] {
+            let weak = array![0.2_f64, 0.5, 1.0] * weight;
             let mut a = Array2::<f64>::zeros((4, 3));
             for (mut row, of) in a.rows_mut().into_iter().zip([&weak, &one, &both, &two]) {
                 row.assign(of);
