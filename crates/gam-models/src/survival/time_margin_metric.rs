@@ -182,10 +182,11 @@ impl SpatialPsiBlockTransform for TimeMarginPenaltyMetric {
 ///   ∂_a∂_b G_x  = (X_abᵀX + X_aᵀX_b + X_bᵀX_a + XᵀX_ab) / n
 /// ```
 ///
-/// A design derivative is nonzero only on the columns its term owns, so row `i`
-/// of `X_aᵀX` is `Xᵀ(X_a e_i)` for `i` in the axis's range and zero elsewhere.
-/// `X_ab` is nonzero only between axes of one term (`a = b`, or one anisotropy
-/// group); `X_aᵀX_b` couples every pair of moving axes, because both reach the
+/// A design derivative is nonzero only on the columns of its term and of those
+/// that give up columns to it, so row `i` of `X_aᵀX` is `Xᵀ(X_a e_i)` for `i` in
+/// the axis's range and zero elsewhere. `X_ab` is nonzero only within one group
+/// (`a = b`, the axes of one term, or terms of which one follows the other);
+/// `X_aᵀX_b` couples every pair of moving axes, because both reach the
 /// same Gram. Everything is formed by operator and design matvecs over the moving
 /// columns, so no `n × p` matrix is materialized and an axis-free block costs
 /// nothing.

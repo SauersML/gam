@@ -340,19 +340,9 @@ impl IsoKappaCriterion<'_> {
     /// The value alone, by the path that forms no derivative.
     fn value(&mut self, theta: &Array1<f64>) -> f64 {
         self.cache.ensure_theta(theta).unwrap_or_else(|e| panic!("design at {theta}: {e:?}"));
-        let design = self.cache.design();
+        let surface = trial_surface(self.cache.design(), None, "iso-κ gradient check: value");
         self.evaluator
-            .evaluate_cost_only(
-                &design.design,
-                &design.penalties,
-                &design.nullspace_dims,
-                design.linear_constraints.as_ref(),
-                theta,
-                self.fixture.rho_dim,
-                None,
-                "iso-κ gradient check: value",
-                None,
-            )
+            .evaluate_cost_only(surface, theta, None)
             .unwrap_or_else(|e| panic!("value at {theta}: {e:?}"))
     }
 
@@ -371,7 +361,6 @@ impl IsoKappaCriterion<'_> {
             &mut self.evaluator,
             self.cache.design(),
             theta,
-            self.fixture.rho_dim,
             hyper_dirs,
             None,
             OuterEvalOrder::ValueAndGradient,
@@ -462,9 +451,15 @@ fn iso_kappa_matern_2d_gaussian_identity_fd() {
 /// 37 centers, the length scale its design was frozen at, and weak smoothing. The operator
 /// penalties scale like κ^{2m} with m = ν + d/2 = 3.5, so the criterion's third derivative in ψ is
 /// large here, and a difference at one fixed step once looked like a gradient error of 1.6e-3.
+/// The recorded point has three strengths; the fourth penalty takes the third.
 #[test]
 fn iso_kappa_matern_2d_gradient_matches_fd_at_a_default_fit_1122() {
-    const RHO: [f64; 3] = [-3.632_687_635_594_657, -5.970_607_752_248_795, -4.804_720_434_766_625];
+    const RHO: [f64; 4] = [
+        -3.632_687_635_594_657,
+        -5.970_607_752_248_795,
+        -4.804_720_434_766_625,
+        -4.804_720_434_766_625,
+    ];
     const PSI: f64 = 1.249_464_308_750_002_1;
     let mut rng = TestRng::new(0x9A7E_7212_0001);
     let (mut data, mut y) = (Array2::zeros((150, 2)), Array1::zeros(150));
@@ -629,7 +624,7 @@ fn a_strong_penalty_keeps_the_criterions_gradient_and_one_rank_2454() {
 /// operator's eigenvectors put ∂V/∂ρ₁ at +2.6e-3, where it is −1.35e-5; read off the root's left
 /// singular vectors it is right. From ρ₁ = 17.23 on, the softest curvature is inside its rounding
 /// band and the trial is refused (#2765). The bar is four times what the differences at h and 2h
-/// disagree by.
+/// disagree by, and the rounding of the two values the finer one is made of.
 #[test]
 fn a_root_priced_rho_gradient_matches_its_value_2959() {
     let n = 48;
@@ -646,7 +641,6 @@ fn a_root_priced_rho_gradient_matches_its_value_2959() {
             knotspec: BSplineKnotSpec::Generate { data_range: (0.0, 1.0), num_internal_knots: 4 },
             double_penalty: true,
             identifiability: BSplineIdentifiability::None,
-            boundary: OneDimensionalBoundary::Open,
             boundary_conditions: BSplineBoundaryConditions::default(),
         },
     });
@@ -659,11 +653,16 @@ fn a_root_priced_rho_gradient_matches_its_value_2959() {
     let mut at = |rho: f64| {
         criterion.evaluate(&array![-12.477798750586413, rho, -16.32224909783324])
     };
-    let slope = at(17.2).1[1];
-    let [near, far] = [1.0e-3, 2.0e-3].map(|h| (at(17.2 + h).0 - at(17.2 - h).0) / (2.0 * h));
+    let (value, gradient) = at(17.2);
+    let slope = gradient[1];
+    let step = 1.0e-3;
+    let [near, far] =
+        [step, 2.0 * step].map(|h| (at(17.2 + h).0 - at(17.2 - h).0) / (2.0 * h));
+    let bar = 4.0 * (near - far).abs() + f64::EPSILON * value.abs() / step;
+    assert!(bar < 1e-3 * near.abs(), "{near:.12e} (h) and {far:.12e} (2h) resolve no slope");
     assert!(
-        (slope - near).abs() <= 4.0 * (near - far).abs(),
-        "{slope:.12e} against differences of {near:.12e} (h) and {far:.12e} (2h)"
+        (slope - near).abs() <= bar,
+        "{slope:.12e} against differences of {near:.12e} (h) and {far:.12e} (2h), bar {bar:.1e}"
     );
 }
 
@@ -677,7 +676,6 @@ fn spatial_value_trials_do_not_compute_or_cache_a_gradient_2735() {
     let IsoKappaCriterion { cache, evaluator, .. } = fixture.criterion();
     let mut context = SpatialJointContext {
         data: fixture.data.view(),
-        rho_dim: fixture.rho_dim,
         kind: SpatialHyperKind::Isotropic,
         cache,
         evaluator,
@@ -808,7 +806,7 @@ fn check_production_route(data: &Array2<f64>, y: &Array1<f64>, family: &Likeliho
 /// `∂X/∂ψ` and every `∂S_k/∂ψ` against differences of the design and the penalties the search's own
 /// realizer rebuilds at `ψ ± h` (#979). A gradient check says that a piece is wrong, this one
 /// which. The ladder's own error counts against the derivative: within the bar means within it of
-/// the truth.
+/// the truth. A penalty that the length scale leaves alone has to stand still to the last bit.
 ///
 /// Power 2, not 9: with `2p ≥ d` the kernel takes the partial-fraction expansion, which at power 9
 /// cancels catastrophically, so its penalties are not smooth in ψ and there is nothing to
@@ -851,7 +849,7 @@ fn duchon_hybrid_psi_components_match_fd_linear_power2_3d() {
 
     let mut derivatives = vec![design];
     derivatives.extend(block.penalties.iter().map(|(_, component)| component.whole().matrix));
-    assert!(derivatives.len() > 1, "the length scale moves a penalty");
+    assert!(derivatives[1..].iter().any(|s| norm(s) > 0.0), "the length scale moves a penalty");
     let mut realize = |psi: f64| -> Vec<Array2<f64>> {
         cache.ensure_theta(&at(psi)).unwrap();
         let design = cache.design();
@@ -884,7 +882,7 @@ fn duchon_hybrid_psi_components_match_fd_linear_power2_3d() {
         }
         let [gap, uncertainty, size] = squares.map(f64::sqrt);
         assert!(
-            gap + uncertainty < 1e-4 * size,
+            gap + uncertainty <= 1e-4 * size,
             "piece {index}, of size {size:.3e} by differences and {:.3e} here, is off by {gap:.3e} \
              ± {uncertainty:.3e}",
             norm(derivative)

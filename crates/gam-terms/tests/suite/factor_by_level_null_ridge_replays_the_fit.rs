@@ -7,7 +7,7 @@
 //! for cubic regression splines.
 
 use gam_terms::basis::{
-    BSplineBasisSpec, BSplineIdentifiability, BSplineKnotSpec, OneDimensionalBoundary,
+    BSplineBasisSpec, BSplineIdentifiability, BSplineKnotSpec,
     PenaltySource,
 };
 use gam_terms::smooth::{
@@ -44,7 +44,6 @@ fn level_term(level: f64, knotspec: &BSplineKnotSpec) -> SmoothTermSpec {
                     knotspec: knotspec.clone(),
                     double_penalty: true,
                     identifiability: BSplineIdentifiability::WeightedSumToZero { weights: None },
-                    boundary: OneDimensionalBoundary::Open,
                     boundary_conditions: Default::default(),
                 },
             }),

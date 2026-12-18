@@ -28,7 +28,7 @@ The mean interval is a pointwise credible interval. It includes the uncertainty
 in the smoothing parameters whenever the fit could compute it; the result says so
 in `covariance_source`. For a band that covers a whole curve at once, see
 [Term effects](partial-effects.md). With `shape=` on a smooth, the interval is too
-narrow where the curve is flat: see
+narrow at a step or a corner of the curve: see
 [Shape constraints](formulas.md#shape-constrained-smooths).
 
 ## Conformal intervals
@@ -63,21 +63,15 @@ full = model.predict(new, interval="conformal", training_data=train, conformal_l
 [Marginal-slope](marginal-slope.md) models name the prediction `mean`, and
 multinomial models return one column per class.
 
-Under a logit or probit link every row has a prediction, also a row of a group without a
-single event. For such a row the prediction is an approximation. In simulated groups it
-missed the exact posterior mean by less than half its standard error, but a probability
-near zero could still be many times too large or too small. Read it together with its
-standard error.
+A binomial model predicts every row, also a row of a group without a single event. For
+such a row the prediction is an approximation of the posterior mean, and a probability near
+zero can be many times too large or too small. Read it together with its standard error,
+above all under a cloglog link.
 
-Every other link of a binomial model predicts every row too, but under a cloglog link such a
-row can miss by its whole standard error.
-
-Under a log link the prediction of a row far from the data can be much too large. In
-simulated groups it was three times the exact one where the linear predictor had a
-posterior standard deviation of 3. Read it together with its standard error. Where the
-variance is too large for a number, the prediction and its interval are NaN, `mean_plugin`
-is still given, and gamfit warns with the number of such rows. The other rows are not
-affected.
+Under a log link the prediction of a row far from the data can be much too large. Read it
+together with its standard error. Where the variance is too large for a number, the
+prediction and its interval are NaN, `mean_plugin` is still given, and gamfit warns with
+the number of such rows. The other rows are not affected.
 
 `return_type="dict"` (or `"pandas"`, `"polars"`, `"pyarrow"`, `"numpy"`) sets the
 type of the table. `id_column="patient"` copies an identifier into it.

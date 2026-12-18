@@ -299,6 +299,19 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
         self.expected_information_all_axes(block_states, &[], None).map(Some)
     }
 
+    fn joint_jeffreys_information_trace_slope_with_specs(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        weight: &Array2<f64>,
+    ) -> Result<Option<Array1<f64>>, String> {
+        if self.residual_active() {
+            return Ok(None);
+        }
+        self.expected_information_specs_match(specs)?;
+        self.expected_information_trace_slope(block_states, weight).map(Some)
+    }
+
     /// `{D²_β I[d_beta_u, e_a]}` on every coefficient axis from one exact cache.
     fn joint_jeffreys_information_second_directional_all_axes_with_specs(
         &self,

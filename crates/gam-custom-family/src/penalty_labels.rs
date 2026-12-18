@@ -323,17 +323,13 @@ pub(crate) fn aggregate_labeled_hessian(
     Ok(out)
 }
 
-/// Adapter over the shared [`rho_prior_eval`](gam_solve::rho_prior_eval)
-/// engine using the custom-family invalid-prior policy
-/// (`HardError`): the prior math is shared with the REML/LAML runtime, and a
-/// malformed prior surfaces as a structured [`CustomFamilyError`] rather than
-/// being folded into the objective.
+/// Cost, gradient and Hessian of the prior ([`gam_solve::rho_prior_eval`]).
 pub(crate) fn rho_prior_cost_gradient_hessian(
     prior: &gam_problem::RhoPrior,
     rho: &Array1<f64>,
 ) -> Result<(f64, Array1<f64>, Option<Array2<f64>>), CustomFamilyError> {
-    use gam_solve::rho_prior_eval::{InvalidPriorPolicy, RhoPriorError};
-    match gam_solve::rho_prior_eval::evaluate(prior, rho, InvalidPriorPolicy::HardError) {
+    use gam_solve::rho_prior_eval::RhoPriorError;
+    match gam_solve::rho_prior_eval::evaluate(prior, rho) {
         Ok(eval) => Ok((eval.cost, eval.gradient, eval.hessian)),
         Err(RhoPriorError::DimensionMismatch { reason }) => {
             Err(CustomFamilyError::DimensionMismatch { reason })
@@ -376,7 +372,7 @@ pub(crate) fn add_labeled_rho_prior_to_outer_eval(
     if eval_mode == EvalMode::ValueGradientHessian
         && let Some(prior_hessian) = hessian
     {
-        gam_solve::objective_base::add_rho_block_dense_to_hessian(
+        gam_solve::rho_prior_eval::add_rho_block_dense_to_hessian(
             &mut result.outer_hessian,
             &prior_hessian,
         )?;

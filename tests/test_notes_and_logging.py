@@ -50,9 +50,10 @@ def test_the_size_chosen_for_a_tensor_product_is_a_note() -> None:
     assert "Notes:" in str(model.summary())
 
 
-@pytest.mark.parametrize("values, reason", [(3, "distinct"), (2, "linear")])
-def test_a_smaller_model_than_asked_for_is_a_warning(values: int, reason: str) -> None:
+@pytest.mark.parametrize("values", [3, 2])
+def test_a_smaller_model_than_asked_for_is_a_warning(values: int) -> None:
     """Three places carry a basis of three functions, and two carry a line."""
+    reason = f"from k=10 to k={values}, the number of distinct values"
     assert issubclass(GamInferenceWarning, UserWarning)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")

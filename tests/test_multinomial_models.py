@@ -70,11 +70,11 @@ def test_every_class_has_a_band_and_every_smooth_a_p_value(three) -> None:
     assert (band.classes, band.level) == (model.classes_, 0.95)
     assert band.covariance_source == "smoothing-corrected"
 
-    # A row for each class but the first, and one for the smooth in all of them.
+    # A row for each class but the last, the reference, and one for the smooth in all of them.
     rows = model.smooth_significance()
     assert [(row["contrast"], row["class"]) for row in rows] == [
+        ("class", "0"),
         ("class", "1"),
-        ("class", "2"),
         ("joint", None),
     ]
     for row in rows:

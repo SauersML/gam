@@ -1371,6 +1371,15 @@ pub struct FitArtifacts {
     /// `None` where it did not. Saved, so a model says which objective its coefficients are the
     /// mode of, and why.
     pub jeffreys_arming_evidence: Option<gam_problem::jeffreys_arming::JeffreysArmingEvidence>,
+    /// The directions on which that prior reads the information, as columns in the active frame of
+    /// the penalized Hessian. A sampler needs them: `Φ` moves with the coefficients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jeffreys_span: Option<Array2<f64>>,
+    /// The part of a custom family's penalized Hessian that comes neither from its likelihood nor
+    /// from a penalty: `−∇²Φ` of that prior, and what a constrained fit added across its binding
+    /// rows. In that Hessian's active frame, `None` where there is neither.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curvature_beside_penalties: Option<Array2<f64>>,
     /// The evidence on which that lifecycle arms: this unarmed, unconstrained mode has a singular
     /// penalized information on the directions that no smoothing parameter reaches, so its Laplace
     /// posterior is improper (#3164). Only the lifecycle reads it, and it is not saved.
@@ -1518,6 +1527,11 @@ impl std::fmt::Debug for FitArtifacts {
                 &self.coefficient_mode_selection,
             )
             .field("jeffreys_arming_evidence", &self.jeffreys_arming_evidence)
+            .field("jeffreys_span", &self.jeffreys_span.as_ref().map(|span| span.dim()))
+            .field(
+                "curvature_beside_penalties",
+                &self.curvature_beside_penalties.as_ref().map(|curvature| curvature.dim()),
+            )
             .field("criterion_correction_trace", &self.criterion_correction_trace)
             .field(
                 "improper_penalty_null_posterior",
@@ -2176,39 +2190,12 @@ fn has_no_smoothing_coordinate(log_lambdas: &Array1<f64>, artifacts: &FitArtifac
             .is_none_or(|joint| joint.is_empty())
 }
 
-/// Which covariance was used (#2296). Whatever reports the uncertainty of coefficients carries one
-/// of these, resolved from the matrices it consumed and never from the caller's request.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum CoefficientCovarianceDefinition {
-    /// Conditional Bayesian covariance with smoothing parameters fixed (`Vb`).
-    Conditional,
-    /// Bayesian covariance including smoothing-parameter uncertainty (`Vp`).
-    SmoothingCorrected,
-    /// Frequentist sandwich covariance (`Ve`).
-    FrequentistSandwich,
-}
-
-impl CoefficientCovarianceDefinition {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Conditional => "conditional",
-            Self::SmoothingCorrected => "smoothing-corrected",
-            Self::FrequentistSandwich => "frequentist-sandwich",
-        }
-    }
-}
-
-impl std::fmt::Display for CoefficientCovarianceDefinition {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
 /// Standard errors and covariance of one definition (#2296), from
 /// [`UnifiedFitResult::display_coefficient_uncertainty`].
 #[derive(Clone, Debug)]
 pub struct DisplayCoefficientUncertainty<'a> {
-    pub definition: CoefficientCovarianceDefinition,
+    /// Resolved from the matrices the fit has, never from the caller's request.
+    pub definition: InferenceCovarianceMode,
     /// Derived from the covariance of the same definition (#2955).
     pub standard_errors: Array1<f64>,
     /// The covariance matrix of the same definition, when the fit persists
@@ -3664,14 +3651,14 @@ impl UnifiedFitResult {
     pub fn display_coefficient_uncertainty(&self) -> Option<DisplayCoefficientUncertainty<'_>> {
         if let Some(standard_errors) = self.beta_standard_errors_corrected() {
             return Some(DisplayCoefficientUncertainty {
-                definition: CoefficientCovarianceDefinition::SmoothingCorrected,
+                definition: InferenceCovarianceMode::SmoothingCorrected,
                 standard_errors,
                 covariance: self.beta_covariance_corrected(),
             });
         }
         self.beta_standard_errors()
             .map(|standard_errors| DisplayCoefficientUncertainty {
-                definition: CoefficientCovarianceDefinition::Conditional,
+                definition: InferenceCovarianceMode::Conditional,
                 standard_errors,
                 covariance: self.beta_covariance(),
             })

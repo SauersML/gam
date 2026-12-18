@@ -5,7 +5,7 @@
 use super::*;
 use crate::estimate::outer_eval_capture::record_certificate_parts;
 use crate::rho_optimizer::rail_face::RailFaceLimit;
-use crate::rho_optimizer::zero_smoothing_face::{ZeroSmoothingFace, ZeroSmoothingFaceOutcome};
+use crate::rho_optimizer::zero_smoothing_face::ZeroSmoothingFace;
 use ndarray::array;
 
 /// 100 rows, so that values are told apart to `1/200`, and 5 coefficients.
@@ -78,7 +78,7 @@ fn a_proven_limit_certifies_a_rail_without_an_evaluation_2348() {
     let mut objective = unasked().with_rail_face_limit(
         move |_: &mut (), _: &Array1<f64>, face: &[usize]| {
             assert_eq!(face, [0]);
-            Ok(RailFaceLimitOutcome::Available(Box::new(infinite.clone())))
+            Ok(infinite.clone())
         },
     );
     let rails = verdict(&mut objective, array![end], array![[2.0 * left]], 0).expect("proven");
@@ -98,7 +98,7 @@ fn a_proven_limit_certifies_a_rail_without_an_evaluation_2348() {
     let mut objective = unasked().with_zero_smoothing_face(
         move |_: &mut (), _: &Array1<f64>, face: &[usize]| {
             assert_eq!(face, [0]);
-            Ok(ZeroSmoothingFaceOutcome::Available(Box::new(zero.clone())))
+            Ok(zero.clone())
         },
     );
     let rails = verdict(&mut objective, array![-end], array![[3.0 * left]], 0).expect("proven");
@@ -193,6 +193,18 @@ fn an_exact_tail_certifies_in_every_unit_3565() {
         assert!((other / constant - 1.0).abs() <= 1.0e-12, "{scale}, {offset}: {other}");
         assert!((wide / radius - 1.0).abs() <= 1.0e-8, "{scale}, {offset}: {wide}");
     }
+}
+
+/// On the same tail further in, more is left on the way to the rail than the criterion resolves.
+/// The tail is found, and the point is not its end.
+#[test]
+fn a_tail_ends_where_the_criterion_resolves_no_more() {
+    let fall = |rho: f64| 6723.0 * (-rho).exp();
+    assert!(fall(5.0) > outer_criterion_resolution(&declared()));
+    let (verdict, probes) = measured(|rho| (fall(rho), -fall(rho)), 1.0, 5.0, (-30.0, 30.0));
+    let refusal = verdict.expect_err("much is left");
+    assert!(refusal.contains("still leaves a value gap"), "{refusal}");
+    assert_eq!(probes.len(), 3);
 }
 
 /// `V = c·e^{−ρ} + d/2·e^{−2ρ}`: what the second term adds to the constant shrinks by `1/e` a

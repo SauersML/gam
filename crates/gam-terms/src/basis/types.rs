@@ -113,24 +113,20 @@ impl MaternNu {
     }
 }
 
-/// Whether a smooth of one covariate ends or goes round.
+/// Whether a Duchon smooth of one covariate ends or goes round.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub enum OneDimensionalBoundary {
     #[default]
     Open,
-    /// The two ends are one point: `x` and `x + (end − start)` give the same row, and B-splines
-    /// agree there up to their derivative `degree − 1`.
+    /// The two ends are one point: `x` and `x + (end − start)` give the same row.
     Cyclic { start: f64, end: f64 },
 }
 
 impl OneDimensionalBoundary {
-    pub(crate) fn period(&self) -> Option<(f64, f64, f64)> {
+    pub(crate) fn period(&self) -> Option<f64> {
         match *self {
-            OneDimensionalBoundary::Open => None,
-            OneDimensionalBoundary::Cyclic { start, end } if end > start => {
-                Some((start, end, end - start))
-            }
-            OneDimensionalBoundary::Cyclic { .. } => None,
+            OneDimensionalBoundary::Cyclic { start, end } if end > start => Some(end - start),
+            OneDimensionalBoundary::Cyclic { .. } | OneDimensionalBoundary::Open => None,
         }
     }
 }
@@ -142,7 +138,8 @@ pub enum BSplineKnotSpec {
         data_range: (f64, f64),
         num_internal_knots: usize,
     },
-    /// Equally spaced around the loop `[data_range.0, data_range.1)`. `num_basis` must be at least
+    /// Equally spaced around the loop `[data_range.0, data_range.1)`, whose ends are one point: the
+    /// splines agree there up to their derivative `degree − 1`. `num_basis` must be at least
     /// `degree + 1`, or a function would meet itself.
     PeriodicUniform {
         data_range: (f64, f64),
@@ -155,8 +152,8 @@ pub enum BSplineKnotSpec {
         num_internal_knots: usize,
         placement: BSplineKnotPlacement,
         /// `true` when nobody chose `num_internal_knots`. The formula workflow then starts from it
-        /// and refines while the fitted model shows a need. A `k=` or `knots=` is `false` and stays
-        /// as it is.
+        /// and refines while the fitted model shows a need. A `k=` or `knots=` is `false`, and that
+        /// many there are.
         adaptive: bool,
     },
     Provided(Array1<f64>),
@@ -172,6 +169,13 @@ pub enum BSplineKnotSpec {
 pub enum BSplineKnotPlacement {
     Uniform,
     Quantile,
+    /// The formula default for a given number of knots. They start at [`Self::Quantile`], and the
+    /// formula workflow changes them to [`Self::Uniform`] where the rows give that more evidence.
+    ///
+    /// Neither is better everywhere. A curve that bends all over its rows misses most of its bends
+    /// with even knots if the covariate is skewed. One with waves of one length needs even knots,
+    /// because at quantiles its thin tail has too few.
+    QuantileOrUniform,
     /// The formula default, where nobody chose the number of knots (#3993). Each knot splits the
     /// interval with the most distinct observed values, the leftmost of equals, at the coarsest
     /// dyadic point that separates them. So the knots at `K` are among those at `K + 1`.
@@ -195,7 +199,6 @@ pub struct BSplineBasisSpec {
     pub knotspec: BSplineKnotSpec,
     pub double_penalty: bool,
     pub identifiability: BSplineIdentifiability,
-    pub boundary: OneDimensionalBoundary,
     pub boundary_conditions: BSplineBoundaryConditions,
 }
 
@@ -1457,10 +1460,6 @@ impl BasisPsiDerivativeBundle {
 /// mixed one.
 #[derive(Clone)]
 pub struct AnisoBasisPsiDerivatives {
-    /// `∂X/∂ψ_a`, one matrix per axis. Empty where only the operator has it.
-    pub design_first: Vec<Array2<f64>>,
-    /// `∂²X/∂ψ_a²`, one matrix per axis. Empty where only the operator has it.
-    pub design_second_diag: Vec<Array2<f64>>,
     /// `∂S_m/∂ψ_a` for each axis and penalty.
     pub penalties_first: Vec<Vec<PenaltyPsiDerivative>>,
     /// `∂²S_m/∂ψ_a²` for each axis and penalty.
@@ -1581,9 +1580,14 @@ pub(crate) fn dense_design_bytes(n: usize, p: usize) -> usize {
         .saturating_mul(std::mem::size_of::<f64>())
 }
 
-/// Whether an `n × p` design is streamed where a matrix may take `dense_limit` bytes.
-pub(crate) fn should_use_lazy_spatial_design(n: usize, p: usize, dense_limit: usize) -> bool {
-    dense_design_bytes(n, p) > dense_limit
+/// The most bytes a matrix may take in this process.
+pub(crate) fn memory_budget() -> usize {
+    gam_runtime::resource::MemoryGovernor::global().single_materialization_cap_bytes()
+}
+
+/// Whether an `n × p` design is too large to be stored, and is streamed.
+pub(crate) fn exceeds_memory_budget(n: usize, p: usize) -> bool {
+    dense_design_bytes(n, p) > memory_budget()
 }
 
 pub(crate) fn wrap_dense_design_with_transform(

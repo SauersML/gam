@@ -364,7 +364,7 @@ pub(crate) fn reject_prefit_binomial_separation(
     let read = matches!(cfg.likelihood.spec.response, ResponseFamily::Binomial)
         && !cfg.firth_bias_reduction
         && matches!(
-            cfg.link_kind,
+            cfg.likelihood.spec.link,
             InverseLink::Standard(
                 StandardLink::Logit | StandardLink::Probit | StandardLink::CLogLog
             ) | InverseLink::LatentCLogLog(_)
@@ -432,6 +432,8 @@ struct PenaltyFreeFrame {
     columns: Vec<usize>,
     /// `columns.len() × m`, orthonormal columns.
     frame: Array2<f64>,
+    /// How far each of them may be from the direction it stands for.
+    tilt: f64,
 }
 
 /// The directions of each multi-column penalty block that are either free of
@@ -509,30 +511,32 @@ fn penalty_free_block_frames(penalties: &[CanonicalPenalty], p: usize) -> Vec<Pe
             }
             sum
         };
-        let Some(free) = super::rho_domain::psd_null_frame(&sum_except(None)) else {
+        let Some((free, tilt)) = super::rho_domain::psd_null_frame(&sum_except(None)) else {
             continue;
         };
         let mut ridge_frames = Vec::new();
         if normalized.len() > 1 {
             for (ridge, (_, rank)) in normalized.iter().enumerate() {
-                let Some(companion_free) = super::rho_domain::psd_null_frame(&sum_except(Some(ridge)))
+                let Some((companion_free, tilt)) =
+                    super::rho_domain::psd_null_frame(&sum_except(Some(ridge)))
                 else {
                     continue;
                 };
                 let ridge_only = companion_free.ncols() - free.ncols();
                 let companion_rank = dim - companion_free.ncols();
                 if ridge_only > 0 && ridge_only == *rank && *rank < companion_rank {
-                    ridge_frames.push(companion_free);
+                    ridge_frames.push((companion_free, tilt));
                 }
             }
         }
         if ridge_frames.is_empty() && free.ncols() > 0 {
-            ridge_frames.push(free);
+            ridge_frames.push((free, tilt));
         }
         let columns: Vec<usize> = local.iter().map(|&column| range.start + column).collect();
-        frames.extend(ridge_frames.into_iter().map(|frame| PenaltyFreeFrame {
+        frames.extend(ridge_frames.into_iter().map(|(frame, tilt)| PenaltyFreeFrame {
             columns: columns.clone(),
             frame,
+            tilt,
         }));
     }
     frames
@@ -540,8 +544,12 @@ fn penalty_free_block_frames(penalties: &[CanonicalPenalty], p: usize) -> Vec<Pe
 
 /// `[X_direct, X_B1·F1, X_B2·F2, …]`: the design read along the directions the
 /// check may use, the direct columns first; and per column, the largest
-/// rounding band `γ_m Σ_j |x_ij f_j|` of any row's computed value (zero for a
-/// direct column, which is copied).
+/// rounding band `γ_m Σ_j |x_ij f_j|` of any row's computed value and what the tilt of the
+/// frame adds to it (zero for a direct column, which is copied).
+///
+/// A smooth that holds the constants repeats the intercept in one of these directions. Without the
+/// tilt the difference of the two is a column of its own, at 1e-14 of their size, and it is the
+/// curve that the penalty bounds least: a bump, which separates any bump in the responses.
 fn project_onto_penalty_free_directions(
     x: &DesignMatrix,
     direct_columns: &[usize],
@@ -559,6 +567,8 @@ fn project_onto_penalty_free_directions(
         let mut column = direct_columns.len();
         for frame in frames {
             let growth = gam_linalg::roundoff::accumulation_growth(frame.columns.len());
+            let square: f64 = frame.columns.iter().map(|&global| values[global].powi(2)).sum();
+            let tilted = frame.tilt * square.sqrt();
             for direction in frame.frame.columns() {
                 let mut value = 0.0;
                 let mut magnitude = 0.0_f64;
@@ -568,7 +578,7 @@ fn project_onto_penalty_free_directions(
                     magnitude += term.abs();
                 }
                 target[column] = value;
-                rounding[column] = rounding[column].max(growth * magnitude);
+                rounding[column] = rounding[column].max(growth * magnitude + tilted);
                 column += 1;
             }
         }

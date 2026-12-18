@@ -567,36 +567,6 @@ impl BernoulliMarginalSlopeFamily {
             })
             .collect())
     }
-
-    /// `Σ_ab gram[a, b]·T3[a, b, ·]` of row `row`.
-    pub(super) fn row_third_trace_gradient(
-        &self,
-        row: usize,
-        block_states: &[ParameterBlockState],
-        cache: &BernoulliMarginalSlopeExactEvalCache,
-        gram: &[f64],
-    ) -> Result<Array1<f64>, String> {
-        let primary = &cache.primary;
-        let r = primary.total;
-        if gram.len() != r * r {
-            return Err(format!(
-                "bernoulli marginal-slope row trace gram length {} != {}",
-                gram.len(),
-                r * r
-            ));
-        }
-
-        if self.effective_flex_active(block_states)? {
-            return self.with_flex_row(row, block_states, cache, THIRD_DEGREE, |lowered| {
-                lowered.third_trace(gram)
-            });
-        }
-        let thirds = self.surface_thirds(row, block_states, cache)?;
-        Ok(thirds
-            .iter()
-            .map(|third| third.iter().zip(gram).map(|(value, weight)| value * weight).sum::<f64>())
-            .collect())
-    }
 }
 
 /// The `r` unit directions of a row's primaries.

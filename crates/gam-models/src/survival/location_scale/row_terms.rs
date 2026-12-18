@@ -14,8 +14,9 @@
 use super::*;
 use gam_solve::estimate::EstimationError;
 use gam_solve::mixture_link::{
-    BernoulliSide, InverseLinkKernel, LinkParamPartials, bernoulli_log_jet6_for_inverse_link,
-    inverse_link_pdfthird_derivative_param_partials, log_density_jet_for_inverse_link,
+    BernoulliSide, LinkParamPartials, bernoulli_log_jet6_for_inverse_link,
+    inverse_link_pdfthird_derivative_param_partials, link_param_partials,
+    log_density_jet_for_inverse_link,
 };
 
 /// A row's negative log-likelihood by index: the value and five derivatives of its part in
@@ -192,7 +193,7 @@ impl LinkLog {
         let failed = |error: EstimationError| {
             format!("inverse-link shape partials failed at eta={eta}: {error}")
         };
-        let moved = match link.param_partials(eta).map_err(failed)? {
+        let moved = match link_param_partials(link, eta) {
             Some(LinkParamPartials::BetaLogistic(partials)) => {
                 vec![partials.djet_depsilon, partials.djet_dlog_delta]
             }
@@ -222,7 +223,6 @@ impl LinkLog {
                 let third =
                     inverse_link_pdfthird_derivative_for_inverse_link(link, eta).map_err(failed)?;
                 let moved_third = inverse_link_pdfthird_derivative_param_partials(link, eta)
-                    .map_err(failed)?
                     .ok_or("an inverse link with shape parameters has no density partials")?;
                 let values = [density, jet.d2, jet.d3, third];
                 let partials = moved.iter().zip(moved_third).map(|(partial, third)| {

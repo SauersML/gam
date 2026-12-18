@@ -10,7 +10,8 @@
 
 use crate::model_types::EstimationError;
 use crate::quadrature::{
-    LogSurvivalJet, LogSurvivalSignedValue, QuadratureContext, log_survival, log_survival_jet,
+    LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER, LogSurvivalJet, LogSurvivalSignedValue,
+    QuadratureContext, log_survival, log_survival_jet,
 };
 use gam_runtime::resource::{MemoryGovernor, MemoryReservation};
 use serde::{Deserialize, Serialize};
@@ -407,8 +408,9 @@ fn validate_kernel_inputs(m: f64, mu: f64, sigma: f64) -> Result<(), EstimationE
 
 /// Highest rung a kernel bundle serves. The widest request is the fifth-order lift
 /// of an exact-event row: base rung 1, two `log σ` axes and three `log σ` seeds at
-/// two rungs each.
-pub(crate) const KERNEL_MAX_RUNG: usize = 12;
+/// two rungs each. The survival has as many derivatives, so every such request is served without
+/// going over the rungs.
+pub(crate) const KERNEL_MAX_RUNG: usize = LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER;
 
 /// The integrals behind `K_{k,m}(μ, σ)` at one `(m, μ, σ)`, each run when it is
 /// first read.

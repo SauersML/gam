@@ -16,7 +16,7 @@ use gam_linalg::matrix::LinearOperator;
 use gam_models::fit_orchestration::{FitConfig, FitResult, StandardFitResult, fit_from_formula};
 use gam_terms::basis::{
     BSplineBasisSpec, BSplineBoundaryConditions, BSplineEndpointBoundaryCondition,
-    BSplineIdentifiability, BSplineKnotSpec, OneDimensionalBoundary, build_bspline_basis_1d,
+    BSplineIdentifiability, BSplineKnotSpec, build_bspline_basis_1d,
 };
 use gam_terms::smooth::build_term_collection_design;
 use ndarray::{Array1, Array2};
@@ -82,7 +82,6 @@ fn closed_form_nonzero_anchor_is_affine_and_the_fitted_chart_is_homogeneous() {
         },
         double_penalty: false,
         identifiability: BSplineIdentifiability::None,
-        boundary: OneDimensionalBoundary::Open,
         boundary_conditions: BSplineBoundaryConditions {
             left: BSplineEndpointBoundaryCondition::Anchored { value: 1.5 },
             right: BSplineEndpointBoundaryCondition::Free,

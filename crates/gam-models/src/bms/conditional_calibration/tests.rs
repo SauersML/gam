@@ -1,6 +1,7 @@
 //! The first stage: how each row moves the calibration of a score, how the correction carries that
 //! to the second stage, and whether the interval built from it covers at its level.
 
+use super::super::test_support::assert_uniform;
 use super::*;
 use gam_math::special::gauss_legendre;
 use gam_test_support::calibration::{
@@ -180,9 +181,10 @@ fn the_correction_adds_the_influences_of_a_row_before_it_squares_them_3452() {
 /// The interval of a second-stage slope covers at its level, neither less nor more, and its
 /// p-values are uniform. Every replication fits the first stage, then `y = ζ* + N(0, ¼)` on the
 /// fitted score without an intercept, and widens the slope's variance by the correction. `ζ*` is
-/// standardized by what the first stage converges to, so the slope is exactly one. A reversed
-/// effect of the mean on the variance covered too much (#3047), and a constant variance taken as
-/// known too little (#3030).
+/// standardized by what the first stage converges to, so the slope is exactly one, and is not if
+/// the residual keeps the width that the fitted mean left it (#2768). A reversed effect of the mean
+/// on the variance covered too much (#3047), and a constant variance taken as known too little
+/// (#3030).
 fn check_the_slope_interval(fit_variance: bool, seed: u64) {
     const ROWS: usize = 2000;
     const NOISE: f64 = 0.5;
@@ -227,21 +229,13 @@ fn check_the_slope_interval(fit_variance: bool, seed: u64) {
             .expect("a correction");
         normal_two_sided_probability((slope - 1.0).abs() / (variance + correction[[0, 0]]).sqrt())
     };
-    let mut p_values: Vec<f64> = (0..COVERAGE_REPLICATIONS).map(replicate).collect();
+    let p_values: Vec<f64> = (0..COVERAGE_REPLICATIONS).map(replicate).collect();
     for level in COVERAGE_NOMINAL_LEVELS {
         let covered = p_values.iter().filter(|&&p| p >= 1.0 - level).count();
         let verdict = audit_coverage(covered, COVERAGE_REPLICATIONS, level);
         assert_eq!(verdict.class, CoverageClass::Calibrated, "{}", verdict.describe());
     }
-    p_values.sort_by(f64::total_cmp);
-    let count = COVERAGE_REPLICATIONS as f64;
-    let distance = p_values.iter().enumerate().fold(0.0_f64, |distance, (i, &p)| {
-        distance.max(p - i as f64 / count).max((i + 1) as f64 / count - p)
-    });
-    let root = count.sqrt();
-    let bound =
-        kolmogorov_upper_quantile(COVERAGE_FALSE_POSITIVE_RATE) / (root + 0.12 + 0.11 / root);
-    assert!(distance <= bound, "the p-values are {distance} from uniform, above {bound}");
+    assert_uniform("the slope", p_values, COVERAGE_FALSE_POSITIVE_RATE);
 }
 
 #[test]
@@ -289,4 +283,93 @@ fn an_exponential_variance_standardizes_the_score_everywhere_4019() {
         let bound = wald * (1.0 / (2.0 * count).sqrt() + 0.5 * error);
         assert!((size - 1.0).abs() <= bound, "{stretch:?}, {count} rows: {size}, bound {bound}");
     }
+}
+
+/// A score is calibrated where its mean moves with a covariate, and then no longer moves with it
+/// (#905). The span may hold the covariate four times and the intercept three times: a direction
+/// that the first stage cannot see adds no variance. A score that does not move is left alone.
+#[test]
+fn a_score_is_calibrated_where_its_mean_moves_905() {
+    const ROWS: usize = 400;
+    let a = Array1::linspace(-1.0, 1.0, ROWS);
+    let residual = Array1::from_shape_fn(ROWS, |i| if i % 2 == 0 { 0.35 } else { -0.35 });
+    let z = &a * 0.8 + &residual;
+    let weights = Array1::ones(ROWS);
+    let calibrate = |z: &Array1<f64>, span: &Array2<f64>| {
+        fit_conditional_latent_calibration_if_needed(z, &weights, span.view()).expect("a decision")
+    };
+    let once = a.clone().insert_axis(Axis(1));
+    let often = Array2::from_shape_fn((ROWS, 8), |(i, j)| if j < 4 { a[i] } else { 1.0 });
+    for (span, bar) in [(&once, 1e-6), (&often, 1e-4)] {
+        let width = span.ncols();
+        let fitted = calibrate(&z, span).expect("the mean moves");
+        assert_eq!(fitted.basis_ncols, width);
+        let zeta = fitted.apply(z.view(), span.view()).expect("a score");
+        let left = a.dot(&zeta) / ROWS as f64;
+        assert!(left.abs() < bar && fitted.post_mean.abs() < bar, "{width} columns: {left}");
+        let variances = fitted.theta1_cov.diag();
+        assert!(fitted.theta1_cov.iter().all(|v| v.is_finite()), "{width} columns");
+        assert!(variances.iter().all(|&v| v >= -1e-12), "{width} columns: {variances}");
+    }
+    assert!(calibrate(&residual, &once).is_none());
+}
+
+/// The sensitivity `∂β̂/∂θ₁ = Vb·G` of a slope to the first stage that its score comes from is that
+/// of refits beside a moved first stage, with its sign: the correction is a square of it and would
+/// not notice (#1131).
+#[test]
+fn a_slope_moves_with_its_first_stage_as_refits_do_1131() {
+    const ROWS: usize = 400;
+    const STEP: f64 = 1e-5;
+    let a = Array1::linspace(-1.0, 1.0, ROWS);
+    let wave = |rate: f64| {
+        Array1::from_shape_fn(ROWS, |i| std::f64::consts::SQRT_2 * (rate * i as f64 + 0.4).sin())
+    };
+    let own = wave(2.3);
+    let z = &a * 0.9 + &own * 0.8;
+    let y = &own * 1.2 + &wave(1.1) * 0.4;
+    let span = a.insert_axis(Axis(1));
+    let first = fit_conditional_latent_calibration_if_needed(&z, &Array1::ones(ROWS), span.view())
+        .expect("a decision")
+        .expect("the mean moves");
+    let refit = |first: &LatentZConditionalCalibration| {
+        let zeta = first.apply(z.view(), span.view()).expect("a score");
+        [zeta.dot(&y) / zeta.dot(&zeta), 1.0 / zeta.dot(&zeta)]
+    };
+
+    // Where the residual variance is one, a row's log-likelihood has `∂²/∂β∂ζ = y − 2βζ`, and the
+    // slope has the variance `1/Σζ²`.
+    let [slope, variance] = refit(&first);
+    let zeta = first.apply(z.view(), span.view()).expect("a score");
+    let by_score = (&y - &(&zeta * (2.0 * slope))).insert_axis(Axis(1));
+    let width = first.theta1_dim();
+    let rows: Vec<f64> =
+        (0..ROWS).flat_map(|i| first.zeta_theta1_jacobian_row(z[i], span.row(i))).collect();
+    let by_first = Array2::from_shape_vec((ROWS, width), rows).expect("a row for each score");
+    let found = first
+        .beta_theta1_sensitivity(by_score.view(), by_first.view(), array![[variance]].view())
+        .expect("a sensitivity");
+    assert_eq!(found.dim(), (1, width));
+
+    // The coefficients of the mean come first, then those of the log-variance or the log of a
+    // constant variance.
+    let means = first.mean_coeffs.len();
+    let moved = |k: usize, by: f64| {
+        let mut first = first.clone();
+        if k < means {
+            first.mean_coeffs[k] += by;
+        } else if first.log_var_coeffs.is_empty() {
+            first.homoskedastic_var *= by.exp();
+        } else {
+            first.log_var_coeffs[k - means] += by;
+        }
+        refit(&first)[0]
+    };
+    let mut largest = 0.0_f64;
+    for (k, &found) in found.iter().enumerate() {
+        let want = (moved(k, STEP) - moved(k, -STEP)) / (2.0 * STEP);
+        assert!((found - want).abs() <= 1e-7 * (1.0 + want.abs()), "{k}: {found}, not {want}");
+        largest = largest.max(want.abs());
+    }
+    assert!(largest > 0.1, "the slope hardly moves: {largest:e}");
 }

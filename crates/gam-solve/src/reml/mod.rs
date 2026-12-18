@@ -1,8 +1,7 @@
-use self::inner_strategy::GeometryBackendKind;
 use super::*;
 use crate::pirls::assemble_and_factor_sparse_penalized_system;
 use gam_linalg::sparse_exact::SparseExactFactor;
-use gam_problem::{BetaLogisticState, OuterEval, PsiDerivative};
+use gam_problem::{CustomFamilyPsiDerivativeOperator, OuterEval, PsiDerivative};
 use ndarray::{Array1, Array2, s};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -32,21 +31,17 @@ pub mod reml_outer_engine;
 mod rho_key;
 mod sparse_exact_penalty;
 
-pub(crate) use firth::FirthDesignFactor;
-pub use firth::{FirthDenseOperator, JeffreysHalfLogDet};
+pub(crate) use firth::{FirthDenseOperator, FirthDesignFactor};
+pub use firth::JeffreysHalfLogDet;
 pub(crate) use sparse_exact_penalty::sparse_penalty_block_count_from_canonical;
 
 #[cfg(test)]
 mod tests;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RemlGeometry {
     DenseSpectral,
     SparseExactSpd,
-}
-
-trait PenalizedGeometry {
-    fn backend_kind(&self) -> GeometryBackendKind;
 }
 
 #[derive(Clone)]
@@ -86,12 +81,13 @@ macro_rules! storage_dispatch {
     };
 }
 
-/// Lazy implicit operator storage: delegates matvecs to the
-/// `ImplicitDesignPsiDerivative` and materializes dense form only on demand.
+/// A derivative that an operator has: products go to it, and the dense form is made only on demand.
 #[derive(Clone)]
 pub(crate) struct ImplicitDerivativeOp {
-    pub(crate) operator: std::sync::Arc<gam_terms::basis::ImplicitDesignPsiDerivative>,
+    pub(crate) operator: Arc<dyn CustomFamilyPsiDerivativeOperator>,
     pub(crate) derivative: PsiDerivative,
+    /// How many coordinates the operator has.
+    pub(crate) axes: usize,
     pub(crate) global_range: Range<usize>,
     pub(crate) total_dim: usize,
     /// The dense matrix, made when something first needs all of it. A streaming basis fills it on
@@ -260,7 +256,7 @@ impl DerivativeStorageBackend for ImplicitDerivativeOp {
         self.materialize_dense().clone()
     }
     fn implicit_axis_count_hint(&self) -> Option<usize> {
-        Some(self.operator.n_axes())
+        Some(self.axes)
     }
 
     fn design_forward_mul_original(&self, u: &Array1<f64>) -> Result<Array1<f64>, EstimationError> {
@@ -320,15 +316,19 @@ impl HyperDesignDerivative {
         )))
     }
 
-    pub fn from_implicit(
-        operator: std::sync::Arc<gam_terms::basis::ImplicitDesignPsiDerivative>,
+    /// One of the derivatives of `operator`, which has `axes` coordinates and the columns
+    /// `global_range`.
+    pub fn from_operator(
+        operator: Arc<dyn CustomFamilyPsiDerivativeOperator>,
         derivative: PsiDerivative,
+        axes: usize,
         global_range: Range<usize>,
         total_cols: usize,
     ) -> Self {
         Self::new(DerivativeMatrixStorage::Implicit(ImplicitDerivativeOp {
             operator,
             derivative,
+            axes,
             global_range,
             total_dim: total_cols,
             cached_dense: std::sync::Arc::new(gam_runtime::resource::RayonSafeOnce::new()),
@@ -435,10 +435,10 @@ impl HyperPenaltyDerivative {
         self.total_dim
     }
 
-    pub(crate) fn scaled_materialize(&self, amp: f64) -> Array2<f64> {
-        let mut out = Array2::<f64>::zeros((self.nrows(), self.ncols()));
-        self.scaled_add_to(&mut out, amp)
-            .expect("scaled materialize uses matching target shape");
+    /// The derivative on all coefficients.
+    pub(crate) fn materialize(&self) -> Array2<f64> {
+        let mut out = Array2::<f64>::zeros((self.total_dim, self.total_dim));
+        self.scaled_add_to(&mut out, 1.0).expect("the target has the shape of the penalty");
         out
     }
 
@@ -969,15 +969,6 @@ impl EvalShared {
     }
 }
 
-impl PenalizedGeometry for EvalShared {
-    fn backend_kind(&self) -> GeometryBackendKind {
-        match self.geometry.geometry {
-            RemlGeometry::DenseSpectral => GeometryBackendKind::DenseSpectral,
-            RemlGeometry::SparseExactSpd => GeometryBackendKind::SparseExactSpd,
-        }
-    }
-}
-
 impl SparseRemlDecision {
     /// What decided the route, for the log beside its name (#2465). `na` stands for what this route
     /// never measured, which tells a density above the threshold from the reasons that need none.
@@ -1027,8 +1018,7 @@ pub(crate) struct PirlsLruCache {
 pub(crate) struct InnerProblemIdentity {
     /// [`RemlState::frozen_scale`], as bits.
     pub(crate) frozen_scale: u64,
-    pub(crate) mixture_link: Option<gam_problem::MixtureLinkState>,
-    pub(crate) beta_logistic: Option<BetaLogisticState>,
+    pub(crate) link: gam_problem::InverseLink,
     /// Student-t `(σ, ν)` as bits, for a Student-t likelihood.
     pub(crate) student_t: Option<(u64, u64)>,
     pub(crate) rho_prior: gam_problem::RhoPrior,
@@ -1547,8 +1537,13 @@ impl EvalCacheManager {
             .clear();
     }
 
-    pub(crate) fn clear_eval_and_factor_caches(&self) {
+    /// Forget every evaluation and every inner solve.
+    pub(crate) fn clear(&self) {
         self.invalidate_eval_bundle();
+        self.pirls_cache
+            .write()
+            .expect("PIRLS result cache lock poisoned")
+            .clear();
         self.penalty_subspace_cache
             .write()
             .expect("penalty-subspace cache lock is poisoned: a writer panicked while holding it")
@@ -1599,8 +1594,8 @@ pub(crate) enum BlockCorrectionDecision {
 }
 
 /// The block's quadrature, held with the admission (#784, #2623). The block is integrated axis by
-/// axis, with a part for those pairs and triples of axes that need one. All later evaluations use
-/// the rules it was admitted on, so the criterion is one fixed rule at every ρ, and the gradient is
+/// axis, with a part for every pair and triple of axes. All later evaluations use the rules it was
+/// admitted on, so the criterion is one fixed rule at every ρ, and the gradient is
 /// that rule's (#2748).
 ///
 /// The block itself is latched as the `m` functionals `Gᵀβ` of the coefficients that the
@@ -1611,7 +1606,6 @@ pub(crate) enum BlockCorrectionDecision {
 pub(crate) struct BlockQuadratureLatch {
     pub(crate) functionals: Arc<Array2<f64>>,
     pub(crate) pieces: Vec<LatchedPieceRule>,
-    pub(crate) coupled: Arc<outer_eval::CoupledSets>,
 }
 
 /// One latched piece of a #784 block. The variant is the rule, so a consumer that
@@ -1648,10 +1642,9 @@ pub(crate) struct RemlState<'a> {
     pub(crate) reparam_invariant: ReparamInvariant,
     pub(crate) sparse_penalty_block_count: usize,
     pub(crate) p: usize,
+    /// The likelihood and its link at the shape the next evaluation takes them at
+    /// ([`Self::install_shape`]).
     pub(crate) config: Arc<RemlConfig>,
-    pub(crate) runtime_mixture_link_state: Option<gam_problem::MixtureLinkState>,
-    pub(crate) runtime_beta_logistic_state: Option<BetaLogisticState>,
-    pub(crate) nullspace_dims: Vec<usize>,
     pub(crate) linear_constraints: Option<crate::pirls::LinearInequalityConstraints>,
     /// Explicit prior on log smoothing parameters used by the REML/LAML objective.
     pub(crate) rho_prior: gam_problem::RhoPrior,

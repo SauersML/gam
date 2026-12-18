@@ -2691,8 +2691,8 @@ fn the_fixed_lambda_inner_solve_converges_with_and_without_shared_risk() {
 /// Two factors over gaps so short that the inner points at the hull's edge fall just
 /// past it, at an order whose polynomial grows fast there. Extrapolated without a lower
 /// bound it pulled one line of readings far down, the next axis read an end pair that
-/// pointed upwards, and the predicted density lost its mass. The values are an
-/// independent implementation's of the same filter.
+/// pointed upwards, and the predicted density lost its mass. The value is the finest grid's,
+/// and an independent implementation of the filter gives the same.
 #[test]
 fn the_polynomial_past_the_hull_is_bounded_from_below_4594() {
     let nodes = subject(
@@ -2700,7 +2700,7 @@ fn the_polynomial_past_the_hull_is_bounded_from_below_4594() {
         &[0.3, 0.0, 0.5, 0.2],
         &[vec![0.0, 0.0], vec![1.0, 0.0], vec![0.0, 1.0], vec![1.0, 0.0]],
     );
-    for (order, expected) in [(9, -2.504029205), (17, -2.504032120), (31, -2.504032121)] {
+    for (order, off) in [(9, 1e-6), (17, 2e-9), (31, 2e-9)] {
         let loglik = subject_marginal(
             &SubjectInputs {
                 nodes: &nodes,
@@ -2717,7 +2717,7 @@ fn the_polynomial_past_the_hull_is_bounded_from_below_4594() {
         )
         .expect("marginal")
         .loglik;
-        assert!((loglik - expected).abs() < 2e-9, "order {order}: {loglik} vs {expected}");
+        assert!((loglik + 2.504032121).abs() < off, "order {order}: {loglik}");
     }
 }
 
@@ -6340,7 +6340,7 @@ fn marks_read_together_leave_no_covariance_score_2961() {
                 log_noise: &[(0, noise[0].ln()), (1, noise[1].ln())],
             };
             let mut read = None;
-            forward_filter(&inputs, None, &[true, true], true, &mut |node| read = Some(node.reading_scores()))
+            forward_filter(&inputs, &[true, true], true, &mut |node| read = Some(node.reading_scores()))
                 .expect("filter");
             let (own, pairs) = read.expect("one node");
             SubjectResiduals {

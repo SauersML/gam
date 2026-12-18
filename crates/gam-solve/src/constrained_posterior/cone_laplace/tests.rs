@@ -251,14 +251,27 @@ fn rows_with_independent_normals_have_the_exact_term_2765() {
     }
 }
 
-/// More rows than one block of a sweep holds: the posterior a sweep carries across its blocks is
-/// the one its new sites give.
+/// More rows than one block of a sweep holds: the posterior a sweep carries across its blocks and
+/// its groups is the one its new sites give.
 #[test]
 fn a_sweep_over_several_blocks_carries_the_posterior_of_its_sites_4567() {
+    let q = 2 * SWEEP_BLOCK + 9;
+    the_sweep_carries_the_posterior(1, |_, _| true);
+    // Three blocks of coefficients, and five that overlap.
+    the_sweep_carries_the_posterior(3, |i, j| j / 2 == 3 * i / q);
+    the_sweep_carries_the_posterior(5, |i, j| j == 5 * i / q || j == 5 * i / q + 1);
+    // Rows that each read what the one before does not are swept six at a time.
+    the_sweep_carries_the_posterior(q.div_ceil(6), |i, j| j == i % 6 || j == (i + 1) % 6);
+}
+
+fn the_sweep_carries_the_posterior(groups: usize, reads: impl Fn(usize, usize) -> bool) {
     let (q, p) = (2 * SWEEP_BLOCK + 9, 6);
-    let raw = Array2::from_shape_fn((q, p), |(i, j)| (1.7 * (i * (j + 1)) as f64 + j as f64).cos());
+    let raw = Array2::from_shape_fn((q, p), |(i, j)| {
+        if reads(i, j) { (1.7 * (i * (j + 1)) as f64 + j as f64).cos() } else { 0.0 }
+    });
     let norms = raw.mapv(|value| value * value).sum_axis(Axis(1)).mapv(f64::sqrt);
-    let rows = &raw / &norms.insert_axis(Axis(1));
+    let rows = ConstraintRows::new(&raw / &norms.insert_axis(Axis(1)));
+    assert_eq!(rows.groups.len(), groups);
     let m = Array2::from_shape_fn((p, p), |(i, j)| {
         if i == j { 2.0 + 0.3 * i as f64 } else { 0.4 / (1.0 + i.abs_diff(j) as f64) }
     });

@@ -22,7 +22,7 @@ fn solve_separated_rows(link: StandardLink) -> PirlsResult {
     let y = Array1::<f64>::from(vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
     let [weights, offset] = [1.0, 0.0].map(|value| Array1::<f64>::from_elem(6, value));
     let rho = Array1::<f64>::zeros(0);
-    let (canonical, _) =
+    let canonical =
         gam_terms::construction::canonicalize_penalty_specs(&[], &[], 2, "separated rows")
             .expect("no penalty");
     let config = PirlsConfig {
@@ -30,7 +30,6 @@ fn solve_separated_rows(link: StandardLink) -> PirlsResult {
             ResponseFamily::Binomial,
             InverseLink::Standard(link),
         )),
-        link_kind: InverseLink::Standard(link),
         max_iterations: 100,
         convergence_tolerance: TOLERANCE,
         firth_bias_reduction: true,
@@ -63,13 +62,14 @@ fn every_binomial_link_converges_and_stores_the_gradient_of_its_objective() {
         // Newton needs single digits here; linear contraction needed about fifty.
         assert!(fit.iteration <= 30, "{link:?}: {} iterations", fit.iteration);
 
-        let jeffreys_score = crate::estimate::reml::FirthDenseOperator::build_for_link(
+        let (_, jeffreys_score) = crate::estimate::reml::JeffreysHalfLogDet::new(
             &InverseLink::Standard(link),
             &fit.x_transformed.to_dense(),
-            &fit.final_eta.to_owned(),
+            None,
         )
+        .and_then(|prior| prior.with_slopes(&fit.final_eta.to_owned()))
         .expect("the Jeffreys term")
-        .jeffreys_beta_gradient();
+        .expect("a density");
         let stored = &fit.penalized_gradient_transformed;
         let without = stored + &jeffreys_score;
         let accepted = TOLERANCE * (1.0 + fit.gradient_natural_scale);

@@ -42,12 +42,13 @@ def test_every_column_is_a_number(kind: str, gam_program: str, tmp_path: Path) -
     formula, options = MODELS[kind]
     model = gamfit.fit(answers(), formula, **options)
     rows = {"x": np.array([-FAR, 0.5, FAR]), "age": np.array([45.0, 50.0, 55.0])}
-    # Of the kinds of table only the dictionary carries notes in words beside its columns.
-    table = model.predict(rows, interval=0.95, observation_interval=True, return_type="numpy")
+    table = model.predict(rows, interval=0.95, observation_interval=True, return_type="dict")
     mean = table["posterior_mean" if kind == "logit" else "mean"]
     assert mean[0] < 1e-16 and mean[2] == 1.0, mean
-    for name in table.dtype.names:
-        assert np.all(np.isfinite(table[name])), (name, table[name])
+    # Beside the columns, a dict holds what they were computed from, in words.
+    table = {name: values for name, values in table.items() if not isinstance(values, str)}
+    for name, values in table.items():
+        assert np.all(np.isfinite(values)), (name, values)
 
     saved, new, out = (tmp_path / name for name in ("model.gam", "new.csv", "out.csv"))
     model.save(saved)
@@ -58,10 +59,10 @@ def test_every_column_is_a_number(kind: str, gam_program: str, tmp_path: Path) -
     assert done.returncode == 0, done.stderr[-3000:]
     with open(out, newline="") as file:
         written = list(csv.DictReader(file))
-    assert set(written[0]) == set(table.dtype.names)
-    for name in table.dtype.names:
+    assert set(written[0]) == set(table)
+    for name, values in table.items():
         column = [float(row[name]) for row in written]
-        np.testing.assert_allclose(column, table[name], rtol=1e-9, err_msg=name)
+        np.testing.assert_allclose(column, values, rtol=1e-9, err_msg=name)
 
 
 def test_a_conformal_band_is_as_wide_at_a_sure_yes_as_at_a_sure_no() -> None:

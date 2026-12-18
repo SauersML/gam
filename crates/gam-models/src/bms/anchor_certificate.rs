@@ -574,3 +574,6 @@ pub(crate) fn closed_form_certificate_pass<const K: usize, W>(
     }
     Ok((measured, noise))
 }
+
+#[cfg(test)]
+mod tests;

@@ -392,8 +392,7 @@ fn gaussian_fixed_dispersion_scales_working_geometry_but_not_reported_deviance()
     )
     .expect("working values");
     assert!((weight[0] - 2.0 / 4.0).abs() < 1e-12, "the weight is {weight}");
-    let link = &family.spec.link;
-    let deviance = calculate_deviance_from_eta(y.view(), &eta, &family, link, prior.view());
+    let deviance = calculate_deviance_from_eta(y.view(), &eta, &family, prior.view());
     let deviance = deviance.expect("a deviance");
     assert!((deviance - 2.0 * 4.0).abs() < 1e-12, "the deviance is {deviance}");
 }

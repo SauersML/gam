@@ -1,17 +1,13 @@
-use crate::custom_family::{
-    BlockWorkingSet, CustomFamily, FamilyEvaluation, ParameterBlockState,
-    projected_linear_constraint_stationarity_vector,
-};
+use crate::custom_family::projected_linear_constraint_stationarity_vector;
 use crate::model_types::EstimationError;
 use gam_linalg::faer_ndarray::{fast_atv, fast_av, fast_av_into, fast_xt_diag_x, fast_xt_diag_y};
-use gam_linalg::matrix::SymmetricMatrix;
 use gam_problem::{Coefficients, LinearPredictor};
 use gam_row_macros::row_atom;
 use gam_solve::pirls::{
     ConstraintSet, LinearInequalityConstraints, WorkingModel as PirlsWorkingModel, WorkingState,
     array1_l2_norm,
 };
-use ndarray::{Array1, Array2, ArrayView1, Axis, s};
+use ndarray::{Array1, Array2, ArrayView1, Axis};
 use std::ops::Range;
 use std::sync::Arc;
 use thiserror::Error;
@@ -29,17 +25,9 @@ pub enum SurvivalError {
     #[error("{reason}")]
     InvalidInput { reason: String },
     #[error("{reason}")]
-    CauseSpecificDimensionMismatch { reason: String },
-    #[error("{reason}")]
     NumericalFailure { reason: String },
     #[error("{reason}")]
     EventCodeInvalid { reason: String },
-    #[error("cause-specific survival block {block}: {source}")]
-    CauseSpecificBlock {
-        block: usize,
-        #[source]
-        source: Box<SurvivalError>,
-    },
 }
 
 impl From<SurvivalError> for String {
@@ -61,21 +49,8 @@ impl SurvivalError {
             | Self::InvalidTimeGrid
             | Self::InvalidInput { .. }
             | Self::EventCodeInvalid { .. } => FailureCategory::Input,
-            // The cause-specific blocks are assembled by the fit from one
-            // validated dataset, so their layouts disagreeing is an internal
-            // inconsistency.
-            Self::CauseSpecificDimensionMismatch { .. } => FailureCategory::Invariant,
             Self::NonMonotoneCumulativeHazard
             | Self::NumericalFailure { .. } => FailureCategory::Numerical,
-            Self::CauseSpecificBlock { source, .. } => source.failure_category(),
-        }
-    }
-}
-
-impl From<crate::block_layout::block_count::BlockCountMismatch> for SurvivalError {
-    fn from(err: crate::block_layout::block_count::BlockCountMismatch) -> SurvivalError {
-        SurvivalError::CauseSpecificDimensionMismatch {
-            reason: err.message(),
         }
     }
 }
@@ -135,7 +110,7 @@ pub struct CovariatePenaltyBlock<'a> {
 /// covariate width, each a plain quadratic `λ βᵀSβ`. The fit and the saved-model sampler both
 /// read the penalty set from here, so a rebuild carries exactly the covariate blocks the fit
 /// optimized, in the fit's order.
-pub fn covariate_penalty_blocks<'a>(
+pub(crate) fn covariate_penalty_blocks<'a>(
     penalties: &'a [gam_terms::smooth::BlockwisePenalty],
     nullspace_dims: &[usize],
     p_cov: usize,
@@ -245,249 +220,8 @@ pub const ENTRY_AT_ORIGIN_THRESHOLD: f64 = 1e-8;
 /// deliberately does not approximate.
 pub(crate) const SURVIVAL_LAML_STATIONARITY_RELATIVE_TOL: f64 = 1.0e-8;
 
-#[derive(Debug, Clone)]
-pub struct CauseSpecificRoystonParmarBlock {
-    pub age_entry: Array1<f64>,
-    pub age_exit: Array1<f64>,
-    pub event_target: Array1<u8>,
-    pub sampleweight: Array1<f64>,
-    /// The three designs are shared: every cause of one fit reads the same
-    /// `n × p` allocation instead of holding a copy of its own.
-    pub x_entry: Arc<Array2<f64>>,
-    pub x_exit: Arc<Array2<f64>>,
-    pub x_derivative: Arc<Array2<f64>>,
-    pub offset_eta_entry: Array1<f64>,
-    pub offset_eta_exit: Array1<f64>,
-    pub offset_derivative_exit: Array1<f64>,
-    pub derivative_floor: f64,
-    /// Number of leading columns that are structural monotone-I-spline time
-    /// columns (`0` for a non-structural block, e.g. a parametric Weibull
-    /// `log t` baseline), whose coefficients the cone `β_j ≥ 0` holds (see
-    /// `time_block_linear_constraint_system`). The covariate columns after them
-    /// take any sign.
-    pub structural_time_columns: usize,
-}
-
-/// Cause-specific competing-risks survival as a blockwise custom family.
-///
-/// Each cause is represented by one `ParameterBlockState`, so endpoint-specific
-/// coefficients and shared smoothing labels stay on the existing
-/// `CustomFamily` / `BlockwiseFitOptions` joint-fit path.
-#[derive(Debug, Clone)]
-pub struct CauseSpecificRoystonParmarFamily {
-    blocks: Vec<CauseSpecificRoystonParmarBlock>,
-    /// Each block's inequality system (`time_block_linear_constraint_system`), built
-    /// once at construction and charged on the memory governor's ledger for the life
-    /// of the family. The feasible-step ratio test borrows it on every trial step, and
-    /// the constrained solve's owned copy is taken from it, instead of each call copying
-    /// the block's `n × p` derivative design again (#2900 row 10.3).
-    constraint_systems:
-        Vec<std::sync::Arc<gam_runtime::resource::Governed<LinearInequalityConstraints>>>,
-    /// Whether this member's Jeffreys/Firth prior is armed. A fit arms it only
-    /// on the unarmed fit's own evidence, through
-    /// `fit_custom_family_arming_on_evidence_with_rho_prior` (#979).
-    jeffreys_armed: bool,
-}
-
-impl CauseSpecificRoystonParmarFamily {
-    pub fn new(blocks: Vec<CauseSpecificRoystonParmarBlock>) -> Result<Self, String> {
-        if blocks.is_empty() {
-            return Err(SurvivalError::InvalidInput {
-                reason: "cause-specific survival family requires at least one endpoint".to_string(),
-            }
-            .into());
-        }
-        for (idx, block) in blocks.iter().enumerate() {
-            validate_cause_specific_block(block).map_err(|err| {
-                SurvivalError::CauseSpecificBlock {
-                    block: idx + 1,
-                    source: Box::new(err),
-                }
-                .to_string()
-            })?;
-        }
-        let mut constraint_systems = Vec::with_capacity(blocks.len());
-        for (idx, block) in blocks.iter().enumerate() {
-            let cols = block.x_derivative.ncols();
-            let rows = block.x_derivative.nrows() + block.structural_time_columns.min(cols);
-            let charge = gam_runtime::resource::MemoryGovernor::global()
-                .try_reserve_dense_f64(
-                    rows,
-                    cols,
-                    "cause-specific survival time-block constraint system",
-                )
-                .map_err(|error| {
-                    format!(
-                        "cause-specific survival block {}: refusing the {rows}x{cols} constraint \
-                         system: {error}",
-                        idx + 1
-                    )
-                })?;
-            constraint_systems.push(std::sync::Arc::new(
-                charge.bind(time_block_linear_constraint_system(block)),
-            ));
-        }
-        Ok(Self {
-            blocks,
-            constraint_systems,
-            jeffreys_armed: true,
-        })
-    }
-
-    /// Block `block_idx` and its state.
-    /// The drift of the joint Hessian along `u`, or its second drift along `u` and `v`. No two
-    /// causes share a coefficient, so it is made of the blocks' own.
-    fn joint_hessian_drift(
-        &self,
-        block_states: &[ParameterBlockState],
-        u: &Array1<f64>,
-        v: Option<&Array1<f64>>,
-    ) -> Result<Array2<f64>, String> {
-        let total = block_states.iter().map(|state| state.beta.len()).sum::<usize>();
-        if u.len() != total || v.is_some_and(|v| v.len() != total) {
-            return Err(SurvivalError::CauseSpecificDimensionMismatch {
-                reason: format!(
-                    "a drift of the joint Hessian of {total} coefficients along {} and {:?}",
-                    u.len(),
-                    v.map(Array1::len)
-                ),
-            }
-            .into());
-        }
-        let mut joint = Array2::<f64>::zeros((total, total));
-        let mut start = 0;
-        for index in 0..block_states.len() {
-            let (block, state) = self.block_at(block_states, index)?;
-            let columns = start..start + state.beta.len();
-            let own = |direction: &Array1<f64>| direction.slice(s![columns.clone()]).to_owned();
-            let drift =
-                cause_specific_hessian_drift(block, &state.beta, &own(u), v.map(own).as_ref())?;
-            joint.slice_mut(s![columns.clone(), columns.clone()]).assign(&drift);
-            start = columns.end;
-        }
-        Ok(joint)
-    }
-
-    fn block_at<'a>(
-        &self,
-        block_states: &'a [ParameterBlockState],
-        block_idx: usize,
-    ) -> Result<(&CauseSpecificRoystonParmarBlock, &'a ParameterBlockState), String> {
-        match (self.blocks.get(block_idx), block_states.get(block_idx)) {
-            (Some(block), Some(state)) => Ok((block, state)),
-            _ => Err(SurvivalError::CauseSpecificDimensionMismatch {
-                reason: format!(
-                    "cause-specific survival has {} blocks and {} block states, and no block \
-                     {block_idx}",
-                    self.blocks.len(),
-                    block_states.len()
-                ),
-            }
-            .into()),
-        }
-    }
-}
-
-impl CauseSpecificRoystonParmarBlock {
-    /// The designs of the primaries: exit index, entry index, spline derivative.
-    fn designs(&self) -> [&Array2<f64>; 3] {
-        [&*self.x_exit, &*self.x_entry, &*self.x_derivative]
-    }
-
-    /// How each row's primaries move along the coefficient vector `direction`.
-    fn along(&self, direction: &Array1<f64>) -> Result<[Array1<f64>; 3], SurvivalError> {
-        let p = self.x_exit.ncols();
-        if direction.len() != p {
-            return Err(SurvivalError::CauseSpecificDimensionMismatch {
-                reason: format!(
-                    "cause-specific survival has {p} design columns, got {} coefficients",
-                    direction.len()
-                ),
-            });
-        }
-        Ok(self.designs().map(|design| fast_av(design, direction)))
-    }
-
-    /// The rows that carry weight, at the coefficients `beta`.
-    fn rows(
-        &self,
-        beta: &Array1<f64>,
-    ) -> Result<
-        impl Iterator<Item = Result<(usize, CauseSpecificRowProgram), SurvivalError>>,
-        SurvivalError,
-    > {
-        let [mut exit, mut entry, mut derivative] = self.along(beta)?;
-        exit += &self.offset_eta_exit;
-        entry += &self.offset_eta_entry;
-        derivative += &self.offset_derivative_exit;
-        Ok((0..self.event_target.len()).filter_map(move |row| {
-            cause_specific_row_program(self, row, entry[row], exit[row], derivative[row])
-                .map(|program| program.map(|program| (row, program)))
-                .transpose()
-        }))
-    }
-}
-
-fn validate_cause_specific_block(
-    block: &CauseSpecificRoystonParmarBlock,
-) -> Result<(), SurvivalError> {
-    let n = block.event_target.len();
-    let p = block.x_exit.ncols();
-    if n == 0 || p == 0 {
-        bail_invalid_surv!("empty event vector or coefficient block");
-    }
-    if block.age_entry.len() != n
-        || block.age_exit.len() != n
-        || block.sampleweight.len() != n
-        || block.x_entry.nrows() != n
-        || block.x_exit.nrows() != n
-        || block.x_derivative.nrows() != n
-        || block.x_entry.ncols() != p
-        || block.x_derivative.ncols() != p
-        || block.offset_eta_entry.len() != n
-        || block.offset_eta_exit.len() != n
-        || block.offset_derivative_exit.len() != n
-    {
-        return Err(SurvivalError::CauseSpecificDimensionMismatch {
-            reason: "dimension mismatch".to_string(),
-        });
-    }
-    // A cause-specific block's `event_target` is the binary cause-k indicator.
-    // The fit projects it per cause as `code == cause_code`, in
-    // `fit_cause_specific_hazards`
-    // (fit_orchestration/fit.rs). A label > 1 here means the caller passed raw
-    // multi-cause codes instead of projecting per cause. That is a valid finite
-    // label, not non-finite input, so it gets its own clear error rather than
-    // the misleading "non-finite input".
-    if let Some(&label) = block.event_target.iter().find(|&&v| v > 1) {
-        return Err(SurvivalError::EventCodeInvalid {
-            reason: format!(
-                "cause-specific block event_target must be the binary cause indicator {{0, 1}}, got multi-cause label {label}; project raw codes per cause first (1 where the code equals the block's cause, 0 otherwise)"
-            ),
-        });
-    }
-    if block.age_entry.iter().any(|v| !v.is_finite())
-        || block.age_exit.iter().any(|v| !v.is_finite())
-        || block
-            .sampleweight
-            .iter()
-            .any(|v| !v.is_finite() || *v < 0.0)
-        || block.x_entry.iter().any(|v| !v.is_finite())
-        || block.x_exit.iter().any(|v| !v.is_finite())
-        || block.x_derivative.iter().any(|v| !v.is_finite())
-        || block.offset_eta_entry.iter().any(|v| !v.is_finite())
-        || block.offset_eta_exit.iter().any(|v| !v.is_finite())
-        || block.offset_derivative_exit.iter().any(|v| !v.is_finite())
-        || !block.derivative_floor.is_finite()
-        || block.derivative_floor < 0.0
-    {
-        bail_invalid_surv!("non-finite input");
-    }
-    Ok(())
-}
-
 row_atom! {
-    fn cause_specific_row [generic, order2, third, fourth](
+    fn cause_specific_row [order2](
         eta_exit,
         eta_entry,
         derivative;
@@ -604,504 +338,6 @@ pub fn cause_specific_survival_alo_row_geometry(
         nll_score: gradient,
         observed_hessian,
     })
-}
-
-/// Production [`gam_math::jet_tower::RowProgram`] for one cause-specific
-/// Royston-Parmar row.
-///
-/// The generic evaluator and the live specialized order-2/third/fourth
-/// lowerings are all emitted from `cause_specific_row`. Predictor values are
-/// ordered as exit index, entry index, and positive spline derivative; entry
-/// and event activity remain row constants.
-#[derive(Clone, Copy)]
-pub struct CauseSpecificRowProgram {
-    primary: [f64; 3],
-    weight: f64,
-    entry_active: bool,
-    event: bool,
-}
-
-impl CauseSpecificRowProgram {
-    /// Construct one canonical predictor-space row program.
-    pub fn new(primary: [f64; 3], weight: f64, entry_active: bool, event: bool) -> Self {
-        Self {
-            primary,
-            weight,
-            entry_active,
-            event,
-        }
-    }
-
-    fn require_row(row: usize) -> Result<(), String> {
-        if row != 0 {
-            return Err(format!(
-                "CauseSpecificRowProgram holds exactly one row; got row {row}"
-            ));
-        }
-        Ok(())
-    }
-}
-
-impl gam_math::jet_tower::RowProgram<3> for CauseSpecificRowProgram {
-    fn n_rows(&self) -> usize {
-        1
-    }
-
-    fn primaries(&self, row: usize) -> Result<[f64; 3], String> {
-        Self::require_row(row)?;
-        Ok(self.primary)
-    }
-
-    fn eval<S: gam_math::jet_scalar::JetScalar<3>>(
-        &self,
-        row: usize,
-        p: &[S; 3],
-    ) -> Result<S, String> {
-        Self::require_row(row)?;
-        Ok(cause_specific_row(
-            &p[0],
-            &p[1],
-            &p[2],
-            self.weight,
-            self.entry_active,
-            self.event,
-        ))
-    }
-}
-
-/// Validate one live row and canonicalise inactive entry/event primaries to
-/// finite neutral values. The symbolic atom still receives the activity flags,
-/// so every derivative of an inactive term is exactly zero without evaluating
-/// `0 * exp(overflow)` or `0 * ln(nonpositive)`.
-fn cause_specific_row_program(
-    block: &CauseSpecificRoystonParmarBlock,
-    row: usize,
-    eta_entry: f64,
-    eta_exit: f64,
-    derivative: f64,
-) -> Result<Option<CauseSpecificRowProgram>, SurvivalError> {
-    let weight = block.sampleweight[row];
-    if weight <= 0.0 {
-        return Ok(None);
-    }
-    if block.age_exit[row] < block.age_entry[row] {
-        bail_invalid_surv!("age_exit < age_entry at row {row}");
-    }
-    let entry_active = block.age_entry[row] > ENTRY_AT_ORIGIN_THRESHOLD;
-    let event = block.event_target[row] > 0;
-    let eta_entry = if entry_active { eta_entry } else { 0.0 };
-    let derivative = if event {
-        if !(derivative.is_finite() && derivative > 0.0) {
-            return Err(SurvivalError::NumericalFailure {
-                reason: format!(
-                    "cause-specific survival derivative must be positive at row {row}, got {derivative}"
-                ),
-            });
-        }
-        derivative
-    } else {
-        1.0
-    };
-    let h_exit = eta_exit.exp();
-    let h_entry = eta_entry.exp();
-    if !(h_exit.is_finite() && h_entry.is_finite()) {
-        return Err(SurvivalError::NumericalFailure {
-            reason: format!("non-finite cumulative hazard at row {row}"),
-        });
-    }
-    Ok(Some(CauseSpecificRowProgram::new(
-        [eta_exit, eta_entry, derivative],
-        weight,
-        entry_active,
-        event,
-    )))
-}
-
-const CAUSE_SPECIFIC_PRIMARY_PAIRS: [(usize, usize); 6] =
-    [(0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2)];
-
-/// Pull all six primary-Hessian channels through the three coefficient-design
-/// Jacobians. Current cross channels are symbolically zero, so their matrix
-/// products are skipped; if the row expression later gains a coupling, that
-/// generated channel becomes live automatically rather than being dropped by a
-/// hand-maintained diagonal assumption.
-fn cause_specific_pullback_hessian(
-    block: &CauseSpecificRoystonParmarBlock,
-    weights: &[Array1<f64>; 6],
-) -> Array2<f64> {
-    let designs = block.designs();
-    let p = block.x_exit.ncols();
-    let mut hessian = Array2::<f64>::zeros((p, p));
-    for (slot, &(left, right)) in CAUSE_SPECIFIC_PRIMARY_PAIRS.iter().enumerate() {
-        let channel = &weights[slot];
-        if channel.iter().all(|&value| value == 0.0) {
-            continue;
-        }
-        if left == right {
-            hessian += &fast_xt_diag_x(designs[left], channel);
-        } else {
-            let cross = fast_xt_diag_y(designs[left], channel, designs[right]);
-            hessian += &cross;
-            hessian += &cross.t();
-        }
-    }
-    hessian
-}
-
-/// The block's log-likelihood at `beta`, with the row weights of its score and of its
-/// negative Hessian on the three primary channels ([`CAUSE_SPECIFIC_PRIMARY_PAIRS`]).
-fn cause_specific_block_rows(
-    block: &CauseSpecificRoystonParmarBlock,
-    beta: &Array1<f64>,
-) -> Result<(f64, [Array1<f64>; 3], [Array1<f64>; 6]), SurvivalError> {
-    let n = block.event_target.len();
-    let mut log_likelihood = 0.0;
-    let mut gradient_weights: [Array1<f64>; 3] = std::array::from_fn(|_| Array1::<f64>::zeros(n));
-    let mut hessian_weights: [Array1<f64>; 6] = std::array::from_fn(|_| Array1::<f64>::zeros(n));
-
-    for row in block.rows(beta)? {
-        let (i, input) = row?;
-        let atom = cause_specific_row_order2(
-            input.primary[0],
-            input.primary[1],
-            input.primary[2],
-            input.weight,
-            input.entry_active,
-            input.event,
-        );
-        log_likelihood -= atom.value();
-        let gradient = atom.gradient();
-        for axis in 0..3 {
-            gradient_weights[axis][i] = -gradient[axis];
-        }
-        for (slot, &(left, right)) in CAUSE_SPECIFIC_PRIMARY_PAIRS.iter().enumerate() {
-            hessian_weights[slot][i] = atom.hessian_at(left, right);
-        }
-    }
-    Ok((log_likelihood, gradient_weights, hessian_weights))
-}
-
-fn evaluate_cause_specific_block(
-    block: &CauseSpecificRoystonParmarBlock,
-    beta: &Array1<f64>,
-) -> Result<(f64, Array1<f64>, Array2<f64>), SurvivalError> {
-    let (log_likelihood, gradient_weights, hessian_weights) =
-        cause_specific_block_rows(block, beta)?;
-    let designs = block.designs();
-    let mut gradient = Array1::<f64>::zeros(block.x_exit.ncols());
-    for axis in 0..3 {
-        gradient += &fast_atv(designs[axis], &gradient_weights[axis]);
-    }
-    let hessian = cause_specific_pullback_hessian(block, &hessian_weights);
-    Ok((log_likelihood, gradient, hessian))
-}
-
-/// The linear inequality system `A·β ≥ b` a cause-specific time block imposes:
-/// the per-row derivative guard `q'(t_i) ≥ floor` at every training row, plus
-/// the coefficient cone `β_j ≥ 0` on the structural monotone-I-spline columns.
-///
-/// The constrained joint Newton solves its QP against these rows
-/// (`block_linear_constraints`), and the feasible-step ratio test clips a trial
-/// step against the same ones (`max_feasible_step_size`): a row the QP holds must
-/// be one the step can land on, or the active-set solver's working face can not
-/// converge to the QP's (gam#2695, gam#2714).
-fn time_block_linear_constraint_system(
-    block: &CauseSpecificRoystonParmarBlock,
-) -> LinearInequalityConstraints {
-    let rhs = block
-        .offset_derivative_exit
-        .mapv(|offset| block.derivative_floor - offset);
-    let p = block.x_derivative.ncols();
-    let n_rows = block.x_derivative.nrows();
-    // Structural monotone-I-spline time columns get the coefficient cone
-    // `β_j ≥ 0` appended to the per-row derivative guard. The per-row guard
-    // only pins `q'(t_i) ≥ floor` at training rows; a tail I-spline column
-    // whose M-spline support sits beyond the largest training exit time is
-    // ≈0 at every training row and so escapes it, letting the penalized fit
-    // drive its coefficient negative and make `q'(t)` negative at a
-    // prediction horizon in that column's support (the Royston-Parmar
-    // predictor then refuses the invalid log-cumulative-hazard derivative).
-    // Because each such column is monotone non-decreasing over the whole
-    // axis, `β_j ≥ 0` is the exact domain-wide monotonicity certificate.
-    let structural_cols = block.structural_time_columns.min(p);
-    if structural_cols == 0 {
-        return LinearInequalityConstraints {
-            a: (*block.x_derivative).clone(),
-            b: rhs,
-        };
-    }
-    let mut a = Array2::<f64>::zeros((n_rows + structural_cols, p));
-    a.slice_mut(ndarray::s![..n_rows, ..])
-        .assign(&*block.x_derivative);
-    for j in 0..structural_cols {
-        a[[n_rows + j, j]] = 1.0;
-    }
-    let mut b = Array1::<f64>::zeros(n_rows + structural_cols);
-    b.slice_mut(ndarray::s![..n_rows]).assign(&rhs);
-    LinearInequalityConstraints { a, b }
-}
-
-impl crate::custom_family::JeffreysThirdInformationDerivative for CauseSpecificRoystonParmarFamily {
-    fn third_directional_all_axes(
-        &self,
-        states: &[ParameterBlockState],
-        specs: &[crate::custom_family::ParameterBlockSpec],
-        u: &Array1<f64>,
-        v: &Array1<f64>,
-    ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        let p: usize = self.blocks.iter().map(|block| block.x_exit.ncols()).sum();
-        if states.len() != self.blocks.len() || specs.len() != self.blocks.len()
-            || u.len() != p || v.len() != p
-        {
-            return Err("cause-specific third information derivative dimension mismatch".to_string());
-        }
-        let mut axes = vec![Array2::zeros((p, p)); p];
-        let mut offset = 0;
-        for (block, state) in self.blocks.iter().zip(states) {
-            let width = block.x_exit.ncols();
-            let local_u = u.slice(ndarray::s![offset..offset + width]).to_owned();
-            let local_v = v.slice(ndarray::s![offset..offset + width]).to_owned();
-            let local = cause_specific_hessian_third_directional_all_axes(
-                block, &state.beta, &local_u, &local_v,
-            ).map_err(|e| e.to_string())?;
-            for (axis, matrix) in local.into_iter().enumerate() {
-                axes[offset + axis].slice_mut(ndarray::s![offset..offset + width, offset..offset + width])
-                    .assign(&matrix);
-            }
-            offset += width;
-        }
-        Ok(Some(axes))
-    }
-}
-
-impl crate::custom_family::JeffreysArming for CauseSpecificRoystonParmarFamily {
-    fn with_jeffreys_armed(
-        &self,
-        evidence: Option<&gam_problem::jeffreys_arming::JeffreysArmingEvidence>,
-    ) -> Self {
-        Self {
-            jeffreys_armed: evidence.is_some(),
-            ..self.clone()
-        }
-    }
-}
-
-impl CustomFamily for CauseSpecificRoystonParmarFamily {
-    // The self-limiting Jeffreys/Firth curvature bounds a direction the data do
-    // not, but it is armed only when the unarmed fit proves it is needed (#979).
-    fn joint_jeffreys_term_required(&self) -> bool {
-        self.jeffreys_armed
-    }
-
-    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        crate::block_layout::block_count::validate_block_count::<SurvivalError>(
-            "cause-specific survival",
-            self.blocks.len(),
-            block_states.len(),
-        )?;
-        let mut log_likelihood = 0.0;
-        let mut blockworking_sets = Vec::with_capacity(self.blocks.len());
-        for (block, state) in self.blocks.iter().zip(block_states.iter()) {
-            let (ll, gradient, hessian) = evaluate_cause_specific_block(block, &state.beta)?;
-            log_likelihood += ll;
-            blockworking_sets.push(BlockWorkingSet::ExactNewton {
-                gradient,
-                hessian: SymmetricMatrix::Dense(hessian),
-            });
-        }
-        Ok(FamilyEvaluation {
-            log_likelihood,
-            blockworking_sets,
-        })
-    }
-
-    fn log_likelihood_only(&self, block_states: &[ParameterBlockState]) -> Result<f64, String> {
-        crate::block_layout::block_count::validate_block_count::<SurvivalError>(
-            "cause-specific survival",
-            self.blocks.len(),
-            block_states.len(),
-        )?;
-        let mut log_likelihood = 0.0;
-        for (block, state) in self.blocks.iter().zip(block_states.iter()) {
-            log_likelihood += cause_specific_block_rows(block, &state.beta)?.0;
-        }
-        Ok(log_likelihood)
-    }
-
-    fn likelihood_blocks_uncoupled(&self) -> bool {
-        true
-    }
-
-    fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
-        true
-    }
-
-    fn output_channel_assignment(
-        &self,
-        specs: &[crate::custom_family::ParameterBlockSpec],
-    ) -> Option<Vec<usize>> {
-        if specs.len() != self.blocks.len() {
-            return Some((0..self.blocks.len()).collect());
-        }
-        Some((0..specs.len()).collect())
-    }
-
-    fn block_linear_constraints(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_idx: usize,
-        spec: &crate::custom_family::ParameterBlockSpec,
-    ) -> Result<Option<ConstraintSet>, String> {
-        // The constraint rows are in the coefficients of block `block_idx`, so the index and
-        // the spec must mean the same block.
-        let (block, state) = self.block_at(block_states, block_idx)?;
-        let (columns, coefficients) = (block.x_derivative.ncols(), state.beta.len());
-        if columns != spec.design.ncols() || coefficients != spec.design.ncols() {
-            return Err(SurvivalError::CauseSpecificDimensionMismatch {
-                reason: format!(
-                    "cause-specific survival block {block_idx} has {columns} derivative columns \
-                     and {coefficients} coefficients, but spec '{}' has {} design columns",
-                    spec.name,
-                    spec.design.ncols()
-                ),
-            }
-            .into());
-        }
-        // The constrained solve takes an owned system; it is copied from the one built
-        // and charged at construction.
-        Ok(Some(ConstraintSet::Dense(
-            (**self.constraint_systems[block_idx]).clone(),
-        )))
-    }
-
-    fn max_feasible_step_size(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_idx: usize,
-        delta: &Array1<f64>,
-    ) -> Result<Option<f64>, String> {
-        let (block, state) = self.block_at(block_states, block_idx)?;
-        if delta.len() != state.beta.len() || block.x_derivative.ncols() != delta.len() {
-            return Err(SurvivalError::CauseSpecificDimensionMismatch {
-                reason: "cause-specific survival feasible-step dimension mismatch".to_string(),
-            }
-            .into());
-        }
-        // The same rows the constrained joint Newton solves against, judged by
-        // the same contract (unit-row-scaled ratio test at the primal-feasibility
-        // tolerance) and landing ON the blocking face so the row can enter the
-        // working face — see `time_block_linear_constraint_system`. The system is the one
-        // built and charged at construction, borrowed on every trial step.
-        self.constraint_systems[block_idx]
-            .feasible_step_fraction(&state.beta, delta)
-            .map(Some)
-            .map_err(|error| {
-                SurvivalError::InvalidInput {
-                    reason: format!("cause-specific survival feasible step: {error}"),
-                }
-                .to_string()
-            })
-    }
-
-    fn exact_newton_joint_hessian_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        self.joint_hessian_drift(block_states, d_beta_flat, None).map(Some)
-    }
-
-    fn exact_newton_joint_hessiansecond_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        d_beta_u_flat: &Array1<f64>,
-        d_betav_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        self.joint_hessian_drift(block_states, d_beta_u_flat, Some(d_betav_flat)).map(Some)
-    }
-
-    fn jeffreys_third_information_derivative(
-        &self,
-    ) -> Option<&dyn crate::custom_family::JeffreysThirdInformationDerivative> {
-        Some(self)
-    }
-}
-
-fn cause_specific_hessian_third_directional_all_axes(
-    block: &CauseSpecificRoystonParmarBlock,
-    beta: &Array1<f64>,
-    u: &Array1<f64>,
-    v: &Array1<f64>,
-) -> Result<Vec<Array2<f64>>, SurvivalError> {
-    let p = block.x_exit.ncols();
-    let (du, dv) = (block.along(u)?, block.along(v)?);
-    let n = block.event_target.len();
-    let mut row_factors: [Array1<f64>; 3] = std::array::from_fn(|_| Array1::zeros(n));
-    for row in block.rows(beta)? {
-        let (row, input) = row?;
-        // The canonical row atom is additive in its three primaries. Every
-        // mixed primary derivative vanishes; its fifth diagonal derivatives
-        // are exp(exit), -exp(entry), and -24 / derivative^5 for an event.
-        // Activity is tested before evaluating a masked channel.
-        row_factors[0][row] = input.weight * input.primary[0].exp() * du[0][row] * dv[0][row];
-        if input.entry_active {
-            row_factors[1][row] = -input.weight * input.primary[1].exp() * du[1][row] * dv[1][row];
-        }
-        if input.event {
-            row_factors[2][row] = -24.0 * input.weight * input.primary[2].recip().powi(5)
-                * du[2][row] * dv[2][row];
-        }
-    }
-    let designs = block.designs();
-    let mut axes = Vec::with_capacity(p);
-    for axis in 0..p {
-        let mut matrix = Array2::zeros((p, p));
-        for channel in 0..3 {
-            let weights = &row_factors[channel] * &designs[channel].column(axis);
-            matrix += &fast_xt_diag_x(designs[channel], &weights);
-        }
-        axes.push(matrix);
-    }
-    Ok(axes)
-}
-
-/// The derivative of the block's Hessian in its coefficients at `beta`, along `u`
-/// or along `u` and `v`, lowered from the same [`cause_specific_row`] expression as
-/// the Hessian itself.
-fn cause_specific_hessian_drift(
-    block: &CauseSpecificRoystonParmarBlock,
-    beta: &Array1<f64>,
-    u: &Array1<f64>,
-    v: Option<&Array1<f64>>,
-) -> Result<Array2<f64>, SurvivalError> {
-    let u = block.along(u)?;
-    let v = v.map(|v| block.along(v)).transpose()?;
-    let n = block.event_target.len();
-    let mut weights: [Array1<f64>; 6] = std::array::from_fn(|_| Array1::zeros(n));
-    for row in block.rows(beta)? {
-        let (row, input) = row?;
-        let [exit, entry, derivative] = input.primary;
-        let CauseSpecificRowProgram { weight, entry_active, event, .. } = input;
-        let at = |along: &[Array1<f64>; 3]| {
-            [
-                along[0][row],
-                along[1][row] * f64::from(entry_active),
-                along[2][row] * f64::from(event),
-            ]
-        };
-        let drift = match &v {
-            None => cause_specific_row_third_contracted(
-                exit, entry, derivative, weight, entry_active, event, &at(&u),
-            ),
-            Some(v) => cause_specific_row_fourth_contracted(
-                exit, entry, derivative, weight, entry_active, event, &at(&u), &at(v),
-            ),
-        };
-        for (slot, &(left, right)) in CAUSE_SPECIFIC_PRIMARY_PAIRS.iter().enumerate() {
-            weights[slot][row] = drift[left][right];
-        }
-    }
-    Ok(cause_specific_pullback_hessian(block, &weights))
 }
 
 pub fn survival_event_code_from_value(value: f64, row_index: usize) -> Result<u8, String> {
@@ -1264,7 +500,7 @@ pub struct SurvivalPosteriorWorkspace {
 impl SurvivalPosteriorWorkspace {
     /// The [exposure](WorkingModelSurvival::exposure) and its gradient where the posterior was
     /// evaluated last.
-    pub fn exposure(&self) -> (f64, &Array1<f64>) {
+    pub(crate) fn exposure(&self) -> (f64, &Array1<f64>) {
         (self.exposure, &self.exposure_gradient)
     }
 }
@@ -1390,25 +626,13 @@ impl Clone for WorkingModelSurvival {
 }
 
 impl WorkingModelSurvival {
-    /// Derived (#2469): `ln(f64::MAX)`, the largest exponent `exp` returns finite
-    /// for (`f64::ln` is not a `const fn`, so the value is written out).
-    const LOG_F64_MAX: f64 = 709.782712893384;
-
+    /// `base·e^{log_scale}`, which can be in the range of `f64` when `e^{log_scale}` is not.
     #[inline]
-    fn scaled_exp_component(log_scale: f64, base: f64) -> Result<f64, EstimationError> {
+    fn scaled_exp_component(log_scale: f64, base: f64) -> f64 {
         if base == 0.0 {
-            return Ok(0.0);
+            return 0.0;
         }
-        let log_abs = log_scale + base.abs().ln();
-        if !log_abs.is_finite() {
-            crate::bail_invalid_estim!("survival interval term produced non-finite log-magnitude");
-        }
-        if log_abs > Self::LOG_F64_MAX {
-            crate::bail_invalid_estim!(
-                "survival interval term exceeds f64 range (log-magnitude={log_abs:.3e})"
-            );
-        }
-        Ok(base.signum() * log_abs.exp())
+        base.signum() * (log_scale + base.abs().ln()).exp()
     }
 
     pub(crate) fn coefficient_dim(&self) -> usize {
@@ -1879,7 +1103,7 @@ impl WorkingModelSurvival {
 
     /// This model with other event indicators, one per row: a competing-risks fit takes
     /// one cause's events and treats the rest as censored.
-    pub fn with_events(mut self, event_target: Array1<u8>) -> Self {
+    pub(crate) fn with_events(mut self, event_target: Array1<u8>) -> Self {
         self.event_target = event_target;
         self
     }
@@ -1898,7 +1122,7 @@ impl WorkingModelSurvival {
     }
 
     /// The weighted number of events.
-    pub fn weighted_events(&self) -> f64 {
+    pub(crate) fn weighted_events(&self) -> f64 {
         self.sampleweight
             .iter()
             .zip(self.event_target.iter())
@@ -2129,7 +1353,15 @@ impl WorkingModelSurvival {
                 0.0
             };
             let interval_scaled = h_e_scaled - h_s_scaled;
-            let interval = Self::scaled_exp_component(interval_scale, interval_scaled)?;
+            let interval = Self::scaled_exp_component(interval_scale, interval_scaled);
+            if !interval.is_finite() {
+                return Err(EstimationError::pirls_row_geometry_unrepresentable(
+                    i,
+                    "the cumulative hazard from entry to exit",
+                    interval_scale,
+                    interval,
+                ));
+            }
             let (deriv, deriv_slope) = self
                 .stabilized_structural_derivative(derivative_raw[i], bands.derivative[i])
                 .unwrap_or((derivative_raw[i], 1.0));
@@ -2183,9 +1415,12 @@ impl WorkingModelSurvival {
                 0.0
             };
             if !w_exit_i.is_finite() {
-                crate::bail_invalid_estim!(
-                    "survival interval term exceeds f64 range at row {i} (w*exp(eta_exit)={w_exit_i:.3e})"
-                );
+                return Err(EstimationError::pirls_row_geometry_unrepresentable(
+                    i,
+                    "the weighted cumulative hazard at exit",
+                    eta_exit[i],
+                    w_exit_i,
+                ));
             }
             w_hess_exit[i] = w_exit_i;
             w_hess_entry[i] = w_entry_i;
@@ -2207,7 +1442,7 @@ impl WorkingModelSurvival {
     }
 
     /// Buffers for [`Self::log_posterior_and_gradient`].
-    pub fn posterior_workspace(&self) -> SurvivalPosteriorWorkspace {
+    pub(crate) fn posterior_workspace(&self) -> SurvivalPosteriorWorkspace {
         let n = self.nrows();
         let events = Array1::from_shape_fn(n, |i| {
             self.sampleweight[i].max(0.0) * f64::from(self.event_target[i])
@@ -2249,7 +1484,7 @@ impl WorkingModelSurvival {
 
     /// `G(β) = Σ w·(e^{η_exit} − e^{η_entry})`, the cumulative hazard the rows collect, which the
     /// log likelihood subtracts. It is not a number where an event has no hazard.
-    pub fn exposure(
+    pub(crate) fn exposure(
         &self,
         beta: ArrayView1<'_, f64>,
         workspace: &mut SurvivalPosteriorWorkspace,
@@ -2275,7 +1510,7 @@ impl WorkingModelSurvival {
     /// forms the `O(n·p²)` curvature; a sampler needs only the value and the
     /// gradient, `O(n·p)`, at each step. A `β` at which the model is not a
     /// survival function is refused with the error `update_state` gives.
-    pub fn log_posterior_and_gradient(
+    pub(crate) fn log_posterior_and_gradient(
         &self,
         beta: &Array1<f64>,
         workspace: &mut SurvivalPosteriorWorkspace,
@@ -2962,7 +2197,7 @@ impl WorkingModelSurvival {
             .iter()
             .map(|b| b.nullspace_dim)
             .collect();
-        let (canonical_penalties, _canonical_nullspace) = canonicalize_penalty_specs(
+        let canonical_penalties = canonicalize_penalty_specs(
             &penalty_specs,
             &nullspace_dims,
             p,
@@ -3433,13 +2668,10 @@ mod tests {
     use ndarray::{Array1, Array2, Array3, array};
 
     /// #2937: a fit that stops on a `SurvivalError` raises the class of the
-    /// refusal's category, and a cause-specific wrapper raises its source's.
+    /// refusal's category.
     #[test]
     fn survival_error_failure_categories_2937() {
         use gam_problem::FailureCategory;
-        let numerical = || SurvivalError::NumericalFailure {
-            reason: "hazard overflow".to_string(),
-        };
         let cases = [
             (SurvivalError::DimensionMismatch, FailureCategory::Input),
             (SurvivalError::NonFiniteInput, FailureCategory::Input),
@@ -3456,18 +2688,10 @@ mod tests {
                 },
                 FailureCategory::Input,
             ),
-            (
-                SurvivalError::CauseSpecificDimensionMismatch {
-                    reason: "beta length mismatch".to_string(),
-                },
-                FailureCategory::Invariant,
-            ),
             (SurvivalError::NonMonotoneCumulativeHazard, FailureCategory::Numerical),
-            (numerical(), FailureCategory::Numerical),
             (
-                SurvivalError::CauseSpecificBlock {
-                    block: 1,
-                    source: Box::new(numerical()),
+                SurvivalError::NumericalFailure {
+                    reason: "hazard overflow".to_string(),
                 },
                 FailureCategory::Numerical,
             ),
@@ -3519,214 +2743,6 @@ mod tests {
             (geometry.observed_hessian[0][0] - score_meat).abs() > 1.0e-2,
             "survival observed W and empirical score meat C must remain separate"
         );
-    }
-
-    /// #932 production single-source parity for the cause-specific Royston-Parmar
-    /// derivative tower. The earlier cutover added only a gam-math oracle that
-    /// replicated the production `w_exit`/`w_entry`/`w_derivative` weight formulas
-    /// verbatim; this module INVOKES production
-    /// (`evaluate_cause_specific_block`, `cause_specific_hessian_drift`) and pins each
-    /// channel against the universal gam-math jet at ≤1e-9, plus an independent
-    /// central-difference witness of the live third/fourth against the live lower
-    /// order. The generic production program and every specialized channel are
-    /// emitted from the same row declaration.
-    mod jet_cause_specific_production_parity {
-        use super::*;
-        use gam_math::jet_tower::{
-            program_fourth_contracted, program_row_kernel, program_third_contracted,
-        };
-
-        /// A single-row cause-specific block with the design collapsed to the 3×3
-        /// identity (`x_exit = e0`, `x_entry = e1`, `x_derivative = e2`, zero
-        /// offsets), so β directly parameterises `(η1, η0, s)` and a coefficient
-        /// direction IS the predictor-space direction — pinning the per-row
-        /// β-space kernels against the jet's predictor-space contractions with no
-        /// design projection in the way.
-        fn identity_block(w: f64, has_entry: bool, event: bool) -> CauseSpecificRoystonParmarBlock {
-            let age_entry = if has_entry { 1.0 } else { 0.0 };
-            CauseSpecificRoystonParmarBlock {
-                age_entry: array![age_entry],
-                age_exit: array![2.0],
-                event_target: array![if event { 1u8 } else { 0u8 }],
-                sampleweight: array![w],
-                x_entry: Arc::new(array![[0.0, 1.0, 0.0]]),
-                x_exit: Arc::new(array![[1.0, 0.0, 0.0]]),
-                x_derivative: Arc::new(array![[0.0, 0.0, 1.0]]),
-                offset_eta_entry: array![0.0],
-                offset_eta_exit: array![0.0],
-                offset_derivative_exit: array![0.0],
-                derivative_floor: 0.0,
-                structural_time_columns: 0,
-            }
-        }
-
-        fn close(hand: f64, jet: f64, tol: f64, label: &str) {
-            let band = tol + tol * hand.abs().max(jet.abs());
-            assert!(
-                (hand - jet).abs() <= band,
-                "{label}: hand {hand:+.15e} vs jet {jet:+.15e} (|Δ|={:.3e} band {band:.3e})",
-                (hand - jet).abs()
-            );
-        }
-
-        const JET_TOL: f64 = 1e-9;
-
-        /// `beta` is `(η1, η0, s)`, with `s > 0` for the event's `ln s`.
-        fn run_corner(beta: Array1<f64>, has_entry: bool, event: bool) {
-            let d_beta = array![0.7_f64, -0.5_f64, 0.6_f64];
-            let v_beta = array![-0.2_f64, 0.8_f64, -0.4_f64];
-            let w = 1.4_f64;
-            let block = identity_block(w, has_entry, event);
-            let prog = crate::survival::CauseSpecificRowProgram::new(
-                [beta[0], beta[1], beta[2]],
-                w,
-                has_entry,
-                event,
-            );
-            let label = format!("beta={beta} entry={has_entry} event={event}");
-
-            // ── Value / gradient / Hessian: LIVE evaluate vs jet ──────────────
-            let (ll, grad, hess) =
-                evaluate_cause_specific_block(&block, &beta).expect("evaluate block");
-            let (jet_v, jet_g, jet_h) = program_row_kernel(&prog, 0).expect("jet kernel");
-            close(jet_v, -ll, JET_TOL, &format!("{label} value"));
-            for a in 0..3 {
-                close(jet_g[a], -grad[a], JET_TOL, &format!("{label} grad[{a}]"));
-                for b in 0..3 {
-                    close(
-                        jet_h[a][b],
-                        hess[[a, b]],
-                        JET_TOL,
-                        &format!("{label} H[{a}][{b}]"),
-                    );
-                }
-            }
-
-            // ── Third: LIVE directional derivative vs jet ─────────────────────
-            let dh = cause_specific_hessian_drift(&block, &beta, &d_beta, None)
-                .expect("live third");
-            let dir = [d_beta[0], d_beta[1], d_beta[2]];
-            let jet_t3 = program_third_contracted(&prog, 0, &dir).expect("jet third");
-            for a in 0..3 {
-                for b in 0..3 {
-                    close(
-                        jet_t3[a][b],
-                        dh[[a, b]],
-                        JET_TOL,
-                        &format!("{label} third[{a}][{b}]"),
-                    );
-                }
-            }
-
-            // ── Fourth: LIVE second directional derivative vs jet ─────────────
-            let d2h = cause_specific_hessian_drift(
-                &block, &beta, &d_beta, Some(&v_beta),
-            )
-            .expect("live fourth");
-            let uu = [d_beta[0], d_beta[1], d_beta[2]];
-            let vv = [v_beta[0], v_beta[1], v_beta[2]];
-            let jet_t4 = program_fourth_contracted(&prog, 0, &uu, &vv).expect("jet fourth");
-            for a in 0..3 {
-                for b in 0..3 {
-                    close(
-                        jet_t4[a][b],
-                        d2h[[a, b]],
-                        JET_TOL,
-                        &format!("{label} fourth[{a}][{b}]"),
-                    );
-                }
-            }
-
-            // ── Independent FD witness (NO jet) ───────────────────────────────
-            // ∂_d_beta H via central difference of the LIVE evaluate Hessian.
-            let h_fd = 1e-5;
-            let bp = &beta + &(&d_beta * h_fd);
-            let bm = &beta - &(&d_beta * h_fd);
-            let (_, _, hp) = evaluate_cause_specific_block(&block, &bp).expect("evaluate +");
-            let (_, _, hm) = evaluate_cause_specific_block(&block, &bm).expect("evaluate -");
-            for a in 0..3 {
-                for b in 0..3 {
-                    let fd = (hp[[a, b]] - hm[[a, b]]) / (2.0 * h_fd);
-                    close(dh[[a, b]], fd, 1e-5, &format!("{label} FD third[{a}][{b}]"));
-                }
-            }
-            // ∂_v of the LIVE third (fixed direction d_beta) vs the LIVE fourth.
-            let dhp = cause_specific_hessian_drift(
-                &block,
-                &bp_along(&beta, &v_beta, h_fd),
-                &d_beta,
-                None,
-            )
-            .expect("live third +");
-            let dhm = cause_specific_hessian_drift(
-                &block,
-                &bm_along(&beta, &v_beta, h_fd),
-                &d_beta,
-                None,
-            )
-            .expect("live third -");
-            for a in 0..3 {
-                for b in 0..3 {
-                    let fd = (dhp[[a, b]] - dhm[[a, b]]) / (2.0 * h_fd);
-                    close(
-                        d2h[[a, b]],
-                        fd,
-                        1e-5,
-                        &format!("{label} FD fourth[{a}][{b}]"),
-                    );
-                }
-            }
-        }
-
-        fn bp_along(beta: &Array1<f64>, v: &Array1<f64>, h: f64) -> Array1<f64> {
-            beta + &(v * h)
-        }
-        fn bm_along(beta: &Array1<f64>, v: &Array1<f64>, h: f64) -> Array1<f64> {
-            beta - &(v * h)
-        }
-
-        /// The LIVE cause-specific value / gradient / Hessian / third / fourth hand
-        /// tower reproduces the universal gam-math jet at ≤1e-9, and the live
-        /// third/fourth reproduce an independent central-difference of the live
-        /// lower order — across all four (event × entry) corners that gate the
-        /// entry and event predictor channels on and off.
-        #[test]
-        fn cause_specific_live_tower_matches_jet_and_fd() {
-            for beta in [[0.4, -0.3, 1.3], [1.9, 1.4, 0.55], [-1.7, -2.3, 0.95], [1.2, 0.1, 2.6]] {
-                for has_entry in [false, true] {
-                    for event in [false, true] {
-                        run_corner(Array1::from_iter(beta), has_entry, event);
-                    }
-                }
-            }
-        }
-
-        #[test]
-        fn cause_specific_fifth_information_matches_fourth_fd_979() {
-            for has_entry in [false, true] {
-                for event in [false, true] {
-                    let block = identity_block(0.8, has_entry, event);
-                    let beta = array![0.4, -0.3, 1.2];
-                    let u = array![0.2, -0.4, 0.3];
-                    let v = array![-0.1, 0.5, -0.2];
-                    let exact = cause_specific_hessian_third_directional_all_axes(&block, &beta, &u, &v).unwrap();
-                    for axis in 0..3 {
-                        let h = 1.0e-5;
-                        let mut plus = beta.clone();
-                        let mut minus = beta.clone();
-                        plus[axis] += h;
-                        minus[axis] -= h;
-                        let fp = cause_specific_hessian_drift(&block, &plus, &u, Some(&v)).unwrap();
-                        let fm = cause_specific_hessian_drift(&block, &minus, &u, Some(&v)).unwrap();
-                        for a in 0..3 { for b in 0..3 {
-                            let fd = (fp[[a,b]] - fm[[a,b]]) / (2.0*h);
-                            assert!((exact[axis][[a,b]] - fd).abs() < 2.0e-8*(1.0+fd.abs()),
-                                "entry={has_entry} event={event} axis={axis} row={a} col={b}: exact={} fd={fd}", exact[axis][[a,b]]);
-                        }}
-                    }
-                }
-            }
-        }
     }
 
     fn by_cause(hazards: &Array3<f64>) -> Vec<Array2<f64>> {
@@ -4279,7 +3295,6 @@ mod tests {
                 &mut candidate,
                 gam_problem::Coefficients::new(array![-0.7_f64, 0.6]),
                 &options,
-                None,
             )
             .expect("inner solve");
             assert!(

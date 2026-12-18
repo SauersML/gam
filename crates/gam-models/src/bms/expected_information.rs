@@ -168,6 +168,15 @@ impl InformationRow {
             .sum()
     }
 
+    /// `∇ tr(W·M) = κ'·c·g + 2κ·h W g` in the primaries for a symmetric `W`, with `c = gᵀW g`.
+    fn trace_slope(&self, trace_weight: &Array2<f64>) -> Array1<f64> {
+        let RowDerivative { gradient, hessian, .. } = &self.along[0];
+        let scaled = self.odds * gradient;
+        let weighted = trace_weight.dot(&scaled);
+        let scaled_contraction = gradient.dot(&weighted);
+        self.weight * (scaled_contraction * (gradient + &scaled) + 2.0 * hessian.dot(&weighted))
+    }
+
     /// `∇² tr(W·M)` in the primaries for a symmetric `W`, with `third = T3[W·κg, ·, ·]` per
     /// unit weight:
     ///
@@ -548,15 +557,8 @@ impl BernoulliMarginalSlopeFamily {
         weight: &Array2<f64>,
     ) -> Result<Array2<f64>, String> {
         let cache = self.exact_eval_cache(block_states)?;
-        let (slices, primary) = (&cache.slices, &cache.primary);
-        let (p, r) = (slices.total, primary.total);
-        if weight.dim() != (p, p) {
-            return Err(format!(
-                "BMS expected information contracted trace: weight shape {:?} != ({p}, {p})",
-                weight.dim()
-            ));
-        }
-        let symmetric = 0.5 * (weight + &weight.t());
+        let (slices, r) = (&cache.slices, cache.primary.total);
+        let symmetric = symmetric_trace_weight(weight, slices.total)?;
         let sums = self.pull_back_row_matrices(
             1,
             slices,
@@ -567,12 +569,7 @@ impl BernoulliMarginalSlopeFamily {
                 else {
                     return Ok(vec![Array2::zeros((r, r))]);
                 };
-                let mut projected = vec![0.0; r * p];
-                self.row_factor_primary_projection(row, slices, primary, &symmetric, &mut projected)?;
-                let factor = Array2::from_shape_fn((p, r), |(coefficient, axis)| projected[axis * p + coefficient]);
-                let mut trace_weight = vec![0.0; r * r];
-                self.row_factor_primary_projection(row, slices, primary, &factor, &mut trace_weight)?;
-                let trace_weight = Array2::from_shape_fn((r, r), |(a, b)| trace_weight[a * r + b]);
+                let trace_weight = self.row_trace_weight(row, &cache, &symmetric)?;
                 let direction = trace_weight.dot(&(information.odds * &information.along[0].gradient));
                 let third = self
                     .row_thirds(row, block_states, &cache, &[direction])?
@@ -583,6 +580,74 @@ impl BernoulliMarginalSlopeFamily {
         )?;
         Ok(sums[0].to_dense(slices))
     }
+
+    /// `∇_β tr(W·I(β))` for a coefficient-space weight `W`: one pass over the rows' gradients and
+    /// Hessians.
+    pub(super) fn expected_information_trace_slope(
+        &self,
+        block_states: &[ParameterBlockState],
+        weight: &Array2<f64>,
+    ) -> Result<Array1<f64>, String> {
+        let cache = self.exact_eval_cache(block_states)?;
+        let slices = &cache.slices;
+        let symmetric = symmetric_trace_weight(weight, slices.total)?;
+        fold_rows(
+            self.y.len(),
+            1,
+            || Array1::zeros(slices.total),
+            |rows, slope: &mut Array1<f64>| {
+                let mut scratch = BernoulliMarginalSlopeFlexRowScratch::new(cache.primary.total);
+                for row in rows {
+                    let Some(information) = self.information_row(
+                        row, 0, block_states, &cache, &[], &[], false, &mut scratch,
+                    )?
+                    else {
+                        continue;
+                    };
+                    let along =
+                        information.trace_slope(&self.row_trace_weight(row, &cache, &symmetric)?);
+                    self.pullback_primary_vector_add_into(
+                        row,
+                        slices,
+                        along.view(),
+                        &mut slope.view_mut(),
+                    )?;
+                }
+                Ok(())
+            },
+            |left, right| *left += &right,
+        )
+    }
+
+    /// `J_i·W·J_iᵀ` for row `i` and a coefficient-space weight `W`.
+    fn row_trace_weight(
+        &self,
+        row: usize,
+        cache: &BernoulliMarginalSlopeExactEvalCache,
+        weight: &Array2<f64>,
+    ) -> Result<Array2<f64>, String> {
+        let (slices, primary) = (&cache.slices, &cache.primary);
+        let (p, r) = (slices.total, primary.total);
+        let mut projected = vec![0.0; r * p];
+        self.row_factor_primary_projection(row, slices, primary, weight, &mut projected)?;
+        let factor = Array2::from_shape_fn((p, r), |(coefficient, axis)| {
+            projected[axis * p + coefficient]
+        });
+        let mut both = vec![0.0; r * r];
+        self.row_factor_primary_projection(row, slices, primary, &factor, &mut both)?;
+        Ok(Array2::from_shape_fn((r, r), |(a, b)| both[a * r + b]))
+    }
+}
+
+/// The symmetric part of a weight between `p` coefficients.
+fn symmetric_trace_weight(weight: &Array2<f64>, p: usize) -> Result<Array2<f64>, String> {
+    if weight.dim() != (p, p) {
+        return Err(format!(
+            "BMS expected information contracted trace: weight shape {:?} != ({p}, {p})",
+            weight.dim()
+        ));
+    }
+    Ok(0.5 * (weight + &weight.t()))
 }
 
 /// The expected information's motion along the hyperparameters of a layout.

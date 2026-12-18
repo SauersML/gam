@@ -790,27 +790,18 @@ fn solve_anchor_with(
     let survival_side = q >= 0.0;
     let log_target = smaller_tail_log_target(q);
     let rounding = anchor_residual_rounding(log_target, grid.len());
-    // The last evaluation: the root is at most one step from it, a step short
-    // enough for the slope to follow to rounding.
-    let (mut last, mut slope, mut curvature) = (seed, 0.0, 0.0);
-    let (alpha, evaluations) = solve_log_tail_root(
+    let LogTailRoot { root: alpha, slope, evaluations } = solve_log_tail_root(
         seed,
         survival_side,
         |alpha| {
-            let (value, first, second) =
+            let (value, derivatives) =
                 anchor_log_residual(alpha, observed_slope, grid, survival_side, log_target)?;
-            (last, slope, curvature) = (alpha, first, second);
-            Ok(LogTailResidual {
-                value,
-                first,
-                second,
-                rounding,
-            })
+            Ok(LogTailResidual { value, derivatives, rounding })
         },
         "survival marginal-slope anchor",
         || format!("q={q}, b={observed_slope}"),
     )?;
-    let a_q = smaller_tail_hazard(q, log_target) / (slope + curvature * (alpha - last)).abs();
+    let a_q = smaller_tail_hazard(q, log_target) / slope.abs();
     if !a_q.is_finite() {
         return Err(format!(
             "survival marginal-slope anchor has no finite rate at α={alpha}, q={q}, b={observed_slope}: α_q={a_q}"
@@ -819,14 +810,27 @@ fn solve_anchor_with(
     Ok((AnchorRoot { alpha, a_q }, evaluations))
 }
 
-/// One evaluation of a log-tail calibration residual: `(F, F′, F″)` at `α` and
-/// the rounding `F` carries there ([`anchor_residual_rounding`]).
+/// One evaluation of a log-tail calibration residual: `F` and `[F′, F″, F‴]` at `α`, and the
+/// rounding `F` carries there ([`anchor_residual_rounding`]).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LogTailResidual {
     pub(crate) value: f64,
-    pub(crate) first: f64,
-    pub(crate) second: f64,
+    pub(crate) derivatives: [f64; 3],
     pub(crate) rounding: f64,
+}
+
+/// The root of a calibration residual, `F′` there and the evaluations spent on it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LogTailRoot {
+    pub(crate) root: f64,
+    pub(crate) slope: f64,
+    pub(crate) evaluations: usize,
+}
+
+/// The first three derivatives of `log T` from `T′/T`, `T″/T` and `T‴/T`.
+#[inline]
+pub(crate) fn log_derivatives([one, two, three]: [f64; 3]) -> [f64; 3] {
+    [one, two - one * one, three - 3.0 * one * two + 2.0 * one * one * one]
 }
 
 /// The unit a probit calibration constraint `Σ_k w_k Φ(η_k) − Φ(q)` is
@@ -933,28 +937,26 @@ pub(crate) fn smaller_tail_log_target(q: f64) -> f64 {
 /// The root of a calibration residual written on the smaller marginal tail,
 /// `F(α) = log T(α) − log Φ(∓q)`, from `seed` (gam#2928, gam#3333).
 ///
-/// `residual` returns `(F, F′, F″)` at `α` with the rounding `F` carries there
-/// ([`anchor_residual_rounding`]); `F″ = 0` reduces every Halley step to
-/// Newton's. `survival_side` is `q ≥ 0`: there `T` is the survival tail and
-/// `F` strictly decreases in `α`, on the complement side it strictly
-/// increases.
+/// `residual` returns `F` and its first three derivatives at `α` with the
+/// rounding `F` carries there ([`anchor_residual_rounding`]). `survival_side`
+/// is `q ≥ 0`: there `T` is the survival tail and `F` strictly decreases in
+/// `α`, on the complement side it strictly increases.
 ///
-/// The solve is a safeguarded Halley iteration on a sign bracket: Halley's
-/// step where it agrees with Newton's, a doubling search until both sides of
-/// the root are seen, bisection whenever a step leaves the bracket or fails to
-/// halve. It returns only an `α` whose residual meets
-/// [`anchor_residual_resolution`], or that Halley's step reaches from a residual
-/// whose square is rounding, and refuses otherwise; it never stops on a bracket
-/// width. So the returned root
+/// The solve is a safeguarded Householder iteration on a sign bracket:
+/// Halley's step with the next term of the inverse series where it agrees with
+/// Newton's, a doubling search until both sides of the root are seen, bisection
+/// whenever a step leaves the bracket or fails to halve. It returns only an `α`
+/// whose residual meets [`anchor_residual_resolution`], or that a step reaches
+/// whose last term is rounding, and refuses otherwise; it never stops on a
+/// bracket width. So the returned root
 /// is a function of the equation alone, to rounding, whatever the seed.
-/// Returns the root and the residual evaluations spent.
 pub(crate) fn solve_log_tail_root(
     seed: f64,
     survival_side: bool,
     mut residual: impl FnMut(f64) -> Result<LogTailResidual, String>,
     label: &str,
     context: impl Fn() -> String,
-) -> Result<(f64, usize), String> {
+) -> Result<LogTailRoot, String> {
     if !seed.is_finite() {
         return Err(format!("{label} requires a finite seed, got {seed} ({})", context()));
     }
@@ -966,16 +968,18 @@ pub(crate) fn solve_log_tail_root(
     let mut step_cap = (0.25 * (1.0 + seed.abs())).max(1.0);
     let mut last_step = f64::INFINITY;
     for evaluation in 0..ANCHOR_SOLVE_MAX_EVALUATIONS {
-        let LogTailResidual {
-            value,
-            first,
-            second,
-            rounding,
-        } = residual(alpha)?;
-        // Halley's step is Newton's divided by `1 − L/2`, `L = F·F″/F′²`, and
-        // models the residual where `|L| ≤ 1`.
-        let in_model = (value * second).abs() <= first * first;
-        let halley = -2.0 * value * first / (2.0 * first * first - value * second);
+        let LogTailResidual { value, derivatives: [first, second, third], rounding } =
+            residual(alpha)?;
+        // The inverse series at the residual: Halley's step is Newton's divided
+        // by `1 − L/2`, `L = F·F″/F′²`, which models the residual where
+        // `|L| ≤ 1`. It leaves out `L²/4 − M/6` of Newton's step,
+        // `M = F²·F‴/F′³`, and terms of a higher order.
+        let newton = -value / first;
+        let bend = -newton * second / first;
+        let twist = newton * newton * third / first;
+        let in_model = bend.abs() <= 1.0;
+        let beyond = if twist.abs() <= 1.0 { 0.25 * bend * bend - twist / 6.0 } else { 0.0 };
+        let modelled = newton / (1.0 - 0.5 * bend) + newton * beyond;
         // A residual that is not finite (an underflowed tail's `−∞`) carries a
         // sign for the bracket and nothing to accept.
         if value.is_finite() {
@@ -985,21 +989,21 @@ pub(crate) fn solve_log_tail_root(
             // residual at ~3e-11 against its 1e-11 target, and the joint Newton
             // spun its whole cycle budget (gam#2928). The step from the accepted
             // point costs no evaluation and removes it.
-            let stepped = alpha + halley;
-            let stepped =
-                (in_model && stepped > below && stepped < above).then_some(stepped);
-            if value.abs() <= anchor_residual_resolution(alpha, first, rounding) {
-                return Ok((stepped.unwrap_or(alpha), evaluation + 1));
-            }
-            // Newton's step leaves the residual `½F²·F″/F′²`, and Halley's less:
-            // once `F² ≤ ε` and `|F″| ≤ F′²`, evaluating the point it reaches
-            // could only confirm it.
-            if let Some(root) = stepped
-                && second != 0.0
-                && second.abs() <= first * first
-                && value * value <= f64::EPSILON
-            {
-                return Ok((root, evaluation + 1));
+            let stepped = alpha + modelled;
+            let inside = in_model && stepped > below && stepped < above;
+            // Where `|F″| ≤ F′²`, what the step still leaves is smaller than its
+            // last term by a factor of the residual: once that term is rounding,
+            // evaluating the point it reaches could only confirm it.
+            let last_term = value.abs() * (0.25 * bend * bend + twist.abs() / 6.0);
+            let confirmed =
+                inside && second.abs() <= first * first && last_term <= f64::EPSILON;
+            if confirmed || value.abs() <= anchor_residual_resolution(alpha, first, rounding) {
+                let step = if inside { modelled } else { 0.0 };
+                return Ok(LogTailRoot {
+                    root: alpha + step,
+                    slope: first + step * (second + 0.5 * step * third),
+                    evaluations: evaluation + 1,
+                });
             }
         }
         let root_is_above = if increasing { value < 0.0 } else { value > 0.0 };
@@ -1009,14 +1013,14 @@ pub(crate) fn solve_log_tail_root(
             above = alpha;
         }
         let toward = if root_is_above { 1.0 } else { -1.0 };
-        // Outside Halley's model the step is Newton's. A step that does not
+        // Outside the model the step is Newton's. A step that does not
         // point at the root is replaced by the capped search step. On a plateau —
         // the marginal tail near one, `F′` vanishing while `F` does not — `L` is
         // huge and Halley's step collapses to `2F′/F″`, a fraction of a unit per
         // evaluation however far away the root is: a trial at `b = 8.7` seeded 55
         // away crawled 206 evaluations to it (gam#2928). Newton's step there is
         // the doubling search, or bisection once bracketed.
-        let mut step = if in_model && halley.is_finite() { halley } else { -value / first };
+        let mut step = if in_model && modelled.is_finite() { modelled } else { newton };
         if !(step.is_finite() && step * toward > 0.0) {
             step = toward * step_cap;
         }
@@ -1128,42 +1132,46 @@ fn anchor_log_residual(
     grid: AnchorGrid<'_>,
     survival_side: bool,
     log_target: f64,
-) -> Result<(f64, f64, f64), String> {
+) -> Result<(f64, [f64; 3]), String> {
     let in_log_space =
         || anchor_log_residual_in_log_space(alpha, observed_slope, grid, survival_side, log_target);
     if log_target < LOG_LINEAR_RESIDUAL_FLOOR {
         return in_log_space();
     }
-    // T = Σ_k w_k Φ(∓η_k), and the density sums Σ w φ(η), Σ w η φ(η).
+    // T = Σ_k w_k Φ(∓η_k), and the density sums Σ w φ(η)·(1, η, η² − 1).
     let mut tail = 0.0;
-    let mut density = 0.0;
-    let mut density_eta = 0.0;
+    let mut density = [0.0; 3];
     for (&u, &w) in grid.nodes.iter().zip(grid.weights.iter()) {
         let eta = alpha + observed_slope * u;
         // φ is even, and the table's φ is bitwise normal_pdf at ±η.
         let (cdf, pdf) = normal_cdf_and_pdf(if survival_side { -eta } else { eta });
         tail += w * cdf;
         let weighted_pdf = w * pdf;
-        density += weighted_pdf;
-        density_eta += weighted_pdf * eta;
+        density[0] += weighted_pdf;
+        density[1] += weighted_pdf * eta;
+        density[2] += weighted_pdf * (eta * eta - 1.0);
     }
     if !(tail.is_finite() && tail >= LINEAR_RESIDUAL_FLOOR) {
         return in_log_space();
     }
     let value = tail.ln() - log_target;
-    let ratio_sum = density / tail;
-    let ratio_eta_sum = density_eta / tail;
-    // Survival side: T′/T = −Σ w φ / T, (log T)″ = Σ w η φ / T − (T′/T)².
-    // Complement side: T′/T = Σ w φ / T, (log T)″ = −Σ w η φ / T − (T′/T)².
-    let (first, second) = if survival_side {
-        (-ratio_sum, ratio_eta_sum - ratio_sum * ratio_sum)
-    } else {
-        (ratio_sum, -ratio_eta_sum - ratio_sum * ratio_sum)
-    };
-    if !(value.is_finite() && first.is_finite() && first != 0.0 && second.is_finite()) {
+    let derivatives = tail_derivatives(survival_side, density.map(|sum| sum / tail));
+    if !(value.is_finite()
+        && derivatives.iter().all(|derivative| derivative.is_finite())
+        && derivatives[0] != 0.0)
+    {
         return in_log_space();
     }
-    Ok((value, first, second))
+    Ok((value, derivatives))
+}
+
+/// The derivatives of `log T` in the intercept from
+/// `Σ_k w_k φ(η_k)·(1, η_k, η_k² − 1)/T`: `T′ = ±Σ w φ`, `T″ = ∓Σ w η φ` and
+/// `T‴ = ±Σ w (η² − 1) φ`, the lower sign on the survival side.
+#[inline]
+fn tail_derivatives(survival_side: bool, ratios: [f64; 3]) -> [f64; 3] {
+    let sign = if survival_side { -1.0 } else { 1.0 };
+    log_derivatives([sign * ratios[0], -sign * ratios[1], sign * ratios[2]])
 }
 
 /// [`anchor_log_residual`] with the marginal tail formed by log-sum-exp, for
@@ -1174,7 +1182,7 @@ fn anchor_log_residual_in_log_space(
     grid: AnchorGrid<'_>,
     survival_side: bool,
     log_target: f64,
-) -> Result<(f64, f64, f64), String> {
+) -> Result<(f64, [f64; 3]), String> {
     let m = grid.len();
     // Per node, from one shared `erfcx`/`erfc` evaluation: the log term
     // `log w_k + log Φ(∓η_k)` and the Mills ratio `φ(η_k) / Φ(∓η_k)`
@@ -1212,21 +1220,15 @@ fn anchor_log_residual_in_log_space(
     // Density ratios `m_k = w_k φ(η_k) / S = (e_k / Σ_j e_j)·φ(η_k)/Φ(∓η_k)`:
     // the log-sum-exp weight times the Mills ratio, with no second
     // exponential per node.
-    let mut ratio_sum = 0.0;
-    let mut ratio_eta_sum = 0.0;
+    let mut ratios = [0.0; 3];
     for k in 0..m {
         let eta = alpha + observed_slope * grid.nodes[k];
         let ratio = terms[k] / sum * mills[k];
-        ratio_sum += ratio;
-        ratio_eta_sum += ratio * eta;
+        ratios[0] += ratio;
+        ratios[1] += ratio * eta;
+        ratios[2] += ratio * (eta * eta - 1.0);
     }
-    // Survival side: S′ = −Σ w φ, S″ = Σ w η φ.
-    // Complement side: C′ = Σ w φ, C″ = −Σ w η φ.
-    let (first, second) = if survival_side {
-        (-ratio_sum, ratio_eta_sum - ratio_sum * ratio_sum)
-    } else {
-        (ratio_sum, -ratio_eta_sum - ratio_sum * ratio_sum)
-    };
+    let [first, second, third] = tail_derivatives(survival_side, ratios);
     // `F′` is mathematically non-zero on both sides; where every density ratio
     // underflowed the monotone solver only needs its sign to bracket.
     let first = if first == 0.0 {
@@ -1238,12 +1240,12 @@ fn anchor_log_residual_in_log_space(
     } else {
         first
     };
-    if !(value.is_finite() && first.is_finite() && second.is_finite()) {
+    if !(value.is_finite() && [first, second, third].iter().all(|derivative| derivative.is_finite())) {
         return Err(format!(
-            "survival marginal-slope anchor residual state is non-finite: F={value}, F′={first}, F″={second} at α={alpha}"
+            "survival marginal-slope anchor residual state is non-finite: F={value}, F′={first}, F″={second}, F‴={third} at α={alpha}"
         ));
     }
-    Ok((value, first, second))
+    Ok((value, [first, second, third]))
 }
 
 /// The anchor and its derivatives in `(q, b)` through order three: the orders

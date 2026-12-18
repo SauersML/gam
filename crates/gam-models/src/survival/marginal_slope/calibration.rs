@@ -5,7 +5,7 @@
 use super::*;
 use crate::bms::moving_law_rule::{MovingLawError, MovingLawRowLaw};
 
-impl SurvivalMarginalSlopeFamily {
+impl FlexRows<'_> {
     /// The closed-form flex program's anchoring residual at one survival anchor
     /// under a finite law (gam#2926's certificate). The row's intercept `a` at
     /// marginal index `q` is the program's own, solved under `N(0, 1)`; at each node
@@ -13,22 +13,14 @@ impl SurvivalMarginalSlopeFamily {
     /// probability `Φ(−η(u_k))`. Returns `r = Σ_k w_k Φ(−η(u_k)) − Φ(−q)`, the standard
     /// deviation of `Φ(−η(U))` under the law, `Φ(q)Φ(−q)`, and the smaller-tail
     /// probabilities at the law's nodes.
-    pub(crate) fn flex_survival_anchoring_residual(
+    pub(crate) fn anchoring_residual(
         &self,
         q: f64,
         slope: f64,
-        beta_h: Option<&Array1<f64>>,
-        beta_w: Option<&Array1<f64>>,
         law: &crate::bms::EmpiricalZGrid,
     ) -> Result<(f64, f64, f64, Vec<f64>), String> {
-        if self.score_dim() != 1 {
-            return Err(
-                "the flex survival anchoring residual is defined for one latent score".to_string(),
-            );
-        }
-        let (a, _) = self.solve_row_survival_intercept_with_slot(q, slope, beta_h, beta_w, None)?;
-        let deviations = self.flex_deviations(beta_h, beta_w)?;
-        let index = deviations.at_slope(slope);
+        let (a, _) = self.intercept(q, slope, None)?;
+        let index = self.deviations.at_slope(slope);
         let mut probabilities = Vec::with_capacity(law.nodes.len());
         for &u in &law.nodes {
             let [eta, ..] = index.at(a, u);
@@ -52,27 +44,20 @@ impl SurvivalMarginalSlopeFamily {
     /// The moving-law certificate's `(ln S, ln(1 − S))` of one flex survival anchor
     /// under `law` (gam#2926, gam#4028): `S = E[Φ(−η(U))]` at the program's own
     /// intercept.
-    fn flex_survival_anchor_log_probabilities(
+    fn anchor_log_probabilities(
         &self,
         q: f64,
         slope: f64,
-        beta_h: Option<&Array1<f64>>,
-        beta_w: Option<&Array1<f64>>,
         law: &MovingLawRowLaw,
     ) -> Result<(f64, f64), MovingLawError> {
-        if self.score_dim() != 1 {
-            return Err(MovingLawError::Unsupported {
-                what: "the flex survival anchor probabilities are defined for one latent score",
-            });
-        }
-        let program = |reason: String| MovingLawError::AnchorProgram { reason };
         let (a, _) = self
-            .solve_row_survival_intercept_with_slot(q, slope, beta_h, beta_w, None)
-            .map_err(program)?;
-        let deviations = self.flex_deviations(beta_h, beta_w).map_err(program)?;
-        deviations.at_slope(slope).log_probabilities(law, a, -1.0)
+            .intercept(q, slope, None)
+            .map_err(|reason| MovingLawError::AnchorProgram { reason })?;
+        self.deviations.at_slope(slope).log_probabilities(law, a, -1.0)
     }
+}
 
+impl SurvivalMarginalSlopeFamily {
     /// The moving-law certificate's two anchors of `row` (gam#2926): the exit and
     /// entry anchors' `(ln S, ln(1 − S))` under `law`, at `time_row`'s exit and entry
     /// times, with `row`'s marginal index and slope.
@@ -99,15 +84,14 @@ impl SurvivalMarginalSlopeFamily {
         let program = |reason: String| MovingLawError::AnchorProgram { reason };
         let [q1, q0] = self.marginal_indices_at(row, time_row, block_states);
         let slopes = self.row_slope_channels(row, block_states).map_err(program)?;
-        let beta_h = self.flex_score_beta(block_states).map_err(program)?;
-        let beta_w = self.flex_link_beta(block_states).map_err(program)?;
+        let flex = self.flex_rows_at(block_states).map_err(program)?;
         // Every arm is scored at the anchor the fit used: the intercept the fitted
         // family solves on its own law, the closed form on the Gaussian law and the
         // anchored root on a finite one (as the flex program's own solve does).
         let fitted_law = self.flex_law_grid(Some(row)).map_err(program)?;
         let anchor = |q: f64, slope: f64| -> Result<(f64, f64), MovingLawError> {
-            if beta_h.is_some() || beta_w.is_some() {
-                return self.flex_survival_anchor_log_probabilities(q, slope, beta_h, beta_w, law);
+            if let Some(flex) = &flex {
+                return flex.anchor_log_probabilities(q, slope, law);
             }
             let observed_slope = self.probit_frailty_scale() * slope;
             let alpha = match fitted_law {
@@ -166,7 +150,7 @@ impl SurvivalMarginalSlopeFamily {
         let anchor = |q: f64, slopes: &[f64]| -> Result<(f64, Vec<f64>), String> {
             let slopes: Vec<f64> = slopes.iter().map(|slope| scale * slope).collect();
             let alpha = match self.joint_latent_law() {
-                Some(law) => law.anchor(row, q, &slopes)?,
+                Some(law) => law.anchor(row, q, &slopes)?.alpha,
                 None => {
                     let covariance = self.score_covariance.at_row(row);
                     q * (1.0 + covariance.quadratic_form_unchecked(&slopes)).sqrt()
@@ -194,13 +178,12 @@ impl SurvivalMarginalSlopeFamily {
         let values = self.row_dynamic_q_values(row, block_states)?;
         // A time-constant slope is the degenerate case entry = exit.
         let slopes = self.row_slope_channels(row, block_states)?;
-        let beta_h = self.flex_score_beta(block_states)?;
-        let beta_w = self.flex_link_beta(block_states)?;
+        let flex = self.flex_rows_at(block_states)?;
         // A flex block runs the row through its own de-nested program; without one
         // the anchor is the rigid closed form, the same number in O(nodes).
         let anchor = |q: f64, slope: f64| -> Result<(f64, f64, f64, Vec<f64>), String> {
-            if beta_h.is_some() || beta_w.is_some() {
-                self.flex_survival_anchoring_residual(q, slope, beta_h, beta_w, law)
+            if let Some(flex) = &flex {
+                flex.anchoring_residual(q, slope, law)
             } else {
                 Ok(
                     crate::bms::estimated_latent_law::closed_form_survival_anchoring_residual(

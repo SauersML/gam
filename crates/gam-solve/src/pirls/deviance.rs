@@ -68,16 +68,13 @@ fn probit_binomial_geometry(y: f64, eta: f64) -> (f64, f64, f64) {
     )
 }
 
-/// Stable Bernoulli log-probabilities and negative-log-likelihood score for the
-/// beta-logistic link (#2902 row 34).
+/// The log-probabilities of a Bernoulli row and its score for the beta-logistic link (#2902 row
+/// 34).
 ///
-/// The link is a regularized incomplete beta of `logistic(η)`, and its mean
-/// route saturates: at shapes `(0.01494, 0.00598)` and
-/// `η = 42.77`, `u` rounds to `1.0`, so `μ` is exactly `1.0` while `1 − μ` is
-/// `0.5532`. The pair comes from
-/// [`crate::mixture_link::beta_logistic_binomial_log_probabilities`], and the
-/// score is `μ′/μ` and `μ′/(1 − μ)` formed from `ln μ′`, as in
-/// [`probit_binomial_geometry`].
+/// The mean saturates: at shapes `(0.01494, 0.00598)` and `η = 42.77` it is exactly `1.0` in f64
+/// while `1 − μ` is `0.5532`. The pair comes from
+/// [`crate::mixture_link::beta_logistic_binomial_log_probabilities`], and the score is `μ′/μ` and
+/// `μ′/(1 − μ)` formed from `ln μ′`, as in [`probit_binomial_geometry`].
 #[inline]
 fn beta_logistic_binomial_geometry(
     y: f64,
@@ -171,12 +168,7 @@ fn cauchit_binomial_geometry(y: f64, eta: f64) -> (f64, f64, f64) {
     (log_mu, log_one_minus_mu, negative_score)
 }
 
-/// One observation's exact deviance surface in linear-predictor coordinates.
-///
-/// `half_deviance` is `D_i / 2`; `eta_score` is its derivative with respect to
-/// the SAME `eta` used to evaluate the value.  Keeping the pair inseparable is
-/// important: the block-local REML correction consumes both and must never
-/// differentiate a projected/floored surrogate of the objective it sampled.
+/// Half the deviance of one row and its derivative with respect to the same `η`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DevianceEtaRow {
     pub half_deviance: f64,
@@ -204,9 +196,10 @@ fn finite_signed_from_log(
     }
 }
 
-/// A half-deviance formed as a plain product, or `None` where the product
-/// overflowed or its weight underflowed and the caller must assemble it in log
-/// space. The exact value is strictly positive on every branch that uses this.
+/// A half-deviance formed as a plain product, or `None` where that overflowed or its weight
+/// underflowed and the logarithms have to be added instead. The product has fewer roundings: `exp`
+/// of a sum of logarithms ends 1.4e-14 to 6.6e-14 off at the ends of the range. The exact value is
+/// positive wherever this is used.
 fn representable_half(direct: f64) -> Option<f64> {
     (direct.is_finite() && direct > 0.0).then_some(direct)
 }
@@ -578,17 +571,11 @@ pub(crate) fn beta_fitted_loglikelihood_unit_from_eta(
     )
 }
 
-/// The `eta`-independent factors of one row's likelihood measure: the prior
-/// weight, the log-measure scale, and the weight `w·e^{scale}` and log weight
-/// `ln w + scale` every family branch of the row oracle is assembled from.
+/// What the measure of one row doesn't take from `η`: the prior weight `w`, the logarithm of the
+/// measure's scale, `w·e^{scale}` and `ln w + scale`.
 ///
-/// They cost a logarithm and an exponential per row, which a sweep that
-/// evaluates the same rows at many linear predictors (the #784 quadrature,
-/// hundreds of nodes over every row) would otherwise pay again at every node.
-/// Forming them here is the same arithmetic the oracle performs itself, so a
-/// row evaluated on its measure is bit-identical to
-/// [`deviance_eta_row_with_log_measure_scale`]. Validation stays in the oracle,
-/// in its own order: the measure is a cache, never a certificate.
+/// They cost a logarithm and an exponential per row, once for all the predictors at which a sweep
+/// reads the same rows (the #784 quadrature has hundreds). Nothing is validated here.
 #[derive(Clone, Copy, Debug)]
 pub struct DevianceRowMeasure {
     prior_weight: f64,
@@ -640,22 +627,17 @@ impl DevianceRowMeasure {
     }
 }
 
-/// The row oracle over every row at `η = base + shift`, on row measures formed
-/// once, written into caller-owned buffers: the half-deviances into `half_out`
-/// and, when asked for, the η-scores into `score_out`.
+/// Every row at `η = base + shift`: half the deviances into `half_out` and, where asked for, the
+/// scores into `score_out`.
 ///
-/// This is [`deviance_eta_rows_with_log_measure_scale`] for a caller that sweeps
-/// the same rows at many linear predictors and parallelises over those instead
-/// (the #784 quadrature nodes). It runs serially and allocates nothing, so a
-/// worker evaluating one node never forks into the row sweep. Each row is
-/// bit-identical to the parallel sweep's, and the first invalid row is the one
-/// reported, as there.
+/// For a caller that reads the same rows at many predictors and runs those in parallel (the #784
+/// quadrature nodes): it is serial and allocates nothing. The first invalid row is the one
+/// reported.
 pub(crate) fn deviance_eta_rows_on_measures_into(
     y: ArrayView1<f64>,
     base: ArrayView1<f64>,
     shift: ArrayView1<f64>,
     likelihood: &GlmLikelihoodSpec,
-    inverse_link: &InverseLink,
     measures: &[DevianceRowMeasure],
     half_out: &mut [f64],
     mut score_out: Option<&mut [f64]>,
@@ -688,7 +670,6 @@ pub(crate) fn deviance_eta_rows_on_measures_into(
             y[i],
             base[i] + shift[i],
             likelihood,
-            inverse_link,
             &measures[i],
         )?;
         half_out[i] = row.half_deviance;
@@ -699,17 +680,14 @@ pub(crate) fn deviance_eta_rows_on_measures_into(
     Ok(())
 }
 
-/// Fallible, atomic single-row deviance/score oracle threading the log-measure
-/// scale. Production deviance/REML paths call this directly with a real
-/// `log_measure_scale`; the deviance unit tests exercise the `scale = 0` case
-/// through a thin local wrapper in the test module.
+/// Half the deviance of one row and its score, on the measure
+/// `prior_weight·exp(log_measure_scale)`.
 #[inline]
 pub fn deviance_eta_row_with_log_measure_scale(
     row: usize,
     y: f64,
     eta: f64,
     likelihood: &GlmLikelihoodSpec,
-    inverse_link: &InverseLink,
     prior_weight: f64,
     log_measure_scale: f64,
 ) -> Result<DevianceEtaRow, EstimationError> {
@@ -718,18 +696,14 @@ pub fn deviance_eta_row_with_log_measure_scale(
         y,
         eta,
         likelihood,
-        inverse_link,
         &DevianceRowMeasure::new(prior_weight, log_measure_scale),
     )
 }
 
 /// The `η` the family's rows are defined on. A row of zero prior weight is
 /// outside this rule: the oracle returns zeros for it before any domain check.
-pub fn linear_predictor_domain(
-    likelihood: &GlmLikelihoodSpec,
-    inverse_link: &InverseLink,
-) -> gam_problem::EtaFeasibility {
-    EdmCell::classify(&likelihood.spec.response, inverse_link)
+pub fn linear_predictor_domain(likelihood: &GlmLikelihoodSpec) -> gam_problem::EtaFeasibility {
+    EdmCell::classify(&likelihood.spec.response, &likelihood.spec.link)
         .map_or(gam_problem::EtaFeasibility::Unrestricted, |cell| cell.feasibility)
 }
 
@@ -740,7 +714,6 @@ pub fn deviance_eta_row_on_measure(
     y: f64,
     eta: f64,
     likelihood: &GlmLikelihoodSpec,
-    inverse_link: &InverseLink,
     measure: &DevianceRowMeasure,
 ) -> Result<DevianceEtaRow, EstimationError> {
     let DevianceRowMeasure {
@@ -770,6 +743,7 @@ pub fn deviance_eta_row_on_measure(
         eta,
         log_measure_scale,
     )?;
+    let inverse_link = &likelihood.spec.link;
     if let Some(cell) = EdmCell::classify(&likelihood.spec.response, inverse_link) {
         let (half_deviance, eta_score) = cell.deviance_row(row, y, eta, weight)?;
         return Ok(DevianceEtaRow {
@@ -801,34 +775,19 @@ pub fn deviance_eta_row_on_measure(
         }
         ResponseFamily::Gaussian => {
             require_row(y.is_finite(), row, "Gaussian response", eta, y)?;
-            // The conventional reported deviance is weighted RSS and therefore
-            // receives `log_measure_scale = 0`.  Exact likelihood/score callers
-            // pass `-log(phi)` through that same explicit channel.  Keeping phi
-            // out of this family branch prevents one row object from silently
-            // changing the reporting estimand while preserving the scaled
-            // Gaussian likelihood geometry.
-            // For finite `y, η` the residual is exactly zero only when `y == η`
-            // (an overflowing difference is infinite, never zero), so this is
-            // the zero case of `signed_log_difference` without its logarithm.
+            // The reported deviance is the weighted residual sum of squares, on a log-measure scale
+            // of 0. The likelihood comes with `−ln φ` there, so φ doesn't appear in this branch.
+            //
+            // The residual is zero only where `y == η`: a difference that overflows is infinite.
             let residual = y - eta;
             if residual == 0.0 {
                 (0.0, 0.0)
             } else {
-                // `exp(log_weight + 2·ln|r| − ln 2)` is the worst of the four:
-                // doubling the log DOUBLES its rounding error before the `exp`
-                // adds its own. At `y = 1e200, η = 0, w = 1e-300` the exact
-                // half-deviance is `5e99` and this lands 6.6e-14 above it,
-                // against a 3e-14 bound. Interleave the weight with the square
-                // instead — `0.5·(w·r)·r` — so the product never forms `r²` on
-                // its own; when that still overflows (`y = MAX, η = −MAX`) the
-                // log route is exactly the fallback it was written to be.
+                // `(w·r)·r` never forms `r²`, which can overflow where the result doesn't.
                 let finite_residual = residual.is_finite().then_some(residual);
                 let direct_half = finite_residual
                     .map(|residual| 0.5 * (weight * residual) * residual)
                     .and_then(representable_half);
-                // Same treatment for the score channel, `−w·r`: the log route
-                // reaches a two-factor product through three roundings, and the
-                // same fixture contracts it to 3e-14 at `−1e-100`.
                 let direct_score = finite_residual
                     .map(|residual| -(weight * residual))
                     .filter(|value| value.is_finite() && *value != 0.0);
@@ -876,12 +835,7 @@ pub fn deviance_eta_row_on_measure(
             } else {
                 log_weight + eta + log_poisson_ratio_deviance(log_r)
             };
-            // The `log_r >= 1.0` branch above builds
-            // `log(w·[y·(log_r − 1) + exp(η)])` and then exponentiates it, so a
-            // perfectly representable value makes a round trip through `ln` and
-            // `exp`. At `y = 1, η = −1e308` the exact half-deviance is
-            // `1e308 − 1`, which rounds to exactly `1e308`; the log route
-            // returns it 61 ulps (1.4e-14 relative) high.
+            // At `y = 1, η = −1e308` this gives `1e308`, and the logarithms end 61 ulps above it.
             let direct_half = (y > 0.0 && log_r >= 1.0)
                 .then(|| weight * (y * (log_r - 1.0) + eta.exp()))
                 .and_then(representable_half);
@@ -954,11 +908,6 @@ pub fn deviance_eta_row_on_measure(
             } else {
                 logaddexp(y.ln(), log_theta)
             };
-            // `w · (y + θ) · KL` is a product of three finite factors; the log
-            // assembly's `exp(log_weight + log_total + ln KL)` costs three
-            // roundings to reach the same number. At `y = 2, θ = 1,
-            // η = −1e308, w = 0.5` the exact half-deviance is `1e308` and the
-            // log route lands 1.4e-14 above it.
             let total = if y == 0.0 { *theta } else { y + *theta };
             let half = if kl == 0.0 {
                 0.0
@@ -1080,24 +1029,11 @@ pub fn deviance_eta_row_on_measure(
             let saturated = beta_fitted_loglikelihood_unit_from_eta(y, saturated_eta, *phi)?;
             let fitted = beta_fitted_loglikelihood_unit_from_eta(y, eta, *phi)?;
             let eta_difference = eta - saturated_eta;
-            // `saturated − fitted` is a cancelling difference of two unit
-            // log-likelihoods that coincide at `η = η*`, where the half-deviance
-            // is zero. How close `η` may come before that difference stops
-            // carrying digits is not a property of `η`: it is the rounding of the
-            // two evaluations being differenced.
-            // `beta_fitted_loglikelihood_unit_from_eta` builds each one as a
-            // Kahan-Babuska-Neumaier sum of five terms, each formed in at most
-            // eight rounded operations (a softplus, the `log φ` addition, a
-            // logarithm, the `log_coefficient` addition, an exponential and a
-            // signed multiply), so the difference is resolved from zero only
-            // above `compensated_band(8, |saturated| + |fitted|)` (Higham, *ASNA*
-            // 2nd ed., §4.3). Below it the direct route returns rounding, and the
-            // local expansion about the saturated point — whose own error is the
-            // omitted cubic term, `O(Δη³)` — is the accurate reading. The
-            // half-deviance is strictly increasing in `|Δη|`, so this is a
-            // statement about a neighbourhood of `η*` exactly as the fixed
-            // `1e-6` meant to be, but placed where the arithmetic puts it rather
-            // than where a number did.
+            // The two log-likelihoods coincide at `η = η*`, where the half-deviance is zero, so
+            // near it their difference is only rounding. Each is a compensated sum of five terms
+            // with at most eight rounded operations in a term, which sets the band (Higham, *ASNA*
+            // 2nd ed., §4.3). Below it the expansion about `η*` is read, whose own error is
+            // `O(Δη³)`.
             let cancellation_band = gam_linalg::roundoff::compensated_band(
                 8,
                 saturated.abs() + fitted.abs(),
@@ -1198,7 +1134,6 @@ pub(crate) fn deviance_eta_rows_with_log_measure_scale(
     y: ArrayView1<f64>,
     eta: &Array1<f64>,
     likelihood: &GlmLikelihoodSpec,
-    inverse_link: &InverseLink,
     priorweights: ArrayView1<f64>,
     log_measure_scale: f64,
 ) -> Result<Vec<DevianceEtaRow>, EstimationError> {
@@ -1211,7 +1146,6 @@ pub(crate) fn deviance_eta_rows_with_log_measure_scale(
             y[i],
             eta[i],
             likelihood,
-            inverse_link,
             priorweights[i],
             log_measure_scale,
         )
@@ -1222,23 +1156,14 @@ pub fn calculate_deviance_from_eta(
     y: ArrayView1<f64>,
     eta: &Array1<f64>,
     likelihood: &GlmLikelihoodSpec,
-    inverse_link: &InverseLink,
     priorweights: ArrayView1<f64>,
 ) -> Result<f64, EstimationError> {
     validate_deviance_row_inputs(y, eta.view(), likelihood, priorweights)?;
     // Only the half-deviance summands are needed; the eta score is never
     // materialized, so the transient is one n-vector.
     let half_values = super::par_certified_rows(eta.len(), |i| {
-        deviance_eta_row_with_log_measure_scale(
-            i,
-            y[i],
-            eta[i],
-            likelihood,
-            inverse_link,
-            priorweights[i],
-            0.0,
-        )
-        .map(|row| row.half_deviance)
+        deviance_eta_row_with_log_measure_scale(i, y[i], eta[i], likelihood, priorweights[i], 0.0)
+            .map(|row| row.half_deviance)
     })?;
     let half = stable_finite_signed_sum(&half_values, "deviance half-sum")?;
     let value = 2.0 * half;
@@ -1249,11 +1174,9 @@ pub fn calculate_deviance_from_eta(
     }
 }
 
-/// A signed-log weighted average that never forms `weight * value` in the
-/// original scale. Zero-weight rows are dormant: their values are not passed to
-/// `transform`. Reducing numerator and denominator in log space preserves
-/// positive subnormal weights even when their ratio to the largest weight would
-/// underflow before a compensating response magnitude is applied.
+/// The weighted average of `transform(value)`, reduced in logarithms so that `weight·value` is
+/// never formed: a subnormal weight still counts beside a large response. The value of a row
+/// without weight isn't read.
 fn null_weighted_average(
     y: ArrayView1<f64>,
     priorweights: ArrayView1<f64>,
@@ -1431,15 +1354,13 @@ fn beta_null_eta(
     beta_eta_for_logit_target(target, phi)
 }
 
-/// Exact intercept-only deviance for reporting and deviance-explained metrics.
+/// The deviance of the model with an intercept alone, for the deviance explained.
 ///
-/// The deviance is a function of the fitted mean, not of the chosen monotone
-/// link, so the oracle evaluates the null mean in a numerically convenient
-/// canonical coordinate (identity, log, or logit). Every family except fixed-
-/// precision Beta has the weighted response mean as its intercept-only MLE;
-/// Beta uses the exact digamma score root above. Boundary Poisson/Tweedie/NB and
-/// Binomial samples have a genuine zero null deviance and are returned without
-/// fabricating a tiny interior mean.
+/// It is a function of the fitted mean and not of the link, so it is read at the identity,
+/// logarithm or logit of that mean, whichever the family makes convenient. The mean is the weighted
+/// mean of the response, except for the Beta family with a fixed precision, where it is the root of
+/// the digamma score. A Poisson, Tweedie, negative-binomial or binomial sample on the boundary has
+/// the deviance zero.
 pub fn calculate_null_deviance(
     y: ArrayView1<f64>,
     likelihood: &GlmLikelihoodSpec,
@@ -1510,19 +1431,17 @@ pub fn calculate_null_deviance(
     };
     let inverse_link = InverseLink::Standard(link);
     let null_likelihood = match response {
-        ResponseFamily::Gaussian | ResponseFamily::StudentT { .. } => likelihood.clone(),
         ResponseFamily::RoystonParmar => GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
             ResponseFamily::Gaussian,
-            inverse_link.clone(),
+            inverse_link,
         )),
         _ => GlmLikelihoodSpec {
-            spec: LikelihoodSpec::new(response.clone(), inverse_link.clone()),
+            spec: LikelihoodSpec::new(response.clone(), inverse_link),
             scale: likelihood.scale,
         },
     };
     let eta = Array1::from_elem(y.len(), eta_value);
-    let deviance =
-        calculate_deviance_from_eta(y, &eta, &null_likelihood, &inverse_link, priorweights)?;
+    let deviance = calculate_deviance_from_eta(y, &eta, &null_likelihood, priorweights)?;
     if deviance < 0.0 {
         return Err(EstimationError::InvalidInput(format!(
             "intercept-only deviance must be non-negative; got {deviance}"
@@ -1654,7 +1573,6 @@ pub(super) fn log_likelihood_rows(
     y: ArrayView1<f64>,
     eta: &Array1<f64>,
     likelihood: &GlmLikelihoodSpec,
-    inverse_link: &InverseLink,
     priorweights: ArrayView1<f64>,
     log_measure_scale: f64,
 ) -> Result<(Vec<DevianceEtaRow>, Vec<f64>), EstimationError> {
@@ -1665,18 +1583,17 @@ pub(super) fn log_likelihood_rows(
             y[i],
             eta[i],
             likelihood,
-            inverse_link,
             priorweights[i],
             log_measure_scale,
         )?;
-        let response = &likelihood.spec.response;
+        let LikelihoodSpec { response, link } = &likelihood.spec;
         let value = omitted_log_likelihood_row(
             i,
             y[i],
             eta[i],
             priorweights[i],
             response,
-            inverse_link,
+            link,
             deviance,
         )?;
         Ok((deviance, value))
@@ -1684,22 +1601,16 @@ pub(super) fn log_likelihood_rows(
     Ok(rows.into_iter().unzip())
 }
 
-/// Evaluate one exact GLM log-likelihood surface and its linear-predictor
-/// score in a single atomic operation.
+/// The log-likelihood without the constants of the response alone, and its derivative in each
+/// `η_i`.
 ///
-/// The returned value omits response-only normalization constants. This does
-/// not change an HMC target, likelihood ratio, or derivative. `eta_score[i]`
-/// is `d log L / d eta_i` for that same value. The row oracle evaluates a zero
-/// prior-weight row before inspecting its response or predictor, preserves its
-/// contribution as exact zero, and uses log-domain family formulas in
-/// representable tails. On error, `eta_score` is left untouched; parallel row
-/// evaluation is collected in row order so the first invalid row is
-/// deterministic.
+/// A row without weight contributes exactly zero, whatever its response and predictor. A sum of
+/// finite rows below the range of `f64` is `−∞`. On an error `eta_score` keeps its contents, and
+/// the first invalid row is the one reported.
 pub fn eta_log_likelihood_value_and_score_into(
     y: ArrayView1<f64>,
     eta: &Array1<f64>,
     likelihood: &GlmLikelihoodSpec,
-    inverse_link: &InverseLink,
     priorweights: ArrayView1<f64>,
     eta_score: &mut Array1<f64>,
 ) -> Result<f64, EstimationError> {
@@ -1711,9 +1622,10 @@ pub fn eta_log_likelihood_value_and_score_into(
         );
     }
     let log_measure_scale = eta_log_measure_scale(likelihood)?;
-    let (rows, values) =
-        log_likelihood_rows(y, eta, likelihood, inverse_link, priorweights, log_measure_scale)?;
-    let value = stable_finite_signed_sum(&values, "log-likelihood reduction")?;
+    let (rows, values) = log_likelihood_rows(y, eta, likelihood, priorweights, log_measure_scale)?;
+    // Every row is finite, so the sum fails only beyond the range.
+    let value = stable_finite_signed_sum(&values, "log-likelihood reduction")
+        .unwrap_or(f64::NEG_INFINITY);
     for (out, row) in eta_score.iter_mut().zip(&rows) {
         *out = -row.eta_score;
     }
@@ -1724,30 +1636,22 @@ pub(crate) fn calculate_loglikelihood_omitting_constants_from_eta(
     y: ArrayView1<f64>,
     eta: &Array1<f64>,
     likelihood: &GlmLikelihoodSpec,
-    inverse_link: &InverseLink,
     priorweights: ArrayView1<f64>,
 ) -> Result<f64, EstimationError> {
     let log_measure_scale = eta_log_measure_scale(likelihood)?;
-    let (_, values) =
-        log_likelihood_rows(y, eta, likelihood, inverse_link, priorweights, log_measure_scale)?;
+    let (_, values) = log_likelihood_rows(y, eta, likelihood, priorweights, log_measure_scale)?;
     stable_finite_signed_sum(&values, "log-likelihood reduction")
 }
 
-/// Return the data log-kernel carried by a P-IRLS working state.
+/// The log-likelihood kernel of a P-IRLS state.
 ///
-/// A profiled Gaussian has no physical dispersion until the outer REML
-/// objective resolves it from the penalized deviance. Its inner data kernel is
-/// therefore exactly `-D/2`, where `D` is the already-computed conventional
-/// Gaussian deviance (raw weighted RSS). Every likelihood whose scale is
-/// already resolved delegates to the strict eta-space likelihood oracle above.
-/// Keeping these surfaces separate prevents HMC and reporting callers from
-/// silently interpreting `ProfiledGaussian` as unit physical variance, while
-/// also avoiding a duplicate row pass in the Gaussian P-IRLS path.
+/// A profiled Gaussian has no dispersion until the outer criterion takes it from the penalized
+/// deviance, so its kernel is `−D/2` with the weighted residual sum of squares `D`, which is at
+/// hand. This is no likelihood at unit variance, which a sampler or a report would need.
 pub(crate) fn pirls_data_log_kernel_from_eta(
     y: ArrayView1<f64>,
     eta: &Array1<f64>,
     likelihood: &GlmLikelihoodSpec,
-    inverse_link: &InverseLink,
     priorweights: ArrayView1<f64>,
     conventional_deviance: f64,
 ) -> Result<f64, EstimationError> {
@@ -1768,33 +1672,19 @@ pub(crate) fn pirls_data_log_kernel_from_eta(
         }
         Ok(-0.5 * conventional_deviance)
     } else {
-        calculate_loglikelihood_omitting_constants_from_eta(
-            y,
-            eta,
-            likelihood,
-            inverse_link,
-            priorweights,
-        )
+        calculate_loglikelihood_omitting_constants_from_eta(y, eta, likelihood, priorweights)
     }
 }
 
-/// Deviance and data log-kernel from ONE row pass, for a likelihood whose eta
-/// log-measure scale is zero (Bernoulli/binomial, Poisson, NB, Beta, ...).
+/// Deviance and log-kernel from one pass over the rows, for a likelihood whose log-measure scale is
+/// zero (binomial, Poisson, negative-binomial, Beta), where both read the same row.
 ///
-/// `calculate_deviance_from_eta` evaluates each row at log-measure scale zero,
-/// and the log-kernel pass evaluates the same row at
-/// [`eta_log_measure_scale`]. When that scale is zero the two row evaluations
-/// are the same computation, so this pass evaluates it once and feeds both
-/// reductions; each sum runs over the same summands in the same order as the
-/// two-pass path, so both values are bit-identical to it. Returns `None` for a
-/// profiled Gaussian, for Tweedie (whose response validation lives in
-/// `calculate_deviance_from_eta`) and for a non-zero scale; the caller keeps the two-pass
-/// path there.
+/// `None` for a profiled Gaussian, for another scale, and for Tweedie, whose responses
+/// `calculate_deviance_from_eta` validates. The caller then takes the two passes.
 pub(crate) fn unit_measure_deviance_and_log_kernel_from_eta(
     y: ArrayView1<f64>,
     eta: &Array1<f64>,
     likelihood: &GlmLikelihoodSpec,
-    inverse_link: &InverseLink,
     priorweights: ArrayView1<f64>,
 ) -> Result<Option<(f64, f64)>, EstimationError> {
     if matches!(likelihood.spec.response, ResponseFamily::Tweedie { .. })
@@ -1808,8 +1698,7 @@ pub(crate) fn unit_measure_deviance_and_log_kernel_from_eta(
     if eta_log_measure_scale(likelihood)? != 0.0 {
         return Ok(None);
     }
-    let (rows, log_likelihood_rows) =
-        log_likelihood_rows(y, eta, likelihood, inverse_link, priorweights, 0.0)?;
+    let (rows, log_likelihood_rows) = log_likelihood_rows(y, eta, likelihood, priorweights, 0.0)?;
     let half_values: Vec<f64> = rows.iter().map(|row| row.half_deviance).collect();
     let deviance = 2.0 * stable_finite_signed_sum(&half_values, "deviance half-sum")?;
     if !deviance.is_finite() {
@@ -1886,11 +1775,9 @@ fn scaled_log1p_ratio(large: f64, small: f64) -> f64 {
     }
 }
 
-/// Stable continuous-extension `ln C(w, wy)`. The direct three-`lnGamma`
-/// expression loses every digit for a large trial count. When both cells are
-/// large, Stirling is combined symbolically into entropy form; when one cell is
-/// small, a single gamma-ratio evaluation avoids subtracting two O(w log w)
-/// values.
+/// `ln C(w, wy)` for real arguments. The difference of three `lnΓ` loses every digit for a large
+/// trial count. Where both cells are large, Stirling's formula is combined into entropy form; where
+/// one is small, one gamma ratio avoids subtracting two values of `O(w ln w)`.
 #[inline]
 fn binomial_log_coefficient_from_proportion(w: f64, y: f64) -> f64 {
     let k = w * y;
@@ -2047,12 +1934,10 @@ fn full_log_likelihood_row(
     stable_finite_signed_sum(&[omitted, normalizer], "full log-likelihood row")
 }
 
-/// Evaluate the fully normalized likelihood directly on the exact eta-space
-/// deviance geometry. This is the only reporting/ALO likelihood surface: the
-/// fitted value and its pointwise decomposition share one row oracle, zero-
-/// weight rows are dormant before response or eta inspection, invalid rows are
-/// reported deterministically, and no inverse-link round trip can project a
-/// representable eta tail onto a boundary mean.
+/// The fully normalized log-likelihood of each row and their sum, for reports and leave-one-out. It
+/// is read at `η` and not at the mean, which would put a predictor in the tail on the boundary. A
+/// row without weight contributes zero, whatever else it holds, and the first invalid row is the
+/// one reported.
 pub fn evaluate_full_log_likelihood_from_eta(
     y: ArrayView1<'_, f64>,
     eta: ArrayView1<'_, f64>,
@@ -2067,7 +1952,6 @@ pub fn evaluate_full_log_likelihood_from_eta(
             y[row],
             eta[row],
             likelihood,
-            &likelihood.spec.link,
             priorweights[row],
             log_measure_scale,
         )?;
@@ -2109,11 +1993,9 @@ pub fn fitted_log_likelihood(
     Ok((value.total(), Normalization::Full))
 }
 
-/// Exact compound-Poisson–gamma density in log-mean coordinates. A finite work
-/// certificate is part of the contract: an observation whose dominant series
-/// index cannot be enumerated exactly in f64, or whose roundoff-negligible tail
-/// needs more than the explicit term budget, is rejected instead of silently
-/// changing to a saddlepoint likelihood.
+/// The exact density of the compound Poisson-gamma law at a log-mean. A row whose dominant index of
+/// the series is no exact f64, or whose tail needs more terms than the stated number, is refused
+/// and not given to a saddlepoint formula.
 pub(crate) fn tweedie_exact_series_loglik_from_eta(
     row: usize,
     y: f64,
@@ -2331,17 +2213,6 @@ pub(crate) fn tweedie_exact_series_loglik_from_eta(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Piece 5: structured low-rank weight in the inner solve.
-//
-// External Fisher-Rao / behavioral metrics arrive shaped as `W = D + U Vᵀ`
-// with `U, V` tall-skinny (rank r ≪ n). These siblings to the diagonal-W
-// PIRLS kernels add the rank-r correction without touching the existing
-// `compute_xtwx_blas` / `penalized_hessian` call sites used by Piece 1's
-// Newton-direction hooks. The metric is supplied by the caller; this
-// module never estimates a covariance internally.
-//
-// Composition with the existing signed-Gram API:
 
 #[cfg(test)]
 mod tail_geometry_tests {

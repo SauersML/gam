@@ -45,31 +45,26 @@ pub struct PredictInput {
     pub auxiliary_matrix: Option<Array2<f64>>,
 }
 
-/// Where the conditional latent calibration's conditioning span `a(C)` lives
-/// inside a [`PredictInput`] for a given host family (gam#2768).
+/// [`PredictInput::auxiliary_matrix`] of a marginal-slope model, each block if the model has it: the
+/// conditioning span `a` of its score, the covariates a local latent law mixes over, and the
+/// features of a residual repair.
 ///
-/// The fit regressed z on the *marginal-index* design and prediction must
-/// reproduce that exact span — a different set of columns is a different map, and
-/// silently applying it would evaluate a different model from the one that was
-/// fitted. The two marginal-slope hosts package that span differently:
-///
-/// * the Bernoulli predictor's primary design **is** the marginal design;
-/// * the survival predictor's primary design is the q-design
-///   `[time | timewiggle | marginal]`, because q is a function of time as well as
-///   of the covariates. Its marginal-index span is therefore the trailing block,
-///   not the whole design.
-///
-/// Naming that difference here is what lets one predictor serve both without
-/// either guessing. The width is cross-checked against the calibration's own
-/// `basis_ncols` on every application, so a host that names the wrong block is
-/// refused rather than silently mis-conditioned.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LatentConditioningSpan {
-    /// The whole primary design is the conditioning span.
-    PrimaryDesign,
-    /// The conditioning span is the trailing `ncols` columns of the primary
-    /// design.
-    PrimaryDesignTail { ncols: usize },
+/// `a` is a block of its own because it is the marginal design the fit started from (gam#2768). A
+/// search over the length scales of the marginal surface moves the primary design away from it, and
+/// the coefficients were fitted to the score conditioned on the first.
+pub(crate) fn marginal_slope_auxiliary(
+    span: Option<Array2<f64>>,
+    local: Option<Array2<f64>>,
+    residual: Option<Array2<f64>>,
+) -> Result<Option<Array2<f64>>, String> {
+    let blocks = [&span, &local, &residual];
+    let blocks: Vec<_> = blocks.into_iter().flatten().map(|block| block.view()).collect();
+    if blocks.is_empty() {
+        return Ok(None);
+    }
+    ndarray::concatenate(Axis(1), &blocks)
+        .map(Some)
+        .map_err(|error| format!("the auxiliary columns of a marginal-slope model: {error}"))
 }
 
 /// The maps a fit applied to its latent score before any kernel read it: the
@@ -77,8 +72,8 @@ pub enum LatentConditioningSpan {
 /// `ζ = (z − m(a))/√v(a)` (#905, gam#2926) if the fit has one.
 ///
 /// This is the one owner of that composition (gam#3016). The fit computes the
-/// score its kernel is fitted on through it ([`Self::apply_on_span`] on the
-/// training rows, [`Self::calibrate`] wherever the fit applies a calibration it
+/// score its kernel is fitted on through it ([`Self::apply`] on the training
+/// rows, [`Self::calibrate`] wherever the fit applies a calibration it
 /// just estimated), the saved marginal-slope predictor reads its kernel score
 /// through it, and so does `FittedModel::latent_conditional_residual`, which
 /// returns ζ for new rows.
@@ -86,8 +81,6 @@ pub enum LatentConditioningSpan {
 pub(crate) struct FittedLatentScoreMap<'a> {
     pub(crate) normalization: &'a SavedLatentZNormalization,
     pub(crate) conditional: Option<&'a LatentZConditionalCalibration>,
-    /// Where `primary_design` carries the conditioning span `a`.
-    pub(crate) span: LatentConditioningSpan,
 }
 
 /// The normalisation of a score that is already on its fitted scale.
@@ -101,31 +94,15 @@ impl<'a> FittedLatentScoreMap<'a> {
         Self {
             normalization: &IDENTITY_NORMALIZATION,
             conditional: Some(conditional),
-            span: LatentConditioningSpan::PrimaryDesign,
         }
     }
 }
 
 impl FittedLatentScoreMap<'_> {
-    /// The fitted latent score of each row: `z_raw` normalised, then calibrated.
+    /// The fitted latent score of each row: `z_raw` normalised, then calibrated on
+    /// the rows `a_block` of the conditioning span. Only a conditional calibration
+    /// reads them, and it refuses their absence.
     pub(crate) fn apply(
-        &self,
-        z_raw: &Array1<f64>,
-        primary_design: &DesignMatrix,
-        context: &str,
-    ) -> Result<Array1<f64>, EstimationError> {
-        let design = self.conditional.map(|_| primary_design.to_dense());
-        let a_block = design
-            .as_ref()
-            .map(|design| self.conditioning_span(design.view()))
-            .transpose()?;
-        self.apply_on_span(z_raw, a_block, context)
-    }
-
-    /// The fitted latent score of each row with the conditioning span `a`
-    /// already in hand, as the fit has it on its training rows. `a_block` is
-    /// read only by a conditional calibration, which refuses its absence.
-    pub(crate) fn apply_on_span(
         &self,
         z_raw: &Array1<f64>,
         a_block: Option<ArrayView2<'_, f64>>,
@@ -144,15 +121,14 @@ impl FittedLatentScoreMap<'_> {
     /// conditional location-scale calibration.
     pub(crate) fn raw_score_derivative(
         &self,
-        primary_design: &DesignMatrix,
-    ) -> Result<Array1<f64>, EstimationError> {
+        rows: usize,
+        a_block: Option<ArrayView2<'_, f64>>,
+    ) -> Result<Array1<f64>, String> {
         let normalised = 1.0 / self.normalization.sd;
         let Some(cal) = self.conditional else {
-            return Ok(Array1::from_elem(primary_design.nrows(), normalised));
+            return Ok(Array1::from_elem(rows, normalised));
         };
-        let design = primary_design.to_dense();
-        let a_block = self.conditioning_span(design.view())?;
-        Ok(a_block
+        Ok(Self::supplied(a_block)?
             .rows()
             .into_iter()
             .map(|a_row| normalised / cal.conditional_var(a_row).sqrt())
@@ -169,32 +145,14 @@ impl FittedLatentScoreMap<'_> {
         let Some(cal) = self.conditional else {
             return Ok(z.to_owned());
         };
-        let a_block = a_block.ok_or_else(|| {
-            "conditional latent calibration needs its conditioning span a, and none was supplied"
-                .to_string()
-        })?;
-        cal.apply(z, a_block)
+        cal.apply(z, Self::supplied(a_block)?)
     }
 
-    /// The columns of the dense primary design that carry `a`.
-    fn conditioning_span<'d>(
-        &self,
-        design: ArrayView2<'d, f64>,
-    ) -> Result<ArrayView2<'d, f64>, EstimationError> {
-        match self.span {
-            LatentConditioningSpan::PrimaryDesign => Ok(design),
-            LatentConditioningSpan::PrimaryDesignTail { ncols } => {
-                let width = design.ncols();
-                if ncols > width {
-                    return Err(EstimationError::InvalidInput(format!(
-                        "conditional latent calibration names the trailing {ncols} columns of the \
-                         primary design as its conditioning span, but that design has only \
-                         {width} columns"
-                    )));
-                }
-                Ok(design.slice_move(ndarray::s![.., width - ncols..]))
-            }
-        }
+    fn supplied(a_block: Option<ArrayView2<'_, f64>>) -> Result<ArrayView2<'_, f64>, String> {
+        a_block.ok_or_else(|| {
+            "conditional latent calibration needs its conditioning span a, and none was supplied"
+                .to_string()
+        })
     }
 }
 
@@ -374,10 +332,6 @@ pub struct BernoulliMarginalSlopePredictor {
     pub link_deviation_runtime: Option<DeviationRuntime>,
     pub gaussian_frailty_sd: Option<f64>,
     pub latent_z_conditional_calibration: Option<LatentZConditionalCalibration>,
-    /// Which block of [`PredictInput::design`] carries the conditioning span the
-    /// conditional calibration was fit against. Ignored when
-    /// `latent_z_conditional_calibration` is `None`.
-    pub latent_conditioning_span: LatentConditioningSpan,
     /// The residual genetic repair block (gam#2924): the fitted geometry that
     /// replays the joint `(z, r)` anchor, and its coefficients (block 2 of the
     /// fit). `None` is the single-score predictor unchanged. The prediction
@@ -463,8 +417,6 @@ impl FittedModel {
             runtime.score_warp,
             runtime.link_deviation,
             runtime.latent_z_conditional_calibration,
-            // The Bernoulli predictor's primary design IS the marginal design.
-            LatentConditioningSpan::PrimaryDesign,
             runtime.residual_repair,
         )
     }
@@ -527,7 +479,7 @@ impl BernoulliMarginalSlopePredictor {
 
         let latent_z = self.latent_score_map().apply(
             latent_z_raw,
-            &input.design,
+            self.conditioning_span(input)?,
             "saved marginal-slope",
         )?;
         let marginal_eta = input
@@ -651,6 +603,7 @@ impl BernoulliMarginalSlopePredictor {
             residual_geometry: self.residual_repair.as_ref(),
             residual_beta: self.beta_residual.as_ref(),
             residual_features: residual_features.as_ref(),
+            conditioning: self.conditioning_span(input)?,
         })
         .map_err(EstimationError::InvalidInput)
     }
@@ -660,7 +613,6 @@ impl BernoulliMarginalSlopePredictor {
         FittedLatentScoreMap {
             normalization: &self.latent_z_normalization,
             conditional: self.latent_z_conditional_calibration.as_ref(),
-            span: self.latent_conditioning_span,
         }
     }
 
@@ -720,8 +672,38 @@ impl BernoulliMarginalSlopePredictor {
         }
     }
 
+    /// How many columns the conditioning span `a` has, if the calibration of the score or the
+    /// covariance of a residual repair is a function of it. The fit gave both the same span.
+    pub(crate) fn conditioning_width(&self) -> Option<usize> {
+        let residual = self.residual_repair.as_ref();
+        let covariance = residual.and_then(|geometry| geometry.conditional_covariance.as_ref());
+        self.latent_z_conditional_calibration
+            .as_ref()
+            .map(|calibration| calibration.basis_ncols)
+            .or(covariance.map(|covariance| covariance.basis_ncols))
+    }
+
+    /// The conditioning span `a` of a prediction input: the leading block of `auxiliary_matrix`
+    /// ([`marginal_slope_auxiliary`]).
+    fn conditioning_span<'a>(
+        &self,
+        input: &'a PredictInput,
+    ) -> Result<Option<ArrayView2<'a, f64>>, EstimationError> {
+        let Some(width) = self.conditioning_width() else {
+            return Ok(None);
+        };
+        let columns = input.auxiliary_matrix.as_ref().filter(|matrix| matrix.ncols() >= width);
+        let columns = columns.ok_or_else(|| {
+            EstimationError::InvalidInput(format!(
+                "marginal-slope prediction requires the {width} columns its latent score was \
+                 conditioned on"
+            ))
+        })?;
+        Ok(Some(columns.slice(s![.., ..width])))
+    }
+
     /// The residual repair features of a prediction input: the trailing block of
-    /// `auxiliary_matrix`, after any local-empirical conditioning columns.
+    /// `auxiliary_matrix`.
     fn residual_feature_view<'a>(
         &self,
         input: &'a PredictInput,
@@ -744,19 +726,20 @@ impl BernoulliMarginalSlopePredictor {
         Ok(matrix.slice(ndarray::s![.., matrix.ncols() - width..]))
     }
 
-    /// The local-empirical conditioning columns of `auxiliary_matrix`: its
-    /// leading block, followed by the residual repair features when a block is
-    /// present.
+    /// The covariates a local latent law mixes over: the columns of `auxiliary_matrix` between the
+    /// conditioning span and the residual repair features.
     fn local_conditioning_view<'a>(
         &self,
         input: &'a PredictInput,
     ) -> Option<ndarray::ArrayView2<'a, f64>> {
         let matrix = input.auxiliary_matrix.as_ref()?;
-        let residual_width = self
+        let span = self.conditioning_width().unwrap_or(0);
+        let residual = self
             .residual_repair
             .as_ref()
             .map_or(0, crate::bms::ResidualRepairGeometry::width);
-        Some(matrix.slice(ndarray::s![.., ..matrix.ncols().saturating_sub(residual_width)]))
+        let local = matrix.ncols().checked_sub(span + residual)?;
+        Some(matrix.slice(s![.., span..span + local]))
     }
 
     /// The residual block's slice of a flat coefficient vector: after the
@@ -785,7 +768,7 @@ impl BernoulliMarginalSlopePredictor {
     /// respect to every coefficient: `η = c·q + s(g z + βᵀr)` with the anchor
     /// `c = √(1 + s² b̃ᵀ Σ(a) b̃)` replayed from the saved joint covariance —
     /// the pooled matrix, or the conditional model evaluated on the prediction
-    /// rows' marginal design. Plug-in and posterior-mean prediction both read
+    /// rows' conditioning span. Plug-in and posterior-mean prediction both read
     /// this one function; the coefficient-uncertainty integration of the
     /// posterior mean therefore carries `∂η/∂β` through the anchor, not only
     /// through the linear read `s·r`.
@@ -812,14 +795,8 @@ impl BernoulliMarginalSlopePredictor {
         }
         let beta_residual = self.residual_theta_slice(theta)?;
         let beta_residual = beta_residual.to_vec();
-        // The joint covariance field on the prediction rows: pooled, or the
-        // conditional model on the marginal-index span exactly as at fit time.
-        let a_block = input
-            .design
-            .try_to_dense_arc("bernoulli marginal-slope residual repair conditioning span")
-            .map_err(EstimationError::InvalidInput)?;
         let field = geometry
-            .covariance_field(a_block.view())
+            .covariance_field(self.conditioning_span(input)?)
             .map_err(EstimationError::InvalidInput)?;
         let scale = self.probit_frailty_scale();
         let marginal_dim = self.beta_marginal.len();
@@ -909,7 +886,6 @@ impl BernoulliMarginalSlopePredictor {
         score_warp_runtime: Option<DeviationRuntime>,
         link_deviation_runtime: Option<DeviationRuntime>,
         latent_z_conditional_calibration: Option<crate::bms::LatentZConditionalCalibration>,
-        latent_conditioning_span: LatentConditioningSpan,
         residual_repair: Option<crate::bms::ResidualRepairGeometry>,
     ) -> Result<Self, String> {
         let gaussian_frailty_sd = frailty.fixed_gaussian_shift_sd()?;
@@ -1006,7 +982,6 @@ impl BernoulliMarginalSlopePredictor {
             link_deviation_runtime,
             gaussian_frailty_sd,
             latent_z_conditional_calibration,
-            latent_conditioning_span,
             residual_repair,
             beta_residual,
         })
@@ -1131,7 +1106,7 @@ impl BernoulliMarginalSlopePredictor {
     ) -> Result<FlexibleRow, String> {
         let intercept = self.flexible_intercept(index, law, q)?;
         let sign = if q >= 0.0 { -1.0 } else { 1.0 };
-        let [log_tail, tail_by_a, _, tail_by_b, _] = index.log_tail(law, intercept, sign)?;
+        let [log_tail, tail_by_a, .., tail_by_b, _] = index.log_tail(law, intercept, sign)?;
         let [value, by_a, by_b] = index.at(intercept, z);
         let by_tail = by_a / tail_by_a;
         let (_, mills) = signed_probit_logcdf_and_mills_ratio(sign * q);
@@ -1384,8 +1359,11 @@ impl BernoulliMarginalSlopePredictor {
                 self.z_column
             ))
         })?;
-        self.latent_score_map()
-            .apply(z_raw, &input.design, "bernoulli marginal-slope prediction")
+        self.latent_score_map().apply(
+            z_raw,
+            self.conditioning_span(input)?,
+            "bernoulli marginal-slope prediction",
+        )
     }
 
     /// The two primaries the anchored kernel is a function of, at `theta`:
@@ -1461,7 +1439,8 @@ impl BernoulliMarginalSlopePredictor {
         let z = self.prediction_latent_z(input)?;
         let z_per_raw_score = self
             .latent_score_map()
-            .raw_score_derivative(&input.design)?;
+            .raw_score_derivative(z.len(), self.conditioning_span(input)?)
+            .map_err(EstimationError::InvalidInput)?;
         let probit_scale = self.probit_frailty_scale();
         (0..z.len())
             .into_par_iter()

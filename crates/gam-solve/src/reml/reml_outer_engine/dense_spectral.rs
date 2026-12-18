@@ -1,5 +1,4 @@
 use super::*;
-use gam_linalg::matrix::DenseDesignOperator;
 
 // ════ The Hessian as its eigenpairs
 
@@ -203,9 +202,7 @@ impl DenseSpectralOperator {
         let epsilon = if mode == PseudoLogdetMode::PositiveDefinite {
             0.0
         } else {
-            spectral_epsilon(eigenvalues.as_slice().ok_or_else(|| {
-                "dense spectral pseudo-logdet: the eigenvalue array is not contiguous".to_string()
-            })?)
+            spectral_epsilon(n)
         };
 
         // Which eigenpairs count in the log-determinant, every trace and every solve.
@@ -988,15 +985,9 @@ impl HessianFactorization for DenseSpectralOperator {
     }
 
     fn xt_logdet_kernel_x_diagonal(&self, x: &DesignMatrix) -> Array1<f64> {
-        // `h^G_i = ‖(X G)_{i,:}‖²` with `G_ε = G Gᵀ`, `G = self.g_factor`. The product `X G` is the
-        // largest cost at many rows, so it goes through faer's parallel kernel, in chunks of rows:
-        // an operator-backed design is never written out.
-        let n = x.nrows();
-        let p = x.ncols();
-        let rank = self.g_factor.ncols();
-        let mut h = Array1::<f64>::zeros(n);
-        if n == 0 || p == 0 || rank == 0 {
-            return h;
+        // `h^G_i = ‖(X G)_{i,:}‖²` with `G_ε = G Gᵀ`, `G = self.g_factor`.
+        if x.nrows() == 0 || x.ncols() == 0 || self.g_factor.ncols() == 0 {
+            return Array1::zeros(x.nrows());
         }
         // Issue #922: offload this n-dependent pass to the device pool when a
         // GPU was probed and n·p² clears the dispatch floor. The result is the
@@ -1009,15 +1000,7 @@ impl HessianFactorization for DenseSpectralOperator {
         {
             return gpu;
         }
-        if let Some(energy) = x.structured_row_energy(self.g_factor.view()) {
-            return energy;
-        }
-        for_each_projected_row_chunk(x, &self.g_factor, |_, xg, start| {
-            for (local, row) in xg.outer_iter().enumerate() {
-                h[start + local] = row.iter().map(|v| v * v).sum();
-            }
-        });
-        h
+        row_energies(x, &self.g_factor, None)
     }
 
     fn trace_logdet_block_root(

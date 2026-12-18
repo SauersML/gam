@@ -699,7 +699,7 @@ impl SurvivalLocationScaleFamily {
     /// How many shape parameters the inverse link has, when `axis` can be a hyper axis of
     /// the joint fit; `None` when it has none.
     fn link_shape_axes(&self, axis: usize) -> Result<Option<usize>, String> {
-        let axes = self.link_param_axis_count()?;
+        let axes = self.link_param_axis_count();
         if axes == 0 {
             return Ok(None);
         }

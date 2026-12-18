@@ -137,7 +137,7 @@ data set its size and its smoothness.
 | --- | --- | --- |
 | `k` | from the data | Number of basis functions. |
 | `knots` | from the data | Number of interior knots, or their positions `[1, 2, 5]`. Not together with `k`. |
-| `knot_placement` | where the rows are | `uniform` or `quantile`. Without it, a size from the data puts each knot into the interval with the most different values, or takes even knots where fewer of them do as well; a size you give, or a `domain`, has even knots. |
+| `knot_placement` | where the rows are | `uniform` or `quantile`. Without it the knots go where the rows are. A curve that also bends where rows are few gets even knots instead, if the data show that these fit better. The number you give stays the same. With a `domain`, or with more knots than `x` has values, they are even. |
 | `degree` | 3 | Degree of the spline. |
 | `penalty_order` | 2 | Which derivative is penalized: 1 for slope, 2 for curvature. |
 | `double_penalty` | `true` | Lets the whole term shrink to zero. |
@@ -206,8 +206,8 @@ true curve:
 
 If your curve may have a step or a corner, take the interval from the same model without
 `shape=`. Where the data contradict the shape, compare the intervals with the closest
-curve that has it: they held 88% to 97% of that one, and 63% with a Gamma response. A
-better method is being tested ([#4633](https://github.com/SauersML/gam/issues/4633)).
+curve that has it. A better method is being tested
+([#4633](https://github.com/SauersML/gam/issues/4633)).
 
 Shapes, bounds on a slope and `bounded` hold in standard fits only. A fit with
 `noise_formula`, a survival response, a marginal slope, a transformation or a link

@@ -3,7 +3,7 @@
 
 use super::{
     CandidateEvaluation, ExportedLaplaceCurvature, HessianCurvatureKind, PirlsAcceptedStateCacheKey,
-    PirlsStatus, WorkingModel, WorkingModelIterationInfo,
+    PirlsStatus, WorkingModel,
     WorkingModelPirlsOptions, WorkingModelPirlsResult, WorkingState,
     add_scaled_diagonal,
     compute_constraint_kkt_diagnostics, compute_lm_d2, constraint_geometry_is_certified,
@@ -446,12 +446,11 @@ fn certify_definite_at_mode(state: &WorkingState) -> Result<(), (f64, f64)> {
     }
 }
 
-/// Minimize the penalized objective from `beta`. `iteration_callback` hears of each accepted step.
+/// Minimize the penalized objective from `beta`.
 pub fn runworking_model_pirls<M>(
     model: &mut M,
     mut beta: Coefficients,
     options: &WorkingModelPirlsOptions,
-    mut iteration_callback: Option<&mut dyn FnMut(&WorkingModelIterationInfo)>,
 ) -> Result<WorkingModelPirlsResult, EstimationError>
 where
     M: WorkingModel + ?Sized,
@@ -475,22 +474,15 @@ where
         match err {
             EstimationError::LinearSystemSolveFailed(_)
             | EstimationError::HessianNotPositiveDefinite { .. } => true,
-            // A trial outside the link's domain is infeasible: it is damped, and neither projected
-            // nor the end of the fit.
-            EstimationError::InverseLinkDomainViolation { .. }
-            | EstimationError::PirlsRowGeometryUnrepresentable { .. } => true,
             EstimationError::InvalidInput(message) => {
                 let message = message.to_ascii_lowercase();
                 message.contains("nan")
                     || message.contains("non-finite")
                     || message.contains("infinite")
                     || message.contains("overflow")
-                    || message.contains("exceeds f64 range")
             }
-            // A trial at which the likelihood does not exist, such as a cumulative hazard that
-            // falls. More damping leads back.
-            EstimationError::ParameterConstraintViolation(_) => true,
-            _ => false,
+            // More damping leads back to where the likelihood has a value.
+            _ => err.is_outside_the_likelihood(),
         }
     }
     /// Where the trial left the link's domain, or `None` for any other failure.
@@ -561,7 +553,6 @@ where
     }
     let mut lastgradient_norm = f64::INFINITY;
     let mut last_deviance_change = f64::INFINITY;
-    let mut last_step_size = 0.0;
     let mut last_step_halving = 0usize;
     // The gain ratio of the last accepted step, for `final_accept_rho`.
     let mut last_iter_accept_rho: Option<f64> = None;
@@ -919,19 +910,14 @@ where
                         let candidategrad_norm = stationarity_norm(&accepted_state.gradient, &beta);
                         let deviance_change = actual_reduction;
 
-                        if let Some(observe) = iteration_callback.as_deref_mut() {
-                            observe(&WorkingModelIterationInfo {
-                                iteration: iter,
-                                deviance: accepted_state.deviance,
-                                gradient_norm: candidategrad_norm,
-                                step_size: 1.0,
-                                step_halving: attempts,
-                            });
-                        }
+                        log::trace!(
+                            "[PIRLS] iter {iter:>3} | deviance {:.6e} | |grad| \
+                             {candidategrad_norm:.3e} | trials {attempts}",
+                            accepted_state.deviance
+                        );
 
                         lastgradient_norm = candidategrad_norm;
                         last_deviance_change = deviance_change;
-                        last_step_size = 1.0;
                         last_step_halving = attempts;
                         max_abs_eta = accepted_state
                             .eta
@@ -1321,12 +1307,18 @@ where
             let polish_dev_scale = model.penalized_deviance_scale()?;
             let obj_before = penalizedobjective(&state, polish_dev_scale);
             let obj_after = penalizedobjective(&polished_state, polish_dev_scale);
-            // "Did not increase" is judged at the resolution of the two
-            // evaluations: each carries its own rounding band, so an increase
-            // inside their sum is arithmetic, not overshoot (#2469).
+            // Two bounds on the rise. The difference of the values is one, up to their rounding,
+            // and that exceeds their bands where a predictor is a small difference of large
+            // products. The slope left at the end of the step is the other and takes no such
+            // difference: the Hessian is positive definite, so the objective is convex along the
+            // step and rises by at most `g₁·d`. One event in 50 rows has a predictor of 44,345. A
+            // step that shrank the gradient 44 times and lowered the objective by 5e-16 was
+            // refused there, because the values had risen by 2e-15.
+            let rise =
+                (obj_after - obj_before).min(polished_state.gradient.dot(&direction));
             let objective_ok = obj_before.is_finite()
                 && obj_after.is_finite()
-                && obj_after - obj_before
+                && rise
                     <= penalized_objective_rounding_band(&state, polish_dev_scale)
                         + penalized_objective_rounding_band(&polished_state, polish_dev_scale);
             let resolvable_decrease = obj_before - obj_after
@@ -1546,7 +1538,6 @@ where
         iterations,
         lastgradient_norm,
         last_deviance_change,
-        last_step_size,
         last_step_halving,
         max_abs_eta,
         min_penalized_deviance,

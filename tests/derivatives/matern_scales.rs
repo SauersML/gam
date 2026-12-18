@@ -15,9 +15,9 @@
 //! into `(ℓ, η)` as the search does, and rebuilds.
 
 use gam::terms::basis::{
-    AnisoBasisPsiDerivatives, BasisBuildResult, BasisWorkspace, CenterStrategy, MaternBasisSpec,
+    AnisoBasisPsiDerivatives, BasisBuildResult, CenterStrategy, MaternBasisSpec,
     MaternLengthScale, MaternNu, build_matern_basis_log_kappa_aniso_derivatives,
-    build_matern_basiswithworkspace,
+    build_matern_basis,
 };
 use ndarray::{Array2, array};
 
@@ -65,9 +65,7 @@ impl Fixture {
     fn moved(&self, axis: usize, step: f64) -> BasisBuildResult {
         let mut psi = PSI;
         psi[axis] += step;
-        let workspace = &mut BasisWorkspace::default();
-        build_matern_basiswithworkspace(self.data.view(), &self.spec(psi), workspace)
-            .expect("anisotropic basis")
+        build_matern_basis(self.data.view(), &self.spec(psi)).expect("anisotropic basis")
     }
 }
 

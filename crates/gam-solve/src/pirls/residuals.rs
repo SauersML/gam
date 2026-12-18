@@ -120,7 +120,6 @@ pub fn glm_residuals(
     eta: ArrayView1<f64>,
     prior_weights: ArrayView1<f64>,
     likelihood: &GlmLikelihoodSpec,
-    inverse_link: &InverseLink,
     kind: ResidualKind,
 ) -> Result<Array1<f64>, EstimationError> {
     if y.len() != eta.len() || prior_weights.len() != eta.len() {
@@ -134,11 +133,11 @@ pub fn glm_residuals(
     likelihood
         .resolved_scale()
         .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-    let response = &likelihood.spec.response;
+    let LikelihoodSpec { response, link } = &likelihood.spec;
     let mut out = Array1::<f64>::zeros(eta.len());
     for i in 0..eta.len() {
-        let (mu, dmu_deta) = inverse_link_mu_d1_for_inverse_link(inverse_link, eta[i])?;
-        let one_minus_mu = inverse_link_complement_for_inverse_link(inverse_link, eta[i], mu);
+        let (mu, dmu_deta) = inverse_link_mu_d1_for_inverse_link(link, eta[i])?;
+        let one_minus_mu = inverse_link_complement_for_inverse_link(link, eta[i], mu);
         let raw = raw_residual(response, y[i], mu, one_minus_mu);
         let variance = unit_variance(likelihood, mu, one_minus_mu)?;
         let value = match kind {
@@ -150,7 +149,6 @@ pub fn glm_residuals(
                     y[i],
                     eta[i],
                     likelihood,
-                    inverse_link,
                     prior_weights[i],
                     0.0,
                 )?;

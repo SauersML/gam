@@ -3,7 +3,7 @@ use crate::estimate::EstimationError;
 use crate::estimate::reml::penalized_root::PenalizedRoot;
 use gam_linalg::matrix::{DesignMatrix, ReparamOperator, SignedWeightsView, SymmetricMatrix};
 use gam_problem::LinearInequalityConstraints;
-use gam_problem::{Coefficients, GlmLikelihoodSpec, InverseLink, LinearPredictor};
+use gam_problem::{Coefficients, GlmLikelihoodSpec, LinearPredictor};
 use gam_terms::construction::ReparamResult;
 use ndarray::{ArcArray1, Array1, Array2, ArrayView1};
 use serde::{Deserialize, Serialize};
@@ -179,16 +179,6 @@ pub fn array1_l2_norm(v: &Array1<f64>) -> f64 {
     v.iter().map(|x| x * x).sum::<f64>().sqrt()
 }
 
-/// Per-iteration PIRLS diagnostic info reported to the callback.
-#[derive(Clone, Debug)]
-pub struct WorkingModelIterationInfo {
-    pub iteration: usize,
-    pub deviance: f64,
-    pub gradient_norm: f64,
-    pub step_size: f64,
-    pub step_halving: usize,
-}
-
 /// Result of the inner `runworking_model_pirls` loop.
 #[derive(Clone)]
 pub struct WorkingModelPirlsResult {
@@ -198,7 +188,6 @@ pub struct WorkingModelPirlsResult {
     pub iterations: usize,
     pub lastgradient_norm: f64,
     pub last_deviance_change: f64,
-    pub last_step_size: f64,
     pub last_step_halving: usize,
     pub max_abs_eta: f64,
     pub constraint_kkt: Option<ConstraintKktDiagnostics>,
@@ -231,17 +220,6 @@ pub enum PirlsStatus {
 }
 
 impl PirlsStatus {
-    /// Whether the inner loop concluded without producing a usable mode.
-    /// Both the iteration-cap and LM-exhausted exits should be treated the
-    /// same by callers that just want to know "did we get a valid solution?".
-    #[inline]
-    pub(crate) const fn is_failed_max_iterations(self) -> bool {
-        matches!(
-            self,
-            PirlsStatus::MaxIterationsReached | PirlsStatus::LmStepSearchExhausted
-        )
-    }
-
     /// Short human-readable label for reports and diagnostics. Stable text
     /// (not the `Debug` rendering) so report output does not silently change if
     /// the variant identifiers are ever renamed.
@@ -433,7 +411,6 @@ impl PirlsResult {
         y: ArrayView1<'_, f64>,
         priorweights: ArrayView1<'_, f64>,
         offset: ArrayView1<'_, f64>,
-        inverse_link: &InverseLink,
     ) -> Result<Self, EstimationError> {
         if !self.cache_compacted {
             return Ok(self.clone());
@@ -448,7 +425,6 @@ impl PirlsResult {
         ) = if self.hessian_curvature == HessianCurvatureKind::Observed {
             let (fw, sc, sd) = compute_observed_hessian_curvature_arrays(
                 &self.likelihood,
-                inverse_link,
                 &final_eta_owned,
                 y,
                 priorweights,
@@ -457,7 +433,6 @@ impl PirlsResult {
         } else {
             let (c, d) = computeworkingweight_derivatives_from_eta(
                 &self.likelihood,
-                inverse_link,
                 y,
                 &final_eta_owned,
                 priorweights,

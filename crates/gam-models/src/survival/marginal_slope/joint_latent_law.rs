@@ -203,8 +203,8 @@ pub(crate) enum JointLawAtRows {
 }
 
 impl JointLawAtRows {
-    /// The index and its time rate at `[q, q']` for the scores `z` of `row`. `workspace` is made on
-    /// the first call and can serve every later one on the same law.
+    /// The index and its time rate at `[q, q']` for the scores `z` of `row`: `α(q, r) + rᵀz` and
+    /// `α_q(q, r)·q'` with `r` the slopes times `probit_scale`, `α` the anchor the fit's rows solve.
     pub(crate) fn index_and_rate(
         &self,
         row: usize,
@@ -212,26 +212,17 @@ impl JointLawAtRows {
         slopes: &[f64],
         z: &[f64],
         probit_scale: f64,
-        workspace: &mut Option<JointAnchorRowWorkspace>,
     ) -> Result<(f64, f64), String> {
-        match self {
+        let slopes: Vec<f64> = slopes.iter().map(|slope| probit_scale * slope).collect();
+        let AnchorRoot { alpha, a_q } = match self {
             Self::Normal(covariance) => {
-                let variance = covariance.at_row(row).quadratic_form(slopes)?;
-                let scale = (1.0 + probit_scale * probit_scale * variance).sqrt();
-                let drive: f64 = slopes.iter().zip(z).map(|(slope, score)| slope * score).sum();
-                Ok((q * scale + probit_scale * drive, q_rate * scale))
+                let scale = (1.0 + covariance.at_row(row).quadratic_form(&slopes)?).sqrt();
+                AnchorRoot { alpha: q * scale, a_q: scale }
             }
-            Self::Finite(law) => joint_anchored_index_and_rate(
-                row,
-                q,
-                q_rate,
-                slopes,
-                z,
-                probit_scale,
-                law,
-                workspace.get_or_insert_with(|| JointAnchorRowWorkspace::new(law)),
-            ),
-        }
+            Self::Finite(law) => law.anchor(row, q, &slopes)?,
+        };
+        let drive: f64 = slopes.iter().zip(z).map(|(slope, score)| slope * score).sum();
+        Ok((alpha + drive, a_q * q_rate))
     }
 }
 
@@ -509,30 +500,41 @@ impl JointLatentLawRuntime {
         Ok(())
     }
 
-    /// The law of the drive `slopesᵀu + shift` at `row`.
+    /// The drive `slopesᵀu_m + shift` at each node of the law at `row`, as
+    /// `(slopesᵀμ + shift) + (L(a_row)ᵀ·slopes)ᵀε_m`.
+    fn drive(&self, row: usize, slopes: &[f64], shift: f64) -> Result<Vec<f64>, String> {
+        let k = self.score_dim;
+        let factor = self.factor(row)?;
+        let dot = |left: &[f64], right: &[f64]| -> f64 {
+            left.iter().zip(right).map(|(left, right)| left * right).sum()
+        };
+        let along: Vec<f64> = (0..k)
+            .map(|i| (i..k).map(|j| slopes[j] * factor[j * k + i]).sum())
+            .collect();
+        let shift = shift + dot(slopes, &self.score_mean);
+        let nodes = self.residual_nodes.chunks_exact(k);
+        Ok(nodes.map(|residual| shift + dot(&along, residual)).collect())
+    }
+
+    /// The law of [`Self::drive`].
     pub(crate) fn drive_law(
         &self,
         row: usize,
         slopes: &[f64],
         shift: f64,
     ) -> Result<crate::bms::EmpiricalZGrid, String> {
-        let mut nodes = vec![0.0; self.node_count * self.score_dim];
-        self.row_nodes_into(row, &mut nodes)?;
         Ok(crate::bms::EmpiricalZGrid {
-            nodes: nodes
-                .chunks_exact(self.score_dim)
-                .map(|node| shift + slopes.iter().zip(node).map(|(r, u)| r * u).sum::<f64>())
-                .collect(),
+            nodes: self.drive(row, slopes, shift)?,
             weights: self.weights.clone(),
         })
     }
 
     /// The anchor at the marginal index `q` on the law at `row`: the root `α` of
-    /// `Σ_m w_m Φ(−(α + slopesᵀu_m)) = Φ(−q)`.
-    pub(crate) fn anchor(&self, row: usize, q: f64, slopes: &[f64]) -> Result<f64, String> {
-        let drive = self.drive_law(row, slopes, 0.0)?;
+    /// `Σ_m w_m Φ(−(α + slopesᵀu_m)) = Φ(−q)`, and `α_q`.
+    pub(crate) fn anchor(&self, row: usize, q: f64, slopes: &[f64]) -> Result<AnchorRoot, String> {
+        let drive = self.drive(row, slopes, 0.0)?;
         let mut standardized = vec![0.0; self.node_count];
-        joint_anchor_root(q, &drive.nodes, &self.weights, &self.log_weights, &mut standardized)
+        joint_anchor_root(q, &drive, &self.weights, &self.log_weights, &mut standardized)
     }
 }
 
@@ -1352,7 +1354,7 @@ pub(crate) fn joint_anchor_into(
         ));
     }
     // A degenerate drive puts every node at `m̄`, where `Φ(−(α + m̄)) = Φ(−q)`.
-    let alpha = joint_anchor_root(q, drive, weights, log_weights, standardized)?;
+    let alpha = joint_anchor_root(q, drive, weights, log_weights, standardized)?.alpha;
     joint_anchor_formulas(alpha, q, nodes, drive, log_weights, moments, out)
 }
 
@@ -1792,75 +1794,16 @@ pub(crate) fn anchored_pullback<S: AnchorScalar>(
     }
 }
 
-/// The saved model's index and its time rate at one `(row, t)` cell:
-/// `η = α(q, r) + rᵀz` and `η′ = α_q(q, r)·q̇`, with `r = s_f·g` on the row's
-/// transported joint law. The same anchor the fit's row program solves, and no
-/// likelihood around it.
-pub(crate) fn joint_anchored_index_and_rate(
-    row: usize,
-    q: f64,
-    qd: f64,
-    slopes: &[f64],
-    z: &[f64],
-    probit_scale: f64,
-    law: &JointLatentLawRuntime,
-    workspace: &mut JointAnchorRowWorkspace,
-) -> Result<(f64, f64), String> {
-    let k = law.score_dim();
-    if slopes.len() != k || z.len() != k || workspace.score_dim != k {
-        return Err(format!(
-            "survival marginal-slope joint anchored prediction dimension mismatch: slopes={}, \
-             z={}, law K={k}",
-            slopes.len(),
-            z.len()
-        ));
-    }
-    if !(q.is_finite() && qd.is_finite() && probit_scale.is_finite() && probit_scale > 0.0)
-        || slopes.iter().chain(z.iter()).any(|value| !value.is_finite())
-    {
-        return Err(format!(
-            "survival marginal-slope joint anchored prediction needs finite inputs at row {row}: \
-             q={q}, q'={qd}, probit scale={probit_scale}"
-        ));
-    }
-    law.row_nodes_into(row, &mut workspace.nodes)?;
-    let mut linear_dot = 0.0;
-    for i in 0..k {
-        linear_dot += slopes[i] * z[i];
-    }
-    for m in 0..law.node_count() {
-        let mut value = 0.0;
-        for i in 0..k {
-            value += slopes[i] * workspace.nodes[m * k + i];
-        }
-        workspace.drive[m] = probit_scale * value;
-    }
-    joint_anchor_into(
-        q,
-        &workspace.nodes,
-        &workspace.drive,
-        &law.weights,
-        &law.log_weights,
-        &mut workspace.standardized,
-        &mut workspace.moments,
-        &mut workspace.exit,
-    )?;
-    Ok((
-        workspace.exit.alpha + probit_scale * linear_dot,
-        workspace.exit.a_q * qd,
-    ))
-}
-
 /// The anchor of the drive law `{d_m, w_m}` at `q`: the root of
 /// `Σ_m w_m Φ(−(α + d_m)) = Φ(−q)`, solved on the standardised drive whose
-/// Gaussian seed is the drive closed form.
+/// Gaussian seed is the drive closed form, and its rate `α_q`.
 pub(crate) fn joint_anchor_root(
     q: f64,
     drive: &[f64],
     weights: &[f64],
     log_weights: &[f64],
     standardized: &mut [f64],
-) -> Result<f64, String> {
+) -> Result<AnchorRoot, String> {
     let m_count = drive.len();
     if weights.len() != m_count || log_weights.len() != m_count || standardized.len() != m_count {
         return Err(format!(
@@ -1875,11 +1818,11 @@ pub(crate) fn joint_anchor_root(
         .map(|(d, w)| w * (d - mean) * (d - mean))
         .sum::<f64>()
         .sqrt();
-    let alpha = if spread > 0.0 && spread.is_finite() {
+    let root = if spread > 0.0 && spread.is_finite() {
         for m in 0..m_count {
             standardized[m] = (drive[m] - mean) / spread;
         }
-        solve_anchor(
+        let root = solve_anchor_root(
             q,
             spread,
             AnchorGrid {
@@ -1887,16 +1830,17 @@ pub(crate) fn joint_anchor_root(
                 weights,
                 log_weights,
             },
-        )? - mean
+        )?;
+        AnchorRoot { alpha: root.alpha - mean, ..root }
     } else {
-        q - mean
+        AnchorRoot { alpha: q - mean, a_q: 1.0 }
     };
-    if !alpha.is_finite() {
+    if !root.alpha.is_finite() {
         return Err(format!(
             "survival marginal-slope joint anchor is not finite at q={q}"
         ));
     }
-    Ok(alpha)
+    Ok(root)
 }
 
 // ── The directional derivatives of the per-score row Hessian ────────────────
@@ -2382,7 +2326,8 @@ impl<'f, S: AnchorScalar> PerScoreLane<'f, S> {
                     &law.weights,
                     &law.log_weights,
                     &mut self.standardized,
-                )?;
+                )?
+                .alpha;
             }
         } else if family.score_covariance.is_conditional() {
             self.covariance = family.score_covariance.at_row(row).to_dense();
@@ -2469,6 +2414,73 @@ impl SurvivalMarginalSlopeFamily {
             |left, right| Ok(left + right),
         )?;
         Ok(sum.unwrap_or_else(|| Array2::<f64>::zeros((total, total))))
+    }
+
+    /// `{vec(Uᵀ D_β H[e_a] U)}` over the coefficients `a`, one per row, for `U = basis`; with
+    /// `fixed = [u]` it is `{vec(Uᵀ D²_β H[u, e_a] U)}`.
+    ///
+    /// A row's primaries are `J β`, so its share is `Σ_c J_ca (JU)ᵀ T_c (JU)` with `T_c` the
+    /// derivative of its Hessian along primary `c`. It is evaluated `3 + K` times, however many
+    /// coefficients there are, and the sum over `c` is one matrix product for a block of rows.
+    pub(crate) fn per_score_axes_within<const D: usize, S: DirectionalScalar<D>>(
+        &self,
+        block_states: &[ParameterBlockState],
+        fixed: &[&Array1<f64>],
+        basis: ArrayView2<'_, f64>,
+    ) -> Result<Array2<f64>, String> {
+        let total = block_slices(self, block_states).total;
+        if fixed.len() + 1 != D
+            || basis.nrows() != total
+            || fixed.iter().any(|direction| direction.len() != total)
+        {
+            return Err(format!(
+                "survival marginal-slope per-score axes of order {D}: {} fixed directions and a \
+                 basis of {} rows for {total} coefficients",
+                fixed.len(),
+                basis.nrows()
+            ));
+        }
+        let primaries = Array2::<f64>::eye(3 + self.score_dim());
+        let dimension = primaries.nrows();
+        let width = basis.ncols();
+        let half = width * (width + 1) / 2;
+        let upper = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold_by_work(
+            self.n,
+            dimension,
+            |range| -> Result<Array2<f64>, String> {
+                let mut jacobians = Array2::<f64>::zeros((range.len() * dimension, total));
+                let mut weighted = Array2::<f64>::zeros((range.len() * dimension, half));
+                let mut lines = weighted.rows_mut().into_iter();
+                let mut lane = PerScoreLane::<S>::new(self, block_states)?;
+                let blocks = jacobians.axis_chunks_iter_mut(Axis(0), dimension);
+                for (row, mut block) in range.zip(blocks) {
+                    lane.load(row)?;
+                    block.assign(&lane.jacobian);
+                    let along: Vec<_> = fixed.iter().map(|u| lane.jacobian.dot(*u)).collect();
+                    let within = lane.jacobian.dot(&basis);
+                    for (primary, mut line) in primaries.rows().into_iter().zip(lines.by_ref()) {
+                        let directions: [ArrayView1<'_, f64>; D] = std::array::from_fn(|slot| {
+                            along.get(slot).map_or(primary, |along| along.view())
+                        });
+                        lane.derive(directions)?;
+                        let bent = lane.derivative.hessian().dot(&within);
+                        let mut end = 0;
+                        for s in 0..width {
+                            let start = end;
+                            end += width - s;
+                            let mut entries = line.slice_mut(s![start..end]);
+                            for (left, bent) in within.column(s).iter().zip(bent.rows()) {
+                                entries.scaled_add(*left, &bent.slice(s![s..]));
+                            }
+                        }
+                    }
+                }
+                Ok(jacobians.t().dot(&weighted))
+            },
+            |left, right| Ok(left + right),
+        )?;
+        let upper = upper.unwrap_or_else(|| Array2::zeros((total, half)));
+        Ok(crate::gamlss::channel_rows::symmetric_rows(&upper, width))
     }
 
     /// `tr(Fᵀ (D_β H[u_i] + D²_β H[d_a, d_b]) F)` for `F = factor`, `u_i` the `i`-th column of
@@ -2994,6 +3006,16 @@ mod joint_latent_law_tests {
             for (left, right) in fitted_nodes.iter().zip(replayed_nodes.iter()) {
                 assert_eq!(left.to_bits(), right.to_bits(), "row {row} node replay");
             }
+            // The index a prediction reads is the row program's anchor at the same drive.
+            let (q, q_rate, slopes, z, scale) = (-0.7, 1.3, [0.6, -0.4], [1.1, 0.3], 0.8);
+            let drive = slopes.map(|slope| scale * slope);
+            let fitted = solve_joint(q, &drive, &fitted_nodes, &finite.weights);
+            let (index, rate) = JointLawAtRows::Finite(Box::new(replayed.clone()))
+                .index_and_rate(row, [q, q_rate], &slopes, &z, scale)
+                .expect("index");
+            let expected = fitted.alpha + drive[0] * z[0] + drive[1] * z[1];
+            assert!((index - expected).abs() < 1e-12, "row {row}: {index} against {expected}");
+            assert!((rate - fitted.a_q * q_rate).abs() < 1e-12, "row {row}: rate {rate}");
         }
 
         // The correlation of the row's law follows the covariate.
@@ -3239,6 +3261,88 @@ mod joint_latent_law_tests {
             close("dH", &first(&per_score_states(&marginal, &beta)), &along(&u, &hessian), 1e-5);
             close("d2H", &exact, &along(&v, &first), 1e-5);
             close("d2H swapped", &exact, &second([&v, &u]), 1e-10);
+        }
+    }
+
+    /// The axes the Jeffreys prior reads, in its basis and as whole matrices, are the derivatives
+    /// formed along one coefficient at a time.
+    #[test]
+    fn per_score_axes_are_the_derivatives_along_each_coefficient() {
+        use crate::custom_family::CustomFamily;
+        for (k, anchored) in [(2, false), (2, true), (5, true)] {
+            let (family, beta, marginal) = per_score_family(k, 30, anchored);
+            let states = per_score_states(&marginal, &beta);
+            let u = per_score_direction(beta.len());
+            let basis = Array2::from_shape_fn((beta.len(), 3), |(r, c)| {
+                0.08 * ((3 * r + 5 * c + 1) % 7) as f64 - 0.2
+            });
+            let axis = |a: usize| Array1::from_shape_fn(beta.len(), |c| f64::from(u8::from(c == a)));
+            let first: Vec<_> = (0..beta.len())
+                .map(|a| {
+                    family
+                        .per_score_joint_hessian_along::<1, Rate>(&states, [&axis(a)])
+                        .expect("per-score dH")
+                })
+                .collect();
+            let second: Vec<_> = (0..beta.len())
+                .map(|a| {
+                    family
+                        .per_score_joint_hessian_along::<2, Rate<Rate>>(&states, [&u, &axis(a)])
+                        .expect("per-score d2H")
+                })
+                .collect();
+            let close = |what: &str, formed: &[Array2<f64>], read: &Array2<f64>, by: &Array2<f64>| {
+                assert_eq!(read.dim(), (beta.len(), by.ncols() * by.ncols()));
+                for (a, (formed, read)) in formed.iter().zip(read.rows()).enumerate() {
+                    let formed = by.t().dot(&formed.dot(by));
+                    assert!(formed.iter().any(|entry| entry.abs() > 1e-6), "axis {a} is all zero");
+                    for (left, right) in read.iter().zip(&formed) {
+                        assert!(
+                            (left - right).abs() <= 1e-10 * (1.0 + right.abs()),
+                            "K={k} anchored={anchored} {what}, axis {a}: {left} against {right}"
+                        );
+                    }
+                }
+            };
+            let rotated = family
+                .jeffreys_rotated_first_derivative()
+                .expect("a per-score slope forms its first axes in the prior's basis")
+                .first_directional_rotated_all_axes(&states, &[], basis.view())
+                .expect("first axes");
+            close("dH", &first, &rotated, &basis);
+            let mut batch = Vec::new();
+            let complete = family
+                .joint_jeffreys_information_second_directional_rotated_all_axes_each_with_specs(
+                    &states,
+                    &[],
+                    std::slice::from_ref(&u),
+                    basis.view(),
+                    &mut |index, rows| {
+                        batch.push((index, rows));
+                        Ok(())
+                    },
+                )
+                .expect("second axes");
+            assert!(complete && batch.len() == 1 && batch[0].0 == 0);
+            close("d2H", &second, &batch[0].1, &basis);
+            let whole = |axes: Option<Vec<Array2<f64>>>| {
+                let axes = axes.expect("a per-score slope has these derivatives");
+                let rows = axes.iter().flat_map(|axis| axis.iter().copied()).collect();
+                Array2::from_shape_vec((beta.len(), beta.len() * beta.len()), rows).expect("axes")
+            };
+            let identity = Array2::eye(beta.len());
+            let axes = family
+                .joint_jeffreys_information_directional_derivative_all_axes_with_specs(&states, &[])
+                .expect("whole first axes");
+            close("whole dH", &first, &whole(axes), &identity);
+            let axes = family
+                .joint_jeffreys_information_second_directional_all_axes_with_specs(
+                    &states,
+                    &[],
+                    &u,
+                )
+                .expect("whole second axes");
+            close("whole d2H", &second, &whole(axes), &identity);
         }
     }
 

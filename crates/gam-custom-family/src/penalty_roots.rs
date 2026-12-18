@@ -421,129 +421,11 @@ fn root_term_value(
     }
 }
 
-/// Eigenpairs of a Laplace precision `M = H + S_λ (+ H_Φ)` that its generalized
-/// log-determinant `log|M|₊` sums and its pseudo-inverse `M⁺` spans: the top
-/// [`DenseSpectralOperator::identified_rank`] eigenpairs, the rule standard REML
-/// prices `log|H|₊` on (#2901 V22), returned in index order.
-///
-/// An eigenvalue is resolved when it exceeds `M`'s rounding band `p·ε·‖M‖₂`. `M ⪰ S_λ` puts
-/// `M`'s `k`-th largest eigenvalue at or above `S_λ`'s, so the kept rank never falls below
-/// `penalty_rank`, the rank of `S_λ` on `M`'s geometry ([`penalty_rank_at_rounding_band`]).
-///
-/// Every dropped eigenvalue must lie inside that band. One below `−band` is resolved
-/// curvature: the mode is a saddle, no Laplace approximation exists there, and the log
-/// determinant of the positive part would be a different criterion (#3303).
-pub(crate) fn laplace_precision_kept_eigenpairs(
-    eigenvalues: &[f64],
-    penalty_rank: usize,
-) -> Result<Vec<usize>, String> {
-    let rank = DenseSpectralOperator::identified_rank(eigenvalues, penalty_rank);
-    let mut order: Vec<usize> = (0..eigenvalues.len()).collect();
-    order.sort_by(|&a, &b| eigenvalues[b].total_cmp(&eigenvalues[a]));
-    let rounding_band = gam_linalg::roundoff::symmetric_spectrum_rounding_band(eigenvalues);
-    let material_negative: Vec<f64> = order[rank..]
-        .iter()
-        .map(|&index| eigenvalues[index])
-        .filter(|&value| !(value >= -rounding_band))
-        .collect();
-    if !material_negative.is_empty() {
-        return Err(format!(
-            "Laplace precision M is indefinite: {} dropped eigenvalue(s) lie below its \
-             rounding band -p*eps*||M||_2 = {:.6e} (lowest {:.6e}; kept rank {rank} of {}), so \
-             the mode is a saddle of the penalized objective and no Laplace approximation \
-             exists here; log|M+| over the positive part is a different criterion and is not \
-             priced in its place (#3303)",
-            material_negative.len(),
-            -rounding_band,
-            material_negative
-                .iter()
-                .copied()
-                .fold(f64::INFINITY, f64::min),
-            eigenvalues.len(),
-        ));
-    }
-    let mut kept = order;
-    kept.truncate(rank);
-    kept.sort_unstable();
-    Ok(kept)
-}
-
-/// Rank of a penalty `S_λ` at its own rounding band `p·ε·‖S_λ‖₂`: the
-/// `penalty_rank` that [`laplace_precision_kept_eigenpairs`] floors the kept
-/// rank of a precision `M ⪰ S_λ` at, taken on `M`'s geometry (#2901 V22).
-pub(crate) fn penalty_rank_at_rounding_band(penalty: &Array2<f64>) -> Result<usize, String> {
-    if penalty.nrows() == 0 {
-        return Ok(0);
-    }
-    let mut sym = penalty.clone();
-    symmetrize_in_place(&mut sym);
-    let (spectrum, _) = FaerEigh::eigh(&sym, Side::Lower)
-        .map_err(|e| format!("penalty rank eigendecomposition failed: {e}"))?;
-    let eigenvalues = spectrum
-        .as_slice()
-        .ok_or_else(|| "penalty rank: the eigenvalue array is not contiguous".to_string())?;
-    Ok(gam_linalg::roundoff::resolved_eigenvalue_count(
-        eigenvalues,
-        0.0,
-    ))
-}
-
 #[cfg(test)]
 mod block_penalty_roots_tests {
     use super::*;
+    use gam_math::double_double::DoubleDouble;
     use ndarray::array;
-
-    /// Double-double accumulation for the reference below: the second word keeps
-    /// each partial result's rounding.
-    #[derive(Clone, Copy)]
-    struct DoubleDouble {
-        hi: f64,
-        lo: f64,
-    }
-
-    impl DoubleDouble {
-        const ZERO: Self = Self { hi: 0.0, lo: 0.0 };
-
-        fn two_sum(a: f64, b: f64) -> Self {
-            let hi = a + b;
-            let bb = hi - a;
-            Self {
-                hi,
-                lo: (a - (hi - bb)) + (b - bb),
-            }
-        }
-
-        fn add(self, other: Self) -> Self {
-            let s = Self::two_sum(self.hi, other.hi);
-            let lo = s.lo + self.lo + other.lo;
-            Self::two_sum(s.hi, lo)
-        }
-
-        fn product(a: f64, b: f64) -> Self {
-            let hi = a * b;
-            Self {
-                hi,
-                lo: a.mul_add(b, -hi),
-            }
-        }
-
-        fn mul(self, other: Self) -> Self {
-            let p = Self::product(self.hi, other.hi);
-            let lo = p.lo + self.hi * other.lo + self.lo * other.hi;
-            Self::two_sum(p.hi, lo)
-        }
-
-        fn scale(self, factor: f64) -> Self {
-            self.mul(Self {
-                hi: factor,
-                lo: 0.0,
-            })
-        }
-
-        fn value(self) -> f64 {
-            self.hi + self.lo
-        }
-    }
 
     fn dd_rows(root: &Array2<f64>, vector: &Array1<f64>) -> Vec<DoubleDouble> {
         root.rows()
@@ -552,7 +434,7 @@ mod block_penalty_roots_tests {
                 row.iter()
                     .zip(vector.iter())
                     .fold(DoubleDouble::ZERO, |acc, (&r, &v)| {
-                        acc.add(DoubleDouble::product(r, v))
+                        acc + DoubleDouble::product(r, v)
                     })
             })
             .collect()
@@ -849,11 +731,10 @@ mod block_penalty_roots_tests {
             let evaluated = roots.value(&at(&beta));
             let term = &roots.terms[0];
             assert_eq!(term.root.nrows(), 6, "declared nullity 1 keeps rank 6");
-            let reference = dd_rows(&term.root, &beta)
+            let square = dd_rows(&term.root, &beta)
                 .into_iter()
-                .fold(DoubleDouble::ZERO, |acc, y| acc.add(y.mul(y)))
-                .scale(0.5 * term.lambda)
-                .value();
+                .fold(DoubleDouble::ZERO, |acc, y| acc + y * y);
+            let reference = (square * DoubleDouble::from_f64(0.5 * term.lambda)).to_f64();
             let gap = (evaluated.value - reference).abs();
             assert!(
                 gap <= band(&evaluated),

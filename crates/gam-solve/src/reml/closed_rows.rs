@@ -28,18 +28,16 @@ impl ClosedRows {
     /// `None` for a family without a closed form.
     pub(crate) fn new(
         likelihood: &GlmLikelihoodSpec,
-        inverse_link: &InverseLink,
         eta_hat: ArrayView1<'_, f64>,
         y: ArrayView1<'_, f64>,
         prior_weights: ArrayView1<'_, f64>,
         phi: f64,
     ) -> Option<Self> {
-        match (&likelihood.spec.response, inverse_link) {
+        match (&likelihood.spec.response, &likelihood.spec.link) {
             (ResponseFamily::Binomial, InverseLink::Standard(StandardLink::Probit)) => {
                 Some(Self::Probit(ProbitRows::new(eta_hat, y, prior_weights, phi)))
             }
-            _ => CanonicalRows::new(likelihood, inverse_link, eta_hat, prior_weights, phi)
-                .map(Self::Canonical),
+            _ => CanonicalRows::new(likelihood, eta_hat, prior_weights, phi).map(Self::Canonical),
         }
     }
 

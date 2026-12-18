@@ -1,10 +1,9 @@
 //! What several test modules share: six rows with both deviations, a derivative held to a
-//! difference, and the ordinary standard-normal row as one jet program, the reference tower its
-//! closed forms are compared against.
+//! difference, what chance allows a count and a set of p-values, and the ordinary standard-normal
+//! row as one jet program, the reference tower its closed forms are compared against.
 
 use super::family::*;
 use super::*;
-use gam_linalg::matrix::DenseDesignMatrix;
 
 /// A finite law that is neither even nor evenly weighted.
 pub(super) fn five_point_law() -> EmpiricalZGrid {
@@ -16,6 +15,31 @@ pub(super) fn five_point_law() -> EmpiricalZGrid {
         "five-point law",
     )
     .expect("a valid law")
+}
+
+/// A family without frailty and deviations, for a standard normal score and rows of weight one.
+pub(super) fn rigid_family(
+    y: Array1<f64>,
+    z: Array1<f64>,
+    [marginal_design, slope_design]: [DesignMatrix; 2],
+) -> BernoulliMarginalSlopeFamily {
+    BernoulliMarginalSlopeFamily {
+        jeffreys_armed: true,
+        residual: None,
+        search: None,
+        weights: Arc::new(Array1::ones(y.len())),
+        y: Arc::new(y),
+        z: Arc::new(z),
+        latent_measure: LatentMeasureKind::StandardNormal,
+        gaussian_frailty_sd: None,
+        base_link: InverseLink::Standard(StandardLink::Probit),
+        marginal_design,
+        slope_design,
+        score_warp: None,
+        link_dev: None,
+        intercept_warm_starts: None,
+        outer_start_levels: None,
+    }
 }
 
 /// Six rows with an intercept and one covariate in either design, a frailty and both deviations.
@@ -52,24 +76,17 @@ impl FlexFixture {
             Array2::from_shape_fn((6, 2), |(row, column)| if column == 0 { 1.0 } else { entry(row) })
         };
         let designs = [design(&|row| covariate[row]), design(&|row| 0.5 * covariate[5 - row])];
-        let [marginal_design, slope_design] =
-            designs.each_ref().map(|x| DesignMatrix::Dense(DenseDesignMatrix::from(x.clone())));
         let family = BernoulliMarginalSlopeFamily {
-            jeffreys_armed: true,
-            residual: None,
-            search: None,
-            y: Arc::new(vec![1.0, 0.0, 1.0, 1.0, 0.0, 0.0].into()),
             weights: Arc::new(vec![0.9, 1.1, 0.8, 1.0, 1.2, 0.7].into()),
-            z: Arc::new(Array1::linspace(-1.2, 1.4, 6)),
             latent_measure,
             gaussian_frailty_sd: Some(0.15),
-            base_link: InverseLink::Standard(StandardLink::Probit),
-            marginal_design,
-            slope_design,
             score_warp: Some(warp),
             link_dev: Some(link),
-            intercept_warm_starts: None,
-            outer_start_levels: None,
+            ..rigid_family(
+                vec![1.0, 0.0, 1.0, 1.0, 0.0, 0.0].into(),
+                Array1::linspace(-1.2, 1.4, 6),
+                designs.each_ref().map(DesignMatrix::from),
+            )
         };
         Self { family, beta: beta.into(), designs }
     }
@@ -109,6 +126,35 @@ impl FlexFixture {
         }
         states
     }
+}
+
+/// The counts of `trials` independent events of probability `rate` that chance allows: one below
+/// them, and one above them, has a probability under 1e-3.
+pub(super) fn count_band(trials: u32, rate: f64) -> std::ops::RangeInclusive<u32> {
+    let mut mass = (1.0 - rate).powi(trials as i32);
+    let mut up_to_most = mass;
+    let (mut least, mut most) = (0, 0);
+    while 1.0 - up_to_most > 1e-3 {
+        if up_to_most < 1e-3 {
+            least = most + 1;
+        }
+        mass *= f64::from(trials - most) / f64::from(most + 1) * (rate / (1.0 - rate));
+        up_to_most += mass;
+        most += 1;
+    }
+    least..=most
+}
+
+/// Fails unless `p_values` are as uniform on (0, 1) as all but a fraction `level` of uniform
+/// samples.
+pub(super) fn assert_uniform(what: &str, mut p_values: Vec<f64>, level: f64) {
+    p_values.sort_by(f64::total_cmp);
+    let count = p_values.len() as f64;
+    let distance = p_values.iter().enumerate().fold(0.0_f64, |distance, (i, &p)| {
+        distance.max(p - i as f64 / count).max((i + 1) as f64 / count - p)
+    });
+    let bound = kolmogorov_critical_distance(level, count);
+    assert!(distance <= bound, "{what}: {distance} from uniform, above {bound}");
 }
 
 /// [`difference_misses_at`] a step of `1e-3`.

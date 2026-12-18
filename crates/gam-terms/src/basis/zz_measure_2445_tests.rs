@@ -75,9 +75,8 @@ fn frozen_chart_transforms(
     centers: ArrayView2<'_, f64>,
     spec: &DuchonBasisSpec,
 ) -> (Array2<f64>, Option<Array2<f64>>, usize, usize) {
-    let mut workspace = BasisWorkspace::default();
     let order = spec.nullspace_order;
-    let mut z = kernel_constraint_nullspace(centers, order, &mut workspace.cache)
+    let mut z = duchon_side_conditions(centers, order)
         .expect("kernel constraint nullspace");
     if let Some(v) = spec.radial_reparam.as_ref() {
         z = z.dot(v);

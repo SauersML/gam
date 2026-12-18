@@ -45,23 +45,28 @@ pub use term_design::{
     build_term_collection_prediction_design, build_term_prediction_columns,
     build_planned_term_collection_design,
     frozen_term_collection_layout,
-    orthogonality_relative_residual_for_design, place_smooth_term,
+    orthogonality_relative_residual_for_design, place_followers, place_smooth_term,
     term_collection_has_global_intercept, term_collection_has_nonzero_anchor,
 };
+
+mod psi_designs;
+pub use psi_designs::{MovingSmooth, OwnPsiDerivatives, PsiDesign, psi_designs};
 
 mod adaptive_resolution;
 pub use adaptive_resolution::{
     AdaptiveResolution, adaptive_refinement_can_nest, adaptive_resolution_of,
     adaptive_resolution_support, adaptive_resolution_width, apply_adaptive_resolution,
-    levels_of_one_smooth, realized_basis_nests, refined_adaptive_resolution, starting_bends,
-    starting_resolution,
+    grows_with_the_rows, levels_of_one_smooth, realized_basis_nests, refined_adaptive_resolution,
+    starting_bends, starting_resolution,
 };
 
 mod bspline_size;
 pub use bspline_size::{NeededSizes, ScoredSize, WorkingData, needed_internal_knots};
 
+mod kernel_score;
+
 mod size_score;
-pub use size_score::{LoneSmooth, Scale, SmoothScore, smooth_score};
+pub use size_score::{LoneSmooth, Scale, SmoothScore, score_alone, smooth_score};
 
 mod design_freezing;
 pub use design_freezing::freeze_term_collection_from_design;

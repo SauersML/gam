@@ -382,7 +382,7 @@ impl crate::estimate::outer_eval_capture::OuterSeedProbe for RunnerSeedProbe<'_>
     fn evaluate(
         &mut self,
         theta: &Array1<f64>,
-        order: crate::estimate::outer_eval_capture::OuterSeedOrder,
+        order: OuterEvalOrder,
     ) -> Result<crate::estimate::outer_eval_capture::OuterSeedEvaluation, EstimationError> {
         if theta.len() != self.layout.seed.len() {
             return Err(EstimationError::InvalidInput(format!(
@@ -400,14 +400,14 @@ impl crate::estimate::outer_eval_capture::OuterSeedProbe for RunnerSeedProbe<'_>
         )?;
         crate::estimate::outer_eval_capture::begin_outer_seed_capture();
         let evaluated = match order {
-            crate::estimate::outer_eval_capture::OuterSeedOrder::Value => {
+            OuterEvalOrder::Value => {
                 self.obj.eval_cost(theta).map(|cost| (cost, None, None))
             }
-            crate::estimate::outer_eval_capture::OuterSeedOrder::ValueAndGradient => self
+            OuterEvalOrder::ValueAndGradient => self
                 .obj
                 .eval_with_order(theta, OuterEvalOrder::ValueAndGradient)
                 .map(|eval| (eval.cost, Some(eval.gradient), None)),
-            crate::estimate::outer_eval_capture::OuterSeedOrder::ValueGradientHessian => self
+            OuterEvalOrder::ValueGradientHessian => self
                 .obj
                 .eval_with_order(theta, OuterEvalOrder::ValueGradientHessian)
                 .map(|eval| (eval.cost, Some(eval.gradient), eval.hessian)),

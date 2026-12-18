@@ -66,6 +66,7 @@ impl Fixture {
         let likelihood = LikelihoodQuadratic {
             mode,
             gram: self.gram.clone(),
+            rows: 1,
             response: self.response.clone(),
             criterion_gram: None,
         };
@@ -464,6 +465,7 @@ fn constrained(center: f64) -> (Array2<f64>, SmoothingCorrected) {
     let likelihood = LikelihoodQuadratic {
         mode,
         gram: array![[2.0]],
+        rows: 1,
         response: array![2.0 * center],
         criterion_gram: None,
     };

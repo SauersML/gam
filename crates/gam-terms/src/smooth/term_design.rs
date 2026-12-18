@@ -2,11 +2,11 @@
 
 use super::*;
 
+use super::shape_constraints::shape_constraint_rows;
 use super::structure_analysis::smooth_has_frozen_identifiability;
 use crate::basis::{
     BSplineBoundaryConditions, ConstantCurvatureIdentifiability, FixedRowSpaceProjector,
-    MaternIdentifiability, OneDimensionalBoundary,
-    SphericalSplineIdentifiability, coefficients_orthogonal_to, design_constraint_cross,
+    MaternIdentifiability, SphericalSplineIdentifiability, coefficients_orthogonal_to,
     positive_spectral_frame_from_gram,
 };
 use ndarray::ArrayView1;
@@ -74,8 +74,7 @@ fn build_planned_term_collection(
             spec.smooth_terms
                 .par_iter()
                 .map(|term| -> Result<_, BasisError> {
-                    let mut workspace = crate::basis::BasisWorkspace::new();
-                    build_single_local_smooth_term_for(data, term, &mut workspace, demand)
+                    build_single_local_smooth_term_for(data, term, demand)
                 })
                 .collect::<Result<Vec<_>, _>>()
         },
@@ -900,7 +899,7 @@ fn new_collection_frame(
     linear_terms: &[LinearTermSpec],
     termspec: &SmoothTermSpec,
     owners: Vec<(usize, &DesignMatrix)>,
-    local: &LocalSmoothTermBuild,
+    local: &BasisBuildResult,
 ) -> Result<Option<(Array2<f64>, ParametricResidualizationChart)>, BasisError> {
     use rayon::iter::{IntoParallelIterator, ParallelIterator};
     // Relative cross product above which two blocks share columns.
@@ -1062,9 +1061,9 @@ fn penalty_balanced_collection_chart(
 /// [`penalty_balanced_collection_chart`] says of `T` holds for every `Q`.
 ///
 /// The fit reads the spectrum of the penalties at every set of strengths. Of diagonal ones it reads
-/// it off, others it decomposes each time. The ridge acts on the functions that the roughness leaves
-/// free and on no others, so both have one set of axes. A smooth with more than one curvature has
-/// none in general and keeps `T`.
+/// it off, others it decomposes each time. The ridge acts on the functions that the roughness
+/// leaves free and on no others, so both have one set of axes. A smooth with more than one
+/// curvature has none in general and keeps `T`.
 fn along_penalty_axes(
     transform: Array2<f64>,
     active_penalties: &[ActivePenalty],
@@ -1128,7 +1127,8 @@ fn along_penalty_axes(
 /// parameters come here, so they build one model.
 fn place_in_collection(
     termspec: &SmoothTermSpec,
-    mut local: LocalSmoothTermBuild,
+    mut local: BasisBuildResult,
+    shape_rows: Option<LinearInequalityConstraints>,
     frame: Option<(Array2<f64>, ParametricResidualizationChart)>,
     demand: SmoothPenaltyDemand,
 ) -> Result<(DesignMatrix, SmoothTerm), BasisError> {
@@ -1146,19 +1146,20 @@ fn place_in_collection(
                 );
             }
             design = apply_smooth_transform_to_design(design, transform, name)?;
+            let follows = !chart.owner_terms.is_empty() && demand == SmoothPenaltyDemand::Realize;
+            let own_columns = follows.then(|| design.clone());
             let block = constraint_block.view();
             if chart.correction_is_stale {
-                chart.correction = FixedRowSpaceProjector::from_constraint_block(block)?
-                    .row_space_correction(&design)?;
-            }
-            design = subtract_row_space_correction(design, block, chart.correction.view(), name)?;
-            if chart.correction_is_stale {
-                assert_orthogonal_to_constraint_block(&design, block, name)?;
+                (design, chart.correction) = orthogonal_rest(design, block, name)?;
                 chart.correction_is_stale = false;
+            } else {
+                design =
+                    subtract_row_space_correction(design, block, chart.correction.view(), name)?;
             }
             Some(SmoothCollectionGauge {
                 constraint_block,
                 chart,
+                own_columns,
                 // The basis's own, before `T` is composed onto it below.
                 local_identifiability_transform: chart_slot(&mut local.metadata)
                     .and_then(|chart| chart.clone()),
@@ -1177,7 +1178,7 @@ fn place_in_collection(
         )?,
         SmoothPenaltyDemand::DesignOnly => (Vec::new(), Vec::new()),
     };
-    let linear_constraints_local = local.linear_constraints.map(|mut rows| {
+    let linear_constraints_local = shape_rows.map(|mut rows| {
         if let Some(transform) = transform {
             rows.a = rows.a.dot(transform);
         }
@@ -1202,7 +1203,7 @@ fn place_in_collection(
 /// `T` stay.
 pub fn place_smooth_term(
     termspec: &SmoothTermSpec,
-    local: LocalSmoothTermBuild,
+    local: BasisBuildResult,
     gauge: Option<&SmoothCollectionGauge>,
 ) -> Result<(DesignMatrix, SmoothTerm), BasisError> {
     let frame = gauge.map(|gauge| {
@@ -1210,7 +1211,53 @@ pub fn place_smooth_term(
         chart.correction_is_stale = true;
         (gauge.constraint_block.clone(), chart)
     });
-    place_in_collection(termspec, local, frame, SmoothPenaltyDemand::Realize)
+    let shape_rows = shape_constraint_rows(termspec, &local)?;
+    place_in_collection(termspec, local, shape_rows, frame, SmoothPenaltyDemand::Realize)
+}
+
+/// Place those smooths again that gave up columns to one that `moved`, directly or through another.
+///
+/// The fit after a search builds every smooth anew, and each one leaves out what the earlier ones
+/// have at the length scales found. With this every trial of the search has the columns of that
+/// fit. `X·T` and the penalties of these smooths stay.
+pub fn place_followers(
+    termspecs: &[SmoothTermSpec],
+    smooth: &mut SmoothDesign,
+    moved: &[usize],
+) -> Result<(), BasisError> {
+    let mut moved: BTreeSet<usize> = moved.iter().copied().collect();
+    for idx in analyze_smooth_ownership(termspecs).ownership_order {
+        let Some(gauge) = &smooth.terms[idx].collection_gauge else { continue };
+        let owners = &gauge.chart.owner_terms;
+        if owners.iter().all(|owner| !moved.contains(owner)) {
+            continue;
+        }
+        let name = &termspecs[idx].name;
+        let Some(own_columns) = gauge.own_columns.clone() else {
+            crate::bail_invalid_basis!(
+                "smooth term '{name}' gave up columns to a smooth that moved, and its own ones \
+                 were not kept"
+            );
+        };
+        let mut block = gauge.constraint_block.clone();
+        let mut end = block.ncols();
+        for owner in owners.iter().rev() {
+            let design = &smooth.term_designs[*owner];
+            let start = end - design.ncols();
+            if moved.contains(owner) {
+                copy_design(design, block.slice_mut(s![.., start..end]))?;
+            }
+            end = start;
+        }
+        let (design, correction) = orthogonal_rest(own_columns, block.view(), name)?;
+        smooth.term_designs[idx] = design;
+        if let Some(gauge) = &mut smooth.terms[idx].collection_gauge {
+            gauge.constraint_block = block;
+            gauge.chart.correction = correction;
+        }
+        moved.insert(idx);
+    }
+    Ok(())
 }
 
 /// Place every smooth, and add up their fixed offsets.
@@ -1226,7 +1273,7 @@ fn place_smooth_terms(
     data: ArrayView2<'_, f64>,
     linear_terms: &[LinearTermSpec],
     termspecs: &[SmoothTermSpec],
-    locals: Vec<LocalSmoothTermBuild>,
+    locals: Vec<BasisBuildResult>,
     demand: SmoothPenaltyDemand,
 ) -> Result<(SmoothDesign, Array1<f64>), BasisError> {
     let SmoothStructureAnalysis { ownership_order, term_owners } =
@@ -1240,6 +1287,7 @@ fn place_smooth_terms(
         if let Some(offset) = &local.affine_offset {
             affine_offset += offset;
         }
+        let shape_rows = shape_constraint_rows(termspec, &local)?;
         let owner = |&owner: &usize| match placed.get(owner) {
             Some(Some((design, _))) => Ok((owner, design)),
             _ => Err(BasisError::InvalidInput(format!(
@@ -1256,11 +1304,7 @@ fn place_smooth_terms(
                 let block = build_constraint_block(data, linear_terms, termspec, leads, &owners)?;
                 Some((block, chart.clone()))
             }
-            None if smooth_has_frozen_identifiability(termspec)
-                || local.linear_constraints.is_some() =>
-            {
-                None
-            }
+            None if smooth_has_frozen_identifiability(termspec) || shape_rows.is_some() => None,
             None => {
                 let owners = term_owners[idx].iter().map(owner).collect::<Result<_, _>>()?;
                 let frame = new_collection_frame(data, linear_terms, termspec, owners, &local)?;
@@ -1273,7 +1317,7 @@ fn place_smooth_terms(
                 frame
             }
         };
-        placed[idx] = Some(place_in_collection(termspec, local, frame, demand)?);
+        placed[idx] = Some(place_in_collection(termspec, local, shape_rows, frame, demand)?);
     }
     let mut smooth = SmoothDesign {
         term_designs: Vec::with_capacity(termspecs.len()),
@@ -1377,8 +1421,8 @@ fn assert_orthogonal_to_constraint_block(
     Ok(())
 }
 
-/// `X − C·R` as one coefficient transform of a [`gam_linalg::matrix::BlockDesignOperator`] of both,
-/// so that a lazy design stays lazy and `C·R` is never a matrix of its own.
+/// `X − C·R`: a matrix where `X` is held as one. Elsewhere it is one coefficient transform of a
+/// [`gam_linalg::matrix::BlockDesignOperator`] of both, so that a lazy design stays lazy.
 fn subtract_row_space_correction(
     design: DesignMatrix,
     constraint: ArrayView2<'_, f64>,
@@ -1400,6 +1444,11 @@ fn subtract_row_space_correction(
     }
     if q == 0 {
         return Ok(design);
+    }
+    if let DesignMatrix::Dense(held) = &design
+        && let Some(difference) = held.minus_product(constraint, correction)
+    {
+        return Ok(DesignMatrix::Dense(difference));
     }
     let design_block = match design {
         DesignMatrix::Dense(inner) => DesignBlock::Dense(inner),
@@ -1437,6 +1486,36 @@ fn subtract_row_space_correction(
     ))
 }
 
+/// `D = X − C·R` with `CᵀD = 0`, and `R`.
+fn orthogonal_rest(
+    design: DesignMatrix,
+    constraint: ArrayView2<'_, f64>,
+    termname: &str,
+) -> Result<(DesignMatrix, Array2<f64>), BasisError> {
+    let correction = FixedRowSpaceProjector::from_constraint_block(constraint)?
+        .row_space_correction(&design)?;
+    let rest = subtract_row_space_correction(design, constraint, correction.view(), termname)?;
+    assert_orthogonal_to_constraint_block(&rest, constraint, termname)?;
+    Ok((rest, correction))
+}
+
+/// Write the rows of `design` into `target`.
+fn copy_design(
+    design: &DesignMatrix,
+    mut target: ndarray::ArrayViewMut2<'_, f64>,
+) -> Result<(), BasisError> {
+    const CHUNK: usize = 1024;
+    let n = design.nrows();
+    for first in (0..n).step_by(CHUNK) {
+        let rows = first..(first + CHUNK).min(n);
+        let chunk = design
+            .try_row_chunk(rows.clone())
+            .map_err(|e| BasisError::InvalidInput(e.to_string()))?;
+        target.slice_mut(s![rows, ..]).assign(&chunk);
+    }
+    Ok(())
+}
+
 /// `C` on the given rows: the parametric block if it leads, then the blocks of the owners.
 fn build_constraint_block(
     data: ArrayView2<'_, f64>,
@@ -1445,7 +1524,6 @@ fn build_constraint_block(
     has_parametric_block: bool,
     owner_blocks: &[&DesignMatrix],
 ) -> Result<Array2<f64>, BasisError> {
-    const CHUNK: usize = 1024;
     let n = data.nrows();
     let parametric = if has_parametric_block {
         build_parametric_constraint_block_for_term(data, linear_terms, termspec)?
@@ -1458,13 +1536,7 @@ fn build_constraint_block(
     block.slice_mut(s![.., ..start]).assign(&parametric);
     for owner in owner_blocks {
         let end = start + owner.ncols();
-        for first in (0..n).step_by(CHUNK) {
-            let rows = first..(first + CHUNK).min(n);
-            let chunk = owner
-                .try_row_chunk(rows.clone())
-                .map_err(|e| BasisError::InvalidInput(e.to_string()))?;
-            block.slice_mut(s![rows, start..end]).assign(&chunk);
-        }
+        copy_design(owner, block.slice_mut(s![.., start..end]))?;
         start = end;
     }
     Ok(block)
@@ -1603,7 +1675,7 @@ pub(crate) fn factor_by_level_slope_axes(
         SmoothBasisSpec::BSpline1D { feature_col, spec }
             if spec.degree >= 1
                 && spec.penalty_order >= 2
-                && matches!(spec.boundary, OneDimensionalBoundary::Open)
+                && !matches!(spec.knotspec, BSplineKnotSpec::PeriodicUniform { .. })
                 && spec.boundary_conditions == BSplineBoundaryConditions::default() =>
         {
             vec![*feature_col]
@@ -1879,11 +1951,28 @@ pub fn orthogonality_relative_residual_for_design(
     design: &DesignMatrix,
     constraint_matrix: ArrayView2<'_, f64>,
 ) -> Result<f64, BasisError> {
-    let cross = design_constraint_cross(design, constraint_matrix)?;
+    const CHUNK: usize = 1024;
+    let n = design.nrows();
+    if constraint_matrix.nrows() != n {
+        return Err(BasisError::ConstraintMatrixRowMismatch {
+            basisrows: n,
+            constraintrows: constraint_matrix.nrows(),
+        });
+    }
+    // Both sums from one pass: an operator makes its rows anew each time they are read.
+    let mut cross = Array2::<f64>::zeros((design.ncols(), constraint_matrix.ncols()));
+    let mut sum_of_squares = 0.0;
+    for start in (0..n).step_by(CHUNK) {
+        let rows = start..(start + CHUNK).min(n);
+        let chunk = design
+            .try_row_chunk(rows.clone())
+            .map_err(|e| BasisError::InvalidInput(e.to_string()))?;
+        cross += &gam_linalg::faer_ndarray::fast_atb(&chunk, &constraint_matrix.slice(s![rows, ..]));
+        sum_of_squares += chunk.iter().map(|v| v * v).sum::<f64>();
+    }
     let num = cross.iter().map(|v| v * v).sum::<f64>().sqrt();
-    let b_norm = design_frobenius_norm(design)?;
     let c_norm = constraint_matrix.iter().map(|v| v * v).sum::<f64>().sqrt();
-    let denom = b_norm * c_norm;
+    let denom = sum_of_squares.sqrt() * c_norm;
     // An empty design or an empty constraint has no overlap to measure.
     if denom == 0.0 {
         return Ok(0.0);
@@ -2036,12 +2125,10 @@ mod sparse_transform_tests {
             },
             double_penalty: false,
             identifiability: crate::basis::BSplineIdentifiability::None,
-            boundary: Default::default(),
             boundary_conditions: Default::default(),
         };
         let spec = crate::smooth::TensorBSplineSpec {
             marginalspecs: vec![marginal(6), marginal(5)],
-            periods: vec![None, None],
             double_penalty: false,
             identifiability: crate::smooth::TensorBSplineIdentifiability::None,
             penalty_decomposition: Default::default(),

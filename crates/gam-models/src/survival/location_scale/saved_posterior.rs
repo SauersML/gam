@@ -7,6 +7,7 @@ use crate::survival::construction::{
     SurvivalLikelihoodMode, survival_derivative_guard_for_likelihood,
 };
 use crate::survival::predict::{FittedSurvivalBlocks, FittedSurvivalRows, LocationScaleRows};
+use gam_custom_family::FittedJeffreysPrior;
 use gam_linalg::utils::stack_offsets;
 
 /// The log posterior in the saved coefficients: those of the time transform, of the location, of
@@ -15,6 +16,7 @@ pub struct SurvivalLocationScalePosterior {
     family: SurvivalLocationScaleFamily,
     /// The channels of the first three blocks, in the order in which the family stacks them.
     channels: [[(DesignMatrix, Array1<f64>); 3]; 3],
+    jeffreys: FittedJeffreysPrior,
     prior: SavedPrior,
 }
 
@@ -77,10 +79,13 @@ impl SurvivalLocationScalePosterior {
             // A fit without a time transform has `-log t` in the offsets of its location.
             location_log_time: None,
             entry_active,
-            jeffreys_armed: false,
+            jeffreys_armed: fit.artifacts.jeffreys_arming_evidence.is_some(),
             baseline_theta_tangents: None,
         };
+        let mut blocks = vec![time.exit.clone(), location.exit.clone(), log_scale.exit.clone()];
+        blocks.extend(family.x_link_wiggle.clone());
         let posterior = Self {
+            jeffreys: FittedJeffreysPrior::of_fit(fit, blocks)?,
             family,
             channels: [
                 [
@@ -111,11 +116,15 @@ impl SurvivalLocationScalePosterior {
 
     /// The log density at `beta` up to a constant, with its gradient. `None` where there is none.
     pub fn log_density(&self, beta: &Array1<f64>, gradient: &mut Array1<f64>) -> Option<f64> {
-        let likelihood = self.log_likelihood(beta).ok()?;
+        let likelihood = self.log_likelihood(beta).ok()??;
         self.prior.log_posterior(beta, likelihood, gradient)
     }
 
-    fn log_likelihood(&self, beta: &Array1<f64>) -> Result<(f64, Array1<f64>), String> {
+    /// With the Jeffreys prior of a fit that armed it. `None` where that one has no density.
+    fn log_likelihood(
+        &self,
+        beta: &Array1<f64>,
+    ) -> Result<Option<(f64, Array1<f64>)>, String> {
         let widths = self.family.joint_block_dims();
         if beta.len() != widths.iter().sum::<usize>() {
             return Err(format!("{} coefficients for blocks of {widths:?}", beta.len()));
@@ -143,7 +152,9 @@ impl SurvivalLocationScalePosterior {
                 eta: Array1::zeros(self.family.n),
             });
         }
-        self.family.log_likelihood_and_gradient(&states)
+        self.jeffreys
+            .add_to(&self.family, &states, self.family.log_likelihood_and_gradient(&states)?)
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -158,7 +169,8 @@ mod tests {
     };
 
     /// Rows that enter late, are censored, weigh differently and carry offsets, for each kind of
-    /// block that a fit can have.
+    /// block that a fit can have. In the last fit the group `g` has no events, which arms its
+    /// Jeffreys prior.
     #[test]
     fn saved_survival_location_scale_posterior_has_the_slope_and_curvature_of_the_fit() {
         for (terms, noise_formula, threshold_time_k, sigma_time_k) in [
@@ -167,7 +179,9 @@ mod tests {
             ("s(x) + linkwiggle(internal_knots=3)", "x", None, None),
             ("x", "x", Some(4), None),
             ("x", "1", None, Some(4)),
+            ("x + linear(g, double_penalty=false)", "1", None, None),
         ] {
+            let without_events = terms.contains("linear(g");
             let formula = format!("Surv(entry, exit, event) ~ {terms}");
             let rows = (0..400).map(|i| {
                 let at = f64::from(i);
@@ -180,14 +194,15 @@ mod tests {
                 let censoring = 0.5 + 4.0 * (0.414_213_562_37 * at).fract();
                 let exit = failure.min(censoring);
                 let entry = if i % 4 == 0 { 0.3 * exit } else { 0.0 };
-                let event = f64::from(u8::from(failure <= censoring));
+                let g = i >= 300;
+                let event = f64::from(u8::from(failure <= censoring && !(g && without_events)));
                 let weight = f64::from(1 + i % 2);
-                [entry, exit, event, x, weight, mean_offset, noise_offset]
+                [entry, exit, event, x, weight, mean_offset, noise_offset, f64::from(u8::from(g))]
                     .map(|value| format!("{value:.17e}"))
                     .to_vec()
                     .into()
             });
-            let headers = ["entry", "exit", "event", "x", "w", "o", "on"];
+            let headers = ["entry", "exit", "event", "x", "w", "o", "on", "g"];
             let data = gam_data::encode_recordswith_inferred_schema(
                 headers.map(str::to_string).to_vec(),
                 rows.collect(),
@@ -227,6 +242,8 @@ mod tests {
             let fit = model.unified().expect("a saved fit");
             let name =
                 format!("{terms}, along follow-up: {threshold_time_k:?} and {sigma_time_k:?}");
+            let armed = fit.artifacts.jeffreys_arming_evidence.is_some();
+            assert_eq!(armed, without_events, "{name}: the armed prior");
             assert_posterior_of_fit(&name, fit, |beta, gradient| {
                 posterior.log_density(beta, gradient)
             });

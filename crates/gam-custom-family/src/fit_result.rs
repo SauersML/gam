@@ -206,6 +206,7 @@ pub(crate) fn assemble_fit_at_mode<F: CustomFamily + Clone + Send + Sync + 'stat
         reported_beta,
         improper_penalty_null_posterior,
         likelihood,
+        curvature_beside_penalties,
     } = compute_joint_posterior(family, specs, &inner, options)
     .map_err(|error| refused("terminal posterior", error.to_string()))?;
     // A family's own curvature may have a term with the sign of the residuals, which can take away
@@ -310,6 +311,12 @@ pub(crate) fn assemble_fit_at_mode<F: CustomFamily + Clone + Send + Sync + 'stat
     )?;
     fit.artifacts.coefficient_mode_selection = coefficient_mode_selection;
     fit.artifacts.improper_penalty_null_posterior = improper_penalty_null_posterior;
+    fit.artifacts.curvature_beside_penalties = curvature_beside_penalties;
+    if family.joint_jeffreys_term_required() {
+        let width: usize = specs.iter().map(|spec| spec.design.ncols()).sum();
+        let span = build_joint_jeffreys_subspace(family, specs)?;
+        fit.artifacts.jeffreys_span = Some(span.unwrap_or_else(|| Array2::zeros((width, 0))));
+    }
     Ok(fit)
 }
 
@@ -394,148 +401,6 @@ pub(crate) fn joint_penalty_columns(
     }
 }
 
-/// A penalty with its strength, on the columns it acts on.
-struct ChargedPenalty {
-    columns: std::ops::Range<usize>,
-    strength: f64,
-    /// `R` with `S = RᵀR`. Its number of rows is the rank the criterion counts for the penalty; the
-    /// block's width and `nullspace_dims` are not.
-    root: Array2<f64>,
-    /// `λS`.
-    scaled: Array2<f64>,
-}
-
-/// What penalties spend under one curvature: the accounts per penalty, and the diagonal of what the
-/// joint ones spend together, one entry for each coefficient.
-struct PenaltySpending {
-    accounts: gam_solve::estimate::EdfBundle,
-    joint: Array1<f64>,
-}
-
-impl PenaltySpending {
-    /// Penalty `k` spends `λ_k·tr(H⁻¹S_k)`. With `free`, orthonormal columns `Z` for the directions
-    /// that bounds leave free, `Z(ZᵀHZ)⁻¹Zᵀ` takes the place of `H⁻¹`. `penalty_sum` is `Σ_k S_k`
-    /// without the strengths: its nullity is a property of the penalties alone. The first `own`
-    /// penalties belong to blocks, and one after them is the joint one.
-    fn of(
-        penalized_hessian: &Array2<f64>,
-        free: Option<&Array2<f64>>,
-        penalties: &[ChargedPenalty],
-        own: usize,
-        penalty_sum: &Array2<f64>,
-    ) -> Result<Self, CustomFamilyError> {
-        use gam_linalg::faer_ndarray::{FaerArrayView, factorize_signed_symmetric};
-        use gam_solve::estimate::penalty_root_on_face;
-        use gam_solve::estimate::reml::reml_outer_engine::penalty_matrix_root;
-
-        let failed = |stage: &str, error: String| CustomFamilyError::NumericalFailure {
-            reason: format!("custom-family edf: {stage}: {error}"),
-        };
-        let p = penalized_hessian.nrows();
-        let on_face = free.map(|free| free.t().dot(penalized_hessian).dot(free));
-        let hessian = on_face.as_ref().unwrap_or(penalized_hessian);
-        let directions = hessian.nrows();
-
-        // The Hessian of a mode held by bounds may be indefinite across them (#2635), so the factor
-        // is not a Cholesky one. Every trace takes its band from the residual of its own solve.
-        let symmetric_part = (hessian + &hessian.t()) * 0.5;
-        let factor = (directions > 0)
-            .then(|| factorize_signed_symmetric(&symmetric_part))
-            .transpose()
-            .map_err(|error| failed("the penalized Hessian does not factor", error.to_string()))?;
-        let solve_columns = |rhs: &Array2<f64>| -> Result<Array2<f64>, String> {
-            let Some(factor) = &factor else {
-                return Ok(Array2::zeros(rhs.dim()));
-            };
-            let solved = factor.solve(FaerArrayView::new(rhs).as_ref());
-            let solved = Array2::from_shape_fn(rhs.dim(), |(row, column)| solved[(row, column)]);
-            if solved.iter().all(|value| value.is_finite()) {
-                Ok(solved)
-            } else {
-                Err("the penalized Hessian is singular".to_string())
-            }
-        };
-        let solve = |values: &mut [f64]| -> Result<(), String> {
-            let rhs = Array2::from_shape_fn((values.len(), 1), |(row, _)| values[row]);
-            for (slot, value) in values.iter_mut().zip(&solve_columns(&rhs)?) {
-                *slot = *value;
-            }
-            Ok(())
-        };
-        let inverse_one_norm =
-            gam_linalg::condition::estimate_inverse_one_norm(directions, solve, solve)
-                .map_err(|error| failed("inverse norm", error))?;
-
-        let (mut traces, mut bands) = (Vec::new(), Vec::new());
-        let (mut ranks, mut rank_bounds) = (Vec::new(), Vec::new());
-        let mut joint = Array1::<f64>::zeros(p);
-        for (k, penalty) in penalties.iter().enumerate() {
-            let refused = |error: String| failed(&format!("penalty {k}"), error);
-            let ChargedPenalty { columns, strength, root, scaled } = penalty;
-            // The root's rows as columns, and `λS` with the first coordinate it acts on.
-            let (root_columns, start, scaled) = match free {
-                Some(free) => {
-                    let root =
-                        penalty_root_on_face(root.view(), free.slice(s![columns.clone(), ..]))
-                            .map_err(|error| refused(error.to_string()))?;
-                    let scaled = root.t().dot(&root) * *strength;
-                    (root.reversed_axes(), 0, std::borrow::Cow::Owned(scaled))
-                }
-                None => {
-                    let mut embedded = Array2::<f64>::zeros((p, root.nrows()));
-                    embedded.slice_mut(s![columns.clone(), ..]).assign(&root.t());
-                    (embedded, columns.start, std::borrow::Cow::Borrowed(scaled))
-                }
-            };
-            rank_bounds.push(
-                gam_solve::estimate::numerical_rank_bound(
-                    hessian.view(),
-                    scaled.view(),
-                    start,
-                    gam_runtime::resource::MemoryGovernor::global(),
-                )
-                .map_err(|error| refused(error.to_string()))?,
-            );
-            let solution = solve_columns(&root_columns).map_err(refused)?;
-            let (trace, band) = gam_linalg::roundoff::solved_penalty_trace(
-                *strength,
-                root_columns.view(),
-                solution.view(),
-                hessian.view(),
-                inverse_one_norm,
-            )
-            .map_err(refused)?;
-            traces.push(trace);
-            bands.push(band);
-            ranks.push(root_columns.ncols().min(directions));
-            if k == own {
-                let (root_columns, solution) = match free {
-                    Some(free) => (free.dot(&root_columns), free.dot(&solution)),
-                    None => (root_columns, solution),
-                };
-                joint = (root_columns * solution).sum_axis(ndarray::Axis(1)) * *strength;
-            }
-        }
-        let root = penalty_matrix_root(penalty_sum).map_err(|error| failed("penalty sum", error))?;
-        let rank = match free {
-            Some(free) => penalty_root_on_face(root.view(), free.view())
-                .map_err(|error| failed("penalty sum", error.to_string()))?
-                .nrows(),
-            None => root.nrows(),
-        };
-        let accounts = gam_solve::estimate::penalized_edf_bundle_within_bands(
-            &traces,
-            &bands,
-            &rank_bounds,
-            &ranks,
-            directions,
-            directions.saturating_sub(rank) as f64,
-        )
-        .map_err(|error| failed("accounting", error.to_string()))?;
-        Ok(Self { accounts, joint })
-    }
-}
-
 /// The trace EDF of a fit, by the standard lane's accounting. Penalty `k` spends
 /// `λ_k·tr(H⁻¹S_k)`. The total is `p` less every penalty's spending, a block's is its width less
 /// that of its own penalties, and a penalty's is `rank(S_k)` less its own.
@@ -563,7 +428,7 @@ pub fn custom_family_blockwise_edf(
     joint: Option<&gam_problem::JointPenaltyBundle>,
     free: Option<&Array2<f64>>,
 ) -> Result<BlockwiseEdf, CustomFamilyError> {
-    use gam_solve::estimate::reml::reml_outer_engine::penalty_matrix_root;
+    use gam_solve::estimate::{ChargedPenalty, PenaltySpending};
 
     let p = penalized_hessian.nrows();
     let width = specs.iter().map(|spec| spec.design.ncols()).sum::<usize>();
@@ -592,7 +457,6 @@ pub fn custom_family_blockwise_edf(
     };
 
     let mut penalties = Vec::with_capacity(own_penalties + 1);
-    let mut penalty_sum = Array2::<f64>::zeros((p, p));
     let ranges = block_param_ranges(specs);
     let owned = specs.iter().zip(&ranges).flat_map(|(spec, range)| {
         spec.penalties.iter().map(move |penalty| (penalty, range))
@@ -601,19 +465,14 @@ pub fn custom_family_blockwise_edf(
         let refused = |error: String| failed(&format!("penalty {k}"), error);
         let matrix = penalty.to_dense();
         let columns = joint_penalty_columns(&matrix, p, start, end - start).map_err(refused)?;
-        penalty_sum.slice_mut(s![columns.clone(), columns.clone()]).scaled_add(1.0, &matrix);
-        penalties.push(ChargedPenalty {
-            columns,
-            strength: lambdas[k],
-            root: penalty_matrix_root(&matrix).map_err(refused)?,
-            scaled: matrix * lambdas[k],
-        });
+        penalties.push(ChargedPenalty::new(columns.start, lambdas[k], matrix).map_err(refused)?);
     }
     if let Some(joint) = joint {
         let mut scaled = Array2::<f64>::zeros((p, p));
         joint.add_to_matrix(&mut scaled);
+        let mut shape = Array2::<f64>::zeros((p, p));
         for spec in joint.specs() {
-            penalty_sum += &spec.matrix;
+            shape += &spec.matrix;
         }
         // The stacked roots keep the rank of a weak penalty beside a strong one.
         let roots: Vec<_> = joint
@@ -625,10 +484,13 @@ pub fn custom_family_blockwise_edf(
         let views: Vec<_> = roots.iter().map(|root| root.view()).collect();
         let root = ndarray::concatenate(ndarray::Axis(0), &views)
             .map_err(|error| failed("joint penalties", error.to_string()))?;
-        penalties.push(ChargedPenalty { columns: 0..p, strength: 1.0, root, scaled });
+        penalties.push(ChargedPenalty { columns: 0..p, strength: 1.0, root, scaled, shape });
     }
     let spending = |free| {
-        PenaltySpending::of(penalized_hessian, free, &penalties, own_penalties, &penalty_sum)
+        PenaltySpending::of(penalized_hessian, free, &penalties, joint.map(|_| own_penalties))
+            .map_err(|reason| CustomFamilyError::NumericalFailure {
+                reason: format!("custom-family edf: {reason}"),
+            })
     };
     let everywhere = spending(None)?;
     let on_face = free.map(|free| spending(Some(free))).transpose()?;
@@ -646,7 +508,7 @@ pub fn custom_family_blockwise_edf(
             };
             let edf = block_width
                 - counted.accounts.penalty_block_trace[own.clone()].iter().sum::<f64>()
-                - counted.joint.slice(s![start..end]).sum();
+                - counted.split.slice(s![start..end]).sum();
             let bounds = &counted.accounts.rank_bound[own];
             // A block's part of a joint trace has no bound of its own.
             if joint.is_none() && bounds.iter().all(gam_solve::estimate::EdfRankBound::is_certified)

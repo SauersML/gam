@@ -205,7 +205,7 @@ fn averaged_by_draws(model: &StandardFitResult, y: &Array1<f64>) -> (Array1<f64>
     const FREEDOM: usize = 6;
     let (fit, x) = (&model.fit, model.design.design.to_dense());
     let link = InverseLink::Standard(StandardLink::Logit);
-    let prior = JeffreysHalfLogDet::new(&link, &x).expect("the prior");
+    let prior = JeffreysHalfLogDet::new(&link, &x, None).expect("the prior");
     let mut penalty = Array2::<f64>::zeros((x.ncols(), x.ncols()));
     for (block, &strength) in model.design.penalties.iter().zip(&fit.lambdas) {
         let columns = block.col_range.clone();

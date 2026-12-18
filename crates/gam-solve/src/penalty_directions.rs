@@ -21,6 +21,8 @@ use ndarray::{Array1, Array2, Axis, s};
 pub(crate) struct Whitened<'a> {
     /// `G`, the curvature of the data.
     pub(crate) gram: &'a Array2<f64>,
+    /// How many rows `G` is a sum over.
+    pub(crate) rows: usize,
     pub(crate) penalties: &'a [CanonicalPenalty],
     pub(crate) strengths: &'a Array1<f64>,
     /// `Z` with `Z·Zᵀ = H⁻¹`, or with that of `H` along some directions alone.
@@ -73,7 +75,7 @@ impl<'a> Whitened<'a> {
             .map_err(|error| format!("the penalized information is not positive: {error}"))?
             .lower_triangular();
         let root = fast_ab(&self.root, &inverse_of_upper(&lower.reversed_axes()));
-        Ok(Whitened { gram: information, penalties: self.penalties, strengths: self.strengths, root })
+        Ok(Whitened { gram: information, root, ..*self })
     }
 
     /// The directions of penalty `index`. `None` where the coefficients can't move along one of its rows.
@@ -109,12 +111,13 @@ impl<'a> Whitened<'a> {
         }
 
         let coefficients = fast_ab(&self.root, &modes);
-        // Zero where it is only its own rounding.
+        // Zero where it is only the rounding of its sums, those over the rows in `G` too. A level that is
+        // the sum of the groups' leaves nothing else, of either sign.
         let sizes = coefficients.mapv(f64::abs);
         let terms = (fast_ab(&self.gram.mapv(f64::abs), &sizes) * &sizes).sum_axis(Axis(0));
         let mut data = (fast_ab(self.gram, &coefficients) * &coefficients).sum_axis(Axis(0));
         data.zip_mut_with(&terms, |data, &terms| {
-            if data.abs() <= accumulation_growth(self.gram.nrows()) * terms {
+            if data.abs() <= accumulation_growth(self.rows + self.gram.nrows()) * terms {
                 *data = 0.0;
             }
         });
@@ -135,7 +138,9 @@ mod tests {
     use super::*;
 
     /// Everything is diagonal in one basis, so each part is known. The first penalty goes from far below
-    /// the data to its limit, and what the others hold beside it keeps its digits.
+    /// the data to thousands of times the largest strength of a search, which is `1/√ε` times the data, and
+    /// what the others hold beside it keeps its digits. `√λ·R·Z` is rounded at `√λ·ε`, and the square
+    /// of that is a share of `1e-10` there.
     #[test]
     fn the_shares_of_a_direction_keep_their_digits_at_any_strength() {
         let size = 5;
@@ -153,13 +158,19 @@ mod tests {
             CanonicalPenalty::from_dense_root(root, size)
         });
         let [first, second] = held;
-        for strength in [1e-9_f64, 1.0, 1e6, 1e14] {
+        for strength in [1e-9_f64, 1.0, 1e6, 1e12] {
             let strengths = Array1::from(vec![strength, 1.0]);
             let lengths = Array1::from_shape_fn(size, |at| {
                 (curvatures[at] + second[at] + strength * first[at]).sqrt().recip()
             });
             let root = &axes * &lengths;
-            let whitened = Whitened { gram: &gram, penalties: &penalties, strengths: &strengths, root };
+            let whitened = Whitened {
+                gram: &gram,
+                rows: size,
+                penalties: &penalties,
+                strengths: &strengths,
+                root,
+            };
             let found = whitened.directions(0).expect("a spectrum").expect("directions");
             // What the others and the data hold, for each unit of the penalty.
             let mut exact: Vec<[f64; 2]> = (0..size)

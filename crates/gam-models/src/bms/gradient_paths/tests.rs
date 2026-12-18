@@ -199,6 +199,23 @@ fn probit_map(eta: f64) -> BernoulliMarginalLinkMap {
         .expect("link map")
 }
 
+/// The marginal index is the linear predictor itself, however far out. A clamp there once had no
+/// slope, and searches ended on it (#2978). Another link has no closed form.
+#[test]
+fn the_probit_link_is_exact_in_both_tails_2978() {
+    for eta in [-32.84, -12.31, -8.0, 0.0, 7.66, 12.31, 32.84] {
+        let map = probit_map(eta);
+        assert_eq!([map.q, map.q1, map.q2, map.q3, map.q4], [eta, 1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(map.mu, normal_cdf(eta));
+    }
+    let probit = InverseLink::Standard(StandardLink::Probit);
+    for eta in [f64::INFINITY, f64::NAN] {
+        assert!(bernoulli_marginal_link_map(&probit, eta).is_err(), "{eta}");
+    }
+    let logit = bernoulli_marginal_link_map(&InverseLink::Standard(StandardLink::Logit), 0.5);
+    assert!(logit.expect_err("a refusal").contains("requires link(type=probit)"));
+}
+
 /// Every channel that is compiled from the row's one expression, in every order of its indices,
 /// against the same row in the generic Taylor algebra, whose products run in another order. The
 /// scale is one near zero, where terms cancel.
@@ -236,14 +253,12 @@ fn the_kernels_of_a_rigid_row_are_its_tower_932() {
     }
 }
 
-/// Strongest direct HAND value/gradient/Hessian schedule for the rigid
-/// standard-normal Bernoulli row. It retains the closed-form chain from the
-/// pre-#932 production code but uses the current fused value/derivative
-/// probit stack, so the opponent pays one tail-kernel evaluation rather
-/// than preserving the historical redundant two-call implementation. It
-/// carries the shipped kernel's domain contract (a non-finite margin on
-/// an active row is an error), at the same point and the same cost, so
-/// the race compares two kernels of one contract.
+/// Strongest direct HAND value/gradient/Hessian schedule for the rigid standard-normal Bernoulli
+/// row. It retains the closed-form chain from the pre-#932 production code but uses the current
+/// fused value/derivative probit stack, so the opponent pays one tail-kernel evaluation rather than
+/// preserving the historical redundant two-call implementation. It carries the shipped kernel's
+/// domain contract (a non-finite margin on an active row is an error), at the same point and the
+/// same cost, so the race compares two kernels of one contract.
 #[inline(always)]
 fn hand_rigid_vgh(
     marginal: BernoulliMarginalLinkMap,
@@ -351,8 +366,8 @@ fn the_kernel_of_a_rigid_row_is_the_chain_by_hand_932() {
 /// Release speed gate for an ordinary row (#932): the shipped kernel must beat the chain by hand
 /// that it replaced, for either outcome, as they are two live sign branches of the Mills ratio.
 ///
-/// Last timed 2026-12-18 on a Xeon 6975P-C, ns per 64 rows, shipped / by hand: `y = 1`
-/// 2676 / 2825, `y = 0` 2676 / 2870.
+/// Last timed 2026-12-18 on a Xeon 6975P-C, ns per 64 rows, shipped / by hand: `y = 1` 2676 / 2825,
+/// `y = 0` 2676 / 2870.
 #[test]
 fn release_measure_rigid_bernoulli_vgh_vs_hand_chain_932() {
     use gam_math::paired_timing::{SpeedGate, batched, paired_interleaved};
@@ -485,5 +500,55 @@ fn without_deviations_a_flexible_score_moves_like_an_ordinary_one_2484() {
         let largest = ordinary.iter().fold(0.0_f64, |largest, value| largest.max(value.abs()));
         let apart = &flexible.slice(s![.., ..4]) - ordinary;
         assert!(apart.iter().all(|apart| apart.abs() <= 1e-9 * largest), "{apart:e}");
+    }
+}
+
+/// The intercept `a` of a row under a finite law is the root of `Σ w Φ(a + s·b·z) = Φ(q)`. It is
+/// held to a bisection of that equation on its smaller tail, whose sum of twelve terms is good to
+/// `12 ε`: for both signs of the slope, with a frailty that shrinks it, and so far out that `Φ(q)`
+/// rounds to one, where the solve once stalled (#2978). A steep slope at a middling index left its
+/// bracket open, and the search stopped a fifth away from the root (#2927).
+#[test]
+fn the_intercept_of_a_row_is_the_root_of_its_equation_2978() {
+    let nodes = [
+        -1.8255629993581926,
+        -1.2313276572905227,
+        -0.8029379970544664,
+        -0.8029379970544664,
+        -0.4368079942486818,
+        -0.09471751209927097,
+        0.2473729700501398,
+        0.6135029728559244,
+        0.6135029728559244,
+        1.0418926330919809,
+        1.0418926330919809,
+        1.6361279751596505,
+    ];
+    let weights = [1.0 / 12.0; 12];
+    let mut rows = vec![(0.9335883753765901, 10.653187290718357, 1.0)];
+    for q in [-32.84, -12.31, -7.66, -0.524, 0.0, 0.933, 7.66, 12.31, 32.84] {
+        for slope in [-12.0, -3.7, -0.6, 0.0, 0.6, 3.7, 12.0] {
+            rows.extend([1.0, 0.82].map(|scale| (q, slope, scale)));
+        }
+    }
+    for (q, slope, scale) in rows {
+        let tail = if q > 0.0 { -1.0 } else { 1.0 };
+        let mean = |a: f64, of: fn(f64) -> f64| {
+            nodes.iter().map(|z| of(tail * (a + scale * slope * z)) / 12.0).sum::<f64>()
+        };
+        let (mut low, mut high) = (-200.0_f64, 200.0_f64);
+        for _ in 0..300 {
+            let middle = 0.5 * (low + high);
+            if tail * (mean(middle, normal_cdf) - normal_cdf(tail * q)) < 0.0 {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        let root = 0.5 * (low + high);
+        let sum_error = 48.0 * f64::EPSILON * mean(root, normal_cdf) / mean(root, normal_pdf);
+        let bound = sum_error + 64.0 * f64::EPSILON * (1.0 + root.abs());
+        let found = empirical_intercept(q, slope, scale, &nodes, &weights).expect("a root");
+        assert!((found - root).abs() <= bound, "{q}, {slope}, {scale}: {found} vs {root}");
     }
 }

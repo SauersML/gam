@@ -163,7 +163,7 @@ For a binomial response, the link can be estimated from the data:
 
 | Link | What is learned |
 | --- | --- |
-| `flexible(logit)` | A smooth correction to a base link (`logit`, `probit`, `cloglog`). |
+| `flexible(logit)` | A smooth correction to a base link (`logit`, `probit`, `cloglog`, `loglog`, `cauchit`). |
 | `blended(logit, cloglog)` | A mixture of links. |
 | `beta-logistic` | Skewness and tail weight, starting from logit. |
 

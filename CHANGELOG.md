@@ -1,17 +1,46 @@
 ## Unreleased
 
+- **The search for a length scale prices the model it hands over.** In `y ~ matern(x) + matern(x, z)`, or with any
+  smooth beside a wider one that contains its variables, the wider one leaves out what the first can do. The
+  search kept the columns to leave out from its start, while the fit that followed left out those at the length
+  scale found. So the reported criterion belonged to a slightly different design, by up to 0.13, and the length
+  scale was not quite the best one. Now the wider smooth follows at every step, and the slopes of the search
+  count its motion.
+- **The criterion no longer steps beside a very strong smoothing penalty.** In a model with several predictors, one
+  strongly smoothed term could hide a coefficient that the data determine only weakly. The criterion then left
+  that coefficient out at one strength and counted it at the next. In a yes/no marginal slope on 600 rows it
+  stepped by 3.35 between two nearly equal strengths, and the search went back and forth across the step.
+  Which directions count now depends on the data and on what the penalties reach, never on how strong they
+  are. A saddle that such a penalty hid is refused, as it is beside a weak one.
+- **A column of numbers in `group()` or `factor()` is a factor in the whole fit.** Beside `group(site)`,
+  `s(x, by=site)` and `fs(x, site)` give a curve per site and `x:site` a slope per site, from every kind of
+  table, as they did in the terminal. If another term needs the numbers, as in `s(year) + group(year)` or
+  `year + group(year)`, the column stays numeric, in the terminal too. `s(x, by=year)` or `x:year` beside
+  these could mean either and is refused; the message says how to write both. The classes of a multinomial
+  response may be numbers, and whole numbers above 2^53 keep their digits as levels.
+- **A survival prediction can be scored.** `model.predict(test).metrics(event_times, events)` gives the
+  concordance, the Brier score, by how much that beats a Kaplan-Meier curve, and the log loss.
+  `concordance()` stays.
+- **Errors of `gamfit.fit_event_history` name the table, the row and the column at fault.** A missing column
+  is a `DataError` and no longer a `KeyError`, and a fit that did not finish is a `ConvergenceError`.
+  `gam fit` ends with the matching exit code. The tables may be of every kind that `gamfit.fit` takes, and
+  date columns are refused as there.
+- **Explicit knots work for a covariate whose whole range is below 1e-12.** Every one of them was refused.
+- **Rust: a basis is described by less.** `BSplineBasisSpec` has no `boundary` and `TensorBSplineSpec` no
+  `periods`: a spline goes round when its knots are `PeriodicUniform`. Saved models still load.
+  `BasisWorkspace` is gone, with the `..._withworkspace` builders and the last argument of
+  `build_single_local_smooth_term` and of the derivatives of a Duchon spline by its length scale.
 - **Standard errors beside a bound no longer depend on the unit of the covariate.** The corrected error of a
   coefficient with a lower or upper limit adds what the uncertainty of the smoothing contributes. Where the
   data leave the coefficient near its limit, that part was computed with the curvature of another coefficient.
   For a slope three standard errors above its limit the corrected error came out between 0.045 and 0.059,
   depending on the unit; it is 0.048. Fits with shape
   constraints use the same calculation.
-- **Event histories with a latent factor are right just after an event.** When events of one person follow each
-  other closely and a mark leans strongly on the factor, the density of the factor was read between grid points
-  that the event had moved out of its range. For a person with two events in a row the log-likelihood was off
-  by 0.05 and its curvature by a factor of twenty, and small cohorts could be refused as not converging. The
-  error is now 0.002 at the same grid and 0.000007 at the next finer one. With a loading near 9 such a
-  density could also gain mass without limit, and the search for factors went to a finer grid for nothing.
+- **Event histories with a latent factor are far more exact for people with many events.** The density of the
+  factor was held on points chosen by a person's history so far. Later events could move the person to the edge
+  of these points or past it. The points now follow the whole history. For a person with twelve events the
+  log-likelihood was off by 0.05; it is now off by 0.000004 at the same number of points. For two events in a
+  row its curvature was wrong by a factor of twenty, and small cohorts could be refused as not converging.
 - **Beside a very strong smoothing penalty, coefficients are now solved as exactly as without one.** In a model
   with several predictors, the rounding of a penalty near the top of its range covered the information in the
   data. A solve could then stop early and depend on where it started. Its criterion was off by up to 7e-4 in
@@ -25,6 +54,12 @@
   covariates, the errors carry what its standardisation adds. That part was computed on the columns the search
   for a length scale had started from. It now uses those of the finished fit. Fits without such a search are
   unchanged.
+- **A saved yes/no marginal slope standardises its score as its fit did, also after a search for a length
+  scale.** When the score depends on the covariates, the fit standardises it on the columns its search starts
+  from. The saved model did it on the columns the search ended on, and its coefficients do not belong to that
+  score. Predictions, their errors, leave-one-out results and the conditional residual of such models change.
+  The saved file now carries the first columns as well, so models saved before have to be fitted again. Fits
+  without such a search predict as before.
 - **A marginal slope with residual columns no longer promises a second derivative it lacks.** Under the
   Jeffreys prior its search was told that the criterion has an exact Hessian, and each point that asked
   for one was refused. The search now runs on the exact gradient there.
@@ -78,6 +113,10 @@
   prior, and its predictions were averaged over the normal at the mode. With the last 12 of 300 rows as the
   events, the predicted probabilities added up to 17.8. They are now averaged over the normal nearest to the
   posterior, as in every other fit with a curved mean, and the prior counts in it.
+- **Draws of a separated fit with a noise formula or a marginal slope, and of a separated location-scale or
+  latent survival fit, follow their exact posterior.** Such a fit has the Jeffreys prior, for which the draws
+  fell back to a normal law. A location-scale survival fit did not even say that it has that prior, and its
+  draws left it out.
 - **Draws of a model with a `bounded()` slope follow its exact posterior.** They came from a normal law for
   the slope's logit. They now also carry the uncertainty of its shrinkage, and `posterior.method` says `"hmc"`.
 - **Constraints can stand beside `bounded()`.** `linear(x, min=0)`, `nonnegative(x)` and smooths with a
@@ -106,10 +145,10 @@
 - **A `duchon()` on a cylinder charges as much for bending around it as along it.** With `period=` on one
   of several variables, the closed direction was penalized 24 times less than the open one under
   the strength they share, and up to 40,320 times less for higher orders. Such a smooth now changes.
-- **A `matern()` fit needs a third of the steps to find its length.** The search now follows the exact
-  second derivatives of the criterion, which it computed only at the end. Over 19 fits with a normal
-  response, of 300 to 20,000 rows, it evaluates the criterion 1,310 instead of 4,704 times. The scores and
-  the errors are the same.
+- **A `matern()` fit takes about half the time.** The search for its length now follows the exact second
+  derivatives of the criterion, which it computed only at the end. On 4 cores 19 fits with a normal response,
+  of 300 to 20,000 rows, take 31 instead of 67 s, and 4 yes/no fits 36 instead of 58 s. The criterion ends
+  at the same value in all but one of them, where it is worse by 0.3 and the error is 0.0669 instead of 0.0660.
 - **The length of a `matern()` on many rows is first learned on 20,000 of them.** With at least 40,000
   rows, the search on all rows starts at the length and the smoothing found there. It is the same model.
 - **A Parquet column of whole numbers used as a factor keeps all of them apart.** IDs above 2^53 that
@@ -130,8 +169,12 @@
   The old one kept falling along shapes that bend the link until the curvature of the likelihood cancels,
   and the search followed them away from the data. The criterion now reads the expected curvature, and
   the scale of the coefficients without a penalty no longer counts. The chosen shape, the smoothing and
-  `reml_score` of these fits change. With few events such a fit can be slow: `beta-logistic` took over a
-  minute on one of those tables, with 19 events.
+  `reml_score` of these fits change.
+- **A `beta-logistic` fit is no longer slow with few events.** Where the two ends of the link differ a lot,
+  its tail probabilities came from an integral that ran to its limit of steps and was still wrong in the
+  seventh digit. They now come from a series or a continued fraction. Of those 18 tables one with 27
+  events took about 50 seconds and one with 19 events over a minute. Now each takes at most 0.6 seconds,
+  with the same errors. On 20,000 rows `beta-logistic` takes 5 to 9 seconds, where `probit` takes one.
 - **`sample()` draws from the exact posterior of a competing-risks model.** The default and the Weibull
   survival models did so with one event type and drew from a normal approximation with several. The
   types are independent given the smoothing, so each now has its own run of the same sampler, and
@@ -140,8 +183,8 @@
 - **`sample()` draws from the exact posterior of a model with a `noise_formula` and of a location-scale
   survival model.** These models drew from a normal approximation, cut at their constraints. They now
   draw from their own likelihood, with `method == "hmc"`. With few rows the approximation put the spread too
-  low, because its center ignores what the mean took from the residuals. A fit whose outcomes are
-  separated by a covariate keeps the approximation, and so does a joint expectile fit.
+  low, because its center ignores what the mean took from the residuals. A joint expectile fit keeps the
+  approximation.
 - **`sample()` draws from the exact posterior of a marginal-slope model.** For a yes/no response and
   for survival times the draws came from a normal approximation, cut at the constraints of the model.
   They now come from the model's own likelihood, with `method == "hmc"`. A yes/no model without a
@@ -149,7 +192,7 @@
   estimated law, as before.
 - **A survival marginal slope with several normal scores can be saved.** It could be fitted, but the saved
   model was refused, so it could neither predict nor be sampled. Scores with an estimated distribution
-  were saved before too.
+  were saved before too, but not with a smooth slope on each: "freeze mismatch". That is repaired as well.
 - **`gam diagnose` leaves out rows of a survival marginal slope with several scores.** It refused such a
   saved model, because it could not rebuild the likelihood of its rows.
 - **`sample()` draws from the exact posterior of the latent survival models.** With
@@ -196,11 +239,6 @@
   latent score, a row whose marginal index lies beyond about 38 had no gradient, so a prediction with
   its uncertainty was refused. Such rows are now computed like all others.
 
-- **Yes/no, count and other non-normal models with many groups or curves need fewer passes over the
-  rows.** Where the likelihood is skewed along several directions, the criterion is corrected for
-  every pair and every triple of them, with eight passes over all rows for each triple. With 50
-  directions that made 162,000 passes for one value. Pairs and triples that together change the
-  criterion by less than it resolves are now left out, and what they add up to counts as its error.
 - **The p-value of a slope or smooth no longer loses its power beside a smooth with many knots.** The
   test removed every column of the other smooths from the data. A smooth that had grown to 27 columns
   on 40 rows left almost nothing to test with, and a slope of three standard errors came out at
@@ -224,6 +262,10 @@
   data get almost the same knots as before. A curve that bends in the thin tail as well would need very
   many of them, so a smooth that grows takes even knots where fewer of those do as well.
   `knot_placement=uniform` now keeps even knots at every size.
+- **So do those of `s(x, k=25)`.** A size you give had even knots, and on a skewed variable most of them
+  lay in its thin tail. They now start at quantiles, and the fit changes to as many even knots where the
+  data show that those are better, as for waves of one length that reach into the tail. The number is
+  always the one you gave. `knot_placement=uniform` or `quantile` settles it beforehand.
 
 - **A learned link beside smooths of default size is no longer fitted several times over.** The whole
   model was fitted again for every size that a smooth might need, and once more at the size chosen.
