@@ -3,7 +3,7 @@ use faer::sparse::{SparseColMat, Triplet};
 use gam_linalg::faer_ndarray::{FaerCholesky, fast_ata, strict_symmetric_eigh};
 use gam_linalg::matrix::{FactorizedSystem, SymmetricMatrix};
 use gam_linalg::roundoff::{SymmetricAssembly, accumulation_growth};
-use gam_linalg::sparse_exact::{factorize_sparse_spd_strict, logdet_from_factor, solve_sparse_spd};
+use gam_linalg::sparse_exact::{factorize_sparse_spd_certified, solve_sparse_spd};
 use ndarray::{Array1, Array2};
 use proptest::prelude::*;
 
@@ -73,7 +73,7 @@ proptest! {
             .factorize(spd_case_assembly(n))
             .unwrap();
         let dense = factor.solve(&rhs).unwrap();
-        let factor = factorize_sparse_spd_strict(&dense_to_upper_csc(&matrix)).unwrap();
+        let factor = factorize_sparse_spd_certified(&dense_to_upper_csc(&matrix)).unwrap();
         let sparse = solve_sparse_spd(&factor, &rhs).unwrap();
 
         // Standard floating-point analysis gives gamma_k = k*u/(1-k*u) for k
@@ -98,8 +98,8 @@ proptest! {
         let condition = condition_number(&matrix);
         let dense_logdet = matrix.cholesky(Side::Lower).unwrap().logdet();
         let sparse = dense_to_upper_csc(&matrix);
-        let sparse_factor = factorize_sparse_spd_strict(&sparse).unwrap();
-        let sparse_logdet = logdet_from_factor(&sparse_factor).unwrap();
+        let sparse_factor = factorize_sparse_spd_certified(&sparse).unwrap();
+        let sparse_logdet = sparse_factor.logdet();
 
         // Each factorization has at most gamma_(2n) elementwise backward error.
         // log(det(.)) has first-order relative-matrix condition at most n*kappa;
@@ -155,7 +155,7 @@ proptest! {
         let assembly = SymmetricAssembly::PsdAccumulation { depth: n };
         prop_assert!(SymmetricMatrix::Dense(matrix.clone()).factorize(assembly).is_err());
         let sparse = dense_to_upper_csc(&matrix);
-        prop_assert!(factorize_sparse_spd_strict(&sparse).is_err());
+        prop_assert!(factorize_sparse_spd_certified(&sparse).is_err());
     }
 
     #[test]
@@ -179,6 +179,6 @@ proptest! {
         let scaled_assembly = SymmetricAssembly::PsdAccumulation { depth: n + 2 };
         prop_assert!(SymmetricMatrix::Dense(scaled.clone()).factorize(scaled_assembly).is_ok());
         let sparse = dense_to_upper_csc(&scaled);
-        prop_assert!(factorize_sparse_spd_strict(&sparse).is_ok());
+        prop_assert!(factorize_sparse_spd_certified(&sparse).is_ok());
     }
 }

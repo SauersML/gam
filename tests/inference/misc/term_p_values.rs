@@ -570,6 +570,17 @@ fn assert_no_effect_beside_curves(wave: Wave) {
     assert_power("w", |rep| p_value(rep, 0.5));
 }
 
+/// Groups without curves of their own have a penalty of `e^20` and more on them. The data's curvature,
+/// read off as a difference from the Hessian, was rounding beside it, and where `s(z)` repeats the
+/// average of the curves its sign was all that was left. These tables had no p-value.
+#[test]
+fn a_huge_penalty_on_the_curves_leaves_the_slope_its_p_value() {
+    for rep in [64, 163, 165, 307, 516, 569] {
+        let fit = beside_random_curves("y ~ w + s(z) + s(z, g, bs=fs)", rep, 0.5);
+        assert_probability("w", slope_row(&fit, "w"));
+    }
+}
+
 /// A term of the curves' own covariates describes their average, and that stays in its test.
 #[test]
 fn a_term_of_the_curves_own_covariate_keeps_their_average() {

@@ -1132,7 +1132,7 @@ impl<'a> RemlState<'a> {
     ) -> Result<Array2<f64>, EstimationError> {
         let bundle = self.obtain_outer_eval_bundle(rho)?;
         if let Some(sparse) = bundle.sparse_exact.as_ref() {
-            let h = gam_linalg::sparse_exact::assemble_sparse_factor_h_dense(&sparse.factor)?;
+            let h = sparse.factor.assemble_dense();
             if h.nrows() != self.p || h.ncols() != self.p {
                 crate::bail_invalid_estim!(
                     "sparse exact objective inner Hessian shape {}x{} != {}x{}",
@@ -2089,8 +2089,7 @@ impl<'a> RemlState<'a> {
             geometry: decision,
             h_total: Arc::new(Array2::zeros((0, 0))),
             sparse_exact: Some(Arc::new({
-                let logdet_h =
-                    gam_linalg::sparse_exact::logdet_from_factor(&sparse_system.factor)?;
+                let logdet_h = sparse_system.factor.logdet();
                 let factor = Arc::new(sparse_system.factor);
                 // Takahashi selected inverse on the filled pattern of the factor
                 // already computed for log|H| (#3634): H^{-1} entries there make

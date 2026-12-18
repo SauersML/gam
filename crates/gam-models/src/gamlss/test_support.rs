@@ -6,7 +6,6 @@
 //! tests in `tests.rs`), so they live at the common parent.
 
 use gam_math::jet_scalar::JetScalar;
-use gam_math::nested_dual::JetField;
 use statrs::function::gamma::ln_gamma;
 
 use super::channel_rows::ChannelRow;

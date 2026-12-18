@@ -543,6 +543,7 @@ mod pair_gram_identity_tests {
 #[cfg(test)]
 mod to_dense_direct_1720_tests {
     use super::*;
+    use gam_problem::HyperOperator;
 
     /// Deterministic, allocation-free pseudo-random value in `[-1, 1)` keyed by
     /// `(i, j, salt)` — a splitmix64 finaliser over a mixed index. Gives every
