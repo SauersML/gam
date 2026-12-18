@@ -394,6 +394,12 @@ fn working_data<'a>(
 /// allowance is one for the whole fit, so small gains of many smooths still count together.
 const LOSS_PER_DEGREE_OF_FREEDOM: f64 = 0.01;
 
+/// The most internal knots that a B-spline without a size of its own grows to. A refit takes time
+/// in proportion to the cube of the columns, and on even knots a skewed covariate asks for hundreds
+/// that lie where hardly any row is. A basis that starts with more keeps them, `k=` sets any
+/// number, and the basis check says where the residuals still follow finer columns.
+const MOST_GROWN_KNOTS: usize = 287;
+
 /// Which of its sizes each smooth gets: the smallest ones that together give up no more than
 /// `allowance`, found by the cheapest step down first. The losses of a smooth fall along its
 /// `choices` to zero. Another order of the steps can save more columns, but none gives up more.
@@ -960,7 +966,8 @@ fn adaptive_refinements(
                 // A knot adds a coefficient to the curve of every group of an `fs` smooth.
                 let more = width(&AdaptiveResolution::InternalKnots(now + 1));
                 let each = more.saturating_sub(width(&current)).max(1);
-                AdaptiveResolution::InternalKnots(*most.min(&(now + spare_rank / each)))
+                let most = *most.min(&(now + spare_rank / each));
+                AdaptiveResolution::InternalKnots(most.min(MOST_GROWN_KNOTS.max(*now)))
             }
             _ => support.clone(),
         };
