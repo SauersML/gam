@@ -130,7 +130,12 @@ impl FitLatentLaw {
                 runtime,
             )));
             resolved.joint = Some(persisted);
-        } else if score_count == 1 {
+        } else if score_count >= 2 {
+            resolved.joint = Some(SurvivalJointLatentLaw::normal(
+                resolved.covariance.model(),
+                &resolved.calibration.per_score,
+            ));
+        } else {
             resolved.law =
                 SurvivalLatentLaw::from_kind(resolved.calibration.primary_measure(), spec.z.nrows())
                     .map_err(FitFailure::invariant)?

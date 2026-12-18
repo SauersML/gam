@@ -88,8 +88,8 @@ mod tests {
 
     /// Rows that enter late, are censored, weigh differently and carry offsets: for a normal
     /// score, for one whose law the fit takes from the data, for a slope that changes along
-    /// follow-up, with a warp of the score and a deviation of the link, and for two scores. The rows
-    /// leave-one-out reads add up to the gradient of the likelihood.
+    /// follow-up, with a warp of the score and a deviation of the link, and for two scores, normal and
+    /// not. The rows leave-one-out reads add up to the gradient of the likelihood.
     #[test]
     fn saved_survival_marginal_slope_posterior_has_the_slope_and_curvature_of_the_fit() {
         for (formula, slope_formula, skewed, slope_time_k) in [
@@ -102,6 +102,7 @@ mod tests {
                 false,
                 None,
             ),
+            ("Surv(entry, exit, event) ~ x", "slope(z, x) + slope(z2, 1)", false, None),
             ("Surv(entry, exit, event) ~ x", "slope(z, x) + slope(z2, 1)", true, None),
         ] {
             let name = format!("{formula}, slope {slope_formula} over {slope_time_k:?}, {skewed}");
