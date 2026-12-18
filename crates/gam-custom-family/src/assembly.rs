@@ -437,11 +437,14 @@ pub(crate) fn free_directions(
 
 /// `Σ_k λ_k S_k'` over the block's own coefficients, from each penalty's derivative.
 fn block_penalty_motion(
-    parts: impl IntoIterator<Item = (usize, HyperPenaltyDerivative)>,
+    parts: &[(usize, PenaltyRate)],
     lambdas: &Array1<f64>,
     width: usize,
 ) -> Result<PenaltyMotion, CustomFamilyError> {
-    PenaltyMotion::new(parts.into_iter().map(|(penalty, part)| (lambdas[penalty], part)), width)
+    let parts = parts
+        .iter()
+        .map(|(penalty, rate)| (lambdas[*penalty], HyperPenaltyDerivative::from(rate.whole())));
+    PenaltyMotion::new(parts, width)
         .map_err(|error| CustomFamilyError::DimensionMismatch { reason: error.to_string() })
 }
 
@@ -451,15 +454,7 @@ pub(crate) fn assemble_block_local_s_psi(
     per_block_lambdas: &Array1<f64>,
     p_block: usize,
 ) -> Result<PenaltyMotion, CustomFamilyError> {
-    let parts: Vec<(usize, HyperPenaltyDerivative)> =
-        if let Some(parts) = &deriv.s_psi_penalty_components {
-            parts.iter().map(|(k, part)| (*k, part.to_dense().into())).collect()
-        } else if let Some(parts) = &deriv.s_psi_components {
-            parts.iter().map(|(k, part)| (*k, part.clone().into())).collect()
-        } else {
-            deriv.penalty_index.map(|k| (k, deriv.s_psi.clone().into())).into_iter().collect()
-        };
-    block_penalty_motion(parts, per_block_lambdas, p_block)
+    block_penalty_motion(&deriv.penalties, per_block_lambdas, p_block)
 }
 
 /// `S_{ψ_i ψ_j} = Σ_k λ_k ∂²S_k/∂ψ_i∂ψ_j` in the block's own coefficients.
@@ -469,18 +464,7 @@ pub(crate) fn assemble_block_local_s_psi_psi(
     per_block_lambdas: &Array1<f64>,
     p_block: usize,
 ) -> Result<PenaltyMotion, CustomFamilyError> {
-    let parts: Vec<(usize, HyperPenaltyDerivative)> =
-        if let Some(rows) = &deriv_i.s_psi_psi_penalty_components {
-            let row = rows.get(local_j).into_iter().flatten();
-            row.map(|(k, part)| (*k, part.to_dense().into())).collect()
-        } else if let Some(rows) = &deriv_i.s_psi_psi_components {
-            let row = rows.get(local_j).into_iter().flatten();
-            row.map(|(k, part)| (*k, part.clone().into())).collect()
-        } else {
-            let part = deriv_i.s_psi_psi.as_ref().and_then(|parts| parts.get(local_j));
-            let part = part.zip(deriv_i.penalty_index);
-            part.map(|(part, k)| (k, part.clone().into())).into_iter().collect()
-        };
+    let parts = deriv_i.penalties_second.get(local_j).map_or(&[][..], Vec::as_slice);
     block_penalty_motion(parts, per_block_lambdas, p_block)
 }
 
@@ -662,10 +646,6 @@ pub struct BlockwiseInnerResult {
     /// looser request; changing accuracy requires correcting the stored mode.
     pub(crate) solved_inner_tol: f64,
     pub block_states: Vec<ParameterBlockState>,
-    /// The rows' weights and responses at `block_states`, where the model is one block of
-    /// diagonal curvature. Several blocks have several row measures, and an exact Newton
-    /// block has none.
-    pub(crate) working: Option<WorkingGeometry>,
     /// `∇F = S_λβ − ∇ℓ − ∇Φ` at `block_states`, before any projection.
     pub(crate) gradient: Array1<f64>,
     /// `Some` for a certified mode.

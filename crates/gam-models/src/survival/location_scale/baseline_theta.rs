@@ -60,7 +60,7 @@ impl SurvivalLocationScaleFamily {
                 .map_err(|e| format!("inverse-link param partials probe failed: {e}"))?
             {
                 None => 0,
-                Some(LinkParamPartials::Sas(_)) => 2,
+                Some(LinkParamPartials::BetaLogistic(_)) => 2,
                 Some(LinkParamPartials::Mixture(partials)) => partials.djet_drho.len(),
             },
         )
@@ -166,15 +166,13 @@ impl SurvivalLocationScaleFamily {
         &self,
         block_states: &[ParameterBlockState],
         axis: usize,
-        d_beta_flat: &[f64],
+        d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
         let (augmented, states) = self.baseline_theta_pseudo_column(block_states, axis)?;
         let mut pseudo_axis = Array1::<f64>::zeros(d_beta_flat.len() + 1);
         pseudo_axis[0] = 1.0;
         let mut direction = Array1::<f64>::zeros(d_beta_flat.len() + 1);
-        direction
-            .slice_mut(s![1..])
-            .assign(&ndarray::ArrayView1::from(d_beta_flat));
+        direction.slice_mut(s![1..]).assign(d_beta_flat);
         let loss = augmented.derivatives(&states)?;
         let second = loss.hessian_along_both(&pseudo_axis, &direction)?;
         Ok(Some(second.slice(s![1.., 1..]).to_owned()))

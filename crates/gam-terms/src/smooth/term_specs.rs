@@ -1493,7 +1493,6 @@ impl TermCollectionDesign {
 #[derive(Clone)]
 pub struct SpatialPsiDerivative {
     /// Derivatives by `ψ = ln κ`, not by the logarithm of the length scale.
-    pub penalty_index: usize,
     pub penalty_indices: Vec<usize>,
     pub global_range: Range<usize>,
     pub total_p: usize,

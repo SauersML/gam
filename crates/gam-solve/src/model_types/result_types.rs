@@ -9,7 +9,7 @@ use gam_terms::inference::smooth_score_test::WorkingModel;
 use gam_problem::{
     FitStationarityEvidence, GlmLikelihoodSpec, InverseLink, LatentCLogLogState,
     LikelihoodScaleMetadata, LikelihoodSpec, LogLikelihoodNormalization, MixtureLinkSpec,
-    MixtureLinkState, ResponseFamily, SasLinkSpec, SasLinkState, StandardLink, StationarityRung,
+    BetaLogisticState, MixtureLinkState, ResponseFamily, StandardLink, StationarityRung,
 };
 
 pub fn dispersion_from_likelihood(
@@ -1186,8 +1186,8 @@ pub struct FitOptions {
     pub latent_cloglog: Option<LatentCLogLogState>,
     pub mixture_link: Option<MixtureLinkSpec>,
     pub optimize_mixture: bool,
-    pub sas_link: Option<SasLinkSpec>,
-    pub optimize_sas: bool,
+    pub beta_logistic: Option<BetaLogisticState>,
+    pub optimize_beta_logistic: bool,
     pub compute_inference: bool,
     pub max_iter: usize,
     pub tol: f64,
@@ -1228,8 +1228,8 @@ impl Default for FitOptions {
             latent_cloglog: None,
             mixture_link: None,
             optimize_mixture: false,
-            sas_link: None,
-            optimize_sas: false,
+            beta_logistic: None,
+            optimize_beta_logistic: false,
             compute_inference: true,
             max_iter: 100,
             tol: 1e-6,
@@ -1826,8 +1826,6 @@ pub enum SmoothingCorrectionAbsence {
 pub enum OuterHessianAbsence {
     /// The fit's options turned the outer Hessian off.
     DisabledByOptions,
-    /// The family's derivative policy exposes first-order calculus only.
-    FirstOrderCapability,
     /// The armed Jeffreys term needs a third information derivative the family does not provide.
     ArmedJeffreysWithoutThirdInformationDerivative,
     /// The smoothing selector published no analytic ρ-Hessian at its terminal point, or its
@@ -1839,7 +1837,6 @@ impl std::fmt::Display for OuterHessianAbsence {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::DisabledByOptions => "the fit's options turned the outer Hessian off",
-            Self::FirstOrderCapability => "the family exposes first-order outer calculus only",
             Self::ArmedJeffreysWithoutThirdInformationDerivative => {
                 "the armed Jeffreys term needs a third information derivative the family does not provide"
             }
@@ -2063,12 +2060,8 @@ pub enum FittedLinkState {
     LatentCLogLog {
         state: LatentCLogLogState,
     },
-    Sas {
-        state: SasLinkState,
-        covariance: Option<Array2<f64>>,
-    },
     BetaLogistic {
-        state: SasLinkState,
+        state: BetaLogisticState,
         covariance: Option<Array2<f64>>,
     },
     Mixture {
@@ -2090,7 +2083,6 @@ impl From<InverseLink> for FittedLinkState {
         match link {
             InverseLink::Standard(_) => Self::Standard(None),
             InverseLink::LatentCLogLog(state) => Self::LatentCLogLog { state },
-            InverseLink::Sas(state) => Self::Sas { state, covariance },
             InverseLink::BetaLogistic(state) => Self::BetaLogistic { state, covariance },
             InverseLink::Mixture(state) => Self::Mixture { state, covariance },
         }
@@ -2111,11 +2103,9 @@ pub fn saved_latent_cloglog_state_from_fit(fit: &UnifiedFitResult) -> Option<Lat
     }
 }
 
-pub fn saved_sas_state_from_fit(fit: &UnifiedFitResult) -> Option<SasLinkState> {
+pub fn saved_beta_logistic_state_from_fit(fit: &UnifiedFitResult) -> Option<BetaLogisticState> {
     match &fit.fitted_link {
-        FittedLinkState::Sas { state, .. } | FittedLinkState::BetaLogistic { state, .. } => {
-            Some(*state)
-        }
+        FittedLinkState::BetaLogistic { state, .. } => Some(*state),
         _ => None,
     }
 }
@@ -2145,14 +2135,12 @@ pub(crate) fn validate_fitted_link_estimation(
             }
             Ok(())
         }
-        FittedLinkState::Sas { state, covariance }
-        | FittedLinkState::BetaLogistic { state, covariance } => {
-            ensure_finite_scalar_estimation("fit_result.sas_epsilon", state.epsilon)?;
-            ensure_finite_scalar_estimation("fit_result.sas_log_delta", state.log_delta)?;
-            ensure_finite_scalar_estimation("fit_result.sas_delta", state.delta)?;
+        FittedLinkState::BetaLogistic { state, covariance } => {
+            ensure_finite_scalar_estimation("fit_result.beta_logistic_epsilon", state.epsilon)?;
+            ensure_finite_scalar_estimation("fit_result.beta_logistic_log_delta", state.log_delta)?;
             if let Some(v) = covariance.as_ref() {
                 validate_all_finite_estimation(
-                    "fit_result.sas_param_covariance",
+                    "fit_result.beta_logistic_param_covariance",
                     v.iter().copied(),
                 )?;
             }
@@ -2366,9 +2354,6 @@ impl FitConvergenceEvidence {
                     bound: value.stationarity.bound(),
                 }
             }),
-            // The solver exports no accepted-step residual on this path, so
-            // there is no step comparison to report either.
-            step: FitStationarityEvidence::NoComparison,
             rho_checkpoint: parts.log_lambdas.to_vec(),
         }
     }
@@ -2621,7 +2606,7 @@ pub struct UnifiedFitResult {
     pub covariance_corrected: Option<Array2<f64>>,
     /// Inference quantities from the inner solver (EDF, Hessian, etc.).
     pub inference: Option<FitInference>,
-    /// Fitted link parameters (SAS, BetaLogistic, Mixture).
+    /// Fitted link parameters (BetaLogistic, Mixture).
     pub fitted_link: FittedLinkState,
     /// Working-set geometry at convergence (for ALO diagnostics and
     /// saved-model covariance reconstruction).
@@ -4582,7 +4567,7 @@ impl UnifiedFitResult {
     /// For standard (non-adaptive) link families, no extra state is fitted, so
     /// this returns the bare `FittedLinkState::Standard(None)` payload — the
     /// concrete `LinkFunction` lives on the family/spec and is not duplicated
-    /// into the fitted-link record.  For adaptive links (SAS, BetaLogistic,
+    /// into the fitted-link record.  For adaptive links (BetaLogistic,
     /// Mixture, LatentCLogLog) it validates that the stored state matches the
     /// family and clones it out.
     pub fn fitted_link_state(
@@ -4614,15 +4599,6 @@ impl UnifiedFitResult {
                 }
                 _ => Err(EstimationError::InvalidInput(
                     "BinomialLatentCLogLog requires fixed latent cloglog state".to_string(),
-                )),
-            },
-            (ResponseFamily::Binomial, InverseLink::Sas(_)) => match &self.fitted_link {
-                FittedLinkState::Sas { state, covariance } => Ok(FittedLinkState::Sas {
-                    state: *state,
-                    covariance: covariance.clone(),
-                }),
-                _ => Err(EstimationError::InvalidInput(
-                    "BinomialSas requires fitted SAS link parameters".to_string(),
                 )),
             },
             (ResponseFamily::Binomial, InverseLink::BetaLogistic(_)) => match &self.fitted_link {

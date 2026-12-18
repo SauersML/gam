@@ -11,7 +11,7 @@ use gam_solve::pirls::{
     ConstraintSet, LinearInequalityConstraints, WorkingModel as PirlsWorkingModel, WorkingState,
     array1_l2_norm,
 };
-use ndarray::{Array1, Array2, ArrayView1, Axis};
+use ndarray::{Array1, Array2, ArrayView1, Axis, s};
 use std::ops::Range;
 use std::sync::Arc;
 use thiserror::Error;
@@ -22,8 +22,6 @@ pub enum SurvivalError {
     DimensionMismatch,
     #[error("inputs contain non-finite values")]
     NonFiniteInput,
-    #[error("survival spec '{0}' is not supported by the one-hazard survival engine")]
-    UnsupportedSpec(&'static str),
     #[error("survival time grid must be finite, non-negative, and strictly increasing")]
     InvalidTimeGrid,
     #[error("cumulative hazard must be nondecreasing")]
@@ -60,7 +58,6 @@ impl SurvivalError {
             // The one-hazard engine's contract on the arrays it is handed.
             Self::DimensionMismatch
             | Self::NonFiniteInput
-            | Self::UnsupportedSpec(_)
             | Self::InvalidTimeGrid
             | Self::InvalidInput { .. }
             | Self::EventCodeInvalid { .. } => FailureCategory::Input,
@@ -338,6 +335,39 @@ impl CauseSpecificRoystonParmarFamily {
     }
 
     /// Block `block_idx` and its state.
+    /// The drift of the joint Hessian along `u`, or its second drift along `u` and `v`. No two
+    /// causes share a coefficient, so it is made of the blocks' own.
+    fn joint_hessian_drift(
+        &self,
+        block_states: &[ParameterBlockState],
+        u: &Array1<f64>,
+        v: Option<&Array1<f64>>,
+    ) -> Result<Array2<f64>, String> {
+        let total = block_states.iter().map(|state| state.beta.len()).sum::<usize>();
+        if u.len() != total || v.is_some_and(|v| v.len() != total) {
+            return Err(SurvivalError::CauseSpecificDimensionMismatch {
+                reason: format!(
+                    "a drift of the joint Hessian of {total} coefficients along {} and {:?}",
+                    u.len(),
+                    v.map(Array1::len)
+                ),
+            }
+            .into());
+        }
+        let mut joint = Array2::<f64>::zeros((total, total));
+        let mut start = 0;
+        for index in 0..block_states.len() {
+            let (block, state) = self.block_at(block_states, index)?;
+            let columns = start..start + state.beta.len();
+            let own = |direction: &Array1<f64>| direction.slice(s![columns.clone()]).to_owned();
+            let drift =
+                cause_specific_hessian_drift(block, &state.beta, &own(u), v.map(own).as_ref())?;
+            joint.slice_mut(s![columns.clone(), columns.clone()]).assign(&drift);
+            start = columns.end;
+        }
+        Ok(joint)
+    }
+
     fn block_at<'a>(
         &self,
         block_states: &'a [ParameterBlockState],
@@ -976,30 +1006,21 @@ impl CustomFamily for CauseSpecificRoystonParmarFamily {
             })
     }
 
-    fn exact_newton_hessian_directional_derivative(
+    fn exact_newton_joint_hessian_directional_derivative(
         &self,
         block_states: &[ParameterBlockState],
-        block_idx: usize,
-        d_beta: &Array1<f64>,
+        d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        let (block, state) = self.block_at(block_states, block_idx)?;
-        Ok(Some(cause_specific_hessian_drift(block, &state.beta, d_beta, None)?))
+        self.joint_hessian_drift(block_states, d_beta_flat, None).map(Some)
     }
 
-    fn exact_newton_hessian_second_directional_derivative(
+    fn exact_newton_joint_hessiansecond_directional_derivative(
         &self,
         block_states: &[ParameterBlockState],
-        block_idx: usize,
-        d_beta_u: &Array1<f64>,
-        d_beta_v: &Array1<f64>,
+        d_beta_u_flat: &Array1<f64>,
+        d_betav_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        let (block, state) = self.block_at(block_states, block_idx)?;
-        Ok(Some(cause_specific_hessian_drift(
-            block,
-            &state.beta,
-            d_beta_u,
-            Some(d_beta_v),
-        )?))
+        self.joint_hessian_drift(block_states, d_beta_u_flat, Some(d_betav_flat)).map(Some)
     }
 
     fn jeffreys_third_information_derivative(
@@ -2976,9 +2997,16 @@ impl WorkingModelSurvival {
             .as_ref()
             .filter(|_| self.rise_stiffness.is_some())
             .map(|inequalities| {
+                // A coefficient on its bound has no slack in its own coordinates. In the frame of
+                // `Q_s` it has the rounding of `Q_s` for one, which the term would take for a row
+                // off its bound, whose multiplier it does not read. So the bounds are set there to
+                // the slack the mode has here.
+                let rows = inequalities.a.dot(&reparam_inner.qs);
+                let slack = inequalities.a.dot(beta) - &inequalities.b;
+                let bounds = rows.dot(&reparam_inner.beta_transformed) - slack;
                 std::sync::Arc::new(ConeNormalizerInput {
-                    rows: inequalities.a.dot(&reparam_inner.qs),
-                    bounds: inequalities.b.clone(),
+                    rows,
+                    bounds,
                     gradient: reparam_inner.qs.t().dot(&state.gradient),
                     constraint_motion: None,
                     profiled_scale: None,
@@ -3388,7 +3416,6 @@ mod tests {
         let cases = [
             (SurvivalError::DimensionMismatch, FailureCategory::Input),
             (SurvivalError::NonFiniteInput, FailureCategory::Input),
-            (SurvivalError::UnsupportedSpec("crude"), FailureCategory::Input),
             (SurvivalError::InvalidTimeGrid, FailureCategory::Input),
             (
                 SurvivalError::InvalidInput {

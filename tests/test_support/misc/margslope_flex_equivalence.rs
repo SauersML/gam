@@ -8,7 +8,6 @@
 //! mod margslope_flex_equivalence;
 //! ```
 
-use gam::ResourcePolicy;
 use gam::families::bms::{
     BernoulliMarginalSlopeFitResult, BernoulliMarginalSlopeTermSpec, DeviationBlockConfig,
     LatentMeasureSpec,
@@ -195,7 +194,6 @@ pub fn fit_problem(
         spec: problem.spec,
         options,
         kappa_options: SpatialLengthScaleOptimizationOptions::default(),
-        policy: ResourcePolicy::default_library(),
     });
     let start = Instant::now();
     let result = fit_model(request)?;

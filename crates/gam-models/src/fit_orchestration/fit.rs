@@ -110,7 +110,6 @@ fn resolved_wiggle_inverse_link(
         FittedLinkState::Standard(Some(link)) => InverseLink::Standard(link),
         FittedLinkState::Standard(None) => fallback.clone(),
         FittedLinkState::LatentCLogLog { state } => InverseLink::LatentCLogLog(state),
-        FittedLinkState::Sas { state, .. } => InverseLink::Sas(state),
         FittedLinkState::BetaLogistic { state, .. } => InverseLink::BetaLogistic(state),
         FittedLinkState::Mixture { state, .. } => InverseLink::Mixture(state),
     };
@@ -3031,7 +3030,6 @@ pub(crate) fn fit_bernoulli_marginal_slope_model(
         request.spec,
         &request.options,
         &request.kappa_options,
-        &request.policy,
     )
     .map_err(FitFailure::from)
 }

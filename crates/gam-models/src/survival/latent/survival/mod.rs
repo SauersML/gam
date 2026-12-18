@@ -967,15 +967,6 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
     let exact_mode_branch = std::cell::RefCell::new(
         crate::exact_mode_branch::ExactCoefficientModeBranch::new(walk_signals.clone()),
     );
-    let outer_policy = seed_family.outer_derivative_policy(seed_blocks, options);
-    // The chart axes are family-owned hyper axes whose exact fixed-β first- and
-    // second-order terms and coefficient drift `D_β H_θ[u]` the latent families
-    // serve through their per-index ψ hooks, so the exact outer Hessian is
-    // available; the realized outer-derivative policy decides whether it is used.
-    // A first-order-only route certifies only against the caller's raw tolerance,
-    // with no Newton-decrement standard, and stalled short of it on the #2714
-    // loaded/unloaded fixture (#3321).
-    let analytic_outer_hessian_available = true;
     let kappa_options = gam_terms::smooth::SpatialLengthScaleOptimizationOptions {
         enabled: false,
         ..Default::default()
@@ -986,10 +977,11 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
         &[Vec::new()],
         &kappa_options,
         &setup,
+        // Each family gives its exact terms up to the second order in the chart's axes. A search
+        // on the gradient alone stopped short of its tolerance on a loaded against an unloaded
+        // fit (#3321, #2714).
         true,
-        analytic_outer_hessian_available,
         Some(walk_signals),
-        outer_policy,
         // The final fit: the solver's error is carried whole (#2937). The family
         // and blocks are realized at a theta the driver produced on the chart
         // built above, so failing to realize them is an engine defect.
@@ -2705,7 +2697,7 @@ mod custom_family;
 mod row_likelihood;
 mod row_passes;
 
-use baseline_chart_pairs::LatentChartPasses;
+use baseline_chart_pairs::{LatentChartMotion, LatentChartPasses};
 use row_likelihood::{LatentOutcome, LatentRowPoint, LatentSeed};
 use row_passes::{LatentRowFamily, LatentTerms, RowResult};
 

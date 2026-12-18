@@ -49,8 +49,6 @@ mod likelihood_rows_tests;
 #[cfg(test)]
 mod residuals_tests;
 #[cfg(test)]
-mod sas_saturated_row_2733_tests;
-#[cfg(test)]
 mod sparse_fixed_ridge_2657_tests;
 #[cfg(test)]
 mod tests;

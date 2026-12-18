@@ -106,10 +106,6 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
         crate::custom_family::PseudoLogdetMode::HardPseudo
     }
 
-    fn exact_newton_joint_psi_workspace_for_first_order_terms(&self) -> bool {
-        true
-    }
-
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
         self.validate_exact_monotonicity(block_states)?;
         self.evaluate_blockwise_exact_newton(block_states)

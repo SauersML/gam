@@ -67,7 +67,7 @@ impl RemlState<'_> {
             || self.coefficient_lower_bounds.is_some()
         {
             Some("the fit carries coefficient constraints, so the limit is a constrained optimum")
-        } else if self.runtime_mixture_link_state.is_some() || self.runtime_sas_link_state.is_some()
+        } else if self.runtime_mixture_link_state.is_some() || self.runtime_beta_logistic_state.is_some()
         {
             Some(
                 "the link carries runtime state, so the criterion is not one the closed forms model",
@@ -173,7 +173,7 @@ impl RemlState<'_> {
             || self.coefficient_lower_bounds.is_some()
         {
             Some("the fit carries coefficient constraints, so the limit is a constrained optimum")
-        } else if self.runtime_mixture_link_state.is_some() || self.runtime_sas_link_state.is_some()
+        } else if self.runtime_mixture_link_state.is_some() || self.runtime_beta_logistic_state.is_some()
         {
             Some(
                 "the link carries runtime state, so the criterion is not one the closed form models",

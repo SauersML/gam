@@ -852,7 +852,6 @@ mod empirical_rigid_jet_oracle_tests {
         grid: EmpiricalZGrid,
     ) -> BernoulliMarginalSlopeFamily {
         let n = y.len();
-        let policy = gam_runtime::resource::ResourcePolicy::default_library();
         let dummy = || {
             DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Array2::zeros(
                 (n, 1),
@@ -872,7 +871,6 @@ mod empirical_rigid_jet_oracle_tests {
             slope_design: dummy(),
             score_warp: None,
             link_dev: None,
-            policy: policy.clone(),
             intercept_warm_starts: None,
             outer_start_levels: None,
         }

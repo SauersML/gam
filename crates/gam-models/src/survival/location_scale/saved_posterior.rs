@@ -166,11 +166,12 @@ mod tests {
     /// block that a fit can have.
     #[test]
     fn saved_survival_location_scale_posterior_has_the_slope_and_curvature_of_the_fit() {
-        for (terms, noise_formula, threshold_time_k) in [
-            ("x", "1", None),
-            ("s(x)", "x", None),
-            ("s(x) + linkwiggle(internal_knots=3)", "x", None),
-            ("x", "x", Some(4)),
+        for (terms, noise_formula, threshold_time_k, sigma_time_k) in [
+            ("x", "1", None, None),
+            ("s(x)", "x", None, None),
+            ("s(x) + linkwiggle(internal_knots=3)", "x", None, None),
+            ("x", "x", Some(4), None),
+            ("x", "1", None, Some(4)),
         ] {
             let formula = format!("Surv(entry, exit, event) ~ {terms}");
             let rows = (0..400).map(|i| {
@@ -202,6 +203,7 @@ mod tests {
                 survival_distribution: "gaussian".to_string(),
                 noise_formula: Some(noise_formula.to_string()),
                 threshold_time_k,
+                sigma_time_k,
                 weight_column: Some("w".to_string()),
                 offset_column: Some("o".to_string()),
                 noise_offset_column: Some("on".to_string()),
@@ -228,7 +230,8 @@ mod tests {
                 SurvivalLocationScalePosterior::of_saved(&model, rows, column("event"), column("w"))
                     .expect("its posterior");
             let fit = model.unified().expect("a saved fit");
-            let name = format!("{terms}, along follow-up: {threshold_time_k:?}");
+            let name =
+                format!("{terms}, along follow-up: {threshold_time_k:?} and {sigma_time_k:?}");
             assert_posterior_of_fit(&name, fit, |beta, gradient| {
                 posterior.log_density(beta, gradient)
             });

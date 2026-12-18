@@ -5,6 +5,7 @@
 #![cfg(test)]
 
 use super::*;
+use crate::test_support::design_derivative;
 use gam_solve::estimate::reml::jeffreys_subspace::{JeffreysHphiDriftBase, JointJeffreysPlan};
 use gam_terms::basis::initializewiggle_knots_from_seed;
 
@@ -581,20 +582,7 @@ pub(crate) fn binomial_location_scale_observed_psi_motion_is_not_the_expected_in
     let beta_ls = Array1::from_iter((0..x_ls.ncols()).map(|j| -0.15 + 0.02 * j as f64));
     let x_psi = Array2::from_shape_fn((n, x_t.ncols()), |(i, j)| 0.4 * ((i + 3 * j) as f64 * 0.53).sin());
     let derivative_blocks = vec![
-        vec![CustomFamilyBlockPsiDerivative {
-            penalty_index: None,
-            x_psi: x_psi.clone(),
-            s_psi: Array2::zeros((x_t.ncols(), x_t.ncols())),
-            s_psi_components: None,
-            s_psi_penalty_components: None,
-            x_psi_psi: None,
-            s_psi_psi: None,
-            s_psi_psi_components: None,
-            s_psi_psi_penalty_components: None,
-            implicit_operator: None,
-            implicit_axis: 0,
-            implicit_group_id: None,
-        }],
+        vec![design_derivative(0, x_psi.clone(), Vec::new())],
         Vec::new(),
     ];
     let states_at = |design_t: &Array2<f64>| {
@@ -627,7 +615,10 @@ pub(crate) fn binomial_location_scale_observed_psi_motion_is_not_the_expected_in
         "the family supplies no expected-information psi motion, so the explicit-psi Jeffreys terms refuse it"
     );
     let observed = family
-        .exact_newton_joint_psi_terms(&states, &specs, &hyper_layout, 0)
+        .exact_newton_joint_psi_workspace(&states, &specs, &hyper_layout)
+        .expect("psi workspace")
+        .expect("the design moves")
+        .first_order_terms(0)
         .expect("observed psi terms")
         .expect("the design axis publishes psi terms");
     let observed = match observed.hessian_psi_operator.as_ref() {
@@ -913,10 +904,6 @@ pub(crate) fn binomial_location_scale_expected_hphi_drift_matches_finite_differe
     let fd = (&h_plus - &h_minus) / (2.0 * eps);
     let (plan, rows, _) = hphi_at(&states);
     let base = JeffreysHphiDriftBase::new(&plan, rows).expect("the drift base");
-    let moved = family
-        .joint_jeffreys_information_directional_derivative_with_specs(&states, &specs, &direction)
-        .expect("Hdot[delta]")
-        .expect("Hdot[delta] present");
     let moved_axes = family
         .joint_jeffreys_information_second_directional_all_axes_with_specs(
             &states, &specs, &direction,
@@ -924,7 +911,7 @@ pub(crate) fn binomial_location_scale_expected_hphi_drift_matches_finite_differe
         .expect("H2dot[delta, .]")
         .expect("H2dot[delta, .] present");
     let moved_axes = base.rotate_axes(&moved_axes).expect("rotated second derivatives");
-    let analytic = base.curvature_drift(&moved, &moved_axes).expect("hphi drift");
+    let analytic = base.curvature_drift(&base.information(&direction), &moved_axes).expect("hphi drift");
     assert_close_matrix(&analytic, &fd, 1e-7, "expected H_phi drift");
 }
 
@@ -1232,16 +1219,18 @@ pub(crate) fn bls_wiggle_workspace_fixture() -> (
 
 /// Release speed gate for the Hessian of a binomial location-scale wiggle row
 /// (#932): one evaluation in Taylor coordinates, whose cost does not grow with
-/// the basis width `pw`, must beat `pw` independent `Tower2<3>` compositions.
+/// the basis width `pw`, must beat `pw` independent `Order2<3>` compositions.
 ///
 /// The timed unit is one row, over cores, bases and link derivatives built once
 /// for both arms. Each arm is outlined so that its fixture-invariant work cannot
 /// be hoisted out of the batch, and the predictors are nudged per call so that no
 /// two calls share an input.
+///
+/// Last timed 2026-12-18 on a Xeon 6975P-C, µs per pass over the fixture's rows: 0.24 against 5.4.
 #[test]
 pub(crate) fn release_measure_bls_wiggle_order2_rows_vs_per_column_tower_932() {
     use super::super::binomial_q_derivs::binomial_neglog_q_derivatives_dispatch;
-    use gam_math::jet_tower::Tower2;
+    use gam_math::jet_scalar::{JetField, JetScalar, Order2};
     use gam_math::paired_timing::{SpeedGate, batched, paired_interleaved};
 
     let (family, states) = bls_wiggle_workspace_fixture();
@@ -1262,7 +1251,7 @@ pub(crate) fn release_measure_bls_wiggle_order2_rows_vs_per_column_tower_932() {
         h[0][0] + h[0][1] + h[2][2] + h[0][2]
     }
 
-    // The naive generic assembly: per (row, column) an independent Tower2<3>
+    // The naive generic assembly: per (row, column) an independent Order2<3>
     // over (eta_t, eta_ls, betaw_j), composed exactly as the oracle above,
     // over the same core and bases built once.
     let core = binomial_location_scale_core(
@@ -1311,8 +1300,8 @@ pub(crate) fn release_measure_bls_wiggle_order2_rows_vs_per_column_tower_932() {
     #[inline(never)]
     fn tower_row(batch: &TowerBatch<'_>, row: usize, eta_t: f64, eta_ls: f64) -> f64 {
         let [m1, m2] = batch.loss[row];
-        let eta_t_t = Tower2::<3>::variable(eta_t, 0);
-        let eta_ls_t = Tower2::<3>::variable(eta_ls, 1);
+        let eta_t_t = Order2::<3>::variable(eta_t, 0);
+        let eta_ls_t = Order2::<3>::variable(eta_ls, 1);
         let q0_tower = (eta_t_t * -1.0) * (eta_ls_t * -1.0).exp();
         let pw = batch.b0.ncols();
         let mut folded = 0.0;
@@ -1320,15 +1309,15 @@ pub(crate) fn release_measure_bls_wiggle_order2_rows_vs_per_column_tower_932() {
             let mut q = q0_tower;
             for k in 0..pw {
                 let coef = if k == j {
-                    Tower2::<3>::variable(batch.betaw[j], 2)
+                    Order2::<3>::variable(batch.betaw[j], 2)
                 } else {
-                    Tower2::<3>::constant(batch.betaw[k])
+                    Order2::<3>::constant(batch.betaw[k])
                 };
                 let basis_k =
-                    q0_tower.compose_unary([batch.b0[[row, k]], batch.d0[[row, k]], batch.dd0[[row, k]]]);
+                    q0_tower.compose_unary([batch.b0[[row, k]], batch.d0[[row, k]], batch.dd0[[row, k]], 0.0, 0.0]);
                 q = q + coef * basis_k;
             }
-            let nll = q.compose_unary([0.0, m1, m2]);
+            let nll = q.compose_unary([0.0, m1, m2, 0.0, 0.0]);
             folded += nll.h[0][0] + nll.h[0][2] + nll.h[2][2];
         }
         folded
@@ -1608,20 +1597,7 @@ pub(crate) fn gaussian_location_scale_joint_hessian_is_observed_and_psi_layers_m
             0.07 * ((i as f64) * 0.19 + (j as f64) * 0.23).cos()
         });
         let derivative_blocks = vec![
-            vec![CustomFamilyBlockPsiDerivative {
-                penalty_index: None,
-                x_psi: x_mu_psi.clone(),
-                s_psi: Array2::zeros((p_mu, p_mu)),
-                s_psi_components: None,
-                s_psi_penalty_components: None,
-                x_psi_psi: Some(vec![x_mu_psi_psi.clone()]),
-                s_psi_psi: Some(vec![Array2::zeros((p_mu, p_mu))]),
-                s_psi_psi_components: None,
-                s_psi_psi_penalty_components: None,
-                implicit_operator: None,
-                implicit_axis: 0,
-                implicit_group_id: None,
-            }],
+            vec![design_derivative(0, x_mu_psi.clone(), vec![x_mu_psi_psi.clone()])],
             Vec::new(),
         ];
 
@@ -1698,8 +1674,15 @@ pub(crate) fn gaussian_location_scale_joint_hessian_is_observed_and_psi_layers_m
 
         // (B) 1st-order ψ builder == central FD of the dense observed H.
         let layout = test_design_hyper_layout(&derivative_blocks);
-        let psi = family
-            .exact_newton_joint_psi_terms(&states, &specs, &layout, 0)
+        let motion_at = |states: &[ParameterBlockState]| {
+            family
+                .exact_newton_joint_psi_workspace(states, &specs, &layout)
+                .expect("psi workspace")
+                .expect("the design moves")
+        };
+        let motion = motion_at(&states);
+        let psi = motion
+            .first_order_terms(0)
             .expect("psi terms call")
             .expect("gaussian psi terms present");
         let h_psi = materialize(&psi.hessian_psi, psi.hessian_psi_operator.as_deref(), total);
@@ -1713,8 +1696,8 @@ pub(crate) fn gaussian_location_scale_joint_hessian_is_observed_and_psi_layers_m
         );
 
         // (C) 2nd-order ψ builder == second central FD.
-        let psi2 = family
-            .exact_newton_joint_psisecond_order_terms(&states, &specs, &layout, 0, 0)
+        let psi2 = motion
+            .second_order_terms(0, 0)
             .expect("psi 2nd-order call")
             .expect("gaussian psi 2nd-order present");
         let h_psi2 = materialize(
@@ -1744,16 +1727,17 @@ pub(crate) fn gaussian_location_scale_joint_hessian_is_observed_and_psi_layers_m
             }
             st[0].eta = xmu.dot(&st[0].beta);
             st[1].eta = xls.dot(&st[1].beta);
-            let psi_t = family
-                .exact_newton_joint_psi_terms(&st, &specs, &layout, 0)
+            let psi_t = motion_at(&st)
+                .first_order_terms(0)
                 .expect("perturbed psi terms call")
                 .expect("perturbed psi terms present");
             materialize(&psi_t.hessian_psi, psi_t.hessian_psi_operator.as_deref(), total)
         };
-        let mixed = family
-            .exact_newton_joint_psihessian_directional_derivative(&states, &specs, &layout, 0, &d_beta)
+        let mixed = motion
+            .hessian_directional_derivative(0, &d_beta)
             .expect("psi mixed-drift call")
-            .expect("gaussian psi mixed-drift present");
+            .expect("gaussian psi mixed-drift present")
+            .into_dense();
         assert_eq!(mixed.dim(), (total, total));
         let hb = 1e-5;
         let fdm = (&psi_h_at_beta(hb) - &psi_h_at_beta(-hb)) / (2.0 * hb);
@@ -1793,20 +1777,7 @@ pub(crate) fn gaussian_location_scale_joint_hessian_is_observed_and_psi_layers_m
             0.06 * ((i as f64) * 0.17 + (j as f64) * 0.31).cos()
         });
         let derivative_blocks = vec![
-            vec![CustomFamilyBlockPsiDerivative {
-                penalty_index: None,
-                x_psi: x_mu_psi.clone(),
-                s_psi: Array2::zeros((p_mu, p_mu)),
-                s_psi_components: None,
-                s_psi_penalty_components: None,
-                x_psi_psi: Some(vec![x_mu_psi_psi.clone()]),
-                s_psi_psi: Some(vec![Array2::zeros((p_mu, p_mu))]),
-                s_psi_psi_components: None,
-                s_psi_psi_penalty_components: None,
-                implicit_operator: None,
-                implicit_axis: 0,
-                implicit_group_id: None,
-            }],
+            vec![design_derivative(0, x_mu_psi.clone(), vec![x_mu_psi_psi.clone()])],
             Vec::new(),
             Vec::new(),
         ];
@@ -1870,8 +1841,15 @@ pub(crate) fn gaussian_location_scale_joint_hessian_is_observed_and_psi_layers_m
 
         // 1st-order ψ builder == central FD.
         let layout = test_design_hyper_layout(&derivative_blocks);
-        let psi = family
-            .exact_newton_joint_psi_terms(&states, &specs, &layout, 0)
+        let motion_at = |states: &[ParameterBlockState]| {
+            family
+                .exact_newton_joint_psi_workspace(states, &specs, &layout)
+                .expect("psi workspace")
+                .expect("the design moves")
+        };
+        let motion = motion_at(&states);
+        let psi = motion
+            .first_order_terms(0)
             .expect("wiggle psi terms call")
             .expect("wiggle psi terms present");
         let h_psi = materialize(&psi.hessian_psi, psi.hessian_psi_operator.as_deref(), total);
@@ -1885,8 +1863,8 @@ pub(crate) fn gaussian_location_scale_joint_hessian_is_observed_and_psi_layers_m
         );
 
         // 2nd-order ψ builder == second central FD.
-        let psi2 = family
-            .exact_newton_joint_psisecond_order_terms(&states, &specs, &layout, 0, 0)
+        let psi2 = motion
+            .second_order_terms(0, 0)
             .expect("wiggle psi 2nd-order call")
             .expect("wiggle psi 2nd-order present");
         let h_psi2 = materialize(
@@ -1924,16 +1902,17 @@ pub(crate) fn gaussian_location_scale_joint_hessian_is_observed_and_psi_layers_m
                 .wiggle_design(st[0].eta.view())
                 .expect("perturbed-β wiggle basis at q0")
                 .dot(&st[2].beta);
-            let psi_t = family
-                .exact_newton_joint_psi_terms(&st, &specs, &layout, 0)
+            let psi_t = motion_at(&st)
+                .first_order_terms(0)
                 .expect("perturbed-β wiggle psi terms call")
                 .expect("perturbed-β wiggle psi terms present");
             materialize(&psi_t.hessian_psi, psi_t.hessian_psi_operator.as_deref(), total)
         };
-        let mixed = family
-            .exact_newton_joint_psihessian_directional_derivative(&states, &specs, &layout, 0, &d_beta)
+        let mixed = motion
+            .hessian_directional_derivative(0, &d_beta)
             .expect("wiggle psi mixed-drift call")
-            .expect("wiggle psi mixed-drift present");
+            .expect("wiggle psi mixed-drift present")
+            .into_dense();
         assert_eq!(mixed.dim(), (total, total));
         let hb = 1e-5;
         let fdm = (&psi_h_at_beta(hb) - &psi_h_at_beta(-hb)) / (2.0 * hb);

@@ -77,10 +77,10 @@
             .sub(&variables[0].add(&variables[4]).exp())
             .scale(weight);
         for left in 0..K {
-            assert!((geometry.nll_score[left] - oracle.g()[left]).abs() <= 3e-12);
+            assert!((geometry.nll_score[left] - oracle.g[left]).abs() <= 3e-12);
             for right in 0..K {
                 assert!(
-                    (geometry.observed_hessian[[left, right]] - oracle.h()[left][right]).abs()
+                    (geometry.observed_hessian[[left, right]] - oracle.h[left][right]).abs()
                         <= 4e-12
                 );
             }
@@ -123,10 +123,10 @@
         // Event NLL = -w log(1 - exp(log_survival)).
         let oracle = one.sub(&log_survival.exp()).ln().neg().scale(weight);
         for left in 0..K {
-            assert!((geometry.nll_score[left] - oracle.g()[left]).abs() <= 4e-12);
+            assert!((geometry.nll_score[left] - oracle.g[left]).abs() <= 4e-12);
             for right in 0..K {
                 assert!(
-                    (geometry.observed_hessian[[left, right]] - oracle.h()[left][right]).abs()
+                    (geometry.observed_hessian[[left, right]] - oracle.h[left][right]).abs()
                         <= 6e-12
                 );
             }
@@ -1955,8 +1955,8 @@
             latent_log_difference(&left, &right, 2, "interval closed-form discriminator")
                 .expect("the closed-form interval mass and derivatives are representable");
         assert_eq!(out.value(), -std::f64::consts::LN_2);
-        assert_eq!(out.g()[0], 2.0);
-        assert_eq!(out.h()[0][0], -2.0);
+        assert_eq!(out.g[0], 2.0);
+        assert_eq!(out.h[0][0], -2.0);
     }
 
     #[test]

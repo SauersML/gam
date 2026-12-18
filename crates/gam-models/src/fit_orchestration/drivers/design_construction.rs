@@ -890,22 +890,13 @@ impl gam_problem::custom_family::OuterParameters<BoundedLinearFamily> for Bounde
 }
 
 impl BoundedLinearFamily {
-    /// This family without the prior of its bounded coefficients, if all of `axes` are the
-    /// dispersion. What is left scales with `1/φ`, so in `ln φ` the first derivative of all its
-    /// parts is minus the part and the second is the part itself.
-    fn rows_along_dispersion(
-        &self,
-        layout: &crate::custom_family::CustomFamilyHyperLayout,
-        axes: &[usize],
-    ) -> Option<Self> {
-        if axes.iter().any(|&psi| layout.family_axis(psi) != Some(0)) {
-            return None;
-        }
+    /// This family without the prior of its bounded coefficients.
+    fn without_prior(&self) -> Self {
         let mut rows = self.clone();
         for term in &mut rows.bounded_terms {
             term.prior = BoundedCoefficientPriorSpec::Shrinkage;
         }
-        Some(rows)
+        rows
     }
 
     /// `f` along every latent coefficient axis.
@@ -949,106 +940,22 @@ impl CustomFamily for BoundedLinearFamily {
         }
     }
 
-    fn exact_newton_joint_psi_terms(
+    fn exact_newton_joint_psi_workspace(
         &self,
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
         hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-        psi_index: usize,
-    ) -> Result<Option<gam_problem::ExactNewtonJointPsiTerms>, String> {
+    ) -> Result<Option<Arc<dyn gam_problem::ExactNewtonJointPsiWorkspace>>, String> {
         expect_single_spec(specs)?;
-        let Some(rows) = self.rows_along_dispersion(hyper_layout, &[psi_index]) else {
+        expect_single_block_state(block_states, "bounded linear family")?;
+        if (0..hyper_layout.len()).all(|psi| hyper_layout.family_axis(psi) != Some(0)) {
             return Ok(None);
-        };
-        let latent = &expect_single_block_state(block_states, "bounded linear family")?.beta;
-        let point = rows.point(latent)?;
-        let (misfit, rows) = Self::gaussian_misfit(&point.rows);
-        Ok(Some(gam_problem::ExactNewtonJointPsiTerms {
-            objective_psi: 0.5 * rows - misfit,
-            score_psi: point.gradient(),
-            hessian_psi: -point.hessian_along(&[], &mut Vec::new()),
-            hessian_psi_operator: None,
-        }))
-    }
-
-    fn exact_newton_joint_psisecond_order_terms(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-        psi_index_i: usize,
-        psi_index_j: usize,
-    ) -> Result<Option<gam_problem::ExactNewtonJointPsiSecondOrderTerms>, String> {
-        expect_single_spec(specs)?;
-        let axes = [psi_index_i, psi_index_j];
-        let Some(rows) = self.rows_along_dispersion(hyper_layout, &axes) else {
-            return Ok(None);
-        };
-        let latent = &expect_single_block_state(block_states, "bounded linear family")?.beta;
-        let point = rows.point(latent)?;
-        Ok(Some(gam_problem::ExactNewtonJointPsiSecondOrderTerms {
-            objective_psi_psi: Self::gaussian_misfit(&point.rows).0,
-            score_psi_psi: -point.gradient(),
-            hessian_psi_psi: point.hessian_along(&[], &mut Vec::new()),
-            hessian_psi_psi_operator: None,
-        }))
-    }
-
-    fn exact_newton_joint_psihessian_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-        psi_index: usize,
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        expect_single_spec(specs)?;
-        let Some(rows) = self.rows_along_dispersion(hyper_layout, &[psi_index]) else {
-            return Ok(None);
-        };
-        let drift =
-            rows.exact_newton_joint_hessian_directional_derivative(block_states, d_beta_flat)?;
-        Ok(drift.map(|drift| -drift))
-    }
-
-    fn exact_newton_joint_psihessian_second_directional_derivative_all_beta_axes(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-        psi_index: usize,
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        expect_single_spec(specs)?;
-        let Some(rows) = self.rows_along_dispersion(hyper_layout, &[psi_index]) else {
-            return Ok(None);
-        };
-        Self::along_latent_axes(d_beta_flat, |axis| {
-            let second = rows.exact_newton_joint_hessiansecond_directional_derivative(
-                block_states,
-                d_beta_flat,
-                axis,
-            )?;
-            Ok(second.map(|second| -second))
-        })
-    }
-
-    fn exact_newton_joint_psisecond_order_hessian_directional_derivative_all_beta_axes(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-        psi_i: usize,
-        psi_j: usize,
-    ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        expect_single_spec(specs)?;
-        let Some(rows) = self.rows_along_dispersion(hyper_layout, &[psi_i, psi_j]) else {
-            return Ok(None);
-        };
-        let latent = &expect_single_block_state(block_states, "bounded linear family")?.beta;
-        Self::along_latent_axes(latent, |axis| {
-            rows.exact_newton_joint_hessian_directional_derivative(block_states, axis)
-        })
+        }
+        Ok(Some(Arc::new(AlongDispersion {
+            rows: self.without_prior(),
+            states: block_states.to_vec(),
+            layout: hyper_layout.clone(),
+        })))
     }
 
     // A bounded coefficient can run to its bound on separated data. The
@@ -1084,16 +991,6 @@ impl CustomFamily for BoundedLinearFamily {
         block_states: &[ParameterBlockState],
     ) -> Result<Option<Array2<f64>>, String> {
         self.joint_hessian_along(block_states, &[]).map(Some)
-    }
-
-    fn exact_newton_hessian_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_idx: usize,
-        d_beta: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        expect_block_idx_zero(block_idx, "bounded linear family", "")?;
-        self.exact_newton_joint_hessian_directional_derivative(block_states, d_beta)
     }
 
     fn exact_newton_joint_hessian_directional_derivative(
@@ -1260,38 +1157,101 @@ impl CustomFamily for BoundedLinearFamily {
         }
         Ok(clamped)
     }
+}
 
-    fn block_geometry_directional_derivative(
+/// A bounded linear model along `ln φ`. The rows without the coefficients' prior scale with `1/φ`,
+/// so the first derivative of all their parts is minus the part and the second is the part itself.
+struct AlongDispersion {
+    rows: BoundedLinearFamily,
+    states: Vec<ParameterBlockState>,
+    layout: crate::custom_family::CustomFamilyHyperLayout,
+}
+
+impl AlongDispersion {
+    /// Whether all of `axes` are the dispersion.
+    fn moves(&self, axes: &[usize]) -> bool {
+        axes.iter().all(|&psi| self.layout.family_axis(psi) == Some(0))
+    }
+}
+
+impl gam_problem::ExactNewtonJointPsiWorkspace for AlongDispersion {
+    fn first_order_terms(
         &self,
-        block_states: &[ParameterBlockState],
-        block_idx: usize,
-        spec: &ParameterBlockSpec,
-        d_beta: &Array1<f64>,
-    ) -> Result<Option<BlockGeometryDirectionalDerivative>, String> {
-        expect_block_idx_zero(
-            block_idx,
-            "bounded linear family",
-            " for geometry derivative",
-        )?;
-        expect_single_block_state(block_states, "bounded linear family")?;
-        if d_beta.len() != spec.design.ncols() {
-            return Err(SmoothError::dimension_mismatch(format!(
-                "bounded linear family geometry derivative direction mismatch: got {}, expected {}",
-                d_beta.len(),
-                spec.design.ncols()
-            ))
-            .into());
+        psi: usize,
+    ) -> Result<Option<gam_problem::ExactNewtonJointPsiTerms>, String> {
+        if !self.moves(&[psi]) {
+            return Ok(None);
         }
-        let maps = self.maps(&block_states[0].beta)?;
-        let mut d_offset = Array1::<f64>::zeros(self.offset.len());
-        for term in &self.bounded_terms {
-            let column = term.col_idx;
-            d_offset.scaled_add(maps[column][1] * d_beta[column], &self.design.column(column));
-        }
-        Ok(Some(BlockGeometryDirectionalDerivative {
-            d_design: None,
-            d_offset,
+        let point = self.rows.point(&self.states[0].beta)?;
+        let (misfit, rows) = BoundedLinearFamily::gaussian_misfit(&point.rows);
+        Ok(Some(gam_problem::ExactNewtonJointPsiTerms {
+            objective_psi: 0.5 * rows - misfit,
+            score_psi: point.gradient(),
+            hessian_psi: -point.hessian_along(&[], &mut Vec::new()),
+            hessian_psi_operator: None,
         }))
+    }
+
+    fn second_order_terms(
+        &self,
+        psi_i: usize,
+        psi_j: usize,
+    ) -> Result<Option<gam_problem::ExactNewtonJointPsiSecondOrderTerms>, String> {
+        if !self.moves(&[psi_i, psi_j]) {
+            return Ok(None);
+        }
+        let point = self.rows.point(&self.states[0].beta)?;
+        Ok(Some(gam_problem::ExactNewtonJointPsiSecondOrderTerms {
+            objective_psi_psi: BoundedLinearFamily::gaussian_misfit(&point.rows).0,
+            score_psi_psi: -point.gradient(),
+            hessian_psi_psi: point.hessian_along(&[], &mut Vec::new()),
+            hessian_psi_psi_operator: None,
+        }))
+    }
+
+    fn hessian_directional_derivative(
+        &self,
+        psi: usize,
+        direction: &Array1<f64>,
+    ) -> Result<Option<gam_problem::DriftDerivResult>, String> {
+        if !self.moves(&[psi]) {
+            return Ok(None);
+        }
+        let drift = self
+            .rows
+            .exact_newton_joint_hessian_directional_derivative(&self.states, direction)?;
+        Ok(drift.map(|drift| gam_problem::DriftDerivResult::Dense(-drift)))
+    }
+
+    fn hessian_second_directional_derivative_all_beta_axes(
+        &self,
+        psi: usize,
+        direction: &Array1<f64>,
+    ) -> Result<Option<Vec<Array2<f64>>>, String> {
+        if !self.moves(&[psi]) {
+            return Ok(None);
+        }
+        BoundedLinearFamily::along_latent_axes(direction, |axis| {
+            let second = self.rows.exact_newton_joint_hessiansecond_directional_derivative(
+                &self.states,
+                direction,
+                axis,
+            )?;
+            Ok(second.map(|second| -second))
+        })
+    }
+
+    fn second_order_hessian_directional_derivative_all_beta_axes(
+        &self,
+        psi_i: usize,
+        psi_j: usize,
+    ) -> Result<Option<Vec<Array2<f64>>>, String> {
+        if !self.moves(&[psi_i, psi_j]) {
+            return Ok(None);
+        }
+        BoundedLinearFamily::along_latent_axes(&self.states[0].beta, |axis| {
+            self.rows.exact_newton_joint_hessian_directional_derivative(&self.states, axis)
+        })
     }
 }
 
@@ -2498,9 +2458,7 @@ fn try_build_spatial_term_log_kappa_derivativeinfo(
     let penalty_indices = (0..s_psi_components_local.len())
         .map(|j| penalty_start + j)
         .collect::<Vec<_>>();
-    let penalty_index = penalty_indices[0];
     Ok(Some(SpatialPsiDerivative {
-        penalty_index,
         penalty_indices,
         global_range,
         total_p,
@@ -2907,7 +2865,6 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
         };
 
         entries.push(SpatialPsiDerivative {
-            penalty_index: penalty_indices[0],
             penalty_indices: penalty_indices.clone(),
             global_range: global_range.clone(),
             total_p: p_total,

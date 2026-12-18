@@ -163,7 +163,6 @@ pub(super) fn effective_link_choice_for_materialize(
 ) -> Result<Option<LinkChoice>, WorkflowError> {
     if let Some(linkspec) = parsed.linkspec.as_ref()
         && (linkspec.mixture_rho.is_some()
-            || linkspec.sas_init.is_some()
             || linkspec.beta_logistic_init.is_some())
     {
         return Err(WorkflowError::InvalidConfig {
@@ -414,7 +413,6 @@ mod link_spelling_tests {
         let formula_link = LinkFormulaSpec {
             link: " probit ".to_string(),
             mixture_rho: None,
-            sas_init: None,
             beta_logistic_init: None,
         };
         let reason = refusal(Some(&formula_link), &FitConfig::default()).unwrap();

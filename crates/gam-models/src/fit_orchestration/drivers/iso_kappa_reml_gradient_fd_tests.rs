@@ -1096,21 +1096,14 @@ fn duchon_psi_component_report(label: &str, n: usize, axis: usize) -> DuchonPsiC
     .expect("spatial psi derivatives present");
     assert_eq!(derivs.len(), fixture.psi_dim, "{label}: one block per ψ axis");
     let deriv = &derivs[axis];
-    let x_psi_an: Array2<f64> = if deriv.x_psi.nrows() == n && deriv.x_psi.ncols() == p_total {
-        deriv.x_psi.clone()
-    } else {
-        let op = deriv
-            .implicit_operator
-            .as_ref()
-            .expect("dense x_psi placeholder implies an implicit operator");
-        op.matrix(PsiDerivative::First(deriv.implicit_axis)).expect("∂X/∂ψ")
-    };
+    let op = deriv.implicit_operator.as_ref().expect("the ψ axis moves the design");
+    let first = PsiDerivative::First(deriv.implicit_axis);
+    let x_psi_an: Array2<f64> = op.matrix(first).expect("∂X/∂ψ");
     assert_eq!(x_psi_an.dim(), (n, p_total), "{label}: ∂X/∂ψ shape");
     // The criterion never materializes ∂X/∂ψ: it drives the operator's
     // streaming products. Pin them to the materialized block here so a defect
     // in one streaming branch cannot hide behind a passing materialized gate.
-    if let Some(op) = deriv.implicit_operator.as_ref() {
-        let first = PsiDerivative::First(deriv.implicit_axis);
+    {
         let u = Array1::from_shape_fn(p_total, |j| ((j as f64) * 0.731 + 0.2).sin());
         let v = Array1::from_shape_fn(n, |i| ((i as f64) * 0.377 - 0.1).cos());
         let fwd = op.forward(first, &u.view()).expect("operator forward");
@@ -1129,15 +1122,10 @@ fn duchon_psi_component_report(label: &str, n: usize, axis: usize) -> DuchonPsiC
         assert!(tr_gap < 1e-10, "{label}: transpose disagrees with materialized ∂X/∂ψ by {tr_gap:.3e}");
         assert!(chunk_gap < 1e-10, "{label}: row_chunk disagrees with materialized ∂X/∂ψ by {chunk_gap:.3e}");
     }
-    // The spatial bridge emits the penalty ψ-derivatives as dense per-penalty
-    // components (`s_psi_components`); the `PenaltyMatrix` form is only
-    // populated by the transformation-normal assembler.
     let penalty_components: Vec<(usize, Array2<f64>)> = deriv
-        .s_psi_components
-        .as_ref()
-        .expect("dense penalty psi components from the spatial bridge")
+        .penalties
         .iter()
-        .map(|(idx, component)| (*idx, component.matrix.clone()))
+        .map(|(idx, component)| (*idx, component.whole().matrix))
         .collect();
     assert!(!penalty_components.is_empty(), "{label}: at least one penalty ψ block");
 

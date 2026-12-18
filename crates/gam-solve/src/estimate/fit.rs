@@ -101,7 +101,7 @@ fn fit_penalized_design(
         heuristic_log_lambdas,
         &ExternalOptimOptions {
             fit: FitOptions {
-                sas_link: effective_sas_link_for_family(&family, opts.sas_link),
+                beta_logistic: effective_beta_logistic_for_family(&family, opts.beta_logistic),
                 nullspace_dims,
                 ..opts.clone()
             },
@@ -164,11 +164,11 @@ pub fn with_link_state(
     family: LikelihoodSpec,
     opts: &FitOptions,
 ) -> Result<LikelihoodSpec, EstimationError> {
-    use InverseLink::{BetaLogistic, LatentCLogLog, Mixture, Sas, Standard};
-    if opts.mixture_link.is_some() && opts.sas_link.is_some() {
-        crate::bail_invalid_estim!("mixture_link and sas_link cannot both be set");
+    use InverseLink::{BetaLogistic, LatentCLogLog, Mixture, Standard};
+    if opts.mixture_link.is_some() && opts.beta_logistic.is_some() {
+        crate::bail_invalid_estim!("mixture_link and beta_logistic cannot both be set");
     }
-    let sas_link = effective_sas_link_for_family(&family, opts.sas_link);
+    let beta_logistic = effective_beta_logistic_for_family(&family, opts.beta_logistic);
     let (option, applies) = if opts.mixture_link.is_some() {
         (
             "mixture_link",
@@ -186,8 +186,8 @@ pub fn with_link_state(
                 Standard(StandardLink::CLogLog) | LatentCLogLog(_)
             ),
         )
-    } else if sas_link.is_some() {
-        ("sas_link", matches!(family.link, Sas(_) | BetaLogistic(_)))
+    } else if beta_logistic.is_some() {
+        ("beta_logistic", matches!(family.link, BetaLogistic(_)))
     } else {
         return Ok(family);
     };
@@ -201,7 +201,7 @@ pub fn with_link_state(
         family.link_function(),
         opts.latent_cloglog,
         opts.mixture_link.as_ref(),
-        sas_link,
+        beta_logistic,
     )?;
     Ok(LikelihoodSpec::new(ResponseFamily::Binomial, link))
 }

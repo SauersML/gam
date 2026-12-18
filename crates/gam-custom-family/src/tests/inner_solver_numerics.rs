@@ -245,25 +245,46 @@ fn a_family_supplies_the_terms_of_its_hyperparameter() {
             self.0.exact_newton_joint_hessian_directional_derivative(states, direction)
         }
 
-        fn exact_newton_joint_psi_terms(
+        fn exact_newton_joint_psi_workspace(
             &self,
             states: &[ParameterBlockState],
             specs: &[ParameterBlockSpec],
             layout: &CustomFamilyHyperLayout,
-            psi_index: usize,
-        ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
-            assert_eq!((states.len(), specs.len(), layout.len(), psi_index), (1, 1, 1, 0));
-            Ok(Some(ExactNewtonJointPsiTerms {
-                objective_psi: 3.5,
-                score_psi: array![0.0],
-                hessian_psi: array![[0.0]],
-                hessian_psi_operator: None,
-            }))
+        ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
+            assert_eq!((states.len(), specs.len(), layout.len()), (1, 1, 1));
+            Ok(Some(Arc::new(Slope)))
         }
     }
-    let still = || Array2::zeros((1, 1));
-    let parameter =
-        CustomFamilyBlockPsiDerivative::new(None, still(), still(), None, None, None, None);
+    struct Slope;
+    impl ExactNewtonJointPsiWorkspace for Slope {
+        fn first_order_terms(
+            &self,
+            psi: usize,
+        ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
+            assert_eq!(psi, 0);
+            Ok(Some(ExactNewtonJointPsiTerms {
+                objective_psi: 3.5,
+                ..ExactNewtonJointPsiTerms::zeros(1)
+            }))
+        }
+
+        fn second_order_terms(
+            &self,
+            psi_i: usize,
+            psi_j: usize,
+        ) -> Result<Option<ExactNewtonJointPsiSecondOrderTerms>, String> {
+            Err(format!("the gradient asked for the pair ({psi_i}, {psi_j})"))
+        }
+
+        fn hessian_directional_derivative(
+            &self,
+            psi: usize,
+            direction: &Array1<f64>,
+        ) -> Result<Option<DriftDerivResult>, String> {
+            Err(format!("the gradient asked for the drift of {psi} along {direction}"))
+        }
+    }
+    let parameter = CustomFamilyBlockPsiDerivative::default();
     let family = Quadratic::new(array![0.0], array![[1.0]]);
     let result = evaluate_custom_family_joint_hyper(
         &WithParameter(family),
@@ -544,15 +565,13 @@ fn the_penalty_gradient_sums_block_and_joint_penalties() {
     }
 }
 
-/// A coordinate that moves no design has an empty `x_psi` and no operator. It resolves to the
+/// A coordinate that moves no design has no operator. It resolves to the
 /// zero map without an `n × p` array of zeros, 0.24 GiB at this size.
 #[test]
 fn an_empty_psi_design_is_the_zero_map_without_an_allocation() {
     let (n, p) = (320_000, 101);
-    let empty = || Array2::<f64>::zeros((0, 0));
-    let deriv = CustomFamilyBlockPsiDerivative::new(None, empty(), empty(), None, None, None, None);
-    let policy = gam_runtime::resource::ResourcePolicy::default_library();
-    let map = resolve_custom_family_x_psi_map(&deriv, n, p, 0..n, "empty", &policy)
+    let deriv = CustomFamilyBlockPsiDerivative::default();
+    let map = resolve_custom_family_x_psi_map(&deriv, n, p, 0..n, "empty")
         .expect("an empty design derivative");
     assert!(matches!(map, PsiDesignMap::Zero { nrows, ncols } if (nrows, ncols) == (n, p)));
 }
@@ -562,22 +581,20 @@ fn an_empty_psi_design_is_the_zero_map_without_an_allocation() {
 #[test]
 fn two_isotropic_smooths_have_no_design_derivative_across_the_pair() {
     let (n, p) = (3, 4);
-    let policy = gam_runtime::resource::ResourcePolicy::default_library();
-    let empty = || Array2::<f64>::zeros((0, 0));
     let smooth = |second: &Array2<f64>, columns: std::ops::Range<usize>| {
-        let mut deriv =
-            CustomFamilyBlockPsiDerivative::new(None, empty(), empty(), None, None, None, None);
-        deriv.implicit_operator = Some(
+        let operator =
             build_embedded_dense_psi_operator(&(second * 2.0), second, None, columns, p, 0)
-                .expect("dense operator"),
-        );
-        deriv
+                .expect("dense operator");
+        CustomFamilyBlockPsiDerivative {
+            implicit_operator: Some(operator),
+            ..CustomFamilyBlockPsiDerivative::default()
+        }
     };
     let second_a = array![[0.5, 1.0], [1.5, 2.0], [2.5, 3.0]];
     let second_b = array![[-1.0, 0.25], [-1.5, 0.5], [-2.0, 0.75]];
     let block = [smooth(&second_a, 0..2), smooth(&second_b, 2..4)];
     let second = |i: usize, j: usize| {
-        resolve_custom_family_x_psi_psi_map(&block[i], &block[j], j, n, p, 0..n, "pair", &policy)
+        resolve_custom_family_x_psi_psi_map(&block[i], &block[j], n, p, 0..n, "pair")
             .and_then(|map| map.row_chunk(0..n))
             .expect("second design derivative")
     };
@@ -589,7 +606,7 @@ fn two_isotropic_smooths_have_no_design_derivative_across_the_pair() {
 
     let u = array![1.0, -2.0, 3.0, -4.0];
     for (deriv, local, columns) in [(&block[0], &second_a, 0..2), (&block[1], &second_b, 2..4)] {
-        let first = resolve_custom_family_x_psi_map(deriv, n, p, 0..n, "first", &policy)
+        let first = resolve_custom_family_x_psi_map(deriv, n, p, 0..n, "first")
             .expect("first design derivative");
         let mut design = Array2::<f64>::zeros((n, p));
         design.slice_mut(ndarray::s![.., columns]).assign(&(local * 2.0));
@@ -613,7 +630,7 @@ fn two_isotropic_smooths_have_no_design_derivative_across_the_pair() {
     };
     let first = axis(0, 1, 0);
     let across = |other: &CustomFamilyBlockPsiDerivative| {
-        resolve_custom_family_x_psi_psi_map(&first, other, 1, n, p, 0..n, "group", &policy)
+        resolve_custom_family_x_psi_psi_map(&first, other, n, p, 0..n, "group")
             .and_then(|map| map.row_chunk(0..n))
             .expect("second design derivative")
     };
@@ -621,7 +638,7 @@ fn two_isotropic_smooths_have_no_design_derivative_across_the_pair() {
     assert_eq!(across(&axis(1, 0, 1)), Array2::<f64>::zeros((n, p)));
 
     let narrow = resolve_custom_family_x_psi_psi_map(
-        &block[0], &block[0], 0, n, p + 1, 0..n, "narrow", &policy,
+        &block[0], &block[0], n, p + 1, 0..n, "narrow",
     );
     assert!(narrow.is_err(), "an operator of another width is not a design that stands still");
 }

@@ -1828,10 +1828,6 @@ pub fn apply_inverse_link_state_to_fit_result(
 ) {
     fit_result.fitted_link = match inverse_link {
         InverseLink::LatentCLogLog(state) => FittedLinkState::LatentCLogLog { state: *state },
-        InverseLink::Sas(state) => FittedLinkState::Sas {
-            state: *state,
-            covariance: None,
-        },
         InverseLink::BetaLogistic(state) => FittedLinkState::BetaLogistic {
             state: *state,
             covariance: None,

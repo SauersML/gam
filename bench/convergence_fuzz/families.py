@@ -84,7 +84,6 @@ CASES: tuple[Case, ...] = (
     Case("binomial-trials(loglog)", "binomial(loglog)", "binomial", "loglog", True),
     Case("binomial-trials(cauchit)", "binomial(cauchit)", "binomial", "cauchit", True),
     Case("binomial-trials(log)", "binomial(log)", "binomial", "log", True),
-    Case("binomial-trials(sas)", "binomial(sas)", "binomial", "logit", True),
     Case(
         "binomial-trials(beta-logistic)",
         "binomial(beta-logistic)",

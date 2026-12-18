@@ -153,7 +153,7 @@ pub struct SurvivalMarginalSlopeFitResult {
     /// the anchoring equation — so it is the quantity a calibration check of
     /// the marginal index reads.
     pub fitted_exit_index: Array1<f64>,
-    pub z_normalization: LatentZNormalization,
+    pub z_normalization: SavedLatentZNormalization,
     /// The automatic latent-measure gate's decision, one entry per latent-score
     /// column in column order (gam#2768). `LatentMeasureCalibration::None` means
     /// the gate did not fire on that column and z reached the kernel unchanged.

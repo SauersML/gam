@@ -2,23 +2,21 @@
 //! block, the order of all outer coordinates that are not `ρ`, and the operator that gives a design
 //! derivative without forming it.
 
-use crate::{BasisError, PenaltyMatrix, PenaltyPsiDerivative};
+use crate::{BasisError, PenaltyRate};
 use ndarray::{Array1, Array2, ArrayView1, ArrayViewMut1};
 use std::any::Any;
 use std::ops::Range;
 use std::sync::Arc;
 
-#[derive(Clone)]
+/// How one block moves with one of its hyperparameters `ψ`. By default it stands still.
+#[derive(Clone, Default)]
 pub struct CustomFamilyBlockPsiDerivative {
-    pub penalty_index: Option<usize>,
-    pub x_psi: Array2<f64>,
-    pub s_psi: Array2<f64>,
-    pub s_psi_components: Option<Vec<(usize, PenaltyPsiDerivative)>>,
-    pub s_psi_penalty_components: Option<Vec<(usize, PenaltyMatrix)>>,
-    pub x_psi_psi: Option<Vec<Array2<f64>>>,
-    pub s_psi_psi: Option<Vec<Array2<f64>>>,
-    pub s_psi_psi_components: Option<Vec<Vec<(usize, PenaltyPsiDerivative)>>>,
-    pub s_psi_psi_penalty_components: Option<Vec<Vec<(usize, PenaltyMatrix)>>>,
+    /// `∂S_k/∂ψ` with its `k`, for each penalty of the block that moves.
+    pub penalties: Vec<(usize, PenaltyRate)>,
+    /// `∂²S_k/∂ψ∂ψ_j`, by the place `j` of the other hyperparameter in the block. A pair left out
+    /// has none.
+    pub penalties_second: Vec<Vec<(usize, PenaltyRate)>>,
+    /// The derivatives of the block's design. `None` where it stands still.
     pub implicit_operator: Option<Arc<dyn CustomFamilyPsiDerivativeOperator>>,
     pub implicit_axis: usize,
     pub implicit_group_id: Option<usize>,
@@ -188,38 +186,6 @@ impl CustomFamilyHyperLayout {
 }
 
 pub type SharedCustomFamilyHyperLayout = Arc<CustomFamilyHyperLayout>;
-
-impl CustomFamilyBlockPsiDerivative {
-    /// A derivative given by dense matrices, without an implicit operator.
-    pub fn new(
-        penalty_index: Option<usize>,
-        x_psi: Array2<f64>,
-        s_psi: Array2<f64>,
-        s_psi_components: Option<Vec<(usize, Array2<f64>)>>,
-        x_psi_psi: Option<Vec<Array2<f64>>>,
-        s_psi_psi: Option<Vec<Array2<f64>>>,
-        s_psi_psi_components: Option<Vec<Vec<(usize, Array2<f64>)>>>,
-    ) -> Self {
-        let derivatives = |parts: Vec<(usize, Array2<f64>)>| -> Vec<(usize, PenaltyPsiDerivative)> {
-            parts.into_iter().map(|(penalty, matrix)| (penalty, matrix.into())).collect()
-        };
-        Self {
-            penalty_index,
-            x_psi,
-            s_psi,
-            s_psi_components: s_psi_components.map(derivatives),
-            s_psi_penalty_components: None,
-            x_psi_psi,
-            s_psi_psi,
-            s_psi_psi_components: s_psi_psi_components
-                .map(|rows| rows.into_iter().map(derivatives).collect()),
-            s_psi_psi_penalty_components: None,
-            implicit_operator: None,
-            implicit_axis: 0,
-            implicit_group_id: None,
-        }
-    }
-}
 
 /// A derivative of a design in the coordinates `ψ` that move it, by their places among the axes of
 /// one operator.

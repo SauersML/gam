@@ -10,8 +10,7 @@ use gam_models::family_runtime::{
 use gam_models::inference::model::SavedLinkWiggleRuntime;
 use gam_problem::{BlockRole, EstimationError, InverseLink, LikelihoodSpec};
 use gam_solve::mixture_link::{
-    beta_logistic_inverse_link_jetwith_param_partials,
-    mixture_inverse_link_jetwith_rho_partials_into, sas_inverse_link_jetwith_param_partials,
+    beta_logistic_inverse_link_jetwith_param_partials, mixture_inverse_link_jetwith_rho_partials_into,
 };
 use gam_solve::model_types::{FittedLinkState, UnifiedFitResult};
 use ndarray::{Array1, Array2, array};
@@ -45,8 +44,7 @@ impl StandardPredictor {
             ))
         })?;
         let link_covariance = match fit.fitted_link_state(family)? {
-            FittedLinkState::Sas { covariance, .. }
-            | FittedLinkState::BetaLogistic { covariance, .. }
+            FittedLinkState::BetaLogistic { covariance, .. }
             | FittedLinkState::Mixture { covariance, .. } => covariance,
             FittedLinkState::Standard(_) | FittedLinkState::LatentCLogLog { .. } => None,
         };
@@ -80,10 +78,6 @@ impl StandardPredictor {
 /// `∂g⁻¹(η)/∂θ` in the fitted parameters `θ` of an adaptive link.
 fn link_parameter_gradient(link: &InverseLink, eta: f64) -> Result<Array1<f64>, EstimationError> {
     Ok(match link {
-        InverseLink::Sas(state) => {
-            let jets = sas_inverse_link_jetwith_param_partials(eta, state.epsilon, state.log_delta)?;
-            array![jets.djet_depsilon.mu, jets.djet_dlog_delta.mu]
-        }
         InverseLink::BetaLogistic(state) => {
             let jets = beta_logistic_inverse_link_jetwith_param_partials(
                 eta,
@@ -158,8 +152,7 @@ mod tests {
     use super::*;
     use crate::linalg::PredictionCovarianceBackend;
     use crate::test_support::{input_of, mean_fit};
-    use gam_problem::{ResponseFamily, StandardLink};
-    use gam_solve::mixture_link::sas_link_state_from_raw;
+    use gam_problem::{BetaLogisticState, ResponseFamily, StandardLink};
 
     #[test]
     fn the_plugin_mean_is_the_inverse_link_of_the_linear_predictor() {
@@ -188,17 +181,14 @@ mod tests {
     #[test]
     fn the_fitted_parameters_of_an_adaptive_link_reach_the_mean() {
         let (raw, covariance) = ([0.3, -0.2], array![[0.02, 0.005], [0.005, 0.03]]);
+        let state = |[epsilon, log_delta]: [f64; 2]| BetaLogisticState { epsilon, log_delta };
         let family = |raw: [f64; 2]| {
-            let state = sas_link_state_from_raw(raw[0], raw[1]).expect("a state");
-            LikelihoodSpec::new(ResponseFamily::Binomial, InverseLink::Sas(state))
+            LikelihoodSpec::new(ResponseFamily::Binomial, InverseLink::BetaLogistic(state(raw)))
         };
         let fitted = family(raw);
-        let InverseLink::Sas(state) = fitted.link else {
-            panic!("a SAS link");
-        };
         let mut fit = mean_fit(array![0.4], array![[0.0]]);
-        fit.fitted_link = FittedLinkState::Sas {
-            state,
+        fit.fitted_link = FittedLinkState::BetaLogistic {
+            state: state(raw),
             covariance: Some(covariance.clone()),
         };
         let predictor = StandardPredictor::new(&fit, &fitted, None).expect("a predictor");

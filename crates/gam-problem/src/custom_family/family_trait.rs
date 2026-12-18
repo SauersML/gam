@@ -2,24 +2,17 @@
 //! (`FamilyEvaluation`, joint-gradient/batched-term carriers) and the eval-scope /
 //! outer-eval-context enums that parameterize trait calls.
 
-use crate::custom_family::joint_newton_defaults::{
-    block_diagonal_hessian, block_diagonal_hessian_drift, block_diagonal_second_hessian_drift,
-    constant_hessian_drift,
-};
+use crate::custom_family::joint_newton_defaults::{block_diagonal_hessian, constant_hessian_drift};
 use crate::custom_family::options::{
-    BlockwiseFitOptions, OuterDerivativePolicy, assert_block_index_matches_spec,
-    assert_block_local_beta_direction, assert_block_local_eta_direction,
+    BlockwiseFitOptions, assert_block_index_matches_spec, assert_block_local_beta_direction,
     assert_blockstates_are_a_point, assert_hyper_layout_matches_specs, assert_psi_index_in_layout,
     assert_states_match_specs, assert_valid_blockspecs, assert_valid_options,
 };
-use crate::custom_family::psi_design::{
-    CustomFamilyHyperLayout, ExactNewtonJointHessianWorkspace,
-};
+use crate::custom_family::psi_design::{CustomFamilyHyperLayout, ExactNewtonJointHessianWorkspace};
 use gam_linalg::matrix::DesignMatrix;
 use crate::{
-    BlockGeometryDirectionalDerivative, BlockWorkingSet, DriftDerivResult,
-    ExactNewtonJointPsiSecondOrderTerms, ExactNewtonJointPsiTerms, ExactNewtonJointPsiWorkspace,
-    ExactOuterDerivativeOrder, ParameterBlockSpec, ParameterBlockState, PseudoLogdetMode,
+    BlockWorkingSet, ExactNewtonJointPsiWorkspace, ParameterBlockSpec, ParameterBlockState,
+    PseudoLogdetMode,
 };
 // The coordinate declaration `block_coefficient_coordinate` returns, re-exported
 // beside the constraint types it is derived from (#2748).
@@ -195,6 +188,29 @@ pub trait JeffreysThirdInformationDerivative {
             Some(axes) => jeffreys_rotated_axis_rows(&axes, basis).map(Some),
             None => Ok(None),
         }
+    }
+
+    /// The vector `{Σ_a ⟨Uᵀ D²H[e_c, e_a] U, W_a⟩}` over the coefficients `c`, and the matrix
+    /// `{Σ_a ⟨Uᵀ D³H[u_k, u_l, e_a] U, W_a⟩}` over the columns `u_k` of `directions`, with `W_a`
+    /// the symmetric `r × r` matrix in row `a` of `weights`. A row kernel contracts its derivatives
+    /// with the weights once per row, and every pair of an outer Hessian reads its trace off these
+    /// two. `None` where the family has no such kernel and the drifts are formed.
+    fn traced_axis_derivatives(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        basis: ndarray::ArrayView2<'_, f64>,
+        weights: &Array2<f64>,
+        directions: &Array2<f64>,
+    ) -> Result<Option<(Array1<f64>, Array2<f64>)>, String> {
+        let (p, r) = basis.dim();
+        assert!(
+            block_states.len() == specs.len()
+                && weights.dim() == (p, r * r)
+                && directions.nrows() == p,
+            "traced axis derivatives take one weight in the basis per coefficient"
+        );
+        Ok(None)
     }
 }
 
@@ -454,36 +470,6 @@ pub trait CustomFamily {
         Ok(None)
     }
 
-    /// Declares how much exact outer calculus this family wants to expose for
-    /// the current realized problem size.
-    ///
-    /// It is the second wherever [`Self::outer_hessian_available`]. The size of a problem doesn't
-    /// change it.
-    fn exact_outer_derivative_order(
-        &self,
-        specs: &[ParameterBlockSpec],
-        options: &BlockwiseFitOptions,
-    ) -> ExactOuterDerivativeOrder {
-        assert_valid_options(options, "exact outer derivative order");
-        if !self.outer_hessian_available(specs) {
-            return ExactOuterDerivativeOrder::First;
-        }
-        assert_valid_blockspecs(specs, "exact outer derivative order");
-        ExactOuterDerivativeOrder::Second
-    }
-
-    /// Realized outer-derivative policy: the capability query
-    /// [`Self::exact_outer_derivative_order`], wrapped for the outer planner.
-    fn outer_derivative_policy(
-        &self,
-        specs: &[ParameterBlockSpec],
-        options: &BlockwiseFitOptions,
-    ) -> OuterDerivativePolicy {
-        OuterDerivativePolicy {
-            capability: self.exact_outer_derivative_order(specs, options),
-        }
-    }
-
     /// The likelihood's own parameters that the outer search chooses, if it has any.
     fn outer_parameters(&self) -> Option<&(dyn OuterParameters<Self> + Sync)>
     where
@@ -547,38 +533,6 @@ pub trait CustomFamily {
     /// behavior must override this to return `true`.
     fn block_geometry_is_dynamic(&self) -> bool {
         false
-    }
-
-    /// The derivative of a block's effective design and offset along `d_beta`.
-    ///
-    /// It enters the drift of the predictor, `Dη = X d_beta + DX β + Do`, and that of the Hessian,
-    /// `DXᵀ W X + Xᵀ W DX + Xᵀ diag(Dw) X`. `None` declares that the geometry does not depend on
-    /// the coefficients. That is false for a family with a dynamic [`Self::block_geometry`], which
-    /// must implement this hook.
-    fn block_geometry_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_index: usize,
-        block_spec: &ParameterBlockSpec,
-        d_beta: &Array1<f64>,
-    ) -> Result<Option<BlockGeometryDirectionalDerivative>, String> {
-        // The default declares "no drift", which is only a truthful answer for
-        // a well-formed query: the index, the spec and the direction must all
-        // name the same block.
-        assert!(!block_spec.name.is_empty());
-        assert_block_index_matches_spec(
-            block_states,
-            block_index,
-            block_spec,
-            "block geometry directional derivative",
-        );
-        assert_block_local_beta_direction(
-            block_states,
-            block_index,
-            d_beta,
-            "block geometry directional derivative",
-        );
-        Ok(None)
     }
 
     /// Optional per-block coefficient projection applied after each block update.
@@ -783,63 +737,6 @@ pub trait CustomFamily {
         }
     }
 
-    /// Optional exact directional derivative of a block's ExactNewton Hessian.
-    ///
-    /// Returns `Some(dH)` where:
-    /// - `dH` is the directional derivative of the block Hessian with respect to
-    ///   the provided coefficient-space direction `d_beta` at current state.
-    /// - shape is `(p_block, p_block)`.
-    ///
-    /// Default `None` means no exact directional Hessian drift is available.
-    /// Exact REML/LAML derivative paths that require this term should treat
-    /// `None` as unavailable rather than silently substituting zero.
-    fn exact_newton_hessian_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_index: usize,
-        d_beta: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        assert_block_local_beta_direction(
-            block_states,
-            block_index,
-            d_beta,
-            "exact Newton Hessian directional derivative",
-        );
-        Ok(None)
-    }
-
-    /// Optional exact second directional derivative of a block's ExactNewton Hessian.
-    ///
-    /// Returns `Some(d2H)` where:
-    /// - `d2H` is `D²_beta H_L[u, v]` for the provided block-local
-    ///   coefficient-space directions.
-    /// - shape is `(p_block, p_block)`.
-    ///
-    /// Generic single-block REML/LAML Hessian evaluation requires this term for
-    /// `BlockWorkingSet::ExactNewton` blocks; `None` means the exact second
-    /// Hessian drift is unavailable.
-    fn exact_newton_hessian_second_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_index: usize,
-        d_beta_u: &Array1<f64>,
-        d_beta_v: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        assert_block_local_beta_direction(
-            block_states,
-            block_index,
-            d_beta_u,
-            "exact Newton Hessian second directional derivative (u)",
-        );
-        assert_block_local_beta_direction(
-            block_states,
-            block_index,
-            d_beta_v,
-            "exact Newton Hessian second directional derivative (v)",
-        );
-        Ok(None)
-    }
-
     /// The joint Hessian `H_L = −∇²ℓ` over the coefficients of all blocks, in block order and
     /// without the penalties. `None` says that the family does not supply it, as the default does
     /// wherever there is a coefficient.
@@ -913,14 +810,6 @@ pub trait CustomFamily {
         Ok(None)
     }
 
-    /// Whether the family gives the second derivatives that an outer Hessian is made of. A family
-    /// whose curvature moves with β and that publishes only its first derivative answers `false`,
-    /// and its strengths are searched on the gradient.
-    fn outer_hessian_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        assert_valid_blockspecs(specs, "outer Hessian availability");
-        true
-    }
-
     /// The joint Hessian from the realized block specs, for a family that does not keep their
     /// designs itself. The default is [`Self::exact_newton_joint_hessian`].
     ///
@@ -935,7 +824,7 @@ pub trait CustomFamily {
     ) -> Result<Option<Array2<f64>>, String> {
         match self.exact_newton_joint_hessian(block_states)? {
             None if specs.len() <= 1 || self.likelihood_blocks_uncoupled() => {
-                block_diagonal_hessian(self, block_states, specs)
+                block_diagonal_hessian(self, block_states, specs).map(Some)
             }
             supplied => Ok(supplied),
         }
@@ -1364,7 +1253,7 @@ pub trait CustomFamily {
 
     /// `{∂_ψ D_β H_info[e_a]|_β}` over every coefficient axis `a`, in axis order: the companion
     /// of [`Self::joint_jeffreys_information_psi_derivative`] in place of
-    /// [`Self::exact_newton_joint_psihessian_directional_derivatives_all_beta_axes`].
+    /// [`ExactNewtonJointPsiWorkspace::hessian_directional_derivatives_all_beta_axes`].
     /// `Unpublished` refuses the explicit-ψ Jeffreys terms for such a family.
     fn joint_jeffreys_information_psi_derivative_all_axes(
         &self,
@@ -1410,7 +1299,7 @@ pub trait CustomFamily {
     /// `{∂_{ψ_i}∂_{ψ_j} D_β H_info[e_a]|_β}` over every coefficient axis `a`, for a family whose
     /// information is NOT the observed joint Hessian (gam#2922): what the explicit Jeffreys
     /// curvature's ψ pair reads in place of
-    /// [`Self::exact_newton_joint_psisecond_order_hessian_directional_derivative_all_beta_axes`].
+    /// [`ExactNewtonJointPsiWorkspace::second_order_hessian_directional_derivative_all_beta_axes`].
     /// `Unpublished` refuses that curvature for such a family.
     fn joint_jeffreys_information_psi_second_derivative_all_axes(
         &self,
@@ -1434,7 +1323,7 @@ pub trait CustomFamily {
     /// `{∂_ψ D²_β H_info[direction, e_a]|_β}` over every coefficient axis `a`, for a family whose
     /// information is NOT the observed joint Hessian (gam#2922): what the explicit Jeffreys
     /// curvature's ψ completion and β-ψ drift read in place of
-    /// [`Self::exact_newton_joint_psihessian_second_directional_derivative_all_beta_axes`].
+    /// [`ExactNewtonJointPsiWorkspace::hessian_second_directional_derivative_all_beta_axes`].
     /// `Unpublished` refuses that curvature for such a family.
     fn joint_jeffreys_information_psi_directional_second_all_axes(
         &self,
@@ -1494,12 +1383,8 @@ pub trait CustomFamily {
         specs: &[ParameterBlockSpec],
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        match self.exact_newton_joint_hessian_directional_derivative(block_states, d_beta_flat)? {
-            None if specs.len() <= 1 || self.likelihood_blocks_uncoupled() => {
-                block_diagonal_hessian_drift(self, block_states, specs, d_beta_flat)
-            }
-            supplied => Ok(supplied),
-        }
+        assert_states_match_specs(block_states, specs, "drift of the joint Hessian");
+        self.exact_newton_joint_hessian_directional_derivative(block_states, d_beta_flat)
     }
 
     /// The second drift `D²_β H_L` along `d_beta_u_flat` and `d_betav_flat` of
@@ -1511,126 +1396,17 @@ pub trait CustomFamily {
         d_beta_u_flat: &Array1<f64>,
         d_betav_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        match self.exact_newton_joint_hessiansecond_directional_derivative(
+        assert_states_match_specs(block_states, specs, "second drift of the joint Hessian");
+        self.exact_newton_joint_hessiansecond_directional_derivative(
             block_states,
             d_beta_u_flat,
             d_betav_flat,
-        )? {
-            None if specs.len() <= 1 || self.likelihood_blocks_uncoupled() => {
-                block_diagonal_second_hessian_drift(self, block_states, d_beta_u_flat, d_betav_flat)
-            }
-            supplied => Ok(supplied),
-        }
+        )
     }
 
-    /// Optional exact directional derivative of diagonal working weights along
-    /// a predictor-space direction `d_eta` for `BlockWorkingSet::Diagonal`.
-    ///
-    /// This callback supplies the `dw` term in
-    ///
-    ///   D_beta J\[u\] = X^T diag(dw) X
-    ///
-    /// for diagonal working-set blocks with
-    ///
-    ///   J = X^T W X + S.
-    ///
-    /// Default `None` means no exact working-weight directional derivative is
-    /// available. Exact REML/LAML derivative paths should not silently replace
-    /// this with zero unless the family truly has constant working weights.
-    fn diagonalworking_weights_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_index: usize,
-        d_eta: &Array1<f64>,
-    ) -> Result<Option<Array1<f64>>, String> {
-        assert_block_local_eta_direction(
-            block_states,
-            block_index,
-            d_eta,
-            "diagonal working-weight directional derivative",
-        );
-        Ok(None)
-    }
-
-    /// The likelihood's explicit first-order terms in design coordinate `psi_index` at fixed `β`,
-    /// over the flattened coefficients: the derivatives of `−ℓ`, of its score and of its Hessian.
-    /// The caller adds the penalty's share and the response of the mode.
-    ///
-    /// This hook and the two below default to what the family's ψ workspace
-    /// answers, so a family with a workspace need not write them.
-    fn exact_newton_joint_psi_terms(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &CustomFamilyHyperLayout,
-        psi_index: usize,
-    ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
-        assert_valid_blockspecs(specs, "exact Newton joint psi terms");
-        assert_states_match_specs(block_states, specs, "exact Newton joint psi terms");
-        assert_hyper_layout_matches_specs(hyper_layout, specs, "exact Newton joint psi terms");
-        assert_psi_index_in_layout(hyper_layout, psi_index, "exact Newton joint psi terms");
-        match self.exact_newton_joint_psi_workspace(block_states, specs, hyper_layout)? {
-            Some(workspace) => workspace.first_order_terms(psi_index),
-            None => Ok(None),
-        }
-    }
-
-    /// Optional exact second-order joint psi terms over the flattened
-    /// coefficient vector.
-    ///
-    /// For two outer coordinates theta_i, theta_j the exact profiled/Laplace
-    /// Hessian uses fixed-beta second partials
-    ///
-    ///   V_{ij}^explicit, g_{ij}^explicit, H_{ij}^explicit.
-    ///
-    /// For psi/psi blocks this callback returns those explicit family terms in
-    /// flattened coefficient coordinates. Generic code adds penalty
-    /// contributions and profile/Laplace corrections.
-    fn exact_newton_joint_psisecond_order_terms(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &CustomFamilyHyperLayout,
-        psi_index_i: usize,
-        psi_index_j: usize,
-    ) -> Result<Option<ExactNewtonJointPsiSecondOrderTerms>, String> {
-        assert_valid_blockspecs(specs, "exact Newton joint psi second-order terms");
-        assert_states_match_specs(
-            block_states,
-            specs,
-            "exact Newton joint psi second-order terms",
-        );
-        assert_hyper_layout_matches_specs(
-            hyper_layout,
-            specs,
-            "exact Newton joint psi second-order terms",
-        );
-        assert_psi_index_in_layout(
-            hyper_layout,
-            psi_index_i,
-            "exact Newton joint psi second-order terms (i)",
-        );
-        assert_psi_index_in_layout(
-            hyper_layout,
-            psi_index_j,
-            "exact Newton joint psi second-order terms (j)",
-        );
-        match self.exact_newton_joint_psi_workspace(block_states, specs, hyper_layout)? {
-            Some(workspace) => workspace.second_order_terms(psi_index_i, psi_index_j),
-            None => Ok(None),
-        }
-    }
-
-    /// Optional per-evaluation workspace for exact joint ψ derivatives.
-    ///
-    /// Families with expensive exact ψ calculus can override this hook to
-    /// precompute shared state once per outer evaluation and serve:
-    ///
-    /// - exact fixed-β ψψ second-order terms, and
-    /// - exact mixed β/ψ Hessian drifts `D_β H_ψ[u]`
-    ///
-    /// from one cached workspace. Generic code falls back to the direct hooks
-    /// above when no workspace is provided.
+    /// The likelihood's explicit derivatives in the coordinates of `hyper_layout` at fixed `β`:
+    /// those of `−ℓ`, of its score and of its Hessian. The caller adds the penalty's share and the
+    /// response of the mode. `None` where no coordinate moves the likelihood.
     fn exact_newton_joint_psi_workspace(
         &self,
         block_states: &[ParameterBlockState],
@@ -1640,129 +1416,6 @@ pub trait CustomFamily {
         assert_valid_blockspecs(specs, "exact Newton joint psi workspace");
         assert_states_match_specs(block_states, specs, "exact Newton joint psi workspace");
         assert_hyper_layout_matches_specs(hyper_layout, specs, "exact Newton joint psi workspace");
-        Ok(None)
-    }
-
-    /// Whether the family's exact joint ψ workspace should also be built for
-    /// first-order ψ terms during outer gradient evaluation.
-    ///
-    /// Default `false` avoids forcing every family to pay workspace setup cost
-    /// on gradient-only outer evaluations. Families with expensive shared state
-    /// that is reused by both first- and second-order ψ calculus can opt in.
-    fn exact_newton_joint_psi_workspace_for_first_order_terms(&self) -> bool {
-        false
-    }
-
-    /// The dense mixed drift `D_β(∂_ψ H_L)` along a coefficient direction, for design coordinate
-    /// `psi_index`. A family that can keep it in operator form offers it through
-    /// [`Self::exact_newton_joint_psi_workspace`].
-    fn exact_newton_joint_psihessian_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &CustomFamilyHyperLayout,
-        psi_index: usize,
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let context = "exact Newton joint psi Hessian directional derivative";
-        assert_valid_blockspecs(specs, context);
-        assert_states_match_specs(block_states, specs, context);
-        assert_hyper_layout_matches_specs(hyper_layout, specs, context);
-        assert_psi_index_in_layout(hyper_layout, psi_index, context);
-        // `u` is flattened over every block, not block-local.
-        assert_eq!(
-            d_beta_flat.len(),
-            block_states.iter().map(|s| s.beta.len()).sum::<usize>(),
-            "{context}: direction is not in the joint coefficient space"
-        );
-        assert!(
-            d_beta_flat.iter().all(|v| !v.is_nan()),
-            "{context}: NaN entry in the joint coefficient direction"
-        );
-        let Some(workspace) =
-            self.exact_newton_joint_psi_workspace(block_states, specs, hyper_layout)?
-        else {
-            return Ok(None);
-        };
-        let drift = workspace.hessian_directional_derivative(psi_index, d_beta_flat)?;
-        Ok(drift.map(|drift| match drift {
-            DriftDerivResult::Dense(matrix) => matrix,
-            DriftDerivResult::Operator(operator) => operator.to_dense(),
-        }))
-    }
-
-    /// [`Self::exact_newton_joint_psihessian_directional_derivative`] along
-    /// EVERY joint coefficient axis at one ψ axis, `p` matrices in axis order.
-    ///
-    /// The ψ-hyper build's Firth branch needs all of them, and materializing
-    /// each with its own row sweep cost `3p` sweeps per ψ axis (gam#979: 58 s
-    /// per gradient on the rigid marginal-slope arm at n=4800, p=89). A family
-    /// whose row kernels are linear in the direction can build the whole set
-    /// from one sweep; this default is the per-axis loop, so a family without
-    /// that sweep answers exactly what it answered before, and `None` on any
-    /// axis is `None` for the set.
-    fn exact_newton_joint_psihessian_directional_derivatives_all_beta_axes(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &CustomFamilyHyperLayout,
-        psi_index: usize,
-    ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        let total: usize = block_states.iter().map(|state| state.beta.len()).sum();
-        let mut axes = Vec::with_capacity(total);
-        for axis in 0..total {
-            let mut direction = Array1::<f64>::zeros(total);
-            direction[axis] = 1.0;
-            match self.exact_newton_joint_psihessian_directional_derivative(
-                block_states,
-                specs,
-                hyper_layout,
-                psi_index,
-                &direction,
-            )? {
-                Some(matrix) => axes.push(matrix),
-                None => return Ok(None),
-            }
-        }
-        Ok(Some(axes))
-    }
-
-    /// Third information derivatives {D_beta_axis D_beta_direction D_psi H}.
-    /// Required for the mixed coefficient/design derivative of Jeffreys curvature.
-    fn exact_newton_joint_psihessian_second_directional_derivative_all_beta_axes(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &CustomFamilyHyperLayout,
-        psi_index: usize,
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        let context = "second beta derivative of joint psi information";
-        assert_valid_blockspecs(specs, context);
-        assert_states_match_specs(block_states, specs, context);
-        assert_hyper_layout_matches_specs(hyper_layout, specs, context);
-        assert_psi_index_in_layout(hyper_layout, psi_index, context);
-        assert_eq!(d_beta_flat.len(), block_states.iter().map(|state| state.beta.len()).sum::<usize>(), "{context}: joint direction width");
-        assert!(d_beta_flat.iter().all(|value| value.is_finite()), "{context}: non-finite direction");
-        Ok(None)
-    }
-
-    /// Third information derivatives {D_beta_axis D_psi_i D_psi_j H}.
-    /// None declares unavailable curvature; it does not declare zero.
-    fn exact_newton_joint_psisecond_order_hessian_directional_derivative_all_beta_axes(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &CustomFamilyHyperLayout,
-        psi_i: usize,
-        psi_j: usize,
-    ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        let context = "beta derivative of joint psi-pair information";
-        assert_valid_blockspecs(specs, context);
-        assert_states_match_specs(block_states, specs, context);
-        assert_hyper_layout_matches_specs(hyper_layout, specs, context);
-        assert_psi_index_in_layout(hyper_layout, psi_i, context);
-        assert_psi_index_in_layout(hyper_layout, psi_j, context);
         Ok(None)
     }
 
