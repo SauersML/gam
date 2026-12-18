@@ -1215,8 +1215,9 @@ pub struct FitOptions {
     /// is not finite is not known, and the search places it as in a first fit.
     pub start_log_strengths: Option<Vec<f64>>,
     /// The fit is only where another search starts. Its own search stops at the first
-    /// certified point and does not follow the criterion along level smoothing parameters:
-    /// the later search does that at its own end, on the model that is published.
+    /// certified point. It admits no block correction there and does not follow the
+    /// criterion along level smoothing parameters: the later search does that at its own
+    /// end, on the model that is published.
     pub preliminary: bool,
 }
 

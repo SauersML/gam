@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **A bent link no longer refines its starting point at great cost.** The first fit under `linkwiggle()`, and
+  the one before a search over length scales, only say where the next search starts. They still corrected their
+  criterion for the shape of the posterior, and the result was thrown away. For a yes/no answer with 3,000
+  rows and 120 columns one step of that took 85 seconds.
 - **The rows of a survival marginal slope are always computed on the processor.** A graphics card could save at
   most 2% of such a fit. The matrix products still use one, and `config={"gpu": "required"}` no longer
   refuses a survival slope that varies along follow-up or has a declared law of the score.
