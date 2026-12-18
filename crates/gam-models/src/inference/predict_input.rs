@@ -259,9 +259,9 @@ pub fn build_marginal_slope_local_auxiliary_matrix(
 
 mod transformation_normal;
 pub use transformation_normal::{
-    TRANSFORMATION_NORMAL_BAND_Z_MAX, TRANSFORMATION_NORMAL_BAND_Z_NODES,
-    TransformationNormalMean, TransformationNormalQuantileGrid,
+    TransformationNormalMean, TransformationNormalPrediction, TransformationNormalQuantileGrid,
     build_transformation_normal_observed_scores, build_transformation_normal_quantile_grid,
+    predict_transformation_normal,
 };
 
 /// The saved mean-term design at new rows, clipped to the training ranges.

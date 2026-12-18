@@ -58,7 +58,6 @@ use gam::predict::input::{
 };
 use gam::predict::{
     InferenceCovarianceMode, PredictOptions, generative_spec_for_saved_model, predict_table,
-    predict_transformation_normal,
 };
 use gam::probability::{normal_cdf, standard_normal_quantile};
 use gam::test_support::synthetic::SplitMixNormalRng;
@@ -202,9 +201,6 @@ fn ctn_predictive_quantiles_invert_the_models_own_transform_2600() {
     );
 
     // ---- (1) the reported quantile is a quantile ---------------------------
-    // The production ladder: `TRANSFORMATION_NORMAL_BAND_Z_NODES = 65` nodes
-    // evenly spaced over `±TRANSFORMATION_NORMAL_BAND_Z_MAX = 4`, which is
-    // exactly what the predictor interpolates to build response-scale bands.
     const LADDER_NODES: usize = 65;
     const LADDER_Z_MAX: f64 = 4.0;
     let ladder_step = 2.0 * LADDER_Z_MAX / ((LADDER_NODES - 1) as f64);
@@ -423,32 +419,42 @@ fn ctn_inverse_transform_draws_have_no_atoms_at_the_support_2600() {
 
 #[test]
 fn ctn_observation_bands_are_the_models_own_quantiles_at_every_level_2600() {
-    // The band a user actually receives, through the production predictor, at
-    // three levels that bracket the two places the ladder used to stop being a
-    // quantile: inside the tabulated support, past the fitted support (where the
-    // grid inversion clamped), and past the ladder's own `z_max = 4` (where the
-    // ladder clamped).
+    // The band a user receives, at three levels: inside the fitted support, past it, where the
+    // inversion once returned its end, and past `z = 4`, where the last of the tabulated quantiles
+    // stood.
     let fixture = fit_lognormal_ctn(1.0);
-    let frame = fixture.frame(N);
-    let zero = Array1::<f64>::zeros(N);
-    let input = build_predict_input_for_model(
+    let table = EncodedDataset { values: fixture.frame(1), ..fixture.table.clone() };
+    let grid = build_transformation_normal_quantile_grid(
         &fixture.model,
-        frame.view(),
+        table.values.view(),
         &fixture.col_map,
         fixture.model.training_headers.as_ref(),
-        &zero,
-        &zero,
-        false,
+        &Array1::zeros(1),
     )
-    .expect("CTN predict input");
+    .expect("the fitted transformation");
+    // With an intercept alone the coordinates of the row are the coefficients.
+    let chart = fixture.model.transformation_chart.as_ref().expect("a response chart");
+    let fit = fixture.model.unified().expect("a fit");
+    let covariance = fit.beta_covariance().expect("a posterior covariance");
+    let predictive_level = |z: f64| {
+        (0..2).fold(z, |level, _| {
+            let y = grid.table.invert(0, level);
+            let (basis, _) = chart.bases_at(Array1::from_vec(vec![y]).view()).expect("a basis row");
+            let basis = basis.row(0);
+            z * (1.0 + basis.dot(&covariance.dot(&basis))).sqrt()
+        })
+    };
 
     let mut previous: Option<(f64, f64)> = None;
     for &level in &[0.95_f64, 0.9995, 0.999_999] {
-        let band = predict_transformation_normal(&input, Some(level))
-            .expect("a prediction with an observation band")
-            .observation
-            .expect("CTN reports a response-scale observation band");
-        let (lower, upper) = (band.lower[0], band.upper[0]);
+        let options = PredictOptions {
+            level: Some(level),
+            observation_interval: true,
+            ..PredictOptions::default()
+        };
+        let band = predict_table(&fixture.model, &table, &options).expect("a prediction with a band");
+        let limit = |name: &str| band.column(name).expect("a limit of the band")[0];
+        let (lower, upper) = (limit("observation_lower"), limit("observation_upper"));
         // The band limits are posterior-predictive quantiles, the plug-in quantiles at
         // the level `z·√(1 + s²)`, so the transform the production score path reports
         // sits at or past `±Φ⁻¹((1+level)/2)`: coefficient uncertainty only widens a
@@ -464,13 +470,16 @@ fn ctn_observation_bands_are_the_models_own_quantiles_at_every_level_2600() {
             lower < upper,
             "the observation band is not ordered at level {level}: [{lower}, {upper}]"
         );
-        // One percent of the ladder's own step (0.125) is the same "resolved" bar
-        // the table round trip uses.
-        for (side, score, target) in [("lower", scores[0], -z), ("upper", scores[1], z)] {
+        // Read off a cubic through 33 stored quantiles, a limit missed its level by up to 1e-5, and
+        // by far more on a chord, which took over where the cubic could overshoot.
+        for (limit, target) in [(lower, -z), (upper, z)] {
+            let score = grid.table.evaluate(0, limit);
+            let wider = predictive_level(target);
+            assert!(wider.abs() > z, "the uncertainty of the coefficients does not widen z={target}");
             assert!(
-                score * target.signum() >= z - 0.01 * 0.125,
-                "the {side} observation limit at level {level} is narrower than the plug-in \
-                 quantile: h(limit)={score:+.8} against {target:+.8}"
+                (score - wider).abs() <= 1.0e-9,
+                "a limit at level {level} is not the quantile of its level: h = {score:+.12} for \
+                 {wider:+.12}"
             );
         }
         if let Some((previous_lower, previous_upper)) = previous {

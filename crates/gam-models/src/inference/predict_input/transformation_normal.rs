@@ -21,34 +21,6 @@ use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterato
 use std::collections::HashMap;
 use std::ops::Range;
 
-/// Number of latent-z nodes on which the CTM predict input tabulates the
-/// response-scale predictive quantile ladder `h⁻¹(z_j | x_i)`. Each ladder row
-/// holds the node values and then their exact latent slopes, `2·m = 66`
-/// entries, the same per-row budget the 65-node value-only ladder spent. At the
-/// resulting step `0.25` the exact-slope cubic Hermite carries
-/// `O(Δz⁴·y⁽⁴⁾/384) ≈ 1e-5` relative error for a lognormal response.
-pub const TRANSFORMATION_NORMAL_BAND_Z_NODES: usize = 33;
-
-/// Half-width of the latent-z ladder. `Φ(4) ≈ 0.999968`, so every two-sided
-/// observation level up to ≈ 0.99993 interpolates strictly inside the ladder;
-/// beyond it the band continues affinely at the end node's exact slope (#2600).
-pub const TRANSFORMATION_NORMAL_BAND_Z_MAX: f64 = 4.0;
-
-/// The fixed, evenly spaced latent-z ladder shared by the CTM input builder
-/// (which tabulates `h⁻¹` on it) and the transformation-normal predictor
-/// (which interpolates it to build response-scale observation bands). The CTM
-/// predictive is `Y | x = h⁻¹(Z | x)` with `Z ~ N(0,1)`, so the response-scale
-/// `p`-quantile is exactly `h⁻¹(Φ⁻¹(p) | x)` — quantiles map through the
-/// monotone inverse transform; they are NOT `E[Y|x] ± z·σ` in latent-normal
-/// units.
-pub(crate) fn transformation_normal_band_z_nodes() -> Array1<f64> {
-    Array1::from_shape_fn(TRANSFORMATION_NORMAL_BAND_Z_NODES, |j| {
-        -TRANSFORMATION_NORMAL_BAND_Z_MAX
-            + 2.0 * TRANSFORMATION_NORMAL_BAND_Z_MAX * (j as f64)
-                / ((TRANSFORMATION_NORMAL_BAND_Z_NODES - 1) as f64)
-    })
-}
-
 fn invalid(reason: impl std::fmt::Display) -> PredictInputError {
     PredictInputError::InvalidInput {
         reason: format!("transformation-normal prediction: {reason}"),
@@ -180,28 +152,28 @@ impl<'a> CtnRows<'a> {
         ctn_scores(&h).map_err(invalid)
     }
 
-    /// The two quantities that depend on the coefficient covariance: the
-    /// posterior-mean correction ([`Self::mean_correction`]) and the predictive
-    /// quantile ladder ([`Self::quantile_ladder`]) of every row.
+    /// What depends on the coefficient covariance, for every row: the posterior-mean
+    /// correction ([`Self::mean_correction`]) and the predictive quantiles at the
+    /// latent `levels` ([`Self::quantiles`]).
     fn posterior(
         &self,
         covariance: &Array2<f64>,
         quadrature: &CtnPredictiveQuadrature<'_>,
+        levels: &[f64],
     ) -> Result<(Array1<f64>, Array2<f64>), PredictInputError> {
         let nodes = self.bases_at(quadrature.nodes().to_owned())?;
         let (lower, upper) = self.chart.support().map_err(invalid)?;
         let ends = self.bases_at(Array1::from_vec(vec![lower, upper]))?;
         let alpha_covariances =
             alpha_covariances(covariance, &self.covariate_rows, self.chart.p_resp());
-        let z_nodes = transformation_normal_band_z_nodes();
         let mut correction = Array1::<f64>::zeros(self.n());
-        let mut ladder = Array2::<f64>::zeros((self.n(), 2 * z_nodes.len()));
-        ladder
+        let mut quantiles = Array2::<f64>::zeros((self.n(), levels.len()));
+        quantiles
             .axis_iter_mut(Axis(0))
             .into_par_iter()
             .zip(correction.axis_iter_mut(Axis(0)))
             .enumerate()
-            .try_for_each(|(i, (ladder_row, mut correction_row))| {
+            .try_for_each(|(i, (quantiles, mut correction_row))| {
                 let alpha_covariance = alpha_covariances.index_axis(Axis(0), i).to_owned();
                 correction_row.fill(self.mean_correction(
                     i,
@@ -210,20 +182,14 @@ impl<'a> CtnRows<'a> {
                     &nodes,
                     &ends,
                 ));
-                self.quantile_ladder(
-                    i,
-                    &alpha_covariance,
-                    quadrature.table(),
-                    &z_nodes,
-                    ladder_row,
-                )
+                self.quantiles(i, &alpha_covariance, quadrature.table(), levels, quantiles)
             })?;
         if let Some((i, value)) = correction.iter().enumerate().find(|(_, v)| !v.is_finite()) {
             return Err(invalid(format!(
                 "the posterior-mean correction of row {i} is not finite ({value})"
             )));
         }
-        Ok((correction, ladder))
+        Ok((correction, quantiles))
     }
 
     /// The Laplace-order posterior-mean correction to the plug-in CTM mean `E[Y|x]`
@@ -266,7 +232,8 @@ impl<'a> CtnRows<'a> {
         quadrature.mean_correction(i, variance.view(), [end(0), end(1)])
     }
 
-    /// The response-scale posterior-predictive quantile ladder (SPEC rule 3).
+    /// The posterior-predictive quantiles of a fresh response at the latent `levels`
+    /// (SPEC rule 3).
     ///
     /// A fresh response has the distribution function `F(t|x) = E_α Φ(h(t; α))`. To
     /// the order of the Laplace approximation, the order [`Self::mean_correction`]
@@ -279,41 +246,32 @@ impl<'a> CtnRows<'a> {
     /// `v` the variance of the tail slope `γ`, and it need not increase, because the
     /// Gaussian puts mass on slopes the likelihood forbids.
     ///
-    /// Each row holds the quantiles on the fixed latent ladder followed by their
-    /// exact latent slopes. A row whose quantiles do not increase is stored as NaN,
-    /// and the predictor refuses its bands.
-    fn quantile_ladder(
+    /// The coefficients can be so uncertain that the level of [`predictive_level`]
+    /// falls while `z` rises. There is no quantile there, and the value is NaN.
+    fn quantiles(
         &self,
         i: usize,
         alpha_covariance: &Array2<f64>,
         table: &CtnTransformTable,
-        z_nodes: &Array1<f64>,
-        mut ladder: ndarray::ArrayViewMut1<'_, f64>,
+        levels: &[f64],
+        mut quantiles: ndarray::ArrayViewMut1<'_, f64>,
     ) -> Result<(), PredictInputError> {
-        let mut levels: Vec<(f64, f64)> = z_nodes.iter().map(|&z| (z, 1.0)).collect();
+        let mut wider: Vec<(f64, f64)> = levels.iter().map(|&z| (z, 1.0)).collect();
         for _ in 0..2 {
-            let inverse: Vec<(f64, f64)> = levels
+            let inverse: Vec<(f64, f64)> = wider
                 .iter()
                 .map(|&(level, _)| table.invert_with_slope(i, level))
                 .collect();
             let at = self.bases_at(inverse.iter().map(|&(y, _)| y).collect())?;
             let sigma_value = at.value.dot(alpha_covariance);
-            for (j, (level, &z)) in levels.iter_mut().zip(z_nodes).enumerate() {
+            for (j, (level, &z)) in wider.iter_mut().zip(levels).enumerate() {
                 let variance = at.value.row(j).dot(&sigma_value.row(j));
                 let cross = at.slope.row(j).dot(&sigma_value.row(j));
                 *level = predictive_level(z, variance, cross * inverse[j].1 * level.1);
             }
         }
-        let mut previous = f64::NEG_INFINITY;
-        for (j, (level, rate)) in levels.into_iter().enumerate() {
-            let (value, slope) = table.invert_with_slope(i, level);
-            if !(rate > 0.0 && value > previous) {
-                ladder.fill(f64::NAN);
-                return Ok(());
-            }
-            previous = value;
-            ladder[j] = value;
-            ladder[z_nodes.len() + j] = slope * rate;
+        for (quantile, (level, rate)) in quantiles.iter_mut().zip(wider) {
+            *quantile = if rate > 0.0 { table.invert(i, level) } else { f64::NAN };
         }
         Ok(())
     }
@@ -325,8 +283,8 @@ impl<'a> CtnRows<'a> {
 /// With `h(t) = ĥ(t) + δ`, `δ` of mean zero and variance `s²(t)`,
 /// `E Φ(h) = Φ(ĥ) − ½s²ĥφ(ĥ) + …`, so the level is `z(1 + ½s²)` to that order, `s²`
 /// read at the plug-in quantile of `z`. The form `z√(1 + s²)` is exact where `s²` is
-/// constant, it is never inside `z`, and it is finite at every level. The ladder then
-/// reads `s²` once more, at the quantile of that level, and so agrees with the closed
+/// constant, it is never inside `z`, and it is finite at every level. `s²` is then
+/// read once more, at the quantile of that level, and so agrees with the closed
 /// form `z = ĥ/√(1 + s²)` to second order in the covariance.
 ///
 /// `half_rate` is half the derivative of `s²` along `z`.
@@ -380,17 +338,40 @@ fn conditional_mean(
     }
 }
 
-/// The default prediction: `offset` carries the plug-in mean `E[Y|x]`,
-/// `auxiliary_scalar` its posterior-mean correction, and `auxiliary_matrix` the
-/// predictive quantile ladder the observation bands are read from.
-///
-/// Rows are read in chunks, so that memory does not grow with the table of each
-/// row's transformation.
-pub(super) fn predict_input(
+/// The prediction of a transformation-normal model.
+pub struct TransformationNormalPrediction {
+    /// `E[Y | x]` of each row at the fitted coefficients.
+    pub mean_plugin: Array1<f64>,
+    /// What their posterior adds to it (gam#1612).
+    pub correction: Array1<f64>,
+    /// The quantiles of a fresh response, a column for each latent level asked for. NaN
+    /// where the coefficients are so uncertain that a row has none at that level.
+    pub quantiles: Array2<f64>,
+}
+
+/// The prediction at new rows, with the quantiles of a fresh response at the latent
+/// `levels`: `Φ⁻¹(p)` for the probability `p`.
+pub fn predict_transformation_normal(
+    model: &FittedModel,
+    data: ArrayView2<'_, f64>,
+    col_map: &HashMap<String, usize>,
+    training_headers: Option<&Vec<String>>,
+    offset: &Array1<f64>,
+    levels: &[f64],
+) -> Result<TransformationNormalPrediction, String> {
+    require_transformation_normal(model)?;
+    let design = prediction_design(model, data, col_map, training_headers)?;
+    Ok(predict(model, &design, offset, levels)?)
+}
+
+/// Rows are read in chunks, so that memory does not grow with the table of each row's
+/// transformation.
+fn predict(
     model: &FittedModel,
     design: &TermCollectionPredictionDesign,
     offset: &Array1<f64>,
-) -> Result<PredictInput, PredictInputError> {
+    levels: &[f64],
+) -> Result<TransformationNormalPrediction, PredictInputError> {
     let offset = design
         .compose_offset(offset.view(), "transformation-normal prediction")
         .map_err(invalid)?;
@@ -399,9 +380,11 @@ pub(super) fn predict_input(
         .and_then(|fit| fit.beta_covariance())
         .ok_or_else(|| missing("coefficient posterior covariance"))?;
     let n = offset.len();
-    let mut mean = Array1::<f64>::zeros(n);
-    let mut correction = Array1::<f64>::zeros(n);
-    let mut ladder = Array2::<f64>::zeros((n, 2 * TRANSFORMATION_NORMAL_BAND_Z_NODES));
+    let mut prediction = TransformationNormalPrediction {
+        mean_plugin: Array1::zeros(n),
+        correction: Array1::zeros(n),
+        quantiles: Array2::zeros((n, levels.len())),
+    };
     let chart = response_chart(model)?;
     // Per response column: covariances with a row of coefficients and with the other
     // columns, and at most `degree + 1` control steps.
@@ -419,21 +402,32 @@ pub(super) fn predict_input(
         }
         let table = rows.transform_table()?;
         let quadrature = table.predictive_quadrature();
-        let (chunk_correction, chunk_ladder) = rows.posterior(covariance, &quadrature)?;
-        mean.slice_mut(s![range.clone()])
-            .assign(&conditional_mean(&quadrature)?);
-        correction
+        let (correction, quantiles) = rows.posterior(covariance, &quadrature, levels)?;
+        prediction
+            .mean_plugin
             .slice_mut(s![range.clone()])
-            .assign(&chunk_correction);
-        ladder.slice_mut(s![range, ..]).assign(&chunk_ladder);
+            .assign(&conditional_mean(&quadrature)?);
+        prediction.correction.slice_mut(s![range.clone()]).assign(&correction);
+        prediction.quantiles.slice_mut(s![range, ..]).assign(&quantiles);
     }
+    Ok(prediction)
+}
+
+/// The default prediction in the form all model classes share: `offset` carries the
+/// plug-in mean `E[Y|x]` and `auxiliary_scalar` its posterior-mean correction.
+pub(super) fn predict_input(
+    model: &FittedModel,
+    design: &TermCollectionPredictionDesign,
+    offset: &Array1<f64>,
+) -> Result<PredictInput, PredictInputError> {
+    let prediction = predict(model, design, offset, &[])?;
     Ok(PredictInput {
-        design: DesignMatrix::from(Array2::ones((n, 1))),
-        offset: mean,
+        design: DesignMatrix::from(Array2::ones((offset.len(), 1))),
+        offset: prediction.mean_plugin,
         design_noise: None,
         offset_noise: None,
-        auxiliary_scalar: Some(correction),
-        auxiliary_matrix: Some(ladder),
+        auxiliary_scalar: Some(prediction.correction),
+        auxiliary_matrix: None,
     })
 }
 
