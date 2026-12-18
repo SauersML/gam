@@ -741,9 +741,6 @@ pub(crate) fn run_outer_with_plan(
                     .with_gradient_tolerance(grad_tol)
                     .with_max_iterations(max_iter)
                     .with_initial_sample(seed.clone(), initial_sample);
-                if let Some(sigma) = config.arc_initial_regularization {
-                    optimizer = optimizer.with_initial_regularization(sigma);
-                }
                 // A walk that ends on its budget has to be able to say whether it
                 // crawled or thrashed (#2735).
                 let arc_census = Arc::new(OuterStepCensus::default());
