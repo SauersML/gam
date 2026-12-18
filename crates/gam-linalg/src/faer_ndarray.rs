@@ -1775,7 +1775,7 @@ fn pivoted_nullspace_basis<S: Data<Elem = f64>>(
 ///
 /// `Qᵀ·Eᵀ` is exactly zero past its staircase. `EᵀE + C` rounds at `ε·‖E‖²` in every direction;
 /// in these coordinates it does so only along those that the long rows reach.
-pub fn graded_basis(rows: &Array2<f64>) -> (Array2<f64>, Array2<f64>) {
+pub(crate) fn graded_basis(rows: &Array2<f64>) -> (Array2<f64>, Array2<f64>) {
     let (count, width) = rows.dim();
     let mut turned = Array2::<f64>::zeros((width, count));
     if rows.iter().all(|value| *value == 0.0) {
