@@ -10,10 +10,10 @@
 - **A smooth that the best smoothing parameter flattens keeps the bend that the data still allow.** Predictions and
   their intervals were centred on the curve at the best smoothing parameter. In weak data that is often a
   straight line, while most of the parameters that the data allow leave a bend. Predictions under a straight link,
-  the default intervals of every fit without constraints, `sample()`, `partial_effect()` and
-  `difference_smooth()` now have the mean over the smoothing parameters as their centre.
-  `linear_predictor_plugin`, `mean_plugin` and the summary keep the coefficients at the best one.
-  `design_matrix()` gives both centres: `posterior_center_smoothing_corrected` is new.
+  the default intervals of every fit without constraints and `sample()` now have the mean over the smoothing
+  parameters as their centre, and so have the curves of `partial_effect()`, `difference_smooth()`,
+  `variance_share()` and the report. `linear_predictor_plugin`, `mean_plugin` and the summary keep the coefficients
+  at the best one. `design_matrix()` gives both centres: `posterior_center_smoothing_corrected` is new.
 - **The average over a smoothing parameter gives the flat limit its share.** The standard deviation that a penalty
   gives a curve is now half-Cauchy, with its median where the term has half of its degrees of freedom. Before,
   every number of degrees of freedom was equally likely, and the limit itself had no density. Intervals
@@ -54,8 +54,7 @@
   file. It now holds `inf`, as the table in Python does.
 - **The bands of a term's curve and of `difference_smooth` are those of `predict`.** Under a curved link they
   used the curvature at the fitted coefficients, and `predict` the posterior itself. The two differ most where
-  the data say little, as for a group without events. The curve stays the one at the coefficients, so it need
-  not run through the middle of its band. Fits too wide to store their covariance have both bands too; they
+  the data say little, as for a group without events. The curve is the mean of that posterior. Fits too wide to store their covariance have both bands too; they
   were refused.
 - **Rust: a basis is described by less.** `BSplineBasisSpec` has no `boundary` and `TensorBSplineSpec` no
   `periods`: a spline goes round when its knots are `PeriodicUniform`. Saved models still load.

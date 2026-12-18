@@ -2872,16 +2872,24 @@ impl UnifiedFitResult {
         self.normal_law(mode).and_then(|law| law.root.as_ref())
     }
 
+    /// The mean of the coefficients under `mode`. A fit whose posterior has no centre refuses.
+    pub fn posterior_mean(
+        &self,
+        mode: InferenceCovarianceMode,
+    ) -> Result<Array1<f64>, EstimationError> {
+        Ok(match self.posterior_shift(mode)? {
+            Some(shift) => &self.beta + shift,
+            None => self.beta.clone(),
+        })
+    }
+
     /// The mean and the covariance of the coefficients under `mode`. `None` for a fit without that
     /// covariance. A fit whose posterior has no centre refuses.
     pub fn posterior_moments(
         &self,
         mode: InferenceCovarianceMode,
     ) -> Result<Option<(Array1<f64>, Cow<'_, Array2<f64>>)>, EstimationError> {
-        let mean = match self.posterior_shift(mode)? {
-            Some(shift) => &self.beta + shift,
-            None => self.beta.clone(),
-        };
+        let mean = self.posterior_mean(mode)?;
         let covariance = match self.posterior_root(mode) {
             Some(root) => Some(Cow::Owned(root.dot(&root.t()))),
             None => match mode {

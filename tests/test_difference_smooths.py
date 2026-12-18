@@ -48,7 +48,7 @@ def test_difference_and_error_are_those_of_the_model(family: str, formula: str) 
     grid = shown["x"]
     a, b = (model.design_matrix({"x": grid, "g": np.array([group] * GRID)}) for group in "AB")
     contrast = np.asarray(b.matrix) - np.asarray(a.matrix)
-    difference = contrast @ np.asarray(b.coefficients)
+    difference = contrast @ np.asarray(b.posterior_center_smoothing_corrected)
     assert difference.mean() > 0.5
     covariance = np.asarray(b.covariance_smoothing_corrected)
     error = np.sqrt(np.einsum("ij,jk,ik->i", contrast, covariance, contrast))
