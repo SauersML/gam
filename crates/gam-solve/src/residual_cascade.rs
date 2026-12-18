@@ -51,8 +51,7 @@ use gam_linalg::packed_symmetric_spectrum::{
     packed_symmetric_spectrum_with_probe, packed_upper_len, packed_upper_row_offset,
 };
 use gam_linalg::sparse_exact::{
-    SparseExactFactor, SparseFactorPlan, factorize_sparse_spd_strict, logdet_from_factor,
-    solve_sparse_spd,
+    SparseExactFactor, SparseFactorPlan, factorize_sparse_spd_certified, solve_sparse_spd,
 };
 use ndarray::{Array1, Array2, ArrayView1};
 
@@ -1027,7 +1026,7 @@ impl ResidualCascadeDesign {
         {
             return Ok(None);
         }
-        let factor = factorize_sparse_spd_strict(&precision).map_err(failed)?;
+        let factor = factorize_sparse_spd_certified(&precision).map_err(failed)?;
         let mut coeff = solve_sparse_spd(&factor, &ArrayView1::from(&self.rhs))
             .map_err(failed)?
             .to_vec();
@@ -1045,7 +1044,7 @@ impl ResidualCascadeDesign {
         let dof = self.residual_degrees_of_freedom();
         let sigma2 = rss_pen / dof;
         let penalty_logdet = self.num_centers() as f64 * log_lambda + self.pen_logdet;
-        let logdet = logdet_from_factor(&factor).map_err(failed)? - penalty_logdet;
+        let logdet = factor.logdet() - penalty_logdet;
         Ok(Some(ResidualCascadeFit {
             geometry: Arc::clone(&self.geometry),
             training_sample_size: self.data.rows,
@@ -1396,7 +1395,7 @@ impl ResidualCascadeFit {
         let symbolic =
             SymbolicSparseColMat::new_checked(m, m, col_ptr.clone(), None, row_idx.clone());
         let precision = SparseColMat::new(symbolic, state.precision_values.clone());
-        let factor = factorize_sparse_spd_strict(&precision)
+        let factor = factorize_sparse_spd_certified(&precision)
             .map_err(|error| format!("residual cascade state: precision matrix: {error}"))?;
         Ok(ResidualCascadeFit {
             geometry: Arc::new(geometry),
