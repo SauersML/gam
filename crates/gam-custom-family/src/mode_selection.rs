@@ -142,7 +142,8 @@ pub(crate) trait SearchPoint {
     /// How many observations the criterion sums over ([`CustomFamily::observation_count`]).
     fn observations(&self) -> f64;
 
-    /// The certified mode that `options` solve from `start`, as strictly as the criterion needs it.
+    /// The certified mode that `options` solve from `start`. [`Self::options`] are as strict as the
+    /// criterion needs it.
     fn certified_mode(
         &self,
         options: &BlockwiseFitOptions,
@@ -156,6 +157,16 @@ pub(crate) trait SearchPoint {
         inner: BlockwiseInnerResult,
         eval_mode: EvalMode,
     ) -> Result<OuterObjectiveEvalResult, CustomFamilyError>;
+
+    /// The criterion at the mode that `start` leads to.
+    fn evaluated_from(
+        &self,
+        start: Option<&ConstrainedWarmStart>,
+        eval_mode: EvalMode,
+    ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
+        let mode = self.certified_mode(self.options(), start)?;
+        self.price(self.options(), mode, eval_mode)
+    }
 }
 
 /// An evaluation at the published mode.

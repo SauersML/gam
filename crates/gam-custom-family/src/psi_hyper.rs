@@ -1,225 +1,27 @@
 //! Evaluates the custom-family hyper-objective over ρ and ψ.
 
 use super::*;
+use std::borrow::Cow;
 
-pub(crate) fn evaluate_custom_family_hyper_internal<
-    F: CustomFamily + Clone + Send + Sync + 'static,
->(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-    options: &BlockwiseFitOptions,
-    penalty_counts: &[usize],
-    rho_current: &Array1<f64>,
-    hyper_layout: &CustomFamilyHyperLayout,
-    warm_start: Option<&ConstrainedWarmStart>,
-    eval_mode: EvalMode,
-) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
-    evaluate_custom_family_hyper_internal_shared(
-        family,
-        specs,
-        options,
-        penalty_counts,
-        rho_current,
-        Arc::new(hyper_layout.clone()),
-        warm_start,
-        eval_mode,
-        None,
-    )
-}
-
-/// The options the ρ-only Laplace criterion's mode is solved to, where they are stricter than
-/// the caller's.
+/// The options with which a mode is solved whose criterion gets priced: `options`, or stricter ones.
 ///
-/// The gradient `½tr(H⁻¹Ḣ)` with its response `D_βH[β_i]` is that of the criterion only at a
-/// jointly stationary `β̂`, and `log|H(β)|` moves to first order with an error in `β`, so values
-/// need the same mode as gradients (gam#1820, #2668). Newton's steps converge quadratically,
-/// so the tighter tolerance costs about one of them. An evaluation with ψ coordinates takes
-/// its tolerance from [`derivative_quality_options`].
+/// Without `hyperparameters` beside the smoothing strengths. The gradient `½tr(H⁻¹Ḣ)` with its
+/// response `D_βH[β_i]` is that of the criterion only at a jointly stationary `β̂`, and `log|H(β)|`
+/// moves to first order with an error in `β`, so values need the same mode as gradients (gam#1820,
+/// #2668). Newton's steps converge quadratically, so the tighter tolerance costs about one of them.
 ///
-/// A corrector whose mode the criterion will price solves to these options too, so the mode is
-/// not solved again (gam#2973).
-pub(crate) fn criterion_inner_solve_options(
-    options: &BlockwiseFitOptions,
-    psi_dim: usize,
-) -> Option<BlockwiseFitOptions> {
+/// With them the derivative reads `F_β(β̂, θ) = 0`, so the mode is solved to the stricter of the
+/// inner and the outer tolerance. A looser outer target does not relax the inner equation (#2460),
+/// and the cycle budget stays the caller's (#2695).
+fn criterion_options(options: &BlockwiseFitOptions, hyperparameters: bool) -> BlockwiseFitOptions {
     const CRITERION_INNER_TOL: f64 = 1e-11;
-    (psi_dim == 0 && options.inner_tol > CRITERION_INNER_TOL).then(|| BlockwiseFitOptions {
-        inner_tol: CRITERION_INNER_TOL,
-        ..options.clone()
-    })
-}
-
-/// Evaluate the Laplace criterion in `eval_mode` at `rho_current` and the family's own parameters
-/// `parameters`, from a coefficient mode this caller already owns.
-///
-/// A derivative-bearing evaluation also files the mode's IFT tangent, which a branch
-/// continuation's next sub-step predicts from (gam#2973).
-pub(crate) fn evaluate_custom_family_hyper_from_coefficient_mode<
-    F: CustomFamily + Clone + Send + Sync + 'static,
->(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-    options: &BlockwiseFitOptions,
-    penalty_counts: &[usize],
-    rho_current: &Array1<f64>,
-    parameters: Array1<f64>,
-    inner: BlockwiseInnerResult,
-    eval_mode: EvalMode,
-) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
-    let hyper_layout = CustomFamilyHyperLayout::of_the_family(specs.len(), parameters)?;
-    evaluate_custom_family_hyper_internal_shared(
-        family,
-        specs,
-        options,
-        penalty_counts,
-        rho_current,
-        Arc::new(hyper_layout),
-        None,
-        eval_mode,
-        Some(inner),
-    )
-}
-
-/// Certify that a coefficient mode's solve converged. Every mode a trial point is priced at passes
-/// this one certificate, whichever start it was solved from (gam#3173).
-pub(crate) fn certify_inner_mode(
-    options: &BlockwiseFitOptions,
-    inner: &BlockwiseInnerResult,
-    rho_dim: usize,
-    psi_dim: usize,
-) -> Result<(), CustomFamilyError> {
-    if !inner.converged {
-        return Err(inner_solve_not_converged_error(inner, options, rho_dim, psi_dim));
+    let mut options = options.clone();
+    if !hyperparameters {
+        options.inner_tol = options.inner_tol.min(CRITERION_INNER_TOL);
+    } else if options.inner_max_cycles > 1 {
+        options.inner_tol = options.inner_tol.min(options.outer_tol);
     }
-    Ok(())
-}
-
-fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send + Sync + 'static>(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-    options: &BlockwiseFitOptions,
-    penalty_counts: &[usize],
-    rho_current: &Array1<f64>,
-    hyper_layout: SharedCustomFamilyHyperLayout,
-    warm_start: Option<&ConstrainedWarmStart>,
-    eval_mode: EvalMode,
-    precomputed_inner: Option<BlockwiseInnerResult>,
-) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
-    if hyper_layout.block_count() != specs.len() {
-        crate::bail_dim_custom!(
-            "joint hyper layout block count mismatch: got {}, expected {}",
-            hyper_layout.block_count(),
-            specs.len()
-        );
-    }
-
-    if penalty_counts.len() != specs.len() {
-        crate::bail_dim_custom!(
-            "joint hyper penalty-count block mismatch: got {}, expected {}",
-            penalty_counts.len(),
-            specs.len()
-        );
-    }
-    let rho_dim = penalty_counts.iter().sum::<usize>();
-    let psi_dim = hyper_layout.len();
-    if rho_current.len() != rho_dim {
-        crate::bail_dim_custom!(
-            "joint hyper rho dimension mismatch: got {}, expected {} (psi={})",
-            rho_current.len(),
-            rho_dim,
-            psi_dim
-        );
-    }
-
-    let per_block = split_log_lambdas(rho_current, penalty_counts)?;
-
-    let tightened_options = criterion_inner_solve_options(options, psi_dim);
-    let inner_solve_options = tightened_options.as_ref().unwrap_or(options);
-    let mut inner = match precomputed_inner {
-        Some(inner) if inner.solved_inner_tol <= inner_solve_options.inner_tol => inner,
-        Some(inner) => {
-            // Owning a mode does not upgrade its accuracy. Keep its coefficient
-            // vector and active face as the corrector seed, and solve the same
-            // objective to the accuracy required by this criterion evaluation.
-            let seed = constrained_warm_start_from_inner(rho_current, &inner);
-            inner_blockwise_fit(family, specs, &per_block, inner_solve_options, Some(&seed))?
-        }
-        None => inner_blockwise_fit(
-            family,
-            specs,
-            &per_block,
-            inner_solve_options,
-            warm_start,
-        )?,
-    };
-    certify_inner_mode(options, &inner, rho_dim, psi_dim)?;
-    // gam#2765: the constrained Laplace normalizer's inputs at this mode.
-    inner.cone_normalizer = custom_family_cone_normalizer_input(
-        family,
-        specs,
-        hyper_layout.as_ref(),
-        &inner,
-    )?;
-    let solved = ModeCurvature::at(family, &inner, specs)?;
-    // gam#2748: from here on `family` and `mode` have the curvature the criterion reads.
-    let criterion_family = family.criterion_curvature_family();
-    let (stationarity, mode) = match criterion_family.as_ref() {
-        Some(criterion) => {
-            let (remainder, mode) =
-                StationarityRemainder::between(family, criterion, &solved, specs, &hyper_layout)?;
-            (Some(remainder), mode)
-        }
-        None => (None, solved),
-    };
-    let family = criterion_family.as_ref().unwrap_or(family);
-    let jeffreys = match inner.jeffreys.take() {
-        Some(term) => Some(OuterJeffreys::new(family, &inner.block_states, specs, term)?),
-        // The mode was priced before, and that evaluation took the term.
-        None if inner.certified_curvature()?.jeffreys.is_some() => {
-            OuterJeffreys::at(family, &inner.block_states, specs)?
-        }
-        None => None,
-    };
-    mode.warm_up(eval_mode)?;
-    // Decided before the derivative order is looked at, so value screening and derivative
-    // assembly price one criterion (gam#2930).
-    let completion_priced = criterion_is_projected(&inner, family.pseudo_logdet_mode())
-        && jeffreys
-            .as_ref()
-            .is_some_and(OuterJeffreys::completion_is_differentiable);
-    let ext_bundle = if psi_dim > 0 && eval_mode != EvalMode::ValueOnly {
-        Some(PsiCalculus::coordinates(
-            family,
-            &mode.states,
-            specs,
-            &hyper_layout,
-            &inner.penalties,
-            jeffreys
-                .as_ref()
-                .map(|jeffreys| &jeffreys.calculus),
-            completion_priced,
-            eval_mode,
-        )?)
-    } else {
-        None
-    };
-    let drifts = JointDerivProvider { stationarity, ..mode.drifts(family, specs) };
-    let mut result = joint_outer_evaluate(
-        &inner,
-        &per_block,
-        rho_current,
-        &mode.beta,
-        mode.likelihood,
-        drifts,
-        specs,
-        eval_mode,
-        options,
-        family.pseudo_logdet_mode(),
-        ext_bundle,
-        jeffreys.map(|jeffreys| jeffreys.into_criterion(completion_priced)),
-    )?;
-    result.hyper_values = hyper_layout.values().clone();
-    Ok(result)
+    options
 }
 
 pub fn evaluate_custom_family_joint_hyper<F: CustomFamily + Clone + Send + Sync + 'static>(
@@ -254,19 +56,10 @@ pub fn evaluate_custom_family_joint_hyper_owned<F: CustomFamily + Clone + Send +
     warm_start: Option<&CustomFamilyWarmStart>,
     eval_mode: EvalMode,
 ) -> Result<CustomFamilyJointHyperOwnedResult, CustomFamilyError> {
-    let penalty_counts = validate_blockspecs(specs)?;
-    let eval_options = derivative_quality_options(options, !hyper_layout.is_empty());
-    let eval_result = evaluate_custom_family_hyper_internal(
-        family,
-        specs,
-        &eval_options,
-        &penalty_counts,
-        rho_current,
-        hyper_layout,
-        warm_start.map(|warm| &warm.inner),
-        eval_mode,
-    )?;
-    Ok(outer_eval_result_into_joint_hyper_owned_result(eval_result))
+    let layout = Arc::new(hyper_layout.clone());
+    JointPoint::new(family, specs, options, rho_current, layout)?
+        .evaluated_from(warm_start.map(|warm| &warm.inner), eval_mode)
+        .map(outer_eval_result_into_joint_hyper_owned_result)
 }
 
 pub struct CustomFamilyJointHyperModeSelection {
@@ -345,12 +138,12 @@ fn canonicalize_screened_objective(
 
 /// One point of a search that has hyperparameters of its own beside the smoothing strengths: the
 /// objective there, how it is solved, and what the criterion is at a mode of it ([`SearchPoint`]).
-pub struct JointPoint<'a, F> {
-    family: &'a F,
+pub struct JointPoint<'a, F: Clone> {
+    pub(crate) family: Cow<'a, F>,
     specs: &'a [ParameterBlockSpec],
     options: BlockwiseFitOptions,
     penalty_counts: Vec<usize>,
-    rho: &'a Array1<f64>,
+    rho: Cow<'a, Array1<f64>>,
     layout: SharedCustomFamilyHyperLayout,
 }
 
@@ -360,7 +153,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> SearchPoint for JointPoint
     }
 
     fn rho(&self) -> &Array1<f64> {
-        self.rho
+        &self.rho
     }
 
     fn options(&self) -> &BlockwiseFitOptions {
@@ -368,7 +161,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> SearchPoint for JointPoint
     }
 
     fn may_have_several_modes(&self) -> bool {
-        inner_objective_may_have_several_modes(self.family)
+        inner_objective_may_have_several_modes(&*self.family)
     }
 
     fn observations(&self) -> f64 {
@@ -380,35 +173,92 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> SearchPoint for JointPoint
         options: &BlockwiseFitOptions,
         start: Option<&ConstrainedWarmStart>,
     ) -> Result<BlockwiseInnerResult, CustomFamilyError> {
-        let tightened = criterion_inner_solve_options(options, self.layout.len());
-        let inner = inner_blockwise_fit(
-            self.family,
-            self.specs,
-            &split_log_lambdas(self.rho, &self.penalty_counts)?,
-            tightened.as_ref().unwrap_or(options),
-            start,
-        )?;
-        certify_inner_mode(options, &inner, self.rho.len(), self.layout.len())?;
-        Ok(inner)
+        let per_block = split_log_lambdas(&self.rho, &self.penalty_counts)?;
+        let inner = inner_blockwise_fit(&*self.family, self.specs, &per_block, options, start)?;
+        if inner.converged {
+            return Ok(inner);
+        }
+        let (strengths, others) = (self.rho.len(), self.layout.len());
+        Err(inner_solve_not_converged_error(&inner, options, strengths, others))
     }
 
     fn price(
         &self,
         options: &BlockwiseFitOptions,
-        inner: BlockwiseInnerResult,
+        mut inner: BlockwiseInnerResult,
         eval_mode: EvalMode,
     ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
-        evaluate_custom_family_hyper_internal_shared(
-            self.family,
-            self.specs,
-            options,
-            &self.penalty_counts,
-            self.rho,
-            Arc::clone(&self.layout),
-            None,
+        let (specs, hyper_layout) = (self.specs, &self.layout);
+        let (family, rho_current): (&F, &Array1<f64>) = (&self.family, &self.rho);
+        let per_block = split_log_lambdas(rho_current, &self.penalty_counts)?;
+        let psi_dim = hyper_layout.len();
+        // gam#2765: the constrained Laplace normalizer's inputs at this mode.
+        inner.cone_normalizer = custom_family_cone_normalizer_input(
+            family,
+            specs,
+            hyper_layout,
+            &inner,
+        )?;
+        let solved = ModeCurvature::at(family, &inner, specs)?;
+        // gam#2748: from here on `family` and `mode` have the curvature the criterion reads.
+        let criterion_family = family.criterion_curvature_family();
+        let (stationarity, mode) = match criterion_family.as_ref() {
+            Some(criterion) => {
+                let (remainder, mode) =
+                    StationarityRemainder::between(family, criterion, &solved, specs, hyper_layout)?;
+                (Some(remainder), mode)
+            }
+            None => (None, solved),
+        };
+        let family = criterion_family.as_ref().unwrap_or(family);
+        let jeffreys = match inner.jeffreys.take() {
+            Some(term) => Some(OuterJeffreys::new(family, &inner.block_states, specs, term)?),
+            // The mode was priced before, and that evaluation took the term.
+            None if inner.certified_curvature()?.jeffreys.is_some() => {
+                OuterJeffreys::at(family, &inner.block_states, specs)?
+            }
+            None => None,
+        };
+        mode.warm_up(eval_mode)?;
+        // Decided before the derivative order is looked at, so value screening and derivative
+        // assembly price one criterion (gam#2930).
+        let completion_priced = criterion_is_projected(&inner, family.pseudo_logdet_mode())
+            && jeffreys
+                .as_ref()
+                .is_some_and(OuterJeffreys::completion_is_differentiable);
+        let ext_bundle = if psi_dim > 0 && eval_mode != EvalMode::ValueOnly {
+            Some(PsiCalculus::coordinates(
+                family,
+                &mode.states,
+                specs,
+                hyper_layout,
+                &inner.penalties,
+                jeffreys
+                    .as_ref()
+                    .map(|jeffreys| &jeffreys.calculus),
+                completion_priced,
+                eval_mode,
+            )?)
+        } else {
+            None
+        };
+        let drifts = JointDerivProvider { stationarity, ..mode.drifts(family, specs) };
+        let mut result = joint_outer_evaluate(
+            &inner,
+            &per_block,
+            rho_current,
+            &mode.beta,
+            mode.likelihood,
+            drifts,
+            specs,
             eval_mode,
-            Some(inner),
-        )
+            options,
+            family.pseudo_logdet_mode(),
+            ext_bundle,
+            jeffreys.map(|jeffreys| jeffreys.into_criterion(completion_priced)),
+        )?;
+        result.hyper_values = hyper_layout.values().clone();
+        Ok(result)
     }
 }
 
@@ -422,18 +272,39 @@ impl<'a, F: CustomFamily + Clone + Send + Sync + 'static> JointPoint<'a, F> {
         rho: &'a Array1<f64>,
         layout: SharedCustomFamilyHyperLayout,
     ) -> Result<Self, CustomFamilyError> {
-        Ok(Self {
-            family,
-            specs,
-            options: derivative_quality_options(options, !layout.is_empty()),
-            penalty_counts: validate_blockspecs(specs)?,
-            rho,
-            layout,
-        })
+        let counts = validate_blockspecs(specs)?;
+        Self::of(Cow::Borrowed(family), specs, counts, options, Cow::Borrowed(rho), layout)
+    }
+
+    /// [`Self::new`] for blocks that were validated before and have `penalty_counts`.
+    pub(crate) fn of(
+        family: Cow<'a, F>,
+        specs: &'a [ParameterBlockSpec],
+        penalty_counts: Vec<usize>,
+        options: &BlockwiseFitOptions,
+        rho: Cow<'a, Array1<f64>>,
+        layout: SharedCustomFamilyHyperLayout,
+    ) -> Result<Self, CustomFamilyError> {
+        if layout.block_count() != specs.len() {
+            crate::bail_dim_custom!(
+                "joint hyper layout block count mismatch: got {}, expected {}",
+                layout.block_count(),
+                specs.len()
+            );
+        }
+        let strengths = penalty_counts.iter().sum::<usize>();
+        if rho.len() != strengths {
+            crate::bail_dim_custom!(
+                "joint hyper rho dimension mismatch: got {}, expected {strengths}",
+                rho.len()
+            );
+        }
+        let options = criterion_options(options, !layout.is_empty());
+        Ok(Self { family, specs, options, penalty_counts, rho, layout })
     }
 
     pub fn rho(&self) -> &Array1<f64> {
-        self.rho
+        &self.rho
     }
 
     /// The criterion at the published mode ([`evaluate_lowest_mode`], gam#3173).
@@ -450,7 +321,7 @@ impl<'a, F: CustomFamily + Clone + Send + Sync + 'static> JointPoint<'a, F> {
             .iter()
             .map(|start| start.as_ref().map(|start| &start.inner))
             .collect();
-        if starts.is_empty() || inner_objective_may_have_several_modes(self.family) {
+        if starts.is_empty() || self.may_have_several_modes() {
             starts.push(None);
         }
         let PublishedMode { evaluation, start, refusals } =
@@ -556,7 +427,7 @@ impl<'a, F: CustomFamily + Clone + Send + Sync + 'static> JointPoint<'a, F> {
         mode: CustomFamilyOwnedMode,
         eval_mode: EvalMode,
     ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
-        let same_rho = same_bits(&mode.rho, self.rho);
+        let same_rho = same_bits(&mode.rho, &self.rho);
         let same_hyper_values = same_bits(&mode.hyper_values, self.layout.values());
         if !same_rho || !same_hyper_values {
             return Err(CustomFamilyError::InvalidInput {
@@ -744,22 +615,6 @@ fn validate_requested_best_mode_derivatives(
         return Err(refused("is not finite".to_string()));
     }
     Ok(())
-}
-
-/// The options of a coefficient solve whose mode is differentiated in ψ.
-///
-/// The derivative reads `F_β(β̂, θ) = 0`, so the mode is solved to the stricter of the inner
-/// and the outer tolerance. A looser outer target does not relax the inner equation (#2460),
-/// and the cycle budget stays the caller's (#2695).
-pub(crate) fn derivative_quality_options(
-    options: &BlockwiseFitOptions,
-    has_psi_derivatives: bool,
-) -> BlockwiseFitOptions {
-    let mut options = options.clone();
-    if has_psi_derivatives && options.inner_max_cycles > 1 {
-        options.inner_tol = options.inner_tol.min(options.outer_tol);
-    }
-    options
 }
 
 pub fn joint_hyper_options_for_outer_tolerance(

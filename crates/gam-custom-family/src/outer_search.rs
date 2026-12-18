@@ -49,10 +49,7 @@ pub(crate) fn bind_certified_custom_family_terminal_mode(
 /// remains then, and the fit records that its mode came from a seed (#2612).
 pub(crate) fn starting_coefficient_mode<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
-    specs: &[ParameterBlockSpec],
-    options: &BlockwiseFitOptions,
-    layout: &PenaltyLabelLayout,
-    rho_prior: &gam_problem::RhoPrior,
+    criterion: &OuterCriterion<'_>,
     rho_anchor: &Array1<f64>,
     rho0: &Array1<f64>,
 ) -> (
@@ -60,7 +57,7 @@ pub(crate) fn starting_coefficient_mode<F: CustomFamily + Clone + Send + Sync + 
     gam_solve::model_types::CoefficientModeSelection,
 ) {
     use gam_solve::model_types::CoefficientModeSelection;
-    match coefficient_objective_homotopy_seed(family, specs, options, layout, rho_prior, rho0) {
+    match coefficient_objective_homotopy_seed(family, criterion, rho0) {
         Ok(Some(seed)) => {
             return (
                 Some(seed.warm_start),
@@ -73,7 +70,7 @@ pub(crate) fn starting_coefficient_mode<F: CustomFamily + Clone + Send + Sync + 
     if !inner_objective_may_have_several_modes(family) {
         return (None, CoefficientModeSelection::UniqueMode);
     }
-    match anchored_continuation_seed(family, specs, options, layout, rho_prior, rho_anchor, rho0) {
+    match anchored_continuation_seed(family, criterion, rho_anchor, rho0) {
         Ok(seed) => (
             Some(seed.warm_start),
             CoefficientModeSelection::AnchoredContinuation {
@@ -98,16 +95,16 @@ pub(crate) struct OuterCriterion<'a> {
 }
 
 /// The smoothing strengths of labelled penalties and the family's own parameters, at one value.
-pub(crate) struct LabeledPoint<'a, F> {
+pub(crate) struct LabeledPoint<'a, F: Clone> {
     criterion: &'a OuterCriterion<'a>,
-    family: &'a F,
     rho: &'a Array1<f64>,
-    options: std::borrow::Cow<'a, BlockwiseFitOptions>,
+    /// The point as the solver takes it: every penalty with the strength of its label.
+    pub(crate) spread: JointPoint<'a, F>,
 }
 
 impl<F: CustomFamily + Clone + Send + Sync + 'static> SearchPoint for LabeledPoint<'_, F> {
     fn specs(&self) -> &[ParameterBlockSpec] {
-        self.criterion.specs
+        self.spread.specs()
     }
 
     fn rho(&self) -> &Array1<f64> {
@@ -115,15 +112,15 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> SearchPoint for LabeledPoi
     }
 
     fn options(&self) -> &BlockwiseFitOptions {
-        &self.options
+        self.spread.options()
     }
 
     fn may_have_several_modes(&self) -> bool {
-        inner_objective_may_have_several_modes(self.family)
+        self.spread.may_have_several_modes()
     }
 
     fn observations(&self) -> f64 {
-        self.family.observation_count(self.criterion.specs)
+        self.spread.observations()
     }
 
     fn certified_mode(
@@ -131,12 +128,12 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> SearchPoint for LabeledPoi
         options: &BlockwiseFitOptions,
         start: Option<&ConstrainedWarmStart>,
     ) -> Result<BlockwiseInnerResult, CustomFamilyError> {
-        let OuterCriterion { specs, layout, .. } = self.criterion;
-        let tightened = criterion_inner_solve_options(options, layout.family_parameters);
-        let options = tightened.as_ref().unwrap_or(options);
-        let (inner, _) =
-            correct_labeled_mode(self.family, specs, options, layout, self.rho, start)?;
-        Ok(inner)
+        self.spread.certified_mode(options, start).map_err(|mut refusal| {
+            refusal.restate_descending_ray(&|ray| {
+                ray.rho_indices = self.criterion.layout.outer_coordinates(&ray.rho_indices);
+            });
+            refusal
+        })
     }
 
     fn price(
@@ -145,28 +142,29 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> SearchPoint for LabeledPoi
         inner: BlockwiseInnerResult,
         eval_mode: EvalMode,
     ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
-        let OuterCriterion { specs, layout, rho_prior, .. } = self.criterion;
-        outerobjective_from_coefficient_mode_labeled(
-            self.family,
-            specs,
-            options,
-            layout,
-            self.rho,
-            rho_prior,
-            inner,
-            eval_mode,
-        )
+        let OuterCriterion { layout, rho_prior, .. } = *self.criterion;
+        let spread = self.spread.price(options, inner, eval_mode)?;
+        pullback_labeled_outer_eval(spread, self.rho, layout, rho_prior, eval_mode)
     }
 }
 
 impl OuterCriterion<'_> {
-    pub(crate) fn at<'a, F>(
+    pub(crate) fn at<'a, F: CustomFamily + Clone + Send + Sync + 'static>(
         &'a self,
         family: &'a F,
         rho: &'a Array1<f64>,
     ) -> Result<LabeledPoint<'a, F>, CustomFamilyError> {
-        let options = labeled_options_for_rho(self.options, self.specs, self.layout, rho)?;
-        Ok(LabeledPoint { criterion: self, family, rho, options })
+        let OuterCriterion { specs, layout, .. } = *self;
+        let parameters = layout.parameters_of(rho);
+        let spread = JointPoint::of(
+            layout.family_at(family, rho)?,
+            specs,
+            layout.penalty_counts.clone(),
+            &labeled_options_for_rho(self.options, specs, layout, rho)?,
+            std::borrow::Cow::Owned(expand_labeled_log_lambdas(rho, layout)?),
+            Arc::new(CustomFamilyHyperLayout::of_the_family(specs.len(), parameters)?),
+        )?;
+        Ok(LabeledPoint { criterion: self, rho, spread })
     }
 
     /// Price the criterion at `rho` with the derivatives `order` asks for.
