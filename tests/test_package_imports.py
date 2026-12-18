@@ -26,11 +26,12 @@ import sys
 import numpy as np
 before = set(sys.modules)
 import gamfit
-assert "importlib.metadata" not in set(sys.modules) - before
+assert not {"importlib.metadata", "gamfit.topology"} & (set(sys.modules) - before)
 assert gamfit.__version__ and vars(gamfit)["__version__"] == gamfit.__version__
 x = np.linspace(0.0, 1.0, 200)
 gamfit.fit({"x": x, "y": np.sin(6.0 * x) + 0.1 * np.cos(97.0 * x)}, "y ~ s(x)")
-loaded = {"pandas", "polars", "pyarrow"} & set(sys.modules)
+optional = {"matplotlib", "pandas", "polars", "pyarrow", "sklearn", "torch"}
+loaded = optional & set(sys.modules)
 assert not loaded, loaded
 """
 
