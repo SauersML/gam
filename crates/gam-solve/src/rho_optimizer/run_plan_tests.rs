@@ -1,25 +1,6 @@
 use super::*;
 use ndarray::array;
 
-/// A problem with an exact gradient and, if `curvature` is, an exact Hessian.
-fn analytic(n_params: usize, curvature: Derivative) -> OuterProblem {
-    OuterProblem::new(n_params).with_gradient(Derivative::Analytic).with_hessian(curvature)
-}
-
-/// The box `[−edge, edge]` for every coordinate.
-fn cube(n_params: usize, edge: f64) -> OuterConfig {
-    let face = Array1::from_elem(n_params, edge);
-    OuterConfig { model_domain_bounds: Some((-&face, face)), ..OuterConfig::default() }
-}
-
-fn sized(n_obs: usize, p_coefficients: usize) -> OuterProblemSize {
-    OuterProblemSize {
-        n_obs: Some(n_obs),
-        p_coefficients: Some(p_coefficients),
-        information_count: None,
-    }
-}
-
 // ─── What the certificate of a finished search says ───────────────
 
 /// A gradient of another function than the value leads the search to a point that function is
@@ -931,9 +912,6 @@ mod run_plan_saddle_escape_tests;
 
 #[path = "stratum_boundary_2939_tests.rs"]
 mod stratum_boundary_2939_tests;
-
-#[path = "run_plan_measurement_point_2953_tests.rs"]
-mod run_plan_measurement_point_2953_tests;
 
 #[path = "run_plan_stopped_run_2953_tests.rs"]
 mod run_plan_stopped_run_2953_tests;

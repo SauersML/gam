@@ -1,11 +1,31 @@
-//! Criteria in closed form, and the bridges and stall reports that the tests of the outer search
-//! put them through.
+//! Problems and criteria in closed form, and the bridges and stall reports that the tests of the
+//! outer search put them through.
 
 use super::*;
 use crate::estimate::outer_eval_capture::{
     InnerResidualCharge, InnerResidualSource, RhoGradientParts, record_certificate_inner_residual,
     record_certificate_parts,
 };
+
+/// A problem with an exact gradient and, if `curvature` is, an exact Hessian.
+pub(crate) fn analytic(n_params: usize, curvature: Derivative) -> OuterProblem {
+    OuterProblem::new(n_params).with_gradient(Derivative::Analytic).with_hessian(curvature)
+}
+
+/// The box `[−edge, edge]` for every coordinate.
+pub(crate) fn cube(n_params: usize, edge: f64) -> OuterConfig {
+    let face = Array1::from_elem(n_params, edge);
+    OuterConfig { model_domain_bounds: Some((-&face, face)), ..OuterConfig::default() }
+}
+
+/// What a criterion says of the data it is formed from.
+pub(crate) fn sized(n_obs: usize, p_coefficients: usize) -> OuterProblemSize {
+    OuterProblemSize {
+        n_obs: Some(n_obs),
+        p_coefficients: Some(p_coefficients),
+        information_count: None,
+    }
+}
 
 /// What a criterion says at one point: its value, its gradient and, where it has one, its Hessian.
 pub(crate) fn evaluation(
@@ -53,6 +73,7 @@ pub(crate) struct ClosedForm<F> {
     capability: OuterCapability,
     formula: F,
     published: fn(&OuterEval),
+    rank: Option<fn(&Array1<f64>) -> CriterionRank>,
     pub(crate) asked: Vec<(OuterEvalOrder, Array1<f64>)>,
     pub(crate) installed: Vec<Array1<f64>>,
 }
@@ -66,6 +87,7 @@ impl OuterProblem {
             capability: self.capability(),
             formula,
             published: |_| {},
+            rank: None,
             asked: Vec::new(),
             installed: Vec::new(),
         }
@@ -79,6 +101,11 @@ where
     /// What every evaluation with a derivative publishes beside its answer.
     pub(crate) fn publishing(self, published: fn(&OuterEval)) -> Self {
         Self { published, ..self }
+    }
+
+    /// The rank the criterion keeps at a point, which it tells of its last evaluation.
+    pub(crate) fn ranked(self, rank: fn(&Array1<f64>) -> CriterionRank) -> Self {
+        Self { rank: Some(rank), ..self }
     }
 
     /// The certificate's verdict on a search that claims to have converged at `rho`, and the
@@ -145,6 +172,11 @@ where
             Solver::Arc => OuterEvalOrder::ValueGradientHessian,
         };
         self.eval_with_order(rho, order).map(drop)
+    }
+
+    fn criterion_rank(&self) -> Option<CriterionRank> {
+        let (_, latest) = self.asked.last()?;
+        self.rank.map(|rank| rank(latest))
     }
 
     fn reset(&mut self) {}

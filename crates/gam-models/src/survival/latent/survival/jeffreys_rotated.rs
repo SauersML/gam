@@ -88,7 +88,7 @@ pub(super) trait LatentRotatedRows: LatentRowFamily {
         basis: ArrayView2<'_, f64>,
         count: usize,
         channel: &str,
-        lift: impl Fn(usize, &LatentPassRow<'_>, &Array1<f64>) -> RowResult<Array2<f64>> + Sync,
+        lift: impl Fn(usize, &LatentRowPoint<'_>, LatentSeed) -> RowResult<Array2<f64>> + Sync,
     ) -> Result<Vec<Array2<f64>>, String> {
         let slices = self.joint_slices();
         let total = slices.total;
@@ -107,9 +107,8 @@ pub(super) trait LatentRotatedRows: LatentRowFamily {
                 let jacobian = self.row_primary_jacobian(at.row_idx, &slices)?;
                 let projected = jacobian.dot(&basis);
                 for gamma in self.moved_primaries(at.row_idx, &slices) {
-                    let seed = unit_axis(gamma, LATENT_SURVIVAL_PRIMARY_DIM);
                     for (index, target) in sums.iter_mut().enumerate() {
-                        let kernel = lift(index, at, &seed)?;
+                        let kernel = lift(index, at, LatentSeed::primary(gamma))?;
                         let weighted =
                             checked_weighted_row_matrix(weight, &kernel, at.row_idx, channel)?;
                         let reduced = projected.t().dot(&upper_mirrored(&weighted)).dot(&projected);
@@ -149,7 +148,7 @@ pub(super) trait LatentRotatedRows: LatentRowFamily {
         basis: ArrayView2<'_, f64>,
     ) -> Result<Array2<f64>, String> {
         self.rotated_axis_rows_from_primary_lifts(block_states, basis, 1, "contracted third", |_, at, seed| {
-            self.row_third(at, seed)
+            at.information_along(&[seed])
         })
         .map(|mut rows| rows.swap_remove(0))
     }
@@ -169,11 +168,10 @@ pub(super) trait LatentRotatedRows: LatentRowFamily {
             directions.len(),
             "contracted fourth",
             |index, at, seed| {
-                self.row_fourth(
-                    at,
-                    &self.row_primary_direction_from_flat(at.row_idx, &slices, &directions[index]),
+                at.information_along(&[
+                    self.coefficient_seed(at.row_idx, &slices, &directions[index]),
                     seed,
-                )
+                ])
             },
         )
     }
@@ -188,12 +186,11 @@ pub(super) trait LatentRotatedRows: LatentRowFamily {
     ) -> Result<Array2<f64>, String> {
         let slices = self.slices_for("rotated d3H", &[d_beta_u_flat, d_beta_v_flat])?;
         self.rotated_axis_rows_from_primary_lifts(block_states, basis, 1, "contracted fifth", |_, at, seed| {
-            self.row_fifth(
-                at,
-                &self.row_primary_direction_from_flat(at.row_idx, &slices, d_beta_u_flat),
-                &self.row_primary_direction_from_flat(at.row_idx, &slices, d_beta_v_flat),
+            at.information_along(&[
+                self.coefficient_seed(at.row_idx, &slices, d_beta_u_flat),
+                self.coefficient_seed(at.row_idx, &slices, d_beta_v_flat),
                 seed,
-            )
+            ])
         })
         .map(|mut rows| rows.swap_remove(0))
     }

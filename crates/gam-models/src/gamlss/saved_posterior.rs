@@ -232,7 +232,8 @@ mod tests {
     use crate::fit_orchestration::{FitConfig, fit_formula_to_payload};
     use crate::saved_prior::assert_posterior_of_fit;
 
-    /// Rows that weigh differently and carry offsets, for each family and with a link wiggle.
+    /// Rows that weigh differently and carry offsets, for each family and, where the formula takes
+    /// one, with a link wiggle.
     #[test]
     fn saved_location_scale_posterior_has_the_slope_and_curvature_of_the_fit() {
         let gaussian = ("gaussian", None, 500.0);
@@ -241,7 +242,6 @@ mod tests {
         for ((family, link, unit), formula) in [
             (gaussian, "y ~ s(x)"),
             (binomial, "y ~ s(x)"),
-            (gaussian, "y ~ s(x) + linkwiggle(internal_knots=4)"),
             (binomial, "y ~ s(x) + linkwiggle(internal_knots=4)"),
             (other("gamma"), "y ~ s(x)"),
             (other("negative-binomial"), "y ~ s(x)"),

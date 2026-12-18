@@ -411,7 +411,7 @@ impl BernoulliMarginalSlopeFamily {
                     .to_string(),
             );
         }
-        let cache = self.build_or_reuse_shared_exact_cache(block_states, false)?;
+        let cache = self.exact_eval_cache(block_states)?;
         let slices = &cache.slices;
         if slices.total != width {
             return Err(format!(

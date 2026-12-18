@@ -303,7 +303,7 @@ impl BernoulliMarginalSlopeFamily {
         second_design: Option<&PsiDesignMap>,
         all_axes: bool,
     ) -> Result<Vec<Array2<f64>>, String> {
-        let cache = self.build_exact_eval_cache(block_states)?;
+        let cache = self.exact_eval_cache(block_states)?;
         let (slices, primary) = (&cache.slices, &cache.primary);
         let order = slots.len() + usize::from(all_axes);
         let mut maps = slots
@@ -547,7 +547,7 @@ impl BernoulliMarginalSlopeFamily {
         block_states: &[ParameterBlockState],
         weight: &Array2<f64>,
     ) -> Result<Array2<f64>, String> {
-        let cache = self.build_exact_eval_cache(block_states)?;
+        let cache = self.exact_eval_cache(block_states)?;
         let (slices, primary) = (&cache.slices, &cache.primary);
         let (p, r) = (slices.total, primary.total);
         if weight.dim() != (p, p) {
