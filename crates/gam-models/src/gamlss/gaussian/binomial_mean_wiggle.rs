@@ -250,33 +250,6 @@ impl CustomFamily for BinomialMeanWiggleFamily {
         Some(Self { straight: true, ..self.clone() })
     }
 
-    fn block_linear_constraints(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_idx: usize,
-        spec: &ParameterBlockSpec,
-    ) -> Result<Option<ConstraintSet>, String> {
-        // An empty set of states makes no claim about the blocks: the bound needs none.
-        if !block_states.is_empty() {
-            validate_block_count::<GamlssError>("BinomialMeanWiggleFamily", 2, block_states.len())?;
-        }
-        if block_idx != Self::BLOCK_WIGGLE {
-            return Ok(None);
-        }
-        let bound = self.warp.never_falling();
-        if bound.a.ncols() != spec.design.ncols() {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "the warp has {} coefficients but its block has {} columns",
-                    bound.a.ncols(),
-                    spec.design.ncols()
-                ),
-            }
-            .into());
-        }
-        Ok(Some(ConstraintSet::Dense(bound)))
-    }
-
     /// The classical binomial deviance at the wiggled probabilities
     /// `g⁻¹(η + η_w)` (#2786).
     fn classical_deviance(
@@ -489,6 +462,8 @@ impl CustomFamily for BinomialMeanWiggleFamily {
 #[cfg(test)]
 mod learned_link_tests {
     use super::*;
+    use crate::gamlss::builders::mean_wiggle_specs;
+    use gam_problem::CoefficientCoordinate;
 
     fn family_and_wiggle_spec() -> (BinomialMeanWiggleFamily, ParameterBlockSpec) {
         let n = 4;
@@ -568,28 +543,23 @@ mod learned_link_tests {
         }
     }
 
-    /// The two blocks' COEFFICIENT COORDINATES, as this family answers for them
-    /// (gam#2748), at the blocks' seeded coefficients:
-    /// warm start or zeros, at RAW block width.
-    ///
-    /// The warp coordinate is structural and the mean coordinate is not, and
-    /// nothing declares that twice — `block_coefficient_coordinate`'s default
-    /// derives it from `block_linear_constraints`, the very hook a
-    /// reparameterisation would misread. So this test pins the DERIVATION
-    /// against the constraint beside it: if the cone ever moves off the wiggle
-    /// block, or onto the eta block, the declaration moves with it and this test
-    /// keeps holding for the right reason rather than by coincidence.
+    /// The identifiability reduction may mix the index's coefficients and not the warp's, which a
+    /// bound holds (gam#2748).
     #[test]
     fn the_warp_coordinate_is_structural_and_the_mean_coordinate_is_not_2748() {
-        let (family, wiggle_spec) = family_and_wiggle_spec();
+        let (family, wiggle) = family_and_wiggle_spec();
         let n = family.y.len();
-        let p_eta = 2;
-        let mut eta_spec = wiggle_spec.clone();
-        eta_spec.name = "eta".to_string();
-        eta_spec.design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-            Array2::<f64>::zeros((n, p_eta)),
-        ));
-        let specs = [eta_spec, wiggle_spec];
+        let input = |design: DesignMatrix| ParameterBlockInput {
+            design,
+            offset: Array1::zeros(n),
+            penalties: Vec::new(),
+            nullspace_dims: Vec::new(),
+            initial_log_lambdas: None,
+            initial_beta: None,
+        };
+        let index = DesignMatrix::from(Array2::<f64>::zeros((n, 2)));
+        let specs = mean_wiggle_specs(&family.warp, input(index), input(wiggle.design))
+            .expect("the blocks of a learned link");
         let states: Vec<ParameterBlockState> = specs
             .iter()
             .map(|spec| ParameterBlockState {
@@ -597,43 +567,9 @@ mod learned_link_tests {
                 eta: Array1::zeros(n),
             })
             .collect();
-
-        for (index, spec) in specs.iter().enumerate() {
-            let cone = family
-                .block_linear_constraints(&states, index, spec)
-                .expect("constraint query at the probe state");
-            let coordinate = family.block_coefficient_coordinate(&states, index, spec);
-            assert_eq!(
-                coordinate.is_structural(),
-                cone.is_some(),
-                "block '{}' declares coordinate {coordinate:?} while its cone is {}: the \
-                 declaration and the constraint it is about must be one statement",
-                spec.name,
-                if cone.is_some() { "present" } else { "absent" },
-            );
-        }
-
-        // NON-VACUITY: the pair must actually differ, or the loop above would
-        // pass on a family that answered the same way for both blocks.
-        assert!(
-            family
-                .block_coefficient_coordinate(
-                    &states,
-                    BinomialMeanWiggleFamily::BLOCK_WIGGLE,
-                    &specs[1]
-                )
-                .is_structural(),
-            "the warp coordinate carries the bound that keeps the link from falling",
-        );
-        assert_eq!(
-            family.block_coefficient_coordinate(
-                &states,
-                BinomialMeanWiggleFamily::BLOCK_ETA,
-                &specs[0]
-            ),
-            gam_problem::CoefficientCoordinate::Spanning,
-            "the mean block is an ordinary basis and must stay reparameterisable",
-        );
+        let coordinates = [BinomialMeanWiggleFamily::BLOCK_ETA, BinomialMeanWiggleFamily::BLOCK_WIGGLE]
+            .map(|block| family.block_coefficient_coordinate(&states, block, &specs[block]));
+        assert_eq!(coordinates, [CoefficientCoordinate::Spanning, CoefficientCoordinate::Structural]);
     }
 
     /// The third derivative of [`mean_wiggle_loss`] along `z` by the strongest

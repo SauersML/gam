@@ -519,7 +519,7 @@ fn fit_binomial_mean_wiggle(
     wiggle_block: ParameterBlockInput,
     options: &BlockwiseFitOptions,
 ) -> Result<(UnifiedFitResult, WorkingRows), String> {
-    let blocks = mean_wiggle_specs(eta_block, wiggle_block)?;
+    let blocks = mean_wiggle_specs(&family.warp, eta_block, wiggle_block)?;
     let mut fit = fit_custom_family(family, &blocks, options).map_err(|e| e.to_string())?;
     // The solver does not know the family. Prediction needs its response scale (#2748).
     let likelihood = gam_problem::inverse_link_to_binomial_spec(&family.link_kind)
@@ -530,16 +530,18 @@ fn fit_binomial_mean_wiggle(
     Ok((fit, index_rows))
 }
 
-/// The blocks of a learned link. The warp ranks below the index: a direction that both can
-/// describe on these rows is then not an ambiguity that stops the fit (#2748).
-fn mean_wiggle_specs(
+/// The blocks of a learned link, the warp's with the bound that keeps the link from falling. The warp
+/// ranks below the index: a direction that both can describe on these rows is then not an ambiguity
+/// that stops the fit (#2748).
+pub(super) fn mean_wiggle_specs(
+    warp: &CentredWarp,
     eta_block: ParameterBlockInput,
     wiggle_block: ParameterBlockInput,
 ) -> Result<Vec<ParameterBlockSpec>, String> {
-    Ok(vec![
-        eta_block.intospec("eta")?,
-        wiggle_block.intospec_with_gauge_priority("wiggle", LINK_WIGGLE_GAUGE_PRIORITY)?,
-    ])
+    let index = eta_block.intospec("eta")?;
+    let wiggle = wiggle_block.intospec_with_gauge_priority("wiggle", LINK_WIGGLE_GAUGE_PRIORITY)?;
+    let linear_constraints = Some(warp.never_falling());
+    Ok(vec![index, ParameterBlockSpec { linear_constraints, ..wiggle }])
 }
 
 /// A solver for the blocks of `F`.
@@ -689,6 +691,7 @@ pub(crate) fn location_scale_blocks<L: LocationScaleLikelihood>(
         own_output: 0,
         n_family_outputs: LOCATION_SCALE_N_OUTPUTS,
     }));
+    wiggle.linear_constraints = monotone_wiggle_nonnegative_system(wiggle.design.ncols());
     Ok(vec![mean, noise, wiggle])
 }
 
@@ -1333,7 +1336,7 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
         let eta_derivs = build_block_spatial_psi_derivatives(data, &resolvedspec, &design)?
             .ok_or("missing eta spatial psi derivatives for binomial mean wiggle")?;
         let (eta_block, wiggle_block) = blocks_at(theta, &design);
-        let blocks = mean_wiggle_specs(eta_block, wiggle_block)?;
+        let blocks = mean_wiggle_specs(&family.warp, eta_block, wiggle_block)?;
         // A length scale moves the warp's columns only through the index. The family's own
         // derivatives carry that, so the warp's block declares none.
         let hyper_layout = crate::custom_family::CustomFamilyHyperLayout::new(

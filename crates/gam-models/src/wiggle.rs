@@ -501,14 +501,15 @@ pub(crate) fn validate_monotone_wiggle_beta_nonnegative<'a>(
 ///
 /// The QP holds a binding row only to [`gam_solve::pirls::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL`] of its scaled
 /// slack, which is the coefficient itself here. One in `[−tol, 0)` is feasible to the solver and becomes
-/// exactly `0`; one further below stays, and [`validate_monotone_wiggle_beta_nonnegative`] refuses it.
-pub(crate) fn project_monotone_wiggle_beta_nonnegative(mut beta: Array1<f64>) -> Array1<f64> {
+/// exactly `0`; one further below is refused.
+pub(crate) fn onto_monotone_wiggle_cone(mut beta: Array1<f64>) -> Result<Array1<f64>, String> {
     for value in beta.iter_mut() {
         if *value < 0.0 && *value >= -gam_solve::pirls::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL {
             *value = 0.0;
         }
     }
-    beta
+    validate_monotone_wiggle_beta_nonnegative(&beta, "a step's link-wiggle")?;
+    Ok(beta)
 }
 
 /// Splits the penalty orders asked for into the primary one, the smallest, and the others in the order
