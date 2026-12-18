@@ -206,8 +206,8 @@ true curve:
 
 If your curve may have a step or a corner, take the interval from the same model without
 `shape=`. Where the data contradict the shape, compare the intervals with the closest
-curve that has it: they held 88% to 97% of that one, and 63% with a Gamma response. A
-better method is being tested ([#4633](https://github.com/SauersML/gam/issues/4633)).
+curve that has it. A better method is being tested
+([#4633](https://github.com/SauersML/gam/issues/4633)).
 
 Shapes, bounds on a slope and `bounded` hold in standard fits only. A fit with
 `noise_formula`, a survival response, a marginal slope, a transformation or a link
