@@ -2854,24 +2854,20 @@ fn fit_bounded_term_collection_with_design(
         // works on every bounded fit — including the common no-smoothing
         // path where the inner solve surfaces no covariance at all (the
         // gam#854 "bounded fit emits no user-scale covariance" symptom).
-        // A penalized fit with inference on still requests the latent
-        // conditional covariance: it is the `V_cond` through which
-        // `fit_custom_family` mints the first-order smoothing correction from
-        // the certified outer rho-Hessian, pushed to user scale below (#2903).
-        compute_covariance: options.compute_inference && !fit_penalties.is_empty(),
+        compute_covariance: false,
         ..BlockwiseFitOptions::default()
     };
     let run_fit = |adapter: &BoundedLinearFamily,
                    initial_log_lambdas: Array1<f64>,
-                   initial_beta: Array1<f64>| {
+                   initial_beta: Array1<f64>,
+                   compute_covariance: bool| {
         fit_custom_family_arming_on_evidence(
             adapter,
             &[blockspec(initial_log_lambdas, initial_beta)],
-            &fit_options,
+            &BlockwiseFitOptions { compute_covariance, ..fit_options.clone() },
         )
         .map_err(EstimationError::CustomFamily)
     };
-    let mut fit = run_fit(&family_adapter, initial_log_lambdas, initial_beta)?;
 
     // Profiled Gaussian dispersion. The bounded family's profiled-Gaussian rows
     // carry unit dispersion, which leaves the fit invariant to sigma only while
@@ -2897,6 +2893,16 @@ fn fit_bounded_term_collection_with_design(
             .map_err(EstimationError::InvalidInput)?
             .iter()
             .any(Option::is_some));
+    // Only the fit that is returned is asked for its latent conditional covariance, from which
+    // `fit_custom_family` averages over the strengths. It is pushed to user scale below (#2903).
+    let reports_covariance =
+        options.compute_inference && !options.evidence_only && !fit_penalties.is_empty();
+    let mut fit = run_fit(
+        &family_adapter,
+        initial_log_lambdas,
+        initial_beta,
+        reports_covariance && !profiles_gaussian_scale,
+    )?;
     // `fit_phi` is the dispersion the current fit ran at. Its lambdas weigh the
     // penalty against a likelihood scaled by `1/phi`, so `phi * lambda` is the
     // unit-dispersion lambda every quantity below is reported on.
@@ -2992,6 +2998,7 @@ fn fit_bounded_term_collection_with_design(
                 &adapter,
                 warm_log_lambdas,
                 warm.fit.block_states[0].beta.clone(),
+                false,
             )?;
             measure(phi, fit, adapter)
         };
@@ -3046,6 +3053,14 @@ fn fit_bounded_term_collection_with_design(
         fit = solved.fit;
         fit_phi = solved.phi;
         fit_adapter = solved.adapter;
+        if reports_covariance {
+            fit = run_fit(
+                &fit_adapter,
+                fit.log_lambdas.clone(),
+                fit.block_states[0].beta.clone(),
+                true,
+            )?;
+        }
     }
     // The reported strengths are exactly `exp(log_lambdas)`, so the unit-dispersion
     // shift is taken on the log coordinate.
