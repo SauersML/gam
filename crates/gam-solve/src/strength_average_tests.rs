@@ -166,7 +166,7 @@ fn assert_close(actual: &Array2<f64>, expected: &Array2<f64>, tolerance: f64) {
 }
 
 /// The average is the ratio of integrals it stands for. Here they are sums over a fine grid of
-/// `ln λ`, with every fit solved anew and the prior read as the slope of its degrees of freedom.
+/// `ln λ`, with every fit solved anew and the prior's median read off its degrees of freedom.
 /// Along the direction that the groups have in common, pull and curvature are rounding. Three sizes
 /// of groups are there because one alone can have a pull of exactly zero.
 #[test]
@@ -185,14 +185,21 @@ fn the_average_is_the_integral_over_refits() {
             strengths[index] = log_strength.exp();
             example.at(&strengths)
         };
+        let freedom = |place: f64| refit(place).4;
+        let half = 0.5 * (freedom(-20.0) + freedom(20.0));
+        let (mut low, mut median) = (-20.0, 20.0);
+        for _ in 0..50 {
+            let middle = 0.5 * (low + median);
+            *if freedom(middle) > half { &mut low } else { &mut median } = middle;
+        }
         let step = 0.02;
         let (mut total, mut mean) = (0.0, Array1::<f64>::zeros(size));
         let mut second = Array2::<f64>::zeros((size, size));
         for node in -1000..=1000 {
             let place = node as f64 * step;
             let (beta, inverse, deviance, volume, _) = refit(place);
-            let slope = refit(place - 0.5 * step).4 - refit(place + 0.5 * step).4;
-            let weight = slope * (-0.5 * (degrees * deviance.ln() + volume)).exp();
+            let prior = (-0.5 * place).exp() / (1.0 + (median - place).exp());
+            let weight = prior * (-0.5 * (degrees * deviance.ln() + volume)).exp();
             total += weight;
             mean.scaled_add(weight, &beta);
             let outer = Array2::from_shape_fn((size, size), |(row, column)| beta[row] * beta[column]);
@@ -235,9 +242,9 @@ fn a_steep_slope_keeps_its_strength_far_below_the_data() {
     for node in -8000..=2000 {
         let strength = (node as f64 * 0.01).exp();
         let (away, factor, deviance) = refit(strength);
-        let freedom_lost = rows * strength * factor * factor;
+        let prior = strength.sqrt() / (strength + rows);
         let volume = -(factor * strength).ln();
-        let weight = freedom_lost * (-0.5 * (degrees * (deviance / residual).ln() + volume)).exp();
+        let weight = prior * (-0.5 * (degrees * (deviance / residual).ln() + volume)).exp();
         total += weight;
         mean += weight * away;
         second += weight * (deviance / degrees * factor + away * away);

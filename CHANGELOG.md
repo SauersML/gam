@@ -14,6 +14,10 @@
   `difference_smooth()` now have the mean over the smoothing parameters as their centre.
   `linear_predictor_plugin`, `mean_plugin` and the summary keep the coefficients at the best one.
   `design_matrix()` gives both centres: `posterior_center_smoothing_corrected` is new.
+- **The average over a smoothing parameter gives the flat limit its share.** The standard deviation that a penalty
+  gives a curve is now half-Cauchy, with its median where the term has half of its degrees of freedom. Before,
+  every number of degrees of freedom was equally likely, and the limit itself had no density. Intervals
+  around a weak bend hold it more often, and those around a strong one are slightly narrower.
 - **A weight of 3 gives the same fit as three rows in more models.** With three or more classes the probabilities
   could differ by up to 7.6e-5 on a table with 15 rows, because the search for the smoothing started at another
   place and stopped at a resolution counted in rows. It starts now where a penalty weighs as much as the data, and

@@ -1464,11 +1464,11 @@ pub(crate) fn certified_test_outer(
 /// The first-order part is `(V U) V_θ (V U)ᵀ` with `U = λ S β̂ = β̂`. The certificate fixture makes up
 /// an outer Hessian of `2`, so `V_θ = 1/2` and the part is `(V β̂)² / 2`.
 ///
-/// The published variance is the average over `λ`, which does not read that Hessian. Every
-/// `u = 1/(1 + λ)`, the degrees of freedom, is equally likely. Given `u` the coefficient is
-/// `N(u, u)` and the row has variance `1/(1 − u)`, so `w = 1 − u` has the density
-/// `√w·exp(−w/2)` on `(0, 1)`, up to a constant. The mean square distance from the mode,
-/// `E[u + (u − ½)²]`, is `41/4 − 8·exp(−½)/I` by parts, with `I = ∫₀¹ √w·exp(−w/2) dw`.
+/// The published variance is the average over `λ`, which does not read that Hessian. `1/√λ` is
+/// half-Cauchy with median one, so `u = 1/(1 + λ)`, the degrees of freedom, has the density
+/// `1/√(u(1 − u))`. Given `u` the coefficient is `N(u, u)` and the row has variance `1/(1 − u)`, so `u`
+/// has the density `exp(u/2)/√u` on `(0, 1)`, up to a constant. The mean square distance from the
+/// mode, `E[u + (u − ½)²]`, is `13/4 − 4·exp(½)/I` by parts, with `I = ∫₀¹ exp(u/2)/√u du`.
 #[test]
 pub(crate) fn owned_mode_certified_fit_mints_the_smoothing_correction_2677() {
     let specs = vec![penalized_coefficient("owned_mode_correction")];
@@ -1532,10 +1532,10 @@ pub(crate) fn owned_mode_certified_fit_mints_the_smoothing_correction_2677() {
     let mut coefficient = 1.0;
     let mut integral = 0.0;
     for k in 0..20 {
-        integral += coefficient / (f64::from(k) + 1.5);
-        coefficient *= -0.5 / f64::from(k + 1);
+        integral += coefficient / (f64::from(k) + 0.5);
+        coefficient *= 0.5 / f64::from(k + 1);
     }
-    let averaged = 10.25 - 8.0 * (-0.5_f64).exp() / integral;
+    let averaged = 3.25 - 4.0 * 0.5_f64.exp() / integral;
     let corrected = fit
         .beta_covariance_corrected()
         .expect("a certified owned mode publishes the corrected covariance")[[0, 0]];
