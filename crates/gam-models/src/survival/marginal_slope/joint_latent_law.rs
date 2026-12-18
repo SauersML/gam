@@ -772,7 +772,7 @@ pub(crate) fn build_joint_latent_law(
     covariance: &MarginalSlopeCovariance,
     model: Option<&ConditionalScoreCovariance>,
     conditioning: Option<ArrayView2<'_, f64>>,
-    score_units: &[LatentZNormalization],
+    score_units: &[SavedLatentZNormalization],
     score_calibrations: &[crate::bms::LatentMeasureCalibration],
     node_count: usize,
 ) -> Result<SurvivalJointLatentLaw, String> {
@@ -2802,7 +2802,7 @@ mod joint_latent_law_tests {
             &pooled,
             Some(&model),
             Some(design.view()),
-            &[LatentZNormalization { mean: 0.0, sd: 1.0 }; 2],
+            &[SavedLatentZNormalization { mean: 0.0, sd: 1.0 }; 2],
             &vec![crate::bms::LatentMeasureCalibration::None; 2],
             DEFAULT_JOINT_LATENT_NODES,
         )
@@ -2912,7 +2912,7 @@ mod joint_latent_law_tests {
         let pooled =
             marginal_slope_covariance_from_scores(z.view(), &weights).expect("pooled covariance");
         let latent_law = anchored.then(|| {
-            let identity = vec![LatentZNormalization { mean: 0.0, sd: 1.0 }; k];
+            let identity = vec![SavedLatentZNormalization { mean: 0.0, sd: 1.0 }; k];
             let runtime = build_joint_latent_law(
                 z.view(),
                 weights.view(),
