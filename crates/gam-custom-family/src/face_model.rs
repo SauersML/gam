@@ -362,19 +362,25 @@ impl FaceModel {
 /// bound. The solves put it there up to the rounding of the other coefficients, which is no
 /// rounding of a coefficient whose bound is zero: the criterion's cone term would read it as
 /// free, without its multiplier, and refuse the negative curvature across the wall.
-fn onto_bounds(
+///
+/// So does a coefficient that would end beyond its bound, which the feasibility tolerance allows.
+/// Once that bound has a multiplier, the way back costs more than a step near the mode gains, and
+/// a solve that starts there refuses its steps at every radius.
+pub(crate) fn onto_bounds(
     mut delta: Array1<f64>,
     beta: &Array1<f64>,
     constraints: &ConstraintSet,
     face: &[usize],
 ) -> Result<Array1<f64>, CustomFamilyError> {
-    if !face.is_empty() {
-        let walls = constraints.gather_rows(face)?;
-        for (row, &bound) in walls.a.rows().into_iter().zip(&walls.b) {
-            let mut entries = row.iter().enumerate().filter(|(_, weight)| **weight != 0.0);
-            if let (Some((j, &weight)), None) = (entries.next(), entries.next()) {
-                delta[j] = bound / weight - beta[j];
-            }
+    let ends = constraints.values((beta + &delta).view())?;
+    let bounds = constraints.all_bounds();
+    let beyond = (0..ends.len()).filter(|&row| ends[row] < bounds[row]);
+    for row in face.iter().copied().chain(beyond) {
+        let wall = constraints.gather_rows(&[row])?;
+        let normal = wall.a.row(0);
+        let mut entries = normal.iter().enumerate().filter(|(_, weight)| **weight != 0.0);
+        if let (Some((j, &weight)), None) = (entries.next(), entries.next()) {
+            delta[j] = wall.b[0] / weight - beta[j];
         }
     }
     Ok(delta)
@@ -592,6 +598,21 @@ mod tests {
         let saddle = array![[3.0, 0.0, 0.0], [0.0, -2.0, 0.1], [0.0, 0.1, 4.0]];
         let (_, step) = solve(&saddle, &array![-5.0, -1e-9, 0.0], &metric, &beta, &set, 100.0);
         assert_eq!((&beta + &step)[1], 0.0, "along the negative direction: {step}");
+    }
+
+    /// Newton's step ends 5e-9 beyond the bound, which the tolerance of the walls lets pass.
+    #[test]
+    fn a_coefficient_does_not_end_beyond_its_bound() {
+        let set = walls(array![[2.0, 0.0], [1.0, 1.0]], array![0.0, -9.0]);
+        let curvature = array![[3.0, 0.7], [0.7, 2.0]];
+        let beta = array![1.0, -0.2];
+        let end = array![-5e-9, 0.4];
+        let rhs = curvature.dot(&(&end - &beta));
+        let (model, step) = solve(&curvature, &rhs, &array![3.0, 2.0], &beta, &set, 100.0);
+        assert!(model.pinned.is_empty());
+        let reached = &beta + &step;
+        assert_eq!(reached[0], 0.0);
+        assert!((reached[1] - end[1]).abs() < 1e-12, "{reached}");
     }
 
     /// Two copies of one wall pin one direction, and the unpinned copy does not
