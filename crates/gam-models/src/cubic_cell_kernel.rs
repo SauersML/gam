@@ -200,10 +200,7 @@ pub struct DenestedPartitionCell {
     pub score_span: LocalSpanCubic,
     pub link_span: LocalSpanCubic,
     /// Provenance of the cell's boundaries: a fixed z location (score break
-    /// or ±∞ tail) or a link-knot crossing `z = (τ - a)/b`. Together with
-    /// `(score_span, link_span)` this identifies the cell's two-parameter
-    /// family in `(a, b)` across rows (see
-    /// [`crate::cell_moment_family`]).
+    /// or ±∞ tail) or a link-knot crossing `z = (τ - a)/b`.
     pub left_edge: PartitionEdge,
     pub right_edge: PartitionEdge,
 }

@@ -278,59 +278,6 @@ impl BernoulliBlockHessianAccumulator {
 }
 
 #[derive(Clone)]
-pub(super) struct CachedDenestedCellMoments {
-    pub(super) partition_cell: exact_kernel::DenestedPartitionCell,
-    /// Cell-moment state evaluated at this row's converged intercept for the
-    /// current PIRLS/Newton cycle. Stored at whatever `max_degree` the cache
-    /// was built with (degree 9 for the per-row lazy fallback; up to degree
-    /// 21 for the pre-built `RowCellMomentsBundle`).
-    pub(super) state: exact_kernel::CellDerivativeMomentState,
-}
-
-/// Pre-built per-row cell moments for the current β snapshot. Built once at
-/// the top of the joint-Newton cycle (after row intercepts are solved) and
-/// reused by every gradient/Hessian/Hv/diagonal/derivative-tensor pass at the
-/// same β.
-#[derive(Clone)]
-pub(super) struct RowCellMomentsBundle {
-    pub(super) max_degree: usize,
-    pub(super) rows: Vec<Vec<CachedDenestedCellMoments>>,
-}
-
-impl RowCellMomentsBundle {
-    /// The cell moments of `row`, or `None` when the bundle stops below
-    /// `required_degree` and the caller evaluates its own.
-    #[inline]
-    pub(super) fn row(
-        &self,
-        row: usize,
-        required_degree: usize,
-    ) -> Option<&[CachedDenestedCellMoments]> {
-        (self.max_degree >= required_degree).then(|| self.rows[row].as_slice())
-    }
-
-    pub(super) fn estimated_resident_bytes(
-        n_rows: usize,
-        n_cells: usize,
-        max_degree: usize,
-    ) -> usize {
-        let row_vecs = n_rows.saturating_mul(std::mem::size_of::<Vec<CachedDenestedCellMoments>>());
-        let cell_records = n_cells.saturating_mul(std::mem::size_of::<CachedDenestedCellMoments>());
-        let required_moments = max_degree.saturating_add(1);
-        let moment_payload = if required_moments > exact_kernel::CELL_MOMENT_INLINE_CAPACITY {
-            n_cells
-                .saturating_mul(required_moments)
-                .saturating_mul(std::mem::size_of::<f64>())
-        } else {
-            0
-        };
-        row_vecs
-            .saturating_add(cell_records)
-            .saturating_add(moment_payload)
-    }
-}
-
-#[derive(Clone)]
 pub(super) struct BernoulliMarginalSlopeRowExactContext {
     pub(super) intercept: f64,
     /// `P′(a)` at the root in the row's calibration unit: `P′/N` with

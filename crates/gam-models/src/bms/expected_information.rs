@@ -307,11 +307,6 @@ impl BernoulliMarginalSlopeFamily {
         let (slices, primary) = (&cache.slices, &cache.primary);
         cache.row_primary_hessians.reject_device_cpu_recompute("expected information")?;
         let order = slots.len() + usize::from(all_axes);
-        match order {
-            0 | 1 => {}
-            2 => self.prewarm_flex_cell_bundle(block_states, &cache, 15)?,
-            _ => self.prewarm_flex_cell_bundle(block_states, &cache, 21)?,
-        }
         let mut maps = slots
             .iter()
             .enumerate()
@@ -563,7 +558,6 @@ impl BernoulliMarginalSlopeFamily {
             ));
         }
         let symmetric = 0.5 * (weight + &weight.t());
-        self.prewarm_flex_cell_bundle(block_states, &cache, 15)?;
         let sums = self.pull_back_row_matrices(
             1,
             slices,

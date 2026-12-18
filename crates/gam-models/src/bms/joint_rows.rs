@@ -9,7 +9,6 @@
 
 use super::exact_eval_cache::*;
 use super::family::*;
-use super::flex_row::{GRADIENT_DEGREE, HESSIAN_DEGREE};
 use super::hessian_paths::*;
 use super::residual_repair_kernel::{ResidualDriveKernel, residual_hessian_dense};
 use super::row_kernel::*;
@@ -95,12 +94,10 @@ impl BernoulliMarginalSlopeFamily {
             return Ok(state);
         }
         let neg_log_lik = if self.effective_flex_active(block_states)? {
-            let degree = if need_hessian { HESSIAN_DEGREE } else { GRADIENT_DEGREE };
             self.lower_flex_row(
                 row,
                 block_states,
                 Self::row_ctx(cache, row),
-                cache.cell_moments(row, degree),
                 need_hessian,
                 scratch,
             )?
@@ -524,7 +521,6 @@ impl BernoulliMarginalSlopeFamily {
         directions: &[Array1<f64>],
         cache: &BernoulliMarginalSlopeExactEvalCache,
     ) -> Result<Vec<BernoulliBlockHessianAccumulator>, String> {
-        self.prewarm_flex_cell_bundle(block_states, cache, 15)?;
         let derivatives = self.pull_back_row_matrices(
             directions.len(),
             &cache.slices,
@@ -555,7 +551,6 @@ impl BernoulliMarginalSlopeFamily {
             .iter()
             .map(|&(u, v)| (position(u), position(v)))
             .collect::<Vec<_>>();
-        self.prewarm_flex_cell_bundle(block_states, cache, 21)?;
         let derivatives = self.pull_back_row_matrices(
             pairs.len(),
             &cache.slices,

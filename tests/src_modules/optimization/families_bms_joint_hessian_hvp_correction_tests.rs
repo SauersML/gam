@@ -517,52 +517,6 @@ fn surface_derivative_tables_match_the_row_contractions() {
 }
 
 #[test]
-fn bernoulli_row_cell_moment_upgrade_reuses_base_partitions() {
-    let (family, states) = make_flex_hvp_cache_test_family(12);
-    let cache = family
-        .build_exact_eval_cache(&states)
-        .expect("flex exact eval cache");
-    let base = cache
-        .row_cell_moments
-        .as_ref()
-        .expect("degree-9 base row-cell bundle");
-    assert_eq!(base.max_degree, 9);
-    assert_eq!(base.rows.len(), family.y.len());
-
-    let d15 = family
-        .bundle_for_degree(&states, &cache, 15)
-        .expect("degree-15 bundle result")
-        .expect("degree-15 bundle");
-    assert_eq!(d15.max_degree, 15);
-    assert_eq!(d15.rows.len(), base.rows.len());
-
-    for row in 0..family.y.len() {
-        let base_row = base.row(row, 9).expect("base row moments");
-        let high_row = d15.row(row, 15).expect("degree-15 row moments");
-        assert_eq!(base_row.len(), high_row.len());
-        for (base_cell, high_cell) in base_row.iter().zip(high_row.iter()) {
-            assert_eq!(base_cell.partition_cell, high_cell.partition_cell);
-            assert_eq!(high_cell.state.moments.len(), 16);
-            for k in 0..=9 {
-                let denom = base_cell.state.moments[k].abs().max(1.0);
-                let rel = (base_cell.state.moments[k] - high_cell.state.moments[k]).abs() / denom;
-                assert!(
-                    rel <= 1e-12,
-                    "prefix moment drift row={row} k={k} rel={rel:e}"
-                );
-            }
-        }
-    }
-
-    let d21 = family
-        .bundle_for_degree(&states, &cache, 21)
-        .expect("degree-21 bundle result")
-        .expect("degree-21 bundle");
-    assert_eq!(d21.max_degree, 21);
-    assert_eq!(d21.rows.len(), base.rows.len());
-}
-
-#[test]
 fn bernoulli_flex_row_primary_hessian_cache_policy_materializes_aou_shape() {
     // large-scale-shaped cache (~629 MiB) under a 16 GiB available-RAM budget:
     // single-cache budget is 4 GiB and the global pin budget is 8 GiB, so
@@ -699,10 +653,6 @@ fn bernoulli_flex_hvp_cache_matches_uncached_path_small_case() {
         slices: cached.slices.clone(),
         primary: cached.primary.clone(),
         row_contexts: cached.row_contexts.clone(),
-        row_cell_moments: None,
-        cell_family_forest: None,
-        row_cell_moments_d15: gam_runtime::resource::RayonSafeOnce::new(),
-        row_cell_moments_d21: gam_runtime::resource::RayonSafeOnce::new(),
         row_primary_hessians: RowPrimaryEvalCache::Empty,
         surface_thirds: RowTensors::new(family.y.len()),
         surface_fourths: RowTensors::new(family.y.len()),
@@ -771,10 +721,6 @@ fn bernoulli_flex_tiled_hvp_cache_matches_host_cache_small_case() {
         slices: host_cache.slices.clone(),
         primary: host_cache.primary.clone(),
         row_contexts: host_cache.row_contexts.clone(),
-        row_cell_moments: host_cache.row_cell_moments.clone(),
-        cell_family_forest: None,
-        row_cell_moments_d15: gam_runtime::resource::RayonSafeOnce::new(),
-        row_cell_moments_d21: gam_runtime::resource::RayonSafeOnce::new(),
         row_primary_hessians: RowPrimaryEvalCache::Tiled(RowPrimaryEvalTiles {
             tile_rows: 5,
             tiles,

@@ -1010,9 +1010,8 @@ impl BernoulliMarginalSlopeFamily {
     /// and returned. Because reuse is gated on exact byte-equality of every
     /// build input (see [`Self::shared_exact_cache_fingerprint`]), a hit is
     /// bit-identical to a fresh build, so the downstream gradient, Hessian, and
-    /// LAML cost are unchanged. Lazily-built interior fields (`row_cell_moments_d15/d21`,
-    /// `surface_*`) are `RayonSafeOnce`/atomic, so sharing one
-    /// `Arc` across the paired evals is safe and yields the same values.
+    /// LAML cost are unchanged. The lazily built `surface_*` tables fill each row once, so
+    /// sharing one `Arc` across the paired evals is safe and yields the same values.
     pub(super) fn build_or_reuse_shared_exact_cache(
         &self,
         block_states: &[ParameterBlockState],
@@ -1037,71 +1036,6 @@ impl BernoulliMarginalSlopeFamily {
             .map_err(|e| format!("BMS exact-cache store mutex poisoned on write: {e}"))?
             .insert(fingerprint, Arc::clone(&cache));
         Ok(cache)
-    }
-
-    /// Return the lazily-built row-cell-moments bundle at `required_degree`
-    /// (15 or 21) for outer dH/d²H trace paths.
-    ///
-    /// This is an explicit prewarm/build helper: callers invoke it from serial
-    /// setup code before parallel row folds that would benefit from a full-row
-    /// high-degree bundle. Row-local kernels only read already-built bundles and
-    /// never trigger this full-`n` build from inside a Rayon worker.
-    ///
-    /// Returns `Ok(None)` for any `required_degree` outside {15, 21}; callers
-    /// handle that the same way as a missing bundle.
-    pub(super) fn bundle_for_degree<'a>(
-        &self,
-        block_states: &[ParameterBlockState],
-        cache: &'a BernoulliMarginalSlopeExactEvalCache,
-        required_degree: usize,
-    ) -> Result<Option<&'a RowCellMomentsBundle>, String> {
-        if let Some(bundle) = cache.row_cell_moments.as_ref()
-            && bundle.max_degree >= required_degree
-        {
-            return Ok(Some(bundle));
-        }
-        let slot = match required_degree {
-            15 => &cache.row_cell_moments_d15,
-            21 => &cache.row_cell_moments_d21,
-            _ => return Ok(None),
-        };
-        // `get_or_compute` stores a `Result<Option<...>, String>` directly;
-        // the closure returns that same type (it IS T).  The outer `?` then
-        // unwraps the stored Result on every access.
-        let stored = slot.get_or_compute(|| {
-            let d15 = match cache.row_cell_moments_d15.get() {
-                Some(stored) if required_degree == 21 => stored.as_ref().map_err(String::clone)?.as_ref(),
-                _ => None,
-            };
-            if let Some(base) = d15.or(cache.row_cell_moments.as_ref()) {
-                return self.extend_row_cell_moments_bundle(base, required_degree);
-            }
-            self.build_row_cell_moments_bundle(block_states, &cache.row_contexts, required_degree)
-        });
-        Ok(stored.as_ref().map_err(|e| e.clone())?.as_ref())
-    }
-
-    /// Builds the degree-`required_degree` cell-moment bundle of every row before a row
-    /// fan-out reads it; without it each row evaluates its own moments. A rigid fit has
-    /// no cells and returns at once.
-    pub(super) fn prewarm_flex_cell_bundle(
-        &self,
-        block_states: &[ParameterBlockState],
-        cache: &BernoulliMarginalSlopeExactEvalCache,
-        required_degree: usize,
-    ) -> Result<(), String> {
-        if !self.effective_flex_active(block_states)? {
-            return Ok(());
-        }
-        if let Some(bundle) = self.bundle_for_degree(block_states, cache, required_degree)?
-            && bundle.max_degree < required_degree
-        {
-            return Err(format!(
-                "BMS row-cell-moments prewarm returned degree {} for required degree {}",
-                bundle.max_degree, required_degree
-            ));
-        }
-        Ok(())
     }
 
     /// Per-row uncontracted third-derivative tensor in the rigid path.
