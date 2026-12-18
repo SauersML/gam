@@ -2112,13 +2112,24 @@ fn transport_structural_null_frame(
         return None;
     }
     let projected = transform - &frame.dot(&frame.t().dot(transform));
-    // `rrqr_nullspace_basis(a)` returns an orthonormal basis of `null(aᵀ)`,
-    // so pass `projectedᵀ` to obtain `null(projected)` over the reduced
-    // coordinates. The rank is the factorization's own backward-error band
-    // (#4045); the singular values here are sines of principal angles between
-    // orthonormal frames, so the rank gap is O(1) unless the chart genuinely
-    // grazes the subspace.
-    gam_linalg::faer_ndarray::rrqr_nullspace_basis(&projected.t().to_owned())
+    // `rrqr_nullspace_basis_with_cutoff(a, _)` returns an orthonormal basis of
+    // `null(aᵀ)`, so pass `projectedᵀ` to obtain `null(projected)` over the
+    // reduced coordinates. The singular values here are sines of principal
+    // angles between orthonormal frames, so the rank gap is O(1) unless the
+    // chart genuinely grazes the subspace.
+    //
+    // A direction inside `span(F)` leaves `T`'s share of the frame's defect and
+    // of the two products' rounding, and the factorization adds its backward
+    // error. All three are fractions of `T`, not of `projected`: where the frame
+    // holds the whole chart, `projected` is nothing but this rounding.
+    let size = stable_euclidean_norm(transform.iter().copied());
+    let (raw, reduced) = transform.dim();
+    let held = frame.ncols();
+    let products = held as f64 * gam_linalg::roundoff::accumulation_growth(raw + held);
+    let defect = gam_linalg::roundoff::basis_orthonormality_defect(frame.view());
+    let cutoff = size * (defect + products)
+        + gam_linalg::roundoff::householder_qr_backward_band(reduced, raw, size);
+    gam_linalg::faer_ndarray::rrqr_nullspace_basis_with_cutoff(&projected.t(), cutoff)
         .ok()
         .map(|(null, _)| null)
 }

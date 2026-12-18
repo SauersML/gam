@@ -9,7 +9,7 @@ mod periodicity;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use ndarray::{Array2, ArrayView1, ArrayView2};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 
 use crate::basis::{
     BSplineBasisSpec, BSplineBoundaryConditions, BSplineEndpointBoundaryCondition,
@@ -1433,40 +1433,6 @@ pub(crate) fn unique_count_column(col: ArrayView1<'_, f64>) -> usize {
     set.len().max(1)
 }
 
-/// The fewest knots of a cubic regression spline: the two ends and one between.
-pub(crate) const CR_MIN_KNOTS: usize = 3;
-
-/// The knots of a cubic regression spline of `k_cr_requested` functions, or of as many
-/// as `col` has distinct values, since each function sits at a value of its own. `None`
-/// when that is fewer than [`CR_MIN_KNOTS`] (#1541, #1542).
-fn capped_cr_marginal_knotspec(
-    col: ArrayView1<'_, f64>,
-    k_cr_requested: usize,
-    label: &str,
-    inference_notes: &mut dyn FitNoteSink,
-) -> Result<Option<BSplineKnotSpec>, String> {
-    let n_distinct = unique_count_column(col);
-    let k_cr = k_cr_requested.min(n_distinct);
-    if k_cr < CR_MIN_KNOTS {
-        inference_notes.advise(format!(
-            "Smooth '{label}': the covariate has only {n_distinct} distinct value(s), and a cubic \
-             regression spline needs {CR_MIN_KNOTS}. Degraded to the linear B-spline the default \
-             basis builds on the same data."
-        ));
-        return Ok(None);
-    }
-    if k_cr < k_cr_requested {
-        inference_notes.advise(format!(
-            "Smooth '{label}': cubic regression spline reduced from k={k_cr_requested} to k={k_cr}, \
-             the number of distinct values of the covariate (data-support cap)."
-        ));
-    }
-    let cr_knots = crate::basis::select_cr_knots(col, k_cr).map_err(|e| e.to_string())?;
-    Ok(Some(BSplineKnotSpec::NaturalCubicRegression {
-        knots: cr_knots,
-    }))
-}
-
 /// The fewest distinct values of a covariate within one group, which is the largest
 /// basis the curve of that group can identify.
 fn min_per_group_unique_count(
@@ -2187,10 +2153,8 @@ fn check_data_inside_domain(
 /// Move the end value-knots of a cubic regression spline to a declared domain.
 /// The interior knots stay at the data quantiles; the data-inside-domain check
 /// has already guaranteed `domain.0 <= knots[0]` and `knots[k-1] <= domain.1`.
-fn widen_cr_knots_to_domain(knotspec: &mut BSplineKnotSpec, domain: Option<(f64, f64)>) {
-    if let (Some((lower, upper)), BSplineKnotSpec::NaturalCubicRegression { knots }) =
-        (domain, knotspec)
-    {
+fn widen_cr_knots_to_domain(knots: &mut Array1<f64>, domain: Option<(f64, f64)>) {
+    if let Some((lower, upper)) = domain {
         let last = knots.len() - 1;
         knots[0] = lower;
         knots[last] = upper;

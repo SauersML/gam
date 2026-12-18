@@ -1112,25 +1112,32 @@ fn ternary_factor_dataset() -> Dataset {
 }
 
 /// #1541: a `cr` smooth has a knot at each of a few distinct values, which represents any means
-/// there. Two values are too few for one, so it becomes a linear B-spline. Both are reported.
+/// there. It says so where the formula asks for more.
 #[test]
 fn a_cr_smooth_asks_for_no_more_than_its_data_hold() {
-    for (values, knots, note) in [
-        (3, Some(vec![0.0, 1.0, 2.0]), "data-support cap"),
-        (2, None, "Degraded to the linear B-spline"),
+    for (values, size, knots, noted) in [
+        (3, ", k=10", vec![0.0, 1.0, 2.0], true),
+        (2, ", k=10", vec![0.0, 1.0], true),
+        (2, "", vec![0.0, 1.0], false),
+        (9, ", k=2", vec![0.0, 8.0], false),
     ] {
         let rows = (0..90).map(|i| vec![0.0, (i % values) as f64]);
         let ds = continuous_dataset(&["y", "x"], rows.collect());
-        let parsed = parse_formula("y ~ s(x, bs=cr, k=10)").expect("parse cr smooth");
+        let formula = format!("y ~ s(x, bs=cr{size})");
+        let parsed = parse_formula(&formula).expect("parse cr smooth");
         let mut notes = Vec::new();
         let terms = build_termspec(&parsed.terms, &ds, &ds.column_map(), &mut notes)
-            .unwrap_or_else(|error| panic!("{values} values: {error}"));
-        let got = match &bspline_spec(&terms, 0).knotspec {
-            BSplineKnotSpec::NaturalCubicRegression { knots } => Some(knots.to_vec()),
-            _ => None,
+            .unwrap_or_else(|error| panic!("{formula}, {values} values: {error}"));
+        let spec = bspline_spec(&terms, 0);
+        let BSplineKnotSpec::NaturalCubicRegression { knots: got } = &spec.knotspec else {
+            panic!("{formula}, {values} values: {:?}", spec.knotspec);
         };
-        assert_eq!(got, knots, "{values} values");
-        assert!(notes.iter().any(|text| text.contains(note)), "{values} values: {notes:?}");
+        assert_eq!(got.to_vec(), knots, "{formula}, {values} values");
+        assert_eq!((spec.degree, spec.penalty_order), (3, 2), "{formula}, {values} values");
+        let told = notes.iter().any(|text| text.contains("reduced from k=10"));
+        assert_eq!(told, noted, "{formula}, {values} values: {notes:?}");
+        crate::smooth::build_term_collection_design(ds.values.view(), &terms)
+            .unwrap_or_else(|error| panic!("{formula}, {values} values: {error}"));
     }
 }
 
@@ -1501,7 +1508,7 @@ fn matern_include_intercept_is_refused_when_the_collection_transforms_it() {
 }
 
 /// #1605, #1542: the curves of `sz` are the B-splines of `fs`. The natural boundary conditions of
-/// `cr` bias a curve that bends at its ends, and `cr` refuses a covariate with few values.
+/// `cr` bias a curve that bends at its ends.
 #[test]
 fn sz_factor_smooth_low_cardinality_uses_bspline_marginal() {
     let knots =

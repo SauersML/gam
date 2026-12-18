@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **`s(x, bs='cr')` stays a cubic regression spline on a covariate with two values.** It was built from
+  B-splines there, with a warning. On two values the spline is a straight line, and the default fit is
+  the same as before. With `double_penalty=false` nothing holds that line back now. `k=2` gives it for
+  any covariate, where it was raised to 3 without a word.
 - **A marginal-slope model with a score warp or link deviation predicts every row.** Under a normal
   latent score, a row whose marginal index lies beyond about 38 had no gradient, so a prediction with
   its uncertainty was refused. Such rows are now computed like all others.

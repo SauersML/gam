@@ -75,12 +75,21 @@ impl CurvePenalties {
     }
 
     /// A natural cubic regression spline on its values at `knots`.
+    ///
+    /// Its free functions are declared: on two knots there are no others, and a rank
+    /// test would take the rounding of their curvature for roughness.
     pub(crate) fn natural_cubic(
         knots: &Array1<f64>,
         double_penalty: bool,
     ) -> Result<Self, BasisError> {
         let (spline_knots, chart) = natural_cubic_chart(knots)?;
-        Self::open(&spline_knots, 3, 2, double_penalty, Some(&chart))
+        let Self { roughness, null_charge } =
+            Self::open(&spline_knots, 3, 2, double_penalty, Some(&chart))?;
+        Ok(Self {
+            roughness: roughness
+                .with_structural_null_frame(lines_at(knots), "cubic regression roughness")?,
+            null_charge,
+        })
     }
 
     /// B-splines on a circle.
@@ -195,6 +204,23 @@ impl CurvePenalties {
         normalize_constructive_penalty_candidate(ridge, PenaltySource::DoublePenaltyNullspace)
             .map(Some)
     }
+}
+
+/// The values of the straight lines at `knots`, as an orthonormal frame.
+fn lines_at(knots: &Array1<f64>) -> Array2<f64> {
+    let count = knots.len();
+    let (first, last) = (knots[0], knots[count - 1]);
+    let mut slope = knots.mapv(|knot| (knot - first) / (last - first));
+    for _ in 0..gam_math::roundoff::GRAM_SCHMIDT_PASSES {
+        let mean = slope.sum() / count as f64;
+        slope -= mean;
+    }
+    let size = slope.dot(&slope).sqrt();
+    slope /= size;
+    let constant = (count as f64).sqrt().recip();
+    Array2::from_shape_fn((count, 2), |(knot, function)| {
+        if function == 0 { constant } else { slope[knot] }
+    })
 }
 
 /// `R` with `βᵀRβ = ∫(Πf)²`: `Πf` is the combination of the `free` functions that
@@ -445,6 +471,51 @@ mod tests {
                     (ratio / ratios[0] - 1.0).abs() < 2e-2,
                     "{label}: the ridge is not a multiple of the free function's energy: {ratios:?}"
                 );
+            }
+        }
+    }
+
+    /// A straight line has no roughness: on two knots the ridge is the only penalty, and
+    /// without it there is none. A third knot adds the first function that bends.
+    #[test]
+    fn a_cubic_regression_spline_on_two_knots_has_no_roughness() {
+        let x = array![2.0, 5.0, 5.0, 2.0, 2.0];
+        for (knots, double_penalty, sources) in [
+            (array![2.0, 5.0], true, vec![PenaltySource::DoublePenaltyNullspace]),
+            (array![2.0, 5.0], false, vec![]),
+            (array![2.0, 3.0, 5.0], false, vec![PenaltySource::Primary]),
+        ] {
+            let columns = knots.len() - 1;
+            let mut spec = spec(2, BSplineKnotSpec::NaturalCubicRegression { knots });
+            spec.double_penalty = double_penalty;
+            let built = build_bspline_basis_1d(x.view(), &spec).unwrap();
+            assert_eq!(built.design.ncols(), columns);
+            let got: Vec<_> =
+                built.active_penalties.iter().map(|penalty| penalty.info.source.clone()).collect();
+            assert_eq!(got, sources, "{columns} columns, double_penalty={double_penalty}");
+            assert!(built.active_penalties.iter().all(|p| p.info.effective_rank == 1));
+        }
+    }
+
+    /// Two knots on an interval and three translates on a circle hold free functions only.
+    /// The declaration says so in every chart, whatever rounding leaves of the roughness.
+    #[test]
+    fn a_space_without_roughness_has_none_in_any_chart() {
+        for penalties in [
+            CurvePenalties::natural_cubic(&array![0.3, 1.7], true).unwrap(),
+            CurvePenalties::cyclic(2, 2, 2.0, 3, true).unwrap(),
+        ] {
+            let p = penalties.roughness.ncols();
+            for kept in [p, p - 1] {
+                let chart = Array2::from_shape_fn((p, kept), |(i, j)| {
+                    f64::from(i == j) + 0.2 * ((i * 7 + j * 3) as f64).sin()
+                });
+                let filtered = penalties.in_chart(Some(&chart)).unwrap();
+                let dropped: Vec<_> = filtered.dropped.iter().map(|info| &info.source).collect();
+                assert_eq!(dropped, [&PenaltySource::Primary], "{kept} of {p} functions");
+                let ranks: Vec<_> =
+                    filtered.active.iter().map(|penalty| penalty.info.effective_rank).collect();
+                assert_eq!(ranks, [kept], "{kept} of {p} functions");
             }
         }
     }

@@ -322,10 +322,6 @@ impl Smooth<'_> {
         if let Some(domain) = domain {
             check_data_inside_domain(domain, range, &self.vars[0])?;
         }
-        if cubic_regression {
-            self.refuse_options_a_cubic_regression_spline_fixes()?;
-        }
-        let size = self.spline_size(x, usize::MAX, unique_count_column(x))?;
         let boundary_conditions = parse_endpoint_conditions(self.options)?;
         let has_anchor = boundary_conditions.has_anchor();
         let identifiability = resolve_bspline_identifiability(
@@ -339,25 +335,29 @@ impl Smooth<'_> {
                 natural_cubic_regression: cubic_regression,
             },
         )?;
-        let value_knots =
-            if cubic_regression { self.value_knots(x, range, domain, &size, notes)? } else { None };
-        let knotspec = match value_knots {
-            Some(knotspec) => knotspec,
-            None => resolve_nonperiodic_bspline_knotspec(
+        let (degree, penalty_order, knotspec) = if cubic_regression {
+            self.refuse_options_a_cubic_regression_spline_fixes()?;
+            let knots = self.value_knots(x, range, domain, notes)?;
+            let knotspec = BSplineKnotSpec::NaturalCubicRegression { knots };
+            (CR_MARGIN_DEGREE, CR_MARGIN_PENALTY_ORDER, knotspec)
+        } else {
+            let size = self.spline_size(x, usize::MAX, unique_count_column(x))?;
+            let knotspec = resolve_nonperiodic_bspline_knotspec(
                 self.options,
                 x,
                 range,
                 domain,
                 size.degree,
                 size.internal_knots,
-                size.inferred && !cubic_regression,
-            )?,
+                size.inferred,
+            )?;
+            (size.degree, size.penalty_order, knotspec)
         };
         Ok(SmoothBasisSpec::BSpline1D {
             feature_col: col,
             spec: BSplineBasisSpec {
-                degree: size.degree,
-                penalty_order: size.penalty_order,
+                degree,
+                penalty_order,
                 knotspec,
                 double_penalty: self.double_penalty()?,
                 identifiability,
@@ -391,32 +391,42 @@ impl Smooth<'_> {
     }
 
     /// The knots of a cubic regression spline, one per function: the two ends and the
-    /// positions of `knots=[...]`, or quantiles of `x`. `None` when `x` has too few
-    /// distinct values for such a spline.
+    /// positions of `knots=[...]`, or quantiles of `x`.
+    ///
+    /// Of all curves the smoothest through given points is the natural cubic spline with
+    /// a knot at each of them. So one knot per distinct value of `x` fits as well as any
+    /// larger number, down to the line of two values (#1541, #1542).
     fn value_knots(
         &self,
         x: ArrayView1<'_, f64>,
         range: (f64, f64),
         domain: Option<(f64, f64)>,
-        size: &SplineSize,
         notes: &mut dyn FitNoteSink,
-    ) -> Result<Option<BSplineKnotSpec>, String> {
+    ) -> Result<Array1<f64>, String> {
+        let default = provisioned_internal_knots_for_column(x);
+        let (internal, inferred, degree) =
+            parse_ps_internal_knots(self.options, CR_MARGIN_DEGREE, default)?;
         if let Some(positions) = parse_explicit_internal_knots(self.options)? {
             // Ends repeated `degree + 1` times are single knots at degree 0.
-            let knots = crate::basis::clamped_knot_vector_from_internal_positions(
+            return crate::basis::clamped_knot_vector_from_internal_positions(
                 domain.unwrap_or(range),
                 &positions,
                 0,
             )
-            .map_err(|e| e.to_string())?;
-            return Ok(Some(BSplineKnotSpec::NaturalCubicRegression { knots }));
+            .map_err(|e| e.to_string());
         }
-        let k = (size.internal_knots + size.degree + 1).max(CR_MIN_KNOTS);
-        let mut knotspec = capped_cr_marginal_knotspec(x, k, &self.names(), notes)?;
-        if let Some(knotspec) = &mut knotspec {
-            widen_cr_knots_to_domain(knotspec, domain);
+        let requested = internal + degree + 1;
+        let k = requested.min(unique_count_column(x));
+        if k < requested && !inferred {
+            notes.advise(format!(
+                "Smooth '{}': cubic regression spline reduced from k={requested} to k={k}, the number \
+                 of distinct values of the covariate. More functions than that give the same fit.",
+                self.names()
+            ));
         }
-        Ok(knotspec)
+        let mut knots = crate::basis::select_cr_knots(x, k).map_err(|e| e.to_string())?;
+        widen_cr_knots_to_domain(&mut knots, domain);
+        Ok(knots)
     }
 
     fn cyclic_spline(&self) -> Result<SmoothBasisSpec, String> {
@@ -562,12 +572,14 @@ impl Smooth<'_> {
                 Some(DegreeReduction::BasisDimension { requested, k }),
             )
             .map_err(in_margin)?;
-            // A cubic regression spline, unless the formula asks for what it cannot do.
+            // A cubic regression spline, unless the formula asks for what it cannot do. On two
+            // values it is a line without roughness, but the product needs a penalty of every
+            // margin: that of the slope, which draws the curves at the two values together.
             let cubic_regression = matches!(bases[axis].as_deref(), None | Some("cr" | "tps"))
                 && placement.is_none()
                 && degrees[axis].is_none_or(|degree| degree == CR_MARGIN_DEGREE)
                 && penalty_orders[axis].is_none_or(|order| order == CR_MARGIN_PENALTY_ORDER)
-                && k >= CR_MIN_KNOTS;
+                && k > 2;
             let mut boundary = OneDimensionalBoundary::Open;
             let mut period = None;
             let knotspec = if let Some(wrap) = wraps[axis] {
@@ -587,10 +599,9 @@ impl Smooth<'_> {
                     adaptive: false,
                 }
             } else if cubic_regression {
-                let knots = crate::basis::select_cr_knots(x, k).map_err(|e| e.to_string())?;
-                let mut knotspec = BSplineKnotSpec::NaturalCubicRegression { knots };
-                widen_cr_knots_to_domain(&mut knotspec, domain);
-                knotspec
+                let mut knots = crate::basis::select_cr_knots(x, k).map_err(|e| e.to_string())?;
+                widen_cr_knots_to_domain(&mut knots, domain);
+                BSplineKnotSpec::NaturalCubicRegression { knots }
             } else if placement == Some(crate::basis::BSplineKnotPlacement::Quantile) {
                 quantile_bspline_knotspec(x, k - degree - 1, degree, domain)?
             } else {
