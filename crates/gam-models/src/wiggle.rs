@@ -1,4 +1,5 @@
 use crate::parameter_block::ParameterBlockInput;
+use gam_linalg::faer_ndarray::fast_ab;
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
 use gam_solve::pirls::LinearInequalityConstraints;
 use gam_terms::basis::ispline_function_penalties;
@@ -556,7 +557,7 @@ impl CentredWarp {
         if order == 0 {
             raw -= &self.centre;
         }
-        Ok(raw.dot(&self.chart))
+        Ok(fast_ab(&raw, &self.chart))
     }
 
     /// The rows that keep the whole link from falling: `1 + h'(u) >= 0` for every `u`.

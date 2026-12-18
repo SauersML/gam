@@ -127,11 +127,10 @@ pub fn ispline_ramp_basis_dense(
     // truncation.
     let top = knot_vector[knot_vector.len() - 1];
     let top_is_repeated = knot_vector.len() >= 2 && knot_vector[knot_vector.len() - 2] == top;
-    let mut out = Array2::<f64>::zeros((data.len(), num_ramps));
-    let mut local = vec![0.0_f64; rows.support()];
-    if top_is_repeated && derivative_order >= 1 {
-        let at_top = BsplineRows::new(knot_vector, bs_degree, derivative_order)?;
-        let first = at_top.row(top, &mut local);
+    let at_top = if top_is_repeated && derivative_order >= 1 {
+        let mut local = vec![0.0_f64; rows.support()];
+        let first =
+            BsplineRows::new(knot_vector, bs_degree, derivative_order)?.row(top, &mut local);
         let mut left_limit = vec![0.0_f64; num_ramps];
         let mut running = 0.0_f64;
         // The B-spline derivatives at a point sum to zero, so a ramp whose
@@ -140,33 +139,39 @@ pub fn ispline_ramp_basis_dense(
             running += local[offset];
             left_limit[first + offset - 1] = running;
         }
-        for (mut row, &x) in out.rows_mut().into_iter().zip(data) {
-            if x == top {
-                row.assign(&ArrayView1::from(&left_limit));
-            }
-        }
-    }
+        Some(left_limit)
+    } else {
+        None
+    };
     // Ramp `c` is `Σ_{l ≥ c+1+pad} B_l` on the padded vector: that sum is
     // `∫ M_{c+1}` wherever the padded partition of unity holds, which by
     // construction of `pad` is everywhere inside every ramp's support. A sum
     // over the whole row, or over more, is the partition of unity itself.
     let settled = if derivative_order == 0 { 1.0 } else { 0.0 };
-    for (mut row, &x) in out.rows_mut().into_iter().zip(data) {
-        if !x.is_finite() || (x == top && top_is_repeated && derivative_order >= 1) {
-            continue;
+    Ok(matrix_by_rows(data, num_ramps, |entries, points| {
+        let mut local = vec![0.0_f64; rows.support()];
+        for (row, &x) in entries.chunks_exact_mut(num_ramps).zip(points) {
+            if !x.is_finite() {
+                continue;
+            }
+            if let Some(left_limit) = &at_top
+                && x == top
+            {
+                row.copy_from_slice(left_limit);
+                continue;
+            }
+            let first = rows.row(x, &mut local);
+            for offset in (1..local.len()).rev() {
+                local[offset - 1] += local[offset];
+            }
+            for (ramp, entry) in row.iter_mut().enumerate() {
+                *entry = match (ramp + 1 + pad).checked_sub(first) {
+                    None | Some(0) => settled,
+                    Some(offset) => local.get(offset).copied().unwrap_or(0.0),
+                };
+            }
         }
-        let first = rows.row(x, &mut local);
-        for offset in (1..local.len()).rev() {
-            local[offset - 1] += local[offset];
-        }
-        for (ramp, entry) in row.iter_mut().enumerate() {
-            *entry = match (ramp + 1 + pad).checked_sub(first) {
-                None | Some(0) => settled,
-                Some(offset) => local.get(offset).copied().unwrap_or(0.0),
-            };
-        }
-    }
-    Ok(out)
+    }))
 }
 
 /// A knot vector for a monotone WARP: `num_internal_knots + 1` uniform spans
