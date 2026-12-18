@@ -225,6 +225,7 @@ posterior diagnostic, and in `gamfit.reml` `gaussian_reml_fit_formula`, `init_la
 - p-values of expectile fits were too small.
 - Forecasts of rare events in event histories were too high, and two latent factors on one mark got a wrong likelihood.
 - Latent survival models left out the hazard before time 1e-9 for people without delayed entry. With a very small Weibull shape that is most of it.
+- Survival location-scale fits counted some coefficients as free that are not: those that the model fixes to be identified, and those held by a bound. Their degrees of freedom and AIC were too high.
 - Survival marginal-slope models with a score warp or link deviation predicted another function than the fitted one.
 - `sample()` on a survival fit drew from another model than the fitted one.
 - `sample()` on a marginal-slope fit that withholds its covariance, because the score was estimated from the same data, returned draws that were too narrow, without a warning. It now ends with an error that gives the fit's reason, as `predict` does for an interval.
