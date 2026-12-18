@@ -24,11 +24,9 @@ pub fn dispersion_from_likelihood(
             likelihood.spec.response.name()
         ))
     };
-    let known = |phi| Dispersion::known(phi).map_err(|err| invalid(err.to_string()));
-    let estimated_dispersion =
-        |phi| Dispersion::estimated(phi).map_err(|err| invalid(err.to_string()));
-    let reciprocal = |value, is_estimated| {
-        Dispersion::from_reciprocal(value, is_estimated).map_err(|err| invalid(err.to_string()))
+    let dispersion = |phi, estimated| {
+        let made = if estimated { Dispersion::estimated(phi) } else { Dispersion::known(phi) };
+        made.map_err(|err| invalid(err.to_string()))
     };
     let resolved = likelihood
         .resolved_scale()
@@ -61,47 +59,26 @@ pub fn dispersion_from_likelihood(
                     "squared profiled Gaussian standard deviation is not representable: {standard_deviation}^2"
                 )));
             }
-            estimated_dispersion(phi)
+            dispersion(phi, true)
         }
-        Scale::FixedGaussian { phi } => known(phi.value()),
+        Scale::FixedGaussian { phi } => dispersion(phi.value(), false),
         Scale::Unit | Scale::NegativeBinomial { .. } => Ok(Dispersion::UNIT),
-        Scale::Gamma {
-            scale: gam_problem::ResolvedGammaScale::Shape(shape),
-            estimated: is_estimated,
-        } => reciprocal(shape.value(), is_estimated),
-        Scale::Gamma {
-            scale: gam_problem::ResolvedGammaScale::Dispersion(phi),
-            estimated,
-        } => {
-            if estimated {
-                estimated_dispersion(phi.value())
-            } else {
-                known(phi.value())
-            }
+        Scale::Gamma { scale: gam_problem::ResolvedGammaScale::Shape(shape), estimated } => {
+            Dispersion::from_reciprocal(shape.value(), estimated)
+                .map_err(|err| invalid(err.to_string()))
         }
-        Scale::Tweedie { phi, estimated } | Scale::Dispersion { phi, estimated } => {
-            if estimated {
-                estimated_dispersion(phi.value())
-            } else {
-                known(phi.value())
-            }
-        }
-        Scale::BetaPrecision {
-            precision,
-            estimated: is_estimated,
-        } => {
+        Scale::Gamma { scale: gam_problem::ResolvedGammaScale::Dispersion(phi), estimated }
+        | Scale::Tweedie { phi, estimated }
+        | Scale::Dispersion { phi, estimated } => dispersion(phi.value(), estimated),
+        Scale::BetaPrecision { precision, estimated } => {
             let precision = precision.value();
-            let beta_dispersion = if precision >= 1.0 {
+            let phi = if precision >= 1.0 {
                 let inv_precision = 1.0 / precision;
                 inv_precision / (1.0 + inv_precision)
             } else {
                 1.0 / (1.0 + precision)
             };
-            if is_estimated {
-                estimated_dispersion(beta_dispersion)
-            } else {
-                known(beta_dispersion)
-            }
+            dispersion(phi, estimated)
         }
         Scale::Unspecified => Err(invalid(
             "Royston-Parmar has no GLM scalar response dispersion".to_string(),
@@ -933,19 +910,6 @@ impl OuterCriterionCertificate {
                     .join(", ")
             )
         };
-        let curvature_source = match self.curvature {
-            CurvatureEvidence::Measured { .. } => "terminal-analytic",
-            CurvatureEvidence::NotSpent => "screening-not-spent",
-            CurvatureEvidence::NotAvailable => "unavailable",
-            CurvatureEvidence::NoEstimand => "no-estimand",
-            // The SOURCE is still the terminal analytic Hessian — that is where
-            // the (withdrawn) verdict came from. Naming the adjudication here
-            // keeps the source honest while `hessian_psd=criterion-contradicted`
-            // beside it carries what happened to it.
-            CurvatureEvidence::CriterionContradicted => "terminal-analytic-contradicted",
-            CurvatureEvidence::CriterionUnresolvable => "terminal-analytic-unresolvable",
-            CurvatureEvidence::Incomplete { .. } => "terminal-analytic-incomplete",
-        };
         let verdict = match self.refusal() {
             None => "stationary".to_string(),
             Some(refusal) => refusal.to_string(),
@@ -968,7 +932,7 @@ impl OuterCriterionCertificate {
             _ => String::new(),
         };
         format!(
-            "{stationarity} hessian_psd={}{curvature_detail} curvature_source={curvature_source} railed={} → {verdict}",
+            "{stationarity} hessian_psd={}{curvature_detail} railed={} → {verdict}",
             self.curvature, railed,
         )
     }
@@ -1089,7 +1053,8 @@ impl std::fmt::Display for CertificationRefusal {
 /// code cannot manufacture this proof from status booleans.  A
 /// [`UnifiedFitResult`] owns one of these proofs; therefore the existence of a
 /// fitted result is itself the convergence verdict.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(try_from = "SerializedFitConvergenceEvidence")]
 pub struct FitConvergenceEvidence {
     inner_status: crate::pirls::PirlsStatus,
     outer_iterations: usize,
@@ -1112,41 +1077,36 @@ struct SerializedFitConvergenceEvidence {
     outer: FitOuterConvergenceEvidence,
 }
 
-impl FitConvergenceEvidence {
-    fn from_serialized(raw: SerializedFitConvergenceEvidence) -> Result<Self, String> {
-        // Deserialization cannot weaken the live fit-minting contract. A
-        // stalled checkpoint remains diagnostic state, not a fitted model.
-        if !raw.inner_status.is_converged() {
-            return Err(format!(
-                "inner optimizer status {:?} is not converged",
-                raw.inner_status
-            ));
-        }
-        match &raw.outer {
-            FitOuterConvergenceEvidence::Fixed => {
-                if raw.outer_iterations != 0 {
-                    return Err(format!(
-                        "fixed-outer convergence evidence cannot carry {} outer iterations",
-                        raw.outer_iterations
-                    ));
-                }
-            }
-            FitOuterConvergenceEvidence::Analytic(certificate) => {
-                if !certificate.certifies() {
-                    return Err(format!(
-                        "analytic outer convergence evidence does not certify: {}",
-                        certificate.summary()
-                    ));
-                }
-            }
-        }
-        Ok(Self {
-            inner_status: raw.inner_status,
-            outer_iterations: raw.outer_iterations,
-            outer: raw.outer,
-        })
-    }
+/// Reading a stored fit can't weaken what assembling one requires: a stalled checkpoint is a
+/// diagnostic, not a model.
+impl TryFrom<SerializedFitConvergenceEvidence> for FitConvergenceEvidence {
+    type Error = String;
 
+    fn try_from(stored: SerializedFitConvergenceEvidence) -> Result<Self, String> {
+        let SerializedFitConvergenceEvidence { inner_status, outer_iterations, outer } = stored;
+        if !inner_status.is_converged() {
+            return Err(format!("inner optimizer status {inner_status:?} is not converged"));
+        }
+        match &outer {
+            FitOuterConvergenceEvidence::Fixed if outer_iterations != 0 => {
+                return Err(format!(
+                    "fixed-outer convergence evidence cannot carry {outer_iterations} outer \
+                     iterations"
+                ));
+            }
+            FitOuterConvergenceEvidence::Analytic(certificate) if !certificate.certifies() => {
+                return Err(format!(
+                    "analytic outer convergence evidence does not certify: {}",
+                    certificate.summary()
+                ));
+            }
+            FitOuterConvergenceEvidence::Fixed | FitOuterConvergenceEvidence::Analytic(_) => {}
+        }
+        Ok(Self { inner_status, outer_iterations, outer })
+    }
+}
+
+impl FitConvergenceEvidence {
     /// The diagnostic terminal status of the certified inner solve.
     pub fn inner_status(&self) -> crate::pirls::PirlsStatus {
         self.inner_status
@@ -1163,16 +1123,6 @@ impl FitConvergenceEvidence {
             FitOuterConvergenceEvidence::Fixed => None,
             FitOuterConvergenceEvidence::Analytic(certificate) => Some(certificate),
         }
-    }
-}
-
-impl<'de> Deserialize<'de> for FitConvergenceEvidence {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let raw = SerializedFitConvergenceEvidence::deserialize(deserializer)?;
-        Self::from_serialized(raw).map_err(serde::de::Error::custom)
     }
 }
 
@@ -1327,79 +1277,52 @@ pub enum CovarianceDeclined {
 }
 
 impl CovarianceDeclined {
-    /// One-paragraph explanation suitable for a CLI line or an error surface.
-    /// Kept beside the variant so every consumer renders the same sentence.
+    /// The reason in words, for a command line or an error.
     pub fn explain(&self) -> String {
+        let first_stage = |fit: String, channel: &str, issue: &str| {
+            format!(
+                "no coefficient covariance was published for this {fit}: its latent score was \
+                 calibrated on the same data, and the correction for that (Murphy and Topel) needs \
+                 the whole derivative of the coefficients' score in the latent score, of which a \
+                 part is missing: {channel}. A covariance without the correction leaves out the \
+                 uncertainty of the calibration, so its intervals would be too narrow, and nothing \
+                 would tell them from corrected ones. The point estimates are unaffected and are \
+                 published. See {issue}."
+            )
+        };
         match self {
             Self::BmsGeneratedRegressorLatentMeasureNotStandardNormal {
                 latent_measure,
                 unavailable_channel,
-            } => {
-                format!(
-                    "no coefficient covariance was published for this bernoulli marginal-slope \
-                     fit: the conditional latent-z location-scale calibration fired, its \
-                     calibrated residual then failed the standard-normal adequacy gate, and the \
-                     second-stage latent measure is therefore `{latent_measure}`. The \
-                     Murphy-Topel generated-regressor correction needs the TOTAL derivative of \
-                     the score in the latent coordinate, which for a measure built from the \
-                     whole calibrated-residual vector includes a cross-row channel through the \
-                     grid. gam#2484 derived that channel and a global-empirical fit publishes \
-                     the corrected covariance; this fit cannot, because \
-                     {unavailable_channel}. Publishing the UNCORRECTED covariance instead is not \
-                     admissible: it omits the first-stage uncertainty the correction exists to \
-                     add, so the intervals would be too narrow and, on the wire, \
-                     indistinguishable from corrected ones. The point estimates are unaffected \
-                     and are published. See gam#2484 for the channel and gam#2718 for this \
-                     contract."
-                )
-            }
+            } => first_stage(
+                format!("bernoulli marginal-slope fit with a `{latent_measure}` latent measure"),
+                unavailable_channel,
+                "gam#2484",
+            ),
             Self::SurvivalMarginalSlopeGeneratedRegressorSensitivityUnavailable {
                 unavailable_channel,
                 ..
-            } => {
-                format!(
-                    "no coefficient covariance was published for this survival marginal-slope \
-                     fit: the conditional latent-z location-scale calibration fired, so the \
-                     fitted score is a GENERATED regressor whose first stage was estimated from \
-                     the same data, and the Murphy-Topel correction for that needs a per-row \
-                     mixed derivative of the score in the latent coordinate which this fit's \
-                     shape cannot supply -- {unavailable_channel}. Publishing the UNCORRECTED \
-                     covariance instead is not admissible: it omits the first-stage uncertainty \
-                     the correction exists to add, so the intervals would be too narrow and, on \
-                     the wire, indistinguishable from corrected ones. The point estimates are \
-                     unaffected and are published. See gam#2768."
-                )
-            }
+            } => first_stage(
+                "survival marginal-slope fit".to_string(),
+                unavailable_channel,
+                "gam#2768",
+            ),
             Self::BmsGeneratedRegressorResidualRepairChannelUnavailable {
                 unavailable_channel,
-            } => {
-                format!(
-                    "no coefficient covariance was published for this bernoulli marginal-slope \
-                     fit: the conditional latent-z location-scale calibration fired, so the \
-                     fitted score is a GENERATED regressor whose first stage was estimated from \
-                     the same data, and the fit carries a gam#2924 residual repair block. The \
-                     Murphy-Topel correction needs the total derivative of every coefficient's \
-                     score in the latent coordinate, and this block's is missing one channel: \
-                     {unavailable_channel}. Publishing the UNCORRECTED covariance \
-                     instead is not admissible: it omits the first-stage uncertainty the \
-                     correction exists to add, so the intervals would be too narrow and, on the \
-                     wire, indistinguishable from corrected ones. The point estimates are \
-                     unaffected and are published. See gam#2985."
-                )
-            }
-            Self::ExpectileSandwichRequiresDenseCovariance { coefficients } => {
-                format!(
-                    "no coefficient covariance was published for this expectile fit: its inner \
-                     solve published no dense {coefficients}-coefficient covariance (the memory \
-                     governor did not admit it, or inference was not computed), and the \
-                     expectile's Newey-Powell sandwich covariance is a correction of that full \
-                     matrix which a factorized diagonal or a bare Hessian cannot carry. \
-                     Publishing the Gaussian working-model standard errors instead is not \
-                     admissible: the asymmetric weights are not inverse variances, so those \
-                     intervals under-cover wherever the noise is large. The point estimates are \
-                     unaffected and are published."
-                )
-            }
+            } => first_stage(
+                "bernoulli marginal-slope fit with a residual repair block (gam#2924)".to_string(),
+                unavailable_channel,
+                "gam#2985",
+            ),
+            Self::ExpectileSandwichRequiresDenseCovariance { coefficients } => format!(
+                "no coefficient covariance was published for this expectile fit: its inner solve \
+                 published no dense covariance of its {coefficients} coefficients (the memory \
+                 governor did not admit it, or inference was not computed), and the Newey-Powell \
+                 sandwich corrects that whole matrix. The standard errors of the Gaussian working \
+                 model would be too small wherever the noise is large, because the asymmetric \
+                 weights are not inverse variances. The point estimates are unaffected and are \
+                 published."
+            ),
         }
     }
 }
@@ -2868,15 +2791,10 @@ fn log_lambdas_match_lambdas(log_lambdas: &Array1<f64>, lambdas: &Array1<f64>) -
     if log_lambdas.len() != lambdas.len() {
         return false;
     }
-    log_lambdas
-        .iter()
-        .zip(lambdas.iter())
-        .all(
-            |(&log_lam, &lam)| match gam_problem::checked_exp_log_strength(log_lam) {
-                Ok(expected) => lam.to_bits() == expected.to_bits(),
-                Err(_) => false,
-            },
-        )
+    log_lambdas.iter().zip(lambdas).all(|(&log_lam, &lam)| {
+        gam_problem::checked_exp_log_strength(log_lam)
+            .is_ok_and(|expected| lam.to_bits() == expected.to_bits())
+    })
 }
 
 /// Vertically stack a per-block `Array1<f64>` field (selected by `field`) into
@@ -3543,6 +3461,7 @@ impl UnifiedFitResult {
             ("weighted Gram", &inference.weighted_gram, active_dim),
             ("coefficient influence", &inference.coefficient_influence, p),
             ("smoothing correction", &inference.smoothing_correction, p),
+            ("first-order smoothing correction", &inference.smoothing_correction_first_order, p),
         ] {
             require_shape(name, matrix, (dim, dim))?;
         }
@@ -3690,6 +3609,29 @@ impl UnifiedFitResult {
         }
     }
 
+    /// The likelihood of a built-in family and its response dispersion, which Royston-Parmar
+    /// survival doesn't have. `None` for a custom family.
+    fn likelihood_and_dispersion(
+        &self,
+    ) -> Result<Option<(GlmLikelihoodSpec, Option<Dispersion>)>, EstimationError> {
+        use gam_problem::ResolvedLikelihoodScale::{ProfiledGaussian, Unspecified};
+        let Some(spec) = self.likelihood_family.clone() else {
+            return Ok(None);
+        };
+        let likelihood = GlmLikelihoodSpec { spec, scale: self.likelihood_scale };
+        let scale = likelihood
+            .resolved_scale()
+            .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
+        let dispersion = match scale {
+            Unspecified => None,
+            ProfiledGaussian => {
+                Some(dispersion_from_likelihood(&likelihood, Some(self.standard_deviation))?)
+            }
+            _ => Some(dispersion_from_likelihood(&likelihood, None)?),
+        };
+        Ok(Some((likelihood, dispersion)))
+    }
+
     /// Dispersion used to scale covariance matrices.
     pub fn dispersion(&self) -> Option<Dispersion> {
         self.inference.as_ref().map(|inf| inf.dispersion)
@@ -3707,32 +3649,11 @@ impl UnifiedFitResult {
     /// a saved fit without an inference block. A dispersion in that block must agree with it
     /// exactly. Families without a scalar response scale return an error.
     pub fn dispersion_phi(&self) -> Result<f64, EstimationError> {
-        let spec = self.likelihood_family.as_ref().ok_or_else(|| {
+        self.scalar_dispersion_phi()?.ok_or_else(|| {
             EstimationError::InvalidInput(
-                "this fit has no engine-level family and therefore no scalar response dispersion"
-                    .to_string(),
+                "this fit's family has no scalar response dispersion".to_string(),
             )
-        })?;
-        let glm = GlmLikelihoodSpec {
-            spec: spec.clone(),
-            scale: self.likelihood_scale,
-        };
-        let profiled_standard_deviation = matches!(
-            glm.resolved_scale()
-                .map_err(|error| EstimationError::InvalidInput(error.to_string()))?,
-            gam_problem::ResolvedLikelihoodScale::ProfiledGaussian
-        )
-        .then_some(self.standard_deviation);
-        let resolved = dispersion_from_likelihood(&glm, profiled_standard_deviation)?;
-        if let Some(cached) = self.dispersion()
-            && cached != resolved
-        {
-            return Err(EstimationError::InvalidInput(format!(
-                "cached inference dispersion {:?} disagrees with family-resolved dispersion {:?}",
-                cached, resolved
-            )));
-        }
-        Ok(resolved.phi())
+        })
     }
 
     /// [`Self::dispersion_phi`] when the fit's scale contract has a scalar
@@ -3742,20 +3663,18 @@ impl UnifiedFitResult {
     /// survival). The answer is read from the resolved scale, so every other
     /// dispersion failure is still an error (gam#3297).
     pub fn scalar_dispersion_phi(&self) -> Result<Option<f64>, EstimationError> {
-        let Some(spec) = self.likelihood_family.as_ref() else {
+        let Some((_, Some(dispersion))) = self.likelihood_and_dispersion()? else {
             return Ok(None);
         };
-        let glm = GlmLikelihoodSpec {
-            spec: spec.clone(),
-            scale: self.likelihood_scale,
-        };
-        match glm
-            .resolved_scale()
-            .map_err(|error| EstimationError::InvalidInput(error.to_string()))?
+        if let Some(cached) = self.dispersion()
+            && cached != dispersion
         {
-            gam_problem::ResolvedLikelihoodScale::Unspecified => Ok(None),
-            _ => self.dispersion_phi().map(Some),
+            return Err(EstimationError::InvalidInput(format!(
+                "cached inference dispersion {cached:?} disagrees with family-resolved dispersion \
+                 {dispersion:?}"
+            )));
         }
+        Ok(Some(dispersion.phi()))
     }
 
     /// Multiplier that turns the stored unscaled inverse penalized Hessian `H⁻¹` into the
@@ -3769,32 +3688,13 @@ impl UnifiedFitResult {
     /// with no engine-level family is a custom-family fit whose objective is its complete
     /// negative log-likelihood, so its scale is `1.0` too (gam#2765).
     pub fn coefficient_covariance_scale(&self) -> Result<f64, EstimationError> {
-        match &self.likelihood_family {
-            Some(spec) => {
-                let glm = GlmLikelihoodSpec {
-                    spec: spec.clone(),
-                    scale: self.likelihood_scale.clone(),
-                };
-                let resolved = glm
-                    .resolved_scale()
-                    .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-                // A family with no GLM dispersion has no dispersion to resolve, and
-                // its covariance scale is the unit the spec states (gam#3568).
-                if matches!(resolved, gam_problem::ResolvedLikelihoodScale::Unspecified) {
-                    return glm
-                        .coefficient_covariance_scale(1.0)
-                        .map_err(|error| EstimationError::InvalidInput(error.to_string()));
-                }
-                let profiled_standard_deviation =
-                    matches!(resolved, gam_problem::ResolvedLikelihoodScale::ProfiledGaussian)
-                        .then_some(self.standard_deviation);
-                let dispersion =
-                    dispersion_from_likelihood(&glm, profiled_standard_deviation)?;
-                glm.coefficient_covariance_scale(dispersion.phi())
-                    .map_err(|error| EstimationError::InvalidInput(error.to_string()))
-            }
-            None => Ok(1.0),
-        }
+        let Some((likelihood, dispersion)) = self.likelihood_and_dispersion()? else {
+            return Ok(1.0);
+        };
+        // A family without a dispersion has the unit scale that its likelihood states (gam#3568).
+        likelihood
+            .coefficient_covariance_scale(dispersion.map_or(1.0, |dispersion| dispersion.phi()))
+            .map_err(|error| EstimationError::InvalidInput(error.to_string()))
     }
 
     /// Whether this fit selected any smoothing coordinate, per-block or joint.
@@ -3882,20 +3782,6 @@ impl UnifiedFitResult {
         &mut self,
         correction: &Array2<f64>,
     ) -> Result<(), EstimationError> {
-        for (label, covariance) in [
-            ("conditional", self.covariance_conditional.as_ref()),
-            ("corrected", self.covariance_corrected.as_ref()),
-        ] {
-            if let Some(covariance) = covariance
-                && covariance.dim() != correction.dim()
-            {
-                crate::bail_invalid_estim!(
-                    "covariance correction of shape {:?} does not match the {label} covariance of shape {:?}",
-                    correction.dim(),
-                    covariance.dim()
-                );
-            }
-        }
         if self
             .inference
             .as_ref()
@@ -3910,30 +3796,32 @@ impl UnifiedFitResult {
                 "a covariance correction cannot reach the posterior's nearest normal"
             );
         }
-        // Both corrected matrices are formed and judged before either is assigned,
-        // so a refused correction leaves the fit as it was (gam-2929).
-        let conditional = self
-            .covariance_conditional
-            .as_ref()
-            .map(|covariance| covariance + correction);
-        let corrected = self
-            .covariance_corrected
-            .as_ref()
-            .map(|covariance| covariance + correction);
-        for (label, covariance) in [
-            ("conditional", conditional.as_ref()),
-            ("smoothing-corrected", corrected.as_ref()),
-        ] {
-            if let Some(covariance) = covariance {
-                gam_problem::dispersion_cov::se_from_covariance(covariance).map_err(|reason| {
-                    EstimationError::InvalidInput(format!(
-                        "corrected {label} covariance has an invalid diagonal: {reason}"
-                    ))
-                })?;
+        type Covariance = Option<Array2<f64>>;
+        let corrected = |label: &str, published: &Covariance| -> Result<Covariance, _> {
+            let Some(covariance) = published else {
+                return Ok(None);
+            };
+            if covariance.dim() != correction.dim() {
+                crate::bail_invalid_estim!(
+                    "covariance correction of shape {:?} does not match the {label} covariance of \
+                     shape {:?}",
+                    correction.dim(),
+                    covariance.dim()
+                );
             }
-        }
+            let corrected = covariance + correction;
+            match gam_problem::dispersion_cov::se_from_covariance(&corrected) {
+                Ok(_) => Ok(Some(corrected)),
+                Err(reason) => Err(EstimationError::InvalidInput(format!(
+                    "corrected {label} covariance has an invalid diagonal: {reason}"
+                ))),
+            }
+        };
+        // Both are judged before either is assigned, so a refused correction leaves the fit as it
+        // was (gam#2929).
+        let conditional = corrected("conditional", &self.covariance_conditional)?;
+        self.covariance_corrected = corrected("smoothing-corrected", &self.covariance_corrected)?;
         self.covariance_conditional = conditional;
-        self.covariance_corrected = corrected;
         self.artifacts.covariance_roots = CovarianceRoots::default();
         Ok(())
     }
@@ -3968,58 +3856,44 @@ impl UnifiedFitResult {
         frame.validate().map_err(|reason| {
             EstimationError::InvalidInput(format!("saved-frame lift is invalid: {reason}"))
         })?;
-        let active_widths: Vec<usize> = self.blocks.iter().map(|block| block.beta.len()).collect();
-        let frame_active_widths: Vec<usize> = frame
-            .block_starts_reduced
-            .windows(2)
-            .map(|pair| pair[1] - pair[0])
-            .collect();
-        if active_widths != frame_active_widths {
+        // Every covariance and root below then has one row for each coefficient of the blocks.
+        self.validate_numeric_finiteness()?;
+        let betas: Vec<_> = self.blocks.iter().map(|block| block.beta.clone()).collect();
+        let states = self.block_states.iter();
+        let state_betas: Vec<_> = states.map(|state| state.beta.clone()).collect();
+        let starts = &frame.block_starts_reduced;
+        if [&betas, &state_betas].iter().any(|betas| {
+            betas.iter().map(Array1::len).ne(starts.windows(2).map(|pair| pair[1] - pair[0]))
+        }) {
             crate::bail_invalid_estim!(
-                "saved-frame lift expects fitted block widths {frame_active_widths:?}, the fit has {active_widths:?}"
+                "saved-frame lift: the fitted blocks or their states are not the blocks of the \
+                 solver frame, which start at {starts:?}"
             );
         }
-        if self.block_states.len() != self.blocks.len() {
-            crate::bail_invalid_estim!(
-                "saved-frame lift needs one block state per fitted block, got {} for {}",
-                self.block_states.len(),
-                self.blocks.len()
-            );
-        }
-        if self.beta != flatten_block_betas(&self.blocks) {
-            crate::bail_invalid_estim!(
-                "saved-frame lift: the flat coefficients disagree with the fitted blocks before the lift"
-            );
-        }
-        let active_total = frame.reduced_total();
-        let push_forward = |matrix: &Array2<f64>, label: &str| -> Result<Array2<f64>, EstimationError> {
-            if matrix.dim() != (active_total, active_total) {
-                crate::bail_invalid_estim!(
-                    "saved-frame lift: the {label} is {}x{}, the solver frame is {active_total}x{active_total}",
-                    matrix.nrows(),
-                    matrix.ncols()
-                );
+        if let Some(inference) = self.inference.as_ref() {
+            for (present, what) in [
+                (
+                    inference.factorized_standard_errors.is_some(),
+                    "standard errors without their covariance",
+                ),
+                (inference.coefficient_influence.is_some(), "a coefficient influence matrix"),
+                (self.geometry.is_none(), "a penalized Hessian without its coefficient geometry"),
+            ] {
+                if present {
+                    crate::bail_invalid_estim!(
+                        "saved-frame lift: the fit carries {what}, which has no unique form in the \
+                         saved frame"
+                    );
+                }
             }
-            Ok(frame.lift_covariance(matrix))
-        };
+        }
 
         let mut lifted = self.clone();
-        let block_betas: Vec<Array1<f64>> = self.blocks.iter().map(|b| b.beta.clone()).collect();
-        for (block, beta) in lifted.blocks.iter_mut().zip(frame.lift_block_betas(&block_betas)) {
+        for (block, beta) in lifted.blocks.iter_mut().zip(frame.lift_block_betas(&betas)) {
             block.beta = beta;
         }
-        let state_betas: Vec<Array1<f64>> =
-            self.block_states.iter().map(|s| s.beta.clone()).collect();
-        if state_betas.iter().map(Array1::len).ne(active_widths.iter().copied()) {
-            crate::bail_invalid_estim!(
-                "saved-frame lift: the block states are not at the fitted block widths {active_widths:?}"
-            );
-        }
-        for (state, beta) in lifted
-            .block_states
-            .iter_mut()
-            .zip(frame.lift_block_betas(&state_betas))
-        {
+        let states = lifted.block_states.iter_mut();
+        for (state, beta) in states.zip(frame.lift_block_betas(&state_betas)) {
             state.beta = beta;
         }
         lifted.beta = flatten_block_betas(&lifted.blocks);
@@ -4031,65 +3905,25 @@ impl UnifiedFitResult {
             }
         }
         lifted.artifacts.covariance_roots.carry(lift);
-        lifted.covariance_conditional = self
-            .covariance_conditional
-            .as_ref()
-            .map(|v| push_forward(v, "conditional covariance"))
-            .transpose()?;
-        lifted.covariance_corrected = self
-            .covariance_corrected
-            .as_ref()
-            .map(|v| push_forward(v, "corrected covariance"))
-            .transpose()?;
-        if let Some(inference) = lifted.inference.as_mut() {
-            for (present, label) in [
-                (
-                    inference.factorized_standard_errors.is_some(),
-                    "standard errors published without their covariance",
-                ),
-                (
-                    inference.coefficient_influence.is_some(),
-                    "coefficient influence matrix",
-                ),
-            ] {
-                if present {
-                    crate::bail_invalid_estim!(
-                        "saved-frame lift: the fit carries a {label}, which has no unique lift to the saved frame"
-                    );
-                }
-            }
-            for (slot, label) in [
-                (
-                    &mut inference.beta_covariance_frequentist,
-                    "frequentist covariance",
-                ),
-                (&mut inference.smoothing_correction, "smoothing correction"),
-                (
-                    &mut inference.smoothing_correction_first_order,
-                    "first-order smoothing correction",
-                ),
-            ] {
-                if let Some(matrix) = slot.take() {
-                    *slot = Some(push_forward(&matrix, label)?);
-                }
-            }
+        let of_inference = lifted.inference.as_mut().map(|inference| {
+            [
+                &mut inference.beta_covariance_frequentist,
+                &mut inference.smoothing_correction,
+                &mut inference.smoothing_correction_first_order,
+            ]
+        });
+        let published = [&mut lifted.covariance_conditional, &mut lifted.covariance_corrected];
+        for covariance in published.into_iter().chain(of_inference.into_iter().flatten()).flatten()
+        {
+            *covariance = frame.lift_covariance(covariance);
         }
-        match lifted.geometry.as_mut() {
-            Some(geometry) => {
-                geometry.coefficient_gauge =
-                    geometry.coefficient_gauge.left_compose(frame).map_err(|reason| {
-                        EstimationError::InvalidInput(format!(
-                            "saved-frame lift cannot compose with the active geometry: {reason}"
-                        ))
-                    })?;
-            }
-            None if lifted.inference.is_some() => {
-                crate::bail_invalid_estim!(
-                    "saved-frame lift: a penalized Hessian without its coefficient geometry is in the \
-                     solver frame and has no pushforward to the saved frame"
-                );
-            }
-            None => {}
+        if let Some(geometry) = lifted.geometry.as_mut() {
+            geometry.coefficient_gauge =
+                geometry.coefficient_gauge.left_compose(frame).map_err(|reason| {
+                    EstimationError::InvalidInput(format!(
+                        "saved-frame lift cannot compose with the active geometry: {reason}"
+                    ))
+                })?;
         }
         lifted.validate_numeric_finiteness()?;
         *self = lifted;
@@ -4301,25 +4135,23 @@ impl UnifiedFitResult {
         self.beta.clone()
     }
 
+    fn of_role(&self, role: BlockRole, field: fn(&FittedBlock) -> &Array1<f64>) -> Array1<f64> {
+        self.block_by_role(role).map_or_else(|| Array1::zeros(0), |block| field(block).clone())
+    }
+
     /// Time/baseline-hazard coefficients (survival location-scale).
     pub fn beta_time(&self) -> Array1<f64> {
-        self.block_by_role(BlockRole::Time)
-            .map(|b| b.beta.clone())
-            .unwrap_or_else(|| Array1::zeros(0))
+        self.of_role(BlockRole::Time, |block| &block.beta)
     }
 
     /// Threshold coefficients (survival location-scale).
     pub fn beta_threshold(&self) -> Array1<f64> {
-        self.block_by_role(BlockRole::Threshold)
-            .map(|b| b.beta.clone())
-            .unwrap_or_else(|| Array1::zeros(0))
+        self.of_role(BlockRole::Threshold, |block| &block.beta)
     }
 
     /// Log-sigma coefficients (survival location-scale).
     pub fn beta_log_sigma(&self) -> Array1<f64> {
-        self.block_by_role(BlockRole::Scale)
-            .map(|b| b.beta.clone())
-            .unwrap_or_else(|| Array1::zeros(0))
+        self.of_role(BlockRole::Scale, |block| &block.beta)
     }
 
     /// Link-wiggle coefficients (survival location-scale, optional).
@@ -4330,16 +4162,12 @@ impl UnifiedFitResult {
 
     /// Smoothing parameters for threshold block.
     pub fn lambdas_threshold(&self) -> Array1<f64> {
-        self.block_by_role(BlockRole::Threshold)
-            .map(|b| b.lambdas.clone())
-            .unwrap_or_else(|| Array1::zeros(0))
+        self.of_role(BlockRole::Threshold, |block| &block.lambdas)
     }
 
     /// Smoothing parameters for log-sigma block.
     pub fn lambdas_log_sigma(&self) -> Array1<f64> {
-        self.block_by_role(BlockRole::Scale)
-            .map(|b| b.lambdas.clone())
-            .unwrap_or_else(|| Array1::zeros(0))
+        self.of_role(BlockRole::Scale, |block| &block.lambdas)
     }
 
     /// Number of coefficient blocks.
@@ -4359,16 +4187,13 @@ impl UnifiedFitResult {
         &self,
         family: &gam_problem::LikelihoodSpec,
     ) -> Result<FittedLinkState, EstimationError> {
-        match (&family.response, &family.link) {
-            (ResponseFamily::Gaussian, _) | (ResponseFamily::StudentT { .. }, _) => {
-                Ok(FittedLinkState::Standard(None))
-            }
-            // Every state-less binomial link decodes to the bare `Standard(None)` payload: the
-            // concrete `StandardLink` lives on the family/spec (#2158). The log link is the
-            // relative-risk cell, with the feasibility set η < 0; the identity link is not a
-            // legal binomial cell and falls to the catch-all.
+        let ResponseFamily::Binomial = family.response else {
+            return Ok(FittedLinkState::Standard(None));
+        };
+        let refused = match (&family.link, &self.fitted_link) {
+            // The log link is the relative risk, where the linear predictor stays below zero. The
+            // identity link is no binomial model.
             (
-                ResponseFamily::Binomial,
                 InverseLink::Standard(
                     StandardLink::Logit
                     | StandardLink::Probit
@@ -4377,47 +4202,25 @@ impl UnifiedFitResult {
                     | StandardLink::Cauchit
                     | StandardLink::Log,
                 ),
-            ) => Ok(FittedLinkState::Standard(None)),
-            (ResponseFamily::Binomial, InverseLink::LatentCLogLog(_)) => match &self.fitted_link {
-                FittedLinkState::LatentCLogLog { state } => {
-                    Ok(FittedLinkState::LatentCLogLog { state: *state })
-                }
-                _ => Err(EstimationError::InvalidInput(
-                    "BinomialLatentCLogLog requires fixed latent cloglog state".to_string(),
-                )),
-            },
-            (ResponseFamily::Binomial, InverseLink::BetaLogistic(_)) => match &self.fitted_link {
-                FittedLinkState::BetaLogistic { state, covariance } => {
-                    Ok(FittedLinkState::BetaLogistic {
-                        state: *state,
-                        covariance: covariance.clone(),
-                    })
-                }
-                _ => Err(EstimationError::InvalidInput(
-                    "BinomialBetaLogistic requires fitted beta-logistic link parameters"
-                        .to_string(),
-                )),
-            },
-            (ResponseFamily::Binomial, InverseLink::Mixture(_)) => match &self.fitted_link {
-                FittedLinkState::Mixture { state, covariance } => Ok(FittedLinkState::Mixture {
-                    state: state.clone(),
-                    covariance: covariance.clone(),
-                }),
-                _ => Err(EstimationError::InvalidInput(
-                    "BinomialMixture requires fitted mixture link parameters".to_string(),
-                )),
-            },
-            (ResponseFamily::Binomial, _) => Err(EstimationError::InvalidInput(
-                "unsupported (binomial, link) combination".to_string(),
-            )),
-            (ResponseFamily::Poisson, _)
-            | (ResponseFamily::Tweedie { .. }, _)
-            | (ResponseFamily::NegativeBinomial { .. }, _)
-            | (ResponseFamily::Gamma, _)
-            | (ResponseFamily::InverseGaussian, _) => Ok(FittedLinkState::Standard(None)),
-            (ResponseFamily::Beta { .. }, _) => Ok(FittedLinkState::Standard(None)),
-            (ResponseFamily::RoystonParmar, _) => Ok(FittedLinkState::Standard(None)),
-        }
+                _,
+            ) => return Ok(FittedLinkState::Standard(None)),
+            (InverseLink::LatentCLogLog(_), state @ FittedLinkState::LatentCLogLog { .. })
+            | (InverseLink::BetaLogistic(_), state @ FittedLinkState::BetaLogistic { .. })
+            | (InverseLink::Mixture(_), state @ FittedLinkState::Mixture { .. }) => {
+                return Ok(state.clone());
+            }
+            (InverseLink::LatentCLogLog(_), _) => {
+                "BinomialLatentCLogLog requires fixed latent cloglog state"
+            }
+            (InverseLink::BetaLogistic(_), _) => {
+                "BinomialBetaLogistic requires fitted beta-logistic link parameters"
+            }
+            (InverseLink::Mixture(_), _) => {
+                "BinomialMixture requires fitted mixture link parameters"
+            }
+            (InverseLink::Standard(_), _) => "unsupported (binomial, link) combination",
+        };
+        Err(EstimationError::InvalidInput(refused.to_string()))
     }
 }
 
