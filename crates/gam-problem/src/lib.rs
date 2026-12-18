@@ -891,6 +891,14 @@ impl DriftDerivResult {
             Self::Operator(operator) => operator.mul_vec(v),
         }
     }
+
+    /// The drift applied to every column of `columns`.
+    pub fn apply_to_columns(&self, columns: &Array2<f64>) -> Array2<f64> {
+        match self {
+            Self::Dense(matrix) => gam_linalg::faer_ndarray::fast_ab(matrix, columns),
+            Self::Operator(operator) => operator.mul_mat(columns),
+        }
+    }
 }
 
 pub type FixedDriftDerivFn =
