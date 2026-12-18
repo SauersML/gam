@@ -1,6 +1,6 @@
 use super::*;
 
-use gam_linalg::faer_ndarray::FaerSvd;
+use gam_linalg::faer_ndarray::{FaerQr, FaerSvd};
 
 /// Clamped B-spline knots over [`seed_knot_range`].
 pub fn initializewiggle_knots_from_seed(
@@ -1233,6 +1233,20 @@ pub fn function_space_nullspace_shrinkage(
     };
     let gz = gram.dot(&z);
     Ok(Some(fast_abt(&gz, &gz)))
+}
+
+/// The ridge of [`function_space_nullspace_shrinkage`] on free functions that are known, from the
+/// values `D` of the basis at some places, which stand for the integral.
+///
+/// It is `‖QᵀDβ‖²` for an orthonormal basis `Q` of the values of the free functions, the part of a
+/// function that they hold. `free` has them as columns of coefficients.
+pub(crate) fn ridge_on_values(
+    values: &Array2<f64>,
+    free: &Array2<f64>,
+    context: &str,
+) -> Result<ConstructiveQuadratic, BasisError> {
+    let (held, _) = fast_ab(values, free).qr().map_err(BasisError::LinalgError)?;
+    ConstructiveQuadratic::from_energy_factor(fast_atb(&held, values), context)
 }
 
 /// The free directions of `primary` as orthonormal columns, `None` where there are none.

@@ -1256,6 +1256,9 @@ impl ConstructiveQuadratic {
         gauge: &gam_problem::Gauge,
         context: &str,
     ) -> Result<Self, BasisError> {
+        if gauge.is_identity() {
+            return Ok(self.clone());
+        }
         let mut out =
             Self::from_energy_factor(gauge.restrict_quadratic_factor(&self.factor), context)?;
         if let Some(frame) = self.structural_null_frame.as_ref() {
