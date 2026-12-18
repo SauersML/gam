@@ -1031,6 +1031,50 @@ impl SymbolicJet {
         support
     }
 
+    /// This jet as a local `name` holds it, and as later statements read it.
+    ///
+    /// A local holds magnitudes: the sign of a component stays with its readers, and components of
+    /// one magnitude share a name. So two primaries that enter a row through their difference
+    /// share every product. LLVM can't find that by itself, because it doesn't move a negation
+    /// with several readers behind a product. A component `±1` needs no local.
+    fn named(self, name: &str) -> (Self, Self) {
+        let dimension = self.gradient.len();
+        let (mut held, mut read) = (Self::zero(dimension), Self::zero(dimension));
+        let mut names = HashMap::<String, String>::new();
+        let mut split = |component: &str, channel: String| {
+            let (negative, magnitude) = symbolic_sign(component);
+            let known = if symbolic_is_one(magnitude) { Some(magnitude) } else { None };
+            let known = known.or_else(|| names.get(magnitude).map(String::as_str));
+            if let Some(known) = known {
+                return (None, symbolic_signed(negative, known));
+            }
+            names.insert(magnitude.to_string(), channel.clone());
+            (Some(magnitude.to_string()), symbolic_signed(negative, &channel))
+        };
+        if !symbolic_is_zero(&self.value) {
+            let (value, reader) = split(&self.value, format!("{name}_v"));
+            held.value = value.unwrap_or_else(|| self.value.clone());
+            read.value = reader;
+        }
+        for axis in 0..dimension {
+            if let Some(component) = &self.gradient[axis] {
+                let (magnitude, reader) = split(component, format!("{name}_g{axis}"));
+                held.gradient[axis] = magnitude;
+                read.gradient[axis] = Some(reader);
+            }
+            for other in axis..dimension {
+                let index = axis * dimension + other;
+                if let Some(component) = &self.hessian[index] {
+                    let (magnitude, reader) = split(component, format!("{name}_h{axis}_{other}"));
+                    held.hessian[index] = magnitude;
+                    read.hessian[index] = Some(reader);
+                }
+            }
+        }
+        (held, read)
+    }
+
+    /// The channels that `support` names, of a local that a gate may reassign.
     fn reference(name: &str, support: &SymbolicSupport, dimension: usize) -> Self {
         let mut out = Self::zero(dimension);
         if support.value {
@@ -1063,42 +1107,78 @@ fn symbolic_is_negative_one(value: &str) -> bool {
     matches!(value, "-1.0" | "-(1.0)" | "(-1.0)")
 }
 
-fn symbolic_negate(value: &str) -> String {
-    if symbolic_is_zero(value) {
-        "0.0".to_string()
-    } else if symbolic_is_negative_one(value) {
-        "1.0".to_string()
-    } else if symbolic_is_one(value) {
-        "-1.0".to_string()
-    } else {
-        format!("-({value})")
+/// Whether `text` is one pair of parentheses and what it holds.
+fn symbolic_is_enclosed(text: &str) -> bool {
+    let mut depth = 0usize;
+    for (at, character) in text.char_indices() {
+        match character {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return at > 0 && at + 1 == text.len();
+        }
     }
+    false
+}
+
+/// Whether `value` is negated, and its magnitude.
+fn symbolic_sign(value: &str) -> (bool, &str) {
+    if symbolic_is_negative_one(value) {
+        return (true, "1.0");
+    }
+    match value.strip_prefix('-') {
+        Some(operand) if symbolic_is_enclosed(operand) => {
+            let inner = &operand[1..operand.len() - 1];
+            let is_name = |character: char| {
+                character.is_ascii_alphanumeric() || matches!(character, '_' | '.' | '[' | ']')
+            };
+            let bare = symbolic_is_enclosed(inner) || inner.chars().all(is_name);
+            (true, if bare { inner } else { operand })
+        }
+        _ => (false, value),
+    }
+}
+
+fn symbolic_signed(negative: bool, magnitude: &str) -> String {
+    match (negative, magnitude) {
+        (false, _) | (true, "0.0") => magnitude.to_string(),
+        (true, "1.0") => "-1.0".to_string(),
+        (true, _) => format!("-({magnitude})"),
+    }
+}
+
+fn symbolic_negate(value: &str) -> String {
+    let (negative, magnitude) = symbolic_sign(value);
+    symbolic_signed(!negative, magnitude)
 }
 
 fn symbolic_add(left: &str, right: &str) -> String {
     if symbolic_is_zero(left) {
-        right.to_string()
-    } else if symbolic_is_zero(right) {
-        left.to_string()
-    } else {
-        format!("({left} + {right})")
+        return right.to_string();
+    }
+    if symbolic_is_zero(right) {
+        return left.to_string();
+    }
+    match (symbolic_sign(left), symbolic_sign(right)) {
+        ((true, left), (true, right)) => symbolic_signed(true, &format!("({left} + {right})")),
+        _ => format!("({left} + {right})"),
     }
 }
 
 fn symbolic_multiply(left: &str, right: &str) -> String {
-    if symbolic_is_zero(left) || symbolic_is_zero(right) {
+    let ((minus_left, left), (minus_right, right)) = (symbolic_sign(left), symbolic_sign(right));
+    let product = if symbolic_is_zero(left) || symbolic_is_zero(right) {
         "0.0".to_string()
     } else if symbolic_is_one(left) {
         right.to_string()
     } else if symbolic_is_one(right) {
         left.to_string()
-    } else if symbolic_is_negative_one(left) {
-        symbolic_negate(right)
-    } else if symbolic_is_negative_one(right) {
-        symbolic_negate(left)
     } else {
         format!("({left} * {right})")
-    }
+    };
+    symbolic_signed(minus_left != minus_right, &product)
 }
 
 fn symbolic_add_component(left: &Option<String>, right: &Option<String>) -> Option<String> {
@@ -1243,8 +1323,8 @@ fn symbolic_outer_product(left: SymbolicJet, right: SymbolicJet) -> SymbolicJet 
     product
 }
 
-/// A local that is exactly a scalar multiple (or the negation) of another
-/// binding: `let m = scale(x, s);` or `let m = neg(x);`.
+/// A local that is exactly a scalar multiple of another binding:
+/// `let m = scale(x, s);`.
 ///
 /// A composition on such a local pulls the scalar into the outer derivative
 /// stack instead of scaling every channel of the point: for `f(s·x)`,
@@ -1259,8 +1339,7 @@ fn symbolic_outer_product(left: SymbolicJet, right: SymbolicJet) -> SymbolicJet 
 /// consumed them) is dropped by the scheduler.
 struct ScaledAlias {
     inner: String,
-    /// `None` is a negation.
-    scalar: Option<Expr>,
+    scalar: Expr,
 }
 
 fn symbolic_expression(
@@ -1295,37 +1374,11 @@ fn symbolic_expression(
         }),
         ProgramExpr::Zero => Ok(SymbolicJet::zero(dimension)),
         ProgramExpr::Neg(value) => {
-            let value = child(value)?;
-            Ok(SymbolicJet {
-                value: symbolic_negate(&value.value),
-                gradient: value
-                    .gradient
-                    .iter()
-                    .map(|component| component.as_ref().map(|value| symbolic_negate(value)))
-                    .collect(),
-                hessian: value
-                    .hessian
-                    .iter()
-                    .map(|component| component.as_ref().map(|value| symbolic_negate(value)))
-                    .collect(),
-            })
+            Ok(symbolic_negate_jet(child(value)?))
         }
         ProgramExpr::Scale(value, scalar) => {
             let value = child(value)?;
-            let scalar = symbolic_scalar(scalar, constants)?;
-            Ok(SymbolicJet {
-                value: symbolic_multiply(&value.value, &scalar),
-                gradient: value
-                    .gradient
-                    .iter()
-                    .map(|component| symbolic_scale_component(component, &scalar))
-                    .collect(),
-                hessian: value
-                    .hessian
-                    .iter()
-                    .map(|component| symbolic_scale_component(component, &scalar))
-                    .collect(),
-            })
+            Ok(symbolic_scale_jet(value, &symbolic_scalar(scalar, constants)?))
         }
         ProgramExpr::AddConstant(value, scalar) => {
             let mut value = child(value)?;
@@ -1364,28 +1417,19 @@ fn symbolic_expression(
                 Some((alias, inner)) => {
                     let first = format!("{stack}_u1");
                     let second = format!("{stack}_u2");
-                    let (first_value, second_value) = match &alias.scalar {
-                        Some(scalar) => {
-                            let is_sign = match scalar {
-                                Expr::Path(path) => path_ident(path)
-                                    .is_ok_and(|ident| signs.contains(&ident.to_string())),
-                                _ => false,
-                            };
-                            let scalar = symbolic_scalar(scalar, constants)?;
-                            (
-                                symbolic_multiply(&entries[1], &scalar),
-                                // A sign squares to one: `f''` is read as is.
-                                if is_sign {
-                                    entries[2].clone()
-                                } else {
-                                    symbolic_multiply(
-                                        &symbolic_multiply(&entries[2], &scalar),
-                                        &scalar,
-                                    )
-                                },
-                            )
+                    let is_sign = match &alias.scalar {
+                        Expr::Path(path) => {
+                            path_ident(path).is_ok_and(|ident| signs.contains(&ident.to_string()))
                         }
-                        None => (symbolic_negate(&entries[1]), entries[2].clone()),
+                        _ => false,
+                    };
+                    let scalar = symbolic_scalar(&alias.scalar, constants)?;
+                    let first_value = symbolic_multiply(&entries[1], &scalar);
+                    // A sign squares to one: `f''` is read as is.
+                    let second_value = if is_sign {
+                        entries[2].clone()
+                    } else {
+                        symbolic_multiply(&symbolic_multiply(&entries[2], &scalar), &scalar)
                     };
                     preludes.push(format!("let {first}: f64 = {first_value};"));
                     preludes.push(format!("let {second}: f64 = {second_value};"));
@@ -1402,12 +1446,18 @@ fn symbolic_expression(
             // `f''·(g_a·g_b)`. Over a support of `s` axes this removes
             // `s(s-1)/2` multiplies per composition; a hand kernel that writes
             // `second * g_a * g_b` per entry carries them all.
+            // Axes whose `g_a` differ in sign alone share one.
             let mut curvature_coefficient: Vec<Option<String>> = vec![None; dimension];
+            let mut hoisted = HashMap::<String, String>::new();
             for axis in 0..dimension {
                 if let Some(product) = symbolic_scale_component(&input.gradient[axis], &second) {
-                    let name = format!("{stack}_c{axis}");
-                    preludes.push(format!("let {name}: f64 = {product};"));
-                    curvature_coefficient[axis] = Some(name);
+                    let (negative, magnitude) = symbolic_sign(&product);
+                    let name = hoisted.entry(magnitude.to_string()).or_insert_with(|| {
+                        let name = format!("{stack}_c{axis}");
+                        preludes.push(format!("let {name}: f64 = {magnitude};"));
+                        name
+                    });
+                    curvature_coefficient[axis] = Some(symbolic_signed(negative, name));
                 }
             }
             let mut gradient = vec![None; dimension];
@@ -1545,6 +1595,32 @@ impl DirectionalJet {
             vw: SymbolicJet::zero(dimension),
             uvw: SymbolicJet::zero(dimension),
         }
+    }
+
+    /// [`SymbolicJet::named`] for every channel.
+    fn named(self, name: &str) -> (Self, Self) {
+        let of = |[base, u, v, uv, w, uw, vw, uvw]: [SymbolicJet; 8]| Self {
+            base,
+            u,
+            v,
+            uv,
+            w,
+            uw,
+            vw,
+            uvw,
+        };
+        let both = [
+            ("base", self.base),
+            ("u", self.u),
+            ("vdir", self.v),
+            ("uv", self.uv),
+            ("wdir", self.w),
+            ("uw", self.uw),
+            ("vw", self.vw),
+            ("uvw", self.uvw),
+        ]
+        .map(|(channel, jet)| jet.named(&directional_prefix(name, channel)));
+        (of(both.clone().map(|(held, _)| held)), of(both.map(|(_, read)| read)))
     }
 
     fn map(self, channel: impl Fn(SymbolicJet) -> SymbolicJet) -> Self {
@@ -1786,11 +1862,11 @@ fn materialize_directional(
 ) -> DirectionalJet {
     let name = format!("{owner}_directional_tmp{}", *temporary_index);
     *temporary_index += 1;
-    let support = value.support();
+    let (held, read) = value.named(&name);
     let mut source = String::new();
-    push_directional_declaration(&mut source, "", &name, "", &value, &support, order);
+    push_directional_declaration(&mut source, "", &name, "", &held, &held.support(), order);
     preludes.push(source);
-    directional_reference(&name, &support, value.base.gradient.len(), order)
+    read
 }
 
 struct DirectionalExpressionEnvironment<'a> {
@@ -3372,31 +3448,15 @@ fn symbolic_schedule(
                 value,
             } => {
                 let mut preludes = Vec::new();
-                // An immutable scalar multiple or negation of another binding
-                // that no gate reassigns is an alias a later compose absorbs.
-                if !*mutable {
-                    let alias = match value {
-                        ProgramExpr::Scale(inner, scalar) => match inner.as_ref() {
-                            ProgramExpr::Path(inner) => Some(ScaledAlias {
-                                inner: inner.to_string(),
-                                scalar: Some(scalar.clone()),
-                            }),
-                            _ => None,
-                        },
-                        ProgramExpr::Neg(inner) => match inner.as_ref() {
-                            ProgramExpr::Path(inner) => Some(ScaledAlias {
-                                inner: inner.to_string(),
-                                scalar: None,
-                            }),
-                            _ => None,
-                        },
-                        _ => None,
-                    };
-                    if let Some(alias) = alias
-                        && !mutable_names.contains(&alias.inner)
-                    {
-                        aliases.insert(name.to_string(), alias);
-                    }
+                // An immutable scalar multiple of another binding that no gate
+                // reassigns is an alias a later compose absorbs.
+                if !*mutable
+                    && let ProgramExpr::Scale(inner, scalar) = value
+                    && let ProgramExpr::Path(inner) = inner.as_ref()
+                    && !mutable_names.contains(&inner.to_string())
+                {
+                    let alias = ScaledAlias { inner: inner.to_string(), scalar: scalar.clone() };
+                    aliases.insert(name.to_string(), alias);
                 }
                 let value = symbolic_expression(
                     value,
@@ -3410,14 +3470,15 @@ fn symbolic_schedule(
                     &mut stack_index,
                     &mut preludes,
                 )?;
-                let support = value.support();
-                if *mutable {
-                    mutable_support.insert(name.to_string(), support.clone());
-                }
-                bindings.insert(
-                    name.to_string(),
-                    SymbolicJet::reference(&name.to_string(), &support, dimension),
-                );
+                let (value, read) = if *mutable {
+                    let support = value.support();
+                    let read = SymbolicJet::reference(&name.to_string(), &support, dimension);
+                    mutable_support.insert(name.to_string(), support);
+                    (value, read)
+                } else {
+                    value.named(&name.to_string())
+                };
+                bindings.insert(name.to_string(), read);
                 symbolic_statements.push(SymbolicStatement::Local(SymbolicLocal {
                     name: name.to_string(),
                     mutable: *mutable,
@@ -3600,14 +3661,15 @@ fn directional_schedule(
                     &mut stack_index,
                     &mut preludes,
                 )?;
-                let support = value.support();
-                if *mutable {
-                    mutable_support.insert(name.to_string(), support.clone());
-                }
-                bindings.insert(
-                    name.to_string(),
-                    directional_reference(&name.to_string(), &support, dimension, order),
-                );
+                let (value, read) = if *mutable {
+                    let support = value.support();
+                    let read = directional_reference(&name.to_string(), &support, dimension, order);
+                    mutable_support.insert(name.to_string(), support);
+                    (value, read)
+                } else {
+                    value.named(&name.to_string())
+                };
+                bindings.insert(name.to_string(), read);
                 directional_statements.push(DirectionalStatement::Local(DirectionalLocal {
                     name: name.to_string(),
                     mutable: *mutable,
@@ -5274,14 +5336,13 @@ mod tests {
         for formula in [
             "fnformulas_order2(x:f64,y:f64,take:f64)",
             "letproduct_g0:f64=y;",
-            "letproduct_h0_1:f64=1.0;",
             "letproduct_g1:f64=x;",
             "letcurved_stack0=curve_stack(product_v);",
             "letcurved_g0:f64=(product_g0*curved_stack0[1]);",
             "letcurved_stack0_c0:f64=(product_g0*curved_stack0[2]);",
             "letcurved_stack0_c1:f64=(product_g1*curved_stack0[2]);",
             "letcurved_h0_0:f64=(curved_stack0_c0*product_g0);",
-            "letcurved_h0_1:f64=((product_h0_1*curved_stack0[1])+(curved_stack0_c0*product_g1));",
+            "letcurved_h0_1:f64=(curved_stack0[1]+(curved_stack0_c0*product_g1));",
             "letcurved_g1:f64=(product_g1*curved_stack0[1]);",
             "letcurved_h1_1:f64=(curved_stack0_c1*product_g1);",
             "letmutout_g0:f64=1.0;",
@@ -5549,7 +5610,6 @@ mod tests {
 
         for formula in [
             "letproduct_g0:f64=y;",
-            "letproduct_h0_1:f64=1.0;",
             "letproduct_g1:f64=x;",
             // The curvature coefficient `f''·g_a` is hoisted once per axis, so
             // every Hessian entry is one multiply.
@@ -5557,7 +5617,7 @@ mod tests {
             "letcurved_stack0_c1:f64=(product_g1*curved_stack0[2]);",
             "letcurved_g0:f64=(product_g0*curved_stack0[1]);",
             "letcurved_h0_0:f64=(curved_stack0_c0*product_g0);",
-            "letcurved_h0_1:f64=((product_h0_1*curved_stack0[1])+(curved_stack0_c0*product_g1));",
+            "letcurved_h0_1:f64=(curved_stack0[1]+(curved_stack0_c0*product_g1));",
             "letcurved_g1:f64=(product_g1*curved_stack0[1]);",
             "letcurved_h1_1:f64=(curved_stack0_c1*product_g1);",
             "letmutout_g0:f64=1.0;",
@@ -5703,7 +5763,7 @@ mod tests {
         assert!(!matrix.contains("q_h0_1"), "{matrix}");
         assert!(!matrix.contains("linear_stack"), "{matrix}");
         assert!(
-            matrix.contains("let__row_program_h2_2:f64=(result_stack1_c2*q_g2);"),
+            matrix.contains("let__row_program_h2_2:f64=result_stack1_c2;"),
             "{matrix}"
         );
         let moved = emitted_function(program(quote!(third)), "weighed_third_contracted");
@@ -5728,7 +5788,7 @@ mod tests {
             leaves { probit => probit_stack }
             witnesses [];
             {
-                let a = mul(x, y);
+                let a = mul(mul(x, y), y);
                 let m = compose(probit, a, w);
                 return m;
             }
@@ -5869,7 +5929,7 @@ mod tests {
         let rust = emitted_function(program, "point_order2");
         assert!(!rust.contains("let p_v"), "{rust}");
         assert!(rust.contains("let p_g0"), "{rust}");
-        assert!(rust.contains("let p_h0_1"), "{rust}");
+        assert!(rust.contains("let p_g1"), "{rust}");
     }
 
     /// A definition that reads a mutable local between two gates that
@@ -5964,31 +6024,6 @@ mod tests {
         // in the whole row, independent of the point's support.
         assert_eq!(rust.matches("* s)").count(), 4, "{rust}");
 
-        // A negated point is the same rule with `s = -1`: no multiply at all.
-        let program = quote! {
-            fn negated(x, y;)
-            emit [order2];
-            leaves { exponential => exp_stack }
-            witnesses [];
-            {
-                let p = mul(x, y);
-                let n = neg(p);
-                let out = compose(exponential, n);
-                return out;
-            }
-        };
-        let rust = emitted_function(program, "negated_order2");
-        assert!(rust.contains("exp_stack (n_v"), "{rust}");
-        assert!(
-            rust.contains("let out_stack0_u1 : f64 = - (out_stack0 [1])"),
-            "{rust}"
-        );
-        assert!(
-            rust.contains("let out_stack0_u2 : f64 = out_stack0 [2]"),
-            "{rust}"
-        );
-        assert!(!rust.contains("let n_g0"), "{rust}");
-
         // A constant declared `: sign` squares to one: `f''` is read as is,
         // and the row pays two sign multiplies, the point and `s·f'`, as the
         // hand kernel that knows the sign does.
@@ -6031,6 +6066,48 @@ mod tests {
         let rust = emitted_function(program, "guarded_order2");
         assert!(!rust.contains("out_stack0_u1"), "{rust}");
         assert!(rust.contains("let m_g0"), "{rust}");
+    }
+
+    /// Two primaries that enter a row through their difference share every product, and a negated
+    /// point brings none of its own (#932).
+    #[test]
+    fn a_sign_costs_no_product() {
+        let row = |difference: TokenStream2| {
+            quote! {
+                fn row(x, y, z, w;)
+                emit [order2, third];
+                leaves { exponential => exp_stack }
+                witnesses [];
+                {
+                    let negated = neg(z);
+                    let scale = compose(exponential, negated);
+                    let index = mul(#difference, scale);
+                    let bent = mul(index, w);
+                    return compose(exponential, bent);
+                }
+            }
+        };
+        let [difference, sum] = [quote!(add(x, neg(y))), quote!(add(x, y))].map(row);
+        for surface in ["row_order2", "row_third_contracted"] {
+            let [difference, sum] =
+                [&difference, &sum].map(|row| emitted_function(row.clone(), surface));
+            let products = |rust: &str| rust.matches(" * ").count();
+            assert_eq!(products(&difference), products(&sum), "{difference}");
+        }
+        let rust = emitted_function(difference, "row_order2").replace(' ', "");
+        assert!(rust.contains("exp_stack(-(negated_v))"), "{rust}");
+        assert!(rust.contains("letscale_g2:f64=scale_stack0[1];"), "{rust}");
+        assert!(rust.contains("letindex_g0:f64=scale_v;"), "{rust}");
+        for shared in ["letindex_g1", "letindex_h1_2", "letbent_g1", "letresult_stack1_c1"] {
+            assert!(!rust.contains(shared), "{shared} is computed again:\n{rust}");
+        }
+        let gradients = ["result_stack1[1]);", "-((bent_g0*result_stack1[1]));"];
+        for (axis, gradient) in gradients.iter().enumerate() {
+            let line = format!("let__row_program_g{axis}:f64=");
+            let at = rust.find(&line).expect("a gradient entry");
+            let entry = &rust[at..at + rust[at..].find(';').expect("its end") + 1];
+            assert!(entry.ends_with(gradient), "{entry}");
+        }
     }
 
     /// An activity gate may be stated on the supplied stack itself (`||` over
