@@ -540,17 +540,14 @@ fn feasible_fraction(
     Ok((fraction, wall))
 }
 
-/// The rows tight at `beta` with a positive multiplier, and those rows as `slopes` turns them.
-/// `rhs` is `−∇F` turned.
+/// The rows of `constraints` on their bound at `beta`: a slack of zero, up to its rounding.
 ///
-/// Tight is a slack of zero, up to its rounding. Beside a penalty of `e¹⁹` a mode can lie 5e-9 off
-/// a bound that does not hold it. With any fixed distance for tight it was pinned there, and each
-/// step went onto the bound at a cost that did not fall with the radius.
-fn pinned_rows(
+/// Beside a penalty of `e¹⁹` a mode can lie 5e-9 off a bound that does not hold it. With any fixed
+/// distance for tight it was pinned there, and each step went onto the bound at a cost that did not
+/// fall with the radius.
+pub(crate) fn rows_on_their_bound(
     constraints: &ConstraintSet,
     beta: &Array1<f64>,
-    rhs: &Array1<f64>,
-    slopes: &Array2<f64>,
 ) -> Result<(Vec<usize>, Array2<f64>), CustomFamilyError> {
     let values = constraints.values(beta.view())?;
     let norms = constraints.all_row_norms();
@@ -564,9 +561,6 @@ fn pinned_rows(
             norms[row] > 0.0 && values[row] - bounds[row] <= band
         })
         .collect();
-    if near.is_empty() {
-        return Ok((near, Array2::zeros((0, beta.len()))));
-    }
     let rows = constraints.gather_rows(&near)?;
     let (tight, places): (Vec<usize>, Vec<usize>) = slacks(&rows, beta)
         .iter()
@@ -574,10 +568,22 @@ fn pinned_rows(
         .filter(|(_, (slack, band))| slack <= band)
         .map(|(place, _)| (near[place], place))
         .unzip();
+    Ok((tight, rows.a.select(ndarray::Axis(0), &places)))
+}
+
+/// The rows on their bound at `beta` with a positive multiplier, and those rows as `slopes` turns
+/// them. `rhs` is `−∇F` turned.
+fn pinned_rows(
+    constraints: &ConstraintSet,
+    beta: &Array1<f64>,
+    rhs: &Array1<f64>,
+    slopes: &Array2<f64>,
+) -> Result<(Vec<usize>, Array2<f64>), CustomFamilyError> {
+    let (tight, rows) = rows_on_their_bound(constraints, beta)?;
     if tight.is_empty() {
-        return Ok((tight, Array2::zeros((0, beta.len()))));
+        return Ok((tight, rows));
     }
-    let normals = fast_abt(&rows.a.select(ndarray::Axis(0), &places), slopes);
+    let normals = fast_abt(&rows, slopes);
     let face = positive_multiplier_face(&normals, &-rhs).ok_or_else(
         || {
             CustomFamilyError::trial_point(format!(
