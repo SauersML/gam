@@ -457,7 +457,6 @@ pub(crate) use family::{
     build_score_warp_deviation_block_from_seed,
 };
 pub(crate) use gradient_paths::MarginalSlopeCovarianceRef;
-pub(crate) use gradient_paths::weighted_location_scale;
 pub(crate) use gradient_paths::{
     signed_probit_neglog_derivatives_up_to_fourth, unary_derivatives_inverse_sqrt, unary_derivatives_log, unary_derivatives_log_normal_pdf,
     unary_derivatives_neglog_phi, unary_derivatives_sqrt,
