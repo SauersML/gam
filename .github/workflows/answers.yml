@@ -21,6 +21,7 @@ concurrency:
 
 permissions:
   contents: write # answers are refs under refs/ask
+  checks: write # whether main's tests build is written on the commit
 
 jobs:
   answer:

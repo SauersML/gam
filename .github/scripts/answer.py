@@ -11,6 +11,9 @@ deletes the answer once it is read; what nobody fetched goes after two days.
 Questions that measure time are the refs refs/ask/timed/NAME. Only the runner started with TIMED=1 takes them, and it takes nothing
 else: what it keeps built is release-dev, optimized and without debug assertions, which shares nothing with the test build.
 
+A question with a file `verdict` also gets its result written on the commit, as a check run of that name: this is how main gets the
+verdict `builds`, for a crash of the compiler that a check can't see because it generates no code.
+
 Each question finds exactly its commit's files, and compiles only what differs from the last one's. While none
 waits, the runner builds the usual tests of the newest main, and drops that when a question comes. A question runs as
 the user QUESTIONS_AS, who may not use sudo and can't look into this process: the token, which comes in on
@@ -19,7 +22,7 @@ outside Cargo.lock, and no file that is published gets built here; both belong t
 `cargo test --locked ARGS` with the tests' own lines in the log and everything in $OUT; it fails if no test ran.
 The runner is given back after 20 minutes without a question, before five hours are over, or when its disk is nearly full.
 """
-import json, os, re, shutil, signal, subprocess, sys, time
+import json, os, re, shutil, signal, subprocess, sys, time, urllib.request
 
 IDLE, LONGEST, ROOM = 20 * 60, 4.6 * 3600, 6e9
 START, RUN = time.time(), os.environ.get("GITHUB_RUN_ID", "0")
@@ -102,6 +105,16 @@ def look():
     return sorted(found, key=turn)
 
 
+def write_on_commit(name, sha, good, text):
+    """A check run, beside those of check_main.sh."""
+    said = {"name": name, "head_sha": sha, "status": "completed", "conclusion": "success" if good else "failure",
+            "details_url": f"{ORIGIN}/actions/runs/{RUN}", "output": {"title": f"{name}: {'success' if good else 'failure'}", "summary": sha, "text": text[-60000:]}}
+    ask = urllib.request.Request(f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['GITHUB_REPOSITORY']}/check-runs", json.dumps(said).encode(),
+                                 {"Authorization": "Bearer " + TOKEN, "Accept": "application/vnd.github+json"})
+    try: urllib.request.urlopen(ask, timeout=60).close()
+    except OSError as e: print("check run:", e, flush=True)
+
+
 def sweep():
     """Answers nobody fetched for two days."""
     for line in mail("ls-remote", ORIGIN, "refs/ask/answers/*").stdout.splitlines():
@@ -178,6 +191,7 @@ def answer(name, oid, old):
     s |= {"compiler": first("rustc", "--version"), "machine": f"{os.cpu_count()} x " + first("sed", "-n", "s/^model name.*: //p;T;q", "/proc/cpuinfo"), "exit": code, "seconds": round(time.time() - began), "built": re.findall(r"Finished .* in ([\dmhs. ]+)", text), "out": size, "free": shutil.disk_usage(".").free}
     with open(folder + "/state.json", "w") as f: json.dump(s, f)
     print(text[-20000:]); print(f"== {name}: {code}, {s['seconds']} s, built in {s['built']}, {s['free'] / 1e9:.1f} GB free", flush=True)
+    if part("verdict") and code != "cut off": write_on_commit(part("verdict").strip(), sha, code == 0, text)
     for wait in (5, 20, 60, 0):
         p = mail("push", "-q", "--atomic", f"--force-with-lease=refs/ask/answers/{name}:{claim}", f"--force-with-lease={QUESTIONS}/{name}:{oid}",
                  ORIGIN, f"{commit(folder, claim)}:refs/ask/answers/{name}", f":{QUESTIONS}/{name}")
