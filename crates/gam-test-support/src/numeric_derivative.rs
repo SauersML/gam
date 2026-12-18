@@ -16,9 +16,10 @@
 //! verdict (`Agree` / `Disagree` / `Unresolved`) so a caller can decline to
 //! judge a component its oracle cannot measure.
 //!
-//! Only tests call it. Production code takes no finite difference (SPEC rule
-//! 2), so a test that grades an analytic derivative forms its difference here,
-//! and the `ndarray`-shaped checkers in [`super::fd_checker`] build on it.
+//! Production code takes no finite difference (SPEC rule 2), so a test that grades an
+//! analytic derivative forms its difference here.
+
+use ndarray::Array2;
 
 /// Configuration for the self-certifying [`ridders_derivative`] oracle.
 ///
@@ -153,12 +154,36 @@ impl FdDerivative {
         self.uncertainty.is_finite() && self.uncertainty <= self.self_band(rel_tol, abs_floor)
     }
 
-
     /// The largest `|analytic − value|` this measurement is compatible with at
     /// the requested tolerance: the band widened by the oracle's own
     /// uncertainty.
     pub fn agreement_bound(&self, analytic: f64, rel_tol: f64, abs_floor: f64) -> f64 {
         self.band(analytic, rel_tol, abs_floor) + self.uncertainty
+    }
+
+    /// The single place that decides whether an analytic derivative component
+    /// agrees with this measurement. Callers should route every comparison
+    /// through it rather than re-deriving the three-way rule, which is easy to
+    /// state as two-way and thereby convert every unmeasurable component into a
+    /// false violation.
+    pub fn judge(&self, analytic: f64, rel_tol: f64, abs_floor: f64) -> FdVerdict {
+        if !self.value.is_finite() || !self.resolved(rel_tol, abs_floor) {
+            return FdVerdict::Unresolved;
+        }
+        if (analytic - self.value).abs() > self.agreement_bound(analytic, rel_tol, abs_floor) {
+            FdVerdict::Disagree
+        } else {
+            FdVerdict::Agree
+        }
+    }
+
+    /// The ladder rendered for a diagnostic line: `h=… D=…` coarsest first.
+    pub fn ladder_report(&self) -> String {
+        self.ladder
+            .iter()
+            .map(|(h, d)| format!("h={h:.2e} D={d:+.10e}"))
+            .collect::<Vec<_>>()
+            .join("  ")
     }
 }
 
@@ -325,9 +350,48 @@ where
     best
 }
 
+/// Asserts that a finite difference dense matrix closely matches an analytically
+/// computed directional derivative matrix, both in tolerance and in
+/// component-wise sign.
+pub fn assert_matrix_derivativefd(fd: &Array2<f64>, analytic: &Array2<f64>, tol: f64, label: &str) {
+    assert_eq!(analytic.dim(), fd.dim(), "{} dimensions must match", label);
+    for i in 0..analytic.nrows() {
+        for j in 0..analytic.ncols() {
+            let analytic_ij = analytic[[i, j]];
+            let fd_ij = fd[[i, j]];
+            let diff = (analytic_ij - fd_ij).abs();
+
+            if analytic_ij.abs() > tol && fd_ij.abs() > tol {
+                assert_eq!(
+                    analytic_ij.signum(),
+                    fd_ij.signum(),
+                    "{} sign mismatch at ({}, {}): analytic={}, fd={}",
+                    label,
+                    i,
+                    j,
+                    analytic_ij,
+                    fd_ij
+                );
+            }
+            assert!(
+                diff <= tol,
+                "{} value mismatch at ({}, {}): analytic={}, fd={}, abs_diff={}, tol={}",
+                label,
+                i,
+                j,
+                analytic_ij,
+                fd_ij,
+                diff,
+                tol
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ndarray::array;
 
     #[test]
     fn one_sided_extrapolation_cancels_odd_error_powers() {
@@ -353,5 +417,14 @@ mod tests {
         assert_eq!(measured.value, 1.0);
         assert_eq!(measured.uncertainty, 0.0);
         assert!(measured.order >= 6);
+    }
+
+    /// The failure names the entry instead of just reporting "matrices differ".
+    #[test]
+    #[should_panic(expected = "identity curvature value mismatch at (1, 1)")]
+    fn matrix_assert_rejects_a_disagreeing_entry() {
+        let analytic = array![[1.0, 0.0], [0.0, 1.0]];
+        let fd = array![[1.0, 0.0], [0.0, 1.5]];
+        assert_matrix_derivativefd(&fd, &analytic, 1e-6, "identity curvature");
     }
 }

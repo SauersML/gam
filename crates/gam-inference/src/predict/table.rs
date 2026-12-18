@@ -292,7 +292,7 @@ fn transformation_normal_rows(
     };
     let prediction = inputs
         .transformation_normal(rows.clone(), &levels)
-        .map_err(|error| FitFailure::input(format!("prediction failed: {error}")))?;
+        .map_err(|error| FitFailure::from(error).context("prediction failed"))?;
     if let Some(row) =
         prediction.quantiles.outer_iter().position(|limits| limits.iter().any(|v| v.is_nan()))
     {
@@ -423,40 +423,42 @@ impl<'a> RowInputs<'a> {
         &self,
         rows: Range<usize>,
         levels: &[f64],
-    ) -> Result<TransformationNormalPrediction, String> {
-        predict_transformation_normal(
+    ) -> Result<TransformationNormalPrediction, WorkflowError> {
+        Ok(predict_transformation_normal(
             self.model,
             self.table.values.slice(s![rows.clone(), ..]),
             self.col_map,
             self.model.training_headers.as_ref(),
             &self.offset.slice(s![rows]).to_owned(),
             levels,
-        )
+        )?)
     }
 
     /// The response law of a transformation-normal model at every row.
-    pub(crate) fn transformation_normal_law(&self) -> Result<TransformationNormalQuantileGrid, String> {
-        build_transformation_normal_quantile_grid(
+    pub(crate) fn transformation_normal_law(
+        &self,
+    ) -> Result<TransformationNormalQuantileGrid, WorkflowError> {
+        Ok(build_transformation_normal_quantile_grid(
             self.model,
             self.table.values.view(),
             self.col_map,
             self.model.training_headers.as_ref(),
             &self.offset,
-        )
+        )?)
     }
 
     /// The conditional mean of a transformation-normal model at `rows` for any coefficients.
     pub(crate) fn transformation_normal_mean(
         &self,
         rows: Range<usize>,
-    ) -> Result<TransformationNormalMean<'a>, String> {
-        TransformationNormalMean::new(
+    ) -> Result<TransformationNormalMean<'a>, WorkflowError> {
+        Ok(TransformationNormalMean::new(
             self.model,
             self.table.values.slice(s![rows.clone(), ..]),
             self.col_map,
             self.model.training_headers.as_ref(),
             &self.offset.slice(s![rows]).to_owned(),
-        )
+        )?)
     }
 }
 

@@ -1506,14 +1506,6 @@ fn unidentified_eigenvalue_motion(largest: Option<f64>, reachable: Option<f64>) 
 pub enum BlockQuadratureCorrectionStage {
     /// The order search could not resolve every block axis at this rho.
     OrderSearchRefused(crate::block_quadrature_refusal::BlockQuadratureOrderRefusal),
-    /// Before the admission latched, the selected rule's paired differences did not resolve
-    /// `min(|Δ_b|, 1/n_eff²)` at this rho.
-    UnresolvedAtAdmission {
-        quadrature_error: f64,
-        resolution_target: f64,
-        axis_orders: Vec<usize>,
-        node_count: usize,
-    },
     /// The corrector returned no gradient moments for a non-empty block. Its contract allows
     /// that only for an empty one, so this is a defect at every rho.
     CorrectorReturnedNoMoments { block_dim: usize },
@@ -1550,7 +1542,6 @@ impl BlockQuadratureCorrectionStage {
     pub fn is_trial_point_local(&self) -> bool {
         match self {
             Self::OrderSearchRefused(_)
-            | Self::UnresolvedAtAdmission { .. }
             | Self::NonPositivePenalizedCurvature { .. }
             | Self::BlockFunctionalsDependent { .. }
             | Self::EigenpairResolutionUnavailable { .. }
@@ -1569,17 +1560,6 @@ impl std::fmt::Display for BlockQuadratureCorrectionStage {
             Self::OrderSearchRefused(refusal) => {
                 write!(f, "the order search refused at this rho: {refusal}")
             }
-            Self::UnresolvedAtAdmission {
-                quadrature_error,
-                resolution_target,
-                axis_orders,
-                node_count,
-            } => write!(
-                f,
-                "at admission the paired Gauss-Hermite error {quadrature_error:.4e} does not \
-                 resolve min(|Δ_b|, 1/n_eff²)={resolution_target:.4e} (axis orders \
-                 {axis_orders:?}, {node_count} nodes)"
-            ),
             Self::CorrectorReturnedNoMoments { block_dim } => write!(
                 f,
                 "the corrector returned no gradient moments for a {block_dim}-direction block; \

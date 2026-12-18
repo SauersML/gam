@@ -157,13 +157,13 @@ fn axis_resolved(paired_error: f64, resolution_target: f64) -> bool {
 
 /// Choose each axis's Gauss–Hermite order, once, at admission (#2623).
 ///
-/// The correction removes the `O(1/n_eff)` Laplace error, so its own quadrature error must sit
-/// below the next-order remainder. An axis is resolved when its paired difference with the two next
-/// lower rules is below `min(|Δ_b|, next_order_remainder)`, with `next_order_remainder = 1/n_eff²`.
+/// An axis is resolved when its paired difference with the two next lower rules is below
+/// `resolution_target`, the least difference that the reader of the correction can tell. A
+/// correction smaller than that needs no digit of its own.
 ///
 /// Every axis starts at order four. At orders two and three one of the lower rules is the single
-/// node at the mode, where `ΔF = 0`, so the paired difference is `|Δ_b|` itself and cannot resolve
-/// `min(|Δ_b|, ·)`.
+/// node at the mode, where `ΔF = 0`, so the paired difference is `|Δ_b|` itself and says nothing
+/// about the rule.
 ///
 /// Each step raises ONE unresolved axis by one order (#784), because raising all of them would
 /// multiply the node count by every axis's factor. It takes the axis with the most raises still
@@ -189,21 +189,20 @@ fn axis_resolved(paired_error: f64, resolution_target: f64) -> bool {
 pub fn select_block_quadrature_orders(
     corrector: &dyn LaplaceMarginalCorrector,
     target: &dyn BlockExcessTarget,
-    next_order_remainder: f64,
+    resolution_target: f64,
 ) -> Result<BlockQuadratureMarginal, BlockQuadratureOrderRefusal> {
     let m = target.block_dim();
     let mut axis_orders = vec![4usize; m];
     // Each axis's paired difference at every order evaluated, for its contraction rate.
     let mut errors_by_order = vec![BTreeMap::<usize, f64>::new(); m];
-    // The axis raised on the last step, with its paired difference and target, for a refusal.
-    let mut raising: Option<(usize, f64, f64)> = None;
+    // The axis raised on the last step, with its paired difference, for a refusal.
+    let mut raising = (0, f64::INFINITY);
     loop {
         let marginal = match corrector.block_quadrature_marginal_correction(target, &axis_orders)
         {
             Ok(marginal) => marginal,
             Err(cause) => {
-                let (axis, paired_error, resolution_target) =
-                    raising.unwrap_or((0, f64::INFINITY, next_order_remainder));
+                let (axis, paired_error) = raising;
                 return Err(BlockQuadratureOrderRefusal {
                     axis,
                     axis_orders,
@@ -213,7 +212,6 @@ pub fn select_block_quadrature_orders(
                 });
             }
         };
-        let resolution_target = marginal.value.abs().min(next_order_remainder);
         for (axis, &error) in marginal.axis_quadrature_errors.iter().enumerate() {
             errors_by_order[axis].insert(axis_orders[axis], error);
         }
@@ -286,7 +284,7 @@ pub fn select_block_quadrature_orders(
                 axis_orders,
             });
         }
-        raising = Some((axis, marginal.axis_quadrature_errors[axis], resolution_target));
+        raising = (axis, marginal.axis_quadrature_errors[axis]);
         axis_orders[axis] += 1;
     }
 }
@@ -357,7 +355,7 @@ pub struct BlockQuadratureOrderStep {
     pub axis_quadrature_errors: Vec<f64>,
     /// `|Δ_b|` at `axis_orders`.
     pub abs_value: f64,
-    /// `min(|Δ_b|, next-order remainder)` at `axis_orders`.
+    /// What the search was asked to resolve.
     pub resolution_target: f64,
     /// The unresolved axis the search raises by one order next.
     pub raised_axis: usize,
@@ -592,7 +590,7 @@ pub trait LaplaceMarginalCorrector: Send + Sync {
     /// few bisections.
     ///
     /// The partition starts as the whole axis, and the cell with the largest error share is
-    /// bisected until the axis error resolves `min(|Δ|, next_order_remainder)`. The returned
+    /// bisected until the axis error resolves `resolution_target`. The returned
     /// partition is latched: every later evaluation uses
     /// [`Self::composite_axis_marginal_correction_on_partition`], so the criterion is one fixed
     /// rule's value, smooth in ρ, and its gradient is that rule's derivative.
@@ -603,7 +601,7 @@ pub trait LaplaceMarginalCorrector: Send + Sync {
     fn composite_axis_marginal_correction(
         &self,
         target: &dyn BlockExcessTarget,
-        next_order_remainder: f64,
+        resolution_target: f64,
     ) -> Result<CompositeAxisMarginal, BlockQuadratureOrderRefusal>;
 
     /// The composite rule on the interior `breakpoints` of a latched admission. No cell is

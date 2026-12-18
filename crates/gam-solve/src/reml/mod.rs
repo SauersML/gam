@@ -1695,8 +1695,8 @@ pub(crate) struct RemlState<'a> {
     /// [`BlockCorrectionDecision`].
     pub(crate) block_correction_decision: std::sync::Mutex<BlockCorrectionDecision>,
     /// The Gauss–Hermite orders for each axis, held with [`Self::block_correction_admission`]
-    /// (#2623): the smallest whose paired differences resolve `min(|Δ_b|, 1/n_eff²)`. The nodes are
-    /// then the same at every ρ, and so is the choice to integrate axis by axis.
+    /// (#2623): the smallest whose paired differences resolve what the criterion's value does. The
+    /// nodes are then the same at every ρ, and so is the choice to integrate axis by axis.
     pub(crate) block_correction_axis_orders: std::sync::Mutex<Option<BlockQuadratureLatch>>,
     /// The certificate's resolution `band_f` where the admission is decided (#3004): the error that
     /// `V` has there already from its parts, its factor and its mode's residual.

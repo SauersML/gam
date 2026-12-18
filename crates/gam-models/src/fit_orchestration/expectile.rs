@@ -1392,32 +1392,9 @@ fn publish_expectile_sandwich_covariance(
 #[cfg(test)]
 mod joint_expectile_scale_posterior_tests {
     use super::*;
+    use gam_test_support::rng::TestRng;
 
     const LEVELS: [f64; 3] = [0.1, 0.5, 0.9];
-
-    /// Heteroscedastic `y = sin(3x) + (0.3 + 0.6x)·ε`, `ε ~ N(0, 1)` from a
-    /// fixed LCG with Box–Muller, so the fixture is reproducible.
-    fn heteroscedastic_dataset(n: usize) -> Dataset {
-        let mut state: u64 = 0x3056_2026_0919_0001;
-        let mut unif = || {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (state >> 11) as f64 / (1u64 << 53) as f64
-        };
-        let rows = (0..n)
-            .map(|i| {
-                let x = i as f64 / (n as f64 - 1.0);
-                let u1 = 1.0 - unif();
-                let u2 = unif();
-                let z = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
-                let y = (3.0 * x).sin() + (0.3 + 0.6 * x) * z;
-                csv::StringRecord::from(vec![x.to_string(), y.to_string()])
-            })
-            .collect();
-        let headers = ["x", "y"].into_iter().map(String::from).collect();
-        gam_data::encode_recordswith_inferred_schema(headers, rows).expect("encode fixture")
-    }
 
     /// `c_τ` standardizes each residual by the posterior mean of σ, which needs
     /// the Scale block of the joint covariance. The fitted `c_τ` is exactly the
@@ -1427,7 +1404,12 @@ mod joint_expectile_scale_posterior_tests {
     #[test]
     fn joint_expectile_c_tau_requires_the_scale_block_posterior() {
         let n = 200;
-        let data = heteroscedastic_dataset(n);
+        let mut rng = TestRng::new(3056);
+        let rows = (0..n).map(|i| {
+            let x = i as f64 / (n as f64 - 1.0);
+            [x, (3.0 * x).sin() + (0.3 + 0.6 * x) * rng.normal()]
+        });
+        let data = Dataset::from_rows(["x", "y"], rows);
         let config = FitConfig {
             family: Some("expectile".to_string()),
             expectile_tau: Some(LEVELS.to_vec()),
@@ -1438,18 +1420,13 @@ mod joint_expectile_scale_posterior_tests {
         else {
             panic!("two levels must give the joint expectile fit");
         };
-        let y_index = data
-            .headers
-            .iter()
-            .position(|h| h == "y")
-            .expect("response column");
-        let y = data.values.column(y_index).to_owned();
+        let y = data.values.column(1);
         let ones = Array1::<f64>::ones(n);
         let zeros = Array1::<f64>::zeros(n);
         let c_tau = |location_scale: &GaussianLocationScaleFitResult| {
             joint_expectile_standardized_expectiles(
                 location_scale,
-                y.view(),
+                y,
                 ones.view(),
                 zeros.view(),
                 zeros.view(),
@@ -1484,32 +1461,10 @@ mod joint_expectile_scale_posterior_tests {
 #[cfg(test)]
 mod expectile_front_end_tests {
     use super::*;
+    use crate::inference::model_payload_builders::fit_formula_to_payload;
+    use gam_test_support::rng::TestRng;
 
     const CR_CAP: &str = "cubic regression spline reduced from k=8 to k=5";
-
-    /// `y = sin(3x) + (0.3 + 0.6x)·ε` on a covariate with 5 distinct values,
-    /// from a fixed LCG with Box–Muller, so `s(x, bs='cr', k=8)` is capped.
-    fn five_level_dataset(n: usize) -> Dataset {
-        let mut state: u64 = 0x1543_2026_0920_0007;
-        let mut unif = || {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (state >> 11) as f64 / (1u64 << 53) as f64
-        };
-        let rows = (0..n)
-            .map(|i| {
-                let x = (i % 5) as f64 / 4.0;
-                let u1 = 1.0 - unif();
-                let u2 = unif();
-                let z = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
-                let y = (3.0 * x).sin() + (0.3 + 0.6 * x) * z;
-                csv::StringRecord::from(vec![x.to_string(), y.to_string()])
-            })
-            .collect();
-        let headers = ["x", "y"].into_iter().map(String::from).collect();
-        gam_data::encode_recordswith_inferred_schema(headers, rows).expect("encode fixture")
-    }
 
     fn expectile_config(levels: &[f64]) -> FitConfig {
         FitConfig {
@@ -1519,71 +1474,36 @@ mod expectile_front_end_tests {
         }
     }
 
-    fn assert_cr_cap_reported(advisories: &[String], route: &str) {
-        assert!(
-            advisories.iter().any(|note| note.contains(CR_CAP)),
-            "{route}: the inner materialization's k cap must reach the caller, got {advisories:?}"
-        );
-    }
-
     /// The expectile drivers materialize their own inner Gaussian design, and
     /// what that materialization reports describes the fitted model. A capped
     /// `k` must reach the library caller and the saved payload alike, as it
     /// does for every other family (#1543).
     #[test]
     fn expectile_fits_report_the_inner_materialization_advisories() {
-        let data = five_level_dataset(200);
+        // Five distinct covariate values cap the smooth.
+        let mut rng = TestRng::new(1543);
+        let rows = (0..200).map(|i| {
+            let x = f64::from(i % 5) / 4.0;
+            [x, (3.0 * x).sin() + (0.3 + 0.6 * x) * rng.normal()]
+        });
+        let data = Dataset::from_rows(["x", "y"], rows);
         let formula = "y ~ s(x, bs='cr', k=8)";
-
-        let single = expectile_config(&[0.5]);
-        let library = fit_from_formula_with_notes(formula, &data, &single)
-            .expect("single-level expectile fit");
-        assert_cr_cap_reported(&library.inference_notes.advisories, "library, one level");
-        let payload = crate::inference::model_payload_builders::fit_formula_to_payload(
-            formula.to_string(),
-            &data,
-            &single,
-        )
-        .expect("single-level expectile payload");
-        assert_cr_cap_reported(&payload.inference_notes, "payload, one level");
-
-        let joint = expectile_config(&[0.25, 0.75]);
-        let library = fit_from_formula_with_notes(formula, &data, &joint)
-            .expect("joint expectile fit");
-        assert_cr_cap_reported(&library.inference_notes.advisories, "library, two levels");
-        let payload = crate::inference::model_payload_builders::fit_formula_to_payload(
-            formula.to_string(),
-            &data,
-            &joint,
-        )
-        .expect("joint expectile payload");
-        assert_cr_cap_reported(&payload.inference_notes, "payload, two levels");
-    }
-
-    /// `z = sin(3x₁)·cos(2x₂) + 0.3ε` on a scattered 2-D design, so the
-    /// default `s(x1, x2)` is a multivariate radial smooth whose adaptive start
-    /// is smaller than its fully provisioned basis.
-    fn scattered_surface_dataset(n: usize) -> Dataset {
-        let mut state: u64 = 0x4062_2026_0920_0011;
-        let mut unif = || {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (state >> 11) as f64 / (1u64 << 53) as f64
-        };
-        let rows = (0..n)
-            .map(|_| {
-                let x1 = unif();
-                let x2 = unif();
-                let u1 = 1.0 - unif();
-                let u2 = unif();
-                let e = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
-                let z = (3.0 * x1).sin() * (2.0 * x2).cos() + 0.3 * e;
-                csv::StringRecord::from(vec![x1.to_string(), x2.to_string(), z.to_string()])
-            })
-            .collect();
-        let headers = ["x1", "x2", "z"].into_iter().map(String::from).collect();
-        gam_data::encode_recordswith_inferred_schema(headers, rows).expect("encode fixture")
+        for levels in [&[0.5][..], &[0.25, 0.75]] {
+            let config = expectile_config(levels);
+            let library = fit_from_formula_with_notes(formula, &data, &config)
+                .expect("expectile fit")
+                .inference_notes
+                .advisories;
+            let payload = fit_formula_to_payload(formula.to_string(), &data, &config)
+                .expect("expectile payload")
+                .inference_notes;
+            for (route, notes) in [("library", library), ("payload", payload)] {
+                assert!(
+                    notes.iter().any(|note| note.contains(CR_CAP)),
+                    "{route}, levels {levels:?}: {notes:?}"
+                );
+            }
+        }
     }
 
     /// A one-level expectile fit is a standard fit, so the library and the
@@ -1591,7 +1511,13 @@ mod expectile_front_end_tests {
     /// and land on the same basis and coefficients (#4062).
     #[test]
     fn single_level_expectile_payload_matches_the_library_fit() {
-        let data = scattered_surface_dataset(200);
+        // `s(x1, x2)` is a radial smooth whose adaptive start is smaller than its whole basis.
+        let mut rng = TestRng::new(4062);
+        let rows = (0..200).map(|_| {
+            let (x1, x2) = (rng.unit(), rng.unit());
+            [x1, x2, (3.0 * x1).sin() * (2.0 * x2).cos() + 0.3 * rng.normal()]
+        });
+        let data = Dataset::from_rows(["x1", "x2", "z"], rows);
         let formula = "z ~ s(x1, x2)";
         let config = expectile_config(&[0.5]);
         let library = fit_from_formula_with_notes(formula, &data, &config)
@@ -1599,12 +1525,8 @@ mod expectile_front_end_tests {
         let FitResult::Standard(library) = library.result else {
             panic!("a one-level expectile fit is a standard fit");
         };
-        let payload = crate::inference::model_payload_builders::fit_formula_to_payload(
-            formula.to_string(),
-            &data,
-            &config,
-        )
-        .expect("expectile payload");
+        let payload = fit_formula_to_payload(formula.to_string(), &data, &config)
+            .expect("expectile payload");
         let saved = payload
             .fit_result
             .as_ref()
