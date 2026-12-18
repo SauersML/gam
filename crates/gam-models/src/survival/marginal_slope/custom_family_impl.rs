@@ -64,10 +64,7 @@ impl crate::custom_family::JeffreysThirdInformationDerivative for SurvivalMargin
             return Ok(None);
         }
         if self.composed() {
-            return self.row_composition(states)?.sweep(
-                &[u, v].map(JointAxis::Coefficients),
-                &BlockwiseFitOptions::default(),
-            );
+            return self.row_composition(states)?.sweep(&[u, v].map(JointAxis::Coefficients));
         }
         in_slope_frame!(self, P, Frame, {
             let kernel =
@@ -115,7 +112,7 @@ impl crate::custom_family::JeffreysCompletionOuterDerivatives for SurvivalMargin
             );
         let u = self.finite_flat_direction(states, u)?;
         kernel
-            .contracted_trace_hessian_along(weight, &vec![1.0; self.n], |row| {
+            .contracted_trace_hessian_along(weight, |row| {
                 Ok(RowDirections { pair: None, single: Some(kernel.jacobian_action(row, u)) })
             })
             .map(Some)
@@ -155,7 +152,7 @@ impl crate::custom_family::JeffreysCompletionOuterDerivatives for SurvivalMargin
         let u = self.finite_flat_direction(states, u)?;
         let w = self.finite_flat_direction(states, w)?;
         kernel
-            .contracted_trace_hessian_along(weight, &vec![1.0; self.n], |row| {
+            .contracted_trace_hessian_along(weight, |row| {
                 let pair = (kernel.jacobian_action(row, u), kernel.jacobian_action(row, w));
                 Ok(RowDirections { pair: Some(pair), single: None })
             })
@@ -181,7 +178,6 @@ impl SurvivalMarginalSlopeFamily {
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
         hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-        options: &BlockwiseFitOptions,
     ) -> Result<SurvivalMarginalSlopePsiWorkspace, String> {
         if specs.len() != block_states.len() {
             return Err(format!(
@@ -194,7 +190,6 @@ impl SurvivalMarginalSlopeFamily {
             self.clone(),
             block_states.to_vec(),
             hyper_layout.clone(),
-            options.clone(),
         )
     }
 }
@@ -313,19 +308,7 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
     }
 
     fn log_likelihood_only(&self, block_states: &[ParameterBlockState]) -> Result<f64, String> {
-        let options = BlockwiseFitOptions {
-            auto_outer_subsample: false,
-            ..BlockwiseFitOptions::default()
-        };
-        SurvivalMarginalSlopeFamily::log_likelihood_only_with_options(self, block_states, &options)
-    }
-
-    fn log_likelihood_only_with_options(
-        &self,
-        block_states: &[ParameterBlockState],
-        options: &BlockwiseFitOptions,
-    ) -> Result<f64, String> {
-        SurvivalMarginalSlopeFamily::log_likelihood_only_with_options(self, block_states, options)
+        self.log_likelihood(block_states)
     }
 
     fn has_explicit_joint_hessian(&self) -> bool {
@@ -384,22 +367,9 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
     ) -> Result<Option<Arc<dyn ExactNewtonJointHessianWorkspace>>, String> {
-        self.exact_newton_joint_hessian_workspace_with_options(
-            block_states,
-            specs,
-            &BlockwiseFitOptions::default(),
-        )
-    }
-
-    fn exact_newton_joint_hessian_workspace_with_options(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        options: &BlockwiseFitOptions,
-    ) -> Result<Option<Arc<dyn ExactNewtonJointHessianWorkspace>>, String> {
         if specs.len() != block_states.len() {
             return Err(format!(
-                "survival marginal-slope exact-Newton joint Hessian workspace with options: specs/block_states length mismatch {} vs {}",
+                "survival marginal-slope exact-Newton joint Hessian workspace: specs/block_states length mismatch {} vs {}",
                 specs.len(),
                 block_states.len()
             ));
@@ -417,15 +387,10 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
                     as Arc<dyn ExactNewtonJointHessianWorkspace>))
             });
         }
-        // The objective, gradient, Hessian and its products must read one row
-        // measure, or the inner Newton step is wrong. They all take it from
-        // `options`, so a row subsample is the caller's decision and is never
-        // installed here.
         Ok(Some(Arc::new(
             SurvivalMarginalSlopeExactNewtonJointHessianWorkspace::new(
                 self.clone(),
                 block_states.to_vec(),
-                options.clone(),
             )?,
         )))
     }
@@ -485,7 +450,6 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         if self.composed() {
             let terms = self.row_composition(block_states)?.axis_terms(
                 JointAxis::Coefficients(d_beta_flat),
-                &BlockwiseFitOptions::default(),
             )?;
             return Ok(terms.map(|(_, _, hessian)| hessian));
         }
@@ -520,7 +484,6 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         if self.composed() {
             let terms = self.row_composition(block_states)?.pair_terms(
                 [d_beta_u_flat, d_beta_v_flat].map(JointAxis::Coefficients),
-                &BlockwiseFitOptions::default(),
             )?;
             return Ok(terms.map(|(_, _, hessian)| hessian));
         }
@@ -554,7 +517,7 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         if self.composed() {
             return self
                 .row_composition(block_states)?
-                .sweep(&[], &BlockwiseFitOptions::default());
+                .sweep(&[]);
         }
         if !self.per_z_slope_active() {
             return in_slope_frame!(self, P, Frame, {
@@ -598,7 +561,6 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         if self.composed() {
             return self.row_composition(block_states)?.sweep(
                 &[JointAxis::Coefficients(d_beta_u_flat)],
-                &BlockwiseFitOptions::default(),
             );
         }
         let su = d_beta_u_flat.as_slice().ok_or("non-contiguous d_beta_u")?;
@@ -740,7 +702,7 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
         psi_index: usize,
     ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
-        self.psi_workspace(block_states, specs, hyper_layout, &BlockwiseFitOptions::default())?
+        self.psi_workspace(block_states, specs, hyper_layout)?
             .first_order_terms(psi_index)
     }
 
@@ -752,7 +714,7 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         psi_i: usize,
         psi_j: usize,
     ) -> Result<Option<ExactNewtonJointPsiSecondOrderTerms>, String> {
-        self.psi_workspace(block_states, specs, hyper_layout, &BlockwiseFitOptions::default())?
+        self.psi_workspace(block_states, specs, hyper_layout)?
             .second_order_terms(psi_i, psi_j)
     }
 
@@ -763,7 +725,7 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
         psi_index: usize,
     ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        self.psi_workspace(block_states, specs, hyper_layout, &BlockwiseFitOptions::default())?
+        self.psi_workspace(block_states, specs, hyper_layout)?
             .hessian_drifts(psi_index)
     }
 
@@ -775,7 +737,7 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         psi_index: usize,
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        self.psi_workspace(block_states, specs, hyper_layout, &BlockwiseFitOptions::default())?
+        self.psi_workspace(block_states, specs, hyper_layout)?
             .hessian_drift(psi_index, d_beta_flat)
     }
 
@@ -785,25 +747,10 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         specs: &[ParameterBlockSpec],
         hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
     ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
-        self.exact_newton_joint_psi_workspace_with_options(
-            block_states,
-            specs,
-            hyper_layout,
-            &BlockwiseFitOptions::default(),
-        )
-    }
-
-    fn exact_newton_joint_psi_workspace_with_options(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-        options: &BlockwiseFitOptions,
-    ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
         if self.per_z_slope_active() {
             return Ok(None);
         }
-        let workspace = self.psi_workspace(block_states, specs, hyper_layout, options)?;
+        let workspace = self.psi_workspace(block_states, specs, hyper_layout)?;
         Ok(Some(Arc::new(workspace)))
     }
 

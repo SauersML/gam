@@ -123,7 +123,7 @@ impl SurvivalMarginalSlopeFamily {
                 // the pullback of the mixed derivative.
                 composition
                     .row(row, 1)?
-                    .add_score(-1.0, &mixed, &mut sensitivity);
+                    .subtract_score(&mixed, &mut sensitivity);
                 Ok((row, sensitivity))
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -162,7 +162,7 @@ impl SurvivalMarginalSlopeFamily {
                     let mixed =
                         AnchoredStaticSlopeGeometry::row_primary_mixed_in_law(&primaries, &inputs)?;
                     for (mixed, node) in mixed.iter().zip(&mut sum) {
-                        zeta.add_score(-1.0, &Array1::from_vec(mixed.to_vec()), node);
+                        zeta.subtract_score(&Array1::from_vec(mixed.to_vec()), node);
                     }
                 }
                 Ok(sum)

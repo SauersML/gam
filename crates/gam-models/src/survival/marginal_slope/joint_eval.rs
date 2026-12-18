@@ -18,7 +18,7 @@ impl SurvivalMarginalSlopeFamily {
             }
             return self
                 .row_composition(block_states)?
-                .joint(&BlockwiseFitOptions::default());
+                .joint();
         }
         in_slope_frame!(self, P, Frame, {
             let kernel =
