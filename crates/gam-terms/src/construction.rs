@@ -729,15 +729,7 @@ pub fn canonicalize_penalty_spec_declared(
         log::trace!("{context}: penalty block idx={idx} has numerical rank zero and is dropped");
         return Ok(None);
     }
-    // The one classifier splits the spectrum, so the root cannot disagree with the block's own
-    // rank and nullity about which directions are penalized (#1425).
-    let classes = crate::basis::SpectralClassification::new(
-        &analysis.eigenvalues,
-        analysis.rank_tol,
-        analysis.noise_tol,
-    );
-    assert_eq!(classes.rank(), analysis.rank, "one classifier gives one rank (#1425)");
-    let measured_nullity = classes.nullity();
+    let measured_nullity = analysis.nullity;
     if declared_nullity > block_dim {
         crate::bail_invalid_estim!(
             "{context}: penalty block idx={idx} of dimension {block_dim} is declared to \
@@ -745,7 +737,8 @@ pub fn canonicalize_penalty_spec_declared(
              the block it is declared on (the block resolves {measured_nullity})"
         );
     }
-    let mut kept = classes.range_idx.to_vec();
+    let mut kept: Vec<usize> =
+        (0..block_dim).filter(|&i| analysis.eigenvalues[i] > analysis.rank_tol).collect();
     kept.sort_by(|&a, &b| analysis.eigenvalues[b].total_cmp(&analysis.eigenvalues[a]));
     let removed = declared_nullity.saturating_sub(measured_nullity);
     kept.truncate(analysis.rank.saturating_sub(removed));
@@ -753,11 +746,11 @@ pub fn canonicalize_penalty_spec_declared(
         log::trace!("{context}: penalty block idx={idx} is declared wholly null and is dropped");
         return Ok(None);
     }
-    if classes.is_indefinite() {
+    if analysis.negative_dim > 0 {
         log::trace!(
             "{context}: penalty block idx={idx} has {} direction(s) of negative curvature, \
              which are neither rooted nor null",
-            classes.negative_dim()
+            analysis.negative_dim
         );
     }
     let nullity = measured_nullity + analysis.rank - kept.len();

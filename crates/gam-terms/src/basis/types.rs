@@ -1408,9 +1408,8 @@ pub struct CanonicalPenaltyBlock {
     /// Directions of negative curvature, which belong neither to the range nor to the null space
     /// (#1425).
     pub negative_dim: usize,
+    /// The eigenvalues above it are those of the range.
     pub rank_tol: f64,
-    pub noise_tol: f64,
-    pub iszero: bool,
 }
 
 pub use gam_problem::PenaltyPsiDerivative;
