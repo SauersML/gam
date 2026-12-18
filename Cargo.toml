@@ -77,7 +77,6 @@ unwrap_used = "deny"
 # opt main; opt carries no other branch. Pinning the source commit makes the
 # line-search semantics reproducible.
 opt = { version = "=0.9.0", git = "https://github.com/SauersML/opt.git", rev = "6843eab1e2ad5560a347c96f88cbc1d10ed8a425" }
-cudarc = { version = "0.19.8", default-features = false, features = ["std", "driver", "runtime", "cublas", "fallback-dynamic-loading", "cuda-12000"] }
 
 [lints]
 workspace = true
@@ -90,7 +89,6 @@ gam-problem = { path = "crates/gam-problem", version = "=0.3.157" }
 gam-runtime = { path = "crates/gam-runtime", version = "=0.3.157" }
 gam-linalg = { path = "crates/gam-linalg", version = "=0.3.157" }
 gam-geometry = { path = "crates/gam-geometry", version = "=0.3.157" }
-gam-gpu = { path = "crates/gam-gpu", version = "=0.3.157" }
 gam-terms = { path = "crates/gam-terms", version = "=0.3.157" }
 gam-solve = { path = "crates/gam-solve", version = "=0.3.157" }
 gam-models = { path = "crates/gam-models", version = "=0.3.157" }
@@ -244,7 +242,7 @@ debug = false
 # slow macOS + Windows + aarch64 matrices entirely.
 #
 # This is a DEDICATED profile (not a change to `[profile.release]`) so the
-# CLI release binary (build-release-all.yml, disk-tight CUDA runner), the
+# CLI release binary (build-release-all.yml, disk-tight runner), the
 # nextest/test builds, benches, fuzz, and large_scale `--release` builds
 # all keep thin-LTO — only the shipped wheel pays the fat-LTO build cost.
 # Selected by pypi-wheels.yml via `--profile release-pypi`.

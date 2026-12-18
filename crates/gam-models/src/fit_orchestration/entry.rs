@@ -261,12 +261,6 @@ pub(super) fn materialize_resolved<'a>(
     config: &FitConfig,
     structural_only: bool,
 ) -> Result<MaterializedModel<'a>, WorkflowError> {
-    if config.gpu_policy == gam_gpu::GpuPolicy::Required {
-        gam_gpu::device_runtime::GpuRuntime::require().map_err(|error| {
-            WorkflowError::InvalidConfig { reason: error.to_string() }
-        })?;
-    }
-    gam_gpu::configure_global_policy(config.gpu_policy);
     let parsed = parse_formula(formula)?;
     check_smooths(&parsed, config)?;
     data.validate_fit_boundary(&fit_required_columns(&parsed, config)?)?;
@@ -626,30 +620,5 @@ mod unread_firth_and_family_refusal_tests {
         )
         .expect("the standard binomial route reads firth");
         assert!(matches!(firth.request, FitRequest::Standard(_)));
-    }
-}
-
-#[cfg(test)]
-mod required_device_tests {
-    use super::*;
-    use csv::StringRecord;
-    use gam_data::encode_recordswith_inferred_schema;
-
-    /// `gpu="required"` on a host without a device is refused before anything is
-    /// fitted, on every route.
-    #[test]
-    fn a_required_device_that_is_absent_refuses_the_fit() {
-        use gam_gpu::{GpuPolicy, device_runtime::GpuRuntime};
-        let headers = ["x", "y"].map(String::from).to_vec();
-        let rows = (0..60)
-            .map(|i| StringRecord::from(vec![i.to_string(), (i * 37 % 11).to_string()]))
-            .collect();
-        let data = encode_recordswith_inferred_schema(headers, rows).expect("encode");
-        if GpuRuntime::resolve(GpuPolicy::Auto).expect("device probe").is_none() {
-            let config = FitConfig { gpu_policy: GpuPolicy::Required, ..FitConfig::default() };
-            let refusal = materialize("y ~ s(x)", &data, &config).err().expect("no device");
-            assert!(matches!(refusal, WorkflowError::InvalidConfig { .. }), "{refusal}");
-            assert_eq!(gam_gpu::global_policy(), GpuPolicy::Auto);
-        }
     }
 }

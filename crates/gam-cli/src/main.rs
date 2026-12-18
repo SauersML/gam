@@ -124,11 +124,11 @@ pub(crate) use run_sample_generate_report::*;
 pub(crate) use run_fit_events::*;
 pub(crate) use smooth_warnings::*;
 
-fn main() {
+fn main() -> std::process::ExitCode {
     gam::init_parallelism();
     // Drive the whole command on the process worker pool, whose workers carry
     // the stack the fit drivers need (`gam::parallel::WORKER_STACK_SIZE`).
-    let code = match std::panic::catch_unwind(|| gam::parallel::install(run)) {
+    let code: u8 = match std::panic::catch_unwind(|| gam::parallel::install(run)) {
         Ok(Ok(())) => 0,
         Ok(Err(e)) => {
             cli_err!("error: {e}");
@@ -140,10 +140,7 @@ fn main() {
         // The default panic hook has already reported it.
         Err(_) => gam::ErrorCategory::Internal.exit_code(),
     };
-    // With CUDA loaded, a finished run could end in "double free or corruption (!prev)"
-    // while the libraries were torn down, and so with a failing exit code. The explicit
-    // exit was added against that.
-    std::process::exit(code.into())
+    code.into()
 }
 
 fn run() -> CliResult<()> {

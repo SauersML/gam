@@ -1,7 +1,4 @@
 //! Fits at one fixed smoothing parameter, checked against the equations they solve.
-//!
-//! On a host with a GPU the same calls take the device route, so the checks hold
-//! for both routes (#273).
 
 use gam::construction::canonicalize_penalty_spec;
 use gam::estimate::PenaltySpec;

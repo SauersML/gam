@@ -115,7 +115,7 @@ class RequirementTests(unittest.TestCase):
         requires = [
             "numpy>=1.26",
             'pandas>=2.0 ; extra == "pandas"',
-            "nvidia-cublas-cu12<13,>=12.0 ; (platform_system == 'Linux' and platform_machine == 'x86_64') and extra == 'cuda'",
+            "pywinpty<3,>=2.0 ; (platform_system == 'Windows' and platform_machine == 'AMD64') and extra == 'terminal'",
         ]
         self.assertEqual(wheel_smoke.runtime_requirements(requires), {"numpy"})
 

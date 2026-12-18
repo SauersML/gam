@@ -15,7 +15,7 @@ pub const LIBRARY_ROW_CHUNK_TARGET_BYTES: usize = 8 * 1024 * 1024;
 
 /// Rows per streamed `rows × cols` `f64` chunk: near the row-chunk target, at least 512 so a
 /// wide design still makes useful BLAS-3 progress per block, at most `n_rows`, and never zero
-/// because consumers stride by it. CPU and GPU kernels share this one rule (#2469, #2704).
+/// because consumers stride by it (#2469, #2704).
 pub fn byte_balanced_row_chunk(cols: usize, n_rows: usize) -> usize {
     const MIN_CHUNK_ROWS: usize = 512;
     let bytes_per_row = cols.max(1) * std::mem::size_of::<f64>();

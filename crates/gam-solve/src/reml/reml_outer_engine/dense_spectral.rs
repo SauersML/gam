@@ -998,17 +998,6 @@ impl HessianFactorization for DenseSpectralOperator {
         if n == 0 || p == 0 || rank == 0 {
             return h;
         }
-        // Issue #922: offload this n-dependent pass to the device pool when a
-        // GPU was probed and n·p² clears the dispatch floor. The result is the
-        // same f64 arithmetic (X·G then row-wise ‖·‖²), just relocated across
-        // every device via `scatter_batched`; any failure falls through to the
-        // faer CPU stream below so the REML criterion is byte-for-byte
-        // unchanged on machines without a GPU.
-        if let Some(gpu) =
-            gam_gpu::linalg_dispatch::try_fast_spectral_leverage_diagonal(x, self.g_factor.view())
-        {
-            return gpu;
-        }
         if let Some(energy) = x.structured_row_energy(self.g_factor.view()) {
             return energy;
         }

@@ -371,8 +371,6 @@ fn calibration_gap(x: &[f64], p_hat: &Array1<f64>, bins: usize) -> f64 {
 #[test]
 fn residual_block_recovers_beta_and_approaches_the_oracle_repair_value() {
     init_parallelism();
-    #[cfg(target_os = "macos")]
-    gam::gpu::configure_global_policy(gam::gpu::GpuPolicy::Off);
 
     let linear_oracle = linear_repair_oracle(&BETA);
     let nested_oracle = nested_gain_oracle(&BETA);
@@ -579,8 +577,6 @@ fn draw_skewed(n: usize, beta: &[f64; 2], alpha: &[f64], seed: u64) -> Sample {
 #[test]
 fn residual_block_anchors_on_a_declared_skewed_score_law() {
     init_parallelism();
-    #[cfg(target_os = "macos")]
-    gam::gpu::configure_global_policy(gam::gpu::GpuPolicy::Off);
 
     // The score's law is skewed, so the fit declares its finite law and the
     // block enters through the finite mixture of Gaussian drives.
@@ -636,8 +632,6 @@ fn residual_block_anchors_on_a_declared_skewed_score_law() {
 #[test]
 fn residual_block_shrinks_to_zero_when_the_features_carry_no_outcome_information() {
     init_parallelism();
-    #[cfg(target_os = "macos")]
-    gam::gpu::configure_global_policy(gam::gpu::GpuPolicy::Off);
 
     let null_beta = [0.0, 0.0];
     let train = draw(ROWS, &null_beta, 0x2924_0000_00FF);

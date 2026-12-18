@@ -82,7 +82,7 @@ mod rigid_row_admission_tests {
     }
 
     #[test]
-    fn scalar_gpu_admission_witnesses_match_cpu_signed_margin_domain() {
+    fn row_admission_takes_a_saturated_margin_and_refuses_a_non_finite_one() {
         for primaries in [[f64::NAN, 0.0, 1.0, 0.0], [0.0, f64::INFINITY, 1.0, 0.0]] {
             let error = admit(primaries, &inputs(1.0, 0.0))
                 .expect_err("active non-finite signed margin must be rejected");

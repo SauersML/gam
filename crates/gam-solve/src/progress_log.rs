@@ -137,8 +137,4 @@ pub fn init_logging_at(level: LevelFilter) {
             "[log] a logging backend was already installed; re-applied max level {level} only"
         );
     }
-    // Log the GPU backend inventory once at startup so the "are GPUs being
-    // used?" answer is visible at the top of the log, before any solver
-    // dispatch site lazily checks for device support.
-    gam_gpu::log_backend_inventory_once();
 }

@@ -112,8 +112,6 @@ pub struct FitRequestConfigDocument {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frailty_sd: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub gpu: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub group_metadata: Option<BTreeMap<String, JsonValue>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hazard_loading: Option<String>,

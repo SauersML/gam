@@ -14,8 +14,6 @@ fn mean(values: &[f64]) -> f64 {
 
 #[test]
 fn survival_marginal_slope_pc_duchon_production_shape_fit_converges() {
-    #[cfg(target_os = "macos")]
-    gam::gpu::configure_global_policy(gam::gpu::GpuPolicy::Off);
     let mut rng = TestRng::new(0xA0B10B);
     let [mut a, mut b, mut c, mut sex, mut z, mut entry, mut exit] =
         [const { Vec::new() }; 7];

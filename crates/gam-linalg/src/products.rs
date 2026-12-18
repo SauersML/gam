@@ -9,7 +9,6 @@ use crate::faer_ndarray::{
     FaerArrayView, array1_to_col_matmut, array2_to_matmut, in_nested_parallel_region,
     pool_parallelism,
 };
-use crate::gpu_hook::gpu_dispatch;
 use faer::linalg::matmul::matmul;
 use faer::linalg::matmul::triangular::{BlockStructure, matmul as triangular_matmul};
 use faer::{Accum, MatRef, Par};
@@ -326,9 +325,6 @@ pub fn fast_ab<S1: Data<Elem = f64>, S2: Data<Elem = f64>>(
     a: &ArrayBase<S1, Ix2>,
     b: &ArrayBase<S2, Ix2>,
 ) -> Array2<f64> {
-    if let Some(out) = gpu_dispatch().and_then(|d| d.try_fast_ab(a.view(), b.view())) {
-        return out;
-    }
     let mut out = Array2::zeros((a.nrows(), b.ncols()));
     fast_ab_into(a, b, &mut out);
     out
@@ -523,9 +519,6 @@ pub fn fast_atb<S1: Data<Elem = f64>, S2: Data<Elem = f64>>(
     a: &ArrayBase<S1, Ix2>,
     b: &ArrayBase<S2, Ix2>,
 ) -> Array2<f64> {
-    if let Some(out) = gpu_dispatch().and_then(|d| d.try_fast_atb(a.view(), b.view())) {
-        return out;
-    }
     fast_atb_with_parallelism(a, b, pool_parallelism())
 }
 
@@ -546,12 +539,6 @@ pub fn fast_xt_diag_x<S1: Data<Elem = f64>, S2: Data<Elem = f64>>(
     x: &ArrayBase<S1, Ix2>,
     w: &ArrayBase<S2, Ix1>,
 ) -> Array2<f64> {
-    if let Some(mut out) = gpu_dispatch().and_then(|d| d.try_fast_xt_diag_x(x.view(), w.view())) {
-        // The device rounds the two triangles separately; callers rely on an
-        // exactly symmetric result (`roundoff::SymmetricAssembly::Mirrored`).
-        crate::matrix::symmetrize_in_place(&mut out);
-        return out;
-    }
     fast_xt_diag_x_with_parallelism(x, w, pool_parallelism())
 }
 
@@ -585,11 +572,6 @@ pub fn fast_xt_diag_y<S1: Data<Elem = f64>, S2: Data<Elem = f64>, S3: Data<Elem 
     w: &ArrayBase<S2, Ix1>,
     y: &ArrayBase<S3, Ix2>,
 ) -> Array2<f64> {
-    if let Some(out) =
-        gpu_dispatch().and_then(|d| d.try_fast_xt_diag_y(x.view(), w.view(), y.view()))
-    {
-        return out;
-    }
     RowContraction::cross(x.view(), Some(w.view()), y.view()).compute(pool_parallelism())
 }
 
@@ -609,11 +591,6 @@ pub fn fast_joint_hessian_2x2<
     w_ab: &ArrayBase<S4, Ix1>,
     w_bb: &ArrayBase<S5, Ix1>,
 ) -> Array2<f64> {
-    if let Some(out) = gpu_dispatch().and_then(|d| {
-        d.try_fast_joint_hessian_2x2(x_a.view(), x_b.view(), w_aa.view(), w_ab.view(), w_bb.view())
-    }) {
-        return out;
-    }
     let par = pool_parallelism();
     let a = x_a.ncols();
     let total = a + x_b.ncols();

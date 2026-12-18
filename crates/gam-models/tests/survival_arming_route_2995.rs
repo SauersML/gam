@@ -71,8 +71,6 @@ fn initialize() {
             .build_global()
             .expect("initialize the worker pool");
     });
-    #[cfg(target_os = "macos")]
-    gam_gpu::configure_global_policy(gam_gpu::GpuPolicy::Off);
 }
 
 /// Event time from `Φ(−η(T)) = u`, `η = q(t, x)·√(1 + b²) + b·z` with the

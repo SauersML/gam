@@ -50,8 +50,6 @@ fn chosen_scale(spec: &TermCollectionSpec) -> f64 {
 
 #[test]
 fn survival_marginal_slope_auto_matern_slope_centers12_converges() {
-    #[cfg(target_os = "macos")]
-    gam::gpu::configure_global_policy(gam::gpu::GpuPolicy::Off);
     let surface = "matern(a, b, centers=12)";
     let settings = FitConfig {
         survival_likelihood: Some("marginal-slope".to_string()),

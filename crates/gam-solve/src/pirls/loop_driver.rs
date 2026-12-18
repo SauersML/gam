@@ -415,8 +415,8 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
 
     let likelihood = &config.likelihood;
     // Resolve family and scalar ownership once at the fit boundary. This makes
-    // malformed family/metadata pairs fail before either the CPU or GPU path
-    // can interpret an absent scalar as a unit value.
+    // malformed family/metadata pairs fail before anything can interpret an
+    // absent scalar as a unit value.
     let resolved_likelihood_scale = likelihood
         .resolved_scale()
         .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;

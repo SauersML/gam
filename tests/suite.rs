@@ -13,8 +13,6 @@ mod basis_smooth;
 #[cfg(test)]
 mod common;
 #[cfg(test)]
-mod device;
-#[cfg(test)]
 mod glm;
 #[cfg(test)]
 mod identifiability;

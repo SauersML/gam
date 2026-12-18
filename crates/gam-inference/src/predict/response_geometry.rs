@@ -160,7 +160,7 @@ fn unsupported_request_fields(
         .filter(|(field, value)| match (field.as_str(), value) {
             (_, Value::Null | Value::Bool(false)) => false,
             ("family", Value::String(family)) => !family.eq_ignore_ascii_case("auto"),
-            (field, _) => !["weights", "gpu", "training_table_kind"].contains(&field),
+            (field, _) => !["weights", "training_table_kind"].contains(&field),
         })
         .map(|(field, _)| match field.as_str() {
             "ctn_stage1" | "frozen_ctn" => "transformation_normal_stage1",

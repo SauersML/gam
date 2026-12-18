@@ -106,9 +106,6 @@ fn dataset(law: &DeclaredLatentLaw) -> (gam_data::EncodedDataset, usize) {
 
 #[test]
 fn anchored_survival_marginal_slope_fit_runs_on_default_worker_stacks_2967() {
-    #[cfg(target_os = "macos")]
-    gam_gpu::configure_global_policy(gam_gpu::GpuPolicy::Off);
-
     let law = skewed_law();
     let (data, events) = dataset(&law);
     let config = FitConfig {

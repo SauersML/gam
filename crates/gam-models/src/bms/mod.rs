@@ -2096,7 +2096,7 @@ impl LatentZConditionalCalibration {
         j_zeta: ArrayView2<'_, f64>,
         vb: ArrayView2<'_, f64>,
     ) -> Result<Array2<f64>, String> {
-        // G = Sᵀ·J (p_β × dim θ₁) via the SIMD/GPU-routed cross product.
+        // G = Sᵀ·J (p_β × dim θ₁).
         let g = gam_linalg::faer_ndarray::fast_atb(&score_zeta_sensitivity, &j_zeta);
         // Vb·G = H_β⁻¹·G (vb is the naive reduced-frame covariance the fit
         // already produced — reused, never recomputed).

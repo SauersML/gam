@@ -225,9 +225,6 @@ pub(crate) fn resolve_fit_request_config(
     if let Some(flag) = json_config.firth {
         fit_config.firth = flag;
     }
-    if let Some(raw_gpu) = json_config.gpu {
-        fit_config.gpu_policy = parse_gpu_policy(&raw_gpu)?;
-    }
     fit_config.frailty = parse_json_frailty_spec(
         json_config.frailty_kind,
         json_config.frailty_sd,
@@ -341,15 +338,6 @@ fn nonempty_group_metadata(metadata: GroupMetadata) -> Option<GroupMetadata> {
     } else {
         Some(metadata)
     }
-}
-
-fn parse_gpu_policy(raw_gpu: &str) -> Result<gam_gpu::GpuPolicy, String> {
-    gam_gpu::GpuPolicy::parse(raw_gpu).ok_or_else(|| {
-        format!(
-            "invalid gpu policy '{}'; supported values are auto, off, required",
-            raw_gpu
-        )
-    })
 }
 
 #[cfg(test)]
@@ -587,17 +575,6 @@ mod tests {
                 json: json!({
                     "firth": true,
                     "family": "transformation-normal"
-                }),
-            },
-            ParityCase {
-                name: "gpu policy toggle",
-                cli: {
-                    let mut input = base_cli();
-                    input.gpu_policy = gam_gpu::GpuPolicy::Off;
-                    input
-                },
-                json: json!({
-                    "gpu": "off"
                 }),
             },
             ParityCase {

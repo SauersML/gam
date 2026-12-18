@@ -76,11 +76,6 @@ Issues = "https://github.com/SauersML/gam/issues"
 Changelog = "https://gamfit.readthedocs.io/en/latest/changelog/"
 
 [project.optional-dependencies]
-cuda = [
-  "nvidia-cublas-cu12>=12.0,<13; platform_system == 'Linux' and platform_machine == 'x86_64'",
-  "nvidia-cuda-nvrtc-cu12>=12.0,<13; platform_system == 'Linux' and platform_machine == 'x86_64'",
-  "nvidia-cuda-runtime-cu12>=12.0,<13; platform_system == 'Linux' and platform_machine == 'x86_64'",
-]
 pandas = ["pandas>=2.0"]
 plot = ["matplotlib>=3.8"]
 sklearn = ["scikit-learn>=1.6"]

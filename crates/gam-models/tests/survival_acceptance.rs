@@ -1,6 +1,5 @@
 //! Public survival fitting acceptance at the crate that owns the estimator.
-//! The mathematical inference registrations match the public facade's startup;
-//! the CPU lane does not require a GPU dispatch registration.
+//! The mathematical inference registrations match the public facade's startup.
 
 use gam_data::EncodedDataset;
 use gam_models::inference::model::FittedModel;
@@ -55,8 +54,6 @@ fn initialize_cpu_fitting() {
 fn install() {
     initialize_cpu_fitting();
     gam_runtime::test_support::install_diagnostic_logger();
-    #[cfg(target_os = "macos")]
-    gam_gpu::configure_global_policy(gam_gpu::GpuPolicy::Off);
 }
 
 /// The plug-in prediction for each row, at its own time or at each of `times`.

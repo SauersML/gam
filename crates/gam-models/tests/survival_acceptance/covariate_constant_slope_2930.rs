@@ -132,8 +132,6 @@ fn fit_and_report(
 fn covariate_constant_slope_survival_fit_passes_seed_validation_2930() {
     super::initialize_cpu_fitting();
     gam_runtime::test_support::install_diagnostic_logger();
-    #[cfg(target_os = "macos")]
-    gam_gpu::configure_global_policy(gam_gpu::GpuPolicy::Off);
 
     let data = minimal_dataset(800, 0x2930_0000_0001);
     let config = constant_slope_config();
@@ -177,8 +175,6 @@ fn separated_dataset(n: usize, seed: u64) -> gam_data::EncodedDataset {
 fn separated_frozen_score_fit_reaches_its_finite_mode_3467() {
     super::initialize_cpu_fitting();
     gam_runtime::test_support::install_diagnostic_logger();
-    #[cfg(target_os = "macos")]
-    gam_gpu::configure_global_policy(gam_gpu::GpuPolicy::Off);
 
     let data = separated_dataset(400, 0x3467_0000_0001);
     let slope = fit_and_report(
@@ -200,8 +196,6 @@ fn covariate_constant_slope_learned_sigma_is_refused_by_name_2945() {
 
     super::initialize_cpu_fitting();
     gam_runtime::test_support::install_diagnostic_logger();
-    #[cfg(target_os = "macos")]
-    gam_gpu::configure_global_policy(gam_gpu::GpuPolicy::Off);
 
     let data = minimal_dataset(800, 0x2930_0000_0001);
     let config = FitConfig {
@@ -539,8 +533,6 @@ fn column_resolved(grade: &HessianColumnGrade) -> bool {
 fn covariate_constant_slope_derivatives_differentiate_the_value_criterion_2930() {
     super::initialize_cpu_fitting();
     gam_runtime::test_support::install_diagnostic_logger();
-    #[cfg(target_os = "macos")]
-    gam_gpu::configure_global_policy(gam_gpu::GpuPolicy::Off);
 
     let rows = 800;
     let data = minimal_dataset(rows, 0x2930_0000_0001);

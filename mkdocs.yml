@@ -143,7 +143,7 @@ nav:
     - Python API: api-reference.md
     - Rust: rust-library-surface.md
     - Errors: exceptions.md
-    - Threads and GPUs: performance.md
+    - Threads and speed: performance.md
     - Speed against mgcv and pyGAM: benchmarks.md
     - Accuracy against mgcv: accuracy.md
   - Changelog: changelog.md

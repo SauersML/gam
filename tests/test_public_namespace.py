@@ -36,7 +36,6 @@ TOP_LEVEL = {
 }
 
 SUBMODULES = {
-    "cuda",
     "errors",
     "inference",
     "manifolds",

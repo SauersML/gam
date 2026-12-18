@@ -8,8 +8,6 @@ use gam::{FitConfig, FitResult, fit_from_formula};
 
 /// The settings for a slope with these terms.
 pub(crate) fn settings(slope: &str) -> FitConfig {
-    #[cfg(target_os = "macos")]
-    gam::gpu::configure_global_policy(gam::gpu::GpuPolicy::Off);
     FitConfig {
         z_column: Some("z".to_string()),
         slope_formula: Some(slope.to_string()),

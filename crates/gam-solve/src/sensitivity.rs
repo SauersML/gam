@@ -24,7 +24,7 @@
 //! `−H⁻¹ ∂g/∂t`; the smoothing correction reads `∂β̂/∂ρ` from it.
 //!
 //! What is deliberately NOT folded in: the matrix-free `hop.solve_multi`
-//! (PCG/GPU) and the constrained kernel `K_T = K_S − K_S Aᵀ(A K_S Aᵀ)⁻¹A K_S`.
+//! (PCG) and the constrained kernel `K_T = K_S − K_S Aᵀ(A K_S Aᵀ)⁻¹A K_S`.
 //! Those are distinct inverse
 //! *representations*, not duplicate spellings of the same factored inverse —
 //! routing them through here would regress performance and couple unrelated

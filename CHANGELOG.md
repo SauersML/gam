@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **gam no longer uses graphics cards.** The setting `gpu`, the extra `gamfit[cuda]`, `gamfit.cuda` with
+  `cuda_diagnostics()` and `cuda_subprocess_env()`, the `cuda_diagnostics` of `gamfit.build_info()` and the
+  crate `gam-gpu` are gone. Fits run on the processor: take `gpu` out of your `config`. On four processor
+  threads the operations a card could take over were at most 51% of the time of a fit, in one yes/no fit with
+  2,000 columns, and between 2% and 40% in every other kind. No fit was ever timed on a card.
 - **The errors of a yes/no marginal slope belong to the length scale it ended on.** When the score depends on the
   covariates, the errors carry what its standardisation adds. That part was computed on the columns the search
   for a length scale had started from. It now uses those of the finished fit. Fits without such a search are
@@ -20,9 +25,6 @@
   the one before a search over length scales, only say where the next search starts. They still corrected their
   criterion for the shape of the posterior, and the result was thrown away. For a yes/no answer with 3,000
   rows and 120 columns one step of that took 85 seconds.
-- **The rows of a survival marginal slope are always computed on the processor.** A graphics card could save at
-  most 2% of such a fit. The matrix products still use one, and `config={"gpu": "required"}` no longer
-  refuses a survival slope that varies along follow-up or has a declared law of the score.
 - **Rust: a custom family has far fewer methods, and the curvature's derivatives have eight instead of
   fifteen.** A `CustomFamily` with coupled blocks supplies its joint Hessian or its fit is refused by name:
   `exact_newton_joint_hessian` no longer defaults to a matrix without the terms between blocks, and the marker

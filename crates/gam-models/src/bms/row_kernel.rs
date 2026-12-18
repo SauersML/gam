@@ -401,72 +401,6 @@ impl RowKernel<2> for BernoulliRigidRowKernel {
     }
 }
 
-/// Whole-design GPU dispatch for the rigid `Xᵀ diag(w) X` joint Hessian.
-///
-/// `Ok(None)` is reserved for structural or policy decisions made before CUDA
-/// execution: either design is not materialized dense, no runtime exists, or
-/// the workload is below the device floor. Once `route_through_gpu` admits the
-/// operation, a missing result from the current optional `gam-gpu` API is a
-/// contextual `Err`; it never selects the CPU algorithm.
-#[inline]
-fn rigid_joint_hessian_on_gpu(
-    marginal_design: &gam_linalg::matrix::DesignMatrix,
-    slope_design: &gam_linalg::matrix::DesignMatrix,
-    row_hessians: &[[[f64; 2]; 2]],
-) -> Result<Option<Array2<f64>>, String> {
-    let Some(x_full) = marginal_design.as_dense_ref() else {
-        return Ok(None);
-    };
-    let Some(g_full) = slope_design.as_dense_ref() else {
-        return Ok(None);
-    };
-    let rows = x_full.nrows();
-    let slope_rows = g_full.nrows();
-    if rows != slope_rows || rows != row_hessians.len() {
-        return Err(format!(
-            "BMS rigid joint-Hessian dimensions disagree: marginal_rows={rows}, \
-             slope_rows={slope_rows}, row_hessians={}",
-            row_hessians.len()
-        ));
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        Ok(None)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let marginal_cols = x_full.ncols();
-        let slope_cols = g_full.ncols();
-        let operation = gam_gpu::linalg_dispatch::DispatchOp::JointHessian2x2 {
-            n: rows,
-            pa: marginal_cols,
-            pb: slope_cols,
-        };
-        if gam_gpu::linalg_dispatch::route_through_gpu(operation).is_none() {
-            return Ok(None);
-        }
-
-        let w_mm: Array1<f64> = row_hessians.iter().map(|h| h[0][0]).collect();
-        let w_mg: Array1<f64> = row_hessians.iter().map(|h| h[0][1]).collect();
-        let w_gg: Array1<f64> = row_hessians.iter().map(|h| h[1][1]).collect();
-        require_selected_cuda_gram_result(
-            "rigid joint Hessian",
-            rows,
-            marginal_cols,
-            slope_cols,
-            gam_gpu::linalg_dispatch::try_fast_joint_hessian_2x2(
-                x_full.view(),
-                g_full.view(),
-                w_mm.view(),
-                w_mg.view(),
-                w_gg.view(),
-            ),
-        )
-        .map(Some)
-    }
-}
-
 impl BernoulliRigidRowKernel {
     /// Whether the dense passes apply. A sparse design keeps the row by row scatter, which
     /// reads its nonzeros alone.
@@ -485,15 +419,9 @@ impl BernoulliRigidRowKernel {
         marginal.iter().zip(&slope).map(|(&q, &b)| [q, b]).collect()
     }
 
-    /// `Σ_i J_iᵀ·M_i·J_i` for every row's matrix `M_i`, from the device in one dispatch when
-    /// its policy admits it.
+    /// `Σ_i J_iᵀ·M_i·J_i` for every row's matrix `M_i`.
     fn pull_back(&self, matrices: &[[[f64; 2]; 2]]) -> Result<Array2<f64>, String> {
         let family = &self.family;
-        if let Some(joint) =
-            rigid_joint_hessian_on_gpu(&family.marginal_design, &family.slope_design, matrices)?
-        {
-            return Ok(joint);
-        }
         let sum = fold_rows(
             matrices.len(),
             1,

@@ -14,7 +14,6 @@ workspace = true
 faer = "0.24.4"
 gam-data = { path = "../gam-data", version = "=0.3.157" }
 gam-geometry = { path = "../gam-geometry", version = "=0.3.157" }
-gam-gpu = { path = "../gam-gpu", version = "=0.3.157" }
 gam-custom-family = { path = "../gam-custom-family", version = "=0.3.157" }
 gam-linalg = { path = "../gam-linalg", version = "=0.3.157" }
 gam-math = { path = "../gam-math", version = "=0.3.157" }

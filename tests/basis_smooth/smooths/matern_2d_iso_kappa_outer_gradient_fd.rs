@@ -32,8 +32,6 @@
 use gam::{FitConfig, encode_recordswith_inferred_schema};
 
 fn init() {
-    #[cfg(target_os = "macos")]
-    gam::gpu::configure_global_policy(gam::gpu::GpuPolicy::Off);
     gam::init_parallelism();
 }
 
@@ -84,11 +82,6 @@ fn matern_2d_smooth_fits_ordinary_surface_full_outer_loop() {
         family: Some("gaussian".to_string()),
         // No outer_max_iter cap: run the FULL κ loop so the design-revision
         // skip path (the bug's trigger) is actually reached.
-        gpu_policy: if cfg!(target_os = "macos") {
-            gam::gpu::GpuPolicy::Off
-        } else {
-            gam::gpu::GpuPolicy::Auto
-        },
         ..FitConfig::default()
     };
 

@@ -56,7 +56,6 @@ def build_info() -> dict[str, Any]:
           commit's engine; None when ``commit`` is None.
         - ``model_payload_version`` (int): the saved-model format this engine
           writes. A model saved with a newer payload version is refused by name.
-        - ``cuda_diagnostics`` (dict).
 
         When the extension did not load, ``reason`` describes why.
 
@@ -259,7 +258,6 @@ def fit(
           ``"latent_measure": "gaussian"``.
         - ``"transformation-normal"``: ``transformation_normal_config``, the options of the
           response's basis, named as in :class:`CtnStage1`.
-        - ``gpu``: ``"auto"``, ``"off"`` or ``"required"``; see ``docs/performance.md``.
         - ``group_metadata``: a mapping that is saved with the model.
 
     Returns

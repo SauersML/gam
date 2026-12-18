@@ -17,8 +17,7 @@ some wheels and not others. This script guards both ends:
     pyproject.toml wrongly dropped fails the compile. ``--locked`` also proves
     the shipped Cargo.lock still describes the shipped workspace.
 
-    A module declared under a target ``cfg`` (gam-gpu's Linux-only ``calibration``)
-    is compiled on that target only, so its files count as read here.
+    A module declared under a target ``cfg`` is compiled on that target only, so its files count as read here.
 
 ``storage DIST_DIR``
     Before any upload: ask the index what the project already holds, add every

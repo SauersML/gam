@@ -708,15 +708,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cudarc"
-version = "0.19.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42310153e06cf4cd532901f7096beb27504d681736a29ee90728ae4e2d93b2a8"
-dependencies = [
- "libloading",
-]
-
-[[package]]
 name = "defer"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -953,7 +944,6 @@ dependencies = [
  "gam-data",
  "gam-event-history",
  "gam-geometry",
- "gam-gpu",
  "gam-inference",
  "gam-linalg",
  "gam-math",
@@ -1086,21 +1076,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gam-gpu"
-version = "0.3.157"
-dependencies = [
- "cudarc",
- "gam-linalg",
- "gam-runtime",
- "gam-workspace-hack",
- "libloading",
- "log",
- "ndarray",
- "serde",
- "tempfile",
-]
-
-[[package]]
 name = "gam-inference"
 version = "0.3.157"
 dependencies = [
@@ -1175,7 +1150,6 @@ dependencies = [
  "gam-custom-family",
  "gam-data",
  "gam-geometry",
- "gam-gpu",
  "gam-inference",
  "gam-linalg",
  "gam-linalg-test-support",
@@ -1272,7 +1246,6 @@ version = "0.3.157"
 dependencies = [
  "approx",
  "faer",
- "gam-gpu",
  "gam-linalg",
  "gam-linalg-test-support",
  "gam-math",
@@ -1774,16 +1747,6 @@ name = "libc"
 version = "0.2.189"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
-
-[[package]]
-name = "libloading"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "754ca22de805bb5744484a5b151a9e1a8e837d5dc232c2d7d8c2e3492edc8b60"
-dependencies = [
- "cfg-if",
- "windows-link",
-]
 
 [[package]]
 name = "libm"

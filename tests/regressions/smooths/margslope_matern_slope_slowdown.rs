@@ -124,9 +124,6 @@ fn resolved_auto_matern_scale(
 }
 
 fn fit_issue_case(centers: usize) {
-    #[cfg(target_os = "macos")]
-    gam::gpu::configure_global_policy(gam::gpu::GpuPolicy::Off);
-
     let data = build_dataset();
     let matern = format!("matern(PC1, PC2, centers={centers})");
     let formula = format!("event ~ {matern}");

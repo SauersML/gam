@@ -126,8 +126,6 @@ fn fit_config() -> FitConfig {
 fn a_saved_follow_up_varying_slope_replays_the_design_it_was_fitted_against_2765() {
     init_parallelism();
     gam_runtime::test_support::install_diagnostic_logger();
-    #[cfg(target_os = "macos")]
-    gam::gpu::configure_global_policy(gam::gpu::GpuPolicy::Off);
 
     let (data, times) = build_dataset();
     let cfg = fit_config();

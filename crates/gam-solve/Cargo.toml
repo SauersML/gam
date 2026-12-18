@@ -12,7 +12,6 @@ workspace = true
 
 [dependencies]
 faer = "0.24.4"
-gam-gpu = { path = "../gam-gpu", version = "=0.3.157" }
 gam-linalg = { path = "../gam-linalg", version = "=0.3.157" }
 gam-math = { path = "../gam-math", version = "=0.3.157" }
 gam-problem = { path = "../gam-problem", version = "=0.3.157" }

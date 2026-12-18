@@ -27,7 +27,6 @@ Everything else lives in a public submodule, imported on first access
 | `gamfit.manifolds` | Riemannian manifolds: exponential and logarithm maps, metrics, distances |
 | `gamfit.inference` | one precision shared by several fits |
 | `gamfit.response_geometry` | log-ratios, means and the curvature of responses on a manifold |
-| `gamfit.cuda` | CUDA runtime diagnostics |
 | `gamfit.sklearn` | scikit-learn integration (optional extra) |
 
 ## Entry points
@@ -47,10 +46,6 @@ Everything else lives in a public submodule, imported on first access
 ::: gamfit.validate_formula
 
 ::: gamfit.build_info
-
-::: gamfit.cuda.cuda_diagnostics
-
-::: gamfit.cuda.cuda_subprocess_env
 
 ## Fitted model
 

@@ -236,8 +236,6 @@ fn uncalibrated_marginal_x_slope() -> f64 {
 fn survival_marginal_slope_removes_the_conditional_latent_shift() {
     init_parallelism();
     gam_runtime::test_support::install_diagnostic_logger();
-    #[cfg(target_os = "macos")]
-    gam::gpu::configure_global_policy(gam::gpu::GpuPolicy::Off);
 
     let fixture = build_fixture();
     let shifted = fit_arm(&fixture, "z", None);

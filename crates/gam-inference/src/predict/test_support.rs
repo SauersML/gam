@@ -21,8 +21,7 @@ use ndarray::{Array1, Array2, array, s};
 /// stack of gam's own process pool (`gam_runtime::parallel::WORKER_STACK_SIZE`).
 const RAYON_WORKER_STACK_SIZE: usize = gam_runtime::parallel::WORKER_STACK_SIZE;
 
-/// The root crate's `gam::init_parallelism` without its CUDA GEMM dispatch hook,
-/// which lives in the root crate and is out of this crate's reach.
+/// What the root crate's `gam::init_parallelism` does, which is out of this crate's reach.
 /// The tests call engine functions directly rather than through
 /// `gam_runtime::parallel::install`, so their parallel work lands on rayon's
 /// global pool, which this builds with the process pool's worker stack. Only

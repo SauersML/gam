@@ -532,10 +532,6 @@ pub struct FitConfig {
     /// Enable Firth bias reduction for standard single-parameter families.
     pub firth: bool,
 
-    /// GPU backend selection policy. `Auto` uses supported device kernels for
-    /// large workloads, `Off` pins execution to CPU kernels, and `Required` fails
-    /// loudly when a requested GPU kernel has no compiled backend.
-    pub gpu_policy: gam_gpu::GpuPolicy,
 
     /// Optional per-group metadata supplied by the caller. Fitting ignores this
     /// field; saved-model builders pass it through so deployment consumers can
@@ -642,7 +638,6 @@ impl Default for FitConfig {
             scale_dimensions: false,
             spatial_optimization: SpatialLengthScaleOptimizationOptions::default(),
             firth: false,
-            gpu_policy: gam_gpu::GpuPolicy::Auto,
             group_metadata: None,
             training_table_kind: "unknown".to_string(),
             penalty_block_gamma_priors: Vec::new(),

@@ -162,11 +162,6 @@ pub(crate) fn core_saved_fit_result(
             reml_score,
             stable_penalty_term: summary.stable_penalty_term,
             penalized_objective,
-            // A fit reconstructed from a saved-model summary performed no device
-            // (GPU) execution in this process — it was deserialized from disk —
-            // so the device-use flag is false. `SavedFitSummary` does not persist
-            // this field; it is a property of the original fit run, not the saved
-            // artifact.
             outer_iterations: summary.iterations,
             // Saved reconstruction obeys the same strict inner convergence
             // authority as live assembly. A stalled/exhausted status remains a

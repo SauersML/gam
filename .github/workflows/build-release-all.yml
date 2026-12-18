@@ -137,12 +137,6 @@ jobs:
           fi
           echo "RUSTC_WRAPPER=$RUSTC_WRAPPER" >> "$GITHUB_ENV"
 
-      - name: Install NVIDIA CUDA Toolkit
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
-        uses: Jimver/cuda-toolkit@v0.2.21
-        with:
-          cuda: '12.2.2'
-
       - name: Cache dependencies
         uses: Swatinem/rust-cache@v2
         with:
@@ -232,8 +226,7 @@ jobs:
         with:
           tag_name: ${{ steps.tag.outputs.release_tag }}
           name: Release ${{ steps.tag.outputs.release_tag }}
-          # Only the platform archives. download-artifact pulls every artifact of the run, including the CUDA
-          # toolkit's installer log, and a bare **/* published cuda-installer.log beside the binaries.
+          # Only the platform archives: download-artifact pulls every artifact of the run.
           files: |
             release-artifacts/**/gam-*.tar.gz
             release-artifacts/**/gam-*.zip

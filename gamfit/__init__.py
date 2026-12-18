@@ -17,8 +17,7 @@ attribute access:
 - ``gamfit.reml`` -- array-level REML / ridge primitives
 - ``gamfit.topology`` -- choice between topologies
 - ``gamfit.manifolds`` -- Riemannian manifolds: exponential and logarithm maps
-- ``gamfit.inference``, ``gamfit.response_geometry``, ``gamfit.cuda``,
-  ``gamfit.sklearn``
+- ``gamfit.inference``, ``gamfit.response_geometry``, ``gamfit.sklearn``
 
 Quick start::
 
@@ -78,7 +77,6 @@ __all__ = [
 # import scikit-learn.
 _SUBMODULES = frozenset(
     {
-        "cuda",
         "errors",
         "inference",
         "manifolds",
@@ -95,7 +93,6 @@ _SUBMODULES = frozenset(
 if _TYPE_CHECKING:
     __version__: str
     from . import (
-        cuda,
         errors,
         inference,
         manifolds,

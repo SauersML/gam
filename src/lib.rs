@@ -39,7 +39,6 @@
 //! - [`terms`] — formula terms, basis construction, smooth specs
 //! - [`inference`] — prediction, posterior sampling, diagnostics
 //! - [`linalg`] — faer ↔ ndarray bridges + numerics helpers
-//! - [`gpu`] — runtime CUDA dispatch for hot linear algebra paths
 
 #![warn(missing_docs)]
 
@@ -55,21 +54,17 @@ pub mod getting_started {
     pub use crate::fit_from_formula;
 }
 
-/// Register the engine's cross-crate hooks (GPU dispatch, the higher-order
-/// LAML corrector). Idempotent: only the first call has effect.
-/// [`fit_from_formula`], [`fit_from_formula_with_notes`] and [`fit_model`] do
-/// this themselves. A program that calls lower-level fits calls this first.
+/// Keep ndarray's dense products on the calling pool worker instead of `matrixmultiply`'s own
+/// thread tree ([`parallel::confine_matrixmultiply_to_the_pool`]), which a `fork()`ed child could
+/// not use. That has to happen before the process's first product. [`fit_from_formula`],
+/// [`fit_from_formula_with_notes`] and [`fit_model`] do it themselves; a program that calls
+/// lower-level fits calls this first.
 ///
-/// Parallelism needs no setup. Every entry point runs its computation on the
+/// The degree of parallelism needs no setup. Every entry point runs its computation on the
 /// process's own worker pool through [`parallel::install`], which builds the
 /// pool on first use — sized by `RAYON_NUM_THREADS` when set, otherwise by the
 /// available parallelism — and builds a fresh one in a `fork()`ed child. gam
 /// never builds rayon's global pool, which a forked child could not rebuild.
-/// It also keeps ndarray's dense products on the calling pool worker instead of
-/// `matrixmultiply`'s own thread tree
-/// ([`parallel::confine_matrixmultiply_to_the_pool`]), which a forked child
-/// could not use either; that has to happen before the process's first
-/// product, so it is done here, first.
 ///
 /// faer's process-global parallelism is deliberately left alone (#2627). gam's
 /// factorizations and products pass their degree to faer per call
@@ -78,12 +73,6 @@ pub mod getting_started {
 /// policy another faer user in the process would inherit.
 pub fn init_parallelism() {
     parallel::confine_matrixmultiply_to_the_pool();
-    static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| {
-        gam_linalg::gpu_hook::register_gpu_dispatch(Box::new(
-            crate::gpu::linalg_dispatch::CudaGemmDispatch,
-        ));
-    });
 }
 
 /// Fit `formula` on `data`.
@@ -112,23 +101,7 @@ pub fn fit_model(request: FitRequest<'_>) -> Result<FitResult, WorkflowError> {
     gam_models::fit_orchestration::fit_model(request)
 }
 
-#[cfg(test)]
-mod gpu_dispatch_tests {
-    #[test]
-    fn a_fit_registers_the_gpu_dispatch() {
-        let rows = (0..20)
-            .map(|i| csv::StringRecord::from(vec![i.to_string(), (i * i % 7).to_string()]))
-            .collect();
-        let headers = vec!["x".to_string(), "y".to_string()];
-        let data = crate::encode_recordswith_inferred_schema(headers, rows).expect("the data");
-        let fit = crate::fit_from_formula("y ~ x", &data, &crate::FitConfig::default());
-        assert!(fit.is_ok());
-        assert!(gam_linalg::gpu_hook::gpu_dispatch().is_some());
-    }
-}
-
 pub use gam_geometry as geometry;
-pub use gam_gpu as gpu;
 pub use gam_inference as inference;
 pub use gam_linalg as linalg;
 pub use gam_models as families;

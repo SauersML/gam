@@ -325,8 +325,7 @@ impl WahbaBasis {
         complete_harmonics: ArrayView2<'_, f64>,
     ) -> Array2<f64> {
         let low = complete_harmonics.select(Axis(1), &self.harmonics);
-        // With 200 centers and 100,000 rows this product is most of the build. `fast_ab` gives a
-        // large one to the graphics card.
+        // With 200 centers and 100,000 rows this product is most of the build.
         let mut smooth = fast_ab(&kernel, &self.kernel_basis);
         smooth -= &low.dot(&self.projection);
         let mut out = Array2::<f64>::zeros((kernel.nrows(), smooth.ncols() + low.ncols()));

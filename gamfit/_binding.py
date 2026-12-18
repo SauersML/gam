@@ -5,8 +5,6 @@ import logging
 from functools import lru_cache
 from typing import TYPE_CHECKING, cast
 
-from .cuda import cuda_diagnostics, load_cuda_libraries
-
 if TYPE_CHECKING:
     from ._rust_module import RustModule
 
@@ -53,7 +51,6 @@ def rust_module() -> RustModule:
 
 @lru_cache(maxsize=1)
 def _load_rust_module() -> RustModule:
-    load_cuda_libraries()
     try:
         module = importlib.import_module("gamfit._rust")
     except ImportError as exc:  # pragma: no cover - import environment specific
@@ -76,6 +73,5 @@ def extension_status() -> dict[str, object]:
     return {
         "available": True,
         "module": "gamfit._rust",
-        "cuda_diagnostics": cuda_diagnostics(),
         **dict(build_info),
     }

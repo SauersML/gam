@@ -37,17 +37,11 @@ fn dataset(rows: usize) -> gam::inference::data::EncodedDataset {
 fn fit(rows: usize, centers: usize, extra: &str, slope_extra: &str) -> usize {
     init_parallelism();
     let duchon = format!("duchon(PC1, PC2, PC3, centers={centers}, order=1)");
-    let gpu_policy = if cfg!(target_os = "macos") {
-        gam::gpu::GpuPolicy::Off
-    } else {
-        gam::gpu::GpuPolicy::Auto
-    };
     let config = FitConfig {
         survival_likelihood: Some("marginal-slope".to_string()),
         z_column: Some("prs".to_string()),
         slope_formula: Some(format!("{duchon}{slope_extra}")),
         baseline_target: "linear".to_string(),
-        gpu_policy,
         ..FitConfig::default()
     };
     let formula = format!("Surv(entry_age, exit_age, event) ~ {duchon}{extra}");
