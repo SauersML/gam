@@ -4,7 +4,7 @@
 
 #![cfg(test)]
 
-use ndarray::{Array2, ArrayView2};
+use ndarray::Array2;
 
 use super::*;
 
@@ -43,8 +43,8 @@ fn frozen_aniso_fixture() -> DuchonBasisSpec {
     build_duchon_basis(data.view(), &spec).expect("cold base build").spec
 }
 
-fn fixture_centers(spec: &DuchonBasisSpec) -> Array2<f64> {
-    spec.center_strategy.centers().expect("a built smooth has its centers").clone()
+fn fixture_centers(spec: &DuchonBasisSpec) -> &Array2<f64> {
+    spec.center_strategy.centers().expect("a built smooth has its centers")
 }
 
 /// Move the RAW per-axis coordinate `ψ_a` by `h` and re-encode the spec.
@@ -70,20 +70,6 @@ fn shift_raw_psi(spec: &DuchonBasisSpec, axis: usize, h: f64) -> DuchonBasisSpec
             .collect(),
     );
     out
-}
-
-fn frozen_chart(centers: ArrayView2<'_, f64>, spec: &DuchonBasisSpec) -> Array2<f64> {
-    let order = spec.nullspace_order;
-    let mut z = duchon_side_conditions(centers, order)
-        .expect("kernel constraint nullspace");
-    if let Some(v) = spec.radial_reparam.as_ref() {
-        z = z.dot(v);
-    }
-    z
-}
-
-fn frozen_transform(spec: &DuchonBasisSpec) -> Option<Array2<f64>> {
-    spec.identifiability.chart().cloned()
 }
 
 fn relative_gap(analytic: &Array2<f64>, reference: &Array2<f64>) -> f64 {
@@ -165,14 +151,15 @@ fn duchon_native_penalty_axis_psi_matches_a_central_difference_of_the_value_2735
     let spec = frozen_aniso_fixture();
     let centers = fixture_centers(&spec);
     let dim = centers.ncols();
-    let transform = frozen_transform(&spec);
-    let z = frozen_chart(centers.view(), &spec);
+    let transform = spec.identifiability.chart();
     let order = spec.nullspace_order;
+    let free = duchon_side_conditions(centers.view(), order).expect("the side conditions");
+    let z = duchon_frozen_radial_chart(free, &spec, "test").expect("the kernel columns");
 
     let analytic = build_duchon_native_penalty_psi_derivatives_in_directions(
         centers.view(),
         &spec,
-        transform.as_ref(),
+        transform,
         &axis_directions(dim),
     )
     .expect("native per-axis derivatives");
@@ -186,7 +173,7 @@ fn duchon_native_penalty_axis_psi_matches_a_central_difference_of_the_value_2735
             local.aniso_log_scales.as_deref(),
         )
         .expect("the kernel");
-        let candidates = duchon_native_penalty_candidates(&kernel, &z, transform.as_ref(), None)
+        let candidates = duchon_native_penalty_candidates(&kernel, &z, transform, None)
             .expect("native penalty candidates");
         filter_penalty_candidates(candidates)
             .expect("filter native candidates")
@@ -220,13 +207,13 @@ fn duchon_native_penalty_axis_psi_second_matches_a_difference_of_the_first_2735(
     let spec = frozen_aniso_fixture();
     let centers = fixture_centers(&spec);
     let dim = centers.ncols();
-    let transform = frozen_transform(&spec);
+    let transform = spec.identifiability.chart();
     let directions = axis_directions(dim);
 
     let analytic = build_duchon_native_penalty_psi_derivatives_in_directions(
         centers.view(),
         &spec,
-        transform.as_ref(),
+        transform,
         &directions,
     )
     .expect("native per-axis derivatives");
@@ -236,14 +223,14 @@ fn duchon_native_penalty_axis_psi_second_matches_a_difference_of_the_first_2735(
         let plus = build_duchon_native_penalty_psi_derivatives_in_directions(
             centers.view(),
             &shift_raw_psi(&spec, axis, eps),
-            transform.as_ref(),
+            transform,
             &[DuchonPsiDirection::Axis(axis)],
         )
         .expect("plus");
         let minus = build_duchon_native_penalty_psi_derivatives_in_directions(
             centers.view(),
             &shift_raw_psi(&spec, axis, -eps),
-            transform.as_ref(),
+            transform,
             &[DuchonPsiDirection::Axis(axis)],
         )
         .expect("minus");

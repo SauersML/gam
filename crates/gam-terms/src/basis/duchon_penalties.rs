@@ -548,6 +548,41 @@ mod native_penalty_tests {
         assert_eq!((spectrum.rank, spectrum.nullity), (z.ncols() + 2, 1));
     }
 
+    /// Which penalties a spline has does not depend on its length scale: the one on the trend is
+    /// there however badly the kernel between the centers is conditioned. A search over the length
+    /// scale needs the same penalties at every trial (#2433, #2445).
+    #[test]
+    fn a_built_spline_has_the_same_penalties_at_every_length_scale_2445() {
+        let data = Array2::from_shape_fn((80, 1), |(row, _)| row as f64 / 79.0);
+        let spec = DuchonBasisSpec {
+            radial_reparam: None,
+            periodic: None,
+            center_strategy: CenterStrategy::FarthestPoint { num_centers: 8 },
+            length_scale: Some(MaternLengthScale::fixed(1.0)),
+            power: 1.0,
+            nullspace_order: DuchonNullspaceOrder::Linear,
+            identifiability: SpatialIdentifiability::default(),
+            aniso_log_scales: None,
+            operator_penalties: DuchonOperatorPenaltySpec::all_disabled(),
+            boundary: OneDimensionalBoundary::Open,
+        };
+        let spec = build_duchon_basis(data.view(), &spec).expect("the spline").spec;
+        let (order, chart) = (spec.nullspace_order, spec.identifiability.chart());
+        let centers = spec.center_strategy.centers().expect("its centers").view();
+        let free = duchon_side_conditions(centers, order).expect("the side conditions");
+        let z = duchon_frozen_radial_chart(free, &spec, "test").expect("the kernel columns");
+        let sources = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0].map(|length_scale| {
+            let kernel = DuchonKernel::new(centers, Some(length_scale), spec.power, order, None)
+                .expect("the kernel");
+            let penalties = duchon_native_penalty_candidates(&kernel, &z, chart, None)
+                .and_then(filter_penalty_candidates)
+                .expect("the penalties");
+            penalties.active.into_iter().map(|penalty| penalty.info.source).collect::<Vec<_>>()
+        });
+        assert!(sources[0].contains(&PenaltySource::DoublePenaltyNullspace), "{sources:?}");
+        assert!(sources.iter().all(|found| *found == sources[0]), "{sources:?}");
+    }
+
     /// gam#2372: the Duchon trend block is the COMPLEMENTARY metric ridge
     /// `R = N(NᵀGN)Nᵀ`, not the metric projector `GN(NᵀGN)⁻¹NᵀG`. The two agree
     /// on how they weight the trend directions (both carry `NᵀGN`, the center
