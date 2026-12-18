@@ -198,18 +198,77 @@ fn a_parametric_column_that_separates_the_classes_is_refused_by_name() {
     // `x1 + x2` separates, and neither does alone.
     let x = array![[1.0_f64, 1.0, 0.0], [1.0, 0.0, 1.0], [1.0, -1.0, 0.0], [1.0, 0.0, -1.0]];
     let found = separation(&DesignMatrix::from(x), &array![1.0, 1.0, 0.0, 0.0], &[]);
-    assert!(
-        matches!(
+    assert_eq!(combined(&found), Some(&[1, 2][..]), "{found:?}");
+
+    // Without an intercept only a threshold at zero separates.
+    for (x, named) in [([1.0_f64, 2.0, 3.0, 4.0], false), ([-2.0, -1.0, 3.0, 4.0], true)] {
+        let x = Array2::from_shape_vec((4, 1), x.to_vec()).expect("four rows");
+        let found = separation(&DesignMatrix::from(x), &classes, &[]);
+        let at_zero = matches!(
             found,
-            Some(EstimationError::PrefitLinearSeparationDetected { num_unpenalized_columns: 3, .. })
-        ),
-        "{found:?}"
-    );
+            Some(EstimationError::PrefitPerfectSeparationDetected { threshold: 0.0, .. })
+        );
+        assert_eq!((at_zero, found.is_some()), (named, named), "{found:?}");
+    }
+}
+
+/// The columns whose combination separates, if that is why there is no maximum likelihood.
+fn combined(found: &Option<EstimationError>) -> Option<&[usize]> {
+    match found {
+        Some(EstimationError::PrefitLinearSeparationDetected { column_indices }) => {
+            Some(column_indices)
+        }
+        _ => None,
+    }
+}
+
+/// Whether the data are separated is decided, however thin the margin. A perceptron stopped after
+/// 16 to 128 passes took what it had not separated by then for overlapping, which most of these
+/// tables were. One row on the wrong side makes the likelihood's maximum finite.
+#[test]
+fn a_thin_margin_separates_and_one_row_across_it_does_not() {
+    let n = 300;
+    for table in 0..6 {
+        let t = f64::from(table);
+        let slopes = array![0.05 * t, 1.0, -0.7, 0.4 + 0.1 * t, 0.2 * t];
+        let x = Array2::from_shape_fn((n, 5), |(row, column)| match column {
+            0 => 1.0,
+            _ => 2.0 * ((row + 1) as f64 * [2.0_f64, 3.0, 5.0, 7.0][column - 1].sqrt()).fract() - 1.0,
+        });
+        let value = x.dot(&slopes);
+        let mut y = value.mapv(|value| f64::from(u8::from(value > 0.0)));
+        let x = DesignMatrix::from(x);
+        let found = separation(&x, &y, &[]);
+        assert!(combined(&found).is_some(), "table {table}: {found:?}");
+        let deepest = (0..n).max_by(|&a, &b| value[a].total_cmp(&value[b])).expect("rows");
+        y[deepest] = 0.0;
+        let found = separation(&x, &y, &[]);
+        assert!(found.is_none(), "table {table}, one row across: {found:?}");
+    }
+}
+
+/// A level without an event has no finite maximum likelihood, though most rows are tied along its
+/// direction. An event as far out as the rounding of a value would show is enough to have one.
+#[test]
+fn a_level_without_events_is_quasi_complete_separation() {
+    let mut x = Array2::from_shape_fn((200, 3), |(row, column)| match column {
+        0 => 1.0,
+        1 => f64::from(u8::from(row % 10 == 3)),
+        _ => 2.0 * ((row + 1) as f64 * 2.0_f64.sqrt()).fract() - 1.0,
+    });
+    let mut y = Array1::from_shape_fn(200, |row| {
+        f64::from(u8::from(row % 10 != 3 && row % 2 == 0))
+    });
+    let found = separation(&DesignMatrix::from(x.clone()), &y, &[]);
+    assert_eq!(combined(&found), Some(&[1][..]), "{found:?}");
+    (x[[0, 1]], y[0]) = (-1e-9, 0.0);
+    let found = separation(&DesignMatrix::from(x), &y, &[]);
+    assert!(found.is_none(), "{found:?}");
 }
 
 /// The linear functions of a smooth are held by its second penalty at most, which the search
 /// releases along a separator. So a linear separator in a smooth counts like a parametric one, and
-/// so does one that only ties at the threshold, with margin zero. What bends the smooth is
+/// so does one that ties at the threshold. What bends the smooth is
 /// penalized: a bump that only bending can follow is no separation.
 #[test]
 fn a_smooth_separates_by_its_linear_part_only() {
@@ -239,29 +298,18 @@ fn a_smooth_separates_by_its_linear_part_only() {
     let mut crossed = tied.clone();
     crossed[1] = 1.0;
     let (even, tenths) = (hats(&even), hats(&tenths));
-    for (what, x, y, strict) in [
-        ("step", &even, &step, Some(true)),
-        ("bump", &even, &bump, None),
-        ("tied", &tenths, &tied, Some(false)),
-        ("crossed", &tenths, &crossed, None),
+    let smooth: Vec<usize> = (1..=k).collect();
+    for (what, x, y, separated) in [
+        ("step", &even, &step, true),
+        ("bump", &even, &bump, false),
+        ("tied", &tenths, &tied, true),
+        ("crossed", &tenths, &crossed, false),
     ] {
         for penalties in [&double, &single] {
             let found = separation(x, y, penalties);
-            match (&found, strict) {
-                (None, None) => {}
-                (
-                    Some(EstimationError::PrefitLinearSeparationDetected {
-                        min_signed_margin,
-                        column_indices,
-                        ..
-                    }),
-                    Some(strict),
-                ) => {
-                    assert_eq!(*min_signed_margin > 0.0, strict, "{what}: {found:?}");
-                    assert!(column_indices.iter().copied().eq(0..=k), "{what}: {found:?}");
-                }
-                _ => panic!("{what}, {} penalties: {found:?}", penalties.len()),
-            }
+            let label = format!("{what}, {} penalties: {found:?}", penalties.len());
+            assert_eq!(found.is_some(), separated, "{label}");
+            assert_eq!(combined(&found), separated.then_some(&smooth[..]), "{label}");
         }
     }
 }

@@ -279,18 +279,13 @@ pub enum EstimationError {
 
     #[error(
         "Pre-fit linear separation detected in the realized binomial inverse-link design: \
-        {num_unpenalized_columns} directions no roughness penalty bounds (parametric columns, and a smooth's penalty null space, \
-        unpenalized or penalized only by a ridge) admit a separating direction \
-        with minimum signed margin {min_signed_margin:.6e}, zero for quasi-complete separation (columns {column_indices:?}). \
+        a combination of columns {column_indices:?} that no roughness penalty bounds (parametric columns, and a smooth's penalty \
+        null space, unpenalized or penalized only by a ridge) separates the binary outcomes, completely or quasi-completely. \
         The likelihood has no finite maximizer along that direction, and the Jeffreys prior that bounds it \
         cannot be combined with optimized beta-logistic or mixture link parameters; fix the link parameters or \
         remove/reparameterize the separating columns."
     )]
-    PrefitLinearSeparationDetected {
-        min_signed_margin: f64,
-        num_unpenalized_columns: usize,
-        column_indices: Vec<usize>,
-    },
+    PrefitLinearSeparationDetected { column_indices: Vec<usize> },
 
     #[error(
         "Pre-fit separation detected in the Bernoulli marginal-slope latent score: the threshold \
@@ -763,7 +758,7 @@ impl EstimationError {
             Self::PrefitPerfectSeparationDetected { column_index, .. } => Some(format!(
                 "Detected separation driven by unpenalized column {column_index}. {PREFIT_SEPARATION}"
             )),
-            Self::PrefitLinearSeparationDetected { column_indices, .. } => Some(format!(
+            Self::PrefitLinearSeparationDetected { column_indices } => Some(format!(
                 "Detected separation driven by unpenalized columns {column_indices:?}. {PREFIT_SEPARATION}"
             )),
             Self::PrefitLatentScoreSeparationDetected { .. } => Some(format!(
