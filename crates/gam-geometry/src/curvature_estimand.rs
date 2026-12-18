@@ -36,7 +36,7 @@ pub(crate) fn chi2_1_sf(t: f64) -> f64 {
 
 /// `χ²₁(level)` quantile, from the small normal tail, so that a coverage just below one does not
 /// round up to one.
-pub(crate) fn chi2_1_quantile(level: f64) -> f64 {
+pub fn chi2_1_quantile(level: f64) -> f64 {
     let z = inv_std_normal(0.5 * (1.0 - level));
     z * z
 }
@@ -162,19 +162,6 @@ pub struct FlatnessTest {
     pub kappa_hat: f64,
 }
 
-/// Wald half-width `z_{1−α/2} / √v_pp` around `κ̂`, for the curvature `v_pp = ∂²V_p/∂κ²` of the
-/// negative log-evidence there.
-///
-/// `None` when `v_pp` is not positive, where there is no Wald approximation, or the coverage is
-/// outside `(0, 1)`.
-pub fn wald_half_width(v_pp: f64, level: f64) -> Option<f64> {
-    if !(v_pp.is_finite()) || v_pp <= 0.0 || !(level > 0.0 && level < 1.0) {
-        return None;
-    }
-    let z = -inv_std_normal(0.5 * (1.0 - level));
-    Some(z / v_pp.sqrt())
-}
-
 /// Likelihood-ratio test of `κ = 0` (flatness): `2[V_p(0) − V_p(κ̂)] ~ χ²₁` under H₀.
 ///
 /// κ=0 is an interior point of the family, so the reference is the full χ²₁, **not** the
@@ -212,32 +199,11 @@ mod tests {
     }
 
     #[test]
-    fn wald_half_width_matches_closed_form() {
-        let level = 0.95;
-        let a = 3.0;
-        let h = wald_half_width(a, level).expect("positive curvature");
-        let z = inv_std_normal(0.5 * (1.0 + level));
-        assert!((h - z / a.sqrt()).abs() < 1e-12);
-        for (bend, level) in [
-            (0.0, level),
-            (-1.0, level),
-            (1.0, 0.0),
-            (1.0, -0.1),
-            (1.0, 1.0),
-            (1.0, 1.1),
-            (1.0, f64::NAN),
-            (1.0, f64::INFINITY),
-        ] {
-            assert!(wald_half_width(bend, level).is_none(), "{bend} at {level}");
-        }
-    }
-
-    #[test]
-    fn the_highest_coverage_has_a_finite_wald_interval() {
+    fn the_highest_coverage_has_a_finite_quantile() {
         let level = f64::from_bits(1.0_f64.to_bits() - 1);
-        let width = wald_half_width(1.0, level).unwrap();
-        assert!(width.is_finite() && width > 8.0 && width < 9.0);
-        let tail = chi2_1_sf(chi2_1_quantile(level));
+        let quantile = chi2_1_quantile(level);
+        assert!(quantile > 64.0 && quantile < 81.0);
+        let tail = chi2_1_sf(quantile);
         assert!((tail / (1.0 - level) - 1.0).abs() < 2.0e-13);
     }
 
