@@ -4,7 +4,7 @@
 
 use super::*;
 use gam_linalg::matrix::{EmbeddedColumnBlock, dense_rowwise_kronecker};
-use gam_problem::BasisError;
+use gam_problem::{BasisError, PsiDerivativeMatrices};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Weak;
@@ -91,71 +91,6 @@ impl CustomFamilyPsiDerivativeOperator for EmbeddedPsiDerivatives {
     }
 }
 
-/// The derivatives of a term's design in the coordinate `axis`, as matrices.
-struct DensePsiDerivatives {
-    axis: usize,
-    first: Array2<f64>,
-    /// The derivatives of `first` in each coordinate that has one, its own among them.
-    second: HashMap<usize, Array2<f64>>,
-}
-
-impl DensePsiDerivatives {
-    fn get(&self, derivative: PsiDerivative) -> Result<&Array2<f64>, BasisError> {
-        let known = match derivative {
-            PsiDerivative::First(axis) if axis == self.axis => Some(&self.first),
-            PsiDerivative::Second(axis, other) if axis == self.axis => self.second.get(&other),
-            _ => None,
-        };
-        known.ok_or_else(|| {
-            BasisError::Other(format!("the matrices of axis {} have no {derivative:?}", self.axis))
-        })
-    }
-}
-
-impl CustomFamilyPsiDerivativeOperator for DensePsiDerivatives {
-    fn n_data(&self) -> usize {
-        self.first.nrows()
-    }
-
-    fn p_out(&self) -> usize {
-        self.first.ncols()
-    }
-
-    fn forward(
-        &self,
-        derivative: PsiDerivative,
-        u: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, BasisError> {
-        Ok(self.get(derivative)?.dot(u))
-    }
-
-    fn transpose(
-        &self,
-        derivative: PsiDerivative,
-        v: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, BasisError> {
-        Ok(gam_linalg::faer_ndarray::fast_atv(self.get(derivative)?, v))
-    }
-
-    fn row_chunk(
-        &self,
-        derivative: PsiDerivative,
-        rows: Range<usize>,
-    ) -> Result<Array2<f64>, BasisError> {
-        Ok(self.get(derivative)?.slice(s![rows, ..]).to_owned())
-    }
-
-    fn row_into(
-        &self,
-        derivative: PsiDerivative,
-        row: usize,
-        mut out: ArrayViewMut1<'_, f64>,
-    ) -> Result<(), BasisError> {
-        out.assign(&self.get(derivative)?.row(row));
-        Ok(())
-    }
-}
-
 /// The derivatives of one term's design in the coordinate `axis`, given as matrices over the term's
 /// own columns, among all columns of its block. `second_cross` has the derivatives of `first` in
 /// other coordinates.
@@ -167,19 +102,17 @@ pub fn build_embedded_dense_psi_operator(
     total_p: usize,
     axis: usize,
 ) -> Result<Arc<dyn CustomFamilyPsiDerivativeOperator>, CustomFamilyError> {
-    let mut second: HashMap<usize, Array2<f64>> =
-        second_cross.into_iter().flatten().cloned().collect();
-    second.insert(axis, second_diag.clone());
-    if let Some((other, matrix)) = second.iter().find(|(_, matrix)| matrix.dim() != first.dim()) {
-        return Err(CustomFamilyError::DimensionMismatch {
-            reason: format!(
-                "the derivative of a design in axes {axis} and {other} is {:?}, its first is {:?}",
-                matrix.dim(),
-                first.dim()
-            ),
-        });
-    }
-    let term = Arc::new(DensePsiDerivatives { axis, first: first.clone(), second });
+    let mixed = second_cross
+        .into_iter()
+        .flatten()
+        .map(|(other, matrix)| (PsiDerivative::Second(axis, *other), matrix.clone()));
+    let own = [
+        (PsiDerivative::First(axis), first.clone()),
+        (PsiDerivative::Second(axis, axis), second_diag.clone()),
+    ];
+    let term = PsiDerivativeMatrices::new(first.nrows(), first.ncols(), mixed.chain(own))
+        .map_err(|error| CustomFamilyError::DimensionMismatch { reason: error.to_string() })?;
+    let term = Arc::new(term);
     Ok(Arc::new(EmbeddedPsiDerivatives::new(term, columns, total_p)?))
 }
 

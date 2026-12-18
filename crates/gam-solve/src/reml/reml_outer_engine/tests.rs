@@ -1435,7 +1435,7 @@ fn a_design_drift_is_the_matrix_written_out_2735() {
         n_axes,
     ));
     let derivative = |which: PsiDerivative| {
-        Arc::new(HyperDesignDerivative::from_implicit(Arc::clone(&implicit), which, 1..4, p))
+        Arc::new(HyperDesignDerivative::from_operator(implicit.clone(), which, n_axes, 1..4, p))
     };
     let dense = Arc::new(HyperDesignDerivative::from(Array2::from_shape_fn((n, p), |(i, j)| {
         ((i + 2 * j) as f64 * 0.23).cos() - 0.05 * i as f64

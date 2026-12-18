@@ -11,29 +11,19 @@
 //! bridge instead of the engine reaching up into smooth.
 
 use crate::custom_family::{
-    CustomFamilyBlockPsiDerivative, CustomFamilyPsiDerivativeOperator,
-    EmbeddedPsiDerivatives, build_embedded_dense_psi_operator,
+    CustomFamilyBlockPsiDerivative, CustomFamilyPsiDerivativeOperator, EmbeddedPsiDerivatives,
 };
 use crate::fit_orchestration::drivers::{
     spatial_length_scale_term_indices, try_build_spatial_log_kappa_derivativeinfo_list,
 };
 use gam_problem::{BasisError, PenaltyPsiDerivative, PenaltyRate, PsiDerivative};
-use gam_terms::smooth::{TermCollectionDesign, TermCollectionSpec};
+use gam_terms::smooth::{
+    PsiDesign, SpatialPsiDerivative, TermCollectionDesign, TermCollectionSpec,
+};
 use ndarray::{Array1, Array2, ArrayView1, ArrayViewMut1};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
-
-pub(crate) fn wrap_spatial_implicit_psi_operator(
-    op: Arc<gam_terms::basis::ImplicitDesignPsiDerivative>,
-    global_range: Range<usize>,
-    total_p: usize,
-) -> Arc<dyn CustomFamilyPsiDerivativeOperator> {
-    Arc::new(
-        EmbeddedPsiDerivatives::new(op, global_range, total_p)
-            .expect("spatial implicit psi operator should embed into full coefficient space"),
-    )
-}
 
 /// Per-block transform applied by the shared spatial-ψ derivative engine.
 ///
@@ -218,14 +208,18 @@ pub(crate) fn build_block_spatial_psi_derivatives(
     )
 }
 
+/// The group that shares an operator. A coordinate alone in it has none.
+fn group_of(design: &PsiDesign) -> Option<usize> {
+    (design.axes > 1).then_some(design.group)
+}
+
 /// Shared exact-derivative / spatial-ψ engine.
 ///
 /// Builds the per-axis [`CustomFamilyBlockPsiDerivative`] blocks for every
 /// spatial length-scale term, threading every materialized penalty matrix and
 /// every assembled design-derivative operator through `transform`. Every axis
-/// that moves a design column carries an operator (implicit, or the embedded
-/// dense one over `x_psi_local`/`x_psi_psi_local` and the anisotropic cross
-/// designs), so the design derivative is never also shipped materialized.
+/// carries the operator of its group, so the design derivative is never also
+/// shipped materialized.
 /// Family modules consume this engine and supply a [`SpatialPsiBlockTransform`]
 /// rather than duplicating the block-assembly, cross-axis, and
 /// operator-embedding logic.
@@ -247,37 +241,22 @@ pub(crate) fn build_block_spatial_psi_derivatives_with_transform(
         .iter()
         .enumerate()
         .filter_map(|(idx, info)| {
-            info.aniso_group_id
-                .map(|gid| ((gid, info.implicit_axis), idx))
+            info.penalties.aniso_group
+                .map(|gid| ((gid, info.penalties.aniso_axis), idx))
         })
         .collect();
     let axes = info_list
         .iter()
         .map(|info| -> Result<SpatialPsiAxisDesign, String> {
-            let operator = match info.implicit_operator.as_ref() {
-                Some(op) => Some(wrap_spatial_implicit_psi_operator(
-                    Arc::clone(op),
-                    info.global_range.clone(),
-                    info.total_p,
-                )),
-                None if !info.x_psi_local.is_empty() => Some(
-                    build_embedded_dense_psi_operator(
-                        &info.x_psi_local,
-                        &info.x_psi_psi_local,
-                        info.aniso_cross_designs.as_ref(),
-                        info.global_range.clone(),
-                        info.total_p,
-                        info.implicit_axis,
-                    )
-                    .map_err(|error| error.to_string())?,
-                ),
-                None => None,
-            };
+            let design = &info.design;
+            let (operator, columns) = (Arc::clone(&design.operator), design.columns.clone());
+            let operator = EmbeddedPsiDerivatives::new(operator, columns, info.total_p)
+                .map_err(|error| error.to_string())?;
             Ok(SpatialPsiAxisDesign {
-                operator,
-                axis: info.implicit_axis,
-                group: info.aniso_group_id,
-                range: info.global_range.clone(),
+                operator: Some(Arc::new(operator)),
+                axis: design.axis,
+                group: group_of(design),
+                range: design.columns.clone(),
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -301,12 +280,13 @@ pub(crate) fn build_block_spatial_psi_derivatives_with_transform(
                 .clone()
                 .map(|op| transform.transform_operator(op))
                 .transpose()?;
-            let penalty_indices = info.penalty_indices.clone();
+            let SpatialPsiDerivative { total_p, design, penalties: own } = info;
+            let penalty_indices = own.indices;
             let embed_penalty = |local: &PenaltyPsiDerivative| -> PenaltyRate {
                 let embedded = if local.matrix.is_empty() {
-                    Array2::<f64>::zeros((info.total_p, info.total_p)).into()
+                    Array2::<f64>::zeros((total_p, total_p)).into()
                 } else {
-                    local.embedded(info.global_range.clone(), info.total_p)
+                    local.embedded(own.columns.clone(), total_p)
                 };
                 transform.transform_penalty(embedded).into()
             };
@@ -317,28 +297,19 @@ pub(crate) fn build_block_spatial_psi_derivatives_with_transform(
                     .map(|(penalty, matrix)| (penalty, PenaltyPsiDerivative::from(matrix)))
                     .map(|(penalty, derivative)| (penalty, PenaltyRate::from(derivative)))
             };
-            let mut penalties: Vec<(usize, PenaltyRate)> = info
-                .penalty_indices
-                .into_iter()
-                .zip(
-                    info.s_psi_components_local
-                        .into_iter()
-                        .map(|local| embed_penalty(&local)),
-                )
-                .collect();
+            let mut penalties: Vec<(usize, PenaltyRate)> =
+                penalty_indices.iter().copied().zip(own.first.iter().map(&embed_penalty)).collect();
             penalties.extend(of_transform(&mut owned.first[psi_idx]));
             let mut penalties_second = vec![Vec::<(usize, PenaltyRate)>::new(); psi_dim];
             penalties_second[psi_idx] = penalty_indices
                 .iter()
                 .copied()
-                .zip(info.s_psi_psi_components_local.iter().map(&embed_penalty))
+                .zip(own.second.iter().map(&embed_penalty))
                 .collect();
-            if let (Some(gid), Some(cross_penalty_provider)) = (
-                info.aniso_group_id,
-                info.aniso_cross_penalty_provider.as_ref(),
-            ) {
+            if let (Some(gid), Some(cross_penalty_provider)) = (own.aniso_group, own.mixed.as_ref())
+            {
                 for ((group_id, axis_j), global_j) in &axis_lookup {
-                    if *group_id != gid || *axis_j == info.implicit_axis {
+                    if *group_id != gid || *axis_j == own.aniso_axis {
                         continue;
                     }
                     let local_components =
@@ -360,8 +331,8 @@ pub(crate) fn build_block_spatial_psi_derivatives_with_transform(
                 penalties,
                 penalties_second,
                 implicit_operator: design_operator,
-                implicit_axis: info.implicit_axis,
-                implicit_group_id: info.aniso_group_id,
+                implicit_axis: design.axis,
+                implicit_group_id: group_of(&design),
             })
         })
         .collect();

@@ -440,13 +440,16 @@ pub struct ParametricResidualizationChart {
 
 /// What a rebuild of one smooth needs to take its place in the collection again.
 ///
-/// Nothing here depends on the smooth's own basis parameters except the chart's `R`, so a search
-/// over a length scale keeps it all and derives only `R`.
+/// Of all this only `X·T` and the chart's `R` depend on the smooth's own basis parameters, so a
+/// search over its length scale keeps `C` and `T`.
 #[derive(Debug, Clone)]
 pub struct SmoothCollectionGauge {
     /// `C` on the rows of this design, `n × q`.
     pub constraint_block: Array2<f64>,
     pub chart: ParametricResidualizationChart,
+    /// `X·T`, if `C` has columns of other smooths, to subtract from it again after one of them
+    /// moved ([`place_followers`]).
+    pub own_columns: Option<DesignMatrix>,
     /// `z`, the chart of the smooth's own build. The metadata has the composition `z·T`, which
     /// a rebuild must not start from: it would apply `T` twice (#2760).
     pub local_identifiability_transform: Option<Array2<f64>>,
@@ -1487,21 +1490,31 @@ impl TermCollectionDesign {
 }
 
 
+/// How a collection moves with one coordinate of one of its smooths: `ψ = ln κ` of a length scale,
+/// not the logarithm of the length itself, or the curvature of a constant-curvature smooth.
 #[derive(Clone)]
 pub struct SpatialPsiDerivative {
-    /// Derivatives by `ψ = ln κ`, not by the logarithm of the length scale.
-    pub penalty_indices: Vec<usize>,
-    pub global_range: Range<usize>,
+    /// The number of columns of the whole design.
     pub total_p: usize,
-    pub x_psi_local: Array2<f64>,
-    pub s_psi_components_local: Vec<crate::basis::PenaltyPsiDerivative>,
-    pub x_psi_psi_local: Array2<f64>,
-    pub s_psi_psi_components_local: Vec<crate::basis::PenaltyPsiDerivative>,
-    pub aniso_group_id: Option<usize>,
-    /// The mixed derivatives of the design with other axes of the group, by their place in it.
-    pub aniso_cross_designs: Option<Vec<(usize, Array2<f64>)>>,
-    /// The mixed derivatives of the penalties with another axis of the group, one for each penalty.
-    pub aniso_cross_penalty_provider: Option<
+    pub design: PsiDesign,
+    pub penalties: SpatialPsiPenalties,
+}
+
+/// How the penalties of a smooth move with one of its own coordinates.
+#[derive(Clone)]
+pub struct SpatialPsiPenalties {
+    /// Their places among the penalties of the model.
+    pub indices: Vec<usize>,
+    /// The columns of the smooth in the whole design.
+    pub columns: Range<usize>,
+    pub first: Vec<crate::basis::PenaltyPsiDerivative>,
+    pub second: Vec<crate::basis::PenaltyPsiDerivative>,
+    /// The number of the smooth among those with a coordinate for each axis.
+    pub aniso_group: Option<usize>,
+    /// The axis of this coordinate there.
+    pub aniso_axis: usize,
+    /// The mixed derivatives with another axis of the group, one for each penalty.
+    pub mixed: Option<
         std::sync::Arc<
             dyn Fn(usize) -> Result<Vec<crate::basis::PenaltyPsiDerivative>, EstimationError>
                 + Send
@@ -1509,11 +1522,6 @@ pub struct SpatialPsiDerivative {
                 + 'static,
         >,
     >,
-    /// The derivatives of the design as an operator for all axes of the group. The two matrices
-    /// above may then be empty.
-    pub implicit_operator: Option<std::sync::Arc<crate::basis::ImplicitDesignPsiDerivative>>,
-    /// The axis of this entry in the operator.
-    pub implicit_axis: usize,
 }
 
 #[derive(Debug, Clone)]

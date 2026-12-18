@@ -565,8 +565,7 @@ pub(crate) fn build_design_psi_derivatives(
     })
 }
 
-/// [`build_design_psi_derivatives`] in all axes. A Matérn design also has its first and its
-/// second derivatives in each axis as matrices, if they fit in memory.
+/// [`build_design_psi_derivatives`] in all axes.
 pub(crate) fn build_aniso_design_psi_derivatives(
     data: ArrayView2<'_, f64>,
     centers: ArrayView2<'_, f64>,
@@ -589,16 +588,7 @@ pub(crate) fn build_aniso_design_psi_derivatives(
         chart,
     )?;
     let dim = data.ncols();
-    let has_matrices = matches!(kind, RadialScalarKind::Matern { .. })
-        && !should_use_implicit_operators(data.nrows(), operator.p_out(), dim);
-    let matrices = |derivative: fn(usize) -> PsiDerivative| {
-        (0..if has_matrices { dim } else { 0 })
-            .map(|axis| operator.matrix(derivative(axis)))
-            .collect::<Result<Vec<_>, _>>()
-    };
     Ok(AnisoBasisPsiDerivatives {
-        design_first: matrices(PsiDerivative::First)?,
-        design_second_diag: matrices(|axis| PsiDerivative::Second(axis, axis))?,
         penalties_first: vec![Vec::new(); dim],
         penalties_second_diag: vec![Vec::new(); dim],
         penalties_cross_pairs: Vec::new(),
