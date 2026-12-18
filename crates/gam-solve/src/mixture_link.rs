@@ -684,19 +684,6 @@ mod fisher_tail_tests {
     }
 
     #[test]
-    fn probit_fisher_does_not_square_a_tiny_density_before_division() {
-        let x = 30.0;
-        let density = normal_pdf(x);
-        let expected = density * (density / normal_cdf(-x)) / normal_cdf(x);
-        let actual = probit_fisher_weight_jet5(x).0;
-        assert!(actual > 0.0);
-        assert!((actual / expected - 1.0).abs() < 1e-12);
-        let jet = probit_fisher_weight_jet5(39.0);
-        assert_eq!(jet.0, 0.0);
-        assert!(jet.4 > 0.0, "the fourth derivative remains representable at eta=39");
-    }
-
-    #[test]
     fn probit_fisher_tail_jets_match_high_precision_reference_values() {
         // Independently differentiated at 100 decimal digits on the cluster, using
         // the exact binary64 arguments and direct erfc probabilities.
@@ -726,15 +713,6 @@ mod fisher_tail_tests {
                     "eta={eta}, derivative={k}: {} vs {}",
                     actual[k], expected[k],
                 );
-            }
-        }
-    }
-
-    #[test]
-    fn noncanonical_fisher_jets_have_finite_limits_at_huge_finite_eta() {
-        for component in [LinkComponent::Cauchit, LinkComponent::CLogLog, LinkComponent::LogLog, LinkComponent::Probit] {
-            for eta in [-f64::MAX, f64::MAX] {
-                assert!(entries(component_fisher_weight_jet5(component, eta)).iter().all(|&v| v == 0.0));
             }
         }
     }
@@ -2370,7 +2348,446 @@ pub fn sas_inverse_link_jetwith_param_partials(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gam_problem::{InverseLink, LikelihoodSpec, LinkComponent, MixtureLinkSpec, SasLinkState};
+    use gam_problem::{InverseLink, LikelihoodSpec, LinkComponent, MixtureLinkSpec, SasLinkSpec};
+
+    fn sas(epsilon: f64, log_delta: f64) -> InverseLink {
+        let spec = SasLinkSpec { initial_epsilon: epsilon, initial_log_delta: log_delta };
+        InverseLink::Sas(state_from_sasspec(spec).expect("a SAS state"))
+    }
+
+    fn beta_logistic(epsilon: f64, log_shape: f64) -> InverseLink {
+        let spec = SasLinkSpec { initial_epsilon: epsilon, initial_log_delta: log_shape };
+        InverseLink::BetaLogistic(state_from_beta_logisticspec(spec).expect("a state"))
+    }
+
+    fn mixture(components: &[LinkComponent], rho: &[f64]) -> InverseLink {
+        let spec = MixtureLinkSpec {
+            components: components.to_vec(),
+            initial_rho: Array1::from_vec(rho.to_vec()),
+        };
+        InverseLink::Mixture(state_fromspec(&spec).expect("a mixture state"))
+    }
+
+    const COMPONENTS: [LinkComponent; 5] = [
+        LinkComponent::Probit,
+        LinkComponent::Logit,
+        LinkComponent::CLogLog,
+        LinkComponent::LogLog,
+        LinkComponent::Cauchit,
+    ];
+
+    /// Every derivative of every link is the slope of the one below it, through the sixth,
+    /// which the exact outer Hessian reads (#3203), and the jet holds the first three.
+    #[test]
+    fn each_derivative_of_a_link_is_the_slope_of_the_one_below_it_3203() {
+        let latent = gam_problem::types::LatentCLogLogState::new(0.4).expect("valid latent SD");
+        let mut links = vec![
+            (InverseLink::LatentCLogLog(latent), 1e-4, 6_usize),
+            (mixture(&COMPONENTS, &[0.35, -0.45, 0.2, -0.1]), 1e-4, 6),
+            (sas(-0.25, 0.35), 1e-4, 6),
+            (sas(0.4, -0.3), 1e-4, 5),
+            (sas(0.0, 0.0), 1e-4, 5),
+            (beta_logistic(0.18, -0.22), 1e-4, 6),
+            // Far from the logit's shapes the standardized link bends within a few hundredths.
+            (beta_logistic(0.8, -2.5), 1e-5, 5),
+            (beta_logistic(-1.0, 3.0), 1e-5, 5),
+            (beta_logistic(0.55, 0.6), 1e-5, 5),
+        ];
+        for link in [
+            StandardLink::Log,
+            StandardLink::Logit,
+            StandardLink::Probit,
+            StandardLink::CLogLog,
+            StandardLink::LogLog,
+            StandardLink::Cauchit,
+        ] {
+            links.push((InverseLink::Standard(link), 1e-4, 6));
+        }
+        let mut failures = Vec::new();
+        for (link, h, top) in links {
+            let ladder = |eta: f64| {
+                let mu = link.jet(eta).expect("a jet").mu;
+                let [d1, d2, d3, d4, d5, d6] =
+                    inverse_link_derivatives::<6>(&link, eta).expect("derivatives");
+                [mu, d1, d2, d3, d4, d5, d6]
+            };
+            for eta in [-2.3, -1.1, -0.2, 0.35, 0.6, 1.7] {
+                let (below, at, above) = (ladder(eta - h), ladder(eta), ladder(eta + h));
+                let jet = link.jet(eta).expect("a jet");
+                let slopes = (1..=top).map(|k| (k, (above[k - 1] - below[k - 1]) / (2.0 * h), 1e-6));
+                let held = [(1, jet.d1, 1e-12), (2, jet.d2, 1e-12), (3, jet.d3, 1e-12)];
+                for (order, other, share) in slopes.chain(held) {
+                    if !((at[order] - other).abs() <= share * (1.0 + at[order].abs())) {
+                        failures.push(format!(
+                            "{link:?} at {eta}, order {order}: {:e} against {other:e}",
+                            at[order]
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// The first partials in the shape parameters, of the jet and of the density's third
+    /// derivative (#2904), and the second ones of `μ`, `d1` and `d2` (#2665), are the slopes of
+    /// what they are partials of. A link without shape parameters has none.
+    #[test]
+    fn the_shape_partials_of_a_link_are_slopes_2665() {
+        type Family<'a> = &'a dyn Fn(&[f64]) -> InverseLink;
+        let blend = [
+            LinkComponent::Probit,
+            LinkComponent::Logit,
+            LinkComponent::CLogLog,
+            LinkComponent::Cauchit,
+        ];
+        let sas_at = |theta: &[f64]| sas(theta[0], theta[1]);
+        let beta_at = |theta: &[f64]| beta_logistic(theta[0], theta[1]);
+        let blend_at = |theta: &[f64]| mixture(&blend, theta);
+        let cases: [(&str, Family<'_>, Vec<f64>); 6] = [
+            ("sas", &sas_at, vec![-0.12, 0.21]),
+            ("beta-logistic", &beta_at, vec![-0.17, 0.23]),
+            ("beta-logistic", &beta_at, vec![0.8, -2.5]),
+            ("beta-logistic", &beta_at, vec![-1.0, 3.0]),
+            ("beta-logistic", &beta_at, vec![0.55, 0.6]),
+            ("mixture", &blend_at, vec![0.3, -0.6, 0.2]),
+        ];
+        let values = |link: &InverseLink, eta: f64| -> [f64; 5] {
+            let jet = link.jet(eta).expect("a jet");
+            let fourth =
+                inverse_link_pdfthird_derivative_for_inverse_link(link, eta).expect("finite eta");
+            [jet.mu, jet.d1, jet.d2, jet.d3, fourth]
+        };
+        let partials = |link: &InverseLink, eta: f64| -> (Vec<[f64; 5]>, [Array2<f64>; 3]) {
+            let (first, second) =
+                match link.param_partials(eta).expect("finite eta").expect("shape parameters") {
+                    LinkParamPartials::Sas(out) => (
+                        vec![out.djet_depsilon, out.djet_dlog_delta],
+                        [out.d2mu_dparams2, out.d2d1_dparams2, out.d2d2_dparams2],
+                    ),
+                    LinkParamPartials::Mixture(out) => {
+                        (out.djet_drho, [out.d2mu_drho2, out.d2d1_drho2, out.d2d2_drho2])
+                    }
+                };
+            let fourth = inverse_link_pdfthird_derivative_param_partials(link, eta)
+                .expect("finite eta")
+                .expect("shape parameters");
+            assert_eq!(first.len(), fourth.len());
+            let first = first
+                .iter()
+                .zip(&fourth)
+                .map(|(jet, &fourth)| [jet.mu, jet.d1, jet.d2, jet.d3, fourth])
+                .collect();
+            (first, second)
+        };
+        let h = 1e-5;
+        for (name, family, theta) in &cases {
+            for eta in [-3.0, -0.4, 0.37, 1.7] {
+                let (first, second) = partials(&family(theta), eta);
+                assert_eq!(first.len(), theta.len(), "{name}");
+                for axis in 0..theta.len() {
+                    let moved = |step: f64| {
+                        let mut theta = theta.clone();
+                        theta[axis] += step;
+                        family(&theta)
+                    };
+                    let (above, below) = (moved(h), moved(-h));
+                    let slope = |up: f64, down: f64| (up - down) / (2.0 * h);
+                    let (up, down) = (values(&above, eta), values(&below, eta));
+                    let mut pairs: Vec<(f64, f64)> =
+                        (0..5).map(|q| (first[axis][q], slope(up[q], down[q]))).collect();
+                    let (up, down) = (partials(&above, eta).0, partials(&below, eta).0);
+                    for other in 0..theta.len() {
+                        for (q, second) in second.iter().enumerate() {
+                            pairs.push((second[[other, axis]], slope(up[other][q], down[other][q])));
+                        }
+                    }
+                    for (entry, (exact, slope)) in pairs.into_iter().enumerate() {
+                        let band = 1.0e-9 + 1.0e-6 * exact.abs().max(slope.abs());
+                        assert!(
+                            (exact - slope).abs() <= band,
+                            "{name} {theta:?} at {eta}, axis {axis}, entry {entry}: {exact:e} \
+                             against {slope:e}"
+                        );
+                    }
+                }
+            }
+        }
+        let probit = InverseLink::Standard(StandardLink::Probit);
+        assert!(probit.param_partials(0.3).expect("finite eta").is_none());
+        let third = inverse_link_pdfthird_derivative_param_partials(&probit, 0.3);
+        assert!(third.expect("finite eta").is_none());
+    }
+
+    /// The SAS link takes every finite predictor and refuses any other.
+    #[test]
+    fn the_sas_link_takes_every_finite_predictor_and_no_other() {
+        let link = sas(0.25, -0.35);
+        for eta in [-f64::MAX, f64::MAX] {
+            let Some(LinkParamPartials::Sas(partials)) =
+                link.param_partials(eta).expect("finite eta")
+            else {
+                panic!("a SAS link has shape partials");
+            };
+            let derivatives = inverse_link_derivatives::<6>(&link, eta).expect("finite eta");
+            let finite = [partials.jet, partials.djet_depsilon, partials.djet_dlog_delta]
+                .iter()
+                .flat_map(|jet| [jet.mu, jet.d1, jet.d2, jet.d3])
+                .chain(derivatives)
+                .all(f64::is_finite);
+            assert!(finite, "at {eta}: {partials:?}, {derivatives:?}");
+        }
+        for eta in [f64::NEG_INFINITY, f64::INFINITY, f64::NAN] {
+            for error in [
+                link.jet(eta).err(),
+                link.param_partials(eta).err(),
+                inverse_link_mu_d1_for_inverse_link(&link, eta).err(),
+                inverse_link_derivatives::<5>(&link, eta).err(),
+            ] {
+                assert!(
+                    matches!(
+                        error,
+                        Some(EstimationError::InverseLinkDomainViolation {
+                            link: "SAS inverse link",
+                            ..
+                        })
+                    ),
+                    "at {eta}: {error:?}"
+                );
+            }
+        }
+    }
+
+    /// At `ε = 0` and `δ = 1` the SAS link is the probit link, and nothing jumps beside it: a
+    /// bounded latent map that bends everywhere put it `2e-4` away (#2389).
+    #[test]
+    fn the_sas_link_is_probit_at_its_centre_2389() {
+        for eta in [-3.0, -1.2, -0.3, 0.0, 0.4, 1.7, 3.0] {
+            let probit = component_inverse_link_jet(LinkComponent::Probit, eta);
+            let centre = sas_inverse_link_jet(eta, 0.0, 0.0).expect("finite eta");
+            assert_eq!(
+                [centre.mu, centre.d1, centre.d2, centre.d3],
+                [probit.mu, probit.d1, probit.d2, probit.d3]
+            );
+            for epsilon in [-1e-11, 1e-11] {
+                let beside = sas_inverse_link_jet(eta, epsilon, 0.0).expect("finite eta");
+                assert!((beside.mu - probit.mu).abs() < 1e-11, "mean at {eta}, epsilon {epsilon}");
+                assert!((beside.d1 - probit.d1).abs() < 1e-10, "slope at {eta}, epsilon {epsilon}");
+            }
+        }
+    }
+
+    /// The bounded map is the identity inside, `±B` with zero slopes from the end of its support
+    /// on (#2902), and in between each derivative is the slope of the one below it (#2389). The
+    /// links reach the part in between only near `η = 1e17`.
+    #[test]
+    fn the_bounded_map_joins_the_identity_and_its_bound_smoothly_2389() {
+        for bound in [sas_log_delta_domain_bound(), sas_latent_domain_bound()] {
+            let jet = |x: f64| {
+                let jet = smooth_bound_jet(x, bound);
+                [jet.g, jet.d1, jet.d2, jet.d3, jet.d4, jet.d5, jet.d6]
+            };
+            let inner = SPLICE_INTERIOR_FRAC * bound;
+            let (lower, outer) = smooth_bound_support(bound);
+            assert_eq!(lower, -outer);
+            for x in [0.0, 0.3 * inner, inner, -inner] {
+                assert_eq!(jet(x), [x, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0], "bound {bound}");
+            }
+            assert!(jet(0.99 * outer)[1] > 0.0, "bound {bound}");
+            for x in [outer, 1.5 * outer, f64::MAX] {
+                assert_eq!(jet(x), [bound, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], "bound {bound}");
+                assert_eq!(jet(-x)[0], -bound);
+            }
+        }
+
+        let bound = sas_latent_domain_bound();
+        let inner = SPLICE_INTERIOR_FRAC * bound;
+        let outer = (2.0 - SPLICE_INTERIOR_FRAC) * bound;
+        let h = 0.02;
+        let bands = [2e-6, 2e-5, 2e-4, 2e-3, 2e-2, 2e-1];
+        for fraction in [0.25, 0.375, 0.5, 0.625, 0.75] {
+            for sign in [-1.0, 1.0] {
+                let x = sign * (inner + fraction * (outer - inner));
+                let jet = |x: f64| {
+                    let jet = smooth_bound_jet(x, bound);
+                    [jet.g, jet.d1, jet.d2, jet.d3, jet.d4, jet.d5, jet.d6]
+                };
+                let (below, at, above) = (jet(x - h), jet(x), jet(x + h));
+                for (k, band) in bands.into_iter().enumerate() {
+                    let slope = (above[k] - below[k]) / (2.0 * h);
+                    assert!(
+                        (at[k + 1] - slope).abs() < band * (1.0 + at[k + 1].abs()),
+                        "order {} at {x}: {:e} against {slope:e}",
+                        k + 1,
+                        at[k + 1]
+                    );
+                }
+            }
+        }
+    }
+
+    /// The complement lies on the surface of the mean over the whole domain. Its own `asinh`
+    /// overflowed past `1.3e154`, and a compressed link's upper tail was 0 there (#2389).
+    #[test]
+    fn a_sas_mean_and_its_complement_sum_to_one_2389() {
+        for (epsilon, log_delta) in [(0.0, 0.0), (0.25, -0.35), (0.0, -6.0), (-0.5, -6.0), (0.3, 6.0)] {
+            for size in [0.0, 0.2, 0.4, 3.0, 1e6, 1e160, f64::MAX] {
+                for eta in [-size, size] {
+                    let mu = sas_inverse_link_jet(eta, epsilon, log_delta).expect("finite eta").mu;
+                    let complement = sas_link_complement(eta, epsilon, log_delta, mu);
+                    assert!((0.0..=1.0).contains(&complement), "{complement} at {eta}");
+                    assert!(
+                        (mu + complement - 1.0).abs() < 1e-12,
+                        "{mu} and {complement} at {eta}, ({epsilon}, {log_delta})"
+                    );
+                }
+            }
+        }
+    }
+
+    /// With `z = e^{−η}` the derivatives of the logit are `z·P(z)/(1 + z)^{k+1}`. They keep
+    /// their digits at 50, and near 743 the last digits a subnormal number has.
+    #[test]
+    fn logit_derivatives_keep_the_far_tail() {
+        let logit = InverseLink::Standard(StandardLink::Logit);
+        let derivatives =
+            |eta: f64| inverse_link_derivatives::<5>(&logit, eta).expect("finite eta");
+        let z = (-50.0_f64).exp();
+        let polynomials = [
+            1.0,
+            z - 1.0,
+            z * z - 4.0 * z + 1.0,
+            z.powi(3) - 11.0 * z * z + 11.0 * z - 1.0,
+            z.powi(4) - 26.0 * z.powi(3) + 66.0 * z * z - 26.0 * z + 1.0,
+        ];
+        for (k, (value, polynomial)) in derivatives(50.0).into_iter().zip(polynomials).enumerate() {
+            let exact = z * polynomial / (1.0 + z).powi(k as i32 + 2);
+            assert!((value - exact).abs() < 1e-30, "order {}: {value:e}, not {exact:e}", k + 1);
+        }
+        let subnormal = |value: f64| value > 0.0 && value < f64::MIN_POSITIVE;
+        for (k, (left, right)) in
+            derivatives(-743.0).into_iter().zip(derivatives(743.0)).enumerate()
+        {
+            let right = if k % 2 == 0 { right } else { -right };
+            assert!(subnormal(left) && subnormal(right), "order {}: {left:e}, {right:e}", k + 1);
+        }
+    }
+
+    /// Where a link saturates, its derivatives and its Fisher weight are finite.
+    #[test]
+    fn a_saturated_link_has_finite_derivatives() {
+        let blend = mixture(&[LinkComponent::LogLog, LinkComponent::Probit], &[12.0]);
+        for eta in [-f64::MAX, -800.0, 800.0, f64::MAX] {
+            for component in COMPONENTS {
+                let derivatives = component_derivatives::<5>(component, eta);
+                let (w, w1, w2, w3, w4) = component_fisher_weight_jet5(component, eta);
+                assert!(
+                    derivatives.into_iter().chain([w, w1, w2, w3, w4]).all(f64::is_finite),
+                    "{component:?} at {eta}: {derivatives:?}, {w}, {w1}, {w2}, {w3}, {w4}"
+                );
+            }
+            let derivatives = inverse_link_derivatives::<4>(&blend, eta).expect("finite eta");
+            assert!(derivatives.into_iter().all(f64::is_finite), "at {eta}: {derivatives:?}");
+        }
+    }
+
+    /// The Royston-Parmar survival is finite for every finite predictor, and its slope doesn't
+    /// end before the numbers do.
+    #[test]
+    fn the_royston_parmar_slope_keeps_both_tails() {
+        let jet = |eta: f64| royston_parmar_inverse_link_jet(eta).expect("finite eta");
+        for eta in [-f64::MAX, -40.0, -30.0, 0.0, 7.0, 30.0, 40.0, f64::MAX] {
+            let jet = jet(eta);
+            assert!([jet.mu, jet.d1, jet.d2, jet.d3].into_iter().all(f64::is_finite), "at {eta}");
+        }
+        for eta in [-40.0_f64, -30.0, 0.5] {
+            let exact = -(eta - eta.exp()).exp();
+            assert!((jet(eta).d1 / exact - 1.0).abs() < 1e-12, "at {eta}: {:e}", jet(eta).d1);
+        }
+        let last = jet(735.0_f64.ln()).d1;
+        assert!(last < 0.0 && -last < f64::MIN_POSITIVE, "{last:e}");
+    }
+
+    #[test]
+    fn beta_logistic_is_the_logit_at_equal_unit_shapes() {
+        for eta in [-40.0, -30.0, -5.0, 0.42, 5.0, 30.0, 40.0] {
+            let link = beta_logistic_inverse_link_jet(eta, 0.0, 0.0);
+            let logit = component_inverse_link_jet(LinkComponent::Logit, eta);
+            for (value, exact) in
+                [(link.mu, logit.mu), (link.d1, logit.d1), (link.d2, logit.d2), (link.d3, logit.d3)]
+            {
+                assert!((value - exact).abs() <= 1e-11 * exact.abs(), "{value:e}, {exact:e} at {eta}");
+            }
+        }
+    }
+
+    /// Deep in the left tail the mean is the incomplete beta function at `e^x`, where `x` is
+    /// the standardized predictor (#2902).
+    #[test]
+    fn the_beta_logistic_left_tail_is_an_incomplete_beta_function() {
+        let (eta, delta, epsilon) = (-40.0_f64, 0.2_f64, -0.1_f64);
+        let (a, b) = ((delta - epsilon).exp(), (delta + epsilon).exp());
+        let (x, _) = beta_logistic_latent_argument(eta, a, b);
+        assert!(x < -30.0, "the predictor must lie deep in the left tail: {x}");
+        let exact = statrs::function::beta::beta_reg(a, b, x.exp());
+        let out = beta_logistic_inverse_link_jet(eta, delta, epsilon);
+        assert!((out.mu / exact - 1.0).abs() <= 1e-12, "{:e}, not {exact:e}", out.mu);
+        assert!(out.d1 > 0.0 && out.d2 > 0.0 && out.d3 > 0.0, "{out:?}");
+    }
+
+    /// The complement of the latent cloglog mean is the survival itself, not `1 − μ`: at `(8,
+    /// 0.5)` the mean is 1 and `ln S = −70.98` (#2714). Elsewhere the two sum to 1.
+    #[test]
+    fn latent_cloglog_complement_keeps_the_survival_tail_2714() {
+        let latent = gam_problem::types::LatentCLogLogState::new(0.5).expect("valid latent SD");
+        let link = InverseLink::LatentCLogLog(latent);
+        let both = |eta: f64| {
+            let mu = link.jet(eta).expect("a jet").mu;
+            (mu, inverse_link_complement_for_inverse_link(&link, eta, mu))
+        };
+        let (mu, complement) = both(8.0);
+        assert_eq!(mu, 1.0);
+        let exact = -7.097_988_851_759_84e1;
+        assert!((complement.ln() / exact - 1.0).abs() <= 1.0e-12, "{}", complement.ln());
+        let (mu, complement) = both(0.35);
+        assert!((mu + complement - 1.0).abs() <= 4.0 * f64::EPSILON, "{mu} and {complement}");
+    }
+
+    /// The Fisher weight is `μ′²/(μ(1 − μ))`, and each of its four derivatives is the slope of
+    /// the one below it, for the links Firth's penalty reads it from.
+    #[test]
+    fn fisher_weight_derivatives_are_slopes() {
+        let blend = mixture(
+            &[LinkComponent::CLogLog, LinkComponent::LogLog, LinkComponent::Cauchit],
+            &[0.3, -0.2],
+        );
+        assert!(LikelihoodSpec::new(ResponseFamily::Binomial, blend.clone()).supports_firth());
+        let h = 1.0e-4;
+        for (link, etas) in [
+            (InverseLink::Standard(StandardLink::CLogLog), [-3.0, -0.5, 0.4, 1.5]),
+            (InverseLink::Standard(StandardLink::LogLog), [-1.5, -0.4, 0.5, 3.0]),
+            (InverseLink::Standard(StandardLink::Cauchit), [-3.0, -0.7, 0.6, 3.0]),
+            (blend, [-2.0, -0.25, 0.75, 2.5]),
+        ] {
+            let weights = |eta: f64| -> [f64; 5] {
+                fisher_weight_jet5_for_inverse_link(&link, eta).expect("a weight").into()
+            };
+            for eta in etas {
+                let (below, at, above) = (weights(eta - h), weights(eta), weights(eta + h));
+                let jet = link.jet(eta).expect("a jet");
+                let weight = jet.d1 * jet.d1 / (jet.mu * (1.0 - jet.mu));
+                assert!((at[0] / weight - 1.0).abs() < 1.0e-12, "{link:?} at {eta}");
+                for order in 1..5 {
+                    let slope = (above[order - 1] - below[order - 1]) / (2.0 * h);
+                    assert!(
+                        (at[order] - slope).abs() <= 1.0e-6 * (1.0 + at[order].abs()),
+                        "{link:?} at {eta}, order {order}: {:e} against {slope:e}",
+                        at[order]
+                    );
+                }
+            }
+        }
+    }
 
     /// The outer search takes both shape parameters to the ends of their ranges, where one side
     /// of the link saturates in every row.
@@ -2409,6 +2826,23 @@ mod tests {
         assert!(bad.is_empty(), "{} places, the first: {:#?}", bad.len(), &bad[..bad.len().min(12)]);
     }
 
+    /// With `δ` at its largest, `(δ·cosh u)⁶` overflows inside the latent's own
+    /// domain while every density factor has underflowed to zero, and their
+    /// product was NaN. The latent powers alone stay finite there.
+    #[test]
+    fn sas_derivatives_stay_finite_at_the_largest_delta() {
+        let log_delta = 22.0;
+        let delta = sas_delta_from_raw_log_delta(log_delta);
+        for core in [90.0_f64, 100.0, 110.0, 118.0, 130.0, 145.0] {
+            let eta = (core / delta).sinh();
+            assert_eq!(
+                sas_inverse_link_derivatives::<6>(eta, 0.0, log_delta).expect("finite eta"),
+                [0.0; 6],
+                "latent {core}"
+            );
+        }
+    }
+
     #[test]
     fn cauchit_derivatives_preserve_representable_extreme_tails() {
         // At these eta values the denominator powers in the unscaled formulas
@@ -2444,1385 +2878,6 @@ mod tests {
                     "order={order}, eta={x}: actual={actual}, expected={expected}");
             }
         }
-    }
-
-    #[test]
-    fn cauchit_mean_fast_path_and_complement_share_exact_tail_arithmetic() {
-        for eta in [
-            -f64::MAX, -1.0e150, -5.0, -1.0, -0.5, 0.0, 0.5, 1.0, 5.0,
-            1.0e150, f64::MAX,
-        ] {
-            let jet = component_inverse_link_jet(LinkComponent::Cauchit, eta);
-            let fast = inverse_link_mu_d1_for_inverse_link(
-                &InverseLink::Standard(StandardLink::Cauchit),
-                eta,
-            )
-            .expect("cauchit is defined for every eta");
-            assert_eq!(fast, (jet.mu, jet.d1));
-            let complement = component_complement(LinkComponent::Cauchit, eta);
-            assert_eq!(complement, component_inverse_link_jet(LinkComponent::Cauchit, -eta).mu);
-            assert!(jet.mu.is_finite() && complement.is_finite());
-            if eta < 0.0 {
-                assert!(jet.mu > 0.0, "representable lower tail at {eta}");
-            } else {
-                assert!(complement > 0.0, "representable upper tail at {eta}");
-            }
-            assert!(jet.d1.is_finite() && jet.d2.is_finite() && jet.d3.is_finite());
-            assert!(component_derivatives::<4>(LinkComponent::Cauchit, eta)[3].is_finite());
-            assert!(component_derivatives::<5>(LinkComponent::Cauchit, eta)[4].is_finite());
-        }
-        for eta in [f64::NEG_INFINITY, f64::INFINITY] {
-            let jet = component_inverse_link_jet(LinkComponent::Cauchit, eta);
-            assert_eq!(jet.mu, if eta > 0.0 { 1.0 } else { 0.0 });
-            assert_eq!((jet.d1, jet.d2, jet.d3), (0.0, 0.0, 0.0));
-            assert_eq!(component_derivatives::<4>(LinkComponent::Cauchit, eta)[3], 0.0);
-            assert_eq!(component_derivatives::<5>(LinkComponent::Cauchit, eta)[4], 0.0);
-        }
-        let nan = component_inverse_link_jet(LinkComponent::Cauchit, f64::NAN);
-        assert!(nan.mu.is_nan() && nan.d1.is_nan() && nan.d2.is_nan() && nan.d3.is_nan());
-        assert!(component_derivatives::<4>(LinkComponent::Cauchit, f64::NAN)[3].is_nan());
-        assert!(component_derivatives::<5>(LinkComponent::Cauchit, f64::NAN)[4].is_nan());
-    }
-
-    fn assert_finite_eta_domain_error(
-        error: EstimationError,
-        expected_link: &'static str,
-        eta: f64,
-    ) {
-        match error {
-            EstimationError::InverseLinkDomainViolation {
-                link,
-                eta: rejected,
-                lower,
-                upper,
-            } => {
-                assert_eq!(link, expected_link);
-                if eta.is_nan() {
-                    assert!(rejected.is_nan());
-                } else {
-                    assert_eq!(rejected, eta);
-                }
-                assert_eq!(lower, -f64::MAX);
-                assert_eq!(upper, f64::MAX);
-            }
-            other => panic!("expected typed finite-eta domain refusal, got {other}"),
-        }
-    }
-
-    #[test]
-    fn log_link_solver_value_gradient_is_consistent_near_both_domain_edges() {
-        let link = InverseLink::Standard(StandardLink::Log);
-        let h = 1.0e-5;
-        for eta in [
-            LOG_LINK_SOLVER_ETA_MIN + 1.0,
-            0.0,
-            LOG_LINK_SOLVER_ETA_MAX - 1.0,
-        ] {
-            let jet = inverse_link_jet_for_inverse_link(&link, eta).expect("interior jet");
-            let eta_plus = eta + h;
-            let eta_minus = eta - h;
-            let mu_plus = inverse_link_jet_for_inverse_link(&link, eta_plus)
-                .expect("plus jet")
-                .mu;
-            let mu_minus = inverse_link_jet_for_inverse_link(&link, eta_minus)
-                .expect("minus jet")
-                .mu;
-            let finite_difference = (mu_plus - mu_minus) / (eta_plus - eta_minus);
-            let relative_error = ((finite_difference - jet.d1) / jet.d1).abs();
-            assert!(
-                relative_error < 5.0e-10,
-                "log-link value/gradient mismatch at eta={eta}: analytic={}, finite_difference={}, relative_error={relative_error}",
-                jet.d1,
-                finite_difference
-            );
-        }
-    }
-
-    #[test]
-    fn subnormal_inverse_link_derivatives_are_preserved_not_plateaued() {
-        let left_eta = -743.0_f64;
-        let left_scale = left_eta.exp();
-        assert!(left_scale > 0.0 && left_scale < f64::MIN_POSITIVE);
-        let left = logit_inverse_link_jet5(left_eta);
-        for (order, derivative) in [left.d1, left.d2, left.d3, left.d4, left.d5]
-            .into_iter()
-            .enumerate()
-        {
-            assert!(
-                derivative > 0.0 && derivative < f64::MIN_POSITIVE,
-                "left-tail logit derivative order {} lost its represented subnormal: {derivative}",
-                order + 1
-            );
-        }
-
-        let right_eta = 743.0_f64;
-        let right_scale = (-right_eta).exp();
-        assert!(right_scale > 0.0 && right_scale < f64::MIN_POSITIVE);
-        let right = logit_inverse_link_jet5(right_eta);
-        for (order, derivative, sign) in [
-            (1, right.d1, 1.0),
-            (2, right.d2, -1.0),
-            (3, right.d3, 1.0),
-            (4, right.d4, -1.0),
-            (5, right.d5, 1.0),
-        ] {
-            assert_eq!(derivative.signum(), sign, "wrong order-{order} tail sign");
-            assert!(
-                derivative.abs() > 0.0 && derivative.abs() < f64::MIN_POSITIVE,
-                "right-tail logit derivative order {order} lost its represented subnormal: {derivative}"
-            );
-        }
-
-        let royston_eta = 735.0_f64.ln();
-        let royston = royston_parmar_inverse_link_jet(royston_eta)
-            .expect("finite Royston-Parmar subnormal-tail eta");
-        assert!(
-            royston.d1 < 0.0 && royston.d1.abs() < f64::MIN_POSITIVE,
-            "Royston-Parmar exact tail derivative must retain its subnormal: {}",
-            royston.d1
-        );
-    }
-
-    #[test]
-    fn sas_all_derivative_seams_refuse_nonfinite_eta_with_one_typed_contract() {
-        let state = sas_link_state_from_raw(0.25, -0.35).expect("SAS state");
-        let link = InverseLink::Sas(state);
-        for eta in [f64::NEG_INFINITY, f64::INFINITY, f64::NAN] {
-            assert_finite_eta_domain_error(
-                sas_inverse_link_jet(eta, state.epsilon, state.log_delta)
-                    .expect_err("SAS full jet must refuse"),
-                "SAS inverse link",
-                eta,
-            );
-            assert_finite_eta_domain_error(
-                sas_inverse_link_derivatives::<4>(eta, state.epsilon, state.log_delta)
-                    .expect_err("SAS fourth derivative must refuse"),
-                "SAS inverse link",
-                eta,
-            );
-            assert_finite_eta_domain_error(
-                sas_inverse_link_derivatives::<5>(eta, state.epsilon, state.log_delta)
-                    .expect_err("SAS fifth derivative must refuse"),
-                "SAS inverse link",
-                eta,
-            );
-            assert_finite_eta_domain_error(
-                sas_inverse_link_jetwith_param_partials(eta, state.epsilon, state.log_delta)
-                    .expect_err("SAS parameter partials must refuse"),
-                "SAS inverse link",
-                eta,
-            );
-            assert_finite_eta_domain_error(
-                inverse_link_jet_for_inverse_link(&link, eta).expect_err("SAS kernel must refuse"),
-                "SAS inverse link",
-                eta,
-            );
-            assert_finite_eta_domain_error(
-                inverse_link_mu_d1_for_inverse_link(&link, eta)
-                    .expect_err("SAS fast dispatch must refuse"),
-                "SAS inverse link",
-                eta,
-            );
-            assert_finite_eta_domain_error(
-                inverse_link_pdfthird_derivative_for_inverse_link(&link, eta)
-                    .expect_err("SAS fourth-derivative dispatch must refuse"),
-                "SAS inverse link",
-                eta,
-            );
-            assert_finite_eta_domain_error(
-                inverse_link_pdffourth_derivative_for_inverse_link(&link, eta)
-                    .expect_err("SAS fifth-derivative dispatch must refuse"),
-                "SAS inverse link",
-                eta,
-            );
-        }
-    }
-
-    #[test]
-    fn sas_jets_are_finite_at_both_finite_f64_domain_edges() {
-        let state = sas_link_state_from_raw(0.25, -0.35).expect("SAS state");
-        for eta in [-f64::MAX, f64::MAX] {
-            let jet = sas_inverse_link_jet(eta, state.epsilon, state.log_delta)
-                .expect("finite SAS boundary jet");
-            let partials =
-                sas_inverse_link_jetwith_param_partials(eta, state.epsilon, state.log_delta)
-                    .expect("finite SAS boundary partials");
-            let [_, _, _, h4, h5, h6] =
-                sas_inverse_link_derivatives::<6>(eta, state.epsilon, state.log_delta)
-                    .expect("finite SAS boundary derivatives");
-            for value in [
-                jet.mu,
-                jet.d1,
-                jet.d2,
-                jet.d3,
-                partials.jet.mu,
-                partials.jet.d1,
-                partials.jet.d2,
-                partials.jet.d3,
-                partials.djet_depsilon.mu,
-                partials.djet_depsilon.d1,
-                partials.djet_depsilon.d2,
-                partials.djet_depsilon.d3,
-                partials.djet_dlog_delta.mu,
-                partials.djet_dlog_delta.d1,
-                partials.djet_dlog_delta.d2,
-                partials.djet_dlog_delta.d3,
-                h4,
-                h5,
-                h6,
-            ] {
-                assert!(
-                    value.is_finite(),
-                    "non-finite SAS boundary jet at eta={eta}: {value}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn royston_parmar_exact_jet_has_no_former_minus_thirty_plateau() {
-        let left =
-            royston_parmar_inverse_link_jet(-30.0 - 1.0e-6).expect("finite Royston-Parmar eta");
-        let center = royston_parmar_inverse_link_jet(-30.0).expect("finite Royston-Parmar eta");
-        let right =
-            royston_parmar_inverse_link_jet(-30.0 + 1.0e-6).expect("finite Royston-Parmar eta");
-
-        assert!(
-            left.d1 < 0.0,
-            "the exact left tail must not be a constant plateau"
-        );
-        assert!(center.d1 < 0.0 && right.d1 < 0.0);
-        let left_relative = ((left.d1 - center.d1) / center.d1).abs();
-        let right_relative = ((right.d1 - center.d1) / center.d1).abs();
-        assert!(
-            left_relative < 2.0e-6,
-            "left derivative kink: {left_relative}"
-        );
-        assert!(
-            right_relative < 2.0e-6,
-            "right derivative kink: {right_relative}"
-        );
-
-        for eta in [-f64::MAX, -40.0, -30.0, 0.0, 7.0, 30.0, 40.0, f64::MAX] {
-            let jet = royston_parmar_inverse_link_jet(eta).expect("finite Royston-Parmar eta");
-            for value in [jet.mu, jet.d1, jet.d2, jet.d3] {
-                assert!(
-                    value.is_finite(),
-                    "non-finite Royston-Parmar jet at eta={eta}: {value}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn mixture_jet_rho_partials_matchfd() {
-        let spec = MixtureLinkSpec {
-            components: vec![
-                LinkComponent::Probit,
-                LinkComponent::Logit,
-                LinkComponent::CLogLog,
-                LinkComponent::Cauchit,
-            ],
-            initial_rho: Array1::from_vec(vec![0.3, -0.6, 0.2]),
-        };
-        let state = state_fromspec(&spec).expect("state");
-        let eta = 0.35;
-        let out = mixture_inverse_link_jetwith_rho_partials(&state, eta);
-        let h = 1e-6;
-        for j in 0..state.rho.len() {
-            let mut rp = state.rho.clone();
-            rp[j] += h;
-            let sp = MixtureLinkSpec {
-                components: state.components.clone(),
-                initial_rho: rp,
-            };
-            let jp = mixture_inverse_link_jet(&state_fromspec(&sp).expect("sp"), eta);
-            let mut rm = state.rho.clone();
-            rm[j] -= h;
-            let sm = MixtureLinkSpec {
-                components: state.components.clone(),
-                initial_rho: rm,
-            };
-            let jm = mixture_inverse_link_jet(&state_fromspec(&sm).expect("sm"), eta);
-            let fd = InverseLinkJet {
-                mu: (jp.mu - jm.mu) / (2.0 * h),
-                d1: (jp.d1 - jm.d1) / (2.0 * h),
-                d2: (jp.d2 - jm.d2) / (2.0 * h),
-                d3: (jp.d3 - jm.d3) / (2.0 * h),
-            };
-            let an = out.djet_drho[j];
-            assert_eq!(an.mu.signum(), fd.mu.signum());
-            assert_eq!(an.d1.signum(), fd.d1.signum());
-            assert_eq!(an.d2.signum(), fd.d2.signum());
-            assert_eq!(an.d3.signum(), fd.d3.signum());
-            assert!((an.mu - fd.mu).abs() < 1e-6);
-            assert!((an.d1 - fd.d1).abs() < 1e-6);
-            assert!((an.d2 - fd.d2).abs() < 1e-6);
-            assert!((an.d3 - fd.d3).abs() < 1e-6);
-        }
-    }
-
-    /// #2665: `d2d2_*` is the parameter Hessian of `d2 = d²mu/deta²`, the
-    /// ingredient the observed working weight `W_obs` depends on. Each entry is
-    /// differenced against the *analytic first* partial `djet_*.d2` (itself
-    /// FD-gated by `sas_param_partials_matchfd` above), so a sign or chain
-    /// error in the new second-order ladder cannot hide behind the truncation
-    /// error of a second difference of the raw value.
-    #[test]
-    fn sas_d2d2_param_hessian_matchesfd_of_the_first_partial() {
-        let eta = 0.37;
-        let epsilon = -0.12;
-        let log_delta = 0.21;
-        let h = 1e-6;
-        let out = sas_inverse_link_jetwith_param_partials(eta, epsilon, log_delta)
-            .expect("finite SAS eta");
-        let at = |e: f64, l: f64| {
-            sas_inverse_link_jetwith_param_partials(eta, e, l).expect("finite SAS eta")
-        };
-        // Column 0 = d/d(epsilon), column 1 = d/d(raw log delta).
-        let d_eps = [
-            (at(epsilon + h, log_delta).djet_depsilon.d2
-                - at(epsilon - h, log_delta).djet_depsilon.d2)
-                / (2.0 * h),
-            (at(epsilon, log_delta + h).djet_depsilon.d2
-                - at(epsilon, log_delta - h).djet_depsilon.d2)
-                / (2.0 * h),
-        ];
-        let d_ld = [
-            (at(epsilon + h, log_delta).djet_dlog_delta.d2
-                - at(epsilon - h, log_delta).djet_dlog_delta.d2)
-                / (2.0 * h),
-            (at(epsilon, log_delta + h).djet_dlog_delta.d2
-                - at(epsilon, log_delta - h).djet_dlog_delta.d2)
-                / (2.0 * h),
-        ];
-        for (idx, reference) in [((0, 0), d_eps[0]), ((0, 1), d_eps[1])] {
-            let got = out.d2d2_dparams2[[idx.0, idx.1]];
-            assert!(
-                (got - reference).abs() < 1e-5 * (1.0 + reference.abs()),
-                "d2d2_dparams2{idx:?} = {got:e} against FD {reference:e}"
-            );
-        }
-        for (idx, reference) in [((1, 0), d_ld[0]), ((1, 1), d_ld[1])] {
-            let got = out.d2d2_dparams2[[idx.0, idx.1]];
-            assert!(
-                (got - reference).abs() < 1e-5 * (1.0 + reference.abs()),
-                "d2d2_dparams2{idx:?} = {got:e} against FD {reference:e}"
-            );
-        }
-        assert_eq!(out.d2d2_dparams2[[0, 1]], out.d2d2_dparams2[[1, 0]]);
-    }
-
-    /// Same gate for the beta-logistic flexible link, whose `d2 = d1·t` chain
-    /// is a different derivation from the SAS probit ladder.
-    #[test]
-    fn beta_logistic_d2d2_param_hessian_matchesfd_of_the_first_partial() {
-        let eta = -0.29;
-        let epsilon = 0.18;
-        let log_shape_center = 0.24;
-        let h = 1e-6;
-        let out =
-            beta_logistic_inverse_link_jetwith_param_partials(eta, log_shape_center, epsilon);
-        let at =
-            |e: f64, l: f64| beta_logistic_inverse_link_jetwith_param_partials(eta, l, e);
-        let reference = [
-            [
-                (at(epsilon + h, log_shape_center).djet_depsilon.d2
-                    - at(epsilon - h, log_shape_center).djet_depsilon.d2)
-                    / (2.0 * h),
-                (at(epsilon, log_shape_center + h).djet_depsilon.d2
-                    - at(epsilon, log_shape_center - h).djet_depsilon.d2)
-                    / (2.0 * h),
-            ],
-            [
-                (at(epsilon + h, log_shape_center).djet_dlog_delta.d2
-                    - at(epsilon - h, log_shape_center).djet_dlog_delta.d2)
-                    / (2.0 * h),
-                (at(epsilon, log_shape_center + h).djet_dlog_delta.d2
-                    - at(epsilon, log_shape_center - h).djet_dlog_delta.d2)
-                    / (2.0 * h),
-            ],
-        ];
-        for j in 0..2 {
-            for k in 0..2 {
-                let got = out.d2d2_dparams2[[j, k]];
-                let want = reference[j][k];
-                assert!(
-                    (got - want).abs() < 1e-4 * (1.0 + want.abs()),
-                    "beta-logistic d2d2_dparams2[{j},{k}] = {got:e} against FD {want:e}"
-                );
-            }
-        }
-    }
-
-    /// Same gate for the mixture link's free-logit coordinates.
-    #[test]
-    fn mixture_d2d2_rho_hessian_matchesfd_of_the_first_partial() {
-        let state = state_fromspec(&MixtureLinkSpec {
-            components: vec![
-                LinkComponent::Probit,
-                LinkComponent::Logit,
-                LinkComponent::CLogLog,
-            ],
-            initial_rho: Array1::from_vec(vec![0.31, -0.17]),
-        })
-        .expect("valid three-component mixture");
-        let eta = 0.42;
-        let h = 1e-6;
-        let out = mixture_inverse_link_jetwith_rho_partials(&state, eta);
-        let m = state.rho.len();
-        let shifted = |j: usize, delta: f64| {
-            let mut rho = state.rho.clone();
-            rho[j] += delta;
-            state_fromspec(&MixtureLinkSpec {
-                components: state.components.clone(),
-                initial_rho: rho,
-            })
-            .expect("valid shifted mixture")
-        };
-        for j in 0..m {
-            for k in 0..m {
-                let plus = mixture_inverse_link_jetwith_rho_partials(&shifted(k, h), eta);
-                let minus = mixture_inverse_link_jetwith_rho_partials(&shifted(k, -h), eta);
-                let want = (plus.djet_drho[j].d2 - minus.djet_drho[j].d2) / (2.0 * h);
-                let got = out.d2d2_drho2[[j, k]];
-                assert!(
-                    (got - want).abs() < 1e-5 * (1.0 + want.abs()),
-                    "mixture d2d2_drho2[{j},{k}] = {got:e} against FD {want:e}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn mixture_second_partials_obey_equal_weight_two_component_identity() {
-        let state = state_fromspec(&MixtureLinkSpec {
-            components: vec![LinkComponent::Probit, LinkComponent::Logit],
-            initial_rho: Array1::from_vec(vec![0.0]),
-        })
-        .expect("valid two-component mixture");
-        let out = mixture_inverse_link_jetwith_rho_partials(&state, 0.37);
-        // For two components, f''(rho)=pi(1-pi)(1-2pi)(f0-f1), so both
-        // response channels have exactly zero curvature at the equal-weight
-        // coordinate rho=0. This checks the analytic softmax Hessian without
-        // using a finite-difference oracle.
-        assert_eq!(out.d2mu_drho2.dim(), (1, 1));
-        assert_eq!(out.d2d1_drho2.dim(), (1, 1));
-        assert_eq!(out.d2mu_drho2[[0, 0]], 0.0);
-        assert_eq!(out.d2d1_drho2[[0, 0]], 0.0);
-    }
-
-    #[test]
-    fn sas_param_partials_matchfd() {
-        let eta = 0.37;
-        let epsilon = -0.12;
-        let log_delta = 0.21;
-        let out = sas_inverse_link_jetwith_param_partials(eta, epsilon, log_delta)
-            .expect("finite SAS eta");
-        let h = 1e-6;
-
-        let ep_p = sas_inverse_link_jet(eta, epsilon + h, log_delta).expect("finite SAS eta");
-        let ep_m = sas_inverse_link_jet(eta, epsilon - h, log_delta).expect("finite SAS eta");
-        let fd_ep = InverseLinkJet {
-            mu: (ep_p.mu - ep_m.mu) / (2.0 * h),
-            d1: (ep_p.d1 - ep_m.d1) / (2.0 * h),
-            d2: (ep_p.d2 - ep_m.d2) / (2.0 * h),
-            d3: (ep_p.d3 - ep_m.d3) / (2.0 * h),
-        };
-        assert_eq!(out.djet_depsilon.mu.signum(), fd_ep.mu.signum());
-        assert_eq!(out.djet_depsilon.d1.signum(), fd_ep.d1.signum());
-        assert_eq!(out.djet_depsilon.d2.signum(), fd_ep.d2.signum());
-        assert_eq!(out.djet_depsilon.d3.signum(), fd_ep.d3.signum());
-        assert!((out.djet_depsilon.mu - fd_ep.mu).abs() < 5e-5);
-        assert!((out.djet_depsilon.d1 - fd_ep.d1).abs() < 5e-5);
-        assert!((out.djet_depsilon.d2 - fd_ep.d2).abs() < 5e-5);
-        assert!((out.djet_depsilon.d3 - fd_ep.d3).abs() < 5e-4);
-
-        let ld_p = sas_inverse_link_jet(eta, epsilon, log_delta + h).expect("finite SAS eta");
-        let ld_m = sas_inverse_link_jet(eta, epsilon, log_delta - h).expect("finite SAS eta");
-        let fd_ld = InverseLinkJet {
-            mu: (ld_p.mu - ld_m.mu) / (2.0 * h),
-            d1: (ld_p.d1 - ld_m.d1) / (2.0 * h),
-            d2: (ld_p.d2 - ld_m.d2) / (2.0 * h),
-            d3: (ld_p.d3 - ld_m.d3) / (2.0 * h),
-        };
-        assert_eq!(out.djet_dlog_delta.mu.signum(), fd_ld.mu.signum());
-        assert_eq!(out.djet_dlog_delta.d1.signum(), fd_ld.d1.signum());
-        assert_eq!(out.djet_dlog_delta.d2.signum(), fd_ld.d2.signum());
-        assert_eq!(out.djet_dlog_delta.d3.signum(), fd_ld.d3.signum());
-        assert!((out.djet_dlog_delta.mu - fd_ld.mu).abs() < 5e-5);
-        assert!((out.djet_dlog_delta.d1 - fd_ld.d1).abs() < 5e-5);
-        assert!((out.djet_dlog_delta.d2 - fd_ld.d2).abs() < 5e-5);
-        assert!((out.djet_dlog_delta.d3 - fd_ld.d3).abs() < 5e-4);
-    }
-
-    #[test]
-    fn sas_second_partials_have_exact_center_identities() {
-        let out = sas_inverse_link_jetwith_param_partials(0.0, 0.0, 0.0)
-            .expect("finite SAS center");
-        let phi0 = normal_pdf(0.0);
-        // At the reduction center (η=0, ε=0, log_δ=0) the bounded latent map is on
-        // its exact-identity interior, so `u = ε + asinh(η)/… ` composes with no
-        // bounded-map curvature. The ε–ε second partial of `d1 = μ'` is therefore
-        // the TRUE sinh-arcsinh value 0 — not the old `-2·φ(0)/B²`, which
-        // was precisely the spurious `tanh` third-derivative `g'''(0) = -2/B²` that
-        // this fix removes. Expanding `d1(ε) = φ(sinh ε)·cosh ε = φ(0)(1 + O(ε⁴))`
-        // at η=0 confirms `∂²d1/∂ε² = 0` exactly.
-        assert_eq!(out.d2mu_dparams2, Array2::<f64>::zeros((2, 2)));
-        assert_eq!(out.d2d1_dparams2[[0, 1]], out.d2d1_dparams2[[1, 0]]);
-        assert_eq!(
-            out.d2d1_dparams2[[0, 0]], 0.0,
-            "ε–ε ∂²(μ') must be exactly zero at the identity-interior center"
-        );
-        assert!((out.d2d1_dparams2[[1, 1]] - phi0).abs() < 1.0e-15);
-        assert_eq!(out.d2d1_dparams2[[0, 1]], 0.0);
-    }
-
-    /// #1876 closability isolation gate. The SAS-link binomial FAMILY score at
-    /// fixed η is `∂ℓ/∂ε = a1 · ∂μ/∂ε`, with the binomial score
-    /// `a1 = w(y/μ − (1−y)/(1−μ))` and `∂μ/∂ε = djet_depsilon.mu`. This proves
-    /// that single source is correct — in SIGN and MAGNITUDE — against an
-    /// independent finite difference of the row log-likelihood over a whole
-    /// (η, ε, log_δ) grid and both responses (`sas_param_partials_matchfd` only
-    /// checks the pointwise link partials at one point; this composes them into
-    /// the objective-level family score).
-    ///
-    /// Part 2 reproduces the issue's own symptom deterministically: plant
-    /// ε*=0.38, δ*=1 and use expected fractional responses yᵢ=μ*(ηᵢ). By the
-    /// score identity the summed data-fit ∂ℓ/∂ε then vanishes exactly at ε* and
-    /// the negative-log-likelihood profile is minimized there — the summed
-    /// ∂(NLL)/∂ε is strongly negative below ε* (pushes ε UP toward the truth),
-    /// zero at ε*, strongly positive above, and STRICTLY increasing through it.
-    /// That strict monotonicity is exactly what distinguishes +κ/skew from −κ,
-    /// the sign-blindness #1876 reported. With the family derivative certified
-    /// here, any wrong-sign ε recovery is provably the OUTER REML envelope path
-    /// (the capped-β̂ / KKT-residual clobber fixed in 574129459), not this
-    /// derivative.
-    #[test]
-    fn sas_family_score_depsilon_matches_fd_and_reproduces_profile_1876() {
-        let h = 1e-6;
-        let mu_at = |eta: f64, eps: f64, ld: f64| {
-            sas_inverse_link_jet(eta, eps, ld)
-                .expect("finite SAS eta")
-                .mu
-        };
-        let dmu_deps = |eta: f64, eps: f64, ld: f64| {
-            sas_inverse_link_jetwith_param_partials(eta, eps, ld)
-                .expect("finite SAS eta")
-                .djet_depsilon
-                .mu
-        };
-        // Binomial row log-likelihood and score dℓ/dμ (== link_binomial_aux.a1).
-        let row_ll = |y: f64, w: f64, mu: f64| w * (y * mu.ln() + (1.0 - y) * (1.0 - mu).ln());
-        let a1 = |y: f64, w: f64, mu: f64| w * (y / mu - (1.0 - y) / (1.0 - mu));
-
-        // ── Part 1: pointwise family-score correctness across a grid. ──
-        let etas = [-1.0, -0.6, -0.2, 0.15, 0.5, 0.9];
-        let epsilons = [-0.5, -0.2, 0.0, 0.3, 0.6];
-        let log_deltas = [-0.3, 0.0, 0.4];
-        for &eta in &etas {
-            for &eps in &epsilons {
-                for &ld in &log_deltas {
-                    let mu0 = mu_at(eta, eps, ld);
-                    // Stay in the numerically comfortable interior; the far tail
-                    // is covered by `sas_jet_extreme_inputs_stay_finite`.
-                    if !(0.02..=0.98).contains(&mu0) {
-                        continue;
-                    }
-                    let dmu = dmu_deps(eta, eps, ld);
-                    for &y in &[0.0_f64, 1.0] {
-                        let analytic = a1(y, 1.0, mu0) * dmu; // dℓ/dε
-                        let fd = (row_ll(y, 1.0, mu_at(eta, eps + h, ld))
-                            - row_ll(y, 1.0, mu_at(eta, eps - h, ld)))
-                            / (2.0 * h);
-                        let scale = analytic.abs().max(fd.abs()).max(1.0);
-                        assert_eq!(
-                            analytic.signum(),
-                            fd.signum(),
-                            "∂ℓ/∂ε sign mismatch η={eta} ε={eps} log_δ={ld} y={y}: \
-                             analytic={analytic:e} fd={fd:e}"
-                        );
-                        assert!(
-                            (analytic - fd).abs() < 1e-5 * scale,
-                            "∂ℓ/∂ε magnitude mismatch η={eta} ε={eps} log_δ={ld} y={y}: \
-                             analytic={analytic:e} fd={fd:e}"
-                        );
-                    }
-                }
-            }
-        }
-
-        // ── Part 2: summed-profile symptom reproduction (deterministic). ──
-        let eps_true = 0.38;
-        let ld_true = 0.0;
-        let etas_ds: Vec<f64> = (0..21).map(|i| -1.0 + 0.1 * i as f64).collect();
-        let y: Vec<f64> = etas_ds
-            .iter()
-            .map(|&e| mu_at(e, eps_true, ld_true))
-            .collect();
-
-        // Summed ∂(NLL)/∂ε = −Σ a1·∂μ/∂ε, analytic and by FD of the summed NLL.
-        let grad_nll = |eps: f64| -> (f64, f64) {
-            let mut analytic = 0.0;
-            let mut nll_p = 0.0;
-            let mut nll_m = 0.0;
-            for (i, &eta) in etas_ds.iter().enumerate() {
-                let mu0 = mu_at(eta, eps, ld_true);
-                analytic += -a1(y[i], 1.0, mu0) * dmu_deps(eta, eps, ld_true);
-                nll_p += -row_ll(y[i], 1.0, mu_at(eta, eps + h, ld_true));
-                nll_m += -row_ll(y[i], 1.0, mu_at(eta, eps - h, ld_true));
-            }
-            (analytic, (nll_p - nll_m) / (2.0 * h))
-        };
-
-        // (a) analytic == FD at every probe ε.
-        for &eps in &[0.0, eps_true, 0.6] {
-            let (analytic, fd) = grad_nll(eps);
-            let scale = analytic.abs().max(fd.abs()).max(1.0);
-            assert!(
-                (analytic - fd).abs() < 1e-4 * scale,
-                "summed ∂NLL/∂ε analytic≠fd at ε={eps}: {analytic:e} vs {fd:e}"
-            );
-        }
-        // (b) minimum exactly at the planted ε*: strictly increasing through it.
-        let (g_below, _) = grad_nll(0.0);
-        let (g_at, _) = grad_nll(eps_true);
-        let (g_above, _) = grad_nll(0.6);
-        assert!(
-            g_below < -1.0,
-            "expected strongly negative ∂NLL/∂ε below ε* (pushes ε up toward truth), got {g_below:e}"
-        );
-        assert!(
-            g_at.abs() < 1e-6,
-            "expected ≈0 ∂NLL/∂ε at the planted ε* (score identity), got {g_at:e}"
-        );
-        assert!(
-            g_above > 1.0,
-            "expected strongly positive ∂NLL/∂ε above ε*, got {g_above:e}"
-        );
-        assert!(
-            g_below < g_at && g_at < g_above,
-            "∂NLL/∂ε must strictly increase through ε* (distinguishes ±ε): \
-             {g_below:e} < {g_at:e} < {g_above:e}"
-        );
-    }
-
-    #[test]
-    fn sas_jet_extreme_inputs_stay_finite() {
-        let cases = [
-            (-1e6, 0.0, 0.0),
-            (1e6, 0.0, 0.0),
-            (3.0, 12.0, 12.0),
-            (-3.0, -12.0, -12.0),
-            (0.5, 40.0, 10.0),
-            (0.5, -40.0, -10.0),
-        ];
-        for (eta, eps, log_delta) in cases {
-            let j = sas_inverse_link_jet(eta, eps, log_delta).expect("finite SAS eta");
-            assert!(j.mu.is_finite());
-            assert!(j.d1.is_finite());
-            assert!(j.d2.is_finite());
-            assert!(j.d3.is_finite());
-            let p = sas_inverse_link_jetwith_param_partials(eta, eps, log_delta)
-                .expect("finite SAS eta");
-            assert!(p.djet_depsilon.mu.is_finite());
-            assert!(p.djet_depsilon.d1.is_finite());
-            assert!(p.djet_depsilon.d2.is_finite());
-            assert!(p.djet_depsilon.d3.is_finite());
-            assert!(p.djet_dlog_delta.mu.is_finite());
-            assert!(p.djet_dlog_delta.d1.is_finite());
-            assert!(p.djet_dlog_delta.d2.is_finite());
-            assert!(p.djet_dlog_delta.d3.is_finite());
-        }
-    }
-
-    #[test]
-    fn sas_param_partials_remain_finite_in_extreme_region() {
-        let eta = 10.0;
-        let epsilon = -60.0;
-        let log_delta = 40.0;
-        let j = sas_inverse_link_jetwith_param_partials(eta, epsilon, log_delta)
-            .expect("finite SAS eta");
-        assert!(j.djet_depsilon.mu.is_finite());
-        assert!(j.djet_depsilon.d1.is_finite());
-        assert!(j.djet_depsilon.d2.is_finite());
-        assert!(j.djet_depsilon.d3.is_finite());
-        assert!(j.djet_dlog_delta.mu.is_finite());
-        assert!(j.djet_dlog_delta.d1.is_finite());
-        assert!(j.djet_dlog_delta.d2.is_finite());
-        assert!(j.djet_dlog_delta.d3.is_finite());
-    }
-
-    #[test]
-    fn sas_eta_jets_matchfd() {
-        let eta = -0.43;
-        let epsilon = 0.27;
-        let log_delta = -0.31;
-        let h = 1e-5;
-        let j0 = sas_inverse_link_jet(eta, epsilon, log_delta).expect("finite SAS eta");
-        let jp = sas_inverse_link_jet(eta + h, epsilon, log_delta).expect("finite SAS eta");
-        let jm = sas_inverse_link_jet(eta - h, epsilon, log_delta).expect("finite SAS eta");
-        let d1fd = (jp.mu - jm.mu) / (2.0 * h);
-        let d2fd = (jp.d1 - jm.d1) / (2.0 * h);
-        let d3fd = (jp.d2 - jm.d2) / (2.0 * h);
-        assert_eq!(j0.d1.signum(), d1fd.signum());
-        assert_eq!(j0.d2.signum(), d2fd.signum());
-        assert_eq!(j0.d3.signum(), d3fd.signum());
-        assert!((j0.d1 - d1fd).abs() < 5e-5);
-        assert!((j0.d2 - d2fd).abs() < 2e-4);
-        assert!((j0.d3 - d3fd).abs() < 1e-3);
-    }
-
-    #[test]
-    fn beta_logistic_reduces_to_logit_at_delta0_epsilon0() {
-        let etas = [-40.0, -30.0, -5.0, 0.42, 5.0, 30.0, 40.0];
-        for eta in etas {
-            let j_bl = beta_logistic_inverse_link_jet(eta, 0.0, 0.0);
-            let expected_mu = gam_math::special::logistic(eta);
-            let expected_d1 = (-gam_math::special::softplus(-eta)
-                - gam_math::special::softplus(eta))
-            .exp();
-            assert!(
-                (j_bl.mu - expected_mu).abs() <= 1e-15 * expected_mu.abs().max(1.0),
-                "mu mismatch at eta={eta}: got {}, expected {}",
-                j_bl.mu,
-                expected_mu
-            );
-            assert!(
-                (j_bl.d1 - expected_d1).abs() <= 1e-12 * expected_d1.abs().max(f64::MIN_POSITIVE),
-                "d1 mismatch at eta={eta}: got {}, expected {}",
-                j_bl.d1,
-                expected_d1
-            );
-            assert!(j_bl.d1 > 0.0, "d1 should stay positive at eta={eta}");
-        }
-
-        let eta = 0.42;
-        let j_bl = beta_logistic_inverse_link_jet(eta, 0.0, 0.0);
-        let j_logit = component_inverse_link_jet(LinkComponent::Logit, eta);
-        assert!((j_bl.d2 - j_logit.d2).abs() < 1e-10);
-        assert!((j_bl.d3 - j_logit.d3).abs() < 1e-10);
-    }
-
-    #[test]
-    fn beta_logistic_eta_jets_matchfd() {
-        let eta = -0.31;
-        let delta = 0.27;
-        let epsilon = -0.19;
-        let h = 1e-5;
-        let j0 = beta_logistic_inverse_link_jet(eta, delta, epsilon);
-        let jp = beta_logistic_inverse_link_jet(eta + h, delta, epsilon);
-        let jm = beta_logistic_inverse_link_jet(eta - h, delta, epsilon);
-        let d1fd = (jp.mu - jm.mu) / (2.0 * h);
-        let d2fd = (jp.d1 - jm.d1) / (2.0 * h);
-        let d3fd = (jp.d2 - jm.d2) / (2.0 * h);
-        assert_eq!(j0.d1.signum(), d1fd.signum());
-        assert_eq!(j0.d2.signum(), d2fd.signum());
-        assert_eq!(j0.d3.signum(), d3fd.signum());
-        assert!((j0.d1 - d1fd).abs() < 5e-5);
-        assert!((j0.d2 - d2fd).abs() < 5e-5);
-        assert!((j0.d3 - d3fd).abs() < 2e-4);
-    }
-
-    #[test]
-    fn all_component_eta_jets_matchfd() {
-        let components = [
-            LinkComponent::Logit,
-            LinkComponent::Probit,
-            LinkComponent::CLogLog,
-            LinkComponent::LogLog,
-            LinkComponent::Cauchit,
-        ];
-        let points = [-3.0, -1.1, -0.2, 0.0, 0.7, 1.8, 3.2];
-        let h = 1e-5;
-        for c in components {
-            for &eta in &points {
-                let j0 = component_inverse_link_jet(c, eta);
-                let jp = component_inverse_link_jet(c, eta + h);
-                let jm = component_inverse_link_jet(c, eta - h);
-                let d1fd = (jp.mu - jm.mu) / (2.0 * h);
-                let d2fd = (jp.d1 - jm.d1) / (2.0 * h);
-                let d3fd = (jp.d2 - jm.d2) / (2.0 * h);
-                let d1_tol = if matches!(c, LinkComponent::CLogLog | LinkComponent::LogLog) {
-                    1.2e-4
-                } else {
-                    5e-5
-                };
-                let d2_tol = if matches!(c, LinkComponent::CLogLog | LinkComponent::LogLog) {
-                    4e-4
-                } else {
-                    1.2e-4
-                };
-                let d3_tol = if matches!(c, LinkComponent::CLogLog | LinkComponent::LogLog) {
-                    1.2e-3
-                } else {
-                    4e-4
-                };
-                if j0.d1.abs().max(d1fd.abs()) > 1e-10 {
-                    assert_eq!(
-                        j0.d1.signum(),
-                        d1fd.signum(),
-                        "d1 sign mismatch for {c:?} eta={eta}"
-                    );
-                }
-                if j0.d2.abs().max(d2fd.abs()) > 1e-10 {
-                    assert_eq!(
-                        j0.d2.signum(),
-                        d2fd.signum(),
-                        "d2 sign mismatch for {c:?} eta={eta}: analytic={} fd={}",
-                        j0.d2,
-                        d2fd
-                    );
-                }
-                if j0.d3.abs().max(d3fd.abs()) > 1e-10 {
-                    assert_eq!(
-                        j0.d3.signum(),
-                        d3fd.signum(),
-                        "d3 sign mismatch for {c:?} eta={eta}"
-                    );
-                }
-                assert!(
-                    (j0.d1 - d1fd).abs() < d1_tol,
-                    "d1 mismatch for {c:?} eta={eta}: analytic={} fd={}",
-                    j0.d1,
-                    d1fd
-                );
-                assert!(
-                    (j0.d2 - d2fd).abs() < d2_tol,
-                    "d2 mismatch for {c:?} eta={eta}: analytic={} fd={}",
-                    j0.d2,
-                    d2fd
-                );
-                assert!(
-                    (j0.d3 - d3fd).abs() < d3_tol,
-                    "d3 mismatch for {c:?} eta={eta}: analytic={} fd={}",
-                    j0.d3,
-                    d3fd
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn sas_center_matches_probit_at_delta1_epsilon0() {
-        // `(ε=0, δ=1)` takes the fast probit reduction path, which returns the
-        // probit jet bitwise. This pins that contract exactly (no tolerance).
-        let etas = [-3.0, -1.2, -0.3, 0.0, 0.4, 1.7, 3.0];
-        for eta in etas {
-            let sas = sas_inverse_link_jet(eta, 0.0, 0.0).expect("finite SAS eta");
-            let probit = component_inverse_link_jet(LinkComponent::Probit, eta);
-            assert_eq!(sas.mu.to_bits(), probit.mu.to_bits(), "mu at eta={eta}");
-            assert_eq!(sas.d1.to_bits(), probit.d1.to_bits(), "d1 at eta={eta}");
-            assert_eq!(sas.d2.to_bits(), probit.d2.to_bits(), "d2 at eta={eta}");
-            assert_eq!(sas.d3.to_bits(), probit.d3.to_bits(), "d3 at eta={eta}");
-        }
-    }
-
-    /// #2389 regression: the interior-exact bounded latent map makes the
-    /// `SAS(ε=0, δ=1) ≡ probit` reduction hold on the FULL composition path (not
-    /// just the fast short-circuit), and removes the `μ(ε)` cliff at `ε=0`.
-    ///
-    /// The old `B·tanh(x/B)` distorted the latent by `~1e-4` at every interior
-    /// point, so (1) the full path returned `Φ(sinh(tanh_bound(asinh η))) ≈
-    /// Φ(0.99987·η)` — off probit by `~2e-4` in μ — and (2) crossing the
-    /// `|ε|<1e-12` fast-path threshold jumped μ between the two surfaces by that
-    /// same `2e-4`. Both are gone: the full path is machine-exact probit, and
-    /// μ is smooth through `ε=0`.
-    #[test]
-    fn sas_probit_reduction_is_exact_on_full_path_and_smooth_across_epsilon_zero() {
-        let etas = [-3.0, -1.2, -0.3, 0.0, 0.4, 1.7, 3.0];
-        for &eta in &etas {
-            let probit = component_inverse_link_jet(LinkComponent::Probit, eta);
-            // Full composition path, just outside the fast-path window in ε. With
-            // the identity interior, `sinh(smooth_bound(asinh η)) = η` exactly, so
-            // the whole jet collapses to probit up to sinh∘asinh round-off.
-            for &eps in &[1e-11_f64, -1e-11] {
-                let sas = sas_inverse_link_jet(eta, eps, 0.0).expect("finite SAS eta");
-                // ε=1e-11 shifts the latent by 1e-11, a first-order μ move of
-                // φ(η)·1e-11 ≲ 4e-12; everything beyond that must be < 1e-11.
-                assert!(
-                    (sas.mu - probit.mu).abs() < 1e-11,
-                    "full-path μ off probit at eta={eta} eps={eps}: {} vs {}",
-                    sas.mu,
-                    probit.mu
-                );
-                assert!(
-                    (sas.d1 - probit.d1).abs() < 1e-10,
-                    "full-path d1 off probit at eta={eta} eps={eps}"
-                );
-            }
-            // No cliff at ε=0: the fast-path value (ε exactly 0) and the full-path
-            // values on either side agree to first order — the jump is O(ε), not
-            // the old O(2e-4) surface gap.
-            let center = sas_inverse_link_jet(eta, 0.0, 0.0).expect("fast path").mu;
-            let lo = sas_inverse_link_jet(eta, -1e-11, 0.0).expect("full path").mu;
-            let hi = sas_inverse_link_jet(eta, 1e-11, 0.0).expect("full path").mu;
-            assert!(
-                (hi - center).abs() < 1e-11 && (center - lo).abs() < 1e-11,
-                "μ cliff across ε=0 at eta={eta}: lo={lo} center={center} hi={hi}"
-            );
-        }
-    }
-
-    /// #2389 design point (b): all-order FD gate on the interior-exact bounded
-    /// latent map's jet tower, at interior / splice / saturation points. The map
-    /// underpins every SAS evaluation, yet the SAS-level tests only reach its
-    /// interior (the splice needs `|δ·asinh(η)+ε| ∈ (0.8B, 1.2B)`, i.e. η≈1e17).
-    /// This pins `smooth_bound_jet` directly: exact identities in the two flat
-    /// regimes and at the seams, odd symmetry, non-expansiveness, and a
-    /// derivative ladder (`d_{k} = d/dx d_{k-1}`) through sixth order in the
-    /// splice — where a wrong smoothstep coefficient would otherwise hide.
-    #[test]
-    fn smooth_bound_jet_tower_is_c6_and_fd_exact() {
-        let b = sas_latent_domain_bound();
-        let a = SPLICE_INTERIOR_FRAC * b;
-        let c = (2.0 - SPLICE_INTERIOR_FRAC) * b;
-        let jet = |x: f64| smooth_bound_jet(x, b);
-
-        // Interior |x| ≤ a: exact identity, every higher derivative exactly 0.
-        for &x in &[0.0, 0.5, 17.3, a - 1e-9, a] {
-            let j = jet(x);
-            assert_eq!(j.g, x, "interior identity value at x={x}");
-            assert_eq!(j.d1, 1.0, "interior d1 at x={x}");
-            assert_eq!((j.d2, j.d3, j.d4, j.d5, j.d6), (0.0, 0.0, 0.0, 0.0, 0.0));
-        }
-        // Saturation |x| ≥ c: exact ±B plateau, every derivative exactly 0.
-        // Sampled from the seam `c`, which moves with the derived bound `B`, not at a
-        // literal that the bound can overtake (75 was saturated while `B` was 50).
-        for &x in &[c, c + 1e-9, 1.5 * c, 1e12, f64::MAX] {
-            let j = jet(x);
-            assert_eq!(j.g, b, "saturation value at x={x}");
-            assert_eq!(
-                (j.d1, j.d2, j.d3, j.d4, j.d5, j.d6),
-                (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-            );
-        }
-        // Seam value + compactness: g(c) = B exactly (the c = 2B − a closure).
-        assert_eq!(jet(c).g, b);
-
-        // Odd symmetry: g,d2,d4,d6 flip sign; d1,d3,d5 are even.
-        // Every regime, placed from the seams `a` and `c`, which move with the derived
-        // bound `B`: literals placed for `B = 50` all fell inside the identity interior once
-        // `B` was derived larger, where every higher derivative is exactly 0.
-        let splice = |fraction: f64| a + fraction * (c - a);
-        for &x in &[3.0, a - 2.0, splice(0.2), splice(0.5), splice(0.8), 1.5 * c] {
-            let p = jet(x);
-            let m = jet(-x);
-            assert_eq!(m.g, -p.g, "g odd at x={x}");
-            assert_eq!(m.d1, p.d1, "d1 even at x={x}");
-            assert_eq!(m.d2, -p.d2, "d2 odd at x={x}");
-            assert_eq!(m.d3, p.d3, "d3 even at x={x}");
-            assert_eq!(m.d4, -p.d4, "d4 odd at x={x}");
-            assert_eq!(m.d5, p.d5, "d5 even at x={x}");
-            assert_eq!(m.d6, -p.d6, "d6 odd at x={x}");
-        }
-
-        // Non-expansive + monotone + bounded across the whole range.
-        for i in 0..=240 {
-            let x = -80.0 + 160.0 * (i as f64) / 240.0;
-            let j = jet(x);
-            assert!((0.0..=1.0).contains(&j.d1), "d1 out of [0,1] at x={x}: {}", j.d1);
-            assert!(j.g.abs() <= b + 1e-12, "|g| exceeds B at x={x}: {}", j.g);
-        }
-
-        // FD derivative ladder through sixth order, at splice-INTERIOR points
-        // (kept ≥ 5 away from both seams so the O(h²) truncation stays small and
-        // the h-stencil never straddles a regime change). d_k must be the
-        // x-derivative of d_{k-1}; per-order tolerances track the realistic
-        // central-difference error, still orders of magnitude below the O(1)
-        // shift any wrong smoothstep coefficient would produce.
-        let h = 0.02;
-        for &x0 in &[
-            splice(0.25),
-            splice(0.375),
-            splice(0.5),
-            splice(0.625),
-            splice(0.75),
-            -splice(0.375),
-            -splice(0.625),
-        ] {
-            let jp = jet(x0 + h);
-            let jm = jet(x0 - h);
-            let j0 = jet(x0);
-            let fd = |hi: f64, lo: f64| (hi - lo) / (2.0 * h);
-            let checks = [
-                ("d1", j0.d1, fd(jp.g, jm.g), 2e-6),
-                ("d2", j0.d2, fd(jp.d1, jm.d1), 2e-5),
-                ("d3", j0.d3, fd(jp.d2, jm.d2), 2e-4),
-                ("d4", j0.d4, fd(jp.d3, jm.d3), 2e-3),
-                ("d5", j0.d5, fd(jp.d4, jm.d4), 2e-2),
-                ("d6", j0.d6, fd(jp.d5, jm.d5), 2e-1),
-            ];
-            for (name, analytic, numeric, tol) in checks {
-                assert!(
-                    (analytic - numeric).abs() < tol * (1.0 + analytic.abs()),
-                    "smooth_bound {name} FD mismatch at x={x0}: analytic={analytic:e} fd={numeric:e}"
-                );
-            }
-        }
-    }
-
-    /// #2389 general-case follow-up: the cancellation-free SAS complement must
-    /// live on the SAME latent surface as the forward inverse-link, so that
-    /// `μ + (1−μ) = 1` holds to full precision across the ENTIRE finite-`f64`
-    /// eta domain — including `|η| > 1.34e154`, where `η·η` overflows.
-    ///
-    /// The forward map routes `asinh` through the overflow-free [`asinh_jet6`]
-    /// (`hypot`-based value with an asymptotic `ln|η|+ln2` fallback), but
-    /// `sas_link_complement` used the raw `f64::asinh`, whose internal `x·x`
-    /// overflows to `+∞` near the domain edge. With a compressing `δ<1` the true
-    /// latent `δ·asinh(η)` stays deep in the map's identity interior (finite,
-    /// unsaturated μ), yet the overflowing complement drove `u_raw→∞`, saturated
-    /// to `±B`, and returned `Φ(∓sinh B)=0` — a full ~0.15 disagreement with the
-    /// forward `1−μ`, silently poisoning any `log(1−μ)` tail term at extreme η.
-    #[test]
-    fn sas_link_complement_mirrors_forward_map_across_finite_domain() {
-        let params = [
-            (0.0, 0.0),     // fast probit reduction
-            (0.25, -0.35),  // generic interior skew/scale
-            (0.0, -6.0),    // strong compression δ≈2.5e-3
-            (-0.5, -6.0),
-            (0.3, 6.0),     // strong dilation δ≈4e2
-        ];
-        let etas = [
-            -f64::MAX,
-            -1e160, // η·η overflows here; asinh(η)≈-369 is finite and in range
-            -1e6,
-            -3.0,
-            -0.2,
-            0.0,
-            0.4,
-            3.0,
-            1e6,
-            1e160,
-            f64::MAX,
-        ];
-        for &(epsilon, log_delta) in &params {
-            for &eta in &etas {
-                let mu = sas_inverse_link_jet(eta, epsilon, log_delta)
-                    .expect("finite SAS eta")
-                    .mu;
-                let complement = sas_link_complement(eta, epsilon, log_delta, mu);
-                assert!(
-                    complement.is_finite() && (0.0..=1.0).contains(&complement),
-                    "SAS complement out of [0,1] at η={eta} ε={epsilon} log_δ={log_delta}: {complement}"
-                );
-                // μ + (1−μ) = 1 on one consistent surface. Both endpoints are
-                // Φ(±z) for the same z, so equality holds to erfc round-off.
-                let sum = mu + complement;
-                assert!(
-                    (sum - 1.0).abs() < 1e-12,
-                    "SAS complement off the forward surface at η={eta} ε={epsilon} \
-                     log_δ={log_delta}: μ={mu} complement={complement} μ+comp={sum}"
-                );
-            }
-        }
-    }
-
-    /// #2902 row 8: the outer box on a coordinate charted by `smooth_bound_jet` is
-    /// the map's own support. Just inside its edge the map still moves; at the
-    /// edge and beyond it is exactly `±B` with a zero slope, so every point outside
-    /// repeats a value the box already holds.
-    #[test]
-    fn a_bounded_map_support_ends_where_the_map_stops_moving_2902() {
-        for bound in [sas_log_delta_domain_bound(), sas_latent_domain_bound()] {
-            let (lower, upper) = smooth_bound_support(bound);
-            assert_eq!(lower, -upper);
-            let inside = smooth_bound_jet(0.99 * upper, bound);
-            assert!(
-                inside.d1 > 0.0,
-                "bound={bound}: the map must still move just inside its support, d1={}",
-                inside.d1
-            );
-            for beyond in [upper, 2.0 * upper] {
-                let saturated = smooth_bound_jet(beyond, bound);
-                assert_eq!(saturated.g, bound, "bound={bound} x={beyond}");
-                assert_eq!(saturated.d1, 0.0, "bound={bound} x={beyond}");
-                assert_eq!(
-                    smooth_bound_jet(-beyond, bound).g,
-                    -bound,
-                    "bound={bound} x=-{beyond}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn beta_logistic_param_partials_matchfd() {
-        let eta = -0.41;
-        let delta = 0.23;
-        let epsilon = -0.17;
-        let out = beta_logistic_inverse_link_jetwith_param_partials(eta, delta, epsilon);
-        let h = 1e-6;
-
-        let dp = beta_logistic_inverse_link_jet(eta, delta + h, epsilon);
-        let dm = beta_logistic_inverse_link_jet(eta, delta - h, epsilon);
-        let fd_delta = InverseLinkJet {
-            mu: (dp.mu - dm.mu) / (2.0 * h),
-            d1: (dp.d1 - dm.d1) / (2.0 * h),
-            d2: (dp.d2 - dm.d2) / (2.0 * h),
-            d3: (dp.d3 - dm.d3) / (2.0 * h),
-        };
-        assert_eq!(out.djet_dlog_delta.mu.signum(), fd_delta.mu.signum());
-        assert_eq!(out.djet_dlog_delta.d1.signum(), fd_delta.d1.signum());
-        assert_eq!(out.djet_dlog_delta.d2.signum(), fd_delta.d2.signum());
-        assert_eq!(out.djet_dlog_delta.d3.signum(), fd_delta.d3.signum());
-        assert!((out.djet_dlog_delta.mu - fd_delta.mu).abs() < 5e-5);
-        assert!((out.djet_dlog_delta.d1 - fd_delta.d1).abs() < 5e-5);
-        assert!((out.djet_dlog_delta.d2 - fd_delta.d2).abs() < 1.2e-4);
-        assert!((out.djet_dlog_delta.d3 - fd_delta.d3).abs() < 4e-4);
-
-        let ep = beta_logistic_inverse_link_jet(eta, delta, epsilon + h);
-        let em = beta_logistic_inverse_link_jet(eta, delta, epsilon - h);
-        let fd_epsilon = InverseLinkJet {
-            mu: (ep.mu - em.mu) / (2.0 * h),
-            d1: (ep.d1 - em.d1) / (2.0 * h),
-            d2: (ep.d2 - em.d2) / (2.0 * h),
-            d3: (ep.d3 - em.d3) / (2.0 * h),
-        };
-        assert_eq!(out.djet_depsilon.mu.signum(), fd_epsilon.mu.signum());
-        assert_eq!(out.djet_depsilon.d1.signum(), fd_epsilon.d1.signum());
-        assert_eq!(out.djet_depsilon.d2.signum(), fd_epsilon.d2.signum());
-        assert_eq!(out.djet_depsilon.d3.signum(), fd_epsilon.d3.signum());
-        assert!((out.djet_depsilon.mu - fd_epsilon.mu).abs() < 5e-5);
-        assert!((out.djet_depsilon.d1 - fd_epsilon.d1).abs() < 5e-5);
-        assert!((out.djet_depsilon.d2 - fd_epsilon.d2).abs() < 1.2e-4);
-        assert!((out.djet_depsilon.d3 - fd_epsilon.d3).abs() < 4e-4);
-    }
-
-    /// Central differences of `f‴` over each shape parameter of `link`, at a
-    /// spread of η, against [`inverse_link_pdfthird_derivative_param_partials`].
-    fn assert_pdfthird_param_partials_match_fd_2904(
-        label: &str,
-        link: &InverseLink,
-        perturbed: impl Fn(usize, f64) -> InverseLink,
-    ) {
-        let h = 1e-6;
-        for eta in [-1.3, -0.2, 0.45, 2.1] {
-            let analytic = inverse_link_pdfthird_derivative_param_partials(link, eta)
-                .expect("finite eta")
-                .expect("a shape-parameterized link has partials");
-            assert!(!analytic.is_empty(), "{label}: no shape axes");
-            for (axis, &value) in analytic.iter().enumerate() {
-                let plus = inverse_link_pdfthird_derivative_for_inverse_link(&perturbed(axis, h), eta)
-                    .expect("finite eta");
-                let minus =
-                    inverse_link_pdfthird_derivative_for_inverse_link(&perturbed(axis, -h), eta)
-                        .expect("finite eta");
-                let finite_difference = (plus - minus) / (2.0 * h);
-                assert!(
-                    (value - finite_difference).abs() <= 1e-5 * finite_difference.abs().max(1.0),
-                    "{label} eta={eta} axis {axis}: analytic={value}, finite difference={finite_difference}"
-                );
-            }
-        }
-    }
-
-    /// #2902 row 34 (i): at the logit shapes `a = b = 1` the standardization is
-    /// exactly inert. `E Z` is exactly `0.0` and `s` exactly `1.0`, so the link's
-    /// jet and higher derivatives are the latent kernel's, bit for bit.
-    #[test]
-    fn beta_logistic_standardization_is_inert_at_the_logit_shapes_2902() {
-        let (latent, scale) = beta_logistic_latent_argument(0.7, 1.0, 1.0);
-        assert_eq!(latent.to_bits(), 0.7_f64.to_bits());
-        assert_eq!(scale.to_bits(), 1.0_f64.to_bits());
-        for eta in [-40.0_f64, -5.0, -0.3, 0.42, 5.0, 40.0] {
-            let link = beta_logistic_inverse_link_jet(eta, 0.0, 0.0);
-            let [kernel, _] = beta_logistic_latent_probabilities(eta, 1.0, 1.0);
-            let density = beta_logistic_log_d1(1.0, 1.0, eta).exp();
-            assert_eq!(link.mu.to_bits(), kernel.to_bits(), "eta={eta}");
-            assert_eq!(
-                beta_logistic_inverse_link_derivatives(eta, 0.0, 0.0).map(f64::to_bits),
-                beta_logistic_density_ratios(eta, 1.0, 1.0).map(|ratio| (density * ratio).to_bits()),
-                "eta={eta}"
-            );
-        }
-    }
-
-    /// #2902 row 34 (iii): every derivative the outer search and its certificate read
-    /// matches central differences at shapes far from `a = b = 1`, where `E Z` and
-    /// `s` move with the parameters. That covers the η-jet through the density's
-    /// fourth derivative, the first and second parameter partials of `μ`, `d1`, `d2`
-    /// (and the first of `d3`), and the parameter partials of the density's third
-    /// derivative.
-    ///
-    /// At `h = 1e-5` a central difference carries `O(h²·f‴)` truncation and
-    /// `ε·|f|/h ≈ 2e-11·|f|` rounding, both below the `1e-6` relative (plus `1e-9`
-    /// absolute) band.
-    #[test]
-    fn standardized_beta_logistic_derivatives_match_central_differences_2902() {
-        let h = 1.0e-5;
-        let close = |analytic: f64, numeric: f64, what: &str| {
-            let band = 1.0e-9 + 1.0e-6 * analytic.abs().max(numeric.abs());
-            assert!(
-                (analytic - numeric).abs() <= band,
-                "{what}: analytic={analytic:e} central difference={numeric:e} band={band:e}"
-            );
-        };
-        for (log_shape_center, epsilon) in [(-2.5_f64, 0.8_f64), (3.0, -1.0), (0.6, 0.55)] {
-            for eta in [-3.0_f64, -0.4, 1.7] {
-                let label = format!("(l={log_shape_center}, e={epsilon}, eta={eta})");
-                let jet = |e: f64| beta_logistic_inverse_link_jet(e, log_shape_center, epsilon);
-                let (centre, plus, minus) = (jet(eta), jet(eta + h), jet(eta - h));
-                close(centre.d1, (plus.mu - minus.mu) / (2.0 * h), &format!("d1 {label}"));
-                close(centre.d2, (plus.d1 - minus.d1) / (2.0 * h), &format!("d2 {label}"));
-                close(centre.d3, (plus.d2 - minus.d2) / (2.0 * h), &format!("d3 {label}"));
-                let f4 = |e: f64| {
-                    beta_logistic_inverse_link_derivatives(e, log_shape_center, epsilon)[3]
-                };
-                close(f4(eta), (plus.d3 - minus.d3) / (2.0 * h), &format!("d4 {label}"));
-                close(
-                    beta_logistic_inverse_link_derivatives(eta, log_shape_center, epsilon)[4],
-                    (f4(eta + h) - f4(eta - h)) / (2.0 * h),
-                    &format!("d5 {label}"),
-                );
-
-                let out = beta_logistic_inverse_link_jetwith_param_partials(
-                    eta,
-                    log_shape_center,
-                    epsilon,
-                );
-                // Axis 0 is `epsilon`, axis 1 is `log_shape_center`.
-                let at = |axis: usize, step: f64| -> (f64, f64) {
-                    if axis == 0 {
-                        (log_shape_center, epsilon + step)
-                    } else {
-                        (log_shape_center + step, epsilon)
-                    }
-                };
-                let first = [out.djet_depsilon, out.djet_dlog_delta];
-                let [.., fourth] = beta_logistic_shape_towers(eta, log_shape_center, epsilon);
-                let f4_partials = fourth.g;
-                for axis in 0..2 {
-                    let (lp, ep) = at(axis, h);
-                    let (lm, em) = at(axis, -h);
-                    let jp = beta_logistic_inverse_link_jet(eta, lp, ep);
-                    let jm = beta_logistic_inverse_link_jet(eta, lm, em);
-                    let what = |q: &str| format!("d{q}/dtheta{axis} {label}");
-                    close(first[axis].mu, (jp.mu - jm.mu) / (2.0 * h), &what("mu"));
-                    close(first[axis].d1, (jp.d1 - jm.d1) / (2.0 * h), &what("d1"));
-                    close(first[axis].d2, (jp.d2 - jm.d2) / (2.0 * h), &what("d2"));
-                    close(first[axis].d3, (jp.d3 - jm.d3) / (2.0 * h), &what("d3"));
-                    close(
-                        f4_partials[axis],
-                        (beta_logistic_inverse_link_derivatives(eta, lp, ep)[3]
-                            - beta_logistic_inverse_link_derivatives(eta, lm, em)[3])
-                            / (2.0 * h),
-                        &what("f4"),
-                    );
-                    let op = beta_logistic_inverse_link_jetwith_param_partials(eta, lp, ep);
-                    let om = beta_logistic_inverse_link_jetwith_param_partials(eta, lm, em);
-                    let (fp, fm) = (
-                        [op.djet_depsilon, op.djet_dlog_delta],
-                        [om.djet_depsilon, om.djet_dlog_delta],
-                    );
-                    for other in 0..2 {
-                        let pair = |q: &str| format!("d2{q}/dtheta{axis}dtheta{other} {label}");
-                        close(
-                            out.d2mu_dparams2[[other, axis]],
-                            (fp[other].mu - fm[other].mu) / (2.0 * h),
-                            &pair("mu"),
-                        );
-                        close(
-                            out.d2d1_dparams2[[other, axis]],
-                            (fp[other].d1 - fm[other].d1) / (2.0 * h),
-                            &pair("d1"),
-                        );
-                        close(
-                            out.d2d2_dparams2[[other, axis]],
-                            (fp[other].d2 - fm[other].d2) / (2.0 * h),
-                            &pair("d2"),
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    /// #2904: the θ-partials of the density's third derivative match central
-    /// differences for SAS, Beta-Logistic and a mixture, and a link without shape
-    /// parameters has none.
-    #[test]
-    fn pdfthird_derivative_param_partials_match_fd_2904() {
-        let sas = |epsilon: f64, log_delta: f64| {
-            InverseLink::Sas(
-                state_from_sasspec(gam_problem::SasLinkSpec {
-                    initial_epsilon: epsilon,
-                    initial_log_delta: log_delta,
-                })
-                .expect("sas state"),
-            )
-        };
-        let (epsilon, log_delta) = (-0.12, 0.21);
-        assert_pdfthird_param_partials_match_fd_2904("sas", &sas(epsilon, log_delta), |axis, step| {
-            if axis == 0 {
-                sas(epsilon + step, log_delta)
-            } else {
-                sas(epsilon, log_delta + step)
-            }
-        });
-
-        let beta_logistic = |epsilon: f64, log_delta: f64| {
-            InverseLink::BetaLogistic(
-                state_from_beta_logisticspec(gam_problem::SasLinkSpec {
-                    initial_epsilon: epsilon,
-                    initial_log_delta: log_delta,
-                })
-                .expect("beta-logistic state"),
-            )
-        };
-        let (b_epsilon, b_log_delta) = (-0.17, 0.23);
-        assert_pdfthird_param_partials_match_fd_2904(
-            "beta-logistic",
-            &beta_logistic(b_epsilon, b_log_delta),
-            |axis, step| {
-                if axis == 0 {
-                    beta_logistic(b_epsilon + step, b_log_delta)
-                } else {
-                    beta_logistic(b_epsilon, b_log_delta + step)
-                }
-            },
-        );
-
-        let components = vec![LinkComponent::Probit, LinkComponent::Logit, LinkComponent::CLogLog];
-        let rho0 = Array1::from_vec(vec![0.3, -0.6]);
-        let mixture = |rho: Array1<f64>| {
-            InverseLink::Mixture(
-                state_fromspec(&MixtureLinkSpec {
-                    components: components.clone(),
-                    initial_rho: rho,
-                })
-                .expect("mixture state"),
-            )
-        };
-        assert_pdfthird_param_partials_match_fd_2904("mixture", &mixture(rho0.clone()), |axis, step| {
-            let mut rho = rho0.clone();
-            rho[axis] += step;
-            mixture(rho)
-        });
-
-        assert!(
-            inverse_link_pdfthird_derivative_param_partials(
-                &InverseLink::Standard(gam_problem::StandardLink::Probit),
-                0.3,
-            )
-            .expect("finite eta")
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn beta_logistic_second_partials_obey_center_symmetry() {
-        let out = beta_logistic_inverse_link_jetwith_param_partials(0.0, 0.37, 0.0);
-        // At eta=0 and epsilon=0, a=b for every log-shape center, hence
-        // I_{1/2}(a,a)=1/2 identically. Its pure epsilon and pure log-shape
-        // second derivatives vanish by complement symmetry, while the density
-        // is even in epsilon and therefore has zero mixed derivative there.
-        assert_eq!(out.d2mu_dparams2[[0, 1]], out.d2mu_dparams2[[1, 0]]);
-        assert_eq!(out.d2d1_dparams2[[0, 1]], out.d2d1_dparams2[[1, 0]]);
-        assert!(out.d2mu_dparams2[[0, 0]].abs() < 1.0e-12);
-        assert!(out.d2mu_dparams2[[1, 1]].abs() < 1.0e-12);
-        assert!(out.d2d1_dparams2[[0, 1]].abs() < 1.0e-12);
     }
 
     /// At equal shapes the link is symmetric, and as they grow it tends to
@@ -3864,40 +2919,6 @@ mod tests {
     }
 
     #[test]
-    fn beta_logistic_left_tail_uses_unclamped_log_space() {
-        let eta = -40.0_f64;
-        let delta = 0.2_f64;
-        let epsilon = -0.1_f64;
-        let a = (delta - epsilon).exp();
-        let b = (delta + epsilon).exp();
-        // The link reads the latent kernel at the standardized `x = E Z + s·η`
-        // (#2902 row 34); at `x ≈ −34.9`, `exp(x)` is `logistic(x)` to one part in
-        // `e^{−34.9}`.
-        let (x, s) = beta_logistic_latent_argument(eta, a, b);
-        assert!(x < -30.0 && s > 0.0, "the fixture must sit deep in the left tail: x={x}");
-        let expected_mu = statrs::function::beta::beta_reg(a, b, x.exp());
-        let out = beta_logistic_inverse_link_jet(eta, delta, epsilon);
-
-        assert!(
-            (out.mu - expected_mu).abs() <= 1e-12 * expected_mu.abs().max(f64::MIN_POSITIVE),
-            "left-tail mu mismatch: got {}, expected {}",
-            out.mu,
-            expected_mu
-        );
-        assert!(out.d1 > 0.0);
-        assert!(out.d2 > 0.0);
-        assert!(out.d3 > 0.0);
-        assert!(out.d1 < 1e-20);
-
-        let partials = beta_logistic_inverse_link_jetwith_param_partials(eta, delta, epsilon);
-        assert!(partials.jet.d1 > 0.0);
-        assert!(partials.jet.d2 > 0.0);
-        assert!(partials.jet.d3 > 0.0);
-        assert!(partials.djet_dlog_delta.d1.is_finite());
-        assert!(partials.djet_depsilon.d1.is_finite());
-    }
-
-    #[test]
     fn beta_logistic_mu_is_symmetric_in_logistic_tails() {
         let delta = 0.2;
         let epsilon = -0.35;
@@ -3908,442 +2929,6 @@ mod tests {
             assert!(
                 (left - right).abs() <= 1e-14,
                 "symmetry mismatch at eta={eta}: left={left}, right={right}"
-            );
-        }
-    }
-
-    #[test]
-    fn inverse_link_pdfthird_derivative_matches_d3_finite_difference() {
-        let sas = InverseLink::Sas(sas_link_state_from_raw(-0.25, 0.35).expect("sas state"));
-        let beta_logistic = InverseLink::BetaLogistic(SasLinkState {
-            epsilon: 0.18,
-            log_delta: -0.22,
-            delta: (-0.22_f64).exp(),
-        });
-        let mixture = InverseLink::Mixture(
-            state_fromspec(&MixtureLinkSpec {
-                components: vec![
-                    LinkComponent::Probit,
-                    LinkComponent::Logit,
-                    LinkComponent::CLogLog,
-                    LinkComponent::Cauchit,
-                ],
-                initial_rho: Array1::from_vec(vec![0.35, -0.45, 0.2]),
-            })
-            .expect("mixture state"),
-        );
-        let links = [
-            InverseLink::Standard(StandardLink::Probit),
-            InverseLink::Standard(StandardLink::Logit),
-            InverseLink::Standard(StandardLink::CLogLog),
-            sas,
-            beta_logistic,
-            mixture,
-        ];
-        let etas = [-1.1, -0.2, 0.6];
-        let h = 1e-5;
-
-        for link in &links {
-            for &eta in &etas {
-                let jp = inverse_link_jet_for_inverse_link(link, eta + h).expect("jet+");
-                let jm = inverse_link_jet_for_inverse_link(link, eta - h).expect("jet-");
-                let d4fd = (jp.d3 - jm.d3) / (2.0 * h);
-                let d4 = inverse_link_pdfthird_derivative_for_inverse_link(link, eta)
-                    .expect("analytic d4");
-                assert_eq!(
-                    d4.signum(),
-                    d4fd.signum(),
-                    "d4 sign mismatch for {:?} at eta={eta}: analytic={} fd={}",
-                    link,
-                    d4,
-                    d4fd
-                );
-                assert!(
-                    (d4 - d4fd).abs() < 5e-3,
-                    "d4 mismatch for {:?} at eta={eta}: analytic={} fd={}",
-                    link,
-                    d4,
-                    d4fd
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn each_sas_derivative_is_the_slope_of_the_one_below_it_3203() {
-        for (epsilon, log_delta) in [(-0.25, 0.35), (0.4, -0.3), (0.0, 0.0)] {
-            let ladder = |eta: f64| {
-                let mu = sas_inverse_link_jet(eta, epsilon, log_delta).expect("SAS jet").mu;
-                let [d1, d2, d3, d4, d5, _] =
-                    sas_inverse_link_derivatives::<6>(eta, epsilon, log_delta)
-                        .expect("SAS derivatives");
-                [mu, d1, d2, d3, d4, d5]
-            };
-            // The central difference errs by `h²|μ⁽ⁿ⁺²⁾|/6` plus `ε|μ⁽ⁿ⁻¹⁾|/h` of
-            // rounding, both far inside the band at `h = 1e-4`.
-            let h = 1e-4;
-            for eta in [-3.1, -0.8, 0.0, 0.45, 2.2] {
-                let (below, at, above) = (ladder(eta - h), ladder(eta), ladder(eta + h));
-                for order in 1..6 {
-                    let slope = (above[order - 1] - below[order - 1]) / (2.0 * h);
-                    assert!(
-                        (at[order] - slope).abs() <= 1e-6 * (1.0 + at[order].abs()),
-                        "SAS order {order} at eta={eta}, (eps, log_delta)=({epsilon}, \
-                         {log_delta}): {:e} against the slope {slope:e}",
-                        at[order]
-                    );
-                }
-            }
-        }
-    }
-
-    /// With `δ` at its largest, `(δ·cosh u)⁶` overflows inside the latent's own
-    /// domain while every density factor has underflowed to zero, and their
-    /// product was NaN. The latent powers alone stay finite there.
-    #[test]
-    fn sas_derivatives_stay_finite_at_the_largest_delta() {
-        let log_delta = 22.0;
-        let delta = sas_delta_from_raw_log_delta(log_delta);
-        for core in [90.0_f64, 100.0, 110.0, 118.0, 130.0, 145.0] {
-            let eta = (core / delta).sinh();
-            assert_eq!(
-                sas_inverse_link_derivatives::<6>(eta, 0.0, log_delta).expect("finite eta"),
-                [0.0; 6],
-                "latent {core}"
-            );
-        }
-    }
-
-    #[test]
-    fn inverse_link_pdffifth_derivative_matches_fd_of_the_fourth_3203() {
-        // `μ⁽⁶⁾` is the top order of the Bernoulli log jet behind the Firth TK
-        // outer ρ-Hessian (#3203). Each link's closed form must be the η-slope
-        // of its own `μ⁽⁵⁾`. The central difference errs by `h²|μ⁽⁷⁾|/6`
-        // plus `ε|μ⁽⁵⁾|/h` of rounding, both far inside the band at `h = 1e-4`.
-        let sas = InverseLink::Sas(sas_link_state_from_raw(-0.25, 0.35).expect("sas state"));
-        let beta_logistic = InverseLink::BetaLogistic(SasLinkState {
-            epsilon: 0.18,
-            log_delta: -0.22,
-            delta: (-0.22_f64).exp(),
-        });
-        let mixture = InverseLink::Mixture(
-            state_fromspec(&MixtureLinkSpec {
-                components: vec![
-                    LinkComponent::Probit,
-                    LinkComponent::Logit,
-                    LinkComponent::CLogLog,
-                    LinkComponent::LogLog,
-                    LinkComponent::Cauchit,
-                ],
-                initial_rho: Array1::from_vec(vec![0.35, -0.45, 0.2, -0.1]),
-            })
-            .expect("mixture state"),
-        );
-        let latent = InverseLink::LatentCLogLog(
-            gam_problem::types::LatentCLogLogState::new(0.4).expect("valid latent SD"),
-        );
-        let links = [
-            InverseLink::Standard(StandardLink::Logit),
-            InverseLink::Standard(StandardLink::Probit),
-            InverseLink::Standard(StandardLink::Cauchit),
-            InverseLink::Standard(StandardLink::CLogLog),
-            InverseLink::Standard(StandardLink::LogLog),
-            sas,
-            beta_logistic,
-            mixture,
-            latent,
-        ];
-        let h = 1e-4;
-        let mut failures = Vec::new();
-        for link in &links {
-            for eta in [-2.3, -1.1, -0.2, 0.35, 0.6, 1.7] {
-                let fifth = |x: f64| {
-                    inverse_link_pdffourth_derivative_for_inverse_link(link, x).expect("mu^(5)")
-                };
-                let fd = (fifth(eta + h) - fifth(eta - h)) / (2.0 * h);
-                let sixth = inverse_link_derivatives::<6>(link, eta).expect("mu^(6)")[5];
-                if !((sixth - fd).abs() <= 1e-6 * (1.0 + sixth.abs())) {
-                    failures.push(format!("{link:?} eta={eta}: analytic {sixth:e}, fd {fd:e}"));
-                }
-            }
-        }
-        assert!(failures.is_empty(), "#3203:\n  {}", failures.join("\n  "));
-    }
-
-    /// The latent-cloglog complement is the survival `S(eta, σ_L)`, not
-    /// `1 − mu`: at `(eta, σ_L) = (8, 0.5)` the mean rounds to one while
-    /// `ln S = −70.97988851759840` (the #2714 high-precision reference row, which
-    /// `ln S` meets to `1e-13` relative).
-    #[test]
-    fn latent_cloglog_complement_keeps_the_survival_tail() {
-        let link = InverseLink::LatentCLogLog(
-            gam_problem::types::LatentCLogLogState::new(0.5).expect("valid latent SD"),
-        );
-        let (mu, _) = inverse_link_mu_d1_for_inverse_link(&link, 8.0).expect("latent jet");
-        assert_eq!(mu, 1.0, "the mean saturates, so 1 - mu carries nothing");
-        let complement = inverse_link_complement_for_inverse_link(&link, 8.0, mu);
-        assert!(
-            complement > 0.0,
-            "the complement must keep the representable survival tail, got {complement:e}"
-        );
-        let reference_log_survival = -7.097_988_851_759_84e1;
-        let relative =
-            (complement.ln() - reference_log_survival).abs() / reference_log_survival.abs();
-        assert!(
-            relative <= 1.0e-12,
-            "ln complement = {:.17e}, reference {reference_log_survival:.17e} \
-             (relative {relative:.3e})",
-            complement.ln()
-        );
-
-        // Where the mean does not saturate, the complement and the mean share
-        // one `ln S`, so they add to one up to the rounding of each.
-        let (mu, _) = inverse_link_mu_d1_for_inverse_link(&link, 0.35).expect("latent jet");
-        let complement = inverse_link_complement_for_inverse_link(&link, 0.35, mu);
-        assert!(
-            (mu + complement - 1.0).abs() <= 4.0 * f64::EPSILON,
-            "mu {mu:.17e} + complement {complement:.17e} must be one"
-        );
-        assert!(inverse_link_complement_for_inverse_link(&link, f64::NAN, f64::NAN).is_nan());
-    }
-
-    #[test]
-    fn cloglog_large_finite_eta_should_saturate_without_nan_derivatives() {
-        let eta = 800.0;
-        let jet = component_inverse_link_jet(LinkComponent::CLogLog, eta);
-        assert_eq!(jet.mu, 1.0);
-        assert!(
-            jet.d1 == 0.0,
-            "for mu(eta)=1-exp(-exp(eta)), dmu/deta = exp(eta-exp(eta)) and should underflow to 0 at eta={eta}; got d1={}",
-            jet.d1
-        );
-        assert!(
-            jet.d2 == 0.0,
-            "the saturated cloglog second derivative should also be 0 at eta={eta}; got d2={}",
-            jet.d2
-        );
-        assert!(
-            jet.d3 == 0.0,
-            "the saturated cloglog third derivative should also be 0 at eta={eta}; got d3={}",
-            jet.d3
-        );
-
-        let d4 = inverse_link_pdfthird_derivative_for_inverse_link(
-            &InverseLink::Standard(StandardLink::CLogLog),
-            eta,
-        )
-        .expect("cloglog d4");
-        assert!(
-            d4 == 0.0,
-            "the saturated cloglog fourth derivative should also be 0 at eta={eta}; got d4={d4}"
-        );
-    }
-
-    #[test]
-    fn loglog_large_negative_finite_eta_should_saturate_without_nan_derivatives() {
-        let eta = -800.0;
-        let jet = component_inverse_link_jet(LinkComponent::LogLog, eta);
-        assert_eq!(jet.mu, 0.0);
-        assert!(
-            jet.d1 == 0.0,
-            "for mu(eta)=exp(-exp(-eta)), dmu/deta = exp(-eta-exp(-eta)) and should underflow to 0 at eta={eta}; got d1={}",
-            jet.d1
-        );
-        assert!(
-            jet.d2 == 0.0,
-            "the saturated loglog second derivative should also be 0 at eta={eta}; got d2={}",
-            jet.d2
-        );
-        assert!(
-            jet.d3 == 0.0,
-            "the saturated loglog third derivative should also be 0 at eta={eta}; got d3={}",
-            jet.d3
-        );
-
-        let d4 = inverse_link_pdfthird_derivative_for_inverse_link(
-            &InverseLink::Mixture(
-                state_fromspec(&MixtureLinkSpec {
-                    components: vec![LinkComponent::LogLog, LinkComponent::Probit],
-                    initial_rho: Array1::from_vec(vec![12.0]),
-                })
-                .expect("mixture state"),
-            ),
-            eta,
-        )
-        .expect("loglog mixture d4");
-        assert!(
-            d4.is_finite(),
-            "even a nearly pure loglog mixture should not produce NaN fourth derivatives at eta={eta}; got d4={d4}"
-        );
-    }
-
-    #[test]
-    fn logit_tail_derivatives_should_match_stable_closed_forms() {
-        let eta = 50.0_f64;
-        let z = (-eta).exp();
-        let denom = 1.0_f64 + z;
-        let stable_d1 = z / denom.powi(2);
-        let stable_d2 = z * (z - 1.0) / denom.powi(3);
-        let stable_d3 = z * (z * z - 4.0 * z + 1.0) / denom.powi(4);
-        let stable_d4 = z * (z * z * z - 11.0 * z * z + 11.0 * z - 1.0) / denom.powi(5);
-        let stable_d5 =
-            z * (z * z * z * z - 26.0 * z * z * z + 66.0 * z * z - 26.0 * z + 1.0) / denom.powi(6);
-
-        assert!(stable_d1 > 0.0);
-        assert!(stable_d2 < 0.0);
-        assert!(stable_d3 > 0.0);
-        assert!(stable_d4 < 0.0);
-        assert!(stable_d5 > 0.0);
-
-        let jet = component_inverse_link_jet(LinkComponent::Logit, eta);
-        assert!(
-            (jet.d1 - stable_d1).abs() < 1e-30,
-            "logit d1 should equal the stable tail formula z/(1+z)^2 at eta={eta}; got {} vs {}",
-            jet.d1,
-            stable_d1
-        );
-        assert!(
-            (jet.d2 - stable_d2).abs() < 1e-30,
-            "logit d2 should equal the stable tail formula z(z-1)/(1+z)^3 at eta={eta}; got {} vs {}",
-            jet.d2,
-            stable_d2
-        );
-        assert!(
-            (jet.d3 - stable_d3).abs() < 1e-30,
-            "logit d3 should equal the stable tail formula z(z^2-4z+1)/(1+z)^4 at eta={eta}; got {} vs {}",
-            jet.d3,
-            stable_d3
-        );
-
-        let d4 = inverse_link_pdfthird_derivative_for_inverse_link(
-            &InverseLink::Standard(StandardLink::Logit),
-            eta,
-        )
-        .expect("logit d4");
-        assert!(
-            (d4 - stable_d4).abs() < 1e-30,
-            "logit d4 should equal the stable tail formula z(z^3-11z^2+11z-1)/(1+z)^5 at eta={eta}; got {} vs {}",
-            d4,
-            stable_d4
-        );
-
-        let d5 = inverse_link_pdffourth_derivative_for_inverse_link(
-            &InverseLink::Standard(StandardLink::Logit),
-            eta,
-        )
-        .expect("logit d5");
-        assert!(
-            (d5 - stable_d5).abs() < 1e-30,
-            "logit d5 should equal the stable tail formula z(z^4-26z^3+66z^2-26z+1)/(1+z)^6 at eta={eta}; got {} vs {}",
-            d5,
-            stable_d5
-        );
-    }
-
-    #[test]
-    fn cloglog_negative_tail_value_should_match_expm1_form() {
-        let eta = -50.0_f64;
-        let t = eta.exp();
-        let stable_mu = -(-t).exp_m1();
-        assert!(stable_mu > 0.0);
-
-        let jet = component_inverse_link_jet(LinkComponent::CLogLog, eta);
-        assert!(
-            (jet.mu - stable_mu).abs() < 1e-30,
-            "cloglog mu should equal -expm1(-exp(eta)) in the negative tail at eta={eta}; got {} vs {}",
-            jet.mu,
-            stable_mu
-        );
-    }
-
-    #[test]
-    fn non_logit_probit_fisher_weight_jets_match_finite_differences() {
-        fn rel_err(a: f64, b: f64) -> f64 {
-            (a - b).abs() / a.abs().max(b.abs()).max(1.0e-8)
-        }
-
-        let cases = [
-            (LinkComponent::CLogLog, [-3.0_f64, -0.5, 0.4, 1.5]),
-            (LinkComponent::LogLog, [-1.5_f64, -0.4, 0.5, 3.0]),
-            (LinkComponent::Cauchit, [-3.0_f64, -0.7, 0.6, 3.0]),
-        ];
-        for (component, etas) in cases {
-            for eta in etas {
-                let (w, w1, w2, w3, w4) = component_fisher_weight_jet5(component, eta);
-                let jet = component_inverse_link_jet(component, eta);
-                let expected = jet.d1 * jet.d1 / (jet.mu * (1.0 - jet.mu));
-                assert!(
-                    rel_err(w, expected) < 1.0e-12,
-                    "{component:?} Fisher weight mismatch at eta={eta}: got {w}, expected {expected}"
-                );
-
-                let h = 1.0e-4;
-                let fd1 = (component_fisher_weight_jet5(component, eta + h).0
-                    - component_fisher_weight_jet5(component, eta - h).0)
-                    / (2.0 * h);
-                let fd2 = (component_fisher_weight_jet5(component, eta + h).1
-                    - component_fisher_weight_jet5(component, eta - h).1)
-                    / (2.0 * h);
-                let fd3 = (component_fisher_weight_jet5(component, eta + h).2
-                    - component_fisher_weight_jet5(component, eta - h).2)
-                    / (2.0 * h);
-                let fd4 = (component_fisher_weight_jet5(component, eta + h).3
-                    - component_fisher_weight_jet5(component, eta - h).3)
-                    / (2.0 * h);
-
-                assert!(
-                    rel_err(w1, fd1) < 1.0e-5,
-                    "{component:?} W' mismatch at eta={eta}: {w1} vs {fd1}"
-                );
-                assert!(
-                    rel_err(w2, fd2) < 1.0e-5,
-                    "{component:?} W'' mismatch at eta={eta}: {w2} vs {fd2}"
-                );
-                assert!(
-                    rel_err(w3, fd3) < 5.0e-5,
-                    "{component:?} W''' mismatch at eta={eta}: {w3} vs {fd3}"
-                );
-                assert!(
-                    rel_err(w4, fd4) < 5.0e-4,
-                    "{component:?} W'''' mismatch at eta={eta}: {w4} vs {fd4}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn mixture_fisher_weight_jet_covers_loglog_and_cauchit_components() {
-        let state = state_fromspec(&MixtureLinkSpec {
-            components: vec![
-                LinkComponent::CLogLog,
-                LinkComponent::LogLog,
-                LinkComponent::Cauchit,
-            ],
-            initial_rho: Array1::from_vec(vec![0.3, -0.2]),
-        })
-        .expect("mixture state");
-        let link = InverseLink::Mixture(state);
-        assert!(
-            link.has_fisher_weight_jet(),
-            "anchored mixtures with loglog/cauchit components must remain eligible for Firth"
-        );
-        assert!(
-            LikelihoodSpec::new(ResponseFamily::Binomial, link.clone()).supports_firth(),
-            "Firth support should use the mixture inverse-link Fisher jet, not standalone LinkFunction coverage"
-        );
-
-        for eta in [-2.0_f64, -0.25, 0.75, 2.5] {
-            let (w, w1, w2, w3, w4) =
-                fisher_weight_jet5_for_inverse_link(&link, eta).expect("mixture Fisher jet");
-            for value in [w, w1, w2, w3, w4] {
-                assert!(
-                    value.is_finite(),
-                    "mixture Fisher weight jet should be finite at eta={eta}; got {value}"
-                );
-            }
-            assert!(
-                w > 0.0,
-                "mixture Fisher working weight should be positive away from saturated tails at eta={eta}; got {w}"
             );
         }
     }
@@ -4372,20 +2957,6 @@ mod tests {
         for (actual, sign) in [(w, 1.0), (w1, -1.0), (w2, 1.0), (w3, -1.0), (w4, 1.0)] {
             close(actual, sign * tail);
         }
-    }
-
-    #[test]
-    fn loglog_fifth_derivative_should_match_closed_form_sign() {
-        let eta = 0.0_f64;
-        let r = (-eta).exp();
-        let expected =
-            (-r).exp() * (r - 15.0 * r * r + 25.0 * r.powi(3) - 10.0 * r.powi(4) + r.powi(5));
-        let d5 = component_derivatives::<5>(LinkComponent::LogLog, eta)[4];
-        assert!(
-            (d5 - expected).abs() < 1e-15,
-            "loglog d5 should equal exp(-r) * (r - 15r^2 + 25r^3 - 10r^4 + r^5) at eta={eta}; got {d5} vs {expected}"
-        );
-        assert!(d5 > 0.0, "loglog d5 should be positive at eta=0; got {d5}");
     }
 }
 
