@@ -49,9 +49,9 @@
   of several variables, the closed direction was penalized 24 times less than the open one under
   the strength they share, and up to 40,320 times less for higher orders. Such a smooth now changes.
 - **A `matern()` fit needs a third of the steps to find its length.** The search now follows the exact
-  second derivatives of the criterion, which it computed only at the end. `matern(x, z)` takes 0.5 instead
-  of 0.9 s on 500 rows, `matern(x, z, w)` 16 instead of 29 s on 5,000 rows. The scores and the errors are
-  the same.
+  second derivatives of the criterion, which it computed only at the end. Over 19 fits with a normal
+  response, of 300 to 20,000 rows, it evaluates the criterion 1,310 instead of 4,704 times. The scores and
+  the errors are the same.
 - **The length of a `matern()` on many rows is first learned on 20,000 of them.** With at least 40,000
   rows, the search on all rows starts at the length and the smoothing found there. It is the same model.
 - **A Parquet column of whole numbers used as a factor keeps all of them apart.** IDs above 2^53 that
