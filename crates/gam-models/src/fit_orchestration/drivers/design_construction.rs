@@ -332,221 +332,85 @@ fn bounded_user_to_latent(beta: f64, min: f64, max: f64) -> f64 {
     (beta - min).ln() - (max - beta).ln()
 }
 
-/// One bounded coefficient column for posterior sampling: its position in the
-/// (internal, conditioned) coefficient vector and the interval bounds expressed
-/// on that same internal scale.
-#[derive(Debug, Clone, Copy)]
-pub struct BoundedSampleColumn {
-    /// Column index into the internal (conditioned) coefficient vector.
-    pub col_idx: usize,
-    /// Lower interval bound on the internal scale.
-    pub min: f64,
-    /// Upper interval bound on the internal scale.
-    pub max: f64,
+/// The bounded terms of `spec`, whose linear columns begin at column `first`. `scale_of` gives the
+/// scale each column was divided by, and with it the units of its coefficient.
+fn bounded_linear_terms(
+    spec: &TermCollectionSpec,
+    first: usize,
+    scale_of: impl Fn(usize) -> f64,
+) -> Vec<BoundedLinearTermMeta> {
+    let columns = spec.linear_terms.iter().zip(first..);
+    let bounded = columns.filter_map(|(term, col_idx)| {
+        let LinearCoefficientGeometry::Bounded { min, max, prior } = &term.coefficient_geometry
+        else {
+            return None;
+        };
+        let [min, max] = [min, max].map(|bound| bound * scale_of(col_idx));
+        let latent_center = match prior {
+            BoundedCoefficientPriorSpec::Shrinkage => bounded_shrinkage_latent_center(min, max),
+            BoundedCoefficientPriorSpec::Beta { .. } => 0.0,
+        };
+        Some(BoundedLinearTermMeta { col_idx, min, max, prior: prior.clone(), latent_center })
+    });
+    bounded.collect()
 }
 
-/// Exact posterior draws for a model with `bounded()` coefficients.
-///
-/// The bounded custom family fits each bounded coefficient as a smooth interval
-/// transform `beta = min + (max - min)·sigmoid(theta)` of an unconstrained
-/// latent `theta`. The Laplace approximation is *Gaussian on the latent scale*
-/// — that is precisely the scale on which the fit treats the coefficient as an
-/// unconstrained, locally-quadratic parameter. Sampling a Gaussian directly on
-/// the user (bounded) scale is wrong twice over: it can place mass outside
-/// `[min, max]`, and it discards the boundary-induced skew that the nonlinear
-/// map produces. This routine instead draws `theta ~ N(theta_mode, H_latent^{-1})`
-/// and pushes every draw through the *exact* interval map, so user-scale draws
-/// always lie strictly inside the interval and carry the correct skew.
-///
-/// Coordinate bookkeeping. The caller supplies the user-scale mode `beta_user`
-/// and the user-scale penalized Hessian `user_hessian` (both in *internal /
-/// conditioned* coordinates — i.e. before `backtransform_*` to the original
-/// data scale) together with the internal-scale bounds for each bounded column.
-/// The user-scale Hessian relates to the latent-scale Hessian by the diagonal
-/// delta-method Jacobian `J = diag(db/dtheta)`:
-///   `H_user = J^{-1} H_latent J^{-1}`  ⇒  `H_latent = J H_user J`,
-/// which is exactly the inverse of `transform_bounded_latent_precision_to_user_internal`.
-/// Non-bounded columns have `J_ii = 1`, so they are sampled as the ordinary
-/// Gaussian Laplace draw and returned unchanged.
-///
-/// Dispersion. `user_hessian` is the UNSCALED penalized Hessian `H_user`
-/// (unit implicit dispersion). For a free-dispersion family the latent
-/// posterior covariance is `φ̂·H_latent⁻¹`, so the caller passes
-/// `sqrt_cov_scale = √φ̂` (the coefficient-covariance scale `√σ̂²` for a
-/// profiled Gaussian, `1` for fixed-scale families like Binomial) and every
-/// latent perturbation is multiplied by it. This makes the draw covariance
-/// `sqrt_cov_scale² · H_latent⁻¹`, matching the fit's reported
-/// `Vb = cov_scale·H_user⁻¹` exactly (gam#1514) — without it a Gaussian
-/// bounded slope's draws were ~`1/σ̂` too wide.
-///
-/// Returns the draws as a `(n_draws, p)` matrix on the *internal* user scale
-/// (still conditioned); the caller back-transforms to the original data scale
-/// with the same conditioning it used for the point estimate.
-pub fn sample_bounded_latent_posterior_internal(
-    beta_user: &Array1<f64>,
-    user_hessian: &Array2<f64>,
-    bounded_columns: &[BoundedSampleColumn],
-    n_draws: usize,
-    sqrt_cov_scale: f64,
-    base_seed: u64,
-) -> Result<Array2<f64>, EstimationError> {
-    let p = beta_user.len();
-    if user_hessian.nrows() != p || user_hessian.ncols() != p {
-        crate::bail_invalid_estim!(
-            "bounded posterior sampling dimension mismatch: mode has {p} entries, user Hessian is {}x{}",
-            user_hessian.nrows(),
-            user_hessian.ncols()
-        );
-    }
-    if beta_user.iter().any(|value| !value.is_finite()) {
-        crate::bail_invalid_estim!("bounded posterior sampling requires a finite mode");
-    }
-    if user_hessian.iter().any(|value| !value.is_finite()) {
-        crate::bail_invalid_estim!("bounded posterior sampling requires a finite Hessian");
-    }
-    if !(sqrt_cov_scale.is_finite() && sqrt_cov_scale >= 0.0) {
-        crate::bail_invalid_estim!(
-            "bounded posterior sampling covariance scale must be finite and non-negative, got {sqrt_cov_scale}"
-        );
+/// The scale a model with `bounded()` coefficients is fitted on: there a bounded coefficient is
+/// its logit between the bounds, less the center of its prior, and any other is itself.
+pub struct BoundedCoordinates(Vec<BoundedLinearTermMeta>);
+
+impl BoundedCoordinates {
+    /// `None` for a `spec` without a bounded term. Its linear columns begin at column `first`.
+    pub fn of(spec: &TermCollectionSpec, first: usize) -> Option<Self> {
+        let terms = bounded_linear_terms(spec, first, |_| 1.0);
+        (!terms.is_empty()).then_some(Self(terms))
     }
 
-    // Latent mode and delta-method Jacobian, column by column.
-    let mut theta_mode = beta_user.clone();
-    let mut jac_diag = Array1::<f64>::ones(p);
-    for bc in bounded_columns {
-        if bc.col_idx >= p {
-            crate::bail_invalid_estim!(
-                "bounded posterior sampling: bounded column index {} out of range for {p} coefficients",
-                bc.col_idx
-            );
-        }
-        if !(bc.min.is_finite()
-            && bc.max.is_finite()
-            && (bc.max - bc.min).is_finite()
-            && bc.min < beta_user[bc.col_idx]
-            && beta_user[bc.col_idx] < bc.max)
-        {
-            crate::bail_invalid_estim!(
-                "bounded posterior sampling column {} requires finite bounds with a finite width and a mode strictly inside ({}, {}); got {}",
-                bc.col_idx,
-                bc.min,
-                bc.max,
-                beta_user[bc.col_idx]
-            );
-        }
-        let theta_i = bounded_user_to_latent(beta_user[bc.col_idx], bc.min, bc.max);
-        let [_, db_dtheta, ..] = bounded_map(theta_i, bc.min, bc.max);
-        if !(theta_i.is_finite() && db_dtheta.is_finite() && db_dtheta > 0.0) {
-            crate::bail_invalid_estim!(
-                "bounded posterior sampling column {} has unrepresentable latent geometry: theta={theta_i}, d_beta/d_theta={db_dtheta}",
-                bc.col_idx
-            );
-        }
-        theta_mode[bc.col_idx] = theta_i;
-        jac_diag[bc.col_idx] = db_dtheta;
+    /// The columns of the bounded coefficients.
+    pub fn columns(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.iter().map(|term| term.col_idx)
     }
 
-    // H_latent = J H_user J  (J diagonal). This is the exact inverse of the
-    // user-scale precision transform applied at fit time.
-    let mut h_latent = user_hessian.clone();
-    for i in 0..p {
-        let ji = jac_diag[i];
-        if ji != 1.0 {
-            h_latent.row_mut(i).mapv_inplace(|v| v * ji);
-            h_latent.column_mut(i).mapv_inplace(|v| v * ji);
+    /// The coefficients `beta` on this scale.
+    pub fn to_latent(&self, beta: &Array1<f64>) -> Result<Array1<f64>, String> {
+        let mut latent = beta.clone();
+        for term in &self.0 {
+            let value = beta[term.col_idx];
+            let logit = bounded_user_to_latent(value, term.min, term.max);
+            if !logit.is_finite() {
+                return Err(format!(
+                    "coefficient {} is {value} and not between its bounds {} and {}",
+                    term.col_idx, term.min, term.max
+                ));
+            }
+            latent[term.col_idx] = logit - term.latent_center;
         }
+        Ok(latent)
     }
 
-    // Draw theta ~ N(theta_mode, H_latent^{-1}) via the Cholesky of H_latent:
-    // L Lᵀ = H_latent, solve Lᵀ δ = ε so Var(δ) = H_latent^{-1}.
-    use gam_linalg::faer_ndarray::FaerCholesky as _;
-    use rand::SeedableRng as _;
-    let chol = h_latent.cholesky(faer::Side::Lower).map_err(|err| {
-        EstimationError::InvalidInput(format!(
-            "bounded posterior sampling: Cholesky of the latent penalized Hessian failed: {err:?}"
-        ))
-    })?;
-    let l = chol.lower_triangular();
-
-    let mut draws = Array2::<f64>::zeros((n_draws, p));
-    let mut eps = Array1::<f64>::zeros(p);
-    let mut delta = Array1::<f64>::zeros(p);
-    let mut rng = rand::rngs::StdRng::seed_from_u64(base_seed);
-    for k in 0..n_draws {
-        for e in eps.iter_mut() {
-            *e = standard_normal_draw(&mut rng);
+    /// Replaces `latent` by the coefficients there, and returns the slope of each.
+    pub fn to_coefficients(&self, mut latent: ndarray::ArrayViewMut1<'_, f64>) -> Array1<f64> {
+        let mut slopes = Array1::ones(latent.len());
+        for term in &self.0 {
+            let logit = term.logit(latent[term.col_idx]);
+            [latent[term.col_idx], slopes[term.col_idx], ..] =
+                bounded_map(logit, term.min, term.max);
         }
-        solve_lower_transpose_into(&l, &eps, &mut delta)?;
-        for i in 0..p {
-            // δ has covariance `H_latent⁻¹`; scaling by √cov_scale lifts it to
-            // the dispersion-correct posterior covariance `cov_scale·H_latent⁻¹`.
-            draws[(k, i)] = theta_mode[i] + sqrt_cov_scale * delta[i];
-        }
-        // Push bounded columns through the exact interval map; leave
-        // unconstrained columns untouched. In a far IEEE tail the closest
-        // representable image can equal an endpoint even though the latent
-        // coordinate and its derivative remain finite.
-        for bc in bounded_columns {
-            draws[(k, bc.col_idx)] = bounded_map(draws[(k, bc.col_idx)], bc.min, bc.max)[0];
-        }
+        slopes
     }
 
-    Ok(draws)
-}
-
-/// Box-Muller standard-normal draw (kept local so the bounded sampler does not
-/// depend on the HMC module's RNG plumbing).
-#[inline]
-fn standard_normal_draw<R: rand::Rng + ?Sized>(rng: &mut R) -> f64 {
-    use rand::RngExt as _;
-    let u1 = loop {
-        let candidate = rng.random::<f64>();
-        if candidate > 0.0 {
-            break candidate;
+    /// The log of the Beta priors at `latent`, with their slopes added to `gradient`. The default
+    /// prior is a penalty of the fit and not in it. `None` where a prior cannot be represented.
+    pub fn log_prior(&self, latent: &Array1<f64>, gradient: &mut Array1<f64>) -> Option<f64> {
+        let mut value = 0.0;
+        for term in &self.0 {
+            let logit = term.logit(latent[term.col_idx]);
+            let [log_prior, slope, ..] = bounded_log_prior(logit, &term.prior).ok()?;
+            value += log_prior;
+            gradient[term.col_idx] += slope;
         }
-    };
-    let u2 = rng.random::<f64>();
-    (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
-}
-
-/// Solve `Lᵀ x = b` for a lower-triangular `L` (back substitution), writing the
-/// result into `out`. Used to turn a standard-normal `b` into a draw with
-/// covariance `(L Lᵀ)^{-1}`.
-fn solve_lower_transpose_into(
-    l: &Array2<f64>,
-    b: &Array1<f64>,
-    out: &mut Array1<f64>,
-) -> Result<(), EstimationError> {
-    let p = l.nrows();
-    if l.ncols() != p || b.len() != p || out.len() != p {
-        crate::bail_invalid_estim!(
-            "bounded triangular solve dimension mismatch: L={}x{}, b={}, out={}",
-            l.nrows(),
-            l.ncols(),
-            b.len(),
-            out.len()
-        );
+        Some(value)
     }
-    for i in (0..p).rev() {
-        let mut acc = b[i];
-        for j in (i + 1)..p {
-            acc -= l[(j, i)] * out[j];
-        }
-        let diag = l[(i, i)];
-        if !(diag.is_finite() && diag > 0.0 && acc.is_finite()) {
-            crate::bail_invalid_estim!(
-                "bounded triangular solve has invalid row {i}: diagonal={diag}, residual={acc}"
-            );
-        }
-        let value = acc / diag;
-        if !value.is_finite() {
-            crate::bail_invalid_estim!(
-                "bounded triangular solve produced a non-finite value at row {i}: {acc}/{diag}"
-            );
-        }
-        out[i] = value;
-    }
-    Ok(())
 }
 
 /// Largest latent magnitude at which `bounded()`'s interval map is still
@@ -1616,35 +1480,14 @@ fn fit_bounded_term_collection_with_design(
             "bounded() terms are not yet compatible with explicit linear constraints"
         );
     }
-    let mut bounded_terms = Vec::<BoundedLinearTermMeta>::new();
-    for (j, term) in spec.linear_terms.iter().enumerate() {
-        if term.double_penalty && is_bounded(term) {
-            crate::bail_invalid_estim!(
-                "bounded linear term '{}' cannot also use double_penalty",
-                term.name
-            );
-        }
-        if let LinearCoefficientGeometry::Bounded { min, max, prior } =
-            term.coefficient_geometry.clone()
-        {
-            let col_idx = design.intercept_range.end + j;
-            let scale = conditioning.scale_of(col_idx);
-            let (min_internal, max_internal) = (min * scale, max * scale);
-            let latent_center = match prior {
-                BoundedCoefficientPriorSpec::Shrinkage => {
-                    bounded_shrinkage_latent_center(min_internal, max_internal)
-                }
-                BoundedCoefficientPriorSpec::Beta { .. } => 0.0,
-            };
-            bounded_terms.push(BoundedLinearTermMeta {
-                col_idx,
-                min: min_internal,
-                max: max_internal,
-                prior,
-                latent_center,
-            });
-        }
+    if let Some(term) = spec.linear_terms.iter().find(|t| t.double_penalty && is_bounded(t)) {
+        crate::bail_invalid_estim!(
+            "bounded linear term '{}' cannot also use double_penalty",
+            term.name
+        );
     }
+    let bounded_terms =
+        bounded_linear_terms(spec, design.intercept_range.end, |column| conditioning.scale_of(column));
     if bounded_terms.is_empty() {
         crate::bail_invalid_estim!("internal bounded fit path called with no bounded terms");
     }
@@ -1934,8 +1777,7 @@ fn fit_bounded_term_collection_with_design(
     // Apply the dispersion scale to the unscaled inverse, producing the reported
     // `Vb = cov_scale · H_user⁻¹` and its diagonal standard errors. The stored
     // `penalized_hessian` stays UNSCALED (`H_user`) per the dispersion-ownership
-    // contract in `inference::dispersion_cov`; the sampler re-applies `√cov_scale`
-    // when it reconstructs the latent posterior (see `sample_standard_bounded`).
+    // contract in `inference::dispersion_cov`.
     let beta_covariance = beta_covariance_unscaled.map(|mut cov| {
         if cov_scale != 1.0 {
             cov.mapv_inplace(|v| v * cov_scale);
@@ -2077,6 +1919,7 @@ fn fit_bounded_term_collection_with_design(
                     // fit already carries; it is threaded through, not dropped.
                     criterion_certificate: fit.artifacts.criterion_certificate.clone(),
                     coefficient_mode_selection: fit.artifacts.coefficient_mode_selection.clone(),
+                    jeffreys_arming_evidence: fit.artifacts.jeffreys_arming_evidence.clone(),
                     ..Default::default()
                 },
                 inner_cycles: 0,
