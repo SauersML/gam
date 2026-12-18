@@ -408,9 +408,7 @@ pub fn householder_qr_backward_band(rows: usize, cols: usize, r_frobenius: f64) 
 /// By Weyl each computed `σ̂ᵢ` is within this band of the exact `σᵢ(A)`, so a value
 /// above it certifies a nonzero singular value of `A`, and the count of such values
 /// ([`resolved_singular_count`]) is a LOWER bound on `rank A`. This is one-sided: a
-/// value inside the band is not certified zero. The two-sided question — is the
-/// rank decided at a threshold, with a guard gap — is
-/// [`crate::decision::certified_rank`]'s.
+/// value inside the band is not certified zero.
 ///
 /// `singular_values` are the computed ones, in any order; the band reads their
 /// largest.
