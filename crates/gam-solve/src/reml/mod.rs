@@ -33,8 +33,8 @@ pub mod reparameterized_inner;
 mod rho_key;
 mod sparse_exact_penalty;
 
-pub(crate) use firth::FirthDesignFactor;
-pub use firth::{FirthDenseOperator, JeffreysHalfLogDet};
+pub(crate) use firth::{FirthDenseOperator, FirthDesignFactor};
+pub use firth::JeffreysHalfLogDet;
 pub(crate) use sparse_exact_penalty::sparse_penalty_block_count_from_canonical;
 
 #[cfg(test)]

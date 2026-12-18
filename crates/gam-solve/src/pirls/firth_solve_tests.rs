@@ -63,13 +63,13 @@ fn every_binomial_link_converges_and_stores_the_gradient_of_its_objective() {
         // Newton needs single digits here; linear contraction needed about fifty.
         assert!(fit.iteration <= 30, "{link:?}: {} iterations", fit.iteration);
 
-        let jeffreys_score = crate::estimate::reml::FirthDenseOperator::build_for_link(
+        let (_, jeffreys_score) = crate::estimate::reml::JeffreysHalfLogDet::new(
             &InverseLink::Standard(link),
             &fit.x_transformed.to_dense(),
-            &fit.final_eta.to_owned(),
+            None,
         )
-        .expect("the Jeffreys term")
-        .jeffreys_beta_gradient();
+        .and_then(|prior| prior.with_slopes(&fit.final_eta.to_owned()))
+        .expect("the Jeffreys term");
         let stored = &fit.penalized_gradient_transformed;
         let without = stored + &jeffreys_score;
         let accepted = TOLERANCE * (1.0 + fit.gradient_natural_scale);
