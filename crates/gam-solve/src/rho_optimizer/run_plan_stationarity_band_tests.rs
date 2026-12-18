@@ -231,7 +231,8 @@ fn a_small_predicted_decrease_certifies_only_by_an_exact_hessian_2458() {
     let certificate = verdict(true, 2.0e-6).expect("no decrease to be had");
     let rung = certificate.stationarity.rung();
     assert!(certificate.certifies(), "{}", certificate.summary());
-    assert_eq!((rung.label, rung.derived_standard), ("curvature-resolvability", true));
+    let rung = (rung.label.as_str(), rung.derived_standard);
+    assert_eq!(rung, ("curvature-resolvability", true));
     assert!(certificate.stationarity.projected_norm() > config.tolerance);
 
     for (exact, rho, said) in [
