@@ -116,7 +116,7 @@ fn the_free_coordinates_are_judged_by_their_own_curvature_2559() {
             &array![slope, 0.0],
             &array![[curvature, 0.0], [0.0, 1.0e16]],
             &[0],
-            StationarityBound::from_ladder(bound, source),
+            StationarityBound { value: bound, source },
             resolution,
         );
         let expected = if source == by_slope {

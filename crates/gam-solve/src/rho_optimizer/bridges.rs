@@ -330,7 +330,7 @@ pub(crate) struct CostStallGuard {
 
 impl CostStallGuard {
     pub(crate) fn new(claim_config: &OuterConfig, exit: Arc<Mutex<Option<CostStallExit>>>) -> Self {
-        let band = super::run::outer_stationarity_band_and_rung(claim_config).bound;
+        let band = super::run::outer_stationarity_band_and_rung(claim_config).value;
         Self {
             claim_config: claim_config.clone(),
             monitor: opt::StallMonitor::new(move |_| band),
@@ -1769,7 +1769,7 @@ impl OuterSecondOrderBridge<'_> {
                     projected_norm,
                     &decision.verdict,
                 )
-                .map(|(bound, _)| (decision.verdict, bound))
+                .map(|bound| (decision.verdict, bound.value))
             });
         let rung = match verdict_decided {
             Some((verdict, bound)) => {
@@ -1866,8 +1866,8 @@ impl OuterSecondOrderBridge<'_> {
     /// This calls that function on the incumbent with the certificate's inputs:
     /// the synchronized gradient and Hessian the verdict was taken on, the
     /// margin-railed coordinates of the search box, the objective's declared
-    /// invariance, and the criterion resolution `τ` that the certificate's
-    /// `asymptote_objective_tol` equals. It stops ARC only when the claim is
+    /// invariance, and the criterion resolution `τ` that the certificate decides
+    /// at (`JudgedPoint::resolution`). It stops ARC only when the claim is
     /// contradicted, or unresolvable at every allowed step (#3036), AND `|Pg|`
     /// is inside the certificate's first-order band at the incumbent's value ([`CostStallGuard::stationarity_band`]); the mandatory final certificate
     /// re-derives its verdict from a fresh evaluation regardless. A descended or

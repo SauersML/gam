@@ -425,7 +425,7 @@ fn a_claimed_optimum_of_a_linear_criterion_is_refused_2458() {
         .with_problem_size(1_000, 1);
     let band = outer_stationarity_band_and_rung(&problem.config());
     assert!(matches!(band.source, StationarityBoundSource::SolverBand));
-    assert!(band.bound < SLOPE, "{:e}", band.bound);
+    assert!(band.value < SLOPE, "{:e}", band.value);
     let mut objective = problem.closed_form(|rho: &Array1<f64>| {
         Ok(evaluation(-982.0 + SLOPE * rho[0], array![SLOPE], Some(array![[0.0]])))
     });

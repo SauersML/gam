@@ -126,7 +126,7 @@ fn a_slope_is_judged_on_the_scale_of_its_own_terms_2954() {
                 };
                 let band = outer_certificate_band_at(&config, &array![1.0e-6], &evidence);
                 assert_eq!(band.source, StationarityBoundSource::CoordinateBand);
-                band.bound
+                band.value
             });
             assert_eq!(bounds, [bounds[0]; 3]);
             assert!(0.99 * tau < bounds[0] && bounds[0] <= narrowest, "{n_obs}: {bounds:?}");
@@ -151,7 +151,7 @@ fn every_coordinate_is_held_to_its_own_band_2954() {
     for a in [0.0, 0.5, 0.99, 1.01, 3.0] {
         for b in [0.0, 0.25, 0.98, 1.02, 10.0] {
             let slopes = array![a * first, -b * second];
-            let bound = outer_certificate_band_at(&config, &slopes, &evidence).bound;
+            let bound = outer_certificate_band_at(&config, &slopes, &evidence).value;
             assert_eq!(slopes.dot(&slopes).sqrt() <= bound, a <= 1.0 && b <= 1.0, "{a}, {b}");
         }
     }
@@ -173,7 +173,7 @@ fn every_coordinate_is_held_to_its_own_band_2954() {
         (&unsized_config, &of_one, array![0.5 * first, 0.0], tolerance, by_tolerance),
     ] {
         let band = outer_certificate_band_at(config, &slopes, evidence);
-        assert_eq!((band.bound, band.source), (bound, source), "{slopes}");
+        assert_eq!((band.value, band.source), (bound, source), "{slopes}");
     }
 }
 
@@ -200,7 +200,7 @@ fn a_slope_lost_in_rounding_is_labelled_2954() {
         (array![0.1 * lost.epsilon, 2.0 * resolved.band()], false, by_terms),
     ] {
         let band = outer_certificate_band_at(&config, &slopes, &evidence);
-        assert_eq!((slopes.dot(&slopes).sqrt() <= band.bound, band.source), (passes, source));
+        assert_eq!((slopes.dot(&slopes).sqrt() <= band.value, band.source), (passes, source));
     }
     assert!(!at_its_rounding.is_derived_standard() && by_terms.is_derived_standard());
 }
