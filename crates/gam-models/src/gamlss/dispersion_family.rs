@@ -1,7 +1,16 @@
-//! #913: dispersion-channel GAMLSS location-scale families.
+//! Location-scale families for the means with a dispersion of their own: negative binomial, gamma, beta
+//! and Tweedie (#913). One family with two blocks serves all four; a member supplies its row
+//! log-likelihood and its working sets.
 //!
-//! Extracted from `gamlss.rs` (issue #780); this module now owns the
-//! dispersion-channel joint-curvature corrections.
+//! Block 0 is the mean predictor `η_μ`, with a logit link for beta and a log link otherwise. Block 1 is the
+//! log-precision `η_d`: `log θ` for the negative binomial, `log ν` for the gamma's shape, `log φ` for beta
+//! and `log(1/φ)` for Tweedie, so a larger `η_d` always means less dispersion. Without a `noise_formula` it
+//! is one intercept, the model with a scalar dispersion.
+//!
+//! The expected information has no mean/precision cross term except for beta, whose is
+//! `μ(1−μ) φ² · (μ ψ′(μφ) − (1−μ) ψ′((1−μ)φ))` in `(η_μ, η_d)`. Fisher scoring block by block finds the
+//! point estimate all the same. Whatever reads the joint curvature gets the observed Hessian, which has a
+//! cross term for every member.
 
 use super::channel_rows::ChannelRow;
 use super::likelihood_rows::{
@@ -27,50 +36,6 @@ use gam_math::special::{ln_1p_and_remainder, log1p_minus_x};
 use ndarray::{Array1, Array2};
 use statrs::function::gamma::ln_gamma;
 use std::sync::Arc;
-
-// ============================================================================
-// #913: dispersion-channel GAMLSS location-scale families.
-//
-// `noise_formula` (a second linear predictor on the dispersion channel) was
-// wired only for Gaussian/Binomial location-scale and the survival families.
-// The genuine-dispersion mean families — NegativeBinomial, Gamma, Beta and
-// Tweedie — were mean-only with a single scalar dispersion. This module adds a
-// SINGLE generic two-block family that routes all four through the existing
-// blockwise REML engine and the shared `LocationScaleLikelihood` /
-// `fit_location_scale_terms` plumbing, so the κ-coordinate assembly, warm
-// start, shrinkage-penalised scale block and result extraction are reused
-// verbatim. A family is added by supplying only its per-row log-likelihood and
-// the (mean, log-precision) working sets — everything else is shared.
-//
-// Block layout: block 0 = mean predictor (η_μ, log link for NB/Gamma/Tweedie,
-// logit for Beta); block 1 = log-precision predictor (η_d). The dispersion
-// channel models log(precision) uniformly — `θ` for NegativeBinomial, the
-// shape `ν` for Gamma, `φ` for Beta, and `1/φ` for Tweedie — so a larger η_d
-// always means *less* dispersion, matching the Gaussian/Binomial convention
-// where η_logσ smaller ⇒ tighter. With no `noise_formula` the log-precision
-// block is a single intercept and the fit reduces to the scalar-dispersion
-// model.
-//
-// NB2 with `(μ, θ)` and the exponential-dispersion members here with
-// `(μ, φ)` are Fisher-orthogonal in their standard mean/dispersion
-// parameterizations: Gamma uses shape `ν = 1/φ`, and Tweedie models
-// `log(1/φ)`, so those precision-channel transforms preserve zero expected
-// mean/dispersion cross information. Beta is the exception in this module's
-// mean/precision parameterization. For `Beta(μφ, (1−μ)φ)`,
-//
-//   I_{μ,φ} = φ · (μ ψ'(μφ) − (1−μ) ψ'((1−μ)φ)),
-//
-// so in predictor coordinates `(η_μ = logit μ, η_φ = log φ)` the Fisher cross
-// block is
-//
-//   I_{η_μ,η_φ} = μ(1−μ) φ² · (μ ψ'(μφ) − (1−μ) ψ'((1−μ)φ)),
-//
-// which is generically nonzero. Block-cyclic Fisher-scoring IRLS is still a
-// valid block coordinate solve for the point estimate, but joint-curvature
-// consumers (`log|H|`, coefficient covariance, posterior draws) must receive
-// the off-diagonal coefficient block, which the observed joint Hessian and its
-// derivatives carry for every member.
-// ============================================================================
 
 /// The genuine-dispersion mean family whose precision (overdispersion) channel
 /// can carry a second `noise_formula` linear predictor (issue #913).
@@ -119,10 +84,7 @@ impl DispersionFamilyKind {
         matches!(self, DispersionFamilyKind::Beta)
     }
 
-    /// The mean inverse link this dispersion family fits on: log for
-    /// NegativeBinomial / Gamma / Tweedie, logit for Beta. Single source of
-    /// truth shared by the CLI and FFI save paths so the persisted
-    /// `base_link` never diverges from the fitted channel.
+    /// The mean's inverse link: logit for beta, log otherwise. A saved fit's `base_link` comes from here.
     pub fn base_link(self) -> gam_problem::InverseLink {
         use gam_problem::{InverseLink, StandardLink};
         if self.mean_is_logit() {
@@ -132,13 +94,8 @@ impl DispersionFamilyKind {
         }
     }
 
-    /// The family's canonical `LikelihoodSpec` (mean response × mean link).
-    /// The overdispersion parameter is estimated by the log-precision channel,
-    /// so the response-family placeholder parameters (`phi`, `theta`) mirror
-    /// the `resolve_family` defaults
-    /// and are not consumed as fixed values at predict time. This is the single
-    /// source of truth for the persisted location-scale likelihood so the CLI
-    /// and FFI save paths cannot diverge.
+    /// The mean response and mean link that a saved fit carries. The log-precision channel estimates the
+    /// dispersion, so the response's own `phi` or `theta` is a placeholder that prediction does not read.
     pub fn likelihood_spec(self) -> gam_problem::LikelihoodSpec {
         use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
         let response = match self {
@@ -164,16 +121,8 @@ pub const FAMILY_GAMMA_LOCATION_SCALE: &str = "gamma-location-scale";
 pub const FAMILY_BETA_LOCATION_SCALE: &str = "beta-location-scale";
 pub const FAMILY_TWEEDIE_LOCATION_SCALE: &str = "tweedie-location-scale";
 
-/// Row count above which the per-row dispersion-kernel map fans out across
-/// rayon workers (only when not already running on a worker, to avoid nested
-/// oversubscription). Below it the serial map beats the fork/join overhead.
-/// Mirrors the row-chunk guard in
-/// [`row_coeff_operator`](super::gaussian::row_coeff_operator).
-///
-/// Work bound (#2469): result-invariant. Each of its four uses maps every row
-/// through the same row function on either side of it and collects the per-row
-/// values in index order, so everything downstream sees the identical `Vec`
-/// (`parallel_evaluate_matches_serial_reference` exercises the parallel side).
+/// Row count above which [`DispersionGlmLocationScaleFamily::map_rows`] uses several threads. Below it one
+/// thread beats the cost of starting others. The number of threads changes no bit (#2469).
 const DISPERSION_PARALLEL_ROW_THRESHOLD: usize = 1024;
 
 /// Per-row working quantities for both channels at the current `(η_μ, η_d)`.
@@ -605,40 +554,20 @@ pub(crate) fn dispersion_row_loglik(
     prior_weight * DispersionRowStacks::at(kind, yi, eta_mu, eta_d, 0).order2().0
 }
 
-// ============================================================================
-// Dispersion-channel row derivatives (#932).
+// The row derivatives (#932).
 //
-// Each member's row log-likelihood is declared once, as a `row_program!` in the
-// local predictor coordinates `(δ_μ, δ_d)` about the row's `(η_μ, η_d)`. Its
-// order-2 surface is the row's score and observed Hessian and its contracted
-// third surface is that Hessian's directional derivative, so the link chains,
-// the mean/precision cross curvature and every product-rule term are generated
-// from the declaration. The caller supplies only one-variable derivative stacks
-// at the row: `ln Γ` through tetragamma for the negative binomial, the negative
-// binomial normalizer `ln Γ(θ + y) − ln Γ(θ)` through its tetragamma gap, the
-// Stirling gap `x ln x − x − ln Γ(x)` for the Gamma shape and the Beta precision
-// and shapes, the Gamma response fit and Beta divergence, softplus for the
-// negative binomial log shares, the logistic mean link, the Tweedie mean's power
-// terms `e^{(2−p)t}` and `e^{(1−p)t}` with their coefficients, the Tweedie
-// series' cumulant stack, and `e^t` at `t = 0`.
-// Each argument's polygamma (or Stirling-gap) entries come from one walk of the
-// recurrence (`gam_math::special::polygamma_stack`, `polygamma_shift_gap_stack`
-// for the gaps, and `gam_math::special::stirling_gap_stack`), which
-// divides once per step for every order where the per-order scalars divide once
-// each.
+// Each member's row log-likelihood is declared once, as a `row_program!` in `(δ_μ, δ_d)` about the row's
+// `(η_μ, η_d)`. Its order-2 surface is the score and the observed Hessian; its contracted third and fourth
+// surfaces are that Hessian's first and second directional derivatives. The caller supplies only
+// one-variable derivative stacks at the row. The polygamma, shift-gap and Stirling-gap stacks each come
+// from one walk of the recurrence, which divides once per step for all orders.
 //
-// A supplied value that enters the result only through `add` or `scale` reaches
-// the value channel and nothing else. The ones that cost a transcendental of
-// their own (every `ln Γ` value and gap, the log responses, the negative binomial
-// `−ln q`) are formed only for a caller that reads the row log-likelihood, and
-// are zero otherwise. Values that multiply a jet (the negative binomial `−ln r`,
-// the Gamma response fit, the Beta mean and divergence, the Tweedie mean-kernel
-// terms) are always supplied. The programs emit through
-// fourth order: the contracted fourth surface is the observed Hessian's second
-// directional derivative, which the exact outer rho-Hessian consumes. A surface of
-// order `k` reads the stack entries through `k`, so the entries above the
-// requested order are zero.
-// ============================================================================
+// A surface of order `k` reads the stack entries through `k`; entries above the requested order are zero.
+// A value that enters only through `add` or `scale` reaches the value channel and nothing else. Those that
+// cost a transcendental of their own (every `ln Γ` value and gap, the log responses, the negative
+// binomial's `−ln q`) are formed only for a caller that reads the log-likelihood, and are zero otherwise.
+// A value that multiplies a jet is always supplied: the negative binomial's `−ln r`, the gamma's response
+// fit, beta's mean and divergence, and the terms of Tweedie's mean kernel.
 
 // NB2: ℓ = ln Γ(θ + y) − ln Γ(θ) − ln Γ(y + 1) + θ ln r + y ln q, with
 // q = μ/(μ + θ) and r = θ/(μ + θ). In `x = η_μ − η_d`, `ln r = −softplus(x)` and
@@ -731,18 +660,11 @@ row_program! {
     }
 }
 
-// Tweedie, positive y (exact compound Poisson–Gamma density, #3511):
-// ℓ = −κ (μ^{2−p}/(2−p) − y μ^{1−p}/(1−p)) + ln W(y, η_d) − ln y, with
-// κ = 1/φ = e^{η_d} and the series W = Σ_{j≥1} e^{z_j},
-// z_j = j c(η_d) − ln Γ(j+1) − ln Γ(jα), α = (2−p)/(p−1),
-// c(η_d) = α (ln y − ln(p−1)) − ln(2−p) + η_d/(p−1). About the row the mean
-// kernel is A e^{(2−p)δ_μ} − B e^{(1−p)δ_μ} with A = μ^{2−p}/(2−p) and
-// B = y μ^{1−p}/(1−p); the caller supplies the two exponential terms' stacks
-// `A (2−p)^k` and `B (1−p)^k`. μ does not enter W, and η_d enters each term only
-// linearly through `j η_d/(p−1)`, so `ln W` is the cumulant generating function
-// of the series index `j`: its k-th η_d-derivative is `κ_k(j)/(p−1)^k` under
-// π_j ∝ e^{z_j} (see `tweedie_series`), the supplied `log_series`. Its value and
-// `log_response = ln y` reach the value channel only.
+// Tweedie, y > 0 (#3511): ℓ = −κ (μ^{2−p}/(2−p) − y μ^{1−p}/(1−p)) + ln W(y, η_d) − ln y with
+// κ = 1/φ = e^{η_d}; `TweedieSeries` explains the series W, which μ does not enter. About the row the mean
+// kernel is A e^{(2−p)δ_μ} − B e^{(1−p)δ_μ} with A = μ^{2−p}/(2−p) and B = y μ^{1−p}/(1−p), and the caller
+// supplies the stacks `A (2−p)^k` and `B (1−p)^k`. The value of `ln W` and `log_response = ln y` reach the
+// value channel only.
 row_program! {
     fn tweedie_positive_row_program(
         delta_mu, delta_d;
@@ -1077,17 +999,12 @@ impl DispersionRowStacks {
     }
 }
 
-/// One row's loss in its predictors `(η_μ, η_d)`: its member's row program at the
-/// row's stacks, times `−` the prior weight. A row without weight is zero.
+/// One row's loss in its predictors `(η_μ, η_d)`: its member's row program at the row's stacks, times `−`
+/// the prior weight. A row without weight is zero.
 ///
-/// The mean-link and precision-link chains, the inverse-link second-derivative
-/// terms and the mean/dispersion cross curvature are all included, so the Hessian
-/// is the exact per-row OBSERVED one rather than the expected (Fisher) working
-/// weights. Example: Gamma with log links at `y = 4, μ = 2, ν = 3` has
-/// `∂²NLL/∂η_μ² = νy/μ = 6` and `∂²NLL/∂η_μ∂η_ν = ν(1 − y/μ) = −3`, where the
-/// Fisher working weights give `ν = 3` and `0`. The oracles are
-/// `dispersion_eta_nll_order2` and `dispersion_eta_nll_order3` in
-/// `crate::gamlss::test_support`.
+/// The Hessian is the observed one, with the link chains and the cross curvature, not the Fisher working
+/// weights. A gamma row with log links at `y = 4, μ = 2, ν = 3` has `∂²NLL/∂η_μ² = νy/μ = 6` and
+/// `∂²NLL/∂η_μ∂η_d = ν(1 − y/μ) = −3`, where the working weights give `ν = 3` and `0`.
 #[derive(Clone, Copy)]
 pub(crate) struct DispersionRow {
     stacks: Option<DispersionRowStacks>,
@@ -1140,26 +1057,18 @@ impl ChannelRow<2> for DispersionRow {
     }
 }
 
-/// Exact row-local geometry consumed by saved-model case deletion.
+/// One row's score and curvature for deleting a case from a saved fit.
 ///
-/// The score is the gradient of the weighted negative log-likelihood in the
-/// affine coordinates `(eta_mu, eta_d)`.  `observed_hessian` is its observed
-/// Hessian, not a Fisher working-weight surrogate and not the outer product of
-/// the score.  Keeping those two objects separate is essential for ALO: the
-/// observed Hessian controls the deletion denominator, while the score outer
-/// product controls the sandwich variance.
+/// The score is the gradient of the weighted negative log-likelihood in `(eta_mu, eta_d)`, and
+/// `observed_hessian` its observed Hessian, neither the working weights nor the score's outer product. ALO
+/// needs both apart: the Hessian sets the deletion's denominator, the outer product the sandwich variance.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DispersionAloRowGeometry {
     pub nll_score: [f64; 2],
     pub observed_hessian: [[f64; 2]; 2],
 }
 
-/// Replay the exact fitted row likelihood in its two affine predictor
-/// coordinates for saved-model ALO.
-///
-/// This is intentionally a thin public boundary over the same row-program
-/// derivatives the fitter's observed Hessian uses, so diagnostics cannot drift
-/// onto a second approximation of the dispersion likelihood.
+/// The row geometry of a saved fit for ALO, from the row program that gives the fit's observed Hessian.
 pub fn dispersion_alo_row_geometry(
     kind: DispersionFamilyKind,
     row: usize,
@@ -1227,41 +1136,15 @@ pub(super) fn dispersion_row_kernel(
             let loglik = wi * value;
             let mean_weight = wi * mean_eta_information;
             let mean_response = em + score_mu / mean_eta_information;
-            // Dispersion (log-θ) IRLS curvature: use the EXPECTED (Fisher)
-            // information in θ, not the per-row OBSERVED Hessian channel
-            // (`_info_theta_observed`). The NB2 log-likelihood is strongly
-            // non-quadratic in θ: `−∂²ℓ/∂θ²` carries the row-specific term
-            // `ψ′(θ+y)` and goes NEGATIVE for every row whose count sits below
-            // its current fitted precision (overestimated size / underestimated
-            // overdispersion). Far from the optimum a majority of rows can be
-            // negative, so the assembled block curvature `Xᵀdiag(w)X` loses
-            // positive-definiteness; replacing each negative row by an
-            // arbitrary epsilon then divides the exact score by
-            // ~0 in the working response, producing O(1e12) IRLS targets that
-            // make the dispersion block step explode and the inner block-cyclic
-            // solve stall (never reaching KKT within the cycle budget — the
-            // `nb` location-scale `IntegrationError`, gam#1606). The mean block
-            // already uses its closed-form expected info `θ/(μ(θ+μ))`; the
-            // dispersion block must do the same.
+            // The working curvature is the expected information in log θ. The observed one can be negative in
+            // a row: at `y = 0`, `−∂²ℓ/∂θ² = −μ²/(θ(θ+μ)²)`. Far from the optimum enough such rows make the
+            // block indefinite and its step explode (gam#1606).
             //
-            // The Fisher information in θ has the closed form
-            //   I(θ) = ψ′(θ) − E[ψ′(θ+Y)] − 1/θ + 1/(θ+μ),
-            // whose only costly piece is the per-row infinite expectation
-            // `E[ψ′(θ+Y)]`. Replacing it with the Jensen plug-in `ψ′(θ+μ)`
-            // (valid because ψ′ is convex, so this is a tight lower bound on the
-            // expectation) gives a per-row, sum-free, STRICTLY POSITIVE
-            // curvature
-            //   I_θ ≈ ψ′(θ) − ψ′(θ+μ) − 1/θ + 1/(θ+μ) > 0  for all (μ,θ),
-            // since ψ′ is strictly decreasing. The working RESPONSE still
-            // carries the EXACT score (the row program's `∂ℓ/∂η_d`), so the
-            // penalized stationary point (score = 0) is byte-unchanged — this is
-            // Fisher scoring, which only re-conditions the inner solve and never
-            // shifts the optimum. The observed channel `_info_theta_observed` is no
-            // longer consumed for the weight.
-            // #1591-follow-up: the information evaluates only ψ′(θ) and ψ′(θ+μ);
-            // an earlier form built the full order-1..5 polygamma stack, read
-            // index 0 and discarded four of five per call (8 wasted polygamma
-            // evaluations per NB2 row).
+            // The exact information needs the infinite sum `E[ψ′(θ+Y)]`. The plug-in `ψ′(θ+μ)` bounds it from
+            // below, as `ψ′` is convex, and leaves
+            //   I_θ ≈ ψ′(θ) − ψ′(θ+μ) − 1/θ + 1/(θ+μ) > 0,
+            // since `ψ′(x) − 1/x` falls in `x`. The working response carries the exact score, so this choice
+            // does not move the optimum.
             let eta_information =
                 nb_log_precision_fisher_jensen(mu, theta, gam_math::special::trigamma(theta));
             let disp_weight = wi * eta_information;
@@ -1463,17 +1346,12 @@ impl DispersionGlmLocationScaleFamily {
     }
 }
 
-/// The joint curvature is the exact observed `−∇² log L` of every member, not the
-/// Fisher-scoring working weights that `evaluate` returns. Expected information is
-/// a legitimate preconditioner of the inner solve, whose optimum it leaves alone,
-/// but the LAML/REML log-determinants, the Jeffreys corrections, the EDF and the
-/// joint posterior covariance all need the observed Hessian. NB2, Gamma and
-/// Tweedie have no EXPECTED mean/dispersion cross information, yet their observed
-/// cross curvature is not zero, so the Hessian is coupled for every member (#1119).
+/// The joint curvature is the observed `−∇² log L`, not the Fisher working weights of `evaluate`. Those may
+/// precondition the inner solve, whose optimum they leave alone, but the determinants of the outer
+/// criterion, the Jeffreys terms, the EDF and the joint covariance need the observed Hessian (#1119).
 ///
-/// Its first directional derivative feeds the Jeffreys term's gradient, which
-/// otherwise loses the motion of the merit it belongs to (#1561), and the second
-/// one the exact outer Hessian.
+/// Its first directional derivative feeds the Jeffreys term's gradient, which otherwise loses the motion of
+/// the merit it belongs to (#1561), and the second one the exact outer Hessian.
 impl ChannelRowFamily<2> for DispersionGlmLocationScaleFamily {
     type Row = DispersionRow;
     const PREDICTORS: usize = 2;
@@ -1524,11 +1402,9 @@ impl CustomFamily for DispersionGlmLocationScaleFamily {
         self.jeffreys_armed
     }
 
-    /// The unscaled family deviance `2·Σ wᵢ d(yᵢ, μ̂ᵢ; θ̂ᵢ)` evaluated row by row
-    /// through the SAME per-row oracle the standard PIRLS path reports from,
-    /// with each row's fitted precision channel (`θᵢ`, `φᵢ`) supplied where the
-    /// unit deviance depends on it (negative-binomial, beta) and none where it
-    /// does not (gamma, Tweedie). One definition, two paths (#2786).
+    /// The deviance `2·Σ wᵢ d(yᵢ, μ̂ᵢ; θ̂ᵢ)`, from the unit deviance that a standard fit reports. The
+    /// negative binomial's and beta's depend on the row's fitted `θᵢ` or `φᵢ`, the gamma's and Tweedie's do
+    /// not (#2786).
     fn classical_deviance(
         &self,
         block_states: &[ParameterBlockState],
@@ -1601,12 +1477,8 @@ impl CustomFamily for DispersionGlmLocationScaleFamily {
             dispersion_row_kernel(self.kind, self.y[i], eta_mu[i], eta_d[i], self.weights[i])
         });
 
-        // The sum runs in row order on one thread, so its bits do not depend on the threads above.
-        // The objective is the honest sum: with support/weight validation at
-        // the public boundary and zero-weight rows short-circuited in the
-        // kernel, a non-finite row term means the likelihood genuinely
-        // diverges at this (β_μ, β_d) — silently dropping such rows would
-        // evaluate a different dataset's objective.
+        // Summed in row order on one thread, so the bits do not depend on the threads above. A row that is
+        // not finite reaches the caller: without it this would be the objective of other data.
         let mut log_likelihood = 0.0;
         for (i, row) in kernels.iter().enumerate() {
             validate_dispersion_row_kernel_output(i, eta_mu[i], eta_d[i], self.weights[i], row)?;
@@ -1843,16 +1715,9 @@ impl LocationScaleLikelihood for DispersionFamilyKind {
     }
 }
 
-/// Validate family support and prior weights at the public boundary.
-///
-/// The row kernels evaluate the requested likelihood verbatim; they do not
-/// winsorize out-of-range Beta responses, floor nonpositive Gamma responses,
-/// zero negative Tweedie responses, accept noninteger negative-binomial
-/// counts, or clamp negative weights — all of those silently fit a DIFFERENT
-/// dataset than the one supplied. Invalid rows must therefore be rejected
-/// here. Rows with an exactly-zero prior weight are exempt from the response
-/// support check (they are excluded from the likelihood entirely), which is
-/// the supported way to carry deliberately masked observations.
+/// Refuses responses outside the family's support and invalid prior weights. The row kernels clamp and
+/// floor nothing, which would silently fit other data than was supplied. A row with prior weight zero is
+/// not in the likelihood and is exempt from the support check; that is how to carry masked observations.
 fn validate_dispersion_family_data(
     kind: DispersionFamilyKind,
     y: &Array1<f64>,
@@ -1903,17 +1768,8 @@ fn validate_dispersion_family_data(
     Ok(())
 }
 
-/// Reject a spatial-hyperparameter request that this coupled family cannot
-/// differentiate exactly.
-///
-/// The shared spatial bridge can provide exact design/penalty jets
-/// (`X_psi`, `S_psi`, and their second derivatives), but the dispersion
-/// likelihood's observed two-block Hessian also moves through both fitted
-/// predictors. An exact profiled LAML gradient therefore additionally needs
-/// the coupled `D_beta H` and `D_beta H_psi` contractions. This family does not
-/// expose those higher-order row jets yet. Silently switching `enabled` off
-/// changes the requested model; exposing the existing typed configuration
-/// error makes fixed geometry an explicit caller choice instead.
+/// Refuses to search a spatial length scale, for which this family has no exact outer derivatives. Turning
+/// the search off here instead would silently fit another model than the one asked for.
 fn validate_dispersion_spatial_hyperparameter_request(
     kind: DispersionFamilyKind,
     meanspec: &TermCollectionSpec,
@@ -1951,9 +1807,7 @@ fn validate_dispersion_spatial_hyperparameter_request(
     })
 }
 
-/// Fit a dispersion-channel GAMLSS location-scale model (#913). All four
-/// genuine-dispersion mean families share this single entry; the per-family
-/// likelihood lives in `dispersion_row_kernel`.
+/// Fits a location-scale model of one of the four families with a dispersion of their own (#913).
 pub fn fit_dispersion_glm_location_scale_terms(
     data: ndarray::ArrayView2<'_, f64>,
     kind: DispersionFamilyKind,
@@ -1977,21 +1831,8 @@ pub fn fit_dispersion_glm_location_scale_terms(
         kappa_options,
     )
     .map_err(|err| input_failure(err.to_string()))?;
-    // A dispersion location-scale model is an inherently *predictable* model:
-    // posterior-mean prediction (the response-scale predict path the CLI/FFI
-    // drive) needs the joint `(β_μ, β_d)` posterior covariance, and so does the
-    // reported total EDF / coefficient SEs. The block-diagonal joint Hessian is
-    // always assembled here (`exact_newton_joint_hessian_with_specs` →
-    // `compute_joint_covariance`), so we can — and must — request the covariance
-    // unconditionally rather than leaving `covariance_conditional = None`
-    // whenever the outer optimizer happens to *converge* (the only family-
-    // independent reason NB sometimes populated covariance was that it escalated
-    // into the never-fail posterior-sampling rung, while a cleanly-converged
-    // Gamma/Tweedie fit took the `!options.compute_covariance ⇒ None` early
-    // return and stranded its covariance/EDF — gam#1119). Forcing the flag here
-    // makes all four genuine-dispersion mean families assemble the joint
-    // covariance + EDF deterministically, exactly as a predictable model
-    // requires.
+    // Prediction on the response scale, the EDF and the standard errors need the joint `(β_μ, β_d)`
+    // covariance, so every such fit computes it, whatever the caller's options say (gam#1119).
     let mut options = options.clone();
     options.compute_covariance = true;
     fit_location_scale_terms(data, spec, kind, None, &options, kappa_options)
