@@ -892,11 +892,11 @@ row_program! {
     )
     emit [generic, runtime, order2, third, fourth, witnesses];
     leaves {
-        sqrt => unary_derivatives_sqrt => d_sqrt,
-        inverse_sqrt => unary_derivatives_inverse_sqrt => d_inverse_sqrt,
-        neglog_phi => unary_derivatives_neglog_phi => neglog_phi_stack,
-        log_normal_pdf => unary_derivatives_log_normal_pdf => d_lognormpdf,
-        log => unary_derivatives_log => d_log,
+        sqrt => unary_derivatives_sqrt,
+        inverse_sqrt => unary_derivatives_inverse_sqrt,
+        neglog_phi => unary_derivatives_neglog_phi,
+        log_normal_pdf => unary_derivatives_log_normal_pdf,
+        log => unary_derivatives_log,
     }
     witnesses [neg_eta0, neg_eta1, adjusted_derivative];
     {
