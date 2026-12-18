@@ -3,6 +3,17 @@
 
 use super::*;
 
+/// The value of a kernel at a distance and its derivatives. `q = φ'/r` and `t = q'/r` are those by
+/// the points, and have a limit at a center where the kernel is smooth enough.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DuchonRadialJets {
+    pub(crate) phi: f64,
+    pub(crate) phi_r: f64,
+    pub(crate) phi_rr: f64,
+    pub(crate) q: f64,
+    pub(crate) t: f64,
+}
+
 /// The kernel with the transform `ρ^{−2p} (κ² + ρ²)^{−s}`, `κ` the inverse of a length scale. It
 /// goes as `r^(2(p + s) − d)` within the length scale and as `r^(2p − d)` beyond it.
 ///
@@ -155,28 +166,25 @@ impl BlendedKernel {
         // derivative: at a hundredth of it `t` can have none left. The derivatives of the first
         // `finite` orders have a limit at the center. The others are taken no closer than `floor`.
         let finite =
-            (2 * (self.p_order + self.s_order)).saturating_sub(self.dim).div_ceil(2).min(5);
-        let (core, radius) = if self.kappa * r <= 1.0 && finite > 0 {
-            let mut orders = [0.0; 5];
+            (2 * (self.p_order + self.s_order)).saturating_sub(self.dim).div_ceil(2).min(3);
+        let ([q, t], radius) = if self.kappa * r <= 1.0 && finite > 0 {
+            let mut orders = [0.0; 3];
             self.expand(lifted, &mut orders);
             if r < floor {
                 self.expand(r, &mut orders[..finite]);
             }
-            let [_, q, t, third, fourth] = orders;
-            let (t_r, t_rr) = (r * third, third + r * r * fourth);
-            (DuchonRegularizedOperatorCore { q, t, t_r, t_rr }, r)
+            let [_, q, t] = orders;
+            ([q, t], r)
         } else {
-            let core = match &self.integral {
-                Some(integral) => integral.operator_core(lifted)?,
-                None => self.operator_core_of_parts(lifted)?,
+            let quotients = match &self.integral {
+                Some(integral) => integral.quotients(lifted),
+                None => self.quotients_of_parts(lifted),
             };
-            (core, lifted)
+            (quotients, lifted)
         };
-        let jets = DuchonRadialJets {
-            phi,
-            ..duchon_operator_jets_from_primary_core(core, radius, self.dim as f64)
-        };
-        if !jets.is_finite() {
+        let jets =
+            DuchonRadialJets { phi, phi_r: radius * q, phi_rr: q + radius * radius * t, q, t };
+        if ![phi, jets.phi_r, jets.phi_rr, q, t].iter().all(|value| value.is_finite()) {
             let Self { length_scale, p_order, s_order, dim, .. } = self;
             crate::bail_invalid_basis!(
                 "the Duchon kernel with length_scale={length_scale}, p={p_order}, s={s_order}, \
@@ -186,34 +194,30 @@ impl BlendedKernel {
         Ok(jets)
     }
 
-    fn operator_core_of_parts(&self, r: f64) -> Result<DuchonRegularizedOperatorCore, BasisError> {
-        let mut sums: [CompensatedSum; 4] = Default::default();
-        let mut add = |coefficient: f64, (q, t, t_r, t_rr): (f64, f64, f64, f64)| {
-            for (sum, scalar) in sums.iter_mut().zip([q, t, t_r, t_rr]) {
-                sum.add(coefficient * scalar);
+    fn quotients_of_parts(&self, r: f64) -> [f64; 2] {
+        let mut sums: [CompensatedSum; 2] = Default::default();
+        let mut add = |coefficient: f64, part: [f64; 2]| {
+            for (sum, quotient) in sums.iter_mut().zip(part) {
+                sum.add(coefficient * quotient);
             }
         };
         for (m, coefficient) in self.coefficients.powers() {
-            add(coefficient, duchon_polyharmonic_operator_block_jets(r, m, self.dim)?);
+            add(coefficient, polyharmonic_quotients(r, m, self.dim));
         }
         // One ladder of Bessel functions at `κr` serves every Matérn part.
         let steps = self
             .coefficients
             .materns()
-            .map(|(n, _)| duchon_matern_block_max_ladder_steps(n, self.dim))
+            .map(|(n, _)| matern_quotient_ladder_steps(n, self.dim))
             .max();
         if let Some(steps) = steps {
             let ladder =
                 BesselKLadder::build(self.kappa * r, !self.dim.is_multiple_of(2), steps);
             for (n, coefficient) in self.coefficients.materns() {
-                let part = duchon_matern_operator_block_jets_with_ladder(
-                    r, self.kappa, n, self.dim, &ladder,
-                )?;
-                add(coefficient, part);
+                add(coefficient, matern_quotients(r, self.kappa, n, self.dim, &ladder));
             }
         }
-        let [q, t, t_r, t_rr] = sums.map(|sum| sum.value());
-        Ok(DuchonRegularizedOperatorCore { q, t, t_r, t_rr })
+        sums.map(|sum| sum.value())
     }
 
     /// `φ` and its first and second derivative by `ln κ`, for a kernel that is not
@@ -531,6 +535,45 @@ impl DuchonKernel {
         Ok(design)
     }
 
+    /// The slopes of the columns `[α·K·Z | P]` at `points`, a row for each point and axis, or `None`
+    /// for a kernel that has no slope at its center.
+    pub(crate) fn slopes(
+        &self,
+        points: ArrayView2<'_, f64>,
+        z: &Array2<f64>,
+    ) -> Result<Option<Array2<f64>>, BasisError> {
+        if self.exponent() <= 1.0 {
+            return Ok(None);
+        }
+        let dim = points.ncols();
+        let mut kernel = Array2::<f64>::zeros((points.nrows() * dim, self.centers.nrows()));
+        let gradients = kernel.axis_chunks_iter_mut(Axis(0), dim);
+        for (point, mut gradients) in points.rows().into_iter().zip(gradients) {
+            let columns = gradients.columns_mut().into_iter();
+            for (center, mut gradient) in self.centers.rows().into_iter().zip(columns) {
+                let r = self.distance(point, center);
+                if r == 0.0 {
+                    continue;
+                }
+                let [_, slope, _] = self.derivatives(r)?;
+                for (axis, partial) in gradient.iter_mut().enumerate() {
+                    let scale = self.axis_scales.as_ref().map_or(1.0, |scales| scales[axis]);
+                    let step = scale * scale * (point[axis] - center[axis]);
+                    *partial = slope / r * self.chart.scale * step;
+                }
+            }
+        }
+        let exponents = monomial_exponents(dim, duchon_p_from_nullspace_order(self.order) - 1);
+        let points = from_mean_of(self.centers.view(), points);
+        let mut slopes = Array2::<f64>::zeros((kernel.nrows(), z.ncols() + exponents.len()));
+        slopes.slice_mut(s![.., ..z.ncols()]).assign(&fast_ab(&kernel, z));
+        for ((row, column), slope) in slopes.slice_mut(s![.., z.ncols()..]).indexed_iter_mut() {
+            let (point, axis) = (points.row(row / dim), row % dim);
+            *slope = fixed_duchon::monomial_partial(&exponents[column], point, &[axis]);
+        }
+        Ok(Some(slopes))
+    }
+
     /// The kernel interpolated in the distance, for a sum of partial fractions at so many pairs that
     /// this is the cheaper way. The integral reads a table of its own.
     fn interpolation(
@@ -585,5 +628,64 @@ impl DuchonKernel {
     ) -> Result<Option<Array2<f64>>, BasisError> {
         let (v, _) = thin_plate_radial_reparam_data_metric(&self.bending_penalty(z)?, gram)?;
         Ok((v.ncols() > 0).then_some(v))
+    }
+}
+
+#[cfg(test)]
+mod slope_tests {
+    use super::*;
+
+    /// The penalties on the slopes are of the function that the design has: the powers are around
+    /// the mean of the centers, and an axis with a scale of its own is measured with it.
+    #[test]
+    fn slopes_are_the_derivatives_of_the_design() {
+        let scattered = |rows: usize, phase: f64| {
+            Array2::from_shape_fn((rows, 2), |(row, axis)| {
+                5.0 + ((2 * row + axis) as f64 * 2.317 + phase).sin()
+            })
+        };
+        let (centers, points) = (scattered(14, 0.0), scattered(9, 1.0));
+        for order in [DuchonNullspaceOrder::Linear, DuchonNullspaceOrder::Degree(2)] {
+            for scales in [None, Some(&[0.4, -0.4][..])] {
+                let kernel =
+                    DuchonKernel::new(centers.view(), None, 0.5, order, scales).expect("a kernel");
+                let z = duchon_kernel_constraint_nullspace(centers.view(), order).expect("Z");
+                let slopes = kernel.slopes(points.view(), &z).expect("slopes").expect("smooth");
+                let step = 1e-5;
+                for axis in 0..2 {
+                    let beside = |step: f64| {
+                        let mut points = points.clone();
+                        points.column_mut(axis).mapv_inplace(|x| x + step);
+                        kernel.design(points.view(), &z).expect("a design")
+                    };
+                    let expected = (beside(step) - beside(-step)) / (2.0 * step);
+                    let slopes = slopes.slice(s![axis..; 2, ..]);
+                    let largest = expected.iter().fold(0.0_f64, |most, v| most.max(v.abs()));
+                    for (slope, expected) in slopes.iter().zip(&expected) {
+                        assert!(
+                            (slope - expected).abs() < 1e-7 * largest,
+                            "{order:?}, axis {axis}, {scales:?}: {slope:e} is not {expected:e}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// `r` has none at 0, and a slope of `r³` at a center is 0 and not `0/0`.
+    #[test]
+    fn a_kernel_with_a_kink_has_no_slopes() {
+        let grid = Array2::from_shape_fn((8, 3), |(i, axis)| (i >> axis & 1) as f64);
+        for (order, power, smooth) in [
+            (DuchonNullspaceOrder::Zero, 1.0, false),
+            (DuchonNullspaceOrder::Linear, 1.0, true),
+        ] {
+            let kernel =
+                DuchonKernel::new(grid.view(), None, power, order, None).expect("a kernel");
+            let z = duchon_kernel_constraint_nullspace(grid.view(), order).expect("Z");
+            let slopes = kernel.slopes(grid.view(), &z).expect("no error");
+            assert_eq!(slopes.is_some(), smooth);
+            assert!(slopes.iter().flatten().all(|slope| slope.is_finite()));
+        }
     }
 }
