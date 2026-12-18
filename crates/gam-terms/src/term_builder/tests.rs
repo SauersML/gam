@@ -129,35 +129,13 @@ fn curve_and_factor(levels: &[&str], rows: impl Iterator<Item = (f64, usize)>) -
 
 #[test]
 fn term_completeness_is_scoped_to_formula_columns() {
-    let mut data = continuous_dataset(
-        &["y", "x", "unused"],
-        (0..12)
-            .map(|row| vec![row as f64, row as f64 / 11.0, 1.0])
-            .collect(),
-    );
+    let rows = (0..12).map(|row| vec![row as f64, row as f64 / 11.0, 1.0]);
+    let mut data = continuous_dataset(&["y", "x", "unused"], rows.collect());
     data.values[[4, 2]] = f64::NAN;
-    let parsed = parse_formula("y ~ x").expect("parse linear formula");
-    build_termspec(
-        &parsed.terms,
-        &data,
-        &data.column_map(),
-        &mut Vec::new(),
-    )
-    .expect("a missing cell in an unreferenced column must be irrelevant");
-
+    build_formula("y ~ x", &data);
     data.values[[4, 1]] = f64::NAN;
-    let error = build_termspec(
-        &parsed.terms,
-        &data,
-        &data.column_map(),
-        &mut Vec::new(),
-    )
-    .expect_err("a missing cell in a model term must fail before design construction");
-    assert!(
-        error
-            .to_string()
-            .contains("non-finite value at row 5, column 'x'")
-    );
+    let error = formula_error("y ~ x", &data);
+    assert!(error.contains("non-finite value at row 5, column 'x'"), "{error}");
 }
 
 fn factor_dataset() -> Dataset {
@@ -302,36 +280,26 @@ fn tensor_margin_basis_sizes(ds: &Dataset, formula: &str) -> Vec<usize> {
     tensor_spec(&build_formula(formula, ds), 0).marginalspecs.iter().map(basis_size).collect()
 }
 
+/// The error names the option, one that is close to it and all there are. One letter in common is
+/// no hint, and no name is let through because of how it is spelled.
 #[test]
-fn validate_known_options_lists_valid_option_names_for_unknown_parameter() {
-    let mut options = BTreeMap::new();
-    options.insert("lengt_scale".to_string(), "0.25".to_string());
-    let err = validate_known_options(
-        "matern",
-        &options,
-        &["bs", "length_scale", "centers", "k", "nu"],
-    )
-    .expect_err("unknown smooth option should be rejected");
-    assert!(
-        err.contains("matern() does not accept option `lengt_scale`"),
-        "error should name the invalid option, got: {err}"
-    );
-    assert!(
-        err.contains("Did you mean `length_scale`?"),
-        "error should suggest the closest valid option, got: {err}"
-    );
-    assert!(
-        err.contains("Valid options: ["),
-        "error should list valid option names, got: {err}"
-    );
-    let letter = BTreeMap::from([("e".to_string(), "2".to_string())]);
-    let err = validate_known_options("matern", &letter, &["centers", "length_scale"])
-        .expect_err("unknown smooth option should be rejected");
-    assert!(!err.contains("Did you mean"), "one letter hints at no option, got: {err}");
-    // No name is let through because of how it is spelled.
-    let underscored = BTreeMap::from([("__default_sizing_rows".to_string(), "2".to_string())]);
-    validate_known_options("matern", &underscored, &["centers"])
-        .expect_err("an unknown option is refused, whatever it starts with");
+fn an_unknown_option_is_refused_with_the_known_ones() {
+    let refused = |key: &str| {
+        let options = BTreeMap::from([(key.to_string(), "2".to_string())]);
+        validate_known_options("matern", &options, &["bs", "length_scale", "centers", "k", "nu"])
+            .expect_err(key)
+    };
+    let error = refused("lengt_scale");
+    for part in [
+        "matern() does not accept option `lengt_scale`",
+        "Did you mean `length_scale`?",
+        "Valid options: [",
+    ] {
+        assert!(error.contains(part), "{part}: {error}");
+    }
+    let error = refused("e");
+    assert!(!error.contains("Did you mean"), "{error}");
+    refused("__default_sizing_rows");
 }
 
 #[test]
@@ -735,43 +703,20 @@ fn a_level_with_a_gap_in_its_rows_keeps_its_straight_line() {
     assert!(bend < 1e-7 * rise, "the curve bends by {bend:e} and rises by {rise:e}");
 }
 
-fn spectral_duchon_dataset(rows: usize) -> Dataset {
-    continuous_dataset(
-        &["y", "x1", "x2", "x3", "x4"],
-        (0..rows)
-            .map(|i| {
-                let x = i as f64 / (rows - 1) as f64;
-                vec![
-                    x.sin(),
-                    x,
-                    (3.0 * x).sin(),
-                    (5.0 * x).cos(),
-                    (7.0 * x).sin(),
-                ]
-            })
-            .collect(),
-    )
-}
-
-fn spectral_duchon_strategy(ds: &Dataset, formula: &str) -> CenterStrategy {
-    let terms = build_formula(formula, ds);
-    let spec = duchon_spec(&terms, 0);
-    spec.center_strategy.clone()
-}
-
 /// A retained rank above the landmark budget sizes the landmark set to that
 /// rank instead of refusing: the truncation can only keep eigenvectors a
 /// landmark set of at least that size spans.
 #[test]
 fn spectral_duchon_landmarks_span_the_requested_rank() {
-    let ds = spectral_duchon_dataset(64);
-    let budget = default_num_centers(64, 4);
-    let rank = budget + 4;
-    let strategy = spectral_duchon_strategy(
-        &ds,
-        &format!("y ~ duchon(x1, x2, x3, x4, rank={rank}, order=0)"),
-    );
-    let CenterStrategy::DuchonSpectral { knots, .. } = &strategy else {
+    let row = |i: usize| {
+        let x = i as f64 / 63.0;
+        vec![x.sin(), x, (3.0 * x).sin(), (5.0 * x).cos(), (7.0 * x).sin()]
+    };
+    let ds = continuous_dataset(&["y", "x1", "x2", "x3", "x4"], (0..64).map(row).collect());
+    let rank = default_num_centers(64, 4) + 4;
+    let terms = build_formula(&format!("y ~ duchon(x1, x2, x3, x4, rank={rank}, order=0)"), &ds);
+    let CenterStrategy::DuchonSpectral { knots, .. } = &duchon_spec(&terms, 0).center_strategy
+    else {
         panic!("expected spectral center strategy");
     };
     assert_eq!(crate::basis::center_strategy_num_centers(knots), Some(rank));
@@ -799,9 +744,11 @@ fn spectral_duchon_builds_on_data_with_repeated_rows_2623() {
     assert!(dense.iter().all(|v| v.is_finite()));
 }
 
+/// The number has to be one of the half-integers exactly, in any spelling. A window of `1e-12` once
+/// took `1.4999999999999` for ν = 3/2 (#2469).
 #[test]
-fn parse_matern_nu_accepts_equivalent_half_integer_forms() {
-    let cases = [
+fn a_matern_smoothness_is_a_supported_half_integer() {
+    for (raw, expected) in [
         ("1/2", MaternNu::Half),
         (" 1 / 2 ", MaternNu::Half),
         (".5", MaternNu::Half),
@@ -814,49 +761,15 @@ fn parse_matern_nu_accepts_equivalent_half_integer_forms() {
         ("3.50", MaternNu::SevenHalves),
         ("9 / 2", MaternNu::NineHalves),
         ("4.50", MaternNu::NineHalves),
-    ];
-    for (raw, expected) in cases {
-        let parsed = parse_matern_nu(raw).expect(raw);
-        assert!(
-            matches!(
-                (parsed, expected),
-                (MaternNu::Half, MaternNu::Half)
-                    | (MaternNu::ThreeHalves, MaternNu::ThreeHalves)
-                    | (MaternNu::FiveHalves, MaternNu::FiveHalves)
-                    | (MaternNu::SevenHalves, MaternNu::SevenHalves)
-                    | (MaternNu::NineHalves, MaternNu::NineHalves)
-            ),
-            "parsed {raw:?} as {parsed:?}, expected {expected:?}"
-        );
-    }
-}
-
-/// A value that is not exactly one of the supported half-integers is refused,
-/// however close it is: the former `1e-12` window admitted spellings such as
-/// `1.4999999999999` as ν = 3/2 (#2469).
-#[test]
-fn parse_matern_nu_refuses_values_near_but_not_equal_to_a_half_integer() {
-    for raw in [
-        "1.4999999999999",
-        "2.5000000000001",
-        "0.5000000000001",
-        "9/2.0000000000001",
     ] {
-        assert!(
-            parse_matern_nu(raw).is_err(),
-            "{raw:?} is not a supported half-integer smoothness"
-        );
+        let parsed = parse_matern_nu(raw).expect(raw);
+        let same = std::mem::discriminant(&parsed) == std::mem::discriminant(&expected);
+        assert!(same, "{raw:?} is read as {parsed:?}");
     }
-}
-
-#[test]
-fn parse_matern_nu_rejects_unsupported_or_invalid_values() {
-    for raw in ["1", "2", "11/2", "1/0", "nan", "fast"] {
-        let err = parse_matern_nu(raw).expect_err(raw);
-        assert!(
-            err.contains("supported half-integer values"),
-            "unexpected error for {raw:?}: {err}"
-        );
+    let near = ["1.4999999999999", "2.5000000000001", "0.5000000000001", "9/2.0000000000001"];
+    for raw in near.into_iter().chain(["1", "2", "11/2", "1/0", "nan", "fast"]) {
+        let error = parse_matern_nu(raw).expect_err(raw);
+        assert!(error.contains("supported half-integer values"), "{raw:?}: {error}");
     }
 }
 
@@ -1986,7 +1899,7 @@ fn partition_owner_keeps_todays_ranks_where_they_are_correct_and_resolves_the_re
         [row / side, row % side][axis] as f64 / (side - 1) as f64
     });
     for (length_scale, gram_resolves_all) in [(0.25, true), (5.0, false)] {
-        let nu = crate::basis::MaternNu::FiveHalves;
+        let nu = MaternNu::FiveHalves;
         let mass =
             crate::basis::MaternOperators::new(centers.view(), length_scale, nu, false, None, None)
                 .and_then(|operators| operators.value(0))
@@ -1996,21 +1909,7 @@ fn partition_owner_keeps_todays_ranks_where_they_are_correct_and_resolves_the_re
             partition.rank, dim,
             "ℓ={length_scale}: the collocation factor resolves every mass mode"
         );
-        let filtered = crate::smooth::matern_operator_penalty_triplet_at_length_scale(
-            centers.view(),
-            None,
-            None,
-            crate::basis::MaternNu::FiveHalves,
-            false,
-            None,
-            length_scale,
-        )
-        .expect("Matérn operator triplet");
-        let mass = filtered
-            .active
-            .iter()
-            .find(|penalty| matches!(penalty.info.source, PenaltySource::OperatorMass))
-            .expect("mass block");
+        let mass = matern_block(&centers, length_scale, PenaltySource::OperatorMass);
         let rank = mass.info.effective_rank;
         assert_eq!(rank == dim, gram_resolves_all, "ℓ={length_scale}: rank {rank} of {dim}");
     }
@@ -2033,27 +1932,35 @@ fn partition_owner_keeps_todays_ranks_where_they_are_correct_and_resolves_the_re
     assert_eq!(factored.factor().nrows(), 4);
 }
 
+/// One of the operator penalties of a Matérn smooth with ν = 5/2.
+fn matern_block(
+    centers: &Array2<f64>,
+    length_scale: f64,
+    source: PenaltySource,
+) -> crate::basis::ActivePenalty {
+    let nu = MaternNu::FiveHalves;
+    let filtered = crate::smooth::matern_operator_penalty_triplet_at_length_scale(
+        centers.view(),
+        None,
+        None,
+        nu,
+        false,
+        None,
+        length_scale,
+    )
+    .expect("Matérn operator triplet");
+    let found = filtered.active.into_iter().find(|penalty| penalty.info.source == source);
+    found.expect("a block of this source")
+}
+
 /// At a kernel range far below the centre spacing the squares of the tension Gram's entries are
 /// below the smallest positive number. The fit gets the block at Frobenius norm one there too.
 #[test]
 fn a_short_range_matern_tension_penalty_has_unit_norm() {
     let centers = array![[0.0], [0.15], [0.4], [0.5505], [0.8], [1.0]];
     for scaled_spacing in [100.0, 210.0, 250.0, 300.0, 350.0, 400.0] {
-        let filtered = crate::smooth::matern_operator_penalty_triplet_at_length_scale(
-            centers.view(),
-            None,
-            None,
-            crate::basis::MaternNu::FiveHalves,
-            false,
-            None,
-            5.0_f64.sqrt() * 0.15 / scaled_spacing,
-        )
-        .expect("Matérn operator triplet");
-        let tension = filtered
-            .active
-            .iter()
-            .find(|penalty| matches!(penalty.info.source, PenaltySource::OperatorTension))
-            .expect("tension block");
+        let length_scale = 5.0_f64.sqrt() * 0.15 / scaled_spacing;
+        let tension = matern_block(&centers, length_scale, PenaltySource::OperatorTension);
         let norm = tension.matrix.iter().map(|v| v * v).sum::<f64>().sqrt();
         assert!(
             (norm - 1.0).abs() < 1e-12,
@@ -2107,14 +2014,7 @@ fn malformed_smooth_options_are_errors_that_name_the_term_and_option() {
         ("s(x, double_penalty=maybe)", "double_penalty"),
     ] {
         let err = formula_error(&format!("y ~ {term}"), &ds);
-        assert!(
-            err.contains("in term s(x"),
-            "`{term}`: the error must name the term, got: {err}"
-        );
-        assert!(
-            err.contains(option),
-            "`{term}`: the error must name `{option}`, got: {err}"
-        );
+        assert!(err.contains("in term s(x") && err.contains(option), "`{term}`: {err}");
     }
 }
 
@@ -2211,104 +2111,57 @@ fn unpenalized_span(ds: &Dataset, spec: &TermCollectionSpec) -> (usize, f64) {
     (rank, residual)
 }
 
-/// Removing the intercept from a formula in which `spanning` spans the
-/// constant keeps it: the spec is exactly the intercept formula's, and the
-/// constant is the design's only unpenalized direction.
-fn assert_keeps_only_the_constant_free(ds: &Dataset, formula: &str, with_intercept: &str) {
-    let spec = build_formula(formula, ds);
-    assert_eq!(spec.level, ModelLevel::Intercept, "`{formula}` keeps the intercept");
-    assert_eq!(
-        format!("{spec:?}"),
-        format!("{:?}", build_formula(with_intercept, ds)),
-        "`{formula}` builds exactly `{with_intercept}`"
-    );
-    let (rank, residual) = unpenalized_span(ds, &spec);
-    assert_eq!(rank, 1, "`{formula}`: only the constant is unpenalized");
-    assert!(residual < 1e-8, "`{formula}`: the constant is unpenalized ({residual})");
-}
-
-/// `0 + g` (and `- 1`, and every spelling of the fixed factor) spans the
-/// constant, so it keeps the intercept and is `g`: the full-level block keeps
-/// its ridge, which beside the free intercept shrinks only the level
-/// contrasts.
+/// `0 + …` and `… - 1` keep the constant where terms span it: the spec is that of the formula with
+/// an intercept, and the constant is the only direction without a penalty. The levels of a fixed
+/// factor span it, the cells of two factors and a smooth before it is centred. Those of a random
+/// effect are deviations with mean zero and don't.
 #[test]
-fn no_intercept_factor_keeps_its_ridge_and_frees_only_the_constant() {
-    let ds = two_factor_dataset();
-    for formula in ["y ~ 0 + f", "y ~ f - 1", "y ~ 0 + factor(f)"] {
-        assert_keeps_only_the_constant_free(&ds, formula, "y ~ f");
+fn without_an_intercept_the_constant_that_the_terms_span_stays() {
+    let (factors, curves, by) = (two_factor_dataset(), square(40), factor_dataset());
+    for (ds, without, with) in [
+        (&factors, "0 + f", "f"),
+        (&factors, "f - 1", "f"),
+        (&factors, "0 + factor(f)", "f"),
+        (&factors, "0 + f + g", "f + g"),
+        (&factors, "0 + f:g", "f:g"),
+        (&factors, "0 + f + f:g", "f + f:g"),
+        (&factors, "0 + group(f) + s(x)", "group(f) + s(x)"),
+        (&curves, "0 + s(x)", "s(x)"),
+        (&curves, "s(x) - 1", "s(x)"),
+        (&curves, "0 + s(x) + s(z)", "s(x) + s(z)"),
+        (
+            &curves,
+            "0 + s(z) + s(x, identifiability=none)",
+            "s(z) + s(x, identifiability=none)",
+        ),
+        (&curves, "0 + te(x, z)", "te(x, z)"),
+        (&by, "0 + s(x, by=g)", "s(x, by=g)"),
+    ] {
+        let [spec, expected] =
+            [without, with].map(|terms| build_formula(&format!("y ~ {terms}"), ds));
+        assert_eq!(spec.level, ModelLevel::Intercept, "{without}");
+        assert_eq!(format!("{spec:?}"), format!("{expected:?}"), "{without}");
+        let (rank, residual) = unpenalized_span(ds, &spec);
+        assert_eq!(rank, 1, "{without}: only the constant is unpenalized");
+        assert!(residual < 1e-8, "{without}: the constant is unpenalized ({residual})");
     }
-    assert_keeps_only_the_constant_free(&ds, "y ~ 0 + f + g", "y ~ f + g");
 }
 
-/// A genuine random effect never spans the constant: its levels are mean-zero
-/// deviations. `0 + group(f) + s(x)` keeps the intercept through the smooth,
-/// and with nothing else spanning it the model has no constant at all.
+/// Where no term spans the constant the model has none: `0 + x` is the regression through the
+/// origin.
 #[test]
-fn no_intercept_genuine_random_effect_does_not_span_the_constant() {
+fn a_model_without_a_constant_passes_through_the_origin() {
     let ds = two_factor_dataset();
-    assert_keeps_only_the_constant_free(&ds, "y ~ 0 + group(f) + s(x)", "y ~ group(f) + s(x)");
-
-    let spec = build_formula("y ~ 0 + x + group(f)", &ds);
-    assert_eq!(spec.level, ModelLevel::NoIntercept);
-    let design = crate::smooth::build_term_collection_design(ds.values.view(), &spec)
-        .expect("design builds");
-    assert!(design.intercept_range.is_empty(), "no all-ones column without a spanning term");
-}
-
-/// The cells of two factors span the constant, as the levels of one do: `0 + f:g` is `f:g`.
-#[test]
-fn no_intercept_indicator_interaction_keeps_the_cell_ridge() {
-    let ds = two_factor_dataset();
-    assert_keeps_only_the_constant_free(&ds, "y ~ 0 + f:g", "y ~ f:g");
-    assert_keeps_only_the_constant_free(&ds, "y ~ 0 + f + f:g", "y ~ f + f:g");
-}
-
-/// A B-spline / tensor smooth spans the constant before its centring removes
-/// it, so `0 + s(x)` is `s(x)`: the centred smooth keeps its null-space ridge
-/// on the linear slope, and the constant is the intercept's alone.
-#[test]
-fn no_intercept_smooth_keeps_its_null_space_ridge() {
-    let ds = square(40);
-    for formula in ["y ~ 0 + s(x)", "y ~ s(x) - 1"] {
-        let spec = build_formula(formula, &ds);
-        let smooth = bspline_spec(&spec, 0);
-        assert!(matches!(
-            smooth.identifiability,
-            BSplineIdentifiability::WeightedSumToZero { .. }
-        ));
-        assert!(smooth.double_penalty, "`{formula}`: the slope keeps its null-space ridge");
-        assert_keeps_only_the_constant_free(&ds, formula, "y ~ s(x)");
-    }
-    assert_keeps_only_the_constant_free(&ds, "y ~ 0 + s(x) + s(z)", "y ~ s(x) + s(z)");
-    assert_keeps_only_the_constant_free(
-        &ds,
-        "y ~ 0 + s(z) + s(x, identifiability=none)",
-        "y ~ s(z) + s(x, identifiability=none)",
-    );
-    assert_keeps_only_the_constant_free(&ds, "y ~ 0 + te(x, z)", "y ~ te(x, z)");
-}
-
-/// A factor `by=` smooth's main effect is a fixed factor block, so it spans
-/// the constant and keeps the intercept.
-#[test]
-fn no_intercept_factor_by_main_effect_spans_the_constant() {
-    let ds = factor_dataset();
-    assert_keeps_only_the_constant_free(&ds, "y ~ 0 + s(x, by=g)", "y ~ s(x, by=g)");
-}
-
-/// A parametric no-intercept model has no constant anywhere: `0 + x` is the
-/// regression through the origin.
-#[test]
-fn no_intercept_parametric_model_passes_through_the_origin() {
-    let ds = square(40);
-    let spec = build_formula("y ~ 0 + x", &ds);
-    assert_eq!(spec.level, ModelLevel::NoIntercept);
-    let design = crate::smooth::build_term_collection_design(ds.values.view(), &spec)
-        .expect("design builds");
-    let dense = design.design.to_dense();
-    assert_eq!(dense.ncols(), 1, "only the slope column remains");
-    for (row, value) in dense.column(0).iter().enumerate() {
-        assert!((value - ds.values[[row, 1]]).abs() < 1e-12);
+    for (terms, width) in [("0 + x", 1), ("0 + x + group(f)", 4)] {
+        let spec = build_formula(&format!("y ~ {terms}"), &ds);
+        assert_eq!(spec.level, ModelLevel::NoIntercept, "{terms}");
+        let design = crate::smooth::build_term_collection_design(ds.values.view(), &spec)
+            .expect("design builds");
+        assert!(design.intercept_range.is_empty(), "{terms}");
+        let columns = design.design.to_dense();
+        assert_eq!(columns.ncols(), width, "{terms}");
+        let gap = (&columns.column(0) - &ds.values.column(1)).mapv(f64::abs).sum();
+        assert!(gap < 1e-12, "{terms}: the slope's column is off by {gap}");
     }
 }
 
@@ -2523,21 +2376,54 @@ fn frozen_layout_is_the_fitted_layout_without_a_global_intercept() {
 
 /// The spec that a saved model keeps has to give the rows of the fit back. Two replays of it can
 /// agree and both be wrong: a periodic `duchon()` was replayed with the kernel of another order.
+///
+/// On new rows a prediction has the design and the offset of a full build without building any
+/// penalty, and partial dependence gets the columns of one term out of that design.
 #[test]
 fn a_frozen_spec_rebuilds_the_design_it_was_fitted_with() {
+    use crate::smooth::{
+        SmoothPenaltyDemand, build_single_local_smooth_term_for, build_term_collection_design,
+        build_term_collection_prediction_design, build_term_prediction_columns,
+    };
     let train = prediction_design_dataset(160);
+    let new_rows = new_prediction_rows();
     let mut moved = Vec::new();
     for terms in PREDICTED_TERMS {
         let (fitted, frozen) = fitted_and_frozen(&format!("y ~ {terms}"), &train);
-        let replay =
-            crate::smooth::build_term_collection_prediction_design(train.values.view(), &frozen)
-                .unwrap_or_else(|error| panic!("{terms}: {error}"));
+        let predict = |rows: &Array2<f64>| {
+            build_term_collection_prediction_design(rows.view(), &frozen)
+                .unwrap_or_else(|error| panic!("{terms}: {error}"))
+        };
+        let replay = predict(&train.values);
         let rows = fitted.design.to_dense();
         let gap = largest_gap(&replay.design.to_dense(), &rows);
         let offset = (&replay.affine_offset - &fitted.affine_offset).mapv(f64::abs).sum();
         let scale = gam_linalg::utils::inf_norm(rows.iter().copied()).max(1.0);
         if !(gap <= 1e-9 * scale && offset <= 1e-9) {
             moved.push(format!("{terms}: {gap:.1e} of {scale:.1e}, offset {offset:.1e}"));
+        }
+
+        let full = build_term_collection_design(new_rows.view(), &frozen)
+            .unwrap_or_else(|error| panic!("{terms}: {error}"));
+        let predicted = predict(&new_rows);
+        assert_eq!(predicted.design.to_dense(), full.design.to_dense(), "{terms}");
+        assert_eq!(predicted.affine_offset, full.affine_offset, "{terms}");
+        assert_eq!(predicted.layout, full.column_layout(), "{terms}");
+        for (term, built) in frozen.smooth_terms.iter().zip(&full.smooth.terms) {
+            assert!(!built.active_penalties.is_empty(), "{terms}: {}", term.name);
+            let demand = SmoothPenaltyDemand::DesignOnly;
+            let bare = build_single_local_smooth_term_for(new_rows.view(), term, demand)
+                .unwrap_or_else(|error| panic!("{terms}, {}: {error}", term.name));
+            let penalties = bare.active_penalties.len() + bare.dropped_penalties.len();
+            assert_eq!(penalties, 0, "{terms}: {}", term.name);
+        }
+        let layout = &predicted.layout;
+        let ranges = [&layout.linear_ranges, &layout.random_effect_ranges, &layout.smooth_ranges];
+        for (name, range) in ranges.into_iter().flatten() {
+            let columns = build_term_prediction_columns(new_rows.view(), &frozen, name)
+                .unwrap_or_else(|error| panic!("{terms}, {name}: {error}"));
+            let expected = predicted.design.extract_columns(&range.clone().collect::<Vec<_>>());
+            assert_eq!(columns, expected, "{terms}: {name}");
         }
     }
     assert!(moved.is_empty(), "{moved:#?}");
@@ -2561,36 +2447,6 @@ fn a_placed_sphere_has_diagonal_penalties() {
         assert!(penalties.iter().all(|own| crate::construction::is_diagonal(own.matrix.view())));
         let charged: usize = penalties.iter().map(|own| own.info.effective_rank).sum();
         assert_eq!(charged, sphere.coeff_range.len());
-    }
-}
-
-/// A prediction reads the design and its offset. They have to be those of the full build, and a
-/// frozen smooth must not build its penalties for them.
-#[test]
-fn prediction_design_matches_full_build_without_realizing_penalties() {
-    let train = prediction_design_dataset(160);
-    let new_rows = new_prediction_rows();
-    for terms in PREDICTED_TERMS {
-        let (_, frozen) = fitted_and_frozen(&format!("y ~ {terms}"), &train);
-        let full = crate::smooth::build_term_collection_design(new_rows.view(), &frozen)
-            .unwrap_or_else(|error| panic!("{terms}: {error}"));
-        let prediction =
-            crate::smooth::build_term_collection_prediction_design(new_rows.view(), &frozen)
-                .unwrap_or_else(|error| panic!("{terms}: {error}"));
-        assert_eq!(prediction.design.to_dense(), full.design.to_dense(), "{terms}");
-        assert_eq!(prediction.affine_offset, full.affine_offset, "{terms}");
-        assert_eq!(prediction.layout, full.column_layout(), "{terms}");
-        for (term, built) in frozen.smooth_terms.iter().zip(&full.smooth.terms) {
-            assert!(!built.active_penalties.is_empty(), "{terms}: {}", term.name);
-            let design_only = crate::smooth::build_single_local_smooth_term_for(
-                new_rows.view(),
-                term,
-                crate::smooth::SmoothPenaltyDemand::DesignOnly,
-            )
-            .unwrap_or_else(|error| panic!("{terms}, {}: {error}", term.name));
-            let penalties = design_only.active_penalties.len() + design_only.dropped_penalties.len();
-            assert_eq!(penalties, 0, "{terms}: {}", term.name);
-        }
     }
 }
 
@@ -2654,27 +2510,13 @@ fn new_prediction_rows() -> Array2<f64> {
     })
 }
 
-/// Partial dependence evaluates one term on a grid. It gets that term's columns of the full
-/// design, and the other terms are not built: building them made the cost grow with the model.
+/// Partial dependence evaluates one term on a grid. The other terms are not built: building them
+/// made the cost grow with the model.
 #[test]
-fn term_prediction_columns_match_the_full_prediction_design() {
+fn the_columns_of_one_term_do_not_read_the_other_terms() {
     use crate::smooth::{build_term_collection_prediction_design, build_term_prediction_columns};
-    let train = prediction_design_dataset(160);
     let mut rows = new_prediction_rows();
-    for terms in PREDICTED_TERMS {
-        let (_, frozen) = fitted_and_frozen(&format!("y ~ {terms}"), &train);
-        let full = build_term_collection_prediction_design(rows.view(), &frozen)
-            .unwrap_or_else(|error| panic!("{terms}: {error}"));
-        let layout = &full.layout;
-        let ranges = [&layout.linear_ranges, &layout.random_effect_ranges, &layout.smooth_ranges];
-        for (name, range) in ranges.into_iter().flatten() {
-            let columns = build_term_prediction_columns(rows.view(), &frozen, name)
-                .unwrap_or_else(|error| panic!("{terms}, {name}: {error}"));
-            let expected = full.design.extract_columns(&range.clone().collect::<Vec<_>>());
-            assert_eq!(columns, expected, "{terms}: {name}");
-        }
-    }
-    let (_, frozen) = fitted_and_frozen("y ~ s(x) + s(z)", &train);
+    let (_, frozen) = fitted_and_frozen("y ~ s(x) + s(z)", &prediction_design_dataset(160));
     let columns = build_term_prediction_columns(rows.view(), &frozen, "s(x)").expect("s(x)");
     rows.column_mut(2).fill(f64::NAN);
     assert!(build_term_collection_prediction_design(rows.view(), &frozen).is_err());
