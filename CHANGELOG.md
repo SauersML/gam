@@ -153,7 +153,7 @@
   estimated law, as before.
 - **A survival marginal slope with several normal scores can be saved.** It could be fitted, but the saved
   model was refused, so it could neither predict nor be sampled. Scores with an estimated distribution
-  were saved before too.
+  were saved before too, but not with a smooth slope on each: "freeze mismatch". That is repaired as well.
 - **`gam diagnose` leaves out rows of a survival marginal slope with several scores.** It refused such a
   saved model, because it could not rebuild the likelihood of its rows.
 - **`sample()` draws from the exact posterior of the latent survival models.** With
