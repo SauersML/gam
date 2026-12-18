@@ -371,7 +371,6 @@ fn evidence_of(fits: &[HeldFit], cost: f64) -> Option<CertificateEvidence> {
             logdet_h: term(|value| value.logdet_h)?,
             logdet_s: term(|value| value.logdet_s)?,
             kkt: term(|value| value.kkt)?,
-            inner_residual_energy: mean(&|one| one.criterion?.inner_residual_energy),
         })
     });
     let inner_factor = places.iter().map(|(_, one)| one.inner_factor).reduce(|most, own| {
