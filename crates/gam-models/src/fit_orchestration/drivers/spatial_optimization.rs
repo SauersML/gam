@@ -3180,8 +3180,8 @@ where
     )?
     // The exact curvature of several predictors consumes the fourth-order family tower, and a search
     // by gradients doesn't need it. It stays declared for the certificate, which evaluates it once
-    // (#979). The search of one model above follows the exact curvature: over 19 Gaussian Matérn fits
-    // it took 1,310 evaluations where gradients alone took 4,704, to the same scores.
+    // (#979). The search of one model above follows the exact curvature: 19 Gaussian Matérn fits took
+    // 31 s with 826 evaluations, where gradients alone took 67 s with 4,493.
     .with_prefer_gradient_only(true);
     let problem =
         crate::exact_mode_branch::OuterWalkSignals::subscribe(walk_signals.as_ref(), problem);
