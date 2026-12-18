@@ -100,13 +100,14 @@ impl FlexRowInScores<'_> {
     /// the exit.
     pub(crate) fn law_nodes(&self, mut visit: impl FnMut(usize, &Array1<f64>)) -> Result<(), String> {
         let (row, index) = (&self.row, self.deviations.at_slope(self.slope));
+        let (gradient, hessian) = (row.gradient(), row.hessian());
         for timepoint in row.entry.iter().chain([&row.exit]) {
             let (axis, q) = (timepoint.q_axis, timepoint.q);
             let TimepointJets { root, density, .. } = timepoint.along::<f64>(&[]);
             let square = if axis == row.q1_axis { row.event } else { 0.0 };
-            let by_q = row.gradient[axis] - square * q;
+            let by_q = gradient[axis] - square * q;
             let c = -by_q / timepoint.target_density;
-            let mut c_x = row.hessian.row(axis).to_owned();
+            let mut c_x = hessian.row(axis).to_owned();
             c_x[axis] += q * by_q - square;
             c_x /= -timepoint.target_density;
             let [_, e, bend, ..] = if density.is_some() { row.stacks[3] } else { [0.0; 6] };
