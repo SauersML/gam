@@ -954,7 +954,7 @@ impl<'a> RemlState<'a> {
         let start = std::time::Instant::now();
         let elapsed_ms = || start.elapsed().as_secs_f64() * 1000.0;
         let rho_key = self.rhokey_sanitized(rho);
-        if let Some(eval) = self.cached_outer_eval_at(rho, &rho_key)?
+        if let Some(eval) = self.cached_outer_eval_at(&rho_key)?
             && (mode != EvalMode::ValueGradientHessian || eval.hessian.is_some())
         {
             log::trace!("[REML] {order:?} from the cache | cost {:.12e}", eval.cost);

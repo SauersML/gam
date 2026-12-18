@@ -195,10 +195,6 @@ impl<'a> RemlState<'a> {
             .write()
             .expect("warm-start beta lock poisoned")
             .take();
-        self.warm_start_rho
-            .write()
-            .expect("warm-start rho lock poisoned")
-            .take();
     }
 
     /// The mode-response columns, unless the mode is constrained: its response
@@ -607,7 +603,6 @@ impl<'a> RemlState<'a> {
             cache_manager: EvalCacheManager::new(pirls_cache_budget),
             arena: RemlArena::new(),
             warm_start_beta: RwLock::new(None),
-            warm_start_rho: RwLock::new(None),
             block_correction_admission: AtomicUsize::new(0),
             block_correction_value_band: std::sync::Mutex::new(None),
             block_corrections: Default::default(),
@@ -990,11 +985,6 @@ impl<'a> RemlState<'a> {
                     .write()
                     .expect("warm-start beta lock poisoned")
                     .replace(Coefficients::new(beta_original));
-                // `record_warm_start_rho` stamps the ρ; until then there is none.
-                self.warm_start_rho
-                    .write()
-                    .expect("warm-start rho lock poisoned")
-                    .take();
             }
             _ => {
                 // The iteration feedback is recorded by `execute_pirls_if_needed`'s
@@ -1051,19 +1041,6 @@ impl<'a> RemlState<'a> {
                 .write()
                 .expect("flat-GLM first-step Gram cache lock poisoned") = None;
         }
-    }
-
-    /// Record the ρ at which the most recent successful warm-start β was
-    /// obtained. Called immediately after `updatewarm_start_from` succeeds
-    /// (the caller knows the ρ that produced the inner solve).
-    pub(super) fn record_warm_start_rho(&self, rho: &Array1<f64>) {
-        if !self.warm_start_enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        self.warm_start_rho
-            .write()
-            .expect("warm-start rho lock poisoned")
-            .replace(rho.to_owned());
     }
 
     pub(crate) fn setwarm_start_original_beta(&self, beta_original: Option<ArrayView1<'_, f64>>) {
@@ -1163,24 +1140,22 @@ impl<'a> RemlState<'a> {
 
     /// Take a cached seed-independent solve at `rho` as the cold solve this
     /// state would otherwise run there (#4595), with the same effect on the
-    /// state: the warm start, the ρ it was solved at and the inner-progress
+    /// state: the warm start and the inner-progress
     /// feedback are what a converged solve leaves behind, so the evaluations
     /// after it proceed exactly as after the solve itself.
-    fn adopt_seed_independent_solve(&self, rho: &Array1<f64>, solved: &PirlsResult) {
+    fn adopt_seed_independent_solve(&self, solved: &PirlsResult) {
         self.updatewarm_start_from(solved);
-        self.record_warm_start_rho(rho);
         self.last_inner_iters
             .store(solved.iteration, Ordering::Relaxed);
         self.last_inner_converged.store(true, Ordering::Relaxed);
     }
 
-    /// The cached outer evaluation at `rho`, if any. With no warm start held,
-    /// a hit replays the cold solve this state would run at `rho` (#4595), so
+    /// The cached outer evaluation at `rho_key`, if any. With no warm start held,
+    /// a hit replays the cold solve this state would run there (#4595), so
     /// the solve it was built on is adopted as that solve's effect on the state
     /// ([`Self::adopt_seed_independent_solve`]).
     pub(crate) fn cached_outer_eval_at(
         &self,
-        rho: &Array1<f64>,
         rho_key: &Option<Vec<u64>>,
     ) -> Result<Option<OuterEval>, EstimationError> {
         let Some(eval) = self.cache_manager.cached_outer_eval(rho_key) else {
@@ -1207,7 +1182,7 @@ impl<'a> RemlState<'a> {
             };
             if let Some(solved) = solved {
                 let solved = self.with_rows(solved)?;
-                self.adopt_seed_independent_solve(rho, solved.as_ref());
+                self.adopt_seed_independent_solve(solved.as_ref());
             }
         }
         Ok(Some(eval))
@@ -1540,10 +1515,6 @@ impl<'a> RemlState<'a> {
         rho: &Array1<f64>,
         rows: BundleRows,
     ) -> Result<(Arc<PirlsResult>, BundleRows), EstimationError> {
-        let use_cache = self
-            .cache_manager
-            .pirls_cache_enabled
-            .load(Ordering::Relaxed);
         // Use sanitized key to handle NaN and -0.0 vs 0.0 issues
         let key_opt = self.rhokey_sanitized(rho);
         // With no warm start held, the solve this call would run is a cold one
@@ -1555,8 +1526,7 @@ impl<'a> RemlState<'a> {
             .expect("warm-start beta lock poisoned")
             .is_none()
             .then(|| self.inner_problem_identity());
-        if use_cache
-            && let Some(key) = &key_opt
+        if let Some(key) = &key_opt
             && let Some((cached, replays_cold_solve)) = {
                 let mut cache = self
                     .cache_manager
@@ -1573,7 +1543,7 @@ impl<'a> RemlState<'a> {
             // modes are farther away.
             let cached = self.with_rows(cached)?;
             if replays_cold_solve {
-                self.adopt_seed_independent_solve(rho, cached.as_ref());
+                self.adopt_seed_independent_solve(cached.as_ref());
             }
             return Ok((cached, BundleRows::Observed));
         }
@@ -1734,7 +1704,6 @@ impl<'a> RemlState<'a> {
                 // constraints, and the search could not recover.
                 self.enforce_constraint_kkt(pirls_result.as_ref())?;
                 self.updatewarm_start_from(pirls_result.as_ref());
-                self.record_warm_start_rho(rho);
                 // Inner-PIRLS feedback signal for the adaptive cap
                 // schedule: record actual iteration count and
                 // converged flag.
@@ -1742,8 +1711,7 @@ impl<'a> RemlState<'a> {
                     .store(pirls_result.iteration, Ordering::Relaxed);
                 self.last_inner_converged.store(true, Ordering::Relaxed);
                 // Cache only if key is valid (not NaN).
-                if use_cache
-                    && cost_only_gaussian_rows.is_none()
+                if cost_only_gaussian_rows.is_none()
                     && let Some(key) = key_opt
                 {
                     self.cache_manager

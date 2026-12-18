@@ -1309,7 +1309,6 @@ pub(crate) struct EvalCacheManager {
     /// The last outer evaluations by their ρ (#1575). Line searches and certificates come back to
     /// earlier points, and a value and a gradient at one point share their mode (#3536).
     pub(crate) outer_eval_lru: RwLock<OuterEvalLru>,
-    pub(crate) pirls_cache_enabled: AtomicBool,
 }
 
 impl EvalCacheManager {
@@ -1320,7 +1319,6 @@ impl EvalCacheManager {
             pirls_cache: RwLock::new(PirlsLruCache::new(pirls_cache_byte_budget)),
             current_eval_bundle: RwLock::new(None),
             outer_eval_lru: RwLock::new(OuterEvalLru::new(OUTER_EVAL_LRU_CAPACITY)),
-            pirls_cache_enabled: AtomicBool::new(true),
         }
     }
 
@@ -1544,9 +1542,6 @@ pub(crate) struct RemlState<'a> {
     pub(crate) cache_manager: EvalCacheManager,
     pub(crate) arena: RemlArena,
     pub(crate) warm_start_beta: RwLock<Option<Coefficients>>,
-    /// The ρ `warm_start_beta` was solved at, stored with it in the persistent
-    /// record.
-    pub(crate) warm_start_rho: RwLock<Option<Array1<f64>>>,
     /// Whether the block-local correction (#784) is in the criterion, held for the fit: `0` for
     /// "not admitted yet", `m + 1` for a block of `m` directions (#2748).
     ///
