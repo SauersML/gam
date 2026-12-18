@@ -23,6 +23,28 @@ pub(crate) struct ActiveFace {
     factor: Option<InferenceHessianFactor>,
 }
 
+/// A root of `ZᵀSZ` for a penalty `S = rootᵀ·root`, where `free` holds the rows of `Z` that belong to
+/// the penalty's coefficients: one row for each singular direction of `root·Z` above the rounding of
+/// that product. A penalty the active rows hold at zero has none.
+pub fn penalty_root_on_face(
+    root: ArrayView2<'_, f64>,
+    free: ArrayView2<'_, f64>,
+) -> Result<Array2<f64>, EstimationError> {
+    let restricted = root.dot(&free);
+    let (rows, cols) = restricted.dim();
+    if restricted.is_empty() {
+        return Ok(Array2::zeros((0, cols)));
+    }
+    let norm = |matrix: ArrayView2<'_, f64>| matrix.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let formation = accumulation_growth(root.ncols()) * norm(root) * norm(free);
+    let (_, singular, directions) = restricted
+        .svd(false, true)
+        .map_err(EstimationError::LinearSystemSolveFailed)?;
+    let rank = resolved_singular_count(&singular, rows, cols, formation);
+    let directions = directions.expect("the SVD was asked for its right factor");
+    Ok(Array2::from_shape_fn((rank, cols), |(i, j)| singular[i] * directions[[i, j]]))
+}
+
 impl ActiveFace {
     /// The face that leaves the orthonormal columns of `free` free, for the penalized Hessian
     /// `hessian` with a penalty of rank `penalty_rank`, all in the transformed basis.
@@ -60,30 +82,6 @@ impl ActiveFace {
         Ok(self.free.dot(&solution))
     }
 
-    /// A root of `ZᵀSZ` for a penalty `S = rootᵀ·root` on the coefficients `range`: one
-    /// row for each singular direction of `root·Z` above the rounding of that product.
-    /// A penalty the active rows hold at zero has none.
-    fn restrict(
-        &self,
-        root: ArrayView2<'_, f64>,
-        range: std::ops::Range<usize>,
-    ) -> Result<Array2<f64>, EstimationError> {
-        let free = self.free.slice(s![range, ..]);
-        let restricted = root.dot(&free);
-        let (rows, cols) = restricted.dim();
-        if restricted.is_empty() {
-            return Ok(Array2::zeros((0, cols)));
-        }
-        let norm = |matrix: ArrayView2<'_, f64>| matrix.iter().map(|v| v * v).sum::<f64>().sqrt();
-        let formation = accumulation_growth(root.ncols()) * norm(root) * norm(free);
-        let (_, singular, directions) = restricted
-            .svd(false, true)
-            .map_err(EstimationError::LinearSystemSolveFailed)?;
-        let rank = resolved_singular_count(&singular, rows, cols, formation);
-        let directions = directions.expect("the SVD was asked for its right factor");
-        Ok(Array2::from_shape_fn((rank, cols), |(i, j)| singular[i] * directions[[i, j]]))
-    }
-
     /// The EDF bundle of the fit on the face, for the penalties `H` carries and
     /// their stacked root `joint_root`.
     pub(crate) fn edf_bundle(
@@ -95,7 +93,10 @@ impl ActiveFace {
     ) -> Result<EdfBundle, EstimationError> {
         let roots = penalties
             .iter()
-            .map(|penalty| self.restrict(penalty.root.view(), penalty.col_range.clone()))
+            .map(|penalty| {
+                let free = self.free.slice(s![penalty.col_range.clone(), ..]);
+                penalty_root_on_face(penalty.root.view(), free)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let ranks: Vec<usize> = roots.iter().map(Array2::nrows).collect();
         let structural = EdfRankBound::Certified(EdfRankCertificate::Structural);
@@ -125,7 +126,7 @@ impl ActiveFace {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let directions = self.free.ncols();
-        let joint_rank = self.restrict(joint_root.view(), 0..self.free.nrows())?.nrows();
+        let joint_rank = penalty_root_on_face(joint_root.view(), self.free.view())?.nrows();
         let (coefficients, nullity) =
             factor.edf_dimensions(directions, directions.saturating_sub(joint_rank) as f64);
         penalized_edf_bundle_within_bands(&traces, &bands, &bounds, &ranks, coefficients, nullity)
