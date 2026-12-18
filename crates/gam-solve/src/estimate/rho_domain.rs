@@ -124,16 +124,17 @@ fn on_directions(matrix: &Array2<f64>, directions: &Array2<f64>) -> Array2<f64> 
     if size(&on) > rounding { on } else { Array2::zeros(on.dim()) }
 }
 
-/// The largest `γ` that rounding can make of a direction the rows don't see. The data on the
-/// penalty's range are sums of `p` products and at most `‖G‖·Σ1/d_j` in all. What the free directions
-/// take up of them goes through an inverse as badly conditioned as the data are on those directions.
-fn largest_unseen_gamma(gram: &Array2<f64>, penalty: &SplitBlock, free: &SplitBlock) -> f64 {
-    let condition = match (free.eigenvalues.first(), free.eigenvalues.last()) {
+/// The most data curvature a block can have on its penalty's range, `‖G‖·Σ1/d_j`.
+fn largest_gamma(gram: &Array2<f64>, penalty: &SplitBlock) -> f64 {
+    size(gram) * penalty.eigenvalues.iter().map(|value| value.recip()).sum::<f64>()
+}
+
+/// How badly conditioned the data are on the free directions of a block.
+fn condition(free: &SplitBlock) -> f64 {
+    match (free.eigenvalues.first(), free.eigenvalues.last()) {
         (Some(least), Some(largest)) => largest / least,
         _ => 1.0,
-    };
-    let inverse_penalties: f64 = penalty.eigenvalues.iter().map(|value| value.recip()).sum();
-    gram.nrows() as f64 * f64::EPSILON * condition * size(gram) * inverse_penalties
+    }
 }
 
 /// The spectrum of [`penalty_range_gammas_with_shared_nullspace`], ascending, for matrices that are
@@ -151,6 +152,13 @@ fn range_gammas(
     let free = gram.iter().zip(&all).map(|(gram, all)| on_directions(gram, &all.null));
     let free = split_blocks(&free.map(symmetric).collect::<Vec<_>>())?;
     let mut gammas = Vec::new();
+    // The rounding of `p` products. What the free directions take up of a block's data goes through
+    // their inverse, which enlarges it by their condition. And the solves read all blocks as one
+    // matrix, where a direction below the rounding of the largest block is as good as unseen.
+    let columns: usize = gram.iter().map(|block| block.nrows()).sum();
+    let rounding = columns as f64 * f64::EPSILON;
+    let largest = gram.iter().zip(&penalty).map(|(gram, penalty)| largest_gamma(gram, penalty));
+    let largest = largest.fold(0.0, f64::max);
     for (((gram, penalty), all), free) in gram.iter().zip(&penalty).zip(&all).zip(&free) {
         let scaled = over_root(&penalty.range, &penalty.eigenvalues);
         let through = scaled.t().dot(gram);
@@ -158,7 +166,7 @@ fn range_gammas(
         let taken = over_root(&through.dot(&all.null).dot(&free.range), &free.eigenvalues);
         let left = symmetric(through.dot(&scaled) - taken.dot(&taken.t()));
         let (values, _) = left.eigh(Side::Lower).ok()?;
-        let unseen = largest_unseen_gamma(gram, penalty, free);
+        let unseen = rounding * largest.max(condition(free) * largest_gamma(gram, penalty));
         gammas.extend(values.iter().map(|&gamma| if gamma > unseen { gamma } else { 0.0 }));
     }
     gammas.sort_by(f64::total_cmp);
@@ -269,8 +277,8 @@ fn exact_diagonal<S: ndarray::Data<Elem = f64>>(
 /// so the general reduction decouples per coordinate: `B = diag(g_j / s_j)` on
 /// the penalty's range, and profiling out an aggregate-null coordinate `m`
 /// with `g_m` above the Gram's threshold removes `g_m² / (s_m g_m)` from `B_mm`
-/// alone, leaving exactly zero. The classification thresholds are the general path's, taken over the
-/// same eigenvalues.
+/// alone, leaving exactly zero. The classification thresholds and the rounding below which a `γ`
+/// is zero are the general path's, taken over the same eigenvalues.
 fn diagonal_penalty_range_gammas(
     gram: &Array1<f64>,
     s: &Array1<f64>,
@@ -291,12 +299,14 @@ fn diagonal_penalty_range_gammas(
         .map(|j| gram[j])
         .collect();
     let null_gram_threshold = positive_eigenvalue_threshold(&null_gram);
-    let gammas: Vec<f64> = (0..p)
-        .filter(|&j| s[j] > s_thresh)
+    let penalized = || (0..p).filter(|&j| s[j] > s_thresh);
+    let largest = penalized().map(|j| gram[j].abs() / s[j]).fold(0.0, f64::max);
+    let unseen = p as f64 * f64::EPSILON * largest;
+    let gammas: Vec<f64> = penalized()
         .map(|j| {
             let profiled = aggregate[j] <= aggregate_threshold && gram[j] > null_gram_threshold;
             let gamma = if profiled { 0.0 } else { gram[j] / s[j] };
-            if gamma.is_finite() && gamma > 0.0 { gamma } else { 0.0 }
+            if gamma.is_finite() && gamma > unseen { gamma } else { 0.0 }
         })
         .collect();
     (!gammas.is_empty()).then_some(gammas)

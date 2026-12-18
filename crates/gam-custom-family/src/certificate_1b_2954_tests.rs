@@ -46,8 +46,10 @@ fn an_edge_is_a_limit_face_where_the_term_s_own_curvature_sets_it_2954() {
     assert_eq!(faces(&domain([0.0, 0.0], None)), (vec![false], vec![false]));
 
     // `γ₂ = 1e-20` is inside the rounding of its Gram, about 4.4e-16, so only the penalty identifies
-    // that coefficient as `λ → 0`.
-    assert_eq!(faces(&domain([1.0, 1.0e-20], None)), (vec![false], vec![true]));
+    // that coefficient as `λ → 0`, and the range is the one of `γ₁`.
+    let unseen = domain([1.0, 1.0e-20], None);
+    assert_eq!(faces(&unseen), (vec![false], vec![true]));
+    assert!((unseen.lower[0] - 0.5 * f64::EPSILON.ln()).abs() < 1e-9, "{}", unseen.lower[0]);
 }
 
 /// A family that moves the likelihood's curvature widens a strength's range at both ends, so that
