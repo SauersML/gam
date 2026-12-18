@@ -17,10 +17,20 @@ const NODE_STEP: usize = 4;
 /// [`TERMINAL_GL_ORDER`], built once per process by gam-math's certified construction. Its node and
 /// weight errors are the residual certificate's (about one ulp each), so the rule itself contributes
 /// nothing above rounding (#3315).
-fn gl_rule(order: usize) -> &'static CertifiedGaussLegendreRule {
-    static RULES: [std::sync::OnceLock<CertifiedGaussLegendreRule>; TERMINAL_GL_ORDER / NODE_STEP] =
+fn gl_rule(order: usize) -> &'static Rule {
+    static RULES: [std::sync::OnceLock<Rule>; TERMINAL_GL_ORDER / NODE_STEP] =
         [const { std::sync::OnceLock::new() }; TERMINAL_GL_ORDER / NODE_STEP];
-    RULES[order / NODE_STEP - 1].get_or_init(|| gauss_legendre_certified(order))
+    RULES[order / NODE_STEP - 1].get_or_init(|| {
+        let certified = gauss_legendre_certified(order);
+        let log_weights = certified.weights.iter().map(|weight| weight.ln()).collect();
+        Rule { certified, log_weights }
+    })
+}
+
+/// A rule with the logarithms of its weights.
+struct Rule {
+    certified: CertifiedGaussLegendreRule,
+    log_weights: Vec<f64>,
 }
 
 /// A point inside the interval. An infinite side is entered by a step that rounding keeps.
@@ -155,11 +165,12 @@ fn gaussian_moment_underflow_radius(max_degree: usize) -> f64 {
 }
 
 /// Visits `(z_j, log ω_j)` for the nodes of the cell on `[left, right]` whose index is `Σ_k c_k·zᵏ`, of
-/// degree five at most: with `log ω_j = log(w_j·(r − l)/2) − ½log τ − z_j²/2` over the Gauss–Legendre
-/// rule of [`finite_cell_order`] on a window `[l, r]` of the cell, its value `∫φ(z)·Φ(η(z)) dz` is
-/// `Σ_j ω_j·Φ(η(z_j))`, and the integral of `φ(z)·φ(η)` times a polynomial of degree `max_degree` at
-/// most is the same sum over `φ(η)` times that polynomial, as exact as the value. A cell below
-/// `f64::MIN_POSITIVE` keeps its logarithm and its ratios (gam#4504).
+/// degree five at most. The nodes are those of the Gauss–Legendre rule of [`finite_cell_order`] on a
+/// window `[l, r]` of the cell, halved while the largest rule is too small for it, and
+/// `log ω_j = log(w_j·(r − l)/2) − ½log τ − z_j²/2`. The cell's value `∫φ(z)·Φ(η(z)) dz` is
+/// `Σ_j ω_j·Φ(η(z_j))` to rounding. The integral of `φ(z)·φ(η)` times a polynomial of degree
+/// `max_degree` at most is the same sum over `φ(η)` times that polynomial, as exact as the value. A
+/// cell below `f64::MIN_POSITIVE` keeps its logarithm and its ratios (gam#4504).
 ///
 /// The window follows the integrand, so on the survival side the caller hands in `−η`. Returns the
 /// log of a bound on the mass outside the window (`−∞` where the window is the whole cell), which the
@@ -186,6 +197,9 @@ pub fn visit_polynomial_log_quadrature<const TERMS: usize>(
     }
     let (left, right, log_dropped) = if affine {
         affine_log_window([left, right], [index[0], index[1]])?
+    } else if left.abs().max(right.abs()) <= (max_degree as f64 + 1.0).sqrt() {
+        // The radius below is never smaller.
+        (left, right, f64::NEG_INFINITY)
     } else {
         let radius = gaussian_moment_underflow_radius(max_degree);
         let (inner_left, inner_right) = (left.max(-radius), right.min(radius));
@@ -199,149 +213,133 @@ pub fn visit_polynomial_log_quadrature<const TERMS: usize>(
     if !(left < right) {
         return Ok(log_dropped);
     }
-    let center = 0.5 * (left + right);
-    let half_width = 0.5 * (right - left);
-    let log_scale = half_width.ln() - 0.5 * std::f64::consts::TAU.ln();
-    let rule = gl_rule(finite_cell_order([left, right], &index, max_degree));
-    for (&node, &weight) in rule.nodes.iter().zip(&rule.weights) {
-        let z = center + half_width * node;
-        visit(z, weight.ln() + log_scale - 0.5 * z * z);
-    }
+    visit_nodes([left, right], &index, max_degree, HALVINGS, &mut visit);
     Ok(log_dropped)
 }
 
-/// The quadrature window `(l, r, log dropped)` of an affine cell in log units
-/// (gam#4504).
+/// How often a cell is halved. A window is at most about twenty wide, so its smallest parts are 0.3
+/// wide, on which the largest rule resolves an index of slope 400.
+const HALVINGS: u32 = 6;
+
+/// Visits the nodes of a finite cell: those of its rule, or of its two halves where the largest rule
+/// is too small.
+fn visit_nodes<const TERMS: usize, F: FnMut(f64, f64)>(
+    [left, right]: [f64; 2],
+    index: &[f64; TERMS],
+    max_degree: usize,
+    halvings: u32,
+    visit: &mut F,
+) {
+    let center = 0.5 * (left + right);
+    let order = finite_cell_order([left, right], index, max_degree);
+    if order == TERMINAL_GL_ORDER && halvings > 0 {
+        visit_nodes([left, center], index, max_degree, halvings - 1, visit);
+        visit_nodes([center, right], index, max_degree, halvings - 1, visit);
+        return;
+    }
+    let half_width = 0.5 * (right - left);
+    let log_scale = half_width.ln() - 0.5 * std::f64::consts::TAU.ln();
+    let rule = gl_rule(order);
+    for (&node, &log_weight) in rule.certified.nodes.iter().zip(&rule.log_weights) {
+        let z = center + half_width * node;
+        visit(z, log_weight + log_scale - 0.5 * z * z);
+    }
+}
+
+/// The quadrature window `(l, r, log dropped)` of an affine cell in log units (gam#4504).
 ///
-/// The cell's integrand is `e^{g(z)}/√τ` with
-/// `g(z) = −z²/2 + log Φ(c0 + c1·z)`. `log Φ` is concave with second
-/// derivative in `(−1, 0)`, so `−κ < g″ < −1` with `κ = 1 + c1²`, and `g′` is
-/// strictly decreasing. Let `ẑ` be the maximizer of `g` on the cell
-/// ([`affine_log_peak`]).
+/// The cell's integrand is `e^{g(z)}/√τ` with `g(z) = −z²/2 + log Φ(h)`, `h = c0 + c1·z`. With the
+/// Mills ratio `λ = φ/Φ` its slope is `g′ = c1·λ(h) − z`, and `g″ = −1 − c1²·λ·(λ + h)` lies in
+/// `(−κ, −1)`, `κ = 1 + c1²`: `g` is concave. Let `p` be any point of the cell.
 ///
-/// * Lower bound. Stepping `t ≤ δ` into the cell from `ẑ`,
-///   `g ≥ g(ẑ) − |g′(ẑ)|·t − κt²/2`. With `δ = min(w, 1/(|g′(ẑ)| + √κ))` and
-///   `w` the cell's width on the wider side of `ẑ`, that is at least
-///   `g(ẑ) − 3/2`, so the value is at least `δ·e^{g(ẑ) − 3/2}/√τ`.
-/// * Upper bound on what the window drops. Past an edge `e` where `g(e) ≤ ℓ`,
-///   `g′` points back toward `ẑ` and `g″ < −1`, so `g ≤ g(e) − t²/2`. The mass
-///   beyond `e` is then at most `e^{g(e)}/2`, and both sides together are at
-///   most `e^ℓ`.
+/// * Lower bound. Stepping `t ≤ δ` into the cell from `p`, `g ≥ g(p) − |g′(p)|·t − κt²/2`. With
+///   `δ = min(w, 1/(|g′(p)| + √κ))` and `w` the cell's width on the wider side of `p`, that is at
+///   least `g(p) − 3/2`, so the value is at least `δ·e^{g(p) − 3/2}/√τ`.
+/// * Upper bound on what the window drops. Past an edge `e` where `g(e) ≤ ℓ < g(p)`, `g′` points back
+///   toward `p` and `g″ < −1`, so `g ≤ g(e) − t²/2`. The mass beyond `e` is then at most
+///   `e^{g(e)}/2`, and both sides together are at most `e^ℓ`.
 ///
-/// With the level `ℓ = g(ẑ) − L` and
-/// `L = −log u − log δ + 3/2 + ½log τ`, the dropped mass is at most `u` times
-/// the value. The returned bound is the computed `e^{g(e)}/2` at each clipped
-/// edge, not this worst case.
+/// With the level `ℓ = g(p) − L` and `L = −log u − log δ + 3/2 + ½log τ`, the dropped mass is at most
+/// `u` times the value. The returned bound is the computed `e^{g(e)}/2` at each clipped edge, not this
+/// worst case.
+///
+/// **The point.** `p` is where Newton's steps on `g′` have made `|g′| ≤ √κ/8`, from the cell's point
+/// nearest zero. There `g′` has the sign of `c1` or points out of the cell, and `λ` is convex, so the
+/// steps approach the maximizer from one side; one that leaves the cell ends at its edge, where `g` is
+/// largest.
 fn affine_log_window(
     [left, right]: [f64; 2],
     [c0, c1]: [f64; 2],
 ) -> Result<(f64, f64, f64), String> {
     let log_integrand = |z: f64| {
-        let (log_cdf, mills) = signed_probit_logcdf_and_mills_ratio(c0 + c1 * z);
-        (log_cdf - 0.5 * z * z, c1 * mills - z)
+        let h = c0 + c1 * z;
+        let (log_cdf, mills) = signed_probit_logcdf_and_mills_ratio(h);
+        let curvature = -1.0 - c1 * c1 * (mills * (mills + h)).clamp(0.0, 1.0);
+        [log_cdf - 0.5 * z * z, c1 * mills - z, curvature]
     };
-    let peak = affine_log_peak([left, right], |z| log_integrand(z).1);
-    let (log_peak, slope) = log_integrand(peak);
+    let steepness = c1.hypot(1.0);
+    let mut peak = 0.0_f64.clamp(left, right);
+    let mut side = 0.0;
+    let (log_peak, slope) = loop {
+        let [value, slope, curvature] = log_integrand(peak);
+        let next = (peak - slope / curvature).clamp(left, right);
+        // A step back is rounding's: the maximizer lies between the last two points.
+        if !(slope.abs() > 0.125 * steepness) || next == peak || slope * side < 0.0 {
+            break (value, slope);
+        }
+        (peak, side) = (next, slope.signum());
+    };
     if !(log_peak.is_finite() && slope.is_finite()) {
         return Err(format!(
             "affine cell [{left}, {right}] with c0={c0:.6e}, c1={c1:.6e} has no finite log \
-             integrand at its maximizer z={peak:e}: log value {log_peak:e}, slope {slope:e}"
+             integrand at z={peak:e}: log value {log_peak:e}, slope {slope:e}"
         ));
     }
-    let curvature = 1.0 + c1 * c1;
     let inward_width = (peak - left).max(right - peak);
-    let step = inward_width.min(1.0 / (slope.abs() + curvature.sqrt()));
+    let step = inward_width.min(1.0 / (slope.abs() + steepness));
     let depth = -UNIT_ROUNDOFF.ln() - step.ln() + 1.5 + 0.5 * std::f64::consts::TAU.ln();
-    let level = log_peak - depth;
-    let log_value = |z: f64| log_integrand(z).0;
-    let (left, left_dropped) = affine_log_window_edge(left, peak, -1.0, level, log_value);
-    let (right, right_dropped) = affine_log_window_edge(right, peak, 1.0, level, log_value);
+    let edge = |cell_edge: f64, direction: f64| {
+        affine_log_window_edge(cell_edge, peak, direction * slope, direction, log_peak, depth, |z| {
+            let [value, slope, _] = log_integrand(z);
+            [value, slope]
+        })
+    };
+    let ((left, left_dropped), (right, right_dropped)) = (edge(left, -1.0), edge(right, 1.0));
     Ok((left, right, logaddexp(left_dropped, right_dropped)))
 }
 
-/// The maximizer of the concave `g` on the cell from its strictly decreasing
-/// slope `g′`: the cell edge where `g′` keeps one sign on the whole cell, else
-/// the root of `g′` bracketed by doubling steps from the finite probe nearest
-/// zero and bisected to adjacent floats. The doubling ends because
-/// `g″ < −1` makes `|g′|` fall by at least the step.
-fn affine_log_peak([left, right]: [f64; 2], slope: impl Fn(f64) -> f64) -> f64 {
-    let probe = 0.0_f64.clamp(left, right);
-    let at_probe = slope(probe);
-    if at_probe == 0.0 {
-        return probe;
-    }
-    let direction = if at_probe > 0.0 { 1.0 } else { -1.0 };
-    let edge = if at_probe > 0.0 { right } else { left };
-    let mut inner = probe;
-    let mut step = 1.0;
-    let mut outer = loop {
-        let candidate = probe + direction * step;
-        if edge.is_finite() && (candidate - edge) * direction >= 0.0 {
-            if slope(edge) * direction >= 0.0 {
-                return edge;
-            }
-            break edge;
-        }
-        if !(slope(candidate) * direction > 0.0) {
-            break candidate;
-        }
-        inner = candidate;
-        step *= 2.0;
-    };
-    loop {
-        let mid = inner + 0.5 * (outer - inner);
-        if mid == inner || mid == outer {
-            return inner;
-        }
-        if slope(mid) * direction > 0.0 {
-            inner = mid;
-        } else {
-            outer = mid;
-        }
-    }
-}
-
-/// One edge of [`affine_log_window`] on the side `direction` of `peak`: the
-/// cell's own edge where `g` is still at or above `level` there, dropping
-/// nothing; otherwise the crossing of `level`, bracketed by doubling steps
-/// (which end because `g ≤ g(ẑ) − t²/2` outward) and bisected to adjacent
-/// floats, returned as the outer float of the pair, with the log of the mass
-/// it drops, `g(e) − log 2`.
+/// One edge of [`affine_log_window`], `direction` from the point `peak` where `g` is `log_peak` and
+/// rises outward at the rate `outward`, with the log of the mass it drops: the cell's own edge where
+/// `g` is there no more than `depth` below `log_peak`, dropping nothing, else a point just past where
+/// `g` is, with `g(e) − log 2`.
+///
+/// `g ≤ g(p) + outward·t − t²/2`, so `g` is that deep at the root `t` of the right-hand side, if not
+/// before. From there, or from the cell's edge if that is nearer, Newton's steps stay outside: `g` is
+/// concave, so its tangent lies above it and reaches the level first. They end when one gains less than
+/// a sixteenth of the window, which costs the rule less than the next step would.
 fn affine_log_window_edge(
     cell_edge: f64,
     peak: f64,
+    outward: f64,
     direction: f64,
-    level: f64,
-    log_value: impl Fn(f64) -> f64,
+    log_peak: f64,
+    depth: f64,
+    log_integrand: impl Fn(f64) -> [f64; 2],
 ) -> (f64, f64) {
-    if cell_edge.is_finite() && log_value(cell_edge) >= level {
+    let level = log_peak - depth;
+    if cell_edge.is_finite() && log_integrand(cell_edge)[0] >= level {
         return (cell_edge, f64::NEG_INFINITY);
     }
-    let mut inner = peak;
-    let mut step = 1.0;
-    let mut outer = loop {
-        let candidate = peak + direction * step;
-        if cell_edge.is_finite() && (candidate - cell_edge) * direction >= 0.0 {
-            break cell_edge;
-        }
-        if !(log_value(candidate) >= level) {
-            break candidate;
-        }
-        inner = candidate;
-        step *= 2.0;
-    };
+    let reach = outward + (outward * outward + 2.0 * depth).sqrt();
+    let mut edge = peak + direction * reach.min((cell_edge - peak).abs());
     loop {
-        let mid = inner + 0.5 * (outer - inner);
-        if mid == inner || mid == outer {
-            break;
+        let [value, slope] = log_integrand(edge);
+        let next = edge + (level - value) / slope;
+        if !((edge - next).abs() > 0.0625 * (edge - peak).abs()) {
+            return (edge, value - std::f64::consts::LN_2);
         }
-        if log_value(mid) >= level {
-            inner = mid;
-        } else {
-            outer = mid;
-        }
+        edge = next;
     }
-    (outer, log_value(outer) - std::f64::consts::LN_2)
 }
 
 #[cfg(test)]
@@ -356,7 +354,7 @@ mod tests {
     /// `2·384 − 1` to that same rounding level.
     #[test]
     fn terminal_rule_is_the_certified_gauss_legendre_rule_3315() {
-        let rule = gl_rule(TERMINAL_GL_ORDER);
+        let rule = &gl_rule(TERMINAL_GL_ORDER).certified;
         assert_eq!(rule.nodes.len(), TERMINAL_GL_ORDER);
         assert_eq!(rule.weights.len(), TERMINAL_GL_ORDER);
         let certified = gauss_legendre_certified(TERMINAL_GL_ORDER);
@@ -392,6 +390,57 @@ mod tests {
                 "∫z^{} : {quad:e} vs {exact:e}",
                 2 * k
             );
+        }
+    }
+
+    /// An affine index's cells sum to `Φ(c0/√(1 + c1²))`, flat or steep, near or far beyond where the
+    /// probability itself underflows, whether the line is one cell or cut into three: to what the
+    /// windows declare they drop, and the rounding of the sum and of its logarithms.
+    #[test]
+    fn the_cells_of_an_affine_index_sum_to_its_probability_4504() {
+        for slope in [0.0_f64, 0.35, -1.0, 3.0, -20.0, 200.0] {
+            for h in [-60.0_f64, -40.0, -20.0, -8.0, -1.0, 0.0, 2.0, 9.0] {
+                let index = [h * slope.hypot(1.0), slope, 0.0, 0.0];
+                let (want, _) = signed_probit_logcdf_and_mills_ratio(h);
+                for splits in [vec![], vec![-0.8, 1.3]] {
+                    let mut edges = vec![f64::NEG_INFINITY];
+                    edges.extend(&splits);
+                    edges.push(f64::INFINITY);
+                    let (mut share, mut dropped, mut nodes) = (0.0, f64::NEG_INFINITY, 0);
+                    for ends in edges.windows(2) {
+                        let left_out =
+                            visit_polynomial_log_quadrature([ends[0], ends[1]], index, 9, |z, log_weight| {
+                                let eta = index[0] + index[1] * z;
+                                share += (log_weight + normal_logcdf(eta) - want).exp();
+                                nodes += 1;
+                            })
+                            .expect("affine cell");
+                        dropped = logaddexp(dropped, left_out);
+                    }
+                    let rounding = f64::EPSILON * (nodes as f64 + 8.0 * (1.0 + want.abs()));
+                    let band = (dropped - want).exp() + rounding;
+                    assert!(
+                        (share - 1.0_f64).abs() <= band,
+                        "slope {slope}, h {h}, cut at {splits:?}: {share} of the probability, band {band:e}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The window of an affine cell drops at most one unit roundoff of the cell, and is no wider than
+    /// the Gaussian weight alone needs.
+    #[test]
+    fn an_affine_window_is_tight() {
+        for slope in [0.0_f64, 0.35, -1.0, 3.0, -20.0] {
+            for h in [-40.0_f64, -8.0, 0.0, 9.0] {
+                let index = [h * slope.hypot(1.0), slope];
+                let (left, right, dropped) =
+                    affine_log_window([f64::NEG_INFINITY, f64::INFINITY], index).expect("window");
+                let (value, _) = signed_probit_logcdf_and_mills_ratio(h);
+                assert!(dropped - value <= UNIT_ROUNDOFF.ln(), "slope {slope}, h {h}: {dropped} of {value}");
+                assert!(right - left <= 20.0, "slope {slope}, h {h}: [{left}, {right}]");
+            }
         }
     }
 
@@ -448,7 +497,7 @@ mod tests {
         /// and the unit roundoff the rule itself may be off by (1).
         const VALUE_TERM_OPERATIONS: usize = 23;
         let [left, right] = cell.ends;
-        let largest = gl_rule(TERMINAL_GL_ORDER);
+        let largest = &gl_rule(TERMINAL_GL_ORDER).certified;
         let edge = |k: usize| match k {
             PANELS => right,
             _ => left + (right - left) * k as f64 / PANELS as f64,
@@ -485,7 +534,7 @@ mod tests {
         let farthest = left.abs().max(right.abs());
         let nearest = 0.0_f64.clamp(left, right).abs();
         let scale = farthest.min(nearest.max(1.0));
-        let (value_by_rule, by_rule) = cell.integrals(max_degree, gl_rule(order));
+        let (value_by_rule, by_rule) = cell.integrals(max_degree, &gl_rule(order).certified);
         // Below the normal numbers a relative promise says nothing.
         let over = |error: f64, promised: f64| error.abs() / (promised + f64::MIN_POSITIVE);
         let mut errors = vec![over(value_by_rule - value, UNIT_ROUNDOFF * value + 2.0 * value_rounding)];
@@ -512,7 +561,7 @@ mod tests {
             let center = between(-4.0, 4.0);
             let local = [4.0, 2.0, 1.0, 0.5, 0.25, 0.1].map(|bound: f64| between(-bound, bound));
             let integrals = |left: f64, right: f64, order: usize| {
-                let rule = gl_rule(order);
+                let rule = &gl_rule(order).certified;
                 let mut sums = [0.0; 3];
                 for (node, weight) in rule.nodes.iter().zip(&rule.weights) {
                     let z = 0.5 * (left + right) + 0.5 * (right - left) * node;
