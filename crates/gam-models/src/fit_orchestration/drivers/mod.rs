@@ -13,7 +13,6 @@ use gam_terms::basis::{
     BasisWorkspace, CenterStrategy, FixedRowSpaceProjector, MaternIdentifiability,
     SpatialIdentifiability, build_constant_curvature_basis_kappa_derivatives,
     build_matern_basis_log_kappa_aniso_derivatives, build_matern_basis_log_kappa_derivatives,
-    build_measure_jet_basis_psi_derivatives,
     build_thin_plate_basis_log_kappa_derivatives,
 };
 
@@ -46,7 +45,7 @@ use gam_solve::mixture_link::{
     state_from_sasspec, state_fromspec,
 };
 
-use gam_linalg::faer_ndarray::{fast_ab, fast_atb, fast_atv};
+use gam_linalg::faer_ndarray::{fast_atb, fast_atv};
 
 use gam_linalg::matrix::{DesignBlock, DesignMatrix, SymmetricMatrix};
 
@@ -102,11 +101,6 @@ include!("constant_curvature_kappa_jet.rs");
 // coordinates (κ, ln ℓ) — the value path, the ψ jet, the profile that owns both
 // and the bounded solve that mints κ̂. Same reason as the jet above.
 include!("constant_curvature_profile.rs");
-// #2750: the measure-jet representer range is screened against the response
-// before the outer ψ search refines it. Same "bracket cheaply, refine exactly"
-// shape as the κ profile above, and kept out of the driver file for the same
-// reason.
-include!("measure_jet_range_seed.rs");
 // #2774: the per-smooth basis-adequacy report — the enrichment each smooth is
 // tested against, and the fit-time advisory a failing term produces. A
 // self-contained inference subsystem over the driver's fit, kept out of the

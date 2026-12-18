@@ -92,7 +92,9 @@ use gam_problem::{InverseLink, StandardLink};
 
 use ndarray::{Array1, Array2, ArrayView1, Axis, s};
 
-use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
+use rayon::iter::{
+    IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator, ParallelIterator,
+};
 
 use rayon::slice::ParallelSliceMut;
 

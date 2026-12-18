@@ -232,7 +232,7 @@ fn smooths_of_noise_in_the_plane_are_nearly_flat() {
     let [x, z] = [0, 1].map(|j| rows.iter().map(|row| row[j]).collect::<Vec<f64>>());
     let y: Vec<f64> = (0..400).map(|_| rng.normal()).collect();
     let data = dataset(&[("x", &x), ("z", &z), ("y", &y)]);
-    for term in ["curv", "mjs", "te", "duchon", "matern", "tps"] {
+    for term in ["curv", "te", "duchon", "matern", "tps"] {
         let fit = fit_standard(&format!("y ~ {term}(x, z)"), &data, &config("gaussian"));
         let size = rmse(&fit.design.design.dot(&fit.fit.beta).to_vec(), &[0.0; 400]);
         eprintln!("{term}: {size:.3}");

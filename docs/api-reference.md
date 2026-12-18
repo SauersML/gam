@@ -126,8 +126,6 @@ Everything else lives in a public submodule, imported on first access
 
 ::: gamfit.smooth.Sphere
 
-::: gamfit.smooth.MeasureJet
-
 ::: gamfit.smooth.Pca
 
 ::: gamfit.results.TermBlock

@@ -1,7 +1,7 @@
 use super::family::{BernoulliInterceptPredictorWarmStart, BernoulliMarginalSlopeFamily};
 use super::hessian_paths::{
-    BernoulliMarginalSlopeRowExactContext, BlockSlices, PrimarySlices, RowCellMomentsBundle,
-    block_slices, primary_slices,
+    BernoulliMarginalSlopeRowExactContext, BlockSlices, PrimarySlices, block_slices,
+    primary_slices,
 };
 use super::*;
 
@@ -162,13 +162,7 @@ pub(super) const BMS_SEARCH_LIVE_EXACT_CACHES: u64 =
 ///   on that availability, for as many caches as the global pin budget admits
 ///   (every later cache streams);
 /// - its per-row surface third and fourth derivatives (two and three `r×r` f64
-///   per row);
-/// - on the flex path with the standard-normal latent, its degree-9, -15 and
-///   -21 cell-moment bundles at `RowCellMomentsBundle::estimated_resident_bytes`
-///   over the partition's most cells per row, each only when that estimate fits
-///   `max_operator_cache_bytes` (the build refuses it otherwise), and the cell
-///   family forest's two row indices per row when the degree-9 bundle is
-///   refused (the forest's families are sized by its leaves, not by `n`);
+///   per row).
 ///
 /// Once per search:
 ///
@@ -188,11 +182,8 @@ pub(super) fn outer_search_working_set_bytes(
         .map(|spec| spec.design.ncols() as u64)
         .sum::<u64>();
     let f64_bytes = std::mem::size_of::<f64>() as u64;
-    let usize_bytes = std::mem::size_of::<usize>() as u64;
     let caches = BMS_SEARCH_LIVE_EXACT_CACHES;
     let flex_active = family.score_warp.is_some() || family.link_dev.is_some();
-    let cell_path =
-        flex_active && matches!(family.latent_measure, LatentMeasureKind::StandardNormal);
 
     let mut per_cache =
         n.saturating_mul(std::mem::size_of::<BernoulliMarginalSlopeRowExactContext>() as u64);
@@ -214,25 +205,6 @@ pub(super) fn outer_search_working_set_bytes(
     }
     let surface_tensors = 2 * RowTensors::<Vec<f64>>::row_bytes() as u64 + (2 + 3) * r * r * f64_bytes;
     per_cache = per_cache.saturating_add(n.saturating_mul(surface_tensors));
-    if cell_path {
-        let cells = n.saturating_mul(family.max_denested_partition_cells_per_row() as u64) as usize;
-        let limit = family.policy.max_operator_cache_bytes;
-        let bundle = |degree: usize| {
-            let bytes = RowCellMomentsBundle::estimated_resident_bytes(n as usize, cells, degree);
-            if bytes > limit { 0 } else { bytes as u64 }
-        };
-        let base = bundle(9);
-        let forest_rows = if base == 0 {
-            n.saturating_mul(2 * usize_bytes)
-        } else {
-            0
-        };
-        per_cache = per_cache
-            .saturating_add(base)
-            .saturating_add(bundle(15))
-            .saturating_add(bundle(21))
-            .saturating_add(forest_rows);
-    }
     let exact_eval_caches = caches.saturating_mul(per_cache);
 
     let predictor_slot = std::mem::size_of::<Mutex<Option<BernoulliInterceptPredictorWarmStart>>>()
@@ -363,14 +335,6 @@ impl Drop for RowPrimaryEvalPin {
 /// - `Host`: all three arrays live in host RAM.
 ///   Every host row pass reads them through
 ///   [`BernoulliMarginalSlopeFamily::row_order_two`].
-/// - `Device` (Linux/CUDA only): row value, gradient, Hessian, and designs live
-///   on the GPU. Log-likelihood / score / HVP / diagonal / dense consumers route
-///   through device entry points. Widths above the direct dense kernel's
-///   shared-memory bound materialize through bounded multi-RHS device HVPs;
-///   device failures propagate instead of changing algorithms.
-/// - `Racing` (Linux/CUDA only): both executors' states for one race of the
-///   row kernel (gam#3024). Every consumer reads the CPU state; the HVP also
-///   applies the device state, timed.
 pub enum RowPrimaryEvalCache {
     Empty,
     Host(RowPrimaryEvalPin),
@@ -381,26 +345,6 @@ pub enum RowPrimaryEvalCache {
     /// build scratch stays one tile wide and the inner operator never falls
     /// back to recomputing row Hessians per probe.
     Tiled(RowPrimaryEvalTiles),
-    /// Device-resident row value + gradient + Hessian + designs. Every
-    /// downstream joint-value/score/Hessian consumer routes through the
-    /// device-aware entry points.
-    #[cfg(target_os = "linux")]
-    Device(crate::bms::gpu::row::DeviceResidentRowHess),
-    #[cfg(target_os = "linux")]
-    Racing(Box<RowPrimaryEvalRace>),
-}
-
-/// One race of the BMS FLEX row-primary Hessian (gam#3024): the state the CPU
-/// executor built (`Host`, `Tiled`, or `Empty` for streaming rows), the device
-/// executor's resident state, and the race that times the inner step on each,
-/// the build and every HVP against it. The executor that step selects is the
-/// CPU's, so every consumer reads `cpu`; the race records when this state is
-/// dropped at the next β.
-#[cfg(target_os = "linux")]
-pub struct RowPrimaryEvalRace {
-    pub(crate) cpu: RowPrimaryEvalCache,
-    pub(crate) device: crate::bms::gpu::row::DeviceResidentRowHess,
-    pub(crate) race: gam_gpu::ReusedStateRace,
 }
 
 impl RowPrimaryEvalCache {
@@ -408,80 +352,17 @@ impl RowPrimaryEvalCache {
     pub(crate) fn tiles(&self) -> Option<&RowPrimaryEvalTiles> {
         match self {
             Self::Tiled(tiles) => Some(tiles),
-            #[cfg(target_os = "linux")]
-            Self::Racing(race) => race.cpu.tiles(),
             _ => None,
         }
     }
 
-    /// Returns the host-resident pin when the cache is materialised as a
-    /// host pin. Returns `None` for the device-resident variant — callers
-    /// that need to read the full `r x r` Hessian per row must route through
-    /// the device-aware HVP / diagonal entry points.
+    /// The rows, when one pin holds them all.
     #[inline]
     pub(crate) fn host_pin(&self) -> Option<&RowPrimaryEvalPin> {
         match self {
             Self::Host(pin) => Some(pin),
-            Self::Tiled(_) => None,
-            Self::Empty => None,
-            #[cfg(target_os = "linux")]
-            Self::Device(_) => None,
-            #[cfg(target_os = "linux")]
-            Self::Racing(race) => race.cpu.host_pin(),
+            Self::Tiled(_) | Self::Empty => None,
         }
-    }
-
-    /// Returns the device-resident Hessian state when the cache lives on the
-    /// GPU. `None` on every other variant (and on non-Linux builds), a racing
-    /// one included: its selected state is the CPU's.
-    #[cfg(target_os = "linux")]
-    #[inline]
-    pub(crate) fn device(&self) -> Option<&crate::bms::gpu::row::DeviceResidentRowHess> {
-        match self {
-            Self::Device(hess) => Some(hess),
-            _ => None,
-        }
-    }
-
-    /// The race this cache holds, when the row kernel is racing its executors.
-    #[cfg(target_os = "linux")]
-    #[inline]
-    pub(crate) fn race(&self) -> Option<&RowPrimaryEvalRace> {
-        match self {
-            Self::Racing(race) => Some(race),
-            _ => None,
-        }
-    }
-
-    /// Reject a host row-calculus entry point after the device cache has been
-    /// selected. Device selection is an algorithm commitment, so a caller
-    /// must consume the resident value/gradient/Hessian channels instead of
-    /// silently recomputing the canonical row program on CPU.
-    /// Whether this cache is device-resident. Structurally `false` off-Linux,
-    /// where the `Device` variant does not exist, so the rejection below reads
-    /// the same on every platform instead of cfg-ing the check away (which left
-    /// `operation` unused off-Linux and broke the macOS/Windows wheel builds
-    /// under `-D warnings`).
-    #[inline]
-    fn is_device_resident(&self) -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            matches!(self, Self::Device(_))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            false
-        }
-    }
-
-    #[inline]
-    pub(crate) fn reject_device_cpu_recompute(&self, operation: &str) -> Result<(), String> {
-        if self.is_device_resident() {
-            return Err(format!(
-                "BMS {operation}: device-resident row evaluation selected; CPU row recomputation is forbidden"
-            ));
-        }
-        Ok(())
     }
 }
 
@@ -561,32 +442,6 @@ pub(super) struct BernoulliMarginalSlopeExactEvalCache {
     pub(super) primary: PrimarySlices,
     /// Pre-solved row contexts (intercept, M_a, observed score-warp value).
     pub(super) row_contexts: Vec<BernoulliMarginalSlopeRowExactContext>,
-    /// Batched per-row denested cell moments for the current β snapshot.
-    /// Built once at exact-cache construction (after row intercepts converge)
-    /// and consumed by row gradient/Hessian/Hv/diagonal/derivative-tensor
-    /// paths via `RowCellMomentsBundle::row(row, required_degree)`. May be
-    /// `None` when the FLEX path is inactive, when an empirical latent grid
-    /// drives the row kernel through a non-cell path, or when the estimated
-    /// resident bytes would exceed the active resource policy budget.
-    pub(super) row_cell_moments: Option<RowCellMomentsBundle>,
-    /// Certified Chebyshev cell-moment family forest for the current β
-    /// snapshot (#979 Stage C). Built when the FLEX path is active on the
-    /// standard-normal latent measure and the row-cell-moments bundle was
-    /// refused by the resource budget — i.e. exactly the large-n regime
-    /// where every row evaluation otherwise re-runs ladder quadrature per
-    /// cell. Rows/cells without a certified family fall back to the ladder
-    /// unchanged.
-    pub(super) cell_family_forest: Option<crate::cell_moment_family::CellFamilyForest>,
-    /// Lazily-built degree-15 bundle for outer dH (1st-derivative of Hessian)
-    /// trace paths. Only populated when those paths actually execute.
-    /// `RayonSafeOnce` keeps lazy initialization safe from parallel row passes.
-    pub(super) row_cell_moments_d15:
-        gam_runtime::resource::RayonSafeOnce<Result<Option<RowCellMomentsBundle>, String>>,
-    /// Lazily-built degree-21 bundle for outer d²H (2nd-derivative of Hessian)
-    /// trace paths. Only populated when those paths actually execute.
-    /// `RayonSafeOnce` keeps lazy initialization safe from parallel row passes.
-    pub(super) row_cell_moments_d21:
-        gam_runtime::resource::RayonSafeOnce<Result<Option<RowCellMomentsBundle>, String>>,
     /// Flexible-path per-β per-row primary Hessians (`r×r` blocks flattened
     /// row-major into one wide `Array2`).  The matrix-free inner Newton/CG
     /// loop contracts the same primary Hessian against many trial directions

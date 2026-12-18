@@ -1226,7 +1226,14 @@ impl CalibrationUnit {
     /// `φ(η)/N`.
     #[inline]
     pub(crate) fn density(&self, eta: f64) -> f64 {
-        self.mills * (0.5 * (self.q - eta) * (self.q + eta)).exp()
+        self.weighted_density(0.0, eta)
+    }
+
+    /// `ω·φ(η)/N` from `log ω`, in one exponential: `φ(η)/N` alone overflows at a node far
+    /// inside the marginal's tail, whose weight is as small as it is large.
+    #[inline]
+    pub(crate) fn weighted_density(&self, log_weight: f64, eta: f64) -> f64 {
+        self.mills * (log_weight + 0.5 * (self.q - eta) * (self.q + eta)).exp()
     }
 
     /// The unary Taylor stack of one node's term of the unit constraint:

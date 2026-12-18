@@ -189,36 +189,6 @@ class Matern(Smooth):
 
 
 @dataclass(slots=True)
-class MeasureJet(Smooth):
-    """A smooth that learns the shape of the data's own support: ``mjs(x0, ..., xd)``, in a fit only.
-
-    At several scales it compares the function with its best affine approximation under the
-    distribution of the data, so points near an unknown curve or surface are smoothed along it.
-
-    Parameters
-    ----------
-    centers : int or array-like of shape ``(K, d)``, at least 3 of them
-    s : float between 0 and 2, optional
-        The order of smoothness.
-    alpha : float, optional
-        How much the density of the points counts: they have the weight ``q^(1 − 2α)``.
-    scales : int, optional
-        The number of scales.
-    length_scale : positive float, optional
-        How far a function reaches. A given value is kept, unless ``learn_length_scale`` is true.
-    learn_length_scale : bool, optional
-        Whether REML chooses the reach. It does by default when ``length_scale`` is not given.
-    """
-
-    centers: Any = None
-    s: float | None = None
-    alpha: float | None = None
-    scales: int | None = None
-    length_scale: float | None = None
-    learn_length_scale: bool | None = None
-
-
-@dataclass(slots=True)
 class Pca(Smooth):
     """A linear function of a few projections of many columns: ``pca(x0, ..., xd)``, in a fit only.
 
@@ -266,7 +236,6 @@ __all__ = [
     "BSpline",
     "Duchon",
     "Matern",
-    "MeasureJet",
     "Pca",
     "Smooth",
     "Sphere",

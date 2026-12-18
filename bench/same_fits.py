@@ -76,7 +76,7 @@ FITS = {
     "day ~ cyclic(hour, period=24) + sphere(lat, lon)": {}, "day ~ sphere(lat, lon, method=harmonic)": {},
     "place ~ s(x, z)": {}, "place ~ te(x, z) + s(w)": {}, "place ~ s(x) + s(z) + ti(x, z)": {}, "place ~ t2(x, z)": {},
     "place ~ matern(x, z)": {}, "place ~ matern(x, z, nu=3/2, length_scale=0.4)": {}, "place ~ duchon(x, z, w)": {},
-    "place ~ duchon(x, z, w, scale_dims=true)": {}, "place ~ tps(x, z, k=15)": {}, "place ~ mjs(x, z)": {},
+    "place ~ duchon(x, z, w, scale_dims=true)": {}, "place ~ tps(x, z, k=15)": {},
     "place ~ curv(x, z)": {}, "place ~ pca(x, z, w, basis=[[0.6, 0], [0.8, 0], [0, 1]])": {},
     "rise ~ s(x, shape=monotone_increasing) + s(z, shape=convex)": {},
     "rise ~ linear(x, min=0) + bounded(z, min=0, max=1)": {},

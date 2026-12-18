@@ -188,7 +188,6 @@ fn smooth_basis_kind(basis: &SmoothBasisSpec) -> &'static str {
         S::Pca { .. } => "pca",
         S::FactorSmooth { .. } => "factor_smooth",
         S::ByVariable { .. } => "by_variable",
-        S::MeasureJet { .. } => "measurejet",
     }
 }
 

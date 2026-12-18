@@ -273,12 +273,11 @@ impl<'a> RemlState<'a> {
         (!self.prices_constrained_laplace(bundle.pirls_result.as_ref())).then(|| cols.clone())
     }
 
-    /// Forget what the previous inner solve reported: its iteration count, its
-    /// convergence, and the damping it ended on.
+    /// Forget what the previous inner solve reported: its iteration count and its
+    /// convergence.
     pub(crate) fn clear_warm_start_adaptive_signals(&self) {
         self.last_inner_iters.store(0, Ordering::Relaxed);
         self.last_inner_converged.store(false, Ordering::Relaxed);
-        self.last_pirls_lm_lambda.store(0, Ordering::Relaxed);
     }
 
     pub(crate) fn set_link_states(
@@ -863,7 +862,6 @@ impl<'a> RemlState<'a> {
             warm_start_enabled: AtomicBool::new(true),
             last_inner_iters: Arc::new(AtomicUsize::new(0)),
             last_inner_converged: Arc::new(AtomicBool::new(false)),
-            last_pirls_lm_lambda: Arc::new(AtomicU64::new(0)),
             frozen_negbin_theta: Arc::new(AtomicU64::new(0)),
             frozen_tweedie_phi: Arc::new(AtomicU64::new(0)),
             frozen_gamma_shape: Arc::new(AtomicU64::new(0)),
@@ -1678,19 +1676,15 @@ impl<'a> RemlState<'a> {
 
     /// Take a cached seed-independent solve at `rho` as the cold solve this
     /// state would otherwise run there (#4595), with the same effect on the
-    /// state: the warm start, the ρ it was solved at, the inner-progress
-    /// feedback and the damping hint are what a converged solve leaves behind,
-    /// so the evaluations after it proceed exactly as after the solve itself.
+    /// state: the warm start, the ρ it was solved at and the inner-progress
+    /// feedback are what a converged solve leaves behind, so the evaluations
+    /// after it proceed exactly as after the solve itself.
     fn adopt_seed_independent_solve(&self, rho: &Array1<f64>, solved: &PirlsResult) {
         self.updatewarm_start_from(solved);
         self.record_warm_start_rho(rho);
         self.last_inner_iters
             .store(solved.iteration, Ordering::Relaxed);
         self.last_inner_converged.store(true, Ordering::Relaxed);
-        if solved.final_lm_lambda.is_finite() && solved.final_lm_lambda > 0.0 {
-            self.last_pirls_lm_lambda
-                .store(solved.final_lm_lambda.to_bits(), Ordering::Relaxed);
-        }
     }
 
     /// The cached outer evaluation at `rho`, if any. With no warm start held,
@@ -2236,19 +2230,6 @@ impl<'a> RemlState<'a> {
                 .min(self.config.reml_convergence_tolerance / INNER_KKT_REML_DIVISOR);
             pirls_config.link_kind = self.runtime_inverse_link();
             self.apply_lambda_search_freezes(&mut pirls_config.likelihood)?;
-            // Levenberg-Marquardt damping warm-start: the λ the previous
-            // successful PIRLS solve at this surface ended on (0 = no hint).
-            // It encodes the curvature regime that solve settled into; PIRLS
-            // clamps it into the damping window its arithmetic resolves, and
-            // the Madsen rejection trajectory absorbs a start that is too small.
-            let cached_lambda_bits = self.last_pirls_lm_lambda.load(Ordering::Relaxed);
-            if cached_lambda_bits != 0 {
-                let cached_lambda = f64::from_bits(cached_lambda_bits);
-                let last_iters = self.last_inner_iters.load(Ordering::Relaxed);
-                let last_converged = self.last_inner_converged.load(Ordering::Relaxed);
-                pirls_config.initial_lm_lambda =
-                    lm_lambda_warm_start_hint(cached_lambda, last_iters, last_converged);
-            }
             // Gaussian + Identity outer REML reuses a precomputed XᵀWX and
             // XᵀW(y − offset) across every inner solve; for other families /
             // links this returns None and the inner solver falls back to the
@@ -2263,12 +2244,11 @@ impl<'a> RemlState<'a> {
             } else {
                 None
             };
-            // A solve that starts from no warm start, no damping hint and no
-            // first-step Gram reads nothing the search path left behind: it is
-            // a function of ρ and the problem alone (#4595). The problem is
-            // read here, before the solve can freeze a λ-search scale.
-            if warm_start_ref.is_none() && cached_lambda_bits == 0 && glm_first_step_handle.is_none()
-            {
+            // A solve that starts from no warm start and no first-step Gram
+            // reads nothing the search path left behind: it is a function of ρ
+            // and the problem alone (#4595). The problem is read here, before
+            // the solve can freeze a λ-search scale.
+            if warm_start_ref.is_none() && glm_first_step_handle.is_none() {
                 seed_independent_problem = Some(self.inner_problem_identity());
             }
             let problem = pirls::PirlsProblem {
@@ -2566,14 +2546,6 @@ impl<'a> RemlState<'a> {
                 self.last_inner_iters
                     .store(pirls_result.iteration, Ordering::Relaxed);
                 self.last_inner_converged.store(true, Ordering::Relaxed);
-                // Persist the converged λ_LM so the next PIRLS call
-                // at this surface can seed near the right damping.
-                // Only stash finite-positive values; failure modes
-                // (NaN, ≤0) fall through to the cold default.
-                if pirls_result.final_lm_lambda.is_finite() && pirls_result.final_lm_lambda > 0.0 {
-                    self.last_pirls_lm_lambda
-                        .store(pirls_result.final_lm_lambda.to_bits(), Ordering::Relaxed);
-                }
                 // Cache only if key is valid (not NaN).
                 if use_cache
                     && cost_only_gaussian_rows.is_none()
@@ -2616,10 +2588,6 @@ impl<'a> RemlState<'a> {
                 self.last_inner_iters
                     .store(pirls_result.iteration, Ordering::Relaxed);
                 self.last_inner_converged.store(false, Ordering::Relaxed);
-                // A failed solve says nothing useful about the
-                // right damping for the next call; reset the LM
-                // hint to "no signal" so the next solve cold-starts.
-                self.last_pirls_lm_lambda.store(0, Ordering::Relaxed);
                 Err(EstimationError::PirlsDidNotConverge {
                     iterations: pirls_result.iteration,
                     budget: configured_cap,
@@ -2766,68 +2734,6 @@ fn apply_frozen_search_scale(
         .resolved_scale()
         .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
     Ok(())
-}
-
-/// The LM damping the previous successful PIRLS solve at this surface ended
-/// on, as the `initial_lm_lambda` warm start for the next one.
-///
-/// Returns `None` for a non-finite or non-positive `cached_lambda`, and when
-/// the caller has not recorded feedback yet (`last_iters == 0` AND
-/// `!last_converged`, the sentinel `clear_warm_start_adaptive_signals`
-/// writes): PIRLS then starts undamped. Otherwise the value passes through
-/// unchanged; PIRLS clamps it into the damping window the arithmetic resolves
-/// (`loop_guard::MADSEN_DAMPING_FLOOR ..= MADSEN_DAMPING_CAP`).
-fn lm_lambda_warm_start_hint(
-    cached_lambda: f64,
-    last_iters: usize,
-    last_converged: bool,
-) -> Option<f64> {
-    if !cached_lambda.is_finite() || cached_lambda <= 0.0 {
-        return None;
-    }
-    if last_iters == 0 && !last_converged {
-        return None;
-    }
-    Some(cached_lambda)
-}
-
-#[cfg(test)]
-mod lm_lambda_warm_start_tests {
-    use super::lm_lambda_warm_start_hint;
-
-    #[test]
-    pub(crate) fn pathological_cached_lambdas_fall_through_to_the_undamped_start() {
-        // Non-finite or non-positive cached values must return None so PIRLS
-        // starts undamped; a pathological cache slot cannot poison the start.
-        assert_eq!(lm_lambda_warm_start_hint(f64::NAN, 5, true), None);
-        assert_eq!(lm_lambda_warm_start_hint(f64::INFINITY, 5, true), None);
-        assert_eq!(lm_lambda_warm_start_hint(0.0, 5, true), None);
-        assert_eq!(lm_lambda_warm_start_hint(-1e-3, 5, true), None);
-    }
-
-    #[test]
-    pub(crate) fn no_feedback_yet_falls_through_to_the_undamped_start() {
-        // (last_iters == 0, last_converged == false) is the sentinel
-        // `clear_warm_start_adaptive_signals` writes — there is no previous
-        // solve whose damping could be reused.
-        assert_eq!(lm_lambda_warm_start_hint(1e-5, 0, false), None);
-    }
-
-    #[test]
-    pub(crate) fn a_recorded_damping_passes_through_unchanged() {
-        // The hint carries the previous solve's damping as it was; the only
-        // clamp is PIRLS's own arithmetic window, owned by `loop_guard`.
-        for &(lambda, iters, converged) in &[
-            (1e-12, 1, true),
-            (1e-9, 2, true),
-            (1e-5, 5, true),
-            (0.5, 12, true),
-            (2.0, 12, true),
-            (0.5, 5, false),
-        ] {
-            assert_eq!(lm_lambda_warm_start_hint(lambda, iters, converged), Some(lambda));
-        }
-    }
 }
 
 #[cfg(test)]

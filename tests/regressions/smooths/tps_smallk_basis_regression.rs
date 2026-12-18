@@ -123,7 +123,7 @@ fn a_thin_plate_stays_one_on_any_centers() {
         cases.extend(counts.map(|k| (names[..d].join(", "), k)));
     }
     for (covariates, k) in cases {
-        let case = format!("tps({covariates}, centers={k})");
+        let case = format!("s({covariates}, bs=tps, centers={k})");
         let spec = term_spec(&format!("y ~ {case}"), &data).expect(&case);
         let design = build_term_collection_design(data.values.view(), &spec).expect(&case);
         let BasisMetadata::ThinPlate { centers, .. } = &design.smooth.terms[0].metadata else {

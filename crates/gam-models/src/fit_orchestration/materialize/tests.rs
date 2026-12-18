@@ -1944,19 +1944,6 @@ fn timewiggle_is_refused_where_the_survival_fit_has_no_time_warp() {
     assert_eq!(request("marginal-slope", None, Some("z")), Ok(true));
 }
 
-// ---- #430 location-scale wiggle-pilot unification: parity tests ---------
-//
-// The Gaussian and binomial location-scale model entry points are now thin
-// adapters over the single `fit_location_scale_with_optional_wiggle` engine.
-// The tests below pin that the unified engine reproduces, coefficient for
-// coefficient, the exact per-family reference sequence it replaced — both
-// with and without a wiggle config — so the deslop cannot silently change
-// any fitted result. The reference replays the *old* hand-rolled flow
-// (pilot fit → select link-wiggle basis from the pilot → refit with that
-// basis → extract `beta_link_wiggle` from block 2) directly against the
-// family functions, with no shared code path with the engine other than
-// those leaf family functions.
-
 fn gaussian_location_scale_dataset() -> Dataset {
     // A mildly heteroscedastic, monotone-in-x signal with enough rows for a
     // stable mean+scale fit and a small wiggle basis.

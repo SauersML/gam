@@ -36,7 +36,7 @@ use crate::term_builder::{
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum AdaptiveResolution {
     /// Requested center count of an auto-sized radial basis (thin-plate,
-    /// Duchon, constant-curvature, measure-jet, Wahba sphere).
+    /// Duchon, constant-curvature, Wahba sphere).
     Centers(usize),
     /// Internal-knot count of an open formula-default B-spline, or of the
     /// shared marginal of a factor smooth.
@@ -152,9 +152,7 @@ fn radial_center_strategy_any(basis: &SmoothBasisSpec) -> Option<(&CenterStrateg
         }
         // Matérn's learned range changes both its basin and its realized
         // kernel rank as centers move; it has no validated saturation
-        // contract, so the resolution loop does not claim it. A measure-jet
-        // moves every center to the middle of the rows nearest to it, so more
-        // centers move the ones it has and no size contains a smaller one.
+        // contract, so the resolution loop does not claim it.
         _ => None,
     }
 }
@@ -617,9 +615,8 @@ pub fn starting_resolution(
 
 /// A bound on the bends of a basis at its [`starting_resolution`], from what a built basis says of
 /// itself: `rows` observations never start it with more, beside the functions its penalties leave
-/// free. `None` for a basis whose size stays as it was asked for, for the sphere, a curved space
-/// and a measure jet, and for a factor smooth: the random curves of `fs` keep their whole prior
-/// as it is.
+/// free. `None` for a basis whose size stays as it was asked for, for the sphere and a
+/// curved space, and for a factor smooth: the random curves of `fs` keep their whole prior as it is.
 pub fn starting_bends(metadata: &BasisMetadata, rows: usize) -> Option<usize> {
     let resolved = |covariates| {
         penalized_resolution_rank(rows, covariates, minimal_embedding_order(covariates))
