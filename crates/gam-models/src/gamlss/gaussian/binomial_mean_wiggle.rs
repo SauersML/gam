@@ -231,35 +231,6 @@ impl BinomialMeanWiggleFamily {
         let jet = [jet.mu, jet.d1, jet.d2, jet.d3];
         binomial_neglog_q_derivative_stack(y, weight, q, jet, &self.link_kind, fourth)
     }
-
-    pub(crate) fn dense_eta_design_fromspecs<'a>(
-        &self,
-        specs: &'a [ParameterBlockSpec],
-    ) -> Result<Cow<'a, Array2<f64>>, String> {
-        if specs.len() != 2 {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "BinomialMeanWiggleFamily expects 2 specs, got {}",
-                    specs.len()
-                ),
-            }
-            .into());
-        }
-        Ok(match specs[Self::BLOCK_ETA].design.as_dense_ref() {
-            Some(d) => Cow::Borrowed(d),
-            None => Cow::Owned(
-                specs[Self::BLOCK_ETA]
-                    .design
-                    .try_to_dense_with_policy(
-                        &self.policy.material_policy(),
-                        "BinomialMeanWiggle dense_eta_design_fromspecs eta",
-                    )
-                    .map_err(|e| e.to_string())?
-                    .as_ref()
-                    .clone(),
-            ),
-        })
-    }
 }
 
 impl CustomFamily for BinomialMeanWiggleFamily {
@@ -484,24 +455,10 @@ impl CustomFamily for BinomialMeanWiggleFamily {
         })
     }
 
-    fn exact_newton_joint_gradient_evaluation(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-    ) -> Result<Option<ExactNewtonJointGradientEvaluation>, String> {
-        // Assemble the exact joint score from the per-block natural working
-        // sets (X_bᵀ score per block), the same source of truth the inner
-        // joint-Newton RHS uses — consistent with the family's explicit joint
-        // Hessian and matching FD of the log-likelihood.
-        //
-        // The warp's columns move with the index. `specs` keep them at the starting index, so
-        // its score goes through the columns at these states.
-        let eval = self.evaluate(block_states)?;
-        let mut specs = specs.to_vec();
-        let warp = self.block_geometry(block_states, &specs[Self::BLOCK_WIGGLE])?;
-        specs[Self::BLOCK_WIGGLE].design = warp.0;
-        gamlss_joint_gradient_from_working_sets(&eval, &specs, block_states).map(Some)
-    }
+    // The warp's columns move with the index and `specs` keep them at the starting
+    // index. The rows bring them at the states asked for, for the score as for the
+    // curvature.
+    joint_hessian_hooks!();
 
     fn block_geometry(
         &self,
@@ -544,61 +501,6 @@ impl CustomFamily for BinomialMeanWiggleFamily {
 
     fn block_geometry_is_dynamic(&self) -> bool {
         true
-    }
-
-    fn exact_newton_joint_hessian_workspace(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-    ) -> Result<Option<Arc<dyn ExactNewtonJointHessianWorkspace>>, String> {
-        let x_eta = self.dense_eta_design_fromspecs(specs)?.into_owned();
-        Ok(Some(Arc::new(WiggleHessianWorkspace::<5, _>::new(
-            self.clone(),
-            block_states,
-            specs,
-            vec![x_eta],
-            None,
-        )?)))
-    }
-
-    fn inner_coefficient_hessian_hvp_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        self.dense_eta_design_fromspecs(specs).is_ok()
-    }
-
-    fn exact_newton_joint_hessian_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-    ) -> Result<Option<Array2<f64>>, String> {
-        let x_eta = self.dense_eta_design_fromspecs(specs)?;
-        let rows = self.likelihood_rows(block_states, 0)?;
-        let (_, hessian) = rows.gradient_hessian(&[&x_eta])?;
-        Ok(Some(hessian))
-    }
-
-    fn exact_newton_joint_hessian_directional_derivative_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let x_eta = self.dense_eta_design_fromspecs(specs)?;
-        self.likelihood_rows(block_states, 1)?
-            .hessian_along(&[&x_eta], d_beta_flat)
-            .map(Some)
-    }
-
-    fn exact_newton_joint_hessian_second_directional_derivative_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        d_beta_u_flat: &Array1<f64>,
-        d_beta_v_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let x_eta = self.dense_eta_design_fromspecs(specs)?;
-        self.likelihood_rows(block_states, 2)?
-            .hessian_along_both(&[&x_eta], d_beta_u_flat, d_beta_v_flat)
-            .map(Some)
     }
 
     design_motion_hooks!();
@@ -888,20 +790,18 @@ mod learned_link_tests {
     /// rows, for those of the criterion, and with rows outside the sample.
     #[test]
     fn one_walk_over_the_rows_answers_the_traces_of_every_pair() {
-        use crate::gamlss::channel_rows::SharedChannels;
+        use crate::gamlss::channel_rows::Channels;
         use gam_problem::HyperOperator;
         let mut draw = random_rows();
         for straight in [false, true] {
             let rows: Vec<MeanWiggleRow> =
                 (0..60).map(|_| MeanWiggleRow { straight, ..draw().0 }).collect();
-            let row = |i: usize| Ok::<_, String>(rows[i]);
             let mut matrix =
                 |lines: usize, columns: usize| Array2::from_shape_fn((lines, columns), |_| draw().1[0]);
             let block = SharedDesign::new(matrix(60, 3));
-            let wiggle = (0..4).map(|_| matrix(60, 4)).collect();
-            let channels = SharedChannels::new(vec![block], wiggle);
+            let wiggle: Vec<_> = (0..4).map(|_| Arc::new(matrix(60, 4))).collect();
+            let channels = Channels::new(&[block], &wiggle);
             let (factor, second_modes, directions) = (matrix(7, 5), matrix(7, 6), matrix(7, 3));
-            let sample = matrix(60, 1).column(0).mapv(|value| value.max(0.0));
             let pairs = [(0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2)];
             let traces = channels
                 .second_correction_traces::<5, MeanWiggleRow>(
@@ -909,8 +809,7 @@ mod learned_link_tests {
                     &second_modes,
                     &directions,
                     &pairs,
-                    Some(&sample),
-                    row,
+                    &rows,
                 )
                 .expect("the traces of all pairs");
             let modes: Vec<Array1<f64>> =
@@ -918,10 +817,10 @@ mod learned_link_tests {
             let both = pairs
                 .map(|(a, b)| (directions.column(a).to_owned(), directions.column(b).to_owned()));
             let first = channels
-                .hessians_along::<5, MeanWiggleRow>(&modes, Some(&sample), row)
+                .hessians_along::<5, MeanWiggleRow>(&modes, &rows)
                 .expect("the drifts along the second modes");
             let second = channels
-                .hessians_along_both::<5, MeanWiggleRow>(&both, Some(&sample), row)
+                .hessians_along_both::<5, MeanWiggleRow>(&both, &rows)
                 .expect("the drifts along both directions");
             for (index, (first, second)) in first.iter().zip(&second).enumerate() {
                 let parts = [first, second].map(|part| part.trace_projected_factor(&factor));

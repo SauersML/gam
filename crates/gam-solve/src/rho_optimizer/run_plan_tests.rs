@@ -767,9 +767,7 @@ fn wrong_rail_pullback_recovers_gradient_only_objective_2392() {
 }
 
 /// Build an interior 1-coordinate objective `½·ρ₀²` (analytic gradient `[ρ₀]`,
-/// analytic Dense Hessian `[[1]]`) and certify at `theta_hat` with NO
-/// `operator_stop_reason` set — i.e. the non-flat-valley exit path a fit takes
-/// when it is already stationary at iteration 0. The route publishes no gradient
+/// analytic Hessian `[[1]]`) and certify at `theta_hat`. The route publishes no gradient
 /// parts, so the raw band is the `1e-12` tolerance. It declares `n = 5000`
 /// observations, so the criterion resolution is `τ_stat = 1/(2n) = 1e-4`.
 fn audit_interior_with_dense_curvature(
@@ -811,24 +809,18 @@ fn audit_interior_with_dense_curvature(
             hessian_source: HessianSource::BfgsApprox,
         },
     );
-    // `operator_stop_reason` is left None: this exercises the NON-flat-valley
-    // exit, proving the curvature-scaled widening is not gated to a specific
-    // stop reason (#2091/#2011).
     certify_outer_optimality(&mut obj, &config, "curvature-widen-unit", &mut result)
 }
 
-/// The curvature-scaled widening is NOT gated to a `CostStallFlatValley` exit:
-/// a fit already stationary at iteration 0 (a 2-parameter Gaussian-linear REML
-/// with λ→0) reaches certification with `operator_stop_reason = None`, a
-/// projected gradient above the raw band, and a
-/// NEGLIGIBLE Newton decrement. The Newton decrement — not the exit reason — is
-/// the stationarity certificate, so the point must certify.
+/// The Newton decrement is the stationarity certificate, not the way the search
+/// ended (#2091): a point with a projected gradient above the raw band and a
+/// NEGLIGIBLE decrement certifies.
 #[test]
-fn curvature_widening_certifies_stationary_point_on_any_exit_reason() {
+fn a_negligible_newton_decrement_certifies_above_the_raw_band() {
     let raw_band = 1.0e-12;
     // |Pg| = 2e-6 > 1e-12, but ½·gᵀH⁻¹g = ½·(2e-6)² = 2e-12,
     // orders of magnitude below any outer objective tolerance: stationary to
-    // second order, must certify DESPITE operator_stop_reason = None.
+    // second order.
     let cert = audit_interior_with_dense_curvature(array![2.0e-6])
         .expect("second-order-stationary point must certify via the curvature bound");
     assert!(
@@ -3314,29 +3306,12 @@ fn collapsed_probe_radius_leaves_the_claim_band_unchanged_2456() {
     );
 }
 
-/// #2458 — a criterion-flat ARC halt must NOT be rescued by a constant.
-///
-/// This fixture was written for #1689, when the certificate opened with a rung
-/// gated on `operator_stop_reason == CostStallFlatValley` that installed
-/// `flat_valley_converged_grad_bound(cost)`. `9dd9b0842` deleted that rung
-/// (`run.rs`, the #2458 block): the gate was an EXIT REASON selecting a bound
-/// that is a pure function of the criterion value, and the constant overruled
-/// the probe-noise MEASUREMENT taken in the same regime exactly where that
-/// measurement had declined.
-///
-/// The fixture survives the contract that was removed, inverted, because it is
-/// a sharp witness for the contract that replaced it: a LINEAR objective —
-/// constant gradient, identically zero Hessian, stationary nowhere by
-/// construction — carrying `CostStallFlatValley`. Under the old rung this was
-/// certified. It must now be refused, and refused by the ladder rather than by
-/// the constant.
-///
-/// #2817 deleted the constant's function together with the guard's copy of the
-/// rung, so no production item can install it again. The fixture's residual sat
-/// inside that deleted band, and the test asserts the band the ladder applies
-/// instead, read from the helper (#2519: never a restated literal).
+/// #2458 — a flat criterion is no optimum. A LINEAR objective has a constant
+/// gradient and an identically zero Hessian and is stationary nowhere, so a point
+/// that claims convergence on it is refused by the ladder's own band. The band is
+/// read from the helper (#2519: never a restated literal).
 #[test]
-fn criterion_flat_halt_is_refused_by_the_ladder_not_rescued_by_a_constant_2458() {
+fn a_claimed_optimum_of_a_linear_criterion_is_refused_2458() {
     let score = -982.0_f64;
     let residual = 0.042_f64;
     let problem = OuterProblem::new(1)
@@ -3378,7 +3353,6 @@ fn criterion_flat_halt_is_refused_by_the_ladder_not_rescued_by_a_constant_2458()
             hessian_source: HessianSource::Analytic,
         },
     );
-    result.operator_stop_reason = Some(OperatorTrustRegionStopReason::CostStallFlatValley);
 
     // The first-order band the ladder starts from, and the rung that produced
     // it. Read from the helper rather than from the refusal string so this
@@ -3386,7 +3360,7 @@ fn criterion_flat_halt_is_refused_by_the_ladder_not_rescued_by_a_constant_2458()
     let band = outer_stationarity_band_and_rung(&config);
     assert!(
         matches!(band.source, StationarityBoundSource::SolverBand),
-        "the ladder, not the flat-valley constant, must decide this point; got rung {}",
+        "the solver's band decides this point; got rung {}",
         band.source.label()
     );
     // The applied band sits below the residual, so the refusal is the band's.
@@ -3396,17 +3370,15 @@ fn criterion_flat_halt_is_refused_by_the_ladder_not_rescued_by_a_constant_2458()
          {residual:.6e}, so a refusal here would not come from the ladder",
         band.bound
     );
-    // A linear objective is stationary nowhere, so the refusal is the correct
-    // answer and the pre-#2458 certification was the defect.
+    // A linear objective is stationary nowhere.
     let refusal = certify_outer_optimality(
         &mut obj,
         &config,
-        "#2458 criterion-flat must not be rescued by a constant",
+        "a claimed optimum of a linear criterion",
         &mut result,
     )
     .expect_err(
-        "a constant-gradient objective carrying CostStallFlatValley must be refused, \
-         not certified through a score-relative constant",
+        "a constant-gradient objective must be refused",
     );
     // The declared exact curvature (`H = 0`) lets the ladder widen the solver
     // band to its curvature-resolvability rung; the residual clears neither, and

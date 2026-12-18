@@ -23,10 +23,6 @@ use gam_custom_family::{
     fit_custom_family_arming_on_evidence,
 };
 
-use crate::bernoulli_link::{
-    bernoulli_natural_negative_hessian_third_derivative, bernoulli_natural_observation,
-};
-
 use gam_solve::estimate::{
     EstimationError, ExternalOptimOptions, FitInference, FitOptions, PenaltySpec,
     UnifiedFitResult, UnifiedFitResultParts, fit_gamwith_heuristic_log_lambdas,
@@ -40,19 +36,13 @@ use gam_solve::estimate::reml::DirectionalHyperParam;
 // by families + pyffi resolves unchanged.
 pub use gam_terms::smooth::freeze_term_collection_from_design;
 
-use gam_solve::mixture_link::{
-    inverse_link_jet_for_inverse_link, logit_inverse_link_jet5, state_from_beta_logisticspec,
-    state_from_sasspec, state_fromspec,
-};
+use gam_solve::mixture_link::logit_inverse_link_jet5;
 
 use gam_linalg::faer_ndarray::{fast_atb, fast_atv};
 
 use gam_linalg::matrix::{DesignBlock, DesignMatrix, SymmetricMatrix};
 
-use gam_problem::{
-    InverseLink, LatentCLogLogState, LikelihoodSpec, MixtureLinkState, ResponseFamily,
-    SasLinkState, StandardLink,
-};
+use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 
 // Every `pub` item that `gam_terms::smooth` exposes (the `term_specs.rs`
 // spec/design machinery, `SmoothError`, the `penalty_priors`/`structure_analysis`

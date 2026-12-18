@@ -5271,6 +5271,7 @@ fn priced_cone_solution(
         rho_prior: gam_problem::RhoPrior::Flat,
         hessian_logdet_correction: 0.0,
         penalty_subspace_trace: None,
+        free_curvature: None,
         deriv_provider: None,
         firth: None,
         nullspace_dim: None,

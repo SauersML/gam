@@ -162,6 +162,22 @@ impl<'a> OuterFirstOrder<'a> {
         })
     }
 
+    /// What moves the curvature of the free coefficients along `θ`. For a strength that is the mode
+    /// alone, because its penalty does not reach them.
+    pub(crate) fn free_drift(&self, idx: usize) -> Option<&DriftDerivResult> {
+        if idx < self.lambdas.len() {
+            self.corrections[idx].as_ref()
+        } else {
+            Some(self.drift(idx))
+        }
+    }
+
+    /// `∂/∂θ` of the determinant the criterion takes away from `log|H|` ([`FreeCurvature`]).
+    fn free_logdet_rate(&self, idx: usize) -> f64 {
+        let Some(free) = &self.solution.free_curvature else { return 0.0 };
+        self.free_drift(idx).map_or(0.0, |drift| free.trace(drift))
+    }
+
     /// The gradient's share from the penalized fit, everything beside the log-determinants.
     pub(crate) fn data_fit_rate(&self, idx: usize) -> f64 {
         let rate = self.cost_rates[idx];
@@ -204,7 +220,7 @@ impl<'a> OuterFirstOrder<'a> {
                 .into_iter()
                 .enumerate()
                 .map(|(idx, curvature)| LogdetRates {
-                    curvature,
+                    curvature: curvature - self.free_logdet_rate(idx),
                     penalty: penalty_rate(idx),
                     mode_share: None,
                 })
@@ -217,12 +233,13 @@ impl<'a> OuterFirstOrder<'a> {
         let rate = |idx: usize| {
             if idx >= k {
                 return LogdetRates {
-                    curvature: self.drift(idx).trace_logdet(hop),
+                    curvature: self.drift(idx).trace_logdet(hop) - self.free_logdet_rate(idx),
                     penalty: penalty_rate(idx),
                     mode_share: None,
                 };
             }
-            let mode = self.corrections[idx].as_ref().map_or(0.0, |drift| drift.trace_logdet(hop));
+            let mode = self.corrections[idx].as_ref().map_or(0.0, |drift| drift.trace_logdet(hop))
+                - self.free_logdet_rate(idx);
             let (frozen, penalty) = fused[idx].map_or_else(
                 || {
                     let (coord, lambda) =
@@ -372,18 +389,20 @@ fn drift_corrections(
     Ok(corrections)
 }
 
-/// `d log|H|[A] = tr(G·A)` for the determinant the criterion prices.
+/// `d log|H|[A] = tr(G·A)` for the determinant the criterion prices, without the share of the free
+/// coefficients where it takes theirs away.
 pub(crate) fn criterion_logdet_trace(
     solution: &InnerSolution<'_>,
     drift: &DriftDerivResult,
 ) -> f64 {
-    match (solution.penalty_subspace_trace.as_deref(), drift) {
+    let whole = match (solution.penalty_subspace_trace.as_deref(), drift) {
         (Some(kernel), DriftDerivResult::Dense(matrix)) => kernel.trace_projected_logdet(matrix),
         (Some(kernel), DriftDerivResult::Operator(operator)) => {
             kernel.trace_operator(operator.as_ref())
         }
         (None, drift) => drift.trace_logdet(&*solution.hessian_op),
-    }
+    };
+    whole - solution.free_curvature.as_ref().map_or(0.0, |free| free.trace(drift))
 }
 
 /// `tr(G·λS)` from the penalty's root, `‖√λ R·G_block‖²`. Against the squared block it carries an

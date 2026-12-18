@@ -1198,7 +1198,6 @@ dependencies = [
  "statrs",
  "tempfile",
  "thiserror 2.0.19",
- "wide 1.5.0",
 ]
 
 [[package]]

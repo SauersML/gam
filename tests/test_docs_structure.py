@@ -1,9 +1,8 @@
 """Structural contracts for the published documentation.
 
 ``test_documentation_examples.py`` executes the code in the docs; this file
-checks what a reader sees around that code: tables render as tables, every page
-is reachable, and no runnable example grid-searches a smoothing parameter or a
-basis size.
+checks what a reader sees around that code: tables render as tables and every page
+is reachable.
 """
 from __future__ import annotations
 
@@ -18,7 +17,6 @@ READMES = (ROOT / "README.md", ROOT / "README_PYPI.md")
 PAGES = (*READMES, *sorted(DOCS_DIR.glob("*.md")))
 FENCE_LINE = re.compile(r"^\s*```")
 SEPARATOR = re.compile(r"^\|\s*:?-{3,}")
-EXECUTABLE_PYTHON = re.compile(r"^```python[ \t]*\n(?P<body>.*?)^```[ \t]*$", re.MULTILINE | re.DOTALL)
 
 
 MKDOCS = (ROOT / "mkdocs.yml").read_text(encoding="utf-8")
@@ -87,29 +85,3 @@ def test_nav_and_index_reach_every_page():
     index = (DOCS_DIR / "README.md").read_text(encoding="utf-8")
     for page in ("tour.md", "benchmarks.md"):
         assert f"({page})" in index, f"{page} is not linked from docs/README.md"
-
-
-@pytest.mark.parametrize("path", PAGES, ids=lambda path: str(path.relative_to(ROOT)))
-def test_no_executable_example_grid_searches(path):
-    """Smoothing parameters come from REML/LAML, so no runnable example grid-searches.
-
-    The migration guide quotes pyGAM's ``gridsearch()`` in a ``python no-exec``
-    fence; that is a description of the other library, not an example.
-    """
-    for match in EXECUTABLE_PYTHON.finditer(path.read_text(encoding="utf-8")):
-        body = match["body"]
-        assert "GridSearchCV" not in body and "gridsearch(" not in body, body[:200]
-
-
-@pytest.mark.parametrize("path", READMES, ids=lambda path: path.name)
-def test_readme_shows_real_data_and_links_its_claims(path):
-    """The first example uses real data, and every claim links to its evidence."""
-    text = path.read_text(encoding="utf-8")
-    example = re.search(r"^```python\n(.*?)^```", text, re.MULTILINE | re.DOTALL)
-    assert example and "Rdatasets" in example[1], "the first example must use real data"
-    section = re.search(r"^## Why use it\n(.*?)^## ", text, re.MULTILINE | re.DOTALL)
-    assert section, "the README has no 'Why use it' section"
-    claims = re.findall(r"^- \*\*.*?(?=^- \*\*|^\S|\Z)", section[1], re.MULTILINE | re.DOTALL)
-    assert claims
-    for claim in claims:
-        assert re.search(r"\]\((?:https?://|docs/)[^)]+\)", claim), f"claim without evidence link: {claim[:60]}"

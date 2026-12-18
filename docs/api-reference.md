@@ -108,8 +108,6 @@ Everything else lives in a public submodule, imported on first access
 
 ::: gamfit.reml.gaussian_reml_fit_blocks
 
-::: gamfit.reml.gaussian_reml_fit_blocks_orthogonal
-
 ::: gamfit.reml.gaussian_reml_fit_constrained
 
 ## Smooth term builders

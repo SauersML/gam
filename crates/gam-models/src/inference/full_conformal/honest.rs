@@ -99,6 +99,7 @@ use faer::Side;
 use ndarray::{Array1, Array2};
 
 use gam_linalg::faer_ndarray::{FaerCholesky, FaerEigh};
+use gam_linalg::matrix::symmetrize;
 use gam_linalg::triangular::{
     back_substitution_lower_transpose_matrix, forward_substitution_lower_matrix,
 };
@@ -394,20 +395,6 @@ struct Basis {
     growth: f64,
 }
 
-/// `A + Aᵀ` halved: removes the asymmetry two triangular solves leave.
-fn symmetrized(matrix: &Array2<f64>) -> Array2<f64> {
-    let p = matrix.nrows();
-    let mut out = matrix.clone();
-    for i in 0..p {
-        for j in (i + 1)..p {
-            let avg = 0.5 * (matrix[[i, j]] + matrix[[j, i]]);
-            out[[i, j]] = avg;
-            out[[j, i]] = avg;
-        }
-    }
-    out
-}
-
 impl Basis {
     /// Build the basis, or the refusal the data force. `Err` is a hard failure
     /// (dimensions, a non-SPD `B`) that the frozen engine would report too.
@@ -430,7 +417,7 @@ impl Basis {
         })?;
         let lower = chol.lower_triangular();
         let w = forward_substitution_lower_matrix(&lower, s_lambda);
-        let congruence = symmetrized(&forward_substitution_lower_matrix(&lower, w.t()));
+        let congruence = symmetrize(&forward_substitution_lower_matrix(&lower, w.t()));
         let (_, u) = congruence.eigh(Side::Lower).map_err(|e| {
             format!("honest full conformal: penalty eigendecomposition failed: {e:?}")
         })?;

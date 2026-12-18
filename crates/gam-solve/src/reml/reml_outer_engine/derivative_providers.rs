@@ -184,6 +184,9 @@ impl HessianDerivativeProvider for GaussianDerivatives {
 /// are populated with the Fisher values unchanged. These arrays are carried
 /// out of PIRLS as the accepted Hessian-side curvature surface and passed
 /// through `RemlState::hessian_surface_arrays`.
+///
+/// The criterion of a link with a shape parameter is priced on the expected weight, and both arrays
+/// are the derivatives of that one (`super::super::expected_curvature`).
 pub(crate) struct SinglePredictorGlmDerivatives {
     /// c_array: dW_obs/dη, the first eta-derivative of the observed
     /// working curvature.  For canonical links this equals c_F.

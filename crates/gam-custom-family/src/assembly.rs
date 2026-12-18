@@ -78,6 +78,7 @@ fn inner_assembly<'dp>(
         rho_prior,
         hessian_logdet_correction,
         penalty_subspace_trace,
+        free_curvature: None,
         deriv_provider: Some(deriv_provider),
         firth: None,
         nullspace_dim: None,

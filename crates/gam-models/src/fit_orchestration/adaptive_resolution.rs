@@ -17,8 +17,9 @@ use rayon::prelude::*;
 /// smooths may give up together ([`LOSS_PER_DEGREE_OF_FREEDOM`]). A smooth without a
 /// score proposes the next one
 /// ([`gam_terms::smooth::refined_adaptive_resolution`]). A tensor smooth
-/// proposes a split only where the residuals follow the columns it adds
-/// ([`residuals_want`]): a refit takes longer than the fit in hand. The
+/// proposes a split only where the residuals follow the columns it adds, and a smooth with
+/// centers proposes anything only where they follow finer ones ([`REFIT_LEVEL`]): scores and
+/// refits take longer than the fit in hand. The
 /// refit's REML/LAML evidence decides whether to keep a size, and only through
 /// a comparison that is valid:
 ///
@@ -132,6 +133,9 @@ fn complete_fit(
             let complete = FitConfig {
                 evidence_only: false,
                 start_log_strengths: standard.log_strengths(),
+                start_lengths: (0..standard.resolvedspec.smooth_terms.len())
+                    .map(|term| standard.learned_length(term))
+                    .collect(),
                 ..config.clone()
             };
             fit_once(formula, data, &complete)
@@ -259,16 +263,18 @@ fn certified_refinement(
     Ok(None)
 }
 
-/// The p-value of a tensor's lack-of-fit test below which its residuals ask for more columns.
+/// The p-value of a smooth's lack-of-fit test below which its residuals ask for more columns.
 ///
 /// The refit's evidence decides about the size, and this test only spares refits that would seldom
 /// be kept. So it is far above the level at which a note tells the user that a basis is too small:
-/// at that level, 0.001, 54 of 82 simulated surfaces with 400 rows that a larger basis fits better
-/// stayed at their first one.
+/// at that level, 0.001, 54 of 82 simulated surfaces with 400 rows that a larger tensor fits better
+/// stayed at their first one. Matérn smooths of six simulated surfaces were as accurate with such
+/// a test as without it, and planes and bowls had a quarter of the refits.
 const REFIT_LEVEL: f64 = 0.3;
 
 /// The design of the level and of smooth `term` with this `basis` at `size`, without the model's
-/// other terms. `None` where the data do not carry it.
+/// other terms. Its kernel has the length that `result` learned for it. `None` where the data do
+/// not carry it.
 fn smooth_alone(
     result: &StandardFitResult,
     basis: &gam_terms::smooth::SmoothBasisSpec,
@@ -279,7 +285,7 @@ fn smooth_alone(
     let values = data.values.view();
     let mut basis = basis.clone();
     gam_terms::smooth::apply_adaptive_resolution(&mut basis, values, size).ok()?;
-    let alone = TermCollectionSpec {
+    let mut alone = TermCollectionSpec {
         linear_terms: Vec::new(),
         random_effect_terms: Vec::new(),
         smooth_terms: vec![gam_terms::smooth::SmoothTermSpec {
@@ -289,6 +295,9 @@ fn smooth_alone(
         }],
         level: result.resolvedspec.level.clone(),
     };
+    if let Some(length) = result.learned_length(term) {
+        gam_terms::smooth::set_spatial_length_scale(&mut alone, 0, length).ok()?;
+    }
     gam_terms::smooth::build_term_collection_design(values, &alone).ok()
 }
 
@@ -429,8 +438,9 @@ fn sizes_within(choices: &[Vec<ScoredSize>], allowance: f64) -> Vec<usize> {
     }
 }
 
-/// How many sizes in a row may be no better before a smooth's scores end. A wave can need a
-/// basis two steps up while the one between carries none of it.
+/// How many sizes may be no better than a smooth's first one before its scores end. A wave can
+/// need a basis two steps up while the one between carries none of it. Beyond a better size one
+/// more is enough: that one gets a refit, and the scores start again from there.
 const SIZES_LOOKED_AHEAD: usize = 2;
 
 /// Whether the `scores` of a smooth's sizes so far, from its first one up, leave a reason to score
@@ -444,7 +454,7 @@ fn asks_for_a_larger_size(scores: &[gam_terms::smooth::SmoothScore]) -> bool {
             better = size;
         }
     }
-    scores.len() <= better + SIZES_LOOKED_AHEAD
+    scores.len() <= better + if better == 0 { SIZES_LOOKED_AHEAD } else { 1 }
 }
 
 /// The sizes of a smooth with this `basis` up to the one it needs by the evidence of its working
@@ -847,7 +857,8 @@ struct OpenTerm {
 }
 
 /// Compare the sizes of smooth `term_index`, which has this `basis` and the `partial` response
-/// ([`partial_response`]), up to `most`. `None` where the fit meets the data already.
+/// ([`partial_response`]), up to `most`. `None` where the fit meets the data already, or where its
+/// residuals follow no finer centers.
 fn open_term(
     result: &StandardFitResult,
     data: &Dataset,
@@ -903,6 +914,19 @@ fn open_term(
         let spare = (spare_rank + width(&current)).saturating_sub(width(size));
         chain_proposal(size, &support, directions, spare, width).map(|(size, _)| size)
     };
+    if let AdaptiveResolution::Centers(centers) = current {
+        // The next two sizes, for a wave that needs the second.
+        let sizes = std::iter::successors(larger(&current), &larger);
+        let finer: Vec<usize> = sizes.take(2).filter_map(|size| size.scalar()).collect();
+        let design = &result.design.design;
+        let p_value = crate::fit_orchestration::drivers::finer_centers_lack_of_fit(
+            basis, values, design, &finer, &result.fit,
+        );
+        if let Some(p_value) = p_value.filter(|&p_value| p_value >= REFIT_LEVEL) {
+            log::debug!("[growth] {centers} centers, none finer asked for: p={p_value:.3}");
+            return Ok(None);
+        }
+    }
     let compared = working.as_ref().map_or(Ok(None), |working| {
         needed_sizes(basis, data, &limit, working, alone, larger)
     });
@@ -1184,7 +1208,7 @@ mod adaptive_spatial_resolution_tests {
             (-558.5480, 8.28),
             (-558.5512, 8.42),
         ];
-        assert_eq!(looked_at(&slow), 4);
+        assert_eq!(looked_at(&slow), 3);
         let hidden = [
             (203.4738, 4.0),
             (203.4738, 4.0),
@@ -1195,7 +1219,7 @@ mod adaptive_spatial_resolution_tests {
             (-395.7342, 226.73),
             (-395.0, 240.0),
         ];
-        assert_eq!(looked_at(&hidden), 7);
+        assert_eq!(looked_at(&hidden), 6);
     }
 
     /// A trial size under constraints is judged by its evidence and forms no moments, whatever
@@ -1637,6 +1661,18 @@ mod adaptive_spatial_resolution_tests {
         assert_eq!(across[0], across[1]);
         assert_eq!(along_z[1], across[1]);
         assert!(along_z[0] < across[0], "{along_z:?} and {across:?}");
+    }
+
+    #[test]
+    fn only_a_surface_the_centers_cannot_follow_asks_for_a_refit() {
+        // Faster than any basis compared here can follow.
+        let noise = |i: f64| if i % 2.0 == 0.0 { 0.3 } else { -0.3 };
+        for formula in ["y ~ matern(x, z)", "y ~ duchon(x, z)", "y ~ s(x, z)"] {
+            let plane = wanted(formula, None, noise, |x, z| x - 0.5 * z);
+            assert!(plane.is_empty(), "{formula}: {plane:?}");
+            let waves = wanted(formula, None, noise, |x, z| (12.0 * x).sin() * (12.0 * z).cos());
+            assert!(matches!(waves[..], [AdaptiveResolution::Centers(_)]), "{formula}: {waves:?}");
+        }
     }
 
     #[test]

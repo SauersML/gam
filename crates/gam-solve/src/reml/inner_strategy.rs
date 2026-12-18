@@ -42,6 +42,10 @@ impl<'a> RemlState<'a> {
             // matrix, so a sparse factorization has nothing to gain.
             return Ok(dense_backend("firth_bias_reduction_active", None, None));
         }
+        if self.link_has_shape() {
+            // Its shape coordinates move every row, so their drifts are dense `p × p` matrices.
+            return Ok(dense_backend("learned_link", None, None));
+        }
         if has_dense_constraints {
             return Ok(dense_backend("constraints_present", None, None));
         }

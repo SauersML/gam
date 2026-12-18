@@ -148,6 +148,23 @@ fn a_bounded_fit_reports_its_deviance_and_its_log_density() {
     }
 }
 
+/// A constant response leaves no dispersion, and without one there is no density to report.
+#[test]
+fn a_bounded_fit_of_a_constant_response_reports_no_density() {
+    let rows = (0..40).map(|row| StringRecord::from(vec![row.to_string(), "2".to_string()]));
+    let headers = ["x", "y"].map(String::from).to_vec();
+    let data = encode_recordswith_inferred_schema(headers, rows.collect()).expect("the fixture");
+    let formula = "y ~ bounded(x, min=-1, max=1)";
+    let fit = match fit_from_formula(formula, &data, &family("gaussian")) {
+        Ok(FitResult::Standard(fit)) => fit.fit,
+        Ok(_) => panic!("{formula}: expected a standard fit"),
+        Err(error) => panic!("{formula}: {error}"),
+    };
+    let at_the_boundary = fit.standard_deviation == 0.0;
+    assert_eq!(fit.reported_log_likelihood().is_none(), at_the_boundary);
+    assert!(fit.deviance < 1e-20, "deviance {:e} of a constant response", fit.deviance);
+}
+
 #[test]
 fn a_family_that_reads_no_constraint_refuses_the_term() {
     let data = table();

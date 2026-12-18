@@ -24,6 +24,7 @@
 #![cfg(test)]
 
 use super::*;
+use crate::estimate::reml::reml_outer_engine::{EvalMode, RemlLamlResult};
 use crate::mixture_link::state_from_sasspec;
 use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, SasLinkSpec};
 use ndarray::{Array1, Array2};
@@ -121,23 +122,23 @@ fn analytic_hessian() -> Array2<f64> {
     analytic_hessian_at([PROBE_RHO, PROBE_EPSILON, PROBE_LOG_DELTA])
 }
 
-/// The analytic θ-Hessian of the link-ext criterion at `[rho, epsilon, log_delta]`.
-fn analytic_hessian_at(base: [f64; 3]) -> Array2<f64> {
+/// The link-ext criterion at `[rho, epsilon, log_delta]`.
+fn evaluate([rho, epsilon, log_delta]: [f64; 3], mode: EvalMode) -> RemlLamlResult {
     let n = 60usize;
     let x = tiny_design(n);
     let y = binomial_response(n);
     let w = Array1::<f64>::ones(n);
     let offset = Array1::<f64>::zeros(n);
-    let cfg = sas_config_at(base[1], base[2]);
+    let cfg = sas_config_at(epsilon, log_delta);
     let state = sas_state(&y, &w, &offset, &x, &cfg);
-    let rho_vec = Array1::from_elem(1, base[0]);
-    let evaluation = state
-        .evaluate_unified_with_link_ext(
-            &rho_vec,
-            crate::estimate::reml::reml_outer_engine::EvalMode::ValueGradientHessian,
-        )
-        .expect("the SAS link-ext criterion must evaluate with a Hessian");
-    match evaluation.hessian {
+    state
+        .evaluate_unified_with_link_ext(&Array1::from_elem(1, rho), mode)
+        .expect("the SAS link-ext criterion must evaluate")
+}
+
+/// The analytic θ-Hessian of the link-ext criterion at `[rho, epsilon, log_delta]`.
+fn analytic_hessian_at(base: [f64; 3]) -> Array2<f64> {
+    match evaluate(base, EvalMode::ValueGradientHessian).hessian {
         Some(hessian) => hessian,
         None => panic!(
             "the link-ext evaluator returned no Hessian in ValueGradientHessian mode. A gate \
@@ -291,20 +292,7 @@ fn link_link_outer_hessian_block_is_not_a_first_order_residue() {
 
 /// The link-ext criterion value and its analytic θ-gradient at one point.
 fn criterion_and_gradient(rho: f64, epsilon: f64, log_delta: f64) -> (f64, Array1<f64>) {
-    let n = 60usize;
-    let x = tiny_design(n);
-    let y = binomial_response(n);
-    let w = Array1::<f64>::ones(n);
-    let offset = Array1::<f64>::zeros(n);
-    let cfg = sas_config_at(epsilon, log_delta);
-    let state = sas_state(&y, &w, &offset, &x, &cfg);
-    let rho_vec = Array1::from_elem(1, rho);
-    let evaluation = state
-        .evaluate_unified_with_link_ext(
-            &rho_vec,
-            crate::estimate::reml::reml_outer_engine::EvalMode::ValueAndGradient,
-        )
-        .expect("the SAS link-ext criterion must evaluate at the probe point");
+    let evaluation = evaluate([rho, epsilon, log_delta], EvalMode::ValueAndGradient);
     let gradient = evaluation
         .gradient
         .expect("ValueAndGradient must return a gradient");
@@ -327,6 +315,7 @@ fn link_ext_outer_gradient_is_the_derivative_of_the_criterion() {
         [-2.6, 0.12, -2.1],
         [1.0, 0.0, 0.0],
         [1.0, -0.5, 1.0],
+        [-5.0, 3.0, 0.0],
     ] {
         let (_, analytic) = criterion_and_gradient(base[0], base[1], base[2]);
         for coordinate in 0..3 {
@@ -366,4 +355,29 @@ fn link_ext_outer_hessian_matches_finite_difference_at_small_delta() {
              Analytic:\n{analytic:?}\nFinite difference:\n{reference:?}"
         );
     }
+}
+
+/// The criterion has a floor in the shape of the link. For large `ε` and `δ = 1` the link reads
+/// `asinh(η) + ε = −ln(−2ηe^{−ε}) + O(η⁻²)`, so a step in `ε` rescales `η`, and `ρ − 2ε` takes the
+/// penalty along. Such a step changes no probability and must not change the criterion either. The
+/// Laplace value falls by one for each unit of `ε`, because its intercept has a flat prior in the units
+/// of `η`. The three determinants together stay positive at every shape.
+#[test]
+fn the_criterion_does_not_fall_with_the_scale_of_the_link() {
+    let along = |epsilon: f64| {
+        let result = evaluate([1.0 - 2.0 * epsilon, epsilon, 0.0], EvalMode::ValueOnly);
+        let parts = result.criterion_components;
+        assert!(
+            parts.logdet_h + parts.logdet_s >= -1e-9,
+            "the determinants at ε = {epsilon} add up to {:e}",
+            parts.logdet_h + parts.logdet_s
+        );
+        result.cost
+    };
+    for shape in [[1.0, 0.3, 0.2], [4.8, 0.12, -2.1], [-2.6, 0.12, -2.1], [1.0, -0.5, 1.0]] {
+        let parts = evaluate(shape, EvalMode::ValueOnly).criterion_components;
+        assert!(parts.logdet_h + parts.logdet_s >= -1e-9, "at {shape:?}: {parts:?}");
+    }
+    let (near, far) = (along(6.0), along(8.0));
+    assert!((near - far).abs() <= 1e-3, "{near:.9} at ε = 6 against {far:.9} at ε = 8");
 }

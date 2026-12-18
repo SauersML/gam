@@ -22,7 +22,7 @@ use crate::custom_family::{
 };
 use gam_runtime::loop_progress::LoopProgress;
 use gam_linalg::faer_ndarray::fast_ab;
-use gam_linalg::matrix::DesignMatrix;
+use gam_linalg::matrix::{DesignMatrix, symmetrize};
 use gam_problem::row_reduction::{
     ARROW_ROW_CHUNK, arrow_row_chunk_count, par_reduce_rows, par_try_reduce_rows,
 };
@@ -807,14 +807,6 @@ fn row_kernel_projected_product<const K: usize, const D: usize>(
     Ok(product.unwrap_or_else(|| Array2::zeros((height, width))))
 }
 
-/// `½(M + Mᵀ)`: a product rounds its two triangles in different orders, and a reader of the
-/// curvature needs them equal.
-fn symmetrized(matrix: &Array2<f64>) -> Array2<f64> {
-    let mut symmetric = matrix + &matrix.t();
-    symmetric *= 0.5;
-    symmetric
-}
-
 /// Why [`all_axes_symmetric_tensor_pullback`] refused its inputs.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum AllAxesPullbackError {
@@ -1407,7 +1399,7 @@ impl<const K: usize, T: RowKernel<K>> HyperOperator
     }
 
     fn projected_matrix(&self, factor: &Array2<f64>) -> Array2<f64> {
-        symmetrized(&self.projected_product(None, factor.view()))
+        symmetrize(&self.projected_product(None, factor.view()))
     }
 
     fn to_dense(&self) -> Array2<f64> {
@@ -1537,7 +1529,7 @@ impl<const K: usize, T: RowKernel<K>> HyperOperator
     }
 
     fn projected_matrix(&self, factor: &Array2<f64>) -> Array2<f64> {
-        symmetrized(&self.projected_product(None, factor.view()))
+        symmetrize(&self.projected_product(None, factor.view()))
     }
 
     fn to_dense(&self) -> Array2<f64> {

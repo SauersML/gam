@@ -6,7 +6,7 @@ use super::gram::filled_sparse_gram;
 use super::operator::{FactorizedSystem, LinearOperator};
 use super::weights::FiniteSignedWeightsView;
 use crate::sparse_exact::{add_symmetric_upper, dense_to_sparse_symmetric_upper};
-use ndarray::{Array1, Array2};
+use ndarray::{Array1, Array2, ArrayBase, Data, Ix2};
 
 /// A unified representation of a symmetric matrix, typically an assembled Hessian.
 #[derive(Clone, Debug)]
@@ -274,30 +274,31 @@ pub fn xt_diag_x_signed(
     design: &DesignMatrix,
     diag: FiniteSignedWeightsView<'_>,
 ) -> Result<SymmetricMatrix, String> {
-    xt_diag_x_symmetric(design, &diag.view().to_owned())
+    if design.nrows() != diag.len() {
+        return Err(format!(
+            "xt_diag_x_signed row mismatch: design has {} rows but diag has {} entries",
+            design.nrows(),
+            diag.len()
+        ));
+    }
+    let diag = &diag.view().to_owned();
+    match design {
+        DesignMatrix::Dense(x) => Ok(SymmetricMatrix::Dense(x.diag_xtw_x(diag)?)),
+        DesignMatrix::Sparse(xs) => Ok(match filled_sparse_gram(xs, diag) {
+            Some(gram) => SymmetricMatrix::Dense(gram),
+            None => SymmetricMatrix::Sparse(xs.xt_diag_x_upper(diag)?),
+        }),
+    }
 }
 
-/// In-place symmetrization of a square dense matrix: replace each
-/// off-diagonal pair `(m[i,j], m[j,i])` with their average so the result is
-/// exactly symmetric (the diagonal is untouched).
+/// Replaces a square matrix by `(M + Mᵀ)/2`, which rounding in the order of its sums left a little
+/// asymmetric.
 ///
-/// Canonical single source of truth for the "average the transpose" cleanup
-/// that every Hessian/penalty assembly applies to kill the small asymmetry
-/// left by floating-point accumulation order.
-///
-/// The input must be square: the scan is driven by `nrows()` and indexes
-/// `[[j, i]]` for `j < i`, so a wider-than-tall matrix would be read outside
-/// its own column range. Every caller symmetrizes a Gram, a Hessian, a penalty
-/// or a covariance, all square by construction.
-///
-/// This function was `pub` and carried the sentence above while having no
-/// caller outside this crate; four crates (`gam-solve` twice, `gam-inference`,
-/// `gam-terms`) had each re-derived the same loop as a private `fn`. The
-/// bodies agreed, so nothing was numerically wrong -- but "single source of
-/// truth" was a claim about a state that did not hold, and any change made
-/// here would have reached none of them.
+/// The result is symmetric to the bit, because the sum of two numbers does not depend on their
+/// order, and that is what the strict eigensolvers ask for.
 pub fn symmetrize_in_place(matrix: &mut Array2<f64>) {
     let p = matrix.nrows();
+    assert_eq!(matrix.ncols(), p, "only a square matrix has a symmetric part");
     for i in 0..p {
         for j in 0..i {
             let v = 0.5 * (matrix[[i, j]] + matrix[[j, i]]);
@@ -307,11 +308,8 @@ pub fn symmetrize_in_place(matrix: &mut Array2<f64>) {
     }
 }
 
-/// Allocating variant of [`symmetrize_in_place`]: return `0.5 * (M + Mᵀ)`.
-///
-/// Same canonical "average the transpose" cleanup, returning a fresh matrix
-/// for callers that must keep the original intact.
-pub fn symmetrize(matrix: &Array2<f64>) -> Array2<f64> {
+/// `(M + Mᵀ)/2` as a new matrix, see [`symmetrize_in_place`].
+pub fn symmetrize<S: Data<Elem = f64>>(matrix: &ArrayBase<S, Ix2>) -> Array2<f64> {
     (matrix + &matrix.t()) * 0.5
 }
 
@@ -373,490 +371,141 @@ pub fn symmetrization_defect_2norm(
     Ok(largest * eigenvalues.iter().fold(0.0_f64, |norm, &value| norm.max(value)).sqrt())
 }
 
-fn xt_diag_x_symmetric(
-    design: &DesignMatrix,
-    diag: &Array1<f64>,
-) -> Result<SymmetricMatrix, String> {
-    if design.nrows() != diag.len() {
-        return Err(format!(
-            "xt_diag_x_symmetric row mismatch: design has {} rows but diag has {} entries",
-            design.nrows(),
-            diag.len()
-        ));
-    }
-    FiniteSignedWeightsView::try_from_array(diag)
-        .map_err(|reason| format!("xt_diag_x_symmetric: {reason}"))?;
-    match design {
-        DesignMatrix::Dense(x) => Ok(SymmetricMatrix::Dense(x.diag_xtw_x(diag)?)),
-        DesignMatrix::Sparse(xs) => Ok(match filled_sparse_gram(xs, diag) {
-            Some(gram) => SymmetricMatrix::Dense(gram),
-            None => SymmetricMatrix::Sparse(xs.xt_diag_x_upper(diag)?),
-        }),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::matrix::{DenseDesignMatrix, SparseDesignMatrix};
+    use crate::matrix::SparseDesignMatrix;
+    use crate::roundoff::{SymmetricAssembly, accumulation_growth};
+    use faer::sparse::{SparseColMat, Triplet};
     use ndarray::array;
 
-    fn dense2x2() -> SymmetricMatrix {
-        SymmetricMatrix::Dense(array![[1.0_f64, 2.0], [2.0, 4.0]])
-    }
-
-    // ── strict SPD roundoff band ──────────────────────────────────────────────
-
-    #[test]
-    fn strict_spd_band_grades_each_pivot_against_its_own_row() {
-        // diag(1e16, 1) is exactly representable and factors exactly. Graded
-        // against the largest diagonal, gamma_(4)·1e16 exceeds the second pivot
-        // 1, so the matrix was refused as numerically singular.
-        let badly_scaled = SymmetricMatrix::Dense(array![[1.0e16_f64, 0.0], [0.0, 1.0]]);
-        assert!(
-            badly_scaled
-                .factorize(crate::roundoff::SymmetricAssembly::Mirrored)
-                .is_ok()
-        );
-        // Control: `dense2x2` has the exact null vector (2, -1) and stays refused.
-        assert!(
-            dense2x2()
-                .factorize(crate::roundoff::SymmetricAssembly::Mirrored)
-                .is_err()
-        );
-    }
-
-    /// The same matrix in both storages `SymmetricMatrix` admits: dense, and
-    /// sparse holding the upper triangle (the convention `to_dense` reads).
-    fn every_storage(matrix: &Array2<f64>) -> [SymmetricMatrix; 2] {
-        use faer::sparse::{SparseColMat, Triplet};
-        let n = matrix.nrows();
-        let upper: Vec<Triplet<usize, usize, f64>> = (0..n)
-            .flat_map(|column| (0..=column).map(move |row| (row, column)))
-            .filter(|&(row, column)| matrix[[row, column]] != 0.0)
-            .map(|(row, column)| Triplet::new(row, column, matrix[[row, column]]))
+    fn sparse(x: &Array2<f64>, keep: impl Fn(usize, usize) -> bool) -> SparseColMat<usize, f64> {
+        let entries: Vec<_> = x
+            .indexed_iter()
+            .filter(|&((i, j), &value)| value != 0.0 && keep(i, j))
+            .map(|((i, j), &value)| Triplet::new(i, j, value))
             .collect();
-        let sparse = SparseColMat::try_new_from_triplets(n, n, &upper).expect("upper CSC");
+        SparseColMat::try_new_from_triplets(x.nrows(), x.ncols(), &entries).expect("entries")
+    }
+
+    /// The matrix in full, and sparse as its upper triangle.
+    fn stored(matrix: &Array2<f64>) -> [SymmetricMatrix; 2] {
         [
             SymmetricMatrix::Dense(matrix.clone()),
-            SymmetricMatrix::Sparse(sparse),
+            SymmetricMatrix::Sparse(sparse(matrix, |row, column| row <= column)),
         ]
     }
 
+    /// Both storages factor the definite matrices and no other (#3696).
     #[test]
-    fn factorize_has_one_spd_contract_on_every_storage() {
-        // gam#3696: the dense arm used to fall through LLT -> LDLT -> LBLT and
-        // hand back a factor of an indefinite matrix, while the sparse arm
-        // refused the same matrix. Both matrices below are exactly
-        // representable and have no SPD factor at all: [[1, 2], [2, 1]] has
-        // eigenvalues 3 and -1, and -I is negative definite.
-        for indefinite in [
-            array![[1.0_f64, 2.0], [2.0, 1.0]],
-            array![[-1.0_f64, 0.0], [0.0, -1.0]],
-        ] {
-            for (storage, matrix) in every_storage(&indefinite).iter().enumerate() {
-                assert!(
-                    matrix
-                        .factorize(crate::roundoff::SymmetricAssembly::Mirrored)
-                        .is_err(),
-                    "storage {storage} accepted the indefinite matrix {indefinite:?}"
-                );
+    fn a_factor_belongs_to_a_definite_matrix() {
+        let definite = array![[3.0, 1.0], [1.0, 2.0]];
+        // The infinity norms of the matrix and of its inverse are 4 and 4/5.
+        let bound = 4.0 * 0.8 * accumulation_growth(8) * 0.4;
+        for matrix in stored(&definite) {
+            let factor = matrix.factorize(SymmetricAssembly::Mirrored).expect("definite");
+            let gap = factor.solve(&array![1.0, 1.0]).expect("solution") - array![0.2, 0.4];
+            assert!(gap.iter().all(|gap| gap.abs() <= bound), "{gap}");
+        }
+        for indefinite in [array![[1.0, 2.0], [2.0, 1.0]], array![[-1.0, 0.0], [0.0, -1.0]]] {
+            for matrix in stored(&indefinite) {
+                assert!(matrix.factorize(SymmetricAssembly::Mirrored).is_err(), "{indefinite}");
             }
         }
+        // A pivot is judged by its own row: beside 1e16, a 1 is not rounding. The second matrix
+        // has the null vector (2, −1).
+        let scaled = SymmetricMatrix::Dense(array![[1.0e16, 0.0], [0.0, 1.0]]);
+        assert!(scaled.factorize(SymmetricAssembly::Mirrored).is_ok());
+        let singular = SymmetricMatrix::Dense(array![[1.0, 2.0], [2.0, 4.0]]);
+        assert!(singular.factorize(SymmetricAssembly::Mirrored).is_err());
+    }
 
-        // Control: an SPD matrix factors on every storage and every factor
-        // solves it. B = [[3, 1], [1, 2]] has B^{-1} = [[2, -1], [-1, 3]] / 5,
-        // so B x = (1, 1) has the exact solution x = (1/5, 2/5). The forward
-        // error of a Cholesky solve is bounded by kappa_inf(B) times a
-        // Wilkinson growth factor; kappa_inf(B) = ||B||_inf ||B^{-1}||_inf.
-        let spd = array![[3.0_f64, 1.0], [1.0, 2.0]];
-        let rhs = array![1.0_f64, 1.0];
-        let exact = array![0.2_f64, 0.4];
-        let kappa_inf = 4.0 * (4.0 / 5.0);
-        let exact_norm = exact
-            .iter()
-            .fold(0.0_f64, |largest, value| largest.max(value.abs()));
-        let bound = kappa_inf * crate::roundoff::accumulation_growth(4 * spd.nrows()) * exact_norm;
-        for (storage, matrix) in every_storage(&spd).iter().enumerate() {
-            let factor = matrix
-                .factorize(crate::roundoff::SymmetricAssembly::Mirrored)
-                .unwrap_or_else(|error| panic!("storage {storage} refused an SPD matrix: {error}"));
-            let solved = factor.solve(&rhs).expect("SPD solve");
-            let error = (&solved - &exact)
-                .iter()
-                .fold(0.0_f64, |largest, value| largest.max(value.abs()));
-            assert!(
-                error <= bound,
-                "storage {storage}: forward error {error:e} exceeds kappa-derived bound {bound:e}"
-            );
+    #[test]
+    fn both_storages_hold_the_same_matrix() {
+        let full = array![[4.0, 1.0, 0.0], [1.0, 3.0, 0.25], [0.0, 0.25, 2.0]];
+        let beside = array![[1.0, -2.0], [0.5, 4.0], [3.0, 0.0]];
+        for matrix in stored(&full) {
+            assert_eq!((matrix.nrows(), matrix.ncols()), (3, 3));
+            assert_eq!(matrix.to_dense(), full);
+            assert_eq!(matrix.dot(&array![1.0, 2.0, 3.0]), full.dot(&array![1.0, 2.0, 3.0]));
+            assert_eq!(matrix.dot_matrix(&beside), full.dot(&beside));
+            assert_eq!(matrix.left_dot_matrix(&beside.t().to_owned()), beside.t().dot(&full));
+            assert_eq!(matrix.try_to_dense_exact("test").expect("finite"), full);
         }
+        let broken = SymmetricMatrix::Dense(array![[f64::NAN, 0.0], [0.0, 1.0]]);
+        assert!(broken.try_to_dense_exact("some matrix").unwrap_err().contains("some matrix"));
     }
 
-    // ── variant dispatch ──────────────────────────────────────────────────────
-
+    /// `XᵀWX` with weights of both signs, over a dense design and over sparse ones whose Gram
+    /// matrix is full and banded. The available memory decides whether a design with a full Gram
+    /// matrix is written out first, so the two ways must not differ (#2486). The pattern of a
+    /// banded one is kept with the design: an assembly starts from zero all the same.
     #[test]
-    fn as_dense_returns_some_for_dense_variant() {
-        let m = dense2x2();
-        assert!(m.as_dense().is_some());
-        assert!(m.as_sparse().is_none());
-    }
-
-    // ── nrows / ncols ─────────────────────────────────────────────────────────
-
-    #[test]
-    fn nrows_and_ncols_match_inner_array() {
-        let m = dense2x2();
-        assert_eq!(m.nrows(), 2);
-        assert_eq!(m.ncols(), 2);
-    }
-
-    // ── to_dense ──────────────────────────────────────────────────────────────
-
-    #[test]
-    fn to_dense_for_dense_variant_is_clone() {
-        let m = dense2x2();
-        let d = m.to_dense();
-        assert_eq!(d[[0, 0]], 1.0);
-        assert_eq!(d[[0, 1]], 2.0);
-        assert_eq!(d[[1, 1]], 4.0);
-    }
-
-    // ── try_to_dense_exact ────────────────────────────────────────────────────
-
-    #[test]
-    fn try_to_dense_exact_ok_for_square_finite() {
-        let m = dense2x2();
-        assert!(m.try_to_dense_exact("ctx").is_ok());
-    }
-
-    #[test]
-    fn try_to_dense_exact_err_for_nan_entry() {
-        let m = SymmetricMatrix::Dense(array![[f64::NAN, 0.0], [0.0, 1.0]]);
-        let err = m.try_to_dense_exact("nantest").unwrap_err();
-        assert!(
-            err.contains("nantest"),
-            "error should mention context: {err}"
-        );
-    }
-
-    // ── dot ───────────────────────────────────────────────────────────────────
-
-    #[test]
-    fn dot_identity_times_vector_is_vector() {
-        let m = SymmetricMatrix::Dense(ndarray::Array2::eye(3));
-        let x = array![1.0_f64, 2.0, 3.0];
-        let y = m.dot(&x);
-        assert_eq!(y[0], 1.0);
-        assert_eq!(y[1], 2.0);
-        assert_eq!(y[2], 3.0);
-    }
-
-    #[test]
-    fn dot_known_2x2_result() {
-        // A = [[1, 2], [2, 4]], x = [1, 1] → Ax = [3, 6]
-        let m = dense2x2();
-        let x = array![1.0_f64, 1.0];
-        let y = m.dot(&x);
-        assert!((y[0] - 3.0).abs() < 1e-14);
-        assert!((y[1] - 6.0).abs() < 1e-14);
-    }
-
-    #[test]
-    fn raw_symmetric_gram_rejects_smallest_nonfinite_row_before_sparse_assembly() {
-        use faer::sparse::{SparseColMat, Triplet};
-        let sparse = SparseColMat::try_new_from_triplets(
-            3,
-            1,
-            &[
-                Triplet::new(0, 0, 1.0),
-                Triplet::new(1, 0, 2.0),
-                Triplet::new(2, 0, 3.0),
-            ],
-        )
-        .unwrap();
-        let design = DesignMatrix::Sparse(SparseDesignMatrix::new(sparse));
-        let err = xt_diag_x_symmetric(&design, &array![1.0, f64::NAN, f64::INFINITY]).unwrap_err();
-        assert!(err.contains("row 1"), "unexpected diagnostic: {err}");
-    }
-
-    /// The two `XᵀWX` routes inside `xt_diag_x_symmetric` must agree, because
-    /// which one runs is decided by a MEMORY RESERVATION, not by the problem.
-    ///
-    /// `xt_diag_x_symmetric`'s dense-regime arm picks between a densify-then-
-    /// BLAS crossprod and a streaming CSC accumulation on `try_to_dense_governed`
-    /// succeeding. That governor's budget derives from *available host memory*,
-    /// so on a busy machine the same fit can take either branch. Nothing about
-    /// the problem changed — only what else the machine was doing.
-    ///
-    /// That is only safe because the two branches agree, and nothing was
-    /// asserting it. They do agree today (measured bit-identical when this was
-    /// written), so this locks the property in rather than reporting a defect:
-    /// a future blocking change to either kernel that broke it would make
-    /// fitted answers depend on machine load, which is close to impossible to
-    /// diagnose from the outside.
-    #[test]
-    fn both_xtwx_routes_agree_so_the_memory_governor_cannot_change_the_answer() {
-        use crate::faer_ndarray::{fast_xt_diag_x_with_parallelism, pool_parallelism};
-        use faer::sparse::{SparseColMat, Triplet};
-
-        // Dense-regime shape (`4·avg_nnz_row ≥ p`), and wide enough that the
-        // two accumulation orders have room to disagree in the low bits.
-        let (n, p, per_row) = (900_usize, 24_usize, 9_usize);
-        let mut triplets = Vec::new();
-        let mut dense = Array2::<f64>::zeros((n, p));
-        for i in 0..n {
-            for k in 0..per_row {
-                let col = (i * 7 + k * 5) % p;
-                // Mixed magnitudes: a summation-order difference is invisible
-                // when every term is the same size.
-                let value = ((i % 13) as f64 - 6.0) * 0.5 + (k as f64) * 1.7 + 0.25;
-                triplets.push(Triplet::new(i, col, value));
-                dense[[i, col]] += value;
+    fn a_gram_matrix_is_that_of_the_written_out_design() {
+        let value = |i: usize, k: usize| ((i % 13) as f64 - 6.0) * 0.5 + k as f64 * 1.7 + 0.25;
+        let (n, p) = (900, 40);
+        let banded = Array2::from_shape_fn((n, p), |(i, j)| {
+            let lane = (j + p - i % p) % p;
+            if lane < 3 { value(i, lane) } else { 0.0 }
+        });
+        let filled = Array2::from_shape_fn((n, 24), |(i, j)| {
+            if (i * 7 + j * 5) % 24 < 9 { value(i, j) } else { 0.0 }
+        });
+        let first = Array1::from_shape_fn(n, |i| ((i % 11) as f64 - 5.0) * 0.37 + 0.05);
+        let second = Array1::from_shape_fn(n, |i| 1.5 + (i % 3) as f64 * 0.75);
+        for x in [banded, filled] {
+            let gram = |weights: &Array1<f64>| {
+                x.t().dot(&(&x * &weights.view().insert_axis(ndarray::Axis(1))))
+            };
+            let all = sparse(&x, |_, _| true);
+            let near = |got: &Array2<f64>, want: &Array2<f64>| {
+                let largest = want.iter().fold(0.0_f64, |largest, value| largest.max(value.abs()));
+                assert!((got - want).iter().all(|gap| gap.abs() <= 1e-12 * largest));
+            };
+            near(&crate::matrix::gram::streamed_sparse_gram(&all, &first), &gram(&first));
+            for design in
+                [DesignMatrix::from(x.clone()), DesignMatrix::Sparse(SparseDesignMatrix::new(all))]
+            {
+                let of = |weights: &Array1<f64>| {
+                    let weights = FiniteSignedWeightsView::try_from_array(weights).expect("finite");
+                    xt_diag_x_signed(&design, weights).expect("Gram").to_dense()
+                };
+                let once = of(&first);
+                near(&once, &gram(&first));
+                assert_eq!(once, once.t());
+                near(&of(&second), &gram(&second));
+                assert_eq!(of(&first), once);
+                let short = array![1.0];
+                let short = FiniteSignedWeightsView::try_from_array(&short).expect("finite");
+                assert!(xt_diag_x_signed(&design, short).is_err());
             }
         }
-        let sparse = SparseColMat::try_new_from_triplets(n, p, &triplets).expect("design");
-        // Signed weights, as the signed-weight route allows.
-        let w = Array1::from_shape_fn(n, |i| ((i % 11) as f64 - 5.0) * 0.37 + 0.05);
-
-        let via_dense = fast_xt_diag_x_with_parallelism(&dense, &w, pool_parallelism());
-
-        let via_sparse = super::super::gram::streamed_sparse_gram(&sparse, &w);
-
-        let mut worst = 0.0_f64;
-        let mut worst_at = (0, 0);
-        for a in 0..p {
-            for b in 0..p {
-                let scale = via_dense[[a, b]]
-                    .abs()
-                    .max(via_sparse[[a, b]].abs())
-                    .max(1.0);
-                let rel = (via_dense[[a, b]] - via_sparse[[a, b]]).abs() / scale;
-                if rel > worst {
-                    worst = rel;
-                    worst_at = (a, b);
-                }
-            }
-        }
-        // Measured bit-identical (worst == 0.0) on this fixture when written;
-        // the bound is a tolerance rather than bit-equality so a legitimate
-        // blocking change in either kernel does not fail the build. What must
-        // never happen is a difference large enough to move a fit.
-        assert!(
-            worst <= 1e-13,
-            "the two XtWX routes disagree by {worst:.3e} (relative) at [{}, {}]; \
-             the memory governor picks between them, so the fitted answer would \
-             depend on host memory pressure (#2486)",
-            worst_at.0,
-            worst_at.1
-        );
     }
 
-    /// Reusing one design's memoized Hessian pattern must not leak state
-    /// between assemblies.
-    ///
-    /// The symbolic pattern is now built once per design and shared by every
-    /// later `XᵀWX` against it. That is only sound if each assembly starts
-    /// from a zeroed values buffer: if the buffer were shared rather than the
-    /// pattern, the second call would return the SUM of both weightings and
-    /// the third would drift further — a wrong Hessian on every Newton
-    /// iteration after the first. Weights are varied and then repeated so a
-    /// stale-values bug shows up as a changed answer for identical input.
+    /// The defect is the 2-norm of what the symmetric part leaves out: nothing of a symmetric
+    /// matrix, however large, and `d` where one pair of entries differs by `2d`.
     #[test]
-    fn repeated_assemblies_against_one_sparse_design_do_not_accumulate() {
-        use faer::sparse::{SparseColMat, Triplet};
-
-        // Banded, 3 nonzeros per row over 40 columns, so `4·avg_nnz ≥ p` is
-        // false and this takes the genuinely-sparse accumulator arm — the one
-        // that consults the memo.
-        let (n, p) = (200_usize, 40_usize);
-        let mut triplets = Vec::new();
-        let mut dense = Array2::<f64>::zeros((n, p));
-        for i in 0..n {
-            for k in 0..3 {
-                let col = (i + k) % p;
-                let value = 0.5 + ((i * 7 + k * 13) % 11) as f64 * 0.25;
-                triplets.push(Triplet::new(i, col, value));
-                dense[[i, col]] += value;
-            }
-        }
-        let sparse = SparseColMat::try_new_from_triplets(n, p, &triplets).expect("banded design");
-        let design = DesignMatrix::Sparse(SparseDesignMatrix::new(sparse));
-
-        let reference = |w: &Array1<f64>| -> Array2<f64> {
-            let mut out = Array2::<f64>::zeros((p, p));
-            for a in 0..p {
-                for b in 0..p {
-                    out[[a, b]] = (0..n).map(|i| w[i] * dense[[i, a]] * dense[[i, b]]).sum();
-                }
-            }
-            out
+    fn the_defect_is_what_the_symmetric_part_leaves_out() {
+        let d = 1.25e-9;
+        let near = |got: f64, want: f64, scale: f64| {
+            assert!((got - want).abs() <= f64::EPSILON * scale, "{got:e} against {want:e}");
         };
-        let w1 = Array1::from_shape_fn(n, |i| 0.25 + (i % 5) as f64 * 0.5);
-        let w2 = Array1::from_shape_fn(n, |i| 1.5 + (i % 3) as f64 * 0.75);
-
-        // w1, then a DIFFERENT w2, then w1 again: the third result must equal
-        // the first exactly, not merely be close to it.
-        let mut first: Option<Array2<f64>> = None;
-        for (label, w) in [("w1", &w1), ("w2", &w2), ("w1-again", &w1)] {
-            let got = xt_diag_x_symmetric(&design, w)
-                .unwrap_or_else(|e| panic!("{label}: {e}"))
-                .to_dense();
-            let want = reference(w);
-            for a in 0..p {
-                for b in 0..p {
-                    assert!(
-                        (got[[a, b]] - want[[a, b]]).abs() <= 1e-9 * want[[a, b]].abs().max(1.0),
-                        "{label}: XtWX[{a},{b}] = {} but direct sum gives {}",
-                        got[[a, b]],
-                        want[[a, b]]
-                    );
-                }
-            }
-            match first.as_ref() {
-                None => first = Some(got),
-                Some(f) if label == "w1-again" => {
-                    assert_eq!(*f, got, "repeat of w1 changed after w2");
-                }
-                Some(_) => assert_eq!(
-                    label, "w2",
-                    "only the w2 pass may differ from the stored w1 result"
-                ),
-            }
+        for size in [1.0_f64, 1.0e6] {
+            let symmetric = array![[4.0_f64, 1.0, -0.5], [1.0, 3.0, 0.25], [-0.5, 0.25, 2.0]] * size;
+            assert_eq!(symmetrization_defect_2norm(&symmetric).unwrap(), 0.0);
+            let mut skewed = symmetric.clone();
+            skewed[[0, 1]] += d;
+            skewed[[1, 0]] -= d;
+            near(symmetrization_defect_2norm(&skewed).unwrap(), d, size);
+            let left_out = &skewed - &symmetrize(&skewed);
+            near(symmetrization_defect_2norm(&left_out).unwrap(), d, size);
         }
-    }
-
-
-    // ── symmetrization_defect_2norm (#2748) ──────────────────────────────────
-
-    /// An exactly symmetric matrix has no defect: the measurement must read
-    /// zero rather than round-off, or every caller would inherit a floor it
-    /// did not measure.
-    #[test]
-    fn an_exactly_symmetric_matrix_has_no_symmetrization_defect() {
-        let m = array![[4.0_f64, 1.0, -0.5], [1.0, 3.0, 0.25], [-0.5, 0.25, 2.0]];
-        assert_eq!(symmetrization_defect_2norm(&m).unwrap(), 0.0);
-    }
-
-    /// A single injected asymmetry `M[i,j] - M[j,i] = 2d` gives a skew part
-    /// with the single nonzero pair `±d`, whose 2-norm is exactly `|d|`.
-    #[test]
-    fn one_injected_asymmetry_is_recovered_exactly() {
-        let d = 3.5e-8_f64;
-        let mut m = array![[4.0_f64, 1.0, -0.5], [1.0, 3.0, 0.25], [-0.5, 0.25, 2.0]];
-        m[[0, 1]] += d;
-        m[[1, 0]] -= d;
-        let measured = symmetrization_defect_2norm(&m).unwrap();
-        assert!(
-            (measured - d).abs() <= 8.0 * f64::EPSILON * d.max(1.0),
-            "expected {d:.17e}, measured {measured:.17e}"
-        );
-    }
-
-    /// It measures the SKEW part and nothing else: adding an arbitrary
-    /// symmetric matrix, however large, cannot move it. That is what makes the
-    /// quantity a certified lower bound on the assembly error rather than a
-    /// norm of the matrix.
-    #[test]
-    fn a_symmetric_perturbation_however_large_does_not_move_the_defect() {
-        let d = 1.25e-9_f64;
-        let mut m = array![[4.0_f64, 1.0, -0.5], [1.0, 3.0, 0.25], [-0.5, 0.25, 2.0]];
-        m[[0, 2]] += d;
-        m[[2, 0]] -= d;
-        let baseline = symmetrization_defect_2norm(&m).unwrap();
-        let symmetric = array![
-            [1.0e6_f64, -2.0e5, 3.0e5],
-            [-2.0e5, 7.0e5, 1.0e5],
-            [3.0e5, 1.0e5, 5.0e5]
-        ];
-        let perturbed = &m + &symmetric;
-        let measured = symmetrization_defect_2norm(&perturbed).unwrap();
-        assert!(
-            (measured - baseline).abs() <= 8.0 * f64::EPSILON * 1.0e6,
-            "a symmetric addition moved the skew measurement from {baseline:.17e} to \
-             {measured:.17e}"
-        );
-    }
-
-    /// The defect is exactly what `symmetrize_in_place` discards, stated as an
-    /// identity between the two functions rather than asserted separately.
-    #[test]
-    fn the_defect_is_exactly_what_symmetrize_in_place_removes() {
-        let m = array![
-            [4.0_f64, 1.0 + 1.0e-7, -0.5],
-            [1.0, 3.0, 0.25 - 4.0e-8],
-            [-0.5 + 2.0e-8, 0.25, 2.0]
-        ];
-        let defect = symmetrization_defect_2norm(&m).unwrap();
-        let mut symmetrized = m.clone();
-        symmetrize_in_place(&mut symmetrized);
-        let discarded = &m - &symmetrized;
-        // `discarded` IS the skew part `K` already, and for a skew `K` the
-        // measurement returns `||(K - K')/2||_2 = ||K||_2` — so re-measuring the
-        // discarded part must reproduce the reported defect exactly.
-        let reported = symmetrization_defect_2norm(&discarded).unwrap();
-        assert!(
-            (reported - defect).abs() <= 8.0 * f64::EPSILON * defect.max(1.0),
-            "the discarded part measures {reported:.17e} against the reported {defect:.17e}"
-        );
-        assert!(defect > 0.0, "this fixture is asymmetric by construction");
-    }
-
-    /// The defect is measured whatever its size, although the square of one of these entries
-    /// overflows and that of the other underflows. An input that has none is refused: read as
-    /// zero, it would say that the assembly is exact.
-    #[test]
-    fn the_defect_is_measured_at_every_size_or_refused() {
+        // The square of the first entry overflows and that of the second underflows.
         for size in [1.0e200_f64, 1.0e-200] {
-            let skew = array![[1.0_f64, size], [-size, 1.0]];
-            let measured = symmetrization_defect_2norm(&skew).unwrap();
-            assert!((measured / size - 1.0).abs() <= 8.0 * f64::EPSILON, "{measured:e} for {size:e}");
+            let skewed = array![[1.0_f64, size], [-size, 1.0]];
+            near(symmetrization_defect_2norm(&skewed).unwrap() / size, 1.0, 8.0);
         }
-        let rectangular = array![[1.0_f64, 2.0, 3.0], [4.0, 5.0, 6.0]];
-        assert!(symmetrization_defect_2norm(&rectangular).is_err());
-        let non_finite = array![[1.0_f64, f64::NAN], [0.0, 1.0]];
-        assert!(symmetrization_defect_2norm(&non_finite).is_err());
-    }
-
-    #[test]
-    fn xt_diag_x_symmetric_matches_dense_reference_for_spd_weights() {
-        let x = array![
-            [1.0, 2.0, -1.0],
-            [0.0, -3.0, 2.0],
-            [4.0, 1.0, 0.5],
-            [2.0, -2.0, 3.0]
-        ];
-        let w = array![0.2, 1.5, 0.7, 2.1];
-        let design = DesignMatrix::Dense(DenseDesignMatrix::from(x.clone()));
-        let got = xt_diag_x_symmetric(&design, &w)
-            .expect("xt_diag_x_symmetric should assemble X^T W X for SPD weights")
-            .to_dense();
-        let wx =
-            ndarray::Array2::from_shape_fn((x.nrows(), x.ncols()), |(i, j)| w[i] * x[[i, j]]);
-        let expected = x.t().dot(&wx);
-
-        let mut max_sym_err: f64 = 0.0;
-        let mut max_ref_err: f64 = 0.0;
-        for i in 0..got.nrows() {
-            for j in 0..got.ncols() {
-                max_sym_err = max_sym_err.max((got[[i, j]] - got[[j, i]]).abs());
-                max_ref_err = max_ref_err.max((got[[i, j]] - expected[[i, j]]).abs());
-            }
-        }
-        assert!(
-            max_sym_err <= 1e-12 && max_ref_err <= 1e-9,
-            "xt_diag_x_symmetric should be symmetric to machine precision and match dense reference within 1e-9"
-        );
-    }
-
-    #[test]
-    fn matrix_error_conditions_surface_through_public_apis() {
-        let x = array![[1.0, 2.0], [3.0, 4.0]];
-        let design = DesignMatrix::Dense(DenseDesignMatrix::from(x));
-        let bad_w = array![1.0];
-        let err = xt_diag_x_symmetric(&design, &bad_w).expect_err("row mismatch must be rejected");
-        assert!(
-            err.contains("row mismatch"),
-            "dimension mismatch should surface as an explicit row-mismatch error message"
-        );
+        assert!(symmetrization_defect_2norm(&array![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]).is_err());
+        assert!(symmetrization_defect_2norm(&array![[1.0, f64::NAN], [0.0, 1.0]]).is_err());
     }
 }

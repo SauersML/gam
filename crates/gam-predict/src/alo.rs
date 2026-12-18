@@ -18,7 +18,7 @@ use gam_models::survival::predict::{
     resolve_termspec_for_prediction,
 };
 use gam_models::transformation_normal::ctn_row_nll_derivatives;
-use gam_problem::{EstimationError, Gauge, ResponseFamily};
+use gam_problem::{EstimationError, Gauge};
 use gam_solve::inference::alo::{
     AloPosterior, AloRowGeometry, MultiBlockAloDiagnostics, MultiBlockAloInput,
     compute_multiblock_alo,
@@ -489,13 +489,12 @@ fn compute_saved_standard_alo(
             prior.to_owned()
         }
     };
-    let [score, curvature, expected] =
-        gam_solve::pirls::row_likelihood_derivatives(response, &eta, weights.view(), &likelihood)?;
+    let rows = gam_solve::pirls::likelihood_rows(response, &eta, weights.view(), &likelihood)?;
     let coordinates = vec![coordinate("eta", &input.design, &(0..beta.len()))];
     let mut alo = multicoordinate_alo(model, eta.len(), coordinates, |row| {
         Ok(AloRowGeometry {
-            nll_score: arr1(&[score[row]]),
-            observed_hessian: arr2(&[[curvature[row]]]),
+            nll_score: arr1(&[-rows.score[row]]),
+            observed_hessian: arr2(&[[rows.observed[0][row]]]),
             coordinate_values: arr1(&[eta[row]]),
         })
     })?;
@@ -505,7 +504,7 @@ fn compute_saved_standard_alo(
     for (row, variance) in diagnostics.predictive_variance.iter_mut().enumerate() {
         *variance *= scale;
         let deletion = diagnostics.eta_tilde[row][0] - eta[row];
-        diagnostics.cook_distance[row] = expected[row] / scale * deletion * deletion;
+        diagnostics.cook_distance[row] = rows.expected[row] / scale * deletion * deletion;
     }
     Ok(alo)
 }
@@ -655,18 +654,6 @@ fn compute_binomial_location_scale_alo(
     })
 }
 
-fn dispersion_kind(response: &ResponseFamily) -> Result<DispersionFamilyKind, EstimationError> {
-    match response {
-        ResponseFamily::NegativeBinomial { .. } => Ok(DispersionFamilyKind::NegativeBinomial),
-        ResponseFamily::Gamma => Ok(DispersionFamilyKind::Gamma),
-        ResponseFamily::Beta { .. } => Ok(DispersionFamilyKind::Beta),
-        ResponseFamily::Tweedie { p } => Ok(DispersionFamilyKind::Tweedie { p: *p }),
-        response => Err(invalid(format!(
-            "saved dispersion location-scale ALO cannot replay response family {response:?}"
-        ))),
-    }
-}
-
 fn compute_dispersion_location_scale_alo(
     model: &FittedModel,
     input: &PredictInput,
@@ -680,7 +667,12 @@ fn compute_dispersion_location_scale_alo(
     })?;
     let eta_mean = input.design.dot(&beta_mean) + &input.offset;
     let (secondary_design, eta_dispersion) = secondary_index(input, &beta_dispersion)?;
-    let kind = dispersion_kind(&model.payload().family_state.likelihood().response)?;
+    let response = model.payload().family_state.likelihood().response;
+    let kind = DispersionFamilyKind::of_response(&response).ok_or_else(|| {
+        invalid(format!(
+            "saved dispersion location-scale ALO cannot replay response family {response:?}"
+        ))
+    })?;
     let coordinates = location_scale_coordinates(
         ("mean", &input.design),
         ("log-precision", secondary_design),
