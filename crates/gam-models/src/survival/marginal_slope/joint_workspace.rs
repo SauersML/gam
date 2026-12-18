@@ -100,6 +100,19 @@ impl ExactNewtonJointHessianWorkspace for SurvivalMarginalSlopeExactNewtonJointH
             .pair_terms(axes, &self.options)?;
         Ok(terms.map(|(_, _, hessian)| hessian))
     }
+
+    fn projected_second_correction_traces(
+        &self,
+        factor: &Array2<f64>,
+        second_modes: &Array2<f64>,
+        directions: &Array2<f64>,
+        pairs: &[(usize, usize)],
+    ) -> Result<Option<Array1<f64>>, String> {
+        self.family
+            .row_composition(&self.block_states)?
+            .second_correction_traces(factor, second_modes, directions, pairs, &self.options)
+            .map(Some)
+    }
 }
 
 impl SurvivalMarginalSlopePsiWorkspace {
