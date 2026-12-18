@@ -108,3 +108,44 @@ fn gaussian_rows_carry_the_variance_they_are_given() {
     close(given.score[0], profiled.score[0] / 4.0);
     close(given.observed[0][0], profiled.observed[0][0] / 4.0);
 }
+
+/// A weight of zero takes a row out: nobody reads its response. A row that counts needs one.
+#[test]
+fn a_row_without_weight_is_not_read() {
+    let likelihood = GlmLikelihoodSpec::canonical(LikelihoodSpec::gaussian_identity());
+    let out = rows(&likelihood, f64::NAN, 0.4, 0.0);
+    assert_eq!([out.log_likelihood, out.score[0], out.expected[0], out.observed[0][0]], [0.0; 4]);
+    assert_eq!(out.response[0], 0.4);
+    let one = |value: f64| Array1::from_elem(1, value);
+    let refused = |y: f64, weight: f64| {
+        likelihood_rows(one(y).view(), &one(0.4), one(weight).view(), &likelihood).is_err()
+    };
+    assert!(refused(f64::NAN, 1.0) && refused(1.0, -1.0) && refused(1.0, f64::NAN));
+}
+
+/// A tiny weight and a huge mean, or the other way round, balance before either is judged.
+#[test]
+fn log_link_rows_weigh_their_tails_before_they_leave_the_range() {
+    let poisson = GlmLikelihoodSpec::canonical(LikelihoodSpec::poisson_log());
+    let poisson = rows(&poisson, 0.0, 700.0, 1e-300);
+    assert!(poisson.expected[0] > 1.0 && poisson.score[0] < -1.0);
+    let gamma = GlmLikelihoodSpec::canonical(LikelihoodSpec::gamma_log());
+    let gamma = rows(&gamma, 1.0, -700.0, 1e-300);
+    assert!(gamma.observed[0][0] > 1.0 && gamma.score[0] > 1.0);
+}
+
+/// The reciprocal links end at zero, and the inner solver shortens a step that leaves them.
+#[test]
+fn a_reciprocal_link_names_its_domain() {
+    for (response, link) in [
+        (ResponseFamily::Gamma, StandardLink::Inverse),
+        (ResponseFamily::InverseGaussian, StandardLink::InverseSquared),
+    ] {
+        let likelihood = GlmLikelihoodSpec::canonical(LikelihoodSpec::new(response, InverseLink::Standard(link)));
+        for eta in [0.0, -0.3] {
+            let one = |value: f64| Array1::from_elem(1, value);
+            let refusal = likelihood_rows(one(2.0).view(), &one(eta), one(1.0).view(), &likelihood);
+            assert!(matches!(refusal, Err(EstimationError::InverseLinkDomainViolation { .. })));
+        }
+    }
+}

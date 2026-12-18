@@ -178,43 +178,6 @@ pub(crate) fn bernoulli_row_from_jet(
     })
 }
 
-/// The reciprocal-power link carried by `inverse_link`, with its exponent `a`
-/// in `μ = η^(−a)` (the inverse link `a = 1`, the inverse-squared link
-/// `a = ½`), or `None` for every other link.
-#[inline]
-pub fn reciprocal_power_link(inverse_link: &InverseLink) -> Option<(StandardLink, f64)> {
-    match inverse_link {
-        InverseLink::Standard(StandardLink::Inverse) => Some((StandardLink::Inverse, 1.0)),
-        InverseLink::Standard(StandardLink::InverseSquared) => {
-            Some((StandardLink::InverseSquared, 0.5))
-        }
-        _ => None,
-    }
-}
-
-/// A reciprocal-power link is defined only on `η > 0` (where `μ > 0`).
-///
-/// Outside it the row reports [`EstimationError::InverseLinkDomainViolation`].
-/// The inner solver classifies that error as an infeasible trial step
-/// (`is_lm_retriable_candidate_error`) and damps the step — step-halving back
-/// to feasibility — instead of projecting `η` or flooring `μ`, so every
-/// accepted iterate evaluates the exact likelihood.
-#[inline]
-pub fn require_reciprocal_link_domain(
-    link: StandardLink,
-    eta: f64,
-) -> Result<(), EstimationError> {
-    if eta.is_finite() && eta > 0.0 {
-        return Ok(());
-    }
-    Err(EstimationError::InverseLinkDomainViolation {
-        link: link.name(),
-        eta,
-        lower: 0.0,
-        upper: f64::MAX,
-    })
-}
-
 #[inline]
 pub(crate) fn valid_negbin_theta(theta: f64) -> bool {
     theta.is_finite() && theta > 0.0
