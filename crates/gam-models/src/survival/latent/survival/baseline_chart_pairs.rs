@@ -7,7 +7,7 @@
 //! `φ_i = ∂ℓ_i/∂ln m`.
 
 use super::*;
-use crate::survival::construction::LatentSurvivalOffsetGeometry;
+use crate::survival::construction::SurvivalBaselineOffsetGeometry;
 
 /// Which axes of a chart pair move the offsets.
 enum ChartPair {
@@ -19,11 +19,11 @@ enum ChartPair {
     Offsets,
 }
 
-fn is_scale_axis(rows: &LatentSurvivalOffsetGeometry, axis: usize) -> bool {
+fn is_scale_axis(rows: &SurvivalBaselineOffsetGeometry, axis: usize) -> bool {
     rows.unloaded.as_ref().is_some_and(|unloaded| unloaded.axis == axis)
 }
 
-fn chart_pair(rows: &LatentSurvivalOffsetGeometry, axis_i: usize, axis_j: usize) -> ChartPair {
+fn chart_pair(rows: &SurvivalBaselineOffsetGeometry, axis_i: usize, axis_j: usize) -> ChartPair {
     match (is_scale_axis(rows, axis_i), is_scale_axis(rows, axis_j)) {
         (true, true) => ChartPair::Scale,
         (true, false) => ChartPair::ScaleAndOffset(axis_j),
@@ -36,38 +36,38 @@ pub(super) trait LatentChartPasses: LatentRowFamily {
     /// Refuses a chart without one of `axes`, or one realized over other rows.
     fn require_chart_axes(
         &self,
-        rows: &LatentSurvivalOffsetGeometry,
+        rows: &SurvivalBaselineOffsetGeometry,
         axes: &[usize],
     ) -> Result<(), String> {
         let (n, dim) = (self.row_weights().len(), rows.theta.len());
         if axes.iter().all(|&axis| axis < dim)
-            && rows.offset_exit_theta.dim() == (n, dim)
-            && rows.offset_exit_theta_theta.dim() == (n, dim, dim)
+            && rows.offset_exit_theta_first.dim() == (n, dim)
+            && rows.offset_exit_theta_second.dim() == (n, dim, dim)
         {
             return Ok(());
         }
         Err(format!(
             "latent {} baseline chart axes {axes:?} are outside a {dim}-coordinate chart with first partials {:?} and second partials {:?} for {n} observations",
             Self::LABEL,
-            rows.offset_exit_theta.dim(),
-            rows.offset_exit_theta_theta.dim(),
+            rows.offset_exit_theta_first.dim(),
+            rows.offset_exit_theta_second.dim(),
         ))
     }
 
     /// `d_a`, over the primaries this family's time designs move.
     fn chart_direction(
         &self,
-        rows: &LatentSurvivalOffsetGeometry,
+        rows: &SurvivalBaselineOffsetGeometry,
         row: usize,
         axis: usize,
     ) -> Array1<f64> {
         let mut direction = Array1::<f64>::zeros(LATENT_SURVIVAL_PRIMARY_DIM);
         for (primary, _) in self.time_designs() {
             direction[primary] = match primary {
-                LATENT_SURVIVAL_PRIMARY_Q_ENTRY => &rows.offset_entry_theta,
-                LATENT_SURVIVAL_PRIMARY_Q_EXIT => &rows.offset_exit_theta,
-                LATENT_SURVIVAL_PRIMARY_QDOT_EXIT => &rows.derivative_offset_exit_theta,
-                _ => &rows.offset_right_theta,
+                LATENT_SURVIVAL_PRIMARY_Q_ENTRY => &rows.offset_entry_theta_first,
+                LATENT_SURVIVAL_PRIMARY_Q_EXIT => &rows.offset_exit_theta_first,
+                LATENT_SURVIVAL_PRIMARY_QDOT_EXIT => &rows.derivative_offset_exit_theta_first,
+                _ => &rows.offset_right_theta_first,
             }[[row, axis]];
         }
         direction
@@ -76,7 +76,7 @@ pub(super) trait LatentChartPasses: LatentRowFamily {
     /// `d_ab`, over the same primaries.
     fn chart_second_direction(
         &self,
-        rows: &LatentSurvivalOffsetGeometry,
+        rows: &SurvivalBaselineOffsetGeometry,
         row: usize,
         axis_a: usize,
         axis_b: usize,
@@ -84,10 +84,10 @@ pub(super) trait LatentChartPasses: LatentRowFamily {
         let mut direction = Array1::<f64>::zeros(LATENT_SURVIVAL_PRIMARY_DIM);
         for (primary, _) in self.time_designs() {
             direction[primary] = match primary {
-                LATENT_SURVIVAL_PRIMARY_Q_ENTRY => &rows.offset_entry_theta_theta,
-                LATENT_SURVIVAL_PRIMARY_Q_EXIT => &rows.offset_exit_theta_theta,
-                LATENT_SURVIVAL_PRIMARY_QDOT_EXIT => &rows.derivative_offset_exit_theta_theta,
-                _ => &rows.offset_right_theta_theta,
+                LATENT_SURVIVAL_PRIMARY_Q_ENTRY => &rows.offset_entry_theta_second,
+                LATENT_SURVIVAL_PRIMARY_Q_EXIT => &rows.offset_exit_theta_second,
+                LATENT_SURVIVAL_PRIMARY_QDOT_EXIT => &rows.derivative_offset_exit_theta_second,
+                _ => &rows.offset_right_theta_second,
             }[[row, axis_a, axis_b]];
         }
         direction
@@ -106,7 +106,7 @@ pub(super) trait LatentChartPasses: LatentRowFamily {
     fn baseline_theta_psi_terms_dense(
         &self,
         block_states: &[ParameterBlockState],
-        rows: &LatentSurvivalOffsetGeometry,
+        rows: &SurvivalBaselineOffsetGeometry,
         axis: usize,
     ) -> Result<gam_problem::ExactNewtonJointPsiTerms, String> {
         self.require_chart_axes(rows, &[axis])?;
@@ -136,7 +136,7 @@ pub(super) trait LatentChartPasses: LatentRowFamily {
     fn baseline_theta_hessian_directional_derivative_dense(
         &self,
         block_states: &[ParameterBlockState],
-        rows: &LatentSurvivalOffsetGeometry,
+        rows: &SurvivalBaselineOffsetGeometry,
         axis: usize,
         d_beta_flat: &Array1<f64>,
     ) -> Result<Array2<f64>, String> {
@@ -167,7 +167,7 @@ pub(super) trait LatentChartPasses: LatentRowFamily {
     fn baseline_theta_psisecond_order_terms_dense(
         &self,
         block_states: &[ParameterBlockState],
-        rows: &LatentSurvivalOffsetGeometry,
+        rows: &SurvivalBaselineOffsetGeometry,
         axis_i: usize,
         axis_j: usize,
     ) -> Result<gam_problem::ExactNewtonJointPsiSecondOrderTerms, String> {
@@ -227,7 +227,7 @@ pub(super) trait LatentChartPasses: LatentRowFamily {
     fn baseline_theta_psisecond_order_hessian_axes_dense(
         &self,
         block_states: &[ParameterBlockState],
-        rows: &LatentSurvivalOffsetGeometry,
+        rows: &SurvivalBaselineOffsetGeometry,
         axis_i: usize,
         axis_j: usize,
     ) -> Result<Vec<Array2<f64>>, String> {
@@ -269,7 +269,7 @@ pub(super) trait LatentChartPasses: LatentRowFamily {
     fn baseline_theta_psihessian_second_directional_axes_dense(
         &self,
         block_states: &[ParameterBlockState],
-        rows: &LatentSurvivalOffsetGeometry,
+        rows: &SurvivalBaselineOffsetGeometry,
         axis: usize,
         d_beta_flat: &Array1<f64>,
     ) -> Result<Vec<Array2<f64>>, String> {
