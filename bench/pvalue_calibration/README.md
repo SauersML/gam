@@ -5,7 +5,7 @@ draws a seeded grid of datasets, fits each one, and reads the p-value of one
 tested term. It does this under the term's null hypothesis and under a matched
 local alternative, and fits pyGAM to the same data wherever pyGAM has a
 counterpart. [p-values and their calibration](../../docs/pvalues.md) explains
-what each p-value tests and shows the table this harness generates.
+what each p-value tests and shows a short form of this harness's report.
 
 A cell is `(family, n, null)`:
 
