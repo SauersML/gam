@@ -4,9 +4,9 @@ use super::*;
 use crate::inference::model_payload_builders::standard_fit_comparable_reml_score;
 use gam_linalg::matrix::{DesignMatrix, LinearOperator};
 use gam_problem::FailureCategory;
-use gam_runtime::resource::ResourcePolicy;
+use gam_runtime::resource::MemoryGovernor;
 use gam_solve::rho_optimizer::OuterCriterionCertificate;
-use gam_terms::smooth::{AdaptiveResolution, NeededSizes, ScoredSize};
+use gam_terms::smooth::{AdaptiveResolution, LoneSmooth, NeededSizes, ScoredSize};
 use rayon::prelude::*;
 
 /// Grow every formula-default smooth basis while the converged fits' own
@@ -27,10 +27,11 @@ use rayon::prelude::*;
 ///   same penalty order (checked on the realized, frozen knots and centers,
 ///   not on the request), so the evidence difference is a Bayes factor between
 ///   two smoothing priors on nested spaces rather than a difference of two
-///   unrelated improper-prior normalizers. The penalties of a tensor are integrals
-///   of the surface, whatever its knots, so its two sizes have priors of one kind without
-///   being nested: they only have to cover the same ranges with the same penalties and
-///   null space ([`gam_terms::smooth::realized_basis_nests`]);
+///   unrelated improper-prior normalizers. The penalties of a curve or a tensor are integrals
+///   of the curve or surface, whatever its knots, so its two sizes have priors of one kind
+///   without being nested: they only have to cover the same ranges with the same penalties and
+///   null space ([`gam_terms::smooth::realized_basis_nests`]). So a curve on the fullest
+///   intervals can change to fewer even knots;
 /// * the candidate's ceiling lies below the incumbent's floor
 ///   ([`CriterionBounds`]), both at the scale that the rows show
 ///   ([`certified_gain`]); a difference inside their errors is not evidence
@@ -236,9 +237,9 @@ fn certified_refinement(
                     None,
                 ));
             };
-            // Evidence is compared only between truly nested bases. A realized
+            // Evidence is compared only where `realized_basis_nests` allows it. A realized
             // refinement that is not nested (farthest-point tie orbits capped
-            // differently, a knot that moved) is never compared, and its terms
+            // differently, a range that moved) is never compared, and its terms
             // are closed: there is no valid evidence statement about them.
             let not_nested =
                 non_nested_refinements(current_standard, candidate_standard, &attempt)?;
@@ -283,16 +284,16 @@ fn certified_refinement(
 /// a test as without it, and planes and bowls had a quarter of the refits.
 const REFIT_LEVEL: f64 = 0.3;
 
-/// The design of the level and of smooth `term` with this `basis` at `size`, without the model's
-/// other terms. Its kernel has the length that `result` learned for it. `None` where the data do
-/// not carry it.
-fn smooth_alone(
+/// The model of the level and of smooth `term` with this `basis` at `size`, without the other
+/// terms. Its kernel has the length that `result` learned for it. `None` where the data do not
+/// carry it.
+fn model_alone(
     result: &StandardFitResult,
     basis: &gam_terms::smooth::SmoothBasisSpec,
     term: usize,
     data: &Dataset,
     size: &AdaptiveResolution,
-) -> Option<gam_terms::smooth::TermCollectionDesign> {
+) -> Option<TermCollectionSpec> {
     let values = data.values.view();
     let mut basis = basis.clone();
     gam_terms::smooth::apply_adaptive_resolution(&mut basis, values, size).ok()?;
@@ -309,7 +310,19 @@ fn smooth_alone(
     if let Some(length) = result.learned_length(term) {
         gam_terms::smooth::set_spatial_length_scale(&mut alone, 0, length).ok()?;
     }
-    gam_terms::smooth::build_term_collection_design(values, &alone).ok()
+    Some(alone)
+}
+
+/// The design of [`model_alone`].
+fn smooth_alone(
+    result: &StandardFitResult,
+    basis: &gam_terms::smooth::SmoothBasisSpec,
+    term: usize,
+    data: &Dataset,
+    size: &AdaptiveResolution,
+) -> Option<gam_terms::smooth::TermCollectionDesign> {
+    let alone = model_alone(result, basis, term, data, size)?;
+    gam_terms::smooth::build_term_collection_design(data.values.view(), &alone).ok()
 }
 
 /// The margins of tensor smooth `term` to split, out of those that `all` splits: `None` where the
@@ -479,7 +492,7 @@ fn needed_sizes(
     data: &Dataset,
     limit: &AdaptiveResolution,
     working: &gam_terms::smooth::WorkingData<'_>,
-    alone: impl Fn(&AdaptiveResolution) -> Option<gam_terms::smooth::TermCollectionDesign>,
+    alone: impl Fn(&AdaptiveResolution) -> Option<LoneSmooth>,
     larger: impl Fn(&AdaptiveResolution) -> Option<AdaptiveResolution>,
 ) -> Result<Option<NeededSizes>, gam_terms::basis::BasisError> {
     if let AdaptiveResolution::InternalKnots(limit) = limit {
@@ -497,7 +510,7 @@ fn needed_sizes(
     let mut scores = Vec::new();
     while let Some(size) = next.filter(|_| asks_for_a_larger_size(&scores)) {
         let score = match alone(&size) {
-            Some(design) => gam_terms::smooth::smooth_score(&design, working)?,
+            Some(smooth) => gam_terms::smooth::smooth_score(&smooth, working)?,
             None => None,
         };
         let Some(score) = score else {
@@ -890,7 +903,7 @@ fn spare_design_rank(result: &StandardFitResult, data: &Dataset) -> usize {
 }
 
 fn widest_dense_hessian() -> usize {
-    let bytes = ResourcePolicy::default_library().max_single_materialization_bytes;
+    let bytes = MemoryGovernor::global().single_materialization_cap_bytes();
     (bytes / size_of::<f64>()).isqrt()
 }
 
@@ -949,7 +962,10 @@ fn open_term(
         gam_terms::smooth::adaptive_resolution_width(basis, values, resolution)
     };
     let limit = match (&current, &support) {
-        (AdaptiveResolution::InternalKnots(now), AdaptiveResolution::InternalKnots(most)) => {
+        (
+            AdaptiveResolution::InternalKnots(now) | AdaptiveResolution::EvenKnots(now),
+            AdaptiveResolution::InternalKnots(most),
+        ) => {
             // A knot adds a coefficient to the curve of every group of an `fs` smooth.
             let more = width(&AdaptiveResolution::InternalKnots(now + 1));
             let each = more.saturating_sub(width(&current)).max(1);
@@ -957,7 +973,10 @@ fn open_term(
         }
         _ => support.clone(),
     };
-    let alone = |size: &AdaptiveResolution| smooth_alone(result, basis, term_index, data, size);
+    let alone = |size: &AdaptiveResolution| {
+        let model = model_alone(result, basis, term_index, data, size)?;
+        LoneSmooth::build(values, &model).ok()
+    };
     let larger = |size: &AdaptiveResolution| {
         let spare = (spare_rank + width(&current)).saturating_sub(width(size));
         chain_proposal(size, &support, directions, spare, width).map(|(size, _)| size)
@@ -1149,11 +1168,11 @@ fn adaptive_refinements(
 mod adaptive_spatial_resolution_tests {
     use super::{
         AdaptiveRefinement, AdaptiveResolution, Dataset, FitConfig, FitResult, FormulaFitResult,
-        HALF_A_SPLIT, OuterCriterionCertificate, ScoredSize, StandardFitResult,
+        HALF_A_SPLIT, LoneSmooth, OuterCriterionCertificate, ScoredSize, StandardFitResult,
         adaptive_refinements, asks_for_a_larger_size, certified_gain, chain_proposal, complete_fit,
         criterion_bounds, excess_scale, fit_criterion_bounds, fit_once, joint_refinement_prefix,
-        partial_response, refit_start, sizes_within, smooth_alone, standard_result, working_data,
-        working_scale,
+        model_alone, partial_response, refit_start, sizes_within, smooth_alone, standard_result,
+        working_data, working_scale,
     };
     use csv::StringRecord;
     use gam_solve::rho_optimizer::{
@@ -1162,7 +1181,7 @@ mod adaptive_spatial_resolution_tests {
 
     fn width(resolution: &AdaptiveResolution) -> usize {
         match resolution {
-            AdaptiveResolution::InternalKnots(k) => k + 4,
+            AdaptiveResolution::InternalKnots(k) | AdaptiveResolution::EvenKnots(k) => k + 4,
             AdaptiveResolution::Centers(c) | AdaptiveResolution::PeriodicBasis(c) => *c,
             AdaptiveResolution::HarmonicDegree(l) => l * (l + 2),
             AdaptiveResolution::TensorIntervals(m) => m.iter().map(|m| m + 1).product(),
@@ -1205,10 +1224,7 @@ mod adaptive_spatial_resolution_tests {
             let found = adaptive_refinements(fit, &data, &mut [open], &mut Vec::new());
             found.expect("a matching term list").pop()
         };
-        let knots = |resolution: &AdaptiveResolution| match resolution {
-            AdaptiveResolution::InternalKnots(knots) => *knots,
-            _ => 0,
-        };
+        let knots = |resolution: &AdaptiveResolution| resolution.scalar().unwrap_or(0);
         let first = ask(usize::MAX).expect("the tone needs a larger basis");
         let (current, declined) = (knots(&first.current), knots(&first.proposed));
         let next_level = gam_terms::basis::refined_internal_knots(current);
@@ -1375,8 +1391,9 @@ mod adaptive_spatial_resolution_tests {
             .expect("an open B-spline");
         assert!(banded.sizes.len() > 1, "{banded:?}");
         let realized = |size: &ScoredSize| {
-            let design = smooth_alone(fit, basis, 0, &data, &size.resolution).expect("a design");
-            let score = gam_terms::smooth::smooth_score(&design, &working).expect("finite rows");
+            let model = model_alone(fit, basis, 0, &data, &size.resolution).expect("a model");
+            let alone = LoneSmooth::build(values, &model).expect("a smooth");
+            let score = gam_terms::smooth::smooth_score(&alone, &working).expect("finite rows");
             score.expect("one shape penalty")
         };
         let needed = realized(&banded.sizes[banded.sizes.len() - 1]);
@@ -1653,10 +1670,62 @@ mod adaptive_spatial_resolution_tests {
             let working = working_data(fit, &response).expect("working data");
             let basis = fit.adaptive_bases[0].as_ref().expect("a default size");
             let size = gam_terms::smooth::adaptive_resolution_of(basis).expect("a size");
-            let design = smooth_alone(fit, basis, 0, &data, &size).expect("a design");
-            let score = gam_terms::smooth::smooth_score(&design, &working).expect("finite rows");
+            let model = model_alone(fit, basis, 0, &data, &size).expect("a model");
+            let alone = LoneSmooth::build(data.values.view(), &model).expect("a smooth");
+            let score = gam_terms::smooth::smooth_score(&alone, &working).expect("finite rows");
             assert_eq!(score.is_some(), scored, "{method}: {score:?}");
         }
+    }
+
+    /// A model gives a smooth other coefficients, orthogonal to the constant and scaled by the
+    /// rows. The functions stay, and so does the score. Two of these smooths make the constant
+    /// themselves, the others stand beside it. With 600 functions the matrices are badly
+    /// conditioned: a penalized function that rounding takes for a free one changes the value, and
+    /// a failed factorization leaves no score.
+    #[test]
+    fn a_score_does_not_depend_on_the_coefficients() {
+        let noise = |i: f64| if i % 2.0 == 0.0 { 0.3 } else { -0.3 };
+        let wave = |x: f64, z: f64| (std::f64::consts::TAU * 2.0 * x).sin() * (3.0 * z).cos();
+        let mut apart = Vec::new();
+        for formula in [
+            "y ~ s(x, z, bs=tps)",
+            "y ~ duchon(x, z)",
+            "y ~ sphere(x, z, method=sobolev, radians=true)",
+            "y ~ curv(x, z, kappa=1)",
+            "y ~ cyclic(x, period=1, origin=0)",
+        ] {
+            let (data, outcome) = fitted(formula, None, noise, wave);
+            let fit = standard_result(&outcome).expect("a standard fit");
+            let (response, _) = partial_response(fit, 0).expect("a working response");
+            let working = working_data(fit, &response).expect("working data");
+            let basis = fit.adaptive_bases[0].as_ref().expect("a default size");
+            let start = gam_terms::smooth::adaptive_resolution_of(basis).expect("a size");
+            let large = match start {
+                AdaptiveResolution::PeriodicBasis(_) => AdaptiveResolution::PeriodicBasis(600),
+                _ => AdaptiveResolution::Centers(600),
+            };
+            for size in [start, large] {
+                let model = model_alone(fit, basis, 0, &data, &size).expect("a model");
+                let alone = LoneSmooth::build(data.values.view(), &model).expect("a smooth");
+                let design = smooth_alone(fit, basis, 0, &data, &size).expect("a design");
+                let mut placed = alone.clone();
+                placed.smooth.design = design.smooth.term_designs[0].clone();
+                placed.smooth.active_penalties = design.smooth.terms[0].active_penalties.clone();
+                let scores = [&alone, &placed].map(|smooth| {
+                    gam_terms::smooth::smooth_score(smooth, &working).expect("finite rows")
+                });
+                let same = matches!(&scores, [Some(own), Some(placed)] if {
+                    let near = 1e-6 + 4.0 * own.resolution.max(placed.resolution);
+                    (own.value - placed.value).abs() < near
+                        && (own.edf - placed.edf).abs() < 1e-3
+                        && (own.log_strength - placed.log_strength).abs() < 1e-3
+                });
+                if !same {
+                    apart.push(format!("{formula}, {size}: {scores:?}"));
+                }
+            }
+        }
+        assert!(apart.is_empty(), "{}", apart.join("\n"));
     }
 
     /// Smooths whose rows are not banded get their size the same way: a wave their first basis

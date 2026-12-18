@@ -86,11 +86,6 @@ pub struct LineAverage<P> {
     pub cost: f64,
     pub mean: Array1<f64>,
     pub variance: Array1<f64>,
-    pub cost_error: f64,
-    /// The largest error of a mean, in standard deviations of its coefficient.
-    pub mean_error: f64,
-    /// The largest error of a variance, relative to it.
-    pub variance_error: f64,
     pub nodes: Vec<LineNode<P>>,
 }
 
@@ -274,6 +269,8 @@ pub fn average_over_line<P, E>(
         let cost_error = (sums.log_integral - coarse.log_integral)
             .abs()
             .max(kink_error(&heights, &sums.weights));
+        // The largest error of a mean in standard deviations of its coefficient, and the largest of
+        // a variance relative to it.
         let shift = &sums.mean - &coarse.mean;
         let mean_error = sums.largest_share(&(&shift * &shift)).sqrt();
         let variance_error = sums.largest_share(&(&sums.variance - &coarse.variance).mapv(f64::abs));
@@ -283,9 +280,6 @@ pub fn average_over_line<P, E>(
                 cost: -sums.log_integral,
                 mean: sums.mean,
                 variance: sums.variance,
-                cost_error,
-                mean_error,
-                variance_error,
                 nodes: points
                     .into_iter()
                     .filter(|(at, _)| range.contains(at))

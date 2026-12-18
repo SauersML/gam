@@ -16,7 +16,7 @@ fn number(line: &str, key: &str) -> f64 {
 
 #[test]
 fn a_weak_penalty_costs_more_than_a_strong_one_1426() {
-    let trace = capture_logs(LevelFilter::Debug, |line| line.contains("#1271-diag"));
+    let trace = capture_logs(LevelFilter::Debug, |line| line.contains("[LAML parts]"));
     let mut rng = TestRng::new(7);
     let x = grid(300);
     let mean = |x: f64| (0.6 * (TAU * x).sin() + 0.6).exp();

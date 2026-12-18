@@ -50,7 +50,7 @@ use gam::{
 };
 use gam_linalg::faer_ndarray::FaerEigh;
 use gam_math::probability::{normal_cdf, normal_pdf, standard_normal_quantile};
-use gam_predict::{BandRequest, InferenceCovarianceMode, RowTerms, predict_gam_posterior};
+use gam_inference::predict::{BandRequest, InferenceCovarianceMode, RowTerms, predict_gam_posterior};
 use ndarray::{Array1, Array2};
 use rand::SeedableRng;
 use rand::rngs::StdRng;

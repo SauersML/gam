@@ -142,19 +142,17 @@ impl std::error::Error for JointPenaltyError {}
 /// The rank is the smaller of two counts:
 /// * the eigenvalues resolved from zero
 ///   ([`gam_linalg::roundoff::resolved_eigenvalue_count`]), that is, above the eigensolver's Weyl
-///   band `p·ε·‖S‖₂` plus `formation_band`, the caller's bound, in eigenvalue units, on the error
-///   that forming the matrix left in it;
+///   band `p·ε·‖S‖₂`;
 /// * `p` minus the declared nullity, if there is one. It is a fact about the exact penalty, so its
 ///   null directions go even where the stored matrix resolves them: the link wiggle's order-3
 ///   I-spline roughness stores a structural zero at `1.687e-11` against a Weyl band of
 ///   `1.370e-11`, because the band leaves out the congruence's own error (#2921).
 ///
-/// A disagreement between the two is not refused: to judge a declaration by the spectrum needs the
-/// formation band, and every producer passes 0 for it (#2954, #3023).
+/// A disagreement between the two is not refused: to judge a declaration by the spectrum needs a
+/// bound on the error that forming the matrix left in it, and no producer has one (#2954, #3023).
 pub fn structural_penalty_root(
     matrix: &Array2<f64>,
     declared_nullity: Option<usize>,
-    formation_band: f64,
 ) -> Result<Array2<f64>, PenaltyRootError> {
     let p = matrix.nrows();
     if matrix.ncols() != p {
@@ -177,24 +175,8 @@ pub fn structural_penalty_root(
             reason: e.to_string(),
         }
     })?;
-    Ok(root_on_structural_range(
-        &eigenvalues.to_vec(),
-        &eigenvectors,
-        declared_nullity,
-        formation_band,
-    ))
-}
-
-/// [`structural_penalty_root`] from a spectrum the caller has. It must have refused a declared
-/// nullity above the dimension.
-pub(crate) fn root_on_structural_range(
-    eigenvalues: &[f64],
-    eigenvectors: &Array2<f64>,
-    declared_nullity: Option<usize>,
-    formation_band: f64,
-) -> Array2<f64> {
-    let p = eigenvalues.len();
-    let resolved = gam_linalg::roundoff::resolved_eigenvalue_count(eigenvalues, formation_band);
+    let eigenvalues = eigenvalues.to_vec();
+    let resolved = gam_linalg::roundoff::resolved_eigenvalue_count(&eigenvalues, 0.0);
     let rank = declared_nullity.map_or(resolved, |declared| resolved.min(p - declared));
     let nullity = p - rank;
     // In ascending order the structural zeros, and any negative rounding among them, come first.
@@ -208,7 +190,7 @@ pub(crate) fn root_on_structural_range(
             root[[row, column]] = scale * eigenvectors[[column, index]];
         }
     }
-    root
+    Ok(root)
 }
 
 /// Why [`structural_penalty_root`] refused a penalty.
@@ -366,6 +348,43 @@ pub struct HeldDirection {
     pub place: f64,
 }
 
+/// `−m·ln T` with `T = vᵀβ`: the volume `T^m` that the other coordinates of a posterior have where
+/// one combination of the coefficients has the size `T`. Like a held direction it has no smoothing
+/// parameter and no share in `log|S|₊`.
+///
+/// A posterior whose likelihood stays finite as `T → 0` has no mode over `β`. Over `ln T` and
+/// coordinates that keep their size on the way its density has the factor `T^m`, and a mode with it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VolumeAlong {
+    /// `v`, over the concatenated coefficients.
+    pub direction: Array1<f64>,
+    /// `m`.
+    pub power: f64,
+}
+
+impl VolumeAlong {
+    /// `T`.
+    pub fn size(&self, beta: ArrayView1<'_, f64>) -> f64 {
+        self.direction.dot(&beta)
+    }
+
+    /// `−m·ln T`, infinite where `T` is not positive.
+    pub fn value(&self, beta: ArrayView1<'_, f64>) -> f64 {
+        let size = self.size(beta);
+        if size > 0.0 { -self.power * size.ln() } else { f64::INFINITY }
+    }
+
+    /// The hold with the gradient `−m·v/T` and the curvature `m·vvᵀ/T²` that this term has at `beta`.
+    fn hold_at(&self, beta: ArrayView1<'_, f64>) -> HeldDirection {
+        let size = self.size(beta);
+        HeldDirection {
+            direction: self.direction.clone(),
+            strength: self.power / (size * size),
+            place: 2.0 * size,
+        }
+    }
+}
+
 /// The joint penalties at the current `log λ`, as the inner solver receives them. The outer
 /// optimizer keeps those values behind the ρ of the blocks.
 #[derive(Clone, Debug)]
@@ -375,6 +394,7 @@ pub struct JointPenaltyBundle {
     log_lambdas: Vec<f64>,
     lambdas: Vec<f64>,
     held: Option<HeldDirection>,
+    volume: Option<VolumeAlong>,
 }
 
 impl JointPenaltyBundle {
@@ -465,6 +485,7 @@ impl JointPenaltyBundle {
             log_lambdas,
             lambdas,
             held: None,
+            volume: None,
         })
     }
 
@@ -490,6 +511,46 @@ impl JointPenaltyBundle {
         self.held.as_ref()
     }
 
+    /// The same penalties, with the volume along one direction beside them.
+    pub fn beside(mut self, volume: VolumeAlong) -> Result<Self, String> {
+        let width = volume.direction.len();
+        if let Some(spec) = self.specs.iter().find(|spec| spec.dim() != width) {
+            return Err(format!("a volume along {width} coefficients beside a joint penalty of dim {}", spec.dim()));
+        }
+        let usable = volume.power.is_finite()
+            && volume.power > 0.0
+            && volume.direction.iter().all(|value| value.is_finite());
+        if !usable || self.held.is_some() {
+            return Err(format!("a volume of power {} cannot stand beside these penalties", volume.power));
+        }
+        self.volume = Some(volume);
+        Ok(self)
+    }
+
+    #[inline]
+    pub fn volume(&self) -> Option<&VolumeAlong> {
+        self.volume.as_ref()
+    }
+
+    /// The bundle whose curvature does not move and which has the gradient and the curvature of this
+    /// one at `beta`: this one itself where no volume stands beside the penalties.
+    pub fn at(&self, beta: ArrayView1<'_, f64>) -> std::borrow::Cow<'_, Self> {
+        match &self.volume {
+            None => std::borrow::Cow::Borrowed(self),
+            Some(volume) => std::borrow::Cow::Owned(Self {
+                held: Some(volume.hold_at(beta)),
+                volume: None,
+                ..self.clone()
+            }),
+        }
+    }
+
+    /// The held direction, for a reader of a curvature that is the same at all coefficients.
+    fn held_everywhere(&self) -> Option<&HeldDirection> {
+        assert!(self.volume.is_none(), "the curvature of a volume is read at coefficients, with `at`");
+        self.held.as_ref()
+    }
+
     /// The number of penalties. A held direction is not one of them.
     #[inline]
     pub fn len(&self) -> usize {
@@ -499,7 +560,7 @@ impl JointPenaltyBundle {
     /// Whether the bundle adds nothing to the objective.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.specs.is_empty() && self.held.is_none()
+        self.specs.is_empty() && self.held.is_none() && self.volume.is_none()
     }
 
     #[inline]
@@ -522,8 +583,8 @@ impl JointPenaltyBundle {
         self.lambdas.as_slice()
     }
 
-    /// What the penalties add to the objective: `½ Σ_j exp(ρ_j)·‖R_j β‖²`, and `½τ(vᵀβ − c)²` for
-    /// a held direction. The roots keep rounding in the null space from growing with `λ`; see
+    /// What the penalties add to the objective: `½ Σ_j exp(ρ_j)·‖R_j β‖²`, `½τ(vᵀβ − c)²` for a
+    /// held direction and `−m·ln vᵀβ` for a volume. The roots keep rounding in the null space from growing with `λ`; see
     /// [`structural_penalty_root`].
     pub fn quadratic(&self, beta: ArrayView1<'_, f64>) -> f64 {
         let mut total = 0.0;
@@ -533,6 +594,9 @@ impl JointPenaltyBundle {
         }
         if let Some(held) = &self.held {
             total += 0.5 * held.strength * (held.direction.dot(&beta) - held.place).powi(2);
+        }
+        if let Some(volume) = &self.volume {
+            total += volume.value(beta);
         }
         total
     }
@@ -545,7 +609,7 @@ impl JointPenaltyBundle {
             let root_vector = root.dot(&vector);
             out.scaled_add(lam, &root.t().dot(&root_vector));
         }
-        if let Some(held) = &self.held {
+        if let Some(held) = self.held_everywhere() {
             out.scaled_add(held.strength * held.direction.dot(&vector), &held.direction);
         }
     }
@@ -553,7 +617,7 @@ impl JointPenaltyBundle {
     /// Add the gradient of [`Self::quadratic`] at zero coefficients to `out`: `−τcv` for a held
     /// direction, else nothing.
     pub fn add_pull_into(&self, out: &mut Array1<f64>) {
-        if let Some(held) = &self.held {
+        if let Some(held) = self.held_everywhere() {
             out.scaled_add(-held.strength * held.place, &held.direction);
         }
     }
@@ -565,7 +629,7 @@ impl JointPenaltyBundle {
                 diag[i] += lam * column.dot(&column);
             }
         }
-        if let Some(held) = &self.held {
+        if let Some(held) = self.held_everywhere() {
             diag.zip_mut_with(&held.direction, |entry, &v| *entry += held.strength * v * v);
         }
     }
@@ -576,7 +640,7 @@ impl JointPenaltyBundle {
         for (root, &lam) in self.roots.iter().zip(self.lambdas.iter()) {
             matrix.scaled_add(lam, &root.t().dot(root));
         }
-        if let Some(held) = &self.held {
+        if let Some(held) = self.held_everywhere() {
             for (mut row, &v) in matrix.rows_mut().into_iter().zip(&held.direction) {
                 row.scaled_add(held.strength * v, &held.direction);
             }
@@ -681,6 +745,35 @@ mod tests {
         assert!(penalties.holding(slack).is_err());
     }
 
+    /// The gradient and the curvature read at a point are those of the volume there: what a short step
+    /// adds beyond them is of third order, `m·|x|³/(3(1 − |x|)³)` at most for `T` moving by the
+    /// share `x`. Without a size there is no value.
+    #[test]
+    fn a_volume_has_the_gradient_and_the_curvature_of_its_hold() {
+        let volume = VolumeAlong { direction: array![1.0, 1.0, 0.0, 0.0], power: 3.0 };
+        let specs = std::sync::Arc::new(vec![cross_block_spec()]);
+        let bundle = JointPenaltyBundle::new(specs, vec![0.4], 4)
+            .and_then(|bundle| bundle.beside(volume.clone()))
+            .expect("a volume beside a penalty");
+        let beta = array![0.5, 0.75, -1.0, 0.25];
+        let delta = array![0.02, -0.005, 0.03, 0.01];
+        let here = bundle.at(beta.view());
+        let mut gradient = Array1::zeros(4);
+        here.add_curvature_into(beta.view(), &mut gradient);
+        here.add_pull_into(&mut gradient);
+        let mut along = Array1::zeros(4);
+        here.add_curvature_into(delta.view(), &mut along);
+        let change = bundle.quadratic((&beta + &delta).view()) - bundle.quadratic(beta.view());
+        let model = gradient.dot(&delta) + 0.5 * delta.dot(&along);
+        let share: f64 = volume.direction.dot(&delta) / volume.size(beta.view());
+        let third = 3.0 * share.abs().powi(3) / (3.0 * (1.0 - share.abs()).powi(3));
+        assert!(share > 0.01, "the step has to move the size");
+        assert!((change - model).abs() <= third + 1e-13, "{change} against {model}, third order {third}");
+        assert_eq!(volume.value(array![-1.0, 1.0, 0.0, 0.0].view()), f64::INFINITY);
+        let narrow = VolumeAlong { direction: array![1.0], power: 1.0 };
+        assert!(bundle.clone().beside(narrow).is_err());
+    }
+
     /// #2954: the declared nullity and the spectrum each remove directions from a
     /// penalty's root, and neither refuses the other. A formed penalty stores its
     /// structural zeros with its construction's rounding, which can sit above the
@@ -688,13 +781,13 @@ mod tests {
     /// gam#2921: `1.687e-11` against `1.370e-11`), so only the declaration removes
     /// them. A declared range direction the spectrum cannot resolve is removed by
     /// the spectrum. A declaration that removes a resolved direction is a
-    /// structural statement the root cannot audit without the construction's
-    /// formation band.
+    /// structural statement the root cannot audit without a bound on the
+    /// construction's error.
     #[test]
     fn a_declared_nullity_and_the_spectrum_each_remove_directions_2954() {
         let exact = cross_block_spec().matrix;
         let rows = |matrix: &Array2<f64>, declared: Option<usize>| {
-            structural_penalty_root(matrix, declared, 0.0)
+            structural_penalty_root(matrix, declared)
                 .expect("a square penalty with a nullity at most its dimension roots")
                 .nrows()
         };
@@ -725,7 +818,7 @@ mod tests {
             3,
             "the spectrum resolves the formation error"
         );
-        let root = structural_penalty_root(&formed, Some(2), 0.0).expect("declared nullity 2");
+        let root = structural_penalty_root(&formed, Some(2)).expect("declared nullity 2");
         assert_eq!(root.nrows(), 2);
         let along_null = root.dot(&null).mapv(|value| value * value).sum();
         assert!(

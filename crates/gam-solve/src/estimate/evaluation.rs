@@ -72,18 +72,42 @@ where
     )
 }
 
-/// Evaluate the exact analytic outer ρ-Hessian of the external REML/LAML
-/// criterion at `rho`, the Hessian the outer search and the smoothing-corrected
-/// covariance consume.
-pub fn evaluate_externalhessian<X>(
+/// The outer criterion of one fit, for values that have to belong together.
+///
+/// A fit's criterion is one function of ρ once it has fixed what it carries: a frozen
+/// dispersion, the directions of a block correction (#784). It fixes them at the first ρ it is
+/// evaluated at. Every `evaluate_external…` call is a criterion of its own, so the
+/// difference of two of them is no difference of one function. Two values from here are.
+pub struct ExternalCriterion<'c, 'a> {
+    state: &'c RemlState<'a>,
+    conditioning: &'c ParametricColumnConditioning,
+}
+
+impl ExternalCriterion<'_, '_> {
+    pub fn cost(&self, rho: &Array1<f64>) -> Result<f64, EstimationError> {
+        Ok(self.state.compute_cost(rho)? + self.conditioning.criterion_shift())
+    }
+
+    pub fn gradient(&self, rho: &Array1<f64>) -> Result<Array1<f64>, EstimationError> {
+        self.state.compute_gradient(rho)
+    }
+
+    pub fn hessian(&self, rho: &Array1<f64>) -> Result<Array2<f64>, EstimationError> {
+        self.state.compute_lamlhessian(rho)
+    }
+}
+
+/// Run `evaluate` on one [`ExternalCriterion`], whose first evaluation is to be at `first`.
+pub fn with_external_criterion<X, R>(
     y: ArrayView1<'_, f64>,
     w: ArrayView1<'_, f64>,
     x: X,
     offset: ArrayView1<'_, f64>,
     s_list: &[BlockwisePenalty],
     opts: &ExternalOptimOptions,
-    rho: &Array1<f64>,
-) -> Result<Array2<f64>, EstimationError>
+    first: &Array1<f64>,
+    evaluate: impl FnOnce(&ExternalCriterion<'_, '_>) -> Result<R, EstimationError>,
+) -> Result<R, EstimationError>
 where
     X: Into<DesignMatrix>,
 {
@@ -94,9 +118,9 @@ where
         offset,
         s_list,
         opts,
-        rho,
-        "evaluate_externalhessian",
-        |state, _| state.compute_lamlhessian(rho),
+        first,
+        "with_external_criterion",
+        |state, conditioning| evaluate(&ExternalCriterion { state, conditioning }),
     )
 }
 
@@ -162,7 +186,6 @@ where
         p,
         &cfg,
         Some(active_nullspace_dims),
-        None,
         conditioning.transform_linear_constraints_to_internal(opts.fit.linear_constraints.clone()),
     )?;
     reml_state.set_rho_prior(opts.fit.rho_prior.clone());

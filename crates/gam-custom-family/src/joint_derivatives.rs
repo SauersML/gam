@@ -1,7 +1,5 @@
-//! Joint second-derivative correction, the `HessianDerivativeProvider`
-//! implementations (borrowed / owned / Jeffreys-aware), scaled hyper-
-//! operators, and the ext-coord bundle, split out of `outer_objective.rs`
-//! by concern (#1145). Re-exported via `custom_family`.
+//! The derivatives of the joint Hessian that the outer criterion reads: along the coefficients'
+//! response to a strength, and along the hyperparameters.
 
 use super::*;
 use gam_solve::estimate::reml::reml_outer_engine::second_formed_and_applied;
@@ -64,7 +62,13 @@ pub(crate) fn add_dense(
     }
 }
 
-/// The β-derivatives of the likelihood curvature `H` at one mode.
+/// [`add_dense`] of the dense share a volume has in one drift.
+fn with_own(drift: Option<DriftDerivResult>, own: Array2<f64>) -> DriftDerivResult {
+    let dim = own.nrows();
+    add_dense(drift, own, dim)
+}
+
+/// The β-derivatives of the likelihood curvature `H` at one mode, and of a volume's beside it.
 ///
 /// The evaluator hands over `v_k = H⁻¹(A_k β̂)`, and `∂β̂/∂ρ_k = −v_k`. Every closure here
 /// takes the perturbation `δβ` itself, so the provider negates `v_k` before it calls one.
@@ -78,6 +82,8 @@ pub(crate) struct JointDerivProvider {
     pub(crate) second_correction_traces: Option<SecondCorrectionTracesFn>,
     /// Where `H` is not the inner objective's Hessian, what the latter has beyond it.
     pub(crate) stationarity: Option<StationarityRemainder>,
+    /// The volume beside the penalties, whose curvature moves with `β` too.
+    pub(crate) volume: Option<VolumeAtMode>,
 }
 
 /// `C = M_stationarity − M_criterion` of a family with a
@@ -210,7 +216,7 @@ impl JointDerivProvider {
         &self,
         directions: &[Array1<f64>],
     ) -> Result<Vec<Option<DriftDerivResult>>, CustomFamilyError> {
-        match self.compute_dh_many.as_ref() {
+        let drifts = match self.compute_dh_many.as_ref() {
             Some(many) if directions.len() > 1 => many(directions),
             _ => directions
                 .par_iter()
@@ -218,7 +224,12 @@ impl JointDerivProvider {
                     gam_problem::with_nested_parallel(|| (self.compute_dh)(direction))
                 })
                 .collect(),
-        }
+        };
+        let Some(volume) = &self.volume else {
+            return drifts;
+        };
+        let beside = directions.iter().map(|direction| volume.first(direction));
+        Ok(drifts?.into_iter().zip(beside).map(|(drift, own)| Some(with_own(drift, own))).collect())
     }
 
     /// `D²_βH[u, v]` of each pair, by the rule of [`Self::along`].
@@ -226,13 +237,18 @@ impl JointDerivProvider {
         &self,
         pairs: &[(Array1<f64>, Array1<f64>)],
     ) -> Result<Vec<Option<DriftDerivResult>>, CustomFamilyError> {
-        match self.compute_d2h_many.as_ref() {
+        let drifts = match self.compute_d2h_many.as_ref() {
             Some(many) if pairs.len() > 1 => many(pairs),
             _ => pairs
                 .par_iter()
                 .map(|(u, v)| gam_problem::with_nested_parallel(|| (self.compute_d2h)(u, v)))
                 .collect(),
-        }
+        };
+        let Some(volume) = &self.volume else {
+            return drifts;
+        };
+        let beside = pairs.iter().map(|(u, v)| volume.second(u, v));
+        Ok(drifts?.into_iter().zip(beside).map(|(drift, own)| Some(with_own(drift, own))).collect())
     }
 
     /// The corrections `D_βH[u_kl] + D²_βH[v_l, v_k]` of
@@ -269,7 +285,7 @@ impl JointDerivProvider {
         let mut applied = vec![Array2::<f64>::zeros(loads.raw_dim()); triples.len()];
         for (column, load) in loads.columns().into_iter().enumerate() {
             let x = load.to_owned();
-            let Some(drift_at_x) = (self.compute_dh)(&x)? else {
+            let Some(drift_at_x) = self.along(std::slice::from_ref(&x))?.pop().flatten() else {
                 return Ok(None);
             };
             let pairs: Vec<(Array1<f64>, Array1<f64>)> =
@@ -357,10 +373,20 @@ impl HessianDerivativeProvider for JointDerivProvider {
         factor: &Array2<f64>,
         pairs: &[PairResponse],
     ) -> Result<Option<Vec<f64>>, String> {
-        match self.second_correction_traces.as_ref() {
-            Some(traces) => traces(factor, pairs).map_err(|error| error.to_string()),
-            None => Ok(None),
+        let Some(traces) = self.second_correction_traces.as_ref() else {
+            return Ok(None);
+        };
+        let mut traces = traces(factor, pairs).map_err(|error| error.to_string())?;
+        if let (Some(traces), Some(volume)) = (&mut traces, &self.volume) {
+            for (trace, own) in traces.iter_mut().zip(volume.second_traces(factor, pairs)) {
+                *trace += own;
+            }
         }
+        Ok(traces)
+    }
+
+    fn volume(&self) -> Option<&VolumeAtMode> {
+        self.volume.as_ref()
     }
 
     fn mode_response_motion(&self) -> ModeResponseMotion {
@@ -503,6 +529,10 @@ impl HessianDerivativeProvider for JeffreysAwareJointDerivatives<'_> {
             *trace += own;
         }
         Ok(Some(traces))
+    }
+
+    fn volume(&self) -> Option<&VolumeAtMode> {
+        self.inner.volume()
     }
 
     /// `D(C)` for `C = M_stationarity − M_logdet`, which is the completion where the criterion
@@ -1000,6 +1030,7 @@ mod applied_second_corrections_tests {
             compute_d2h_many: None,
             second_correction_traces: None,
             stationarity: None,
+            volume: None,
         }
     }
 

@@ -86,7 +86,7 @@ fn seat_inner_start_inside_block_constraints<F: CustomFamily + Clone + Send + Sy
             continue;
         };
         let Err(infeasible) =
-            crate::blockwise_solve::check_linear_feasibility(&states[b].beta, &constraints)
+            check_linear_feasibility(&states[b].beta, &constraints)
         else {
             continue;
         };
@@ -139,10 +139,12 @@ pub(crate) fn inner_blockwise_fit<F: CustomFamily + Clone + Send + Sync + 'stati
                 )));
             }
         }
-        if let Some(held) = bundle.held().filter(|held| held.direction.len() != total_joint_p) {
+        let held = bundle.held().map(|held| &held.direction);
+        let direction = held.or(bundle.volume().map(|volume| &volume.direction));
+        if let Some(direction) = direction.filter(|direction| direction.len() != total_joint_p) {
             return Err(CustomFamilyError::trial_point(format!(
-                "held direction: length {} != total compiled p {total_joint_p}",
-                held.direction.len(),
+                "held direction or volume: length {} != total compiled p {total_joint_p}",
+                direction.len(),
             )));
         }
         assert_eq!(bundle.specs().len(), bundle.log_lambdas().len());

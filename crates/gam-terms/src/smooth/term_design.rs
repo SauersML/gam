@@ -55,15 +55,13 @@ pub(super) fn linear_function_mass(
 pub fn build_planned_term_collection_design(
     data: ArrayView2<'_, f64>,
     spec: &TermCollectionSpec,
-    policy: &gam_runtime::resource::ResourcePolicy,
 ) -> Result<TermCollectionDesign, BasisError> {
-    build_planned_term_collection(data, spec, policy, SmoothPenaltyDemand::Realize)
+    build_planned_term_collection(data, spec, SmoothPenaltyDemand::Realize)
 }
 
 fn build_planned_term_collection(
     data: ArrayView2<'_, f64>,
     spec: &TermCollectionSpec,
-    policy: &gam_runtime::resource::ResourcePolicy,
     demand: SmoothPenaltyDemand,
 ) -> Result<TermCollectionDesign, BasisError> {
     use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
@@ -77,7 +75,7 @@ fn build_planned_term_collection(
             spec.smooth_terms
                 .par_iter()
                 .map(|term| -> Result<_, BasisError> {
-                    let mut workspace = crate::basis::BasisWorkspace::with_policy(policy.clone());
+                    let mut workspace = crate::basis::BasisWorkspace::new();
                     build_single_local_smooth_term_for(data, term, &mut workspace, demand)
                 })
                 .collect::<Result<Vec<_>, _>>()
@@ -341,19 +339,7 @@ pub fn build_term_collection_design(
     data: ArrayView2<'_, f64>,
     spec: &TermCollectionSpec,
 ) -> Result<TermCollectionDesign, BasisError> {
-    let policy = gam_runtime::resource::ResourcePolicy::default_library();
-    build_term_collection_design_with_policy(data, spec, &policy)
-}
-
-/// Policy-aware counterpart to [`build_term_collection_design`]. Center
-/// planning is identical; only the basis workspace's materialization contract
-/// differs.
-pub fn build_term_collection_design_with_policy(
-    data: ArrayView2<'_, f64>,
-    spec: &TermCollectionSpec,
-    policy: &gam_runtime::resource::ResourcePolicy,
-) -> Result<TermCollectionDesign, BasisError> {
-    build_planned_term_collection_design(data, &with_planned_centers(data, spec)?, policy)
+    build_planned_term_collection_design(data, &with_planned_centers(data, spec)?)
 }
 
 /// `spec`, checked against the rows it is built on, with its spatial centers chosen.
@@ -377,11 +363,9 @@ pub fn build_term_collection_prediction_design(
     data: ArrayView2<'_, f64>,
     spec: &TermCollectionSpec,
 ) -> Result<TermCollectionPredictionDesign, BasisError> {
-    let policy = gam_runtime::resource::ResourcePolicy::default_library();
     let full = build_planned_term_collection(
         data,
         &with_planned_centers(data, spec)?,
-        &policy,
         SmoothPenaltyDemand::DesignOnly,
     )?;
     let layout = full.column_layout();
@@ -967,7 +951,7 @@ fn new_collection_frame(
         Err(BasisError::ConstraintNullspaceCollapsed { .. }) if block_is_owned => {
             Array2::zeros((local.design.ncols(), 0))
         }
-        chart => chart?,
+        chart => along_penalty_axes(chart?, &local.active_penalties)?,
     };
     let correction = Array2::zeros((block.ncols(), coefficient_transform.ncols()));
     let chart = ParametricResidualizationChart {
@@ -1030,7 +1014,8 @@ fn penalty_balanced_collection_chart(
                 "collection chart for term '{termname}': a penalty or the design is not finite on the kept span"
             );
         }
-        let (eigenvalues, _) = matrix.eigh(faer::Side::Lower).map_err(BasisError::LinalgError)?;
+        let eigenvalues =
+            matrix.eigenvalues(faer::Side::Lower).map_err(BasisError::LinalgError)?;
         Ok(eigenvalues.iter().copied().fold(0.0_f64, f64::max))
     };
     let symmetrized = |matrix: Array2<f64>| (&matrix + &matrix.t()) * 0.5;
@@ -1072,6 +1057,69 @@ fn penalty_balanced_collection_chart(
         }
     }
     Ok(fast_ab(&frame, &balance))
+}
+
+/// `T·Q`, with the orthogonal `Q` in which a smooth's roughness and its ridge are diagonal. What
+/// [`penalty_balanced_collection_chart`] says of `T` holds for every `Q`.
+///
+/// The fit reads the spectrum of the penalties at every set of strengths. Of diagonal ones it reads
+/// it off, others it decomposes each time. The ridge acts on the functions that the roughness leaves
+/// free and on no others, so both have one set of axes. A smooth with more than one curvature has
+/// none in general and keeps `T`.
+fn along_penalty_axes(
+    transform: Array2<f64>,
+    active_penalties: &[ActivePenalty],
+) -> Result<Array2<f64>, BasisError> {
+    use gam_linalg::faer_ndarray::{FaerLinalgError, FaerSvd, fast_ab, rrqr_nullspace_basis};
+    let mut curvatures =
+        active_penalties.iter().filter(|penalty| penalty.info.source.is_curvature());
+    let (Some(roughness), None) = (curvatures.next(), curvatures.next()) else {
+        return Ok(transform);
+    };
+    if transform.ncols() == 0 {
+        return Ok(transform);
+    }
+    let gauge = gam_problem::Gauge::from_block_transforms(&[transform.clone()]);
+    let in_chart = |penalty: &ActivePenalty| {
+        penalty.quadratic("smooth penalty")?.restricted(&gauge, "restricted smooth penalty")
+    };
+    // `span·V`, on which the penalty of `factor` is diagonal.
+    let turned = |span: Array2<f64>, factor: &Array2<f64>| -> Result<Array2<f64>, BasisError> {
+        if span.ncols() == 0 {
+            return Ok(span);
+        }
+        let on_span = fast_ab(factor, &span);
+        // The right factor is complete only where every column has a row.
+        let mut rows = Array2::<f64>::zeros((on_span.nrows().max(span.ncols()), span.ncols()));
+        rows.slice_mut(s![..on_span.nrows(), ..]).assign(&on_span);
+        let (_, _, right) = rows.svd(false, true).map_err(BasisError::LinalgError)?;
+        let right = right.ok_or(BasisError::LinalgError(FaerLinalgError::SvdNoConvergence {
+            context: "axes of a smooth's penalty: no right singular vectors",
+        }))?;
+        Ok(fast_ab(&span, &right.t()))
+    };
+    let roughness = in_chart(roughness)?;
+    let axes = match crate::basis::free_functions(&roughness)? {
+        None => turned(Array2::eye(transform.ncols()), roughness.factor())?,
+        Some(free) => {
+            let (charged, _) = rrqr_nullspace_basis(&free).map_err(BasisError::LinalgError)?;
+            let ridge = active_penalties
+                .iter()
+                .find(|penalty| penalty.info.source == PenaltySource::DoublePenaltyNullspace)
+                .map(in_chart)
+                .transpose()?;
+            let free = match ridge {
+                Some(ridge) => turned(free, ridge.factor())?,
+                None => free,
+            };
+            let charged = turned(charged, roughness.factor())?;
+            let mut axes = Array2::<f64>::zeros((free.nrows(), charged.ncols() + free.ncols()));
+            axes.slice_mut(s![.., ..charged.ncols()]).assign(&charged);
+            axes.slice_mut(s![.., charged.ncols()..]).assign(&free);
+            axes
+        }
+    };
+    Ok(fast_ab(&transform, &axes))
 }
 
 /// A smooth's own build in the place its collection has for it: the block `X·T − C·R`, and its
@@ -1292,6 +1340,10 @@ fn penalties_in_collection_chart(
         }
         None => candidates,
     };
+    let candidates = candidates
+        .into_iter()
+        .map(|candidate| PenaltyCandidate { matrix: candidate.matrix.on_axes(), ..candidate })
+        .collect();
     // `filter_penalty_candidates` counts from 0, but its input are the active penalties of the
     // smooth's own build, whose dropped ones are in `local_dropped` (#2817).
     let build_numbering: Vec<usize> = active_penalties

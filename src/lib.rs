@@ -135,7 +135,7 @@ pub use gam_models as families;
 pub use gam_models::fit_request as config_resolve;
 pub use gam_models::report;
 /// Prediction, uncertainty propagation, posterior bands, and conformal calibration.
-pub use gam_predict as predict;
+pub use gam_inference::predict;
 pub use gam_problem::types;
 pub use gam_runtime::{parallel, resource};
 pub use gam_solve::{model_types, psis};
@@ -160,7 +160,7 @@ pub use gam_problem::{
     ErrorCategory, FailureCategory, InverseLink, StandardLink,
     TerminalInnerModeEvidence, checked_exp_log_strength, checked_log_strength,
 };
-pub use gam_runtime::resource::{MatrixMaterializationError, ResourcePolicy};
+pub use gam_runtime::resource::MatrixMaterializationError;
 pub use geometry::{
     CircleManifold, EuclideanManifold, GeometryError, GeometryResult, ProductManifold,
     RiemannianManifold, SpdManifold, SphereManifold, StiefelManifold, TorusManifold,

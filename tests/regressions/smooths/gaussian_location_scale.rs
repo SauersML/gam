@@ -9,8 +9,8 @@ use gam::smooth::build_term_collection_design;
 use gam::test_support::reference::{pearson, rmse};
 use gam::test_support::rng::TestRng;
 use gam::{FitConfig, FitRequest, FitResult, fit_from_formula, materialize};
-use gam_predict::gaussian_location_scale::GaussianLocationScalePredictor;
-use gam_predict::{PredictInput, Predictor};
+use gam_inference::predict::gaussian_location_scale::GaussianLocationScalePredictor;
+use gam_inference::predict::{PredictInput, Predictor};
 use ndarray::{Array1, Array2, ArrayView2};
 use std::f64::consts::{PI, TAU};
 
@@ -199,7 +199,7 @@ fn scale_smooth_basis_is_parsimonious_relative_to_mean() {
         let FitRequest::GaussianLocationScale(request) = model.expect("a model").request else {
             panic!("another kind of model");
         };
-        [&request.spec.meanspec, &request.spec.log_sigmaspec].map(|terms| {
+        [&request.spec.meanspec, &request.spec.noisespec].map(|terms| {
             build_term_collection_design(request.data, terms).expect("a design").design.ncols()
         })
     };

@@ -525,11 +525,8 @@ pub(crate) fn judged_subspace_basis(
 
 /// Orthonormal basis of the directions that [`judged_subspace_basis`] left out of `basis`. What it was
 /// asked to deflate can be more: the excluded axes and a dependence both shrink that.
-pub(crate) fn deflated_directions(dimension: usize, basis: &Array2<f64>) -> Option<Array2<f64>> {
-    if basis.nrows() != dimension || basis.ncols() >= dimension {
-        return None;
-    }
-    complement(basis)
+pub(crate) fn deflated_directions(basis: &Array2<f64>) -> Option<Array2<f64>> {
+    (basis.ncols() < basis.nrows()).then(|| complement(basis)).flatten()
 }
 
 /// A measured lower bound on `‖δH_ρ‖₂`, read off the one identity the penalty map guarantees to be

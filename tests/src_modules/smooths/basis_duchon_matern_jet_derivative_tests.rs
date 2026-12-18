@@ -424,8 +424,8 @@ fn periodic_splines_wrap_around() {
 /// A design goes in chunks of rows from the first size that is above the limit for a matrix.
 #[test]
 fn designs_above_the_memory_limit_are_streamed() {
-    use gam_runtime::resource::{ResourcePolicy, byte_balanced_row_chunk};
-    let limit = ResourcePolicy::default_library().max_single_materialization_bytes;
+    use gam_runtime::resource::{MemoryGovernor, byte_balanced_row_chunk};
+    let limit = MemoryGovernor::global().single_materialization_cap_bytes();
     let rows = limit / (200 * 8);
     assert!(rows > 0);
     assert_eq!(auto_streaming_chunk_size_for_dense(100, 10), None);

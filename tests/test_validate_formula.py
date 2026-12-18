@@ -7,8 +7,6 @@ from typing import Any
 import numpy as np
 import pytest
 
-pytest.importorskip("gamfit._rust")
-
 import gamfit
 from gamfit.errors import GamfitError
 
@@ -55,6 +53,51 @@ def test_the_description_is_that_of_the_fitted_model(
     assert found.model_class == model.model_class
 
 
+def test_a_frailty_is_described() -> None:
+    found = gamfit.validate_formula(
+        _data(),
+        "Surv(time, died) ~ x",
+        survival_likelihood="latent",
+        baseline_target="weibull",
+        baseline_shape=1.5,
+        baseline_scale=1.3,
+        frailty_kind="hazard-multiplier",
+        hazard_loading="full",
+    )
+    assert found.model_class == "latent survival"
+
+
+# The operators of R (#219).
+@pytest.mark.parametrize(
+    ("short", "long"),
+    [
+        ("x*z", "x + z + x:z"),
+        ("x/z", "x + x:z"),
+        ("(x + z + time)^2", "x + z + time + x:z + x:time + z:time"),
+    ],
+)
+def test_an_operator_is_its_expansion(short: str, long: str) -> None:
+    data = _data()
+    one, other = (gamfit.fit(data, f"y ~ {terms}").predict(data) for terms in (short, long))
+    np.testing.assert_allclose(one, other, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "terms",
+    [
+        "x:z:time",
+        "s(x) + s(z) + x:z",
+        "te(x, z) + ti(x, z) + x:time",
+        "z*time + x/time + group(label)",
+        # Python's own spellings of a list and of nothing (#1283).
+        "te(x, z, k=(5, 4))",
+        "te(x, z, periodic=[0], period=[1.0, None], k=[5, 4])",
+    ],
+)
+def test_terms_can_be_combined(terms: str) -> None:
+    assert gamfit.validate_formula(_data(), f"y ~ {terms}").model_class == "standard"
+
+
 def test_the_automatic_term_is_written_out() -> None:
     data = {name: values for name, values in _data().items() if name in {"x", "z", "y", "w"}}
     found = gamfit.validate_formula(data, "y ~ .", weights="w")
@@ -91,6 +134,8 @@ def test_rows_of_weight_zero_are_not_counted() -> None:
     [
         ("y ~ s(absent)", {}),
         ("y ~ s(x", {}),
+        ("y ~ x + + z", {}),
+        ("y ~ I(x + z)", {}),
         ("y ~ s(x)", {"weights": "absent"}),
         ("y ~ s(x)", {"family": "no-such-family"}),
         ("label ~ s(absent)", {"family": "multinomial"}),

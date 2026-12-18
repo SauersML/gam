@@ -37,6 +37,79 @@ impl ModeResponseMotion {
 /// the second response `u_kl = d²β̂/dθ_k dθ_l`.
 pub type PairResponse = (Array1<f64>, Array1<f64>, Array1<f64>);
 
+/// What a volume `T^m` with `T = vᵀβ` adds to the criterion at the mode, and how its curvature moves.
+///
+/// The inner objective `G = F − m·ln T` has the mode and the curvature `H` that the solution states.
+/// The integral of `e^{−F}` is that of `T^{−m}·e^{−G}`, so Laplace's rule at that mode gives
+/// `G + m·ln T + ½log|H|`. In the coordinates `ln T` and what keeps its size as `T` shrinks, whose
+/// Jacobian is `T^m`, this is Laplace's rule for `e^{−F}` itself.
+#[derive(Clone, Debug)]
+pub struct VolumeAtMode {
+    power: f64,
+    /// `m·ln T`.
+    value: f64,
+    /// `a = m·v/T`, the slope of `m·ln T` in `β`. The curvature of `−m·ln T` is `aaᵀ/m`.
+    slope: Array1<f64>,
+}
+
+impl VolumeAtMode {
+    /// The volume of power `m` along `v` where `T` is `size`.
+    pub fn new(power: f64, direction: &Array1<f64>, size: f64) -> Self {
+        Self { power, value: power * size.ln(), slope: direction * (power / size) }
+    }
+
+    pub(crate) fn value(&self) -> f64 {
+        self.value
+    }
+
+    pub(crate) fn slope(&self) -> &Array1<f64> {
+        &self.slope
+    }
+
+    /// The derivatives of `m·ln T(β̂(θ))` where the mode responds by `−v`: the first, and the second
+    /// without the share of `β̈`.
+    pub(crate) fn derivatives(&self, responses: &[Array1<f64>]) -> (Array1<f64>, Array2<f64>) {
+        let rates = Array1::from_iter(responses.iter().map(|v| -self.slope.dot(v)));
+        let pairs = Array2::from_shape_fn((rates.len(), rates.len()), |(i, j)| {
+            -rates[i] * rates[j] / self.power
+        });
+        (rates, pairs)
+    }
+
+    fn first_rate(&self, delta: &Array1<f64>) -> f64 {
+        -2.0 * self.slope.dot(delta) / self.power.powi(2)
+    }
+
+    fn second_rate(&self, u: &Array1<f64>, w: &Array1<f64>) -> f64 {
+        6.0 * self.slope.dot(u) * self.slope.dot(w) / self.power.powi(3)
+    }
+
+    fn along_the_slope(&self, rate: f64) -> Array2<f64> {
+        let column = self.slope.view().insert_axis(ndarray::Axis(1));
+        rate * column.dot(&column.t())
+    }
+
+    /// `D_β(aaᵀ/m)[δ] = −2m(vᵀδ)·vvᵀ/T³`.
+    pub fn first(&self, delta: &Array1<f64>) -> Array2<f64> {
+        self.along_the_slope(self.first_rate(delta))
+    }
+
+    /// `D²_β(aaᵀ/m)[u, w] = 6m(vᵀu)(vᵀw)·vvᵀ/T⁴`.
+    pub fn second(&self, u: &Array1<f64>, w: &Array1<f64>) -> Array2<f64> {
+        self.along_the_slope(self.second_rate(u, w))
+    }
+
+    /// This curvature's share in [`HessianDerivativeProvider::second_traces`].
+    pub fn second_traces(&self, factor: &Array2<f64>, pairs: &[PairResponse]) -> Vec<f64> {
+        let through = factor.t().dot(&self.slope);
+        let size = through.dot(&through);
+        pairs
+            .iter()
+            .map(|(v_k, v_l, u_kl)| size * (self.first_rate(u_kl) + self.second_rate(v_k, v_l)))
+            .collect()
+    }
+}
+
 /// The `β`-derivatives of the curvature `H` a criterion prices, contracted with the motion of the
 /// mode.
 ///
@@ -93,6 +166,11 @@ pub trait HessianDerivativeProvider: Send + Sync {
 
     /// The row weights of a single-predictor GLM, whose traces need no drift.
     fn scalar_glm_ingredients(&self) -> Option<ScalarGlmIngredients<'_>> {
+        None
+    }
+
+    /// The volume beside the penalties, where the inner objective has one.
+    fn volume(&self) -> Option<&VolumeAtMode> {
         None
     }
 }
@@ -206,8 +284,7 @@ impl SinglePredictorGlmDerivatives {
     /// traces must not read it from a dense matrix: see [`DesignDriftOperator`].
     fn first_along(&self, response: &Array1<f64>) -> Result<Option<DriftDerivResult>, String> {
         let x_v = self.x_transformed.matrixvectormultiply(response);
-        let crate::pirls::DirectionalWorkingCurvature::Diagonal(mut neg_c_xv) =
-            crate::pirls::directionalworking_curvature_from_c_array(&self.c_array, &x_v);
+        let mut neg_c_xv = &self.c_array * &x_v;
         neg_c_xv.mapv_inplace(|value| -value);
         FiniteSignedWeightsView::try_from_array(&neg_c_xv)?;
         Ok(Some(DriftDerivResult::Operator(Arc::new(DesignDriftOperator {
@@ -229,13 +306,7 @@ impl SinglePredictorGlmDerivatives {
         let x_vl = self.x_transformed.matrixvectormultiply(v_l);
         let x_ukl = self.x_transformed.matrixvectormultiply(u_kl);
 
-        let n = self.x_transformed.nrows();
-        let mut weights = Array1::zeros(n);
-
-        // Exact c ⊙ X u_{kl} on the represented Hessian curvature surface.
-        let crate::pirls::DirectionalWorkingCurvature::Diagonal(first_weights) =
-            crate::pirls::directionalworking_curvature_from_c_array(&self.c_array, &x_ukl);
-        weights.assign(&first_weights);
+        let mut weights = &self.c_array * &x_ukl;
 
         // + d ⊙ (X vₖ) ⊙ (X vₗ), on every row: an observed weight is legitimately
         // non-positive under a non-canonical link, and its row still curves.

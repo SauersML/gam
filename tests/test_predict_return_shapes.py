@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+import polars as pl
+import pyarrow as pa
 import pytest
 
 import gamfit
@@ -47,6 +49,32 @@ def test_each_table_option_alone_gives_a_table(fitted) -> None:
     assert keyed["who"].tolist() == ["a", "b", "c"]
 
     assert list(model.predict(new, interval=0.9).columns) == POINT + BAND
+
+
+def test_a_table_comes_back_in_the_library_of_the_new_rows(fitted) -> None:
+    model, new = fitted
+    columns = {"x": new["x"].tolist()}
+    expected = model.predict(columns, interval=0.9, return_type="dict")
+    for rows, kind in (
+        (new, pd.DataFrame),
+        (pl.DataFrame(columns), pl.DataFrame),
+        (pa.table(columns), pa.Table),
+        # An array has no names, so the table is one with named fields.
+        (new[["x"]].to_numpy(), np.ndarray),
+        # A dict names no library, so it is the one of the training data.
+        (columns, pd.DataFrame),
+    ):
+        table = model.predict(rows, interval=0.9)
+        assert isinstance(table, kind)
+        for name in POINT + BAND:
+            values = np.asarray(table[name])
+            assert values.dtype == np.float64
+            np.testing.assert_array_equal(values, expected[name])
+    with pytest.raises(ValueError, match="unsupported return_type 'arrowish'"):
+        model.predict(new, return_type="arrowish")
+    # Two columns end in `lower` for some models, so a short name is no name.
+    with pytest.raises(AttributeError, match="no prediction column 'lower'"):
+        _ = expected.lower
 
 
 @pytest.mark.parametrize(

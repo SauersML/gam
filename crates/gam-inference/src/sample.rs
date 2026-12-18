@@ -41,18 +41,22 @@ use gam_models::survival::construction::{
     normalize_survival_time_pair, resolved_survival_time_basis_config_from_build,
 };
 use gam_models::survival::predict::{
-    SurvivalPredictEstimand, SurvivalPredictRequest, fit_result_from_saved_model_for_prediction,
-    fitted_survival_rows, require_saved_survival_likelihood_mode,
+    FittedSurvivalRows, SurvivalPredictEstimand, SurvivalPredictRequest,
+    fit_result_from_saved_model_for_prediction, fitted_survival_rows,
+    require_saved_survival_likelihood_mode,
     resolve_saved_survival_time_columns, resolve_termspec_for_prediction,
     saved_baseline_timewiggle_components, saved_survival_runtime_baseline_config,
 };
 use gam_models::survival::{
-    PenaltyBlock, PenaltyBlocks, SurvivalBaselineOffsets, SurvivalLocationScalePosterior,
-    SurvivalTimeCovarInputs, WorkingModelSurvival, covariate_penalty_blocks,
-    survival_event_code_from_value,
+    LatentSurvivalPosterior, PenaltyBlock, PenaltyBlocks, SurvivalBaselineOffsets,
+    SurvivalLocationScalePosterior, SurvivalTimeCovarInputs, WorkingModelSurvival,
+    covariate_penalty_blocks, survival_event_code_from_value,
 };
+use gam_models::fit_orchestration::drivers::BoundedTangent;
 use gam_models::gamlss::{LocationScalePosterior, SavedRows};
+use gam_models::transformation_normal::TransformationNormalPosterior;
 use gam_models::inference::model::FittedEstimator;
+use gam_models::inference::predict_input::build_predict_input_for_model;
 use gam_models::inference::model_payload_builders::RealizedRawPenaltyTopology;
 use gam_models::wiggle::{
     CentredWarp, buildwiggle_block_input_from_orders, split_wiggle_penalty_orders,
@@ -61,7 +65,7 @@ use gam_solve::constrained_posterior::ConstrainedPosteriorGeometry;
 use gam_solve::estimate::{UnifiedFitResult, validate_all_finite};
 use gam_solve::pirls::LinearInequalityConstraints;
 use gam_terms::smooth::build_term_collection_design;
-use gam_terms::smooth::{LinearCoefficientGeometry, weighted_blockwise_penalty_sum};
+use gam_terms::smooth::weighted_blockwise_penalty_sum;
 use gam_terms::term_builder::resolve_role_col;
 
 fn sampling_sqrt_covariance_scale(
@@ -195,17 +199,18 @@ fn saved_event_codes(
 ///   training fit. Every other standard GLM runs Hamiltonian Monte Carlo on its
 ///   exact posterior, split around the saved mode and curvature, at the fitted
 ///   smoothing parameters and dispersion ([`crate::glm_posterior`]), inside the
-///   constraints of the fit and together with the coefficients of a learned link.
+///   constraints of the fit, with a `bounded()` coefficient as its logit, and together with
+///   the coefficients of a learned link.
 /// * `Survival`: a Royston-Parmar or Weibull fit runs reflective HMC on its exact
 ///   posterior, inside the cone its time coefficients were fitted on, once for each
-///   event type. So does a location-scale fit on its own. Marginal-slope and latent
+///   event type. So do a location-scale and a latent fit on their own. Marginal-slope
 ///   survival models draw the Laplace posterior.
 /// * Location-scale models run the same sampler on their exact posterior, with the
 ///   coefficients of a link wiggle inside their constraints.
-/// * Bernoulli marginal-slope models draw the Laplace posterior, truncated to the persisted coefficient cone whenever the fit
-///   certified one. Transformation-normal always draws its persisted
-///   monotonicity-cone-truncated posterior with the exact reflective HMC of
-///   [`crate::truncated_gaussian`].
+/// * Transformation-normal models run it on theirs, inside the cone where the transformation
+///   rises.
+/// * Bernoulli marginal-slope models run it on theirs, with the law of the score that the fit
+///   used, inside the cone where a warp of the score or a deviation of the link rises.
 pub fn sample_saved_model(
     model: &SavedModel,
     data: ArrayView2<'_, f64>,
@@ -227,27 +232,11 @@ pub fn sample_saved_model(
         | PredictModelClass::DispersionLocationScale => {
             sample_location_scale(model, data, col_map, training_headers, cfg)
         }
-        // This class has no exact sampler and draws from the Laplace
-        // (Gaussian) approximation of the posterior around the fitted
-        // joint mode, using the saved penalised Hessian. This is the
-        // standard "Bayesian credible interval" surface used by mgcv
-        // and similar packages: it drops higher-order posterior shape
-        // but lets every downstream consumer (credible intervals,
-        // posterior predictive, etc.) keep working uniformly across
-        // model classes.
         PredictModelClass::BernoulliMarginalSlope => {
-            sample_approximation(model, cfg, "bernoulli marginal-slope posterior")
+            sample_marginal_slope(model, data, col_map, training_headers, cfg)
         }
         PredictModelClass::TransformationNormal => {
-            // The CTN posterior is the Laplace Gaussian TRUNCATED to the
-            // monotonicity cone Γ = Ψ Aᵀ ≥ 0 (gam#2306 §5). The fit persists
-            // that law's identity — the KKT mode, the ambient centre
-            // `mode − Σ·∇` and the exact `A β ≥ b` — and publishes the
-            // truncated posterior MEAN as its coefficients, so the reported
-            // coefficient vector is neither the centre nor the start of the
-            // draw (gam#3724). Sample the persisted law exactly.
-            let fit = fit_result_from_saved_model_for_prediction(model)?;
-            sample_saved_posterior(&fit, cfg, None)
+            sample_transformation_normal(model, data, col_map, training_headers, cfg)
         }
     }
 }
@@ -471,26 +460,85 @@ fn sample_location_scale(
         return sample_approximation(model, cfg, "location-scale posterior");
     }
     saved_cone(model, &fit).map_err(|reason| format!("location-scale posterior: {reason}"))?;
-    let response = parse_formula(&model.formula)?.response;
-    let response = data.column(resolve_role_col(col_map, &response, "response")?).to_owned();
-    let [offset, offset_noise] = saved_offsets(model, data, col_map)?;
-    let posterior = LocationScalePosterior::of_saved(
-        model,
-        SavedRows {
-            data,
-            col_map,
-            training_headers,
-            response,
-            prior_weights: saved_prior_weights(model, data, col_map)?,
-            offset,
-            offset_noise,
-        },
-    )
-    .map_err(|reason| format!("location-scale posterior: {reason}"))?;
+    let rows = saved_rows(model, data, col_map, training_headers)?;
+    let posterior = LocationScalePosterior::of_saved(model, rows)
+        .map_err(|reason| format!("location-scale posterior: {reason}"))?;
     let chain = || -> LogDensity<'_> {
         Box::new(|beta, gradient| posterior.log_density(beta, gradient))
     };
     sample_saved_posterior(&fit, cfg, Some(&chain))
+}
+
+/// Draws of a transformation-normal model from its own likelihood.
+fn sample_transformation_normal(
+    model: &SavedModel,
+    data: ArrayView2<'_, f64>,
+    col_map: &HashMap<String, usize>,
+    training_headers: Option<&Vec<String>>,
+    cfg: &SamplingConfig,
+) -> Result<PosteriorSamples, String> {
+    let fit = fit_result_from_saved_model_for_prediction(model)?;
+    let rows = saved_rows(model, data, col_map, training_headers)?;
+    let posterior = TransformationNormalPosterior::of_saved(model, rows)
+        .map_err(|reason| format!("transformation-normal posterior: {reason}"))?;
+    let chain = || -> LogDensity<'_> {
+        Box::new(|beta, gradient| posterior.log_density(beta, gradient))
+    };
+    sample_saved_posterior(&fit, cfg, Some(&chain))
+}
+
+/// Draws of a Bernoulli marginal-slope model from its own likelihood. A fit that armed its
+/// Jeffreys prior stays with the approximation, since the density has no such term.
+fn sample_marginal_slope(
+    model: &SavedModel,
+    data: ArrayView2<'_, f64>,
+    col_map: &HashMap<String, usize>,
+    training_headers: Option<&Vec<String>>,
+    cfg: &SamplingConfig,
+) -> Result<PosteriorSamples, String> {
+    const CONTEXT: &str = "marginal-slope posterior";
+    let fit = fit_result_from_saved_model_for_prediction(model)?;
+    if fit.artifacts.jeffreys_arming_evidence.is_some() {
+        return sample_approximation(model, cfg, CONTEXT);
+    }
+    saved_cone(model, &fit).map_err(|reason| format!("{CONTEXT}: {reason}"))?;
+    let rows = saved_rows(model, data, col_map, training_headers)?;
+    let input = build_predict_input_for_model(
+        model,
+        data,
+        col_map,
+        training_headers,
+        &rows.offset,
+        &rows.offset_noise,
+        model.noise_offset_column.is_some(),
+    )?;
+    let posterior = model
+        .bernoulli_marginal_slope_predictor()?
+        .saved_posterior(&fit, &input, &rows.response, &rows.prior_weights)
+        .map_err(|reason| format!("{CONTEXT}: {reason}"))?;
+    let chain = || -> LogDensity<'_> { Box::new(posterior.log_density()) };
+    sample_saved_posterior(&fit, cfg, Some(&chain))
+}
+
+/// What the likelihood of a saved model reads from its training rows.
+fn saved_rows<'a>(
+    model: &SavedModel,
+    data: ArrayView2<'a, f64>,
+    col_map: &'a HashMap<String, usize>,
+    training_headers: Option<&'a Vec<String>>,
+) -> Result<SavedRows<'a>, String> {
+    let response = parse_formula(&model.formula)?.response;
+    let response = data.column(resolve_role_col(col_map, &response, "response")?).to_owned();
+    let [offset, offset_noise] = saved_offsets(model, data, col_map)?;
+    Ok(SavedRows {
+        data,
+        col_map,
+        training_headers,
+        response,
+        prior_weights: saved_prior_weights(model, data, col_map)?,
+        offset,
+        offset_noise,
+    })
 }
 
 /// Draws of a location-scale survival model from its own likelihood. A fit that armed its Jeffreys
@@ -522,8 +570,47 @@ fn survival_location_scale_posterior(
     col_map: &HashMap<String, usize>,
     training_headers: Option<&Vec<String>>,
 ) -> Result<SurvivalLocationScalePosterior, String> {
+    let rows = saved_survival_rows(model, data, col_map, training_headers)?;
+    let events = saved_event_codes(model, data, col_map, 1)?.mapv(f64::from);
+    let weights = saved_prior_weights(model, data, col_map)?;
+    SurvivalLocationScalePosterior::of_saved(model, rows, events, weights)
+}
+
+/// Draws of a latent survival model from its own likelihood. A fit that armed its Jeffreys prior
+/// stays with the approximation, since the density has no such term.
+fn sample_latent_survival(
+    model: &SavedModel,
+    data: ArrayView2<'_, f64>,
+    col_map: &HashMap<String, usize>,
+    training_headers: Option<&Vec<String>>,
+    cfg: &SamplingConfig,
+) -> Result<PosteriorSamples, String> {
+    const CONTEXT: &str = "latent survival posterior";
+    let fit = fit_result_from_saved_model_for_prediction(model)?;
+    if fit.artifacts.jeffreys_arming_evidence.is_some() {
+        return sample_approximation(model, cfg, CONTEXT);
+    }
+    saved_cone(model, &fit).map_err(|reason| format!("{CONTEXT}: {reason}"))?;
+    let rows = saved_survival_rows(model, data, col_map, training_headers)?;
+    let events = saved_event_codes(model, data, col_map, 1)?;
+    let weights = saved_prior_weights(model, data, col_map)?;
+    let posterior = LatentSurvivalPosterior::of_saved(model, rows, events, weights)
+        .map_err(|reason| format!("{CONTEXT}: {reason}"))?;
+    let chain = || -> LogDensity<'_> {
+        Box::new(|beta, gradient| posterior.log_density(beta, gradient))
+    };
+    sample_saved_posterior(&fit, cfg, Some(&chain))
+}
+
+/// The rows on which the likelihood of a saved survival model stands.
+fn saved_survival_rows(
+    model: &SavedModel,
+    data: ArrayView2<'_, f64>,
+    col_map: &HashMap<String, usize>,
+    training_headers: Option<&Vec<String>>,
+) -> Result<FittedSurvivalRows, String> {
     let [primary_offset, noise_offset] = saved_offsets(model, data, col_map)?;
-    let rows = fitted_survival_rows(&SurvivalPredictRequest {
+    fitted_survival_rows(&SurvivalPredictRequest {
         model,
         data,
         col_map,
@@ -534,10 +621,7 @@ fn survival_location_scale_posterior(
         with_uncertainty: false,
         estimand: SurvivalPredictEstimand::Plugin,
     })
-    .map_err(|error| error.to_string())?;
-    let events = saved_event_codes(model, data, col_map, 1)?.mapv(f64::from);
-    let weights = saved_prior_weights(model, data, col_map)?;
-    SurvivalLocationScalePosterior::of_saved(model, rows, events, weights)
+    .map_err(|error| error.to_string())
 }
 
 fn sample_standard(
@@ -551,22 +635,10 @@ fn sample_standard(
     let saved_spec = model.resolved_termspec.as_ref().ok_or_else(|| {
         "standard posterior sampling requires a frozen fitted term specification; refit".to_string()
     })?;
-    let has_bounded = saved_spec.linear_terms.iter().any(|term| {
-        matches!(
-            term.coefficient_geometry,
-            LinearCoefficientGeometry::Bounded { .. }
-        )
-    });
-    let constrained = saved_cone(model, &fit)
-        .map_err(|reason| format!("standard constrained-coefficient posterior: {reason}"))?
-        .is_some();
-    if has_bounded && constrained {
-        return Err(
-            "standard posterior sampling does not support a model that combines bounded() latent \
-             coordinates with linear inequality constraints"
-                .to_string(),
-        );
-    }
+    let has_bounded = saved_spec.has_bounded_linear_terms();
+    let cone = saved_cone(model, &fit)
+        .map_err(|reason| format!("standard constrained-coefficient posterior: {reason}"))?;
+    let constrained = cone.is_some();
     let is_gaussian = model.likelihood().is_gaussian_identity();
     let is_normal = is_gaussian && !has_bounded && !constrained;
     // Everything but the plain normal draws from the Gaussian working likelihood's own
@@ -587,7 +659,7 @@ fn sample_standard(
         return sample_normal_approximation(model, cfg, "standard gaussian posterior");
     }
     // The quadratic expansion of a Gaussian posterior is the posterior.
-    if constrained && is_gaussian {
+    if constrained && is_gaussian && !has_bounded {
         return sample_saved_posterior(&fit, cfg, None);
     }
 
@@ -603,30 +675,8 @@ fn sample_standard(
     let design = build_term_collection_design(data, &spec)
         .map_err(|e| format!("failed to build term collection design: {e}"))?;
 
-    // bounded() coefficients live on a nonlinear latent-logit chart rather
-    // than in the linear inequality polytope above. Keep their exact
-    // push-forward sampler separate.
-    if has_bounded {
-        let bounded_columns: Vec<gam_models::fit_orchestration::drivers::BoundedSampleColumn> =
-            spec.linear_terms
-                .iter()
-                .enumerate()
-                .filter_map(|(j, term)| match term.coefficient_geometry {
-                    LinearCoefficientGeometry::Bounded { min, max, .. } => Some(
-                        gam_models::fit_orchestration::drivers::BoundedSampleColumn {
-                            col_idx: design.intercept_range.end + j,
-                            min,
-                            max,
-                        },
-                    ),
-                    LinearCoefficientGeometry::Unconstrained => None,
-                })
-                .collect();
-        return sample_standard_bounded(model, cfg, &bounded_columns);
-    }
-
-    // Any other GLM: its exact posterior over the raw design, under the same prior weights
-    // the fit optimized (#2245 finding 16).
+    // Its exact posterior over the raw design, under the same prior weights the fit optimized
+    // (#2245 finding 16).
     let weights = saved_prior_weights(model, data, col_map)?;
     let dense_design_hmc = design
         .design
@@ -670,7 +720,14 @@ fn sample_standard(
     }
     let penalty = weighted_blockwise_penalty_sum(&topology.penalties, &fit.lambdas.to_vec(), p);
     // The warp's penalties are matrix products, symmetric up to their rounding.
-    let penalty = (&penalty + &penalty.t()) / 2.0;
+    let mut penalty = (&penalty + &penalty.t()) / 2.0;
+    // The only penalty on a bounded coefficient is a ridge on its logit.
+    let mode = cone.map_or(&fit.beta, |law| &law.mode);
+    let bounded = BoundedTangent::new(&spec, design.intercept_range.end, mode, &fit.beta)?;
+    let mut ridges = Array1::<f64>::zeros(p);
+    for column in bounded.columns() {
+        ridges[column] = std::mem::take(&mut penalty[[column, column]]);
+    }
 
     let saved_offset_vec = saved_offset(model.offset_column.as_deref(), data, col_map)?;
     let base_offset =
@@ -692,7 +749,11 @@ fn sample_standard(
             warp: warp.as_ref(),
         },
     )?;
-    sample_saved_posterior(&fit, cfg, Some(&|| posterior.log_density()))
+    if has_bounded {
+        sample_bounded(&fit, cfg, &bounded, &ridges, &posterior)
+    } else {
+        sample_saved_posterior(&fit, cfg, Some(&|| posterior.log_density()))
+    }
 }
 
 /// Carry the smoothing-parameter uncertainty into exact-likelihood draws
@@ -808,55 +869,39 @@ fn symmetric_function(
     scaled.dot(&eigenvectors.t())
 }
 
-/// Exact posterior draws for a standard GLM with `bounded()` coefficients.
-///
-/// The bounded coefficients are sampled on their natural latent (logit) scale —
-/// where the Laplace approximation is Gaussian — and every draw is pushed
-/// through the exact interval map so user-scale draws always lie strictly inside
-/// `[min, max]` and carry the boundary-induced skew. Non-bounded coefficients
-/// are drawn as the ordinary Gaussian Laplace component of the same joint
-/// posterior, so cross-coefficient correlations with the bounded columns are
-/// preserved (the latent precision is the full `H_latent = J H_user J`).
-fn sample_standard_bounded(
-    model: &SavedModel,
+/// Draws of a standard model with `bounded()` coefficients, which have no bound to meet in the
+/// coordinates of `bounded`. `posterior` has the penalties of the other coefficients, and `ridges`
+/// those of the logits. A fit that armed its Jeffreys prior, a term this density does not have, is
+/// drawn from its normal approximation.
+fn sample_bounded(
+    fit: &UnifiedFitResult,
     cfg: &SamplingConfig,
-    bounded_columns: &[gam_models::fit_orchestration::drivers::BoundedSampleColumn],
+    bounded: &BoundedTangent,
+    ridges: &Array1<f64>,
+    posterior: &GlmPosterior<'_>,
 ) -> Result<PosteriorSamples, String> {
-    let fit = fit_result_from_saved_model_for_prediction(model)?;
-    let mode = fit.beta.clone();
-    let p = mode.len();
-    if p == 0 {
-        return Err(
-            "standard bounded-coefficient posterior: cannot sample from an empty coefficient vector"
-                .to_string(),
-        );
-    }
-    // The bounded fit exports the UNSCALED user-scale penalized Hessian; the
-    // latent sampler reconstructs the latent precision from it via the exact
-    // inverse delta-method. (`explicit_fit_hessian_for_whitening` returns this
-    // same user-scale penalized Hessian for a saved standard fit.)
-    let user_hessian =
-        explicit_fit_hessian_for_whitening(&fit, p, "saved standard bounded-coefficient model")?;
-    // The exported Hessian carries unit implicit dispersion, so the latent
-    // posterior covariance is `cov_scale·H_latent⁻¹` with `cov_scale` the
-    // coefficient-covariance scale the fit used for `Vb` (`σ̂²` for a profiled
-    // Gaussian, `1` for fixed-scale Binomial). Re-applying `√cov_scale` here
-    // keeps the draw spread identical to the reported `summary().std_error`
-    // (gam#1514); the truncated-constraint path does the analogous √φ lift.
-    let sqrt_cov_scale =
-        sampling_sqrt_covariance_scale(&fit, "standard bounded-coefficient posterior")?;
-    let n_total = cfg.n_samples.saturating_mul(CHAINS);
-    let samples = gam_models::fit_orchestration::drivers::sample_bounded_latent_posterior_internal(
-        &mode,
-        user_hessian,
-        bounded_columns,
-        n_total,
-        sqrt_cov_scale,
-        chain_stream_seed(cfg.seed, 0, 0xB0DD_ED5E_ED90_1A7Cu64),
-    )
-    .map_err(|e| format!("standard bounded-coefficient posterior sampling failed: {e}"))?;
-
-    Ok(PosteriorSamples::independent(samples, InferenceCovarianceMode::Conditional))
+    let ridges = ridges / sampling_sqrt_covariance_scale(fit, "bounded coefficients")?.powi(2);
+    let log_density = || -> LogDensity<'_> {
+        let mut of_coefficients = posterior.log_density();
+        let ridges = &ridges;
+        Box::new(move |coordinates, gradient| {
+            let mut beta = coordinates.clone();
+            let slopes = bounded.to_coefficients(beta.view_mut());
+            let value = of_coefficients(&beta, gradient)?;
+            *gradient *= &slopes;
+            Some(value + bounded.log_prior(coordinates, ridges, gradient)?)
+        })
+    };
+    let followed: Option<&dyn Fn() -> _> = match fit.artifacts.jeffreys_arming_evidence {
+        Some(_) => None,
+        None => Some(&log_density),
+    };
+    let to_coefficients = |mut draws: ArrayViewMut2<'_, f64>| {
+        for draw in draws.rows_mut() {
+            bounded.to_coefficients(draw);
+        }
+    };
+    sample_bent_posterior(fit, cfg, followed, Some(&to_coefficients))
 }
 
 /// Draws from the posterior of a saved fit at its smoothing parameters.
@@ -876,19 +921,25 @@ fn sample_saved_posterior<'a>(
     cfg: &SamplingConfig,
     log_density: Option<&dyn Fn() -> LogDensity<'a>>,
 ) -> Result<PosteriorSamples, String> {
-    sample_bent_posterior(fit, cfg, log_density, |_| ())
+    let cut = fit.geometry.as_ref().is_some_and(|saved| saved.constrained_posterior.is_some());
+    if !cut && log_density.is_none() {
+        return Err(
+            "posterior draws: the fit saved no posterior cut to its constraints; refit".to_string()
+        );
+    }
+    sample_bent_posterior(fit, cfg, log_density, None)
 }
 
-/// [`sample_saved_posterior`] for a density of `v`, where `to_coefficients` turns draws of `v`,
-/// one to a row, into draws of `β`.
+/// [`sample_saved_posterior`] for a density of `v`, where `bend` turns draws of `v`, one to a row,
+/// into draws of `β`. It leaves a draw that is not a number where `v` is outside the support.
 ///
-/// The map keeps volumes and constraints, and to first order it is the identity at the published
-/// coefficients, so the curvature the fit saved is that of the density of `v` too.
+/// The curvature and the constraints the fit saved are those of the density of `v`: to first order
+/// `bend` is the identity at the published coefficients, and it changes no value of a constraint.
 fn sample_bent_posterior<'a>(
     fit: &UnifiedFitResult,
     cfg: &SamplingConfig,
     log_density: Option<&dyn Fn() -> LogDensity<'a>>,
-    to_coefficients: impl Fn(ArrayViewMut2<'_, f64>),
+    bend: Option<&dyn Fn(ArrayViewMut2<'_, f64>)>,
 ) -> Result<PosteriorSamples, String> {
     const CONTEXT: &str = "posterior draws";
     refuse_withheld_covariance(fit, CONTEXT)?;
@@ -906,11 +957,6 @@ fn sample_bent_posterior<'a>(
         ));
     }
     let law = geometry.constrained_posterior.as_ref();
-    if law.is_none() && log_density.is_none() {
-        return Err(
-            "posterior draws: the fit saved no posterior cut to its constraints; refit".to_string()
-        );
-    }
 
     // A constrained fit is drawn in the units of its solve, whose tolerance the start answers to.
     let p = gauge.reduced_total();
@@ -943,11 +989,13 @@ fn sample_bent_posterior<'a>(
             })
         }
     });
+    let penalized_hessian = explicit_fit_hessian_for_whitening(fit, p, CONTEXT)?;
+    let sqrt_scale = sampling_sqrt_covariance_scale(fit, CONTEXT)?;
     let draws = sample_reflective_hmc(
         &GaussianReference {
             center: &center,
-            penalized_hessian: explicit_fit_hessian_for_whitening(fit, p, CONTEXT)?,
-            sqrt_scale: sampling_sqrt_covariance_scale(fit, CONTEXT)? / unit,
+            penalized_hessian,
+            sqrt_scale: sqrt_scale / unit,
         },
         &start,
         constraints.as_ref(),
@@ -956,43 +1004,68 @@ fn sample_bent_posterior<'a>(
         chain_stream_seed(cfg.seed, 0, 0x0F65_83B2_BC71_4D9E),
     )
     .map_err(|error| format!("posterior draws: {error}"))?;
-    let sampler = match log_density {
-        Some(_) => PosteriorSampler::ReflectiveHmc {
+    let sampler = match (log_density, law) {
+        (Some(_), _) => PosteriorSampler::ReflectiveHmc {
             accepted: draws.accepted,
             proposals: CHAINS * cfg.n_samples,
         },
-        None => PosteriorSampler::TruncatedLaplaceHmc,
+        (None, Some(_)) => PosteriorSampler::TruncatedLaplaceHmc,
+        (None, None) => PosteriorSampler::Laplace,
     };
     // Diagnosed where the chains move. A coefficient without a coordinate is constant among the
     // saved ones, and has no R-hat.
     let mut result = draws.into_result(sampler);
-    let to_saved = |active: &Array2<f64>| match &lift {
-        Some(lift) => active.dot(&lift.t()) + origin,
-        None => active + origin,
-    };
-    let mut samples = to_saved(&result.samples);
-    to_coefficients(samples.view_mut());
-    validate_all_finite("posterior draws", samples.iter().copied())?;
     // The correction is a linear map, which would carry draws across a constraint (#3184). It acts
-    // on `θ`, because a saved coefficient without a coordinate has no variance.
+    // where the chains move, because a saved coefficient without a coordinate has no variance.
+    // It starts from the covariance that the likelihood and the penalties give the draws. The
+    // published conditional one can hold more: that of a marginal slope holds the uncertainty of
+    // the score's estimated law (#2484).
+    let drawn = bend.filter(|_| law.is_none()).map(|_| result.samples.clone());
     if law.is_none() {
         let back = lift.as_ref().map(left_inverse).transpose()?;
         let active = |covariance: &Array2<f64>| match &back {
             Some(back) => back.dot(covariance).dot(&back.t()),
             None => covariance.clone(),
         };
-        samples -= origin;
-        result.set_samples(match &back {
-            Some(back) => samples.dot(&back.t()),
-            None => samples,
-        });
-        recolor_to_smoothing_corrected_covariance(
-            &mut result,
-            fit.beta_covariance().map(active).as_ref(),
-            fit.beta_covariance_corrected().map(active).as_ref(),
-        )?;
-        samples = to_saved(&result.samples);
+        let corrected = fit.beta_covariance_corrected();
+        if let Some(published) = corrected.or(fit.beta_covariance()) {
+            let spread = penalized_hessian
+                .cholesky(Side::Lower)
+                .map_err(|error| format!("posterior draws: the saved curvature: {error:?}"))?
+                .solve_mat(&(Array2::eye(p) * sqrt_scale.powi(2)));
+            let published = active(published);
+            recolor_to_smoothing_corrected_covariance(
+                &mut result,
+                Some(&spread),
+                Some(&published),
+            )?;
+        }
+        if corrected.is_none() {
+            result.covariance = InferenceCovarianceMode::Conditional;
+        }
     }
+    let to_saved = |active: &Array2<f64>| {
+        let mut samples = match &lift {
+            Some(lift) => active.dot(&lift.t()) + origin,
+            None => active + origin,
+        };
+        if let Some(bend) = bend {
+            bend(samples.view_mut());
+        }
+        samples
+    };
+    let mut samples = to_saved(&result.samples);
+    // Where the support ends, the correction can carry a draw beyond it. That one stays as drawn.
+    if let Some(drawn) = drawn {
+        let outside: Vec<usize> = (0..samples.nrows())
+            .filter(|&row| samples.row(row).iter().any(|value| !value.is_finite()))
+            .collect();
+        let kept = to_saved(&drawn.select(Axis(0), &outside));
+        for (&row, kept) in outside.iter().zip(kept.rows()) {
+            samples.row_mut(row).assign(&kept);
+        }
+    }
+    validate_all_finite("posterior draws", samples.iter().copied())?;
     result.set_samples(samples);
     Ok(result)
 }
@@ -1026,9 +1099,10 @@ fn sample_survival(
         SurvivalLikelihoodMode::LocationScale => {
             return sample_survival_location_scale(model, data, col_map, training_headers, cfg);
         }
-        SurvivalLikelihoodMode::Latent
-        | SurvivalLikelihoodMode::LatentBinary
-        | SurvivalLikelihoodMode::MarginalSlope => {
+        SurvivalLikelihoodMode::Latent | SurvivalLikelihoodMode::LatentBinary => {
+            return sample_latent_survival(model, data, col_map, training_headers, cfg);
+        }
+        SurvivalLikelihoodMode::MarginalSlope => {
             return sample_approximation(model, cfg, "survival posterior");
         }
     };
@@ -1258,7 +1332,7 @@ fn sample_survival(
             Some(value)
         })
     };
-    sample_bent_posterior(&fit, cfg, Some(&log_density), |mut draws| {
+    let to_coefficients = |mut draws: ArrayViewMut2<'_, f64>| {
         draws.axis_chunks_iter_mut(Axis(0), cfg.n_samples).into_par_iter().for_each(|mut chain| {
             for (cause, hazard) in hazards.iter().enumerate() {
                 let mut workspace = hazard.workspace();
@@ -1268,7 +1342,8 @@ fn sample_survival(
                 }
             }
         });
-    })
+    };
+    sample_bent_posterior(&fit, cfg, Some(&log_density), Some(&to_coefficients))
 }
 
 /// The time wiggle's penalties on the saved knots, each with its nullspace
@@ -1605,6 +1680,30 @@ mod tests {
         (SavedModel::from_payload(payload), data)
     }
 
+    /// The draws take on a variance that was added to the published covariance, as that of a
+    /// marginal slope's estimated score law is (#2484). Three times the covariance on top of it
+    /// doubles the spread.
+    #[test]
+    fn draws_carry_a_variance_added_to_the_published_covariance() {
+        let rows: Vec<[f64; 2]> = (0..40)
+            .map(|i| {
+                let x = f64::from(i) / 20.0 - 1.0;
+                [x, x + 0.3 * (7.0 * f64::from(i)).sin()]
+            })
+            .collect();
+        let (model, data) = location_scale_model("y ~ x", &rows);
+        let mut payload = model.payload().clone();
+        let fit = payload.fit_result.as_mut().expect("a fitted state");
+        let published = fit.beta_covariance_corrected().or(fit.beta_covariance());
+        let added = published.expect("a covariance") * 3.0;
+        fit.add_coefficient_covariance_correction(&added).expect("a covariance");
+        let [plain, widened] = [model, SavedModel::from_payload(payload)]
+            .map(|model| draws_of(&model, &data, 500).posterior_std);
+        for (plain, widened) in plain.iter().zip(&widened) {
+            approx::assert_relative_eq!(*widened, 2.0 * plain, max_relative = 1e-8);
+        }
+    }
+
     /// Thirty lives, some of them censored. The cone holds the time coefficients alone, so along
     /// every other coefficient the slope of the log density averages to zero over its own draws.
     #[test]
@@ -1661,6 +1760,88 @@ mod tests {
             let mean = slope.mean().expect("draws");
             let error = slope.std(1.0) / draws.ess.sqrt();
             assert!(mean.abs() <= 5.0 * error, "coefficient {j}: mean slope {mean}, error {error}");
+        }
+    }
+
+    /// Thirty yes/no rows leave the logit of a bounded slope a posterior far from normal, under
+    /// the default prior and under a Beta prior. At the strength of the fit the draws have the
+    /// means and the spreads that a grid over the intercept and the logit gives.
+    #[test]
+    fn draws_of_a_bounded_slope_match_quadrature() {
+        use gam_math::special::softplus;
+        use gam_models::fit_orchestration::{FitConfig, fit_formula_to_payload};
+        use gam_terms::smooth::{BoundedCoefficientPriorSpec, LinearCoefficientGeometry};
+        use rand::RngExt;
+
+        let sigmoid = |logit: f64| (-softplus(-logit)).exp();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(31);
+        let rows: Vec<(f64, bool)> = (0..30)
+            .map(|i| f64::from(i) / 14.5 - 1.0)
+            .map(|x| (x, rng.random::<f64>() < sigmoid(0.3 + 1.2 * x)))
+            .collect();
+        let records = rows
+            .iter()
+            .map(|(x, yes)| vec![format!("{x:.17e}"), u8::from(*yes).to_string()].into())
+            .collect();
+        let headers = vec!["x".to_string(), "y".to_string()];
+        let data = gam_data::encode_recordswith_inferred_schema(headers, records).expect("encode");
+        let config = FitConfig { family: Some("binomial".to_string()), ..FitConfig::default() };
+        let terms = ["bounded(x, min=-1, max=3)", "bounded(x, min=0, max=2, target=0.5, strength=3)"];
+        for term in terms {
+            let mut payload =
+                fit_formula_to_payload(format!("y ~ {term}"), &data, &config).expect("a model");
+            let fit = payload.fit_result.as_mut().expect("a fitted state");
+            // The grid is at one strength, so the draws take no correction for its uncertainty.
+            fit.covariance_corrected = fit.covariance_conditional.clone();
+            let strength = fit.lambdas.first().copied().unwrap_or(0.0);
+            let model = SavedModel::from_payload(payload);
+            let spec = model.resolved_termspec.as_ref().expect("saved terms");
+            let LinearCoefficientGeometry::Bounded { min, max, prior } =
+                spec.linear_terms[0].coefficient_geometry.clone()
+            else {
+                panic!("`{term}` has a bounded slope");
+            };
+            let design = build_term_collection_design(data.values.view(), spec).expect("a design");
+            let log_prior = |logit: f64| match prior {
+                BoundedCoefficientPriorSpec::Beta { a, b } => {
+                    -a * softplus(-logit) - b * softplus(logit)
+                }
+                BoundedCoefficientPriorSpec::Shrinkage => {
+                    let from_zero = logit - (-min / max).ln();
+                    -0.5 * strength * design.penalties[0].local[[0, 0]] * from_zero.powi(2)
+                }
+            };
+            let points = (-160..=160).flat_map(|i| (-400..=400).map(move |j| (i, j)));
+            let nodes: Vec<([f64; 2], f64)> = points
+                .map(|(i, j)| (0.05 * f64::from(i), 0.05 * f64::from(j)))
+                .map(|(level, logit)| {
+                    let slope = min + (max - min) * sigmoid(logit);
+                    let log_likelihood: f64 = rows
+                        .iter()
+                        .map(|&(x, yes)| (level + slope * x) * if yes { 1.0 } else { -1.0 })
+                        .map(|margin| -softplus(-margin))
+                        .sum();
+                    ([level, slope], log_likelihood + log_prior(logit))
+                })
+                .collect();
+            let top = nodes.iter().fold(f64::NEG_INFINITY, |top, node| top.max(node.1));
+            let mass: f64 = nodes.iter().map(|node| (node.1 - top).exp()).sum();
+            let expect = |value: &dyn Fn(&[f64; 2]) -> f64| {
+                nodes.iter().map(|(at, log)| value(at) * (log - top).exp()).sum::<f64>() / mass
+            };
+
+            let draws = draws_of(&model, &data, 4000);
+            assert!(draws.sampler.acceptance_rate().is_some(), "{term}: they follow a density");
+            assert!(draws.converged, "{term}: rhat {}, ess {}", draws.rhat, draws.ess);
+            let error = 5.0 / draws.ess.sqrt();
+            assert!(error < 0.1, "{term}: ess {}", draws.ess);
+            for j in 0..2 {
+                let mean = expect(&|at| at[j]);
+                let sd = expect(&|at| (at[j] - mean).powi(2)).sqrt();
+                let (got, spread) = (draws.posterior_mean[j], draws.posterior_std[j]);
+                assert!((got - mean).abs() < error * sd, "{term}, {j}: mean {got}, not {mean}");
+                assert!((spread / sd - 1.0).abs() < error, "{term}, {j}: sd {spread}, not {sd}");
+            }
         }
     }
 

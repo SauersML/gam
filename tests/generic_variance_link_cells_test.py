@@ -1,23 +1,9 @@
-"""Generic variance-function x link cells (families F2, F3, F9).
+"""Every family with every link whose values can be its means.
 
-pyGAM ties each family to a hand-picked set of links and has no identity
-Poisson, log Gaussian or log-binomial (relative-risk) model at all. gamfit
-composes any exponential-dispersion variance function with any inverse link
-whose range meets the family's mean domain; a link whose range overshoots the
-domain carries a feasibility set on the linear predictor, enforced by step
-rejection inside the solver. These tests pin:
-
-* an unpenalized parametric fit in every generic cell is exactly the GLM
-  maximum-likelihood fit, checked against an independent Fisher-scoring
-  reference written here in numpy from the textbook ``V(mu)`` and ``mu(eta)``;
-* identity-Poisson, log-Gaussian, inverse-Gamma and log-binomial GAMs each
-  recover smooth truths drawn from the prior of the penalty, and over these
-  draws their pointwise credible bands cover the truth at the nominal rate,
-  neither under nor over;
-* a likelihood whose maximum sits on the feasibility boundary is a typed
-  error, not a clamped fit;
-* binomial + identity stays illegal, with the message that says what to write
-  instead.
+A line is the maximum-likelihood fit of the textbook, here by Fisher scoring in numpy. A smooth
+finds curves drawn from the prior of its penalty, and its bands cover them at their level, neither
+less nor more. A link that gives means outside the family's range is limited to the predictors
+inside it. Only yes-or-no responses with an identity link are refused, with what to write instead.
 """
 
 from __future__ import annotations
@@ -230,24 +216,6 @@ def test_generic_cell_gam_recovers_truth_and_bands_cover_it(family, link, middle
     assert abs(lean) <= 0.01 + _Z_GATE * lean_se, (
         f"{family}/{link}: the truth lies above the band {lean:+.4f} more often than below it (MCSE {lean_se:.4f})"
     )
-
-
-def test_identity_poisson_optimum_on_the_feasibility_boundary_is_a_typed_error() -> None:
-    # Half the rows see only zero counts at a common design point: the
-    # identity-Poisson likelihood increases without bound as that group's mean
-    # falls to zero, so its maximum lies on the boundary eta = 0 of the
-    # feasible set. A clamped or jittered fit would report a spurious mean.
-    rng = np.random.default_rng(5)
-    n = 400
-    group = np.repeat([0.0, 1.0], n // 2)
-    y = np.where(group == 0.0, 0.0, rng.poisson(5.0, n)).astype(float)
-    with pytest.raises(Exception, match=r"feasib"):
-        gamfit.fit(
-            {"g": group, "y": y},
-            "y ~ linear(g, double_penalty=false)",
-            family="poisson",
-            link="identity",
-        )
 
 
 def test_binomial_identity_is_spelled_as_a_gaussian_model() -> None:

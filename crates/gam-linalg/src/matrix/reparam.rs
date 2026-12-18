@@ -4,7 +4,7 @@ use crate::faer_ndarray::{fast_ab, fast_atb, fast_atv};
 use super::design::DesignMatrix;
 use super::operator::{DenseDesignOperator, LinearOperator};
 use super::sparse_factor::SparseFactor;
-use gam_runtime::resource::{MaterializationPolicy, MatrixMaterializationError};
+use gam_runtime::resource::MatrixMaterializationError;
 use ndarray::{Array1, Array2, ArrayView2, ArrayViewMut2, Axis};
 use std::ops::Range;
 use std::sync::Arc;
@@ -97,10 +97,6 @@ impl DenseDesignOperator for ReparamOperator {
         let qm = fast_ab(&self.qs, middle);
         let m_orig = fast_ab(&qm, &self.qs.t().to_owned());
         self.x_original.quadratic_form_diag(&m_orig)
-    }
-
-    fn materialization_policy(&self) -> Option<MaterializationPolicy> {
-        self.x_original.materialization_policy()
     }
 
     fn apply_columns(&self, cols: &[usize]) -> Array2<f64> {

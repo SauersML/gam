@@ -1,9 +1,10 @@
 use crate::bms::{
-    BernoulliMarginalSlopeSavedAloReplay, BernoulliMarginalSlopeSavedAloReplayInput,
-    DeviationRuntime, EmpiricalZGrid, LatentMeasureKind, LatentZConditionalCalibration,
+    BernoulliMarginalSlopePosterior, BernoulliMarginalSlopeSavedAloReplay,
+    BernoulliMarginalSlopeSavedRows, DeviationRuntime, EmpiricalZGrid, LatentMeasureKind,
+    LatentZConditionalCalibration,
     bernoulli_marginal_link_map, replay_saved_bernoulli_marginal_slope_alo,
 };
-use crate::inference::model::SavedLatentZNormalization;
+use crate::inference::model::{FittedModel, PredictModelClass, SavedLatentZNormalization};
 use crate::latent_anchor::{
     AnchorGridOwned, anchor_first_derivatives, gaussian_anchor, solve_anchor_from,
 };
@@ -380,6 +381,65 @@ struct FlexibleRow {
     by_coefficients: Array1<f64>,
 }
 
+impl FittedModel {
+    /// The predictor of a saved Bernoulli marginal-slope model, or why it has none.
+    pub fn bernoulli_marginal_slope_predictor(
+        &self,
+    ) -> Result<BernoulliMarginalSlopePredictor, String> {
+        if !matches!(
+            self.predict_model_class(),
+            PredictModelClass::BernoulliMarginalSlope
+        ) {
+            return Err(format!(
+                "bernoulli_marginal_slope_predictor: model is not a bernoulli marginal-slope \
+                 model (class {:?})",
+                self.predict_model_class()
+            ));
+        }
+        let runtime = self
+            .saved_prediction_runtime()
+            .map_err(|err| format!("bernoulli marginal-slope predictor runtime: {err}"))?;
+        let unified = self.unified().ok_or_else(|| {
+            "bernoulli marginal-slope predictor requires a unified fit".to_string()
+        })?;
+        let payload = self.payload();
+        let z_column = payload.z_column().cloned().ok_or_else(|| {
+            "bernoulli marginal-slope predictor requires a saved z column".to_string()
+        })?;
+        BernoulliMarginalSlopePredictor::from_unified(
+            unified,
+            z_column,
+            payload.latent_z_normalization.ok_or_else(|| {
+                "marginal-slope predictor requires saved latent-z normalization".to_string()
+            })?,
+            payload.latent_measure.clone().ok_or_else(|| {
+                "marginal-slope predictor requires a saved latent measure".to_string()
+            })?,
+            payload.marginal_baseline.ok_or_else(|| {
+                "marginal-slope predictor requires a saved marginal baseline".to_string()
+            })?,
+            payload.baseline_slope.ok_or_else(|| {
+                "marginal-slope predictor requires a saved slope baseline".to_string()
+            })?,
+            runtime.inverse_link.clone().ok_or_else(|| {
+                "marginal-slope predictor requires a resolved inverse link".to_string()
+            })?,
+            self.family_state
+                .frailty()
+                .ok_or_else(|| {
+                    "marginal-slope predictor requires a saved frailty spec".to_string()
+                })?
+                .clone(),
+            runtime.score_warp,
+            runtime.link_deviation,
+            runtime.latent_z_conditional_calibration,
+            // The Bernoulli predictor's primary design IS the marginal design.
+            LatentConditioningSpan::PrimaryDesign,
+            runtime.residual_repair,
+        )
+    }
+}
+
 impl BernoulliMarginalSlopePredictor {
     pub fn likelihood_family(&self) -> LikelihoodSpec {
         LikelihoodSpec::binomial_probit()
@@ -397,13 +457,13 @@ impl BernoulliMarginalSlopePredictor {
     ) -> Result<BernoulliMarginalSlopeSavedAloAffineState, EstimationError> {
         let latent_z_raw = input.auxiliary_scalar.as_ref().ok_or_else(|| {
             EstimationError::InvalidInput(format!(
-                "saved marginal-slope ALO requires auxiliary z column '{}'",
+                "a saved marginal-slope model requires auxiliary z column '{}'",
                 self.z_column
             ))
         })?;
         let secondary_design = input.design_noise.as_ref().ok_or_else(|| {
             EstimationError::InvalidInput(
-                "saved marginal-slope ALO requires the fitted slope design".to_string(),
+                "a saved marginal-slope model requires the fitted slope design".to_string(),
             )
         })?;
         let n = input.design.nrows();
@@ -416,7 +476,7 @@ impl BernoulliMarginalSlopePredictor {
                 .is_some_and(|offset| offset.len() != n)
         {
             return Err(EstimationError::InvalidInput(format!(
-                "saved marginal-slope ALO row mismatch: primary={n}, slope={}, z={}, primary_offset={}, slope_offset={}",
+                "saved marginal-slope row mismatch: primary={n}, slope={}, z={}, primary_offset={}, slope_offset={}",
                 secondary_design.nrows(),
                 latent_z_raw.len(),
                 input.offset.len(),
@@ -427,7 +487,7 @@ impl BernoulliMarginalSlopePredictor {
             || secondary_design.ncols() != self.beta_slope.len()
         {
             return Err(EstimationError::InvalidInput(format!(
-                "saved marginal-slope ALO coefficient mismatch: marginal design/beta={}/{}, slope design/beta={}/{}",
+                "saved marginal-slope coefficient mismatch: marginal design/beta={}/{}, slope design/beta={}/{}",
                 input.design.ncols(),
                 self.beta_marginal.len(),
                 secondary_design.ncols(),
@@ -438,7 +498,7 @@ impl BernoulliMarginalSlopePredictor {
         let latent_z = self.latent_score_map().apply(
             latent_z_raw,
             &input.design,
-            "saved marginal-slope ALO",
+            "saved marginal-slope",
         )?;
         let marginal_eta = input
             .design
@@ -473,14 +533,14 @@ impl BernoulliMarginalSlopePredictor {
             LatentMeasureKind::LocalEmpirical { centers, .. } => {
                 let conditioning = self.local_conditioning_view(input).ok_or_else(|| {
                     EstimationError::InvalidInput(
-                        "saved BMS ALO with a local empirical latent measure requires the persisted conditioning matrix"
+                        "a saved marginal-slope model with a local empirical latent measure requires the persisted conditioning matrix"
                             .to_string(),
                     )
                 })?;
                 let expected_dimension = centers.first().map_or(0, Vec::len);
                 if conditioning.dim() != (n_rows, expected_dimension) {
                     return Err(EstimationError::InvalidInput(format!(
-                        "saved BMS ALO local empirical conditioning is {}x{}; expected {n_rows}x{expected_dimension}",
+                        "saved marginal-slope local empirical conditioning is {}x{}; expected {n_rows}x{expected_dimension}",
                         conditioning.nrows(),
                         conditioning.ncols(),
                     )));
@@ -505,10 +565,35 @@ impl BernoulliMarginalSlopePredictor {
         response: &Array1<f64>,
         prior_weights: &Array1<f64>,
     ) -> Result<BernoulliMarginalSlopeSavedAloReplay, EstimationError> {
+        let replay = replay_saved_bernoulli_marginal_slope_alo;
+        self.on_saved_rows(input, response, prior_weights, replay)
+    }
+
+    /// The posterior of `fit`, which this predictor was made of, on the rows it was fitted to.
+    pub fn saved_posterior(
+        &self,
+        fit: &UnifiedFitResult,
+        input: &PredictInput,
+        response: &Array1<f64>,
+        prior_weights: &Array1<f64>,
+    ) -> Result<BernoulliMarginalSlopePosterior, EstimationError> {
+        self.on_saved_rows(input, response, prior_weights, |rows| {
+            BernoulliMarginalSlopePosterior::of_saved(fit, rows)
+        })
+    }
+
+    /// What `read` makes of the fitted likelihood on these rows.
+    fn on_saved_rows<T>(
+        &self,
+        input: &PredictInput,
+        response: &Array1<f64>,
+        prior_weights: &Array1<f64>,
+        read: impl FnOnce(BernoulliMarginalSlopeSavedRows<'_>) -> Result<T, String>,
+    ) -> Result<T, EstimationError> {
         let affine = self.saved_alo_affine_state(input)?;
         let slope_design = input.design_noise.as_ref().ok_or_else(|| {
             EstimationError::InvalidInput(
-                "saved BMS ALO requires the persisted slope design".to_string(),
+                "a saved marginal-slope model requires the persisted slope design".to_string(),
             )
         })?;
         let latent_measure = self.saved_alo_latent_measure(input, response.len())?;
@@ -516,7 +601,7 @@ impl BernoulliMarginalSlopePredictor {
             Some(geometry) => Some(self.residual_feature_view(input, geometry)?.to_owned()),
             None => None,
         };
-        replay_saved_bernoulli_marginal_slope_alo(BernoulliMarginalSlopeSavedAloReplayInput {
+        read(BernoulliMarginalSlopeSavedRows {
             base_link: &self.base_link,
             marginal_design: &input.design,
             slope_design,

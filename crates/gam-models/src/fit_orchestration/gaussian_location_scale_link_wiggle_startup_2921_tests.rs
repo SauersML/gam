@@ -15,7 +15,7 @@ use super::fit_model;
 use super::LinkWiggleFormulaSpec;
 use super::request::{FitRequest, FitResult, GaussianLocationScaleFitRequest};
 use crate::custom_family::BlockwiseFitOptions;
-use crate::gamlss::{GaussianLocationScaleFitResult, GaussianLocationScaleTermSpec};
+use crate::gamlss::{GaussianLocationScaleFitResult, LocationScaleTermSpec};
 use gam_solve::model_types::CurvatureAdmissibility;
 use gam_problem::WigglePenaltyConfig;
 use gam_terms::basis::{
@@ -145,13 +145,13 @@ fn fit(
     let spec = termspec(request);
     let fit_request = GaussianLocationScaleFitRequest {
         data: table.data.view(),
-        spec: GaussianLocationScaleTermSpec {
+        spec: LocationScaleTermSpec {
             y: table.y.clone(),
             weights: Array1::ones(ROWS),
             meanspec: spec.clone(),
-            log_sigmaspec: spec,
+            noisespec: spec,
             mean_offset: Array1::zeros(ROWS),
-            log_sigma_offset: Array1::zeros(ROWS),
+            noise_offset: Array1::zeros(ROWS),
         },
         wiggle,
         options: BlockwiseFitOptions {
@@ -249,20 +249,20 @@ fn read_fit(fit: &GaussianLocationScaleFitResult, table: &Table, label: &str) ->
         .eta
         .mapv(|eta| fit.response_scale * fit.sigma_floor + eta.exp());
     let (mu_from_basis, mu_from_states, wiggle_state_defect) =
-        match (&fit.wiggle_knots, fit.wiggle_degree, &fit.beta_link_wiggle) {
-            (Some(knots), Some(degree), Some(beta)) => {
+        match &fit.wiggle {
+            Some(wiggle) => {
                 let basis = crate::wiggle::monotone_wiggle_basis_from_knots(
                     eta_mu.view(),
-                    knots,
-                    degree,
+                    &Array1::from(wiggle.knots.clone()),
+                    wiggle.degree,
                 )
                 .unwrap_or_else(|error| panic!("{label}: wiggle basis at the fitted mean: {error}"));
                 assert_eq!(
                     basis.ncols(),
-                    beta.len(),
+                    wiggle.beta.len(),
                     "{label}: the wiggle basis and its coefficients disagree in width"
                 );
-                let from_basis = basis.dot(&Array1::from(beta.clone()));
+                let from_basis = basis.dot(&Array1::from(wiggle.beta.clone()));
                 let from_states = &states[2].eta;
                 let defect = from_basis
                     .iter()
@@ -270,8 +270,7 @@ fn read_fit(fit: &GaussianLocationScaleFitResult, table: &Table, label: &str) ->
                     .fold(0.0_f64, |acc, (a, b)| acc.max((a - b).abs()));
                 (eta_mu + &from_basis, eta_mu + from_states, defect)
             }
-            (None, None, None) => (eta_mu.clone(), eta_mu.clone(), 0.0),
-            _ => panic!("{label}: the fit records only part of a link wiggle"),
+            None => (eta_mu.clone(), eta_mu.clone(), 0.0),
         };
     let (log_likelihood_from_basis, _) = gaussian_log_likelihood(&table.y, &mu_from_basis, &sigma);
     let (log_likelihood_from_states, log_likelihood_mass) =
@@ -323,7 +322,7 @@ fn check_request(request: Request) {
     let wiggle_label = format!("{}, default link wiggle", request.label());
     let plain_verdict = assert_certified(&plain, &plain_label);
     let wiggle_verdict = assert_certified(&wiggle, &wiggle_label);
-    assert!(wiggle.beta_link_wiggle.is_some(), "{wiggle_label}: no wiggle coefficients");
+    assert!(wiggle.wiggle.is_some(), "{wiggle_label}: no wiggle");
     let plain_reading = read_fit(&plain, &table, &plain_label);
     let wiggle_reading = read_fit(&wiggle, &table, &wiggle_label);
     for (label, fit, reading, verdict) in [

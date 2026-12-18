@@ -139,16 +139,6 @@ def cli_inputs():
     return frame, gamfit.fit(frame, "y ~ x")
 
 
-def _cli_binary() -> Path:
-    configured = os.environ.get("GAM_CLI_BIN")
-    candidates = [Path(configured)] if configured else []
-    candidates += [ROOT / "target/release/gam", ROOT / "target/debug/gam"]
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    raise AssertionError("build the CLI first with `cargo build --release -p gam-cli`")
-
-
 def cli_examples():
     for language in ("bash", "sh"):
         for parameter in examples(language):
@@ -159,14 +149,14 @@ def cli_examples():
 
 
 @pytest.mark.parametrize("path,line,code", list(cli_examples()))
-def test_cli_documentation_example(path, line, code, tmp_path, cli_inputs):
+def test_cli_documentation_example(path, line, code, tmp_path, cli_inputs, gam_program):
     frame, model = cli_inputs
     for name in ("train.csv", "new.csv"):
         frame.to_csv(tmp_path / name, index=False)
     soil_data().to_csv(tmp_path / "soil.csv", index=False)
     model.save(tmp_path / "model.gam")
-    env = os.environ.copy()
-    env["PATH"] = f"{_cli_binary().parent}{os.pathsep}{env.get('PATH', '')}"
+    places = [str(Path(gam_program).parent), os.environ.get("PATH", "")]
+    env = {**os.environ, "PATH": os.pathsep.join(places)}
     completed = subprocess.run(
         code, shell=True, executable="/bin/bash", cwd=tmp_path, env=env,
         text=True, capture_output=True, timeout=120,

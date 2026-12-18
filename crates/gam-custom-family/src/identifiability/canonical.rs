@@ -138,7 +138,7 @@ pub fn check_converged_identifiability(
     mode: &FamilyLinearizationState<'_>,
 ) -> Result<(), CustomFamilyError> {
     let information = Information::assemble(raw_specs, joint_penalties, mode)?;
-    let pilot: usize = canonical.audit.blocks.iter().map(|block| block.effective_dim).sum();
+    let pilot = canonical.audit.rank;
     let dropped: Vec<usize> = (0..information.width())
         .filter(|column| {
             [&canonical.kept, &canonical.near_copies]
@@ -238,7 +238,7 @@ fn pulled_back_nullspace_dims(
         .zip(&spec.nullspace_dims)
         .enumerate()
         .map(|(index, (penalty, &declared))| {
-            gam_problem::pulled_back_declared_nullity(penalty, declared, selection, 0.0).map_err(
+            gam_problem::pulled_back_declared_nullity(penalty, declared, selection).map_err(
                 |error| CustomFamilyError::InvalidInput {
                     context: "canonicalize: declared penalty nullity pullback",
                     reason: format!("block '{}' penalty {index}: {error}", spec.name),

@@ -24,7 +24,7 @@ struct Case {
 fn cases() -> Vec<Case> {
     let states = [
         ("inside the support", [true; 2], 3, 3, [0.18, 0.32], 0.02),
-        ("past both ends of the support", [true; 2], 3, 0, [0.2, -2.2], 0.02),
+        ("past both ends of the support", [true; 2], 3, 3, [0.2, -4.6], 0.02),
         ("strong deviations", [true; 2], 8, 4, [-0.4, 0.9], 0.15),
         ("score warp alone", [true, false], 3, 2, [0.5, -0.7], 0.1),
         ("link deviation alone", [false, true], 5, 5, [-0.9, 1.1], 0.1),

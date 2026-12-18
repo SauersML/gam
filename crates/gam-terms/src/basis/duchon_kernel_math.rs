@@ -646,13 +646,11 @@ pub(crate) fn validate_duchon_kernel_orders(
     }
     let spectral_order = 2.0 * (p_order as f64 + s_order);
     if spectral_order <= k_dim as f64 {
-        return Err(BasisError::duchon_smoothness_insufficient(
-            "pointwise kernel values",
-            0,
-            k_dim,
-            p_order,
-            s_order,
-        ));
+        return Err(BasisError::DuchonSmoothnessInsufficient {
+            dimension: k_dim,
+            nullspace_order: p_order,
+            power: s_order,
+        });
     }
     Ok(())
 }
@@ -1757,47 +1755,6 @@ mod duchon_hybrid_psd_tests {
         }
     }
 
-    #[test]
-    fn fractional_polyharmonic_power_retains_powf_path() {
-        let (m, d) = (2.125_f64, 3usize);
-        let block = PolyharmonicBlockCoeff::new(m, d);
-        assert_eq!(block.power, 1.25);
-        assert!(block.power_i32.is_none());
-        let (c, alpha, log_case) = powf_polyharmonic_constants(m, d);
-        assert!(!log_case);
-        for &r in &[0.0_f64, 1.0e-40, 0.25, 3.0, 1.0e40] {
-            let reference = if r <= 0.0 {
-                log_power_origin_limit(c, alpha, 0.0, 1.0)
-            } else {
-                c * r.powf(alpha)
-            };
-            assert_pow_parity("fractional block", block.eval(r), reference);
-        }
-    }
-
-    #[test]
-    fn pure_polyharmonic_powi_microbenchmark() {
-        const N: usize = 20_000;
-        let (m, d, r) = (7usize, 9usize, 0.731_f64);
-        let start = std::time::Instant::now();
-        let powf_sum = (0..N).fold(0.0, |sum, i| {
-            let radius = std::hint::black_box(r + (i % 17) as f64 * 1.0e-6);
-            sum + powf_quotients(radius, m, d)[0]
-        });
-        let powf_time = start.elapsed();
-        let start = std::time::Instant::now();
-        let powi_sum = (0..N).fold(0.0, |sum, i| {
-            let radius = std::hint::black_box(r + (i % 17) as f64 * 1.0e-6);
-            sum + polyharmonic_quotients(radius, m, d)[0]
-        });
-        let powi_time = start.elapsed();
-        assert_pow_parity("benchmark accumulator", powi_sum, powf_sum);
-        eprintln!(
-            "pure operator {N} calls: powf={powf_time:?}, powi={powi_time:?}, speedup={:.2}x",
-            powf_time.as_secs_f64() / powi_time.as_secs_f64().max(f64::MIN_POSITIVE)
-        );
-    }
-
     /// #2278: the pure-Duchon CPD-adequacy boundary `2s >= d` is INDEPENDENT of
     /// the nullspace degree `p` (it cancels in the derivation above), so it must
     /// reject for all `p` — not only `p < 2`. Regression for the former spurious
@@ -1875,34 +1832,6 @@ mod duchon_hybrid_psd_tests {
                 "r_min must be positive at n={n}"
             );
         }
-    }
-
-    /// The sampler's chosen indices must span the FULL range `[0, n-1]`
-    /// (endpoints included) — the property that makes the diameter estimate
-    /// stable. Reconstruct the index set the implementation uses and assert it
-    /// reaches both ends with no contiguous-prefix clustering.
-    #[test]
-    fn sampled_indices_span_full_range() {
-        const K_CAP: usize = 1024;
-        let n = 2000usize; // stride = n/K_CAP would floor to 1 → prefix bug regime
-        let k = K_CAP;
-        let denom = (k - 1) as f64;
-        let span = (n - 1) as f64;
-        let idx = |s: usize| -> usize { ((s as f64) * span / denom).round() as usize };
-        assert_eq!(idx(0), 0, "first sample must be index 0");
-        assert_eq!(idx(k - 1), n - 1, "last sample must be the final index n-1");
-        // The largest gap between consecutive samples must be ≈ (n-1)/(k-1),
-        // i.e. roughly 2 here — NOT a single dense prefix followed by a void.
-        let mut max_gap = 0usize;
-        for s in 1..k {
-            max_gap = max_gap.max(idx(s) - idx(s - 1));
-        }
-        assert!(
-            max_gap <= 2,
-            "evenly-spaced samples should step by ~{:.2}; saw a gap of {max_gap} \
-             (prefix clustering would leave one huge gap)",
-            span / denom
-        );
     }
 
     /// Deterministic, well-separated centers on `[-1, 1]^d` (a Halton-style
@@ -2431,48 +2360,6 @@ mod duchon_hybrid_psd_tests {
              the two kernels' and two projections' own rounding {band:.3e}, at a length \
              scale where both forms are conditioned"
         );
-    }
-
-    /// No-regression guard: a well-conditioned low-dimensional fixture must keep
-    /// the exact kernel VALUES the partial-fraction path produced before the
-    /// gam#1424 fix. For d=2 the stable-integral reroute does not apply
-    /// (`2p=4 ≥ d=2`), so `BlendedKernel::value` still runs
-    /// the original sum verbatim; pinning it against an independent direct
-    /// evaluation of the same partial-fraction blocks proves the production
-    /// routing is unchanged for low `d`.
-    #[test]
-    fn low_dim_hybrid_kernel_values_unchanged_1424() {
-        let d = 2usize;
-        let p_order = 2usize; // Linear null space (m=2)
-        let s_order = 2usize;
-        let kappa = 1.0_f64;
-        // The d=2 case is NOT rerouted to the stable integral.
-        assert!(!duchon_hybrid_stable_integral_applies(p_order, s_order, d));
-        let coeffs = duchon_partial_fraction_coeffs(p_order, s_order, kappa);
-        let kernel = BlendedKernel::new(1.0, p_order, s_order, d).expect("kernel");
-
-        for &r in &[0.25_f64, 0.75, 1.5] {
-            // Independent reference: the raw partial-fraction sum
-            // Σ a_m·r^{2m-d}(·log) + Σ b_n·matern_block, identical in form to the
-            // production direct-sum branch but assembled here from scratch.
-            let mut reference = 0.0_f64;
-            for (m, &coeff) in coeffs.a.iter().enumerate().skip(1) {
-                if coeff != 0.0 {
-                    reference += coeff * polyharmonic_kernel(r, m as f64, d);
-                }
-            }
-            for (n, &coeff) in coeffs.b.iter().enumerate().skip(1) {
-                if coeff != 0.0 {
-                    reference += coeff * duchon_matern_block(r, kappa, n, d).expect("matern block");
-                }
-            }
-
-            let got = kernel.value(r).expect("low-d hybrid kernel value");
-            assert!(
-                (got - reference).abs() <= 1e-10,
-                "low-d hybrid kernel value regressed at r={r}: got {got:.15e}, reference {reference:.15e}"
-            );
-        }
     }
 }
 

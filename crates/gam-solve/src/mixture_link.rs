@@ -117,7 +117,7 @@ pub(crate) fn standard_ladder_link_jet6<const N: usize>(
 
 /// The probability distribution whose CDF a standard link inverts, `None` on the
 /// power/log ladder.
-fn standard_component(link: StandardLink) -> Option<LinkComponent> {
+pub(crate) fn standard_component(link: StandardLink) -> Option<LinkComponent> {
     match link {
         StandardLink::Logit => Some(LinkComponent::Logit),
         StandardLink::Probit => Some(LinkComponent::Probit),
@@ -1191,7 +1191,7 @@ pub fn inverse_link_complement_for_inverse_link(
         InverseLink::Standard(link) => standard_component(*link)
             .map_or(1.0 - mu, |component| component_complement(component, eta)),
         InverseLink::BetaLogistic(state) => {
-            beta_logistic_link_complement(eta, state.log_delta, state.epsilon)
+            beta_logistic_probabilities(eta, state.log_delta, state.epsilon)[1]
         }
         // `Σπ_j(1 − μ_j)`: a mixture whose components all saturate keeps the sum of
         // their tails. The rounding of `Σπ_j = 1` is larger than such a tail.
@@ -1223,11 +1223,15 @@ pub fn inverse_link_complement_for_inverse_link(
     }
 }
 
-/// Cancellation-free `1 - mu(eta)` for the beta-logistic inverse link.
-pub(crate) fn beta_logistic_link_complement(eta: f64, log_shape_center: f64, epsilon: f64) -> f64 {
+/// `[μ, 1 − μ]` of the beta-logistic inverse link, neither formed from the other.
+pub(crate) fn beta_logistic_probabilities(
+    eta: f64,
+    log_shape_center: f64,
+    epsilon: f64,
+) -> [f64; 2] {
     let (a, b) = beta_logistic_shapes(log_shape_center, epsilon);
     let (x, _) = beta_logistic_latent_argument(eta, a, b);
-    beta_logistic_latent_probabilities(x, a, b)[1]
+    beta_logistic_latent_probabilities(x, a, b)
 }
 
 /// `Σ_j π_j·f(component_j)`: a mixture is linear in its components, and its weights
@@ -1754,15 +1758,9 @@ pub fn beta_logistic_inverse_link_jet(
     log_shape_center: f64,
     epsilon: f64,
 ) -> InverseLinkJet {
-    let (a, b) = beta_logistic_shapes(log_shape_center, epsilon);
-    let (x, _) = beta_logistic_latent_argument(eta, a, b);
+    let [mu, _] = beta_logistic_probabilities(eta, log_shape_center, epsilon);
     let [d1, d2, d3, ..] = beta_logistic_inverse_link_derivatives(eta, log_shape_center, epsilon);
-    InverseLinkJet {
-        mu: beta_logistic_latent_probabilities(x, a, b)[0],
-        d1,
-        d2,
-        d3,
-    }
+    InverseLinkJet { mu, d1, d2, d3 }
 }
 
 /// `μ` and its first four `η`-derivatives, each with its first and second partials in

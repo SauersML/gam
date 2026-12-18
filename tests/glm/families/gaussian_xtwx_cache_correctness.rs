@@ -79,7 +79,6 @@ fn stored_products_and_rows_give_the_penalized_solution() {
                     canonical_penalties: std::slice::from_ref(&penalty),
                     reparam_invariant: None,
                     p: COLUMNS,
-                    coefficient_lower_bounds: None,
                     linear_constraints_original: None,
                 },
                 &config,

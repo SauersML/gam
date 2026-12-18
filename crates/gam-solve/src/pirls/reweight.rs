@@ -14,11 +14,8 @@ use super::{
     newton_solve::gershgorin_min_eigenvalue_lower_bound,
     solve_newton_directionwith_linear_constraints, solve_newton_directionwith_lower_bounds,
 };
+use super::damping::{DAMPING_CAP, DAMPING_FLOOR, DampingSchedule, damping_can_grow};
 use crate::estimate::EstimationError;
-use crate::loop_guard::{
-    FlatStreak, IterationBound, LoopVerdict, MADSEN_DAMPING_FLOOR, RejectEscalator,
-    madsen_can_retry,
-};
 use faer::Side;
 use gam_linalg::LinalgError;
 use gam_linalg::faer_ndarray::FaerCholesky;
@@ -621,7 +618,7 @@ where
     let mut iterations = 0usize;
     // Two iterations in a row have to meet the soft rule before the loop ends by it: one can meet
     // it by chance.
-    let mut plateau_streak = FlatStreak::new(2);
+    let mut plateau_iterations = 0usize;
     let polish_inequalities = polish_inequality_system(options);
     let has_explicit_constraints = polish_inequalities.is_some();
     let mut min_penalized_deviance = f64::INFINITY;
@@ -658,7 +655,7 @@ where
     // The damping an earlier solve ended on says nothing about this one: at an optimum a trial
     // is rejected on rounding alone, and a damping raised by many such solves in a row holds
     // the next one where it starts.
-    let mut lambda = MADSEN_DAMPING_FLOOR;
+    let mut lambda = DAMPING_FLOOR;
     let lm_max_attempts = options.max_step_halving.max(1);
     // The residual `‖g‖ / (‖score‖ + ‖S·β‖)` and the decrement have no units: the verdict is the
     // same at every n and in every unit of the response.
@@ -755,10 +752,11 @@ where
         let mut loop_lambda = lambda;
         // Counts every pass, also those that end before a step is judged, so the loop below is
         // bounded whichever branch it takes (#968).
-        let mut lm_bound = IterationBound::new(lm_max_attempts);
-        // After each rejection the damping grows by 2, 4, 8, … (Madsen, Nielsen and Tingleff, eq.
-        // 3.16). The guard owns the schedule, so that no branch can skip a step of it (#968).
-        let mut madsen_escalator = RejectEscalator::new();
+        let mut attempts = 0usize;
+        let mut schedule = DampingSchedule::new();
+        let exhausted = |attempts: usize, damping: f64| {
+            attempts >= lm_max_attempts || !damping.is_finite() || damping > DAMPING_CAP
+        };
 
         // Copy the hessian into the reusable buffer (avoids allocation after first iteration).
         let mut regularized =
@@ -769,7 +767,7 @@ where
         // fixed within an iteration, and so is this.
         let lm_d2 = compute_lm_d2(&state.hessian);
         loop {
-            lm_bound.tick();
+            attempts += 1;
 
             // 1. Solve (H + λD²)δ = -g
             // The diagonal moves by the change in λ alone, scaled per coordinate, so the
@@ -847,16 +845,16 @@ where
                     // More damping conditions the system better and shortens the step. A solve
                     // that fails at the largest damping has no step to offer, and the fit ends
                     // with its reason.
-                    if madsen_can_retry(loop_lambda) {
-                        madsen_escalator.escalate(&mut loop_lambda);
+                    if damping_can_grow(loop_lambda) {
+                        schedule.grow(&mut loop_lambda);
                         continue;
                     }
                     return Err(error);
                 }
             };
             if !array_is_finite(direction) {
-                if madsen_can_retry(loop_lambda) {
-                    madsen_escalator.escalate(&mut loop_lambda);
+                if damping_can_grow(loop_lambda) {
+                    schedule.grow(&mut loop_lambda);
                     continue;
                 }
                 let detail = if has_constraints {
@@ -875,7 +873,7 @@ where
             // outside the state, Jeffreys' `−HΦ`.
             let lin = state.gradient.dot(direction);
             // `step_rayleigh_curvature` is `δᵀHδ / δᵀD²δ`, by which a rejected step's new radius
-            // becomes a damping (`RejectEscalator::escalate_from_rejected_trial`).
+            // becomes a damping (`DampingSchedule::grow_from_rejected_trial`).
             let (predicted_reduction, step_rayleigh_curvature) = {
                 let q_term = regularized.dot(direction);
                 // Σᵢ D²[i]·δᵢ²  (D²-weighted squared norm of the step)
@@ -963,8 +961,7 @@ where
                             );
                         }
                         last_iter_accept_rho = Some(rho);
-                        lambda =
-                            (loop_lambda * madsen_lm_accept_factor(rho)).max(MADSEN_DAMPING_FLOOR);
+                        lambda = (loop_lambda * madsen_lm_accept_factor(rho)).max(DAMPING_FLOOR);
 
                         // The previous coefficients become the next candidate's buffer.
                         let old_beta = std::mem::replace(&mut beta, candidate_beta);
@@ -979,14 +976,14 @@ where
                                 deviance: accepted_state.deviance,
                                 gradient_norm: candidategrad_norm,
                                 step_size: 1.0,
-                                step_halving: lm_bound.used(), // attempt count
+                                step_halving: attempts,
                             });
                         }
 
                         lastgradient_norm = candidategrad_norm;
                         last_deviance_change = deviance_change;
                         last_step_size = 1.0;
-                        last_step_halving = lm_bound.used();
+                        last_step_halving = attempts;
                         max_abs_eta = accepted_state
                             .eta
                             .iter()
@@ -1163,7 +1160,9 @@ where
                                 options.convergence_tolerance,
                                 kkt_tolerance,
                             );
-                        if plateau_streak.note(near_stationary_plateau) == LoopVerdict::Plateaued {
+                        plateau_iterations =
+                            if near_stationary_plateau { plateau_iterations + 1 } else { 0 };
+                        if plateau_iterations >= 2 {
                             log::trace!(
                                 "[PIRLS] iter {iter} early-exit on soft acceptance: \
                                  near-stationary plateau (‖g‖={candidategrad_norm:.3e}, \
@@ -1203,7 +1202,7 @@ where
                             lastgradient_norm = stategrad_norm;
                             last_deviance_change = 0.0;
                             last_step_size = 0.0;
-                            last_step_halving = lm_bound.used();
+                            last_step_halving = attempts;
                             max_abs_eta = inf_norm(state.eta.iter().copied());
                             // `state` is unused after `break 'pirls_loop` — move it
                             // instead of cloning to avoid an n+p² full-state copy.
@@ -1212,15 +1211,15 @@ where
                             break 'pirls_loop;
                         }
 
-                        if lm_bound.exhausted_at(loop_lambda) {
+                        if exhausted(attempts, loop_lambda) {
                             lastgradient_norm = stategrad_norm;
                             // A stall counts as a minimum near stationarity only.
                             if near_stationary_pass {
                                 status = PirlsStatus::StalledAtValidMinimum;
                             } else {
                                 // Which bound was reached; the status does not say.
-                                let ceiling = !madsen_can_retry(loop_lambda);
-                                let attempts_used = lm_bound.count_exhausted();
+                                let ceiling = !damping_can_grow(loop_lambda);
+                                let attempts_used = attempts >= lm_max_attempts;
                                 let max_abs_eta_now = state
                                     .eta
                                     .iter()
@@ -1235,8 +1234,8 @@ where
                                      current_pen={:.6e} predicted_reduction={:.3e} \
                                      max|eta|={:.1} attempts_exhausted={}",
                                     iter,
-                                    lm_bound.used(),
-                                    lm_bound.max(),
+                                    attempts,
+                                    lm_max_attempts,
                                     loop_lambda,
                                     ceiling,
                                     stategrad_norm,
@@ -1251,7 +1250,7 @@ where
                             final_state = Some(state);
                             break 'pirls_loop;
                         }
-                        madsen_escalator.escalate_from_rejected_trial(
+                        schedule.grow_from_rejected_trial(
                             &mut loop_lambda,
                             lin,
                             actual_reduction,
@@ -1268,7 +1267,7 @@ where
                     if !is_lm_retriable_candidate_error(&err) {
                         return Err(err);
                     }
-                    if lm_bound.exhausted_at(loop_lambda) {
+                    if exhausted(attempts, loop_lambda) {
                         if let Some(witness) = witness {
                             return Err(boundary_optimum_error(
                                 witness,
@@ -1283,7 +1282,7 @@ where
                         ));
                     }
                     // A numerical failure: more damping.
-                    madsen_escalator.escalate(&mut loop_lambda);
+                    schedule.grow(&mut loop_lambda);
                 }
             }
         } // end loop (lambda search)

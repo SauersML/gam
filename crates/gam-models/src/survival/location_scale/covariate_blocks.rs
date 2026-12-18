@@ -419,7 +419,7 @@ pub(crate) fn drop_leading_penalty_columns(
                     ) if col_range.len() == reduced_range.len() => declared,
                     _ => {
                         let full_width = gam_problem::pulled_back_declared_nullity(
-                            penalty, declared, &selection, 0.0,
+                            penalty, declared, &selection,
                         )
                         .map_err(|error| {
                             format!("{label}: penalty {idx} declared nullity pullback: {error}")

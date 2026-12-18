@@ -3,8 +3,8 @@
 // The joint-build variants below STAY here: they return a `gam_solve`
 // `EstimationError` / call `freeze_term_collection_from_design`
 // (`spatial_optimization.rs`), so they belong to the gam-models orchestration
-// tier. They reach the relocated `build_term_collection_design_with_policy` /
-// `build_term_collection_design` via the module's `use gam_terms::smooth::*`.
+// tier. They reach the relocated `build_term_collection_design` via the module's
+// `use gam_terms::smooth::*`.
 pub fn build_term_collection_designs_joint(
     data: ArrayView2<'_, f64>,
     specs: &[TermCollectionSpec],
@@ -17,16 +17,11 @@ pub fn build_term_collection_designs_joint(
         .map(|spec| spec.smooth_terms.clone())
         .collect::<Vec<_>>();
     let planned_blocks = plan_joint_spatial_centers_for_term_blocks(data, &smooth_blocks)?;
-    let policy = gam_runtime::resource::ResourcePolicy::default_library();
     let mut out = Vec::with_capacity(specs.len());
     for (spec, planned_terms) in specs.iter().zip(planned_blocks.into_iter()) {
         let mut planned_spec = spec.clone();
         planned_spec.smooth_terms = planned_terms;
-        out.push(build_planned_term_collection_design(
-            data,
-            &planned_spec,
-            &policy,
-        )?);
+        out.push(build_planned_term_collection_design(data, &planned_spec)?);
     }
     Ok(out)
 }
@@ -67,8 +62,7 @@ fn fit_term_collection_forspecwith_heuristic_log_lambdas(
     family: LikelihoodSpec,
     options: &FitOptions,
 ) -> Result<FittedTermCollection, EstimationError> {
-    let base_design =
-        build_term_collection_design_with_policy(data, spec, &options.resource_policy)?;
+    let base_design = build_term_collection_design(data, spec)?;
     fit_term_collection_on_realized_design(
         y,
         weights,
@@ -138,8 +132,8 @@ fn fit_term_collection_on_realized_design(
                 .collect::<Vec<_>>()
         });
     let heuristic_log_lambdas = heuristic_log_lambdas.or(carried_start.as_deref());
-    if spec.has_bounded_linear_terms() {
-        return fit_bounded_term_collection_with_design(
+    let fitted = if spec.has_bounded_linear_terms() {
+        fit_bounded_term_collection_with_design(
             y,
             weights,
             offset,
@@ -148,25 +142,25 @@ fn fit_term_collection_on_realized_design(
             heuristic_log_lambdas,
             family,
             options,
-        );
-    }
-    let base_fit_opts = adaptive_fit_options_base(options, design);
-    let fitted = FittedTermCollection {
-        fit: fit_gamwith_heuristic_log_lambdas(
-            design.design.clone(),
-            y,
-            weights,
-            offset,
-            &design.penalties,
-            heuristic_log_lambdas,
-            family.clone(),
-            &base_fit_opts,
-        )?,
-        design: design.clone(),
+        )?
+    } else {
+        FittedTermCollection {
+            fit: fit_gamwith_heuristic_log_lambdas(
+                design.design.clone(),
+                y,
+                weights,
+                offset,
+                &design.penalties,
+                heuristic_log_lambdas,
+                family.clone(),
+                &adaptive_fit_options_base(options, design),
+            )?,
+            design: design.clone(),
+        }
     };
     // The solver's tolerance is absolute in its own coefficient unit, which only the
     // posterior carries. A fit for the evidence alone has none and is never returned.
-    if !base_fit_opts.evidence_only {
+    if !options.evidence_only {
         enforce_term_constraint_feasibility(&fitted.design, &fitted.fit)?;
     }
     Ok(fitted)
@@ -305,14 +299,8 @@ fn fit_score(fit: &UnifiedFitResult) -> f64 {
 /// Everything else (layout/topology invariants, over-parameterization, and
 /// arbitrary invalid inputs) stays fatal so genuine bugs are never masked.
 fn is_recoverable_trial_point_error(err: &EstimationError) -> bool {
-    // The producer's own verdict, and nothing else. The non-finite
-    // inference-matrix case that used to be recovered here by matching
-    // `"must be finite"` against three field names now arrives as
-    // `TrialPointRefused` from `validate_all_finite_trial_point` (#2593). A
-    // verdict carried in prose is one `format!` away from silently changing
-    // meaning, and this driver was the third place in the workspace maintaining
-    // its own answer to a question the producer had already answered
-    // (#2531/#2590/#2553).
+    // The producer's own verdict, by its variant: text is one `format!` away from
+    // changing its meaning (#2531/#2553/#2590/#2593).
     matches!(err, EstimationError::BasisError(_)) || err.is_trial_point_infeasible()
 }
 
@@ -332,8 +320,7 @@ mod spatial_trial_recovery_tests {
             is_recoverable_trial_point_error(&err),
             "singular trial-point curvature should make spatial κ retreat, not abort"
         );
-        // The same TEXT as an `InvalidInput` must NOT be recoverable: the
-        // verdict now comes from the variant, so prose can no longer buy it.
+        // The same text as an `InvalidInput` is not recoverable: the variant decides.
         assert!(
             !is_recoverable_trial_point_error(&EstimationError::InvalidInput(
                 "fit_result.beta_covariance_frequentist[0] must be finite, got NaN".to_string(),
@@ -383,25 +370,12 @@ mod spatial_trial_recovery_tests {
 
     #[test]
     fn spatial_value_probe_classifier_matches_derivative_lane() {
-        // The contract is an AGREEMENT: the value-probe lane must answer with a
-        // typed refusal — a variant `is_trial_point_infeasible` recognizes, still
-        // carrying its reason — on exactly the errors the derivative lane calls
-        // recoverable, and propagate every other error unchanged. No +∞ cost: a
-        // sentinel names no reason, so three walls read "non-finite cost" and
-        // nothing else (#2735). Asserting the agreement over a table — rather
-        // than pinning one hand-picked error per outcome — is what keeps this
-        // gate honest when the producer's verdict moves.
-        //
-        // #2593 moved that verdict from the message text to the error VARIANT
-        // (`TrialPointRefused`), which is what the sibling
-        // `nonfinite_frequentist_covariance_is_recoverable_trial_point` pins.
-        // This fixture still carried the pre-#2593 premise — it built the
-        // non-finite-covariance refusal as an `InvalidInput` and demanded a
-        // retreat — so it asserted the exact opposite of its own sibling on the
-        // same input, and the two could not both hold. The table below carries
-        // both variants with the SAME prose, so the "prose cannot buy
-        // recoverability" rule is now part of this gate rather than only of the
-        // sibling's.
+        // The two lanes agree: the value-probe lane answers with a typed refusal, a
+        // variant `is_trial_point_infeasible` recognizes and that carries its reason, on
+        // exactly the errors the derivative lane calls recoverable, and propagates every
+        // other error unchanged. No +∞ cost: a sentinel names no reason (#2735). The
+        // table has the same prose in both variants, since only the variant decides
+        // (#2593).
         let nonfinite_covariance =
             "fit_result.beta_covariance_frequentist[0] must be finite, got NaN";
         let unrelated = "outer rho bounds are invalid";

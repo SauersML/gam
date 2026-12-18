@@ -42,7 +42,7 @@ pub(crate) fn materialize_location_scale<'a>(
         &config.smooths,
         None,
     )?;
-    let log_sigmaspec = build_termspec_with_geometry_and_overrides(
+    let noisespec = build_termspec_with_geometry_and_overrides(
         &noise_parsed.terms,
         data,
         col_map,
@@ -54,6 +54,7 @@ pub(crate) fn materialize_location_scale<'a>(
 
     let mean_offset = resolve_offset_column(data, col_map, config.offset_column.as_deref())?;
     let noise_offset = resolve_offset_column(data, col_map, config.noise_offset_column.as_deref())?;
+    let spec = LocationScaleTermSpec { y, weights, meanspec, noisespec, mean_offset, noise_offset };
     let kappa_options = config.spatial_optimization.clone();
     let options = with_caller_warm_start(
         BlockwiseFitOptions {
@@ -93,15 +94,8 @@ pub(crate) fn materialize_location_scale<'a>(
             survival_time_basis: None,
             request: FitRequest::BinomialLocationScale(BinomialLocationScaleFitRequest {
                 data: data.values.view(),
-                spec: BinomialLocationScaleTermSpec {
-                    y,
-                    weights,
-                    link_kind,
-                    thresholdspec: meanspec,
-                    log_sigmaspec,
-                    threshold_offset: mean_offset,
-                    log_sigma_offset: noise_offset,
-                },
+                spec,
+                link_kind,
                 wiggle: linkwiggle,
                 options,
                 kappa_options,
@@ -140,15 +134,8 @@ pub(crate) fn materialize_location_scale<'a>(
             survival_time_basis: None,
             request: FitRequest::DispersionLocationScale(DispersionLocationScaleFitRequest {
                 data: data.values.view(),
-                spec: DispersionGlmLocationScaleTermSpec {
-                    kind,
-                    y,
-                    weights,
-                    meanspec,
-                    log_dispspec: log_sigmaspec,
-                    mean_offset,
-                    log_disp_offset: noise_offset,
-                },
+                kind,
+                spec,
                 options,
                 kappa_options,
             }),
@@ -175,14 +162,7 @@ pub(crate) fn materialize_location_scale<'a>(
             survival_time_basis: None,
             request: FitRequest::GaussianLocationScale(GaussianLocationScaleFitRequest {
                 data: data.values.view(),
-                spec: GaussianLocationScaleTermSpec {
-                    y,
-                    weights,
-                    meanspec,
-                    log_sigmaspec,
-                    mean_offset,
-                    log_sigma_offset: noise_offset,
-                },
+                spec,
                 wiggle: linkwiggle,
                 options,
                 kappa_options,
@@ -249,7 +229,7 @@ mod location_scale_link_routing_tests {
             panic!("binomial(probit) with a noise_formula must be a binomial location-scale fit");
         };
         assert_eq!(
-            request.spec.link_kind,
+            request.link_kind,
             InverseLink::Standard(StandardLink::Probit),
             "the family-pinned probit link must not be replaced by logit"
         );

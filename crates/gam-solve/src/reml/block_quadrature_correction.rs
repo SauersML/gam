@@ -1,19 +1,11 @@
-//! The #784 block-local Gauss-Hermite marginal correction.
-//!
-//! Extracted verbatim from `gradient_hessian.rs`, which the repo's own
-//! 10,000-line gate refuses to carry (#780). It is one self-contained unit:
-//! the per-bundle cached wrapper, the compute path that runs the skewness
-//! diagnostic, selects the curvature-heavy block, integrates the non-Gaussian
-//! remainder over it — axis by axis plus the mixed-axis part
-//! ([`MixedAxisRule`]) when the block has more than one axis — and
-//! assembles the four exact gradient channels the splice's objective-gradient
-//! contract requires.
-//!
-//! Nothing here changed in the move - same `impl RemlState`, same visibility,
-//! so every call site is untouched.
+//! The correction of the Laplace approximation by an integral over a block of directions (#784):
+//! its cache, the skewness diagnostic that picks the directions, the integral over them axis by
+//! axis with the mixed-axis part ([`MixedAxisRule`]), and the channels of its exact gradient.
 
+use super::block_axes::BlockAxes;
 use super::block_quadrature::{BlockQuadrature, hermite_axis_marginal_correction};
 use super::*;
+use gam_problem::estimation_error::BlockQuadratureCorrectionStage;
 use gam_problem::laplace_sampler_contract::{
     LaplaceMarginalCorrector, select_block_quadrature_orders,
 };
@@ -26,49 +18,44 @@ use std::collections::BTreeMap;
 mod stand_in_tests;
 
 impl<'a> RemlState<'a> {
-    /// The block-local correction of the Laplace approximation (issue #784) at `rho`, integrated
-    /// once per ρ of the fit.
+    /// The block correction of the Laplace approximation (#784) at `rho`, integrated once for each
+    /// ρ of a fit.
     ///
-    /// The evaluator summarizes the coefficient posterior by its Laplace moments. This audits the
-    /// summary per curvature direction and replaces it by the integrated block marginal where the
-    /// Gaussian approximation can't be trusted:
+    /// The criterion takes the posterior of the coefficients as normal. Where that can't be
+    /// trusted, this puts an integral in its place:
     ///
     /// - The cubic diagnostic on the penalized Hessian and the third-derivative weights
-    ///   `solve_c_array` gives a standardized skewness `γ_r` per eigendirection.
-    /// - The directions above the derived threshold `τ(n_eff)` span the subspace `V_b`.
-    /// - The true block marginal is integrated against the local Laplace Gaussian. That gives the
-    ///   correction `Δ_b` to the marginal log-likelihood with its consistent ρ-gradient.
+    ///   `solve_c_array` gives a standardized skewness `γ_r` for each eigendirection.
+    /// - The directions above the derived threshold `τ(n_eff)` span `V_b`.
+    /// - The true marginal of the block, integrated against the local Laplace Gaussian, gives the
+    ///   correction `Δ_b` of the log marginal likelihood with its ρ-gradient.
     ///
-    /// The returned `CriterionCorrection` is added to the REML cost, so its `value` is `−Δ_b`, and
-    /// the gradient likewise. The gradient is laid out over ρ and zero-extended over external
-    /// coordinates, as [`Self::add_correction`] expects. It is zero for Gaussian-identity fits,
-    /// where Laplace is exact, and where no direction passes the threshold.
+    /// The returned `CriterionCorrection` is added to the cost, so its `value` is `−Δ_b`. Its
+    /// gradient is laid out over ρ and zero over external coordinates, as [`Self::add_correction`]
+    /// expects. It is zero for Gaussian-identity fits, where Laplace is exact, and where no
+    /// direction passes the threshold.
     ///
     /// # The criterion must stay one function of ρ
     ///
-    /// The admission belongs to the model: it is latched once and held for the fit
-    /// ([`RemlState::block_correction_admission`]), and the block is the directions at the spectral
-    /// positions the admission integrated ([`BlockQuadratureLatch::block_positions`]). A threshold
-    /// tested at each ρ would switch the full remainder on and off, not only the cubic term
-    /// `(5/24)γ_r²` that `τ` is defined by. The criterion would jump by `Δ_b`, no line search
-    /// passes across that, and the descent is drawn to the jump (#2748). The gradient
-    /// differentiates `Δ_b` at a fixed block and has no term for a block that changes with ρ.
+    /// The admission belongs to the model. It is latched once
+    /// ([`RemlState::block_correction_admission`]), with the functionals that its directions move
+    /// ([`BlockQuadratureLatch::functionals`]). A threshold tested at each ρ would switch the whole
+    /// remainder on and off. The criterion would jump by `Δ_b`, and a descent is drawn to such a jump
+    /// and never passes it (#2748). The gradient differentiates `Δ_b` at a fixed block.
     ///
-    /// A search decides the admission once, at its certified Laplace optimum
+    /// A search decides the admission at its certified Laplace optimum
     /// ([`RemlState::block_correction_decision`], #1082). Decided at the first evaluation, the
     /// criterion would depend on where the search started.
     ///
     /// # Cost
     ///
-    /// A fit evaluates its criterion at one ρ many times: for the value, the gradient and the
-    /// Hessian, and again in the certificate, the finalization and the inference, each from an
-    /// inner solve of its own. [`BlockCorrectionStore`] hands them one correction (#784, #1082).
+    /// A fit evaluates its criterion at one ρ many times, for the value, the derivatives, the
+    /// certificate, the final fit and the inference, each from an inner solve of its own.
+    /// [`BlockCorrectionStore`] hands them one correction (#1082). The second-order pass over the
+    /// nodes is paid only with `want_hessian`: a line search never reads it.
     ///
-    /// `want_hessian` says whether the evaluation asks for the ρ-Hessian. Its second-order pass
-    /// over the nodes is paid only then: a line search never reads it.
-    ///
-    /// `laplace` is the evaluation this correction splices into. Its band is the order target
-    /// wherever the admission certified none (#3004).
+    /// `laplace` is the evaluation that is corrected. Its band is the target of the orders wherever
+    /// the admission certified none (#3004).
     pub(crate) fn block_local_quadrature_correction(
         &self,
         rho: &Array1<f64>,
@@ -77,16 +64,9 @@ impl<'a> RemlState<'a> {
         want_hessian: bool,
         laplace: LaplaceValue,
     ) -> Result<CriterionCorrection, EstimationError> {
-        // The ONE seam every spliced evaluation passes through, integrated or
-        // stored, so it is where the quadrature's certified error is published to
-        // the certificate (#3004).
-        let publish = |quadrature_error: f64| {
-            crate::estimate::outer_eval_capture::record_certificate_quadrature(
-                crate::estimate::outer_eval_capture::QuadratureCharge {
-                    error: quadrature_error,
-                },
-            );
-        };
+        use crate::estimate::outer_eval_capture as capture;
+        let publish =
+            |error| capture::record_certificate_quadrature(capture::QuadratureCharge { error });
         // A deferred search prices the Laplace criterion, which is not the
         // correction once the admission is decided, so it is not stored.
         let key = if self.block_correction_admission_deferred() {
@@ -99,12 +79,8 @@ impl<'a> RemlState<'a> {
                 .find(&self.inner_problem_identity(), key, n_ext, want_hessian, laplace)
         });
         if let Some(entry) = stored {
-            // Re-publish the audit record the integrating call wrote: the window
-            // was cleared at the start of THIS assemble call, so without this a
-            // ρ whose splice engaged reads back as declined on every assemble
-            // after the first (#2623).
             if let Some(record) = entry.audit {
-                crate::estimate::outer_eval_capture::record_quadrature_marginal(record);
+                capture::if_audited(|audit| audit.quadrature_marginal = Some(record));
             }
             publish(entry.quadrature_error);
             return Ok((*entry.terms).clone());
@@ -128,7 +104,7 @@ impl<'a> RemlState<'a> {
                     laplace,
                     terms: Arc::new(terms.clone()),
                     carries_hessian: want_hessian,
-                    audit: crate::estimate::outer_eval_capture::last_quadrature_marginal_record(),
+                    audit: capture::last_quadrature_marginal_record(),
                     quadrature_error,
                 },
             );
@@ -162,26 +138,19 @@ impl<'a> RemlState<'a> {
         *self.block_correction_decision_guard() == BlockCorrectionDecision::DeferredToOptimum
     }
 
-    /// Decide the deferred admission once, at the search's certified Laplace
-    /// optimum `rho` (#1082). One criterion evaluation there runs the skewness
-    /// verdict and, when it engages, the order search that latches the block,
-    /// exactly as a first admission does (#2748).
+    /// Decide the deferred admission once, at the search's certified Laplace optimum `rho` (#1082).
+    /// One evaluation there gives the verdict on the skewness and, if it admits, the search for the
+    /// orders that latches the block (#2748).
     ///
-    /// `certified_value_band` is the certificate's own value resolution at
-    /// `rho` — `band_f`, the error the evaluated `V` already carries there
-    /// ([`CriterionErrorBound::value_band`](crate::model_types::CriterionErrorBound)).
-    /// It is the ORDER TARGET the block's Gauss–Hermite rules are selected
-    /// against (#3004): resolving `Δ_b` finer than the value the certificate can
-    /// distinguish buys no decision, and the correction's own error is charged
-    /// into that same `band_f`. `None` where the search certified no value bound,
-    /// and the correction then declines rather than choosing a target itself.
+    /// `certified_value_band` is the error of the criterion's value there
+    /// ([`CriterionErrorBound::value_band`](crate::model_types::CriterionErrorBound)), and the
+    /// orders resolve `Δ_b` to it (#3004): a finer rule decides nothing, and the rule's own error
+    /// is charged to the same band. Where the search certified none, the correction declines.
     ///
-    /// Returns the corrected criterion's value and gradient at `rho` if the
-    /// correction was admitted. `rho` was then certified under a criterion that
-    /// is no longer the model's, and the caller judges it under the corrected
-    /// one or searches on from it. A correction refused at `rho` is
-    /// the fit's error: the verdict requires the correction at the point the fit
-    /// would publish, and it cannot be evaluated there.
+    /// Returns the corrected value and gradient at `rho` if the correction was admitted. `rho` was
+    /// then certified under a criterion that is no longer the model's, and the caller judges it
+    /// again or searches on from it. A correction that can't be evaluated at `rho` is the fit's
+    /// error, because the verdict requires it where the fit would be published.
     pub(crate) fn decide_block_correction_admission(
         &self,
         rho: &Array1<f64>,
@@ -235,16 +204,12 @@ impl<'a> RemlState<'a> {
                  gradient channels",
             );
         }
-        // Firth/Jeffreys fits: the integrand `Gam784BlockTarget::excess` is the
-        // remainder of the PLAIN penalized likelihood about its mode, but under
-        // Firth β̂ is the mode of the Jeffreys-penalized objective. The plain
-        // remainder then keeps a linear term (∇Φ(β̂) ≠ 0), omits the Jeffreys
-        // change Φ(β̂+δ)−Φ(β̂), and subtracts only XᵀWX while the draws are
-        // scaled by `h_total`, which carries −H_Φ. On separated data that
-        // mis-targeted Δ_b is orders of magnitude above 1/n_eff and drags the
-        // criterion off the certified Laplace surface, so the outer search it
-        // is spliced into cannot certify. Decline — value and gradient
-        // together — until the Jeffreys term is integrated.
+        // Under Firth β̂ is the mode of the Jeffreys-penalized objective, and the excess of
+        // `Gam784BlockTarget` is the remainder of the plain one. About β̂ that keeps a linear term
+        // (∇Φ(β̂) ≠ 0), leaves out Φ(β̂+δ)−Φ(β̂), and subtracts only XᵀWX, while the draws are
+        // scaled by `h_total`, which carries −H_Φ. On separated data such a Δ_b is orders of
+        // magnitude above 1/n_eff and no search certifies. So value and gradient decline together
+        // until the Jeffreys term is integrated.
         if reml_robust_jeffreys_link(&self.config).is_some() {
             return Some(
                 "Firth/Jeffreys bias reduction is active and the block target integrates \
@@ -258,13 +223,9 @@ impl<'a> RemlState<'a> {
         None
     }
 
-    /// The correction's terms together with the CERTIFIED ERROR of the
-    /// quadrature that produced them, in `V`'s own units (#3004).
-    ///
-    /// The error travels with the value because the certificate charges it in
-    /// `band_f` beside the channel, factor and inner-residual terms. A declined
-    /// splice returns `0.0`, which is the exact error of a correction that was
-    /// not taken, not a missing measurement.
+    /// The correction's terms with the certified error of their quadrature, in units of `V`
+    /// (#3004), which the certificate charges in `band_f`. A correction that is not taken has the
+    /// exact error `0.0`.
     fn block_local_quadrature_correction_compute(
         &self,
         rho: &Array1<f64>,
@@ -274,7 +235,6 @@ impl<'a> RemlState<'a> {
         own_value_band: f64,
         corrector: &dyn LaplaceMarginalCorrector,
     ) -> Result<(CriterionCorrection, f64), EstimationError> {
-        use gam_problem::estimation_error::BlockQuadratureCorrectionStage;
         use gam_problem::laplace_sampler_contract::laplace_trustworthiness_from_skewness;
 
         let n_rho = self.canonical_penalties.len();
@@ -329,15 +289,9 @@ impl<'a> RemlState<'a> {
         // diagnostic below costs an `O(p³)` factorization and `O(n·p)` contractions at every outer
         // evaluation (gam#2584).
 
-        // External (ψ) hyper-coordinates present: the exact gradient of the
-        // realized estimator along ψ requires the field motion of `X(ψ)`,
-        // `S(ψ)` and the reparameterized basis — moments this seam does not
-        // yet carry. A spliced value whose ψ-gradient entries are zeroed (or
-        // truncated) is an objective↔gradient desync (#901, the #752/#748
-        // bug class); per the gradient exactness contract on
-        // `block_quadrature_marginal_correction`, the correct response is to
-        // DECLINE the splice — value AND gradient together — rather than
-        // approximate.
+        // The gradient along ψ needs the motion of `X(ψ)`, `S(ψ)` and the reparameterized basis,
+        // moments that are not carried here. A value with a ψ-gradient of zero would not belong to
+        // its gradient (#901, #752, #748), so both decline together.
         if n_ext > 0 {
             log::trace!(
                 "[#784] block-local fallback declined before the skewness diagnostic: \
@@ -348,22 +302,16 @@ impl<'a> RemlState<'a> {
             return Ok((zero(), 0.0));
         }
 
-        // The eigensystem every step below reads: the block's directions `v_r`,
-        // their curvatures `λ_r`, and the resolvent the mode and gap terms are
-        // built from. They are the eigenpairs of the factorization the criterion
-        // is priced on, wherever it priced one on the full frame. An `eigh` of the
-        // assembled `H` resolves each eigenvalue only to `O(ε·‖H‖)`; with one λ
-        // railed, `‖H‖` is many orders above the soft modes this block lives
-        // on, so that error is a visible fraction of `λ_r` and of `v_r`, and it
-        // changes with the last bits of `H` from one inner solve to the next.
-        // `Δ_b` then differs between two evaluations at the same ρ by far more
-        // than the outer line search can resolve, and the BFGS continuation
-        // stalls on noise.
+        // The eigenpairs that every step below reads are those of the factorization the criterion
+        // is priced on, wherever it priced one on the full frame. An `eigh` of the assembled `H`
+        // resolves an eigenvalue only to `O(ε·‖H‖)`. With one λ railed that is a visible fraction
+        // of the soft modes this block lives on, and it changes with the last bits of `H` from one
+        // inner solve to the next: `Δ_b` then differs between two evaluations at one ρ by far more
+        // than the line search can resolve.
         //
-        // Only a sparse-exact backend, or a spectral operator priced on an
-        // active-constraint face's free basis, leaves no full-frame decision;
-        // the criterion priced no spectrum of this frame's `H` there, so the
-        // assembled matrix's own is the only one.
+        // A sparse-exact backend, or a spectral operator on the free basis of an active constraint
+        // face, leaves no such factorization. The criterion priced no spectrum of this `H` there,
+        // so that of the assembled matrix is the only one.
         let sym_h = (h_total + &h_total.t()) * 0.5;
         let (evals, evecs, null) = match self.criterion_rank_decision(rho, bundle)? {
             Some(decision) => {
@@ -425,11 +373,9 @@ impl<'a> RemlState<'a> {
         let n_eff = c_weights.iter().filter(|&&c| c != 0.0).count() as f64;
         let verdict = laplace_trustworthiness_from_skewness(&directional, n_eff);
 
-        // The admission this fit already latched, if any (#2748). `0` means the
-        // correction has never been admitted, so the τ predicate still decides
-        // whether it is admitted HERE — which is what makes a fit that never
-        // engages bit-identical to the pre-#2748 fit. Once admitted, the block
-        // dimension is the model's and `τ` no longer switches anything.
+        // The dimension of the latched block, `0` if the correction was never admitted (#2748).
+        // Then `τ` decides here whether it is. Afterwards the dimension is the model's and `τ`
+        // switches nothing.
         let latched_block_dim = self
             .block_correction_admission
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -447,132 +393,94 @@ impl<'a> RemlState<'a> {
             return Ok((zero(), 0.0));
         }
 
-        // Build the block subspace V_b. At admission the block is the flagged
-        // set, the positive-curvature directions whose |γ_r| clears `τ`. Under
-        // a latched admission it is the directions at the SPECTRAL POSITIONS
-        // the admission integrated, NOT a set re-selected at this ρ.
-        //
-        // A set defined by a threshold crossing changes cardinality as ρ moves,
-        // and every change is a jump of a whole direction's contribution to
-        // `Δ_b` (#2748). Re-ranking by |γ_r| at every ρ keeps the cardinality
-        // but still jumps: the set changes wherever two directions' |γ| cross,
-        // a codimension-one surface in ρ, and each change swaps one axis's
-        // whole contribution for another's, with the latched orders silently
-        // reassigned to directions they were never certified on. Measured on
-        // the convergence fuzzer's `case0/binomial/n1000` (m = 5, axis split):
-        // `Δ_b` took exactly two values, 4.660e-2 and 5.797e-2, across the
-        // BFGS polish's trial points at |g| = 1.4e-4, so the line search could
-        // not pass sufficient decrease and the fit ended `line_search_failed`.
-        // The eigenvector at a fixed position is a continuous function of ρ
-        // away from an eigenvalue coincidence with a neighbouring position, so
-        // the latched block is too, and the frame-rotation channel (c) below
-        // differentiates exactly that motion. It is not uniformly smooth:
-        // near an avoided crossing the eigenvector rotates over a ρ-width
-        // about the size of the relative gap, and `Δ_b` moves as steeply
-        // there (gaps down to 7e-4 on the fuzzer's `case45/binomial/n1000`).
-        //
-        // A position is a rank in ASCENDING eigenvalue order, not an index into
-        // `evals`, whose order is that of the decomposition they come from.
-        let ascending = ascending_spectral_order(&evals);
-        let latched_quadrature = self
-            .block_correction_axis_orders
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-            .filter(|latch| Some(latch.block_positions.len()) == latched_block_dim);
-        let mut block_cols: Vec<usize> = match (&latched_quadrature, latched_block_dim) {
-            (Some(latch), _) => {
-                // The spectrum's dimension is the model's, so a latched position
-                // outside it is a broken latch at every ρ, not a trial point.
-                let Some(cols) = latch
-                    .block_positions
-                    .iter()
-                    .map(|&k| ascending.get(k).copied())
-                    .collect::<Option<Vec<usize>>>()
-                else {
-                    return Err(EstimationError::BlockQuadratureCorrectionRefused {
+        // The block. At admission it is the directions of positive curvature whose |γ_r| clears `τ`.
+        // Afterwards it is the part of the posterior that moves the `m` functionals fixed there
+        // ([`BlockAxes`]), and not a set chosen again at this ρ. A set that changes with ρ, by the
+        // threshold, by a ranking of |γ_r| or by the rank of a curvature, exchanges one direction's
+        // whole contribution to `Δ_b` for another's, and a certificate beside that step says nothing
+        // (#2748, #3113). On 300 yes/no rows with events at both ends of the covariate, `Δ_b` stepped
+        // by 0.58 where two curvatures crossed, and a search certified a point of slope 0.52.
+        let qs = match pirls_result.coordinate_frame {
+            pirls::PirlsCoordinateFrame::TransformedQs => Some(&pirls_result.reparam_result.qs),
+            pirls::PirlsCoordinateFrame::Original => None,
+        };
+        // The admission and its block are latched together below, and the coefficients'
+        // dimension is the model's, so an admission without its block, or with one of
+        // another shape, is a broken latch at every ρ, not a trial point. The correction
+        // declines wherever the design moves, so a latch never outlives its columns.
+        let latched_quadrature = match latched_block_dim {
+            None => None,
+            Some(m) => Some(
+                self.block_correction_axis_orders
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+                    .filter(|latch| latch.functionals.dim() == (p, m))
+                    .ok_or(EstimationError::BlockQuadratureCorrectionRefused {
                         stage: BlockQuadratureCorrectionStage::LatchedBlockUnavailable {
-                            block_dim: latch.block_positions.len(),
-                            spectrum_dim: evals.len(),
+                            block_dim: m,
+                            coefficient_dim: p,
                         },
-                    });
-                };
-                // The block is whitened by `√λ_r`, so a latched direction whose
-                // curvature is not positive at this ρ has no block marginal. That
-                // is a fact about this trial point, which the outer search backs
-                // away from (#3113).
-                if let Some(&r) = cols
+                    })?,
+            ),
+        };
+        let functionals = match &latched_quadrature {
+            Some(latch) => match qs {
+                Some(qs) => qs.t().dot(&*latch.functionals),
+                None => (*latch.functionals).clone(),
+            },
+            None => {
+                let mut block_cols: Vec<usize> = verdict
+                    .untrustworthy_directions
                     .iter()
-                    .find(|&&r| !(curvatures[r].is_finite() && curvatures[r] > 0.0))
-                {
-                    return Err(EstimationError::BlockQuadratureCorrectionRefused {
-                        stage: BlockQuadratureCorrectionStage::NonPositivePenalizedCurvature {
-                            min_eigenvalue: evals[r],
-                        },
-                    });
+                    .copied()
+                    .filter(|&r| r < evals.len() && evals[r] > 0.0)
+                    .collect();
+                if block_cols.is_empty() {
+                    return Ok((zero(), 0.0));
                 }
-                cols
+                order_block_axes_by_curvature(&mut block_cols, &evals);
+                require_determined_directions(&sym_h, &evals, &evecs, &curvatures, &block_cols)?;
+                admitted_functionals(&evecs, &evals, &directional, &block_cols)
             }
-            // The admission and its block are latched together below, so an
-            // admission without its block is a broken latch, not a model.
-            (None, Some(m)) => {
-                return Err(EstimationError::BlockQuadratureCorrectionRefused {
-                    stage: BlockQuadratureCorrectionStage::LatchedBlockUnavailable {
-                        block_dim: m,
-                        spectrum_dim: evals.len(),
-                    },
-                });
-            }
-            (None, None) => verdict
-                .untrustworthy_directions
+        };
+        // The mode's motion and the axes both read `H⁻¹`. A mode without it is a fact
+        // about this trial point, which the outer search backs away from.
+        if curvatures.iter().any(|&s| !(s > 0.0)) {
+            // A NaN eigenvalue is reported as the minimum rather than skipped.
+            let min_eigenvalue = curvatures
                 .iter()
                 .copied()
-                .filter(|&r| r < evals.len() && evals[r] > 0.0)
-                .collect(),
-        };
-        order_block_axes_by_curvature(&mut block_cols, &evals);
-        if block_cols.is_empty() {
-            return Ok((zero(), 0.0));
+                .fold(f64::INFINITY, |min, s| if s.is_nan() || s < min { s } else { min });
+            return Err(EstimationError::BlockQuadratureCorrectionRefused {
+                stage: BlockQuadratureCorrectionStage::NonPositivePenalizedCurvature {
+                    min_eigenvalue,
+                },
+            });
         }
-        let m = block_cols.len();
-        let (block_vecs, block_lambdas) =
-            oriented_block_axes(&evecs, &evals, &directional, &block_cols);
+        let m = functionals.ncols();
+        let axes = BlockAxes::at(&functionals, &curvatures, &evecs)?;
 
-        // Penalty scores S_k β̂ in the TRANSFORMED frame, and λ_k = e^{ρ_k}.
-        // β̂ = `pirls_result.beta_transformed` lives in the stable
-        // reparameterized basis, so the penalties contracted against it MUST
-        // be `reparam_result.canonical_transformed` — per its own doc, "the
-        // single source of truth for penalty roots in the transformed frame"
-        // for exactly this TK-correction path. Contracting the ORIGINAL-frame
-        // `self.canonical_penalties` here (gam#2623) made the spliced
-        // ρ-gradient wrong by 4.6e-2 to 1.0 relative — sign-inverted with
-        // nine orders of error on the worst cells — whenever ‖Q_s − I‖ was
-        // large, which is what turned one outer evaluation into 178 on the
-        // fold that opened that issue. Computed once per inner solution on
-        // the eval bundle and reused across every assemble call sharing this
-        // bundle (exact hoist, identical values for every consumer).
+        // Penalty scores S_k β̂ in the TRANSFORMED frame, that of `pirls_result.beta_transformed`,
+        // and λ_k = e^{ρ_k}. So the penalties are those of `reparam_result.canonical_transformed`.
+        // With `self.canonical_penalties`, those of the original frame, the ρ-gradient was wrong by
+        // 4.6e-2 to 1.0 relative wherever ‖Q_s − I‖ was large, with the opposite sign in the worst
+        // cells (gam#2623). Computed once for each inner solution and shared by all who read them.
         let transformed_penalties = pirls_result.reparam_result.canonical_transformed.as_slice();
         let penalty_scores = bundle.canonical_penalty_scores_at_mode(transformed_penalties)?;
         let lambdas = gam_problem::checked_exp_log_strengths(rho.iter().copied())?;
 
-        // Scale converting the REPORTED deviance into negative log-likelihood.
-        // Gaussian's reported deviance already includes a fixed dispersion;
-        // Beta's deviance is defined directly as twice a saturated-loglikelihood
-        // difference and already contains its precision.  Dividing either a
-        // second time would change the sampled objective. Gamma and Tweedie,
-        // by contrast, deliberately report unscaled deviance and need their
-        // EDM dispersion here.
+        // The factor from the REPORTED deviance to the negative log-likelihood. That of a Gaussian
+        // already holds a fixed dispersion, and that of a Beta is twice a difference of
+        // log-likelihoods with its precision in it: dividing a second time would change the sampled
+        // objective. Gamma and Tweedie report it unscaled and need their dispersion here.
         //
-        // The dispersion, the base rows and the row oracle must read the
-        // likelihood the inner solve converged under, `pirls_result.likelihood`,
-        // not the configuration it started from: PIRLS estimates the Gamma shape
-        // from the warm-start η and locks it for the solve, so `β̂`, `H` and the
-        // Laplace Gaussian the quadrature corrects are all at that shape. Scoring
-        // the remainder `ΔF` at the configuration's shape instead measures a
-        // different posterior against that Gaussian. On `y ~ te(x, z)`
-        // gamma-log (n=600) the configured φ = 1 against the solve's 0.2772 made
-        // `log E_q[e^{−ΔF}]` climb past 4.4 without converging, where the solve's
-        // own shape gives −4.5e-3.
+        // The dispersion, the base rows and the row oracle read `pirls_result.likelihood`, under
+        // which the inner solve converged, and not the configuration it started from. PIRLS
+        // estimates the Gamma shape, so `β̂`, `H` and the Laplace Gaussian are all at that shape.
+        // On `y ~ te(x, z)` gamma-log (n=600) the configured φ = 1 instead of the solve's 0.2772
+        // made `log E_q[e^{−ΔF}]` climb past 4.4 without converging, where the solve's own shape
+        // gives −4.5e-3.
         let likelihood = &pirls_result.likelihood;
         let phi = match reml_spec(likelihood).response {
             ResponseFamily::Gaussian | ResponseFamily::Beta { .. } => 1.0,
@@ -628,9 +536,9 @@ impl<'a> RemlState<'a> {
         .map(Arc::new);
         let target = Gam784BlockTarget {
             x_transformed: x_dense.as_ref(),
-            block_design: Gam784BlockDesign::new(x_dense.as_ref(), &block_vecs),
-            block_vecs,
-            block_lambdas,
+            block_design: Gam784BlockDesign::new(x_dense.as_ref(), &axes.frame),
+            block_vecs: axes.frame.clone(),
+            block_lambdas: Array1::ones(m),
             eta_hat,
             weights_obs,
             weights_obs_log_abs,
@@ -649,11 +557,11 @@ impl<'a> RemlState<'a> {
             base_absolute_half_deviance,
         };
 
-        // The order target is the certificate's own value resolution (#3004).
+        // The orders resolve what the certificate's value resolves (#3004).
         //
-        // Each axis's Gauss–Hermite order is selected once, at admission, as the smallest order
-        // whose paired difference with the next lower rule resolves `min(|Δ|, target)`, and latched
-        // beside the block dimension. So every ρ integrates against the same nodes, and value,
+        // The Gauss–Hermite order of an axis is selected once, at admission: the smallest whose
+        // paired difference with the next lower rule resolves `min(|Δ|, target)`. It is latched
+        // beside the block dimension, so every ρ integrates over the same nodes, and value,
         // gradient and moments share one measure (#2748). A latched evaluation integrates the fine
         // rule alone and carries the admission's paired errors as its certificate. A one-axis piece
         // latches its composite partition the same way (below).
@@ -661,14 +569,13 @@ impl<'a> RemlState<'a> {
         // Every consumer reads the criterion through a certificate that can't tell two values
         // closer than `band_f` apart, so resolving `Δ_b` below that changes no verdict, and the
         // nodes are most of the cost of an evaluation. The statistical target `1/n_eff²` can be
-        // decades finer. The certificate charges this rule's error in the same `band_f`
+        // decades finer. This rule's error is charged in the same `band_f`
         // (`ObjectiveBand::quadrature`), so a looser rule widens the band it is judged against.
         //
-        // Where the admission certified no value bound, on a route that evaluates the criterion at
-        // a ρ of its own choosing, the target is the band the evaluated Laplace value carries at
-        // this ρ, from the channels it was summed from and its inner mode's residual
+        // Where the admission certified no band, the target is that of the evaluated Laplace value
+        // at this ρ, from the channels it was summed from and its mode's residual
         // ([`LaplaceValue`]). It omits the inner factor's forward error, so it is never looser than
-        // the certificate's band. Only a band that is not finite and positive declines.
+        // the certificate's. Only a band that is not finite and positive declines.
         //
         // The Laplace term the correction removes is reported beside the target, to show how far
         // apart the statistical and the arithmetic scales are on this fit.
@@ -694,37 +601,30 @@ impl<'a> RemlState<'a> {
 
         // ── Axis by axis, or one tensor rule ─────────────────────────────
         //
-        // A tensor Gauss–Hermite rule over the whole block costs Π_r o_r nodes,
-        // and each axis resolves 1/n_eff² only at o_r ≈ 9–11. On a Poisson
-        // `te(x0, x1)` fit at n = 1e4 the block reached m = 7: the search sat at
-        // 4^7 = 16384 nodes, each evaluation took 5.5 minutes, and its paired
-        // errors (~1e-4) were four orders above the 1e-8 target, so the fit never
-        // finished. No tensor rule on that block is feasible.
+        // A tensor Gauss–Hermite rule over the whole block costs Π_r o_r nodes, and each axis
+        // resolves 1/n_eff² only at o_r ≈ 9–11. A Poisson `te(x0, x1)` fit at n = 1e4 reached m = 7
+        // and sat at 4^7 = 16384 nodes: 5.5 minutes an evaluation, and still four orders above its
+        // target.
         //
-        // The whitened coordinates z_r = √λ_r t_r are independent under the
-        // Laplace Gaussian, and the ANOVA split of the block marginal is
+        // The whitened coordinates z_r = √λ_r t_r are independent under the Laplace Gaussian, and
+        // the ANOVA split of the block marginal is
         //
-        //   Δ_b = Σ_r Δ_r + Ψ + O(n_eff⁻²),
+        //   Δ_b = Σ_r Δ_r + Ψ + O(n_eff⁻²).
         //
-        // where Δ_r is the exact one-dimensional correction along axis r (the
-        // same target restricted to one column of V_b, integrated by its own
-        // certified 1-D rule) and Ψ is the mixed-axis part: the two- and
-        // three-axis interactions of the anchored ANOVA of the block marginal,
-        // each integrated exactly on the closed-form three-point Gauss–Hermite
-        // rule ([`MixedAxisRule`]). No term through O(n_eff⁻¹) couples more than
-        // three axes, the O(n_eff⁻³ᐟ²) ones are odd and vanish, so the truncation
-        // is O(n_eff⁻²) — the order the quadrature is asked to resolve. Ψ is a
-        // combination of log-integrals of e^{−ΔF}, bounded along a soft axis as
-        // the Δ_r are. The cost is Σ_r o_r nodes plus, for Ψ, four for each pair
-        // and eight for each triple of axes that carries more than the criterion
-        // resolves ([`CoupledSets`]).
+        // Δ_r is the one-dimensional correction along axis r, the same target restricted to one
+        // column of V_b, by its own certified rule. Ψ is the mixed-axis part: the interactions of
+        // two and three axes of the anchored ANOVA, each integrated exactly on the closed-form
+        // three-point rule ([`MixedAxisRule`]). No term through O(n_eff⁻¹) couples more than three
+        // axes, and the O(n_eff⁻³ᐟ²) ones are odd and vanish. Ψ is a combination of log-integrals
+        // of e^{−ΔF}, bounded along a soft axis as the Δ_r are. It costs four nodes for each pair
+        // and eight for each triple of axes that carries more than the criterion resolves
+        // ([`CoupledSets`]).
         //
-        // Ψ's rule is exact on the interactions only when the excess starts at
-        // cubic order: the exported curvature is the likelihood's own, observed
-        // information or a canonical link's Fisher weights, and the linear term
-        // cancels by the mode condition Sβ̂ = ∇ℓ(β̂). The correction's ρ-Hessian
-        // reads the same. So a ρ whose inner solve could not certify the observed
-        // curvature is refused. A block of one axis has no mixed term.
+        // Ψ's rule is exact on the interactions only when the excess starts at cubic order: the
+        // exported curvature is the likelihood's own, observed information or a canonical link's
+        // Fisher weights, and the linear term cancels by the mode condition Sβ̂ = ∇ℓ(β̂). The
+        // correction's ρ-Hessian reads the same. So a ρ whose inner solve could not certify the
+        // observed curvature is refused. A block of one axis has no mixed term.
         if !target.closed_rows.as_ref().is_some_and(|rows| rows.is_canonical())
             && pirls_result.exported_laplace_curvature != crate::pirls::ExportedLaplaceCurvature::ObservedExact
         {
@@ -740,8 +640,8 @@ impl<'a> RemlState<'a> {
         let mut axis_orders: Vec<usize> = Vec::with_capacity(m);
         let mut piece_rules: Vec<LatchedPieceRule> = Vec::with_capacity(m);
         let mut every_axis_open = true;
-        let mut truncated_pieces: Vec<bool> = Vec::new();
-        let mut composite_pieces: Vec<bool> = Vec::new();
+        let mut truncated_pieces: Vec<bool> = Vec::with_capacity(m);
+        let mut composite_pieces: Vec<bool> = Vec::with_capacity(m);
         for k in 0..m {
             let piece_target = &block_axis_target(&target, k);
             // Name a refused search's axis and orders in the block's frame.
@@ -755,16 +655,16 @@ impl<'a> RemlState<'a> {
                         stage: BlockQuadratureCorrectionStage::OrderSearchRefused(refusal),
                     }
                 };
-            // A piece is one axis, integrated by the Gauss–Hermite rule of the lowest order
-            // that resolves it. Where that takes as many nodes as a cell of the composite
-            // Gauss–Kronrod rule, cells take over, whose bisection resolves a wall no
-            // representable Gauss–Hermite order reaches.
-            // The rule is chosen once, at admission, and latched: every later ρ
-            // integrates on the same nodes in the oriented standardized axis, so the
-            // criterion is one rule's value and its channels are that rule's gradient.
-            // A truncated axis (a link defined on one side of zero) takes no cells: its
-            // truncated-normal transport integrates exactly to the cut, which the
-            // composite rule would meet as infeasible nodes.
+            // A piece is one axis, integrated by the Gauss–Hermite rule of the lowest order that
+            // resolves it. Where that takes as many nodes as a cell of the composite Gauss–Kronrod
+            // rule, cells take over, whose bisection resolves a wall that no representable order
+            // reaches. The rule is latched at admission: every later ρ integrates on the same nodes
+            // in the oriented standardized axis, so the criterion is one rule's value and its
+            // channels are that rule's gradient.
+            //
+            // A truncated axis (a link defined on one side of zero) takes no cells. Its
+            // truncated-normal transport integrates exactly to the cut, which the composite rule
+            // would meet as infeasible nodes.
             let latched_piece = latched_quadrature.as_ref().map(|latch| &latch.pieces[k]);
             let open_axis = piece_target.axis_truncation().is_none();
             every_axis_open &= open_axis;
@@ -831,16 +731,12 @@ impl<'a> RemlState<'a> {
                     (selected, rule, None)
                 }
             };
-            if crate::estimate::outer_eval_capture::rho_outer_audit_enabled() {
-                composite_pieces.push(matches!(piece_rule, LatchedPieceRule::Composite { .. }));
-            }
+            composite_pieces.push(matches!(piece_rule, LatchedPieceRule::Composite { .. }));
             piece_rules.push(piece_rule);
             axis_orders.extend_from_slice(&quadrature.axis_orders);
-            if crate::estimate::outer_eval_capture::rho_outer_audit_enabled() {
-                truncated_pieces.push(piece_target.axis_truncation().is_some_and(|truncation| {
-                    truncation.lower().is_some() || truncation.upper().is_some()
-                }));
-            }
+            truncated_pieces.push(piece_target.axis_truncation().is_some_and(|truncation| {
+                truncation.lower().is_some() || truncation.upper().is_some()
+            }));
             let Some(moments) = quadrature.moments.take() else {
                 // The corrector's contract reserves absent moments for the empty
                 // block, and every piece has at least one axis.
@@ -852,7 +748,10 @@ impl<'a> RemlState<'a> {
             };
             let channels = block_target_channel_moments(piece_target, &moments, c_weights, 1.0)?;
             pieces.push(BlockPieceQuadrature {
-                resolution_target: quadrature.value.abs().min(resolution_band),
+                resolution_target: match composite_nodes {
+                    Some(_) => resolution_band,
+                    None => quadrature.value.abs().min(resolution_band),
+                },
                 quadrature,
                 channels,
                 composite_nodes,
@@ -864,15 +763,12 @@ impl<'a> RemlState<'a> {
             Some(latch) => Arc::clone(&latch.coupled),
             // The derivatives at the mode do not see the end of a truncated axis.
             None if !every_axis_open => Arc::new(CoupledSets::all(m)),
-            None => {
-                let inv_sqrt = target.block_lambdas.mapv(|lambda| lambda.sqrt().recip());
-                Arc::new(CoupledSets::of_rows(
-                    &(&target.block_design.product * &inv_sqrt),
-                    c_weights,
-                    &pirls_result.solve_d_array.to_owned(),
-                    resolution_band,
-                ))
-            }
+            None => Arc::new(CoupledSets::of_rows(
+                &target.block_design.product,
+                c_weights,
+                &pirls_result.solve_d_array.to_owned(),
+                resolution_band,
+            )),
         };
         let mixed = if coupled.sets.is_empty() {
             None
@@ -882,10 +778,6 @@ impl<'a> RemlState<'a> {
 
         let delta_b = pieces.iter().map(|piece| piece.quadrature.value).sum::<f64>()
             + mixed.as_ref().map_or(0.0, |term| term.posterior.value);
-        let axis_quadrature_errors: Vec<f64> = pieces
-            .iter()
-            .flat_map(|piece| piece.quadrature.axis_quadrature_errors.iter().copied())
-            .collect();
         // The pieces' errors and what Ψ leaves out add in Δ_b, so their sum bounds its error.
         let quadrature_error: f64 = pieces
             .iter()
@@ -941,24 +833,22 @@ impl<'a> RemlState<'a> {
             );
         }
 
-        // Latch the admission on the first evaluation that reaches here with
-        // every gate cleared. Everything below this point splices, so this is
-        // the exact boundary of "the correction is part of this model". The
-        // block and its quadrature latch together; an admission without its
-        // block is refused where the block is chosen.
+        // Everything below takes the correction, so exactly here it becomes a part of the model,
+        // the block together with its quadrature. An admission without its block is refused where
+        // the block is chosen.
         if latched_block_dim.is_none() {
-            let mut rank_of = vec![0; ascending.len()];
-            for (k, &r) in ascending.iter().enumerate() {
-                rank_of[r] = k;
-            }
-            let block_positions: Vec<usize> = block_cols.iter().map(|&r| rank_of[r]).collect();
+            // Kept in the coefficients' own frame: the working one turns with ρ.
+            let functionals = Arc::new(match qs {
+                Some(qs) => qs.dot(&functionals),
+                None => functionals,
+            });
             self.block_correction_admission
                 .store(m + 1, std::sync::atomic::Ordering::Relaxed);
             *self
                 .block_correction_axis_orders
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(BlockQuadratureLatch {
-                block_positions: block_positions.clone(),
+                functionals,
                 pieces: piece_rules,
                 coupled: Arc::clone(&coupled),
             });
@@ -969,8 +859,7 @@ impl<'a> RemlState<'a> {
             drop(decision);
             log::debug!(
                 "[#784] block-local correction ADMITTED for this fit: block dimension m={m}, \
-                 spectral positions {block_positions:?} and axis orders \
-                 {:?} are now the model's, and the tau={:.3} activation no longer switches \
+                 its functionals and axis orders {:?} are now the model's, and the tau={:.3} activation no longer switches \
                  the criterion on and off along the outer search (#2748, #2623)",
                 axis_orders,
                 verdict.threshold,
@@ -995,56 +884,37 @@ impl<'a> RemlState<'a> {
             laplace_floor,
         );
 
-        // `Δ_b` is added to the marginal log-likelihood ⇒ subtracted from the
-        // REML cost. The gradient ∂Δ_b/∂ρ likewise enters the cost with a
-        // negative sign.
+        // `Δ_b` is added to the marginal log-likelihood, so it and its gradient enter the REML cost
+        // with a negative sign.
         //
-        // ── Exact gradient channels (b)–(d) ─────────────────────────────
-        // The explicit channel `quadrature.rho_gradient` is NOT
-        // the total ρ-derivative of the realized quadrature: the fixed nodes
-        // `t_s = z_s/√λ_r(ρ)` also move through the block eigenvalues
-        // (node rescale, (b)), the block eigenvectors (frame
-        // rotation, (c)), and the mode β̂ (mode motion, (d)). Splicing (a)
-        // alone is the #752/#748/#901 objective↔gradient desync. The four
-        // channels are assembled here per the gradient exactness contract on
-        // `block_quadrature_marginal_correction`, contracting the corrector's
-        // normalized moments against fields this evaluator already owns:
+        // ── Exact gradient channels (a)–(d) ─────────────────────────────
+        //
+        // `quadrature.rho_gradient` is (a) alone. The fixed nodes `δ_s = D(ρ)·z_s` also move with the
+        // block's axes `D` ((b)+(c), the node rescale and the turning of the frame in one) and with
+        // the mode β̂ ((d)), and without them the gradient does not belong to the value (#752, #748,
+        // #901):
         //
         //   d(cost)/dρ_j = E_p[dΔF/dρ_j]
         //                = (a) E_p[∂ΔF/∂ρ_j]
-        //                + (b)+(c) tr(Ḣ_j · (Q_b + Q_c))
-        //                + (d) g_dᵀ · dβ̂/dρ_j,
+        //                + (b)+(c) ⟨R, Ḋ_j⟩ = tr(Ḣ_j·Q),   R = E_p[∂ΔF/∂δ·zᵀ]
+        //                + (d) g_dᵀ · dβ̂/dρ_j.
         //
-        // where (a) is identically zero for the row-remainder `ΔF` the target
-        // integrates (ρ reaches it only through β̂), so its content lives in (d).
+        // ρ reaches the row remainder `ΔF` only through β̂, so (a) is identically zero and its
+        // content lives in (d). The total drift is `Ḣ_j = λ_j S_j − C[v_j]` with
+        // `C[v] = Xᵀ diag(c ⊙ Xv) X`, the mode responds by `dβ̂/dρ_j = −v_j = −H⁻¹ λ_j S_j β̂`, and `Q`
+        // comes from [`BlockAxes::curvature_weight`].
         //
-        // with the TOTAL drift `Ḣ_j = λ_j S_j − C[v_j]`,
-        // `C[v] = Xᵀ diag(c ⊙ Xv) X`, the IFT mode response
-        // `dβ̂/dρ_j = −v_j = −H⁻¹ λ_j S_j β̂`, and
-        //
-        //   Q_b = Σ_r (M_r/λ_r) u_r u_rᵀ                       (rank m)
-        //   Q_c = sym( Σ_r Σ_{q≠r} u_q (R̃_{q r}/(λ_r − σ_q)) u_rᵀ )
-        //   M_r = E_p[(∂ΔF/∂t)_r · (−½ t_r)],   R̃ = Uᵀ E_p[t_r ∂ΔF/∂δ].
-        //
-        // Split by axis, each piece supplies its own column of R and entry of
-        // M (piece r depends on the block only through (λ_r, u_r)) and its own
-        // g_d and explicit gradient, which add. Ψ integrates the whole block's
-        // excess at t_r = z_r/√λ_r, so its channels are the tensor rule's under
-        // the signed node measure ω (∂(−Ψ) = Σ_z ω ∂ΔF), over every axis; they
-        // add to the pieces'. It has no explicit ρ-dependence either.
-        //
-        // Eigenvalue near-degeneracies `λ_r ≈ σ_q` are genuine
-        // non-differentiability points of the eigenframe; the splice is
-        // declined there rather than clamped.
+        // Split by axis, each piece supplies its own column of R and its own g_d, which add. Ψ
+        // integrates the whole block's excess at the same nodes, so its channels are the tensor rule's
+        // under the signed node measure ω (∂(−Ψ) = Σ_z ω ∂ΔF), over every axis; they add to the
+        // pieces'.
         let n_rows = x.nrows();
         let mut g_d = Array1::<f64>::zeros(p);
         let mut r_mat = Array2::<f64>::zeros((p, m));
-        let mut m_vec = Array1::<f64>::zeros(m);
         let mut explicit_gradient = Array1::<f64>::zeros(n_rho);
         for (k, piece) in pieces.iter().enumerate() {
             g_d += &piece.channels.g_d;
             r_mat.column_mut(k).assign(&piece.channels.r_mat.column(0));
-            m_vec[k] = piece.channels.m_vec[0];
             for (total, &value) in explicit_gradient
                 .iter_mut()
                 .zip(piece.quadrature.rho_gradient.iter())
@@ -1055,79 +925,10 @@ impl<'a> RemlState<'a> {
         if let Some(term) = mixed.as_ref() {
             g_d += &term.channels.g_d;
             r_mat += &term.channels.r_mat;
-            m_vec += &term.channels.m_vec;
-        }
-
-        // Eigenframe assembly. `block_vecs` are the `block_cols` columns of
-        // `evecs`, so `Q_b`/`Q_c` are built from the same spectrum as the
-        // draws — one source of truth for "the direction λ_r".
-        if curvatures.iter().any(|&s| !(s > 0.0)) {
-            // A NaN eigenvalue is reported as the minimum rather than skipped.
-            let min_eigenvalue = curvatures
-                .iter()
-                .copied()
-                .fold(f64::INFINITY, |min, s| if s.is_nan() || s < min { s } else { min });
-            return Err(EstimationError::BlockQuadratureCorrectionRefused {
-                stage: BlockQuadratureCorrectionStage::NonPositivePenalizedCurvature {
-                    min_eigenvalue,
-                },
-            });
-        }
-        // When is `λ_r − σ_q` a measurement and not a rounding residue?
-        //
-        // `‖H v_r − λ_r v_r‖` is a backward error of that eigenpair, and by Weyl the eigenvalue is
-        // uncertain by at most that much. So a gap is a measurement when it exceeds the errors of
-        // its own two pairs. At a genuine crossing the eigenframe is not differentiable and the
-        // splice declines.
-        //
-        // The bound is per pair and not the maximum over the spectrum, nor relative to `max|λ|`:
-        // `H_pen` spans the whole range of λ the outer search drives, and the error at a railed
-        // penalty direction says nothing about a direction at the small end (#2748). Each residual
-        // is certified against its own evaluation error, which bounds one that rounds to zero.
-        let pair_resolution =
-            match crate::estimate::smoothing_correction::eigenpair_residual_bounds(
-                &sym_h, &evals, &evecs,
-            ) {
-                Ok(bounds) => bounds,
-                Err(reason) => {
-                    return Err(EstimationError::BlockQuadratureCorrectionRefused {
-                        stage: BlockQuadratureCorrectionStage::EigenpairResolutionUnavailable {
-                            reason: reason.to_string(),
-                        },
-                    });
-                }
-            };
-        let r_tilde = evecs.t().dot(&r_mat); // p × m
-        let mut g_mat = Array2::<f64>::zeros((p, m));
-        for (jr, &col_r) in block_cols.iter().enumerate() {
-            let lam_r = target.block_lambdas[jr];
-            for q in 0..p {
-                if q == col_r {
-                    continue;
-                }
-                let gap = lam_r - curvatures[q];
-                // Each eigenvalue carries its own uncertainty, so the gap's is
-                // the sum of the two. `<=` declines an exactly degenerate pair at zero
-                // resolution, whose eigenframe derivative would divide by zero (#2469).
-                let degeneracy_tol = pair_resolution[col_r] + pair_resolution[q];
-                if gap.abs() <= degeneracy_tol {
-                    return Err(EstimationError::BlockQuadratureCorrectionRefused {
-                        stage: BlockQuadratureCorrectionStage::EigenframeNearDegeneracy {
-                            block_eigenvalue: lam_r,
-                            other_eigenvalue: evals[q],
-                            gap: gap.abs(),
-                            tolerance: degeneracy_tol,
-                        },
-                    });
-                }
-                g_mat[(q, jr)] = r_tilde[(q, jr)] / gap;
-            }
         }
 
         // The exact ρ-Hessian of `−Δ_b` on the same eigensystem, nodes and
-        // mode: every pair is resolved above, so the eigenframe is twice
-        // differentiable here. An evaluation that does not ask for the Hessian
-        // does not pay for it.
+        // mode. An evaluation that does not ask for the Hessian does not pay for it.
         let cost_hessian = if want_hessian {
             let piece_rules: Vec<super::block_correction_hessian::PieceRule<'_>> = pieces
                 .iter()
@@ -1147,7 +948,7 @@ impl<'a> RemlState<'a> {
                     mixed: mixed.as_ref().map(|term| (&term.rule, &term.posterior)),
                     evals: &curvatures,
                     evecs: &evecs,
-                    block_cols: &block_cols,
+                    axes: &axes,
                     c: c_weights,
                     d: &pirls_result.solve_d_array.to_owned(),
                 },
@@ -1165,35 +966,24 @@ impl<'a> RemlState<'a> {
         } else {
             None
         };
-        let q_c_raw = evecs.dot(&g_mat).dot(&target.block_vecs.t()); // p × p
-        let mut q_mat = 0.5 * (&q_c_raw + &q_c_raw.t());
-        for jr in 0..m {
-            let u_r = target.block_vecs.column(jr);
-            let scale = m_vec[jr] / target.block_lambdas[jr];
-            for a in 0..p {
-                for b in 0..p {
-                    q_mat[(a, b)] += scale * u_r[a] * u_r[b];
-                }
-            }
-        }
+        let q_mat = axes.curvature_weight(&r_mat, &curvatures, &evecs); // p × p
 
         // rowq_i = x_iᵀ Q x_i (for tr(C[v] Q) = Σ_i (c ⊙ Xv)_i rowq_i).
         let xq = x.dot(&q_mat); // n × p
         let rowq = (&xq * x).sum_axis(ndarray::Axis(1)); // n
 
-        // Per-coordinate contraction.
-        //
-        // The splice ran, so channels (b), (c) and (d) below are real on this
-        // evaluation. Each channel is retained per coordinate and published into
-        // the ρ-block audit after the loop, so an FD row can ASSERT engagement
-        // and then compare the channels SEPARATELY; without the assertion the
-        // comparison is vacuous whenever the splice declines, and without the
-        // split it can only compare the total, which on a near-cancelling fit
-        // cannot say which channel is wrong (#2623).
-        let audit_armed = crate::estimate::outer_eval_capture::rho_outer_audit_enabled();
-        let mut audit_a: Vec<f64> = Vec::new();
-        let mut audit_trace: Vec<f64> = Vec::new();
-        let mut audit_mode: Vec<f64> = Vec::new();
+        crate::estimate::outer_eval_capture::if_audited(|audit| {
+            audit.quadrature_marginal =
+                Some(crate::estimate::outer_eval_capture::QuadratureMarginalAudit {
+                    delta_b,
+                    quadrature_error,
+                    node_count,
+                    axis_orders,
+                    block_dim: m,
+                    truncated_pieces,
+                    composite_pieces,
+                });
+        });
 
         // Every channel is on the cost side: `gradient[j]` is ∂(−Δ_b)/∂ρ_j, the
         // derivative of the `value: −Δ_b` this function returns. The engaged
@@ -1220,29 +1010,6 @@ impl<'a> RemlState<'a> {
             let trace_j = lam_j * tr_sq - tr_cq;
             let mode_j = -v_j.dot(&g_d);
             gradient[j] = -explicit_gradient[j] + trace_j + mode_j;
-            if audit_armed {
-                audit_a.push(explicit_gradient[j]);
-                audit_trace.push(trace_j);
-                audit_mode.push(mode_j);
-            }
-        }
-        if audit_armed {
-            crate::estimate::outer_eval_capture::record_quadrature_marginal(
-                crate::estimate::outer_eval_capture::QuadratureMarginalAudit {
-                    delta_b,
-                    quadrature_error,
-                    node_count,
-                    axis_orders,
-                    axis_quadrature_errors,
-                    max_abs_skewness: verdict.max_abs_skewness,
-                    block_cols: block_cols.clone(),
-                    truncated_pieces,
-                    composite_pieces,
-                    explicit_a: audit_a,
-                    trace_bc: audit_trace,
-                    mode_d: audit_mode,
-                },
-            );
         }
         if let Some(second_order) = cost_hessian.as_ref() {
             log::trace!(
@@ -1286,58 +1053,76 @@ fn block_correction_design_admission(
     Ok(())
 }
 
-/// The eigen indices of `evals` in ascending order of curvature, ties broken by
-/// index: `order[k]` is the index of the rank-`k` eigenpair. The spectrum's own
-/// index order is not a rank (it is ascending for `eigh` and descending for the
-/// stacked-root SVD, see `order_block_axes_by_curvature`), so a block latched
-/// by spectral position (#3113) is resolved through this order.
-fn ascending_spectral_order(evals: &Array1<f64>) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..evals.len()).collect();
-    order.sort_by(|&a, &b| evals[a].total_cmp(&evals[b]).then(a.cmp(&b)));
-    order
-}
-
-/// The block axes `V_b` and their curvatures, each axis oriented so its standardized
-/// skewness is positive.
+/// The functionals `G = U√Λ` of an admitted block, whose posterior variances are one
+/// at the admission, each oriented so its axis's standardized skewness is positive.
 ///
 /// An eigenvector's sign is the eigensolver's, not the model's, and `γ_r` is odd in
 /// it, so `γ_r > 0` names one of the two directions from (H, γ) alone. A latched
-/// composite partition is a rule in this oriented axis: in the solver's sign it would
-/// be carried onto the mirror image of the integrand whenever the eigensolver flips
-/// the vector between two ρ (#784). The gradient's eigenframe term `V G V_bᵀ` carries
-/// the sign in both `G`'s column and `V_b`'s, so it is unchanged.
-fn oriented_block_axes(
+/// composite partition is a rule in this oriented axis (#784).
+fn admitted_functionals(
     evecs: &Array2<f64>,
     evals: &Array1<f64>,
     directional: &Array1<f64>,
     block_cols: &[usize],
-) -> (Array2<f64>, Array1<f64>) {
-    let mut block_vecs = Array2::<f64>::zeros((evecs.nrows(), block_cols.len()));
-    let mut block_lambdas = Array1::<f64>::zeros(block_cols.len());
-    for (j, &r) in block_cols.iter().enumerate() {
+) -> Array2<f64> {
+    let mut functionals = evecs.select(ndarray::Axis(1), block_cols);
+    for (mut functional, &r) in functionals.columns_mut().into_iter().zip(block_cols) {
         let orientation = if directional[r] < 0.0 { -1.0 } else { 1.0 };
-        block_vecs
-            .column_mut(j)
-            .assign(&evecs.column(r).mapv(|v| orientation * v));
-        block_lambdas[j] = evals[r];
+        functional *= orientation * evals[r].sqrt();
     }
-    (block_vecs, block_lambdas)
+    functionals
 }
 
-/// Put the block's eigendirections in ascending-curvature order, ties broken by
-/// index.
+/// Refuse an admission whose directions the spectrum does not determine: one whose
+/// curvature another's equals to the resolution of the two.
 ///
-/// The latched Gauss-Hermite orders are bound to axis *positions*, so the
-/// position of each direction must be a property of the direction, not of the
-/// decomposition that produced it. Ordered by index, two axes of a block once
-/// traded their latched orders between two evaluations of one search: `Δ_b`
-/// stepped by 1.2e-5 where its smooth variation is 1e-7, and the line search
-/// failed on the step (#2644).
+/// `‖H v_r − λ_r v_r‖` is a backward error of that eigenpair, and by Weyl the eigenvalue
+/// is uncertain by at most that much, so a gap is a measurement when it exceeds the
+/// errors of its own two pairs. The bound is per pair and not the maximum over the
+/// spectrum, nor relative to `max|λ|`: `H` spans the whole range of λ the outer search
+/// drives, and the error at a railed penalty direction says nothing about one at the
+/// small end (#2748). After the admission no direction is read off a spectrum again.
+fn require_determined_directions(
+    sym_h: &Array2<f64>,
+    evals: &Array1<f64>,
+    evecs: &Array2<f64>,
+    curvatures: &Array1<f64>,
+    block_cols: &[usize],
+) -> Result<(), EstimationError> {
+    let refused = |stage| Err(EstimationError::BlockQuadratureCorrectionRefused { stage });
+    let resolution =
+        match crate::estimate::smoothing_correction::eigenpair_residual_bounds(sym_h, evals, evecs)
+        {
+            Ok(bounds) => bounds,
+            Err(reason) => {
+                return refused(BlockQuadratureCorrectionStage::EigenpairResolutionUnavailable {
+                    reason: reason.to_string(),
+                });
+            }
+        };
+    for &r in block_cols {
+        for q in (0..evals.len()).filter(|&q| q != r) {
+            let gap = (evals[r] - curvatures[q]).abs();
+            let tolerance = resolution[r] + resolution[q];
+            if gap <= tolerance {
+                return refused(BlockQuadratureCorrectionStage::EigenframeNearDegeneracy {
+                    block_eigenvalue: evals[r],
+                    other_eigenvalue: evals[q],
+                    gap,
+                    tolerance,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The block's eigendirections in ascending order of curvature, ties broken by index.
 ///
-/// This is the same comparator as the ascending spectral order the latch
-/// records its block positions in, so the admission's block is sorted before
-/// its ranks are taken and a latched block, read back in ascending position
-/// order, is already in this order.
+/// The latched orders are bound to axis *positions*, so a direction's position must not come from
+/// the decomposition that produced it. Ordered by index, two axes once traded their orders between
+/// two evaluations of one search: `Δ_b` stepped by 1.2e-5 where its smooth variation is 1e-7, and
+/// the line search failed on the step (#2644). It orders an admission. Later ρ keep the numbers.
 fn order_block_axes_by_curvature(block_cols: &mut [usize], evals: &Array1<f64>) {
     block_cols.sort_by(|&a, &b| evals[a].total_cmp(&evals[b]).then(a.cmp(&b)));
 }
@@ -1346,8 +1131,9 @@ fn order_block_axes_by_curvature(block_cols: &mut [usize], evals: &Array1<f64>) 
 /// rule, or one axis of it under the split, with its gradient channels.
 struct BlockPieceQuadrature {
     quadrature: gam_problem::laplace_sampler_contract::BlockQuadratureMarginal,
-    /// `min(|Δ_piece|, band_f)`, the error the piece's rule must resolve: its own
-    /// value or the certificate's value resolution, whichever is smaller (#3004).
+    /// The error the piece's rule must resolve: `min(|Δ_piece|, band_f)`, its own value
+    /// or the certificate's value resolution, whichever is smaller (#3004). The composite
+    /// rule has held its error to its value as far as rounding goes, so `band_f` is left.
     resolution_target: f64,
     channels: BlockTargetChannels,
     /// A composite piece's nodes, which its second-order pass differentiates;
@@ -1356,12 +1142,11 @@ struct BlockPieceQuadrature {
 }
 
 /// The cost-side gradient-channel moments of one block target, over that
-/// target's own axes: `g_d = E_p[∂ΔF/∂β̂]` (p), `R[:,r] = E_p[t_r ∂ΔF/∂δ]`
-/// (p × width) and `M_r = E_p[(∂ΔF/∂t)_r (−½ t_r)]` (width).
+/// target's own axes: `g_d = E_p[∂ΔF/∂β̂]` (p) and `R[:,r] = E_p[t_r ∂ΔF/∂δ]`
+/// (p × width).
 struct BlockTargetChannels {
     g_d: Array1<f64>,
     r_mat: Array2<f64>,
-    m_vec: Array1<f64>,
 }
 
 /// Contract a block target's quadrature moments into the channel moments the
@@ -1415,17 +1200,7 @@ fn block_target_channel_moments(
     }
     r_mat -= &x.t().dot(&w_xv_ett);
 
-    // Channel (b) moment: M_r = E_p[(∂ΔF/∂t)_r (−½ t_r)] via
-    // ∂ΔF/∂t = (XV)ᵀ (ngs_disp − ngs_base − W ⊙ s).
-    let xvt_etngs = xv.t().dot(&moments.e_t_neg_score); // width × width
-    let base_score_block = xv.t().dot(&ngs_base); // width
-    let xvt_w_xv_ett = xv.t().dot(&w_xv_ett); // width × width
-    let mut m_vec = Array1::<f64>::zeros(width);
-    for r in 0..width {
-        m_vec[r] = -0.5
-            * (xvt_etngs[(r, r)] - base_score_block[r] * moments.e_t[r] - xvt_w_xv_ett[(r, r)]);
-    }
-    Ok(BlockTargetChannels { g_d, r_mat, m_vec })
+    Ok(BlockTargetChannels { g_d, r_mat })
 }
 
 /// The block target restricted to its axis `r`: the same excess `ΔF`, with the
@@ -1874,12 +1649,8 @@ pub(super) fn visit_mixed_axis_nodes<T: BlockExcessTarget + ?Sized>(
             );
         }
         visit(start, nodes, results)?;
-        // The chunk's working memory is the governor's again before the next
-        // chunk measures the pool, so the next width is read against what is
-        // free and not against this chunk's own reservation. The guard is held
-        // across the draws, the batch and the visit because those are what it
-        // reserves for; releasing it here rather than at the end of the
-        // iteration is the whole of its lifetime.
+        // The guard is held across the draws, the batch and the visit, for which it reserves.
+        // Released here, their memory is free again before the next chunk measures the pool.
         drop(reservation);
         start += chunk;
     }
@@ -2323,16 +2094,15 @@ mod block_axis_order_tests {
         let evals = Array1::from(vec![0.5, 1.5, 2.5, 3.5]);
         let directional = Array1::from(vec![0.9, -1.4, 0.2, -0.05]);
         let block_cols = [1usize, 3, 0];
-        let (reference, lambdas) = oriented_block_axes(&evecs, &evals, &directional, &block_cols);
+        let reference = admitted_functionals(&evecs, &evals, &directional, &block_cols);
         for flipped in 0..4 {
             let mut evecs_flipped = evecs.clone();
             evecs_flipped.column_mut(flipped).mapv_inplace(|v| -v);
             let mut directional_flipped = directional.clone();
             directional_flipped[flipped] = -directional_flipped[flipped];
-            let (vecs, flipped_lambdas) =
-                oriented_block_axes(&evecs_flipped, &evals, &directional_flipped, &block_cols);
-            assert_eq!(vecs, reference, "flipping column {flipped} moved the block axes");
-            assert_eq!(flipped_lambdas, lambdas);
+            let functionals =
+                admitted_functionals(&evecs_flipped, &evals, &directional_flipped, &block_cols);
+            assert_eq!(functionals, reference, "flipping column {flipped} moved the block");
         }
         // Every oriented axis has positive skewness: γ of the output is |γ|.
         for (j, &r) in block_cols.iter().enumerate() {
@@ -2381,10 +2151,7 @@ impl LaplaceValue {
     ) -> Self {
         let components = &result.criterion_components;
         let rounding = gam_linalg::roundoff::accumulation_growth(n_obs + p_coefficients * p_coefficients)
-            * (components.fixed_beta.abs()
-                + components.logdet_h.abs()
-                + components.logdet_s.abs()
-                + components.kkt.abs());
+            * components.parts().map(f64::abs).iter().sum::<f64>();
         let inner_residual = result
             .ift_residual_energy
             .filter(|energy| energy.is_finite())
@@ -2419,8 +2186,7 @@ struct BlockCorrectionEntry {
     /// ρ-Hessian. Its `hessian` is then the correction's exact ρ-Hessian, or
     /// `None` because the correction declined or has none on this fit.
     carries_hessian: bool,
-    /// The #2623 ρ-block audit record of the integration. `None` when the splice
-    /// declined or the audit was disarmed.
+    /// What the integration recorded for an armed audit.
     audit: Option<crate::estimate::outer_eval_capture::QuadratureMarginalAudit>,
     /// The certified paired-rule error of the quadrature in `V`'s own units
     /// (#3004), `0.0` when the splice declined.

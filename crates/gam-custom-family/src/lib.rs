@@ -1,39 +1,31 @@
-//! Custom-family blockwise carrier, organized by concern.
+//! Fits of models with several blocks of coefficients that one likelihood couples: the parameters of
+//! a distribution, a baseline hazard beside its covariates, the classes of a multinomial.
 //!
-//! The carrier is split into real submodules, each a single defensible concern:
+//! A model implements [`CustomFamily`], which lives in `gam-problem`, and calls
+//! [`fit_custom_family`]. A fit has two levels.
 //!
-//! - `block_spec`       — the fit-level blockspec validator and the block-role
-//!   heuristic. The block data-model types (`ParameterBlockSpec`, `ParameterBlockState`, …), the
-//!   `CustomFamilyError`, the `PenaltyMatrix` carrier, and the
-//!   internal-consistency validator now live in `gam-problem` (#1521); the
-//!   `CustomFamily` trait, fit options, and ψ design-derivative operators live in
-//!   `gam-problem`. They are re-exported through the prelude below so the prior
-//!   flat-namespace `crate::*` API is unchanged.
-//! - `psi_design`       — ψ design-derivative operators (now in `gam-problem`).
-//! - `blockwise_solve`  — per-block penalties, constraints and numeric kernels.
-//! - `joint_newton`     — joint (cross-block) Newton + trust region + KKT.
-//! - `outer_objective`  — the outer (ρ) objective and inner-fit driver.
-//! - `assembly`, `inner_blockwise_fit`, `joint_derivatives`, `warm_start`
-//!   — the #1145 split of `outer_objective`.
-//! - `psi_calculus`     — the ψ coordinates of one outer evaluation and their pairs.
-//! - `psi_hyper`        — the hyper-objective over ρ and ψ.
-//! - `jeffreys`         — the Jeffreys-prior contribution to the joint objective.
-//! - `jeffreys_calculus` — the derivatives of its curvature the outer criterion reads.
-//! - `covariance`       — joint covariance/geometry + stationarity/KKT residuals.
-//! - `fit`              — the public fit entry points + result assembly.
-//! - `held_average`     — the one point of a posterior averaged over a held direction.
-//! - `penalty_labels`   — penalty-label layout + labeled log-λ (de)aggregation.
+//! **Coefficients.** At given smoothing strengths, a trust-region Newton method on all blocks at once
+//! finds a minimum of `−ℓ(β) + ½βᵀS_λβ − Φ(β)` under the blocks' linear constraints.
+//! - `inner_blockwise_fit`: the start, the solve and its certificate.
+//! - `face_model`, `whitened_spectrum`: the Newton model on the active constraints and its exact step.
+//! - `joint_newton`: the joint Hessian, its drifts and the rounding of the objective.
+//! - `block_states`, `penalty_roots`: predictors, constraints and penalties of the blocks.
+//! - `jeffreys`, `jeffreys_arming`: the prior `Φ`, and the evidence on which a fit takes it.
 //!
-//! Cross-submodule items are `pub(crate)`; each submodule pulls the shared
-//! crate-internal imports below in via `use super::*;`.
+//! **Strengths and hyperparameters.** The outer search minimizes the Laplace criterion at those minima.
+//! - `outer_search`: where it starts, what it remembers, how it prices a point.
+//! - `mode_selection`, `anchored_continuation`: which minimum counts where there are several.
+//! - `penalty_labels`, `rho_domain`: its coordinates, and the interval it searches.
+//! - `assembly`, `joint_derivatives`: the criterion with its gradient and Hessian.
+//! - `psi_calculus`, `psi_design`, `psi_hyper`: the same in the hyperparameters of the designs.
+//! - `jeffreys_calculus`: the prior's share of all of these.
+//!
+//! **The result.** `fit` is the way in, `fit_result` and `covariance` build what comes out, and
+//! `held_average` averages fits over a direction the data leave open. [`identifiability`] reduces
+//! the blocks to the coefficients the data identify, before anything is solved.
 
-// The `#[macro_export]` error-bail macros live in `gam-problem` (its crate
-// root). Importing them here makes `crate::bail_invalid_estim!` /
-// `crate::bail_dim_custom!` resolve at every call site exactly as they did when
-// this carrier lived in `gam-solve` (whose `mod.rs` performed the same import).
 pub(crate) use gam_problem::{bail_dim_custom, bail_invalid_estim};
 
-// --- crate-internal (gam-solve) imports ---------------------------------
 pub(crate) use gam_solve::estimate::reml::penalty_logdet::PenaltyPseudologdet;
 pub(crate) use gam_solve::estimate::reml::{HyperPenaltyDerivative, PenaltyMotion};
 pub(crate) use gam_solve::estimate::reml::reml_outer_engine::{
@@ -51,21 +43,17 @@ pub(crate) use gam_solve::estimate::reml::reml_outer_engine::{
     PenalizedCurvature,
     PenaltyLogdetDerivs,
     PenaltySubspaceTrace,
+    VolumeAtMode,
     active_constraint_tangent_geometry,
     factor_penalized_curvature,
     positive_eigenvalue_threshold,
 };
-// `ActiveLinearConstraintBlock`, `FitGeometry`, and `ProjectedKktResidual` are
-// the model-estimation contract types that still live in the (not-yet-carved)
-// crate-root `model_types` module; `EstimationError` already descended to
-// `gam-problem` and arrives via the `gam_problem::*` glob below.
 pub(crate) use gam_solve::model_types::{
     ActiveLinearConstraintBlock,
     FitGeometry,
     ProjectedKktResidual,
 };
 
-// --- lower-crate imports -------------------------------------------------
 pub(crate) use faer::Side;
 pub(crate) use gam_linalg::faer_ndarray::FaerEigh;
 pub(crate) use gam_linalg::matrix::{DesignMatrix, LinearOperator, symmetrize_in_place};
@@ -73,24 +61,10 @@ pub(crate) use ndarray::{Array1, Array2, ArrayView1, ArrayViewMut1, s};
 pub(crate) use std::sync::atomic::{AtomicUsize, Ordering};
 pub(crate) use std::sync::{Arc, Mutex, OnceLock};
 
-// --- descended carriers + the `CustomFamily` trait + fit options + ψ design --
-// `pub use gam_problem::*` brings the block data model (`ParameterBlockSpec`,
-// `ParameterBlockState`, working sets, channel-Hessians), `CustomFamilyError`,
-// `BlockRole`, `RhoPrior`, `EvalMode`, `PseudoLogdetMode`,
-// `validate_blockspec_consistency`, and the joint-penalty / psi-terms carriers.
-// `pub use gam_problem::custom_family::*` brings `CustomFamily`,
-// `BlockwiseFitOptions`, `block_offsets_from_specs`, the outer-derivative
-// policy/cost types, and the ψ design-derivative operators.
 pub(crate) use gam_problem::custom_family::*;
 pub(crate) use gam_problem::*;
 
-// #1521 carve: targeted PUBLIC re-exports so the lifted `fit_orchestration`
-// drivers (in gam-models) reach these carriers as `gam_custom_family::<X>`
-// (the `pub(crate)` globs above keep them crate-internal).
-// Explicit named re-exports shadow the broad `*` globs above (glob imports have
-// lower precedence) and — because every name below resolves to the SAME item in
-// gam-models' own `gam_problem` globs — they do not introduce an
-// E0659 ambiguity in the gam-models facade.
+// What a family's crate needs of the contract, by name. The globs above stay inside this crate.
 pub use gam_problem::custom_family::{
     BlockwiseFitOptions,
     CoefficientModeRefusal,
@@ -117,7 +91,7 @@ pub use gam_problem::{
 mod anchored_continuation;
 mod assembly;
 mod block_spec;
-mod blockwise_solve;
+mod block_states;
 mod covariance;
 mod face_model;
 mod fit;
@@ -134,6 +108,7 @@ mod mode_selection;
 mod outer_objective;
 mod outer_search;
 mod penalty_labels;
+mod penalty_roots;
 mod psi_calculus;
 mod psi_design;
 mod psi_hyper;
@@ -141,24 +116,21 @@ mod rho_domain;
 mod warm_start;
 mod whitened_spectrum;
 
-// `pub use ...::*` preserves each item's own visibility (pub stays pub,
-// pub(crate) stays pub(crate)) so the prior flat-namespace API is unchanged.
+// A glob keeps each item's own visibility.
 pub(crate) use self::block_spec::custom_family_block_role;
 pub use self::block_spec::validate_blockspecs;
 pub(crate) use anchored_continuation::*;
 pub use assembly::*;
-pub use blockwise_solve::BlockPenaltyRoots;
-pub(crate) use blockwise_solve::*;
+pub(crate) use block_states::*;
 pub(crate) use covariance::*;
-// Public beside the crate's own glob above: what the relocated families call, and the corrected
-// law a fit's parts carry.
+// Public beside the glob above: what the families call, and the corrected law a fit carries.
 pub use covariance::{
     LikelihoodQuadratic, OuterOptimum, SmoothingCorrected,
     projected_linear_constraint_stationarity_vector, smoothing_corrected,
 };
 pub use fit::*;
 pub use fit_result::*;
-pub use held_average::{HeldMode, average_of_held_modes};
+pub use held_average::{HeldMode, average_of_held_modes, extent_along};
 pub(crate) use inner_blockwise_fit::*;
 pub use jeffreys_arming::{
     JeffreysArming, arm_on_evidence, fit_custom_family_arming_on_evidence,
@@ -173,11 +145,8 @@ pub(crate) use mode_selection::*;
 pub(crate) use outer_objective::*;
 pub(crate) use outer_search::*;
 pub(crate) use penalty_labels::*;
-// ψ design-derivative operators / actions / joint-ψ operator / resolvers
-// (relocated from the pre-carve monolith, #1521). `pub use ...::*` preserves
-// each item's visibility so the 18 `pub` symbols surface as
-// `gam_custom_family::*` (and thence `crate::custom_family::*` in
-// gam-models via the facade glob).
+pub use penalty_roots::BlockPenaltyRoots;
+pub(crate) use penalty_roots::*;
 pub use self::psi_design::*;
 pub use psi_calculus::*;
 pub use psi_hyper::*;

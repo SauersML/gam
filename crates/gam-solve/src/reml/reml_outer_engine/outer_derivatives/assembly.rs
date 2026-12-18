@@ -576,14 +576,7 @@ fn second_response_traces(
     let deriv = &*solution.deriv_provider;
     // The adjoint below answers for `β̈ = K·rhs` alone.
     let ingredients = deriv.scalar_glm_ingredients().filter(|_| first.face.is_none());
-    if slope.is_some() && ingredients.is_none() {
-        return Err(
-            "a criterion remainder needs a single-predictor family with fixed constraint rows"
-                .to_string()
-                .into(),
-        );
-    }
-    if !deriv.has_corrections() {
+    if !deriv.has_corrections() && slope.is_none() {
         return Ok(vec![0.0; indices.len()]);
     }
     let subspace = solution.penalty_subspace_trace.as_deref();
@@ -652,6 +645,14 @@ fn second_response_traces(
         .zip(responses)
         .map(|(&(i, j), response)| (coords[i].v.clone(), coords[j].v.clone(), response))
         .collect();
+    let with_slope = |traces: Vec<f64>| match slope {
+        None => traces,
+        Some(slope) => traces
+            .into_iter()
+            .zip(&responses)
+            .map(|(trace, (_, _, response))| trace + 2.0 * slope.dot(response))
+            .collect(),
+    };
     // A row kernel that contracts `F` itself answers every pair in one pass, without forming the
     // drifts (gam#2922, #3322).
     if let Some((factor, _)) = factor.filter(|_| solution.free_curvature.is_none())
@@ -665,18 +666,19 @@ fn second_response_traces(
             )
             .into());
         }
-        return Ok(traces);
+        return Ok(with_slope(traces));
     }
     let traced = |drift: &Option<DriftDerivResult>| drift.as_ref().map_or(0.0, trace);
     if subspace.is_some() && deriv.batches() {
-        return Ok(deriv.second(&responses)?.iter().map(traced).collect());
+        return Ok(with_slope(deriv.second(&responses)?.iter().map(traced).collect()));
     }
-    first_then_parallel(responses.len(), |index| {
+    let traces = first_then_parallel(responses.len(), |index| {
         let drifts = deriv.second(std::slice::from_ref(&responses[index]))?;
         Ok(drifts.first().map_or(0.0, traced))
     })
     .into_iter()
-    .collect()
+    .collect::<Result<Vec<f64>, String>>()?;
+    Ok(with_slope(traces))
 }
 
 //   C[u]            = Xᵀ diag(c ⊙ Xu) X

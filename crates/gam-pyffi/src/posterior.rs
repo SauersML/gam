@@ -82,7 +82,7 @@ fn posterior_predict_table<'py>(
     let dataset = rows.for_model(py, &model)?;
     let samples = owned_row_major_f64(samples.as_array());
     let draws = detach_py_result(py, "posterior_predict_table", move || {
-        gam_predict::predict_posterior_draws(&model, &dataset, samples.view())
+        gam_inference::predict::predict_posterior_draws(&model, &dataset, samples.view())
     })?;
     Ok((draws.eta.into_pyarray(py), draws.mean.into_pyarray(py)))
 }
@@ -99,7 +99,7 @@ fn posterior_predict_bands_table(
     let dataset = rows.for_model(py, &model)?;
     let samples = owned_row_major_f64(samples.as_array());
     let bands = detach_py_result(py, "posterior_predict_bands_table", move || {
-        gam_predict::predict_posterior_draw_bands(&model, &dataset, samples.view(), level)
+        gam_inference::predict::predict_posterior_draw_bands(&model, &dataset, samples.view(), level)
     })?;
     draw_bands_to_py(py, bands)
 }
@@ -114,14 +114,14 @@ fn posterior_draw_bands(
     let eta = owned_row_major_f64(eta.as_array());
     let mean = owned_row_major_f64(mean.as_array());
     let bands = detach_py_result(py, "posterior_draw_bands", move || {
-        gam_predict::draw_bands(eta.view(), mean.view(), level)
+        gam_inference::predict::draw_bands(eta.view(), mean.view(), level)
     })?;
     draw_bands_to_py(py, bands)
 }
 
 /// The posterior mean and credible band of each row's draws, on the link and the response scale.
 /// The names are those of `Model.predict`: one estimand, one name.
-fn draw_bands_to_py(py: Python<'_>, bands: gam_predict::Prediction) -> PyResult<Py<PyDict>> {
+fn draw_bands_to_py(py: Python<'_>, bands: gam_inference::predict::Prediction) -> PyResult<Py<PyDict>> {
     let out = PyDict::new(py);
     for (name, values) in bands.columns {
         out.set_item(name, values.into_pyarray(py))?;

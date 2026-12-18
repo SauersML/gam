@@ -239,22 +239,7 @@ impl CustomFamily for BinomialLocationScaleWiggleFamily {
             let sigma = exp_sigma_from_eta_scalar(eta_ls[i]);
             q0[i] = binomial_location_scale_q0(eta_t[i], sigma);
         }
-        let x = self.wiggle_design(q0.view())?;
-        if x.ncols() != spec.design.ncols() {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "dynamic wiggle design col mismatch: got {}, expected {}",
-                    x.ncols(),
-                    spec.design.ncols()
-                ),
-            }
-            .into());
-        }
-        let nrows = x.nrows();
-        Ok((
-            DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x)),
-            Array1::zeros(nrows),
-        ))
+        self.warp_geometry(spec, q0.view())
     }
 
     fn block_geometry_is_dynamic(&self) -> bool {
