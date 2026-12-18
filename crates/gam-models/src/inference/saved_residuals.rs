@@ -101,16 +101,7 @@ pub fn saved_model_residuals(
                 problem: violation.problem(),
             })?;
     }
-    let inverse_link = likelihood.spec.link.clone();
-    glm_residuals(
-        y.view(),
-        eta.view(),
-        prior_weights.view(),
-        &likelihood,
-        &inverse_link,
-        kind,
-    )
-    .map_err(|err| {
+    glm_residuals(y.view(), eta.view(), prior_weights.view(), &likelihood, kind).map_err(|err| {
         FitFailure::from(err).context(format!("failed to evaluate {kind} residuals")).into()
     })
 }

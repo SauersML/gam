@@ -368,9 +368,9 @@ impl ParametricColumnConditioning {
     pub(crate) fn backtransform_external_result(
         &self,
         mut result: ExternalOptimResult,
-    ) -> Result<ExternalOptimResult, EstimationError> {
+    ) -> ExternalOptimResult {
         if !self.is_active() {
-            return Ok(result);
+            return result;
         }
         result.beta = self.backtransform_beta(&result.beta);
         let step = |root: &Array2<f64>| self.left_multiply_by_m(root);
@@ -381,14 +381,10 @@ impl ParametricColumnConditioning {
             }
         }
         result.artifacts.covariance_roots.carry(step);
-        result.covariance_conditional = result
-            .covariance_conditional
-            .take()
-            .map(|cov| self.backtransform_covariance(&cov));
-        result.covariance_corrected = result
-            .covariance_corrected
-            .take()
-            .map(|cov| self.backtransform_covariance(&cov));
+        let covariances = [&mut result.covariance_conditional, &mut result.covariance_corrected];
+        for covariance in covariances.into_iter().flatten() {
+            *covariance = self.backtransform_covariance(covariance);
+        }
         if let Some(geometry) = result.geometry.as_mut() {
             geometry.penalized_hessian = self
                 .backtransform_penalized_hessian(geometry.penalized_hessian.as_array())
@@ -413,26 +409,23 @@ impl ParametricColumnConditioning {
                 factors.spread = self.left_multiply_by_m(&factors.spread);
                 factors.narrowing = self.left_multiply_by_m_inv_transpose(&factors.narrowing);
             }
-            inf.beta_covariance_frequentist = inf
-                .beta_covariance_frequentist
-                .take()
-                .map(|cov| self.backtransform_covariance(&cov));
+            if let Some(covariance) = &mut inf.beta_covariance_frequentist {
+                *covariance = self.backtransform_covariance(covariance);
+            }
             // `F = H⁻¹·X'WX` transforms by similarity, `F_orig = M·F_int·M⁻¹`: from
             // `X_int = X_orig·M` follow `H_int = Mᵀ·H_orig·M` and `(X'WX)_int = Mᵀ·(X'WX)_orig·M`.
             // So `tr(F) = edf` and `H·F = X'WX` hold in the original basis too. It isn't symmetric.
             // Without it the reference degrees of freedom `2·tr(F_jj) − tr(F_jj²)` of every model
             // with a parametric term would be the conditional ones (#2672).
-            inf.coefficient_influence = inf
-                .coefficient_influence
-                .take()
-                .map(|f_int| self.left_multiply_by_m(&self.right_multiply_by_m_inv(&f_int)));
+            if let Some(influence) = &mut inf.coefficient_influence {
+                *influence = self.left_multiply_by_m(&self.right_multiply_by_m_inv(influence));
+            }
             // `X'WX` transforms as `H` does, so `X'WX = H − S(λ)` holds in the original basis. The
             // trace `tr(X'WX·Σ_ρ)` of the corrected degrees of freedom and the debiased functionals
             // (#1622) read it.
-            inf.weighted_gram = inf
-                .weighted_gram
-                .take()
-                .map(|g| self.backtransform_penalized_hessian(&g));
+            if let Some(gram) = &mut inf.weighted_gram {
+                *gram = self.backtransform_penalized_hessian(gram);
+            }
             for correction in inf.smoothing_corrections_mut() {
                 *correction = self.backtransform_covariance(correction);
             }
@@ -452,13 +445,13 @@ impl ParametricColumnConditioning {
         // invertible coefficient-space reparameterization that conditioning
         // introduces, so the bundle stays correct in its own coordinates and
         // we keep it instead of wiping `pirls: None`.
-        Ok(result)
+        result
     }
 }
 
 pub(crate) fn map_hessian_to_original_basis(
     pirls: &crate::pirls::PirlsResult,
-) -> Result<Array2<f64>, EstimationError> {
+) -> Array2<f64> {
     let qs = &pirls.reparam_result.qs;
     // The accepted posterior precision is the penalized Hessian PIRLS minted.
     // Exporting any other matrix would make dense inference, factorized
@@ -475,7 +468,7 @@ pub(crate) fn map_hessian_to_original_basis(
     // explicitly so downstream `validate_dense_hessian_export` doesn't
     // reject otherwise-valid fits over rounding-noise asymmetry.
     gam_linalg::matrix::symmetrize_in_place(&mut h);
-    Ok(h)
+    h
 }
 
 /// Scale a posterior covariance `H^{-1}` by the coefficient-covariance scale.

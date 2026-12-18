@@ -75,8 +75,8 @@ mod accepted_face_tests {
 ///
 /// A warm start is a mode of another evaluation. Where a family's constraints move with an
 /// outer coordinate it can lie outside the moved set, although that set has points. A start
-/// within the solver's own feasibility contract keeps its exact bits, but a coefficient beyond its
-/// own bound goes onto it ([`onto_bounds`]). A start beyond the contract is projected strictly
+/// within the solver's own feasibility contract keeps its exact bits, but a row beyond its
+/// bound goes onto it ([`onto_bounds`]). A start beyond the contract is projected strictly
 /// inside. A set without a certified interior point refuses the trial point.
 fn seat_inner_start_inside_block_constraints<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
@@ -89,7 +89,8 @@ fn seat_inner_start_inside_block_constraints<F: CustomFamily + Clone + Send + Sy
         };
         let beta = &states[b].beta;
         let Err(infeasible) = check_linear_feasibility(beta, &constraints) else {
-            let back = onto_bounds(Array1::zeros(beta.len()), beta, &constraints, &[])?;
+            let (still, plain) = (Array1::zeros(beta.len()), Array2::eye(beta.len()));
+            let back = onto_bounds(still, beta, &constraints, &[], &plain)?;
             if back.iter().any(|&way| way != 0.0) {
                 states[b].beta += &back;
                 refresh_all_block_etas(family, specs, states)?;

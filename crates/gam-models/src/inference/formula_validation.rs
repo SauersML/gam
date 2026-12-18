@@ -4,8 +4,8 @@ use super::ctn::structural_inputs;
 use super::model::{JOINT_EXPECTILE_FAMILY_TAG, expectile_display_name, survival_names};
 use crate::fit_orchestration::{
     FitConfig, FitFailure, FitRequest, WorkflowError, drop_zero_weight_rows,
-    expand_automatic_fit_formula, expectile_levels_for_config, expectile_noise_formula,
-    is_multinomial_family_name, materialize_structural,
+    expand_automatic_fit_formula, expectile_levels_for_config, expectile_working_config,
+    is_multinomial_family_name, materialize_structural, refuse_constraints_beside_a_varying_spread,
 };
 use crate::multinomial::{MultinomialFitRequest, penalized_multinomial_formula_parts};
 use crate::survival::construction::SurvivalLikelihoodMode;
@@ -64,22 +64,13 @@ fn fitted_names(
         return fitted_names(formula, &outcome_data, &outcome_config);
     }
     if let Some(levels) = expectile_levels_for_config(config)? {
-        // The fits inside an expectile fit are Gaussian: of the location, or of the location and
-        // the scale for several levels.
-        let mut working = FitConfig {
-            family: Some("gaussian".to_string()),
-            link: Some("identity".to_string()),
-            expectile_tau: None,
-            ..config.clone()
-        };
-        let family = match levels.as_slice() {
-            [tau] => expectile_display_name(*tau),
-            _ => {
-                working.noise_formula = Some(expectile_noise_formula(formula, config)?);
-                JOINT_EXPECTILE_FAMILY_TAG.to_string()
-            }
-        };
-        return Ok((family, fitted_names(formula, data, &working)?.1));
+        let gaussian = expectile_working_config(formula, config, &levels)?;
+        let model = materialize_structural(formula, data, &gaussian)?;
+        refuse_constraints_beside_a_varying_spread(&model.request)?;
+        return Ok(match levels.as_slice() {
+            [tau] => (expectile_display_name(*tau), "standard"),
+            _ => (JOINT_EXPECTILE_FAMILY_TAG.to_string(), "gaussian location-scale"),
+        });
     }
     let (family, class) = match &materialize_structural(formula, data, config)?.request {
         FitRequest::Standard(request) => (request.family.pretty_name(), "standard"),

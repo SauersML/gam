@@ -74,8 +74,8 @@ use gam_solve::mixture_link::{
 use gam_solve::pirls::LinearInequalityConstraints;
 
 use crate::fit_orchestration::drivers::{
-    ExactJointEvaluation, ExactJointHyperSetup, SpatialFitProvenance,
-    optimize_spatial_length_scale_exact_joint_typed, spatial_length_scale_term_indices,
+    ExactJointEvaluation, SpatialFitProvenance, optimize_spatial_length_scale_exact_joint_typed,
+    spatial_length_scale_term_indices,
 };
 use gam_terms::smooth::{
     SpatialLengthScaleOptimizationOptions, TermCollectionDesign, TermCollectionSpec,
@@ -123,8 +123,6 @@ mod truncated_moments;
 mod wiggle_geometry;
 mod wiggle_row;
 
-#[cfg(test)]
-mod smoothing_corrected_tests;
 #[cfg(test)]
 mod tests;
 

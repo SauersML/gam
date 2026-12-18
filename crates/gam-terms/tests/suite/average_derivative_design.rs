@@ -8,7 +8,7 @@
 use gam_terms::basis::{
     BSplineBasisSpec, BSplineBoundaryConditions, BSplineEndpointBoundaryCondition,
     BSplineIdentifiability, BSplineKnotSpec, BasisMetadata, CenterStrategy, CurveFunctions,
-    OneDimensionalBoundary, SpatialIdentifiability, ThinPlateBasisSpec,
+    SpatialIdentifiability, ThinPlateBasisSpec,
 };
 use gam_terms::smooth::{
     LinearCoefficientGeometry, LinearTermSpec, ShapeConstraint, SmoothBasisSpec, SmoothTermSpec,
@@ -50,7 +50,6 @@ fn frozen_bspline_spec_and_data() -> (TermCollectionSpec, Array2<f64>) {
                     },
                     double_penalty: false,
                     identifiability: BSplineIdentifiability::WeightedSumToZero { weights: None },
-                    boundary: OneDimensionalBoundary::Open,
                     boundary_conditions: Default::default(),
                 },
             },
@@ -88,7 +87,6 @@ fn frozen_bspline_spec_and_data() -> (TermCollectionSpec, Array2<f64>) {
                         Some(z) => BSplineIdentifiability::FrozenTransform { transform: z },
                         None => BSplineIdentifiability::None,
                     },
-                    boundary: OneDimensionalBoundary::Open,
                     boundary_conditions: Default::default(),
                 },
             },
@@ -205,7 +203,6 @@ fn residualized_linear_plus_smooth_derivative_matches_central_difference() {
                     },
                     double_penalty: false,
                     identifiability: BSplineIdentifiability::WeightedSumToZero { weights: None },
-                    boundary: OneDimensionalBoundary::Open,
                     boundary_conditions: Default::default(),
                 },
             },
@@ -300,7 +297,6 @@ fn an_interaction_takes_only_its_own_product_from_a_smooth() {
             knotspec: BSplineKnotSpec::Generate { data_range: (0.0, 1.0), num_internal_knots: 6 },
             double_penalty: false,
             identifiability: BSplineIdentifiability::WeightedSumToZero { weights: None },
-            boundary: OneDimensionalBoundary::Open,
             boundary_conditions: Default::default(),
         },
     };
@@ -387,7 +383,6 @@ fn nonzero_anchor_derivative_carries_exact_affine_slope() {
                     },
                     double_penalty: false,
                     identifiability: BSplineIdentifiability::None,
-                    boundary: OneDimensionalBoundary::Open,
                     boundary_conditions: BSplineBoundaryConditions {
                         left: BSplineEndpointBoundaryCondition::Anchored { value: anchor },
                         right: BSplineEndpointBoundaryCondition::Free,

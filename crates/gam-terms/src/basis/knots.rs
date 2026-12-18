@@ -33,7 +33,7 @@ pub(crate) fn automatic_knot_vector(
         BSplineKnotPlacement::Uniform => {
             generate_full_knot_vector(finite_data_range(data)?, num_internal_knots, degree)
         }
-        BSplineKnotPlacement::Quantile => {
+        BSplineKnotPlacement::Quantile | BSplineKnotPlacement::QuantileOrUniform => {
             generate_full_knot_vector_quantile(data, num_internal_knots, degree)
         }
         BSplineKnotPlacement::Fullest => fullest_knots(data, num_internal_knots, degree),

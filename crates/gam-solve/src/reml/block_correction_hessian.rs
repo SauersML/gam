@@ -40,7 +40,7 @@ fn displaced_rows(
         closed.displaced(rows, target.eta_hat.view(), s, score, curvature);
         return Ok(());
     }
-    let rule = crate::pirls::WorkingRowRule::new(&target.likelihood, &target.inverse_link)?;
+    let rule = crate::pirls::WorkingRowRule::new(&target.likelihood)?;
     for (k, i) in rows.enumerate() {
         let (y, eta) = (target.y[i], target.eta_hat[i] + s[k]);
         let displaced = crate::pirls::deviance_eta_row_on_measure(
@@ -48,7 +48,6 @@ fn displaced_rows(
             y,
             eta,
             &target.likelihood,
-            &target.inverse_link,
             &target.row_measures[i],
         )?;
         score[k] = displaced.eta_score - target.base_neg_score_at_mode[i];

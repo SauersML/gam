@@ -37,7 +37,7 @@ fn redundancy(fit: &StandardFitResult) -> (usize, f64, f64) {
         })
         .collect();
     let width = fit.design.design.ncols();
-    let (penalties, _) = canonicalize_penalty_specs(&specs, &vec![0; specs.len()], width, "test")
+    let penalties = canonicalize_penalty_specs(&specs, &vec![0; specs.len()], width, "test")
         .expect("the penalties");
     let count = PenaltyMapInvariance::from_canonical_penalties(&penalties, width)
         .expect("the redundant directions");

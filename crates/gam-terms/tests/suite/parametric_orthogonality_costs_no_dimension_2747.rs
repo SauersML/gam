@@ -28,7 +28,6 @@ use gam_terms::basis::{
     BSplineBasisSpec, BSplineIdentifiability, BSplineKnotSpec, CenterStrategy,
     ConstantCurvatureBasisSpec, ConstantCurvatureIdentifiability, MaternBasisSpec,
     MaternIdentifiability, MaternLengthScale, MaternNu,
-    OneDimensionalBoundary,
 };
 use gam_terms::smooth::{
     LinearCoefficientGeometry, LinearTermSpec, ShapeConstraint, SmoothBasisSpec, SmoothTermSpec,
@@ -99,7 +98,6 @@ fn owner_spline_term(name: &str) -> SmoothTermSpec {
                 },
                 double_penalty: false,
                 identifiability: BSplineIdentifiability::WeightedSumToZero { weights: None },
-                boundary: OneDimensionalBoundary::Open,
                 boundary_conditions: Default::default(),
             },
         },

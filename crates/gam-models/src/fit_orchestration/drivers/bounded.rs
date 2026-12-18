@@ -917,87 +917,6 @@ fn bounded_log_dispersion_domain(
     }))
 }
 
-/// The effective degrees of freedom of a bounded fit, from its latent `precision`
-/// `H = H_data + Σ_k λ_k S_k` at unit dispersion.
-///
-/// With `S_k = RᵀR` the penalty trace of a block is `λ_k·tr(H⁻¹S_k) = λ_k·Σ_c r_cᵀH⁻¹r_c`,
-/// solved for the rows `r_c` of `R` against the factor of `H`. A finished inverse can't give
-/// it. Where a penalty has shrunk its block away, `H⁻¹` has eigenvalues near `1/λ_k` beside
-/// the large ones of the directions no penalty holds. They are rounded on the scale of the
-/// largest, and `λ_k` multiplies that rounding: a block of rank 12 traced `12 + 2.6e-6`.
-///
-/// The curvature of a bounded coefficient includes the score of its transform and can be
-/// negative, so `H ⪰ λ_k S_k` is certified for each block and not assumed.
-fn exact_bounded_edf(
-    penalties: &[BlockwisePenalty],
-    lambdas: &[f64],
-    precision: &Array2<f64>,
-) -> Result<gam_solve::estimate::EdfBundle, EstimationError> {
-    use gam_solve::estimate::reml::reml_outer_engine::penalty_matrix_root;
-    let invalid = |error: String| EstimationError::InvalidInput(format!("bounded EDF: {error}"));
-    let p = precision.nrows();
-    let factor = gam_linalg::utils::certified_spd_factorize(
-        precision,
-        gam_linalg::roundoff::SymmetricAssembly::Mirrored,
-        "bounded latent posterior precision",
-    )
-    .map_err(|error| invalid(error.to_string()))?;
-    let solve = |values: &mut [f64]| -> Result<(), EstimationError> {
-        let solved = factor
-            .solve(&Array1::from_vec(values.to_vec()))
-            .map_err(|error| invalid(error.to_string()))?;
-        for (slot, value) in values.iter_mut().zip(&solved) {
-            *slot = *value;
-        }
-        Ok(())
-    };
-    let inverse_one_norm = gam_linalg::condition::estimate_inverse_one_norm(p, solve, solve)?;
-    let mut traces = Vec::with_capacity(penalties.len());
-    let mut bands = Vec::with_capacity(penalties.len());
-    let mut ranks = Vec::with_capacity(penalties.len());
-    let mut rank_bounds = Vec::with_capacity(penalties.len());
-    for (penalty, &lambda) in penalties.iter().zip(lambdas) {
-        let root = penalty_matrix_root(&penalty.local).map_err(invalid)?;
-        let (trace, band) = if root.nrows() == 0 {
-            (0.0, 0.0)
-        } else {
-            let mut rhs = Array2::<f64>::zeros((p, root.nrows()));
-            rhs.slice_mut(s![penalty.col_range.clone(), ..]).assign(&root.t());
-            let solution = factor
-                .solve_matrix(&rhs)
-                .map_err(|error| invalid(error.to_string()))?;
-            gam_linalg::roundoff::solved_penalty_trace(
-                lambda,
-                rhs.view(),
-                solution.view(),
-                precision.view(),
-                inverse_one_norm,
-            )
-            .map_err(invalid)?
-        };
-        traces.push(trace);
-        bands.push(band);
-        ranks.push(root.nrows());
-        rank_bounds.push(gam_solve::estimate::numerical_rank_bound(
-            precision.view(),
-            (&penalty.local * lambda).view(),
-            penalty.col_range.start,
-            gam_runtime::resource::MemoryGovernor::global(),
-        )?);
-    }
-    // The directions no penalty holds are a property of the penalties, whatever their strengths.
-    let joint = weighted_blockwise_penalty_sum(penalties, &vec![1.0; penalties.len()], p);
-    let joint_rank = penalty_matrix_root(&joint).map_err(invalid)?.nrows();
-    gam_solve::estimate::penalized_edf_bundle_within_bands(
-        &traces,
-        &bands,
-        &rank_bounds,
-        &ranks,
-        p,
-        (p - joint_rank) as f64,
-    )
-}
-
 /// `σ̂ = √(deviance/(n − edf))` of a profiled Gaussian.
 ///
 /// A fit that spends all its rows leaves nothing to estimate a scale from, and is refused. A floor
@@ -1202,20 +1121,12 @@ fn fit_bounded_term_collection_with_design(
     // below is reported, are `φλ`. The shift is taken on `ln λ`, of which the reported strengths
     // are exactly the exponential.
     let certified = fit.artifacts.outer_warm_start.as_ref();
-    let (phi, fitted_family) = match (&family.log_dispersion, certified) {
-        (Some(_), Some(point)) => {
-            let log_phi = point.theta[point.theta.len() - 1];
-            let fitted = gam_problem::custom_family::OuterParameters::at(
-                &family,
-                ndarray::aview1(&[log_phi]),
-            )
-            .map_err(EstimationError::InvalidInput)?;
-            (log_phi.exp(), fitted)
-        }
+    let phi = match (&family.log_dispersion, certified) {
+        (Some(_), Some(point)) => point.theta[point.theta.len() - 1].exp(),
         (Some(_), None) => {
             crate::bail_invalid_estim!("the bounded fit searched its dispersion and kept no point")
         }
-        (None, _) => (1.0, family.clone()),
+        (None, _) => 1.0,
     };
     let log_lambdas = fit.log_lambdas.mapv(|rho| rho + phi.ln());
     let lambdas = gam_problem::checked_exp_log_strengths(log_lambdas.iter().copied()).map_err(
@@ -1244,35 +1155,12 @@ fn fit_bounded_term_collection_with_design(
     let mode = law.as_ref().map_or(&mean, |law| &law.mode);
     let point = family.point(mode).map_err(EstimationError::InvalidInput)?;
     let penalty = weighted_blockwise_penalty_sum(penalties, &lambdas, p);
-    // The precision is the curvature at the fitted dispersion times that dispersion, so the prior
-    // of a bounded coefficient keeps the weight the fit gave it.
-    let latent_precision = match (&law, &fit.geometry) {
-        // This one leaves out a negative curvature across a constraint that holds the mode.
-        (Some(_), Some(geometry)) => geometry.penalized_hessian.as_array() * phi,
-        _ => {
-            let curvature = fitted_family
-                .point(mode)
-                .map_err(EstimationError::InvalidInput)?
-                .hessian_along(&[], &mut Vec::new());
-            curvature * phi + &penalty
-        }
+    let (Some(geometry), Some(latent)) = (&fit.geometry, &fit.inference) else {
+        crate::bail_invalid_estim!("the latent fit of a bounded() model kept no curvature");
     };
-    let gam_solve::estimate::EdfBundle {
-        edf_total,
-        edf_by_block,
-        penalty_block_trace,
-        rank_bound: edf_rank_bound,
-    } = match (&law, &fit.inference) {
-        // Counted along the directions that the active constraints leave free, as in every other
-        // fit. `λ` and `H` were both divided by `φ` there, which leaves the traces as they are.
-        (Some(_), Some(counted)) => gam_solve::estimate::EdfBundle {
-            edf_total: counted.edf_total,
-            edf_by_block: counted.edf_by_block.clone(),
-            penalty_block_trace: counted.penalty_block_trace.clone(),
-            rank_bound: counted.edf_rank_bound.clone(),
-        },
-        _ => exact_bounded_edf(penalties, &lambdas, &latent_precision)?,
-    };
+    // `λ` and `H` of the latent fit are those of a unit dispersion over `φ`. The prior of a bounded
+    // coefficient so keeps the weight the fit gave it, and the degrees of freedom stay as they are.
+    let latent_precision = geometry.penalized_hessian.as_array() * phi;
 
     // To the user's scale: `J⁻¹·H·J⁻¹` for the bounds with `J = diag(dβ/dθ)`, then the
     // conditioning. That one adds the intercept's row and column in different orders on the two
@@ -1306,14 +1194,13 @@ fn fit_bounded_term_collection_with_design(
         y,
         &reported.eta,
         &likelihood,
-        &likelihood.spec.link,
         weights,
     )?;
     let training_sample_size = gam_solve::model_types::weighted_row_count(weights);
     let profiled_standard_deviation = if family.log_dispersion.is_some() {
         Some(phi.sqrt())
     } else if profiled {
-        let residual_dof = training_sample_size as f64 - edf_total;
+        let residual_dof = training_sample_size as f64 - latent.edf_total;
         Some(certified_profiled_gaussian_scale(deviance, residual_dof)?)
     } else {
         None
@@ -1355,11 +1242,8 @@ fn fit_bounded_term_collection_with_design(
         conditioning.backtransform_covariance(&on_both_sides(latent, &slopes, |v, slope| v * slope))
     };
     let smoothing_correction = fit.smoothing_correction().map(to_user);
-    let smoothing_correction_first_order = fit
-        .inference
-        .as_ref()
-        .and_then(|inference| inference.smoothing_correction_first_order.as_ref())
-        .map(to_user);
+    let smoothing_correction_first_order =
+        latent.smoothing_correction_first_order.as_ref().map(to_user);
     let covariance_corrected = match (&smoothing_correction, &gaussian) {
         // The correction widens the Gaussian, and the constraints cut that one off.
         (Some(correction), Some(gaussian)) => Some(match &law {
@@ -1384,7 +1268,7 @@ fn fit_bounded_term_collection_with_design(
         blocks: vec![gam_solve::estimate::FittedBlock {
             beta: beta.clone(),
             role: gam_problem::BlockRole::Mean,
-            edf: edf_total,
+            edf: latent.edf_total,
             lambdas: lambdas.clone(),
         }],
         training_sample_size,
@@ -1408,10 +1292,10 @@ fn fit_bounded_term_collection_with_design(
         covariance_conditional,
         covariance_corrected,
         inference: Some(FitInference {
-            edf_by_block,
-            penalty_block_trace,
-            edf_rank_bound,
-            edf_total,
+            edf_by_block: latent.edf_by_block.clone(),
+            penalty_block_trace: latent.penalty_block_trace.clone(),
+            edf_rank_bound: latent.edf_rank_bound.clone(),
+            edf_total: latent.edf_total,
             smoothing_correction,
             smoothing_correction_method: fit.smoothing_correction_method(),
             smoothing_correction_first_order,

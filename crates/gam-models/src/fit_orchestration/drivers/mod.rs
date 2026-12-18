@@ -3,7 +3,7 @@
 use crate::fit_orchestration::FitFailure;
 use gam_terms::basis::{
     BasisError, BasisMetadata, BasisPsiDerivativeResult, BasisPsiSecondDerivativeResult,
-    BasisWorkspace, CenterStrategy, FixedRowSpaceProjector, MaternIdentifiability,
+    CenterStrategy, FixedRowSpaceProjector, MaternIdentifiability,
     build_constant_curvature_basis_kappa_derivatives,
     build_matern_basis_log_kappa_aniso_derivatives, build_matern_basis_log_kappa_derivatives,
 };

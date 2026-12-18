@@ -124,7 +124,6 @@ fn try_build_spatial_term_log_kappa_derivative(
                 &spec_local,
                 centers.view(),
                 identifiability_transform.as_ref(),
-                &mut BasisWorkspace::default(),
             )
             .map_err(EstimationError::from)?
         }

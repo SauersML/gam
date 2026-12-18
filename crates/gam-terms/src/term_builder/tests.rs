@@ -522,6 +522,47 @@ fn default_bspline_is_provisioned_and_the_loop_starts_it_at_its_pilot_3149() {
     }
 }
 
+/// A `k=` settles how many knots there are and leaves their places to the rows, unless the formula
+/// settles those too or there are more knots than values to put them between.
+#[test]
+fn a_given_size_leaves_the_places_of_the_knots_to_the_rows() {
+    use crate::basis::BSplineKnotPlacement::{Quantile, QuantileOrUniform};
+    use crate::smooth::{
+        AdaptiveResolution, adaptive_resolution_of, adaptive_resolution_support,
+        grows_with_the_rows, starting_resolution,
+    };
+    let ds = line(12);
+    for (options, placed) in [
+        ("k=8", Some(QuantileOrUniform)),
+        ("k=14", Some(QuantileOrUniform)),
+        ("k=15", None),
+        ("k=8, knot_placement=quantile", Some(Quantile)),
+        ("k=8, knot_placement=uniform", None),
+        ("k=8, domain=[-1, 20]", None),
+    ] {
+        let terms = build_formula(&format!("y ~ s(x, {options})"), &ds);
+        let basis = &terms.smooth_terms[0].basis;
+        let SmoothBasisSpec::BSpline1D { spec, .. } = basis else {
+            panic!("expected a 1-D B-spline");
+        };
+        let found = match &spec.knotspec {
+            BSplineKnotSpec::Automatic { placement, adaptive: false, .. } => Some(*placement),
+            BSplineKnotSpec::Generate { .. } => None,
+            other => panic!("{options}: {other:?}"),
+        };
+        assert_eq!(found, placed, "{options}");
+        assert!(!grows_with_the_rows(basis), "{options}");
+        let open = (placed == Some(QuantileOrUniform))
+            .then(|| AdaptiveResolution::InternalKnots(basis_size(spec) - spec.degree - 1));
+        let data = ds.values.view();
+        assert_eq!(adaptive_resolution_of(basis), open, "{options}");
+        assert_eq!(starting_resolution(basis, data, None), open, "{options}");
+        assert_eq!(adaptive_resolution_support(basis, data), open, "{options}");
+        let design = crate::smooth::build_term_collection_design(data, &terms).expect(options);
+        assert_eq!(design.design.ncols(), basis_size(spec), "{options}");
+    }
+}
+
 /// A row carrying `w` observations starts the loop where `w` replicated rows
 /// do, for a univariate spline and a tensor alike, so frequency weights and
 /// duplication reach the same basis; a zero-observation row counts for nothing.
@@ -1324,13 +1365,12 @@ fn factor_smooths_drawn_from_a_prior_are_exchangeable() {
 fn sz_has_a_curvature_penalty_per_level_and_the_pooled_ridges_of_fs() {
     let levels = 4;
     let ds = continuous_x_factor_dataset(180, levels);
-    let mut workspace = crate::basis::BasisWorkspace::new();
-    let mut build = |options: &str| {
+    let build = |options: &str| {
         let spec = factor_smooth_spec_for(&format!("y ~ s(x, g, k=8, {options})"), &ds);
-        crate::smooth::build_factor_smooth(ds.values.view(), &spec, "term", &mut workspace, true)
+        crate::smooth::build_factor_smooth(ds.values.view(), &spec, "term", true)
             .unwrap_or_else(|error| panic!("{options}: {error}"))
     };
-    let curvature = |built: &crate::smooth::LocalSmoothTermBuild| {
+    let curvature = |built: &crate::basis::BasisBuildResult| {
         let sources = built.active_penalties.iter().map(|penalty| &penalty.info.source);
         let count = sources.clone().filter(|&source| *source == PenaltySource::Primary).count();
         let mut ridges = sources.skip(count);
@@ -1341,7 +1381,8 @@ fn sz_has_a_curvature_penalty_per_level_and_the_pooled_ridges_of_fs() {
     let ridges = fs.active_penalties.len() - 1;
     assert!(ridges > 0);
     assert_eq!((curvature(&sz), sz.active_penalties.len()), (levels, levels + ridges));
-    assert_eq!(sz.dim * levels, fs.dim * (levels - 1), "the deviations sum to zero");
+    let (free, coded) = (fs.design.ncols(), sz.design.ncols());
+    assert_eq!(coded * levels, free * (levels - 1), "the deviations sum to zero");
     for (index, penalty) in sz.active_penalties.iter().enumerate() {
         let analysis = crate::basis::analyze_penalty_block(&penalty.matrix).expect("PSD penalty");
         assert_eq!(penalty.info.original_index, index);
@@ -1474,13 +1515,11 @@ fn factor_by_penalties_carry_full_expanded_null_geometry_2293() {
             SmoothBasisSpec::ByVariable { by: ByVariableSpec::Level { .. }, .. }
         );
         assert!(level, "{:?}", term.basis);
-        let mut workspace = crate::basis::BasisWorkspace::new();
-        let built =
-            crate::smooth::build_single_local_smooth_term(ds.values.view(), term, &mut workspace)
-                .expect("build level-gated factor-by smooth");
+        let built = crate::smooth::build_single_local_smooth_term(ds.values.view(), term)
+            .expect("build level-gated factor-by smooth");
         for (idx, penalty) in built.active_penalties.iter().enumerate() {
             let analysis = crate::basis::analyze_penalty_block(&penalty.matrix).expect("PSD block");
-            assert_eq!(analysis.rank + penalty.nullity, built.dim, "penalty {idx}");
+            assert_eq!(analysis.rank + penalty.nullity, built.design.ncols(), "penalty {idx}");
             assert_eq!(analysis.nullity, penalty.nullity, "penalty {idx}");
             assert_eq!(penalty.info.effective_rank, analysis.rank);
         }
@@ -2306,8 +2345,8 @@ fn domain_fixes_the_bspline_interval_independently_of_the_sample() {
         format!("{:?}", bspline_spec(&a, 0).knotspec),
         format!("{:?}", bspline_spec(&b, 0).knotspec)
     );
-    let a_default = build_formula("y ~ s(x, k=8)", &wide);
-    let b_default = build_formula("y ~ s(x, k=8)", &narrow);
+    let a_default = build_formula("y ~ s(x, k=8, knot_placement=uniform)", &wide);
+    let b_default = build_formula("y ~ s(x, k=8, knot_placement=uniform)", &narrow);
     assert_ne!(
         knot_span(bspline_spec(&a_default, 0)),
         knot_span(bspline_spec(&b_default, 0))
@@ -2546,7 +2585,6 @@ fn prediction_design_matches_full_build_without_realizing_penalties() {
             let design_only = crate::smooth::build_single_local_smooth_term_for(
                 new_rows.view(),
                 term,
-                &mut crate::basis::BasisWorkspace::default(),
                 crate::smooth::SmoothPenaltyDemand::DesignOnly,
             )
             .unwrap_or_else(|error| panic!("{terms}, {}: {error}", term.name));
@@ -2987,7 +3025,11 @@ fn a_scalar_cyclic_basis_wraps_every_tensor_margin() {
         else {
             panic!("te() builds a tensor product");
         };
-        assert_eq!(spec.periods, vec![Some(6.0), Some(1.0)], "{bs}");
+        let lengths = spec.marginalspecs.iter().map(|margin| match margin.knotspec {
+            BSplineKnotSpec::PeriodicUniform { data_range: (start, end), .. } => end - start,
+            _ => panic!("{bs}: an open margin"),
+        });
+        assert_eq!(lengths.collect::<Vec<_>>(), [6.0, 1.0], "{bs}");
     }
 }
 

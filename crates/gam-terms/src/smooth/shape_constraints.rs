@@ -13,8 +13,8 @@ use super::{
     TensorBSplineSpec,
 };
 use crate::basis::{
-    BSplineBasisSpec, BSplineIdentifiability, BSplineKnotSpec, BasisError, BasisMetadata,
-    CurveFunctions, OneDimensionalBoundary,
+    BSplineBasisSpec, BSplineIdentifiability, BSplineKnotSpec, BasisBuildResult, BasisError,
+    BasisMetadata, CurveFunctions,
 };
 use crate::inference::formula_dsl::{option_entries, option_list};
 use gam_problem::LinearInequalityConstraints;
@@ -274,9 +274,7 @@ fn open_bspline_chart_obstruction(spec: &BSplineBasisSpec) -> Option<&'static st
     // condition where its ends meet, the coefficients of a cubic regression spline are values at
     // the knots, between which it can overshoot, and conditions at the ends change the
     // coefficients.
-    if matches!(&spec.knotspec, BSplineKnotSpec::PeriodicUniform { .. })
-        || !matches!(&spec.boundary, OneDimensionalBoundary::Open)
-    {
+    if matches!(&spec.knotspec, BSplineKnotSpec::PeriodicUniform { .. }) {
         return Some(
             "a periodic spline cannot be monotone without being constant, and its cyclic \
              coefficient chart has no open control polygon",
@@ -395,12 +393,6 @@ fn validate_tensor_shape_request(
             }
             continue;
         }
-        if spec.periods.get(j).copied().flatten().is_some() {
-            return Err(format!(
-                "margin {j} is periodic, and a periodic spline cannot be monotone without being \
-                 constant"
-            ));
-        }
         if let Some(why) = open_bspline_chart_obstruction(marginal) {
             return Err(format!("margin {j}: {why}"));
         }
@@ -430,18 +422,17 @@ fn cone_rows_in_chart(
     normalize_constraint_rows(raw.a.dot(z), raw.b).map_err(|err| err.to_string())
 }
 
-/// The rows `A β ≥ 0` that hold `term` to its shape, in the coefficient chart it was built in.
+/// The rows `A β ≥ 0` that hold `term` to its shape, in the coefficient chart of `built`.
 /// `None` for a term without a shape, or one whose basis satisfies it anyway (an affine basis is
 /// both convex and concave).
 pub(super) fn shape_constraint_rows(
     term: &SmoothTermSpec,
-    metadata: &BasisMetadata,
-    p_local: usize,
+    built: &BasisBuildResult,
 ) -> Result<Option<LinearInequalityConstraints>, BasisError> {
     let fail = |why: &str| {
         BasisError::InvalidInput(format!("shape={} on term '{}' {why}", term.shape, term.name))
     };
-    let (raw, chart) = match (&term.shape, metadata) {
+    let (raw, chart) = match (&term.shape, &built.metadata) {
         (ShapeSpec::None, _) => return Ok(None),
         (
             ShapeSpec::Joint(set),
@@ -472,7 +463,7 @@ pub(super) fn shape_constraint_rows(
         return Ok(None);
     };
     let rows = cone_rows_in_chart(raw, chart.as_ref()).map_err(|why| fail(&why))?;
-    if rows.a.ncols() != p_local {
+    if rows.a.ncols() != built.design.ncols() {
         return Err(fail("produced a cone whose width does not match the term's coefficients"));
     }
     Ok(Some(rows))

@@ -195,12 +195,11 @@ impl CanonicalRows {
     /// `None` for a family without the closed form.
     pub(crate) fn new(
         likelihood: &GlmLikelihoodSpec,
-        inverse_link: &InverseLink,
         eta_hat: ArrayView1<'_, f64>,
         prior_weights: ArrayView1<'_, f64>,
         phi: f64,
     ) -> Option<Self> {
-        let family = match (&likelihood.spec.response, inverse_link) {
+        let family = match (&likelihood.spec.response, &likelihood.spec.link) {
             (ResponseFamily::Binomial, InverseLink::Standard(StandardLink::Logit)) => Family::BinomialLogit,
             (ResponseFamily::Poisson, InverseLink::Standard(StandardLink::Log)) => Family::PoissonLog,
             _ => return None,
@@ -299,12 +298,11 @@ mod tests {
             (ResponseFamily::Poisson, StandardLink::Log),
         ] {
             let likelihood = likelihood(response, link);
-            let inverse_link = likelihood.spec.link.clone();
             for eta in [-35.0, -3.0, -0.4, 0.0, 0.7, 4.0, 30.0] {
                 for s in [-6.0, -0.8, -1.0e-3, 1.0e-3, 0.5, 5.0] {
                     let eta_hat = Array1::from_elem(1, eta);
                     let prior = Array1::from_elem(1, 1.7);
-                    let rows = CanonicalRows::new(&likelihood, &inverse_link, eta_hat.view(), prior.view(), 0.9)
+                    let rows = CanonicalRows::new(&likelihood, eta_hat.view(), prior.view(), 0.9)
                         .expect("a canonical family");
                     let displaced = |v: f64| {
                         let (mut score, mut curvature) = ([0.0], [0.0]);
@@ -340,8 +338,7 @@ mod tests {
         let likelihood = likelihood(ResponseFamily::Binomial, StandardLink::Logit);
         let eta_hat = Array1::from_vec(vec![0.3, -0.2]);
         let prior = Array1::ones(2);
-        let rows =
-            CanonicalRows::new(&likelihood, &likelihood.spec.link, eta_hat.view(), prior.view(), 1.0).unwrap();
+        let rows = CanonicalRows::new(&likelihood, eta_hat.view(), prior.view(), 1.0).unwrap();
         let s = [0.5, -900.0];
         let mut out = [f64::NAN; 2];
         assert!(!rows.excess(&s, &[0.2, 0.2], &[0.0, 0.0], &mut out).is_finite());

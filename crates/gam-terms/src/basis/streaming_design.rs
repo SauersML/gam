@@ -542,3 +542,13 @@ mod banded_rows_design_tests {
         }
     }
 }
+
+/// The rows of a chunk where a basis of this shape is streamed, `None` where it is stored.
+///
+/// It is streamed where the memory budget of the process cannot hold it ([`exceeds_memory_budget`],
+/// SPEC rules 6 and 10). A chunk follows the library's one row-chunk rule,
+/// `gam_runtime::resource::byte_balanced_row_chunk`.
+pub fn auto_streaming_chunk_size_for_dense(n_rows: usize, n_basis_cols: usize) -> Option<usize> {
+    exceeds_memory_budget(n_rows, n_basis_cols)
+        .then(|| gam_runtime::resource::byte_balanced_row_chunk(n_basis_cols, n_rows))
+}

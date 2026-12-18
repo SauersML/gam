@@ -618,7 +618,6 @@ impl SpatialHyperKind {
 /// single source of truth for both anisotropic and isotropic spatial terms.
 struct SpatialJointContext<'d> {
     data: ArrayView2<'d, f64>,
-    rho_dim: usize,
     kind: SpatialHyperKind,
     cache: SingleBlockExactJointDesignCache<'d>,
     evaluator: gam_solve::estimate::ExternalJointHyperEvaluator<'d>,
@@ -679,7 +678,6 @@ impl<'d> SpatialJointContext<'d> {
             &mut self.evaluator,
             self.cache.design(),
             theta,
-            self.rho_dim,
             hyper_dirs,
             warm_beta.as_ref().map(|b: &Array1<f64>| b.view()),
             order,
@@ -706,7 +704,7 @@ impl<'d> SpatialJointContext<'d> {
         // #787/#808 outer stall), so probe and incumbent values live in ONE
         // refinement regime (measure-consistent Armijo). It is cheaper only
         // because it skips the gradient / hyper-dir assembly.
-        let (label, rho_dim) = (self.kind.label(), self.rho_dim);
+        let label = self.kind.label();
         // #2481: both stages answer through the derivative lane's classifier. A
         // basis or inner-solve refusal at this trial is a wall the search retreats
         // from; layout, topology and invalid-input failures end the fit.
@@ -722,21 +720,11 @@ impl<'d> SpatialJointContext<'d> {
             .ensure_theta(theta)
             .map_err(|error| refused("design realization", error))?;
         let warm_beta = self.evaluator.current_beta();
-        let design_revision = Some(self.cache.design_revision());
-        let design = self.cache.design();
+        let revision = Some(self.cache.design_revision());
+        let surface = trial_surface(self.cache.design(), revision, label);
         let cost = self
             .evaluator
-            .evaluate_cost_only(
-                &design.design,
-                &design.penalties,
-                &design.nullspace_dims,
-                design.linear_constraints.as_ref(),
-                theta,
-                rho_dim,
-                warm_beta.as_ref().map(|b: &Array1<f64>| b.view()),
-                label,
-                design_revision,
-            )
+            .evaluate_cost_only(surface, theta, warm_beta.as_ref().map(|b| b.view()))
             .map_err(|error| refused("cost evaluation", error))?;
         self.cache.memo.store_cost(theta, cost);
         Ok(cost)
@@ -1183,7 +1171,6 @@ fn prepare_exact_joint_spatial_route<'d>(
 
     let ctx = SpatialJointContext {
         data,
-        rho_dim,
         kind,
         cache: SingleBlockExactJointDesignCache::new(
             data,
@@ -1526,10 +1513,6 @@ struct FrozenTermCollectionIncrementalRealizer<'d> {
     fixed_blocks: Vec<DesignBlock>,
     /// Where each smooth's penalties are in `design.penalties`.
     penalty_ranges: Vec<Range<usize>>,
-    /// Persistent workspace for basis cache reuse across κ proposals.
-    /// Distance matrices are cached here so they're computed once and
-    /// reused across repeated `apply_log_kappa_to_term` calls.
-    basisworkspace: gam_terms::basis::BasisWorkspace,
     /// Per-term cached realization geometry for incremental κ updates.
     ///
     /// On the first κ-driven rebuild of term `i`, this slot is populated with a
@@ -1612,7 +1595,6 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
             design,
             fixed_blocks,
             penalty_ranges,
-            basisworkspace: gam_terms::basis::BasisWorkspace::new(),
             spatial_realization_geometry: vec![None; geometry_slots],
             design_revision: 0,
         })
@@ -1763,7 +1745,6 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
         let local = build_single_local_smooth_term(
             self.data,
             &build_spec,
-            &mut self.basisworkspace,
         )
         .map_err(|e| {
             // A penalty Gram with an eigenvalue below its own rounding band is not
@@ -3199,8 +3180,8 @@ where
     )?
     // The exact curvature of several predictors consumes the fourth-order family tower, and a search
     // by gradients doesn't need it. It stays declared for the certificate, which evaluates it once
-    // (#979). The search of one model above follows the exact curvature: over 19 Gaussian Matérn fits
-    // it took 1,310 evaluations where gradients alone took 4,704, to the same scores.
+    // (#979). The search of one model above follows the exact curvature: 19 Gaussian Matérn fits took
+    // 31 s with 826 evaluations, where gradients alone took 67 s with 4,493.
     .with_prefer_gradient_only(true);
     let problem =
         crate::exact_mode_branch::OuterWalkSignals::subscribe(walk_signals.as_ref(), problem);

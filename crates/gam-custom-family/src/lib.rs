@@ -31,7 +31,6 @@ pub(crate) use gam_solve::estimate::reml::{HyperPenaltyDerivative, PenaltyMotion
 pub(crate) use gam_solve::estimate::reml::reml_outer_engine::{
     ActiveConstraintTangentGeometry,
     CompositeHyperOperator,
-    DenseSpectralOperator,
     DispersionHandling,
     ExactJeffreysTerm,
     HessianDerivativeProvider,

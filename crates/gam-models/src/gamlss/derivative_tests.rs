@@ -10,12 +10,10 @@ use super::*;
 use crate::custom_family::{
     CustomFamilyHyperLayout, CustomFamilyJointHyperResult, EmbeddedPsiDerivatives,
 };
-use crate::survival::location_scale::{
-    ResidualDistribution, SurvivalLocationScaleFamily, residual_distribution_inverse_link,
-};
+use crate::survival::location_scale::SurvivalLocationScaleFamily;
 use crate::test_support::design_derivative;
 use gam_problem::test_support::spec_from_dense;
-use gam_problem::{EvalMode, PenaltyMatrix};
+use gam_problem::{BetaLogisticState, EvalMode, PenaltyMatrix};
 use gam_terms::basis::{
     ImplicitDesignPsiDerivative, PsiDerivative, initializewiggle_knots_from_seed,
 };
@@ -480,9 +478,15 @@ pub(super) fn dense(design: Array2<f64>) -> DesignMatrix {
     DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(design))
 }
 
-/// The solver's spec has the first copy of a stacked design.
+/// A spec's `design` has one row per observation, so of a stacked design it has the first copy, and
+/// the whole one is what the solver forms η with.
 fn spec(design: &Array2<f64>) -> ParameterBlockSpec {
-    spec_from_dense("block", design.slice(s![..N, ..]).to_owned())
+    let stacked = design.nrows() > N;
+    ParameterBlockSpec {
+        stacked_design: stacked.then(|| dense(design.clone())),
+        stacked_offset: stacked.then(|| Array1::zeros(design.nrows())),
+        ..spec_from_dense("block", design.slice(s![..N, ..]).to_owned())
+    }
 }
 
 pub(super) fn block(design: &Array2<f64>, beta: ArrayView1<'_, f64>) -> ParameterBlockState {
@@ -898,15 +902,19 @@ fn the_outer_derivatives_of_a_location_scale_fit_match_differences() {
 }
 
 /// Two ψ move the location design and one moves the log-σ design. Blocks that
-/// vary with time stack their designs at exit and at entry and their rate.
-fn check_survival(distribution: ResidualDistribution, varying: bool, warped: bool) {
+/// vary with time stack their designs at exit and at entry and their rate. The knots
+/// of a `warp` reach that far to both sides of zero. One row entered at the origin and
+/// has no entry term, and one has the weight zero (#4278).
+fn check_survival(link: InverseLink, varying: bool, warp: Option<f64>) {
     const TIME: usize = 2;
     let copies = if varying { 3 } else { 1 };
     let mut time = MovingBlock::stacked(3, TIME, 0, 0.7);
     // The time transform is steep enough for every event to have a rate.
     time.base.slice_mut(s![2 * N.., 0]).fill(6.0);
+    let warped = warp.is_some();
+    let reach = warp.unwrap_or(1.5);
     let warp = |q0: ArrayView1<'_, f64>| {
-        let seed = Array1::linspace(-1.5, 1.5, 40);
+        let seed = Array1::linspace(-reach, reach, 40);
         let knots = initializewiggle_knots_from_seed(seed.view(), 4, 2).expect("knots");
         let basis = monotone_wiggle_basis_with_derivative_order(q0, &knots, 4, 0);
         (knots, basis.expect("basis"))
@@ -928,7 +936,7 @@ fn check_survival(distribution: ResidualDistribution, varying: bool, warped: boo
                 n: N,
                 y: binary_response(),
                 w: weights,
-                inverse_link: residual_distribution_inverse_link(distribution),
+                inverse_link: link.clone(),
                 derivative_guard: 1e-8,
                 x_time_entry: Arc::new(copy(0, 0)),
                 x_time_exit: Arc::new(copy(0, 1)),
@@ -947,7 +955,7 @@ fn check_survival(distribution: ResidualDistribution, varying: bool, warped: boo
                 wiggle_knots: warped.then(|| knots.clone()),
                 wiggle_degree: warped.then_some(4),
                 location_log_time: None,
-                entry_active: Arc::from(vec![true; N]),
+                entry_active: (0..N).map(|i| i != 7).collect(),
                 jeffreys_armed: false,
                 baseline_theta_tangents: None,
             }
@@ -967,17 +975,28 @@ fn check_survival(distribution: ResidualDistribution, varying: bool, warped: boo
 
 #[test]
 fn survival_derivatives_match_differences_3020() {
-    for distribution in [ResidualDistribution::Gaussian, ResidualDistribution::Logistic] {
+    for link in [StandardLink::Probit, StandardLink::Logit] {
         for varying in [false, true] {
-            check_survival(distribution, varying, false);
+            check_survival(InverseLink::Standard(link), varying, None);
         }
+    }
+    for link in [
+        InverseLink::Standard(StandardLink::CLogLog),
+        InverseLink::Standard(StandardLink::LogLog),
+        InverseLink::Standard(StandardLink::Cauchit),
+        InverseLink::BetaLogistic(BetaLogisticState::at(0.05, 0.1)),
+    ] {
+        check_survival(link, false, None);
     }
 }
 
+/// The knots of a warp stay where the fit began, and the search takes the index beyond them.
+/// The last case has eight of its rows there, where the warp's value and its slope once followed
+/// two conventions (#2695).
 #[test]
 fn survival_wiggle_derivatives_match_differences_3201() {
-    for varying in [false, true] {
-        check_survival(ResidualDistribution::Gaussian, varying, true);
+    for (varying, reach) in [(false, 1.5), (true, 1.5), (false, 0.6)] {
+        check_survival(InverseLink::Standard(StandardLink::Probit), varying, Some(reach));
     }
 }
 

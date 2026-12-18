@@ -6,16 +6,7 @@ pub fn build_matern_basis(
     data: ArrayView2<'_, f64>,
     spec: &MaternBasisSpec,
 ) -> Result<BasisBuildResult, BasisError> {
-    let mut workspace = BasisWorkspace::default();
-    build_matern_basiswithworkspace(data, spec, &mut workspace)
-}
-
-pub fn build_matern_basiswithworkspace(
-    data: ArrayView2<'_, f64>,
-    spec: &MaternBasisSpec,
-    workspace: &mut BasisWorkspace,
-) -> Result<BasisBuildResult, BasisError> {
-    build_matern_basis_seeded(data, spec, workspace, AnisoSeedMode::AutoSeedFromGeometry, true)
+    build_matern_basis_seeded(data, spec, AnisoSeedMode::AutoSeedFromGeometry, true)
 }
 
 /// `k(|A(x − c)|)` for one data row and one center, `A = diag(e^{η_a})` when
@@ -107,7 +98,6 @@ fn matern_geometry(
 pub(crate) fn build_matern_basis_seeded(
     data: ArrayView2<'_, f64>,
     spec: &MaternBasisSpec,
-    workspace: &mut BasisWorkspace,
     aniso_seed_mode: AnisoSeedMode,
     realize_penalties: bool,
 ) -> Result<BasisBuildResult, BasisError> {
@@ -144,7 +134,7 @@ pub(crate) fn build_matern_basis_seeded(
     }
     let kernel = matern_row_kernel(length_scale, spec.nu, aniso.as_deref());
     let operator = ChunkedKernelDesignOperator::new(
-        shared_owned_data_matrix(data, &workspace.cache),
+        Arc::new(data.to_owned()),
         Arc::new(centers.clone()),
         kernel,
         z_opt
@@ -154,7 +144,7 @@ pub(crate) fn build_matern_basis_seeded(
             .then(|| Arc::new(Array2::<f64>::ones((data.nrows(), 1)))),
     )
     .map_err(BasisError::InvalidInput)?;
-    let design = if should_use_lazy_spatial_design(data.nrows(), design_cols, workspace.dense_limit) {
+    let design = if exceeds_memory_budget(data.nrows(), design_cols) {
         // log::debug! — deliberate memory-saving choice, not an anomaly.
         log::debug!(
             "Matérn basis switching to lazy chunked design: n={} p={} ({:.1} MiB dense)",
@@ -833,4 +823,35 @@ mod matern_basis_size_tests {
              k={k_last}: fixed={fixed_last} adaptive={adaptive_last}"
         );
     }
+}
+
+/// The mass, tension, stiffness and, from ν = 5/2 on, third-order energies of a Matérn smooth
+/// at its centers, each normalized and with a strength of its own.
+///
+/// They stand in place of the kernel norm `β'K_CCβ` of mgcv's `bs="gp"`. With the kernel norm
+/// the error for ν = 3/2 was the same (0.0554), and `matern(x, nu=5/2)` on sin(2π·8·x) was
+/// flattened (error 0.70), because one strength cannot let a high frequency through (#1074).
+///
+/// `effective_length_scale` is in the frame of the centers. The builder and the search over
+/// the length scale both come here. Which energies there are follows from the smoothness of
+/// the kernel and not from its length scale, and `operator_chart_scale` keeps that true in f64.
+pub fn matern_operator_penalty_triplet_at_length_scale(
+    centers: ArrayView2<'_, f64>,
+    periodic: Option<&[Option<f64>]>,
+    identifiability_transform: Option<&Array2<f64>>,
+    nu: MaternNu,
+    include_intercept: bool,
+    aniso_log_scales: Option<&[f64]>,
+    effective_length_scale: f64,
+) -> Result<FilteredPenalties, BasisError> {
+    let centers = expand_periodic_centers(&centers.to_owned(), periodic)?;
+    let operators = MaternOperators::new(
+        centers.view(),
+        effective_length_scale,
+        nu,
+        include_intercept,
+        identifiability_transform,
+        aniso_log_scales,
+    )?;
+    filter_penalty_candidates(operators.candidates()?)
 }

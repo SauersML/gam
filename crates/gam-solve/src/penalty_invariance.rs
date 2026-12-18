@@ -17,7 +17,14 @@
 //! Such a `w` is a null vector of the Gram matrix `G_ij = <S_i, S_j>_F`, because
 //! `w' G w = ||sum_i w_i S_i||_F^2`. That is the definition and not the algorithm: it carries the
 //! defect squared, so an `f64` eigensolver would call every map within `sqrt(eps)` of dependent
-//! exactly dependent. `DoubleDouble` is the arithmetic that removes this.
+//! exactly dependent. It did at a Matérn smooth with a pair defect of `1.238e-8`: the direction was
+//! deflated, and the criterion's own curvature along it, `1.170e-8`, was then taken for the error of
+//! the assembly.
+//!
+//! A factorization of the stacked operators has the defects as singular values, but the stack takes
+//! `k * block^2` numbers, hundreds of megabytes at a block of a few thousand columns. Twice the
+//! precision takes only time: with the Gram matrix and its Cholesky factor in [`DoubleDouble`], good to
+//! `eps^2`, a pivot `sqrt(d_j)` is the defect to a relative `eps`.
 //!
 //! # Why the certificate has to know
 //!
@@ -56,120 +63,9 @@
 //!
 //! The deflated directions are not claimed to be minima. They are not measurements (#2614).
 
+use gam_math::double_double::DoubleDouble;
 use gam_terms::construction::CanonicalPenalty;
 use ndarray::{Array1, Array2, Axis};
-
-/// The unevaluated sum `hi + lo` with `|lo| <= ulp(hi)/2`: about 32 decimal digits.
-///
-/// The rank of the penalty map is decided by the defect `delta = min_w ||sum_i w_i A_i||_F / ||w||`,
-/// and the Gram matrix has its square: `delta = 1.5e-8` is an eigenvalue of `2.2e-16`. In `f64` every
-/// map within that distance of a dependency would read as exactly dependent. It did at a Matérn
-/// smooth with a pair defect of `1.238e-8`: the direction was deflated, and the criterion's own
-/// curvature along it, `1.170e-8`, was then taken for the error of the assembly (#2676).
-///
-/// A factorization of the stacked operators has the defects as singular values, but the stack takes
-/// `k * block^2` numbers, hundreds of megabytes at a block of a few thousand columns. Twice the
-/// precision takes only time: with the Gram matrix and its Cholesky factor good to `eps^2`, a pivot
-/// `sqrt(d_j)` is the defect to a relative `eps`.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct DoubleDouble {
-    hi: f64,
-    lo: f64,
-}
-
-impl DoubleDouble {
-    const ZERO: Self = Self { hi: 0.0, lo: 0.0 };
-
-    fn new(value: f64) -> Self {
-        Self {
-            hi: value,
-            lo: 0.0,
-        }
-    }
-
-    /// The nearest `f64`. Correct to a rounding of the double-double value.
-    fn to_f64(self) -> f64 {
-        self.hi + self.lo
-    }
-
-    /// Knuth's TwoSum: exact for any two finite `f64`, no ordering assumption.
-    fn two_sum(a: f64, b: f64) -> (f64, f64) {
-        let sum = a + b;
-        let b_virtual = sum - a;
-        let a_virtual = sum - b_virtual;
-        ((sum), ((a - a_virtual) + (b - b_virtual)))
-    }
-
-    /// Dekker's QuickTwoSum: exact when `|a| >= |b|`, which the renormalisation
-    /// step below guarantees.
-    fn quick_two_sum(a: f64, b: f64) -> (f64, f64) {
-        let sum = a + b;
-        (sum, b - (sum - a))
-    }
-
-    /// Exact product, via one fused multiply-add. `mul_add` rounds ONCE, so
-    /// `a*b - p` is representable and is the product's exact residual.
-    fn two_product(a: f64, b: f64) -> (f64, f64) {
-        let product = a * b;
-        (product, a.mul_add(b, -product))
-    }
-
-    fn add(self, other: Self) -> Self {
-        let (sum, mut error) = Self::two_sum(self.hi, other.hi);
-        error += self.lo + other.lo;
-        let (hi, lo) = Self::quick_two_sum(sum, error);
-        Self { hi, lo }
-    }
-
-    fn sub(self, other: Self) -> Self {
-        self.add(Self {
-            hi: -other.hi,
-            lo: -other.lo,
-        })
-    }
-
-    fn mul(self, other: Self) -> Self {
-        let (product, mut error) = Self::two_product(self.hi, other.hi);
-        error += self.hi * other.lo + self.lo * other.hi;
-        let (hi, lo) = Self::quick_two_sum(product, error);
-        Self { hi, lo }
-    }
-
-    /// Exact product of two `f64`: rounded first, a term of the Gram matrix would be off by `eps`,
-    /// and the decision reads it at `eps^2`.
-    fn from_product(a: f64, b: f64) -> Self {
-        let (hi, lo) = Self::two_product(a, b);
-        Self { hi, lo }
-    }
-
-    /// One Newton correction on the `f64` quotient, which doubles its digits.
-    fn div(self, other: Self) -> Self {
-        let approximate = self.hi / other.hi;
-        if !approximate.is_finite() {
-            return Self::new(approximate);
-        }
-        let remainder = self.sub(other.mul(Self::new(approximate)));
-        let correction = remainder.hi / other.hi;
-        let (hi, lo) = Self::quick_two_sum(approximate, correction);
-        Self { hi, lo }
-    }
-
-    /// One Newton correction on the `f64` square root, same doubling.
-    fn sqrt(self) -> Self {
-        if self.hi <= 0.0 {
-            return Self::ZERO;
-        }
-        let approximate = self.hi.sqrt();
-        let remainder = self.sub(Self::new(approximate).mul(Self::new(approximate)));
-        let correction = remainder.to_f64() / (2.0 * approximate);
-        let (hi, lo) = Self::quick_two_sum(approximate, correction);
-        Self { hi, lo }
-    }
-
-    fn is_finite(self) -> bool {
-        self.hi.is_finite() && self.lo.is_finite()
-    }
-}
 
 /// The exact null space of the penalty map, in `lambda` coordinates, from the penalties alone.
 ///
@@ -255,19 +151,22 @@ impl PenaltyMapInvariance {
                 let mut accumulator = DoubleDouble::ZERO;
                 for global_row in start..end {
                     for global_col in start..end {
-                        accumulator = accumulator.add(DoubleDouble::from_product(
-                            canonical[i].local[[
-                                global_row - canonical[i].col_range.start,
-                                global_col - canonical[i].col_range.start,
-                            ]],
-                            canonical[j].local[[
-                                global_row - canonical[j].col_range.start,
-                                global_col - canonical[j].col_range.start,
-                            ]],
-                        ));
+                        // Rounded first, a term would be off by `eps`, and the decision reads the
+                        // sum at `eps^2`.
+                        accumulator = accumulator
+                            + DoubleDouble::product(
+                                canonical[i].local[[
+                                    global_row - canonical[i].col_range.start,
+                                    global_col - canonical[i].col_range.start,
+                                ]],
+                                canonical[j].local[[
+                                    global_row - canonical[j].col_range.start,
+                                    global_col - canonical[j].col_range.start,
+                                ]],
+                            );
                     }
                 }
-                if !accumulator.is_finite() {
+                if !accumulator.to_f64().is_finite() {
                     return Err(format!(
                         "penalty-map Gram entry ({i},{j}) is not finite"
                     ));
@@ -337,11 +236,11 @@ impl PenaltyMapInvariance {
                 let mut accumulated = gram[order[row] * k + order[step]];
                 for column in 0..step {
                     accumulated =
-                        accumulated.sub(lower[row * k + column].mul(lower[step * k + column]));
+                        accumulated - lower[row * k + column] * lower[step * k + column];
                 }
-                let entry = accumulated.div(pivot_root);
+                let entry = accumulated / pivot_root;
                 lower[row * k + step] = entry;
-                diagonal[row] = diagonal[row].sub(entry.mul(entry));
+                diagonal[row] = diagonal[row] - entry * entry;
             }
         }
 

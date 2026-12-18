@@ -135,7 +135,6 @@ impl<'a> GlmPosterior<'a> {
                 glm.y,
                 &eta,
                 likelihood,
-                &likelihood.spec.link,
                 glm.weights,
                 &mut score,
             ) {

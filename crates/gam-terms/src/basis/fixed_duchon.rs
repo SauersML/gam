@@ -77,7 +77,7 @@ impl FixedDuchonBasis {
         });
         let order = duchon_nullspace_order_from_m(m);
         let kernel = Kernel::Radial(DuchonKernel::new(centers, length_scale, power, order, None)?);
-        let z = duchon_kernel_constraint_nullspace(centers, order)?;
+        let z = duchon_side_conditions(centers, order)?;
         Ok(Self::assemble(centers.to_owned(), &closed, m, kernel, z))
     }
 

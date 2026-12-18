@@ -109,8 +109,7 @@ impl ExpectedCurvature {
 impl<'a> RemlState<'a> {
     /// Whether the link has shape parameters, searched here or held.
     pub(crate) fn link_has_shape(&self) -> bool {
-        self.runtime_beta_logistic_state.is_some()
-            || self.runtime_mixture_link_state.as_ref().is_some_and(|mix| !mix.rho.is_empty())
+        self.config.likelihood.spec.link.shape_dim() > 0
     }
 
     /// The curvature the criterion prices at this mode, `None` for a link without a shape.
@@ -121,7 +120,7 @@ impl<'a> RemlState<'a> {
         if !self.link_has_shape() {
             return Ok(None);
         }
-        let link = self.runtime_inverse_link();
+        let link = &self.config.likelihood.spec.link;
         let eta = &pirls_result.final_eta;
         let rows = crate::pirls::par_certified_rows(eta.len(), |row| {
             let prior = self.weights[row];
@@ -129,7 +128,7 @@ impl<'a> RemlState<'a> {
                 return Ok([0.0; 3]);
             }
             let (w, slope, curvature, _, _) =
-                crate::mixture_link::fisher_weight_jet5_for_inverse_link(&link, eta[row])?;
+                crate::mixture_link::fisher_weight_jet5_for_inverse_link(link, eta[row])?;
             let jet = [w, slope, curvature].map(|value| prior * value);
             let quantities =
                 ["expected weight", "d(expected weight)/deta", "d2(expected weight)/deta2"];

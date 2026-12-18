@@ -1,5 +1,5 @@
 use super::*;
-use gam_solve::gauge::Gauge;
+use gam_problem::gauge::Gauge;
 
 /// A factor `F` of a possibly singular covariance, `F·Fᵀ = covariance`, with one column per
 /// direction that carries variance, in ascending order of it. A Gaussian is then integrated over

@@ -2,11 +2,12 @@
 
 use super::*;
 
+use super::shape_constraints::shape_constraint_rows;
 use super::structure_analysis::smooth_has_frozen_identifiability;
 use crate::basis::{
     BSplineBoundaryConditions, ConstantCurvatureIdentifiability, FixedRowSpaceProjector,
-    MaternIdentifiability, OneDimensionalBoundary,
-    SphericalSplineIdentifiability, coefficients_orthogonal_to, positive_spectral_frame_from_gram,
+    MaternIdentifiability, SphericalSplineIdentifiability, coefficients_orthogonal_to,
+    positive_spectral_frame_from_gram,
 };
 use ndarray::ArrayView1;
 
@@ -73,8 +74,7 @@ fn build_planned_term_collection(
             spec.smooth_terms
                 .par_iter()
                 .map(|term| -> Result<_, BasisError> {
-                    let mut workspace = crate::basis::BasisWorkspace::new();
-                    build_single_local_smooth_term_for(data, term, &mut workspace, demand)
+                    build_single_local_smooth_term_for(data, term, demand)
                 })
                 .collect::<Result<Vec<_>, _>>()
         },
@@ -899,7 +899,7 @@ fn new_collection_frame(
     linear_terms: &[LinearTermSpec],
     termspec: &SmoothTermSpec,
     owners: Vec<(usize, &DesignMatrix)>,
-    local: &LocalSmoothTermBuild,
+    local: &BasisBuildResult,
 ) -> Result<Option<(Array2<f64>, ParametricResidualizationChart)>, BasisError> {
     use rayon::iter::{IntoParallelIterator, ParallelIterator};
     // Relative cross product above which two blocks share columns.
@@ -1061,9 +1061,9 @@ fn penalty_balanced_collection_chart(
 /// [`penalty_balanced_collection_chart`] says of `T` holds for every `Q`.
 ///
 /// The fit reads the spectrum of the penalties at every set of strengths. Of diagonal ones it reads
-/// it off, others it decomposes each time. The ridge acts on the functions that the roughness leaves
-/// free and on no others, so both have one set of axes. A smooth with more than one curvature has
-/// none in general and keeps `T`.
+/// it off, others it decomposes each time. The ridge acts on the functions that the roughness
+/// leaves free and on no others, so both have one set of axes. A smooth with more than one
+/// curvature has none in general and keeps `T`.
 fn along_penalty_axes(
     transform: Array2<f64>,
     active_penalties: &[ActivePenalty],
@@ -1127,7 +1127,8 @@ fn along_penalty_axes(
 /// parameters come here, so they build one model.
 fn place_in_collection(
     termspec: &SmoothTermSpec,
-    mut local: LocalSmoothTermBuild,
+    mut local: BasisBuildResult,
+    shape_rows: Option<LinearInequalityConstraints>,
     frame: Option<(Array2<f64>, ParametricResidualizationChart)>,
     demand: SmoothPenaltyDemand,
 ) -> Result<(DesignMatrix, SmoothTerm), BasisError> {
@@ -1176,7 +1177,7 @@ fn place_in_collection(
         )?,
         SmoothPenaltyDemand::DesignOnly => (Vec::new(), Vec::new()),
     };
-    let linear_constraints_local = local.linear_constraints.map(|mut rows| {
+    let linear_constraints_local = shape_rows.map(|mut rows| {
         if let Some(transform) = transform {
             rows.a = rows.a.dot(transform);
         }
@@ -1201,7 +1202,7 @@ fn place_in_collection(
 /// `T` stay.
 pub fn place_smooth_term(
     termspec: &SmoothTermSpec,
-    local: LocalSmoothTermBuild,
+    local: BasisBuildResult,
     gauge: Option<&SmoothCollectionGauge>,
 ) -> Result<(DesignMatrix, SmoothTerm), BasisError> {
     let frame = gauge.map(|gauge| {
@@ -1209,7 +1210,8 @@ pub fn place_smooth_term(
         chart.correction_is_stale = true;
         (gauge.constraint_block.clone(), chart)
     });
-    place_in_collection(termspec, local, frame, SmoothPenaltyDemand::Realize)
+    let shape_rows = shape_constraint_rows(termspec, &local)?;
+    place_in_collection(termspec, local, shape_rows, frame, SmoothPenaltyDemand::Realize)
 }
 
 /// Place every smooth, and add up their fixed offsets.
@@ -1225,7 +1227,7 @@ fn place_smooth_terms(
     data: ArrayView2<'_, f64>,
     linear_terms: &[LinearTermSpec],
     termspecs: &[SmoothTermSpec],
-    locals: Vec<LocalSmoothTermBuild>,
+    locals: Vec<BasisBuildResult>,
     demand: SmoothPenaltyDemand,
 ) -> Result<(SmoothDesign, Array1<f64>), BasisError> {
     let SmoothStructureAnalysis { ownership_order, term_owners } =
@@ -1239,6 +1241,7 @@ fn place_smooth_terms(
         if let Some(offset) = &local.affine_offset {
             affine_offset += offset;
         }
+        let shape_rows = shape_constraint_rows(termspec, &local)?;
         let owner = |&owner: &usize| match placed.get(owner) {
             Some(Some((design, _))) => Ok((owner, design)),
             _ => Err(BasisError::InvalidInput(format!(
@@ -1255,11 +1258,7 @@ fn place_smooth_terms(
                 let block = build_constraint_block(data, linear_terms, termspec, leads, &owners)?;
                 Some((block, chart.clone()))
             }
-            None if smooth_has_frozen_identifiability(termspec)
-                || local.linear_constraints.is_some() =>
-            {
-                None
-            }
+            None if smooth_has_frozen_identifiability(termspec) || shape_rows.is_some() => None,
             None => {
                 let owners = term_owners[idx].iter().map(owner).collect::<Result<_, _>>()?;
                 let frame = new_collection_frame(data, linear_terms, termspec, owners, &local)?;
@@ -1272,7 +1271,7 @@ fn place_smooth_terms(
                 frame
             }
         };
-        placed[idx] = Some(place_in_collection(termspec, local, frame, demand)?);
+        placed[idx] = Some(place_in_collection(termspec, local, shape_rows, frame, demand)?);
     }
     let mut smooth = SmoothDesign {
         term_designs: Vec::with_capacity(termspecs.len()),
@@ -1607,7 +1606,7 @@ pub(crate) fn factor_by_level_slope_axes(
         SmoothBasisSpec::BSpline1D { feature_col, spec }
             if spec.degree >= 1
                 && spec.penalty_order >= 2
-                && matches!(spec.boundary, OneDimensionalBoundary::Open)
+                && !matches!(spec.knotspec, BSplineKnotSpec::PeriodicUniform { .. })
                 && spec.boundary_conditions == BSplineBoundaryConditions::default() =>
         {
             vec![*feature_col]
@@ -2057,12 +2056,10 @@ mod sparse_transform_tests {
             },
             double_penalty: false,
             identifiability: crate::basis::BSplineIdentifiability::None,
-            boundary: Default::default(),
             boundary_conditions: Default::default(),
         };
         let spec = crate::smooth::TensorBSplineSpec {
             marginalspecs: vec![marginal(6), marginal(5)],
-            periods: vec![None, None],
             double_penalty: false,
             identifiability: crate::smooth::TensorBSplineIdentifiability::None,
             penalty_decomposition: Default::default(),

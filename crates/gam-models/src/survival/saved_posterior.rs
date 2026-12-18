@@ -17,16 +17,13 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use gam_custom_family::{FittedJeffreysPrior, ParameterBlockState};
 use gam_linalg::matrix::DesignMatrix;
 use ndarray::{Array1, ArrayViewMut1, s};
 
 use super::{
-    CauseSpecificRoystonParmarBlock, CauseSpecificRoystonParmarFamily, FittedSurvivalBlocks,
-    FittedSurvivalRows, LogHazardRows, PenaltyBlocks, SurvivalBaselineOffsets,
-    SurvivalLikelihoodMode, SurvivalPosteriorWorkspace, SurvivalTimeCovarInputs,
-    WorkingModelSurvival, require_saved_survival_likelihood_mode,
-    survival_derivative_guard_for_likelihood,
+    FittedSurvivalBlocks, FittedSurvivalRows, LogHazardRows, PenaltyBlocks,
+    SurvivalBaselineOffsets, SurvivalLikelihoodMode, SurvivalPosteriorWorkspace,
+    SurvivalTimeCovarInputs, WorkingModelSurvival, require_saved_survival_likelihood_mode,
 };
 use crate::inference::model::FittedModel;
 use crate::saved_prior::SavedPrior;
@@ -36,8 +33,6 @@ use crate::saved_prior::SavedPrior;
 pub struct HazardPosterior {
     hazards: Vec<LinearExposure>,
     causes: Vec<Range<usize>>,
-    /// The prior of a fit that armed it, with the family whose information it reads.
-    jeffreys: Option<(CauseSpecificRoystonParmarFamily, FittedJeffreysPrior)>,
     prior: SavedPrior,
 }
 
@@ -108,28 +103,7 @@ impl HazardPosterior {
             })
             .collect::<Result<Vec<_>, String>>()?;
 
-        let armed = fit.artifacts.jeffreys_arming_evidence.is_some();
-        let jeffreys = armed.then(|| {
-            let block = |cause| CauseSpecificRoystonParmarBlock {
-                age_entry: age_entry.clone(),
-                age_exit: age_exit.clone(),
-                event_target: own_events(cause),
-                sampleweight: prior_weights.clone(),
-                x_entry: Arc::clone(&entry),
-                x_exit: Arc::clone(&exit),
-                x_derivative: Arc::clone(&exit_rate),
-                offset_eta_entry: log_hazard.entry_offset.clone(),
-                offset_eta_exit: log_hazard.exit_offset.clone(),
-                offset_derivative_exit: log_hazard.exit_rate_offset.clone(),
-                derivative_floor: survival_derivative_guard_for_likelihood(mode),
-                structural_time_columns: if rising { time_columns } else { 0 },
-            };
-            let family =
-                CauseSpecificRoystonParmarFamily::new((0..causes.len()).map(block).collect())?;
-            let designs = vec![DesignMatrix::from(Arc::clone(&exit)); causes.len()];
-            Ok::<_, String>((family, FittedJeffreysPrior::of_fit(fit, designs)?))
-        });
-        Ok(Self { hazards, causes, jeffreys: jeffreys.transpose()?, prior: SavedPrior::of_fit(fit)? })
+        Ok(Self { hazards, causes, prior: SavedPrior::of_fit(fit)? })
     }
 
     /// Buffers for the other methods. Each thread that evaluates the posterior owns one.
@@ -159,24 +133,7 @@ impl HazardPosterior {
             };
             value += of_hazard;
         }
-        let likelihood = match &self.jeffreys {
-            None => (value, slopes),
-            Some((family, prior)) => {
-                let state = |own: &Range<usize>| ParameterBlockState {
-                    beta: beta.slice(s![own.clone()]).to_owned(),
-                    // This family reads its predictors off its own designs.
-                    eta: Array1::zeros(0),
-                };
-                let states: Vec<_> = self.causes.iter().map(state).collect();
-                match prior.add_to(family, &states, (value, slopes)) {
-                    Ok(Some(likelihood)) => likelihood,
-                    Ok(None) => return Ok(None),
-                    Err(error) if error.is_trial_point_infeasible() => return Ok(None),
-                    Err(error) => return Err(error.to_string()),
-                }
-            }
-        };
-        let Some(value) = self.prior.log_posterior(&beta, likelihood, gradient) else {
+        let Some(value) = self.prior.log_posterior(&beta, (value, slopes), gradient) else {
             return Ok(None);
         };
         for ((hazard, own), workspace) in hazards().zip(workspace.iter()) {
@@ -287,44 +244,38 @@ mod tests {
     use crate::survival::{SurvivalPredictEstimand, SurvivalPredictRequest, fitted_survival_rows};
 
     /// Rows that enter late, are censored, weigh differently and carry offsets, for one hazard and
-    /// for two, with a baseline of splines and a Weibull one. In the last fit the group `g` has no
-    /// events of the second type and no penalty, which arms its Jeffreys prior.
+    /// for two, with a baseline of splines and a Weibull one.
     #[test]
     fn saved_hazard_posterior_has_the_slope_and_curvature_of_the_fit() {
         for (likelihood, terms, types) in [
             ("transformation", "x", 1),
             ("weibull", "s(x)", 1),
             ("transformation", "x", 2),
-            ("weibull", "x + linear(g, double_penalty=false)", 2),
+            ("weibull", "x", 2),
         ] {
             let name = format!("{likelihood}, {terms}, {types} types of event");
-            let armed = terms.contains("linear(g");
             let rows = (0..400).map(|i| {
                 let at = f64::from(i);
                 let uniform = |step: f64| (0.5 + step * at).fract();
                 let x = -1.0 + at / 200.0;
-                let g = i >= 300;
                 let offset = 0.2 * f64::from(i % 3);
                 let failure = |step: f64, slope: f64| {
                     (-uniform(step).ln() / (0.2 * (slope * x + offset).exp())).powf(0.8)
                 };
                 let first = failure(0.618_033_988_75, 0.6);
-                let second = match (types, armed && g) {
-                    (2, false) => failure(0.754_877_666_25, -0.4),
-                    _ => f64::INFINITY,
-                };
+                let second =
+                    if types == 2 { failure(0.754_877_666_25, -0.4) } else { f64::INFINITY };
                 let window = 1.0 + 9.0 * uniform(0.569_840_290_99);
                 let exit = first.min(second).min(window);
                 let entry = if i % 4 == 0 { 0.3 * exit } else { 0.0 };
                 let event = if exit == window { 0 } else { 1 + i32::from(second < first) };
-                let [event, weight, g] =
-                    [event, 1 + i % 2, i32::from(g)].map(|value| f64::from(value));
-                [entry, exit, event, x, weight, offset, g]
+                let [event, weight] = [event, 1 + i % 2].map(f64::from);
+                [entry, exit, event, x, weight, offset]
                     .map(|value| format!("{value:.17e}"))
                     .to_vec()
                     .into()
             });
-            let headers = ["entry", "exit", "event", "x", "w", "o", "g"];
+            let headers = ["entry", "exit", "event", "x", "w", "o"];
             let data = gam_data::encode_recordswith_inferred_schema(
                 headers.map(str::to_string).to_vec(),
                 rows.collect(),
@@ -360,7 +311,6 @@ mod tests {
                 HazardPosterior::of_saved(&model, rows, &events, &column("w"))
                     .unwrap_or_else(|error| panic!("{name}: {error}"));
             let fit = model.unified().expect("a saved fit");
-            assert_eq!(fit.artifacts.jeffreys_arming_evidence.is_some(), armed, "{name}");
 
             // Away from the fit: the slope in the coordinates, and the coefficients they stand for.
             let mut workspace = posterior.workspace();

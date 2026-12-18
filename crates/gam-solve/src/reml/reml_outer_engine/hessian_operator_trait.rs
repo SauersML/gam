@@ -298,11 +298,14 @@ pub trait HessianFactorization: Send + Sync {
     /// diag(X · G_ε(H) · Xᵀ) — the leverage corresponding to `trace_logdet_gradient`.
     /// `trace_logdet_gradient(Xᵀ diag(w) X) = Σᵢ wᵢ · h^G[i]`.
     ///
-    /// Streams the rows of `X` through the design's `try_row_chunk` so
-    /// operator-backed (Lazy) designs never materialize the full (n×p)
-    /// block at large scale.
+    /// Through the root `F` of `H⁻¹` they are squared lengths of the rows of `XF`. The rows of a
+    /// sparse matrix are solved for instead, because its factor of `H` can be sparse too where `F`
+    /// is not. A design that is an operator is never written out whole.
     fn xt_logdet_kernel_x_diagonal(&self, x: &DesignMatrix) -> Array1<f64> {
         assert!(self.logdet_traces_match_hinv_kernel());
+        if let (Some(root), DesignMatrix::Dense(_)) = (self.inverse_root(), x) {
+            return kept_row_energies(x, &root.factor, &root.products, None).column(0).to_owned();
+        }
         let mut h = Array1::<f64>::zeros(x.nrows());
         for_each_row_chunk(x, x.ncols(), |rows, start| {
             let solved = self.solve_multi(&rows.t().to_owned());

@@ -98,6 +98,13 @@ impl LogitBeta {
         self.mean + self.scale * eta
     }
 
+    /// The `eta` halfway between `x = 0` and the mode. The logarithms of both probabilities turn from
+    /// one straight line to another between those two, and nowhere within much less than a unit of `x`.
+    #[must_use]
+    pub fn middle_of_the_bends(&self) -> f64 {
+        (0.5 * self.mode - self.mean) / self.scale
+    }
+
     /// The log density at `x`, `a·ln u + b·ln(1 − u) − ln B(a, b)`. Those three are of the size of
     /// the shapes and their sum is not, so it is formed from the mode, where `u` is
     /// `m = a/(a + b)`: `a·ln(u/m) + b·ln((1 − u)/(1 − m))` and the height there.

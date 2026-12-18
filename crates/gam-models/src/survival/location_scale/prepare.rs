@@ -271,19 +271,9 @@ pub(crate) fn prepare_survival_location_scale_model(
         &time_prepared.offset_exit,
         &time_prepared.derivative_offset_exit,
     ]);
-    // Canonical n-row view of the time block: `spec.design` is the n-row
-    // exit design (one row per observation, len(eta_canonical) = n).
-    // The solver's stacked `[entry; exit; derivative_exit]` operator and
-    // its matching `3*n`-row offset live in `spec.stacked_design` /
-    // `spec.stacked_offset`; the solver consumes those via
-    // `solver_design()` / `solver_offset()`.  The audit and shape policy
-    // only read `spec.design`, so every block's audit-visible row count
-    // is `n`.
-    let time_canonical_design: DesignMatrix =
-        DesignMatrix::Dense(DenseDesignMatrix::from(time_prepared.design_exit.clone()));
     let timespec = ParameterBlockSpec {
         name: "time_transform".to_string(),
-        design: time_canonical_design,
+        design: DesignMatrix::Dense(DenseDesignMatrix::from(time_prepared.design_exit.clone())),
         offset: time_prepared.offset_exit.clone(),
         penalties: time_prepared
             .penalties
@@ -306,14 +296,13 @@ pub(crate) fn prepare_survival_location_scale_model(
         // Of columns that repeat each other across the time, threshold and log-σ blocks,
         // the audit drops the one of the lower priority, so the priorities differ (#366).
         gauge_priority: 200,
-        jacobian_callback: None,
         stacked_design: Some(time_solver_design),
         stacked_offset: Some(time_stacked_offset),
         ..ParameterBlockSpec::defaults()
     };
 
     let threshold_prep = prepare_cov_block_kind(&spec.threshold_block)?;
-    let threshold_full_ncols = threshold_prep.design_exit.ncols();
+    let threshold_full_ncols = threshold_prep.designs.exit.ncols();
     // The location's intercept is the model's level. The time columns are zero at the anchor
     // and their coefficients are nonnegative, so they cannot supply one: without the
     // intercept `h(t) ≥ 0` holds the survival of a row with a zero location at or below one
@@ -344,86 +333,15 @@ pub(crate) fn prepare_survival_location_scale_model(
         None => false,
     };
     let threshold_fixed_cols = if level_is_owned {
-        infer_non_intercept_start_design(&threshold_prep.design_exit, &spec.weights)?
+        infer_non_intercept_start_design(&threshold_prep.designs.exit, &spec.weights)?
             .min(threshold_full_ncols)
     } else {
         0
     };
-    let threshold_design = design_column_tail(
-        &threshold_prep.design_exit,
-        threshold_fixed_cols,
-        "survival location-scale threshold design",
-    )?;
-    let threshold_entry_design = if let Some(x_entry) = threshold_prep.design_entry.as_ref() {
-        Some(design_column_tail(
-            x_entry,
-            threshold_fixed_cols,
-            "survival location-scale threshold entry design",
-        )?)
-    } else {
-        None
-    };
-    let threshold_deriv_design =
-        if let Some(x_deriv) = threshold_prep.design_derivative_exit.as_ref() {
-            Some(design_column_tail(
-                x_deriv,
-                threshold_fixed_cols,
-                "survival location-scale threshold derivative design",
-            )?)
-        } else {
-            None
-        };
-    let threshold_initial_log_lambdas = initial_log_lambdas(
-        &threshold_prep.penalties,
-        threshold_prep.initial_log_lambdas.clone(),
-    )?;
-    let (threshold_penalties, threshold_nullspace_dims, threshold_initial_log_lambdas) =
-        drop_leading_penalty_columns(
-            &threshold_prep.penalties,
-            &threshold_prep.nullspace_dims,
-            threshold_initial_log_lambdas,
-            threshold_fixed_cols,
-            threshold_full_ncols,
-            "survival location-scale threshold penalties",
-        )?;
-    let threshold_initial_beta = drop_leading_initial_beta(
-        threshold_prep.initial_beta.clone(),
-        threshold_fixed_cols,
-        threshold_full_ncols,
-        "survival location-scale threshold",
-    )?;
-    // For time-varying threshold blocks, the solver consumes a stacked
-    // `[exit; entry; deriv]` operator (3*n rows) via `solver_design()`;
-    // the canonical `spec.design` is the n-row exit channel only — the
-    // single field both audit and shape policy read.  Non-time-varying
-    // threshold blocks have no stacking: `stacked_design`/`stacked_offset`
-    // stay `None` and the solver reads `design` directly.
-    let (threshold_stacked_design, threshold_stacked_offset) =
-        if let Some(x_entry) = threshold_entry_design.as_ref() {
-            let x_deriv = threshold_deriv_design.as_ref().ok_or_else(|| {
-                "time-varying threshold block is missing its exit derivative design".to_string()
-            })?;
-            (
-                Some(DesignMatrix::Dense(DenseDesignMatrix::from(Arc::new(
-                    MultiChannelOperator::new(vec![
-                        threshold_design.clone(),
-                        x_entry.clone(),
-                        x_deriv.clone(),
-                    ])?,
-                )))),
-                Some(gam_linalg::utils::stack_offsets(&[
-                    &threshold_prep.offset,
-                    &threshold_prep.offset,
-                    &Array1::zeros(n),
-                ])),
-            )
-        } else {
-            (None, None)
-        };
     let log_sigma_prep = prepare_cov_block_kind(&spec.log_sigma_block)?;
     let non_intercept_start =
-        infer_non_intercept_start_design(&log_sigma_prep.design_exit, &spec.weights)?;
-    let log_sigma_full_ncols = log_sigma_prep.design_exit.ncols();
+        infer_non_intercept_start_design(&log_sigma_prep.designs.exit, &spec.weights)?;
+    let log_sigma_full_ncols = log_sigma_prep.designs.exit.ncols();
     // The row program forms the standardized residual `u = (h(t) − η_t)·e^{−η_σ}`
     // and its time derivative `g = e^{−η_σ}·(ḣ − η̇_t − (h − η_t)·η̇_σ)`
     // (`sls_row_program`): the scale divides the whole residual, so `log g`
@@ -452,73 +370,17 @@ pub(crate) fn prepare_survival_location_scale_model(
     } else {
         non_intercept_start.min(log_sigma_full_ncols)
     };
-    let log_sigma_design = design_column_tail(
-        &log_sigma_prep.design_exit,
-        log_sigma_fixed_cols,
-        "survival location-scale log-sigma design",
-    )?;
-    let log_sigma_entry_design = if let Some(x_ls_entry) = log_sigma_prep.design_entry.as_ref() {
-        Some(design_column_tail(
-            x_ls_entry,
-            log_sigma_fixed_cols,
-            "survival location-scale log-sigma entry design",
-        )?)
-    } else {
-        None
-    };
-    let log_sigma_deriv_design =
-        if let Some(ls_deriv) = log_sigma_prep.design_derivative_exit.as_ref() {
-            Some(design_column_tail(
-                ls_deriv,
-                log_sigma_fixed_cols,
-                "survival location-scale log-sigma derivative design",
-            )?)
-        } else {
-            None
-        };
-    let log_sigma_initial_log_lambdas = initial_log_lambdas(
-        &log_sigma_prep.penalties,
-        log_sigma_prep.initial_log_lambdas.clone(),
-    )?;
-    let (log_sigma_penalties, log_sigma_nullspace_dims, log_sigma_initial_log_lambdas) =
-        drop_leading_penalty_columns(
-            &log_sigma_prep.penalties,
-            &log_sigma_prep.nullspace_dims,
-            log_sigma_initial_log_lambdas,
-            log_sigma_fixed_cols,
-            log_sigma_full_ncols,
-            "survival location-scale log-sigma penalties",
-        )?;
-    let log_sigma_initial_beta = drop_leading_initial_beta(
-        log_sigma_prep.initial_beta.clone(),
-        log_sigma_fixed_cols,
-        log_sigma_full_ncols,
-        "survival location-scale log-sigma",
-    )?;
 
-    // Reduced parametric-AFT regime (issue #736/#735/#721): when the time-warp
-    // has collapsed to its affine null space, there is no wiggle, and every
-    // surviving location/scale penalty is a full-rank parametric ridge
-    // (`nullspace_dim == 0` — e.g. the linear-term `LinearTermRidge` on `age`),
-    // drop those ridges. They are NOT wiggliness penalties: a single linear
-    // coefficient has nothing to smooth, so the ridge carries no smoothing
-    // parameter worth a vacuous outer ρ coordinate, and its default λ would only
-    // bias the parametric coefficient away from the unpenalized
-    // `survreg`/`lifelines` MLE this regime must reproduce. Dropping them
-    // (exactly as the reduced time block drops its projected-to-zero penalties)
-    // takes `k_threshold`/`k_log_sigma` to 0, so the dispatch
-    // (`is_reduced_parametric_aft`) routes the fit to the direct unpenalized
-    // parametric-AFT Newton MLE with zero outer coordinates. The OUTER ρ layout
-    // (`fit_survival_location_scale_terms`) applies the SAME predicate to the
-    // same boot-design penalties, so the inner and outer counts stay identical.
-    // Evaluate the regime predicate on the PRE-drop block penalties
-    // (`threshold_prep`/`log_sigma_prep`), which are an exact copy of the boot
-    // designs the OUTER layout (`fit_survival_location_scale_terms`) inspects —
-    // `prepare_cov_block_kind` clones `b.penalties`/`b.nullspace_dims` straight
-    // from the block built off that boot design. Reading the same source on both
-    // sides guarantees the inner and outer ρ counts are computed from identical
-    // penalty/null-space metadata, so they can never diverge (a divergence would
-    // desynchronise `k_threshold` between the layout and the prepared model).
+    // The reduced parametric-AFT regime (#736, #735, #721): the time warp has collapsed to its
+    // affine null space, there is no wiggle, and every location or scale penalty is a full-rank
+    // ridge, such as the one on a linear term. A single linear coefficient has nothing to
+    // smooth, so such a ridge has no strength worth an outer coordinate and would only pull the
+    // coefficient away from the unpenalized MLE of `survreg` and `lifelines`. Without them the
+    // fit is the direct Newton MLE (`is_reduced_parametric_aft`).
+    //
+    // The outer ρ layout (`fit_survival_location_scale_terms`) asks the same predicate of the
+    // same penalties, those from before any column is fixed. So the two counts of strengths
+    // cannot differ.
     let k_time = if log_time_on_location { 0 } else { spec.time_block.penalties.len() };
     let drop_parametric_ridges = survival_reduced_parametric_aft_regime(
         k_time,
@@ -529,82 +391,13 @@ pub(crate) fn prepare_survival_location_scale_model(
         log_sigma_prep.penalties.len(),
         spec.linkwiggle_block.is_some(),
     );
-    let (threshold_penalties, threshold_nullspace_dims, threshold_initial_log_lambdas) =
-        if drop_parametric_ridges {
-            (Vec::new(), Vec::new(), Array1::<f64>::zeros(0))
-        } else {
-            (
-                threshold_penalties,
-                threshold_nullspace_dims,
-                threshold_initial_log_lambdas,
-            )
-        };
-    let (log_sigma_penalties, log_sigma_nullspace_dims, log_sigma_initial_log_lambdas) =
-        if drop_parametric_ridges {
-            (Vec::new(), Vec::new(), Array1::<f64>::zeros(0))
-        } else {
-            (
-                log_sigma_penalties,
-                log_sigma_nullspace_dims,
-                log_sigma_initial_log_lambdas,
-            )
-        };
+    let (threshold, thresholdspec) =
+        threshold_prep.active("threshold", threshold_fixed_cols, drop_parametric_ridges, 150)?;
+    let (log_sigma, log_sigmaspec) =
+        log_sigma_prep.active("log_sigma", log_sigma_fixed_cols, drop_parametric_ridges, 120)?;
+    let [k_threshold, k_log_sigma] =
+        [&thresholdspec, &log_sigmaspec].map(|block| block.penalties.len());
 
-    let thresholdspec = ParameterBlockSpec {
-        name: "threshold".to_string(),
-        design: threshold_design.clone(),
-        offset: threshold_prep.offset.clone(),
-        penalties: threshold_penalties.clone(),
-        nullspace_dims: threshold_nullspace_dims.clone(),
-        initial_log_lambdas: threshold_initial_log_lambdas,
-        initial_beta: threshold_initial_beta,
-        gauge_priority: 150,
-        jacobian_callback: None,
-        stacked_design: threshold_stacked_design,
-        stacked_offset: threshold_stacked_offset,
-        ..ParameterBlockSpec::defaults()
-    };
-
-    // Same canonical-vs-stacked split as the threshold block: time-varying
-    // log_sigma stacks `[exit; entry; deriv]` (3*n rows) into
-    // `stacked_design`; the canonical `spec.design` is the n-row exit
-    // channel only.
-    let (log_sigma_stacked_design, log_sigma_stacked_offset) =
-        if let Some(ref ls_entry) = log_sigma_entry_design {
-            let ls_deriv = log_sigma_deriv_design.as_ref().ok_or_else(|| {
-                "time-varying log-sigma block is missing its exit derivative design".to_string()
-            })?;
-            (
-                Some(DesignMatrix::Dense(DenseDesignMatrix::from(Arc::new(
-                    MultiChannelOperator::new(vec![
-                        log_sigma_design.clone(),
-                        ls_entry.clone(),
-                        ls_deriv.clone(),
-                    ])?,
-                )))),
-                Some(gam_linalg::utils::stack_offsets(&[
-                    &log_sigma_prep.offset,
-                    &log_sigma_prep.offset,
-                    &Array1::zeros(n),
-                ])),
-            )
-        } else {
-            (None, None)
-        };
-    let log_sigmaspec = ParameterBlockSpec {
-        name: "log_sigma".to_string(),
-        design: log_sigma_design.clone(),
-        offset: log_sigma_prep.offset.clone(),
-        penalties: log_sigma_penalties.clone(),
-        nullspace_dims: log_sigma_nullspace_dims.clone(),
-        initial_log_lambdas: log_sigma_initial_log_lambdas,
-        initial_beta: log_sigma_initial_beta,
-        gauge_priority: 120,
-        jacobian_callback: None,
-        stacked_design: log_sigma_stacked_design,
-        stacked_offset: log_sigma_stacked_offset,
-        ..ParameterBlockSpec::defaults()
-    };
     let wigglespec = if let Some(w) = spec.linkwiggle_block.as_ref() {
         Some(ParameterBlockSpec {
             name: "linkwiggle".to_string(),
@@ -618,7 +411,6 @@ pub(crate) fn prepare_survival_location_scale_model(
             initial_log_lambdas: initial_log_lambdas(&w.penalties, w.initial_log_lambdas.clone())?,
             initial_beta: w.initial_beta.clone(),
             gauge_priority: 80,
-            jacobian_callback: None,
             ..ParameterBlockSpec::defaults()
         })
     } else {
@@ -647,6 +439,8 @@ pub(crate) fn prepare_survival_location_scale_model(
         });
     }
 
+    let [x_threshold_entry, x_threshold_deriv] = threshold.moving.map_or([None, None], |designs| designs.map(Some));
+    let [x_log_sigma_entry, x_log_sigma_deriv] = log_sigma.moving.map_or([None, None], |designs| designs.map(Some));
     let family = SurvivalLocationScaleFamily {
         n,
         y: spec.event_target.clone(),
@@ -661,12 +455,12 @@ pub(crate) fn prepare_survival_location_scale_model(
         time_wiggle_degree: spec.timewiggle_block.as_ref().map(|w| w.degree),
         time_wiggle_ncols: protected_timewiggle_cols,
         time_linear_constraints: time_prepared.linear_constraints.clone(),
-        x_threshold: threshold_design,
-        x_threshold_entry: threshold_entry_design,
-        x_threshold_deriv: threshold_deriv_design,
-        x_log_sigma: log_sigma_design,
-        x_log_sigma_entry: log_sigma_entry_design,
-        x_log_sigma_deriv: log_sigma_deriv_design,
+        x_threshold: threshold.exit,
+        x_threshold_entry,
+        x_threshold_deriv,
+        x_log_sigma: log_sigma.exit,
+        x_log_sigma_entry,
+        x_log_sigma_deriv,
         x_link_wiggle: wigglespec.as_ref().map(|s| s.design.clone()),
         wiggle_knots: spec.linkwiggle_block.as_ref().map(|w| w.knots.clone()),
         wiggle_degree: spec.linkwiggle_block.as_ref().map(|w| w.degree),
@@ -693,8 +487,8 @@ pub(crate) fn prepare_survival_location_scale_model(
         log_sigma_fixed_cols,
         log_sigma_full_ncols,
         k_time,
-        k_threshold: threshold_penalties.len(),
-        k_log_sigma: log_sigma_penalties.len(),
+        k_threshold,
+        k_log_sigma,
         k_wiggle: spec
             .linkwiggle_block
             .as_ref()
@@ -913,64 +707,18 @@ pub(crate) fn validatewiggle_block(
             ),
         });
     }
-    if let Some(beta0) = &b.initial_beta
-        && beta0.len() != p
-    {
-        bail_dim_sls!(
-            "linkwiggle_block initial_beta length mismatch: got {}, expected {p}",
-            beta0.len()
-        );
-    }
+    let name = "linkwiggle_block";
+    validate_block_start(
+        name,
+        p,
+        b.penalties.len(),
+        b.initial_beta.as_ref(),
+        b.initial_log_lambdas.as_ref(),
+    )?;
     if let Some(beta0) = &b.initial_beta {
-        if let Some(beta0_slice) = beta0.as_slice() {
-            validate_monotone_wiggle_beta_nonnegative(
-                beta0_slice,
-                "linkwiggle_block initial_beta",
-            )?;
-        } else {
-            let beta0_values = beta0.iter().copied().collect::<Vec<_>>();
-            validate_monotone_wiggle_beta_nonnegative(
-                &beta0_values,
-                "linkwiggle_block initial_beta",
-            )?;
-        }
+        validate_monotone_wiggle_beta_nonnegative(beta0, "linkwiggle_block initial_beta")?;
     }
-    let k = b.penalties.len();
-    if let Some(rho0) = &b.initial_log_lambdas
-        && rho0.len() != k
-    {
-        bail_dim_sls!(
-            "linkwiggle_block initial_log_lambdas length mismatch: got {}, expected {k}",
-            rho0.len()
-        );
-    }
-    for (idx, s) in b.penalties.iter().enumerate() {
-        match s {
-            gam_terms::penalty_spec::PenaltySpec::Block {
-                local, col_range, ..
-            } => {
-                if col_range.end > p
-                    || local.nrows() != col_range.len()
-                    || local.ncols() != col_range.len()
-                {
-                    bail_dim_sls!(
-                        "linkwiggle_block penalty {idx} block shape mismatch: col_range={}..{}, local={}x{}, total_dim={p}",
-                        col_range.start,
-                        col_range.end,
-                        local.nrows(),
-                        local.ncols()
-                    );
-                }
-            }
-            gam_terms::penalty_spec::PenaltySpec::Dense(m) => {
-                let (r, c) = m.dim();
-                if r != p || c != p {
-                    bail_dim_sls!("linkwiggle_block penalty {idx} must be {p}x{p}, got {r}x{c}");
-                }
-            }
-        }
-    }
-    Ok(())
+    validate_block_penalties(name, p, &b.penalties)
 }
 
 pub(crate) fn validate_time_block(
@@ -1000,23 +748,13 @@ pub(crate) fn validate_time_block(
         derivative_guard,
         monotone_time_wiggle_ncols,
     )?;
-    if let Some(beta0) = &b.initial_beta
-        && beta0.len() != p
-    {
-        bail_dim_sls!(
-            "time_block initial_beta length mismatch: got {}, expected {p}",
-            beta0.len()
-        );
-    }
-    let k = b.penalties.len();
-    if let Some(rho0) = &b.initial_log_lambdas
-        && rho0.len() != k
-    {
-        bail_dim_sls!(
-            "time_block initial_log_lambdas length mismatch: got {}, expected {k}",
-            rho0.len()
-        );
-    }
+    validate_block_start(
+        "time_block",
+        p,
+        b.penalties.len(),
+        b.initial_beta.as_ref(),
+        b.initial_log_lambdas.as_ref(),
+    )?;
     for (idx, s) in b.penalties.iter().enumerate() {
         let (r, c) = s.dim();
         if r != p || c != p {

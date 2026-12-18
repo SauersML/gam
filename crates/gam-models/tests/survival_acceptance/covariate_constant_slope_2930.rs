@@ -11,14 +11,13 @@
 use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;
 use gam_models::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
-use gam_solve::estimate::outer_eval_capture::{
-    OuterSeedOrder, OuterSeedProbe, observe_next_outer_seed,
-};
+use gam_models::survival::marginal_slope::SurvivalMarginalSlopeFitResult;
+use gam_solve::estimate::outer_eval_capture::{OuterSeedProbe, observe_next_outer_seed};
+use gam_solve::rho_optimizer::OuterEvalOrder;
 use gam_solve::model_types::{CurvatureAdmissibility, CurvatureEvidence};
 use gam_test_support::calibration::standard_normal_quantile as normal_quantile;
 use ndarray::Array1;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use gam_linalg::utils::splitmix64;
 use gam_math::probability::normal_cdf;
@@ -98,47 +97,38 @@ fn constant_slope_config() -> FitConfig {
     }
 }
 
-/// Fit, print the sealed evidence and return the slope.
-fn fit_and_report(
-    label: &str,
+fn fit(
     formula: &str,
     data: &gam_data::EncodedDataset,
     config: &FitConfig,
-) -> f64 {
-    let started = Instant::now();
-    let result = fit_from_formula(formula, data, config)
-        .unwrap_or_else(|error| panic!("[2930 {label}] `{formula}` must fit: {error}"));
-    let FitResult::SurvivalMarginalSlope(fit) = result else {
-        panic!("[2930 {label}] expected a SurvivalMarginalSlope fit result");
-    };
-    // `UnifiedFitResult`'s checked constructor refuses unconverged inner or outer
-    // evidence and seals what it accepted, so reaching here is the convergence
-    // certificate; the report prints that sealed evidence.
-    let slope_design = fit.slope_design.design.to_dense();
-    let slope = slope_design.row(0).dot(&fit.fit.blocks[2].beta) + fit.baseline_slope;
-    eprintln!(
-        "[2930 {label}] formula={formula:?} slope={slope:.6} log_lik={:.6e} outer_iterations={} outer_gradient_norm={:?} evidence={:?} elapsed={:.2}s",
-        fit.fit.log_likelihood,
-        fit.fit.outer_iterations,
-        fit.fit.outer_gradient_norm,
-        fit.fit.convergence_evidence(),
-        started.elapsed().as_secs_f64(),
-    );
-    assert!(slope.is_finite(), "[2930 {label}] the slope must be finite");
-    slope
+) -> SurvivalMarginalSlopeFitResult {
+    match fit_from_formula(formula, data, config) {
+        Ok(FitResult::SurvivalMarginalSlope(fit)) => fit,
+        Ok(_) => panic!("`{formula}` is another kind of fit"),
+        Err(error) => panic!("`{formula}` over a {} baseline: {error}", config.baseline_target),
+    }
 }
 
-#[test]
-fn covariate_constant_slope_survival_fit_passes_seed_validation_2930() {
-    super::initialize_cpu_fitting();
-    gam_runtime::test_support::install_diagnostic_logger();
-    #[cfg(target_os = "macos")]
-    gam_gpu::configure_global_policy(gam_gpu::GpuPolicy::Off);
+fn slope(fit: &SurvivalMarginalSlopeFitResult) -> f64 {
+    fit.slope_design.design.to_dense().row(0).dot(&fit.fit.blocks[2].beta) + fit.baseline_slope
+}
 
+/// The parameters of a Weibull baseline are searched for beside the strengths, and a linear one has
+/// none. Both searches start with the likelihood alone, and nothing here separates the events, so
+/// neither may end with the Jeffreys prior (gam#2995).
+#[test]
+fn a_constant_slope_is_found_beside_covariates_2930() {
+    super::install();
     let data = minimal_dataset(800, 0x2930_0000_0001);
-    let config = constant_slope_config();
-    fit_and_report("linear", "Surv(time, event) ~ x", &data, &config);
-    fit_and_report("smooth", "Surv(time, event) ~ s(x, k=5)", &data, &config);
+    for (baseline, terms) in [("weibull", "x"), ("weibull", "s(x, k=5)"), ("linear", "x")] {
+        let config =
+            FitConfig { baseline_target: baseline.to_string(), ..constant_slope_config() };
+        let fit = fit(&format!("Surv(time, event) ~ {terms}"), &data, &config);
+        let (what, slope) = (format!("{terms} over a {baseline} baseline"), slope(&fit));
+        assert!((slope - SLOPE).abs() < 0.25, "{what}: a slope of {slope}, not {SLOPE}");
+        let evidence = &fit.fit.artifacts.jeffreys_arming_evidence;
+        assert!(evidence.is_none(), "{what}: {evidence:?}");
+    }
 }
 
 /// gam#3467: every event time sits on the Weibull chart's own crossing,
@@ -175,18 +165,10 @@ fn separated_dataset(n: usize, seed: u64) -> gam_data::EncodedDataset {
 /// gave up: at the starting chart it now reaches the mode in 24 cycles.
 #[test]
 fn separated_frozen_score_fit_reaches_its_finite_mode_3467() {
-    super::initialize_cpu_fitting();
-    gam_runtime::test_support::install_diagnostic_logger();
-    #[cfg(target_os = "macos")]
-    gam_gpu::configure_global_policy(gam_gpu::GpuPolicy::Off);
+    super::install();
 
     let data = separated_dataset(400, 0x3467_0000_0001);
-    let slope = fit_and_report(
-        "separated frozen score",
-        "Surv(time, event) ~ x",
-        &data,
-        &constant_slope_config(),
-    );
+    let slope = slope(&fit("Surv(time, event) ~ x", &data, &constant_slope_config()));
     assert!(slope > 1e3, "the rows are fitted ever better by a steeper slope, got {slope}");
 }
 
@@ -198,10 +180,7 @@ fn separated_frozen_score_fit_reaches_its_finite_mode_3467() {
 fn covariate_constant_slope_learned_sigma_is_refused_by_name_2945() {
     use gam_models::survival::lognormal_kernel::{FrailtyScale, FrailtySpec};
 
-    super::initialize_cpu_fitting();
-    gam_runtime::test_support::install_diagnostic_logger();
-    #[cfg(target_os = "macos")]
-    gam_gpu::configure_global_policy(gam_gpu::GpuPolicy::Off);
+    super::install();
 
     let data = minimal_dataset(800, 0x2930_0000_0001);
     let config = FitConfig {
@@ -297,7 +276,7 @@ fn value_central_difference(
         let mut displaced = theta.clone();
         displaced[j] += offset;
         probe
-            .evaluate(&displaced, OuterSeedOrder::Value)
+            .evaluate(&displaced, OuterEvalOrder::Value)
             .map(|evaluation| evaluation.cost)
             .map_err(|error| format!("theta[{j}] displaced by {offset:e}: {error}"))
     };
@@ -367,7 +346,7 @@ fn gradient_central_difference(
         let mut displaced = theta.clone();
         displaced[j] += offset;
         probe
-            .evaluate(&displaced, OuterSeedOrder::ValueAndGradient)
+            .evaluate(&displaced, OuterEvalOrder::ValueAndGradient)
             .map_err(|error| format!("theta[{j}] displaced by {offset:e}: {error}"))?
             .gradient
             .ok_or_else(|| format!("theta[{j}] displaced by {offset:e}: no gradient published"))
@@ -415,7 +394,7 @@ fn grade_point(
     rows: usize,
 ) -> Result<(Vec<CoordinateGrade>, Vec<HessianColumnGrade>), String> {
     let evaluation = probe
-        .evaluate(theta, OuterSeedOrder::ValueAndGradient)
+        .evaluate(theta, OuterEvalOrder::ValueAndGradient)
         .map_err(|error| format!("{point}: gradient evaluation: {error}"))?;
     let coefficients = evaluation
         .selected_mode
@@ -429,7 +408,7 @@ fn grade_point(
         .gradient
         .ok_or_else(|| format!("{point}: the gradient evaluation published no gradient"))?;
     let curvature = probe
-        .evaluate(theta, OuterSeedOrder::ValueGradientHessian)
+        .evaluate(theta, OuterEvalOrder::ValueGradientHessian)
         .map_err(|error| format!("{point}: curvature evaluation: {error}"))?;
     let hessian = curvature
         .hessian
@@ -537,10 +516,7 @@ fn column_resolved(grade: &HessianColumnGrade) -> bool {
 /// gam-custom-family grades those two.
 #[test]
 fn covariate_constant_slope_derivatives_differentiate_the_value_criterion_2930() {
-    super::initialize_cpu_fitting();
-    gam_runtime::test_support::install_diagnostic_logger();
-    #[cfg(target_os = "macos")]
-    gam_gpu::configure_global_policy(gam_gpu::GpuPolicy::Off);
+    super::install();
 
     let rows = 800;
     let data = minimal_dataset(rows, 0x2930_0000_0001);

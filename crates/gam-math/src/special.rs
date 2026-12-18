@@ -147,6 +147,8 @@ pub fn gauss_legendre(n: usize) -> (Vec<f64>, Vec<f64>) {
 /// The largest Gauss-Legendre rule that is kept.
 const KEPT_RULES: usize = 384;
 
+// A sum of two `DoubleDouble`s can lose digits under cancellation. A root's own correction shrinks what
+// that costs, and the weight is a sum of positive terms.
 fn build_gauss_legendre(n: usize) -> (Vec<f64>, Vec<f64>) {
     let (mut nodes, mut weights) = (vec![0.0; n], vec![0.0; n]);
     for i in 0..n.div_ceil(2) {
@@ -157,8 +159,8 @@ fn build_gauss_legendre(n: usize) -> (Vec<f64>, Vec<f64>) {
             (nodes[i], nodes[opposite]) = (-root.high, root.high);
         }
         let values = legendre_values(n, root);
-        let norm = (0..n).fold(DoubleDouble::from_f64(0.0), |sum, k| {
-            sum.add(DoubleDouble::from_f64((2 * k + 1) as f64).mul(values[k].mul(values[k])))
+        let norm = (0..n).fold(DoubleDouble::ZERO, |sum, k| {
+            sum + DoubleDouble::from_f64((2 * k + 1) as f64) * (values[k] * values[k])
         });
         weights[i] = 2.0 / norm.high;
         weights[opposite] = weights[i];
@@ -172,12 +174,9 @@ fn legendre_values(n: usize, x: DoubleDouble) -> Vec<DoubleDouble> {
     values.extend([DoubleDouble::from_f64(1.0), x]);
     for j in 1..n {
         let degree = j as f64;
-        let next = DoubleDouble::from_f64(2.0 * degree + 1.0)
-            .mul(x)
-            .mul(values[j])
-            .sub(DoubleDouble::from_f64(degree).mul(values[j - 1]))
-            .div(DoubleDouble::from_f64(degree + 1.0));
-        values.push(next);
+        let rising = DoubleDouble::from_f64(2.0 * degree + 1.0) * x * values[j];
+        let falling = DoubleDouble::from_f64(degree) * values[j - 1];
+        values.push((rising - falling) / DoubleDouble::from_f64(degree + 1.0));
     }
     values
 }
@@ -193,14 +192,13 @@ fn legendre_root(n: usize, guess: f64) -> DoubleDouble {
     let mut last_step = f64::INFINITY;
     loop {
         let values = legendre_values(n, root);
-        let slope = DoubleDouble::from_f64(n as f64)
-            .mul(root.mul(values[n]).sub(values[n - 1]))
-            .div(root.mul(root).sub(DoubleDouble::from_f64(1.0)));
-        let step = values[n].div(slope);
+        let slope = DoubleDouble::from_f64(n as f64) * (root * values[n] - values[n - 1])
+            / (root * root - DoubleDouble::from_f64(1.0));
+        let step = values[n] / slope;
         if !(step.high.abs() < last_step) {
             return root;
         }
-        root = root.sub(step);
+        root = root - step;
         last_step = step.high.abs();
     }
 }

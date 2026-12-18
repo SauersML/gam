@@ -41,18 +41,16 @@ fn build_state<'a>(
     let offset = Array1::<f64>::zeros(y.len());
     let specs: Vec<_> = penalties.iter().cloned().map(PenaltySpec::Dense).collect();
     let null_dims = vec![1; specs.len()];
-    let (canonical, _) =
+    let canonical =
         gam_terms::construction::canonicalize_penalty_specs(&specs, &null_dims, p, "test")
             .expect("canonical penalties");
-    RemlState::newwith_offset(
+    RemlState::new(
         y.view(),
         x.clone(),
         w.view(),
         offset.view(),
         canonical,
-        p,
-        cfg,
-        Some(null_dims),
+        cfg.clone(),
         constraints,
     )
     .expect("a state")
@@ -439,15 +437,13 @@ fn check_a_response_shift_the_model_explains(n: usize) {
     let criterion = |y: &Array1<f64>, offset: &Array1<f64>, rho: f64| {
         let p = x.ncols();
         let penalty = gam_terms::construction::CanonicalPenalty::from_dense_root(root.clone(), p);
-        let state = RemlState::newwith_offset(
+        let state = RemlState::new(
             y.view(),
             x.clone(),
             w.view(),
             offset.view(),
             vec![penalty],
-            p,
-            &cfg,
-            Some(vec![2]),
+            cfg.clone(),
             None,
         )
         .expect("state");
