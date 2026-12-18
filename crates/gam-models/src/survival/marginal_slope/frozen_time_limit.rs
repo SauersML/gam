@@ -787,7 +787,7 @@ pub(crate) fn frozen_time_identification(
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::test_support::skewed_latent_law;
+    use super::super::test_support::{rigid_family, skewed_latent_law};
     use super::*;
     use crate::custom_family::CustomFamily;
     use gam_problem::custom_family::CoefficientModeRefusal;
@@ -844,32 +844,17 @@ pub(super) mod tests {
         SurvivalMarginalSlopeFamily {
             jeffreys_armed: false,
             latent_law: law,
-            n: ROWS,
             event: Arc::new(Array1::from_shape_fn(ROWS, event)),
             weights: Arc::new(Array1::from_shape_fn(ROWS, weight)),
             z: Arc::new(Array1::from_shape_fn(ROWS, score).insert_axis(Axis(1))),
-            score_covariance: ScoreCovarianceField::pooled(
-                MarginalSlopeCovariance::diagonal(ndarray::array![1.0]).expect("a unit covariance"),
-            ),
-            gaussian_frailty_sd: None,
-            family_hyper: SurvivalMarginalSlopeFamilyHyperState::default(),
             derivative_guard: f64::MIN_POSITIVE,
             design_entry: time_design(|row, k| column(times(row).0, k)),
             design_exit: time_design(|row, k| column(times(row).1, k)),
             design_derivative_exit: time_design(|row, k| derivative(times(row).1, k)),
-            offset_entry: Arc::new(Array1::zeros(ROWS)),
-            offset_exit: Arc::new(Array1::zeros(ROWS)),
             derivative_offset_exit: Arc::new(Array1::zeros(ROWS)),
-            entry_at_origin: Arc::new(Array1::from_elem(ROWS, false)),
             marginal_design: DesignMatrix::from(marginal),
-            slope_layout: (DesignMatrix::from(Array2::ones((ROWS, 1)))).into(),
-            score_warp: None,
-            link_dev: None,
-            time_linear_constraints: None,
-            time_wiggle_knots: None,
-            time_wiggle_degree: None,
-            time_wiggle_ncols: 0,
-            intercept_warm_starts: None,
+            slope_layout: DesignMatrix::from(Array2::ones((ROWS, 1))).into(),
+            ..rigid_family(ROWS)
         }
     }
 

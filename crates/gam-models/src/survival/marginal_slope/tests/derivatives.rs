@@ -141,11 +141,9 @@ impl Frame {
         let log_frailty = (score_warp.is_none() && link_dev.is_none())
             .then_some(0.6_f64.ln() + by[LOG_FRAILTY]);
         let family = SurvivalMarginalSlopeFamily {
-            n: ROWS,
             event: Arc::new(array![1.0, 0.0, 1.0, 1.0, 0.0]),
             weights: Arc::new(array![1.0, 0.7, 1.3, 0.9, 1.1]),
             z: Arc::new(array![0.15, -0.8, 0.9, -0.3, 0.6].insert_axis(Axis(1))),
-            score_covariance: unit_score_covariance(),
             gaussian_frailty_sd: log_frailty.map(f64::exp),
             derivative_guard: 1e-8,
             design_entry: time_design(&entry),
@@ -159,18 +157,16 @@ impl Frame {
             slope_layout,
             score_warp,
             link_dev,
-            time_linear_constraints: None,
             time_wiggle_knots: wiggle.as_ref().map(|(knots, _)| knots.clone()),
             time_wiggle_degree: wiggle.as_ref().map(|&(_, degree)| degree),
             time_wiggle_ncols,
-            intercept_warm_starts: None,
-            jeffreys_armed: true,
             latent_law: self.declared_law.then(|| skewed_latent_law(ROWS)),
             family_hyper: SurvivalMarginalSlopeFamilyHyperState::new(
                 Some(Arc::new(chart)),
                 log_frailty,
             )
             .expect("hyperparameters of the family"),
+            ..rigid_family(ROWS)
         };
         Fit::new(
             family,
