@@ -747,9 +747,6 @@ pub(crate) fn duchon_operator_penalty_candidates(
     )?;
     // `D_q` already carries `Z`, the polynomial columns, the identifiability
     // transform and the chart amplitude; the exact penalty is given the same.
-    let kernel_nullspace = ops.kernel_nullspace_transform.as_ref().ok_or_else(|| {
-        BasisError::InvalidInput("Duchon collocation operators carry no constraint basis".into())
-    })?;
     let amplification = ops.kernel_amplification * ops.kernel_amplification;
     let quadrature = |factor: Array2<f64>, source: PenaltySource| {
         let quadratic = ConstructiveQuadratic::from_energy_factor(factor, "Duchon operator")?;
@@ -759,7 +756,7 @@ pub(crate) fn duchon_operator_penalty_candidates(
         Some(kernel) => {
             let [gram] = kernel.penalties(
                 centers,
-                kernel_nullspace,
+                &ops.kernel_nullspace_transform,
                 ops.polynomial_block_cols,
                 identifiability_transform,
             );
