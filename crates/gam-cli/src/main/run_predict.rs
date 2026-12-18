@@ -14,13 +14,6 @@ pub(crate) fn effective_predict_offset_columns<'a>(
     )
 }
 
-pub(crate) fn validate_level(level: f64) -> Result<(), String> {
-    if !(level.is_finite() && level > 0.0 && level < 1.0) {
-        return Err(format!("--level must be in (0,1), got {level}"));
-    }
-    Ok(())
-}
-
 /// `gam predict --conformal`: the full-conformal set on `--training-data`, or the split-conformal band
 /// calibrated on `--calibration`, at coverage `--level`.
 fn predict_conformal(
@@ -52,36 +45,19 @@ fn predict_conformal(
 }
 
 pub(crate) fn run_predict(args: PredictArgs) -> CliResult<()> {
-    validate_level(args.level)?;
-    // The observation band is priced at `--level` beside the posterior band, so
-    // it is an addition to `--uncertainty`, never a band of its own (and never
-    // a conformal band, which `--conformal` already is).
-    if args.observation_interval && !args.uncertainty {
-        return Err("--observation-interval requires --uncertainty: the observation \
-                    (prediction) band is published at --level beside the posterior band"
-            .to_string()
-            .into());
-    }
-    if args.observation_interval && args.conformal {
-        return Err("--observation-interval and --conformal are two different bands; \
-                    --conformal already publishes the conformal prediction set"
-            .to_string()
-            .into());
-    }
     if saved_model_kind(&args.model).as_deref() == Some(SAVED_RESPONSE_GEOMETRY_KIND) {
         return run_predict_response_geometry(&args);
     }
     let model = match Model::load(&args.model)? {
         Model::Formula(model) => model,
         Model::Multinomial(saved) => {
-            if args.conformal {
-                return Err("--conformal supports standard models only".to_string().into());
-            }
-            if args.observation_interval {
-                return Err("--observation-interval supports standard models only: a \
-                            multinomial prediction publishes no observation band"
-                    .to_string()
-                    .into());
+            for (given, option) in [
+                (args.conformal, "--conformal"),
+                (args.observation_interval, "--observation-interval"),
+            ] {
+                if given {
+                    return Err(format!("{option} does not apply to a multinomial model").into());
+                }
             }
             return run_predict_multinomial(&args, &saved);
         }

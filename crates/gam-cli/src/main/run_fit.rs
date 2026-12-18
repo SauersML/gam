@@ -91,7 +91,7 @@ pub(crate) fn refuse_swapped_arguments_and_missing_folder(
     if !formula.contains('~') && args.data.to_string_lossy().contains('~') {
         return Err("the data file comes first: gam fit DATA FORMULA --out MODEL".to_string());
     }
-    match args.out.as_deref().and_then(Path::parent) {
+    match args.out.parent() {
         Some(folder) if !folder.as_os_str().is_empty() && !folder.is_dir() => Err(format!(
             "the folder '{}' given in --out does not exist",
             folder.display()
@@ -111,10 +111,6 @@ pub(crate) fn run_fit(args: FitArgs) -> CliResult<()> {
         fit_config,
     } = resolve_fit_invocation(&args)?;
     refuse_swapped_arguments_and_missing_folder(&args, &formula)?;
-    let out = args
-        .out
-        .as_ref()
-        .ok_or("fit requires --out; refusing to run a training job that writes no model")?;
     let dataset = load_fit_dataset(&args.data, &formula, &fit_config)?;
     let model = Model::fit(&formula, &dataset, &fit_config)
         .map_err(|error| CliError::from(error).context("formula fit failed"))?;
@@ -128,8 +124,8 @@ pub(crate) fn run_fit(args: FitArgs) -> CliResult<()> {
             print_multinomial_fit_summary(model);
         }
     }
-    model.save(out)?;
-    cli_out!("saved model: {}", out.display());
+    model.save(&args.out)?;
+    cli_out!("saved model: {}", args.out.display());
     Ok(())
 }
 
@@ -167,14 +163,4 @@ fn print_fit_line(model: &SavedModel) -> CliResult<()> {
         );
     }
     Ok(())
-}
-
-pub(crate) fn validate_positive_optional_usize(
-    flag: &str,
-    value: Option<usize>,
-) -> Result<(), String> {
-    if matches!(value, Some(0)) {
-        return Err(format!("{flag} must be > 0"));
-    }
-    Ok::<(), _>(())
 }

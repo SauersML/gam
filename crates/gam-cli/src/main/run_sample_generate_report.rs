@@ -5,7 +5,6 @@ use gam::families::inference::summary_text::render_summary_text;
 use gam_predict::model_report::saved_model_report;
 
 pub(crate) fn run_sample(args: SampleArgs) -> CliResult<()> {
-    validate_positive_optional_usize("--samples", args.samples)?;
     let model = load_formula_model(&args.model, "sample")?;
     let ds = load_datasetwith_model_schema_for_diagnostics(&args.data, &model)?;
     let col_map = ds.column_map();

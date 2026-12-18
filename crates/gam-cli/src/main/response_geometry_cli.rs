@@ -11,7 +11,6 @@ use gam_predict::response_geometry::{
 use gam_problem::saved_model::write_saved_model;
 
 pub(crate) fn run_fit_response_geometry(args: &FitArgs, geometry: &str) -> CliResult<()> {
-    let out = args.out.as_deref().ok_or("fit requires --out")?;
     let document = fit_request_document(args)?;
     refuse_swapped_arguments_and_missing_folder(args, &document.formula)?;
     // The left side of the formula is only a label, so a column of the response takes its place.
@@ -39,8 +38,8 @@ pub(crate) fn run_fit_response_geometry(args: &FitArgs, geometry: &str) -> CliRe
     let notes = model.template().payload();
     print_inference_summary(&notes.inference_notes, &notes.informational_notes);
     cli_out!("{}", summary_text(&model));
-    write_saved_model(out, &model.to_saved_bytes()?)?;
-    cli_out!("saved model: {}", out.display());
+    write_saved_model(&args.out, &model.to_saved_bytes()?)?;
+    cli_out!("saved model: {}", args.out.display());
     Ok(())
 }
 
