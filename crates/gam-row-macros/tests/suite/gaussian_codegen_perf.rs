@@ -1,3 +1,4 @@
+use gam_math::paired_timing::{SpeedGate, paired_interleaved};
 use gam_row_macros::row_atom;
 
 row_atom! {
@@ -187,12 +188,99 @@ fn assert_matrix(got: [[f64; 2]; 2], want: [[f64; 2]; 2]) {
     }
 }
 
+/// One pass over every row, folded to a scalar the paired harness accumulates:
+/// each row perturbs the standardized residual by the nudge, so no row can be
+/// hoisted or merged across iterations, and the rows stay independent of one
+/// another as production's rows are.
+fn channels_pass(rows: &[Row], nudge: f64, evaluate: impl Fn(Row) -> Channels) -> f64 {
+    let mut fold = 0.0;
+    for row in rows {
+        let mut perturbed = *row;
+        perturbed.residual += nudge;
+        let (value, gradient, hessian) = evaluate(perturbed);
+        fold += value
+            + gradient.iter().sum::<f64>()
+            + hessian.iter().flat_map(|line| line.iter()).sum::<f64>();
+    }
+    fold
+}
+
+fn matrix_pass(rows: &[Row], nudge: f64, evaluate: impl Fn(Row) -> [[f64; 2]; 2]) -> f64 {
+    let mut fold = 0.0;
+    for row in rows {
+        let mut perturbed = *row;
+        perturbed.residual += nudge;
+        fold += evaluate(perturbed)
+            .iter()
+            .flat_map(|line| line.iter())
+            .sum::<f64>();
+    }
+    fold
+}
+
 #[test]
-fn generated_gaussian_matches_hand_932() {
+fn generated_gaussian_matches_and_beats_strongest_hand_932() {
     let rows = rows();
     for row in &rows {
         assert_channels(generated_order2(*row), hand_order2(*row));
         assert_matrix(generated_third(*row), hand_third(*row));
         assert_matrix(generated_fourth(*row), hand_fourth(*row));
     }
+
+    // Parity above runs in every build; the speed contract opens only in the
+    // release profile (`SpeedGate::open` documents why) and takes one paired,
+    // interleaved, order-randomised measurement per channel. Every channel is
+    // `faster`: the generated lowering must beat the strongest hand schedule
+    // of the same row. (This gate once kept a running minimum per arm over
+    // seven alternating rounds and asserted in the dev lane as well; it is
+    // now one of the derived population and measured by the one instrument.)
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let mut gate = SpeedGate::open("GAUSSIAN-JOINT-HAND-932");
+    let reps = 15usize;
+    let passes = 256usize;
+    for (channel, timing) in [
+        (
+            "order2",
+            paired_interleaved(
+                reps,
+                passes,
+                0x932_0_6A02,
+                |nudge| channels_pass(&rows, nudge, generated_order2),
+                |nudge| channels_pass(&rows, nudge, hand_order2),
+            ),
+        ),
+        (
+            "third",
+            paired_interleaved(
+                reps,
+                passes,
+                0x932_0_6A03,
+                |nudge| matrix_pass(&rows, nudge, generated_third),
+                |nudge| matrix_pass(&rows, nudge, hand_third),
+            ),
+        ),
+        (
+            "fourth",
+            paired_interleaved(
+                reps,
+                passes,
+                0x932_0_6A04,
+                |nudge| matrix_pass(&rows, nudge, generated_fourth),
+                |nudge| matrix_pass(&rows, nudge, hand_fourth),
+            ),
+        ),
+    ] {
+        // `ns/iter` is nanoseconds per PASS over `rows.len()` rows; the ratio
+        // the verdict rests on is unit-free. `median_ratio` is hand /
+        // generated, so above 1 means the generated kernel is faster.
+        gate.faster(
+            &format!("channel={channel} rows={}", rows.len()),
+            &timing,
+            "generated",
+            "strongest_hand",
+        );
+    }
+    gate.finish();
 }
