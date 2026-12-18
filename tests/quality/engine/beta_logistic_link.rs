@@ -116,7 +116,7 @@ fn beta_logistic_link_recovers_probabilities() {
 fn beta_logistic_parametric_fit_keeps_logit_scale_2902() {
     init_parallelism();
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("crates/gam-cli/tests/fixtures/bug_hunt_sas_link_cap_guard.csv");
+        .join("crates/gam-cli/tests/fixtures/learned_link_a.csv");
     let mut reader = csv::Reader::from_path(&path).expect("read the #2685 fixture");
     let headers: Vec<String> = reader
         .headers()

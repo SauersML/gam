@@ -124,12 +124,6 @@ fn validate_marginal_slope_link_parameters(
     context: &'static str,
 ) -> Result<(), WorkflowError> {
     let refuse = |refusal| WorkflowError::MarginalSlopeLink { context, refusal };
-    if linkspec.sas_init.is_some() {
-        return Err(refuse(MarginalSlopeLinkRefusal::ForeignParameter {
-            parameter: "sas_init",
-            requires: "sas",
-        }));
-    }
     if linkspec.beta_logistic_init.is_some() {
         return Err(refuse(MarginalSlopeLinkRefusal::ForeignParameter {
             parameter: "beta_logistic_init",

@@ -4002,7 +4002,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         // saddle, and this refusal carries the retry), or it declined, or the
         // refusal is not about curvature at all.
         // #2665: the escape below is the remedy for a point that is first-order
-        // stationary yet refused for curvature — exactly the SAS/mixture-link
+        // stationary yet refused for curvature — exactly the learned-link
         // failures, where `|Pg|` lands 1-10x BELOW its bound and only the
         // second-order conjunct refuses, on a MEASURED analytic Hessian with
         // `lambda_min ~ -1.6e3` against a `~1e-5` gradient floor.

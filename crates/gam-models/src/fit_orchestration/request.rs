@@ -413,7 +413,7 @@ pub struct FitConfig {
     pub family: Option<String>,
     /// Fixed size/overdispersion parameter for `family="negative-binomial"`.
     pub negative_binomial_theta: Option<f64>,
-    /// Link: "identity", "logit", "probit", "cloglog", "sas", "beta-logistic", or None.
+    /// Link: "identity", "logit", "probit", "cloglog", "beta-logistic", or None.
     pub link: Option<String>,
     /// Optional additive offset column for the primary linear predictor.
     pub offset_column: Option<String>,

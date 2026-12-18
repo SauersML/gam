@@ -171,7 +171,7 @@ impl HessianDerivativeProvider for GaussianDerivatives {
 /// where c is the first eta-derivative of the working curvature W(η),
 /// and vₖ = H⁻¹(Aₖβ̂) is the mode response.
 ///
-/// When the link is not canonical — probit, cloglog, SAS, mixture, or
+/// When the link is not canonical — probit, cloglog, mixture, or
 /// beta-logistic — `c_array` and `d_array` store the **observed-information**
 /// weight derivatives (c_obs, d_obs) that include residual-dependent
 /// corrections:

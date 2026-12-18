@@ -35,7 +35,7 @@ use gam_problem::types::{
 };
 use gam_solve::estimate::{
     FittedLinkState, UnifiedFitResult, saved_latent_cloglog_state_from_fit,
-    saved_mixture_state_from_fit, saved_sas_state_from_fit,
+    saved_mixture_state_from_fit, saved_beta_logistic_state_from_fit,
 };
 use gam_terms::inference::formula_dsl::{
     parse_formula, parse_surv_interval_response, parse_surv_response,
@@ -160,7 +160,6 @@ fn fitted_inverse_link(state: &FittedLinkState) -> Option<InverseLink> {
         FittedLinkState::Standard(Some(link)) => Some(InverseLink::Standard(*link)),
         FittedLinkState::Standard(None) => None,
         FittedLinkState::LatentCLogLog { state } => Some(InverseLink::LatentCLogLog(*state)),
-        FittedLinkState::Sas { state, .. } => Some(InverseLink::Sas(*state)),
         FittedLinkState::BetaLogistic { state, .. } => Some(InverseLink::BetaLogistic(*state)),
         FittedLinkState::Mixture { state, .. } => Some(InverseLink::Mixture(state.clone())),
     }
@@ -494,7 +493,7 @@ pub fn assemble_standard_payload(
             link: StandardLink::try_from(family.link_function()).ok(),
             latent_cloglog_state,
             mixture_state: saved_mixture_state_from_fit(&fit),
-            sas_state: saved_sas_state_from_fit(&fit),
+            beta_logistic_state: saved_beta_logistic_state_from_fit(&fit),
         },
         family_label,
     );
@@ -531,7 +530,7 @@ pub fn assemble_residual_cascade_payload(
             link: None,
             latent_cloglog_state: None,
             mixture_state: None,
-            sas_state: None,
+            beta_logistic_state: None,
         },
         "gaussian".to_string(),
     );

@@ -95,9 +95,9 @@ pub(crate) fn optimize_external_design_with_specs(
     let x_fit = conditioning.apply_to_design(&x);
     let mut constraints =
         conditioning.transform_linear_constraints_to_internal(opts.fit.linear_constraints.clone());
-    let (mut cfg, sas_link) = resolved_external_config(opts)?;
+    let (mut cfg, beta_logistic) = resolved_external_config(opts)?;
     reject_prefit_unidentifiable_unpenalized_space(w, p, &canonical)?;
-    let shape = ShapeSearch::of(opts, sas_link, &cfg, y, offset, w)?;
+    let shape = ShapeSearch::of(opts, beta_logistic, &cfg, y, offset, w)?;
     if let Some(shape) = &shape {
         cfg = shape.config_at(&cfg, ArrayView1::from(&shape.start()))?;
     }
@@ -446,7 +446,7 @@ pub(crate) fn optimize_external_design_with_specs(
     drop(memory);
 
     let standard_deviation = dispersion.response.phi().sqrt();
-    // The shape of a blended, SAS or beta-logistic link is fitted too, and the likelihood belongs
+    // The shape of a blended or beta-logistic link is fitted too, and the likelihood belongs
     // to the fitted one.
     let mut likelihood = accepted.likelihood.clone();
     likelihood.spec.link = cfg.link_kind.clone();

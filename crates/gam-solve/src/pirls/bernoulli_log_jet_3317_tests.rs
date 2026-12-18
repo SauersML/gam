@@ -234,23 +234,14 @@ pub(super) fn bernoulli_ratio_tower(link: &InverseLink, eta: f64, y: f64, scale:
 
 #[test]
 fn observed_information_matches_the_ratio_tower_3317() {
-    use gam_problem::{LinkComponent, MixtureLinkState, SasLinkState};
+    use gam_problem::{BetaLogisticState, LinkComponent, MixtureLinkState};
     use ndarray::array;
 
     // Away from underflow the ratio tower is a correct evaluation of the same
     // derivatives, so the two must agree to the tower's error model on every
     // link, including the flexible ones that go through the generic
     // construction.
-    let sas = SasLinkState {
-        epsilon: -0.3,
-        log_delta: 0.25,
-        delta: 0.25_f64.exp(),
-    };
-    let beta_logistic = SasLinkState {
-        epsilon: 0.35,
-        log_delta: 0.6,
-        delta: 0.6_f64.exp(),
-    };
+    let beta_logistic = BetaLogisticState { epsilon: 0.35, log_delta: 0.6 };
     let mixture = MixtureLinkState {
         components: vec![LinkComponent::CLogLog, LinkComponent::Probit],
         rho: array![0.4],
@@ -262,7 +253,6 @@ fn observed_information_matches_the_ratio_tower_3317() {
         InverseLink::Standard(StandardLink::Cauchit),
         InverseLink::Standard(StandardLink::CLogLog),
         InverseLink::Standard(StandardLink::LogLog),
-        InverseLink::Sas(sas),
         InverseLink::BetaLogistic(beta_logistic),
         InverseLink::Mixture(mixture),
         InverseLink::LatentCLogLog(
@@ -311,16 +301,11 @@ fn observed_information_matches_the_ratio_tower_3317() {
     assert!(failures.is_empty(), "#3317:\n  {}", failures.join("\n  "));
 }
 
-/// Far out in a tail the flexible links' own probability underflows, and a
+/// Far out in a tail the beta-logistic link's own probability underflows, and a
 /// quotient by it is `0/0`, while the derivatives of its logarithm stay of
-/// ordinary size. The beta-logistic side behaves as `C·e^{−b·x}`, so its log has
-/// slope `−b·s`; the SAS side is `Φ(−z)`, `z = sinh(δ·asinh(η) + ε)`, whose log has
-/// slope `−z′·(z + 1/z − 2/z³ + …)`.
+/// ordinary size. The side behaves as `C·e^{−b·x}`, so its log has slope `−b·s`.
 #[test]
-fn flexible_links_have_information_where_their_tail_underflows() {
-    use gam_problem::SasLinkState;
-
-    let state = |epsilon: f64, log_delta: f64| SasLinkState { epsilon, log_delta, delta: log_delta.exp() };
+fn a_beta_logistic_link_has_information_where_its_tail_underflows() {
     let relative = |got: f64, want: f64| (got / want - 1.0).abs();
     let log_jet = |link: &InverseLink, eta: f64, side: BernoulliSide| {
         bernoulli_log_jet6_for_inverse_link(link, eta, side).expect("log jets")
@@ -330,7 +315,10 @@ fn flexible_links_have_information_where_their_tail_underflows() {
     let (a, b) = ((log_shape - epsilon).exp(), (log_shape + epsilon).exp());
     let trigamma = gam_math::special::trigamma;
     let scale = ((trigamma(a) + trigamma(b)) / (2.0 * trigamma(1.0))).sqrt();
-    let beta_logistic = InverseLink::BetaLogistic(state(epsilon, log_shape));
+    let beta_logistic = InverseLink::BetaLogistic(gam_problem::BetaLogisticState {
+        epsilon,
+        log_delta: log_shape,
+    });
     let upper = log_jet(&beta_logistic, 763.9829375030872, BernoulliSide::Failure);
     let lower = log_jet(&beta_logistic, -763.9829375030872, BernoulliSide::Success);
     assert!(relative(upper[0], -b * scale) < 1e-11, "upper slope {}", upper[0]);
@@ -339,21 +327,11 @@ fn flexible_links_have_information_where_their_tail_underflows() {
         assert!(bend.abs() < 1e-9, "a linear log-probability has no bend, got {bend}");
     }
 
-    let sas = InverseLink::Sas(state(0.2, 0.3));
-    let eta = 60.0_f64;
-    let latent = 0.3_f64.exp() * eta.asinh() + 0.2;
-    let z = latent.sinh();
-    let slope = latent.cosh() * 0.3_f64.exp() / eta.hypot(1.0);
-    let complement = log_jet(&sas, eta, BernoulliSide::Failure);
-    assert_eq!(gam_math::probability::normal_cdf(-z), 0.0, "z = {z} is past the underflow");
-    let mills = z + 1.0 / z - 2.0 / z.powi(3);
-    assert!(relative(complement[0], -slope * mills) < 1e-9, "SAS slope {}", complement[0]);
-
-    for (link, eta) in [(&beta_logistic, 763.9829375030872), (&sas, eta)] {
-        for y in [0.0, 0.4, 1.0] {
-            let information = bernoulli_observed_information_jet(link, eta, y, 1.0, 2.0).expect("information");
-            assert!(information.iter().all(|value| value.is_finite()), "y={y}: {information:?}");
-        }
+    for y in [0.0, 0.4, 1.0] {
+        let information =
+            bernoulli_observed_information_jet(&beta_logistic, 763.9829375030872, y, 1.0, 2.0)
+                .expect("information");
+        assert!(information.iter().all(|value| value.is_finite()), "y={y}: {information:?}");
     }
 }
 
@@ -409,15 +387,10 @@ fn latent_cloglog_binomial_takes_the_observed_information_3802() {
 #[test]
 fn the_derivatives_of_the_information_hold_on_the_wrong_side() {
     let probit = InverseLink::Standard(StandardLink::Probit);
-    let sas = InverseLink::Sas(gam_problem::SasLinkState {
-        epsilon: 0.3,
-        log_delta: 0.25,
-        delta: 0.25_f64.exp(),
-    });
-    for (link, eta) in [(&probit, 15.0), (&probit, 38.0), (&sas, 200.0), (&sas, 764.0)] {
+    for eta in [15.0, 38.0] {
         for (y, eta) in [(0.0, eta), (1.0, -eta)] {
             let information = |at: f64| {
-                bernoulli_observed_information_jet(link, at, y, 1.0, 1.0).expect("a jet")
+                bernoulli_observed_information_jet(&probit, at, y, 1.0, 1.0).expect("a jet")
             };
             let h = 1e-5 * f64::abs(eta);
             let (here, after, before) =
@@ -426,7 +399,7 @@ fn the_derivatives_of_the_information_hold_on_the_wrong_side() {
                 let quotient = (after[k - 1] - before[k - 1]) / (2.0 * h);
                 assert!(
                     (here[k] - quotient).abs() <= 1e-5 * quotient.abs(),
-                    "{link:?} y={y} eta={eta} order {k}: {:e} against {quotient:e}",
+                    "y={y} eta={eta} order {k}: {:e} against {quotient:e}",
                     here[k]
                 );
             }

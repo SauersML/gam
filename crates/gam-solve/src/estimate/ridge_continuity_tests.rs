@@ -140,7 +140,7 @@ fn hessian_identity_sweep(
     .expect("outer REML state builds");
     state.set_link_states(
         cfg.link_kind.mixture_state().cloned(),
-        cfg.link_kind.sas_state().copied(),
+        cfg.link_kind.beta_logistic_state().copied(),
     );
 
     // A wide sweep, not a local ladder: the identity has to hold over the whole

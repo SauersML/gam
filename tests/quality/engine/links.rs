@@ -1,10 +1,9 @@
-//! The sinh-arcsinh, beta-logistic and mixture links equal their definitions, with
+//! The beta-logistic and mixture links equal their definitions, with
 //! three derivatives. Jets differentiate the definitions, so none of the links' own
 //! algebra enters the reference.
 
 use gam::mixture_link::{
-    InverseLinkJet, beta_logistic_inverse_link_jet, mixture_inverse_link_jet, sas_inverse_link_jet,
-    state_fromspec,
+    InverseLinkJet, beta_logistic_inverse_link_jet, mixture_inverse_link_jet, state_fromspec,
 };
 use gam::types::{LinkComponent, MixtureLinkSpec};
 use gam_math::jet_tower::Tower4;
@@ -38,33 +37,6 @@ fn assert_link(what: &str, link: InverseLinkJet, truth: &Jet) {
             (got - want).abs() <= 1e-10 * (1.0 + want.abs()),
             "{what}, derivative {order}: {got} for {want}"
         );
-    }
-}
-
-/// Φ(sinh(δ asinh η + ε)).
-#[test]
-fn sinh_arcsinh_link_equals_its_definition() {
-    for epsilon in [-0.5, 0.0, 0.5] {
-        for log_delta in [-1.0_f64, 0.0, 1.0] {
-            for eta in predictors() {
-                let r = 1.0 / (1.0 + eta * eta).sqrt();
-                let latent = Jet::variable(eta, 0)
-                    .compose_unary([
-                        eta.asinh(),
-                        r,
-                        -eta * r.powi(3),
-                        (2.0 * eta * eta - 1.0) * r.powi(5),
-                        eta * (9.0 - 6.0 * eta * eta) * r.powi(7),
-                    ])
-                    .scale(log_delta.exp())
-                    .add(&Jet::constant(epsilon));
-                let falling = latent.scale(-1.0).exp().scale(-1.0);
-                let truth = normal(&latent.exp().add(&falling).scale(0.5));
-                let link = sas_inverse_link_jet(eta, epsilon, log_delta).expect("a finite value");
-                let what = format!("epsilon {epsilon}, log delta {log_delta}, eta {eta}");
-                assert_link(&what, link, &truth);
-            }
-        }
     }
 }
 

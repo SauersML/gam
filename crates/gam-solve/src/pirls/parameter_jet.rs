@@ -128,8 +128,7 @@ impl ParameterColumns {
 /// `w = h₁²/V`, primes in `μ`. Every derivative of `μ` is held over `V` and `ℓ⁽ᵏ⁾` times `Vᵏ`,
 /// which is a polynomial in `μ` and `1 − μ`. The partials are then products without a division, and
 /// those of a row that the link predicts with near certainty tend to zero. Written with
-/// powers of `1/V` they are `0/0` from `V ≈ 1e-81` on, which a SAS link reaches at a probit
-/// argument of 19.
+/// powers of `1/V` they are `0/0` from `V ≈ 1e-81` on.
 #[derive(Clone, Debug)]
 pub(crate) struct BinomialLinkRow {
     /// `V` and `∂V/∂μ = 1 − 2μ`.
@@ -318,15 +317,17 @@ pub(crate) fn negbin_start_theta(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mixture_link::{sas_inverse_link_jetwith_param_partials, sas_link_complement};
+    use crate::mixture_link::{
+        beta_logistic_inverse_link_jetwith_param_partials, beta_logistic_link_complement,
+    };
 
-    /// The row of a SAS link at `(ε, ln δ, η)`, and its log-likelihood.
-    fn sas_row(
+    /// The row of a beta-logistic link at `(ε, ln δ, η)`, and its log-likelihood.
+    fn learned_row(
         y: f64,
         [epsilon, log_delta, eta]: [f64; 3],
     ) -> Result<(Option<BinomialLinkRow>, f64), EstimationError> {
-        let jets = sas_inverse_link_jetwith_param_partials(eta, epsilon, log_delta)?;
-        let complement = sas_link_complement(eta, epsilon, log_delta, jets.jet.mu);
+        let jets = beta_logistic_inverse_link_jetwith_param_partials(eta, log_delta, epsilon);
+        let complement = beta_logistic_link_complement(eta, log_delta, epsilon);
         let part = |share: f64, p: f64| if share > 0.0 { share * p.ln() } else { 0.0 };
         let row = BinomialLinkRow::at(
             0,
@@ -342,17 +343,17 @@ mod tests {
 
     /// Every partial against a difference of one order less, down to the log-likelihood. The
     /// priced weight has its value from the working weight that the solve reads.
-    /// The last two links predict a success, or a failure, with probability 1e-89. There the
+    /// The last two points predict a success, or a failure, with a probability near 1e-80. There the
     /// partials are small differences of large terms, and a shorter step measures their rounding.
     #[test]
     fn a_learned_link_row_matches_differences_up_to_certainty() {
         const STEP: f64 = 1e-3;
-        for point in [[-0.23, 0.17, 0.41], [-3.7, 0.2, 0.1], [3.7, 0.2, 0.1]] {
+        for point in [[-0.23, 0.17, 0.41], [0.2, 0.1, -210.0], [-0.2, 0.1, 210.0]] {
             for y in [0.0, 0.3, 1.0] {
                 let at = |axis: usize, step: f64| {
                     let mut moved = point;
                     moved[axis] += step;
-                    let (row, value) = sas_row(y, moved).expect("a possible response");
+                    let (row, value) = learned_row(y, moved).expect("a possible response");
                     (row.expect("a row with partials"), value)
                 };
                 let slope = |axis: usize, of: &dyn Fn(&(BinomialLinkRow, f64)) -> f64| {
@@ -363,12 +364,8 @@ mod tests {
                         let mut moved = point;
                         moved[axis] += step;
                         let [epsilon, log_delta, eta] = moved;
-                        let spec = gam_problem::SasLinkSpec {
-                            initial_epsilon: epsilon,
-                            initial_log_delta: log_delta,
-                        };
-                        let link = gam_problem::InverseLink::Sas(
-                            crate::mixture_link::state_from_sasspec(spec).expect("a SAS state"),
+                        let link = gam_problem::InverseLink::BetaLogistic(
+                            gam_problem::BetaLogisticState { epsilon, log_delta },
                         );
                         crate::mixture_link::fisher_weight_jet5_for_inverse_link(&link, eta)
                             .expect("a weight")
@@ -406,14 +403,14 @@ mod tests {
 
     #[test]
     fn a_certain_response_has_no_partials_and_an_impossible_one_is_refused() {
-        for (epsilon, certain) in [(6.0, 1.0), (-6.0, 0.0)] {
-            let (row, _) = sas_row(certain, [epsilon, 0.2, 0.1]).expect("the certain response");
+        for (eta, certain) in [(1000.0, 1.0), (-1000.0, 0.0)] {
+            let (row, _) = learned_row(certain, [0.2, 0.1, eta]).expect("the certain response");
             assert!(row.is_none());
             for y in [1.0 - certain, 0.5] {
-                let refused = sas_row(y, [epsilon, 0.2, 0.1]);
+                let refused = learned_row(y, [0.2, 0.1, eta]);
                 assert!(
                     matches!(refused, Err(EstimationError::PirlsRowGeometryUnrepresentable { .. })),
-                    "response {y} at ε = {epsilon}: {refused:?}"
+                    "response {y} at η = {eta}: {refused:?}"
                 );
             }
         }

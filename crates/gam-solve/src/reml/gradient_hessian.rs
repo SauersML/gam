@@ -207,15 +207,10 @@ impl<'a> RemlState<'a> {
 
     /// The inverse link at the current link state.
     pub(crate) fn runtime_inverse_link(&self) -> InverseLink {
-        let link_function = self.config.link_function();
         if let Some(state) = self.runtime_mixture_link_state.clone() {
             InverseLink::Mixture(state)
-        } else if let Some(state) = self.runtime_sas_link_state {
-            if matches!(link_function, LinkFunction::BetaLogistic) {
-                InverseLink::BetaLogistic(state)
-            } else {
-                InverseLink::Sas(state)
-            }
+        } else if let Some(state) = self.runtime_beta_logistic_state {
+            InverseLink::BetaLogistic(state)
         } else {
             self.config.link_kind.clone()
         }
@@ -283,15 +278,15 @@ impl<'a> RemlState<'a> {
     pub(crate) fn set_link_states(
         &mut self,
         mixture_link_state: Option<gam_problem::MixtureLinkState>,
-        sas_link_state: Option<SasLinkState>,
+        beta_logistic_state: Option<BetaLogisticState>,
     ) {
         let changed = self.runtime_mixture_link_state != mixture_link_state
-            || self.runtime_sas_link_state != sas_link_state;
+            || self.runtime_beta_logistic_state != beta_logistic_state;
         if !changed {
             return;
         }
         self.runtime_mixture_link_state = mixture_link_state;
-        self.runtime_sas_link_state = sas_link_state;
+        self.runtime_beta_logistic_state = beta_logistic_state;
         self.invalidate_link_dependent_state();
     }
 
@@ -830,7 +825,7 @@ impl<'a> RemlState<'a> {
             sparse_penalty_block_count_from_canonical(canonical_penalties.as_ref(), p)?;
 
         let runtime_mixture_link_state = config.link_kind.mixture_state().cloned();
-        let runtime_sas_link_state = config.link_kind.sas_state().copied();
+        let runtime_beta_logistic_state = config.link_kind.beta_logistic_state().copied();
         let pirls_cache_budget = pirls_cache_byte_budget(&x);
 
         Ok(Self {
@@ -844,7 +839,7 @@ impl<'a> RemlState<'a> {
             p,
             config,
             runtime_mixture_link_state,
-            runtime_sas_link_state,
+            runtime_beta_logistic_state,
             nullspace_dims,
             coefficient_lower_bounds,
             linear_constraints,
@@ -1628,7 +1623,7 @@ impl<'a> RemlState<'a> {
                 bits(&self.frozen_dispersion_phi),
             ],
             mixture_link: self.runtime_mixture_link_state.clone(),
-            sas_link: self.runtime_sas_link_state,
+            beta_logistic: self.runtime_beta_logistic_state,
             student_t: match self.config.likelihood.student_t_parameters() {
                 Some(Ok((sigma, nu))) => Some((sigma.to_bits(), nu.to_bits())),
                 _ => None,

@@ -610,7 +610,6 @@ fn prefit_binomial_separation_supported_link(link: &InverseLink) -> bool {
         link,
         InverseLink::Standard(StandardLink::Logit | StandardLink::Probit | StandardLink::CLogLog)
             | InverseLink::LatentCLogLog(_)
-            | InverseLink::Sas(_)
             | InverseLink::BetaLogistic(_)
             | InverseLink::Mixture(_)
     )
@@ -628,7 +627,7 @@ fn prefit_binomial_separation_supported_link(link: &InverseLink) -> bool {
 /// never of whether a flat-prior solve happened to certify.
 ///
 /// The certificate stays a refusal only where the prior cannot be armed: an
-/// optimized SAS or mixture link appends link-parameter outer coordinates
+/// optimized beta-logistic or mixture link appends link-parameter outer coordinates
 /// that the Firth outer derivative does not define (#2654).
 pub(crate) fn arm_jeffreys_on_prefit_binomial_separation(
     cfg: &mut RemlConfig,
@@ -644,7 +643,7 @@ pub(crate) fn arm_jeffreys_on_prefit_binomial_separation(
     let Some(evidence) = refusal.separation_arming_evidence() else {
         return Err(refusal);
     };
-    if !opts.family.supports_firth() || opts.fit.optimize_sas || opts.fit.optimize_mixture {
+    if !opts.family.supports_firth() || opts.fit.optimize_beta_logistic || opts.fit.optimize_mixture {
         return Err(refusal);
     }
     cfg.firth_bias_reduction = true;
