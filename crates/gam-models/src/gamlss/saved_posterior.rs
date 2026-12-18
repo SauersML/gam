@@ -6,11 +6,9 @@ use crate::inference::model::{
     FittedEstimator, FittedModel, PredictModelClass, gaussian_location_scale_saved_response_scale,
     gaussian_location_scale_saved_sigma_floor,
 };
+use crate::saved_prior::SavedPrior;
 use crate::survival::predict::resolve_termspec_for_prediction;
-use crate::wiggle::canonical_wiggle_function_penalties;
-use gam_problem::BlockRole;
 use gam_runtime::resource::ResourcePolicy;
-use gam_terms::smooth::{BlockwisePenalty, weighted_blockwise_penalty_sum};
 use std::collections::HashMap;
 
 /// The rows a saved model was fitted to.
@@ -32,13 +30,13 @@ enum Family {
     Dispersion(DispersionGlmLocationScaleFamily),
 }
 
-/// `log p(y | β) − ½ βᵀSβ` in the saved coefficients: those of the location, of the log scale (or
-/// log precision) and of the link wiggle, in this order.
+/// The log likelihood and the prior of a fit in its saved coefficients: those of the location, of
+/// the log scale (or log precision) and of the link wiggle, in this order.
 pub struct LocationScalePosterior {
     family: Family,
     designs: [SharedDesign; 2],
     offsets: [Array1<f64>; 2],
-    penalty: Array2<f64>,
+    prior: SavedPrior,
 }
 
 impl LocationScalePosterior {
@@ -50,17 +48,6 @@ impl LocationScalePosterior {
             return Err("an expectile fit has no likelihood of its own".to_string());
         }
         let class = model.predict_model_class();
-        // A Gaussian fit solves for `y/s`. Its coefficients and its scale are saved in the units
-        // of `y`, its smoothing parameters are not.
-        let scale = match class {
-            PredictModelClass::GaussianLocationScale => {
-                gaussian_location_scale_saved_response_scale(model.payload())
-                    .map_err(|error| error.to_string())?
-            }
-            PredictModelClass::BinomialLocationScale
-            | PredictModelClass::DispersionLocationScale => 1.0,
-            class => return Err(format!("{class:?} is no location-scale fit")),
-        };
         let warp = model.saved_link_wiggle().map_err(|error| error.to_string())?;
 
         let policy = ResourcePolicy::default_library();
@@ -76,49 +63,23 @@ impl LocationScalePosterior {
                 .compose_offset(offset.view(), label)
                 .map_err(|error| error.to_string())?;
             let columns = design.design.try_to_dense_arc_with_policy(label, &policy)?;
-            Ok::<_, String>((columns, offset, design.penalties))
+            Ok::<_, String>((columns, offset))
         };
-        let (location, location_offset, location_penalties) =
+        let (location, location_offset) =
             design(&model.resolved_termspec, "resolved_termspec", &rows.offset)?;
-        let (log_scale, log_scale_offset, log_scale_penalties) =
+        let (log_scale, log_scale_offset) =
             design(&model.resolved_termspec_noise, "resolved_termspec_noise", &rows.offset_noise)?;
 
-        let mut blocks = vec![
-            (location.ncols(), location_penalties, scale.powi(-2)),
-            (log_scale.ncols(), log_scale_penalties, 1.0),
-        ];
-        let knots = match &warp {
-            None => None,
-            Some(warp) => {
-                let metadata = model
-                    .linkwiggle_penalty_metadata
-                    .as_ref()
-                    .ok_or("the saved link wiggle has no record of its penalties; refit")?;
-                let knots = Array1::from_vec(warp.knots.clone());
-                let penalties = canonical_wiggle_function_penalties(
-                    &(&knots / scale),
-                    warp.degree,
-                    &metadata.derivative_orders,
-                    metadata.double_penalty,
-                )?;
-                if penalties.metadata != *metadata {
-                    return Err(format!(
-                        "the saved link wiggle has the penalties {:?}, but its knots and orders \
-                         give {:?}; refit the model",
-                        metadata.blocks, penalties.metadata.blocks
-                    ));
-                }
-                let width = warp.beta.len();
-                let penalties = penalties
-                    .matrices
-                    .into_iter()
-                    .map(|matrix| BlockwisePenalty::new(0..width, matrix))
-                    .collect();
-                blocks.push((width, penalties, scale.powi(-2)));
-                Some((knots, warp.degree))
-            }
-        };
-        let penalty = penalty_of_blocks(fit, blocks)?;
+        let width = location.ncols()
+            + log_scale.ncols()
+            + warp.as_ref().map_or(0, |warp| warp.beta.len());
+        if fit.beta.len() != width {
+            return Err(format!(
+                "the saved fit has {} coefficients, its rebuilt designs {width}",
+                fit.beta.len()
+            ));
+        }
+        let knots = warp.map(|warp| (Array1::from_vec(warp.knots), warp.degree));
 
         let (y, weights) = (rows.response, rows.prior_weights);
         let family = if class == PredictModelClass::DispersionLocationScale {
@@ -132,6 +93,8 @@ impl LocationScalePosterior {
                 jeffreys_armed: false,
             })
         } else if class == PredictModelClass::GaussianLocationScale {
+            let scale = gaussian_location_scale_saved_response_scale(model.payload())
+                .map_err(|error| error.to_string())?;
             let floor = gaussian_location_scale_saved_sigma_floor(model.payload())
                 .map_err(|error| error.to_string())?;
             let sigma_floor = scale * floor;
@@ -159,7 +122,7 @@ impl LocationScalePosterior {
                     })
                 }
             }
-        } else {
+        } else if class == PredictModelClass::BinomialLocationScale {
             let link_kind = model
                 .resolved_inverse_link()
                 .map_err(|error| error.to_string())?
@@ -188,12 +151,14 @@ impl LocationScalePosterior {
                     })
                 }
             }
+        } else {
+            return Err(format!("{class:?} is no location-scale fit"));
         };
         let posterior = Self {
             family,
             designs: [location, log_scale].map(SharedDesign::new),
             offsets: [location_offset, log_scale_offset],
-            penalty,
+            prior: SavedPrior::of_fit(fit)?,
         };
         // A sampler only learns that a point has no density. Why the fitted one has none is said
         // here.
@@ -205,21 +170,11 @@ impl LocationScalePosterior {
 
     /// The log density at `beta` up to a constant, with its gradient. `None` where there is none.
     pub fn log_density(&self, beta: &Array1<f64>, gradient: &mut Array1<f64>) -> Option<f64> {
-        let (value, score) = self.log_likelihood(beta).ok()?;
-        let pull = self.penalty.dot(beta);
-        gradient.assign(&(score - &pull));
-        let value = value - 0.5 * beta.dot(&pull);
-        (value.is_finite() && gradient.iter().all(|slope| slope.is_finite())).then_some(value)
+        let likelihood = self.log_likelihood(beta).ok()?;
+        self.prior.log_posterior(beta, likelihood, gradient)
     }
 
     fn log_likelihood(&self, beta: &Array1<f64>) -> Result<(f64, Array1<f64>), String> {
-        if beta.len() != self.penalty.nrows() {
-            return Err(format!(
-                "{} coefficients for a posterior of {}",
-                beta.len(),
-                self.penalty.nrows()
-            ));
-        }
         let [location, log_scale] = &self.designs;
         let (first, rest) = beta.view().split_at(Axis(0), location.matrix().ncols());
         let (second, warp) = rest.split_at(Axis(0), log_scale.matrix().ncols());
@@ -271,58 +226,13 @@ impl LocationScalePosterior {
     }
 }
 
-/// `S = Σ λ S_k` over the fit's blocks, each given by its width, its penalties and the factor from
-/// its smoothing parameters to the units of its saved coefficients.
-fn penalty_of_blocks(
-    fit: &UnifiedFitResult,
-    blocks: Vec<(usize, Vec<BlockwisePenalty>, f64)>,
-) -> Result<Array2<f64>, String> {
-    let width = blocks.iter().map(|block| block.0).sum::<usize>();
-    if fit.blocks.len() != blocks.len() || fit.beta.len() != width {
-        return Err(format!(
-            "the saved fit has {} coefficients in {} blocks, its rebuilt designs {width} in {}",
-            fit.beta.len(),
-            fit.blocks.len(),
-            blocks.len()
-        ));
-    }
-    let mut penalty = Array2::zeros((width, width));
-    let mut start = 0;
-    for (index, (saved, (columns, penalties, units))) in fit.blocks.iter().zip(blocks).enumerate() {
-        if saved.beta.len() != columns
-            || saved.lambdas.len() != penalties.len()
-            || (saved.role == BlockRole::Scale) != (index == 1)
-        {
-            return Err(format!(
-                "the saved {:?} block has {} coefficients and {} smoothing parameters, its rebuilt \
-                 design {columns} and {}",
-                saved.role,
-                saved.beta.len(),
-                saved.lambdas.len(),
-                penalties.len()
-            ));
-        }
-        let strengths = saved.lambdas.mapv(|strength| strength * units).to_vec();
-        let block = weighted_blockwise_penalty_sum(&penalties, &strengths, columns);
-        let range = start..start + columns;
-        // The wiggle's penalties are matrix products, symmetric up to their rounding.
-        penalty
-            .slice_mut(s![range.clone(), range])
-            .assign(&((&block + &block.t()) / 2.0));
-        start += columns;
-    }
-    Ok(penalty)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fit_orchestration::{FitConfig, fit_formula_to_payload};
+    use crate::saved_prior::assert_posterior_of_fit;
 
-    /// At the mode of a fit its posterior has the saved penalized Hessian `H` as curvature and
-    /// points to the saved centre `c` with the slope `H (c - mode)`, which is zero where no
-    /// constraint holds the mode. A penalty, an offset, a weight or a scale in other units breaks
-    /// this.
+    /// Rows that weigh differently and carry offsets, for each family and with a link wiggle.
     #[test]
     fn saved_location_scale_posterior_has_the_slope_and_curvature_of_the_fit() {
         let gaussian = ("gaussian", None, 500.0);
@@ -391,45 +301,9 @@ mod tests {
             .expect("its posterior");
 
             let fit = model.unified().expect("a saved fit");
-            let geometry = fit.geometry.as_ref().expect("a saved geometry");
-            let gauge = &geometry.coefficient_gauge;
-            let hessian = &geometry.penalized_hessian.0;
-            let (mode, center) = match &geometry.constrained_posterior {
-                None => {
-                    assert!(gauge.is_identity(), "{family}, {formula}: the fit dropped a column");
-                    (&fit.beta, &fit.beta)
-                }
-                Some(law) => {
-                    assert!(law.added_curvature.is_none(), "{family}, {formula}: a raised law");
-                    (&law.mode, law.unconstrained_center().expect("a centre"))
-                }
-            };
-            let spread = hessian.diag().mapv(|curvature| curvature.sqrt().recip());
-            let slopes = |active: &Array1<f64>| {
-                let beta = gauge.t_full.dot(active) + &gauge.affine_shift;
-                let mut gradient = Array1::zeros(beta.len());
-                posterior.log_density(&beta, &mut gradient).expect("a density near the mode");
-                gauge.t_full.t().dot(&gradient)
-            };
-            let slope_error = (slopes(mode) - hessian.dot(&(center - mode))) * &spread;
-            assert!(
-                slope_error.iter().all(|error| error.abs() < 1e-3),
-                "{family}, {formula}: the slopes at the mode are off by {slope_error:.2e}"
-            );
-            for j in 0..mode.len() {
-                let step = 1e-3 * spread[j];
-                let [mut ahead, mut behind] = [mode.clone(), mode.clone()];
-                ahead[j] += step;
-                behind[j] -= step;
-                let column = (slopes(&behind) - slopes(&ahead)) / (2.0 * step);
-                for i in 0..mode.len() {
-                    let error = (column[i] - hessian[[i, j]]) * spread[i] * spread[j];
-                    assert!(
-                        error.abs() < 1e-3,
-                        "{family}, {formula}: curvature [{i}, {j}] is off by {error:.2e}"
-                    );
-                }
-            }
+            assert_posterior_of_fit(&format!("{family}, {formula}"), fit, |beta, gradient| {
+                posterior.log_density(beta, gradient)
+            });
         }
     }
 }
