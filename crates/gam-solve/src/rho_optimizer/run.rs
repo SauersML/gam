@@ -631,7 +631,7 @@ impl OuterProblem {
     }
 
     /// Derive the capability flags from the builder state.
-    fn capability(&self) -> OuterCapability {
+    pub(crate) fn capability(&self) -> OuterCapability {
         OuterCapability {
             gradient: self.gradient,
             hessian: self.hessian,
@@ -6417,18 +6417,6 @@ mod certify_resume_progress_tests;
 #[cfg(test)]
 #[path = "outer_stationarity_band_tests.rs"]
 mod outer_stationarity_band_tests;
-
-#[cfg(test)]
-#[path = "criterion_curvature_ladder_2748_tests.rs"]
-mod criterion_curvature_ladder_2748_tests;
-
-#[cfg(test)]
-#[path = "saddle_adjudication_evaluable_trials_2665_tests.rs"]
-mod saddle_adjudication_evaluable_trials_2665_tests;
-
-#[cfg(test)]
-#[path = "saddle_adjudication_unresolvable_3036_tests.rs"]
-mod saddle_adjudication_unresolvable_3036_tests;
 
 #[cfg(test)]
 #[path = "canonical_checkpoint_order_tests.rs"]

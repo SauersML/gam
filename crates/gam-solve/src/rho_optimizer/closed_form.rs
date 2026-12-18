@@ -47,13 +47,14 @@ pub(crate) fn publish(told: &OuterEval, energy: f64) {
     record_certificate_inner_residual(inner_error(energy));
 }
 
-/// A criterion given by one formula. The search is told of it what it asks for and nothing more,
-/// and every request is kept.
+/// A criterion given by one formula. The search is told of it what it asks for and nothing more.
+/// Every request is kept, and every point a search ended at.
 pub(crate) struct ClosedForm<F> {
     capability: OuterCapability,
     formula: F,
     published: fn(&OuterEval),
     pub(crate) asked: Vec<(OuterEvalOrder, Array1<f64>)>,
+    pub(crate) installed: Vec<Array1<f64>>,
 }
 
 impl OuterProblem {
@@ -61,7 +62,13 @@ impl OuterProblem {
     where
         F: FnMut(&Array1<f64>) -> Result<OuterEval, EstimationError>,
     {
-        ClosedForm { capability: self.capability(), formula, published: |_| {}, asked: Vec::new() }
+        ClosedForm {
+            capability: self.capability(),
+            formula,
+            published: |_| {},
+            asked: Vec::new(),
+            installed: Vec::new(),
+        }
     }
 }
 
@@ -125,6 +132,19 @@ where
             OuterEvalOrder::ValueAndGradient => OuterEval { hessian: None, ..told },
             OuterEvalOrder::ValueGradientHessian => told,
         })
+    }
+
+    fn finalize_outer_result(
+        &mut self,
+        rho: &Array1<f64>,
+        plan: &OuterPlan,
+    ) -> Result<(), EstimationError> {
+        self.installed.push(rho.clone());
+        let order = match plan.solver {
+            Solver::Bfgs => OuterEvalOrder::ValueAndGradient,
+            Solver::Arc => OuterEvalOrder::ValueGradientHessian,
+        };
+        self.eval_with_order(rho, order).map(drop)
     }
 
     fn reset(&mut self) {}
