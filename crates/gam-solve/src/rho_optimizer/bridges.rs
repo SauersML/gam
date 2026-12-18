@@ -224,13 +224,6 @@ pub(crate) enum CostStallVerdict {
     },
 }
 
-/// Whether `value`, computed to within `resolution`, is resolvably below
-/// `reference`, computed to within `reference_resolution` (#3018): the one test of
-/// resolved descent, owned by `opt`. It decides whether a step bought progress,
-/// whether the #2817 licence saw descent, and whether a trial refused for its rank
-/// holds descent the seed loop can cross to (#2939).
-pub(crate) use opt::resolvably_below;
-
 pub(crate) use super::decrement_bands::value_representation_band;
 
 /// The resolution of a criterion value an evaluation computed (#3018): a bound
@@ -1956,7 +1949,7 @@ impl OuterSecondOrderBridge<'_> {
     /// criterion has stopped moving at the rung's own resolution: the accepted
     /// step did not resolvably buy more than `τ` against the incumbent it left,
     /// `step_decrease ≤ τ + step_resolution`, where `step_resolution` is the
-    /// two values' evaluation errors ([`resolvably_below`]). The rung says at
+    /// two values' evaluation errors ([`opt::resolvably_below`]). The rung says at
     /// most `τ` of decrease is left; a step that resolvably bought more is the
     /// criterion contradicting it. The gate used to be the cost-stall guard's
     /// verdict, which asks whether the step bought anything resolvable at all:

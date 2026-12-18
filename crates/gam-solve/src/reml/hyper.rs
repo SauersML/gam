@@ -501,7 +501,7 @@ impl<'a> RemlState<'a> {
         let beta = &geometry.beta;
 
         let mut coords = Vec::with_capacity(hyper_dirs.len());
-        for (dir, direction) in hyper_dirs.iter().zip(&geometry.directions) {
+        for direction in &geometry.directions {
             let (energy, s_tau_beta) = direction.s_tau.at(beta);
             let mut a = energy - geometry.score.dot(&direction.eta_tau);
             let mut g = geometry
