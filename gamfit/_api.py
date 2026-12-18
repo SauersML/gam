@@ -255,8 +255,7 @@ def fit(
           ``"gaussian"`` (default), ``"logistic"`` or ``"gumbel"``.
         - Marginal slope: ``latent_measure``, the distribution of the score, see
           ``docs/marginal-slope.md``. ``declared_latent_law`` gives it as
-          ``{"nodes": [...], "weights": [...]}``, and ``"frozen_score": True`` is the same as
-          ``"latent_measure": "gaussian"``.
+          ``{"nodes": [...], "weights": [...]}``.
         - ``"transformation-normal"``: ``transformation_normal_config``, the options of the
           response's basis, named as in :class:`CtnStage1`.
         - ``gpu``: ``"auto"``, ``"off"`` or ``"required"``; see ``docs/performance.md``.

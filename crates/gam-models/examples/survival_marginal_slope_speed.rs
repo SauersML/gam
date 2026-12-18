@@ -230,7 +230,6 @@ fn flex(n: usize, frame: Frame, wiggles: bool) -> Result<Shape, Box<dyn Error>> 
             slope_formula: Some(
                 if wiggles { "1 + linkwiggle(internal_knots=8)" } else { "1 + linkwiggle()" }.to_string(),
             ),
-            frozen_score: true,
             ..base
         },
     })
@@ -296,7 +295,6 @@ fn surface(
         data: encode(&headers, rows)?,
         config: FitConfig {
             slope_formula: Some(format!("1 + duchon({pc_list}, centers=20){warp}")),
-            frozen_score: warped && frame == Frame::Closed,
             ..base_config(frame)
         },
     })

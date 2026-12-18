@@ -428,14 +428,10 @@ pub struct FitConfig {
     /// (gam#2924). Each enters a Bernoulli marginal slope beside the score with one ridge-shrunk
     /// constant coefficient, and the marginal anchor integrates the joint law of `(z, r)`.
     pub residual_columns: Vec<String>,
-    /// Consume an externally fitted latent score without fitting another
-    /// conditional or rank-based transform. This assumes a standard-normal
-    /// latent law; freezing an input does not certify its conditional law.
-    pub frozen_score: bool,
-    /// The law of the score that a marginal slope integrates over (gam#2923): `"standard-normal"`,
-    /// `"global-empirical"`, or `"auto"`, which is the default and takes the first where the score is
-    /// normal enough and its empirical law where no transform makes it so. `frozen_score` pins
-    /// `"standard-normal"`.
+    /// The law of the score that a marginal slope integrates over (gam#2923, gam#2926): `"auto"`,
+    /// the default, estimates it on the marginal-index span, global or local by context; `"gaussian"`
+    /// declares it standard normal, which takes the closed form and is refused where the score
+    /// contradicts it; `"global-empirical"` and `"conditional-location-scale"` name the other two.
     pub latent_measure: Option<String>,
     /// A finite law of the score for a survival marginal slope (gam#2923): the index is anchored on
     /// exactly these nodes and weights, the score is taken as supplied, and the saved model keeps it.
@@ -548,7 +544,6 @@ impl Default for FitConfig {
             slope_formula: None,
             z_column: None,
             residual_columns: Vec::new(),
-            frozen_score: false,
             latent_measure: None,
             declared_latent_law: None,
             outer_start_levels: None,

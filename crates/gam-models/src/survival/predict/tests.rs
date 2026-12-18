@@ -621,7 +621,7 @@ fn a_declined_covariance_keeps_the_point_and_refuses_the_band() {
     let headers = ["time", "event", "z", "x"].map(str::to_string).to_vec();
     let data = gam_data::encode_recordswith_inferred_schema(headers, records)
         .expect("encode the fixture");
-    let config = FitConfig { frozen_score: true, ..with_a_score() };
+    let config = FitConfig { latent_measure: Some("gaussian".to_string()), ..with_a_score() };
     let mut payload = fit_formula_to_payload("Surv(time, event) ~ x".to_string(), &data, &config)
         .expect("survival marginal-slope fit");
     let published = Fitted::of(payload.clone(), &data, data.values.clone());
