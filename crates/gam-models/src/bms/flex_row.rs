@@ -136,35 +136,53 @@ fn lanes<const L: usize>(f: impl Fn(usize) -> f64) -> [f64; L] {
     std::array::from_fn(f)
 }
 
-impl<const L: usize> Add for OneSeed<L> {
-    type Output = Self;
-    #[inline(always)]
-    fn add(self, o: Self) -> Self {
-        Self {
-            v: self.v + o.v,
-            d: lanes(|l| self.d[l] + o.d[l]),
+/// What a seeded scalar does in every part alike, its value and each array of lanes. Its product and
+/// its composition are its own.
+macro_rules! linear_in_parts {
+    ($scalar:ident { $($part:ident),+ }) => {
+        impl<const L: usize> Add for $scalar<L> {
+            type Output = Self;
+            #[inline(always)]
+            fn add(self, o: Self) -> Self {
+                Self { v: self.v + o.v, $($part: lanes(|l| self.$part[l] + o.$part[l])),+ }
+            }
         }
-    }
+
+        impl<const L: usize> Sub for $scalar<L> {
+            type Output = Self;
+            #[inline(always)]
+            fn sub(self, o: Self) -> Self {
+                Self { v: self.v - o.v, $($part: lanes(|l| self.$part[l] - o.$part[l])),+ }
+            }
+        }
+
+        impl<const L: usize> Mul<f64> for $scalar<L> {
+            type Output = Self;
+            #[inline(always)]
+            fn mul(self, c: f64) -> Self {
+                Self { v: self.v * c, $($part: lanes(|l| self.$part[l] * c)),+ }
+            }
+        }
+
+        impl<const L: usize> Neg for $scalar<L> {
+            type Output = Self;
+            #[inline(always)]
+            fn neg(self) -> Self {
+                self * -1.0_f64
+            }
+        }
+
+        impl<const L: usize> AddAssign for $scalar<L> {
+            #[inline(always)]
+            fn add_assign(&mut self, o: Self) {
+                *self = *self + o;
+            }
+        }
+    };
 }
 
-impl<const L: usize> Sub for OneSeed<L> {
-    type Output = Self;
-    #[inline(always)]
-    fn sub(self, o: Self) -> Self {
-        Self {
-            v: self.v - o.v,
-            d: lanes(|l| self.d[l] - o.d[l]),
-        }
-    }
-}
-
-impl<const L: usize> Neg for OneSeed<L> {
-    type Output = Self;
-    #[inline(always)]
-    fn neg(self) -> Self {
-        self * -1.0_f64
-    }
-}
+linear_in_parts!(OneSeed { d });
+linear_in_parts!(TwoSeed { s, t, st });
 
 impl<const L: usize> Mul for OneSeed<L> {
     type Output = Self;
@@ -174,24 +192,6 @@ impl<const L: usize> Mul for OneSeed<L> {
             v: self.v * o.v,
             d: lanes(|l| self.v * o.d[l] + self.d[l] * o.v),
         }
-    }
-}
-
-impl<const L: usize> Mul<f64> for OneSeed<L> {
-    type Output = Self;
-    #[inline(always)]
-    fn mul(self, c: f64) -> Self {
-        Self {
-            v: self.v * c,
-            d: lanes(|l| self.d[l] * c),
-        }
-    }
-}
-
-impl<const L: usize> AddAssign for OneSeed<L> {
-    #[inline(always)]
-    fn add_assign(&mut self, o: Self) {
-        *self = *self + o;
     }
 }
 
@@ -221,40 +221,6 @@ impl<const L: usize> RowScalar for OneSeed<L> {
     }
 }
 
-impl<const L: usize> Add for TwoSeed<L> {
-    type Output = Self;
-    #[inline(always)]
-    fn add(self, o: Self) -> Self {
-        Self {
-            v: self.v + o.v,
-            s: lanes(|l| self.s[l] + o.s[l]),
-            t: lanes(|l| self.t[l] + o.t[l]),
-            st: lanes(|l| self.st[l] + o.st[l]),
-        }
-    }
-}
-
-impl<const L: usize> Sub for TwoSeed<L> {
-    type Output = Self;
-    #[inline(always)]
-    fn sub(self, o: Self) -> Self {
-        Self {
-            v: self.v - o.v,
-            s: lanes(|l| self.s[l] - o.s[l]),
-            t: lanes(|l| self.t[l] - o.t[l]),
-            st: lanes(|l| self.st[l] - o.st[l]),
-        }
-    }
-}
-
-impl<const L: usize> Neg for TwoSeed<L> {
-    type Output = Self;
-    #[inline(always)]
-    fn neg(self) -> Self {
-        self * -1.0_f64
-    }
-}
-
 impl<const L: usize> Mul for TwoSeed<L> {
     type Output = Self;
     #[inline(always)]
@@ -267,26 +233,6 @@ impl<const L: usize> Mul for TwoSeed<L> {
                 self.v * o.st[l] + self.s[l] * o.t[l] + self.t[l] * o.s[l] + self.st[l] * o.v
             }),
         }
-    }
-}
-
-impl<const L: usize> Mul<f64> for TwoSeed<L> {
-    type Output = Self;
-    #[inline(always)]
-    fn mul(self, c: f64) -> Self {
-        Self {
-            v: self.v * c,
-            s: lanes(|l| self.s[l] * c),
-            t: lanes(|l| self.t[l] * c),
-            st: lanes(|l| self.st[l] * c),
-        }
-    }
-}
-
-impl<const L: usize> AddAssign for TwoSeed<L> {
-    #[inline(always)]
-    fn add_assign(&mut self, o: Self) {
-        *self = *self + o;
     }
 }
 
