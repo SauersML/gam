@@ -192,7 +192,7 @@ def test_a_group_without_events_has_the_spread_of_its_posterior():
     plt.close("all")
 
 
-def test_a_curve_without_a_posterior_mean_stands_alone(model):
+def test_a_curve_without_a_posterior_mean_stands_alone(data, model):
     """The data can say too little for the mean that a band lies around. The curve needs none."""
     saved = json.loads(model.dumps())
     artifacts = saved["model"]["fit_result"]["artifacts"]
@@ -218,6 +218,11 @@ def test_a_curve_without_a_posterior_mean_stands_alone(model):
         table = bare.difference_smooth(**asked)
     np.testing.assert_array_equal(table["diff"], whole["diff"])
     assert np.isnan([table[name] for name in ("se", "lower", "upper", "critical")]).all()
+
+    # The report needs no prediction. It says what it leaves out.
+    page = bare.report(data=data)
+    assert "Residual diagnostics omitted" in page and "too few events" in page
+    assert "Plotly.newPlot('smooth_" in page
 
 
 def test_a_smooth_by_a_number_is_linear_in_it_beyond_the_data(gaussian):
