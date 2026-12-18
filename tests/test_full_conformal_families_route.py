@@ -25,8 +25,6 @@ and the other smooth GLM fits -7 (glm_frozen_penalty).
 from __future__ import annotations
 
 import csv
-import os
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -245,35 +243,22 @@ def test_prior_weights_refuse_and_name_split_conformal() -> None:
 
 
 def test_glm_saved_model_carries_no_training_rows() -> None:
-    small = gamfit.fit(_draw("poisson", np.random.default_rng(1), 400), "y ~ s(x, k=8)", family="poisson")
-    large = gamfit.fit(_draw("poisson", np.random.default_rng(2), 6400), "y ~ s(x, k=8)", family="poisson")
+    train, more = (_draw("poisson", np.random.default_rng(n), n) for n in (400, 6400))
+    small, large = (gamfit.fit(rows, "y ~ s(x, k=8)", family="poisson") for rows in (train, more))
     assert len(large.dumps()) < 1.1 * len(small.dumps())
     # A reloaded model still builds the set from the labeled rows supplied now.
-    train = _draw("poisson", np.random.default_rng(1), 400)
-    reloaded = gamfit.loads(small.dumps())
-    got = reloaded.predict(train[["x"]].head(4), interval="conformal", training_data=train, return_type="dict")
-    want = small.predict(train[["x"]].head(4), interval="conformal", training_data=train, return_type="dict")
-    for key in ("posterior_mean_lower", "posterior_mean_upper"):
-        np.testing.assert_array_equal(np.asarray(got[key]), np.asarray(want[key]))
-
-
-def _gam_binary() -> str:
-    repo_root = Path(__file__).resolve().parents[1]
-    for candidate in (
-        os.environ.get("GAM_BIN"),
-        repo_root / "target" / "release" / "gam",
-        repo_root / "target" / "debug" / "gam",
-        shutil.which("gam"),
-    ):
-        if candidate and Path(candidate).exists():
-            return str(candidate)
-    # No skip: an unbuilt CLI is a real gap in this parity check.
-    raise AssertionError(
-        "no `gam` CLI binary found (GAM_BIN, target/release/gam, target/debug/gam, PATH)"
+    options = {"interval": "conformal", "training_data": train, "return_type": "dict"}
+    want, got = (
+        model.predict(train[["x"]].head(4), **options)
+        for model in (small, gamfit.loads(small.dumps()))
     )
+    for key in ("posterior_mean_lower", "posterior_mean_upper"):
+        np.testing.assert_array_equal(got[key], want[key])
 
 
-def test_cli_full_conformal_matches_python_for_a_poisson_offset_fit(tmp_path: Path) -> None:
+def test_cli_full_conformal_matches_python_for_a_poisson_offset_fit(
+    tmp_path: Path, gam_program: str
+) -> None:
     rng = np.random.default_rng(21)
     n = 100
     x = rng.uniform(0.0, 1.0, n)
@@ -300,7 +285,7 @@ def test_cli_full_conformal_matches_python_for_a_poisson_offset_fit(tmp_path: Pa
     test.to_csv(test_path, index=False)
     subprocess.run(
         [
-            _gam_binary(),
+            gam_program,
             "predict",
             str(model_path),
             str(test_path),
@@ -328,4 +313,4 @@ def test_cli_full_conformal_matches_python_for_a_poisson_offset_fit(tmp_path: Pa
         cli = np.array([float(r[key]) for r in rows])
         np.testing.assert_array_equal(cli, np.asarray(python[key], dtype=float), err_msg=key)
     cli_mean = np.array([float(r["posterior_mean"]) for r in rows])
-    np.testing.assert_allclose(cli_mean, np.asarray(python["posterior_mean"], dtype=float), rtol=1e-9)
+    np.testing.assert_allclose(cli_mean, python["posterior_mean"], rtol=1e-9)

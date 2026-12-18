@@ -110,6 +110,26 @@ def test_the_effects_add_up_to_the_predictor(data, model):
     np.testing.assert_allclose(total, predictor, rtol=0.0, atol=1e-9)
 
 
+def test_the_shares_of_the_variance_are_covariances_with_the_predictor(data, model):
+    effects = {}
+    for term, axes in AXES.items():
+        if term == "g":
+            levels = model.partial_dependence("g")
+            by_level = dict(zip(levels.labels(), levels.fit))
+            effects[term] = np.array([by_level[level] for level in data["g"]])
+        else:
+            grid = np.column_stack([data[name] for name in axes])
+            effects[term] = model.partial_dependence(term, grid=grid).fit
+    predictor = sum(effects.values())
+    shares = model.variance_share(data)
+    assert set(shares) == set(AXES)
+    for term, effect in effects.items():
+        expected = np.cov(effect, predictor, ddof=0)[0, 1] / np.var(predictor)
+        assert shares[term] == pytest.approx(expected, abs=1e-8), term
+        assert model.variance_share(data, term=term) == shares[term]
+    assert sum(shares.values()) == pytest.approx(1.0, abs=1e-8)
+
+
 def test_a_surface_has_the_last_axis_fastest(model):
     effect = model.partial_dependence("te(z, w)", n_points=5)
     mesh = np.meshgrid(*effect.axis_values, indexing="ij")
