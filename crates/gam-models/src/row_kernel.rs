@@ -14,8 +14,8 @@
 //!   - the Jacobian wiring (forward, adjoint, quadratic pullback, diagonal)
 //!   - higher-order contracted derivatives (3rd, 4th) for REML outer
 //!
-//! All assembly — gradient, matvec, diagonal, dense Hessian, directional
-//! derivatives — is then generic over any `RowKernel<K>`.
+//! All assembly — gradient, dense Hessian, directional derivatives — is then generic over any
+//! `RowKernel<K>`.
 
 use crate::custom_family::{
     ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, GradientAccumulation,
@@ -94,8 +94,8 @@ where
 /// pinned against the inherited program; it can no longer implement a kernel
 /// without supplying the common source.
 ///
-/// All coefficient-space assembly (gradient, matvec, diagonal, dense Hessian,
-/// directional derivatives) is derived generically.
+/// All coefficient-space assembly (gradient, dense Hessian, directional derivatives) is derived
+/// generically.
 pub trait RowKernel<const K: usize>: gam_math::jet_tower::RowProgram<K> + Send + Sync {
     /// Total number of coefficients (flat β dimension).
     fn n_coefficients(&self) -> usize;
@@ -123,13 +123,6 @@ pub trait RowKernel<const K: usize>: gam_math::jet_tower::RowProgram<K> + Send +
     /// sparse-aware primitives (syr_row_into, row_outer_into, etc.) for
     /// efficiency.
     fn add_pullback_hessian(&self, row: usize, h: &[[f64; K]; K], target: &mut Array2<f64>);
-
-    /// Diagonal of quadratic form: diag += diag(Jᵢᵀ · h · Jᵢ).
-    ///
-    /// Accumulates into `diag` (length = n_coefficients). Implementations
-    /// should use squared_axpy_row_into / crossdiag_axpy_row_into for
-    /// efficiency with sparse designs.
-    fn add_diagonal_quadratic(&self, row: usize, h: &[[f64; K]; K], diag: &mut [f64]);
 
     /// Third-order contracted derivative: `∂³ℓ_i / (∂p_a ∂p_b ∂[dir])`.
     ///
@@ -413,7 +406,7 @@ pub(crate) fn row_kernel_pack_jf_axes<const K: usize>(
 
 /// Cached row-level kernel outputs (NLL + gradient + Hessian in primary space).
 ///
-/// Built once per β update, reused for matvec / diagonal / dense assembly.
+/// Built once per β update, reused for the gradient and the dense Hessian.
 pub struct RowKernelCache<const K: usize> {
     pub n: usize,
     pub p: usize,
@@ -505,71 +498,6 @@ pub fn build_row_kernel_cache<const K: usize>(
 }
 
 // ── Generic assembly functions ───────────────────────────────────────
-
-/// Hessian–vector product: H · v = Σ_i Jᵢᵀ Hᵢ Jᵢ v.
-///
-/// Uses cached row Hessians. No dense p×p matrix is formed.
-pub(crate) fn row_kernel_hessian_matvec<const K: usize>(
-    kern: &(impl RowKernel<K> + ?Sized),
-    cache: &RowKernelCache<K>,
-    direction: &[f64],
-) -> Array1<f64> {
-    let p = cache.p;
-    let out = par_reduce_rows(
-        cache.n,
-        || vec![0.0_f64; p],
-        |mut acc, row| {
-            // Project to K-dim primary space
-            let dir_k = kern.jacobian_action(row, direction);
-            // Apply K×K row Hessian
-            let h = &cache.hessians[row];
-            let mut action = [0.0_f64; K];
-            for a in 0..K {
-                let mut s = 0.0;
-                for b in 0..K {
-                    s += h[a][b] * dir_k[b];
-                }
-                action[a] = s;
-            }
-            // Pull back to coefficient space
-            kern.jacobian_transpose_action(row, &action, &mut acc);
-            acc
-        },
-        |mut a, b| {
-            for i in 0..a.len() {
-                a[i] += b[i];
-            }
-            a
-        },
-    );
-    Array1::from_vec(out)
-}
-
-/// Diagonal of the Hessian: diag(H) = Σ_i diag(Jᵢᵀ Hᵢ Jᵢ).
-///
-/// Uses cached row Hessians and the family's sparse-aware diagonal
-/// accumulation. No dense p×p matrix is formed.
-pub(crate) fn row_kernel_hessian_diagonal<const K: usize>(
-    kern: &(impl RowKernel<K> + ?Sized),
-    cache: &RowKernelCache<K>,
-) -> Array1<f64> {
-    let p = cache.p;
-    let out = par_reduce_rows(
-        cache.n,
-        || vec![0.0_f64; p],
-        |mut diag, row| {
-            kern.add_diagonal_quadratic(row, &cache.hessians[row], &mut diag);
-            diag
-        },
-        |mut a, b| {
-            for i in 0..a.len() {
-                a[i] += b[i];
-            }
-            a
-        },
-    );
-    Array1::from_vec(out)
-}
 
 /// Gradient assembly: g = Σ_i Jᵢᵀ gᵢ.
 ///
@@ -1302,99 +1230,6 @@ pub(crate) fn row_kernel_second_correction_traces<const K: usize>(
         .collect())
 }
 
-/// A row kernel whose row program lowers the fifth order.
-///
-/// Only a family that declares the third information derivative available has
-/// this channel. It is therefore a separate capability, not a declining default
-/// on [`RowKernel`].
-pub(crate) trait RowKernelFifth<const K: usize>: RowKernel<K> {
-    /// Fifth-order contracted derivative along every primary axis:
-    /// `∂⁵ℓ_i / (∂p_z ∂p_a ∂p_b ∂[dir_u] ∂[dir_v])`, indexed `[z][a][b]`.
-    ///
-    /// Returns the K×K×K tensor of fifth derivatives contracted with two
-    /// primary-space directions. Used for the third directional derivative of
-    /// the Hessian a Jeffreys-augmented REML outer Hessian reads.
-    fn row_fifth_contracted_all_axes(
-        &self,
-        row: usize,
-        dir_u: &[f64; K],
-        dir_v: &[f64; K],
-    ) -> Result<[[[f64; K]; K]; K], String>;
-}
-
-/// Batched all-axes third directional derivative of the Hessian: with
-/// `d_beta_u` and `d_beta_v` fixed and the third direction sweeping every
-/// canonical axis `e_a`, return the `p` dense matrices
-/// `{H³dot[d_beta_u, d_beta_v, e_a]}_{a=0..p}`.
-///
-/// Each row's fifth-order derivative contracted with the fixed pair is built
-/// once through [`RowKernelFifth::row_fifth_contracted_all_axes`]; every axis then
-/// contracts that tensor with the row Jacobian's column `J_i e_a` and pulls the
-/// K×K result back, so the row program runs once per row, not once per axis.
-///
-/// The rows are walked in order, one chunk at a time, and every axis adds a chunk
-/// into its own output matrix. So the memory is the `p³` output and one chunk of
-/// row data, whatever the row count, and the sum does not depend on the worker count.
-pub(crate) fn row_kernel_third_directional_derivative_all_axes<const K: usize>(
-    kern: &(impl RowKernelFifth<K> + ?Sized + Sync),
-    d_beta_u: &[f64],
-    d_beta_v: &[f64],
-) -> Result<Vec<Array2<f64>>, String> {
-    let n = kern.n_rows();
-    let p = kern.n_coefficients();
-    if d_beta_u.len() != p || d_beta_v.len() != p {
-        return Err(format!(
-            "row_kernel_third_directional_derivative_all_axes: directions have {} / {} \
-             entries, expected {p}",
-            d_beta_u.len(),
-            d_beta_v.len(),
-        ));
-    }
-    kern.warm_up_directional_caches(EvalMode::ValueGradientHessian)?;
-    let mut axes = vec![Array2::<f64>::zeros((p, p)); p];
-    for start in (0..n).step_by(ARROW_ROW_CHUNK) {
-        let chunk = (start..(start + ARROW_ROW_CHUNK).min(n))
-            .into_par_iter()
-            .map(|row| {
-                let dir_u = kern.jacobian_action(row, d_beta_u);
-                let dir_v = kern.jacobian_action(row, d_beta_v);
-                let fifth = kern.row_fifth_contracted_all_axes(row, &dir_u, &dir_v)?;
-                // The row Jacobian `J_i` (K × p), one transpose action per primary.
-                let mut jacobian = vec![0.0_f64; K * p];
-                let mut unit = [0.0_f64; K];
-                for (primary, jacobian_row) in jacobian.chunks_exact_mut(p).enumerate() {
-                    unit[primary] = 1.0;
-                    kern.jacobian_transpose_action(row, &unit, jacobian_row);
-                    unit[primary] = 0.0;
-                }
-                Ok((row, fifth, jacobian))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        axes.par_iter_mut().enumerate().for_each(|(axis, target)| {
-            for (row, fifth, jacobian) in &chunk {
-                let mut contracted = [[0.0_f64; K]; K];
-                let mut reached = false;
-                for (primary, slab) in fifth.iter().enumerate() {
-                    let weight = jacobian[primary * p + axis];
-                    if weight == 0.0 {
-                        continue;
-                    }
-                    reached = true;
-                    for a in 0..K {
-                        for b in 0..K {
-                            contracted[a][b] += weight * slab[a][b];
-                        }
-                    }
-                }
-                if reached {
-                    kern.add_pullback_hessian(*row, &contracted, target);
-                }
-            }
-        });
-    }
-    Ok(axes)
-}
-
 struct RowKernelDirectionalDerivativeOperator<const K: usize, T: RowKernel<K>> {
     kern: Arc<T>,
     direction: Vec<f64>,
@@ -1702,15 +1537,6 @@ impl<const K: usize, T: RowKernel<K> + 'static> ExactNewtonJointHessianWorkspace
     }
 
     fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
-        // The cached row-kernel state already encodes everything needed to
-        // accumulate the dense joint Hessian in one row pass via
-        // `row_kernel_hessian_dense`. Without this override the trace path
-        // calls `materialize_joint_hessian_source`, which
-        // rebuilds the same dense matrix by applying the Hv operator to
-        // every canonical basis vector: a `p * O(n*K^2)` redundant
-        // re-stream of the row data. At large scale (n~320k, p~200) that
-        // is hundreds of seconds of pure waste per outer-Hessian build.
-        //
         // The workspace is immutable and belongs to one β,
         // so every dense consumer must see the same matrix. Cache both success
         // and failure: a structural assembly error is equally deterministic and
@@ -1719,34 +1545,6 @@ impl<const K: usize, T: RowKernel<K> + 'static> ExactNewtonJointHessianWorkspace
             .get_or_init(|| row_kernel_hessian_dense(&*self.kern, &self.cache))
             .clone()
             .map(Some)
-    }
-
-    fn hessian_matvec_available(&self) -> bool {
-        true
-    }
-
-    fn hessian_matvec(&self, v: &Array1<f64>) -> Result<Option<Array1<f64>>, String> {
-        let sl = v.as_slice().ok_or("hessian_matvec: non-contiguous input")?;
-        Ok(Some(row_kernel_hessian_matvec(&*self.kern, &self.cache, sl)))
-    }
-
-    fn hessian_matvec_into(&self, v: &Array1<f64>, out: &mut Array1<f64>) -> Result<bool, String> {
-        let result = self
-            .hessian_matvec(v)?
-            .ok_or_else(|| "row-kernel hessian_matvec unexpectedly unavailable".to_string())?;
-        if result.len() != out.len() {
-            return Err(format!(
-                "row-kernel hessian_matvec_into: result length {} != out length {}",
-                result.len(),
-                out.len()
-            ));
-        }
-        out.assign(&result);
-        Ok(true)
-    }
-
-    fn hessian_diagonal(&self) -> Result<Option<Array1<f64>>, String> {
-        Ok(Some(row_kernel_hessian_diagonal(&*self.kern, &self.cache)))
     }
 
     fn directional_derivative(
@@ -1842,7 +1640,6 @@ impl<const K: usize, T: RowKernel<K> + 'static> ExactNewtonJointHessianWorkspace
 #[cfg(test)]
 mod gram_inner_contraction_tests {
     use super::*;
-    use crate::custom_family::exact_newton_joint_hessian_from_workspace;
     use gam_problem::ProjectedFactorCache;
     use ndarray::Array2;
 
@@ -1994,18 +1791,6 @@ mod gram_inner_contraction_tests {
                 }
             }
         }
-        fn add_diagonal_quadratic(&self, row: usize, h: &[[f64; 4]; 4], diag: &mut [f64]) {
-            for j in 0..self.p {
-                let mut acc = 0.0;
-                for a in 0..4 {
-                    let x_a = self.designs[a][[row, j]];
-                    for b in 0..4 {
-                        acc += h[a][b] * x_a * self.designs[b][[row, j]];
-                    }
-                }
-                diag[j] += acc;
-            }
-        }
     }
 
     #[test]
@@ -2066,23 +1851,6 @@ mod gram_inner_contraction_tests {
             .expect("the row-kernel workspace publishes an accumulation");
         assert_eq!(published.accumulation_depth, accumulation.accumulation_depth);
         assert_eq!(published.absolute_sums, accumulation.absolute_sums);
-    }
-
-    #[test]
-    fn the_inner_solve_reads_the_matrix_whose_products_the_row_kernel_serves() {
-        let p = 8;
-        let kernel = SyntheticKernel::new(64, p, 0x979);
-        let workspace: Arc<dyn ExactNewtonJointHessianWorkspace> =
-            Arc::new(RowKernelHessianWorkspace::new(kernel).expect("workspace"));
-        let hessian =
-            exact_newton_joint_hessian_from_workspace(&workspace, p, "row-kernel inner Hessian")
-                .expect("the Hessian builds")
-                .expect("the workspace offers one");
-        let v = Array1::from_shape_fn(p, |i| (i as f64 % 7.0 - 3.0) * 0.125);
-        let own = workspace.hessian_matvec(&v).expect("matvec succeeds").expect("served");
-        for (dense, streamed) in hessian.dot(&v).iter().zip(&own) {
-            assert!((dense - streamed).abs() <= 1e-12 * (1.0 + streamed.abs()), "{dense} {streamed}");
-        }
     }
 
     /// Independent reference: per-row, per-column bilinear-of-K-vector form,

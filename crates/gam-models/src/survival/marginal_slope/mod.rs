@@ -27,7 +27,7 @@ pub(crate) use crate::model_types::UnifiedFitResult;
 pub(crate) use gam_linalg::faer_ndarray::{fast_atv, fast_xt_diag_x};
 
 pub(crate) use crate::bms::{ DeviationBlockConfig, DeviationRuntime, LatentZNormalization,
-    LatentZPolicy, MarginalSlopeCovariance, MarginalSlopeCovarianceRef,
+    LatentMeasureSpec, MarginalSlopeCovariance, MarginalSlopeCovarianceRef,
     ScoreCovarianceField, marginal_slope_covariance_from_scores,
     padded_deviation_seed,
 };
@@ -36,7 +36,7 @@ pub(crate) use crate::bms::{
     FlexCompileOutcome, build_link_deviation_block_from_knots_design_seed_and_weights,
     build_score_warp_deviation_block_from_seed, install_bms_flex_block_on_total_jacobian,
     project_monotone_feasible_beta, push_deviation_aux_blockspecs,
-    signed_probit_neglog_derivatives_up_to_fourth, standardize_latent_z_with_policy,
+    signed_probit_neglog_derivatives_up_to_fourth,
     unary_derivatives_inverse_sqrt, unary_derivatives_log, unary_derivatives_log_normal_pdf,
     unary_derivatives_neglog_phi, unary_derivatives_sqrt,
 };
@@ -48,8 +48,7 @@ pub(crate) use crate::survival::lognormal_kernel::{FrailtyScale, FrailtySpec};
 pub use crate::survival::location_scale::SurvivalCovariateTermBlockTemplate;
 
 pub(crate) use crate::marginal_slope_shared::{
-    chunked_row_reduction, parameter_block_specs_match_rows,
-    probit_frailty_scale, psi_derivative_location,
+    LogFrailtyDerivative, chunked_row_reduction, probit_frailty_scale, psi_derivative_location,
 };
 
 pub(crate) use crate::parameter_block::ParameterBlockInput;
@@ -149,6 +148,7 @@ pub(crate) mod slope_geometry;
 mod spec;
 pub(crate) mod timepoint_exact;
 mod timewiggle_geometry;
+mod total_rise;
 
 pub use alo_replay::*;
 pub(crate) use anchor::*;
@@ -177,6 +177,7 @@ pub(crate) use slope_geometry::*;
 pub use spec::*;
 pub(crate) use timepoint_exact::flex_index::CalibrationLaw;
 pub(crate) use timepoint_exact::flex_row::{FlexRow, LINK_DEGREE};
+pub(crate) use timepoint_exact::flex_row::scores::FlexRowInScores;
 
 #[cfg(test)]
 mod test_support;

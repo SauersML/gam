@@ -169,19 +169,13 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
         hyper_layout.as_ref(),
         &inner,
     )?;
-    let solved = ModeCurvature::at(family, &inner, specs, options)?;
+    let solved = ModeCurvature::at(family, &inner, specs)?;
     // gam#2748: from here on `family` and `mode` have the curvature the criterion reads.
     let criterion_family = family.criterion_curvature_family();
     let (stationarity, mode) = match criterion_family.as_ref() {
         Some(criterion) => {
-            let (remainder, mode) = StationarityRemainder::between(
-                family,
-                criterion,
-                &solved,
-                specs,
-                &hyper_layout,
-                options,
-            )?;
+            let (remainder, mode) =
+                StationarityRemainder::between(family, criterion, &solved, specs, &hyper_layout)?;
             (Some(remainder), mode)
         }
         None => (None, solved),
@@ -207,7 +201,6 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
             family,
             &mode.states,
             specs,
-            options,
             &hyper_layout,
             &inner.penalties,
             jeffreys
@@ -296,6 +289,17 @@ pub struct CustomFamilyJointHyperModeSelection {
     /// Crate-internal finalization consumes this directly so a fixed-hyper fit
     /// cannot re-enter the nonconvex inner solver and silently change basins.
     pub(crate) mode: CustomFamilyOwnedMode,
+}
+
+impl CustomFamilyJointHyperModeSelection {
+    /// The selection without the caches over the rows that its evaluation built. A later
+    /// evaluation at the mode builds them again, so a caller that keeps many modes keeps them
+    /// like this.
+    pub fn without_row_caches(mut self) -> Self {
+        self.mode.inner.joint_workspace = None;
+        self.mode.inner.cone_normalizer = None;
+        self
+    }
 }
 
 /// Preserve the scalar value that ranked a coefficient-mode candidate while

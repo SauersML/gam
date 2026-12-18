@@ -289,19 +289,6 @@ impl ExactNewtonJointHessianWorkspace for CtnHessianWorkspace {
         Ok(Some(self.row.log_likelihood))
     }
 
-    fn hessian_matvec_available(&self) -> bool {
-        true
-    }
-
-    fn hessian_matvec(&self, v: &Array1<f64>) -> Result<Option<Array1<f64>>, String> {
-        self.check_width("Hessian product input", v.len())?;
-        Ok(Some(gam_linalg::faer_ndarray::fast_av(self.hessian(), v)))
-    }
-
-    fn hessian_diagonal(&self) -> Result<Option<Array1<f64>>, String> {
-        Ok(Some(self.hessian().diag().to_owned()))
-    }
-
     fn directional_derivative(&self, u: &Array1<f64>) -> Result<Option<Array2<f64>>, String> {
         self.family.hessian_derivative(&self.row, u).map(Some)
     }

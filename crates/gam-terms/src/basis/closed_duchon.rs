@@ -437,12 +437,10 @@ pub(crate) fn build_closed_duchon_basis(
     let mut design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(design));
     let mut primary =
         ConstructiveQuadratic::try_from_dense_psd(penalty, "penalty of a closed Duchon spline")?;
-    let identifiability_transform = spatial_identifiability_transform_from_design_matrix(
-        data,
-        &design,
-        &spec.identifiability,
-        "closed Duchon spline",
-    )?;
+    let identifiability_transform =
+        spec.identifiability.transform(design.ncols(), "closed Duchon spline", || {
+            frame_beside_intercept(&design)
+        })?;
     if let Some(transform) = &identifiability_transform {
         design = wrap_dense_design_with_transform(design, transform, "closed Duchon spline")?;
         let gauge = gam_problem::Gauge::from_block_transforms(&[transform.clone()]);
@@ -468,7 +466,6 @@ pub(crate) fn build_closed_duchon_basis(
             identifiability_transform,
             input_scale: crate::IsotropicScale::ONE,
             aniso_log_scales: None,
-            operator_collocation_points: None,
             radial_reparam: None,
             spectral_basis: None,
         },

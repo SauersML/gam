@@ -225,6 +225,7 @@ fn dispersion_joint_hessian_second_directional_matches_the_difference_of_the_fir
             jeffreys_armed: true,
         };
         assert!(family.exact_newton_joint_hessian_beta_dependent());
+        super::test_support::assert_jeffreys_walks(&family, &states_at(0.0), &specs, &u);
         let analytic = family
             .exact_newton_joint_hessian_second_directional_derivative_with_specs(
                 &states_at(0.0),

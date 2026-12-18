@@ -111,11 +111,6 @@ pub(crate) fn scaled_log_kappa_derivatives(
     //   = a F_psi + r (F_r)_psi
     //   = a (a F + r F_r) + r d/dr(F_psi)
     //   = a^2 F + (2a + 1) r F_r + r^2 F_rr.
-    //
-    // This helper is the common exact formula used for:
-    //   - phi            with exponent delta
-    //   - q = phi_r / r  with exponent delta + 2
-    //   - Delta phi      with exponent delta + 2.
     let first = exponent * value + r * radial_first;
     let second = exponent * exponent * value
         + (2.0 * exponent + 1.0) * r * radial_first
@@ -249,9 +244,7 @@ pub(crate) fn duchon_partial_fraction_kernel_psi_triplet(
 /// could drift from it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DuchonPsiDirection {
-    /// `ψ = log κ`. Every contrast — and therefore every metric weight
-    /// `w_a = exp(2η_a)` appearing explicitly in the operator-penalty blocks —
-    /// is constant along this direction.
+    /// `ψ = log κ`. Every contrast is constant along this direction.
     Global,
     /// The raw per-axis coordinate `ψ_a`.
     Axis(usize),
@@ -260,8 +253,7 @@ pub enum DuchonPsiDirection {
 /// Per-axis ψ derivatives of a radial scalar `F(r; κ) = κ^E G(κ r)`.
 ///
 /// `axis_share[a] = s_a / r²` where `s_a = exp(2 η_a) h_a²` is the per-axis
-/// weighted squared displacement produced by `aniso_distance_and_components`;
-/// the shares are non-negative and sum to one. Writing
+/// weighted squared displacement; the shares are non-negative and sum to one. Writing
 ///
 /// ```text
 ///     A = r F_r                 B = r² F_rr − r F_r                 c = E/d
@@ -360,47 +352,6 @@ pub(crate) fn duchon_axis_shares(components: &[f64], r: f64) -> Vec<f64> {
         return vec![1.0 / d as f64; components.len()];
     }
     components.iter().map(|&s| s / r2).collect()
-}
-
-#[inline(always)]
-pub(crate) fn duchon_q_psi_triplet_from_jets(
-    jets: &DuchonRadialJets,
-    p_order: usize,
-    s_order: usize,
-    k_dim: usize,
-    r: f64,
-) -> (f64, f64) {
-    scaled_log_kappa_derivatives(
-        jets.q,
-        jets.q_r,
-        jets.q_rr,
-        duchon_operator_scaling_exponent(p_order, s_order, k_dim),
-        r,
-    )
-}
-
-#[inline(always)]
-pub(crate) fn duchon_operator_scaling_exponent(
-    p_order: usize,
-    s_order: usize,
-    k_dim: usize,
-) -> f64 {
-    // For the hybrid Duchon spectrum
-    //   1 / (|w|^(2p) (kappa^2 + |w|^2)^s),
-    // the spatial kernel scales as
-    //   phi(r; kappa) = kappa^delta H(kappa r),
-    // where
-    //   delta = d - 2p - 2s.
-    //
-    // A first spatial derivative contributes one extra factor of kappa, so
-    // phi_r scales like kappa^(delta + 1). Dividing by r gives
-    //   q(r; kappa) = phi_r / r = kappa^(delta + 2) Q(kappa r).
-    //
-    // The Laplacian also contributes two spatial derivatives, so
-    //   Delta phi(r; kappa) = kappa^(delta + 2) L(kappa r).
-    //
-    // Thus both Duchon operator scalars use exponent delta + 2.
-    duchon_scaling_exponent(p_order, s_order, k_dim) + 2.0
 }
 
 pub(crate) fn duchon_regularized_operator_core(
@@ -565,21 +516,12 @@ pub(crate) fn duchon_radial_jets(
 /// between the two routes, so a global and a per-axis derivative can never be
 /// taken of two different kernels.
 ///
-/// Once `{φ, q, Δφ}` and their ψ derivatives are known the collocation
-/// operators follow exactly — `D0[k,j] = φ(r)`, `D1[(k,a),j] = q(r)·h_a`,
-/// `D2[k,j] = Δφ(r)` — and the penalty Hessians come from the Gram identities
-/// `S_ψ = D_ψᵀD + DᵀD_ψ` and `S_ψψ = D_ψψᵀD + 2D_ψᵀD_ψ + DᵀD_ψψ`.
-///
 /// **Representation note.** When `p > 0` the Duchon kernel is only
 /// conditionally positive definite, so the spatial kernel is canonical only up
 /// to polynomial additions. These formulas are tied to the specific
 /// representative encoded by the partial-fraction construction and the
-/// collision rules; the operator penalties, exact ψ derivatives, and
-/// center-collision limits all have to use that same representative or the
-/// resulting penalty geometry drifts across code paths. In particular the
-/// `r = 0` limit is NOT the naive `(δ+2)·φ_rr` scaling shortcut — in even
-/// dimensions the log-Riesz representative carries κ-dependent finite parts at
-/// the origin, which is what [`duchonphi_rr_collision_psi_triplet`] exists for.
+/// collision rules, and the design, the penalty and their ψ derivatives all have
+/// to use that same representative.
 pub(crate) struct DuchonRadialCoreValueJet {
     pub(crate) value: f64,
     pub(crate) first: f64,
@@ -602,34 +544,6 @@ pub(crate) fn duchon_radial_core_value_jet(
         second: jets.phi_rr,
         exponent: duchon_scaling_exponent(p_order, s_order, k_dim),
     })
-}
-
-pub(crate) fn duchonphi_rr_collision_psi_triplet(
-    length_scale: f64,
-    p_order: usize,
-    s_order: usize,
-    k_dim: usize,
-    coeffs: &DuchonPartialFractionCoeffs,
-) -> Result<(f64, f64, f64), BasisError> {
-    // Center-collision rule
-    // For a C^2 radial kernel one has
-    //   lim_{r->0} phi_r(r)/r = phi_rr(0),
-    //   lim_{r->0} Δphi(r)    = d * phi_rr(0).
-    //
-    // Assemble phi_rr and its psi derivatives by summing the partial-fraction
-    // blocks directly.  Do not replace this with the tempting scaling shortcut
-    // `phi_rr_psi = (delta + 2) phi_rr`: in even dimensions the log-Riesz
-    // representative carries kappa-dependent finite-part constants at the
-    // origin, so the shortcut gives the wrong center-collision derivative even
-    // when the classical C^2 limit exists.
-    duchon_phi_even_derivative_collision_psi_triplet(
-        length_scale,
-        p_order,
-        s_order,
-        k_dim,
-        coeffs,
-        1,
-    )
 }
 
 /// Euler-Mascheroni constant γ ≈ 0.5772.
@@ -719,145 +633,6 @@ pub(crate) fn duchon_matern_block_taylor_rk(
     let c = duchon_matern_block_normalization(kappa, n_order, k_dim);
     let nu = n_order as f64 - 0.5 * k_dim as f64;
     duchon_matern_block_taylor_rk_half_integer_nu(kappa, c, nu, k)
-}
-
-#[inline(always)]
-pub(crate) fn psi_power_triplet(value: f64, exponent: f64) -> (f64, f64, f64) {
-    (value, exponent * value, exponent * exponent * value)
-}
-
-#[inline(always)]
-pub(crate) fn psi_power_log_triplet(
-    base: f64,
-    exponent: f64,
-    log_kappa_half: f64,
-) -> (f64, f64, f64) {
-    (
-        base * log_kappa_half,
-        base * (exponent * log_kappa_half + 1.0),
-        base * (exponent * exponent * log_kappa_half + 2.0 * exponent),
-    )
-}
-
-#[inline(always)]
-pub(crate) fn add_triplet(dst: &mut (f64, f64, f64), inc: (f64, f64, f64)) {
-    dst.0 += inc.0;
-    dst.1 += inc.1;
-    dst.2 += inc.2;
-}
-
-/// Like [`duchon_matern_block_taylor_r2j`], but also returns exact
-/// derivatives of the pure/log Taylor coefficients with respect to
-/// `psi = log(kappa)`.
-pub(crate) fn duchon_matern_block_taylor_r2j_triplet(
-    kappa: f64,
-    n_order: usize,
-    k_dim: usize,
-    j: usize,
-) -> ((f64, f64, f64), (f64, f64, f64)) {
-    let n = n_order as f64;
-    let k_half = 0.5 * k_dim as f64;
-    let nu = n - k_half;
-    let c_const = 1.0
-        / ((2.0 * std::f64::consts::PI).powf(k_half)
-            * 2.0_f64.powf(n - 1.0)
-            * factorial_f64(n_order - 1));
-    let c_exp = k_half - n;
-
-    let mut pure = (0.0, 0.0, 0.0);
-    let mut log_part = (0.0, 0.0, 0.0);
-    let log_kappa_half = (0.5 * kappa).ln();
-
-    if k_dim.is_multiple_of(2) {
-        let nu_int = n_order as i64 - (k_dim as i64) / 2;
-        let mu = nu_int.unsigned_abs() as usize;
-        let sign_mu = if mu.is_multiple_of(2) { 1.0 } else { -1.0 };
-
-        if nu_int >= 0 {
-            let nu_usize = nu_int as usize;
-
-            if j < nu_usize {
-                let sign = if j.is_multiple_of(2) { 1.0 } else { -1.0 };
-                let power = 2 * j as i32 - nu_usize as i32;
-                let coeff = 0.5 * sign * factorial_f64(nu_usize - j - 1)
-                    / factorial_f64(j)
-                    * 2.0_f64.powi(-power);
-                let exponent = c_exp + power as f64;
-                let value = c_const * coeff * kappa.powf(exponent);
-                add_triplet(&mut pure, psi_power_triplet(value, exponent));
-            }
-
-            if j >= nu_usize {
-                let k = j - nu_usize;
-                let inv_fac = 1.0 / (factorial_f64(k) * factorial_f64(nu_usize + k));
-                let power = (2 * k + nu_usize) as i32;
-                let exponent = c_exp + power as f64;
-                let kp_base = c_const * kappa.powf(exponent) * 2.0_f64.powi(-power);
-
-                let log_base = -sign_mu * kp_base * inv_fac;
-                add_triplet(&mut log_part, psi_power_triplet(log_base, exponent));
-                add_triplet(
-                    &mut pure,
-                    psi_power_log_triplet(log_base, exponent, log_kappa_half),
-                );
-
-                let psi_sum = digamma_pos_int(k + 1) + digamma_pos_int(nu_usize + k + 1);
-                let digamma_base = sign_mu * 0.5 * kp_base * inv_fac * psi_sum;
-                add_triplet(&mut pure, psi_power_triplet(digamma_base, exponent));
-            }
-        } else {
-            let k = j;
-            let inv_fac = 1.0 / (factorial_f64(k) * factorial_f64(mu + k));
-            let power = (mu + 2 * k) as i32;
-            let exponent = c_exp + power as f64;
-            let kp_base = c_const * kappa.powf(exponent) * 2.0_f64.powi(-power);
-
-            let log_base = -sign_mu * kp_base * inv_fac;
-            add_triplet(&mut log_part, psi_power_triplet(log_base, exponent));
-            add_triplet(
-                &mut pure,
-                psi_power_log_triplet(log_base, exponent, log_kappa_half),
-            );
-
-            let psi_sum = digamma_pos_int(k + 1) + digamma_pos_int(mu + k + 1);
-            let digamma_base = sign_mu * 0.5 * kp_base * inv_fac * psi_sum;
-            add_triplet(&mut pure, psi_power_triplet(digamma_base, exponent));
-        }
-    } else {
-        let nu_abs = nu.abs();
-        // |ν| = l + ½ ⇒ l = |ν| − ½. (The earlier `2|ν| − 1` form computed `2l`,
-        // not `l`: it is correct only at ν = ½, and for |ν| ≥ 3/2 it selected the
-        // K_{2|ν|−½} polynomial instead of K_{|ν|}, collapsing the Taylor
-        // coefficients — e.g. the r⁰ diagonal term of the ν = 3/2 block to 0,
-        // which broke the d=1 / power≥2 Duchon penalty diagonal — gam#1604.)
-        let l = (nu_abs - 0.5).round().max(0.0) as usize;
-        let prefactor_const = (std::f64::consts::PI / 2.0).sqrt();
-        let prefactor_exp = -0.5;
-        let target = 2 * j;
-
-        for i in 0..=l {
-            let c_i = gamma_lanczos((l + i + 1) as f64)
-                / (gamma_lanczos((i + 1) as f64) * gamma_lanczos((l - i + 1) as f64));
-            let p_f64 = nu - 0.5 - i as f64;
-            let p_round = p_f64.round() as i64;
-            if p_f64 != p_round as f64 {
-                continue;
-            }
-            let q_needed = target as i64 - p_round;
-            if q_needed < 0 {
-                continue;
-            }
-            let q = q_needed as usize;
-            let sign = if q.is_multiple_of(2) { 1.0 } else { -1.0 };
-            let exponent = c_exp + prefactor_exp - i as f64 + q as f64;
-            let value = c_const * prefactor_const * c_i * 2.0_f64.powi(-(i as i32)) * sign
-                / gamma_lanczos((q + 1) as f64)
-                * kappa.powf(exponent);
-            add_triplet(&mut pure, psi_power_triplet(value, exponent));
-        }
-    }
-
-    (pure, log_part)
 }
 
 /// Taylor r^{2j} coefficients for integer-ν Matérn block.
@@ -972,9 +747,8 @@ pub(crate) fn duchon_matern_block_taylor_rk_half_integer_nu(
     k: usize,
 ) -> (f64, f64) {
     let nu_abs = nu.abs();
-    // |ν| = l + ½ ⇒ l = |ν| − ½. (The earlier `2|ν| − 1` form computed `2l`,
-    // not `l` — see the matching note in `duchon_matern_block_taylor_r2j_triplet`;
-    // gam#1604.)
+    // |ν| = l + ½ ⇒ l = |ν| − ½. With `2|ν| − 1` the r⁰ term of the ν = 3/2 block was 0
+    // and the diagonal of the penalty wrong for d = 1 and power ≥ 2 (gam#1604).
     let l = (nu_abs - 0.5).round().max(0.0) as usize;
     // Compute the polynomial coefficients C_i / (2κ)^i for each r-power.
     //
@@ -1046,186 +820,13 @@ pub(crate) fn duchon_polyharmonic_block_taylor_rk(m: usize, k_dim: usize, k: usi
     }
 }
 
-/// Roundings that form one polyharmonic block's `ln r` summand `a_m · c_m` of
-/// the `r^{2j}` Taylor coefficient.
-///
-/// The `ln r` parts cancel across the blocks to a real zero for every `κ` (the
-/// partial-fraction identity), so a constant every summand shares, `π` or `κ`
-/// as represented, cancels with them; only the operations that form each
-/// summand are left in the residue:
-/// - `a_m = ±κ^e·C`: one `powf` and one product (the binomial is exact);
-/// - `c_m = ±1/(2^{2m−1}·π^{d/2}·(m−1)!·(m−d/2)!)`: the power of two is exact,
-///   one `powf`, the two factorials, three products and one quotient;
-/// - `a_m·c_m`: one product.
-pub(crate) fn polyharmonic_log_summand_roundings(m: usize, k_dim: usize) -> usize {
-    2 + 1 + factorial_roundings(m - 1) + factorial_roundings(m - k_dim / 2) + 3 + 1 + 1
-}
-
-/// Roundings that form one integer-`ν` Matérn block's `ln r` summands of the
-/// ψ-triplet collision coefficient ([`duchon_matern_block_taylor_r2j_triplet`]),
-/// up to and including their combination into the three sums:
-/// - `b_n`: one `powf` and one product;
-/// - `c = 1/((2π)^{d/2}·2^{n−1}·(n−1)!)`: two `powf`, the factorial, two
-///   products and one quotient;
-/// - `c·κ^e·2^{−e'}`: one `powf` and one product (the power of two is exact);
-/// - `1/(k!(|ν|+k)!)`: the two factorials, a product and a reciprocal;
-/// - the log base `∓(…)·(…)`: one product, and the triplet's `e²·v`: two;
-/// - the combination `β²·b_n·ℓ₀ + 2β·b_n·ℓ₁ + b_n·ℓ₂`: three products and two
-///   additions.
-pub(crate) fn matern_log_triplet_summand_roundings(
-    n_order: usize,
-    k_dim: usize,
-    j: usize,
-) -> usize {
-    let nu = n_order as i64 - (k_dim as i64) / 2;
-    let mu = nu.unsigned_abs() as usize;
-    let k = if nu >= 0 { j.saturating_sub(mu) } else { j };
-    2 + (3 + factorial_roundings(n_order - 1) + 2)
-        + 2
-        + (factorial_roundings(k) + factorial_roundings(mu + k) + 2)
-        + 1
-        + 2
-        + 5
-}
-
-pub(crate) fn duchon_phi_even_derivative_collision_psi_triplet(
-    length_scale: f64,
-    p_order: usize,
-    s_order: usize,
-    k_dim: usize,
-    coeffs: &DuchonPartialFractionCoeffs,
-    j: usize,
-) -> Result<(f64, f64, f64), BasisError> {
-    let smoothness_order = 2 * (p_order + s_order);
-    let required = k_dim + 2 * j;
-
-    if smoothness_order <= required {
-        // The exact two-block / transformation-normal path needs analytic
-        // length-scale derivatives of the kernel, finite only when
-        // 2(p+s) > k_dim + 2j.
-        return Err(BasisError::duchon_smoothness_insufficient(
-            format!("collision derivative phi^({}) psi triplet", 2 * j),
-            2 * j,
-            k_dim,
-            p_order,
-            s_order as f64,
-        ));
-    }
-
-    let kappa =
-        duchon_inverse_length_scale(length_scale, "Duchon even-derivative collision ψ-triplet")?;
-    let mut value = CompensatedSum::default();
-    let mut psi = CompensatedSum::default();
-    let mut psi_psi = CompensatedSum::default();
-    let mut log_value = CompensatedSum::default();
-    let mut log_psi = CompensatedSum::default();
-    let mut log_psi_psi = CompensatedSum::default();
-    let mut log_abs_scale = CompensatedSum::default();
-    // The band of the three `ln r` residues, product by product: each product's
-    // formation roundings plus the compensated sum's `2u`.
-    let mut log_cancel_band = 0.0_f64;
-
-    for (m, &a_m) in coeffs.a.iter().enumerate().skip(1) {
-        if a_m == 0.0 {
-            continue;
-        }
-        let alpha_m = duchon_coeff_exponents(p_order, s_order, m);
-        let (pure, log) = duchon_polyharmonic_block_taylor_r2j(m, k_dim, j);
-        value.add(a_m * pure);
-        psi.add(alpha_m * a_m * pure);
-        psi_psi.add(alpha_m * alpha_m * a_m * pure);
-        log_value.add(a_m * log);
-        log_psi.add(alpha_m * a_m * log);
-        log_psi_psi.add(alpha_m * alpha_m * a_m * log);
-        log_abs_scale.add((a_m * log).abs());
-        log_abs_scale.add((alpha_m * a_m * log).abs());
-        log_abs_scale.add((alpha_m * alpha_m * a_m * log).abs());
-        if log != 0.0 {
-            // `α²·a_m·ℓ` is the longest: two products past the summand.
-            log_cancel_band += gam_linalg::roundoff::compensated_band(
-                polyharmonic_log_summand_roundings(m, k_dim) + 2,
-                (a_m * log).abs()
-                    + (alpha_m * a_m * log).abs()
-                    + (alpha_m * alpha_m * a_m * log).abs(),
-            );
-        }
-    }
-
-    for (n, &b_n) in coeffs.b.iter().enumerate().skip(1) {
-        if b_n == 0.0 {
-            continue;
-        }
-        let beta_n = duchon_coeff_exponents(p_order, s_order, n);
-        let (pure, log) = duchon_matern_block_taylor_r2j_triplet(kappa, n, k_dim, j);
-        value.add(b_n * pure.0);
-        psi.add(beta_n * b_n * pure.0 + b_n * pure.1);
-        psi_psi.add(beta_n * beta_n * b_n * pure.0 + 2.0 * beta_n * b_n * pure.1 + b_n * pure.2);
-        log_value.add(b_n * log.0);
-        log_psi.add(beta_n * b_n * log.0 + b_n * log.1);
-        log_psi_psi.add(beta_n * beta_n * b_n * log.0 + 2.0 * beta_n * b_n * log.1 + b_n * log.2);
-        // Every PRODUCT the three sums accumulate, in absolute value. A Matern
-        // block's ψ and ψψ summands are themselves two- and three-term sums, so
-        // charging only the composed summand would miss the cancellation inside
-        // it and understate the band.
-        log_abs_scale.add((b_n * log.0).abs());
-        log_abs_scale.add((beta_n * b_n * log.0).abs());
-        log_abs_scale.add((b_n * log.1).abs());
-        log_abs_scale.add((beta_n * beta_n * b_n * log.0).abs());
-        log_abs_scale.add((2.0 * beta_n * b_n * log.1).abs());
-        log_abs_scale.add((b_n * log.2).abs());
-        if log != (0.0, 0.0, 0.0) {
-            log_cancel_band += gam_linalg::roundoff::compensated_band(
-                matern_log_triplet_summand_roundings(n, k_dim, j),
-                (b_n * log.0).abs()
-                    + (beta_n * b_n * log.0).abs()
-                    + (b_n * log.1).abs()
-                    + (beta_n * beta_n * b_n * log.0).abs()
-                    + (2.0 * beta_n * b_n * log.1).abs()
-                    + (b_n * log.2).abs(),
-            );
-        }
-    }
-
-    let value = value.value();
-    let psi = psi.value();
-    let psi_psi = psi_psi.value();
-    let log_value = log_value.value();
-    let log_psi = log_psi.value();
-    let log_psi_psi = log_psi_psi.value();
-    let log_abs_scale = log_abs_scale.value();
-    // All three `ln r` coefficient sums cancel exactly, so each carries only its
-    // Kahan-Babuska-Neumaier forward error `(2 + k)·u·Σ|terms|` (Higham, *ASNA*
-    // 2nd ed., §4.3), with `k` the roundings that formed each summand: counted
-    // per block above, through the block's own Γ, power and quotient roundings
-    // and the triplet's combination (the combination alone, `k = 5`, missed the
-    // coefficients' formation). The band is taken over every product the three
-    // sums accumulate, which majorizes each sum's own, so one band covers all
-    // three.
-    if log_value.abs().max(log_psi.abs()).max(log_psi_psi.abs()) > log_cancel_band {
-        crate::bail_invalid_basis!(
-            "Duchon Taylor a_{} log-coefficient derivative did not cancel: \
-             log=({log_value:.6e}, {log_psi:.6e}, {log_psi_psi:.6e}), \
-             value=({value:.6e}, {psi:.6e}, {psi_psi:.6e}), log_abs_scale={log_abs_scale:.6e}, band={log_cancel_band:.6e}; \
-             p={p_order}, s={s_order}, d={k_dim}",
-            2 * j
-        );
-    }
-
-    let factorial_2j = gamma_lanczos((2 * j + 1) as f64);
-    Ok((
-        factorial_2j * value,
-        factorial_2j * psi,
-        factorial_2j * psi_psi,
-    ))
-}
-
 /// Resolve the FROZEN radial chart that every Duchon ψ-derivative is taken in.
 ///
 /// `build_duchon_basis` ADOPTS a data-metric radial reparameterization `V`
 /// whenever the constrained kernel block has columns and the spec carries no
 /// frozen one (#1355), then freezes it into
-/// `BasisMetadata::Duchon::radial_reparam`. The design, the native penalties
-/// and the operator penalties are all assembled in `Z·V`, and every
+/// `BasisMetadata::Duchon::radial_reparam`. The design and the penalties are
+/// assembled in `Z·V`, and every
 /// ψ-derivative on this path is a FROZEN-chart derivative: `V` is held at the
 /// cold build and replayed onto the spec at each trial κ, which is exactly what
 /// the κ-optimizer does before asking for one.
@@ -1339,15 +940,8 @@ pub(crate) fn build_duchon_design_psi_derivativeswithworkspace(
     )
 }
 
-pub(crate) fn duchon_operator_penalties_requested(spec: &DuchonOperatorPenaltySpec) -> bool {
-    matches!(spec.mass, OperatorPenaltySpec::Active { .. })
-        || matches!(spec.tension, OperatorPenaltySpec::Active { .. })
-        || matches!(spec.stiffness, OperatorPenaltySpec::Active { .. })
-}
-
 /// Per-axis ψ derivatives of a hybrid Duchon basis — the anisotropic sibling of
-/// [`build_duchon_basis_log_kappa_derivativeswith_collocationwithworkspace`]
-/// (gam#2735).
+/// [`build_duchon_basis_log_kappa_derivatives`] (gam#2735).
 ///
 /// The design half is the family-agnostic
 /// `build_aniso_design_psi_derivatives`, which already handles
@@ -1359,12 +953,11 @@ pub(crate) fn duchon_operator_penalties_requested(spec: &DuchonOperatorPenaltySp
 /// first: this refuses rather than silently degrading, because a per-axis
 /// coordinate whose derivative came from the isotropic route would be a
 /// value/gradient desync rather than an approximation.
-pub fn build_duchon_basis_log_kappa_aniso_derivativeswith_collocationwithworkspace(
+pub fn build_duchon_basis_log_kappa_aniso_derivatives(
     data: ArrayView2<'_, f64>,
     spec: &DuchonBasisSpec,
     centers: ArrayView2<'_, f64>,
     identifiability_transform: Option<&Array2<f64>>,
-    operator_collocation_points: Option<ArrayView2<'_, f64>>,
     workspace: &mut BasisWorkspace,
 ) -> Result<AnisoBasisPsiDerivatives, BasisError> {
     let dim = data.ncols();
@@ -1441,62 +1034,13 @@ pub fn build_duchon_basis_log_kappa_aniso_derivativeswith_collocationwithworkspa
         workspace,
         &directions,
     )?;
-    let operator = if duchon_operator_penalties_requested(&spec.operator_penalties) {
-        let Some(collocation_points) = operator_collocation_points else {
-            crate::bail_invalid_basis!(
-                "Duchon per-axis operator penalty derivatives require realized collocation points"
-            );
-        };
-        crate::basis::build_duchon_operator_penalty_psi_derivatives_in_directions(
-            collocation_points,
-            centers,
-            spec,
-            identifiability_transform,
-            workspace,
-            &directions,
-        )?
-    } else {
-        vec![(Vec::new(), Vec::new(), Vec::new()); dim]
+    let as_derivatives = |penalties: Vec<Array2<f64>>| -> Vec<PenaltyPsiDerivative> {
+        penalties.into_iter().map(PenaltyPsiDerivative::from).collect()
     };
-
-    // Same order the isotropic bundle ships: native candidates then operator
-    // candidates, per axis. A mismatch here would misalign the ψ blocks against
-    // the realized penalty list, so it is asserted rather than assumed.
-    let mut penalties_first = Vec::with_capacity(dim);
-    let mut penalties_second_diag = Vec::with_capacity(dim);
-    let expected = native[0].0.len() + operator[0].0.len();
-    for axis in 0..dim {
-        if native[axis].0.len() != native[0].0.len()
-            || operator[axis].0.len() != operator[0].0.len()
-        {
-            crate::bail_invalid_basis!(
-                "Duchon per-axis penalty source counts disagree across axes: axis {axis} has \
-                 {}+{} blocks, axis 0 has {}+{}",
-                native[axis].0.len(),
-                operator[axis].0.len(),
-                native[0].0.len(),
-                operator[0].0.len()
-            );
-        }
-        let mut first = Vec::with_capacity(expected);
-        let mut second = Vec::with_capacity(expected);
-        first.extend(native[axis].1.iter().cloned());
-        first.extend(operator[axis].1.iter().cloned());
-        second.extend(native[axis].2.iter().cloned());
-        second.extend(operator[axis].2.iter().cloned());
-        if first.len() != expected || second.len() != expected {
-            crate::bail_invalid_basis!(
-                "Duchon per-axis penalty derivative count mismatch on axis {axis}: assembled \
-                 {}/{} against {expected} active sources",
-                first.len(),
-                second.len()
-            );
-        }
-        penalties_first.push(first.into_iter().map(PenaltyPsiDerivative::from).collect());
-        penalties_second_diag.push(second.into_iter().map(PenaltyPsiDerivative::from).collect());
-    }
-    result.penalties_first = penalties_first;
-    result.penalties_second_diag = penalties_second_diag;
+    (result.penalties_first, result.penalties_second_diag) = native
+        .into_iter()
+        .map(|axis| (as_derivatives(axis.1), as_derivatives(axis.2)))
+        .unzip();
     // Cross-axis PENALTY seconds are not provided: the outer solve consumes the
     // per-axis diagonal seconds plus the operator's exact cross-axis DESIGN
     // seconds, and an absent provider is the shape the anisotropic Matérn's
@@ -1506,12 +1050,11 @@ pub fn build_duchon_basis_log_kappa_aniso_derivativeswith_collocationwithworkspa
     Ok(result)
 }
 
-pub fn build_duchon_basis_log_kappa_derivativeswith_collocationwithworkspace(
+pub fn build_duchon_basis_log_kappa_derivatives(
     data: ArrayView2<'_, f64>,
     spec: &DuchonBasisSpec,
     centers: ArrayView2<'_, f64>,
     identifiability_transform: Option<&Array2<f64>>,
-    operator_collocation_points: Option<ArrayView2<'_, f64>>,
     workspace: &mut BasisWorkspace,
 ) -> Result<BasisPsiDerivativeBundle, BasisError> {
     let design_operator = build_duchon_design_psi_derivativeswithworkspace(
@@ -1521,52 +1064,18 @@ pub fn build_duchon_basis_log_kappa_derivativeswith_collocationwithworkspace(
         identifiability_transform,
         workspace,
     )?;
-    let (native_sources, native_first, native_second) =
-        build_duchon_native_penalty_psi_derivatives_in_directions(
-            centers,
-            spec,
-            identifiability_transform,
-            workspace,
-            &[DuchonPsiDirection::Global],
-        )?
-        .remove(0);
-    let (operator_sources, operator_first, operator_second) = if duchon_operator_penalties_requested(
-        &spec.operator_penalties,
-    ) {
-        let Some(collocation_points) = operator_collocation_points else {
-            crate::bail_invalid_basis!(
-                "Duchon log-kappa operator penalty derivatives require realized collocation points"
-            );
-        };
-        build_duchon_operator_penalty_psi_derivatives(
-            collocation_points,
-            centers,
-            spec,
-            identifiability_transform,
-            workspace,
-        )?
-    } else {
-        (Vec::new(), Vec::new(), Vec::new())
-    };
-    let mut penalties_derivative = Vec::with_capacity(native_first.len() + operator_first.len());
-    penalties_derivative.extend(native_first);
-    penalties_derivative.extend(operator_first);
-    let mut penaltiessecond_derivative =
-        Vec::with_capacity(native_second.len() + operator_second.len());
-    penaltiessecond_derivative.extend(native_second);
-    penaltiessecond_derivative.extend(operator_second);
-    let expected_derivative_count = native_sources.len() + operator_sources.len();
-    if penalties_derivative.len() != expected_derivative_count {
-        crate::bail_invalid_basis!(
-            "Duchon penalty derivative count mismatch: assembled {}, expected {} from active penalty sources",
-            penalties_derivative.len(),
-            expected_derivative_count
-        );
-    }
+    let penalties = build_duchon_native_penalty_psi_derivatives_in_directions(
+        centers,
+        spec,
+        identifiability_transform,
+        workspace,
+        &[DuchonPsiDirection::Global],
+    )?
+    .remove(0);
     Ok(BasisPsiDerivativeBundle::operator_backed(
         design_operator,
-        penalties_derivative.into_iter().map(PenaltyPsiDerivative::from).collect(),
-        penaltiessecond_derivative.into_iter().map(PenaltyPsiDerivative::from).collect(),
+        penalties.1.into_iter().map(PenaltyPsiDerivative::from).collect(),
+        penalties.2.into_iter().map(PenaltyPsiDerivative::from).collect(),
     ))
 }
 
@@ -2102,7 +1611,7 @@ mod end_to_end_1604_tests {
                 nullspace_order: DuchonNullspaceOrder::Linear,
                 identifiability: SpatialIdentifiability::None,
                 aniso_log_scales: None,
-                operator_penalties: DuchonOperatorPenaltySpec::default(),
+                operator_penalties: DuchonOperatorPenaltySpec::all_disabled(),
                 boundary: OneDimensionalBoundary::Open,
                 radial_reparam: None,
             };

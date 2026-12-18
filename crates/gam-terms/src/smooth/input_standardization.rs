@@ -1,7 +1,7 @@
 //! Isotropic input-scale estimation for Euclidean spatial smooths.
 
 use crate::{IsotropicScale, basis::BasisError};
-use gam_math::sparse_grid::CompensatedSum;
+use gam_math::roundoff::CompensatedSum;
 use ndarray::ArrayView2;
 
 /// Compute an **isotropic** input scale for spatial inputs — a single spread

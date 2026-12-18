@@ -89,7 +89,7 @@ pub(crate) use gam_terms::basis::monotone_warp_knots_from_seed;
 ///
 /// # Read off the row program, not argued
 ///
-/// `sls_row_nll_wiggle` composes the basis into the row jet at two places, and
+/// `sls_wiggle_program` composes the basis into the row at two places, and
 /// the second is the one that sets this order:
 ///
 /// ```text

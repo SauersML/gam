@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+import polars as pl
 import pytest
 
 import gamfit
@@ -42,6 +43,68 @@ def test_a_column_of_strings_is_a_factor(kind: str) -> None:
         assert error < 0.1, f"level {level}: {error}"
 
 
+def _names(model) -> list[str]:
+    return [row["name"] for row in model.summary().coefficients]
+
+
+# A group of numbers was a factor for the command line. In Python it was one for `factor(site)`
+# alone, and `x:site` beside it multiplied by the number of the site.
+def test_a_numbered_group_is_the_same_factor_in_every_table() -> None:
+    rng = np.random.default_rng(5)
+    code = np.arange(240) % 3
+    x = rng.uniform(-1.0, 1.0, 240)
+    y = np.array([1.0, -2.0, 0.5])[code] * x + code + rng.normal(0.0, 0.1, 240)
+    columns = {"x": x, "site": np.array([3, 10, 200])[code], "y": y}
+    frame = pd.DataFrame(columns)
+    lists = {name: values.tolist() for name, values in columns.items()}
+    tables = {
+        "text": frame.astype({"site": str}),
+        "int64": frame,
+        "uint8": frame.astype({"site": "uint8"}),
+        "float64": frame.astype({"site": "float64"}),
+        "nullable": frame.astype({"site": "Int64"}),
+        "arrays": columns,
+        "lists": lists,
+        "lists of floats": {**lists, "site": [float(site) for site in lists["site"]]},
+        "records": frame.to_dict("records"),
+        "polars": pl.DataFrame(lists),
+    }
+    models = {
+        kind: gamfit.fit(table, "y ~ factor(site) + x + x:site") for kind, table in tables.items()
+    }
+    names = _names(models["text"])
+    levels = [name for name in names if name.startswith("site[")]
+    assert levels == ["site[3]", "site[10]", "site[200]"]
+    expected = _predict(models["text"], tables["text"])
+    assert np.sqrt(np.mean((expected - y) ** 2)) < 0.12
+    for kind, model in models.items():
+        assert _names(model) == names, kind
+        for rows in (tables[kind], tables["float64"], tables["lists"]):
+            np.testing.assert_allclose(_predict(model, rows), expected, atol=1e-7, err_msg=kind)
+
+    array = frame.to_numpy()
+    model = gamfit.fit(array, "x2 ~ factor(x1) + x0 + x0:x1")
+    np.testing.assert_allclose(_predict(model, array[:, :2]), expected, atol=1e-7)
+
+
+# As `float64` these two are one number.
+def test_a_long_number_of_a_group_keeps_its_digits() -> None:
+    ids = [2**53, 2**53 + 1]
+    code = np.arange(60) % 2
+    y = 5.0 * code + np.random.default_rng(6).normal(0.0, 0.1, 60)
+    site = [ids[index] for index in code]
+    for table in (
+        pd.DataFrame({"site": np.array(site, dtype="int64"), "y": y}),
+        pd.DataFrame({"site": np.array(site, dtype="uint64"), "y": y}),
+        pd.DataFrame({"site": pd.array(site, dtype="Int64"), "y": y}),
+        {"site": site, "y": y.tolist()},
+        pl.DataFrame({"site": site, "y": y}),
+    ):
+        model = gamfit.fit(table, "y ~ factor(site)")
+        assert _names(model) == ["Intercept", *(f"site[{number}]" for number in ids)]
+        np.testing.assert_allclose(_predict(model, table)[:2], [0.0, 5.0], atol=0.2)
+
+
 @pytest.fixture(scope="module")
 def groups() -> pd.DataFrame:
     """Most rows have the level `a`, so the mean of the rows is not the mean of the levels."""
@@ -66,7 +129,7 @@ def test_only_a_random_effect_takes_a_new_level(groups: pd.DataFrame) -> None:
             assert abs(_predict(model, new)[0] - 6.0) < 1.5, term
         else:
             assert not model.check(new).ok, term
-            words = "unseen level 'z'" if column == "g" else None
+            words = "unseen level 'z'" if column == "g" else "unseen level '1999'"
             with pytest.raises(gamfit.errors.GamfitError, match=words):
                 model.predict(new)
 

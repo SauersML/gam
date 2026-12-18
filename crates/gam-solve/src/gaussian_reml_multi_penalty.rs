@@ -72,7 +72,7 @@ use gam_linalg::roundoff::{
 };
 use gam_linalg::utils::validate_finite_symmetric_matrix;
 use gam_linalg::utils::frobenius_norm;
-use gam_math::sparse_grid::CompensatedSum;
+use gam_math::roundoff::CompensatedSum;
 use gam_problem::{Derivative, OuterEval};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 
@@ -1184,8 +1184,7 @@ mod tests {
             let information = &fit.reml_hessian;
             let covariance =
                 certified_spd_inverse(information, SymmetricAssembly::Mirrored, "information")
-                    .expect("a minimum")
-                    .into_inverse();
+                    .expect("a minimum");
             let error = |along: [f64; 2]| {
                 let along = Array1::from(along.to_vec());
                 along.dot(&covariance.dot(&along)).sqrt()
@@ -1208,9 +1207,9 @@ mod tests {
         let (n, p, m) = (120, 8, 2);
         let x = cosine_design(n, p);
         let draws = normal_matrix(n, m, &mut StdRng::seed_from_u64(29_460_007)) * 0.1;
-        let gram = certified_spd_inverse(&fast_ata(&x), SymmetricAssembly::Mirrored, "design")
+        let inverse = certified_spd_inverse(&fast_ata(&x), SymmetricAssembly::Mirrored, "design")
             .expect("cosines of full rank");
-        let explained = fast_ab(&x, &fast_ab(gram.inverse(), &fast_atb(&x, &draws)));
+        let explained = fast_ab(&x, &fast_ab(&inverse, &fast_atb(&x, &draws)));
         let line = Array2::from_shape_fn((p, m), |(row, col)| {
             if row < 2 { 1.0 + row as f64 + col as f64 } else { 0.0 }
         });

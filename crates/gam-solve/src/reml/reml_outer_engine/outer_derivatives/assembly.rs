@@ -588,7 +588,7 @@ fn second_response_traces(
     }
     let subspace = solution.penalty_subspace_trace.as_deref();
     let modes: Vec<&Array1<f64>> = coords.iter().map(|coord| coord.v).collect();
-    let rhs_correction = deriv.mode_response_rhs_correction();
+    let rhs_correction = deriv.mode_response_motion().required()?;
     // `∂ⱼH·vᵢ` for every `i` and `DᵦH[β̇ⱼ]·vᵢ` for `i ≤ j`, one matrix product per coordinate: a
     // drift that lives in the rows walks them once for all the modes it meets, not once per pair.
     let mut stacked = Array2::<f64>::zeros((modes.first().map_or(0, |v| v.len()), modes.len()));
@@ -647,7 +647,7 @@ fn second_response_traces(
     }
 
     let responses = first.second_responses(indices, &right_hand_sides)?;
-    let triples: Vec<(Array1<f64>, Array1<f64>, Array1<f64>)> = indices
+    let responses: Vec<PairResponse> = indices
         .iter()
         .zip(responses)
         .map(|(&(i, j), response)| (coords[i].v.clone(), coords[j].v.clone(), response))
@@ -655,8 +655,7 @@ fn second_response_traces(
     // A row kernel that contracts `F` itself answers every pair in one pass, without forming the
     // drifts (gam#2922, #3322).
     if let Some((factor, _)) = factor.filter(|_| solution.free_curvature.is_none())
-        && deriv.has_hessian_second_derivative_correction_traces()
-        && let Some(traces) = deriv.hessian_second_derivative_correction_traces(factor, &triples)?
+        && let Some(traces) = deriv.second_traces(factor, &responses)?
     {
         if traces.len() != indices.len() {
             return Err(format!(
@@ -668,17 +667,13 @@ fn second_response_traces(
         }
         return Ok(traces);
     }
-    if subspace.is_some() && deriv.has_batched_hessian_second_derivative_corrections() {
-        return Ok(deriv
-            .hessian_second_derivative_corrections_result(&triples)?
-            .iter()
-            .map(|correction| correction.as_ref().map_or(0.0, trace))
-            .collect());
+    let traced = |drift: &Option<DriftDerivResult>| drift.as_ref().map_or(0.0, trace);
+    if subspace.is_some() && deriv.batches() {
+        return Ok(deriv.second(&responses)?.iter().map(traced).collect());
     }
-    first_then_parallel(triples.len(), |index| {
-        let (v_i, v_j, response) = &triples[index];
-        let correction = deriv.hessian_second_derivative_correction_result(v_i, v_j, response)?;
-        Ok(correction.as_ref().map_or(0.0, trace))
+    first_then_parallel(responses.len(), |index| {
+        let drifts = deriv.second(std::slice::from_ref(&responses[index]))?;
+        Ok(drifts.first().map_or(0.0, traced))
     })
     .into_iter()
     .collect()

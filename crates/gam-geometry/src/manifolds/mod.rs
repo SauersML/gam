@@ -1,17 +1,10 @@
-//! Concrete Riemannian manifold implementations.
-//!
-//! Each submodule provides one manifold family (its embedding, projection,
-//! exponential/logarithm maps, distance, and curvature). The core trait and
-//! the [`ManifoldSpec`](crate::manifold::ManifoldSpec) builder live one level
-//! up in [`crate::manifold`]; these are the structs it instantiates.
-//!
-//! Primary manifold types are re-exported at the crate root so callers use one
-//! canonical import surface.
+//! One module per manifold family: its embedding, tangent projection, exponential, logarithm and
+//! metric. The trait they implement and the [`ManifoldSpec`](crate::manifold::ManifoldSpec) that
+//! builds them are in [`crate::manifold`].
 
 pub mod circle;
-/// Axioms every [`RiemannianManifold`](crate::manifold::RiemannianManifold)
-/// implementation must satisfy, checked against one shared inventory keyed off
-/// [`ManifoldSpec`](crate::manifold::ManifoldSpec).
+/// Axioms every [`RiemannianManifold`](crate::manifold::RiemannianManifold) must satisfy, checked
+/// for each [`ManifoldSpec`](crate::manifold::ManifoldSpec) in one inventory.
 #[cfg(test)]
 mod conformance_tests;
 pub mod constant_curvature;

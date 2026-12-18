@@ -260,7 +260,7 @@ pub(crate) fn exact_newton_joint_kkt_residual_for_ift(
 /// precision cannot be rescued by projecting onto the optimizer's active face:
 /// that projection changes an inequality into an equality and manufactures
 /// zero variance in every constraint-normal direction.
-fn spd_covariance_from_precision(
+pub(crate) fn spd_covariance_from_precision(
     precision: &Array2<f64>,
     face: &str,
 ) -> Result<Array2<f64>, CustomFamilyError> {
@@ -273,7 +273,6 @@ fn spd_covariance_from_precision(
         gam_linalg::roundoff::SymmetricAssembly::Mirrored,
         face,
     )
-        .map(|certified| certified.into_inverse())
         .map_err(|error| CustomFamilyError::trial_point(format!(
             "joint posterior precision is non-PD at the converged optimum or its inverse could not be certified on the {face}: {error}"
         )))

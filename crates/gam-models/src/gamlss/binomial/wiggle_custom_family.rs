@@ -4,6 +4,8 @@
 // resolve through the parent namespace.
 use super::*;
 
+jeffreys_information_forms!(BinomialLocationScaleWiggleFamily);
+
 impl crate::custom_family::JeffreysArming for BinomialLocationScaleWiggleFamily {
     fn with_jeffreys_armed(
         &self,
@@ -232,6 +234,8 @@ impl CustomFamily for BinomialLocationScaleWiggleFamily {
             .hessian_along_both(&designs, d_beta_u_flat, d_betav_flat)
             .map(Some)
     }
+
+    jeffreys_information_hooks!();
 
     fn joint_jeffreys_information_matches_observed_hessian(&self) -> bool {
         // Expected Fisher information override (gam#1020): observed-Hessian

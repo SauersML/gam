@@ -455,7 +455,7 @@ impl FormulaFitResult {
                 data,
                 config,
                 result,
-                saved.survival_time_basis,
+                recorded(saved.survival_time_basis, "survival time basis")?,
             )?,
             FitResult::SurvivalMarginalSlope(result) => payload_for_survival_marginal_slope(
                 formula,
@@ -471,7 +471,7 @@ impl FormulaFitResult {
                 config,
                 recorded(saved.frailty, "frailty")?,
                 result,
-                saved.survival_time_basis,
+                recorded(saved.survival_time_basis, "survival time basis")?,
             )?,
             FitResult::LatentBinary(result) => payload_for_latent_binary(
                 formula,
@@ -479,7 +479,7 @@ impl FormulaFitResult {
                 config,
                 recorded(saved.frailty, "frailty")?,
                 result,
-                saved.survival_time_basis,
+                recorded(saved.survival_time_basis, "survival time basis")?,
             )?,
         };
         // A later warm start tells a resume from a new fit by the inputs the

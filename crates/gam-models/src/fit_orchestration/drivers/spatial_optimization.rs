@@ -27,43 +27,21 @@ include!("spatial_single_block_caches.rs");
 ///
 /// A coordinate whose penalty geometry cannot be projected (no positive
 /// penalty eigenvalue, or a design that does not reach its range) keeps the
-/// precision box `[ln ε, ln(1/ε)]` around unit strength; so does a coordinate
-/// beyond the penalties the design carries, with a warning, since the layout
-/// then disagrees with the fit.
+/// precision box around unit strength, and so does a coordinate
+/// beyond the penalties the design carries. The rule is the one that every other search uses
+/// ([`resolvability_domain_from_gram_blocks`](gam_solve::estimate::rho_domain::resolvability_domain_from_gram_blocks)),
+/// with the penalties that share columns read together.
 pub(crate) fn joint_rho_resolvability_domain(
     design: &DesignMatrix,
     penalties: &[gam_terms::smooth::BlockwisePenalty],
     rho_dim: usize,
 ) -> (Array1<f64>, Array1<f64>) {
-    let precision_box = gam_solve::estimate::rho_domain::precision_box();
-    let mut lower = Array1::<f64>::from_elem(rho_dim, precision_box.0);
-    let mut upper = Array1::<f64>::from_elem(rho_dim, precision_box.1);
-    if rho_dim > penalties.len() {
-        log::debug!(
-            "[spatial-kappa] joint rho domain: {rho_dim} coordinates but {} penalty blocks; \
-             the coordinates past the blocks keep the precision box",
-            penalties.len()
-        );
-    }
     let dense = design.to_dense();
-    for (k, penalty) in penalties.iter().take(rho_dim).enumerate() {
-        let range = penalty.col_range.clone();
-        if range.end > dense.ncols() || range.start >= range.end {
-            continue;
-        }
-        let block = dense.slice(ndarray::s![.., range.start..range.end]);
-        let gram = block.t().dot(&block);
-        let Some(gammas) = gam_custom_family::penalty_range_gammas_from_gram(&gram, &penalty.local)
-        else {
-            continue;
-        };
-        let Some((lo, hi)) = gam_custom_family::resolvability_interval(&gammas) else {
-            continue;
-        };
-        lower[k] = lo.max(gam_problem::LOG_STRENGTH_MIN);
-        upper[k] = hi.min(gam_problem::LOG_STRENGTH_MAX);
-    }
-    (lower, upper)
+    gam_solve::estimate::rho_domain::resolvability_domain_from_gram_blocks(
+        &dense.t().dot(&dense),
+        penalties.iter().map(|penalty| (penalty.col_range.clone(), &penalty.local)),
+        rho_dim,
+    )
 }
 
 /// [`joint_rho_resolvability_domain`] for a search that starts from `incumbent`. The ridge of a
@@ -117,27 +95,18 @@ pub(crate) fn realized_blocks_rho_domain(
 
 /// The per-coordinate ρ domain of one penalized block given as a design and
 /// its penalties as full-block matrices (a survival time block, a prepared
-/// score-warp or link-deviation block): each penalty's resolvability interval
-/// against the block's Gram, intersected with the representable strength
-/// range; a penalty without design curvature keeps the precision box.
-pub(crate) fn penalized_block_rho_domain<'a>(
+/// score-warp or link-deviation block), by the rule of
+/// [`joint_rho_resolvability_domain`].
+pub(crate) fn penalized_block_rho_domain(
     design: &DesignMatrix,
-    penalties: impl IntoIterator<Item = &'a Array2<f64>>,
-) -> (Vec<f64>, Vec<f64>) {
+    penalties: &[Array2<f64>],
+) -> (Array1<f64>, Array1<f64>) {
     let dense = design.to_dense();
-    let gram = dense.t().dot(&dense);
-    let mut lower = Vec::new();
-    let mut upper = Vec::new();
-    for penalty in penalties {
-        let interval = (penalty.nrows() == gram.nrows() && penalty.ncols() == gram.ncols())
-            .then(|| gam_custom_family::penalty_range_gammas_from_gram(&gram, penalty))
-            .flatten()
-            .and_then(|gammas| gam_custom_family::resolvability_interval(&gammas));
-        let (lo, hi) = gam_solve::estimate::rho_domain::coordinate_domain(interval, None);
-        lower.push(lo);
-        upper.push(hi);
-    }
-    (lower, upper)
+    gam_solve::estimate::rho_domain::resolvability_domain_from_gram_blocks(
+        &dense.t().dot(&dense),
+        penalties.iter().map(|penalty| (0..dense.ncols(), penalty)),
+        penalties.len(),
+    )
 }
 
 /// Search the length scales jointly with the smoothing strengths and return the better of two
@@ -2206,6 +2175,9 @@ pub struct ExactJointHyperSetup {
     auxiliary0: Array1<f64>,
     auxiliary_lower: Array1<f64>,
     auxiliary_upper: Array1<f64>,
+    /// Whether the strengths are searched here also where nothing else is. A fit asks for it whose
+    /// criterion is not the one `fit_custom_family` selects them by.
+    strengths_are_searched: bool,
 }
 
 impl ExactJointHyperSetup {
@@ -2272,7 +2244,21 @@ impl ExactJointHyperSetup {
             auxiliary0: Array1::zeros(0),
             auxiliary_lower: Array1::zeros(0),
             auxiliary_upper: Array1::zeros(0),
+            strengths_are_searched: false,
         }
+    }
+
+    pub(crate) fn with_strengths_searched(mut self, searched: bool) -> Self {
+        self.strengths_are_searched = searched;
+        self
+    }
+
+    /// Whether the exact-joint driver runs a search. Where it runs none, the fit it calls selects
+    /// the strengths.
+    pub(crate) fn is_searched(&self, kappa_enabled: bool) -> bool {
+        self.strengths_are_searched
+            || self.auxiliary_dim() > 0
+            || (kappa_enabled && self.log_kappa_dim() > 0)
     }
 
     pub(crate) fn with_auxiliary(
@@ -3069,9 +3055,9 @@ where
     );
 
     // -----------------------------------------------------------------------
-    // Fast path: kappa disabled or no spatial terms — build designs once.
+    // Fast path: nothing to search here — build designs once.
     // -----------------------------------------------------------------------
-    if joint_setup.auxiliary_dim() == 0 && (!kappa_options.enabled || log_kappa_dim == 0) {
+    if !joint_setup.is_searched(kappa_options.enabled) {
         log::trace!(
             "[spatial-exact-joint] taking fast path (no outer theta optimization in this driver)"
         );

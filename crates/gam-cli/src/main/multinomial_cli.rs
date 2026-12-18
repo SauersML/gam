@@ -51,16 +51,14 @@ pub(crate) fn print_multinomial_fit_summary(saved: &MultinomialSavedModel) {
              penalized-REML mode)"
         ),
     }
-    if let Some(edf) = saved.edf_per_class.as_ref() {
-        let per_class = saved
-            .class_levels
-            .iter()
-            .zip(edf.iter())
-            .map(|(level, e)| format!("{level}={e:.3}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        cli_out!("multinomial edf (per active class) | {}", per_class);
-    }
+    let per_class = saved
+        .class_levels
+        .iter()
+        .zip(&saved.edf_per_class)
+        .map(|(level, edf)| format!("{level}={edf:.3}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    cli_out!("multinomial edf (per active class) | {}", per_class);
 }
 
 /// `gam predict` on a multinomial model: one `prob_<class>` column per class, the posterior mean of
@@ -71,18 +69,10 @@ pub(crate) fn run_predict_multinomial(
     args: &PredictArgs,
     saved: &MultinomialSavedModel,
 ) -> Result<(), String> {
-    let parsed = parse_formula(&saved.formula)?;
-
-    // Prediction is for label-free new data: request the formula's feature
-    // columns but not the response (which the predictor never references), and
-    // force the same grouping-factor roles the fit used so by-factor encodings
-    // line up with the frozen training basis.
-    let mut requested_columns = formula_columns(&parsed)
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .collect::<Vec<_>>();
-    requested_columns.retain(|c| c != &parsed.response);
-    let ds = load_fit_dataset_with_roles(&args.new_data, &requested_columns, &parsed, false)?;
+    // New data need not have the response, so it is not among these.
+    let columns: Vec<_> = saved.prediction_required_columns()?.into_iter().collect();
+    let factors = schema_factor_columns(&saved.training_schema);
+    let ds = load_dataset_with_factors(&args.new_data, &columns, &factors)?;
     require_dataset_rows("predict", &args.new_data, ds.values.nrows())?;
 
     let ids = IdColumn::read(&args.new_data, args.id_column.as_deref(), ds.values.nrows())?;

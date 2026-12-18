@@ -70,38 +70,18 @@ impl LinearBetaCurvature {
 }
 
 impl HessianDerivativeProvider for LinearBetaCurvature {
-    fn hessian_derivative_correction(
-        &self,
-        v_k: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        Ok(Some(-self.directional(v_k)))
-    }
-
-    fn hessian_second_derivative_correction(
-        &self,
-        v_k: &Array1<f64>,
-        v_l: &Array1<f64>,
-        u_kl: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        // `D²_βM ≡ 0` for a curvature linear in β, so the whole second-order
-        // correction is the second mode response `D_βH[−u_kl]` and the two
-        // first-order responses enter only as a shape contract — checked here
-        // rather than ignored, because a length mismatch would otherwise be
-        // read as a legitimately different model.
-        for (name, vector) in [("v_k", v_k), ("v_l", v_l), ("u_kl", u_kl)] {
-            if vector.len() != self.axes.len() {
-                return Err(format!(
-                    "synthetic curvature: {name} has length {} against {} coefficient axes",
-                    vector.len(),
-                    self.axes.len()
-                ));
-            }
-        }
-        Ok(Some(-self.directional(u_kl)))
-    }
-
     fn has_corrections(&self) -> bool {
         true
+    }
+
+    fn first(&self, responses: &[Array1<f64>]) -> Result<Vec<Option<DriftDerivResult>>, String> {
+        Ok(responses.iter().map(|v| Some(DriftDerivResult::Dense(-self.directional(v)))).collect())
+    }
+
+    fn second(&self, pairs: &[PairResponse]) -> Result<Vec<Option<DriftDerivResult>>, String> {
+        // `D²_βM ≡ 0` for a curvature linear in β: only the second response is left.
+        let drift = |(_, _, u_kl): &PairResponse| -self.directional(u_kl);
+        Ok(pairs.iter().map(|pair| Some(DriftDerivResult::Dense(drift(pair)))).collect())
     }
 }
 
@@ -265,7 +245,7 @@ impl PsiModel {
                 first: array![0.4],
                 second: Some(array![[0.13]]),
             },
-            deriv_provider: Box::new(LinearBetaCurvature {
+            deriv_provider: Arc::new(LinearBetaCurvature {
                 axes: self.axes.clone(),
             }),
             n_observations: 64,

@@ -1,28 +1,31 @@
-//! Double-double arithmetic in binary64: the one owner of it in gam-math (#2946).
+//! Double-double arithmetic in binary64 (#2946).
 //!
-//! A [`DoubleDouble`] is a pair `high + low` formed by error-free transformations, and it carries no bound. The proofs
-//! in `probability::normal_table`'s tests pair one with `rounding`, a rigorous upper bound on `|high + low − exact|`,
-//! where `exact` is the value the operations that formed it would give on exact inputs.
+//! A [`DoubleDouble`] is a pair `high + low` formed by error-free transformations, and it carries
+//! no bound. The proofs in `probability::normal_table`'s tests pair one with `rounding`, a rigorous
+//! upper bound on `|high + low − exact|`, where `exact` is the value the operations that formed it
+//! would give on exact inputs.
 //!
-//! Every bound here rests only on IEEE-754 binary64 semantics under round-to-nearest, with no overflow:
-//! - [`DoubleDouble::two_sum`] (Knuth, *TAOCP* Vol. 2, §4.2.2; Møller 1965) gives `s + t = a + b` exactly.
-//! - A fused product forms `p = fl(ab)` and `e = fma(a, b, −p)`. The fused multiply-add is correctly rounded, so
-//!   `|p + e − ab|` is at most `η/2` with `η = 2⁻¹⁰⁷⁴`, and zero while `|ab| ≥ 2⁻⁹⁷⁰`.
-//! - Any other correctly rounded `+ − × ÷ √` errs by at most `u·|x| + η/2` of its exact result `x`, with `u = ε/2`.
-//!   Against the computed result that is at most `u·|fl(x)|/(1 − u) + η/2`.
+//! Every bound rests only on IEEE-754 binary64 semantics under round-to-nearest, with no overflow,
+//! and on no published double-word constant:
+//! - [`DoubleDouble::two_sum`] (Knuth, *TAOCP* Vol. 2, §4.2.2; Møller 1965) gives `s + t = a + b`
+//!   exactly.
+//! - A fused product forms `p = fl(ab)` and `e = fma(a, b, −p)`. The fused multiply-add is
+//!   correctly rounded, so `|p + e − ab|` is at most `η/2` with `η = 2⁻¹⁰⁷⁴`, and zero while
+//!   `|ab| ≥ 2⁻⁹⁷⁰`.
+//! - Any other correctly rounded `+ − × ÷ √` errs by at most `u·|x| + η/2` of its exact result `x`,
+//!   with `u = ε/2`. Against the computed result that is at most `u·|fl(x)|/(1 − u) + η/2`.
 //!
-//! No published double-word constant enters a bound.
-//!
-//! **Rounding of the bounds themselves.** Each bound is a nonnegative expression evaluated in `f64`. With `m` rounded
-//! operations, and one more for each `u·|fl(x)|` charged in place of `u·|x|`, the computed value can fall short of the
-//! exact one by at most the factor `(1 − u)^m`. Since `(1 − u)^−m ≤ 1 + γ_m`, with Wilkinson's `γ_m = m·u/(1 − m·u)`,
-//! every operation returns its formula times `1 + γ_{m+3}`; the three extra operations cover forming that factor and
-//! the product. Each operation's comment states its `m`.
+//! **Rounding of the bounds themselves.** Each bound is a nonnegative expression evaluated in
+//! `f64`. With `m` rounded operations, and one more for each `u·|fl(x)|` charged in place of
+//! `u·|x|`, the computed value can fall short of the exact one by at most the factor `(1 − u)^m`.
+//! Since `(1 − u)^−m ≤ 1 + γ_m`, with Wilkinson's `γ_m = m·u/(1 − m·u)`, every operation there
+//! returns its formula times `1 + γ_{m+3}`; the three extra operations cover forming that factor
+//! and the product. Each operation's comment states its `m`.
 
 use crate::roundoff::{UNIT_ROUNDOFF, accumulation_growth, inflated};
 
-/// The smallest positive subnormal, `η = 2⁻¹⁰⁷⁴`: the most any correctly rounded operation or fused remainder errs by
-/// beyond its relative band, twice over.
+/// The smallest positive subnormal, `η = 2⁻¹⁰⁷⁴`: twice the most any correctly rounded operation or
+/// fused remainder errs by beyond its relative band.
 pub(crate) const SMALLEST_SUBNORMAL: f64 = f64::from_bits(1);
 
 /// A double-double number `high + low` with `|low| ≤ ulp(high)/2`. It carries no error bound.
@@ -49,9 +52,10 @@ impl DoubleDouble {
     }
 }
 
-/// The unbounded double-double arithmetic of the Gauss-Legendre root refinement (`special::gauss_legendre_certified`),
-/// whose certificate reads the refined values exactly. `add` is the sloppy form: it can lose all relative accuracy under
-/// cancellation, which the refinement's certificate does not rely on.
+/// The unbounded arithmetic of the Gauss-Legendre root refinement
+/// (`special::gauss_legendre_certified`), whose certificate reads the refined values exactly. `add`
+/// is the sloppy form: it can lose all relative accuracy under cancellation, which the certificate
+/// does not rely on.
 impl DoubleDouble {
     /// Fast2Sum: `high + low` renormalized, for `|high| ≥ |low|`.
     pub(crate) fn renormalized(high: f64, low: f64) -> Self {
@@ -94,7 +98,8 @@ impl DoubleDouble {
     }
 }
 
-/// Appends the exact `TwoProductFMA` parts of `factor·value` for a double-double `value`: two products, four parts.
+/// Appends the exact `TwoProductFMA` parts of `factor·value` for a double-double `value`: two
+/// products, four parts.
 pub(crate) fn push_product_parts(parts: &mut Vec<f64>, factor: f64, value: DoubleDouble) {
     for component in [value.high, value.low] {
         let product = factor * component;
@@ -103,13 +108,13 @@ pub(crate) fn push_product_parts(parts: &mut Vec<f64>, factor: f64, value: Doubl
     }
 }
 
-/// `Sum2` over `parts`, with an upper bound on its absolute error. `products` counts the `TwoProductFMA` calls that
-/// formed the parts, each within `5·2^−1074` under underflow.
+/// `Sum2` over `parts` (Ogita, Rump and Oishi, *Accurate sum and dot product*, SIAM J. Sci. Comput.
+/// 26(6), 2005, Algorithm 4.4), with an upper bound on its absolute error. `products` counts the
+/// `TwoProductFMA` calls that formed the parts, each within `5·2^−1074` under underflow.
 ///
-/// Returns `(res, error_bound)` with `|res − Σ exact| ≤ error_bound`. By Proposition 4.5 the error is at most
-/// `u·|s| + γ²_{m−1}·S + 5η·products`, and `|s| ≤ |res| + error`. With `S` bounded above by
-/// `fl(Σ|p|)/(1 − γ_{m−1})`, the bound solves to `(u·|res| + γ²·S + 5η·products)/(1 − u)` (Ogita, Rump and Oishi,
-/// *Accurate sum and dot product*, SIAM J. Sci. Comput. 26(6), 2005, Algorithm 4.4).
+/// Returns `(res, error_bound)` with `|res − Σ exact| ≤ error_bound`. By Proposition 4.5 the error
+/// is at most `u·|s| + γ²_{m−1}·S + 5η·products`, and `|s| ≤ |res| + error`. With `S` bounded above
+/// by `fl(Σ|p|)/(1 − γ_{m−1})`, the bound solves to `(u·|res| + γ²·S + 5η·products)/(1 − u)`.
 pub(crate) fn accurate_sum(parts: &mut [f64], products: usize) -> (f64, f64) {
     let count = parts.len();
     if count == 0 {

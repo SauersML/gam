@@ -117,16 +117,6 @@ impl CustomFamily for CancellingRowSumFamily {
         })
     }
 
-    fn inner_coefficient_hessian_hvp_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        assert_specs_consistent(specs, "cancelling row-sum HVP availability");
-        true
-    }
-
-    fn inner_joint_workspace_gradient_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        assert_specs_consistent(specs, "cancelling row-sum workspace gradient availability");
-        true
-    }
-
     fn exact_newton_joint_hessian_workspace(
         &self,
         block_states: &[ParameterBlockState],

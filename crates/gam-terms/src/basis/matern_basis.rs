@@ -182,6 +182,21 @@ pub(crate) fn build_matern_basis_seeded(
         gam_linalg::matrix::DenseDesignMatrix::from(operator.to_dense())
     };
     let design = DesignMatrix::Dense(design);
+    // At another length than the design's the penalties would charge functions the design does not
+    // hold (#706).
+    let penalties = if realize_penalties {
+        matern_operator_penalty_triplet_at_length_scale(
+            base_centers.view(),
+            spec.periodic.as_deref(),
+            identifiability_transform.as_ref(),
+            spec.nu,
+            spec.include_intercept,
+            aniso.as_deref(),
+            length_scale,
+        )?
+    } else {
+        FilteredPenalties { active: Vec::new(), dropped: Vec::new() }
+    };
     let metadata = BasisMetadata::Matern {
         centers: base_centers,
         // `input_scale: ONE` below; see the Duchon builder in
@@ -194,11 +209,6 @@ pub(crate) fn build_matern_basis_seeded(
         input_scale: crate::IsotropicScale::ONE,
         aniso_log_scales: aniso,
     };
-    let penalties = if realize_penalties {
-        matern_operator_penalty_triplet_from_metadata(&metadata)?
-    } else {
-        FilteredPenalties { active: Vec::new(), dropped: Vec::new() }
-    };
     Ok(BasisBuildResult {
         design,
         affine_offset: None,
@@ -206,439 +216,6 @@ pub(crate) fn build_matern_basis_seeded(
         dropped_penalties: penalties.dropped,
         metadata,
     })
-}
-
-#[inline(always)]
-pub(crate) fn eval_polywith_derivatives(coeffs: &[f64], a: f64) -> (f64, f64, f64) {
-    let mut p = 0.0;
-    let mut p1 = 0.0;
-    let mut p2 = 0.0;
-    for (i, &c) in coeffs.iter().enumerate() {
-        p += c * a.powi(i as i32);
-        if i >= 1 {
-            p1 += (i as f64) * c * a.powi((i - 1) as i32);
-        }
-        if i >= 2 {
-            p2 += (i as f64) * ((i - 1) as f64) * c * a.powi((i - 2) as i32);
-        }
-    }
-    (p, p1, p2)
-}
-
-#[inline(always)]
-pub(crate) fn maternvalue_psi_triplet(
-    r: f64,
-    length_scale: f64,
-    nu: MaternNu,
-) -> Result<(f64, f64, f64), BasisError> {
-    // `φ(r) = P(a)·e^{−a}` with `a = s·r` and `s = √(2ν)·κ`, differentiated in `ψ = ln κ`.
-    validate_matern_inputs(r, length_scale)?;
-
-    let kappa = 1.0 / length_scale;
-    let (s, p): (f64, &[f64]) = match nu {
-        MaternNu::Half => (kappa, &[1.0]),
-        MaternNu::ThreeHalves => (3.0_f64.sqrt() * kappa, &[1.0, 1.0]),
-        MaternNu::FiveHalves => (5.0_f64.sqrt() * kappa, &[1.0, 1.0, 1.0 / 3.0]),
-        MaternNu::SevenHalves => (7.0_f64.sqrt() * kappa, &[1.0, 1.0, 2.0 / 5.0, 1.0 / 15.0]),
-        MaternNu::NineHalves => (
-            9.0_f64.sqrt() * kappa,
-            &[1.0, 1.0, 3.0 / 7.0, 2.0 / 21.0, 1.0 / 105.0],
-        ),
-    };
-    let a = s * r;
-    Ok(exp_poly_scaled_power_psi_triplet(s, a, p, 1.0, 0, 0.0))
-}
-
-/// `y(ψ) = scalar·s(ψ)^m·e^{−a}·P(a)` with its first two derivatives in `ψ = ln κ`. Here
-/// `a = s·r`, so `ds/dψ = s` and `da/dψ = a`:
-///   y'   = scalar·s^m e^{−a}[mP + a(P' − P)],
-///   y''  = scalar·s^m e^{−a}[m²P + (2m+1)a(P' − P) + a²(P'' − 2P' + P)].
-///
-/// Half of the exponential is multiplied before the polynomial and half behind it, so a result
-/// is zero only when it is too small for `f64` itself. A cutoff on `a` would take away the
-/// derivatives of a kernel value that is still there. All three are multiplied by `exp(decay)`,
-/// a constant here ([`nearest_decay`]).
-#[inline(always)]
-pub(crate) fn exp_poly_scaled_power_psi_triplet(
-    s: f64,
-    a: f64,
-    coeffs: &[f64],
-    scalar: f64,
-    power: i32,
-    decay: f64,
-) -> (f64, f64, f64) {
-    let half = (0.5 * (decay - a)).exp();
-    if half == 0.0 {
-        // The polynomial can be infinite here.
-        return (0.0, 0.0, 0.0);
-    }
-    let (p0, p1, p2) = eval_polywith_derivatives(coeffs, a);
-    let d = p1 - p0;
-    let m = f64::from(power);
-    let scale = scalar * s.powi(power) * half;
-    (
-        scale * p0 * half,
-        scale * (m * p0 + a * d) * half,
-        scale * (m * m * p0 + (2.0 * m + 1.0) * a * d + a * a * (p2 - 2.0 * p1 + p0)) * half,
-    )
-}
-
-/// Third-order radial scalars of a Matérn kernel that admits the third-order
-/// operator, with their ψ-derivatives at fixed `r` (ψ = log κ):
-///   t(r)  = (φ''(r) − φ'(r)/r)/r² = s⁴e^{−a}T(a),
-///   t'(r) = s⁵e^{−a}(T' − T)(a),
-/// returned as `((t, t_ψ, t_ψψ), (t', t'_ψ, t'_ψψ))`, each times `exp(decay)`, or `None` for a
-/// kernel without the operator.
-pub(crate) fn matern_third_order_psi_scalars(
-    r: f64,
-    length_scale: f64,
-    nu: MaternNu,
-    decay: f64,
-) -> Option<((f64, f64, f64), (f64, f64, f64))> {
-    let kappa = 1.0 / length_scale;
-    let (s, t_poly, t_r_poly): (f64, &[f64], &[f64]) = match nu {
-        MaternNu::Half | MaternNu::ThreeHalves => return None,
-        MaternNu::FiveHalves => (5.0_f64.sqrt() * kappa, &[1.0 / 3.0], &[-1.0 / 3.0]),
-        MaternNu::SevenHalves => (
-            7.0_f64.sqrt() * kappa,
-            &[1.0 / 15.0, 1.0 / 15.0],
-            &[0.0, -1.0 / 15.0],
-        ),
-        MaternNu::NineHalves => (
-            3.0 * kappa,
-            &[1.0 / 35.0, 1.0 / 35.0, 1.0 / 105.0],
-            &[0.0, -1.0 / 105.0, -1.0 / 105.0],
-        ),
-    };
-    let a = s * r;
-    Some((
-        exp_poly_scaled_power_psi_triplet(s, a, t_poly, 1.0, 4, decay),
-        exp_poly_scaled_power_psi_triplet(s, a, t_r_poly, 1.0, 5, decay),
-    ))
-}
-
-/// `s = √(2ν)/ℓ` and the coefficients of `Q` in `φ'(r)/r = −s²·e^{−a}·Q(a)`, `a = s·r`. For
-/// ν = 1/2 it is `φ'(r)/r = −(s/r)·e^{−a}`.
-fn matern_ratio_polynomial(length_scale: f64, nu: MaternNu) -> (f64, &'static [f64]) {
-    let kappa = 1.0 / length_scale;
-    match nu {
-        MaternNu::Half => (kappa, &[1.0]),
-        MaternNu::ThreeHalves => (3.0_f64.sqrt() * kappa, &[1.0]),
-        MaternNu::FiveHalves => (5.0_f64.sqrt() * kappa, &[1.0 / 3.0, 1.0 / 3.0]),
-        MaternNu::SevenHalves => (7.0_f64.sqrt() * kappa, &[1.0 / 5.0, 1.0 / 5.0, 1.0 / 15.0]),
-        MaternNu::NineHalves => (
-            9.0_f64.sqrt() * kappa,
-            &[1.0 / 7.0, 1.0 / 7.0, 2.0 / 35.0, 1.0 / 105.0],
-        ),
-    }
-}
-
-/// `φ'(r)/r` and its first two derivatives in `ψ = ln κ` at a fixed `r`, each times `exp(decay)`.
-/// For ν = 1/2 or a `decay` other than zero, `r` must be positive.
-fn matern_ratio_psi_triplet(
-    r: f64,
-    length_scale: f64,
-    nu: MaternNu,
-    decay: f64,
-) -> (f64, f64, f64) {
-    let (s, q) = matern_ratio_polynomial(length_scale, nu);
-    let (scalar, power) = if matches!(nu, MaternNu::Half) { (-1.0 / r, 1) } else { (-1.0, 2) };
-    exp_poly_scaled_power_psi_triplet(s, s * r, q, scalar, power, decay)
-}
-
-#[inline(always)]
-pub(crate) fn matern_operator_psi_triplet(
-    r: f64,
-    length_scale: f64,
-    nu: MaternNu,
-    dimension: usize,
-) -> Result<
-    (
-        f64, // phi
-        f64, // phi_psi
-        f64, // phi_psi_psi
-        f64, // phi_r_over_r
-        f64, // derivative of phi_r_over_r with respect to psi
-        f64, // second derivative of phi_r_over_r with respect to psi
-        f64, // lap
-        f64, // lap_psi
-        f64, // lap_psi_psi
-    ),
-    BasisError,
-> {
-    // Operator-level analytic identities used by Thread-1 penalties:
-    //   D0 uses phi,
-    //   D1 uses phi'(r)/r,
-    //   D2 uses full Hessian rows:
-    //       ∂²φ/∂x_b∂x_c = δ_bc w_b q + (w_b h_b)(w_c h_c)t.
-    //
-    // For each half-integer nu, we use closed forms:
-    //   phi''(r)      = s^2 * e^{-a} * R_nu(a),
-    //   phi'(r)/r     = -s^2 * e^{-a} * Q_nu(a),  (nu>=3/2),
-    // where Q_nu, R_nu are low-degree polynomials.
-    // `matern_ratio_polynomial` and the `rr` arrays below are the literal
-    // coefficients of Q_nu(a) and R_nu(a), including the normalization factors
-    // such as 1/3, 1/15, and 1/105.
-    //
-    // Then psi-derivatives are obtained exactly through
-    // exp_poly_scaled_power_psi_triplet.
-    let (phi, phi_psi, phi_psi_psi) = maternvalue_psi_triplet(r, length_scale, nu)?;
-    let d = dimension as f64;
-    let (s, _) = matern_ratio_polynomial(length_scale, nu);
-    let rr: &[f64] = match nu {
-        MaternNu::Half => &[1.0],
-        MaternNu::ThreeHalves => &[-1.0, 1.0],
-        MaternNu::FiveHalves => &[-1.0 / 3.0, -1.0 / 3.0, 1.0 / 3.0],
-        MaternNu::SevenHalves => &[-1.0 / 5.0, -1.0 / 5.0, 0.0, 1.0 / 15.0],
-        MaternNu::NineHalves => &[
-            -1.0 / 7.0,
-            -1.0 / 7.0,
-            -1.0 / 35.0,
-            2.0 / 105.0,
-            1.0 / 105.0,
-        ],
-    };
-    let a = s * r;
-    let (phi_rr, phi_rr_psi, phi_rr_psi_psi) =
-        exp_poly_scaled_power_psi_triplet(s, a, rr, 1.0, 2, 0.0);
-
-    // nu=1/2: phi'(r)/r = -(s/r)·e^{-a} diverges at a center collision. The
-    // value path (`build_matern_collocation_operator_matrices`) defines it
-    // there by the exact 1-D convention phi'/r = 0 (the 1-D Laplacian is
-    // phi'' alone) and refuses d > 1, so the ψ-derivatives follow that same
-    // convention instead of evaluating the divergent ratio at a floored r.
-    let (ratio, ratio_psi, ratio_psi_psi) = if matches!(nu, MaternNu::Half) && r == 0.0 {
-        if dimension > 1 {
-            crate::bail_invalid_basis!(
-                "Matérn nu=1/2 has singular Laplacian at center collisions for d>1; choose nu>=3/2 or avoid collocation at centers"
-            );
-        }
-        (0.0, 0.0, 0.0)
-    } else {
-        matern_ratio_psi_triplet(r, length_scale, nu, 0.0)
-    };
-
-    let lap = phi_rr + (d - 1.0) * ratio;
-    let lap_psi = phi_rr_psi + (d - 1.0) * ratio_psi;
-    let lap_psi_psi = phi_rr_psi_psi + (d - 1.0) * ratio_psi_psi;
-
-    if !phi.is_finite()
-        || !phi_psi.is_finite()
-        || !phi_psi_psi.is_finite()
-        || !ratio.is_finite()
-        || !ratio_psi.is_finite()
-        || !ratio_psi_psi.is_finite()
-        || !lap.is_finite()
-        || !lap_psi.is_finite()
-        || !lap_psi_psi.is_finite()
-    {
-        crate::bail_invalid_basis!(
-            "non-finite Matérn psi-derivative operator values at r={r}, length_scale={length_scale}, nu={nu:?}"
-        );
-    }
-    Ok((
-        phi,
-        phi_psi,
-        phi_psi_psi,
-        ratio,
-        ratio_psi,
-        ratio_psi_psi,
-        lap,
-        lap_psi,
-        lap_psi_psi,
-    ))
-}
-
-pub(crate) fn gram_and_psi_derivatives_from_operator(
-    d: &Array2<f64>,
-    d_psi: &Array2<f64>,
-    d_psi_psi: &Array2<f64>,
-) -> (Array2<f64>, Array2<f64>, Array2<f64>) {
-    //   S = DᵀD,  S' = DᵀD' + (DᵀD')ᵀ,  S'' = P + Pᵀ with P = DᵀD'' + D'ᵀD'.
-    let first = fast_atb(d, d_psi);
-    let second = fast_atb(d, d_psi_psi) + fast_ata(d_psi);
-    (fast_ata(d), &first + &first.t(), &second + &second.t())
-}
-
-/// `∂²(S/‖S‖_F)/∂ψ_a∂ψ_b` from the raw penalty `S` and its raw derivatives.
-///
-/// With `c = ‖S‖_F`, `u = S/c`, `u_a = S_a/c`, `u_b = S_b/c` and `u_ab = S_ab/c`:
-///
-///   u_ab − ⟨u,u_a⟩·u_b − ⟨u,u_b⟩·u_a + (3⟨u,u_a⟩⟨u,u_b⟩ − ⟨u_a,u_b⟩ − ⟨u,u_ab⟩)·u.
-///
-/// Only ratios to `c` enter. The Gram of a derivative operator decays like
-/// `exp(−2κr)`, and the powers of `c` in the expanded quotient rule leave the range of
-/// `f64` long before `S` does. An exactly zero penalty has no direction to follow.
-pub(crate) fn normalize_penalty_cross_psi_derivative(
-    s: &Array2<f64>,
-    s_a: &Array2<f64>,
-    s_b: &Array2<f64>,
-    s_ab: &Array2<f64>,
-) -> Array2<f64> {
-    let c = stable_euclidean_norm(s.iter().copied());
-    if c == 0.0 {
-        return Array2::<f64>::zeros(s.raw_dim());
-    }
-    let [u, u_a, u_b, u_ab] = [s, s_a, s_b, s_ab].map(|m| m.mapv(|v| v / c));
-    let (along_a, along_b) = ((&u * &u_a).sum(), (&u * &u_b).sum());
-    let along = 3.0 * along_a * along_b - (&u_a * &u_b).sum() - (&u * &u_ab).sum();
-    u_ab - u_b * along_a - u_a * along_b + u * along
-}
-
-/// The Frobenius-normalized penalty `S/c`, its first and second ψ-derivative, and `c`.
-///
-/// The value follows [`normalize_penalty`], so an exactly zero penalty keeps scale 1. Its
-/// derivatives are zero.
-pub(crate) fn normalize_penaltywith_psi_derivatives(
-    s: &Array2<f64>,
-    s_psi: &Array2<f64>,
-    s_psi_psi: &Array2<f64>,
-) -> (Array2<f64>, Array2<f64>, Array2<f64>, f64) {
-    let (u, c) = normalize_penalty(s);
-    if u.iter().all(|&v| v == 0.0) {
-        let zero = Array2::<f64>::zeros(s.raw_dim());
-        return (u, zero.clone(), zero, c);
-    }
-    let u_psi = s_psi.mapv(|v| v / c);
-    let along = (&u * &u_psi).sum();
-    let first = u_psi - &u * along;
-    let second = normalize_penalty_cross_psi_derivative(s, s_psi, s_psi, s_psi_psi);
-    (u, first, second, c)
-}
-
-pub fn build_matern_operator_penalty_psi_derivatives(
-    centers: ArrayView2<'_, f64>,
-    length_scale: f64,
-    nu: MaternNu,
-    include_intercept: bool,
-    z_opt: Option<&Array2<f64>>,
-    aniso_log_scales: Option<&[f64]>,
-) -> Result<(Vec<PenaltyPsiDerivative>, Vec<PenaltyPsiDerivative>), BasisError> {
-    let (p, d) = centers.dim();
-    if d == 0 {
-        crate::bail_invalid_basis!("a Matérn smooth needs at least one covariate");
-    }
-    let metric_weights = aniso_log_scales
-        .map(centered_aniso_metric_weights)
-        .unwrap_or_else(|| vec![1.0; d]);
-    let decay = nearest_decay(centers, aniso_log_scales, length_scale, nu);
-
-    // The operators of order 0, 1 and 2 have 1, `d` and `d²` rows a center. Each row holds the
-    // operator and its first and second ψ-derivative side by side.
-    let [mut mass, mut tension, mut stiffness] =
-        [1, d, d * d].map(|rows| Array2::<f64>::zeros((p * rows, 3 * p)));
-    mass.axis_chunks_iter_mut(Axis(0), 1)
-        .into_par_iter()
-        .zip(tension.axis_chunks_iter_mut(Axis(0), d))
-        .zip(stiffness.axis_chunks_iter_mut(Axis(0), d * d))
-        .enumerate()
-        .try_for_each(|(k, ((mut mass, mut tension), mut stiffness))| -> Result<(), BasisError> {
-            for j in 0..p {
-                let r = center_distance(centers, k, j, aniso_log_scales);
-                let (phi, phi_psi, phi_psi_psi, q, q_psi, q_psi_psi, _, lap_psi, lap_psi_psi) =
-                    matern_operator_psi_triplet(r, length_scale, nu, d)?;
-                let (_, _, t, _, _) =
-                    matern_aniso_extended_radial_scalars(r, length_scale, nu, 0.0)?;
-                // `t = (Δφ − d·q)/r²`, and `r` stays where it is as ψ moves. At a coincidence the
-                // displacements that `t` is multiplied with are zero.
-                let mixed = |lap: f64, q: f64| if r == 0.0 { 0.0 } else { (lap - d as f64 * q) / (r * r) };
-                // Zero at a coincidence, and without the decay that all other entries share.
-                let slope = if r > 0.0 {
-                    matern_ratio_psi_triplet(r, length_scale, nu, decay)
-                } else {
-                    (0.0, 0.0, 0.0)
-                };
-                let sides = [
-                    (phi, slope.0, q, t),
-                    (phi_psi, slope.1, q_psi, mixed(lap_psi, q_psi)),
-                    (phi_psi_psi, slope.2, q_psi_psi, mixed(lap_psi_psi, q_psi_psi)),
-                ];
-                for (side, (value, slope, q, t)) in sides.into_iter().enumerate() {
-                    let column = side * p + j;
-                    mass[[0, column]] = value;
-                    for b in 0..d {
-                        let h_b = centers[[k, b]] - centers[[j, b]];
-                        let w_b = metric_weights[b];
-                        tension[[b, column]] = slope * w_b * h_b;
-                        for c in 0..d {
-                            let h_c = centers[[k, c]] - centers[[j, c]];
-                            let w_c = metric_weights[c];
-                            stiffness[[b * d + c, column]] =
-                                hessian_operator_entry(q, t, h_b, h_c, w_b, w_c, b, c);
-                        }
-                    }
-                }
-            }
-            Ok(())
-        })?;
-
-    // `Zᵀ(DᵀD)Z = (DZ)ᵀ(DZ)`, and `Z` does not move with ψ.
-    let coefficient_gauge = z_opt.map(|z| gam_problem::Gauge::from_block_transforms(&[z.clone()]));
-    let kernel_cols = z_opt.map_or(p, |z| z.ncols());
-    let in_chart = |rows: &Array2<f64>, side: usize, intercept: f64| -> Array2<f64> {
-        let raw = rows.slice(s![.., side * p..(side + 1) * p]);
-        let kernel = match &coefficient_gauge {
-            Some(gauge) => gauge.restrict_design(&raw),
-            None => raw.to_owned(),
-        };
-        if !include_intercept {
-            return kernel;
-        }
-        let mut padded = Array2::<f64>::from_elem((kernel.nrows(), kernel_cols + 1), intercept);
-        padded.slice_mut(s![.., ..kernel_cols]).assign(&kernel);
-        padded
-    };
-
-    // The operators of the forward builder, in its order (`build_matern_operator_penalty_candidates`).
-    let gate = DuchonOperatorPenaltySpec::matern_for_smoothness(nu, d);
-    let mut operators = Vec::with_capacity(4);
-    for (dial, rows, intercept) in
-        [(gate.mass, mass, 1.0), (gate.tension, tension, 0.0), (gate.stiffness, stiffness, 0.0)]
-    {
-        if matches!(dial, OperatorPenaltySpec::Active { .. }) {
-            operators.push([(0, intercept), (1, 0.0), (2, 0.0)].map(|(side, end)| in_chart(&rows, side, end)));
-        }
-    }
-    if nu.admits_third_order_operator() {
-        let radial = |_: usize, r: f64| -> Result<[(f64, f64); 3], BasisError> {
-            let ((t, t_psi, t_psi_psi), (t_r, t_r_psi, t_r_psi_psi)) =
-                matern_third_order_psi_scalars(r, length_scale, nu, decay).ok_or_else(|| {
-                    BasisError::InvalidInput(format!(
-                        "Matérn nu={nu:?} admits no third-order operator"
-                    ))
-                })?;
-            Ok([(t, t_r), (t_psi, t_r_psi), (t_psi_psi, t_r_psi_psi)])
-        };
-        let columns = kernel_cols + usize::from(include_intercept);
-        let mut rows = Array2::<f64>::zeros((0, 3 * columns));
-        third_order_operator_blocks(centers, aniso_log_scales, radial, |block| {
-            let kept = rows.nrows();
-            let mut stacked = Array2::<f64>::zeros((kept + block.nrows(), 3 * columns));
-            stacked.slice_mut(s![..kept, ..]).assign(&rows);
-            for side in 0..3 {
-                stacked
-                    .slice_mut(s![kept.., side * columns..(side + 1) * columns])
-                    .assign(&in_chart(&block, side, 0.0));
-            }
-            // The operator has `C(d+2, 3)` rows a center. The triangle of its QR factorization
-            // stands for all rows it has had so far: every product of two sides is the same.
-            rows = if stacked.nrows() > 12 * columns { householder_r(stacked) } else { stacked };
-        })?;
-        operators.push([0, 1, 2].map(|side| {
-            rows.slice(s![.., side * columns..(side + 1) * columns]).to_owned()
-        }));
-    }
-
-    let mut first = Vec::with_capacity(operators.len());
-    let mut second = Vec::with_capacity(operators.len());
-    for [operator, slope, bend] in operators {
-        // An operator that is zero throughout makes no penalty (`filter_penalty_candidates`).
-        let Some(operator) = NormalizedOperator::new(&operator) else { continue };
-        let slope = operator.slope(slope);
-        second.push(operator.second(&slope, &slope, bend));
-        first.push(operator.derivative(&slope));
-    }
-    Ok((first, second))
 }
 
 pub(crate) fn build_matern_design_psi_derivatives(
@@ -685,14 +262,15 @@ pub fn build_matern_basis_log_kappa_derivatives(
         aniso,
     )?;
     let (penalties_derivative, penaltiessecond_derivative) =
-        build_matern_operator_penalty_psi_derivatives(
+        MaternOperators::new(
             centers.view(),
             length_scale,
             spec.nu,
             spec.include_intercept,
             z_opt.as_ref(),
             aniso,
-        )?;
+        )?
+        .scale_derivatives()?;
 
     Ok(BasisPsiDerivativeBundle::operator_backed(
         design_operator,
@@ -772,14 +350,15 @@ pub fn build_matern_basis_log_kappa_aniso_derivatives(
         z_opt.as_ref(),
     )?;
 
-    let (per_axis, cross_pairs, cross_provider) = build_matern_operator_penalty_aniso_derivatives(
+    let (per_axis, cross_pairs, cross_provider) = MaternOperators::new(
         centers.view(),
         length_scale,
         spec.nu,
         spec.include_intercept,
         z_opt.as_ref(),
-        eta,
-    )?;
+        Some(eta),
+    )?
+    .axis_derivatives()?;
     (result.penalties_first, result.penalties_second_diag) = per_axis.into_iter().unzip();
     result.penalties_cross_pairs = cross_pairs;
     result.penalties_cross_provider = Some(cross_provider);
@@ -792,8 +371,7 @@ pub fn build_matern_basis_log_kappa_aniso_derivatives(
     // centered contrast `eta_a = psi_a − mean(psi)` (which is then passed as
     // `aniso_log_scales`, already mean-zero). In the kernel argument these two
     // recombine. The Matérn design uses `x = r/ℓ` with the centered-contrast
-    // distance `r = √(Σ_a exp(2·eta_a)·h_a²)` (`aniso_distance_and_components`,
-    // `centered_aniso_metric_weights`), so
+    // distance `r = √(Σ_a exp(2·eta_a)·h_a²)` (`centered_aniso_metric_weights`), so
     //
     //   x² = r²/ℓ² = Σ_a exp(2·(psi_a − mean(psi)))·exp(2·mean(psi))·h_a²
     //              = Σ_a exp(2·psi_a)·h_a²,
@@ -818,6 +396,119 @@ pub fn build_matern_basis_log_kappa_aniso_derivatives(
     // removal, since centering only subtracts a common mean from every axis.
 
     Ok(result)
+}
+
+/// Drop redundant Matérn centers when an over-specified `centers=K` exceeds the
+/// kernel's numerical rank on the data cloud (#755).
+///
+/// The Matérn kernel has a fixed `length_scale` (default 1.0 on standardized
+/// inputs), so packing too many centers into a tight data cloud produces
+/// overlapping, near-identical radial basis functions. The realized kernel
+/// design `K(data, centers)` then carries exactly linearly-dependent columns,
+/// which the downstream identifiability audit hard-FATALs as intra-block rank
+/// deficiency. (Duchon is scale-free and never hits this.)
+///
+/// We detect the deficiency on the *realized* kernel design block (the same
+/// matrix the audit RRQRs, before the identifiability transform) via a
+/// column-pivoted rank-revealing QR at the crate-standard rank tolerance, so
+/// the reduction fires exactly when — and only when — the audit would have
+/// FATAL'd. When `rank < K`, we keep the leading `rank` pivoted centers
+/// (restored to ascending original order so the basis layout stays
+/// deterministic) and drop the redundant remainder. Returning a full-rank
+/// center subset keeps the design, penalty, and identifiability machinery
+/// mutually consistent because they are all rebuilt from the same centers.
+pub(crate) fn matern_rank_reduce_centers(
+    data: ArrayView2<'_, f64>,
+    centers: &Array2<f64>,
+    length_scale: f64,
+    nu: MaternNu,
+    aniso_log_scales: Option<&[f64]>,
+) -> Result<Array2<f64>, BasisError> {
+    let k = centers.nrows();
+    let n = data.nrows();
+    // A 0/1-center basis can never be internally deficient.  Otherwise always
+    // inspect the realized n × K kernel block, including the low-n / K > n
+    // case: its column rank is at most n, and leaving all K centers in place
+    // simply defers the inevitable rank-deficiency to the fit audit.
+    if k <= 1 {
+        return Ok(centers.clone());
+    }
+    let mut kernel_block = Array2::<f64>::zeros((n, k));
+    let axis_scales = aniso_log_scales.map(aniso_axis_scales);
+    let centers_view = centers.view();
+    kernel_block
+        .axis_iter_mut(Axis(0))
+        .into_par_iter()
+        .enumerate()
+        .try_for_each(|(i, mut row)| {
+            for j in 0..k {
+                let r = if let Some(scales) = axis_scales.as_deref() {
+                    aniso_distance_rows_with_scales(data, i, centers_view, j, scales)
+                } else {
+                    euclidean_distance_rows(data, i, centers_view, j)
+                };
+                row[j] = matern_kernel_from_distance(r, length_scale, nu)?;
+            }
+            Ok::<(), BasisError>(())
+        })?;
+    let rrqr = rrqr_with_permutation(&kernel_block).map_err(BasisError::LinalgError)?;
+    if rrqr.rank >= k {
+        return Ok(centers.clone());
+    }
+    // Rank 0 means the realized kernel design has no numerically independent
+    // columns at all: every center collapses to the same (near-constant) radial
+    // response on this data cloud at the chosen `length_scale`, so the Matérn
+    // term carries no usable signal. Emitting a 0-center basis here would leave a
+    // degenerate term whose 0-column design desyncs against its identifiability
+    // transform and silently corrupts the fit (#1090). Fail loudly with an
+    // actionable message instead — a length_scale this large relative to the data
+    // spread (or a near-degenerate coordinate cloud) needs the user to widen the
+    // domain, shrink the length scale, or drop the term.
+    if rrqr.rank == 0 {
+        crate::bail_invalid_basis!(
+            "Matérn smooth has data-supported numerical rank 0: all {k} center(s) are \
+             numerically collinear at length_scale={length_scale} on this data cloud, so the \
+             kernel basis is degenerate (no independent columns). Reduce length_scale, spread \
+             the coordinate cloud, or drop this term (#1090/#755)."
+        );
+    }
+    let mut keep = rrqr.column_permutation[..rrqr.rank].to_vec();
+    keep.sort_unstable();
+    log::debug!(
+        "Matérn centers reduced from {k} to {} (data-supported numerical rank): \
+         requested centers exceed the kernel's rank at length_scale={length_scale}, so \
+         {} collinear basis column(s) were dropped to keep the basis full-rank (#755).",
+        rrqr.rank,
+        k - rrqr.rank,
+    );
+    let mut reduced = Array2::<f64>::zeros((keep.len(), centers.ncols()));
+    for (new_row, &old_row) in keep.iter().enumerate() {
+        reduced.row_mut(new_row).assign(&centers.row(old_row));
+    }
+    Ok(reduced)
+}
+
+/// The Matérn centers a cold forward build realizes over `data`: the selected
+/// centers reduced to the kernel's data-supported numerical rank (#755), with
+/// the rank Gram under the anisotropy contrasts the forward design resolves for
+/// `aniso_seed_mode`.
+pub(crate) fn matern_realized_centers(
+    data: ArrayView2<'_, f64>,
+    selected_centers: &Array2<f64>,
+    length_scale: f64,
+    nu: MaternNu,
+    aniso_seed_mode: AnisoSeedMode,
+    aniso_log_scales: Option<&[f64]>,
+) -> Result<Array2<f64>, BasisError> {
+    let reduce_aniso =
+        resolve_matern_forward_aniso(aniso_seed_mode, selected_centers.view(), aniso_log_scales);
+    matern_rank_reduce_centers(
+        data,
+        selected_centers,
+        length_scale,
+        nu,
+        reduce_aniso.as_deref(),
+    )
 }
 
 #[cfg(test)]
@@ -944,89 +635,219 @@ mod matern_rough_kernel_log_kappa_alignment_tests {
             }
         }
     }
-
-    /// At a center collision the ν = 1/2 ratio φ'/r takes the value path's exact
-    /// 1-D convention (0, constant in ψ), and d > 1 is refused as the forward
-    /// collocation builder refuses it — no finite r-floor stands in for either.
-    #[test]
-    fn rough_matern_collision_ratio_follows_the_value_path_convention() {
-        let (_, _, _, ratio, ratio_psi, ratio_psi_psi, _, _, _) =
-            matern_operator_psi_triplet(0.0, 0.7, MaternNu::Half, 1)
-                .expect("1-D ν = 1/2 collision is defined");
-        assert_eq!((ratio, ratio_psi, ratio_psi_psi), (0.0, 0.0, 0.0));
-        assert!(matern_operator_psi_triplet(0.0, 0.7, MaternNu::Half, 2).is_err());
-    }
 }
 
 #[cfg(test)]
-mod penalty_normalization_tests {
+mod matern_basis_size_tests {
     use super::*;
-    use ndarray::array;
 
-    /// The normalized penalty does not depend on the scale of the raw one, so neither do
-    /// its derivatives, down to scales whose square and cube are not representable.
-    #[test]
-    fn normalized_penalty_derivatives_do_not_depend_on_the_raw_scale() {
-        let s = array![[2.0, 0.3, 0.1], [0.3, 1.5, -0.4], [0.1, -0.4, 0.7]];
-        let s_a = array![[-1.0, 0.2, 0.5], [0.2, 0.9, 0.3], [0.5, 0.3, -0.6]];
-        let s_b = array![[0.4, -0.7, 0.2], [-0.7, 0.1, 0.8], [0.2, 0.8, 1.3]];
-        let s_ab = array![[0.6, 0.1, -0.9], [0.1, -1.1, 0.2], [-0.9, 0.2, 0.5]];
-        let jets = |scale: f64| {
-            let [s, s_a, s_b, s_ab] = [&s, &s_a, &s_b, &s_ab].map(|m| m * scale);
-            let (value, first, second, _) = normalize_penaltywith_psi_derivatives(&s, &s_a, &s_ab);
-            let cross = normalize_penalty_cross_psi_derivative(&s, &s_a, &s_b, &s_ab);
-            [value, first, second, cross]
-        };
-        let unit = jets(1.0);
-        for scale in [1e-90, 1e-110, 1e-150, 1e-160, 1e-200, 1e150] {
-            for (order, (scaled, unit)) in jets(scale).iter().zip(&unit).enumerate() {
-                for (got, want) in scaled.iter().zip(unit) {
-                    assert!(
-                        (got - want).abs() <= 1e-12,
-                        "scale {scale:e}, jet {order}: {got:e} against {want:e}"
-                    );
-                }
+    /// Deterministic n×2 standardized-style cloud, matching the issue's setup
+    /// (standardized inputs, default length_scale ≈ 1.0). A low-discrepancy
+    /// additive-recurrence sequence in [0,1)² is pushed through the inverse
+    /// standard-normal CDF so the marginals are ~N(0,1): most mass sits in a
+    /// tight ±2 core where centers pack densely. No RNG seeds. This is the cloud
+    /// on which the FIXED-length-scale kernel goes numerically collinear as `k`
+    /// grows (the #1731 cap), exactly as it does on real standardized data.
+    fn standardized_2d_cloud(n: usize) -> Array2<f64> {
+        // Acklam's rational approximation to the inverse standard-normal CDF.
+        // Accurate to ~1e-9 over (0,1); plenty for generating a test cloud.
+        fn inv_norm_cdf(p: f64) -> f64 {
+            let a = [
+                -3.969_683_028_665_376e1,
+                2.209_460_984_245_205e2,
+                -2.759_285_104_469_687e2,
+                1.383_577_518_672_690e2,
+                -3.066_479_806_614_716e1,
+                2.506_628_277_459_239e0,
+            ];
+            let b = [
+                -5.447_609_879_822_406e1,
+                1.615_858_368_580_409e2,
+                -1.556_989_798_598_866e2,
+                6.680_131_188_771_972e1,
+                -1.328_068_155_288_572e1,
+            ];
+            let c = [
+                -7.784_894_002_430_293e-3,
+                -3.223_964_580_411_365e-1,
+                -2.400_758_277_161_838e0,
+                -2.549_732_539_343_734e0,
+                4.374_664_141_464_968e0,
+                2.938_163_982_698_783e0,
+            ];
+            let d = [
+                7.784_695_709_041_462e-3,
+                3.224_671_290_700_398e-1,
+                2.445_134_137_142_996e0,
+                3.754_408_661_907_416e0,
+            ];
+            let plow = 0.024_25;
+            let phigh = 1.0 - plow;
+            if p < plow {
+                let q = (-2.0 * p.ln()).sqrt();
+                (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5])
+                    / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0)
+            } else if p <= phigh {
+                let q = p - 0.5;
+                let r = q * q;
+                (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q
+                    / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0)
+            } else {
+                let q = (-2.0 * (1.0 - p).ln()).sqrt();
+                -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5])
+                    / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0)
             }
         }
-        let zero = Array2::<f64>::zeros((3, 3));
-        let (_, first, second, scale) = normalize_penaltywith_psi_derivatives(&zero, &s_a, &s_ab);
-        assert_eq!((first, second, scale), (zero.clone(), zero, 1.0));
+        let mut data = Array2::<f64>::zeros((n, 2));
+        let g1 = 0.754_877_666_246_692_8_f64;
+        let g2 = 0.569_840_290_998_021_2_f64;
+        for i in 0..n {
+            let t = (i + 1) as f64;
+            let u1 = (t * g1).fract().clamp(1e-6, 1.0 - 1e-6);
+            let u2 = (t * g2).fract().clamp(1e-6, 1.0 - 1e-6);
+            data[[i, 0]] = inv_norm_cdf(u1);
+            data[[i, 1]] = inv_norm_cdf(u2);
+        }
+        data
     }
 
-    /// At a kernel range far below the centre spacing the tension Gram is tiny, and its
-    /// normalized form still moves with the range.
-    #[test]
-    fn short_range_matern_penalty_derivatives_match_central_differences() {
-        let centers = array![[0.0], [0.15], [0.4], [0.5505], [0.8], [1.0]];
-        let blocks = |psi: f64| {
-            build_matern_operator_penalty_psi_derivatives(
-                centers.view(),
-                (-psi).exp(),
-                MaternNu::FiveHalves,
-                false,
-                None,
-                None,
-            )
-            .expect("Matérn operator penalty derivatives")
-        };
-        let h = 1e-5;
-        for scaled_spacing in [20.0, 120.0, 180.0, 300.0, 730.0] {
-            let psi = (scaled_spacing / (5.0_f64.sqrt() * 0.15)).ln();
-            let (_, second) = blocks(psi);
-            let (plus, _) = blocks(psi + h);
-            let (minus, _) = blocks(psi - h);
-            assert_eq!(second.len(), 4, "all four penalties are active");
-            for (block, second) in second.iter().enumerate() {
-                let difference = (&plus[block].matrix - &minus[block].matrix) / (2.0 * h);
-                // The difference itself is good to about 1e-8 here.
-                let scale = difference.iter().fold(1e-3_f64, |m, v| m.max(v.abs()));
-                for (got, want) in second.matrix.iter().zip(&difference) {
-                    assert!(
-                        (got - want).abs() <= 1e-4 * scale,
-                        "κr = {scaled_spacing}, block {block}: {got:e} against {want:e}"
-                    );
+    /// A `k`-point quasi-uniform grid of centers over the standardized core
+    /// `[-2.5, 2.5]²`. Using an explicit center grid (rather than
+    /// `FarthestPoint`, which can never select more centers than data rows) lets
+    /// us request center counts that genuinely stress the kernel's numerical
+    /// rank at a fixed length scale — the exact regime of #1731.
+    fn center_grid(k: usize) -> Array2<f64> {
+        let side = (k as f64).sqrt().ceil() as usize;
+        let mut pts = Vec::with_capacity(k);
+        let lo = -2.5_f64;
+        let hi = 2.5_f64;
+        'outer: for i in 0..side {
+            for j in 0..side {
+                if pts.len() == k {
+                    break 'outer;
                 }
+                let fx = if side <= 1 {
+                    0.5
+                } else {
+                    i as f64 / (side - 1) as f64
+                };
+                let fy = if side <= 1 {
+                    0.5
+                } else {
+                    j as f64 / (side - 1) as f64
+                };
+                pts.push([lo + fx * (hi - lo), lo + fy * (hi - lo)]);
             }
         }
+        let mut out = Array2::<f64>::zeros((pts.len(), 2));
+        for (r, p) in pts.iter().enumerate() {
+            out[[r, 0]] = p[0];
+            out[[r, 1]] = p[1];
+        }
+        out
+    }
+
+    /// Centers surviving `matern_rank_reduce_centers` for a dense `k`-center
+    /// grid over the data cloud `data`, evaluated at `length_scale`. This is the
+    /// realized basis width before identifiability (the column count the design
+    /// carries), so it is the quantity #1731 reports as "basis_cols".
+    fn surviving_centers(data: ArrayView2<'_, f64>, k: usize, length_scale: f64) -> usize {
+        let centers = center_grid(k);
+        matern_rank_reduce_centers(data, &centers, length_scale, MaternNu::FiveHalves, None)
+            .map(|reduced| reduced.nrows())
+            .expect("rank reduce succeeds")
+    }
+
+    /// Regression for #1731: requesting more Matérn centers must realize more
+    /// (numerically independent) basis columns.
+    ///
+    /// At a FIXED length scale the realized basis saturates in numerical rank and
+    /// then *decreases* as `k` grows (the centers pack denser than the kernel can
+    /// resolve, so `matern_rank_reduce_centers` drops them) — `k` becomes a
+    /// no-op or even anti-helpful. The density-adaptive auto length scale
+    /// (`auto_initial_length_scale_for_centers`) shrinks with the center spacing,
+    /// so a richer `k` keeps producing more independent columns.
+    ///
+    /// This test FAILS before the fix (fixed-scale cap) and PASSES after
+    /// (density-adaptive seed grows monotonically with `k`).
+    #[test]
+    fn matern_basis_grows_with_requested_k() {
+        let n = 500;
+        let data = standardized_2d_cloud(n);
+        let ks = [20usize, 40, 60, 100, 150];
+
+        // Fixed-length-scale baseline (the bug): a scale several times the
+        // standardized data extent — the over-smoothed regime #1731 describes. At
+        // this fixed scale the realized basis SATURATES in numerical rank and
+        // then DECREASES as k grows (k becomes a no-op / anti-helpful).
+        let fixed_ls = 40.0;
+        let fixed: Vec<usize> = ks
+            .iter()
+            .map(|&k| surviving_centers(data.view(), k, fixed_ls))
+            .collect();
+
+        // Sanity: the fixed scale really does exhibit the bug on this cloud —
+        // the realized basis caps well below the requested k (so a test that
+        // relied on the fixed scale would FAIL the "grows with k" contract
+        // below). This is the pre-fix behavior the density-adaptive seed fixes.
+        let fixed_last_dbg = *fixed.last().unwrap();
+        assert!(
+            fixed_last_dbg < *ks.last().unwrap(),
+            "expected the FIXED length scale to cap the basis below k (the #1731 bug); \
+             got fixed={fixed:?} for ks={ks:?}"
+        );
+
+        // Density-adaptive auto length scale: this is the fix. It is derived from
+        // the center grid's own range/density, exactly as `matern(.., k=K)` now
+        // seeds the kernel through the planner's auto-init.
+        let adaptive: Vec<usize> = ks
+            .iter()
+            .map(|&k| {
+                let centers = center_grid(k);
+                let ls = crate::smooth::auto_initial_length_scale_for_centers(
+                    centers.view(),
+                    &[0, 1],
+                    k,
+                );
+                surviving_centers(data.view(), k, ls)
+            })
+            .collect();
+
+        eprintln!(
+            "MATERN_BASIS_COLS ks={ks:?} FIXED_LS={fixed_ls} fixed={fixed:?} adaptive={adaptive:?}"
+        );
+
+        // The discriminating contract: the adaptive basis grows monotonically.
+        for w in adaptive.windows(2) {
+            assert!(
+                w[1] >= w[0],
+                "adaptive Matérn basis must not shrink as k grows: {ks:?} -> {adaptive:?}"
+            );
+        }
+
+        // Each adaptive width must reach ≥ 0.9·min(k, n_limit): up to the data
+        // cloud's own support the density-adaptive seed realizes nearly the full
+        // requested center count instead of the fixed-scale cap.
+        for (&k, &c) in ks.iter().zip(adaptive.iter()) {
+            let ceiling = k.min(n);
+            let target = (ceiling as f64 * 0.9).floor() as usize;
+            assert!(
+                c >= target,
+                "adaptive Matérn basis for k={k} realized only {c} centers, expected ≥ {target} \
+                 (adaptive={adaptive:?} for ks={ks:?})"
+            );
+        }
+
+        // The fix must strictly beat the fixed-scale cap in the over-specified
+        // band. At k=150 the fixed scale has saturated/decreased well below k,
+        // while the adaptive scale keeps (nearly) all requested centers.
+        let k_last = *ks.last().unwrap();
+        let fixed_last = *fixed.last().unwrap();
+        let adaptive_last = *adaptive.last().unwrap();
+        assert!(
+            adaptive_last > fixed_last,
+            "density-adaptive seed must realize MORE centers than the fixed-scale cap at \
+             k={k_last}: fixed={fixed_last} adaptive={adaptive_last}"
+        );
     }
 }

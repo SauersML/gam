@@ -1,12 +1,12 @@
 //! The spatial length-scale (κ) search converges on a 1-D hybrid Duchon Gaussian
-//! fit of 600 and of 8,000 rows, and on the per-axis route at 600.
+//! fit of 600, 8,000 and 16,000 rows, and on the per-axis route at 600.
 //! Each fit carries the certificate of its outer optimum (gam#2760) and follows
 //! the curve it was given.
 
 use gam::{
     FitRequest, FitResult, StandardFitRequest,
     basis::{
-        CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec, OperatorPenaltySpec,
+        CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec,
         OneDimensionalBoundary, SpatialIdentifiability,
     },
     estimate::FitOptions,
@@ -52,20 +52,7 @@ fn spec_1d(aniso: bool) -> TermCollectionSpec {
                     // None routes the isotropic κ optimizer; Some(_) routes the
                     // per-axis optimizer even for a single axis.
                     aniso_log_scales: if aniso { Some(vec![0.0]) } else { None },
-                    operator_penalties: DuchonOperatorPenaltySpec {
-                        mass: OperatorPenaltySpec::Active {
-                            initial_log_lambda: 0.0,
-                            prior: None,
-                        },
-                        tension: OperatorPenaltySpec::Active {
-                            initial_log_lambda: 0.0,
-                            prior: None,
-                        },
-                        stiffness: OperatorPenaltySpec::Active {
-                            initial_log_lambda: 0.0,
-                            prior: None,
-                        },
-                    },
+                    operator_penalties: DuchonOperatorPenaltySpec::all_disabled(),
                     boundary: OneDimensionalBoundary::Open,
                 },
                 // PRODUCTION geometry: None lets the 1-D axis auto-standardize
@@ -88,7 +75,7 @@ fn fit_options() -> FitOptions {
 }
 
 /// The outer certificate of one converged fit that follows `sin(t)`, or what is
-/// wrong with it, so the test can tabulate every cell before it asserts. The fit has three active
+/// wrong with it, so the test can tabulate every cell before it asserts. The fit has two
 /// penalties and κ, so an outer coordinate always exists and a missing
 /// certificate is a defect.
 fn certified_fit(n: usize, aniso: bool) -> Result<String, String> {
@@ -139,7 +126,8 @@ fn certified_fit(n: usize, aniso: bool) -> Result<String, String> {
 }
 
 /// At 600 rows the scalar-ρ incumbent used to fall outside the joint search's box, and at
-/// 8,000 the gradient's rounding used to exceed its bound (gam#2760).
+/// 8,000 the gradient's rounding used to exceed its bound. Between 8,000 and 16,000 rows the
+/// strength of the first penalty crosses the edge of the box, and the search stopped there (gam#2760).
 #[test]
 fn the_search_for_a_length_scale_ends_at_a_certified_optimum_2760() {
     let mut refusals = Vec::new();
@@ -147,6 +135,7 @@ fn the_search_for_a_length_scale_ends_at_a_certified_optimum_2760() {
         (600, false),
         (600, true),
         (8_000, false),
+        (16_000, false),
     ] {
         let start = Instant::now();
         let outcome = certified_fit(n, aniso);

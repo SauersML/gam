@@ -6,7 +6,6 @@
 use crate::PredictInput;
 use crate::linalg::block_gradient;
 use gam_linalg::matrix::DesignMatrix;
-use gam_linalg::utils::predict_gam_dimension_mismatch_message;
 use gam_models::inference::model::SavedLinkWiggleRuntime;
 use gam_problem::EstimationError;
 use gam_terms::basis::BasisOptions;
@@ -24,13 +23,13 @@ pub(crate) struct LinearBlock<'a> {
 impl LinearBlock<'_> {
     pub(crate) fn linear_predictor(&self) -> Result<Array1<f64>, EstimationError> {
         let (rows, columns) = (self.design.nrows(), self.design.ncols());
-        if let Some(message) = predict_gam_dimension_mismatch_message(
-            rows,
-            columns,
-            self.beta.len(),
-            self.offset.len(),
-        ) {
-            return Err(EstimationError::InvalidInput(message));
+        let found = (self.offset.len(), self.beta.len());
+        if found != (rows, columns) {
+            return Err(EstimationError::InvalidInput(format!(
+                "a design of {rows} rows and {columns} columns has an offset of length {} and {} \
+                 coefficients",
+                found.0, found.1
+            )));
         }
         let base = self.design.dot(self.beta) + self.offset;
         let Some(warp) = self.warp else {

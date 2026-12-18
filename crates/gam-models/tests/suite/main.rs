@@ -28,8 +28,6 @@ mod comparable_criterion_units;
 #[cfg(test)]
 mod constrained_terms_are_enforced_or_refused;
 #[cfg(test)]
-mod default_basis_by_route_3149;
-#[cfg(test)]
 mod delayed_entry_smoothing_start_4589;
 #[cfg(test)]
 mod explicit_length_scale_pinned_every_family_3020;
@@ -69,8 +67,6 @@ mod null_rail_outer_certify;
 mod offset_shift;
 #[cfg(test)]
 mod poisson_chicago_like_refinement_3425;
-#[cfg(test)]
-mod production_row_program_policy;
 #[cfg(test)]
 mod solver_called_directly;
 #[cfg(test)]

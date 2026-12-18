@@ -1,13 +1,11 @@
 //! Sparse column design with its cached row view.
 
-use super::MatrixError;
 use super::fingerprint::Fnv1a;
-use super::gram::{sparse_xt_diag_y, subtract_sparse_product};
+use super::gram::{sparse_column, sparse_row, sparse_xt_diag_y, subtract_sparse_product};
+use super::materialize::{charge_dense, required};
 use super::sparse_hessian::GramPattern;
 use faer::sparse::{SparseColMat, SparseRowMat, SymbolicSparseColMat};
-use gam_runtime::resource::{
-    Governed, MatrixMaterializationError, MemoryGovernor, MemoryReservation,
-};
+use gam_runtime::resource::{Governed, MatrixMaterializationError};
 use ndarray::{Array1, Array2, ArrayViewMut2};
 use std::ops::{Deref, Range};
 use std::sync::{Arc, OnceLock};
@@ -17,10 +15,8 @@ pub struct SparseDesignMatrix {
     /// Shared by every clone, like the caches below: a fit keeps its design in
     /// each inner solution it remembers.
     matrix: Arc<SparseColMat<usize, f64>>,
-    /// Memoized dense copy plus the process-wide ledger reservation that keeps
-    /// its bytes accounted for as long as the cache entry is alive.
-    dense_cache: Arc<OnceLock<(Arc<Array2<f64>>, MemoryReservation)>>,
-    csr_cache: Arc<OnceLock<Arc<SparseRowMat<usize, f64>>>>,
+    dense_cache: Arc<OnceLock<Governed<Arc<Array2<f64>>>>>,
+    csr_cache: Arc<OnceLock<SparseRowMat<usize, f64>>>,
     /// Built once and shared by every clone: the pattern depends on the design
     /// alone, and a fit forms the product again at every Newton step.
     gram_pattern: Arc<OnceLock<GramPattern>>,
@@ -82,7 +78,7 @@ impl SparseDesignMatrix {
                 b.nrows()
             ));
         }
-        Ok(sparse_xt_diag_y(self.by_rows()?, weights.view(), b.view()))
+        Ok(sparse_xt_diag_y(self.by_rows(), weights.view(), b.view()))
     }
 
     /// `target −= X·B`.
@@ -96,20 +92,27 @@ impl SparseDesignMatrix {
                 target.dim()
             ));
         }
-        subtract_sparse_product(target, self.by_rows()?, b.view());
+        subtract_sparse_product(target, self.by_rows(), b.view());
         Ok(())
     }
 
-    fn by_rows(&self) -> Result<&SparseRowMat<usize, f64>, String> {
-        self.csr_ref().ok_or_else(|| "sparse design could not be converted to row storage".to_string())
+    /// This design by rows, converted once for every clone. Row-parallel kernels
+    /// borrow it: cloning a shared pointer per row would write one counter from
+    /// every thread.
+    pub(super) fn by_rows(&self) -> &SparseRowMat<usize, f64> {
+        self.csr_cache.get_or_init(|| {
+            let by_rows = self.matrix.as_ref().as_ref().to_row_major();
+            by_rows.expect("a stored sparse design has a row order that fits in memory")
+        })
     }
 
-    fn gram_parts(&self) -> Result<(&GramPattern, &SparseRowMat<usize, f64>), String> {
-        let rows = self.by_rows()?;
-        let pattern = self
-            .gram_pattern
-            .get_or_init(|| GramPattern::new(&self.matrix, rows));
-        Ok((pattern, rows))
+    /// The ascending columns and the values stored in one row.
+    pub fn stored_row(&self, row: usize) -> (&[usize], &[f64]) {
+        sparse_row(self.by_rows(), row)
+    }
+
+    fn gram_pattern(&self) -> &GramPattern {
+        self.gram_pattern.get_or_init(|| GramPattern::new(&self.matrix, self.by_rows()))
     }
 
     /// `Xᵀ·diag(weights)·X` as the upper triangle in CSC, on the pattern of
@@ -125,179 +128,40 @@ impl SparseDesignMatrix {
                 weights.len()
             ));
         }
-        let (pattern, rows) = self.gram_parts()?;
-        Ok(pattern.weighted_gram(rows, weights))
+        Ok(self.gram_pattern().weighted_gram(self.by_rows(), weights))
     }
 
     /// The upper-triangle entries of `XᵀWX` that some row of the design reaches.
-    pub fn gram_symbolic(&self) -> Result<&SymbolicSparseColMat<usize>, String> {
-        Ok(self.gram_parts()?.0.symbolic())
+    pub fn gram_symbolic(&self) -> &SymbolicSparseColMat<usize> {
+        self.gram_pattern().symbolic()
     }
 
-    fn dense_nbytes(&self) -> Result<usize, String> {
-        self.matrix
-            .nrows()
-            .checked_mul(self.matrix.ncols())
-            .and_then(|cells| cells.checked_mul(std::mem::size_of::<f64>()))
-            .ok_or_else(|| {
-                format!(
-                    "dense size overflow for sparse design {}x{}",
-                    self.matrix.nrows(),
-                    self.matrix.ncols()
-                )
-            })
-    }
-
-    fn materialize_dense_arc(&self) -> Arc<Array2<f64>> {
-        let mut out = Array2::<f64>::zeros((self.matrix.nrows(), self.matrix.ncols()));
-        let (symbolic, values) = self.matrix.parts();
-        let col_ptr = symbolic.col_ptr();
-        let row_idx = symbolic.row_idx();
-        for col in 0..self.matrix.ncols() {
-            let start = col_ptr[col];
-            let end = col_ptr[col + 1];
-            for idx in start..end {
-                out[[row_idx[idx], col]] += values[idx];
+    fn written_out(&self) -> Array2<f64> {
+        let mut out = Array2::<f64>::zeros((self.nrows(), self.ncols()));
+        for col in 0..self.ncols() {
+            let (rows, values) = sparse_column(&self.matrix, col);
+            for (&row, &value) in rows.iter().zip(values) {
+                out[[row, col]] += value;
             }
         }
-        Arc::new(out)
+        out
     }
 
+    /// The dense copy that every clone shares, written out at the first request under a charge on
+    /// the process-wide ledger that lives as long as the copy does. A fit asks for it again at
+    /// every Newton step (gh#2449). A refusal says that it does not fit beside what the process
+    /// holds right now: the caller then stays with the stored entries.
     pub fn try_to_dense_arc(&self, context: &str) -> Result<Arc<Array2<f64>>, String> {
-        if let Some((cached, _)) = self.dense_cache.get() {
-            return Ok(cached.clone());
+        if let Some(memo) = self.dense_cache.get() {
+            return Ok(Arc::clone(memo.as_ref()));
         }
-        let dense_bytes = self.dense_nbytes()?;
-        let governor = MemoryGovernor::global();
-        if dense_bytes > governor.single_materialization_cap_bytes() {
-            let gib = dense_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-            return Err(MatrixError::DensificationRefused {
-                reason: format!(
-                    "{context}: refusing to densify sparse design {}x{} (~{gib:.2} GiB, over the process memory budget); use sparse or matrix-free code",
-                    self.matrix.nrows(),
-                    self.matrix.ncols(),
-                ),
-            }
-            .into());
-        }
-        // Memoization is governed: the cache entry holds its ledger charge for
-        // the design's lifetime. Every dense materialization must be accounted
-        // on the joint ledger for the buffer's lifetime — an unreserved
-        // fallthrough here would let simultaneous sparse densifications that
-        // each individually pass the cap jointly exceed the process budget
-        // (the SPEC 10 failure mode). A refusal is typed evidence to route to
-        // a sparse/matrix-free strategy, not permission to allocate anyway.
-        let reservation = governor.try_reserve(dense_bytes, context).map_err(|err| {
-            String::from(MatrixError::DensificationRefused {
-                reason: format!(
-                    "{context}: refusing to densify sparse design {}x{}: {err}",
-                    self.matrix.nrows(),
-                    self.matrix.ncols(),
-                ),
-            })
-        })?;
-        Ok(self
-            .dense_cache
-            .get_or_init(|| (self.materialize_dense_arc(), reservation))
-            .0
-            .clone())
-    }
-
-    /// An owner for a dense copy the cache already holds the ledger charge
-    /// for. Both arms of [`Self::try_to_dense_governed`] end here, so nothing
-    /// downstream can tell from its `Governed` whether it materialized the
-    /// copy or found one.
-    fn cached_dense_owner(context: &str) -> MemoryReservation {
-        MemoryGovernor::global()
-            .try_reserve(0, context)
-            .expect("zero-byte reservation cannot exceed any budget")
-    }
-
-    /// Densify under the process-wide byte governor, coupling the returned
-    /// dense copy to its RAII reservation. A refusal is typed evidence that
-    /// the dense footprint does not fit the joint ledger right now — callers
-    /// route to a streaming / sparse strategy instead of allocating.
-    ///
-    /// An admitted copy is memoized on `dense_cache` and the ledger charge
-    /// lives exactly as long as that memo — the contract the operator-backed
-    /// sibling already states on `LazyDense`. `matrix` is immutable after
-    /// construction, so a memoized image can never go stale, and every clone
-    /// of the design shares one dense copy. Materializing a fresh copy per
-    /// call instead made the two dense-regime `XᵀWX` routes pay an O(n·p)
-    /// allocate-and-scatter over an unchanging design on every IRLS/Newton
-    /// reassembly, which is an n-proportional term in work the outer loop is
-    /// contracted to keep n-free (gh#2449).
-    pub fn try_to_dense_governed(
-        &self,
-        context: &str,
-    ) -> Result<Governed<Arc<Array2<f64>>>, String> {
-        let governor = MemoryGovernor::global();
-        let (nrows, ncols) = (self.matrix.nrows(), self.matrix.ncols());
-        if let Some((cached, _)) = self.dense_cache.get() {
-            return Ok(Self::cached_dense_owner(context).bind(cached.clone()));
-        }
-        let dense_bytes = self.dense_nbytes()?;
-        let reservation = match governor.try_reserve(dense_bytes, context) {
-            Ok(reservation) => reservation,
-            Err(err) => {
-                return Err(String::from(MatrixError::DensificationRefused {
-                    reason: format!(
-                        "{context}: refusing to densify sparse design {nrows}x{ncols}: {err}"
-                    ),
-                }));
-            }
-        };
-        // The admitted bytes are handed to the memo, which holds them for the
-        // design's lifetime; a racing initializer's copy wins and this
-        // reservation drops with the losing closure. Either way the owner
-        // returned below charges nothing further, exactly as on a hit.
-        let cached = self
-            .dense_cache
-            .get_or_init(|| (self.materialize_dense_arc(), reservation))
-            .0
-            .clone();
-        Ok(Self::cached_dense_owner(context).bind(cached))
+        let charge = charge_dense(self.nrows(), self.ncols(), context)?;
+        let memo = self.dense_cache.get_or_init(|| charge.bind(Arc::new(self.written_out())));
+        Ok(Arc::clone(memo.as_ref()))
     }
 
     pub fn to_dense_arc(&self) -> Arc<Array2<f64>> {
-        self.try_to_dense_arc("SparseDesignMatrix::to_dense_arc")
-            .unwrap_or_else(|msg| {
-                let bt = std::backtrace::Backtrace::force_capture();
-                // SAFETY: infallible-style accessor used at sites where the
-                // caller has already established that densifying this sparse
-                // matrix is permitted (size below the densification guard); a
-                // failure here means the caller broke that contract, which
-                // warrants an immediate abort with backtrace for diagnosis.
-                // SAFETY: infallible accessor; densification refusal here is a caller contract violation.
-                std::panic::panic_any(format!("{msg}\nbacktrace:\n{bt}"))
-            })
-    }
-
-    pub(crate) fn to_csr_arc(&self) -> Option<Arc<SparseRowMat<usize, f64>>> {
-        if let Some(cached) = self.csr_cache.get() {
-            return Some(cached.clone());
-        }
-        let columns: &SparseColMat<usize, f64> = &self.matrix;
-        let csr = columns.as_ref().to_row_major().ok()?;
-        let arc = Arc::new(csr);
-        if self.csr_cache.set(arc.clone()).is_err() {
-            // Another thread installed its CSR first. The cache is write-once, so
-            // the winner is authoritative; hand back that one rather than a private
-            // copy, so every caller observes the same cached matrix.
-            return self.csr_cache.get().cloned();
-        }
-        Some(arc)
-    }
-
-    /// The cached CSR view, borrowed. Per-row callers read through this instead of
-    /// [`Self::to_csr_arc`]: cloning the shared `Arc` writes its reference count, and
-    /// under a row-parallel kernel every worker then contends on that one counter for
-    /// every row. The cache is write-once, so the borrow is the same matrix.
-    pub(crate) fn csr_ref(&self) -> Option<&SparseRowMat<usize, f64>> {
-        if self.csr_cache.get().is_none() {
-            self.to_csr_arc()?;
-        }
-        self.csr_cache.get().map(|arc| arc.as_ref())
+        required(self.try_to_dense_arc("SparseDesignMatrix::to_dense_arc"))
     }
 
     pub(super) fn row_chunk_into(
@@ -311,18 +175,10 @@ impl SparseDesignMatrix {
             });
         }
         out.fill(0.0);
-        let csr = self
-            .to_csr_arc()
-            .ok_or(MatrixMaterializationError::MissingRowChunk {
-                context: "SparseDesignMatrix::row_chunk_into: failed to obtain CSR view",
-            })?;
-        let symbolic = csr.symbolic();
-        let row_ptr = symbolic.row_ptr();
-        let col_idx = symbolic.col_idx();
-        let values = csr.val();
-        for (local_row, row) in rows.enumerate() {
-            for ptr in row_ptr[row]..row_ptr[row + 1] {
-                out[[local_row, col_idx[ptr]]] = values[ptr];
+        for (row, mut out) in rows.zip(out.rows_mut()) {
+            let (columns, values) = self.stored_row(row);
+            for (&column, &value) in columns.iter().zip(values) {
+                out[column] = value;
             }
         }
         Ok(())

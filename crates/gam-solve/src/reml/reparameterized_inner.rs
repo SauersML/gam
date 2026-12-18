@@ -78,7 +78,11 @@ use ndarray::{Array1, Array2};
 use gam_terms::construction::ReparamResult;
 
 use super::penalty_logdet::PenaltyPseudologdet;
-use super::reml_outer_engine::{HessianDerivativeProvider, PenaltyLogdetDerivs};
+use super::reml_outer_engine::{
+    HessianDerivativeProvider, ModeResponseMotion, PairResponse, PenaltyLogdetDerivs,
+};
+use gam_problem::DriftDerivResult;
+use std::sync::Arc;
 
 /// Raw-frame inputs the reparameterization consumes.
 ///
@@ -123,7 +127,7 @@ pub struct ReparameterizedInner<'dp> {
     /// The raw family derivative provider conjugated into the transformed frame,
     /// or `None` when the caller supplied no provider (Gaussian-style, no
     /// curvature drift).
-    pub deriv_provider: Option<Box<dyn HessianDerivativeProvider + 'dp>>,
+    pub deriv_provider: Option<Arc<dyn HessianDerivativeProvider + 'dp>>,
     /// The orthogonal transform `Qs`, surfaced so a caller with active linear
     /// constraints can map its constraint rows into the transformed frame as
     /// `A_act · Qs` (#2331 Inc 3).
@@ -164,7 +168,7 @@ impl std::fmt::Debug for ReparameterizedInner<'_> {
 ///   eigenvalue and trace.
 pub fn assemble_reparameterized_inner<'dp>(
     ctx: &RawInnerReparamContext<'_>,
-    deriv_provider: Option<Box<dyn HessianDerivativeProvider + 'dp>>,
+    deriv_provider: Option<Arc<dyn HessianDerivativeProvider + 'dp>>,
     reparam: &ReparamResult,
 ) -> Result<ReparameterizedInner<'dp>, String> {
     let qs = &reparam.qs;
@@ -241,12 +245,12 @@ pub fn assemble_reparameterized_inner<'dp>(
     };
 
     // ── Conjugate the family derivative provider into the transformed frame ─
-    let deriv_provider: Option<Box<dyn HessianDerivativeProvider + 'dp>> =
+    let deriv_provider: Option<Arc<dyn HessianDerivativeProvider + 'dp>> =
         deriv_provider.map(|inner| {
-            Box::new(ConjugatedDerivProvider {
+            Arc::new(ConjugatedDerivProvider {
                 inner,
                 qs: qs.clone(),
-            }) as Box<dyn HessianDerivativeProvider + 'dp>
+            }) as Arc<dyn HessianDerivativeProvider + 'dp>
         });
 
     Ok(ReparameterizedInner {
@@ -291,53 +295,59 @@ fn max_abs_orthogonality_defect(qs: &Array2<f64>) -> f64 {
 /// self-consistent (correctness over the raw-frame fast path, per #2331 — all
 /// consumptions are value-invariant traces).
 struct ConjugatedDerivProvider<'dp> {
-    inner: Box<dyn HessianDerivativeProvider + 'dp>,
+    inner: Arc<dyn HessianDerivativeProvider + 'dp>,
     qs: Array2<f64>,
 }
 
-impl<'dp> ConjugatedDerivProvider<'dp> {
-    /// Map a transformed-frame vector `v′` back to the raw frame: `Qs · v′`.
-    #[inline]
+impl ConjugatedDerivProvider<'_> {
+    /// `Qs·v′`.
     fn to_raw(&self, v_prime: &Array1<f64>) -> Array1<f64> {
         self.qs.dot(v_prime)
     }
 
-    /// Conjugate a raw-frame correction block `C` forward: `Qsᵀ C Qs`.
-    #[inline]
-    fn conjugate(&self, c: &Array2<f64>) -> Array2<f64> {
-        self.qs.t().dot(c).dot(&self.qs)
+    /// `Qsᵀ C Qs` of every drift.
+    fn conjugate(&self, drifts: Vec<Option<DriftDerivResult>>) -> Vec<Option<DriftDerivResult>> {
+        let conjugate = |drift: DriftDerivResult| {
+            let raw = drift.into_operator().to_dense();
+            DriftDerivResult::Dense(self.qs.t().dot(&raw).dot(&self.qs))
+        };
+        drifts.into_iter().map(|drift| drift.map(conjugate)).collect()
     }
 }
 
-impl<'dp> HessianDerivativeProvider for ConjugatedDerivProvider<'dp> {
-    fn hessian_derivative_correction(
-        &self,
-        v_k: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let v_raw = self.to_raw(v_k);
-        Ok(self
-            .inner
-            .hessian_derivative_correction(&v_raw)?
-            .map(|c| self.conjugate(&c)))
-    }
-
-    fn hessian_second_derivative_correction(
-        &self,
-        v_k: &Array1<f64>,
-        v_l: &Array1<f64>,
-        u_kl: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let v_k_raw = self.to_raw(v_k);
-        let v_l_raw = self.to_raw(v_l);
-        let u_kl_raw = self.to_raw(u_kl);
-        Ok(self
-            .inner
-            .hessian_second_derivative_correction(&v_k_raw, &v_l_raw, &u_kl_raw)?
-            .map(|c| self.conjugate(&c)))
-    }
-
+impl HessianDerivativeProvider for ConjugatedDerivProvider<'_> {
     fn has_corrections(&self) -> bool {
         self.inner.has_corrections()
+    }
+
+    fn batches(&self) -> bool {
+        self.inner.batches()
+    }
+
+    fn first(&self, responses: &[Array1<f64>]) -> Result<Vec<Option<DriftDerivResult>>, String> {
+        let raw: Vec<_> = responses.iter().map(|v| self.to_raw(v)).collect();
+        Ok(self.conjugate(self.inner.first(&raw)?))
+    }
+
+    fn second(&self, pairs: &[PairResponse]) -> Result<Vec<Option<DriftDerivResult>>, String> {
+        let raw: Vec<_> = pairs
+            .iter()
+            .map(|(v_k, v_l, u_kl)| (self.to_raw(v_k), self.to_raw(v_l), self.to_raw(u_kl)))
+            .collect();
+        Ok(self.conjugate(self.inner.second(&raw)?))
+    }
+
+    fn mode_response_motion(&self) -> ModeResponseMotion {
+        let Self { inner, qs } = self;
+        match inner.mode_response_motion() {
+            ModeResponseMotion::Supplied(motion) => {
+                let qs = qs.clone();
+                ModeResponseMotion::Supplied(Arc::new(move |i, j, v_i, v_j| {
+                    Ok(qs.t().dot(&motion(i, j, &qs.dot(v_i), &qs.dot(v_j))?))
+                }))
+            }
+            still => still,
+        }
     }
 }
 
@@ -590,22 +600,23 @@ mod tests {
     }
 
     impl HessianDerivativeProvider for FixedCorrectionProvider {
-        fn hessian_derivative_correction(
-            &self,
-            v_k: &Array1<f64>,
-        ) -> Result<Option<Array2<f64>>, String> {
-            let n = v_k.len();
-            let mut c = self.m0.clone();
-            for i in 0..n {
-                for j in 0..n {
-                    c[[i, j]] += v_k[i] * v_k[j];
-                }
-            }
-            Ok(Some(c))
-        }
-
         fn has_corrections(&self) -> bool {
             true
+        }
+
+        fn first(
+            &self,
+            responses: &[Array1<f64>],
+        ) -> Result<Vec<Option<DriftDerivResult>>, String> {
+            let drift = |v: &Array1<f64>| {
+                let outer = Array2::from_shape_fn((v.len(), v.len()), |(i, j)| v[i] * v[j]);
+                Some(DriftDerivResult::Dense(&self.m0 + &outer))
+            };
+            Ok(responses.iter().map(drift).collect())
+        }
+
+        fn second(&self, pairs: &[PairResponse]) -> Result<Vec<Option<DriftDerivResult>>, String> {
+            Err(format!("no second-order drift for {} pairs", pairs.len()))
         }
     }
 
@@ -623,21 +634,18 @@ mod tests {
         // Build the conjugated wrapper directly (the helper builds the same
         // type internally).
         let conj = ConjugatedDerivProvider {
-            inner: Box::new(FixedCorrectionProvider { m0 }),
+            inner: Arc::new(FixedCorrectionProvider { m0 }),
             qs: qs.clone(),
         };
 
         let v_prime = Array1::from_shape_fn(p, |i| (i as f64 - 2.0) * 0.37 + 0.1);
         let v_raw = qs.dot(&v_prime); // Qs · v′
 
-        let c_prime = conj
-            .hessian_derivative_correction(&v_prime)
-            .unwrap()
-            .unwrap();
-        let c_raw = inner
-            .hessian_derivative_correction(&v_raw)
-            .unwrap()
-            .unwrap();
+        let drift = |provider: &dyn HessianDerivativeProvider, v: &Array1<f64>| {
+            provider.first_along(v).unwrap().unwrap().into_operator().to_dense()
+        };
+        let c_prime = drift(&conj, &v_prime);
+        let c_raw = drift(&inner, &v_raw);
 
         // (a) trace invariance: tr(correction′) == tr(correction).
         assert!(

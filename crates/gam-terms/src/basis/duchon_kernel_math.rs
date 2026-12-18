@@ -1,116 +1,50 @@
 use super::*;
 use crate::smooth::center_aniso_log_scales;
 
-pub(crate) fn build_duchon_collocation_operator_matriceswithworkspace(
+/// The values, gradients and Hessians of the columns of a Duchon spline without a length scale at
+/// some points. An order that was not asked for has no rows.
+pub(crate) struct DuchonCollocation {
+    /// A row for each point.
+    pub(crate) d0: Array2<f64>,
+    /// A row for each point and axis.
+    pub(crate) d1: Array2<f64>,
+    /// A row for each point and pair of axes.
+    pub(crate) d2: Array2<f64>,
+}
+
+/// The matrices for `∫‖Dᵠf‖²` as a sum over `points`, up to the order `highest`.
+///
+/// The points are a sample of the data's support and not the centers: at the centers alone the sum
+/// misses what the columns do in between, and the penalties explode. The columns are those of the
+/// design, the kernels in the chart `α·K·Z·V` (gam#979, #1355) and then the polynomials.
+pub(crate) fn duchon_collocation(
     centers: ArrayView2<'_, f64>,
-    collocation_points: ArrayView2<'_, f64>,
-    collocationweights: Option<ArrayView1<'_, f64>>,
-    length_scale: Option<f64>,
+    points: ArrayView2<'_, f64>,
     power: f64,
     nullspace_order: DuchonNullspaceOrder,
-    aniso_log_scales: Option<&[f64]>,
-    identifiability_transform: Option<ArrayView2<'_, f64>>,
-    max_operator_derivative_order: usize,
-    radial_reparam: Option<ArrayView2<'_, f64>>,
+    identifiability_transform: Option<&Array2<f64>>,
+    highest: usize,
+    radial_reparam: Option<&Array2<f64>>,
     workspace: &mut BasisWorkspace,
-) -> Result<CollocationOperatorMatrices, BasisError> {
-    // The operator design rows are the COLLOCATION points (a density-blind,
-    // space-filling sample of the data support); the columns are the `k` basis
-    // CENTERS. Decoupling them is what makes the operator penalty a faithful
-    // quadrature of `∫‖Dᵠf‖²` (collocating at the `k` centers themselves — the
-    // old `collocation_points == centers` special case — under-samples a
-    // `k`-bump basis and is what made these penalties explode).
+) -> Result<DuchonCollocation, BasisError> {
     let p_order = duchon_p_from_nullspace_order(nullspace_order);
-    let s_order: f64 = power;
-    let p_colloc = collocation_points.nrows();
-    let n_basis = centers.nrows();
     let dim = centers.ncols();
-    if collocation_points.ncols() != dim {
-        crate::bail_dim_basis!(
-            "collocation points dim {} != centers dim {dim}",
-            collocation_points.ncols()
-        );
+    if points.ncols() != dim {
+        crate::bail_dim_basis!("collocation points dim {} != centers dim {dim}", points.ncols());
     }
-    validate_duchon_collocation_orders(
-        length_scale,
-        p_order,
-        s_order,
-        dim,
-        max_operator_derivative_order,
-    )?;
-    if let Some(eta) = aniso_log_scales
-        && eta.len() != dim
-    {
-        crate::bail_dim_basis!(
-            "Duchon anisotropy dimension mismatch: got {}, expected {dim}",
-            eta.len()
-        );
-    }
-    // Partial-fraction expansion only runs in the hybrid Matérn branch
-    // (`length_scale = Some`). The scale-free path (`length_scale = None`)
-    // skips it entirely and is fractional-clean down to the Riesz kernel.
-    let coeffs = length_scale
-        .map(|scale| {
-            let s_int = duchon_hybrid_s_order(s_order)?;
-            duchon_inverse_length_scale(scale, "Duchon collocation operator")
-                .map(|kappa| duchon_partial_fraction_coeffs(p_order, s_int, kappa))
-        })
-        .transpose()?;
-    let metric_weights: Option<Vec<f64>> = aniso_log_scales.map(centered_aniso_metric_weights);
-    // gam#979: the shipped kernel block is `α·K` (`duchon_kernel_chart`), so
-    // the operator quadratures of that basis carry the same amplitude. Without
-    // it the collocation Grams of a high-dimensional hybrid kernel sit ~30
-    // decades below one — the #2627 "max|λ| ≈ 2e-17" design — where every
-    // absolute floor downstream (the basis-level penalty normalization and its
-    // ψ-derivative, the PSD projection, the factorized-operator rescale) acts on
-    // rounding noise instead of on the penalty. This is the SAME `α` the design
-    // and the `Primary` penalty already carry, computed from the same call.
-    let pure_poly_coeff = if length_scale.is_none() {
-        Some(PolyharmonicBlockCoeff::new(
-            pure_duchon_block_order(p_order, s_order),
-            dim,
-        ))
-    } else {
-        None
-    };
-    let kernel_amplification = duchon_kernel_amplification(
+    validate_duchon_collocation_orders(p_order, power, dim, highest)?;
+    let kernel = PolyharmonicBlockCoeff::new(pure_duchon_block_order(p_order, power), dim);
+    let amplification = duchon_kernel_amplification(
         centers,
-        length_scale,
+        None,
         p_order,
-        duchon_power_to_usize(s_order),
+        duchon_power_to_usize(power),
         dim,
-        aniso_log_scales,
-        coeffs.as_ref(),
-        pure_poly_coeff.as_ref(),
+        None,
+        None,
+        Some(&kernel),
     );
-    let row_scales = if let Some(w) = collocationweights {
-        if w.len() != p_colloc {
-            crate::bail_dim_basis!(
-                "collocation weight length mismatch: got {}, expected {p_colloc}",
-                w.len()
-            );
-        }
-        let mut out = Vec::with_capacity(p_colloc);
-        for &wk in w {
-            if !wk.is_finite() || wk < 0.0 {
-                crate::bail_invalid_basis!(
-                    "collocation weights must be finite and non-negative; got {wk}"
-                );
-            }
-            out.push(wk.sqrt());
-        }
-        out
-    } else {
-        vec![1.0; p_colloc]
-    };
     let mut z = kernel_constraint_nullspace(centers, nullspace_order, &mut workspace.cache)?;
-    // #1355 cliff reparam consistency: when the design's constrained kernel
-    // columns are rotated into the data-metric generalized eigenbasis
-    // (`K·Z·V`), the operator collocation designs D0/D1/D2 must live in the SAME
-    // `Z·V` frame or their emitted penalties would penalize the wrong
-    // coefficients (a design↔penalty basis desync). Fold the frozen `V` into `Z`
-    // here so every operator block is assembled directly in the fit-time
-    // `K·Z·V` basis — exactly as the native `Primary` penalty already is.
     if let Some(v) = radial_reparam {
         if v.nrows() != z.ncols() {
             crate::bail_dim_basis!(
@@ -119,195 +53,72 @@ pub(crate) fn build_duchon_collocation_operator_matriceswithworkspace(
                 z.ncols()
             );
         }
-        z = fast_ab(&z, &v);
+        z = fast_ab(&z, v);
     }
-    // D0/D1/D2 rows = collocation points (`p_colloc`), columns = basis centers
-    // (`n_basis`). Gradients/Hessians are taken w.r.t. the EVALUATION point
-    // (the collocation row), so `delta = collocation - center`. No symmetry: the
-    // two point sets differ in general.
-    // Skip the costly higher-derivative designs the caller doesn't need: mass
-    // (D0) + tension (D1) build with `max_op = 1`, so the `O(d²)`-row Hessian
-    // (D2) is never allocated or filled — decisive in high `d`.
-    let build_d1 = max_operator_derivative_order >= 1;
-    let build_d2 = max_operator_derivative_order >= 2;
-    let mut d0_raw = Array2::<f64>::zeros((p_colloc, n_basis));
-    let mut d1_raw = Array2::<f64>::zeros((if build_d1 { p_colloc * dim } else { 0 }, n_basis));
-    let mut d2_raw =
-        Array2::<f64>::zeros((if build_d2 { p_colloc * dim * dim } else { 0 }, n_basis));
+
+    let gradient_rows = if highest >= 1 { points.nrows() * dim } else { 0 };
+    let hessian_rows = if highest >= 2 { points.nrows() * dim * dim } else { 0 };
+    let mut d0 = Array2::<f64>::zeros((points.nrows(), centers.nrows()));
+    let mut d1 = Array2::<f64>::zeros((gradient_rows, centers.nrows()));
+    let mut d2 = Array2::<f64>::zeros((hessian_rows, centers.nrows()));
+    // A point of the sample can be a center, where `r²·log r` has no second derivative.
     const R_EPS: f64 = 1e-10;
-    // The anisotropic metric is fixed for the whole block: its per-axis scales
-    // are formed once, and the center rows once, instead of `d` exponentials
-    // and two allocations per `(collocation, center)` pair.
-    let aniso_scales: Option<Vec<f64>> = aniso_log_scales.map(aniso_axis_scales);
-    let center_rows: Vec<Vec<f64>> = (0..n_basis)
-        .map(|j| (0..dim).map(|a| centers[[j, a]]).collect())
-        .collect();
-    let mut row_i: Vec<f64> = vec![0.0; dim];
-    for i in 0..p_colloc {
-        let scale_i = row_scales[i];
-        for (a, slot) in row_i.iter_mut().enumerate() {
-            *slot = collocation_points[[i, a]];
-        }
-        for j in 0..n_basis {
-            let r = if let Some(scales) = aniso_scales.as_deref() {
-                aniso_distance_with_scales(&row_i, &center_rows[j], scales)
+    for i in 0..points.nrows() {
+        for j in 0..centers.nrows() {
+            let along = |axis: usize| points[[i, axis]] - centers[[j, axis]];
+            let r = stable_euclidean_norm((0..dim).map(along)).max(R_EPS);
+            let [phi, phi_r, phi_rr] = kernel.derivatives(r)?;
+            let (q, t) = if r > R_EPS {
+                let q = phi_r / r;
+                (q, (phi_rr - q) / (r * r))
             } else {
-                stable_euclidean_norm(
-                    (0..dim).map(|axis| collocation_points[[i, axis]] - centers[[j, axis]]),
-                )
+                (phi_rr, 0.0)
             };
-            // Floor coincident collocation/center pairs off the kernel's origin
-            // singularity: a farthest-point sample can land exactly on a center.
-            // The gradient/Hessian limits at r→0 are the zeros the `r > R_EPS`
-            // guards below already produce, so flooring only avoids the log-case
-            // `r²·log r` second-derivative blow-up at exact r=0.
-            let r_exact = r;
-            let r = r.max(R_EPS);
-            let (phi, q, t) =
-                if let (Some(length_scale), Some(coeffs)) = (length_scale, coeffs.as_ref()) {
-                    // The hybrid jets floor their own derivative core
-                    // (`DUCHON_DERIVATIVE_R_FLOOR_REL`) and take the VALUE at the
-                    // exact distance, where `r = 0` is a closed form. Handing them
-                    // the `R_EPS` floor instead evaluated the stable integral at
-                    // `r = 1e-10`, which for a large Bessel order (3-D, order 0,
-                    // power 9: `b = p + s − d/2 = 8.5`) is not the collision value:
-                    // the mass Gram of a collocation sample that lands on centers
-                    // was 2.4% off its own definition, and its ψ-derivative 3.7×
-                    // (gam#979 operator-penalty gate, `opers_3d_order0_power9`).
-                    let jets = duchon_radial_jets(
-                        r_exact,
-                        length_scale,
-                        p_order,
-                        s_order as usize,
-                        dim,
-                        coeffs,
-                    )?;
-                    (jets.phi, jets.q, jets.t)
-                } else {
-                    let (phi, phi_r, phi_rr) = duchon_kernel_radial_triplet(
-                        r,
-                        length_scale,
-                        p_order,
-                        s_order,
-                        dim,
-                        coeffs.as_ref(),
-                    )?;
-                    let q = if r > R_EPS { phi_r / r } else { phi_rr };
-                    let t = if r > R_EPS {
-                        (phi_rr - q) / (r * r)
-                    } else {
-                        0.0
-                    };
-                    (phi, q, t)
-                };
             if !phi.is_finite() || !q.is_finite() || !t.is_finite() {
                 crate::bail_invalid_basis!(
                     "non-finite Duchon collocation operator derivative at (colloc {i}, center {j}), r={r}"
                 );
             }
-            // The chart amplitude multiplies every radial scalar of the block
-            // (the kernel value, `q = φ'/r`, `t`), exactly as it multiplies the
-            // design's kernel column.
-            let (phi, q, t) = (
-                phi * kernel_amplification,
-                q * kernel_amplification,
-                t * kernel_amplification,
-            );
-            d0_raw[[i, j]] = scale_i * phi;
-            if build_d2 {
-                for axis_a in 0..dim {
-                    let h_a = collocation_points[[i, axis_a]] - centers[[j, axis_a]];
-                    let w_a = metric_weights
-                        .as_ref()
-                        .map(|weights| weights[axis_a])
-                        .unwrap_or(1.0);
-                    for axis_b in 0..dim {
-                        let h_b = collocation_points[[i, axis_b]] - centers[[j, axis_b]];
-                        let w_b = metric_weights
-                            .as_ref()
-                            .map(|weights| weights[axis_b])
-                            .unwrap_or(1.0);
-                        let diagonal = if axis_a == axis_b { q * w_a } else { 0.0 };
-                        let mixed = if r > R_EPS {
-                            t * w_a * h_a * w_b * h_b
-                        } else {
-                            0.0
-                        };
-                        let value = diagonal + mixed;
-                        let row_i = (i * dim + axis_a) * dim + axis_b;
-                        d2_raw[[row_i, j]] = scale_i * value;
-                    }
+            let (q, t) = (q * amplification, t * amplification);
+            d0[[i, j]] = phi * amplification;
+            if highest >= 1 && r > R_EPS {
+                for axis in 0..dim {
+                    d1[[i * dim + axis, j]] = q * along(axis);
                 }
             }
-            if build_d1 && r > R_EPS {
-                for axis in 0..dim {
-                    let delta = collocation_points[[i, axis]] - centers[[j, axis]];
-                    let axis_scale = metric_weights
-                        .as_ref()
-                        .map(|weights| weights[axis])
-                        .unwrap_or(1.0);
-                    d1_raw[[i * dim + axis, j]] = scale_i * q * axis_scale * delta;
+            if highest >= 2 {
+                for a in 0..dim {
+                    for b in 0..dim {
+                        let diagonal = if a == b { q } else { 0.0 };
+                        d2[[(i * dim + a) * dim + b, j]] = diagonal + t * along(a) * along(b);
+                    }
                 }
             }
         }
     }
-    let d0_kernel = fast_ab(&d0_raw, &z);
-    let poly = polynomial_block_from_order(centers, nullspace_order);
-    let poly_collocation = polynomial_block_from_order(collocation_points, nullspace_order);
-    let poly_d1 = if build_d1 {
-        polynomial_derivative_block(collocation_points, nullspace_order, 1)
-    } else {
-        Array2::<f64>::zeros((0, poly.ncols()))
+
+    let polynomials = polynomial_block_from_order(points, nullspace_order);
+    let poly_cols = polynomials.ncols();
+    let derivatives_of_polynomials = |order: usize| {
+        if order <= highest {
+            polynomial_derivative_block(points, nullspace_order, order)
+        } else {
+            Array2::<f64>::zeros((0, poly_cols))
+        }
     };
-    let poly_d2 = if build_d2 {
-        polynomial_derivative_block(collocation_points, nullspace_order, 2)
-    } else {
-        Array2::<f64>::zeros((0, poly.ncols()))
+    let columns = |kernels: Array2<f64>, polynomials: Array2<f64>| {
+        let mut columns = Array2::<f64>::zeros((kernels.nrows(), z.ncols() + poly_cols));
+        columns.slice_mut(s![.., ..z.ncols()]).assign(&fast_ab(&kernels, &z));
+        columns.slice_mut(s![.., z.ncols()..]).assign(&polynomials);
+        match identifiability_transform {
+            Some(transform) => fast_ab(&columns, transform),
+            None => columns,
+        }
     };
-    let kernel_cols = d0_kernel.ncols();
-    let poly_cols = poly.ncols();
-    let total_cols = kernel_cols + poly_cols;
-    // The operator matrices act on the SAME coefficient basis as the emitted
-    // design: constrained radial columns followed by explicit polynomial
-    // null-space columns.  The lower-order Hilbert-scale penalties are function
-    // penalties, not just radial-kernel penalties, so the polynomial block must
-    // be evaluated/differentiated at the collocation sites too: D0 sees the
-    // polynomial value, D1 its gradient, and D2 its Hessian. Orders the caller
-    // skipped stay empty (0 rows).
-    let mut d0 = Array2::<f64>::zeros((p_colloc, total_cols));
-    d0.slice_mut(s![.., 0..kernel_cols]).assign(&d0_kernel);
-    d0.slice_mut(s![.., kernel_cols..total_cols])
-        .assign(&poly_collocation);
-    let mut d1 = Array2::<f64>::zeros((if build_d1 { p_colloc * dim } else { 0 }, total_cols));
-    if build_d1 {
-        d1.slice_mut(s![.., 0..kernel_cols])
-            .assign(&fast_ab(&d1_raw, &z));
-        d1.slice_mut(s![.., kernel_cols..total_cols])
-            .assign(&poly_d1);
-    }
-    let mut d2 =
-        Array2::<f64>::zeros((if build_d2 { p_colloc * dim * dim } else { 0 }, total_cols));
-    if build_d2 {
-        d2.slice_mut(s![.., 0..kernel_cols])
-            .assign(&fast_ab(&d2_raw, &z));
-        d2.slice_mut(s![.., kernel_cols..total_cols])
-            .assign(&poly_d2);
-    }
-    if let Some(z) = identifiability_transform {
-        let z = z.to_owned();
-        d0 = fast_ab(&d0, &z);
-        d1 = fast_ab(&d1, &z);
-        d2 = fast_ab(&d2, &z);
-    }
-    Ok(CollocationOperatorMatrices {
-        d0,
-        d1,
-        d2,
-        d3: None,
-        kernel_nullspace_transform: Some(z),
-        polynomial_block_cols: poly_cols,
-        kernel_amplification,
-        decay: 0.0,
+    Ok(DuchonCollocation {
+        d0: columns(d0, polynomials),
+        d1: columns(d1, derivatives_of_polynomials(1)),
+        d2: columns(d2, derivatives_of_polynomials(2)),
     })
 }
 
@@ -621,12 +432,6 @@ pub(crate) fn duchon_p_from_nullspace_order(order: DuchonNullspaceOrder) -> usiz
 /// * a term with no per-axis contrasts to learn (`d ≤ 1`, or η absent / the
 ///   wrong length);
 /// * a fractional spectral power, which never reaches the partial-fraction jets.
-///
-/// The operator penalties do not enter it. `duchon_operator_penalty_candidates`
-/// builds mass, tension and stiffness with the isotropic metric, the closed-form
-/// Lebesgue blocks included, so they move with ψ only through `κ`, and
-/// `build_duchon_operator_penalty_psi_derivatives_in_directions` ships their
-/// per-axis jets as the isotropic jets scaled by `1/d` and `1/d²`.
 pub(crate) fn duchon_spec_supports_axis_psi(spec: &DuchonBasisSpec, dim: usize) -> bool {
     if dim <= 1 || spec.length_scale.is_none() || spec.periodic.is_some() {
         return false;
@@ -663,11 +468,6 @@ pub(crate) fn factorial_f64(n: usize) -> f64 {
         k += 1;
     }
     value
-}
-
-/// Roundings [`factorial_f64`] makes forming `n!`.
-pub(crate) const fn factorial_roundings(n: usize) -> usize {
-    if n <= 34 { 1 } else { 1 + (n - 34) }
 }
 
 #[inline(always)]
@@ -986,16 +786,6 @@ pub(crate) fn duchon_matern_block(
     let z = kappa * r;
     let k_nu = bessel_k_real_half_integer_or_integer(nu_abs, z)?;
     Ok(c * r.powf(nu) * k_nu)
-}
-
-#[inline(always)]
-pub(crate) fn polyharmonic_kernel_triplet(
-    r: f64,
-    m: f64,
-    k_dim: usize,
-) -> Result<(f64, f64, f64), BasisError> {
-    let [value, first, second] = PolyharmonicBlockCoeff::new(m, k_dim).derivatives(r)?;
-    Ok((value, first, second))
 }
 
 #[inline(always)]
@@ -1380,7 +1170,6 @@ pub(crate) fn validate_duchon_kernel_orders(
 }
 
 pub(crate) fn validate_duchon_collocation_orders(
-    length_scale: Option<f64>,
     p_order: usize,
     s_order: f64,
     k_dim: usize,
@@ -1388,7 +1177,7 @@ pub(crate) fn validate_duchon_collocation_orders(
 ) -> Result<(), BasisError> {
     // Kernel-level conditions (existence + CPD/nullspace adequacy) come first;
     // the operator-level conditions below build on a pointwise-valid kernel.
-    validate_duchon_kernel_orders(length_scale, p_order, s_order, k_dim)?;
+    validate_duchon_kernel_orders(None, p_order, s_order, k_dim)?;
     // The spectral_order > k_dim + k checks below are C^k-at-origin
     // conditions: for the polyharmonic kernel r^{2(p+s)-d} (or the log
     // variant) to admit k-th radial derivatives in the distributional sense
@@ -2373,57 +2162,8 @@ pub(crate) fn centered_aniso_metric_weights(eta: &[f64]) -> Vec<f64> {
         .collect()
 }
 
-/// Compute anisotropic squared distance components and total distance.
-///
-/// This is the core of **geometric anisotropy**: a linear warp Λ = diag(κ_a)
-/// turns ellipsoidal correlation contours into isotropic ones. Writing h = x − c,
-/// z = Λh, the anisotropic distance is r = |z| = |Λh|.
-///
-/// We decompose Λ = κ · A where det(A) = 1, parameterized as
-///   ψ_a = ψ̄ + η_a,   Σ η_a = 0
-/// where ψ̄ is the global scale (existing scalar κ) and η_a are d−1 anisotropy
-/// contrasts. This separates scale from shape and preserves the Duchon scaling
-/// law φ(r;κ) = κ^δ H(κr) for the global part.
-///
-/// Given per-axis log-scales `eta`, the identifiable centered contrasts are
-/// ψ_a = eta_a - mean(eta). The metric uses those contrasts so Σ_a ψ_a = 0
-/// even when a caller passes an uncentered vector:
-///
-///   r = √( Σ_a exp(2·ψ_a) · (x_a - c_a)² )
-///
-/// Returns `(r, s_vec)` where `s_vec[a] = exp(2·ψ_a) · h_a²` is the
-/// per-axis weighted squared displacement. These components are needed for
-/// per-axis derivatives: `∂φ/∂ψ_a = q · s_a`.
-///
-/// The derivative chain through r gives:
-///   ∇_ψ r      = s / r
-///   ∇²_ψ r     = (2/r) Diag(s) − (1/r³) ss'
-/// which is diagonal + rank-1, so Hessian-vector products are O(d).
-#[inline]
-pub(crate) fn aniso_distance_and_components(
-    data_row: &[f64],
-    center: &[f64],
-    eta: &[f64],
-) -> (f64, Vec<f64>) {
-    assert_eq!(data_row.len(), center.len());
-    assert_eq!(data_row.len(), eta.len());
-    let d = data_row.len();
-    let eta_mean = centered_aniso_log_scale_mean(eta);
-    let mut s_vec = Vec::with_capacity(d);
-    let mut scaled_components = Vec::with_capacity(d);
-    for a in 0..d {
-        let h_a = data_row[a] - center[a];
-        let scale_a = aniso_axis_scale(eta[a], eta_mean);
-        let scaled_h_a = scale_a * h_a;
-        let s_a = scaled_h_a * scaled_h_a;
-        scaled_components.push(scaled_h_a);
-        s_vec.push(s_a);
-    }
-    (stable_euclidean_norm(scaled_components), s_vec)
-}
-
-/// The distance of [`aniso_distance_and_components`] alone, with the per-axis scales computed
-/// once by [`aniso_axis_scales`]. Computing them for every `(row, center)` pair took 2.6–3.8 %
+/// The distance `√(Σ_a exp(2ψ_a)·(x_a − c_a)²)`, with the scales `exp(ψ_a)` computed once by
+/// [`aniso_axis_scales`]. Computing them for every `(row, center)` pair took 2.6–3.8 %
 /// of a Duchon fit at `n = 50,000`, `k = 500`, `d = 6`.
 #[inline]
 pub(crate) fn aniso_distance_with_scales(data_row: &[f64], center: &[f64], scales: &[f64]) -> f64 {

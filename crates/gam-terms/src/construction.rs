@@ -4,7 +4,7 @@ use crate::smooth::PenaltyStructureHint;
 use faer::linalg::matmul::matmul;
 use faer::{Accum, Mat, Par, Side};
 use gam_linalg::faer_ndarray::{FaerLinalgError, FaerSvd};
-use gam_math::sparse_grid::CompensatedSum;
+use gam_math::roundoff::CompensatedSum;
 use ndarray::{ArcArray2, Array1, Array2, ArrayView1, ArrayView2, Axis, CowArray, Ix2, s};
 use rayon::iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use std::collections::BTreeMap;
@@ -1996,21 +1996,15 @@ mod tests {
         use ndarray::Array2;
 
         let centers = Array2::from_shape_fn((119, 1), |(i, _)| i as f64 / 118.0);
-        let ops = crate::basis::build_matern_collocation_operator_matrices(
-            centers.view(),
-            None,
-            0.35,
-            crate::basis::MaternNu::FiveHalves,
-            true,
-            None,
-            None,
-        )
-        .expect("the 119-centre nu=5/2 collocation operators build");
+        let nu = crate::basis::MaternNu::FiveHalves;
+        let operators =
+            crate::basis::MaternOperators::new(centers.view(), 0.35, nu, true, None, None)
+                .expect("the 119-centre nu=5/2 operators build");
 
         // The mass operator `D0` is the factor; `S = D0ᵀD0` is what the Gram
         // route reads. Both counts are taken with the engine's own predicates,
         // neither is a literal.
-        let factor = &ops.d0;
+        let factor = &operators.value(0).expect("the mass operator");
         let gram = gam_linalg::faer_ndarray::fast_ata(factor);
         let partition = gam_linalg::roundoff::factor_rank_partition(factor, 0.0)
             .expect("the factor decomposes");

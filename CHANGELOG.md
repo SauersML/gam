@@ -1,5 +1,21 @@
 ## Unreleased
 
+- **Rust: a custom family has six methods fewer, and the curvature's derivatives have eight instead of
+  fifteen.** `CustomFamily` loses the flags `inner_coefficient_hessian_hvp_available`,
+  `inner_joint_workspace_gradient_available`, `inner_joint_workspace_log_likelihood_available` and
+  `outer_hyper_hessian_hvp_available`, and the two workspace methods ending in `_with_options`; the solver asks
+  the workspace what it holds. `outer_hyper_hessian_dense_available` is now `outer_hessian_available`. A
+  workspace gives its Hessian as one matrix and no longer as products. A `HessianDerivativeProvider` that
+  leaves out how the mode's response moves with the coefficients is refused where that is needed, instead of
+  being read as constant.
+- **A smooth whose columns are nearly dependent shows its real degrees of freedom.** They were read
+  from the diagonal of the influence matrix, where such columns leave only rounding. The summary of
+  `y ~ matern(x)` on 20,000 rows could give 0.0 for a curve that followed a wave. They now come from
+  the traces of the penalties, as the total does, and the terms add up to it.
+- **A separated yes/no fit averages its predictions over its own posterior.** Such a fit has the Jeffreys
+  prior, and its predictions were averaged over the normal at the mode. With the last 12 of 300 rows as the
+  events, the predicted probabilities added up to 17.8. They are now averaged over the normal nearest to the
+  posterior, as in every other fit with a curved mean, and the prior counts in it.
 - **`gamfit.reml.gaussian_reml_fit_blocks` takes several responses.** The columns of `y` share the smoothing
   parameters and each has its own variance, as in `gaussian_reml_fit`. The gradients in `state` cover them
   all.
@@ -19,6 +35,9 @@
   the strength they share, and up to 40,320 times less for higher orders. Such a smooth now changes.
 - **The length of a `matern()` on many rows is first learned on 20,000 of them.** With at least 40,000
   rows, the search on all rows starts at the length and the smoothing found there. It is the same model.
+- **A Parquet column of whole numbers used as a factor keeps all of them apart.** IDs above 2^53 that
+  differ in their last digit became one group, where the same table as CSV had two. `-0.0` and `0.0` are now
+  one level.
 - **`mjs()` is gone.** Instead of this measure-jet smooth write `matern()` for points near a curve, a branching
   web or a rolled sheet in a larger space, `te()` for points that fill a plane, and `s()` for one covariate.
   In a comparison on seven such data sets each of these came closer to the truth than `mjs()` at its best
@@ -52,6 +71,11 @@
   residuals. It now reads the curvature that the smoothing is chosen by. In every joint fit with
   bounds, also with a `noise_formula` or two flexible blocks, the total counts only the directions the
   bounds leave free, as in all other fits.
+- **A smooth with more functions than `x` has values is no longer refused by chance.** What rounding
+  leaves of a bend that no row sees was read as data, about 1e-17 of it, and the smoothing was then also
+  tried at a strength of 1e-50. `s(x, bs="ps", k=5)` on two values of `x` could end in "positive-definite
+  Hessian required" or in a variance of -7e52. A search that also chooses a length scale, and that of the
+  survival marginal-slope model, now reads penalties on the same columns together, as all others do.
 - **A B-spline smooth has the size asked for, also with fewer rows than that.** `s(x, k=20)` on 12 rows
   was built with fewer functions and `k=10` on 3 rows with a lower degree as well, without a warning.
   The penalty decides what the data can't, as for every other model with more functions than rows. Two

@@ -42,7 +42,7 @@
 //! [`rho_derivative_floor`].
 
 use super::*;
-use gam_math::sparse_grid::CompensatedSum;
+use gam_math::roundoff::CompensatedSum;
 use std::sync::OnceLock;
 
 /// Chebyshev coefficients per panel. A panel narrower than one e-fold whose

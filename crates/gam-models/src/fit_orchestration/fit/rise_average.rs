@@ -25,14 +25,11 @@ use super::*;
 use crate::survival::WorkingModelSurvival;
 use gam_solve::constrained_posterior::ConeLaplace;
 use gam_solve::estimate::EstimationError;
-use gam_solve::line_average::{Line, LineAverage, LineError, LinePoint, average_over_line};
+use gam_solve::line_average::{
+    HOLD_OVER_DATA, Line, LineAverage, LineError, LinePoint, average_over_line,
+};
 use gam_solve::pirls::{WorkingModelPirlsResult, WorkingState};
 use gam_solve::rho_optimizer::OuterEvalOrder;
-
-/// How many times stiffer the hold is than the data. The likelihood curves by at most about the
-/// number of events in `ln T`, so at a hundred times that the held rise is normal to a hundredth of
-/// its own width and stays within a hundredth of its place. The value itself cancels.
-const HOLD_OVER_DATA: f64 = 100.0;
 
 /// What a place contributes once its weight is known.
 struct Held {
@@ -316,7 +313,7 @@ impl RiseAverage {
         let summary =
             run_survival_pirls(&mut held, start, &options, "survival fit with its total rise held")
                 .map_err(|error| refused(error.to_string()))?;
-        if !survival_pirls_status_is_certified(summary.status) {
+        if !summary.status.is_converged() {
             return Err(refused(format!(
                 "status {:?} after {} iterations, gradient norm {:.3e}",
                 summary.status, summary.iterations, summary.lastgradient_norm

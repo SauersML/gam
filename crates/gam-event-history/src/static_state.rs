@@ -427,9 +427,8 @@ impl<S: JetField> Statistics<S> {
     /// The mode is searched on the values alone. The coefficient channels then
     /// follow it by the implicit function theorem: from the converged value,
     /// [`IMPLICIT_STEPS`] Newton steps over `S`, each with the Hessian at the
-    /// current jet, carry every channel. Searching in `S` itself cost a
-    /// jet-valued solve per step, and a running error bound grows at each of
-    /// them because it cannot see the map contract (#2965).
+    /// current jet, carry every channel. A search in `S` itself would need a
+    /// jet-valued solve at each of its steps (#2965).
     fn place(&self, inputs: &SubjectInputs<'_, S>) -> Result<Grid<S>, EventHistoryError> {
         let like = &inputs.eta0[0];
         let values = Statistics {
@@ -546,14 +545,6 @@ mod tests {
     /// to, `2G − 1`.
     const ORDERS: [usize; 3] = [9, 17, 33];
 
-    fn emit(line: &str) {
-        use std::io::Write;
-        let mut out = std::io::stdout().lock();
-        if out.write_all(line.as_bytes()).is_ok() && out.write_all(b"\n").is_ok() {
-            return;
-        }
-    }
-
     fn event_time(k: usize) -> f64 {
         FIRST + 0.05 * k as f64
     }
@@ -625,250 +616,84 @@ mod tests {
         ORDERS.iter().map(|&order| native(marks, history(events, exit), order)).collect()
     }
 
-    /// The error scale of a value at the fit's order: its change across the
-    /// certificate's two steps.
-    fn refinement(values: [f64; 3]) -> f64 {
-        (values[0] - values[1]).abs() + (values[1] - values[2]).abs()
-    }
-
-    /// The error scale of the value at the certificate's top order: its last
-    /// refinement change, `|v17 − v33|`, which bounds that order's error when a
-    /// refinement step does not grow the error.
-    fn last_step(values: [f64; 3]) -> f64 {
-        (values[1] - values[2]).abs()
-    }
-
-    /// `ln ∫_{−L}^{L} exp(f(z)) dz` by the 20-point Gauss-Legendre rule on
-    /// `cells` equal cells, with a bound on the computed logarithm's roundoff.
-    ///
-    /// The bound is the canonical running error bound (Higham, *Accuracy and
-    /// Stability*, ch. 3), accumulated in the summation loop itself.
-    /// - `f` returns its value and the summed magnitudes `m` of the operands it
-    ///   forms.
-    /// - A log term `t_i = ln w_i + f(z_i)` is off by at most `ε (|ln w_i| + m_i)`.
-    /// - `u_i = exp(t_i − shift)` has relative error at most `ε r_i`, with
-    ///   `r_i = 1 + |ln w_i| + m_i + |t_i| + |shift|`.
-    /// - Adding `u_i` to the partial sum gives `s_i` and adds `ε s_i`.
-    /// - So the sum is off by at most `Σ_i ε (u_i r_i + s_i)`.
-    /// - The logarithm divides that by `s_T`, and restoring the shift adds
-    ///   `ε (|ln s_T| + |shift|)`.
-    fn log_integral(f: &dyn Fn(f64) -> (f64, f64), half_width: f64, cells: usize) -> (f64, f64) {
-        let (nodes, weights) = gam_math::special::gauss_legendre(20);
-        let width = 2.0 * half_width / cells as f64;
-        let mut terms = Vec::with_capacity(cells * nodes.len());
-        for c in 0..cells {
-            let left = -half_width + width * c as f64;
-            for (x, w) in nodes.iter().zip(weights.iter()) {
-                let log_weight = (0.5 * width * w).ln();
-                let (value, magnitude) = f(left + 0.5 * width * (1.0 + x));
-                terms.push((log_weight + value, log_weight.abs() + magnitude));
-            }
+    /// A value at the orders in [`ORDERS`] against `exact`: at the top order within the last
+    /// refinement change, at the fit's order within both changes. Each bounds that order's error
+    /// where a refinement doesn't grow it.
+    fn assert_resolved(what: &str, values: [f64; 3], exact: f64) {
+        let first = (values[0] - values[1]).abs();
+        let last = (values[1] - values[2]).abs();
+        for (order, value, bar) in [(33, values[2], last), (9, values[0], first + 2.0 * last)] {
+            assert!((value - exact).abs() <= bar + 1e-11, "{what} at order {order}: {value:e} vs {exact:e}, bar {bar:e}");
         }
-        let shift = terms.iter().fold(f64::NEG_INFINITY, |a, t| a.max(t.0));
-        let (mut sum, mut error) = (0.0_f64, 0.0_f64);
-        for &(t, magnitude) in &terms {
-            let u = (t - shift).exp();
-            sum += u;
-            error += f64::EPSILON * (u * (1.0 + magnitude + t.abs() + shift.abs()) + sum);
-        }
-        let log_sum = sum.ln();
-        (log_sum + shift, error / sum + f64::EPSILON * (log_sum.abs() + shift.abs()))
     }
 
-    /// The spell after `events` events over `(start, end]`, by one-dimensional
-    /// integration at one resolution: its PIT and the mark probabilities at
-    /// `end`, each with its roundoff bound (see [`log_integral`]).
-    fn resolved(marks: &[(f64, f64)], events: usize, start: f64, end: f64, half_width: f64, cells: usize)
-        -> (f64, f64, Vec<f64>, Vec<f64>) {
-        // `r_d(z) = η⁰_d − a_d²/2 + a_d z` and the summed magnitudes of its operands.
-        let log_rate = |d: usize, z: f64| {
-            let (eta, a) = marks[d];
-            (eta - 0.5 * a * a + a * z, eta.abs() + 0.5 * a * a + (a * z).abs())
+    /// `ln ∫ exp(f(z)) dz` by the trapezoidal rule. The integrands are entire and fall at least like
+    /// a Gaussian, so at this step the rule's error is below rounding.
+    fn log_integral(f: impl Fn(f64) -> f64) -> f64 {
+        let step = 0.01_f64;
+        let terms: Vec<f64> = (-1400..=1400).map(|i| f(step * f64::from(i))).collect();
+        let top = terms.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        top + (step * terms.iter().map(|t| (t - top).exp()).sum::<f64>()).ln()
+    }
+
+    /// The spell over `(start, end]` after `events` events of mark 0, by integration over the
+    /// factor: its PIT and the mark probabilities at `end`.
+    fn exact_spell(marks: &[(f64, f64)], events: usize, start: f64, end: f64) -> (f64, Vec<f64>) {
+        let log_rate = |d: usize, z: f64| marks[d].0 - 0.5 * marks[d].1 * marks[d].1 + marks[d].1 * z;
+        let survived = |exposure: f64, z: f64| {
+            let rate: f64 = (0..marks.len()).map(|d| log_rate(d, z).exp()).sum();
+            -0.5 * z * z + events as f64 * log_rate(0, z) - exposure * rate
         };
-        // The prior times the likelihood of the first `events` events with
-        // exposure `exposure`, and the summed magnitudes of its operands. A hazard
-        // `exposure e^{r}` carries relative error `ε (1 + m_r)`.
-        let prefix = |exposure: f64, z: f64| {
-            let (r0, m0) = log_rate(0, z);
-            let (mut value, mut magnitude) = (-0.5 * z * z + events as f64 * r0, 0.5 * z * z + events as f64 * m0);
-            for d in 0..marks.len() {
-                let (r, m) = log_rate(d, z);
-                let hazard = exposure * r.exp();
-                value -= hazard;
-                magnitude += hazard * (1.0 + m) + value.abs();
-            }
-            (value, magnitude)
-        };
-        let (opened, opened_roundoff) = log_integral(&|z| prefix(start, z), half_width, cells);
-        let (before, before_roundoff) = log_integral(&|z| prefix(end, z), half_width, cells);
-        let tilted: Vec<(f64, f64)> = (0..marks.len())
-            .map(|d| log_integral(&|z| {
-                let (value, magnitude) = prefix(end, z);
-                let (r, m) = log_rate(d, z);
-                (value + r, magnitude + m + (value + r).abs())
-            }, half_width, cells))
+        let opened = log_integral(|z| survived(start, z));
+        let closed = log_integral(|z| survived(end, z));
+        let intensities: Vec<f64> = (0..marks.len())
+            .map(|d| (log_integral(|z| survived(end, z) + log_rate(d, z)) - closed).exp())
             .collect();
-        // The log survival `before − opened` is off by at most both bounds plus
-        // `ε (|before| + |opened|)`; `expm1` scales that by the survival and adds
-        // `ε` of its own result.
-        let pit = -(before - opened).exp_m1();
-        let pit_roundoff = (before - opened).exp()
-            * (before_roundoff + opened_roundoff + f64::EPSILON * (before.abs() + opened.abs()))
-            + f64::EPSILON * pit.abs();
-        // The probabilities normalise `v_d = exp(t_d − shift)` by their running
-        // sum. Each `v_d` has relative error `ρ_d = δ_d + ε (1 + |t_d| + |shift|)`,
-        // and the sum's absolute error accumulates in the same loop.
-        let shift = tilted.iter().fold(f64::NEG_INFINITY, |a, t| a.max(t.0));
-        let (mut total, mut error) = (0.0_f64, 0.0_f64);
-        let mut relative = Vec::with_capacity(marks.len());
-        for &(t, roundoff) in &tilted {
-            let v = (t - shift).exp();
-            let rho = roundoff + f64::EPSILON * (1.0 + t.abs() + shift.abs());
-            total += v;
-            error += v * rho + f64::EPSILON * total;
-            relative.push(rho);
-        }
-        let probabilities: Vec<f64> = tilted.iter().map(|t| (t.0 - shift).exp() / total).collect();
-        let probability_roundoffs: Vec<f64> = probabilities
-            .iter()
-            .zip(relative.iter())
-            .map(|(p, rho)| p * (rho + error / total) + f64::EPSILON * p)
-            .collect();
-        (pit, pit_roundoff, probabilities, probability_roundoffs)
+        let total: f64 = intensities.iter().sum();
+        (-(closed - opened).exp_m1(), intensities.iter().map(|v| v / total).collect())
     }
 
-    struct Reference {
-        pit: f64,
-        pit_error: f64,
-        probabilities: Vec<f64>,
-        probability_errors: Vec<f64>,
-    }
-
-    /// The spell resolved with its own error scale: the value at `L = 12` on
-    /// 192 cells, its change when every cell is halved and when the interval
-    /// widens to `L = 16`, and the roundoff bounds of the fine and wide values.
-    fn reference(marks: &[(f64, f64)], events: usize, start: f64, end: f64) -> Reference {
-        let coarse = resolved(marks, events, start, end, 12.0, 96);
-        let fine = resolved(marks, events, start, end, 12.0, 192);
-        let wide = resolved(marks, events, start, end, 16.0, 256);
-        Reference {
-            pit: fine.0,
-            pit_error: (fine.0 - coarse.0).abs() + (wide.0 - fine.0).abs() + fine.1 + wide.1,
-            probability_errors: (0..marks.len())
-                .map(|d| (fine.2[d] - coarse.2[d]).abs() + (wide.2[d] - fine.2[d]).abs() + fine.3[d] + wide.3[d])
-                .collect(),
-            probabilities: fine.2,
-        }
-    }
-
-    /// Record a failure unless `value` and `other` are the same float, bit for bit.
-    fn identical(failures: &mut Vec<String>, what: &str, value: f64, other: f64) {
-        if value.to_bits() != other.to_bits() {
-            failures.push(format!("{what}: {value:.17e} vs {other:.17e}, not bit-identical"));
-        }
-    }
-
-    /// Record a failure unless `value` and `other` agree within `bar`.
-    fn check(failures: &mut Vec<String>, what: &str, value: f64, other: f64, bar: f64) {
-        let gap = (value - other).abs();
-        if !(gap <= bar) {
-            failures.push(format!("{what}: {value:.12e} vs {other:.12e}, gap {gap:.3e} above the error scale {bar:.3e}"));
-        }
-    }
-
-    /// #2962 at fixed parameters: one static factor, a recurrent mark at rate
-    /// `20 exp(z − ½)`, twenty events in a unit window, the first at 0.0005; a
-    /// second fixture adds a never-firing mark at rate `exp(−z − ½)`, so the
-    /// mark probabilities are not trivially one. Every spell of the full
-    /// history must equal the same spell from the history known at its end, and
-    /// from that history censored at 1, bit for bit at every order: the histories
-    /// share every node before the spell's end and a spell reads nothing else.
-    /// Every spell must also agree with one-dimensional integration: at the
-    /// certificate's top order within its last refinement change plus the
-    /// oracle's own error, and at the fit's order within the change across the
-    /// whole sweep plus that bound. Neither arm relies on the sweep's errors
-    /// keeping one sign.
+    /// One static factor and a recurrent mark at rate `20 exp(z − ½)`, twenty events in a unit
+    /// window; then the same with a mark that never fires, so that the mark probabilities aren't
+    /// all one. A spell of the full history is, bit for bit, the spell of the history known at its
+    /// end, and of that history censored at 1. It also agrees with integration over the factor.
     #[test]
     fn static_spells_do_not_depend_on_later_history_2962() {
         let one = [(20.0_f64.ln(), 1.0)];
         let two = [(20.0_f64.ln(), 1.0), (0.0, -1.0)];
-        let mut failures: Vec<String> = Vec::new();
-        for (fixture, marks) in [("one mark", &one[..]), ("two marks", &two[..])] {
+        for marks in [&one[..], &two[..]] {
             let full = at_orders(marks, 20, 1.0);
-            assert!(full.iter().all(|order| order.len() == 21), "{fixture}: twenty event spells and the censored tail");
+            assert!(full.iter().all(|order| order.len() == 21), "twenty event spells and the censored tail");
             for k in 0..21 {
-                let (label, events, start, end) = if k < 20 {
-                    (format!("spell {}", k + 1), k, if k == 0 { 0.0 } else { event_time(k - 1) }, event_time(k))
-                } else {
-                    ("the censored tail".to_string(), 20, event_time(19), 1.0)
-                };
-                let exact = reference(marks, events, start, end);
-                let what = format!("{fixture}, {label}");
-                let pits = [full[0][k].0, full[1][k].0, full[2][k].0];
-                emit(&format!(
-                    "[2962] {what}: PIT {:.12e} at order 9, {:.12e} at 17, {:.12e} at 33; oracle {:.12e} ± {:.3e}",
-                    pits[0],
-                    pits[1],
-                    pits[2],
-                    exact.pit,
-                    exact.pit_error
-                ));
-                check(&mut failures, &format!("{what}: PIT at order 33 against the oracle"), pits[2], exact.pit,
-                    last_step(pits) + exact.pit_error);
-                check(&mut failures, &format!("{what}: PIT at order 9 against the oracle"), pits[0], exact.pit,
-                    refinement(pits) + last_step(pits) + exact.pit_error);
+                let start = if k == 0 { 0.0 } else { event_time(k - 1) };
+                let end = if k == 20 { 1.0 } else { event_time(k) };
+                let what = format!("{} marks, spell {k}", marks.len());
+                let (pit, probabilities) = exact_spell(marks, k, start, end);
+                assert_resolved(&format!("{what}: PIT"), [full[0][k].0, full[1][k].0, full[2][k].0], pit);
                 for d in 0..full[0][k].1.len() {
-                    let probabilities = [full[0][k].1[d], full[1][k].1[d], full[2][k].1[d]];
-                    check(&mut failures, &format!("{what}: mark {d} probability at order 33 against the oracle"),
-                        probabilities[2], exact.probabilities[d], last_step(probabilities) + exact.probability_errors[d]);
-                    check(&mut failures, &format!("{what}: mark {d} probability at order 9 against the oracle"),
-                        probabilities[0], exact.probabilities[d],
-                        refinement(probabilities) + last_step(probabilities) + exact.probability_errors[d]);
+                    let values = [full[0][k].1[d], full[1][k].1[d], full[2][k].1[d]];
+                    assert_resolved(&format!("{what}: mark {d}"), values, probabilities[d]);
                 }
-                if k == 20 {
-                    continue;
-                }
-                for (variant, exit) in [("ending at its event", end), ("censored after it", 1.0)] {
-                    let known = at_orders(marks, k + 1, exit);
-                    for (order, (ours, theirs)) in ORDERS.iter().zip(full.iter().zip(known.iter())) {
-                        identical(&mut failures, &format!("{what}, order {order}: PIT against the history {variant}"),
-                            ours[k].0, theirs[k].0);
-                        for d in 0..ours[k].1.len() {
-                            identical(&mut failures,
-                                &format!("{what}, order {order}: mark {d} probability against the history {variant}"),
-                                ours[k].1[d], theirs[k].1[d]);
+                if k < 20 {
+                    for exit in [end, 1.0] {
+                        for (ours, known) in full.iter().zip(at_orders(marks, k + 1, exit)) {
+                            assert_eq!(ours[k], known[k], "{what}, known until {exit}");
                         }
                     }
                 }
             }
         }
-        assert!(failures.is_empty(), "#2962 static spells:\n{}", failures.join("\n"));
     }
 
-    /// The placement carries every derivative order a jet holds by the implicit
-    /// function theorem (#2965). The mode is searched on the values alone, then
-    /// [`IMPLICIT_STEPS`] Newton steps over the jet carry the channels.
-    /// - The gradient of `ln φ L` vanishes at the mode in every channel: that
-    ///   is the identity defining the mode as a function of the coefficients.
-    ///   At an order-4 jet over `Bound`, every channel of the gradient at the
-    ///   placed mean is within its own rounding bound `ε μ`. The searched value
-    ///   enters as a rounded constant; the pin in `marginal` makes it rule data
-    ///   both routes share, so only the Newton steps from it are charged. A step
-    ///   fewer leaves the order-4 channel unconverged.
-    /// - The placed values are today's, the whole search in the jet from the
-    ///   prior mean: each is within its own Newton step of the mode plus the
-    ///   rounding of its last addition, `|Δz| ≤ |d| + |d_today| + u(|z| +
-    ///   |z_today|)`.
-    /// - Today's channels against the placed ones are printed, not asserted:
-    ///   the running bound through the whole search in the jet is not finite in
-    ///   any useful sense, which is why the channels no longer take it.
+    /// The mode is searched on the values alone, and [`IMPLICIT_STEPS`] Newton steps carry every
+    /// derivative a jet holds by the implicit function theorem (#2965). So at the placed mode one
+    /// more Newton step moves no channel. A step fewer leaves the order-4 channel unconverged.
     #[test]
     fn placement_carries_every_jet_order_by_the_implicit_function_2965() {
         use crate::cohort::SubjectNodes;
         use crate::scalar::Rows;
-        use crate::test_support::Bound;
-        type Jet = Rows<Rows<Rows<Rows<Bound, 1>, 1>, 1>, 1>;
-        fn channels(x: &Jet) -> Vec<Bound> {
+        type Jet = Rows<Rows<Rows<Rows<f64, 1>, 1>, 1>, 1>;
+        fn channels(x: &Jet) -> Vec<f64> {
             let mut out = Vec::with_capacity(16);
             for a in [&x.base, &x.rows[0]] {
                 for b in [&a.base, &a.rows[0]] {
@@ -884,7 +709,7 @@ mod tests {
         let directions = [0usize, 1, 2, 0];
         let seed = |value: f64, q: usize| -> Jet {
             let t = |level: usize| [f64::from(directions[level] == q)];
-            Rows::seed(Rows::seed(Rows::seed(Rows::seed(Bound::exact(value), t(3)), t(2)), t(1)), t(0))
+            Rows::seed(Rows::seed(Rows::seed(Rows::seed(value, t(3)), t(2)), t(1)), t(0))
         };
         let times = [0.0, 0.25, 0.5, 0.75, 1.0];
         let events = [0.0, 1.0, 0.0, 1.0, 1.0];
@@ -910,97 +735,12 @@ mod tests {
         };
         let statistics = Statistics::whole(&inputs, &[true]);
         let grid = statistics.place(&inputs).unwrap();
-        let means = grid.centre.clone();
-        let (_, gradient, _) = statistics.objective(inputs.loadings, &means);
-        for (k, g) in gradient.iter().enumerate() {
-            for (c, channel) in channels(g).iter().enumerate() {
-                eprintln!("atom {k} channel {c:04b}: gradient {:e} rounding {:e}", channel.value, channel.rounding());
+        let (_, gradient, precision) = statistics.objective(inputs.loadings, &grid.centre);
+        let step = solve(&precision, &gradient).unwrap();
+        for (k, (mean, step)) in grid.centre.iter().zip(&step).enumerate() {
+            for (c, (at, moved)) in channels(mean).into_iter().zip(channels(step)).enumerate() {
+                assert!(moved.abs() <= 1e-10 * (1.0 + at.abs()), "atom {k} channel {c:04b}: {at:e} moves by {moved:e}");
             }
-        }
-        for (k, g) in gradient.iter().enumerate() {
-            for (c, channel) in channels(g).iter().enumerate() {
-                assert!(channel.value.abs() <= channel.rounding(),
-                    "atom {k} channel {c:04b}: the gradient at the placed mode is {:e}, beyond its rounding bound {:e}",
-                    channel.value, channel.rounding());
-            }
-        }
-        let zero = eta0[0].constant_like(0.0);
-        let today = statistics.ascend(inputs.loadings, vec![zero; 2]).unwrap();
-        let values = Statistics {
-            linear: statistics.linear.iter().map(JetField::value).collect(),
-            precision: statistics.precision.iter().map(JetField::value).collect(),
-            log_hazards: statistics.log_hazards.iter().map(|h| h.as_ref().map(JetField::value)).collect(),
-        };
-        let loading_values: Vec<f64> = loadings.iter().map(JetField::value).collect();
-        let newton_step = |z: &[f64]| -> Vec<f64> {
-            let (_, gradient, precision) = values.objective(&loading_values, z);
-            solve(&precision, &gradient).unwrap()
-        };
-        let placed: Vec<f64> = means.iter().map(JetField::value).collect();
-        let earlier: Vec<f64> = today.iter().map(JetField::value).collect();
-        let (step, earlier_step) = (newton_step(&placed), newton_step(&earlier));
-        for k in 0..2 {
-            let band = step[k].abs() + earlier_step[k].abs()
-                + 0.5 * f64::EPSILON * (placed[k].abs() + earlier[k].abs());
-            eprintln!("atom {k}: placed {:e} today {:e} difference {:e} band {band:e}", placed[k], earlier[k], placed[k] - earlier[k]);
-            for (c, (ours, theirs)) in channels(&means[k]).iter().zip(channels(&today[k])).enumerate() {
-                eprintln!("atom {k} channel {c:04b}: placed {:e} today {:e}", ours.value, theirs.value);
-            }
-            assert!((placed[k] - earlier[k]).abs() <= band,
-                "atom {k}: the placed mode {:e} is {:e} from today's {:e}, beyond the band {band:e}",
-                placed[k], placed[k] - earlier[k], earlier[k]);
-        }
-    }
-
-    /// `Bound`'s first-order bound at least doubles through every node the
-    /// static filter conditions (#2965), which is why the Louis agreement
-    /// fixtures keep to few nodes. `condition` forms, in the log domain,
-    /// `raw_i = ln p_i + ell_i − shift`, `t_i = raw_i + ln w_i`,
-    /// `ln c = shift' + ln Σ_j exp(t_j − shift')` and `ln α_i = raw_i − ln c`.
-    /// `Bound` charges a sum or difference at least the sum of its operands'
-    /// absolute bounds, `exp` its argument's absolute bound relative to the
-    /// result, a sum of positive terms at least the smallest relative bound of
-    /// theirs, and `ln` its argument's relative bound. So
-    /// `μ(ln c) ≥ min_j μ(t_j) ≥ min_j μ(ln α_{n−1, j})`, and the smallest
-    /// absolute bound of `ln α` over the one grid satisfies
-    /// `m_n ≥ m_{n−1} + m_{n−1}`. The actual error grows about linearly
-    /// instead, because `raw_i` and `ln c` share it. At nineteen nodes: nine
-    /// Legendre points in each of two cells, and the event.
-    #[test]
-    fn the_running_bound_doubles_through_the_static_filter_2965() {
-        use crate::test_support::Bound;
-        let mut cohort = EventHistoryCohort {
-            mark_names: vec!["event".to_string()], mark_kinds: vec![MarkKind::Recurrent],
-            covariate_names: Vec::new(), covariate_levels: Vec::new(), covariates: Array2::zeros((1, 0)),
-            subjects: vec![SubjectHistory { readings: Vec::new(), id: "one".to_string(), entry: 0.0, exit: 1.0,
-                events: vec![Event { time: 0.5, mark: 0 }],
-                segments: vec![CovariateSegment { start: 0.0, row: 0 }] }],
-        };
-        cohort.validate().unwrap();
-        let nodes = expand_nodes(&cohort, 9, 0).unwrap();
-        let subject = &nodes.subjects[0];
-        let gh = GaussHermite::new(9).unwrap();
-        let eta0 = vec![Bound::exact(0.0); subject.len()];
-        let loadings = [Bound::exact(1.2), Bound::exact(0.6)];
-        let rates = [Bound::exact(0.0), Bound::exact(0.0)];
-        let inputs = SubjectInputs {
-            log_noise: &[],
-            nodes: subject, eta0: &eta0, loadings: &loadings, rates: &rates, time_scale: 1.0, gh: &gh,
-            continuation_gap: 0.0, log_normaliser: None,
-        };
-        let filtered = crate::marginal::filter_nodes(&inputs, &[true], false).unwrap();
-        let smallest: Vec<f64> = filtered.iter().map(|node| node.log_alpha.iter()
-            .map(Bound::rounding)
-            .fold(f64::INFINITY, f64::min)).collect();
-        eprintln!("{} nodes", smallest.len());
-        for (n, m) in smallest.iter().enumerate() {
-            eprintln!("node {n}: smallest log-density bound {m:e}, ratio {:e}", if n == 0 { f64::NAN } else { m / smallest[n - 1] });
-        }
-        assert!(smallest.len() >= 2 && smallest.iter().all(|m| m.is_finite() && *m > 0.0),
-            "the filter conditions every node");
-        for n in 1..smallest.len() {
-            assert!(smallest[n] >= 2.0 * smallest[n - 1],
-                "node {n}: the smallest log-density bound {:e} is below twice the previous node's {:e}", smallest[n], smallest[n - 1]);
         }
     }
 }

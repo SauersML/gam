@@ -1,34 +1,30 @@
-//! The generic exponential-dispersion row kernel: one variance function
-//! `V(μ)` composed with one inverse link `μ = h(η)`.
+//! The generic exponential-dispersion row kernel: one variance function `V(μ)` composed with one
+//! inverse link `μ = h(η)`.
 //!
-//! An exponential-dispersion (EDM) row with prior weight `w` and dispersion
-//! `φ` has the η-score
+//! An exponential-dispersion (EDM) row with prior weight `w` and dispersion `φ` has the η-score
 //!
 //! ```text
 //!   ℓ′(η) = s · (y − μ) · h′(η) / V(μ),     μ = h(η),   s = w/φ,
 //! ```
 //!
-//! and every other row quantity a Laplace/LAML fit consumes is a derivative of
-//! it: the observed information `W_obs = −ℓ″`, its η-derivatives
-//! `c_obs = −ℓ‴`, `d_obs = −ℓ⁗`, `e_obs = −ℓ⁽⁵⁾`. The Fisher information
-//! `W_F = s·h′²/V(μ)` and its η-derivatives drive the IRLS working state.
+//! and every other row quantity a Laplace/LAML fit consumes is a derivative of it: the observed
+//! information `W_obs = −ℓ″` and its η-derivatives `c_obs = −ℓ‴`, `d_obs = −ℓ⁗`,
+//! `e_obs = −ℓ⁽⁵⁾`. The Fisher information `W_F = s·h′²/V(μ)` and its η-derivatives drive the IRLS
+//! working state.
 //!
-//! [`EdmScoreProgram`] and [`EdmFisherProgram`] write those two expressions
-//! ONCE, as [`RowProgram`]s over the generic [`JetScalar`]; evaluating either
-//! on a seeded [`crate::jet_tower::Tower4`] yields the whole η-tower in one
-//! pass by the exact Faà di Bruno / Leibniz algebra — no finite differences
-//! and no hand-expanded derivative formulas. The only calculus supplied by
-//! hand is the two derivative stacks the expression composes:
+//! [`EdmScoreProgram`] and [`EdmFisherProgram`] write those two expressions once, as
+//! [`RowProgram`]s over the generic [`JetScalar`]. Evaluated on a seeded
+//! [`crate::jet_tower::Tower4`], each yields the whole η-tower by the Faà di Bruno / Leibniz
+//! algebra. The only calculus supplied by hand is the two derivative stacks:
 //!
-//! * the variance-function jet `[V, V′, V″, V‴, V⁗]` ([`EdmVariance::jet`]),
-//!   which is a polynomial in `μ` for every family here;
-//! * the inverse-link jet `[h, h′, …, h⁽⁵⁾]` at `η`, supplied by the caller
-//!   (the link vocabulary lives in `gam-solve`), of which the score tower
-//!   through `d_obs` reads `h … h⁗` and `e_obs` reads `h⁽⁵⁾`.
+//! * the variance-function jet `[V, V′, V″, V‴, V⁗]` ([`EdmVariance::jet`]), a polynomial in `μ`
+//!   for every family here;
+//! * the inverse-link jet `[h, h′, …, h⁽⁵⁾]` at `η`, supplied by the caller (the link vocabulary
+//!   lives in `gam-solve`). The score tower through `d_obs` reads `h … h⁗`, and `e_obs` reads
+//!   `h⁽⁵⁾`.
 //!
-//! The per-family hand-written canonical kernels (Gaussian-identity,
-//! Poisson-log, Gamma-log, the Bernoulli probability links) remain the fast
-//! paths for their cells and are the oracles this kernel is pinned against.
+//! The hand-written per-family kernels (Gaussian-identity, Poisson-log, Gamma-log, the Bernoulli
+//! probability links) are the fast paths for their cells.
 
 use crate::jet_scalar::JetScalar;
 use crate::jet_tower::RowProgram;
@@ -50,9 +46,8 @@ pub enum EdmVariance {
 }
 
 impl EdmVariance {
-    /// `[V, V′, V″, V‴, V⁗]` at `μ`. For the Bernoulli variance the value is
-    /// formed from the caller's complement `1 − μ` (which a saturating link
-    /// supplies without cancellation); the other families ignore it.
+    /// `[V, V′, V″, V‴, V⁗]` at `μ`. The Bernoulli variance reads the caller's complement `1 − μ`,
+    /// which a saturating link supplies without cancellation; the other families ignore it.
     #[inline]
     pub fn jet(self, mu: f64, one_minus_mu: f64) -> [f64; 5] {
         match self {
@@ -64,9 +59,7 @@ impl EdmVariance {
         }
     }
 
-    /// Whether `μ` lies in the open mean domain of the family: all of `ℝ` for
-    /// the Gaussian, `μ > 0` for Poisson, Gamma and inverse Gaussian,
-    /// `0 < μ < 1` for the Bernoulli.
+    /// Whether `μ` lies in the open mean domain of the family.
     #[inline]
     pub fn mean_in_domain(self, mu: f64, one_minus_mu: f64) -> bool {
         match self {
@@ -86,12 +79,11 @@ impl EdmVariance {
     /// Bernoulli         2[y ln(y/μ) + (1 − y) ln((1 − y)/(1 − μ))]
     /// ```
     ///
-    /// with `0 · ln 0 = 0`. `μ` must lie in [`Self::mean_in_domain`] and `y` in
-    /// the family's response support; the caller certifies both.
+    /// with `0 · ln 0 = 0`. `μ` must lie in [`Self::mean_in_domain`] and `y` in the family's
+    /// response support; the caller certifies both.
     ///
-    /// The Poisson, Gamma and Bernoulli forms above each subtract two `O(δ)`
-    /// terms to leave an `O(δ²)` deviance, `δ = (y − μ)/μ`, so they are
-    /// evaluated through the exact cancellation-free identities
+    /// The Poisson, Gamma and Bernoulli forms subtract two `O(δ)` terms to leave an `O(δ²)`
+    /// deviance, `δ = (y − μ)/μ`, so they are evaluated through identities that do not cancel:
     ///
     /// ```text
     /// Poisson    2·bd0(y, μ)
@@ -99,8 +91,7 @@ impl EdmVariance {
     /// Bernoulli  2[bd0(y, μ) + bd0(1 − y, 1 − μ)]
     /// ```
     ///
-    /// (the Bernoulli pair's linear terms cancel exactly), the same primitives
-    /// the canonical solver rows use.
+    /// (the Bernoulli pair's linear terms cancel exactly).
     #[inline]
     pub fn unit_deviance(self, y: f64, mu: f64, one_minus_mu: f64) -> f64 {
         match self {
@@ -126,18 +117,15 @@ impl EdmVariance {
 /// One exponential-dispersion row at its linear predictor `η`.
 #[derive(Clone, Copy, Debug)]
 pub struct EdmRow {
-    /// Variance function of the response.
     pub variance: EdmVariance,
-    /// Observed response.
     pub y: f64,
     /// Likelihood scale `s = w/φ` (prior weight over dispersion).
     pub scale: f64,
-    /// Linear predictor.
     pub eta: f64,
     /// Inverse-link stack `[h, h′, h″, h‴, h⁗, h⁽⁵⁾]` evaluated at `eta`.
     pub link: [f64; 6],
-    /// `1 − μ`, formed without cancellation by the link where it saturates
-    /// (read by the Bernoulli variance and residual only).
+    /// `1 − μ`, formed without cancellation by the link where it saturates (read by the Bernoulli
+    /// variance and residual only).
     pub one_minus_mu: f64,
 }
 
@@ -148,9 +136,8 @@ impl EdmRow {
         self.link[0]
     }
 
-    /// The residual `y − μ`. For the Bernoulli family it is formed as
-    /// `(1 − μ) − (1 − y)` whenever `y > ½`, so a mean that rounds to one
-    /// keeps its representable tail complement instead of cancelling.
+    /// The residual `y − μ`. For the Bernoulli family it is `(1 − μ) − (1 − y)` whenever `y > ½`,
+    /// so a mean that rounds to one keeps its tail complement.
     #[inline]
     pub fn residual(&self) -> f64 {
         match self.variance {
@@ -178,9 +165,9 @@ impl EdmRow {
 
 /// `numerator / denominator` with the denominator first scaled to one at the row.
 ///
-/// With `p = p₀(1 + v)`, `v` nilpotent, `q = numerator/p₀ − v·q` settles one more
-/// channel per pass. The channels of `1/p` are of size `k!·p₀^{−k−1}`: they
-/// overflow for a small `p₀` where the quotient itself is of order one.
+/// With `p = p₀(1 + v)`, `v` nilpotent, `q = numerator/p₀ − v·q` settles one more channel per pass.
+/// The channels of `1/p` are of size `k!·p₀^{−k−1}`: they overflow for a small `p₀` where the
+/// quotient itself is of order one.
 #[inline]
 fn quotient<S: JetScalar<1>>(numerator: &S, denominator: &S) -> S {
     let unit = denominator.value().recip();
@@ -188,9 +175,9 @@ fn quotient<S: JetScalar<1>>(numerator: &S, denominator: &S) -> S {
     (0..4).fold(first, |quotient, _| first.sub(&bend.mul(&quotient)))
 }
 
-/// The η-score `ℓ′(η) = s (y − μ) h′(η)/V(μ)` of a block of rows as a
-/// [`RowProgram`] in the single per-row primary `η`. A row's dense tower
-/// carries `(ℓ′, ℓ″, ℓ‴, ℓ⁗, ℓ⁽⁵⁾) = (score, −W_obs, −c_obs, −d_obs, −e_obs)`.
+/// The η-score `ℓ′(η) = s (y − μ) h′(η)/V(μ)` of a block of rows as a [`RowProgram`] in the single
+/// per-row primary `η`. A row's dense tower carries
+/// `(ℓ′, ℓ″, ℓ‴, ℓ⁗, ℓ⁽⁵⁾) = (score, −W_obs, −c_obs, −d_obs, −e_obs)`.
 #[derive(Clone, Copy, Debug)]
 pub struct EdmScoreProgram<'a>(pub &'a [EdmRow]);
 
@@ -207,8 +194,8 @@ impl RowProgram<1> for EdmScoreProgram<'_> {
         let row = &self.0[row];
         let (mu, dmu, variance) = row.mean_and_variance(&p[0]);
         if row.variance == EdmVariance::Bernoulli {
-            // (y − μ)/(μ(1 − μ)) = y/μ − (1 − y)/(1 − μ). Over `V`, a row at
-            // y = 1 would cancel terms of size (1 − μ)^{−k} in its k-th channel.
+            // (y − μ)/(μ(1 − μ)) = y/μ − (1 − y)/(1 − μ). Over `V`, a row at y = 1 would cancel
+            // terms of size (1 − μ)^{−k} in its k-th channel.
             let side = |weight: f64, probability: S| {
                 if weight == 0.0 {
                     return S::constant(0.0);
@@ -224,9 +211,8 @@ impl RowProgram<1> for EdmScoreProgram<'_> {
     }
 }
 
-/// The Fisher weight `W_F = s h′(η)²/V(μ)` of a block of rows as a
-/// [`RowProgram`] in the single per-row primary `η`. A row's dense tower
-/// carries `(W_F, ∂W_F/∂η, ∂²W_F/∂η², …)`.
+/// The Fisher weight `W_F = s h′(η)²/V(μ)` of a block of rows as a [`RowProgram`] in the single
+/// per-row primary `η`. A row's dense tower carries `(W_F, ∂W_F/∂η, ∂²W_F/∂η², …)`.
 #[derive(Clone, Copy, Debug)]
 pub struct EdmFisherProgram<'a>(pub &'a [EdmRow]);
 
@@ -273,8 +259,7 @@ pub struct EdmFisherTower {
 }
 
 impl EdmRow {
-    /// The observed-information tower, from one dense evaluation of
-    /// [`EdmScoreProgram`].
+    /// The observed-information tower, from one evaluation of [`EdmScoreProgram`].
     pub fn observed_tower(&self) -> Result<EdmObservedTower, String> {
         let t = crate::jet_tower::program_full_tower(&EdmScoreProgram(std::slice::from_ref(self)), 0)?;
         Ok(EdmObservedTower {
@@ -286,8 +271,7 @@ impl EdmRow {
         })
     }
 
-    /// The Fisher-information tower, from one dense evaluation of
-    /// [`EdmFisherProgram`].
+    /// The Fisher-information tower, from one evaluation of [`EdmFisherProgram`].
     pub fn fisher_tower(&self) -> Result<EdmFisherTower, String> {
         let t = crate::jet_tower::program_full_tower(&EdmFisherProgram(std::slice::from_ref(self)), 0)?;
         Ok(EdmFisherTower {

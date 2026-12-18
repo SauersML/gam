@@ -57,12 +57,13 @@
 //! the criterion cannot be reproduced to the tolerance its own consumers apply.
 
 use gam_linalg::faer_ndarray::{FaerSvd, householder_r};
-use gam_linalg::matrix::DesignMatrix;
+use gam_linalg::matrix::{DesignMatrix, SparseDesignMatrix};
 use gam_linalg::pairwise_reduce::{
     deterministic_try_block_fold_by_work, par_deterministic_try_block_fold_by_work,
 };
 use gam_runtime::resource::MemoryGovernor;
-use ndarray::{Array1, Array2, ArrayView1, ShapeBuilder, s};
+use ndarray::{Array1, Array2, ArrayView1, ArrayViewMut2, ShapeBuilder, s};
+use std::collections::BTreeSet;
 
 use super::reml_outer_engine::{DenseSpectralOperator, HessianRoot, PseudoLogdetMode};
 use gam_terms::construction::CanonicalPenalty;
@@ -133,7 +134,8 @@ impl DataRootCache {
 /// rows is factored on its own and the factors are combined in pairs (`R ← qr([R_a; R_b])`) on
 /// a tree that depends on the row count alone, so the design is streamed and never densified,
 /// the blocks run in parallel as far as `governor` has the memory for them, and the root
-/// depends neither on the thread count nor on the memory. It is
+/// depends neither on the thread count nor on the memory. The rows of a sparse design are taken
+/// in the order of their rarest columns and factored on the columns they touch. It is
 /// NOT a root of the formed Gram `XᵀWX`: forming the Gram costs `γ_n·‖x_i‖‖x_j‖` of absolute
 /// error in every entry, and a design whose columns are nearly collinear (a Matérn basis at a
 /// length scale beyond the data's range) has data curvature far below that. On the cycle-68
@@ -173,9 +175,9 @@ fn row_block(p: usize) -> usize {
 ///
 /// Each Householder QR of an `m × p` block moves column `j` by at most `γ_(mp)·‖b_j‖` (Higham,
 /// Theorem 19.4), and the tree of `weighted_row_root` applies one to a block of rows and one to
-/// `2p` rows on each level above. To first order `Δ log|H| = 2·tr(B⁺ΔB)`. Row `j` of `B⁺` has the
-/// length `(H⁻¹)_jj^½`, given as `spread`, so that is at most `2γ·Σ_j ‖b_j‖·(H⁻¹)_jj^½`, whatever the
-/// columns' units.
+/// `2p` rows on each level above, on `p` columns or fewer. To first order
+/// `Δ log|H| = 2·tr(B⁺ΔB)`. Row `j` of `B⁺` has the length `(H⁻¹)_jj^½`, given as `spread`, so that
+/// is at most `2γ·Σ_j ‖b_j‖·(H⁻¹)_jj^½`, whatever the columns' units.
 pub(crate) fn rows_logdet_error(
     column_norms: &Array1<f64>,
     source_rows: usize,
@@ -188,6 +190,38 @@ pub(crate) fn rows_logdet_error(
         source_rows.min(block).max(1) * p + levels * 2 * p * p,
     );
     2.0 * growth * column_norms.dot(spread)
+}
+
+fn ascending(columns: impl Iterator<Item = usize>) -> Vec<usize> {
+    columns.collect::<BTreeSet<_>>().into_iter().collect()
+}
+
+/// The rows of a sparse design, those with the same rarest column together: they share most of
+/// their other columns too, as the rows of one group or of one stretch of a spline do.
+fn rows_by_rarest_column(design: &SparseDesignMatrix) -> Vec<usize> {
+    let stored = |column: usize| design.symbolic().col_range(column).len();
+    let mut rows: Vec<usize> = (0..design.nrows()).collect();
+    rows.sort_by_cached_key(|&row| {
+        design.stored_row(row).0.iter().copied().min_by_key(|&column| stored(column))
+    });
+    rows
+}
+
+/// The triangular factor of some rows on the columns they touch, and the squared lengths of all
+/// columns.
+struct RowFactor {
+    columns: Vec<usize>,
+    upper: Array2<f64>,
+    column_sq: Array1<f64>,
+}
+
+impl RowFactor {
+    /// Writes the factor into the zeros `out`, whose columns are `columns`.
+    fn write_on(&self, columns: &[usize], mut out: ArrayViewMut2<'_, f64>) {
+        for (&column, values) in self.columns.iter().zip(self.upper.columns()) {
+            out.column_mut(columns.partition_point(|&other| other < column)).assign(&values);
+        }
+    }
 }
 
 /// The triangular factor of `√W·X`, or of `√W·[X z]` with a response `z`, and the squared lengths
@@ -210,33 +244,54 @@ pub(crate) fn weighted_row_root(
     // The block's size is a memory choice, not a numerical one: every step of the tree is the
     // same backward-stable QR.
     let block_rows = row_block(p);
-    let factor_blocks = |blocks: std::ops::Range<usize>| -> Result<_, String> {
-        let rows = blocks.start * block_rows..(blocks.end * block_rows).min(n);
-        let block = design.try_row_chunk(rows.clone()).map_err(|e| {
-            format!("reading design rows {rows:?} for the data root failed: {e}")
-        })?;
-        let mut columns = Array2::zeros((block.nrows(), p).f());
-        columns.slice_mut(s![.., ..of_design]).assign(&block);
-        drop(block);
+    let sparse = design.as_sparse().map(|sparse| (sparse, rows_by_rarest_column(sparse)));
+    let factor_blocks = |blocks: std::ops::Range<usize>| -> Result<RowFactor, String> {
+        let range = blocks.start * block_rows..(blocks.end * block_rows).min(n);
+        let (rows, mut columns, mut block) = match &sparse {
+            Some((design, order)) => {
+                let rows = order[range].to_vec();
+                let stored = rows.iter().flat_map(|&row| design.stored_row(row).0);
+                let columns = ascending(stored.copied());
+                let width = columns.len() + p - of_design;
+                let mut block = Array2::zeros((rows.len(), width).f());
+                for (mut out, &row) in block.rows_mut().into_iter().zip(&rows) {
+                    let (stored, values) = design.stored_row(row);
+                    for (&column, &value) in stored.iter().zip(values) {
+                        out[columns.partition_point(|&other| other < column)] = value;
+                    }
+                }
+                (rows, columns, block)
+            }
+            None => {
+                let read = design.try_row_chunk(range.clone()).map_err(|e| {
+                    format!("reading design rows {range:?} for the data root failed: {e}")
+                })?;
+                let mut block = Array2::zeros((read.nrows(), p).f());
+                block.slice_mut(s![.., ..of_design]).assign(&read);
+                (range.collect(), (0..of_design).collect(), block)
+            }
+        };
         if let Some(z) = response {
-            columns.column_mut(of_design).assign(&z.slice(s![rows.clone()]));
+            block.column_mut(columns.len()).assign(&z.select(ndarray::Axis(0), &rows));
+            columns.push(of_design);
         }
         let mut column_sq = Array1::<f64>::zeros(p);
-        for (mut row, &w) in columns.rows_mut().into_iter().zip(weights.slice(s![rows])) {
-            row *= w.sqrt();
-            for (total, v) in column_sq.iter_mut().zip(&row) {
-                *total += v * v;
+        for (mut values, &row) in block.rows_mut().into_iter().zip(&rows) {
+            values *= weights[row].sqrt();
+            for (&column, v) in columns.iter().zip(&values) {
+                column_sq[column] += v * v;
             }
         }
-        Ok((householder_r(columns), column_sq))
+        Ok(RowFactor { columns, upper: householder_r(block), column_sq })
     };
-    type Factor = (Array2<f64>, Array1<f64>);
-    let combine = |(upper, upper_sq): Factor, (lower, lower_sq): Factor| {
-        let above = upper.nrows();
-        let mut stacked = Array2::zeros((above + lower.nrows(), p).f());
-        stacked.slice_mut(s![..above, ..]).assign(&upper);
-        stacked.slice_mut(s![above.., ..]).assign(&lower);
-        Ok((householder_r(stacked), upper_sq + lower_sq))
+    let combine = |first: RowFactor, second: RowFactor| {
+        let columns = ascending(first.columns.iter().chain(&second.columns).copied());
+        let above = first.upper.nrows();
+        let mut stacked = Array2::zeros((above + second.upper.nrows(), columns.len()).f());
+        first.write_on(&columns, stacked.slice_mut(s![..above, ..]));
+        second.write_on(&columns, stacked.slice_mut(s![above.., ..]));
+        let column_sq = first.column_sq + second.column_sq;
+        Ok(RowFactor { columns, upper: householder_r(stacked), column_sq })
     };
     // A design is streamed because it may not fit, so the blocks that run side by side are
     // reserved. That happens once and before the fold: a leaf that waited for memory inside it
@@ -257,7 +312,13 @@ pub(crate) fn weighted_row_root(
     } else {
         deterministic_try_block_fold_by_work(blocks, block_rows, factor_blocks, combine)
     }?;
-    Ok(folded.unwrap_or_else(|| (Array2::zeros((0, p)), Array1::zeros(p))))
+    let Some(factor) = folded else {
+        return Ok((Array2::zeros((0, p)), Array1::zeros(p)));
+    };
+    let every: Vec<usize> = (0..p).collect();
+    let mut upper = Array2::zeros((factor.upper.nrows(), p));
+    factor.write_on(&every, upper.view_mut());
+    Ok((upper, factor.column_sq))
 }
 
 /// The upper triangular `T` with `TᵀT = XᵀWX + Σ_k λ_k S_k`, from the rows of the design and of
@@ -913,6 +974,51 @@ mod tests {
         for (j, norm) in root.column_norms.iter().enumerate() {
             let expected = (0..p).map(|m| (singular[m] * q[[j, m]]).powi(2)).sum::<f64>().sqrt();
             assert!((norm - expected).abs() <= 1e-13 * expected, "column {j}: {norm:e}");
+        }
+    }
+
+    /// Groups with a line each beside a common line, a column that no row touches and a block of
+    /// rows that touch no column: the factor has the products of the dense one.
+    #[test]
+    fn a_sparse_design_has_the_row_root_of_its_dense_twin() {
+        let (n, untouched, groups) = (6_100usize, 1_100usize, 20usize);
+        let p = 2 * groups + 3;
+        let mut dense = Array2::<f64>::zeros((n, p));
+        for i in untouched..n {
+            let (group, x) = ((i * 7) % groups, (i as f64 * 0.618).fract() - 0.5);
+            for (column, value) in [(0, 1.0), (1, x), (3 + 2 * group, 1.0), (4 + 2 * group, x)] {
+                dense[[i, column]] = value;
+            }
+        }
+        let triplets: Vec<_> = dense
+            .indexed_iter()
+            .filter(|(_, value)| **value != 0.0)
+            .map(|((row, column), &value)| faer::sparse::Triplet::new(row, column, value))
+            .collect();
+        let sparse = faer::sparse::SparseColMat::try_new_from_triplets(n, p, &triplets)
+            .expect("the sparse design");
+        let weights = Array1::from_shape_fn(n, |i| 0.25 + (i % 7) as f64);
+        let response = Array1::from_shape_fn(n, |i| (i as f64 * 0.37).sin());
+        let sparse = DesignMatrix::Sparse(SparseDesignMatrix::new(sparse));
+        let dense = DesignMatrix::from(dense);
+        for response in [None, Some(response.view())] {
+            let root = |design| {
+                weighted_row_root(design, weights.view(), response, MemoryGovernor::global())
+                    .expect("the row root")
+            };
+            let ((got, got_sq), (expected, expected_sq)) = (root(&sparse), root(&dense));
+            for ((i, j), &value) in got.indexed_iter() {
+                assert!(j >= i || value == 0.0, "({i}, {j}) below the diagonal: {value:e}");
+            }
+            let (products, twin) = (got.t().dot(&got), expected.t().dot(&expected));
+            assert_eq!(products.dim(), twin.dim());
+            for ((i, j), value) in products.indexed_iter() {
+                let size = (expected_sq[i] * expected_sq[j]).sqrt();
+                assert!((value - twin[[i, j]]).abs() <= 1e-13 * size, "({i}, {j}): {value:e}");
+            }
+            for (got, expected) in got_sq.iter().zip(&expected_sq) {
+                assert!((got - expected).abs() <= 1e-13 * expected, "{got:e} against {expected:e}");
+            }
         }
     }
 }

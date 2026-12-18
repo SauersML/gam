@@ -1329,10 +1329,9 @@ impl GlmFullConformalSubstrate {
     /// the augmented Gram, the workspace's per-coordinate reading of a component
     /// among the others on its columns (`resolvability_domain_from_gram_blocks`),
     /// which widens a component's own interval by the strengths at which its
-    /// companions pin or free the directions it shares with them. That reading
-    /// keeps the precision box for a coordinate it cannot project; this map
-    /// refuses such a component instead, by requiring each component's own
-    /// interval first. The box is a property of the augmented Gram and the
+    /// companions pin or free the directions it shares with them. A component
+    /// that no row resolves keeps the precision box, as in every other search.
+    /// The box is a property of the augmented Gram and the
     /// penalty shapes, the same at every candidate level; only the criterion
     /// moves with `z`.
     fn select_strengths(
@@ -1343,10 +1342,7 @@ impl GlmFullConformalSubstrate {
     ) -> Result<(Array1<f64>, Array1<f64>), String> {
         use gam_problem::{Derivative, OuterEval};
         use gam_solve::estimate::EstimationError;
-        use gam_solve::estimate::rho_domain::{
-            penalty_range_gammas_from_gram, resolvability_domain_from_gram_blocks,
-            resolvability_interval,
-        };
+        use gam_solve::estimate::rho_domain::resolvability_domain_from_gram_blocks;
         use gam_solve::rho_optimizer::OuterProblem;
 
         let p = self.p();
@@ -1355,20 +1351,6 @@ impl GlmFullConformalSubstrate {
         for a in 0..p {
             for b in 0..p {
                 gram[[a, b]] += row.x[a] * row.x[b];
-            }
-        }
-        for (index, unit) in reselection.units.iter().enumerate() {
-            let spectrum = penalty_range_gammas_from_gram(&gram, unit).ok_or_else(|| {
-                format!(
-                    "{family} honest conformal: augmented penalty spectrum of component {index} \
-                     is unresolved"
-                )
-            })?;
-            if resolvability_interval(&spectrum).is_none() {
-                return Err(format!(
-                    "{family} honest conformal: smoothing domain of component {index} is \
-                     unresolved"
-                ));
             }
         }
         let (lower, upper) = resolvability_domain_from_gram_blocks(
@@ -2963,7 +2945,7 @@ mod reselection_tests {
     /// the reference weights `central(h)` by 4/3 and `central(2h)` by 1/3, for
     /// `1.5·evaluation_error/h`.
     ///
-    /// This is the shape `gam-custom-family`'s `richardson_derivative_at_zero`
+    /// This is the shape `gam-custom-family`'s `richardson`
     /// uses (gam#2765), with that site's `1e-9·|reference|` floor replaced by the
     /// roundoff term it stands in for.
     ///

@@ -4,7 +4,6 @@
         latent_survival_row_primary_third_contracted_multidir_reference,
     };
     use super::*;
-    use crate::custom_family::BlockWorkingSet;
     use crate::survival::lognormal_kernel::log_kernel_bundle;
     use gam_linalg::matrix::DenseDesignMatrix;
     use ndarray::array;
@@ -634,7 +633,7 @@
     }
 
     #[test]
-    fn latent_binary_exact_joint_hessian_and_workspace_matvec_match_fd() {
+    fn latent_binary_exact_joint_hessian_and_workspace_derivative_match_fd() {
         let family = fixed_sigma_binary_test_family();
         let beta = array![0.15, 0.25, 0.1, -0.15];
         let states = latent_binary_states_from_joint_beta(&family, &beta);
@@ -686,16 +685,6 @@
             .expect("latent binary hessian workspace")
             .expect("workspace should exist");
         let direction = array![0.4, -0.2, 0.3, 0.1];
-        let hv = workspace
-            .hessian_matvec(&direction)
-            .expect("workspace matvec")
-            .expect("workspace should support matvec");
-        let dense_hv = analytic_hessian.dot(&direction);
-        assert!(
-            max_relative_array1(&hv, &dense_hv) < 1e-12,
-            "latent binary workspace HVP mismatch: hv={hv:?}, dense={dense_hv:?}"
-        );
-
         let dh = workspace
             .directional_derivative(&direction)
             .expect("workspace dH")
@@ -756,92 +745,6 @@
         assert!(
             d2h_rel < 2e-2,
             "latent binary combined TwoSeed d2H mismatch: rel={d2h_rel}, analytic={d2h:?}, fd={fd_d2h:?}"
-        );
-    }
-
-    #[test]
-    fn latent_survival_learnable_sigma_block_matches_family_fd() {
-        let family = learnable_sigma_test_family();
-        let beta = learnable_sigma_test_joint_beta();
-        let states = latent_survival_states_from_joint_beta(&family, &beta);
-        // States and specs are parallel per-block arrays for this hook.
-        let specs = latent_test_specs(
-            family.event_target.len(),
-            &[("time", 2), ("mean", 2), ("log_sigma", 1)],
-        );
-        let slices = family.joint_slices();
-        let sigma_idx = slices
-            .log_sigma
-            .as_ref()
-            .expect("learnable sigma test family should expose log_sigma")
-            .start;
-        let h = 2e-4;
-
-        let eval = family
-            .evaluate(&states)
-            .expect("learnable latent survival evaluation");
-        let joint_gradient = family
-            .exact_newton_joint_gradient_evaluation(&states, &specs)
-            .expect("joint gradient evaluation")
-            .expect("joint gradient should exist")
-            .gradient;
-        let joint_hessian = family
-            .exact_newton_joint_hessian(&states)
-            .expect("joint hessian evaluation")
-            .expect("joint hessian should exist");
-        assert_eq!(eval.blockworking_sets.len(), 3);
-
-        let (block_grad, block_neg_hess) =
-            match &eval.blockworking_sets[LatentSurvivalFamily::BLOCK_LOG_SIGMA] {
-                BlockWorkingSet::ExactNewton { gradient, hessian } => {
-                    let neg_hess = match hessian {
-                        SymmetricMatrix::Dense(mat) => mat[[0, 0]],
-                        _ => panic!("log_sigma block should use a dense exact-Newton Hessian"),
-                    };
-                    (gradient[0], neg_hess)
-                }
-                _ => panic!("log_sigma block should use ExactNewton"),
-            };
-
-        assert!((block_grad - joint_gradient[sigma_idx]).abs() < 1e-12);
-        assert!((block_neg_hess - joint_hessian[[sigma_idx, sigma_idx]]).abs() < 1e-12);
-
-        let mut beta_plus = beta.clone();
-        beta_plus[sigma_idx] += h;
-        let ll_plus = family
-            .log_likelihood_only(&latent_survival_states_from_joint_beta(&family, &beta_plus))
-            .expect("ll plus");
-        let ll_0 = family.log_likelihood_only(&states).expect("ll base");
-        let mut beta_minus = beta.clone();
-        beta_minus[sigma_idx] -= h;
-        let ll_minus = family
-            .log_likelihood_only(&latent_survival_states_from_joint_beta(
-                &family,
-                &beta_minus,
-            ))
-            .expect("ll minus");
-
-        let fd_grad = (ll_plus - ll_minus) / (2.0 * h);
-        let fd_neg_hess = -(ll_plus - 2.0 * ll_0 + ll_minus) / (h * h);
-        assert!(
-            (joint_gradient[sigma_idx] - fd_grad).abs()
-                / joint_gradient[sigma_idx]
-                    .abs()
-                    .max(fd_grad.abs())
-                    .max(1e-12)
-                < 2e-3,
-            "family log_sigma grad={}, fd={fd_grad}",
-            joint_gradient[sigma_idx]
-        );
-        assert!(
-            (joint_hessian[[sigma_idx, sigma_idx]] - fd_neg_hess).abs()
-                / joint_hessian[[sigma_idx, sigma_idx]]
-                    .abs()
-                    .max(fd_neg_hess.abs())
-                    .max(1e-10)
-                < 2e-2,
-            "family log_sigma neg_hess={}, fd={fd_neg_hess}",
-            joint_hessian[[sigma_idx, sigma_idx]]
         );
     }
 
@@ -2897,7 +2800,7 @@
     ///
     /// and the two halves of that numerator are produced by DIFFERENT family
     /// hooks. `old_objective` is built from `current_log_likelihood`, which
-    /// `load_joint_gradient_evaluation` reads off
+    /// the joint solver reads off
     /// `exact_newton_joint_gradient_evaluation`; `trial_objective` is built from
     /// `log_likelihood_only`, which the line search calls at `β + δ`. Writing
     /// `b(β) = ℓ_accept(β) − ℓ_gradient(β)` for the gap between them,
@@ -2983,16 +2886,8 @@
         );
     }
 
-    /// #2714: the joint gradient must differentiate the objective the accept
-    /// test evaluates — in EVERY coordinate, not the one this family already
-    /// pins.
-    ///
-    /// `latent_survival_learnable_sigma_block_matches_family_fd` central-
-    /// differences `log_likelihood_only` against the joint gradient at ONE
-    /// coordinate (log-σ), at ONE β, with a `2e-3` relative bar. That is a gate
-    /// on the log-σ channel's chain rule, and it is silent about the time and
-    /// mean channels, which carry the exact-event `K₁` rung the two evaluators
-    /// disagree on.
+    /// #2714: the joint gradient must differentiate the objective the accept test
+    /// evaluates, in every coordinate and from a small frailty to a large one.
     ///
     /// The step is `ε^{1/3}(1+|β_j|)` — the central-difference optimum for a
     /// value known to `ε` — and the bar `64·ε^{2/3}(1+|analytic|)` is that

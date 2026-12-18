@@ -3622,7 +3622,6 @@ pub fn gaussian_reml_fit_blocks_backward_analytic(
                 &alpha.select(Axis(0), &free),
                 "block Gaussian REML outer-rho adjoint",
             )
-            .map(gam_linalg::utils::CertifiedSymmetricSolution::into_solution)
             .map_err(|error| {
                 EstimationError::InvalidInput(format!(
                     "block Gaussian REML outer-rho adjoint is not exactly solvable: {error}"

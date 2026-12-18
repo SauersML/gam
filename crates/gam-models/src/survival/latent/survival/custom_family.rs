@@ -85,7 +85,7 @@ macro_rules! latent_family_hooks {
         ///
         /// The trust ratio's numerator is `old_objective − trial_objective`, and the
         /// two ends are produced by different hooks: `old_objective` is built from
-        /// `current_log_likelihood`, which `load_joint_gradient_evaluation` reads off
+        /// `current_log_likelihood`, which the joint solver reads off
         /// [`Self::exact_newton_joint_gradient_evaluation`], while `trial_objective`
         /// is built from here. Writing `b(β)` for the gap between them, and noting
         /// that the base point does not move across a backtracking ladder,

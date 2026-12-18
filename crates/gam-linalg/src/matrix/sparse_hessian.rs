@@ -1,6 +1,6 @@
 //! `Xᵀ·diag(w)·X` of a sparse-stored design, kept as its upper triangle in CSC.
 
-use super::gram::SPARSE_ROW_PARALLEL_MIN_FLOPS;
+use super::gram::{SPARSE_ROW_PARALLEL_MIN_FLOPS, sparse_column, sparse_row};
 use crate::pairwise_reduce::par_deterministic_block_fold_by_work;
 use crate::parallel::{row_reduction_chunk_count, row_reduction_chunk_rows};
 use faer::sparse::{SparseColMat, SparseRowMat, SymbolicSparseColMat};
@@ -30,15 +30,13 @@ impl GramPattern {
     /// `rows` is `x` by rows.
     pub(super) fn new(x: &SparseColMat<usize, f64>, rows: &SparseRowMat<usize, f64>) -> Self {
         let p = x.ncols();
-        let (x_col_ptr, x_row_idx) = (x.symbolic().col_ptr(), x.symbolic().row_idx());
-        let (row_ptr, col_idx) = (rows.symbolic().row_ptr(), rows.symbolic().col_idx());
         let (mut col_ptr, mut run_ptr) = (vec![0], vec![0]);
         let (mut row_idx, mut runs) = (Vec::new(), Vec::<Run>::new());
         let mut last_seen_in = vec![usize::MAX; p];
         for col in 0..p {
             let start = row_idx.len();
-            for &i in &x_row_idx[x_col_ptr[col]..x_col_ptr[col + 1]] {
-                for &other in &col_idx[row_ptr[i]..row_ptr[i + 1]] {
+            for &i in sparse_column(x, col).0 {
+                for &other in sparse_row(rows, i).0 {
                     if other > col {
                         break;
                     }
@@ -83,7 +81,6 @@ impl GramPattern {
         weights: &Array1<f64>,
     ) -> SparseColMat<usize, f64> {
         let (n, stored) = (rows.nrows(), self.symbolic.row_idx().len());
-        let (row_ptr, col_idx) = (rows.symbolic().row_ptr(), rows.symbolic().col_idx());
         let sum_over = |chunk: Range<usize>| {
             let mut sums = vec![0.0; stored];
             for i in chunk {
@@ -91,8 +88,7 @@ impl GramPattern {
                 if weight == 0.0 {
                     continue;
                 }
-                let entries = row_ptr[i]..row_ptr[i + 1];
-                let (cols, values) = (&col_idx[entries.clone()], &rows.val()[entries]);
+                let (cols, values) = sparse_row(rows, i);
                 for (last, (&col, &value)) in cols.iter().zip(values).enumerate() {
                     let mut runs = &self.runs[self.run_ptr[col]..self.run_ptr[col + 1]];
                     let mut run = &runs[0];
