@@ -1,6 +1,6 @@
 """``summary().basis_checks`` says whether a smooth has enough functions for its data.
 
-The test is of what a finer basis would add. ``tests/basis_smooth/smooths`` has it for a smooth of
+The test is of what a finer basis would add. ``tests/smooths`` has it for a smooth of
 sixteen covariates (#2774) and for the default size of ``s(x)``.
 """
 

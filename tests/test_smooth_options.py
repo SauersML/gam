@@ -1,7 +1,7 @@
 """An option of a smooth does what the documentation says, or is refused with the reason.
 
 Each of these was once accepted and dropped. How well periodic smooths fit is in
-``tests/basis_smooth/misc/periodic_smooths.rs``.
+``tests/smooths/periodic_smooths.rs``.
 """
 
 import functools

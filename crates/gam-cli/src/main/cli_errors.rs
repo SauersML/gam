@@ -100,3 +100,17 @@ impl From<EventHistoryError> for CliError {
         Self::new(error.to_string(), error.error_category())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gam::families::fit_orchestration::FitFailure;
+
+    #[test]
+    fn a_failed_computation_on_a_fitted_model_ends_with_exit_code_4() {
+        let error = WorkflowError::from(FitFailure::numerical("the solve failed"));
+        let error = CliError::from(error).context("predict");
+        assert_eq!(error.error_category().exit_code(), 4);
+        assert!(error.to_string().starts_with("predict: "), "{error}");
+    }
+}
