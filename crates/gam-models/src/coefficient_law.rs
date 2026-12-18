@@ -38,7 +38,7 @@ use crate::survival::location_scale::{
 use crate::survival::predict::PosteriorMoment;
 
 mod index_line;
-pub(crate) use index_line::{CutGaussian, HazardLine};
+pub(crate) use index_line::{CutGaussian, CutLine, HazardLine};
 
 /// The accuracy every integrated functional is certified to, as a fraction of its own posterior
 /// standard deviation: the replicate standard error of its mean and of its standard deviation. For
@@ -585,7 +585,7 @@ pub(crate) enum FunctionalScale {
     /// right as a probability and not relative to itself: where no node reaches the coefficients
     /// that carry the tail, its mean and deviation come out too small. A surface of a normal law
     /// that reads a few projections is integrated over those instead, tail included, and one of a
-    /// constrained law that reads a single one along it ([`HazardLine`]).
+    /// constrained law along its own index ([`HazardLine`], [`CutLine`]).
     Bounded,
     /// Only its mean is certified, against its standard deviation: an unbounded functional, such
     /// as a hazard, can have a tail so heavy that the replicate spread of its standard deviation
