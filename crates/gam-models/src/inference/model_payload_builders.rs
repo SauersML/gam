@@ -2456,7 +2456,7 @@ mod latent_saved_baseline_tests {
         // prepared offsets belong to the seed baseline. The in-memory side realizes
         // them at the fitted chart point through the chart the fit itself uses;
         // nothing there is rebuilt from saved fields.
-        let chart = crate::survival::construction::LatentSurvivalFrozenOffsetChart::new(
+        let chart = crate::survival::construction::SurvivalBaselineOffsetChart::new(
             &request.spec.age_entry,
             &request.spec.age_exit,
             None,
