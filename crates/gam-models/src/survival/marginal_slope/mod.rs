@@ -54,8 +54,6 @@ pub(crate) use crate::parameter_block::ParameterBlockInput;
 
 pub(crate) use crate::spatial_psi_bridge::build_block_spatial_psi_derivatives;
 
-pub(crate) use crate::survival::{OffsetChannelCurvatures, OffsetChannelResiduals};
-
 pub(crate) use crate::survival::location_scale::{
     TimeBlockInput, TimeWiggleBlockInput, project_onto_linear_constraints,
 };
