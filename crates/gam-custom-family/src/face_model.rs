@@ -394,9 +394,6 @@ fn feasible_fraction(
     let bounds = constraints.all_bounds();
     let (mut fraction, mut wall) = (1.0_f64, None);
     for row in 0..values.len() {
-        if bounds[row] == f64::NEG_INFINITY {
-            continue;
-        }
         let slack = values[row] - bounds[row];
         let end = slack + rates[row];
         if !(end.is_finite() && norms[row].is_finite()) {
@@ -430,7 +427,6 @@ fn pinned_rows(
     let tight: Vec<usize> = (0..constraints.nrows())
         .filter(|&row| {
             norms[row] > 0.0
-                && bounds[row] != f64::NEG_INFINITY
                 && values[row] - bounds[row] < ACTIVE_SET_PRIMAL_FEASIBILITY_TOL * norms[row]
         })
         .collect();
