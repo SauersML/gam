@@ -1074,160 +1074,6 @@ pub fn survival_baseline_config_from_theta(
     )
 }
 
-/// The baseline-θ outer search: config→θ seeding (with the linear/no-parameter
-/// early return), the single-seed `OuterProblem` on the exact value, gradient
-/// and Hessian the `eval_fn` closure supplies, `run`, the convergence check and
-/// error formatting, and θ→config.
-fn run_baseline_theta_optimizer<Fc, Fe>(
-    initial: &SurvivalBaselineConfig,
-    age_exit: ndarray::ArrayView1<'_, f64>,
-    context: &str,
-    cost_fn: Fc,
-    eval_fn: Fe,
-) -> Result<SurvivalBaselineConfig, crate::fit_orchestration::WorkflowError>
-where
-    Fc: FnMut(&mut (), &Array1<f64>) -> Result<f64, crate::model_types::EstimationError>,
-    Fe: FnMut(
-        &mut (),
-        &Array1<f64>,
-    ) -> Result<gam_problem::OuterEval, crate::model_types::EstimationError>,
-{
-    use crate::fit_orchestration::{FitFailure, WorkflowError};
-    use gam_solve::rho_optimizer::OuterProblem;
-    // The initial config and its search domain are configuration; what the
-    // search itself reaches is a fit's failure, kept typed (#2937).
-    let config = |reason: String| WorkflowError::InvalidConfig { reason };
-    let Some(seed) = survival_baseline_theta_from_config(initial).map_err(config)? else {
-        return Ok(initial.clone());
-    };
-    let dim = seed.len();
-    let target = initial.target;
-    // The baseline shape search runs on the domain the criterion resolves, the
-    // one the frozen offset chart owns. Neither the private `seed ± 6` box that
-    // decided the survival time-block λ until a03438645 (#2670) nor the
-    // engine's ±30 fallback applies (#2902 row 8).
-    let (lower, upper) = survival_baseline_theta_domain(target, &seed, age_exit).map_err(config)?;
-    // The criterion is the baseline likelihood summed over the survival
-    // records, in the `dim` baseline parameters themselves.
-    // The profile criterion's exact θ-Hessian is supplied with every
-    // evaluation (`WorkingModelSurvival::baseline_profile_theta_hessian`,
-    // #3201), so the search runs on exact curvature.
-    let problem = OuterProblem::new(dim)
-        .with_problem_size(age_exit.len(), dim)
-        .with_gradient(gam_problem::Derivative::Analytic)
-        .with_hessian(gam_problem::Derivative::Analytic)
-        .with_bounds(lower, upper)
-        .with_initial_rho(seed.clone());
-    let mut obj = problem.build_objective(
-        (),
-        cost_fn,
-        eval_fn,
-        None::<fn(&mut ())>,
-        None::<
-            fn(
-                &mut (),
-                &Array1<f64>,
-            ) -> Result<gam_problem::EfsEval, crate::model_types::EstimationError>,
-        >,
-    );
-    let result = problem
-        .run(&mut obj, context)
-        .map_err(|e| WorkflowError::from(FitFailure::from(e).context(format!("{context} failed"))))?;
-    if !result.converged() {
-        return Err(WorkflowError::from(FitFailure::raised(
-            gam_problem::FailureCategory::Convergence,
-            format!(
-                "{context} did not converge after {} iterations (final_objective={:.6e}, final_grad_norm={})",
-                result.iterations,
-                result.final_value,
-                result.final_grad_norm_report(),
-            ),
-        )));
-    }
-    // The theta is the search's own optimum on the target it was seeded from.
-    survival_baseline_config_from_theta(target, &result.rho)
-        .map_err(|reason| WorkflowError::from(FitFailure::invariant(reason)))
-}
-
-/// Serves one objective evaluation, which returns the full
-/// [`OuterEval`](gam_problem::OuterEval) for a config, to both the scalar
-/// `cost_fn` and the derivative `eval_fn` of [`run_baseline_theta_optimizer`],
-/// through a one-point cache (#2714), and validates the derivative shapes.
-fn run_baseline_theta_optimizer_with_eval<F>(
-    initial: &SurvivalBaselineConfig,
-    age_exit: ndarray::ArrayView1<'_, f64>,
-    context: &str,
-    objective: F,
-) -> Result<SurvivalBaselineConfig, crate::fit_orchestration::WorkflowError>
-where
-    F: FnMut(&SurvivalBaselineConfig) -> Result<gam_problem::OuterEval, String>,
-{
-    let target = initial.target;
-    let engine_context = context.to_string();
-    let objective = std::rc::Rc::new(std::cell::RefCell::new(objective));
-    // The outer engine asks for the scalar cost and then for derivatives at
-    // the same accepted point, and may ask for either again at that point
-    // (a BFGS line search re-reads the accepted iterate). A baseline
-    // evaluation can be a complete nested latent-survival REML fit, so the
-    // most recent evaluation is retained and served, cloned, for every
-    // request at exactly that theta (#2714).
-    let cost_eval_cache = std::rc::Rc::new(std::cell::RefCell::new(
-        None::<(Array1<f64>, gam_problem::OuterEval)>,
-    ));
-    let eval_at = move |obj: &std::rc::Rc<std::cell::RefCell<F>>,
-                        theta: &Array1<f64>|
-          -> Result<gam_problem::OuterEval, crate::model_types::EstimationError> {
-        let cfg = survival_baseline_config_from_theta(target, theta)
-            .map_err(crate::model_types::EstimationError::InvalidInput)?;
-        let eval =
-            obj.borrow_mut()(&cfg).map_err(crate::model_types::EstimationError::InvalidInput)?;
-        if eval.gradient.len() != theta.len() {
-            return Err(crate::model_types::EstimationError::InvalidInput(format!(
-                "{engine_context}: baseline gradient dimension mismatch: got {}, expected {}",
-                eval.gradient.len(),
-                theta.len()
-            )));
-        }
-        if let Some(ref h) = eval.hessian {
-            if h.nrows() != theta.len() || h.ncols() != theta.len() {
-                return Err(crate::model_types::EstimationError::InvalidInput(format!(
-                    "{engine_context}: baseline Hessian dimension mismatch: got {}x{}, expected {}x{}",
-                    h.nrows(),
-                    h.ncols(),
-                    theta.len(),
-                    theta.len()
-                )));
-            }
-        }
-        Ok(eval)
-    };
-    let cost_objective = std::rc::Rc::clone(&objective);
-    let cost_cache = std::rc::Rc::clone(&cost_eval_cache);
-    let cost_eval = eval_at.clone();
-    let cost_fn = move |_: &mut (), theta: &Array1<f64>| {
-        if let Some((cached_theta, eval)) = cost_cache.borrow().as_ref()
-            && cached_theta == theta
-        {
-            return Ok(eval.cost);
-        }
-        let eval = cost_eval(&cost_objective, theta)?;
-        let cost = eval.cost;
-        *cost_cache.borrow_mut() = Some((theta.clone(), eval));
-        Ok(cost)
-    };
-    let eval_fn = move |_: &mut (), theta: &Array1<f64>| {
-        if let Some((cached_theta, eval)) = cost_eval_cache.borrow().as_ref()
-            && cached_theta == theta
-        {
-            return Ok(eval.clone());
-        }
-        let eval = eval_at(&objective, theta)?;
-        *cost_eval_cache.borrow_mut() = Some((theta.clone(), eval.clone()));
-        Ok(eval)
-    };
-    run_baseline_theta_optimizer(initial, age_exit, context, cost_fn, eval_fn)
-}
-
 /// The Weibull scaffold as a direct summand of the monotone I-spline time
 /// block (gam#1561).
 ///
@@ -1295,33 +1141,94 @@ pub fn weibull_scaffold_direct_sum(
     })
 }
 
-/// Outer baseline-config optimizer on the profile criterion's exact value,
-/// θ-gradient and θ-Hessian, which `objective` returns for a config. Used by
-/// the survival transformation path: the gradient is the envelope contraction
-/// [`baseline_chain_rule_gradient`] and the Hessian the implicit-response
-/// profile Hessian `WorkingModelSurvival::baseline_profile_theta_hessian`
-/// reads off [`baseline_offset_theta_jets`] (#3201). The search domain is
-/// derived at the seed, and the Gompertz shape's radius reads the oldest exit
-/// age in `age_exit`.
+/// The baseline that minimizes a profile criterion over the chart coordinates `θ` of `initial`; a
+/// linear baseline has none and is returned as it is.
+///
+/// `objective` gives the criterion's exact value, θ-gradient and θ-Hessian at a config. The search
+/// runs on `survival_baseline_theta_domain`, the range the criterion resolves around the seed.
 pub fn optimize_survival_baseline_config<F>(
     initial: &SurvivalBaselineConfig,
     age_exit: ndarray::ArrayView1<'_, f64>,
     context: &str,
-    mut objective: F,
+    objective: F,
 ) -> Result<SurvivalBaselineConfig, crate::fit_orchestration::WorkflowError>
 where
     F: FnMut(&SurvivalBaselineConfig) -> Result<(f64, Array1<f64>, Array2<f64>), String>,
 {
-    use gam_problem::OuterEval;
-    run_baseline_theta_optimizer_with_eval(initial, age_exit, context, move |cfg| {
-        let (cost, gradient, hessian) = objective(cfg)?;
-        Ok(OuterEval {
+    use crate::fit_orchestration::{FitFailure, WorkflowError};
+    use crate::model_types::EstimationError;
+    use gam_problem::{EfsEval, OuterEval};
+    use std::cell::RefCell;
+    // The initial config and its search domain are configuration; what the search itself reaches is
+    // a fit's failure (#2937).
+    let config = |reason: String| WorkflowError::InvalidConfig { reason };
+    let Some(seed) = survival_baseline_theta_from_config(initial).map_err(config)? else {
+        return Ok(initial.clone());
+    };
+    let target = initial.target;
+    let (lower, upper) = survival_baseline_theta_domain(target, &seed, age_exit).map_err(config)?;
+
+    // The engine asks for the value and then for the derivatives at one point, and may ask again.
+    // An evaluation is a complete fit, so the last one is kept.
+    let objective = RefCell::new(objective);
+    let last = RefCell::new(None::<(Array1<f64>, OuterEval)>);
+    let evaluate = |theta: &Array1<f64>| -> Result<OuterEval, EstimationError> {
+        if let Some((at, eval)) = last.borrow().as_ref()
+            && at == theta
+        {
+            return Ok(eval.clone());
+        }
+        let (cost, gradient, hessian) = survival_baseline_config_from_theta(target, theta)
+            .and_then(|cfg| objective.borrow_mut()(&cfg))
+            .map_err(EstimationError::InvalidInput)?;
+        let dim = theta.len();
+        if gradient.len() != dim || hessian.dim() != (dim, dim) {
+            return Err(EstimationError::InvalidInput(format!(
+                "{context}: a baseline of {dim} coordinates has a gradient of length {} and a \
+                 Hessian of shape {:?}",
+                gradient.len(),
+                hessian.dim()
+            )));
+        }
+        let eval = OuterEval {
             cost,
             gradient,
             hessian: Some(hessian),
             inner_beta_hint: None,
-        })
-    })
+        };
+        *last.borrow_mut() = Some((theta.clone(), eval.clone()));
+        Ok(eval)
+    };
+    let dim = seed.len();
+    let problem = gam_solve::rho_optimizer::OuterProblem::new(dim)
+        .with_problem_size(age_exit.len(), dim)
+        .with_gradient(gam_problem::Derivative::Analytic)
+        .with_hessian(gam_problem::Derivative::Analytic)
+        .with_bounds(lower, upper)
+        .with_initial_rho(seed);
+    let mut outer = problem.build_objective(
+        (),
+        |_: &mut (), theta: &Array1<f64>| evaluate(theta).map(|eval| eval.cost),
+        |_: &mut (), theta: &Array1<f64>| evaluate(theta),
+        None::<fn(&mut ())>,
+        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
+    );
+    let result = problem
+        .run(&mut outer, context)
+        .map_err(|e| WorkflowError::from(FitFailure::from(e).context(format!("{context} failed"))))?;
+    if !result.converged() {
+        return Err(WorkflowError::from(FitFailure::raised(
+            gam_problem::FailureCategory::Convergence,
+            format!(
+                "{context} did not converge after {} iterations (final_objective={:.6e}, final_grad_norm={})",
+                result.iterations,
+                result.final_value,
+                result.final_grad_norm_report(),
+            ),
+        )));
+    }
+    survival_baseline_config_from_theta(target, &result.rho)
+        .map_err(|reason| WorkflowError::from(FitFailure::invariant(reason)))
 }
 
 // ---------------------------------------------------------------------------
