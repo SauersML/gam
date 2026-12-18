@@ -10,6 +10,7 @@ use crate::wiggle::canonical_wiggle_function_penalties;
 use gam_problem::BlockRole;
 use gam_runtime::resource::ResourcePolicy;
 use gam_terms::smooth::{BlockwisePenalty, weighted_blockwise_penalty_sum};
+use std::collections::HashMap;
 
 /// The rows a saved model was fitted to.
 pub struct SavedRows<'a> {
@@ -240,7 +241,7 @@ impl LocationScalePosterior {
             Family::Binomial(family) => self.of_rows::<2, _>(family, &states),
             Family::Dispersion(family) => {
                 let (value, [mean, precision]) = family.log_likelihood_and_scores(&states)?;
-                let scores = [fast_atv(location, &mean), fast_atv(log_scale, &precision)];
+                let scores = [location.transpose_times(&mean), log_scale.transpose_times(&precision)];
                 Ok((value, ndarray::concatenate![Axis(0), scores[0], scores[1]]))
             }
             Family::WarpedGaussian(family) => {
