@@ -2,8 +2,8 @@
 //!
 //! These configuration types own the user-facing description of an intrinsic
 //! sphere smooth (construction method, reproducing kernel, penalty order, and
-//! realized-design identifiability policy). The sibling `sphere_kernels` and
-//! `sphere_spectral` modules consume them to assemble the basis and penalty.
+//! realized-design identifiability policy). `sphere_basis` makes the basis and
+//! its penalties from them.
 
 use ndarray::Array2;
 use serde::{Deserialize, Serialize};
@@ -37,7 +37,7 @@ pub enum SphereMethod {
 /// the same Laplace–Beltrami eigenvalue penalty `SphereMethod::Harmonic`
 /// applies. They differ only in how the series is evaluated.
 ///
-/// - **Sobolev** (default): for m=1, 2, 3 via the closed forms from
+/// - **Sobolev** (default): for m=2, 3 via the closed forms from
 ///   Beatson & zu Castell (2018) "Thinplate Splines on the Sphere"
 ///   (SIGMA 14 (2018), 083) using elementary functions plus the
 ///   di/trilogarithm. For m=4 the spectral Legendre series.
@@ -45,8 +45,9 @@ pub enum SphereMethod {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SphereWahbaKernel {
     /// True Sobolev `H^m(S²)` reproducing kernel via closed-form
-    /// (elementary + Li_n) for m=1,2,3 and a deep (L=4096..96) spectral
-    /// series for m=4. This is the user-facing default.
+    /// (elementary + Li_n) for m=2,3 and 96 degrees of the series for m=4. At
+    /// m=1 it is infinite where two points meet, and refused. This is the
+    /// user-facing default.
     #[default]
     Sobolev,
     /// Finite truncated-spectral Sobolev kernel evaluated by the Legendre

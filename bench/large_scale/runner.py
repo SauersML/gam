@@ -1504,8 +1504,7 @@ _KAPPA_PHASE_SUMMARY_PATTERN = re.compile(
     r"\[KAPPA-PHASE-SUMMARY\]\s+n_rows=(?P<n_rows>\d+)\s+"
     r"log_kappa_dim=(?P<log_kappa_dim>\d+)\s+"
     r"n_cost=(?P<n_cost>\d+)\s+cost_total_s=(?P<cost_total_s>[\d.]+)\s+"
-    r"n_eval=(?P<n_eval>\d+)\s+eval_total_s=(?P<eval_total_s>[\d.]+)\s+"
-    r"n_efs=(?P<n_efs>\d+)\s+efs_total_s=(?P<efs_total_s>[\d.]+)"
+    r"n_eval=(?P<n_eval>\d+)\s+eval_total_s=(?P<eval_total_s>[\d.]+)"
     r".*?optim_total_s=(?P<optim_total_s>[\d.]+)"
 )
 
@@ -1795,10 +1794,7 @@ def _emit_phase_summary(
             f"{sum(float(row['cost_total_s']) for row in kappa_summaries):.1f}s "
             f"kappa_eval_calls={sum(int(row['n_eval']) for row in kappa_summaries)} "
             f"kappa_eval_total="
-            f"{sum(float(row['eval_total_s']) for row in kappa_summaries):.1f}s "
-            f"kappa_efs_calls={sum(int(row['n_efs']) for row in kappa_summaries)} "
-            f"kappa_efs_total="
-            f"{sum(float(row['efs_total_s']) for row in kappa_summaries):.1f}s"
+            f"{sum(float(row['eval_total_s']) for row in kappa_summaries):.1f}s"
         )
         # The summary totals are authoritative; the per-call percentiles
         # come from marker lines that survived capture, so they can

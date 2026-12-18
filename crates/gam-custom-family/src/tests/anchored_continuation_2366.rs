@@ -1001,12 +1001,8 @@ fn a_walk_across_a_fold_publishes_one_mode_per_theta_2973() {
     let options = double_well_options();
     let layout = label_layout(&specs);
     let accepted = Arc::new(AtomicUsize::new(0));
-    let mut state = CustomOuterState::new_with_cold_signal(
-        None,
-        Arc::new(AtomicBool::new(false)),
-        Arc::clone(&accepted),
-    )
-    .with_fixed_starts(vec![Some(deep_well_seed_3173())]);
+    let mut state = CustomOuterState::with_accepted_steps(None, Arc::clone(&accepted))
+        .with_fixed_starts(vec![Some(deep_well_seed_3173())]);
     for theta in [0.5, 0.9, 1.2, 0.9, 0.5] {
         state.adopt_accepted_steps();
         let point = array![theta];
@@ -1017,7 +1013,6 @@ fn a_walk_across_a_fold_publishes_one_mode_per_theta_2973() {
             &layout,
             &point,
             &state.mode_starts_for(&point),
-            0,
             &gam_problem::RhoPrior::Flat,
             EvalMode::ValueAndGradient,
         )
@@ -1090,7 +1085,6 @@ fn the_published_mode_is_the_lowest_penalized_mode_among_the_starts_3173() {
             &layout,
             &rho,
             &[Some(incumbent), Some(&deep)],
-            0,
             &gam_problem::RhoPrior::Flat,
             EvalMode::ValueAndGradient,
         )
@@ -1165,7 +1159,6 @@ fn a_likelier_incumbent_is_named_beside_the_published_mode() {
             &specs,
             &rho,
             &starts,
-            0,
             EvalMode::ValueAndGradient,
             |start| {
                 correct_labeled_mode(&family, &specs, &options, &layout, &rho, start)
@@ -1236,7 +1229,6 @@ fn a_search_follows_the_mode_its_starts_agree_on_3173() {
             &specs,
             &rho,
             &[Some(&*mode), None],
-            0,
             EvalMode::ValueAndGradient,
             |start| {
                 solves.set(solves.get() + 1);
@@ -1305,13 +1297,12 @@ fn nothing_is_followed_before_the_walk_has_accepted_a_step_3173() {
         options: &options,
         layout: &layout,
         rho_prior: &gam_problem::RhoPrior::Flat,
-        canonical_start: None,
         hessian_declared: true,
     };
     let accepted_steps = Arc::new(AtomicUsize::new(0));
     let accept_step = || accepted_steps.fetch_add(1, Ordering::Relaxed);
     let mut state =
-        CustomOuterState::new_with_cold_signal(None, Arc::default(), Arc::clone(&accepted_steps))
+        CustomOuterState::with_accepted_steps(None, Arc::clone(&accepted_steps))
             .with_fixed_starts(vec![Some(deep_well_seed_3173())]);
     // Whether a trial followed the incumbent. A walk's starting iterate is no trial.
     let trial_follows = |state: &mut CustomOuterState, rho: f64| {
@@ -1331,13 +1322,13 @@ fn nothing_is_followed_before_the_walk_has_accepted_a_step_3173() {
     assert_eq!(trial_follows(&mut state, 2.79), Some(false), "a step of the certificate");
 }
 
-/// #2349: once the search has left a stall that its history of modes caused, the canonical start
-/// leads and the walk's own mode stays among the starts.
+/// #2349: the criterion at one θ is one value, whichever walk led there. A stalled search therefore
+/// has no history of modes to leave, and every evaluation of a search starts by one rule.
 ///
-/// The canonical start is in the shallow well and the walk in the deep one. At ρ = 0.5 both are
-/// minima, and the lower one is the walk's. At ρ = 3 the wells are one, so the two starts tie.
+/// At ρ = 0.5 both wells are minima, and walks from either publish the deeper one. At ρ = 3 the
+/// wells are one, and each walk comes to it from another side.
 #[test]
-fn a_cold_evaluation_keeps_the_walk_s_mode_and_gives_ties_to_the_canonical_start_2349() {
+fn the_criterion_keeps_no_trace_of_the_walk_2349() {
     let family = TiltedDoubleWellFamily::new(TILT);
     let specs = [double_well_spec(2.0)];
     let options = double_well_options();
@@ -1351,45 +1342,49 @@ fn a_cold_evaluation_keeps_the_walk_s_mode_and_gives_ties_to_the_canonical_start
         options: &options,
         layout: &layout,
         rho_prior: &gam_problem::RhoPrior::Flat,
-        canonical_start: Some(&shallow),
         hessian_declared: true,
     };
     let evaluate = |state: &mut CustomOuterState, rho: f64| {
         let order = gam_solve::rho_optimizer::OuterEvalOrder::ValueAndGradient;
         let eval = criterion.evaluate(&family, state, &array![rho], order).expect("a mode");
-        (eval.cost.to_bits(), eval.gradient[0].to_bits(), eval.inner_beta_hint.expect("a mode")[0])
+        [eval.cost, eval.gradient[0], eval.inner_beta_hint.expect("a mode")[0]]
     };
-    // A walk that `steps` lead through the deep well before the switch.
-    let walk = |steps: &[f64]| {
-        let (cold, accepted) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
-        let mut state = CustomOuterState::new_with_cold_signal(
-            Some(deep_well_seed_3173()),
-            Arc::clone(&cold),
-            Arc::clone(&accepted),
-        );
-        for &rho in steps {
-            evaluate(&mut state, rho);
+    // The criterion at `rho` after a walk from `seed` through `steps`. The certificate reads the
+    // same bits after a reset, with another point priced in between.
+    let after = |seed: &crate::assembly::ConstrainedWarmStart, steps: &[f64], rho: f64| {
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let mut state =
+            CustomOuterState::with_accepted_steps(Some(seed.clone()), Arc::clone(&accepted))
+                .with_fixed_starts(vec![Some(deep_well_seed_3173()), None]);
+        for &step in steps {
+            evaluate(&mut state, step);
             accepted.fetch_add(1, Ordering::Relaxed);
         }
-        cold.store(true, Ordering::Relaxed);
-        (state, accepted)
+        let found = evaluate(&mut state, rho);
+        accepted.fetch_add(1, Ordering::Relaxed);
+        evaluate(&mut state, rho - 0.02);
+        state.reset();
+        let again = evaluate(&mut state, rho);
+        assert_eq!(again.map(f64::to_bits), found.map(f64::to_bits), "rho={rho} after {steps:?}");
+        found
     };
-
-    let (mut state, accepted) = walk(&[0.4, 0.45]);
-    let trial = evaluate(&mut state, 0.5);
-    assert!(is_deep_mode_2973(0.5, trial.2), "the walk's mode is the lower one: {trial:?}");
-    assert_eq!(state.last_incumbent_mode_excess, None, "the walk's own start led there");
-
-    // The certificate reads the same bits after a reset, with another point priced in between.
-    accepted.fetch_add(1, Ordering::Relaxed);
-    evaluate(&mut state, 0.48);
-    state.reset();
-    assert_eq!(evaluate(&mut state, 0.5), trial);
-
-    // Where the starts tie, the walk leaves no trace.
-    let ties = [&[0.4, 0.45][..], &[2.0], &[3.1, 3.05]].map(|steps| evaluate(&mut walk(steps).0, 3.0));
-    let canonical = evaluate(&mut CustomOuterState::new(Some(shallow.clone())), 3.0);
-    assert_eq!(ties, [canonical; 3]);
+    let deep = deep_well_seed_3173();
+    for (rho, near) in [(0.5, [0.4, 0.45]), (3.0, [3.1, 3.05])] {
+        let [value, gradient, beta] = after(&deep, &[], rho);
+        assert!(rho > 1.0 || is_deep_mode_2973(rho, beta), "rho={rho} published beta={beta}");
+        for seed in [&deep, &shallow] {
+            for steps in [&[] as &[f64], &[2.0], &near] {
+                let [other_value, other_gradient, other_beta] = after(seed, steps, rho);
+                let bound = gam_solve::rho_optimizer::outer_value_agreement_bound(value, other_value);
+                assert!(
+                    (value - other_value).abs() <= bound,
+                    "V({rho}) is {other_value:.17e} after {steps:?}, against {value:.17e}"
+                );
+                assert!((gradient - other_gradient).abs() <= 1e-8 * (1.0 + gradient.abs()));
+                assert!((beta - other_beta).abs() <= 1e-8);
+            }
+        }
+    }
 }
 
 /// #3173: an outer evaluation's starts are the incumbent's and the fit's fixed starts, except at
@@ -1743,7 +1738,6 @@ fn a_published_mode_near_its_fold_is_probed_past_its_saddle_3173() {
             &layout,
             &array![well_rho, quadratic_rho],
             &[None],
-            0,
             &gam_problem::RhoPrior::Flat,
             EvalMode::ValueAndGradient,
         )

@@ -10,8 +10,8 @@
 //! The planner never synthesizes numerical Hessians. If a path cannot provide
 //! an analytic Hessian, that fact is visible in its
 //! [`OuterCapability`] declaration and in the resulting [`OuterPlan`], which
-//! falls back to BFGS or an EFS variant instead of synthesizing second-order
-//! curvature numerically.
+//! searches with BFGS instead of synthesizing second-order curvature
+//! numerically.
 
 
 use crate::estimate::EstimationError;
@@ -20,13 +20,12 @@ use crate::startup_stats::{SeedRejection, StartupStats, format_no_seeds_passed};
 
 use ::opt::{
     Arc as ArcOptimizer, ArcError, Bfgs, BfgsError, Bounds, FallbackPolicy as OptFallbackPolicy,
-    FirstOrderObjective, FirstOrderSample, FixedPoint, FixedPointError, FixedPointObjective,
-    FixedPointSample, FixedPointStatus, GradientTolerance,
+    FirstOrderObjective, FirstOrderSample, GradientTolerance,
     HessianMaterialization, HessianOperator, InitialMetric, LineSearchFailureReason,
     MatrixFreeTrustRegion, MaxIterations,
     ObjectiveEvalError, ObjectiveEvalKind, OperatorObjective, OperatorSample, OptimizationStatus,
     OptimizerObserver, TerminationReason,
-    SecondOrderObjective, SecondOrderSample, Solution, StepInfo, Tolerance, ZerothOrderObjective,
+    SecondOrderObjective, SecondOrderSample, Solution, StepInfo, ZerothOrderObjective,
 };
 
 use ndarray::{Array1, Array2, ArrayView2};
@@ -41,12 +40,6 @@ pub mod asymptote_certificate;
 mod bridges;
 mod capability;
 mod decrement_bands;
-#[cfg(test)]
-#[path = "rho_optimizer/efs_fallback_routing_tests.rs"]
-mod efs_fallback_routing_tests;
-#[cfg(test)]
-#[path = "rho_optimizer/efs_step_domain_2902_tests.rs"]
-mod efs_step_domain_2902_tests;
 mod flat_tail;
 mod hessian_operator;
 #[cfg(test)]

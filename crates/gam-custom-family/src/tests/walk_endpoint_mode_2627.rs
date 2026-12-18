@@ -83,11 +83,7 @@ fn terminal_installations_reuse_the_walks_certified_mode_after_reset_2627() {
     };
 
     let accepted_steps = Arc::new(AtomicUsize::new(0));
-    let mut state = CustomOuterState::new_with_cold_signal(
-        None,
-        Arc::new(AtomicBool::new(false)),
-        Arc::clone(&accepted_steps),
-    );
+    let mut state = CustomOuterState::with_accepted_steps(None, Arc::clone(&accepted_steps));
 
     // The walk. Its starting iterate is accepted as soon as it is evaluated. A
     // trial at 3.0 is rejected; the trial at 1.5 is accepted, and the optimizer
@@ -201,7 +197,6 @@ fn the_gradient_after_a_value_at_one_theta_solves_nothing_979() {
         options: &options,
         layout: &layout,
         rho_prior: &gam_problem::RhoPrior::Flat,
-        canonical_start: None,
         hessian_declared: true,
     };
     let evaluate = |state: &mut CustomOuterState, theta: &Array1<f64>, order: OuterEvalOrder| {
@@ -213,13 +208,7 @@ fn the_gradient_after_a_value_at_one_theta_solves_nothing_979() {
     };
     let bits = |values: &Array1<f64>| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
     let accepted_steps = Arc::new(AtomicUsize::new(0));
-    let walk = || {
-        CustomOuterState::new_with_cold_signal(
-            None,
-            Arc::new(AtomicBool::new(false)),
-            Arc::clone(&accepted_steps),
-        )
-    };
+    let walk = || CustomOuterState::with_accepted_steps(None, Arc::clone(&accepted_steps));
     let (start_theta, trial_theta) = (array![0.5], array![1.5]);
 
     let mut control = walk();

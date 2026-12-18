@@ -273,22 +273,14 @@ impl SurvivalLsRowKernel<'_> {
         }
     }
 
-    /// Per-row cached `(coefficient_offset, dense_design_row)` for each of the
-    /// nine primary channels, materialized ONCE so the batched directional
-    /// override reuses it for every swept axis instead of re-running
-    /// [`Self::channel_row`] for every `(row, axis)` pair. Channel `c`'s entry is
-    /// `None` exactly when [`Self::channel_block`]`(c).zip(`[`Self::channel_row`]
-    /// `(c, row))` is — i.e. the time-invariant derivative channels (5/8) whose
-    /// design is absent — so the cached-pullback walk is structurally identical to
-    /// [`Self::add_pullback_hessian`].
+    /// `(coefficient offset, dense design row)` of each of the nine primary channels; `None` for a
+    /// time-invariant derivative channel (5, 8), whose design is absent.
     fn cached_channel_rows(&self, row: usize) -> Vec<Option<(usize, Array1<f64>)>> {
         (0..SLS_ROW_K)
-            .map(
-                |ch| match (self.channel_block(ch), self.channel_row(ch, row)) {
-                    (Some(blk), Some(r)) => Some((self.offsets[blk], r)),
-                    _ => None,
-                },
-            )
+            .map(|ch| {
+                let block = self.channel_block(ch)?;
+                Some((self.offsets[block], self.channel_row(ch, row)?))
+            })
             .collect()
     }
 
@@ -568,6 +560,72 @@ impl SurvivalLsRowKernel<'_> {
             }
         }
         Ok(rows)
+    }
+
+    /// `Σ_i w_i·J_iᵀ C_i(J_i e_a) J_i` for every coefficient axis `a`, with
+    /// `C_i = contract(primary, plan, fixed(i), ·)`.
+    ///
+    /// Only the direction depends on the axis. The row's exact kernel (exp, log and log-Φ
+    /// ladders), its outer plan and its channel rows are built once and serve every axis.
+    ///
+    /// Matrix `a` equals the sweep of [`crate::row_kernel`] along `e_a` bit for bit: the same
+    /// contraction, row weight, pullback order and reduction. A row without an exact kernel
+    /// (non-positive weight) adds nothing.
+    fn pullback_every_axis<T: Send + Sync>(
+        &self,
+        rows: &crate::row_kernel::RowSet,
+        fixed: impl Fn(usize) -> T + Sync,
+        contract: impl Fn(
+            &[f64; SLS_ROW_K],
+            &SlsOuterPlan<5>,
+            &T,
+            &[f64; SLS_ROW_K],
+        ) -> [[f64; SLS_ROW_K]; SLS_ROW_K]
+        + Sync,
+    ) -> Result<Vec<Array2<f64>>, String> {
+        let p = crate::row_kernel::RowKernel::<SLS_ROW_K>::n_coefficients(self);
+        let m = rows.walk_len(gam_math::jet_tower::RowProgram::n_rows(self));
+        let inputs = (0..m)
+            .into_par_iter()
+            .map(|position| {
+                let row = rows.row_at(position).0;
+                Ok(self
+                    .row_nll_inputs_opt(row)?
+                    .map(|(primary, kernel)| (primary, sls_outer_plan::<5>(&kernel), fixed(row))))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let channels = (0..m)
+            .into_par_iter()
+            .map(|position| self.cached_channel_rows(rows.row_at(position).0))
+            .collect::<Vec<_>>();
+        // `RowSet::All` over the walk positions reduces in the tiles and order `rows` itself
+        // would, which the bit-for-bit contract needs.
+        Ok((0..p)
+            .into_par_iter()
+            .map(|a| {
+                gam_problem::with_nested_parallel(|| {
+                    crate::row_kernel::RowSet::All.par_reduce_fold(
+                        m,
+                        || Array2::<f64>::zeros((p, p)),
+                        |mut acc, position, _| {
+                            let Some((primary, plan, fixed)) = inputs[position].as_ref() else {
+                                return acc;
+                            };
+                            let weight = rows.row_at(position).1;
+                            let axis = axis_direction_from_channel_cache(&channels[position], a);
+                            let h = contract(primary, plan, fixed, &axis);
+                            add_channel_pullback(
+                                &channels[position],
+                                |x, y| weight * h[x][y],
+                                &mut acc,
+                            );
+                            acc
+                        },
+                        |left, right| left + right,
+                    )
+                })
+            })
+            .collect())
     }
 
     pub(crate) fn row_primary_values(&self, row: usize) -> [f64; SLS_ROW_K] {
@@ -1292,30 +1350,6 @@ pub(crate) fn axpy_dense_row_into(jac: &Array2<f64>, row: usize, alpha: f64, out
     }
 }
 
-pub(crate) fn row_set_from_survival_mask(
-    row_mask: Option<&Array1<f64>>,
-    n: usize,
-) -> crate::row_kernel::RowSet {
-    let Some(mask) = row_mask else {
-        return crate::row_kernel::RowSet::All;
-    };
-    let rows = mask
-        .iter()
-        .enumerate()
-        .filter_map(|(index, &weight)| {
-            (weight != 0.0).then_some(crate::outer_subsample::WeightedOuterRow {
-                index,
-                weight,
-                stratum: 0,
-            })
-        })
-        .collect::<Vec<_>>();
-    crate::row_kernel::RowSet::Subsample {
-        rows: Arc::new(rows),
-        n_full: n,
-    }
-}
-
 /// The composed warp basis and every derivative order the row program's jet
 /// composes it at, at one row's entry and exit index. Each inner slice has one
 /// entry per wiggle column (`pw` long); bundling the slices keeps
@@ -1804,19 +1838,17 @@ pub(crate) struct SurvivalLsWiggleRowKernel<'a> {
     pub(crate) b_u1: [Array2<f64>; 6],
 }
 
+/// The derivatives of a row of non-positive weight. It carries no likelihood term, and every
+/// consumer reads it as a structural zero, not as an error (#4278).
+fn set_to_zeros(derivatives: &mut Vec<f64>, len: usize) {
+    derivatives.clear();
+    derivatives.resize(len, 0.0);
+}
+
 /// One parallel fold's accumulator and its reusable row-schedule buffers.
 struct SurvivalLsWiggleFold<S> {
     matrix: Array2<f64>,
     scratch: S,
-}
-
-impl<S> SurvivalLsWiggleFold<S> {
-    fn new(n_coefficients: usize, scratch: S) -> Self {
-        Self {
-            matrix: Array2::zeros((n_coefficients, n_coefficients)),
-            scratch,
-        }
-    }
 }
 
 impl<'a> SurvivalLsWiggleRowKernel<'a> {
@@ -1947,32 +1979,8 @@ impl<'a> SurvivalLsWiggleRowKernel<'a> {
     ) {
         let dimension = self.primary_dimension();
         assert_eq!(h.len(), dimension * dimension);
-        let rows: Vec<Option<(usize, Array1<f64>)>> =
-            (0..dimension).map(|ch| self.jrow(ch, row)).collect();
-        for a in 0..dimension {
-            let Some((off_a, ra)) = rows[a].as_ref() else {
-                continue;
-            };
-            for b in 0..dimension {
-                let hab = row_weight * h[a * dimension + b];
-                if hab == 0.0 {
-                    continue;
-                }
-                let Some((off_b, rb)) = rows[b].as_ref() else {
-                    continue;
-                };
-                for (ia, &va) in ra.iter().enumerate() {
-                    if va == 0.0 {
-                        continue;
-                    }
-                    let w = hab * va;
-                    let mut trow = target.row_mut(off_a + ia);
-                    for (ib, &vb) in rb.iter().enumerate() {
-                        trow[off_b + ib] += w * vb;
-                    }
-                }
-            }
-        }
+        let channels = (0..dimension).map(|ch| self.jrow(ch, row)).collect::<Vec<_>>();
+        add_channel_pullback(&channels, |a, b| row_weight * h[a * dimension + b], target);
     }
 
     /// The row's gradient and Hessian over the `KW` primaries, into
@@ -1982,16 +1990,10 @@ impl<'a> SurvivalLsWiggleRowKernel<'a> {
         row: usize,
         scratch: &mut SlsWiggleOrder2Scratch,
     ) -> Result<(), String> {
-        // A non-positive-weight row carries no likelihood term. Its derivatives
-        // are the structural zero every other consumer already returns for such
-        // a row (`RowProgram::eval`, the log-likelihood and gradient loops), not
-        // an error (#4278).
         let Some((primaries, kernel)) = self.base.row_nll_inputs_opt(row)? else {
             let kw = self.primary_dimension();
-            scratch.gradient.clear();
-            scratch.gradient.resize(kw, 0.0);
-            scratch.hessian.clear();
-            scratch.hessian.resize(kw * kw, 0.0);
+            set_to_zeros(&mut scratch.gradient, kw);
+            set_to_zeros(&mut scratch.hessian, kw * kw);
             return Ok(());
         };
         let basis = self.row_basis(row);
@@ -2008,14 +2010,9 @@ impl<'a> SurvivalLsWiggleRowKernel<'a> {
         scratch: &mut SlsWiggleThirdScratch,
     ) -> Result<(), String> {
         assert_eq!(dir.len(), self.primary_dimension());
-        // A non-positive-weight row carries no likelihood term. Its derivatives
-        // are the structural zero every other consumer already returns for such
-        // a row (`RowProgram::eval`, the log-likelihood and gradient loops), not
-        // an error (#4278).
         let Some((primaries, kernel)) = self.base.row_nll_inputs_opt(row)? else {
             let kw = self.primary_dimension();
-            scratch.third.clear();
-            scratch.third.resize(kw * kw, 0.0);
+            set_to_zeros(&mut scratch.third, kw * kw);
             return Ok(());
         };
         let basis = self.row_basis(row);
@@ -2034,14 +2031,9 @@ impl<'a> SurvivalLsWiggleRowKernel<'a> {
     ) -> Result<(), String> {
         assert_eq!(dir_u.len(), self.primary_dimension());
         assert_eq!(dir_v.len(), self.primary_dimension());
-        // A non-positive-weight row carries no likelihood term. Its derivatives
-        // are the structural zero every other consumer already returns for such
-        // a row (`RowProgram::eval`, the log-likelihood and gradient loops), not
-        // an error (#4278).
         let Some((primaries, kernel)) = self.base.row_nll_inputs_opt(row)? else {
             let kw = self.primary_dimension();
-            scratch.fourth.clear();
-            scratch.fourth.resize(kw * kw, 0.0);
+            set_to_zeros(&mut scratch.fourth, kw * kw);
             return Ok(());
         };
         let basis = self.row_basis(row);
@@ -2051,28 +2043,41 @@ impl<'a> SurvivalLsWiggleRowKernel<'a> {
         Ok(())
     }
 
-    fn hessian_dense(&self, rows: &crate::row_kernel::RowSet) -> Result<Array2<f64>, String> {
+    /// `Σ_i w_i·J_iᵀ M_i J_i` over `rows`, with `M_i` the `KW × KW` matrix that `row_matrix`
+    /// leaves in the scratch buffers.
+    fn pullback_sum<S: Send>(
+        &self,
+        rows: &crate::row_kernel::RowSet,
+        scratch: impl Fn() -> S + Send + Sync,
+        row_matrix: impl for<'s> Fn(usize, &'s mut S) -> Result<&'s [f64], String> + Send + Sync,
+    ) -> Result<Array2<f64>, String> {
         let p = self.n_coefficients();
-        rows.par_try_reduce_fold(
+        let mut fold = rows.par_try_reduce_fold(
             self.n_rows(),
-            || SurvivalLsWiggleFold::new(p, SlsWiggleOrder2Scratch::new()),
+            || SurvivalLsWiggleFold {
+                matrix: Array2::zeros((p, p)),
+                scratch: scratch(),
+            },
             |mut acc, row, weight| {
-                self.row_order2(row, &mut acc.scratch)?;
-                self.add_pullback_hessian(row, &acc.scratch.hessian, weight, &mut acc.matrix);
-                Ok(acc)
+                let matrix = row_matrix(row, &mut acc.scratch)?;
+                self.add_pullback_hessian(row, matrix, weight, &mut acc.matrix);
+                Ok::<_, String>(acc)
             },
             |mut a, b| {
                 a.matrix += &b.matrix;
                 Ok(a)
             },
-        )
-        .map(|mut fold| {
-            // The fold's `(a, b)` channel loop gives each triangle its own
-            // accumulation, so the total is symmetric only up to rounding; the
-            // consumer that eigendecomposes it declares `Mirrored`, whose band is
-            // exactly zero (gam#1561).
-            mirror_pullback_in_place(&mut fold.matrix);
-            fold.matrix
+        )?;
+        // Each triangle has its own accumulation, so the sum is symmetric only up to rounding, and
+        // the consumer that eigendecomposes it declares `Mirrored`, whose band is zero (gam#1561).
+        mirror_pullback_in_place(&mut fold.matrix);
+        Ok(fold.matrix)
+    }
+
+    fn hessian_dense(&self, rows: &crate::row_kernel::RowSet) -> Result<Array2<f64>, String> {
+        self.pullback_sum(rows, SlsWiggleOrder2Scratch::new, |row, scratch| {
+            self.row_order2(row, scratch)?;
+            Ok(scratch.hessian.as_slice())
         })
     }
 
@@ -2082,28 +2087,9 @@ impl<'a> SurvivalLsWiggleRowKernel<'a> {
         d_beta: &[f64],
     ) -> Result<Array2<f64>, String> {
         assert_eq!(d_beta.len(), self.n_coefficients());
-        let p = self.n_coefficients();
-        rows.par_try_reduce_fold(
-            self.n_rows(),
-            || SurvivalLsWiggleFold::new(p, SlsWiggleThirdScratch::new()),
-            |mut acc, row, weight| {
-                let direction = self.jacobian_action(row, d_beta);
-                self.row_third_contracted(row, &direction, &mut acc.scratch)?;
-                self.add_pullback_hessian(row, &acc.scratch.third, weight, &mut acc.matrix);
-                Ok(acc)
-            },
-            |mut a, b| {
-                a.matrix += &b.matrix;
-                Ok(a)
-            },
-        )
-        .map(|mut fold| {
-            // The fold's `(a, b)` channel loop gives each triangle its own
-            // accumulation, so the total is symmetric only up to rounding; the
-            // consumer that eigendecomposes it declares `Mirrored`, whose band is
-            // exactly zero (gam#1561).
-            mirror_pullback_in_place(&mut fold.matrix);
-            fold.matrix
+        self.pullback_sum(rows, SlsWiggleThirdScratch::new, |row, scratch| {
+            self.row_third_contracted(row, &self.jacobian_action(row, d_beta), scratch)?;
+            Ok(scratch.third.as_slice())
         })
     }
 
@@ -2115,29 +2101,11 @@ impl<'a> SurvivalLsWiggleRowKernel<'a> {
     ) -> Result<Array2<f64>, String> {
         assert_eq!(d_beta_u.len(), self.n_coefficients());
         assert_eq!(d_beta_v.len(), self.n_coefficients());
-        let p = self.n_coefficients();
-        rows.par_try_reduce_fold(
-            self.n_rows(),
-            || SurvivalLsWiggleFold::new(p, SlsWiggleFourthScratch::new()),
-            |mut acc, row, weight| {
-                let direction_u = self.jacobian_action(row, d_beta_u);
-                let direction_v = self.jacobian_action(row, d_beta_v);
-                self.row_fourth_contracted(row, &direction_u, &direction_v, &mut acc.scratch)?;
-                self.add_pullback_hessian(row, &acc.scratch.fourth, weight, &mut acc.matrix);
-                Ok(acc)
-            },
-            |mut a, b| {
-                a.matrix += &b.matrix;
-                Ok(a)
-            },
-        )
-        .map(|mut fold| {
-            // The fold's `(a, b)` channel loop gives each triangle its own
-            // accumulation, so the total is symmetric only up to rounding; the
-            // consumer that eigendecomposes it declares `Mirrored`, whose band is
-            // exactly zero (gam#1561).
-            mirror_pullback_in_place(&mut fold.matrix);
-            fold.matrix
+        self.pullback_sum(rows, SlsWiggleFourthScratch::new, |row, scratch| {
+            let direction_u = self.jacobian_action(row, d_beta_u);
+            let direction_v = self.jacobian_action(row, d_beta_v);
+            self.row_fourth_contracted(row, &direction_u, &direction_v, scratch)?;
+            Ok(scratch.fourth.as_slice())
         })
     }
 }
@@ -2188,16 +2156,8 @@ pub(crate) fn survival_ls_wiggle_second_directional_derivative_dense(
     kernel.second_directional_derivative_dense(rows, d_beta_u, d_beta_v)
 }
 
-/// Extract the unit-axis primary direction `J·e_a` from the per-row channel
-/// cache. For the canonical axis `e_a` (a unit vector at global coefficient `a`)
-/// the survival-LS Jacobian action collapses to: channel `c` carries
-/// `design_row_c[a − offset_c]` when `a` lies in channel `c`'s coefficient block,
-/// and `0` otherwise. This is `to_bits`-identical to
-/// [`SurvivalLsRowKernel::jacobian_action`]`(row, e_a)`: that path forms each
-/// channel as `design_row · e_a_block`, a dot product whose only surviving term
-/// is `design_row[a − offset]·1.0`, with every other summand `·0.0` (and
-/// `x + 0.0 == x`, `x·1.0 == x` exactly for finite `x`). Reading the entry
-/// directly avoids the per-axis dot product entirely.
+/// `J·e_a` for the unit vector at coefficient `a`, read from the row's channel rows: the same bits as
+/// [`SurvivalLsRowKernel::jacobian_action`] on `e_a`, without its dot products.
 #[inline]
 fn axis_direction_from_channel_cache(
     chans: &[Option<(usize, Array1<f64>)>],
@@ -2219,24 +2179,10 @@ fn axis_direction_from_channel_cache(
 /// [`gam_linalg::roundoff::SymmetricAssembly::Mirrored`] requires of the matrix
 /// that declares it (gam#1561, gam#3090).
 ///
-/// `add_pullback_hessian` accumulates entry `(i, j)` and entry `(j, i)` in
-/// SEPARATE passes of its `(a, b)` channel loop. `JᵀHJ` is symmetric in exact
-/// arithmetic, but the two passes take the same multiset of products in
-/// different orders and associate them differently — `(h_ab·J_a[i])·J_b[j]`
-/// against `(h_ba·J_b[j])·J_a[i]` — and IEEE multiplication and addition are
-/// commutative without being associative. Wherever two channels share a
-/// coefficient block, which this lowering does by construction (three channels
-/// per block, plus the wiggle), the two triangles then differ in their last
-/// bits. That is the mechanism gam#1561 removed from the packed `DenseFull`
-/// assembly by contributing `product + product.t()` as one quantity; this route
-/// does not go through that assembly and carried it still.
-///
-/// `(M + Mᵀ)/2` is one of the constructions `Mirrored` names, and this writes
-/// the one computed average into both entries, so the result is bitwise
-/// symmetric whatever order the fold combined its chunks in. It is also no less
-/// accurate than either triangle alone: the two are independent roundings of one
-/// real number, and their average is at least as close to it as the worse of
-/// them. The diagonal is untouched — it has no pair to reconcile.
+/// `add_pullback_hessian` accumulates entry `(i, j)` and entry `(j, i)` in separate passes of its
+/// channel loop: the same products, associated and ordered differently, so wherever two channels
+/// share a coefficient block the two triangles differ in their last bits. Both get their average,
+/// which is at least as close to the exact value as the worse of them.
 pub(crate) fn mirror_pullback_in_place(matrix: &mut Array2<f64>) {
     let p = matrix.nrows();
     for i in 0..p {
@@ -2248,42 +2194,33 @@ pub(crate) fn mirror_pullback_in_place(matrix: &mut Array2<f64>) {
     }
 }
 
-/// Accumulate `Σ_{x,y} (w·t[x][y]) · (row_x ⊗ row_y)` into the dense `p×p`
-/// `target` using the per-row channel cache, with the float operations in the
-/// EXACT order [`SurvivalLsRowKernel::add_pullback_hessian`] uses (outer `x`,
-/// inner `y`, then `ia`, `ib`; `hab·va` formed before `·vb`). The weight is
-/// folded as `hab = w·t[x][y]`, which is `to_bits`-identical to both branches of
-/// the generic per-axis reducer: the unit-weight branch passes `t` unscaled
-/// (`hab = 1.0·t[x][y] == t[x][y]`) and the Horvitz–Thompson branch first builds
-/// `scaled[x][y] = w·t[x][y]` (`1.0·x == x`, `w·0.0 == ±0.0 == 0.0` so the
-/// `hab == 0.0` skip fires identically).
+/// Adds `Jᵀ h J` of one row to `target`: `Σ_{a,b} h(a, b)·(row_a ⊗ row_b)` over the row's channels.
 #[inline]
-fn pullback_from_channel_cache(
-    chans: &[Option<(usize, Array1<f64>)>],
-    t: &[[f64; SLS_ROW_K]; SLS_ROW_K],
-    w: f64,
+fn add_channel_pullback(
+    channels: &[Option<(usize, Array1<f64>)>],
+    h: impl Fn(usize, usize) -> f64,
     target: &mut Array2<f64>,
 ) {
-    for x in 0..SLS_ROW_K {
-        let Some((off_a, ra)) = chans[x].as_ref() else {
+    for (a, channel_a) in channels.iter().enumerate() {
+        let Some((offset_a, row_a)) = channel_a.as_ref() else {
             continue;
         };
-        for y in 0..SLS_ROW_K {
-            let hab = w * t[x][y];
+        for (b, channel_b) in channels.iter().enumerate() {
+            let hab = h(a, b);
             if hab == 0.0 {
                 continue;
             }
-            let Some((off_b, rb)) = chans[y].as_ref() else {
+            let Some((offset_b, row_b)) = channel_b.as_ref() else {
                 continue;
             };
-            for (ia, &va) in ra.iter().enumerate() {
+            for (ia, &va) in row_a.iter().enumerate() {
                 if va == 0.0 {
                     continue;
                 }
-                let wv = hab * va;
-                let mut trow = target.row_mut(off_a + ia);
-                for (ib, &vb) in rb.iter().enumerate() {
-                    trow[off_b + ib] += wv * vb;
+                let scaled = hab * va;
+                let mut target_row = target.row_mut(offset_a + ia);
+                for (ib, &vb) in row_b.iter().enumerate() {
+                    target_row[offset_b + ib] += scaled * vb;
                 }
             }
         }
@@ -2452,64 +2389,10 @@ impl crate::row_kernel::RowKernel<SLS_ROW_K> for SurvivalLsRowKernel<'_> {
         h: &[[f64; SLS_ROW_K]; SLS_ROW_K],
         target: &mut Array2<f64>,
     ) {
-        // Materialize each channel's dense block row once, then accumulate
-        // h[a][b]·(row_a ⊗ row_b) into the (block_a, block_b) sub-block.
-        let rows: Vec<Option<(usize, Array1<f64>)>> = (0..SLS_ROW_K)
-            .map(|ch| self.channel_block(ch).zip(self.channel_row(ch, row)))
-            .collect();
-        for a in 0..SLS_ROW_K {
-            let Some((ba, ra)) = rows[a].as_ref() else {
-                continue;
-            };
-            let off_a = self.offsets[*ba];
-            for b in 0..SLS_ROW_K {
-                let hab = h[a][b];
-                if hab == 0.0 {
-                    continue;
-                }
-                let Some((bb, rb)) = rows[b].as_ref() else {
-                    continue;
-                };
-                let off_b = self.offsets[*bb];
-                for (ia, &va) in ra.iter().enumerate() {
-                    if va == 0.0 {
-                        continue;
-                    }
-                    let w = hab * va;
-                    let mut trow = target.row_mut(off_a + ia);
-                    for (ib, &vb) in rb.iter().enumerate() {
-                        trow[off_b + ib] += w * vb;
-                    }
-                }
-            }
-        }
+        add_channel_pullback(&self.cached_channel_rows(row), |a, b| h[a][b], target);
     }
 
-    /// Batched all-axes first directional derivative with each row's primary
-    /// values and outer derivative plan built ONCE and reused across every
-    /// swept axis.
-    ///
-    /// The generic per-axis dispatcher computes the `p` matrices `{∂H/∂β[e_a]}`
-    /// by running `p` independent single-direction sweeps. Each sweep, for each
-    /// row, calls `row_third_contracted` → `row_nll_inputs_opt` →
-    /// `exact_row_kernel_rescaled`, the special-function-heavy derivative ladder
-    /// (`exp` / `log` / log-Φ derivatives). That ladder is INDEPENDENT of the
-    /// swept axis, so the per-axis path rebuilds it `p` times per row — the
-    /// dominant cost of the inner-Newton Jeffreys term and the outer-REML
-    /// Jeffreys `H_Φ` drift, which probe this every joint evaluation. Here each
-    /// row's primary values, plan and channel rows are materialized a single
-    /// time, then every axis closes with the generated third contraction and the
-    /// cached pullback.
-    ///
-    /// **Correctness contract.** Output `a` equals, bit-for-bit, the generic
-    /// per-axis `row_kernel_directional_derivative(self, rows, e_a)`: the unit-axis
-    /// direction read from the channel cache (`axis_direction_from_channel_cache`),
-    /// the `sls_row_third_generated_with_plan` contraction the per-row hook
-    /// reaches through `sls_row_third_generated`, the same Horvitz–Thompson row
-    /// weight and pullback order, and the reduction of
-    /// `RowSet::par_reduce_fold` over the row set's walk positions. A row
-    /// without an exact kernel (non-positive weight) is the per-row hook's
-    /// all-zero matrix, whose pullback adds nothing. Every `RowSet` is handled.
+    /// `{∂H/∂β[e_a]}` for every axis `a`, the generated third contraction per axis.
     fn directional_derivative_all_axes_dense_override(
         &self,
         rows: &crate::row_kernel::RowSet,
@@ -2522,70 +2405,14 @@ impl crate::row_kernel::RowKernel<SLS_ROW_K> for SurvivalLsRowKernel<'_> {
                 self.n_coefficients(),
             )));
         }
-        Some((|| {
-            let m = rows.walk_len(gam_math::jet_tower::RowProgram::n_rows(self));
-            // Per walk position, shared by every axis: the primary values and outer derivative plan.
-            let fixed: Vec<Option<([f64; SLS_ROW_K], SlsOuterPlan<5>)>> = (0..m)
-                .into_par_iter()
-                .map(|position| {
-                    Ok(self
-                        .row_nll_inputs_opt(rows.row_at(position).0)?
-                        .map(|(primary, kernel)| (primary, sls_outer_plan::<5>(&kernel))))
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            let chans: Vec<Vec<Option<(usize, Array1<f64>)>>> = (0..m)
-                .into_par_iter()
-                .map(|position| self.cached_channel_rows(rows.row_at(position).0))
-                .collect();
-            // `RowSet::All` over the walk positions reduces in the tiles and order `rows` itself
-            // would, which the bit-for-bit contract needs.
-            Ok((0..p)
-                .into_par_iter()
-                .map(|a| {
-                    gam_problem::with_nested_parallel(|| {
-                        crate::row_kernel::RowSet::All.par_reduce_fold(
-                            m,
-                            || Array2::<f64>::zeros((p, p)),
-                            |mut acc, position, _| {
-                                let Some((primary, plan)) = fixed[position].as_ref() else {
-                                    return acc;
-                                };
-                                let weight = rows.row_at(position).1;
-                                let direction =
-                                    axis_direction_from_channel_cache(&chans[position], a);
-                                let third =
-                                    sls_row_third_generated_with_plan(primary, plan, &direction);
-                                pullback_from_channel_cache(&chans[position], &third, weight, &mut acc);
-                                acc
-                            },
-                            |left, right| left + right,
-                        )
-                    })
-                })
-                .collect())
-        })())
+        Some(self.pullback_every_axis(
+            rows,
+            |_| (),
+            |primary, plan, (), axis| sls_row_third_generated_with_plan(primary, plan, axis),
+        ))
     }
 
-    /// Batched all-axes SECOND directional derivative `{H²dot[u, e_a]}_{a=0..p}`: the
-    /// outer-REML Jeffreys `H_Φ` drift's all-axes object, and the second-order sibling of
-    /// the override above.
-    ///
-    /// The generic per-axis fall-back runs `p` full-data sweeps, and each `(row, axis)`
-    /// pair rebuilds the row's exact kernel (`row_nll_inputs_opt`: exp / log / log-Φ
-    /// ladders) and its outer derivative plan, re-materializes the nine channel rows, and
-    /// projects the fixed direction `u`. Only the axis direction depends on the axis. Each
-    /// row's primary values and plan, its channel rows and `J·u` are therefore built once,
-    /// and every axis closes with the generated fourth contraction and the cached pullback.
-    ///
-    /// **Correctness contract.** Output `a` equals, bit-for-bit, the generic per-axis
-    /// `row_kernel_second_directional_derivative(self, rows, u, e_a)`. Both use the same
-    /// `jacobian_action` for `u`, the unit-axis direction read from the channel cache
-    /// (`axis_direction_from_channel_cache`, as the override above does), the
-    /// `sls_row_fourth_generated_with_plan` contraction the per-row hook reaches through
-    /// `sls_row_fourth_generated`, the same Horvitz–Thompson row weight and pullback order,
-    /// and the reduction of `RowSet::par_reduce_fold` over the row set's
-    /// walk positions. A row without an exact kernel (non-positive weight) is the per-row
-    /// hook's all-zero matrix, whose pullback adds nothing. Every `RowSet` is handled.
+    /// `{H²dot[u, e_a]}` for every axis `a`, the generated fourth contraction per axis.
     fn second_directional_derivative_all_axes_dense_override(
         &self,
         rows: &crate::row_kernel::RowSet,
@@ -2599,68 +2426,13 @@ impl crate::row_kernel::RowKernel<SLS_ROW_K> for SurvivalLsRowKernel<'_> {
                 d_beta_u.len(),
             )));
         }
-        Some((|| {
-            crate::row_kernel::RowKernel::<SLS_ROW_K>::warm_up_directional_caches(
-                self,
-                gam_problem::EvalMode::ValueGradientHessian,
-            )?;
-            let m = rows.walk_len(gam_math::jet_tower::RowProgram::n_rows(self));
-            // Per walk position, shared by every axis: the primary values and outer derivative
-            // plan, and the fixed direction's primary projection `J·u`.
-            let fixed: Vec<Option<([f64; SLS_ROW_K], SlsOuterPlan<5>, [f64; SLS_ROW_K])>> = (0..m)
-                .into_par_iter()
-                .map(|position| {
-                    let row = rows.row_at(position).0;
-                    Ok(self.row_nll_inputs_opt(row)?.map(|(primary, kernel)| {
-                        (
-                            primary,
-                            sls_outer_plan::<5>(&kernel),
-                            crate::row_kernel::RowKernel::<SLS_ROW_K>::jacobian_action(
-                                self, row, d_beta_u,
-                            ),
-                        )
-                    }))
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            let chans: Vec<Vec<Option<(usize, Array1<f64>)>>> = (0..m)
-                .into_par_iter()
-                .map(|position| self.cached_channel_rows(rows.row_at(position).0))
-                .collect();
-            Ok((0..p)
-                .into_par_iter()
-                .map(|a| {
-                    gam_problem::with_nested_parallel(|| {
-                        crate::row_kernel::RowSet::All.par_reduce_fold(
-                            m,
-                            || Array2::<f64>::zeros((p, p)),
-                            |mut acc, position, _| {
-                                let Some((primary, plan, direction_u)) = fixed[position].as_ref()
-                                else {
-                                    return acc;
-                                };
-                                let weight = rows.row_at(position).1;
-                                let direction_a =
-                                    axis_direction_from_channel_cache(&chans[position], a);
-                                let fourth = sls_row_fourth_generated_with_plan(
-                                    primary,
-                                    plan,
-                                    direction_u,
-                                    &direction_a,
-                                );
-                                pullback_from_channel_cache(
-                                    &chans[position],
-                                    &fourth,
-                                    weight,
-                                    &mut acc,
-                                );
-                                acc
-                            },
-                            |left, right| left + right,
-                        )
-                    })
-                })
-                .collect())
-        })())
+        Some(self.pullback_every_axis(
+            rows,
+            |row| self.jacobian_action(row, d_beta_u),
+            |primary, plan, direction_u, axis| {
+                sls_row_fourth_generated_with_plan(primary, plan, direction_u, axis)
+            },
+        ))
     }
 }
 
@@ -2768,32 +2540,6 @@ enum SlsPairRowCoefficients<'a> {
     HessianDirectional(&'a [f64]),
 }
 
-/// The rows a packed pair lowering sums, each with the weight it carries: every
-/// row, scaled by an HT mask when one is given, or a Horvitz-Thompson row set's
-/// own rows and weights. Only the rows it lists are evaluated and closed.
-#[derive(Clone, Copy)]
-enum SlsLoweringRows<'a> {
-    All(Option<&'a Array1<f64>>),
-    Listed(&'a [crate::outer_subsample::WeightedOuterRow]),
-}
-
-impl SlsLoweringRows<'_> {
-    fn len(&self, n: usize) -> usize {
-        match self {
-            Self::All(_) => n,
-            Self::Listed(rows) => rows.len(),
-        }
-    }
-
-    /// The data row and weight of the lowering's `k`-th row.
-    fn row(&self, k: usize) -> (usize, Option<f64>) {
-        match self {
-            Self::All(mask) => (k, mask.map(|mask| mask[k])),
-            Self::Listed(rows) => (rows[k].index, Some(rows[k].weight)),
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 struct SlsHessianPairGroup {
     left_channel: usize,
@@ -2858,26 +2604,11 @@ impl SurvivalLocationScaleFamily {
     pub(crate) const BLOCK_LINK_WIGGLE: usize = 3;
     pub(crate) const EVALUATE_PARALLEL_ROW_THRESHOLD: usize = 1024;
 
-    /// First directional derivatives require third qdot map derivatives when
-    /// threshold/log-sigma derivative designs are present.
+    /// Whether [`SurvivalLsRowKernel`] carries this family's directional derivatives.
     #[inline]
     pub(crate) fn row_kernel_directional_supported(&self) -> bool {
-        // #932: the directional path no longer builds the dense `Tower4<9>`. The
-        // contracted third/fourth (`row_third_contracted` / `row_fourth_contracted`)
-        // now evaluate the SAME single-sourced row NLL (`sls_row_nll`) through the
-        // PACKED directional scalars `OneSeed<9>` (1.46 KiB) / `TwoSeed<9>`
-        // (2.8 KiB) — the nilpotent ε/δ fold the contraction direction INTO the
-        // differentiation, so only the contracted K×K matrix is carried, never the
-        // full fourth-order tensor. That removes the ~50 KiB per-row tower whose
-        // by-value copies overflowed the stack / timed out the fit (the exact
-        // representation objection this gate was waiting on; module note in
-        // `jet_scalar`). The packed contractions are bit-identical to the dense
-        // `row_nll_tower(row)?.{third,fourth}_contracted(...)` (the
-        // `survival_ls_packed_directional_matches_dense_tower_932` oracle pins this
-        // ≤ 1e-9). Link-wiggle remains a separate runtime-width lowering
-        // (`row_kernel_supported` gates on `x_link_wiggle.is_none()`):
-        // [`SurvivalLsWiggleRowKernel`] evaluates the same row NLL with dynamic
-        // packed jets because its beta-dependent Jacobian width is not const.
+        // The link wiggle's Jacobian depends on β and has a runtime width; its rows belong to
+        // [`SurvivalLsWiggleRowKernel`].
         self.x_link_wiggle.is_none()
     }
 
@@ -2902,31 +2633,17 @@ impl SurvivalLocationScaleFamily {
     /// derivative designs remove their pairs. Thus the 24 structural pairs
     /// become 12 cross products for invariant threshold/scale designs, 18 when
     /// one block is fully time-varying, and 24 when both are. Per-row coefficients
-    /// live in one slot-major `groups × n` buffer. An HT mask, when present, is
-    /// multiplied into each final grouped row coefficient exactly once.
+    /// live in one slot-major `groups × n` buffer.
     pub(crate) fn survival_ls_coefficient_hessian(
         &self,
         dynamic: &SurvivalDynamicGeometry,
         deriv_log_scale: f64,
-        row_mask: Option<&Array1<f64>>,
         target: SlsCoefficientHessianTarget,
     ) -> Result<SlsCoefficientHessian, String> {
-        if let Some(mask) = row_mask
-            && mask.len() != self.n
-        {
-            return Err(SurvivalLocationScaleError::DimensionMismatch {
-                reason: format!(
-                    "survival-LS coefficient Hessian mask length {} != row count {}",
-                    mask.len(),
-                    self.n
-                ),
-            }
-            .into());
-        }
         self.survival_ls_packed_pair_lowering(
             dynamic,
             deriv_log_scale,
-            SlsLoweringRows::All(row_mask),
+            &crate::row_kernel::RowSet::All,
             target,
             SlsPairRowCoefficients::Hessian,
         )
@@ -2952,22 +2669,18 @@ impl SurvivalLocationScaleFamily {
         rows: &crate::row_kernel::RowSet,
         d_beta: &[f64],
     ) -> Result<Array2<f64>, String> {
-        let rows = match rows {
-            crate::row_kernel::RowSet::All => SlsLoweringRows::All(None),
-            crate::row_kernel::RowSet::Subsample { rows, n_full } => {
-                if *n_full != self.n || rows.iter().any(|row| row.index >= self.n) {
-                    return Err(SurvivalLocationScaleError::DimensionMismatch {
-                        reason: format!(
-                            "survival-LS Hessian directional derivative: a row set over \
-                             {n_full} rows for a family of {}",
-                            self.n
-                        ),
-                    }
-                    .into());
-                }
-                SlsLoweringRows::Listed(rows)
+        if let crate::row_kernel::RowSet::Subsample { rows, n_full } = rows
+            && (*n_full != self.n || rows.iter().any(|row| row.index >= self.n))
+        {
+            return Err(SurvivalLocationScaleError::DimensionMismatch {
+                reason: format!(
+                    "survival-LS Hessian directional derivative: a row set over {n_full} rows \
+                     for a family of {}",
+                    self.n
+                ),
             }
-        };
+            .into());
+        }
         self.survival_ls_packed_pair_lowering(
             dynamic,
             deriv_log_scale,
@@ -2982,7 +2695,7 @@ impl SurvivalLocationScaleFamily {
         &self,
         dynamic: &SurvivalDynamicGeometry,
         deriv_log_scale: f64,
-        rows: SlsLoweringRows<'_>,
+        rows: &crate::row_kernel::RowSet,
         target: SlsCoefficientHessianTarget,
         row_coefficients: SlsPairRowCoefficients<'_>,
     ) -> Result<SlsCoefficientHessian, String> {
@@ -3102,10 +2815,10 @@ impl SurvivalLocationScaleFamily {
                 Some(std::array::from_fn::<_, SLS_ROW_K, _>(|channel| {
                     let d = d_beta.slice(s![offsets[channel / 3]..offsets[channel / 3 + 1]]);
                     designs[channel].map(|x| match rows {
-                        SlsLoweringRows::All(_) => x.dot(&d),
-                        SlsLoweringRows::Listed(listed) => Array1::from_shape_fn(listed.len(), |k| {
-                            x.row(listed[k].index).dot(&d)
-                        }),
+                        crate::row_kernel::RowSet::All => x.dot(&d),
+                        crate::row_kernel::RowSet::Subsample { rows, .. } => {
+                            Array1::from_shape_fn(rows.len(), |k| x.row(rows[k].index).dot(&d))
+                        }
                     })
                 }))
             }
@@ -3120,8 +2833,8 @@ impl SurvivalLocationScaleFamily {
         // amplifies back to a moderate O(1e149) information. The merged
         // coefficient is recomputed cancellation-free in the per-row loop below;
         // every non-far-tail row keeps the naive fold (moderate-regime bitwise).
-        // Weighted by the family weight only — the HT mask is applied uniformly
-        // inside the loop, exactly as it is to the compiled coefficients.
+        // Weighted by the family weight only: the row set's weight multiplies the
+        // finished coefficient below.
         let mut paired_s1 = Array1::<f64>::zeros(self.n);
         let mut paired_s2 = Array1::<f64>::zeros(self.n);
         let mut use_paired = vec![false; self.n];
@@ -3150,14 +2863,14 @@ impl SurvivalLocationScaleFamily {
             }
         }
 
-        let row_count = rows.len(self.n);
+        let row_count = rows.walk_len(self.n);
         let mut slots = Array2::<f64>::zeros((groups.len(), row_count));
         slots
             .axis_iter_mut(Axis(1))
             .into_par_iter()
             .enumerate()
             .try_for_each(|(k, mut row_slots)| -> Result<(), String> {
-                let (row, weight) = rows.row(k);
+                let (row, weight) = rows.row_at(k);
                 let (coefficients, entry_stack) = match channel_directions.as_ref() {
                     None => match kernel.row_nll_inputs_opt(row)? {
                         Some((primary, exact)) => (
@@ -3219,11 +2932,7 @@ impl SurvivalLocationScaleFamily {
                     }
                     // A zero-weight row contributes exactly 0, whatever its
                     // curvature: `0 * inf` must not become a NaN weight.
-                    row_slots[slot] = match weight {
-                        Some(weight) if weight == 0.0 => 0.0,
-                        Some(weight) => coefficient * weight,
-                        None => coefficient,
-                    };
+                    row_slots[slot] = if weight == 0.0 { 0.0 } else { coefficient * weight };
                 }
                 Ok(())
             })?;
@@ -3244,9 +2953,9 @@ impl SurvivalLocationScaleFamily {
         // Each group closes over the lowering's own design rows: a listed row set
         // gathers its rows, and every row of the full data is the design itself.
         let gathered = match rows {
-            SlsLoweringRows::All(_) => None,
-            SlsLoweringRows::Listed(listed) => {
-                let index = listed.iter().map(|row| row.index).collect::<Vec<_>>();
+            crate::row_kernel::RowSet::All => None,
+            crate::row_kernel::RowSet::Subsample { rows, .. } => {
+                let index = rows.iter().map(|row| row.index).collect::<Vec<_>>();
                 Some(designs.map(|design| design.map(|x| x.select(Axis(0), &index))))
             }
         };
@@ -3255,45 +2964,38 @@ impl SurvivalLocationScaleFamily {
             Some(gathered) => std::array::from_fn(|channel| gathered[channel].as_ref()),
         };
 
-        let selected = groups
-            .iter()
+        let products = groups
+            .par_iter()
             .enumerate()
-            .filter(|(_, group)| {
-                target == SlsCoefficientHessianTarget::DenseFull
-                    || group.left_channel / 3 == group.right_channel / 3
-            })
-            .collect::<Vec<_>>();
-        let products = selected
-            .into_par_iter()
             .map(|(slot, group)| {
                 let left =
                     closing[group.left_channel].expect("active survival-LS pair has a left design");
                 let right = closing[group.right_channel]
                     .expect("active survival-LS pair has a right design");
                 let weights = slots.row(slot).to_owned();
-                // A same-channel group is `Xᵀ·diag(w)·X` with ONE design on
-                // both sides, and it must come back bitwise symmetric, because
-                // `aft_absolute_newton_direction` declares
-                // `SymmetricAssembly::Mirrored` and that band is exactly zero.
-                // The general crossprod does not deliver that: handed the same
-                // matrix twice it is still a general GEMM, and `(i, j)` and
-                // `(j, i)` are separate accumulations a blocked kernel may sum
-                // in different orders. b258f0090d removed the group-ORDER
-                // asymmetry and this is the remaining source, one ulp of it, at
-                // index (1, 0) in all eight tests that carried the refusal at
-                // `4057627f4b` (gam#1561).
-                if group.left_channel == group.right_channel {
-                    weighted_selfcrossprod_dense_mirrored(left, &weights, faer::Par::Seq)
-                        .map(|product| (group, product))
+                // Each block must come back bitwise symmetric: `aft_absolute_newton_direction`
+                // declares it `SymmetricAssembly::Mirrored`, whose band is exactly zero, and the
+                // eigendecomposition refuses anything else (gam#1561). A general product of a
+                // matrix with itself sums `(i, j)` and `(j, i)` in different orders, so one
+                // channel with itself takes the mirrored product. Two channels of one block add
+                // `product + productᵀ` as ONE rounded value: added one after the other into the
+                // same slice, the two triangles take the same terms in different orders.
+                let product = if group.left_channel == group.right_channel {
+                    weighted_selfcrossprod_dense_mirrored(left, &weights, faer::Par::Seq)?
                 } else {
                     weighted_crossprod_dense_with_parallelism(
                         left,
                         &weights,
                         right,
                         faer::Par::Seq,
-                    )
-                    .map(|product| (group, product))
-                }
+                    )?
+                };
+                let within_block = group.left_channel / 3 == group.right_channel / 3;
+                Ok(if within_block && group.left_channel != group.right_channel {
+                    (group, &product + &product.t())
+                } else {
+                    (group, product)
+                })
             })
             .collect::<Result<Vec<_>, String>>()?;
 
@@ -3305,48 +3007,13 @@ impl SurvivalLocationScaleFamily {
                     let right_block = group.right_channel / 3;
                     let (left_start, left_end) = (offsets[left_block], offsets[left_block + 1]);
                     let (right_start, right_end) = (offsets[right_block], offsets[right_block + 1]);
-                    // ONE rounded value per off-diagonal pair, so each block is
-                    // bitwise symmetric and `SymmetricAssembly::Mirrored` — the
-                    // declaration `aft_absolute_newton_direction` enters
-                    // `strict_symmetric_eigh` with — is true of the result.
-                    //
-                    // Adding `product` and then `product.t()` into the SAME slice
-                    // did not do that once two cross-channel groups shared a
-                    // block. Entry `(i, j)` accumulated `P1ᵢⱼ, P1ⱼᵢ, P2ᵢⱼ, P2ⱼᵢ`
-                    // and entry `(j, i)` accumulated `P1ⱼᵢ, P1ᵢⱼ, P2ⱼᵢ, P2ᵢⱼ`:
-                    // the same multiset in a different ORDER. IEEE addition is
-                    // commutative, so the first pair still agreed bitwise, but it
-                    // is not associative, so `(s + a) + b ≠ (s + b) + a` from the
-                    // second group on. On the lognormal-AFT interaction fit that
-                    // left `H[2,1] = 5.272420286106774` against
-                    // `H[1,2] = 5.272420286106773`, a defect of 8.882e-16 against
-                    // a Mirrored band of exactly zero, and the eigendecomposition
-                    // refused the matrix (gam#1561).
-                    //
-                    // A cross-BLOCK group already wrote one value per pair: it
-                    // adds `product` to `(L, R)` and `product.t()` to `(R, L)`, so
-                    // both triangles take the same summands in the same order.
-                    // Only the within-block cross-channel group interleaved two
-                    // orders into one slice, and it now adds `product +
-                    // product.t()` as ONE quantity: `Mᵢⱼ` and `Mⱼᵢ` are the same
-                    // rounded sum by commutativity, and the two triangles then
-                    // accumulate one identical sequence. The total is unchanged.
+                    dense
+                        .slice_mut(s![left_start..left_end, right_start..right_end])
+                        .scaled_add(1.0, &product);
                     if left_block != right_block {
-                        dense
-                            .slice_mut(s![left_start..left_end, right_start..right_end])
-                            .scaled_add(1.0, &product);
                         dense
                             .slice_mut(s![right_start..right_end, left_start..left_end])
                             .scaled_add(1.0, &product.t());
-                    } else if group.left_channel != group.right_channel {
-                        let mirrored = &product + &product.t();
-                        dense
-                            .slice_mut(s![left_start..left_end, right_start..right_end])
-                            .scaled_add(1.0, &mirrored);
-                    } else {
-                        dense
-                            .slice_mut(s![left_start..left_end, right_start..right_end])
-                            .scaled_add(1.0, &product);
                     }
                 }
                 Ok(SlsCoefficientHessian::DenseFull(dense))
@@ -3361,18 +3028,7 @@ impl SurvivalLocationScaleFamily {
                     })
                     .collect::<Vec<_>>();
                 for (group, product) in products {
-                    let block = group.left_channel / 3;
-                    // Same rule as the `DenseFull` arm above: a cross-channel
-                    // group contributes `product + product.t()` as ONE quantity,
-                    // so the block's two triangles accumulate one identical
-                    // sequence and the block is bitwise symmetric whatever the
-                    // group order. The total is unchanged.
-                    if group.left_channel != group.right_channel {
-                        let mirrored = &product + &product.t();
-                        blocks[block].scaled_add(1.0, &mirrored);
-                    } else {
-                        blocks[block].scaled_add(1.0, &product);
-                    }
+                    blocks[group.left_channel / 3].scaled_add(1.0, &product);
                 }
                 Ok(SlsCoefficientHessian::BlockDiagonal(blocks))
             }

@@ -1343,7 +1343,6 @@ dependencies = [
  "serde_json",
  "smallvec",
  "statrs",
- "wide 1.5.0",
 ]
 
 [[package]]

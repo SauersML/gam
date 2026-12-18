@@ -787,7 +787,7 @@ impl std::fmt::Display for CurvatureEvidence {
 
 /// What second-order admissibility a certificate can claim (#2578). `Unevaluated` is the
 /// absence of evidence: it does not refuse, because a route with no analytic Hessian
-/// (EFS/fixed-point, the support-sparse grouped-LAML lane) is legitimate, but a consumer that
+/// (the support-sparse grouped-LAML lane) is legitimate, but a consumer that
 /// needs a second-order guarantee can tell it from `Admissible`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CurvatureAdmissibility {
@@ -2137,123 +2137,25 @@ pub struct FitArtifacts {
     #[serde(default, skip_serializing, skip_deserializing)]
     pub improper_penalty_null_posterior:
         Option<gam_problem::jeffreys_arming::JeffreysArmingEvidence>,
-    /// Set when this fit could have published a coefficient covariance and
-    /// deliberately did not (gam#2718). `None` is the ordinary case and carries
-    /// NO claim either way: a covariance may be present, or absent because it
-    /// was never requested. `Some` is a positive statement that one was
-    /// withheld, with the reason attached — see [`CovarianceDeclined`].
+    /// Why this fit withheld a coefficient covariance it could have published (gam#2718), see
+    /// [`CovarianceDeclined`]. `None` makes no claim: a covariance may be there, or absent because
+    /// nobody asked for it. Serialized, because whoever reads a saved model's standard errors would
+    /// otherwise misread the absence.
     ///
-    /// Serialized, because the reason has to survive to a consumer reading a
-    /// saved model's standard errors; that consumer is exactly the one who
-    /// would otherwise misread the absence.
+    /// Nothing forces a consumer to read this field. That is safe as long as every consumer of
+    /// `covariance_conditional` and of the `beta_covariance` and `beta_standard_errors` accessors
+    /// passes an absence on. One that puts a zero or an identity in its place would need the
+    /// `Option` to become an enum. [`UnifiedFitResult::beta_covariance_corrected`] returns `Vb` for
+    /// `Vp` only without smoothing coordinates, where the two are equal.
     ///
-    /// # This channel is ADVISORY, and that is only safe because absence is honest
+    /// What is withheld can still be computed: [`UnifiedFitResult::penalized_hessian`] stays,
+    /// because degrees of freedom, whitening and prediction read it, and `φ·H⁻¹` is the covariance
+    /// that leaves the first-stage uncertainty out and is too narrow. It is only never shipped
+    /// under the name of the corrected one. Implementing that correction (gam#2484) ends the
+    /// withholding.
     ///
-    /// Nothing in the type system forces a consumer to read this field.
-    /// `covariance_conditional` is an `Option` whose `None` was already a
-    /// common, benign value long before this existed (the exact-interpolation
-    /// Gaussian boundary, saved models reconstructed without inference, any fit
-    /// that declined it), so a consumer looking only there still cannot tell
-    /// "never computed" from "computed and withheld". Making that distinction
-    /// structural would mean replacing the `Option` with a three-state enum
-    /// across ~185 references in 52 files.
-    ///
-    /// That was not done, and the reason it is safe not to have done it is a
-    /// MEASURED property rather than an assumption: **no consumer substitutes a
-    /// value for an absent covariance.** Every production read propagates the
-    /// absence — `.as_ref().map(..)`, `.filter(..)?`, `.and_then(..)`, `.clone()`
-    /// into another `Option`, or an outright `Err`. None defaults to a zero
-    /// matrix, an identity, or a zero standard error. Checked over
-    /// `covariance_conditional` (185 occurrences) and the paired
-    /// `beta_covariance` / `beta_standard_errors` /
-    /// `beta_covariance_corrected` / `beta_standard_errors_corrected` (114
-    /// production reads).
-    ///
-    /// The single fallback in the tree is
-    /// [`UnifiedFitResult::beta_covariance_corrected`], which returns `Vb` for
-    /// `Vp` when the fit has no smoothing coordinate, per-block or joint. It is
-    /// guarded, documented, and exact — with no smoothing coordinates the
-    /// correction `J Var(rho) Jᵀ` is identically zero; a joint-penalty family
-    /// with an empty per-block `lambdas` still has joint coordinates (#2898) —
-    /// and it `.flatten()`s to `None` when the conditional covariance is also
-    /// absent, which is the state a declined fit is in.
-    ///
-    /// # The trigger, as a checkable condition
-    ///
-    /// Run:
-    ///
-    /// ```text
-    /// git grep -n -E '\.(covariance_conditional|beta_covariance|beta_standard_errors)' -- crates/ src/
-    /// ```
-    ///
-    /// and count the sites that meet an absence with `unwrap_or`,
-    /// `unwrap_or_default`, `unwrap_or_else`, `map_or`, or a `None =>` arm
-    /// yielding a matrix or a zero SE, rather than propagating.
-    ///
-    /// **Today that count is 0**, out of 25 machine-flagged candidates, out of
-    /// 185 references in 52 files (plus 114 production reads of the paired
-    /// `beta_*` fields, also 0). **If it is ever greater than 0, this field is
-    /// insufficient and the `Option` must become an enum.** One command, two
-    /// integers; no re-derivation of the judgement above.
-    ///
-    /// # What this does NOT establish: the quantity is still RECONSTRUCTIBLE
-    ///
-    /// The sweep above is over consumers of the fields that get cleared. It
-    /// says nothing about what else on the artifact PRODUCES the same quantity,
-    /// and something does:
-    ///
-    /// * [`UnifiedFitResult::penalized_hessian`] returns `H`, and it is
-    ///   **non-`Option`** on both `FitInference` and `FitGeometry` — neither of
-    ///   which this seam clears — so it survives every declined fit and is
-    ///   persisted onto the saved model;
-    /// * `FitInference::dispersion` supplies `phi`.
-    ///
-    /// `Vb_naive = phi * H^-1` is therefore one Cholesky away, and
-    /// `beta_covariance_frequentist`, `coefficient_influence` and
-    /// `weighted_gram` are further optional producers this seam also leaves
-    /// alone. **A consumer can obtain a coefficient covariance without ever
-    /// reading this field.**
-    ///
-    /// That is accepted rather than fixed, for a stated reason: what is
-    /// reconstructible is the NAIVE covariance — exactly the object the BMS
-    /// seam refuses to publish, because it omits the first-stage
-    /// generated-regressor uncertainty and is therefore too narrow. Withholding
-    /// it means not SHIPPING it under the name `beta_covariance`, where it would
-    /// be indistinguishable from a corrected one. It does not mean, and cannot
-    /// mean, destroying the curvature every other consumer of the fit needs:
-    /// `penalized_hessian` is what EDF accounting, posterior whitening and
-    /// prediction all read, and it is not `Option`, so it cannot be withheld
-    /// without dropping `inference` and `geometry` wholesale.
-    ///
-    /// The route that removes this residual entirely is implementing the
-    /// correction (`G_measure`, gam#2484), after which nothing is withheld.
-    ///
-    /// # The producer-set trigger, also checkable
-    ///
-    /// One persistence route drops this field: the compact saved-fit
-    /// constructors in `gam-cli` (`model_build.rs`) take `beta_covariance` and
-    /// assign `inf.penalized_hessian` from the geometry, but have no parameter
-    /// that could carry a declination — so a fit persisted through them would
-    /// ship curvature with the warning stripped off. No parameter was threaded,
-    /// because nothing reaches them: this field has exactly ONE producer, and
-    /// that producer persists whole-`UnifiedFitResult` through
-    /// `assemble_bernoulli_marginal_slope_payload` instead.
-    ///
-    /// That defence is only as good as the producer count, so count it. Run:
-    ///
-    /// ```text
-    /// git grep -n 'covariance_declined' -- crates/ src/ | grep -E 'covariance_declined\s*='
-    /// ```
-    ///
-    /// **Outside tests, today that returns** `bms/block_specs.rs` (the BMS
-    /// Murphy-Topel seam), `survival/marginal_slope/generated_regressor.rs`,
-    /// and `fit_orchestration/expectile.rs` (the expectile sandwich on a fit whose
-    /// dense covariance was not admitted, persisted whole-fit through
-    /// `assemble_standard_payload`). **If a second producer ever appears, check whether it
-    /// persists through a compact constructor; if it does, the parameter must be
-    /// threaded and `a_saved_fit_says_why_it_has_no_covariance` extended to cover
-    /// that route.** The round-trip test there pins the wire, not the routing,
-    /// so it will not catch a new producer on its own.
+    /// A new producer must persist the whole fit result, so that the reason reaches the saved
+    /// model.
     pub covariance_declined: Option<CovarianceDeclined>,
     /// The certified outer point of the published search, in the outer
     /// optimizer's own coordinates, when the route that fitted the model records

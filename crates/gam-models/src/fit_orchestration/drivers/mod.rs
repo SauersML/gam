@@ -82,8 +82,6 @@ pub struct SpatialLengthScaleOptimizationTiming {
     pub cost_total_s: f64,
     pub eval_calls: usize,
     pub eval_total_s: f64,
-    pub efs_calls: usize,
-    pub efs_total_s: f64,
     pub design_revision_delta: u64,
     pub optim_total_s: f64,
 }

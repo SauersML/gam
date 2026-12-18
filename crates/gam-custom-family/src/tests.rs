@@ -3634,11 +3634,7 @@ pub(crate) fn rejected_outer_trial_never_displaces_the_incumbent_mode_2668() {
     let options = BlockwiseFitOptions::default();
     let layout = label_layout(&specs);
     let accepted_steps = Arc::new(AtomicUsize::new(0));
-    let mut state = CustomOuterState::new_with_cold_signal(
-        None,
-        Arc::new(AtomicBool::new(false)),
-        Arc::clone(&accepted_steps),
-    );
+    let mut state = CustomOuterState::with_accepted_steps(None, Arc::clone(&accepted_steps));
     let evaluate = |state: &CustomOuterState, theta: &Array1<f64>| {
         outerobjectivegradienthessian_labeled(
             &family,

@@ -109,11 +109,5 @@ fn an_arc_claim_above_the_iterate_it_left_is_declined_as_a_dominated_plateau_327
                 checkpoint.final_value
             );
         }
-        PlanRunOutcome::FirstOrderFallbackRequested(request) => {
-            panic!("ARC requested a first-order fallback: {}", request.reason())
-        }
-        PlanRunOutcome::FixedPointContinuationRequested(request) => {
-            panic!("ARC requested a fixed-point continuation: {}", request.refusal)
-        }
     }
 }

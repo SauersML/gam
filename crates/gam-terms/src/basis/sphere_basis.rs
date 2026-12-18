@@ -1,3 +1,5 @@
+use super::sphere_centers::select_spherical_farthest_point_centers;
+use super::sphere_kernels::sphere_kernel_partials;
 use super::*;
 
 /// The smooth on the sphere that `spec` describes, at the latitudes and longitudes in `data`.
@@ -26,7 +28,7 @@ pub(crate) fn spherical_spline_partials(
         SphereMethod::Harmonic => (spherical_harmonic_degree(data.nrows(), spec)?, None),
         SphereMethod::Wahba => {
             let basis = WahbaBasis::new(sphere_centers(data, spec)?, spec)?;
-            let kernel = wahba_kernel_partials(data, basis.centers.view(), spec, order)?;
+            let kernel = sphere_kernel_partials(data, basis.centers.view(), spec, order)?;
             (SPHERE_UNPENALIZED_LOW_DEGREE, Some((basis, kernel)))
         }
     };
@@ -57,6 +59,36 @@ fn validate_sphere_request(
             "the penalty_order of a smooth on the sphere is 1, 2, 3 or 4, not {}",
             spec.penalty_order
         );
+    }
+    Ok(())
+}
+
+fn validate_lat_lon_matrix(
+    data: ArrayView2<'_, f64>,
+    what: &str,
+    radians: bool,
+) -> Result<(), BasisError> {
+    if data.ncols() != 2 {
+        crate::bail_dim_basis!(
+            "{what} needs two columns, the latitude and the longitude, not {}",
+            data.ncols()
+        );
+    }
+    let (highest, unit) =
+        if radians { (std::f64::consts::FRAC_PI_2, "radians") } else { (90.0, "degrees") };
+    for (row, place) in data.outer_iter().enumerate() {
+        let (lat, lon) = (place[0], place[1]);
+        if !lat.is_finite() || !lon.is_finite() {
+            crate::bail_invalid_basis!(
+                "{what} needs finite latitudes and longitudes; row {row} has ({lat}, {lon})"
+            );
+        }
+        if lat.abs() > highest {
+            crate::bail_invalid_basis!(
+                "{what} has the latitude {lat} in row {row}, and latitudes are from -{highest} to \
+                 {highest} {unit}; the latitude comes before the longitude"
+            );
+        }
     }
     Ok(())
 }
@@ -95,14 +127,9 @@ fn build_wahba_basis(
         spherical_harmonics(points, SPHERE_UNPENALIZED_LOW_DEGREE, spec.radians, 0)
             .index_axis_move(Axis(2), 0)
     };
-    let kernel = spherical_wahba_kernel_matrix_with_kind(
-        data,
-        basis.centers.view(),
-        spec.penalty_order,
-        spec.radians,
-        spec.wahba_kernel,
-    )?;
-    let raw_design = basis.design(kernel.view(), low_degree(data).view());
+    let kernel = sphere_kernel_partials(data, basis.centers.view(), spec, 0)?;
+    let raw_design =
+        basis.design(kernel.index_axis(Axis(2), 0), low_degree(data).view());
     let (transform, gauge) = sphere_chart(spec, raw_design.ncols())?;
     let roughness = ConstructiveQuadratic::try_from_dense_psd(
         symmetrize_penalty(&basis.roughness()),
@@ -225,6 +252,7 @@ fn sphere_centers(
         }
         _ => select_centers_by_strategy(data, &spec.center_strategy)?,
     };
+    validate_lat_lon_matrix(centers.view(), "the centers of a smooth on the sphere", spec.radians)?;
     if centers.nrows() < 2 {
         return Err(BasisError::InsufficientColumnsForConstraint {
             found: centers.nrows(),
@@ -251,13 +279,8 @@ struct WahbaBasis {
 
 impl WahbaBasis {
     fn new(centers: Array2<f64>, spec: &SphericalSplineBasisSpec) -> Result<Self, BasisError> {
-        let center_kernel = spherical_wahba_kernel_matrix_with_kind(
-            centers.view(),
-            centers.view(),
-            spec.penalty_order,
-            spec.radians,
-            spec.wahba_kernel,
-        )?;
+        let center_kernel = sphere_kernel_partials(centers.view(), centers.view(), spec, 0)?
+            .index_axis_move(Axis(2), 0);
         let complete =
             spherical_harmonics(centers.view(), SPHERE_UNPENALIZED_LOW_DEGREE, spec.radians, 0)
                 .index_axis_move(Axis(2), 0);
@@ -336,95 +359,7 @@ fn least_squares(a: &Array2<f64>, b: &Array2<f64>) -> Result<Array2<f64>, BasisE
     Ok(out)
 }
 
-/// The Wahba kernel between the rows of `data` and the centers, or its partial derivatives of one
-/// `order` in the latitude and the longitude of the row, per unit of the input:
-/// `(rows, centers, 2^order)`.
-///
-/// They go through `u = sin²(γ/2)`: `∂K = K'(u)·∂u` and `∂²K = K''(u)·∂u ∂uᵀ + K'(u)·∂²u`. The
-/// same product through `cos γ` is `∞ · 0` in a cusp and has no digits left close to one (#2489),
-/// and the centers are rows of the data.
-fn wahba_kernel_partials(
-    data: ArrayView2<'_, f64>,
-    centers: ArrayView2<'_, f64>,
-    spec: &SphericalSplineBasisSpec,
-    order: usize,
-) -> Result<Array3<f64>, BasisError> {
-    let (penalty_order, kernel) = (spec.penalty_order, spec.wahba_kernel);
-    if order == 0 {
-        let radians = spec.radians;
-        let values =
-            spherical_wahba_kernel_matrix_with_kind(data, centers, penalty_order, radians, kernel)?;
-        return Ok(values.insert_axis(Axis(2)));
-    }
-    let degree = radians_per_unit(spec.radians);
-    let unit = degree.powi(order as i32);
-    let trig = |point: ArrayView1<'_, f64>| {
-        SphereTrig::from_radians(point[0] * degree, point[1] * degree)
-    };
-    let center_trig: Vec<SphereTrig<f64>> = centers.outer_iter().map(trig).collect();
-    let mut out = Array3::<f64>::zeros((data.nrows(), centers.nrows(), 1 << order));
-    out.axis_iter_mut(Axis(0))
-        .into_par_iter()
-        .zip(data.axis_iter(Axis(0)))
-        .try_for_each(|(mut row, point)| -> Result<(), BasisError> {
-            let point = trig(point);
-            for (mut partials, &center) in row.outer_iter_mut().zip(&center_trig) {
-                let separation = half_angle_separation_scalar(point, center);
-                let at_center = separation.u <= 0.0;
-                if order == 1 {
-                    // At its center a kernel has a peak, where the slope is zero, or a cusp,
-                    // where zero is the one value that prefers no direction.
-                    if !at_center {
-                        let slope = wahba_sphere_kernel_derivative_dhav_kind(
-                            separation,
-                            penalty_order,
-                            kernel,
-                        );
-                        let (by_lat, by_lon) = half_angle_partials(point, center);
-                        partials[0] = slope * by_lat * unit;
-                        partials[1] = slope * by_lon * unit;
-                    }
-                    continue;
-                }
-                if at_center
-                    && !wahba_sphere_kernel_hessian_exists_at_coincidence(penalty_order, kernel)
-                {
-                    crate::bail_invalid_basis!(
-                        "a smooth on the sphere with penalty_order={penalty_order} has no second \
-                         derivative at its centers, and one of the points is a center; take \
-                         penalty_order=3 or points beside the centers"
-                    );
-                }
-                let slope =
-                    wahba_sphere_kernel_derivative_dhav_kind(separation, penalty_order, kernel);
-                let (lat_lat, lat_lon, lon_lon) = half_angle_second_partials(point, center);
-                let (bend, by_lat, by_lon) = if at_center {
-                    // `K''` can be infinite here, and `∂u` is zero.
-                    (0.0, 0.0, 0.0)
-                } else {
-                    let (by_lat, by_lon) = half_angle_partials(point, center);
-                    let bend = wahba_sphere_kernel_second_derivative_dhav_kind(
-                        separation,
-                        penalty_order,
-                        kernel,
-                    );
-                    (bend, by_lat, by_lon)
-                };
-                let mixed = bend * by_lat * by_lon + slope * lat_lon;
-                partials[0] = (bend * by_lat * by_lat + slope * lat_lat) * unit;
-                partials[1] = mixed * unit;
-                partials[2] = mixed * unit;
-                partials[3] = (bend * by_lon * by_lon + slope * lon_lon) * unit;
-            }
-            Ok(())
-        })?;
-    if !out.iter().all(|value| value.is_finite()) {
-        crate::bail_invalid_basis!("a derivative of the kernel on the sphere is not finite");
-    }
-    Ok(out)
-}
-
-fn radians_per_unit(radians: bool) -> f64 {
+pub(crate) fn radians_per_unit(radians: bool) -> f64 {
     if radians { 1.0 } else { std::f64::consts::PI / 180.0 }
 }
 

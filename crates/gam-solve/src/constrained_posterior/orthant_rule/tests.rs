@@ -1,10 +1,20 @@
 //! The rule on the two captured faces, #2601 and #979, against independent
 //! references, and its pieces against closed forms.
 
-use super::super::tests::ceilings;
 use super::*;
 use gam_math::probability::{normal_cdf, normal_pdf};
 use ndarray::array;
+
+/// Upper limits on coordinates that are non-negative anyway, as walls; `∞` is none.
+fn ceilings(upper: &[f64]) -> LinearInequalityConstraints {
+    let finite: Vec<usize> = (0..upper.len()).filter(|&k| upper[k].is_finite()).collect();
+    LinearInequalityConstraints {
+        a: Array2::from_shape_fn((finite.len(), upper.len()), |(wall, k)| {
+            if finite[wall] == k { -1.0 } else { 0.0 }
+        }),
+        b: finite.iter().map(|&k| -upper[k]).collect(),
+    }
+}
 
 impl OrthantRule {
     /// The rule in the caller's coordinate order and without a tilt, which the tests measure
