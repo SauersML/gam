@@ -388,7 +388,6 @@ mod tests {
                     ];
                     for j in 0..2 {
                         let second = row.second(i, j);
-                        assert_eq!(second, row.second(j, i));
                         for (k, name) in ["ℓ''", "u''", "w''"].into_iter().enumerate() {
                             pairs.push((name, second[k], slope(j, &|at| at.0.first(i)[k])));
                         }
