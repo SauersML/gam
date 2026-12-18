@@ -1926,42 +1926,6 @@ impl<const K: usize> std::ops::Neg for Order2<K> {
     }
 }
 
-/// Filtered Hensel lift of a scalar implicit state `a(θ)` defined by the
-/// constraint `F(a, θ) = 0`, in the caller's own [`RuntimeJetScalar`] algebra.
-/// One row expression serves a value/gradient/Hessian ([`DynamicOrder2`]), a
-/// contracted third ([`DynamicOneSeed`]) and a contracted fourth
-/// ([`DynamicTwoSeed`]), and the state never becomes an extra derivative axis.
-///
-/// **Method.** Fixed-Jacobian Newton in the nilpotent algebra. By the
-/// filtered-lift theorem (doc §11.1), if `F_a := ∂F/∂a(a₀, θ₀)` is the primal
-/// Jacobian at the base point and `inv_fa = 1/F_a`, then the iteration
-/// `A ← A − inv_fa · F(A, θ)` raises the filtration degree of the residual by
-/// at least one per step: each step kills exactly one graded layer. Starting
-/// from `A = const(a₀)` (whose residual lies in `F¹` because `θ − θ₀ ∈ 𝔫`),
-/// `iters` equal to the algebra's nilpotency order (two, three and four for the
-/// scalars above) returns the *exact* lifted jet. The value channel of `A`
-/// never moves, because `F(A, θ).value() = F(a₀, θ₀) = 0` at the certified root,
-/// so a caller may precompute every primitive's derivative stack at the fixed
-/// base index once and let the cheap polynomial composition repeat per step.
-///
-/// `f` evaluates the constraint `F(a, θ)` in `S` (capturing the seeded
-/// parameter jets `θ`); `a0` is the certified scalar root `F(a₀, θ₀) ≈ 0`.
-pub fn filtered_implicit_solve_runtime_scalar<'arena, S: RuntimeJetScalar<'arena>>(
-    a0: f64,
-    inv_fa: f64,
-    iters: usize,
-    dimension: usize,
-    workspace: &'arena S::Workspace,
-    f: impl Fn(&S) -> S,
-) -> S {
-    let mut a = S::constant(a0, dimension, workspace);
-    for _ in 0..iters {
-        let residual = f(&a);
-        a = a.sub(&residual.scale(inv_fa));
-    }
-    a
-}
-
 // ── Order2<K>: value / gradient / Hessian (doc §A.1) ────────────────────
 
 /// Truncated SECOND-order scalar: value `v`, gradient `g_a`, Hessian `H_{ab}`.
@@ -3819,7 +3783,7 @@ mod tests {
 
 #[cfg(test)]
 mod unit_tests {
-    use super::{JetScalar, OneSeed, Order2, filtered_implicit_solve_runtime_scalar};
+    use super::{JetScalar, OneSeed, Order2};
     use crate::nested_dual::{Dual2, JetField};
 
     // A deliberately mixed beta/family program. Its family derivatives below
@@ -4040,39 +4004,6 @@ mod unit_tests {
         let p = Order2::<1>::variable(p0, 0);
         let roundtrip = JetScalar::ln(&JetScalar::exp(&p));
         assert!((roundtrip.value() - p0).abs() < 1e-14, "ln(exp(p)) ≈ p");
-    }
-
-    /// The lift on `F(a, θ) = a − θ`, whose root is `a = θ`, and on
-    /// `F(a, θ) = a² − θ`, whose root `a = √θ` has `da/dθ = 1/(2√θ)` and
-    /// `d²a/dθ² = −1/(4θ^{3/2})`.
-    #[test]
-    fn filtered_implicit_solve_matches_analytic_derivatives() {
-        use super::{DynamicJetArena, DynamicOrder2, RuntimeJetScalar};
-
-        let theta0 = 4.0_f64;
-        let root = theta0.sqrt();
-        let arena = DynamicJetArena::new();
-        let theta = DynamicOrder2::variable(theta0, 0, 1, &arena);
-        let linear =
-            filtered_implicit_solve_runtime_scalar(theta0, 1.0, 2, 1, &arena, |a: &DynamicOrder2<'_>| {
-                a.sub(&theta)
-            });
-        let quadratic = filtered_implicit_solve_runtime_scalar(
-            root,
-            0.5 / root,
-            2,
-            1,
-            &arena,
-            |a: &DynamicOrder2<'_>| a.mul(a).sub(&theta),
-        );
-        for (lift, expected) in [
-            (linear, [theta0, 1.0, 0.0]),
-            (quadratic, [root, 0.5 / root, -0.25 / (theta0 * root)]),
-        ] {
-            for (got, want) in [lift.value(), lift.g()[0], lift.h()[0]].into_iter().zip(expected) {
-                assert!((got - want).abs() < 1e-14, "{got:+.17e} vs {want:+.17e}");
-            }
-        }
     }
 
     /// A constant and a replaced value write their known channels directly.
