@@ -91,11 +91,11 @@ pub(crate) struct SweptEndpoint {
 /// from the start to the target, the hardest solve of all. The agreements are counted afresh
 /// after it. Any other failure ends the walk.
 pub(crate) fn settle_on_one_mode(
-    observations: usize,
+    observations: f64,
     max_refinements: usize,
     mut sweep: impl FnMut(usize) -> Result<SweptEndpoint, AnchoredContinuationRefusal>,
 ) -> Result<ContinuationSeed, AnchoredContinuationRefusal> {
-    let resolution = 0.5 / observations as f64;
+    let resolution = 0.5 / observations;
     let mut trail = Vec::with_capacity(max_refinements);
     let mut agreements = 0;
     let mut coarser: Option<SweptEndpoint> = None;
@@ -136,11 +136,6 @@ pub(crate) fn settle_on_one_mode(
     Err(AnchoredContinuationRefusal::NotSettled { resolution, trail })
 }
 
-/// The number of observations the criterion sums over: the rows every block shares.
-pub(crate) fn criterion_observation_count(specs: &[ParameterBlockSpec]) -> usize {
-    specs.first().map_or(0, |spec| spec.design.nrows())
-}
-
 /// A path to the family's own objective at `rho`.
 struct ContinuationPath<'a, F> {
     family: &'a F,
@@ -168,7 +163,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> ContinuationPath<'_, F> {
                 cause,
             })?;
         settle_on_one_mode(
-            criterion_observation_count(self.specs),
+            self.family.observation_count(self.specs),
             MAX_REFINEMENTS,
             |steps| self.sweep(steps, &start),
         )

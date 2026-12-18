@@ -70,6 +70,10 @@ impl gam_problem::custom_family::IndependentOuterSearch<BernoulliMarginalSlopeFa
 }
 
 impl CustomFamily for BernoulliMarginalSlopeFamily {
+    fn observation_count(&self, _: &[ParameterBlockSpec]) -> f64 {
+        self.weights.sum()
+    }
+
     fn independent_outer_search(
         &self,
     ) -> Option<

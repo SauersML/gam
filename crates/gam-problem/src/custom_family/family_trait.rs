@@ -334,6 +334,17 @@ pub trait CustomFamily {
     /// Evaluate log-likelihood and per-block working quantities at current block predictors.
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String>;
 
+    /// How many observations the log likelihood sums over. A row of weight `c` is `c` rows of weight
+    /// one, so this is `Σ wᵢ`; a dispersion that takes up a common factor of the weights leaves the
+    /// rows.
+    ///
+    /// The outer search resolves its criterion to `1/(2·count)`. Counted in rows, a weighted table
+    /// and the same table with its rows repeated stop at different points (gam#3192, gam#4639). The
+    /// default is for a family without row weights.
+    fn observation_count(&self, specs: &[ParameterBlockSpec]) -> f64 {
+        specs.first().map_or(0.0, |spec| spec.design.nrows() as f64)
+    }
+
     /// Build family-owned current-state scalars for a post-fit
     /// identifiability audit.
     ///

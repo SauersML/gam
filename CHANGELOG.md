@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **A weight of 3 gives the same fit as three rows in more models.** With three or more classes the probabilities
+  could differ by up to 7.6e-5 on a table with 15 rows, because the search for the smoothing started at another
+  place and stopped at a resolution counted in rows. It starts now where a penalty weighs as much as the data, and
+  counts weights. The resolution counts them too in models with `noise_formula=`, marginal slopes, location-scale
+  and latent survival models and non-Gaussian models with `bounded()` ([#4639](https://github.com/SauersML/gam/issues/4639)).
 - **The search for a length scale prices the model it hands over.** In `y ~ matern(x) + matern(x, z)`, or with any
   smooth beside a wider one that contains its variables, the wider one leaves out what the first can do. The
   search kept the columns to leave out from its start, while the fit that followed left out those at the length

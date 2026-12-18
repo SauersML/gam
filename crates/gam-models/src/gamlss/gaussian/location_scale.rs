@@ -151,6 +151,10 @@ pub(crate) fn gaussian_weighted_rss(
 }
 
 impl CustomFamily for GaussianLocationScaleFamily {
+    fn observation_count(&self, _: &[ParameterBlockSpec]) -> f64 {
+        self.weights.sum()
+    }
+
     /// The Gaussian location-scale joint curvature is the OBSERVED joint
     /// Hessian (Wood–Pya–Säfken 2016 LAML object; #1561): (μ,μ) weight `w = a/σ²`,
     /// cross `2κm`, (log σ,log σ) `κ'(a−n)+2κ²n` — see

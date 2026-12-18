@@ -215,7 +215,8 @@ fn representable_exp(log_ratio: f64) -> Option<f64> {
 /// ([`criterion_statistical_resolution`]). An AIC counts log-likelihood twice, so each of the two
 /// is known to `1/n`, and their gap to `2/n`.
 fn aic_resolution(n_obs: usize) -> f64 {
-    criterion_statistical_resolution(n_obs).map_or(0.0, |resolution| 2.0 * (resolution + resolution))
+    criterion_statistical_resolution(n_obs as f64)
+        .map_or(0.0, |resolution| 2.0 * (resolution + resolution))
 }
 
 /// Rank fitted models on their smoothing-corrected AIC: lower wins. Models within

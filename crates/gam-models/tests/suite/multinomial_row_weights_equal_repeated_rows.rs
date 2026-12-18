@@ -4,16 +4,20 @@
 //! and information, so at every fixed joint rho the weighted family and the
 //! family with that row repeated `k` times (and dropped at `k = 0`) have the same
 //! criterion value, outer gradient and outer Hessian, with and without the
-//! Jeffreys term. The sklearn contract checks this equivalence end to end
-//! (`check_sample_weight_equivalence_on_dense_data`); this pins it at the
-//! criterion, where any disagreement is a weighting defect rather than an
-//! optimizer path.
+//! Jeffreys term. A disagreement there is a weighting defect. The last test is
+//! for the path of the search, as is sklearn's
+//! `check_sample_weight_equivalence_on_dense_data`.
 
 use gam_custom_family::{
     BlockwiseFitOptions, CustomFamilyHyperLayout, CustomFamilyJointHyperResult,
     evaluate_custom_family_joint_hyper,
 };
+use gam_data::encode_recordswith_inferred_schema;
 use gam_models::MultinomialFamily;
+use gam_models::fit_orchestration::FitConfig;
+use gam_models::multinomial::{
+    MultinomialFitRequest, fit_penalized_multinomial_formula, predict_multinomial_formula,
+};
 use gam_problem::{EvalMode, PenaltyMatrix};
 use ndarray::{Array1, Array2, array};
 use std::sync::Arc;
@@ -151,4 +155,40 @@ fn unaugmented_criterion_weights_equal_repeated_rows() {
 #[test]
 fn jeffreys_criterion_weights_equal_repeated_rows() {
     check_weights_equal_repeated_rows(true);
+}
+
+/// The search starts at the same strengths, takes the same steps and stops at the same resolution,
+/// so the fits differ by rounding alone. When it counted rows, the probabilities differed by up to
+/// 7.6e-5 (gam#4639).
+#[test]
+fn a_fit_with_weights_is_the_fit_with_the_rows_repeated_4639() {
+    let table = |rows: &[usize]| {
+        let records = rows
+            .iter()
+            .map(|&row| {
+                let (x0, x1) = covariates(row);
+                let [x0, x1, weight] = [x0, x1, WEIGHTS[row] as f64].map(|v| v.to_string());
+                csv::StringRecord::from(vec![x0, x1, weight, format!("c{}", CLASSES[row])])
+            })
+            .collect();
+        let headers = ["x0", "x1", "w", "y"].map(String::from).to_vec();
+        encode_recordswith_inferred_schema(headers, records).expect("a table")
+    };
+    let once: Vec<usize> = (0..N_ROWS).collect();
+    let often: Vec<usize> =
+        (0..N_ROWS).flat_map(|row| std::iter::repeat_n(row, WEIGHTS[row])).collect();
+    let new = table(&once);
+    let probabilities = |rows: &[usize], weight_column: Option<String>| {
+        let (data, config) = (table(rows), FitConfig { weight_column, ..FitConfig::default() });
+        let request = MultinomialFitRequest::new(&data, "y ~ x0 + x1", &config);
+        let model = fit_penalized_multinomial_formula(&request).expect("a multinomial fit");
+        predict_multinomial_formula(&model, &new).expect("probabilities")
+    };
+    let weighted = probabilities(&once, Some("w".to_string()));
+    let repeated = probabilities(&often, None);
+    let gap = (&weighted - &repeated).fold(0.0_f64, |gap, value| gap.max(value.abs()));
+    assert!(gap < 1e-8, "the probabilities differ by {gap:e}");
+    let unweighted = probabilities(&once, None);
+    let moved = (&weighted - &unweighted).fold(0.0_f64, |gap, value| gap.max(value.abs()));
+    assert!(moved > 1e-3, "the weights moved the probabilities by {moved:e} only");
 }

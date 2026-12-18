@@ -579,6 +579,13 @@ impl BoundedLinearFamily {
 }
 
 impl CustomFamily for BoundedLinearFamily {
+    fn observation_count(&self, _: &[ParameterBlockSpec]) -> f64 {
+        if self.log_dispersion.is_some() {
+            return gam_solve::model_types::weighted_row_count(self.weights.view()) as f64;
+        }
+        self.weights.sum()
+    }
+
     // The interval map bends every bounded column, whatever the likelihood.
     fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
         true

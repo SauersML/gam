@@ -1440,7 +1440,8 @@ pub struct MultinomialFitRequest<'a> {
     pub data: &'a EncodedDataset,
     pub formula: &'a str,
     pub config: &'a FitConfig,
-    /// Where the search for every smoothing parameter starts.
+    /// Where the search for every smoothing parameter starts, as a multiple of the strength at which
+    /// its penalty weighs as much as the rows do.
     pub init_lambda: f64,
     /// The most steps of that search. It ends on its own (#2817), and [`Self::new`] sets no limit;
     /// one set by the caller ends it without a fit.
@@ -1653,7 +1654,7 @@ pub(crate) fn penalized_multinomial_formula_parts(
     )
     .map_err(EstimationError::InvalidInput)?
     .with_joint_jeffreys_term(false)
-    .with_initial_log_lambda(init_lambda.ln());
+    .starting_in_balance(init_lambda);
     let blocks = family.build_block_specs();
 
     // ── Convergence controls (#715, #1082, #4053) ─────────────────────────────
