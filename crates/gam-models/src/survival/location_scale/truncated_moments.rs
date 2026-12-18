@@ -707,9 +707,9 @@ mod tests {
                 working: None,
             }),
             block_edf: vec![1.0; 3],
-            penalty_block_trace: Vec::new(),
-            edf_by_block: Vec::new(),
-            edf_rank_bound: Vec::new(),
+            penalty_block_trace: vec![0.0],
+            edf_by_block: vec![1.0],
+            edf_rank_bound: vec![1.0],
             coefficient_mode_selection: Default::default(),
             weighted_gram: None,
         })
