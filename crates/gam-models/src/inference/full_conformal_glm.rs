@@ -1,26 +1,18 @@
-//! Certified full conformal for the non-Gaussian families of the predict route
-//! (`model.predict(interval="conformal", training_data=...)`,
-//! `gam predict --conformal`).
+//! Full conformal for the non-Gaussian families, by certified Newton fits. What a full-conformal set
+//! is and what it guarantees is in [`super::full_conformal`].
 //!
 //! # The fitting map
 //!
-//! At the fitted penalty `Ŝ` (frozen at the training fit) the augmented fit for
-//! a candidate response `z` at the test row `(x_*, o_*)` is
+//! For a candidate response `z` at the test row `(x_*, o_*)` the augmented fit is
 //!
 //! ```text
 //!   β̂(z) = argmin_β  Σ_{i≤n} ℓ(x_iβ + o_i; y_i) + ℓ(x_*β + o_*; z) + ½ βᵀŜβ
 //! ```
 //!
-//! with `ℓ` the family's negative log-likelihood at unit dispersion. A fixed
-//! dispersion `φ` only rescales the likelihood, so it is folded into `Ŝ`
-//! (`Ŝ = φ·Sλ`) and the minimiser is the fit's own. Every `ℓ` here is convex in
-//! `η` and `Ŝ ⪰ 0`, so `β̂(z)` is unique whenever it exists.
+//! with `ℓ` the family's negative log-likelihood at unit dispersion; a fixed dispersion `φ` is in
+//! `Ŝ = φ·Sλ`. Every `ℓ` here is convex in `η` and `Ŝ ⪰ 0`, so `β̂(z)` is unique where it exists.
 //!
-//! # The score, and why it is symmetric
-//!
-//! The conformity score of an augmented point `j` is `|u_j|` with
-//! `u_j = −∂ℓ/∂η (x_jβ̂ + o_j; y_j)`, the working score of that point at the
-//! augmented fit:
+//! The score of an augmented row `j` is `|u_j|`, `u_j = −∂ℓ/∂η` at the augmented fit:
 //!
 //! | family            | `u`                    | as a residual                  |
 //! |-------------------|------------------------|--------------------------------|
@@ -29,138 +21,65 @@
 //! | NB(θ) (log)       | `θ(y − μ)/(θ + μ)`     | `(y − μ)·μ/V(μ)`               |
 //! | Gamma (log)       | `y/μ − 1`              | Pearson `(y − μ)/√V(μ)`, `V = μ²` |
 //!
-//! The augmented fit is the minimiser of a sum over the `n + 1` points plus a
-//! penalty that does not look at them, so it is a symmetric function of the
-//! multiset of points; each point's score is the same fixed function of that
-//! point and the fit. Permuting the points permutes the scores, which is the
-//! exchangeability the conformal rank argument needs. The working score is
-//! also strictly increasing in the candidate (`du_*/dz > 0`), which is what
-//! turns the candidate line into a monotone walk and makes the tails provable.
+//! The fit is a symmetric function of the `n + 1` rows and the score one function of a row and the
+//! fit, as the rank argument needs. The test score rises strictly with the candidate, which makes the
+//! candidates a monotone walk and the tails provable.
 //!
-//! The penalty is frozen at the training fit, whose smoothing parameters saw
-//! the n training responses and not the test response. A row of a fit that
-//! selected a smoothing parameter (except under the re-selecting maps below) or
-//! a negative-binomial θ therefore reports
-//! a typed refusal certificate: the numerical enclosure uses a frozen map
-//! without a guarantee for training-selected strengths. The maps below
-//! re-select their strengths; see [`ConformalGlmFamily::certificate`].
+//! # Strengths that are selected again
 //!
-//! # Strength re-selection, and the level walk it forces
+//! `Ŝ` is frozen at the training fit. A fit that selected a strength saw the training responses and
+//! not the test response, so its rows carry a refusal beside the set ([`ConformalGlmFamily::certificate`]),
+//! except for Bernoulli and Poisson: there each candidate level is fitted at the strengths that LAML
+//! selects on the augmented rows, over `ρ ∈ R^K` at `Σ_k e^{ρ_k} S_k` with every `S_k` at unit
+//! Frobenius norm and every `ρ_k` in the interval that resolves it (gam#4103). The Gamma dispersion and
+//! the negative-binomial `θ` are estimated from the responses too, so selecting the strength alone
+//! would only move the asymmetry. The outer solver certifies a local solution, not a global minimum. A
+//! selection that fails is an error.
 //!
-//! With selected smoothing strengths, each candidate level is fitted at the
-//! strengths the augmented data select: the LAML objective over `ρ ∈ R^K` at
-//! `Σ_k e^{ρ_k} S_k`, each component at unit Frobenius norm and each coordinate
-//! bounded to its own resolvability interval (gam#4103). Scaling a stored penalty
-//! changes neither its shape nor the deterministic zero coefficient start. The
-//! criterion carries its exact gradient and Hessian, and the shared outer solver
-//! certifies a local solution; this is not a proof of global LAML minimization.
-//! Selection failures propagate as errors, without a frozen-fit replacement. The
-//! score comparison remains a conservative numerical enclosure, now for the
-//! re-selecting fitting map.
-//!
-//! One strength needs only the fitted penalty, which is its component up to
-//! scale. Several need the components themselves, because the criterion's
-//! `log|Σ_k e^{ρ_k}S_k|₊` is not a function of their sum; a payload written
-//! before they were carried (v39 or older) keeps
+//! One strength needs only the fitted penalty. Several need their components, because
+//! `log|Σ_k e^{ρ_k}S_k|₊` is no function of the sum; a payload without them (v39 or older) keeps
 //! [`ConformalRefusal::MultiPenalty`].
 //!
-//! Counts are unbounded, so their walk has to end, and a strength that moved
-//! with every level would never let it: at each fixed strength the test score
-//! rises with the candidate, but nothing orders the scores of two levels fitted
-//! at different strengths. The strengths of a count family are therefore selected
-//! on the augmented responses rounded and then capped. Each count `y` is rounded
-//! down to a multiple of `⌊√y⌋`, by less than the spread of a Poisson count at
-//! that mean and not at all below 4, and the cap is the second largest rounded
-//! response. The rounding is one fixed function and the cap a function of the
-//! multiset of augmented responses, so the fitting map stays symmetric and the
-//! rank argument is untouched; the fit and the scores use the responses as they
-//! are. All candidates that round alike share one strength, so the levels up to
-//! `m` take about `3√m` searches and not `m`. Once the candidate reaches the
-//! step of the largest labeled count the capped responses no longer contain it
-//! and every larger level is fitted at one strength. Within a step, and from
-//! there on, the frozen-penalty walk below decides the levels together, and the
-//! last walk closes on its own tail.
-//!
-//! Re-selection applies to the families whose likelihood carries no nuisance
-//! parameter beside the strength — Bernoulli-logit and Poisson-log. The Gamma
-//! dispersion and the negative-binomial θ are themselves estimated from the
-//! responses, so re-selecting the strength alone would move the asymmetry
-//! rather than remove it, and those rows keep their frozen-penalty refusal.
-//!
-//! Two steps of counts have different strengths and share no score map, so each
-//! is decided by its own walk. Scaling the penalty
-//! leaves its zero rows and columns zero, so the unpenalised intercept that the
-//! tail argument needs is the same column at every strength.
-//!
-//! Symmetry requires a fixed basis and penalty shape that treat all augmented
-//! rows symmetrically. Removing the fitted strength cannot make a learned,
-//! training-only basis or penalty shape symmetric. Coverage statements are
-//! marginal under exchangeability, not conditional on the test features.
+//! Counts are unbounded, so their walk has to end, and nothing orders the scores of two levels that
+//! were fitted at different strengths. The strengths of a count family are therefore selected on the
+//! augmented responses rounded and then capped: each count `y` is rounded down to a multiple of `⌊√y⌋`,
+//! less than a Poisson standard deviation and not at all below 4, and the cap is the second largest
+//! rounded response. Both are symmetric in the rows, and the fit and the scores use the responses as
+//! they are. Candidates that round alike share one strength, so the levels up to `m` take about
+//! `3√m` selections, and from the step of the largest labeled count on there is one strength for all.
+//! Each such range is one walk at a frozen penalty.
 //!
 //! # Certified solves
 //!
-//! Each augmented problem is solved by damped Newton, and the answer carries a
-//! proof of how far it can be from the true minimiser. At an iterate `β̃` with
-//! Hessian `H̃`, gradient `g`, `ν = ‖g‖_{H̃⁻¹}` and per-row leverage
-//! `l_i = ‖x_i‖_{H̃⁻¹}`: every `w = ∂²ℓ/∂η²` here satisfies
-//! `|d ln w/dη| ≤ 1`, so on the `H̃`-ball of radius `R` each weight stays within
-//! a factor `e^{l_i R}` of its value at `β̃`. With `R = 4ν` and
-//! `max_i l_i · R ≤ ln 2` the Hessian is `⪰ ½H̃` on the ball, and then the
-//! minimiser exists and lies within `‖β̂ − β̃‖_{H̃} ≤ 2ν =: e`. It follows that
-//! `|Δη_i| ≤ l_i e` and `|Δu_i| ≤ 2 w̃_i l_i e` for every row. A rank decision
-//! is taken only when these bounds cannot flip it; otherwise the candidate
-//! stays in the set (it can only be conservative, never wrong).
+//! Each augmented problem is solved by damped Newton, and the answer says how far it can be from the
+//! minimiser. At an iterate `β̃` with Hessian `H̃`, gradient `g`, `ν = ‖g‖_{H̃⁻¹}` and leverages
+//! `l_i = ‖x_i‖_{H̃⁻¹}`: every `w = ∂²ℓ/∂η²` here satisfies `|d ln w/dη| ≤ 1`, so on the `H̃`-ball of
+//! radius `R` each weight stays within a factor `e^{l_i R}`. With `R = 4ν` and `max_i l_i · R ≤ ln 2` the
+//! Hessian is `⪰ ½H̃` on the ball, and the minimiser exists within `‖β̂ − β̃‖_{H̃} ≤ 2ν =: e`. Then
+//! `|Δη_i| ≤ l_i e` and `|Δu_i| ≤ 2 w̃_i l_i e` for every row. A rank is decided only where these bounds
+//! cannot change it; otherwise the candidate stays in the set.
 //!
-//! # The candidate support
+//! # The candidates
 //!
-//! * Bernoulli: both levels `{0, 1}` are tested, each at its own `ρ̂(z)` when
-//!   the map re-selects.
-//! * Poisson under the honest map: the levels are walked as the frozen counts
-//!   are, one step of counts with its own `ρ̂` at a time, and the levels from the
-//!   step of the largest labeled count on in one walk.
-//! * Poisson (frozen) and NB: the counts are walked in the test-score coordinate, from
-//!   the score of the count `0` up to a tail score derived from the data,
-//!   beyond which no count can be in the set:
-//!   - NB: `u ∈ (−θ, y)`, so once the test score reaches `max(max y, θ)` no
-//!     training score can match it;
-//!   - Poisson and NB (with an unpenalised intercept): the intercept KKT row
-//!     `Σ u_i + u_* = 0` and `u_i < y_i` bound the number of training scores at
-//!     least `s` by `1 + Σy/s`, which drops below the rank the set needs once
-//!     `s ≥ max(max y, Σy/K)`. NB takes the smaller of its two tails, which
-//!     keeps the enumeration short when a near-Poisson fit estimates a large
-//!     `θ`.
-//!   The score interval is bisected as for Gamma below, one certified solve
-//!   deciding a whole sub-interval, and a run of member pieces covers the
-//!   counts strictly inside the images of its end scores. The counts inside an
-//!   end image's slack, inside an undecided sliver, or tied with a training
-//!   row are each decided by their own solve, so the work follows the set's
-//!   boundaries rather than the width of the count range. Without a provable
-//!   tail the set is honestly `[0, ∞)`.
-//! * Gamma: the candidate line is walked in the test-score coordinate
-//!   `s = u_* ∈ (−1, ∞)`, where the augmented problem is the training fit tilted
-//!   by `−s·η_*` (same KKT system as the response problem at
-//!   `z = μ_*(1 + s)`). The intercept KKT row and `u_i > −1` exclude every
-//!   `s ≥ max(1, (n − r)/(r + 1))`. The interval `[−1, s_top]` is bisected,
-//!   certifying a whole sub-interval per solve, until each piece is decided or
-//!   its width is below the anchor's own error. `z` is increasing in `s`, so a
-//!   run of included pieces maps to `[z(s_lo), z(s_hi)]`; each endpoint is
-//!   mapped by its own certified solve at that `s`, so the set's edges are
-//!   exact boundaries to solver accuracy.
+//! * Bernoulli: both levels, each by its own solve.
+//! * Counts and Gamma: a walk over the test score `s = u_*`, where the augmented problem is the
+//!   training fit tilted by `−s·η_*`: its solution at `s` is the one for the response `z(s)` whose score
+//!   is `s`, and `z` increases with `s`. The range of `s` is bisected, one solve for each piece, until
+//!   the piece is decided or narrower than its solve can tell, and the ends of a run of pieces are
+//!   mapped to responses by solves of their own.
 //!
-//! # Independent randomization and numerical ties
+//! No candidate is in the set past a tail score that the intercept's equation `Σ u_i + u_* = 0` gives,
+//! where the intercept is unpenalised:
 //!
-//! All families use one `U` per inversion, shared by all candidate labels:
-//! [`conformal_tie_uniform`] of the test row's position in the request, a
-//! fixed function of that position and of nothing in the data. Averaged over
-//! `U`, exact smoothed ranks have marginal coverage `1 − α` for exchangeable
-//! supplied rows and a fitting map symmetric in all augmented rows; at the
-//! row's fixed `U` it is within `1/(n + 1)` of that (see
-//! [`conformal_tie_uniform`]). This is not a conditional-on-features
-//! guarantee; a training-only learned basis or penalty need not be symmetric.
-//! Numerical uncertainty is retained as a conservative enclosure, so this
-//! implementation does not claim exact coverage. Gamma uses the same independent-U
-//! threshold with conservative tie bounds. Fixed-U entry points support reproducible
-//! tests without deriving randomization from the observations.
+//! * Gamma, `u_i > −1`: every `s ≥ max(1, (n − r)/(r + 1))` is out, `r` the fewest rows that dominate
+//!   a member.
+//! * Counts, `u_i < y_i`: at most `1 + Σy/s` scores reach `s`, too few from `s ≥ max(max y, Σy/K)` on,
+//!   `K = r − 1`. A negative-binomial score has `−θ < u_i < y_i`, so `max(max y, θ)` is a tail with or
+//!   without an intercept, and the smaller one is taken.
+//!
+//! Without a tail the set is the whole support. The counts strictly inside a run are members. Those in
+//! the slack of its ends, in an undecided sliver or tied with a training row are decided each by their
+//! own solve, so the work follows the boundaries of the set and not its width.
 
 use std::ops::Range;
 

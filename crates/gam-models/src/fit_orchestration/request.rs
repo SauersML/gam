@@ -1,12 +1,7 @@
 use super::*;
 
-/// Configuration for the second-stage binomial-mean wiggle fit appended to a
-/// standard pilot. The blockwise refit options live inside this struct so the
-/// pilot config (`link_kind` + `wiggle`) and its required `refit_options` can
-/// never disagree: either the whole standard-wiggle request is `Some`, or it
-/// is `None`. The previous shape had two sibling `Option` fields on
-/// `StandardFitRequest`, which allowed the materialize path to construct an
-/// inconsistent state (#320: linkwiggle config without blockwise options).
+/// The link wiggle that a second fit adds to a binomial-mean pilot, with that fit's options: one
+/// value, because neither can be without the other (#320).
 #[derive(Clone)]
 pub struct StandardBinomialWiggleConfig {
     pub link_kind: InverseLink,
@@ -131,19 +126,14 @@ pub struct StandardFitResult {
     pub fit: UnifiedFitResult,
     pub design: TermCollectionDesign,
     pub resolvedspec: TermCollectionSpec,
-    /// Per-smooth basis-adequacy evidence (#2774): the residual lack-of-fit
-    /// verdict for each smooth term, or a typed reason it could not be
-    /// measured. Empty for a result assembled before the report ran — the
-    /// report is attached by the single formula-fit seam that owns the
-    /// materialized covariate frame it needs, not by `fit_model`, which does
-    /// not know which numeric columns a smooth's covariates are.
+    /// For each smooth term whether its basis is large enough (#2774): the lack-of-fit verdict on the
+    /// residuals, or why there is none. `fit_model` leaves it empty, because it doesn't know which
+    /// columns a smooth reads; the formula workflow fills it.
     pub basis_adequacy: Vec<crate::fit_orchestration::drivers::BasisAdequacyRow>,
-    /// The pre-freeze basis of every smooth term whose resolution nobody
-    /// chose, aligned with `resolvedspec.smooth_terms` (`None` for a basis the
-    /// user sized). Freeze replaces center strategies and knot rules with
-    /// realized geometry, erasing the adaptive provenance, so the resolution
-    /// loop reads the fitted resolution, its data support and its next
-    /// refinement from these specs (see [`gam_terms::smooth::AdaptiveResolution`]).
+    /// Aligned with `resolvedspec.smooth_terms`: the basis before freezing of every smooth term whose
+    /// resolution nobody chose, `None` where the user did. Freezing replaces the rules for centers and
+    /// knots with their results, and the resolution loop needs the rules
+    /// ([`gam_terms::smooth::AdaptiveResolution`]).
     pub adaptive_bases: Vec<Option<gam_terms::smooth::SmoothBasisSpec>>,
     /// The fit stopped at its Laplace evidence ([`FitOptions::evidence_only`]).
     pub evidence_only: bool,
@@ -239,10 +229,7 @@ pub struct SurvivalTransformationFitResult {
     pub resolvedspec: TermCollectionSpec,
     pub baseline_cfg: crate::survival::SurvivalBaselineConfig,
     pub likelihood_mode: crate::survival::SurvivalLikelihoodMode,
-    /// Persistable snapshot of the time basis used during the fit. Replaces
-    /// six previously flat fields (basisname / degree / knots / keep_cols /
-    /// smooth_lambda / anchor) so the FFI save path consumes a single
-    /// source-of-truth value rather than threading siblings independently.
+    /// The time basis of the fit, as the saved model keeps it.
     pub time_basis: crate::survival::SavedSurvivalTimeBasis,
     pub time_base_ncols: usize,
 }
@@ -263,19 +250,11 @@ pub enum FitResult {
     SurvivalMarginalSlope(SurvivalMarginalSlopeFitResult),
     LatentSurvival(LatentSurvivalTermFitResult),
     TransformationNormal(TransformationNormalFitResult),
-    /// O(n log n) multiresolution residual-cascade smooth (#1032).
-    /// The cascade is NOT the same posterior as the Duchon/Matérn term
-    /// it stands in for (a different finite basis — the multilevel Wendland
-    /// frame), so it is never a silent swap: this variant is produced only when
-    /// the structural detector [`residual_cascade_fast_path`] fires on an
-    /// eligible scattered-low-d Gaussian fit past the dense-kernel cliff and
-    /// every in-cascade proof succeeds. Structurally ineligible shapes stay on
-    /// the dense `fit_model` path; after the cascade route is selected, its
-    /// refusals propagate instead of silently changing estimators. The cascade-bearing model carries the
-    /// [`ResidualCascadeFit`](gam_solve::residual_cascade::ResidualCascadeFit)
-    /// directly: the nested geometry, the coefficients, the factorized
-    /// precision, and an exact per-row `predict`; the CLI/FFI save paths build
-    /// the persistence payload from its `to_state` snapshot.
+    /// The multiresolution residual cascade (#1032), `O(n log n)`. Its posterior is not the one of the
+    /// Duchon or Matérn term it stands for, because its finite basis is another, a frame of Wendland
+    /// functions. So it is taken only where [`residual_cascade_fast_path`] finds an eligible Gaussian
+    /// fit of scattered points in few dimensions that is too large for the dense kernel, and once
+    /// it is taken its refusals are the fit's.
     ResidualCascade(gam_solve::residual_cascade::ResidualCascadeFit),
 }
 
@@ -304,11 +283,8 @@ pub struct ExpectileLocationScaleFitResult {
     pub standardized_expectiles: Vec<f64>,
 }
 
-/// Result of a dispersion-channel GAMLSS location-scale fit (#913). Wraps the
-/// shared two-block [`BlockwiseTermFitResult`] (mean + log-precision designs
-/// and coefficients) plus the family kind so the save path can stamp the right
-/// likelihood. These families have no link-wiggle and no response
-/// standardization, so the result is a thin wrapper.
+/// The fit of a mean and a log-precision block for a family with a dispersion channel (#913), and
+/// which family it is.
 pub struct DispersionLocationScaleFitResult {
     pub fit: BlockwiseTermFitResult,
     pub kind: DispersionFamilyKind,
@@ -347,15 +323,10 @@ pub struct DeclaredLatentLaw {
 }
 
 impl CtnStage1Recipe {
-    /// Build a Stage-1 CTN recipe from the Stage-1 description. This is the public
-    /// way to populate [`FitConfig::ctn_stage1`]. Supply fold/group columns and
-    /// call [`fit_from_formula`] for the complete native predictor. Cross-fitting
-    /// does not install an influence absorber or establish orthogonality.
-    ///
-    /// `response` is the Stage-1 CTN response column; `covariates` is the
-    /// covariate-side formula right-hand side (e.g. `"s(pc1) + s(pc2)"` — no `~`,
-    /// no response symbol). Validates both are non-empty and that `covariates`
-    /// is an RHS only.
+    /// A Stage-1 recipe for [`FitConfig::ctn_stage1`]. `response` is the Stage-1 response column and
+    /// `covariates` the right-hand side of its formula, such as `"s(pc1) + s(pc2)"`; both are checked.
+    /// For the whole predictor give fold and group columns too and call [`fit_from_formula`].
+    /// Cross-fitting installs no influence absorber and makes nothing orthogonal.
     pub fn new(
         response: &str,
         covariates: &str,
@@ -426,12 +397,9 @@ pub struct FitConfig {
     pub time_basis: String,
     pub time_degree: usize,
     pub time_num_internal_knots: usize,
-    /// Survival likelihood mode: `Some("transformation" | "location-scale" |
-    /// "weibull" | "marginal-slope" | "latent" | "latent-binary")`, or `None`
-    /// (the default), which resolves to `"transformation"` at the `Surv(...)`
-    /// materialization seam via [`FitConfig::resolved_survival_likelihood`]
-    /// (#2301 — no library-side string default). `Some(_)` on a non-survival
-    /// response is a typed configuration error.
+    /// `"transformation"`, `"location-scale"`, `"weibull"`, `"marginal-slope"`, `"latent"` or
+    /// `"latent-binary"`. `None` is `"transformation"` for a `Surv(...)` response
+    /// ([`FitConfig::resolved_survival_likelihood`]); with any other response a value is refused.
     pub survival_likelihood: Option<String>,
     /// Residual distribution: "gaussian", "logistic", "gumbel".
     pub survival_distribution: String,
@@ -439,14 +407,9 @@ pub struct FitConfig {
     pub threshold_time_degree: usize,
     pub sigma_time_k: Option<usize>,
     pub sigma_time_degree: usize,
-    /// Number of B-spline basis functions on the `log t` margin of the
-    /// **slope** block for the survival marginal-slope family (gam#2765,
-    /// gam#2767). `None` — the default — is a slope that does not move along
-    /// follow-up. Any `Some(k)` makes `b` a fitted surface in `(x, t)`: the
-    /// slope covariate design is tensored against the time margin and the
-    /// row program carries `b` at the row's entry time, at its exit time, and
-    /// the exit-time rate, so the event density picks up the `q₁·c′₁ + ḃᵀz`
-    /// terms a constant slope zeroes out.
+    /// The number of B-splines in `log t` that the slope of a survival marginal-slope fit varies in
+    /// (gam#2765, gam#2767). With `None` the slope does not move along follow-up. With one it is a
+    /// surface in `(x, t)`, read at each row's entry and exit, and its rate enters the event density.
     pub slope_time_k: Option<usize>,
     /// Polynomial degree of that margin. Shares the default (`3`) and the
     /// `k >= degree + 1` admission rule with the threshold and sigma margins.
@@ -461,27 +424,21 @@ pub struct FitConfig {
     pub slope_formula: Option<String>,
     /// Column name for the z (exposure/dose) variable in marginal-slope models.
     pub z_column: Option<String>,
-    /// Residual genetic repair (gam#2924): columns of conditionally centred
-    /// genetic residual features `r = φ − E_ref[φ | S, A]` that enter the
-    /// Bernoulli marginal-slope genetic drive beside the score with one
-    /// ridge-shrunk constant coefficient each, the marginal anchor integrating
-    /// the joint `(z, r)` law. Empty is the single-score family.
+    /// Columns of genetic residual features `r = φ − E_ref[φ | S, A]`, centred by the caller
+    /// (gam#2924). Each enters a Bernoulli marginal slope beside the score with one ridge-shrunk
+    /// constant coefficient, and the marginal anchor integrates the joint law of `(z, r)`.
     pub residual_columns: Vec<String>,
     /// Consume an externally fitted latent score without fitting another
     /// conditional or rank-based transform. This assumes a standard-normal
     /// latent law; freezing an input does not certify its conditional law.
     pub frozen_score: bool,
-    /// The latent measure a marginal-slope kernel integrates against
-    /// (gam#2923): `"auto"` (the default gate: standard-normal where the score
-    /// is adequately normal, the exact empirical law where no pre-transform
-    /// makes it so), `"standard-normal"`, or `"global-empirical"` (always
-    /// anchor on the declared global empirical law of the score). `None` is
-    /// `"auto"`; `frozen_score` pins `"standard-normal"`.
+    /// The law of the score that a marginal slope integrates over (gam#2923): `"standard-normal"`,
+    /// `"global-empirical"`, or `"auto"`, which is the default and takes the first where the score is
+    /// normal enough and its empirical law where no transform makes it so. `frozen_score` pins
+    /// `"standard-normal"`.
     pub latent_measure: Option<String>,
-    /// A declared finite law of the latent score for a survival marginal-slope
-    /// fit (gam#2923): the index is anchored on exactly these nodes and
-    /// weights, the score is taken as supplied, and the law travels with the
-    /// saved model. `None` leaves the measure to `latent_measure`.
+    /// A finite law of the score for a survival marginal slope (gam#2923): the index is anchored on
+    /// exactly these nodes and weights, the score is taken as supplied, and the saved model keeps it.
     pub declared_latent_law: Option<DeclaredLatentLaw>,
     /// The common log-smoothing levels a Bernoulli marginal-slope fit's
     /// multistart searches from beside its derived start (gnomon#2359); `None`
@@ -491,22 +448,13 @@ pub struct FitConfig {
     pub transformation_normal_config: Option<TransformationNormalConfig>,
     /// Optional non-negative per-row training weights column.
     pub weight_column: Option<String>,
-    /// Expectile levels `τ ∈ (0, 1)` for `family = "expectile"`.
+    /// The levels `τ ∈ (0, 1)` of `family = "expectile"`, `[0.5]` without any; refused for every other
+    /// family. The `τ`-expectile minimizes `Σ wᵢ(τ)·(yᵢ − μᵢ)²` with `wᵢ(τ) = τ` where `yᵢ > μᵢ` and
+    /// `1 − τ` elsewhere, so `0.5` is the mean.
     ///
-    /// When `family` resolves to `"expectile"` each level traces the
-    /// conditional `τ`-expectile — the minimizer of the Newey–Powell
-    /// asymmetric squared loss `Σ wᵢ(τ)·(yᵢ − μᵢ)²` with `wᵢ(τ) = τ` if
-    /// `yᵢ > μᵢ` else `1 − τ`, the smooth analogue of the `τ`-quantile.
-    ///
-    /// One level is fitted directly by Least Asymmetrically Weighted Squares
-    /// (LAWS) over the penalized Gaussian-identity GAM; `τ = 0.5` reduces
-    /// exactly to the mean fit. Several levels (strictly increasing) are one
-    /// joint location-scale fit `e_τ(x) = μ(x) + c_τ·σ(x)` whose curves cannot
-    /// cross anywhere (see `fit_expectile_location_scale`). `None` defaults to
-    /// the single median level `[0.5]`. The levels may also be written inline
-    /// as `family = "expectile(0.9)"` or `family = "expectile(0.1, 0.9)"`;
-    /// both spellings together must agree. Setting it with any other family is
-    /// rejected by [`FitConfig::resolve`].
+    /// One level is fitted by asymmetrically weighted least squares. Several, strictly increasing, are
+    /// one location-scale fit `e_τ(x) = μ(x) + c_τ·σ(x)`, whose curves cannot cross. They can also be
+    /// written as `family = "expectile(0.1, 0.9)"`; both spellings together must agree.
     pub expectile_tau: Option<Vec<f64>>,
     /// Cross-fitted predictive CTN, saved with an ordinary marginal-slope outcome.
     pub ctn_stage1: Option<CtnStage1Recipe>,
@@ -533,10 +481,8 @@ pub struct FitConfig {
     /// recover group provenance.
     pub group_metadata: Option<BTreeMap<String, JsonValue>>,
 
-    /// Container type of the caller's training table (`"pandas"`, `"polars"`,
-    /// `"pyarrow"`, `"numpy"`, or `"unknown"` outside a typed table frontend).
-    /// Fitting ignores this field; saved-model builders persist it so every
-    /// current frontend writes the same complete model schema.
+    /// The kind of the caller's table: `"pandas"`, `"polars"`, `"pyarrow"`, `"numpy"`, or
+    /// `"unknown"`. The fit ignores it and the saved model keeps it.
     pub training_table_kind: String,
 
     /// Gamma(shape, rate) priors on the precisions of penalties, each with the
@@ -545,13 +491,9 @@ pub struct FitConfig {
 
     /// Settings for smooths of the main, noise and slope formulas, by the columns of the term.
     pub smooths: Vec<SmoothOverride>,
-    /// Per-smooth resolution requests maintained by the adaptive
-    /// fit→refine→refit loop. Outer `None` means no loop owns this request, so
-    /// raw materialization keeps the ordinary full basis. `Some` activates the
-    /// canonical formula workflow: missing inner entries select each smooth's
-    /// data-derived starting resolution and `Some(r)` requests the next
-    /// evidence-backed resolution for that smooth only. This is in-process
-    /// orchestration state, never a user knob or environment setting.
+    /// The resolution of each smooth, set by the loop that fits, refines and fits again, never by a
+    /// user. The outer `None` builds every smooth at its full basis. An inner `None` takes the starting
+    /// resolution that the data give, `Some(r)` the one the last fit asked for.
     pub adaptive_resolution: Option<Vec<Option<gam_terms::smooth::AdaptiveResolution>>>,
     /// Whether that loop still compares sizes, so the fit needs its evidence
     /// alone ([`FitOptions::evidence_only`]).
@@ -565,26 +507,9 @@ pub struct FitConfig {
     /// The length that the kernel of each smooth had in that fit, where it was learned: the
     /// search for it starts there. Empty without such a fit.
     pub start_lengths: Vec<Option<f64>>,
-    /// Whether the fit computes and publishes a coefficient covariance (and the
-    /// standard errors derived from it). `None` keeps each family's own
-    /// default, which for every path that reaches this field today is "yes";
-    /// `Some(false)` asks for point estimates only.
-    ///
-    /// This exists because it was advice nobody could take (gam#2718). The
-    /// bernoulli marginal-slope refusal for a non-StandardNormal latent measure
-    /// told callers to "fit without inference if only point estimates are
-    /// needed", while `materialize/marginal_slope.rs` set
-    /// `compute_covariance = true` unconditionally, so there was no way to
-    /// comply. The latent survival and latent binary requests also ignored
-    /// this field and computed no covariance at all, which withheld the
-    /// conditional covariance of every latent fit (#2677 B0). The materialized
-    /// custom-family requests now read it through one resolver,
-    /// `materialize::blockwise_fit_options`.
-    ///
-    /// Declining inference is not a way to make a bad covariance acceptable: a
-    /// fit that WOULD have withheld its covariance still withholds it and still
-    /// declares why (see `CovarianceDeclined`). This only avoids paying for one
-    /// that is never read.
+    /// Whether the fit computes a coefficient covariance and the standard errors from it. `None` is
+    /// each family's default, which is yes. `Some(false)` asks for point estimates only and saves the
+    /// time (gam#2718); a fit that has to withhold its covariance does so and says why either way.
     pub compute_covariance: Option<bool>,
     /// A saved model's certified outer point to start from (`warm_start_from`,
     /// gam#3002). Runtime only: the request document cannot carry a model, so the
@@ -673,13 +598,8 @@ pub struct MaterializedModel<'a> {
     /// Scalar terms materialization removed as unidentified. Empty for every
     /// request that does not prune scalar terms.
     pub unidentified_scalar_terms: Vec<UnidentifiedScalarTerm>,
-    /// The survival time basis THIS materialization built, including the time
-    /// anchor it centered at. Persistence must record the basis the fit
-    /// actually used; re-deriving it downstream from the `FitConfig` silently
-    /// diverged whenever the two derivations disagreed — the left-truncation
-    /// anchor switch in `materialize_survival` had no counterpart in the save
-    /// path, so a left-truncated location-scale model persisted an anchor its
-    /// own fit never used (#2470). `None` for every non-survival request.
+    /// The survival time basis that this materialization built, with the anchor it was centred at, so
+    /// that the saved model records the basis the fit used (#2470). `None` for any other response.
     pub survival_time_basis: Option<crate::survival::SavedSurvivalTimeBasis>,
 }
 pub struct ResidualCascadeInputs {
