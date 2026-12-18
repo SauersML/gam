@@ -5,15 +5,14 @@ from __future__ import annotations
 import os
 import shutil
 from collections.abc import Callable
-from dataclasses import dataclass
 from importlib import import_module
-from math import erf, floor, sqrt
+from math import erf, sqrt
 from pathlib import Path
-from statistics import NormalDist
 from typing import Protocol, TypeVar, cast
 
 import numpy as np
 import pandas as pd
+from scipy import stats
 
 _Fixture = TypeVar("_Fixture", bound=Callable[..., object])
 
@@ -76,81 +75,23 @@ def synthetic_large_scale_factory() -> SyntheticLargeScaleFactory:
     return _factory
 
 
-# Mirror of `gam_test_support::calibration::audit_coverage` for the Python
-# calibration tests, which cannot import the Rust harness. Same fixed
-# false-positive rate, same two-sided Wilson score interval, same two-sided
-# gate: a surface passes only when its nominal level lies inside the CI (#3534).
-COVERAGE_FALSE_POSITIVE_RATE = 0.01
+def _assert_uniform(what: str, p_values: np.ndarray, level: float) -> None:
+    """``p_values`` are from U(0, 1), by a Kolmogorov-Smirnov test and by the numbers below ``a``
+    and above ``1 - a``. A test that rejects too seldom fails too. A true one fails each of
+    these seven checks with the probability ``level``."""
+    assert np.all((p_values >= 0.0) & (p_values <= 1.0)), what
+    law = stats.kstest(p_values, "uniform")
+    assert law.pvalue > level, f"{what}: KS D = {law.statistic:.3f}, p = {law.pvalue:.2g}"
+    for a in (0.10, 0.05, 0.01):
+        for side, inside in ((f"p <= {a}", p_values <= a), (f"p > {1.0 - a}", p_values > 1.0 - a)):
+            count = int(np.sum(inside))
+            chance = stats.binomtest(count, p_values.size, a).pvalue
+            assert chance > level, f"{what}: {side} in {count} of {p_values.size}, p = {chance:.2g}"
 
 
-@dataclass(frozen=True)
-class CoverageVerdict:
-    nominal: float
-    replications: int
-    hits: int
-    empirical: float
-    ci_lo: float
-    ci_hi: float
-
-    @property
-    def direction(self) -> str:
-        if self.nominal > self.ci_hi:
-            return "anti-conservative (nominal ABOVE the CI: under-covers / oversized test)"
-        if self.nominal < self.ci_lo:
-            return "conservative (nominal BELOW the CI: over-covers / undersized test)"
-        return "calibrated"
-
-    @property
-    def passed(self) -> bool:
-        return self.ci_lo <= self.nominal <= self.ci_hi
-
-    def describe(self) -> str:
-        return (
-            f"empirical={self.empirical:.4f} (hits {self.hits}/{self.replications}), "
-            f"Wilson CI=[{self.ci_lo:.4f},{self.ci_hi:.4f}] at FPR "
-            f"{COVERAGE_FALSE_POSITIVE_RATE}, nominal {self.nominal} — {self.direction}"
-        )
-
-
-def _coverage_z() -> float:
-    return NormalDist().inv_cdf(1.0 - COVERAGE_FALSE_POSITIVE_RATE / 2.0)
-
-
-def audit_coverage(hits: int, replications: int, nominal: float) -> CoverageVerdict:
-    """Classify `hits / replications` against `nominal` with the two-sided
-    Wilson score interval at `COVERAGE_FALSE_POSITIVE_RATE`."""
-    if replications <= 0:
-        raise ValueError("coverage audit needs at least one replication")
-    if not 0.0 < nominal < 1.0:
-        raise ValueError("nominal coverage must lie in (0, 1)")
-    if not 0 <= hits <= replications:
-        raise ValueError("hit count must lie in [0, replications]")
-    n = float(replications)
-    p_hat = hits / n
-    z = _coverage_z()
-    z2 = z * z
-    denom = 1.0 + z2 / n
-    center = (p_hat + z2 / (2.0 * n)) / denom
-    half = z * sqrt(p_hat * (1.0 - p_hat) / n + z2 / (4.0 * n * n)) / denom
-    return CoverageVerdict(
-        nominal=nominal,
-        replications=replications,
-        hits=hits,
-        empirical=p_hat,
-        ci_lo=max(center - half, 0.0),
-        ci_hi=min(center + half, 1.0),
-    )
-
-
-def replications_resolving_both_tails(nominal: float) -> int:
-    """Smallest replication count at which the two-sided verdict can fail the
-    conservative tail at all: a surface that covers EVERY replication has Wilson
-    lower bound `n / (n + z²)`, which exceeds `nominal` iff
-    `n > z²·nominal / (1 − nominal)`. Below this count a test that never
-    rejects (or an interval that always covers) is indistinguishable from a
-    calibrated one, so a size or coverage audit must run at least this many."""
-    z2 = _coverage_z() ** 2
-    return floor(z2 * nominal / (1.0 - nominal)) + 1
+@pytest.fixture
+def assert_uniform() -> Callable[[str, np.ndarray, float], None]:
+    return _assert_uniform
 
 
 @pytest.fixture
@@ -162,13 +103,3 @@ def gam_program() -> str:
         if place and Path(place).exists():
             return str(place)
     raise AssertionError("no `gam` program in GAM_BIN, target/ or PATH")
-
-
-@pytest.fixture
-def coverage_audit() -> Callable[[int, int, float], CoverageVerdict]:
-    return audit_coverage
-
-
-@pytest.fixture
-def coverage_replications() -> Callable[[float], int]:
-    return replications_resolving_both_tails

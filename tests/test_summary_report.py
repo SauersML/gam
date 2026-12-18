@@ -139,6 +139,42 @@ def test_every_smooth_has_a_row_of_its_own(data, model):
     assert row["edf"] <= min(tensor.edf_total, 35.0) + 1e-6
 
 
+def test_a_factor_takes_no_row_out_of_the_table():
+    """One without a smooth of its own once took all of them."""
+    rng = np.random.default_rng(31)
+    x, code = rng.uniform(0.0, 1.0, 500), np.arange(500) % 5
+    y = np.sin(2.0 * np.pi * x) + 0.3 * rng.standard_normal(500)
+    rows = {"x": x, "g": np.array([f"g{level}" for level in code]), "code": 1.0 * code, "y": y}
+
+    def table(terms):
+        summary = gamfit.fit(rows, f"y ~ {terms}").summary()
+        return {row["name"]: row for row in summary.smooth_terms}
+
+    expected = table("s(x) + group(g)")
+    assert set(expected) == {"g", "s(x)"} and expected["s(x)"]["p_value"] < 1e-6
+    for terms in ("factor(g) + s(x)", "g + s(x)", "s(x) + factor(g)", "factor(code) + s(x)"):
+        found = table(terms)
+        for name in ("s(x)",) if "code" in terms else ("s(x)", "g"):
+            assert found[name].keys() == expected[name].keys(), terms
+            for field, value in expected[name].items():
+                assert found[name][field] == pytest.approx(value, rel=1e-8, abs=0.0), (terms, field)
+
+
+def test_a_diagnosis_follows_from_the_residuals(data, model):
+    found = model.diagnose(data)
+    residuals = data["y"] - np.asarray(model.predict(data))
+    np.testing.assert_allclose(found.residuals, residuals)
+    tss = np.sum((data["y"] - data["y"].mean()) ** 2)
+    assert found.metrics["n_obs"] == 400
+    for name, value in (
+        ("mae", np.mean(np.abs(residuals))),
+        ("rmse", np.sqrt(np.mean(residuals**2))),
+        ("bias", np.mean(residuals)),
+        ("r_squared", 1.0 - np.sum(residuals**2) / tss),
+    ):
+        assert found.metrics[name] == pytest.approx(value, abs=1e-12), name
+
+
 @pytest.mark.parametrize("seed", [2, 10])
 def test_a_smooth_has_no_more_degrees_of_freedom_than_its_model(seed):
     """For these two samples the model once had 1.0 and its only smooth 70.9 (#1356)."""
