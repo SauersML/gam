@@ -921,6 +921,10 @@ fn adaptive_refinements(
                 }
             }
             support = within_reach;
+            // Its score would only say what the other smooths may give up.
+            if !grown(&support) && result.adaptive_bases.iter().flatten().count() == 1 {
+                continue;
+            }
         }
         let directions = match current {
             AdaptiveResolution::HarmonicDegree(_) => result
