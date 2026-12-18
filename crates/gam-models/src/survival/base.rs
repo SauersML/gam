@@ -2909,7 +2909,6 @@ impl WorkingModelSurvival {
         use gam_solve::estimate::reml::penalty_logdet::PenaltyPseudologdet;
         use gam_solve::estimate::reml::reml_outer_engine::{
             ConeNormalizerInput, DenseSpectralOperator, DispersionHandling, HessianFactorization,
-            PenaltyLogdetDerivs,
         };
         use gam_terms::construction::{
             PenaltyFrame, canonicalize_penalty_specs, stable_reparameterization,
@@ -2946,18 +2945,6 @@ impl WorkingModelSurvival {
         let lambdas: Vec<f64> = rho.iter().map(|&r| r.exp()).collect();
 
         let h_dense = state.hessian.to_dense();
-
-        // The joint normalizer `log|Σ_k λ_k S_k|₊` is taken of the blocks together, because
-        // their coefficient ranges may overlap (#2331).
-        let s_k_embedded: Vec<Array2<f64>> = active_penalty_blocks
-            .iter()
-            .map(|b| {
-                let mut s = Array2::<f64>::zeros((p, p));
-                let (rs, re) = (b.range.start, b.range.end);
-                s.slice_mut(ndarray::s![rs..re, rs..re]).assign(&b.matrix);
-                s
-            })
-            .collect();
 
         // Wood's (2011) stable reparameterization, an orthogonal `Q_s` from the same
         // penalties (#2331). Only a block of numerical rank zero is dropped from it; the
@@ -3004,17 +2991,11 @@ impl WorkingModelSurvival {
         let qs = &reparam.qs;
         let turned_hessian = qs.t().dot(&h_dense).dot(qs);
         let turned_beta = qs.t().dot(beta);
-        let logdet = PenaltyPseudologdet::from_components(&s_k_embedded, &lambdas)
-            .map_err(EstimationError::InvalidInput)?;
-        let (first, second) = logdet
-            .rho_derivatives(&s_k_embedded, &lambdas)
-            .map_err(EstimationError::InvalidInput)?;
-        let penalty_logdet = PenaltyLogdetDerivs {
-            value: logdet.value(),
-            value_error: logdet.value_error(),
-            first,
-            second: Some(second),
-        };
+        // `log|Σ_k λ_k S_k|₊` is of the blocks together, because their coefficients may overlap
+        // (#2331).
+        let penalty_logdet = PenaltyPseudologdet::from_penalties(&canonical_penalties, &lambdas, p)
+            .map_err(EstimationError::InvalidInput)?
+            .log_strength_derivatives(&canonical_penalties, &lambdas);
 
         // The mode moves only along the monotonicity face as ρ changes, so the gradient
         // differentiates along the same face, or it is not the derivative of the value where
