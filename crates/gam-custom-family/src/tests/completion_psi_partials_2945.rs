@@ -168,6 +168,31 @@ impl JeffreysThirdInformationDerivative for ScaledRows {
         assert_specs_consistent(specs, "scaled-rows third derivative");
         Ok(Some(self.moved_axes(0, &block_states[0].eta, &[d_beta_u_flat, d_beta_v_flat])))
     }
+
+    /// Axis by axis, where a family with rows contracts them.
+    fn traced_axis_derivatives(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        basis: ndarray::ArrayView2<'_, f64>,
+        weights: &Array2<f64>,
+        directions: &Array2<f64>,
+    ) -> Result<Option<(Array1<f64>, Array2<f64>)>, String> {
+        assert_specs_consistent(specs, "scaled-rows traced derivatives");
+        let met = |along: &[&Array1<f64>]| {
+            let axes = self.moved_axes(0, &block_states[0].eta, along);
+            let rows = jeffreys_rotated_axis_rows(&axes, basis).expect("the axes in the basis");
+            (weights * &rows).sum()
+        };
+        let units = [array![1.0, 0.0], array![0.0, 1.0]];
+        let columns: Vec<Array1<f64>> =
+            directions.columns().into_iter().map(|column| column.to_owned()).collect();
+        let count = columns.len();
+        Ok(Some((
+            units.iter().map(|unit| met(&[unit])).collect(),
+            Array2::from_shape_fn((count, count), |(k, l)| met(&[&columns[k], &columns[l]])),
+        )))
+    }
 }
 
 impl JeffreysCompletionOuterDerivatives for ScaledRows {
@@ -352,4 +377,39 @@ fn the_outer_hessian_needs_both_psi_partials_of_the_completion_2945() {
         distance.iter().all(|distance| *distance <= 1.0),
         "the outer Hessian {hessian} is {distance} bars from the gradient's derivative {reference}"
     );
+}
+
+/// What the outer Hessian reads from the prior for a pair of responses is the trace of the drift it
+/// doesn't form.
+#[test]
+fn the_traces_of_the_prior_are_those_of_its_drifts() {
+    let specs = [default_diagonal_exact_hook_spec()];
+    let beta = array![0.3, -0.2];
+    let eta = MovingCompletionFamily::design().dot(&beta);
+    let states = [ParameterBlockState { beta, eta }];
+    let prior = OuterJeffreys::at(&ScaledRows { psi: 0.2 }, &states, &specs)
+        .expect("the prior evaluates")
+        .expect("three rows leave the prior something to do");
+    let factor = array![[0.8, -0.3], [0.2, 1.1]];
+    let (v, w) = (array![0.6, -0.9], array![0.4, 0.7]);
+    let triples = [
+        (v.clone(), v.clone(), array![0.2, 0.5]),
+        (v.clone(), w.clone(), array![-0.7, 0.3]),
+        (w.clone(), w.clone(), array![0.0, 0.0]),
+    ];
+    let traces = prior
+        .calculus
+        .second_traces(&factor, &triples)
+        .expect("the traces evaluate")
+        .expect("the family contracts its derivatives");
+    for ((v, w, second), found) in triples.iter().zip(traces) {
+        let along = prior.calculus.first(std::slice::from_ref(second), false).expect("a drift");
+        let both = prior.calculus.second(&[(v.clone(), w.clone())], false).expect("a drift");
+        let expected = (&factor * &(&along[0] + &both[0]).dot(&factor)).sum();
+        assert!(expected.abs() > 1e-6, "a trace of {expected} shows nothing");
+        assert!(
+            (found - expected).abs() <= 1e-10 * (1.0 + expected.abs()),
+            "the trace is {found} and the drift's is {expected}"
+        );
+    }
 }
