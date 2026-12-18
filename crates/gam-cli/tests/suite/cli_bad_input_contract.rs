@@ -277,6 +277,10 @@ fn an_event_table_that_cannot_be_used_is_a_data_refusal() {
     assert!(error.contains("has an event at 1, after its exit 0.5"), "{error}");
     scratch.write("subjects.csv", "id,entry,exit\na,0,4\nb,0,4\n");
     scratch.refusal(&fit("s(time"), Formula);
+    // One missing number once made a category of the column, with a level for each number.
+    scratch.write("covariates.csv", "id,start,x\na,0,1.5\nb,0,NA\n");
+    let error = scratch.refusal(&[&fit("1")[..], &["--covariates", "covariates.csv"]].concat(), Data);
+    assert!(error.contains("covariate \"x\" is missing or not finite in row 2"), "{error}");
 }
 
 #[test]

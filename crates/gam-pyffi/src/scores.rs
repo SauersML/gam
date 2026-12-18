@@ -94,14 +94,37 @@ fn require_outcomes(event_times: &[f64], events: &[f64], rows: usize) -> PyResul
     Ok(())
 }
 
-/// Harrell's C-index, NaN when no pair of rows can be compared.
+/// Harrell's C-index, NaN when no pair of rows can be compared. Without `risk_score` the rows are
+/// ranked by their `cumulative_hazard` at the largest of `event_times`.
 #[pyfunction]
-fn survival_concordance(
+#[pyo3(signature = (times, cumulative_hazard, event_times, events, risk_score=None))]
+fn survival_concordance<'py>(
+    times: PyReadonlyArray1<'py, f64>,
+    cumulative_hazard: PyReadonlyArray2<'py, f64>,
     event_times: Vec<f64>,
-    risk_score: Vec<f64>,
     events: Vec<f64>,
+    risk_score: Option<Vec<f64>>,
 ) -> PyResult<f64> {
-    require_outcomes(&event_times, &events, risk_score.len())?;
+    let (times, curves) = (times.as_array(), cumulative_hazard.as_array());
+    let rows = curves.nrows();
+    require_outcomes(&event_times, &events, rows)?;
+    let risk_score = match risk_score {
+        Some(score) if score.len() == rows => score,
+        Some(score) => {
+            return Err(DataError::new_err(format!(
+                "{rows} rows are predicted, but risk_score has {} values",
+                score.len()
+            )));
+        }
+        None => {
+            let last = event_times.iter().copied().fold(0.0, f64::max);
+            SurvivalSurface::new(SurvivalSurfaceKind::CumulativeHazard, times, curves)
+                .and_then(|surface| surface.interpolate(aview1(&[last])))
+                .map_err(py_value_error)?
+                .column(0)
+                .to_vec()
+        }
+    };
     Ok(harrell_concordance(&event_times, &events, &risk_score).unwrap_or(f64::NAN))
 }
 
