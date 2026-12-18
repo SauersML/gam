@@ -315,7 +315,6 @@ mod tests {
                 block.initial_log_lambdas = array![value];
             }
             let options = BlockwiseFitOptions { inner_tol: 1e-8, ..BlockwiseFitOptions::default() };
-            let options = crate::outer_subsample::exact_outer_options(&options);
             let layout = CustomFamilyHyperLayout::new(vec![Vec::new(); 3], Vec::new(), Array1::zeros(0))
                 .expect("no coordinates beside the strengths");
             rise.evaluate(&self.family, &blocks, &options, [rho, rho], &Arc::new(layout), Vec::new(), mode)
