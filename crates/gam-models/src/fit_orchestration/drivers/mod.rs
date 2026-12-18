@@ -33,6 +33,7 @@ use gam_solve::estimate::{
     UnifiedFitResult, UnifiedFitResultParts, fit_gamwith_heuristic_log_lambdas,
 };
 
+use gam_solve::constrained_posterior::{ShapedCurve, ShapedCurves};
 use gam_solve::estimate::reml::DirectionalHyperParam;
 
 // #1521: `freeze_term_collection_from_design` relocated DOWN into gam_terms::smooth

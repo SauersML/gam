@@ -237,7 +237,7 @@ fn smoothing_corrected_factorized_backend<'a>(
             .transpose()?;
         backend.with_smoothing_correction(factors.spread, |ambient| match posterior.zip(shift) {
             Some((posterior, shift)) => {
-                let normals = ambient.apply_columns(&posterior.constraints.a.t().to_owned())?;
+                let normals = ambient.apply_columns(&posterior.normal_rows()?.reversed_axes())?;
                 Ok(posterior.under(normals.view(), &shift)?.correction()?.cloned())
             }
             None => Ok(None),

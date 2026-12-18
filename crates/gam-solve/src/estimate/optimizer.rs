@@ -272,7 +272,7 @@ pub(crate) fn optimize_external_design_with_specs(
     let free = accept_fit(&state, &cfg, None, y, w, offset, &rho)?;
     let constrained = constraints
         .as_ref()
-        .filter(|_| !gaussian)
+        .filter(|_| !gaussian && opts.fit.shaped_curves.is_none())
         .map(|constraints| accept_fit(&state, &cfg, Some(constraints), y, w, offset, &rho))
         .transpose()?;
     let accepted = constrained.as_ref().unwrap_or(&free);
@@ -346,11 +346,12 @@ pub(crate) fn optimize_external_design_with_specs(
     let constrained_posterior = match (&constraints, &nearest) {
         (Some(constraints), Some(nearest)) if !opts.fit.evidence_only => {
             Some(inference::constrained_posterior(
-                accepted,
+                &fit,
                 nearest,
                 &factors.transformed,
                 &dispersion,
                 constraints,
+                opts.fit.shaped_curves.as_ref(),
             )?)
         }
         _ => None,

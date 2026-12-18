@@ -55,6 +55,7 @@ fn fully_pinned_correction(covariance: &Array2<f64>, overshoot_ulps: f64) -> Con
         normal_mean_shift: array![0.0_f64],
         rows: vec![0],
         walls: gam_problem::LinearInequalityConstraints { a: Array2::zeros((0, 1)), b: Array1::zeros(0) },
+        nearest: None,
     }
 }
 
