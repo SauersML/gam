@@ -1417,7 +1417,7 @@ fn format_g(value: f64, significant: usize) -> String {
 /// The kind of a saved multinomial model.
 pub const SAVED_MULTINOMIAL_KIND: &str = "multinomial";
 /// The version of its saved form. Every change of [`MultinomialSavedModel`] raises it.
-const SAVED_MULTINOMIAL_VERSION: u64 = 6;
+const SAVED_MULTINOMIAL_VERSION: u64 = 7;
 
 impl MultinomialSavedModel {
     /// The columns a prediction reads.
