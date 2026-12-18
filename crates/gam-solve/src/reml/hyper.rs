@@ -3,14 +3,11 @@ use super::reml_outer_engine::DesignDriftOperator;
 use gam_linalg::matrix::{DesignMatrix, SignedWeightsArc};
 use ndarray::Zip;
 
-#[inline]
 pub(crate) fn directional_curvature_weights(
     c_array: &Array1<f64>,
     eta_direction: &Array1<f64>,
 ) -> Array1<f64> {
-    let crate::pirls::DirectionalWorkingCurvature::Diagonal(weights) =
-        crate::pirls::directionalworking_curvature_from_c_array(c_array, eta_direction);
-    weights
+    c_array * eta_direction
 }
 
 // ─── Binomial auxiliary terms for link-parameter ext_coord construction ───

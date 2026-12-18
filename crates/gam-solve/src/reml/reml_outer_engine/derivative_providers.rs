@@ -206,8 +206,7 @@ impl SinglePredictorGlmDerivatives {
     /// traces must not read it from a dense matrix: see [`DesignDriftOperator`].
     fn first_along(&self, response: &Array1<f64>) -> Result<Option<DriftDerivResult>, String> {
         let x_v = self.x_transformed.matrixvectormultiply(response);
-        let crate::pirls::DirectionalWorkingCurvature::Diagonal(mut neg_c_xv) =
-            crate::pirls::directionalworking_curvature_from_c_array(&self.c_array, &x_v);
+        let mut neg_c_xv = &self.c_array * &x_v;
         neg_c_xv.mapv_inplace(|value| -value);
         FiniteSignedWeightsView::try_from_array(&neg_c_xv)?;
         Ok(Some(DriftDerivResult::Operator(Arc::new(DesignDriftOperator {
@@ -229,13 +228,7 @@ impl SinglePredictorGlmDerivatives {
         let x_vl = self.x_transformed.matrixvectormultiply(v_l);
         let x_ukl = self.x_transformed.matrixvectormultiply(u_kl);
 
-        let n = self.x_transformed.nrows();
-        let mut weights = Array1::zeros(n);
-
-        // Exact c ⊙ X u_{kl} on the represented Hessian curvature surface.
-        let crate::pirls::DirectionalWorkingCurvature::Diagonal(first_weights) =
-            crate::pirls::directionalworking_curvature_from_c_array(&self.c_array, &x_ukl);
-        weights.assign(&first_weights);
+        let mut weights = &self.c_array * &x_ukl;
 
         // + d ⊙ (X vₖ) ⊙ (X vₗ), on every row: an observed weight is legitimately
         // non-positive under a non-canonical link, and its row still curves.
