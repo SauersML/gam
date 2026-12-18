@@ -866,11 +866,10 @@ fn sample_bounded(
             Some(value + bounded.log_prior(coordinates, ridges, gradient)?)
         })
     };
-    let followed: Option<&dyn Fn() -> LogDensity<'_>> =
-        match fit.artifacts.jeffreys_arming_evidence {
-            Some(_) => None,
-            None => Some(&log_density),
-        };
+    let followed: Option<&dyn Fn() -> _> = match fit.artifacts.jeffreys_arming_evidence {
+        Some(_) => None,
+        None => Some(&log_density),
+    };
     let to_coefficients = |mut draws: ArrayViewMut2<'_, f64>| {
         for draw in draws.rows_mut() {
             bounded.to_coefficients(draw);
