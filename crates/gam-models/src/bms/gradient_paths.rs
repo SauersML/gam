@@ -746,20 +746,6 @@ pub(super) fn rigid_pooled_probit_pilot_eta(
     Ok(out)
 }
 
-/// The BMS exact-joint ρ seed in `[marginal | slope | extra]` penalty order.
-pub(super) fn joint_rho_seed(
-    marginal_penalties: usize,
-    slope_penalties: usize,
-    extra_rho0: &[f64],
-) -> Array1<f64> {
-    let rho_dim = marginal_penalties + slope_penalties + extra_rho0.len();
-    let mut rho0vec = Array1::<f64>::zeros(rho_dim);
-    for (idx, &value) in extra_rho0.iter().enumerate() {
-        rho0vec[marginal_penalties + slope_penalties + idx] = value;
-    }
-    rho0vec
-}
-
 /// The BMS exact-joint setup: the ρ seed with the domain its caller derived over
 /// the realized blocks (#2812), and the marginal and slope κ geometry.
 pub(super) fn joint_setup(

@@ -1,18 +1,10 @@
 use crate::custom_family::{
     BlockEffectiveJacobian, BlockWorkingSet, BlockwiseFitOptions,
-    CustomFamily, CustomFamilyJointHyperModeSelection, CustomFamilyWarmStart, EvalMode,
+    CustomFamily, CustomFamilyWarmStart, EvalMode,
     ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, FamilyEvaluation,
     FamilyLinearizationState, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix,
-    custom_family_outer_hessian_absence, evaluate_custom_family_joint_hyper_best_mode_shared,
-    fit_custom_family_fixed_log_lambdas_from_mode_selection,
-    joint_hyper_options_for_outer_tolerance, upgrade_custom_family_joint_hyper_mode_shared,
 };
-use crate::exact_mode_branch::ExactCoefficientModeBranch;
-use crate::fit_orchestration::drivers::{
-    ExactJointEvaluation, ExactJointHyperSetup, SpatialFitProvenance,
-    build_term_collection_designs_and_freeze_joint, optimize_spatial_length_scale_exact_joint_typed,
-    spatial_length_scale_term_indices,
-};
+use crate::fit_orchestration::drivers::{ExactJointHyperSetup, spatial_length_scale_term_indices};
 use crate::inference::model::SavedLatentZNormalization;
 use crate::inference::predict_io::FittedLatentScoreMap;
 use crate::marginal_slope_shared::{
@@ -29,11 +21,7 @@ use crate::row_kernel::{
     RowKernel, RowKernelHessianWorkspace, build_row_kernel_cache, row_kernel_gradient,
     row_kernel_hessian_dense, row_kernel_log_likelihood,
 };
-use crate::spatial_psi_bridge::{
-    CoefficientSpatialPsiBlockTransform, build_block_spatial_psi_derivatives,
-    build_block_spatial_psi_derivatives_with_transform,
-};
-use crate::survival::lognormal_kernel::{FrailtyScale, FrailtySpec};
+use crate::survival::lognormal_kernel::FrailtySpec;
 use gam_linalg::matrix::{DesignMatrix, SymmetricMatrix};
 use gam_problem::{
     ExactNewtonJointPsiSecondOrderTerms, ExactNewtonJointPsiTerms, ExactNewtonJointPsiWorkspace,
@@ -41,13 +29,11 @@ use gam_problem::{
 };
 use gam_solve::pirls::LinearInequalityConstraints;
 use gam_terms::smooth::{
-    SpatialLengthScaleOptimizationOptions, SpatialLogKappaCoords, TermCollectionDesign,
-    TermCollectionSpec,
+    SpatialLogKappaCoords, TermCollectionDesign, TermCollectionSpec,
 };
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayViewMut1, s};
 use rayon::iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -3684,6 +3670,7 @@ pub(crate) mod estimated_latent_law;
 pub(crate) mod exact_eval_cache;
 mod expected_information;
 pub(crate) mod family;
+pub(crate) mod fit;
 pub(crate) mod gradient_paths;
 pub(crate) mod hessian_paths;
 pub(crate) mod install_flex;
@@ -4162,8 +4149,7 @@ mod residual_score_zeta_2985_tests;
 #[cfg(test)]
 mod test_support;
 
-pub(crate) use block_specs::finite_law_in_standard_units;
-pub(crate) use block_specs::fit_bernoulli_marginal_slope_terms;
+pub(crate) use fit::{finite_law_in_standard_units, fit_bernoulli_marginal_slope_terms};
 pub use conditional_score_covariance::{
     ConditionalScoreCoordinate, ConditionalScoreCovariance, ScoreCovarianceField,
 };
