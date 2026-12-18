@@ -163,6 +163,15 @@ def test_an_observation_band_of_a_weighted_model_needs_the_weights(frame):
         model.predict(rows, interval=0.9, observation_interval=True)
 
 
+def test_a_conformal_set_takes_its_labelled_rows_once(label_model, frame):
+    """The model does not hold them."""
+    for rows in ({}, {"training_data": frame, "calibration": frame}):
+        with pytest.raises(FormulaError, match="exactly one of training_data"):
+            label_model.predict(frame, interval="conformal", **rows)
+    with pytest.raises(FormulaError, match="training_data= applies only"):
+        label_model.predict(frame, training_data=frame)
+
+
 @pytest.mark.parametrize(
     ("option", "message"),
     [

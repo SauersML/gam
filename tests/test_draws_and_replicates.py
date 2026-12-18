@@ -95,6 +95,26 @@ def test_the_draws_name_the_sampler_that_made_them(family, method, exact):
         assert 0.0 < posterior.acceptance_rate <= 1.0
 
 
+@pytest.mark.parametrize("family", ["gaussian", "binomial"])
+def test_a_few_draws_are_refused_and_the_fewest_make_a_table(family):
+    """No draws once ended in a panic, or in an empty posterior (#399). Four in each of the two
+    chains are the fewest that say whether the chains agree."""
+    rng, x, mean = _wave(100, 399)
+    data = {"x": x, "y": (rng.random(100) < 1.0 / (1.0 + np.exp(-mean))).astype(float)}
+    model = gamfit.fit(data, "y ~ x", family=family)
+    for samples in range(4):
+        with pytest.raises(gamfit.errors.GamfitError, match="n_samples"):
+            model.sample(data, samples=samples)
+    draws = model.sample(data, samples=4, seed=123)
+    assert draws.samples.shape == (8, 2)
+    table = draws.summary(level=0.9)
+    assert list(table.index) == list(draws.coefficient_names)
+    assert list(table.columns) == ["mean", "std", "lower", "upper"]
+    np.testing.assert_allclose(table["mean"], np.mean(draws.samples, axis=0), atol=1e-12)
+    bounds = np.quantile(draws.samples, [0.05, 0.95], axis=0).T
+    np.testing.assert_allclose(table[["lower", "upper"]], bounds, rtol=1e-12)
+
+
 def test_the_program_draws_coefficients_and_responses(tmp_path, gam_program):
     """``gam sample`` had no sampler for a beta fit. ``gam generate`` drew from a transformation
     model on the scale of its scores, where the mean fell as the covariate rose."""
