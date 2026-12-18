@@ -420,8 +420,8 @@ fn deterministic_gaussian_standard_fit(
             // the penalties are not one operator. Normalizing the shares to the
             // rank used to hide that, so it refuses instead (#2901).
             let joint_penalty_rank = u.ncols();
-            let mut measured_infinite_trace = gam_math::sparse_grid::CompensatedSum::default();
-            let mut infinite_trace_band = gam_math::sparse_grid::CompensatedSum::default();
+            let mut measured_infinite_trace = gam_math::roundoff::CompensatedSum::default();
+            let mut infinite_trace_band = gam_math::roundoff::CompensatedSum::default();
             for ((&trace, &band), face) in raw_traces
                 .iter()
                 .zip(trace_bands.iter())
@@ -938,7 +938,7 @@ mod exact_gaussian_boundary_design_reuse_tests {
         let mut data = noisy_surface();
         let formula = "y ~ s(x0) + s(x1)";
         match exact_gaussian_boundary(&request_for(formula, &data)).expect("boundary check") {
-            ExactGaussianVerdict::Interior(design) => assert!(design.design.as_dense().is_none()),
+            ExactGaussianVerdict::Interior(design) => assert!(design.design.as_dense_ref().is_none()),
             _ => panic!("a noisy response has no exact fit"),
         }
         for mut row in data.values.rows_mut() {
@@ -946,7 +946,7 @@ mod exact_gaussian_boundary_design_reuse_tests {
         }
         match exact_gaussian_boundary(&request_for(formula, &data)).expect("boundary check") {
             ExactGaussianVerdict::Boundary(boundary) => {
-                assert!(boundary.design.design.as_dense().is_some());
+                assert!(boundary.design.design.as_dense_ref().is_some());
             }
             _ => panic!("a line is an exact fit of two smooths"),
         }
@@ -1174,7 +1174,7 @@ fn exact_gaussian_boundary(
     // Noise shows in a few rows, and most responses are noisy. The design keeps a dense copy once
     // it has one, as long as the fit itself.
     if a_few_rows_refute_an_exact_fit(&design.design, &adjusted_response, request.weights.as_ref())
-        || (design.design.as_dense().is_none()
+        || (design.design.as_dense_ref().is_none()
             && a_row_refutes_an_exact_fit(
                 &design.design,
                 &adjusted_response,

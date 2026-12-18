@@ -33,6 +33,7 @@ use gam_math::probability::{
     normal_cdf_and_pdf, normal_logsf, standard_normal_quantile_from_log_cdf,
     standard_normal_quantile_from_tails,
 };
+use gam_math::special::HALF_LN_TWO_PI;
 use gam_problem::LinearInequalityConstraints;
 use ndarray::linalg::general_mat_mul;
 use ndarray::{Array1, Array2, ArrayView1, ArrayViewMut2, Axis, s};
@@ -504,15 +505,13 @@ impl TruncatedStandardNormal {
 /// Relative rounding of `exp(ln φ(t) − log_mass)`: the exponent's absolute
 /// rounding, which `exp` turns into a relative one, and the `exp`'s own.
 fn density_ratio_relative_band(t: f64, log_mass: f64) -> f64 {
-    const LOG_SQRT_2PI: f64 = 0.918_938_533_204_672_7;
-    gam_linalg::roundoff::accumulation_band(3, 0.5 * t * t + LOG_SQRT_2PI + log_mass.abs())
+    gam_linalg::roundoff::accumulation_band(3, 0.5 * t * t + HALF_LN_TWO_PI + log_mass.abs())
         + gam_linalg::roundoff::accumulation_growth(1)
 }
 
 /// `ln φ(t)`; `−∞` at `t = ±∞`, which is the limit `φ` has there.
 fn standard_normal_log_density(t: f64) -> f64 {
-    const LOG_SQRT_2PI: f64 = 0.918_938_533_204_672_7;
-    -0.5 * t * t - LOG_SQRT_2PI
+    -0.5 * t * t - HALF_LN_TWO_PI
 }
 
 /// The conditional law every coordinate of the separation of variables draws

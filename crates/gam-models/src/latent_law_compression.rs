@@ -50,7 +50,7 @@
 //! in near-equal widths; sparse tails end in exact atoms where they matter.
 
 use gam_math::probability::{normal_logcdf, signed_probit_logcdf_and_mills_ratio};
-use gam_math::special::softplus;
+use gam_math::special::{HALF_LN_TWO_PI, softplus};
 use rayon::prelude::*;
 
 use crate::latent_anchor::{AnchorGrid, AnchorGridOwned, solve_anchor};
@@ -66,8 +66,6 @@ const CERTIFICATE_DOUBLINGS: usize = 40;
 /// Missed anchors a refinement adds as design points, worst first: every
 /// refinement at least resolves the anchors furthest over their target.
 const REFINEMENT_POINTS: usize = 64;
-
-const LN_SQRT_2PI: f64 = 0.918_938_533_204_672_7;
 
 /// `√(3 − √6)` and `√(3 + √6)`: the critical points of `|x³ − 3x|·φ(x)`.
 const HERMITE3_DENSITY_CRITICAL: [f64; 4] = [
@@ -199,7 +197,7 @@ impl LawBin {
 
 /// `log max_{x ∈ [lo, hi]} |x³ − 3x|·φ(x)`.
 fn log_max_hermite3_density(lo: f64, hi: f64) -> f64 {
-    let at = |x: f64| (x * x * x - 3.0 * x).abs().ln() - 0.5 * x * x - LN_SQRT_2PI;
+    let at = |x: f64| (x * x * x - 3.0 * x).abs().ln() - 0.5 * x * x - HALF_LN_TWO_PI;
     let mut best = at(lo).max(at(hi));
     for &x in &HERMITE3_DENSITY_CRITICAL {
         if lo < x && x < hi {

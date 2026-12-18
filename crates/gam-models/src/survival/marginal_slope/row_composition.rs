@@ -1102,6 +1102,16 @@ impl<'f> RowComposition<'f> {
         self.family.flex_row(row, self.states, &self.primary, q)
     }
 
+    /// The flexible row `row` with the index its latent scores move.
+    pub(crate) fn flex_row_in_scores(
+        &self,
+        row: usize,
+        zeta: &ZetaRow<'_>,
+    ) -> Result<FlexRowInScores<'_>, String> {
+        let q = zeta.q_values();
+        self.family.flex_row_in_scores(row, self.states, &self.primary, [q.q0, q.q1, q.qd1])
+    }
+
     /// Row `row`'s calculus for ζ derivatives through order `order`.
     fn calculus(&self, row: usize, order: usize) -> Result<RowCalculus<'_>, String> {
         let family = self.family;

@@ -182,27 +182,6 @@ impl DenseDesignOperator for ConditionedDesign {
         out
     }
 
-    /// X_c'(w⊙y) = a⊙(X'(w⊙y)) - d·Σ(w⊙y)
-    fn compute_xtwy(&self, weights: &Array1<f64>, y: &Array1<f64>) -> Result<Array1<f64>, String> {
-        if y.len() != self.nrows() {
-            return Err(format!(
-                "ConditionedDesign::compute_xtwy response length mismatch: y={}, nrows={}",
-                y.len(),
-                self.nrows()
-            ));
-        }
-        certify_signed_weights("ConditionedDesign::compute_xtwy", weights, self.nrows())?;
-        let mut result = self.inner.compute_xtwy(weights, y)?;
-        if self.columns.is_empty() {
-            return Ok(result);
-        }
-        let sum_wy: f64 = weights.iter().zip(y.iter()).map(|(&w, &yi)| w * yi).sum();
-        for &(j, mean, scale) in &self.columns {
-            result[j] = (result[j] - mean * sum_wy) / scale;
-        }
-        Ok(result)
-    }
-
     fn row_chunk_into(
         &self,
         rows: Range<usize>,
@@ -219,13 +198,5 @@ impl DenseDesignOperator for ConditionedDesign {
         }
         out.assign(&chunk);
         Ok(())
-    }
-
-    fn to_dense(&self) -> Array2<f64> {
-        let mut dense = self.inner.to_dense();
-        for &(j, mean, scale) in &self.columns {
-            dense.column_mut(j).mapv_inplace(|v| (v - mean) / scale);
-        }
-        dense
     }
 }

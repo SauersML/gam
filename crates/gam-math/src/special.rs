@@ -9,6 +9,9 @@ pub use crate::polygamma::{
     polygamma_stack, stirling_gap, stirling_gap_stack, tetragamma, trigamma,
 };
 
+/// `½ ln 2π`, the double nearest: Stirling's constant, and `−ln φ(0)` of the standard normal.
+pub const HALF_LN_TWO_PI: f64 = 0.918_938_533_204_672_8;
+
 /// `C(n,k) = n! / (k!·(n−k)!)` as `f64`, exact up to `2^53`; `0.0` for `k > n`. The recurrence
 /// `C(n,j+1) = C(n,j)·(n−j)/(j+1)` runs `min(k, n−k)` steps and forms no factorial.
 #[inline]

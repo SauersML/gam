@@ -116,9 +116,7 @@ pub(crate) fn inverse_link_log_survival_checked(
     eta: f64,
 ) -> Result<f64, SurvivalLocationScaleError> {
     Ok(match inverse_link {
-        InverseLink::Standard(StandardLink::Probit) => {
-            probit_log_survival_and_ratio_derivatives(eta).0
-        }
+        InverseLink::Standard(StandardLink::Probit) => gam_math::probability::normal_logsf(eta),
         InverseLink::Standard(StandardLink::Logit) => -gam_math::special::softplus(eta),
         InverseLink::Standard(StandardLink::CLogLog) => -eta.exp(),
         _ => {

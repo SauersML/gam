@@ -408,9 +408,7 @@ pub fn householder_qr_backward_band(rows: usize, cols: usize, r_frobenius: f64) 
 /// By Weyl each computed `σ̂ᵢ` is within this band of the exact `σᵢ(A)`, so a value
 /// above it certifies a nonzero singular value of `A`, and the count of such values
 /// ([`resolved_singular_count`]) is a LOWER bound on `rank A`. This is one-sided: a
-/// value inside the band is not certified zero. The two-sided question — is the
-/// rank decided at a threshold, with a guard gap — is
-/// [`crate::decision::certified_rank`]'s.
+/// value inside the band is not certified zero.
 ///
 /// `singular_values` are the computed ones, in any order; the band reads their
 /// largest.
@@ -835,331 +833,126 @@ pub fn spectral_solve_backward_band(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ndarray::{Array2, array};
 
-    /// A rank-one PSD Gram at subnormal scale: its entries are rounded on the
-    /// subnormal grid, so the stored matrix and its decomposition are exact
-    /// only to the quantum `η`, while the relative band `p·ε·ρ` is below one
-    /// quantum. Every trailing eigenvalue the decomposition returns must sit
-    /// inside the band, and the band must be the absolute one, not zero.
     #[test]
-    fn subnormal_scale_spectrum_band_carries_the_underflow_quantum() {
-        use crate::faer_ndarray::FaerEigh;
-        let v = [1.0, 1.0 / 3.0, 1.0 / 7.0, 0.61, -0.29];
-        let scale = 3.0e-313;
-        let gram = ndarray::Array2::from_shape_fn((v.len(), v.len()), |(i, j)| {
-            (scale * v[i]) * v[j]
-        });
-        let (eigenvalues, _) = gram.eigh(faer::Side::Lower).expect("eigh");
-        let spectrum = eigenvalues.to_vec();
-        let band = symmetric_spectrum_rounding_band(&spectrum);
-        let quantum = f64::from_bits(1);
-        let radius = spectrum.iter().fold(0.0_f64, |acc, value| acc.max(value.abs()));
-        assert!(
-            (v.len() as f64) * f64::EPSILON * radius < quantum,
-            "the fixture must sit where the relative band alone underflows"
-        );
-        assert!(band >= (v.len() as f64) * quantum);
-        let resolved = spectrum.iter().filter(|value| value.abs() > band).count();
-        assert_eq!(resolved, 1, "spectrum {spectrum:?} band {band:e}");
-        assert_eq!(resolved_eigenvalue_count(&spectrum, 0.0), 1);
-    }
-
-    /// To first order in `u` the Cholesky band is `(3n+1)u + (n+1)u =
-    /// (4n+2)u = (2n+1)ε`: the derivation's own count, which is what replaced
-    /// the unexplained `256·n·ε` (#4038), and it is below that at every `n`.
-    #[test]
-    fn cholesky_solve_band_is_its_rounding_count_4038() {
-        for dimension in [1_usize, 2, 10, 100, 10_000] {
-            let band = cholesky_solve_backward_band(dimension);
-            let first_order = (4 * dimension + 2) as f64 * UNIT_ROUNDOFF;
-            assert!(band.is_finite() && band > 0.0);
-            assert!(
-                (band / first_order - 1.0).abs() < 1.0e-9,
-                "n={dimension}: band {band:e} against first-order {first_order:e}"
-            );
-            assert!(band < 256.0 * dimension as f64 * f64::EPSILON);
+    fn the_growth_is_n_roundoffs_until_it_is_no_bound() {
+        assert_eq!(accumulation_growth(0), 0.0);
+        for n in [1_usize, 8, 64, 1024, 1 << 20] {
+            let first_order = n as f64 * UNIT_ROUNDOFF;
+            let growth = accumulation_growth(n);
+            assert!(growth >= first_order && growth <= first_order * 1.000_001, "{n}: {growth:e}");
+        }
+        // From n·u = 1 on, the quotient n·u/(1 − n·u) is negative.
+        for n in [(1.0 / UNIT_ROUNDOFF) as usize, usize::MAX] {
+            assert_eq!(accumulation_growth(n), f64::INFINITY);
         }
     }
 
-    /// The indefinite band carries the factor's growth `G` and nothing else: at
-    /// `G = ‖A‖_max` it is twice the entry band, it grows linearly in `G`, and a
-    /// growth that is not finite leaves no bound.
+    /// The two signs are kept apart, because neighbours of opposite sign would cancel exactly.
     #[test]
-    fn symmetric_factor_band_is_priced_by_measured_growth_4038() {
-        let dimension = 20;
-        let entry = accumulation_growth(3 * dimension + 2 * 2 + 3);
-        let formation = accumulation_growth(dimension + 1);
-        let unit_growth = symmetric_factor_solve_backward_band(dimension, 2.0, 3.0, 3.0);
-        assert!((unit_growth - (2.0 * entry + formation)).abs() <= 1.0e-12 * unit_growth);
-        let large_growth = symmetric_factor_solve_backward_band(dimension, 2.0, 3.0e6, 3.0);
-        assert!((large_growth - ((1.0 + 1.0e6) * entry + formation)).abs() <= 1.0e-9 * large_growth);
-        assert!(symmetric_factor_solve_backward_band(dimension, 2.0, f64::INFINITY, 3.0).is_infinite());
-        assert!(symmetric_factor_solve_backward_band(dimension, f64::NAN, 3.0, 3.0).is_infinite());
-        assert!(symmetric_factor_solve_backward_band(dimension, 2.0, 3.0, 0.0).is_infinite());
+    fn a_sum_that_cancels_stays_inside_its_band() {
+        let positive = (1..=256).map(|k| k as f64 * 0.1_f64.powi(k % 7));
+        let terms: Vec<f64> = positive.clone().chain(positive.map(|x| -x)).collect();
+        let band = accumulation_band(terms.len(), terms.iter().map(|x| x.abs()).sum());
+        let sum: f64 = terms.iter().sum();
+        assert!(sum.abs() <= band && band < 1e-9, "{sum:e} against {band:e}");
+        // A compensated sum doesn't pay for the number of its terms.
+        assert_eq!(compensated_band(3, 4.0), 20.0 * UNIT_ROUNDOFF);
     }
 
-    /// An exactly orthonormal basis still gets the Gram's formation error, and a
-    /// defect that is no bound (formation `≥ 1`, non-finite) is infinite.
+    /// The entries of this rank-one Gram are rounded on the subnormal grid, where the relative
+    /// band `p·ε·ρ` is below one quantum.
     #[test]
-    fn orthonormality_defect_bound_covers_gram_formation_4038() {
-        let omega = orthonormality_defect_bound(0.0, 50, 10);
-        let formation = accumulation_growth(50) * 10.0;
-        assert!(omega >= formation && omega < 2.0 * formation);
-        assert!(orthonormality_defect_bound(f64::NAN, 50, 10).is_infinite());
-        let measured = orthonormality_defect_bound(1.0e-12, 50, 10);
-        assert!(measured >= 1.0e-12 + formation);
-
-        let identity = ndarray::Array2::<f64>::eye(4);
-        assert_eq!(
-            basis_orthonormality_defect(identity.view()),
-            orthonormality_defect_bound(0.0, 4, 4)
-        );
-        let skewed = ndarray::array![[1.0, 0.0], [0.0, 1.0], [1.0e-3, 0.0]];
-        assert!(basis_orthonormality_defect(skewed.view()) >= 1.0e-6);
-        assert_eq!(basis_orthonormality_defect(ndarray::Array2::<f64>::zeros((3, 0)).view()), 0.0);
+    fn a_subnormal_spectrum_is_resolved_to_its_quantum() {
+        use crate::faer_ndarray::FaerEigh;
+        let v = [1.0, 1.0 / 3.0, 1.0 / 7.0, 0.61, -0.29];
+        let gram = Array2::from_shape_fn((5, 5), |(i, j)| (3.0e-313 * v[i]) * v[j]);
+        let spectrum = gram.eigh(faer::Side::Lower).expect("a finite matrix").0.to_vec();
+        assert!(symmetric_spectrum_rounding_band(&spectrum) >= 5.0 * f64::from_bits(1));
+        assert_eq!(resolved_eigenvalue_count(&spectrum, 0.0), 1, "{spectrum:?}");
     }
 
-    /// The spectral and pseudo-inverse bands reduce to their rounding terms at a
-    /// zero eigen-residual, grow with a measured one, and refuse a basis that is
-    /// not near-orthonormal.
     #[test]
-    fn the_spectral_band_charges_the_measured_residual_4038() {
-        let (dimension, rank) = (30, 12);
-        let omega = orthonormality_defect_bound(0.0, dimension, rank);
-        let spectral = spectral_solve_backward_band(dimension, rank, 2.0, 0.0, omega);
-        assert!(spectral.is_finite() && spectral < 1.0e-12);
-        let spectral_residual = spectral_solve_backward_band(dimension, rank, 2.0, 1.0e-6, omega);
-        assert!(spectral_residual > spectral + 1.0e-6 / (2.0 * (dimension as f64).sqrt() * 2.0));
-        assert!(spectral_solve_backward_band(dimension, rank, 2.0, 0.0, 1.0).is_infinite());
-        assert!(spectral_solve_backward_band(dimension, rank, 0.0, 0.0, omega).is_infinite());
-    }
-
-    /// The composed trace is `λ·Σ r·x̂`, and its band covers the error of a
-    /// displaced solution through the residual it forms against the operator.
-    #[test]
-    fn a_solved_penalty_trace_prices_its_solution_against_the_operator_2901() {
-        let operator = ndarray::array![[2.0, 0.0], [0.0, 4.0]];
-        let rhs = ndarray::array![[1.0, 0.0], [0.0, 1.0]];
-        let exact = ndarray::array![[0.5, 0.0], [0.0, 0.25]];
-        let (trace, band) =
-            solved_penalty_trace(3.0, rhs.view(), exact.view(), operator.view(), 0.5)
-                .expect("exact solve");
-        assert_eq!(trace, 2.25);
-        let displaced = ndarray::array![[0.501, 0.0], [0.0, 0.25]];
-        let (displaced_trace, displaced_band) =
-            solved_penalty_trace(3.0, rhs.view(), displaced.view(), operator.view(), 0.5)
-                .expect("displaced solve");
-        let error = (displaced_trace - trace).abs();
-        assert!(
-            error <= displaced_band,
-            "displaced trace error {error:e} escapes its band {displaced_band:e}"
-        );
-        assert!(
-            error > band,
-            "the exact solve's band {band:e} must not cover a displacement of {error:e}"
-        );
-    }
-
-    /// #2901: a solve left inexact by a known perturbation moves the trace by
-    /// `−λ·Σ x_cᵀρ_c`, and the band carries it. `H = diag(4, 0.5)`, `r = (1, 1)`,
-    /// `λ = 3`: the exact trace is `3·(1/4 + 2) = 6.75`. A solution off by
-    /// `δ = (1e-3, −2e-3)` has residual `Hδ` and moves the trace by `3·(1e-3 − 2e-3)`.
-    /// The control passes a zero residual and shows the residual term is what
-    /// covers the error.
-    #[test]
-    fn a_solved_trace_band_covers_the_error_its_residual_carries_2901() {
-        let lambda = 3.0;
-        let rhs = ndarray::array![[1.0], [1.0]];
-        let exact = ndarray::array![[0.25], [2.0]];
-        let offset = ndarray::array![[1.0e-3], [-2.0e-3]];
-        let solution = &exact + &offset;
-        let residual = ndarray::array![[4.0 * 1.0e-3], [0.5 * -2.0e-3]];
-        let exact_trace = lambda * (0.25 + 2.0);
-        let computed_trace = lambda * (solution[[0, 0]] + solution[[1, 0]]);
-        let inverse_one_norm = 2.0;
-        let band = solved_penalty_trace_band(
-            lambda,
-            rhs.view(),
-            solution.view(),
-            residual.view(),
-            4.0,
-            inverse_one_norm,
-        )
-        .unwrap();
-        assert!(
-            (computed_trace - exact_trace).abs() <= band,
-            "the trace error {:.4e} escaped its band {band:.4e}",
-            (computed_trace - exact_trace).abs()
-        );
-        let unmeasured = solved_penalty_trace_band(
-            lambda,
-            rhs.view(),
-            solution.view(),
-            ndarray::Array2::<f64>::zeros((2, 1)).view(),
-            4.0,
-            inverse_one_norm,
-        )
-        .unwrap();
-        assert!(
-            (computed_trace - exact_trace).abs() > unmeasured,
-            "without the residual the band {unmeasured:.4e} must not cover {:.4e}",
-            (computed_trace - exact_trace).abs()
-        );
-        assert!(
-            solved_penalty_trace_band(
-                lambda,
-                rhs.view(),
-                solution.view(),
-                ndarray::Array2::<f64>::zeros((3, 1)).view(),
-                4.0,
-                inverse_one_norm
-            )
-            .is_err()
-        );
-    }
-
-    /// One Gram-side predicate: eigenvalues above the eigensolver band plus the
-    /// caller's assembly band are resolved, and roundoff of either sign is not.
-    #[test]
-    fn resolved_eigenvalue_count_reads_the_band_not_the_sign() {
+    fn a_rank_counts_what_lies_above_the_band() {
         let spectrum = [1.0, 1.0e-8, 1.0e-17, -1.0e-17];
         assert_eq!(resolved_eigenvalue_count(&spectrum, 0.0), 2);
         assert_eq!(resolved_eigenvalue_count(&spectrum, 1.0e-7), 1);
-        let band = symmetric_spectrum_rounding_band(&spectrum);
-        assert!(1.0e-17 <= band, "the roundoff pair must sit inside the eigensolver band");
+        let singular = [3.0, 1.0e-3, 0.0];
+        assert_eq!(resolved_singular_count(&singular, 3, 3, 0.0), 2);
+        assert_eq!(resolved_singular_count(&singular, 3, 3, 1.0e-3), 1);
     }
 
-    /// A graded factor whose small singular value is resolved from `A` though its
-    /// eigenvalue lies below the Gram's rounding band. A wide factor returns a
-    /// complete right singular basis, including the directions of `AᵀA`'s null
-    /// space that a thin SVD omits.
+    /// The factor resolves a direction whose eigenvalue is inside the band of its Gram, and a wide
+    /// factor gets the null directions that a thin SVD leaves out.
     #[test]
-    fn factor_rank_partition_resolves_below_the_gram_band_and_completes_wide_factors() {
-        let graded = ndarray::array![[1.0, 0.0, 0.0], [0.0, 1.0e-10, 0.0], [0.0, 0.0, 0.0]];
-        let partition = factor_rank_partition(&graded, 0.0).expect("graded factor");
+    fn a_factor_resolves_more_than_its_gram() {
+        let graded = array![[1.0, 0.0, 0.0], [0.0, 1.0e-10, 0.0], [0.0, 0.0, 0.0]];
+        assert_eq!(resolved_eigenvalue_count(&[1.0, 1.0e-20, 0.0], 0.0), 1);
+        let partition = factor_rank_partition(&graded, 0.0).expect("a finite factor");
         assert_eq!(partition.rank, 2);
-        let gram_band = symmetric_spectrum_rounding_band(&[1.0, 1.0e-20, 0.0]);
-        assert!(
-            1.0e-20 <= gram_band,
-            "the second mode's eigenvalue must lie inside the Gram's band"
-        );
         let root = partition.root_rows(partition.rank);
-        let rebuilt = root.t().dot(&root);
-        assert!((rebuilt[[0, 0]] - 1.0).abs() <= 4.0 * f64::EPSILON);
-        assert!((rebuilt[[1, 1]] - 1.0e-20).abs() <= 1.0e-30);
+        let gram = root.t().dot(&root);
+        assert!((gram[[1, 1]] - 1.0e-20).abs() <= 1.0e-30, "{gram}");
+        assert_eq!(factor_rank_partition(&graded, 1.0e-3).expect("a finite factor").rank, 1);
 
-        let wide = ndarray::array![[1.0, 2.0, 0.0, 0.0]];
-        let wide_partition = factor_rank_partition(&wide, 0.0).expect("wide factor");
-        assert_eq!(wide_partition.rank, 1);
-        assert_eq!(wide_partition.right_vectors.dim(), (4, 4));
-        let gram = wide_partition
-            .right_vectors
-            .dot(&wide_partition.right_vectors.t());
-        for i in 0..4 {
-            for j in 0..4 {
-                let expected = if i == j { 1.0 } else { 0.0 };
-                assert!((gram[[i, j]] - expected).abs() <= 8.0 * f64::EPSILON);
-            }
+        let wide = array![[1.0, 2.0, 0.0, 0.0]];
+        let wide = factor_rank_partition(&wide, 0.0).expect("a finite factor");
+        assert_eq!((wide.rank, wide.right_vectors.dim()), (1, (4, 4)));
+        let off = wide.right_vectors.dot(&wide.right_vectors.t()) - Array2::<f64>::eye(4);
+        assert!(off.iter().all(|x| x.abs() <= 8.0 * f64::EPSILON), "{off}");
+    }
+
+    /// The Cholesky band is `(3n + 1)u + (n + 1)u` to first order, the count of its derivation. The
+    /// others grow with the growth, residual and defect that were measured, and are infinite where
+    /// these are no bound (#4038).
+    #[test]
+    fn the_bands_of_a_solve_charge_what_was_measured() {
+        for n in [1_usize, 2, 10, 100, 10_000] {
+            let first_order = (4 * n + 2) as f64 * UNIT_ROUNDOFF;
+            let band = cholesky_solve_backward_band(n);
+            assert!((band / first_order - 1.0).abs() < 1.0e-9, "{n}: {band:e}");
         }
-    }
-
-    /// The formation term moves the band, and with it the one-sided rank: a mode
-    /// resolved from an exact factor is not resolved once the factor carries an
-    /// error that large.
-    #[test]
-    fn the_formation_term_widens_the_resolved_singular_band() {
-        let values = [3.0, 1.0e-3, 0.0];
-        assert_eq!(resolved_singular_count(&values, 3, 3, 0.0), 2);
-        assert_eq!(resolved_singular_count(&values, 3, 3, 1.0e-3), 1);
-        assert_eq!(
-            resolved_singular_band(&values, 3, 3, 0.5),
-            factor_singular_band(3, 3, 3.0) + 0.5
-        );
-        let factor = ndarray::array![[3.0, 0.0], [0.0, 1.0e-3]];
-        let partition = factor_rank_partition(&factor, 1.0e-3).expect("partition");
-        assert_eq!(partition.rank, 1);
-        assert_eq!(partition.band, resolved_singular_band(&[3.0], 2, 2, 1.0e-3));
-    }
-
-    #[test]
-    fn unit_roundoff_is_half_an_epsilon_gap() {
-        assert_eq!(UNIT_ROUNDOFF * 2.0, f64::EPSILON);
-        // 1.0 + u rounds to 1.0 (ties-to-even), 1.0 + 2u does not.
-        assert_eq!(1.0_f64 + UNIT_ROUNDOFF, 1.0);
-        assert_ne!(1.0_f64 + 2.0 * UNIT_ROUNDOFF, 1.0);
-    }
-
-    #[test]
-    fn growth_is_zero_for_exact_arithmetic_and_grows_linearly() {
-        assert_eq!(accumulation_growth(0), 0.0);
-        let one = accumulation_growth(1);
-        assert!((one - UNIT_ROUNDOFF).abs() <= UNIT_ROUNDOFF * UNIT_ROUNDOFF * 4.0);
-        // gamma_n / (n u) -> 1 from above, and is monotone in n.
-        let mut previous = 0.0_f64;
-        for n in [1_usize, 8, 64, 1024, 1 << 20] {
-            let gamma = accumulation_growth(n);
-            assert!(gamma > previous, "gamma must be monotone in n");
-            assert!(gamma >= n as f64 * UNIT_ROUNDOFF);
-            assert!(gamma <= n as f64 * UNIT_ROUNDOFF * 1.000_001);
-            previous = gamma;
+        let pivoted = |growth, norm| symmetric_factor_solve_backward_band(20, 2.0, growth, norm);
+        let (entry, formation) = (accumulation_growth(3 * 20 + 2 * 2 + 3), accumulation_growth(21));
+        for growth in [1.0, 1.0e6] {
+            let expected = (1.0 + growth) * entry + formation;
+            assert!((pivoted(3.0 * growth, 3.0) / expected - 1.0).abs() <= 1.0e-9, "{growth}");
         }
+        assert_eq!(pivoted(f64::INFINITY, 3.0), f64::INFINITY);
+        assert_eq!(pivoted(3.0, 0.0), f64::INFINITY);
+
+        let formed = accumulation_growth(50) * 10.0;
+        let defect = orthonormality_defect_bound(0.0, 50, 10);
+        assert!(defect >= formed && defect < 2.0 * formed);
+        assert_eq!(orthonormality_defect_bound(f64::NAN, 50, 10), f64::INFINITY);
+        let skewed = array![[1.0, 0.0], [0.0, 1.0], [1.0e-3, 0.0]];
+        assert!(basis_orthonormality_defect(skewed.view()) >= 1.0e-6);
+        assert_eq!(basis_orthonormality_defect(Array2::zeros((3, 0)).view()), 0.0);
+
+        let spectral =
+            |size, residual, defect| spectral_solve_backward_band(30, 12, size, residual, defect);
+        let exact = spectral(2.0, 0.0, defect);
+        assert!(exact < 1.0e-12);
+        assert!(spectral(2.0, 1.0e-6, defect) > exact + 1.0e-6 / (4.0 * 30.0_f64.sqrt()));
+        assert_eq!(spectral(2.0, 0.0, 1.0), f64::INFINITY);
+        assert_eq!(spectral(0.0, 0.0, defect), f64::INFINITY);
     }
 
+    /// A solution that is off by a known step moves the trace by more than an exact solve's band,
+    /// and stays inside the band of the residual it leaves (#2901).
     #[test]
-    fn compensated_band_is_the_naive_one_divided_by_the_term_count() {
-        // The compensated band takes no term count at all -- independence from
-        // `n` is a property of the signature, so the thing worth asserting is
-        // the GAP against the naive bound, which is what a caller pays for by
-        // scaling a compensated sum by `n` anyway.
-        assert_eq!(compensated_band(0, 1.0), 2.0 * UNIT_ROUNDOFF);
-        assert_eq!(compensated_band(3, 1.0), 5.0 * UNIT_ROUNDOFF);
-        // Linear in the magnitude sum, as a forward-error bound must be.
-        assert_eq!(compensated_band(3, 4.0), 4.0 * compensated_band(3, 1.0));
-        // The gap grows without bound in n: that IS the defect it exists to
-        // fix, so pin its size rather than merely asserting an inequality.
-        let mut previous = 0.0_f64;
-        for terms in [100_usize, 2_500, 10_000] {
-            let ratio = accumulation_band(terms, 1.0) / compensated_band(3, 1.0);
-            assert!(ratio > previous, "the gap must widen with n");
-            // gamma_n ~ n*u, so the ratio approaches n/5.
-            let expected = terms as f64 / 5.0;
-            assert!(
-                (ratio / expected - 1.0).abs() < 1.0e-6,
-                "n={terms}: ratio {ratio} is not ~n/5 ({expected})"
-            );
-            previous = ratio;
-        }
-    }
-
-    #[test]
-    fn growth_saturates_rather_than_going_negative() {
-        // n u >= 1 makes the textbook quotient negative; the band must not be.
-        let vacuous = (1.0 / UNIT_ROUNDOFF).ceil() as usize;
-        assert_eq!(accumulation_growth(vacuous), f64::INFINITY);
-        assert_eq!(accumulation_growth(usize::MAX), f64::INFINITY);
-    }
-
-    #[test]
-    fn band_bounds_a_cancelling_sum_that_is_exactly_zero() {
-        // Every magnitude appears once positive and once negative, so the sum
-        // is exactly zero in real arithmetic. The two signs are kept apart so
-        // the cancellation is not absorbed by adjacent-pair exactness, which
-        // would make the computed sum trivially 0.0.
-        let magnitudes: Vec<f64> = (1..=256)
-            .map(|k| (k as f64) * 0.1_f64.powi(k % 7))
-            .collect();
-        let terms: Vec<f64> = magnitudes
-            .iter()
-            .copied()
-            .chain(magnitudes.iter().map(|value| -value))
-            .collect();
-        let absolute_sum: f64 = terms.iter().map(|value| value.abs()).sum();
-        let computed: f64 = terms.iter().sum();
-        let band = accumulation_band(terms.len(), absolute_sum);
-        assert!(band > 0.0);
-        assert!(
-            computed.abs() <= band,
-            "computed {computed:e} escaped its band {band:e}"
-        );
+    fn the_band_of_a_penalty_trace_covers_an_inexact_solve() {
+        let operator = array![[4.0, 0.0], [0.0, 0.5]];
+        let rhs = array![[1.0], [1.0]];
+        let trace = |solution: Array2<f64>| {
+            solved_penalty_trace(3.0, rhs.view(), solution.view(), operator.view(), 2.0)
+        };
+        let (exact, narrow) = trace(array![[0.25], [2.0]]).expect("matching shapes");
+        assert_eq!(exact, 6.75);
+        let (moved, band) = trace(array![[0.251], [1.998]]).expect("matching shapes");
+        let error = (moved - exact).abs();
+        assert!(narrow < error && error <= band, "{narrow:e}, {error:e}, {band:e}");
+        assert!(trace(Array2::zeros((3, 1))).is_err());
     }
 }

@@ -27,7 +27,7 @@ pub struct WeightedChiSquareTerm {
 ///
 /// Relative because the values reach `1e-300`, where an absolute bound says nothing. A
 /// `relative_error` of `1` or more means "not resolved": it says no more than `0 ≤ P ≤ 1`.
-/// `NaN` in both fields marks invalid input.
+/// `NaN` in every field marks invalid input.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TailProbability {
     pub probability: f64,
@@ -96,8 +96,8 @@ impl TailProbability {
 /// integrand, so the bisection stops inside the saddle's own width. The contour through `c` is
 /// bent into a hyperbola with 45° asymptotes, opening toward the side where `exp(−s·x)` decays
 /// and away from the nearest singularity. The integrand then decays exponentially in `|Im s|`
-/// where `x ≠ 0` and algebraically at `x = 0`. The trapezoidal rule on `t = sinh v` is halved
-/// until successive levels agree to their own rounding.
+/// where `x ≠ 0` and algebraically at `x = 0`. The step of the trapezoidal rule on `t = sinh v` is
+/// halved until successive levels agree to their own rounding.
 ///
 /// # The bound
 ///
@@ -111,7 +111,7 @@ impl TailProbability {
 /// Without a nonzero weight, with weights of one sign and `x` on the other side of the support,
 /// and at `x = ±∞` the answer is exact.
 ///
-/// Returns `NaN` in both fields if any weight is non-finite, if any degrees-of-freedom is not
+/// Returns `NaN` in every field if any weight is non-finite, if any degrees-of-freedom is not
 /// finite and positive, or if `statistic` is `NaN`.
 pub fn signed_weighted_chi_square_sf(terms: &[WeightedChiSquareTerm], statistic: f64) -> TailProbability {
     let invalid = TailProbability::invalid();
@@ -179,8 +179,8 @@ const PREFIX_OPS: usize = 8;
 /// Every summand passes through at most [`pairwise_depth`]`(n)` additions, so the sum errs by at
 /// most `γ_{⌈log₂ n⌉}·Σ|term(i)|` (Higham, *Accuracy and Stability of Numerical Algorithms*, 2nd
 /// ed., §4.2), where a running sum errs by `γ_{n−1}·Σ|term(i)|`. These sums are the only place
-/// `n` enters the rounding: at a thousand components `γ_{n−1}` is `1e-13` times an exponent of
-/// order `n`.
+/// `n` enters the rounding: at a thousand components `γ_{n−1}` is `1e-13`, and it multiplies an
+/// exponent of order `n`.
 fn pairwise<T: Copy + std::ops::Add<Output = T>>(range: std::ops::Range<usize>, term: &impl Fn(usize) -> T) -> T {
     if range.len() == 1 {
         return term(range.start);

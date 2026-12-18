@@ -2,41 +2,9 @@
 
 use super::*;
 use crate::custom_family::BlockWorkingSet;
-use gam_problem::SasLinkSpec;
-use gam_solve::mixture_link::{state_from_beta_logisticspec, state_from_sasspec};
+use gam_problem::{LinkComponent, MixtureLinkSpec, SasLinkSpec};
+use gam_solve::mixture_link::{state_from_beta_logisticspec, state_from_sasspec, state_fromspec};
 use ndarray::{Array1, array};
-
-fn survival_ls_log_survival_stack(
-    inverse_link: &InverseLink,
-    eta: f64,
-) -> Result<[f64; 5], String> {
-    let (log_s, r, dr, ddr, dddr) =
-        SurvivalLocationScaleFamily::exact_survival_neglog_derivatives_fourth_rescaled(
-            inverse_link,
-            eta,
-            0.0,
-        )?;
-    Ok([log_s, -r, -dr, -ddr, -dddr])
-}
-
-fn survival_ls_log_pdf_stack(
-    inverse_link: &InverseLink,
-    eta: f64,
-    deriv_log_scale: f64,
-) -> Result<[f64; 5], String> {
-    let (log_pdf, d1, d2, d3, d4) =
-        SurvivalLocationScaleFamily::exact_log_pdf_derivatives_rescaled(
-            inverse_link,
-            eta,
-            deriv_log_scale,
-        )?;
-    Ok([log_pdf, d1, d2, d3, d4])
-}
-
-fn survival_ls_positive_log_stack(value: f64) -> [f64; 5] {
-    let (log_v, d1, d2, d3, d4) = SurvivalLocationScaleFamily::logwith_derivatives_positive(value);
-    [log_v, d1, d2, d3, d4]
-}
 
 fn survival_exact_newton_test_family() -> SurvivalLocationScaleFamily {
     SurvivalLocationScaleFamily {
@@ -638,20 +606,19 @@ fn survival_ls_monotonicity_floors_near_cancellation_negative_velocity() {
     // `log(guard)` — the whole point of the continuation is that leaving the
     // feasible region costs something instead of being free — and it is the
     // guarded channel's own value at this `g`, not at a different one.
-    let expected =
-        SurvivalLocationScaleFamily::log_with_derivatives_guarded(state.g, guard).0;
+    let expected = guarded_log_jet(state.g, guard)[0];
+    // The row has the weight and the event indicator one.
+    let log_g = -kernel.g[0];
     assert!(
-        kernel.log_g.is_finite() && (kernel.log_g - expected).abs() <= 1e-12,
+        log_g.is_finite() && (log_g - expected).abs() <= 1e-12,
         "a near-cancellation negative velocity must be admitted with the guarded \
-         channel's own value: log_g={}, expected {expected}",
-        kernel.log_g,
+         channel's own value: log_g={log_g}, expected {expected}",
     );
     assert!(
-        kernel.log_g < guard.ln(),
+        log_g < guard.ln(),
         "the continued branch must charge for g={} being below guard={guard}: \
-         log_g={} is not below log(guard)={}",
+         log_g={log_g} is not below log(guard)={}",
         state.g,
-        kernel.log_g,
         guard.ln(),
     );
 
@@ -1451,189 +1418,6 @@ fn logistic_residual_tail_derivatives_should_match_stable_closed_forms() {
     );
 }
 
-/// #932 (survival link-wiggle — the issue's named next step): the survival
-/// location-scale JOINT row NLL written ONCE over [`JetScalar`] is extended with
-/// the link-wiggle warp `q = q0 + Σ_j βw_j·B_j(q0)` (and the qdot coupling
-/// `g = hdot + m1·qdot0`, `m1 = 1 + Σ_j βw_j·B'_j(q0_exit)`), with the βw amplitudes as
-/// extra jet primaries. The mechanically-derived joint Hessian — including the
-/// `(η, βw)` and `(βw, βw)` cross blocks a fixed `JᵀHJ` pullback would drop —
-/// is pinned against central finite differences of the SAME program's value,
-/// across the three residual distributions. This validates the nonlinear
-/// link-wiggle pullback (the issue's §5/§13 map-inside-the-program) in the
-/// survival row program — the foundation of the single-sourced link-wiggle
-/// joint Hessian (`survival_ls_wiggle_joint_hessian_dense`) shipped in
-/// production.
-#[test]
-fn survival_ls_wiggle_jet_program_joint_hessian_matches_fd_932() {
-    use gam_math::jet_scalar::JetScalar;
-    use gam_math::jet_tower::{RowProgram, program_row_kernel};
-
-    const PW: usize = 2;
-    const KW: usize = SLS_ROW_K + PW; // 9 base channels + 2 wiggle amplitudes
-
-    // Smooth wiggle basis B_j and its first three derivatives at q (any C^3
-    // basis exercises the warp; the production spline supplies the same stack).
-    fn basis(j: usize, q: f64) -> [f64; 4] {
-        match j {
-            0 => [0.5 * q * q, q, 1.0, 0.0],
-            _ => [q * q * q / 6.0, 0.5 * q * q, q, 1.0],
-        }
-    }
-
-    struct WiggleProg {
-        link: InverseLink,
-        w: f64,
-        d: f64,
-        p: [f64; KW],
-    }
-    impl RowProgram<KW> for WiggleProg {
-        fn n_rows(&self) -> usize {
-            1
-        }
-        fn primaries(&self, row: usize) -> Result<[f64; KW], String> {
-            if row != 0 {
-                return Err(format!("wiggle program: row {row} out of range"));
-            }
-            Ok(self.p)
-        }
-        fn eval<S: JetScalar<KW>>(&self, row: usize, p: &[S; KW]) -> Result<S, String> {
-            if row != 0 {
-                return Err(format!("wiggle program: row {row} out of range"));
-            }
-            // Base nine-channel survival indices (exactly `sls_row_nll`).
-            let inv_sigma_entry = p[7].neg().exp();
-            let q0 = p[4].mul(&inv_sigma_entry).neg();
-            let inv_sigma_exit = p[6].neg().exp();
-            let q1 = p[3].mul(&inv_sigma_exit).neg();
-            let qdot0 = inv_sigma_exit.mul(&p[3].mul(&p[8]).sub(&p[5]));
-
-            // Link-wiggle warp: amplitudes are primaries 9..9+PW; each basis is
-            // composed onto the BASE index jet (so it carries the η-dependence).
-            let q0v = gam_math::nested_dual::JetField::value(&q0);
-            let q1v = gam_math::nested_dual::JetField::value(&q1);
-            let mut q0w = q0;
-            let mut q1w = q1;
-            let mut m1 = S::constant(1.0);
-            for j in 0..PW {
-                let bw = p[SLS_ROW_K + j];
-                let b0 = basis(j, q0v);
-                q0w = q0w.add(&bw.mul(&q0.compose_unary([b0[0], b0[1], b0[2], 0.0, 0.0])));
-                let b1 = basis(j, q1v);
-                q1w = q1w.add(&bw.mul(&q1.compose_unary([b1[0], b1[1], b1[2], b1[3], 0.0])));
-                m1 = m1.add(&bw.mul(&q1.compose_unary([b1[1], b1[2], b1[3], 0.0, 0.0])));
-            }
-            // The scale divides the time transform too (#2695).
-            let u0w = p[0].mul(&inv_sigma_entry).add(&q0w);
-            let u1w = p[1].mul(&inv_sigma_exit).add(&q1w);
-            let g = inv_sigma_exit
-                .mul(&p[2].sub(&p[1].mul(&p[8])))
-                .add(&m1.mul(&qdot0));
-
-            let mut nll = u0w
-                .compose_unary(survival_ls_log_survival_stack(
-                    &self.link,
-                    gam_math::nested_dual::JetField::value(&u0w),
-                )?)
-                .scale(self.w);
-            let censored_weight = self.w * (1.0 - self.d);
-            if censored_weight != 0.0 {
-                nll = nll.add(
-                    &u1w.compose_unary(survival_ls_log_survival_stack(
-                        &self.link,
-                        gam_math::nested_dual::JetField::value(&u1w),
-                    )?)
-                    .scale(-censored_weight),
-                );
-            }
-            let event_weight = self.w * self.d;
-            if event_weight != 0.0 {
-                nll = nll
-                    .add(
-                        &u1w.compose_unary(survival_ls_log_pdf_stack(
-                            &self.link,
-                            gam_math::nested_dual::JetField::value(&u1w),
-                            0.0,
-                        )?)
-                        .scale(-event_weight),
-                    )
-                    .add(
-                        &g.compose_unary(survival_ls_positive_log_stack(
-                            gam_math::nested_dual::JetField::value(&g),
-                        ))
-                        .scale(-event_weight),
-                    );
-            }
-            Ok(nll)
-        }
-    }
-
-    // η-rich, moderate-tail base primaries; βw amplitudes nonzero so the warp
-    // and every wiggle cross block are exercised (event row d=1 → entry logS +
-    // exit logφ + qdot log_g all live).
-    let p0: [f64; KW] = [
-        0.25, 0.9, 1.3, 0.6, -0.1, 0.1, -0.2, -0.05, 0.3, // 9 base channels
-        0.3, -0.2, // βw_0, βw_1
-    ];
-
-    for distribution in [
-        ResidualDistribution::Gaussian,
-        ResidualDistribution::Gumbel,
-        ResidualDistribution::Logistic,
-    ] {
-        let link = residual_distribution_inverse_link(distribution);
-        let value = |p: [f64; KW]| -> f64 {
-            program_row_kernel(
-                &WiggleProg {
-                    link: link.clone(),
-                    w: 1.0,
-                    d: 1.0,
-                    p,
-                },
-                0,
-            )
-            .expect("wiggle program value")
-            .0
-        };
-        let h_jet = program_row_kernel(
-            &WiggleProg {
-                link: link.clone(),
-                w: 1.0,
-                d: 1.0,
-                p: p0,
-            },
-            0,
-        )
-        .expect("wiggle program jet")
-        .2;
-
-        let hs = 1e-4;
-        for a in 0..KW {
-            for b in 0..KW {
-                let mut pp = p0;
-                pp[a] += hs;
-                pp[b] += hs;
-                let mut pm = p0;
-                pm[a] += hs;
-                pm[b] -= hs;
-                let mut mp = p0;
-                mp[a] -= hs;
-                mp[b] += hs;
-                let mut mm = p0;
-                mm[a] -= hs;
-                mm[b] -= hs;
-                let fd = (value(pp) - value(pm) - value(mp) + value(mm)) / (4.0 * hs * hs);
-                let scale = h_jet[a][b].abs().max(fd.abs()).max(1.0);
-                assert!(
-                    (h_jet[a][b] - fd).abs() <= 2e-3 * scale,
-                    "{distribution:?}: wiggle joint Hessian [{a}][{b}] jet {} vs FD {}",
-                    h_jet[a][b],
-                    fd
-                );
-            }
-        }
-    }
-}
-
 /// #4278: a zero prior weight is valid input (`prepare.rs` refuses only negative or
 /// non-finite weights), and a zero-weight row carries no likelihood term. The
 /// link-wiggle row kernel must treat it as the structural zero every other
@@ -1643,11 +1427,6 @@ fn survival_ls_wiggle_jet_program_joint_hessian_matches_fd_932() {
 /// roundoff of reassociating a four-row sum.
 #[test]
 fn survival_ls_wiggle_zero_weight_row_is_a_structural_zero() {
-    use super::row_kernel::{
-        survival_ls_wiggle_directional_derivative_dense, survival_ls_wiggle_joint_hessian_dense,
-        survival_ls_wiggle_second_directional_derivative_dense,
-    };
-
     let primaries: Vec<[f64; SLS_ROW_K]> = vec![
         [0.2, 0.9, 1.3, 0.6, 0.4, 0.25, 0.3, 0.1, -0.2],
         [-0.4, 0.5, 0.9, -0.8, -0.5, 0.4, -0.25, 0.35, 0.3],
@@ -1689,25 +1468,17 @@ fn survival_ls_wiggle_zero_weight_row_is_a_structural_zero() {
             .evaluate(&states)
             .expect("a zero-weight row must not refuse the wiggle family evaluation");
         let p: usize = states.iter().map(|state| state.beta.len()).sum();
-        let u: Vec<f64> = (0..p).map(|axis| 0.01 * (axis as f64 + 1.0)).collect();
-        let v: Vec<f64> = (0..p).map(|axis| -0.007 * (axis as f64 + 0.5)).collect();
-        let hessian = survival_ls_wiggle_joint_hessian_dense(&family, &dynamic, 0.0)
+        let u = Array1::from_shape_fn(p, |axis| 0.01 * (axis as f64 + 1.0));
+        let v = Array1::from_shape_fn(p, |axis| -0.007 * (axis as f64 + 0.5));
+        let hessian = family
+            .joint_hessian(&dynamic, 0.0)
             .expect("a zero-weight row must not refuse the wiggle joint Hessian");
-        let third = survival_ls_wiggle_directional_derivative_dense(
-            &family,
-            &dynamic,
-            0.0,
-            &u,
-        )
-        .expect("a zero-weight row must not refuse the wiggle contracted third");
-        let fourth = survival_ls_wiggle_second_directional_derivative_dense(
-            &family,
-            &dynamic,
-            0.0,
-            &u,
-            &v,
-        )
-        .expect("a zero-weight row must not refuse the wiggle contracted fourth");
+        let third = family
+            .joint_hessian_along(&dynamic, 0.0, &u)
+            .expect("a zero-weight row must not refuse the wiggle contracted third");
+        let fourth = family
+            .joint_hessian_along_pair(&dynamic, 0.0, &u, &v)
+            .expect("a zero-weight row must not refuse the wiggle contracted fourth");
         [hessian, third, fourth]
     };
 
@@ -1744,31 +1515,25 @@ fn survival_ls_wiggle_zero_weight_row_is_a_structural_zero() {
 /// consumes (`Γ_a = tr(H⁻¹ ∂H/∂θ_a)` and its second directional) had no
 /// independent production witness. This drives the two live higher-order
 /// entry points —
-///   * third order: [`survival_ls_wiggle_directional_derivative_dense`],
+///   * third order: [`SurvivalLocationScaleFamily::joint_hessian_along`],
 ///     the contracted `D_dir H = Σ_c ℓ_abc dir_c`,
-///   * fourth order: [`survival_ls_wiggle_second_directional_derivative_dense`],
+///   * fourth order: [`SurvivalLocationScaleFamily::joint_hessian_along_pair`],
 ///     the contracted `D_u D_v H = Σ_cd ℓ_abcd u_c v_d`,
 /// — and pins each against an INDEPENDENT Richardson-extrapolated 5-point
 /// central-difference witness built from OTHER production entry points, exactly as
 /// `flex_verify_932_tests` differences the hand path's own returned value:
 ///   * `D_dir H` is cross-checked against a Richardson derivative of the
-///     production joint Hessian [`survival_ls_wiggle_joint_hessian_dense`]
-///     along the coefficient direction `dir` (the coefficient→KW-primary map is
+///     production joint Hessian [`SurvivalLocationScaleFamily::joint_hessian`]
+///     along the coefficient direction `dir` (the coefficient→primary map is
 ///     linear, so `d/ds H(β + s·dir)|₀` IS `D_dir H`, with no dropped `dJ/dβ`
 ///     term), and
 ///   * `D_u D_v H` against a Richardson derivative of the production directional
 ///     `D_u H(β + s·v)` along `v`.
-/// FD stencils use independent arithmetic (analytic packed `OneSeed`/`TwoSeed`
-/// jets vs finite differences of the `Order2` Hessian), so agreement is a true
-/// correctness proof of the higher-order jets; a dropped warp-coupling term
+/// The stencils difference the generated Hessian and third contraction, so they
+/// share no expression with the generated contraction one order up; a dropped warp-coupling term
 /// would show O(1) relative error, far above the bounds asserted here.
 #[test]
 fn survival_ls_wiggle_third_and_fourth_directional_match_fd_932() {
-    use super::row_kernel::{
-        survival_ls_wiggle_directional_derivative_dense, survival_ls_wiggle_joint_hessian_dense,
-        survival_ls_wiggle_second_directional_derivative_dense,
-    };
-
     // Event and mixed censoring rows; moderate-tail primaries clear of the monotonicity guard,
     // matching the joint-Hessian oracle's regime so the ±h·dir stencils stay in
     // the smooth interior of the warp basis and the residual link.
@@ -1851,20 +1616,15 @@ fn survival_ls_wiggle_third_and_fourth_directional_match_fd_932() {
             let mut bw = betaw.clone();
             let (bt, bthr, bls) = perturbed(s, dir, &mut bw);
             let dynamic = build(bt, bthr, bls, &bw);
-            survival_ls_wiggle_joint_hessian_dense(&family, &dynamic, 0.0)
-                .expect("§13 dense wiggle Hessian")
+            family.joint_hessian(&dynamic, 0.0).expect("joint Hessian with a link wiggle")
         };
         let directional_at = |s: f64, dir_v: &[f64], dir_u: &[f64]| {
             let mut bw = betaw.clone();
             let (bt, bthr, bls) = perturbed(s, dir_v, &mut bw);
             let dynamic = build(bt, bthr, bls, &bw);
-            survival_ls_wiggle_directional_derivative_dense(
-                &family,
-                &dynamic,
-                0.0,
-                dir_u,
-            )
-            .expect("§13 dense wiggle directional")
+            family
+                .joint_hessian_along(&dynamic, 0.0, &Array1::from(dir_u.to_vec()))
+                .expect("joint Hessian with a link wiggle along a direction")
         };
         // Fourth-order 5-point first derivative of a matrix-valued map at s = 0:
         // f'(0) ≈ (−f(2h) + 8 f(h) − 8 f(−h) + f(−2h)) / (12 h).
@@ -1888,21 +1648,13 @@ fn survival_ls_wiggle_third_and_fourth_directional_match_fd_932() {
         // DIAGNOSTIC (#932): report max relative error per direction family to
         // localize the coeff-space FD vs analytic pullback convention gap.
         let mk = |du: &[f64], dv: &[f64], label: &str| {
-            let d_dir_analytic = survival_ls_wiggle_directional_derivative_dense(
-                &family,
-                &dynamic0,
-                0.0,
-                du,
-            )
-            .expect("analytic first directional");
-            let d2_analytic = survival_ls_wiggle_second_directional_derivative_dense(
-                &family,
-                &dynamic0,
-                0.0,
-                du,
-                dv,
-            )
-            .expect("analytic second directional");
+            let [u, v] = [du, dv].map(|direction| Array1::from(direction.to_vec()));
+            let d_dir_analytic = family
+                .joint_hessian_along(&dynamic0, 0.0, &u)
+                .expect("analytic first directional");
+            let d2_analytic = family
+                .joint_hessian_along_pair(&dynamic0, 0.0, &u, &v)
+                .expect("analytic second directional");
             let h3 = 1e-2;
             let coarse_third = five_point(
                 &hessian_at(h3, du),
@@ -2136,106 +1888,91 @@ fn survival_ls_wiggle_third_and_fourth_directional_match_fd_932() {
     }
 }
 
-/// #932 link-wiggle DOUBLE-WARP guard (the decisive production oracle for the
-/// single-warp fix). The link warp is a SINGLE warp of the residual index:
-/// `build_dynamic_geometry` composes `q = q0 + Σ βw·B(q0)` ONCE and the family's
-/// direct log-likelihood (`log_likelihood_only`, replicated per-row below via the
-/// production `row_predictor_state_at` + `exact_row_kernel` at the once-warped
-/// `dynamic.q_exit`) is the correct single-warp objective. The single-source
-/// wiggle jet kernel reconstructs that SAME warp from the UNWARPED base
-/// predictors (`q_base_exit`/`q_base_entry`) with βw a live differentiable
-/// variable. So the kernel's row NLL VALUE must equal `-log_likelihood` per row.
+/// The rows with a link wiggle are derivatives of the log-likelihood that the fit
+/// maximizes: their gradient is that of [`SurvivalLocationScaleFamily`]'s own evaluation,
+/// and their Hessian is the slope of that gradient.
 ///
-/// This is the invariant a re-warp violates: the previous kernel read the
-/// already-warped primaries AND composed the warp a second time, so this oracle
-/// would have failed by O(1). It calls PRODUCTION on both sides (the wiggle
-/// kernel value vs the direct-objective log-likelihood) — not a replay — so it is
-/// the true cross-check that the double-warp is gone and the reconstructed warp
-/// matches the geometry's single warp exactly.
+/// The rows build the bent index from the plain one, the evaluation reads the index that
+/// `build_dynamic_geometry` has bent. The rows once read the bent index and bent it a
+/// second time, which this comparison misses by O(1) (#932).
 #[test]
-fn survival_ls_wiggle_kernel_value_matches_direct_loglik_932() {
-    use super::row_kernel::SurvivalLsWiggleRowKernel;
-    use gam_math::jet_scalar::{DynamicJetArena, RuntimeJetScalar};
-
-    // Reuse the directional oracle's regime: event rows, moderate-tail primaries
-    // clear of the monotonicity guard, cubic wiggle with nonzero amplitudes so
-    // the warp (and the h≠0 baseline that distinguishes residual-index warping
-    // from full-index warping) is genuinely exercised.
+fn the_link_wiggle_rows_are_derivatives_of_the_log_likelihood_932() {
     let primaries: Vec<[f64; SLS_ROW_K]> = vec![
         [0.2, 0.9, 1.3, 0.6, 0.4, 0.25, 0.3, 0.1, -0.2],
         [-0.4, 0.5, 0.9, -0.8, -0.5, 0.4, -0.25, 0.35, 0.3],
         [1.4, 2.1, 0.8, -1.1, -0.9, 0.2, 0.45, 0.55, -0.35],
         [0.1, 0.6, 1.0, 0.3, 0.2, -0.3, -0.2, 0.15, 0.25],
     ];
-    let event = [1.0, 0.0, 1.0, 0.0]; // mix event + censored so both loglik arms are pinned
+    let event = [1.0, 0.0, 1.0, 0.0];
     let weight = [1.0, 0.8, 1.2, 1.1];
-    let n = primaries.len();
-
-    let q0_exit = Array1::from_shape_fn(n, |i| {
-        primaries[i][1] - primaries[i][3] * (-primaries[i][6]).exp()
-    });
     let knots = array![-2.5, -2.5, -2.5, -2.5, 3.2, 3.2, 3.2, 3.2];
     let degree = 3usize;
-    let xwiggle =
-        monotone_wiggle_basis_with_derivative_order(q0_exit.view(), &knots, degree, 0)
-            .expect("wiggle design B(q0_exit)");
+    let index = Array1::from_iter(primaries.iter().map(|p| -p[3] * (-p[6]).exp()));
+    let xwiggle = monotone_wiggle_basis_with_derivative_order(index.view(), &knots, degree, 0)
+        .expect("wiggle design");
     let pw = xwiggle.ncols();
-    let betaw = Array1::from_shape_fn(pw, |b| 0.06 - 0.02 * b as f64);
+    let mode = Array1::from_shape_fn(3 + pw, |c| if c < 3 { 1.0 } else { 0.12 - 0.02 * c as f64 });
 
     for distribution in [
         ResidualDistribution::Gaussian,
         ResidualDistribution::Gumbel,
         ResidualDistribution::Logistic,
     ] {
-        let inverse_link = residual_distribution_inverse_link(distribution);
-        let mut family =
-            survival_ls_joint_oracle_family(&inverse_link, &primaries, &event, &weight);
+        let mut family = survival_ls_joint_oracle_family(
+            &residual_distribution_inverse_link(distribution),
+            &primaries,
+            &event,
+            &weight,
+        );
         family.x_link_wiggle = Some(DesignMatrix::Dense(
             gam_linalg::matrix::DenseDesignMatrix::from(xwiggle.clone()),
         ));
         family.wiggle_knots = Some(knots.clone());
         family.wiggle_degree = Some(degree);
+        let states_at = |beta: &Array1<f64>| {
+            let mut states = survival_ls_joint_oracle_states(&primaries);
+            for (state, &scale) in states.iter_mut().zip(beta) {
+                state.eta *= scale;
+                state.beta = array![scale];
+            }
+            let wiggle = beta.slice(s![3..]).to_owned();
+            states.push(ParameterBlockState { eta: xwiggle.dot(&wiggle), beta: wiggle });
+            states
+        };
+        let loss_gradient = |beta: &Array1<f64>| {
+            let (_, blocks) = family
+                .evaluate_log_likelihood_and_block_gradients(&states_at(beta))
+                .expect("log-likelihood and its gradient");
+            Array1::from_iter(blocks.iter().flatten().map(|entry| -entry))
+        };
+        let dynamic = family.build_dynamic_geometry(&states_at(&mode)).expect("geometry");
+        let (channels, rows) = family.wiggle_channels(&dynamic, 0.0).expect("rows");
 
-        let mut states = survival_ls_joint_oracle_states(&primaries);
-        // Base blocks at the identity coefficient (β=1: the oracle-family eta
-        // vectors ARE the raw primary channels), mirroring the directional oracle.
-        states[0].beta = array![1.0];
-        states[1].beta = array![1.0];
-        states[2].beta = array![1.0];
-        states.push(ParameterBlockState {
-            beta: betaw.clone(),
-            eta: xwiggle.dot(&betaw),
-        });
-        let dynamic = family
-            .build_dynamic_geometry(&states)
-            .expect("dynamic geometry");
-
-        // Wiggle jet kernel: single warp reconstructed from the UNWARPED base
-        // predictors, βw live.
-        let kernel =
-            SurvivalLsWiggleRowKernel::new(&family, &dynamic, 0.0).expect("wiggle row kernel");
-
-        for row in 0..n {
-            let arena = DynamicJetArena::new();
-            let kernel_nll = kernel
-                .row_jet_order2(row, &arena)
-                .expect("wiggle kernel value")
-                .value();
-            // Direct single-warp objective: exactly `log_likelihood_only`'s per-row
-            // body, reading the geometry's ONCE-warped index `dynamic.q_exit`.
-            let state = family.row_predictor_state_at(&dynamic, row);
-            let direct_ll = family
-                .exact_row_kernel(row, state)
-                .expect("exact row kernel")
-                .map_or(0.0, |kernel| kernel.log_likelihood_at(&state));
-            // kernel value is the row NLL = -log_likelihood; equality proves the
-            // reconstructed single warp == the geometry's single warp.
+        let gradient = channels.gradient::<SLS_WIGGLE_K, _>(&rows).expect("gradient");
+        for (c, (rows, evaluated)) in gradient.iter().zip(&loss_gradient(&mode)).enumerate() {
             assert!(
-                (kernel_nll + direct_ll).abs() <= 1e-9,
-                "{distribution:?} row {row}: wiggle kernel NLL {kernel_nll} != -direct log-lik {}; \
-                 a double-warp would make these differ by O(1)",
-                -direct_ll
+                (rows - evaluated).abs() <= 1e-11 * (1.0 + evaluated.abs()),
+                "{distribution:?} gradient[{c}]: rows {rows:+.12e}, evaluation {evaluated:+.12e}"
             );
+        }
+
+        let hessian = family.joint_hessian(&dynamic, 0.0).expect("joint Hessian");
+        assert_eq!(hessian, hessian.t(), "{distribution:?}: the two triangles are one");
+        for c in 0..mode.len() {
+            let slope = |step: f64| {
+                let mut ends = [mode.clone(), mode.clone()];
+                ends[0][c] += step;
+                ends[1][c] -= step;
+                let [up, down] = ends.map(|beta| loss_gradient(&beta));
+                (up - down) / (2.0 * step)
+            };
+            let slope = (4.0 * slope(5e-4) - slope(1e-3)) / 3.0;
+            for (d, (rows, slope)) in hessian.column(c).iter().zip(&slope).enumerate() {
+                assert!(
+                    (rows - slope).abs() <= 1e-7 * (1.0 + slope.abs()),
+                    "{distribution:?} Hessian[{d},{c}]: rows {rows:+.12e}, slope {slope:+.12e}"
+                );
+            }
         }
     }
 }
@@ -3478,17 +3215,11 @@ fn a_row_entering_at_the_origin_carries_no_entry_factor_2695() {
             .exact_row_kernel(row, state)
             .expect("row kernel")
             .expect("positive-weight row");
-        let entry_stack = [
-            kernel.log_s0,
-            kernel.r0,
-            kernel.dr0,
-            kernel.ddr0,
-            kernel.dddr0,
-        ];
         assert_eq!(
-            entry_stack.iter().all(|value| *value == 0.0),
+            stack_is_exactly_zero(&kernel.u0),
             !on,
-            "row {row}: entry stack {entry_stack:?} with entry_active={on}"
+            "row {row}: entry part {:?} with entry_active={on}",
+            kernel.u0
         );
     }
 }
