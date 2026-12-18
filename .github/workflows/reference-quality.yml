@@ -1,7 +1,8 @@
 name: Reference Quality Suite
 
 # gam against mgcv, gamlss, survival and other reference software, through the
-# public Python API and the newest wheel built from main. The summary lists every
+# public Python API and the newest wheel built from main. It is started by hand, for
+# the cases a change is about. The summary lists every
 # case that fails. The run is red if a check fails that passed in the last published
 # run, a tool is missing, or a case was not measured.
 #
@@ -9,8 +10,6 @@ name: Reference Quality Suite
 #   gh workflow run reference-quality.yml -f select="cyclic_1d or lidar"
 
 on:
-  schedule:
-    - cron: "0 18 * * *"
   workflow_dispatch:
     inputs:
       select:
@@ -24,15 +23,7 @@ concurrency:
   group: reference-quality-${{ github.ref }}
 
 jobs:
-  changed:
-    uses: ./.github/workflows/changed-code-gate.yml
-    permissions:
-      actions: read
-      contents: read
-
   quality:
-    needs: changed
-    if: needs.changed.outputs.run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
