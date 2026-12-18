@@ -11,6 +11,7 @@ use crate::PyObject;
 use gam::families::fit_orchestration::{
     self, FitConfig, FitFailure, WorkflowError, resolve_warm_start,
 };
+use gam::terms::inference::formula_dsl::formula_with_response;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use std::collections::BTreeSet;
@@ -41,9 +42,20 @@ fn fit_table_columns(
         .map_err(workflow_error_to_pyerr)
 }
 
-/// The columns that the fit reads as factors although they may hold numbers.
-#[pyfunction]
-fn fit_factor_columns(formula: &str, config_json: &str) -> PyResult<BTreeSet<String>> {
+/// The columns that the fit reads as factors although they may hold numbers. With a response of
+/// several columns the left side of the formula is only a label, and may be missing: one of them,
+/// `response`, takes its place.
+#[pyfunction(signature = (formula, config_json, response = None))]
+fn fit_factor_columns(
+    formula: &str,
+    config_json: &str,
+    response: Option<&str>,
+) -> PyResult<BTreeSet<String>> {
+    let named = response
+        .map(|response| formula_with_response(formula, response))
+        .transpose()
+        .map_err(py_value_error)?;
+    let formula = named.as_deref().unwrap_or(formula);
     fit_orchestration::fit_factor_columns(formula, &fit_config(config_json)?)
         .map_err(workflow_error_to_pyerr)
 }
