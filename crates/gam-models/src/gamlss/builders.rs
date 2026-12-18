@@ -2494,12 +2494,6 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
             state.warm_cache = None;
             state.last_eval = None;
         }),
-        None::<
-            fn(
-                &mut MeanWiggleOuterState,
-                &Array1<f64>,
-            ) -> Result<gam_problem::EfsEval, EstimationError>,
-        >,
     );
 
     let outer = problem

@@ -285,7 +285,6 @@ impl MovingRows {
                     drift: HyperCoordDrift::from_dense(psi_curvature()),
                     ld_s: 0.0,
                     b_depends_on_beta: false,
-                    is_penalty_like: false,
                 },
                 HyperCoord {
                     a: 0.0,
@@ -293,7 +292,6 @@ impl MovingRows {
                     drift: HyperCoordDrift::none(),
                     ld_s: 0.0,
                     b_depends_on_beta: false,
-                    is_penalty_like: false,
                 },
             ],
             ext_coord_pair_fn: Some(Box::new(|_, _| Ok(no_second_order()))),

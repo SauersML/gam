@@ -1406,8 +1406,7 @@ impl<'a> RemlState<'a> {
     /// Evaluate `assembly` with the ρ-prior and the adaptive block-local
     /// quadrature of issue #784, which replaces the Laplace summary in the
     /// curvature directions it does not fit. Every evaluation passes through
-    /// here, so the gradient search, Newton and the EFS fixed point optimize one
-    /// criterion.
+    /// here, so every search optimizes one criterion.
     fn evaluate_corrected(
         &self,
         rho: &Array1<f64>,
@@ -1518,50 +1517,6 @@ impl<'a> RemlState<'a> {
         Ok(result)
     }
 
-    pub(crate) fn assemble_and_evaluate_efs(
-        &self,
-        rho: &Array1<f64>,
-        bundle: &EvalShared,
-        assembly: super::assembly::InnerAssembly<'static>,
-    ) -> Result<gam_problem::EfsEval, EstimationError> {
-        // Always evaluate cost + gradient: the EFS update uses the
-        // universal-form `Δρ = log(1 − 2·g_full / q_eff)` for ρ and τ
-        // coordinates, which folds both Laplace refinements, smoothing-
-        // parameter priors and Firth bias-reduction into the multiplicative
-        // target through their gradient channel. Without the gradient
-        // the EFS step targets the wrong stationarity equation whenever
-        // any of those terms are active.
-        let (inner_solution, cost_result) = self.evaluate_corrected(
-            rho,
-            bundle,
-            super::reml_outer_engine::EvalMode::ValueAndGradient,
-            assembly,
-        )?;
-        let gradient =
-            cost_result
-                .gradient
-                .as_ref()
-                .ok_or(EstimationError::GradientUnavailable {
-                    context: "EFS needs a gradient; switch to BFGS",
-                    mode: "ValueAndGradient",
-                })?;
-
-        let steps = super::reml_outer_engine::compute_efs_update(
-            &inner_solution,
-            rho.as_slice()
-                .expect("rho is an owned standard-layout 1-D array"),
-            gradient
-                .as_slice()
-                .expect("the outer gradient is an owned standard-layout 1-D array"),
-        )
-        .map_err(EstimationError::InvalidInput)?;
-        Ok(gam_problem::EfsEval {
-            cost: cost_result.cost,
-            steps,
-            beta: Some(inner_solution.beta),
-        })
-    }
-
     /// Evaluate the REML/LAML objective (and optionally gradient) through the
     /// unified evaluator, using a pre-obtained eval bundle.
     ///
@@ -1596,7 +1551,6 @@ impl<'a> RemlState<'a> {
                 drift: super::reml_outer_engine::HyperCoordDrift::none(),
                 ld_s: 0.0,
                 b_depends_on_beta: false,
-                is_penalty_like: false,
             })
             .collect();
         self.assemble_and_evaluate(rho, bundle, mode, assembly)
@@ -1666,25 +1620,6 @@ impl<'a> RemlState<'a> {
             t0.elapsed().as_secs_f64() * 1000.0,
         );
         Ok(result)
-    }
-
-    /// One inner solve at `p` and the per-atom fixed point's step from it
-    /// (`compute_efs_update`), for `OuterObjective::eval_efs`.
-    pub(crate) fn compute_efs_steps(
-        &self,
-        p: &Array1<f64>,
-    ) -> Result<gam_problem::EfsEval, EstimationError> {
-        let bundle = self
-            .obtain_eval_bundle(p)
-            .inspect_err(|_| self.cache_manager.invalidate_eval_bundle())?;
-
-        let assembly = self.build_auto_assembly(
-            p,
-            &bundle,
-            super::reml_outer_engine::EvalMode::ValueOnly,
-            true,
-        )?;
-        self.assemble_and_evaluate_efs(p, &bundle, assembly)
     }
 
     pub(crate) fn compute_gradient(&self, p: &Array1<f64>) -> Result<Array1<f64>, EstimationError> {

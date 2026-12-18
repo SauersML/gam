@@ -3368,69 +3368,6 @@ pub(crate) fn hessian_for_source(
     }
 }
 
-/// The progress certificate that ends a stalled fixed-point walk instead of an
-/// iteration count (#2817).
-///
-/// A fixed-point walk is not a descent method: neither its cost nor its step is
-/// monotone along it, and a limit cycle of the map buys nothing forever. Each
-/// evaluation is judged on its own, by the two things a walk can buy (#3176):
-///
-/// - a resolved improvement of the incumbent: a value [`resolvably_below`] the
-///   best one so far. An EFS evaluation publishes no certificate evidence, so
-///   each value is charged only its own rounding `γ₁·|V|`
-///   ([`value_representation_band`]): the improvement is
-///   judged against `γ₁|V_best| + γ₁|V|`. The criterion's statistical
-///   resolution `τ` is a decrease-*left* quantity, the certificate's decrement
-///   tolerance, not the arithmetic error of one value; charging it here would
-///   stop a walk still improving by less than `τ` but by far more than its
-///   values' rounding.
-/// - contraction of the map: a proposed step shorter than the previous one.
-///   A fixed-point iteration converges only where its map contracts, so a
-///   step that shrinks is the walk's evidence it is closing on a fixed point.
-///
-/// An evaluation that buys neither stops the walk: the map is not contracting
-/// there and the criterion saw no resolvable progress, so no evidence says
-/// another step would. The stop is no convergence claim; the runner judges the
-/// best iterate.
-///
-/// Termination needs no count. The criterion is bounded below on the declared
-/// domain and each resolved improvement strictly lowers the floating-point
-/// incumbent, so resolved improvements are finite, and between two of them
-/// every continuing evaluation strictly lowers a floating-point step norm
-/// bounded below by zero.
-pub(crate) struct FixedPointProgress {
-    best_value: f64,
-    previous_step_norm: f64,
-}
-
-impl FixedPointProgress {
-    pub(crate) fn new() -> Self {
-        Self {
-            best_value: f64::INFINITY,
-            previous_step_norm: f64::INFINITY,
-        }
-    }
-
-    /// Fold one evaluated point in. `true` when it bought neither a resolved
-    /// improvement of the incumbent nor a contraction of the step, so the walk
-    /// should stop.
-    pub(crate) fn observe(&mut self, value: f64, step_norm: f64) -> bool {
-        if !value.is_finite() || !step_norm.is_finite() {
-            return false;
-        }
-        let improved = resolvably_below(
-            self.best_value,
-            value_representation_band(self.best_value),
-            value,
-            value_representation_band(value),
-        );
-        let contracted = step_norm < self.previous_step_norm;
-        self.best_value = self.best_value.min(value);
-        self.previous_step_norm = step_norm;
-        !(improved || contracted)
-    }
-}
-
 pub(crate) fn solution_into_outer_result(
     solution: Solution,
     converged: bool,

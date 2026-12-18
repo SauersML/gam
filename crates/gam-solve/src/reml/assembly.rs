@@ -376,9 +376,8 @@ impl<'dp> InnerAssembly<'dp> {
 
 /// Evaluate a pre-built `InnerSolution` through the unified evaluator.
 ///
-/// Use this when the caller needs the `InnerSolution` to outlive the evaluation
-/// (e.g., for EFS step computation after evaluation). Prefer
-/// [`InnerAssembly::evaluate`] when the solution is not needed afterwards.
+/// Use this when the caller needs the `InnerSolution` to outlive the evaluation.
+/// Prefer [`InnerAssembly::evaluate`] when the solution is not needed afterwards.
 pub fn evaluate_solution(
     solution: &InnerSolution<'_>,
     rho: &[f64],

@@ -67,7 +67,6 @@ fn certificate_attests_consistent_quadratic() {
             })
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let result = problem
         .run(&mut obj, "certificate consistent quadratic")
@@ -123,7 +122,6 @@ fn analytic_hessian_candidate_screening_requires_only_first_order_evidence_2414(
             })
         },
         None::<fn(&mut Vec<OuterEvalOrder>)>,
-        None::<fn(&mut Vec<OuterEvalOrder>, &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let candidate = OuterResult::new(
         array![0.0],
@@ -197,7 +195,6 @@ fn terminal_certification_does_not_change_outer_solution() {
             }
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let mut certified = problem.build_objective(
         (),
@@ -221,7 +218,6 @@ fn terminal_certification_does_not_change_outer_solution() {
             }
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
 
     let baseline = run_outer_uncertified(&mut uncertified, &config, "certification-baseline")
@@ -271,7 +267,6 @@ fn certificate_flags_value_gradient_desync() {
             })
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let error = problem
         .run(&mut obj, "certificate desynced quadratic")
@@ -389,7 +384,6 @@ fn audit_at_railed_optimum(
                 })
             },
             None::<fn(&mut ())>,
-            None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
         );
     let mut result = OuterResult::new(
         theta_hat,
@@ -477,7 +471,6 @@ fn a_certificate_at_an_edge_states_its_values_rounding() {
                 })
             },
             None::<fn(&mut ())>,
-            None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
         );
     let mut result = OuterResult::new(
         array![edge, 0.0],
@@ -532,7 +525,6 @@ fn active_set_reduction_freezes_a_railed_coordinate_when_the_interior_is_unpolis
                 })
             },
             None::<fn(&mut ())>,
-            None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
         );
     let mut result = OuterResult::new(
         array![30.0, 5.0],
@@ -622,7 +614,6 @@ fn active_set_reduction_leaves_an_inward_railed_coordinate_free_2454() {
                 })
             },
             None::<fn(&mut ())>,
-            None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
         );
     let mut result = OuterResult::new(
         array![30.0, 30.0, 5.0],
@@ -709,7 +700,6 @@ fn wrong_rail_pullback_recovers_gradient_only_objective_2392() {
         move |_: &mut (), rho: &Array1<f64>| Ok(cost(rho)),
         move |_: &mut (), rho: &Array1<f64>| Ok(eval(rho)),
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let refusal = audit_stationary_point_in(
         &mut audit_obj,
@@ -747,7 +737,6 @@ fn wrong_rail_pullback_recovers_gradient_only_objective_2392() {
         move |_: &mut (), rho: &Array1<f64>| Ok(cost(rho)),
         move |_: &mut (), rho: &Array1<f64>| Ok(eval(rho)),
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let recovered = recovery_problem
         .run(&mut recovery_obj, "gradient-only wrong-rail recovery #2392")
@@ -797,7 +786,6 @@ fn audit_interior_with_dense_curvature(
                 })
             },
             None::<fn(&mut ())>,
-            None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
         );
     let mut result = OuterResult::new(
         theta_hat,
@@ -920,7 +908,6 @@ fn standard_reml_certificate_uses_fresh_inner_state_2309() {
                 .last_converged
                 .store(false, Ordering::Relaxed);
         }),
-        None::<fn(&mut StandardState, &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let mut result = OuterResult::new(
         array![0.0],
@@ -1007,7 +994,6 @@ fn mixture_reml_certificate_recomputes_augmented_theta_fresh_2309() {
                 .last_converged
                 .store(false, Ordering::Relaxed);
         }),
-        None::<fn(&mut MixtureState, &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let theta_hat = array![0.2, -0.8];
     let mut result = OuterResult::new(
@@ -1112,7 +1098,6 @@ fn audit_gradient_only_roundoff_residual_2269(
                 })
             },
             None::<fn(&mut ())>,
-            None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
         );
     let mut result = OuterResult::new(
         array![0.0],
@@ -1204,7 +1189,6 @@ fn certify_saturated_flat_coordinate_2299(
             })
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let mut result = OuterResult::new(
         array![0.0, 0.0],
@@ -1342,7 +1326,6 @@ fn writable_inner_seed_hook_does_not_authorize_off_target_evaluations() {
                 })
             },
             None::<fn(&mut State)>,
-            None::<fn(&mut State, &Array1<f64>) -> Result<EfsEval, EstimationError>>,
         )
         .with_seed_inner_state(|state: &mut State, _: &Array1<f64>| {
             state.seed_calls += 1;
@@ -1411,7 +1394,6 @@ fn auxiliary_psi_is_never_synthetically_oversmoothed() {
                 })
             },
             None::<fn(&mut State)>,
-            None::<fn(&mut State, &Array1<f64>) -> Result<EfsEval, EstimationError>>,
         )
         .with_seed_inner_state(|_: &mut State, _: &Array1<f64>| Ok(SeedOutcome::Installed));
     let config = problem.config();
@@ -1476,7 +1458,6 @@ fn optimize_three_certify_four_exactly_once_at_mint_2359() {
             }
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
 
     let result = problem
@@ -1562,7 +1543,6 @@ fn certify_four_spends_order_four_once_and_prices_the_curvature_against_the_crit
             }
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
 
     let result = problem
@@ -1650,7 +1630,6 @@ fn first_order_bridge_keeps_true_gradient_on_repeated_flat_cost() {
             }
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let mut bridge = OuterFirstOrderBridge {
         obj: &mut obj,
@@ -1715,7 +1694,6 @@ fn outer_second_order_bridge_separates_first_and_second_order_requests() {
             }
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let mut bridge = OuterSecondOrderBridge {
         obj: &mut obj,
@@ -1778,7 +1756,6 @@ fn outer_second_order_bridge_rejects_a_candidate_whose_row_geometry_refuses_2627
             })
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let mut bridge = OuterSecondOrderBridge {
         obj: &mut obj,
@@ -1850,7 +1827,6 @@ fn outer_second_order_bridge_keeps_structural_refusals_fatal_2627() {
             ))
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let mut bridge = OuterSecondOrderBridge {
         obj: &mut obj,
@@ -1906,7 +1882,6 @@ fn analytic_route_unavailable_hessian_is_fatal() {
             })
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let mut bridge = OuterSecondOrderBridge {
         obj: &mut obj,
@@ -2172,7 +2147,6 @@ fn arc_bridge_finite_cost_stall_defers_at_bound_separation() {
             })
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let exit: Arc<Mutex<Option<CostStallExit>>> = Arc::new(Mutex::new(None));
     // Threshold the projected residual (0 here) must clear; any positive value
@@ -2233,7 +2207,6 @@ fn the_checkpoint_follows_accepted_steps_beside_bound_pinned_coordinates() {
             })
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let exit: Arc<Mutex<Option<CostStallExit>>> = Arc::new(Mutex::new(None));
     let ledger: Arc<AcceptedStepLedger> = Arc::default();
@@ -2289,7 +2262,6 @@ fn arc_bridge_finite_stall_delivers_interior_negative_curvature() {
             })
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let exit: Arc<Mutex<Option<CostStallExit>>> = Arc::new(Mutex::new(None));
     let guard = CostStallGuard::new(&claim_band_config(1.0e-3), exit.clone());
@@ -2368,7 +2340,6 @@ fn arc_bridge_finite_stall_defers_kkt_stationary_bound_descent() {
             })
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let exit: Arc<Mutex<Option<CostStallExit>>> = Arc::new(Mutex::new(None));
     let guard = CostStallGuard::new(&claim_band_config(1.0e-3), exit.clone());
@@ -2454,7 +2425,6 @@ fn arc_bridge_cost_stall_halts_on_infeasible_separation_run() {
             }
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let exit: Arc<Mutex<Option<CostStallExit>>> = Arc::new(Mutex::new(None));
     let guard = CostStallGuard::new(&claim_band_config(1.0e-3), exit.clone());
@@ -2563,7 +2533,6 @@ fn arc_bridge_cost_stall_halts_on_a_run_of_typed_refusals_2735() {
             }
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let exit: Arc<Mutex<Option<CostStallExit>>> = Arc::new(Mutex::new(None));
     let guard = CostStallGuard::new(&claim_band_config(1.0e-3), exit.clone());
@@ -2639,7 +2608,6 @@ fn bfgs_bridge_value_probe_carries_the_refusal_reason_where_plus_inf_names_nothi
                 }
             },
             None::<fn(&mut ())>,
-            None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
         );
         let mut bridge = OuterFirstOrderBridge {
             obj: &mut obj,
@@ -2792,7 +2760,6 @@ fn bfgs_bridge_halts_infeasible_probe_run_back_to_cached_seed() {
         },
         |_: &mut (), _: &Array1<f64>, _: OuterEvalOrder| Ok(OuterEval::infeasible(1)),
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let exit: Arc<Mutex<Option<CostStallExit>>> = Arc::new(Mutex::new(None));
     let mut guard = CostStallGuard::new(&claim_band_config(1.0e-3), exit.clone());
@@ -3340,7 +3307,6 @@ fn a_claimed_optimum_of_a_linear_criterion_is_refused_2458() {
             })
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let mut result = outer_result_with_gradient_norm(
         array![0.0],
@@ -3448,7 +3414,6 @@ fn run_malformed_gradient_seed_surfaces_as_error() {
             })
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let err = problem
         .run(&mut obj, "test gradient mismatch")
@@ -3496,7 +3461,6 @@ fn run_bfgs_ignores_malformed_hessian_payload() {
             })
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let result = problem
         .run(&mut obj, "bfgs should ignore malformed hessian payload")
@@ -3611,12 +3575,6 @@ fn lower_model_rail_singleton_search_preserves_derivative_in_screening_and_mint_
         rail_slope_audit_eager_eval,
         rail_slope_audit_ordered_eval,
         None::<fn(&mut RailSlopeAudit)>,
-        None::<
-            fn(
-                &mut RailSlopeAudit,
-                &Array1<f64>,
-            ) -> Result<EfsEval, EstimationError>,
-        >,
     );
     let mut config = problem.config();
     config.search_bounds_override = Some((array![-5.0], array![-5.0]));
@@ -3700,12 +3658,6 @@ fn model_upper_rail_projects_the_true_slope_in_screening_and_mint_2514() {
         rail_slope_audit_eager_eval,
         rail_slope_audit_ordered_eval,
         None::<fn(&mut RailSlopeAudit)>,
-        None::<
-            fn(
-                &mut RailSlopeAudit,
-                &Array1<f64>,
-            ) -> Result<EfsEval, EstimationError>,
-        >,
     );
     let mut config = problem.config();
     config.search_bounds_override = Some((array![5.0], array![5.0]));
@@ -3892,7 +3844,6 @@ fn run_indefinite_analytic_seed_stays_on_arc_and_its_declared_curvature_is_measu
             })
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     // The seed is stationary (|g| = 0) and the objective DECLARES indefinite
     // analytic curvature `[[-1.0]]` — but its criterion is `cost = 0` at every
@@ -3988,7 +3939,6 @@ fn run_nonconverged_arc_returns_typed_checkpoint_without_a_budget_retry() {
             })
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let error = problem
         .run(&mut obj, "nonconverged arc should stay on arc")
@@ -4074,7 +4024,6 @@ fn inverted_rho_box_is_a_typed_error_not_a_clamp_panic_2370() {
             })
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let err = problem
         .run(&mut obj, "inverted rho box 2370")
@@ -4112,7 +4061,6 @@ fn pinned_equal_rho_bounds_are_accepted_2370() {
             })
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let result = problem
         .run(&mut obj, "pinned rho box 2370")
