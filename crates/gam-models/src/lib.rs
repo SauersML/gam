@@ -47,7 +47,7 @@ pub mod marginal_slope_shared;
 pub mod multinomial;
 pub mod multinomial_predictive;
 pub(crate) mod multinomial_reml;
-pub use multinomial_reml::{MultinomialFamily, MultinomialLogitRowProgram};
+pub use multinomial_reml::MultinomialFamily;
 pub mod parameter_block;
 pub mod penalized_projection;
 pub(crate) mod row_kernel;
