@@ -1,643 +1,209 @@
-// Child module of `run_plan::run_plan_tests` (see the `#[path]` declaration
-// there): #2939, a first-order search that meets a kept-rank boundary of the
-// face log-determinant (#2765).
+//! A criterion that prices `½·ln μ` for every eigenvalue its rank rule keeps is another function
+//! on each side of the point where the rule drops one. A search started on one side refuses the
+//! trials on the other. When it can go no further it ends there, the seed loop takes it across if
+//! the criterion is lower there, and otherwise the refusal says what it was pinned by (#2939).
 
 use super::*;
 use ndarray::array;
 
-// The criterion prices `½·log μ` for an eigenvalue `μ` of the face operator while the
-// rank rule keeps it. Along ρ₀ that eigenvalue shrinks, `μ = b − ρ₀ + c`, and the rule
-// drops it where `μ` reaches its cutoff `c`, at `ρ₀ = b`. On the kept side the
-// criterion falls toward `½·log c` as ρ₀ approaches `b`, and on the other side the
-// dropped eigenvalue prices nothing. A smooth part `q = ½(ρ₀ − m₀)² + ½(ρ₁ − 1)²` carries
-// the minimum, and `across_shift` offsets the criterion across the boundary. The
-// kept-rank side has no stationary point: a search that starts there descends into
-// its rank boundary, which is #2939's seed 0 in miniature.
-const STRATUM_OFFSET: f64 = 3.0e4;
-const STRATUM_BOUNDARY: f64 = 2.0;
-const KEPT_RANK_INSIDE: usize = 56;
-const KEPT_RANK_ACROSS: usize = 55;
-// #2939's fit declared its size, as the custom-family plan does
-// (`with_problem_size(n_obs, p_total)`): 195,780 rows. Only `n` enters here, through the
-// criterion's resolution `τ_stat = 1/(2n)` that the cost-stall rule judges decreases by
-// (#3018). A plan that declares no size has no resolution, so no refused trial stalls
-// and its run ends on the solver's own terms. The coefficient count is charged only
-// against channels an evaluation publishes, and the fixture publishes none; a face
-// operator that keeps 56 eigenvalues has at least 56 coefficients.
-const STRATUM_ROWS: usize = 195_780;
+/// Where the rule drops the eigenvalue.
+const EDGE: f64 = 2.0;
 
-#[derive(Clone, Copy, Debug)]
-struct StratumFixture {
-    cutoff: f64,
-    center0: f64,
-    across_shift: f64,
+/// `½(ρ₀ − 4)² + ½(ρ₁ − 1)²`, and before the edge `½·ln μ` for an eigenvalue `μ = 2.05 − ρ₀` that
+/// is kept down to 0.05. Beyond the edge the criterion is `above` higher. The kept side falls
+/// towards the edge and has no stationary point.
+fn split(rho: &Array1<f64>, above: f64) -> OuterEval {
+    let away = rho - &array![4.0, 1.0];
+    let smooth = 3.0e4 + 0.5 * away.dot(&away);
+    if rho[0] >= EDGE {
+        return evaluation(smooth + above, away, None);
+    }
+    let kept = EDGE - rho[0] + 0.05;
+    evaluation(smooth + 0.5 * kept.ln(), away - &array![0.5 / kept, 0.0], None)
 }
 
-impl StratumFixture {
-    fn rank(&self, rho: &Array1<f64>) -> usize {
-        if rho[0] < STRATUM_BOUNDARY {
-            KEPT_RANK_INSIDE
-        } else {
-            KEPT_RANK_ACROSS
-        }
-    }
-
-    fn eval(&self, rho: &Array1<f64>) -> OuterEval {
-        let d0 = rho[0] - self.center0;
-        let d1 = rho[1] - 1.0;
-        let smooth = 0.5 * d0 * d0 + 0.5 * d1 * d1;
-        let (cost, g0) = if rho[0] < STRATUM_BOUNDARY {
-            let mu = STRATUM_BOUNDARY - rho[0] + self.cutoff;
-            (STRATUM_OFFSET + smooth + 0.5 * mu.ln(), d0 - 0.5 / mu)
-        } else {
-            (STRATUM_OFFSET + smooth + self.across_shift, d0)
-        };
-        OuterEval {
-            cost,
-            gradient: array![g0, d1],
-            hessian: None,
-            inner_beta_hint: None,
-        }
-    }
+fn by_count(rho: &Array1<f64>) -> CriterionRank {
+    CriterionRank::single(if rho[0] < EDGE { 56 } else { 55 })
 }
 
-/// One request the stratum objective served, in the order it was served.
-struct StratumRequest {
-    order: OuterEvalOrder,
-    rho: Array1<f64>,
-    rank: usize,
-    cost: f64,
+/// Two decisions, whose sum is the same on both sides (#3436).
+fn by_atom(rho: &Array1<f64>) -> CriterionRank {
+    CriterionRank::per_component(if rho[0] < EDGE { vec![28, 28] } else { vec![29, 27] })
 }
 
-/// The fixture as an objective that publishes the kept rank of its latest evaluation
-/// and records every request, so a test reads what the search asked for. `publish`
-/// maps the fixture's side of the boundary to the rank the objective publishes.
-struct RecordingStratum {
-    fixture: StratumFixture,
-    requests: Vec<StratumRequest>,
-    publish: fn(usize) -> CriterionRank,
-    last_rank: Option<CriterionRank>,
-}
-
-impl RecordingStratum {
-    fn serve(&mut self, rho: &Array1<f64>, order: OuterEvalOrder) -> OuterEval {
-        let eval = self.fixture.eval(rho);
-        let rank = self.fixture.rank(rho);
-        self.last_rank = Some((self.publish)(rank));
-        self.requests.push(StratumRequest {
-            order,
-            rho: rho.clone(),
-            rank,
-            cost: eval.cost,
-        });
-        eval
-    }
-}
-
-impl OuterObjective for RecordingStratum {
-    fn capability(&self) -> OuterCapability {
-        OuterCapability {
-            gradient: Derivative::Analytic,
-            hessian: Derivative::Unavailable,
-            n_params: 2,
-            psi_dim: 0,
-            prefer_gradient_only: true,
-        }
-    }
-    fn eval_cost(&mut self, rho: &Array1<f64>) -> Result<f64, EstimationError> {
-        Ok(self.serve(rho, OuterEvalOrder::Value).cost)
-    }
-    fn eval(&mut self, rho: &Array1<f64>) -> Result<OuterEval, EstimationError> {
-        Ok(self.serve(rho, OuterEvalOrder::ValueAndGradient))
-    }
-    fn eval_with_order(
-        &mut self,
-        rho: &Array1<f64>,
-        order: OuterEvalOrder,
-    ) -> Result<OuterEval, EstimationError> {
-        Ok(self.serve(rho, order))
-    }
-    fn criterion_rank(&self) -> Option<CriterionRank> {
-        self.last_rank.clone()
-    }
-    fn reset(&mut self) {}
-    fn seed_inner_state(&mut self, beta: &Array1<f64>) -> Result<SeedOutcome, EstimationError> {
-        if beta.iter().any(|value| !value.is_finite()) {
-            return Err(EstimationError::RemlOptimizationFailed(format!(
-                "the recording stratum was offered a non-finite inner seed of length {}",
-                beta.len()
-            )));
-        }
-        Ok(SeedOutcome::NoSlot)
-    }
-}
-
-/// The gradient-only plan #2939's fit ran, at production's default tolerance and the
-/// size it declared.
-fn stratum_problem() -> OuterProblem {
-    OuterProblem::new(2)
-        .with_gradient(Derivative::Analytic)
-        .with_hessian(Derivative::Unavailable)
+/// The size of the fit that was pinned: 195,780 rows.
+fn problem() -> OuterProblem {
+    analytic(2, Derivative::Unavailable)
         .with_prefer_gradient_only(true)
-        .with_problem_size(STRATUM_ROWS, KEPT_RANK_INSIDE)
+        .with_problem_size(195_780, 56)
         .with_tolerance(OuterConfig::default().tolerance)
         .with_bounds(Array1::from_elem(2, -20.0), Array1::from_elem(2, 20.0))
         .with_initial_rho(array![0.0, 0.0])
 }
 
-fn run_stratum(
-    fixture: StratumFixture,
-    publish: fn(usize) -> CriterionRank,
-    context: &str,
-) -> (Result<OuterResult, EstimationError>, Vec<StratumRequest>) {
-    let problem = stratum_problem();
-    let mut obj = RecordingStratum {
-        fixture,
-        requests: Vec::new(),
-        publish,
-        last_rank: None,
-    };
-    let outcome = problem.run(&mut obj, context);
-    let across = obj
-        .requests
-        .iter()
-        .filter(|request| request.rank == KEPT_RANK_ACROSS)
-        .count();
-    let outcome_line = match &outcome {
-        Ok(result) => format!(
-            "Ok rho={:?} f-V0={:.9e} iterations={}",
-            result.rho.to_vec(),
-            result.final_value - STRATUM_OFFSET,
-            result.iterations,
-        ),
-        Err(err) => format!("Err {err}"),
-    };
-    eprintln!(
-        "[#2939 stratum] {context}: fixture={fixture:?} requests={} across={across} \
-         outcome={outcome_line}",
-        obj.requests.len(),
-    );
-    for (index, request) in obj.requests.iter().enumerate() {
-        eprintln!(
-            "[#2939 stratum] {context}: #{index} {:?} rho=({:.9}, {:.9}) rank={} f-V0={:.9e}",
-            request.order,
-            request.rho[0],
-            request.rho[1],
-            request.rank,
-            request.cost - STRATUM_OFFSET,
-        );
-    }
-    (outcome, obj.requests)
+/// A search from the kept side, and of every request whether it was beyond the edge and whether
+/// it asked for a derivative.
+fn searched(
+    rank: fn(&Array1<f64>) -> CriterionRank,
+    above: f64,
+) -> (Result<OuterResult, EstimationError>, Vec<(bool, bool)>) {
+    let problem = problem();
+    let formula = |rho: &Array1<f64>| Ok(split(rho, above));
+    let mut objective = problem.closed_form(formula).ranked(rank);
+    let outcome = problem.run(&mut objective, "a rank that drops");
+    let asked = objective.asked.iter();
+    (outcome, asked.map(|(order, rho)| (rho[0] >= EDGE, *order != OuterEvalOrder::Value)).collect())
 }
 
+/// Beyond the edge the criterion is 3 higher, more than what the search has when it first tries
+/// there and less than what it would have at the bottom of the other side. It stops at its first
+/// run of refused trials, none of which was asked for a derivative, and the optimum on the other
+/// side is certified. The same holds where the rank moves from one term to another.
 #[test]
-fn a_search_pinned_at_its_rank_boundary_crosses_after_one_window_2939() {
-    // Every rank-55 trial the rank-56 search proposes is higher than the rank-56 criterion
-    // just inside the boundary, and the first ones are lower than the search's incumbent
-    // at the time. On main at d2f73efe17 the seed escaped window after window, pinned
-    // at the boundary with |Pg| growing from 3.6 to 8.7, and the fit refused after 116
-    // requests.
-    let fixture = StratumFixture {
-        cutoff: 0.05,
-        center0: 4.0,
-        across_shift: 3.0,
-    };
-    let (outcome, requests) =
-        run_stratum(fixture, CriterionRank::single, "stratum wall above #2939");
-    let result = outcome.expect("the rank-55 minimum certifies once the pinned rank-56 search crosses");
-    assert!(
-        result
-            .criterion_certificate
-            .as_ref()
-            .is_some_and(|cert| cert.certifies()),
-        "the fit must ship a certified point"
-    );
-    assert_eq!(
-        fixture.rank(&result.rho),
-        KEPT_RANK_ACROSS,
-        "the certified point lies on the rank the search crossed to: {:?}",
-        result.rho,
-    );
-    // A rank-55 trial is refused at value order, before any derivative is asked for, so
-    // the first derivative request on rank 55 is the crossing's re-evaluation.
-    let crossing = requests
-        .iter()
-        .position(|request| {
-            request.rank == KEPT_RANK_ACROSS
-                && matches!(request.order, OuterEvalOrder::ValueAndGradient)
-        })
-        .expect("the seed crosses to rank 55");
-    // The pinned search stops at its first run of refused trials, not escapes it: from
-    // the first refused trial to the crossing, every request is a refused rank-55
-    // trial. How many the line search spends before one of them promises no more than
-    // the incumbent's resolution is its own (#3018).
-    let first_refused = requests[..crossing]
-        .iter()
-        .position(|request| request.rank == KEPT_RANK_ACROSS)
-        .expect("the pinned search proposes rank-55 trials before it crosses");
-    assert!(
-        requests[first_refused..crossing]
-            .iter()
-            .all(|request| request.rank == KEPT_RANK_ACROSS
-                && matches!(request.order, OuterEvalOrder::Value)),
-        "the pinned rank-56 search must stop at its first run of refused trials, not escape \
-         it and search on: requests {first_refused}..{crossing}"
-    );
+fn a_pinned_search_crosses_after_one_run_of_refused_trials_2939() {
+    let ranks: [fn(&Array1<f64>) -> CriterionRank; 2] = [by_count, by_atom];
+    for rank in ranks {
+        let (outcome, asked) = searched(rank, 3.0);
+        let found = outcome.expect("the optimum on the other side");
+        let certificate = found.criterion_certificate.as_ref().expect("its certificate");
+        assert!(certificate.certifies() && found.rho[0] >= EDGE, "{}", found.rho);
+
+        let crossing = asked.iter().position(|request| *request == (true, true));
+        let before = &asked[..crossing.expect("the seed loop crosses")];
+        let refused = before.iter().position(|(beyond, _)| *beyond).expect("a refused trial");
+        assert!(before[refused..].iter().all(|request| *request == (true, false)), "{asked:?}");
+    }
 }
 
-/// The length of the last run of consecutive refused rank-55 requests: the run a
-/// rank-boundary halt stopped on.
-fn last_refused_run(requests: &[StratumRequest]) -> usize {
-    let mut current = 0usize;
-    let mut last = 0usize;
-    for request in requests {
-        if request.rank == KEPT_RANK_ACROSS {
-            current += 1;
-            last = current;
-        } else {
-            current = 0;
+/// Beyond the edge the criterion is 12 higher, above all the search has seen: nothing crosses,
+/// and nothing is certified.
+#[test]
+fn a_search_pinned_below_the_other_side_says_so_2939() {
+    let (outcome, asked) = searched(by_count, 12.0);
+    assert!(!asked.contains(&(true, true)), "{asked:?}");
+    let runs = asked.split(|(beyond, _)| !beyond);
+    let refused = runs.map(<[_]>::len).filter(|length| *length > 0).last();
+    let refusal = outcome.expect_err("a slope").to_string();
+    let said = format!("rank_boundary=[kept_rank=56, refused_trials={}, ", refused.expect("some"));
+    assert!(refusal.contains(&said), "{said}: {refusal}");
+    assert!(refusal.contains("claimed_converged=false"), "{refusal}");
+}
+
+/// The point just before the edge where a search is pinned with a large slope, and a trial beyond.
+fn pinned() -> (Array1<f64>, Array1<f64>) {
+    (array![1.99965, 0.4549], array![2.011981138, 0.457077141])
+}
+
+fn guard_at(incumbent: &Array1<f64>) -> (CostStallGuard, Arc<Mutex<Option<CostStallExit>>>) {
+    let exit: Arc<Mutex<Option<CostStallExit>>> = Arc::default();
+    let mut guard = CostStallGuard::new(&problem().config(), Arc::clone(&exit));
+    let told = split(incumbent, 3.0);
+    let slope = told.gradient.dot(&told.gradient).sqrt();
+    guard.observe_seed(incumbent, told.cost, 1.0e-6, slope);
+    (guard, exit)
+}
+
+/// What becomes of a trial: refused for its rank, with a value that much above the incumbent's;
+/// not evaluated; or answered, and not taken.
+enum Trial {
+    OtherRank(f64),
+    Failed,
+    Answered,
+}
+
+/// A run of trials refused for their rank ends the search at its incumbent once a model promises
+/// nothing more (#3018), and at once when the criterion is lower there. A trial that failed for
+/// another reason may be mended by another step, so a run that holds one goes on (#1426). An
+/// answered trial starts the count again. None of them moves the incumbent.
+#[test]
+fn a_run_of_trials_of_another_rank_ends_the_search_2939() {
+    use Trial::{Answered, Failed, OtherRank};
+    let (incumbent, beyond) = pinned();
+    for (trials, promised, counted) in [
+        (vec![OtherRank(1.0), OtherRank(1.0), OtherRank(1.0)], NO_MODEL_DECREASE, Some(3)),
+        (vec![OtherRank(-1.0)], ADAPTING_DECREASE, Some(1)),
+        (vec![OtherRank(1.0), Answered, OtherRank(1.0)], NO_MODEL_DECREASE, Some(1)),
+        (vec![Failed, OtherRank(1.0), OtherRank(1.0)], NO_MODEL_DECREASE, None),
+    ] {
+        let (mut guard, exit) = guard_at(&incumbent);
+        let (best, accepted) = (guard.best_value(), guard.accepted_iters());
+        let mut verdict = CostStallVerdict::Continue;
+        for (index, trial) in trials.iter().enumerate() {
+            assert!(matches!(verdict, CostStallVerdict::Continue), "{index} of {counted:?}");
+            let last = index + 1 == trials.len();
+            let promised = if last { promised } else { ADAPTING_DECREASE };
+            match trial {
+                OtherRank(above) => {
+                    let (rank, value) = (CriterionRank::single(56), best + above);
+                    let resolution = guard.value_resolution(value, &Default::default());
+                    verdict =
+                        guard.observe_off_stratum(&beyond, rank, value, resolution, promised);
+                }
+                Failed => verdict = guard.observe_infeasible(&beyond, promised),
+                Answered => guard.observe_feasible_probe(),
+            }
+        }
+        assert_eq!((guard.best_value(), guard.accepted_iters()), (best, accepted));
+        let published = exit.lock().expect("no panic").clone();
+        match counted {
+            Some(refused) => {
+                assert!(matches!(verdict, CostStallVerdict::FlatValleyStall { .. }), "{refused}");
+                assert_eq!(guard.stuck_escapes(), 0);
+                let published = published.expect("the incumbent");
+                assert_eq!((&published.rho, published.value), (&incumbent, best));
+                assert!(!published.claim.converged(), "{published:?}");
+                let told = published.rank_boundary.expect("what pinned the search");
+                assert_eq!(told.kept_rank, CriterionRank::single(56));
+                assert_eq!(told.refused_trials, refused);
+                assert!(published.grad_norm > told.band, "{told:?}");
+            }
+            None => {
+                assert!(matches!(verdict, CostStallVerdict::StuckKeepDescending { .. }));
+                assert_eq!(guard.stuck_escapes(), 1);
+                assert!(published.is_none_or(|published| published.rank_boundary.is_none()));
+            }
         }
     }
-    last
 }
 
+/// A line search that gives up at its incumbent was pinned by the rank if every trial since the
+/// last answered one was refused for it. The value of a trial already asked for counts as an
+/// answer too.
 #[test]
-fn a_rank_boundary_halt_publishes_typed_evidence_and_never_certifies_2939() {
-    // Rank 55 is higher than rank 56 everywhere the search probes it, so the halted
-    // incumbent is below every refused trial and nothing crosses.
-    let fixture = StratumFixture {
-        cutoff: 0.05,
-        center0: 4.0,
-        across_shift: 12.0,
-    };
-    let (outcome, requests) =
-        run_stratum(fixture, CriterionRank::single, "stratum wall far above #2939");
-    assert!(
-        requests
-            .iter()
-            .all(|request| request.rank == KEPT_RANK_INSIDE
-                || matches!(request.order, OuterEvalOrder::Value)),
-        "fixture premise: no seed crosses, so every rank-55 request is a refused value trial"
-    );
-    let error = outcome
-        .expect_err("an incumbent pinned at its rank boundary outside the band must not certify");
-    let message = error.to_string();
-    // The evidence counts the run of refused trials the halt stopped on (#3018).
-    let refused_trials = last_refused_run(&requests);
-    assert!(refused_trials > 0, "fixture premise: the search refused rank-55 trials");
-    assert!(
-        message.contains(&format!(
-            "rank_boundary=[kept_rank={KEPT_RANK_INSIDE}, refused_trials={refused_trials}, band="
-        )),
-        "the refusal must carry the typed rank-boundary evidence of its run of \
-         {refused_trials} refused trials: {message}"
-    );
-    assert!(
-        message.contains("claimed_converged=false"),
-        "a rank-boundary halt must never read as a converged claim: {message}"
-    );
-}
-
-/// The pinned search's refused trial on rank 55: its own criterion value and the
-/// resolution it carries (the value lane publishes no evidence). Asserts the premise
-/// that it lies resolvably above the incumbent, so the other rank is a wall here and
-/// not descent the seed loop could cross to.
-fn refused_wall_2939(guard: &CostStallGuard, refused: &Array1<f64>) -> (f64, f64) {
-    let fixture = StratumFixture {
-        cutoff: 0.05,
-        center0: 4.0,
-        across_shift: 3.0,
-    };
-    let value = fixture.eval(refused).cost;
-    let resolution = guard.value_resolution(value, &Default::default());
-    assert!(
-        value - guard.best_value() > guard.best_resolution() + resolution,
-        "fixture premise: the rank-55 trial at {value:.6e} lies above the incumbent at {:.6e}",
-        guard.best_value(),
-    );
-    (value, resolution)
-}
-
-/// A guard holding a non-stationary incumbent, the state a search pinned against its
-/// rank boundary reaches: its projected gradient is far outside the band.
-fn pinned_guard() -> (CostStallGuard, Arc<Mutex<Option<CostStallExit>>>, Array1<f64>) {
-    let exit: Arc<Mutex<Option<CostStallExit>>> = Arc::new(Mutex::new(None));
-    let config = stratum_problem().config();
-    let mut guard = CostStallGuard::new(&config, exit.clone());
-    let incumbent = array![1.99965, 0.4549];
-    let fixture = StratumFixture {
-        cutoff: 0.05,
-        center0: 4.0,
-        across_shift: 3.0,
-    };
-    let eval = fixture.eval(&incumbent);
-    let residual = eval.gradient.dot(&eval.gradient).sqrt();
-    assert!(
-        residual > guard.stationarity_band(),
-        "fixture premise: the pinned incumbent's |g| = {residual:.3e} must be outside the band \
-         {:.3e}",
-        guard.stationarity_band(),
-    );
-    guard.observe_seed(&incumbent, eval.cost, 1.0e-6, residual);
-    (guard, exit, incumbent)
-}
-
-#[test]
-fn a_window_of_rank_refusals_halts_at_the_incumbent_without_an_escape_2939() {
-    let (mut guard, exit, incumbent) = pinned_guard();
-    let refused = array![2.011981138, 0.457077141];
-    let (refused_value, refused_resolution) = refused_wall_2939(&guard, &refused);
-    // Refusals whose step's model still promised a resolvable decrease decide nothing;
-    // the one whose model promised nothing stalls (#3018).
-    const ADAPTING_REFUSALS: usize = 5;
-    for trial in 0..ADAPTING_REFUSALS {
-        assert!(
-            matches!(
-                guard.observe_off_stratum(
-                &refused,
-                CriterionRank::single(KEPT_RANK_INSIDE),
-                refused_value,
-                refused_resolution,
-                ADAPTING_DECREASE,
-            ),
-                CostStallVerdict::Continue
-            ),
-            "adapting refusal {trial} must not decide the stall"
-        );
-    }
-    let verdict = guard.observe_off_stratum(
-                &refused,
-                CriterionRank::single(KEPT_RANK_INSIDE),
-                refused_value,
-                refused_resolution,
-                NO_MODEL_DECREASE,
-            );
-    assert!(
-        matches!(verdict, CostStallVerdict::FlatValleyStall { .. }),
-        "a run whose every trial left the run's kept rank must halt at the incumbent, not \
-         escape: got {:?}",
-        std::mem::discriminant(&verdict),
-    );
-    assert_eq!(guard.stuck_escapes(), 0, "a run of rank refusals grants no escape");
-    let published = exit
-        .lock()
-        .expect("exit cell")
-        .clone()
-        .expect("the halt publishes the incumbent");
-    assert_eq!(published.rho, incumbent, "the halt publishes the incumbent it was pinned at");
-    assert!(!published.claim.converged(), "a pinned incumbent outside the band is not converged");
-    let evidence = published
-        .rank_boundary
-        .expect("a rank-boundary halt publishes its typed evidence");
-    assert_eq!(
-        evidence.kept_rank,
-        CriterionRank::single(KEPT_RANK_INSIDE),
-        "the evidence names the rank the search searched"
-    );
-    assert_eq!(
-        evidence.refused_trials,
-        ADAPTING_REFUSALS + 1,
-        "every trial in the run was a rank refusal"
-    );
-    assert!(
-        published.grad_norm > evidence.band,
-        "the incumbent's |Pg| = {:.3e} must be outside the reported band {:.3e}",
-        published.grad_norm,
-        evidence.band,
-    );
-}
-
-#[test]
-fn a_window_holding_an_infeasible_probe_keeps_the_1426_escape_2939() {
-    let (mut guard, exit, incumbent) = pinned_guard();
-    let refused = array![2.011981138, 0.457077141];
-    let (refused_value, refused_resolution) = refused_wall_2939(&guard, &refused);
-    assert!(matches!(
-        guard.observe_infeasible(&refused, ADAPTING_DECREASE),
-        CostStallVerdict::Continue
-    ));
-    for trial in 0..4 {
-        assert!(
-            matches!(
-                guard.observe_off_stratum(
-                &refused,
-                CriterionRank::single(KEPT_RANK_INSIDE),
-                refused_value,
-                refused_resolution,
-                ADAPTING_DECREASE,
-            ),
-                CostStallVerdict::Continue
-            ),
-            "adapting rank refusal {trial} must not decide the stall"
-        );
-    }
-    let verdict = guard.observe_off_stratum(
-                &refused,
-                CriterionRank::single(KEPT_RANK_INSIDE),
-                refused_value,
-                refused_resolution,
-                NO_MODEL_DECREASE,
-            );
-    assert!(
-        matches!(verdict, CostStallVerdict::StuckKeepDescending { .. }),
-        "a run that also holds a probe that failed to evaluate keeps the #1426 escape: got \
-         {:?}",
-        std::mem::discriminant(&verdict),
-    );
-    assert_eq!(guard.stuck_escapes(), 1, "the mixed run is granted its escape");
-    assert!(
-        exit.lock().expect("exit cell").as_ref().is_none_or(|published| published.rho
-            == incumbent
-            && published.rank_boundary.is_none()),
-        "an escape publishes no other point and no rank-boundary evidence"
-    );
-}
-
-/// A trial refused for its rank whose own criterion value is resolvably below the
-/// incumbent's (`V̂_b − V̂_x > R_b + R_x`) is descent the search cannot take on its own
-/// rank and the seed loop can, so it stops the run at once, with the rank-boundary
-/// evidence and no escape, however much the refused step's model still promised
-/// (#3018). Waiting for a refusal whose model promised nothing let the pinned search
-/// creep toward its boundary until its incumbent sat below every rank-55 trial, and
-/// then nothing was lower to cross to.
-#[test]
-fn a_rank_refusal_below_the_incumbent_stops_the_run_for_the_crossing_2939() {
-    let (mut guard, exit, incumbent) = pinned_guard();
-    let refused = array![2.011981138, 0.457077141];
-    let value = guard.best_value() - 1.0;
-    let resolution = guard.value_resolution(value, &Default::default());
-    assert!(
-        guard.best_value() - value > guard.best_resolution() + resolution,
-        "test premise: the rank-55 value is resolvably below the incumbent"
-    );
-    let verdict = guard.observe_off_stratum(
-        &refused,
-        CriterionRank::single(KEPT_RANK_INSIDE),
-        value,
-        resolution,
-        ADAPTING_DECREASE,
-    );
-    assert!(
-        matches!(verdict, CostStallVerdict::FlatValleyStall { .. }),
-        "a lower rank-55 trial must stop the pinned run at once: got {:?}",
-        std::mem::discriminant(&verdict),
-    );
-    assert_eq!(guard.stuck_escapes(), 0, "the stop grants no escape");
-    let published = exit
-        .lock()
-        .expect("exit cell")
-        .clone()
-        .expect("the stop publishes the incumbent");
-    assert_eq!(published.rho, incumbent);
-    assert!(!published.claim.converged());
-    let evidence = published
-        .rank_boundary
-        .expect("the stop publishes its rank-boundary evidence");
-    assert_eq!(evidence.kept_rank, CriterionRank::single(KEPT_RANK_INSIDE));
-    assert_eq!(evidence.refused_trials, 1);
-}
-
-
-#[test]
-fn feasible_unaccepted_probe_ends_refusal_streak_without_granting_progress() {
-    let (mut guard, exit, _) = pinned_guard();
-    let refused = array![2.011981138, 0.457077141];
-    let value = guard.best_value() + 1.0;
-    let resolution = guard.value_resolution(value, &Default::default());
-    let best = guard.best_value();
-    let accepted = guard.accepted_iters();
-    assert!(matches!(guard.observe_off_stratum(
-        &refused, CriterionRank::single(KEPT_RANK_INSIDE), value, resolution, ADAPTING_DECREASE,
-    ), CostStallVerdict::Continue));
-    assert_eq!(guard.off_stratum_streak(), 1);
-    guard.observe_feasible_probe();
-    assert_eq!(guard.off_stratum_streak(), 0);
-    assert_eq!(guard.infeasible_streak(), 0);
-    assert_eq!(guard.best_value(), best);
-    assert_eq!(guard.accepted_iters(), accepted);
-    let publication = exit.lock().expect("exit cell").clone().expect("seed publication");
-    assert_eq!(publication.value, best);
-    assert_eq!(publication.iterations, accepted);
-    assert!(publication.rank_boundary.is_none());
-    assert!(matches!(guard.observe_off_stratum(
-        &refused, CriterionRank::single(KEPT_RANK_INSIDE), value, resolution, ADAPTING_DECREASE,
-    ), CostStallVerdict::Continue));
-    assert_eq!(guard.off_stratum_streak(), 1);
-    assert_eq!(guard.infeasible_streak(), 1);
-}
-
-
-#[test]
-fn terminal_boundary_evidence_requires_pure_refusals_at_the_actual_checkpoint() {
-    let (guard, _, incumbent) = pinned_guard();
-    let fixture = StratumFixture { cutoff: 0.05, center0: 4.0, across_shift: 12.0 };
-    let eval = fixture.eval(&incumbent);
-    let mut objective = RecordingStratum {
-        fixture,
-        requests: Vec::new(),
-        publish: CriterionRank::single,
-        last_rank: Some(CriterionRank::single(KEPT_RANK_INSIDE)),
-    };
+fn a_line_search_that_gives_up_names_the_rank_that_pinned_it_2939() {
+    let (incumbent, beyond) = pinned();
+    let told = split(&incumbent, 12.0);
+    let mut objective =
+        problem().closed_form(|rho: &Array1<f64>| Ok(split(rho, 12.0))).ranked(by_count);
+    let (guard, _) = guard_at(&incumbent);
+    let start = OuterIncumbent { rho: incumbent.clone(), cost: told.cost, gradient: told.gradient };
     let mut bridge = OuterFirstOrderBridge {
-        obj: &mut objective,
-        layout: OuterThetaLayout::new(2, 0),
-        inner_progress: None,
-        first_order_evals: 0,
-        last_value_grad_rho: None,
-        value_probe_cache: Vec::new(),
         cost_stall: Some(guard),
-        cost_stall_bounds: None,
-        accepted_steps: Arc::default(),
-        pending_first_order: Vec::new(),
-        incumbent: Some(OuterIncumbent { rho: incumbent.clone(), cost: eval.cost, gradient: eval.gradient }),
-        stratum_rank: Some(CriterionRank::single(KEPT_RANK_INSIDE)),
+        incumbent: Some(start),
+        stratum_rank: Some(by_count(&incumbent)),
         stratum_probe: Some(Arc::default()),
+        ..first_order_bridge(&mut objective, 2)
     };
-    // A generic solver failure without any rank refusal carries no such diagnosis.
-    assert!(bridge.terminal_rank_boundary(&incumbent).is_none());
-    let refused = array![2.011981138, 0.457077141];
-    assert!(bridge.eval_cost(&refused).expect_err("off-rank trial").is_recoverable());
-    assert_eq!(bridge.terminal_rank_boundary(&incumbent).expect("rank evidence").refused_trials, 1);
-    assert!(bridge.terminal_rank_boundary(&array![0.0, 0.0]).is_none());
-    bridge.cost_stall.as_mut().unwrap().observe_infeasible(&refused, ADAPTING_DECREASE);
-    assert!(bridge.terminal_rank_boundary(&incumbent).is_none());
-    let other_refused = array![2.012, 0.458];
-    assert!(bridge.eval_cost(&other_refused).is_err());
-    assert!(bridge.terminal_rank_boundary(&incumbent).is_none(), "a mixed refusal window is not a pure rank boundary");
-    let feasible = array![1.998, 0.455];
-    assert!(bridge.eval_cost(&feasible).is_ok());
-    assert!(bridge.terminal_rank_boundary(&incumbent).is_none());
-    let new_refused = array![2.013, 0.459];
-    assert!(bridge.eval_cost(&new_refused).is_err());
-    assert_eq!(bridge.terminal_rank_boundary(&incumbent).unwrap().refused_trials, 1);
-    assert!(bridge.eval_cost(&feasible).is_ok(), "cached feasible probes have the same reset semantics");
-    assert!(bridge.terminal_rank_boundary(&incumbent).is_none());
-}
+    let before = array![1.998, 0.455];
+    let pinned_by = |bridge: &OuterFirstOrderBridge<'_>, point: &Array1<f64>| {
+        bridge.terminal_rank_boundary(point).map(|told| told.refused_trials)
+    };
+    assert_eq!(pinned_by(&bridge, &incumbent), None);
 
-/// The ranks a two-atom criterion publishes on each side of the fixture's boundary.
-/// It sums one rank decision per atom, as the sparse-autoencoder dictionary's
-/// realized-rank charge does (#3436). Both sides keep 56 directions in total, and
-/// only the split moves: atom 0 gains a kept direction where atom 1 loses one.
-fn split_ranks_3436(side: usize) -> CriterionRank {
-    if side == KEPT_RANK_INSIDE {
-        CriterionRank::per_component(vec![28, 28])
-    } else {
-        CriterionRank::per_component(vec![29, 27])
+    let refusal = bridge.eval_cost(&beyond).expect_err("another rank");
+    assert!(refusal.is_recoverable());
+    assert_eq!(pinned_by(&bridge, &incumbent), Some(1));
+    assert_eq!(pinned_by(&bridge, &array![0.0, 0.0]), None);
+
+    let guard = bridge.cost_stall.as_mut().expect("the guard");
+    guard.observe_infeasible(&beyond, ADAPTING_DECREASE);
+    for (trial, answered, counted) in [
+        (array![2.012, 0.458], false, None),
+        (before.clone(), true, None),
+        (array![2.013, 0.459], false, Some(1)),
+        (before, true, None),
+    ] {
+        assert_eq!(bridge.eval_cost(&trial).is_ok(), answered, "{trial}");
+        assert_eq!(pinned_by(&bridge, &incumbent), counted, "{trial}");
     }
-}
-
-#[test]
-fn a_per_atom_rank_crossing_at_a_constant_total_is_a_stratum_boundary_3436() {
-    // The two sides price two different functions although the total rank is the same,
-    // so the search must treat the split's change as a stratum boundary. It refuses the
-    // other side's trials at value order, and reaches the other side only through the
-    // seed loop's full re-evaluation there, as it does for a single rank decision
-    // (#2939). A total-rank tag cannot see this crossing: it compares 56 with 56.
-    let inside = split_ranks_3436(KEPT_RANK_INSIDE);
-    let across = split_ranks_3436(KEPT_RANK_ACROSS);
-    assert_eq!(
-        inside.total(),
-        across.total(),
-        "fixture premise: the total rank does not move across the boundary"
-    );
-    assert_ne!(inside, across, "fixture premise: the per-atom split does");
-    let fixture = StratumFixture {
-        cutoff: 0.05,
-        center0: 4.0,
-        across_shift: 3.0,
-    };
-    let (outcome, requests) = run_stratum(fixture, split_ranks_3436, "per-atom split #3436");
-    let result = outcome.expect("the other split's minimum certifies once the search crosses");
-    assert!(
-        result
-            .criterion_certificate
-            .as_ref()
-            .is_some_and(|cert| cert.certifies()),
-        "the fit must ship a certified point"
-    );
-    assert_eq!(
-        fixture.rank(&result.rho),
-        KEPT_RANK_ACROSS,
-        "the certified point lies on the split the search crossed to: {:?}",
-        result.rho,
-    );
-    let crossing = requests
-        .iter()
-        .position(|request| {
-            request.rank == KEPT_RANK_ACROSS
-                && matches!(request.order, OuterEvalOrder::ValueAndGradient)
-        })
-        .expect("the seed crosses to the other split");
-    let first_refused = requests[..crossing]
-        .iter()
-        .position(|request| request.rank == KEPT_RANK_ACROSS)
-        .expect("the search proposes trials on the other split before it crosses");
-    assert!(
-        requests[first_refused..crossing]
-            .iter()
-            .all(|request| request.rank == KEPT_RANK_ACROSS
-                && matches!(request.order, OuterEvalOrder::Value)),
-        "every trial on the other split before the crossing must be refused at value order: \
-         requests {first_refused}..{crossing}"
-    );
 }

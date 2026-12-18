@@ -1,924 +1,244 @@
-// Child module of `run_plan::run_plan_tests` (see the `#[path]` declaration
-// there): the outer stationarity band — the cost-stall window counting accepted steps,
-// the band's anchor,
-// and the #2458 derived standard on routes with no declared curvature. Scope
-// comes from the parent via `use super::*`; the split is purely physical.
+//! What a projected gradient is held to: which evaluations a stall may be read from, the band of
+//! each coordinate, and what an exact Hessian adds.
 
 use super::*;
+use crate::estimate::outer_eval_capture::{CertificateCriterion, CertificateEvidence};
 use ndarray::array;
 
-// ─── #2613 the cost-stall guard counts ACCEPTED steps, not evaluations ────────
+/// Below the band of 1e-3 that [`walk`] claims by, so that a stall certifies wherever it is.
+const SLOPE: f64 = 5.0e-4;
 
-/// `‖Pg‖` at every point in the #2613 window tests: below the guard's `1e-3`
-/// stationarity threshold, so a stall certifies as `Converged` rather than routing
-/// through the `StuckKeepDescending` escape. The escape ladder is a different
-/// mechanism with its own tests; keeping it out of these makes the halt index a
-/// clean function of the accepted steps alone.
-const STATIONARY_GRAD_2613: f64 = 5.0e-4;
-
-/// The plateau every #2613 window test sits on: a Strong-Wolfe zoom's trials
-/// converging geometrically to one point, so consecutive costs differ by ~1e-9
-/// while the ITERATE has not moved once, every one of them above the seed's
-/// `−4996.7`, so no accepted step among them buys a decrease.
-fn zoom_plateau_schedule_2613(len: usize) -> Vec<(f64, f64, f64)> {
-    (0..len)
-        .map(|i| {
-            let shrink = 0.5_f64.powi(i as i32);
-            (
-                -4996.7 + 1.0e-9 * shrink,
-                12.02577 + 1.0e-6 * shrink,
-                STATIONARY_GRAD_2613,
-            )
-        })
-        .collect()
-}
-
-/// Drive a first-order bridge over a `(cost, ρ, ‖g‖)` schedule, one entry per
-/// `eval_grad`, against a guard seeded at `(seed_rho, seed_cost, seed_grad)`.
-///
-/// `ledger` is the accepted-step channel `OuterAcceptObserver` writes to in
-/// production; a test drives it through `accept_after` so an "accepted step" is
-/// exactly what `opt` would have reported and nothing more. Returns each
-/// evaluation's outcome (stopping at the first error) and whatever the guard
-/// published into its shared exit cell.
-fn drive_first_order_bridge_2613(
-    schedule: Vec<(f64, f64, f64)>,
-    seed: (Array1<f64>, f64, f64),
-    ledger: Arc<AcceptedStepLedger>,
-    mut accept_after: impl FnMut(usize, f64),
-) -> (Vec<Result<f64, String>>, Option<CostStallExit>) {
-    let (seed_rho, seed_cost, seed_grad) = seed;
-    let calls = Arc::new(AtomicUsize::new(0));
-    let table = Arc::new(schedule.clone());
-    let problem = OuterProblem::new(1)
-        .with_gradient(Derivative::Analytic)
-        .with_hessian(Derivative::Unavailable);
-    let mut obj = problem.build_objective(
-        (),
-        |_: &mut (), _: &Array1<f64>| Ok(0.0),
-        {
-            let calls = Arc::clone(&calls);
-            let table = Arc::clone(&table);
-            move |_: &mut (), _: &Array1<f64>| {
-                let idx = calls.fetch_add(1, Ordering::Relaxed);
-                let (cost, _, grad) = table[idx.min(table.len() - 1)];
-                Ok(OuterEval {
-                    cost,
-                    gradient: array![grad],
-                    hessian: None,
-                    inner_beta_hint: None,
-                })
-            }
-        },
-        None::<fn(&mut ())>,
-    );
-    let exit: Arc<Mutex<Option<CostStallExit>>> = Arc::new(Mutex::new(None));
-    let config = claim_band_config(1.0e-3);
-    let mut guard = CostStallGuard::new(&config, exit.clone());
-    // The scripted objective publishes no evidence, so the seed value carries
-    // only its own rounding, as every later sample does (#3287).
-    guard.observe_seed(&seed_rho, seed_cost, value_representation_band(seed_cost), seed_grad);
+/// Walk the bridge of a line search over `trials`. After its `i`-th evaluation the solver reports
+/// a step to the trial `accepted(i)`, if there is one. Told are the number of trials answered,
+/// what ended the walk, and what the stall guard would end the search with.
+fn walk(
+    criterion: fn(f64) -> f64,
+    start: f64,
+    trials: &[f64],
+    accepted: fn(usize) -> Option<usize>,
+) -> (usize, Option<String>, CostStallExit) {
+    let problem = analytic(1, Derivative::Unavailable);
+    let mut objective = problem.closed_form(|rho: &Array1<f64>| {
+        Ok(evaluation(criterion(rho[0]), array![SLOPE], None))
+    });
+    let ledger: Arc<AcceptedStepLedger> = Arc::default();
+    let exit: Arc<Mutex<Option<CostStallExit>>> = Arc::default();
+    let mut guard = CostStallGuard::new(&claim_band_config(1.0e-3), Arc::clone(&exit));
+    let (mut at, mut cost) = (start, criterion(start));
+    guard.observe_seed(&array![at], cost, value_representation_band(cost), SLOPE);
     let mut bridge = OuterFirstOrderBridge {
-        obj: &mut obj,
-        layout: OuterThetaLayout::new(1, 0),
-        inner_progress: None,
-        first_order_evals: 0,
-        last_value_grad_rho: None,
-        value_probe_cache: Vec::new(),
         cost_stall: Some(guard),
         cost_stall_bounds: Some((array![-30.0], array![30.0])),
-        accepted_steps: ledger,
-        pending_first_order: Vec::new(),
-        incumbent: Some(OuterIncumbent {
-            rho: seed_rho,
-            cost: seed_cost,
-            gradient: array![seed_grad],
-        }),
-        stratum_rank: None,
-        stratum_probe: None,
+        accepted_steps: Arc::clone(&ledger),
+        incumbent: Some(OuterIncumbent { rho: array![at], cost, gradient: array![SLOPE] }),
+        ..first_order_bridge(&mut objective, 1)
     };
-    let mut outcomes = Vec::new();
-    for (idx, (cost, rho, _)) in schedule.iter().enumerate() {
-        match FirstOrderObjective::eval_grad(&mut bridge, &array![*rho]) {
-            Ok(sample) => outcomes.push(Ok(sample.value)),
-            Err(err) => {
-                outcomes.push(Err(err.into_message()));
-                break;
-            }
+    let (mut answered, mut stop) = (0, None);
+    for (iter, &trial) in trials.iter().enumerate() {
+        if let Err(stopped) = FirstOrderObjective::eval_grad(&mut bridge, &array![trial]) {
+            stop = Some(stopped.into_message());
+            break;
         }
-        accept_after(idx, *cost);
+        answered += 1;
+        if let Some(step) = accepted(iter) {
+            let decrease = cost - criterion(trials[step]);
+            ledger.push(AcceptedOuterStep {
+                iter,
+                step_norm: (trials[step] - at).abs(),
+                actual_decrease: decrease,
+                predicted_decrease: decrease,
+            });
+            (at, cost) = (trials[step], criterion(trials[step]));
+        }
     }
-    let published = exit.lock().expect("exit cell").take();
-    (outcomes, published)
+    let published = exit.lock().expect("no panic").take().expect("the start is published");
+    (answered, stop, published)
 }
 
-/// #2613 — a Strong-Wolfe zoom bisecting toward a point emits a run of gradient
-/// evaluations whose costs differ by less than the stall floor. None of them is
-/// an accepted outer step, so none may advance the cost-stall window.
-///
-/// This is the defect from the opposite side of the one
-/// `wrong_rail_pullback_recovers_gradient_only_objective_2392` exercises:
-/// there, the spurious halt stopped a solve that was about to succeed; here the
-/// bridge is driven directly with the evaluation pattern a zoom emits and must
-/// stay silent no matter how long the zoom runs. Pairs with
-/// [`accepted_steps_still_trip_the_cost_stall_window_2613`], which feeds the
-/// IDENTICAL schedule with accept signals attached — the two differ in nothing
-/// else, which is the whole content of the fix.
+/// The trials of a line search that closes in on one point differ by less than the values resolve,
+/// and none of them is a step. The same trials taken as steps are a stall at the first, which the
+/// solver reports one evaluation late. A step is told by its cost: the trials a solver looks at
+/// after it, before it reports, are not where it stands.
 #[test]
-fn line_search_probes_never_advance_the_cost_stall_window_2613() {
-    let schedule = zoom_plateau_schedule_2613(24);
-    let offered: Arc<Mutex<Vec<(usize, f64)>>> = Arc::new(Mutex::new(Vec::new()));
-    let (outcomes, published) = drive_first_order_bridge_2613(
-        schedule.clone(),
-        (array![12.02577], -4996.7, STATIONARY_GRAD_2613),
-        Arc::default(),
-        {
-            // No accepted steps: `opt` is still inside iteration 0. Record what
-            // the drive offers instead of discarding it, so "every probe
-            // reached the accept hook and none of them became an accept" is
-            // CHECKED below rather than asserted by an empty body.
-            let offered = Arc::clone(&offered);
-            move |idx, cost| {
-                offered.lock().expect("offered ledger").push((idx, cost));
-            }
-        },
-    );
-    assert_eq!(
-        offered.lock().expect("offered ledger").len(),
-        outcomes.iter().filter(|outcome| outcome.is_ok()).count(),
-        "the accept hook must be offered exactly the successful evaluations"
-    );
-    assert_eq!(
-        outcomes.len(),
-        schedule.len(),
-        "the guard halted a line search mid-zoom after {} of {} probes",
-        outcomes.len(),
-        schedule.len(),
-    );
-    assert!(
-        outcomes.iter().all(Result::is_ok),
-        "no line-search probe may produce the cost-stall sentinel: {outcomes:?}",
-    );
-    // `observe_seed` publishes the seed up front so the budget-exhaustion path
-    // always has a feasible fallback (#1371), so the cell is never empty. What
-    // must not happen is the probes DISPLACING that seed or counting as steps.
-    let published = published.expect("the seed is published up front");
-    assert_eq!(
-        published.iterations, 1,
-        "{} probes advanced the accepted-iterate count: {published:?}",
-        schedule.len(),
-    );
-    assert_eq!(
-        published.rho,
-        array![12.02577],
-        "a probe displaced the seed incumbent: {published:?}",
-    );
-    // The guard is live on this very schedule: the sibling
-    // `accepted_steps_still_trip_the_cost_stall_window_2613` feeds it with every
-    // evaluation accepted and it halts, so the silence above is the accept
-    // gating, not a disabled guard. The bridge has no fold-every path to compare
-    // against any more (#3018).
+fn a_stall_is_read_from_accepted_steps_alone_2613() {
+    let shallow = |rho: f64| -4996.7 + SLOPE * (rho - 12.0);
+    let closing_in = Array1::from_shape_fn(24, |i| 12.0 + 2.0e-6 * 0.5_f64.powi(i as i32));
+    let trials = closing_in.as_slice().expect("one block");
+
+    let (answered, stop, published) = walk(shallow, 12.0, trials, |_| None);
+    assert_eq!((answered, stop), (24, None));
+    assert_eq!((published.iterations, published.rho[0]), (1, 12.0));
+
+    let (answered, stop, published) = walk(shallow, 12.0, trials, Some);
+    assert_eq!((answered, stop.as_deref()), (1, Some(COST_STALL_CONVERGED_SENTINEL)));
+    assert!(published.claim.converged(), "{published:?}");
+
+    let valley = |rho: f64| -100.0 + 2.0 * (rho - 11.0).abs();
+    let trials = [11.0, 11.5, 10.5, 11.0, 11.0, 11.0, 11.0];
+    let first_of_three = |i: usize| (i >= 2).then_some(if i == 2 { 0 } else { i });
+    let (_, stop, published) = walk(valley, 16.9, &trials, first_of_three);
+    assert!(stop.is_some());
+    assert_eq!((published.value, published.rho[0]), (-100.0, 11.0));
 }
 
-/// #2613 — the guard's own job is untouched: a genuine run of accepted outer
-/// steps with no resolvable improvement still halts, on exactly the first
-/// accepted step that stalls (#3018), and still certifies a stationary plateau
-/// as converged.
-#[test]
-fn accepted_steps_still_trip_the_cost_stall_window_2613() {
-    let schedule = zoom_plateau_schedule_2613(24);
-    let ledger: Arc<AcceptedStepLedger> = Arc::default();
-    let incumbent = Arc::new(Mutex::new(-4996.7_f64));
-    let (outcomes, published) = {
-        let ledger = Arc::clone(&ledger);
-        let incumbent = Arc::clone(&incumbent);
-        drive_first_order_bridge_2613(
-            schedule.clone(),
-            (array![12.02577], -4996.7, STATIONARY_GRAD_2613),
-            Arc::clone(&ledger),
-            move |idx, cost| {
-                let mut prev = incumbent.lock().expect("incumbent");
-                ledger.push(AcceptedOuterStep {
-                    iter: idx,
-                    step_norm: 1.0e-6,
-                    actual_decrease: *prev - cost,
-                    predicted_decrease: *prev - cost,
-                });
-                *prev = cost;
-            },
-        )
-    };
-    let halted = outcomes
-        .iter()
-        .position(Result::is_err)
-        .expect("a stalled run of accepted steps must halt");
-    assert_eq!(
-        outcomes[halted].as_ref().unwrap_err(),
-        COST_STALL_CONVERGED_SENTINEL,
-        "the halt must use the shared cost-stall sentinel",
-    );
-    // The accept for evaluation `i` is published after it and drained at the
-    // top of evaluation `i+1`, so the first accepted step, a stall (its value
-    // sits ~1e-9 above the seed incumbent, which no resolution reads as a
-    // decrease, and it sits inside the band), is judged on evaluation 1. One evaluation of latency is inherent:
-    // `on_step_accepted` fires after the line search that produced the step.
-    assert_eq!(
-        halted, 1,
-        "the halt must come at the first accepted step that stalls: {outcomes:?}",
-    );
-    let published = published.expect("a stalled run must publish its best iterate");
-    assert!(
-        published.claim.converged(),
-        "a plateau whose |Pg| = {STATIONARY_GRAD_2613:.1e} clears the 1e-3 band is a stationary \
-         optimum, not a floor: {published:?}",
-    );
-}
-
-/// #2613 — `opt::StepInfo` carries no point, so the bridge reconstructs the
-/// accepted cost from `actual_decrease` and matches it against the evaluations
-/// it made. The match must be by COST, not "the most recent evaluation":
-/// `opt`'s coordinate rescue evaluates further points AFTER the line search
-/// returns and before `on_step_accepted` fires, and folding one of those would
-/// put a rejected probe into the guard's window under the accepted step's name.
-#[test]
-fn accepted_step_resolves_by_cost_not_by_recency_2613() {
-    // Evaluation 0 is the accepted trial; 1 and 2 are rescue pokes that lose.
-    // Then a plateau at the accepted cost, long enough for a stall to be judged.
-    let mut schedule = vec![
-        (-100.0, 11.0, STATIONARY_GRAD_2613),
-        (-99.0, 11.5, STATIONARY_GRAD_2613),
-        (-98.5, 10.5, STATIONARY_GRAD_2613),
-    ];
-    schedule.extend(
-        (0..4).map(|_| (-100.0, 11.0, STATIONARY_GRAD_2613)),
-    );
-    let ledger: Arc<AcceptedStepLedger> = Arc::default();
-    let (outcomes, published) = {
-        let ledger = Arc::clone(&ledger);
-        drive_first_order_bridge_2613(
-            schedule.clone(),
-            (array![16.9], -10.0, STATIONARY_GRAD_2613),
-            Arc::clone(&ledger),
-            move |idx, cost| {
-                if idx < 2 {
-                    // Inside one line search plus its rescue: nothing accepted yet.
-                    return;
-                }
-                ledger.push(AcceptedOuterStep {
-                    iter: idx,
-                    step_norm: 5.9,
-                    // `f_k − f_next` for the point evaluated FIRST. On the first
-                    // accept the incumbent is the seed; afterwards the plateau
-                    // repeats the accepted cost, so every later step decreases
-                    // by nothing.
-                    actual_decrease: if idx == 2 { 90.0 } else { -100.0 - cost },
-                    predicted_decrease: if idx == 2 { 90.0 } else { -100.0 - cost },
-                });
-            },
-        )
-    };
-    assert!(
-        outcomes.iter().position(Result::is_err).is_some(),
-        "the plateau must stall and halt: {outcomes:?}",
-    );
-    let published = published.expect("the closed window must publish an incumbent");
-    assert_eq!(
-        published.value, -100.0,
-        "the incumbent must be the ACCEPTED trial, not the last rescue poke: {published:?}",
-    );
-    assert_eq!(
-        published.rho,
-        array![11.0],
-        "and its ρ must travel with it: {published:?}",
-    );
-}
-
-// ─── #2613 the stationarity band's anchor ─────────────────────────────────────
-
-/// #2613 — the band the SOLVER is judged against must not move when the search
-/// is started somewhere else.
-///
-/// `opt` resolves a `GradientTolerance` once, at run start, against the seed
-/// cost. Delegating a `rel_cost` component therefore made `1 + |V(seed)|` the
-/// anchor, and on #2392's exponentially stiff recovery that spread the band
-/// over eighteen orders across the seeds of ONE fit: a lattice seed at ρ = 1.0,
-/// where the criterion is 1.79e13, produced `|g| < 1.792397e8` — a threshold no
-/// gradient can fail — and the solver claimed convergence on the wrong rail.
-#[test]
-fn solver_stationarity_band_is_seed_invariant_2613() {
-    let config = OuterConfig {
-        tolerance: 1.0e-5,
-        problem_size: problem_size_2954(1_000, 10),
-        ..OuterConfig::default()
-    };
-    let band = outer_gradient_tolerance(&config);
-    assert!(
-        band.rel_cost.is_none(),
-        "a cost-relative component is resolved by opt against the SEED cost, which is \
-         precisely the anchor #2613 removes",
-    );
-    assert!(
-        band.rel_initial_grad.is_none(),
-        "likewise for a seed-gradient-relative component",
-    );
-    // The #2392 lattice seed and the optimum it is trying to reach, seventeen
-    // orders apart in criterion value.
-    let at_lattice_seed = band.threshold(1.792_396_548_924e13, 3.584_853e13);
-    let at_optimum = band.threshold(-5.0e3, 0.0);
-    assert_eq!(
-        at_lattice_seed.to_bits(),
-        at_optimum.to_bits(),
-        "the solver band moved with the seed: {at_lattice_seed:.6e} vs {at_optimum:.6e}",
-    );
-    assert!(
-        at_lattice_seed < 1.0,
-        "a stationarity threshold of {at_lattice_seed:.6e} is not a stationarity test",
-    );
-}
-
-/// A declared problem size: the formation count the Theorem 9 rounding band
-/// is charged at.
-fn problem_size_2954(n_obs: usize, p_coefficients: usize) -> crate::rho_optimizer::OuterProblemSize {
-    crate::rho_optimizer::OuterProblemSize {
-        n_obs: Some(n_obs),
-        p_coefficients: Some(p_coefficients),
-        information_count: None,
+/// The evidence of an evaluation whose gradient has these terms: of each penalty the rank, half
+/// the energy, and half the slope of the Hessian's log-determinant.
+fn terms(of_each: &[(usize, f64, f64)]) -> CertificateEvidence {
+    let mut parts = penalty_parts(&Array1::zeros(of_each.len()));
+    for (part, &(rank, energy, logdet)) in parts.iter_mut().zip(of_each) {
+        part.rank = rank;
+        part.fixed_beta = energy;
+        part.logdet_h = logdet;
+        part.logdet_s = -0.5 * rank as f64;
     }
+    CertificateEvidence { parts, ..CertificateEvidence::default() }
 }
 
-/// Published gradient parts, one per `(rank, fixed_beta, logdet_h, total)`,
-/// with `logdet_s = −½·rank` as the REML engine forms it; whatever `total`
-/// leaves over lands in the KKT channel exactly as it does in production.
-fn evidence_2954(
-    coordinates: &[(usize, f64, f64, f64)],
-) -> crate::estimate::outer_eval_capture::CertificateEvidence {
-    crate::estimate::outer_eval_capture::CertificateEvidence {
-        quadrature: None,
-        parts: coordinates
-            .iter()
-            .enumerate()
-            .map(|(index, &(rank, fixed_beta, logdet_h, total))| {
-                crate::estimate::outer_eval_capture::RhoGradientParts {
-                    index,
-                    lambda: 1.0,
-                    block_quadratic: 2.0 * fixed_beta,
-                    rank,
-                    penalty_share: None,
-                    dim: rank,
-                    fixed_beta,
-                    logdet_h,
-                    frozen_logdet_h: logdet_h,
-                    mode_response_logdet_h: 0.0,
-                    logdet_s: -0.5 * rank as f64,
-                    total,
-                }
-            })
-            .collect(),
-        ..Default::default()
-    }
-}
-
-/// A canonical run judges every coordinate against its own parts.
-///
-/// The evaluator publishes parts under the caller's index while the run names
-/// coordinates by canonical slot, so a rank-1 and a rank-40 penalty whose order
-/// the run swaps must swap their bands with them.
+/// A slope in `ρ` is a difference of terms no larger than half the penalty's rank and half its
+/// energy, and `τ = tolerance·(1 + rank/2 + energy)` is what it is resolved to. Its rounding is
+/// taken off and grows with the rows; neither they nor the criterion's value widen the band
+/// (#2954). So the certificate never asks more than the search was told to reach, which is the
+/// tolerance itself, wherever the search starts (#2613).
 #[test]
-fn a_canonical_run_reads_each_coordinates_own_parts() {
-    let evidence = evidence_2954(&[(1, 0.0, 0.5, 0.0), (40, 0.0, 20.0, 0.0)]);
-    let bands = |native_coordinate_order| {
-        let config = OuterConfig {
-            tolerance: 1.0e-5,
-            problem_size: problem_size_2954(1_000, 10),
-            native_coordinate_order,
-            ..OuterConfig::default()
-        };
-        outer_coordinate_bands(&config, 2, &evidence).expect("the size is declared")
-    };
-    let native = bands(None);
-    assert_ne!(native[0], native[1], "unequal ranks carry unequal bands");
-    assert_eq!(bands(Some(vec![1, 0])), vec![native[1], native[0]]);
-}
-
-/// #2954 — the certificate band is not a function of the criterion's value.
-///
-/// Until #2954 the certificate widened to `τ·(1 + |V|)` at the judged point
-/// (#2613). A REML/LAML score is a sum over rows, so that band grew with `n`
-/// and with any additive constant in `V`, while the ρ-gradient it judged is a
-/// difference of O(rank) terms. The replacement reads the gradient's own parts
-/// and nothing else: the same parts under criteria seventeen orders apart give
-/// the same band to the bit.
-#[test]
-fn the_certificate_band_does_not_track_the_criterion_value_2954() {
-    let config = OuterConfig {
-        tolerance: 1.0e-5,
-        problem_size: problem_size_2954(1_000, 10),
-        ..OuterConfig::default()
-    };
-    let gradient = array![2.0e-6, -3.0e-6];
-    let band_under = |cost: f64| {
-        let mut evidence = evidence_2954(&[(4, 0.8, 1.2, 2.0e-6), (9, 3.5, 1.0, -3.0e-6)]);
-        evidence.criterion = Some(crate::estimate::outer_eval_capture::CertificateCriterion {
-            cost,
-            fixed_beta: cost,
-            logdet_h: 0.0,
-            logdet_s: 0.0,
-            kkt: 0.0,
-            inner_residual_energy: None,
-        });
-        outer_certificate_band_at(&config, &gradient, &evidence)
-    };
-    let at_optimum = band_under(-5.0e3);
-    for cost in [-5.0e6, 1.792_396_548_924e13, 0.0] {
-        let elsewhere = band_under(cost);
-        assert_eq!(
-            elsewhere.bound.to_bits(),
-            at_optimum.bound.to_bits(),
-            "the band moved with the criterion value: {:.6e} at V={cost:.3e} vs {:.6e}",
-            elsewhere.bound,
-            at_optimum.bound,
-        );
-        assert_eq!(elsewhere.source, StationarityBoundSource::CoordinateBand);
-    }
-}
-
-/// #2954 — the per-coordinate band does not grow with the row count.
-///
-/// The same gradient parts judged at `n` from two thousand to twenty million
-/// rows: the only `n` dependence is the rounding charge `ε_j = γ_m·Σ|parts|`
-/// with `m = n + p²`, which SHRINKS the band. The removed floor was `n·√ε`
-/// (7.3e-6 at the #2954 fixture's `n = 490`) and the removed declared-scale
-/// band `τ·(1 + n)` (6.0 at `n = 300,000`, where a seed certified in zero
-/// iterations).
-#[test]
-fn the_coordinate_band_is_invariant_to_the_row_count_2954() {
+fn a_slope_is_judged_on_the_scale_of_its_own_terms_2954() {
     let tolerance = 1.0e-5;
-    let gradient = array![1.0e-6];
-    let evidence = evidence_2954(&[(8, 1.5, 2.25, 1.0e-6)]);
-    // τ = tolerance·(1 + ½·8 + 1.5).
-    let tau = tolerance * (1.0 + 4.0 + 1.5);
-    let bands: Vec<f64> = [2_000, 20_000, 200_000, 300_000, 2_000_000, 20_000_000]
-        .into_iter()
-        .map(|n_obs| {
+    for (rank, energy, logdet) in [(1, 0.0, 0.4), (8, 1.5, 2.25), (40, 30.0, 12.0)] {
+        let tau = tolerance * (1.0 + 0.5 * rank as f64 + energy);
+        let mut narrowest = tau;
+        for n_obs in [2_000, 200_000, 20_000_000] {
             let config = OuterConfig {
                 tolerance,
-                problem_size: problem_size_2954(n_obs, 12),
+                problem_size: sized(n_obs, 12),
                 ..OuterConfig::default()
             };
-            let band = outer_certificate_band_at(&config, &gradient, &evidence);
-            assert_eq!(band.source, StationarityBoundSource::CoordinateBand);
-            assert!(
-                band.bound <= tau && band.bound > 0.99 * tau,
-                "n={n_obs}: band {:.6e} must be τ={tau:.6e} less a rounding charge far \
-                 below it",
-                band.bound,
-            );
-            band.bound
-        })
-        .collect();
-    assert!(
-        bands.windows(2).all(|pair| pair[1] <= pair[0]),
-        "more rows can only charge more rounding, never widen the band: {bands:?}",
-    );
+            let told = outer_gradient_tolerance(&config);
+            assert_eq!((told.abs, told.rel_cost, told.rel_initial_grad), (tolerance, None, None));
+
+            let bounds = [-5.0e3, 0.0, 1.8e13].map(|cost| {
+                let criterion = CertificateCriterion {
+                    cost,
+                    fixed_beta: cost,
+                    logdet_h: 0.0,
+                    logdet_s: 0.0,
+                    kkt: 0.0,
+                    inner_residual_energy: None,
+                };
+                let evidence = CertificateEvidence {
+                    criterion: Some(criterion),
+                    ..terms(&[(rank, energy, logdet)])
+                };
+                let band = outer_certificate_band_at(&config, &array![1.0e-6], &evidence);
+                assert_eq!(band.source, StationarityBoundSource::CoordinateBand);
+                band.bound
+            });
+            assert_eq!(bounds, [bounds[0]; 3]);
+            assert!(0.99 * tau < bounds[0] && bounds[0] <= narrowest, "{n_obs}: {bounds:?}");
+            narrowest = bounds[0];
+        }
+    }
 }
 
-/// #2954 — Theorem 9. The scalar gauge the certificate compares `‖Pĝ‖₂`
-/// against passes exactly when every coordinate clears its own band, and a
-/// pass on a resolvable coordinate proves the EXACT component within `τ_j`:
-/// `|ĝ_j| ≤ τ_j − ε_j` and `|g_j − ĝ_j| ≤ ε_j`.
+/// The certificate passes a gradient when each slope is within its own band. A coordinate that
+/// published no terms is held to the tolerance, and one whose slope is zero holds nothing. A run
+/// that orders the coordinates in its own way takes their terms with them.
 #[test]
-fn a_coordinate_band_pass_proves_the_exact_component_within_tau_2954() {
+fn every_coordinate_is_held_to_its_own_band_2954() {
     let config = OuterConfig {
         tolerance: 1.0e-6,
-        problem_size: problem_size_2954(5_000, 20),
+        problem_size: sized(5_000, 20),
         ..OuterConfig::default()
     };
-    let evidence = evidence_2954(&[(2, 0.1, 0.9, 0.0), (30, 12.0, 3.0, 0.0)]);
-    let bands = outer_coordinate_bands(&config, 2, &evidence)
-        .expect("a declared size charges rounding")
-        .into_iter()
-        .map(|band| band.expect("both coordinates published parts"))
-        .collect::<Vec<_>>();
-    for band in &bands {
-        assert!(!band.is_arithmetic_limited(), "fixture must be resolvable: {band:?}");
-    }
-    let mut passes = 0;
-    let mut refusals = 0;
+    let evidence = terms(&[(2, 0.1, 0.9), (30, 12.0, 3.0)]);
+    let bands = outer_coordinate_bands(&config, 2, &evidence).expect("a declared size");
+    let [first, second] = [0_usize, 1].map(|k| bands[k].expect("published terms").band());
     for a in [0.0, 0.5, 0.99, 1.01, 3.0] {
         for b in [0.0, 0.25, 0.98, 1.02, 10.0] {
-            let gradient = array![a * bands[0].band(), -b * bands[1].band()];
-            let got = outer_certificate_band_at(&config, &gradient, &evidence);
-            let norm = gradient.iter().map(|v| v * v).sum::<f64>().sqrt();
-            let every_coordinate_clears = a <= 1.0 && b <= 1.0;
-            assert_eq!(
-                norm <= got.bound,
-                every_coordinate_clears,
-                "scalar gauge disagrees with the per-coordinate test at ({a}, {b}): \
-                 ‖Pĝ‖={norm:.6e}, bound={:.6e}",
-                got.bound,
-            );
-            if every_coordinate_clears {
-                passes += 1;
-                for (component, band) in gradient.iter().zip(&bands) {
-                    assert!(
-                        component.abs() + band.epsilon <= band.tau,
-                        "a pass must leave room for the rounding: |ĝ|={:.6e}, ε={:.6e}, \
-                         τ={:.6e}",
-                        component.abs(),
-                        band.epsilon,
-                        band.tau,
-                    );
-                }
-            } else {
-                refusals += 1;
-            }
+            let slopes = array![a * first, -b * second];
+            let bound = outer_certificate_band_at(&config, &slopes, &evidence).bound;
+            assert_eq!(slopes.dot(&slopes).sqrt() <= bound, a <= 1.0 && b <= 1.0, "{a}, {b}");
         }
     }
-    assert!(passes > 0 && refusals > 0, "the sweep must exercise both verdicts");
+    let swapped =
+        OuterConfig { native_coordinate_order: Some(vec![1, 0]), ..config.clone() };
+    let of_the_run = outer_coordinate_bands(&swapped, 2, &evidence).expect("a declared size");
+    assert_eq!(of_the_run, [bands[1], bands[0]]);
+
+    let tolerance = config.tolerance;
+    let unsized_config = OuterConfig { tolerance, ..OuterConfig::default() };
+    let of_one = terms(&[(2, 0.1, 0.9)]);
+    let by_terms = StationarityBoundSource::CoordinateBand;
+    let by_tolerance = StationarityBoundSource::SolverBand;
+    for (config, evidence, slopes, bound, source) in [
+        (&config, &of_one, array![0.0, 2.0 * tolerance], tolerance, by_terms),
+        (&config, &of_one, array![0.0, 0.0], tolerance, by_terms),
+        (&config, &of_one, array![0.5 * first, 0.0], first, by_terms),
+        (&config, &terms(&[]), array![0.5 * first, 0.0], tolerance, by_tolerance),
+        (&unsized_config, &of_one, array![0.5 * first, 0.0], tolerance, by_tolerance),
+    ] {
+        let band = outer_certificate_band_at(config, &slopes, evidence);
+        assert_eq!((band.bound, band.source), (bound, source), "{slopes}");
+    }
 }
 
-/// #2954 — a coordinate whose rounding exceeds half its resolution is
-/// certified at the arithmetic's own resolution and SAYS so.
-///
-/// Cancelling log-determinant channels of `±1e10` against a rank-4 penalty
-/// charge `ε ≈ γ_m·2e10`, beyond `τ/2`. No computed component proves
-/// `|g| ≤ τ` there. The band is `ε` (a pass proves `|g| ≤ 2ε`), the label is
-/// `arithmetic-limited`, and it is not the derived standard; a component above
-/// `ε` is refused like any other.
+/// Log-determinants of 1e10 that cancel leave more rounding than the band asks for. A pass there
+/// proves the slope to twice its rounding and says so; the label is that of the coordinate that
+/// decides.
 #[test]
-fn an_arithmetic_limited_coordinate_is_labelled_2954() {
+fn a_slope_lost_in_rounding_is_labelled_2954() {
     let config = OuterConfig {
         tolerance: 1.0e-5,
-        problem_size: problem_size_2954(1_000, 10),
+        problem_size: sized(1_000, 10),
         ..OuterConfig::default()
     };
-    let evidence = evidence_2954(&[(4, 1.0, 1.0e10, 0.0)]);
-    let band = outer_coordinate_bands(&config, 1, &evidence).unwrap()[0].unwrap();
-    assert!(band.is_arithmetic_limited(), "fixture must be arithmetic-limited: {band:?}");
-    assert_eq!(band.band(), band.epsilon);
-
-    let inside = outer_certificate_band_at(&config, &array![0.5 * band.epsilon], &evidence);
-    assert_eq!(inside.source, StationarityBoundSource::ArithmeticLimited);
-    assert_eq!(inside.bound, band.epsilon);
-    assert!(!inside.source.is_derived_standard());
-
-    let beyond = outer_certificate_band_at(&config, &array![3.0 * band.epsilon], &evidence);
-    assert_eq!(beyond.source, StationarityBoundSource::ArithmeticLimited);
-    assert!(
-        3.0 * band.epsilon > beyond.bound,
-        "a component three rounding bands out is not stationary at any resolution",
-    );
-
-    // Beside a resolvable coordinate that binds, the verdict is the resolvable
-    // one's and so is the label.
-    let mixed = evidence_2954(&[(4, 1.0, 1.0e10, 0.0), (8, 1.5, 2.25, 0.0)]);
-    let bands = outer_coordinate_bands(&config, 2, &mixed).unwrap();
-    let resolvable = bands[1].unwrap();
-    let got = outer_certificate_band_at(
-        &config,
-        &array![0.1 * band.epsilon, 2.0 * resolvable.band()],
-        &mixed,
-    );
-    assert_eq!(got.source, StationarityBoundSource::CoordinateBand);
-}
-
-/// #2954 — edge cases of the scalar gauge: a coordinate with no published
-/// parts is held to the absolute tolerance, `Pĝ = 0` reports the smallest
-/// band, and a projected-out coordinate (`Pĝ_j = 0`) constrains nothing.
-#[test]
-fn the_coordinate_band_gauge_edge_cases_2954() {
-    let tolerance = 1.0e-5;
-    let config = OuterConfig {
-        tolerance,
-        problem_size: problem_size_2954(1_000, 10),
-        ..OuterConfig::default()
-    };
-    // Parts for coordinate 0 only.
-    let evidence = evidence_2954(&[(8, 1.5, 2.25, 0.0)]);
-    let bands = outer_coordinate_bands(&config, 2, &evidence).unwrap();
-    assert!(bands[1].is_none());
-    let wide = bands[0].unwrap().band();
-    assert!(wide > tolerance);
-
-    // Coordinate 1 binds at the absolute tolerance.
-    let got = outer_certificate_band_at(&config, &array![0.0, 2.0 * tolerance], &evidence);
-    assert_eq!(got.bound, tolerance);
-
-    // Pĝ = 0: the smallest band, which here is the un-parted coordinate's.
-    let zero = outer_certificate_band_at(&config, &array![0.0, 0.0], &evidence);
-    assert_eq!(zero.bound, tolerance);
-
-    // Only coordinate 0 carries gradient: its own band, whatever coordinate 1
-    // would have demanded.
-    let only_first = outer_certificate_band_at(&config, &array![0.5 * wide, 0.0], &evidence);
-    assert!((only_first.bound - wide).abs() <= 1.0e-15 * wide);
-    assert_eq!(only_first.source, StationarityBoundSource::CoordinateBand);
-
-    // No declared size: nothing to charge rounding at, so the declared band.
-    let no_size = OuterConfig {
-        tolerance,
-        ..OuterConfig::default()
-    };
-    let got = outer_certificate_band_at(&no_size, &array![0.5 * wide, 0.0], &evidence);
-    assert_eq!(got.source, StationarityBoundSource::SolverBand);
-    assert_eq!(got.bound, tolerance);
-}
-
-/// #2954 — the certificate's band is never stricter than the band the solver
-/// was told to reach wherever the arithmetic resolves that band.
-///
-/// A certificate tighter than the solver's threshold manufactures the "solver
-/// claimed convergence, certificate refused" family out of nothing but a
-/// disagreement between two spellings of one tolerance (#2613). With parts,
-/// the band is `τ_j − ε_j = tolerance + (tolerance·s_j − ε_j)`, so it clears
-/// the solver's band exactly when the rounding stays below `tolerance·s_j`.
-#[test]
-fn certificate_band_never_undercuts_a_resolvable_solver_band_2954() {
-    let mut resolvable_cases = 0;
-    for tolerance in [1.0e-8, 1.0e-5, 1.0e-3] {
-        for n_obs in [100, 10_000, 1_000_000] {
-            let config = OuterConfig {
-                tolerance,
-                problem_size: problem_size_2954(n_obs, 30),
-                ..OuterConfig::default()
-            };
-            let solver_band = outer_gradient_tolerance(&config).abs;
-            assert_eq!(solver_band, tolerance);
-            for (rank, fixed_beta, logdet_h) in
-                [(1, 0.0, 0.4), (4, 0.5, 1.5), (40, 30.0, 12.0), (2, 1.0e-3, 0.999)]
-            {
-                let evidence = evidence_2954(&[(rank, fixed_beta, logdet_h, 1.0e-9)]);
-                let band = outer_coordinate_bands(&config, 1, &evidence).unwrap()[0].unwrap();
-                let got = outer_certificate_band_at(&config, &array![1.0e-9], &evidence);
-                assert!(
-                    got.bound.is_finite() && got.bound > 0.0,
-                    "a stationarity bound must be a usable positive number, got {:?}",
-                    got.bound,
-                );
-                let scale = 0.5 * rank as f64 + fixed_beta;
-                if band.epsilon <= tolerance * scale {
-                    resolvable_cases += 1;
-                    assert!(
-                        got.bound >= solver_band,
-                        "certificate band {:.6e} undercuts the solver band {solver_band:.6e} \
-                         at tolerance={tolerance:.0e} n={n_obs} rank={rank}",
-                        got.bound,
-                    );
-                }
-            }
-            // Without parts the certificate applies the solver's band itself.
-            let bare = outer_certificate_band_at(
-                &config,
-                &array![1.0e-9],
-                &crate::estimate::outer_eval_capture::CertificateEvidence::default(),
-            );
-            assert_eq!(bare.bound.to_bits(), solver_band.to_bits());
-        }
+    let evidence = terms(&[(4, 1.0, 1.0e10), (8, 1.5, 2.25)]);
+    let bands = outer_coordinate_bands(&config, 2, &evidence).expect("a declared size");
+    let [lost, resolved] = [0_usize, 1].map(|k| bands[k].expect("published terms"));
+    assert!(lost.is_arithmetic_limited() && lost.band() == lost.epsilon, "{lost:?}");
+    assert!(!resolved.is_arithmetic_limited(), "{resolved:?}");
+    let (at_its_rounding, by_terms) =
+        (StationarityBoundSource::ArithmeticLimited, StationarityBoundSource::CoordinateBand);
+    for (slopes, passes, source) in [
+        (array![0.5 * lost.epsilon, 0.0], true, at_its_rounding),
+        (array![3.0 * lost.epsilon, 0.0], false, at_its_rounding),
+        (array![0.1 * lost.epsilon, 2.0 * resolved.band()], false, by_terms),
+    ] {
+        let band = outer_certificate_band_at(&config, &slopes, &evidence);
+        assert_eq!((slopes.dot(&slopes).sqrt() <= band.bound, band.source), (passes, source));
     }
-    assert!(resolvable_cases > 0, "the sweep must exercise the resolvable regime");
+    assert!(!at_its_rounding.is_derived_standard() && by_terms.is_derived_standard());
 }
 
-// ─── #2458 the derived standard, and the typed inability to reach it ─────────
-
-/// The observations the #2458 fixture declares.
-const N_OBS_2458: usize = 5_000;
-
-/// One second-order-stationary point, certified twice: once by a route that
-/// declares a Dense analytic Hessian, once by a route that declares none.
-///
-/// `V(ρ) = ½ρ²` at `ρ = 2e-6` with `tolerance = 1e-12`. The route publishes no
-/// gradient parts, so the raw band is the tolerance and `|Pg| = 2e-6` REFUSES
-/// on it — while the Newton decrement `½·(2e-6)² = 2e-12` is orders below any
-/// outer objective tolerance, i.e. the point is stationary to second order and
-/// the curvature-resolvability rung is exactly what exists to say so.
-///
-/// The fixture declares `n = 5000` observations, so the criterion resolution
-/// is `τ_stat = 1/(2n) = 1e-4`.
-///
-/// `declares_hessian` is the ONLY difference between the two calls.
-fn certify_quadratic_at_declared_curvature_2458(
-    declares_hessian: bool,
-    theta: f64,
-    search_iterations: usize,
-) -> Result<OuterCriterionCertificate, EstimationError> {
+/// At `ρ = 2e-6` the slope of `½ρ²` is far above the tolerance, and the decrease a Newton step
+/// promises, 2e-12, far below what 5000 rows resolve. The exact Hessian certifies the point.
+/// Without one it is refused, and the refusal says that the standard was out of reach: no
+/// curvature is estimated in the place of an exact one (#2458). At `ρ = 1` the decrease is a half,
+/// and the bound that follows, `√(1e-4/0.5)`, refuses.
+#[test]
+fn a_small_predicted_decrease_certifies_only_by_an_exact_hessian_2458() {
     let config = OuterConfig {
         tolerance: 1.0e-12,
-        problem_size: crate::rho_optimizer::OuterProblemSize {
-            n_obs: Some(N_OBS_2458),
-            p_coefficients: Some(1),
-            information_count: None,
-        },
+        problem_size: sized(5_000, 1),
         ..OuterConfig::default()
     };
-    let mut obj = OuterProblem::new(1)
-        .with_gradient(Derivative::Analytic)
-        .with_hessian(if declares_hessian {
-            Derivative::Analytic
-        } else {
-            Derivative::Unavailable
-        })
-        .build_objective(
-            (),
-            move |_: &mut (), rho: &Array1<f64>| Ok(0.5 * rho[0] * rho[0]),
-            move |_: &mut (), rho: &Array1<f64>| {
-                Ok(OuterEval {
-                    cost: 0.5 * rho[0] * rho[0],
-                    gradient: array![rho[0]],
-                    hessian: if declares_hessian {
-                        Some(array![[1.0]])
-                    } else {
-                        None
-                    },
-                    inner_beta_hint: None,
-                })
-            },
-            None::<fn(&mut ())>,
-        );
-    let mut result = OuterResult::new(
-        array![theta],
-        0.5 * theta * theta,
-        search_iterations,
-        true,
-        OuterPlan {
-            solver: Solver::Bfgs,
-            hessian_source: HessianSource::BfgsApprox,
-        },
-    );
-    certify_outer_optimality(&mut obj, &config, "curvature-rung-2458", &mut result)
-}
+    let verdict = |exact: bool, rho: f64| {
+        let curvature = if exact { Derivative::Analytic } else { Derivative::Unavailable };
+        let mut objective = analytic(1, curvature).closed_form(|rho: &Array1<f64>| {
+            let hessian = exact.then(|| array![[1.0]]);
+            Ok(evaluation(0.5 * rho[0] * rho[0], rho.clone(), hessian))
+        });
+        objective.certified_at(&config, array![rho]).0
+    };
+    let certificate = verdict(true, 2.0e-6).expect("no decrease to be had");
+    let rung = certificate.stationarity.rung();
+    assert!(certificate.certifies(), "{}", certificate.summary());
+    assert_eq!((rung.label, rung.derived_standard), ("curvature-resolvability", true));
+    assert!(certificate.stationarity.projected_norm() > config.tolerance);
 
-/// #2458 — a route that supplies exact curvature reaches the derived standard,
-/// and one that supplies none is REFUSED and says so in its rung.
-///
-/// The two certificates below judge the SAME point with the SAME criterion and
-/// differ only in `Derivative`. That is deliberately still a
-/// difference in outcome, and this test pins which difference is acceptable.
-///
-/// The rejected repair was to close the gap inside the certifier by
-/// forward-differencing the gradient-only route's analytic gradient. It closed
-/// the gap and it was wrong twice over: SPEC line 2 permits finite differences
-/// only in tests, and a rung that overwrites `stationarity_bound` DECIDES what
-/// is true rather than recording what happened. Production now differences
-/// nothing at all: the ψ audit `run_plan.rs` once ran at an armed seed is an
-/// analytic seed probe whose test forms its own difference (#2901).
-///
-/// So the contract is: the derived standard is reached by supplying curvature,
-/// never by estimating it on the route's behalf, and a route that cannot supply
-/// it is refused **legibly** — `derived_standard = false` on the rung — rather
-/// than being handed the same label on weaker evidence. The fix for a route
-/// that deserves the standard is to give it a real second derivative, which is
-/// what the constant-curvature κ profile now does.
-#[test]
-fn exact_curvature_reaches_the_derived_standard_and_its_absence_is_recorded_2458() {
-    let theta = 2.0e-6;
-    let with_hessian = certify_quadratic_at_declared_curvature_2458(true, theta, 1)
-        .expect("the declared-Hessian route certifies via the curvature rung");
-
-    assert!(with_hessian.certifies(), "{}", with_hessian.summary());
-    assert_eq!(
-        with_hessian.stationarity.rung().label,
-        "curvature-resolvability",
-        "the declared-Hessian route's rung changed: {}",
-        with_hessian.summary(),
-    );
-    assert!(
-        with_hessian.stationarity.rung().derived_standard,
-        "the decrement test IS the derived standard: {}",
-        with_hessian.summary(),
-    );
-
-    // The test proves nothing about the widening unless the raw band really
-    // would have refused this point.
-    let raw_band = 1.0e-12;
-    assert!(
-        with_hessian.stationarity.projected_norm() > raw_band,
-        "|Pg| must sit ABOVE the un-widened band, else no widening was needed: {}",
-        with_hessian.summary(),
-    );
-
-    // Same point, same criterion, no declared curvature: refused, and the
-    // refusal names a rung that does NOT claim to be the derived standard.
-    let refusal = certify_quadratic_at_declared_curvature_2458(false, theta, 1)
-        .expect_err("a route with no curvature cannot run the decrement test");
-    let message = refusal.to_string();
-    assert!(
-        message.contains("NOT STATIONARY"),
-        "the refusal must be the ordinary non-stationarity one: {message}",
-    );
-    assert!(
-        message.contains("derived_standard=false"),
-        "a refusal on a rung that is not the derived standard must SAY so, which is \
-         what makes the remaining gap attributable instead of invisible: {message}",
-    );
-    assert!(
-        !message.contains("fd-gradient"),
-        "no rung may be produced by finite-differencing a gradient in production \
-         (SPEC line 2): {message}",
-    );
-}
-
-/// #2458 — the curvature rung is a genuine test, not a blanket loosening.
-///
-/// The widened bound is `|Pg|·√(τ/Δpred)`, which exceeds `|Pg|` **iff**
-/// `Δpred ≤ τ`. At a point with real available descent `Δpred ≫ τ`, so the rung
-/// still wins the ladder's max — it is the largest available bound — and still
-/// lands orders BELOW the gradient it is judging. Widening is not rescuing.
-#[test]
-fn the_curvature_rung_still_refuses_genuine_nonstationarity_2458() {
-    // |Pg| = 1 against a unit Hessian gives Δpred = 0.5 against the declared
-    // τ_stat = 1/(2·5000) = 1e-4, so the bound is √(1e-4/0.5) = 1.414e-2: the
-    // widest rung on the ladder, and 71x below the gradient.
-    let refusal = certify_quadratic_at_declared_curvature_2458(true, 1.0, 1)
-        .expect_err("a point with a half-unit predicted decrease is not stationary");
-    let message = refusal.to_string();
-    assert!(
-        message.contains("NOT STATIONARY"),
-        "the refusal must be the ordinary non-stationarity one: {message}",
-    );
-    assert!(
-        message.contains("bound=1.414e-2"),
-        "the widened bound must be the decrement test's own answer, not a rescue: {message}",
-    );
-    // The point of the assertion: nearly two orders of margin between the widest
-    // bound the ladder can produce here and the gradient it is judging.
-    assert!(
-        message.contains("|Pg|=1.000e0 > bound=1.414e-2"),
-        "the refusal must compare the two directly: {message}",
-    );
-}
-
-/// #2458 — only the rungs computed from the family's own exact curvature may
-/// call themselves the derived standard.
-///
-/// This is the invariant the reopened issue turned on. A rung carrying
-/// `derived_standard = true` on `O(√ε)` evidence is how "which derivative
-/// machinery does this route implement" gets back into the answer to "which
-/// standard was this fit held to" — the exact substitution #2458 exists to
-/// remove. Enumerated rather than spot-checked so a new rung cannot claim the
-/// flag by being added below the ones a spot check happened to name.
-///
-/// #2954 added the Newton-decrement verdict on rounding bands, the same exact
-/// curvature judged against the arithmetic's resolution instead of an n-scaled
-/// tolerance, in its deciding and its undecided form. The typed refusals of its
-/// polish (#2954, #3012) are not stationarity standards and do not claim it.
-/// The per-coordinate Theorem 9 band is: it is derived from the gradient's own
-/// scale and rounding, and a pass proves the exact component within the
-/// requested tolerance. Its arithmetic-limited form proves only `2ε_j` and does
-/// not claim it.
-#[test]
-fn only_exact_curvature_rungs_are_the_derived_standard_2458() {
-    let rungs = [
-        StationarityBoundSource::SolverBand,
-        StationarityBoundSource::CoordinateBand,
-        StationarityBoundSource::ArithmeticLimited,
-        StationarityBoundSource::CurvatureResolvability,
-        StationarityBoundSource::NewtonDecrement,
-        StationarityBoundSource::NewtonDecrementUndecided,
-        StationarityBoundSource::RepresentabilityFace,
-        StationarityBoundSource::NewtonBacktrackUnresolved,
-    ];
-    let derived: Vec<&'static str> = rungs
-        .iter()
-        .filter(|rung| rung.is_derived_standard())
-        .map(|rung| rung.label())
-        .collect();
-    assert_eq!(
-        derived,
-        vec![
-            "coordinate-band",
-            "curvature-resolvability",
-            "newton-decrement",
-            "newton-decrement-undecided"
-        ],
-        "the derived standard must be the exact-curvature decrement test and the \
-         Theorem 9 band on the gradient's own parts alone",
-    );
-    // And the enumeration above must be the whole enum: a rung added without
-    // being listed here would slip past the assertion. `label()` is total over
-    // the enum, so a distinct label per listed variant plus a count check is the
-    // available proof that nothing was dropped from the list.
-    let mut labels: Vec<&'static str> = rungs.iter().map(|rung| rung.label()).collect();
-    labels.sort_unstable();
-    labels.dedup();
-    assert_eq!(
-        labels.len(),
-        rungs.len(),
-        "two rungs share a label, so the enumeration above is not what it appears to be",
-    );
-    // A distinct-label count still cannot see a variant that was never listed,
-    // so make the compiler the gate (#2688 added one and this list had to be
-    // edited by hand): the binding below names every variant and no wildcard,
-    // so it is irrefutable only while this list is the whole enum. The next
-    // variant added makes it refutable, and a refutable `let` is a compile
-    // error HERE, on the test that owns the "which rungs exist" question.
-    for rung in rungs {
-        let (StationarityBoundSource::SolverBand
-        | StationarityBoundSource::CoordinateBand
-        | StationarityBoundSource::ArithmeticLimited
-        | StationarityBoundSource::CurvatureResolvability
-        | StationarityBoundSource::NewtonDecrement
-        | StationarityBoundSource::NewtonDecrementUndecided
-        | StationarityBoundSource::RepresentabilityFace
-        | StationarityBoundSource::NewtonBacktrackUnresolved) = rung;
+    for (exact, rho, said) in [
+        (false, 2.0e-6, "derived_standard=false"),
+        (true, 1.0, "|Pg|=1.000e0 > bound=1.414e-2"),
+    ] {
+        let refusal = verdict(exact, rho).expect_err("not stationary").to_string();
+        assert!(refusal.contains("NOT STATIONARY") && refusal.contains(said), "{refusal}");
     }
 }

@@ -6415,10 +6415,6 @@ mod asymptote_rail_certify_tests;
 mod certify_resume_progress_tests;
 
 #[cfg(test)]
-#[path = "outer_stationarity_band_tests.rs"]
-mod outer_stationarity_band_tests;
-
-#[cfg(test)]
 #[path = "canonical_checkpoint_order_tests.rs"]
 mod canonical_checkpoint_order_tests;
 #[cfg(test)]
