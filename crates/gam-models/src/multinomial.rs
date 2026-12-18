@@ -1379,7 +1379,6 @@ fn build_formula_design_for_multinomial(
         data,
         &col_map,
         &mut inference_notes,
-        config.scale_dimensions,
         &config.smooths,
         None,
     )

@@ -321,7 +321,6 @@ impl<'a> SurvivalModel<'a, '_> {
             self.data,
             col_map,
             notes,
-            self.config.scale_dimensions,
             &self.config.smooths,
             None,
         )

@@ -38,7 +38,6 @@ pub(crate) fn materialize_location_scale<'a>(
         data,
         col_map,
         &mut inference_notes,
-        config.scale_dimensions,
         &config.smooths,
         None,
     )?;
@@ -47,7 +46,6 @@ pub(crate) fn materialize_location_scale<'a>(
         data,
         col_map,
         &mut inference_notes,
-        config.scale_dimensions,
         &config.smooths,
         None,
     )?;

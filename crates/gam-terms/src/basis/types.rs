@@ -759,11 +759,6 @@ pub struct DuchonBasisSpec {
 }
 
 impl DuchonBasisSpec {
-    /// Whether the user fixed the length scale.
-    pub const fn length_scale_is_fixed(&self) -> bool {
-        matches!(self.length_scale, Some(MaternLengthScale::Fixed(_)))
-    }
-
     /// The length scale, `None` for a kernel without one. An automatic one that the planner hasn't
     /// given a value is an error; building without it would give the other kernel.
     pub fn hybrid_length_scale(&self) -> Result<Option<f64>, BasisError> {

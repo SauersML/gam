@@ -198,7 +198,6 @@ pub(crate) fn materialize_bernoulli_marginal_slope<'a>(
         data,
         &aliased_col_map,
         &mut inference_notes,
-        config.scale_dimensions,
         &config.smooths,
         None,
     )?;
@@ -213,7 +212,6 @@ pub(crate) fn materialize_bernoulli_marginal_slope<'a>(
         data,
         &aliased_col_map,
         &mut inference_notes,
-        config.scale_dimensions,
         &config.smooths,
         None,
     )?;

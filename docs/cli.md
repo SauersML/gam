@@ -50,7 +50,6 @@ Terms and links are in the [formula](formulas.md). For a link, add
 | `--predict-noise TERMS` | Formula for the noise; see [Location-scale models](location-scale.md). |
 | `--noise-offset-column COLUMN` | Offset for the noise or slope predictor. |
 | `--firth` | Keep a logistic fit finite under separation. |
-| `--scale-dimensions` | One length scale per coordinate in `matern` and `duchon` terms. |
 | `--survival-likelihood NAME` | The [survival model](survival.md#which-model). |
 | `--baseline-target NAME` | Parametric baseline hazard. |
 | `--slope-formula TERMS`, `--z-column COLUMN` | A [marginal-slope model](marginal-slope.md). |

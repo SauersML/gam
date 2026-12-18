@@ -14,7 +14,6 @@ use crate::basis::{
     DuchonOperatorPenaltySpec, MaternLengthScale, MaternNu, OneDimensionalBoundary,
     count_unique_coordinate_rows, default_num_centers, default_spatial_center_strategy,
     minimal_embedding_order, penalized_resolution_rank, starting_num_centers,
-    ThinPlateOrder,
 };
 use crate::fit_notes::FitNoteSink;
 use crate::inference::formula_dsl::{
@@ -1208,90 +1207,6 @@ fn categorical_coordinate_error(
 /// The level index a categorical cell encodes, or `None` for a missing cell.
 fn level_code_index(code: f64) -> Option<usize> {
     (code.is_finite() && code >= 0.0 && code.fract() == 0.0).then_some(code as usize)
-}
-
-/// Give each spatial smooth that can have them a scale for every axis.
-///
-/// One with a fixed length scale (`length_scale=<number>`) keeps one scale for all axes: the search
-/// moves `ψ_a = log κ + η_a`, and κ is fixed there (gam#3020).
-pub fn enable_scale_dimensions(spec: &mut TermCollectionSpec) {
-    for smooth in spec.smooth_terms.iter_mut() {
-        promote_thin_plate_for_scale_dimensions(&mut smooth.basis);
-        match &mut smooth.basis {
-            SmoothBasisSpec::Matern {
-                feature_cols,
-                spec: matern,
-                ..
-            } => {
-                if matern.aniso_log_scales.is_none() && !matern.length_scale.is_fixed() {
-                    let d = feature_cols.len();
-                    matern.aniso_log_scales = Some(vec![0.0; d]);
-                }
-            }
-            SmoothBasisSpec::Duchon {
-                feature_cols,
-                spec: duchon,
-                ..
-            } => {
-                if duchon.aniso_log_scales.is_none() && !duchon.length_scale_is_fixed() {
-                    let d = feature_cols.len();
-                    duchon.aniso_log_scales = Some(vec![0.0; d]);
-                }
-            }
-            // One axis, or a scale for each already. Listed, so that a new basis has to
-            // answer the question.
-            SmoothBasisSpec::ByVariable { .. }
-            | SmoothBasisSpec::BSpline1D { .. }
-            | SmoothBasisSpec::FactorSmooth { .. }
-            | SmoothBasisSpec::ThinPlate { .. }
-            | SmoothBasisSpec::Sphere { .. }
-            | SmoothBasisSpec::ConstantCurvature { .. }
-            | SmoothBasisSpec::Pca { .. }
-            | SmoothBasisSpec::TensorBSpline { .. } => {}
-        }
-    }
-}
-
-/// Rewrite a thin plate of several axes as the Duchon spline with the same kernel, so
-/// that `scale_dimensions` can act on it (gam#1676).
-///
-/// The one curvature penalty of a thin plate treats all axes alike. A Duchon spline has
-/// a gradient penalty that splits into one per axis, and the kernel and the polynomials of
-/// the thin plate on as many centers.
-fn promote_thin_plate_for_scale_dimensions(basis: &mut SmoothBasisSpec) {
-    let SmoothBasisSpec::ThinPlate {
-        feature_cols,
-        spec,
-        input_scale,
-    } = &*basis
-    else {
-        return;
-    };
-    let d = feature_cols.len();
-    if d <= 1 {
-        return;
-    }
-    let centers = spec.center_strategy.planned_num_centers(d);
-    let (nullspace_order, power) = ThinPlateOrder::on_centers(d, centers).duchon();
-    let duchon_spec = DuchonBasisSpec {
-        center_strategy: spec.center_strategy.clone(),
-        periodic: spec.periodic.clone(),
-        length_scale: None,
-        power,
-        nullspace_order,
-        identifiability: spec.identifiability.clone(),
-        aniso_log_scales: Some(vec![0.0; d]),
-        operator_penalties: DuchonOperatorPenaltySpec::default(),
-        boundary: OneDimensionalBoundary::Open,
-        radial_reparam: None,
-    };
-    let feature_cols = feature_cols.clone();
-    let input_scale = *input_scale;
-    *basis = SmoothBasisSpec::Duchon {
-        feature_cols,
-        spec: duchon_spec,
-        input_scale,
-    };
 }
 
 // ---------------------------------------------------------------------------

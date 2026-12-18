@@ -196,10 +196,9 @@ mod residual_cascade_geometry_tests {
         Dataset::from_rows(["x1", "x2", "y"], rows)
     }
 
-    fn gaussian(scale_dimensions: bool) -> FitConfig {
+    fn gaussian() -> FitConfig {
         FitConfig {
             family: Some("gaussian".to_string()),
-            scale_dimensions,
             ..FitConfig::default()
         }
     }
@@ -217,33 +216,25 @@ mod residual_cascade_geometry_tests {
     }
 
     /// The cascade fits open coordinates under a unit metric. A term that asks
-    /// for learned per-axis length scales must stay on the dense radial path,
-    /// whether it asks per term or through the global flag; the isotropic
-    /// control on the same data stays eligible.
+    /// for learned per-axis length scales must stay on the dense radial path;
+    /// the isotropic control on the same data stays eligible.
     #[test]
     fn anisotropic_radial_smooth_is_not_a_cascade_candidate() {
         let data = scattered_2d(600);
-        for formula in ["y ~ duchon(x1, x2)", "y ~ matern(x1, x2)"] {
-            let control = standard_request(formula, &data, &gaussian(false));
+        for basis in ["duchon", "matern"] {
+            let isotropic = format!("y ~ {basis}(x1, x2)");
+            let control = standard_request(&isotropic, &data, &gaussian());
             assert!(
                 residual_cascade_structural_signature(&control).is_some(),
-                "`{formula}` (isotropic) is the eligible control"
+                "`{isotropic}` is the eligible control"
             );
-            let global = standard_request(formula, &data, &gaussian(true));
+            let scaled = format!("y ~ {basis}(x1, x2, scale_dims=true)");
+            let request = standard_request(&scaled, &data, &gaussian());
             assert!(
-                residual_cascade_structural_signature(&global).is_none(),
-                "`{formula}` with scale_dimensions must not take the unit-metric cascade"
+                residual_cascade_structural_signature(&request).is_none(),
+                "`{scaled}` must not take the unit-metric cascade"
             );
         }
-        let per_term = standard_request(
-            "y ~ duchon(x1, x2, scale_dims=true)",
-            &data,
-            &gaussian(false),
-        );
-        assert!(
-            residual_cascade_structural_signature(&per_term).is_none(),
-            "duchon(scale_dims=true) must not take the unit-metric cascade"
-        );
     }
 
     /// The cascade reads neither a kernel range nor centers, so choosing one keeps the radial fit.
@@ -253,7 +244,7 @@ mod residual_cascade_geometry_tests {
         for basis in ["duchon", "matern"] {
             let eligible = |option: &str| {
                 let formula = format!("y ~ {basis}(x1, x2{option})");
-                let request = standard_request(&formula, &data, &gaussian(false));
+                let request = standard_request(&formula, &data, &gaussian());
                 residual_cascade_structural_signature(&request).is_some()
             };
             assert!(eligible(""), "{basis} without either is the eligible control");
@@ -268,7 +259,7 @@ mod residual_cascade_geometry_tests {
     fn periodic_radial_smooth_is_not_a_cascade_candidate() {
         let data = scattered_2d(600);
         for formula in ["y ~ duchon(x1, x2)", "y ~ matern(x1, x2)"] {
-            let mut request = standard_request(formula, &data, &gaussian(false));
+            let mut request = standard_request(formula, &data, &gaussian());
             assert!(residual_cascade_structural_signature(&request).is_some());
             match &mut request.spec.smooth_terms[0].basis {
                 gam_terms::smooth::SmoothBasisSpec::Duchon { spec, .. } => {

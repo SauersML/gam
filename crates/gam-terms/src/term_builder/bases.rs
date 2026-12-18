@@ -8,10 +8,10 @@ use super::periodicity::{declares_a_wrap, parse_wraps};
 use super::*;
 use crate::basis::{
     ConstantCurvatureBasisSpec, ConstantCurvatureIdentifiability, DuchonSpectralBasis,
-    MaternBasisSpec, MaternIdentifiability,
-    SPHERICAL_HARMONIC_MAX_DEGREE, SpatialIdentifiability, SphereMethod, SphereWahbaKernel,
-    SphericalSplineBasisSpec, SphericalSplineIdentifiability, ThinPlateBasisSpec,
-    auto_spatial_center_strategy, provisioned_spherical_harmonic_degree,
+    MaternBasisSpec, MaternIdentifiability, SPHERICAL_HARMONIC_MAX_DEGREE, SpatialIdentifiability,
+    SphereMethod, SphereWahbaKernel, SphericalSplineBasisSpec, SphericalSplineIdentifiability,
+    ThinPlateBasisSpec, ThinPlateOrder, auto_spatial_center_strategy,
+    provisioned_spherical_harmonic_degree,
 };
 use crate::inference::formula_dsl::option_bool;
 use crate::smooth::{
@@ -46,7 +46,7 @@ pub(super) const TENSOR_SMOOTH_OPTION_KEYS: &[&str] = &[
 ];
 
 pub(super) const THINPLATE_SMOOTH_OPTION_KEYS: &[&str] =
-    &["bs", "length_scale", "centers", "k", "double_penalty", "identifiability"];
+    &["bs", "length_scale", "centers", "k", "double_penalty", "identifiability", "scale_dims"];
 
 pub(super) const SPHERE_SMOOTH_OPTION_KEYS: &[&str] = &[
     "bs", "centers", "k", "penalty_order", "double_penalty", "method", "radians", "max_degree",
@@ -803,10 +803,47 @@ impl Smooth<'_> {
         Ok(parse_choice(self.options, "identifiability", &choices)?.unwrap_or_default())
     }
 
+    /// A thin plate has one curvature penalty, which treats all axes alike. `scale_dims=true`
+    /// makes it the Duchon spline with the same kernel and polynomials, whose gradient penalty
+    /// splits into one per axis (gam#1676).
     fn thin_plate(&self) -> Result<SmoothBasisSpec, TermBuilderError> {
         self.refuse_wrap("tps")?;
         validate_known_options("tps", self.options, THINPLATE_SMOOTH_OPTION_KEYS)?;
         let default = self.capped(self.default_centers());
+        if let Some(scales) = self.axis_scales(self.length_scale()?.is_some())? {
+            let dim = self.dim();
+            let refuse = |reason: &str| {
+                TermBuilderError::from(format!("tps({}): {reason}", self.names()))
+            };
+            if dim == 1 {
+                return Err(refuse("scale_dims=true needs at least two covariates"));
+            }
+            if self.options.contains_key("double_penalty") {
+                return Err(refuse(
+                    "scale_dims=true has a penalty for each axis and one for the values; \
+                     drop double_penalty=",
+                ));
+            }
+            let center_strategy = self.centers(default, 2)?;
+            let centers = center_strategy.planned_num_centers(dim);
+            let (nullspace_order, power) = ThinPlateOrder::on_centers(dim, centers).duchon();
+            return Ok(SmoothBasisSpec::Duchon {
+                feature_cols: self.cols.to_vec(),
+                spec: DuchonBasisSpec {
+                    center_strategy,
+                    periodic: None,
+                    length_scale: None,
+                    power,
+                    nullspace_order,
+                    identifiability: self.spatial_identifiability()?,
+                    aniso_log_scales: Some(scales),
+                    operator_penalties: DuchonOperatorPenaltySpec::default(),
+                    boundary: OneDimensionalBoundary::Open,
+                    radial_reparam: None,
+                },
+                input_scale: None,
+            });
+        }
         Ok(SmoothBasisSpec::ThinPlate {
             feature_cols: self.cols.to_vec(),
             spec: ThinPlateBasisSpec {
