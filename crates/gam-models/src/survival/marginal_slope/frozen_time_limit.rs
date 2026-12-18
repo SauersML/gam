@@ -19,10 +19,9 @@
 //! ```
 //!
 //! with the product of `τ` and the index's growth absorbed into `γ̄`. The time
-//! penalty is a quadratic form in `γ = τ·γ̄`, so it is exactly zero on this
-//! boundary for every smoothing parameter and every shape. That is the defect
-//! gam#3003 measured: nothing in the prior resists the boundary, and on few
-//! events the likelihood can prefer it.
+//! penalty is quadratic in `γ = τ·γ̄`, so it is zero on this boundary for every
+//! smoothing parameter and every shape: nothing in the prior resists it, and on
+//! few events the likelihood can prefer it.
 //!
 //! Three coefficient paths reach the boundary on every law the family anchors on.
 //!
@@ -58,19 +57,17 @@
 //! Each limit value is the limit of the fit's own objective `−ℓ + penalty`
 //! along an explicit coefficient path, so a fit whose objective is not below it
 //! is not a mode below the frozen boundary:
-//! [`FrozenTimeIdentification::NotIdentified`]. That is a statement about the fitted
-//! point, not about the data: another point may lie below every limit, and then the
-//! data do identify the time trend (gam#3209). The converse is not certified.
-//! A fit below every limit derived here may still be beaten by a limit this
-//! module does not construct, so it is [`FrozenTimeUndetermined::NoLimitBelowFit`],
-//! never "identified".
+//! [`FrozenTimeIdentification::NotIdentified`]. That speaks of the fitted point,
+//! not of the data: another point may lie below every limit, and then the data do
+//! identify the time trend (gam#3209). A fit below every limit derived here may
+//! still be beaten by one this module does not construct, so it is
+//! [`FrozenTimeUndetermined::NoLimitBelowFit`], never "identified".
 //!
-//! The certificate judges the fitted mode, not the modes the smoothing search passes.
-//! A limit pays no time penalty, so under heavy smoothing it lies below modes that
-//! lead to an optimum well below it.
-//!
-//! The derivative guard literal truncates every path at `q̇ ≥ guard`. The limit
-//! is the model's own; the literal only stops a solver short of it.
+//! The certificate judges the fitted mode, not the modes the smoothing search
+//! passes: under heavy smoothing a limit, which pays no time penalty, lies below
+//! modes that lead to an optimum well below it. The derivative guard literal
+//! truncates every path at `q̇ ≥ guard`; the limit is the model's own, the literal
+//! only stops a solver short of it.
 
 use super::*;
 use gam_linalg::faer_ndarray::FaerEigh;

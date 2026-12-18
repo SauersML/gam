@@ -146,19 +146,10 @@ pub enum SurvivalTimeBasisConfig {
     },
 }
 
-/// Persistable snapshot of the time-basis state used by a survival fit.
-///
-/// Every survival family routes through [`SurvivalTimeBuildOutput`] during
-/// the fit, but the FFI save path needs only the metadata — not the full
-/// design matrices. This struct is the single source of truth that flows
-/// from the workflow-level basis construction, through the family-specific
-/// fit result, into the saved-model payload via
-/// [`crate::inference::model::FittedModelPayload::apply_survival_time_basis`].
-///
-/// Threading this snapshot end-to-end eliminates the prior bug pattern
-/// where each FFI builder had to reconstruct the metadata from
-/// `fit_config` + the formula (silent drift risk; one builder forgetting
-/// to do so caused the marginal-slope save→load break).
+/// The time basis of a survival fit as a saved model keeps it: the metadata without the design
+/// matrices. It goes from the basis construction through the fit result into the payload
+/// ([`crate::inference::model::FittedModelPayload::apply_survival_time_basis`]), so nothing rebuilds
+/// it from the formula and the settings.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SavedSurvivalTimeBasis {
     pub basisname: String,
@@ -637,8 +628,6 @@ pub fn initial_survival_baseline_config_for_fit(
 /// It is the one baseline θ domain: the frozen offset charts of the marginal-slope
 /// and the latent families own it for their joint solvers, and the standalone
 /// baseline optimizer searches it.
-/// It replaces a hand-supplied `seed ± 6` box and, in the standalone optimizer,
-/// the outer engine's ±30 fallback (SPEC rule 20, #2902 row 8).
 fn survival_baseline_theta_domain(
     target: SurvivalBaselineTarget,
     seed: &Array1<f64>,
@@ -677,11 +666,10 @@ fn survival_baseline_theta_domain(
     if target == SurvivalBaselineTarget::Weibull {
         // #2969: the chart's log-normal limit is `l → −∞` at fixed slope, and
         // the interval above ends where the published scale leaves the normal
-        // f64 range, not where the criterion stops resolving `l`. Raising the
-        // face to the representability crossing is what lets the search REACH
-        // it — inside the old interval every trial past the crossing published
-        // an unrepresentable scale and was refused, so the coordinate could
-        // never rail and the limit could never be certified.
+        // f64 range, not where the criterion stops resolving `l`. The face is
+        // raised to the representability crossing so that the search can reach
+        // it: a trial past the crossing publishes an unrepresentable scale and
+        // is refused, and the coordinate could never rail.
         if let Some(floor) = weibull_chart_shape_floor(upper[0], lower[1])? {
             // The seed is a chart member, so it publishes a normal scale and
             // sits at or above the crossing; keeping the face at or below the
@@ -1476,12 +1464,10 @@ pub fn resolved_survival_time_basis_config_from_build(
 // the likelihood mode and the entry/exit data, decided in one place,
 // [`resolve_survival_time_anchor_for_mode`], which every front end calls.
 
-/// Earliest-entry anchor — the default for data that is NOT left-truncated.
+/// Earliest-entry anchor, the default for data that is NOT left-truncated.
 ///
-/// With every row entering at the time origin this is `≈ 0`, so for the
-/// monotone I-spline time basis the anchor row is `≈ 0` and centering is a
-/// near-no-op: the historical (pre-#751) behavior is preserved bit-for-bit on
-/// ordinary right-censored data.
+/// With every row entering at the time origin it is `≈ 0`, and so is the anchor row of the
+/// monotone I-spline time basis: centering changes next to nothing.
 pub fn survival_earliest_entry_time_anchor(age_entry: &Array1<f64>) -> Result<f64, String> {
     let min_entry = age_entry
         .iter()
@@ -1554,13 +1540,10 @@ pub(crate) fn survival_data_is_left_truncated(age_entry: &Array1<f64>) -> bool {
 /// nothing else.
 ///
 /// * Marginal-slope always takes the robust interior anchor: its `γ = 0`
-///   monotone-cone seed is where #751 was measured, and the fix was applied
-///   there unconditionally.
-/// * Every other time-basis-carrying likelihood takes the robust interior
-///   anchor **iff the data is genuinely left-truncated**. Ordinary
-///   right-censored data keeps the earliest-entry anchor, which is `≈` the time
-///   origin, so centering stays a near-no-op and pre-#751 behavior is preserved
-///   bit-for-bit.
+///   monotone-cone seed needs it (#751).
+/// * Every other likelihood with a time basis takes it **iff the data is
+///   genuinely left-truncated**. Ordinary right-censored data keeps the
+///   earliest-entry anchor, which is `≈` the time origin.
 ///
 /// Re-centering is an exact affine reparameterization of the baseline offset, so
 /// this choice does not change the model being fitted — only the frame the

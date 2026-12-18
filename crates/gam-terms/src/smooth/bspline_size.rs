@@ -100,7 +100,8 @@ fn scores_sizes_of(spec: &BSplineBasisSpec, internal_knots: usize) -> bool {
 /// among most of the rows needs very many of them and few even ones, and one that bends where
 /// the rows are needs it the other way round. The prior is the same on both, so their evidences
 /// compare: where the chain of the fullest intervals asks for more than its next size, fewer
-/// even knots are scored as well.
+/// even knots are scored as well. A given number of knots that nobody placed has one size, and as
+/// many even ones are its only other choice, if `limit` leaves room for them.
 ///
 /// `None` for a basis this score does not cover: it needs one automatically
 /// sized open B-spline of one column under `∫(f″)²`, that times a `by=` variable, or
@@ -175,6 +176,11 @@ pub fn needed_internal_knots(
     };
     let next = |&size: &usize| Some(refined_internal_knots(size)).filter(|&next| next <= limit);
     let sizes: Vec<usize> = std::iter::successors(Some(num_internal_knots), next).collect();
+    let resolution_at = |size: usize, placement: BSplineKnotPlacement| match placement {
+        // The knots of an `fs` smooth are always even.
+        BSplineKnotPlacement::Uniform if group_col.is_none() => AdaptiveResolution::EvenKnots(size),
+        _ => AdaptiveResolution::InternalKnots(size),
+    };
     let score = |sizes: &[usize],
                  placement: BSplineKnotPlacement|
      -> Result<Vec<Option<Scored>>, BasisError> {
@@ -208,15 +214,8 @@ pub fn needed_internal_knots(
             .zip(sizes)
             .map(|((rows, knots), &size)| {
                 let model = SizeModel::new(rows, knots, spec.degree, &ends)?;
-                let resolution = match placement {
-                    // The knots of an `fs` smooth are always even.
-                    BSplineKnotPlacement::Uniform if group_col.is_none() => {
-                        AdaptiveResolution::EvenKnots(size)
-                    }
-                    _ => AdaptiveResolution::InternalKnots(size),
-                };
                 Ok(model.best_evidence().map(|best| Scored {
-                    resolution,
+                    resolution: resolution_at(size, placement),
                     bar: best.value + model.resolution(),
                     met: data.is_met_by(best.misfit),
                     best,
@@ -224,6 +223,17 @@ pub fn needed_internal_knots(
             })
             .collect()
     };
+    if placement == BSplineKnotPlacement::QuantileOrUniform {
+        let given = &sizes[..1];
+        let first = score(given, placement)?.pop().flatten();
+        let even = if limit >= num_internal_knots && first.is_some() {
+            score(given, BSplineKnotPlacement::Uniform)?.pop().flatten()
+        } else {
+            None
+        };
+        let unscored = resolution_at(num_internal_knots, placement);
+        return Ok(Some(better_place(first, even, unscored)));
+    }
     let chain = score(&sizes, placement)?;
     // Without a finite evidence the larger sizes are not known to be no better.
     let all_compared = chain.iter().all(Option::is_some);
@@ -245,7 +255,7 @@ pub fn needed_internal_knots(
         });
     }
     let Some(needed) = smallest_enough(&scored) else {
-        let resolution = AdaptiveResolution::InternalKnots(sizes[0]);
+        let resolution = resolution_at(sizes[0], placement);
         let size = ScoredSize { resolution, log_strength: f64::NAN, loss: 0.0 };
         return Ok(Some(NeededSizes { sizes: vec![size], edf: 0.0, certified: false }));
     };
@@ -273,6 +283,34 @@ struct Scored {
     bar: f64,
     /// Whether it meets the data.
     met: bool,
+}
+
+/// The choice between two places for as many knots: the `first`, and `even` ones after it if their
+/// evidence is better by more than its criterion resolves. Without the evidence of one of them, or
+/// where rounding moves it by a whole degree of freedom, there is no reason to change. `unscored` is
+/// the size the basis has.
+fn better_place(
+    first: Option<Scored>,
+    even: Option<Scored>,
+    unscored: AdaptiveResolution,
+) -> NeededSizes {
+    let Some(first) = first else {
+        let only = ScoredSize { resolution: unscored, log_strength: f64::NAN, loss: 0.0 };
+        return NeededSizes { sizes: vec![only], edf: 1.0, certified: true };
+    };
+    let even = even.filter(|even| {
+        let known = first.best.rounding < 1.0 && even.best.rounding < 1.0;
+        known && !first.met && first.best.value > even.bar
+    });
+    let edf = first.best.free;
+    let loss = even.as_ref().map_or(0.0, |even| first.best.value - even.best.value);
+    let choices = std::iter::once((first, loss)).chain(even.map(|even| (even, 0.0)));
+    let sizes = choices.map(|(Scored { resolution, best, .. }, loss)| ScoredSize {
+        resolution,
+        log_strength: best.rho,
+        loss,
+    });
+    NeededSizes { sizes: sizes.collect(), edf, certified: true }
 }
 
 /// What the conditions at the ends leave of the coefficients. On knots repeated
@@ -988,7 +1026,7 @@ mod tests {
     /// Three waves over the ranks of a skewed covariate need knots where its rows are. Waves of
     /// one length need them in its thin tail too, where far fewer even ones do.
     #[test]
-    fn the_rows_choose_between_the_fullest_intervals_and_even_knots() {
+    fn the_rows_choose_where_the_knots_go() {
         let turn = std::f64::consts::TAU;
         let rank = covariate(4000);
         let x = rank.mapv(|u| (1.2 * standard_normal_quantile(u).expect("a probability")).exp());
@@ -1014,6 +1052,32 @@ mod tests {
         assert_eq!(over_ranks, AdaptiveResolution::InternalKnots(19));
         let in_the_tail = needed(x.mapv(|x| (0.25 * turn * x).sin()));
         assert_eq!(in_the_tail, AdaptiveResolution::EvenKnots(79));
+
+        // A given number of knots stays, and the same two signals choose their places. A choice that
+        // a refit has declined is not offered again.
+        let places = |curve: Array1<f64>, knots: usize, limit: usize| {
+            let mut basis = uniform_basis();
+            if let SmoothBasisSpec::BSpline1D { spec, .. } = &mut basis {
+                spec.knotspec = BSplineKnotSpec::Automatic {
+                    num_internal_knots: knots,
+                    placement: BSplineKnotPlacement::QuantileOrUniform,
+                    adaptive: false,
+                };
+            }
+            let response = curve + &noise;
+            let data = once_seen(response.view(), weights.view(), Scale::PROFILED);
+            let values = x.view().insert_axis(Axis(1));
+            let needed = needed_internal_knots(&basis, values, limit, &data).expect("a valid basis");
+            let needed = needed.expect("an open B-spline");
+            assert!(needed.certified && needed.sizes.last().is_some_and(|size| size.loss == 0.0));
+            needed.sizes.into_iter().map(|size| size.resolution).collect::<Vec<_>>()
+        };
+        let over_ranks = || rank.mapv(|u| (3.0 * turn * u).sin());
+        let in_the_tail = || x.mapv(|x| (0.25 * turn * x).sin());
+        let [first, even] = [AdaptiveResolution::InternalKnots(79), AdaptiveResolution::EvenKnots(79)];
+        assert_eq!(places(over_ranks(), 19, 19), [AdaptiveResolution::InternalKnots(19)]);
+        assert_eq!(places(in_the_tail(), 79, 79), [first.clone(), even]);
+        assert_eq!(places(in_the_tail(), 79, 78), [first]);
     }
 
     /// Every kind of pair of ends.

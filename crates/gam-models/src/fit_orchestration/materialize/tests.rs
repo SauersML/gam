@@ -770,9 +770,8 @@ fn both_ways_to_carry_the_units_give_one_fit() {
 /// a difference between them does not count.
 #[test]
 fn a_criterion_on_a_face_has_the_derivatives_it_reports() {
-    use gam_solve::estimate::outer_eval_capture::{
-        OuterSeedOrder, OuterSeedProbe, observe_next_outer_seed,
-    };
+    use gam_solve::estimate::outer_eval_capture::{OuterSeedProbe, observe_next_outer_seed};
+    use gam_solve::rho_optimizer::OuterEvalOrder;
     use std::sync::{Arc, Mutex};
 
     // A line for x < 0 and a parabola beyond: one part of the wiggle grows, the other is held.
@@ -842,7 +841,7 @@ fn a_criterion_on_a_face_has_the_derivatives_it_reports() {
                 for (j, value) in theta.iter_mut().enumerate() {
                     *value = value.clamp(layout.lower[j], layout.upper[j]);
                 }
-                let at = probe.evaluate(&theta, OuterSeedOrder::ValueGradientHessian)?;
+                let at = probe.evaluate(&theta, OuterEvalOrder::ValueGradientHessian)?;
                 let face = free(&at.selected_mode.expect("a mode").0);
                 let gradient = at.gradient.expect("a gradient");
                 let hessian = at.hessian.expect("a Hessian");
@@ -860,7 +859,7 @@ fn a_criterion_on_a_face_has_the_derivatives_it_reports() {
                         for sign in [1.0_f64, -1.0] {
                             let mut moved = theta.clone();
                             moved[j] += sign * step;
-                            let there = probe.evaluate(&moved, OuterSeedOrder::ValueAndGradient)?;
+                            let there = probe.evaluate(&moved, OuterEvalOrder::ValueAndGradient)?;
                             same_face &= free(&there.selected_mode.expect("a mode").0) == face;
                             let gradient = there.gradient.expect("a gradient");
                             for (k, value) in

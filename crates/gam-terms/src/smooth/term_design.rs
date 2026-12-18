@@ -1061,9 +1061,9 @@ fn penalty_balanced_collection_chart(
 /// [`penalty_balanced_collection_chart`] says of `T` holds for every `Q`.
 ///
 /// The fit reads the spectrum of the penalties at every set of strengths. Of diagonal ones it reads
-/// it off, others it decomposes each time. The ridge acts on the functions that the roughness leaves
-/// free and on no others, so both have one set of axes. A smooth with more than one curvature has
-/// none in general and keeps `T`.
+/// it off, others it decomposes each time. The ridge acts on the functions that the roughness
+/// leaves free and on no others, so both have one set of axes. A smooth with more than one
+/// curvature has none in general and keeps `T`.
 fn along_penalty_axes(
     transform: Array2<f64>,
     active_penalties: &[ActivePenalty],

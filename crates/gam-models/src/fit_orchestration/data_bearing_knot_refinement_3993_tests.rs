@@ -159,7 +159,8 @@ fn fit_on_bulk_grid(formula: &str, x: &[f64], y: &[f64], grid: &[f64]) -> (Vec<f
 }
 
 /// Waves of one length along a skewed covariate reach into its thin tail, where the chain comes
-/// last. The fit changes to even knots there and is as good as one that has them from the start.
+/// last. The fit changes to even knots there and is as good as one that has them from the start,
+/// also with a given number of knots, which are at the quantiles first.
 #[test]
 fn a_smooth_that_bends_in_a_thin_tail_changes_to_even_knots() {
     let mut rng = StdRng::seed_from_u64(20);
@@ -174,6 +175,10 @@ fn a_smooth_that_bends_in_a_thin_tail_changes_to_even_knots() {
     };
     let (default, even) = (error("y ~ s(x)"), error("y ~ s(x, knot_placement=uniform)"));
     assert!(default < 1.1 * even, "{default} beside {even} with even knots");
+    let [given, even, quantile] = ["", ", knot_placement=uniform", ", knot_placement=quantile"]
+        .map(|placement| error(&format!("y ~ s(x, k=90{placement})")));
+    assert!(given < 1.01 * even, "{given} beside {even} with 86 even knots");
+    assert!(even < 0.5 * quantile, "{even} beside {quantile} with 86 knots at quantiles");
 }
 
 #[test]
@@ -205,14 +210,22 @@ fn resolves_the_bulk(seed: u64) {
     let (quantile_fit, edf_quantile) =
         fit_on_bulk_grid("y ~ s(x, knot_placement=quantile)", &x, &y, &grid);
     let (rmse_default, rmse_quantile) = (rmse(&default_fit), rmse(&quantile_fit));
+    let (given_fit, edf_given) = fit_on_bulk_grid("y ~ s(x, k=12)", &x, &y, &grid);
+    let rmse_given = rmse(&given_fit);
     // Each resolved fit's error about the truth has the variance scale
     // sigma * sqrt(edf / n) (the mean of the smoother's pointwise variance
     // sigma^2 tr(A) / n), so by the triangle inequality the two RMSEs differ
     // by at most the sum of those scales when both resolve the bulk. A basis
     // with no knot in the bulk is flat there, off by the truth's own spread
     // (about 0.6), far outside this bound.
-    let bound = rmse_quantile
-        + sigma * ((edf_default / n as f64).sqrt() + (edf_quantile / n as f64).sqrt());
+    let bound = |edf: f64| {
+        rmse_quantile + sigma * ((edf / n as f64).sqrt() + (edf_quantile / n as f64).sqrt())
+    };
+    assert!(
+        rmse_given <= bound(edf_given),
+        "set {seed}: s(x, k=12) has rmse {rmse_given:.4} beside {rmse_quantile:.4} at quantiles"
+    );
+    let bound = bound(edf_default);
     eprintln!(
         "#3993 outlier design {seed}: default rmse={rmse_default:.4} (edf {edf_default:.2}), \
          quantile rmse={rmse_quantile:.4} (edf {edf_quantile:.2}), bound={bound:.4}"

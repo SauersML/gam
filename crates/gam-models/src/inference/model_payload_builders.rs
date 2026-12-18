@@ -766,7 +766,6 @@ pub(crate) fn payload_for_survival_marginal_slope(
     time_basis: SavedSurvivalTimeBasis,
 ) -> Result<FittedModelPayload, String> {
     let marginal = frozen(&result.marginalspec_resolved, &result.marginal_design, "marginal")?;
-    let slope = frozen(&result.slopespec_resolved, &result.slope_design, "slope")?;
     let slope_formula =
         fit_config.slope_formula.clone().unwrap_or_else(|| "same-as-main".to_string());
     let z_column = setting(&fit_config.z_column, "z_column")?;
@@ -831,7 +830,8 @@ pub(crate) fn payload_for_survival_marginal_slope(
         payload.survival_marginal_slope_joint_latent_law = Some(law.clone());
     } else {
         payload.z_columns = vec![z_column];
-        payload.resolved_slopespecs = vec![slope];
+        payload.resolved_slopespecs =
+            vec![frozen(&result.slopespec_resolved, &result.slope_design, "slope")?];
     }
     payload.slope_time_basis = result.slope_time_basis;
     payload.slope_formula = Some(slope_formula);

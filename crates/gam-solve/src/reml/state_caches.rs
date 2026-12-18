@@ -124,56 +124,6 @@ pub(crate) struct DerivativeContext {
     pub(crate) log_likelihood: f64,
 }
 
-/// Project a `GlmLikelihoodSpec` onto a `LikelihoodSpec` for pattern matching
-/// on the `(response, link)` form used elsewhere in the codebase.
-#[inline]
-pub(crate) fn reml_spec(likelihood: &GlmLikelihoodSpec) -> LikelihoodSpec {
-    likelihood.spec.clone()
-}
-
-#[inline]
-pub(crate) fn reml_is_gaussian_identity(likelihood: &GlmLikelihoodSpec) -> bool {
-    reml_spec(likelihood).is_gaussian_identity()
-}
-
-/// Inverse link of a Binomial family for which a Fisher-weight jet exists, i.e.
-/// the links the link-general Jeffreys term can regularize. This includes
-/// standard `{Logit, Probit, CLogLog}` and stateful links whose fourth/fifth
-/// inverse-link derivatives are available, including mixture LogLog/Cauchit
-/// components. Returns `None` for any other response or link.
-#[inline]
-pub(crate) fn reml_jeffreys_supported_link(likelihood: &GlmLikelihoodSpec) -> Option<InverseLink> {
-    let spec = reml_spec(likelihood);
-    if !matches!(spec.response, ResponseFamily::Binomial) {
-        return None;
-    }
-    if spec.link.has_fisher_weight_jet() {
-        Some(spec.link.clone())
-    } else {
-        None
-    }
-}
-
-/// Resolve whether the Jeffreys/Firth term should be assembled on the REML path
-/// and, if so, the inverse link to evaluate the Fisher weight with.
-///
-/// The Jeffreys term is assembled iff the caller requested Firth bias reduction
-/// (`firth_bias_reduction`) on a Binomial inverse link that exposes a
-/// Fisher-weight jet. This MUST agree with the inner P-IRLS Firth activation in
-/// `loop_driver.rs`: the outer analytic derivatives (`H`, `u`, IFT) and the
-/// converged inner mode have to be derivatives of the SAME penalized objective.
-/// Arming the outer term while the inner mode is non-Firth (or vice-versa)
-/// desyncs the two by exactly the Jeffreys score/curvature contribution and
-/// breaks the τ-τ Hessian-vs-FD and stationarity-cancellation identities
-/// (#825). Unsupported links return `None` instead of pretending they are Logit.
-#[inline]
-pub(crate) fn reml_robust_jeffreys_link(config: &RemlConfig) -> Option<InverseLink> {
-    if !config.firth_bias_reduction {
-        return None;
-    }
-    reml_jeffreys_supported_link(&config.likelihood)
-}
-
 #[inline]
 pub(crate) fn reml_fixed_glm_dispersion(
     likelihood: &GlmLikelihoodSpec,
@@ -269,9 +219,7 @@ pub(crate) struct Gam784BlockTarget<'t> {
     /// node sweeps that evaluate every row at every quadrature node.
     pub(crate) row_measures: Vec<crate::pirls::DevianceRowMeasure>,
     pub(crate) closed_rows: Option<Arc<ClosedRows>>,
-    /// Family/link spec for the deviance and the inverse link.
     pub(crate) likelihood: GlmLikelihoodSpec,
-    pub(crate) inverse_link: InverseLink,
     /// Divisor converting reported half-deviance to negative log-likelihood.
     pub(crate) phi: f64,
     /// Penalty scores `S_k β̂` per canonical penalty (unscaled by λ_k).
@@ -489,7 +437,6 @@ impl Gam784BlockTarget<'_> {
             self.eta_hat.view(),
             s,
             &self.likelihood,
-            &self.inverse_link,
             &self.row_measures,
             half,
             Some(score.as_mut_slice()),
@@ -740,7 +687,7 @@ impl BlockExcessTarget for Gam784BlockTarget<'_> {
         &self,
     ) -> Option<Box<dyn BlockAxisTruncation + '_>> {
         use gam_problem::EtaFeasibility;
-        let domain = crate::pirls::linear_predictor_domain(&self.likelihood, &self.inverse_link);
+        let domain = crate::pirls::linear_predictor_domain(&self.likelihood);
         if self.block_dim() != 1 || domain == EtaFeasibility::Unrestricted {
             return None;
         }
@@ -820,6 +767,7 @@ impl BlockAxisTruncation for BoundedDomainAxis<'_> {
 #[cfg(test)]
 mod block_target_tests {
     use super::*;
+    use gam_problem::{LikelihoodSpec, StandardLink};
     use ndarray::{Array2, Axis, array, concatenate};
 
     fn target(
@@ -831,15 +779,13 @@ mod block_target_tests {
         response: ResponseFamily,
         link: StandardLink,
     ) -> Gam784BlockTarget<'_> {
-        let inverse_link = InverseLink::Standard(link);
-        let likelihood =
-            GlmLikelihoodSpec::canonical(LikelihoodSpec::new(response, inverse_link.clone()));
+        let spec = LikelihoodSpec::new(response, InverseLink::Standard(link));
+        let likelihood = GlmLikelihoodSpec::canonical(spec);
         let prior_weights = Array1::<f64>::ones(eta_hat.len());
         let base_rows = crate::pirls::deviance_eta_rows_with_log_measure_scale(
             y.view(),
             &eta_hat,
             &likelihood,
-            &inverse_link,
             prior_weights.view(),
             0.0,
         )
@@ -847,7 +793,6 @@ mod block_target_tests {
         let base_half: Vec<f64> = base_rows.iter().map(|row| row.half_deviance).collect();
         let closed_rows = ClosedRows::new(
             &likelihood,
-            &inverse_link,
             eta_hat.view(),
             y.view(),
             prior_weights.view(),
@@ -865,7 +810,6 @@ mod block_target_tests {
             y,
             prior_weights,
             likelihood,
-            inverse_link,
             phi: 1.0,
             penalty_scores: Arc::new(Vec::new()),
             penalties: &[],

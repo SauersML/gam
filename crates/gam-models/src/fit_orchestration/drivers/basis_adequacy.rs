@@ -453,6 +453,7 @@ fn finer_columns(
 ) -> Result<CellColumns, BasisAdequacyProvenance> {
     let mut missing = BasisAdequacyProvenance::DegenerateCovariates;
     let (mut members, mut ends, mut blocks) = (Vec::new(), Vec::new(), Vec::new());
+    let mut ends_of_curves = Vec::new();
     for curve in curves {
         let own: Vec<usize> = curve.iter().map(|&(row, _)| rows[row]).collect();
         let Some(covariates) = standardized_covariates(data, features, &own) else {
@@ -475,6 +476,7 @@ fn finer_columns(
                 members.extend(cell.iter().map(|&row| curve[row]));
                 ends.push(members.len());
             }
+            ends_of_curves.push(ends.len());
             blocks.push(radial);
         }
     }
@@ -489,7 +491,7 @@ fn finer_columns(
         values.slice_mut(s![row..row + rows, column..column + columns]).assign(radial);
         (row, column) = (row + rows, column + columns);
     }
-    Ok(CellColumns { members, ends, values })
+    Ok(CellColumns { members, ends, values, curves: ends_of_curves })
 }
 
 /// The response side of a standard fit, for the conditional law of a canonical family.

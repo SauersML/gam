@@ -152,8 +152,8 @@ pub enum BSplineKnotSpec {
         num_internal_knots: usize,
         placement: BSplineKnotPlacement,
         /// `true` when nobody chose `num_internal_knots`. The formula workflow then starts from it
-        /// and refines while the fitted model shows a need. A `k=` or `knots=` is `false` and stays
-        /// as it is.
+        /// and refines while the fitted model shows a need. A `k=` or `knots=` is `false`, and that
+        /// many there are.
         adaptive: bool,
     },
     Provided(Array1<f64>),
@@ -169,6 +169,13 @@ pub enum BSplineKnotSpec {
 pub enum BSplineKnotPlacement {
     Uniform,
     Quantile,
+    /// The formula default for a given number of knots. They start at [`Self::Quantile`], and the
+    /// formula workflow changes them to [`Self::Uniform`] where the rows give that more evidence.
+    ///
+    /// Neither is better everywhere. A curve that bends all over its rows misses most of its bends
+    /// with even knots if the covariate is skewed. One with waves of one length needs even knots,
+    /// because at quantiles its thin tail has too few.
+    QuantileOrUniform,
     /// The formula default, where nobody chose the number of knots (#3993). Each knot splits the
     /// interval with the most distinct observed values, the leftmost of equals, at the coarsest
     /// dyadic point that separates them. So the knots at `K` are among those at `K + 1`.

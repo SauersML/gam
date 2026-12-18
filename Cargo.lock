@@ -1016,6 +1016,7 @@ dependencies = [
  "approx",
  "faer",
  "gam-linalg",
+ "gam-math",
  "gam-problem",
  "gam-runtime",
  "gam-solve",

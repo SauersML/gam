@@ -150,7 +150,7 @@ impl SurvivalMarginalSlopeFamily {
         let anchor = |q: f64, slopes: &[f64]| -> Result<(f64, Vec<f64>), String> {
             let slopes: Vec<f64> = slopes.iter().map(|slope| scale * slope).collect();
             let alpha = match self.joint_latent_law() {
-                Some(law) => law.anchor(row, q, &slopes)?,
+                Some(law) => law.anchor(row, q, &slopes)?.alpha,
                 None => {
                     let covariance = self.score_covariance.at_row(row);
                     q * (1.0 + covariance.quadratic_form_unchecked(&slopes)).sqrt()

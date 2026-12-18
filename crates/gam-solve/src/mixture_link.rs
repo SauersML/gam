@@ -428,7 +428,7 @@ pub(crate) fn fisher_weight_jet5_for_inverse_link(
     if let InverseLink::Standard(link) = link {
         return Ok(fisher_weight_jet5(*link, eta));
     }
-    let mu = link.jet(eta)?.mu;
+    let mu = inverse_link_jet_for_inverse_link(link, eta)?.mu;
     let complement = inverse_link_complement_for_inverse_link(link, eta, mu);
     let derivatives: [f64; 5] = inverse_link_derivatives(link, eta)?;
     if mu.is_nan() || complement.is_nan() || derivatives.iter().any(|v| v.is_nan()) {
@@ -731,7 +731,7 @@ pub(crate) fn bernoulli_log_jet6_from_inverse_link_jet(
     eta: f64,
     side: BernoulliSide,
 ) -> Result<[f64; 6], EstimationError> {
-    let mu = link.jet(eta)?.mu;
+    let mu = inverse_link_jet_for_inverse_link(link, eta)?.mu;
     let probability = match side {
         BernoulliSide::Success => mu,
         BernoulliSide::Failure => -inverse_link_complement_for_inverse_link(link, eta, mu),
@@ -961,14 +961,6 @@ pub enum LinkParamPartials {
     BetaLogistic(BetaLogisticJetWithParamPartials),
 }
 
-/// Pointwise evaluation of an inverse link and, for a link with shape parameters, of
-/// its partials in them.
-pub trait InverseLinkKernel {
-    fn jet(&self, eta: f64) -> Result<InverseLinkJet, EstimationError>;
-
-    fn param_partials(&self, eta: f64) -> Result<Option<LinkParamPartials>, EstimationError>;
-}
-
 pub(crate) fn validate_mixturespec(spec: &MixtureLinkSpec) -> Result<(), String> {
     if spec.components.is_empty() {
         return Err("mixture link requires at least 1 component".to_string());
@@ -1070,37 +1062,6 @@ pub fn component_inverse_link_jet(component: LinkComponent, eta: f64) -> Inverse
     }
 }
 
-impl InverseLinkKernel for InverseLink {
-    fn jet(&self, eta: f64) -> Result<InverseLinkJet, EstimationError> {
-        match self {
-            InverseLink::Standard(link) => match standard_ladder_link_jet6(*link, eta) {
-                Some(jet) => jet.map(|[mu, d1, d2, d3]| InverseLinkJet { mu, d1, d2, d3 }),
-                None => Ok(component_inverse_link_jet(
-                    standard_component(*link).expect("a link off the ladder is a probability link"),
-                    eta,
-                )),
-            },
-            InverseLink::LatentCLogLog(state) => latent_cloglog_point_jet(state, eta),
-            InverseLink::BetaLogistic(state) => {
-                Ok(beta_logistic_inverse_link_jet(eta, state))
-            }
-            InverseLink::Mixture(state) => Ok(mixture_inverse_link_jet(state, eta)),
-        }
-    }
-
-    fn param_partials(&self, eta: f64) -> Result<Option<LinkParamPartials>, EstimationError> {
-        Ok(match self {
-            InverseLink::Standard(_) | InverseLink::LatentCLogLog(_) => None,
-            InverseLink::BetaLogistic(state) => Some(LinkParamPartials::BetaLogistic(
-                beta_logistic_inverse_link_jetwith_param_partials(eta, state),
-            )),
-            InverseLink::Mixture(state) => Some(LinkParamPartials::Mixture(
-                mixture_inverse_link_jetwith_rho_partials(state, eta),
-            )),
-        })
-    }
-}
-
 /// Central family-aware inverse-link jet dispatch.
 ///
 /// The standard log link is defined here only on the inclusive solver domain
@@ -1110,7 +1071,33 @@ pub fn inverse_link_jet_for_inverse_link(
     link: &InverseLink,
     eta: f64,
 ) -> Result<InverseLinkJet, EstimationError> {
-    link.jet(eta)
+    match link {
+        InverseLink::Standard(standard) => match standard_ladder_link_jet6(*standard, eta) {
+            Some(jet) => jet.map(|[mu, d1, d2, d3]| InverseLinkJet { mu, d1, d2, d3 }),
+            None => Ok(component_inverse_link_jet(
+                standard_component(*standard).expect("a link off the ladder is a probability link"),
+                eta,
+            )),
+        },
+        InverseLink::LatentCLogLog(state) => latent_cloglog_point_jet(state, eta),
+        InverseLink::BetaLogistic(state) => {
+            Ok(beta_logistic_inverse_link_jet(eta, state))
+        }
+        InverseLink::Mixture(state) => Ok(mixture_inverse_link_jet(state, eta)),
+    }
+}
+
+/// The jet's partials in the shape parameters of a link that has some.
+pub fn link_param_partials(link: &InverseLink, eta: f64) -> Option<LinkParamPartials> {
+    match link {
+        InverseLink::Standard(_) | InverseLink::LatentCLogLog(_) => None,
+        InverseLink::BetaLogistic(state) => Some(LinkParamPartials::BetaLogistic(
+            beta_logistic_inverse_link_jetwith_param_partials(eta, state),
+        )),
+        InverseLink::Mixture(state) => Some(LinkParamPartials::Mixture(
+            mixture_inverse_link_jetwith_rho_partials(state, eta),
+        )),
+    }
 }
 
 /// `(μ, μ′)` at `η`, the first two entries of the jet.
@@ -1124,7 +1111,7 @@ pub fn inverse_link_mu_d1_for_inverse_link(
         let [d1] = component_derivatives(component, eta);
         return Ok((component_mean(component, eta), d1));
     }
-    let jet = link.jet(eta)?;
+    let jet = inverse_link_jet_for_inverse_link(link, eta)?;
     Ok((jet.mu, jet.d1))
 }
 
@@ -1271,12 +1258,12 @@ pub fn inverse_link_pdffourth_derivative_for_inverse_link(
 pub fn inverse_link_pdfthird_derivative_param_partials(
     link: &InverseLink,
     eta: f64,
-) -> Result<Option<Vec<f64>>, EstimationError> {
+) -> Option<Vec<f64>> {
     match link {
-        InverseLink::Standard(_) | InverseLink::LatentCLogLog(_) => Ok(None),
+        InverseLink::Standard(_) | InverseLink::LatentCLogLog(_) => None,
         InverseLink::BetaLogistic(state) => {
             let [.., fourth] = beta_logistic_shape_towers(eta, state);
-            Ok(Some(fourth.g.to_vec()))
+            Some(fourth.g.to_vec())
         }
         InverseLink::Mixture(state) => {
             // `f‴ = Σ_j π_j f_j‴` with softmax weights, so a free logit moves it as
@@ -1291,11 +1278,11 @@ pub fn inverse_link_pdfthird_derivative_param_partials(
                 .zip(state.pi.iter())
                 .map(|(&third, &weight)| weight * third)
                 .sum();
-            Ok(Some(
+            Some(
                 (0..k.saturating_sub(1))
                     .map(|j| state.pi[j] * (component_third[j] - mixed_third))
                     .collect(),
-            ))
+            )
         }
     }
 }
@@ -1353,7 +1340,7 @@ pub fn inverse_link_jet_for_family_public(
     if let InverseLink::Standard(StandardLink::Log) = spec.link {
         return Ok(log_inverse_link_jet_exact(eta));
     }
-    spec.link.jet(eta)
+    inverse_link_jet_for_inverse_link(&spec.link, eta)
 }
 
 #[inline]
@@ -1674,7 +1661,7 @@ mod tests {
         let mut failures = Vec::new();
         for (link, h, top) in links {
             let ladder = |eta: f64| {
-                let mu = link.jet(eta).expect("a jet").mu;
+                let mu = inverse_link_jet_for_inverse_link(&link, eta).expect("a jet").mu;
                 let [d1, d2, d3, d4, d5, d6] =
                     inverse_link_derivatives::<6>(&link, eta).expect("derivatives");
                 [mu, d1, d2, d3, d4, d5, d6]
@@ -1685,7 +1672,7 @@ mod tests {
             let step = h / 10.0;
             for eta in [-2.3, -1.1, -0.2, 0.35, 0.6, 1.7] {
                 let (below, at, above) = (ladder(eta - h), ladder(eta), ladder(eta + h));
-                let jet = link.jet(eta).expect("a jet");
+                let jet = inverse_link_jet_for_inverse_link(&link, eta).expect("a jet");
                 let slopes = (1..=top).map(|k| (k, (above[k - 1] - below[k - 1]) / (2.0 * h), 1e-6));
                 let held = [(1, jet.d1, 1e-12), (2, jet.d2, 1e-12), (3, jet.d3, 1e-12)];
                 let [low, density, high] = [eta - step, eta, eta + step].map(log_density);
@@ -1736,24 +1723,22 @@ mod tests {
             ("mixture", &blend_at, vec![0.3, -0.6, 0.2]),
         ];
         let values = |link: &InverseLink, eta: f64| -> [f64; 5] {
-            let jet = link.jet(eta).expect("a jet");
+            let jet = inverse_link_jet_for_inverse_link(link, eta).expect("a jet");
             let fourth =
                 inverse_link_pdfthird_derivative_for_inverse_link(link, eta).expect("finite eta");
             [jet.mu, jet.d1, jet.d2, jet.d3, fourth]
         };
         let partials = |link: &InverseLink, eta: f64| -> (Vec<[f64; 5]>, [Array2<f64>; 2]) {
-            let (first, second) =
-                match link.param_partials(eta).expect("finite eta").expect("shape parameters") {
-                    LinkParamPartials::BetaLogistic(out) => (
-                        vec![out.djet_depsilon, out.djet_dlog_delta],
-                        [out.d2mu_dparams2, out.d2d1_dparams2],
-                    ),
-                    LinkParamPartials::Mixture(out) => {
-                        (out.djet_drho, [out.d2mu_drho2, out.d2d1_drho2])
-                    }
-                };
+            let (first, second) = match link_param_partials(link, eta).expect("shape parameters") {
+                LinkParamPartials::BetaLogistic(out) => (
+                    vec![out.djet_depsilon, out.djet_dlog_delta],
+                    [out.d2mu_dparams2, out.d2d1_dparams2],
+                ),
+                LinkParamPartials::Mixture(out) => {
+                    (out.djet_drho, [out.d2mu_drho2, out.d2d1_drho2])
+                }
+            };
             let fourth = inverse_link_pdfthird_derivative_param_partials(link, eta)
-                .expect("finite eta")
                 .expect("shape parameters");
             assert_eq!(first.len(), fourth.len());
             let first = first
@@ -1797,9 +1782,8 @@ mod tests {
             }
         }
         let probit = InverseLink::Standard(StandardLink::Probit);
-        assert!(probit.param_partials(0.3).expect("finite eta").is_none());
-        let third = inverse_link_pdfthird_derivative_param_partials(&probit, 0.3);
-        assert!(third.expect("finite eta").is_none());
+        assert!(link_param_partials(&probit, 0.3).is_none());
+        assert!(inverse_link_pdfthird_derivative_param_partials(&probit, 0.3).is_none());
     }
 
     /// With `z = e^{−η}` the derivatives of the logit are `z·P(z)/(1 + z)^{k+1}`. They keep
@@ -1899,7 +1883,7 @@ mod tests {
         let latent = gam_problem::types::LatentCLogLogState::new(0.5).expect("valid latent SD");
         let link = InverseLink::LatentCLogLog(latent);
         let both = |eta: f64| {
-            let mu = link.jet(eta).expect("a jet").mu;
+            let mu = inverse_link_jet_for_inverse_link(&link, eta).expect("a jet").mu;
             (mu, inverse_link_complement_for_inverse_link(&link, eta, mu))
         };
         let (mu, complement) = both(8.0);
@@ -1933,7 +1917,7 @@ mod tests {
             };
             for eta in etas {
                 let (below, at, above) = (weights(eta - h), weights(eta), weights(eta + h));
-                let jet = link.jet(eta).expect("a jet");
+                let jet = inverse_link_jet_for_inverse_link(&link, eta).expect("a jet");
                 let weight = jet.d1 * jet.d1 / (jet.mu * (1.0 - jet.mu));
                 assert!((at[0] / weight - 1.0).abs() < 1.0e-12, "{link:?} at {eta}");
                 for order in 1..5 {
@@ -2049,7 +2033,7 @@ mod tests {
         .expect("mixture state");
         let (eta, weight) = (40.0_f64, state.pi[0]);
         let link = InverseLink::Mixture(state);
-        let mu = link.jet(eta).expect("mixture jet").mu;
+        let mu = inverse_link_jet_for_inverse_link(&link, eta).expect("mixture jet").mu;
         assert_eq!(mu, 1.0);
         let tail = weight * (-eta).exp();
         let complement = inverse_link_complement_for_inverse_link(&link, eta, mu);

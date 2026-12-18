@@ -522,6 +522,47 @@ fn default_bspline_is_provisioned_and_the_loop_starts_it_at_its_pilot_3149() {
     }
 }
 
+/// A `k=` settles how many knots there are and leaves their places to the rows, unless the formula
+/// settles those too or there are more knots than values to put them between.
+#[test]
+fn a_given_size_leaves_the_places_of_the_knots_to_the_rows() {
+    use crate::basis::BSplineKnotPlacement::{Quantile, QuantileOrUniform};
+    use crate::smooth::{
+        AdaptiveResolution, adaptive_resolution_of, adaptive_resolution_support,
+        grows_with_the_rows, starting_resolution,
+    };
+    let ds = line(12);
+    for (options, placed) in [
+        ("k=8", Some(QuantileOrUniform)),
+        ("k=14", Some(QuantileOrUniform)),
+        ("k=15", None),
+        ("k=8, knot_placement=quantile", Some(Quantile)),
+        ("k=8, knot_placement=uniform", None),
+        ("k=8, domain=[-1, 20]", None),
+    ] {
+        let terms = build_formula(&format!("y ~ s(x, {options})"), &ds);
+        let basis = &terms.smooth_terms[0].basis;
+        let SmoothBasisSpec::BSpline1D { spec, .. } = basis else {
+            panic!("expected a 1-D B-spline");
+        };
+        let found = match &spec.knotspec {
+            BSplineKnotSpec::Automatic { placement, adaptive: false, .. } => Some(*placement),
+            BSplineKnotSpec::Generate { .. } => None,
+            other => panic!("{options}: {other:?}"),
+        };
+        assert_eq!(found, placed, "{options}");
+        assert!(!grows_with_the_rows(basis), "{options}");
+        let open = (placed == Some(QuantileOrUniform))
+            .then(|| AdaptiveResolution::InternalKnots(basis_size(spec) - spec.degree - 1));
+        let data = ds.values.view();
+        assert_eq!(adaptive_resolution_of(basis), open, "{options}");
+        assert_eq!(starting_resolution(basis, data, None), open, "{options}");
+        assert_eq!(adaptive_resolution_support(basis, data), open, "{options}");
+        let design = crate::smooth::build_term_collection_design(data, &terms).expect(options);
+        assert_eq!(design.design.ncols(), basis_size(spec), "{options}");
+    }
+}
+
 /// A row carrying `w` observations starts the loop where `w` replicated rows
 /// do, for a univariate spline and a tensor alike, so frequency weights and
 /// duplication reach the same basis; a zero-observation row counts for nothing.
@@ -2304,8 +2345,8 @@ fn domain_fixes_the_bspline_interval_independently_of_the_sample() {
         format!("{:?}", bspline_spec(&a, 0).knotspec),
         format!("{:?}", bspline_spec(&b, 0).knotspec)
     );
-    let a_default = build_formula("y ~ s(x, k=8)", &wide);
-    let b_default = build_formula("y ~ s(x, k=8)", &narrow);
+    let a_default = build_formula("y ~ s(x, k=8, knot_placement=uniform)", &wide);
+    let b_default = build_formula("y ~ s(x, k=8, knot_placement=uniform)", &narrow);
     assert_ne!(
         knot_span(bspline_spec(&a_default, 0)),
         knot_span(bspline_spec(&b_default, 0))
