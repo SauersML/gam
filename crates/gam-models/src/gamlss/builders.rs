@@ -4,6 +4,7 @@
 // resolve through the parent namespace.
 use super::*;
 use crate::fit_orchestration::FitFailure;
+use crate::inference::model::SavedLinkWiggleRuntime;
 use gam_problem::FailureCategory;
 
 pub(crate) const LINK_WIGGLE_GAUGE_PRIORITY: u8 = 80;
@@ -331,12 +332,6 @@ pub struct BlockwiseTermFitResult {
     pub noise_design: TermCollectionDesign,
 }
 
-pub(crate) struct BlockwiseTermWiggleFitResult {
-    pub fit: BlockwiseTermFitResult,
-    pub wiggle_knots: Array1<f64>,
-    pub wiggle_degree: usize,
-}
-
 pub(crate) struct BinomialMeanWiggleTermFitResult {
     pub fit: UnifiedFitResult,
     /// [`BinomialMeanWiggleFamily::index_rows`] at the fit.
@@ -481,16 +476,12 @@ impl BlockwiseTermFitResult {
 
 pub struct BinomialLocationScaleFitResult {
     pub fit: BlockwiseTermFitResult,
-    pub wiggle_knots: Option<Array1<f64>>,
-    pub wiggle_degree: Option<usize>,
-    pub beta_link_wiggle: Option<Vec<f64>>,
+    pub wiggle: Option<SavedLinkWiggleRuntime>,
 }
 
 pub struct GaussianLocationScaleFitResult {
     pub fit: BlockwiseTermFitResult,
-    pub wiggle_knots: Option<Array1<f64>>,
-    pub wiggle_degree: Option<usize>,
-    pub beta_link_wiggle: Option<Vec<f64>>,
+    pub wiggle: Option<SavedLinkWiggleRuntime>,
     /// Response standardization factor applied internally during fitting.
     ///
     /// The Gaussian location-scale path fits on `y / response_scale`. The
@@ -1119,16 +1110,13 @@ pub(crate) fn fit_gaussian_location_scale_terms_with_selected_wiggle(
     wiggle: SelectedWiggleBasis,
     options: &BlockwiseFitOptions,
     kappa_options: &SpatialLengthScaleOptimizationOptions,
-) -> Result<BlockwiseTermWiggleFitResult, FitFailure> {
+) -> Result<BlockwiseTermFitResult, FitFailure> {
     let context = "fit_gaussian_location_scale_terms_with_selected_wiggle";
     let start = LocationScaleNestedStart::from_pilot(pilot)?;
     validate_selected_wiggle(spec.y.len(), &wiggle, context).map_err(input_failure)?;
     let sigma_floor = gaussian_sigma_floor(data, &spec, context)?;
-    let (wiggle_knots, wiggle_degree) = (wiggle.knots.clone(), wiggle.degree);
     let likelihood = GaussianLocationScaleWiggle { sigma_floor, wiggle };
-    let fit =
-        fit_location_scale_terms(data, spec, likelihood, Some(start), options, kappa_options)?;
-    Ok(BlockwiseTermWiggleFitResult { fit, wiggle_knots, wiggle_degree })
+    fit_location_scale_terms(data, spec, likelihood, Some(start), options, kappa_options)
 }
 
 /// Pin the exact likelihood gauge of the binomial location-scale predictor in
@@ -1206,7 +1194,7 @@ pub(crate) fn fit_binomial_location_scale_terms_with_selected_wiggle(
     wiggle: SelectedWiggleBasis,
     options: &BlockwiseFitOptions,
     kappa_options: &SpatialLengthScaleOptimizationOptions,
-) -> Result<BlockwiseTermWiggleFitResult, FitFailure> {
+) -> Result<BlockwiseTermFitResult, FitFailure> {
     let context = "fit_binomial_location_scale_terms_with_selected_wiggle";
     gam_terms::inference::formula_dsl::require_binomial_inverse_link_supports_joint_wiggle(
         &link_kind,
@@ -1215,10 +1203,8 @@ pub(crate) fn fit_binomial_location_scale_terms_with_selected_wiggle(
     .map_err(input_failure)?;
     validate_selected_wiggle(spec.y.len(), &wiggle, context).map_err(input_failure)?;
     let spec = binomial_terms(data, spec, context)?;
-    let (wiggle_knots, wiggle_degree) = (wiggle.knots.clone(), wiggle.degree);
     let likelihood = BinomialLocationScaleWiggle { link_kind, wiggle };
-    let fit = fit_location_scale_terms(data, spec, likelihood, None, options, kappa_options)?;
-    Ok(BlockwiseTermWiggleFitResult { fit, wiggle_knots, wiggle_degree })
+    fit_location_scale_terms(data, spec, likelihood, None, options, kappa_options)
 }
 
 pub(crate) fn select_binomial_mean_link_wiggle_basis_from_pilot(

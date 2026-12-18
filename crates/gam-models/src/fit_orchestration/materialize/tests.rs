@@ -1330,9 +1330,7 @@ fn gaussian_location_scale_raw_remap_representations_agree_1561() {
     );
     let wrap = |fit| GaussianLocationScaleFitResult {
         fit,
-        wiggle_knots: None,
-        wiggle_degree: None,
-        beta_link_wiggle: None,
+        wiggle: None,
         response_scale: 1.0,
         sigma_floor,
     };
@@ -1719,7 +1717,7 @@ fn gaussian_location_scale_wiggle_face_criterion_gradient_matches_central_differ
     // The published coefficients are the truncated posterior's mean (gam#2921),
     // which is strictly inside the cone; the face the criterion prices is the
     // mode's, which the constrained-posterior geometry keeps (gam#3228).
-    let published = &solved.fit.fit.block_states[2].beta;
+    let published = &solved.fit.block_states[2].beta;
     let wiggle_width = published.len();
     let bound = 1.0e-10;
     assert!(
@@ -1727,7 +1725,6 @@ fn gaussian_location_scale_wiggle_face_criterion_gradient_matches_central_differ
         "the published wiggle leaves its nonnegative cone: {published:?}"
     );
     let mode = &solved
-        .fit
         .fit
         .geometry
         .as_ref()
@@ -1741,7 +1738,7 @@ fn gaussian_location_scale_wiggle_face_criterion_gradient_matches_central_differ
         "the fixture must land on a proper face: {pinned_at_optimum} of {wiggle_width} wiggle \
          coefficients pinned ({wiggle:?})"
     );
-    let optimum = solved.fit.fit.log_lambdas.clone();
+    let optimum = solved.fit.log_lambdas.clone();
 
     type Grade = (&'static str, usize, f64, f64, f64, bool);
     let captured: Arc<Mutex<Option<Result<Vec<Grade>, String>>>> = Arc::new(Mutex::new(None));

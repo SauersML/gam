@@ -1,4 +1,5 @@
 use super::*;
+use crate::inference::model::SavedLinkWiggleRuntime;
 use gam_problem::LikelihoodScaleMetadata;
 use gam_solve::estimate::reml::reml_outer_engine::penalty_matrix_root;
 use gam_terms::inference::smooth_score_test::{
@@ -684,58 +685,52 @@ fn require_location_scale_covariance_or_decline(
     ))
 }
 
-/// A location-scale fit, with its link wiggle where one was asked for.
-struct FittedLocationScale {
-    fit: BlockwiseTermFitResult,
-    wiggle_knots: Option<Array1<f64>>,
-    wiggle_degree: Option<usize>,
-    beta_link_wiggle: Option<Vec<f64>>,
-}
-
-/// Fits a location-scale model. With a link wiggle, the plain fit is the pilot that selects the
-/// wiggle's basis, and `refit` fits the full model on it.
+/// Fits a location-scale model. With a link wiggle, the plain fit is the pilot on whose index
+/// `select` lays the wiggle's basis, and `refit` fits the full model on it.
 ///
 /// The published fit carries its joint posterior covariance, which the pilot has no use for: a
 /// binomial prediction integrates the nonlinear map of its two predictors over it, a Gaussian one
 /// needs it for the uncertainty of the scale, and a wiggle bends the response of either.
-fn fit_location_scale_with_optional_wiggle<S: Clone>(
-    spec: S,
+fn fit_location_scale_with_optional_wiggle(
+    spec: LocationScaleTermSpec,
     wiggle: Option<LinkWiggleFormulaSpec>,
     options: &BlockwiseFitOptions,
-    fit: impl Fn(S, &BlockwiseFitOptions) -> Result<BlockwiseTermFitResult, FitFailure>,
-    refit: impl FnOnce(
-        S,
-        &BlockwiseTermFitResult,
-        &LinkWiggleFormulaSpec,
+    fit: impl Fn(
+        LocationScaleTermSpec,
         &BlockwiseFitOptions,
-    ) -> Result<BlockwiseTermWiggleFitResult, FitFailure>,
-) -> Result<FittedLocationScale, FitFailure> {
+    ) -> Result<BlockwiseTermFitResult, FitFailure>,
+    select: impl FnOnce(
+        &BlockwiseTermFitResult,
+        &WiggleBlockConfig,
+        &[usize],
+    ) -> Result<SelectedWiggleBasis, FitFailure>,
+    refit: impl FnOnce(
+        LocationScaleTermSpec,
+        &BlockwiseTermFitResult,
+        SelectedWiggleBasis,
+        &BlockwiseFitOptions,
+    ) -> Result<BlockwiseTermFitResult, FitFailure>,
+) -> Result<(BlockwiseTermFitResult, Option<SavedLinkWiggleRuntime>), FitFailure> {
     let mut published = options.clone();
     published.compute_covariance = true;
     let Some(wiggle) = wiggle else {
         let fit = fit(spec, &published)?;
         require_location_scale_covariance_or_decline(&fit.fit, "plain location-scale fit")?;
-        return Ok(FittedLocationScale {
-            fit,
-            wiggle_knots: None,
-            wiggle_degree: None,
-            beta_link_wiggle: None,
-        });
+        return Ok((fit, None));
     };
     let pilot = fit(spec.clone(), options)?;
-    let solved = refit(spec, &pilot, &wiggle, &published)?;
-    require_location_scale_covariance_or_decline(
-        &solved.fit.fit,
-        "location-scale link-wiggle fit",
-    )?;
+    let basis = select(&pilot, &WiggleBlockConfig::from(&wiggle), &wiggle.penalty_orders)?;
+    let (knots, degree) = (basis.knots.to_vec(), basis.degree);
+    let fit = refit(spec, &pilot, basis, &published)?;
+    require_location_scale_covariance_or_decline(&fit.fit, "location-scale link-wiggle fit")?;
     // The wiggle is the third block, after the location and the log scale.
-    let wiggle_block = solved.fit.fit.block_states.get(2);
-    Ok(FittedLocationScale {
-        beta_link_wiggle: wiggle_block.map(|block| block.beta.to_vec()),
-        fit: solved.fit,
-        wiggle_knots: Some(solved.wiggle_knots),
-        wiggle_degree: Some(solved.wiggle_degree),
-    })
+    let Some(block) = fit.fit.block_states.get(2) else {
+        return Err(crate::gamlss::assembly_failure(
+            "a location-scale link-wiggle fit has no wiggle block".to_string(),
+        ));
+    };
+    let beta = block.beta.to_vec();
+    Ok((fit, Some(SavedLinkWiggleRuntime { knots, degree, beta, centred: false })))
 }
 
 /// Population standard deviation of a response column (divided by `n`): the factor by which a
@@ -874,11 +869,8 @@ pub(crate) fn rescale_gaussian_location_scale_to_raw_with_units(
         start += block.beta.len();
     }
     // The link wiggle bends the mean, so its knots are in the units of the response.
-    if let Some(knots) = result.wiggle_knots.as_mut() {
-        knots.mapv_inplace(|v| v * s);
-    }
-    if let Some(beta) = result.beta_link_wiggle.as_mut() {
-        beta.iter_mut().for_each(|value| *value *= s);
+    if let Some(wiggle) = result.wiggle.as_mut() {
+        wiggle.knots.iter_mut().chain(&mut wiggle.beta).for_each(|value| *value *= s);
     }
     if let Some(cov) = result.fit.fit.covariance_conditional.as_mut() {
         rescale_covariance_coordinates(cov, &row_factors);
@@ -994,7 +986,6 @@ fn publish_raw_gaussian_location_scale_predictors(
     result: &mut GaussianLocationScaleFitResult,
     raw_offsets: &GaussianLocationScaleRawOffsets,
 ) -> Result<(), String> {
-    use crate::inference::model::SavedLinkWiggleRuntime;
     use gam_problem::BlockRole;
 
     let blocks = &result.fit.fit.blocks;
@@ -1020,24 +1011,11 @@ fn publish_raw_gaussian_location_scale_predictors(
     let wiggle_share = match wiggle {
         None => None,
         Some(index) => {
-            let (Some(knots), Some(degree), Some(beta)) = (
-                result.wiggle_knots.as_ref(),
-                result.wiggle_degree,
-                result.beta_link_wiggle.as_ref(),
-            ) else {
-                return Err(
-                    "gaussian location-scale raw remap: a link-wiggle block without its knots, \
-                     degree and coefficients"
-                        .to_string(),
-                );
+            let Some(wiggle) = result.wiggle.as_ref() else {
+                return Err("gaussian location-scale raw remap: a link-wiggle block without its basis"
+                    .to_string());
             };
-            let runtime = SavedLinkWiggleRuntime {
-                knots: knots.to_vec(),
-                degree,
-                beta: beta.clone(),
-                centred: false,
-            };
-            let share = runtime
+            let share = wiggle
                 .contribution(&eta_location)
                 .map_err(|error| format!("gaussian location-scale raw remap: {error}"))?;
             Some((index, share))
@@ -1112,17 +1090,13 @@ pub(crate) fn fit_gaussian_location_scale_model(
     )
     .map_err(crate::gamlss::input_failure)?;
     let (data, kappa_options) = (request.data, request.kappa_options);
-    let fitted = fit_location_scale_with_optional_wiggle(
+    let (fit, wiggle) = fit_location_scale_with_optional_wiggle(
         request.spec,
         request.wiggle,
         &request.options,
         |spec, options| fit_gaussian_location_scale_terms(data, spec, options, &kappa_options),
-        |spec, pilot, wiggle, options| {
-            let basis = select_gaussian_location_scale_link_wiggle_basis_from_pilot(
-                pilot,
-                &WiggleBlockConfig::from(wiggle),
-                &wiggle.penalty_orders,
-            )?;
+        select_gaussian_location_scale_link_wiggle_basis_from_pilot,
+        |spec, pilot, basis, options| {
             fit_gaussian_location_scale_terms_with_selected_wiggle(
                 data,
                 spec,
@@ -1134,10 +1108,8 @@ pub(crate) fn fit_gaussian_location_scale_model(
         },
     )?;
     let mut result = GaussianLocationScaleFitResult {
-        fit: fitted.fit,
-        wiggle_knots: fitted.wiggle_knots,
-        wiggle_degree: fitted.wiggle_degree,
-        beta_link_wiggle: fitted.beta_link_wiggle,
+        fit,
+        wiggle,
         // Still in standardized units; the remap below sets the factor it applies.
         response_scale: 1.0,
         sigma_floor,
@@ -1272,19 +1244,15 @@ pub(crate) fn fit_binomial_location_scale_model(
     }
     let (data, kappa_options) = (request.data, request.kappa_options);
     let link = request.link_kind;
-    let fitted = fit_location_scale_with_optional_wiggle(
+    let (fit, wiggle) = fit_location_scale_with_optional_wiggle(
         request.spec,
         request.wiggle,
         &request.options,
         |spec, options| {
             fit_binomial_location_scale_terms(data, spec, link.clone(), options, &kappa_options)
         },
-        |spec, pilot, wiggle, options| {
-            let basis = select_binomial_location_scale_link_wiggle_basis_from_pilot(
-                pilot,
-                &WiggleBlockConfig::from(wiggle),
-                &wiggle.penalty_orders,
-            )?;
+        select_binomial_location_scale_link_wiggle_basis_from_pilot,
+        |spec, _, basis, options| {
             fit_binomial_location_scale_terms_with_selected_wiggle(
                 data,
                 spec,
@@ -1295,12 +1263,7 @@ pub(crate) fn fit_binomial_location_scale_model(
             )
         },
     )?;
-    Ok(BinomialLocationScaleFitResult {
-        fit: fitted.fit,
-        wiggle_knots: fitted.wiggle_knots,
-        wiggle_degree: fitted.wiggle_degree,
-        beta_link_wiggle: fitted.beta_link_wiggle,
-    })
+    Ok(BinomialLocationScaleFitResult { fit, wiggle })
 }
 
 /// Penalized effective degrees of freedom of a survival transformation fit, `p − Σ_k λ_k·tr(H⁻¹

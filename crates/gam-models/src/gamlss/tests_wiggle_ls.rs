@@ -1387,8 +1387,7 @@ pub(crate) fn binomial_location_scalewiggle_termswith_matern_spatial_blocks_fit_
         &spatial_fit_smoke_options(),
         &SpatialLengthScaleOptimizationOptions::default(),
     )
-    .expect("binomial location-scale wiggle spatial fit")
-    .fit;
+    .expect("binomial location-scale wiggle spatial fit");
     assert!(fit.fit.penalized_objective().is_some_and(f64::is_finite));
     assert_eq!(fit.fit.block_states.len(), 3);
 }
@@ -1452,7 +1451,6 @@ pub(crate) fn binomial_location_scalewiggle_optimum_is_budget_independent_2647()
             )
         });
         fit.fit
-            .fit
             .penalized_objective()
             .expect("a converged fit must carry a penalized objective")
     };

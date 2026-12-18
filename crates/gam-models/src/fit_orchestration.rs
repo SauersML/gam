@@ -15,9 +15,8 @@ use crate::bms::{
 };
 
 use crate::gamlss::{
-    BinomialLocationScaleFitResult, BlockwiseTermFitResult, BlockwiseTermWiggleFitResult,
-    DispersionFamilyKind, GaussianLocationScaleFitResult, LocationScaleTermSpec,
-    fit_binomial_location_scale_terms,
+    BinomialLocationScaleFitResult, BlockwiseTermFitResult, DispersionFamilyKind,
+    GaussianLocationScaleFitResult, LocationScaleTermSpec, fit_binomial_location_scale_terms,
     fit_binomial_location_scale_terms_with_selected_wiggle,
     fit_binomial_mean_wiggle_terms_with_selected_basis, fit_dispersion_glm_location_scale_terms,
     fit_gaussian_location_scale_terms, fit_gaussian_location_scale_terms_with_selected_wiggle,
@@ -50,7 +49,7 @@ use crate::transformation_normal::{
     fit_transformation_normal,
 };
 
-use crate::wiggle::{WiggleBlockConfig, WigglePenaltyMetadata};
+use crate::wiggle::{SelectedWiggleBasis, WiggleBlockConfig, WigglePenaltyMetadata};
 
 use gam_data::ColumnKindTag;
 
