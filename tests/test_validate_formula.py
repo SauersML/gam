@@ -55,6 +55,20 @@ def test_the_description_is_that_of_the_fitted_model(
     assert found.model_class == model.model_class
 
 
+def test_a_frailty_is_described() -> None:
+    found = gamfit.validate_formula(
+        _data(),
+        "Surv(time, died) ~ x",
+        survival_likelihood="latent",
+        baseline_target="weibull",
+        baseline_shape=1.5,
+        baseline_scale=1.3,
+        frailty_kind="hazard-multiplier",
+        hazard_loading="full",
+    )
+    assert found.model_class == "latent survival"
+
+
 # The operators of R (#219).
 @pytest.mark.parametrize(
     ("short", "long"),

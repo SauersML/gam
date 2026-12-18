@@ -14,32 +14,14 @@
 from __future__ import annotations
 
 import json
-import os
-import shutil
 import subprocess
 
-import pytest
-
-np = pytest.importorskip("numpy")
-pytest.importorskip("gamfit._rust")
+import numpy as np
 
 import gamfit
 
 PLAIN = "penalized likelihood"
 JEFFREYS = "penalized likelihood with Jeffreys prior"
-
-
-def _gam_bin() -> str:
-    candidates = [
-        os.environ.get("GAM_BIN"),
-        "target/release/gam",
-        "target/debug/gam",
-        shutil.which("gam"),
-    ]
-    for candidate in candidates:
-        if candidate and os.path.exists(candidate):
-            return candidate
-    pytest.skip("gam binary not built")
 
 
 def _estimator_line(text: str) -> str:
@@ -71,7 +53,9 @@ def test_non_separated_binomial_rep21_keeps_plain_penalized_likelihood() -> None
     assert f"estimator={PLAIN!r}" in repr(model)
 
 
-def test_separated_fit_names_its_estimator_identically_everywhere(tmp_path) -> None:
+def test_separated_fit_names_its_estimator_identically_everywhere(
+    tmp_path, gam_program
+) -> None:
     model = gamfit.fit(_separated(), "y ~ x", family="binomial")
     estimator = model.summary().convergence["estimator"]
     assert estimator["name"] == JEFFREYS, estimator
@@ -84,7 +68,7 @@ def test_separated_fit_names_its_estimator_identically_everywhere(tmp_path) -> N
     path = tmp_path / "separated.gam.json"
     model.save(path)
     cli = subprocess.run(
-        [_gam_bin(), "summary", str(path)], check=True, capture_output=True, text=True
+        [gam_program, "summary", str(path)], check=True, capture_output=True, text=True
     )
     assert _estimator_line(cli.stdout) == python_line
 

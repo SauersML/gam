@@ -6,6 +6,7 @@ import re
 import subprocess
 
 import numpy as np
+import pandas as pd
 import pytest
 
 import gamfit
@@ -87,6 +88,20 @@ def test_the_page_of_a_fit_has_the_numbers_of_its_summary(data, tmp_path):
             ("Observations", 400.0),
         ):
             assert printed(label) == pytest.approx(value, rel=5e-4, abs=5e-4), (formula, label)
+
+
+def test_the_program_writes_the_same_page(data, model, tmp_path, gam_program):
+    rows, saved, page = (tmp_path / name for name in ("rows.csv", "model.gam", "page.html"))
+    table = pd.DataFrame(data)
+    table.to_csv(rows, index=False)
+    model.save(saved)
+    subprocess.run([gam_program, "report", str(saved), str(rows), str(page)], check=True)
+    own = model.report(data=table)
+    assert "&lt;in-memory&gt;" in own
+    assert own.replace("&lt;in-memory&gt;", str(saved)) == page.read_text()
+    # Without the rows the page still has what the fit recorded.
+    for text in (own, model.report()):
+        assert "Smoothing parameters" in text and model.summary().model_class in text
 
 
 def test_a_gaussian_summary_follows_from_the_fitted_values(data, model):
