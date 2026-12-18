@@ -1,89 +1,37 @@
 use super::*;
 pub use gam_problem::PenaltyCoordinate;
 
-/// Exact pseudo-logdeterminant log|S|₊ and its derivatives with respect to ρ.
+/// `log|S|₊` and its derivatives in ρ, for `S(ρ) = Σ_k A_k` with `A_k = exp(ρ_k)·S_k` and
+/// `S_k ⪰ 0`.
 ///
-/// # Exact pseudo-logdet on the positive eigenspace
+/// The null space of `S` is the intersection of those of the `S_k` and doesn't depend on ρ. So no
+/// eigenvalue crosses zero, and the sum of the logarithms of the positive ones is smooth. With the
+/// pseudo-inverse `S⁺`:
 ///
-/// For S(ρ) = Σ exp(ρ_k) S_k with S_k ⪰ 0, the nullspace
-/// N(S) = ∩_k N(S_k) is structurally fixed (independent of ρ).
-/// No eigenvalue of S crosses zero during optimization, so the
-/// pseudo-logdet L = Σ_{σ_i > 0} log σ_i is C∞ in ρ.
-///
-/// ## Computation
-///
-/// Eigendecompose S, identify positive eigenvalues σ_i > ε (where ε is a
-/// relative threshold for numerical zero detection), then:
-///
-///   L(S)     = Σ_{positive} log σ_i
-///   ∂_k L    = tr(S⁺ A_k)            where A_k = λ_k S_k
-///   ∂²_kl L  = δ_{kl} ∂_k L − tr(S⁺ A_l S⁺ A_k)
-///
-/// S⁺ is the Moore-Penrose pseudoinverse restricted to the positive
-/// eigenspace. These are the exact derivatives of L — no δ-regularization,
-/// no nullity metadata, no chain-rule inconsistencies.
+///   ∂_k L   = tr(S⁺ A_k)
+///   ∂²_kl L = δ_kl ∂_k L − tr(S⁺ A_l S⁺ A_k)
 #[derive(Clone, Debug)]
 pub struct PenaltyLogdetDerivs {
-    /// L(S) = log|S|₊ — the exact pseudo-logdeterminant on the positive eigenspace.
-    ///
-    /// L(S) = Σ_{σ_i > ε} log σ_i, where ε is a relative threshold that
-    /// identifies the structural nullspace directly from the eigenspectrum.
+    /// `L = log|S|₊`.
     pub value: f64,
     /// How far rounding can have moved `value`, to first order.
     pub value_error: f64,
-    /// ∂/∂ρₖ L(S) — first derivatives (one per smoothing parameter).
-    ///
-    /// ∂_k L = tr(S⁺ Aₖ) where Aₖ = λₖ Sₖ and S⁺ is the pseudoinverse
-    /// restricted to the positive eigenspace.
+    /// `∂L/∂ρ_k`.
     pub first: Array1<f64>,
-    /// ∂²/(∂ρₖ∂ρₗ) L(S) — second derivatives (for outer Hessian).
-    ///
-    /// ∂²_kl L = δ_{kl} ∂_k L − λₖ λₗ tr(S⁺ Sₖ S⁺ Sₗ).
+    /// `∂²L/∂ρ_k∂ρ_l`.
     pub second: Option<Array2<f64>>,
 }
 
-/// Unified representation of a single smoothing-parameter penalty coordinate.
-///
 
-// PenaltyLogdetEigenspace, build_penalty_logdet_eigenspace,
-// scaled_penalty_logdet_nullspace_leakage, and frobenius_inner_same_shape
-// have been replaced by the canonical PenaltyPseudologdet in
-// super::super::penalty_logdet. All callers now use that module directly.
 
-/// Reduced trace kernel `K = U · M · Uᵀ` for pseudo-logdet REML/LAML
-/// criteria: an orthonormal column basis `u_s` (p × r) plus the r × r
-/// symmetric reduced kernel `h_proj_inverse`, with `tr(K · A)` evaluated as
-/// `tr(M · Uᵀ A U)` so contractions run on the r-dimensional subspace.
+/// The kernel `K = U·diag(1/σ)·Uᵀ` that differentiates `log|H|₊`: `u_s` holds the eigenvectors of
+/// the penalized Hessian that are kept, `h_proj_inverse` the inverse of their eigenvalues.
 ///
-/// Two producers install it, with different (documented) exactness domains:
-///
-/// 1. **Intrinsic spectral form (#901,
-///    `intrinsic_hessian_pseudo_logdet_parts_from_eigensystem`, read by post-fit
-///    inference on H's identified subspace):** `u_s = U_H`, the kept
-///    eigenvectors of the penalized Hessian `H_pen`, and `h_proj_inverse =
-///    diag(1/σ_a)`. Then `K = H_pen⁺` exactly, and `tr(K · Ḣ)` is the exact
-///    first derivative of the cost's `log|H_pen|₊` along **every** drift
-///    direction — penalty-supported or not, moving-subspace ψ drifts
-///    included — because on a constant-rank stratum first-order eigenvector
-///    motion cancels out of the pseudo-logdet derivative. This object can be
-///    traced against the GLM IFT correction `D_β H[v] = X' diag(c ⊙ X v) X`
-///    (which leaks onto `null(S)` via the intercept column) without error.
-///
-/// 2. **Range(Sλ) Schur block (#752):** `u_s` spans `range(Sλ)` and `h_proj_inverse =
-///    U_Sᵀ (H+Sλ)⁺ U_S`. For penalty-supported `A` (`A = ∂Sλ/∂ρ`), the
-///    identity `U_S U_Sᵀ A U_S U_Sᵀ = A` gives `tr(K · A) = tr((H+Sλ)⁺ A) =
-///    d log|H+Sλ|₊/dρ` — exact for the ρ family. It is **not** exact for
-///    drifts with `null(Sλ)` support (GLM cubic corrections, ψ basis
-///    drifts); paths that carry such drifts must install form 1.
-///
-/// Historically this struct carried a third reading — `(U_Sᵀ H U_S)⁻¹`, the
-/// plain projected inverse paired with the projected cost `log|U_Sᵀ H U_S|₊`.
-/// That object is WRONG as a REML determinant term: splitting `H` over
-/// `range(S) ⊕ ker(S)` as `[[A,B],[Bᵀ,C]]`, the projected logdet is
-/// `log det A`, dropping the θ-dependent Schur curvature
-/// `log det(C − BᵀA⁻¹B)` of the likelihood-identified, penalty-null block
-/// (sign-flipped ρ-gradients, ~1e5 ψ blow-ups vs FD — #901). No producer
-/// builds it anymore.
+/// `K` is `H⁺`, so `tr(K·Ḣ)` is the derivative along every direction, also one that the penalties
+/// don't span, such as the movement of the weights or of a basis: as long as the rank stays, the
+/// turning of the eigenvectors cancels to first order. The inverse on the penalties' range alone,
+/// `(UᵀHU)⁻¹`, would be the kernel of another determinant. It lacks the curvature of the
+/// coefficients that only the likelihood identifies, and gave gradients of the wrong sign (#901).
 #[derive(Clone, Debug)]
 pub struct PenaltySubspaceTrace {
     pub u_s: Array2<f64>,
@@ -97,13 +45,10 @@ pub struct PenaltySubspaceTrace {
     pub dropped_basis: Array2<f64>,
     pub dropped_eigenvalues: Array1<f64>,
     /// The scalar that, added to the operator's own `logdet()`, gives the pseudo-log-determinant
-    /// this kernel is the derivative kernel of (#2765).
+    /// this kernel differentiates (#2765).
     ///
-    /// It lives here and not in `InnerSolution::hessian_logdet_correction`, which is a uniform
-    /// rescale `−p·log s` and nothing else. Value and kernel come from one decomposition, and a
-    /// caller that drops the kernel must drop the correction with it: a value that keeps a term
-    /// varying with θ, without a kernel to differentiate it, makes the outer gradient wrong by that
-    /// term's derivative.
+    /// Both come from one decomposition, and whoever drops the kernel has to drop this too: a value
+    /// that keeps a term which varies with θ, without its derivative, has a wrong gradient.
     pub logdet_correction: f64,
 }
 
@@ -208,13 +153,7 @@ impl PenaltySubspaceTrace {
         )
     }
 
-    /// Reduce a p × p matrix `A` to its r × r projection `U_Sᵀ · A · U_S`.
-    ///
-    /// Exposed so callers that need the same reduced matrix for both the
-    /// single-trace `tr(K · A)` and the cross-trace `tr(K · A · K · B)`
-    /// can avoid repeating the p × p · p × r matmuls.  Routes through
-    /// faer's parallel SIMD GEMM (`fast_atb` / `fast_ab`) so the p-large
-    /// contraction axis amortizes across all cores.
+    /// `UᵀAU`, which serves both `tr(K·A)` and `tr(K·A·K·B)`.
     pub fn reduce(&self, a: &Array2<f64>) -> Array2<f64> {
         let u_s_t_a = gam_linalg::faer_ndarray::fast_atb(&self.u_s, a);
         gam_linalg::faer_ndarray::fast_ab(&u_s_t_a, &self.u_s)
@@ -233,11 +172,7 @@ impl PenaltySubspaceTrace {
         dense::trace_product(&left, &right)
     }
 
-    /// Reduce a `HyperOperator` `A` to its `r × r` projection
-    /// `U_Sᵀ · A · U_S` without materializing the dense `p × p` block.
-    /// Uses `A.mul_mat(U_S)` so an Hv-only operator is probed in `r` matvecs
-    /// (each `O(work_of_A)`), then a single `r × p × r` reduction routed
-    /// through faer's parallel SIMD GEMM (`fast_atb`).
+    /// `UᵀAU` of an operator, from its products with `U`.
     pub(crate) fn reduce_operator<O>(&self, a: &O) -> Array2<f64>
     where
         O: HyperOperator + ?Sized,
@@ -245,9 +180,7 @@ impl PenaltySubspaceTrace {
         a.projected_matrix(&self.u_s)
     }
 
-    /// `tr(K · A)` for `A` exposed only as a `HyperOperator`.  Mirrors
-    /// [`Self::trace_projected_logdet`] without forcing dense materialization
-    /// of `A`.
+    /// `tr(K·A)` of an operator.
     pub(crate) fn trace_operator<O>(&self, a: &O) -> f64
     where
         O: HyperOperator + ?Sized,
@@ -255,14 +188,8 @@ impl PenaltySubspaceTrace {
         self.trace_projected_logdet_reduced(&self.reduce_operator(a))
     }
 
-    /// Projected leverage `h^{G,proj}_i = Xᵢᵀ · K · Xᵢ` for every row of `x`.
-    ///
-    /// Computed in bulk as `Z = X · U_S` (`n × r`) then
-    /// `h^{G,proj}_i = (Z H_proj⁻¹ Zᵀ)_{ii} = Σ_{a,b} Z_{ia} (H_proj⁻¹)_{ab} Z_{ib}`,
-    /// total cost `O(n · p · r + n · r²)` — strictly cheaper than `n` calls
-    /// to `Self::apply` because the `n × p · p × r` GEMM streams the
-    /// `p`-axis once.  Streams `X` through `try_row_chunk` so operator-backed
-    /// (Lazy) designs at large scale never densify the full `(n × p)` block.
+    /// `xᵢᵀ·K·xᵢ` for every row of `x`, read in chunks, so that a design that is an operator is
+    /// never formed as a whole.
     pub(crate) fn xt_projected_kernel_x_diagonal(&self, x: &DesignMatrix) -> Array1<f64> {
         let p = x.ncols();
         let r = self.u_s.ncols();
@@ -379,20 +306,16 @@ pub fn inner_mode_third_derivative(
     Ok((-direction.dot(&image), completion))
 }
 
-/// The inner mode's Laplace validity along its softest direction ([`InnerModeFold`], gam#2765,
-/// gam#979). `span` is what the mode response inverts; `curvature_scale` is the uniform scale that
-/// operator and `third_along` both carry (`InnerSolution::rho_curvature_scale`); `third_along(v)`
-/// returns `vᵀ D_β M[v] v` at that scale for a unit `v`. The softest eigenpair is the smallest
-/// signed eigenvalue, so a span that is not positive definite is refused by the rounding band
-/// before any derivative is priced.
+/// Whether Laplace's formula holds at the inner mode along its softest direction
+/// ([`InnerModeFold`], #2765, #979). `span` is what the mode's response inverts, `curvature_scale`
+/// the scale that it and `third_along` carry (`InnerSolution::rho_curvature_scale`), and
+/// `third_along(v)` is `vᵀ D_β M[v] v` at that scale for a unit `v`. The softest eigenpair has the
+/// smallest signed eigenvalue, so a span that isn't positive definite is refused by its rounding
+/// band.
 ///
-/// The verdict reads `σ` against the band alone. `t₃` and its cubic share are priced only when
-/// `third_along` is given, and only above the band: below it the trial is refused before any
-/// derivative is spent. The unified evaluator supplies it since gam#3173, because an evaluation's
-/// record now has a consumer — the start past the saddle that
-/// [`InnerModeFold::saddle_crossing_displacement`] names — and `t₃` is what places that saddle.
-/// The softest eigenVECTOR is carried on every record, priced or not: the grading holds it
-/// already, and it is what the record is measured along.
+/// The verdict reads `σ` against that band alone. The third derivative `t₃` is only computed above
+/// it, and only if `third_along` is given. It places the saddle, beyond which another start is
+/// tried ([`InnerModeFold::saddle_crossing_displacement`], #3173).
 pub(crate) fn grade_inner_mode_fold(
     span: &InvertedSpan,
     curvature_scale: f64,

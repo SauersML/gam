@@ -1042,18 +1042,15 @@ fn published_inverse_diagonal(
     })
 }
 
-/// The resolution the outer certificate's curvature verdict was decided at,
-/// when that verdict admitted the point (#2748, #1561).
+/// The resolution at which the outer certificate judged the curvature, where it admitted the point
+/// (#2748, #1561).
 ///
-/// The certificate's definiteness tests add a shift before they factor: the
-/// larger of the measured `‖δH‖₂` and `√ε·max(max|H_ii|, 1)`. A `psd = true`
-/// verdict and a `psd = false` verdict cleared by the gradient-residue floor
-/// therefore both admit every direction inside that shift. The smoothing
-/// correction re-judges the same ρ-Hessian at the same point and has to judge
-/// it at the standard the verdict was taken at, or the fit dies between two
-/// layers that disagree only about resolution. Only a floor that cleared
-/// publishes its shift: a refusal admits nothing, and unmeasured curvature has
-/// no verdict to honour.
+/// Its tests of definiteness add a shift before they factor, the larger of the measured `‖δH‖₂` and
+/// `√ε·max(max|H_ii|, 1)`. So every direction inside that shift was admitted, whether the verdict
+/// was positive definite or a negative one was cleared by the gradient's floor. The smoothing
+/// correction judges the same Hessian at the same point and has to use the same measure, or a fit
+/// dies between two layers that differ in resolution only. A refusal admits nothing and curvature
+/// that wasn't measured has no verdict, so neither publishes a shift.
 pub(crate) fn certificate_curvature_verdict_resolution(
     certificate: Option<&OuterCriterionCertificate>,
 ) -> Option<f64> {
@@ -1070,28 +1067,21 @@ pub(crate) fn certificate_curvature_verdict_resolution(
         .filter(|value| value.is_finite() && *value > 0.0)
 }
 
-/// The measured error of a ρ-Hessian whose negative direction the criterion
-/// contradicted (#2612, #1561).
+/// The measured error of a ρ-Hessian whose negative direction the criterion contradicts (#2612,
+/// #1561).
 ///
-/// Standard REML certifies on stationarity. A measured negative direction the
-/// gradient floor does not clear is adjudicated against the criterion: the
-/// escape steps `ρ ± αv` along the judged block's most negative eigenvector,
-/// from one e-fold down to the step at which `½|λ_min|α²` reaches the
-/// criterion's resolution. When the objective never falls, the verdict is
-/// withdrawn as `CriterionContradicted` together with its floor clearance, and
-/// the point ships. Along `v` the matrix predicted a decrease the criterion does
-/// not have, so the matrix is wrong there by at least `|λ_min|`. That is a
-/// MEASURED lower bound on `‖δH‖₂`, the currency the smoothing correction's
-/// definiteness gate spends. The eigenpair's own residual is added, so that the
-/// value is not below the exact `|λ_min|`.
+/// Where the gradient's floor doesn't clear a negative direction `v`, the search asks the
+/// criterion: it steps `ρ ± αv`, from one e-fold down to where `½|λ_min|α²` reaches the criterion's
+/// resolution. If the criterion never falls, the matrix promised a decrease that isn't there, so it
+/// is wrong along `v` by at least `|λ_min|`. That bounds `‖δH‖₂` from below, which the smoothing
+/// correction's test of definiteness takes. The eigenpair's own residual is added, so that the
+/// value isn't below the exact `|λ_min|`.
 ///
-/// `hessian` is the matrix the certificate judged and `invariance` the
-/// criterion's exact invariance at the same ρ. The block is taken by the owners
-/// the adjudication used, off the certificate's railed face. A verdict withdrawn
-/// as `CriterionUnresolvable` (#3036) publishes the same `|λ_min|`: its claim
-/// predicts no decrease the criterion resolves at any step the adjudication may
-/// take, so the matrix is unconfirmed along `v` by that much. Every other
-/// verdict publishes nothing here.
+/// `hessian` is the matrix the certificate judged, `invariance` the criterion's exact invariance at
+/// that ρ, and the block is the one judged there, without the railed coordinates. A verdict
+/// withdrawn as `CriterionUnresolvable` publishes the same `|λ_min|` (#3036): no step the search
+/// may take promises a decrease that the criterion resolves, so nothing confirms the matrix along
+/// `v` more closely. All other verdicts publish nothing here.
 pub(crate) fn certificate_contradicted_curvature_error(
     certificate: Option<&OuterCriterionCertificate>,
     hessian: Option<&Array2<f64>>,
