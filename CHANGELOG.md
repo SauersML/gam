@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **The search for a length scale prices the model it hands over.** In `y ~ matern(x) + matern(x, z)`, or with any
+  smooth beside a wider one that contains its variables, the wider one leaves out what the first can do. The
+  search kept the columns to leave out from its start, while the fit that followed left out those at the length
+  scale found. So the reported criterion belonged to a slightly different design, by up to 0.13, and the length
+  scale was not quite the best one. Now the wider smooth follows at every step, and the slopes of the search
+  count its motion.
 - **The criterion no longer steps beside a very strong smoothing penalty.** In a model with several predictors, one
   strongly smoothed term could hide a coefficient that the data determine only weakly. The criterion then left
   that coefficient out at one strength and counted it at the next. In a yes/no marginal slope on 600 rows it

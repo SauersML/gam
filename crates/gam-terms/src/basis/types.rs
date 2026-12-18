@@ -1460,10 +1460,6 @@ impl BasisPsiDerivativeBundle {
 /// mixed one.
 #[derive(Clone)]
 pub struct AnisoBasisPsiDerivatives {
-    /// `∂X/∂ψ_a`, one matrix per axis. Empty where only the operator has it.
-    pub design_first: Vec<Array2<f64>>,
-    /// `∂²X/∂ψ_a²`, one matrix per axis. Empty where only the operator has it.
-    pub design_second_diag: Vec<Array2<f64>>,
     /// `∂S_m/∂ψ_a` for each axis and penalty.
     pub penalties_first: Vec<Vec<PenaltyPsiDerivative>>,
     /// `∂²S_m/∂ψ_a²` for each axis and penalty.

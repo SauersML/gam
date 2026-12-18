@@ -1146,19 +1146,20 @@ fn place_in_collection(
                 );
             }
             design = apply_smooth_transform_to_design(design, transform, name)?;
+            let follows = !chart.owner_terms.is_empty() && demand == SmoothPenaltyDemand::Realize;
+            let own_columns = follows.then(|| design.clone());
             let block = constraint_block.view();
             if chart.correction_is_stale {
-                chart.correction = FixedRowSpaceProjector::from_constraint_block(block)?
-                    .row_space_correction(&design)?;
-            }
-            design = subtract_row_space_correction(design, block, chart.correction.view(), name)?;
-            if chart.correction_is_stale {
-                assert_orthogonal_to_constraint_block(&design, block, name)?;
+                (design, chart.correction) = orthogonal_rest(design, block, name)?;
                 chart.correction_is_stale = false;
+            } else {
+                design =
+                    subtract_row_space_correction(design, block, chart.correction.view(), name)?;
             }
             Some(SmoothCollectionGauge {
                 constraint_block,
                 chart,
+                own_columns,
                 // The basis's own, before `T` is composed onto it below.
                 local_identifiability_transform: chart_slot(&mut local.metadata)
                     .and_then(|chart| chart.clone()),
@@ -1212,6 +1213,51 @@ pub fn place_smooth_term(
     });
     let shape_rows = shape_constraint_rows(termspec, &local)?;
     place_in_collection(termspec, local, shape_rows, frame, SmoothPenaltyDemand::Realize)
+}
+
+/// Place those smooths again that gave up columns to one that `moved`, directly or through another.
+///
+/// The fit after a search builds every smooth anew, and each one leaves out what the earlier ones
+/// have at the length scales found. With this every trial of the search has the columns of that
+/// fit. `X·T` and the penalties of these smooths stay.
+pub fn place_followers(
+    termspecs: &[SmoothTermSpec],
+    smooth: &mut SmoothDesign,
+    moved: &[usize],
+) -> Result<(), BasisError> {
+    let mut moved: BTreeSet<usize> = moved.iter().copied().collect();
+    for idx in analyze_smooth_ownership(termspecs).ownership_order {
+        let Some(gauge) = &smooth.terms[idx].collection_gauge else { continue };
+        let owners = &gauge.chart.owner_terms;
+        if owners.iter().all(|owner| !moved.contains(owner)) {
+            continue;
+        }
+        let name = &termspecs[idx].name;
+        let Some(own_columns) = gauge.own_columns.clone() else {
+            crate::bail_invalid_basis!(
+                "smooth term '{name}' gave up columns to a smooth that moved, and its own ones \
+                 were not kept"
+            );
+        };
+        let mut block = gauge.constraint_block.clone();
+        let mut end = block.ncols();
+        for owner in owners.iter().rev() {
+            let design = &smooth.term_designs[*owner];
+            let start = end - design.ncols();
+            if moved.contains(owner) {
+                copy_design(design, block.slice_mut(s![.., start..end]))?;
+            }
+            end = start;
+        }
+        let (design, correction) = orthogonal_rest(own_columns, block.view(), name)?;
+        smooth.term_designs[idx] = design;
+        if let Some(gauge) = &mut smooth.terms[idx].collection_gauge {
+            gauge.constraint_block = block;
+            gauge.chart.correction = correction;
+        }
+        moved.insert(idx);
+    }
+    Ok(())
 }
 
 /// Place every smooth, and add up their fixed offsets.
@@ -1440,6 +1486,36 @@ fn subtract_row_space_correction(
     ))
 }
 
+/// `D = X − C·R` with `CᵀD = 0`, and `R`.
+fn orthogonal_rest(
+    design: DesignMatrix,
+    constraint: ArrayView2<'_, f64>,
+    termname: &str,
+) -> Result<(DesignMatrix, Array2<f64>), BasisError> {
+    let correction = FixedRowSpaceProjector::from_constraint_block(constraint)?
+        .row_space_correction(&design)?;
+    let rest = subtract_row_space_correction(design, constraint, correction.view(), termname)?;
+    assert_orthogonal_to_constraint_block(&rest, constraint, termname)?;
+    Ok((rest, correction))
+}
+
+/// Write the rows of `design` into `target`.
+fn copy_design(
+    design: &DesignMatrix,
+    mut target: ndarray::ArrayViewMut2<'_, f64>,
+) -> Result<(), BasisError> {
+    const CHUNK: usize = 1024;
+    let n = design.nrows();
+    for first in (0..n).step_by(CHUNK) {
+        let rows = first..(first + CHUNK).min(n);
+        let chunk = design
+            .try_row_chunk(rows.clone())
+            .map_err(|e| BasisError::InvalidInput(e.to_string()))?;
+        target.slice_mut(s![rows, ..]).assign(&chunk);
+    }
+    Ok(())
+}
+
 /// `C` on the given rows: the parametric block if it leads, then the blocks of the owners.
 fn build_constraint_block(
     data: ArrayView2<'_, f64>,
@@ -1448,7 +1524,6 @@ fn build_constraint_block(
     has_parametric_block: bool,
     owner_blocks: &[&DesignMatrix],
 ) -> Result<Array2<f64>, BasisError> {
-    const CHUNK: usize = 1024;
     let n = data.nrows();
     let parametric = if has_parametric_block {
         build_parametric_constraint_block_for_term(data, linear_terms, termspec)?
@@ -1461,13 +1536,7 @@ fn build_constraint_block(
     block.slice_mut(s![.., ..start]).assign(&parametric);
     for owner in owner_blocks {
         let end = start + owner.ncols();
-        for first in (0..n).step_by(CHUNK) {
-            let rows = first..(first + CHUNK).min(n);
-            let chunk = owner
-                .try_row_chunk(rows.clone())
-                .map_err(|e| BasisError::InvalidInput(e.to_string()))?;
-            block.slice_mut(s![rows, start..end]).assign(&chunk);
-        }
+        copy_design(owner, block.slice_mut(s![.., start..end]))?;
         start = end;
     }
     Ok(block)
