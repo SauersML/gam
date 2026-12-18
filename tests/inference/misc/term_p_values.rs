@@ -576,7 +576,7 @@ fn assert_no_effect_beside_curves(wave: Wave) {
 #[test]
 fn a_huge_penalty_on_the_curves_leaves_the_slope_its_p_value() {
     for rep in [64, 163, 165, 307, 516, 569] {
-        let fit = beside_random_curves("y ~ w + s(z) + s(z, g, bs=fs)", rep, 0.5);
+        let fit = beside_random_curves("y ~ w + s(z) + s(z, g, bs=fs)", Wave::Shared, rep, 0.5);
         assert_probability("w", slope_row(&fit, "w"));
     }
 }
