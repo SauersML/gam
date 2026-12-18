@@ -26,9 +26,9 @@ fn smoothing_increment() -> Array2<f64> {
 }
 
 /// A coordinate far outside its bound loses all of its variance. The moments are known to `1e-3`
-/// of it, so more may be taken than is there. By two units in the last place, the difference
-/// `Σ − GΔGᵀ` is negative and the same covariance as a sum of two squares is not. A tenth is no
-/// rounding, and is refused.
+/// of it, so more may be taken than is there. By two units in the last place, `Σ − GΔGᵀ` rounds to
+/// a negative variance, and the same covariance as a sum of two squares does not. The other
+/// coordinate keeps what it does not share with the first. A tenth is no rounding, and is refused.
 #[test]
 fn a_held_coordinate_has_no_negative_variance_2705() {
     let covariance = conditional_covariance();
@@ -40,14 +40,13 @@ fn a_held_coordinate_has_no_negative_variance_2705() {
         rows: vec![0],
         walls: LinearInequalityConstraints { a: Array2::zeros((0, 1)), b: Array1::zeros(0) },
     };
-    let slight = taking(2.0 * f64::EPSILON);
-    let difference = slight.apply_to_covariance(&covariance);
-    let squares = slight
+    let squares = taking(2.0 * f64::EPSILON)
         .truncated_covariance_psd(&covariance, &pinning_constraints())
         .expect("an excess within the error of the moments");
-    assert!(difference[[0, 0]] < 0.0 && squares[[0, 0]] >= 0.0, "{difference}, {squares}");
-    let off = &difference - &squares;
-    assert!(off.iter().all(|off| off.abs() <= 3e-15), "{difference}, {squares}");
+    assert!(squares[[0, 0]] >= 0.0, "{squares}");
+    let own = covariance[[1, 1]] - covariance[[1, 0]].powi(2) / held;
+    let off = &squares - &array![[0.0, 0.0], [0.0, own]];
+    assert!(off.iter().all(|off| off.abs() <= 3e-15), "{squares}, not {own}");
     let refusal = taking(0.1)
         .truncated_covariance_psd(&covariance, &pinning_constraints())
         .expect_err("a tenth is beyond the error of the moments");
