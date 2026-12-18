@@ -1216,16 +1216,21 @@ pub struct ShortestLeastSquares {
 /// of its own size (Cox and Higham, 1998): a row of weight `1e12` leaves one of weight one its
 /// digits. The heavy rows are used up by the first pivots, so a later pivot counts towards the rank
 /// when it is above `max(m, n)·ε` times the length of the rows that are left.
+///
+/// A row that comes out of a calculation was rounded there, and not at its own length. `rounded_at`
+/// is the length it was rounded at, in units of the columns' sizes, and counts where it is longer.
 pub fn shortest_least_squares(
     a: &Array2<f64>,
     b: &Array1<f64>,
     size: &Array1<f64>,
+    rounded_at: &Array1<f64>,
 ) -> Result<ShortestLeastSquares, FaerLinalgError> {
     let (m, n) = a.dim();
     if b.len() != m
+        || rounded_at.len() != m
         || size.len() != n
         || size.iter().any(|&length| !(length > 0.0))
-        || a.iter().chain(b).chain(size).any(|value| !value.is_finite())
+        || a.iter().chain(b).chain(size).chain(rounded_at).any(|value| !value.is_finite())
     {
         return Err(FaerLinalgError::FactorizationFailed {
             context: "shortest_least_squares: a non-finite input, or a row or column without its number",
@@ -1251,7 +1256,7 @@ pub fn shortest_least_squares(
     let r = qr.thin_r();
     let mut left = vec![0.0_f64; m + 1];
     for k in (0..m).rev() {
-        left[k] = left[k + 1].hypot(lengths[order[k]]);
+        left[k] = left[k + 1].hypot(lengths[order[k]].max(rounded_at[order[k]]));
     }
     let growth = m.max(n) as f64 * f64::EPSILON;
     let rank = (0..m.min(n)).take_while(|&k| r[(k, k)].abs() > growth * left[k]).count();
@@ -2349,7 +2354,8 @@ mod tests {
             // `x_2 + 8 x_3 = 0` holds for the expected solution, so its weight changes nothing.
             a[[tie, 2]] = 1e12;
             a[[tie, 3]] = 8e12;
-            let fit = shortest_least_squares(&a, &b, &Array1::ones(4)).expect("a finite system");
+            let fit = shortest_least_squares(&a, &b, &Array1::ones(4), &Array1::zeros(5))
+                .expect("a finite system");
             assert_eq!(fit.range.ncols(), 3, "rank with the heavy row first: {heavy_first}");
             for (found, wanted) in fit.solution.iter().zip(&expected) {
                 assert!(

@@ -2533,7 +2533,7 @@ mod tests {
             Err(err) => err.to_string(),
         };
         assert!(
-            msg.contains("out of bounds") || msg.contains("penalty_index"),
+            msg.contains("a derivative of penalty 1 was given, but there are 1"),
             "unexpected validation error: {msg}"
         );
     }
