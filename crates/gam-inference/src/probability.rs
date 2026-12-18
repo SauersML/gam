@@ -386,6 +386,10 @@ fn count_quantile_bracket_bisect(cdf: impl Fn(f64) -> f64, seed: f64, p: f64) ->
     // invariant CDF(lo) < p ≤ CDF(hi).
     while hi - lo > 1.0 {
         let mid = (lo + (hi - lo) / 2.0).floor();
+        if !(lo < mid && mid < hi) {
+            // Past `2⁵³` neighbouring doubles are more than one apart.
+            return f64::INFINITY;
+        }
         if cdf(mid) >= p {
             hi = mid;
         } else {
