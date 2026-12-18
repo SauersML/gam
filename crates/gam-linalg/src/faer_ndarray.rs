@@ -5,10 +5,10 @@ use faer::linalg::solvers;
 use faer::linalg::svd::{self, ComputeSvdVectors};
 use faer::perm::{Perm, PermRef};
 use faer::prelude::ReborrowMut;
-use faer::{Conj, Mat, MatMut, MatRef, Par, Side, get_global_parallelism, unzip, zip};
-use ndarray::{Array1, Array2, ArrayBase, Data, DataMut, Ix1, Ix2};
-use std::marker::PhantomData;
+use faer::{Conj, Mat, MatMut, MatRef, Par, Side, unzip, zip};
+use ndarray::{Array1, Array2, ArrayBase, CowArray, Data, DataMut, Ix1, Ix2};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use thiserror::Error;
 
 pub use crate::products::{
@@ -22,59 +22,41 @@ thread_local! {
     static NESTED_PARALLEL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-struct NestedParallelGuard;
-
-impl NestedParallelGuard {
-    #[inline]
-    fn enter() -> Self {
-        NESTED_PARALLEL_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
-        Self
-    }
-}
-
-impl Drop for NestedParallelGuard {
-    #[inline]
-    fn drop(&mut self) {
-        NESTED_PARALLEL_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
-    }
-}
-
-/// Run `body` with the current thread marked as inside a data-parallel row
-/// region, so any faer GEMM it issues (directly or transitively) pins to
-/// `Par::Seq` via `pool_parallelism` instead of re-fanning the
-/// global Rayon pool. The guard is held for exactly the duration of `body` and
-/// dropped on return — including early `?` returns from inside `body`, since the
-/// guard lives in this function's frame.
-///
-/// Call this from the per-chunk/per-row closure of an `into_par_iter` whose body
-/// performs GEMM, to prevent the Rayon-pool × faer-pool oversubscription.
+/// Runs `body`, the closure of one chunk or row of a parallel loop, with this thread marked as
+/// inside that loop, so a product it computes stays sequential ([`pool_parallelism`]) instead of
+/// fanning out over the pool a second time.
 #[inline]
 pub fn with_nested_parallel<T>(body: impl FnOnce() -> T) -> T {
-    let guard = NestedParallelGuard::enter();
+    struct Region;
+    impl Drop for Region {
+        fn drop(&mut self) {
+            NESTED_PARALLEL_DEPTH.with(|depth| depth.set(depth.get() - 1));
+        }
+    }
+    NESTED_PARALLEL_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    let region = Region;
     let out = body();
-    drop(guard);
+    drop(region);
     out
 }
 
-/// `true` when the current thread is inside at least one `NestedParallelGuard`
-/// scope, i.e. a parallel row reduction is already in flight on this thread.
+/// Whether this thread is inside a [`with_nested_parallel`] body.
 #[inline]
 pub fn in_nested_parallel_region() -> bool {
     NESTED_PARALLEL_DEPTH.with(|depth| depth.get() > 0)
 }
 
-/// #2627 — the degree a matrix product, a Gram, or an LLT factorization runs at,
-/// passed to faer per call: the width of the pool the call runs in, or `Par::Seq`
-/// once a `NestedParallelGuard` or a [`FaerSequentialScope`] is live, so a product
-/// issued from inside a parallel fan-out does not multiply the live thread count
-/// against the outer pool or wait on a `spindle` barrier the outer pool holds.
+/// The degree of a matrix product, a Gram matrix or a Cholesky factorization, passed to faer per
+/// call: the width of the pool it runs in, or sequential inside a [`with_nested_parallel`] or
+/// [`with_faer_sequential`] body, where a product that fans out would wait at faer's barrier for
+/// threads the outer loop holds (#2074).
 ///
 /// These kernels give identical bits at every degree and every pool width (GEMM
 /// 2000, LLT 2000 and Gram 200k×100 at degrees Seq/4/8/16/24/48 on pools of
 /// 1/4/24 threads), so the degree moves only the wall time.
 #[inline]
 pub fn pool_parallelism() -> Par {
-    if in_nested_parallel_region() || faer_sequential_scope_depth() > 0 {
+    if in_nested_parallel_region() || SEQUENTIAL_BODIES.load(Ordering::Relaxed) > 0 {
         Par::Seq
     } else {
         Par::rayon(0)
@@ -153,98 +135,23 @@ pub fn evd_parallelism(n: usize) -> Par {
 /// Re-measure it whenever faer is bumped.
 const EVD_DEPLOYMENT_DEGREE: usize = 24;
 
-/// Process-global depth counter + saved parallelism for [`FaerSequentialScope`].
-///
-/// gam-linalg's own factorizations and products take their degree per call
-/// ([`decomposition_parallelism`], [`pool_parallelism`]) and never read faer's
-/// global policy. What this scope still reaches is faer's high-level
-/// factorization/solve entry points called directly outside gam-linalg (`thin_svd`,
-/// `self_adjoint_eigen`, `col_piv_qr().solve_lstsq`, the sparse LLT), which read
-/// `faer::get_global_parallelism()` internally and have no per-call parallelism
-/// argument, and [`pool_parallelism`], which it collapses to `Par::Seq`. When such a solver runs from inside a
-/// Rayon worker, faer's default `Par::rayon(0)`
-/// dispatches the factorization through its `spindle` barrier pool, which
-/// `rayon::scope`-spawns as many tasks as the pool has threads and waits for all
-/// of them at a barrier. Under thread oversubscription those worker slots are
-/// already occupied by the outer fan-out, so the barrier never completes and the
-/// fit parks at 0% CPU — the #2074 K=1 `sae_manifold_fit` deadlock.
-///
-/// [`FaerSequentialScope`] closes that hole by pinning faer's PROCESS-GLOBAL
-/// parallelism to `Par::Seq` around the nested solve, so every faer solver it
-/// reaches stays single-threaded and never spawns a nested barrier pool. The swap
-/// is bit-for-bit neutral only for degree-invariant kernels (products, Grams,
-/// LLT). A decomposition still called through faer's high-level solvers gives
-/// different bits under it (#2627), which is why gam-linalg's decompositions run
-/// at [`decomposition_parallelism`] per call instead.
-static FAER_SEQ_STATE: std::sync::Mutex<FaerSeqState> = std::sync::Mutex::new(FaerSeqState {
-    depth: 0,
-    saved: None,
-});
+/// How many [`with_faer_sequential`] bodies are running.
+static SEQUENTIAL_BODIES: AtomicUsize = AtomicUsize::new(0);
 
-struct FaerSeqState {
-    depth: usize,
-    saved: Option<Par>,
-}
-
-/// RAII guard that pins faer's process-global parallelism to [`Par::Seq`] for its
-/// lifetime and restores the previous setting when the LAST live guard drops.
-///
-/// The guard is depth-counted across threads: overlapping guards (e.g. several
-/// topology-race candidates fitting concurrently) all observe `Par::Seq`, and the
-/// prior policy is restored exactly once, when the outermost guard exits. Setting
-/// and restoring happen under the state mutex so the `depth == 0` transition is
-/// atomic with the `set_global_parallelism` call.
-#[must_use = "the sequential scope only holds while the guard is alive"]
-pub struct FaerSequentialScope {
-    _private: (),
-}
-
-impl FaerSequentialScope {
-    /// Enter the scope, forcing faer to `Par::Seq` on the `0 -> 1` transition.
-    pub fn enter() -> Self {
-        let mut state = FAER_SEQ_STATE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.depth == 0 {
-            state.saved = Some(get_global_parallelism());
-            faer::set_global_parallelism(Par::Seq);
-        }
-        state.depth += 1;
-        Self { _private: () }
-    }
-}
-
-impl Drop for FaerSequentialScope {
-    fn drop(&mut self) {
-        let mut state = FAER_SEQ_STATE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.depth -= 1;
-        if state.depth == 0 {
-            if let Some(par) = state.saved.take() {
-                faer::set_global_parallelism(par);
-            }
-        }
-    }
-}
-
-/// How many [`FaerSequentialScope`] guards are alive process-wide.
-fn faer_sequential_scope_depth() -> usize {
-    FAER_SEQ_STATE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .depth
-}
-
-/// Run `body` with faer pinned to `Par::Seq` (see [`FaerSequentialScope`]). Use
-/// this to wrap a fit/solve that runs inside a Rayon worker so faer's high-level
-/// solvers never fan a nested `spindle` barrier pool into an already-saturated
-/// Rayon pool.
-#[inline]
+/// Runs `body`, one of several fits that fill the pool between them, with every product of the
+/// process sequential ([`pool_parallelism`]). The mark is the process's and not the thread's,
+/// because the tasks of a fit run on any thread.
 pub fn with_faer_sequential<T>(body: impl FnOnce() -> T) -> T {
-    let faer_seq_guard = FaerSequentialScope::enter();
+    struct Running;
+    impl Drop for Running {
+        fn drop(&mut self) {
+            SEQUENTIAL_BODIES.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    SEQUENTIAL_BODIES.fetch_add(1, Ordering::Relaxed);
+    let running = Running;
     let out = body();
-    drop(faer_seq_guard);
+    drop(running);
     out
 }
 
@@ -285,33 +192,25 @@ fn zero_strict_upper(mut a: MatMut<'_, f64>) {
     }
 }
 
-/// #2627 — `A = L Lᵀ` of a symmetric positive-definite matrix, owned by gam
-/// rather than borrowed from `faer::linalg::solvers`. faer's high-level solvers
-/// read faer's PROCESS-GLOBAL parallelism, whose default under the `rayon` feature
-/// is `Par::rayon(0)`: the width of whatever pool the call runs in. This type calls
-/// faer's low-level entry points with the degree passed per call —
-/// [`matmul_parallelism`] for the factorization, whose bits are degree-invariant, and
-/// [`decomposition_parallelism`] for the triangular solves — so gam never reads or
-/// sets faer's global policy, and never leaks one into another faer user.
+/// `A = L Lᵀ` of a symmetric positive-definite matrix.
+///
+/// It and the other factors here call faer's low-level entry points with the degree of each call.
+/// faer's own solvers read a process-wide setting, by default the width of the pool, and the bits
+/// of a decomposition follow its degree (#2627).
 #[derive(Clone)]
-pub struct FaerLlt<T> {
-    l: Mat<T>,
+pub struct FaerCholeskyFactor {
+    l: Mat<f64>,
 }
 
-impl FaerLlt<f64> {
-    /// Factor the symmetric matrix `a` from the triangle `side` names.
-    pub fn new(a: MatRef<'_, f64>, side: Side) -> Result<Self, solvers::LltError> {
+impl FaerCholeskyFactor {
+    fn new(a: MatRef<'_, f64>, side: Side) -> Result<Self, solvers::LltError> {
+        use faer::linalg::cholesky::llt::factor;
         let mut l = lower_triangle(a, side);
         let n = l.nrows();
         let par = matmul_parallelism(n, n, n / 3);
-        let mut mem = MemBuffer::new(
-            faer::linalg::cholesky::llt::factor::cholesky_in_place_scratch::<f64>(
-                n,
-                par,
-                Default::default(),
-            ),
-        );
-        faer::linalg::cholesky::llt::factor::cholesky_in_place(
+        let mut mem =
+            MemBuffer::new(factor::cholesky_in_place_scratch::<f64>(n, par, Default::default()));
+        factor::cholesky_in_place(
             l.as_mut(),
             Default::default(),
             par,
@@ -322,27 +221,19 @@ impl FaerLlt<f64> {
         Ok(Self { l })
     }
 
-    /// The lower-triangular factor `L`.
-    pub fn lower(&self) -> MatRef<'_, f64> {
-        self.l.as_ref()
-    }
-
-    /// The dimension of the factored matrix.
     pub fn nrows(&self) -> usize {
         self.l.nrows()
     }
 
-    /// Overwrite `rhs` with `A⁻¹ rhs`.
-    pub fn solve_in_place(&self, rhs: MatMut<'_, f64>) {
+    fn solve_in_place(&self, rhs: MatMut<'_, f64>) {
+        use faer::linalg::cholesky::llt::solve;
         let par = decomposition_parallelism();
-        let mut mem = MemBuffer::new(
-            faer::linalg::cholesky::llt::solve::solve_in_place_scratch::<f64>(
-                self.l.nrows(),
-                rhs.ncols(),
-                par,
-            ),
-        );
-        faer::linalg::cholesky::llt::solve::solve_in_place_with_conj(
+        let mut mem = MemBuffer::new(solve::solve_in_place_scratch::<f64>(
+            self.l.nrows(),
+            rhs.ncols(),
+            par,
+        ));
+        solve::solve_in_place_with_conj(
             self.l.as_ref(),
             Conj::No,
             rhs,
@@ -351,16 +242,33 @@ impl FaerLlt<f64> {
         );
     }
 
-    /// `A⁻¹ rhs`.
-    pub fn solve(&self, rhs: MatRef<'_, f64>) -> Mat<f64> {
+    pub fn solvevec(&self, rhs: &Array1<f64>) -> Array1<f64> {
         let mut out = rhs.to_owned();
-        self.solve_in_place(out.as_mut());
+        self.solve_in_place(array1_to_col_matmut(&mut out));
         out
+    }
+
+    pub fn solve_mat_in_place(&self, rhs: &mut Array2<f64>) {
+        self.solve_in_place(array2_to_matmut(rhs));
+    }
+
+    pub fn solve_mat(&self, rhs: &Array2<f64>) -> Array2<f64> {
+        let mut out = rhs.as_standard_layout().into_owned();
+        self.solve_mat_in_place(&mut out);
+        out
+    }
+
+    pub fn diag(&self) -> Array1<f64> {
+        diag_to_array(self.l.as_ref().diagonal())
+    }
+
+    pub fn lower_triangular(&self) -> Array2<f64> {
+        mat_to_array(self.l.as_ref())
     }
 }
 
 /// `P A = L U` of a square matrix by partial pivoting at [`decomposition_parallelism`],
-/// through faer's low-level entry points for the reason [`FaerLlt`] gives.
+/// through faer's low-level entry points for the reason [`FaerCholeskyFactor`] gives.
 #[derive(Clone, Debug)]
 pub struct FaerLu {
     lu: Mat<f64>,
@@ -534,10 +442,9 @@ impl FaerLblt {
             }
             inertia.smallest_pivot = inertia.smallest_pivot.min(value);
         };
-        let mut k = 0;
-        while k < n {
+        for (k, size) in self.pivot_blocks() {
             let a = b_diag[k];
-            if k + 1 < n && b_subdiag[k] != 0.0 {
+            if size == 2 {
                 let c = b_subdiag[k];
                 let d = b_diag[k + 1];
                 let mean = 0.5 * (a + d);
@@ -545,11 +452,9 @@ impl FaerLblt {
                 count(mean - radius, &mut inertia);
                 count(mean + radius, &mut inertia);
                 block_norm = block_norm.max((a.abs() + c.abs()).max(c.abs() + d.abs()));
-                k += 2;
             } else {
                 count(a, &mut inertia);
                 block_norm = block_norm.max(a.abs());
-                k += 1;
             }
         }
         if !finite {
@@ -1151,20 +1056,6 @@ pub fn shortest_least_squares(
 }
 
 #[inline]
-pub fn cholesky_factor_logdet(factor: MatRef<'_, f64>) -> f64 {
-    2.0 * diagonal_log_sum(factor.diagonal())
-}
-
-#[inline]
-fn diagonal_log_sum(diagonal: DiagRef<'_, f64>) -> f64 {
-    diagonal
-        .column_vector()
-        .iter()
-        .map(|&x| x.ln())
-        .sum::<f64>()
-}
-
-#[inline]
 pub fn array2_to_matmut<S: DataMut<Elem = f64>>(
     array: &mut ArrayBase<S, Ix2>,
 ) -> MatMut<'_, f64> {
@@ -1211,119 +1102,27 @@ fn diag_to_array(diag: DiagRef<'_, f64>) -> Array1<f64> {
     out
 }
 
-pub struct FaerArrayView<'a> {
-    ptr: *const f64,
-    rows: usize,
-    cols: usize,
-    row_stride: isize,
-    col_stride: isize,
-    owned: Option<Array2<f64>>,
-    marker: PhantomData<&'a f64>,
-}
+/// An ndarray matrix as faer reads it. faer's kernels assume positive strides, so a matrix with
+/// another layout is copied.
+pub struct FaerArrayView<'a>(CowArray<'a, f64, Ix2>);
 
 impl<'a> FaerArrayView<'a> {
     #[inline]
     pub fn new<S: Data<Elem = f64>>(array: &'a ArrayBase<S, Ix2>) -> Self {
-        let (rows, cols) = array.dim();
-        let strides = array.strides();
-        // Guard against layouts that can alias or reverse memory traversal (e.g.
-        // negative/zero strides). These can violate assumptions in faer kernels.
-        // For such layouts we materialize a compact owned copy.
-        if strides[0] <= 0 || strides[1] <= 0 {
-            let owned = array.to_owned();
-            let owned_strides = owned.strides();
-            return Self {
-                ptr: owned.as_ptr(),
-                rows,
-                cols,
-                row_stride: owned_strides[0],
-                col_stride: owned_strides[1],
-                owned: Some(owned),
-                marker: PhantomData,
-            };
-        }
-
-        Self {
-            ptr: array.as_ptr(),
-            rows,
-            cols,
-            row_stride: strides[0],
-            col_stride: strides[1],
-            owned: None,
-            marker: PhantomData,
-        }
+        Self(if array.strides().iter().all(|&stride| stride > 0) {
+            CowArray::from(array.view())
+        } else {
+            CowArray::from(array.to_owned())
+        })
     }
 
     #[inline]
     pub fn as_ref(&self) -> MatRef<'_, f64> {
-        let (ptr, rows, cols, row_stride, col_stride) = if let Some(owned) = &self.owned {
-            let strides = owned.strides();
-            (
-                owned.as_ptr(),
-                owned.nrows(),
-                owned.ncols(),
-                strides[0],
-                strides[1],
-            )
-        } else {
-            (
-                self.ptr,
-                self.rows,
-                self.cols,
-                self.row_stride,
-                self.col_stride,
-            )
-        };
-        // SAFETY: ptr/shape/strides come from either a live ndarray view
-        // (positive strides, validated bounds/alignment) or the owned
-        // compact copy held inside this wrapper — no mutable aliasing.
-        unsafe { MatRef::from_raw_parts(ptr, rows, cols, row_stride, col_stride) }
-    }
-}
-
-pub(crate) struct FaerColView<'a> {
-    ptr: *const f64,
-    len: usize,
-    stride: isize,
-    owned: Option<Array1<f64>>,
-    marker: PhantomData<&'a f64>,
-}
-
-impl<'a> FaerColView<'a> {
-    #[inline]
-    pub fn new<S: Data<Elem = f64>>(array: &'a ArrayBase<S, Ix1>) -> Self {
-        let len = array.len();
-        let stride = array.strides()[0];
-        if stride <= 0 {
-            let owned = array.to_owned();
-            return Self {
-                ptr: owned.as_ptr(),
-                len,
-                stride: 1,
-                owned: Some(owned),
-                marker: PhantomData,
-            };
-        }
-        Self {
-            ptr: array.as_ptr(),
-            len,
-            stride,
-            owned: None,
-            marker: PhantomData,
-        }
-    }
-
-    #[inline]
-    pub fn as_ref(&self) -> MatRef<'_, f64> {
-        let (ptr, len, stride) = if let Some(owned) = &self.owned {
-            (owned.as_ptr(), owned.len(), 1)
-        } else {
-            (self.ptr, self.len, self.stride)
-        };
-        // SAFETY: ptr/len/stride come from either a live ndarray column
-        // (positive stride, validated bounds/alignment) or the owned
-        // compact copy; ncols=1 so the 0 col-stride is unused.
-        unsafe { MatRef::from_raw_parts(ptr, len, 1, stride, 0) }
+        let (rows, cols) = self.0.dim();
+        let strides = self.0.strides();
+        // SAFETY: the pointer, shape and strides are those of the array this value borrows or
+        // owns, which outlives the returned view.
+        unsafe { MatRef::from_raw_parts(self.0.as_ptr(), rows, cols, strides[0], strides[1]) }
     }
 }
 
@@ -1426,7 +1225,7 @@ pub fn self_adjoint_evd(a: MatRef<'_, f64>, side: Side) -> Result<(Diag<f64>, Ma
         .flat_map(|j| (j..n).map(move |i| (i, j)))
         .fold(0.0_f64, |acc, (i, j)| acc.max(lower[(i, j)].abs()));
     if max_abs == 0.0 || !max_abs.is_finite() {
-        return lower_triangle_evd(lower);
+        return lower_triangle_evd(lower, evd_parallelism(n));
     }
     // `2^k` itself overflows for `k > 1023`, which a subnormal matrix needs, so
     // the power is applied as two representable halves; each product is exact.
@@ -1435,7 +1234,7 @@ pub fn self_adjoint_evd(a: MatRef<'_, f64>, side: Side) -> Result<(Diag<f64>, Ma
     let scaled = Mat::<f64>::from_fn(n, n, |i, j| {
         if i >= j { lower[(i, j)] * lead * tail } else { 0.0 }
     });
-    let (mut s, vectors) = lower_triangle_evd(scaled.as_ref())?;
+    let (mut s, vectors) = lower_triangle_evd(scaled.as_ref(), evd_parallelism(n))?;
     for k in 0..n {
         let value = s.as_ref().column_vector()[k];
         s.as_mut().column_vector_mut()[k] = value / lead / tail;
@@ -1443,12 +1242,12 @@ pub fn self_adjoint_evd(a: MatRef<'_, f64>, side: Side) -> Result<(Diag<f64>, Ma
     Ok((s, vectors))
 }
 
-/// [`self_adjoint_evd`] of a lower triangle at its own scale.
+/// [`self_adjoint_evd`] of a lower triangle at its own scale and a given degree.
 fn lower_triangle_evd(
     lower: MatRef<'_, f64>,
+    par: Par,
 ) -> Result<(Diag<f64>, Mat<f64>), solvers::EvdError> {
     let n = lower.nrows();
-    let par = evd_parallelism(n);
     let mut s = Diag::<f64>::zeros(n);
     let mut u = Mat::<f64>::zeros(n, n);
     let mut mem = MemBuffer::new(faer::linalg::evd::self_adjoint_evd_scratch::<f64>(
@@ -1468,13 +1267,7 @@ fn lower_triangle_evd(
     Ok((s, u))
 }
 
-/// Strict self-adjoint eigendecomposition of the exact supplied matrix.
-///
-/// This entrypoint performs finite/symmetry validation and one direct faer EVD
-/// attempt. It never symmetrizes, jitters the diagonal, or subtracts a repair
-/// afterward, and rescales only by an exact power of two ([`self_adjoint_evd`]).
-/// Rank and pseudoinverse code must use this function so
-/// its reported spectrum belongs to the matrix the caller supplied.
+/// [`FaerEigh::eigh`] of a matrix that has to be symmetric up to the rounding of how it was built.
 ///
 /// `assembly` declares how `matrix` was built, which fixes the symmetry band
 /// [`crate::utils::validate_finite_symmetric_matrix`] enforces (#4350).
@@ -1498,116 +1291,41 @@ pub fn strict_symmetric_eigh<S: Data<Elem = f64>>(
         assembly,
         "strict self-adjoint eigendecomposition",
     )
-    .map_err(
-        |error| FaerLinalgError::StrictSelfAdjointEigenInvalidInput {
-            reason: error.to_string(),
-        },
-    )?;
-    let view = FaerArrayView::new(&owned);
-    let (s, u) = catch_unwind(AssertUnwindSafe(|| self_adjoint_evd(view.as_ref(), side)))
-        .map_err(|_| FaerLinalgError::FactorizationFailed {
-            context: "strict self-adjoint eigendecomposition panic boundary",
-        })?
-        .map_err(FaerLinalgError::SelfAdjointEigen)?;
-    let values = diag_to_array(s.as_ref());
-    let vectors = mat_to_array(u.as_ref());
-    if values.iter().any(|value| !value.is_finite())
-        || vectors.iter().any(|value| !value.is_finite())
-    {
-        return Err(FaerLinalgError::SelfAdjointEigenNonFiniteInput {
-            context: "strict self-adjoint eigendecomposition output validation",
-        });
-    }
-    Ok((values, vectors))
+    .map_err(|error| FaerLinalgError::StrictSelfAdjointEigenInvalidInput {
+        reason: error.to_string(),
+    })?;
+    owned.eigh(side)
 }
 
 impl<S: Data<Elem = f64>> FaerEigh for ArrayBase<S, Ix2> {
     fn eigh(&self, side: Side) -> Result<(Array1<f64>, Array2<f64>), FaerLinalgError> {
-        fn try_eigh(
-            matrix: &Array2<f64>,
-            side: Side,
-        ) -> Result<(Array1<f64>, Array2<f64>), FaerLinalgError> {
-            let faerview = FaerArrayView::new(matrix);
-            let (s, u) = catch_unwind(AssertUnwindSafe(|| self_adjoint_evd(faerview.as_ref(), side)))
-                .map_err(|_| FaerLinalgError::FactorizationFailed {
-                    context: "self-adjoint eigendecomposition panic boundary",
-                })?
-                .map_err(FaerLinalgError::SelfAdjointEigen)?;
-            let values = diag_to_array(s.as_ref());
-            let vectors = mat_to_array(u.as_ref());
-            Ok((values, vectors))
-        }
-
-        let owned = self.to_owned();
-        if owned.nrows() != owned.ncols() {
+        if self.nrows() != self.ncols() {
             return Err(FaerLinalgError::FactorizationFailed {
                 context: "self-adjoint eigendecomposition non-square input",
             });
         }
-        if owned.nrows() == 0 {
+        if self.nrows() == 0 {
             return Ok((Array1::zeros(0), Array2::zeros((0, 0))));
         }
-        if owned.iter().any(|value| !value.is_finite()) {
+        if self.iter().any(|value| !value.is_finite()) {
             return Err(FaerLinalgError::SelfAdjointEigenNonFiniteInput {
                 context: "self-adjoint eigendecomposition input validation",
             });
         }
-        let (evals, evecs) = try_eigh(&owned, side)?;
-        if evals.iter().chain(evecs.iter()).any(|value| !value.is_finite()) {
+        let view = FaerArrayView::new(self);
+        let (values, vectors) =
+            catch_unwind(AssertUnwindSafe(|| self_adjoint_evd(view.as_ref(), side)))
+                .map_err(|_| FaerLinalgError::FactorizationFailed {
+                    context: "self-adjoint eigendecomposition panic boundary",
+                })?
+                .map_err(FaerLinalgError::SelfAdjointEigen)?;
+        let (values, vectors) = (diag_to_array(values.as_ref()), mat_to_array(vectors.as_ref()));
+        if values.iter().chain(&vectors).any(|value| !value.is_finite()) {
             return Err(FaerLinalgError::SelfAdjointEigenNonFiniteInput {
                 context: "self-adjoint eigendecomposition output validation",
             });
         }
-        Ok((evals, evecs))
-    }
-}
-
-#[derive(Clone)]
-pub struct FaerCholeskyFactor {
-    factor: FaerLlt<f64>,
-}
-
-impl FaerCholeskyFactor {
-    pub fn nrows(&self) -> usize {
-        self.factor.nrows()
-    }
-
-    pub fn solvevec(&self, rhs: &Array1<f64>) -> Array1<f64> {
-        let mut rhs = rhs.to_owned();
-        let mut rhsview = array1_to_col_matmut(&mut rhs);
-        self.factor.solve_in_place(rhsview.as_mut());
-        rhs
-    }
-
-    pub fn solve_mat_in_place(&self, rhs: &mut Array2<f64>) {
-        let mut rhsview = array2_to_matmut(rhs);
-        self.factor.solve_in_place(rhsview.as_mut());
-    }
-
-    pub(crate) fn solve_mat_into<S: Data<Elem = f64>>(
-        &self,
-        rhs: &ArrayBase<S, Ix2>,
-        out: &mut Array2<f64>,
-    ) {
-        if out.dim() != rhs.dim() {
-            *out = Array2::<f64>::zeros(rhs.dim());
-        }
-        out.assign(rhs);
-        self.solve_mat_in_place(out);
-    }
-
-    pub fn solve_mat(&self, rhs: &Array2<f64>) -> Array2<f64> {
-        let mut out = Array2::<f64>::zeros(rhs.dim());
-        self.solve_mat_into(rhs, &mut out);
-        out
-    }
-
-    pub fn diag(&self) -> Array1<f64> {
-        diag_to_array(self.factor.lower().diagonal())
-    }
-
-    pub fn lower_triangular(&self) -> Array2<f64> {
-        mat_to_array(self.factor.lower())
+        Ok((values, vectors))
     }
 }
 
@@ -1631,7 +1349,7 @@ impl crate::matrix::FactorizedSystem for FaerCholeskyFactor {
     }
 
     fn logdet(&self) -> f64 {
-        cholesky_factor_logdet(self.factor.lower())
+        2.0 * self.diag().iter().map(|root| root.ln()).sum::<f64>()
     }
 }
 
@@ -1642,8 +1360,7 @@ pub trait FaerCholesky {
 impl<S: Data<Elem = f64>> FaerCholesky for ArrayBase<S, Ix2> {
     fn cholesky(&self, side: Side) -> Result<FaerCholeskyFactor, FaerLinalgError> {
         let faerview = FaerArrayView::new(self);
-        let factor = FaerLlt::new(faerview.as_ref(), side).map_err(FaerLinalgError::Cholesky)?;
-        Ok(FaerCholeskyFactor { factor })
+        FaerCholeskyFactor::new(faerview.as_ref(), side).map_err(FaerLinalgError::Cholesky)
     }
 }
 
@@ -1700,23 +1417,7 @@ impl<S: Data<Elem = f64>> FaerQr for ArrayBase<S, Ix2> {
 pub fn rrqr_nullspace_basis<S: Data<Elem = f64>>(
     a: &ArrayBase<S, Ix2>,
 ) -> Result<(Array2<f64>, usize), FaerLinalgError> {
-    rrqr_nullspace_basis_inner(a, RrqrRankCutoff::WorkingPrecision)
-}
-
-/// How [`rrqr_nullspace_basis_with_cutoff`] and [`rrqr_nullspace_basis`]
-/// separate the rank from the null space.
-#[derive(Debug, Clone, Copy)]
-enum RrqrRankCutoff {
-    /// The factorization's rank at working precision ([`PivotedQrRank`]). This
-    /// asks "is this direction distinguishable from zero at all?".
-    WorkingPrecision,
-    /// A cutoff the caller supplies on the pivots `|R_ii|`, in the units of
-    /// `a`'s singular values. Use this when an external convention fixes the
-    /// null/range split (for example a penalty spectrum's
-    /// `spectral_tolerance`) rather than float representability, so two
-    /// consumers of the same object cannot disagree about which directions are
-    /// unpenalized.
-    Absolute(f64),
+    pivoted_nullspace_basis(a, |r| Ok(PivotedQrRank::of(r, a.nrows())?.rank))
 }
 
 /// Numerical rank of a column-pivoted Householder QR at working precision
@@ -1816,12 +1517,15 @@ pub fn rrqr_nullspace_basis_with_cutoff<S: Data<Elem = f64>>(
     a: &ArrayBase<S, Ix2>,
     cutoff: f64,
 ) -> Result<(Array2<f64>, usize), FaerLinalgError> {
-    rrqr_nullspace_basis_inner(a, RrqrRankCutoff::Absolute(cutoff))
+    pivoted_nullspace_basis(a, |r| {
+        Ok((0..r.nrows().min(r.ncols())).filter(|&i| r[(i, i)].abs() > cutoff).count())
+    })
 }
 
-fn rrqr_nullspace_basis_inner<S: Data<Elem = f64>>(
+/// [`rrqr_nullspace_basis`] with the rank that `rank_of` reads from the upper trapezoidal factor.
+fn pivoted_nullspace_basis<S: Data<Elem = f64>>(
     a: &ArrayBase<S, Ix2>,
-    cutoff: RrqrRankCutoff,
+    rank_of: impl FnOnce(MatRef<'_, f64>) -> Result<usize, FaerLinalgError>,
 ) -> Result<(Array2<f64>, usize), FaerLinalgError> {
     // A matrix with no nonzero entry has rank zero at any precision, and its
     // pivoted QR runs every Householder step on a zero column, whose reflector
@@ -1832,14 +1536,7 @@ fn rrqr_nullspace_basis_inner<S: Data<Elem = f64>>(
     }
     let faerview = FaerArrayView::new(a);
     let qr = ColumnPivotedQr::new(faerview.as_ref());
-    let r = qr.thin_r();
-    let rank = match cutoff {
-        RrqrRankCutoff::WorkingPrecision => PivotedQrRank::of(r, a.nrows())?.rank,
-        RrqrRankCutoff::Absolute(tol) => {
-            let diag_len = r.nrows().min(r.ncols());
-            (0..diag_len).filter(|&i| r[(i, i)].abs() > tol).count()
-        }
-    };
+    let rank = rank_of(qr.thin_r())?;
     let z = if rank >= a.nrows() {
         Array2::<f64>::zeros((a.nrows(), 0))
     } else if rank == 0 {
@@ -2009,7 +1706,33 @@ pub fn rrqr_from_gram_with_permutation<S: Data<Elem = f64>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::roundoff::{householder_qr_backward_band, symmetric_spectrum_rounding_band};
     use ndarray::{array, s};
+
+    /// A symmetric matrix of independent entries between −½ and ½.
+    fn symmetric(n: usize, seed: u64) -> Array2<f64> {
+        let mut state = seed;
+        let mut a = Array2::<f64>::zeros((n, n));
+        for j in 0..n {
+            for i in j..n {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                a[[i, j]] = (state >> 11) as f64 / (1_u64 << 53) as f64 - 0.5;
+                a[[j, i]] = a[[i, j]];
+            }
+        }
+        a
+    }
+
+    fn largest(a: &Array2<f64>) -> f64 {
+        a.iter().fold(0.0, |largest, value| largest.max(value.abs()))
+    }
+
+    fn assert_orthonormal(columns: &Array2<f64>) {
+        let gap = columns.t().dot(columns) - Array2::<f64>::eye(columns.ncols());
+        assert!(largest(&gap) < 1e-13, "{gap}");
+    }
 
     /// `svd` falls back on this factorization, so it has to be the same one.
     #[test]
@@ -2021,104 +1744,86 @@ mod tests {
             let (u, singular, vt) = svd_through_qr(a.view(), true, true).expect("through R");
             let (u, vt) = (u.expect("left vectors"), vt.expect("right vectors"));
             let (_, direct, _) = a.svd(false, false).expect("direct");
-            let rank = rows.min(cols);
-            assert_eq!((u.dim(), singular.len(), vt.dim()), ((rows, rank), rank, (rank, cols)));
-            let near = |got: &Array2<f64>, want: &Array2<f64>| {
-                got.iter().zip(want).all(|(got, want)| (got - want).abs() < 1e-12)
-            };
-            assert!(near(&(&u * &singular).dot(&vt), &a), "{rows} x {cols}: U S V' is not A");
-            assert!(near(&u.t().dot(&u), &Array2::eye(rank)), "{rows} x {cols}: U");
-            assert!(near(&vt.dot(&vt.t()), &Array2::eye(rank)), "{rows} x {cols}: V");
-            for (got, want) in singular.iter().zip(&direct) {
-                assert!((got - want).abs() < 1e-12, "{rows} x {cols}: {got} against {want}");
+            assert!(largest(&((&u * &singular).dot(&vt) - &a)) < 1e-12, "{rows} x {cols}");
+            assert_orthonormal(&u);
+            assert_orthonormal(&vt.t().to_owned());
+            assert!((&singular - &direct).iter().all(|gap| gap.abs() < 1e-12), "{singular} {direct}");
+        }
+    }
+
+    /// `A = V·diag(λ)·Vᵀ` with the eigenvalues ascending, so equal ones stand together, which the
+    /// callers that look for a repeated one rely on.
+    #[test]
+    fn an_eigendecomposition_gives_the_matrix_back_in_ascending_order() {
+        for n in [0, 1, 2, 3, 9, 36] {
+            let a = symmetric(n, 7);
+            for side in [Side::Lower, Side::Upper] {
+                let (values, vectors) = a.eigh(side).expect("finite");
+                assert!(values.windows(2).into_iter().all(|pair| pair[0] <= pair[1]), "{values}");
+                assert_orthonormal(&vectors);
+                assert!(largest(&((&vectors * &values).dot(&vectors.t()) - &a)) < 1e-13);
             }
         }
+        let broken = array![[1.0, 0.0], [f64::NAN, 1.0]];
+        assert!(matches!(
+            broken.eigh(Side::Lower),
+            Err(FaerLinalgError::SelfAdjointEigenNonFiniteInput { .. })
+        ));
+        assert!(Array2::<f64>::zeros((2, 3)).eigh(Side::Lower).is_err());
     }
 
-    fn sorted_spectrum(values: &Diag<f64>) -> Vec<f64> {
-        let column = values.as_ref().column_vector();
-        let mut spectrum: Vec<f64> = (0..column.nrows()).map(|k| column[k]).collect();
-        spectrum.sort_by(f64::total_cmp);
-        spectrum
-    }
-
-    /// A matrix whose squared entries underflow is decomposed at unit scale. On an exact
-    /// diagonal the scaled decomposition returns the diagonal itself, to the quantum. Positive
-    /// control: decomposed as given, the same matrix's `−2⁻¹⁰⁷⁴` came back as `−3.96e−320`.
+    /// The spectrum of `2ᵏ·A` is `2ᵏ` times that of `A`, to the last bit, also where the squares of
+    /// the entries underflow, and the triangle that is not named has no part in it. A penalty
+    /// `DᵀD` of second differences keeps its null pair at every scale.
     #[test]
-    fn an_underflowing_matrix_is_decomposed_at_unit_scale() {
-        let quantum = f64::from_bits(1);
-        let a = Mat::from_fn(2, 2, |i, j| match (i, j) {
-            (0, 0) => 3.0e-313,
-            (1, 1) => -quantum,
-            _ => 0.0,
-        });
-        let (given, _) = lower_triangle_evd(a.as_ref()).expect("decomposes as given");
-        let (scaled, _) = self_adjoint_evd(a.as_ref(), Side::Lower).expect("decomposes at unit scale");
-        let (given, scaled) = (sorted_spectrum(&given), sorted_spectrum(&scaled));
-        eprintln!("as given {given:?}; at unit scale {scaled:?}");
-        assert_eq!(scaled, vec![-quantum, 3.0e-313]);
-        assert_ne!(given, scaled, "the positive control: as given, the spectrum is not the diagonal");
-    }
-
-    /// The spectrum of a small matrix is resolved relative to its own size. The Gram has
-    /// eigenvalues down to `1e-9` of the largest, far above the rounding band. Positive control:
-    /// decomposed as given at `2⁻⁵²`, some of them leave that band.
-    #[test]
-    fn a_small_gram_keeps_its_small_eigenvalues() {
-        let n = 160;
-        let factor = Mat::<f64>::from_fn(n, n, |i, j| {
-            10.0_f64.powf(-4.5 * j as f64 / (n - 1) as f64) * ((i * j + i + 2 * j) as f64).cos() / (n as f64).sqrt()
-        });
-        let gram = factor.transpose() * factor.as_ref();
-        let unit = Mat::from_fn(n, n, |i, j| gram[(i.max(j), i.min(j))]);
-        let small = Mat::from_fn(n, n, |i, j| unit[(i, j)] * f64::EPSILON);
-        let spectrum = |values: &Diag<f64>, scale: f64| -> Vec<f64> {
-            sorted_spectrum(values).into_iter().map(|value| value / scale).collect()
-        };
-        let reference = spectrum(&self_adjoint_evd(unit.as_ref(), Side::Lower).expect("unit").0, 1.0);
-        let scaled = spectrum(&self_adjoint_evd(small.as_ref(), Side::Lower).expect("small").0, f64::EPSILON);
-        assert_eq!(scaled, reference);
-        // Nor does the triangle that is not read set the scale.
-        for (side, unread) in [(Side::Lower, (0, n - 1)), (Side::Upper, (n - 1, 0))] {
-            let mut stray = small.clone();
-            stray[unread] = 1.0e10;
-            let values = self_adjoint_evd(stray.as_ref(), side).expect("stray entry").0;
-            assert_eq!(spectrum(&values, f64::EPSILON), reference);
-        }
-        let given = lower_triangle_evd(small.as_ref()).expect("as given").0;
-        let band = crate::roundoff::symmetric_spectrum_rounding_band(&reference);
-        let error = spectrum(&given, f64::EPSILON)
-            .iter()
-            .zip(&reference)
-            .fold(0.0_f64, |worst, (given, value)| worst.max((given - value).abs()));
-        assert!(error > band, "as given, the worst eigenvalue error {error:e} stays inside {band:e}: the scaling of `self_adjoint_evd` can go");
-    }
-
-    /// A second-difference penalty `DᵀD` of rank `n − 2`, at `1e−300`, where its squared entries
-    /// underflow: its null pair lies within the spectrum's rounding band and the rest above it,
-    /// exactly as at unit scale.
-    #[test]
-    fn a_near_underflow_penalty_keeps_its_rank_and_null_space() {
+    fn a_spectrum_is_relative_to_the_size_of_its_matrix() {
         let n = 12;
-        let difference = Mat::<f64>::from_fn(n - 2, n, |i, j| match j as isize - i as isize {
+        let difference = Array2::from_shape_fn((n - 2, n), |(i, j)| match j as isize - i as isize {
             0 | 2 => 1.0,
             1 => -2.0,
             _ => 0.0,
         });
-        let unit = difference.transpose() * difference.as_ref();
-        for scale in [1.0, 1.0e-300] {
-            let penalty = Mat::from_fn(n, n, |i, j| unit[(i, j)] * scale);
-            let (values, _) = self_adjoint_evd(penalty.as_ref(), Side::Lower).expect("decomposes");
-            let spectrum = sorted_spectrum(&values);
-            let band = crate::roundoff::symmetric_spectrum_rounding_band(&spectrum);
-            let null = spectrum.iter().filter(|value| value.abs() <= band).count();
-            let penalized = spectrum.iter().filter(|&&value| value > band).count();
-            assert_eq!(
-                (null, penalized),
-                (2, n - 2),
-                "scale {scale:e}: spectrum {spectrum:?} against band {band:e}"
-            );
+        let penalty = difference.t().dot(&difference);
+        let (reference, _) = penalty.eigh(Side::Lower).expect("penalty");
+        let band = symmetric_spectrum_rounding_band(reference.as_slice().expect("contiguous"));
+        assert_eq!(reference.iter().filter(|value| value.abs() <= band).count(), 2, "{reference}");
+        for exponent in [-900, -52, 40] {
+            let scale = 2.0_f64.powi(exponent);
+            for (side, unread) in [(Side::Lower, [0, n - 1]), (Side::Upper, [n - 1, 0])] {
+                let mut scaled = &penalty * scale;
+                scaled[unread] = 1.0e10;
+                let (values, _) = scaled.eigh(side).expect("scaled penalty");
+                assert_eq!(values / scale, reference, "2^{exponent}");
+            }
+        }
+        let quantum = f64::from_bits(1);
+        let subnormal = array![[3.0e-313, 0.0], [0.0, -quantum]];
+        assert_eq!(subnormal.eigh(Side::Lower).expect("subnormal").0, array![-quantum, 3.0e-313]);
+    }
+
+    /// The bits of an eigendecomposition follow the degree faer splits it at, which is therefore
+    /// one constant for every pool (#2627). A neighbouring degree gives other bits, so faer does
+    /// read it.
+    #[test]
+    fn the_bits_of_an_eigendecomposition_do_not_follow_the_pool() {
+        let n = 1500;
+        let mut a = symmetric(n, 0x2627);
+        // With its largest entry in `[½, 1)`, the matrix is decomposed as it stands.
+        a[[0, 0]] = 0.75;
+        let by_rows = FaerArrayView::new(&a);
+        let a = by_rows.as_ref().transpose();
+        let bits = |(values, vectors): (Diag<f64>, Mat<f64>)| {
+            (diag_to_array(values.as_ref()), mat_to_array(vectors.as_ref()))
+        };
+        let on_a_pool_of = |threads| {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("pool");
+            bits(pool.install(|| self_adjoint_evd(a, Side::Lower)).expect("EVD"))
+        };
+        let alone = on_a_pool_of(1);
+        assert!(alone == on_a_pool_of(4) && alone == on_a_pool_of(24));
+        for (degree, same) in [(EVD_DEPLOYMENT_DEGREE, true), (EVD_DEPLOYMENT_DEGREE - 2, false)] {
+            let direct = lower_triangle_evd(a, Par::rayon(degree)).expect("EVD");
+            assert_eq!(bits(direct) == alone, same, "degree {degree}");
         }
     }
 
@@ -2133,7 +1838,7 @@ mod tests {
         ] {
             let lower = definite_cholesky(&definite).expect("definite").lower_triangular();
             let gap = lower.dot(&lower.t()) - &definite;
-            assert!(gap.iter().all(|value| value.abs() <= 1.0e-15 * definite[[0, 0]]));
+            assert!(largest(&gap) <= 1.0e-15 * definite[[0, 0]]);
         }
         // The points (i, 0.1·i) span one direction: the second pivot is rounding.
         let line = Array2::from_shape_fn((7, 2), |(i, j)| i as f64 * [1.0, 0.1][j]);
@@ -2147,46 +1852,90 @@ mod tests {
         }
     }
 
-    /// The zero matrix has rank 0 and a finite factor; a matrix with one exactly
-    /// zero column among independent ones keeps the rank of the others (#1090).
+    /// `(A + ΔA)·x̂ = b` with `|ΔA| ≤ γ_{3n}·|L||U|`, where partial pivoting keeps `|l| ≤ 1` and
+    /// `|u| ≤ 2^{n−1}·max|a|`. The zero in the first place forces an exchange of rows.
     #[test]
-    fn pivoted_qr_rank_reads_exact_zeros_as_rank_deficiency() {
-        let zero = Array2::<f64>::zeros((5, 3));
-        let rrqr = rrqr_with_permutation(&zero).expect("the zero matrix factors");
-        assert_eq!(rrqr.rank, 0, "the zero matrix has rank 0");
-        let with_zero_column = array![
-            [1.0, 0.0, 2.0],
-            [0.0, 0.0, 1.0],
-            [3.0, 0.0, 0.5],
-            [1.0, 0.0, -1.0]
-        ];
-        let rrqr = rrqr_with_permutation(&with_zero_column).expect("a zero column factors");
-        assert_eq!(rrqr.rank, 2, "an exactly zero column adds no rank");
+    fn an_lu_solve_stays_within_its_backward_error() {
+        let a = array![[0.0, 2.0, 1.0], [1.0, 1.0, 0.0], [3.0, 0.0, 1.0]];
+        let b = array![[-1.0], [-1.0], [6.0]];
+        let lu = FaerLu::new(FaerArrayView::new(&a).as_ref()).expect("nonsingular");
+        let x = mat_to_array(lu.solve(FaerArrayView::new(&b).as_ref()).as_ref());
+        let size: f64 = x.iter().map(|x| x.abs()).sum();
+        assert!(largest(&(a.dot(&x) - &b)) <= accumulation_growth(9) * 3.0 * 4.0 * 3.0 * size, "{x}");
+        assert!(largest(&(&x - &array![[1.0], [-2.0], [3.0]])) <= 1e-12, "{x}");
+        let singular = array![[1.0, 2.0], [2.0, 4.0]];
+        assert_eq!(FaerLu::new(FaerArrayView::new(&singular).as_ref()).err(), Some(1));
     }
 
-    /// A zero leading entry forces a row exchange, and the solve meets LU's backward-error
-    /// bound: `(A + ΔA)x̂ = b` with `|ΔA| ≤ γ_{3n}|L||U|`, where partial pivoting keeps
-    /// `|l| ≤ 1` and `|u| ≤ 2^{n−1} max|a|`, so `|L||U| ≤ n·2^{n−1}·max|a|` entrywise.
+    /// #2901: `[[0, 1], [1, 0]]` has no pivot on its diagonal and the eigenvalues ±1.
     #[test]
-    fn partial_pivot_lu_solves_within_its_backward_error_and_refuses_a_singular_matrix() {
-        let a = Mat::from_fn(3, 3, |i, j| [[0.0, 2.0, 1.0], [1.0, 1.0, 0.0], [3.0, 0.0, 1.0]][i][j]);
-        let b = Mat::from_fn(3, 1, |i, _| [-1.0, -1.0, 6.0][i]);
-        let lu = FaerLu::new(a.as_ref()).expect("a nonsingular matrix factors");
-        let x = lu.solve(b.as_ref());
-        let n = 3;
-        let gamma = (3 * n) as f64 * f64::EPSILON / (1.0 - (3 * n) as f64 * f64::EPSILON);
-        let x_sum: f64 = (0..n).map(|k| x[(k, 0)].abs()).sum();
-        let bound = gamma * (n as f64) * 2f64.powi(n as i32 - 1) * 3.0 * x_sum;
-        for i in 0..n {
-            let residual: f64 = (0..n).map(|k| a[(i, k)] * x[(k, 0)]).sum::<f64>() - b[(i, 0)];
-            assert!(residual.abs() <= bound, "row {i}: residual {residual:e} against {bound:e}");
+    fn the_inertia_counts_a_pivot_block_by_its_eigenvalues() {
+        for (a, counts, smallest) in [
+            (array![[0.0, 1.0], [1.0, 0.0]], (1, 0, 1), -1.0),
+            (array![[3.0, 0.0, 0.0], [0.0, -2.0, 0.0], [0.0, 0.0, 0.0]], (1, 1, 1), -2.0),
+        ] {
+            let inertia = factorize_signed_symmetric(&a).expect("finite").inertia();
+            assert_eq!((inertia.negative, inertia.zero, inertia.positive), counts, "{inertia:?}");
+            assert!((inertia.smallest_pivot - smallest).abs() <= 4.0 * f64::EPSILON, "{inertia:?}");
         }
-        for (k, want) in [1.0, -2.0, 3.0].into_iter().enumerate() {
-            assert!((x[(k, 0)] - want).abs() <= 1.0e-12, "x[{k}] = {}", x[(k, 0)]);
-        }
+    }
 
-        let singular = Mat::from_fn(2, 2, |i, j| [[1.0, 2.0], [2.0, 4.0]][i][j]);
-        assert_eq!(FaerLu::new(singular.as_ref()).err(), Some(1));
+    /// The rank counts the trailing blocks of `R` above the backward error of the factorization
+    /// (#4045), so `diag(1, s)` loses its second column where `s` meets that error and the
+    /// Hilbert matrix of condition 1.5e10 loses none. The null space of `Aᵀ` has the rest.
+    #[test]
+    fn a_pivoted_qr_tells_the_rank_from_rounding() {
+        let band = householder_qr_backward_band(6, 2, 1.0);
+        let diagonal = |small: f64| {
+            let mut a = Array2::<f64>::zeros((6, 2));
+            (a[[0, 0]], a[[1, 1]]) = (1.0, small);
+            a
+        };
+        for (a, expected) in [
+            (Array2::zeros((5, 3)), 0),
+            (Array2::zeros((3, 3)), 0),
+            (array![[1.0, 0.0, 2.0], [0.0, 0.0, 1.0], [3.0, 0.0, 0.5], [1.0, 0.0, -1.0]], 2),
+            (diagonal(10.0 * band), 2),
+            (diagonal(0.1 * band), 1),
+            (Array2::from_shape_fn((8, 8), |(i, j)| 1.0 / (i + j + 1) as f64), 8),
+        ] {
+            assert_eq!(rrqr_with_permutation(&a).expect("finite").rank, expected, "{a}");
+            let (null, rank) = rrqr_nullspace_basis(&a).expect("finite");
+            assert_eq!((rank, null.dim()), (expected, (a.nrows(), a.nrows() - expected)));
+            assert_orthonormal(&null);
+            assert!(largest(&a.t().dot(&null)) < 1e-10, "{a}");
+        }
+        let (null, rank) = rrqr_nullspace_basis_with_cutoff(&diagonal(1e-3), 1e-2).expect("finite");
+        assert_eq!((rank, null.ncols()), (1, 5));
+        // Beyond `γ < 1` there is no bound on the error, and no rank is told from zero.
+        assert!(householder_qr_backward_band(1 << 40, 1 << 20, 1.0).is_infinite());
+
+        let broken = array![[1.0, 0.0], [0.0, f64::NAN]];
+        assert!(rrqr_with_permutation(&broken).is_err() && rrqr_nullspace_basis(&broken).is_err());
+        assert!(rrqr_with_permutation(&Array2::<f64>::zeros((0, 3))).is_err());
+    }
+
+    /// The pivots take the longest column first and a copy of an earlier one last, by which the
+    /// callers name the redundant columns, also when they are read from the Gram matrix.
+    #[test]
+    fn a_pivoted_qr_puts_the_redundant_columns_last() {
+        let by_length = array![[1.0, 0.0], [0.0, 2.0], [0.0, 0.0]];
+        let pivots = rrqr_with_permutation(&by_length).expect("finite");
+        assert_eq!((pivots.rank, pivots.column_permutation), (2, vec![1, 0]));
+
+        let design = |columns: &[fn(f64) -> f64]| {
+            Array2::from_shape_fn((48, columns.len()), |(i, j)| columns[j](i as f64 / 23.5 - 1.0))
+        };
+        let aliased = design(&[|_| 1.0, |x| x, |x| x, |x| x * x]);
+        let tall = rrqr_with_permutation(&aliased).expect("finite");
+        let gram = rrqr_from_gram_with_permutation(&fast_ata(&aliased), 48).expect("finite");
+        assert_eq!(tall.rank, 3);
+        for order in [tall.column_permutation, gram.column_permutation] {
+            assert!(order[3] == 1 || order[3] == 2, "{order:?}");
+        }
+        let full = design(&[|_| 1.0, |x| x, |x| x * x, |x| x * x * x, |x| (3.0 * x).sin()]);
+        let gram = rrqr_from_gram_with_permutation(&fast_ata(&full), 48).expect("finite");
+        assert_eq!(gram.rank, 5);
     }
 
     /// Two equal columns share their coefficient, and a row of weight `1e12` leaves the fit of the
@@ -2200,10 +1949,9 @@ mod tests {
             [1.0, 1.0, 3.0, 3.0],
         ];
         let expected = array![1.5, 1.5, -2.0, 0.25];
-        for heavy_first in [false, true] {
+        for (at, tie) in [(1, 0), (0, 4)] {
             let mut a = Array2::<f64>::zeros((5, 4));
             let mut b = Array1::<f64>::zeros(5);
-            let (at, tie) = if heavy_first { (1, 0) } else { (0, 4) };
             a.slice_mut(s![at..at + 4, ..]).assign(&light);
             b.slice_mut(s![at..at + 4]).assign(&light.dot(&expected));
             // `x_2 + 8 x_3 = 0` holds for the expected solution, so its weight changes nothing.
@@ -2211,18 +1959,10 @@ mod tests {
             a[[tie, 3]] = 8e12;
             let fit = shortest_least_squares(&a, &b, &Array1::ones(4), &Array1::zeros(5))
                 .expect("a finite system");
-            assert_eq!(fit.range.ncols(), 3, "rank with the heavy row first: {heavy_first}");
-            for (found, wanted) in fit.solution.iter().zip(&expected) {
-                assert!(
-                    (found - wanted).abs() < 1e-12,
-                    "{} with the heavy row first: {heavy_first}",
-                    fit.solution
-                );
-            }
-            let gram = fit.range.t().dot(&fit.range);
-            for ((i, j), value) in gram.indexed_iter() {
-                assert!((value - f64::from(u8::from(i == j))).abs() < 1e-14, "{gram}");
-            }
+            assert_eq!(fit.range.ncols(), 3, "heavy row {tie}");
+            let gap = &fit.solution - &expected;
+            assert!(gap.iter().all(|gap| gap.abs() < 1e-12), "{} {tie}", fit.solution);
+            assert_orthonormal(&fit.range);
             for ((row, j), value) in fit.range.dot(&fit.factor).indexed_iter() {
                 let wanted = a[[row, fit.order[j]]];
                 let size = if row == tie { 1e13 } else { 1.0 };
@@ -2232,805 +1972,67 @@ mod tests {
     }
 
     #[test]
-    fn rrqr_nullspace_basis_is_orthonormal_and_annihilates_transpose() {
-        let a = array![[1.0, 0.0], [1.0, 0.0], [0.0, 2.0], [0.0, 0.0],];
-        let (z, rank) =
-            rrqr_nullspace_basis(&a).expect("RRQR should succeed");
-        assert_eq!(rank, 2);
-        assert_eq!(z.nrows(), 4);
-        assert_eq!(z.ncols(), 2);
-
-        let gram = z.t().dot(&z);
-        let ident = Array2::<f64>::eye(z.ncols());
-        let gram_err = (&gram - &ident)
-            .iter()
-            .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-        assert!(gram_err < 1e-10, "Z is not orthonormal: {gram_err:e}");
-
-        let residual = a.t().dot(&z);
-        let resid_max = residual.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-        assert!(resid_max < 1e-10, "A^T Z residual too large: {resid_max:e}");
-    }
-
-    #[test]
-    fn rrqr_with_permutation_attributes_redundant_column() {
-        // 3 columns, column 2 is a duplicate of column 0 → rank 2, column 2
-        // is the redundant one that the pivoted QR should demote past the
-        // rank threshold. (Column 1 contributes a different direction.)
-        let a = array![
-            [1.0, 0.0, 1.0],
-            [1.0, 0.0, 1.0],
-            [0.0, 2.0, 0.0],
-            [0.0, 0.0, 0.0],
-        ];
-        let result =
-            rrqr_with_permutation(&a).expect("RRQR should succeed");
-        assert_eq!(result.rank, 2);
-        assert_eq!(result.column_permutation.len(), 3);
-        let demoted = result.column_permutation[result.rank..].to_vec();
-        assert!(
-            demoted.contains(&2) || demoted.contains(&0),
-            "demoted suffix should include one of the aliased columns (0 or 2), got {demoted:?}"
-        );
-        let mut sorted = result.column_permutation.clone();
-        sorted.sort();
-        assert_eq!(
-            sorted,
-            vec![0, 1, 2],
-            "permutation must be a valid bijection on 0..n"
-        );
-    }
-
-    /// A column-pivoted QR orders columns by decreasing pivot norm, so on this
-    /// fixture (`‖a_0‖ = 1`, `‖a_1‖ = 2`) the permutation is emphatically *not*
-    /// identity: Businger–Golub pivoting takes column 1 first, and with only
-    /// two columns a bijection whose first entry is 1 is fully determined as
-    /// `[1, 0]`. The previous version sorted the permutation before comparing
-    /// it to `[0, 1]` — true of *any* two-element permutation — which destroyed
-    /// exactly the ordering information the test was named for, and the name
-    /// ("identity-like") asserted the opposite of what a pivoted QR does here.
-    #[test]
-    fn rrqr_with_permutation_pivots_the_larger_norm_column_first() {
-        let a = array![[1.0, 0.0], [0.0, 2.0], [0.0, 0.0]];
-        let result =
-            rrqr_with_permutation(&a).expect("RRQR should succeed");
-        assert_eq!(result.rank, 2);
-        let perm = result.column_permutation.clone();
-
-        let mut sorted = perm.clone();
-        sorted.sort();
-        assert_eq!(
-            sorted,
-            vec![0, 1],
-            "permutation must be a bijection on 0..n, got {perm:?}"
-        );
-
-        // Unsorted pivot order: the load-bearing assertion.
-        assert_eq!(
-            perm,
-            vec![1, 0],
-            "column-pivoted QR must take the larger-norm column (1, norm 2) \
-             before the smaller (0, norm 1), got {perm:?}"
-        );
-
-        // The property that order encodes, stated independently of the literal
-        // above: original column norms are non-increasing in pivot order.
-        let norms: Vec<f64> = perm
-            .iter()
-            .map(|&j| a.column(j).iter().map(|value| value * value).sum::<f64>().sqrt())
-            .collect();
-        for window in norms.windows(2) {
-            assert!(
-                window[0] >= window[1],
-                "pivoted column norms must be non-increasing, got {norms:?}"
-            );
+    fn a_binary_exponent_is_the_floor_of_the_logarithm() {
+        for exponent in -1074..=1023 {
+            let power = f64::from(exponent).exp2();
+            assert_eq!(binary_exponent(power), exponent);
+            if exponent > -1074 {
+                assert_eq!(binary_exponent(-1.5 * power), exponent);
+            }
         }
+        assert_eq!(binary_exponent(f64::MAX), 1023);
     }
 
+    /// `R` of `2ᵏ·A` is `2ᵏ` times that of `A` to the last bit, with and without pivoting, from
+    /// where the squares of the entries underflow to where they overflow. At −600 the factor that
+    /// brings the matrix to [`HOUSEHOLDER_BINADE`] is itself no double and goes on in two steps.
     #[test]
-    fn rrqr_with_permutation_rejects_zero_rows() {
-        let a = Array2::<f64>::zeros((0, 3));
-        assert!(rrqr_with_permutation(&a).is_err());
-    }
-
-    #[test]
-    fn rrqr_nullspace_basis_square_zero_matrix_is_finite_identity() {
-        // Square zero matrix (the parametric-only penalty case): null(A^T) is
-        // the whole space, so the basis must be a finite orthonormal 3x3 set.
-        let a = Array2::<f64>::zeros((3, 3));
-        let (z, rank) =
-            rrqr_nullspace_basis(&a).expect("RRQR should succeed");
-        assert_eq!(rank, 0);
-        assert_eq!(z.dim(), (3, 3));
-        assert!(
-            z.iter().all(|v| v.is_finite()),
-            "square zero matrix produced a non-finite null basis: {z:?}"
-        );
-        let gram = z.t().dot(&z);
-        let ident = Array2::<f64>::eye(3);
-        let gram_err = (&gram - &ident)
-            .iter()
-            .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-        assert!(gram_err < 1e-10, "Z is not orthonormal: {gram_err:e}");
-    }
-
-    #[test]
-    fn rrqr_nullspace_basis_detectszero_rank_matrix() {
-        let a = Array2::<f64>::zeros((5, 2));
-        let (z, rank) =
-            rrqr_nullspace_basis(&a).expect("RRQR should succeed");
-        assert_eq!(rank, 0);
-        assert_eq!(z.dim(), (5, 5));
-        let ident = Array2::<f64>::eye(5);
-        let max_err = (&z.slice(s![.., ..5]).to_owned() - &ident)
-            .iter()
-            .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-        assert!(max_err < 1e-10, "zero matrix should yield identity basis");
-    }
-
-    //
-    // Eigendecomposition NoConvergence on pathological matrices
-    //
-    // These tests lock down the hardened contract for FaerEigh::eigh:
-    // non-finite input must be rejected explicitly, while finite symmetric
-    // matrices still produce finite spectra.
-    //
-
-    #[test]
-    fn eigh_on_nan_matrix_rejects_non_finite_input() {
-        let mat = array![
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0, 2.0, 0.0, 0.0],
-            [0.0, 0.0, 3.0, f64::NAN],
-            [0.0, 0.0, f64::NAN, 4.0]
-        ];
-        let err = mat
-            .eigh(Side::Lower)
-            .expect_err("non-finite symmetric input must be rejected");
-        assert!(matches!(
-            err,
-            FaerLinalgError::SelfAdjointEigenNonFiniteInput { .. }
-        ));
-    }
-
-    #[test]
-    fn eigh_succeeds_on_same_structure_without_nan() {
-        // Control: the same matrix with finite values produces finite eigenvalues.
-        let mat = array![[1.0, 0.5, 0.1], [0.5, 2.0, 0.3], [0.1, 0.3, 1.5]];
-        let (evals, _) = mat
-            .eigh(Side::Lower)
-            .expect("eigh should succeed on a well-conditioned finite matrix");
-        assert!(
-            evals.iter().all(|&v| v.is_finite()),
-            "all eigenvalues should be finite"
-        );
-    }
-
-    /// An exactly duplicated column comes last in the Gram-driven pivot order
-    /// (gam#933): the caller names redundant columns by that order.
-    #[test]
-    fn gram_rrqr_places_an_exact_duplicate_last() {
-        // Joint design [1, x | x, x²] with x ∈ [-1, 1]: columns 1 and 2 are an
-        // EXACT duplicate (the #933 callback-owned alias), so the true rank is 3.
-        let n = 48usize;
-        let x: Vec<f64> = (0..n)
-            .map(|i| -1.0 + 2.0 * (i as f64) / (n as f64 - 1.0))
-            .collect();
-        let mut a = Array2::<f64>::zeros((n, 4));
-        for i in 0..n {
-            a[[i, 0]] = 1.0;
-            a[[i, 1]] = x[i];
-            a[[i, 2]] = x[i];
-            a[[i, 3]] = x[i] * x[i];
-        }
-        // The tall (un-squared) RRQR is the full-precision reference: it must see
-        // rank 3 and demote one of the duplicate x columns.
-        let tall = rrqr_with_permutation(&a).expect("tall RRQR should succeed");
-        assert_eq!(tall.rank, 3, "tall RRQR must demote the exact alias");
-
-        let unit = Array1::<f64>::ones(n);
-        let gram = fast_xt_diag_x_with_parallelism(&a, &unit, faer::get_global_parallelism());
-        let gram_rrqr =
-            rrqr_from_gram_with_permutation(&gram, n).expect("Gram RRQR should succeed");
-        let last = gram_rrqr.column_permutation[3];
-        assert!(last == 1 || last == 2, "a copy of x must come last, got column {last}");
-    }
-
-    /// A full-rank, moderately conditioned design keeps every column.
-    #[test]
-    fn gram_rrqr_keeps_every_column_of_a_full_rank_design() {
-        let n = 200usize;
-        let p = 5usize;
-        let mut a = Array2::<f64>::zeros((n, p));
-        // Deterministic, well-separated columns (distinct low-order polynomials).
-        for i in 0..n {
-            let t = (i as f64) / (n as f64 - 1.0);
-            a[[i, 0]] = 1.0;
-            a[[i, 1]] = t;
-            a[[i, 2]] = t * t;
-            a[[i, 3]] = t * t * t;
-            a[[i, 4]] = (t * 6.0).sin();
-        }
-        let unit = Array1::<f64>::ones(n);
-        let gram = fast_xt_diag_x_with_parallelism(&a, &unit, faer::get_global_parallelism());
-        let gram_rrqr =
-            rrqr_from_gram_with_permutation(&gram, n).expect("Gram RRQR should succeed");
-        assert_eq!(gram_rrqr.rank, p, "full-rank design must keep all columns");
-    }
-
-    /// gam#4045: the rank is the number of trailing blocks of `R̂` above the
-    /// pivoted-QR backward-error band, and nothing else. `diag(1, s)` has
-    /// `T_1 = s`, so the cut sits at `s = band`: a decade above it is kept, a
-    /// decade below it is dropped.
-    #[test]
-    fn rrqr_rank_cut_sits_at_the_householder_backward_error_band_4045() {
-        let rows = 6usize;
-        let band_of = |s: f64| {
-            crate::roundoff::householder_qr_backward_band(rows, 2, (1.0 + s * s).sqrt())
+    fn a_triangular_factor_is_relative_to_the_size_of_its_matrix() {
+        let a = Mat::<f64>::from_fn(300, 24, |i, j| {
+            let x = i as f64 / 299.0 - j as f64 / 23.0;
+            0.1 * (-(24.0 * x).powi(2)).exp() + 0.01 * ((i * (j + 2)) as f64).cos()
+        });
+        let scaled = |a: MatRef<'_, f64>, exponent| {
+            let mut a = a.to_owned();
+            scale_by_power_of_two(a.as_mut(), exponent);
+            a
         };
-        let unit_band = band_of(0.0);
-        assert_eq!(
-            unit_band,
-            {
-                let gamma = crate::roundoff::accumulation_growth(2 * (15 * rows + 76) + 3);
-                gamma / (1.0 - gamma)
-            },
-            "band must be γ_K/(1−γ_K)·‖R‖_F with K = min(m,n)·(15m+76) + 3"
-        );
-        for (s, expected_rank) in [(10.0 * unit_band, 2usize), (0.1 * unit_band, 1usize)] {
-            let mut a = Array2::<f64>::zeros((rows, 2));
-            a[[0, 0]] = 1.0;
-            a[[1, 1]] = s;
-            let result = rrqr_with_permutation(&a).expect("RRQR should succeed");
-            assert_eq!(
-                result.rank, expected_rank,
-                "s = {s:e} against band {:e}",
-                result.rank_tol
-            );
-            assert_eq!(result.rank_tol, band_of(s));
+        let (plain, pivoted) = (HouseholderQr::new(a.as_ref()), ColumnPivotedQr::new(a.as_ref()));
+        for exponent in [-600, -40, 3, 40, 600, 900] {
+            let of = scaled(a.as_ref(), exponent);
+            let (r, turned) = (HouseholderQr::new(of.as_ref()), ColumnPivotedQr::new(of.as_ref()));
+            assert!(scaled(r.r(), -exponent) == plain.r, "2^{exponent}");
+            assert!(scaled(turned.thin_r(), -exponent) == pivoted.r, "2^{exponent}, pivoted");
+            assert_eq!(turned.forward, pivoted.forward);
+        }
+        let rows = mat_to_array(a.as_ref());
+        let (q, r) = rows.qr().expect("finite");
+        assert_orthonormal(&q);
+        assert!(largest(&(q.dot(&r) - &rows)) < 1e-14);
+        // Stored by rows, a column is not contiguous and faer squares its norm, which is many times
+        // the largest entry here and stays finite.
+        let long = Array2::from_shape_fn((300, 40), |(i, j)| 1.0 + (0.7 * (i * (j + 1)) as f64).sin());
+        let gram = long.t().dot(&long);
+        let r = householder_r(long);
+        assert!((r.t().dot(&r) - &gram).iter().all(|gap| gap.abs() <= 1e-12 * largest(&gram)));
+        for mut without_a_size in [Mat::<f64>::zeros(4, 3), Mat::<f64>::full(4, 3, f64::NAN)] {
+            assert_eq!(scale_for_householder(without_a_size.as_mut()), 0);
         }
     }
 
-    /// gam#4045: the band is the QR's own backward error, so a matrix that is
-    /// full rank to working precision keeps every column however badly it is
-    /// conditioned. The 8×8 Hilbert matrix has `κ₂ ≈ 1.5·10¹⁰`; its smallest
-    /// trailing block is far above `γ_K·‖H‖_F`.
+    /// While several fits share the pool, a product is sequential on every thread, and no longer
+    /// once they are done, whether they return or panic (#2074).
     #[test]
-    fn rrqr_keeps_an_ill_conditioned_full_rank_matrix_4045() {
-        let n = 8usize;
-        let hilbert = Array2::from_shape_fn((n, n), |(i, j)| 1.0 / ((i + j + 1) as f64));
-        let result = rrqr_with_permutation(&hilbert).expect("RRQR should succeed");
-        assert_eq!(result.rank, n);
-        let (z, rank) = rrqr_nullspace_basis(&hilbert).expect("RRQR should succeed");
-        assert_eq!(rank, n);
-        assert_eq!(z.ncols(), 0);
-    }
+    fn a_product_stays_sequential_beside_other_fits() {
+        let elsewhere = || std::thread::spawn(pool_parallelism).join().expect("degree");
+        with_faer_sequential(|| {
+            with_faer_sequential(|| assert_eq!(elsewhere(), Par::Seq));
+            assert_eq!(elsewhere(), Par::Seq);
+        });
+        assert!(catch_unwind(|| with_faer_sequential(|| -> () { panic!("a fit that fails") })).is_err());
+        assert_ne!(elsewhere(), Par::Seq);
 
-    /// gam#4045: the band has a finite derivation only while `γ_K < 1`. Past
-    /// that there is no backward-error bound, and the band is infinite rather
-    /// than a meaningless finite threshold.
-    #[test]
-    fn householder_band_is_infinite_without_a_backward_error_bound_4045() {
-        assert_eq!(crate::roundoff::householder_reflector_roundings(10), 226);
-        assert!(crate::roundoff::householder_qr_backward_band(1 << 40, 1 << 20, 1.0).is_infinite());
-        assert_eq!(crate::roundoff::householder_qr_backward_band(10, 3, 0.0), 0.0);
-    }
-
-    /// A non-finite factor has no rank; it is refused, not counted.
-    #[test]
-    fn rrqr_refuses_a_non_finite_matrix_4045() {
-        let mut a = Array2::<f64>::eye(3);
-        a[[1, 2]] = f64::NAN;
-        assert!(rrqr_with_permutation(&a).is_err());
-        assert!(rrqr_nullspace_basis(&a).is_err());
-    }
-
-    // ── FaerSequentialScope (#2074) ───────────────────────────────────────────
-    //
-    // The guard pins faer's process-global parallelism to `Par::Seq` for its
-    // lifetime and restores the prior policy when the outermost guard drops.
-    // This is the primitive that closes the K=1 `sae_manifold_fit` deadlock: a
-    // faer high-level solver reached from inside a topology-race Rayon worker
-    // would otherwise fan a nested `spindle` barrier pool and park at 0% CPU.
-    //
-    // The setting is process-global, so this is one test: a second one that enters a
-    // scope or sets it in the same binary would be seen by this one.
-
-    #[test]
-    fn faer_sequential_scope_sets_seq_inside_and_restores_after() {
-        let baseline = faer::get_global_parallelism();
-        // Establish a definitely-parallel baseline so the "restores" assertion is
-        // meaningful (not vacuously Seq already).
-        faer::set_global_parallelism(Par::rayon(4));
-        assert_eq!(
-            faer::get_global_parallelism(),
-            Par::rayon(4),
-            "baseline must be the parallel policy we just set",
-        );
-
-        {
-            let faer_seq_guard = FaerSequentialScope::enter();
-            assert_eq!(
-                faer::get_global_parallelism(),
-                Par::Seq,
-                "faer must be pinned to Par::Seq inside the scope",
-            );
-
-            // Nested guard: still Seq, and the inner drop must NOT restore early.
-            {
-                let faer_seq_inner_guard = FaerSequentialScope::enter();
-                assert_eq!(
-                    faer::get_global_parallelism(),
-                    Par::Seq,
-                    "nested scope stays Par::Seq",
-                );
-                drop(faer_seq_inner_guard);
-            }
-            assert_eq!(
-                faer::get_global_parallelism(),
-                Par::Seq,
-                "inner drop must not restore while outer scope is still live",
-            );
-            drop(faer_seq_guard);
-        }
-
-        assert_eq!(
-            faer::get_global_parallelism(),
-            Par::rayon(4),
-            "outermost drop must restore the pre-scope parallelism policy",
-        );
-
-        // The convenience wrapper behaves identically and returns the body value.
-        let observed = with_faer_sequential(|| faer::get_global_parallelism());
-        assert_eq!(
-            observed,
-            Par::Seq,
-            "with_faer_sequential runs body under Seq"
-        );
-        assert_eq!(
-            faer::get_global_parallelism(),
-            Par::rayon(4),
-            "with_faer_sequential restores after the body returns",
-        );
-
-        // Restore the binary-wide baseline.
-        faer::set_global_parallelism(baseline);
-    }
-}
-
-#[cfg(test)]
-mod evd_degree_2627_tests {
-    use super::*;
-
-    fn words(values: &Diag<f64>, vectors: &Mat<f64>) -> Vec<u64> {
-        let mut out: Vec<u64> = values.as_ref().column_vector().iter().map(|v| v.to_bits()).collect();
-        for j in 0..vectors.ncols() {
-            for i in 0..vectors.nrows() {
-                out.push(vectors[(i, j)].to_bits());
-            }
-        }
-        out
-    }
-
-    fn sequential_words(a: MatRef<'_, f64>) -> Vec<u64> {
-        let n = a.nrows();
-        let mut s = Diag::<f64>::zeros(n);
-        let mut u = Mat::<f64>::zeros(n, n);
-        let mut mem = MemBuffer::new(faer::linalg::evd::self_adjoint_evd_scratch::<f64>(
-            n,
-            faer::linalg::evd::ComputeEigenvectors::Yes,
-            Par::Seq,
-            Default::default(),
-        ));
-        faer::linalg::evd::self_adjoint_evd(
-            a,
-            s.as_mut(),
-            Some(u.as_mut()),
-            Par::Seq,
-            MemStack::new(&mut mem),
-            Default::default(),
-        )
-        .expect("sequential EVD");
-        words(&s, &u)
-    }
-
-    /// Every self-adjoint EVD carries the same words on pools of width 1, 4 and
-    /// 24, because its degree is [`evd_parallelism`] rather than the pool's.
-    /// The positive control shows that at this dimension a different degree
-    /// gives different words, so the pin cannot pass below faer's parallel
-    /// threshold.
-    #[test]
-    fn self_adjoint_evd_words_do_not_depend_on_the_pool_width_2627() {
-        let n = 1500usize;
-        let mut state = 0x2627_E7D0_u64;
-        let mut a = Mat::<f64>::zeros(n, n);
-        for j in 0..n {
-            for i in j..n {
-                state = state
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1_442_695_040_888_963_407);
-                let value = (state >> 11) as f64 / (1_u64 << 53) as f64 - 0.5;
-                a[(i, j)] = value;
-                a[(j, i)] = value;
-            }
-        }
-        let at_width = |width: usize| {
-            let pool = rayon::ThreadPoolBuilder::new().num_threads(width).build().expect("pool");
-            pool.install(|| {
-                let (values, vectors) = self_adjoint_evd(a.as_ref(), Side::Lower).expect("EVD");
-                words(&values, &vectors)
-            })
-        };
-        let single = at_width(1);
-        assert_eq!(single, at_width(4));
-        assert_eq!(single, at_width(24));
-        assert_ne!(
-            single,
-            sequential_words(a.as_ref()),
-            "at n={n} the degree must change the words, or this pin is vacuous"
-        );
-    }
-
-    /// The deployment degree reaches faer as the chunk count of its tridiagonal
-    /// reduction. At n = 1500, above faer's parallel grain, a neighbouring degree
-    /// partitions the trailing matvec differently and gives different words (degree
-    /// 22 against 24). If a faer change stopped reading the degree,
-    /// or capped its split count below it, these words would agree, and the words
-    /// pin above could keep passing with the deployment degree inert.
-    #[test]
-    fn evd_deployment_degree_reaches_faer_as_its_chunk_count_2627() {
-        let n = 1500usize;
-        assert!(
-            matches!(evd_parallelism(n), Par::Rayon(degree) if degree.get() == EVD_DEPLOYMENT_DEGREE),
-            "the self-adjoint EVD must hand faer the deployment degree"
-        );
-        let mut state = 0x2627_E7D0_u64;
-        let mut a = Mat::<f64>::zeros(n, n);
-        for j in 0..n {
-            for i in j..n {
-                state = state
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1_442_695_040_888_963_407);
-                let value = (state >> 11) as f64 / (1_u64 << 53) as f64 - 0.5;
-                a[(i, j)] = value;
-                a[(j, i)] = value;
-            }
-        }
-        let words_at = |par: Par| {
-            let mut s = Diag::<f64>::zeros(n);
-            let mut u = Mat::<f64>::zeros(n, n);
-            let mut mem = MemBuffer::new(faer::linalg::evd::self_adjoint_evd_scratch::<f64>(
-                n,
-                faer::linalg::evd::ComputeEigenvectors::Yes,
-                par,
-                Default::default(),
-            ));
-            faer::linalg::evd::self_adjoint_evd(
-                a.as_ref(),
-                s.as_mut(),
-                Some(u.as_mut()),
-                par,
-                MemStack::new(&mut mem),
-                Default::default(),
-            )
-            .expect("EVD at a fixed degree");
-            words(&s, &u)
-        };
-        assert_ne!(
-            words_at(Par::rayon(EVD_DEPLOYMENT_DEGREE)),
-            words_at(Par::rayon(EVD_DEPLOYMENT_DEGREE - 2)),
-            "at n={n} a neighbouring degree must change the words: the degree is faer's chunk count"
-        );
-    }
-}
-
-#[cfg(test)]
-mod eigh_ordering_contract_tests {
-    use super::*;
-    use ndarray::Array2;
-
-    /// `FaerEigh::eigh` returns eigenvalues in ASCENDING order, and at least one
-    /// consumer's correctness depends on it while nothing pinned it.
-    ///
-    /// `gam-sae`'s `canonicalize_exact_a_rank_clusters`
-    /// (`crates/gam-sae/src/manifold/exact_stationarity_krylov.rs`) finds each
-    /// numerically repeated cluster with
-    ///
-    /// ```text
-    /// while end < values.len() && values[end] - values[start] <= envelope { end += 1; }
-    /// ```
-    ///
-    /// — a scan for a RUN of equal values, which only enumerates a cluster when
-    /// equal eigenvalues are ADJACENT. Adjacency is a consequence of sorting and
-    /// of nothing else. If the underlying driver ever returned an unsorted
-    /// spectrum, that loop would not error: it would silently see clusters of
-    /// width 1 where a cluster exists, skip the within-cluster re-diagonalisation
-    /// entirely, and return a basis that is not stable under the perturbation the
-    /// function is named for. A silent wrong answer, from a dependency upgrade,
-    /// with no test between it and the fit.
-    #[test]
-    fn eigh_returns_eigenvalues_in_ascending_order() {
-        fn hashed_unit(seed: u64) -> f64 {
-            let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^= z >> 31;
-            ((z >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
-        }
-
-        // Dimensions bracketing the ones the SAE fit actually asks for (1, 2, 3,
-        // 5, 6, 9, 36) plus a size where a driver could plausibly switch
-        // algorithm, and scales spanning 18 decades so the check is not made on
-        // one magnitude.
-        for &n in &[1_usize, 2, 3, 5, 6, 9, 17, 36] {
-            for seed in 0..8_u64 {
-                for &scale in &[1.0_f64, 1.0e-9, 1.0e9] {
-                    let mut m = Array2::<f64>::zeros((n, n));
-                    let mut k = seed.wrapping_mul(1_000_003).wrapping_add(n as u64);
-                    for i in 0..n {
-                        for j in 0..=i {
-                            k = k.wrapping_add(0x1234_5678);
-                            let value = hashed_unit(k) * scale;
-                            m[[i, j]] = value;
-                            m[[j, i]] = value;
-                        }
-                    }
-                    let (values, _) = m.eigh(Side::Lower).expect("eigendecomposition");
-                    assert_eq!(values.len(), n, "n={n}: one eigenvalue per dimension");
-                    for w in 1..n {
-                        assert!(
-                            values[w - 1] <= values[w],
-                            "n={n} seed={seed} scale={scale:e}: eigenvalues are NOT ascending at \
-                             index {w} ({:e} then {:e}). `canonicalize_exact_a_rank_clusters` scans for RUNS of \
-                             equal eigenvalues and would silently stop finding degenerate clusters.",
-                            values[w - 1],
-                            values[w]
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    /// The ordering claim above is only load-bearing because equal eigenvalues
-    /// land ADJACENT. Assert that directly on a planted degeneracy rather than
-    /// inferring it from sortedness, so the property the consumer actually uses
-    /// is the property under test.
-    #[test]
-    fn equal_eigenvalues_are_returned_adjacent() {
-        // diag(2, 7, 2, 7, 2) in a rotated basis: three eigenvalues at 2 and two
-        // at 7, planted so the degeneracy is exact rather than incidental.
-        let d = ndarray::arr1(&[2.0_f64, 7.0, 2.0, 7.0, 2.0]);
-        let n = d.len();
-        // A Householder reflector Q = I - 2vv^T/(v^Tv) is orthogonal and exact
-        // enough here that Q diag(d) Q^T keeps the spectrum to round-off.
-        let v = ndarray::arr1(&[1.0_f64, -2.0, 3.0, -4.0, 5.0]);
-        let vtv: f64 = v.iter().map(|x| x * x).sum();
-        let mut q = Array2::<f64>::zeros((n, n));
-        for i in 0..n {
-            q[[i, i]] = 1.0;
-        }
-        for i in 0..n {
-            for j in 0..n {
-                q[[i, j]] -= 2.0 * v[i] * v[j] / vtv;
-            }
-        }
-        let mut a = Array2::<f64>::zeros((n, n));
-        for i in 0..n {
-            for j in 0..n {
-                let mut acc = 0.0;
-                for k in 0..n {
-                    acc += q[[i, k]] * d[k] * q[[j, k]];
-                }
-                a[[i, j]] = acc;
-            }
-        }
-        let (values, _) = a.eigh(Side::Lower).expect("eigendecomposition");
-        // Three near-2 then two near-7, contiguously. A tolerance is needed
-        // because the similarity transform is floating point; the ADJACENCY is
-        // what is under test, not the digits.
-        let low = values.iter().filter(|v| (**v - 2.0).abs() < 1.0e-9).count();
-        let high = values.iter().filter(|v| (**v - 7.0).abs() < 1.0e-9).count();
-        assert_eq!(low, 3, "planted multiplicity 3 at lambda=2, got {values:?}");
-        assert_eq!(high, 2, "planted multiplicity 2 at lambda=7, got {values:?}");
-        for w in 0..3 {
-            assert!(
-                (values[w] - 2.0).abs() < 1.0e-9,
-                "the three lambda=2 eigenvalues must occupy indices 0..3 contiguously, \
-                 or `canonicalize_exact_a_rank_clusters`'s run scan splits the cluster: {values:?}"
-            );
-        }
-        for w in 3..5 {
-            assert!(
-                (values[w] - 7.0).abs() < 1.0e-9,
-                "the two lambda=7 eigenvalues must occupy indices 3..5 contiguously: {values:?}"
-            );
-        }
-    }
-}
-
-#[cfg(test)]
-mod lblt_inertia_2901_tests {
-    use super::*;
-
-    /// #2901: the inertia counts a 2×2 pivot block by its eigenvalues. `[[0, 1], [1, 0]]`
-    /// admits no 1×1 pivot and has eigenvalues ±1, and `diag(3, −2, 0)` has one
-    /// eigenvalue of each sign.
-    #[test]
-    fn the_bunch_kaufman_inertia_counts_each_pivot_block_by_its_eigenvalues_2901() {
-        let swap = Mat::<f64>::from_fn(2, 2, |i, j| if i == j { 0.0 } else { 1.0 });
-        let inertia = FaerLblt::new(swap.as_ref(), Side::Lower).inertia();
-        assert_eq!((inertia.negative, inertia.zero, inertia.positive), (1, 0, 1), "{inertia:?}");
-        assert!((inertia.smallest_pivot + 1.0).abs() <= 4.0 * f64::EPSILON, "{inertia:?}");
-
-        let diagonal = [3.0, -2.0, 0.0];
-        let mixed = Mat::<f64>::from_fn(3, 3, |i, j| if i == j { diagonal[i] } else { 0.0 });
-        let inertia = FaerLblt::new(mixed.as_ref(), Side::Lower).inertia();
-        assert_eq!((inertia.negative, inertia.zero, inertia.positive), (1, 1, 1), "{inertia:?}");
-        assert_eq!(inertia.smallest_pivot, -2.0, "{inertia:?}");
-    }
-}
-
-#[cfg(test)]
-mod householder_scaling_tests {
-    use super::*;
-
-    /// A stacked penalized-IRLS root `[√w X; √λ D]` at a rare-event Bernoulli
-    /// fit: `√w = √(μ(1 − μ))` with `μ` about 0.01, so every design row is of
-    /// order 0.1 and every entry sits where faer's small-scaled norm
-    /// accumulator is subnormal. Deterministic golden-ratio covariates.
-    fn rare_event_root(rows: usize, cols: usize) -> Mat<f64> {
-        let inv_phi = 2.0 / (1.0 + 5.0_f64.sqrt());
-        let mut root = Mat::<f64>::zeros(rows + cols - 2, cols);
-        for i in 0..rows {
-            let x = (0.5 + i as f64 * inv_phi).fract();
-            let eta = -4.6 + 1.5 * (2.0 * std::f64::consts::PI * x).sin();
-            let mu = 1.0 / (1.0 + (-eta).exp());
-            let sqrt_w = (mu * (1.0 - mu)).sqrt();
-            for j in 0..cols {
-                let centre = j as f64 / (cols - 1) as f64;
-                let basis = (-((x - centre) * cols as f64).powi(2)).exp();
-                root[(i, j)] = sqrt_w * if j == 0 { 1.0 } else { basis };
-            }
-        }
-        let sqrt_lambda = 0.03;
-        for k in 0..cols - 2 {
-            root[(rows + k, k)] = sqrt_lambda;
-            root[(rows + k, k + 1)] = -2.0 * sqrt_lambda;
-            root[(rows + k, k + 2)] = sqrt_lambda;
-        }
-        root
-    }
-
-    fn words(m: MatRef<'_, f64>) -> Vec<u64> {
-        (0..m.ncols())
-            .flat_map(|j| (0..m.nrows()).map(move |i| m[(i, j)].to_bits()))
-            .collect()
-    }
-
-    #[test]
-    fn binary_exponent_is_the_floor_of_log2_through_the_subnormals() {
-        let mut probes = vec![f64::MAX, f64::MIN_POSITIVE, 5e-324, 1.0, 0.75, -3.0];
-        for e in -1074..=1023 {
-            probes.push(2.0_f64.powi(e));
-            probes.push(-1.5 * 2.0_f64.powi(e));
-        }
-        for x in probes.into_iter().filter(|x| x.is_finite() && *x != 0.0) {
-            // Halving a value of at least two and doubling one below one are
-            // exact, so counting them to reach `[1, 2)` is the exponent.
-            let (mut mantissa, mut exponent) = (x.abs(), 0);
-            while mantissa >= 2.0 {
-                mantissa /= 2.0;
-                exponent += 1;
-            }
-            while mantissa < 1.0 {
-                mantissa *= 2.0;
-                exponent -= 1;
-            }
-            assert_eq!(binary_exponent(x), exponent, "binary exponent of {x:e}");
-        }
-    }
-
-    /// Every scale of the same matrix normalizes to the same words, whose
-    /// largest entry lies in [`HOUSEHOLDER_BINADE`]. On the unscaled
-    /// rare-event root faer's small-scaled norm accumulator
-    /// `(x·√f64::MIN_POSITIVE)²` is subnormal for every entry; once scaled,
-    /// every column reaches the normal range.
-    #[test]
-    fn householder_scaling_normalizes_every_scale_to_one_binade() {
-        let a = rare_event_root(300, 16);
-        let small_accumulator_is_subnormal =
-            |x: f64| x != 0.0 && (x * f64::MIN_POSITIVE.sqrt()).powi(2) < f64::MIN_POSITIVE;
-        assert!(
-            a.col_iter().all(|col| col.iter().all(|&x| x == 0.0 || small_accumulator_is_subnormal(x))),
-            "the fixture must reproduce the subnormal accumulator it pins"
-        );
-        let mut reference = a.to_owned();
-        let reference_exponent = scale_for_householder(reference.as_mut());
-        let largest = reference.norm_max();
-        assert_eq!(binary_exponent(largest), HOUSEHOLDER_BINADE);
-        assert!(
-            reference
-                .col_iter()
-                .all(|col| col.iter().any(|&x| x != 0.0 && !small_accumulator_is_subnormal(x))),
-            "every column must reach the normal accumulator range once scaled"
-        );
-        for k in [-600, -40, -3, 3, 40, 600, 900] {
-            let mut scaled = a.to_owned();
-            scale_by_power_of_two(scaled.as_mut(), k);
-            let exponent = scale_for_householder(scaled.as_mut());
-            assert_eq!(exponent + k, reference_exponent, "exponent at 2^{k}");
-            assert!(words(scaled.as_ref()) == words(reference.as_ref()), "words at 2^{k}");
-        }
-        for mut degenerate in [Mat::<f64>::zeros(4, 3), Mat::<f64>::full(4, 3, f64::NAN)] {
-            assert_eq!(scale_for_householder(degenerate.as_mut()), 0);
-        }
-    }
-
-    /// The factorization runs on the matrix normalized to one binade, so `R`
-    /// of `2^k A` is `2^k` times `R` of `A` word for word at every `k`, from a
-    /// subnormal-ranged `A` to one near overflow, and `Q R` reconstructs `A`.
-    #[test]
-    fn householder_r_is_exactly_scale_equivariant_on_a_rare_event_root() {
-        let a = rare_event_root(600, 24);
-        let base = HouseholderQr::new(a.as_ref());
-        let mut reconstruction = Mat::<f64>::zeros(a.nrows(), a.ncols());
-        reconstruction
-            .as_mut()
-            .submatrix_mut(0, 0, a.ncols(), a.ncols())
-            .copy_from(base.r());
-        apply_householder_on_the_left(base.basis.as_ref(), base.coeff.as_ref(), reconstruction.as_mut());
-        let residual = (&reconstruction - &a).norm_max();
-        assert!(
-            residual <= 64.0 * f64::EPSILON * a.norm_l2(),
-            "Q R misses A by {residual:e} (‖A‖ = {:e})",
-            a.norm_l2()
-        );
-        // At `-600` the normalizing factor is past the largest normal power
-        // of two, so it is applied in two exact steps.
-        for k in [-600, -40, -3, 3, 40, 600, 900] {
-            let mut scaled = a.to_owned();
-            scale_by_power_of_two(scaled.as_mut(), k);
-            let factored = HouseholderQr::new(scaled.as_ref());
-            let mut expected = factored.r().to_owned();
-            scale_by_power_of_two(expected.as_mut(), -k);
-            assert!(
-                words(expected.as_ref()) == words(base.r()),
-                "R of 2^{k}·A is not 2^{k}·R(A) word for word"
-            );
-        }
-    }
-
-    /// Columns whose norm is many times their largest entry, stored by rows: `R` stays finite and
-    /// `RᵀR = AᵀA`.
-    #[test]
-    fn householder_r_of_a_matrix_stored_by_rows_does_not_overflow() {
-        let a = Array2::from_shape_fn((300, 40), |(i, j)| 1.0 + (0.7 * (i * (j + 1)) as f64).sin());
-        let gram = a.t().dot(&a);
-        let r = householder_r(a);
-        let gap = &r.t().dot(&r) - &gram;
-        let largest = gram.iter().copied().fold(0.0, f64::max);
-        assert!(
-            gap.iter().all(|value| value.abs() <= 1e-12 * largest),
-            "RᵀR misses AᵀA, or is not finite"
-        );
-    }
-
-    #[test]
-    fn column_pivoted_r_is_exactly_scale_equivariant_on_a_rare_event_root() {
-        let a = rare_event_root(300, 16);
-        let base = ColumnPivotedQr::new(a.as_ref());
-        for k in [-600, -7, 7, 600] {
-            let mut scaled = a.to_owned();
-            scale_by_power_of_two(scaled.as_mut(), k);
-            let factored = ColumnPivotedQr::new(scaled.as_ref());
-            assert_eq!(factored.forward, base.forward, "pivots of 2^{k}·A");
-            let mut expected = factored.thin_r().to_owned();
-            scale_by_power_of_two(expected.as_mut(), -k);
-            assert!(
-                words(expected.as_ref()) == words(base.thin_r()),
-                "pivoted R of 2^{k}·A is not 2^{k}·R(A) word for word"
-            );
-        }
+        assert_eq!(with_nested_parallel(pool_parallelism), Par::Seq);
+        assert_ne!(pool_parallelism(), Par::Seq);
     }
 }
