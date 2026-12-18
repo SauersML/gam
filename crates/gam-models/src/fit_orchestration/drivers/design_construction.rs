@@ -1448,7 +1448,7 @@ fn exact_bounded_edf(
             let mut rhs = Array2::<f64>::zeros((p, root.nrows()));
             rhs.slice_mut(ndarray::s![start..start + root.ncols(), ..])
                 .assign(&root.t());
-            let (solution, _) = factor
+            let solution = factor
                 .solve_matrix(&rhs)
                 .map_err(|error| invalid(error.to_string()))?;
             gam_linalg::roundoff::solved_penalty_trace(
