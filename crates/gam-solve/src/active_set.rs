@@ -9,7 +9,6 @@ use gam_linalg::utils::array_is_finite;
 use gam_math::roundoff::CompensatedSum;
 use gam_problem::{ConstraintSet, LinearInequalityConstraints};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
-use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::HashSet;
 
@@ -55,12 +54,11 @@ const ACTIVE_SET_KKT_DUAL_FEASIBILITY_TOL: f64 = 1e-8;
 /// - `n_active <= n_constraints` (a row cannot be active twice).
 /// - All four residual components (`primal_feasibility`, `dual_feasibility`,
 ///   `complementarity`, `stationarity`) are `>= 0.0` and finite.
-/// - `active_tolerance >= 0.0` and finite.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct ConstraintKktDiagnostics {
     /// Number of inequality rows.
     pub n_constraints: usize,
-    /// Number of rows considered active (`slack <= active_tolerance`).
+    /// Number of active rows ([`row_is_active`]).
     pub n_active: usize,
     /// Maximum primal feasibility violation: `max_i max(0, b_i - a_i^T beta)`.
     pub primal_feasibility: f64,
@@ -70,8 +68,6 @@ pub struct ConstraintKktDiagnostics {
     pub complementarity: f64,
     /// Stationarity residual: `||grad - A^T lambda||_inf`.
     pub stationarity: f64,
-    /// Tolerance used to classify active constraints from slacks.
-    pub active_tolerance: f64,
     /// `true` when the cone projector REFUSED rather than returning multipliers. `lambda` is
     /// then zero because it was never computed, and `stationarity` is the raw gradient (#2601).
     pub cone_projection_refused: bool,
@@ -381,7 +377,6 @@ pub(crate) fn compute_constraint_kkt_diagnostics(
     constraints: &LinearInequalityConstraints,
 ) -> ConstraintKktDiagnostics {
     let m = constraints.a.nrows();
-    let active_tolerance = ACTIVE_SET_PRIMAL_FEASIBILITY_TOL;
 
     // Feasibility is measured in the *scaled* (geometric) coordinate system the
     // solver's tolerance is expressed in — see `active_face`, which owns that
@@ -405,7 +400,6 @@ pub(crate) fn compute_constraint_kkt_diagnostics(
             dual_feasibility: 0.0,
             complementarity: 0.0,
             stationarity: gradient_inf_norm(gradient),
-            active_tolerance,
             cone_projection_refused: false,
             gradient_scale,
         };
@@ -443,7 +437,6 @@ pub(crate) fn compute_constraint_kkt_diagnostics(
         dual_feasibility,
         complementarity,
         stationarity,
-        active_tolerance,
         cone_projection_refused,
         gradient_scale,
     }

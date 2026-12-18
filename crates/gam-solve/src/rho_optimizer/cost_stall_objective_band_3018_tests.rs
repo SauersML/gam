@@ -35,7 +35,6 @@ fn the_error_of_a_value_is_summed_from_what_its_evaluation_says_3018() {
         logdet_h: 10.0,
         logdet_s: 0.0,
         kkt: 0.0,
-        inner_residual_energy: Some(1.0e-9),
     };
     let summed = CertificateEvidence { criterion: Some(criterion), ..solved.clone() };
     let factor = InnerFactorCondition { logdet_forward_error: 4.0e-12, penalty_forward_error: 0.0 };
