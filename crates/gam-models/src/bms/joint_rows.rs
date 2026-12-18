@@ -206,7 +206,8 @@ impl BernoulliMarginalSlopeFamily {
         block_states: &[ParameterBlockState],
         cache: &BernoulliMarginalSlopeExactEvalCache,
     ) -> Result<f64, String> {
-        let index = self.flex_index(self.score_beta(block_states)?, self.link_beta(block_states)?)?;
+        let deviations =
+            self.flex_deviations(self.score_beta(block_states)?, self.link_beta(block_states)?)?;
         fold_rows(
             self.y.len(),
             1,
@@ -214,7 +215,8 @@ impl BernoulliMarginalSlopeFamily {
             |rows, log_likelihood| {
                 for row in rows {
                     let intercept = Self::row_ctx(cache, row).intercept;
-                    let [eta, ..] = index.at(intercept, block_states[1].eta[row], self.z[row]);
+                    let index = deviations.at_slope(block_states[1].eta[row]);
+                    let [eta, ..] = index.at(intercept, self.z[row]);
                     let (log_cdf, _) =
                         signed_probit_logcdf_and_mills_ratio((2.0 * self.y[row] - 1.0) * eta);
                     *log_likelihood += self.weights[row] * log_cdf;

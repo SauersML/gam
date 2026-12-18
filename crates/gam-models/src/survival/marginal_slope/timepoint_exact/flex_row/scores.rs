@@ -34,12 +34,12 @@ impl Timepoint {
     fn at_score(&self, index: &FlexIndex<'_>, root: &[f64], z: f64) -> Result<AtScore, String> {
         let (s, b) = (index.scale, self.b);
         let u = self.a + b * z;
-        let (warp, link) = index.spans(self.a, z)?;
+        let [warp, link] = index.spans(self.a, z);
         let [warps, links] = index.bases(self.a, z)?;
-        let [h, h1, ..] = derivatives(&warp, z);
-        let [w, w1, w2, w3, ..] = derivatives(&link, u);
-        let warps: Vec<_> = warps.iter().map(|span| derivatives(span, z)).collect();
-        let links: Vec<_> = links.iter().map(|span| derivatives(span, u)).collect();
+        let [h, h1] = warp.derivatives(z);
+        let [w, w1, w2, w3] = link.derivatives(u);
+        let warps: Vec<_> = warps.iter().map(|span| span.derivatives::<2>(z)).collect();
+        let links: Vec<_> = links.iter().map(|span| span.derivatives::<3>(u)).collect();
         // `link_order` is how often the function differentiates `w` before `B_j`.
         let linear = |value: f64, [by_a, by_b, h0, h1, w0, w1]: Chain, link_order: usize| {
             let mut gradient: Array1<f64> = root.iter().map(|a| by_a * a).collect();
@@ -70,18 +70,20 @@ impl Timepoint {
 /// A flexible row with the index its latent scores move.
 pub(crate) struct FlexRowInScores<'a> {
     row: FlexRow,
-    index: FlexIndex<'a>,
+    deviations: Deviations<'a, TERMS>,
+    slope: f64,
 }
 
 impl FlexRowInScores<'_> {
     /// `∂∇ℓ/∂z` in the row's own score.
     pub(crate) fn own(&self) -> Result<Array1<f64>, String> {
         let FlexRow { entry, exit, stacks: [entry_stack, exit_stack, chi_stack, ..], .. } = &self.row;
+        let index = self.deviations.at_slope(self.slope);
         let mut out = Array1::zeros(exit.primaries);
         let entry = entry.iter().map(|entry| (entry, entry_stack, None));
         for (timepoint, eta_stack, chi_stack) in entry.chain([(exit, exit_stack, Some(chi_stack))]) {
             let root = timepoint.along::<f64>(&[]).root;
-            let at = timepoint.at_score(&self.index, &root, timepoint.observed.nodes[0].z)?;
+            let at = timepoint.at_score(&index, &root, timepoint.observed.nodes[0].z)?;
             let mut add = |f: &Linear, by_z: &Linear, stack: &[f64; 6]| {
                 out.scaled_add(stack[2] * by_z.value, &f.gradient);
                 out.scaled_add(stack[1], &by_z.gradient);
@@ -97,7 +99,7 @@ impl FlexRowInScores<'_> {
     /// Visits `∂∇ℓ/∂z_k` for every node of a finite law, in the law's order: at the entry, then at
     /// the exit.
     pub(crate) fn law_nodes(&self, mut visit: impl FnMut(usize, &Array1<f64>)) -> Result<(), String> {
-        let row = &self.row;
+        let (row, index) = (&self.row, self.deviations.at_slope(self.slope));
         for timepoint in row.entry.iter().chain([&row.exit]) {
             let (axis, q) = (timepoint.q_axis, timepoint.q);
             let TimepointJets { root, density, .. } = timepoint.along::<f64>(&[]);
@@ -114,7 +116,7 @@ impl FlexRowInScores<'_> {
             };
             for (k, node) in timepoint.calibration.nodes.iter().enumerate() {
                 let AtScore { eta, chi, eta_z, chi_z } =
-                    timepoint.at_score(&self.index, &root, node.z)?;
+                    timepoint.at_score(&index, &root, node.z)?;
                 // `F_k = ω·φ(η)·η_z` and `∂_aF_k = ω·φ(η)·g`.
                 let g = chi_z.value - eta.value * chi.value * eta_z.value;
                 let mut out = &c_x * eta_z.value + &e_x * g;
@@ -143,7 +145,8 @@ impl SurvivalMarginalSlopeFamily {
         let point = self.flex_row_point(row, block_states, q)?;
         Ok(FlexRowInScores {
             row: self.flex_row_at(row, primary, &point)?,
-            index: self.flex_index(point.slope, point.beta_h, point.beta_w)?,
+            deviations: self.flex_deviations(point.beta_h, point.beta_w)?,
+            slope: point.slope,
         })
     }
 }

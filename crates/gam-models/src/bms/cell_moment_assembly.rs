@@ -1,7 +1,6 @@
 use super::exact_eval_cache::*;
 
 use super::family::*;
-use super::flex_index::{FlexIndex, ScoreLaw};
 
 use super::gradient_paths::*;
 
@@ -637,7 +636,7 @@ impl BernoulliMarginalSlopeFamily {
             });
         }
         let (beta_h, beta_w) = (self.score_beta(block_states)?, self.link_beta(block_states)?);
-        let index = self.flex_index(beta_h, beta_w)?;
+        let deviations = self.flex_deviations(beta_h, beta_w)?;
         sum_row_log_likelihoods(n, early_exit_threshold, |row| {
             let intercept = self
                 .solve_row_intercept_base(
@@ -648,7 +647,7 @@ impl BernoulliMarginalSlopeFamily {
                     beta_w,
                 )?
                 .0;
-            let [eta, ..] = index.at(intercept, slope[row], self.z[row]);
+            let [eta, ..] = deviations.at_slope(slope[row]).at(intercept, self.z[row]);
             let (log_cdf, _) =
                 signed_probit_logcdf_and_mills_ratio((2.0 * self.y[row] - 1.0) * eta);
             Ok(self.weights[row] * log_cdf)
@@ -886,14 +885,10 @@ impl BernoulliMarginalSlopeFamily {
         beta_w: Option<&Array1<f64>>,
         law: &super::moving_law_rule::MovingLawRowLaw,
     ) -> Result<(f64, f64), super::moving_law_rule::MovingLawError> {
-        use super::moving_law_rule::{MovingLawError, MovingLawRowLaw};
-        let law = match *law {
-            MovingLawRowLaw::Finite(ref grid) => ScoreLaw::Finite(grid),
-            MovingLawRowLaw::Gaussian { mean, sd } => ScoreLaw::Gaussian { mean, sd },
-        };
-        self.flex_index(beta_h, beta_w)
-            .and_then(|index| index.log_probabilities(a, slope, law))
-            .map_err(|reason| MovingLawError::AnchorProgram { reason })
+        self.flex_deviations(beta_h, beta_w)
+            .map_err(|reason| super::moving_law_rule::MovingLawError::AnchorProgram { reason })?
+            .at_slope(slope)
+            .log_probabilities(law, a, 1.0)
     }
 
     /// The anchoring residual `Σ_k w_k Φ(η_k) − μ` at intercept `a` under the
@@ -910,11 +905,12 @@ impl BernoulliMarginalSlopeFamily {
         grid: &EmpiricalZGrid,
     ) -> Result<(f64, f64, f64, Vec<f64>), String> {
         let marginal = self.marginal_link_map(marginal_eta)?;
-        let index = self.flex_index(beta_h, beta_w)?;
+        let deviations = self.flex_deviations(beta_h, beta_w)?;
+        let index = deviations.at_slope(slope);
         let mut probabilities = Vec::with_capacity(grid.nodes.len());
         let mut mean = 0.0;
         for (node, weight) in grid.pairs() {
-            let probability = normal_cdf(index.at(a, slope, node)[0]);
+            let probability = normal_cdf(index.at(a, node)[0]);
             mean += weight * probability;
             probabilities.push(probability);
         }
@@ -970,32 +966,6 @@ impl BernoulliMarginalSlopeFamily {
             runtime.monotonicity_feasible(beta_w, "bernoulli marginal-slope link deviation")?;
         }
         Ok(())
-    }
-
-    /// Where a cold row's intercept solve starts: the rigid root, corrected along the
-    /// link's tangent there.
-    pub(super) fn row_intercept_closed_form_seed(
-        &self,
-        marginal: BernoulliMarginalLinkMap,
-        slope: f64,
-        index: &FlexIndex<'_>,
-    ) -> f64 {
-        let probit_scale = self.probit_frailty_scale();
-        let rigid = rigid_intercept_from_marginal(marginal.q, slope, probit_scale) / probit_scale;
-        let [value, first, _] = index.link(rigid);
-        // The affine inversion divides by `1 + w′`, which the deviation's structural
-        // monotonicity constraints keep positive. Where it is not positive, or the
-        // quotient is not representable, the rigid seed stands.
-        let link_slope = 1.0 + first;
-        if link_slope > 0.0 {
-            let offset = value - first * rigid;
-            let observed_slope = probit_scale * link_slope * slope;
-            let seed = (marginal.q * observed_slope.hypot(1.0) / probit_scale - offset) / link_slope;
-            if seed.is_finite() {
-                return seed;
-            }
-        }
-        rigid
     }
 }
 
