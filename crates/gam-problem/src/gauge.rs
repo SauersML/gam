@@ -228,14 +228,6 @@ impl Gauge {
         gauge
     }
 
-    /// The section of a single block.
-    pub fn from_block_transform_with_shift(
-        transform: Array2<f64>,
-        affine_shift: Array1<f64>,
-    ) -> Self {
-        Self::from_block_transforms_with_shift(&[transform], affine_shift)
-    }
-
     /// The block-upper-triangular section of [`assemble_block_triangular_t`], without a shift.
     pub(crate) fn from_v_and_r(v_per_term: &[Array2<f64>], r_per_term: &[Option<Array2<f64>>]) -> Self {
         let raw_widths: Vec<usize> = v_per_term.iter().map(|v| v.nrows()).collect();
@@ -769,7 +761,7 @@ mod tests {
     fn affine_gauge_shifts_betas_and_not_the_covariance() {
         let t = Array2::from_shape_vec((3, 1), vec![2.0, -1.0, 0.5]).unwrap();
         let shift = Array1::from(vec![0.25, 1.5, -0.75]);
-        let gauge = Gauge::from_block_transform_with_shift(t.clone(), shift.clone());
+        let gauge = Gauge::from_block_transforms_with_shift(&[t.clone()], shift.clone());
         assert!(!gauge.is_identity());
         let theta = Array1::from(vec![4.0]);
 

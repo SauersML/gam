@@ -772,7 +772,7 @@ pub(super) fn fit_expectile_location_scale(
     let y = request.spec.y.clone();
     let prior_weights = request.spec.weights.clone();
     let mean_offset = request.spec.mean_offset.clone();
-    let log_sigma_offset = request.spec.log_sigma_offset.clone();
+    let log_sigma_offset = request.spec.noise_offset.clone();
     let location_scale = fit_gaussian_location_scale_model(request)
         .map_err(|failure| WorkflowError::from(failure.ending_the_fit()))?;
 
@@ -1588,8 +1588,7 @@ mod expectile_front_end_tests {
 
     /// A one-level expectile fit is a standard fit, so the library and the
     /// saved payload must reach it through the same adaptive-resolution loop
-    /// and land on the same basis and coefficients (#4062). The payload route
-    /// used to fit the fully provisioned radial basis instead.
+    /// and land on the same basis and coefficients (#4062).
     #[test]
     fn single_level_expectile_payload_matches_the_library_fit() {
         let data = scattered_surface_dataset(200);

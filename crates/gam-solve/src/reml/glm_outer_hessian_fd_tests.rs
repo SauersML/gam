@@ -155,7 +155,6 @@ fn state<'a>(
         cfg,
         Some(nullspace),
         None,
-        None,
     )
     .expect("state")
 }

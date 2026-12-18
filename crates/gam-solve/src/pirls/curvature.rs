@@ -289,18 +289,3 @@ pub(crate) fn bernoulli_observed_information_jet(
     let scale = prior_weight / phi;
     Ok(information.map(|value| scale * value))
 }
-
-#[derive(Clone)]
-pub(crate) enum DirectionalWorkingCurvature {
-    /// Directional derivative of the PIRLS curvature when the working
-    /// curvature is diagonal in observation space:
-    ///   W_τ = diag(w_τ).
-    Diagonal(Array1<f64>),
-}
-
-pub(crate) fn directionalworking_curvature_from_c_array(
-    c_array: &Array1<f64>,
-    eta_direction: &Array1<f64>,
-) -> DirectionalWorkingCurvature {
-    DirectionalWorkingCurvature::Diagonal(c_array * eta_direction)
-}

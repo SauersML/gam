@@ -14,7 +14,6 @@
 #[cfg(test)]
 mod spatial_realizer_chart_2760_tests {
     use super::*;
-    use super::test_support::SingleBlockExactJointDesignCacheTestExt;
     use gam_terms::basis::{
         DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec, MaternBasisSpec, MaternNu,
         OneDimensionalBoundary, SpatialIdentifiability,

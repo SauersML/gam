@@ -9,7 +9,6 @@
 #[cfg(test)]
 mod spatial_aniso_psi_layout_2760_tests {
     use super::*;
-    use super::test_support::SingleBlockExactJointDesignCacheTestExt;
     use gam_terms::basis::{
         DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec, OneDimensionalBoundary,
         SpatialIdentifiability,

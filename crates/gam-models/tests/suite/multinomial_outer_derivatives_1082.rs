@@ -151,7 +151,7 @@ fn jeffreys_outer_gradient_and_hessian_match_the_criterion() {
 /// pieces, `D²H_Φ` and the completion's pair correction, through the third
 /// information derivative; `jeffreys_outer_gradient_and_hessian_match_the_criterion`
 /// checks their exactness. The certificate must admit the point on that measured
-/// curvature (`curvature_source=terminal-analytic`). At the certified rho the armed
+/// curvature. At the certified rho the armed
 /// outer Hessian must also differ from the unarmed one by more than the exactness
 /// check's resolution: otherwise the term has faded out
 /// there, and the verdict says nothing about the Jeffreys curvature.

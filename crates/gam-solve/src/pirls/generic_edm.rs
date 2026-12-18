@@ -100,10 +100,9 @@ impl EdmCell {
         prior_weight: f64,
     ) -> Result<WorkingRow, EstimationError> {
         let edm = self.row(row, y, eta, prior_weight / phi)?;
-        let [mu, h1, h2, h3, ..] = edm.link;
-        let link = [h1, h2, h3];
+        let [mu, h1, ..] = edm.link;
         if prior_weight == 0.0 {
-            return Ok(WorkingRow::weightless(eta, mu, link));
+            return Ok(WorkingRow::weightless(eta, mu));
         }
         certify_edm_response(self.variance, row, eta, y)?;
         if h1 == 0.0 {
@@ -116,7 +115,6 @@ impl EdmCell {
             z: finite_row_value(row, "working response", eta, eta + edm.residual() / h1)?,
             c: finite_row_value(row, "dW/deta", eta, fisher.c)?,
             d: finite_row_value(row, "d2W/deta2", eta, fisher.d)?,
-            link,
         })
     }
 

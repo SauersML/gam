@@ -814,9 +814,38 @@ impl ConstrainedPosteriorGeometry {
         }
     }
 
+    /// The same posterior behind a map of single coefficients, along the tangent of the map at the
+    /// mode: `slopes` are its slopes there, `mode` and `mean` the images of the mode and the mean.
+    /// A curved map takes the mean off the tangent, so the centre moves until the law has `mean`.
+    /// The constraints stay what they are, so they may read only coefficients that the map keeps.
+    pub fn along_tangent(
+        self,
+        slopes: &Array1<f64>,
+        mode: Array1<f64>,
+        mean: &Array1<f64>,
+    ) -> Result<Self, String> {
+        for (index, &slope) in slopes.iter().enumerate() {
+            let read = self.constraints.a.column(index).iter().any(|&entry| entry != 0.0);
+            if read && slope != 1.0 {
+                return Err(format!("a linear constraint reads coefficient {index}, which is bent"));
+            }
+        }
+        let beyond_mean = self.unconstrained_center()? - &self.posterior_mean()?;
+        Ok(Self {
+            unconstrained_center: Some(beyond_mean * slopes + mean),
+            correction: self.correction.map(|correction| ConstrainedPosteriorCorrection {
+                lift: correction.lift * &slopes.view().insert_axis(Axis(1)),
+                ..correction
+            }),
+            mode,
+            mode_log_likelihood: None,
+            ..self
+        })
+    }
+
     /// The same posterior for the coefficients of the original columns, from the one
-    /// for the conditioned columns a standard fit solves in.
-    pub(crate) fn rebase(&mut self, conditioning: &ParametricColumnConditioning) {
+    /// for the conditioned columns a fit solves in.
+    pub fn rebase(&mut self, conditioning: &ParametricColumnConditioning) {
         self.constraints.a = conditioning.right_multiply_by_m_inv(&self.constraints.a);
         self.mode = conditioning.backtransform_beta(&self.mode);
         if let Some(center) = self.unconstrained_center.as_mut() {

@@ -1,32 +1,16 @@
-"""Full conformal for non-Gaussian families through the public predict route.
+"""Prediction sets that hold their level without a word about the law of the response.
 
-``model.predict(interval="conformal", training_data=...)`` and ``gam predict
---conformal --training-data`` used to refuse every family except
-Gaussian-identity, so a binomial, Poisson, negative-binomial or Gamma GAM had
-no distribution-free prediction set, and any fit with an offset refused too.
-The route now builds the full-conformal set of the augmented penalized GLM at
-the fitted smoothing parameters (``gam_models::inference::full_conformal_glm``):
-
-* binomial: exact enumeration of ``{0, 1}``;
-* Poisson / negative binomial: a certified walk in the test-score coordinate
-  up to a data-derived tail beyond which no count can conform;
-* Gamma: a certified walk on the Pearson score ``|y / mu - 1|``.
-
-Discrete ties are randomized with a seed drawn from the data, so the set is
-exact (coverage ``1 - alpha`` on average) rather than conservative. A
-prior-weighted fit has no exchangeable augmented problem, so it refuses with a
-typed error that names split conformal. Rows of a smooth binomial fit with a
-single smoothing parameter re-select it on the augmented rows
-(``conformal_certificate`` 1); ``s(x)`` carries a null-space penalty beside its
-bending penalty, so a default smooth binomial fit reports -1 (multi_penalty)
-and the other smooth GLM fits -7 (glm_frozen_penalty).
+``interval="conformal"`` with the labeled rows gives the set of all responses that would not stand
+out among them. Labels are tried one by one, counts are walked up to a tail in which none can fit,
+and a gamma response is searched by its relative error. Ties are broken at random with a seed from
+the data, so the level is exact and not only a lower limit. Rows with weights cannot be exchanged,
+and there the error names the split that works. ``conformal_certificate`` says whether the
+strengths were chosen again with each candidate (1) or kept (below zero).
 """
 
 from __future__ import annotations
 
 import csv
-import os
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -245,35 +229,22 @@ def test_prior_weights_refuse_and_name_split_conformal() -> None:
 
 
 def test_glm_saved_model_carries_no_training_rows() -> None:
-    small = gamfit.fit(_draw("poisson", np.random.default_rng(1), 400), "y ~ s(x, k=8)", family="poisson")
-    large = gamfit.fit(_draw("poisson", np.random.default_rng(2), 6400), "y ~ s(x, k=8)", family="poisson")
+    train, more = (_draw("poisson", np.random.default_rng(n), n) for n in (400, 6400))
+    small, large = (gamfit.fit(rows, "y ~ s(x, k=8)", family="poisson") for rows in (train, more))
     assert len(large.dumps()) < 1.1 * len(small.dumps())
     # A reloaded model still builds the set from the labeled rows supplied now.
-    train = _draw("poisson", np.random.default_rng(1), 400)
-    reloaded = gamfit.loads(small.dumps())
-    got = reloaded.predict(train[["x"]].head(4), interval="conformal", training_data=train, return_type="dict")
-    want = small.predict(train[["x"]].head(4), interval="conformal", training_data=train, return_type="dict")
-    for key in ("posterior_mean_lower", "posterior_mean_upper"):
-        np.testing.assert_array_equal(np.asarray(got[key]), np.asarray(want[key]))
-
-
-def _gam_binary() -> str:
-    repo_root = Path(__file__).resolve().parents[1]
-    for candidate in (
-        os.environ.get("GAM_BIN"),
-        repo_root / "target" / "release" / "gam",
-        repo_root / "target" / "debug" / "gam",
-        shutil.which("gam"),
-    ):
-        if candidate and Path(candidate).exists():
-            return str(candidate)
-    # No skip: an unbuilt CLI is a real gap in this parity check.
-    raise AssertionError(
-        "no `gam` CLI binary found (GAM_BIN, target/release/gam, target/debug/gam, PATH)"
+    options = {"interval": "conformal", "training_data": train, "return_type": "dict"}
+    want, got = (
+        model.predict(train[["x"]].head(4), **options)
+        for model in (small, gamfit.loads(small.dumps()))
     )
+    for key in ("posterior_mean_lower", "posterior_mean_upper"):
+        np.testing.assert_array_equal(got[key], want[key])
 
 
-def test_cli_full_conformal_matches_python_for_a_poisson_offset_fit(tmp_path: Path) -> None:
+def test_cli_full_conformal_matches_python_for_a_poisson_offset_fit(
+    tmp_path: Path, gam_program: str
+) -> None:
     rng = np.random.default_rng(21)
     n = 100
     x = rng.uniform(0.0, 1.0, n)
@@ -300,7 +271,7 @@ def test_cli_full_conformal_matches_python_for_a_poisson_offset_fit(tmp_path: Pa
     test.to_csv(test_path, index=False)
     subprocess.run(
         [
-            _gam_binary(),
+            gam_program,
             "predict",
             str(model_path),
             str(test_path),
@@ -328,4 +299,4 @@ def test_cli_full_conformal_matches_python_for_a_poisson_offset_fit(tmp_path: Pa
         cli = np.array([float(r[key]) for r in rows])
         np.testing.assert_array_equal(cli, np.asarray(python[key], dtype=float), err_msg=key)
     cli_mean = np.array([float(r["posterior_mean"]) for r in rows])
-    np.testing.assert_allclose(cli_mean, np.asarray(python["posterior_mean"], dtype=float), rtol=1e-9)
+    np.testing.assert_allclose(cli_mean, python["posterior_mean"], rtol=1e-9)

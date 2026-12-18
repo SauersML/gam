@@ -66,7 +66,6 @@ pub(crate) use gam_terms::smooth::{
 };
 // #1521: relocated DOWN into gam_terms::smooth (was drivers::build_term_collection_design).
 pub(crate) use gam_problem::DriftDerivResult;
-pub(crate) use gam_runtime::resource::ResourcePolicy;
 pub(crate) use gam_terms::smooth::build_term_collection_design;
 pub(crate) use ndarray::{Array1, Array2, ArrayView1, ArrayView2, s};
 pub(crate) use std::cell::RefCell;
@@ -82,6 +81,7 @@ mod likelihood;
 mod psi_operator;
 mod quantile_table;
 mod response_basis;
+mod saved_posterior;
 mod tensor_gram;
 mod tensor_penalties;
 mod warm_start;
@@ -96,6 +96,7 @@ pub use likelihood::ctn_row_nll_derivatives;
 pub use psi_operator::*;
 pub use quantile_table::*;
 pub use response_basis::effective_response_num_internal_knots;
+pub use saved_posterior::TransformationNormalPosterior;
 pub(crate) use response_basis::{ResponseBasis, affine_shape_direction, build_response_basis};
 pub(crate) use tensor_gram::*;
 pub(crate) use tensor_penalties::*;

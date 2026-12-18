@@ -7,8 +7,8 @@
 
 use gam_terms::basis::{
     BSplineBasisSpec, BSplineBoundaryConditions, BSplineEndpointBoundaryCondition,
-    BSplineIdentifiability, BSplineKnotSpec, BasisMetadata, CenterStrategy, OneDimensionalBoundary,
-    SpatialIdentifiability, ThinPlateBasisSpec,
+    BSplineIdentifiability, BSplineKnotSpec, BasisMetadata, CenterStrategy, CurveFunctions,
+    OneDimensionalBoundary, SpatialIdentifiability, ThinPlateBasisSpec,
 };
 use gam_terms::smooth::{
     LinearCoefficientGeometry, LinearTermSpec, ShapeConstraint, SmoothBasisSpec, SmoothTermSpec,
@@ -63,16 +63,11 @@ fn frozen_bspline_spec_and_data() -> (TermCollectionSpec, Array2<f64>) {
     // then pin them into a frozen spec.
     let value = build_term_collection_design(data.view(), &unfrozen).expect("value design build");
     let (knots, degree, transform) = match &value.smooth.terms[0].metadata {
-        BasisMetadata::BSpline1D {
-            knots,
-            degree,
+        BasisMetadata::Curve {
+            functions: CurveFunctions::Open { knots, degree },
             identifiability_transform,
             ..
-        } => (
-            knots.clone(),
-            degree.expect("degree recorded"),
-            identifiability_transform.clone(),
-        ),
+        } => (knots.clone(), *degree, identifiability_transform.clone()),
         other => panic!("expected B-spline metadata, got {other:?}"),
     };
 

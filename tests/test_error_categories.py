@@ -12,9 +12,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-pytest.importorskip("gamfit._rust")
-
 import gamfit
+from gamfit.sklearn import GAMRegressor
 
 
 def _categorical_frame(n: int = 90) -> pd.DataFrame:
@@ -55,10 +54,21 @@ def test_categories_are_disjoint():
                 assert not issubclass(left, right), (left, right)
 
 
-@pytest.mark.parametrize("formula", ["y ~ s(grp)", "y ~ s(x) + s(grp)", "y ~ te(x, grp)", "y ~ linear(grp)"])
-def test_a_numeric_term_on_a_string_column_is_a_formula_error_naming_the_column(formula):
+@pytest.mark.parametrize(
+    "terms",
+    [
+        "s(grp)",
+        "s(x) + s(grp)",
+        "te(x, grp)",
+        "linear(grp)",
+        's(grp, bs="cyclic")',
+        "tps(x, grp)",
+        "matern(grp)",
+    ],
+)
+def test_a_numeric_term_on_a_string_column_is_a_formula_error_naming_the_column(terms):
     with pytest.raises(gamfit.errors.FormulaError) as caught:
-        gamfit.fit(_categorical_frame(), formula)
+        gamfit.fit(_categorical_frame(), f"y ~ {terms}")
     message = str(caught.value)
     assert "'grp'" in message
     assert "'north' at row 1" in message
@@ -86,10 +96,21 @@ def test_a_stray_string_in_a_numeric_object_column_is_reported_with_its_row():
     assert "meant to be numeric" in message
 
 
-@pytest.mark.parametrize("formula", ["y ~ s(x, by=grp)", "y ~ fs(x, grp)", 'y ~ s(grp, bs="re")', "y ~ factor(grp) + s(x)"])
-def test_the_terms_the_refusal_suggests_accept_the_same_column(formula):
-    model = gamfit.fit(_categorical_frame(), formula)
+@pytest.mark.parametrize(
+    "terms", ["s(x, by=grp)", "fs(x, grp)", 's(grp, bs="re")', "factor(grp) + s(x)"]
+)
+def test_the_terms_the_refusal_suggests_accept_the_same_column(terms):
+    model = gamfit.fit(_categorical_frame(), f"y ~ {terms}")
     assert np.all(np.isfinite(np.asarray(model.predict(_categorical_frame()), dtype=float)))
+
+
+# A mistyped option was once ignored.
+@pytest.mark.parametrize(
+    "term", ["factor(grp, foo=1)", "factor(grp, double_penalty=false)", "group(grp, k=4)"]
+)
+def test_the_terms_of_a_factor_take_no_options(term):
+    with pytest.raises(gamfit.errors.FormulaError, match="does not accept option"):
+        gamfit.fit(_categorical_frame(), f"y ~ {term}")
 
 
 def test_a_malformed_formula_is_a_formula_error():
@@ -163,10 +184,17 @@ def test_every_call_on_new_rows_reports_a_missing_column_as_a_schema_mismatch():
     assert raised == dict.fromkeys(calls, gamfit.errors.SchemaMismatchError)
 
 
-def test_an_unfitted_estimator_raises_not_fitted_error():
-    pytest.importorskip("sklearn")
-    from gamfit.sklearn import GAMRegressor
+def test_a_response_that_the_family_cannot_have_is_a_data_error_of_its_residuals():
+    x = np.linspace(0.0, 1.0, 60)
+    model = gamfit.fit({"x": x, "y": np.arange(60.0) % 5}, "y ~ x", family="poisson")
+    rows = {"x": [0.2, 0.4], "y": [1.0, -1.0]}
+    with pytest.raises(gamfit.errors.DataError, match="column 'y' is outside .* row 2 has value -1"):
+        model.residuals(rows)
+    # The difference from the mean needs no likelihood.
+    assert model.residuals(rows, type="response")[1] < -1.0
 
+
+def test_an_unfitted_estimator_raises_not_fitted_error():
     estimator = GAMRegressor(formula="y ~ s(x)")
     with pytest.raises(gamfit.errors.NotFittedError) as caught:
         estimator.predict(_categorical_frame()[["x"]])
@@ -201,12 +229,35 @@ def test_an_array_in_place_of_a_column_name_is_named(option):
         ("offset(x)", "option of the fit"),
         ("log(x)", "compute the column in the data"),
         ("-x", "`-x` is not a column name"),
+        ("C(grp)", r"`C\(\)` is not a term function.*factor\(grp\)"),
         ("s(x, bs=xx)", "'xx'; bs= takes ps, cr"),
     ],
 )
 def test_a_term_that_does_not_exist_is_refused_with_what_does(term, message):
     with pytest.raises(gamfit.errors.GamfitError, match=message):
         gamfit.validate_formula(_categorical_frame(), f"y ~ {term}")
+
+
+@pytest.mark.parametrize(
+    ("category", "change", "message"),
+    [
+        ("DataError", {"exit": ["4", "soon"]}, "subjects table has 'soon' in row 2 of the column 'exit'"),
+        ("DataError", {"exit": pd.to_datetime(["2020-01-01", "2021-01-01"])}, "a date to days since"),
+        ("DataError", {"exit": [0.5, 4.0]}, "after its exit"),
+        ("DataError", {"leave": [4.0, 4.0]}, r"subjects table has no column 'exit'; it has \['id'"),
+        ("FormulaError", {"formula": "s(time"}, ""),
+        ("FormulaError", {"marks": {"visit": "often"}}, "unknown mark kind"),
+    ],
+)
+def test_an_event_history_says_whether_a_table_or_the_call_is_wrong(category, change, message):
+    subjects = {"id": ["a", "b"], "entry": [0.0, 0.0], "exit": [4.0, 4.0]}
+    call = {"formula": "1", "marks": {"visit": "recurrent"}}
+    for name, value in change.items():
+        (call if name in call else subjects)[name] = value
+    if "leave" in subjects:
+        del subjects["exit"]
+    with pytest.raises(getattr(gamfit.errors, category), match=message):
+        gamfit.fit_event_history(subjects, [{"id": "a", "time": 1.0, "mark": "visit"}], **call)
 
 
 def test_a_document_that_is_no_model_is_refused_in_words():

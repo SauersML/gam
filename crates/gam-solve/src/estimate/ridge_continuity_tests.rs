@@ -135,7 +135,6 @@ fn hessian_identity_sweep(
         &cfg,
         Some(dims),
         None,
-        None,
     )
     .expect("outer REML state builds");
     state.set_link_states(

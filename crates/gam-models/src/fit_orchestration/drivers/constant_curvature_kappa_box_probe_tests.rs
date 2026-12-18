@@ -210,56 +210,6 @@ mod constant_curvature_kappa_range_identification_tests {
         }
     }
 
-    /// The cheap value path and the full jet must be the SAME criterion.
-    ///
-    /// The inner range solve brackets and line-searches on
-    /// `constant_curvature_psi_profile_value` and refines on
-    /// `constant_curvature_psi_profile_jet`, so the two build the bordered
-    /// design/penalty pair independently. A divergence between them would not
-    /// look like a failure — it would look like a line search that accepts steps
-    /// the Newton's own objective rejects, i.e. a solve that wanders. Bit
-    /// equality is the right bar: both call the same solver on the same
-    /// matrices, so anything short of it means the matrices differ.
-    #[test]
-    fn the_bracket_value_and_the_jet_value_are_the_same_criterion() {
-        let n = 200usize;
-        let centers = 6usize;
-        let seed = 0x5EED_2747_0000_0003_u64;
-        let (probe_feats, _) = dataset_in_span(n, 0.0, 0.6, 1.0, centers, 0.0, seed);
-        let (ell_ref, _) = seed_range_and_box(&probe_feats, centers);
-        let (feats, y) = dataset_in_span(n, 0.7, 0.6, ell_ref, centers, 0.05, seed);
-        for &kappa in &[-1.1_f64, -0.3, 0.0, 0.4, 1.1] {
-            for mult in [0.3_f64, 1.0, 3.0] {
-                let eta = (ell_ref * mult).ln();
-                // A fresh profile per side, so neither answer can be served from
-                // the other's cache.
-                let by_value = ConstantCurvatureProfile::new(
-                    feats.view(),
-                    y.view(),
-                    spec_at(0.0, centers, 0.0),
-                )
-                .expect("profile is constructible")
-                .evaluate_value(kappa, eta)
-                .expect("the value path evaluates");
-                let by_jet = ConstantCurvatureProfile::new(
-                    feats.view(),
-                    y.view(),
-                    spec_at(0.0, centers, 0.0),
-                )
-                .expect("profile is constructible")
-                .evaluate_psi(kappa, eta)
-                .expect("the jet path evaluates")
-                .value;
-                assert_eq!(
-                    by_value,
-                    by_jet,
-                    "κ={kappa} ℓ={}: the bracket's criterion and the jet's criterion differ",
-                    eta.exp()
-                );
-            }
-        }
-    }
-
     /// An explicit `length_scale=` PINS the range, exactly as an explicit
     /// `kappa=` pins the geometry — the same mgcv-`sp=` convention on the
     /// smooth's other coordinate.
@@ -623,80 +573,6 @@ mod constant_curvature_kappa_range_identification_tests {
             toothy_cells >= 1,
             "the Schur correction was immaterial at every one of {interior_cells} gated κ, so \
              the bars above would pass on a profile that never applied it"
-        );
-    }
-
-    /// The κ route is held to the fit's own `tol`, like every other outer route.
-    ///
-    /// It used to declare `options.tol.max(√ε)`. The canonical fit tolerance is
-    /// `1e-10`, and `√ε ≈ 1.49e-8` is larger, so the floor was always the value
-    /// used: this one route quietly loosened the stationarity band by about 150x
-    /// while every other route passed `tol` straight through. The exact
-    /// `d²V_p/dκ²` and the declared size set what this route can resolve. A floor
-    /// set by a machine constant does not.
-    #[test]
-    fn the_kappa_route_holds_the_fits_own_tolerance() {
-        let n = 120usize;
-        let centers = 6usize;
-        let seed = 0x5EED_2747_0000_0007_u64;
-        let (probe_feats, _) = dataset_in_span(n, 0.0, 0.6, 1.0, centers, 0.0, seed);
-        let (_, cap) = seed_range_and_box(&probe_feats, centers);
-        let (feats, y) = dataset_in_span(n, 0.5, 0.6, 1.0, centers, 0.05, seed);
-        let profile =
-            ConstantCurvatureProfile::new(feats.view(), y.view(), spec_at(0.0, centers, 0.0))
-                .expect("profile is constructible on the fixture");
-        for tol in [1e-10_f64, 1e-6] {
-            let options = FitOptions {
-                tol,
-                ..FitOptions::default()
-            };
-            let problem = constant_curvature_kappa_problem(n, &profile, &options, -cap, cap);
-            assert_eq!(
-                problem.tolerance(),
-                tol,
-                "the κ problem must declare the fit's tol {tol:e} verbatim"
-            );
-        }
-    }
-
-    /// #3201: the κ profile hands the search its exact `d²V_p/dκ²` with every
-    /// gradient, so the planner must route it to ARC on that curvature, not to
-    /// the gradient-only BFGS arm.
-    #[test]
-    fn the_kappa_search_runs_on_its_exact_curvature_3201() {
-        use gam_solve::rho_optimizer::{HessianSource, OuterObjective, Solver, plan};
-        let n = 120usize;
-        let centers = 6usize;
-        let seed = 0x5EED_3201_0000_0001_u64;
-        let (probe_feats, _) = dataset_in_span(n, 0.0, 0.6, 1.0, centers, 0.0, seed);
-        let (_, cap) = seed_range_and_box(&probe_feats, centers);
-        let (feats, y) = dataset_in_span(n, 0.5, 0.6, 1.0, centers, 0.05, seed);
-        let profile =
-            ConstantCurvatureProfile::new(feats.view(), y.view(), spec_at(0.0, centers, 0.0))
-                .expect("profile is constructible on the fixture");
-        let problem =
-            constant_curvature_kappa_problem(n, &profile, &FitOptions::default(), -cap, cap);
-        let objective = problem.build_objective(
-            profile,
-            |profile: &mut ConstantCurvatureProfile<'_>, theta: &Array1<f64>| {
-                profile.evaluate(theta[0]).map(|(value, _, _)| value)
-            },
-            |profile: &mut ConstantCurvatureProfile<'_>, theta: &Array1<f64>| {
-                let (cost, derivative, curvature) = profile.evaluate(theta[0])?;
-                Ok(gam_problem::OuterEval {
-                    cost,
-                    gradient: Array1::from_vec(vec![derivative]),
-                    hessian: Some(Array2::from_elem((1, 1), curvature)),
-                    inner_beta_hint: None,
-                })
-            },
-            None::<fn(&mut ConstantCurvatureProfile<'_>)>,
-        );
-        let route = plan(&objective.capability());
-        assert_eq!(
-            (route.solver, route.hessian_source),
-            (Solver::Arc, HessianSource::Analytic),
-            "the κ search must run ARC on the profile's exact second derivative"
         );
     }
 

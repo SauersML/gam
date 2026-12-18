@@ -1,5 +1,5 @@
 use super::*;
-use gam_runtime::resource::RayonSafeOnce;
+use gam_runtime::resource::{MemoryGovernor, RayonSafeOnce};
 use gam_terms::basis::BasisError;
 use std::ops::Range;
 
@@ -73,14 +73,13 @@ impl TensorKroneckerPsiOperator {
     }
 
     fn first_axes_fit_budget(&self) -> bool {
-        let policy = ResourcePolicy::default_library();
         let bytes = self
             .response_rows
             .nrows()
             .saturating_mul(self.p_cov)
             .saturating_mul(std::mem::size_of::<f64>());
-        bytes <= policy.max_single_materialization_bytes
-            && bytes.saturating_mul(self.covariate_derivs.len()) <= policy.max_operator_cache_bytes
+        bytes.saturating_mul(self.covariate_derivs.len().max(1))
+            <= MemoryGovernor::global().single_materialization_cap_bytes()
     }
 
     /// `∂ψ(x_i)/∂ψ_axis` at every row, kept when all axes together fit the

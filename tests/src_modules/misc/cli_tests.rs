@@ -43,7 +43,7 @@ use gam::types::{
     InverseLink, LikelihoodScaleMetadata, LikelihoodSpec, LogLikelihoodNormalization,
     ResponseFamily, StandardLink,
 };
-use gam_predict::{PredictOptions, generative_spec_for_saved_model, predict_table};
+use gam_inference::predict::{PredictOptions, generative_spec_for_saved_model, predict_table};
 use ndarray::{Array1, Array2, array};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -391,7 +391,7 @@ fn covariance_from_model(
 ) -> Result<Array2<f64>, String> {
     let fit = model.fit_result.as_ref().ok_or("the model has no fit")?;
     let label = "saved-model prediction";
-    let backend = gam_predict::reported_covariance(fit, fit.beta.len(), mode, label)
+    let backend = gam_inference::predict::reported_covariance(fit, fit.beta.len(), mode, label)
         .map_err(|error| error.to_string())?;
     backend.apply_columns(&Array2::<f64>::eye(backend.nrows()))
 }
@@ -1194,18 +1194,16 @@ fn cli_error_carries_the_typed_advice_of_a_duchon_smoothness_refusal() {
     // The Duchon admissibility message mentions "dimension=N" literally; the
     // advice comes from the variant, so no text lookalike can misroute it.
     let err = CliError::from(gam::estimate::EstimationError::BasisError(
-        gam::basis::BasisError::duchon_smoothness_insufficient(
-            "collision derivative phi^(2) psi triplet",
-            2,
-            16,
-            1,
-            8.0,
-        ),
+        gam::basis::BasisError::DuchonSmoothnessInsufficient {
+            dimension: 16,
+            nullspace_order: 1,
+            power: 7.0,
+        },
     ));
     let advice = err.advice().expect("a Duchon smoothness refusal carries advice");
     assert!(advice.contains("power"), "{advice}");
-    assert!(advice.contains("at least 9"), "{advice}");
-    assert!(err.to_string().contains("2*(p+s)=18"), "{err}");
+    assert!(advice.contains("at least 8"), "{advice}");
+    assert!(err.to_string().contains("2*(p+s)=16"), "{err}");
 }
 
 #[test]
@@ -1523,20 +1521,20 @@ fn a_predicted_row_does_not_depend_on_its_chunk() {
     let (model, small) = weighted_fit("y ~ x + s(z)", 120);
     let width = model.fit_result.as_ref().expect("fit").beta.len();
     let rows = gam_runtime::resource::rows_for_target_bytes(
-        gam::ResourcePolicy::default_library().row_chunk_target_bytes,
+        gam_runtime::resource::LIBRARY_ROW_CHUNK_TARGET_BYTES,
         width,
     ) + 77;
     let mut tiled = small.clone();
     tiled.values = ndarray::Array2::from_shape_fn((rows, small.values.ncols()), |(row, column)| {
         small.values[[row % small.values.nrows(), column]]
     });
-    let options = gam_predict::PredictOptions {
+    let options = gam_inference::predict::PredictOptions {
         level: Some(0.9),
         observation_interval: true,
         ..Default::default()
     };
-    let expected = gam_predict::predict_table(&model, &small, &options).expect("small table");
-    let found = gam_predict::predict_table(&model, &tiled, &options).expect("chunked table");
+    let expected = gam_inference::predict::predict_table(&model, &small, &options).expect("small table");
+    let found = gam_inference::predict::predict_table(&model, &tiled, &options).expect("chunked table");
     let names: Vec<&str> = found.columns.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(
         names,
@@ -1569,15 +1567,15 @@ fn a_predicted_row_does_not_depend_on_its_chunk() {
 #[test]
 fn a_split_conformal_band_prices_each_rows_weight() {
     let (model, table) = weighted_fit("y ~ x + s(z)", 400);
-    let options = gam_predict::PredictOptions {
+    let options = gam_inference::predict::PredictOptions {
         level: Some(0.9),
         ..Default::default()
     };
-    let band = gam_predict::conformal_routes::split_conformal_prediction(
+    let band = gam_inference::predict::conformal_routes::split_conformal_prediction(
         &model, &table, &table, &options,
     )
     .expect("split-conformal band");
-    let point = gam_predict::predict_table(&model, &table, &options).expect("point");
+    let point = gam_inference::predict::predict_table(&model, &table, &options).expect("point");
     let column = |name: &str| band.column(name).expect("a published column").to_vec();
     assert_eq!(point.column("posterior_mean"), band.column("posterior_mean"));
     let (mean, lower, upper) = (

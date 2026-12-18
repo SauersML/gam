@@ -16,8 +16,7 @@
 //! # The basis, and its error
 //!
 //! The basis `N̂` is the eigenvectors of the `m` smallest stored eigenvalues `λ̂₀ ≤ … ≤ λ̂_{m−1}`.
-//! Let `E = p·ε·‖S‖₂ + formation_band` be the eigensolver's Weyl band plus the producer's bound on
-//! the stored matrix's formation error. Then
+//! Let `E = p·ε·‖S‖₂` be the eigensolver's Weyl band. Then
 //!
 //! * `ρ = max_{i<m} |λ̂ᵢ| + E` bounds the residual `‖S N̂‖₂`;
 //! * `δ = λ̂_m − E − ρ` bounds from below the gap between the spectrum of `N̂ᵀSN̂` (inside
@@ -32,10 +31,10 @@
 //! rule alone reads the rank, as for a penalty without a declaration. The cost is that a reduced
 //! null direction stored above the band stays in the root.
 //!
-//! `ρ` contains the stored null eigenvalues, the visible part of the formation error, so a producer
-//! that passes `formation_band = 0` still has it counted. If the true error exceeds the bound, a
-//! null direction inside `range T` reads as resolved, which understates the reduced nullity: the
-//! safe direction.
+//! No producer of a penalty bounds the error that forming the matrix left in it. `ρ` contains the
+//! stored null eigenvalues, the visible part of that error. If the true error is larger, a null
+//! direction inside `range T` reads as resolved, which understates the reduced nullity: the safe
+//! direction.
 //!
 //! # What an error in the basis can cost
 //!
@@ -47,17 +46,16 @@
 //! `(Tu)ᵀS(Tu) ≤ 4b²·‖S‖₂`. By Courant–Fischer the cap removes only reduced eigenvalues at or below
 //! `4b²‖S‖₂/(1 − 4b²)`.
 //!
-//! The stored penalty cannot tell an eigenvalue below its own resolution
-//! `p·ε·‖S‖₂ + formation_band` from zero. So the pulled-back declaration is used only when
-//! `4b²‖S‖₂ ≤ resolution·(1 − 4b²)`; otherwise the certified nullity is again 0. The constants `4`,
-//! `√2` and the growth factors `γ_k` come from these bounds; none is tuned.
+//! The stored penalty cannot tell an eigenvalue below its own resolution `p·ε·‖S‖₂` from zero. So
+//! the pulled-back declaration is used only when `4b²‖S‖₂ ≤ resolution·(1 − 4b²)`; otherwise the
+//! certified nullity is again 0. The constants `4`, `√2` and the growth factors `γ_k` come from
+//! these bounds; none is tuned.
 //!
 //! # Block-local penalties
 //!
 //! A [`PenaltyMatrix::Blockwise`] penalty declares the nullity of its `local` matrix. At block
 //! width its null space is that of `local`, embedded at `col_range`, plus every coefficient axis
 //! outside `col_range`; those axes are exact.
-//! every coefficient axis outside `col_range`. Those axes are exact.
 
 use crate::PenaltyMatrix;
 use gam_linalg::faer_ndarray::{FaerEigh, FaerSvd};
@@ -123,26 +121,23 @@ pub struct PenaltyNullBasis {
     subspace_error: f64,
     /// `‖S‖₂` of the stored penalty.
     penalty_norm: f64,
-    /// `p·ε·‖S‖₂ + formation_band`: the curvature below which the stored
-    /// penalty does not resolve an eigenvalue from zero.
+    /// `p·ε·‖S‖₂`: the curvature below which the stored penalty does not resolve an eigenvalue
+    /// from zero.
     resolution: f64,
 }
 
 impl PenaltyNullBasis {
     /// The null basis that `declared_nullity` names, from the spectrum of the stored `penalty`.
     ///
-    /// `formation_band` is the producer's bound, in eigenvalue units, on the error its construction
-    /// left in the stored matrix; pass 0 without one, as for [`crate::structural_penalty_root`].
     /// When the declared null space is not separated from the rest of the spectrum, the dense part
     /// has no columns, which can only understate a pulled-back nullity.
     pub fn from_declared_nullity(
         penalty: &PenaltyMatrix,
         declared_nullity: usize,
-        formation_band: f64,
     ) -> Result<Self, PenaltyNullBasisError> {
         match penalty {
             PenaltyMatrix::Labeled { inner, .. } | PenaltyMatrix::Fixed { inner, .. } => {
-                Self::from_declared_nullity(inner, declared_nullity, formation_band)
+                Self::from_declared_nullity(inner, declared_nullity)
             }
             PenaltyMatrix::Blockwise {
                 local,
@@ -157,13 +152,13 @@ impl PenaltyNullBasis {
                         total_dim: *total_dim,
                     });
                 }
-                let local_basis = Self::from_dense(local, declared_nullity, formation_band)?;
+                let local_basis = Self::from_dense(local, declared_nullity)?;
                 Ok(local_basis.embedded(col_range.clone(), *total_dim))
             }
             PenaltyMatrix::Dense(_)
             | PenaltyMatrix::Diagonal(_)
             | PenaltyMatrix::KroneckerFactored { .. } => {
-                Self::from_dense(&penalty.as_dense_cow(), declared_nullity, formation_band)
+                Self::from_dense(&penalty.as_dense_cow(), declared_nullity)
             }
         }
     }
@@ -238,7 +233,6 @@ impl PenaltyNullBasis {
     fn from_dense(
         matrix: &Array2<f64>,
         declared_nullity: usize,
-        formation_band: f64,
     ) -> Result<Self, PenaltyNullBasisError> {
         let p = matrix.nrows();
         if matrix.ncols() != p {
@@ -278,7 +272,7 @@ impl PenaltyNullBasis {
         let mut order: Vec<usize> = (0..p).collect();
         order.sort_by(|&a, &b| values[a].total_cmp(&values[b]));
         let penalty_norm = values.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
-        let resolution = symmetric_spectrum_rounding_band(&values) + formation_band;
+        let resolution = symmetric_spectrum_rounding_band(&values);
         let null_residual = order[..m]
             .iter()
             .fold(0.0_f64, |acc, &i| acc.max(values[i].abs()))
@@ -339,7 +333,6 @@ pub fn pulled_back_declared_nullity(
     penalty: &PenaltyMatrix,
     declared_nullity: usize,
     transform: &Array2<f64>,
-    formation_band: f64,
 ) -> Result<usize, PenaltyNullBasisError> {
     let p = penalty.dim();
     let (rows, r) = transform.dim();
@@ -353,7 +346,7 @@ pub fn pulled_back_declared_nullity(
     if r == p {
         return block_width_declared_nullity(penalty, declared_nullity);
     }
-    PenaltyNullBasis::from_declared_nullity(penalty, declared_nullity, formation_band)?
+    PenaltyNullBasis::from_declared_nullity(penalty, declared_nullity)?
         .pulled_back_nullity(transform)
 }
 
@@ -441,8 +434,8 @@ mod tests {
         let s = PenaltyMatrix::Dense(difference_penalty(p, 2));
         let one_dropped = selection(p, &(1..p).collect::<Vec<_>>());
         let two_dropped = selection(p, &(1..p - 1).collect::<Vec<_>>());
-        assert_eq!(pulled_back_declared_nullity(&s, 2, &one_dropped, 0.0).unwrap(), 1);
-        assert_eq!(pulled_back_declared_nullity(&s, 2, &two_dropped, 0.0).unwrap(), 0);
+        assert_eq!(pulled_back_declared_nullity(&s, 2, &one_dropped).unwrap(), 1);
+        assert_eq!(pulled_back_declared_nullity(&s, 2, &two_dropped).unwrap(), 0);
     }
 
     #[test]
@@ -460,7 +453,7 @@ mod tests {
             v.column_mut(column).assign(&vectors.column(index));
         }
         let penalty = PenaltyMatrix::Dense(s);
-        assert_eq!(pulled_back_declared_nullity(&penalty, 2, &v, 0.0).unwrap(), 1);
+        assert_eq!(pulled_back_declared_nullity(&penalty, 2, &v).unwrap(), 1);
     }
 
     #[test]
@@ -476,20 +469,18 @@ mod tests {
         .with_precision_label("wiggle");
         let identity = Array2::<f64>::eye(p);
         // Two local null directions plus the four axes outside columns 2..6.
-        assert_eq!(pulled_back_declared_nullity(&blockwise, 2, &identity, 0.0).unwrap(), 6);
+        assert_eq!(pulled_back_declared_nullity(&blockwise, 2, &identity).unwrap(), 6);
         // Dropping axis 0 (outside the local range) removes one exact null axis.
         let t = selection(p, &(1..p).collect::<Vec<_>>());
-        assert_eq!(pulled_back_declared_nullity(&blockwise, 2, &t, 0.0).unwrap(), 5);
+        assert_eq!(pulled_back_declared_nullity(&blockwise, 2, &t).unwrap(), 5);
         // Dropping local column 2 leaves the local `t` direction that is 0 there.
         let t = selection(p, &(0..p).filter(|&i| i != 2).collect::<Vec<_>>());
-        assert_eq!(pulled_back_declared_nullity(&blockwise, 2, &t, 0.0).unwrap(), 5);
+        assert_eq!(pulled_back_declared_nullity(&blockwise, 2, &t).unwrap(), 5);
     }
 
     #[test]
-    fn declaration_holds_through_formation_error_the_producer_bounds() {
-        // A stored penalty that carries symmetric formation error of
-        // spectral norm at most `noise_norm`, with the bound passed as the
-        // formation band.
+    fn a_declaration_holds_through_a_formation_error() {
+        // One of the stored null eigenvalues is far above the Weyl band.
         let p = 10;
         let mut s = difference_penalty(p, 2);
         let mut noise = Array2::<f64>::zeros((p, p));
@@ -500,11 +491,10 @@ mod tests {
                 noise[[j, i]] = value;
             }
         }
-        let noise_norm = noise.iter().map(|v| v * v).sum::<f64>().sqrt();
         s += &noise;
         let penalty = PenaltyMatrix::Dense(s);
         let t = selection(p, &(1..p).collect::<Vec<_>>());
-        assert_eq!(pulled_back_declared_nullity(&penalty, 2, &t, noise_norm).unwrap(), 1);
+        assert_eq!(pulled_back_declared_nullity(&penalty, 2, &t).unwrap(), 1);
     }
 
     #[test]
@@ -513,17 +503,17 @@ mod tests {
         // null, and that is not separated from the rest of the spectrum.
         let p = 8;
         let penalty = PenaltyMatrix::Dense(difference_penalty(p, 1));
-        let basis = PenaltyNullBasis::from_declared_nullity(&penalty, 2, 0.0).unwrap();
+        let basis = PenaltyNullBasis::from_declared_nullity(&penalty, 2).unwrap();
         assert_eq!(basis.nullity(), 0);
         let t = selection(p, &(1..p).collect::<Vec<_>>());
-        assert_eq!(pulled_back_declared_nullity(&penalty, 2, &t, 0.0).unwrap(), 0);
+        assert_eq!(pulled_back_declared_nullity(&penalty, 2, &t).unwrap(), 0);
     }
 
     #[test]
     fn declared_basis_spans_the_exact_null_space() {
         let p = 12;
         let penalty = PenaltyMatrix::Dense(difference_penalty(p, 3));
-        let basis = PenaltyNullBasis::from_declared_nullity(&penalty, 3, 0.0).unwrap();
+        let basis = PenaltyNullBasis::from_declared_nullity(&penalty, 3).unwrap();
         assert_eq!(basis.nullity(), 3);
         // Each quadratic `t²` lies in the span: its residual after projection is
         // within the certified error.
@@ -538,11 +528,11 @@ mod tests {
     fn refuses_a_declaration_above_the_dimension_and_a_widening_transform() {
         let penalty = PenaltyMatrix::Dense(difference_penalty(4, 1));
         assert!(matches!(
-            pulled_back_declared_nullity(&penalty, 5, &Array2::eye(4), 0.0),
+            pulled_back_declared_nullity(&penalty, 5, &Array2::eye(4)),
             Err(PenaltyNullBasisError::NullityExceedsDimension { dim: 4, declared: 5 })
         ));
         assert!(matches!(
-            pulled_back_declared_nullity(&penalty, 1, &Array2::zeros((4, 5)), 0.0),
+            pulled_back_declared_nullity(&penalty, 1, &Array2::zeros((4, 5))),
             Err(PenaltyNullBasisError::TransformShape { .. })
         ));
     }

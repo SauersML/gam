@@ -76,7 +76,6 @@ impl Problem {
                 canonical_penalties: &penalties,
                 reparam_invariant: None,
                 p,
-                coefficient_lower_bounds: None,
                 linear_constraints_original: None,
             },
             &self.config,

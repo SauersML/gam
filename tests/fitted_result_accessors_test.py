@@ -1,54 +1,28 @@
-"""Fitted-result accessors are Rust summary fields, checked against closed forms.
+"""What a fitted model tells about itself, against its closed form: coefficients, degrees of
+freedom, dispersion, likelihood, deviance and the four kinds of residuals.
 
-pyGAM / mgcv users read the fitted coefficients, EDF, smoothing parameters,
-dispersion ``phi_hat``, log-likelihood, deviance, residuals, iteration counts
-and ``n_obs`` straight off the fitted model. ``gamfit`` computes every one of
-them in Rust: the scalars are fields of the one ``SummaryPayload`` that
-``Model.summary()`` and ``gam summary --json`` both serialize, and residuals are
-``Model.residuals(data, type=...)`` / ``gam residuals`` over the same Rust
-kernel. Before this change the dispersion was never surfaced (the loglik used
-it internally), there were no residuals, and no inner-iteration count.
-
-Every accessor is checked here against a closed form evaluated in the test:
-
-* Gaussian identity with a fixed (empty) smoothing vector -- a linear term with
-  its default shrinkage ridge switched off -- is ordinary least squares, so
-  ``coefficients`` solve the normal equations, ``edf_total = p``, every
-  residual type is ``y - X beta``, and ``scale = RSS / (n - p)``.
-* A penalized, prior-weighted Gaussian smooth at its reported ``lambda`` is a
-  linear smoother ``mu = F y`` with ``edf = tr F``. Then
-  ``E||y - mu||_w^2 = sigma^2 (n - 2 tr F + tr F'F) ~ sigma^2 (n - tr F)``,
-  the residual-df estimator mgcv's ``gam.scale`` uses, where ``n`` counts only the
-  rows with positive prior weight (a zero-weight row carries no information).
-* Poisson and Gamma log-link fits check each residual type against its textbook
-  formula, ``sum(deviance residuals**2) == deviance``, and the log-likelihood
-  against the closed-form density at the reported ``scale``.
+A line without its shrinkage has the normal equations. A Gaussian smooth at its smoothing
+parameter is ``mu = F y`` with ``tr F`` degrees of freedom, and its dispersion is the weighted sum
+of squares over ``n - tr F``, where a row of weight zero does not count. A Poisson and a Gamma fit
+have the formulas of the textbook at the fitted means.
 """
-
-from __future__ import annotations
 
 import csv
 import json
-import os
 import subprocess
-from importlib import import_module
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
+import pytest
+from scipy import special
 
-pytest = cast(Any, import_module("pytest"))
-gamfit = cast(Any, import_module("gamfit"))
-special = cast(Any, import_module("scipy.special"))
-
-REPO = Path(__file__).resolve().parent.parent
-GAM_BIN = Path(os.environ.get("GAM_BIN", REPO / "target" / "release" / "gam"))
+import gamfit
+from gamfit.sklearn import GAMRegressor
 
 RTOL = 1e-8
 
-# A formula linear term carries a REML-selected shrinkage ridge by default (the
-# null is recoverable); opting out leaves no smoothing coordinate, so the fit
-# is the unpenalized GLM and its closed forms are exact.
+# A line has a ridge of estimated strength unless it is switched off.
 UNPENALIZED_LINEAR = "y ~ linear(x, double_penalty=false)"
 
 
@@ -210,20 +184,15 @@ def test_residual_type_is_validated_in_rust() -> None:
 
 
 def test_sklearn_fitted_attributes_are_the_model_accessors() -> None:
-    sklearn = import_module("gamfit.sklearn")
     data = _gaussian_linear_data()
     features = {"x": data["x"]}
-    reg = sklearn.GAMRegressor(formula="y ~ x").fit(features, np.asarray(data["y"]))
+    reg = GAMRegressor(formula="y ~ x").fit(features, np.asarray(data["y"]))
     np.testing.assert_array_equal(reg.coef_, reg.model_.coefficients)
     assert reg.edf_ == reg.model_.edf_total
     assert reg.n_iter_ == reg.model_.outer_iterations
 
 
-def test_cli_summary_and_residuals_match_python(tmp_path: Path) -> None:
-    assert GAM_BIN.exists(), (
-        f"the `gam` CLI binary is required at {GAM_BIN} "
-        "(build it with `cargo build --release -p gam-cli`, or set GAM_BIN)"
-    )
+def test_cli_summary_and_residuals_match_python(tmp_path: Path, gam_program: str) -> None:
     rng = np.random.default_rng(3)
     n = 90
     x = rng.uniform(0.0, 1.0, n)
@@ -239,9 +208,7 @@ def test_cli_summary_and_residuals_match_python(tmp_path: Path) -> None:
         writer.writerows(zip(data["x"], data["y"]))
 
     def run(*args: str) -> Any:
-        proc = subprocess.run(
-            [str(GAM_BIN), *args], capture_output=True, text=True, timeout=600
-        )
+        proc = subprocess.run([gam_program, *args], capture_output=True, text=True)
         assert proc.returncode == 0, proc.stderr
         return json.loads(proc.stdout)
 

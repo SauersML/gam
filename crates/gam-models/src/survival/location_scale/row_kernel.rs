@@ -547,7 +547,8 @@ impl SurvivalLocationScaleFamily {
             // empty block.)
             return Ok(None);
         };
-        crate::marginal_slope_shared::feasible_step_fraction(constraints, beta, delta)
+        constraints
+            .feasible_step_fraction(beta, delta)
             .map(Some)
             .map_err(|error| map_barrier_step_error("time block", error))
     }
@@ -578,7 +579,8 @@ impl SurvivalLocationScaleFamily {
             // there is no cone to step inside.
             return Ok(None);
         };
-        crate::marginal_slope_shared::feasible_step_fraction(&constraints, beta, delta)
+        constraints
+            .feasible_step_fraction(beta, delta)
             .map(Some)
             .map_err(|error| map_barrier_step_error("linkwiggle block", error))
     }

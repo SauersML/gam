@@ -9,7 +9,7 @@ use crate::PyObject;
 use crate::table::PyEncodedTable;
 use gam::families::fit_orchestration::schema_factor_columns;
 use gam::geometry::{response_curvature, simplex, sphere};
-use gam_predict::response_geometry::{
+use gam_inference::predict::response_geometry::{
     ResponseGeometryError, ResponseGeometryModel, ResponseGeometryRequest, fit_response_geometry,
 };
 use ndarray::{Array1, ArrayView1, ArrayView2};
@@ -83,9 +83,9 @@ impl PyResponseGeometryModel {
         self.model.template().payload().inference_notes.clone()
     }
 
-    /// See [`gam_predict::model_frame::positional_headers`].
+    /// See [`gam_inference::predict::model_frame::positional_headers`].
     fn positional_headers(&self, width: usize) -> PyResult<Vec<String>> {
-        gam_predict::model_frame::model_positional_headers(self.model.template(), width)
+        gam_inference::predict::model_frame::model_positional_headers(self.model.template(), width)
             .map_err(frame_error_to_pyerr)
     }
 

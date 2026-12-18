@@ -1,8 +1,8 @@
 use super::*;
 use gam::ErrorCategory;
 use gam::event_history::EventHistoryError;
-use gam_predict::conformal_routes::FullConformalError;
-use gam_predict::response_geometry::ResponseGeometryError;
+use gam_inference::predict::conformal_routes::FullConformalError;
+use gam_inference::predict::response_geometry::ResponseGeometryError;
 
 pub(crate) type CliResult<T> = Result<T, CliError>;
 
@@ -99,13 +99,7 @@ impl From<gam_problem::saved_model::SavedModelError> for CliError {
 
 impl From<EventHistoryError> for CliError {
     fn from(error: EventHistoryError) -> Self {
-        let category = match error {
-            EventHistoryError::InvalidInput { .. } => ErrorCategory::Formula,
-            EventHistoryError::NumericalFailure { .. }
-            | EventHistoryError::ReferenceStep { .. }
-            | EventHistoryError::Fit { .. } => ErrorCategory::Convergence,
-        };
-        Self::new(error.to_string(), category)
+        Self::new(error.to_string(), error.error_category())
     }
 }
 

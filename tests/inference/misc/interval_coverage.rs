@@ -21,8 +21,8 @@ use gam::test_support::rng::Distributions;
 use gam::{FitConfig, StandardFitResult, encode_recordswith_inferred_schema};
 use gam_math::probability::normal_cdf;
 use gam_math::special::logistic;
-use gam_predict::partial_effect::{PartialDependenceGrid, partial_effect};
-use gam_predict::{
+use gam_inference::predict::partial_effect::{PartialDependenceGrid, partial_effect};
+use gam_inference::predict::{
     BandRequest, InferenceCovarianceMode, PosteriorPrediction, PredictOptions, RowTerms,
     predict_gam_posterior, predict_posterior_draws, predict_table,
 };

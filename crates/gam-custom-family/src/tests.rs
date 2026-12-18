@@ -338,6 +338,7 @@ fn curvature_without_drift() -> JointDerivProvider {
         compute_d2h_many: None,
         second_correction_traces: None,
         stationarity: None,
+        volume: None,
     }
 }
 

@@ -2,7 +2,7 @@ use super::*;
 use gam::families::inference::coefficient_layout::draw_names;
 use gam::families::inference::saved_summary::saved_model_summary;
 use gam::families::inference::summary_text::render_summary_text;
-use gam_predict::model_report::saved_model_report;
+use gam_inference::predict::model_report::saved_model_report;
 
 pub(crate) fn run_sample(args: SampleArgs) -> CliResult<()> {
     let model = load_formula_model(&args.model, "sample")?;
@@ -98,7 +98,7 @@ pub(crate) fn run_generate(args: GenerateArgs) -> CliResult<()> {
     // A weighted fit draws each row at its own weight, so the weight column is an input here.
     let weight_column = model.weight_column.clone();
     let ds = load_datasetwith_model_schema_extra(&args.data, &model, weight_column.as_slice())?;
-    let spec = gam_predict::generative_spec_for_saved_model(&model, &ds)?;
+    let spec = gam_inference::predict::generative_spec_for_saved_model(&model, &ds)?;
 
     let seed = args.seed.unwrap_or(42);
     let out = args
@@ -107,7 +107,7 @@ pub(crate) fn run_generate(args: GenerateArgs) -> CliResult<()> {
     let rows = spec.nobs();
     let mut table = CsvTable::create(&out, &["draw", "row", "value"])?;
     let chunk_draws = gam_runtime::resource::rows_for_target_bytes(
-        gam::ResourcePolicy::default_library().row_chunk_target_bytes,
+        gam_runtime::resource::LIBRARY_ROW_CHUNK_TARGET_BYTES,
         rows,
     );
     for start in (0..args.n_draws).step_by(chunk_draws) {

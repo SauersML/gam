@@ -1,7 +1,7 @@
 //! How well one size of a smooth explains its working data, over the strength of its penalty.
 //!
 //! [`super::bspline_size`] scores an open B-spline from its banded rows. Every other smooth with one
-//! penalty on its shape is scored here, from its realized design: a Cholesky factor and an
+//! penalty on its shape is scored here, from its columns: a Cholesky factor and an
 //! eigendecomposition take the Gram matrix `G` of the weighted rows and the penalty `S` to one
 //! diagonal, `diag(g)` and `diag(s)`. After that a strength costs `O(p)`, and
 //!
@@ -9,15 +9,24 @@
 //!
 //! over the penalized directions, for a flat prior on the unpenalized functions `N`. Nested sizes
 //! have the same `N`, so its Gram matrix is a constant that no comparison of them sees.
+//!
+//! The ratios `g/s` do not depend on the coefficients that describe a function. So a smooth is
+//! scored in those of its builder, and never gets the ones it would have in a model.
 
-use super::{TermCollectionDesign, WorkingData};
-use crate::basis::{BasisError, PenaltySource};
+use super::{
+    LocalSmoothTermBuild, TermCollectionSpec, WorkingData, build_single_local_smooth_term,
+    plan_joint_spatial_centers_for_term_blocks, term_collection_has_global_intercept,
+};
+use crate::basis::{ActivePenalty, BasisError, BasisWorkspace, PenaltySource};
 use faer::Side;
 use gam_linalg::faer_ndarray::{FaerCholesky, FaerEigh};
 use gam_linalg::matrix::LinearOperator;
-use gam_linalg::triangular::{forward_substitution_lower_matrix, forward_substitution_lower_vector};
+use gam_linalg::triangular::{
+    back_substitution_lower_transpose, forward_substitution_lower_matrix,
+    forward_substitution_lower_vector,
+};
 use gam_problem::log_gradient_resolution;
-use ndarray::{Array2, s};
+use ndarray::{Array1, Array2, ArrayView2, s};
 use rayon::prelude::*;
 
 /// The strengths that are scored together: a banded model finds them in one sweep over its
@@ -269,7 +278,31 @@ pub struct SmoothScore {
     pub met: bool,
 }
 
-/// The score of `design`, a constant and one smooth, for `data`. The ridge on the smooth's
+/// The only smooth of a model, in the coefficients of its builder.
+#[derive(Clone)]
+pub struct LoneSmooth {
+    pub smooth: LocalSmoothTermBuild,
+    /// Whether the model has a constant beside it.
+    pub level: bool,
+}
+
+impl LoneSmooth {
+    /// The first smooth of `model`, which has no other terms.
+    pub fn build(
+        data: ArrayView2<'_, f64>,
+        model: &TermCollectionSpec,
+    ) -> Result<Self, BasisError> {
+        let terms = std::slice::from_ref(&model.smooth_terms);
+        let planned = plan_joint_spatial_centers_for_term_blocks(data, terms)?;
+        let mut workspace = BasisWorkspace::new();
+        Ok(Self {
+            smooth: build_single_local_smooth_term(data, &planned[0][0], &mut workspace)?,
+            level: term_collection_has_global_intercept(model),
+        })
+    }
+}
+
+/// The score of a smooth, and the constant beside it, for `data`. The ridge on the smooth's
 /// unpenalized functions is left out, as it is for a B-spline.
 ///
 /// `None` for a smooth with several penalties on its shape, whose strengths one search does not
@@ -277,10 +310,10 @@ pub struct SmoothScore {
 /// unpenalized functions is a penalty on the shape too: that of a harmonic sphere holds every
 /// coefficient.
 pub fn smooth_score(
-    design: &TermCollectionDesign,
+    alone: &LoneSmooth,
     data: &WorkingData<'_>,
 ) -> Result<Option<SmoothScore>, BasisError> {
-    let Some((model, normalization)) = SpectralModel::new(design, data)? else {
+    let Some((model, normalization)) = SpectralModel::new(alone, data)? else {
         return Ok(None);
     };
     Ok(model.best_evidence().map(|best| SmoothScore {
@@ -318,43 +351,57 @@ struct SpectralModel {
 impl SpectralModel {
     /// The model with the normalization of its penalty.
     fn new(
-        design: &TermCollectionDesign,
+        LoneSmooth { smooth, level }: &LoneSmooth,
         data: &WorkingData<'_>,
     ) -> Result<Option<(Self, f64)>, BasisError> {
-        let ridge = |source: &PenaltySource| matches!(source, PenaltySource::DoublePenaltyNullspace);
-        let blocks = design.penalties.iter().zip(&design.penaltyinfo);
-        let (ridges, shape): (Vec<_>, Vec<_>) =
-            blocks.partition(|(_, info)| ridge(&info.penalty.source));
-        let [(penalty, info)] = shape[..] else {
+        let ridge = |penalty: &&ActivePenalty| {
+            matches!(penalty.info.source, PenaltySource::DoublePenaltyNullspace)
+        };
+        let (ridges, shape): (Vec<_>, Vec<_>) = smooth.active_penalties.iter().partition(ridge);
+        let [penalty] = shape[..] else {
             return Ok(None);
         };
-        let size = design.design.ncols();
-        // The constant is one of them, and no ridge holds it.
-        let lines = size - info.penalty.effective_rank;
-        if ridges.iter().any(|(_, ridge)| ridge.penalty.effective_rank >= lines) {
+        let design = &smooth.design;
+        let mut size = design.ncols();
+        let mut lines = size - penalty.info.effective_rank;
+        if ridges.iter().any(|ridge| ridge.info.effective_rank > lines) {
             return Ok(None);
         }
         let weights = data.weights.to_owned();
-        let mean = weights.dot(&data.response) / weights.sum();
+        let total = weights.sum();
+        let mean = weights.dot(&data.response) / total;
         let centered = data.response.mapv(|y| y - mean);
         let weighted = &weights * &centered;
-        let gram = design.design.diag_xtw_x(&weights).map_err(BasisError::InvalidInput)?;
-        let mut bending = Array2::<f64>::zeros((size, size));
-        let block = penalty.col_range.clone();
-        bending.slice_mut(s![block.clone(), block]).assign(&penalty.local);
+        let gram = design.diag_xtw_x(&weights).map_err(BasisError::InvalidInput)?;
         // Each of the two with a mean diagonal of one, so that neither hides the other.
-        let [see, bend] = [&gram, &bending].map(|matrix| size as f64 / matrix.diag().sum());
-        bending *= bend;
+        let [see, bend] = [&gram, &penalty.matrix].map(|matrix| size as f64 / matrix.diag().sum());
+        let mut bending = &penalty.matrix * bend;
         let Ok(factor) = (&gram * see + &bending).cholesky(Side::Lower) else {
             return Ok(None);
         };
-        let lower = factor.lower_triangular();
+        let mut lower = factor.lower_triangular();
+        let mut moments = design.apply_transpose(&weighted);
+        if *level {
+            // The smooth's best copy of the constant. If it misses nothing, the constant is one of
+            // the smooth's own lines. The bound is the one that a model decides this by.
+            let row = design.apply_transpose(&weights) * see;
+            let row = forward_substitution_lower_vector(&lower, &row);
+            let copy = back_substitution_lower_transpose(&lower, &row);
+            let missed = weights.dot(&design.apply(&copy).mapv(|value| (1.0 - value).powi(2)));
+            if missed > f64::EPSILON * total {
+                let left = see * missed + copy.dot(&bending.dot(&copy));
+                lower = with_last_row(&lower, &row, left.sqrt());
+                bending = with_last_row(&bending, &Array1::zeros(size), 0.0);
+                moments = moments.iter().copied().chain([weighted.sum()]).collect();
+                size += 1;
+                lines += 1;
+            }
+        }
         let half = forward_substitution_lower_matrix(&lower, &bending);
         let whole = forward_substitution_lower_matrix(&lower, half.t());
         let (shares, axes) = whole
             .eigh(Side::Lower)
             .map_err(|error| BasisError::InvalidInput(error.to_string()))?;
-        let moments = design.design.apply_transpose(&weighted);
         let moments = axes.t().dot(&forward_substitution_lower_vector(&lower, &moments));
         let error = size as f64 * f64::EPSILON;
         let free = moments.iter().take(lines).map(|moment| see * moment * moment);
@@ -386,8 +433,18 @@ impl SpectralModel {
             range: (least + log_gradient_resolution(), most - log_gradient_resolution()),
             errors: [error / see, error / bend],
         };
-        Ok(Some((model, info.penalty.normalization_scale)))
+        Ok(Some((model, penalty.info.normalization_scale)))
     }
+}
+
+/// `matrix` with one more row, `row` and then `corner`, and one more column of zeros above it.
+fn with_last_row(matrix: &Array2<f64>, row: &Array1<f64>, corner: f64) -> Array2<f64> {
+    let size = matrix.nrows();
+    let mut grown = Array2::zeros((size + 1, size + 1));
+    grown.slice_mut(s![..size, ..size]).assign(matrix);
+    grown.slice_mut(s![size, ..size]).assign(row);
+    grown[[size, size]] = corner;
+    grown
 }
 
 impl SpectralModel {

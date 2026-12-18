@@ -15,7 +15,7 @@ use crate::gamlss::{
 };
 use crate::inference::model::{
     FittedEstimator, FittedFamily, FittedModelPayload, JOINT_EXPECTILE_FAMILY_TAG,
-    SavedResidualCascade, SavedSurvivalLocationScaleStructure,
+    SavedLinkWiggleRuntime, SavedResidualCascade, SavedSurvivalLocationScaleStructure,
 };
 use crate::survival::construction::{
     SavedSurvivalTimeBasis, SurvivalBaselineConfig, SurvivalLikelihoodMode,
@@ -166,13 +166,10 @@ fn fitted_inverse_link(state: &FittedLinkState) -> Option<InverseLink> {
 
 /// The complete penalty topology in the fit geometry's raw coefficient frame.
 ///
-/// `TermCollectionDesign` describes the formula's mean block only. A standard
-/// learnable-link fit appends a `LinkWiggle` block, so treating that base design
-/// as the fitted model's complete raw topology compares different coordinate
-/// systems: the former has `p_mean` columns while the latter's gauge and
-/// Hessian have `p_mean + p_wiggle`. Keep the join here, at the one persistence
-/// boundary that owns both the realized term design and the canonical saved
-/// wiggle semantics, and hand null-space analysis one indivisible topology.
+/// `TermCollectionDesign` describes the formula's mean block only, `p_mean` columns.
+/// A standard learnable-link fit appends a `LinkWiggle` block, so its gauge and Hessian
+/// have `p_mean + p_wiggle`. They are joined here, where the realized term design and
+/// the canonical saved wiggle semantics meet, and null-space analysis gets one topology.
 pub struct RealizedRawPenaltyTopology {
     pub coefficient_dim: usize,
     pub penalties: Vec<BlockwisePenalty>,
@@ -641,7 +638,7 @@ fn location_scale_payload(
     likelihood: LikelihoodSpec,
     base_link: Option<InverseLink>,
     result: BlockwiseTermFitResult,
-    wiggle: (Option<Array1<f64>>, Option<usize>),
+    wiggle: Option<SavedLinkWiggleRuntime>,
 ) -> Result<FittedModelPayload, String> {
     result
         .fit
@@ -657,9 +654,10 @@ fn location_scale_payload(
     payload.formula_noise = Some(noise_formula);
     payload.resolved_termspec = Some(mean);
     payload.resolved_termspec_noise = Some(noise);
-    if let (Some(knots), Some(degree)) = wiggle {
-        payload.linkwiggle_knots = Some(knots.to_vec());
-        payload.linkwiggle_degree = Some(degree);
+    // Its coefficients are the fit's third block.
+    if let Some(wiggle) = wiggle {
+        payload.linkwiggle_knots = Some(wiggle.knots);
+        payload.linkwiggle_degree = Some(wiggle.degree);
     }
     Ok(payload)
 }
@@ -682,7 +680,7 @@ pub fn payload_for_gaussian_location_scale(
         LikelihoodSpec::gaussian_identity(),
         None,
         result.fit,
-        (result.wiggle_knots, result.wiggle_degree),
+        result.wiggle,
     )?;
     payload.gaussian_response_scale = Some(result.response_scale);
     payload.gaussian_sigma_floor = Some(result.sigma_floor);
@@ -729,7 +727,7 @@ pub(crate) fn payload_for_binomial_location_scale(
         likelihood,
         Some(link),
         result.fit,
-        (result.wiggle_knots, result.wiggle_degree),
+        result.wiggle,
     )
 }
 
@@ -750,7 +748,7 @@ pub(crate) fn payload_for_dispersion_location_scale(
         kind.likelihood_spec(),
         Some(kind.base_link()),
         result.fit,
-        (None, None),
+        None,
     )
 }
 
@@ -1427,8 +1425,7 @@ mod standard_payload_penalty_topology_tests {
     /// `y ~ 1` has no penalty block, so its one coefficient is unpenalized and the
     /// null-space normalizer must run over it exactly as it runs over the
     /// intercept direction of `y ~ x`, whose slope carries the default ridge. Both
-    /// report `q = 1` and, with unit weights, `log|H_null| = log n`. The empty-
-    /// penalty branch used to report `q = 0` and switch the normalizer off.
+    /// report `q = 1` and, with unit weights, `log|H_null| = log n`.
     #[test]
     fn empty_penalty_fit_normalizes_over_its_unpenalized_intercept_2627() {
         let dataset = gaussian_sine_fixture();
@@ -1535,9 +1532,7 @@ mod latent_saved_baseline_tests {
     }
 
     /// #2714: a saved latent survival model predicts with the baseline its time
-    /// coefficients were fitted against. The payload used to re-parse the user's
-    /// `FitConfig`, which persisted the seed baseline instead of the fitted one,
-    /// and failed outright when scale and shape were unset.
+    /// coefficients were fitted against, not with the seed baseline of its request.
     ///
     /// The in-memory side is evaluated from the fit's own coefficients and the
     /// request's realized time designs and offsets; nothing there is rebuilt from

@@ -305,6 +305,7 @@ pub(crate) fn joint_curvature_drifts<F: CustomFamily + Clone + Send + Sync + 'st
         compute_d2h_many,
         second_correction_traces: workspace.cloned().map(second_correction_traces),
         stationarity: None,
+        volume: None,
     }
 }
 

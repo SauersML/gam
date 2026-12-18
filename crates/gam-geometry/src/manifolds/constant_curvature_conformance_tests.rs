@@ -48,7 +48,7 @@ fn distance_is_invariant_under_mobius_translation() {
                 ) else {
                     continue;
                 };
-                let Ok(moved) = manifold.distance(gx.view(), gy.view()) else {
+                let Ok(moved) = manifold.distance(gx.sum.view(), gy.sum.view()) else {
                     continue;
                 };
                 assert!(

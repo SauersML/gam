@@ -58,36 +58,6 @@ fn test_design_hyper_layout(
     .expect("test design hyper layout")
 }
 
-pub(crate) fn compose_theta_from_hints_test(
-    mean_penalty_count: usize,
-    noise_penalty_count: usize,
-    mean_log_lambda_hint: &Option<Array1<f64>>,
-    noise_log_lambda_hint: &Option<Array1<f64>>,
-    extra_rho0: &Array1<f64>,
-) -> Array1<f64> {
-    let layout =
-        GamlssLambdaLayout::withwiggle(mean_penalty_count, noise_penalty_count, extra_rho0.len());
-    let mut theta = Array1::<f64>::zeros(layout.total());
-    if let Some(v) = mean_log_lambda_hint
-        && v.len() == layout.k_mean
-    {
-        theta.slice_mut(s![0..layout.noise_start()]).assign(v);
-    }
-    if let Some(v) = noise_log_lambda_hint
-        && v.len() == layout.k_noise
-    {
-        theta
-            .slice_mut(s![layout.noise_start()..layout.noise_end()])
-            .assign(v);
-    }
-    if layout.kwiggle > 0 {
-        theta
-            .slice_mut(s![layout.wiggle_start()..layout.wiggle_end()])
-            .assign(extra_rho0);
-    }
-    theta
-}
-
 pub(crate) fn assert_rel_close(label: &str, actual: f64, expected: f64, tol: f64) {
     let scale = expected.abs().max(1.0);
     assert!(
@@ -796,13 +766,13 @@ fn a_location_scale_fit_refuses_wrong_input_by_name() {
 
     let mut weights = Array1::ones(n);
     weights[2] = -0.5;
-    let spec = GaussianLocationScaleTermSpec {
+    let spec = LocationScaleTermSpec {
         y: Array1::zeros(n),
         weights,
         meanspec: matern(),
-        log_sigmaspec: matern(),
+        noisespec: matern(),
         mean_offset: Array1::zeros(n),
-        log_sigma_offset: Array1::zeros(n),
+        noise_offset: Array1::zeros(n),
     };
     let refusal = fit_gaussian_location_scale_terms(data.view(), spec, &options, &kappa_options)
         .err()
@@ -811,7 +781,7 @@ fn a_location_scale_fit_refuses_wrong_input_by_name() {
 
     let mut two = labels();
     two[3] = 2.0;
-    for (link, rows, y, log_sigmaspec, reason) in [
+    for (link, rows, y, noisespec, reason) in [
         (StandardLink::Probit, n, two, matern(), "binomial response must be finite in [0,1]"),
         (StandardLink::Probit, n - 1, labels(), matern(), "data row count must match response"),
         (StandardLink::Logit, n, labels(), matern(), "cannot have smooth, group or factor terms"),
@@ -823,19 +793,20 @@ fn a_location_scale_fit_refuses_wrong_input_by_name() {
             "intercept-only log_sigma is not a binomial scale model",
         ),
     ] {
-        let spec = BinomialLocationScaleTermSpec {
+        let spec = LocationScaleTermSpec {
             y,
             weights: Array1::ones(n),
-            link_kind: InverseLink::Standard(link),
-            thresholdspec: matern(),
-            log_sigmaspec,
-            threshold_offset: Array1::zeros(n),
-            log_sigma_offset: Array1::zeros(n),
+            meanspec: matern(),
+            noisespec,
+            mean_offset: Array1::zeros(n),
+            noise_offset: Array1::zeros(n),
         };
         let observed = data.slice(s![..rows, ..]);
-        let refusal = fit_binomial_location_scale_terms(observed, spec, &options, &kappa_options)
-            .err()
-            .map(|err| (err.category(), err.to_string()));
+        let link = InverseLink::Standard(link);
+        let refusal =
+            fit_binomial_location_scale_terms(observed, spec, link, &options, &kappa_options)
+                .err()
+                .map(|err| (err.category(), err.to_string()));
         check(refusal, reason);
     }
 }
@@ -878,13 +849,13 @@ pub(crate) fn gaussian_location_scale_termswith_matern_spatial_blocks_fit_finite
         true_mean + true_log_sigma.exp() * z
     }));
     let weights = Array1::from_elem(n, 1.0);
-    let spec = GaussianLocationScaleTermSpec {
+    let spec = LocationScaleTermSpec {
         y,
         weights,
         meanspec: simple_matern_term_collection(&[0, 1], 0.35),
-        log_sigmaspec: simple_matern_term_collection(&[0, 1], 0.6),
+        noisespec: simple_matern_term_collection(&[0, 1], 0.6),
         mean_offset: Array1::zeros(n),
-        log_sigma_offset: Array1::zeros(n),
+        noise_offset: Array1::zeros(n),
     };
     // Production-sized outer budget: with genuine interior signal the REML
     // optimum is a real stationary point, so give the outer enough iterations to
@@ -1012,18 +983,18 @@ pub(crate) fn binomial_location_scale_termswith_matern_spatial_blocks_fit_finite
     }
     let y = Array1::from_iter((0..n).map(|i| if i % 5 == 0 || i % 7 == 0 { 1.0 } else { 0.0 }));
     let weights = Array1::from_elem(n, 1.0);
-    let spec = BinomialLocationScaleTermSpec {
+    let spec = LocationScaleTermSpec {
         y,
         weights,
-        link_kind: InverseLink::Standard(StandardLink::Probit),
-        thresholdspec: simple_matern_term_collection(&[0, 1], 0.4),
-        log_sigmaspec: empty_term_collection(),
-        threshold_offset: Array1::zeros(n),
-        log_sigma_offset: data.column(0).to_owned(),
+        meanspec: simple_matern_term_collection(&[0, 1], 0.4),
+        noisespec: empty_term_collection(),
+        mean_offset: Array1::zeros(n),
+        noise_offset: data.column(0).to_owned(),
     };
     let fit = fit_binomial_location_scale_terms(
         data.view(),
         spec,
+        InverseLink::Standard(StandardLink::Probit),
         &spatial_fit_smoke_options(),
         &SpatialLengthScaleOptimizationOptions::default(),
     )
@@ -1633,33 +1604,31 @@ pub(crate) fn binomial_location_scale_builder_refuses_log_sigma_intercept_3879()
         data[[i, 1]] = (2.0 * std::f64::consts::PI * t).sin();
     }
     let y = Array1::from_iter((0..n).map(|i| if i % 3 == 0 || i % 5 == 0 { 1.0 } else { 0.0 }));
-    let builder = BinomialLocationScaleTermBuilder {
+    let likelihood =
+        BinomialLocationScale { link_kind: InverseLink::Standard(StandardLink::Probit) };
+    let spec = LocationScaleTermSpec {
         mean_offset: Array1::zeros(n),
         noise_offset: Array1::zeros(n),
         y,
         weights: Array1::from_elem(n, 1.0),
-        link_kind: InverseLink::Standard(StandardLink::Probit),
         meanspec: simple_matern_term_collection(&[0, 1], 0.45),
         noisespec: single_linear_term_collection("x0", 0),
     };
     let mean_design =
-        build_term_collection_design(data.view(), builder.meanspec()).expect("mean design");
+        build_term_collection_design(data.view(), &spec.meanspec).expect("mean design");
     let noise_design =
-        build_term_collection_design(data.view(), builder.noisespec()).expect("noise design");
+        build_term_collection_design(data.view(), &spec.noisespec).expect("noise design");
     assert!(
         !noise_design.intercept_range.is_empty(),
         "#3879 fixture premise: an ungauged log_sigma spec carries the intercept"
     );
-    let rho = compose_theta_from_hints_test(
-        mean_design.penalties.len(),
-        noise_design.penalties.len(),
-        &None,
-        &None,
-        &Array1::zeros(0),
-    );
-    let err = match builder.build_blocks(&rho, &mean_design, &noise_design, None, None) {
+    let blocks_on = |noise_design: &TermCollectionDesign| {
+        let rho = Array1::zeros(mean_design.penalties.len() + noise_design.penalties.len());
+        location_scale_blocks(&spec, &likelihood, &rho, [&mean_design, noise_design], None)
+    };
+    let err = match blocks_on(&noise_design) {
         Ok(_) => panic!("#3879: a binomial log_sigma design with an intercept must be refused"),
-        Err(err) => err.to_string(),
+        Err(err) => err,
     };
     assert!(err.contains("exact scale gauge"), "{err}");
 
@@ -1668,14 +1637,11 @@ pub(crate) fn binomial_location_scale_builder_refuses_log_sigma_intercept_3879()
         build_term_collection_design(data.view(), &gauged).expect("gauge-fixed design");
     assert!(noise_design.intercept_range.is_empty());
     assert_eq!(noise_design.design.ncols(), 1);
-    let rho = compose_theta_from_hints_test(
-        mean_design.penalties.len(),
-        noise_design.penalties.len(),
-        &None,
-        &None,
-        &Array1::zeros(0),
-    );
-    builder
-        .build_blocks(&rho, &mean_design, &noise_design, None, None)
-        .expect("#3879: the gauge-fixed log_sigma design builds");
+    let blocks =
+        blocks_on(&noise_design).expect("#3879: the gauge-fixed log_sigma design builds");
+    // Without the declaration the solver reads the rank off the stored matrix, where a structural
+    // zero can stand above the eigensolver's band (#2921).
+    assert!(!mean_design.nullspace_dims.is_empty());
+    assert_eq!(blocks[0].nullspace_dims, mean_design.nullspace_dims);
+    assert_eq!(blocks[1].nullspace_dims, noise_design.nullspace_dims);
 }

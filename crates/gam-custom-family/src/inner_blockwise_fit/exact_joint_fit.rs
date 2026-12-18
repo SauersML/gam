@@ -142,7 +142,7 @@ fn descending_ray_reading(
             penalties.push((block.unwrap_or(0), rho_first, 1, slope));
             rho_first += 1;
         }
-        // A held direction has no strength to raise.
+        // A held direction has no strength to raise, nor has a volume, which comes as one.
         if let Some(held) = bundle.held() {
             let off_place = held.direction.dot(start) - held.place;
             penalties.push((0, rho_first, 0, held.strength * off_place * held.direction.dot(delta)));
@@ -680,8 +680,6 @@ struct Problem<'a, F> {
     specs: &'a [ParameterBlockSpec],
     options: &'a BlockwiseFitOptions,
     roots: BlockPenaltyRoots,
-    /// `roots` over the coefficients of all blocks.
-    penalty: PenaltyRows,
     ranges: Vec<(usize, usize)>,
     total_p: usize,
     total_n: usize,
@@ -843,6 +841,14 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
         information.term(self.family, &at.states, self.specs, at.workspace.as_ref())
     }
 
+    /// The penalty as it acts at `beta`. The curvature of a volume beside the penalties moves with
+    /// the coefficients.
+    fn penalty_at(&self, beta: &Array1<f64>) -> PenaltyRows {
+        let joint = self.options.joint_penalties.as_deref().map(|bundle| bundle.at(beta.view()));
+        let held = joint.as_deref().and_then(|bundle| bundle.held());
+        self.roots.rows(&self.ranges, self.total_p, held)
+    }
+
     /// How fast `F` falls along `delta` at a trial, which keeps the Jeffreys term for the next
     /// cycle.
     fn fall_rate(
@@ -854,8 +860,9 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
         trial.jeffreys = self.jeffreys_term(trial)?;
         let prior =
             trial.jeffreys.as_ref().map_or(0.0, |jeffreys| jeffreys.term.gradient.dot(delta));
-        let penalty = self.penalty.pull(&beta).dot(&self.penalty.root.dot(delta));
-        Ok(trial.gradient.dot(delta) + prior - penalty)
+        let penalty = self.penalty_at(&beta);
+        let rise = penalty.pull(&beta).dot(&penalty.root.dot(delta));
+        Ok(trial.gradient.dot(delta) + prior - rise)
     }
 
     /// Try the step `delta` from `at`, which a family barrier may shorten in place. The `first`
@@ -919,6 +926,10 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
         }
         refresh_all_block_etas(self.family, self.specs, &mut states)?;
         let penalty = self.roots.value(&states);
+        // A volume has no value where its size is not positive.
+        if !penalty.value.is_finite() {
+            return Ok(Err(Refusal::Feasibility));
+        }
         let mut information = None;
         if at.information.is_some()
             && let Some(basis) = self.jeffreys_basis.as_ref()
@@ -1144,7 +1155,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         family,
         specs,
         options,
-        penalty: roots.rows(&ranges, total_p),
         roots,
         ranges,
         total_p,
@@ -1158,6 +1168,11 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
     };
     let (ranges, s_lambdas) = (problem.ranges.as_slice(), problem.roots.s_lambdas());
     let start = problem.iterate(states, None, None)?;
+    if !start.penalty.value.is_finite() {
+        return Err(CustomFamilyError::trial_point(
+            "the coefficient solve starts where the volume beside its penalties has no size",
+        ));
+    }
     let hessian = problem.hessian(&start)?;
     joint_hessian_finite_check(&hessian)?;
     let mut at = problem.with_curvature(start, hessian)?;
@@ -1186,6 +1201,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         // ---- the model at this iterate
         let objective = at.objective.value;
         let beta = flatten_state_betas(&at.states, specs);
+        let penalty = problem.penalty_at(&beta);
         let block_constraints = collect_block_linear_constraints(family, &at.states, specs)?;
         let constraints = assemble_joint_linear_constraints(&block_constraints, ranges, total_p)?;
         let likelihood = match at.hessian.take() {
@@ -1225,7 +1241,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             slope: &slope,
             slope_band: &slope_band,
             scale: scale.view(),
-            penalty: &problem.penalty,
+            penalty: &penalty,
         };
         let model = if slope.iter().all(|value| value.is_finite()) {
             Some(FaceModel::new(expansion, &beta, constraints.as_ref())?)
@@ -1243,7 +1259,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             along_the_face.assign(&slope);
             inf_norm(&slope)
         };
-        let stationarity_scale = gradient_inf.max(inf_norm(&problem.penalty.gradient(&beta)));
+        let stationarity_scale = gradient_inf.max(inf_norm(&penalty.gradient(&beta)));
         let residual_tol = inner_tol * (1.0 + stationarity_scale);
         if residual < best_residual {
             best_residual = residual;
@@ -1337,7 +1353,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                     ranges,
                     s_lambdas,
                     specs,
-                    joint_bundle,
+                    joint_bundle.map(|bundle| bundle.at(step.from.view())).as_deref(),
                     step.decrease,
                     objective_tol,
                 )

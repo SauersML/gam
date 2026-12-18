@@ -32,8 +32,7 @@ fn a_shared_intercept_stays_in_the_block_of_highest_priority() {
         let mut losers: Vec<&str> = audit.dropped_columns.iter().map(|d| &*d.block).collect();
         losers.sort_unstable();
         assert_eq!(losers, ["low", "mid"], "{}", audit.summary);
-        let rank: usize = audit.blocks.iter().map(|b| b.effective_dim).sum();
-        assert_eq!(rank, 7, "{}", audit.summary);
+        assert_eq!(audit.rank, 7, "{}", audit.summary);
     }
 }
 

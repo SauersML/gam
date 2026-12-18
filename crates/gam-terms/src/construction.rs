@@ -229,20 +229,8 @@ impl PenaltyNullSplit {
         }
     }
 
-    /// `Π S_k Π` for a penalty in `frame`. Where nothing is free, or the sizes differ, it is the
-    /// penalty itself.
-    pub fn project_canonical(
-        &self,
-        penalty: &CanonicalPenalty,
-        frame: PenaltyFrame,
-    ) -> Result<CanonicalPenalty, EstimationError> {
-        Ok(self
-            .projected_canonical(penalty, frame)?
-            .unwrap_or_else(|| penalty.clone()))
-    }
-
-    /// [`Self::project_canonical`], returning `None` where the projection
-    /// leaves `penalty` as it is.
+    /// `Π S_k Π` for a penalty in `frame`, or `None` where that is the penalty itself: nothing is
+    /// free, or the sizes differ, or [`CanonicalPenalty::projected_out_of_null_directions`] says so.
     pub fn projected_canonical(
         &self,
         penalty: &CanonicalPenalty,
@@ -304,7 +292,10 @@ impl ReparamResult {
         let split = self.null_split();
         self.canonical_transformed
             .iter()
-            .map(|penalty| split.project_canonical(penalty, PenaltyFrame::Transformed))
+            .map(|penalty| {
+                let projected = split.projected_canonical(penalty, PenaltyFrame::Transformed)?;
+                Ok(projected.unwrap_or_else(|| penalty.clone()))
+            })
             .collect()
     }
 
@@ -496,22 +487,11 @@ impl CanonicalPenalty {
     /// coefficients ([`PenaltyNullSplit`], #2454).
     ///
     /// It is the penalty itself where `‖R N‖_max ≤ ‖R‖_max · ε · p`: its root then has no share in
-    /// `N` beyond its rounding. That is the usual case.
+    /// `N` beyond its rounding. That is the usual case, and the answer is `None`, so a caller that
+    /// keeps the original need not copy its root to learn that nothing moved.
     ///
     /// Otherwise a root on a block stays on it if `N` does, and `local` and `positive_eigenvalues`
     /// are made from the new root, so that `Σ positive_eigenvalues = tr(Π S_k Π)`.
-    pub fn project_out_null_directions(
-        &self,
-        null_basis: ndarray::ArrayView2<'_, f64>,
-    ) -> Result<Self, EstimationError> {
-        Ok(self
-            .projected_out_of_null_directions(null_basis)?
-            .unwrap_or_else(|| self.clone()))
-    }
-
-    /// [`Self::project_out_null_directions`], returning `None` where that
-    /// returns the penalty itself, so a caller that keeps the original need
-    /// not copy its root to learn that nothing moved.
     pub fn projected_out_of_null_directions(
         &self,
         null_basis: ndarray::ArrayView2<'_, f64>,
@@ -522,8 +502,8 @@ impl CanonicalPenalty {
         }
         if null_basis.nrows() != self.total_dim {
             return Err(EstimationError::LayoutError(format!(
-                "CanonicalPenalty::project_out_null_directions: null-basis row count {} does \
-                 not match the penalty's total dimension {}",
+                "CanonicalPenalty::projected_out_of_null_directions: null-basis row count {} \
+                 does not match the penalty's total dimension {}",
                 null_basis.nrows(),
                 self.total_dim
             )));
@@ -559,8 +539,8 @@ impl CanonicalPenalty {
             }
             Err(error) => {
                 return Err(EstimationError::LayoutError(format!(
-                    "CanonicalPenalty::project_out_null_directions: SVD of the projected root \
-                     failed: {error:?}"
+                    "CanonicalPenalty::projected_out_of_null_directions: SVD of the projected \
+                     root failed: {error:?}"
                 )));
             }
         };

@@ -12,7 +12,7 @@ use gam::families::survival::construction::survival_likelihood_modename;
 use gam::families::survival::{
     SurvivalSurface, SurvivalSurfaceKind, assemble_competing_risks_cif_from_endpoints,
 };
-use gam_predict::SurvivalSurfaces;
+use gam_inference::predict::SurvivalSurfaces;
 use ndarray::{Array, ArrayView1, Axis, RemoveAxis, concatenate};
 use numpy::{
     IntoPyArray, PyArray, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2, ToPyArray,
