@@ -363,14 +363,6 @@ impl Drop for RowPrimaryEvalPin {
 /// - `Host`: all three arrays live in host RAM.
 ///   Every host row pass reads them through
 ///   [`BernoulliMarginalSlopeFamily::row_order_two`].
-/// - `Device` (Linux/CUDA only): row value, gradient, Hessian, and designs live
-///   on the GPU. Log-likelihood / score / HVP / diagonal / dense consumers route
-///   through device entry points. Widths above the direct dense kernel's
-///   shared-memory bound materialize through bounded multi-RHS device HVPs;
-///   device failures propagate instead of changing algorithms.
-/// - `Racing` (Linux/CUDA only): both executors' states for one race of the
-///   row kernel (gam#3024). Every consumer reads the CPU state; the HVP also
-///   applies the device state, timed.
 pub enum RowPrimaryEvalCache {
     Empty,
     Host(RowPrimaryEvalPin),
@@ -381,26 +373,6 @@ pub enum RowPrimaryEvalCache {
     /// build scratch stays one tile wide and the inner operator never falls
     /// back to recomputing row Hessians per probe.
     Tiled(RowPrimaryEvalTiles),
-    /// Device-resident row value + gradient + Hessian + designs. Every
-    /// downstream joint-value/score/Hessian consumer routes through the
-    /// device-aware entry points.
-    #[cfg(target_os = "linux")]
-    Device(crate::bms::gpu::row::DeviceResidentRowHess),
-    #[cfg(target_os = "linux")]
-    Racing(Box<RowPrimaryEvalRace>),
-}
-
-/// One race of the BMS FLEX row-primary Hessian (gam#3024): the state the CPU
-/// executor built (`Host`, `Tiled`, or `Empty` for streaming rows), the device
-/// executor's resident state, and the race that times the inner step on each,
-/// the build and every HVP against it. The executor that step selects is the
-/// CPU's, so every consumer reads `cpu`; the race records when this state is
-/// dropped at the next β.
-#[cfg(target_os = "linux")]
-pub struct RowPrimaryEvalRace {
-    pub(crate) cpu: RowPrimaryEvalCache,
-    pub(crate) device: crate::bms::gpu::row::DeviceResidentRowHess,
-    pub(crate) race: gam_gpu::ReusedStateRace,
 }
 
 impl RowPrimaryEvalCache {
@@ -408,80 +380,17 @@ impl RowPrimaryEvalCache {
     pub(crate) fn tiles(&self) -> Option<&RowPrimaryEvalTiles> {
         match self {
             Self::Tiled(tiles) => Some(tiles),
-            #[cfg(target_os = "linux")]
-            Self::Racing(race) => race.cpu.tiles(),
             _ => None,
         }
     }
 
-    /// Returns the host-resident pin when the cache is materialised as a
-    /// host pin. Returns `None` for the device-resident variant — callers
-    /// that need to read the full `r x r` Hessian per row must route through
-    /// the device-aware HVP / diagonal entry points.
+    /// The rows, when one pin holds them all.
     #[inline]
     pub(crate) fn host_pin(&self) -> Option<&RowPrimaryEvalPin> {
         match self {
             Self::Host(pin) => Some(pin),
-            Self::Tiled(_) => None,
-            Self::Empty => None,
-            #[cfg(target_os = "linux")]
-            Self::Device(_) => None,
-            #[cfg(target_os = "linux")]
-            Self::Racing(race) => race.cpu.host_pin(),
+            Self::Tiled(_) | Self::Empty => None,
         }
-    }
-
-    /// Returns the device-resident Hessian state when the cache lives on the
-    /// GPU. `None` on every other variant (and on non-Linux builds), a racing
-    /// one included: its selected state is the CPU's.
-    #[cfg(target_os = "linux")]
-    #[inline]
-    pub(crate) fn device(&self) -> Option<&crate::bms::gpu::row::DeviceResidentRowHess> {
-        match self {
-            Self::Device(hess) => Some(hess),
-            _ => None,
-        }
-    }
-
-    /// The race this cache holds, when the row kernel is racing its executors.
-    #[cfg(target_os = "linux")]
-    #[inline]
-    pub(crate) fn race(&self) -> Option<&RowPrimaryEvalRace> {
-        match self {
-            Self::Racing(race) => Some(race),
-            _ => None,
-        }
-    }
-
-    /// Reject a host row-calculus entry point after the device cache has been
-    /// selected. Device selection is an algorithm commitment, so a caller
-    /// must consume the resident value/gradient/Hessian channels instead of
-    /// silently recomputing the canonical row program on CPU.
-    /// Whether this cache is device-resident. Structurally `false` off-Linux,
-    /// where the `Device` variant does not exist, so the rejection below reads
-    /// the same on every platform instead of cfg-ing the check away (which left
-    /// `operation` unused off-Linux and broke the macOS/Windows wheel builds
-    /// under `-D warnings`).
-    #[inline]
-    fn is_device_resident(&self) -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            matches!(self, Self::Device(_))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            false
-        }
-    }
-
-    #[inline]
-    pub(crate) fn reject_device_cpu_recompute(&self, operation: &str) -> Result<(), String> {
-        if self.is_device_resident() {
-            return Err(format!(
-                "BMS {operation}: device-resident row evaluation selected; CPU row recomputation is forbidden"
-            ));
-        }
-        Ok(())
     }
 }
 

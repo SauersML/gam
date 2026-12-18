@@ -92,59 +92,6 @@ fn exact_cache_store(family: &BernoulliMarginalSlopeFamily) -> &Mutex<SharedExac
     }
 }
 
-/// Fill one deviation-basis column of the *score-warp* coefficient jet.
-///
-/// Shared body of the many `for_each_deviation_basis_cubic_at` visitor
-/// closures over a score (`h_range`) deviation basis: the value coefficient
-/// scales the local cubic by the slope `b`, and the `b`-partial scales it by
-/// `1.0`. Identical across every score-warp call site (cell-loop and observed,
-/// gradient / trace / trace-gradient / batched), which only differ in the
-/// target arrays and the label string passed to the iterator.
-#[inline]
-pub(super) fn fill_score_basis_cell_coeff_jet(
-    idx: usize,
-    basis_span: super::exact_kernel::LocalSpanCubic,
-    b: f64,
-    scale: f64,
-    c0: &mut [[f64; 4]],
-    cb: &mut [[f64; 4]],
-) {
-    c0[idx] = scale_coeff4(
-        super::exact_kernel::score_basis_cell_coefficients(basis_span, b),
-        scale,
-    );
-    cb[idx] = scale_coeff4(
-        super::exact_kernel::score_basis_cell_coefficients(basis_span, 1.0),
-        scale,
-    );
-}
-
-/// Fill one deviation-basis column of the *link-wiggle* coefficient jet to
-/// first order only (value plus the `a`/`b`-partials).
-///
-/// The device row kernel's packing reads these; its second partials come from
-/// the moving edges.
-#[inline]
-pub(super) fn fill_link_basis_cell_coeff_gradient(
-    idx: usize,
-    basis_span: super::exact_kernel::LocalSpanCubic,
-    a: f64,
-    b: f64,
-    scale: f64,
-    c0: &mut [[f64; 4]],
-    ca: &mut [[f64; 4]],
-    cb: &mut [[f64; 4]],
-) {
-    c0[idx] = scale_coeff4(
-        super::exact_kernel::link_basis_cell_coefficients(basis_span, a, b),
-        scale,
-    );
-    let (dc_aw_raw, dc_bw_raw) =
-        super::exact_kernel::link_basis_cell_coefficient_partials(basis_span, a, b);
-    ca[idx] = scale_coeff4(dc_aw_raw, scale);
-    cb[idx] = scale_coeff4(dc_bw_raw, scale);
-}
-
 impl BernoulliMarginalSlopeFamily {
     #[inline]
     pub(super) fn probit_frailty_scale(&self) -> f64 {

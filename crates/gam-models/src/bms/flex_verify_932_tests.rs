@@ -1177,31 +1177,3 @@ fn standard_normal_flex_beta_hessian_directional_derivatives_match_finite_differ
         failures.join("\n")
     );
 }
-
-#[test]
-fn selected_gpu_consumers_cannot_retry_on_cpu_932() {
-    let device_source = include_str!("gpu/row.rs");
-    let rows_source = include_str!("joint_rows.rs");
-    let gated = "require_selected_gpu_result(";
-    let launches = rows_source.matches("gpu::row::launch_bms_flex_row_").count();
-    assert_eq!(launches, 4, "gradient, dense Hessian, product and diagonal");
-    assert_eq!(rows_source.matches(gated).count(), launches, "a device failure is an error");
-    for (file, source) in [
-        ("custom_family_impl.rs", include_str!("custom_family_impl.rs")),
-        ("expected_information.rs", include_str!("expected_information.rs")),
-        ("psi_rows.rs", include_str!("psi_rows.rs")),
-        ("row_primary_hessian.rs", include_str!("row_primary_hessian.rs")),
-    ] {
-        for launch in ["_joint_gradient(", "_dense(", "_hvp(", "_diagonal("] {
-            assert!(
-                !source.contains(&format!("launch_bms_flex_row{launch}")),
-                "{file} reduces device rows outside the gated file"
-            );
-        }
-    }
-    assert!(include_str!("exact_eval_cache.rs").contains("reject_device_cpu_recompute"));
-    assert!(device_source.contains("bms_flex_row_joint_gradient_partial"));
-    assert!(device_source.contains("bms_flex_row_joint_gradient_reduce"));
-    assert!(!device_source.contains("drop(d_neglog)"));
-    assert!(!device_source.contains("drop(d_grad)"));
-}
