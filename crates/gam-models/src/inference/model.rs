@@ -23,9 +23,8 @@ use gam_problem::types::{
 use gam_solve::estimate::{BlockRole, FittedLinkState, UnifiedFitResult};
 use gam_terms::basis::BasisOptions;
 use gam_terms::inference::formula_dsl::{
-    formula_text, inverse_link_supports_joint_wiggle,
-    joint_wiggle_unsupported_link_message, parse_formula, parse_surv_interval_response,
-    parse_surv_response, parsed_term_column_names,
+    formula_text, parse_formula, parse_surv_interval_response, parse_surv_response,
+    parsed_term_column_names, require_inverse_link_supports_joint_wiggle,
 };
 use gam_terms::smooth::TermCollectionSpec;
 // The data-schema value types live in the `gam-data` foundation crate; they
@@ -2148,17 +2147,9 @@ impl FittedModel {
             }
         };
         let resolved_link = self.resolved_inverse_link()?;
-        let saved_link_disallows_wiggle = resolved_link
-            .as_ref()
-            .is_some_and(|link| !inverse_link_supports_joint_wiggle(link))
-            || payload
-                .link
-                .as_ref()
-                .is_some_and(|link| !inverse_link_supports_joint_wiggle(link));
-        if saved_link_disallows_wiggle {
-            return Err(FittedModelError::IncompatibleConfig {
-                reason: joint_wiggle_unsupported_link_message("link wiggle"),
-            });
+        for link in resolved_link.iter().chain(&payload.link) {
+            require_inverse_link_supports_joint_wiggle(link, "the saved link wiggle")
+                .map_err(|reason| FittedModelError::IncompatibleConfig { reason })?;
         }
         // The fit's LinkWiggle block is the only store of the wiggle
         // coefficients, for every model class: point prediction and the
