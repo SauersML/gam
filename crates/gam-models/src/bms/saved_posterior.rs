@@ -1,13 +1,13 @@
 //! The posterior of a saved Bernoulli marginal-slope fit at its smoothing parameters.
 
-use super::alo_replay::{BernoulliMarginalSlopeSavedRows, saved_family_at_fit};
 use super::family::{BernoulliMarginalSlopeFamily, new_intercept_warm_start_cache_on_law};
 use crate::custom_family::ExactNewtonJointGradientEvaluation;
+use crate::inference::predict_io::{BernoulliMarginalSlopePredictor, PredictInput};
 use crate::model_types::UnifiedFitResult;
 use crate::saved_prior::SavedPrior;
 use gam_custom_family::FittedJeffreysPrior;
 use gam_linalg::matrix::DesignMatrix;
-use gam_problem::ParameterBlockState;
+use gam_problem::{EstimationError, ParameterBlockState};
 use ndarray::{Array1, Array2, s};
 
 /// The log posterior in the saved coefficients: those of the marginal index, of the slope, of the
@@ -22,12 +22,27 @@ pub struct BernoulliMarginalSlopePosterior {
     prior: SavedPrior,
 }
 
-impl BernoulliMarginalSlopePosterior {
-    pub(crate) fn of_saved(
+impl BernoulliMarginalSlopePredictor {
+    /// The posterior of `fit`, which this predictor was made of, on the rows it was fitted to.
+    pub fn saved_posterior(
+        &self,
         fit: &UnifiedFitResult,
-        rows: BernoulliMarginalSlopeSavedRows<'_>,
+        input: &PredictInput,
+        response: &Array1<f64>,
+        prior_weights: &Array1<f64>,
+    ) -> Result<BernoulliMarginalSlopePosterior, EstimationError> {
+        let (family, at_fit) = self.family_at_fit(input, response, prior_weights)?;
+        BernoulliMarginalSlopePosterior::of_fit(fit, family, at_fit)
+            .map_err(EstimationError::InvalidInput)
+    }
+}
+
+impl BernoulliMarginalSlopePosterior {
+    fn of_fit(
+        fit: &UnifiedFitResult,
+        mut family: BernoulliMarginalSlopeFamily,
+        at_fit: Vec<ParameterBlockState>,
     ) -> Result<Self, String> {
-        let (mut family, at_fit) = saved_family_at_fit(rows)?;
         let width: usize = at_fit.iter().map(|block| block.beta.len()).sum();
         if fit.beta.len() != width {
             return Err(format!(
