@@ -449,6 +449,16 @@ pub(crate) fn compute_constraint_kkt_diagnostics(
     }
 }
 
+/// The projection of a vector onto the cone that some rows generate.
+pub struct ConeProjection {
+    /// The rows with a positive multiplier, in the rows' own units.
+    pub multipliers: Vec<(usize, f64)>,
+    /// The vector less its projection.
+    pub residual: Array1<f64>,
+    /// The length of the residual's rounding band: a shorter residual is zero.
+    pub rounding: f64,
+}
+
 /// Operator-native Lawson–Hanson projection onto a finitely generated cone.
 ///
 /// `row_values(r)` returns every raw row product `A r`; `gather_rows(ids)`
@@ -458,33 +468,26 @@ pub(crate) fn compute_constraint_kkt_diagnostics(
 /// original row id as the exact-tie break, so the unique projection is
 /// independent of warm-start history.
 ///
-/// Returns the multipliers `λ ≥ 0` in original row units (only the positive
-/// ones) and the residual `r = target − Σ λᵢ aᵢ`. The residual has passed the
-/// polarity check: every row satisfies `aᵢ·r ≤ ρ‖aᵢ‖`, where
-/// `ρ = γ_p‖r‖ + ‖band‖`, `band_j = accumulation_band(k + 1, |target_j| +
-/// Σ λᵢ|a_ij|)` and `k` is the size of the passive set. `None` means the
-/// projection could not be certified.
-///
-/// Families use the same routine as a Stiemke oracle for separation (#4173).
-/// Project `target = −Aᵀ𝟙` onto the cone. The negated residual `z = −r` then
-/// satisfies `A z ≥ 0` up to `ρ‖aᵢ‖`, and the exact projection has
-/// `‖z‖² = 𝟙ᵀA z` (Moreau: the residual is orthogonal to the projection). So a
-/// nonzero `z` is a direction no row can oppose, and `z = 0` means some
-/// strictly positive combination of the rows is zero.
+/// The residual `r = target − Σ λᵢ aᵢ` has passed the polarity check: every row
+/// satisfies `aᵢ·r ≤ ρ‖aᵢ‖`, where `ρ = γ_p‖r‖ + ‖band‖`, `band_j =
+/// accumulation_band(k + 1, |target_j| + Σ λᵢ|a_ij|)` and `k` is the size of
+/// the passive set. `None` means the projection could not be certified.
 pub fn nonnegative_cone_projection_by_rows<RowValues, GatherRows>(
     row_norms: &[f64],
     target: &Array1<f64>,
     row_values: RowValues,
     gather_rows: GatherRows,
-) -> Option<(Vec<(usize, f64)>, Array1<f64>)>
+) -> Option<ConeProjection>
 where
     RowValues: Fn(&Array1<f64>) -> Option<Array1<f64>>,
     GatherRows: Fn(&[usize]) -> Option<Array2<f64>>,
 {
     let p = target.len();
     let m = row_norms.len();
+    let untouched =
+        || ConeProjection { multipliers: Vec::new(), residual: target.clone(), rounding: 0.0 };
     if m == 0 {
-        return Some((Vec::new(), target.clone()));
+        return Some(untouched());
     }
     if target.iter().any(|v| !v.is_finite())
         || row_norms
@@ -495,7 +498,7 @@ where
     }
     let target_inf = target.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
     if target_inf == 0.0 {
-        return Some((Vec::new(), target.clone()));
+        return Some(untouched());
     }
     // The resolution of a unit correlation `wᵢ = âᵢ·r` at the current residual
     // (#2469). The raw product `aᵢ·r` sums `p` rounded terms, so it errs by at most
@@ -705,7 +708,8 @@ where
     if multipliers.iter().any(|(_, value)| !value.is_finite()) || !array_is_finite(&residual) {
         return None;
     }
-    Some((multipliers, residual))
+    let rounding = residual_band.dot(&residual_band).sqrt();
+    Some(ConeProjection { multipliers, residual, rounding })
 }
 
 /// Lawson–Hanson nonnegative least squares onto a dense finitely generated cone.
@@ -732,7 +736,7 @@ pub(crate) fn nonnegative_cone_multipliers(
         return None;
     }
     let norms = row_norms(rows);
-    let (sparse, projected) = nonnegative_cone_projection_by_rows(
+    let projection = nonnegative_cone_projection_by_rows(
         &norms,
         target,
         |residual| Some(rows.dot(residual)),
@@ -745,10 +749,10 @@ pub(crate) fn nonnegative_cone_multipliers(
         },
     )?;
     let mut lambda = Array1::<f64>::zeros(m);
-    for (row, value) in sparse {
+    for (row, value) in projection.multipliers {
         lambda[row] = value;
     }
-    Some((lambda, projected))
+    Some((lambda, projection.residual))
 }
 
 pub fn project_stationarity_residual_on_constraint_cone(
@@ -1460,19 +1464,19 @@ pub fn project_stationarity_residual_on_constraint_set(
         }
         _ => {
             let ops = ConstraintSetOps::tangent_face(set, beta).ok()?;
-            let (multipliers, projected) = nonnegative_cone_projection_by_rows(
+            let projection = nonnegative_cone_projection_by_rows(
                 &ops.norms,
                 residual,
                 |candidate| ops.values(candidate).ok(),
                 |rows| ops.set.gather_rows(rows).ok().map(|gathered| gathered.a),
             )?;
-            let mut active: Vec<usize> = multipliers.into_iter().map(|(row, _)| row).collect();
+            let mut active: Vec<usize> = projection.multipliers.into_iter().map(|(row, _)| row).collect();
             for &row in seed_active {
                 if row < ops.nrows() && ops.norms[row] > 0.0 && !active.contains(&row) {
                     active.push(row);
                 }
             }
-            return Some((projected, active));
+            return Some((projection.residual, active));
         }
     };
     let mut projected = residual.clone();

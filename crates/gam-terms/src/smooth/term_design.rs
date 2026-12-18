@@ -6,8 +6,7 @@ use super::structure_analysis::smooth_has_frozen_identifiability;
 use crate::basis::{
     BSplineBoundaryConditions, ConstantCurvatureIdentifiability, FixedRowSpaceProjector,
     MaternIdentifiability, OneDimensionalBoundary,
-    SphericalSplineIdentifiability, coefficients_orthogonal_to, design_constraint_cross,
-    positive_spectral_frame_from_gram,
+    SphericalSplineIdentifiability, coefficients_orthogonal_to, positive_spectral_frame_from_gram,
 };
 use ndarray::ArrayView1;
 
@@ -1377,8 +1376,8 @@ fn assert_orthogonal_to_constraint_block(
     Ok(())
 }
 
-/// `X − C·R` as one coefficient transform of a [`gam_linalg::matrix::BlockDesignOperator`] of both,
-/// so that a lazy design stays lazy and `C·R` is never a matrix of its own.
+/// `X − C·R`: a matrix where `X` is held as one. Elsewhere it is one coefficient transform of a
+/// [`gam_linalg::matrix::BlockDesignOperator`] of both, so that a lazy design stays lazy.
 fn subtract_row_space_correction(
     design: DesignMatrix,
     constraint: ArrayView2<'_, f64>,
@@ -1400,6 +1399,11 @@ fn subtract_row_space_correction(
     }
     if q == 0 {
         return Ok(design);
+    }
+    if let DesignMatrix::Dense(held) = &design
+        && let Some(difference) = held.minus_product(constraint, correction)
+    {
+        return Ok(DesignMatrix::Dense(difference));
     }
     let design_block = match design {
         DesignMatrix::Dense(inner) => DesignBlock::Dense(inner),
@@ -1879,11 +1883,28 @@ pub fn orthogonality_relative_residual_for_design(
     design: &DesignMatrix,
     constraint_matrix: ArrayView2<'_, f64>,
 ) -> Result<f64, BasisError> {
-    let cross = design_constraint_cross(design, constraint_matrix)?;
+    const CHUNK: usize = 1024;
+    let n = design.nrows();
+    if constraint_matrix.nrows() != n {
+        return Err(BasisError::ConstraintMatrixRowMismatch {
+            basisrows: n,
+            constraintrows: constraint_matrix.nrows(),
+        });
+    }
+    // Both sums from one pass: an operator makes its rows anew each time they are read.
+    let mut cross = Array2::<f64>::zeros((design.ncols(), constraint_matrix.ncols()));
+    let mut sum_of_squares = 0.0;
+    for start in (0..n).step_by(CHUNK) {
+        let rows = start..(start + CHUNK).min(n);
+        let chunk = design
+            .try_row_chunk(rows.clone())
+            .map_err(|e| BasisError::InvalidInput(e.to_string()))?;
+        cross += &gam_linalg::faer_ndarray::fast_atb(&chunk, &constraint_matrix.slice(s![rows, ..]));
+        sum_of_squares += chunk.iter().map(|v| v * v).sum::<f64>();
+    }
     let num = cross.iter().map(|v| v * v).sum::<f64>().sqrt();
-    let b_norm = design_frobenius_norm(design)?;
     let c_norm = constraint_matrix.iter().map(|v| v * v).sum::<f64>().sqrt();
-    let denom = b_norm * c_norm;
+    let denom = sum_of_squares.sqrt() * c_norm;
     // An empty design or an empty constraint has no overlap to measure.
     if denom == 0.0 {
         return Ok(0.0);

@@ -10,7 +10,8 @@
   other closely and a mark leans strongly on the factor, the density of the factor was read between grid points
   that the event had moved out of its range. For a person with two events in a row the log-likelihood was off
   by 0.05 and its curvature by a factor of twenty, and small cohorts could be refused as not converging. The
-  error is now 0.002 at the same grid and 0.000007 at the next finer one.
+  error is now 0.002 at the same grid and 0.000007 at the next finer one. With a loading near 9 such a
+  density could also gain mass without limit, and the search for factors went to a finer grid for nothing.
 - **Beside a very strong smoothing penalty, coefficients are now solved as exactly as without one.** In a model
   with several predictors, the rounding of a penalty near the top of its range covered the information in the
   data. A solve could then stop early and depend on where it started. Its criterion was off by up to 7e-4 in
@@ -129,8 +130,12 @@
   The old one kept falling along shapes that bend the link until the curvature of the likelihood cancels,
   and the search followed them away from the data. The criterion now reads the expected curvature, and
   the scale of the coefficients without a penalty no longer counts. The chosen shape, the smoothing and
-  `reml_score` of these fits change. With few events such a fit can be slow: `beta-logistic` took over a
-  minute on one of those tables, with 19 events.
+  `reml_score` of these fits change.
+- **A `beta-logistic` fit is no longer slow with few events.** Where the two ends of the link differ a lot,
+  its tail probabilities came from an integral that ran to its limit of steps and was still wrong in the
+  seventh digit. They now come from a series or a continued fraction. Of those 18 tables one with 27
+  events took about 50 seconds and one with 19 events over a minute. Now each takes at most 0.6 seconds,
+  with the same errors. On 20,000 rows `beta-logistic` takes 5 to 9 seconds, where `probit` takes one.
 - **`sample()` draws from the exact posterior of a competing-risks model.** The default and the Weibull
   survival models did so with one event type and drew from a normal approximation with several. The
   types are independent given the smoothing, so each now has its own run of the same sampler, and

@@ -243,7 +243,7 @@ pub(crate) fn positive_multiplier_face(
     let norms: Vec<f64> = (0..m)
         .map(|row| rows.row(row).dot(&rows.row(row)).sqrt())
         .collect();
-    let (multipliers, _) = gam_solve::active_set::nonnegative_cone_projection_by_rows(
+    let projection = gam_solve::active_set::nonnegative_cone_projection_by_rows(
         &norms,
         gradient,
         |candidate| Some(rows.dot(candidate)),
@@ -258,7 +258,7 @@ pub(crate) fn positive_multiplier_face(
             Some(gathered)
         },
     )?;
-    let mut face: Vec<usize> = multipliers.into_iter().map(|(row, _)| row).collect();
+    let mut face: Vec<usize> = projection.multipliers.into_iter().map(|(row, _)| row).collect();
     face.sort_unstable();
     face.dedup();
     Some(face)

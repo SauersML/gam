@@ -162,7 +162,11 @@ fn a_term_or_argument_the_model_cannot_use_is_refused_by_name() {
         ("event ~ bmi + link(type=sas)", FitConfig::default(), &["`sas`; use `beta-logistic`"]),
         ("event ~ bmi + link(type=flexible(sas))", FitConfig::default(), &["`sas`; use `beta-logistic`"]),
         ("event ~ bmi", link("sas"), &["`sas`; use `beta-logistic`"]),
-        (survival, link("sas"), &["`sas`; use `beta-logistic`"]),
+        (
+            survival,
+            FitConfig { link: text("sas"), ..likelihood("location-scale") },
+            &["`sas`; use `beta-logistic`"],
+        ),
         // #3014: two links that disagree.
         ("event ~ bmi + link(type=probit)", link("logit"), &["link(type=probit)", "link=\"logit\""]),
         (

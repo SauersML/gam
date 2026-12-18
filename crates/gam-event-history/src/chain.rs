@@ -1131,9 +1131,11 @@ impl<'a, S: JetField> ConcaveBounds<'a, S> {
     }
 
     /// The interpolant's `reading` of the nodal values `f`, held to its bounds: itself up to
-    /// `√ε` past a bound, and from there on bent towards the bound ([`hold_below`]) by a tenth
-    /// of the room between the bounds at most. The reading keeps two continuous derivatives as
-    /// a point meets a bound, for the reason given at [`GaussHermite::forward_basis`].
+    /// `√ε` past a bound, and from there on bent towards the bound ([`hold_below`]): it ends at
+    /// most a tenth of the room between the bounds past it, and at most a tenth of a nat, since
+    /// beside a wall of `e^{a z}` the room is as large as the wall is deep. The reading keeps
+    /// two continuous derivatives as a point meets a bound, for the reason given at
+    /// [`GaussHermite::forward_basis`].
     ///
     /// The margin keeps the derivative channels of a resolved value. A function that is linear
     /// along the axis, such as an atom of zero loading, meets its bounds with equality, and
@@ -1166,7 +1168,7 @@ impl<'a, S: JetField> ConcaveBounds<'a, S> {
         } else {
             own.constant_like(0.0)
         };
-        let slack = add_real(&room.scale(0.1), margin);
+        let slack = add_real(&div(&room, &add_real(&room, 1.0)).scale(0.1), margin);
         let (upper, lower) = match self.place {
             Place::Inside => (beside, Some(own)),
             Place::Passing => (vec![own.clone()], Some(own.sub(&room))),
