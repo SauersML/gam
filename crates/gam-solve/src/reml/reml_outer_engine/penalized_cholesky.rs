@@ -108,7 +108,7 @@ impl PenalizedCholeskyOperator {
             return Err("a penalized curvature has a non-finite entry".to_string());
         }
         let p = curvature.nrows();
-        let coordinates = GradedCoordinates::new(curvature, root);
+        let coordinates = GradedCoordinates::new(curvature.diag(), root);
         let curvature = coordinates.in_units(curvature);
         let turned_curvature = coordinates.turned(&curvature);
         let GradedCoordinates { units, turn, root: turned_root } = coordinates;

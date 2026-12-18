@@ -1211,17 +1211,20 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         let mut slope = at.gradient.clone();
         let mut slope_band = row_bands + predictor_rounding_bands(&likelihood, &beta);
         let mut curvature = likelihood.clone();
+        let mut scale = likelihood.diag().mapv(f64::abs);
         if let Some(jeffreys) = jeffreys.as_ref() {
             slope += &jeffreys.term.gradient;
             slope_band += &jeffreys.term.score_rounding_band;
-            curvature += &jeffreys.term.curvature;
-            curvature += &jeffreys.completion;
+            for part in [&jeffreys.term.curvature, &jeffreys.completion] {
+                curvature += part;
+                scale += &part.diag().mapv(f64::abs);
+            }
         }
         let expansion = Expansion {
             curvature: &curvature,
             slope: &slope,
             slope_band: &slope_band,
-            scale: likelihood.diag(),
+            scale: scale.view(),
             penalty: &problem.penalty,
         };
         let model = if slope.iter().all(|value| value.is_finite()) {

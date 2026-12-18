@@ -2,12 +2,13 @@
 //! one trust-region step taken from it.
 //!
 //! The model is `q(δ) = ½ δᵀHδ − rhsᵀδ` with `H` the exact Hessian of the
-//! penalized objective, over a trust region and `A(β + δ) ≥ b`. It is held in
-//! coordinates `w` in which the region is the ball `‖w‖ ≤ r`. They measure a
-//! direction by the penalties' curvature along it and by the likelihood's, and keep
-//! each strong penalty to its own rows ([`GradedCoordinates`]). In the coefficients
-//! the rounding of a penalty at a strength of `e³⁷` covers ordinary curvature in
-//! every direction, and a mode was certified there with 7e-4 of the objective left.
+//! penalized objective, over a trust region and `A(β + δ) ≥ b`. The region measures
+//! a step by the size of the curvature along each coefficient and by the whole
+//! penalty, `‖δ‖² = Σ s_jδ_j² + ‖Eδ‖²`, and the model is held in coordinates `w` in
+//! which it is the ball `‖w‖ ≤ r`. They keep each strong penalty to its own rows
+//! ([`GradedCoordinates`]). In the coefficients the rounding of a penalty at a
+//! strength of `e³⁷` covers ordinary curvature in every direction, and a mode was
+//! certified there with 7e-4 of the objective left.
 //!
 //! The rows of `A` that are tight at `β` with a positive multiplier pin their
 //! directions, so the curvature that decides the step, the escape from a saddle and
@@ -24,11 +25,15 @@
 
 use super::*;
 use crate::whitened_spectrum::WhitenedHessianSpectrum;
-use gam_linalg::faer_ndarray::{fast_ab, fast_abt, fast_ata, fast_atb};
+use gam_linalg::faer_ndarray::{FaerCholesky, fast_ab, fast_abt, fast_ata, fast_atb};
 use gam_linalg::graded::GradedCoordinates;
-use gam_linalg::roundoff::{UNIT_ROUNDOFF, accumulation_growth};
+use gam_linalg::roundoff::accumulation_growth;
+use gam_linalg::triangular::forward_substitution_lower_matrix;
 use gam_solve::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL;
-use ndarray::{ArrayView1, Axis};
+use ndarray::ArrayView1;
+
+/// `√ε`: the smallest size a coefficient has in the metric, where its curvatures are near one.
+const FLAT_SIZE: f64 = 1.490_116_119_384_765_6e-8;
 
 /// The penalty `½‖Eβ − e‖²`, its strengths inside `E` and `e`.
 pub(crate) struct PenaltyRows {
@@ -63,8 +68,7 @@ pub(crate) struct Expansion<'a> {
     pub(crate) slope: &'a Array1<f64>,
     /// How far rounding can move each entry of `slope`.
     pub(crate) slope_band: &'a Array1<f64>,
-    /// The likelihood's curvature along each coefficient. The region measures a direction by it
-    /// where no penalty curves.
+    /// The size of `C` along each coefficient, by which the region measures it.
     pub(crate) scale: ArrayView1<'a, f64>,
     pub(crate) penalty: &'a PenaltyRows,
 }
@@ -115,25 +119,25 @@ impl FaceModel {
             check_linear_feasibility(beta, constraints)?;
         }
 
-        // The likelihood's scale is averaged over a direction, not read off the turned curvature:
-        // along a gauge direction that is rounding, and the region would measure by it. `C` has the
-        // scale one here, so a direction that neither part curves is measured by the floor.
-        let graded = GradedCoordinates::new(curvature, &penalty.root);
-        let own = &(&scale.mapv(f64::abs) / &graded.units) / &graded.units;
-        let floor = 2.0 * p as f64 * UNIT_ROUNDOFF;
-        let lengths = Array1::from_shape_fn(p, |i| {
-            let likelihood: f64 =
-                graded.turn.row(i).iter().zip(&own).map(|(turn, size)| turn * turn * size).sum();
-            let penalty = graded.root.row(i);
-            (likelihood + penalty.dot(&penalty)).max(floor).sqrt()
-        });
-        let column = lengths.view().insert_axis(Axis(1));
-        let steps = &(&graded.turn * &graded.units) * &column;
-        let slopes = &(&graded.turn / &graded.units) / &column;
-        let rows = &graded.root / &column;
-        let mut hessian = graded.turned(&graded.in_units(curvature));
-        hessian /= &column;
-        hessian /= &lengths;
+        // `C` has the size one in the graded units. A coefficient that is nothing there needs some
+        // measure for the metric to have a root. At `√ε` its curvature is still told from none.
+        let graded = GradedCoordinates::new(scale, &penalty.root);
+        let own = (&(&scale / &graded.units) / &graded.units).mapv(|size| size.max(FLAT_SIZE));
+        let metric = graded.turned(&Array2::from_diag(&own)) + fast_abt(&graded.root, &graded.root);
+        let root = metric
+            .cholesky(Side::Lower)
+            .map_err(|error| {
+                CustomFamilyError::trial_point(format!("the trust region has no metric: {error}"))
+            })?
+            .lower_triangular();
+        let steps = fast_atb(&root, &(&graded.turn * &graded.units));
+        let slopes = forward_substitution_lower_matrix(&root, &(&graded.turn / &graded.units));
+        let rows = forward_substitution_lower_matrix(&root, &graded.root);
+        let half = forward_substitution_lower_matrix(
+            &root,
+            &graded.turned(&graded.in_units(curvature)),
+        );
+        let mut hessian = forward_substitution_lower_matrix(&root, &half.t());
         hessian += &fast_abt(&rows, &rows);
         symmetrize_in_place(&mut hessian);
 
@@ -818,8 +822,8 @@ mod tests {
             let across = array![1.0, -1.0, 0.0] / 2.0_f64.sqrt();
             let outer = across
                 .view()
-                .insert_axis(Axis(1))
-                .dot(&across.view().insert_axis(Axis(0)));
+                .insert_axis(ndarray::Axis(1))
+                .dot(&across.view().insert_axis(ndarray::Axis(0)));
             let likelihood = Array2::<f64>::eye(3) + &outer * (curvature - 1.0);
             let beta = Array1::zeros(3);
             let at = Expansion {
@@ -851,7 +855,7 @@ mod tests {
         let strength = 37.0_f64.exp();
         let v = array![2.0, -1.0, 2.0] / 3.0;
         let penalty = PenaltyRows {
-            root: (&v * strength.sqrt()).insert_axis(Axis(0)),
+            root: (&v * strength.sqrt()).insert_axis(ndarray::Axis(0)),
             place: Array1::zeros(1),
         };
         let free = inverse.dot(&slope);
@@ -942,6 +946,32 @@ mod tests {
             let model = unpenalized(&Array2::eye(2), &-&gradient, &ones, &beta, Some(&set))
                 .expect("model");
             assert_close(&-model.along_the_face(), &expected, 1e-10);
+        }
+    }
+
+    /// `‖δ‖² = Σ s_jδ_j² + ‖Eδ‖²`, whatever basis the coordinates pick where `E` is zero.
+    #[test]
+    fn the_region_measures_by_the_sizes_and_the_penalty() {
+        let curvature = array![[2.0, 1.0, 0.0], [1.0, 3.0, 0.5], [0.0, 0.5, 40.0]];
+        let penalty = PenaltyRows {
+            root: array![[3.0, -1.0, 2.0], [0.0, 0.2, 0.1]],
+            place: Array1::zeros(2),
+        };
+        let beta = Array1::zeros(3);
+        let at = Expansion {
+            curvature: &curvature,
+            slope: &beta,
+            slope_band: &beta,
+            scale: curvature.diag(),
+            penalty: &penalty,
+        };
+        let model = FaceModel::new(at, &beta, None).expect("model");
+        for step in [array![1.0, 0.0, 0.0], array![0.3, -2.0, 0.7], array![1.0, 1.0, -1.0]] {
+            let pull = penalty.root.dot(&step);
+            let square = (&curvature.diag() * &step).dot(&step) + pull.dot(&pull);
+            assert!((model.length(&step) / square.sqrt() - 1.0).abs() < 1e-14, "{step}");
+            let falls = -0.5 * (step.dot(&curvature.dot(&step)) + pull.dot(&pull));
+            assert!((model.reduction(&step) / falls - 1.0).abs() < 1e-13, "{step}");
         }
     }
 
