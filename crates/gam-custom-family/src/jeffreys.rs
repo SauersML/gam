@@ -150,6 +150,8 @@ pub(crate) struct JeffreysTerm {
     pub(crate) rows: Array2<f64>,
     /// The value, the score and `H_Φ`, the divided-difference part of `−∇²Φ`.
     pub(crate) term: JointJeffreysTerm,
+    /// What the term was formed from, for the derivatives an outer search asks for.
+    pub(crate) information: Arc<dyn Information>,
     /// The rest of `−∇²Φ`.
     pub(crate) completion: Array2<f64>,
 }
@@ -212,15 +214,19 @@ impl JeffreysInformation {
         if !plan.is_active() {
             return Ok(None);
         }
-        let rows = jeffreys_first_rotated_rows(
-            family,
-            states,
-            specs,
-            plan.ambient_eigenbasis().view(),
-        )?;
-        let completion = jeffreys_completion(family, states, specs, plan)?;
+        let information = family.joint_jeffreys_information(states, specs);
+        let rows = information.along_each_within(&[], plan.ambient_eigenbasis().view())?;
+        let observed = family.joint_jeffreys_information_matches_observed_hessian();
+        let completion = jeffreys_completion(&*information, observed, plan)? * strength;
         let term = plan.term_from_rotated_rows(&rows)?.scaled(strength);
-        Ok(Some(JeffreysTerm { plan: plan.clone(), strength, rows, term, completion }))
+        Ok(Some(JeffreysTerm {
+            plan: plan.clone(),
+            strength,
+            information,
+            rows,
+            term,
+            completion,
+        }))
     }
 }
 
@@ -254,7 +260,7 @@ impl FittedJeffreysPrior {
 
     /// `ℓ + Φ` and its slopes at `states`, from those of the log likelihood `ℓ`. `None` where the
     /// posterior has no density ([`JointJeffreysPlan::density`]).
-    pub fn add_to<F: CustomFamily + Sync>(
+    pub fn add_to<F: CustomFamily + Clone + Send + Sync + 'static>(
         &self,
         family: &F,
         states: &[ParameterBlockState],
@@ -288,17 +294,11 @@ impl FittedJeffreysPrior {
         let Some((prior, weight)) = plan.density() else {
             return Ok(None);
         };
-        let own =
-            family.joint_jeffreys_information_trace_slope_with_specs(states, &self.specs, &weight)?;
+        let information = family.joint_jeffreys_information(states, &self.specs);
+        let own = information.trace_gradient(&weight)?;
         let slope = match own {
             None if family.joint_jeffreys_information_matches_observed_hessian() => plan
-                .observed_hessian_slope(|u| {
-                    family.joint_jeffreys_information_directional_derivative_with_specs(
-                        states,
-                        &self.specs,
-                        u,
-                    )
-                })?,
+                .observed_hessian_slope(|u| information.matrix(&[u]).map(Some))?,
             own => own,
         }
         .ok_or_else(|| refused("the information of the family has no slope"))?;
@@ -315,49 +315,34 @@ impl FittedJeffreysPrior {
 /// coefficient pair otherwise. Every consumer (returned-mode certification, the inner Newton
 /// endgame, the outer mode response) reads the Hessian of one objective, so no route may omit a
 /// term (#3444).
-pub(crate) fn jeffreys_completion<F: CustomFamily + Clone + Send + Sync + 'static>(
-    family: &F,
-    states: &[ParameterBlockState],
-    specs: &[ParameterBlockSpec],
+pub(crate) fn jeffreys_completion(
+    information: &dyn Information,
+    observed_hessian: bool,
     plan: &JointJeffreysPlan,
 ) -> Result<Array2<f64>, CustomFamilyError> {
-    let contracted = family.joint_jeffreys_information_contracted_trace_hessian_with_specs(
-        states,
-        specs,
-        &plan.contracted_trace_weight(),
-    )?;
-    let completion = match contracted {
-        Some(contracted) => {
-            let p = plan.ambient_eigenbasis().nrows();
-            if contracted.dim() != (p, p) {
-                return Err(CustomFamilyError::trial_point(format!(
-                    "the contracted trace Hessian has shape {:?}, expected ({p}, {p})",
-                    contracted.dim()
-                )));
-            }
-            Some(contracted * -0.5)
+    if let Some(contracted) = information.trace_curvature(&plan.contracted_trace_weight(), &[])? {
+        let p = plan.ambient_eigenbasis().nrows();
+        if contracted.dim() != (p, p) {
+            return Err(CustomFamilyError::trial_point(format!(
+                "the contracted trace Hessian has shape {:?}, expected ({p}, {p})",
+                contracted.dim()
+            )));
         }
-        None => {
-            let second = |u: &Array1<f64>, v: &Array1<f64>| {
-                family.joint_jeffreys_information_second_directional_derivative_with_specs(
-                    states, specs, u, v,
-                )
-            };
-            if family.joint_jeffreys_information_matches_observed_hessian() {
-                plan.observed_hessian_completion(second)?
-            } else {
-                plan.pairwise_completion(second)?
-            }
-        }
+        return Ok(contracted * -0.5);
+    }
+    let second = |u: &Array1<f64>, v: &Array1<f64>| information.matrix(&[u, v]).map(Some);
+    let assembled = if observed_hessian {
+        plan.observed_hessian_completion(second)?
+    } else {
+        plan.pairwise_completion(second)?
     };
     // Without it the term has no Hessian: solving its mode response or certifying its mode on
     // `H_Φ` alone would read another objective.
-    let completion = completion.ok_or_else(|| {
+    assembled.ok_or_else(|| {
         CustomFamilyError::trial_point(
             "the active Jeffreys term requires the information's exact second derivatives",
         )
-    })?;
-    Ok(completion * family.joint_jeffreys_term_strength())
+    })
 }
 
 #[cfg(test)]
