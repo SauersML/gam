@@ -576,6 +576,49 @@ mod matern_rough_kernel_log_kappa_alignment_tests {
             }
         }
     }
+
+    /// A contrast past ±50 was once pinned there, which gave another metric's derivatives (#3779).
+    #[test]
+    fn axis_derivatives_are_exact_for_contrasts_beyond_fifty_3779() {
+        // Every scaled step is of order 1, so the kernel and its derivatives are too.
+        let steps = [0.9_f64, 0.3, -0.4];
+        let centers = Array2::<f64>::zeros((1, 3));
+        let r2: f64 = steps.iter().map(|step| step * step).sum();
+        let decay = (-(3.0 * r2).sqrt()).exp();
+        for eta in [[80.0_f64, 0.0, 0.0], [80.0, -80.0, 0.0]] {
+            let mean = eta.iter().sum::<f64>() / 3.0;
+            let data = Array2::from_shape_fn((1, 3), |(_, a)| steps[a] * (mean - eta[a]).exp());
+            let operator = build_matern_design_psi_aniso_derivatives(
+                data.view(),
+                centers.view(),
+                1.0,
+                MaternNu::ThreeHalves,
+                &eta,
+                false,
+                None,
+            )
+            .expect("Matérn axis derivatives")
+            .implicit_operator
+            .expect("design derivative operator");
+            for a in 0..3 {
+                // The kernel is (1 + x) e^{-x} with x² = 3 Σ_a s_a and ∂s_a/∂ψ_a = 2 s_a.
+                let first = -3.0 * steps[a].powi(2) * decay;
+                let got = operator.matrix(PsiDerivative::First(a)).expect("first derivative")[[0, 0]];
+                assert!((got - first).abs() < 1e-12, "{eta:?}, axis {a}: {got} against {first}");
+                for b in 0..3 {
+                    let both = 9.0 * (steps[a] * steps[b]).powi(2) / (3.0 * r2).sqrt() * decay;
+                    let second = if a == b { both + 2.0 * first } else { both };
+                    let got = operator
+                        .matrix(PsiDerivative::Second(a, b))
+                        .expect("second derivative")[[0, 0]];
+                    assert!(
+                        (got - second).abs() < 1e-12,
+                        "{eta:?}, axes {a} and {b}: {got} against {second}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

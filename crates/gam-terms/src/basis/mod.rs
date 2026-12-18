@@ -45,7 +45,6 @@ pub mod ispline_boundary;
 pub mod ispline_ramp;
 mod internal;
 mod invariant_tie_break;
-pub mod matern_gradient;
 mod matern_kernel;
 mod duchon_penalties;
 mod matern_basis;
