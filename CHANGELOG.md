@@ -1,11 +1,11 @@
 ## Unreleased
 
-- **`mjs()` is gone; use `duchon()`.** The measure-jet smooth was for points near a curve or a sheet in a
-  larger space. On five such shapes, a plane and a line, `matern()` with a suitable number of centers came
-  closer to the truth every time, and the default `mjs()` missed the spiral, the rolled sheet and the plane
-  by at least twice as much as the default `duchon()`. A formula with `mjs` is refused with the name to use
-  instead, `gamfit.smooth.MeasureJet` no longer exists, and a saved model with such a term has to be
-  refitted.
+- **`mjs()` is gone.** Instead of this measure-jet smooth write `matern()` for points near a curve, a branching
+  web or a rolled sheet in a larger space, `te()` for points that fill a plane, and `s()` for one covariate.
+  In a comparison on seven such data sets each of these came closer to the truth than `mjs()` at its best
+  size. The default `mjs()` missed the spiral, the rolled sheet and the plane by at least twice as much as
+  the default `duchon()`, which is the name the refusal of a formula with `mjs` gives.
+  `gamfit.smooth.MeasureJet` no longer exists, and a saved model with such a term has to be refitted.
 - **`sample()` draws from the exact posterior of a competing-risks model.** The default and the Weibull
   survival models did so with one event type and drew from a normal approximation with several. The
   types are independent given the smoothing, so each now has its own run of the same sampler, and
