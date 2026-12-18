@@ -11,7 +11,7 @@ use crate::survival::WorkingModelSurvival;
 use gam_problem::RhoPrior;
 use gam_solve::estimate::EstimationError;
 use gam_solve::rho_optimizer::OuterEvalOrder;
-use gam_solve::rho_prior_eval::{InvalidPriorPolicy, RhoPriorError, RhoPriorEval};
+use gam_solve::rho_prior_eval::{RhoPriorError, RhoPriorEval};
 use std::cell::RefCell;
 
 /// The value of a criterion, with the derivatives that were asked for.
@@ -311,7 +311,7 @@ fn prior_on_strengths(
 }
 
 fn priced_prior(prior: &RhoPrior, rho: &Array1<f64>) -> Result<RhoPriorEval, EstimationError> {
-    gam_solve::rho_prior_eval::evaluate(prior, rho, InvalidPriorPolicy::HardError).map_err(
+    gam_solve::rho_prior_eval::evaluate(prior, rho).map_err(
         |error| match error {
             RhoPriorError::DimensionMismatch { reason }
             | RhoPriorError::ConstraintViolation { reason } => EstimationError::InvalidInput(reason),
