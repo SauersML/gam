@@ -486,11 +486,6 @@ impl DenseDesignOperator for TensorProductDesignOperator {
         }
         Ok(())
     }
-
-    fn to_dense(&self) -> Array2<f64> {
-        self.try_row_chunk(0..self.n)
-            .expect("TensorProductDesignOperator row_chunk_into is total")
-    }
 }
 
 /// Row-wise (Khatri–Rao) Kronecker product of two dense matrices sharing the
@@ -763,27 +758,6 @@ impl DenseDesignOperator for RowwiseKroneckerOperator {
             }
         }
         Ok(())
-    }
-
-    fn to_dense(&self) -> Array2<f64> {
-        let n = self.n;
-        let p_cov = self.p_cov;
-        let p_time = self.p_time;
-        let bytes = n
-            .saturating_mul(p_cov)
-            .saturating_mul(p_time)
-            .saturating_mul(std::mem::size_of::<f64>());
-        // SAFETY: `RowwiseKroneckerOperator` is explicitly an operator-only
-        // representation: the wrapping `LazyOperator::to_dense` contract
-        // forbids dense materialization for large-scale n*p_cov*p_time
-        // tensors. Any caller that reaches this point bypassed the
-        // operator-aware dispatch and would otherwise silently allocate a
-        // matrix sized to crash the process.
-        // SAFETY: operator-only type; reaching to_dense means dispatch bypassed the operator-aware path.
-        std::panic::panic_any(format!(
-            "RowwiseKroneckerOperator must remain operator-backed; refused persistent n x p_covariate x p_time materialization (n={n}, p_covariate={p_cov}, p_time={p_time}, dense={:.1} MiB)",
-            bytes as f64 / (1024.0 * 1024.0),
-        ));
     }
 }
 

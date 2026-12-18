@@ -1,7 +1,7 @@
 //! Every design is held to one law: its products are those of the matrix it stands for.
 
 use super::gram::weighted_crossprod_dense;
-use super::materialize::panic_or_error_if_large_scale_mode_and_to_dense_called_with_policy as may_be_dense;
+use super::materialize::allow_dense;
 use super::operator::{certified_quadratic_form_diag, sequential_matmul_into};
 use super::*;
 use faer::sparse::{SparseColMat, SymbolicSparseColMat, Triplet};
@@ -511,24 +511,25 @@ fn a_design_is_written_out_within_its_policy() {
     let block = DesignBlock::Dense(DenseDesignMatrix::from(Arc::new(transformed)));
     let nested = DenseDesignMatrix::from(Arc::new(BlockDesignOperator::new(vec![block]).expect("block")));
     let refused = nested.try_to_dense_arc("test").expect_err("a streamed design");
-    assert!(refused.contains("construction policy requires streamed storage"), "{refused}");
+    assert!(refused.contains("requires that it is streamed"), "{refused}");
     assert_eq!(part.asked(), [0, 0, 0]);
-    let refused = may_be_dense("Some::design", 200_000, 50, &streamed).unwrap_err();
-    assert!(refused.contains("Some::design") && refused.contains("AnalyticOperatorRequired"));
+    let small = DenseDesignMatrix::from(matrix(300, 12, 1.0));
+    let refused = allow_dense(&small, &streamed, "Some::design").unwrap_err();
+    assert!(refused.contains("Some::design") && refused.contains("streamed"), "{refused}");
 
-    // #2684: 28 800 bytes print as 0.00 GiB, so a refusal states both numbers exactly.
+    // #2684: a refusal states both numbers exactly.
     let limit = |bytes: usize| ResourcePolicy {
         max_single_materialization_bytes: bytes,
         ..ResourcePolicy::default_library()
     };
-    may_be_dense("Some::design", 300, 12, &limit(28_800)).expect("exactly the limit");
-    let refused = may_be_dense("Some::design", 300, 12, &limit(28_799)).unwrap_err();
-    assert!(refused.contains("28800") && refused.contains("cap"), "{refused}");
+    allow_dense(&small, &limit(28_800), "test").expect("exactly the limit");
+    let refused = allow_dense(&small, &limit(28_799), "test").unwrap_err();
+    assert!(refused.contains("28800") && refused.contains("28799"), "{refused}");
 
     // 2^49 bytes: over the memory of any machine, and refused before they are allocated.
     let empty = SparseColMat::try_new_from_triplets(1usize << 44, 4, &[]).expect("no entries");
     let refused = SparseDesignMatrix::new(empty).try_to_dense_arc("test").unwrap_err();
-    assert!(refused.contains("refusing to densify sparse design"), "{refused}");
+    assert!(refused.contains("refusing to densify"), "{refused}");
 }
 
 /// A caller past the canonical constructors can store an entry in parts.

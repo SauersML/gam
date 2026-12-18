@@ -507,7 +507,7 @@ impl<'a> GamWorkingModel<'a> {
                 // Composed: X · (Qs · beta).  Qs·beta is p-dim (cheap),
                 // then write X·(Qs·beta) directly into out when X is dense.
                 let beta_orig = transform.apply(beta.as_ref());
-                if let Some(dense) = self.x_original.as_dense() {
+                if let Some(dense) = self.x_original.as_dense_ref() {
                     fast_av_into(dense, &beta_orig, out);
                 } else {
                     out.assign(&self.x_original.apply(&beta_orig));

@@ -146,16 +146,6 @@ impl DesignBlock {
             }
         }
     }
-
-    /// Materialize this block as a dense (n, p_k) matrix.
-    fn to_dense(&self) -> Array2<f64> {
-        match self {
-            Self::Dense(d) => d.to_dense(),
-            Self::Sparse(s) => s.to_dense_arc().as_ref().clone(),
-            Self::RandomEffect(op) => op.to_dense(),
-            Self::Intercept(n) => Array2::ones((*n, 1)),
-        }
-    }
 }
 
 /// Horizontally-composed design operator: X = [B₀ | B₁ | … | Bₖ].
@@ -489,14 +479,6 @@ impl DenseDesignOperator for BlockDesignOperator {
             block.row_chunk_into(rows.clone(), out.slice_mut(s![.., self.columns(idx)]))?;
         }
         Ok(())
-    }
-
-    fn to_dense(&self) -> Array2<f64> {
-        let mut out = Array2::<f64>::zeros((self.n, self.total_cols));
-        for (idx, block) in self.blocks.iter().enumerate() {
-            out.slice_mut(s![.., self.columns(idx)]).assign(&block.to_dense());
-        }
-        out
     }
 }
 

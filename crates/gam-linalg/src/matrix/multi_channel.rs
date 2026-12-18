@@ -147,17 +147,6 @@ impl DenseDesignOperator for MultiChannelOperator {
         Ok(out)
     }
 
-    fn to_dense(&self) -> Array2<f64> {
-        let total = self.nrows();
-        let n = self.n_per_channel;
-        let mut out = Array2::<f64>::zeros((total, self.p));
-        for (i, ch) in self.channels.iter().enumerate() {
-            let dense = ch.to_dense();
-            out.slice_mut(s![i * n..(i + 1) * n, ..]).assign(&dense);
-        }
-        out
-    }
-
     fn row_chunk_into(
         &self,
         rows: Range<usize>,

@@ -728,36 +728,12 @@ pub enum DerivativeStorageMode {
 pub struct MaterializationPolicy {
     pub max_single_dense_bytes: usize,
     pub allow_operator_materialization: bool,
-    pub allow_diagnostic_materialization: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum MatrixMaterializationError {
-    #[error(
-        "{context}: dense materialization of {nrows}x{ncols} requires {bytes} bytes (limit {limit_bytes})"
-    )]
-    TooLarge {
-        context: &'static str,
-        nrows: usize,
-        ncols: usize,
-        bytes: usize,
-        limit_bytes: usize,
-    },
-
     #[error("{context}: operator does not implement chunked row access")]
     MissingRowChunk { context: &'static str },
-
-    #[error("{context}: row materialization failed: {reason}")]
-    RowMaterializationFailed {
-        context: &'static str,
-        reason: String,
-    },
-
-    #[error("{context}: materialization forbidden by policy (mode={mode:?})")]
-    Forbidden {
-        context: &'static str,
-        mode: DerivativeStorageMode,
-    },
 
     /// The process-wide [`MemoryGovernor`] could not reserve the requested live
     /// footprint (or its checked byte size overflowed). Callers route to a
@@ -856,10 +832,6 @@ impl ResourcePolicy {
             allow_operator_materialization: matches!(
                 self.derivative_storage_mode,
                 DerivativeStorageMode::MaterializeIfSmall
-            ),
-            allow_diagnostic_materialization: !matches!(
-                self.derivative_storage_mode,
-                DerivativeStorageMode::AnalyticOperatorRequired
             ),
         }
     }
@@ -1255,7 +1227,6 @@ mod resource_policy_tests {
             let hints = ProblemHints { marginal_slope_large_scale_active: large };
             let policy = ResourcePolicy::for_problem(hints).material_policy();
             assert_eq!(policy.allow_operator_materialization, !large);
-            assert_eq!(policy.allow_diagnostic_materialization, !large);
         }
     }
 

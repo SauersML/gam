@@ -220,12 +220,4 @@ impl DenseDesignOperator for ConditionedDesign {
         out.assign(&chunk);
         Ok(())
     }
-
-    fn to_dense(&self) -> Array2<f64> {
-        let mut dense = self.inner.to_dense();
-        for &(j, mean, scale) in &self.columns {
-            dense.column_mut(j).mapv_inplace(|v| (v - mean) / scale);
-        }
-        dense
-    }
 }

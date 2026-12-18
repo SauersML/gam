@@ -4,16 +4,14 @@ use crate::faer_ndarray::{FaerArrayView, array2_to_matmut, fast_ab};
 use super::gram::certify_signed_weights;
 use super::materialize::{
     CHUNKED_DENSE_MATERIALIZATION_BYTES, dense_operator_to_dense_by_chunks,
-    governed_dense_operator_to_dense_by_chunks, merge_operator_materialization_policies,
 };
 use super::sparse_factor::SparseFactor;
 use super::weights::FiniteSignedWeightsView;
 use faer::Accum;
 use faer::linalg::matmul::matmul;
-use gam_runtime::resource::{Governed, MaterializationPolicy, MatrixMaterializationError};
+use gam_runtime::resource::{MaterializationPolicy, MatrixMaterializationError};
 use ndarray::{Array1, Array2, ArrayView2, ArrayViewMut2};
 use std::ops::Range;
-use std::sync::Arc;
 
 /// Rows an operator streams through at a time.
 pub(super) const OPERATOR_ROW_CHUNK_SIZE: usize = 256;
@@ -263,68 +261,9 @@ pub trait DenseDesignOperator: LinearOperator + Send + Sync {
         out
     }
 
-    /// Materialize the full dense matrix. Operators that exist precisely to
-    /// avoid materialization should still support this for fallback paths,
-    /// diagnostics, and prediction.
-    fn to_dense(&self) -> Array2<f64>;
-
-    fn estimated_dense_bytes(&self) -> usize {
-        self.nrows()
-            .saturating_mul(self.ncols())
-            .saturating_mul(std::mem::size_of::<f64>())
-    }
-
-    fn try_to_dense_with_policy(
-        &self,
-        policy: &MaterializationPolicy,
-        context: &'static str,
-    ) -> Result<Arc<Array2<f64>>, MatrixMaterializationError> {
-        let effective_policy = merge_operator_materialization_policies(
-            Some(policy.clone()),
-            self.materialization_policy(),
-        )
-        .expect("caller policy is always present");
-        let bytes = self.estimated_dense_bytes();
-        if !effective_policy.allow_operator_materialization {
-            return Err(MatrixMaterializationError::Forbidden {
-                context,
-                mode: gam_runtime::resource::DerivativeStorageMode::AnalyticOperatorRequired,
-            });
-        }
-        if bytes > effective_policy.max_single_dense_bytes {
-            return Err(MatrixMaterializationError::TooLarge {
-                context,
-                nrows: self.nrows(),
-                ncols: self.ncols(),
-                bytes,
-                limit_bytes: effective_policy.max_single_dense_bytes,
-            });
-        }
-        dense_operator_to_dense_by_chunks(self).map(Arc::new)
-    }
-
-    /// Materialize through the process-wide governor and couple the returned
-    /// matrix to its reservation. Unlike the older Arc-returning helper, this
-    /// cannot release its ledger charge while the dense allocation is live.
-    fn try_to_dense_governed_with_policy(
-        &self,
-        policy: &MaterializationPolicy,
-        context: &'static str,
-    ) -> Result<Governed<Array2<f64>>, MatrixMaterializationError> {
-        governed_dense_operator_to_dense_by_chunks(self, policy, context)
-    }
-
-    /// Shared dense materialization via the required row-chunk API.
-    ///
-    /// This deliberately does not fall back through `to_dense()`: operator-backed
-    /// designs can be large-scale, and their chunked row path is the bounded
-    /// memory materialization contract. Implementations that already own an
-    /// `Arc<Array2<_>>` should override this to return it directly.
-    fn to_dense_arc(&self) -> Arc<Array2<f64>> {
-        Arc::new(
-            dense_operator_to_dense_by_chunks(self)
-                .expect("DenseDesignOperator::to_dense_arc: row-chunk materialization failed"),
-        )
+    /// The whole matrix, formed a chunk of rows at a time.
+    fn to_dense(&self) -> Array2<f64> {
+        dense_operator_to_dense_by_chunks(self).expect("an operator forms each of its rows")
     }
 }
 

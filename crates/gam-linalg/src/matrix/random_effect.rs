@@ -186,17 +186,6 @@ impl DenseDesignOperator for RandomEffectOperator {
         Ok(())
     }
 
-    /// Materialize the full n × q one-hot matrix (fallback for diagnostics).
-    fn to_dense(&self) -> Array2<f64> {
-        let mut out = Array2::<f64>::zeros((self.n, self.num_groups));
-        ndarray::Zip::indexed(out.rows_mut()).par_for_each(|i, mut row| {
-            if let Some(g) = self.group_ids[i] {
-                row[g] = 1.0;
-            }
-        });
-        out
-    }
-
     // Restored: the dead-code sweep (d484a091a) deleted this override; it is
     // reached only through the trait, so the sweep fell back to the default.
     fn compute_xtwy(&self, weights: &Array1<f64>, y: &Array1<f64>) -> Result<Array1<f64>, String> {

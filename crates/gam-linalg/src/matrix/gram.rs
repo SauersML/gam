@@ -290,8 +290,8 @@ pub(super) fn filled_sparse_gram(
     if n > 0 && 4 * (x.val().len() / n) < p {
         return None;
     }
-    Some(match x.try_to_dense_governed("sparse design Gram") {
-        Ok(dense) => fast_xt_diag_x_with_parallelism(&**dense, weights, pool_parallelism()),
+    Some(match x.try_to_dense_arc("sparse design Gram") {
+        Ok(dense) => fast_xt_diag_x_with_parallelism(dense.as_ref(), weights, pool_parallelism()),
         Err(_) => streamed_sparse_gram(x, weights),
     })
 }
