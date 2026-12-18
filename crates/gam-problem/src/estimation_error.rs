@@ -1505,7 +1505,7 @@ fn unidentified_eigenvalue_motion(largest: Option<f64>, reachable: Option<f64>) 
 #[derive(Clone, Debug)]
 pub enum BlockQuadratureCorrectionStage {
     /// The order search could not resolve every block axis at this rho.
-    OrderSearchRefused(crate::laplace_sampler_contract::BlockQuadratureOrderRefusal),
+    OrderSearchRefused(crate::block_quadrature_refusal::BlockQuadratureOrderRefusal),
     /// Before the admission latched, the selected rule's paired differences did not resolve
     /// `min(|Δ_b|, 1/n_eff²)` at this rho.
     UnresolvedAtAdmission {
