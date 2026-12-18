@@ -19,7 +19,6 @@ fn inner_assembly<'dp>(
     rho_curvature_scale: f64,
     hessian_logdet_correction: f64,
     options: &BlockwiseFitOptions,
-    rho_prior: gam_problem::RhoPrior,
     deriv_provider: Box<dyn HessianDerivativeProvider + 'dp>,
     ext_bundle: Option<ExtCoordBundle>,
 ) -> Result<(gam_solve::estimate::reml::assembly::InnerAssembly<'dp>, Vec<f64>), CustomFamilyError> {
@@ -75,7 +74,6 @@ fn inner_assembly<'dp>(
             include_logdet_s: true,
         },
         rho_curvature_scale,
-        rho_prior,
         hessian_logdet_correction,
         penalty_subspace_trace,
         free_curvature: None,
@@ -224,7 +222,6 @@ pub(crate) fn joint_outer_evaluate(
     specs: &[ParameterBlockSpec],
     eval_mode: EvalMode,
     options: &BlockwiseFitOptions,
-    rho_prior: gam_problem::RhoPrior,
     pseudo_logdet_mode: PseudoLogdetMode,
     ext_bundle: Option<ExtCoordBundle>,
     jeffreys: Option<JeffreysCriterion>,
@@ -320,7 +317,6 @@ pub(crate) fn joint_outer_evaluate(
         scale,
         likelihood.hessian_logdet_correction,
         options,
-        rho_prior,
         provider,
         ext_bundle.map(|bundle| bundle.scaled(scale)),
     )?;

@@ -4913,7 +4913,6 @@ fn priced_cone_solution(
             include_logdet_s: true,
         },
         rho_curvature_scale: 1.0,
-        rho_prior: gam_problem::RhoPrior::Flat,
         hessian_logdet_correction: 0.0,
         penalty_subspace_trace: None,
         free_curvature: None,

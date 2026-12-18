@@ -375,7 +375,6 @@ fn quadratic_outer(
         &specs,
         EvalMode::ValueAndGradient,
         &options,
-        gam_problem::RhoPrior::Flat,
         pseudo_logdet_mode,
         None,
         None,

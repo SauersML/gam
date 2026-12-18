@@ -483,7 +483,6 @@ fn criterion_at_given_strengths<F: CustomFamily + Clone + Send + Sync + 'static>
         penalty_counts,
         log_lambdas,
         Array1::zeros(0),
-        gam_problem::RhoPrior::Flat,
         inner,
         EvalMode::ValueOnly,
     )
