@@ -206,8 +206,10 @@ impl FrailtySpec {
 
 // ─── Probit frailty scaling ──────────────────────────────────────────────────
 
+/// The frailty's scale of the probit index and its share `α = σ²/(1 + σ²)` of the index's variance:
+/// `E[Φ(η + σU)] = Φ(s·η)` with `s = 1/√(1 + σ²)` for a standard normal `U`.
 #[inline]
-fn probit_frailty_scale_components(sigma: f64) -> (f64, f64) {
+pub(crate) fn probit_frailty_scale_components(sigma: f64) -> (f64, f64) {
     let abs_sigma = sigma.abs();
     if abs_sigma > 1.0 {
         let inv = 1.0 / abs_sigma;
@@ -217,43 +219,6 @@ fn probit_frailty_scale_components(sigma: f64) -> (f64, f64) {
         let sigma2 = sigma * sigma;
         let denom = 1.0 + sigma2;
         (1.0 / denom.sqrt(), sigma2 / denom)
-    }
-}
-
-/// Probit frailty scaling factor **with** t-derivatives (t = log σ).
-///
-/// Provides exact closed-form derivatives of s = 1/√(1+σ²) with respect to
-/// t = log(σ) for learnable Gaussian-shift frailty in the marginal-slope
-/// families.  For Gaussian frailty on the final probit index
-/// E[Φ(η + U)] = Φ(η · s) with s = 1/√(1+σ²); writing α = σ²/(1+σ²) the
-/// derivatives are ∂_t s = −α·s and ∂_{tt} s = α(3α−2)·s.
-#[derive(Clone, Copy, Debug)]
-pub struct ProbitFrailtyScaleJet {
-    /// s = 1/√(1+σ²)
-    pub s: f64,
-    /// ∂_t s = -α·s
-    pub ds: f64,
-    /// ∂_{tt} s = α(3α−2)·s
-    pub d2s: f64,
-}
-
-impl ProbitFrailtyScaleJet {
-    /// Build the jet from σ (not from t = log σ).
-    ///
-    /// At σ = 0 the jet degenerates to (s=1, α=0, ds=0, d2s=0), which is
-    /// correct: zero frailty means s ≡ 1 independent of t.
-    pub fn new(sigma: f64) -> Self {
-        let (s, alpha) = probit_frailty_scale_components(sigma);
-        Self {
-            s,
-            ds: -alpha * s,
-            d2s: alpha * (3.0 * alpha - 2.0) * s,
-        }
-    }
-
-    /// Build the jet from t = log(σ) directly.
-    pub fn from_log_sigma(log_sigma: f64) -> Self {
-        Self::new(log_sigma.exp())
     }
 }
 
