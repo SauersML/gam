@@ -714,16 +714,6 @@ impl OuterObjective for ReleasableSeed<'_> {
         Ok(eval)
     }
 
-    fn eval_fixed_point_certificate(
-        &mut self,
-        rho: &Array1<f64>,
-    ) -> Result<FixedPointCertificateEval, EstimationError> {
-        self.admit()?;
-        let eval = self.inner.eval_fixed_point_certificate(rho)?;
-        self.note_value(eval.cost);
-        Ok(eval)
-    }
-
     fn rail_face_limit(
         &mut self,
         rho: &Array1<f64>,

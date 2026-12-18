@@ -1770,7 +1770,6 @@ fn closure_objective_delegates() {
             *st = 42;
         }),
         efs_fn: None::<fn(&mut i32, &Array1<f64>) -> Result<EfsEval, EstimationError>>,
-        fixed_point_certificate_fn: None,
         rail_face_limit_fn: None,
         zero_smoothing_face_fn: None,
         criterion_invariance_fn: None,
@@ -1869,7 +1868,6 @@ fn closure_objective_seed_inner_state_delegates_when_hook_present() {
         >,
         reset_fn: None::<fn(&mut Vec<f64>)>,
         efs_fn: None::<fn(&mut Vec<f64>, &Array1<f64>) -> Result<EfsEval, EstimationError>>,
-        fixed_point_certificate_fn: None,
         rail_face_limit_fn: None,
         zero_smoothing_face_fn: None,
         criterion_invariance_fn: None,
@@ -2066,7 +2064,6 @@ fn hybrid_efs_backtracking_uses_half_step_after_first_rejection() {
                 consecutive_restored_incumbents: None,
             })
         }),
-        fixed_point_certificate_fn: None,
         rail_face_limit_fn: None,
         zero_smoothing_face_fn: None,
         criterion_invariance_fn: None,
@@ -2143,7 +2140,6 @@ fn hybrid_efs_backtracking_propagates_fatal_cost_failure() {
                 consecutive_restored_incumbents: None,
             })
         }),
-        fixed_point_certificate_fn: None,
         rail_face_limit_fn: None,
         zero_smoothing_face_fn: None,
         criterion_invariance_fn: None,
@@ -2231,7 +2227,6 @@ fn hybrid_efs_backtracking_halves_past_a_refused_trial_2735() {
                 consecutive_restored_incumbents: None,
             })
         }),
-        fixed_point_certificate_fn: None,
         rail_face_limit_fn: None,
         zero_smoothing_face_fn: None,
         criterion_invariance_fn: None,
@@ -2312,7 +2307,6 @@ fn efs_step_control_bridge_sample(
                 consecutive_restored_incumbents: None,
             })
         }),
-        fixed_point_certificate_fn: None,
         rail_face_limit_fn: None,
         zero_smoothing_face_fn: None,
         criterion_invariance_fn: None,
@@ -2455,7 +2449,6 @@ fn fixed_point_stops_on_second_consecutive_restored_incumbent_2241() {
                 consecutive_restored_incumbents: Some(*restores),
             })
         }),
-        fixed_point_certificate_fn: None,
         rail_face_limit_fn: None,
         zero_smoothing_face_fn: None,
         criterion_invariance_fn: None,

@@ -3,7 +3,7 @@ use super::rail_face::RailFaceLimitOutcome;
 use super::zero_smoothing_face::ZeroSmoothingFaceOutcome;
 
 // Re-exported here while the shared EFS contract lives in `gam-problem`.
-pub use gam_problem::{EfsEval, FixedPointCertificateEval, FixedPointCoordinateCertificate};
+pub use gam_problem::EfsEval;
 
 /// Outcome of [`OuterObjective::seed_inner_state`].
 ///
@@ -168,24 +168,6 @@ pub trait OuterObjective {
     fn eval_efs(&mut self, rho: &Array1<f64>) -> Result<EfsEval, EstimationError> {
         Err(EstimationError::RemlOptimizationFailed(format!(
             "EFS evaluation not implemented for this objective at rho_dim={}",
-            rho.len()
-        )))
-    }
-
-    /// Re-evaluate the terminal fixed point and provide an explicit analytic
-    /// residual for every optimized coordinate.
-    ///
-    /// This is a proof surface, not an alias for [`Self::eval_efs`]: iteration
-    /// steps may contain guarded or structurally unsupported zeros. The default
-    /// refuses certification so an EFS-capable objective must deliberately
-    /// describe complete, root-equivalent coordinate coverage before a fixed-
-    /// point result can mint a fit.
-    fn eval_fixed_point_certificate(
-        &mut self,
-        rho: &Array1<f64>,
-    ) -> Result<FixedPointCertificateEval, EstimationError> {
-        Err(EstimationError::RemlOptimizationFailed(format!(
-            "fixed-point certification not implemented for this objective at rho_dim={}",
             rho.len()
         )))
     }
@@ -452,9 +434,6 @@ pub struct ClosureObjective<
     /// Optional EFS evaluation closure. When `None`, the default
     /// `OuterObjective::eval_efs` returns an error.
     pub(crate) efs_fn: Option<Fefs>,
-    pub(crate) fixed_point_certificate_fn: Option<
-        Box<dyn FnMut(&mut S, &Array1<f64>) -> Result<FixedPointCertificateEval, EstimationError>>,
-    >,
     /// Optional analytic λ→∞ rail-face limit hook (#2348 Inc 5). Installed by
     /// objectives whose criterion has an exact closed-form limit at an
     /// infinite-smoothing face; `None` means the outer certificate falls back
@@ -547,18 +526,6 @@ where
             Some(f) => f(&mut self.state, rho),
             None => Err(EstimationError::RemlOptimizationFailed(
                 "EFS evaluation not implemented for this objective".to_string(),
-            )),
-        }
-    }
-
-    fn eval_fixed_point_certificate(
-        &mut self,
-        rho: &Array1<f64>,
-    ) -> Result<FixedPointCertificateEval, EstimationError> {
-        match self.fixed_point_certificate_fn.as_mut() {
-            Some(f) => f(&mut self.state, rho),
-            None => Err(EstimationError::RemlOptimizationFailed(
-                "fixed-point certification not implemented for this closure objective".to_string(),
             )),
         }
     }
@@ -801,7 +768,6 @@ where
             eval_order_fn: self.eval_order_fn,
             reset_fn: self.reset_fn,
             efs_fn: self.efs_fn,
-            fixed_point_certificate_fn: self.fixed_point_certificate_fn,
             rail_face_limit_fn: self.rail_face_limit_fn,
             zero_smoothing_face_fn: self.zero_smoothing_face_fn,
             criterion_invariance_fn: self.criterion_invariance_fn,
@@ -1410,22 +1376,6 @@ impl<'a> OuterObjective for CanonicalizedObjective<'a> {
             }
         }
         Ok(efs)
-    }
-
-    fn eval_fixed_point_certificate(
-        &mut self,
-        rho: &Array1<f64>,
-    ) -> Result<FixedPointCertificateEval, EstimationError> {
-        let native = self.to_native(rho);
-        let mut evaluation = self.inner.eval_fixed_point_certificate(&native)?;
-        if evaluation.coordinates.len() == self.perm.len() {
-            evaluation.coordinates = self
-                .perm
-                .iter()
-                .map(|&native_index| evaluation.coordinates[native_index].clone())
-                .collect();
-        }
-        Ok(evaluation)
     }
 
     fn rail_face_limit(
