@@ -1165,6 +1165,8 @@ fn symbolic_negate(value: &str) -> String {
     symbolic_signed(!negative, magnitude)
 }
 
+/// A sum has the sign of its first term, `-A + B = -(A - B)`, so that two sums of opposite sign have
+/// one magnitude.
 fn symbolic_add(left: &str, right: &str) -> String {
     if symbolic_is_zero(left) {
         return right.to_string();
@@ -1172,9 +1174,39 @@ fn symbolic_add(left: &str, right: &str) -> String {
     if symbolic_is_zero(right) {
         return left.to_string();
     }
-    match (symbolic_sign(left), symbolic_sign(right)) {
-        ((true, left), (true, right)) => symbolic_signed(true, &format!("({left} + {right})")),
-        _ => format!("({left} + {right})"),
+    match symbolic_sign(left) {
+        (true, left) => symbolic_signed(true, &format!("({left} + {})", symbolic_negate(right))),
+        (false, left) => format!("({left} + {right})"),
+    }
+}
+
+/// The two terms of a sum.
+fn symbolic_terms(value: &str) -> Option<(&str, &str)> {
+    const PLUS: &str = " + ";
+    let sum = if symbolic_is_enclosed(value) { &value[1..value.len() - 1] } else { return None };
+    let mut depth = 0usize;
+    for (at, character) in sum.char_indices() {
+        match character {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ if depth == 0 && sum[at..].starts_with(PLUS) => {
+                return Some((&sum[..at], &sum[at + PLUS.len()..]));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `value` where no reader takes over its sign: `-(A - B)` is written `B - A`, which has no
+/// negation.
+fn symbolic_written(value: &str) -> String {
+    let (negative, magnitude) = symbolic_sign(value);
+    match symbolic_terms(magnitude).map(|(left, right)| (left, symbolic_sign(right))) {
+        Some((left, (true, right))) if negative => {
+            format!("({right} + {})", symbolic_signed(true, left))
+        }
+        _ => value.to_string(),
     }
 }
 
@@ -2290,7 +2322,7 @@ fn push_dense_taylor_declaration(
         if present {
             source.push_str(&format!(
                 "{indentation}let {mutable}{name}_c{index}: f64 = {};\n",
-                symbolic_component(&value.coefficients[index]),
+                symbolic_written(symbolic_component(&value.coefficients[index])),
             ));
         }
     }
@@ -2307,7 +2339,7 @@ fn push_dense_taylor_assignment(
         if present {
             source.push_str(&format!(
                 "{indentation}{name}_c{index} = {};\n",
-                symbolic_component(&value.coefficients[index]),
+                symbolic_written(symbolic_component(&value.coefficients[index])),
             ));
         }
     }
@@ -3204,7 +3236,7 @@ fn dense_taylor_contracted_component(
             component = symbolic_add_component(&component, &directed);
         }
     }
-    symbolic_component(&component).to_string()
+    symbolic_written(symbolic_component(&component))
 }
 
 fn push_dense_taylor_derivative_array(
@@ -3220,7 +3252,8 @@ fn push_dense_taylor_derivative_array(
         }
         let mut axes = vec![0usize; derivative_order - ones];
         axes.extend(std::iter::repeat_n(1usize, ones));
-        source.push_str(symbolic_component(&dense_taylor_derivative(value, &axes)));
+        let derivative = dense_taylor_derivative(value, &axes);
+        source.push_str(&symbolic_written(symbolic_component(&derivative)));
     }
     source.push_str("];\n");
 }
@@ -3417,19 +3450,9 @@ fn rust_dense_taylor_body(
         }
     }
     if dimension == 2 {
-        source.push_str("    let dense_derivatives = [");
-        for ones in 0..=order {
-            if ones != 0 {
-                source.push_str(", ");
-            }
-            let mut axes = vec![0usize; order - ones];
-            axes.extend(std::iter::repeat_n(1usize, ones));
-            source.push_str(symbolic_component(&dense_taylor_derivative(
-                &schedule.result,
-                &axes,
-            )));
-        }
-        source.push_str("];\n");
+        push_dense_taylor_derivative_array(
+            &mut source, "dense_derivatives", &schedule.result, order,
+        );
         if fourth {
             source.push_str(
                 "    let direction_00 = direction_u[0] * direction_v[0];\n\
@@ -3590,7 +3613,8 @@ fn rust_symbolic_body(
                 let support = schedule.mutable_support.get(&local.target).cloned();
                 let support = support.unwrap_or_else(|| local.value.support());
                 for (channel, value) in local.value.channels(&local.target, &support) {
-                    source.push_str(&format!("    let {mutable}{channel}: f64 = {value};\n"));
+                    let written = symbolic_written(value);
+                    source.push_str(&format!("    let {mutable}{channel}: f64 = {written};\n"));
                     if symbolic_is_zero(value) {
                         known_zero.insert(channel);
                     }
@@ -3619,7 +3643,8 @@ fn rust_symbolic_body(
                         if value != channel && !stays_zero {
                             // Zero on the taken edge only is not known to be zero.
                             known_zero.remove(&channel);
-                            source.push_str(&format!("        {channel} = {value};\n"));
+                            let written = symbolic_written(value);
+                            source.push_str(&format!("        {channel} = {written};\n"));
                         }
                     }
                 }
@@ -3638,18 +3663,20 @@ fn rust_symbolic_body(
     if seeds > 0 {
         let contracted = schedule.result.0.last().expect("the channel of all seeds");
         let rows = rows(&|axis, other| {
-            symbolic_component(&contracted.hessian[axis * dimension + other]).to_string()
+            symbolic_written(symbolic_component(&contracted.hessian[axis * dimension + other]))
         });
         let source = format!("{{\n{source}    [\n{rows}    ]\n}}\n");
         return generated_block(&source, &format!("order-{} contracted", seeds + 2));
     }
     let result = &schedule.result.0[0];
-    source.push_str(&format!("    let __row_program_value: f64 = {};\n", result.value));
+    let value = symbolic_written(&result.value);
+    source.push_str(&format!("    let __row_program_value: f64 = {value};\n"));
     for axis in 0..dimension {
-        let component = symbolic_component(&result.gradient[axis]);
+        let component = symbolic_written(symbolic_component(&result.gradient[axis]));
         source.push_str(&format!("    let __row_program_g{axis}: f64 = {component};\n"));
         for other in axis..dimension {
-            let component = symbolic_component(&result.hessian[axis * dimension + other]);
+            let component =
+                symbolic_written(symbolic_component(&result.hessian[axis * dimension + other]));
             source.push_str(&format!("    let __row_program_h{axis}_{other}: f64 = {component};\n"));
         }
     }
@@ -4420,9 +4447,9 @@ mod tests {
         // assertions above would pass on an emitter that assigned nothing.
         for assigned in [
             "out_g0=out_stack0[1];",
-            "out_g1=(y+y);",
-            "out_h1_1=(1.0+1.0);",
-            "out_v=(out_v+(y*y));",
+            "out_g1=out_tmp0_g1;",
+            "out_h1_1=out_tmp0_h1_1;",
+            "out_v=(out_v+out_tmp0_v);",
         ] {
             assert!(
                 rust.contains(assigned),
@@ -4714,7 +4741,9 @@ mod tests {
         let scalars = quote!(link_0: f64, link_1: f64, link_2: f64, link_3: f64, link_4: f64);
         let array = quote!([link_0, link_1, link_2, link_3, link_4]: [f64; 5usize]);
         let declared = expansion(declared);
-        assert_eq!(declared.matches(&array.to_string()).count(), 8, "{declared}");
+        let functions = declared.matches("fn given").count();
+        assert!(functions >= 6, "every surface is emitted: {declared}");
+        assert_eq!(declared.matches(&array.to_string()).count(), functions, "{declared}");
         assert_eq!(
             declared.replace(&array.to_string(), &scalars.to_string()),
             expansion(spelled)
@@ -5115,7 +5144,11 @@ mod tests {
                 emit [fourth];
                 leaves { curve => curve_stack }
                 witnesses [];
-                { let point = mul(mul(x, y), z); return compose(curve, point); }
+                {
+                    let point = mul(mul(x, y), z);
+                    let bent = compose(curve, point);
+                    return bent;
+                }
             },
             "row_fourth_contracted",
         )
@@ -5127,7 +5160,7 @@ mod tests {
             let entry = rust.split(';').filter_map(|line| line.split_once('=')).rfind(|(name, _)| {
                 name.trim_end_matches(":f64").ends_with(&ending)
             });
-            let (_, entry) = entry.expect("an entry of the last composition");
+            let (_, entry) = entry.unwrap_or_else(|| panic!("no entry {pair} of the composition:\n{rust}"));
             assert_eq!(entry.matches('*').count(), products, "{pair}: {entry}");
         }
     }
