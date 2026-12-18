@@ -290,7 +290,7 @@ pub(crate) fn compact_saved_multiblock_fit_result(
     Ok(fit_result)
 }
 }
-use saved_fit_fixtures::{SavedFitSummary, compact_saved_multiblock_fit_result, core_saved_fit_result};
+use saved_fit_fixtures::{SavedFitSummary, compact_saved_multiblock_fit_result};
 
 fn test_saved_linkwiggle_design(
     q0: &Array1<f64>,
@@ -354,10 +354,7 @@ fn saved_fit_summary_fixture() -> SavedFitSummary {
         reml_score: Some(0.0),
         // A CONVERGED summary, which is what every user of this fixture means
         // by it. SPEC 20 -- "a fit object must only ever come from a converged
-        // optimization" -- is enforced by the sealed constructor, and
-        // `core_saved_fit_result_preserves_summary_metrics` says so in as many
-        // words: "a non-converged saved summary is unrepresentable now ... pin
-        // that a CONVERGED summary mints".
+        // optimization" -- is enforced by the sealed constructor.
         //
         // With `criterion_certificate: None` this fixture was not that. Any
         // test that set `iterations > 0` on it described a fit whose outer loop
@@ -1976,21 +1973,6 @@ fn evaluate_survival_baseline_handles_nearzero_gompertz_makeham_shape() {
     let expected_derivative = 1.0 / age;
     assert!((eta - expected_eta).abs() <= 1e-12);
     assert!((derivative - expected_derivative).abs() <= 1e-12);
-}
-
-fn parse_survival_inverse_link(
-    link: &str,
-    mixture_rho: Option<&str>,
-    sas_init: Option<&str>,
-    beta_logistic_init: Option<&str>,
-) -> Result<InverseLink, String> {
-    parse_config_survival_inverse_link(SurvivalInverseLinkInput {
-        link: Some(link),
-        mixture_rho,
-        sas_init,
-        beta_logistic_init,
-        survival_distribution: "gaussian",
-    })
 }
 
 #[test]

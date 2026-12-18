@@ -39,15 +39,6 @@ fn test_thin_plate_kernel_matches_dimensionspecific_forms() {
     assert_abs_diff_eq!(ThinPlateOrder::full(7).kernel().eval(0.0).unwrap(), 0.0);
 }
 
-/// The range the double-penalty null-space ridge `P` ships with.
-enum RidgeRange {
-    /// An uncentered smooth of order 1 or 2: the constant or line with the mean
-    /// and the mean slope of `f`.
-    MeanAndSlope { order: usize },
-    /// `range(P) = span(φ_c)`, the mean slope over the constrained chart (#1561).
-    MeanSlope,
-}
-
 /// `P = c·φ_cφ_cᵀ` with `c > 0`, where `φ_c = Zᵀφ` is the mean slope
 /// `(f(b) − f(a))/(b − a)` as a row over the constrained coefficients. So `P`
 /// charges the null function, whose ends differ, and leaves `{f : f(b) = f(a)}`
@@ -97,61 +88,13 @@ fn assert_ridge_range_is_mean_slope(result: &BasisBuildResult, label: &str) {
     );
 }
 
-/// `P = c·∫(Πf)²` on an uncentered smooth, with `Πf` the constant (order 1) or the
-/// line (order 2) that has the mean `m` and the mean slope `s/L` of `f`. Then
-/// `∫(Πf)²/L = m² + s²/12`. On clamped knots `s = β_p − β₁`, and
-/// `m = Σ βᵢ (tᵢ₊d₊₁ − tᵢ)/((d + 1)L)`, so the knots alone give the matrix.
-fn assert_ridge_charges_mean_and_slope(result: &BasisBuildResult, order: usize, label: &str) {
-    let BasisMetadata::BSpline1D {
-        knots,
-        identifiability_transform: None,
-        degree: Some(degree),
-        ..
-    } = &result.metadata
-    else {
-        panic!("{label}: an uncentered B-spline must carry its knots and degree");
-    };
-    let p = knots.len() - degree - 1;
-    let length = knots[p] - knots[*degree];
-    let mean = Array1::from_shape_fn(p, |i| {
-        (knots[i + degree + 1] - knots[i]) / ((degree + 1) as f64 * length)
-    });
-    let mut step = Array1::<f64>::zeros(p);
-    if order == 2 {
-        step[0] = -1.0;
-        step[p - 1] = 1.0;
-    }
-    let want = Array2::from_shape_fn((p, p), |(i, j)| {
-        mean[i] * mean[j] + step[i] * step[j] / 12.0
-    });
-    let want_norm = want.iter().map(|v| v * v).sum::<f64>().sqrt();
-    let error = (&result.active_penalties[1].matrix - &(want / want_norm))
-        .iter()
-        .fold(0.0_f64, |worst, v| worst.max(v.abs()));
-    assert!(
-        error < 1e-9,
-        "{label}: P must charge the mean and mean slope of f; largest error {error:e}"
-    );
-}
-
-/// Shared contract probe for the double-penalty null-space shrinkage ridge `P`
-/// produced by `build_bspline_basis_1d` (#1476/#1477).
-///
-/// Asserts the ridge contract directly from the SHIPPED constrained-chart
-/// penalties:
-///   * `rank(P) == nullity(S_c)` (one penalized direction per null direction)
-///   * the function the ridge charges, `ridge_range`
-///   * `rank(S_c) + rank(P) == p_constrained` (no unpenalized direction left,
-///     so REML can shrink — never inflate — the null space, #1266)
-///
-/// `expected_nullity` pins the adapt-to-actual-null behavior: centered smooths
-/// have `nullity(S_c)=1` (constant removed); an uncentered / constraint-free
-/// smooth keeps its genuine polynomial null space, so the rebuilt ridge must
-/// follow and produce `rank(P)=2` for an order-2 penalty.
+/// The contract of the ridge `P` a centered B-spline ships beside its bend
+/// penalty `S_c` (#1476, #1477), read off the shipped penalties: `S_c` leaves one
+/// direction free, `P` charges that direction and it is the mean slope, and
+/// together they leave nothing unpenalized, so REML can shrink the whole smooth
+/// (#1266).
 fn assert_double_penalty_projector_contract(
     result: &BasisBuildResult,
-    expected_nullity: usize,
-    ridge_range: RidgeRange,
     label: &str,
 ) {
     assert_eq!(
@@ -185,27 +128,15 @@ fn assert_double_penalty_projector_contract(
         .unwrap_or_else(|e| panic!("{label}: P analyzes failed: {e:?}"));
 
     assert_eq!(
-        s_c_block.nullity, expected_nullity,
-        "{label}: nullity(S_c) must be {expected_nullity}"
+        s_c_block.nullity, 1,
+        "{label}: a centered smooth leaves one direction unpenalized by its bend"
     );
-    // The ridge penalizes one direction per constrained null direction of S_c —
-    // this is the adapt-to-actual-null property: rank(P) tracks nullity(S_c), 1
-    // when centered, 2 for an uncentered order-2 smooth.
+    assert_eq!(p_block.rank, 1, "{label}: the ridge must charge that direction only");
     assert_eq!(
-        p_block.rank, expected_nullity,
-        "{label}: rank(P) must equal nullity(S_c) = {expected_nullity}"
+        result.active_penalties[1].info.effective_rank, 1,
+        "{label}: the rank reported for the ridge must be its own"
     );
-    assert_eq!(
-        result.active_penalties[1].info.effective_rank, expected_nullity,
-        "{label}: reported ridge effective_rank must equal nullity(S_c)"
-    );
-
-    match ridge_range {
-        RidgeRange::MeanAndSlope { order } => {
-            assert_ridge_charges_mean_and_slope(result, order, label)
-        }
-        RidgeRange::MeanSlope => assert_ridge_range_is_mean_slope(result, label),
-    }
+    assert_ridge_range_is_mean_slope(result, label);
 
     // The two blocks together leave NO unpenalized direction: rank(S_c)+rank(P)
     // = p_constrained, the clean partition that lets REML shrink (#1266).
@@ -271,7 +202,7 @@ fn double_penalty_projector_contract_across_k() {
         let label = format!("centered k={k} order=2");
         // After sum-to-zero centering the order-2 P-spline keeps nullity(S_c)=1
         // (constant removed, residual linear trend survives) at every k.
-        assert_double_penalty_projector_contract(&result, 1, RidgeRange::MeanSlope, &label);
+        assert_double_penalty_projector_contract(&result, &label);
     }
 }
 

@@ -17,7 +17,7 @@ use super::exact_kernel::{
     transformed_link_cubic as exact_transformed_link_cubic,
 };
 
-use crate::custom_family::{CustomFamily, CustomFamilyBlockPsiDerivative};
+use crate::custom_family::CustomFamily;
 
 use ndarray::array;
 
