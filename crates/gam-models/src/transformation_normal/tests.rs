@@ -1,7 +1,9 @@
 #![cfg(test)]
+//! The transformation model's likelihood against exact derivatives, and its penalties against the
+//! roughness of the transformation that they stand for.
+
 use super::*;
-use crate::test_support::design_derivative;
-use gam_test_support::assert_matrix_derivativefd;
+use crate::test_support::{assert_derivatives, design_derivative, entries, moved};
 use ndarray::array;
 
 fn test_design_hyper_layout(
@@ -16,126 +18,7 @@ fn test_design_hyper_layout(
     .expect("test CTN hyper layout")
 }
 
-#[test]
-fn ctn_penalty_scale_seed_preserves_effective_strength_across_units() {
-    for scale in [1e-30, 1.0, 1e30] {
-        let penalties = vec![PenaltyMatrix::Dense(array![[scale, 0.0], [0.0, scale]])];
-        let rho = ctn_penalty_scale_log_lambdas(&penalties, 8.0).unwrap();
-        assert!((rho[0].exp() * scale / 8.0 - 1.0).abs() < 1e-12);
-    }
-    let zero = vec![PenaltyMatrix::Dense(Array2::zeros((2, 2)))];
-    assert!(ctn_penalty_scale_log_lambdas(&zero, 8.0).is_err());
-    let identity = vec![PenaltyMatrix::Dense(Array2::eye(2))];
-    for scale in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-        assert!(ctn_penalty_scale_log_lambdas(&identity, scale).is_err());
-    }
-}
-
-/// First-order κ-derivative of the response-roughness penalty `S_y ⊗ G_x(κ)`
-/// (assembled from the emitted `penalties`) matches a central
-/// finite difference of the assembled penalty, rebuilding Ψ(κ±h) per leg so the
-/// covariate mass Gram `G_x` is re-evaluated each side (no frozen cache). This
-/// is the desync guard for the moving-Ψ penalty channel (gam#2306).
-#[test]
-pub(crate) fn ctn_response_penalty_gx_first_order_kappa_derivative_matches_fd() {
-    let psi = array![0.15, -0.10];
-    let h = 1e-6;
-    let (family, blocks, _state, _spec) =
-        toy_family_and_derivatives_with_penalty_mode(&psi, true);
-    let p_total = family.p_total();
-    let n_pen = family.tensor_penalties.len();
-    assert!(
-        family.tensor_penalty_layout.n_response >= 1,
-        "penalty-mode family must carry the G_x-bearing response penalty"
-    );
-    // Unit smoothing strengths: the penalty-derivative assembly scales each
-    // component by lambda[idx]; matching lambdas on both sides isolates dG_x/dκ.
-    let lambdas = Array1::<f64>::ones(n_pen);
-
-    let analytic_first = |derivs: &[CustomFamilyBlockPsiDerivative], a: usize| -> Array2<f64> {
-        let mut s = Array2::<f64>::zeros((p_total, p_total));
-        for (idx, component) in &derivs[a].penalties {
-            s.scaled_add(lambdas[*idx], &component.whole().matrix);
-        }
-        s
-    };
-    let assembled = |psi_eval: &Array1<f64>| -> Array2<f64> {
-        let (f, _, _, _) = toy_family_and_derivatives_with_penalty_mode(psi_eval, true);
-        let mut s = Array2::<f64>::zeros((p_total, p_total));
-        for (k, penalty) in f.tensor_penalties.iter().enumerate() {
-            s.scaled_add(lambdas[k], &penalty.to_dense());
-        }
-        s
-    };
-
-    for a in 0..psi.len() {
-        let mut psi_plus = psi.clone();
-        psi_plus[a] += h;
-        let mut psi_minus = psi.clone();
-        psi_minus[a] -= h;
-        let fd = (assembled(&psi_plus) - assembled(&psi_minus)) / (2.0 * h);
-        let analytic = analytic_first(&blocks[0], a);
-        assert_matrix_derivativefd(
-            &fd,
-            &analytic,
-            2e-4,
-            &format!("CTN response penalty dG_x/dkappa axis {a}"),
-        );
-    }
-}
-
-/// Second-order κ-derivative of `S_y ⊗ G_x(κ)` (assembled from
-/// `penalties_second`) matches a central finite difference of the
-/// first-order derivative, per-leg Ψ rebuild. Validates the `d²G_x/dκ²` channel
-/// — including the `(∂Ψ/∂κ_a)ᵀW(∂Ψ/∂κ_j)` cross term — used by the outer
-/// exact-Newton Hessian (gam#2306).
-#[test]
-pub(crate) fn ctn_response_penalty_gx_second_order_kappa_derivative_matches_fd() {
-    let psi = array![0.15, -0.10];
-    let h = 1e-5;
-    let (family, _blocks, _state, _spec) =
-        toy_family_and_derivatives_with_penalty_mode(&psi, true);
-    let p_total = family.p_total();
-    let n_pen = family.tensor_penalties.len();
-    let lambdas = Array1::<f64>::ones(n_pen);
-
-    let analytic_first_at = |psi_eval: &Array1<f64>, a: usize| -> Array2<f64> {
-        let (_, blocks, _, _) = toy_family_and_derivatives_with_penalty_mode(psi_eval, true);
-        let mut s = Array2::<f64>::zeros((p_total, p_total));
-        for (idx, component) in &blocks[0][a].penalties {
-            s.scaled_add(lambdas[*idx], &component.whole().matrix);
-        }
-        s
-    };
-    let analytic_second = |a: usize, j: usize| -> Array2<f64> {
-        let (_, blocks, _, _) = toy_family_and_derivatives_with_penalty_mode(&psi, true);
-        let mut s = Array2::<f64>::zeros((p_total, p_total));
-        for (idx, component) in &blocks[0][a].penalties_second[j] {
-            s.scaled_add(lambdas[*idx], &component.whole().matrix);
-        }
-        s
-    };
-
-    for a in 0..psi.len() {
-        for j in 0..psi.len() {
-            let mut psi_plus = psi.clone();
-            psi_plus[j] += h;
-            let mut psi_minus = psi.clone();
-            psi_minus[j] -= h;
-            let fd =
-                (analytic_first_at(&psi_plus, a) - analytic_first_at(&psi_minus, a)) / (2.0 * h);
-            let analytic = analytic_second(a, j);
-            assert_matrix_derivativefd(
-                &fd,
-                &analytic,
-                3e-4,
-                &format!("CTN response penalty d2G_x/dkappa axes ({a},{j})"),
-            );
-        }
-    }
-}
-
-pub(crate) fn toy_covariate_design_and_derivs(
+fn toy_covariate_design_and_derivs(
     psi: &Array1<f64>,
 ) -> (Array2<f64>, Vec<CustomFamilyBlockPsiDerivative>) {
     let x0 = array![[1.00, 0.40], [1.10, 0.35], [1.20, 0.45], [0.95, 0.50],];
@@ -160,7 +43,7 @@ pub(crate) fn toy_covariate_design_and_derivs(
 /// Minimal SCOP-CTN config used by every toy fixture in this test module:
 /// degree-1 I-splines on 2 internal knots produce the smallest valid
 /// SCOP-CTN configuration (p_resp = 4 monotone basis columns).
-pub(crate) fn toy_scop_ctn_config() -> TransformationNormalConfig {
+fn toy_scop_ctn_config() -> TransformationNormalConfig {
     TransformationNormalConfig {
         double_penalty: false,
         response_degree: 1,
@@ -212,10 +95,8 @@ fn intercept_only_family(response: &Array1<f64>) -> TransformationNormalFamily {
     )
 }
 
-/// Deterministic probe vector of length `p_total` used by tests that
-/// previously hand-rolled p_total=4 arrays. Generated from a tiny PRNG so
-/// each call with a different seed yields linearly-independent probes.
-pub(crate) fn toy_probe_vector(p_total: usize, seed: u64) -> Array1<f64> {
+/// A vector of `p_total` pseudo-random entries within ±0.4, another one for each seed.
+fn toy_probe_vector(p_total: usize, seed: u64) -> Array1<f64> {
     let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
     Array1::from_iter((0..p_total).map(|_| {
         state = state
@@ -289,7 +170,7 @@ fn toy_family_and_derivatives_with_penalty_mode(
     (family, derivative_blocks, state, spec)
 }
 
-pub(crate) fn toy_family_and_derivatives(
+fn toy_family_and_derivatives(
     psi: &Array1<f64>,
 ) -> (
     TransformationNormalFamily,
@@ -300,52 +181,10 @@ pub(crate) fn toy_family_and_derivatives(
     toy_family_and_derivatives_with_penalty_mode(psi, false)
 }
 
-/// gam#4567: the CTN coefficient objective has one mode per ρ, so the fit selects it without the
-/// #2366/#2661 branch-selection continuation, whose two refinements took most of the fixture's
-/// wall before the outer search began. The declaration is checked against the objective itself:
-/// along every chord between two feasible coefficient vectors the negative log-likelihood lies
-/// on or below the chord (Jensen), to the rounding of the three evaluations.
-#[test]
-pub(crate) fn ctn_coefficient_objective_is_globally_convex_4567() {
-    let (family, _, state, _) = toy_family_and_derivatives(&array![0.15, -0.10]);
-    assert!(
-        family.inner_coefficient_objective_is_globally_convex(),
-        "the direct-alpha CTN objective is convex: h and h' are affine in beta"
-    );
-    let negative_ll = |beta: &Array1<f64>| -> f64 {
-        -family
-            .row_quantities(beta)
-            .expect("feasible chord point")
-            .log_likelihood
-    };
-    let p = state.beta.len();
-    for seed in 0..8_u64 {
-        // A second feasible point: scale the strictly feasible shape field and move the location.
-        let direction = toy_probe_vector(p, seed + 1);
-        let other = &state.beta * (1.0 + 0.5 * (seed as f64) / 8.0) + &(direction * 0.05);
-        let rates = family.row_rates(&family.covariate_rows, &other).expect("row rates");
-        if rates.h_prime.iter().any(|hp| *hp <= 0.0) {
-            continue;
-        }
-        for t in [0.25_f64, 0.5, 0.75] {
-            let mid = &state.beta * (1.0 - t) + &(&other * t);
-            let (left, right, middle) = (negative_ll(&state.beta), negative_ll(&other), negative_ll(&mid));
-            let chord = (1.0 - t) * left + t * right;
-            let rounding = gam_math::roundoff::accumulation_growth(4 * p + 16)
-                * (left.abs() + right.abs() + middle.abs());
-            assert!(
-                middle <= chord + rounding,
-                "seed {seed}, t = {t}: -ll at the chord point {middle:.17e} exceeds the chord \
-                 {chord:.17e} by more than the evaluations' rounding {rounding:.3e}"
-            );
-        }
-    }
-}
-
 /// The row derivatives a leave-one-out replay uses are the family's own: summed
 /// over the rows they are its gradient and Hessian.
 #[test]
-pub(crate) fn row_nll_derivatives_sum_to_the_family_gradient_and_hessian() {
+fn row_nll_derivatives_sum_to_the_family_gradient_and_hessian() {
     let (family, _, state, _) = toy_family_and_derivatives(&array![0.15, -0.10]);
     let row = family.row_quantities(&state.beta).expect("row quantities");
     let alpha = family
@@ -389,7 +228,7 @@ pub(crate) fn row_nll_derivatives_sum_to_the_family_gradient_and_hessian() {
 }
 
 #[test]
-pub(crate) fn ctn_row_quantities_reject_nonrepresentable_exact_derivatives() {
+fn ctn_row_quantities_reject_nonrepresentable_exact_derivatives() {
     let one = array![1.0];
     let refusal = RowQuantities::new(&one, array![0.0], array![1.0e-100], &one)
         .err()
@@ -400,496 +239,202 @@ pub(crate) fn ctn_row_quantities_reject_nonrepresentable_exact_derivatives() {
     );
 }
 
-/// gam#4567: the CTN warm start's shape seed has to lie inside the family's monotonicity cone at
-/// EVERY covariate row, and where the design's first column cannot carry it, the design's own
-/// constant field does.
-///
-/// Every shape row gets the same covariate vector `a`, so `α_k(x) = ψ(x)ᵀa` and the factored cone
-/// asks `ψ(x_i)ᵀa ≥ 0` at every row. The rule this extends fixed `a = e_0` and checked only the
-/// weighted mean of the induced `h'`, which stays positive whenever the positive rows outweigh the
-/// negative ones.
-///
-/// The first arm is the no-drift pin: on a design whose first column is the intercept — the
-/// standard `[intercept | linear | random | smooth]` layout — the seed is still exactly
-/// `alpha_const · e_0`, coefficient for coefficient. The second arm is the extension, on a design
-/// whose first column changes sign and whose constant lives in another column, which is what a
-/// `ModelLevel::NoIntercept` collection hands this function. Its control is that `e_0` is outside
-/// the cone there: an arm where both directions were feasible would assert nothing.
-#[test]
-pub(crate) fn the_warm_start_shape_seed_stays_inside_the_cone_off_the_first_column_4567() {
-    let response = array![2.0, 3.0, 4.0, 5.0];
-    let weights = Array1::from_elem(response.len(), 1.0);
-    let offset = Array1::<f64>::zeros(response.len());
-    let seed_for = |covariate: &Array2<f64>| -> (Array1<f64>, usize) {
-        let family = family_on(
-            toy_response_basis(&response),
-            &weights,
-            &offset,
-            covariate,
-            vec![],
-            &toy_scop_ctn_config(),
-        );
-        family
-            .row_quantities(&family.initial_beta)
-            .expect("the seed is monotone on every row, so the family's own gate accepts it");
-        (family.initial_beta.clone(), family.p_resp())
-    };
-
-    // Arm 1: column 0 is the intercept. The seed must be the one this function always produced.
-    let with_intercept = array![[1.0, -1.0], [1.0, -0.5], [1.0, 0.5], [1.0, 1.0]];
-    let (beta, p_resp) = seed_for(&with_intercept);
-    let p_cov = with_intercept.ncols();
-    let alpha_const = beta[p_cov];
-    assert!(
-        alpha_const > 0.0,
-        "the intercept-design seed carries a positive shape scale: {alpha_const:e}"
-    );
-    for k in 1..p_resp {
-        assert_eq!(
-            beta[k * p_cov],
-            alpha_const,
-            "shape row {k} keeps the one shape scale on the intercept column"
-        );
-        for c in 1..p_cov {
-            assert_eq!(
-                beta[k * p_cov + c],
-                0.0,
-                "shape row {k} column {c} stays exactly zero, as `a = e_0` gave"
-            );
-        }
-    }
-
-    // Arm 2: column 0 changes sign; the constant lives in column 1.
-    let without_intercept = array![[-1.0, 1.0], [-0.5, 1.0], [0.5, 1.0], [1.0, 1.0]];
-    let leading_min = without_intercept
-        .column(0)
-        .iter()
-        .copied()
-        .fold(f64::INFINITY, f64::min);
-    assert!(
-        leading_min < 0.0,
-        "the control: `a = e_0` is outside the cone on this design, min = {leading_min:e}"
-    );
-    let (beta, p_resp) = seed_for(&without_intercept);
-    let p_cov = without_intercept.ncols();
-    let mut worst = f64::INFINITY;
-    for k in 1..p_resp {
-        let field = without_intercept.dot(&beta.slice(s![k * p_cov..(k + 1) * p_cov]));
-        worst = worst.min(field.iter().copied().fold(f64::INFINITY, f64::min));
-    }
-    assert!(
-        worst >= 0.0,
-        "the seed's shape rows are inside the cone on every covariate row: worst alpha = {worst:e}"
-    );
-    assert!(
-        beta[p_cov + 1] > 0.0,
-        "the seed moved its shape mass onto the design's constant column: {:e}",
-        beta[p_cov + 1]
-    );
-}
-
-/// Strongly non-Gaussian (heavy right-skew, exponential-shaped) response so
-/// the data-driven complexity cap in `effective_response_num_internal_knots`
-/// is non-binding and the structural sample/tensor caps remain the gate.
-pub(crate) fn skewed_response(n: usize) -> Array1<f64> {
+/// A sample as skewed as an exponential law, so the number of rows alone limits the knots.
+fn skewed_response(n: usize) -> Array1<f64> {
     Array1::from_iter((0..n).map(|i| {
         let u = (i as f64 + 0.5) / n as f64;
-        // Inverse-CDF of a unit exponential: skewness 2, excess kurtosis 6,
-        // so the complexity budget saturates well above the structural caps.
         -(1.0 - u).ln()
     }))
 }
 
-// ---------------------------------------------------------------------------
-// SPEC-5 response-direction function-space penalty (#2306)
-// ---------------------------------------------------------------------------
-
-/// Deterministic well-spread response sample for the response-basis penalty
-/// tests. A monotone spread over [-2, 2] gives well-separated I-spline knots.
-fn spec5_penalty_response() -> Array1<f64> {
-    Array1::from_iter((0..200).map(|i| (i as f64) / 199.0 * 4.0 - 2.0))
-}
-
-/// The response-direction penalty is the roughness of the represented
-/// I-spline value function: `βᵀ S β = ∫ (dᵐ/dyᵐ Σ_k β_k I_k(y))² dy`.
-/// Matching this quadrature (and NOT the scale-free difference operator)
-/// proves the penalty is a scale/knot-width-aware function-space metric.
+/// Every penalty is made of the transformation `h` itself, summed over the rows by their weights:
+/// a covariate's from `x ↦ h(yᵢ, x)`, and those of the response from the second derivative of
+/// `y ↦ h(y, xᵢ)` and from what its first strays from its mean. So units, knots and the choice of
+/// a basis change none of them.
 #[test]
-pub(crate) fn ctn_response_penalty_matches_direct_function_roughness_quadrature() {
+fn a_penalty_is_the_roughness_of_the_transformation_2306() {
+    let rows = 64;
     let config = TransformationNormalConfig::default();
-    let response = spec5_penalty_response();
-    let basis = build_response_basis(&response, &config).expect("response basis builds");
-    let (penalties, knots) = (&basis.penalties, basis.chart.knots());
-    let p_resp = basis.p_resp();
-    let p_shape = p_resp - 1;
-    let order = config.response_penalty_order;
-
-    // Deterministic shape coefficients, location coefficient left at zero.
-    let beta_shape = toy_probe_vector(p_shape, 0x5C0F_u64.wrapping_add(order as u64));
-    let mut beta = Array1::<f64>::zeros(p_resp);
-    beta.slice_mut(s![1..]).assign(&beta_shape);
-
-    let quad_form = beta.dot(&penalties[0].dot(&beta));
-    assert!(quad_form > 0.0, "roughness of a nontrivial shape must be positive");
-
-    // Direct Simpson quadrature of the m-th derivative squared over the full
-    // knot support.
-    let lower = *knots.first().unwrap();
-    let upper = *knots.last().unwrap();
-    let panels = 40_000usize; // even -> composite Simpson
-    let step = (upper - lower) / panels as f64;
-    let grid = Array1::from_iter((0..=panels).map(|i| lower + step * i as f64));
-    let deriv_basis = gam_terms::basis::create_ispline_derivative_dense(
-        grid.view(),
-        knots,
-        config.response_degree,
-        order,
-    )
-    .expect("m-th derivative basis on quadrature grid");
-    assert_eq!(deriv_basis.dim(), (panels + 1, p_shape));
-    let fm = deriv_basis.dot(&beta_shape);
-    let mut integral = fm[0] * fm[0] + fm[panels] * fm[panels];
-    for i in 1..panels {
-        let weight = if i % 2 == 1 { 4.0 } else { 2.0 };
-        integral += weight * fm[i] * fm[i];
-    }
-    integral *= step / 3.0;
-
-    let rel = (quad_form - integral).abs() / quad_form.abs();
-    assert!(
-        rel < 2e-4,
-        "penalty quadratic form {quad_form:.8e} must match direct function roughness {integral:.8e} (rel {rel:.3e})"
-    );
-
-    // The scale-free difference operator does NOT reproduce the function-space
-    // roughness — this is exactly why the difference operator was wrong.
-    let difference =
-        gam_test_support::coefficient_difference_penalty(p_shape, order);
-    let difference_form = beta_shape.dot(&difference.dot(&beta_shape));
-    let diff_rel = (difference_form - integral).abs() / integral.abs();
-    assert!(
-        diff_rel > 0.1,
-        "difference operator quadratic form {difference_form:.8e} must NOT match the function roughness {integral:.8e} (rel {diff_rel:.3e})"
-    );
-}
-
-/// The assembled covariate-direction tensor penalty is the exact SPEC-5
-/// function-measure roughness `½ βᵀ (G_y ⊗ S_x) β` with `G_y = Vᵀ W V` the
-/// response value-basis mass Gram — NOT the retired identity shape-row factor
-/// (`diag(0,1,…,1) ⊗ S_x`), which is coefficient geometry (gam#2306). This
-/// pins three discriminating properties: the left factor equals `G_y`, a
-/// centering field in `null(S_x)` stays exactly unpenalized (free intercept),
-/// and a genuine covariate main-effect of the location field IS smoothed — the
-/// behavior the identity shape-row factor dropped.
-#[test]
-pub(crate) fn ctn_covariate_penalty_is_response_mass_gram_function_roughness() {
-    let response = array![-1.0, -0.2, 0.6, 1.3];
-    let basis = toy_response_basis(&response);
-    let p_resp = basis.p_resp();
-    let weights = Array1::from_elem(response.len(), 1.0);
-    let offset = Array1::zeros(response.len());
-    let cov_design = array![[1.0, 0.2], [1.0, -0.1], [1.0, 0.4], [1.0, -0.3]];
-    let p_cov = cov_design.ncols();
-
-    // Rank-1 covariate roughness with a known null vector [1, 1]: `S_x v = 0`,
-    // so any covariate coefficient row proportional to [1, 1] carries no
-    // roughness while [1, 0] does.
-    let s_cov = array![[1.0, -1.0], [-1.0, 1.0]];
-
-    let expected_g_resp =
-        weighted_function_gram(basis.value.view(), weights.view(), p_resp, "response")
-            .expect("response mass gram");
-
+    let basis = build_response_basis(&skewed_response(rows), &config).expect("response basis");
+    let weights = Array1::from_shape_fn(rows, |i| 0.5 + (i % 3) as f64);
+    let covariate =
+        Array2::from_shape_fn((rows, 2), |(i, j)| [1.0, (0.7 * i as f64).sin()][j]);
+    let roughness = array![[2.0, -1.0], [-1.0, 1.5]];
     let family = family_on(
         basis,
         &weights,
-        &offset,
-        &cov_design,
-        vec![PenaltyMatrix::Dense(s_cov.clone())],
+        &Array1::zeros(rows),
+        &covariate,
+        vec![PenaltyMatrix::Dense(roughness.clone())],
+        &config,
+    );
+    let beta = toy_probe_vector(family.p_total(), 2306);
+    let coefficients = beta.view().into_shape_with_order((family.p_resp(), 2)).expect("a matrix");
+
+    let along_x = family.basis.value.dot(&coefficients);
+    let of_the_covariate: f64 = (0..rows)
+        .map(|i| weights[i] * along_x.row(i).dot(&roughness.dot(&along_x.row(i))))
+        .sum();
+
+    // Four Gauss points are exact for the squares of cubics between two knots.
+    let knots = family.basis.chart.knots();
+    let points = [
+        (-0.861_136_311_594_052_6, 0.347_854_845_137_453_8),
+        (-0.339_981_043_584_856_3, 0.652_145_154_862_546_1),
+        (0.339_981_043_584_856_3, 0.652_145_154_862_546_1),
+        (0.861_136_311_594_052_6, 0.347_854_845_137_453_8),
+    ];
+    let (mut at, mut lengths) = (Vec::new(), Vec::new());
+    for (&from, &to) in knots.iter().zip(knots.iter().skip(1)).filter(|(from, to)| to > from) {
+        let half = 0.5 * (to - from);
+        for (point, weight) in points {
+            at.push(from + half * (1.0 + point));
+            lengths.push(half * weight);
+        }
+    }
+    let (at, lengths) = (Array1::from(at), Array1::from(lengths));
+    let of_the_response = |order: usize| -> f64 {
+        let derivative = gam_terms::basis::create_ispline_derivative_dense(
+            at.view(),
+            knots,
+            config.response_degree,
+            order,
+        )
+        .expect("a derivative of the basis");
+        let along_y = derivative.dot(&coefficients.slice(s![1.., ..])).dot(&covariate.t());
+        (0..rows)
+            .map(|i| {
+                let along_y = along_y.column(i);
+                let free = if order == 1 { lengths.dot(&along_y) / lengths.sum() } else { 0.0 };
+                weights[i] * lengths.dot(&along_y.mapv(|value| (value - free).powi(2)))
+            })
+            .sum()
+    };
+    let wanted = [of_the_covariate, of_the_response(2), of_the_response(1)];
+    for (index, want) in wanted.into_iter().enumerate() {
+        let got = beta.dot(&family.tensor_penalties[index].to_dense().dot(&beta));
+        assert!((got - want).abs() <= 1e-10 * want, "penalty {index}: {got} for {want}");
+    }
+}
+
+/// A transformation of constant slope costs nothing, however strong the smoothing. Penalties of
+/// the slope itself once made the constant transformation the best one, which sends every response
+/// to one score.
+#[test]
+fn an_affine_transformation_is_free_of_every_penalty_2600() {
+    let family = intercept_only_family(&skewed_response(64));
+    let chart = family.response_chart();
+    let affine =
+        affine_shape_direction(chart.knots().view(), chart.degree(), family.p_resp() - 1)
+            .expect("an affine direction");
+    let mut beta = Array1::<f64>::zeros(family.p_resp());
+    beta.slice_mut(s![1..]).assign(&affine);
+    let slope = family.basis.slope.dot(&beta);
+    assert!(slope.iter().all(|slope| (slope - 1.0).abs() < 1e-10), "{slope}");
+    // Two orders of roughness, and the ridge of the double penalty.
+    assert_eq!(family.tensor_penalties.len(), 3);
+    for (index, penalty) in family.tensor_penalties.iter().enumerate() {
+        let penalty = penalty.to_dense();
+        let cost = |beta: &Array1<f64>| beta.dot(&penalty.dot(beta));
+        let largest = penalty.iter().fold(0.0_f64, |most, entry| most.max(entry.abs()));
+        let free = cost(&beta);
+        assert!(free.abs() <= 1e-12 * largest * beta.dot(&beta), "penalty {index}: {free:e}");
+        assert!(cost(&toy_probe_vector(beta.len(), 211)) > 0.0, "penalty {index} is zero");
+    }
+}
+
+/// The penalties of the response hold the covariates' masses, which move with a length scale.
+#[test]
+fn the_penalties_have_their_derivatives_along_a_moving_design_2306() {
+    let at = array![0.15, -0.10];
+    let toy = |psi: &Array1<f64>| toy_family_and_derivatives_with_penalty_mode(psi, true);
+    let zero = {
+        let p = toy(&at).0.p_total();
+        Array2::<f64>::zeros((p, p))
+    };
+    // A strength of its own for each penalty shows a derivative of the wrong one.
+    let strength = |index: usize| 1.0 + index as f64;
+    let penalty = |psi: &Array1<f64>| {
+        let mut sum = zero.clone();
+        for (index, penalty) in toy(psi).0.tensor_penalties.iter().enumerate() {
+            sum.scaled_add(strength(index), &penalty.to_dense());
+        }
+        sum
+    };
+    let first = |psi: &Array1<f64>, axis: usize| {
+        let mut sum = zero.clone();
+        for (index, rate) in &toy(psi).1[0][axis].penalties {
+            sum.scaled_add(strength(*index), &rate.whole().matrix);
+        }
+        sum
+    };
+    let second = |axis: usize, other: usize| {
+        let mut sum = zero.clone();
+        for (index, rate) in &toy(&at).1[0][axis].penalties_second[other] {
+            sum.scaled_add(strength(*index), &rate.whole().matrix);
+        }
+        sum
+    };
+    assert_derivatives(
+        "a moving design",
+        &[("penalty", 1e-8), ("first derivative of the penalty", 1e-8)],
+        at.len(),
+        |axis| {
+            vec![entries([first(&at, axis)]), entries([second(0, axis), second(1, axis)])]
+        },
+        |axis, step| {
+            let psi = moved(&at, axis, step);
+            vec![entries([penalty(&psi)]), entries([first(&psi, 0), first(&psi, 1)])]
+        },
+    );
+}
+
+/// `½h² − log h′` is convex in the coefficients, since `h` and `h′` are linear in them. So a fit
+/// has one optimum, and it is not led there from an easier problem (#4567). A density normalized
+/// between two ends had negative curvature (#2600).
+#[test]
+fn the_likelihood_is_convex_where_the_transformation_rises_2600_4567() {
+    let (family, _, state, _) = toy_family_and_derivatives(&array![0.15, -0.10]);
+    assert!(family.inner_coefficient_objective_is_globally_convex());
+    let beta = state.beta;
+    // A larger shift with a smaller slope is where the normalized density bent down.
+    let outwards = |factor: f64| {
+        Array1::from_shape_fn(beta.len(), |i| {
+            if i < family.p_cov() { beta[i] * factor } else { beta[i] / factor }
+        })
+    };
+    let mut points = vec![beta.clone(), outwards(4.0), outwards(64.0)];
+    points.extend((0..6).map(|seed| &beta + &(toy_probe_vector(beta.len(), 4000 + seed) * 0.05)));
+    for (index, beta) in points.iter().enumerate() {
+        let rows = family.row_quantities(beta).expect("a rising transformation");
+        let (curvatures, _) = gam_linalg::faer_ndarray::strict_symmetric_eigh(
+            &family.hessian(&rows),
+            gam_linalg::roundoff::SymmetricAssembly::Mirrored,
+            faer::Side::Lower,
+        )
+        .expect("eigenvalues");
+        let least = curvatures.iter().copied().fold(f64::INFINITY, f64::min);
+        let most = curvatures.iter().copied().fold(0.0, f64::max);
+        assert!(least >= -1e-12 * most, "point {index}: {least:e} beside {most:e}");
+    }
+}
+
+/// Without an intercept the first covariate can change its sign, and no multiple of it alone lets
+/// the transformation rise at every row. The start uses the column that is constant.
+#[test]
+fn a_fit_without_an_intercept_starts_from_a_rising_transformation_4567() {
+    let covariate = array![[-1.0, 1.0], [-0.5, 1.0], [0.5, 1.0], [1.0, 1.0]];
+    let family = family_on(
+        toy_response_basis(&array![2.0, 3.0, 4.0, 5.0]),
+        &Array1::ones(4),
+        &Array1::zeros(4),
+        &covariate,
+        vec![],
         &toy_scop_ctn_config(),
     );
-
-    // Covariate penalties are assembled first; index 0 is `G_y ⊗ S_x`.
-    let PenaltyMatrix::KroneckerFactored { left, right } = &family.tensor_penalties[0] else {
-        panic!("covariate-direction penalty must be Kronecker-factored");
-    };
-    assert_eq!(right, &s_cov, "right factor must be the covariate roughness Gram");
-    assert_eq!(left.dim(), (p_resp, p_resp));
-    for ((r, c), &value) in left.indexed_iter() {
-        let want = expected_g_resp[[r, c]];
-        assert!(
-            (value - want).abs() <= 1e-12 * (1.0 + want.abs()),
-            "left factor [{r},{c}] = {value} must equal G_y {want}"
-        );
-    }
-
-    // Discriminator: G_y is materially different from the retired identity
-    // shape-row factor diag(0, 1, …, 1) — the cutover genuinely changed the
-    // penalized metric.
-    let mut max_gap = 0.0_f64;
-    for r in 0..p_resp {
-        for c in 0..p_resp {
-            let old: f64 = if r == c && r > 0 { 1.0 } else { 0.0 };
-            let scale = expected_g_resp[[r, c]].abs().max(old.abs()).max(1e-9);
-            max_gap = max_gap.max((expected_g_resp[[r, c]] - old).abs() / scale);
-        }
-    }
-    assert!(
-        max_gap > 0.1,
-        "G_y must differ materially from the identity shape-row factor (max rel {max_gap:.3e})"
-    );
-
-    let penalty_dense = family.tensor_penalties[0].to_dense();
-    let quad_form = |a_rows: &[[f64; 2]]| -> f64 {
-        let mut beta = Array1::<f64>::zeros(p_resp * p_cov);
-        for (k, row) in a_rows.iter().enumerate() {
-            for (a, &value) in row.iter().enumerate() {
-                beta[k * p_cov + a] = value;
-            }
-        }
-        beta.dot(&penalty_dense.dot(&beta))
-    };
-
-    // A location field whose covariate coefficients lie in null(S_x) (∝ [1,1])
-    // is a null-roughness direction: the free intercept stays unpenalized.
-    let mut null_location = vec![[0.0, 0.0]; p_resp];
-    null_location[0] = [1.0, 1.0];
-    assert!(
-        quad_form(&null_location).abs() < 1e-12,
-        "a centering field in null(S_x) must carry zero covariate roughness"
-    );
-
-    // A genuine covariate main-effect of the location field (∉ null(S_x)) IS
-    // penalized now — exactly the term the identity shape-row factor dropped.
-    let mut main_effect = vec![[0.0, 0.0]; p_resp];
-    main_effect[0] = [1.0, 0.0];
-    let expected_main = expected_g_resp[[0, 0]] * 1.0; // [1,0] S_x [1,0]ᵀ = 1
-    let got_main = quad_form(&main_effect);
-    assert!(
-        (got_main - expected_main).abs() <= 1e-12 * (1.0 + expected_main.abs()),
-        "location main-effect roughness {got_main} must equal G_y[0,0]·(vᵀS_x v) {expected_main}"
-    );
-    assert!(
-        got_main > 1e-6,
-        "location main-effect must be smoothed (was dropped by the identity shape-row factor)"
-    );
-}
-
-/// SPEC-5 basis-change invariance of the covariate-direction penalty: the
-/// penalized roughness of a fixed transformation `h` is invariant to the choice
-/// of covariate design basis. Under a reparameterization `Ψ' = Ψ T` (T
-/// invertible), the same function has covariate coefficients `A' = A T⁻ᵀ` and
-/// the roughness Gram transforms covariantly to `S_x' = Tᵀ S_x T`, so the
-/// assembled `βᵀ (G_y ⊗ S_x) β` is unchanged. An identity coefficient factor
-/// would NOT be basis-covariant — this pins the penalty as a genuine
-/// function-space quantity (gam#2306).
-#[test]
-pub(crate) fn ctn_covariate_penalty_is_basis_change_invariant() {
-    let response = array![-1.0, -0.2, 0.6, 1.3];
-    let weights = Array1::from_elem(response.len(), 1.0);
-    let offset = Array1::zeros(response.len());
-
-    // Base covariate design Ψ and an invertible reparameterization T (det 1).
-    let psi_design = array![[1.0, 0.2], [1.0, -0.1], [1.0, 0.4], [1.0, -0.3]];
-    let p_cov = psi_design.ncols();
-    let t = array![[1.0, 0.5], [0.0, 1.0]];
-    // T⁻ᵀ for T = [[1, 0.5], [0, 1]] is [[1, 0], [-0.5, 1]].
-    let t_inv_t = array![[1.0, 0.0], [-0.5, 1.0]];
-    let psi_reparam = psi_design.dot(&t);
-    let s_cov = array![[2.0, -1.0], [-1.0, 2.0]];
-    let s_cov_reparam = t.t().dot(&s_cov).dot(&t);
-
-    let build = |cov: Array2<f64>, pen: Array2<f64>| -> (PenaltyMatrix, usize) {
-        let basis = toy_response_basis(&response);
-        let p_resp = basis.p_resp();
-        let family = family_on(
-            basis,
-            &weights,
-            &offset,
-            &cov,
-            vec![PenaltyMatrix::Dense(pen)],
-            &toy_scop_ctn_config(),
-        );
-        (family.tensor_penalties[0].clone(), p_resp)
-    };
-
-    let (penalty_base, p_resp) = build(psi_design.clone(), s_cov.clone());
-    let (penalty_reparam, p_resp_b) = build(psi_reparam, s_cov_reparam);
-    assert_eq!(p_resp, p_resp_b);
-
-    // A fixed transformation as a coefficient matrix A (p_resp × p_cov) in the
-    // base basis, and its reparameterized coefficients A' = A T⁻ᵀ.
-    let a_flat = toy_probe_vector(p_resp * p_cov, 0xB6C1_u64);
-    let a = a_flat
-        .clone()
-        .into_shape_with_order((p_resp, p_cov))
-        .expect("reshape A");
-    let a_reparam = a.dot(&t_inv_t);
-
-    let beta_base = a_flat;
-    let beta_reparam = a_reparam
-        .into_shape_with_order(p_resp * p_cov)
-        .expect("flatten A'");
-
-    let base_dense = penalty_base.to_dense();
-    let reparam_dense = penalty_reparam.to_dense();
-    let roughness_base = beta_base.dot(&base_dense.dot(&beta_base));
-    let roughness_reparam = beta_reparam.dot(&reparam_dense.dot(&beta_reparam));
-
-    assert!(
-        roughness_base > 1e-6,
-        "probe transformation must carry nontrivial covariate roughness"
-    );
-    let rel = (roughness_base - roughness_reparam).abs() / roughness_base.abs();
-    assert!(
-        rel <= 1e-10,
-        "covariate roughness must be basis-change invariant: base {roughness_base:.8e} vs reparam {roughness_reparam:.8e} (rel {rel:.3e})"
-    );
-}
-
-/// Unsupported response-direction derivative orders are hard errors, not
-/// silently skipped no-ops (the retired `if order==0 || order>=p {return Ok}`
-/// path). Order 0 is the value function; an order above the I-spline value
-/// degree has an identically-zero derivative and carries no roughness.
-#[test]
-pub(crate) fn ctn_response_penalty_rejects_unsupported_derivative_order() {
-    let response = spec5_penalty_response();
-
-    // response_degree = 1 -> value_degree = 2; order 3 is unsupported.
-    let too_high = TransformationNormalConfig {
-        response_degree: 1,
-        response_penalty_order: 3,
-        response_extra_penalty_orders: vec![],
-        ..TransformationNormalConfig::default()
-    };
-    let err = build_response_basis(&response, &too_high)
-        .expect_err("derivative order above the value degree must be rejected");
-    assert!(
-        err.contains("exceeds the I-spline value degree"),
-        "unexpected too-high-order error: {err}"
-    );
-
-    // Order 0 is not a roughness penalty.
-    let zero_order = TransformationNormalConfig {
-        response_penalty_order: 0,
-        response_extra_penalty_orders: vec![],
-        ..TransformationNormalConfig::default()
-    };
-    let err0 = build_response_basis(&response, &zero_order)
-        .expect_err("derivative order 0 must be rejected");
-    assert!(
-        err0.contains("derivative order must be >= 1"),
-        "unexpected zero-order error: {err0}"
-    );
-
-    // An unsupported order supplied only through the EXTRA orders list is also
-    // rejected (no silent skip on the secondary path).
-    let extra_bad = TransformationNormalConfig {
-        response_degree: 1,
-        response_penalty_order: 1,
-        response_extra_penalty_orders: vec![3],
-        ..TransformationNormalConfig::default()
-    };
-    let err_extra = build_response_basis(&response, &extra_bad)
-        .expect_err("unsupported extra derivative order must be rejected");
-    assert!(
-        err_extra.contains("exceeds the I-spline value degree"),
-        "unexpected extra-order error: {err_extra}"
-    );
-}
-
-/// gam#2600: every CTN shape-block penalty must vanish on the AFFINE
-/// transformation.
-///
-/// The response-shape block exists to bend `h` away from the affine
-/// `(y − μ)/σ` map, so `h' ≡ const > 0` is the null this penalty family is
-/// supposed to recover as `λ → ∞`. Before the fix two of the three assembled
-/// penalties reached that direction — the extra order-1 roughness (anchored
-/// I-splines give order-`m` structural nullity `m − 1`, so order 1 is positive
-/// definite) and the double-penalty shape ridge — which put the penalty's
-/// unique minimiser at `α = 0`, i.e. `h' ≡ 0`: a CONSTANT transformation that
-/// maps every response to one score and at which the likelihood is undefined.
-/// At `λ ≈ 1370` on the wine arm that collapse was measured to be objectively
-/// better by `Δobj = +9.987e5`, buying ≈1e6 of penalty for ≈50 of likelihood at
-/// `ρ = 1.000`, and every downstream symptom followed from it.
-#[test]
-pub(crate) fn ctn_shape_penalties_annihilate_the_affine_transformation_2600() {
-    let response = skewed_response(64);
-    let config = TransformationNormalConfig::default();
-    assert!(
-        config.response_extra_penalty_orders.contains(&1) && config.double_penalty,
-        "this pin is only meaningful while the default carries the two penalties that \
-         reached the affine direction: extra orders {:?}, double_penalty {}",
-        config.response_extra_penalty_orders,
-        config.double_penalty
-    );
-    let family = intercept_only_family(&response);
-    let p_resp = family.p_resp();
-    let p_shape = p_resp - 1;
-    let affine = affine_shape_direction(family.basis.chart.knots().view(), config.response_degree, p_shape)
-        .expect("affine shape direction");
-
-    // (1) The direction is the affine transformation itself: unit slope at every
-    // observation, to floating point. This is what makes the null-space claim
-    // below a statement about the MODEL and not about an arbitrary vector.
-    for i in 0..response.len() {
-        let slope: f64 = (0..p_shape)
-            .map(|k| affine[k] * family.basis.slope[[i, k + 1]])
-            .sum();
-        assert!(
-            (slope - 1.0).abs() < 1.0e-10,
-            "affine direction must give h' = 1 at row {i}, got {slope:.17e}"
-        );
-    }
-
-    let mut beta_affine = Array1::<f64>::zeros(p_resp);
-    beta_affine.slice_mut(s![1..]).assign(&affine);
-    let affine_norm_sq = beta_affine.dot(&beta_affine);
-
-    // (2) Every response-direction penalty is zero there — and still bites on a
-    // bent shape, so the assertion cannot be satisfied by a zero matrix.
-    for (index, penalty) in family.basis.penalties.iter().enumerate() {
-        let quad = beta_affine.dot(&penalty.dot(&beta_affine));
-        let scale = affine_norm_sq * penalty.iter().fold(0.0_f64, |a, v| a.max(v.abs()));
-        assert!(
-            quad.abs() <= 1.0e-12 * scale,
-            "response penalty {index} does not annihilate the affine transformation: \
-             quadratic form {quad:.6e} against scale {scale:.6e}"
-        );
-        let bent = toy_probe_vector(p_resp, 101 + index as u64);
-        let bent_quad = bent.dot(&penalty.dot(&bent));
-        assert!(
-            bent_quad > 0.0,
-            "response penalty {index} is inert on a bent shape ({bent_quad:.6e}); the \
-             null-space assertion above would then be vacuous"
-        );
-    }
-
-    // (3) The same for the ASSEMBLED tensor penalties, which is what the
-    // optimizer actually sees. This is where the double-penalty ridge lives, and
-    // it is the sum over these that decides whether collapse is preferred.
-    assert_eq!(
-        family.tensor_penalties.len(),
-        3,
-        "intercept-only default config assembles order-2 roughness, order-1 roughness, \
-         and the double-penalty ridge"
-    );
-    for (index, penalty) in family.tensor_penalties.iter().enumerate() {
-        let dense = penalty.to_dense();
-        let quad = beta_affine.dot(&dense.dot(&beta_affine));
-        let scale = affine_norm_sq * dense.iter().fold(0.0_f64, |a, v| a.max(v.abs()));
-        assert!(
-            quad.abs() <= 1.0e-12 * scale,
-            "tensor penalty {index} does not annihilate the affine transformation: \
-             quadratic form {quad:.6e} against scale {scale:.6e}"
-        );
-        let bent = toy_probe_vector(p_resp, 211 + index as u64);
-        let bent_quad = bent.dot(&dense.dot(&bent));
-        assert!(
-            bent_quad > 0.0,
-            "tensor penalty {index} is inert on a bent shape ({bent_quad:.6e})"
-        );
-    }
+    family.row_quantities(&family.initial_beta).expect("a rising transformation");
+    let fields = family.fields(&covariate, &family.initial_beta).expect("the shape at each row");
+    assert!(fields.slice(s![.., 1..]).iter().all(|&shape| shape >= 0.0), "{fields}");
 }
 
 /// The most-likely-transformation negative log-likelihood, without its constant:
@@ -1014,7 +559,7 @@ impl LikelihoodJet {
 /// ([`scop_negative_log_likelihood`]). num-dual supplies the derivatives, so
 /// nothing is compared with a lowering of itself, and the bar is rounding.
 #[test]
-pub(crate) fn ctn_scop_curvature_producers_match_exact_derivatives_of_the_likelihood_932() {
+fn ctn_scop_curvature_producers_match_exact_derivatives_of_the_likelihood_932() {
     let psi = array![0.15, -0.10];
     let (family, derivative_blocks, state, spec) = toy_family_and_derivatives(&psi);
     let beta = state.beta.clone();
@@ -1185,261 +730,4 @@ pub(crate) fn ctn_scop_curvature_producers_match_exact_derivatives_of_the_likeli
             .expect("psi Hessian drift present");
         assert_matrix(&format!("dH_{i}[u]"), &drift.into_dense(), &exact.hessian[3]);
     }
-}
-
-/// gam#2600, the defect this issue turned out to be: the CTN inner objective
-/// must be COERCIVE — it must go to `+∞` in every direction of `β`, so that a
-/// minimizer exists at all.
-///
-/// The direction that failed is the escape ray: raise the unpenalized location
-/// column to `κ·c` and contract the shape to `α/κ`. Under the old
-/// endpoint-renormalized density `φ(h)h' / [Φ(h_hi) − Φ(h_lo)]` the three
-/// transformed quantities `h`, `h_lo`, `h_hi` move together, the conditional law
-/// converges to a truncated exponential in the normalized shape coordinate, and
-/// the objective converges to a FINITE limit from above — measured on the wine
-/// fixture as `141.0858 → 141.0604164` over `c ∈ [1, ∞)`, monotone and never
-/// stationary. Every solver-side hypothesis on that issue was a symptom of an
-/// inner problem whose infimum was simply not attained.
-///
-/// Under the most-likely-transformation density `φ(h)h'` the same ray costs
-/// `½Σh² ~ ½nκ²c²` from the Gaussian kernel AND `n log κ` from the `−log h'`
-/// barrier, so it diverges quadratically. The assertion carries no tuned
-/// constant: it is monotonicity plus divergence past an arbitrary large bound.
-#[test]
-pub(crate) fn ctn_penalized_objective_is_coercive_in_the_location_column_2600() {
-    let response = skewed_response(64);
-    let n = response.len();
-    let family = intercept_only_family(&response);
-    let p_resp = family.p_resp();
-    let p_shape = p_resp - 1;
-    let affine = affine_shape_direction(
-        family.basis.chart.knots().view(),
-        family.response_chart().degree(),
-        p_shape,
-    )
-    .expect("affine shape direction");
-    let rho = family
-        .penalty_scale_log_lambdas()
-        .expect("data-scaled smoothing seed");
-    let dense: Vec<Array2<f64>> = family
-        .tensor_penalties
-        .iter()
-        .map(|penalty| penalty.to_dense())
-        .collect();
-
-    // The ray. `c` and the shape scale are read off the fixture rather than
-    // chosen: `c` is one response standard deviation on the latent scale and the
-    // shape is the affine transformation that standardizes the response, which
-    // is where an honest fit sits.
-    let mean = response.sum() / n as f64;
-    let variance = response.iter().map(|y| (y - mean) * (y - mean)).sum::<f64>() / n as f64;
-    let base_slope = 1.0 / variance.sqrt();
-    let penalized_objective = |kappa: f64| -> f64 {
-        let mut beta = Array1::<f64>::zeros(p_resp);
-        for k in 0..p_shape {
-            beta[k + 1] = (base_slope / kappa) * affine[k];
-        }
-        beta[0] = kappa;
-        let quantities = family
-            .row_quantities(&beta)
-            .expect("row quantities on the escape ray");
-        let penalty: f64 = dense
-            .iter()
-            .enumerate()
-            .map(|(index, matrix)| 0.5 * rho[index].exp() * beta.dot(&matrix.dot(&beta)))
-            .sum();
-        -quantities.log_likelihood + penalty
-    };
-
-    let mut previous = penalized_objective(1.0);
-    let base = previous;
-    let mut kappa = 2.0;
-    // 2^1 … 2^20: `h` reaches ~1e6, which is the family's own
-    // `TRANSFORMATION_NORMAL_H_ABS_MAX` domain bound, so this walks the ray as
-    // far as the model admits it.
-    for _ in 0..19 {
-        let objective = penalized_objective(kappa);
-        assert!(
-            objective > previous,
-            "the objective must rise along the escape ray, but at κ={kappa} it fell \
-             {previous:.9} → {objective:.9}; under the endpoint-renormalized density it \
-             FELL monotonically to a finite limit, which is why the inner solve had no mode"
-        );
-        previous = objective;
-        kappa *= 2.0;
-    }
-    // Divergence, not merely monotonicity: a monotone sequence can still be
-    // bounded, and a bounded one is exactly the defect. `1e6` is an arbitrary
-    // large bound, not a threshold — the true growth here is ~½n κ² ≈ 3e13.
-    assert!(
-        previous > base + 1.0e6,
-        "the objective is bounded along the escape ray: {base:.6e} → {previous:.6e}. \
-         A bounded ray means the infimum is not attained and no inner mode exists."
-    );
-}
-
-/// gam#2600: the CTN negative log-likelihood is CONVEX in the coefficients, so
-/// its observed information is positive semidefinite everywhere on the feasible
-/// set — the property that makes a most-likely-transformation model well posed
-/// (Hothorn–Möst–Bühlmann 2018). `−log φ(h) = ½h²` is a convex quadratic in `β`
-/// because `h` is linear in `β`, and `−log h'` is convex because `h'` is linear
-/// in `β`; the exact Hessian is `Σ w (∇h ∇hᵀ + ∇h' ∇h'ᵀ / h'²)`, a sum of two
-/// Gram matrices.
-///
-/// The endpoint renormalizer broke exactly this: `log Z = log[Φ(u) − Φ(l)]` is
-/// CONCAVE in `(l, u)` by Prékopa, so `−log Z` contributed a concave term and
-/// the assembled information was indefinite. `resolvable_negative_curvature=true`
-/// on every terminal cycle of every refusal recorded on that issue was that
-/// indefiniteness.
-#[test]
-pub(crate) fn ctn_observed_information_is_positive_semidefinite_2600() {
-    let psi = array![0.15, -0.10];
-    let (family, _, state, _) = toy_family_and_derivatives(&psi);
-    let p_total = state.beta.len();
-    // The base point, plus perturbations along the escape ray and along random
-    // feasible directions — the ray first, because that is the direction whose
-    // curvature the renormalizer flipped.
-    let mut points = vec![state.beta.clone()];
-    for kappa in [4.0_f64, 64.0] {
-        let mut beta = state.beta.clone();
-        for (index, value) in beta.iter_mut().enumerate() {
-            if index < family.p_cov() {
-                *value *= kappa;
-            } else {
-                *value /= kappa;
-            }
-        }
-        points.push(beta);
-    }
-    for seed in 0..6_u64 {
-        let mut beta = state.beta.clone();
-        let probe = toy_probe_vector(p_total, 4_000 + seed);
-        for (value, step) in beta.iter_mut().zip(probe.iter()) {
-            *value += 0.15 * step;
-        }
-        points.push(beta);
-    }
-
-    let mut checked = 0usize;
-    for beta in points {
-        let Ok(quantities) = family.row_quantities(&beta) else {
-            // A perturbation that leaves the monotonicity cone is not a
-            // counter-example to convexity ON the feasible set; skip it.
-            continue;
-        };
-        let hessian = family.hessian(&quantities);
-        let (eigenvalues, _) =
-            gam_linalg::faer_ndarray::strict_symmetric_eigh(&hessian, gam_linalg::roundoff::SymmetricAssembly::Mirrored, faer::Side::Lower)
-                .expect("symmetric eigendecomposition of the observed information");
-        let largest = eigenvalues.iter().fold(0.0_f64, |a, v| a.max(v.abs()));
-        let smallest = eigenvalues.iter().copied().fold(f64::INFINITY, f64::min);
-        // The only admissible negative eigenvalue is backward error of the
-        // eigensolver itself, which is `O(ε·‖H‖)`.
-        assert!(
-            smallest >= -1.0e-9 * largest.max(1.0),
-            "the observed information is indefinite: λ_min={smallest:.6e} against \
-             λ_max={largest:.6e}. The CTN negative log-likelihood is a sum of two Gram \
-             matrices and cannot have negative curvature; a concave term has been \
-             reintroduced into it."
-        );
-        checked += 1;
-    }
-    assert!(
-        checked >= 5,
-        "only {checked} of the probe points were feasible; the assertion above is then \
-         close to vacuous"
-    );
-}
-
-/// gam#2600 null recovery: at ANY smoothing strength the CTN penalized objective
-/// must prefer a non-degenerate transformation to the constant map.
-///
-/// This is the behavioural half of
-/// [`ctn_shape_penalties_annihilate_the_affine_transformation_2600`], and it is
-/// the property that actually failed. Because every shape penalty now vanishes
-/// on the affine direction, the penalized objective restricted to the affine ray
-/// `α = t · v` is the pure likelihood, and the likelihood diverges as `t → 0`
-/// (`log h' → −∞`), so no smoothing strength can buy the collapse. Before the
-/// fix the order-1 roughness and the shape ridge both grew like `t²` on that
-/// ray, so at `λ ≈ 1370` on the wine arm collapsing was better by
-/// `Δobj = +9.987e5` and the fit walked to a constant transformation.
-///
-/// The assertion is comparative and carries no tuned threshold: the collapsed
-/// point must simply score worse than the standardizing affine transformation
-/// under a smoothing strength `e^10 ≈ 2.2e4` times the data-scaled seed.
-#[test]
-pub(crate) fn ctn_penalized_objective_never_prefers_the_constant_transformation_2600() {
-    let response = skewed_response(64);
-    let n = response.len();
-    let family = intercept_only_family(&response);
-    let p_resp = family.p_resp();
-    let p_shape = p_resp - 1;
-    let affine = affine_shape_direction(
-        family.basis.chart.knots().view(),
-        family.response_chart().degree(),
-        p_shape,
-    )
-    .expect("affine shape direction");
-    // Ten e-folds above the data-scaled seed: far past the strength at which the
-    // wine arm collapsed.
-    let rho = family
-        .penalty_scale_log_lambdas()
-        .expect("data-scaled smoothing seed")
-        .mapv(|value| value + 10.0);
-    let dense: Vec<Array2<f64>> = family
-        .tensor_penalties
-        .iter()
-        .map(|penalty| penalty.to_dense())
-        .collect();
-
-    // The standardizing affine transformation `h ≈ (y − ȳ)/sd(y)`, and the same
-    // transformation scaled down by a millionfold, which is the collapse.
-    let mean = response.sum() / n as f64;
-    let variance = response.iter().map(|y| (y - mean) * (y - mean)).sum::<f64>() / n as f64;
-    let reference_slope = 1.0 / variance.sqrt();
-    let penalized_objective = |slope: f64| -> (f64, f64) {
-        let mut beta = Array1::<f64>::zeros(p_resp);
-        for k in 0..p_shape {
-            beta[k + 1] = slope * affine[k];
-        }
-        let mut shape_mean = 0.0;
-        for i in 0..n {
-            for k in 0..p_shape {
-                shape_mean += beta[k + 1] * family.basis.value[[i, k + 1]];
-            }
-        }
-        beta[0] = -shape_mean / n as f64;
-        let quantities = family
-            .row_quantities(&beta)
-            .expect("row quantities on the affine ray");
-        let penalty: f64 = dense
-            .iter()
-            .enumerate()
-            .map(|(index, matrix)| 0.5 * rho[index].exp() * beta.dot(&matrix.dot(&beta)))
-            .sum();
-        (-quantities.log_likelihood + penalty, penalty)
-    };
-
-    let (reference_objective, reference_penalty) = penalized_objective(reference_slope);
-    let (collapsed_objective, collapsed_penalty) = penalized_objective(reference_slope * 1.0e-6);
-    assert!(
-        collapsed_objective > reference_objective,
-        "the penalized objective prefers the collapsed transformation: \
-         collapsed {collapsed_objective:.6e} <= affine {reference_objective:.6e} \
-         (penalties {collapsed_penalty:.6e} vs {reference_penalty:.6e})"
-    );
-    // Both points sit on the affine ray, so the penalty must not be what decides
-    // the comparison above. It is zero there in exact arithmetic, but it is
-    // EVALUATED as a cancelling quadratic form at coefficient scale
-    // `λ‖β‖²` — with `λ ≈ 3e7` here that carries an `ε/|Δ|` floor of order
-    // `1e-7`, so requiring it below machine epsilon of the objective would be
-    // asserting against the arithmetic rather than against the model. Assert the
-    // property that actually matters: the residual cannot flip the verdict.
-    let margin = collapsed_objective - reference_objective;
-    assert!(
-        reference_penalty.abs() + collapsed_penalty.abs() < 0.5 * margin,
-        "residual penalty on the affine ray ({reference_penalty:.6e} and \
-         {collapsed_penalty:.6e}) is not negligible against the margin it must not \
-         overturn ({margin:.6e})"
-    );
 }

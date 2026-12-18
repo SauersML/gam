@@ -298,8 +298,8 @@ impl OuterObjective for TwoModes {
         Ok(())
     }
 
-    fn owns_terminal_coefficient_mode(&self) -> bool {
-        self.owns_its_mode
+    fn terminal_eval_order(&self) -> Option<OuterEvalOrder> {
+        self.owns_its_mode.then_some(OuterEvalOrder::ValueAndGradient)
     }
 
     fn reset(&mut self) {

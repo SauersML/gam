@@ -2,32 +2,27 @@
 //! is [`exact_joint_fit`].
 
 use super::*;
-use crate::face_model::onto_bounds;
+use crate::face_model::{onto_bounds, rows_on_their_bound};
 
 mod exact_joint_fit;
 
 use exact_joint_fit::fit_exact_joint;
 
-/// The constraint face at `beta`: independent rows spanning every row tight there to the
-/// solver's own feasibility contract, so two paths to one point record one face.
+/// The first row of each independent direction among the rows on their bound at `beta`, so that two
+/// paths to one point record one face. The steps pin rows by the same rule: a row called tight at
+/// any larger distance would take from the criterion a direction in which the mode is free.
 fn tight_face(
     constraints: &ConstraintSet,
     beta: &Array1<f64>,
 ) -> Result<Option<ActiveLinearConstraintBlock>, CustomFamilyError> {
-    let rows = gam_solve::active_set::independent_tight_rows(
-        constraints,
-        beta.view(),
-        gam_solve::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL,
-    )
-    .map_err(|error| {
-        CustomFamilyError::trial_point(format!("reducing the tight constraint face: {error}"))
-    })?;
-    if rows.is_empty() {
+    let (tight, rows) = rows_on_their_bound(constraints, beta)?;
+    let kept = gam_solve::active_set::independent_row_positions(rows.view());
+    if kept.is_empty() {
         return Ok(None);
     }
     Ok(Some(ActiveLinearConstraintBlock {
-        a: constraints.gather_rows(&rows)?.a,
-        sources: Some(rows),
+        a: rows.select(ndarray::Axis(0), &kept),
+        sources: Some(kept.iter().map(|&place| tight[place]).collect()),
     }))
 }
 
@@ -47,6 +42,31 @@ mod accepted_face_tests {
         );
         let face = tight_face(&constraints, &Array1::zeros(2)).expect("canonical face");
         assert_eq!(face.expect("two walls meet here").a, array![[1.0, 0.0], [0.0, 1.0]]);
+    }
+
+    /// A mode 5e-9 inside a bound is free, and one that a rounding separates from it is not.
+    #[test]
+    fn a_mode_beside_a_wall_is_not_on_it() {
+        let wall = ConstraintSet::Dense(
+            LinearInequalityConstraints::new(array![[1.0, 0.0]], array![1.0]).expect("one wall"),
+        );
+        let face = |first: f64| tight_face(&wall, &array![first, 3.0]).expect("a face");
+        assert!(face(1.0 + 5e-9).is_none());
+        assert_eq!(face(1.0 + f64::EPSILON).expect("on the wall").sources, Some(vec![0]));
+    }
+
+    /// A cone numbers its rows slot by slot, and each slot has a face of its own.
+    #[test]
+    fn a_cone_has_the_tight_rows_of_every_slot() {
+        let psi = Arc::new(array![[1.0, 0.0], [0.0, 1.0], [2.0, 0.0]]);
+        let cone = gam_problem::KhatriRaoConeConstraints::new(psi, vec![1, 2], 3).expect("a cone");
+        let cone = ConstraintSet::KhatriRaoCone(cone);
+        let rows = |beta: Array1<f64>| {
+            tight_face(&cone, &beta).expect("a face").and_then(|face| face.sources)
+        };
+        assert_eq!(rows(Array1::zeros(6)), Some(vec![0, 1, 3, 4]));
+        assert_eq!(rows(array![0.0, 0.0, 1.0, 0.0, 1.0, 1.0]), Some(vec![1]));
+        assert_eq!(rows(Array1::ones(6)), None);
     }
 
     /// The face numbers its rows through every constrained block, the order in which the

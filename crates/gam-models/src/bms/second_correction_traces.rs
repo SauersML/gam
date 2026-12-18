@@ -9,11 +9,9 @@
 //! row's third and fourth primary derivatives, `G_i = J_i·F·Fᵀ·J_iᵀ` and
 //! `d_i = J_i·d`. Per row, `t_i = T3_i[G_i, ·]` is the third-order trace
 //! gradient, and `N_i = T4_i[G_i, ·, ·]`; every pair is then
-//! `t_i·u_i + d_a,iᵀ·N_i·d_b,i`. A flexible row sums `N_i = Σ_c T4_i[f_c, f_c, ·, ·]`
-//! over the projected factor columns `f_c = J_i·F·e_c`. `N_i` depends on `F` only
-//! through `G_i`, so a factor wider than the row's `r` primaries is replaced by the
-//! `r` columns `√λ_k·v_k` of `G_i`'s eigenpairs. Forming the drifts instead takes
-//! two fourth contractions and one third per row and pair.
+//! `t_i·u_i + d_a,iᵀ·N_i·d_b,i`. A row gives both from `G_i` alone, at a cost that
+//! does not depend on the factor's rank. Forming the drifts instead takes two
+//! fourth contractions and one third per row and pair.
 //!
 //! A block of rows projects `F` and the directions with one matrix product per
 //! surface. The third-order part needs no projection of the `u`: with
@@ -78,12 +76,13 @@ impl BernoulliMarginalSlopeFamily {
             return Ok(Array1::zeros(pairs.len()));
         }
         let m = directions.ncols();
-        // A flexible row costs one fourth contraction per column of its gram's root, so the
-        // fold declares that work and its leaves fan across the pool even at a few hundred
-        // rows. The tree is a function of the row count and that column count alone.
+        // A row costs a table for each node of its law and a few products of its primaries'
+        // matrices, so the fold declares its width as the work and its leaves fan across the
+        // pool even at a few hundred rows. The tree is a function of the row count and that
+        // width alone.
         let traces = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold_by_work(
             n,
-            rank.min(primary.total),
+            primary.total,
             |rows| -> Result<(Array1<f64>, Array2<f64>), String> {
                 // Each block runs on a Rayon worker: keep the row kernels' own
                 // parallelism sequential so they do not re-fan the pool.
@@ -141,11 +140,8 @@ impl BernoulliMarginalSlopeFamily {
         let r = cache.primary.total;
         let gram = Self::row_primary_gram_from_projection(r, rank, image);
         if self.effective_flex_active(block_states)? {
-            let own_root =
-                if rank > r { Some(Self::row_primary_gram_root(r, &gram)?) } else { None };
-            let (root, columns) = own_root.as_deref().map_or((image, rank), |root| (root, r));
             return self.with_flex_row(row, block_states, cache, FOURTH_DEGREE, |lowered| {
-                (lowered.third_trace(&gram), lowered.fourth_trace(root, columns))
+                lowered.traces(&gram)
             });
         }
         let thirds = self.surface_thirds(row, block_states, cache)?;
@@ -186,31 +182,6 @@ impl BernoulliMarginalSlopeFamily {
             }
         }
         Ok(images)
-    }
-
-    /// A root `R` of the row gram, `R·Rᵀ = G`, row-major `r × r`: column `k` is
-    /// `√λ_k·v_k` over the gram's eigenpairs. The gram is
-    /// PSD by construction, so a negative eigenvalue is eigensolver rounding and
-    /// its root is taken at zero, as in `penalty_subspace_trace_factor`.
-    fn row_primary_gram_root(r: usize, gram: &[f64]) -> Result<Vec<f64>, String> {
-        let symmetric = Array2::from_shape_fn((r, r), |(a, b)| gram[a * r + b]);
-        let (values, vectors) =
-            gam_linalg::faer_ndarray::FaerEigh::eigh(&symmetric, faer::Side::Lower).map_err(
-                |error| {
-                    format!(
-                        "bernoulli marginal-slope second correction traces: row gram \
-                         eigendecomposition failed: {error}"
-                    )
-                },
-            )?;
-        let mut root = vec![0.0; r * r];
-        for (column, &value) in values.iter().enumerate() {
-            let scale = value.max(0.0).sqrt();
-            for axis in 0..r {
-                root[axis * r + column] = vectors[[axis, column]] * scale;
-            }
-        }
-        Ok(root)
     }
 }
 

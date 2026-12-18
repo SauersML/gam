@@ -21,7 +21,7 @@ use crate::survival::construction::{
     SavedSurvivalTimeBasis, SurvivalBaselineConfig, SurvivalLikelihoodMode,
     parse_survival_baseline_config, survival_baseline_targetname, survival_likelihood_modename,
 };
-use crate::survival::lognormal_kernel::{FrailtyScale, FrailtySpec};
+use crate::survival::lognormal_kernel::FrailtySpec;
 use crate::survival::marginal_slope::SurvivalMarginalSlopeFitResult;
 use crate::survival::predict::apply_inverse_link_state_to_fit_result;
 use crate::survival::location_scale::{ResidualDistribution, residual_distribution_from_inverse_link};
@@ -604,7 +604,7 @@ pub(crate) fn payload_for_bernoulli_marginal_slope(
     let family = FittedFamily::MarginalSlope {
         likelihood: inverse_link_to_binomial_spec(&base_link).map_err(|e| e.to_string())?,
         base_link: base_link.clone(),
-        frailty,
+        frailty: frailty.as_fitted(result.gaussian_frailty_sd),
     };
     let label = "bernoulli-marginal-slope";
     let mut payload = new_payload(formula, family, label, result.fit, dataset, fit_config);
@@ -779,7 +779,7 @@ pub(crate) fn payload_for_survival_marginal_slope(
         royston_parmar(
             SurvivalLikelihoodMode::MarginalSlope,
             Some(ResidualDistribution::Gaussian),
-            frailty,
+            frailty.as_fitted(result.gaussian_frailty_sd),
         ),
         ResponseFamily::RoystonParmar.name(),
         result.fit.clone(),
@@ -1048,8 +1048,7 @@ pub(crate) fn payload_for_survival_location_scale(
     Ok(payload)
 }
 
-/// The saved model of a latent survival fit. A frailty whose scale was learned is saved with the
-/// scale it learned.
+/// The saved model of a latent survival fit.
 pub(crate) fn payload_for_latent_survival(
     formula: String,
     dataset: &EncodedDataset,
@@ -1058,13 +1057,7 @@ pub(crate) fn payload_for_latent_survival(
     result: crate::survival::latent::LatentSurvivalTermFitResult,
     time_basis: SavedSurvivalTimeBasis,
 ) -> Result<FittedModelPayload, String> {
-    let frailty = match frailty {
-        FrailtySpec::HazardMultiplier { scale: FrailtyScale::Learned { .. }, loading } => {
-            let scale = FrailtyScale::Fixed { sigma: result.latent_sd };
-            FrailtySpec::HazardMultiplier { scale, loading }
-        }
-        known => known,
-    };
+    let frailty = frailty.as_fitted(Some(result.latent_sd));
     let terms = frozen(&result.resolvedspec, &result.design, "covariate")?;
     let mut payload = new_survival_payload(
         formula,

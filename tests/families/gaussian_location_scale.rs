@@ -4,13 +4,16 @@ use crate::common::{config, dataset, numbers, table};
 use gam::data::EncodedDataset;
 use gam::estimate::BlockRole;
 use gam::gamlss::GaussianLocationScaleFitResult;
+use gam::inference::formula_dsl::default_linkwiggle_formulaspec;
+use gam::inference::model::FittedModel;
+use gam::inference::model_payload_builders::payload_for_gaussian_location_scale;
 use gam::matrix::LinearOperator;
 use gam::smooth::build_term_collection_design;
 use gam::test_support::reference::{pearson, rmse};
 use gam::test_support::rng::TestRng;
-use gam::{FitConfig, FitRequest, FitResult, fit_from_formula, materialize};
+use gam::{FitConfig, FitRequest, FitResult, fit_from_formula, fit_model, materialize};
 use gam_inference::predict::gaussian_location_scale::GaussianLocationScalePredictor;
-use gam_inference::predict::{PredictInput, Predictor};
+use gam_inference::predict::{PredictInput, PredictOptions, Predictor, predict_table};
 use ndarray::{Array1, Array2, ArrayView2};
 use std::f64::consts::{PI, TAU};
 
@@ -136,6 +139,50 @@ fn gaussian_location_scale_predict_sigma_matches_fit_reconstruction() {
     let [_, expected] = curves(&fit, data.values.view());
     for (sigma, expected) in sigma.iter().zip(expected) {
         assert!((sigma.ln() - expected).abs() < 1e-10, "{sigma} for {}", expected.exp());
+    }
+}
+
+/// Only a request can ask for a warp of the mean. The loaded model and the fit each had their own
+/// way to the mean and to the floor of the scale, and the two did not agree (#3001).
+#[test]
+fn a_saved_model_with_a_warped_mean_predicts_the_mean_and_the_scale_of_its_fit_3001() {
+    let mut rng = TestRng::new(3001);
+    let [x, u, v] = [(); 3].map(|()| (0..120).map(|_| 2.0 * rng.unit() - 1.0).collect::<Vec<_>>());
+    let half: Vec<f64> = (0..120).map(|row| f64::from(row % 2)).collect();
+    let y: Vec<f64> = (0..120)
+        .map(|i| 2.0 + 0.7 * x[i] + 0.3 * half[i] + 0.4 * u[i] * v[i] + 0.2 * rng.normal())
+        .collect();
+    let data = dataset(&[("x", &x), ("half", &half), ("u", &u), ("v", &v), ("y", &y)]);
+    let terms = "s(x, bs=duchon, centers=4) + half + s(u, v, bs=duchon, centers=4)";
+    let (formula, settings) = (format!("y ~ {terms}"), settings(terms));
+    let request = materialize(&formula, &data, &settings).expect("a request").request;
+    let FitRequest::GaussianLocationScale(mut request) = request else {
+        panic!("another kind of fit");
+    };
+    request.wiggle = Some(default_linkwiggle_formulaspec());
+    let fit = match fit_model(FitRequest::GaussianLocationScale(request)).expect("a fit") {
+        FitResult::GaussianLocationScale(fit) => fit,
+        _ => panic!("another kind of fit"),
+    };
+    let states = &fit.fit.fit.block_states;
+    let mean = &states[0].eta + &states[2].eta;
+    let floor = fit.response_scale * fit.sigma_floor;
+    let sigma = states[1].eta.mapv(|eta| floor + eta.exp());
+    assert!(states[2].eta.iter().any(|warp| warp.abs() > 1e-6), "the mean is not warped");
+
+    let formula = format!("{formula} + linkwiggle()");
+    let payload = payload_for_gaussian_location_scale(formula, &data, &settings, fit);
+    let model = FittedModel::from_payload(payload.expect("a saved model"));
+    let file = serde_json::to_vec(&model).expect("a file");
+    let model: FittedModel = serde_json::from_slice(&file).expect("the loaded model");
+    let found = predict_table(&model, &data, &PredictOptions::default()).expect("a prediction");
+    for (name, expected) in [("mean_plugin", mean), ("noise_scale", sigma)] {
+        for (row, (found, expected)) in
+            found.column(name).expect("a column").iter().zip(&expected).enumerate()
+        {
+            let off = (found - expected).abs();
+            assert!(off <= 1e-12 * expected.abs(), "{name}, row {row}: {found}, not {expected}");
+        }
     }
 }
 

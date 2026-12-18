@@ -94,13 +94,14 @@ def test_a_term_spanning_the_constant_keeps_the_intercept(formula, with_intercep
 
 @pytest.mark.parametrize("formula", ["y ~ 0 + g", "y ~ 0 + g:h", "y ~ 0 + s(x)"])
 def test_pure_noise_recovers_only_the_constant(formula):
-    # Under a constant response every non-constant direction has a penalty
-    # REML can drive to the null. Freeing the level by stripping the term's
-    # penalties left unpenalized non-constant directions (the level contrasts
-    # of `g`, every cell of `g:h`, the slope of `s(x)`), so its excess edf over
-    # the constant was at least one in every replicate. A penalized fit's
-    # excess is random, with an atom at zero where REML puts every smoothing
-    # parameter on its rail: the null must be reachable.
+    # Every direction but the constant has a penalty that REML can drive to the null. When freeing
+    # the level took a term's penalties away, the contrasts of `g`, the cells of `g:h` or the slope
+    # of `s(x)` stayed free, and every fit had at least one degree of freedom too many. A penalized
+    # fit has none in about half of all tables or more.
+    #
+    # The search ends where it can gain no more than 1/(2n) in the criterion. Near the null `e`
+    # degrees of freedom cost e (1 - z^2) / 2, where the noise is z standard deviations along them,
+    # so about 1/n of one may be left.
     excess = []
     for seed in range(8):
         data = _factor_noise_data(seed)
@@ -108,7 +109,7 @@ def test_pure_noise_recovers_only_the_constant(formula):
         excess.append(float(model.summary().edf_total) - 1.0)
         fitted = _predict(model, data)
         assert abs(float(np.mean(fitted)) - float(np.mean(data["y"]))) < 1e-8
-    assert min(excess) < 1e-6, excess
+    assert sum(rest < 2.5 / len(data["y"]) for rest in excess) >= 4, excess
 
 
 def test_no_intercept_model_round_trips_through_save_and_load(tmp_path):

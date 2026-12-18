@@ -7,6 +7,7 @@ use gam_problem::{Coefficients, GlmLikelihoodSpec, LinearPredictor};
 use gam_terms::construction::ReparamResult;
 use ndarray::{ArcArray1, Array1, Array2, ArrayView1};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use super::{compute_observed_hessian_curvature_arrays, computeworkingweight_derivatives_from_eta};
@@ -26,7 +27,7 @@ pub enum PirlsCoordinateFrame {
     Original,
 }
 
-/// Firth bias-reduction diagnostics at convergence.
+/// The Jeffreys term `Φ` of a Firth fit at a state.
 #[derive(Debug, Clone, Default)]
 pub enum FirthDiagnostics {
     #[default]
@@ -35,6 +36,9 @@ pub enum FirthDiagnostics {
         jeffreys_logdet: f64,
         /// `∂Φ/∂η`, row by row.
         eta_score: Array1<f64>,
+        /// `HΦ = ∇²Φ` in the coordinates of the solve. The state's Hessian is `XᵀWX + S` without
+        /// it, because the outer Laplace layer reads the two separately.
+        hessian: Array2<f64>,
     },
 }
 
@@ -47,6 +51,35 @@ impl FirthDiagnostics {
                 jeffreys_logdet, ..
             } => Some(*jeffreys_logdet),
         }
+    }
+
+    /// `HΦ`.
+    #[inline]
+    pub(crate) fn hessian(&self) -> Option<&Array2<f64>> {
+        match self {
+            Self::Inactive => None,
+            Self::Active { hessian, .. } => Some(hessian),
+        }
+    }
+
+    /// `penalized − HΦ` for a `penalized` that is `XᵀWX + S`, damped or not: the curvature of what
+    /// the solve minimizes, `−ℓ − Φ + ½βᵀSβ`. A step or a decrement from `penalized` alone would be
+    /// Newton's for another objective (#2273). Borrows where there is nothing to take off.
+    pub(crate) fn objective_curvature<'h>(
+        &self,
+        penalized: &'h Array2<f64>,
+    ) -> Result<Cow<'h, Array2<f64>>, EstimationError> {
+        let Some(jeffreys) = self.hessian() else {
+            return Ok(Cow::Borrowed(penalized));
+        };
+        let mut curvature = penalized - jeffreys;
+        gam_linalg::matrix::symmetrize_in_place(&mut curvature);
+        if !curvature.iter().all(|value| value.is_finite()) {
+            crate::bail_invalid_estim!(
+                "the curvature of the penalized objective with its Jeffreys term is not finite"
+            );
+        }
+        Ok(Cow::Owned(curvature))
     }
 }
 

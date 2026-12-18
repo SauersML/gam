@@ -201,9 +201,6 @@ fn solve_once(
         }
         None => (None, Vec::new()),
     };
-    let (baseline_offset_residuals, baseline_offset_curvatures) = family
-        .offset_channel_geometry(block_states)
-        .map_err(FitFailure::invariant)?;
     let fitted_exit_index = (0..n)
         .map(|row| family.row_dynamic_q_values(row, block_states).map(|q| q.q1))
         .collect::<Result<Vec<f64>, String>>()
@@ -267,8 +264,6 @@ fn solve_once(
         gaussian_frailty_sd,
         baseline_config,
         baseline_slope,
-        baseline_offset_residuals,
-        baseline_offset_curvatures,
         fitted_exit_index: Array1::from_vec(fitted_exit_index),
         z_normalization: latent.score_maps[0],
         latent_measure: latent.calibration.primary_measure().clone(),
@@ -279,7 +274,6 @@ fn solve_once(
         latent_conditioning_reproducible,
         score_covariance: latent.covariance.pooled_covariance().to_dense(),
         joint_latent_law: latent.joint,
-        time_block_penalties_len: spec.time_block.penalties.len(),
         time_wiggle_degree: spec.timewiggle_block.as_ref().map(|wiggle| wiggle.degree),
         time_wiggle_knots: spec.timewiggle_block.map(|wiggle| wiggle.knots),
         time_wiggle_ncols,
