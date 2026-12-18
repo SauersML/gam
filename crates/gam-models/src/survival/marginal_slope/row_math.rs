@@ -472,6 +472,7 @@ pub fn survival_marginal_slope_vector_neglog(
 #[cfg(test)]
 mod vector_hand_oracle_tests {
     use super::*;
+    use crate::probability::signed_probit_logcdf_and_mills_ratio;
 
     /// Derivatives of neglog(x) = -log(x): [-1/x, 1/x², -2/x³, 6/x⁴].
     #[inline]
@@ -1872,6 +1873,7 @@ pub(crate) fn row_primary_closed_form(
 #[cfg(test)]
 mod test_support {
     use super::*;
+    use crate::probability::signed_probit_logcdf_and_mills_ratio;
 
     /// Historical hand-expanded K=1 V/G/H schedule, retained only as an
     /// independent strongest-hand test and performance witness for the generated

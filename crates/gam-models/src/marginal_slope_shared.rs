@@ -142,7 +142,7 @@ fn apply_feasible_step_boundary_backoff(limit: &gam_problem::ContractFeasibleSte
 /// top of a family-specific non-σ row pass. The skeleton lives once in
 /// `MarginalSlopeExactNewtonPsiWorkspace`; each family supplies only the
 /// resolved per-call operations here, holding its own block states, specs,
-/// derivative blocks, cache and outer-subsample options internally.
+/// derivative blocks and cache internally.
 ///
 /// Implementors own all workspace state, so every hook takes only the ψ index /
 /// pair / direction. The two genuine per-family policy differences in the

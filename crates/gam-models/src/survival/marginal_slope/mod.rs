@@ -41,8 +41,6 @@ pub(crate) use crate::bms::{
     unary_derivatives_neglog_phi, unary_derivatives_sqrt,
 };
 
-pub(crate) use crate::index_quadrature as exact_kernel;
-
 pub(crate) use crate::survival::lognormal_kernel::{FrailtyScale, FrailtySpec};
 
 pub use crate::survival::location_scale::SurvivalCovariateTermBlockTemplate;
@@ -76,8 +74,6 @@ pub(crate) use crate::wiggle::monotone_wiggle_basis_with_derivative_order;
 pub(crate) use gam_linalg::matrix::{DesignMatrix, LinearOperator, SymmetricMatrix};
 
 pub(crate) use gam_solve::pirls::LinearInequalityConstraints;
-
-pub(crate) use crate::probability::signed_probit_logcdf_and_mills_ratio;
 
 pub(crate) use crate::fit_orchestration::drivers::{
     ExactJointEvaluation, ExactJointHyperSetup, ExactJointRefusal,
