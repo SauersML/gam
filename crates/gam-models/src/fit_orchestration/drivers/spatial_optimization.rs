@@ -131,27 +131,6 @@ fn try_exact_joint_spatial_length_scale_optimization(
         .validate()
         .map_err(EstimationError::InvalidInput)?;
 
-    if try_build_spatial_log_kappa_hyper_dirs(data, resolvedspec, &best.design, spatial_terms)?
-        .is_none()
-    {
-        if !constant_curvature_term_indices(resolvedspec).is_empty() {
-            log::debug!(
-                "[#1464-trace] try_exact_joint RETURNED None (hyper_dirs unavailable); \
-                 κ̂ comes from a NON-joint path"
-            );
-        }
-        return Err(EstimationError::RemlOptimizationFailed(
-            "spatial kappa optimization is unavailable for one or more eligible spatial terms"
-                .to_string(),
-        ));
-    }
-    if !constant_curvature_term_indices(resolvedspec).is_empty() {
-        log::debug!(
-            "[#1464-trace] try_exact_joint ENTERED for {} spatial term(s); CC present",
-            spatial_terms.len()
-        );
-    }
-
     let ExactJointSpatialSeed {
         kind,
         family: searched_family,
@@ -161,7 +140,6 @@ fn try_exact_joint_spatial_length_scale_optimization(
         lower,
         upper,
     } = exact_joint_spatial_seed(data, resolvedspec, best, &family, spatial_terms)?;
-    let has_constant_curvature_term = !constant_curvature_term_indices(resolvedspec).is_empty();
 
     // ───────────────────────────────────────────────────────────────────────
     //  Both coordinate kinds drive the SAME exact joint optimizer
@@ -282,25 +260,6 @@ fn try_exact_joint_spatial_length_scale_optimization(
     })?;
     let log_kappa_star =
         SpatialLogKappaCoords::from_theta_tail_with_dims(&theta_star, rho_dim, dims_per_term);
-    // #1464 diagnostic (ban-clean): the joint solver's CONVERGED ψ-tail κ for each
-    // CC term — the value BEFORE any spec write-back / freeze / readback. If this
-    // is negative for the hyperbolic dataset but `get_constant_curvature_kappa`
-    // later returns +1.08, the railing is a POST-SOLVE clamp/readback, not the
-    // optimiser. If this is itself +1.08, the joint solver railed past the pin.
-    if has_constant_curvature_term {
-        let star = log_kappa_star.as_array();
-        let dims = log_kappa_star.dims_per_term();
-        for (slot, &term_idx) in spatial_terms.iter().enumerate() {
-            if constant_curvature_term_spec(resolvedspec, term_idx).is_some() {
-                let off: usize = dims[..slot].iter().sum();
-                log::debug!(
-                    "[#1464-trace] term {term_idx}: joint solver CONVERGED ψ-tail κ = {} \
-                     (this is the optimised candidate; joint_final_value={joint_final_value})",
-                    star[off]
-                );
-            }
-        }
-    }
     let optimized_spec = log_kappa_star.apply_tospec(resolvedspec, spatial_terms)?;
     let optimized = fit_term_collection_forspecwith_heuristic_log_lambdas(
         data,
@@ -623,22 +582,18 @@ struct SpatialJointContext<'d> {
     evaluator: gam_solve::estimate::ExternalJointHyperEvaluator<'d>,
 }
 
-/// Give the value and derivative lanes one typed answer for a failed trial.
+/// The error of a trial whose value or derivatives failed.
 ///
-/// A refusal at this trial travels as an error whose variant answers
-/// `is_trial_point_infeasible()`, so every outer consumer classifies it by
-/// variant and the refusal's reason reaches the outer log (#2735). A bare
-/// `BasisError` — the design cannot be built at this hyperparameter — is a
-/// refusal here but graded fatal by `is_trial_point_infeasible`, so it is carried
-/// as `TrialPointRefused` with its own message. Every other error is returned
-/// unchanged and stays fatal.
+/// A design that cannot be built at the trial's length scales, such as a Duchon kernel whose powers
+/// `r^(2m−d)` overflow, is refused there: the search takes another step (#2735). Every other error
+/// says itself whether it refuses the trial or ends the fit, by its variant and never by its text
+/// (#2531, #2553, #2590, #2593).
 fn classify_spatial_value_probe_failure(error: EstimationError) -> EstimationError {
-    if error.is_trial_point_infeasible() || !is_recoverable_trial_point_error(&error) {
-        error
-    } else {
-        EstimationError::TrialPointRefused {
+    match error {
+        EstimationError::BasisError(_) => EstimationError::TrialPointRefused {
             reason: format!("the design cannot be realized at this trial point: {error}"),
-        }
+        },
+        other => other,
     }
 }
 
@@ -2980,12 +2935,8 @@ where
             );
             let call = if value_only { SearchCall::Cost } else { SearchCall::Eval(order) };
             clock.record(call, since, theta, ctx.cache.design_revision());
-            // A refusal from the exact-joint evaluator is a refusal AT THIS theta --
-            // the same class the sibling `SpatialJointContext` objective in this file
-            // already retreats from via `is_recoverable_trial_point_error`. Reported
-            // as `RemlOptimizationFailed`, `is_trial_point_infeasible` answered false
-            // and `into_objective_error` graded it Fatal, aborting the fit instead of
-            // the trial (#2627).
+            // A refusal of the evaluator is a refusal at this theta and keeps its variant: as
+            // `RemlOptimizationFailed` it ended the fit instead of the trial (#2627).
             let ExactJointEvaluation { objective: cost, gradient, hessian, mode } = result?;
             ctx.install_terminal_mode(theta, cost, mode);
             if value_only {

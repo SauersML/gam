@@ -263,33 +263,6 @@ fn fit_score(fit: &UnifiedFitResult) -> f64 {
     }
 }
 
-/// Classify an outer-evaluation error as a *recoverable trial-point
-/// infeasibility* versus a genuine fatal failure.
-///
-/// The spatial-κ / anisotropy outer optimizer probes a sequence of trial
-/// hyperparameters. At an extreme trial point the realized kernel design or
-/// its ψ-derivatives may simply be non-constructible — e.g. a learned
-/// per-axis log-scale stretches the anisotropic distance `r = |Λh|` until the
-/// Duchon polyharmonic blocks `r^(2m−d)` overflow, or a degenerate metric
-/// collapses two centers onto a non-C² collision. Those points lie outside
-/// the model's feasible domain; the principled response is to treat them like
-/// the cost-only path already does (objective `+∞`) so the line-search /
-/// trust-region solver retreats, rather than aborting the entire REML fit.
-///
-/// A `BasisError` is exactly this class: it means "the basis/design cannot be
-/// built at this hyperparameter". The same retreat semantics also apply when a
-/// trial reaches the inner solve but produces a singular/unstable curvature:
-/// those cases are reported by the shared inner-solve retreat classifier, or
-/// by the final fit validator when an inference-only matrix derived from
-/// `H⁻¹` (not the fitted mean coefficients themselves) becomes non-finite.
-/// Everything else (layout/topology invariants, over-parameterization, and
-/// arbitrary invalid inputs) stays fatal so genuine bugs are never masked.
-fn is_recoverable_trial_point_error(err: &EstimationError) -> bool {
-    // The producer's own verdict, by its variant: text is one `format!` away from
-    // changing its meaning (#2531/#2553/#2590/#2593).
-    matches!(err, EstimationError::BasisError(_)) || err.is_trial_point_infeasible()
-}
-
 fn external_opts_for_design(
     family: &LikelihoodSpec,
     design: &TermCollectionDesign,
