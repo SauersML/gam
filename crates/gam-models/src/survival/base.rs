@@ -285,20 +285,9 @@ pub struct CauseSpecificRoystonParmarBlock {
     pub derivative_floor: f64,
     /// Number of leading columns that are structural monotone-I-spline time
     /// columns (`0` for a non-structural block, e.g. a parametric Weibull
-    /// `log t` baseline). When `> 0`, `block_linear_constraints` emits the
-    /// coefficient cone `β_j ≥ 0` for `j in 0..structural_time_columns` in
-    /// addition to the per-row derivative guard. Each such column is a monotone
-    /// non-decreasing I-spline basis (its M-spline derivative is non-negative
-    /// everywhere), so the cone is the exact DOMAIN-WIDE monotonicity
-    /// certificate — the per-row guard only pins `q'(t_i) ≥ floor` at the
-    /// training rows and leaves tail columns (M-spline support beyond the
-    /// largest training exit time, ≈0 at every training row) free to go
-    /// negative, producing a non-monotone `q'(t)` at prediction horizons the
-    /// Royston-Parmar predictor then refuses. Covariate columns
-    /// (`structural_time_columns..p`) are excluded — their coefficients carry
-    /// covariate effects and legitimately take any sign; the constant column is
-    /// already dropped by the I-spline `keep_cols` at construction, so every
-    /// column in `0..structural_time_columns` is a genuine shape column.
+    /// `log t` baseline), whose coefficients the cone `β_j ≥ 0` holds (see
+    /// `time_block_linear_constraint_system`). The covariate columns after them
+    /// take any sign.
     pub structural_time_columns: usize,
 }
 
@@ -368,6 +357,65 @@ impl CauseSpecificRoystonParmarFamily {
         })
     }
 
+    /// Block `block_idx` and its state.
+    fn block_at<'a>(
+        &self,
+        block_states: &'a [ParameterBlockState],
+        block_idx: usize,
+    ) -> Result<(&CauseSpecificRoystonParmarBlock, &'a ParameterBlockState), String> {
+        match (self.blocks.get(block_idx), block_states.get(block_idx)) {
+            (Some(block), Some(state)) => Ok((block, state)),
+            _ => Err(SurvivalError::CauseSpecificDimensionMismatch {
+                reason: format!(
+                    "cause-specific survival has {} blocks and {} block states, and no block \
+                     {block_idx}",
+                    self.blocks.len(),
+                    block_states.len()
+                ),
+            }
+            .into()),
+        }
+    }
+}
+
+impl CauseSpecificRoystonParmarBlock {
+    /// The designs of the primaries: exit index, entry index, spline derivative.
+    fn designs(&self) -> [&Array2<f64>; 3] {
+        [&*self.x_exit, &*self.x_entry, &*self.x_derivative]
+    }
+
+    /// How each row's primaries move along the coefficient vector `direction`.
+    fn along(&self, direction: &Array1<f64>) -> Result<[Array1<f64>; 3], SurvivalError> {
+        let p = self.x_exit.ncols();
+        if direction.len() != p {
+            return Err(SurvivalError::CauseSpecificDimensionMismatch {
+                reason: format!(
+                    "cause-specific survival has {p} design columns, got {} coefficients",
+                    direction.len()
+                ),
+            });
+        }
+        Ok(self.designs().map(|design| fast_av(design, direction)))
+    }
+
+    /// The rows that carry weight, at the coefficients `beta`.
+    fn rows(
+        &self,
+        beta: &Array1<f64>,
+    ) -> Result<
+        impl Iterator<Item = Result<(usize, CauseSpecificRowProgram), SurvivalError>>,
+        SurvivalError,
+    > {
+        let [mut exit, mut entry, mut derivative] = self.along(beta)?;
+        exit += &self.offset_eta_exit;
+        entry += &self.offset_eta_entry;
+        derivative += &self.offset_derivative_exit;
+        Ok((0..self.event_target.len()).filter_map(move |row| {
+            cause_specific_row_program(self, row, entry[row], exit[row], derivative[row])
+                .map(|program| program.map(|program| (row, program)))
+                .transpose()
+        }))
+    }
 }
 
 fn validate_cause_specific_block(
@@ -548,14 +596,6 @@ pub fn cause_specific_survival_alo_row_geometry(
     })
 }
 
-#[derive(Clone, Copy)]
-struct CauseSpecificAtomInput {
-    primary: [f64; 3],
-    weight: f64,
-    entry_active: bool,
-    event: bool,
-}
-
 /// Production [`gam_math::jet_tower::RowProgram`] for one cause-specific
 /// Royston-Parmar row.
 ///
@@ -563,6 +603,7 @@ struct CauseSpecificAtomInput {
 /// lowerings are all emitted from `cause_specific_row`. Predictor values are
 /// ordered as exit index, entry index, and positive spline derivative; entry
 /// and event activity remain row constants.
+#[derive(Clone, Copy)]
 pub struct CauseSpecificRowProgram {
     primary: [f64; 3],
     weight: f64,
@@ -622,13 +663,13 @@ impl gam_math::jet_tower::RowProgram<3> for CauseSpecificRowProgram {
 /// finite neutral values. The symbolic atom still receives the activity flags,
 /// so every derivative of an inactive term is exactly zero without evaluating
 /// `0 * exp(overflow)` or `0 * ln(nonpositive)`.
-fn cause_specific_atom_input(
+fn cause_specific_row_program(
     block: &CauseSpecificRoystonParmarBlock,
     row: usize,
     eta_entry: f64,
     eta_exit: f64,
     derivative: f64,
-) -> Result<Option<CauseSpecificAtomInput>, SurvivalError> {
+) -> Result<Option<CauseSpecificRowProgram>, SurvivalError> {
     let weight = block.sampleweight[row];
     if weight <= 0.0 {
         return Ok(None);
@@ -658,12 +699,12 @@ fn cause_specific_atom_input(
             reason: format!("non-finite cumulative hazard at row {row}"),
         });
     }
-    Ok(Some(CauseSpecificAtomInput {
-        primary: [eta_exit, eta_entry, derivative],
+    Ok(Some(CauseSpecificRowProgram::new(
+        [eta_exit, eta_entry, derivative],
         weight,
         entry_active,
         event,
-    }))
+    )))
 }
 
 const CAUSE_SPECIFIC_PRIMARY_PAIRS: [(usize, usize); 6] =
@@ -678,7 +719,7 @@ fn cause_specific_pullback_hessian(
     block: &CauseSpecificRoystonParmarBlock,
     weights: &[Array1<f64>; 6],
 ) -> Array2<f64> {
-    let designs = [&*block.x_exit, &*block.x_entry, &*block.x_derivative];
+    let designs = block.designs();
     let p = block.x_exit.ncols();
     let mut hessian = Array2::<f64>::zeros((p, p));
     for (slot, &(left, right)) in CAUSE_SPECIFIC_PRIMARY_PAIRS.iter().enumerate() {
@@ -704,25 +745,12 @@ fn cause_specific_block_rows(
     beta: &Array1<f64>,
 ) -> Result<(f64, [Array1<f64>; 3], [Array1<f64>; 6]), SurvivalError> {
     let n = block.event_target.len();
-    let p = block.x_exit.ncols();
-    if beta.len() != p {
-        return Err(SurvivalError::CauseSpecificDimensionMismatch {
-            reason: format!("beta length mismatch: got {}, expected {p}", beta.len()),
-        });
-    }
-    let eta_entry = fast_av(&*block.x_entry, beta) + &block.offset_eta_entry;
-    let eta_exit = fast_av(&*block.x_exit, beta) + &block.offset_eta_exit;
-    let derivative = fast_av(&*block.x_derivative, beta) + &block.offset_derivative_exit;
     let mut log_likelihood = 0.0;
     let mut gradient_weights: [Array1<f64>; 3] = std::array::from_fn(|_| Array1::<f64>::zeros(n));
     let mut hessian_weights: [Array1<f64>; 6] = std::array::from_fn(|_| Array1::<f64>::zeros(n));
 
-    for i in 0..n {
-        let Some(input) =
-            cause_specific_atom_input(block, i, eta_entry[i], eta_exit[i], derivative[i])?
-        else {
-            continue;
-        };
+    for row in block.rows(beta)? {
+        let (i, input) = row?;
         let atom = cause_specific_row_order2(
             input.primary[0],
             input.primary[1],
@@ -749,7 +777,7 @@ fn evaluate_cause_specific_block(
 ) -> Result<(f64, Array1<f64>, Array2<f64>), SurvivalError> {
     let (log_likelihood, gradient_weights, hessian_weights) =
         cause_specific_block_rows(block, beta)?;
-    let designs = [&*block.x_exit, &*block.x_entry, &*block.x_derivative];
+    let designs = block.designs();
     let mut gradient = Array1::<f64>::zeros(block.x_exit.ncols());
     for axis in 0..3 {
         gradient += &fast_atv(designs[axis], &gradient_weights[axis]);
@@ -762,13 +790,11 @@ fn evaluate_cause_specific_block(
 /// the per-row derivative guard `q'(t_i) ≥ floor` at every training row, plus
 /// the coefficient cone `β_j ≥ 0` on the structural monotone-I-spline columns.
 ///
-/// ONE producer for two consumers. The constrained joint Newton solves its
-/// QP against these rows (`block_linear_constraints`), and the feasible-step
-/// ratio test clips a trial step against them (`max_feasible_step_size`). The
-/// two used to be assembled separately — the ratio test skipped zero-weight
-/// rows and the structural cone, and stopped `0.5%` short of the face — so a
-/// row the QP held could be one the clamp never landed on, and the active-set
-/// solver's working face could not converge to the QP's (gam#2695, gam#2714).
+/// The constrained joint Newton solves its QP against these rows
+/// (`block_linear_constraints`), and the feasible-step ratio test clips a trial
+/// step against the same ones (`max_feasible_step_size`): a row the QP holds must
+/// be one the step can land on, or the active-set solver's working face can not
+/// converge to the QP's (gam#2695, gam#2714).
 fn time_block_linear_constraint_system(
     block: &CauseSpecificRoystonParmarBlock,
 ) -> LinearInequalityConstraints {
@@ -916,44 +942,15 @@ impl CustomFamily for CauseSpecificRoystonParmarFamily {
         block_idx: usize,
         spec: &crate::custom_family::ParameterBlockSpec,
     ) -> Result<Option<ConstraintSet>, String> {
-        // The constraint rows built below live in block `block_idx`'s coefficient
-        // space, so the index and the spec must agree on which block that is —
-        // otherwise the returned cone would be imposed on the wrong coordinates.
-        let state = block_states.get(block_idx).ok_or_else(|| {
-            SurvivalError::CauseSpecificDimensionMismatch {
-                reason: format!(
-                    "cause-specific survival expected block index < {}, got {block_idx}",
-                    block_states.len()
-                ),
-            }
-            .to_string()
-        })?;
-        if state.beta.len() != spec.design.ncols() {
+        // The constraint rows are in the coefficients of block `block_idx`, so the index and
+        // the spec must mean the same block.
+        let (block, state) = self.block_at(block_states, block_idx)?;
+        let (columns, coefficients) = (block.x_derivative.ncols(), state.beta.len());
+        if columns != spec.design.ncols() || coefficients != spec.design.ncols() {
             return Err(SurvivalError::CauseSpecificDimensionMismatch {
                 reason: format!(
-                    "cause-specific survival block {block_idx} carries {} coefficient(s) but spec \
-                     '{}' has {} design column(s)",
-                    state.beta.len(),
-                    spec.name,
-                    spec.design.ncols()
-                ),
-            }
-            .into());
-        }
-        let block = self.blocks.get(block_idx).ok_or_else(|| {
-            SurvivalError::CauseSpecificDimensionMismatch {
-                reason: format!(
-                    "cause-specific survival expected block index < {}, got {block_idx}",
-                    self.blocks.len()
-                ),
-            }
-            .to_string()
-        })?;
-        if block.x_derivative.ncols() != spec.design.ncols() {
-            return Err(SurvivalError::CauseSpecificDimensionMismatch {
-                reason: format!(
-                    "cause-specific survival derivative design has {} columns but block '{}' has {}",
-                    block.x_derivative.ncols(),
+                    "cause-specific survival block {block_idx} has {columns} derivative columns \
+                     and {coefficients} coefficients, but spec '{}' has {} design columns",
                     spec.name,
                     spec.design.ncols()
                 ),
@@ -973,25 +970,7 @@ impl CustomFamily for CauseSpecificRoystonParmarFamily {
         block_idx: usize,
         delta: &Array1<f64>,
     ) -> Result<Option<f64>, String> {
-        let block = self.blocks.get(block_idx).ok_or_else(|| {
-            SurvivalError::CauseSpecificDimensionMismatch {
-                reason: format!(
-                    "cause-specific survival expected block index < {}, got {block_idx}",
-                    self.blocks.len()
-                ),
-            }
-            .to_string()
-        })?;
-        let state = block_states.get(block_idx).ok_or_else(|| {
-            SurvivalError::CauseSpecificDimensionMismatch {
-                reason: format!(
-                    "cause-specific survival expected {} block states, got {}",
-                    self.blocks.len(),
-                    block_states.len()
-                ),
-            }
-            .to_string()
-        })?;
+        let (block, state) = self.block_at(block_states, block_idx)?;
         if delta.len() != state.beta.len() || block.x_derivative.ncols() != delta.len() {
             return Err(SurvivalError::CauseSpecificDimensionMismatch {
                 reason: "cause-specific survival feasible-step dimension mismatch".to_string(),
@@ -1023,30 +1002,8 @@ impl CustomFamily for CauseSpecificRoystonParmarFamily {
         block_idx: usize,
         d_beta: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        let block = self.blocks.get(block_idx).ok_or_else(|| {
-            SurvivalError::CauseSpecificDimensionMismatch {
-                reason: format!(
-                    "cause-specific survival expected block index < {}, got {block_idx}",
-                    self.blocks.len()
-                ),
-            }
-            .to_string()
-        })?;
-        let state = block_states.get(block_idx).ok_or_else(|| {
-            SurvivalError::CauseSpecificDimensionMismatch {
-                reason: format!(
-                    "cause-specific survival expected {} block states, got {}",
-                    self.blocks.len(),
-                    block_states.len()
-                ),
-            }
-            .to_string()
-        })?;
-        Ok(Some(cause_specific_hessian_directional_derivative(
-            block,
-            &state.beta,
-            d_beta,
-        )?))
+        let (block, state) = self.block_at(block_states, block_idx)?;
+        Ok(Some(cause_specific_hessian_drift(block, &state.beta, d_beta, None)?))
     }
 
     fn exact_newton_hessian_second_directional_derivative(
@@ -1056,30 +1013,12 @@ impl CustomFamily for CauseSpecificRoystonParmarFamily {
         d_beta_u: &Array1<f64>,
         d_beta_v: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        let block = self.blocks.get(block_idx).ok_or_else(|| {
-            SurvivalError::CauseSpecificDimensionMismatch {
-                reason: format!(
-                    "cause-specific survival expected block index < {}, got {block_idx}",
-                    self.blocks.len()
-                ),
-            }
-            .to_string()
-        })?;
-        let state = block_states.get(block_idx).ok_or_else(|| {
-            SurvivalError::CauseSpecificDimensionMismatch {
-                reason: format!(
-                    "cause-specific survival expected {} block states, got {}",
-                    self.blocks.len(),
-                    block_states.len()
-                ),
-            }
-            .to_string()
-        })?;
-        Ok(Some(cause_specific_hessian_second_directional_derivative(
+        let (block, state) = self.block_at(block_states, block_idx)?;
+        Ok(Some(cause_specific_hessian_drift(
             block,
             &state.beta,
             d_beta_u,
-            d_beta_v,
+            Some(d_beta_v),
         )?))
     }
 
@@ -1097,21 +1036,11 @@ fn cause_specific_hessian_third_directional_all_axes(
     v: &Array1<f64>,
 ) -> Result<Vec<Array2<f64>>, SurvivalError> {
     let p = block.x_exit.ncols();
-    if beta.len() != p || u.len() != p || v.len() != p {
-        return Err(SurvivalError::CauseSpecificDimensionMismatch {
-            reason: "cause-specific third Hessian derivative dimension mismatch".to_string(),
-        });
-    }
-    let entry = fast_av(&*block.x_entry, beta) + &block.offset_eta_entry;
-    let exit = fast_av(&*block.x_exit, beta) + &block.offset_eta_exit;
-    let derivative = fast_av(&*block.x_derivative, beta) + &block.offset_derivative_exit;
-    let designs = [&*block.x_exit, &*block.x_entry, &*block.x_derivative];
-    let du = designs.map(|design| fast_av(design, u));
-    let dv = designs.map(|design| fast_av(design, v));
+    let (du, dv) = (block.along(u)?, block.along(v)?);
     let n = block.event_target.len();
     let mut row_factors: [Array1<f64>; 3] = std::array::from_fn(|_| Array1::zeros(n));
-    for row in 0..n {
-        let Some(input) = cause_specific_atom_input(block, row, entry[row], exit[row], derivative[row])? else { continue; };
+    for row in block.rows(beta)? {
+        let (row, input) = row?;
         // The canonical row atom is additive in its three primaries. Every
         // mixed primary derivative vanishes; its fifth diagonal derivatives
         // are exp(exit), -exp(entry), and -24 / derivative^5 for an event.
@@ -1125,6 +1054,7 @@ fn cause_specific_hessian_third_directional_all_axes(
                 * du[2][row] * dv[2][row];
         }
     }
+    let designs = block.designs();
     let mut axes = Vec::with_capacity(p);
     for axis in 0..p {
         let mut matrix = Array2::zeros((p, p));
@@ -1137,110 +1067,40 @@ fn cause_specific_hessian_third_directional_all_axes(
     Ok(axes)
 }
 
-/// The live third-order coefficient Hessian, lowered at build time from the same
-/// [`cause_specific_row`] expression as value/gradient/Hessian.
-fn cause_specific_hessian_directional_derivative(
+/// The derivative of the block's Hessian in its coefficients at `beta`, along `u`
+/// or along `u` and `v`, lowered from the same [`cause_specific_row`] expression as
+/// the Hessian itself.
+fn cause_specific_hessian_drift(
     block: &CauseSpecificRoystonParmarBlock,
     beta: &Array1<f64>,
-    d_beta: &Array1<f64>,
+    u: &Array1<f64>,
+    v: Option<&Array1<f64>>,
 ) -> Result<Array2<f64>, SurvivalError> {
-    let p = block.x_exit.ncols();
-    if beta.len() != p || d_beta.len() != p {
-        return Err(SurvivalError::CauseSpecificDimensionMismatch {
-            reason: "cause-specific survival Hessian derivative dimension mismatch".to_string(),
-        });
-    }
-    let eta_entry = fast_av(&*block.x_entry, beta) + &block.offset_eta_entry;
-    let eta_exit = fast_av(&*block.x_exit, beta) + &block.offset_eta_exit;
-    let derivative = fast_av(&*block.x_derivative, beta) + &block.offset_derivative_exit;
-    let d_eta_entry = fast_av(&*block.x_entry, d_beta);
-    let d_eta_exit = fast_av(&*block.x_exit, d_beta);
-    let d_derivative = fast_av(&*block.x_derivative, d_beta);
+    let u = block.along(u)?;
+    let v = v.map(|v| block.along(v)).transpose()?;
     let n = block.event_target.len();
     let mut weights: [Array1<f64>; 6] = std::array::from_fn(|_| Array1::zeros(n));
-
-    for i in 0..n {
-        let Some(input) =
-            cause_specific_atom_input(block, i, eta_entry[i], eta_exit[i], derivative[i])?
-        else {
-            continue;
+    for row in block.rows(beta)? {
+        let (row, input) = row?;
+        let [exit, entry, derivative] = input.primary;
+        let CauseSpecificRowProgram { weight, entry_active, event, .. } = input;
+        let at = |along: &[Array1<f64>; 3]| {
+            [
+                along[0][row],
+                along[1][row] * f64::from(entry_active),
+                along[2][row] * f64::from(event),
+            ]
         };
-        let direction = [
-            d_eta_exit[i],
-            d_eta_entry[i] * f64::from(input.entry_active),
-            d_derivative[i] * f64::from(input.event),
-        ];
-        let matrix = cause_specific_row_third_contracted(
-            input.primary[0],
-            input.primary[1],
-            input.primary[2],
-            input.weight,
-            input.entry_active,
-            input.event,
-            &direction,
-        );
-        for (slot, &(left, right)) in CAUSE_SPECIFIC_PRIMARY_PAIRS.iter().enumerate() {
-            weights[slot][i] = matrix[left][right];
-        }
-    }
-    Ok(cause_specific_pullback_hessian(block, &weights))
-}
-
-/// The live fourth-order coefficient Hessian, lowered at build time from the
-/// same [`cause_specific_row`] expression as every lower channel.
-fn cause_specific_hessian_second_directional_derivative(
-    block: &CauseSpecificRoystonParmarBlock,
-    beta: &Array1<f64>,
-    d_beta_u: &Array1<f64>,
-    d_beta_v: &Array1<f64>,
-) -> Result<Array2<f64>, SurvivalError> {
-    let p = block.x_exit.ncols();
-    if beta.len() != p || d_beta_u.len() != p || d_beta_v.len() != p {
-        return Err(SurvivalError::CauseSpecificDimensionMismatch {
-            reason: "cause-specific survival second Hessian derivative dimension mismatch"
-                .to_string(),
-        });
-    }
-    let eta_entry = fast_av(&*block.x_entry, beta) + &block.offset_eta_entry;
-    let eta_exit = fast_av(&*block.x_exit, beta) + &block.offset_eta_exit;
-    let derivative = fast_av(&*block.x_derivative, beta) + &block.offset_derivative_exit;
-    let u_eta_entry = fast_av(&*block.x_entry, d_beta_u);
-    let u_eta_exit = fast_av(&*block.x_exit, d_beta_u);
-    let u_derivative = fast_av(&*block.x_derivative, d_beta_u);
-    let v_eta_entry = fast_av(&*block.x_entry, d_beta_v);
-    let v_eta_exit = fast_av(&*block.x_exit, d_beta_v);
-    let v_derivative = fast_av(&*block.x_derivative, d_beta_v);
-    let n = block.event_target.len();
-    let mut weights: [Array1<f64>; 6] = std::array::from_fn(|_| Array1::zeros(n));
-
-    for i in 0..n {
-        let Some(input) =
-            cause_specific_atom_input(block, i, eta_entry[i], eta_exit[i], derivative[i])?
-        else {
-            continue;
+        let drift = match &v {
+            None => cause_specific_row_third_contracted(
+                exit, entry, derivative, weight, entry_active, event, &at(&u),
+            ),
+            Some(v) => cause_specific_row_fourth_contracted(
+                exit, entry, derivative, weight, entry_active, event, &at(&u), &at(v),
+            ),
         };
-        let direction_u = [
-            u_eta_exit[i],
-            u_eta_entry[i] * f64::from(input.entry_active),
-            u_derivative[i] * f64::from(input.event),
-        ];
-        let direction_v = [
-            v_eta_exit[i],
-            v_eta_entry[i] * f64::from(input.entry_active),
-            v_derivative[i] * f64::from(input.event),
-        ];
-        let matrix = cause_specific_row_fourth_contracted(
-            input.primary[0],
-            input.primary[1],
-            input.primary[2],
-            input.weight,
-            input.entry_active,
-            input.event,
-            &direction_u,
-            &direction_v,
-        );
         for (slot, &(left, right)) in CAUSE_SPECIFIC_PRIMARY_PAIRS.iter().enumerate() {
-            weights[slot][i] = matrix[left][right];
+            weights[slot][row] = drift[left][right];
         }
     }
     Ok(cause_specific_pullback_hessian(block, &weights))
@@ -3975,8 +3835,7 @@ mod tests {
     /// derivative tower. The earlier cutover added only a gam-math oracle that
     /// replicated the production `w_exit`/`w_entry`/`w_derivative` weight formulas
     /// verbatim; this module INVOKES production
-    /// (`evaluate_cause_specific_block`, `cause_specific_hessian_directional_derivative`,
-    /// `cause_specific_hessian_second_directional_derivative`) and pins each
+    /// (`evaluate_cause_specific_block`, `cause_specific_hessian_drift`) and pins each
     /// channel against the universal gam-math jet at ≤1e-9, plus an independent
     /// central-difference witness of the live third/fourth against the live lower
     /// order. The generic production program and every specialized channel are
@@ -4055,7 +3914,7 @@ mod tests {
             }
 
             // ── Third: LIVE directional derivative vs jet ─────────────────────
-            let dh = cause_specific_hessian_directional_derivative(&block, &beta, &d_beta)
+            let dh = cause_specific_hessian_drift(&block, &beta, &d_beta, None)
                 .expect("live third");
             let dir = [d_beta[0], d_beta[1], d_beta[2]];
             let jet_t3 = program_third_contracted(&prog, 0, &dir).expect("jet third");
@@ -4071,8 +3930,8 @@ mod tests {
             }
 
             // ── Fourth: LIVE second directional derivative vs jet ─────────────
-            let d2h = cause_specific_hessian_second_directional_derivative(
-                &block, &beta, &d_beta, &v_beta,
+            let d2h = cause_specific_hessian_drift(
+                &block, &beta, &d_beta, Some(&v_beta),
             )
             .expect("live fourth");
             let uu = [d_beta[0], d_beta[1], d_beta[2]];
@@ -4103,16 +3962,18 @@ mod tests {
                 }
             }
             // ∂_v of the LIVE third (fixed direction d_beta) vs the LIVE fourth.
-            let dhp = cause_specific_hessian_directional_derivative(
+            let dhp = cause_specific_hessian_drift(
                 &block,
                 &bp_along(&beta, &v_beta, h_fd),
                 &d_beta,
+                None,
             )
             .expect("live third +");
-            let dhm = cause_specific_hessian_directional_derivative(
+            let dhm = cause_specific_hessian_drift(
                 &block,
                 &bm_along(&beta, &v_beta, h_fd),
                 &d_beta,
+                None,
             )
             .expect("live third -");
             for a in 0..3 {
@@ -4164,8 +4025,8 @@ mod tests {
                         let mut minus = beta.clone();
                         plus[axis] += h;
                         minus[axis] -= h;
-                        let fp = cause_specific_hessian_second_directional_derivative(&block, &plus, &u, &v).unwrap();
-                        let fm = cause_specific_hessian_second_directional_derivative(&block, &minus, &u, &v).unwrap();
+                        let fp = cause_specific_hessian_drift(&block, &plus, &u, Some(&v)).unwrap();
+                        let fm = cause_specific_hessian_drift(&block, &minus, &u, Some(&v)).unwrap();
                         for a in 0..3 { for b in 0..3 {
                             let fd = (fp[[a,b]] - fm[[a,b]]) / (2.0*h);
                             assert!((exact[axis][[a,b]] - fd).abs() < 2.0e-8*(1.0+fd.abs()),
