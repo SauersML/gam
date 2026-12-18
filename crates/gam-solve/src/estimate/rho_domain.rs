@@ -29,8 +29,9 @@ use faer::Side;
 use gam_linalg::faer_ndarray::{FaerEigh, fast_xt_diag_x_with_parallelism, pool_parallelism};
 use gam_linalg::matrix::DesignMatrix;
 use gam_linalg::pairwise_reduce::par_deterministic_try_block_fold_by_work;
+use gam_terms::basis::coupled_coefficients;
 use gam_terms::construction::CanonicalPenalty;
-use ndarray::{Array1, Array2, ArrayView1, s};
+use ndarray::{Array1, Array2, ArrayView1, Axis, s};
 
 /// Generalized eigenvalues `γ_j` of the Gram `G = XᵀX` (or `XᵀWX`) against the
 /// penalty `S` on the penalty's range space, quotiented by `ker(S)`: with
@@ -54,92 +55,85 @@ pub fn penalty_range_gammas_with_shared_nullspace(
     s_dense: &Array2<f64>,
     aggregate_penalty: &Array2<f64>,
 ) -> Option<Vec<f64>> {
-    let p = s_dense.nrows();
-    if p == 0 || s_dense.ncols() != p || gram.dim() != (p, p)
-        || aggregate_penalty.dim() != (p, p) {
+    let dim = s_dense.dim();
+    if dim.0 != dim.1 || gram.dim() != dim || aggregate_penalty.dim() != dim {
         return None;
     }
-    let (s_evals, s_evecs) = s_dense.eigh(Side::Lower).ok()?;
-    let s_max = s_evals.iter().fold(0.0_f64, |a, &b| a.max(b.abs()));
-    if !(s_max > 0.0) {
-        return None;
+    let sets = coupled_columns(&[gram, s_dense, aggregate_penalty]);
+    let [gram, penalty, all] =
+        [gram, s_dense, aggregate_penalty].map(|matrix| blocks_on(&sets, matrix));
+    range_gammas(&gram, &penalty, &all)
+}
+
+/// The sets of columns that none of the symmetric `matrices` couples. The rows and penalties of a
+/// group smooth couple the columns of one level, so `G` levels of `q` columns take `G·q³` work and
+/// not `(G·q)³`.
+fn coupled_columns(matrices: &[&Array2<f64>]) -> Vec<Vec<usize>> {
+    let mut coupled = Array2::<f64>::zeros(matrices[0].dim());
+    for matrix in matrices {
+        coupled.zip_mut_with(matrix, |sum, value| *sum += value.abs());
     }
-    let s_thresh = positive_eigenvalue_threshold(s_evals.as_slice()?);
-    let mut range_cols: Vec<usize> = Vec::new();
-    let mut inv_sqrt_d: Vec<f64> = Vec::new();
-    for (j, &dj) in s_evals.iter().enumerate() {
-        if dj > s_thresh {
-            range_cols.push(j);
-            inv_sqrt_d.push(1.0 / dj.sqrt());
+    coupled_coefficients(&coupled)
+}
+
+fn blocks_on(sets: &[Vec<usize>], matrix: &Array2<f64>) -> Vec<Array2<f64>> {
+    sets.iter().map(|set| matrix.select(Axis(0), set).select(Axis(1), set)).collect()
+}
+
+/// The eigenvectors of one block of a block-diagonal matrix, those of its null space and the rest
+/// apart.
+struct SplitBlock {
+    null: Array2<f64>,
+    range: Array2<f64>,
+    /// Those of `range`.
+    eigenvalues: Array1<f64>,
+}
+
+/// Splits every block at the pseudo-determinant's threshold for the whole matrix. `None` when a
+/// decomposition fails.
+fn split_blocks(blocks: &[Array2<f64>]) -> Option<Vec<SplitBlock>> {
+    let spectra = blocks.iter().map(|block| block.eigh(Side::Lower)).collect::<Result<Vec<_>, _>>();
+    let spectra = spectra.ok()?;
+    let all: Vec<f64> = spectra.iter().flat_map(|(values, _)| values.iter().copied()).collect();
+    let threshold = positive_eigenvalue_threshold(&all);
+    let split = |(values, vectors): (Array1<f64>, Array2<f64>)| {
+        // The eigenvalues ascend.
+        let null = values.iter().filter(|&&value| value <= threshold).count();
+        SplitBlock {
+            null: vectors.slice(s![.., ..null]).to_owned(),
+            range: vectors.slice(s![.., null..]).to_owned(),
+            eigenvalues: values.slice(s![null..]).to_owned(),
         }
+    };
+    Some(spectra.into_iter().map(split).collect())
+}
+
+/// The spectrum of [`penalty_range_gammas_with_shared_nullspace`], ascending, for matrices that are
+/// block-diagonal on the same sets of columns.
+fn range_gammas(
+    gram: &[Array2<f64>],
+    penalty: &[Array2<f64>],
+    all: &[Array2<f64>],
+) -> Option<Vec<f64>> {
+    let symmetric = |matrix: Array2<f64>| (&matrix + &matrix.t()) * 0.5;
+    let over_root = |directions: &Array2<f64>, eigenvalues: &Array1<f64>| {
+        directions / &eigenvalues.mapv(f64::sqrt)
+    };
+    let (penalty, all) = (split_blocks(penalty)?, split_blocks(all)?);
+    let free = gram.iter().zip(&all).map(|(gram, all)| all.null.t().dot(gram).dot(&all.null));
+    let free = split_blocks(&free.map(symmetric).collect::<Vec<_>>())?;
+    let mut gammas = Vec::new();
+    for (((gram, penalty), all), free) in gram.iter().zip(&penalty).zip(&all).zip(&free) {
+        let scaled = over_root(&penalty.range, &penalty.eigenvalues);
+        let through = scaled.t().dot(gram);
+        // What the free directions take up of the data.
+        let taken = over_root(&through.dot(&all.null).dot(&free.range), &free.eigenvalues);
+        let left = symmetric(through.dot(&scaled) - taken.dot(&taken.t()));
+        let (values, _) = left.eigh(Side::Lower).ok()?;
+        gammas.extend(values.iter().map(|&gamma| if gamma > 0.0 { gamma } else { 0.0 }));
     }
-    let r = range_cols.len();
-    if r == 0 {
-        return None;
-    }
-    let mut y = Array2::<f64>::zeros((p, r));
-    for (col, (&src, &w)) in range_cols.iter().zip(inv_sqrt_d.iter()).enumerate() {
-        let u = s_evecs.column(src);
-        for row in 0..p {
-            y[(row, col)] = u[row] * w;
-        }
-    }
-    let mut b = y.t().dot(gram).dot(&y);
-    let (aggregate_evals, aggregate_evecs) = aggregate_penalty.eigh(Side::Lower).ok()?;
-    let aggregate_threshold = positive_eigenvalue_threshold(aggregate_evals.as_slice()?);
-    let null_cols: Vec<usize> = aggregate_evals.iter().enumerate()
-        .filter_map(|(j, &value)| (value <= aggregate_threshold).then_some(j)).collect();
-    if !null_cols.is_empty() {
-        let r0 = null_cols.len();
-        let mut u0 = Array2::<f64>::zeros((p, r0));
-        for (col, &src) in null_cols.iter().enumerate() {
-            let u = aggregate_evecs.column(src);
-            for row in 0..p {
-                u0[(row, col)] = u[row];
-            }
-        }
-        let g00 = u0.t().dot(gram).dot(&u0);
-        let g_r0 = y.t().dot(gram).dot(&u0);
-        let mut g00_sym = g00.clone();
-        for i in 0..r0 {
-            for j in (i + 1)..r0 {
-                let avg = 0.5 * (g00_sym[(i, j)] + g00_sym[(j, i)]);
-                g00_sym[(i, j)] = avg;
-                g00_sym[(j, i)] = avg;
-            }
-        }
-        let (e0, v0) = g00_sym.eigh(Side::Lower).ok()?;
-        let tol0 = positive_eigenvalue_threshold(e0.as_slice()?);
-        for k in 0..r0 {
-            if e0[k] <= tol0 {
-                continue;
-            }
-            let inv_e = 1.0 / e0[k];
-            let w_k = g_r0.dot(&v0.column(k));
-            for i in 0..r {
-                for j in 0..r {
-                    b[(i, j)] -= inv_e * w_k[i] * w_k[j];
-                }
-            }
-        }
-    }
-    let mut b_sym = b.clone();
-    for i in 0..r {
-        for j in (i + 1)..r {
-            let avg = 0.5 * (b_sym[(i, j)] + b_sym[(j, i)]);
-            b_sym[(i, j)] = avg;
-            b_sym[(j, i)] = avg;
-        }
-    }
-    let (b_evals, _) = b_sym.eigh(Side::Lower).ok()?;
-    let gammas: Vec<f64> = b_evals
-        .iter()
-        .map(|&gj| if gj.is_finite() && gj > 0.0 { gj } else { 0.0 })
-        .collect();
-    if gammas.is_empty() {
-        return None;
-    }
-    Some(gammas)
+    gammas.sort_by(f64::total_cmp);
+    (!gammas.is_empty()).then_some(gammas)
 }
 
 pub use gam_problem::{log_gradient_resolution, precision_box};
@@ -228,18 +222,7 @@ fn shared_columns_companions<'a, S: ndarray::Data<Elem = f64> + 'a>(
 /// the pseudo-determinant's positive-eigenvalue threshold. `None` when the
 /// eigendecomposition fails.
 pub(crate) fn psd_null_frame(matrix: &Array2<f64>) -> Option<Array2<f64>> {
-    let (evals, evecs) = matrix.eigh(Side::Lower).ok()?;
-    let threshold = positive_eigenvalue_threshold(evals.as_slice()?);
-    let null_cols: Vec<usize> = evals
-        .iter()
-        .enumerate()
-        .filter_map(|(j, &value)| (value <= threshold).then_some(j))
-        .collect();
-    let mut frame = Array2::<f64>::zeros((matrix.nrows(), null_cols.len()));
-    for (col, &src) in null_cols.iter().enumerate() {
-        frame.column_mut(col).assign(&evecs.column(src));
-    }
-    Some(frame)
+    split_blocks(std::slice::from_ref(matrix))?.pop().map(|block| block.null)
 }
 
 /// A penalty range's weighted Gram. Columns that never share a row (a factor's
@@ -347,7 +330,7 @@ struct SharedColumnsResolvability {
 ///
 /// A diagonal Gram beside diagonal penalties is read in closed form
 /// ([`diagonal_penalty_range_gammas`]); any other pair takes the general
-/// reduction on the dense Gram.
+/// reduction on each set of columns it couples ([`coupled_columns`]).
 fn shared_columns_resolvability<S: ndarray::Data<Elem = f64>>(
     gram: &RangeGram,
     local: &ndarray::ArrayBase<S, ndarray::Ix2>,
@@ -399,28 +382,29 @@ fn shared_columns_resolvability<S: ndarray::Data<Elem = f64>>(
     }
     let gram = gram.to_dense();
     let local = &local.to_owned();
-    let own_gammas = penalty_range_gammas_from_gram(&gram, local);
-    let Some(companions) = companions else {
-        return SharedColumnsResolvability {
-            interval: combine(own_gammas.as_ref(), [None, None]),
-            own_gammas,
-        };
+    if local.dim() != gram.dim() {
+        return SharedColumnsResolvability { interval: None, own_gammas: None };
+    }
+    let sets = coupled_columns(&[&gram, local, companions.unwrap_or(local)]);
+    let (gram, penalty) = (blocks_on(&sets, &gram), blocks_on(&sets, local));
+    let own_gammas = range_gammas(&gram, &penalty, &penalty);
+    let beside = |companions: &Array2<f64>| {
+        let companions = blocks_on(&sets, companions);
+        let all: Vec<Array2<f64>> =
+            companions.iter().zip(&penalty).map(|(others, own)| others + own).collect();
+        let shared = range_gammas(&gram, &penalty, &all);
+        let companions_off = split_blocks(&companions).and_then(|companions| {
+            let free = |matrix: &[Array2<f64>]| -> Vec<Array2<f64>> {
+                let blocks = matrix.iter().zip(&companions);
+                blocks.map(|(block, others)| others.null.t().dot(block).dot(&others.null)).collect()
+            };
+            let penalty = free(&penalty);
+            range_gammas(&free(&gram), &penalty, &penalty)
+        });
+        [shared, companions_off].map(|gammas| resolvability_interval(&gammas?))
     };
-    let aggregate = companions + local;
-    let shared = penalty_range_gammas_with_shared_nullspace(&gram, local, &aggregate)
-        .as_deref()
-        .and_then(resolvability_interval);
-    let companions_off = psd_null_frame(companions)
-        .filter(|frame| frame.ncols() > 0)
-        .and_then(|frame| {
-            let free_gram = frame.t().dot(&gram).dot(&frame);
-            let free_penalty = frame.t().dot(local).dot(&frame);
-            penalty_range_gammas_from_gram(&free_gram, &free_penalty)
-        })
-        .as_deref()
-        .and_then(resolvability_interval);
     SharedColumnsResolvability {
-        interval: combine(own_gammas.as_ref(), [shared, companions_off]),
+        interval: combine(own_gammas.as_ref(), companions.map_or([None, None], beside)),
         own_gammas,
     }
 }
@@ -931,6 +915,62 @@ mod tests {
                     (c - g).abs() <= 64.0 * f64::EPSILON * g.abs().max(1.0),
                     "interval edge {c} vs {g}"
                 );
+            }
+        }
+    }
+
+    /// The rows and penalties of a group smooth fall apart by level. A reflection that mixes the
+    /// columns of all levels leaves every `γ` as it is, so reading each level by itself has to give
+    /// what the undivided reduction gives.
+    #[test]
+    fn a_group_smooth_is_resolved_level_by_level() {
+        let (levels, q) = (4, 5);
+        let p = levels * q;
+        // The coefficients of all levels in turn, so no level has adjacent columns.
+        let by_level = |entry: &dyn Fn(usize, usize, usize) -> f64| {
+            Array2::from_shape_fn((p, p), |(i, j)| {
+                let same = i % levels == j % levels;
+                if same { entry(i % levels, i / levels, j / levels) } else { 0.0 }
+            })
+        };
+        let seen = |level: usize, row: usize, own: usize| {
+            ((own + 1) as f64 * (row as f64 + 0.3 * level as f64)).sin()
+        };
+        let gram = by_level(&|level, i, j| {
+            (0..12 + 7 * level).map(|row| seen(level, row, i) * seen(level, row, j)).sum()
+        });
+        let bend = |row: usize, own: usize| [1.0, -2.0, 1.0].get(own.wrapping_sub(row)).copied();
+        let bend = |row: usize, own: usize| bend(row, own).unwrap_or(0.0);
+        let bending = by_level(&|_, i, j| (0..q - 2).map(|row| bend(row, i) * bend(row, j)).sum());
+        let constant = by_level(&|_, _, _| 0.2);
+        assert_eq!(coupled_columns(&[&gram, &bending, &constant]).len(), levels);
+
+        let normal = Array1::from_shape_fn(p, |i| 1.0 + 0.1 * i as f64);
+        let square = normal.dot(&normal);
+        let mirror = Array2::from_shape_fn((p, p), |(i, j)| {
+            f64::from(u8::from(i == j)) - 2.0 * normal[i] * normal[j] / square
+        });
+        let mixed = |matrix: &Array2<f64>| mirror.dot(matrix).dot(&mirror);
+        assert_eq!(coupled_columns(&[&mixed(&gram)]).len(), 1);
+        for (penalty, companions, rank) in [
+            (&bending, None, q - 2),
+            (&bending, Some(&constant), q - 2),
+            (&constant, Some(&bending), 1),
+        ] {
+            let read = |matrix: &dyn Fn(&Array2<f64>) -> Array2<f64>| {
+                let companions = companions.map(matrix);
+                let gram = RangeGram::Dense(matrix(&gram));
+                let read = shared_columns_resolvability(&gram, &matrix(penalty), companions.as_ref());
+                (read.own_gammas.expect("a range"), read.interval.expect("an interval"))
+            };
+            let (apart, whole) = (read(&|matrix| matrix.clone()), read(&mixed));
+            assert_eq!((apart.0.len(), whole.0.len()), (levels * rank, levels * rank));
+            let largest = whole.0[whole.0.len() - 1];
+            for (a, b) in apart.0.iter().zip(&whole.0) {
+                assert!((a - b).abs() < 1e-10 * largest, "γ {a} by level, {b} undivided");
+            }
+            for (a, b) in [(apart.1.0, whole.1.0), (apart.1.1, whole.1.1)] {
+                assert!((a - b).abs() < 1e-8, "edge {a} by level, {b} undivided");
             }
         }
     }
