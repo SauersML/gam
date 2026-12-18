@@ -179,33 +179,31 @@ fn the_information_behind_jeffreys_prior_matches_its_derivatives() {
         assert!(largest(&(exact - &difference)) < 1e-6 * largest(exact), "{what}: {exact} against {difference}");
     };
 
-    let information = |at: &Array1<f64>| read(family.joint_jeffreys_information_with_specs(&states(at), &specs));
-    let first = |at: &Array1<f64>| {
-        read(family.joint_jeffreys_information_directional_derivative_with_specs(&states(at), &specs, &u))
-    };
-    let second = |at: &Array1<f64>, a: &Array1<f64>, b: &Array1<f64>| {
-        read(family.joint_jeffreys_information_second_directional_derivative_with_specs(&states(at), &specs, a, b))
-    };
+    let object = |at: &Array1<f64>| family.joint_jeffreys_information(&states(at), &specs);
+    let information = |at: &Array1<f64>| object(at).matrix(&[]).expect("evaluated");
+    let first = |at: &Array1<f64>| object(at).matrix(&[&u]).expect("evaluated");
+    let second = |at: &Array1<f64>, a: &Array1<f64>, b: &Array1<f64>| object(at).matrix(&[a, b]).expect("evaluated");
     check("first", &first(&beta), &information, &u);
     check("second", &second(&beta, &u, &v), &first, &v);
-    let third = family.jeffreys_third_information_derivative().expect("supplied");
-    let along_axes = third.third_directional_all_axes(&states(&beta), &specs, &u, &v).expect("evaluated").expect("supplied");
-    for (matrix, axis) in along_axes.iter().zip(&axes) {
-        check("third", matrix, &|at| second(at, &u, &v), axis);
+    let whole = Array2::<f64>::eye(2);
+    let along_axes = object(&beta).along_each_within(&[&u, &v], whole.view()).expect("evaluated");
+    for (row, axis) in along_axes.outer_iter().zip(&axes) {
+        let matrix = Array2::from_shape_fn((2, 2), |(i, j)| row[2 * i + j]);
+        check("third", &matrix, &|at| second(at, &u, &v), axis);
     }
 
-    let trace = |at: &Array1<f64>| {
-        read(family.joint_jeffreys_information_contracted_trace_hessian_with_specs(&states(at), &specs, &weight))
-    };
+    let gradient = object(&beta).trace_gradient(&weight).expect("evaluated").expect("supplied");
+    for (slope, axis) in gradient.iter().zip(&axes) {
+        let exact = (&weight * &object(&beta).matrix(&[axis]).expect("evaluated")).sum();
+        assert!((slope - exact).abs() < 1e-12 * exact.abs(), "trace gradient: {slope} against {exact}");
+    }
+    let trace = |at: &Array1<f64>| read(object(at).trace_curvature(&weight, &[]));
     let contracted = Array2::from_shape_fn((2, 2), |(a, b)| (&weight * &second(&beta, &axes[a], &axes[b])).sum());
     let gap = largest(&(&trace(&beta) - &contracted));
     assert!(gap < 1e-12 * trace(&beta).sum().abs(), "{} against {contracted}", trace(&beta));
-    let along = |at: &Array1<f64>| {
-        read(third.contracted_trace_hessian_directional(&states(at), &specs, &weight, &u))
-    };
+    let along = |at: &Array1<f64>| read(object(at).trace_curvature(&weight, &[&u]));
     check("trace, first", &along(&beta), &trace, &u);
-    let completion = family.jeffreys_completion_outer_derivatives().expect("supplied");
-    let twice = read(completion.contracted_trace_hessian_second_directional(&states(&beta), &specs, &weight, &u, &v));
+    let twice = read(object(&beta).trace_curvature(&weight, &[&u, &v]));
     check("trace, second", &twice, &along, &v);
 }
 
