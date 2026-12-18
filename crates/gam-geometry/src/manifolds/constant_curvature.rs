@@ -29,12 +29,12 @@
 //! ```
 //!
 //! (differentiate `2w·T′ = R − T` j times by Leibniz). [`distance_kappa_jet`] composes them
-//! with [`gam_math::jet_tower::Tower2`].
+//! with [`gam_math::jet_scalar::Order2`].
 
 use ndarray::{Array1, Array2, ArrayView1};
 
 use crate::manifold::{GeometryError, GeometryResult, RiemannianManifold};
-use gam_math::jet_tower::Tower2;
+use gam_math::jet_scalar::{JetField, JetScalar, Order2};
 
 /// Where the series for `T` ends and the closed forms begin. Up to here each term is at most 0.54
 /// times the one before it, so a term that no longer moves the sum ends it.
@@ -433,7 +433,7 @@ impl RiemannianManifold for ConstantCurvature {
     }
 }
 
-type KJet = Tower2<1>;
+type KJet = Order2<1>;
 
 /// `(d, ∂d/∂κ, ∂²d/∂κ²)` of the geodesic distance `d = 2‖y − x‖·D^{−1/2}·T(κ‖y − x‖²/D)`, where
 /// only `κ` and `D = 1 + 2κ⟨x,y⟩ + κ²‖x‖²‖y‖²` move.
@@ -451,13 +451,16 @@ pub fn distance_kappa_jet(
     d.h[0][0] = 2.0 * squares;
     let inverse = 1.0 / denominator;
     let root = inverse.sqrt();
-    let reciprocal = d.compose_unary([inverse, -inverse * inverse, 2.0 * inverse.powi(3)]);
+    let reciprocal = d.compose_unary([inverse, -inverse * inverse, 2.0 * inverse.powi(3), 0.0, 0.0]);
     let argument = KJet::variable(manifold.kappa, 0) * reciprocal * (span * span);
+    let [t, t1, t2] = t_stacks3(argument.v);
     let jet = d.compose_unary([
         root,
         -0.5 * root * inverse,
         0.75 * root * inverse * inverse,
-    ]) * argument.compose_unary(t_stacks3(argument.v));
+        0.0,
+        0.0,
+    ]) * argument.compose_unary([t, t1, t2, 0.0, 0.0]);
     Ok((distance, 2.0 * span * jet.g[0], 2.0 * span * jet.h[0][0]))
 }
 

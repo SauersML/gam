@@ -2790,7 +2790,7 @@ mod anchor_tests {
                 let bj = Order2::<2>::variable(b, 1);
                 let aj = anchor_jet(d.alpha, &qj, &bj, grid.view());
                 assert_eq!(aj.value().to_bits(), d.alpha.to_bits(), "value channel is the root");
-                let tower = aj.0;
+                let tower = aj;
                 assert!((tower.g[0] - d.a_q).abs() < 1e-10 * (1.0 + d.a_q.abs()), "jet α_q {} vs {}", tower.g[0], d.a_q);
                 assert!((tower.g[1] - d.a_b).abs() < 1e-10 * (1.0 + d.a_b.abs()), "jet α_b {} vs {}", tower.g[1], d.a_b);
                 assert!((tower.h[0][0] - d.a_qq).abs() < 1e-9 * (1.0 + d.a_qq.abs()), "jet α_qq {} vs {}", tower.h[0][0], d.a_qq);
@@ -2819,14 +2819,14 @@ mod anchor_tests {
                 assert!((at.t4[1][1][1][1] - fd_bbbb).abs() < 1e-5 * (1.0 + fd_bbbb.abs()), "tower α_bbbb {} vs fd {fd_bbbb}", at.t4[1][1][1][1]);
 
                 // The q- and b-derivative jets agree with the closed form through order two.
-                let aq = anchor_q_derivative_jet(&aj, &qj, &bj, grid.view()).0;
+                let aq = anchor_q_derivative_jet(&aj, &qj, &bj, grid.view());
                 assert!((aq.v - d.a_q).abs() < 1e-10 * (1.0 + d.a_q.abs()));
                 assert!((aq.g[0] - d.a_qq).abs() < 1e-9 * (1.0 + d.a_qq.abs()), "α_q jet g[q] {} vs {}", aq.g[0], d.a_qq);
                 assert!((aq.g[1] - d.a_qb).abs() < 1e-9 * (1.0 + d.a_qb.abs()), "α_q jet g[b] {} vs {}", aq.g[1], d.a_qb);
                 assert!((aq.h[0][0] - d.a_qqq).abs() < 1e-8 * (1.0 + d.a_qqq.abs()), "α_q jet h[qq] {} vs {}", aq.h[0][0], d.a_qqq);
                 assert!((aq.h[0][1] - d.a_qqb).abs() < 1e-8 * (1.0 + d.a_qqb.abs()), "α_q jet h[qb] {} vs {}", aq.h[0][1], d.a_qqb);
                 assert!((aq.h[1][1] - d.a_qbb).abs() < 1e-8 * (1.0 + d.a_qbb.abs()), "α_q jet h[bb] {} vs {}", aq.h[1][1], d.a_qbb);
-                let ab = anchor_b_derivative_jet(&aj, &qj, &bj, grid.view()).0;
+                let ab = anchor_b_derivative_jet(&aj, &qj, &bj, grid.view());
                 assert!((ab.v - d.a_b).abs() < 1e-10 * (1.0 + d.a_b.abs()));
                 assert!((ab.g[0] - d.a_qb).abs() < 1e-9 * (1.0 + d.a_qb.abs()), "α_b jet g[q] {} vs {}", ab.g[0], d.a_qb);
                 assert!((ab.g[1] - d.a_bb).abs() < 1e-9 * (1.0 + d.a_bb.abs()), "α_b jet g[b] {} vs {}", ab.g[1], d.a_bb);

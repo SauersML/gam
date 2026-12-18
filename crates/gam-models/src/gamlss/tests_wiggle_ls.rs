@@ -1232,7 +1232,7 @@ pub(crate) fn bls_wiggle_workspace_fixture() -> (
 
 /// Release speed gate for the Hessian of a binomial location-scale wiggle row
 /// (#932): one evaluation in Taylor coordinates, whose cost does not grow with
-/// the basis width `pw`, must beat `pw` independent `Tower2<3>` compositions.
+/// the basis width `pw`, must beat `pw` independent `Order2<3>` compositions.
 ///
 /// The timed unit is one row, over cores, bases and link derivatives built once
 /// for both arms. Each arm is outlined so that its fixture-invariant work cannot
@@ -1241,7 +1241,7 @@ pub(crate) fn bls_wiggle_workspace_fixture() -> (
 #[test]
 pub(crate) fn release_measure_bls_wiggle_order2_rows_vs_per_column_tower_932() {
     use super::super::binomial_q_derivs::binomial_neglog_q_derivatives_dispatch;
-    use gam_math::jet_tower::Tower2;
+    use gam_math::jet_scalar::{JetField, JetScalar, Order2};
     use gam_math::paired_timing::{SpeedGate, batched, paired_interleaved};
 
     let (family, states) = bls_wiggle_workspace_fixture();
@@ -1262,7 +1262,7 @@ pub(crate) fn release_measure_bls_wiggle_order2_rows_vs_per_column_tower_932() {
         h[0][0] + h[0][1] + h[2][2] + h[0][2]
     }
 
-    // The naive generic assembly: per (row, column) an independent Tower2<3>
+    // The naive generic assembly: per (row, column) an independent Order2<3>
     // over (eta_t, eta_ls, betaw_j), composed exactly as the oracle above,
     // over the same core and bases built once.
     let core = binomial_location_scale_core(
@@ -1311,8 +1311,8 @@ pub(crate) fn release_measure_bls_wiggle_order2_rows_vs_per_column_tower_932() {
     #[inline(never)]
     fn tower_row(batch: &TowerBatch<'_>, row: usize, eta_t: f64, eta_ls: f64) -> f64 {
         let [m1, m2] = batch.loss[row];
-        let eta_t_t = Tower2::<3>::variable(eta_t, 0);
-        let eta_ls_t = Tower2::<3>::variable(eta_ls, 1);
+        let eta_t_t = Order2::<3>::variable(eta_t, 0);
+        let eta_ls_t = Order2::<3>::variable(eta_ls, 1);
         let q0_tower = (eta_t_t * -1.0) * (eta_ls_t * -1.0).exp();
         let pw = batch.b0.ncols();
         let mut folded = 0.0;
@@ -1320,15 +1320,15 @@ pub(crate) fn release_measure_bls_wiggle_order2_rows_vs_per_column_tower_932() {
             let mut q = q0_tower;
             for k in 0..pw {
                 let coef = if k == j {
-                    Tower2::<3>::variable(batch.betaw[j], 2)
+                    Order2::<3>::variable(batch.betaw[j], 2)
                 } else {
-                    Tower2::<3>::constant(batch.betaw[k])
+                    Order2::<3>::constant(batch.betaw[k])
                 };
                 let basis_k =
-                    q0_tower.compose_unary([batch.b0[[row, k]], batch.d0[[row, k]], batch.dd0[[row, k]]]);
+                    q0_tower.compose_unary([batch.b0[[row, k]], batch.d0[[row, k]], batch.dd0[[row, k]], 0.0, 0.0]);
                 q = q + coef * basis_k;
             }
-            let nll = q.compose_unary([0.0, m1, m2]);
+            let nll = q.compose_unary([0.0, m1, m2, 0.0, 0.0]);
             folded += nll.h[0][0] + nll.h[0][2] + nll.h[2][2];
         }
         folded

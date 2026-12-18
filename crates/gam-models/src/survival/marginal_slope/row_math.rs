@@ -1168,7 +1168,7 @@ fn rigid_feature_value<const P: usize, G: SlopeRowGeometry<P>>(
         neg_eta1,
         adjusted_derivative,
     )?;
-    Ok(nll.0.v)
+    Ok(nll.v)
 }
 
 /// Evaluate the canonical row expression without constructing the feature
