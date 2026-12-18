@@ -1,19 +1,12 @@
-//! The survival fit whose hazard carries a lognormal frailty, with a live time/baseline block.
+//! The survival fit whose hazard carries a lognormal frailty:
 //!
-//! Model:
-//!   H_0(a) = exp(q(a)),
-//!   h_0(a) = dq(a)/da,
-//!   H(a | U) = H_0(a) * exp(U),
-//!   U ~ N(mu, sigma^2),
-//!   mu = X beta + offset.
+//! ```text
+//!   H(a | U) = H_0(a)·exp(U),   H_0(a) = exp(q(a)),   U ~ N(mu, sigma²),   mu = X beta + offset.
+//! ```
 //!
-//! Unlike the old compiled-row path, the cumulative masses and baseline hazard
-//! are rebuilt inside the optimizer from the current time-basis coefficients.
-//! The family-level fit surface supports exact events, right censoring, and
-//! interval censoring `T ∈ (L, R]` (contribution `log[S(L) − S(R)]`). Interval
-//! rows carry the reserved [`LATENT_SURVIVAL_EVENT_INTERVAL`] event code and a
-//! dedicated upper-bound time channel (`time_design_right` / `q_right`). Reached
-//! from the formula DSL via `SurvInterval(L, R, event) ~ ...`.
+//! The baseline moves with the fit: its masses and hazard are formed from the current coefficients
+//! of the time block. A row is an exact event, right-censored, or an interval `T ∈ (L, R]` with
+//! `log[S(L) − S(R)]` ([`LATENT_SURVIVAL_EVENT_INTERVAL`], `SurvInterval(L, R, event)` in a formula).
 //!
 //! The binary deployment is the same fit seen through less: of an event it knows only
 //! whether it came before the exit ([`LatentResponse`]).
@@ -221,12 +214,8 @@ pub struct LatentSurvivalTermSpec {
     pub weights: Array1<f64>,
     pub derivative_guard: f64,
     pub time_block: TimeBlockInput,
-    /// Time-basis design evaluated at the interval upper bound `R` (so
-    /// `q_right = design_right · β_time + offset_right`). `None` when the data
-    /// carries no interval-censored rows; the family then reuses the exit design
-    /// for the unused `q_right` channel. When `Some`, rows whose
-    /// `event_target == LATENT_SURVIVAL_EVENT_INTERVAL` contribute the interval
-    /// likelihood `log[S(L) − S(R)]`.
+    /// The time basis at the upper ends `R` of the intervals, `q_right = design_right · β_time +
+    /// offset_right`. `None` for data without intervals.
     pub time_design_right: Option<DesignMatrix>,
     pub time_offset_right: Option<Array1<f64>>,
     /// The interval upper bounds `R` the right offsets were realized at, so the
@@ -364,12 +353,9 @@ impl LatentSurvivalFamily {
         ))
     }
 
-    /// Per-row interval upper-bound time transform `q_right = x_time_right · β_time
-    /// + time_offset_right`. Shares the time-block coefficients with `q_exit`
-    /// (same monotone basis, evaluated at `R`), so it is read off the time
-    /// block's `beta` rather than carried as an extra eta channel. For
-    /// non-interval rows `x_time_right` equals `x_time_exit`, so the (unused)
-    /// value is simply `q_exit`.
+    /// `q_right = x_time_right · β_time + time_offset_right` of every row. It shares the coefficients
+    /// of the time block, so it is read from them and is no channel of its own. A row without an
+    /// interval doesn't use it.
     fn time_q_right(
         &self,
         block_states: &[ParameterBlockState],
@@ -463,12 +449,9 @@ pub(crate) fn fit_latent_survival_terms(
     options: &BlockwiseFitOptions,
 ) -> Result<LatentSurvivalTermFitResult, FitFailure> {
     let (frailty_scale, hazard_loading) = validate_latent_inputs(data, &spec, &frailty)?;
-    // Cover the monotone I-spline baseline's unpenalized affine null direction
-    // with a REML-selected function-space shrinkage ridge, so the interval
-    // warm-start surrogates (whose likelihood has no curvature along that
-    // direction) have a unique MAP instead of refusing. No-op on blocks whose
-    // penalties already span their column space. See the installer's doc.
-    // The binary deployment has no intervals and keeps the penalties it was given.
+    // The warm start of a fit with intervals can have no curvature along the free linear direction of
+    // the baseline; the installer's doc says more. The binary deployment has no intervals and keeps
+    // the penalties it was given.
     if spec.response == LatentResponse::EventTime {
         install_latent_time_nullspace_shrinkage_penalty(&mut spec.time_block)
             .map_err(FitFailure::invariant)?;
@@ -546,39 +529,19 @@ pub(crate) fn fit_latent_survival_terms(
             mean_design.design.nrows(),
         ));
     }
-    // Interval warm start (issue #1108). Interval-censored rows contribute the
-    // NON-concave `ℓ = log[S(L) − S(R)]`; the coupled exact-joint inner Newton
-    // diverges from the cold seed (β_time = 1e-4, σ = 0.5) — the failure surfaces
-    // first as `fit_custom_family`'s outer ρ-seed startup validation rejecting
-    // every seed (`solver_started = 0`). We warm-start from a LOG-CONCAVE
-    // surrogate whose β/σ land in the interval basin, threaded via `initial_beta`
-    // (consumed by every inner solve, including each ρ-seed validation fit).
+    // A row with an interval has the term `log[S(L) − S(R)]`, which is not concave, and the joint
+    // Newton diverges from the cold seed (#1108). So such a fit starts from a surrogate that is
+    // concave and whose optimum lies in the same basin. Only `initial_beta` comes from it: the
+    // objective and its derivatives are those of the intervals.
     //
-    // Surrogate = right-censored at the bracket LOWER bound `L`, whenever the
-    // data carry a positive-weight exact failure. Its survival mass
-    // `S(L) = K_{0,B(L)}` is log-concave (PD Hessian) and — crucially — its
-    // time-block design is the SAME fixed-knot I-spline basis the interval fit
-    // uses, which is FULL RANK regardless of how heavily the inspection-grid `L`
-    // values are TIED (the basis columns are functions of the frozen knots, not
-    // of the observed time multiplicities). Unlike an exact-event surrogate it
-    // imposes NO per-row `q̇(L) > 0` hazard-derivative feasibility condition
-    // (which the tied/degenerate cold-start derivative design can violate), so it
-    // is robust where exact-event-at-L is not. The warm σ then refines from the
-    // bracket-width spread inside the (now in-basin) interval fit.
+    // With an exact failure of positive weight in the data, the surrogate censors each interval at its
+    // lower end `L`. It has the same I-spline basis on the same knots, which has full rank however
+    // many `L` are tied, and unlike an event at `L` it does not need `q̇(L) > 0`.
     //
-    // Without a positive-weight exact failure the right-censored-at-L surrogate
-    // has no failures at all: its likelihood increases toward the zero-hazard
-    // boundary (β_time → −∞) and has no interior optimum to seed from. That is a
-    // property of the data, read before any solve, so the surrogate is chosen
-    // from it: those fits take the finite lower-endpoint event surrogate (each
-    // interval row an exact event at `L`), whose failures pin an interior
-    // optimum. Neither surrogate is a retry of the other.
-    //
-    // Failure is NON-SILENT (#1108): a surrogate that errors or returns a
-    // non-finite / all-zero degenerate β is surfaced as a hard error rather than
-    // silently reverting to the diverging cold start (which masked the real
-    // failure across several attempts). Only `initial_beta` is seeded; the EXACT
-    // interval objective/gradient/Hessian are unchanged, so σ̂ is the true MLE.
+    // Without any failure that likelihood rises towards a hazard of zero and has no optimum. Then each
+    // interval is an event at its lower end. The data decide which one before any solve; neither is a
+    // second try of the other. A surrogate that fails, or whose coefficients are not finite or all
+    // zero, is an error.
     let has_interval_rows = spec
         .event_target
         .iter()
@@ -744,18 +707,13 @@ fn realize_latent_chart_point(
     Ok((family, blocks))
 }
 
-/// Fit a latent model with its nonlinear baseline chart as family-owned outer
-/// coordinates of the one LAML problem (#2714).
+/// Fit a latent model whose nonlinear baseline has parameters `θ`: `ρ` and `θ` are selected together
+/// on the exact criterion (#2714).
 ///
-/// The workflow used to search θ in a nested BFGS whose every probe was a complete
-/// REML fit, against the profile-NLL envelope gradient, which omits the Jeffreys
-/// term's mode response and the response of ρ̂ to θ. Here ρ and θ are selected
-/// together on the exact criterion. A θ moves the additive time offsets, the
-/// derivative-guard constraints built from the moved `o_D` and, for a
-/// loaded/unloaded split, the background components; no design, knot or penalty
-/// moves. θ is searched on the baseline's own domain, whose face for a Weibull shape
-/// near 0 lies where the scale is still a normal number, so a criterion that falls
-/// all the way there has its optimum on the face.
+/// `θ` moves the time offsets, the derivative guards built from the moved `o_D` and, where the
+/// frailty loads a part of the hazard only, the background. No design, knot or penalty moves. It is
+/// searched on the baseline's own range. That of a Weibull shape near 0 ends where the scale is still
+/// a normal number, so a criterion that falls all the way there has its optimum at the bound.
 fn fit_latent_baseline_axes(
     data: ArrayView2<'_, f64>,
     seed_family: &LatentSurvivalFamily,
@@ -816,15 +774,9 @@ fn fit_latent_baseline_axes(
             theta.slice(s![rho_dim..]).to_owned(),
         )
     };
-    // The coefficient mode every evaluation starts from is the certified mode of
-    // the accepted outer iterate, never the last trial's (#2714). This used to
-    // be a slot every successful evaluation overwrote, including a BFGS trial
-    // the line search then rejected. A run measured the cost on
-    // `latent_loaded_vs_unloaded_fit_selects_its_background_with_rho_2714`: seed
-    // 0's first trial at shape 0.70 solved at a higher cost, and every
-    // backtracking probe toward shape 0.01 then started from that trial's mode.
-    // The profiled criterion depended on probe order, the way #2668 and #2765
-    // measured on the other exact-joint drivers.
+    // Every evaluation starts from the certified mode of the accepted outer iterate, never from that
+    // of the last trial (#2714). Else the profiled criterion depends on the order of the trials: a
+    // line search's rejected trial would leave its mode to the ones after it (also #2668, #2765).
     let walk_signals = crate::exact_mode_branch::OuterWalkSignals::default();
     let exact_mode_branch = std::cell::RefCell::new(
         crate::exact_mode_branch::ExactCoefficientModeBranch::new(walk_signals.clone()),
@@ -1021,12 +973,9 @@ fn build_time_blockspec(
     prepared: &PreparedLatentTimeBlock,
     input: &TimeBlockInput,
 ) -> ParameterBlockSpec {
-    // The solver produces a `3·n`-long time `eta` (the `[entry; exit; deriv]`
-    // channel stack that `split_time_eta` slices). That stacked operator is
-    // the eta-producing matrix and so belongs in `stacked_design`, paired with
-    // the matching `3·n`-row stacked offset. The audit / shape-policy invariant
-    // `design.nrows() == n_obs` is satisfied by exposing the single-channel
-    // n-row exit design as `design`; the audit never inspects `stacked_design`.
+    // The `eta` of the time block is the stack `[entry; exit; rate]` of `3·n` rows, which
+    // `split_time_eta` slices, so the operator that makes it is `stacked_design`. `design` has the
+    // `n` rows of the exit, as the audit asks of every block.
     let stacked_design = stack_rows(&[
         &prepared.design_entry,
         &prepared.design_exit,
@@ -1090,15 +1039,8 @@ fn build_mean_blockspec(design: &TermCollectionDesign, offset: Array1<f64>) -> P
 fn build_log_sigma_blockspec(initial_sigma: f64, n_obs: usize) -> ParameterBlockSpec {
     ParameterBlockSpec {
         name: "log_sigma".to_string(),
-        // The frailty/dispersion scale is a single GLOBAL hyperparameter (one free
-        // coefficient), but the identifiability audit — and the canonical-row
-        // architecture generally — require every block's effective Jacobian to carry
-        // `n_obs` rows. A global scalar is realised the same way the survival
-        // location-scale `log_sigma` block is (see `BinomialLocationScaleFamily`): an
-        // `n_obs × 1` constant column of ones, so `eta = design · β` is the same scalar
-        // broadcast to every observation. This keeps it a single free parameter while
-        // exposing the `n_obs`-row shape the audit checks, and `latent_sd` reads
-        // `eta[0]` — identical across rows by construction.
+        // The log scale is one coefficient for all rows. As a column of ones its block has a row for
+        // each observation, as the audit asks of every block, and `latent_sd` reads `eta[0]`.
         design: DesignMatrix::Dense(DenseDesignMatrix::from(Arc::new(Array2::from_elem(
             (n_obs, 1),
             1.0,
@@ -1119,32 +1061,17 @@ fn build_log_sigma_blockspec(initial_sigma: f64, n_obs: usize) -> ParameterBlock
     }
 }
 
-/// Install the Marra & Wood function-space null-space shrinkage penalty (the
-/// "double penalty") on the latent-survival time block, so the monotone I-spline
-/// baseline's unpenalized affine null direction carries its own REML-selected
-/// curvature instead of being left flat.
+/// Install a second penalty on the time block that covers what its first one leaves free: the linear
+/// trend of `log Λ` in `log t` (Marra & Wood's double penalty).
 ///
-/// The I-spline value-space penalty `S_I = Lᵀ S_B[1:,1:] L` (see the `ISpline`
-/// arm of [`crate::survival::construction::build_survival_time_basis`])
-/// deliberately leaves the affine trend `d(log Λ)/d(log t)` in its 1-D null space
-/// (`constant γ ↦ affine log Λ ↦ D₂ = 0`, gam#1076): on an event-rich fit the
-/// likelihood identifies that trend, so penalizing it would only bias the
-/// baseline. But the interval-censored warm-start evaluates the same direction
-/// where the surrogate likelihood has no curvature there — the
-/// right-censored-at-`L` surrogate has no finite failures at all, and the
-/// finite-lower-endpoint surrogate's grid-tied events leave `Jᵀ W J` near-flat
-/// along the affine mode — so the MAP is non-unique and the fit refuses
-/// at convergence.
+/// The curvature penalty leaves that trend to the data on purpose (gam#1076). But the likelihood of
+/// an interval fit's warm start, with few failures or with events at tied `L`, can be flat along it.
+/// The optimum is then not unique and the fit refuses.
 ///
-/// The shared [`gam_terms::basis::function_space_nullspace_shrinkage`] builds the
-/// function-metric ridge `G Z (ZᵀGZ)⁻¹ ZᵀG` (`Z` spanning the primary penalty's
-/// null space, `G` the endpoint-averaged basis Gram), whose range is exactly that
-/// null direction, so `nᵀ S n > 0` there. It is a *second* REML coordinate:
-/// where the affine trend is identified by the data REML drives its λ toward zero
-/// (no bias — the gam#1076 behaviour is preserved), and where it is not (the
-/// interval warm-start) the ridge supplies the curvature that makes the MAP
-/// unique. Returns `Ok(false)` when the block carries no penalty with a null
-/// space (nothing to cover).
+/// The ridge is `G Z (ZᵀGZ)⁻¹ ZᵀG` ([`gam_terms::basis::function_space_nullspace_shrinkage`]), with `Z`
+/// the null space of the first penalty and `G` the Gram matrix of the basis averaged over entry and
+/// exit. It has its own strength: REML takes it to zero where the data identify the trend. `Ok(false)`
+/// when no penalty of the block has a null space.
 fn install_latent_time_nullspace_shrinkage_penalty(
     time_block: &mut TimeBlockInput,
 ) -> Result<bool, String> {
