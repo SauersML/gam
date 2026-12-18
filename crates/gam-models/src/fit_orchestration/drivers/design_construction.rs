@@ -150,7 +150,10 @@ fn fit_term_collection_on_realized_design(
             options,
         );
     }
-    let base_fit_opts = adaptive_fit_options_base(options, design);
+    let base_fit_opts = FitOptions {
+        shaped_curves: shaped_curves(design)?,
+        ..adaptive_fit_options_base(options, design)
+    };
     let fitted = FittedTermCollection {
         fit: fit_gamwith_heuristic_log_lambdas(
             design.design.clone(),
@@ -178,6 +181,36 @@ fn adaptive_fit_options_base(options: &FitOptions, design: &TermCollectionDesign
         linear_constraints: design.linear_constraints.clone(),
         ..options.clone()
     }
+}
+
+/// The curves of the smooths with a shape. `None` where another constraint is in the model, a shape
+/// is not that of a curve of one covariate, or a part of a curve carries no penalty: a flat curve
+/// would then have infinite weight against the others.
+fn shaped_curves(design: &TermCollectionDesign) -> Result<Option<ShapedCurves>, EstimationError> {
+    let Some(constraints) = &design.linear_constraints else {
+        return Ok(None);
+    };
+    let width = design.design.ncols();
+    let first = width - design.smooth.total_smooth_cols();
+    let mut held = Vec::new();
+    for term in &design.smooth.terms {
+        let Some(rows) = &term.linear_constraints_local else {
+            continue;
+        };
+        let mean_square = spline_mean_square(&term.metadata).map_err(EstimationError::BasisError)?;
+        let Some(mean_square) = mean_square.filter(|_| term.wald_unpenalized_dim() == 0) else {
+            return Ok(None);
+        };
+        held.push((first + term.coeff_range.start, &rows.a, mean_square));
+    }
+    if held.iter().map(|(_, rows, _)| rows.nrows()).sum::<usize>() != constraints.a.nrows() {
+        return Ok(None);
+    }
+    let curves: Vec<ShapedCurve<'_>> = held
+        .iter()
+        .map(|(first, rows, mean_square)| ShapedCurve { first: *first, rows, mean_square })
+        .collect();
+    ShapedCurves::of(width, &curves).map_err(EstimationError::InvalidInput)
 }
 
 fn enforce_term_constraint_feasibility(

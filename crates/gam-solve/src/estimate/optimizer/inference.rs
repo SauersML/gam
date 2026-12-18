@@ -5,7 +5,9 @@
 use super::averaged_law::{AveragedLaw, averaged_law};
 use super::inference_factor::{OriginalBasisHessianFactor, penalty_block_traces};
 use super::*;
-use crate::constrained_posterior::{ConstrainedPosteriorGeometry, constrained_posterior_correction};
+use crate::constrained_posterior::{
+    ConstrainedPosteriorGeometry, ShapedCurves, constrained_posterior_correction,
+};
 use crate::estimate::active_face::ActiveFace;
 use crate::estimate::penalty::{
     factorized_published_inverse_diagonal, factorized_standard_errors, scaled_covariance,
@@ -421,20 +423,21 @@ impl FittedDispersion {
 }
 
 /// The posterior of a fit under inequality constraints: the Gaussian its score and its
-/// Hessian give, conditioned on them.
+/// Hessian give, conditioned on them, or for `curves` the curves of the shape nearest to it.
 ///
 /// Its moments are taken in the original basis, from one solve a row and no dense
 /// inverse. Where the dispersion is zero, the constrained mode is the whole law.
 pub(super) fn constrained_posterior(
-    pirls: &PirlsResult,
+    fit: &AcceptedFit<'_, '_>,
     nearest: &NearestFeasible,
     factor: &InferenceHessianFactor,
     dispersion: &FittedDispersion,
     constraints: &pirls::LinearInequalityConstraints,
+    curves: Option<&ShapedCurves>,
 ) -> Result<ConstrainedPosteriorGeometry, EstimationError> {
+    let pirls = fit.pirls;
     let qs = &pirls.reparam_result.qs;
     let mode = nearest.mode.clone();
-    let normals = constraint_normals(pirls, factor, dispersion, constraints)?;
     let center = if dispersion.is_zero {
         mode.clone()
     } else {
@@ -447,22 +450,50 @@ pub(super) fn constrained_posterior(
         )?;
         qs.dot(&(pirls.beta_transformed.as_ref() - &step.column(0)))
     };
-    let correction = constrained_posterior_correction(normals.view(), &center, constraints)
+    let correction = match curves.filter(|_| !dispersion.is_zero) {
+        None => {
+            let normals = constraint_normals(pirls, factor, dispersion, &constraints.a)?;
+            constrained_posterior_correction(normals.view(), &center, constraints)
+        }
+        Some(curves) => {
+            let data = data_curvature(fit.state, pirls, fit.lambdas, fit.hessian)?;
+            let (rows, law) = curves
+                .law(constraints, fit.hessian, &data, &penalty(fit)?, dispersion.covariance_scale)
+                .map_err(failed)?;
+            let normals = constraint_normals(pirls, factor, dispersion, &rows)?;
+            law.correction(&rows, normals.view(), &rows.dot(&center)).map(Some)
+        }
+    };
+    let correction = correction
         .map_err(|reason| failed(format!("constrained posterior moments failed: {reason}")))?;
     Ok(ConstrainedPosteriorGeometry::with_moments(constraints.clone(), mode, center, correction))
 }
 
-/// `Vb·Aᵀ` in the original basis.
+/// `S(λ)` in the original basis.
+fn penalty(fit: &AcceptedFit<'_, '_>) -> Result<Array2<f64>, EstimationError> {
+    let mut penalty = Array2::<f64>::zeros(fit.hessian.dim());
+    let applied = crate::estimate::reml::applied_canonical_penalties_for(
+        &fit.pirls.reparam_result,
+        &fit.state.canonical_penalties,
+    )?;
+    for (block, &strength) in applied.iter().zip(fit.lambdas) {
+        let columns = block.col_range.clone();
+        penalty.slice_mut(s![columns.clone(), columns]).scaled_add(strength, &block.local);
+    }
+    Ok(penalty)
+}
+
+/// `Vb·Aᵀ` in the original basis, `rows` being `A`.
 fn constraint_normals(
     pirls: &PirlsResult,
     factor: &InferenceHessianFactor,
     dispersion: &FittedDispersion,
-    constraints: &pirls::LinearInequalityConstraints,
+    rows: &Array2<f64>,
 ) -> Result<Array2<f64>, EstimationError> {
     let qs = &pirls.reparam_result.qs;
     let solved = factor.certified_solve(
         &pirls.stabilizedhessian_transformed,
-        &qs.t().dot(&constraints.a.t()),
+        &qs.t().dot(&rows.t()),
         "constrained posterior normal geometry",
     )?;
     Ok(qs.dot(&solved) * dispersion.covariance_scale)
@@ -930,7 +961,7 @@ impl CoefficientCovariance {
     ) -> Result<(), EstimationError> {
         let truncated = posterior
             .map(|posterior| -> Result<_, EstimationError> {
-                let normals = law.applied(&posterior.constraints.a.t().to_owned())?;
+                let normals = law.applied(&posterior.normal_rows().map_err(failed)?.reversed_axes())?;
                 let slope = posterior.slope_at_mode(fit.hessian, law.scale).map_err(failed)?;
                 let moved = posterior.unconstrained_center().map_err(failed)? - &posterior.mode;
                 let shift =

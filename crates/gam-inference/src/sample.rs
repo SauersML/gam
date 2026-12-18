@@ -557,9 +557,9 @@ fn sample_standard(
             LinearCoefficientGeometry::Bounded { .. }
         )
     });
-    let constrained = saved_cone(model, &fit)
-        .map_err(|reason| format!("standard constrained-coefficient posterior: {reason}"))?
-        .is_some();
+    let cone = saved_cone(model, &fit)
+        .map_err(|reason| format!("standard constrained-coefficient posterior: {reason}"))?;
+    let constrained = cone.is_some();
     if has_bounded && constrained {
         return Err(
             "standard posterior sampling does not support a model that combines bounded() latent \
@@ -585,6 +585,9 @@ fn sample_standard(
     }
     if is_normal {
         return sample_normal_approximation(model, cfg, "standard gaussian posterior");
+    }
+    if cone.is_some_and(|cone| cone.nearest_curves().is_some()) {
+        return sample_nearest_curves(&fit, cfg);
     }
     // The quadratic expansion of a Gaussian posterior is the posterior.
     if constrained && is_gaussian {
@@ -857,6 +860,34 @@ fn sample_standard_bounded(
     .map_err(|e| format!("standard bounded-coefficient posterior sampling failed: {e}"))?;
 
     Ok(PosteriorSamples::independent(samples, InferenceCovarianceMode::Conditional))
+}
+
+/// Draws of the curves of a shape under the law of the fit's intervals: with the uncertainty of the
+/// smoothing parameters where the fit has it, as the draws of a fit without a shape.
+fn sample_nearest_curves(
+    fit: &UnifiedFitResult,
+    cfg: &SamplingConfig,
+) -> Result<PosteriorSamples, String> {
+    let geometry = fit.geometry.as_ref().ok_or("the saved fit has no coefficient geometry")?;
+    let gauge = &geometry.coefficient_gauge;
+    let mode = fit.published_covariance_mode();
+    let (ambient, law) = fit.constrained_law(mode).map_err(|error| error.to_string())?;
+    let count = CHAINS * cfg.n_samples;
+    let seed = chain_stream_seed(cfg.seed, 0, 0x7290_C047_5D6E_B14D);
+    let draws = law.curve_draws(&ambient, count, seed)?;
+    let shape = (CHAINS, cfg.n_samples, draws.ncols());
+    let draws = crate::truncated_gaussian::HmcDraws {
+        chains: draws.into_shape_with_order(shape).map_err(|error| error.to_string())?,
+        warmup_transitions: 0,
+        accepted: count,
+    };
+    let mut result = draws.into_result(PosteriorSampler::NearestCurve);
+    result.covariance = mode;
+    if !gauge.is_identity() {
+        let saved = result.samples.dot(&gauge.t_full.t()) + &gauge.affine_shift;
+        result.set_samples(saved);
+    }
+    Ok(result)
 }
 
 /// Draws from the posterior of a saved fit at its smoothing parameters.

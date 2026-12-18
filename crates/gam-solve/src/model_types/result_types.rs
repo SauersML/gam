@@ -1193,6 +1193,9 @@ pub struct FitOptions {
     pub tol: f64,
     pub nullspace_dims: Vec<usize>,
     pub linear_constraints: Option<crate::pirls::LinearInequalityConstraints>,
+    /// The curves `linear_constraints` hold to a shape, where nothing else is constrained. Their
+    /// posterior is then that of the nearest curve of the shape, not a normal cut off at it.
+    pub shaped_curves: Option<crate::constrained_posterior::ShapedCurves>,
     /// Use Jeffreys/Firth bias reduction for supported likelihoods.
     ///
     /// Model-fitting paths must pass this explicitly through every objective
@@ -1235,6 +1238,7 @@ impl Default for FitOptions {
             tol: 1e-6,
             nullspace_dims: Vec::new(),
             linear_constraints: None,
+            shaped_curves: None,
             firth_bias_reduction: false,
             rho_prior: gam_problem::RhoPrior::default(),
             evidence_only: false,

@@ -130,6 +130,9 @@ mod cone_laplace;
 #[cfg(test)]
 mod held_by_multipliers_tests;
 mod normal_lift;
+mod nearest_curve;
+use nearest_curve::{NearestCurveRule, node_normals};
+pub use nearest_curve::{NearestCurveLaw, ShapedCurve, ShapedCurves};
 pub use cone_laplace::{
     ConeLaplace, ConeLaplaceFirstOrder, ConeLaplaceMotion, ConeLaplacePairMotion, ConeLaplaceRefusal,
     ConeRowMotion, raised_precision,
@@ -221,9 +224,36 @@ pub struct ConstrainedPosteriorCorrection {
     /// What the other rows the law reaches ask of the retained ones: `walls.a · u ≥ walls.b`,
     /// beside `u ≥ 0`. A row that these leave without a say in the moments is not among them.
     pub walls: LinearInequalityConstraints,
+    /// The law of `u` where it is not the normal cut off at the constraints, but the curves of a
+    /// shape nearest to a normal one. The fields above are then its moments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nearest: Option<NearestCurveLaw>,
 }
 
 impl ConstrainedPosteriorCorrection {
+    /// The rows `T` and the bounds `t` of the coordinates `u = T·β − t`: the retained rows of
+    /// `constraints`, and those that complete the curves of a [`NearestCurveLaw`].
+    pub fn coordinates(
+        &self,
+        constraints: &LinearInequalityConstraints,
+    ) -> Result<(Array2<f64>, Array1<f64>), String> {
+        if let Some(&row) = self.rows.iter().find(|&&row| row >= constraints.a.nrows()) {
+            return Err(format!(
+                "retained row {row} is outside the {}-row constraint system it indexes",
+                constraints.a.nrows()
+            ));
+        }
+        let rows = constraints.a.select(Axis(0), &self.rows);
+        let bounds = constraints.b.select(Axis(0), &self.rows);
+        let Some(law) = &self.nearest else {
+            return Ok((rows, bounds));
+        };
+        let open = Array1::zeros(law.free().nrows());
+        let joined = ndarray::concatenate(Axis(0), &[rows.view(), law.free().view()]);
+        let limits = ndarray::concatenate(Axis(0), &[bounds.view(), open.view()]);
+        joined.and_then(|rows| Ok((rows, limits?))).map_err(|error| error.to_string())
+    }
+
     /// `Σ ← Σ − G Δ Gᵀ`, in place. The correction is rank `q`, so this never
     /// allocates a second `p × p` matrix next to the one being corrected.
     pub fn apply_to_covariance_in_place(&self, covariance: &mut Array2<f64>) {
@@ -311,7 +341,8 @@ impl ConstrainedPosteriorCorrection {
                 constraints.a.ncols()
             ));
         }
-        let q = self.rows.len();
+        let (retained, _) = self.coordinates(constraints)?;
+        let q = retained.nrows();
         if self.lift.ncols() != q || self.removed_normal_variance.dim() != (q, q) {
             return Err(format!(
                 "truncated covariance: {q} retained row(s) against a lift of {} column(s) and a \
@@ -319,17 +350,6 @@ impl ConstrainedPosteriorCorrection {
                 self.lift.ncols(),
                 self.removed_normal_variance.dim()
             ));
-        }
-        let mut retained = Array2::<f64>::zeros((q, p));
-        for (position, &row) in self.rows.iter().enumerate() {
-            if row >= constraints.a.nrows() {
-                return Err(format!(
-                    "truncated covariance: retained row {row} is outside the {}-row constraint \
-                     system it indexes",
-                    constraints.a.nrows()
-                ));
-            }
-            retained.row_mut(position).assign(&constraints.a.row(row));
         }
 
         // `W = A Σ Aᵀ` on the retained face, recomputed from the very Σ being
@@ -811,6 +831,9 @@ impl ConstrainedPosteriorGeometry {
             correction.removed_normal_variance *= scale * scale;
             correction.normal_mean_shift *= scale;
             correction.walls.b *= scale;
+            if let Some(law) = correction.nearest.as_mut() {
+                law.rescale(scale);
+            }
         }
     }
 
@@ -854,9 +877,24 @@ impl ConstrainedPosteriorGeometry {
         })
     }
 
+    /// The law of the curves with a shape, where it is not the normal cut off at the constraints.
+    pub fn nearest_curves(&self) -> Option<&NearestCurveLaw> {
+        self.correction.as_ref().and_then(|correction| correction.nearest.as_ref())
+    }
+
+    /// The rows whose products with the covariance [`Self::under`] takes.
+    pub fn normal_rows(&self) -> Result<Array2<f64>, String> {
+        match &self.correction {
+            Some(correction) if correction.nearest.is_some() => {
+                Ok(correction.coordinates(&self.constraints)?.0)
+            }
+            _ => Ok(self.constraints.a.clone()),
+        }
+    }
+
     /// This posterior with the uncertainty `C = J·V_ρ·Jᵀ` of the smoothing parameters added to the
     /// covariance `Σ` of its Gaussian. `self` is the conditional law, the one without `C`.
-    /// `normals` is `(Σ + C)·Aᵀ`, and `shift` is `C·g` with `g` the
+    /// `normals` is `(Σ + C)·Aᵀ`, `A` the [`Self::normal_rows`], and `shift` is `C·g` with `g` the
     /// slope of the log density at the mode ([`Self::slope_at_mode`]). A constraint too far away to
     /// matter leaves the correction of an unconstrained fit.
     ///
@@ -868,11 +906,27 @@ impl ConstrainedPosteriorGeometry {
     ///
     /// The moments are taken again, because a lift derived from another covariance is not a
     /// projector for this one (#2705).
+    ///
+    /// The law of the nearest curves keeps the centre: it is the free fit's, which has no slope at
+    /// its mode ([`NearestCurveLaw`]).
     pub fn under(
         &self,
         normals: ArrayView2<'_, f64>,
         shift: &Array1<f64>,
     ) -> Result<Self, String> {
+        if let Some((correction, law)) =
+            self.correction.as_ref().and_then(|held| Some((held, held.nearest.as_ref()?)))
+        {
+            let (rows, bounds) = correction.coordinates(&self.constraints)?;
+            let center = rows.dot(self.unconstrained_center()?) - bounds;
+            let mut covariance = rows.dot(&normals);
+            gam_linalg::matrix::symmetrize_in_place(&mut covariance);
+            let law = law.under(covariance);
+            return Ok(Self {
+                correction: Some(law.correction(&rows, normals, &center)?),
+                ..self.clone()
+            });
+        }
         let center = self.unconstrained_center()? + shift;
         let correction = constrained_posterior_correction(normals, &center, &self.constraints)?;
         Ok(Self {
@@ -891,7 +945,7 @@ impl ConstrainedPosteriorGeometry {
     ) -> Result<(Array2<f64>, Self), String> {
         let mut ambient = conditional + correction;
         gam_linalg::matrix::symmetrize_in_place(&mut ambient);
-        let normals = ambient.dot(&self.constraints.a.t());
+        let normals = ambient.dot(&self.normal_rows()?.t());
         let law = self.under(normals.view(), &correction.dot(slope))?;
         Ok((ambient, law))
     }
@@ -918,6 +972,10 @@ impl ConstrainedPosteriorGeometry {
         average: impl Fn(Option<&Walls>) -> Result<Option<T>, String>,
         normals: impl Fn(&T) -> Result<Array2<f64>, String>,
     ) -> Result<Option<T>, String> {
+        // The nearest curves are those of the free fit, which no constraint holds.
+        if self.nearest_curves().is_some() {
+            return average(None);
+        }
         let out_of_reach = |law: &Self| matches!(law.correction(), Ok(None));
         if out_of_reach(self) {
             let Some(added) = average(None)? else {
@@ -954,6 +1012,47 @@ impl ConstrainedPosteriorGeometry {
             free[[column, moving + place]] = 1.0;
         }
         Ok(Walls { mode: self.mode.clone(), constrained, free })
+    }
+
+    /// `count` draws of the coefficients under the law of the curves with a shape, a row for each,
+    /// `ambient` being the covariance of its Gaussian. Consecutive ones come from one chain, and
+    /// they lie as far apart in it as the certified moments allow.
+    pub fn curve_draws(
+        &self,
+        ambient: &Array2<f64>,
+        count: usize,
+        seed: u64,
+    ) -> Result<Array2<f64>, String> {
+        use gam_linalg::faer_ndarray::FaerCholesky;
+
+        let correction = self.correction()?;
+        let Some((correction, law)) = correction.and_then(|held| Some((held, held.nearest.as_ref()?)))
+        else {
+            return Err("this posterior has no law of nearest curves".to_string());
+        };
+        let (rows, bounds) = correction.coordinates(&self.constraints)?;
+        let location = self.unconstrained_center()?;
+        let center = rows.dot(location) - bounds;
+        let rule = law.rule(&center, seed)?;
+        let chains = nearest_curve::CHAINS;
+        let each = count.div_ceil(chains);
+        let length = rule.certified_nodes()?.max(each);
+        let root = ambient
+            .cholesky(faer::Side::Lower)
+            .map_err(|error| format!("the covariance of a constrained posterior: {error:?}"))?
+            .lower_triangular();
+        let root = &root - &correction.lift.dot(&rows.dot(&root));
+        let mut draws = Array2::zeros((count, location.len()));
+        for (chain, mut part) in draws.axis_chunks_iter_mut(Axis(0), each.max(1)).enumerate() {
+            let nodes = rule.nodes(chain, 0, length)?;
+            for (draw, mut coefficients) in part.rows_mut().into_iter().enumerate() {
+                let node = (draw + 1) * length / each - 1;
+                let rest = Array1::from_vec(node_normals(chain, node, seed, location.len())?);
+                let moved = correction.lift.dot(&(&nodes.row(node) - &center)) + root.dot(&rest);
+                coefficients.assign(&(location + &moved));
+            }
+        }
+        Ok(draws)
     }
 
     /// The covariance of this posterior, `ambient` being that of its Gaussian. It is a sum of
@@ -1040,9 +1139,13 @@ impl ConstrainedPosteriorGeometry {
                     correction.lift.nrows()
                 ));
             }
+            let beside = correction.nearest.as_ref().map_or(0, |law| law.free().nrows());
             if correction.removed_normal_variance.dim() != (q, q)
                 || correction.normal_mean_shift.len() != q
-                || correction.rows.len() != q
+                || correction.rows.len() + beside != q
+                || correction.nearest.as_ref().is_some_and(|law| {
+                    law.free().ncols() != dimension || law.tables().any(|table| table.dim() != (q, q))
+                })
                 || correction.walls.a.dim() != (correction.walls.b.len(), q)
             {
                 return Err(format!(
@@ -1077,6 +1180,7 @@ impl ConstrainedPosteriorGeometry {
                 .chain(correction.normal_mean_shift.iter())
                 .chain(&correction.walls.a)
                 .chain(&correction.walls.b)
+                .chain(correction.nearest.iter().flat_map(|law| law.tables().chain([law.free()]).flatten()))
                 .any(|value| !value.is_finite())
             {
                 return Err(
@@ -1107,8 +1211,16 @@ impl ConstrainedPosteriorGeometry {
 /// lattice under a deterministic shift of its own and a prefix sequence, so it grows from `N`
 /// to `2N` nodes by visiting `N..2N` alone. Comparing consecutive doublings of one lattice
 /// cannot see its bias.
+///
+/// For curves nearest to a normal one ([`NearestCurveLaw`]) a replicate is an independent chain,
+/// whose nodes all weigh the same.
 pub struct ConstrainedPosteriorJointRule {
-    rule: OrthantRule,
+    rule: JointRule,
+}
+
+enum JointRule {
+    Orthant(OrthantRule),
+    Nearest { rule: NearestCurveRule, tangent_dimension: usize, seed: u64 },
 }
 
 impl ConstrainedPosteriorJointRule {
@@ -1129,13 +1241,39 @@ impl ConstrainedPosteriorJointRule {
             tangent_dimension,
             JOINT_RULE_REPLICATES,
         )?;
-        Ok(Self { rule })
+        Ok(Self { rule: JointRule::Orthant(rule) })
+    }
+
+    /// The rule of the coordinates of `correction`, whichever law they have.
+    pub fn of(
+        correction: &ConstrainedPosteriorCorrection,
+        normal_center: &Array1<f64>,
+        normal_covariance: &Array2<f64>,
+        tangent_dimension: usize,
+    ) -> Result<Self, String> {
+        match &correction.nearest {
+            Some(law) => Self::of_curves(law, normal_center, tangent_dimension, 0),
+            None => Self::new(normal_center, normal_covariance, &correction.walls, tangent_dimension),
+        }
+    }
+
+    fn of_curves(
+        law: &NearestCurveLaw,
+        center: &Array1<f64>,
+        tangent_dimension: usize,
+        seed: u64,
+    ) -> Result<Self, String> {
+        let rule = law.rule(center, seed)?;
+        Ok(Self { rule: JointRule::Nearest { rule, tangent_dimension, seed } })
     }
 
     /// Independently shifted replicate lattices the rule carries. A certificate
     /// read from their spread has one degree of freedom fewer.
     pub fn replicates(&self) -> usize {
-        self.rule.replicates()
+        match &self.rule {
+            JointRule::Orthant(rule) => rule.replicates(),
+            JointRule::Nearest { .. } => nearest_curve::CHAINS,
+        }
     }
 
     /// The relative accuracy the law's constraint-normal moments are certified to.
@@ -1161,8 +1299,18 @@ impl ConstrainedPosteriorJointRule {
         last: usize,
         mut visit: impl FnMut(f64, &Array1<f64>, &[f64]) -> Result<(), String>,
     ) -> Result<(), String> {
-        let mut point = Array1::<f64>::zeros(self.rule.dimension());
-        self.rule.for_each_block(replicate, first, last, |block| {
+        let rule = match &self.rule {
+            JointRule::Orthant(rule) => rule,
+            JointRule::Nearest { rule, tangent_dimension, seed } => {
+                let nodes = rule.nodes(replicate, first, last)?;
+                return nodes.rows().into_iter().zip(first..last).try_for_each(|(point, node)| {
+                    let tangent = node_normals(replicate, node, *seed, *tangent_dimension)?;
+                    visit(0.0, &point.to_owned(), &tangent)
+                });
+            }
+        };
+        let mut point = Array1::<f64>::zeros(rule.dimension());
+        rule.for_each_block(replicate, first, last, |block| {
             for (node, &log_weight) in block.log_weight().iter().enumerate() {
                 if log_weight == f64::NEG_INFINITY {
                     continue;
@@ -1307,6 +1455,7 @@ pub fn constrained_posterior_correction(
             normal_mean_shift: mean - normal_center,
             rows: face.rows,
             walls,
+            nearest: None,
         };
         let mean = correction.posterior_mean(unconstrained_center);
         standardize_slack(others, &mean, constraints)?;

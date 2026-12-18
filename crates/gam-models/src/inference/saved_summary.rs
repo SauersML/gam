@@ -835,7 +835,8 @@ pub fn saved_model_summary(model: &FittedModel) -> Result<SummaryPayload, Estima
     let information_criteria = summary_information_criteria(&fit)?;
     let mut notes = summary_notes(model);
     let constrained = fit.geometry.as_ref().and_then(|geometry| geometry.constrained_posterior.as_ref());
-    if constrained.is_some_and(|posterior| posterior.holds_the_mode()) {
+    let cut_off = constrained.filter(|posterior| posterior.nearest_curves().is_none());
+    if cut_off.is_some_and(|posterior| posterior.holds_the_mode()) {
         notes.push(HELD_BY_A_CONSTRAINT.to_string());
     }
     use gam_solve::model_types::SmoothingCorrectionMethod;

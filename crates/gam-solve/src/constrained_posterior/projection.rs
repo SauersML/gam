@@ -25,6 +25,7 @@
 //! count and of the number of prediction rows.
 
 use super::orthant_rule::{OrthantRule, certified_orthant_moments, interval_on_a_line};
+use super::nearest_curve::{CHAINS, NearestCurveRule};
 use super::{
     ConstrainedPosteriorCorrection, ConstrainedPosteriorGeometry, scalar_truncated_quantile,
 };
@@ -72,9 +73,45 @@ struct ProjectionTruncation<'a> {
     cubature: OnceLock<Result<ProjectionCubature, String>>,
 }
 
+/// A rule over `u`: the lattices of a normal cut off at the constraints, or the chains of the curves
+/// nearest to a normal one, whose nodes all weigh the same.
+enum NormalRule {
+    Orthant(OrthantRule),
+    Nearest(NearestCurveRule),
+}
+
+impl NormalRule {
+    fn replicates(&self) -> usize {
+        match self {
+            Self::Orthant(rule) => rule.replicates(),
+            Self::Nearest(_) => CHAINS,
+        }
+    }
+
+    /// Hand over the first `count` nodes of a replicate, their log weights and their points as
+    /// columns, block by block.
+    fn for_each_block(
+        &self,
+        replicate: usize,
+        count: usize,
+        mut visit: impl FnMut(&[f64], ArrayView2<'_, f64>),
+    ) -> Result<(), String> {
+        match self {
+            Self::Orthant(rule) => rule.for_each_block(replicate, 0, count, |block| {
+                visit(block.log_weight(), block.point().view());
+                Ok(())
+            }),
+            Self::Nearest(rule) => {
+                visit(&vec![0.0; count], rule.nodes(replicate, 0, count)?.t());
+                Ok(())
+            }
+        }
+    }
+}
+
 /// The rule over `u`, with the node count it certifies at.
 struct ProjectionCubature {
-    rule: OrthantRule,
+    rule: NormalRule,
     nodes_per_replicate: usize,
     /// Certified covariance of `u`.
     covariance: Array2<f64>,
@@ -141,8 +178,7 @@ impl<'a> ConstrainedProjectionLaw<'a> {
         let truncation = match geometry.correction()? {
             None => None,
             Some(correction) => {
-                let rows = geometry.constraints.a.select(Axis(0), &correction.rows);
-                let bounds = geometry.constraints.b.select(Axis(0), &correction.rows);
+                let (rows, bounds) = correction.coordinates(&geometry.constraints)?;
                 let normal_center = rows.dot(unconstrained_center) - bounds;
                 let mut normal_covariance = rows.dot(&ambient_covariance.dot(&rows.t()));
                 gam_linalg::matrix::symmetrize_in_place(&mut normal_covariance);
@@ -237,7 +273,8 @@ impl<'a> ConstrainedProjectionLaw<'a> {
                 ambient_variance,
                 removable[row],
             )?;
-            if lift.len() == 1 && residual_variance == 0.0 && lift[0] != 0.0 {
+            let cut_off = truncation.correction.nearest.is_none();
+            if cut_off && lift.len() == 1 && residual_variance == 0.0 && lift[0] != 0.0 {
                 // Measured from the lower end of what the walls leave.
                 let (low, high) = interval_on_a_line(&truncation.correction.walls)?;
                 laws.push(ProjectedLaw::Scalar {
@@ -333,6 +370,14 @@ impl ProjectionTruncation<'_> {
     fn cubature(&self) -> Result<&ProjectionCubature, String> {
         self.cubature
             .get_or_init(|| {
+                if let Some(law) = &self.correction.nearest {
+                    let rule = law.rule(&self.normal_center, 0)?;
+                    return Ok(ProjectionCubature {
+                        nodes_per_replicate: rule.certified_nodes()?,
+                        rule: NormalRule::Nearest(rule),
+                        covariance: &self.normal_covariance - &self.correction.removed_normal_variance,
+                    });
+                }
                 let rule = OrthantRule::new(
                     &self.normal_center,
                     &self.correction.walls,
@@ -340,7 +385,7 @@ impl ProjectionTruncation<'_> {
                 )?;
                 let certified = certified_orthant_moments(&rule, &self.normal_covariance)?;
                 Ok(ProjectionCubature {
-                    rule,
+                    rule: NormalRule::Orthant(rule),
                     nodes_per_replicate: certified.nodes_per_replicate,
                     covariance: certified.covariance,
                 })
@@ -385,20 +430,19 @@ impl ProjectionCubature {
                 .map(|&replicate| {
                     let mut part = empty.clone();
                     let mut log_scale = f64::NEG_INFINITY;
-                    self.rule.for_each_block(replicate, 0, self.nodes_per_replicate, |block| {
+                    self.rule.for_each_block(replicate, self.nodes_per_replicate, |log_weights, points| {
                         let heaviest =
-                            block.log_weight().iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                            log_weights.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                         if heaviest > log_scale {
                             let rescale = (log_scale - heaviest).exp();
                             part.iter_mut().for_each(|sums| sums.rescale(rescale));
                             log_scale = heaviest;
                         }
-                        let weights: Vec<f64> = block
-                            .log_weight()
+                        let weights: Vec<f64> = log_weights
                             .iter()
                             .map(|log_weight| (log_weight - log_scale).exp())
                             .collect();
-                        let values = lifts.dot(block.point());
+                        let values = lifts.dot(&points);
                         for ((sums, row), &offset) in
                             part.iter_mut().zip(values.outer_iter()).zip(&offsets)
                         {
@@ -408,7 +452,6 @@ impl ProjectionCubature {
                                 }
                             }
                         }
-                        Ok(())
                     })?;
                     Ok((log_scale, part))
                 })

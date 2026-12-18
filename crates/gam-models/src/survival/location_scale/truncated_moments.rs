@@ -213,29 +213,40 @@ fn raw_cone(fit: &UnifiedFitResult) -> Result<LinearInequalityConstraints, Strin
 }
 
 /// The truncated law before its residual covariance is factored.
-struct TruncatedLawPieces {
+struct TruncatedLawPieces<'a> {
     center: Array1<f64>,
     ambient: Array2<f64>,
     lift: Array2<f64>,
     normal_center: Array1<f64>,
     normal_covariance: Array2<f64>,
     residual_covariance: Array2<f64>,
-    walls: LinearInequalityConstraints,
+    correction: &'a ConstrainedPosteriorCorrection,
 }
 
-impl TruncatedLawPieces {
+impl TruncatedLawPieces<'_> {
     /// The law as a rule over whole coefficient vectors of `fit`'s cone.
     fn into_draws(self, fit: &UnifiedFitResult) -> Result<TruncatedCoefficientDraws, String> {
         let residual_factor = leading_first(factorize_psd_covariance(
             &self.residual_covariance,
             "truncated residual covariance",
         )?);
-        let rule = ConstrainedPosteriorJointRule::new(
+        let rule = ConstrainedPosteriorJointRule::of(
+            self.correction,
             &self.normal_center,
             &self.normal_covariance,
-            &self.walls,
             residual_factor.ncols(),
         )?;
+        // The nodes of the nearest curves have the shape by construction. Many of their rows are
+        // exactly zero, where the rounding of a whole coefficient vector must not count as outside.
+        let cone = if self.correction.nearest.is_some() {
+            let width = self.center.len();
+            FitCone::new(LinearInequalityConstraints {
+                a: Array2::zeros((0, width)),
+                b: Array1::zeros(0),
+            })
+        } else {
+            FitCone::of(fit)?
+        };
         Ok(TruncatedCoefficientDraws {
             center: self.center,
             ambient: self.ambient,
@@ -243,7 +254,7 @@ impl TruncatedLawPieces {
             normal_center: self.normal_center,
             rule,
             residual_factor,
-            cone: FitCone::of(fit)?,
+            cone,
         })
     }
 }
@@ -336,25 +347,15 @@ impl<'a> ConeFrame<'a> {
 
     /// The law's pieces from its truncation `correction`, the correction's raw
     /// `lift` and the law's raw AMBIENT covariance.
-    fn pieces(
+    fn pieces<'c>(
         &self,
         constrained: &ConstrainedPosteriorGeometry,
-        correction: &ConstrainedPosteriorCorrection,
+        correction: &'c ConstrainedPosteriorCorrection,
         lift: Array2<f64>,
         ambient: Array2<f64>,
-    ) -> Result<TruncatedLawPieces, String> {
-        let active_dimension = self.transform.ncols();
-        let unconstrained_center = constrained.unconstrained_center()?;
-        let retained = correction.rows.len();
-
-        let mut normal_center = Array1::<f64>::zeros(retained);
-        let mut constraint_rows = Array2::<f64>::zeros((retained, active_dimension));
-        for (position, &row) in correction.rows.iter().enumerate() {
-            let a = constrained.constraints.a.row(row);
-            normal_center[position] =
-                a.dot(unconstrained_center) - constrained.constraints.b[row];
-            constraint_rows.row_mut(position).assign(&a);
-        }
+    ) -> Result<TruncatedLawPieces<'c>, String> {
+        let (constraint_rows, bounds) = correction.coordinates(&constrained.constraints)?;
+        let normal_center = constraint_rows.dot(constrained.unconstrained_center()?) - bounds;
 
         // `W = AΣAᵀ` lives in the ACTIVE frame while the covariance we hold is
         // the raw lift of it. `Tᵀ` is surjective onto the active frame (the
@@ -378,17 +379,19 @@ impl<'a> ConeFrame<'a> {
         let residual_root = &ambient_factor - &lift.dot(&pulled_rows.dot(&ambient_factor));
         let residual_covariance = symmetrize(&residual_root.dot(&residual_root.t()));
 
-        // `Δ = W − Cov[u]` with both PSD, so `0 ≤ Δ_kk ≤ W_kk`. `Δ` is READ from
+        // `Δ = W − Cov[u]` with both PSD, so `0 ≤ Δ_kk ≤ W_kk`: cutting off takes variance away. The
+        // nearest curves can have more than `W_kk`. `Δ` is READ from
         // the correction while `W` is RECONSTRUCTED here from the raw ambient
         // covariance, so this compares two independently-produced numbers. A
         // covariance that reached us on a different scale than the one the
         // correction was built on breaks it immediately, where a ratio-shaped
         // check would cancel the scale and read clean.
-        for k in 0..retained {
+        for k in 0..normal_center.len() {
             let removed = correction.removed_normal_variance[[k, k]];
             let total = normal_covariance[[k, k]];
             let slack = ORTHANT_REMOVED_VARIANCE_SLACK * total.abs().max(removed.abs());
-            if !(removed >= -slack && removed <= total + slack) {
+            let taken_away = removed >= -slack || correction.nearest.is_some();
+            if !(taken_away && removed <= total + slack) {
                 return Err(format!(
                     "truncated coefficient law: the removed variance \
                      {removed:.6e} on retained row {k} is not within [0, {total:.6e}], the \
@@ -406,7 +409,7 @@ impl<'a> ConeFrame<'a> {
             normal_center,
             normal_covariance,
             residual_covariance,
-            walls: correction.walls.clone(),
+            correction,
         })
     }
 }

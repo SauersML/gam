@@ -4,5 +4,6 @@ mod duchon_replay_penalty_topology_2433;
 mod gaussian_location_scale;
 mod margslope_matern_slope_slowdown;
 mod shape_constraints;
+mod shaped_posterior;
 mod smooth_extrapolation_axes_whole_class;
 mod tps_smallk_basis_regression;
