@@ -105,9 +105,8 @@ fn validate_lat_lon_matrix(
 
 /// The columns of the realized design in those of a method's own basis.
 ///
-/// The collection takes the columns of other terms out of the smooth and keeps the composed
-/// transform in the spec, so that a prediction has the columns that were fitted (#1246). Before
-/// that every column stays: neither basis has the constant, so none has to go for it.
+/// Every column stays, since neither basis has the constant. What other terms can do is taken out
+/// by the collection, which keeps its own transform for that.
 fn sphere_chart(
     spec: &SphericalSplineBasisSpec,
     columns: usize,
