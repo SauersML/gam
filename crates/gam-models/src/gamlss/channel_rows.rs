@@ -40,7 +40,7 @@
 
 use super::*;
 use gam_linalg::faer_ndarray::fast_atb;
-use ndarray::{CowArray, Ix2};
+use ndarray::{Array3, CowArray, Ix2};
 use std::borrow::Borrow;
 use std::ops::Range;
 
@@ -687,6 +687,18 @@ impl Channels {
         sums
     }
 
+    /// The channels that read coefficients.
+    fn reading_channels(&self) -> Vec<usize> {
+        (0..self.designs.len()).filter(|&c| !self.ranges[c].is_empty()).collect()
+    }
+
+    /// The pairs of these channels, the first never behind the second.
+    fn pairs(&self) -> Vec<(usize, usize)> {
+        let reading = self.reading_channels();
+        let from = |(at, &c): (usize, &usize)| reading[at..].iter().map(move |&d| (c, d));
+        reading.iter().enumerate().flat_map(from).collect()
+    }
+
     /// `Xᵀ M X`, where `M` is a derivative of the Hessian of rows `R` along
     /// `directions` directions.
     fn congruence<const K: usize, R: ChannelRow<K>>(
@@ -694,11 +706,10 @@ impl Channels {
         directions: i32,
         weights: impl Fn(usize) -> [[f64; K]; K] + Sync,
     ) -> Result<RowCoeffOperator, String> {
-        let count = self.designs.len();
-        let pairs: Vec<(usize, usize)> = (0..count)
-            .flat_map(|c| (c..count).map(move |d| (c, d)))
+        let pairs: Vec<(usize, usize)> = self
+            .pairs()
+            .into_iter()
             .filter(|&(c, d)| R::TAYLOR_ORDER[c] + R::TAYLOR_ORDER[d] <= directions)
-            .filter(|&(c, d)| !self.ranges[c].is_empty() && !self.ranges[d].is_empty())
             .collect();
         let used = pairs.iter().map(|&(_, d)| d + 1).max().unwrap_or(0);
         let channels = self.ranges.iter().cloned().zip(self.designs.iter().cloned());
@@ -772,29 +783,140 @@ impl Channels {
         places.into_iter().map(operator).collect()
     }
 
-    /// `D_a D_v D_u H` for every coefficient `a`, where each channel reads coefficients of its own.
-    /// The third direction enters linearly: a row is differentiated once along each channel, and
-    /// `a` weights that by its column of the channel's design (#2677).
-    pub(crate) fn hessians_along_both_and_each<const K: usize, R: ChannelRow<K> + Sync>(
+    /// `vec(Uᵀ D_a M U)` for every coefficient `a`, one row each, where `U` is `basis` and `M` the
+    /// derivative of the Hessian along the directions of `fixed`, two at most.
+    ///
+    /// At one row `D_a M = Xᵀ R[X e_a] X` with an `R` that is linear in its direction, so with
+    /// `G = X U` it is `Σ_c X_c[a]·Gᵀ R[e_c] G`. One product of each channel's design with these
+    /// numbers serves every `a`, and no matrix over the coefficients is formed (#2668). They are
+    /// symmetric, and the product takes the upper half.
+    pub(crate) fn along_each_within<const K: usize, R: ChannelRow<K> + Sync>(
         &self,
-        u: &Array1<f64>,
-        v: &Array1<f64>,
+        fixed: &[&Array1<f64>],
+        basis: ArrayView2<'_, f64>,
         rows: &[R],
-    ) -> Result<Vec<RowCoeffOperator>, String> {
-        let (along_u, along_v) = (self.along(u)?, self.along(v)?);
-        let mut operators = Vec::with_capacity(self.coefficient_count());
-        for (c, design) in self.designs.iter().enumerate() {
-            let fifth = rows.par_iter().enumerate().map(|(i, row)| {
-                row.fifth([&at(&along_u, i), &at(&along_v, i), &unit(c)])
-            });
-            let fifth = fifth.collect::<Result<Vec<_>, String>>()?;
-            for column in design.rows(0..rows.len()).columns() {
-                operators.push(self.congruence::<K, R>(3, |i| {
-                    fifth[i].map(|line| line.map(|entry| column[i] * entry))
-                })?);
+    ) -> Result<Array2<f64>, String> {
+        self.reads(basis.nrows())?;
+        let fixed = fixed.iter().map(|u| self.along(u)).collect::<Result<Vec<_>, _>>()?;
+        let curvature = |i: usize, e: &[f64; K]| match fixed.as_slice() {
+            [] => Ok(rows[i].curvature_along(e)),
+            [u] => Ok(rows[i].curvature_along_both(&at(u, i), e)),
+            [u, v] => rows[i].fifth([&at(u, i), &at(v, i), e]),
+            _ => Err(format!("a row has no derivative along {} directions", fixed.len() + 1)),
+        };
+        let reading = self.reading_channels();
+        let basis = basis.to_owned();
+        let width = basis.ncols();
+        let half = width * (width + 1) / 2;
+        let mut upper = Array2::<f64>::zeros((self.coefficient_count(), half));
+        let chunk = chunk_rows(half + reading.len() * width);
+        for start in (0..rows.len()).step_by(chunk) {
+            let designs = self.design_rows(&(start..(start + chunk).min(rows.len())));
+            let within = self.on_rows(&designs, &basis);
+            for &c in &reading {
+                let mut weighted = Array2::<f64>::zeros((designs[c].nrows(), half));
+                let lines = weighted.axis_iter_mut(Axis(0)).into_par_iter().enumerate();
+                lines.try_for_each_init(
+                    || Array1::<f64>::zeros(width),
+                    |right, (i, mut line)| {
+                        let curvature = curvature(start + i, &unit(c))?;
+                        for &d in &reading {
+                            right.fill(0.0);
+                            let mut moved = false;
+                            for &e in &reading {
+                                let entry = finite(start + i, curvature[d][e])?;
+                                if entry != 0.0 {
+                                    right.scaled_add(entry, &within[e].row(i));
+                                    moved = true;
+                                }
+                            }
+                            if !moved {
+                                continue;
+                            }
+                            let mut end = 0;
+                            for (s, &left) in within[d].row(i).iter().enumerate() {
+                                let start = end;
+                                end += width - s;
+                                line.slice_mut(s![start..end]).scaled_add(left, &right.slice(s![s..]));
+                            }
+                        }
+                        Ok::<_, String>(())
+                    },
+                )?;
+                let mut upper_c = upper.slice_mut(s![self.ranges[c].clone(), ..]);
+                upper_c += &fast_atb(&designs[c], &weighted);
             }
         }
-        Ok(operators)
+        let mut axes = Array2::<f64>::zeros((upper.nrows(), width * width));
+        for (mut axis, upper) in axes.rows_mut().into_iter().zip(upper.rows()) {
+            let places = (0..width).flat_map(|s| (s..width).map(move |t| (s, t)));
+            for ((s, t), &entry) in places.zip(upper) {
+                axis[s * width + t] = entry;
+                axis[t * width + s] = entry;
+            }
+        }
+        Ok(axes)
+    }
+
+    /// `⟨D_a D_u H, W_b⟩` for every coefficient `a` and each symmetric `W_b` of `weights`, one
+    /// matrix for every `u` of `directions`.
+    ///
+    /// At one row it is `Σ_c X_c[a]·⟨F[X u, e_c], X W_b Xᵀ⟩`. The products `X W_b Xᵀ` serve all
+    /// directions, and no `D_a D_u H` is formed (#2668).
+    pub(crate) fn along_each_against<const K: usize, R: ChannelRow<K> + Sync>(
+        &self,
+        directions: &[Array1<f64>],
+        weights: &[Array2<f64>],
+        rows: &[R],
+    ) -> Result<Vec<Array2<f64>>, String> {
+        for weight in weights {
+            self.reads(weight.nrows())?;
+            self.reads(weight.ncols())?;
+        }
+        let moved = self.along_each(&directions.iter().collect::<Vec<_>>())?;
+        let pairs = self.pairs();
+        let nothing = Array2::<f64>::zeros((self.coefficient_count(), weights.len()));
+        let mut traces = vec![nothing; directions.len()];
+        let chunk = chunk_rows(pairs.len() * weights.len());
+        for start in (0..rows.len()).step_by(chunk) {
+            let designs = self.design_rows(&(start..(start + chunk).min(rows.len())));
+            let held = designs[0].nrows();
+            let mut grams = Array3::<f64>::zeros((weights.len(), held, pairs.len()));
+            let by_weight = grams.axis_iter_mut(Axis(0)).into_par_iter().zip(weights);
+            by_weight.for_each(|(mut gram, weight)| {
+                let left = self.on_rows(&designs, weight);
+                for (mut column, &(c, d)) in gram.columns_mut().into_iter().zip(&pairs) {
+                    let left = left[c].slice(s![.., self.ranges[d].clone()]);
+                    let sides = left.rows().into_iter().zip(designs[d].rows());
+                    for (slot, (left, right)) in column.iter_mut().zip(sides) {
+                        *slot = left.dot(&right);
+                    }
+                }
+            });
+            for (u, traces) in traces.iter_mut().enumerate() {
+                for c in self.reading_channels() {
+                    let mut weighted = Array2::<f64>::zeros((held, weights.len()));
+                    let lines = weighted.axis_iter_mut(Axis(0)).into_par_iter().enumerate();
+                    lines.try_for_each(|(i, mut line)| {
+                        let along = at_direction(&moved, start + i, u);
+                        let fourth = rows[start + i].curvature_along_both(&along, &unit(c));
+                        // `W_b` is symmetric, so a pair of two channels counts twice.
+                        let entries = pairs.iter().map(|&(d, e)| {
+                            let times = if d == e { 1.0 } else { 2.0 };
+                            finite(start + i, times * fourth[d][e])
+                        });
+                        let entries = entries.collect::<Result<Array1<f64>, GamlssError>>()?;
+                        for (slot, gram) in line.iter_mut().zip(grams.outer_iter()) {
+                            *slot = gram.row(i).dot(&entries);
+                        }
+                        Ok::<_, GamlssError>(())
+                    })?;
+                    let mut traces_c = traces.slice_mut(s![self.ranges[c].clone(), ..]);
+                    traces_c += &fast_atb(&designs[c], &weighted);
+                }
+            }
+        }
+        Ok(traces)
     }
 
     /// `term` along the unit vector of every coefficient.

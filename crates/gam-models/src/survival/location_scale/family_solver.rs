@@ -1,5 +1,6 @@
 use super::*;
 use crate::gamlss::channel_rows::{ChannelRow, Channels};
+use crate::gamlss::likelihood_rows::{jeffreys_information_forms, jeffreys_information_hooks};
 use gam_problem::ConstraintSet;
 use opt::{BacktrackConfig, backtracking_line_search, constants};
 use std::convert::Infallible;
@@ -837,29 +838,6 @@ impl CustomFamily for SurvivalLocationScaleFamily {
         )
     }
 
-    /// [`Self::joint_jeffreys_information_directional_derivative_with_specs`] along every
-    /// coefficient axis, from one dynamic geometry. The fixed-width row kernel also builds each
-    /// row's derivative stacks once for all axes; the matrices are the same bit for bit.
-    fn joint_jeffreys_information_directional_derivative_all_axes_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-    ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        let p_total = specs.iter().map(|spec| spec.design.ncols()).sum::<usize>();
-        if p_total == 0 {
-            return Ok(None);
-        }
-        let dynamic = self.build_dynamic_geometry(block_states)?;
-        if !self.has_wiggle() {
-            let kernel = self.survival_ls_row_kernel_rescaled(&dynamic, 0.0);
-            return crate::row_kernel::row_kernel_directional_derivative_all_axes(&kernel)
-                .map(Some);
-        }
-        let at_mode = self.wiggle_channels(&dynamic, 0.0)?;
-        let along = |axis: &Array1<f64>| hessian_along::<SLS_WIGGLE_K, _>(&at_mode, axis);
-        at_mode.0.along_every_axis(along).map(Some)
-    }
-
     fn joint_jeffreys_information_second_directional_derivative_with_specs(
         &self,
         block_states: &[ParameterBlockState],
@@ -879,59 +857,7 @@ impl CustomFamily for SurvivalLocationScaleFamily {
         )
     }
 
-    /// `I''[u, e_a]` along one mode response `u` for every coefficient axis, which the Jeffreys `H_Φ`
-    /// drift asks for once per outer direction. One dynamic geometry serves all axes; the matrices
-    /// are those of the single-axis hook bit for bit (#2668, #2106).
-    fn joint_jeffreys_information_second_directional_all_axes_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        d_beta_u_flat: &Array1<f64>,
-    ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        self.validate_joint_specs(
-            specs,
-            "SurvivalLocationScaleFamily joint Jeffreys all-axes second directional derivative",
-        )?;
-        let u = self.joint_direction(
-            "joint Jeffreys all-axes second directional derivative",
-            d_beta_u_flat,
-        )?;
-        let dynamic = self.build_dynamic_geometry(block_states)?;
-        if !self.has_wiggle() {
-            let kernel = self.survival_ls_row_kernel_rescaled(&dynamic, 0.0);
-            return crate::row_kernel::row_kernel_second_directional_derivative_all_axes(&kernel, u)
-                .map(Some);
-        }
-        let at_mode = self.wiggle_channels(&dynamic, 0.0)?;
-        let along = |axis: &Array1<f64>| {
-            hessian_along_pair::<SLS_WIGGLE_K, _>(&at_mode, d_beta_u_flat, axis)
-        };
-        at_mode.0.along_every_axis(along).map(Some)
-    }
-
-    /// Without a wiggle the family contracts `I''[δ, e_a]` against the Jeffreys drift's
-    /// kernels in one pass (#2668).
-    fn jeffreys_axis_contractions(
-        &self,
-    ) -> Option<&dyn crate::custom_family::JeffreysAxisContractions> {
-        if !self.has_wiggle() {
-            Some(self)
-        } else {
-            None
-        }
-    }
-
-    /// Without a wiggle the family forms the rotated first information rows from its
-    /// projected channel rows (#2668).
-    fn jeffreys_rotated_first_derivative(
-        &self,
-    ) -> Option<&dyn crate::custom_family::JeffreysRotatedFirstDerivative> {
-        if !self.has_wiggle() {
-            Some(self)
-        } else {
-            None
-        }
-    }
+    jeffreys_information_hooks!();
 
     /// `∇²_β tr(W · I(β))` for the unscaled observed information: the same
     /// fourth-order row contraction that
@@ -1469,77 +1395,7 @@ fn hessian_along_pair<const K: usize, R: ChannelRow<K> + Sync>(
     Ok(along[0].to_dense())
 }
 
-impl crate::custom_family::JeffreysThirdInformationDerivative for SurvivalLocationScaleFamily {
-    /// Third beta-directional derivative of the same unscaled observed
-    /// information returned by `joint_jeffreys_information_with_specs`, along
-    /// every canonical axis: `{I'''[u, v, e_a]}`. Each row's fifth-order
-    /// contraction with `(u, v)` is built once and pulled back per axis (#2677).
-    fn third_directional_all_axes(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        d_beta_u_flat: &Array1<f64>,
-        d_beta_v_flat: &Array1<f64>,
-    ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        self.validate_joint_specs(
-            specs,
-            "SurvivalLocationScaleFamily joint Jeffreys third directional derivative",
-        )?;
-        let dynamic = self.build_dynamic_geometry(block_states)?;
-        let kernel = self.survival_ls_row_kernel_rescaled(&dynamic, 0.0);
-        crate::row_kernel::row_kernel_third_directional_derivative_all_axes(
-            &kernel,
-            d_beta_u_flat.as_slice().ok_or_else(|| {
-                "joint Jeffreys third directional u must be contiguous".to_string()
-            })?,
-            d_beta_v_flat.as_slice().ok_or_else(|| {
-                "joint Jeffreys third directional v must be contiguous".to_string()
-            })?,
-        )
-        .map(Some)
-    }
-}
-
-impl crate::custom_family::JeffreysRotatedFirstDerivative for SurvivalLocationScaleFamily {
-    /// The rows `vec(sym(Uᵀ I'[e_a] U))` from each row's nine third contractions and its channel
-    /// rows projected onto `U`, so the `p` dense axis matrices are never formed (#2668).
-    fn first_directional_rotated_all_axes(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        basis: ndarray::ArrayView2<'_, f64>,
-    ) -> Result<Array2<f64>, String> {
-        self.validate_joint_specs(
-            specs,
-            "SurvivalLocationScaleFamily joint Jeffreys rotated first directional derivative",
-        )?;
-        let dynamic = self.build_dynamic_geometry(block_states)?;
-        let kernel = self.survival_ls_row_kernel_rescaled(&dynamic, 0.0);
-        kernel.directional_derivative_rotated_all_axes(basis)
-    }
-}
-
-impl crate::custom_family::JeffreysAxisContractions for SurvivalLocationScaleFamily {
-    /// `⟨I''[δ, e_a], K_b⟩` for every drift direction in one pass on the row kernel. The kernel
-    /// products are formed once per row for the batch, and each direction contracts nine
-    /// fourth-order rows, so no `p × p` axis matrix is materialized (#2668).
-    fn second_directional_axis_contractions_each(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        directions: &[Array1<f64>],
-        kernels: &dyn Fn() -> Vec<Array2<f64>>,
-        consume: &mut dyn FnMut(usize, Array2<f64>) -> Result<(), String>,
-    ) -> Result<(), String> {
-        self.validate_joint_specs(
-            specs,
-            "SurvivalLocationScaleFamily joint Jeffreys all-axes second directional contractions",
-        )?;
-        let dynamic = self.build_dynamic_geometry(block_states)?;
-        let kernel = self.survival_ls_row_kernel_rescaled(&dynamic, 0.0);
-        kernel.second_directional_axis_contractions_each(directions, &kernels(), consume)
-    }
-}
+jeffreys_information_forms!(SurvivalLocationScaleFamily, third);
 
 /// The joint Hessian and its derivatives along many directions at one β: the geometry and the scale
 /// are computed once.
