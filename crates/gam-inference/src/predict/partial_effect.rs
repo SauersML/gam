@@ -469,8 +469,6 @@ pub struct PartialEffectRecord {
     pub level: f64,
     pub pointwise_critical: f64,
     pub simultaneous_critical: f64,
-    pub simulations: usize,
-    pub seed: u64,
     pub axes: Vec<String>,
     pub axis_levels: Vec<Option<PartialEffectAxisLevels>>,
     pub axis_values: Option<Vec<Vec<f64>>>,
@@ -501,8 +499,6 @@ impl PartialEffect {
             level: bands.level,
             pointwise_critical: bands.pointwise_critical,
             simultaneous_critical: bands.simultaneous_critical,
-            simulations: bands.simulations,
-            seed: bands.seed,
             axes: table.axes.clone(),
             axis_levels: table
                 .axis_levels

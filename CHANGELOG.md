@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **`difference_smooth()` has two options less.** `n_sim=` and `seed=` set how the band for the whole curve is
+  simulated. The number of draws follows from the level, as in `partial_dependence()`, and a band is the same in
+  every run. Its table no longer has `covariance_corrected`, which said the same as `covariance_kind`.
+  `PartialEffect.simulations` and `PartialEffect.seed` are gone, also from the JSON of `gam partial-effect`.
 - **A survival location that varies in time has its bound in the model.** With `threshold_time_k` the location
   can outrun the clock, and a row's survival would then rise at the time it leaves. The search met this only as
   steps that the row refused. It is now a bound on the coefficients at every row's exit time: the fit can stop
