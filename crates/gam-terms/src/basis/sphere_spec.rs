@@ -92,6 +92,8 @@ pub enum SphericalSplineIdentifiability {
     FrozenTransform { transform: Array2<f64> },
 }
 
+crate::basis::frozen_chart!(SphericalSplineIdentifiability);
+
 impl Default for SphericalSplineBasisSpec {
     fn default() -> Self {
         Self {

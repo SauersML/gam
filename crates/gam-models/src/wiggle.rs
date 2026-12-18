@@ -28,11 +28,8 @@ impl From<&LinkWiggleFormulaSpec> for WiggleBlockConfig {
     }
 }
 
-/// Semantic identity of one canonical I-spline penalty block.
-///
-/// The order of these values is the smoothing-parameter order. Persisting the
-/// topology prevents inference code from guessing a derivative order from a
-/// lambda index or inventing a zero block when the guess is invalid.
+/// What one I-spline penalty block is, in the order of the smoothing parameters. Saved, so that nobody
+/// has to guess a derivative order from the place of a strength.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum WigglePenaltyBlockKind {
@@ -40,14 +37,11 @@ pub enum WigglePenaltyBlockKind {
     NullspaceShrinkage { derivative_order: usize },
 }
 
-/// Complete semantic description of a realized monotone-wiggle penalty list.
+/// What a monotone wiggle's penalties are.
 ///
-/// `derivative_orders` is already canonicalized into the exact roughness-block
-/// order used by fitting: primary first, followed by deduplicated additional
-/// orders. `blocks` additionally records whether the primary roughness emitted
-/// a function-metric nullspace shrinkage coordinate. For example, an order-one
-/// anchored I-spline roughness is full rank, so `double_penalty=true` emits no
-/// synthetic ridge block.
+/// `derivative_orders` stand in the fitting order: the primary roughness, then the others without
+/// repeats. `blocks` also says whether the primary one has a shrinkage of its null space: a roughness of
+/// order one on an anchored I-spline has full rank and gets none, also with `double_penalty=true`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct WigglePenaltyMetadata {
     pub derivative_orders: Vec<usize>,
@@ -71,26 +65,17 @@ pub(crate) struct SelectedWiggleBasis {
     pub penalty_metadata: WigglePenaltyMetadata,
 }
 
-// gam#2695: the WARP knot generator. A monotone warp is composed onto a
-// β-dependent index, so a boundary knot's multiplicity is a step in the basis's
-// own derivative tower and therefore in the inner objective. Warp blocks build
-// their knots here; the clamped `gam_terms::basis::initializewiggle_knots_from_seed`
-// stays for bases evaluated on FIXED data — a response transform — where the
-// evaluation point never moves across that boundary.
+// gam#2695: the knots of a WARP, which is composed onto an index that moves with β. The multiplicity of
+// a boundary knot is then a step in the inner objective. `initializewiggle_knots_from_seed`, with clamped
+// ends, is for a basis on FIXED data, a response transform, whose points never cross that boundary.
 pub(crate) use gam_terms::basis::monotone_warp_knots_from_seed;
 
-/// The highest derivative of a composed warp's basis that must be continuous
-/// for the optimized objective to be continuously differentiable (gam#2695).
+/// The highest derivative of a composed warp's basis that must be continuous for the inner objective to
+/// be continuously differentiable (gam#2695).
 ///
-/// A composed warp is not evaluated on fixed data. It sits on the model's index,
-/// `q = q₀ + Σ_j βw_j·I_j(q₀)` with `q₀ = −η_t·e^{−η_ls}`, so `q₀` moves with β
-/// while the knots stay where the seed put them, and the objective differentiates
-/// the basis rather than merely evaluating it.
-///
-/// # Read off the row program, not argued
-///
-/// `sls_wiggle_program` composes the basis into the row at two places, and
-/// the second is the one that sets this order:
+/// A composed warp sits on the model's index, `q = q₀ + Σ_j βw_j·I_j(q₀)` with `q₀ = −η_t·e^{−η_ls}`, so
+/// `q₀` moves with β while the knots stay, and the objective differentiates the basis.
+/// `sls_wiggle_program` composes it into the row twice, and the second place sets the order:
 ///
 /// ```text
 ///   q₁ʷ = q₁ + Σ βw_j·I_j(q₁)          stack [I, I′, I″, I‴, I⁗]
@@ -98,71 +83,35 @@ pub(crate) use gam_terms::basis::monotone_warp_knots_from_seed;
 ///   g   = η_t′ + m₁·q̇₀,  and  ℓ ∋ −d·log g
 /// ```
 ///
-/// `H = ∂²(−ℓ)/∂β²` is the order-2 coefficient of that jet, and `m₁`'s order-2
-/// coefficient reads its stack's slot 2 — which, because `m₁` is built from `I′`,
-/// is **`I‴`**. `Φ = ½ Σ g(λ(Z_JᵀHZ_J))` is a TERM OF THE OBJECTIVE, not a
-/// diagnostic about it — the inner NLL is `−ℓ + ½βᵀSβ − Φ` — so the objective's
-/// own value reads `I‴`, and a step in `I‴` is a jump in the function the trust
-/// region compares two points on.
-///
-/// Continuity of the objective value is necessary but not sufficient for the
-/// analytic-gradient optimizer. Its Newton right-hand side and convergence gate
-/// consume `∇Φ`, so the objective has to be `C¹` wherever an event row's moving
-/// index crosses a knot. Which basis order that pins is MEASURED, not derived:
-/// the production `∇Φ` was driven across such a crossing at
-/// every degree from 3 to 6 and the gap read at two straddles 100× apart. The
-/// gap shrinks 99.5× at degree 4 and ≈100× at 5 and 6 (a continuous gradient)
-/// and 1.02× at degree 3 (a step). So the order that must stay continuous is
-/// the third: degree 4 is the first `C¹` degree. The exact outer curvature
-/// evaluates the fourth and fifth derivatives, but does not require them to be
-/// continuous.
-///
-/// # The whole ladder, so the floor is read for what it buys
-///
-/// This constant is the highest order that must remain continuous. Each lowering
-/// of the row jet reads one order higher through `m₁`'s shifted stack, and each
-/// has a named consumer:
+/// Each derivative of the row therefore reads one order more of the basis:
 ///
 /// ```text
 ///   jet order  lowering                          basis order  consumer
 ///   0          value                             I′  (m₁)     ℓ in the accept test
 ///   1          gradient                          I″  (m₁)     ∇ℓ, KKT residual
 ///   2          row_order2 → H                    I‴  (m₁)     Φ = ½Σ g(λ(Z_JᵀHZ_J))  <- objective VALUE
-///   3          row_third_contracted → ∂H/∂β      I⁗  (m₁)     ∇Φ (Newton rhs, KKT residual), Daleckii–Krein H_Φ
-///   4          row_fourth_contracted → ∂²H/∂β²   I⁗′ (m₁)     exact Jeffreys completion, outer second directional
+///   3          row_third_contracted → ∂H/∂β      I⁗  (m₁)     ∇Φ (Newton rhs, KKT residual), H_Φ
+///   4          row_fourth_contracted → ∂²H/∂β²   I⁗′ (m₁)     exact Jeffreys completion, outer second
 /// ```
 ///
-/// A degree-`d` I-spline is `C^{d−1}` at a simple knot. The table would read
-/// as "∇Φ needs `I⁗` continuous, hence degree 5", and that reading was shipped
-/// once (`793b9d072`): its own non-vacuity arm then refused, because on the
-/// production gradient the degree-4 crossing gap scales linearly with the
-/// straddle (ratio 99.5 for a 100× shrink) while the degree-3 gap does not
-/// (ratio 1.02). Whatever the assembled `∂H/∂β` contracts against at a
-/// crossing, the piecewise-constant part of `I⁗` does not survive into `∇Φ`,
-/// and the piecewise-constant `I‴` of degree 3 does. The constant is the
-/// measured order, `3`, hence degree `4`. The knot-crossing arms in
-/// `survival/location_scale/tests.rs` pin it on the production gradient:
-/// degree 3 jumps, and the built degree closes.
+/// `Φ` is a term of the inner objective `−ℓ + ½βᵀSβ − Φ`, so a step in `I‴` is a jump in what the trust
+/// region compares. The optimizer also reads `∇Φ`, so the objective has to be `C¹` where an event row's
+/// index crosses a knot.
+///
+/// The table would ask for a continuous `I⁗`, degree 5. That is too much, and the order is MEASURED: the
+/// gap of the production `∇Φ` across a knot shrinks 99.5 times at degree 4 when the two points move 100
+/// times closer, about 100 times at 5 and 6, and 1.02 times at degree 3. The piecewise constant part of
+/// `I⁗` does not reach `∇Φ`; that of `I‴` does. The knot-crossing tests in
+/// `survival/location_scale/tests.rs` hold it there.
 pub(crate) const COMPOSED_WARP_REQUIRED_CONTINUOUS_BASIS_DERIVATIVE_ORDER: usize = 3;
 
-/// The smallest public degree at which a composed warp's basis is continuous to
-/// [`COMPOSED_WARP_REQUIRED_CONTINUOUS_BASIS_DERIVATIVE_ORDER`], hence the
-/// smallest degree at which the inner objective is continuously differentiable.
+/// The smallest degree at which a composed warp is continuous to
+/// [`COMPOSED_WARP_REQUIRED_CONTINUOUS_BASIS_DERIVATIVE_ORDER`]: an I-spline of degree `d` is `C^{d−1}` at
+/// a simple knot.
 ///
-/// A degree-`d` I-spline is `C^{d−1}` at a knot of multiplicity one, so the
-/// requirement `d − 1 ≥ order` is what this returns. Nothing is chosen: the
-/// order comes from the objective and the `−1` from the spline.
-///
-/// # Why this RAISES the degree instead of refusing it
-///
-/// `5139b8977` derived the same floor and REFUSED below it. That was reverted in
-/// `3c530dbda` for a reason that still holds: a refusal breaks every working fit
-/// that asked for degree 2 and buys none of them a fit. The requirement is not a
-/// statement about what the user may ask for — it is a property of the objective
-/// the model then has to minimise, in the same class as "a B-spline basis needs
-/// at least `degree + 1` knots". So a composed warp is BUILT at this degree, the
-/// realised degree is what the block, the knots, the penalties and the saved
-/// metadata all carry, and the raise is logged rather than silent.
+/// A smaller request is RAISED to it and not refused: the objective needs it, as a B-spline basis needs
+/// `degree + 1` knots, and a refusal would give nobody a fit. The degree that was built stands in the
+/// block, the knots, the penalties and the saved model, and the raise is logged.
 #[inline]
 pub(crate) fn composed_warp_minimum_degree() -> usize {
     COMPOSED_WARP_REQUIRED_CONTINUOUS_BASIS_DERIVATIVE_ORDER + 1
@@ -170,68 +119,39 @@ pub(crate) fn composed_warp_minimum_degree() -> usize {
 
 #[inline]
 pub(crate) fn monotone_wiggle_internal_degree(degree: usize) -> Result<usize, String> {
-    // Public monotone-wiggle degree refers to the value basis. The low-level
-    // I-spline builder integrates a degree-`internal_degree` specification
-    // into a degree-`internal_degree + 1` value basis, so we subtract one here
-    // to keep the public degree and the per-span value degree aligned.
+    // The public degree is that of the values. The I-spline builder integrates a spline of one degree
+    // less.
     degree
         .checked_sub(1)
         .filter(|&internal_degree| internal_degree >= 1)
         .ok_or_else(|| "monotone wiggle degree must be >= 2".to_string())
 }
 
-/// Build the exact ordered function-space penalty set for an anchored
-/// I-spline monotone wiggle.
+/// The penalties of an anchored I-spline wiggle, in the order of `derivative_orders`, which has no
+/// repeats. Every matrix is the function Gram `C^T S_B C`. Only the null space of the first order, the
+/// primary roughness, is eligible for the double penalty.
 ///
-/// `derivative_orders` must already be in the fitting order and contain no
-/// duplicates. The first order is the primary roughness; only its structural
-/// null space is eligible for the separate double-penalty coordinate. Every
-/// matrix comes from the canonical `C^T S_B C` function Gram, never a
-/// coefficient difference or identity metric.
+/// # No direction is left without a penalty (gam#2647)
 ///
-/// # The assembled set always has a trivial joint null space (gam#2647)
-///
-/// A monotone link warp is not an ordinary smooth. It is composed onto a free
-/// index — `q = q₀ + w(q₀)` with `q₀ = −η_t·e^{−η_ls}` (binomial location-scale)
-/// — and the index carries its own free scale. That makes the warp's LINEAR
-/// direction a gauge rather than a shape ([`CentredWarp`] has none): for any `s > 0`,
+/// A link warp is composed onto a free index, `q = q₀ + w(q₀)` with `q₀ = −η_t·e^{−η_ls}`, which has a
+/// free scale of its own. The warp's LINEAR direction is therefore a gauge ([`CentredWarp`] has none):
+/// for any `s > 0`,
 ///
 /// ```text
 ///   (β_index, β_w)  ↦  (β_index / s,  β_w + (s−1)·ℓ),      B·ℓ = (u − left)
 /// ```
 ///
-/// reproduces the same `q` on every row inside the knot hull, because
-/// `q₀/s + (s−1)(q₀/s − left) + w(q₀/s)` is `q₀` up to the constant the warp can
-/// itself absorb. The likelihood is exactly invariant along that orbit. The
-/// PENALTY is not: the index block is penalized, so `½βᵀSβ` falls like `1/s²`
-/// there. If `ℓ` is unpenalized the penalized objective therefore decreases
-/// monotonically in `s` and has **no minimiser** — the inner solve walks the
-/// orbit forever, `‖β‖∞` diverging while `½βᵀSβ` falls exactly like `‖β‖⁻²`,
-/// which is the measured signature on gam#2647.
+/// gives the same `q` on every row inside the knots, up to a constant that the warp absorbs. The
+/// likelihood does not change along that orbit, but the penalty of the index falls like `1/s²`. If `ℓ` has
+/// no penalty the criterion has **no minimiser**, and the inner solve walks the orbit for ever.
 ///
-/// An order-`k` anchored I-spline roughness has structural nullity `k − 1`, so
-/// every set whose smallest order exceeds one leaves `ℓ` free unless something
-/// closes it. `double_penalty` is a user knob and cannot be the thing that
-/// decides whether the criterion is bounded below, so the closure below is
-/// unconditional: after assembling the requested roughness blocks, the JOINT
-/// null space of the set (at unit smoothing) is computed in the function metric
-/// and, when non-trivial, one shrinkage coordinate spanning it is appended.
+/// A roughness of order `k` leaves `k − 1` directions free, so every set whose smallest order exceeds one
+/// leaves `ℓ`. Whether the criterion is bounded can't hang on the user's `double_penalty`: the JOINT null
+/// space of the set is computed in the function metric, and if there is one, a shrinkage of it is
+/// appended, with a strength that REML chooses. The default `[1, 2, 3]` has none.
 ///
-/// The binomial location-scale model has the analogous index-scale gauge
-/// `(β_t, β_ls) ↦ (c·β_t, β_ls + ln c)`, but there the orbit direction is the
-/// log-σ intercept column itself, so the formula builder removes it
-/// structurally by building the log-σ design without an intercept (#3879).
-/// Here the orbit direction `ℓ` lives inside the warp basis's penalty null
-/// space rather than in a droppable design column, so it is closed by a
-/// penalty coordinate instead.
-///
-/// It is a **no-op on every already-well-posed configuration**: the shipped
-/// default (`orders = [1, 2, 3]`) contains the order-one roughness, which is
-/// full rank on the anchored basis, so the joint null space is already trivial
-/// and nothing is appended; likewise whenever `double_penalty` already closed a
-/// single-order set. Only configurations whose criterion is otherwise unbounded
-/// gain a coordinate, and that coordinate's strength is chosen by REML like any
-/// other.
+/// The index scale of the binomial location-scale model, `(β_t, β_ls) ↦ (c·β_t, β_ls + ln c)`, is a
+/// column of the design, the intercept of log σ, and is left out there (#3879).
 pub fn canonical_wiggle_function_penalties(
     knots: &Array1<f64>,
     degree: usize,
@@ -294,29 +214,15 @@ fn penalties_in_chart(
         }
     }
 
-    // Gauge closure (gam#2647) — see the type-level note above. The joint null
-    // space is read off the SUM of the assembled blocks at unit smoothing, which
-    // is `null(Σ S_j) = ⋂_j null(S_j)` exactly because every `S_j` is PSD, so a
-    // direction survives only when NO requested block penalizes it. Reading the
-    // sum (rather than the primary alone) is what makes this both complete —
-    // a multi-order set is judged by what it collectively leaves free — and
-    // idempotent: when `double_penalty` already emitted a shrinkage coordinate,
-    // that coordinate is inside the sum, the intersection is empty, and nothing
-    // is appended. Tagged with the PRIMARY derivative order, so a single-order
-    // set with `double_penalty = true` and one with `double_penalty = false`
-    // produce the same topology, which is the point.
+    // The closure of gam#2647, above. Every block is positive semidefinite, so the null space of their
+    // SUM is what NO block penalizes; a double penalty is one of them, and then nothing is appended.
+    // Tagged with the PRIMARY order, so that a single order has the same blocks with and without
+    // `double_penalty`.
     //
-    // Each block enters the sum divided by its OWN mean diagonal. Without that
-    // the test would not be "does any block penalize this direction" but "does
-    // any block penalize it comparably to the stiffest block present": an
-    // order-3 roughness has eigenvalues orders above an order-1 roughness on the
-    // same knots, so on the shipped default (`orders = [1, 2, 3]`) the order-1
-    // block — which is the one that closes the gauge — would sit inside the
-    // rank tolerance of the order-3 block and the sum would report a null space
-    // that does not exist, appending a coordinate to a configuration that never
-    // needed one. A per-block scale is the only thing that makes the
-    // intersection `⋂_j null(S_j)` the quantity actually computed, and it is
-    // derived from the matrices rather than chosen.
+    // Each block is divided by its OWN mean diagonal. A roughness of order 3 has eigenvalues orders above
+    // one of order 1 on the same knots: unscaled, the order-1 block that closes the gauge in `[1, 2, 3]`
+    // would lie inside the rank tolerance of the other, and the sum would show a null space that isn't
+    // there.
     let primary_order = derivative_orders[0];
     let joint_dim = matrices.first().map_or(0, |m| m.nrows());
     if joint_dim > 0 {
@@ -329,10 +235,7 @@ fn penalties_in_chart(
             }
             joint.scaled_add(1.0 / mean_diagonal, matrix);
         }
-        // Failure here is propagated rather than swallowed. Skipping the closure
-        // on a set we cannot certify as closed would ship exactly the criterion
-        // this exists to prevent, and silently — a refusal naming the reason is
-        // the strictly more useful outcome.
+        // An error is passed on: without the closure the criterion could have no minimiser.
         let function_gram = gam_terms::basis::ispline_function_gram(knots.view(), internal_degree)
             .map_err(|error| {
                 format!(
@@ -409,19 +312,11 @@ fn wiggle_block_from_canonical_penalties(
     })
 }
 
-/// Build a monotone I-spline block carrying the COMPLETE requested penalty set.
+/// A monotone I-spline block with ALL the penalty orders asked for.
 ///
-/// Callers that want several derivative orders must come through here rather
-/// than building a primary-order block and appending the rest: the gauge closure
-/// in [`canonical_wiggle_function_penalties`] is a property of the assembled set
-/// (it asks what the set collectively leaves unpenalized), so it can only be
-/// decided once, on the final list. Assembling in two stages would judge the
-/// primary order alone and could both add a coordinate the later orders made
-/// unnecessary and miss one they left open.
-///
-/// The emitted order is unchanged from the previous two-stage assembly —
-/// primary roughness, its optional double-penalty coordinate, then the extra
-/// orders in the order given — so persisted penalty topologies are unaffected.
+/// All at once, because the closure in [`canonical_wiggle_function_penalties`] asks what the whole set
+/// leaves free; the primary order alone could get a block that the others make needless. They stand as the
+/// primary roughness, its double penalty if any, and the other orders as given.
 pub fn buildwiggle_block_input_from_orders(
     seed: ArrayView1<'_, f64>,
     knots: &Array1<f64>,
@@ -443,35 +338,14 @@ pub(crate) fn monotone_wiggle_basis_from_knots(
     monotone_wiggle_basis_with_derivative_order(seed, knots, degree, 0)
 }
 
-/// A monotone warp basis and every derivative order of it, as one function on
-/// all of `ℝ`.
+/// A derivative of a monotone warp's basis, as one function on all of `ℝ`.
 ///
-/// # What a warp needs that a shape basis does not (gam#2695)
-///
-/// A shape basis is evaluated on fixed data, so how smooth it is at a knot is
-/// invisible. A warp is composed onto the model's own index,
-/// `q = q₀ + Σ_j βw_j·I_j(q₀)` with `q₀ = −η_t·e^{−η_ls}`, so `q₀` moves with β
-/// while the knots stay where the seed put them, and the inner objective
-/// differentiates the composition:
-///
-/// ```text
-///     ℓ            reads  w′        (the event Jacobian q̇ = (1 + w′)·r)
-///     ∇ℓ           reads  w″
-///     H            reads  w‴        and Φ = ½Σ g(λ(Z_JᵀHZ_J)) reads H
-///     ∇Φ = ∂H/∂β   reads  w⁗
-/// ```
-///
-/// `Φ` is part of the objective the trust region accepts on, so a step in any
-/// of `w′ … w‴` is a step in the objective, and `actual/predicted` cannot
-/// approach `1` at any step size. The warp must therefore be `C³`, and each
-/// column is `C^{degree−1−m}` at a knot of multiplicity `m`.
-///
-/// No extrapolation rule outside a clamped hull can give that: at a clamped edge
-/// most columns have `I′ = 0` and `I″ ≠ 0`, and where `I″ < 0` a monotone `C²`
-/// extension does not exist. The corner is the boundary knot's multiplicity, so
-/// the ends of the knot vector are simple
+/// The inner objective reads up to the third derivative of a warp and has to be `C¹`
+/// ([`COMPOSED_WARP_REQUIRED_CONTINUOUS_BASIS_DERIVATIVE_ORDER`]), also where the index leaves the knots.
+/// A column is `C^{degree−1−m}` at a knot of multiplicity `m`. At a clamped edge most columns have
+/// `I′ = 0` and `I″ ≠ 0`, and where `I″ < 0` no monotone `C²` extension exists, so the end knots are simple
 /// ([`gam_terms::basis::monotone_warp_knots`]) and
-/// [`gam_terms::basis::ispline_ramp_basis_dense`] is the same ramp on all of `ℝ`.
+/// [`gam_terms::basis::ispline_ramp_basis_dense`] is the same ramp everywhere (gam#2695).
 pub fn monotone_wiggle_basis_with_derivative_order(
     seed: ArrayView1<'_, f64>,
     knots: &Array1<f64>,
@@ -581,16 +455,9 @@ impl CentredWarp {
     }
 }
 
-/// The `β ≥ 0` system a monotone-wiggle block is subject to, as an explicit
-/// dense system with unit rows.
-///
-/// This is the ONE definition of that cone. Both the constraint set the
-/// blockwise QP enforces ([`monotone_wiggle_nonnegative_constraints`]) and any
-/// line-search barrier that clips a step inside it are built from here, so the
-/// two cannot be constructed from different systems — a barrier hook that
-/// re-derives the cone by hand is how gam#2719's coordinate loop ended up with
-/// a `1e-10` tolerance on the iterate and none at all on the step, while the QP
-/// enforcing the identical rows worked to `1e-8`.
+/// The system `β ≥ 0` of a monotone wiggle, with unit rows. The ONE definition of that cone: the QP
+/// ([`monotone_wiggle_nonnegative_constraints`]) and every barrier that clips a step inside it are built
+/// from it. With two of them the barrier and the QP had different tolerances (gam#2719).
 pub(crate) fn monotone_wiggle_nonnegative_system(
     beta_dim: usize,
 ) -> Option<LinearInequalityConstraints> {
@@ -630,35 +497,23 @@ pub(crate) fn validate_monotone_wiggle_beta_nonnegative<'a>(
     Ok(())
 }
 
-/// Project a monotone-wiggle coefficient vector onto the non-negative cone the
-/// `beta >= 0` constraints define.
+/// Puts a monotone wiggle's coefficients onto the cone `β ≥ 0`.
 ///
-/// The constrained QP holds a binding row only to its primal feasibility
-/// contract, [`gam_solve::pirls::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL`], on the
-/// scaled slack `(a·β − b)/‖a‖`. The wiggle cone's rows are unit coordinate rows,
-/// so the scaled slack is the coordinate itself: a coordinate in `[−tol, 0)` is
-/// feasible to the solver's resolution and is set to exactly `0`. A more negative
-/// coordinate is left as is, and [`validate_monotone_wiggle_beta_nonnegative`]
-/// rejects it.
-pub(crate) fn project_monotone_wiggle_beta_nonnegative(mut beta: Array1<f64>) -> Array1<f64> {
+/// The QP holds a binding row only to [`gam_solve::pirls::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL`] of its scaled
+/// slack, which is the coefficient itself here. One in `[−tol, 0)` is feasible to the solver and becomes
+/// exactly `0`; one further below is refused.
+pub(crate) fn onto_monotone_wiggle_cone(mut beta: Array1<f64>) -> Result<Array1<f64>, String> {
     for value in beta.iter_mut() {
         if *value < 0.0 && *value >= -gam_solve::pirls::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL {
             *value = 0.0;
         }
     }
-    beta
+    validate_monotone_wiggle_beta_nonnegative(&beta, "a step's link-wiggle")?;
+    Ok(beta)
 }
 
-/// Resolve a requested wiggle penalty-order set into:
-///
-/// - the primary derivative order used by the monotone I-spline function
-///   roughness, and
-/// - the remaining function-derivative orders to append on the same basis.
-///
-/// The primary order is the smallest requested order. If the list is empty,
-/// `default_primary` is used. Zero is never silently dropped: it is not a
-/// roughness derivative and is therefore a typed configuration error. Extra
-/// orders are returned in original order, deduplicated, and exclude primary.
+/// Splits the penalty orders asked for into the primary one, the smallest, and the others in the order
+/// given, without repeats. An empty list means `default_primary`. Zero is no roughness and is refused.
 pub fn split_wiggle_penalty_orders(
     default_primary: usize,
     penalty_orders: &[usize],
@@ -684,19 +539,15 @@ pub fn split_wiggle_penalty_orders(
     Ok((primary_order, extras))
 }
 
-/// Which end condition the warp's knot vector carries.
+/// The end knots of a warp.
 ///
-/// A boundary knot of multiplicity `degree + 1` makes the ramp `C^{-1}` there:
-/// `I'` steps from `0` outside to its interior one-sided value inside, and `I''`
-/// steps by `2, 6, 12, 20` at degree `2, 3, 4, 5`. That step reaches the inner
-/// objective through `H` (gam#2695), so a warp the objective differentiates
-/// needs [`WarpKnotEnds::Simple`].
+/// At a boundary knot of multiplicity `degree + 1` the ramp's `I'` steps from `0` outside to its value
+/// inside, and `I''` with it. Through `H` that step reaches the inner objective (gam#2695), so a warp that
+/// the objective differentiates needs [`WarpKnotEnds::Simple`]: also the link deviation of a marginal
+/// slope, read at `a + b·z` (gam#3011).
 ///
-/// [`WarpKnotEnds::Clamped`] is for a basis evaluated at FIXED arguments, where
-/// no β moves an evaluation point across a boundary knot: the marginal-slope
-/// score warp, read at the data's `z`. The marginal-slope link deviation, read
-/// at `a + b·z`, is simple-ended; its runtime evaluates the ramp and its saved
-/// models replay frozen span tables (gam#3011).
+/// [`WarpKnotEnds::Clamped`] is for FIXED arguments, which no β moves across a knot: the score warp of a
+/// marginal slope, read at the data's `z`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WarpKnotEnds {
     Clamped,
@@ -752,10 +603,7 @@ fn lay_wiggle_knots(
     let mut derivative_orders = Vec::with_capacity(1 + extra_orders.len());
     derivative_orders.push(primary_order);
     derivative_orders.extend(extra_orders);
-    // REALISED DEGREE (gam#2695). The inner objective COMPOSES the warp rather
-    // than evaluating it, so its basis has to be continuous to
-    // `COMPOSED_WARP_REQUIRED_CONTINUOUS_BASIS_DERIVATIVE_ORDER` for that
-    // objective to be C¹ in β.
+    // The objective COMPOSES the warp, so the basis needs a certain smoothness (gam#2695).
     let minimum = composed_warp_minimum_degree();
     let degree = cfg.degree.max(minimum);
     if cfg.degree < minimum {

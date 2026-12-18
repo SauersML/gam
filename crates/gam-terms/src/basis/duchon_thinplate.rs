@@ -9,7 +9,12 @@ use super::invariant_tie_break::resolve_sorted_profile_tie;
 /// returns the same numbers as a build.
 type DuchonBasisCacheKey = (u64, u64);
 
-impl gam_runtime::resource::ResidentBytes for BasisBuildResult {
+type DuchonBasisCache = gam_runtime::resource::ByteLruCache<
+    DuchonBasisCacheKey,
+    BasisBuildResult<DuchonBasisSpec>,
+>;
+
+impl gam_runtime::resource::ResidentBytes for BasisBuildResult<DuchonBasisSpec> {
     fn resident_bytes(&self) -> usize {
         // An estimate is enough, since it bounds the cache and nothing else.
         let design_bytes = dense_design_bytes(self.design.nrows(), self.design.ncols());
@@ -25,11 +30,8 @@ impl gam_runtime::resource::ResidentBytes for BasisBuildResult {
 }
 
 /// At most 1 GiB. A sweep over the outcomes of one cohort needs a single entry.
-fn duchon_basis_cache()
--> &'static gam_runtime::resource::ByteLruCache<DuchonBasisCacheKey, BasisBuildResult> {
-    static CACHE: std::sync::OnceLock<
-        gam_runtime::resource::ByteLruCache<DuchonBasisCacheKey, BasisBuildResult>,
-    > = std::sync::OnceLock::new();
+fn duchon_basis_cache() -> &'static DuchonBasisCache {
+    static CACHE: std::sync::OnceLock<DuchonBasisCache> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| gam_runtime::resource::ByteLruCache::new(1 << 30))
 }
 
@@ -74,7 +76,7 @@ fn duchon_basis_fingerprint(
 pub fn build_duchon_basis(
     data: ArrayView2<'_, f64>,
     spec: &DuchonBasisSpec,
-) -> Result<BasisBuildResult, BasisError> {
+) -> Result<BasisBuildResult<DuchonBasisSpec>, BasisError> {
     let Some(key) = duchon_basis_fingerprint(data, spec) else {
         return build_duchon_basis_within(data, spec, memory_budget());
     };
@@ -133,7 +135,7 @@ pub fn build_duchon_basis_within(
     data: ArrayView2<'_, f64>,
     spec: &DuchonBasisSpec,
     dense_limit: usize,
-) -> Result<BasisBuildResult, BasisError> {
+) -> Result<BasisBuildResult<DuchonBasisSpec>, BasisError> {
     let hybrid_length_scale = spec.hybrid_length_scale()?;
     let penalizes_values_and_slopes =
         spec.operator_penalties == DuchonOperatorPenaltySpec::ValuesAndSlopes;
@@ -360,24 +362,21 @@ pub fn build_duchon_basis_within(
         )?);
     }
     let filtered = filter_penalty_candidates(candidates)?;
+    let knots = CenterStrategy::UserProvided(centers);
     Ok(BasisBuildResult {
         design,
         affine_offset: None,
         active_penalties: filtered.active,
         dropped_penalties: filtered.dropped,
-        metadata: BasisMetadata::Duchon {
-            centers,
-            // The builder scales nothing, so this length scale is in the units it was given. A term
-            // that scaled its covariates replaces the scale and this together (`term_specs.rs`).
-            length_scale: hybrid_length_scale.map(crate::OriginalUnits::new),
-            periodic: spec.periodic.clone(),
-            power: spec.power,
-            nullspace_order: spec.nullspace_order,
-            identifiability_transform,
-            input_scale: crate::IsotropicScale::ONE,
+        spec: DuchonBasisSpec {
+            center_strategy: match realized_spectral_basis {
+                Some(basis) => CenterStrategy::DuchonSpectral { knots: Box::new(knots), basis },
+                None => knots,
+            },
+            identifiability: identifiability_transform.into(),
             aniso_log_scales: aniso,
             radial_reparam,
-            spectral_basis: realized_spectral_basis,
+            ..spec.clone()
         },
     })
 }

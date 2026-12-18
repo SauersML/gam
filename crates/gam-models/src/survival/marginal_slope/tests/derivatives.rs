@@ -376,12 +376,18 @@ fn what_a_hyperparameter_moves_is_a_derivative_in_every_frame() {
                 .expect("the family has a score");
             let value = fit.family.log_likelihood_only(&states).expect("log-likelihood");
             let second = (axis != LOG_FRAILTY).then(|| fit.second_sweep(&beta, &v));
+            let first = fit
+                .family
+                .joint_jeffreys_information_directional_derivative_all_axes_with_specs(
+                    &states, &fit.specs,
+                )
+                .expect("sweep");
             vec![
                 Array1::from_elem(1, -value),
                 -score.gradient,
                 entries(information.hessian_dense().expect("information")),
                 entries(information.directional_derivative(&v).expect("derivative")),
-                entries(information.directional_derivative_all_axes().expect("sweep").unwrap()),
+                entries(first.expect("every frame has it")),
                 entries(second.unwrap_or_default()),
             ]
         };
@@ -563,8 +569,6 @@ fn one_pass_over_the_rows_gives_what_its_parts_give_in_every_frame() {
         same("the family's second derivative", &entries(along.expect("second")), &want);
 
         let firsts = entries(axes().map(|axis| first(&axis)));
-        let own = information.directional_derivative_all_axes().expect("sweep").expect("sweep");
-        same("first derivatives", &entries(own), &firsts);
         let own = family
             .joint_jeffreys_information_directional_derivative_all_axes_with_specs(&states, specs)
             .expect("sweep")

@@ -1,21 +1,15 @@
-//! Jointly learned latent-frailty survival and binary deployment families with
-//! a live time/baseline block.
+//! The survival fit whose hazard carries a lognormal frailty:
 //!
-//! Model:
-//!   H_0(a) = exp(q(a)),
-//!   h_0(a) = dq(a)/da,
-//!   H(a | U) = H_0(a) * exp(U),
-//!   U ~ N(mu, sigma^2),
-//!   mu = X beta + offset.
+//! ```text
+//!   H(a | U) = H_0(a)·exp(U),   H_0(a) = exp(q(a)),   U ~ N(mu, sigma²),   mu = X beta + offset.
+//! ```
 //!
-//! Unlike the old compiled-row path, the cumulative masses and baseline hazard
-//! are rebuilt inside the optimizer from the current time-basis coefficients.
-//! The family-level fit surface supports exact events, right censoring, and
-//! interval censoring `T ∈ (L, R]` (contribution `log[S(L) − S(R)]`). Interval
-//! rows carry the reserved [`LATENT_SURVIVAL_EVENT_INTERVAL`] event code and a
-//! dedicated upper-bound time channel (`time_design_right` / `q_right`); the
-//! 3-way event dispatch is [`latent_survival_event_type_for`]. Reached from the
-//! formula DSL via `SurvInterval(L, R, event) ~ ...`.
+//! The baseline moves with the fit: its masses and hazard are formed from the current coefficients
+//! of the time block. A row is an exact event, right-censored, or an interval `T ∈ (L, R]` with
+//! `log[S(L) − S(R)]` ([`LATENT_SURVIVAL_EVENT_INTERVAL`], `SurvInterval(L, R, event)` in a formula).
+//!
+//! The binary deployment is the same fit seen through less: of an event it knows only
+//! whether it came before the exit ([`LatentResponse`]).
 
 use crate::custom_family::{
     BlockWorkingSet, BlockwiseFitOptions, ConstraintSet, CustomFamily,
@@ -33,10 +27,8 @@ use crate::probability::{
 use crate::quadrature::QuadratureContext;
 use crate::sigma_link::{exp_sigma_eta_for_sigma_scalar, exp_sigma_from_eta_scalar};
 use crate::survival::base::ENTRY_AT_ORIGIN_THRESHOLD;
-use crate::survival::construction::SurvivalBaselineConfig;
-use crate::survival::latent::interval::{
-    LatentFrailtyResolution, LatentIntervalModel, LatentIntervalRowView,
-    validate_latent_interval_inputs,
+use crate::survival::construction::{
+    SurvivalBaselineConfig, SurvivalBaselineOffsetChart, SurvivalBaselineOffsetGeometry,
 };
 use crate::survival::location_scale::{
     TimeBlockInput, project_onto_linear_constraints, time_derivative_guard_rows,
@@ -54,15 +46,14 @@ use ndarray::{Array1, Array2, ArrayView1, ArrayView2, s};
 use smallvec::SmallVec;
 use std::sync::Arc;
 
-/// Typed error for the latent-survival / latent-binary family kernels and
-/// their fit-time and per-row validation helpers. Variants pick the semantic
+/// Typed error for the latent family's kernels and
+/// its fit-time and per-row validation helpers. Variants pick the semantic
 /// bucket while the inner `reason` carries the original byte-equivalent
 /// message so external callers that previously consumed `String` errors keep
 /// the same diagnostic text via `Display`.
 #[derive(Debug, Clone)]
 pub enum LatentSurvivalError {
-    /// The frailty spec supplied to a latent-survival or latent-binary
-    /// helper is incompatible (wrong variant, missing fixed sigma, non-finite
+    /// The frailty spec supplied to a latent fit is incompatible (wrong variant, missing fixed sigma, non-finite
     /// or negative fixed sigma).
     InvalidFrailty { reason: String },
     /// Per-row dataset validation failed: empty input, size mismatch across
@@ -129,16 +120,55 @@ impl From<String> for LatentSurvivalError {
 /// Reserved [`LatentSurvivalTermSpec::event_target`] code marking an
 /// interval-censored row `(L, R]`. Exact-event codes are `>= 1` and right
 /// censoring is `0`; the interval code is the sentinel `u8::MAX` so it never
-/// collides with an exact-event count and the dispatch is an explicit 3-way map
-/// `{0 → RightCensored, INTERVAL → IntervalCensored, k ≥ 1 → ExactEvent}`.
+/// collides with an exact-event count.
 pub const LATENT_SURVIVAL_EVENT_INTERVAL: u8 = u8::MAX;
 
-#[inline]
-fn latent_survival_event_type_for(code: u8) -> LatentSurvivalEventType {
-    match code {
-        0 => LatentSurvivalEventType::RightCensored,
-        LATENT_SURVIVAL_EVENT_INTERVAL => LatentSurvivalEventType::IntervalCensored,
-        _ => LatentSurvivalEventType::ExactEvent,
+/// What a latent fit sees of a row's event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LatentResponse {
+    /// When it came, or within which interval, or that it had not come by the exit.
+    EventTime,
+    /// Only whether it came before the exit: `log(1 − eˢ)` of the row's log survival `s`, or `s`.
+    /// Neither a rate at the exit nor an interval is read, and the spread of the frailty is given.
+    EventByExit,
+}
+
+impl LatentResponse {
+    /// The likelihood's name, in refusals and in a saved model.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::EventTime => "latent-survival",
+            Self::EventByExit => "latent-binary",
+        }
+    }
+
+    /// The survival row of an event code, and what is seen of it.
+    fn of_event(
+        self,
+        code: u8,
+    ) -> Result<(LatentSurvivalEventType, LatentOutcome), LatentSurvivalError> {
+        use LatentSurvivalEventType::{ExactEvent, IntervalCensored, RightCensored};
+        match (self, code) {
+            (_, 0) => Ok((RightCensored, LatentOutcome::Survival)),
+            (Self::EventByExit, 1) => Ok((RightCensored, LatentOutcome::EventByExit)),
+            (Self::EventByExit, _) => Err(LatentSurvivalError::InvalidDataset {
+                reason: format!("latent-binary requires event targets in {{0,1}}, got {code}"),
+            }),
+            (Self::EventTime, LATENT_SURVIVAL_EVENT_INTERVAL) => {
+                Ok((IntervalCensored, LatentOutcome::Survival))
+            }
+            (Self::EventTime, _) => Ok((ExactEvent, LatentOutcome::Survival)),
+        }
+    }
+
+    /// `point`, with the primaries that this likelihood does not read held where they stay.
+    fn read_at(self, point: LatentSurvivalPrimaryPoint) -> LatentSurvivalPrimaryPoint {
+        match self {
+            Self::EventTime => point,
+            Self::EventByExit => {
+                LatentSurvivalPrimaryPoint { qdot_exit: 1.0, q_right: point.q_exit, ..point }
+            }
+        }
     }
 }
 
@@ -177,18 +207,15 @@ impl<'a> ValidatedLikelihoodWeights<'a> {
 
 #[derive(Clone)]
 pub struct LatentSurvivalTermSpec {
+    pub response: LatentResponse,
     pub age_entry: Array1<f64>,
     pub age_exit: Array1<f64>,
     pub event_target: Array1<u8>,
     pub weights: Array1<f64>,
     pub derivative_guard: f64,
     pub time_block: TimeBlockInput,
-    /// Time-basis design evaluated at the interval upper bound `R` (so
-    /// `q_right = design_right · β_time + offset_right`). `None` when the data
-    /// carries no interval-censored rows; the family then reuses the exit design
-    /// for the unused `q_right` channel. When `Some`, rows whose
-    /// `event_target == LATENT_SURVIVAL_EVENT_INTERVAL` contribute the interval
-    /// likelihood `log[S(L) − S(R)]`.
+    /// The time basis at the upper ends `R` of the intervals, `q_right = design_right · β_time +
+    /// offset_right`. `None` for data without intervals.
     pub time_design_right: Option<DesignMatrix>,
     pub time_offset_right: Option<Array1<f64>>,
     /// The interval upper bounds `R` the right offsets were realized at, so the
@@ -211,36 +238,11 @@ pub struct LatentSurvivalTermSpec {
 }
 
 pub struct LatentSurvivalTermFitResult {
+    pub response: LatentResponse,
     pub fit: UnifiedFitResult,
     pub design: TermCollectionDesign,
     pub resolvedspec: TermCollectionSpec,
     pub latent_sd: f64,
-    /// The baseline whose offsets this fit's time coefficients were estimated
-    /// against; the saved model persists exactly this configuration.
-    pub baseline_config: SurvivalBaselineConfig,
-}
-
-#[derive(Clone)]
-pub struct LatentBinaryTermSpec {
-    pub age_entry: Array1<f64>,
-    pub age_exit: Array1<f64>,
-    pub event_target: Array1<u8>,
-    pub weights: Array1<f64>,
-    pub derivative_guard: f64,
-    pub time_block: TimeBlockInput,
-    pub unloaded_mass_entry: Array1<f64>,
-    pub unloaded_mass_exit: Array1<f64>,
-    pub meanspec: TermCollectionSpec,
-    pub mean_offset: Array1<f64>,
-    /// The parametric baseline the time block's offsets were realized from
-    /// (see [`LatentSurvivalTermSpec::baseline_config`]).
-    pub baseline_config: SurvivalBaselineConfig,
-}
-
-pub struct LatentBinaryTermFitResult {
-    pub fit: UnifiedFitResult,
-    pub design: TermCollectionDesign,
-    pub resolvedspec: TermCollectionSpec,
     /// The baseline whose offsets this fit's time coefficients were estimated
     /// against; the saved model persists exactly this configuration.
     pub baseline_config: SurvivalBaselineConfig,
@@ -264,6 +266,7 @@ struct PreparedLatentTimeBlock {
 
 #[derive(Clone)]
 pub struct LatentSurvivalFamily {
+    pub response: LatentResponse,
     pub event_target: Array1<u8>,
     pub weights: Array1<f64>,
     pub latent_sd_fixed: Option<f64>,
@@ -294,34 +297,7 @@ pub struct LatentSurvivalFamily {
     /// The baseline chart point this family's time offsets were realized at, with
     /// their per-row θ partials: the family-owned hyper axes it serves. `None`
     /// when the baseline carries no outer coordinates (#2714).
-    pub(crate) baseline_theta_rows:
-        Option<Arc<crate::survival::construction::SurvivalBaselineOffsetGeometry>>,
-    /// Whether this member's Jeffreys/Firth prior is armed. A fit arms it only
-    /// on the unarmed fit's own evidence, through
-    /// `fit_custom_family_arming_on_evidence` (#979).
-    pub(crate) jeffreys_armed: bool,
-}
-
-#[derive(Clone)]
-pub(crate) struct LatentBinaryFamily {
-    pub event_target: Array1<u8>,
-    pub weights: Array1<f64>,
-    pub latent_sd: f64,
-    pub hazard_loading: HazardLoading,
-    /// Rows entering at `age ≤ ENTRY_AT_ORIGIN_THRESHOLD`. Nothing precedes their entry, so
-    /// their likelihood is not conditioned on it.
-    pub entry_at_origin: Array1<bool>,
-    pub unloaded_mass_entry: Array1<f64>,
-    pub unloaded_mass_exit: Array1<f64>,
-    pub x_time_entry: Arc<Array2<f64>>,
-    pub x_time_exit: Arc<Array2<f64>>,
-    pub x_mean: DesignMatrix,
-    pub time_derivative_guard_rows: Option<TimeDerivativeGuardRows>,
-    pub(crate) kernels: Arc<KernelStore>,
-    /// The baseline chart point this family's time offsets were realized at (see
-    /// [`LatentSurvivalFamily::baseline_theta_rows`]).
-    pub(crate) baseline_theta_rows:
-        Option<Arc<crate::survival::construction::SurvivalBaselineOffsetGeometry>>,
+    pub(crate) baseline_theta_rows: Option<Arc<SurvivalBaselineOffsetGeometry>>,
     /// Whether this member's Jeffreys/Firth prior is armed. A fit arms it only
     /// on the unarmed fit's own evidence, through
     /// `fit_custom_family_arming_on_evidence` (#979).
@@ -357,7 +333,8 @@ impl LatentSurvivalFamily {
         if eta_time.len() != 3 * n {
             return Err(LatentSurvivalError::BlockMismatch {
                 reason: format!(
-                    "latent survival time eta length mismatch: got {}, expected {}",
+                    "{} time eta length mismatch: got {}, expected {}",
+                    self.response.name(),
                     eta_time.len(),
                     3 * n
                 ),
@@ -365,7 +342,7 @@ impl LatentSurvivalFamily {
         }
         if eta_mean.len() != n || self.weights.len() != n {
             return Err(LatentSurvivalError::BlockMismatch {
-                reason: "latent survival mean eta dimension mismatch".to_string(),
+                reason: format!("{} mean eta dimension mismatch", self.response.name()),
             });
         }
         Ok((
@@ -376,12 +353,9 @@ impl LatentSurvivalFamily {
         ))
     }
 
-    /// Per-row interval upper-bound time transform `q_right = x_time_right · β_time
-    /// + time_offset_right`. Shares the time-block coefficients with `q_exit`
-    /// (same monotone basis, evaluated at `R`), so it is read off the time
-    /// block's `beta` rather than carried as an extra eta channel. For
-    /// non-interval rows `x_time_right` equals `x_time_exit`, so the (unused)
-    /// value is simply `q_exit`.
+    /// `q_right = x_time_right · β_time + time_offset_right` of every row. It shares the coefficients
+    /// of the time block, so it is read from them and is no channel of its own. A row without an
+    /// interval doesn't use it.
     fn time_q_right(
         &self,
         block_states: &[ParameterBlockState],
@@ -430,78 +404,34 @@ impl LatentSurvivalFamily {
     }
 }
 
-impl LatentBinaryFamily {
-    pub(crate) const BLOCK_TIME: usize = 0;
-    pub(crate) const BLOCK_MEAN: usize = 1;
-
-    fn split_time_eta<'a>(
-        &self,
-        block_states: &'a [ParameterBlockState],
-    ) -> Result<(ArrayView1<'a, f64>, ArrayView1<'a, f64>, &'a Array1<f64>), LatentSurvivalError>
-    {
-        crate::block_layout::block_count::validate_block_count::<LatentSurvivalError>(
-            "LatentBinaryFamily",
-            2,
-            block_states.len(),
-        )?;
-        let n = self.event_target.len();
-        let eta_time = &block_states[Self::BLOCK_TIME].eta;
-        let eta_mean = &block_states[Self::BLOCK_MEAN].eta;
-        if eta_time.len() != 3 * n {
-            return Err(LatentSurvivalError::BlockMismatch {
-                reason: format!(
-                    "latent binary time eta length mismatch: got {}, expected {}",
-                    eta_time.len(),
-                    3 * n
-                ),
-            });
+/// The spread and the loading of the frailty that a latent fit needs.
+fn latent_hazard_frailty(
+    frailty: &FrailtySpec,
+    context: &str,
+) -> Result<(FrailtyScale, HazardLoading), LatentSurvivalError> {
+    let invalid = |reason: String| LatentSurvivalError::InvalidFrailty { reason };
+    frailty.validate().map_err(|error| invalid(error.to_string()))?;
+    match frailty {
+        FrailtySpec::HazardMultiplier { scale, loading } => Ok((*scale, *loading)),
+        FrailtySpec::GaussianShift { .. } => Err(invalid(format!(
+            "{context} requires HazardMultiplier frailty, not GaussianShift"
+        ))),
+        FrailtySpec::None => {
+            Err(invalid(format!("{context} requires a HazardMultiplier frailty specification")))
         }
-        if eta_mean.len() != n || self.weights.len() != n {
-            return Err(LatentSurvivalError::BlockMismatch {
-                reason: "latent binary mean eta dimension mismatch".to_string(),
-            });
-        }
-        Ok((
-            eta_time.slice(s![0..n]),
-            eta_time.slice(s![n..2 * n]),
-            eta_mean,
-        ))
     }
 }
 
+/// The frailty of a fit that does not learn its spread, or of a fitted model.
 pub fn fixed_latent_hazard_frailty(
     frailty: &FrailtySpec,
     context: &str,
 ) -> Result<(f64, HazardLoading), String> {
-    fixed_latent_hazard_frailty_typed(frailty, context).map_err(Into::into)
-}
-
-fn fixed_latent_hazard_frailty_typed(
-    frailty: &FrailtySpec,
-    context: &str,
-) -> Result<(f64, HazardLoading), LatentSurvivalError> {
-    frailty
-        .validate()
-        .map_err(|err| LatentSurvivalError::InvalidFrailty {
-            reason: err.to_string(),
-        })?;
-    match frailty {
-        FrailtySpec::HazardMultiplier {
-            scale: FrailtyScale::Fixed { sigma },
-            loading,
-        } => Ok((*sigma, *loading)),
-        FrailtySpec::HazardMultiplier {
-            scale: FrailtyScale::Learned { .. },
-            ..
-        } => Err(LatentSurvivalError::InvalidFrailty {
-            reason: format!("{context} requires a fixed hazard-multiplier sigma"),
-        }),
-        FrailtySpec::GaussianShift { .. } => Err(LatentSurvivalError::InvalidFrailty {
-            reason: format!("{context} requires HazardMultiplier frailty, not GaussianShift"),
-        }),
-        FrailtySpec::None => Err(LatentSurvivalError::InvalidFrailty {
-            reason: format!("{context} requires a fixed HazardMultiplier frailty specification"),
-        }),
+    match latent_hazard_frailty(frailty, context)? {
+        (FrailtyScale::Fixed { sigma }, loading) => Ok((sigma, loading)),
+        (FrailtyScale::Learned { .. }, _) => {
+            Err(format!("{context} requires a fixed hazard-multiplier sigma"))
+        }
     }
 }
 
@@ -509,22 +439,7 @@ pub fn latent_hazard_loading(
     frailty: &FrailtySpec,
     context: &str,
 ) -> Result<HazardLoading, String> {
-    latent_hazard_loading_typed(frailty, context).map_err(Into::into)
-}
-
-fn latent_hazard_loading_typed(
-    frailty: &FrailtySpec,
-    context: &str,
-) -> Result<HazardLoading, LatentSurvivalError> {
-    match frailty {
-        FrailtySpec::HazardMultiplier { loading, .. } => Ok(*loading),
-        FrailtySpec::GaussianShift { .. } => Err(LatentSurvivalError::InvalidFrailty {
-            reason: format!("{context} requires HazardMultiplier frailty, not GaussianShift"),
-        }),
-        FrailtySpec::None => Err(LatentSurvivalError::InvalidFrailty {
-            reason: format!("{context} requires a HazardMultiplier frailty specification"),
-        }),
-    }
+    Ok(latent_hazard_frailty(frailty, context)?.1)
 }
 
 pub(crate) fn fit_latent_survival_terms(
@@ -533,24 +448,21 @@ pub(crate) fn fit_latent_survival_terms(
     frailty: FrailtySpec,
     options: &BlockwiseFitOptions,
 ) -> Result<LatentSurvivalTermFitResult, FitFailure> {
-    let frailty_scale = validate_latent_survival_inputs(data, &spec, &frailty)?;
-    // Cover the monotone I-spline baseline's unpenalized affine null direction
-    // with a REML-selected function-space shrinkage ridge, so the interval
-    // warm-start surrogates (whose likelihood has no curvature along that
-    // direction) have a unique MAP instead of refusing. No-op on blocks whose
-    // penalties already span their column space. See the installer's doc.
-    install_latent_time_nullspace_shrinkage_penalty(&mut spec.time_block)
-        .map_err(FitFailure::invariant)?;
+    let (frailty_scale, hazard_loading) = validate_latent_inputs(data, &spec, &frailty)?;
+    // The warm start of a fit with intervals can have no curvature along the free linear direction of
+    // the baseline; the installer's doc says more. The binary deployment has no intervals and keeps
+    // the penalties it was given.
+    if spec.response == LatentResponse::EventTime {
+        install_latent_time_nullspace_shrinkage_penalty(&mut spec.time_block)
+            .map_err(FitFailure::invariant)?;
+    }
     let (latent_sd, learned_initial_sigma) = match frailty_scale {
         FrailtyScale::Fixed { sigma } => (Some(sigma), None),
         FrailtyScale::Learned { initial_sigma } => (None, Some(initial_sigma)),
     };
-    // The frailty spec is the caller's (#2937).
-    let hazard_loading =
-        latent_hazard_loading(&frailty, "latent-survival").map_err(FitFailure::input)?;
     let mean_design = build_term_collection_design(data, &spec.meanspec)?;
-    let mean_offset =
-        mean_design.compose_offset(spec.mean_offset.view(), "latent-survival mean block")?;
+    let mean_block = format!("{} mean block", spec.response.name());
+    let mean_offset = mean_design.compose_offset(spec.mean_offset.view(), &mean_block)?;
     let resolvedspec = freeze_term_collection_from_design(&spec.meanspec, &mean_design)?;
     let n = spec.event_target.len();
     let time_offset_right = match spec.time_offset_right.as_ref() {
@@ -585,6 +497,7 @@ pub(crate) fn fit_latent_survival_terms(
     };
 
     let family = LatentSurvivalFamily {
+        response: spec.response,
         event_target: spec.event_target.clone(),
         weights: spec.weights.clone(),
         latent_sd_fixed: latent_sd,
@@ -616,55 +529,29 @@ pub(crate) fn fit_latent_survival_terms(
             mean_design.design.nrows(),
         ));
     }
-    // Interval warm start (issue #1108). Interval-censored rows contribute the
-    // NON-concave `ℓ = log[S(L) − S(R)]`; the coupled exact-joint inner Newton
-    // diverges from the cold seed (β_time = 1e-4, σ = 0.5) — the failure surfaces
-    // first as `fit_custom_family`'s outer ρ-seed startup validation rejecting
-    // every seed (`solver_started = 0`). We warm-start from a LOG-CONCAVE
-    // surrogate whose β/σ land in the interval basin, threaded via `initial_beta`
-    // (consumed by every inner solve, including each ρ-seed validation fit).
+    // A row with an interval has the term `log[S(L) − S(R)]`, which is not concave, and the joint
+    // Newton diverges from the cold seed (#1108). So such a fit starts from a surrogate that is
+    // concave and whose optimum lies in the same basin. Only `initial_beta` comes from it: the
+    // objective and its derivatives are those of the intervals.
     //
-    // Surrogate = right-censored at the bracket LOWER bound `L`, whenever the
-    // data carry a positive-weight exact failure. Its survival mass
-    // `S(L) = K_{0,B(L)}` is log-concave (PD Hessian) and — crucially — its
-    // time-block design is the SAME fixed-knot I-spline basis the interval fit
-    // uses, which is FULL RANK regardless of how heavily the inspection-grid `L`
-    // values are TIED (the basis columns are functions of the frozen knots, not
-    // of the observed time multiplicities). Unlike an exact-event surrogate it
-    // imposes NO per-row `q̇(L) > 0` hazard-derivative feasibility condition
-    // (which the tied/degenerate cold-start derivative design can violate), so it
-    // is robust where exact-event-at-L is not. The warm σ then refines from the
-    // bracket-width spread inside the (now in-basin) interval fit.
+    // With an exact failure of positive weight in the data, the surrogate censors each interval at its
+    // lower end `L`. It has the same I-spline basis on the same knots, which has full rank however
+    // many `L` are tied, and unlike an event at `L` it does not need `q̇(L) > 0`.
     //
-    // Without a positive-weight exact failure the right-censored-at-L surrogate
-    // has no failures at all: its likelihood increases toward the zero-hazard
-    // boundary (β_time → −∞) and has no interior optimum to seed from. That is a
-    // property of the data, read before any solve, so the surrogate is chosen
-    // from it: those fits take the finite lower-endpoint event surrogate (each
-    // interval row an exact event at `L`), whose failures pin an interior
-    // optimum. Neither surrogate is a retry of the other.
-    //
-    // Failure is NON-SILENT (#1108): a surrogate that errors or returns a
-    // non-finite / all-zero degenerate β is surfaced as a hard error rather than
-    // silently reverting to the diverging cold start (which masked the real
-    // failure across several attempts). Only `initial_beta` is seeded; the EXACT
-    // interval objective/gradient/Hessian are unchanged, so σ̂ is the true MLE.
+    // Without any failure that likelihood rises towards a hazard of zero and has no optimum. Then each
+    // interval is an event at its lower end. The data decide which one before any solve; neither is a
+    // second try of the other. A surrogate that fails, or whose coefficients are not finite or all
+    // zero, is an error.
     let has_interval_rows = spec
         .event_target
         .iter()
         .any(|&code| code == LATENT_SURVIVAL_EVENT_INTERVAL);
     if has_interval_rows {
-        let has_exact_failure =
-            spec.event_target
-                .iter()
-                .zip(spec.weights.iter())
-                .any(|(&code, &weight)| {
-                    weight > 0.0
-                        && matches!(
-                            latent_survival_event_type_for(code),
-                            LatentSurvivalEventType::ExactEvent
-                        )
-                });
+        let has_exact_failure = spec.event_target.iter().zip(&spec.weights).any(
+            |(&code, &weight)| {
+                weight > 0.0 && !matches!(code, 0 | LATENT_SURVIVAL_EVENT_INTERVAL)
+            },
+        );
         // Interval rows become right-censored (0) or exact events (1) at `L`.
         let interval_code_at_lower_bound = if has_exact_failure { 0u8 } else { 1u8 };
         let surrogate_name = if has_exact_failure {
@@ -711,7 +598,7 @@ pub(crate) fn fit_latent_survival_terms(
     // The baseline chart is a set of family-owned outer coordinates selected
     // together with ρ (#2714): a fully loaded hazard moves only the time offsets,
     // and a loaded/unloaded split also moves its background components.
-    let chart = crate::survival::construction::SurvivalBaselineOffsetChart::new(
+    let chart = SurvivalBaselineOffsetChart::new(
         &spec.age_entry,
         &spec.age_exit,
         spec.age_right.as_ref(),
@@ -741,6 +628,7 @@ pub(crate) fn fit_latent_survival_terms(
     };
     let latent_sd = family.latent_sd(&fit.block_states)?;
     Ok(LatentSurvivalTermFitResult {
+        response: spec.response,
         fit,
         design: mean_design,
         resolvedspec,
@@ -749,34 +637,12 @@ pub(crate) fn fit_latent_survival_terms(
     })
 }
 
-/// A latent family whose time offsets follow a nonlinear baseline chart (#2714).
-trait LatentBaselineChartFamily: CustomFamily + Clone + Send + Sync + 'static {
-    /// The time block's index among the family's parameter blocks.
-    const TIME_BLOCK: usize;
-
-    /// This family realized at `geometry`, with the derivative-guard constraints
-    /// the moved `o_D` realizes.
+impl LatentSurvivalFamily {
+    /// This family realized at `geometry`, a point of its nonlinear baseline chart (#2714), with
+    /// the derivative-guard constraints the moved `o_D` realizes.
     fn at_chart_point(
         &self,
-        geometry: Arc<crate::survival::construction::SurvivalBaselineOffsetGeometry>,
-        time_derivative_guard_rows: Option<TimeDerivativeGuardRows>,
-    ) -> Self;
-
-    /// The rows' event codes, which say whose time guard also holds a rise.
-    fn event_codes(&self) -> &Array1<u8>;
-
-    /// The chart point this family was realized at.
-    fn chart_point(
-        &self,
-    ) -> Option<&Arc<crate::survival::construction::SurvivalBaselineOffsetGeometry>>;
-}
-
-impl LatentBaselineChartFamily for LatentSurvivalFamily {
-    const TIME_BLOCK: usize = Self::BLOCK_TIME;
-
-    fn at_chart_point(
-        &self,
-        geometry: Arc<crate::survival::construction::SurvivalBaselineOffsetGeometry>,
+        geometry: Arc<SurvivalBaselineOffsetGeometry>,
         time_derivative_guard_rows: Option<TimeDerivativeGuardRows>,
     ) -> Self {
         let mut family = self.clone();
@@ -791,60 +657,19 @@ impl LatentBaselineChartFamily for LatentSurvivalFamily {
         family.baseline_theta_rows = Some(geometry);
         family
     }
-
-    fn event_codes(&self) -> &Array1<u8> {
-        &self.event_target
-    }
-
-    fn chart_point(
-        &self,
-    ) -> Option<&Arc<crate::survival::construction::SurvivalBaselineOffsetGeometry>> {
-        self.baseline_theta_rows.as_ref()
-    }
-}
-
-impl LatentBaselineChartFamily for LatentBinaryFamily {
-    const TIME_BLOCK: usize = Self::BLOCK_TIME;
-
-    /// The binary deployment reads no interval bound and no exit hazard, so the
-    /// constraints, a split's background masses and the chart point move.
-    fn at_chart_point(
-        &self,
-        geometry: Arc<crate::survival::construction::SurvivalBaselineOffsetGeometry>,
-        time_derivative_guard_rows: Option<TimeDerivativeGuardRows>,
-    ) -> Self {
-        let mut family = self.clone();
-        family.time_derivative_guard_rows = time_derivative_guard_rows;
-        if let Some(unloaded) = geometry.unloaded.as_ref() {
-            family.unloaded_mass_entry = unloaded.mass_entry.clone();
-            family.unloaded_mass_exit = unloaded.mass_exit.clone();
-        }
-        family.baseline_theta_rows = Some(geometry);
-        family
-    }
-
-    fn event_codes(&self) -> &Array1<u8> {
-        &self.event_target
-    }
-
-    fn chart_point(
-        &self,
-    ) -> Option<&Arc<crate::survival::construction::SurvivalBaselineOffsetGeometry>> {
-        self.baseline_theta_rows.as_ref()
-    }
 }
 
 /// The family and blocks of a latent fit at the outer point `theta = [ρ, θ_chart]`:
 /// the smoothing parameters, the time offsets and the derivative guard's bounds
 /// of that point.
-fn realize_latent_chart_point<F: LatentBaselineChartFamily>(
-    seed_family: &F,
+fn realize_latent_chart_point(
+    seed_family: &LatentSurvivalFamily,
     seed_blocks: &[ParameterBlockSpec],
     guard_design: &DesignMatrix,
     derivative_guard: f64,
-    chart: &crate::survival::construction::SurvivalBaselineOffsetChart,
+    chart: &SurvivalBaselineOffsetChart,
     theta: &Array1<f64>,
-) -> Result<(F, Vec<ParameterBlockSpec>), String> {
+) -> Result<(LatentSurvivalFamily, Vec<ParameterBlockSpec>), String> {
     let rho_dim: usize = seed_blocks.iter().map(|block| block.penalties.len()).sum();
     let axis_count = chart.initial_theta().len();
     if theta.len() != rho_dim + axis_count {
@@ -857,7 +682,7 @@ fn realize_latent_chart_point<F: LatentBaselineChartFamily>(
     let guard_rows = time_derivative_guard_rows(
         guard_design,
         &guarded_by_time(
-            seed_family.event_codes(),
+            &seed_family.event_target,
             geometry.derivative_offset_exit.view(),
             geometry.offset_exit.view(),
             geometry.offset_right.view(),
@@ -871,7 +696,7 @@ fn realize_latent_chart_point<F: LatentBaselineChartFamily>(
         block.initial_log_lambdas = theta.slice(s![cursor..next]).to_owned();
         cursor = next;
     }
-    let time_block = &mut blocks[F::TIME_BLOCK];
+    let time_block = &mut blocks[LatentSurvivalFamily::BLOCK_TIME];
     time_block.offset = geometry.offset_exit.clone();
     time_block.stacked_offset = Some(gam_linalg::utils::stack_offsets(&[
         &geometry.offset_entry,
@@ -882,28 +707,23 @@ fn realize_latent_chart_point<F: LatentBaselineChartFamily>(
     Ok((family, blocks))
 }
 
-/// Fit a latent model with its nonlinear baseline chart as family-owned outer
-/// coordinates of the one LAML problem (#2714).
+/// Fit a latent model whose nonlinear baseline has parameters `θ`: `ρ` and `θ` are selected together
+/// on the exact criterion (#2714).
 ///
-/// The workflow used to search θ in a nested BFGS whose every probe was a complete
-/// REML fit, against the profile-NLL envelope gradient, which omits the Jeffreys
-/// term's mode response and the response of ρ̂ to θ. Here ρ and θ are selected
-/// together on the exact criterion. A θ moves the additive time offsets, the
-/// derivative-guard constraints built from the moved `o_D` and, for a
-/// loaded/unloaded split, the background components; no design, knot or penalty
-/// moves. θ is searched on the baseline's own domain, whose face for a Weibull shape
-/// near 0 lies where the scale is still a normal number, so a criterion that falls
-/// all the way there has its optimum on the face.
-fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family::JeffreysArming>(
+/// `θ` moves the time offsets, the derivative guards built from the moved `o_D` and, where the
+/// frailty loads a part of the hazard only, the background. No design, knot or penalty moves. It is
+/// searched on the baseline's own range. That of a Weibull shape near 0 ends where the scale is still
+/// a normal number, so a criterion that falls all the way there has its optimum at the bound.
+fn fit_latent_baseline_axes(
     data: ArrayView2<'_, f64>,
-    seed_family: &F,
+    seed_family: &LatentSurvivalFamily,
     seed_blocks: &[ParameterBlockSpec],
     meanspec: &TermCollectionSpec,
     guard_design: &DesignMatrix,
     derivative_guard: f64,
-    chart: &crate::survival::construction::SurvivalBaselineOffsetChart,
+    chart: &SurvivalBaselineOffsetChart,
     options: &BlockwiseFitOptions,
-) -> Result<(UnifiedFitResult, F, SurvivalBaselineConfig), FitFailure> {
+) -> Result<(UnifiedFitResult, LatentSurvivalFamily, SurvivalBaselineConfig), FitFailure> {
     use crate::fit_orchestration::drivers::{
         ExactJointHyperSetup, SpatialFitProvenance,
         optimize_spatial_length_scale_exact_joint_typed,
@@ -917,8 +737,6 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
     let theta0 = chart.initial_theta().clone();
     let axis_count = theta0.len();
     let (theta_lower, theta_upper) = chart.theta_bounds();
-    let no_kappa =
-        || gam_terms::smooth::SpatialLogKappaCoords::new_with_dims(Array1::zeros(0), Vec::new());
     // ρ is searched on the #2812 domain `fit_custom_family` gives these same seed
     // blocks, over every block that owns a ρ coordinate (#2902 item 15).
     let (rho_lower, rho_upper) =
@@ -927,9 +745,7 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
         rho0,
         rho_lower,
         rho_upper,
-        no_kappa(),
-        no_kappa(),
-        no_kappa(),
+        gam_terms::smooth::SpatialSearchBox::default(),
     )
     .with_auxiliary(theta0, theta_lower.clone(), theta_upper.clone());
 
@@ -954,15 +770,9 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
             theta.slice(s![rho_dim..]).to_owned(),
         )
     };
-    // The coefficient mode every evaluation starts from is the certified mode of
-    // the accepted outer iterate, never the last trial's (#2714). This used to
-    // be a slot every successful evaluation overwrote, including a BFGS trial
-    // the line search then rejected. A run measured the cost on
-    // `latent_loaded_vs_unloaded_fit_selects_its_background_with_rho_2714`: seed
-    // 0's first trial at shape 0.70 solved at a higher cost, and every
-    // backtracking probe toward shape 0.01 then started from that trial's mode.
-    // The profiled criterion depended on probe order, the way #2668 and #2765
-    // measured on the other exact-joint drivers.
+    // Every evaluation starts from the certified mode of the accepted outer iterate, never from that
+    // of the last trial (#2714). Else the profiled criterion depends on the order of the trials: a
+    // line search's rejected trial would leave its mode to the ones after it (also #2668, #2765).
     let walk_signals = crate::exact_mode_branch::OuterWalkSignals::default();
     let exact_mode_branch = std::cell::RefCell::new(
         crate::exact_mode_branch::ExactCoefficientModeBranch::new(walk_signals.clone()),
@@ -977,7 +787,7 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
         &[Vec::new()],
         &kappa_options,
         &setup,
-        // Each family gives its exact terms up to the second order in the chart's axes. A search
+        // The family gives its exact terms up to the second order in the chart's axes. A search
         // on the gradient alone stopped short of its tolerance on a loaded against an unloaded
         // fit (#3321, #2714).
         true,
@@ -1033,239 +843,11 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
     )?;
     let (fit, family) = solved.fit;
     let baseline_config = family
-        .chart_point()
+        .baseline_theta_rows
+        .as_ref()
         .map(|geometry| geometry.baseline_config.clone())
         .ok_or_else(|| FitFailure::invariant("latent baseline-axes fit lost its chart point"))?;
     Ok((fit, family, baseline_config))
-}
-
-pub(crate) fn fit_latent_binary_terms(
-    data: ArrayView2<'_, f64>,
-    spec: LatentBinaryTermSpec,
-    frailty: FrailtySpec,
-    options: &BlockwiseFitOptions,
-) -> Result<LatentBinaryTermFitResult, FitFailure> {
-    let latent_sd = validate_latent_binary_inputs(data, &spec, &frailty)?;
-    // The frailty spec is the caller's (#2937).
-    let (_, hazard_loading) =
-        fixed_latent_hazard_frailty(&frailty, "latent-binary").map_err(FitFailure::input)?;
-    let mean_design = build_term_collection_design(data, &spec.meanspec)?;
-    let mean_offset =
-        mean_design.compose_offset(spec.mean_offset.view(), "latent-binary mean block")?;
-    let resolvedspec = freeze_term_collection_from_design(&spec.meanspec, &mean_design)?;
-    let time_prepared = prepare_latent_time_block(
-        &spec.time_block,
-        None,
-        &Array1::zeros(spec.event_target.len()),
-        &spec.event_target,
-        spec.derivative_guard,
-    )?;
-
-    let family = LatentBinaryFamily {
-        event_target: spec.event_target.clone(),
-        weights: spec.weights.clone(),
-        latent_sd,
-        hazard_loading,
-        entry_at_origin: spec.age_entry.mapv(|age| age <= ENTRY_AT_ORIGIN_THRESHOLD),
-        unloaded_mass_entry: spec.unloaded_mass_entry.clone(),
-        unloaded_mass_exit: spec.unloaded_mass_exit.clone(),
-        x_time_entry: time_prepared.design_entry.clone(),
-        x_time_exit: time_prepared.design_exit.clone(),
-        x_mean: mean_design.design.clone(),
-        time_derivative_guard_rows: time_prepared.derivative_guard_rows.clone(),
-        kernels: Arc::new(KernelStore::new(spec.event_target.len())),
-        baseline_theta_rows: None,
-        jeffreys_armed: true,
-    };
-
-    let blocks = vec![
-        build_time_blockspec(&time_prepared, &spec.time_block),
-        build_mean_blockspec(&mean_design, mean_offset),
-    ];
-    // The binary deployment selects its baseline chart together with ρ, as the
-    // survival family does (#2714).
-    let chart = crate::survival::construction::SurvivalBaselineOffsetChart::new(
-        &spec.age_entry,
-        &spec.age_exit,
-        None,
-        &spec.baseline_config,
-        hazard_loading,
-        &spec.time_block.offset_entry,
-        &spec.time_block.offset_exit,
-        &spec.time_block.derivative_offset_exit,
-        &Array1::zeros(spec.event_target.len()),
-    )
-    .map_err(FitFailure::invariant)?;
-    let (fit, baseline_config) = match chart {
-        Some(chart) => {
-            let solved = fit_latent_baseline_axes(
-                data,
-                &family,
-                &blocks,
-                &spec.meanspec,
-                &time_prepared.guard_design,
-                spec.derivative_guard,
-                &chart,
-                options,
-            )?;
-            (solved.0, solved.2)
-        }
-        None => {
-            let fit = fit_custom_family_arming_on_evidence(&family, &blocks, options)?;
-            (fit, spec.baseline_config.clone())
-        }
-    };
-    Ok(LatentBinaryTermFitResult {
-        fit,
-        design: mean_design,
-        resolvedspec,
-        baseline_config,
-    })
-}
-
-/// Latent-survival adapter for the shared [`LatentIntervalModel`] driver.
-///
-/// Survival permits [`FrailtyScale::Learned`] and carries the
-/// per-row unloaded baseline hazard at exit (which feeds the exact-event
-/// loaded/unloaded split); everything else is validated by the shared engine.
-struct LatentSurvivalModel;
-
-impl LatentIntervalModel for LatentSurvivalModel {
-    fn context() -> &'static str {
-        "latent-survival"
-    }
-
-    fn allows_interval() -> bool {
-        true
-    }
-
-    fn frailty_policy(
-        frailty: &FrailtySpec,
-    ) -> Result<LatentFrailtyResolution, LatentSurvivalError> {
-        frailty
-            .validate()
-            .map_err(|err| LatentSurvivalError::InvalidFrailty {
-                reason: err.to_string(),
-            })?;
-        match frailty {
-            FrailtySpec::HazardMultiplier {
-                scale,
-                loading,
-            } => Ok(LatentFrailtyResolution {
-                scale: *scale,
-                loading: *loading,
-            }),
-            FrailtySpec::GaussianShift { .. } => Err(LatentSurvivalError::InvalidFrailty {
-                reason: "latent-survival requires HazardMultiplier frailty, not GaussianShift"
-                    .to_string(),
-            }),
-            FrailtySpec::None => Err(LatentSurvivalError::InvalidFrailty {
-                reason: "latent-survival requires a HazardMultiplier frailty specification"
-                    .to_string(),
-            }),
-        }
-    }
-}
-
-fn validate_latent_survival_inputs(
-    data: ArrayView2<'_, f64>,
-    spec: &LatentSurvivalTermSpec,
-    frailty: &FrailtySpec,
-) -> Result<FrailtyScale, LatentSurvivalError> {
-    let row = LatentIntervalRowView {
-        frailty,
-        age_entry: &spec.age_entry,
-        age_exit: &spec.age_exit,
-        event_target: &spec.event_target,
-        weights: &spec.weights,
-        unloaded_mass_entry: &spec.unloaded_mass_entry,
-        unloaded_mass_exit: &spec.unloaded_mass_exit,
-        unloaded_hazard_exit: Some(&spec.unloaded_hazard_exit),
-        mean_offset: &spec.mean_offset,
-        derivative_guard: spec.derivative_guard,
-        time_block: &spec.time_block,
-    };
-    validate_latent_interval_inputs::<LatentSurvivalModel>(data, &row)
-}
-
-pub(crate) fn validate_unloaded_components_for_loading(
-    context: &str,
-    row_index: usize,
-    loading: HazardLoading,
-    unloaded_entry: f64,
-    unloaded_exit: f64,
-    unloaded_hazard: Option<f64>,
-) -> Result<(), LatentSurvivalError> {
-    match loading {
-        HazardLoading::Full => {
-            if unloaded_entry != 0.0
-                || unloaded_exit != 0.0
-                || unloaded_hazard.is_some_and(|hazard| hazard != 0.0)
-            {
-                return Err(LatentSurvivalError::InvalidDataset {
-                    reason: format!(
-                        "{context} row {} uses full hazard loading, so unloaded components must be exactly zero; got entry_mass={}, exit_mass={}, exit_hazard={}",
-                        row_index + 1,
-                        unloaded_entry,
-                        unloaded_exit,
-                        unloaded_hazard.unwrap_or(0.0)
-                    ),
-                });
-            }
-        }
-        HazardLoading::LoadedVsUnloaded => {}
-    }
-    Ok(())
-}
-
-/// Latent-binary adapter for the shared [`LatentIntervalModel`] driver.
-///
-/// Binary never evaluates an exact event, so it requires a finite *fixed*
-/// latent sigma (via [`fixed_latent_hazard_frailty_typed`]) and carries no
-/// per-row unloaded hazard; every other invariant is validated by the shared
-/// engine.
-struct LatentBinaryModel;
-
-impl LatentIntervalModel for LatentBinaryModel {
-    fn context() -> &'static str {
-        "latent-binary"
-    }
-
-    fn frailty_policy(
-        frailty: &FrailtySpec,
-    ) -> Result<LatentFrailtyResolution, LatentSurvivalError> {
-        let (sigma, loading) = fixed_latent_hazard_frailty_typed(frailty, "latent-binary")?;
-        Ok(LatentFrailtyResolution {
-            scale: FrailtyScale::Fixed { sigma },
-            loading,
-        })
-    }
-}
-
-fn validate_latent_binary_inputs(
-    data: ArrayView2<'_, f64>,
-    spec: &LatentBinaryTermSpec,
-    frailty: &FrailtySpec,
-) -> Result<f64, LatentSurvivalError> {
-    let row = LatentIntervalRowView {
-        frailty,
-        age_entry: &spec.age_entry,
-        age_exit: &spec.age_exit,
-        event_target: &spec.event_target,
-        weights: &spec.weights,
-        unloaded_mass_entry: &spec.unloaded_mass_entry,
-        unloaded_mass_exit: &spec.unloaded_mass_exit,
-        unloaded_hazard_exit: None,
-        mean_offset: &spec.mean_offset,
-        derivative_guard: spec.derivative_guard,
-        time_block: &spec.time_block,
-    };
-    match validate_latent_interval_inputs::<LatentBinaryModel>(data, &row)? {
-        FrailtyScale::Fixed { sigma } => Ok(sigma),
-        FrailtyScale::Learned { .. } => Err(LatentSurvivalError::InvalidFrailty {
-            reason: "latent-binary requires a fixed latent sigma".to_string(),
-        }),
-    }
 }
 
 /// What the time guard keeps above its floor, read off one set of time channels:
@@ -1387,12 +969,9 @@ fn build_time_blockspec(
     prepared: &PreparedLatentTimeBlock,
     input: &TimeBlockInput,
 ) -> ParameterBlockSpec {
-    // The solver produces a `3·n`-long time `eta` (the `[entry; exit; deriv]`
-    // channel stack that `split_time_eta` slices). That stacked operator is
-    // the eta-producing matrix and so belongs in `stacked_design`, paired with
-    // the matching `3·n`-row stacked offset. The audit / shape-policy invariant
-    // `design.nrows() == n_obs` is satisfied by exposing the single-channel
-    // n-row exit design as `design`; the audit never inspects `stacked_design`.
+    // The `eta` of the time block is the stack `[entry; exit; rate]` of `3·n` rows, which
+    // `split_time_eta` slices, so the operator that makes it is `stacked_design`. `design` has the
+    // `n` rows of the exit, as the audit asks of every block.
     let stacked_design = stack_rows(&[
         &prepared.design_entry,
         &prepared.design_exit,
@@ -1456,15 +1035,8 @@ fn build_mean_blockspec(design: &TermCollectionDesign, offset: Array1<f64>) -> P
 fn build_log_sigma_blockspec(initial_sigma: f64, n_obs: usize) -> ParameterBlockSpec {
     ParameterBlockSpec {
         name: "log_sigma".to_string(),
-        // The frailty/dispersion scale is a single GLOBAL hyperparameter (one free
-        // coefficient), but the identifiability audit — and the canonical-row
-        // architecture generally — require every block's effective Jacobian to carry
-        // `n_obs` rows. A global scalar is realised the same way the survival
-        // location-scale `log_sigma` block is (see `BinomialLocationScaleFamily`): an
-        // `n_obs × 1` constant column of ones, so `eta = design · β` is the same scalar
-        // broadcast to every observation. This keeps it a single free parameter while
-        // exposing the `n_obs`-row shape the audit checks, and `latent_sd` reads
-        // `eta[0]` — identical across rows by construction.
+        // The log scale is one coefficient for all rows. As a column of ones its block has a row for
+        // each observation, as the audit asks of every block, and `latent_sd` reads `eta[0]`.
         design: DesignMatrix::Dense(DenseDesignMatrix::from(Arc::new(Array2::from_elem(
             (n_obs, 1),
             1.0,
@@ -1485,32 +1057,17 @@ fn build_log_sigma_blockspec(initial_sigma: f64, n_obs: usize) -> ParameterBlock
     }
 }
 
-/// Install the Marra & Wood function-space null-space shrinkage penalty (the
-/// "double penalty") on the latent-survival time block, so the monotone I-spline
-/// baseline's unpenalized affine null direction carries its own REML-selected
-/// curvature instead of being left flat.
+/// Install a second penalty on the time block that covers what its first one leaves free: the linear
+/// trend of `log Λ` in `log t` (Marra & Wood's double penalty).
 ///
-/// The I-spline value-space penalty `S_I = Lᵀ S_B[1:,1:] L` (see the `ISpline`
-/// arm of [`crate::survival::construction::build_survival_time_basis`])
-/// deliberately leaves the affine trend `d(log Λ)/d(log t)` in its 1-D null space
-/// (`constant γ ↦ affine log Λ ↦ D₂ = 0`, gam#1076): on an event-rich fit the
-/// likelihood identifies that trend, so penalizing it would only bias the
-/// baseline. But the interval-censored warm-start evaluates the same direction
-/// where the surrogate likelihood has no curvature there — the
-/// right-censored-at-`L` surrogate has no finite failures at all, and the
-/// finite-lower-endpoint surrogate's grid-tied events leave `Jᵀ W J` near-flat
-/// along the affine mode — so the MAP is non-unique and the fit refuses
-/// at convergence.
+/// The curvature penalty leaves that trend to the data on purpose (gam#1076). But the likelihood of
+/// an interval fit's warm start, with few failures or with events at tied `L`, can be flat along it.
+/// The optimum is then not unique and the fit refuses.
 ///
-/// The shared [`gam_terms::basis::function_space_nullspace_shrinkage`] builds the
-/// function-metric ridge `G Z (ZᵀGZ)⁻¹ ZᵀG` (`Z` spanning the primary penalty's
-/// null space, `G` the endpoint-averaged basis Gram), whose range is exactly that
-/// null direction, so `nᵀ S n > 0` there. It is a *second* REML coordinate:
-/// where the affine trend is identified by the data REML drives its λ toward zero
-/// (no bias — the gam#1076 behaviour is preserved), and where it is not (the
-/// interval warm-start) the ridge supplies the curvature that makes the MAP
-/// unique. Returns `Ok(false)` when the block carries no penalty with a null
-/// space (nothing to cover).
+/// The ridge is `G Z (ZᵀGZ)⁻¹ ZᵀG` ([`gam_terms::basis::function_space_nullspace_shrinkage`]), with `Z`
+/// the null space of the first penalty and `G` the Gram matrix of the basis averaged over entry and
+/// exit. It has its own strength: REML takes it to zero where the data identify the trend. `Ok(false)`
+/// when no penalty of the block has a null space.
 fn install_latent_time_nullspace_shrinkage_penalty(
     time_block: &mut TimeBlockInput,
 ) -> Result<bool, String> {
@@ -1828,7 +1385,7 @@ mod tests_multidir_row {
 
 /// Log-probability of staying event-free from entry to exit under a frailty of
 /// standard deviation `sigma`: the value of the right-censored row the latent
-/// families fit, at `q = log` loaded cumulative mass.
+/// family fits, at `q = log` loaded cumulative mass.
 pub fn latent_window_log_survival(
     quadctx: &QuadratureContext,
     (q_entry, q_exit): (f64, f64),
@@ -1864,7 +1421,7 @@ pub fn latent_window_log_survival(
 }
 
 /// Log-likelihood of one row at `mu` and `sigma`, its derivative along `log σ`,
-/// and minus its second derivative there, from the row the latent families fit.
+/// and minus its second derivative there, from the row the latent family fits.
 pub fn latent_survival_row_frailty_score(
     quadctx: &QuadratureContext,
     row: &LatentSurvivalRow,
@@ -2026,42 +1583,79 @@ struct LatentSurvivalJointSlices {
 }
 
 impl LatentSurvivalFamily {
-    /// Assemble the per-row [`LatentSurvivalRow`] for `row_idx` from the family's
-    /// unloaded-mass/hazard fields and the supplied per-row time quantiles.
-    fn build_row_at(
+    /// Row `row` of the likelihood, with its primaries at `point`.
+    fn row_point(
         &self,
-        row_idx: usize,
-        q_entry: f64,
-        q_exit: f64,
-        qdot_exit: f64,
-        q_right: f64,
-    ) -> Result<LatentSurvivalRow, LatentSurvivalError> {
-        let event_type = latent_survival_event_type_for(self.event_target[row_idx]);
-        build_latent_survival_row(
-            row_idx,
-            self.hazard_loading,
-            event_type,
-            self.entry_at_origin[row_idx],
-            q_entry,
-            q_exit,
-            qdot_exit,
-            q_right,
-            self.unloaded_mass_entry[row_idx],
-            self.unloaded_mass_exit[row_idx],
-            self.unloaded_mass_right[row_idx],
-            self.unloaded_hazard_exit[row_idx],
-        )
+        row: usize,
+        point: LatentSurvivalPrimaryPoint,
+    ) -> Result<LatentRowPoint<'_>, LatentSurvivalError> {
+        let point = self.response.read_at(point);
+        let (event_type, outcome) = self.response.of_event(self.event_target[row])?;
+        Ok(LatentRowPoint {
+            kernels: self.kernels.row(row),
+            row: build_latent_survival_row(
+                row,
+                self.hazard_loading,
+                event_type,
+                self.entry_at_origin[row],
+                &point,
+                &UnloadedHazardRow {
+                    mass_entry: self.unloaded_mass_entry[row],
+                    mass_exit: self.unloaded_mass_exit[row],
+                    mass_right: self.unloaded_mass_right[row],
+                    hazard_exit: self.unloaded_hazard_exit[row],
+                },
+            )?,
+            point,
+            estimates_sigma: self.latent_sd_fixed.is_none(),
+            outcome,
+        })
     }
 
-    /// The baseline-chart axis a hyper coordinate addresses (#2714).
+    /// The baseline-chart axis a hyper coordinate addresses, after checking that the manifest
+    /// carries exactly the chart point the family was realized at (#2714).
     pub(crate) fn baseline_theta_family_axis(
         &self,
         hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
         psi_index: usize,
-    ) -> Result<(Arc<crate::survival::construction::SurvivalBaselineOffsetGeometry>, usize), String>
-    {
-        latent_baseline_theta_family_axis(self.baseline_theta_rows.as_ref(), hyper_layout, psi_index)
+    ) -> Result<(Arc<SurvivalBaselineOffsetGeometry>, usize), String> {
+        let rows = self.baseline_theta_rows.as_ref().ok_or_else(|| {
+            "latent family was realized with no baseline chart, so it owns no hyper axes"
+                .to_string()
+        })?;
+        let manifest = hyper_layout
+            .values()
+            .slice(s![hyper_layout.design_axis_count()..]);
+        if hyper_layout.family_axis_count() != rows.theta.len()
+            || manifest.len() != rows.theta.len()
+            || manifest
+                .iter()
+                .zip(rows.theta.iter())
+                .any(|(declared, realized)| declared.to_bits() != realized.to_bits())
+        {
+            return Err(format!(
+                "latent baseline chart was realized at {:?}, but the hyper manifest carries {:?}",
+                rows.theta, manifest
+            ));
+        }
+        match hyper_layout.axis(psi_index) {
+            Some(crate::custom_family::CustomFamilyHyperAxis::Family { family_axis }) => {
+                Ok((Arc::clone(rows), family_axis))
+            }
+            other => Err(format!(
+                "a latent family owns only baseline-chart hyper axes; psi index {psi_index} resolves to {other:?}"
+            )),
+        }
     }
+}
+
+/// What of a row's cumulative masses and of its hazard no frailty multiplies.
+struct UnloadedHazardRow {
+    mass_entry: f64,
+    mass_exit: f64,
+    /// At the right end of an interval, and read only there.
+    mass_right: f64,
+    hazard_exit: f64,
 }
 
 fn build_latent_survival_row(
@@ -2069,15 +1663,16 @@ fn build_latent_survival_row(
     hazard_loading: HazardLoading,
     event_type: LatentSurvivalEventType,
     entry_at_origin: bool,
-    q_entry: f64,
-    q_exit: f64,
-    qdot_exit: f64,
-    q_right: f64,
-    unloaded_mass_entry: f64,
-    unloaded_mass_exit: f64,
-    unloaded_mass_right: f64,
-    unloaded_hazard_exit: f64,
+    point: &LatentSurvivalPrimaryPoint,
+    unloaded: &UnloadedHazardRow,
 ) -> Result<LatentSurvivalRow, LatentSurvivalError> {
+    let LatentSurvivalPrimaryPoint { q_entry, q_exit, qdot_exit, q_right, .. } = *point;
+    let UnloadedHazardRow {
+        mass_entry: unloaded_mass_entry,
+        mass_exit: unloaded_mass_exit,
+        mass_right: unloaded_mass_right,
+        hazard_exit: unloaded_hazard_exit,
+    } = *unloaded;
     if !(q_entry.is_finite() && q_exit.is_finite()) {
         return Err(LatentSurvivalError::NumericalFailure {
             reason: format!(
@@ -2122,9 +1717,7 @@ fn build_latent_survival_row(
                 "latent-survival",
                 row_index,
                 hazard_loading,
-                unloaded_mass_entry,
-                unloaded_mass_exit,
-                Some(unloaded_hazard_exit),
+                [unloaded_mass_entry, unloaded_mass_exit, unloaded_hazard_exit],
             )?;
             LatentSurvivalRow::right_censored(
                 mass_entry,
@@ -2138,9 +1731,7 @@ fn build_latent_survival_row(
                 "latent-survival",
                 row_index,
                 hazard_loading,
-                unloaded_mass_entry,
-                unloaded_mass_exit,
-                Some(unloaded_hazard_exit),
+                [unloaded_mass_entry, unloaded_mass_exit, unloaded_hazard_exit],
             )?;
             LatentSurvivalRow::exact_event(
                 mass_entry,
@@ -2226,9 +1817,13 @@ pub enum LatentSurvivalAloSigma {
     LearnedLogScale(f64),
 }
 
-/// One saved latent-survival row in the fitter's affine primary coordinates.
+/// One saved latent row in the fitter's affine primary coordinates.
 pub struct LatentSurvivalAloRowInput<'a> {
     pub quadrature: &'a QuadratureContext,
+    pub response: LatentResponse,
+    /// The primaries that the fit's coefficients move, by their place in
+    /// `[q_entry, q_exit, qdot_exit, q_right, mu, log_sigma]`: the coordinates of the replay.
+    pub coordinates: &'a [usize],
     pub hazard_loading: HazardLoading,
     pub event_code: u8,
     pub prior_weight: f64,
@@ -2245,282 +1840,93 @@ pub struct LatentSurvivalAloRowInput<'a> {
     pub unloaded_hazard_exit: f64,
 }
 
-/// One saved latent-binary row in its three live affine coordinates
-/// `[q_entry, q_exit, mu]`.
-pub struct LatentBinaryAloRowInput<'a> {
-    pub quadrature: &'a QuadratureContext,
-    pub hazard_loading: HazardLoading,
-    pub event: u8,
-    pub prior_weight: f64,
-    pub entry_at_origin: bool,
-    pub q_entry: f64,
-    pub q_exit: f64,
-    pub mu: f64,
-    pub sigma: f64,
-    pub unloaded_mass_entry: f64,
-    pub unloaded_mass_exit: f64,
-}
-
-fn validate_saved_alo_weight(weight: f64, context: &str) -> Result<(), String> {
-    if weight.is_finite() && weight >= 0.0 {
-        Ok(())
-    } else {
-        Err(format!(
-            "{context} prior weight must be finite and non-negative, got {weight}"
-        ))
-    }
-}
-
-fn checked_saved_alo_scale_vector(
-    values: Array1<f64>,
-    scale: f64,
-    context: &str,
-) -> Result<Array1<f64>, String> {
-    let mut out = Array1::<f64>::zeros(values.len());
-    for (axis, value) in values.into_iter().enumerate() {
-        let product = scale * value;
-        if !product.is_finite() || (scale != 0.0 && value != 0.0 && product == 0.0) {
-            return Err(format!(
-                "{context}[{axis}] is not representable: {scale:?} * {value:?}"
-            ));
-        }
-        out[axis] = product;
-    }
-    Ok(out)
-}
-
-fn checked_saved_alo_scale_matrix(
-    values: Array2<f64>,
-    scale: f64,
-    context: &str,
-) -> Result<Array2<f64>, String> {
-    let mut out = Array2::<f64>::zeros(values.dim());
-    for ((row, column), value) in values.indexed_iter() {
-        let product = scale * value;
-        if !product.is_finite() || (scale != 0.0 && *value != 0.0 && product == 0.0) {
-            return Err(format!(
-                "{context}[{row},{column}] is not representable: {scale:?} * {value:?}"
-            ));
-        }
-        out[[row, column]] = product;
-    }
-    Ok(out)
-}
-
-/// Replay one saved latent-survival likelihood row through the exact fitting
-/// program.
+/// Replay one saved latent row through the exact fitting program.
 ///
-/// Coordinates are `[q_entry, q_exit, qdot_exit, q_right, mu]` followed by
-/// `log_sigma` only when that scale was learned. The primary authority returns
-/// log-likelihood score and negative log-likelihood Hessian; this boundary
-/// applies the row weight and flips only the score to the NLL convention.
+/// The row gives the derivatives of its log-likelihood. This boundary turns them into those of the
+/// weighted negative log-likelihood: the score and the observed Hessian.
 pub fn latent_survival_alo_row_geometry(
     input: LatentSurvivalAloRowInput<'_>,
 ) -> Result<AloRowGeometry, String> {
-    validate_saved_alo_weight(input.prior_weight, "latent-survival ALO")?;
-    let mut coordinate_values = vec![
-        input.q_entry,
-        input.q_exit,
-        input.qdot_exit,
-        input.q_right,
-        input.mu,
-    ];
-    let (sigma, include_log_sigma) = match input.sigma {
-        LatentSurvivalAloSigma::Fixed(sigma) => (sigma, false),
-        LatentSurvivalAloSigma::LearnedLogScale(log_sigma) => {
-            coordinate_values.push(log_sigma);
-            (log_sigma.exp(), true)
-        }
+    let name = input.response.name();
+    let weight = input.prior_weight;
+    if !(weight.is_finite() && weight >= 0.0) {
+        return Err(format!(
+            "{name} ALO prior weight must be finite and non-negative, got {weight}"
+        ));
+    }
+    let (sigma, log_sigma, estimates_sigma) = match input.sigma {
+        LatentSurvivalAloSigma::Fixed(sigma) => (sigma, sigma.ln(), false),
+        LatentSurvivalAloSigma::LearnedLogScale(log_sigma) => (log_sigma.exp(), log_sigma, true),
     };
-    let coordinate_values = Array1::from_vec(coordinate_values);
+    let primaries =
+        [input.q_entry, input.q_exit, input.qdot_exit, input.q_right, input.mu, log_sigma];
+    let coordinate_values = Array1::from_iter(input.coordinates.iter().map(|&at| primaries[at]));
     let dimension = coordinate_values.len();
-    if input.prior_weight == 0.0 {
-        return Ok(AloRowGeometry {
-            nll_score: Array1::zeros(dimension),
-            observed_hessian: Array2::zeros((dimension, dimension)),
-            coordinate_values,
-        });
+    let mut nll_score = Array1::zeros(dimension);
+    let mut observed_hessian = Array2::zeros((dimension, dimension));
+    if weight == 0.0 {
+        return Ok(AloRowGeometry { nll_score, observed_hessian, coordinate_values });
     }
     if !matches!(input.event_code, 0 | 1 | LATENT_SURVIVAL_EVENT_INTERVAL) {
         return Err(format!(
-            "latent-survival ALO event code must be 0, 1, or the interval sentinel {LATENT_SURVIVAL_EVENT_INTERVAL}, got {}",
+            "{name} ALO event code must be 0, 1, or the interval sentinel {LATENT_SURVIVAL_EVENT_INTERVAL}, got {}",
             input.event_code
         ));
     }
-    if !sigma.is_finite()
-        || sigma < 0.0
-        || (include_log_sigma && (sigma == 0.0 || !coordinate_values[5].is_finite()))
-    {
+    if !(sigma.is_finite() && sigma >= 0.0) || (estimates_sigma && sigma == 0.0) {
         return Err(format!(
-            "latent-survival ALO frailty scale is invalid: sigma={sigma:?}, learned={include_log_sigma}"
+            "{name} ALO frailty scale is invalid: sigma={sigma:?}, learned={estimates_sigma}"
         ));
     }
     if coordinate_values.iter().any(|value| !value.is_finite()) {
-        return Err("latent-survival ALO affine coordinates must be finite".to_string());
+        return Err(format!("{name} ALO affine coordinates must be finite"));
     }
-    let event_type = latent_survival_event_type_for(input.event_code);
+    let point = input.response.read_at(LatentSurvivalPrimaryPoint {
+        q_entry: input.q_entry,
+        q_exit: input.q_exit,
+        qdot_exit: input.qdot_exit,
+        q_right: input.q_right,
+        mu: input.mu,
+        sigma,
+    });
+    let (event_type, outcome) = input.response.of_event(input.event_code)?;
     let row = build_latent_survival_row(
         0,
         input.hazard_loading,
         event_type,
         input.entry_at_origin,
-        input.q_entry,
-        input.q_exit,
-        input.qdot_exit,
-        input.q_right,
-        input.unloaded_mass_entry,
-        input.unloaded_mass_exit,
-        input.unloaded_mass_right,
-        input.unloaded_hazard_exit,
-    )
-    .map_err(String::from)?;
+        &point,
+        &UnloadedHazardRow {
+            mass_entry: input.unloaded_mass_entry,
+            mass_exit: input.unloaded_mass_exit,
+            mass_right: input.unloaded_mass_right,
+            hazard_exit: input.unloaded_hazard_exit,
+        },
+    )?;
     let (_, gradient, hessian) = LatentRowPoint {
         kernels: RowKernels::once(input.quadrature),
         row,
-        point: LatentSurvivalPrimaryPoint {
-            q_entry: input.q_entry,
-            q_exit: input.q_exit,
-            qdot_exit: input.qdot_exit,
-            q_right: input.q_right,
-            mu: input.mu,
-            sigma,
-        },
-        estimates_sigma: include_log_sigma,
-        outcome: LatentOutcome::Survival,
-    }
-    .along(&[])?
-    .into_channels();
-    let nll_score = checked_saved_alo_scale_vector(
-        Array1::from_shape_fn(dimension, |a| gradient[a]),
-        -input.prior_weight,
-        "latent-survival ALO NLL score",
-    )?;
-    let observed_hessian = checked_saved_alo_scale_matrix(
-        Array2::from_shape_fn((dimension, dimension), |(a, b)| hessian[a][b]),
-        -input.prior_weight,
-        "latent-survival ALO observed Hessian",
-    )?;
-    Ok(AloRowGeometry {
-        nll_score,
-        observed_hessian,
-        coordinate_values,
-    })
-}
-
-/// Replay one saved latent-binary row through the row expression the fitter
-/// uses. `W` is the observed NLL Hessian; the score outer product remains a
-/// separate downstream ALO covariance channel.
-pub fn latent_binary_alo_row_geometry(
-    input: LatentBinaryAloRowInput<'_>,
-) -> Result<AloRowGeometry, String> {
-    validate_saved_alo_weight(input.prior_weight, "latent-binary ALO")?;
-    let coordinate_values = Array1::from_vec(vec![input.q_entry, input.q_exit, input.mu]);
-    const DIMENSION: usize = 3;
-    if input.prior_weight == 0.0 {
-        return Ok(AloRowGeometry {
-            nll_score: Array1::zeros(DIMENSION),
-            observed_hessian: Array2::zeros((DIMENSION, DIMENSION)),
-            coordinate_values,
-        });
-    }
-    let outcome = LatentOutcome::of_binary(input.event)?;
-    if !input.sigma.is_finite() || input.sigma < 0.0 {
-        return Err(format!(
-            "latent-binary ALO frailty sigma must be finite and non-negative, got {:?}",
-            input.sigma
-        ));
-    }
-    if coordinate_values.iter().any(|value| !value.is_finite()) {
-        return Err("latent-binary ALO affine coordinates must be finite".to_string());
-    }
-    let row = build_latent_survival_row(
-        0,
-        input.hazard_loading,
-        LatentSurvivalEventType::RightCensored,
-        input.entry_at_origin,
-        input.q_entry,
-        input.q_exit,
-        1.0,
-        input.q_exit,
-        input.unloaded_mass_entry,
-        input.unloaded_mass_exit,
-        0.0,
-        0.0,
-    )
-    .map_err(String::from)?;
-    let (_, gradient, hessian) = LatentRowPoint {
-        kernels: RowKernels::once(input.quadrature),
-        row,
-        point: LatentSurvivalPrimaryPoint {
-            q_entry: input.q_entry,
-            q_exit: input.q_exit,
-            qdot_exit: 1.0,
-            q_right: input.q_exit,
-            mu: input.mu,
-            sigma: input.sigma,
-        },
-        estimates_sigma: false,
+        point,
+        estimates_sigma,
         outcome,
     }
     .along(&[])?
     .into_channels();
-    let coordinates: [usize; DIMENSION] = [
-        LATENT_SURVIVAL_PRIMARY_Q_ENTRY,
-        LATENT_SURVIVAL_PRIMARY_Q_EXIT,
-        LATENT_SURVIVAL_PRIMARY_MU,
-    ];
-    let nll_score = checked_saved_alo_scale_vector(
-        Array1::from_iter(coordinates.map(|a| gradient[a])),
-        -input.prior_weight,
-        "latent-binary ALO NLL score",
-    )?;
-    let observed_hessian = checked_saved_alo_scale_matrix(
-        Array2::from_shape_fn((DIMENSION, DIMENSION), |(a, b)| {
-            hessian[coordinates[a]][coordinates[b]]
-        }),
-        -input.prior_weight,
-        "latent-binary ALO observed Hessian",
-    )?;
-    Ok(AloRowGeometry {
-        nll_score,
-        observed_hessian,
-        coordinate_values,
-    })
-}
-
-/// The baseline-chart axis a hyper coordinate addresses, after checking that the
-/// manifest carries exactly the chart point the family was realized at (#2714).
-fn latent_baseline_theta_family_axis(
-    rows: Option<&Arc<crate::survival::construction::SurvivalBaselineOffsetGeometry>>,
-    hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-    psi_index: usize,
-) -> Result<(Arc<crate::survival::construction::SurvivalBaselineOffsetGeometry>, usize), String> {
-    let rows = rows.ok_or_else(|| {
-        "latent family was realized with no baseline chart, so it owns no hyper axes".to_string()
-    })?;
-    let manifest = hyper_layout
-        .values()
-        .slice(s![hyper_layout.design_axis_count()..]);
-    if hyper_layout.family_axis_count() != rows.theta.len()
-        || manifest.len() != rows.theta.len()
-        || manifest
-            .iter()
-            .zip(rows.theta.iter())
-            .any(|(declared, realized)| declared.to_bits() != realized.to_bits())
-    {
-        return Err(format!(
-            "latent baseline chart was realized at {:?}, but the hyper manifest carries {:?}",
-            rows.theta, manifest
-        ));
-    }
-    match hyper_layout.axis(psi_index) {
-        Some(crate::custom_family::CustomFamilyHyperAxis::Family { family_axis }) => {
-            Ok((Arc::clone(rows), family_axis))
+    let of_the_loss = |derivative: f64| {
+        let weighted = -weight * derivative;
+        if weighted.is_finite() && (weighted != 0.0 || derivative == 0.0) {
+            Ok(weighted)
+        } else {
+            Err(format!("{name} ALO: {:?} * {derivative:?} is not representable", -weight))
         }
-        other => Err(format!(
-            "a latent family owns only baseline-chart hyper axes; psi index {psi_index} resolves to {other:?}"
-        )),
+    };
+    for (a, &left) in input.coordinates.iter().enumerate() {
+        nll_score[a] = of_the_loss(gradient[left])?;
+        for (b, &right) in input.coordinates.iter().enumerate() {
+            observed_hessian[[a, b]] = of_the_loss(hessian[left][right])?;
+        }
     }
+    Ok(AloRowGeometry { nll_score, observed_hessian, coordinate_values })
 }
 
 /// Specs and states are parallel per-block arrays: different lengths mean that the caller assembled an
@@ -2555,48 +1961,9 @@ fn latent_time_guard_motion(
         .map(|rows| ConstraintSet::Dense(rows.offset_motion(offset_rate.view()))))
 }
 
-impl LatentBinaryFamily {
-    /// Assemble the per-row [`LatentSurvivalRow`] for a row treated as a pure
-    /// right-censored survival contribution (exit time is the censoring
-    /// boundary, unit exit-hazard derivative, no right / post-exit unloaded
-    /// mass). Shared by every per-row binary-from-survival pullback reduction;
-    /// behavior is identical to the previously inlined `RightCensored` call.
-    fn build_right_censored_row_at(
-        &self,
-        row_idx: usize,
-        q_entry: f64,
-        q_exit: f64,
-    ) -> Result<LatentSurvivalRow, LatentSurvivalError> {
-        build_latent_survival_row(
-            row_idx,
-            self.hazard_loading,
-            LatentSurvivalEventType::RightCensored,
-            self.entry_at_origin[row_idx],
-            q_entry,
-            q_exit,
-            1.0,
-            q_exit,
-            self.unloaded_mass_entry[row_idx],
-            self.unloaded_mass_exit[row_idx],
-            0.0,
-            0.0,
-        )
-    }
-
-    /// The baseline-chart axis a hyper coordinate addresses (#2714).
-    pub(crate) fn baseline_theta_family_axis(
-        &self,
-        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-        psi_index: usize,
-    ) -> Result<(Arc<crate::survival::construction::SurvivalBaselineOffsetGeometry>, usize), String>
-    {
-        latent_baseline_theta_family_axis(self.baseline_theta_rows.as_ref(), hyper_layout, psi_index)
-    }
-}
-
-/// Joint exact-Newton Hessian workspace of a latent family at fixed coefficients.
-struct LatentHessianWorkspace<F: LatentRowFamily> {
-    family: F,
+/// Joint exact-Newton Hessian workspace of a latent fit at fixed coefficients.
+struct LatentHessianWorkspace {
+    family: LatentSurvivalFamily,
     block_states: Vec<ParameterBlockState>,
     /// One dense joint Hessian for this workspace's fixed β. A joint-Newton
     /// cycle reads it as the solve source and again for the Jeffreys term
@@ -2606,8 +1973,8 @@ struct LatentHessianWorkspace<F: LatentRowFamily> {
     dense_hessian: std::sync::OnceLock<Result<Array2<f64>, String>>,
 }
 
-impl<F: LatentRowFamily> LatentHessianWorkspace<F> {
-    fn new(family: F, block_states: Vec<ParameterBlockState>) -> Self {
+impl LatentHessianWorkspace {
+    fn new(family: LatentSurvivalFamily, block_states: Vec<ParameterBlockState>) -> Self {
         Self {
             family,
             block_states,
@@ -2626,10 +1993,7 @@ impl<F: LatentRowFamily> LatentHessianWorkspace<F> {
     }
 }
 
-impl<F> ExactNewtonJointHessianWorkspace for LatentHessianWorkspace<F>
-where
-    F: LatentRowFamily + Send + Sync + 'static,
-{
+impl ExactNewtonJointHessianWorkspace for LatentHessianWorkspace {
     fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
         self.cached_dense_hessian().map(Some)
     }
@@ -2661,10 +2025,12 @@ mod custom_family;
 mod row_likelihood;
 mod row_passes;
 mod saved_posterior;
+mod validation;
 
 use baseline_chart_pairs::LatentChartMotion;
 use row_likelihood::{LatentOutcome, LatentRowPoint, LatentSeed};
-use row_passes::{LatentRowFamily, LatentTerms, RowResult};
+use row_passes::{LatentTerms, RowResult};
+use validation::{validate_latent_inputs, validate_unloaded_components_for_loading};
 pub use saved_posterior::LatentSurvivalPosterior;
 
 #[cfg(test)]

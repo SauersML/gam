@@ -30,7 +30,6 @@ VALUES = {
     "frailty_kind": "gaussian-shift",
     "frailty_sd": 0.4,
     "hazard_loading": "full",
-    "scale_dimensions": True,
     "firth": True,
     "noise_formula": "s(x)",
     "noise_offset": "logvar",

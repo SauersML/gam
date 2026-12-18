@@ -131,27 +131,6 @@ fn try_exact_joint_spatial_length_scale_optimization(
         .validate()
         .map_err(EstimationError::InvalidInput)?;
 
-    if try_build_spatial_log_kappa_hyper_dirs(data, resolvedspec, &best.design, spatial_terms)?
-        .is_none()
-    {
-        if !constant_curvature_term_indices(resolvedspec).is_empty() {
-            log::debug!(
-                "[#1464-trace] try_exact_joint RETURNED None (hyper_dirs unavailable); \
-                 κ̂ comes from a NON-joint path"
-            );
-        }
-        return Err(EstimationError::RemlOptimizationFailed(
-            "spatial kappa optimization is unavailable for one or more eligible spatial terms"
-                .to_string(),
-        ));
-    }
-    if !constant_curvature_term_indices(resolvedspec).is_empty() {
-        log::debug!(
-            "[#1464-trace] try_exact_joint ENTERED for {} spatial term(s); CC present",
-            spatial_terms.len()
-        );
-    }
-
     let ExactJointSpatialSeed {
         kind,
         family: searched_family,
@@ -161,7 +140,6 @@ fn try_exact_joint_spatial_length_scale_optimization(
         lower,
         upper,
     } = exact_joint_spatial_seed(data, resolvedspec, best, &family, spatial_terms)?;
-    let has_constant_curvature_term = !constant_curvature_term_indices(resolvedspec).is_empty();
 
     // ───────────────────────────────────────────────────────────────────────
     //  Both coordinate kinds drive the SAME exact joint optimizer
@@ -255,7 +233,7 @@ fn try_exact_joint_spatial_length_scale_optimization(
     // construction rather than checked after the fact. The regression is still
     // a solver defect and must stay visible, so it is logged with both values
     // and the rejected checkpoint rather than silently absorbed.
-    let (theta_star, joint_final_value) = if joint_final_value > joint_seed_value {
+    let theta_star = if joint_final_value > joint_seed_value {
         log::debug!(
             "[spatial-kappa] the exact joint search terminated ABOVE its own seed \
              (seed={joint_seed_value:.12e}, final={joint_final_value:.12e}, \
@@ -267,9 +245,9 @@ fn try_exact_joint_spatial_length_scale_optimization(
             joint_final_value - joint_seed_value,
             theta_star.to_vec(),
         );
-        (theta0.clone(), joint_seed_value)
+        theta0.clone()
     } else {
-        (theta_star, joint_final_value)
+        theta_star
     };
 
     // The refit reads its warm start in log λ (#1340); a physical λ there starts
@@ -282,25 +260,6 @@ fn try_exact_joint_spatial_length_scale_optimization(
     })?;
     let log_kappa_star =
         SpatialLogKappaCoords::from_theta_tail_with_dims(&theta_star, rho_dim, dims_per_term);
-    // #1464 diagnostic (ban-clean): the joint solver's CONVERGED ψ-tail κ for each
-    // CC term — the value BEFORE any spec write-back / freeze / readback. If this
-    // is negative for the hyperbolic dataset but `get_constant_curvature_kappa`
-    // later returns +1.08, the railing is a POST-SOLVE clamp/readback, not the
-    // optimiser. If this is itself +1.08, the joint solver railed past the pin.
-    if has_constant_curvature_term {
-        let star = log_kappa_star.as_array();
-        let dims = log_kappa_star.dims_per_term();
-        for (slot, &term_idx) in spatial_terms.iter().enumerate() {
-            if constant_curvature_term_spec(resolvedspec, term_idx).is_some() {
-                let off: usize = dims[..slot].iter().sum();
-                log::debug!(
-                    "[#1464-trace] term {term_idx}: joint solver CONVERGED ψ-tail κ = {} \
-                     (this is the optimised candidate; joint_final_value={joint_final_value})",
-                    star[off]
-                );
-            }
-        }
-    }
     let optimized_spec = log_kappa_star.apply_tospec(resolvedspec, spatial_terms)?;
     let optimized = fit_term_collection_forspecwith_heuristic_log_lambdas(
         data,
@@ -411,137 +370,8 @@ fn exact_joint_spatial_seed(
 ) -> Result<ExactJointSpatialSeed, EstimationError> {
     let rho_dim = best.fit.lambdas.len();
 
-    // #1464 used to widen the over-smoothing side of a hand `±12` box to the
-    // engine's `±30` rail when a constant-curvature `curv()` term was present,
-    // because that kernel's REML optimum at the +κ side is a large smoothing
-    // λ. The joint ρ domain is now derived per coordinate from the term's own
-    // spectrum (`joint_rho_resolvability_domain`, #2812), so that basin is
-    // inside the domain whenever the data resolve it, for every term alike.
-
-    // Compute per-term dimensionality for anisotropic terms.
-    let dims_per_term = spatial_dims_per_term(resolvedspec, spatial_terms);
-    let use_aniso = has_aniso_terms(resolvedspec, spatial_terms);
-
-    // Build initial ψ values and bounds, using aniso-aware constructors
-    // when any term has d > 1 axes. Bounds are tied to each term's center
-    // geometry (r_min, r_max) so κ cannot saturate at an upper bound that
-    // has no relationship to the data's distance scale.
-    let log_kappa0 = if use_aniso {
-        SpatialLogKappaCoords::from_length_scales_aniso(resolvedspec, spatial_terms)
-    } else {
-        SpatialLogKappaCoords::from_length_scales(resolvedspec, spatial_terms)
-    };
-    // If the user/spec did not set a length_scale, re-seed ψ at the midpoint
-    // of the data-derived window instead of the constructors' placeholder.
-    let mut log_kappa0 = log_kappa0
-        .reseed_from_data(data, resolvedspec, spatial_terms)
-        .map_err(EstimationError::BasisError)?;
-    // Constant curvature is selected once, continuously, before the baseline
-    // fit. The full joint solve therefore profiles only nuisance ρ (and any
-    // non-curvature spatial coordinates) at that certified κ. User-pinned and
-    // estimated values share the same fixed-coordinate treatment, including κ=0.
-    let has_constant_curvature_term = !constant_curvature_term_indices(resolvedspec).is_empty();
-    let mut cc_profiled_values: Vec<(usize, f64)> = Vec::new();
-    if has_constant_curvature_term {
-        for (slot, &term_idx) in spatial_terms.iter().enumerate() {
-            if constant_curvature_term_spec(resolvedspec, term_idx).is_none() {
-                continue;
-            }
-            let kappa = get_constant_curvature_kappa(resolvedspec, term_idx)
-                .expect("constant-curvature term exposes its kappa");
-            log_kappa0.set_scalar_slot(slot, kappa);
-            cc_profiled_values.push((slot, kappa));
-        }
-    }
-    let log_kappa_lower = if use_aniso {
-        SpatialLogKappaCoords::lower_bounds_aniso_from_data(
-            data,
-            resolvedspec,
-            spatial_terms,
-            &dims_per_term,
-        )
-    } else {
-        SpatialLogKappaCoords::lower_bounds_from_data(data, resolvedspec, spatial_terms)
-    }
-    .map_err(EstimationError::BasisError)?;
-    let log_kappa_upper = if use_aniso {
-        SpatialLogKappaCoords::upper_bounds_aniso_from_data(
-            data,
-            resolvedspec,
-            spatial_terms,
-            &dims_per_term,
-        )
-    } else {
-        SpatialLogKappaCoords::upper_bounds_from_data(data, resolvedspec, spatial_terms)
-    }
-    .map_err(EstimationError::BasisError)?;
-    let mut log_kappa_lower = log_kappa_lower;
-    let mut log_kappa_upper = log_kappa_upper;
-    for &(slot, kappa) in &cc_profiled_values {
-        log_kappa_lower.set_scalar_slot(slot, kappa);
-        log_kappa_upper.set_scalar_slot(slot, kappa);
-        log::debug!("[spatial-kappa] slot {slot}: profiling rho at certified kappa={kappa}");
-    }
-    // Project seed onto data-derived bounds; spec.length_scale is a hint,
-    // not a hard constraint. BFGS requires theta0 ∈ [lower, upper].
-    // `{lower,upper}_bounds*_from_data` build the SEARCH box, which already
-    // contains the incumbent length scale (#2454), and `reseed_from_data` puts
-    // every unscaled term at the window midpoint, so for a log-κ slot this
-    // projection has nothing to do.
-    let log_kappa0 = log_kappa0.clamp_to_bounds(&log_kappa_lower, &log_kappa_upper);
-
-    // #2726: ASSERT the `AT THE SAME POINT theta0` premise instead of stating it
-    // in prose. The monotonicity certificate below grades this route's criterion
-    // at θ0 against `fit_score(&best.fit)`, the scalar-ρ incumbent — a comparison
-    // that only means anything if the ψ half of θ0 is the ψ `best` was realized
-    // at. It once was not: the seed constructors projected `length_scale` onto a
-    // caller window while `best` was fit from the raw value, so the two routes
-    // sat `ln 10` apart and the refusal reported a criterion defect for a
-    // feasible-set mismatch. `resolvedspec` is frozen from `best.design`, so its
-    // `length_scale` IS the incumbent's realized scale, and with no caller window
-    // (#2902) the seed is −ln of that scale. This check therefore passes by
-    // construction, and any projection site reintroduced between the incumbent
-    // and the seed fails here instead of twelve orders of magnitude downstream.
-    for (slot, &term_idx) in spatial_terms.iter().enumerate() {
-        if constant_curvature_term_spec(resolvedspec, term_idx).is_some() {
-            continue;
-        }
-        let Some(incumbent) = get_spatial_length_scale(resolvedspec, term_idx) else {
-            // No explicit incumbent scale: `reseed_from_data` owns this seed and
-            // there is no realized ψ for it to be equal to.
-            continue;
-        };
-        if !(incumbent.is_finite() && incumbent > 0.0) {
-            continue;
-        }
-        let psi_incumbent = -incumbent.ln();
-        let axes = log_kappa0.term_slice(slot);
-        if axes.is_empty() {
-            continue;
-        }
-        let psi_bar = axes.iter().sum::<f64>() / axes.len() as f64;
-        // Forward-error bound for the arithmetic actually performed: the d-term
-        // mean above (η_a are centered, so ψ̄ is exact for a scalar axis and
-        // accumulates only summation roundoff otherwise), plus one rounding for
-        // the box projection, which can move the seed to the nearest
-        // representable edge when the incumbent sits exactly on a face. Not a
-        // tolerance knob — the failure it guards against is a whole projection
-        // step, `ln 10` in the measured case, some 5e14x above this bound.
-        let max_abs_axis = axes.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
-        let mean_roundoff =
-            (axes.len() as f64 + 1.0) * f64::EPSILON * (max_abs_axis + psi_incumbent.abs());
-        if (psi_bar - psi_incumbent).abs() > mean_roundoff {
-            return Err(EstimationError::RemlOptimizationFailed(format!(
-                "exact joint spatial optimization would grade its criterion at a psi the \
-                 scalar-rho incumbent was never realized at (term {term_idx}): \
-                 seed_psi_bar={psi_bar:.17e}, incumbent_psi={psi_incumbent:.17e}, \
-                 delta={:.6e}, incumbent_length_scale={incumbent:.17e}. theta0 is \
-                 not shared, so the monotonicity certificate below would compare two \
-                 different functions (#2726).",
-                psi_bar - psi_incumbent,
-            )));
-        }
-    }
+    let search = SpatialSearchBox::new(data, &[(resolvedspec, spatial_terms)])?;
+    let dims_per_term = search.start.dims_per_term().to_vec();
 
     // The joint ρ domain is derived from the incumbent's own design and
     // penalties (#2812), and the setup projects the incumbent's seed into it.
@@ -554,9 +384,7 @@ fn exact_joint_spatial_seed(
         rho_seed,
         rho_lower,
         rho_upper,
-        log_kappa0,
-        log_kappa_lower,
-        log_kappa_upper,
+        search,
     );
     let theta0 = setup.theta0();
     let lower = setup.lower();
@@ -567,7 +395,7 @@ fn exact_joint_spatial_seed(
         upper.iter().take(rho_dim).copied().collect::<Vec<_>>(),
         theta0.iter().take(rho_dim).copied().collect::<Vec<_>>(),
     );
-    let kind = if use_aniso {
+    let kind = if has_aniso_terms(resolvedspec, spatial_terms) {
         SpatialHyperKind::Anisotropic
     } else {
         SpatialHyperKind::Isotropic
@@ -623,22 +451,18 @@ struct SpatialJointContext<'d> {
     evaluator: gam_solve::estimate::ExternalJointHyperEvaluator<'d>,
 }
 
-/// Give the value and derivative lanes one typed answer for a failed trial.
+/// The error of a trial whose value or derivatives failed.
 ///
-/// A refusal at this trial travels as an error whose variant answers
-/// `is_trial_point_infeasible()`, so every outer consumer classifies it by
-/// variant and the refusal's reason reaches the outer log (#2735). A bare
-/// `BasisError` — the design cannot be built at this hyperparameter — is a
-/// refusal here but graded fatal by `is_trial_point_infeasible`, so it is carried
-/// as `TrialPointRefused` with its own message. Every other error is returned
-/// unchanged and stays fatal.
+/// A design that cannot be built at the trial's length scales, such as a Duchon kernel whose powers
+/// `r^(2m−d)` overflow, is refused there: the search takes another step (#2735). Every other error
+/// says itself whether it refuses the trial or ends the fit, by its variant and never by its text
+/// (#2531, #2553, #2590, #2593).
 fn classify_spatial_value_probe_failure(error: EstimationError) -> EstimationError {
-    if error.is_trial_point_infeasible() || !is_recoverable_trial_point_error(&error) {
-        error
-    } else {
-        EstimationError::TrialPointRefused {
+    match error {
+        EstimationError::BasisError(_) => EstimationError::TrialPointRefused {
             reason: format!("the design cannot be realized at this trial point: {error}"),
-        }
+        },
+        other => other,
     }
 }
 
@@ -966,7 +790,9 @@ fn run_exact_joint_spatial_optimization(
      -> Result<OuterEval, EstimationError> {
         let since = std::time::Instant::now();
         let raw = ctx.eval_full(theta, order, analytic_outer_hessian_available);
-        clock.record(SearchCall::Eval(order), since, theta, ctx.cache.design_revision());
+        let call =
+            if order == OuterEvalOrder::Value { SearchCall::Cost } else { SearchCall::Eval(order) };
+        clock.record(call, since, theta, ctx.cache.design_revision());
         match raw {
             Ok((cost, grad, hess)) => Ok(OuterEval {
                 cost,
@@ -992,29 +818,9 @@ fn run_exact_joint_spatial_optimization(
         }
     };
 
-    let obj = problem.build_objective_with_eval_order(
-        &mut ctx,
-        |ctx: &mut &mut SpatialJointContext<'_>, theta: &Array1<f64>| {
-            let since = std::time::Instant::now();
-            let cost = ctx.eval_cost(theta);
-            clock.record(SearchCall::Cost, since, theta, ctx.cache.design_revision());
-            cost
-        },
-        |ctx: &mut &mut SpatialJointContext<'_>, theta: &Array1<f64>| {
-            eval_outer(
-                ctx,
-                theta,
-                // Exact curvature is asked for through the order-aware hook below.
-                OuterEvalOrder::ValueAndGradient,
-            )
-        },
-        |ctx: &mut &mut SpatialJointContext<'_>, theta: &Array1<f64>, order: OuterEvalOrder| {
-            eval_outer(ctx, theta, order)
-        },
-        Some(|ctx: &mut &mut SpatialJointContext<'_>| {
-            ctx.reset();
-        }),
-    );
+    let obj = problem
+        .objective(&mut ctx, eval_outer)
+        .with_reset(|ctx: &mut &mut SpatialJointContext<'_>| ctx.reset());
 
     // #2676: publish the criterion's EXACT invariance so the outer certificate
     // deflates it instead of judging a chain-rule term against its own absolute
@@ -1209,74 +1015,10 @@ fn prepare_exact_joint_spatial_route<'d>(
     })
 }
 
-/// Apply a length scale to a single `SmoothTermSpec` (independent of any
-/// outer `TermCollectionSpec`). Mirrors `set_spatial_length_scale` but on a
-/// term in isolation; used by the incremental realizer's cached planned spec.
-fn set_single_term_spatial_length_scale(
-    term: &mut SmoothTermSpec,
-    length_scale: f64,
-) -> Result<(), EstimationError> {
-    match &mut term.basis {
-        SmoothBasisSpec::ThinPlate { spec, .. } => {
-            spec.length_scale = length_scale;
-            Ok(())
-        }
-        SmoothBasisSpec::Matern { spec, .. } => {
-            spec.length_scale.set_resolved(length_scale);
-            Ok(())
-        }
-        // A pure Duchon (`length_scale = None`) is scale-free: writing a κ into
-        // it would silently turn it into the hybrid Duchon–Matérn kernel, a
-        // different model. A hybrid keeps its owner (Auto stays Auto, Fixed stays
-        // Fixed); only Auto terms are ever enrolled for κ search (gam#3020).
-        // This mirrors `gam_terms::smooth::set_spatial_length_scale`.
-        SmoothBasisSpec::Duchon { spec, .. } => match spec.length_scale.as_mut() {
-            Some(scale) => {
-                scale.set_resolved(length_scale);
-                Ok(())
-            }
-            None => Err(EstimationError::InvalidInput(format!(
-                "term '{}' is a scale-free (pure) Duchon smooth and has no length scale to set",
-                term.name
-            ))),
-        },
-        _ => Err(EstimationError::InvalidInput(format!(
-            "term '{}' does not expose a spatial length scale",
-            term.name
-        ))),
-    }
-}
-
-/// Apply anisotropy contrasts to a single `SmoothTermSpec`. Mirrors
-/// `set_spatial_aniso_log_scales` but on a term in isolation; used by the
-/// incremental realizer's cached planned spec.
-fn set_single_term_spatial_aniso_log_scales(
-    term: &mut SmoothTermSpec,
-    eta: Vec<f64>,
-) -> Result<(), EstimationError> {
-    let eta = center_aniso_log_scales(&eta);
-    match &mut term.basis {
-        SmoothBasisSpec::Matern { spec, .. } => {
-            spec.aniso_log_scales = Some(eta);
-            Ok(())
-        }
-        SmoothBasisSpec::Duchon { spec, .. } => {
-            spec.aniso_log_scales = Some(eta);
-            Ok(())
-        }
-        _ => Err(EstimationError::InvalidInput(format!(
-            "term '{}' does not support aniso_log_scales",
-            term.name
-        ))),
-    }
-}
-
 /// The signed sectional curvature κ of a constant-curvature smooth at
 /// `term_idx`, or `None` if that term is not a `curv(...)` smooth. After a fit
 /// with κ-optimization enabled this reads the **fitted κ̂** out of the resolved
-/// spec (`freeze_term_collection_from_design` writes the optimized κ back into
-/// the spec, and `BasisMetadata::ConstantCurvature.kappa` carries the same
-/// value). This is the headline #944 estimand accessor — the κ̂ in
+/// spec. This is the headline #944 estimand accessor — the κ̂ in
 /// "κ̂ = −1.8 (95% CI …)". Mirrors [`get_spatial_length_scale`].
 pub fn get_constant_curvature_kappa(spec: &TermCollectionSpec, term_idx: usize) -> Option<f64> {
     constant_curvature_term_spec(spec, term_idx).map(|cc| cc.kappa)
@@ -1313,103 +1055,11 @@ pub(crate) fn constant_curvature_term_indices(spec: &TermCollectionSpec) -> Vec<
         .collect()
 }
 
-/// Extract the κ-invariant pieces of a freshly-built spatial basis — center
-/// cloud (in standardized coords) and `input_scale` — and bake them into a
-/// `SmoothTermSpec` whose `center_strategy` becomes `UserProvided` and whose
-/// `input_scale` is `Some`. Subsequent rebuilds driven from this cached spec
-/// will short-circuit `select_centers_by_strategy` (KMeans / FarthestPoint /
-/// EqualMass cluster searches over n×d data) and isotropic scale estimation,
-/// leaving only the κ-dependent kernel
-/// values and basis assembly. Returns `None` for non-spatial families.
-fn freeze_geometry_from_metadata(
-    termspec: &SmoothTermSpec,
-    metadata: &BasisMetadata,
-) -> Option<SmoothTermSpec> {
-    let mut frozen = termspec.clone();
-    match (&mut frozen.basis, metadata) {
-        (
-            SmoothBasisSpec::Matern {
-                spec,
-                input_scale: spec_scale,
-                ..
-            },
-            BasisMetadata::Matern {
-                centers,
-                input_scale: metadata_scale,
-                identifiability_transform,
-                ..
-            },
-        ) => {
-            spec.center_strategy = CenterStrategy::UserProvided(centers.clone());
-            *spec_scale = Some(*metadata_scale);
-            // Freeze the cold-build coefficient chart. Double-penalty topology
-            // is structural (the explicit intercept only), so no numerical
-            // nullspace decision needs to be carried across κ trials.
-            if let Some(transform) = identifiability_transform.clone() {
-                spec.identifiability = MaternIdentifiability::FrozenTransform { transform };
-            }
-            Some(frozen)
-        }
-        (
-            SmoothBasisSpec::Duchon {
-                spec,
-                input_scale: spec_scale,
-                ..
-            },
-            BasisMetadata::Duchon {
-                centers,
-                input_scale: metadata_scale,
-                ..
-            },
-        ) => {
-            spec.center_strategy = CenterStrategy::UserProvided(centers.clone());
-            *spec_scale = Some(*metadata_scale);
-            // The #1355 data-metric radial chart `V` is NOT re-frozen here, and
-            // that is deliberate (gam#2760): the realizer's replay spec already
-            // carries it from `freeze_term_collection_from_design`, which copies
-            // `radial_reparam` off the same metadata. Setting it a second time
-            // would give one fact two owners — the defect class this file is
-            // otherwise removing. Measured while chasing this issue's blocker:
-            // a rebuild that re-DERIVES `V` prunes radial modes as the kernel
-            // flattens (12 → 10 → 7 → 5 columns over ℓ = 1 … 100 on the
-            // `kappa_loop_n_scaling` spec), so the replay is load-bearing — it
-            // is simply already in force by the time this runs.
-            Some(frozen)
-        }
-        (
-            SmoothBasisSpec::ThinPlate {
-                spec,
-                input_scale: spec_scale,
-                ..
-            },
-            BasisMetadata::ThinPlate {
-                centers,
-                input_scale: metadata_scale,
-                ..
-            },
-        ) => {
-            spec.center_strategy = CenterStrategy::UserProvided(centers.clone());
-            *spec_scale = Some(*metadata_scale);
-            Some(frozen)
-        }
-        _ => None,
-    }
-}
-
-/// Shape of the frozen radial chart a rebuild spec carries, for diagnostics.
-fn spatial_frozen_radial_chart_shape(termspec: &SmoothTermSpec) -> Option<(usize, usize)> {
-    match &termspec.basis {
+/// Shape of the radial chart that a spatial basis carries, for diagnostics.
+fn spatial_radial_chart_shape(basis: &SmoothBasisSpec) -> Option<(usize, usize)> {
+    match basis {
         SmoothBasisSpec::Duchon { spec, .. } => spec.radial_reparam.as_ref().map(|v| v.dim()),
         SmoothBasisSpec::ThinPlate { spec, .. } => spec.radial_reparam.as_ref().map(|v| v.dim()),
-        _ => None,
-    }
-}
-
-/// Shape of the radial chart a realized basis reports, for diagnostics.
-fn spatial_realized_radial_chart_shape(metadata: &BasisMetadata) -> Option<(usize, usize)> {
-    match metadata {
-        BasisMetadata::Duchon { radial_reparam, .. } => radial_reparam.as_ref().map(|v| v.dim()),
-        BasisMetadata::ThinPlate { radial_reparam, .. } => radial_reparam.as_ref().map(|v| v.dim()),
         _ => None,
     }
 }
@@ -1420,7 +1070,7 @@ fn spatial_realized_radial_chart_shape(metadata: &BasisMetadata) -> Option<(usiz
 /// WHICH ONE MOVED (gam#2959). A term-local rebuild reproduces the collection's
 /// column count only if every ψ-invariant narrowing the collection applied
 /// travels on the replay spec: the data-metric radial chart `V`
-/// ([`spatial_frozen_radial_chart_shape`]) and the identifiability transform
+/// ([`spatial_radial_chart_shape`]) and the identifiability transform
 /// read here. Each is persisted by a DIFFERENT line of
 /// `freeze_term_collection_from_design`, each fails independently, and each has
 /// its own repair.
@@ -1508,24 +1158,13 @@ fn spatial_length_scale_matches(left: Option<f64>, right: Option<f64>) -> bool {
 
 struct FrozenTermCollectionIncrementalRealizer<'d> {
     data: ArrayView2<'d, f64>,
+    /// Frozen from the first design, so a trial moves the length scales, contrasts and curvatures
+    /// in it and nothing else: centers and charts are not looked for again.
     spec: TermCollectionSpec,
     design: TermCollectionDesign,
     fixed_blocks: Vec<DesignBlock>,
     /// Where each smooth's penalties are in `design.penalties`.
     penalty_ranges: Vec<Range<usize>>,
-    /// Per-term cached realization geometry for incremental κ updates.
-    ///
-    /// On the first κ-driven rebuild of term `i`, this slot is populated with a
-    /// `SmoothTermSpec` whose κ-invariant geometry — center cloud (as
-    /// `CenterStrategy::UserProvided`) and `input_scale` — has been frozen
-    /// out of the realized basis metadata. Subsequent
-    /// `apply_log_kappa_to_term` calls reuse this spec, mutating only the
-    /// κ / aniso fields. This short-circuits `select_centers_by_strategy`
-    /// (KMeans / FarthestPoint / EqualMass cluster searches over the n×d data
-    /// matrix) and isotropic scale estimation over n rows on every BFGS
-    /// κ-eval, leaving the kernel-value pass and
-    /// basis assembly as the only work.
-    spatial_realization_geometry: Vec<Option<SmoothTermSpec>>,
     /// Monotonic counter incremented every time `apply_log_kappa` actually
     /// rebuilds the realized design / smooth penalties. Read by the
     /// design-revision-counter fast path in `ExternalJointHyperEvaluator`
@@ -1591,14 +1230,12 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
         let fixed_blocks = build_term_collection_fixed_blocks(data, &spec)
             .map_err(|e| format!("failed to cache fixed term-collection blocks: {e}"))?;
 
-        let geometry_slots = spec.smooth_terms.len();
         Ok(Self {
             data,
             spec,
             design,
             fixed_blocks,
             penalty_ranges,
-            spatial_realization_geometry: vec![None; geometry_slots],
             design_revision: 0,
             moved: Vec::new(),
         })
@@ -1643,8 +1280,6 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
 
         for (slot, &term_idx) in term_indices.iter().enumerate() {
             let before = self.spec.smooth_terms.get(term_idx).map(|term| term.basis.clone());
-            let had_geometry =
-                self.spatial_realization_geometry.get(term_idx).is_some_and(Option::is_some);
             match self.apply_log_kappa_to_term(term_idx, log_kappa.term_slice(slot)) {
                 Ok(true) => self.moved.push(term_idx),
                 Ok(false) => {}
@@ -1655,9 +1290,6 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
                         (self.spec.smooth_terms.get_mut(term_idx), before)
                     {
                         term.basis = before;
-                        if !had_geometry {
-                            self.spatial_realization_geometry[term_idx] = None;
-                        }
                     }
                     return Err(error);
                 }
@@ -1698,83 +1330,32 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
         // never misreads it (and never hits the "no length scale" rejection).
         let constant_curvature_term = constant_curvature_term_spec(&self.spec, term_idx).is_some();
         let mut next_length_scale = None;
-        let mut next_aniso: Option<Vec<f64>> = None;
         if constant_curvature_term {
-            if !set_constant_curvature_kappa(&mut self.spec, term_idx, psi)
-                ?
-            {
+            if !set_constant_curvature_kappa(&mut self.spec, term_idx, psi)? {
                 return Ok(false);
             }
         } else {
             let current_length_scale = get_spatial_length_scale(&self.spec, term_idx);
             let current_aniso = get_spatial_aniso_log_scales(&self.spec, term_idx);
-            let (ls, eta) = spatial_term_psi_to_length_scale_and_aniso(psi);
-            next_length_scale = ls;
-            next_aniso = eta;
+            let next_aniso;
+            (next_length_scale, next_aniso) = spatial_term_psi_to_length_scale_and_aniso(psi);
             let same_length = spatial_length_scale_matches(current_length_scale, next_length_scale);
             let same_aniso = spatial_aniso_matches(current_aniso.as_deref(), next_aniso.as_deref());
             if same_length && same_aniso {
                 return Ok(false);
             }
             if let Some(length_scale) = next_length_scale {
-                set_spatial_length_scale(&mut self.spec, term_idx, length_scale)
-                    ?;
-            }
-            if let Some(eta) = next_aniso.clone() {
-                set_spatial_aniso_log_scales(&mut self.spec, term_idx, eta)
-                    ?;
-            }
-        }
-
-        // Pick the spec to drive the rebuild. If the per-term geometry cache
-        // is populated, it carries already-resolved centers
-        // (`CenterStrategy::UserProvided`) and frozen `input_scale`; reusing
-        // it short-circuits `select_centers_by_strategy` (KMeans /
-        // FarthestPoint / EqualMass cluster searches) and
-        // isotropic scale estimation over n rows in
-        // the family builders. Centers in the cached spec live in
-        // standardized coordinates (matching the cached `input_scale`), so
-        // the same standardization + kernel path runs without recomputation
-        // of the geometry.
-        let geometry_slot = self
-            .spatial_realization_geometry
-            .get(term_idx)
-            .ok_or_else(|| EstimationError::InvalidInput(format!("incremental realizer geometry slot {term_idx} out of range")))?;
-        let geometry_cached = geometry_slot.is_some();
-        let mut build_spec = match geometry_slot {
-            Some(cached) => cached.clone(),
-            None => self
-                .spec
-                .smooth_terms
-                .get(term_idx)
-                .ok_or_else(|| EstimationError::InvalidInput(format!("incremental realizer smooth term {term_idx} out of range")))?
-                .clone(),
-        };
-        if constant_curvature_term {
-            // The cached build spec carries the κ-fixed geometry (UserProvided
-            // centers, frozen ℓ and constraint transform); only κ moves per
-            // trial, written through the raw-κ setter to match the collection
-            // write-back above.
-            set_single_term_constant_curvature_kappa(&mut build_spec, psi)
-                ?;
-        } else {
-            if let Some(length_scale) = next_length_scale {
-                set_single_term_spatial_length_scale(&mut build_spec, length_scale)
-                    ?;
+                set_spatial_length_scale(&mut self.spec, term_idx, length_scale)?;
             }
             if let Some(eta) = next_aniso {
-                set_single_term_spatial_aniso_log_scales(&mut build_spec, eta)
-                    ?;
+                set_spatial_aniso_log_scales(&mut self.spec, term_idx, eta)?;
             }
         }
 
+        let build_spec = &self.spec.smooth_terms[term_idx];
         let termname = build_spec.name.clone();
         let t_build = std::time::Instant::now();
-        let local = build_single_local_smooth_term(
-            self.data,
-            &build_spec,
-        )
-        .map_err(|e| {
+        let local = build_single_local_smooth_term(self.data, build_spec).map_err(|e| {
             // A penalty Gram with an eigenvalue below its own rounding band is not
             // PSD at this psi, so the model does not exist at the trial: the search
             // retreats instead of aborting the fit.
@@ -1789,41 +1370,6 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
             }
         })?;
 
-        // Populate the geometry cache from the realized metadata on first use.
-        if self.spatial_realization_geometry[term_idx].is_none()
-            && let Some(frozen) = freeze_geometry_from_metadata(&build_spec, &local.metadata)
-        {
-            // Mirror the frozen identifiability (pinned `Z` + double-penalty
-            // nullspace-shrinkage decision, #787/#860/#1122) back onto the
-            // collection spec the analytic ψ-gradient reads
-            // (`try_build_spatial_log_kappa_hyper_dirs(self.spec(), …)`). The
-            // value rebuild consumes the cached `build_spec`, so without this
-            // copy the gradient would keep re-running the κ-DEPENDENT spectral
-            // test on the un-frozen collection spec while the value uses the
-            // frozen decision — re-introducing the very objective↔gradient
-            // desync the freeze removes. Pinning both to the same frozen
-            // transform keeps the per-trial value and its analytic gradient on
-            // one fixed `Z` and one fixed null dimension `r`.
-            if let (
-                SmoothBasisSpec::Matern {
-                    spec: frozen_spec, ..
-                },
-                Some(SmoothBasisSpec::Matern {
-                    spec: live_spec, ..
-                }),
-            ) = (
-                &frozen.basis,
-                self.spec
-                    .smooth_terms
-                    .get_mut(term_idx)
-                    .map(|t| &mut t.basis),
-            ) {
-                live_spec.identifiability = frozen_spec.identifiability.clone();
-                live_spec.center_strategy = frozen_spec.center_strategy.clone();
-            }
-            self.spatial_realization_geometry[term_idx] = Some(frozen);
-        }
-
         // What this trial was rebuilt FROM, so a shape refusal downstream names
         // the trial rather than only its arithmetic (gam#2760).
         // Both ψ-invariant narrowings, not just the radial chart (gam#2959).
@@ -1834,12 +1380,11 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
         // direction — the opposite of a rebuild that is one column WIDER — so
         // the run says the mismatch happened and nothing about why.
         let trial_report = format!(
-            "psi={psi:?}, length_scale={next_length_scale:?}, geometry_cached={geometry_cached}, \
-             frozen_radial_chart={:?}, realized_radial_chart={:?}, \
-             frozen_identifiability={}, local_cols={}",
-            spatial_frozen_radial_chart_shape(&build_spec),
-            spatial_realized_radial_chart_shape(&local.metadata),
-            spatial_frozen_identifiability_kind(&build_spec),
+            "psi={psi:?}, length_scale={next_length_scale:?}, frozen_radial_chart={:?}, \
+             realized_radial_chart={:?}, frozen_identifiability={}, local_cols={}",
+            spatial_radial_chart_shape(&build_spec.basis),
+            spatial_radial_chart_shape(&local.spec),
+            spatial_frozen_identifiability_kind(build_spec),
             local.design.ncols(),
         );
         // The n×k realization is the trial's dominant cost and had no timer of
@@ -1858,7 +1403,7 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
             .terms
             .get(term_idx)
             .and_then(|term| term.collection_gauge.as_ref());
-        let placed = place_smooth_term(&build_spec, local, gauge)
+        let placed = place_smooth_term(build_spec, local, gauge)
             .map_err(|e| collection_gauge_placement_error(&termname, &trial_report, e))?;
         self.replace_term_realization(term_idx, placed, &trial_report)?;
         Ok(true)
@@ -2156,9 +1701,7 @@ pub struct ExactJointHyperSetup {
     /// coordinate is searched without one (#2902 item 15).
     rho_lower: Array1<f64>,
     rho_upper: Array1<f64>,
-    log_kappa0: SpatialLogKappaCoords,
-    log_kappa_lower: SpatialLogKappaCoords,
-    log_kappa_upper: SpatialLogKappaCoords,
+    log_kappa: SpatialSearchBox,
     auxiliary0: Array1<f64>,
     auxiliary_lower: Array1<f64>,
     auxiliary_upper: Array1<f64>,
@@ -2205,14 +1748,12 @@ impl ExactJointHyperSetup {
     }
 
     /// The setup of a ρ seed on the domain its builder derived for it, and of
-    /// the κ coordinates on their bounds. The seed is projected into the domain.
+    /// the length scales in their box. The seed is projected into the domain.
     pub(crate) fn new(
         rho0: Array1<f64>,
         rho_lower: Array1<f64>,
         rho_upper: Array1<f64>,
-        log_kappa0: SpatialLogKappaCoords,
-        log_kappa_lower: SpatialLogKappaCoords,
-        log_kappa_upper: SpatialLogKappaCoords,
+        log_kappa: SpatialSearchBox,
     ) -> Self {
         assert_eq!(rho_lower.len(), rho0.len(), "rho domain lower length mismatch");
         assert_eq!(rho_upper.len(), rho0.len(), "rho domain upper length mismatch");
@@ -2225,9 +1766,7 @@ impl ExactJointHyperSetup {
             rho0,
             rho_lower,
             rho_upper,
-            log_kappa0,
-            log_kappa_lower,
-            log_kappa_upper,
+            log_kappa,
             auxiliary0: Array1::zeros(0),
             auxiliary_lower: Array1::zeros(0),
             auxiliary_upper: Array1::zeros(0),
@@ -2276,7 +1815,7 @@ impl ExactJointHyperSetup {
     }
 
     pub(crate) fn log_kappa_dim(&self) -> usize {
-        self.log_kappa0.len()
+        self.log_kappa.start.len()
     }
 
     pub(crate) fn auxiliary_dim(&self) -> usize {
@@ -2288,7 +1827,7 @@ impl ExactJointHyperSetup {
             Array1::<f64>::zeros(self.rho_dim() + self.log_kappa_dim() + self.auxiliary_dim());
         out.slice_mut(s![..self.rho_dim()]).assign(&self.rho0);
         out.slice_mut(s![self.rho_dim()..self.rho_dim() + self.log_kappa_dim()])
-            .assign(self.log_kappa0.as_array());
+            .assign(self.log_kappa.start.as_array());
         out.slice_mut(s![self.rho_dim() + self.log_kappa_dim()..])
             .assign(&self.auxiliary0);
         out
@@ -2300,7 +1839,7 @@ impl ExactJointHyperSetup {
             Array1::<f64>::zeros(self.rho_dim() + self.log_kappa_dim() + self.auxiliary_dim());
         out.slice_mut(s![..self.rho_dim()]).assign(&self.rho_lower);
         out.slice_mut(s![self.rho_dim()..self.rho_dim() + self.log_kappa_dim()])
-            .assign(self.log_kappa_lower.as_array());
+            .assign(&self.log_kappa.lower);
         out.slice_mut(s![self.rho_dim() + self.log_kappa_dim()..])
             .assign(&self.auxiliary_lower);
         out
@@ -2311,7 +1850,7 @@ impl ExactJointHyperSetup {
             Array1::<f64>::zeros(self.rho_dim() + self.log_kappa_dim() + self.auxiliary_dim());
         out.slice_mut(s![..self.rho_dim()]).assign(&self.rho_upper);
         out.slice_mut(s![self.rho_dim()..self.rho_dim() + self.log_kappa_dim()])
-            .assign(self.log_kappa_upper.as_array());
+            .assign(&self.log_kappa.upper);
         out.slice_mut(s![self.rho_dim() + self.log_kappa_dim()..])
             .assign(&self.auxiliary_upper);
         out
@@ -2319,7 +1858,7 @@ impl ExactJointHyperSetup {
 
     /// Per-term dimensionality layout for the psi block.
     pub(crate) fn log_kappa_dims_per_term(&self) -> Vec<usize> {
-        self.log_kappa0.dims_per_term().to_vec()
+        self.log_kappa.start.dims_per_term().to_vec()
     }
 }
 
@@ -2698,7 +2237,7 @@ mod exact_joint_refusal_3467_tests {
     fn stalled_on_closable_ray() -> CustomFamilyError {
         CustomFamilyError::InnerSolveNotConverged {
             cycles: 44,
-            terminal: Some(InnerConvergenceTerminalState::JointNewton {
+            terminal: Some(InnerConvergenceTerminalState {
                 cycle: 43,
                 stationarity_residual: 2.667373e3,
                 residual_tol: 3.412203e-3,
@@ -2936,25 +2475,16 @@ mod exact_joint_outer_step_budget_tests {
             None,
         )
         .expect("a valid exact-joint outer problem");
-        let cost_center = center.clone();
-        let grad_center = center.clone();
-        let mut objective = problem.build_objective(
-            (),
-            move |_: &mut (), theta: &Array1<f64>| {
-                let d = theta - &cost_center;
-                Ok(0.5 * d.dot(&d))
-            },
-            move |_: &mut (), theta: &Array1<f64>| {
-                let d = theta - &grad_center;
-                Ok(OuterEval {
-                    cost: 0.5 * d.dot(&d),
-                    gradient: d,
-                    hessian: None,
-                    inner_beta_hint: None,
-                })
-            },
-            None::<fn(&mut ())>,
-        );
+        let target = center.clone();
+        let mut objective = problem.objective((), move |_: &mut (), theta: &Array1<f64>, _| {
+            let d = theta - &target;
+            Ok(OuterEval {
+                cost: 0.5 * d.dot(&d),
+                gradient: d,
+                hessian: None,
+                inner_beta_hint: None,
+            })
+        });
         let result = problem
             .run(&mut objective, "exact-joint step budget")
             .expect("the separable quadratic must optimize");
@@ -3268,12 +2798,8 @@ where
             );
             let call = if value_only { SearchCall::Cost } else { SearchCall::Eval(order) };
             clock.record(call, since, theta, ctx.cache.design_revision());
-            // A refusal from the exact-joint evaluator is a refusal AT THIS theta --
-            // the same class the sibling `SpatialJointContext` objective in this file
-            // already retreats from via `is_recoverable_trial_point_error`. Reported
-            // as `RemlOptimizationFailed`, `is_trial_point_infeasible` answered false
-            // and `into_objective_error` graded it Fatal, aborting the fit instead of
-            // the trial (#2627).
+            // A refusal of the evaluator is a refusal at this theta and keeps its variant: as
+            // `RemlOptimizationFailed` it ended the fit instead of the trial (#2627).
             let ExactJointEvaluation { objective: cost, gradient, hessian, mode } = result?;
             ctx.install_terminal_mode(theta, cost, mode);
             if value_only {
@@ -3292,22 +2818,10 @@ where
             })
         };
 
-        let obj = problem.build_objective_with_eval_order(
-            state,
-            |ctx: &mut &mut NBlockExactJointState<'_, Mode>, theta: &Array1<f64>| {
-                evaluate(ctx, theta, OuterEvalOrder::Value).map(|(cost, ..)| cost)
-            },
-            |ctx: &mut &mut NBlockExactJointState<'_, Mode>, theta: &Array1<f64>| {
-                // Search's legacy derivative bridge is first-order. The
-                // order-aware hook below owns the terminal curvature request.
-                eval_outer(ctx, theta, OuterEvalOrder::ValueAndGradient)
-            },
-            |ctx: &mut &mut NBlockExactJointState<'_, Mode>,
-             theta: &Array1<f64>,
-             order: OuterEvalOrder| { eval_outer(ctx, theta, order) },
-            Some(walk_signals.on_reset::<&mut NBlockExactJointState<'_, Mode>, _>(|ctx| {
+        let obj = problem.objective(state, eval_outer).with_reset(
+            walk_signals.on_reset::<&mut NBlockExactJointState<'_, Mode>, _>(|ctx| {
                 ctx.terminal_mode = None;
-            })),
+            }),
         );
         let mut obj = obj
             // Declare the terminal evaluation order, which is what makes this
@@ -3328,7 +2842,7 @@ where
             // Hessian, and this problem declares one
             // from the same `outer_hessian_available` flag.
             //
-            // The `reset_fn` above drops a mode only where the walk followed it without
+            // The reset above drops a mode only where the walk followed it without
             // solving the other starts. Finalization solves them, so the reset that
             // fires AFTER it keeps the installed mode and does not re-open the hole
             // this closes.
@@ -3939,10 +3453,10 @@ fn spatial_kappa_incumbent(
         resolvedspec = next_spec;
         best
     };
-    // Sync knot-cloud-derived aniso contrasts from the basis metadata back
+    // Sync knot-cloud-derived aniso contrasts from the built bases back
     // into the spec so the optimizer starts from the geometry-informed η values
-    // rather than the zero sentinel from --scale-dimensions.
-    sync_aniso_contrasts_from_metadata(&mut resolvedspec, &best.design.smooth);
+    // rather than the zeros that `scale_dims=true` writes.
+    sync_aniso_contrasts(&mut resolvedspec, &best.design.smooth);
     if spatial_terms.is_empty() {
         return refit_term_collection_at_fitted_strengths(
             data,

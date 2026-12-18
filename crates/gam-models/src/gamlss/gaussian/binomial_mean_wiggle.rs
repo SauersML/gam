@@ -1,7 +1,3 @@
-// Real concern-organized submodule of the gamlss family stack.
-// Cross-module items are re-exported flat through the parent (`gamlss.rs`),
-// so `use super::*;` makes the sibling-concern symbols this module references
-// resolve through the parent namespace.
 use super::*;
 
 use crate::gamlss::channel_rows::dot;
@@ -250,33 +246,6 @@ impl CustomFamily for BinomialMeanWiggleFamily {
         Some(Self { straight: true, ..self.clone() })
     }
 
-    fn block_linear_constraints(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_idx: usize,
-        spec: &ParameterBlockSpec,
-    ) -> Result<Option<ConstraintSet>, String> {
-        // An empty set of states makes no claim about the blocks: the bound needs none.
-        if !block_states.is_empty() {
-            validate_block_count::<GamlssError>("BinomialMeanWiggleFamily", 2, block_states.len())?;
-        }
-        if block_idx != Self::BLOCK_WIGGLE {
-            return Ok(None);
-        }
-        let bound = self.warp.never_falling();
-        if bound.a.ncols() != spec.design.ncols() {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "the warp has {} coefficients but its block has {} columns",
-                    bound.a.ncols(),
-                    spec.design.ncols()
-                ),
-            }
-            .into());
-        }
-        Ok(Some(ConstraintSet::Dense(bound)))
-    }
-
     /// The classical binomial deviance at the wiggled probabilities
     /// `g⁻¹(η + η_w)` (#2786).
     fn classical_deviance(
@@ -317,10 +286,9 @@ impl CustomFamily for BinomialMeanWiggleFamily {
         }
         let dq_dq0 = self.wiggle_dq_dq0(eta.view(), betaw.view())?;
 
-        // Certify the entire batch before constructing any working array.  The
-        // q-space NLL derivative stack is the single source of truth for both
-        // the objective and the working geometry; probability/variance and
-        // derivative floors would define a different loss in the tails.
+        // Every row is checked before any working array is built. The loss and its score come from one
+        // stack of derivatives in `q`; floors on a probability or a derivative would define another loss in
+        // the tails.
         let mut rows = Vec::with_capacity(n);
         for i in 0..n {
             let q = eta[i] + etaw[i];
@@ -357,26 +325,10 @@ impl CustomFamily for BinomialMeanWiggleFamily {
                 .map_err(|e| format!("fixed-link wiggle inverse-link evaluation failed: {e}"))?;
             let row_ll =
                 binomial_location_scale_log_likelihood(yi, wi, q, &self.link_kind, jet.mu)?;
-            // The objective and its gradient stay EXACT: `row_ll` is the true
-            // NLL and `m1` its exact q-space score. The working *curvature*,
-            // however, is the EXPECTED Fisher information
-            //   f = w·(μ'(q))² / (μ(1−μ)) ≥ 0,
-            // NOT the observed second derivative
-            //   m2 = −(ℓ''(μ)·μ'² + ℓ'(μ)·μ'').
-            // For a non-canonical binomial link (cauchit / loglog / …) the
-            // observed `m2` can go NEGATIVE at a row whose fitted probability
-            // disagrees with its response — cauchit at q≈1.248 with y=0 gives
-            // m2=−0.23 — because the ℓ'·μ'' term is unbounded below there. That
-            // is a genuine property of the observed Hessian, not an
-            // unrepresentable row, so keying representability off `m2 > 0`
-            // wrongly refused every such link (gam#2155). Fisher scoring uses the
-            // expected information, which is ≥ 0 for every interior μ, so the
-            // per-block working weight `X'WX` is PSD by construction and the
-            // inner solve and the outer REML `log|X'WX + S|` term are
-            // well-defined for every binomial link. This mirrors the
-            // location-scale sibling's expected-information choice
-            // (gam#1020 / gam#2353); the fixed point (score = 0) is identical to
-            // the observed-Newton one, only the iteration geometry changes.
+            // The loss and its score `m1` are exact. The working curvature is the expected information `f =
+            // w μ′(q)²/(μ(1−μ)) ≥ 0`, not the observed `m2`, which a non-canonical link can make negative
+            // where the fitted probability disagrees with the response: cauchit at `q ≈ 1.248` with `y = 0`
+            // has `m2 = −0.23` (gam#2155). The optimum, where the score vanishes, is the same.
             let (m1, _, _) = binomial_neglog_q_derivatives_dispatch(
                 yi,
                 wi,
@@ -406,18 +358,13 @@ impl CustomFamily for BinomialMeanWiggleFamily {
                     return Err(GamlssError::row_geometry_unrepresentable(i, quantity, q, value));
                 }
             }
-            // Natural-coordinate working geometry. The row score is carried
-            // directly rather than as an IRLS pseudo-response
-            // `z = η − m1/(f·slope)`: in a saturated tail the expected
-            // information `f` underflows to 0 (probit y=0 at q ≳ 8.3 gives
-            // μ == 1.0 in double; logit at q ≳ 36.7) while the exact score
-            // `−m1` stays finite and non-zero, so the pseudo-response does not
-            // exist and a `(z=η, w=0)` placeholder would silently drop the
-            // score from the joint gradient (`Xᵀ(w⊙(z−η)) = 0`), disagreeing
-            // with the log-likelihood the objective still reports. See
+            // The solver gets the score itself and not a pseudo-response `z = η − m1/(f·slope)`. In a
+            // saturated tail `f` underflows to 0 (probit with `y = 0` from `q ≈ 8.3`, logit from `q ≈
+            // 36.7`) while the score stays finite. No such `z` exists there, and a weight of zero would
+            // drop the score from the joint gradient although the loss still has it. See
             // `BlockWorkingSet::NaturalDiagonal`.
             //
-            // η block: `∂q/∂η = slope`, so score `−m1·slope`, curvature `f·slope²`.
+            // Index block: `∂q/∂η = slope`, so the score is `−m1·slope` and the curvature `f·slope²`.
             let score_eta_i = -m1 * slope;
             let curv_eta_i = fisher * slope * slope;
             if !score_eta_i.is_finite() {
@@ -489,6 +436,8 @@ impl CustomFamily for BinomialMeanWiggleFamily {
 #[cfg(test)]
 mod learned_link_tests {
     use super::*;
+    use crate::gamlss::builders::mean_wiggle_specs;
+    use gam_problem::CoefficientCoordinate;
 
     fn family_and_wiggle_spec() -> (BinomialMeanWiggleFamily, ParameterBlockSpec) {
         let n = 4;
@@ -568,28 +517,23 @@ mod learned_link_tests {
         }
     }
 
-    /// The two blocks' COEFFICIENT COORDINATES, as this family answers for them
-    /// (gam#2748), at the blocks' seeded coefficients:
-    /// warm start or zeros, at RAW block width.
-    ///
-    /// The warp coordinate is structural and the mean coordinate is not, and
-    /// nothing declares that twice — `block_coefficient_coordinate`'s default
-    /// derives it from `block_linear_constraints`, the very hook a
-    /// reparameterisation would misread. So this test pins the DERIVATION
-    /// against the constraint beside it: if the cone ever moves off the wiggle
-    /// block, or onto the eta block, the declaration moves with it and this test
-    /// keeps holding for the right reason rather than by coincidence.
+    /// The identifiability reduction may mix the index's coefficients and not the warp's, which a
+    /// bound holds (gam#2748).
     #[test]
     fn the_warp_coordinate_is_structural_and_the_mean_coordinate_is_not_2748() {
-        let (family, wiggle_spec) = family_and_wiggle_spec();
+        let (family, wiggle) = family_and_wiggle_spec();
         let n = family.y.len();
-        let p_eta = 2;
-        let mut eta_spec = wiggle_spec.clone();
-        eta_spec.name = "eta".to_string();
-        eta_spec.design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-            Array2::<f64>::zeros((n, p_eta)),
-        ));
-        let specs = [eta_spec, wiggle_spec];
+        let input = |design: DesignMatrix| ParameterBlockInput {
+            design,
+            offset: Array1::zeros(n),
+            penalties: Vec::new(),
+            nullspace_dims: Vec::new(),
+            initial_log_lambdas: None,
+            initial_beta: None,
+        };
+        let index = DesignMatrix::from(Array2::<f64>::zeros((n, 2)));
+        let specs = mean_wiggle_specs(&family.warp, input(index), input(wiggle.design))
+            .expect("the blocks of a learned link");
         let states: Vec<ParameterBlockState> = specs
             .iter()
             .map(|spec| ParameterBlockState {
@@ -597,43 +541,9 @@ mod learned_link_tests {
                 eta: Array1::zeros(n),
             })
             .collect();
-
-        for (index, spec) in specs.iter().enumerate() {
-            let cone = family
-                .block_linear_constraints(&states, index, spec)
-                .expect("constraint query at the probe state");
-            let coordinate = family.block_coefficient_coordinate(&states, index, spec);
-            assert_eq!(
-                coordinate.is_structural(),
-                cone.is_some(),
-                "block '{}' declares coordinate {coordinate:?} while its cone is {}: the \
-                 declaration and the constraint it is about must be one statement",
-                spec.name,
-                if cone.is_some() { "present" } else { "absent" },
-            );
-        }
-
-        // NON-VACUITY: the pair must actually differ, or the loop above would
-        // pass on a family that answered the same way for both blocks.
-        assert!(
-            family
-                .block_coefficient_coordinate(
-                    &states,
-                    BinomialMeanWiggleFamily::BLOCK_WIGGLE,
-                    &specs[1]
-                )
-                .is_structural(),
-            "the warp coordinate carries the bound that keeps the link from falling",
-        );
-        assert_eq!(
-            family.block_coefficient_coordinate(
-                &states,
-                BinomialMeanWiggleFamily::BLOCK_ETA,
-                &specs[0]
-            ),
-            gam_problem::CoefficientCoordinate::Spanning,
-            "the mean block is an ordinary basis and must stay reparameterisable",
-        );
+        let coordinates = [BinomialMeanWiggleFamily::BLOCK_ETA, BinomialMeanWiggleFamily::BLOCK_WIGGLE]
+            .map(|block| family.block_coefficient_coordinate(&states, block, &specs[block]));
+        assert_eq!(coordinates, [CoefficientCoordinate::Spanning, CoefficientCoordinate::Structural]);
     }
 
     /// The third derivative of [`mean_wiggle_loss`] along `z` by the strongest
@@ -765,8 +675,8 @@ mod learned_link_tests {
         }
     }
 
-    /// One walk over the rows gives each pair the trace that its two operators give, for the whole
-    /// rows, for those of the criterion, and with rows outside the sample.
+    /// The derivatives of the trace give each pair of directions the trace that its two operators
+    /// give, for the whole rows, for those of the criterion, and with rows outside the sample.
     #[test]
     fn one_walk_over_the_rows_answers_the_traces_of_every_pair() {
         use crate::gamlss::channel_rows::Channels;
@@ -782,34 +692,25 @@ mod learned_link_tests {
             let channels = Channels::new(&[block], &wiggle);
             let (factor, second_modes, directions) = (matrix(7, 5), matrix(7, 6), matrix(7, 3));
             let pairs = [(0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2)];
-            let traces = channels
-                .second_correction_traces::<5, MeanWiggleRow>(
-                    &factor,
-                    &second_modes,
-                    &directions,
-                    &pairs,
-                    &rows,
-                )
-                .expect("the traces of all pairs");
-            let modes: Vec<Array1<f64>> =
-                second_modes.columns().into_iter().map(|mode| mode.to_owned()).collect();
-            let both = pairs
-                .map(|(a, b)| (directions.column(a).to_owned(), directions.column(b).to_owned()));
-            let first = channels
-                .hessians_along::<5, MeanWiggleRow>(&modes, &rows)
-                .expect("the drifts along the second modes");
-            let second = channels
-                .hessians_along_both::<5, MeanWiggleRow>(&both, &rows)
-                .expect("the drifts along both directions");
-            for (index, (first, second)) in first.iter().zip(&second).enumerate() {
-                let parts = [first, second].map(|part| part.trace_projected_factor(&factor));
+            let (gradient, curvature) = channels
+                .trace_derivatives::<5, MeanWiggleRow>(&factor, &rows)
+                .expect("the derivatives of the trace");
+            let curvature = curvature.projected_matrix(&directions);
+            let trace_along = |along: &[&Array1<f64>]| {
+                let drift = channels.drift::<5, MeanWiggleRow>(along, &rows);
+                drift.expect("the drift along these directions").trace_projected_factor(&factor)
+            };
+            for (index, &(a, b)) in pairs.iter().enumerate() {
+                let mode = second_modes.column(index).to_owned();
+                let both = [a, b].map(|column| directions.column(column).to_owned());
+                let trace = gradient.dot(&mode) + curvature[[a, b]];
+                let parts = [trace_along(&[&mode]), trace_along(&[&both[0], &both[1]])];
                 let expected: f64 = parts.iter().sum();
                 let scale = parts[0].abs() + parts[1].abs();
                 assert!(scale > 0.0, "pair {index} compares nothing");
                 assert!(
-                    (traces[index] - expected).abs() <= 1e-10 * scale,
-                    "straight {straight}, pair {index}: {:e} for {expected:e}",
-                    traces[index]
+                    (trace - expected).abs() <= 1e-10 * scale,
+                    "straight {straight}, pair {index}: {trace:e} for {expected:e}"
                 );
             }
         }

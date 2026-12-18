@@ -45,7 +45,7 @@ pub(super) fn identified_subspace(
     domain: &ResolvabilityDomain,
 ) -> Result<Option<IdentifiedCoefficientSubspace>, EstimationError> {
     let state = fit.state;
-    let SymmetricMatrix::Dense(assembled) = &fit.pirls.stabilizedhessian_transformed else {
+    let SymmetricMatrix::Dense(assembled) = &fit.pirls.penalized_hessian_transformed else {
         return Ok(None);
     };
     if state.config.firth_bias_reduction {

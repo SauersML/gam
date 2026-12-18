@@ -3,14 +3,9 @@
 
 use super::*;
 
-/// Significance level for the conditional `E[z|C]` / `Var(z|C)` Rao gate in the
-/// core Auto path (#905). When the latent score's conditional mean or variance
-/// on the marginal-index span `a(C)` is significant at this level, the Auto
-/// path escalates from the pooled marginal law to a conditional
-/// location-scale correction. Chosen small (0.1%) so the escalation fires only
-/// on clear conditional structure, not finite-sample noise — the gate runs once
-/// over the whole training sample, so a per-test α this tight still has ample
-/// power against the grouping mean-shift the issue names.
+/// The level of each Rao test of whether the conditional law of the score moves on the marginal-index
+/// span (#905). The tests run once over the whole training sample, so a level this small still finds a
+/// mean that differs between groups and seldom takes noise for structure.
 pub(crate) const AUTO_Z_CONDITIONAL_RAO_ALPHA: f64 = 1.0e-3;
 
 /// What the statistic `D` of a robust score test is read against. `D` cannot exceed the
@@ -27,17 +22,9 @@ pub(crate) enum ScoreReference {
     LargeSample,
 }
 
-/// Robust (heteroskedasticity-consistent) Rao/LM score-test p-value for the
-/// null that the centered basis columns `ã(C)` carry no information about the
-/// centered response `u`. This is the LAN locally-optimal statistic the issue
-/// names: `s = Σ_i w_i u_i ã(C_i)`, `Ω̂ = Σ_i w_i² u_i² ã(C_i)ã(C_i)ᵀ`,
-/// `D = sᵀ Ω̂⁺ s`, read against `reference`. Both the conditional-mean test
-/// (`u_i = z_i − z̄`) and the conditional-variance / Breusch-Pagan test
-/// (`u_i = û_i² − σ̂²_û` on the conditional-mean residual `û = z − m̂(C)`)
-/// are this statistic with the same centered basis.
-///
-/// Returns `None` when the test is degenerate (no usable basis directions),
-/// otherwise the p-value.
+/// The p-value of the heteroskedasticity-robust Rao test that the centred columns `ã(C)` say nothing
+/// about the centred response `u`: `s = Σ_i w_i u_i ã(C_i)`, `Ω̂ = Σ_i w_i² u_i² ã(C_i)ã(C_i)ᵀ` and
+/// `D = sᵀ Ω̂⁺ s`, read against `reference`. `None` when no direction of the basis is usable.
 pub(crate) fn robust_conditional_score_pvalue(
     a_centered: ArrayView2<'_, f64>,
     u: &[f64],
@@ -56,13 +43,8 @@ pub(crate) fn robust_conditional_score_pvalue(
             weights.len()
         ));
     }
-    // Build the per-row scaled basis `B` with `B_i = (w_i u_i) ã_i` once, then
-    // recover both the score and the HC0 robust meat from it:
-    //   • score  `s   = ãᵀ (w ∘ u) = Bᵀ 1`     (column sums of `B`),
-    //   • meat   `Ω̂  = Σ_i w_i² u_i² ã_i ã_iᵀ = BᵀB` since `(w_i u_i)² = w_i² u_i²`.
-    // A non-positive weight zeroes that row of `B` (its score and meat
-    // contributions both vanish), reproducing the `wi <= 0.0` skip EXACTLY.
-    // `b_ij = (w_i·u_i)·ã_ij` takes three roundings.
+    // The rows of `B` are the contributions `(w_i u_i) ã_i`: `s = Bᵀ1` and `Ω̂ = BᵀB`. A row without a
+    // positive weight is zero. `b_ij = (w_i·u_i)·ã_ij` takes three roundings.
     let mut b = a_centered.to_owned();
     for i in 0..n {
         let wi = weights[i];
@@ -76,18 +58,13 @@ pub(crate) fn robust_conditional_score_pvalue(
     robust_score_contributions_pvalue(&b, 3, reference)
 }
 
-/// The robust score test from its per-row contributions `ψ_i` (the rows of
-/// `contributions`): `s = Σ_i ψ_i`, `Ω̂ = Σ_i ψ_i ψ_iᵀ`, `D = sᵀ Ω̂⁺ s`, read
-/// against `reference`. A contribution that carries an estimated nuisance's
-/// first-order effect makes `Ω̂` the variance of the score as it is actually
-/// computed, not as if the nuisance were known. `row_roundings` bounds the
+/// The robust score test from the rows' contributions `ψ_i`: `s = Σ_i ψ_i`, `Ω̂ = Σ_i ψ_i ψ_iᵀ`,
+/// `D = sᵀ Ω̂⁺ s`, read against `reference`. Contributions that carry the first-order effect of an
+/// estimated nuisance make `Ω̂` the variance of the score as it is computed. `row_roundings` bounds the
 /// roundings that formed each `ψ_ij`, for the rank cutoff.
 ///
-/// `None` means the test is degenerate — no contributions, an `Ω̂` with no
-/// usable direction, or, for free signs, as many directions as rows, where
-/// `D = n` on any data — so there is no evidence either way. A score, meat,
-/// statistic or tail probability that is not finite is a numerical failure,
-/// not an absence of evidence, and is an error.
+/// `None` is no evidence either way: no contributions, no usable direction in `Ω̂`, or, for free signs,
+/// as many directions as rows, where `D = n` on any data. A value that is not finite is an error.
 pub(crate) fn robust_score_contributions_pvalue(
     contributions: &Array2<f64>,
     row_roundings: usize,
@@ -106,12 +83,9 @@ pub(crate) fn robust_score_contributions_pvalue(
              finite"
         ));
     }
-    // Rank cutoff: `Ω̂`'s formation band against `λ_max(Ω̂)`. Each entry sums `n`
-    // products `ψ_ij·ψ_ik`, each factor formed with `row_roundings` roundings,
-    // so `|E_jk| ≤ γ_{n+row_roundings}·√(Ω̂_jj·Ω̂_kk)` and
-    // `‖E‖₂ ≤ γ_{n+row_roundings}·tr Ω̂`, against `λ_max(Ω̂) ≥ max_j Ω̂_jj`. The
-    // `r·ε` term is the eigensolver's backward error. A PSD Gram with a zero
-    // largest diagonal is the zero matrix, which has no usable direction.
+    // The rank cutoff is the formation band of `Ω̂` against `λ_max(Ω̂) ≥ max_j Ω̂_jj`. Each entry sums `n`
+    // products of two factors with `row_roundings` roundings each, so `‖E‖₂ ≤ γ_{n+row_roundings}·tr Ω̂`;
+    // `r·ε` is the eigensolver's backward error. With a zero largest diagonal `Ω̂` is zero.
     let omega_max_diagonal = omega.diag().iter().copied().fold(0.0_f64, f64::max);
     if omega_max_diagonal == 0.0 {
         return Ok(None);
@@ -183,24 +157,23 @@ pub(crate) fn robust_score_contributions_pvalue(
     Ok(Some(p_value))
 }
 
-/// The law of the share `D/n = 1ᵀP1/n` of a robust score test when the
-/// contributions `ψ_i` have no preferred sign, as degrees of freedom `[d₁, d₂]`:
-/// `D/n ~ Beta(d₁/2, d₂/2)`, which is `(D/d₁)/((n − D)/d₂) ~ F(d₁, d₂)`.
+/// The law of the share `D/n` of a robust score test whose contributions `ψ_i` have no preferred sign,
+/// as degrees of freedom `[d₁, d₂]`: `D/n ~ Beta(d₁/2, d₂/2)`, which is
+/// `(D/d₁)/((n − D)/d₂) ~ F(d₁, d₂)`.
 ///
-/// Flipping the signs of rows, `Ψ → EΨ`, turns `D` into `εᵀPε` with the same `P`,
-/// so over independent signs, whatever the sizes of the contributions are,
+/// Flipping signs of rows turns `D = 1ᵀP1` into `εᵀPε` with the same projection `P`, so over
+/// independent signs, whatever the sizes of the contributions,
 ///
 /// ```text
 /// E D = tr P = r,     Var D = 2 Σ_{i≠j} P_ij² = 2 Σ_i h_i(1 − h_i),   h_i = P_ii.
 /// ```
 ///
-/// The Beta law has these two moments and the support `[0, n]`. With equal
-/// leverages it is Hotelling's `F(r, n − r)` up to `O(1/n)` in the degrees of
-/// freedom, and `χ²_r` once `n ≫ r`. A direction that one row carries alone has
-/// `h_i = 1`: it adds exactly one to `D` whatever the data say, and nothing here.
+/// The Beta law has these two moments and the support `[0, n]`. With equal leverages it is Hotelling's
+/// `F(r, n − r)` up to `O(1/n)` in the degrees of freedom, and `χ²_r` once `n ≫ r`. A direction that one
+/// row carries alone has `h_i = 1`: it adds exactly one to `D` whatever the data say, and nothing here.
 ///
-/// `rank` is `r`, `rows` counts the rows that contribute, `spread` is
-/// `Σ_i h_i(1 − h_i)`. `None` where `D` has no spread, or only two values.
+/// `rank` is `r`, `rows` the number of rows that contribute, `spread` is `Σ_i h_i(1 − h_i)`. `None`
+/// where `D` has no spread, or only two values.
 pub(super) fn sign_symmetric_share_law(rank: usize, rows: usize, spread: f64) -> Option<[f64; 2]> {
     let (rank, rows) = (rank as f64, rows as f64);
     // `a + b` of the Beta law, from `Var = m(1 − m)/(a + b + 1)` at the mean `m = r/n`.
@@ -209,18 +182,11 @@ pub(super) fn sign_symmetric_share_law(rank: usize, rows: usize, spread: f64) ->
         .then(|| [2.0 * shapes * rank / rows, 2.0 * shapes * (rows - rank) / rows])
 }
 
-/// Which latent measures the *calling family's row kernel* can actually
-/// evaluate.
-///
-/// This is the only thing about the kernel that differs between the two
-/// marginal-slope families' latent-measure decisions, so it is the only
-/// capability [`build_latent_measure_decision`] takes to serve both. The
-/// Bernoulli kernel owns an empirical-grid branch; the survival kernel owns one
-/// (the anchored frame, gam#2923) on the configurations
-/// `anchored_kernel_unavailable_reason` admits, and only the closed-form
-/// Gaussian lowering elsewhere. A finite law handed to a closed-form-only
-/// kernel would be a law it cannot evaluate, so the gate refuses it by name
-/// instead (gam#2926).
+/// Which latent measures the row kernel of the calling family can evaluate: all that
+/// [`build_latent_measure_decision`] has to know of the family. The Bernoulli kernel has an
+/// empirical-grid branch; the survival kernel has one (gam#2923) where
+/// `anchored_kernel_unavailable_reason` admits it, and the Gaussian closed form elsewhere. A finite law
+/// asked of a kernel without one is refused by name (gam#2926).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EmpiricalLatentMeasureSupport {
     /// The caller can evaluate `GlobalEmpirical` and `LocalEmpirical` laws.
@@ -236,24 +202,16 @@ pub(crate) enum EmpiricalLatentMeasureSupport {
 pub(crate) struct LatentMeasureDecision {
     pub(crate) kind: LatentMeasureKind,
     pub(crate) calibration: LatentMeasureCalibration,
-    /// `Some` exactly when `kind` is a `GlobalEmpirical` law compressed from the
-    /// conditionally standardised residual `ζ`: the record of the equal-mass
-    /// compression that produced it, which is what makes the measure
-    /// differentiable in the first stage it was built from.
-    ///
-    /// Fit-time only and deliberately not part of `kind`: the measure is on the
-    /// persistence wire and its identity is its nodes and weights, while this is
-    /// provenance about the rows behind them. The gam#2484 Murphy–Topel
-    /// correction is its only consumer, and it is engaged only beside a
-    /// conditional calibration; a law estimated from the raw score has no first
-    /// stage to correct for.
+    /// The equal-mass compression that made `kind`, exactly when that is a `GlobalEmpirical` law of the
+    /// conditionally standardised residual `ζ`. The Murphy-Topel correction (gam#2484) differentiates
+    /// the measure in its first stage with it. It is known to the fit only and no part of `kind`, which
+    /// is saved and identified by its nodes and weights. A law of the raw score has no first stage.
     pub(crate) empirical_build: Option<empirical_measure_sensitivity::EmpiricalZGridBuild>,
-    /// `Some` exactly when `consumed` is a provisional
-    /// [`LatentLawConsumed::EstimatedGaussianAdequate`], or a
-    /// [`LatentLawConsumed::DeclaredGaussian`] whose score failed the adequacy
-    /// screen: the estimated law the family measures the converged closed-form
-    /// fit's anchoring residual under, and, for the default only, re-solves on when
-    /// the certificate prefers it.
+    /// The estimated law under which the anchoring residual of the converged closed form is measured.
+    /// Present exactly when `consumed` is a provisional
+    /// [`LatentLawConsumed::EstimatedGaussianAdequate`], which is solved again on this law if the
+    /// certificate prefers it, or a [`LatentLawConsumed::DeclaredGaussian`] whose score failed the
+    /// adequacy screen, which is not.
     pub(crate) certificate_law: Option<EmpiricalZGrid>,
     pub(crate) consumed: LatentLawConsumed,
     /// `Some` exactly when `consumed` is a provisional
@@ -278,32 +236,23 @@ impl LatentMeasureDecision {
     }
 }
 
-/// The latent-measure gate, shared by both marginal-slope families (gam#2768,
-/// gam#2926).
+/// Which law of the score a marginal slope anchors on, for both families (gam#2768, gam#2926).
 ///
-/// The default estimates the law the score has and anchors on it, the score on
-/// its own axis; nothing is done to the score to make it look Gaussian:
+/// The default takes the law the score has, on the score's own axis:
 ///
-/// 1. the conditional-law structure test on the marginal-index span `a(C)`
-///    ([`estimated_latent_law::conditional_law_evidence`]);
-/// 2. no structure, and a score the standard-normal adequacy check cannot tell
-///    from `N(0, 1)`: the closed-form Gaussian law, with that evidence recorded
+/// 1. [`estimated_latent_law::conditional_law_evidence`] tests for structure on the marginal-index span;
+/// 2. without structure and with a score that passes for `N(0, 1)`, the Gaussian closed form
 ///    ([`LatentLawConsumed::EstimatedGaussianAdequate`]);
-/// 3. no structure, and a score that fails the check: one finite law of the
-///    score ([`LatentLawConsumed::EstimatedGlobal`]);
-/// 4. structure: the location-scale Gaussian law (the closed form when neither
-///    conditional moment moves), certified at the converged fit against the
-///    Gaussian, location-scale empirical and local arms by the moving-law rule
-///    ([`moving_law_rule`], [`LatentLawConsumed::EstimatedMovingLaw`]).
+/// 3. without structure otherwise, one finite law ([`LatentLawConsumed::EstimatedGlobal`]);
+/// 4. with structure, the location-scale Gaussian law, or the closed form when neither conditional
+///    moment moves, compared at the converged fit with the other arms ([`moving_law_rule`],
+///    [`LatentLawConsumed::EstimatedMovingLaw`]).
 ///
-/// Otherwise the Gaussian closed form is reached only by declaration
-/// (`LatentMeasureSpec::StandardNormal`). A declaration whose conditional mean or
-/// variance moves on the span is refused with the typed [`LatentLawRefusal`]: no
-/// single declared law can be right. One whose pooled score fails the fixed
-/// adequacy screen is fitted and warned about, with its estimated excess anchoring
-/// loss measured at the converged fit, because the screen's tolerances say nothing
-/// about what the declaration costs. A finite law asked of a kernel that evaluates
-/// only the closed form is refused, which is the one thing `support` changes.
+/// A caller can also declare the closed form (`LatentMeasureSpec::StandardNormal`). It is refused with
+/// a [`LatentLawRefusal`] when the conditional mean or variance moves on the span, because then no one
+/// law can be right. A pooled score that fails the adequacy screen is fitted and warned about, with the
+/// excess anchoring loss measured at the converged fit. A finite law asked of a kernel that has only
+/// the closed form is refused; that is all `support` changes.
 pub(crate) fn build_latent_measure_decision(
     z: &Array1<f64>,
     weights: &Array1<f64>,
@@ -488,16 +437,13 @@ pub(crate) fn build_latent_measure_decision(
                         evidence,
                         adequacy: None,
                         residual: None,
-                        uncertified: None,
                     },
                 ));
             }
-            // The shape screen's bounds are fixed tolerances, not tests of the
-            // declaration's consequence: at small n they reject exact Gaussian
-            // scores, at large n harmless departures. So a failed screen does not
-            // refuse a declaration. The family measures what the declaration costs
-            // at the converged fit instead, the excess anchoring loss `D̂` under the
-            // estimated law, and warns with both.
+            // The screen's bounds are fixed tolerances and say nothing about what a declaration costs:
+            // they reject exact Gaussian scores at small n and harmless departures at large n. So a
+            // failed screen does not refuse it. The family measures the excess anchoring loss `D̂` under
+            // the estimated law at the converged fit, and warns with both.
             let certificate_law = estimated_latent_law::build_empirical_law_on_own_axis(
                 z.view(),
                 weights.view(),
@@ -519,7 +465,6 @@ pub(crate) fn build_latent_measure_decision(
                         evidence,
                         adequacy: Some(adequacy),
                         residual: None,
-                        uncertified: None,
                     },
                 )
             })

@@ -47,31 +47,25 @@ pub(crate) fn exact_hessian_surface_arrays(
     ))
 }
 
-#[inline]
+/// The dispersion `φ` of the likelihood on top of what its family's own weights carry: a
+/// negative-binomial θ and a Beta precision are inside them already. The working geometry of a
+/// profiled Gaussian is free of its scale.
 pub(crate) fn fixed_glm_dispersion(
     likelihood: &GlmLikelihoodSpec,
 ) -> Result<f64, EstimationError> {
     use gam_problem::ResolvedLikelihoodScale as Scale;
-
-    let scale = likelihood
-        .resolved_scale()
-        .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-    match scale {
-        // The profiled Gaussian working geometry is intentionally scale-free.
-        Scale::ProfiledGaussian | Scale::Unit | Scale::NegativeBinomial { .. } => Ok(1.0),
-        Scale::FixedGaussian { phi } | Scale::Tweedie { phi, .. } | Scale::Dispersion { phi, .. } => {
-            Ok(phi.value())
-        }
-        Scale::Gamma { .. } => scale
-            .gamma_phi()
-            .map_err(|error| EstimationError::InvalidInput(error.to_string())),
-        // Beta precision is already inside its variance/Fisher geometry; it is
-        // not an exponential-dispersion phi multiplier.
-        Scale::BetaPrecision { .. } => Ok(1.0),
-        Scale::Unspecified => Err(EstimationError::InvalidInput(
-            "family has no fixed GLM dispersion".to_string(),
-        )),
-    }
+    let scale = likelihood.resolved_scale()?;
+    Ok(match scale {
+        Scale::ProfiledGaussian
+        | Scale::Unit
+        | Scale::NegativeBinomial { .. }
+        | Scale::BetaPrecision { .. } => 1.0,
+        Scale::FixedGaussian { phi }
+        | Scale::Tweedie { phi, .. }
+        | Scale::Dispersion { phi, .. } => phi.value(),
+        Scale::Gamma { .. } => scale.gamma_phi()?,
+        Scale::Unspecified => crate::bail_invalid_estim!("family has no fixed GLM dispersion"),
+    })
 }
 
 /// The constant dispersion factor `k` the inner IRLS working weight carries but
@@ -106,36 +100,18 @@ pub(crate) fn fixed_glm_dispersion(
 pub(crate) fn penalized_objective_deviance_scale(
     likelihood: &GlmLikelihoodSpec,
 ) -> Result<f64, EstimationError> {
-    let resolved = likelihood
-        .resolved_scale()
-        .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-    let k = match likelihood.spec.response {
-        ResponseFamily::Gamma => resolved
-            .gamma_shape()
-            .map_err(|error| EstimationError::InvalidInput(error.to_string()))?,
-        ResponseFamily::Tweedie { .. } => {
-            let phi = resolved
-                .tweedie_phi()
-                .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-            1.0 / phi
-        }
-        ResponseFamily::Gaussian => match resolved {
-            gam_problem::ResolvedLikelihoodScale::ProfiledGaussian => 1.0,
-            gam_problem::ResolvedLikelihoodScale::FixedGaussian { phi }
-            | gam_problem::ResolvedLikelihoodScale::Dispersion { phi, .. } => 1.0 / phi.value(),
-            _ => {
-                return Err(EstimationError::InvalidInput(
-                    "resolved Gaussian scale has the wrong family variant".to_string(),
-                ));
-            }
-        },
-        ResponseFamily::InverseGaussian => {
-            let phi = resolved
-                .dispersion_phi()
-                .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-            1.0 / phi
-        }
-        _ => 1.0,
+    use gam_problem::ResolvedLikelihoodScale as Scale;
+    let scale = likelihood.resolved_scale()?;
+    let k = match scale {
+        Scale::Gamma { .. } => scale.gamma_shape()?,
+        Scale::FixedGaussian { phi }
+        | Scale::Tweedie { phi, .. }
+        | Scale::Dispersion { phi, .. } => 1.0 / phi.value(),
+        Scale::ProfiledGaussian
+        | Scale::Unit
+        | Scale::NegativeBinomial { .. }
+        | Scale::BetaPrecision { .. }
+        | Scale::Unspecified => 1.0,
     };
     if k.is_finite() && k > 0.0 {
         Ok(k)

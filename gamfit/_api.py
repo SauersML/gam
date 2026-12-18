@@ -142,7 +142,6 @@ def fit(
     frailty_kind: str | None = None,
     frailty_sd: float | None = None,
     hazard_loading: str | None = None,
-    scale_dimensions: bool | None = None,
     firth: bool | None = None,
     noise_formula: str | None = None,
     noise_offset: str | None = None,
@@ -210,8 +209,6 @@ def fit(
         estimate it.
     hazard_loading:
         ``"full"`` or ``"loaded-vs-unloaded"``, for ``frailty_kind="hazard-multiplier"``.
-    scale_dimensions:
-        Learn how much each axis matters in every ``matern`` and ``duchon`` term.
     firth:
         Firth's bias-reduced fit for binomial models. Coefficients stay finite when the
         covariates separate the two classes.
@@ -255,8 +252,7 @@ def fit(
           ``"gaussian"`` (default), ``"logistic"`` or ``"gumbel"``.
         - Marginal slope: ``latent_measure``, the distribution of the score, see
           ``docs/marginal-slope.md``. ``declared_latent_law`` gives it as
-          ``{"nodes": [...], "weights": [...]}``, and ``"frozen_score": True`` is the same as
-          ``"latent_measure": "gaussian"``.
+          ``{"nodes": [...], "weights": [...]}``.
         - ``"transformation-normal"``: ``transformation_normal_config``, the options of the
           response's basis, named as in :class:`CtnStage1`.
         - ``gpu``: ``"auto"``, ``"off"`` or ``"required"``; see ``docs/performance.md``.
@@ -315,7 +311,6 @@ def fit(
             "frailty_kind": frailty_kind,
             "frailty_sd": frailty_sd,
             "hazard_loading": hazard_loading,
-            "scale_dimensions": scale_dimensions,
             "firth": firth,
             "noise_formula": noise_formula,
             "noise_offset": noise_offset,

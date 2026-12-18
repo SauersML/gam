@@ -186,7 +186,8 @@ impl IsoKappaFixture {
             ..FitOptions::default()
         };
         let spatial_terms = spatial_length_scale_term_indices(&frozen);
-        let dims_per_term = spatial_dims_per_term(&frozen, &spatial_terms);
+        let search = SpatialSearchBox::new(data.view(), &[(&frozen, &spatial_terms[..])]).unwrap();
+        let dims_per_term = search.start.dims_per_term;
         Self {
             weights: Array1::ones(y.len()),
             offset: Array1::zeros(y.len()),

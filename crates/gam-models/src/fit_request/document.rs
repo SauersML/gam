@@ -132,8 +132,6 @@ pub struct FitRequestConfigDocument {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub precision_hyperpriors: Option<BTreeMap<String, PrecisionHyperpriorDocument>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub scale_dimensions: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub slope_time_degree: Option<usize>,
     /// Number of B-spline basis functions on the `log t` margin of the
     /// survival marginal-slope slope block (gam#2765, gam#2767). Omitted =
@@ -174,9 +172,6 @@ pub struct FitRequestConfigDocument {
     /// genetic drive beside the score with ridge-shrunk constant coefficients.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub residual_columns: Option<Vec<String>>,
-    /// The supplied z column is already transformed by a frozen external model.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub frozen_score: Option<bool>,
     /// The latent law a marginal-slope fit anchors on (gam#2926): `"auto"` (the
     /// default: the law of the score estimated on the marginal-index span, global
     /// or local by context), `"gaussian"` (the closed form, refused when the

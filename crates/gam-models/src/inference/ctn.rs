@@ -12,7 +12,9 @@ use rand::{SeedableRng, rngs::SmallRng, seq::SliceRandom};
 
 use crate::fit_orchestration::{
     CtnStage1Recipe, FitConfig, FitFailure, WorkflowError, fit_required_columns,
+    parse_latent_measure_spec,
 };
+use crate::bms::LatentMeasureSpec;
 use super::model::{FittedModel, FittedModelPayload, PredictModelClass};
 use super::model_payload_builders::fit_formula_to_payload;
 use super::predict_input::{PredictInputError, build_transformation_normal_observed_scores};
@@ -167,8 +169,20 @@ pub(crate) fn latent_scores(model: &FittedModel, data: ndarray::ArrayView2<'_, f
 
 /// Reject conflicting score authorities before any stage is fitted.
 fn validate_chain_inputs(dataset: &EncodedDataset, config: &FitConfig) -> Result<(), String> {
-    if config.z_column.is_some() || config.frozen_score || (config.ctn_stage1.is_some() && config.frozen_ctn.is_some()) {
-        return Err("CTN owns the latent score; external z_column/frozen_score and competing transforms are invalid".into());
+    if config.z_column.is_some() || (config.ctn_stage1.is_some() && config.frozen_ctn.is_some()) {
+        return Err("CTN owns the latent score; an external z_column and competing transforms \
+                    are invalid"
+            .into());
+    }
+    // `outcome_inputs` declares the Gaussian law, so any other one would be overwritten there.
+    let law = config.latent_measure.as_deref().map(str::trim);
+    if let Some(name) = law.filter(|name| !name.is_empty())
+        && parse_latent_measure_spec(name)? != Some(LatentMeasureSpec::StandardNormal)
+    {
+        return Err(format!(
+            "a score made by a CTN stage is taken as standard normal, which \
+             latent_measure = '{name}' contradicts; leave latent_measure out"
+        ));
     }
     if config.family.as_deref() != Some("bernoulli-marginal-slope")
         && config.survival_likelihood.as_deref() != Some("marginal-slope") {
@@ -192,7 +206,7 @@ fn outcome_inputs(dataset: &EncodedDataset, config: &FitConfig, z: &Array1<f64>)
     outcome_config.ctn_stage1 = None;
     outcome_config.frozen_ctn = None;
     outcome_config.z_column = Some(SCORE.into());
-    outcome_config.frozen_score = true;
+    outcome_config.latent_measure = Some("gaussian".into());
     (outcome_data, outcome_config)
 }
 
@@ -249,7 +263,6 @@ pub(crate) fn fit_chain(formula: String, dataset: &EncodedDataset, config: &FitC
             family: Some("transformation-normal".to_string()),
             transformation_normal_config: Some(recipe.config.clone()),
             weight_column: recipe.weight_column.clone(), offset_column: recipe.offset_column.clone(),
-            scale_dimensions: config.scale_dimensions,
             spatial_optimization: config.spatial_optimization.clone(),
             ..FitConfig::default() };
         let stage_formula =
@@ -313,6 +326,27 @@ mod tests {
         };
         assert_eq!(failure.causes(), vec!["CTN fold 2 failed".to_string(), engine_text]);
         assert!(failure.estimation_error().is_some());
+    }
+
+    #[test]
+    fn a_first_stage_takes_no_other_law_of_its_score() {
+        let (data, recipe) = fixture();
+        let check = |law: Option<&str>| {
+            let config = FitConfig {
+                family: Some("bernoulli-marginal-slope".into()),
+                ctn_stage1: Some(recipe.clone()),
+                latent_measure: law.map(str::to_string),
+                ..FitConfig::default()
+            };
+            validate_chain_inputs(&data, &config)
+        };
+        for law in [None, Some(" "), Some("gaussian"), Some("Standard-Normal")] {
+            assert_eq!(check(law), Ok(()), "{law:?}");
+        }
+        for law in ["auto", "global-empirical", "conditional-location-scale"] {
+            let error = check(Some(law)).unwrap_err();
+            assert!(error.contains(&format!("latent_measure = '{law}'")), "{error}");
+        }
     }
 
     #[test]

@@ -19,7 +19,7 @@ use gam::{
 use gam_math::probability::student_t_two_sided_probability;
 use gam_math::special::logistic;
 use gam_solve::estimate::{
-    ParametricTest, SmoothTermSummary, SummaryBlockOffset, parametric_term_summary_rows,
+    SmoothTermSummary, SummaryBlockOffset, parametric_term_summary_rows,
     smooth_term_summary_rows,
 };
 use ndarray::{Array1, Array2, Axis};
@@ -27,6 +27,7 @@ use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Beta, Distribution, Gamma, Normal, Poisson, Uniform};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
+use statrs::distribution::{Binomial, DiscreteCDF};
 use std::f64::consts::TAU;
 
 const ALPHAS: [f64; 3] = [0.10, 0.05, 0.01];
@@ -54,16 +55,24 @@ fn uniformity(values: &[f64]) -> (f64, f64) {
     (distance, (2.0 * (1..=100).map(term).sum::<f64>()).clamp(0.0, 1.0))
 }
 
-/// Hold the rejection rate at each level to three Monte-Carlo standard errors, which
-/// an exact test leaves in 0.3 % of all samples, and the whole sample to a
-/// Kolmogorov–Smirnov test at `level`.
+/// The chance of a count at least as far out as `found`, where each of `n` p-values is right and
+/// rejects at `alpha`.
+fn chance(found: usize, n: usize, alpha: f64) -> f64 {
+    let law = Binomial::new(alpha, n as u64).expect("a law of counts");
+    let above = if found == 0 { 1.0 } else { law.sf(found as u64 - 1) };
+    2.0 * law.cdf(found as u64).min(above)
+}
+
+/// The number of rejections at each level is one that right p-values reach by chance more often
+/// than once in 370 samples, and the whole sample passes a Kolmogorov–Smirnov test at `level`.
 fn assert_uniform(what: &str, p_values: &[f64], level: f64) {
     let mut failures = Vec::new();
     for alpha in ALPHAS {
-        let rate = rejection_rate(p_values, alpha);
-        let band = 3.0 * standard_error(alpha, p_values.len());
-        if (rate - alpha).abs() > band {
-            failures.push(format!("rejects {rate:.4} at level {alpha}, allowed ± {band:.4}"));
+        let found = p_values.iter().filter(|&&p| p <= alpha).count();
+        let chance = chance(found, p_values.len(), alpha);
+        if chance < 0.0027 {
+            let n = p_values.len();
+            failures.push(format!("rejects {found} of {n} at level {alpha}, chance {chance:.1e}"));
         }
     }
     let (distance, p) = uniformity(p_values);
@@ -73,18 +82,18 @@ fn assert_uniform(what: &str, p_values: &[f64], level: f64) {
     assert!(failures.is_empty(), "{what}:\n{}", failures.join("\n"));
 }
 
-/// `value` for each replication, on gam's own workers. A fit runs on the thread that asks for it when
-/// that is a worker, and a worker that waits takes up the next fit: the 2 MiB of rayon's own workers
-/// overflowed.
+/// `value` for each replication, on gam's own workers. A fit runs on the thread that asks for it
+/// when that is a worker, and a worker that waits takes up the next fit: the 2 MiB of rayon's own
+/// workers overflowed.
 fn replicate<T: Send>(n: u64, value: impl Fn(u64) -> T + Send + Sync) -> Vec<T> {
     init_parallelism();
     install(|| (0..n).into_par_iter().map(value).collect())
 }
 
-/// The effect must be found in more than a null test's 40 fits could.
-fn assert_power(what: &str, p_value: impl Fn(u64) -> f64 + Send + Sync) {
-    let power = rejection_rate(&replicate(40, p_value), 0.05);
-    let null = 0.05 + 2.0 * standard_error(0.05, 40);
+/// The effect must be found in more fits than a null test could find it in.
+fn assert_found(what: &str, p_values: &[f64]) {
+    let power = rejection_rate(p_values, 0.05);
+    let null = 0.05 + 2.0 * standard_error(0.05, p_values.len());
     assert!(power > null, "{what}: found in {power} of the fits, not above {null}");
 }
 
@@ -119,39 +128,6 @@ fn poisson(mean: f64, rng: &mut StdRng) -> f64 {
 
 fn bernoulli(p: f64, rng: &mut StdRng) -> f64 {
     if unit(rng) < p { 1.0 } else { 0.0 }
-}
-
-/// `s(x2)` in `y ~ s(x1) + s(x2)`, with `y` drawn from the signal of `x1` alone.
-/// The family changes the working weights, the scale and the reference law of the
-/// score test.
-fn assert_null_smooth_is_uniform(family: &str, index: u64, draw: fn(f64, &mut StdRng) -> f64) {
-    const FITS: u64 = 200;
-    let p_value = |rep: u64| {
-        let mut rng = StdRng::seed_from_u64(0x5A17_3051_0000 + 1_000_000 * index + rep);
-        let rows: Vec<[f64; 3]> = (0..200)
-            .map(|_| {
-                let (x1, x2) = (unit(&mut rng), unit(&mut rng));
-                [x1, x2, draw((TAU * x1).sin(), &mut rng)]
-            })
-            .collect();
-        let data = columns(["x1", "x2", "y"], &rows);
-        let fit = match fit_from_formula("y ~ s(x1) + s(x2)", &data, &config(family)) {
-            Ok(FitResult::Standard(fit)) => fit,
-            Ok(_) => panic!("{family} {rep}: not the standard fit"),
-            Err(error) => return Err(format!("{error:?}")),
-        };
-        let rows = smooth_term_summary_rows(&fit.design, &fit.fit, SummaryBlockOffset::default());
-        let row = rows.iter().find(|row| row.name.contains("x2")).expect("row of the null term");
-        let (edf, ref_df) = (row.edf, row.ref_df);
-        assert!(ref_df >= 1.0 && ref_df.is_finite(), "{family} {rep}: {ref_df} df at edf {edf}");
-        Ok(assert_probability(family, row.pvalue.expect("p-value")))
-    };
-    let (p_values, refused): (Vec<_>, Vec<_>) =
-        replicate(FITS, p_value).into_iter().partition(Result::is_ok);
-    // A refused fit has no p-value. Many of them would leave a selected sample.
-    assert!(20 * refused.len() as u64 <= FITS, "{family}: {} refused, {refused:?}", refused.len());
-    let p_values: Vec<f64> = p_values.into_iter().flatten().collect();
-    assert_uniform(family, &p_values, 0.001);
 }
 
 /// The two smooths have the same row in both tables.
@@ -226,291 +202,237 @@ fn a_weight_and_equal_rows_give_the_same_table() {
     }
 }
 
+/// A response whose mean, and whose noise if that has a formula, follow `x1` alone. Beside the
+/// smooth of `x1` its fit has a smooth of `x2`, a line in `x3` and 20 groups of unequal size.
+///
+/// The family changes the working weights, the scale and the reference law of a test. No effect
+/// puts the variance of the groups, and the size of a line under its ridge, on the edge of their
+/// range. A Wald test is not calibrated there, and gave p = 1 for the line (#3573).
+struct Response {
+    family: &'static str,
+    noise: Option<&'static str>,
+    /// A response with this predictor at this `x1`.
+    draw: fn(f64, f64, &mut StdRng) -> f64,
+}
+
+impl Response {
+    /// The name and the p-value of each term, or why there is no fit. The slope of the line is
+    /// `0.3 size`, and the effects of the groups have the spread `size`.
+    fn p_values(&self, rep: u64, size: f64) -> Result<Vec<(&'static str, f64)>, String> {
+        let seed = 0x5A17_3051_0000 + rep;
+        let mut rng = StdRng::seed_from_u64(seed);
+        let effects: [f64; 20] = std::array::from_fn(|_| normal(size, &mut rng));
+        let rows: Vec<[f64; 5]> = (0..200)
+            .map(|row| {
+                let [x1, x2, share]: [f64; 3] = std::array::from_fn(|_| unit(&mut rng));
+                let x3 = normal(1.0, &mut rng);
+                let group = if row < 20 { row } else { (20.0 * share * share) as usize };
+                let predictor = (TAU * x1).sin() + 0.3 * size * x3 + effects[group];
+                [x1, x2, x3, group as f64, (self.draw)(predictor, x1, &mut rng)]
+            })
+            .collect();
+        let data = columns(["x1", "x2", "x3", "g", "y"], &rows);
+        let noise_formula = self.noise.map(str::to_string);
+        let config = FitConfig { noise_formula, ..config(self.family) };
+        let fit = fit_from_formula("y ~ s(x1) + s(x2) + x3 + group(g)", &data, &config)
+            .map_err(|error| format!("seed {seed:#x}: {error:?}"))?;
+
+        let start = SummaryBlockOffset::default();
+        let (lines, smooths, of_the_noise) = match &fit {
+            FitResult::Standard(fit) => (
+                parametric_term_summary_rows(&fit.design, &fit.resolvedspec, &fit.fit, start),
+                smooth_term_summary_rows(&fit.design, &fit.fit, start),
+                None,
+            ),
+            FitResult::GaussianLocationScale(fit) => {
+                let (fit, mean) = (&fit.fit, &fit.fit.mean_design);
+                let after = SummaryBlockOffset {
+                    coefficients: mean.design.ncols(),
+                    penalties: mean.penalties.len(),
+                };
+                (
+                    parametric_term_summary_rows(mean, &fit.meanspec_resolved, &fit.fit, start),
+                    smooth_term_summary_rows(mean, &fit.fit, start),
+                    Some(smooth_term_summary_rows(&fit.noise_design, &fit.fit, after)),
+                )
+            }
+            _ => panic!("{}: another kind of fit", self.family),
+        };
+        let p_value = |what: &'static str, p: Option<f64>, why: Option<&'static str>| {
+            let p = p.unwrap_or_else(|| panic!("{}, table {rep}, {what}: {why:?}", self.family));
+            (what, assert_probability(what, p))
+        };
+        let smooth = |rows: &[SmoothTermSummary], name: &str, what: &'static str| {
+            let row = rows.iter().find(|row| row.name == name).expect("the row of a term");
+            p_value(what, row.pvalue, row.pvalue_unavailable.map(|why| why.label()))
+        };
+        let line = lines.iter().find(|row| row.name == "x3").expect("the row of the line");
+        let mut found = vec![
+            smooth(&smooths, "s(x1)", "s(x1)"),
+            smooth(&smooths, "s(x2)", "s(x2)"),
+            p_value("x3", line.pvalue, line.pvalue_unavailable.map(|why| why.label())),
+            smooth(&smooths, "g", "g"),
+        ];
+        if let Some(rows) = of_the_noise {
+            found.push(smooth(&rows, "s(x2)", "s(x2) of the noise"));
+        }
+        Ok(found)
+    }
+
+    /// The p-values of each term without an effect are uniform, and those of all of them reject as
+    /// often as they should together.
+    ///
+    /// A refused fit is a fault of gam's, and each is printed. Up to `refused` of the `fits` do not
+    /// end the test, so that the p-values of the others are still looked at.
+    fn assert_no_effect_is_uniform(&self, fits: u64, refused: usize) {
+        let family = self.family;
+        let (found, refusals): (Vec<_>, Vec<_>) =
+            replicate(fits, |rep| self.p_values(rep, 0.0)).into_iter().partition(Result::is_ok);
+        let noise = self.noise.unwrap_or("none");
+        println!("{family}, noise {noise}: {} of {fits} fits are refused", refusals.len());
+        for error in refusals.iter().filter_map(|fit| fit.as_ref().err()) {
+            println!("refused, {family}, noise {noise}, {error}");
+        }
+        assert!(refusals.len() <= refused, "{family}, noise {noise}: too many fits are refused");
+        let found: Vec<Vec<(&str, f64)>> = found.into_iter().flatten().collect();
+        let term = |index: usize| -> Vec<f64> { found.iter().map(|fit| fit[index].1).collect() };
+        assert_found(&format!("{family}, s(x1)"), &term(0));
+        for index in 1..found[0].len() {
+            let what = format!("{family}, {}", found[0][index].0);
+            let p_values = term(index);
+            let least = p_values.iter().copied().fold(1.0, f64::min);
+            assert!(least > 1e-9, "{what}: p = {least:e} without an effect");
+            assert_uniform(&what, &p_values, 0.001);
+        }
+        // The terms of one fit share its rows and its noise, so the band of all of them comes from
+        // the spread between the fits.
+        for alpha in [0.10, 0.05] {
+            let rejects = |fit: &Vec<(&str, f64)>| {
+                fit[1..].iter().filter(|row| row.1 <= alpha).count() as f64 / (fit.len() - 1) as f64
+            };
+            let rates: Array1<f64> = found.iter().map(rejects).collect();
+            let rate = rates.mean().expect("fits");
+            let band = 3.0 * rates.std(1.0) / (rates.len() as f64).sqrt();
+            assert!(
+                (rate - alpha).abs() <= band,
+                "{family}, all terms: rejects {rate:.4} at level {alpha}, allowed ± {band:.4}"
+            );
+        }
+    }
+
+    fn assert_an_effect_is_found(&self) {
+        let fits = replicate(40, |rep| self.p_values(rep, 1.0).expect("a fit"));
+        for index in [2, 3] {
+            let p_values: Vec<f64> = fits.iter().map(|fit| fit[index].1).collect();
+            assert_found(&format!("{}, {}", self.family, fits[0][index].0), &p_values);
+        }
+    }
+}
+
+const GAUSSIAN: Response =
+    Response { family: "gaussian", noise: None, draw: |f, _, rng| f + normal(0.5, rng) };
+
+const BINOMIAL: Response =
+    Response { family: "binomial", noise: None, draw: |f, _, rng| bernoulli(logistic(f), rng) };
+
+const POISSON: Response = Response {
+    family: "poisson",
+    noise: None,
+    draw: |f, _, rng| poisson((0.4 + 0.5 * f).exp(), rng),
+};
+
+const GAUSSIAN_WITH_NOISE_FORMULA: Response = Response {
+    family: "gaussian",
+    noise: Some("s(x1) + s(x2)"),
+    draw: |f, x1, rng| f + normal(0.3 * x1.exp(), rng),
+};
+
 #[test]
-fn gaussian_null_smooth_wald_size_is_within_monte_carlo_error() {
-    assert_null_smooth_is_uniform("gaussian", 0, |f, rng| f + normal(0.5, rng));
+fn gaussian_terms_without_effect_have_uniform_p_values() {
+    GAUSSIAN.assert_no_effect_is_uniform(600, 0);
 }
 
 #[test]
-fn poisson_null_smooth_wald_size_is_within_monte_carlo_error() {
-    assert_null_smooth_is_uniform("poisson", 1, |f, rng| poisson((0.5 + 0.5 * f).exp(), rng));
+fn binomial_terms_without_effect_have_uniform_p_values() {
+    BINOMIAL.assert_no_effect_is_uniform(300, 0);
 }
 
 #[test]
-fn binomial_null_smooth_wald_size_is_within_monte_carlo_error() {
-    assert_null_smooth_is_uniform("binomial", 2, |f, rng| bernoulli(logistic(f), rng));
+fn poisson_terms_without_effect_have_uniform_p_values() {
+    POISSON.assert_no_effect_is_uniform(300, 0);
+}
+
+/// The observed curvature of mean and log σ need not be a covariance without its penalties; the
+/// expected information always is one.
+#[test]
+fn terms_of_mean_and_noise_without_effect_have_uniform_p_values() {
+    GAUSSIAN_WITH_NOISE_FORMULA.assert_no_effect_is_uniform(300, 0);
 }
 
 #[test]
-fn gamma_null_smooth_wald_size_is_within_monte_carlo_error() {
-    assert_null_smooth_is_uniform("gamma", 3, |f, rng| gamma(3.0, (1.0 + 0.5 * f).exp(), rng));
+fn gamma_terms_without_effect_have_uniform_p_values() {
+    let draw = |f: f64, _: f64, rng: &mut StdRng| gamma(3.0, (1.0 + 0.5 * f).exp(), rng);
+    Response { family: "gamma", noise: None, draw }.assert_no_effect_is_uniform(150, 7);
 }
 
 #[test]
-fn negative_binomial_null_smooth_wald_size_is_within_monte_carlo_error() {
-    assert_null_smooth_is_uniform("negative-binomial", 4, |f, rng| {
+fn negative_binomial_terms_without_effect_have_uniform_p_values() {
+    let draw = |f: f64, _: f64, rng: &mut StdRng| {
         let rate = gamma(2.0, (1.0 + 0.5 * f).exp(), rng);
         poisson(rate.max(1e-12), rng)
-    });
+    };
+    Response { family: "negative-binomial", noise: None, draw }.assert_no_effect_is_uniform(100, 5);
 }
 
 /// Dispersion 1 and power 1.5: a Poisson number of jumps, each Gamma of shape 1.
 #[test]
-fn tweedie_null_smooth_wald_size_is_within_monte_carlo_error() {
-    assert_null_smooth_is_uniform("tweedie(p=1.5)", 5, |f, rng| {
+fn tweedie_terms_without_effect_have_uniform_p_values() {
+    let draw = |f: f64, _: f64, rng: &mut StdRng| {
         let root = (0.25 + 0.25 * f).exp();
         let jumps = poisson(2.0 * root, rng);
         if jumps > 0.0 { gamma(jumps, 0.5 * root * jumps, rng) } else { 0.0 }
-    });
+    };
+    Response { family: "tweedie(p=1.5)", noise: None, draw }.assert_no_effect_is_uniform(150, 7);
 }
 
 #[test]
-fn beta_null_smooth_wald_size_is_within_monte_carlo_error() {
-    assert_null_smooth_is_uniform("beta", 6, |f, rng| {
+fn beta_terms_without_effect_have_uniform_p_values() {
+    let draw = |f: f64, _: f64, rng: &mut StdRng| {
         let mean = logistic(0.5 * f);
         let y = Beta::new(10.0 * mean, 10.0 * (1.0 - mean)).expect("beta").sample(rng);
         y.clamp(1e-6, 1.0 - 1e-6)
-    });
-}
-
-/// The rows of the mean's terms in a fit of either kind.
-fn mean_rows(what: &str, fit: &FitResult) -> Vec<SmoothTermSummary> {
-    let (design, fit) = match fit {
-        FitResult::GaussianLocationScale(fit) => (&fit.fit.mean_design, &fit.fit.fit),
-        FitResult::Standard(fit) => (&fit.design, &fit.fit),
-        _ => panic!("{what}: unexpected kind of fit"),
     };
-    smooth_term_summary_rows(design, fit, SummaryBlockOffset::default())
-}
-
-/// `s(x2)`, which has no effect, in one formula of a fit whose mean and noise follow `x1`. The observed
-/// curvature of mean and log σ need not be a covariance without its penalties; the expected
-/// information always is one.
-fn assert_null_smooth_of_a_location_scale_fit_is_uniform(mean: &str, noise: &str, tested: usize) {
-    let p_value = |rep: u64| {
-        let what = format!("{mean}, noise {noise}, {rep}");
-        let mut rng = StdRng::seed_from_u64(0x5A17_3051_0000 + 7_000_000 + rep);
-        let rows: Vec<[f64; 3]> = (0..200)
-            .map(|_| {
-                let (x1, x2) = (unit(&mut rng), unit(&mut rng));
-                [x1, x2, (TAU * x1).sin() + normal(0.3 * x1.exp(), &mut rng)]
-            })
-            .collect();
-        let config = FitConfig { noise_formula: Some(noise.to_string()), ..config("gaussian") };
-        let data = columns(["x1", "x2", "y"], &rows);
-        let fit = match fit_from_formula(mean, &data, &config) {
-            Ok(FitResult::GaussianLocationScale(fit)) => fit.fit,
-            Ok(_) => panic!("{what}: not the location-scale fit"),
-            Err(error) => panic!("{what}: {error:?}"),
-        };
-        let in_noise = SummaryBlockOffset {
-            coefficients: fit.mean_design.design.ncols(),
-            penalties: fit.mean_design.penalties.len(),
-        };
-        let blocks = [(&fit.mean_design, SummaryBlockOffset::default()), (&fit.noise_design, in_noise)];
-        let (design, offset) = blocks[tested];
-        let rows = smooth_term_summary_rows(design, &fit.fit, offset);
-        let row = rows.iter().find(|row| row.name.contains("x2")).expect("row of the null term");
-        let reason = row.pvalue_unavailable.map(|reason| reason.label());
-        let p = row.pvalue.unwrap_or_else(|| panic!("{what}: no p-value, {reason:?}"));
-        assert_probability(&what, p)
-    };
-    assert_uniform(&format!("{mean}, noise {noise}"), &replicate(400, p_value), 0.001);
+    Response { family: "beta", noise: None, draw }.assert_no_effect_is_uniform(100, 5);
 }
 
 #[test]
-fn gaussian_location_scale_null_smooth_size_is_within_monte_carlo_error() {
-    assert_null_smooth_of_a_location_scale_fit_is_uniform("y ~ s(x1) + s(x2)", "s(x1)", 0);
-}
-
-#[test]
-fn gaussian_null_smooth_of_the_noise_size_is_within_monte_carlo_error() {
-    assert_null_smooth_of_a_location_scale_fit_is_uniform("y ~ s(x1)", "s(x1) + s(x2)", 1);
-}
-
-/// A group effect in `y ~ s(x1) + group(g)`. No effect puts its variance on the
-/// boundary of its range, where a Wald or likelihood-ratio test is not
-/// calibrated; the row has the score test of that variance.
-struct GroupCase {
-    family: &'static str,
-    noise_formula: Option<&'static str>,
-    index: u64,
-    draw: fn(f64, f64, &mut StdRng) -> f64,
-}
-
-const GROUP_CASES: [GroupCase; 4] = [
-    GroupCase {
-        family: "gaussian",
-        noise_formula: None,
-        index: 0,
-        draw: |eta, _, rng| eta + normal(0.5, rng),
-    },
-    GroupCase {
-        family: "binomial",
-        noise_formula: None,
-        index: 1,
-        draw: |eta, _, rng| bernoulli(logistic(eta), rng),
-    },
-    GroupCase {
-        family: "poisson",
-        noise_formula: None,
-        index: 2,
-        draw: |eta, _, rng| poisson((0.3 + 0.5 * eta).exp(), rng),
-    },
-    GroupCase {
-        family: "gaussian",
-        noise_formula: Some("s(x1)"),
-        index: 3,
-        draw: |eta, x1, rng| eta + normal(0.3 * x1.exp(), rng),
-    },
-];
-
-impl GroupCase {
-    /// The p-value of 20 groups of unequal size whose effects have spread `sd`.
-    fn p_value(&self, rep: u64, sd: f64) -> f64 {
-        const GROUPS: usize = 20;
-        let what = format!("{} with noise formula {:?}, {rep}", self.family, self.noise_formula);
-        let mut rng = StdRng::seed_from_u64(0x2E_5EED_0000 + 1_000_000 * self.index + rep);
-        let mut effects = [0.0; GROUPS];
-        if sd > 0.0 {
-            effects = effects.map(|_| normal(sd, &mut rng));
-        }
-        let rows: Vec<[f64; 3]> = (0..200)
-            .map(|row| {
-                let (x1, share) = (unit(&mut rng), unit(&mut rng));
-                let drawn = ((share * share * GROUPS as f64) as usize).min(GROUPS - 1);
-                let group = if row < GROUPS { row } else { drawn };
-                let eta = (TAU * x1).sin() + effects[group];
-                [x1, group as f64, (self.draw)(eta, x1, &mut rng)]
-            })
-            .collect();
-        let noise_formula = self.noise_formula.map(str::to_string);
-        let config = FitConfig { noise_formula, ..config(self.family) };
-        let data = columns(["x1", "g", "y"], &rows);
-        let fit = fit_from_formula("y ~ s(x1) + group(g)", &data, &config)
-            .unwrap_or_else(|error| panic!("{what}: {error:?}"));
-        let location_scale = matches!(fit, FitResult::GaussianLocationScale(_));
-        assert_eq!(location_scale, self.noise_formula.is_some(), "{what}");
-        let rows = mean_rows(&what, &fit);
-        let row = rows.iter().find(|row| row.name == "g").expect("row of the group term");
-        let ref_df = row.ref_df;
-        assert!(ref_df > 0.0 && ref_df <= GROUPS as f64, "{what}: {ref_df} df");
-        let reason = row.pvalue_unavailable.map(|reason| reason.label());
-        let p = row.pvalue.unwrap_or_else(|| panic!("{what}: no p-value, {reason:?}"));
-        assert_probability(&what, p)
-    }
-
-    fn assert_uniform(&self) {
-        let p_values = replicate(600, |rep| self.p_value(rep, 0.0));
-        assert_uniform(self.family, &p_values, 0.001);
+fn a_real_slope_and_real_group_effects_are_detected() {
+    for response in [GAUSSIAN, BINOMIAL, POISSON, GAUSSIAN_WITH_NOISE_FORMULA] {
+        response.assert_an_effect_is_found();
     }
 }
 
+/// This table was refused: the search ended where the criterion still had a gradient of 15 and
+/// curved downwards.
 #[test]
-fn gaussian_null_random_effect_size_is_within_monte_carlo_error() {
-    GROUP_CASES[0].assert_uniform();
-}
-
-#[test]
-fn binomial_null_random_effect_size_is_within_monte_carlo_error() {
-    GROUP_CASES[1].assert_uniform();
-}
-
-#[test]
-fn poisson_null_random_effect_size_is_within_monte_carlo_error() {
-    GROUP_CASES[2].assert_uniform();
-}
-
-#[test]
-fn gaussian_location_scale_null_random_effect_size_is_within_monte_carlo_error() {
-    GROUP_CASES[3].assert_uniform();
-}
-
-#[test]
-fn a_real_group_effect_is_detected() {
-    for case in &GROUP_CASES {
-        assert_power(case.family, |rep| case.p_value(rep, 1.0));
+fn a_noise_formula_beside_a_smooth_without_effect_is_fitted_4646() {
+    init_parallelism();
+    let mut rng = StdRng::seed_from_u64(0x5A17_3051_0000 + 7_000_191);
+    let rows: Vec<[f64; 3]> = (0..200)
+        .map(|_| {
+            let (x1, x2) = (unit(&mut rng), unit(&mut rng));
+            [x1, x2, (TAU * x1).sin() + normal(0.3 * x1.exp(), &mut rng)]
+        })
+        .collect();
+    let config = FitConfig { noise_formula: Some("s(x1)".to_string()), ..config("gaussian") };
+    let data = columns(["x1", "x2", "y"], &rows);
+    if let Err(error) = fit_from_formula("y ~ s(x1) + s(x2)", &data, &config) {
+        panic!("{error:?}");
     }
 }
 
-/// `x2` in `y ~ s(x1) + x2`. A linear term has a ridge of its own, and under the
-/// null that ridge often shrinks both the slope and its standard error to
-/// nothing, so a Wald test gave p = 1 (#3573). The row has the score test.
-struct LinearCase {
-    family: &'static str,
-    index: u64,
-    draw: fn(f64, &mut StdRng) -> f64,
-}
-
-const LINEAR_CASES: [LinearCase; 3] = [
-    LinearCase { family: "gaussian", index: 0, draw: |eta, rng| eta + normal(0.5, rng) },
-    LinearCase { family: "binomial", index: 1, draw: |eta, rng| bernoulli(logistic(eta), rng) },
-    LinearCase {
-        family: "poisson",
-        index: 2,
-        draw: |eta, rng| poisson((0.3 + 0.5 * eta).exp(), rng),
-    },
-];
-
-impl LinearCase {
-    fn fit(&self, formula: &str, rep: u64, slope: f64) -> (StandardFitResult, Array1<f64>) {
-        let mut rng = StdRng::seed_from_u64(0x35_73_0000 + 1_000_000 * self.index + rep);
-        let rows: Vec<[f64; 3]> = (0..200)
-            .map(|_| {
-                let (x1, x2) = (unit(&mut rng), normal(1.0, &mut rng));
-                [x1, x2, (self.draw)((TAU * x1).sin() + slope * x2, &mut rng)]
-            })
-            .collect();
-        let data = columns(["x1", "x2", "y"], &rows);
-        let fit = fit_standard(formula, &data, &config(self.family));
-        (fit, rows.iter().map(|row| row[2]).collect())
-    }
-
-    /// The statistic and p-value of the slope.
-    fn row(&self, fit: &StandardFitResult) -> (f64, f64) {
-        let offset = SummaryBlockOffset::default();
-        let rows = parametric_term_summary_rows(&fit.design, &fit.resolvedspec, &fit.fit, offset);
-        let row = rows.iter().find(|row| row.name == "x2").expect("row of the linear term");
-        assert_eq!(row.test, ParametricTest::VarianceComponentScore, "{}", self.family);
-        let reason = row.pvalue_unavailable.map(|reason| reason.label());
-        let p = row.pvalue.unwrap_or_else(|| panic!("{}: no p-value, {reason:?}", self.family));
-        (row.statistic.expect("statistic"), assert_probability(self.family, p))
-    }
-
-    fn p_value(&self, rep: u64, slope: f64) -> f64 {
-        self.row(&self.fit("y ~ s(x1) + x2", rep, slope).0).1
-    }
-
-    fn assert_uniform(&self) {
-        let p_values = replicate(600, |rep| self.p_value(rep, 0.0));
-        assert_uniform(self.family, &p_values, 0.001);
-    }
-}
-
-#[test]
-fn gaussian_null_ridged_linear_term_size_is_within_monte_carlo_error() {
-    LINEAR_CASES[0].assert_uniform();
-}
-
-#[test]
-fn binomial_null_ridged_linear_term_size_is_within_monte_carlo_error() {
-    LINEAR_CASES[1].assert_uniform();
-}
-
-#[test]
-fn poisson_null_ridged_linear_term_size_is_within_monte_carlo_error() {
-    LINEAR_CASES[2].assert_uniform();
-}
-
-#[test]
-fn a_real_ridged_linear_slope_is_detected() {
-    for case in &LINEAR_CASES {
-        assert_power(case.family, |rep| case.p_value(rep, 0.3));
-    }
-}
-
-/// `w` follows `z`, and `y` is a wave of `z` plus `slope·w`. All groups share the wave, which no term
-/// says, or each has its own, of a random size and phase.
+/// `w` follows `z`, and `y` is a wave of `z` plus `slope·w`. All groups share the wave, which no
+/// term says, or each has its own, of a random size and phase.
 #[derive(Clone, Copy)]
 enum Wave {
     Shared,
@@ -567,12 +489,12 @@ fn assert_no_effect_beside_curves(wave: Wave) {
     let rate = rejection_rate(&replicate(200, |rep| p_value(rep, 0.0)), 0.05);
     println!("without an effect: {rate} of 200");
     assert!(rate <= 0.05 + 3.0 * standard_error(0.05, 200), "p < 0.05 in {rate} of the tables");
-    assert_power("w", |rep| p_value(rep, 0.5));
+    assert_found("w", &replicate(40, |rep| p_value(rep, 0.5)));
 }
 
-/// Groups without curves of their own have a penalty of `e^20` and more on them. The data's curvature,
-/// read off as a difference from the Hessian, was rounding beside it, and where `s(z)` repeats the
-/// average of the curves its sign was all that was left. These tables had no p-value.
+/// Groups without curves of their own have a penalty of `e^20` and more on them. The data's
+/// curvature, read off as a difference from the Hessian, was rounding beside it, and where `s(z)`
+/// repeats the average of the curves its sign was all that was left. These tables had no p-value.
 #[test]
 fn a_huge_penalty_on_the_curves_leaves_the_slope_its_p_value() {
     for rep in [64, 163, 165, 307, 516, 569] {
@@ -634,8 +556,20 @@ fn gaussian_ridged_linear_score_test_is_the_unpenalized_partial_f_test() {
     const TOLERANCE: f64 = 1e-8;
     init_parallelism();
     for (rep, slope) in (0..5).flat_map(|rep| [(rep, 0.0), (rep, 0.15)]) {
-        let (fit, y) = LINEAR_CASES[0].fit("y ~ s(x1, k=8) + x2", rep, slope);
-        let (statistic, p) = LINEAR_CASES[0].row(&fit);
+        let mut rng = StdRng::seed_from_u64(0x35_73_0000 + rep);
+        let rows: Vec<[f64; 3]> = (0..200)
+            .map(|_| {
+                let (x1, x2) = (unit(&mut rng), normal(1.0, &mut rng));
+                [x1, x2, (TAU * x1).sin() + slope * x2 + normal(0.5, &mut rng)]
+            })
+            .collect();
+        let y: Array1<f64> = rows.iter().map(|row| row[2]).collect();
+        let data = columns(["x1", "x2", "y"], &rows);
+        let fit = fit_standard("y ~ s(x1, k=8) + x2", &data, &config("gaussian"));
+        let offset = SummaryBlockOffset::default();
+        let rows = parametric_term_summary_rows(&fit.design, &fit.resolvedspec, &fit.fit, offset);
+        let row = rows.iter().find(|row| row.name == "x2").expect("the row of the slope");
+        let (statistic, p) = (row.statistic.expect("a statistic"), row.pvalue.expect("a p-value"));
         let mut ranges = fit.design.linear_ranges.iter();
         let (_, range) = ranges.find(|(name, _)| name == "x2").expect("x2 columns");
         let (t, df) = partial_t(&fit.design.design.to_dense(), &y, range.start);

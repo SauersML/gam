@@ -31,7 +31,9 @@ Put the formula in single quotes. A saved model also loads in Python with
 | `gam sample MODEL DATA` | Draw coefficients from the posterior. |
 | `gam generate MODEL DATA` | Draw simulated responses. |
 | `gam transformation-score MODEL DATA` | Standard-normal scores from a `--family transformation-normal` model. |
+| `gam latent-residual MODEL DATA` | The score of a [marginal-slope model](marginal-slope.md#what-gamfit-assumes-about-the-score), standardized given the covariates. |
 | `gam fit-events` | Fit and forecast [event histories](event-history.md). |
+| `gam forecast-events` | Forecast from a saved event-history model. |
 
 `gam COMMAND --help` lists every option. `-v` prints what the solver is doing.
 
@@ -48,7 +50,6 @@ Terms and links are in the [formula](formulas.md). For a link, add
 | `--predict-noise TERMS` | Formula for the noise; see [Location-scale models](location-scale.md). |
 | `--noise-offset-column COLUMN` | Offset for the noise or slope predictor. |
 | `--firth` | Keep a logistic fit finite under separation. |
-| `--scale-dimensions` | One length scale per coordinate in `matern` and `duchon` terms. |
 | `--survival-likelihood NAME` | The [survival model](survival.md#which-model). |
 | `--baseline-target NAME` | Parametric baseline hazard. |
 | `--slope-formula TERMS`, `--z-column COLUMN` | A [marginal-slope model](marginal-slope.md). |

@@ -151,7 +151,7 @@ pub fn truth_coverage(
     alpha: f64,
 ) -> Result<Coverage, String> {
     let beta = &fit.fit.beta;
-    let cov = fit
+    let covariance = fit
         .fit
         .beta_covariance_corrected()
         .ok_or("fit carries no smoothing-corrected posterior covariance")?;
@@ -162,13 +162,20 @@ pub fn truth_coverage(
     let train = fit.design.design.to_dense();
     let best = x.dot(&best_coefficients(&train, train_truth, &x, truth)?);
     let missed = &eta - &best;
-    let band = audit_across_function_coverage(missed.view(), x.view(), cov.view(), alpha);
+    // Radial columns are nearly collinear, and `x'Vx` is then a small difference of large numbers.
+    // It was negative on a circle. A prediction takes its error from the root of `V`, as here. A
+    // fit under constraints has the matrix alone.
+    let (x, covariance) = match fit.fit.beta_covariance_corrected_root() {
+        Some(root) => (x.dot(root), Array2::eye(root.ncols())),
+        None => (x, covariance.clone()),
+    };
+    let band = audit_across_function_coverage(missed.view(), x.view(), covariance.view(), alpha);
     Ok(Coverage {
         q: band.q,
         bound: band.bound,
         rmse: rmse(&eta.to_vec(), truth),
         floor: rmse(&best.to_vec(), truth),
-        error: ((x.dot(cov) * &x).sum() / truth.len() as f64).sqrt(),
+        error: ((x.dot(&covariance) * &x).sum() / truth.len() as f64).sqrt(),
     })
 }
 

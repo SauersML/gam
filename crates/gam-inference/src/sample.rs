@@ -132,29 +132,19 @@ fn saved_prior_weights(
 /// keeps the saved offset column in the frame; dropping the offset silently
 /// sampled the wrong target for any `--offset-column` GLM (#882, #2245
 /// finding 16).
-fn saved_offset(
-    column: Option<&str>,
-    data: ArrayView2<'_, f64>,
-    col_map: &HashMap<String, usize>,
-) -> Result<Option<Array1<f64>>, WorkflowError> {
-    match column {
-        Some(name) => {
-            let idx = resolve_role_col(col_map, name, "offset")?;
-            Ok(Some(data.column(idx).to_owned()))
-        }
-        None => Ok(None),
-    }
-}
-
-/// The offsets of the two predictors of a location-scale model, zero where the fit had none.
+///
+/// The second one is that of the scale of a location-scale model. Both are zero where the fit had
+/// none.
 fn saved_offsets(
     model: &SavedModel,
     data: ArrayView2<'_, f64>,
     col_map: &HashMap<String, usize>,
 ) -> Result<[Array1<f64>; 2], WorkflowError> {
     let offset = |column: &Option<String>| -> Result<Array1<f64>, WorkflowError> {
-        Ok(saved_offset(column.as_deref(), data, col_map)?
-            .unwrap_or_else(|| Array1::zeros(data.nrows())))
+        match column {
+            Some(name) => Ok(data.column(resolve_role_col(col_map, name, "offset")?).to_owned()),
+            None => Ok(Array1::zeros(data.nrows())),
+        }
     };
     Ok([offset(&model.offset_column)?, offset(&model.noise_offset_column)?])
 }
@@ -226,13 +216,32 @@ pub fn sample_saved_model(
         PredictModelClass::GaussianLocationScale
         | PredictModelClass::BinomialLocationScale
         | PredictModelClass::DispersionLocationScale => {
-            sample_location_scale(model, data, col_map, training_headers, cfg)
+            const CONTEXT: &str = "location-scale posterior";
+            // The Gaussian likelihood of joint expectiles is only a working one.
+            if *model.estimator() != FittedEstimator::Likelihood {
+                return sample_approximation(model, cfg, CONTEXT);
+            }
+            let rows = saved_rows(model, data, col_map, training_headers)?;
+            sample_likelihood(
+                model,
+                cfg,
+                CONTEXT,
+                LocationScalePosterior::of_saved(model, rows),
+                LocationScalePosterior::log_density,
+            )
         }
         PredictModelClass::BernoulliMarginalSlope => {
             sample_marginal_slope(model, data, col_map, training_headers, cfg)
         }
         PredictModelClass::TransformationNormal => {
-            sample_transformation_normal(model, data, col_map, training_headers, cfg)
+            let rows = saved_rows(model, data, col_map, training_headers)?;
+            sample_likelihood(
+                model,
+                cfg,
+                "transformation-normal posterior",
+                TransformationNormalPosterior::of_saved(model, rows),
+                TransformationNormalPosterior::log_density,
+            )
         }
     }
 }
@@ -430,7 +439,7 @@ fn saved_cone<'a>(
     Ok(saved)
 }
 
-/// Draws for a model class without an exact sampler: from the normal approximation of its
+/// Draws for a fit without a likelihood of its own: from the normal approximation of its
 /// posterior, cut to the cone of the fit where it has one.
 fn sample_approximation(
     model: &SavedModel,
@@ -444,47 +453,20 @@ fn sample_approximation(
     }
 }
 
-/// Draws of a location-scale model that is no survival model from its own likelihood.
-///
-/// A fit of joint expectiles stays with the approximation: its Gaussian likelihood is only a working
-/// one.
-fn sample_location_scale(
+/// Draws of a saved model from its own likelihood, inside the constraints of its fit.
+fn sample_likelihood<P: Sync>(
     model: &SavedModel,
-    data: ArrayView2<'_, f64>,
-    col_map: &HashMap<String, usize>,
-    training_headers: Option<&Vec<String>>,
     cfg: &SamplingConfig,
+    context: &'static str,
+    posterior: Result<P, String>,
+    log_density: impl Fn(&P, &Array1<f64>, &mut Array1<f64>) -> Option<f64> + Sync,
 ) -> Result<PosteriorSamples, WorkflowError> {
     let fit = fit_result_from_saved_model_for_prediction(model)?;
-    if *model.estimator() != FittedEstimator::Likelihood {
-        return sample_approximation(model, cfg, "location-scale posterior");
-    }
-    saved_cone(model, &fit).map_err(|failure| failure.context("location-scale posterior"))?;
-    let rows = saved_rows(model, data, col_map, training_headers)?;
-    let posterior = LocationScalePosterior::of_saved(model, rows)
-        .map_err(|reason| FitFailure::input(format!("location-scale posterior: {reason}")))?;
+    saved_cone(model, &fit).map_err(|failure| failure.context(context))?;
+    let posterior =
+        posterior.map_err(|reason| FitFailure::input(format!("{context}: {reason}")))?;
     let chain = || -> LogDensity<'_> {
-        Box::new(|beta, gradient| Ok(posterior.log_density(beta, gradient)))
-    };
-    sample_saved_posterior(&fit, cfg, Some(&chain))
-}
-
-/// Draws of a transformation-normal model from its own likelihood.
-fn sample_transformation_normal(
-    model: &SavedModel,
-    data: ArrayView2<'_, f64>,
-    col_map: &HashMap<String, usize>,
-    training_headers: Option<&Vec<String>>,
-    cfg: &SamplingConfig,
-) -> Result<PosteriorSamples, WorkflowError> {
-    let fit = fit_result_from_saved_model_for_prediction(model)?;
-    let rows = saved_rows(model, data, col_map, training_headers)?;
-    let posterior = TransformationNormalPosterior::of_saved(model, rows)
-        .map_err(|reason| {
-            FitFailure::input(format!("transformation-normal posterior: {reason}"))
-        })?;
-    let chain = || -> LogDensity<'_> {
-        Box::new(|beta, gradient| Ok(posterior.log_density(beta, gradient)))
+        Box::new(|beta, gradient| Ok(log_density(&posterior, beta, gradient)))
     };
     sample_saved_posterior(&fit, cfg, Some(&chain))
 }
@@ -543,82 +525,6 @@ fn saved_rows<'a>(
     })
 }
 
-/// Draws of a location-scale survival model from its own likelihood.
-fn sample_survival_location_scale(
-    model: &SavedModel,
-    data: ArrayView2<'_, f64>,
-    col_map: &HashMap<String, usize>,
-    training_headers: Option<&Vec<String>>,
-    cfg: &SamplingConfig,
-) -> Result<PosteriorSamples, WorkflowError> {
-    const CONTEXT: &str = "location-scale survival posterior";
-    let fit = fit_result_from_saved_model_for_prediction(model)?;
-    saved_cone(model, &fit).map_err(|failure| failure.context(CONTEXT))?;
-    let posterior = survival_location_scale_posterior(model, data, col_map, training_headers)
-        .map_err(|error| FitFailure::from(error).context(CONTEXT))?;
-    let chain = || -> LogDensity<'_> {
-        Box::new(|beta, gradient| Ok(posterior.log_density(beta, gradient)))
-    };
-    sample_saved_posterior(&fit, cfg, Some(&chain))
-}
-
-fn survival_location_scale_posterior(
-    model: &SavedModel,
-    data: ArrayView2<'_, f64>,
-    col_map: &HashMap<String, usize>,
-    training_headers: Option<&Vec<String>>,
-) -> Result<SurvivalLocationScalePosterior, WorkflowError> {
-    let rows = saved_survival_rows(model, data, col_map, training_headers)?;
-    let events = saved_event_codes(model, data, col_map, 1)?.mapv(f64::from);
-    let weights = saved_prior_weights(model, data, col_map)?;
-    SurvivalLocationScalePosterior::of_saved(model, rows, events, weights)
-        .map_err(|reason| FitFailure::input(reason).into())
-}
-
-/// Draws of a latent survival model from its own likelihood.
-fn sample_latent_survival(
-    model: &SavedModel,
-    data: ArrayView2<'_, f64>,
-    col_map: &HashMap<String, usize>,
-    training_headers: Option<&Vec<String>>,
-    cfg: &SamplingConfig,
-) -> Result<PosteriorSamples, WorkflowError> {
-    const CONTEXT: &str = "latent survival posterior";
-    let fit = fit_result_from_saved_model_for_prediction(model)?;
-    saved_cone(model, &fit).map_err(|failure| failure.context(CONTEXT))?;
-    let rows = saved_survival_rows(model, data, col_map, training_headers)?;
-    let events = saved_event_codes(model, data, col_map, 1)?;
-    let weights = saved_prior_weights(model, data, col_map)?;
-    let posterior = LatentSurvivalPosterior::of_saved(model, rows, events, weights)
-        .map_err(|reason| FitFailure::input(format!("{CONTEXT}: {reason}")))?;
-    let chain = || -> LogDensity<'_> {
-        Box::new(|beta, gradient| Ok(posterior.log_density(beta, gradient)))
-    };
-    sample_saved_posterior(&fit, cfg, Some(&chain))
-}
-
-/// Draws of a marginal-slope survival model from its own likelihood.
-fn sample_survival_marginal_slope(
-    model: &SavedModel,
-    data: ArrayView2<'_, f64>,
-    col_map: &HashMap<String, usize>,
-    training_headers: Option<&Vec<String>>,
-    cfg: &SamplingConfig,
-) -> Result<PosteriorSamples, WorkflowError> {
-    const CONTEXT: &str = "survival marginal-slope posterior";
-    let fit = fit_result_from_saved_model_for_prediction(model)?;
-    saved_cone(model, &fit).map_err(|failure| failure.context(CONTEXT))?;
-    let rows = saved_survival_rows(model, data, col_map, training_headers)?;
-    let events = saved_event_codes(model, data, col_map, 1)?.mapv(f64::from);
-    let weights = saved_prior_weights(model, data, col_map)?;
-    let posterior = SurvivalMarginalSlopePosterior::of_saved(model, rows, &events, &weights)
-        .map_err(|reason| FitFailure::input(format!("{CONTEXT}: {reason}")))?;
-    let chain = || -> LogDensity<'_> {
-        Box::new(|beta, gradient| Ok(posterior.log_density(beta, gradient)))
-    };
-    sample_saved_posterior(&fit, cfg, Some(&chain))
-}
-
 /// The rows on which the likelihood of a saved survival model stands.
 fn saved_survival_rows(
     model: &SavedModel,
@@ -664,7 +570,7 @@ fn sample_standard(
     // posterior (its Hessian, or its log density). An expectile fit has no such likelihood:
     // its coefficient uncertainty is the published Newey–Powell sandwich, which only the
     // normal draws read.
-    if let gam_models::inference::model::FittedEstimator::Expectile { tau } = model.estimator()
+    if let FittedEstimator::Expectile { tau } = model.estimator()
         && !is_normal
     {
         return Err(format!(
@@ -758,9 +664,7 @@ fn sample_standard(
         ridges[column] = std::mem::take(&mut penalty[[column, column]]);
     }
 
-    let saved_offset_vec = saved_offset(model.offset_column.as_deref(), data, col_map)?;
-    let base_offset =
-        saved_offset_vec.unwrap_or_else(|| Array1::<f64>::zeros(design.design.nrows()));
+    let [base_offset, _] = saved_offsets(model, data, col_map)?;
     let offset_vec = design
         .compose_offset(base_offset.view(), "saved standard model sampling")
         .map_err(FitFailure::from)?;
@@ -1119,10 +1023,6 @@ fn sample_bent_posterior<'a>(
 }
 
 /// Draws of a survival model from its own likelihood.
-///
-/// A Royston-Parmar fit holds every time coefficient at or above zero, which keeps the cumulative
-/// hazard increasing between and beyond the observed times, and the chains reflect off that cone.
-/// They move where the log exposure of each hazard is linear.
 fn sample_survival(
     model: &SavedModel,
     data: ArrayView2<'_, f64>,
@@ -1130,24 +1030,61 @@ fn sample_survival(
     training_headers: Option<&Vec<String>>,
     cfg: &SamplingConfig,
 ) -> Result<PosteriorSamples, WorkflowError> {
-    match require_saved_survival_likelihood_mode(model)? {
-        SurvivalLikelihoodMode::Transformation | SurvivalLikelihoodMode::Weibull => {}
-        SurvivalLikelihoodMode::LocationScale => {
-            return sample_survival_location_scale(model, data, col_map, training_headers, cfg);
-        }
-        SurvivalLikelihoodMode::Latent | SurvivalLikelihoodMode::LatentBinary => {
-            return sample_latent_survival(model, data, col_map, training_headers, cfg);
-        }
-        SurvivalLikelihoodMode::MarginalSlope => {
-            return sample_survival_marginal_slope(model, data, col_map, training_headers, cfg);
-        }
-    }
-    let fit = fit_result_from_saved_model_for_prediction(model)?;
+    let mode = require_saved_survival_likelihood_mode(model)?;
     let rows = saved_survival_rows(model, data, col_map, training_headers)?;
     let events = saved_event_codes(model, data, col_map, model.survival_cause_count.unwrap_or(1))?;
     let weights = saved_prior_weights(model, data, col_map)?;
-    let posterior = &HazardPosterior::of_saved(model, rows, &events, &weights)
-        .map_err(|reason| FitFailure::input(format!("survival posterior: {reason}")))?;
+    match mode {
+        SurvivalLikelihoodMode::Transformation | SurvivalLikelihoodMode::Weibull => {
+            let posterior = HazardPosterior::of_saved(model, rows, &events, &weights)
+                .map_err(|reason| FitFailure::input(format!("survival posterior: {reason}")))?;
+            sample_hazard(model, cfg, &posterior)
+        }
+        SurvivalLikelihoodMode::LocationScale => sample_likelihood(
+            model,
+            cfg,
+            "location-scale survival posterior",
+            SurvivalLocationScalePosterior::of_saved(
+                model,
+                rows,
+                events.mapv(f64::from),
+                weights,
+            ),
+            SurvivalLocationScalePosterior::log_density,
+        ),
+        SurvivalLikelihoodMode::Latent | SurvivalLikelihoodMode::LatentBinary => sample_likelihood(
+            model,
+            cfg,
+            "latent survival posterior",
+            LatentSurvivalPosterior::of_saved(model, rows, events, weights),
+            LatentSurvivalPosterior::log_density,
+        ),
+        SurvivalLikelihoodMode::MarginalSlope => sample_likelihood(
+            model,
+            cfg,
+            "survival marginal-slope posterior",
+            SurvivalMarginalSlopePosterior::of_saved(
+                model,
+                rows,
+                &events.mapv(f64::from),
+                &weights,
+            ),
+            SurvivalMarginalSlopePosterior::log_density,
+        ),
+    }
+}
+
+/// Draws of a Royston-Parmar or Weibull model, for all its event types together.
+///
+/// The fit holds every time coefficient of a Royston-Parmar model at or above zero, which keeps the
+/// cumulative hazard increasing between and beyond the observed times, and the chains reflect off
+/// that cone. They move where the log exposure of each hazard is linear.
+fn sample_hazard(
+    model: &SavedModel,
+    cfg: &SamplingConfig,
+    posterior: &HazardPosterior,
+) -> Result<PosteriorSamples, WorkflowError> {
+    let fit = fit_result_from_saved_model_for_prediction(model)?;
     let chain = || -> LogDensity<'_> {
         let mut workspace = posterior.workspace();
         Box::new(move |v, gradient| posterior.log_density(v, &mut workspace, gradient))
@@ -1515,11 +1452,13 @@ mod tests {
         let payload = fit_formula_to_payload(formula, &data, &config).expect("a fitted model");
         let model = SavedModel::from_payload(payload);
         let columns = data.column_map();
-        let posterior = survival_location_scale_posterior(
+        let values = data.values.view();
+        let headers = model.training_headers.as_ref();
+        let posterior = SurvivalLocationScalePosterior::of_saved(
             &model,
-            data.values.view(),
-            &columns,
-            model.training_headers.as_ref(),
+            saved_survival_rows(&model, values, &columns, headers).expect("the rows"),
+            values.column(columns["event"]).to_owned(),
+            Array1::ones(values.nrows()),
         )
         .expect("the density");
         let fit = fit_result_from_saved_model_for_prediction(&model).expect("saved fit");

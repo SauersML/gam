@@ -6,6 +6,7 @@ is reachable.
 """
 from __future__ import annotations
 
+import ast
 from pathlib import Path
 import re
 
@@ -74,6 +75,33 @@ def test_markdown_tables_are_well_formed(path):
             if _table_cell_count(row) != width:
                 problems.append(f"{row_number}: {_table_cell_count(row)} cells in a {width}-column table")
     assert not problems, f"{path.relative_to(ROOT)}:\n" + "\n".join(problems)
+
+
+def test_every_public_name_has_an_entry_in_the_reference():
+    """Those of the package itself, and of each submodule that the reference lists."""
+    page = (DOCS_DIR / "api-reference.md").read_text(encoding="utf-8")
+    entries = set(re.findall(r"^::: (\S+)", page, re.MULTILINE))
+    modules = re.findall(r"^\| `(gamfit\.\w+)` \|", page, re.MULTILINE)
+    assert len(modules) > 5, "the table of submodules is gone"
+    missing = []
+    for module in {"gamfit", *modules} - entries:
+        path = ROOT / module.replace(".", "/")
+        path = path / "__init__.py" if path.is_dir() else path.with_suffix(".py")
+        for node in ast.parse(path.read_text(encoding="utf-8")).body:
+            if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "__all__":
+                names = ast.literal_eval(node.value)
+                missing += [f"{module}.{name}" for name in names if f"{module}.{name}" not in entries]
+    assert sorted(missing) == ["gamfit.__version__"]
+
+
+def test_the_table_of_commands_is_complete():
+    source = (ROOT / "crates/gam-cli/src/main/cli_args.rs").read_text(encoding="utf-8")
+    commands = re.search(r"^pub(?:\(crate\))? enum Command \{\n(.*?)^\}", source, re.MULTILINE | re.DOTALL)
+    assert commands, "the command line has no enum Command"
+    names = re.findall(r"^    ([A-Z]\w+)\(", commands[1], re.MULTILINE)
+    page = (DOCS_DIR / "cli.md").read_text(encoding="utf-8")
+    listed = re.findall(r"^\| `gam ([a-z-]+)", page, re.MULTILINE)
+    assert sorted(listed) == sorted(re.sub(r"(?<!^)(?=[A-Z])", "-", name).lower() for name in names)
 
 
 def test_nav_and_index_reach_every_page():

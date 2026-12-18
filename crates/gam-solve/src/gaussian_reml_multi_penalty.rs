@@ -73,7 +73,7 @@ use gam_linalg::roundoff::{
 use gam_linalg::utils::validate_finite_symmetric_matrix;
 use gam_linalg::utils::frobenius_norm;
 use gam_math::roundoff::CompensatedSum;
-use gam_problem::{Derivative, OuterEval};
+use gam_problem::{Derivative, OuterEval, OuterEvalOrder};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 
 use crate::estimate::EstimationError;
@@ -147,10 +147,8 @@ pub struct GaussianRemlMultiPenaltyEvaluation {
     pub sigma2: f64,
     /// `log|XᵀX + S_λ|`, counted once (the criterion carries it `m` times).
     pub log_det_penalized_normal: f64,
-    pub log_det_penalized_normal_roundoff: f64,
     /// `log|S_λ|₊`, counted once.
     pub log_pseudo_det_penalty: f64,
-    pub log_pseudo_det_penalty_roundoff: f64,
     /// `τ_k = λ_k tr(K⁻¹S_k)`: the shrinkage penalty `k` exerts; `edf = p − Σ_k τ_k`.
     pub penalty_trace: Array1<f64>,
     /// `tr(K⁻¹XᵀX)`, shared by every column.
@@ -797,9 +795,7 @@ impl GaussianRemlMultiPenaltyProblem {
             dispersion_dof: nu,
             sigma2: residual / nu,
             log_det_penalized_normal: log_det_normal,
-            log_det_penalized_normal_roundoff: log_det_normal_roundoff,
             log_pseudo_det_penalty: log_pseudo_det,
-            log_pseudo_det_penalty_roundoff: log_pseudo_det_roundoff,
             penalty_trace,
             edf,
             edf_roundoff,
@@ -904,12 +900,7 @@ impl GaussianRemlMultiPenaltyProblem {
             .with_fallback_policy(FallbackPolicy::Disabled)
             .with_problem_size(observations, coefficients)
             .with_initial_rho(start_rho);
-        let mut objective = problem.build_objective(
-            self.clone(),
-            multi_penalty_cost,
-            multi_penalty_outer_eval,
-            None::<fn(&mut GaussianRemlMultiPenaltyProblem)>,
-        );
+        let mut objective = problem.objective(self.clone(), multi_penalty_outer_eval);
         let optimum = problem.run(&mut objective, "multi-penalty Gaussian REML")?;
         let evaluation = objective.state.evaluate(optimum.rho.view())?;
         let (coefficients, coefficients_roundoff) =
@@ -960,16 +951,10 @@ fn published_evaluation(
     Ok(evaluation)
 }
 
-fn multi_penalty_cost(
-    state: &mut GaussianRemlMultiPenaltyProblem,
-    rho: &Array1<f64>,
-) -> Result<f64, EstimationError> {
-    Ok(published_evaluation(state, rho)?.reml_score)
-}
-
 fn multi_penalty_outer_eval(
     state: &mut GaussianRemlMultiPenaltyProblem,
     rho: &Array1<f64>,
+    _: OuterEvalOrder,
 ) -> Result<OuterEval, EstimationError> {
     let evaluation = published_evaluation(state, rho)?;
     Ok(OuterEval {

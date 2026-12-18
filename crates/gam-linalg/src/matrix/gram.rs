@@ -253,20 +253,27 @@ pub(super) fn sparse_transpose_matvec(
     out.into()
 }
 
-/// `Xᵀ·diag(w)·X` of a sparse-stored design whose Gram matrix fills in, or `None`
-/// for one that is worth accumulating entry by entry.
+/// Whether a sparse-stored design holds so many entries that GEMM over its dense
+/// rows beats accumulating its products entry by entry.
 ///
-/// A radial basis stores a nonzero in nearly every column of every row, where
-/// GEMM over dense rows wins. A B-spline or banded basis keeps four to six per
-/// row, which costs about 25 times fewer multiply-adds than the dense product.
+/// A radial basis stores a nonzero in nearly every column of every row. A
+/// B-spline or banded basis keeps four to six per row, which costs about 25 times
+/// fewer multiply-adds than the dense product.
+pub(super) fn fills_in(x: &SparseDesignMatrix) -> bool {
+    let n = x.nrows();
+    n == 0 || 4 * (x.val().len() / n) >= x.ncols()
+}
+
+/// `Xᵀ·diag(w)·X` of a sparse-stored design that [`fills_in`], or `None` for one
+/// that is worth accumulating entry by entry.
+///
 /// The dense copy is kept while the process-wide memory governor admits it;
 /// otherwise its rows are formed a chunk at a time.
 pub(super) fn filled_sparse_gram(
     x: &SparseDesignMatrix,
     weights: &Array1<f64>,
 ) -> Option<Array2<f64>> {
-    let (n, p) = (x.nrows(), x.ncols());
-    if n > 0 && 4 * (x.val().len() / n) < p {
+    if !fills_in(x) {
         return None;
     }
     Some(match x.try_to_dense_arc("sparse design Gram") {

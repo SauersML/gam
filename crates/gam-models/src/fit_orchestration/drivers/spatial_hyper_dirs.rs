@@ -60,26 +60,19 @@ fn kernel_motion(
             let x = kernel_units(data, feature_cols, *input_scale, Some(&mut spec.length_scale))?;
             // The spec's transform is that of the smooth alone (gam#2760, #3001), so that a build
             // of the design can put it into the collection. The fitted coefficients live in the
-            // composition of both, which the metadata has. Where both are equally wide, nothing
-            // else notices the difference: a slope of −2.9e4 where +0.225 was right, and a line
-            // search that walked uphill for 50 attempts (#1379).
-            if let BasisMetadata::Matern { identifiability_transform: Some(transform), .. } =
-                &smooth.metadata
-            {
-                spec.identifiability =
-                    MaternIdentifiability::FrozenTransform { transform: transform.clone() };
+            // composition of both. Where both are equally wide, nothing else notices the
+            // difference: a slope of −2.9e4 where +0.225 was right, and a line search that walked
+            // uphill for 50 attempts (#1379).
+            if let Some(transform) = smooth.placed_chart() {
+                spec.identifiability = MaternIdentifiability::FrozenTransform { transform };
             }
             build_matern_basis_log_kappa_derivatives(x.view(), &spec, per_axis)?
         }
         SmoothBasisSpec::Duchon { feature_cols, spec, input_scale } => {
-            let BasisMetadata::Duchon {
-                centers,
-                identifiability_transform,
-                radial_reparam,
-                aniso_log_scales,
-                ..
-            } = &smooth.metadata
-            else {
+            let SmoothBasisSpec::Duchon { spec: built, .. } = &smooth.basis else {
+                return Ok(None);
+            };
+            let Some(centers) = built.center_strategy.centers() else {
                 return Ok(None);
             };
             let mut spec = spec.clone();
@@ -87,16 +80,16 @@ fn kernel_motion(
             // The radial basis is rotated as in the design (#1355), and the contrasts of the axes
             // are the centered ones it was built with.
             if spec.radial_reparam.is_none() {
-                spec.radial_reparam = radial_reparam.clone();
+                spec.radial_reparam.clone_from(&built.radial_reparam);
             }
-            if per_axis && let Some(contrasts) = aniso_log_scales {
-                spec.aniso_log_scales = Some(contrasts.clone());
+            if per_axis && built.aniso_log_scales.is_some() {
+                spec.aniso_log_scales.clone_from(&built.aniso_log_scales);
             }
             build_duchon_basis_log_kappa_derivatives(
                 x.view(),
                 &spec,
                 centers.view(),
-                identifiability_transform.as_ref(),
+                smooth.placed_chart().as_ref(),
                 per_axis,
             )?
         }
@@ -189,11 +182,15 @@ fn try_build_spatial_log_kappa_hyper_dirs(
     let (width, coordinates) = (design.design.ncols(), designs.len());
     let mut directions = Vec::with_capacity(coordinates);
     for MovingPenalties { places, columns, derivatives, mixed } in penalties {
-        let moved = move |blocks: Vec<PenaltyPsiDerivative>| {
+        let moved = move |blocks: Vec<PenaltyPsiDerivative>| -> Vec<PenaltyDerivativeComponent> {
             let embedded = blocks
                 .into_iter()
                 .map(|block| HyperPenaltyDerivative::from_embedded(block, columns.clone(), width));
-            places.clone().zip(embedded).collect::<Vec<_>>()
+            places
+                .clone()
+                .zip(embedded)
+                .map(|(penalty_index, matrix)| PenaltyDerivativeComponent { penalty_index, matrix })
+                .collect()
         };
         let (first_axis, axes) = (directions.len(), derivatives.len());
         for (axis, [first, second]) in derivatives.into_iter().enumerate() {
@@ -211,57 +208,29 @@ fn try_build_spatial_log_kappa_hyper_dirs(
                 (other.group == own.group)
                     .then(|| moved_design(PsiDerivative::Second(own.axis, other.axis)))
             };
-            let mut penalties_second = vec![None; coordinates];
-            penalties_second[first_axis + axis] = Some(moved(second));
-            let mut direction = DirectionalHyperParam::new_compact(
-                moved_design(PsiDerivative::First(own.axis)),
-                moved(first),
-                Some(designs.iter().map(with_design).collect()),
-                Some(penalties_second),
-            )?;
-            if let Some(mixed) = mixed.clone() {
-                let moved = moved.clone();
-                let with_another = move |place: usize| -> Result<
-                    Option<Vec<PenaltyDerivativeComponent>>,
-                    EstimationError,
-                > {
-                    let other = (0..axes).find(|other| first_axis + other == place);
-                    let Some(other) = other.filter(|&other| other != axis) else {
-                        return Ok(None);
-                    };
-                    let blocks = mixed(axis.min(other), axis.max(other))?;
-                    let components = moved(blocks).into_iter().map(|(penalty_index, matrix)| {
-                        PenaltyDerivativeComponent { penalty_index, matrix }
-                    });
-                    Ok(Some(components.collect()))
-                };
-                direction = direction.with_penaltysecond_component_provider(Arc::new(with_another));
-            }
-            directions.push(direction);
+            let (own_second, mixed, moved_also) = (moved(second), mixed.clone(), moved.clone());
+            let penalties_second = move |place: usize| -> Result<
+                Vec<PenaltyDerivativeComponent>,
+                EstimationError,
+            > {
+                let other = (0..axes).find(|other| first_axis + other == place);
+                match (other, mixed.as_ref()) {
+                    (Some(other), _) if other == axis => Ok(own_second.clone()),
+                    (Some(other), Some(mixed)) => {
+                        Ok(moved_also(mixed(axis.min(other), axis.max(other))?))
+                    }
+                    _ => Ok(Vec::new()),
+                }
+            };
+            directions.push(DirectionalHyperParam {
+                design: moved_design(PsiDerivative::First(own.axis)),
+                penalties: moved(first),
+                design_second: designs.iter().map(with_design).collect(),
+                penalties_second: Arc::new(penalties_second),
+            });
         }
     }
     Ok(Some(directions))
-}
-
-/// Compute `dims_per_term` for a list of spatial term indices.
-///
-/// Returns a vector where entry i is the number of stored ψ values for
-/// spatial term i: `d` for terms that enroll per-axis anisotropy in the
-/// REML joint vector (`spatial_term_uses_per_axis_psi`), `1` otherwise.
-pub(crate) fn spatial_dims_per_term(
-    resolvedspec: &TermCollectionSpec,
-    spatial_terms: &[usize],
-) -> Vec<usize> {
-    spatial_terms
-        .iter()
-        .map(|&term_idx| {
-            if spatial_term_uses_per_axis_psi(resolvedspec, term_idx) {
-                get_spatial_feature_dim(resolvedspec, term_idx).unwrap_or(1)
-            } else {
-                1
-            }
-        })
-        .collect()
 }
 
 /// Check whether any spatial terms enroll per-axis anisotropic ψ in the joint

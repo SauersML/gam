@@ -92,18 +92,13 @@ pub struct BasisAdequacyRow {
     /// never shrunk, so `basis_dim − nullspace_dim` is the penalizable capacity
     /// and the part of `k'` that EDF saturation is actually about.
     pub nullspace_dim: usize,
-    /// The term's effective degrees of freedom — the influence-matrix trace over
-    /// its coefficient block, the same number `summary().smooth_terms` reports.
+    /// The effective degrees of freedom of the term, the trace of the influence matrix over its
+    /// coefficients, as `summary().smooth_terms` gives it. `None` when the term has no penalty block
+    /// whose trace could be taken.
     ///
-    /// Carried HERE, beside `basis_dim` and `nullspace_dim`, because the three
-    /// only mean anything together. The natural reading of a summary table is
-    /// `edf` against `basis_dim`, and on a 16-D radial smooth that reads 20.9 of
-    /// 24 — 87%, "saturated" — while the PENALIZED part is 3.9 of a capacity of
-    /// 7. The null space is `d + 1` columns that are unpenalized and therefore
-    /// always fully used; comparing against `basis_dim` counts them as evidence
-    /// of saturation when they are evidence of nothing (#2774).
-    ///
-    /// `None` when the term owns no penalty block whose EDF could be traced.
+    /// To be read with both `basis_dim` and `nullspace_dim`: the null space is unpenalized and always
+    /// used in full. A 16-D radial smooth with 20.9 of 24 looks saturated, while its penalized part
+    /// is 3.9 of 7 (#2774).
     pub edf: Option<f64>,
     /// Realized column width of the higher-resolution alternative the residuals
     /// were tested against (equal to its center count — the spec-chart builder's
@@ -131,12 +126,9 @@ impl BasisAdequacyRow {
     }
 }
 
-/// Resolution multiple the enrichment aims for, relative to the term's realized
-/// width. The alternative has to be a genuinely finer representation of the same
-/// covariates; 4× is the smallest multiple that showed usable power on the #2774
-/// fixture (a 2× enrichment of a 24-column 16-D Duchon reads p ≈ 2e-3 where 4×
-/// reads p ≈ 1e-8), and larger multiples buy little because the reference d.f.
-/// grows with them.
+/// How many times wider than the term's basis the alternative is. 4 is the smallest multiple with
+/// power on the case of #2774, a 16-D Duchon with 24 columns: `p ≈ 1e-8`, against `2e-3` for 2. More
+/// gains little, because the reference degrees of freedom grow with it.
 const ENRICHMENT_WIDTH_MULTIPLE: usize = 4;
 
 /// Floor on the enrichment width. Below ~32 directions the χ² reference is
@@ -284,14 +276,9 @@ fn select_rows(values: ArrayView1<'_, f64>, rows: &[usize]) -> Array1<f64> {
     Array1::from_iter(rows.iter().map(|&row| values[row]))
 }
 
-/// Standardized copy of the term's structural covariate columns.
-///
-/// Per-axis standardization is what makes ONE isotropic radial enrichment a
-/// sensible alternative for every smooth kind: it removes the units and the
-/// relative scales of the covariates, which the fitted term already handles its
-/// own way (an input scale, per-axis anisotropy, a tensor product's marginals).
-/// Constant columns carry no information and are dropped rather than producing a
-/// zero-variance kernel axis.
+/// The term's own covariate columns, each standardized, without the constant ones. That takes away
+/// their units and relative scales, which every kind of smooth treats in its own way, so that one
+/// isotropic radial alternative serves them all.
 fn standardized_covariates(
     data: ArrayView2<'_, f64>,
     feature_cols: &[usize],
@@ -343,26 +330,18 @@ fn standardized_covariates(
     Some(out)
 }
 
-/// The reference high-resolution alternative for a smooth over `covariates`.
+/// The alternative that a smooth over `covariates` is tested against: a Duchon kernel at `centers`
+/// centers of equal mass, with the order and power that a formula takes in that dimension.
 ///
-/// A Duchon kernel at `centers` equal-mass centers, at the same
-/// `(nullspace_order, power)` the formula front end resolves by default for that
-/// dimension. Deliberately NOT the term's own basis kind rebuilt at a larger
-/// `k`: the question a basis-adequacy check should answer is "is there ANY
-/// smooth structure in these covariates the fit cannot represent", and a smooth
-/// whose *kind* is wrong for the data (an isotropic Matérn with a badly-learned
-/// range, say) would be invisible to an enrichment drawn from that same wrong
-/// kind. Building one canonical alternative also means every term type — 1-D
-/// spline, tensor product, radial, manifold — is tested by the same object with
-/// the same null, instead of by a per-kind rebuild whose calibration would have
-/// to be established separately for each.
+/// It is deliberately not the term's own kind of basis with more columns. The question is whether the
+/// covariates carry any smooth structure that the fit can't represent, and a kind that is wrong for
+/// the data would not show it. It also gives every kind of term one test with one null distribution.
 ///
-/// The basis depends on its centers alone: a data-metric chart would make the
-/// enrichment's dimension depend on the rows it is evaluated at, and the
-/// reference d.f. of a test may not depend on that.
+/// The basis depends on its centers alone. A chart fitted to the data would make its dimension, and
+/// with it the degrees of freedom of the test, depend on the rows it is evaluated at.
 ///
-/// With no more centers than the constant and the linear functions there is no such spline.
-/// The smooths under test have those functions already.
+/// `None` with no more centers than the constant and the linear functions, which the smooths under
+/// test have already.
 fn radial_enrichment(covariates: ArrayView2<'_, f64>, centers: usize) -> Option<Array2<f64>> {
     let dimension = covariates.ncols();
     if dimension == 0 || centers < dimension + 2 {
@@ -734,17 +713,12 @@ pub fn basis_adequacy_report(
         .collect()
 }
 
-/// Family-wise level at which a fit-time note is raised.
+/// The family-wise level at which a fit notes that a basis is too small, Bonferroni-corrected over
+/// its smooth terms.
 ///
-/// A per-term 0.1% Bonferroni-corrected over the model's smooth terms. The
-/// threshold is stringent on purpose: this note fires on the ordinary fit path
-/// for every model, so its false-alarm rate is a property of the whole engine's
-/// output, not of one report a user asked for. Measured on the #2774 fixture at
-/// the small (`n = 3000`) tier, a correctly specified 16-D Duchon fit clears
-/// `p < 0.001` in 0 of 20 replicates while the underfitted one trips it in 18 of
-/// 20 — so the corrected level keeps the note essentially silent on adequate
-/// fits without giving up the detection it exists for. Callers wanting the
-/// ordinary 5% read `p_value` themselves.
+/// It is strict because every ordinary fit is tested. With `n = 3000` on the case of #2774 a correct
+/// 16-D Duchon fit has `p < 0.001` in 0 of 20 replicates and an underfitted one in 18. Who wants the
+/// usual 5 % reads `p_value`.
 pub const BASIS_ADEQUACY_NOTE_LEVEL: f64 = 1.0e-3;
 
 /// The rows whose lack-of-fit test rejects basis adequacy at the family-wise

@@ -229,28 +229,16 @@ pub(crate) fn structural_time_coefficient_lower_bounds(
     }
 
     const DERIVATIVE_TOL: f64 = 1e-12;
-    // A time column is a monotone I-spline SHAPE column — bounded `β ≥ 0`, the
-    // exact domain-wide monotonicity certificate — iff it either VARIES IN VALUE
-    // across the observed entry∪exit domain OR has POSITIVE DERIVATIVE SUPPORT at
-    // some training row. The unique column that satisfies NEITHER is the free
-    // level/intercept column (value-constant everywhere AND derivative ≡ 0),
-    // whose coefficient is the any-sign baseline level; it stays `NEG_INFINITY`.
+    // A column is a monotone I-spline shape, bounded `β ≥ 0`, if it varies in value over the observed
+    // entries and exits or has a positive derivative at a training row. Only the level column does
+    // neither, and its coefficient may have any sign.
     //
-    // The value clause is what closes the #2332 gap: a genuine tail I-spline
-    // column whose M-spline derivative support sits beyond the largest training
-    // exit time is ≈0 at every training row (so the old derivative-only clause
-    // missed it) yet still varies in value — which is EXACTLY why `keep_cols`
-    // retained it (`ispline_columns_varying_on` in `construction.rs`, the same
-    // geometric criterion applied here at the point of use). The derivative
-    // clause is retained so a minimal warp column that carries derivative
-    // structure without a materialized value spread (e.g. an anchor-centered
-    // `log t` stand-in whose exit value design is 0 but whose derivative is
-    // active) is still correctly bound. The two clauses are a strict SUPERSET of
-    // the old derivative-only rule, so no already-bound column ever loses its
-    // constraint.
-    // Diagnostics only: nonzero entries at or below the derivative-activity
-    // tolerance above are reported as "sub-tolerance nonzeros" to explain a
-    // missing structural lower bound. An exact zero is a hard zero, not round-off.
+    // Each clause binds columns that the other misses. An I-spline whose derivative support lies beyond
+    // the largest training exit has a derivative of about 0 at every row and still varies in value, which
+    // is why `ispline_columns_varying_on` kept it (#2332). A `log t` centred at its anchor can have an
+    // exit value of 0 and an active derivative.
+    //
+    // Nonzero derivatives of at most `DERIVATIVE_TOL` are only counted, to explain a missing bound.
 
     let mut lower_bounds = Array1::from_elem(p, f64::NEG_INFINITY);
     let mut has_shape_column = false;
@@ -277,16 +265,8 @@ pub(crate) fn structural_time_coefficient_lower_bounds(
     let mut col_maxes: Vec<(usize, f64)> = Vec::new();
     let mut total_subtol_nonzeros = 0_usize;
     for col in 0..p {
-        // Derivative pass: (1) integrity — the M-spline derivative basis must be
-        // finite and NON-NEGATIVE at every training row (a monotone I-spline's
-        // derivative is an M-spline, ≥ 0 everywhere); (2) `has_positive_support`,
-        // one half of the OR sign-cone decision below. On its own the derivative
-        // pass is INSUFFICIENT to classify: a genuine tail shape column whose
-        // M-spline support sits beyond the largest training exit time is ≈0 at
-        // every training row yet still varies in value, so the value pass below is
-        // what actually catches it (#2332). Bounding by derivative activity alone
-        // left it unconstrained and the penalized fit drove it negative, producing
-        // a non-monotone warp at prediction horizons in that column's support.
+        // The derivative of a monotone I-spline is an M-spline, so it must be finite and not negative at
+        // every training row. A positive entry is the second clause of the rule above.
         let column = design_derivative_exit.extract_column(col);
         if column.len() != nrows {
             return Err(SurvivalLocationScaleError::DimensionMismatch { reason: format!(
@@ -360,37 +340,14 @@ pub(crate) fn structural_time_coefficient_lower_bounds(
     }
 
     if !has_shape_column {
-        // No value-varying (monotone I-spline) shape column on this candidate's
-        // time design.
+        // No column has a shape to bound. Two cases come here:
         //
-        // Two distinct regimes reach this branch and only one of them is
-        // surprising:
+        // * Without a time basis the baseline and the time wiggle carry all of time. The wiggle's tail
+        //   columns are exactly zero in this design, so there is nothing to bound.
+        // * A time basis that was meant to span the exits came out with derivatives of at most
+        //   `DERIVATIVE_TOL`, which points at a fault in how it was built.
         //
-        // 1. `learn_timewiggle = true` (the large-scale survival
-        //    marginal-slope path). `main.rs:3846` deliberately routes to
-        //    `SurvivalTimeBasisConfig::None`, which produces an `(n, 0)`
-        //    empty time-basis: the parametric baseline plus the timewiggle
-        //    block carry the entire time structure, and the exit-time
-        //    derivative information lives in `derivative_offset_exit`,
-        //    not in any basis column. `prepare_survival_time_stack` then
-        //    appends `tw.ncols` **exactly zero** tail columns to keep
-        //    shapes aligned with the timewiggle-extended coefficient
-        //    vector. Those tail zeros are value-constant (all zero) and carry
-        //    no shape signal, there is nothing to constrain with a structural
-        //    lower-bound ridge, and the right answer is `Ok(None)`.
-        //
-        // 2. `--time-basis ispline` without timewiggle. Here
-        //    the basis was *intended* to span exit-time variation; a
-        //    degenerate build that produces only sub-tolerance entries
-        //    points at a real numerical bug upstream (knot inference,
-        //    cell-moment construction, derivative formula, etc.).
-        //
-        // The two regimes differentiate by whether the design has any
-        // derivative entry that is nonzero but stays at or below
-        // `DERIVATIVE_TOL`. Regime 1 leaves the tail columns at exact
-        // zero; regime 2 leaves residual
-        // float-scale entries from the upstream basis builder. We log
-        // warn-level only in the surprising regime.
+        // Only the second leaves nonzero entries, so only the second is logged.
         if total_subtol_nonzeros > 0 {
             log::debug!(
                 "structural time coefficient bounds: no value-varying shape column on this candidate's time design ({} rows × {} cols, sub-tolerance derivative nonzero entries (0 < |v| ≤ {:.0e}): {}, max(|.|) of the columns carrying them: {:?}); skipping the structural lower-bound ridge — fit may converge to a non-monotone-in-time hazard",
@@ -503,29 +460,16 @@ pub fn project_onto_linear_constraints(
         })
 }
 
-/// The ONE round-off allowance every post-update feasibility check in this
-/// family uses, given the scale of the quantity being thresholded.
+/// The round-off that this family's feasibility checks after an update allow, for a quantity of size
+/// `scale`.
 ///
-/// A post-update sanity check must accept any β the DOWNSTREAM consumer gates
-/// (`check_linear_feasibility` / `project_onto_linear_constraints`, both at
-/// [`MONOTONE_CONE_FEASIBILITY_GATE_TOL`]) already certify as feasible, or it
-/// hard-errors a round-off-feasible iterate the rest of the pipeline treats as
-/// feasible (#1569: the survival-LS final-refit cone-projected β at slack
-/// ~-6.6e-9). So the relative allowance
-/// [`CONSTRAINT_NONNEGATIVITY_REL_TOL`]·scale is FLOORED at that gate.
+/// `check_linear_feasibility` and `project_onto_linear_constraints` certify β to
+/// [`MONOTONE_CONE_FEASIBILITY_GATE_TOL`]. A tighter check here would refuse an iterate that they accept
+/// (#1569, #2722), so the relative allowance [`CONSTRAINT_NONNEGATIVITY_REL_TOL`]`·scale` never falls
+/// below that gate.
 ///
-/// This exists as a function rather than as an expression repeated at each call
-/// site because #1569 was landed on the time block's
-/// [`validate_linear_constraints`] alone while the link-wiggle arm of
-/// `post_update_block_beta` — the other half of the same `if`/`else if` — kept
-/// rejecting at the unfloored `1e-10`, two orders TIGHTER than the gate its own
-/// consumers certify to (#2722). Both arms now derive the tolerance here, so
-/// the asymmetry cannot be reintroduced by editing one of them.
-///
-/// `scale` is the caller's problem scale (a constraint row's magnitude, or the
-/// coefficient's own magnitude for the identity-row nonnegativity cone); it is
-/// floored at 1 so the allowance is never SMALLER than the absolute gate for a
-/// vanishing scale.
+/// `scale` is the size of the constraint row, or of the coefficient itself for the cone `β ≥ 0`. It
+/// counts as at least 1.
 #[inline]
 pub(crate) fn roundoff_feasible_slack_tol(scale: f64) -> f64 {
     (CONSTRAINT_NONNEGATIVITY_REL_TOL * scale.max(1.0)).max(MONOTONE_CONE_FEASIBILITY_GATE_TOL)
@@ -566,8 +510,7 @@ pub(crate) fn validate_linear_constraints(
             .map(|(a, b)| (a * b).abs())
             .sum::<f64>()
             .max(constraints.b[row].abs());
-        // #1569's floored allowance, derived in ONE place shared with the
-        // link-wiggle arm of `post_update_block_beta` (#2722).
+        // The link wiggle's check allows the same (#2722).
         let tol = roundoff_feasible_slack_tol(scale);
         if slack < -tol && (worst_row.is_none() || slack < worst_slack) {
             worst_row = Some(row);
@@ -601,40 +544,17 @@ pub(crate) fn log_time_rides_the_location(
     constant_scale && protected_timewiggle_cols == 0 && time_ncols > 0
 }
 
-/// Whether this fit is the reduced, fully PARAMETRIC constant-scale AFT regime,
-/// in which the location and scale carry no genuine smoothing — only (at most)
-/// full-rank parametric shrinkage ridges (`nullspace_dim == 0`, e.g. the
-/// linear-term `LinearTermRidge` gam places on a non-intercept covariate such as
-/// `age` in `Surv(time,event) ~ age`) — and so must be fit as a plain
-/// few-parameter AFT MLE (loglogistic / lognormal), exactly like
-/// `survreg`/`lifelines` (issue #736/#735/#721).
+/// Whether nothing in the model is smoothed, so that it is the parametric AFT of `survreg` and
+/// `lifelines` and is fitted as one (#721, #735, #736).
 ///
-/// The conditions are:
-///   * the time block has no smoothing parameter (`k_time == 0`);
-///   * there is no link-wiggle and no monotone time-wiggle;
-///   * every threshold and every log-σ penalty is a full-rank parametric ridge
-///     (`nullspace_dim == 0`) — NEVER a wiggliness/smoothing penalty, whose
-///     structural null space (the unpenalized polynomial/affine subspace) is
-///     always nonzero.
+/// That needs a time block without smoothing parameters, no link wiggle, no time wiggle, and only
+/// full-rank ridges (`nullspace_dim == 0`) on the location and on log σ, such as the `LinearTermRidge`
+/// of a linear covariate. A smoothing penalty always leaves a null space, so a smooth never matches.
 ///
-/// In this regime those parametric ridges are dropped from BOTH the inner
-/// prepared model and the outer ρ layout (mirroring how the reduced time block
-/// drops its projected-to-zero penalties): the affine time-warp plus the
-/// location intercept already identify the location/scale, the ridge has no
-/// smoothing parameter worth a vacuous outer ρ coordinate (its default λ would
-/// merely bias the parametric coefficient away from the `survreg`/`lifelines`
-/// MLE), so the fit becomes an unpenalized direct parametric-AFT Newton MLE
-/// (`fit_parametric_aft_direct_mle`) with zero outer coordinates — converging in
-/// milliseconds instead of stalling the coupled exact-joint REML optimizer on a
-/// flat, vacuous ρ surface.
-///
-/// Certification is conservative: if either block's `nullspace_dims` metadata is
-/// absent or length-mismatched (so a null space cannot be certified zero) the
-/// regime is NOT recognized and the fit stays on the full coupled path. A
-/// genuinely flexible fit (smooth mean `~ s(z)`, smooth scale
-/// `noise_formula = s(...)`, a link-wiggle, an active timewiggle, or a varying
-/// scale) carries a wiggliness penalty with `nullspace_dim > 0` or a surviving
-/// time ρ, so it never matches here.
+/// These ridges are then dropped from the prepared model and from the layout of ρ. Location and scale
+/// are identified without them, and their default λ would only pull the coefficients away from the
+/// maximum of the likelihood, while an outer search over their ρ stalls on a flat surface. With no ρ
+/// left, `fit_parametric_aft_direct_mle` does the whole fit by Newton steps.
 pub(crate) fn survival_reduced_parametric_aft_regime(
     k_time: usize,
     protected_timewiggle_cols: usize,
@@ -651,11 +571,9 @@ pub(crate) fn survival_reduced_parametric_aft_regime(
         && block_penalties_all_parametric_ridges(log_sigma_nullspace_dims, log_sigma_npenalties)
 }
 
-/// True iff a block's `npenalties` penalties are all full-rank parametric ridges
-/// — every certified structural null-space dimension is zero. A block with no
-/// penalties trivially passes. When the `nullspace_dims` metadata is absent or
-/// length-mismatched the null space cannot be certified, so this conservatively
-/// returns `false` (treat as potentially smoothing).
+/// Whether each of a block's penalties is certified to have no null space. A block without penalties
+/// passes. `nullspace_dims` that are missing or do not match the penalties certify nothing, so the
+/// block counts as smoothed.
 pub(crate) fn block_penalties_all_parametric_ridges(
     nullspace_dims: &[usize],
     npenalties: usize,
@@ -712,17 +630,11 @@ pub(crate) fn prepare_identified_time_block(
         "structural time block requires derivative offsets to encode the derivative guard and a non-negative derivative basis"
             .to_string()
     })?;
-    // The coordinate cone is this block's whole constraint set, declared once.
-    // Every training row's derivative guard `D_i β + o_i ≥ guard` already holds
-    // on it. The I-spline derivative design is non-negative entrywise (the
-    // builder zeroes round-off negatives and refuses the rest). Every column
-    // that carries it is bounded `β_k ≥ 0` above, and the offsets encode the
-    // guard, so on the cone `D_i β + o_i ≥ o_i ≥ guard`. Declaring those `n`
-    // rows as well wrote the same set with `p + n` rows (gam#3037). Where one
-    // bound (`o_i = guard` under the default linear baseline), the cone rows on
-    // `supp(D_i)` bound with it, so the active normals were dependent and LICQ
-    // failed at that vertex, and the constrained Laplace normalizer priced all
-    // `p + n` rows.
+    // The cone is the block's whole constraint set. On it every row's derivative guard
+    // `D_i β + o_i ≥ guard` holds already: `D_i ≥ 0` entrywise (the builder zeroes round-off below 0 and
+    // refuses the rest), every column that carries it has `β_k ≥ 0`, and `o_i ≥ guard`. With those rows
+    // declared as well, the active normals were dependent wherever a guard row bound, and the
+    // constrained Laplace normalizer priced all `p + n` rows (#3037).
     let linear_constraints = lower_bound_constraints(&coefficient_lower_bounds);
     let initial_beta = match (linear_constraints.as_ref(), input.initial_beta.as_ref()) {
         (Some(constraints), Some(beta0)) => {

@@ -35,11 +35,7 @@ fn spec(kappa: f64, length_scale: f64) -> ConstantCurvatureBasisSpec {
 /// The transform, the design and the penalty.
 fn build(spec: &ConstantCurvatureBasisSpec) -> (Array2<f64>, Array2<f64>, Array2<f64>) {
     let built = build_constant_curvature_basis(rows().view(), spec).expect("a basis");
-    let BasisMetadata::ConstantCurvature { constraint_transform: Some(transform), .. } =
-        built.metadata
-    else {
-        panic!("the metadata of another basis");
-    };
+    let transform = built.spec.identifiability.chart().expect("a built smooth has a chart").clone();
     let [penalty] = built.active_penalties.as_slice() else {
         panic!("{} penalties", built.active_penalties.len());
     };

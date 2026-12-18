@@ -37,6 +37,13 @@ pub enum Line {
         scale: f64,
         reach: [f64; 2],
     },
+    /// All of ℝ through two `places` in ascending order, around which the density is about as wide
+    /// as `widths`: `Σ_k asinh((x − x_k)/(8w_k)) = 3t/32`. At a place, equal steps are three
+    /// quarters of its width, where a sum over a normal density is good to 1e-15 and that over every
+    /// second point to 1e-3. Away from both they grow with the distance, so places of very different
+    /// widths, or widths stated too small, cost points only by the logarithm of the factor. The sum
+    /// covers both places.
+    Between { places: [f64; 2], widths: [f64; 2] },
     /// `[0, ∞)`, as `x = scale·exp(t − e^{−t})`. The density may have any slope at 0.
     Half { scale: f64 },
 }
@@ -46,6 +53,17 @@ impl Line {
     fn place(self, t: f64) -> (f64, f64) {
         match self {
             Self::Whole { centre, scale, .. } => (centre + scale * t, scale.ln()),
+            Self::Between { places: [first, second], widths } => {
+                let [near, far] = widths.map(|width| 8.0 * width);
+                // With `u = e^α` for the first of the two terms `α`, and `s = 3t/32` their sum:
+                // `(a + b·e^{−s})u² − 2(x₂ − x₁)u − (a + b·e^{s}) = 0`.
+                let along = (0.09375 * t).exp();
+                let (apart, left) = (second - first, near + far / along);
+                let u = (apart + (apart * apart + left * (near + far * along)).sqrt()) / left;
+                let away = 0.5 * near * (u - u.recip());
+                let density = near.hypot(away).recip() + far.hypot(away - apart).recip();
+                (first + away, (0.09375 / density).ln())
+            }
             Self::Half { scale } => {
                 let decay = (-t).exp();
                 (scale * (t - decay).exp(), scale.ln() + t - decay + decay.ln_1p())
@@ -58,6 +76,8 @@ impl Line {
         match self {
             Self::Whole { reach, .. } if side > 0 => place <= reach[1],
             Self::Whole { reach, .. } => place >= reach[0],
+            Self::Between { places, .. } if side > 0 => place <= places[1],
+            Self::Between { places, .. } => place >= places[0],
             Self::Half { .. } => false,
         }
     }

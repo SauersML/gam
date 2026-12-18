@@ -165,7 +165,7 @@ enum Factored<'f> {
 impl<'f> ModeFactors<'f> {
     pub(super) fn at(fit: &AcceptedFit<'f, '_>, dense: bool) -> Result<Self, EstimationError> {
         let bound = fit.nearest.is_some_and(|nearest| nearest.active.nrows() > 0);
-        let (factored, edf) = match &fit.pirls.stabilizedhessian_transformed {
+        let (factored, edf) = match &fit.pirls.penalized_hessian_transformed {
             SymmetricMatrix::Sparse(sparse) if !(dense || bound) => {
                 let factor = SparseFactor::of(fit)?;
                 let edf = degrees_of_freedom_by_solves(fit, &factor, sparse)?;
@@ -219,9 +219,7 @@ impl FittedDispersion {
         weighted_rss: f64,
         residual_df: f64,
     ) -> Result<Self, EstimationError> {
-        let scale = likelihood
-            .resolved_scale()
-            .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
+        let scale = likelihood.resolved_scale()?;
         let profiled = matches!(scale, gam_problem::ResolvedLikelihoodScale::ProfiledGaussian);
         let deviation = if profiled {
             let variance = weighted_rss / residual_df;
@@ -237,9 +235,7 @@ impl FittedDispersion {
         };
         let response = dispersion_from_likelihood(likelihood, deviation)?;
         let deviation = response.phi().sqrt();
-        let covariance_scale = likelihood
-            .coefficient_covariance_scale(deviation * deviation)
-            .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
+        let covariance_scale = likelihood.coefficient_covariance_scale(deviation * deviation)?;
         let is_zero = profiled && response.is_zero_estimate();
         if !covariance_scale.is_finite() || (covariance_scale > 0.0) == is_zero {
             crate::bail_invalid_estim!(

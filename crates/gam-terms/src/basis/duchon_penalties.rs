@@ -1,16 +1,5 @@
 use super::*;
 
-/// The ridge on the slopes in the bending penalty of a Duchon spline, as a part of the mean
-/// diagonal of the curvature.
-///
-/// The slopes have a penalty of their own that REML can take to 0. After the spline is made
-/// orthogonal to other terms a slope can be a copy of their columns, and without any penalty the
-/// fit would then be singular.
-///
-/// It is relative because a curvature on few centers or a small support is small. Under a fixed
-/// ridge the slopes would count as charged there, and the spline would lose its trend (gam#880).
-pub(crate) const DUCHON_AFFINE_NATIVE_RIDGE_REL: f64 = 1.490_116_119_384_765_6e-8;
-
 /// The null space and the power of a Duchon spline of `d` variables for which nobody gives a power:
 /// lines and `s = (d − 1)/2`. With `m = p + s = 2 + (d−1)/2` the kernel `r^{2m−d}` is `r³` for
 /// every `d`, and never has a logarithm.
@@ -96,10 +85,11 @@ pub(crate) fn duchon_curvature_factor(
 /// The free functions of the curvature of a Duchon spline, in the coefficients of its penalties
 /// (#2445).
 ///
-/// The curvature is 0 on all of the polynomials, by theory. The matrix can't say so, as it has the
-/// ridge on the slopes (gam#880, #1816). In the coefficients `(kernel | polynomials)` these are the
-/// last `poly_cols`. After a transform `T` they are the null space of the rows of `T` for the
-/// kernel, whose rank is clear, as `T` is orthonormal.
+/// The curvature is 0 on all of the polynomials, by theory. A rank would have to find that among
+/// eigenvalues that are lifted only just above rounding ([`duchon_range_floor`]). In the
+/// coefficients `(kernel | polynomials)` these are the last `poly_cols`. After a transform
+/// `T` they are the null space of the rows of `T` for the kernel, whose rank is clear, as `T` is
+/// orthonormal.
 ///
 /// The constant belongs to it too. `T` takes it out where there is an intercept, and the slopes
 /// alone would in general have nothing in common with `T`.
@@ -163,30 +153,20 @@ impl<'a> NativePenaltyChart<'a> {
         self.z.ncols() + 1..self.columns()
     }
 
-    /// The penalty with this curvature on the kernel columns and `ridge` on the slopes.
-    fn primary(&self, curvature: &Array2<f64>, ridge: f64) -> Array2<f64> {
+    /// The penalty with this curvature on the kernel columns. It leaves the polynomials free.
+    fn primary(&self, curvature: &Array2<f64>) -> Array2<f64> {
         let (kernel, columns) = (self.z.ncols(), self.columns());
         let mut penalty = Array2::<f64>::zeros((columns, columns));
         penalty.slice_mut(s![..kernel, ..kernel]).assign(curvature);
-        for slope in self.slopes() {
-            penalty[[slope, slope]] = ridge;
-        }
         project_penalty_matrix(&penalty, self.identifiability)
     }
 
-    /// [`Self::primary`] with the curvature `AᵀA` of the factor `A`.
-    ///
-    /// The polynomials are declared free. The rank of a matrix that holds the ridge on the slopes
-    /// cannot say so, and the ridge of the null space is rebuilt on this frame (#2445).
+    /// [`Self::primary`] with the curvature `AᵀA` of the factor `A`. The polynomials are declared
+    /// free, and the ridge of the null space is rebuilt on this frame (#2445).
     fn primary_of_factor(&self, curvature: &Array2<f64>) -> Result<PenaltyCandidate, BasisError> {
         let (modes, kernel) = curvature.dim();
-        let slopes = self.slopes();
-        let mut factor = Array2::<f64>::zeros((modes + slopes.len(), self.columns()));
-        factor.slice_mut(s![..modes, ..kernel]).assign(curvature);
-        let size = curvature.iter().map(|a| a * a).sum::<f64>() / kernel.max(1) as f64;
-        for (row, slope) in slopes.enumerate() {
-            factor[[modes + row, slope]] = affine_ridge(size).sqrt();
-        }
+        let mut factor = Array2::<f64>::zeros((modes, self.columns()));
+        factor.slice_mut(s![.., ..kernel]).assign(curvature);
         let mut primary = self.penalty_of_factor(factor, PenaltySource::Primary)?;
         primary.matrix = primary.matrix.with_structural_null_frame(
             duchon_structural_trend_null_frame(kernel, self.columns(), self.identifiability)?,
@@ -221,16 +201,6 @@ impl<'a> NativePenaltyChart<'a> {
         let quadratic = ConstructiveQuadratic::from_energy_factor(factor, "Duchon penalty")?;
         normalize_constructive_penalty_candidate(quadratic, source)
     }
-}
-
-fn mean_diagonal(matrix: &Array2<f64>) -> f64 {
-    matrix.diag().mean().unwrap_or(0.0)
-}
-
-/// [`DUCHON_AFFINE_NATIVE_RIDGE_REL`] relative to `size`, the mean diagonal of the curvature. A
-/// curvature of zero has no size, and the slopes still need a positive ridge.
-fn affine_ridge(size: f64) -> f64 {
-    DUCHON_AFFINE_NATIVE_RIDGE_REL * if size > 0.0 { size } else { 1.0 }
 }
 
 /// The penalties of the kernel and of the polynomials' slopes. `bending` is the curvature `Ω` of the
@@ -281,7 +251,7 @@ pub(crate) fn build_duchon_native_penalty_psi_derivatives_in_directions(
 ) -> Result<Vec<PenaltyDerivatives>, BasisError> {
     let (duchon, blended) = DuchonKernel::in_search(centers, spec)?;
     let exponent = blended.scaling_exponent();
-    let (count, dim) = centers.dim();
+    let count = centers.nrows();
     // The kernel columns of the design are rotated, so those of the penalty are too (#1355).
     let z = duchon_frozen_radial_chart(
         duchon_side_conditions(centers, spec.nullspace_order)?,
@@ -299,9 +269,9 @@ pub(crate) fn build_duchon_native_penalty_psi_derivatives_in_directions(
             kernel[[i, j]] = jets.phi;
             kernel[[j, i]] = jets.phi;
             for (&direction, [first, second]) in directions.iter().zip(&mut kernel_derivatives) {
-                let (slope, bend) = duchon_direction_derivatives(
-                    direction, jets.phi, jets.phi_r, jets.phi_rr, exponent, r, dim, &shares,
-                );
+                let radial = [jets.phi, jets.phi_r, jets.phi_rr];
+                let (slope, bend) =
+                    duchon_direction_derivatives(direction, radial, exponent, r, &shares);
                 first[[i, j]] = slope;
                 first[[j, i]] = slope;
                 second[[i, j]] = bend;
@@ -336,14 +306,10 @@ pub(crate) fn build_duchon_native_penalty_psi_derivatives_in_directions(
                 &curvature(second),
                 chart.columns(),
             )?;
-            let size = mean_diagonal(&floored.value);
-            let moved_ridge = |curvature: &Array2<f64>| {
-                if size > 0.0 { DUCHON_AFFINE_NATIVE_RIDGE_REL * mean_diagonal(curvature) } else { 0.0 }
-            };
             let (_, primary_first, primary_second, _) = normalize_penaltywith_psi_derivatives(
-                &chart.primary(&floored.value, affine_ridge(size)),
-                &chart.primary(&floored.first, moved_ridge(&floored.first)),
-                &chart.primary(&floored.second, moved_ridge(&floored.second)),
+                &chart.primary(&floored.value),
+                &chart.primary(&floored.first),
+                &chart.primary(&floored.second),
             );
             // The trend's penalty holds the polynomials alone, and the null space it is rebuilt on is
             // declared, not found by a rank test (#2445). Neither moves with the kernel.
@@ -454,8 +420,8 @@ mod axis_relevance_factor_rank_2735_tests {
         let steady_ratios: [f64; 7] = [1.0, 0.25, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6];
         let crossing: [(f64, f64); 3] =
             [(1.0004, 5.057e-8), (0.9970, 5.013e-8), (0.9929, 4.958e-8)];
-        // The incident's cutoff, relative to λ_max: `dim · 1e-10`.
-        let incident_cutoff = columns as f64 * 1e-10;
+        // The cutoff that failed, as a share of the largest eigenvalue.
+        let failed_cutoff = columns as f64 * 1e-10;
         // Householder reflections, so neither the factor nor its Gram is
         // diagonal: U acts on the rows and V on the columns.
         let householder = |n: usize, slope: f64| {
@@ -470,7 +436,7 @@ mod axis_relevance_factor_rank_2735_tests {
         let v = householder(columns, 0.011);
 
         let mut shipped_ranks = Vec::new();
-        let mut incident_ranks = Vec::new();
+        let mut failed_ranks = Vec::new();
         for (length_scale, ratio) in crossing {
             let mut sigma_sq = steady_ratios.to_vec();
             sigma_sq.push(ratio);
@@ -524,19 +490,18 @@ mod axis_relevance_factor_rank_2735_tests {
                 .eigenvalues
                 .to_vec();
             let top = gram_spectrum.iter().copied().fold(0.0_f64, f64::max);
-            incident_ranks.push(
+            failed_ranks.push(
                 gram_spectrum
                     .iter()
-                    .filter(|&&value| value > incident_cutoff * top)
+                    .filter(|&&value| value > failed_cutoff * top)
                     .count(),
             );
             shipped_ranks.push(shipped_rank);
         }
         assert_eq!(
-            incident_ranks,
+            failed_ranks,
             vec![8, 8, 7],
-            "control: the incident's `dim·1e-10` cutoff must split the three builds, or this \
-             fixture could not have caught the flip"
+            "a cutoff at `500·1e-10` has to split the three, or this test could not see the fault"
         );
         assert!(
             shipped_ranks.windows(2).all(|pair| pair[0] == pair[1]),
@@ -551,12 +516,14 @@ mod native_penalty_tests {
     use super::*;
     use ndarray::{Array2, array};
 
+    /// The curvature is 0 on the polynomials, to the last bit, and the penalty of the trend charges
+    /// all of them but the constant. A slope that is a copy of another term's column is determined
+    /// by that alone (gam#1816).
+    ///
+    /// The curvature once had a ridge of `√ε` on the slopes. The criterion counts them as free and
+    /// left it out, its slope in the length scale did not, and the two had opposite signs (#2461).
     #[test]
-    fn native_primary_keeps_affine_trend_structurally_penalized_gam1816() {
-        // gam#1816: REML may deselect the explicit DoublePenaltyNullspace slope
-        // ridge.  The Primary Duchon component must therefore retain a tiny
-        // native ridge on affine trend columns so those columns never become
-        // realized-unpenalized aliases of the constrained kernel block.
+    fn the_curvature_leaves_the_slopes_to_the_penalty_of_the_trend_gam1816() {
         let centers = array![
             [0.0, 0.0],
             [1.0, 0.0],
@@ -566,25 +533,53 @@ mod native_penalty_tests {
             [0.2, 0.7],
         ];
         let order = DuchonNullspaceOrder::Linear;
-        let poly_cols = polynomial_block_from_order(centers.view(), order).ncols();
-        let z = duchon_side_conditions(centers.view(), order)
-            .expect("kernel constraint nullspace must build");
-        let n_kernel = z.ncols();
+        let z = duchon_side_conditions(centers.view(), order).expect("side conditions");
         let kernel =
             DuchonKernel::new(centers.view(), None, 0.0, order, None).expect("the kernel");
-        let candidates =
-            duchon_native_penalty_candidates(&kernel, &z, None, None)
-                .expect("native Duchon penalties must build");
-        let primary = candidates
-            .iter()
-            .find(|candidate| matches!(candidate.source, PenaltySource::Primary))
-            .expect("Primary candidate must be present");
-        for col in (n_kernel + 1)..(n_kernel + poly_cols) {
-            assert!(
-                primary.matrix[[col, col]] > 0.0,
-                "affine trend column {col} must carry the native ridge floor"
-            );
-        }
+        let penalties =
+            duchon_native_penalty_candidates(&kernel, &z, None, None).expect("the penalties");
+        let [curvature, trend] = &penalties[..] else {
+            panic!("{} penalties", penalties.len());
+        };
+        assert!(curvature.matrix.slice(s![.., z.ncols()..]).iter().all(|&value| value == 0.0));
+        let both = curvature.matrix.dense() + trend.matrix.dense();
+        let spectrum = analyze_penalty_block(&both).expect("a spectrum");
+        assert_eq!((spectrum.rank, spectrum.nullity), (z.ncols() + 2, 1));
+    }
+
+    /// Which penalties a spline has does not depend on its length scale: the one on the trend is
+    /// there however badly the kernel between the centers is conditioned. A search over the length
+    /// scale needs the same penalties at every trial (#2433, #2445).
+    #[test]
+    fn a_built_spline_has_the_same_penalties_at_every_length_scale_2445() {
+        let data = Array2::from_shape_fn((80, 1), |(row, _)| row as f64 / 79.0);
+        let spec = DuchonBasisSpec {
+            radial_reparam: None,
+            periodic: None,
+            center_strategy: CenterStrategy::FarthestPoint { num_centers: 8 },
+            length_scale: Some(MaternLengthScale::fixed(1.0)),
+            power: 1.0,
+            nullspace_order: DuchonNullspaceOrder::Linear,
+            identifiability: SpatialIdentifiability::default(),
+            aniso_log_scales: None,
+            operator_penalties: DuchonOperatorPenaltySpec::all_disabled(),
+            boundary: OneDimensionalBoundary::Open,
+        };
+        let spec = build_duchon_basis(data.view(), &spec).expect("the spline").spec;
+        let (order, chart) = (spec.nullspace_order, spec.identifiability.chart());
+        let centers = spec.center_strategy.centers().expect("its centers").view();
+        let free = duchon_side_conditions(centers, order).expect("the side conditions");
+        let z = duchon_frozen_radial_chart(free, &spec, "test").expect("the kernel columns");
+        let sources = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0].map(|length_scale| {
+            let kernel = DuchonKernel::new(centers, Some(length_scale), spec.power, order, None)
+                .expect("the kernel");
+            let penalties = duchon_native_penalty_candidates(&kernel, &z, chart, None)
+                .and_then(filter_penalty_candidates)
+                .expect("the penalties");
+            penalties.active.into_iter().map(|penalty| penalty.info.source).collect::<Vec<_>>()
+        });
+        assert!(sources[0].contains(&PenaltySource::DoublePenaltyNullspace), "{sources:?}");
+        assert!(sources.iter().all(|found| *found == sources[0]), "{sources:?}");
     }
 
     /// gam#2372: the Duchon trend block is the COMPLEMENTARY metric ridge
@@ -688,13 +683,6 @@ mod native_penalty_tests {
 
 #[cfg(test)]
 mod hybrid_high_dim_psd_tests {
-    //! Regression tests for gam#1424: the high-dimensional hybrid
-    //! (Duchon–Matérn) constrained bending penalty must be positive
-    //! semidefinite. Before the fix, the kernel was assembled from an
-    //! alternating partial-fraction sum whose individually-huge polyharmonic /
-    //! Matérn blocks cancelled to the float noise floor; for d=16, p=2, s=7 the
-    //! constrained spectrum was λ_min ≈ −0.264 after normalization. The
-    //! single integral of `DuchonHybridEvaluator` has no such cancellation.
     use super::*;
     use faer::Side;
     use gam_linalg::faer_ndarray::FaerEigh;
@@ -724,69 +712,25 @@ mod hybrid_high_dim_psd_tests {
         c
     }
 
-    /// Constrained bending-penalty spectrum λ_min for a hybrid Duchon smooth at
-    /// the resolved (p, s) for the given dimension. Mirrors the construction in
-    /// `duchon_native_penalty_candidates` (Z = null(Pᵀ), Ω = α²·ZᵀK_CC Z) but
-    /// stops at the eigenvalues so the test can assert PSD-ness directly.
-    fn hybrid_constrained_lambda_min(d: usize, s_order: usize) -> f64 {
-        let centers = deterministic_centers(d, 4 * d);
-        let nullspace = DuchonNullspaceOrder::Linear; // m = 2 ⇒ p = 2.
-        let poly_block = polynomial_block_from_order(centers.view(), nullspace);
-        let z = kernel_constraint_nullspace_from_matrix(poly_block.view())
-            .expect("kernel null-space basis must build");
-        let omega = DuchonKernel::new(centers.view(), Some(1.0), s_order as f64, nullspace, None)
-            .and_then(|kernel| kernel.bending_penalty(&z))
-            .expect("hybrid constrained bending penalty must build and pass the PSD check");
-        let sym = symmetrize(&omega);
-        let (evals, _) = FaerEigh::eigh(&sym, Side::Lower).expect("eigh");
-        let max_abs = evals.iter().copied().fold(0.0_f64, |a, v| a.max(v.abs()));
-        let lambda_min = evals.iter().copied().fold(f64::INFINITY, f64::min);
-        // Report in spectral (scale-relative) units so the assertion is
-        // invariant to the penalty's overall magnitude.
-        lambda_min / max_abs.max(f64::MIN_POSITIVE)
-    }
-
+    /// The spectral density of a hybrid kernel is not negative, so the matrix of its bending has no
+    /// negative eigenvalue beyond rounding, in many dimensions either. A kernel summed from partial
+    /// fractions loses 7 digits at `d = 8` and all of them at 16, where the smallest eigenvalue was
+    /// −0.264 of the largest (#1424).
+    ///
+    /// The band is the one of rounding, not the cutoff of a rank, which errs to the other side
+    /// (#4057).
     #[test]
-    fn hybrid_d16_m2_s7_constrained_spectrum_is_psd_gam1424() {
-        // The exact spectral density ρ^{-2p}(κ²+ρ²)^{-s} is nonnegative, so the
-        // constrained Gram is PSD in exact arithmetic. Before gam#1424 the
-        // partial-fraction kernel evaluation lost every significant digit here
-        // and the normalized λ_min was ≈ −0.264. The stable single-integral
-        // kernel keeps λ_min at the float noise floor. The bar is the noise
-        // convention — "is this negative eigenvalue roundoff?" — read through
-        // its own predicate at a unit spectrum, since `lambda_min_rel` is
-        // already scale-relative. It used to restate the RANK constant's
-        // arithmetic, which is a different question with the opposite safety
-        // direction and would have dragged this refusal along with any move of
-        // the rank cutoff (gam#4057); the two constants are equal today, so the
-        // bar itself is unchanged. Do NOT weaken it.
-        let d = 16;
-        let n = 4 * d; // penalty dimension upper bound (kernel coeff frame).
-        let tol = spectral_noise_tolerance(&Array1::from_elem(n, 1.0));
-        let lambda_min_rel = hybrid_constrained_lambda_min(d, 7);
-        assert!(
-            lambda_min_rel >= -tol,
-            "d=16, m=2, s=7 hybrid constrained spectrum not PSD: \
-             λ_min/λ_max = {lambda_min_rel:.6e} (tol = −{tol:.6e}) (gam#1424)"
-        );
-    }
-
-    #[test]
-    fn hybrid_other_high_dims_constrained_spectrum_is_psd_gam1424() {
-        // A spread of high-d hybrid orders that also lost positive-definiteness
-        // through partial-fraction cancellation (d=8: ~7 digits lost; d=12: ~13;
-        // d=10). Each must now be PSD to the float noise floor.
-        for (d, s) in [(8usize, 3usize), (10, 4), (12, 5)] {
-            let n = 4 * d;
-            // The noise convention at a unit spectrum, as in the `d = 16` case
-            // above and for the same reason (gam#4057).
-            let tol = spectral_noise_tolerance(&Array1::from_elem(n, 1.0));
-            let lambda_min_rel = hybrid_constrained_lambda_min(d, s);
-            assert!(
-                lambda_min_rel >= -tol,
-                "d={d}, m=2, s={s} hybrid constrained spectrum not PSD: \
-                 λ_min/λ_max = {lambda_min_rel:.6e} (tol = −{tol:.6e}) (gam#1424)"
-            );
+    fn the_bending_of_a_hybrid_spline_in_many_dimensions_is_not_negative_1424() {
+        let order = DuchonNullspaceOrder::Linear;
+        for (d, s) in [(8, 3.0), (10, 4.0), (12, 5.0), (16, 7.0)] {
+            let centers = deterministic_centers(d, 4 * d);
+            let z = duchon_side_conditions(centers.view(), order).expect("the side conditions");
+            let bending = DuchonKernel::new(centers.view(), Some(1.0), s, order, None)
+                .and_then(|kernel| kernel.bending_penalty(&z))
+                .expect("the bending");
+            let (spectrum, _) = FaerEigh::eigh(&bending, Side::Lower).expect("its spectrum");
+            let smallest = spectrum.iter().copied().fold(f64::INFINITY, f64::min);
+            assert!(smallest >= -spectral_noise_tolerance(&spectrum), "d = {d}: {spectrum}");
         }
     }
 

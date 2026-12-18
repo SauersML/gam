@@ -1,7 +1,6 @@
-//! The latent families: every derivative of the likelihood is that of the one before it, a row
+//! The latent family: every derivative of the likelihood is that of the one before it, a row
 //! keeps its digits where a mass nearly vanishes, and what a fit refuses.
 
-use super::baseline_chart_pairs::LatentChartPasses;
 use super::row_likelihood::{LatentJet, latent_log_difference};
 use super::*;
 use crate::survival::construction::{
@@ -31,6 +30,7 @@ fn survival_rows(
 ) -> LatentSurvivalFamily {
     let none = Array1::<f64>::zeros(events.len());
     LatentSurvivalFamily {
+        response: LatentResponse::EventTime,
         entry_at_origin: Array1::from_elem(events.len(), false),
         event_target: events,
         weights,
@@ -59,22 +59,12 @@ fn binary_rows(
     rows: LatentSurvivalFamily,
     events: Array1<u8>,
     latent_sd: f64,
-) -> LatentBinaryFamily {
-    LatentBinaryFamily {
-        entry_at_origin: rows.entry_at_origin,
+) -> LatentSurvivalFamily {
+    LatentSurvivalFamily {
+        response: LatentResponse::EventByExit,
         event_target: events,
-        weights: rows.weights,
-        latent_sd,
-        hazard_loading: rows.hazard_loading,
-        unloaded_mass_entry: rows.unloaded_mass_entry,
-        unloaded_mass_exit: rows.unloaded_mass_exit,
-        x_time_entry: rows.x_time_entry,
-        x_time_exit: rows.x_time_exit,
-        x_mean: rows.x_mean,
-        time_derivative_guard_rows: None,
-        kernels: rows.kernels,
-        baseline_theta_rows: None,
-        jeffreys_armed: true,
+        latent_sd_fixed: Some(latent_sd),
+        ..rows
     }
 }
 
@@ -165,9 +155,9 @@ fn many_rows() -> LatentSurvivalFamily {
 }
 
 /// The blocks of `family` at the coefficients `beta`.
-fn states_at<F: LatentRowFamily>(family: &F, beta: &Array1<f64>) -> Vec<ParameterBlockState> {
+fn states_at(family: &LatentSurvivalFamily, beta: &Array1<f64>) -> Vec<ParameterBlockState> {
     let slices = family.joint_slices();
-    let rows = family.row_weights().len();
+    let rows = family.weights.len();
     let time = beta.slice(s![slices.time]).to_owned();
     let mean = beta.slice(s![slices.mean]).to_owned();
     let mut eta = Array1::<f64>::zeros(3 * rows);
@@ -178,7 +168,7 @@ fn states_at<F: LatentRowFamily>(family: &F, beta: &Array1<f64>) -> Vec<Paramete
     }
     let mut states = vec![
         ParameterBlockState { beta: time, eta },
-        ParameterBlockState { eta: family.mean_design().dot(&mean), beta: mean },
+        ParameterBlockState { eta: family.x_mean.dot(&mean), beta: mean },
     ];
     if let Some(range) = slices.log_sigma {
         let log_sigma = beta.slice(s![range]).to_owned();
@@ -201,7 +191,7 @@ fn directions(length: usize) -> [Array1<f64>; 2] {
     ]
 }
 
-fn check<F: LatentRowFamily + CustomFamily>(case: &str, family: &F, beta: &Array1<f64>) {
+fn check(case: &str, family: &LatentSurvivalFamily, beta: &Array1<f64>) {
     let specs = specs_of(&states_at(family, beta));
     let [u, v] = directions(beta.len());
     let states = |beta: &Array1<f64>| states_at(family, beta);
@@ -266,9 +256,9 @@ fn a_fit_has_one_log_likelihood_2714() {
 /// The coordinates of a baseline move the offsets of the rows, and one of them the hazard that no
 /// frailty multiplies. Along one, the terms are derivatives of the fit with the baseline held;
 /// along two, they are derivatives of the terms along one.
-fn check_baseline<F: LatentRowFamily + LatentBaselineChartFamily>(
+fn check_baseline(
     case: &str,
-    family: &F,
+    family: &LatentSurvivalFamily,
     baseline: &SurvivalBaselineConfig,
     loading: HazardLoading,
     beta: &Array1<f64>,
@@ -297,7 +287,7 @@ fn check_baseline<F: LatentRowFamily + LatentBaselineChartFamily>(
         let geometry = Arc::new(chart.evaluate(theta).expect("a point of the chart"));
         let family = family.at_chart_point(Arc::clone(&geometry), None);
         let mut states = states_at(&family, beta);
-        states[F::TIME_BLOCK].eta += &gam_linalg::utils::stack_offsets(&[
+        states[LatentSurvivalFamily::BLOCK_TIME].eta += &gam_linalg::utils::stack_offsets(&[
             &geometry.offset_entry,
             &geometry.offset_exit,
             &geometry.derivative_offset_exit,
@@ -448,8 +438,8 @@ fn the_information_on_the_spread_is_the_derivative_of_its_score_2566() {
 }
 
 /// The value, the score, the information and its first two derivatives along `u` and `v`.
-fn through_the_fourth<F: LatentRowFamily>(
-    family: &F,
+fn through_the_fourth(
+    family: &LatentSurvivalFamily,
     states: &[ParameterBlockState],
     [u, v]: [&Array1<f64>; 2],
 ) -> Result<Array1<f64>, String> {
@@ -461,14 +451,24 @@ fn through_the_fourth<F: LatentRowFamily>(
 
 #[test]
 fn a_row_far_from_its_mass_has_the_derivatives_of_its_likelihood_932_2565() {
-    for (case, point) in [
-        ("little mass", array![-14.0, -10.0, 0.31, 0.0, -5.0, 0.08_f64.ln()]),
-        ("much mass", array![2.0, 6.0, 1.7, 0.0, 3.5, 0.45_f64.ln()]),
-        ("a wide frailty", array![-3.0, 1.5, 0.62, 0.0, -1.8, 4.0_f64.ln()]),
+    let beside = own_primaries(1);
+    // Beside a hazard without the frailty, one of `e^-15` tells nothing about its spread.
+    let alone = LatentSurvivalFamily {
+        hazard_loading: HazardLoading::Full,
+        unloaded_mass_entry: array![0.0],
+        unloaded_mass_exit: array![0.0],
+        unloaded_mass_right: array![0.0],
+        unloaded_hazard_exit: array![0.0],
+        ..beside.clone()
+    };
+    for (case, learned, point) in [
+        ("little mass", &alone, array![-14.0, -10.0, 0.31, 0.0, -5.0, 0.08_f64.ln()]),
+        ("much mass", &beside, array![2.0, 6.0, 1.7, 0.0, 3.5, 0.45_f64.ln()]),
+        ("a wide frailty", &beside, array![-3.0, 1.5, 0.62, 0.0, -1.8, 4.0_f64.ln()]),
     ] {
-        let learned = own_primaries(1);
-        check(&format!("{case}, spread learned"), &learned, &point);
-        let given = LatentSurvivalFamily { latent_sd_fixed: Some(point[5].exp()), ..learned };
+        check(&format!("{case}, spread learned"), learned, &point);
+        let latent_sd_fixed = Some(point[5].exp());
+        let given = LatentSurvivalFamily { latent_sd_fixed, ..learned.clone() };
         check(&format!("{case}, spread given"), &given, &point.slice(s![..5]).to_owned());
     }
 }
@@ -520,7 +520,9 @@ fn a_row_at_no_finite_point_is_refused_2541() {
     let quadrature = QuadratureContext::new();
     let (infinite, unknown) = (f64::INFINITY, f64::NAN);
     for (kind, event) in KINDS {
-        let row = own_primaries(event).build_row_at(0, -1.2, -0.4, 0.73, 0.5).expect("a row");
+        let [q_entry, q_exit, qdot_exit, q_right, mu, sigma] = [-1.2, -0.4, 0.73, 0.5, -0.15, 1.35];
+        let point = LatentSurvivalPrimaryPoint { q_entry, q_exit, qdot_exit, q_right, mu, sigma };
+        let row = own_primaries(event).row_point(0, point).expect("a row").row;
         let at = |q_exit: f64, mu: f64, sigma: f64| {
             row_at(&quadrature, row, [-1.2, q_exit, 0.73, 0.5, mu, sigma]).along(&[])
         };
@@ -564,31 +566,27 @@ fn a_narrow_interval_follows_the_log_of_its_width_2277() {
 /// baseline has gathered at the small age that stands for the origin in the time basis.
 #[test]
 fn a_row_entering_at_the_origin_is_not_truncated() {
-    fn compare<F: LatentRowFamily>(origin: &F, truncated: &F, beta: &Array1<f64>) {
-        let states = states_at(origin, beta);
+    let compare = |truncated: LatentSurvivalFamily, beta: Array1<f64>| {
+        let entry_at_origin = Array1::from_elem(3, true);
+        let origin = &LatentSurvivalFamily { entry_at_origin, ..truncated.clone() };
+        let states = states_at(origin, &beta);
         let mut before_any_mass = states.clone();
-        let rows = origin.row_weights().len();
-        before_any_mass[0].eta.slice_mut(s![..rows]).fill(-700.0);
+        before_any_mass[0].eta.slice_mut(s![..3]).fill(-700.0);
         let ones = Array1::ones(beta.len());
         let all = [&ones, &ones];
         let found = through_the_fourth(origin, &states, all).expect("from the origin");
-        let want = through_the_fourth(truncated, &before_any_mass, all).expect("an early entry");
+        let want = through_the_fourth(&truncated, &before_any_mass, all).expect("an early entry");
         for (entry, (found, want)) in found.iter().zip(&want).enumerate() {
             assert!(
                 (found - want).abs() <= 1e-13 * want.abs().max(1.0),
                 "{}, entry {entry}: {found} for {want}",
-                F::LABEL
+                origin.response.name()
             );
         }
-    }
-    let at_origin = Array1::from_elem(3, true);
-    let truncated = three_rows();
-    let origin =
-        LatentSurvivalFamily { entry_at_origin: at_origin.clone(), ..truncated.clone() };
-    compare(&origin, &truncated, &three_rows_at());
-    let truncated = binary_rows(three_rows(), array![1, 0, 1], 0.35);
-    let origin = LatentBinaryFamily { entry_at_origin: at_origin, ..truncated.clone() };
-    compare(&origin, &truncated, &array![0.15, 0.25, 0.1, -0.15]);
+    };
+    compare(three_rows(), three_rows_at());
+    let binary = binary_rows(three_rows(), array![1, 0, 1], 0.35);
+    compare(binary, array![0.15, 0.25, 0.1, -0.15]);
 }
 
 #[test]
@@ -707,6 +705,8 @@ fn a_saved_row_without_frailty_has_the_leverage_of_its_closed_form() {
     let quadrature = QuadratureContext::new();
     let survival = latent_survival_alo_row_geometry(LatentSurvivalAloRowInput {
         quadrature: &quadrature,
+        response: LatentResponse::EventTime,
+        coordinates: &[0, 1, 2, 3, 4],
         hazard_loading: HazardLoading::Full,
         event_code: 0,
         prior_weight: 1.7,
@@ -729,18 +729,25 @@ fn a_saved_row_without_frailty_has_the_leverage_of_its_closed_form() {
     };
     check_leverage_row(&survival, loss, [3e-12, 4e-12]);
 
-    let binary = latent_binary_alo_row_geometry(LatentBinaryAloRowInput {
+    // A fit of whether the event came before the exit moves neither the rate there nor a right end.
+    let binary = latent_survival_alo_row_geometry(LatentSurvivalAloRowInput {
         quadrature: &quadrature,
+        response: LatentResponse::EventByExit,
+        coordinates: &[0, 1, 4],
         hazard_loading: HazardLoading::Full,
-        event: 1,
+        event_code: 1,
         prior_weight: 0.8,
         entry_at_origin: false,
         q_entry: -0.6,
         q_exit: 0.3,
+        qdot_exit: 1.1,
+        q_right: 0.3,
         mu: -0.2,
-        sigma: 0.0,
+        sigma: LatentSurvivalAloSigma::Fixed(0.0),
         unloaded_mass_entry: 0.0,
         unloaded_mass_exit: 0.0,
+        unloaded_mass_right: 0.0,
+        unloaded_hazard_exit: 0.0,
     })
     .expect("a row with an event");
     let loss = |[q_entry, q_exit, mu]: [Order2<3>; 3]| {
@@ -752,36 +759,27 @@ fn a_saved_row_without_frailty_has_the_leverage_of_its_closed_form() {
 
 #[test]
 fn a_row_without_weight_is_never_read() {
-    fn unread(states: &mut [ParameterBlockState], rows: usize) {
+    let binary = binary_rows(three_rows(), array![1, 0, 1], 0.35);
+    for (mut family, beta) in
+        [(three_rows(), three_rows_at()), (binary, array![0.15, 0.25, 0.1, -0.15])]
+    {
+        family.weights = array![1.0, 0.0, 0.9];
+        let mut states = states_at(&family, &beta);
+        let want = family.evaluate_exact_newton_joint_dense(&states).expect("sound rows");
+        family.event_target[1] = 17;
+        family.unloaded_mass_entry[1] = f64::NAN;
+        family.unloaded_mass_exit[1] = f64::NEG_INFINITY;
+        family.unloaded_mass_right[1] = -1.0;
+        family.unloaded_hazard_exit[1] = f64::NAN;
+        family.time_offset_right[1] = f64::NAN;
         for (part, value) in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY].into_iter().enumerate() {
-            states[0].eta[part * rows + 1] = value;
+            states[0].eta[part * 3 + 1] = value;
         }
         states[1].eta[1] = f64::NAN;
+        let found =
+            family.evaluate_exact_newton_joint_dense(&states).expect("the row has no weight");
+        assert_eq!(found, want, "{}", family.response.name());
     }
-    let mut survival =
-        LatentSurvivalFamily { weights: array![1.0, 0.0, 0.9], ..three_rows() };
-    let mut states = states_at(&survival, &three_rows_at());
-    let want = survival.evaluate_exact_newton_joint_dense(&states).expect("sound rows");
-    survival.event_target[1] = 17;
-    survival.unloaded_mass_entry[1] = f64::NAN;
-    survival.unloaded_mass_exit[1] = f64::NEG_INFINITY;
-    survival.unloaded_mass_right[1] = -1.0;
-    survival.unloaded_hazard_exit[1] = f64::NAN;
-    survival.time_offset_right[1] = f64::NAN;
-    unread(&mut states, 3);
-    let found = survival.evaluate_exact_newton_joint_dense(&states).expect("the row has no weight");
-    assert_eq!(found, want);
-
-    let mut binary = binary_rows(three_rows(), array![1, 0, 1], 0.35);
-    binary.weights[1] = 0.0;
-    let mut states = states_at(&binary, &array![0.15, 0.25, 0.1, -0.15]);
-    let want = binary.evaluate_exact_newton_joint_dense(&states).expect("sound rows");
-    binary.event_target[1] = 17;
-    binary.unloaded_mass_entry[1] = f64::NAN;
-    binary.unloaded_mass_exit[1] = f64::NEG_INFINITY;
-    unread(&mut states, 3);
-    let found = binary.evaluate_exact_newton_joint_dense(&states).expect("the row has no weight");
-    assert_eq!(found, want);
 }
 
 fn time_block(design: Array2<f64>) -> TimeBlockInput {
@@ -823,44 +821,42 @@ fn the_answers_of_a_row_without_weight_are_not_validated() {
         level: Default::default(),
     };
     // The first row has no weight and no sound answer.
-    let binary = LatentBinaryTermSpec {
+    let mut spec = LatentSurvivalTermSpec {
+        response: LatentResponse::EventTime,
         age_entry: array![f64::NAN, 0.0],
         age_exit: array![f64::NEG_INFINITY, 1.0],
         event_target: array![19, 1],
         weights: array![0.0, 1.0],
         derivative_guard: 0.0,
         time_block: time_block(array![[0.1], [0.1]]),
-        unloaded_mass_entry: array![f64::NAN, 0.01],
-        unloaded_mass_exit: array![-1.0, 0.05],
-        meanspec: meanspec.clone(),
-        mean_offset: Array1::zeros(2),
-        baseline_config: baseline_config.clone(),
-    };
-    validate_latent_binary_inputs(data.view(), &binary, &frailty).expect("a yes-or-no fit");
-    let mut survival = LatentSurvivalTermSpec {
-        age_entry: binary.age_entry.clone(),
-        age_exit: binary.age_exit.clone(),
-        event_target: binary.event_target.clone(),
-        weights: binary.weights.clone(),
-        derivative_guard: 0.0,
-        time_block: time_block(array![[0.1], [0.1]]),
         time_design_right: None,
         time_offset_right: None,
         age_right: None,
-        unloaded_mass_entry: binary.unloaded_mass_entry.clone(),
-        unloaded_mass_exit: binary.unloaded_mass_exit.clone(),
+        unloaded_mass_entry: array![f64::NAN, 0.01],
+        unloaded_mass_exit: array![-1.0, 0.05],
         unloaded_mass_right: Array1::zeros(0),
         unloaded_hazard_exit: array![f64::INFINITY, 0.02],
         meanspec,
         mean_offset: Array1::zeros(2),
         baseline_config,
     };
-    validate_latent_survival_inputs(data.view(), &survival, &frailty).expect("a survival fit");
+    for response in [LatentResponse::EventTime, LatentResponse::EventByExit] {
+        spec.response = response;
+        validate_latent_inputs(data.view(), &spec, &frailty)
+            .unwrap_or_else(|error| panic!("{response:?}: {error}"));
+    }
+    // An interval is a time, and no answer to whether the event came before the exit.
+    spec.event_target[1] = LATENT_SURVIVAL_EVENT_INTERVAL;
+    let error = validate_latent_inputs(data.view(), &spec, &frailty).expect_err("no yes or no");
+    assert!(error.to_string().contains("latent-binary row 2 has invalid event target"), "{error}");
 
-    survival.weights = array![1.0, f64::NAN];
-    let error = validate_latent_survival_inputs(data.view(), &survival, &frailty)
+    spec.response = LatentResponse::EventTime;
+    validate_latent_inputs(data.view(), &spec, &frailty).expect("an interval");
+    spec.weights = array![1.0, f64::NAN];
+    let error = validate_latent_inputs(data.view(), &spec, &frailty)
         .expect_err("a weight that is no number");
-    assert!(error.to_string().contains("latent-survival row 2 has invalid weight"), "{error}");
+    let refused = "latent-survival row 2 has invalid likelihood weight";
+    assert!(error.to_string().contains(refused), "{error}");
 }
 
 /// The penalty on the bends of the baseline leaves its level free, and with intervals only the data

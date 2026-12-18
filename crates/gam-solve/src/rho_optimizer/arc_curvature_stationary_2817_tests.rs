@@ -68,7 +68,7 @@ fn walk(
     let mut end = End::Goes;
     for (k, point) in points.iter().enumerate() {
         step.set(k);
-        if let Err(stop) = eval_accepted_hessian_3017(&mut bridge, &ledger, point, k) {
+        if let Err(stop) = eval_accepted_hessian_3017(&mut bridge, &ledger, point) {
             let reason = stop.into_message();
             end = if reason == ARC_CURVATURE_STATIONARY_SENTINEL {
                 End::Stationary(k + 1)
@@ -256,9 +256,8 @@ fn a_used_up_search_is_not_run_again_2817() {
     let capability = once.capability();
     let the_plan = plan(&capability);
     let pass = run_outer_with_plan(&mut once, &config, "once", &capability, &the_plan, true);
-    let PlanRunOutcome::Exhausted(pass) = pass.expect("a pass") else {
-        panic!("one iteration does not lead to the minimum of a quartic");
-    };
+    let pass = pass.expect("a pass");
+    assert!(!pass.converged(), "one iteration does not lead to the minimum of a quartic");
     let mut whole = problem.closed_form(quartic);
     let end = crate::rho_optimizer::run::run_outer_uncertified(&mut whole, &config, "whole")
         .expect("the point it stopped at");

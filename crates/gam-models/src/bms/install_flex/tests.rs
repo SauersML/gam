@@ -82,7 +82,7 @@ fn a_step_that_is_no_number_is_refused_2721() {
 fn a_free_link_keeps_what_its_anchors_lack_3011() {
     let at = Array1::linspace(-0.55, 0.65, 96);
     let config = DeviationBlockConfig { num_internal_knots: 4, ..DeviationBlockConfig::default() };
-    let knots = padded_deviation_seed(&at, 1.0, 0.5);
+    let knots = padded_deviation_seed(&at);
     let link = || {
         build_link_deviation_block_from_knots_design_seed_and_weights(&knots, &at, &config)
             .expect("a link")

@@ -8,7 +8,8 @@ use gam_problem::{
     LogLikelihoodNormalization,
 };
 use gam_solve::constrained_posterior::{
-    ConstrainedPosteriorGeometry, constrained_posterior_correction_from_covariance,
+    ConePosteriorMomentDecline, ConePropernessEvidence, ConstrainedPosteriorGeometry,
+    constrained_posterior_correction_from_covariance,
 };
 use gam_solve::model_types::{
     FitArtifacts, FitGeometry, FitInference, FittedBlock, FittedLinkState,
@@ -209,6 +210,25 @@ pub(crate) fn corrected_half_normal_fit(correction: f64) -> UnifiedFitResult {
         smoothing_correction_method: Some(method),
         ..inference(1)
     });
+    fit
+}
+
+/// [`corrected_half_normal_fit`] with the moments of its posterior declined.
+pub(crate) fn declined_half_normal_fit() -> UnifiedFitResult {
+    let mut fit = corrected_half_normal_fit(0.5);
+    let posterior = &mut fit.geometry.as_mut().expect("fit geometry").constrained_posterior;
+    let constraints = posterior.take().expect("a constrained posterior").constraints;
+    *posterior = Some(ConstrainedPosteriorGeometry::with_decline(
+        constraints,
+        array![0.0],
+        ConePosteriorMomentDecline {
+            ambient_precision_failure: "a test".to_string(),
+            properness: ConePropernessEvidence::CertificationFailed {
+                reason: "a test".to_string(),
+            },
+            active_rows: Vec::new(),
+        },
+    ));
     fit
 }
 

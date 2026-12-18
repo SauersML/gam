@@ -116,7 +116,7 @@ fn the_free_coordinates_are_judged_by_their_own_curvature_2559() {
             &array![slope, 0.0],
             &array![[curvature, 0.0], [0.0, 1.0e16]],
             &[0],
-            StationarityBound::from_ladder(bound, source),
+            StationarityBound { value: bound, source },
             resolution,
         );
         let expected = if source == by_slope {
@@ -131,7 +131,7 @@ fn the_free_coordinates_are_judged_by_their_own_curvature_2559() {
             continue;
         };
         let (norm, admitted) = verdict.expect("nothing left to gain");
-        assert_eq!((norm, admitted.value()), (slope, expected));
+        assert_eq!((norm, admitted.value), (slope, expected));
         assert_eq!(admitted.rung().label, source.label());
         assert_eq!(admitted.rung().derived_standard, source == by_curvature);
     }

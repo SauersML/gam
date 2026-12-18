@@ -19,7 +19,7 @@ pub(super) struct SparseFactor<'f> {
 impl<'f> SparseFactor<'f> {
     /// No diagonal is added to `H`.
     pub(super) fn of(fit: &AcceptedFit<'f, '_>) -> Result<Self, EstimationError> {
-        let hessian = &fit.pirls.stabilizedhessian_transformed;
+        let hessian = &fit.pirls.penalized_hessian_transformed;
         let penalized = fit.pirls.reparam_result.e_transformed.nrows();
         let assembly = SymmetricAssembly::penalized_gram(fit.state.y.len(), penalized);
         let factor = hessian.factorize(assembly).map_err(|reason| {
@@ -115,7 +115,7 @@ pub(super) fn degrees_of_freedom_by_solves(
     hessian: &faer::sparse::SparseColMat<usize, f64>,
 ) -> Result<EdfBundle, EstimationError> {
     let pirls = fit.pirls;
-    let formed = &pirls.stabilizedhessian_transformed;
+    let formed = &pirls.penalized_hessian_transformed;
     let p = formed.nrows();
     let structural = pirls.finalweights.iter().all(|weight| weight.is_finite() && *weight >= 0.0);
     let solve = |rhs: &Array2<f64>| factor.times(rhs, "penalty-block EDF trace");

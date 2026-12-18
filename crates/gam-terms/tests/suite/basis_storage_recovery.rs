@@ -2,7 +2,7 @@
 
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
 use gam_terms::basis::{
-    BasisMetadata, CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder,
+    CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder,
     OneDimensionalBoundary, SpatialIdentifiability, build_duchon_basis_within,
 };
 use ndarray::{Array1, Array2};
@@ -40,20 +40,8 @@ fn the_storage_route_changes_how_the_basis_is_carried_not_which_basis_it_is_2684
     };
     let stored = build(&spec, 1 << 30);
     // Two builds may turn the columns in two ways, so the second one is given the way of the first.
-    let BasisMetadata::Duchon {
-        radial_reparam: radial_reparam @ Some(_),
-        identifiability_transform: Some(transform),
-        ..
-    } = &stored.metadata
-    else {
-        panic!("the build does not say how it turned the columns");
-    };
-    let spec = DuchonBasisSpec {
-        radial_reparam: radial_reparam.clone(),
-        identifiability: SpatialIdentifiability::FrozenTransform { transform: transform.clone() },
-        ..spec
-    };
-    let on_demand = build(&spec, 1);
+    assert!(stored.spec.radial_reparam.is_some() && stored.spec.identifiability.chart().is_some());
+    let on_demand = build(&stored.spec, 1);
     let DesignMatrix::Dense(design) = &stored.design else { panic!("a sparse design") };
     assert!(design.is_materialized_dense());
     let lazy = matches!(&on_demand.design, DesignMatrix::Dense(DenseDesignMatrix::Lazy(_)));

@@ -747,6 +747,11 @@ fn the_reported_log_likelihood_is_the_log_density() {
 
 /// A row as far out as a double reaches keeps the log-likelihood and the score that it has there. A
 /// window of ±700 on `η` once cut the posterior off (`None`: the value holds constants of `y`).
+///
+/// The bar is the rounding of a logarithm. Each number is the exponential of its logarithm `l`, and
+/// an error of `l` is a relative error of the number. `l` is rounded when it is taken and when it
+/// is added to, by at most `ε|l|/2` each time, so by `ε|l|`. The largest number here is 1e308, whose
+/// `l` is 709.2: `2.2e-16 · 709.2 = 1.6e-13`, and 1.7e-13 with the 1e-14 for everything else.
 #[test]
 fn a_row_far_out_keeps_its_log_likelihood() {
     use StandardLink::{CLogLog, Log, Logit, Probit};
@@ -774,8 +779,10 @@ fn a_row_far_out_keeps_its_log_likelihood() {
         let label = format!("{} at {eta:e}", likelihood.spec.pretty_name());
         let found = at(likelihood, y, eta).unwrap_or_else(|error| panic!("{label}: {error}"));
         assert!(found.0.is_finite(), "{label}: {found:?}");
-        assert_close(found.0, value.unwrap_or(found.0), 1e-14, &label);
-        assert_close(found.1, score, 1e-14, &label);
+        for (found, value) in [(found.0, value.unwrap_or(found.0)), (found.1, score)] {
+            let rounding = 1e-14 + f64::EPSILON * value.abs().max(1.0).ln();
+            assert_close(found, value, rounding, &label);
+        }
     }
     assert!(at(&poisson, 3.0, 710.0).is_err(), "a mean past every double");
 }
@@ -1059,7 +1066,7 @@ fn fit(
     penalties: &[CanonicalPenalty],
     rho: &Array1<f64>,
     start: Option<(&Coefficients, &Array2<f64>)>,
-) -> Result<(PirlsResult, WorkingModelPirlsResult), EstimationError> {
+) -> Result<PirlsResult, EstimationError> {
     let (ones, zeros) = (Array1::ones(y.len()), Array1::zeros(y.len()));
     fit_model_for_fixed_rho(
         LogSmoothingParamsView::new(rho.view()).expect("finite log strengths"),
@@ -1128,7 +1135,7 @@ fn a_sparse_fit_ends_at_a_stationary_point() {
     ] {
         let label = format!("{:?}", likelihood.spec.response);
         let x = DesignMatrix::from(x);
-        let (result, _) = fit(&x, &y, &config(likelihood, 100), &penalties, &rho, None)
+        let result = fit(&x, &y, &config(likelihood, 100), &penalties, &rho, None)
             .unwrap_or_else(|error| panic!("{label}: {error}"));
         assert_eq!(result.status, PirlsStatus::Converged, "{label}");
         assert_eq!(result.coordinate_frame, PirlsCoordinateFrame::Original, "{label}");
@@ -1172,7 +1179,7 @@ fn a_gamma_fit_estimates_its_shape_on_its_own_link() {
     for link in [StandardLink::Log, StandardLink::Inverse] {
         let config = config(canonical(ResponseFamily::Gamma, &standard(link)), 100);
         let none = [penalty(array![[0.0]])];
-        let (result, _) = fit(&x, &y, &config, &none, &array![0.0], None).expect("an intercept");
+        let result = fit(&x, &y, &config, &none, &array![0.0], None).expect("an intercept");
         assert_close(result.finalmu[0], mean, 1e-8, format!("the mean under {link:?}"));
         let shape = result.likelihood.gamma_shape().expect("a fitted shape");
         let got = shape.ln() - digamma(shape);
@@ -1196,7 +1203,7 @@ fn a_maximum_on_the_edge_of_the_link_is_an_error() {
     let config = config(canonical(ResponseFamily::Poisson, &standard(StandardLink::Identity)), 200);
     let none = [penalty(array![[0.0, 0.0]])];
     let error = fit(&DesignMatrix::from(x), &y, &config, &none, &array![0.0], None)
-        .map(|(result, _)| result.status)
+        .map(|result| result.status)
         .expect_err("no interior maximum");
     assert!(
         matches!(error, EstimationError::LinkFeasibilityBoundaryOptimum { link: "identity", .. }),
@@ -1226,9 +1233,9 @@ fn a_stiff_penalty_does_not_read_the_first_step_gram() {
     let penalties = [ridge(3, 1..2), ridge(3, 2..3)];
     let end = |log_strength: f64, gram: f64| {
         let (rho, gram) = (array![0.0, log_strength], Array2::<f64>::eye(3) * gram);
-        let (result, summary) =
+        let result =
             fit(&x, &y, &config, &penalties, &rho, Some((&start, &gram))).expect("a logistic fit");
-        (summary.last_deviance_change, result.beta_transformed.as_ref().clone())
+        (result.last_deviance_change, result.beta_transformed.as_ref().clone())
     };
     assert_ne!(end(0.0, 20.0), end(0.0, 50.0));
     assert_eq!(end(25.0, 20.0), end(25.0, 50.0));

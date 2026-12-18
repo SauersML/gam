@@ -3,36 +3,17 @@
 //! resolvable but a step's is not, when it tries a limit face first (#3012), and
 //! the coordinate a stopped polish rails at a limit-model bound.
 
+use super::bridges::evaluate_with_certificate_evidence;
 use super::capability::OuterThetaLayout;
 use super::decrement_bands::OuterDecrementDecision;
 use super::run::{
-    CertificationFidelity, OuterConfig, StationarityBound, StationarityBoundSource,
+    CertificationFidelity, JudgedPoint, OuterConfig, StationarityBound, StationarityBoundSource,
     certify_outer_optimality_at_terminal_fidelity, outer_nonconvergence_error,
 };
 use super::{OuterEvalOrder, OuterObjective, OuterResult, native_coordinate};
 use crate::estimate::EstimationError;
 use crate::model_types::{NewtonPolishRecord, OuterCriterionCertificate, RailFaceKind};
 use ndarray::{Array1, Array2};
-
-/// What the mint's Newton polish reads from the certificate that decided to
-/// take it (#2954).
-pub(super) struct MintPolish<'a> {
-    pub(super) allow_certify_reseed: bool,
-    pub(super) fidelity: CertificationFidelity,
-    /// The polish this walk has taken so far, `None` on the first verdict.
-    pub(super) polish: Option<PolishWalk>,
-    pub(super) decision: &'a OuterDecrementDecision,
-    pub(super) evidence: &'a opt::DecrementEvidence,
-    /// The criterion at the judged point.
-    pub(super) cost: f64,
-    pub(super) analytic_hessian: &'a Option<Array2<f64>>,
-    pub(super) projected_gradient: &'a Array1<f64>,
-    pub(super) projected_grad_norm: f64,
-    pub(super) bounds: &'a (Array1<f64>, Array1<f64>),
-    pub(super) layout: OuterThetaLayout,
-    pub(super) stationarity_bound: f64,
-    pub(super) bound_source: StationarityBoundSource,
-}
 
 /// Take the Newton steps a refused point still has in it, and return the certificate at the point
 /// they reach (#2954).
@@ -57,27 +38,17 @@ pub(super) struct MintPolish<'a> {
 /// decide.
 pub(super) fn polish_the_mint(
     obj: &mut dyn OuterObjective,
-    config: &OuterConfig,
-    context: &str,
     result: &mut OuterResult,
-    inputs: MintPolish<'_>,
+    point: &JudgedPoint<'_>,
+    // The polish this walk has taken so far, `None` on the first verdict.
+    walk: Option<PolishWalk>,
+    decision: &OuterDecrementDecision,
+    evidence: &opt::DecrementEvidence,
+    bound: StationarityBound,
+    allow_certify_reseed: bool,
 ) -> Result<Option<OuterCriterionCertificate>, EstimationError> {
-    let MintPolish {
-        allow_certify_reseed,
-        fidelity,
-        polish,
-        decision,
-        evidence,
-        cost,
-        analytic_hessian,
-        projected_gradient,
-        projected_grad_norm,
-        bounds,
-        layout,
-        stationarity_bound,
-        bound_source,
-    } = inputs;
-    let mut record = match polish {
+    let (config, context, cost) = (point.config, point.context, point.cost);
+    let mut record = match walk {
         Some(walk) => walk.record,
         None => crate::model_types::NewtonPolishRecord {
             lambda_sq_before: evidence.lambda_sq,
@@ -104,9 +75,7 @@ pub(super) fn polish_the_mint(
     let settled = record.settled;
     record.lambda_sq_after = evidence.lambda_sq;
     record.settled = false;
-    let newton_step = analytic_hessian
-        .as_ref()
-        .and_then(|hessian| free_newton_step(hessian, &projected_gradient, &decision.face));
+    let newton_step = free_step(point, decision);
     let mut trial_ran = false;
     // Whether no step along Newton's direction lowered the criterion by more than `band_f` (#3012).
     let mut backtrack_unresolved = false;
@@ -125,19 +94,10 @@ pub(super) fn polish_the_mint(
         )
     } else if let Some(step) = newton_step.as_ref() {
         trial_ran = true;
-        match damped_newton_step(obj, config, &result.rho, step, bounds, cost, evidence) {
+        match damped_newton_step(obj, point, step, evidence) {
             Ok(taken) => {
                 return take_polish_step(
-                    obj,
-                    config,
-                    context,
-                    result,
-                    allow_certify_reseed,
-                    fidelity,
-                    record,
-                    taken,
-                    cost,
-                    evidence,
+                    obj, result, point, record, taken, evidence, allow_certify_reseed,
                 )
                 .map(Some);
             }
@@ -149,16 +109,16 @@ pub(super) fn polish_the_mint(
     } else {
         "the free Hessian is not positive definite".to_string()
     };
-    let mut refusal_source = bound_source;
+    let mut refusal_bound = bound;
     let plan = newton_step.as_ref().map_or(RailPlan::None, |step| {
         polish_rail_plan(
-            &result.rho,
-            &projected_gradient,
+            &point.rho,
+            &point.projected_gradient,
             step,
-            &bounds,
+            &point.bounds,
             &decision.face,
             &record.rails,
-            layout,
+            point.layout,
             config,
         )
     });
@@ -202,7 +162,7 @@ pub(super) fn polish_the_mint(
                             context,
                             result,
                             allow_certify_reseed,
-                            fidelity,
+                            CertificationFidelity::Mint,
                             Some(PolishWalk { record, judged }),
                         )
                         .map(Some);
@@ -227,7 +187,7 @@ pub(super) fn polish_the_mint(
             // A bound certifies only where it is the limit of the term. A literal one says where
             // the arithmetic ends (#2627).
             let native = native_coordinate(config.native_coordinate_order.as_deref(), index);
-            refusal_source = StationarityBoundSource::RepresentabilityFace;
+            refusal_bound.source = StationarityBoundSource::RepresentabilityFace;
             stopped = format!(
                 "{stopped}; coordinate {native} heads to its bound {bound:.6e}, a \
                  representability face rather than the term's derived limit model, so it \
@@ -246,7 +206,7 @@ pub(super) fn polish_the_mint(
         && let Some(step) = newton_step.as_ref()
     {
         trial_ran = true;
-        match damped_newton_step(obj, config, &result.rho, step, bounds, cost, evidence) {
+        match damped_newton_step(obj, point, step, evidence) {
             Ok(taken) => {
                 log::debug!(
                     "[CERTIFICATE] {context}: Newton-decrement polish continues past a \
@@ -256,16 +216,7 @@ pub(super) fn polish_the_mint(
                     evidence.lambda_sq,
                 );
                 return take_polish_step(
-                    obj,
-                    config,
-                    context,
-                    result,
-                    allow_certify_reseed,
-                    fidelity,
-                    record,
-                    taken,
-                    cost,
-                    evidence,
+                    obj, result, point, record, taken, evidence, allow_certify_reseed,
                 )
                 .map(Some);
             }
@@ -286,8 +237,9 @@ pub(super) fn polish_the_mint(
                 ))
             })?;
     }
-    result.final_hessian = analytic_hessian.clone();
-    if backtrack_unresolved && refusal_source != StationarityBoundSource::RepresentabilityFace {
+    result.final_hessian.clone_from(&point.hessian);
+    let to_a_literal_face = refusal_bound.source == StationarityBoundSource::RepresentabilityFace;
+    if backtrack_unresolved && !to_a_literal_face {
         // The decrement promised a decrease that the criterion does not have along Newton's
         // direction, so it says nothing about this point, and the caller's first-order rules
         // decide (#3228). In one fit it promised 0.499, and the full step raised the criterion by
@@ -325,8 +277,8 @@ pub(super) fn polish_the_mint(
             evidence.lambda_sq,
         ),
         result,
-        Some(projected_grad_norm),
-        StationarityBound::from_ladder(stationarity_bound, refusal_source),
+        Some(point.projected_grad_norm),
+        refusal_bound,
     ))
 }
 
@@ -343,14 +295,15 @@ pub(super) fn polish_the_mint(
 /// not certify, the point stays (`None`), and `probes_ran` says that the evaluator has left it.
 pub(super) fn settle_the_mint(
     obj: &mut dyn OuterObjective,
-    config: &OuterConfig,
-    context: &str,
     result: &mut OuterResult,
-    inputs: MintPolish<'_>,
+    point: &JudgedPoint<'_>,
+    walk: Option<PolishWalk>,
+    decision: &OuterDecrementDecision,
+    evidence: &opt::DecrementEvidence,
     probes_ran: &mut bool,
 ) -> Result<Option<OuterCriterionCertificate>, EstimationError> {
-    let MintPolish { polish, decision, evidence, cost, bounds: (lower, upper), .. } = inputs;
-    let mut record = polish.map_or_else(
+    let (lower, upper) = &point.bounds;
+    let mut record = walk.map_or_else(
         || NewtonPolishRecord {
             lambda_sq_before: evidence.lambda_sq,
             lambda_sq_after: f64::INFINITY,
@@ -366,17 +319,13 @@ pub(super) fn settle_the_mint(
         return Ok(None);
     }
     record.lambda_sq_after = evidence.lambda_sq;
-    let Some(step) = inputs
-        .analytic_hessian
-        .as_ref()
-        .and_then(|hessian| free_newton_step(hessian, inputs.projected_gradient, &decision.face))
-    else {
+    let Some(step) = free_step(point, decision) else {
         return Ok(None);
     };
-    let point = &result.rho + &step;
-    let inside = (0..point.len()).all(|k| {
+    let reached = &point.rho + &step;
+    let inside = (0..reached.len()).all(|k| {
         let margin = super::bridges::coordinate_rail_margin(lower[k], upper[k]);
-        step[k] == 0.0 || (point[k] > lower[k] + margin && point[k] < upper[k] - margin)
+        step[k] == 0.0 || (reached[k] > lower[k] + margin && reached[k] < upper[k] - margin)
     });
     if !inside {
         return Ok(None);
@@ -384,35 +333,26 @@ pub(super) fn settle_the_mint(
     *probes_ran = true;
     // Each point is judged from the reset state, not from the inner mode of the one before: the
     // value published there is the one a fit resumed at that point evaluates again.
-    let from_reset = super::run::terminal_state_is_reset(obj, config);
+    let from_reset = super::run::terminal_state_is_reset(obj);
     if from_reset {
         obj.reset();
     }
-    if let Ok((trial_cost, judged)) = judged_cost(obj, &point)
-        && trial_cost - cost <= evidence.band_f
+    if let Ok((trial_cost, judged)) = judged_cost(obj, &reached)
+        && trial_cost - point.cost <= evidence.band_f
     {
-        let taken = DampedNewtonStep { point, cost: trial_cost, judged, t: 1.0, settling: true };
+        let taken =
+            DampedNewtonStep { point: reached, cost: trial_cost, judged, t: 1.0, settling: true };
         let mut settled = result.clone();
-        match take_polish_step(
-            obj,
-            config,
-            context,
-            &mut settled,
-            false,
-            inputs.fidelity,
-            record,
-            taken,
-            cost,
-            evidence,
-        ) {
+        match take_polish_step(obj, &mut settled, point, record, taken, evidence, false) {
             Ok(certificate) => {
                 *result = settled;
                 return Ok(Some(certificate));
             }
             Err(error) if error.is_fatal_outer_evaluation() => return Err(error),
             Err(error) => log::debug!(
-                "[CERTIFICATE] {context}: the certified point stays, because the Newton step \
-                 from it does not certify: {error}"
+                "[CERTIFICATE] {}: the certified point stays, because the Newton step from it \
+                 does not certify: {error}",
+                point.context,
             ),
         }
     }
@@ -464,14 +404,12 @@ struct DampedNewtonStep {
 /// enter a face which only keeps numbers representable (#2627), is too long and is halved as well.
 fn damped_newton_step(
     obj: &mut dyn OuterObjective,
-    config: &OuterConfig,
-    rho: &Array1<f64>,
+    judged: &JudgedPoint<'_>,
     step: &Array1<f64>,
-    bounds: &(Array1<f64>, Array1<f64>),
-    cost: f64,
     evidence: &opt::DecrementEvidence,
 ) -> Result<DampedNewtonStep, String> {
-    let (lower, upper) = bounds;
+    let (config, rho, cost) = (judged.config, &judged.rho, judged.cost);
+    let (lower, upper) = &judged.bounds;
     let settling = !(0.5 * evidence.lambda_sq > evidence.band_f);
     let mut t = 1.0_f64;
     let mut full_step = None;
@@ -544,23 +482,15 @@ fn damped_newton_step(
 /// recursion re-owns that point with a value, gradient and Hessian evaluation.
 fn take_polish_step(
     obj: &mut dyn OuterObjective,
-    config: &OuterConfig,
-    context: &str,
     result: &mut OuterResult,
-    allow_certify_reseed: bool,
-    fidelity: CertificationFidelity,
+    from: &JudgedPoint<'_>,
     mut record: NewtonPolishRecord,
     taken: DampedNewtonStep,
-    cost: f64,
     evidence: &opt::DecrementEvidence,
+    allow_certify_reseed: bool,
 ) -> Result<OuterCriterionCertificate, EstimationError> {
-    let DampedNewtonStep {
-        point,
-        cost: trial_cost,
-        judged,
-        t,
-        settling,
-    } = taken;
+    let (context, cost) = (from.context, from.cost);
+    let DampedNewtonStep { point, cost: trial_cost, judged, t, settling } = taken;
     log::debug!(
         "[CERTIFICATE] {context}: Newton-decrement polish {} {}: λ̂²={:.3e} against \
          the tolerance {:.3e}; the Newton step at t={t:.3e} moves the \
@@ -577,13 +507,18 @@ fn take_polish_step(
     result.final_value = trial_cost;
     certify_outer_optimality_at_terminal_fidelity(
         obj,
-        config,
+        from.config,
         context,
         result,
         allow_certify_reseed,
-        fidelity,
+        CertificationFidelity::Mint,
         Some(PolishWalk { record, judged }),
     )
+}
+
+/// The Newton step of the judged point on the coordinates its decrement was taken over.
+fn free_step(point: &JudgedPoint<'_>, decision: &OuterDecrementDecision) -> Option<Array1<f64>> {
+    free_newton_step(point.hessian.as_ref()?, &point.projected_gradient, &decision.face)
 }
 
 /// The Newton step `−H_F⁻¹·g_F` on the free coordinates and zero on the railed ones (#2954). `None`
@@ -802,18 +737,11 @@ fn judged_cost(
     obj: &mut dyn OuterObjective,
     point: &Array1<f64>,
 ) -> Result<(f64, JudgedEvidence), EstimationError> {
-    crate::estimate::outer_eval_capture::begin_certificate_parts_capture();
-    let evaluation = obj.eval_with_order(point, OuterEvalOrder::ValueGradientHessian);
-    let evidence = crate::estimate::outer_eval_capture::take_certificate_evidence();
-    evaluation.map(|evaluation| {
-        (
-            evaluation.cost,
-            JudgedEvidence {
-                point: point.mapv(f64::to_bits),
-                evidence,
-            },
-        )
-    })
+    let (evaluation, evidence) = evaluate_with_certificate_evidence(true, || {
+        obj.eval_with_order(point, OuterEvalOrder::ValueGradientHessian)
+    });
+    let judged = JudgedEvidence { point: point.mapv(f64::to_bits), evidence };
+    evaluation.map(|evaluation| (evaluation.cost, judged))
 }
 
 /// The evidence of the certificate's own evaluation at `rho`, or, where that was answered from a

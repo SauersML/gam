@@ -142,15 +142,10 @@ impl FitConfig {
     pub(crate) fn marginal_slope_latent_measure(&self) -> crate::bms::LatentMeasureSpec {
         // Validated by `resolve`; an unresolved config keeps the gate rather
         // than failing on a spelling, and `"auto"` names the gate itself.
-        let named = self
-            .latent_measure
+        self.latent_measure
             .as_deref()
-            .and_then(|name| parse_latent_measure_spec(name).ok().flatten());
-        match named {
-            Some(measure) => measure,
-            None if self.frozen_score => crate::bms::LatentMeasureSpec::StandardNormal,
-            None => crate::bms::LatentMeasureSpec::default(),
-        }
+            .and_then(|name| parse_latent_measure_spec(name).ok().flatten())
+            .unwrap_or_default()
     }
 
     /// Normalize and validate the canonical configuration contract.
@@ -208,13 +203,6 @@ impl FitConfig {
         {
             return Err("transformation_normal_config requires a transformation-normal fit".to_string());
         }
-        if self.frozen_score
-            && (self.z_column.is_none()
-                || self.ctn_stage1.is_some()
-                || !self.requests_marginal_slope())
-        {
-            return Err("frozen_score requires a marginal-slope fit with an explicit z_column and no integrated CTN recipe".to_string());
-        }
         self.latent_measure = self
             .latent_measure
             .map(|value| value.trim().to_ascii_lowercase())
@@ -230,26 +218,19 @@ impl FitConfig {
                         .to_string(),
                 );
             }
-            if self.frozen_score || self.latent_measure.is_some() {
+            if self.latent_measure.is_some() {
                 return Err(
                     "declared_latent_law already fixes the latent measure; do not combine it with \
-                     frozen_score or latent_measure"
+                     latent_measure"
                         .to_string(),
                 );
             }
             self.declared_latent_law_grid()?;
         }
         if let Some(measure) = self.latent_measure.as_deref() {
-            let spec = parse_latent_measure_spec(measure)?;
+            parse_latent_measure_spec(measure)?;
             if !self.requests_marginal_slope() {
                 return Err("latent_measure applies to marginal-slope fits only".to_string());
-            }
-            // Compared by the law it names, so every spelling of the Gaussian
-            // declaration agrees with frozen_score.
-            if self.frozen_score && spec != Some(crate::bms::LatentMeasureSpec::StandardNormal) {
-                return Err(format!(
-                    "frozen_score declares the Gaussian latent law; it cannot be combined with latent_measure = '{measure}'"
-                ));
             }
         }
         if let Some(levels) = self.outer_start_levels.as_deref() {
@@ -282,21 +263,26 @@ impl FitConfig {
 
     /// The expectile levels this config requests, if any.
     ///
-    /// `Ok(Some(levels))` when `family` is `"expectile"` (optionally with
-    /// inline levels, `"expectile(0.9)"` or `"expectile(0.1, 0.9)"`);
-    /// `Ok(None)` for every other family with `expectile_tau` unset. The levels
-    /// are a parameter of the expectile family and never select it, so
-    /// `expectile_tau` with any other family (including an inferred one) is an
-    /// error rather than an ignored field. `Err` also when an expectile request
-    /// is malformed: a level outside `(0, 1)`, levels that are not strictly
-    /// increasing, inline levels that contradict `expectile_tau`, a
-    /// `noise_formula` beside a single level, or a frailty. When neither
-    /// spelling pins the levels, the single median level `[0.5]` (the ordinary
-    /// mean fit) is the default.
+    /// `Ok(Some(levels))` when `family` is `"expectile"`: those of `expectile_tau`, or the single
+    /// level `[0.5]` (the ordinary mean fit) without any. `Ok(None)` for every other family with
+    /// `expectile_tau` unset. The levels are a parameter of the expectile family and never select
+    /// it, so `expectile_tau` with any other family (including an inferred one) is an error rather
+    /// than an ignored field. `Err` also when an expectile request is malformed: a level inside the
+    /// name of the family or outside `(0, 1)`, levels that are not strictly increasing, a
+    /// `noise_formula` beside a single level, or a frailty.
     pub fn resolved_expectile_levels(&self) -> Result<Option<Vec<f64>>, String> {
         let trimmed = self.family.as_deref().map(str::trim).unwrap_or("");
         let lower = trimmed.to_ascii_lowercase();
-        if !(lower == "expectile" || lower.starts_with("expectile(")) {
+        // `tweedie(1.6)` has its number there, so this is easily tried.
+        if let Some(levels) = lower.strip_prefix("expectile(") {
+            let levels = levels.trim_end_matches(')');
+            return Err(format!(
+                "the levels of an expectile fit stand in expectile_tau: write \
+                 family = \"expectile\" and expectile_tau = [{levels}] \
+                 instead of family = \"{trimmed}\""
+            ));
+        }
+        if lower != "expectile" {
             return match &self.expectile_tau {
                 None => Ok(None),
                 Some(levels) => Err(format!(
@@ -307,38 +293,7 @@ impl FitConfig {
                 )),
             };
         }
-        // Optional inline levels: `expectile(0.9)` or `expectile(0.1, 0.5, 0.9)`.
-        let inline_levels = match lower.strip_prefix("expectile(") {
-            Some(rest) => {
-                let inner = rest.strip_suffix(')').ok_or_else(|| {
-                    format!(
-                        "expectile family levels must be written as `expectile(τ)` or \
-                         `expectile(τ₁, τ₂, …)`; got `{trimmed}`"
-                    )
-                })?;
-                let levels = inner
-                    .split(',')
-                    .map(|item| {
-                        item.trim().parse::<f64>().map_err(|_| {
-                            format!("expectile level `{}` is not a finite number", item.trim())
-                        })
-                    })
-                    .collect::<Result<Vec<f64>, _>>()?;
-                Some(levels)
-            }
-            None => None,
-        };
-        let levels = match (inline_levels, self.expectile_tau.clone()) {
-            (Some(a), Some(b)) if a != b => {
-                return Err(format!(
-                    "expectile levels given both inline (`{trimmed}`) and via expectile_tau \
-                     ({b:?}); supply exactly one"
-                ));
-            }
-            (Some(a), _) => a,
-            (None, Some(b)) => b,
-            (None, None) => vec![0.5],
-        };
+        let levels = self.expectile_tau.clone().unwrap_or_else(|| vec![0.5]);
         if levels.is_empty() {
             return Err("expectile_tau must name at least one expectile level".to_string());
         }
@@ -432,12 +387,15 @@ mod tests {
             let error = config(Some("expectile"), Some(&[0.5, tau])).resolve().unwrap_err();
             assert!(error.contains("strictly"), "{tau}: {error}");
         }
-        assert!(config(Some("expectile(1.5)"), None).resolve().is_err());
-        assert!(config(Some("expectile(0.9)"), Some(&[0.8])).resolve().is_err());
+        for levels in [None, Some(&[0.1, 0.9][..])] {
+            let error = config(Some("expectile(0.1, 0.9)"), levels).resolve().unwrap_err();
+            let instead = "write family = \"expectile\" and expectile_tau = [0.1, 0.9]";
+            assert!(error.contains(instead), "{error}");
+        }
         let resolved = config(Some("Expectile"), Some(&[0.9])).resolve().unwrap();
         assert_eq!(resolved.resolved_expectile_levels(), Ok(Some(vec![0.9])));
-        let inline = config(Some("expectile(0.25, 0.75)"), None).resolve().unwrap();
-        assert_eq!(inline.resolved_expectile_levels(), Ok(Some(vec![0.25, 0.75])));
+        let several = config(Some("expectile"), Some(&[0.25, 0.75])).resolve().unwrap();
+        assert_eq!(several.resolved_expectile_levels(), Ok(Some(vec![0.25, 0.75])));
         let median = config(Some("expectile"), None).resolve().unwrap();
         assert_eq!(median.resolved_expectile_levels(), Ok(Some(vec![0.5])));
     }
@@ -532,13 +490,6 @@ mod tests {
             .resolve()
             .expect("a z_column-selected marginal-slope fit accepts latent_measure");
         assert_eq!(resolved.latent_measure.as_deref(), Some("global-empirical"));
-        FitConfig {
-            z_column: Some("z".to_string()),
-            frozen_score: true,
-            ..FitConfig::default()
-        }
-        .resolve()
-        .expect("a z_column-selected marginal-slope fit accepts frozen_score");
 
         // A request that is not a marginal-slope fit is still refused, by name.
         let refused = FitConfig {
@@ -549,16 +500,6 @@ mod tests {
         .resolve()
         .expect_err("latent_measure outside a marginal-slope fit");
         assert_eq!(refused, "latent_measure applies to marginal-slope fits only");
-        let refused_frozen = FitConfig {
-            frozen_score: true,
-            ..FitConfig::default()
-        }
-        .resolve()
-        .expect_err("frozen_score outside a marginal-slope fit");
-        assert!(
-            refused_frozen.starts_with("frozen_score requires a marginal-slope fit"),
-            "{refused_frozen}"
-        );
     }
 
     #[test]

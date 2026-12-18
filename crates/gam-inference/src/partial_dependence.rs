@@ -116,14 +116,15 @@ pub enum HeldValue {
     Number(f64),
 }
 
-/// The columns a term's partial effect reads: the swept axes, and the columns
-/// held at the value the spec records (a by level, a numeric by at one, or a
-/// linear interaction's categorical gates). Indices are training columns.
+/// The columns a term's partial effect reads. Indices are training columns.
+#[derive(Default)]
 struct ResolvedTerm {
+    /// The columns it is swept over.
     axis_cols: Vec<usize>,
     /// Axes the block reads at a level set it records, as encoded values.
     axis_level_sets: Vec<(usize, Vec<f64>)>,
-    pins: Vec<(usize, f64)>,
+    /// The `by=` column and the value it is held at: the block's level, or one.
+    pin: Option<(usize, f64)>,
     /// The training column of a numeric by, whose smooth is reported as its coefficient function.
     numeric_by: Option<usize>,
 }
@@ -286,30 +287,16 @@ pub fn partial_dependence_table(
     let mut values = Array2::from_shape_fn((grid.nrows(), template.len()), |(_, column)| {
         template[column]
     });
-    let mut held = Vec::with_capacity(resolved.pins.len());
-    for &(training_col, value) in &resolved.pins {
-        let column = column_of(training_col)?;
-        values.column_mut(column).fill(value);
-        let schema_column = &schema.columns[column];
-        let shown = match schema_column.kind {
-            ColumnKindTag::Categorical => HeldValue::Level(
-                schema_column
-                    .levels
-                    .get(value as usize)
-                    .filter(|_| value >= 0.0 && value.fract() == 0.0)
-                    .cloned()
-                    .ok_or_else(|| {
-                        FitFailure::input(format!(
-                            "partial_dependence: term {term:?} holds factor {:?} at code {value}, \
-                             which is not one of its {} saved levels",
-                            schema_column.name,
-                            schema_column.levels.len()
-                        ))
-                    })?,
-            ),
+    let mut held = Vec::new();
+    if let Some((training_col, value)) = resolved.pin {
+        let index = column_of(training_col)?;
+        values.column_mut(index).fill(value);
+        let column = &schema.columns[index];
+        let shown = match column.kind {
+            ColumnKindTag::Categorical => HeldValue::Level(level_label(column, value, term)?),
             ColumnKindTag::Binary | ColumnKindTag::Continuous => HeldValue::Number(value),
         };
-        held.push((schema_column.name.clone(), shown));
+        held.push((column.name.clone(), shown));
     }
     let quantity = match resolved.numeric_by {
         Some(training_col) => PartialDependenceQuantity::CoefficientFunction {
@@ -337,6 +324,19 @@ pub fn partial_dependence_table(
     })
 }
 
+/// The label of the saved level encoded as `value`.
+fn level_label(column: &SchemaColumn, value: f64, term: &str) -> Result<String, FitFailure> {
+    let level = column.levels.get(value as usize);
+    level.filter(|_| value >= 0.0 && value.fract() == 0.0).cloned().ok_or_else(|| {
+        FitFailure::input(format!(
+            "partial_dependence: term {term:?} reads factor {:?} at code {value}, which is not one \
+             of its {} saved levels",
+            column.name,
+            column.levels.len()
+        ))
+    })
+}
+
 /// The levels a factor axis takes: the level set the block records when it
 /// records one, else every saved level of a categorical column, and `{0, 1}`
 /// for a binary column. A continuous column the block does not level is numeric.
@@ -360,19 +360,7 @@ fn axis_levels_of(
     let labels = values
         .iter()
         .map(|&value| match column.kind {
-            ColumnKindTag::Categorical => column
-                .levels
-                .get(value as usize)
-                .filter(|_| value >= 0.0 && value.fract() == 0.0)
-                .cloned()
-                .ok_or_else(|| {
-                    FitFailure::input(format!(
-                        "partial_dependence: term {term:?} records level code {value} of factor \
-                         {:?}, which is not one of its {} saved levels",
-                        column.name,
-                        column.levels.len()
-                    ))
-                }),
+            ColumnKindTag::Categorical => level_label(column, value, term),
             ColumnKindTag::Binary | ColumnKindTag::Continuous => Ok(format!("{value}")),
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -396,9 +384,7 @@ fn resolve_term(spec: &TermCollectionSpec, term: &str) -> Result<ResolvedTerm, W
     if let Some(linear) = spec.linear_terms.iter().find(|linear| linear.name == term) {
         return Ok(ResolvedTerm {
             axis_cols: linear.feature_cols.clone(),
-            axis_level_sets: Vec::new(),
-            pins: Vec::new(),
-            numeric_by: None,
+            ..ResolvedTerm::default()
         });
     }
     if let Some(effect) = spec
@@ -418,8 +404,7 @@ fn resolve_term(spec: &TermCollectionSpec, term: &str) -> Result<ResolvedTerm, W
             axis_level_sets: levels
                 .map(|(place, &column)| (column, levels_from_bits(&frozen.levels(place))))
                 .collect(),
-            pins: Vec::new(),
-            numeric_by: None,
+            ..ResolvedTerm::default()
         });
     }
     if let Some(smooth) = spec.smooth_terms.iter().find(|smooth| smooth.name == term) {
@@ -453,7 +438,7 @@ fn resolve_term(spec: &TermCollectionSpec, term: &str) -> Result<ResolvedTerm, W
         return Ok(ResolvedTerm {
             axis_cols,
             axis_level_sets,
-            pins: pin.into_iter().collect(),
+            pin,
             numeric_by,
         });
     }

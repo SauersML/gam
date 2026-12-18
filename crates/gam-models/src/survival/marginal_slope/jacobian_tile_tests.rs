@@ -1,12 +1,11 @@
 #![cfg(test)]
-//! The rigid survival kernel's row tiles of `J · F` against a double-double
+//! The rigid survival rows' tiles of `J · F` against a double-double
 //! reference, on every storage a design can have. A sparse design forms each entry by
 //! a row product and a gauged operator forms `X·(T·F)`, so the gate is accuracy, not
 //! equal bits.
 
 use super::test_support::rigid_family;
 use super::*;
-use crate::row_kernel::RowKernel;
 use faer::sparse::{SparseColMat, Triplet};
 use gam_linalg::matrix::{
     BlockDesignOperator, CoefficientTransformOperator, DenseDesignMatrix, DesignBlock,
@@ -94,7 +93,7 @@ fn design(source: &DesignSource, storage: Storage) -> DesignMatrix {
 }
 
 struct Fixture {
-    kernel: SurvivalMarginalSlopeRowKernel<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>,
+    rows: RigidRows<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>,
     time: [DesignSource; 3],
     marginal: DesignSource,
     slope: DesignSource,
@@ -144,15 +143,12 @@ fn fixture(time_storage: Storage, covariate_storage: Storage) -> Fixture {
             beta: beta_slope,
         },
     ];
-    let kernel = SurvivalMarginalSlopeRowKernel::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>::new(
-        family,
-        block_states,
-    );
-    let p = RowKernel::n_coefficients(&kernel);
+    let rows = RigidRows::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>::new(&family, &block_states);
+    let p = rows.channels.coefficient_count();
     assert_eq!(p, TIME_COLS + MARGINAL_COLS + SLOPE_COLS);
     let factor = Array2::from_shape_fn((p, FACTOR_RANK), |(k, c)| noise(k, c, 9.0) * 2.0);
     Fixture {
-        kernel,
+        rows,
         time,
         marginal,
         slope,
@@ -165,8 +161,12 @@ fn tiled_jf(fixture: &Fixture) -> Array2<f64> {
     let mut jf = Array2::<f64>::zeros((N_ROWS, STATIC_SLOPE_PRIMARIES * FACTOR_RANK));
     for start in (0..N_ROWS).step_by(256) {
         let end = (start + 256).min(N_ROWS);
-        let tile = fixture.kernel.jacobian_action_matrix_rows(fixture.factor.view(), start, end);
-        jf.slice_mut(s![start..end, ..]).assign(&tile);
+        let channels = &fixture.rows.channels;
+        let primaries = channels.at_primaries(&channels.design_rows(&(start..end)), &fixture.factor);
+        for (primary, tile) in primaries.iter().enumerate() {
+            let columns = primary * FACTOR_RANK..(primary + 1) * FACTOR_RANK;
+            jf.slice_mut(s![start..end, columns]).assign(tile);
+        }
     }
     jf
 }
@@ -250,16 +250,27 @@ fn worst_scaled_error(jf: &Array2<f64>, exact: &Array2<f64>, mass: &Array2<f64>)
     worst
 }
 
-/// The per-row product: one `jacobian_action` per row and factor column.
-fn per_row_jf(fixture: &Fixture) -> Array2<f64> {
+/// The rows' steps along one factor column after the other.
+fn steps_jf(fixture: &Fixture) -> Array2<f64> {
     let mut jf = Array2::<f64>::zeros((N_ROWS, STATIC_SLOPE_PRIMARIES * FACTOR_RANK));
-    for row in 0..N_ROWS {
-        for c in 0..FACTOR_RANK {
-            let column = fixture.factor.column(c).to_vec();
-            let action = RowKernel::jacobian_action(&fixture.kernel, row, &column);
-            for (primary, value) in action.iter().enumerate() {
+    for (c, column) in fixture.factor.columns().into_iter().enumerate() {
+        let steps = fixture.rows.channels.steps::<STATIC_SLOPE_PRIMARIES>(&column.to_owned());
+        for (row, step) in steps.expect("a direction over all coefficients").iter().enumerate() {
+            for (primary, value) in step.iter().enumerate() {
                 jf[[row, primary * FACTOR_RANK + c]] = *value;
             }
+        }
+    }
+    jf
+}
+
+/// The product with each row's whole Jacobian.
+fn jacobian_jf(fixture: &Fixture) -> Array2<f64> {
+    let mut jf = Array2::<f64>::zeros((N_ROWS, STATIC_SLOPE_PRIMARIES * FACTOR_RANK));
+    for (row, mut line) in jf.rows_mut().into_iter().enumerate() {
+        let jacobian = fixture.rows.channels.jacobian::<STATIC_SLOPE_PRIMARIES>(row);
+        for (slot, value) in line.iter_mut().zip(&jacobian.dot(&fixture.factor)) {
+            *slot = *value;
         }
     }
     jf
@@ -269,7 +280,7 @@ fn per_row_jf(fixture: &Fixture) -> Array2<f64> {
 /// sum: a gauged entry's `(1 + GAUGE_RANK)·cols` products per design, two designs, each
 /// product of three doubles.
 #[test]
-fn row_tiles_and_single_rows_are_accurate_on_every_storage_2337() {
+fn tiles_steps_and_jacobians_are_accurate_on_every_storage_2337() {
     let terms = (3 + 2 * (1 + GAUGE_RANK) * MARGINAL_COLS) as f64;
     let unit = terms * f64::EPSILON / 2.0;
     let gamma_bound = unit / (1.0 - unit);
@@ -281,7 +292,12 @@ fn row_tiles_and_single_rows_are_accurate_on_every_storage_2337() {
     ] {
         let fixture = fixture(time_storage, covariate_storage);
         let (exact, mass) = reference_jf(&fixture);
-        for (route, jf) in [("tile", tiled_jf(&fixture)), ("single row", per_row_jf(&fixture))] {
+        let routes = [
+            ("tile", tiled_jf(&fixture)),
+            ("steps", steps_jf(&fixture)),
+            ("jacobian", jacobian_jf(&fixture)),
+        ];
+        for (route, jf) in routes {
             let worst = worst_scaled_error(&jf, &exact, &mass);
             assert!(
                 worst <= gamma_bound,

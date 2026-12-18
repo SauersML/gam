@@ -794,16 +794,6 @@ mod tests {
                 },
             }
         }
-
-        pub(crate) fn replace_coefficient_design(&mut self, design: DesignMatrix) {
-            assert_eq!(
-                design.nrows(),
-                self.nrows,
-                "test replacement must preserve slope layout row count"
-            );
-            self.current_width = design.ncols();
-            self.coefficient_design = design;
-        }
     }
 
     impl From<DesignMatrix> for SlopeLayout {

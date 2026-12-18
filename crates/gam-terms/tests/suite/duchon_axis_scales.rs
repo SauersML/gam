@@ -3,7 +3,7 @@
 
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
 use gam_terms::basis::{
-    BasisMetadata, CenterStrategy, DesignPsiDerivatives, DuchonBasisSpec, DuchonNullspaceOrder,
+    CenterStrategy, DesignPsiDerivatives, DuchonBasisSpec, DuchonNullspaceOrder,
     DuchonOperatorPenaltySpec, FixedRowSpaceProjector, ImplicitDesignPsiDerivative,
     MaternLengthScale, OneDimensionalBoundary, PsiDerivative,
     PsiDerivative::{First, Second},
@@ -61,24 +61,9 @@ fn the_derivatives_in_the_scales_are_those_of_the_design_2735() {
         let mut spec = spec(CenterStrategy::FarthestPoint { num_centers: 8 }, 1.0, contrast);
         spec.length_scale = Some(MaternLengthScale::fixed(length_scale));
         let basis = build_duchon_basis(data.view(), &spec).expect("a basis");
-        let BasisMetadata::Duchon {
-            centers,
-            identifiability_transform,
-            radial_reparam,
-            aniso_log_scales,
-            ..
-        } = &basis.metadata
-        else {
-            panic!("{case}: not a Duchon basis");
-        };
         // Scales that are given are used as they are, also when they are 0.
-        assert_eq!(*aniso_log_scales, spec.aniso_log_scales, "{case}");
-        spec.center_strategy = CenterStrategy::UserProvided(centers.clone());
-        spec.radial_reparam = radial_reparam.clone();
-        spec.identifiability = match identifiability_transform.clone() {
-            Some(transform) => SpatialIdentifiability::FrozenTransform { transform },
-            None => SpatialIdentifiability::None,
-        };
+        assert_eq!(basis.spec.aniso_log_scales, spec.aniso_log_scales, "{case}");
+        let spec = basis.spec;
         let design = |steps: [f64; 2]| {
             let mean = (steps[0] + steps[1]) / 2.0;
             let mut moved = spec.clone();
@@ -92,8 +77,8 @@ fn the_derivatives_in_the_scales_are_those_of_the_design_2735() {
         let derivatives = build_duchon_basis_log_kappa_derivatives(
             data.view(),
             &spec,
-            centers.view(),
-            identifiability_transform.as_ref(),
+            spec.center_strategy.centers().expect("a built smooth has its centers").view(),
+            spec.identifiability.chart(),
             true,
         );
         let DesignPsiDerivatives::Scales(operator) = derivatives.expect("derivatives").design else {
@@ -143,9 +128,7 @@ fn a_design_that_is_not_stored_has_orthonormal_radial_columns_1818() {
     spec.identifiability = SpatialIdentifiability::None;
     let basis = build_duchon_basis_within(data.view(), &spec, 1);
     let basis = basis.expect("a basis");
-    let BasisMetadata::Duchon { radial_reparam: Some(radial), .. } = &basis.metadata else {
-        panic!("the radial columns are not turned");
-    };
+    let radial = basis.spec.radial_reparam.as_ref().expect("the radial columns are turned");
     assert!(radial.ncols() > 0);
     for column in 0..radial.ncols() {
         let mut unit = Array1::<f64>::zeros(basis.design.ncols());
@@ -172,11 +155,8 @@ fn a_kept_basis_gives_the_design_of_the_fit_1718() {
     spec.aniso_log_scales = None;
     spec.identifiability = SpatialIdentifiability::None;
     let fitted = build_duchon_basis(data.view(), &spec).expect("a basis");
-    let BasisMetadata::Duchon { radial_reparam: Some(radial), .. } = &fitted.metadata else {
-        panic!("the radial columns are not turned");
-    };
-    spec.radial_reparam = Some(radial.clone());
-    let kept = build_duchon_basis(data.view(), &spec).expect("the kept basis");
+    assert!(fitted.spec.radial_reparam.is_some(), "the radial columns are not turned");
+    let kept = build_duchon_basis(data.view(), &fitted.spec).expect("the kept basis");
     let gaps = fitted.design.to_dense() - kept.design.to_dense();
     let worst = gaps.iter().fold(0.0, |worst: f64, gap| worst.max(gap.abs()));
     assert!(worst <= 1e-9 && gaps.iter().all(|gap| gap.is_finite()), "off by {worst:e}");

@@ -5,7 +5,7 @@ use crate::estimate::criterion_fixture::CriterionFixture;
 use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use gam_terms::smooth::BlockwisePenalty;
 use ndarray::{Array1, Array2, array};
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::Arc;
 
 const LEVELS: usize = 32;
 
@@ -40,7 +40,7 @@ fn change_the_mode(state: &RemlState<'_>, change: impl FnOnce(&mut crate::pirls:
     change(&mut mode);
     mode.cache_compacted = false;
     let key = state.rhokey_sanitized(&array![0.0]).expect("a key");
-    let mut cache = state.cache_manager.pirls_cache.write().expect("the cache");
+    let mut cache = held(&state.cache_manager.pirls_cache);
     cache.insert(key, Arc::new(mode), 1, None);
 }
 
@@ -151,13 +151,13 @@ fn a_mode_in_rotated_coordinates_goes_to_the_dense_route_without_a_second_solve(
     let solved = evaluated(&state).expect("a sparse mode");
     change_the_mode(&state, |mode| {
         mode.coordinate_frame = crate::pirls::PirlsCoordinateFrame::TransformedQs;
+        mode.iteration = usize::MAX;
     });
-    state.last_inner_iters.store(usize::MAX, Ordering::Relaxed);
     let rerouted = evaluated(&state).expect("a dense bundle");
     assert!(matches!(rerouted.geometry.geometry, RemlGeometry::DenseSpectral));
     assert_eq!(rerouted.geometry.reason, "pirls_frame_not_sparse_native");
     assert!(rerouted.sparse_exact.is_none());
-    assert_eq!(state.last_inner_iters.load(Ordering::Relaxed), usize::MAX);
+    assert_eq!(rerouted.pirls_result.iteration, usize::MAX, "a second solve");
     let [rerouted, solved] = [&rerouted, &solved].map(|bundle| &bundle.pirls_result);
     assert_eq!(rerouted.beta_transformed.as_ref(), solved.beta_transformed.as_ref());
 }

@@ -698,8 +698,8 @@ fn a_solve_beside_the_search_holds_its_precision_2632() {
     let state = state(&y, &w, &x, &cfg);
     let held = 11.0_f64;
     state.frozen_scale.store(held.to_bits(), Ordering::Relaxed);
-    let result = state.execute_pirls_stateless_for_test(&array![0.0]).expect("a Beta fit");
-    match result.likelihood.resolved_scale().expect("a Beta scale") {
+    let bundle = state.obtain_eval_bundle(&array![0.0]).expect("a Beta fit");
+    match bundle.pirls_result.likelihood.resolved_scale().expect("a Beta scale") {
         gam_problem::ResolvedLikelihoodScale::BetaPrecision { precision, estimated: false } => {
             assert_eq!(precision.value().to_bits(), held.to_bits());
         }
@@ -714,14 +714,13 @@ fn a_solve_beside_the_search_holds_its_precision_2632() {
 #[test]
 fn the_held_precision_does_not_depend_on_a_start_2363() {
     let (y, w, x, cfg) = shares();
-    let scale = cfg.likelihood.resolved_scale().expect("a Beta scale");
     let held = |start: Option<Array1<f64>>| {
         let state = state(&y, &w, &x, &cfg);
         if let Some(start) = &start {
             state.setwarm_start_original_beta(Some(start.view()));
             assert!(state.current_original_basis_beta().is_some(), "the start is installed");
         }
-        freeze_lambda_search_nuisance_at_canonical_anchor(&state, &scale, 1, 0)
+        freeze_lambda_search_nuisance_at_canonical_anchor(&state, 0)
             .expect("a precision at the anchor");
         let beta = state.current_original_basis_beta().expect("a start for the search");
         (f64::from_bits(state.frozen_scale.load(Ordering::Relaxed)), beta.to_vec())
@@ -737,9 +736,8 @@ fn the_held_precision_does_not_depend_on_a_start_2363() {
 fn a_search_without_a_precision_does_not_start_2363() {
     let (y, w, x, cfg) = shares();
     let cfg = cfg.with_max_iterations(0);
-    let scale = cfg.likelihood.resolved_scale().expect("a Beta scale");
     let state = state(&y, &w, &x, &cfg);
-    let refused = freeze_lambda_search_nuisance_at_canonical_anchor(&state, &scale, 1, 0);
+    let refused = freeze_lambda_search_nuisance_at_canonical_anchor(&state, 0);
     let named = |reason: &str| {
         reason.contains("one beta precision") && reason.contains("without converging")
     };

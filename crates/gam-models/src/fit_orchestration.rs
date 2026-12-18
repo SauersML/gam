@@ -24,9 +24,8 @@ use crate::gamlss::{
 };
 
 use crate::survival::latent::{
-    LatentBinaryTermFitResult, LatentBinaryTermSpec, LatentSurvivalTermFitResult,
-    LatentSurvivalTermSpec, fit_latent_binary_terms, fit_latent_survival_terms,
-    latent_hazard_loading,
+    LatentResponse, LatentSurvivalTermFitResult, LatentSurvivalTermSpec,
+    fit_latent_survival_terms, latent_hazard_loading,
 };
 
 use crate::survival::lognormal_kernel::FrailtySpec;
@@ -119,7 +118,7 @@ pub use gam_terms::inference::formula_dsl::LinkWiggleFormulaSpec;
 pub use gam_terms::smooth_descriptor::SmoothOverride;
 pub use gam_terms::{FitNoteSink, FitNotes};
 use gam_terms::term_builder::{
-    build_termspec, column_map_with_alias, enable_scale_dimensions, resolve_role_col,
+    build_termspec, column_map_with_alias, resolve_role_col,
 };
 
 mod deviation;

@@ -415,6 +415,7 @@ pub(crate) fn start_past_the_saddle(
         rho: rho_current.clone(),
         block_beta,
         agreement: None,
+        along: Vec::new(),
     })
 }
 

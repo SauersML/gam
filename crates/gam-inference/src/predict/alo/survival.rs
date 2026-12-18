@@ -3,23 +3,20 @@
 use gam_models::sigma_link::exp_sigma_inverse_from_eta_scalar;
 use gam_models::quadrature::QuadratureContext;
 use gam_models::survival::latent::{
-    LATENT_SURVIVAL_EVENT_INTERVAL, fixed_latent_hazard_frailty,
+    LATENT_SURVIVAL_EVENT_INTERVAL, LatentResponse, fixed_latent_hazard_frailty,
 };
 use gam_models::survival::predict::{
     FittedSurvivalBlocks, LatentWindowRows, LocationScaleRows, LogHazardRows, MarginalSlopeRows,
 };
 use gam_models::survival::{
-    CauseSpecificSurvivalAloRowInput, LatentBinaryAloRowInput, LatentSurvivalAloRowInput,
-    LatentSurvivalAloSigma, SurvivalLikelihoodMode, SurvivalLocationScaleAloRowInput,
-    SurvivalLocationScaleAloWiggleInput,
-    cause_specific_survival_alo_row_geometry,
-    latent_binary_alo_row_geometry, latent_survival_alo_row_geometry,
+    CauseSpecificSurvivalAloRowInput, LatentSurvivalAloRowInput, LatentSurvivalAloSigma,
+    SurvivalLikelihoodMode, SurvivalLocationScaleAloRowInput, SurvivalLocationScaleAloWiggleInput,
+    cause_specific_survival_alo_row_geometry, latent_survival_alo_row_geometry,
     replay_saved_survival_marginal_slope_alo, require_saved_survival_likelihood_mode,
     survival_derivative_guard_for_likelihood, survival_event_code_from_value,
     survival_location_scale_alo_row_geometry, survival_location_scale_time_wiggle_basis_authority,
 };
 use gam_problem::BlockRole;
-use ndarray::Axis;
 
 use super::*;
 
@@ -173,28 +170,17 @@ fn latent_alo(
     ];
     let mode = require_saved_survival_likelihood_mode(model)
         .map_err(|error| invalid(format!("saved survival ALO likelihood mode: {error}")))?;
-    if mode == SurvivalLikelihoodMode::LatentBinary {
-        coordinates.push(coordinate("mu", covariates, &mean_range));
-        return multicoordinate_alo(model, events.len(), coordinates, |row| {
-            latent_binary_alo_row_geometry(LatentBinaryAloRowInput {
-                quadrature: &quadrature,
-                hazard_loading,
-                event: events[row],
-                prior_weight: observations.prior_weights[row],
-                entry_at_origin: entry_at_origin[row],
-                q_entry: q_entry[row],
-                q_exit: q_exit[row],
-                mu: mu[row],
-                sigma,
-                unloaded_mass_entry: unloaded_mass_entry[row],
-                unloaded_mass_exit: unloaded_mass_exit[row],
-            })
-        });
+    let response = match mode {
+        SurvivalLikelihoodMode::LatentBinary => LatentResponse::EventByExit,
+        _ => LatentResponse::EventTime,
+    };
+    // Their places among the row's primaries. The third is the rate at the exit, which only the time
+    // of an event reads, and the fourth the right end of an interval, which only an interval has.
+    let mut live = vec![0_usize, 1];
+    if response == LatentResponse::EventTime {
+        coordinates.push(coordinate("qdot-exit", &time.exit_rate, &time_range));
+        live.push(2);
     }
-    coordinates.push(coordinate("qdot-exit", &time.exit_rate, &time_range));
-    // The row program's own coordinates. The fourth is the right end of an interval, which only an
-    // interval-censored fit has.
-    let mut live = vec![0, 1, 2];
     if let Some(right) = right {
         coordinates.push(coordinate("q-right", &right.design, &time_range));
         live.push(3);
@@ -214,8 +200,10 @@ fn latent_alo(
         None => LatentSurvivalAloSigma::Fixed(sigma),
     };
     multicoordinate_alo(model, events.len(), coordinates, |row| {
-        let geometry = latent_survival_alo_row_geometry(LatentSurvivalAloRowInput {
+        latent_survival_alo_row_geometry(LatentSurvivalAloRowInput {
             quadrature: &quadrature,
+            response,
+            coordinates: &live,
             hazard_loading,
             event_code: match (&right, events[row]) {
                 (Some(_), 1) => LATENT_SURVIVAL_EVENT_INTERVAL,
@@ -233,14 +221,6 @@ fn latent_alo(
             unloaded_mass_exit: unloaded_mass_exit[row],
             unloaded_mass_right: right.as_ref().map_or(0.0, |(_, mass)| mass[row]),
             unloaded_hazard_exit: unloaded_hazard_exit[row],
-        })?;
-        Ok(AloRowGeometry {
-            nll_score: geometry.nll_score.select(Axis(0), &live),
-            observed_hessian: geometry
-                .observed_hessian
-                .select(Axis(0), &live)
-                .select(Axis(1), &live),
-            coordinate_values: geometry.coordinate_values.select(Axis(0), &live),
         })
     })
 }

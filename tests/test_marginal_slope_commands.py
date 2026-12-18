@@ -127,11 +127,11 @@ def test_a_transformation_score_enters_a_marginal_slope_model(
 
     _, reference = people(200)
     z, study = people(200)
-    surface = "duchon(pc1, pc2, centers=10)"
+    surface = "duchon(pc1, pc2, centers=10, scale_dims=true)"
     transform, scored = tmp_path / "transform.gam", tmp_path / "score.csv"
     gam(
         gam_program, "fit", write(tmp_path / "reference.csv", **reference), f"raw ~ {surface}",
-        "--family", "transformation-normal", "--scale-dimensions", "--out", transform,
+        "--family", "transformation-normal", "--out", transform,
     )
     raw = write(tmp_path / "raw.csv", **study)
     gam(gam_program, "transformation-score", transform, raw, "--out", scored)
@@ -163,8 +163,5 @@ def test_a_transformation_score_enters_a_marginal_slope_model(
     ]:
         model = tmp_path / "model.gam"
         options = ["--z-column", "z", "--slope-formula", surface + wiggle, *options]
-        gam(
-            gam_program, "fit", table, formula + wiggle, *options, "--scale-dimensions",
-            "--out", model,
-        )
+        gam(gam_program, "fit", table, formula + wiggle, *options, "--out", model)
         gam(gam_program, "predict", model, table, "--out", tmp_path / "out.csv")

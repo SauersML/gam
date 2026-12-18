@@ -130,9 +130,7 @@ pub fn glm_residuals(
             prior_weights.len()
         );
     }
-    likelihood
-        .resolved_scale()
-        .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
+    likelihood.resolved_scale()?;
     let LikelihoodSpec { response, link } = &likelihood.spec;
     let mut out = Array1::<f64>::zeros(eta.len());
     for i in 0..eta.len() {

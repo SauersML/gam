@@ -1,5 +1,56 @@
 ## Unreleased
 
+- **`scale_dimensions=` of `gamfit.fit` and `--scale-dimensions` of `gam fit` are gone.** Ask for one length scale
+  per axis in the term: `gamfit.fit(data, "y ~ matern(x, z, scale_dims=true)")` instead of
+  `gamfit.fit(data, "y ~ matern(x, z)", scale_dimensions=True)`. Thin plates of several covariates take it too, as in
+  `tps(x, z, scale_dims=true)`: the term becomes the Duchon spline with the same kernel and polynomials and one
+  gradient penalty per axis, as with the old switch. Beside it, a thin plate refuses `length_scale=` and
+  `double_penalty=`, which the switch ignored without a word. A thin plate of one covariate refuses `scale_dims=true`.
+- **`frozen_score` is gone; `latent_measure` says the same.** Write
+  `config={"latent_measure": "gaussian"}` instead of `config={"frozen_score": True}`. A score made by a first
+  stage (`ctn_stage1`) is still taken as Gaussian, and another `latent_measure` beside it is refused.
+- **The level of an expectile fit has one place.** Instead of `family="expectile(0.9)"` write
+  `family="expectile", expectile_tau=0.9`, and `expectile_tau=[0.1, 0.9]` for several levels. The old line is
+  refused, with the new one in the message. The name that a fitted model prints stays as it was.
+- **`difference_smooth()` has two options less.** `n_sim=` and `seed=` set how the band for the whole curve is
+  simulated. The number of draws follows from the level, as in `partial_dependence()`, and a band is the same in
+  every run. Its table no longer has `covariance_corrected`, which said the same as `covariance_kind`.
+  `PartialEffect.simulations` and `PartialEffect.seed` are gone, also from the JSON of `gam partial-effect`.
+- **A survival location that varies in time has its bound in the model.** With `threshold_time_k` the location
+  can outrun the clock, and a row's survival would then rise at the time it leaves. The search met this only as
+  steps that the row refused. It is now a bound on the coefficients at every row's exit time: the fit can stop
+  on it, and the covariance and the smoothing criterion count it. A scale that varies in time (`sigma_time_k`)
+  has no such bound yet; its fits can still be refused, with the row in the message.
+- **`curv()` fits a response without a signal.** Where the data hold nothing for the smooth, the penalty switches
+  it off, and its criterion no longer depends on the length scale. Rounding then decided whether the fit was
+  refused, with "constant-curvature profile has no derivative". A bend too small to be measured now counts as
+  none, and the fit is a constant.
+- **The mean of a binomial location-scale prediction is more exact.** It is one integral over the logarithm of
+  the scale now, where a rule for threshold and scale together was off by up to 0.015 when the threshold is
+  uncertain against the scale. Bands, and models with a flexible link, keep that rule.
+- **A term's curve is given where its band can't be.** With very few events the data can say too little for the
+  mean of the posterior, which a band lies around. `partial_dependence()`, `plot_terms()`,
+  `difference_smooth()` and `gam partial-effect` then give the curve alone. The standard errors and the bands
+  are `NaN`, empty in a CSV file and `null` in JSON. A warning and `PartialEffect.band_missing` give the reason.
+  `gam report` ended with the refusal of `predict()` for such a model. It now leaves out the residuals and says why.
+- **A Duchon smooth no longer shrinks its own plane.** Its bending penalty also charged the slopes of the plane,
+  with 1.5e-8 of the curvature's size. That is nothing in most fits. Where the smoothing is very strong, as for
+  data that lie on a plane, it pulled the plane towards a constant. The criterion left it out and its slope in the
+  length scale did not, so the search for a length scale could go the wrong way there. The slopes keep the
+  penalty of their own.
+- **The smoothing search without second derivatives takes fewer steps.** Some models give the search for the
+  smoothing parameters only slopes. When a step reached a point where the model couldn't be fitted, that search
+  tried many more steps before it went on; now such a point only shortens the step. One of its tests for
+  convergence compared a value with itself and could end the search while the criterion was still falling. It now
+  compares the new value with the last one.
+- **Smooths that end as straight lines are found in fewer steps.** Where the data want a smoothing parameter to
+  be infinite, the search went out by a factor of e per step, up to eight steps in a row, each a fit of the
+  model. Once nothing else is left to gain it now goes to the end in one step. A
+  yes/no model with three smooths and 50,000 rows takes 7 such fits instead of 15, with the same result.
+- **Rust: a built smooth is described by the spec that builds it again.** `BasisBuildResult::spec` and
+  `SmoothTerm::basis` have the knots, centers, scales and chart that the build found, in the types a model is
+  specified and saved in. The enum `BasisMetadata` is gone. `SmoothTerm::placed_chart()` is the chart of the fitted
+  coefficients.
 - **A marginal slope that learns its frailty can be saved and predicts.** With `frailty_kind="gaussian-shift"` and
   no `frailty_sd=`, where the data can tell the two apart, the fit found the standard deviation and then ended
   with "requires a fixed GaussianShift sigma". The model now keeps the one that the fit found.
@@ -76,6 +127,15 @@
   score. Predictions, their errors, leave-one-out results and the conditional residual of such models change.
   The saved file now carries the first columns as well, so models saved before have to be fitted again. Fits
   without such a search predict as before.
+- **A value far out no longer stops a yes/no marginal slope.** The fit ended with "runaway detected" as soon as
+  the predictor of one row reached 35. One row with a very large covariate does that in a sound fit, and one
+  try of the smoothing search was enough to end it. Separation is told from the likelihood itself, and the fit
+  then takes the Jeffreys prior. The old rule stood before that and refused such data too. Fits that ended well
+  are unchanged.
+- **A survival marginal slope whose length scale is searched can be saved.** When the score depends on the
+  covariates and the main formula has a smooth without `length_scale=`, saving was refused, because the saved
+  model could not rebuild the columns its score was standardised on. It now carries them, as the yes/no model
+  does. Survival models saved before have to be fitted again; their predictions stay the same.
 - **A marginal slope with residual columns no longer promises a second derivative it lacks.** Under the
   Jeffreys prior its search was told that the criterion has an exact Hessian, and each point that asked
   for one was refused. The search now runs on the exact gradient there.
@@ -134,6 +194,10 @@
   `y ~ matern(x)` on 20,000 rows could give 0.0 for a curve that followed a wave. The matrix now
   comes from the root of the covariance and keeps its digits, and so do the frequentist covariance and the
   reference degrees of freedom, which are read from it.
+- **The slope of a separated yes/no fit no longer depends on the number of rows.** Such a fit has the
+  Jeffreys prior, which stopped telling small amounts of information apart too early. With rows one unit
+  apart and the events on one side of zero, the slope was 0.86 for 100 rows and 3.17 for 1,000. It is now
+  the same for 100, 1,000 and 10,000 rows to one part in a thousand.
 - **A separated yes/no fit averages its predictions over its own posterior.** Such a fit has the Jeffreys
   prior, and its predictions were averaged over the normal at the mode. With the last 12 of 300 rows as the
   events, the predicted probabilities added up to 17.8. They are now averaged over the normal nearest to the
@@ -322,7 +386,8 @@ Fit saved models again: files from older versions are refused.
 
 ### Changed names
 
-An old name in a formula or an option is refused, and the error gives the new one.
+An old name in a formula or of a family is refused, and the error gives the new one. An old argument of
+`gamfit.fit` is refused as an unexpected keyword, without the new name.
 
 | Before | Now |
 | --- | --- |
@@ -442,6 +507,9 @@ posterior diagnostic, and in `gamfit.reml` `gaussian_reml_fit_formula`, `init_la
 
 ### Fixed: results that were wrong
 
+- `predict()` without an interval gave the most likely coefficients' prediction as `posterior_mean` where a
+  constrained fit with a straight mean has no posterior mean. It now refuses such a fit with the reason, as it
+  did with an interval or a curved link. `design_matrix()` and `coefficients` still give that prediction.
 - Fits could stop at a point that is not the optimum, without a warning. `y ~ x` and default smooths could also lose a real slope: for a Poisson response with an offset, 0.1.277 lost 12 slopes in 30 simulated tables of 240 rows; now none is lost.
 - With four smooths and 100,000 simulated rows, 0.1.277 stopped at a bad optimum. A Gaussian fit took about 6 s with an error of 0.075, and takes about 11 s with 0.020 now. A Poisson fit that 0.1.277 had not finished after 200 s takes about 68 s, with an error of 0.022 (eight threads, two runs each, measured shortly before the release). The error is the RMSE of the predicted mean on new rows, divided by the standard deviation of the true mean.
 - A gamma fit of the same size takes about 95 s instead of about 60, because its smooths can now grow, and its error falls from 0.094 to 0.016. With 10,000 rows it takes about 3 s instead of 5 (two runs each).

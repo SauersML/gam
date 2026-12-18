@@ -633,11 +633,7 @@ impl<'a> GamWorkingModel<'a> {
         eta += &self.offset;
         self.workspace.eta_buf = eta;
         if !self.scale_held {
-            let estimated = self
-                .likelihood
-                .estimated_scale()
-                .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-            if estimated.is_some() {
+            if self.likelihood.estimated_scale()?.is_some() {
                 // No mean is fitted yet, so there are no degrees of freedom to charge (#4075).
                 let scale = estimate_scale_from_eta(
                     &self.likelihood,

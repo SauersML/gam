@@ -91,7 +91,7 @@ impl OuterWalkSignals {
 ///
 /// Where a search has ended, the branch looks for a second solution that counts. If there is one, its
 /// criterion is from then on the average over both ([`ModeLine`]), and the driver searches on from
-/// there.
+/// there. A branch that averages [`Self::along`] a line from the start is not asked.
 pub(crate) struct ExactCoefficientModeBranch {
     /// The incumbent mode every evaluation is solved from, beside the fit's
     /// fixed start.
@@ -117,7 +117,7 @@ pub(crate) struct ExactCoefficientModeBranch {
     /// The latest converged derivative-bearing evaluation since the last accepted
     /// step, held until the optimizer reports that step accepted.
     pending_iterate: Option<(Vec<u64>, CustomFamilyWarmStart)>,
-    /// The line through two solutions along which every evaluation is averaged.
+    /// The line along which every evaluation is averaged.
     line: Option<ModeLine>,
 }
 
@@ -141,6 +141,15 @@ impl ExactCoefficientModeBranch {
             pending_iterate: None,
             line: None,
         }
+    }
+
+    /// A branch whose criterion is the average along `line`.
+    pub(crate) fn along(line: ModeLine, signals: OuterWalkSignals) -> Self {
+        Self { line: Some(line), ..Self::new(signals) }
+    }
+
+    pub(crate) fn averages(&self) -> bool {
+        self.line.is_some()
     }
 
     /// Fold in the accepted steps and walk resets reported since the previous
@@ -204,7 +213,8 @@ impl ExactCoefficientModeBranch {
                 }
             }
         };
-        let selection = if self.signals.search_has_ended.swap(false, Ordering::Relaxed) {
+        let search_has_ended = self.signals.search_has_ended.swap(false, Ordering::Relaxed);
+        let selection = if search_has_ended && !self.averages() {
             self.averaged_over_two(point, theta, selection)?
         } else {
             self.record(eval_mode, theta, selection.result.warm_start.clone());
@@ -236,7 +246,7 @@ impl ExactCoefficientModeBranch {
             return Ok(found);
         };
         let average = point.along(&line, Some(&first), EvalMode::ValueOnly)?;
-        *self = Self { line: Some(line), ..Self::new(self.signals.clone()) };
+        *self = Self::along(line, self.signals.clone());
         self.record(EvalMode::ValueOnly, theta, average.result.warm_start.clone());
         self.signals.averages.store(true, Ordering::Relaxed);
         Ok(average)

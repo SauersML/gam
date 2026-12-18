@@ -11,23 +11,6 @@ pub(crate) fn duchon_scaling_exponent(p_order: usize, s_order: usize, k_dim: usi
     k_dim as f64 - 2.0 * (p_order + s_order) as f64
 }
 
-/// The first and second derivative by `ln κ` of `F(r) = κ^a G(κr)`, for the exponent `a`:
-/// `aF + rF'` and `a²F + (2a + 1)rF' + r²F''`.
-#[inline(always)]
-pub(crate) fn scaled_log_kappa_derivatives(
-    value: f64,
-    radial_first: f64,
-    radialsecond: f64,
-    exponent: f64,
-    r: f64,
-) -> (f64, f64) {
-    let first = exponent * value + r * radial_first;
-    let second = exponent * exponent * value
-        + (2.0 * exponent + 1.0) * r * radial_first
-        + r * r * radialsecond;
-    (first, second)
-}
-
 /// The direction of a derivative by the logarithms of the scales.
 ///
 /// The squared distance with scales is `Σ_a exp(2ψ_a) h_a²`. The search moves the `ψ_a` themselves:
@@ -42,73 +25,43 @@ pub enum DuchonPsiDirection {
     Axis(usize),
 }
 
-/// The first derivative by `ψ_a` and the second by `ψ_a` twice of `F(r) = κ^E G(κr)`.
+/// The first and the second derivative along `direction` of `F(r) = κ^E G(κr)`, from
+/// `radial = [F, F', F'']` at the distance `r`.
 ///
-/// With the share `σ_a` of the axis in the squared distance ([`duchon_axis_shares`]), `A = rF'`,
+/// With the shares `σ_a` of the axes in the squared distance ([`duchon_axis_shares`]), `A = rF'`,
 /// `B = r²F'' − rF'` and `c = E/d`:
 ///
 /// ```text
-/// ∂F/∂ψ_a       = cF + Aσ_a
-/// ∂²F/∂ψ_a∂ψ_b  = Bσ_aσ_b + cA(σ_a + σ_b) + 2Aσ_a δ_ab + c²F
+/// ∂F/∂ψ   = EF + rF'        ∂²F/∂ψ²   = E²F + (2E + 1)rF' + r²F''
+/// ∂F/∂ψ_a = cF + Aσ_a       ∂²F/∂ψ_a² = Bσ_a² + 2cAσ_a + 2Aσ_a + c²F
 /// ```
 ///
-/// Nothing is divided by `r`, so both are finite at a center. The sums over all axes are the
-/// derivatives of [`scaled_log_kappa_derivatives`], because the `σ_a` sum to 1.
-#[inline(always)]
-pub(crate) fn duchon_axis_log_kappa_derivatives(
-    value: f64,
-    radial_first: f64,
-    radialsecond: f64,
-    exponent: f64,
-    r: f64,
-    dim: usize,
-    axis_share: f64,
-    second_axis_share: f64,
-    same_axis: bool,
-) -> (f64, f64) {
-    let a_term = r * radial_first;
-    let b_term = r * r * radialsecond - a_term;
-    let c = exponent / dim.max(1) as f64;
-    let first = c * value + a_term * axis_share;
-    let second = b_term * axis_share * second_axis_share
-        + c * a_term * (axis_share + second_axis_share)
-        + if same_axis {
-            2.0 * a_term * axis_share
-        } else {
-            0.0
-        }
-        + c * c * value;
-    (first, second)
-}
-
-/// The first and second derivative of a function of the distance along `direction`.
+/// Nothing is divided by `r`, so all are finite at a center. The first derivatives by the axes sum
+/// to that by `ψ`, because the `σ_a` sum to 1.
 #[inline(always)]
 pub(crate) fn duchon_direction_derivatives(
     direction: DuchonPsiDirection,
-    value: f64,
-    radial_first: f64,
-    radialsecond: f64,
+    [value, first, second]: [f64; 3],
     exponent: f64,
     r: f64,
-    dim: usize,
     axis_shares: &[f64],
 ) -> (f64, f64) {
     match direction {
-        DuchonPsiDirection::Global => {
-            scaled_log_kappa_derivatives(value, radial_first, radialsecond, exponent, r)
-        }
-        DuchonPsiDirection::Axis(a) => {
-            let share = axis_shares.get(a).copied().unwrap_or(0.0);
-            duchon_axis_log_kappa_derivatives(
-                value,
-                radial_first,
-                radialsecond,
-                exponent,
-                r,
-                dim,
-                share,
-                share,
-                true,
+        DuchonPsiDirection::Global => (
+            exponent * value + r * first,
+            exponent * exponent * value + (2.0 * exponent + 1.0) * r * first + r * r * second,
+        ),
+        DuchonPsiDirection::Axis(axis) => {
+            let share = axis_shares[axis];
+            let slope = r * first;
+            let bend = r * r * second - slope;
+            let c = exponent / axis_shares.len() as f64;
+            (
+                c * value + slope * share,
+                bend * share * share
+                    + c * slope * (share + share)
+                    + 2.0 * slope * share
+                    + c * c * value,
             )
         }
     }
@@ -142,7 +95,9 @@ pub(crate) fn duchon_frozen_radial_chart(
             return Ok(z_kernel);
         }
         crate::bail_invalid_basis!(
-            "Duchon {site} ψ-derivative requires the frozen data-metric radial reparam V, but the spec carries none while the constrained kernel block has {} columns. The forward build adopts a fresh V(ψ) for this spec, so a derivative taken in the raw Z chart is the exact derivative of a different penalty (#2638). Replay BasisMetadata::Duchon::radial_reparam onto the spec first, as the κ-optimizer does.",
+            "internal: the {site} derivatives of a Duchon smooth with {} kernel columns need the \
+             `radial_reparam` of the built spec. Without it a build turns the columns anew at \
+             every length scale, and these would be the derivatives of another penalty (#2638)",
             z_kernel.ncols()
         );
     };

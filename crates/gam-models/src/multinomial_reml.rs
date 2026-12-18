@@ -2463,7 +2463,7 @@ mod tests {
         let widest = accumulation_growth(rows) * rows as f64 * weight;
         let Err(gam_problem::CustomFamilyError::InnerSolveNotConverged {
             terminal:
-                Some(gam_problem::InnerConvergenceTerminalState::JointNewton {
+                Some(gam_problem::InnerConvergenceTerminalState {
                     stationarity_residual,
                     ..
                 }),

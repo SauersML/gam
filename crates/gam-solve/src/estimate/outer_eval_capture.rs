@@ -440,6 +440,45 @@ pub fn republish_certificate_evidence(evidence: &CertificateEvidence) {
     if_armed(&CERTIFICATE_EVIDENCE, |held| *held = evidence.clone());
 }
 
+/// What this thread's channels held before an evaluation with a capture of its own. They hold it
+/// again when this is dropped, so also after a panic.
+struct HeldChannels {
+    seed: Option<OuterSeedCapture>,
+    audit: Option<RhoOuterAudit>,
+    evidence: Option<CertificateEvidence>,
+    residual: Option<(ProjectedKktResidual, InnerResidualSource)>,
+}
+
+impl Drop for HeldChannels {
+    fn drop(&mut self) {
+        SEED_CAPTURE.set(self.seed.take());
+        RHO_AUDIT.set(self.audit.take());
+        CERTIFICATE_EVIDENCE.set(self.evidence.take());
+        CERTIFICATE_BAND_RESIDUAL.set(self.residual.take());
+    }
+}
+
+/// Run `evaluate` with a capture of its own, armed if `armed`, and return what it published. A
+/// probe or an audit that waits on this thread hears nothing of it: they ask for the criterion, and
+/// this is one of the evaluations it is made of. Those can run side by side, also where a thread
+/// takes up a second one while it waits within the first. Ask whether a certificate listens before
+/// they start: another thread does not know.
+pub fn with_own_certificate_evidence<R>(
+    armed: bool,
+    evaluate: impl FnOnce() -> R,
+) -> (R, Option<CertificateEvidence>) {
+    let held = HeldChannels {
+        seed: SEED_CAPTURE.take(),
+        audit: RHO_AUDIT.take(),
+        evidence: CERTIFICATE_EVIDENCE.replace(armed.then(CertificateEvidence::default)),
+        residual: CERTIFICATE_BAND_RESIDUAL.take(),
+    };
+    let out = evaluate();
+    let own = CERTIFICATE_EVIDENCE.take();
+    drop(held);
+    (out, own)
+}
+
 /// The record an evaluation names its outer Hessian's missing terms in: the armed capture's,
 /// or one nobody reads.
 pub fn missing_curvature_record() -> Arc<OnceLock<&'static str>> {
@@ -567,5 +606,35 @@ mod tests {
         assert_eq!(sum.penalty_share, Some(8.0));
         assert_eq!((sum.fixed_beta, sum.logdet_h, sum.logdet_s), (5.0, 0.5, -4.0));
         assert_eq!(sum.total, 1.5);
+    }
+
+    /// An evaluation within another one, one that nobody listens to and one that panics leave every
+    /// capture with what its own evaluation told it.
+    #[test]
+    fn an_own_capture_gives_back_what_the_thread_held() {
+        let tell = |error| record_certificate_quadrature(QuadratureCharge { error });
+        let told = |evidence: CertificateEvidence| evidence.quadrature.map(|charge| charge.error);
+        begin_certificate_parts_capture();
+        enable_rho_outer_audit();
+        tell(1.0);
+        let ((inner, unheard), outer) = with_own_certificate_evidence(true, || {
+            assert!(take_rho_outer_audit().is_none(), "the audit is not asked about a part");
+            tell(2.0);
+            let ((), inner) = with_own_certificate_evidence(true, || tell(3.0));
+            let ((), unheard) = with_own_certificate_evidence(false, || tell(4.0));
+            (inner, unheard)
+        });
+        assert_eq!(inner.and_then(told), Some(3.0));
+        assert!(unheard.is_none());
+        assert_eq!(outer.and_then(told), Some(2.0));
+        let ended = std::panic::catch_unwind(|| {
+            with_own_certificate_evidence::<()>(true, || {
+                tell(5.0);
+                panic!("an evaluation that ends early");
+            })
+        });
+        assert!(ended.is_err());
+        assert_eq!(told(take_certificate_evidence()), Some(1.0));
+        assert!(take_rho_outer_audit().is_some());
     }
 }

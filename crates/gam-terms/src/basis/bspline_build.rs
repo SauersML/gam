@@ -81,7 +81,7 @@ pub fn select_centers_by_strategy(
 pub fn build_bspline_basis_1d(
     data: ArrayView1<'_, f64>,
     spec: &BSplineBasisSpec,
-) -> Result<BasisBuildResult, BasisError> {
+) -> Result<BasisBuildResult<BSplineBasisSpec>, BasisError> {
     build_bspline_basis_1d_realizing(data, spec, true)
 }
 
@@ -91,7 +91,7 @@ pub(crate) fn build_bspline_basis_1d_realizing(
     data: ArrayView1<'_, f64>,
     spec: &BSplineBasisSpec,
     realize_penalties: bool,
-) -> Result<BasisBuildResult, BasisError> {
+) -> Result<BasisBuildResult<BSplineBasisSpec>, BasisError> {
     let functions = CurveFunctions::place(data, spec)?;
     let degree = functions.degree();
     let (knots, natural) = functions.splines()?;
@@ -141,10 +141,12 @@ pub(crate) fn build_bspline_basis_1d_realizing(
         affine_offset,
         active_penalties: filtered.active,
         dropped_penalties: filtered.dropped,
-        metadata: BasisMetadata::Curve {
-            functions,
-            identifiability_transform: transform,
-            anchor_offset_coeffs,
+        // The chart has the end conditions in it, and a build with a chart does not apply them
+        // again. They stay in the spec, where an anchored end decides about the intercept (#1265).
+        spec: BSplineBasisSpec {
+            knotspec: functions.knotspec(),
+            identifiability: transform.into(),
+            ..spec.clone()
         },
     })
 }
@@ -449,11 +451,10 @@ pub fn analyze_penalty_block(penalty: &Array2<f64>) -> Result<CanonicalPenaltyBl
     if penalty.nrows() != penalty.ncols() {
         crate::bail_dim_basis!("penalty matrix must be square when analyzing penalty");
     }
-    let (sym_penalty, eigenvalues, eigenvectors) = spectral_summary(penalty)?;
+    let (_, eigenvalues, eigenvectors) = spectral_summary(penalty)?;
     let (rank, nullity, negative_dim) = split_spectrum(&eigenvalues);
     Ok(CanonicalPenaltyBlock {
         rank_tol: spectral_tolerance(&eigenvalues),
-        sym_penalty,
         eigenvalues,
         eigenvectors,
         rank,
@@ -883,9 +884,8 @@ pub(crate) fn ridge_on_values(
 
 /// The free directions of `primary` as orthonormal columns, `None` where there are none.
 ///
-/// A declared frame overrides the rank (#2445). The null space of a curvature is a theorem, and the
-/// penalty of a Duchon spline has a ridge of `√ε` on just those directions (gam#880, #1816). A rank
-/// would let that ridge decide, on a frame that turns with the length scale (#2444).
+/// A declared frame overrides the rank (#2445). The null space of a curvature is a theorem, and a
+/// frame found from the matrix would turn with the length scale (#2444).
 /// [`ConstructiveQuadratic::restricted`] carries the frame into every chart.
 pub(crate) fn free_functions(
     primary: &ConstructiveQuadratic,

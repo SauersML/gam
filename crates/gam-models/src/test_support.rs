@@ -5,8 +5,76 @@ use crate::custom_family::{
     CustomFamily, CustomFamilyBlockPsiDerivative, ParameterBlockSpec, ParameterBlockState,
     build_embedded_dense_psi_operator,
 };
+use crate::bms::LatentMeasureKind;
+use crate::inference::model::SavedLatentZNormalization;
+use crate::inference::predict_io::BernoulliMarginalSlopePredictor;
 use crate::latent_anchor::AnchorGridOwned;
+use gam_problem::types::{LikelihoodScaleMetadata, LikelihoodSpec, LogLikelihoodNormalization};
+use gam_problem::{InverseLink, StandardLink};
+use gam_solve::estimate::{FitArtifacts, FittedBlock, FittedLinkState, UnifiedFitResultParts};
+use gam_solve::pirls::PirlsStatus;
 use ndarray::{Array1, Array2};
+
+/// The marginal-slope predictor of a standard normal score with the coefficient `q` in the marginal
+/// index, `b` in the slope and nothing else. A test states what it changes.
+pub(crate) fn rigid_predictor(q: f64, b: f64) -> BernoulliMarginalSlopePredictor {
+    BernoulliMarginalSlopePredictor {
+        beta_marginal: Array1::from_elem(1, q),
+        beta_slope: Array1::from_elem(1, b),
+        beta_score_warp: None,
+        beta_link_dev: None,
+        beta_residual: None,
+        base_link: InverseLink::Standard(StandardLink::Probit),
+        z_column: "z".to_string(),
+        latent_z_normalization: SavedLatentZNormalization { mean: 0.0, sd: 1.0 },
+        latent_z_conditional_calibration: None,
+        latent_measure: LatentMeasureKind::StandardNormal,
+        prepared_law: Default::default(),
+        baseline_marginal: 0.0,
+        baseline_slope: 0.0,
+        score_warp_runtime: None,
+        link_deviation_runtime: None,
+        residual_repair: None,
+        gaussian_frailty_sd: None,
+    }
+}
+
+/// What a converged probit fit of 16 rows with these blocks is assembled from: every criterion and
+/// both covariances are zero. A test states what it changes.
+pub(crate) fn fit_parts(blocks: Vec<FittedBlock>) -> UnifiedFitResultParts {
+    let p: usize = blocks.iter().map(|block| block.beta.len()).sum();
+    // Assembly requires the top-level λ to be the blocks' λ in block order.
+    let lambdas: Array1<f64> =
+        blocks.iter().flat_map(|block| block.lambdas.iter().copied()).collect();
+    UnifiedFitResultParts {
+        blocks,
+        training_sample_size: 16,
+        training_response_fingerprint: None,
+        log_lambdas: lambdas.mapv(f64::ln),
+        lambdas,
+        likelihood_family: Some(LikelihoodSpec::binomial_probit()),
+        likelihood_scale: LikelihoodScaleMetadata::FixedDispersion { phi: 1.0 },
+        log_likelihood_normalization: LogLikelihoodNormalization::Full,
+        log_likelihood: 0.0,
+        deviance: 0.0,
+        reml_score: Some(0.0),
+        stable_penalty_term: 0.0,
+        penalized_objective: Some(0.0),
+        outer_iterations: 0,
+        outer_gradient_norm: None,
+        standard_deviation: 1.0,
+        covariance_conditional: Some(Array2::zeros((p, p))),
+        covariance_corrected: Some(Array2::zeros((p, p))),
+        inference: None,
+        fitted_link: FittedLinkState::Standard(None),
+        geometry: None,
+        block_states: Vec::new(),
+        pirls_status: PirlsStatus::Converged,
+        max_abs_eta: 0.0,
+        artifacts: FitArtifacts::default(),
+        inner_cycles: 0,
+    }
+}
 
 /// `at`, with its coordinate `axis` moved by `step`.
 pub(crate) fn moved(at: &Array1<f64>, axis: usize, step: f64) -> Array1<f64> {
@@ -185,86 +253,4 @@ pub(crate) fn skewed_grid() -> AnchorGridOwned {
         .collect();
     let total: f64 = raw.iter().sum();
     AnchorGridOwned::new(nodes, raw.into_iter().map(|w| w / total).collect())
-}
-
-/// Shared pinning check for the `RowKernel` dense overrides (gam#3035): each
-/// dispatched override must agree with the generic per-row reduction.
-pub(crate) mod dense_overrides {
-    use crate::row_kernel::{
-        RowKernel, build_row_kernel_cache, row_kernel_directional_derivative,
-        row_kernel_directional_derivative_all_axes, row_kernel_directional_derivative_generic,
-        row_kernel_hessian_dense, row_kernel_hessian_dense_generic,
-        row_kernel_second_directional_derivative, row_kernel_second_directional_derivative_all_axes,
-    };
-    use ndarray::Array2;
-
-    fn max_gap(fast: &Array2<f64>, reference: &Array2<f64>) -> f64 {
-        assert_eq!(fast.dim(), reference.dim());
-        fast.iter()
-            .zip(reference.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f64, f64::max)
-    }
-
-    fn max_abs(matrix: &Array2<f64>) -> f64 {
-        matrix.iter().fold(0.0_f64, |acc, value| acc.max(value.abs()))
-    }
-
-    /// Worst relative gap of every dense override against its generic reduction.
-    fn override_gaps<const K: usize>(
-        kern: &(impl RowKernel<K> + Sync),
-        d_beta: &[f64],
-        d_beta_u: &[f64],
-    ) -> [f64; 4] {
-        let p = kern.n_coefficients();
-        let cache = build_row_kernel_cache(kern).expect("row-kernel cache");
-        let hessian = row_kernel_hessian_dense(kern, &cache).expect("dispatched dense Hessian");
-        let hessian_generic = row_kernel_hessian_dense_generic(kern, &cache.hessians);
-        let hessian_gap = max_gap(&hessian, &hessian_generic) / max_abs(&hessian_generic).max(f64::MIN_POSITIVE);
-
-        let directional = row_kernel_directional_derivative(kern, d_beta).expect("dispatched Hdot");
-        let directional_generic =
-            row_kernel_directional_derivative_generic(kern, d_beta).expect("generic Hdot");
-        let directional_gap =
-            max_gap(&directional, &directional_generic) / max_abs(&directional_generic).max(f64::MIN_POSITIVE);
-
-        let first = row_kernel_directional_derivative_all_axes(kern).expect("dispatched all-axes Hdot");
-        let second =
-            row_kernel_second_directional_derivative_all_axes(kern, d_beta_u).expect("dispatched all-axes H2dot");
-        assert_eq!((first.len(), second.len()), (p, p));
-        let mut first_gap = 0.0_f64;
-        let mut second_gap = 0.0_f64;
-        for axis in 0..p {
-            let mut e_a = vec![0.0; p];
-            e_a[axis] = 1.0;
-            let first_generic =
-                row_kernel_directional_derivative_generic(kern, &e_a).expect("generic per-axis Hdot");
-            let second_generic = row_kernel_second_directional_derivative(kern, d_beta_u, &e_a)
-                .expect("generic per-axis H2dot");
-            first_gap = first_gap.max(max_gap(&first[axis], &first_generic) / max_abs(&first_generic).max(f64::MIN_POSITIVE));
-            second_gap =
-                second_gap.max(max_gap(&second[axis], &second_generic) / max_abs(&second_generic).max(f64::MIN_POSITIVE));
-        }
-        [hessian_gap, directional_gap, first_gap, second_gap]
-    }
-
-    /// Assert every dense override matches the generic reduction, relative to
-    /// the largest entry, within `relative_band`.
-    pub(crate) fn assert_dense_overrides_match_generic<const K: usize>(
-        label: &str,
-        kern: &(impl RowKernel<K> + Sync),
-        d_beta: &[f64],
-        d_beta_u: &[f64],
-        relative_band: f64,
-    ) {
-        let gaps = override_gaps(kern, d_beta, d_beta_u);
-        let names = ["dense Hessian", "directional derivative", "all-axes first", "all-axes second"];
-        for (name, gap) in names.iter().zip(gaps) {
-            assert!(
-                gap <= relative_band,
-                "{label}: the {name} override differs from the generic reduction by {gap:e} relative"
-            );
-        }
-        eprintln!("{label}: relative gaps [{}]", gaps.map(|gap| format!("{gap:.2e}")).join(", "));
-    }
 }

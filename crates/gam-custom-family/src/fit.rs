@@ -269,22 +269,15 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         let accepted_steps = Arc::new(AtomicUsize::new(0));
         let problem = problem.with_accepted_step_counter(Arc::clone(&accepted_steps));
         let mut objective = problem
-            .build_objective_with_eval_order(
+            .objective(
                 CustomOuterState::with_accepted_steps(starting_mode.clone(), accepted_steps)
                     .with_fixed_starts(fixed_starts.clone())
                     .along(line),
-                |outer: &mut CustomOuterState, rho: &Array1<f64>| {
-                    let eval = criterion.evaluate(family, outer, rho, OuterEvalOrder::Value)?;
-                    Ok(eval.cost)
-                },
-                |outer: &mut CustomOuterState, rho: &Array1<f64>| {
-                    criterion.evaluate(family, outer, rho, OuterEvalOrder::ValueGradientHessian)
-                },
                 |outer: &mut CustomOuterState, rho: &Array1<f64>, order: OuterEvalOrder| {
                     criterion.evaluate(family, outer, rho, order)
                 },
-                Some(|outer: &mut CustomOuterState| outer.reset()),
             )
+            .with_reset(|outer: &mut CustomOuterState| outer.reset())
             .with_seed_inner_state(|outer: &mut CustomOuterState, beta: &Array1<f64>| {
                 outer.seed_cached_beta(n_rho, specs, beta)
             })

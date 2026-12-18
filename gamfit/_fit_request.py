@@ -42,7 +42,6 @@ class ScalarFitOptions(TypedDict, total=False):
     frailty_kind: str | None
     frailty_sd: float | None
     hazard_loading: str | None
-    scale_dimensions: bool | None
     firth: bool | None
     noise_formula: str | None
     noise_offset: str | None

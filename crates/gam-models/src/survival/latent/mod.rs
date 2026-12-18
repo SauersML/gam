@@ -1,6 +1,5 @@
-//! Latent survival and shared latent-interval support.
+//! Latent survival: a survival fit whose hazard carries a lognormal frailty.
 
-pub mod interval;
 mod survival;
 
 pub use survival::*;

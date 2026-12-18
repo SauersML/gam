@@ -60,6 +60,8 @@ Everything else lives in a public submodule, imported on first access
 
 ::: gamfit.results.PredictionResult
 
+::: gamfit.results.AffineDesign
+
 ::: gamfit.results.CompetingRisksPrediction
 
 ::: gamfit.results.CompetingRisksCIF
@@ -162,6 +164,8 @@ See [Exceptions](exceptions.md) for the hierarchy and when each is raised.
 
 ::: gamfit.errors.SchemaMismatchError
 
+::: gamfit.errors.GamInferenceWarning
+
 ## Topology selection
 
 ::: gamfit.topology.TopologySelection
@@ -173,6 +177,14 @@ See [Exceptions](exceptions.md) for the hierarchy and when each is raised.
 ::: gamfit.topology.TopologySelectionError
 
 ::: gamfit.topology.select_topology
+
+## Event histories
+
+::: gamfit.fit_event_history
+
+::: gamfit.EventHistoryModel
+
+::: gamfit.EventHistoryPredictor
 
 ## Staged coordinates
 

@@ -11,6 +11,7 @@ use gam_problem::{BetaLogisticState, EvalMode, LinkComponent, MixtureLinkSpec};
 use gam_solve::mixture_link::state_fromspec;
 use ndarray::{Array1, array};
 
+mod event_rate;
 mod fits;
 mod time_axis;
 mod wiggle_rows;

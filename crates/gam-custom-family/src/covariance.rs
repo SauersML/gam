@@ -29,7 +29,6 @@ pub(crate) fn joint_penalty_gradient(
         );
     }
     if let Some(bundle) = joint_full_width {
-        let bundle = bundle.at(beta.view());
         bundle.add_curvature_into(beta.view(), &mut out);
         bundle.add_pull_into(&mut out);
     }
@@ -340,7 +339,7 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
     let mode = flatten_state_betas(states, specs);
     let p = mode.len();
     let certified = inner.certified_curvature()?;
-    let joint = options.joint_penalties.as_deref().map(|bundle| bundle.at(mode.view()));
+    let joint = options.joint_penalties.as_deref();
     let mut gram = certified.likelihood.clone();
     if let Some(jeffreys) = certified.jeffreys.as_ref() {
         gram += jeffreys;
@@ -351,14 +350,14 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
         &mut precision,
         &ranges,
         inner.penalties.s_lambdas(),
-        joint.as_deref(),
+        joint,
     );
     symmetrize_in_place(&mut precision);
     let penalty_gradient = joint_penalty_gradient(
         &ranges,
         inner.penalties.s_lambdas(),
         &mode,
-        options.joint_penalties.as_deref(),
+        joint,
     );
     let criterion_gram = family
         .criterion_curvature_family()
@@ -375,10 +374,9 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
         criterion_gram,
     };
 
-    let block_constraints = collect_block_linear_constraints(family, states, specs)?;
-    let constraints =
-        assemble_joint_linear_constraints(&block_constraints, &ranges, p)?;
-    let constraints = constraints.map(|constraints| constraints.to_dense()).transpose()?;
+    let constraints = joint_constraint_set(family, states, specs)?
+        .map(|constraints| constraints.to_dense())
+        .transpose()?;
     let mut improper_posterior = None;
     if !family.joint_jeffreys_term_required() {
         let binding = constraints

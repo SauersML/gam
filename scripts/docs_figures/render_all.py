@@ -250,8 +250,7 @@ def render_marginal_slope_3d() -> None:
     log("[marginal-slope] fitting joint Duchon smooth over (pc1, pc2, z)")
     model = gamfit.fit(
         data,
-        "case ~ duchon(pc1, pc2, z, centers=40)",
-        scale_dimensions=True,
+        "case ~ duchon(pc1, pc2, z, centers=40, scale_dims=true)",
     )
     log("[marginal-slope] fit complete")
 

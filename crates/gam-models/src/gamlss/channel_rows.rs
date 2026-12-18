@@ -1,8 +1,10 @@
 //! Derivatives of a likelihood whose row `i` sees the coefficients only through
-//! `K` channels `η_c = X_c[i]·β_c`.
+//! `K` primaries that are linear in them, `η = X β`. Most families have a design for each,
+//! `η_c = X_c[i]·β_c`. Where a design moves several primaries or several designs add up at
+//! one ([`Channels`]), `X` stands for the row's whole Jacobian.
 //!
 //! A family supplies the row's gradient `g`, Hessian `H` and contracted third and
-//! fourth derivatives `T[·]`, `F[·,·]` in its channels. Along coefficient
+//! fourth derivatives `T[·]`, `F[·,·]` in its primaries. Along coefficient
 //! directions `u`, `v`, with `w = X u` and `w̃ = X v`,
 //!
 //! ```text
@@ -42,8 +44,9 @@
 
 use super::*;
 use gam_linalg::faer_ndarray::fast_atb;
-use gam_linalg::pairwise_reduce::pairwise_sum;
+use gam_linalg::pairwise_reduce::{BASE_CHUNK, pairwise_sum};
 use ndarray::{Array3, CowArray, Ix2};
+use smallvec::{SmallVec, smallvec};
 use std::borrow::Borrow;
 use std::ops::Range;
 
@@ -86,6 +89,48 @@ pub(crate) trait RowLoss<const K: usize> {
     /// What the matrices take from the row: the Hessian, or its derivative along each of `along`,
     /// three at most.
     fn curvature(&self, along: &[&[f64; K]]) -> Result<[[f64; K]; K], String>;
+
+    /// `⟨G, D_a H⟩` for a symmetric `G` and each primary `a` of `along`, zero at the others.
+    fn slope_against(&self, gram: &[[f64; K]; K], along: &[usize]) -> Result<[f64; K], String> {
+        let mut slope = [0.0; K];
+        for &a in along {
+            slope[a] = against(gram, &self.curvature(&[&unit(a)])?);
+        }
+        Ok(slope)
+    }
+
+    /// `⟨G, D_a D_b H⟩` for the same `G` and each pair of primaries of `along`, zero at the others.
+    fn curvature_against(
+        &self,
+        gram: &[[f64; K]; K],
+        along: &[(usize, usize)],
+    ) -> Result<[[f64; K]; K], String> {
+        let mut curvature = [[0.0; K]; K];
+        for &(a, b) in along {
+            curvature[a][b] = against(gram, &self.curvature(&[&unit(a), &unit(b)])?);
+            curvature[b][a] = curvature[a][b];
+        }
+        Ok(curvature)
+    }
+}
+
+/// A row's loss to second order, for the walks that take no derivative of the Hessian.
+pub(crate) struct SecondOrderRow<const K: usize> {
+    pub(crate) gradient: [f64; K],
+    pub(crate) hessian: [[f64; K]; K],
+}
+
+impl<const K: usize> RowLoss<K> for SecondOrderRow<K> {
+    fn gradient(&self) -> Result<[f64; K], String> {
+        Ok(self.gradient)
+    }
+
+    fn curvature(&self, along: &[&[f64; K]]) -> Result<[[f64; K]; K], String> {
+        match along {
+            [] => Ok(self.hessian),
+            _ => Err("a row of second order has no higher derivative".to_string()),
+        }
+    }
 }
 
 impl<const K: usize, R: ChannelRow<K>> RowLoss<K> for R {
@@ -108,13 +153,17 @@ impl<const K: usize, R: ChannelRow<K>> RowLoss<K> for R {
     }
 }
 
-/// The designs of the first channels and the coefficients each one reads. A
-/// channel without a design stands still. All operators over these channels
-/// share the designs' identities, so they share one pair-gram table per
-/// projection factor (#2940).
+/// The primaries of a row that one design moves.
+pub(crate) type Moved = SmallVec<[usize; 2]>;
+
+/// The designs through which the coefficients move the primaries of the rows, one channel each:
+/// the coefficients that it reads and the primaries that it moves. Several designs may add up at
+/// one primary, and a primary without a design stands still.
+#[derive(Clone)]
 pub(crate) struct Channels {
     designs: Vec<SharedDesign>,
     ranges: Vec<Range<usize>>,
+    moved: Vec<Moved>,
 }
 
 impl Channels {
@@ -131,14 +180,25 @@ impl Channels {
         Self::reading(channels)
     }
 
-    /// Each channel reads the coefficients from its start on. The starts do not
-    /// decrease, and several channels may read one block.
+    /// Each channel reads the coefficients from its start on and moves the primary at its own
+    /// place.
     pub(crate) fn reading(channels: impl IntoIterator<Item = (usize, SharedDesign)>) -> Self {
-        let (ranges, designs) = channels
-            .into_iter()
-            .map(|(start, design)| (start..start + design.matrix().ncols(), design))
-            .unzip();
-        Self { designs, ranges }
+        let channels = channels.into_iter().enumerate();
+        Self::moving(channels.map(|(c, (start, design))| (start, design, smallvec![c])))
+    }
+
+    /// Each channel reads the coefficients from its start on and moves the primaries named beside
+    /// it. The starts do not decrease, and several channels may read one block.
+    pub(crate) fn moving(
+        channels: impl IntoIterator<Item = (usize, SharedDesign, Moved)>,
+    ) -> Self {
+        let mut all = Self { designs: Vec::new(), ranges: Vec::new(), moved: Vec::new() };
+        for (start, design, moved) in channels {
+            all.ranges.push(start..start + design.matrix().ncols());
+            all.designs.push(design);
+            all.moved.push(moved);
+        }
+        all
     }
 
     pub(crate) fn coefficient_count(&self) -> usize {
@@ -177,8 +237,28 @@ impl Channels {
             .collect())
     }
 
+    /// `J u` of every row, with `J` its Jacobian.
+    pub(crate) fn steps<const K: usize>(&self, u: &Array1<f64>) -> Result<Vec<[f64; K]>, String> {
+        let parts = self.along(u)?;
+        let rows = self.designs[0].matrix().nrows();
+        Ok((0..rows).map(|row| self.at(&parts, row)).collect())
+    }
+
+    /// `J` of row `row`, its primaries by the coefficients.
+    pub(crate) fn jacobian<const K: usize>(&self, row: usize) -> Array2<f64> {
+        let mut jacobian = Array2::<f64>::zeros((K, self.coefficient_count()));
+        let designs = self.design_rows(&(row..row + 1));
+        for ((design, range), moved) in designs.iter().zip(&self.ranges).zip(&self.moved) {
+            for &a in moved {
+                let mut line = jacobian.slice_mut(s![a, range.clone()]);
+                line += &design.row(0);
+            }
+        }
+        jacobian
+    }
+
     /// The rows `rows` of every design.
-    fn design_rows(&self, rows: &Range<usize>) -> Vec<CowArray<'_, f64, Ix2>> {
+    pub(crate) fn design_rows(&self, rows: &Range<usize>) -> Vec<CowArray<'_, f64, Ix2>> {
         self.designs.iter().map(|design| design.rows(rows.clone())).collect()
     }
 
@@ -189,34 +269,81 @@ impl Channels {
             .map(|(design, range)| fast_ab(design, &factor.slice(s![range.clone(), ..])))
             .collect()
     }
+
+    /// `J F` for every primary, on the rows that `designs` holds.
+    pub(crate) fn at_primaries(
+        &self,
+        designs: &[CowArray<'_, f64, Ix2>],
+        factor: &Array2<f64>,
+    ) -> Vec<Array2<f64>> {
+        let parts = self.on_rows(designs, factor);
+        if self.moved.iter().enumerate().all(|(c, moved)| moved.as_slice() == [c]) {
+            return parts;
+        }
+        let count = self.moved.iter().flatten().max().map_or(0, |&last| last + 1);
+        let still = Array2::<f64>::zeros((designs[0].nrows(), factor.ncols()));
+        let mut primaries = vec![still; count];
+        for (part, moved) in parts.iter().zip(&self.moved) {
+            for &a in moved {
+                primaries[a] += part;
+            }
+        }
+        primaries
+    }
+
+    /// A row's step over its primaries, where `parts` are the values of the first channels.
+    fn at<const K: usize>(&self, parts: &[impl Borrow<Array1<f64>>], row: usize) -> [f64; K] {
+        self.step_of(parts.iter().map(|part| {
+            let part: &Array1<f64> = part.borrow();
+            part[row]
+        }))
+    }
+
+    /// A row's step along direction `u` of [`Channels::along_each`].
+    fn at_direction<const K: usize>(
+        &self,
+        parts: &[Array2<f64>],
+        row: usize,
+        u: usize,
+    ) -> [f64; K] {
+        self.step_of(parts.iter().map(|part| part[[row, u]]))
+    }
+
+    fn step_of<const K: usize>(&self, parts: impl Iterator<Item = f64>) -> [f64; K] {
+        let mut step = [0.0; K];
+        for (part, moved) in parts.zip(&self.moved) {
+            for &a in moved {
+                step[a] += part;
+            }
+        }
+        step
+    }
+
+    /// The step of the primaries when channel `c` moves by one.
+    fn unit_step<const K: usize>(&self, c: usize) -> [f64; K] {
+        std::array::from_fn(|a| if self.moved[c].contains(&a) { 1.0 } else { 0.0 })
+    }
+
+    /// The part of a row's gradient that reaches the coefficients through channel `c`.
+    fn through<const K: usize>(&self, c: usize, gradient: &[f64; K]) -> f64 {
+        self.moved[c].iter().map(|&a| gradient[a]).sum()
+    }
+
+    /// The part of a row's Hessian that reaches them through the channels `c` and `d`.
+    fn through_both<const K: usize>(&self, c: usize, d: usize, hessian: &[[f64; K]; K]) -> f64 {
+        self.moved[c].iter().map(|&a| self.through(d, &hessian[a])).sum()
+    }
 }
 
-/// Channel `c` moves by one, the others stand still.
-fn unit<const K: usize>(c: usize) -> [f64; K] {
-    std::array::from_fn(|d| if c == d { 1.0 } else { 0.0 })
+/// Primary `a` moves by one, the others stand still.
+fn unit<const K: usize>(a: usize) -> [f64; K] {
+    std::array::from_fn(|b| if a == b { 1.0 } else { 0.0 })
 }
 
-/// One row of channel values.
-fn at<const K: usize>(values: &[impl Borrow<Array1<f64>>], row: usize) -> [f64; K] {
-    std::array::from_fn(|c| {
-        values.get(c).map_or(0.0, |values| {
-            let values: &Array1<f64> = values.borrow();
-            values[row]
-        })
-    })
-}
-
-/// One row of the channel values along direction `u` of [`Channels::along_each`].
-fn at_direction<const K: usize>(values: &[Array2<f64>], row: usize, u: usize) -> [f64; K] {
-    std::array::from_fn(|c| values.get(c).map_or(0.0, |values| values[[row, u]]))
-}
-
-/// The place of `direction` in `known`, where it is added if it is new.
-fn place<'a>(known: &mut Vec<&'a Array1<f64>>, direction: &'a Array1<f64>) -> usize {
-    known.iter().position(|&seen| seen == direction).unwrap_or_else(|| {
-        known.push(direction);
-        known.len() - 1
-    })
+/// The pairs of `places` that are `live`, the first never behind the second.
+fn pairs_of(places: &[usize], live: impl Fn(usize, usize) -> bool) -> Vec<(usize, usize)> {
+    let from = |(at, &c): (usize, &usize)| places[at..].iter().map(move |&d| (c, d));
+    places.iter().enumerate().flat_map(from).filter(|&(c, d)| live(c, d)).collect()
 }
 
 /// The derivative of the first designs along one ψ, and that derivative applied
@@ -377,7 +504,8 @@ fn assemble<const K: usize, const F: usize, const P: usize>(
             for (c, left) in factor.iter().enumerate() {
                 let Some(left) = left else { continue };
                 let range = channels.ranges[c].clone();
-                let coefficients: Array1<f64> = terms.iter().map(|row| row.score[f][c]).collect();
+                let coefficients: Array1<f64> =
+                    terms.iter().map(|row| channels.through(c, &row.score[f])).collect();
                 if coefficients.iter().any(|&coefficient| coefficient != 0.0) {
                     let mut score_c = score.slice_mut(s![range.clone()]);
                     score_c += &fast_atv(left, &coefficients);
@@ -405,8 +533,10 @@ fn assemble<const K: usize, const F: usize, const P: usize>(
                                 let Some(design) = design else { continue };
                                 let weight = match (pair == FIXED_PAIR, d.cmp(&c)) {
                                     (true, std::cmp::Ordering::Less) => 0.0,
-                                    (true, std::cmp::Ordering::Equal) => 0.5 * weights[c][d],
-                                    _ => weights[c][d],
+                                    (true, std::cmp::Ordering::Equal) => {
+                                        0.5 * channels.through_both(c, d, weights)
+                                    }
+                                    _ => channels.through_both(c, d, weights),
                                 };
                                 if weight != 0.0 {
                                     let columns = &channels.ranges[d];
@@ -439,7 +569,7 @@ pub(crate) fn first_order<const K: usize, R: ChannelRow<K> + Sync>(
     let row_terms = |i: usize| {
         let row = &rows[i];
         let (gradient, hessian) = row.gradient_hessian();
-        let z = at(&a.values, i);
+        let z = channels.at(&a.values, i);
         Ok(RowTerms::<K, 2, 2> {
             value: dot(&gradient, &z),
             score: [times(&hessian, &z), gradient],
@@ -465,9 +595,11 @@ pub(crate) fn first_order<const K: usize, R: ChannelRow<K> + Sync>(
         };
         for factor in 0..2 {
             for c in 0..count {
-                write(&mut scores[factor][c], &|row| row.score[factor][c]);
+                write(&mut scores[factor][c], &|row| channels.through(c, &row.score[factor]));
                 for d in 0..count {
-                    let entry = |row: &RowTerms<K, 2, 2>| row.curvature[factor][c][d];
+                    let entry = |row: &RowTerms<K, 2, 2>| {
+                        channels.through_both(c, d, &row.curvature[factor])
+                    };
                     if terms.iter().any(|row| entry(row) != 0.0) {
                         let column = &mut curvatures[factor][c * count + d];
                         write(column.get_or_insert_with(|| Array1::zeros(n)), &entry);
@@ -537,7 +669,7 @@ pub(crate) fn second_order<const K: usize, R: ChannelRow<K> + Sync>(
         assemble(channels, &[a, b, ab], SECOND_ORDER_PAIRS, |i| {
             let row = &rows[i];
             let (gradient, hessian) = row.gradient_hessian();
-            let [z_a, z_b, z_ab] = [a, b, ab].map(|motion| at(&motion.values, i));
+            let [z_a, z_b, z_ab] = [a, b, ab].map(|motion| channels.at(&motion.values, i));
             let third_a = row.third(&z_a);
             let fixed = row.straight(&[]).unwrap_or(hessian);
             let hessian_b = times(&hessian, &z_b);
@@ -579,14 +711,14 @@ pub(crate) fn hessian_drift<const K: usize, R: ChannelRow<K> + Sync>(
     let moved = a.along(channels, u);
     let (_, _, hessian) = assemble(channels, &[a], [FIXED_PAIR, (1, 0)], |i| {
         let row = &rows[i];
-        let w_i = at(&w, i);
+        let w_i = channels.at(&w, i);
         Ok(RowTerms::<K, 2, 2> {
             value: 0.0,
             score: [[0.0; K]; 2],
             curvature: [
                 sum([
-                    row.curvature(&[&at(&a.values, i), &w_i])?,
-                    row.curvature(&[&at(&moved, i)])?,
+                    row.curvature(&[&channels.at(&a.values, i), &w_i])?,
+                    row.curvature(&[&channels.at(&moved, i)])?,
                 ]),
                 row.curvature(&[&w_i])?,
             ],
@@ -608,7 +740,7 @@ pub(crate) fn hessian_second_drift<const K: usize, R: ChannelRow<K> + Sync>(
     let (_, _, hessian) = assemble(channels, &[a], [FIXED_PAIR, (1, 0)], |i| {
         let row = &rows[i];
         let [z, w_u, w_v, m_u, m_v] =
-            [&a.values, &along_u, &along_v, &moved_u, &moved_v].map(|values| at(values, i));
+            [&a.values, &along_u, &along_v, &moved_u, &moved_v].map(|values| channels.at(values, i));
         Ok(RowTerms::<K, 2, 2> {
             value: 0.0,
             score: [[0.0; K]; 2],
@@ -640,8 +772,9 @@ pub(crate) fn second_order_drift<const K: usize, R: ChannelRow<K> + Sync>(
         assemble(channels, &[a, b, ab], SECOND_ORDER_PAIRS, |i| {
             let row = &rows[i];
             let [w, z_a, z_b, z_ab] =
-                [&w, &a.values, &b.values, &ab.values].map(|values| at(values, i));
-            let [m_a, m_b, m_ab] = [&moved_a, &moved_b, &moved_ab].map(|values| at(values, i));
+                [&w, &a.values, &b.values, &ab.values].map(|values| channels.at(values, i));
+            let [m_a, m_b, m_ab] =
+                [&moved_a, &moved_b, &moved_ab].map(|values| channels.at(values, i));
             let third = row.third(&w);
             Ok(RowTerms::<K, 4, 5> {
                 value: 0.0,
@@ -682,10 +815,15 @@ impl Channels {
         rows: &[R],
     ) -> Result<Array1<f64>, String> {
         let scores = rows.par_iter().map(|row| row.gradient());
-        let scores = scores.collect::<Result<Vec<[f64; K]>, String>>()?;
+        self.pulled_back(&scores.collect::<Result<Vec<[f64; K]>, String>>()?)
+    }
+
+    /// `Σ_i Jᵀ g_i` for a vector `g_i` over the primaries of each row.
+    fn pulled_back<const K: usize>(&self, vectors: &[[f64; K]]) -> Result<Array1<f64>, String> {
         let mut gradient = Array1::<f64>::zeros(self.coefficient_count());
         for (c, (design, range)) in self.designs.iter().zip(&self.ranges).enumerate() {
-            let scores = scores.iter().enumerate().map(|(i, score)| finite(i, score[c]));
+            let scores = vectors.iter().map(|vector| self.through(c, vector)).enumerate();
+            let scores = scores.map(|(i, score)| finite(i, score));
             let scores = scores.collect::<Result<Array1<f64>, GamlssError>>()?;
             let mut gradient_c = gradient.slice_mut(s![range.clone()]);
             gradient_c += &design.transpose_times(&scores);
@@ -693,9 +831,31 @@ impl Channels {
         Ok(gradient)
     }
 
-    /// `Σᵢ |X_ij g_i|` for every coefficient `j`: the size of the terms whose sum `s`
-    /// vanishes at a mode.
-    pub(crate) fn score_term_sums<const K: usize, R: RowLoss<K> + Sync>(
+    /// The most additions behind one coordinate of [`Self::gradient`].
+    fn gradient_depth(&self, rows: usize) -> usize {
+        let depth = |design: &SharedDesign| match design.matrix().as_dense_ref() {
+            Some(dense) if dense.is_standard_layout() => {
+                gam_linalg::faer_ndarray::transpose_product_depth(rows)
+            }
+            _ => rows,
+        };
+        self.designs.iter().map(depth).max().unwrap_or(0)
+            + self.moved.iter().map(|primaries| primaries.len()).sum::<usize>()
+    }
+
+    /// The sizes of the terms whose sum `s` vanishes at a mode: `Σᵢ |X_ij g_ia|`, over the
+    /// primaries `a` that coefficient `j` moves too.
+    pub(crate) fn gradient_accumulation<const K: usize, R: RowLoss<K> + Sync>(
+        &self,
+        rows: &[R],
+    ) -> Result<gam_linalg::roundoff::GradientAccumulation, String> {
+        Ok(gam_linalg::roundoff::GradientAccumulation {
+            accumulation_depth: self.gradient_depth(rows.len()),
+            absolute_sums: self.score_term_sums(rows)?,
+        })
+    }
+
+    fn score_term_sums<const K: usize, R: RowLoss<K> + Sync>(
         &self,
         rows: &[R],
     ) -> Result<Array1<f64>, String> {
@@ -705,8 +865,8 @@ impl Channels {
         for start in (0..rows.len()).step_by(chunk_rows(self.coefficient_count())) {
             let chunk = start..(start + chunk_rows(self.coefficient_count())).min(rows.len());
             for (c, design) in self.design_rows(&chunk).iter().enumerate() {
-                let sizes: Array1<f64> =
-                    scores[chunk.clone()].iter().map(|score| score[c].abs()).collect();
+                let scores = scores[chunk.clone()].iter().map(|score| score.map(f64::abs));
+                let sizes: Array1<f64> = scores.map(|score| self.through(c, &score)).collect();
                 let mut sums_c = sums.slice_mut(s![self.ranges[c].clone()]);
                 sums_c += &fast_atv(&design.mapv(f64::abs), &sizes);
             }
@@ -719,15 +879,29 @@ impl Channels {
         (0..self.designs.len()).filter(|&c| !self.ranges[c].is_empty()).collect()
     }
 
-    /// The pairs of these channels, the first never behind the second, in which a derivative of
-    /// the Hessian of rows `R` along `directions` directions has an entry.
-    fn pairs<const K: usize, R: RowLoss<K>>(&self, directions: i32) -> Vec<(usize, usize)> {
-        let reading = self.reading_channels();
-        let from = |(at, &c): (usize, &usize)| reading[at..].iter().map(move |&d| (c, d));
-        let live = |&(c, d): &(usize, usize)| {
-            R::ORDERS[c] + R::ORDERS[d] <= directions
-        };
-        reading.iter().enumerate().flat_map(from).filter(live).collect()
+    /// The primaries that these channels move.
+    fn moving_primaries(&self) -> Vec<usize> {
+        let mut primaries: Vec<usize> = Vec::new();
+        for c in self.reading_channels() {
+            primaries.extend(&self.moved[c]);
+        }
+        primaries.sort_unstable();
+        primaries.dedup();
+        primaries
+    }
+
+    /// The pairs of these primaries in which a derivative of the Hessian of rows `R` along
+    /// `directions` directions has an entry.
+    fn primary_pairs<const K: usize, R: RowLoss<K>>(&self, directions: i32) -> Vec<(usize, usize)> {
+        pairs_of(&self.moving_primaries(), |a, b| R::ORDERS[a] + R::ORDERS[b] <= directions)
+    }
+
+    /// The pairs of channels through which such an entry reaches the coefficients.
+    fn channel_pairs<const K: usize, R: RowLoss<K>>(&self, directions: i32) -> Vec<(usize, usize)> {
+        let live = |a: usize, b: usize| R::ORDERS[a] + R::ORDERS[b] <= directions;
+        pairs_of(&self.reading_channels(), |c, d| {
+            self.moved[c].iter().any(|&a| self.moved[d].iter().any(|&b| live(a, b)))
+        })
     }
 
     /// `Xᵀ M X`, where `M` is a derivative of the Hessian of rows `R` along
@@ -737,23 +911,30 @@ impl Channels {
         directions: i32,
         weights: impl Fn(usize) -> Result<[[f64; K]; K], String> + Sync,
     ) -> Result<RowCoeffOperator, String> {
-        let pairs = self.pairs::<K, R>(directions);
+        let pairs = self.channel_pairs::<K, R>(directions);
         let used = pairs.iter().map(|&(_, d)| d + 1).max().unwrap_or(0);
         let channels = self.ranges.iter().cloned().zip(self.designs.iter().cloned());
         let n = self.designs[0].matrix().nrows();
-        let mut coefficients = Array2::<f64>::zeros((n, pairs.len()));
-        coefficients
-            .axis_iter_mut(Axis(0))
-            .into_par_iter()
-            .enumerate()
-            .try_for_each(|(i, mut out)| {
+        // Each task fills the same few rows of every pair's coefficients.
+        let mut coefficients = vec![Array1::<f64>::zeros(n); pairs.len()];
+        let mut tasks: Vec<Vec<&mut [f64]>> = Vec::new();
+        tasks.resize_with(n.div_ceil(BASE_CHUNK), Vec::new);
+        for column in &mut coefficients {
+            let column = column.as_slice_mut().expect("a fresh vector is contiguous");
+            for (task, entries) in tasks.iter_mut().zip(column.chunks_mut(BASE_CHUNK)) {
+                task.push(entries);
+            }
+        }
+        tasks.into_par_iter().enumerate().try_for_each(|(task, mut columns)| {
+            let start = task * BASE_CHUNK;
+            for i in start..(start + BASE_CHUNK).min(n) {
                 let weights = weights(i)?;
-                for (slot, &(c, d)) in out.iter_mut().zip(&pairs) {
-                    *slot = finite(i, weights[c][d])?;
+                for (entries, &(c, d)) in columns.iter_mut().zip(&pairs) {
+                    entries[i - start] = finite(i, self.through_both(c, d, &weights))?;
                 }
-                Ok::<_, String>(())
-            })?;
-        let coefficients = coefficients.columns().into_iter().map(|c| c.to_owned());
+            }
+            Ok::<_, String>(())
+        })?;
         let pairs = pairs.into_iter().zip(coefficients);
         Ok(RowCoeffOperator::new(
             self.coefficient_count(),
@@ -763,49 +944,19 @@ impl Channels {
         ))
     }
 
-    /// `H`.
-    pub(crate) fn hessian<const K: usize, R: RowLoss<K> + Sync>(
+    /// The derivative of `H` along each of `along`, three at most: `H` itself, `D_u H`,
+    /// `D_v D_u H`.
+    pub(crate) fn drift<const K: usize, R: RowLoss<K> + Sync>(
         &self,
+        along: &[&Array1<f64>],
         rows: &[R],
     ) -> Result<RowCoeffOperator, String> {
-        self.congruence::<K, R>(0, |i| rows[i].curvature(&[]))
-    }
-
-    /// `D_u H` for every `u` of `directions`.
-    pub(crate) fn hessians_along<const K: usize, R: RowLoss<K> + Sync>(
-        &self,
-        directions: &[Array1<f64>],
-        rows: &[R],
-    ) -> Result<Vec<RowCoeffOperator>, String> {
-        let moved = self.along_each(&directions.iter().collect::<Vec<_>>())?;
-        let operator = |u: usize| {
-            self.congruence::<K, R>(1, |i| {
-                rows[i].curvature(&[&at_direction(&moved, i, u)])
-            })
-        };
-        (0..directions.len()).map(operator).collect()
-    }
-
-    /// `D_v D_u H` for every pair `(u, v)`. A direction that several pairs share is applied to the
-    /// rows once.
-    pub(crate) fn hessians_along_both<const K: usize, R: RowLoss<K> + Sync>(
-        &self,
-        pairs: &[(Array1<f64>, Array1<f64>)],
-        rows: &[R],
-    ) -> Result<Vec<RowCoeffOperator>, String> {
-        let mut directions = Vec::new();
-        let places: Vec<(usize, usize)> = pairs
-            .iter()
-            .map(|(u, v)| (place(&mut directions, u), place(&mut directions, v)))
-            .collect();
-        let moved = self.along_each(&directions)?;
-        let operator = |(u, v): (usize, usize)| {
-            self.congruence::<K, R>(2, |i| {
-                let (along_u, along_v) = (at_direction(&moved, i, u), at_direction(&moved, i, v));
-                rows[i].curvature(&[&along_u, &along_v])
-            })
-        };
-        places.into_iter().map(operator).collect()
+        let moved = along.iter().map(|u| self.along(u)).collect::<Result<Vec<_>, _>>()?;
+        self.congruence::<K, R>(along.len() as i32, |i| {
+            let steps: SmallVec<[[f64; K]; 3]> =
+                moved.iter().map(|parts| self.at(parts, i)).collect();
+            rows[i].curvature(&steps.iter().collect::<SmallVec<[&[f64; K]; 3]>>())
+        })
     }
 
     /// `vec(Uᵀ D_a M U)` for every coefficient `a`, one row each, where `U` is `basis` and `M` the
@@ -825,30 +976,30 @@ impl Channels {
         let fixed = fixed.iter().map(|u| self.along(u)).collect::<Result<Vec<_>, _>>()?;
         let curvature = |i: usize, e: &[f64; K]| match fixed.as_slice() {
             [] => rows[i].curvature(&[e]),
-            [u] => rows[i].curvature(&[&at(u, i), e]),
-            [u, v] => rows[i].curvature(&[&at(u, i), &at(v, i), e]),
+            [u] => rows[i].curvature(&[&self.at(u, i), e]),
+            [u, v] => rows[i].curvature(&[&self.at(u, i), &self.at(v, i), e]),
             _ => Err(format!("a row has no derivative along {} directions", fixed.len() + 1)),
         };
-        let reading = self.reading_channels();
+        let (reading, primaries) = (self.reading_channels(), self.moving_primaries());
         let basis = basis.to_owned();
         let width = basis.ncols();
         let half = width * (width + 1) / 2;
         let mut upper = Array2::<f64>::zeros((self.coefficient_count(), half));
-        let chunk = chunk_rows(half + reading.len() * width);
+        let chunk = chunk_rows(half + primaries.len() * width);
         for start in (0..rows.len()).step_by(chunk) {
             let designs = self.design_rows(&(start..(start + chunk).min(rows.len())));
-            let within = self.on_rows(&designs, &basis);
+            let within = self.at_primaries(&designs, &basis);
             for &c in &reading {
                 let mut weighted = Array2::<f64>::zeros((designs[c].nrows(), half));
                 let lines = weighted.axis_iter_mut(Axis(0)).into_par_iter().enumerate();
                 lines.try_for_each_init(
                     || Array1::<f64>::zeros(width),
                     |right, (i, mut line)| {
-                        let curvature = curvature(start + i, &unit(c))?;
-                        for &d in &reading {
+                        let curvature = curvature(start + i, &self.unit_step(c))?;
+                        for &d in &primaries {
                             right.fill(0.0);
                             let mut moved = false;
-                            for &e in &reading {
+                            for &e in &primaries {
                                 let entry = finite(start + i, curvature[d][e])?;
                                 if entry != 0.0 {
                                     right.scaled_add(entry, &within[e].row(i));
@@ -891,7 +1042,7 @@ impl Channels {
             self.reads(weight.ncols())?;
         }
         let moved = self.along_each(&directions.iter().collect::<Vec<_>>())?;
-        let pairs = self.pairs::<K, R>(2);
+        let pairs = self.primary_pairs::<K, R>(2);
         let nothing = Array2::<f64>::zeros((self.coefficient_count(), weights.len()));
         let mut traces = vec![nothing; directions.len()];
         let chunk = chunk_rows(pairs.len() * weights.len());
@@ -901,12 +1052,17 @@ impl Channels {
             let mut grams = Array3::<f64>::zeros((weights.len(), held, pairs.len()));
             let by_weight = grams.axis_iter_mut(Axis(0)).into_par_iter().zip(weights);
             by_weight.for_each(|(mut gram, weight)| {
-                let left = self.on_rows(&designs, weight);
-                for (mut column, &(c, d)) in gram.columns_mut().into_iter().zip(&pairs) {
-                    let left = left[c].slice(s![.., self.ranges[d].clone()]);
-                    let sides = left.rows().into_iter().zip(designs[d].rows());
-                    for (slot, (left, right)) in column.iter_mut().zip(sides) {
-                        *slot = left.dot(&right);
+                let left = self.at_primaries(&designs, weight);
+                for (mut column, &(a, b)) in gram.columns_mut().into_iter().zip(&pairs) {
+                    for (d, right) in designs.iter().enumerate() {
+                        if !self.moved[d].contains(&b) {
+                            continue;
+                        }
+                        let left = left[a].slice(s![.., self.ranges[d].clone()]);
+                        let sides = left.rows().into_iter().zip(right.rows());
+                        for (slot, (left, right)) in column.iter_mut().zip(sides) {
+                            *slot += left.dot(&right);
+                        }
                     }
                 }
             });
@@ -915,9 +1071,9 @@ impl Channels {
                     let mut weighted = Array2::<f64>::zeros((held, weights.len()));
                     let lines = weighted.axis_iter_mut(Axis(0)).into_par_iter().enumerate();
                     lines.try_for_each(|(i, mut line)| {
-                        let along = at_direction(&moved, start + i, u);
-                        let fourth = rows[start + i].curvature(&[&along, &unit(c)])?;
-                        // `W_b` is symmetric, so a pair of two channels counts twice.
+                        let along = self.at_direction(&moved, start + i, u);
+                        let fourth = rows[start + i].curvature(&[&along, &self.unit_step(c)])?;
+                        // `W_b` is symmetric, so a pair of two primaries counts twice.
                         let entries = pairs.iter().map(|&(d, e)| {
                             let times = if d == e { 1.0 } else { 2.0 };
                             finite(start + i, times * fourth[d][e])
@@ -952,158 +1108,350 @@ impl Channels {
             .collect()
     }
 
-    /// `G = X W Xᵀ` at each of `n` rows. There `tr(W Xᵀ M X)` is the product of `M` with `G`.
-    fn grams<const K: usize>(
+    /// One matrix over the primaries for every row. `fill` writes those of a few rows from their
+    /// designs, so few that they stay in cache.
+    fn row_grams<const K: usize>(
+        &self,
+        rows: usize,
+        fill: impl Fn(&[CowArray<'_, f64, Ix2>], &mut [[[f64; K]; K]]) + Sync,
+    ) -> Vec<[[f64; K]; K]> {
+        let mut grams = vec![[[0.0; K]; K]; rows];
+        let block = self.coefficient_count().max(BASE_CHUNK);
+        grams.par_chunks_mut(block).enumerate().for_each(|(at, grams)| {
+            let start = at * block;
+            gam_problem::with_nested_parallel(|| {
+                fill(&self.design_rows(&(start..start + grams.len())), grams);
+            });
+        });
+        grams
+    }
+
+    /// `J W Jᵀ` of every row, with `J` its Jacobian and `W` symmetric.
+    fn weighted_grams<const K: usize>(
         &self,
         weight: &Array2<f64>,
-        n: usize,
+        rows: usize,
     ) -> Result<Vec<[[f64; K]; K]>, String> {
         self.reads(weight.nrows())?;
         self.reads(weight.ncols())?;
-        let mut grams = vec![[[0.0; K]; K]; n];
-        let chunk = chunk_rows(self.designs.len() * weight.ncols());
-        for (start, grams) in (0..n).step_by(chunk).zip(grams.chunks_mut(chunk)) {
-            let designs = self.design_rows(&(start..start + grams.len()));
-            for (c, left) in self.on_rows(&designs, weight).iter().enumerate() {
+        Ok(self.row_grams(rows, |designs, grams| {
+            for (a, left) in self.at_primaries(designs, weight).iter().enumerate() {
                 for (d, right) in designs.iter().enumerate() {
                     let left = left.slice(s![.., self.ranges[d].clone()]);
                     for (gram, (left, right)) in
                         grams.iter_mut().zip(left.rows().into_iter().zip(right.rows()))
                     {
-                        gram[c][d] = left.dot(&right);
+                        let part = left.dot(&right);
+                        for &b in &self.moved[d] {
+                            gram[a][b] += part;
+                        }
                     }
                 }
             }
-        }
-        Ok(grams)
+        }))
     }
 
-    /// The slope of `tr(W H)` in the coefficients, for a fixed `W`.
+    /// `(J F)(J F)ᵀ` of every row.
+    fn factor_grams<const K: usize>(
+        &self,
+        factor: &Array2<f64>,
+        rows: usize,
+    ) -> Result<Vec<[[f64; K]; K]>, String> {
+        self.reads(factor.nrows())?;
+        Ok(self.row_grams(rows, |designs, grams| {
+            let images = self.at_primaries(designs, factor);
+            for (i, gram) in grams.iter_mut().enumerate() {
+                for (a, left) in images.iter().enumerate() {
+                    for (b, right) in images[..=a].iter().enumerate() {
+                        gram[a][b] = left.row(i).dot(&right.row(i));
+                        gram[b][a] = gram[a][b];
+                    }
+                }
+            }
+        }))
+    }
+
+    /// The gradient of `Σ_i ⟨G_i, H_i⟩` in the coefficients, for a fixed symmetric `G_i` over the
+    /// primaries of each row.
+    fn slope_against<const K: usize, R: RowLoss<K> + Sync>(
+        &self,
+        grams: &[[[f64; K]; K]],
+        rows: &[R],
+    ) -> Result<Array1<f64>, String> {
+        // The two slots that `G` fills supply at most one derivative in `q0` each.
+        let mut primaries = self.moving_primaries();
+        primaries.retain(|&a| R::ORDERS[a] <= 2);
+        let slopes =
+            rows.par_iter().zip(grams).map(|(row, gram)| row.slope_against(gram, &primaries));
+        self.pulled_back(&slopes.collect::<Result<Vec<[f64; K]>, String>>()?)
+    }
+
+    /// The second derivative of the same sum, whose entry at the primaries `a` and `b` of a row is
+    /// `⟨G, F[e_a, e_b]⟩`.
+    fn curvature_against<const K: usize, R: RowLoss<K> + Sync>(
+        &self,
+        grams: &[[[f64; K]; K]],
+        rows: &[R],
+    ) -> Result<RowCoeffOperator, String> {
+        let pairs = self.primary_pairs::<K, R>(2);
+        self.congruence::<K, R>(2, |i| rows[i].curvature_against(&grams[i], &pairs))
+    }
+
+    /// The slope of `tr(W H)` in the coefficients, for a fixed symmetric `W`.
     pub(crate) fn trace_slope<const K: usize, R: RowLoss<K> + Sync>(
         &self,
         weight: &Array2<f64>,
         rows: &[R],
     ) -> Result<Array1<f64>, String> {
-        let grams = self.grams::<K>(weight, rows.len())?;
-        let mut slope = Array1::<f64>::zeros(self.coefficient_count());
-        for c in self.reading_channels() {
-            // The two slots that `G` fills supply at most one derivative in `q0` each.
-            if R::ORDERS[c] > 2 {
-                continue;
-            }
-            let along = rows.par_iter().zip(&grams).enumerate().map(|(i, (row, gram))| {
-                let third = row.curvature(&[&unit(c)])?;
-                let product = gram.iter().zip(&third).map(|(gram, line)| dot(gram, line)).sum();
-                Ok::<_, String>(finite(i, product)?)
-            });
-            let along = Array1::from(along.collect::<Result<Vec<_>, String>>()?);
-            let mut slope_c = slope.slice_mut(s![self.ranges[c].clone()]);
-            slope_c += &self.designs[c].transpose_times(&along);
-        }
-        Ok(slope)
+        self.slope_against(&self.weighted_grams::<K>(weight, rows.len())?, rows)
     }
 
-    /// The second derivative of `tr(W H)` in the coefficients, for a fixed `W`. That of `M` along
-    /// the channels `c` and `d` is `F[e_c, e_d]`.
+    /// The second derivative of `tr(W H)` in the coefficients, for a fixed symmetric `W`.
     pub(crate) fn trace_curvature<const K: usize, R: RowLoss<K> + Sync>(
         &self,
         weight: &Array2<f64>,
         rows: &[R],
     ) -> Result<RowCoeffOperator, String> {
-        let grams = self.grams::<K>(weight, rows.len())?;
-        let pairs = self.pairs::<K, R>(2);
-        self.congruence::<K, R>(2, |i| {
-            let mut curvature = [[0.0; K]; K];
-            for &(c, d) in &pairs {
-                let fourth = rows[i].curvature(&[&unit(c), &unit(d)])?;
-                curvature[c][d] =
-                    grams[i].iter().zip(&fourth).map(|(gram, line)| dot(gram, line)).sum();
-            }
-            Ok(curvature)
-        })
+        self.curvature_against(&self.weighted_grams::<K>(weight, rows.len())?, rows)
     }
 
-    /// `tr(Fᵀ (D_u H + D_b D_a H) F)` for every pair `(a, b)` of columns of `directions`, where `u`
-    /// is the pair's column of `second_modes`.
-    ///
-    /// At one row each of these matrices is `Xᵀ M X`, so its trace is the product of `M` with
-    /// `G = (X F)(X F)ᵀ`. `M` is linear in `X u`, and linear in `X a` and in `X b`: the products of
-    /// `G` with `T[e_c]` and `F[e_c, e_d]` serve every pair. One walk over the rows leaves a vector
-    /// over the coefficients and a matrix over the directions, where an operator for each pair
-    /// walks them twice.
-    pub(crate) fn second_correction_traces<const K: usize, R: RowLoss<K> + Sync>(
+    /// The gradient `∇t` of `t(β) = tr(Fᵀ H F)`. `D_u H` is linear in `u`, so `tr(Fᵀ D_u H F)` is
+    /// `u·∇t`, and one walk over the rows serves every direction.
+    pub(crate) fn trace_gradient<const K: usize, R: RowLoss<K> + Sync>(
         &self,
         factor: &Array2<f64>,
-        second_modes: &Array2<f64>,
-        directions: &Array2<f64>,
-        pairs: &[(usize, usize)],
         rows: &[R],
     ) -> Result<Array1<f64>, String> {
-        let total = self.coefficient_count();
-        for matrix in [factor, second_modes, directions] {
-            self.reads(matrix.nrows())?;
+        self.slope_against(&self.factor_grams::<K>(factor, rows.len())?, rows)
+    }
+
+    /// `∇t` and `∇²t`, with `tr(Fᵀ D_v D_u H F) = uᵀ ∇²t v`.
+    pub(crate) fn trace_derivatives<const K: usize, R: RowLoss<K> + Sync>(
+        &self,
+        factor: &Array2<f64>,
+        rows: &[R],
+    ) -> Result<(Array1<f64>, RowCoeffOperator), String> {
+        let grams = self.factor_grams::<K>(factor, rows.len())?;
+        Ok((self.slope_against(&grams, rows)?, self.curvature_against(&grams, rows)?))
+    }
+}
+
+/// `⟨A, B⟩`.
+fn against<const K: usize>(left: &[[f64; K]; K], right: &[[f64; K]; K]) -> f64 {
+    left.iter().zip(right).map(|(left, right)| dot(left, right)).sum()
+}
+
+#[cfg(test)]
+mod shared_primary_tests {
+    use super::*;
+    use crate::gamlss::likelihood_rows::{PointDerivatives, PointRows, RowWorkspace};
+    use gam_problem::HyperOperator;
+
+    /// The row loss `w·exp(a·η)`, whose every derivative is `w·exp(a·η)` times products of `a`.
+    struct Exponential {
+        size: f64,
+        slopes: [f64; 4],
+    }
+
+    impl RowLoss<4> for Exponential {
+        const ORDERS: [i32; 4] = [0; 4];
+
+        fn gradient(&self) -> Result<[f64; 4], String> {
+            Ok(self.slopes.map(|slope| self.size * slope))
         }
-        // The two slots that `G` fills supply at most one derivative in `q0` each.
-        let counts = |order: i32| order <= 2;
-        let n = self.designs[0].matrix().nrows();
-        let width = directions.ncols();
-        let chunk = chunk_rows(self.designs.len() * (factor.ncols() + 2 * width));
-        let mut slope = Array1::<f64>::zeros(total);
-        let mut curvature = Array2::<f64>::zeros((width, width));
-        for start in (0..n).step_by(chunk) {
-            let chunk = start..(start + chunk).min(n);
-            let designs = self.design_rows(&chunk);
-            let projected = self.on_rows(&designs, factor);
-            let moved = self.on_rows(&designs, directions);
-            let contracted = chunk
-                .clone()
-                .into_par_iter()
-                .map(|i| {
-                    let (mut third, mut fourth) = ([0.0; K], [[0.0; K]; K]);
-                    let mut gram = [[0.0; K]; K];
-                    for (c, left) in projected.iter().enumerate() {
-                        for (d, right) in projected[..=c].iter().enumerate() {
-                            gram[c][d] = left.row(i - start).dot(&right.row(i - start));
-                            gram[d][c] = gram[c][d];
-                        }
-                    }
-                    let against = |matrix: [[f64; K]; K]| {
-                        finite(i, gram.iter().zip(&matrix).map(|(g, m)| dot(g, m)).sum())
-                    };
-                    let row = &rows[i];
-                    for c in 0..projected.len() {
-                        if counts(R::ORDERS[c]) {
-                            third[c] = against(row.curvature(&[&unit(c)])?)?;
-                        }
-                        for d in c..projected.len() {
-                            if counts(R::ORDERS[c] + R::ORDERS[d]) {
-                                let value = against(row.curvature(&[&unit(c), &unit(d)])?)?;
-                                fourth[c][d] = value;
-                                fourth[d][c] = value;
-                            }
-                        }
-                    }
-                    Ok((third, fourth))
+
+        fn curvature(&self, along: &[&[f64; 4]]) -> Result<[[f64; 4]; 4], String> {
+            let size: f64 = along.iter().map(|step| dot(&self.slopes, step)).product();
+            Ok(self.slopes.map(|a| self.slopes.map(|b| self.size * size * a * b)))
+        }
+    }
+
+    const ROWS: usize = 300;
+    const TOTAL: usize = 9;
+
+    fn wave(i: usize, j: usize, salt: usize) -> f64 {
+        ((3 * i + 7 * j + 11 * salt) as f64 * 0.37).sin()
+    }
+
+    /// Two time designs that move the entry and the exit, a covariate design that moves both, and
+    /// two slope designs with a primary each. With `levels` the covariate is a factor stored
+    /// sparsely, else a dense array.
+    fn channels(levels: bool) -> (Channels, [(usize, Array2<f64>, Moved); 5]) {
+        let dense = |p: usize, salt: usize| Array2::from_shape_fn((ROWS, p), |(i, j)| wave(i, j, salt));
+        let factor = Array2::from_shape_fn((ROWS, 5), |(i, j)| if i % 5 == j { 1.0 } else { 0.0 });
+        let parts = [
+            (0, dense(2, 1), smallvec![0]),
+            (0, dense(2, 2), smallvec![1]),
+            (2, if levels { factor } else { dense(5, 3) }, smallvec![0, 1]),
+            (7, dense(2, 4), smallvec![2]),
+            (7, dense(2, 5), smallvec![3]),
+        ];
+        let stored = |(start, design, moved): &(usize, Array2<f64>, Moved)| {
+            let matrix = if levels && *start == 2 {
+                let entries: Vec<_> = (0..ROWS)
+                    .map(|i| faer::sparse::Triplet::new(i, i % 5, 1.0))
+                    .collect();
+                let sparse = faer::sparse::SparseColMat::try_new_from_triplets(ROWS, 5, &entries);
+                DesignMatrix::from(sparse.expect("one entry to a row"))
+            } else {
+                DesignMatrix::from(design)
+            };
+            assert_eq!(matrix.has_full_rows(), !(levels && *start == 2));
+            (*start, SharedDesign::new(matrix), moved.clone())
+        };
+        (Channels::moving(parts.iter().map(stored)), parts)
+    }
+
+    fn exponentials() -> Vec<Exponential> {
+        (0..ROWS)
+            .map(|i| Exponential {
+                size: 0.5 + 0.4 * wave(i, 0, 6),
+                slopes: std::array::from_fn(|a| 0.6 * wave(i, a, 7)),
+            })
+            .collect()
+    }
+
+    fn close(what: &str, walked: ArrayView2<'_, f64>, reference: &Array2<f64>) {
+        assert_eq!(walked.dim(), reference.dim(), "{what}");
+        let size = reference.iter().fold(0.0_f64, |size, entry| size.max(entry.abs()));
+        let gap = (&walked - reference).iter().fold(0.0_f64, |gap, entry| gap.max(entry.abs()));
+        assert!(size > 0.0, "{what} of the fixture vanishes");
+        assert!(gap <= 1e-12 * size, "{what} is {gap:e} from its rows' sum, of size {size:e}");
+    }
+
+    /// Where a design moves two primaries, two designs add up at one, and two read the same
+    /// coefficients, the row is still `w·exp(b·β)` in the coefficients. With its whole slope `b`
+    /// written out, every walk has a closed form.
+    #[test]
+    fn walks_through_shared_primaries_are_those_of_the_whole_jacobian_932() {
+        for levels in [false, true] {
+            let (channels, parts) = channels(levels);
+            let rows = exponentials();
+            let whole = |i: usize| {
+                let mut slope = Array1::<f64>::zeros(TOTAL);
+                for (start, design, moved) in &parts {
+                    let through: f64 = moved.iter().map(|&a| rows[i].slopes[a]).sum();
+                    slope
+                        .slice_mut(s![*start..start + design.ncols()])
+                        .scaled_add(through, &design.row(i));
+                }
+                slope
+            };
+            // Σ_i w_i·f(b_i)·b_i b_iᵀ, and Σ_i w_i·b_i f(b_i)ᵀ for a vector f.
+            let matrix = |f: &dyn Fn(&Array1<f64>) -> f64| {
+                (0..ROWS).fold(Array2::<f64>::zeros((TOTAL, TOTAL)), |sum, i| {
+                    let b = whole(i);
+                    let column = b.view().insert_axis(Axis(1));
+                    sum + column.dot(&column.t()) * (rows[i].size * f(&b))
                 })
-                .collect::<Result<Vec<_>, String>>()?;
-            for (c, design) in designs.iter().enumerate() {
-                let third: Array1<f64> = contracted.iter().map(|(third, _)| third[c]).collect();
-                let mut slope_c = slope.slice_mut(s![self.ranges[c].clone()]);
-                slope_c += &fast_atv(design, &third);
-                let mut weighted = Array2::<f64>::zeros((chunk.len(), width));
-                for (d, moved) in moved.iter().enumerate() {
-                    let lines = weighted.rows_mut().into_iter().zip(moved.rows());
-                    for ((mut line, moved), (_, fourth)) in lines.zip(&contracted) {
-                        line.scaled_add(fourth[c][d], &moved);
+            };
+            let table = |f: &dyn Fn(&Array1<f64>) -> Array1<f64>| {
+                (0..ROWS).map(|i| (rows[i].size, whole(i))).fold(None, |sum, (size, b)| {
+                    let entries = f(&b);
+                    let part = b.insert_axis(Axis(1)).dot(&entries.insert_axis(Axis(0))) * size;
+                    Some(sum.map_or_else(|| part.clone(), |sum: Array2<f64>| sum + &part))
+                })
+                .expect("the fixture has rows")
+            };
+            let direction = |salt: usize| Array1::from_shape_fn(TOTAL, |j| wave(j, 2, salt));
+            let (u, v) = (direction(8), direction(9));
+            let factor = Array2::from_shape_fn((TOTAL, 3), |(j, k)| wave(j, k, 10));
+            let weight = factor.dot(&factor.t());
+
+            let gradient = channels.gradient(&rows).expect("s").insert_axis(Axis(1));
+            close("s", gradient.view(), &table(&|_| Array1::ones(1)));
+            let hessian = channels.drift(&[], &rows).expect("H").to_dense();
+            close("H", hessian.view(), &matrix(&|_| 1.0));
+            assert_eq!(hessian, hessian.t(), "H is not exactly symmetric");
+            let along = channels.drift(&[&u], &rows).expect("D_u H").to_dense();
+            close("D_u H", along.view(), &matrix(&|b| b.dot(&u)));
+            let both = channels.drift(&[&u, &v], &rows).expect("D_v D_u H").to_dense();
+            close("D_v D_u H", both.view(), &matrix(&|b| b.dot(&u) * b.dot(&v)));
+            let curvature = channels.trace_curvature(&weight, &rows).expect("trace curvature");
+            let energy = |b: &Array1<f64>| b.dot(&weight.dot(b));
+            close("the trace's curvature", curvature.to_dense().view(), &matrix(&energy));
+
+            let squares = |b: &Array1<f64>| {
+                let image = factor.t().dot(b);
+                Array1::from_shape_fn(9, |at| image[at / 3] * image[at % 3])
+            };
+            for fixed in [vec![], vec![&u], vec![&u, &v]] {
+                let within = channels.along_each_within(&fixed, factor.view(), &rows).expect("axes");
+                let step = |b: &Array1<f64>| fixed.iter().map(|w| b.dot(*w)).product::<f64>();
+                close("Uᵀ D_a M U", within.view(), &table(&|b| squares(b) * step(b)));
+            }
+            let weights = [weight.clone()];
+            let against = channels.along_each_against(&[u.clone()], &weights, &rows).expect("axes");
+            let slope = |b: &Array1<f64>| Array1::from_elem(1, b.dot(&u) * energy(b));
+            close("⟨D_a D_u H, W⟩", against[0].view(), &table(&slope));
+
+            let (gradient, curvature) =
+                channels.trace_derivatives(&factor, &rows).expect("the trace's derivatives");
+            let slope = |b: &Array1<f64>| Array1::from_elem(1, energy(b));
+            close("∇t", gradient.insert_axis(Axis(1)).view(), &table(&slope));
+            close("∇²t", curvature.to_dense().view(), &matrix(&energy));
+        }
+    }
+
+    /// The rows' terms cancel in the gradient, so a band read off the gradient would be too narrow:
+    /// the accumulation adds each term's size.
+    #[test]
+    fn gradient_accumulation_sums_each_rows_formed_term_in_absolute_value_2976() {
+        for levels in [false, true] {
+            let (channels, parts) = channels(levels);
+            let rows = exponentials();
+            let mut reference = Array1::<f64>::zeros(TOTAL);
+            for (i, row) in rows.iter().enumerate() {
+                let score = row.gradient().expect("a closed form");
+                for (start, design, moved) in &parts {
+                    for (j, entry) in design.row(i).iter().enumerate() {
+                        for &a in moved {
+                            reference[start + j] += (entry * score[a]).abs();
+                        }
                     }
                 }
-                curvature += &fast_atb(&moved[c], &weighted);
+            }
+            let accumulation = channels.gradient_accumulation(&rows).expect("the terms' sizes");
+            let sums = accumulation.absolute_sums.view().insert_axis(Axis(1));
+            close("Σ|X g|", sums, &reference.clone().insert_axis(Axis(1)));
+            let gradient = channels.gradient(&rows).expect("s");
+            for (j, (sum, entry)) in reference.iter().zip(&gradient).enumerate() {
+                assert!(entry.abs() < 0.9 * sum, "coefficient {j}'s terms do not cancel");
+            }
+            assert!(accumulation.accumulation_depth > parts.len());
+        }
+    }
+
+    /// The traces of the workspace's drifts are those of the matrices, also where the operators of
+    /// another state have left their derivatives in the same cache (#2940).
+    #[test]
+    fn drifts_of_two_states_share_a_cache_but_no_trace_2940() {
+        let factor = Array2::from_shape_fn((TOTAL, 3), |(j, k)| wave(j, k, 10));
+        let [u, v] = [8, 9].map(|salt| Array1::from_shape_fn(TOTAL, |j| wave(j, 2, salt)));
+        let cache = gam_problem::ProjectedFactorCache::default();
+        let mut seen = Vec::new();
+        for size in [1.0, 3.0] {
+            let loss = move || {
+                let slopes = |i: usize| std::array::from_fn(|a| 0.6 * wave(i, a, 7));
+                let rows = (0..ROWS).map(|i| Exponential { size, slopes: slopes(i) }).collect();
+                let channels = channels(true).0;
+                Box::new(PointRows::<4, Exponential> { channels, rows }) as Box<dyn PointDerivatives>
+            };
+            let workspace = RowWorkspace::new(loss(), None, || Ok(0.0), move |_| Ok(loss()));
+            let first = workspace.directional_derivative_operator(&u).expect("D_u H");
+            let second = workspace.second_directional_derivative_operator(&u, &v);
+            for operator in [first, second.expect("D_v D_u H")] {
+                let operator = operator.expect("a drift along every direction");
+                let matrix = operator.to_dense();
+                let trace = factor.t().dot(&matrix.dot(&factor)).diag().sum();
+                let cached = operator.trace_projected_factor_cached(&factor, &cache);
+                let alone = operator.trace_projected_factor(&factor);
+                assert_eq!(cached, alone, "the cache changes a trace");
+                assert!((alone - trace).abs() <= 1e-11 * trace.abs(), "{alone} for {trace}");
+                close("a product", operator.mul_mat(&factor).view(), &matrix.dot(&factor));
+                seen.push(trace);
             }
         }
-        Ok(pairs
-            .iter()
-            .zip(second_modes.columns())
-            .map(|(&(a, b), mode)| slope.dot(&mode) + curvature[[a, b]])
-            .collect())
+        assert_ne!(seen[0], seen[2], "the two states have the same traces");
     }
 }

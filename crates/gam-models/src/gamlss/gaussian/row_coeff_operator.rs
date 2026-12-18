@@ -1,10 +1,8 @@
-// Real concern-organized submodule of the gamlss family stack.
-// Cross-module items are re-exported flat through the parent (`gamlss.rs`),
-// so `use super::*;` makes the sibling-concern symbols this module references
-// resolve through the parent namespace.
 use super::*;
+use gam_linalg::faer_ndarray::{fast_atb, fast_joint_hessian_2x2, fast_xt_diag_x};
 use gam_linalg::matrix::LinearOperator;
 use ndarray::{CowArray, Ix2};
+use smallvec::SmallVec;
 use std::ops::Range;
 
 /// A design and the coefficients of the joint vector that it reads.
@@ -13,33 +11,19 @@ pub(crate) struct RowCoeffChannel {
     design: SharedDesign,
 }
 
-/// An immutable row design shared by every operator its owner builds, under an identity the
-/// owner mints once. The pair-gram cache keys on that identity, never on the allocation's
-/// address: an address is reused once its design is freed, so a table keyed on it can be read
-/// back for a different design. Two owners holding identical content mint different identities
-/// and miss each other's tables, which is the safe direction (#2940, #2515).
-///
-/// A design that is not a dense array stays as it is. It is applied through its own products or
-/// one chunk of rows at a time, and never formed as a whole.
+/// A row design as the walks over the rows read it. One that is not a dense array stays as it is:
+/// it is applied through its own products or one chunk of rows at a time, and never formed as a
+/// whole.
 #[derive(Clone)]
 pub(crate) struct SharedDesign {
     matrix: DesignMatrix,
-    identity: u64,
 }
 
 impl SharedDesign {
-    /// Give `matrix` a fresh identity. An owner calls this once and hands the result to every
-    /// operator it builds.
     pub(crate) fn new(matrix: impl Into<DesignMatrix>) -> Self {
-        static NEXT_IDENTITY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        Self {
-            matrix: matrix.into(),
-            identity: NEXT_IDENTITY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        }
+        Self { matrix: matrix.into() }
     }
 
-    /// The design. There is no mutable access: a changed design is a new `SharedDesign` with a
-    /// new identity, so an identity always names one content.
     pub(crate) fn matrix(&self) -> &DesignMatrix {
         &self.matrix
     }
@@ -130,8 +114,7 @@ pub(crate) struct RowCoeffOperator {
 
 impl RowCoeffOperator {
     /// The operator over `dim` coefficients from its channels, each with the
-    /// coefficients it reads, and its pairs as `(a, b, coeff)`. Pre-allocates one
-    /// scratch in the pool so the first `mul_vec` call skips allocation.
+    /// coefficients it reads, and its pairs as `(a, b, coeff)`.
     pub(crate) fn new(
         dim: usize,
         channels: Vec<(Range<usize>, SharedDesign)>,
@@ -146,17 +129,12 @@ impl RowCoeffOperator {
             .into_iter()
             .map(|(a, b, coeff)| RowCoeffPair { a, b, coeff })
             .collect();
-        let n_ch = channels.len();
-        let initial = RowCoeffScratch {
-            u: (0..n_ch).map(|_| Array1::<f64>::zeros(nrows)).collect(),
-            r: (0..n_ch).map(|_| Array1::<f64>::zeros(nrows)).collect(),
-        };
         Self {
             channels,
             dim,
             pair_coeffs,
             nrows,
-            scratch_pool: std::sync::Mutex::new(vec![initial]),
+            scratch_pool: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -203,94 +181,137 @@ impl RowCoeffOperator {
             .collect()
     }
 
-    pub(crate) fn projected_trace(&self, factor: &Array2<f64>) -> f64 {
-        let grams = self.projected_pair_gram_table(factor);
-        self.trace_from_pair_gram_table(grams.view())
+    /// The dense matrix of two dense designs that read their own coefficients, one after the
+    /// other, or `None` for any other shape. A graphics card takes it as one operation.
+    fn two_full_blocks(&self) -> Option<Array2<f64>> {
+        let [a, b] = self.channels.as_slice() else { return None };
+        let [aa, ab, bb] = self.pair_coeffs.as_slice() else { return None };
+        let (x_a, x_b) = (a.design.matrix().as_dense_ref()?, b.design.matrix().as_dense_ref()?);
+        let adjoining = a.range.start == 0 && a.range.end == b.range.start && b.range.end == self.dim;
+        let places = [aa, ab, bb].map(|pair| (pair.a, pair.b));
+        (adjoining && places == [(0, 0), (0, 1), (1, 1)])
+            .then(|| fast_joint_hessian_2x2(x_a, x_b, &aa.coeff, &ab.coeff, &bb.coeff))
     }
 
-    pub(crate) fn projected_pair_gram_cache_id(&self) -> usize {
-        let mut hasher = DefaultHasher::new();
-        "RowCoeffOperator::projected_pair_gram_table".hash(&mut hasher);
-        self.nrows.hash(&mut hasher);
-        self.dim.hash(&mut hasher);
-        self.channels.len().hash(&mut hasher);
-        self.pair_coeffs.len().hash(&mut hasher);
-        for (idx, ch) in self.channels.iter().enumerate() {
-            idx.hash(&mut hasher);
-            ch.design.identity.hash(&mut hasher);
-            ch.range.hash(&mut hasher);
+    /// The part of the dense matrix that comes from pairs of `full` channels.
+    ///
+    /// The channels that read the same coefficients form a block. A pair of blocks takes one
+    /// product for each channel of the smaller one, against the sum of the other's weighted
+    /// designs. A channel that its block pairs only with itself takes half of one, for its product
+    /// is symmetric.
+    fn full_channels_to_dense(&self, full: &[bool]) -> Array2<f64> {
+        let mut blocks: Vec<(Range<usize>, Vec<usize>)> = Vec::new();
+        for (c, channel) in self.channels.iter().enumerate().filter(|&(c, _)| full[c]) {
+            match blocks.iter_mut().find(|(range, _)| *range == channel.range) {
+                Some((_, members)) => members.push(c),
+                None => blocks.push((channel.range.clone(), vec![c])),
+            }
         }
-        for (idx, pair) in self.pair_coeffs.iter().enumerate() {
-            idx.hash(&mut hasher);
-            pair.a.hash(&mut hasher);
-            pair.b.hash(&mut hasher);
+        blocks.sort_by_key(|(_, members)| members.len());
+        let count = self.channels.len();
+        let mut coefficients: Vec<Option<&Array1<f64>>> = vec![None; count * count];
+        for pair in self.pair_coeffs.iter().filter(|pair| pair.coeff.iter().any(|&c| c != 0.0)) {
+            coefficients[pair.a * count + pair.b] = Some(&pair.coeff);
+            coefficients[pair.b * count + pair.a] = Some(&pair.coeff);
         }
-        hasher.finish() as usize
+        let half = self.over_rows(self.dim, |rows| self.full_half(&blocks, &coefficients, rows));
+        &half + &half.t()
     }
 
-    pub(crate) fn projected_pair_gram_table(&self, factor: &Array2<f64>) -> Array2<f64> {
-        assert_eq!(
-            factor.nrows(),
-            self.dim,
-            "row-coefficient cached projected trace factor row mismatch: factor rows={} but dim={}",
-            factor.nrows(),
-            self.dim
+    /// The sum of the shares of all rows in a matrix with `columns` columns, over so few rows at a
+    /// time that they stay in cache. It does not depend on the number of threads.
+    fn over_rows(
+        &self,
+        columns: usize,
+        share: impl Fn(Range<usize>) -> Array2<f64> + Sync,
+    ) -> Array2<f64> {
+        // Adding two leaves then costs less than forming one.
+        let leaf = self.dim.max(gam_linalg::pairwise_reduce::BASE_CHUNK);
+        let sum = gam_linalg::pairwise_reduce::par_deterministic_block_fold_by_work(
+            self.nrows.div_ceil(leaf),
+            leaf,
+            |leaves| {
+                let rows = leaves.start * leaf..(leaves.end * leaf).min(self.nrows);
+                gam_problem::with_nested_parallel(|| share(rows))
+            },
+            |left, right| left + right,
         );
-        let rank = factor.ncols();
-        let pair_count = self.pair_coeffs.len();
-        if self.nrows == 0 || rank == 0 || pair_count == 0 {
-            return Array2::<f64>::zeros((self.nrows, pair_count));
-        }
-        let rows_per_chunk =
-            gamlss_projected_trace_chunk_rows(rank, self.channels.len(), pair_count)
-                .min(self.nrows.max(1));
-        let mut grams = Array2::<f64>::zeros((self.nrows, pair_count));
-        let fill_chunk = |start: usize, mut out_chunk: ndarray::ArrayViewMut2<'_, f64>| {
-            let end = (start + rows_per_chunk).min(self.nrows);
-            let projected = self.projected_channels(&self.design_rows(start..end), factor);
-            for (pair_idx, pair) in self.pair_coeffs.iter().enumerate() {
-                let u_a = &projected[pair.a];
-                let u_b = &projected[pair.b];
-                for local_i in 0..u_a.nrows() {
-                    let mut value = 0.0;
-                    for col in 0..rank {
-                        value += u_a[[local_i, col]] * u_b[[local_i, col]];
-                    }
-                    out_chunk[[local_i, pair_idx]] = value;
+        sum.unwrap_or_else(|| Array2::zeros((self.dim, columns)))
+    }
+
+    /// The share of the rows `rows` in the product with `factor`. All its columns share two
+    /// products with each channel's design.
+    fn product_over(&self, factor: &Array2<f64>, rows: Range<usize>) -> Array2<f64> {
+        let columns = factor.ncols();
+        let designs = self.design_rows(rows.clone());
+        let projected = self.projected_channels(&designs, factor);
+        let mut weighted = vec![Array2::<f64>::zeros((rows.len(), columns)); self.channels.len()];
+        for pair in &self.pair_coeffs {
+            let coeff = pair.coeff.slice(s![rows.clone()]);
+            let both = [(pair.a, pair.b), (pair.b, pair.a)];
+            let orders = if pair.a == pair.b { &both[..1] } else { &both[..] };
+            for &(to, from) in orders {
+                let lines = weighted[to].rows_mut().into_iter().zip(projected[from].rows());
+                for ((mut line, from), &c) in lines.zip(coeff) {
+                    line.scaled_add(c, &from);
                 }
             }
-        };
-        if gam_runtime::parallel::at_top_level() && self.nrows > rows_per_chunk {
-            gam_runtime::parallel::fan_out(|| {
-                grams
-                    .axis_chunks_iter_mut(Axis(0), rows_per_chunk)
-                    .into_par_iter()
-                    .enumerate()
-                    .for_each(|(chunk_idx, out_chunk)| {
-                        fill_chunk(chunk_idx * rows_per_chunk, out_chunk)
-                    })
-            });
-        } else {
-            for start in (0..self.nrows).step_by(rows_per_chunk) {
-                let end = (start + rows_per_chunk).min(self.nrows);
-                let out_chunk = grams.slice_mut(s![start..end, ..]);
-                fill_chunk(start, out_chunk);
-            }
         }
-        grams
+        let mut product = Array2::<f64>::zeros((self.dim, columns));
+        for ((ch, design), weighted) in self.channels.iter().zip(&designs).zip(&weighted) {
+            let mut block = product.slice_mut(s![ch.range.clone(), ..]);
+            block += &fast_atb(design, weighted);
+        }
+        product
     }
 
-    pub(crate) fn trace_from_pair_gram_table(&self, grams: ArrayView2<'_, f64>) -> f64 {
-        assert_eq!(grams.nrows(), self.nrows);
-        assert_eq!(grams.ncols(), self.pair_coeffs.len());
-        let mut trace = 0.0;
-        for i in 0..self.nrows {
-            for (pair_idx, pair) in self.pair_coeffs.iter().enumerate() {
-                let multiplier = if pair.a == pair.b { 1.0 } else { 2.0 };
-                trace += multiplier * pair.coeff[i] * grams[[i, pair_idx]];
+    /// A matrix over the rows `rows` whose sum with its transpose is their share of
+    /// [`Self::full_channels_to_dense`].
+    fn full_half(
+        &self,
+        blocks: &[(Range<usize>, Vec<usize>)],
+        coefficients: &[Option<&Array1<f64>>],
+        rows: Range<usize>,
+    ) -> Array2<f64> {
+        let mut half = Array2::<f64>::zeros((self.dim, self.dim));
+        let designs = blocks.iter().map(|(_, members)| {
+            members.iter().map(|&c| self.channels[c].design.rows(rows.clone())).collect()
+        });
+        let designs: Vec<Vec<CowArray<'_, f64, Ix2>>> = designs.collect();
+        for (at, (left_range, lefts)) in blocks.iter().enumerate() {
+            for (to, (right_range, rights)) in blocks.iter().enumerate().skip(at) {
+                for (place, &a) in lefts.iter().enumerate() {
+                    let first = if at == to { place } else { 0 };
+                    let partners = rights.iter().enumerate().skip(first).filter_map(|(other, &b)| {
+                        let weights = coefficients[a * self.channels.len() + b]?;
+                        Some((other, b, weights.slice(s![rows.clone()])))
+                    });
+                    let partners: SmallVec<[_; 4]> = partners.collect();
+                    let product = match partners.as_slice() {
+                        [] => continue,
+                        [(_, b, weights)] if *b == a => {
+                            fast_xt_diag_x(&designs[at][place], &weights.mapv(|weight| 0.5 * weight))
+                        }
+                        partners => {
+                            let mut weighted =
+                                Array2::<f64>::zeros((rows.len(), right_range.len()));
+                            for (other, b, weights) in partners {
+                                let share = if *b == a { 0.5 } else { 1.0 };
+                                let lines = weighted.rows_mut().into_iter();
+                                let lines = lines.zip(designs[to][*other].rows()).zip(weights);
+                                for ((mut line, design), &weight) in lines {
+                                    line.scaled_add(share * weight, &design);
+                                }
+                            }
+                            fast_atb(&designs[at][place], &weighted)
+                        }
+                    };
+                    let mut block = half.slice_mut(s![left_range.clone(), right_range.clone()]);
+                    block += &product;
+                }
             }
         }
-        trace
+        half
     }
 }
 
@@ -380,44 +401,22 @@ impl gam_problem::HyperOperator for RowCoeffOperator {
         out
     }
 
-    /// All columns of `factor` share two products with each channel's design per row chunk.
     fn mul_mat(&self, factor: &Array2<f64>) -> Array2<f64> {
         assert_eq!(factor.nrows(), self.dim);
-        let columns = factor.ncols();
-        let mut out = Array2::<f64>::zeros((self.dim, columns));
-        let rows_per_chunk =
-            gamlss_projected_trace_chunk_rows(2 * columns, self.channels.len(), 0);
-        for start in (0..self.nrows).step_by(rows_per_chunk) {
-            let rows = start..(start + rows_per_chunk).min(self.nrows);
-            let designs = self.design_rows(rows.clone());
-            let projected = self.projected_channels(&designs, factor);
-            let mut weighted =
-                vec![Array2::<f64>::zeros((rows.len(), columns)); self.channels.len()];
-            for pair in &self.pair_coeffs {
-                let coeff = pair.coeff.slice(s![rows.clone()]);
-                let both = [(pair.a, pair.b), (pair.b, pair.a)];
-                let orders = if pair.a == pair.b { &both[..1] } else { &both[..] };
-                for &(to, from) in orders {
-                    let from = projected[from].columns();
-                    for (image, from) in weighted[to].columns_mut().into_iter().zip(from) {
-                        ndarray::Zip::from(image)
-                            .and(from)
-                            .and(coeff)
-                            .for_each(|image, &from, &c| *image += c * from);
-                    }
-                }
-            }
-            for ((ch, design), weighted) in self.channels.iter().zip(&designs).zip(&weighted) {
-                let mut block = out.slice_mut(s![ch.range.clone(), ..]);
-                block += &gam_linalg::faer_ndarray::fast_atb(design, weighted);
-            }
-        }
-        out
+        self.over_rows(factor.ncols(), |rows| self.product_over(factor, rows))
     }
 
+    /// Designs with full rows take all columns together, and a sparse one takes each alone, by its
+    /// nonzeros.
     fn mul_basis_columns_into(&self, start: usize, mut out: ndarray::ArrayViewMut2<'_, f64>) {
         let cols = out.ncols();
         assert!(start + cols <= self.dim);
+        if self.channels.iter().all(|channel| channel.design.matrix().has_full_rows()) {
+            let mut basis = Array2::<f64>::zeros((self.dim, cols));
+            basis.slice_mut(s![start..start + cols, ..]).diag_mut().fill(1.0);
+            out.assign(&self.mul_mat(&basis));
+            return;
+        }
         let mut basis = Array1::<f64>::zeros(self.dim);
         for local_col in 0..cols {
             let global_col = start + local_col;
@@ -428,18 +427,17 @@ impl gam_problem::HyperOperator for RowCoeffOperator {
         }
     }
 
+    /// Channels with full rows are read together, and every other pair is a product of its two
+    /// designs in their own storage.
     fn to_dense(&self) -> Array2<f64> {
-        // Assemble the dense operator directly from its `Σ X_aᵀ diag(c_ab) X_b`
-        // structure instead of probing `dim` basis columns through `mul_vec`
-        // (#1720). Basis probing runs `dim` matvecs on every channel design —
-        // `O(dim · n · Σ p_b)` — and re-forms the same block Grams `dim` times;
-        // the direct form computes each `p_a × p_b` block once as a single
-        // weighted `Xᵀ(diag(c) X)` gemm, cutting both the matmul FLOPs and the
-        // per-`mul_vec` scratch/latch traffic. The result is identical column
-        // for column: `mul_vec(e_j)` is exactly column `j` of this matrix.
-        let mut out = Array2::<f64>::zeros((self.dim, self.dim));
+        let full: Vec<bool> =
+            self.channels.iter().map(|channel| channel.design.matrix().has_full_rows()).collect();
+        let mut out = match self.two_full_blocks() {
+            Some(joint) => return joint,
+            None => self.full_channels_to_dense(&full),
+        };
         for pair in &self.pair_coeffs {
-            if pair.coeff.iter().all(|&c| c == 0.0) {
+            if (full[pair.a] && full[pair.b]) || pair.coeff.iter().all(|&c| c == 0.0) {
                 continue;
             }
             let (a, b) = (&self.channels[pair.a], &self.channels[pair.b]);
@@ -463,87 +461,8 @@ impl gam_problem::HyperOperator for RowCoeffOperator {
         out
     }
 
-    fn trace_projected_factor(&self, factor: &Array2<f64>) -> f64 {
-        self.projected_trace(factor)
-    }
-
-    fn trace_projected_factor_cached(
-        &self,
-        factor: &Array2<f64>,
-        cache: &gam_problem::ProjectedFactorCache,
-    ) -> f64 {
-        let key = gam_problem::ProjectedFactorKey::from_factor_view(
-            self.projected_pair_gram_cache_id(),
-            factor.view(),
-        );
-        let grams = cache.get_or_insert_with(key, || self.projected_pair_gram_table(factor));
-        self.trace_from_pair_gram_table(grams.view())
-    }
-
     fn is_implicit(&self) -> bool {
         true
-    }
-}
-
-#[cfg(test)]
-mod pair_gram_identity_tests {
-    use super::*;
-
-    fn design(n: usize, p: usize, salt: usize) -> Array2<f64> {
-        Array2::from_shape_fn((n, p), |(i, j)| ((i * 7 + j * 3 + salt * 5) % 11) as f64 - 5.0)
-    }
-
-    fn operator(x_a: SharedDesign, x_b: SharedDesign, n: usize, scale: f64) -> RowCoeffOperator {
-        let (pa, pb) = (x_a.matrix.ncols(), x_b.matrix.ncols());
-        RowCoeffOperator::new(
-            pa + pb,
-            vec![(0..pa, x_a), (pa..pa + pb, x_b)],
-            vec![
-                (0, 0, Array1::from_elem(n, scale)),
-                (0, 1, Array1::from_elem(n, 0.5 * scale)),
-                (1, 1, Array1::from_elem(n, 2.0 * scale)),
-            ],
-            n,
-        )
-    }
-
-    /// The pin an allocation-address key fails deterministically: trace through a cache that
-    /// outlives the operator, then change the design in place at the same address. The rebuilt
-    /// operator's cached trace must be the fresh trace, never the stale table's (#2940).
-    #[test]
-    fn a_design_changed_at_the_same_address_never_reads_the_old_pair_gram_table() {
-        use gam_problem::HyperOperator;
-        let n = 9;
-        let cache = gam_problem::ProjectedFactorCache::default();
-        let factor = Array2::from_shape_fn((5, 2), |(i, j)| ((i + 2 * j) % 5) as f64 - 2.0);
-        let x_b = SharedDesign::new(design(n, 2, 2));
-        let mut x_a = Arc::new(design(n, 3, 1));
-        let original = operator(SharedDesign::new(x_a.clone()), x_b.clone(), n, 1.0);
-        let before = original.trace_projected_factor_cached(&factor, &cache);
-        drop(original);
-        let address = Arc::as_ptr(&x_a);
-        Arc::get_mut(&mut x_a)
-            .expect("dropping the operator leaves the design uniquely owned")
-            .mapv_inplace(|value| 2.0 * value + 1.0);
-        assert_eq!(
-            Arc::as_ptr(&x_a),
-            address,
-            "the control must change the design at the same address"
-        );
-        let rebuilt = operator(SharedDesign::new(x_a.clone()), x_b.clone(), n, 1.0);
-        let fresh = rebuilt.trace_projected_factor(&factor);
-        let cached = rebuilt.trace_projected_factor_cached(&factor, &cache);
-        assert_ne!(
-            before.to_bits(),
-            fresh.to_bits(),
-            "the control needs the changed design to change the trace"
-        );
-        assert_eq!(
-            cached.to_bits(),
-            fresh.to_bits(),
-            "the rebuilt operator read a stale pair-gram table: cached {cached}, fresh {fresh}, \
-             before {before}"
-        );
     }
 }
 
@@ -585,10 +504,10 @@ mod to_dense_direct_1720_tests {
         )
     }
 
-    /// More rows than one chunk holds, so the shares of the chunks have to add up.
+    /// More rows than one leaf holds, so the shares of the leaves have to add up.
     #[test]
     fn the_product_with_a_matrix_is_the_product_with_each_column() {
-        let op = build_op(GAMLSS_PROJECTED_TRACE_MAX_CHUNK_ROWS + 57, 5, 4);
+        let op = build_op(3 * gam_linalg::pairwise_reduce::BASE_CHUNK + 57, 5, 4);
         let factor = Array2::from_shape_fn((op.dim(), 3), |(i, j)| pseudo(i, j, 6));
         let product = op.mul_mat(&factor);
         assert_eq!(product.dim(), factor.dim());

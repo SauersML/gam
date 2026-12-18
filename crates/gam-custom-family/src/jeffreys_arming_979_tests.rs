@@ -425,3 +425,114 @@ fn armed_outer_gradient_without_a_contracted_completion_is_the_value_derivative_
         }
     }
 }
+
+/// `y = 1(x > 0)` under a logit, for rows one unit apart around zero, with the prior armed.
+#[derive(Clone)]
+struct SeparatedLogit {
+    design: Array2<f64>,
+}
+
+impl SeparatedLogit {
+    fn of(rows: usize) -> Self {
+        let first = 0.5 - rows as f64 / 2.0;
+        let entry = |(row, column)| if column == 0 { 1.0 } else { first + row as f64 };
+        Self { design: Array2::from_shape_fn((rows, 2), entry) }
+    }
+
+    /// `Σ_i w(η_i)·Π_d (x_iᵀd)·x_i x_iᵀ`.
+    fn weighted(
+        &self,
+        states: &[ParameterBlockState],
+        directions: &[&Array1<f64>],
+        weight: fn(f64) -> f64,
+    ) -> Result<Option<Array2<f64>>, String> {
+        let mut rows = self.design.clone();
+        for (mut row, &eta) in rows.rows_mut().into_iter().zip(&states[0].eta) {
+            let along: f64 = directions.iter().map(|direction| row.dot(*direction)).product();
+            row *= weight(eta) * along;
+        }
+        Ok(Some(self.design.t().dot(&rows)))
+    }
+}
+
+/// `p(1 − p)` at the predictor `eta`.
+fn logit_weight(eta: f64) -> f64 {
+    let odds = (-eta.abs()).exp();
+    odds / (1.0 + odds).powi(2)
+}
+
+impl CustomFamily for SeparatedLogit {
+    fn joint_jeffreys_term_required(&self) -> bool {
+        true
+    }
+
+    fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
+        true
+    }
+
+    fn evaluate(&self, states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
+        let mut log_likelihood = 0.0;
+        let mut score = Array1::<f64>::zeros(2);
+        for (row, &eta) in self.design.rows().into_iter().zip(&states[0].eta) {
+            let side = row[1].signum();
+            let miss = -side * eta;
+            log_likelihood -= miss.max(0.0) + (-miss.abs()).exp().ln_1p();
+            score.scaled_add(side / (1.0 + (-miss).exp()), &row);
+        }
+        let hessian = self.weighted(states, &[], logit_weight)?.expect("a Hessian");
+        Ok(FamilyEvaluation {
+            log_likelihood,
+            blockworking_sets: vec![exact_newton_block(score, hessian)],
+        })
+    }
+
+    fn exact_newton_joint_hessian(
+        &self,
+        states: &[ParameterBlockState],
+    ) -> Result<Option<Array2<f64>>, String> {
+        self.weighted(states, &[], logit_weight)
+    }
+
+    fn exact_newton_joint_hessian_directional_derivative(
+        &self,
+        states: &[ParameterBlockState],
+        direction: &Array1<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        self.weighted(states, &[direction], |eta| -logit_weight(eta) * (0.5 * eta).tanh())
+    }
+
+    fn exact_newton_joint_hessiansecond_directional_derivative(
+        &self,
+        states: &[ParameterBlockState],
+        left: &Array1<f64>,
+        right: &Array1<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        self.weighted(states, &[left, right], |eta| {
+            let weight = logit_weight(eta);
+            weight * (1.0 - 6.0 * weight)
+        })
+    }
+}
+
+/// Only the rows beside the threshold say how steep the slope is, so more rows farther out don't
+/// change it. In a continuum of rows the loss is `π²/(6b)` and the prior costs `2·ln b`, less a
+/// little as the intercept keeps 1.2 observations: `b = 0.85`. With a prior that levels off above
+/// the slope's information `39/n²` the mode runs on, up to 3.3.
+#[test]
+fn the_slope_of_separated_rows_does_not_depend_on_their_number() {
+    let slope = |rows: usize| {
+        let family = SeparatedLogit::of(rows);
+        let spec =
+            gam_problem::test_support::spec_from_dense("logit", family.design.clone());
+        let options = quartic_options();
+        let mode = inner_blockwise_fit(&family, &[spec], &[Array1::zeros(0)], &options, None)
+            .expect("a solve");
+        assert!(mode.converged, "{rows} rows: {:?}", mode.terminal_convergence_state);
+        mode.block_states[0].beta[1]
+    };
+    let slopes = [100, 1_000, 10_000].map(slope);
+    assert!((0.8..0.95).contains(&slopes[2]), "{slopes:?}");
+    for slope in slopes {
+        assert!((slope / slopes[2] - 1.0).abs() < 1e-3, "{slopes:?}");
+    }
+}

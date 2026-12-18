@@ -16,7 +16,7 @@
 
 use super::kernel_score::KernelSmooth;
 use super::{
-    TermCollectionSpec, WorkingData, build_single_local_smooth_term,
+    SmoothBasisSpec, TermCollectionSpec, WorkingData, build_single_local_smooth_term,
     plan_joint_spatial_centers_for_term_blocks, term_collection_has_global_intercept,
 };
 use crate::basis::{ActivePenalty, BasisBuildResult, BasisError, PenaltySource};
@@ -283,7 +283,7 @@ pub struct SmoothScore {
 /// The only smooth of a model, in the coefficients of its builder.
 #[derive(Clone)]
 pub struct LoneSmooth {
-    pub smooth: BasisBuildResult,
+    pub smooth: BasisBuildResult<SmoothBasisSpec>,
     /// Whether the model has a constant beside it.
     pub level: bool,
 }

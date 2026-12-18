@@ -1,8 +1,6 @@
 mod cgroup_memory;
 pub mod fingerprint;
 pub mod host_memory_pool;
-
-pub mod loop_progress;
 pub mod parallel;
 pub mod resource;
 pub mod span;

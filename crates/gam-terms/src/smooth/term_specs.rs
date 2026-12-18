@@ -248,6 +248,31 @@ impl SmoothBasisSpec {
         }
     }
 
+    /// The smooth itself, without the `by=` column that multiplies it.
+    pub fn without_by(&self) -> &Self {
+        match self {
+            Self::ByVariable { inner, .. } => inner.without_by(),
+            basis => basis,
+        }
+    }
+
+    /// The chart of a built smooth, which makes its columns from the raw ones. A Matérn smooth with
+    /// a constant of its own has that column after them. The kinds without a chart are listed, so
+    /// that a new kind has to answer.
+    pub fn chart(&self) -> Option<&Array2<f64>> {
+        match self {
+            Self::ByVariable { inner, .. } => inner.chart(),
+            Self::BSpline1D { spec, .. } => spec.identifiability.chart(),
+            Self::ThinPlate { spec, .. } => spec.identifiability.chart(),
+            Self::Sphere { spec, .. } => spec.identifiability.chart(),
+            Self::ConstantCurvature { spec, .. } => spec.identifiability.chart(),
+            Self::Matern { spec, .. } => spec.identifiability.chart(),
+            Self::Duchon { spec, .. } => spec.identifiability.chart(),
+            Self::TensorBSpline { spec, .. } => spec.identifiability.chart(),
+            Self::FactorSmooth { .. } | Self::Pca { .. } => None,
+        }
+    }
+
     /// What a thin plate, a Matérn and a Duchon smooth have in common, `None` for the others.
     pub(crate) fn radial(&self) -> Option<RadialTerm<'_>> {
         let (feature_cols, input_scale, centers, length_scale, axis_log_scales) = match self {
@@ -410,6 +435,9 @@ pub struct SmoothTermSpec {
     pub frozen_parametric_residualization: Option<ParametricResidualizationChart>,
 }
 
+crate::basis::frozen_chart!(TensorBSplineIdentifiability);
+crate::basis::policy_from_chart!(TensorBSplineIdentifiability);
+
 /// How a smooth's block is kept orthogonal to `C`, the columns other terms carry: it is
 /// `X·T − C·R`, with `X` the smooth's own build.
 ///
@@ -450,9 +478,6 @@ pub struct SmoothCollectionGauge {
     /// `X·T`, if `C` has columns of other smooths, to subtract from it again after one of them
     /// moved ([`place_followers`]).
     pub own_columns: Option<DesignMatrix>,
-    /// `z`, the chart of the smooth's own build. The metadata has the composition `z·T`, which
-    /// a rebuild must not start from: it would apply `T` twice (#2760).
-    pub local_identifiability_transform: Option<Array2<f64>>,
 }
 
 #[derive(Debug, Clone)]
@@ -462,7 +487,9 @@ pub struct SmoothTerm {
     pub shape: ShapeSpec,
     pub active_penalties: Vec<ActivePenalty>,
     pub dropped_penalties: Vec<DroppedPenaltyInfo>,
-    pub metadata: BasisMetadata,
+    /// What builds the smooth's own columns `X` on any rows, with the chart `z` of that build and
+    /// without the `T` of the collection. A rebuild applies `T` after it (#2760).
+    pub basis: SmoothBasisSpec,
     /// The rows `A·β ≥ b` of a shape, in the coefficients of this smooth.
     pub linear_constraints_local: Option<LinearInequalityConstraints>,
     /// What the collection took from this smooth, or `None` when it took nothing. The freeze
@@ -470,7 +497,26 @@ pub struct SmoothTerm {
     pub collection_gauge: Option<SmoothCollectionGauge>,
 }
 
+/// `z·T`: the chart of a smooth's own build, and after it the `T` of its collection. `None` where
+/// neither changes the raw columns.
+pub(crate) fn placed_chart(
+    basis: &SmoothBasisSpec,
+    transform: Option<&Array2<f64>>,
+) -> Option<Array2<f64>> {
+    match (basis.chart(), transform) {
+        (Some(own), Some(transform)) => Some(own.dot(transform)),
+        (own, transform) => own.or(transform).cloned(),
+    }
+}
+
 impl SmoothTerm {
+    /// What makes the columns of the fitted coefficients from the raw ones, before the collection
+    /// takes the columns of other terms out of them.
+    pub fn placed_chart(&self) -> Option<Array2<f64>> {
+        let gauge = self.collection_gauge.as_ref();
+        placed_chart(&self.basis, gauge.map(|gauge| &gauge.chart.coefficient_transform))
+    }
+
     /// How many directions no penalty of the term touches.
     ///
     /// This is the null space of the sum of the penalties, not the sum of their null spaces. The
@@ -1490,7 +1536,7 @@ impl TermCollectionDesign {
 }
 
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SpatialLogKappaCoords {
     /// Flattened ψ values. For isotropic terms, one entry per term.
     /// For anisotropic terms, d entries per term (one ψ_a per axis).
@@ -1499,327 +1545,67 @@ pub struct SpatialLogKappaCoords {
     pub dims_per_term: Vec<usize>,
 }
 
-/// Which end of the ψ bound the shared `aniso_bounds_from_data` helper is
-/// computing. The lower end consumes the `.0` element of
-/// `spatial_term_psi_bounds`; the upper end consumes `.1`.
-#[derive(Clone, Copy)]
-pub(crate) enum AnisoBoundEnd {
-    Lower,
-    Upper,
+/// Where a search over the length scales `ψ = −ln ℓ` of some smooths starts, and the box it
+/// stays in.
+///
+/// The start is the length scale each smooth has, or the middle of the range that the data can
+/// tell apart ([`spatial_term_psi_bounds`]) where it has none yet. The box is that range, made
+/// wider where the start lies outside of it. A model was fitted at the start and the result of the
+/// search is compared with it, so a box without the start can end at something worse: with ℓ = 12
+/// and the range `[−5.719, 0.0118]` of the data the search stopped at its upper end, 14.7 nats
+/// worse than the fit it had started from (#2454, #2726).
+///
+/// A smooth whose axes have scales of their own has one number per axis, `ψ + η_a`, and its box
+/// moves with the contrast `η_a`. A constant-curvature smooth has its signed curvature κ here. It
+/// starts inside its box and doesn't widen it: beyond the box the geometry is singular.
+#[derive(Debug, Clone, Default)]
+pub struct SpatialSearchBox {
+    pub start: SpatialLogKappaCoords,
+    pub lower: Array1<f64>,
+    pub upper: Array1<f64>,
+}
+
+impl SpatialSearchBox {
+    /// The box of the given terms of each specification, one after the other.
+    pub fn new(
+        data: ArrayView2<'_, f64>,
+        blocks: &[(&TermCollectionSpec, &[usize])],
+    ) -> Result<Self, BasisError> {
+        let (mut start, mut dims_per_term) = (Vec::new(), Vec::new());
+        let (mut lower, mut upper) = (Vec::new(), Vec::new());
+        for &(spec, term_indices) in blocks {
+            for &term_idx in term_indices {
+                let (mut least, mut most) = spatial_term_psi_bounds(data, spec, term_idx)?;
+                let center = if let Some(curved) = constant_curvature_term_spec(spec, term_idx) {
+                    curved.kappa.clamp(least, most)
+                } else if let Some(length_scale) = get_spatial_length_scale(spec, term_idx) {
+                    let center = -length_scale.ln();
+                    (least, most) = (least.min(center), most.max(center));
+                    center
+                } else {
+                    0.5 * (least + most)
+                };
+                let contrasts = match get_spatial_aniso_log_scales(spec, term_idx) {
+                    Some(eta) if spatial_term_uses_per_axis_psi(spec, term_idx) => {
+                        center_aniso_log_scales(&eta)
+                    }
+                    _ => vec![0.0],
+                };
+                start.extend(contrasts.iter().map(|eta| center + eta));
+                lower.extend(contrasts.iter().map(|eta| least + eta));
+                upper.extend(contrasts.iter().map(|eta| most + eta));
+                dims_per_term.push(contrasts.len());
+            }
+        }
+        Ok(Self {
+            start: SpatialLogKappaCoords { values: Array1::from_vec(start), dims_per_term },
+            lower: Array1::from_vec(lower),
+            upper: Array1::from_vec(upper),
+        })
+    }
 }
 
 impl SpatialLogKappaCoords {
-    /// Construct from an explicit dims layout plus values.
-    pub fn new_with_dims(values: Array1<f64>, dims_per_term: Vec<usize>) -> Self {
-        assert_eq!(
-            values.len(),
-            dims_per_term.iter().sum::<usize>(),
-            "SpatialLogKappaCoords: values length {} != sum of dims_per_term {}",
-            values.len(),
-            dims_per_term.iter().sum::<usize>(),
-        );
-        Self {
-            values,
-            dims_per_term,
-        }
-    }
-
-    /// Isotropic initialization.
-    pub fn from_length_scales(spec: &TermCollectionSpec, term_indices: &[usize]) -> Self {
-        let mut out = Array1::<f64>::zeros(term_indices.len());
-        for (slot, &term_idx) in term_indices.iter().enumerate() {
-            // Constant-curvature: the single ψ slot is the raw signed κ, seeded
-            // from the spec (default κ = 0). The −ln(length_scale) convention is
-            // log-κ semantics and must not touch the raw-κ coordinate; the κ
-            // window projection happens later via `clamp_to_bounds`. Mirrors the
-            // aniso constructor's κ branch.
-            if let Some(cc) = constant_curvature_term_spec(spec, term_idx) {
-                out[slot] = cc.kappa;
-                continue;
-            }
-            // ψ = −ln(length_scale) through the SAME expression the aniso
-            // constructor uses (#2726).
-            out[slot] = spatial_term_incumbent_psi(spec, term_idx);
-        }
-        Self {
-            values: out,
-            dims_per_term: vec![1; term_indices.len()],
-        }
-    }
-
-    /// Anisotropic-aware initialization.
-    ///
-    /// The input frame is uniformly standardized by `IsotropicScale`; it never
-    /// manufactures an axis preference. Genuine axis contrasts come only from
-    /// the term's explicit, centered `aniso_log_scales` state.
-    ///
-    /// For each term, checks whether it has `aniso_log_scales` set on its basis spec.
-    /// - If isotropic (no aniso_log_scales, or 1-D): 1 entry = −ln(length_scale).
-    /// - If anisotropic with a scalar length scale: d entries, one ψ_a per axis.
-    ///   Initialized as ψ_a = −ln(length_scale) + η_a  where η_a are the existing
-    ///   aniso_log_scales (which sum to zero). Multi-dimensional terms without
-    ///   explicit anisotropy stay scalar here so the seed dimensionality matches
-    ///   `spatial_dims_per_term`.
-    pub fn from_length_scales_aniso(spec: &TermCollectionSpec, term_indices: &[usize]) -> Self {
-        let mut vals = Vec::new();
-        let mut dims = Vec::new();
-        for &term_idx in term_indices {
-            // Constant-curvature: one signed κ slot seeded from the spec's κ
-            // (clamped feasible). The −ln(length_scale) convention below is
-            // log-κ semantics and must not touch the raw-κ coordinate. Bounds
-            // are unavailable here (no data view), so this is the raw spec κ;
-            // `reseed_from_data` / `clamp_to_bounds` later project it feasible.
-            if let Some(cc) = constant_curvature_term_spec(spec, term_idx) {
-                vals.push(cc.kappa);
-                dims.push(1);
-                continue;
-            }
-            // Global scale ψ̄ = −ln(length_scale), through the SAME expression
-            // the isotropic constructor uses (#2726).
-            let psi_bar = spatial_term_incumbent_psi(spec, term_idx);
-
-            if spatial_term_uses_per_axis_psi(spec, term_idx) {
-                // Per-axis anisotropy is enrolled in the joint outer vector:
-                // ψ_a = ψ̄ + η_a, one slot per axis.
-                let d = get_spatial_feature_dim(spec, term_idx).unwrap_or(1);
-                let eta_raw = get_spatial_aniso_log_scales(spec, term_idx)
-                    .expect("predicate guarantees aniso_log_scales is Some");
-                let eta = center_aniso_log_scales(&eta_raw);
-                for &eta_a in &eta {
-                    vals.push(psi_bar + eta_a);
-                }
-                dims.push(d);
-            } else {
-                // Isotropic enrollment — either a 1-D term, a multi-D term
-                // without explicit anisotropy, or a basis (e.g. Duchon) whose
-                // η is a fixed geometry parameter rather than a REML hyper
-                // axis. Exactly one ψ̄ slot.
-                vals.push(psi_bar);
-                dims.push(1);
-            }
-        }
-        Self {
-            values: Array1::from_vec(vals),
-            dims_per_term: dims,
-        }
-    }
-
-    /// Isotropic lower bounds for the κ SEARCH BOX.
-    ///
-    /// Each entry gets the ψ_lo edge of `spatial_term_psi_search_box` — the
-    /// data-geometry window widened to contain the term's own incumbent length
-    /// scale, so the point the search starts at and is graded against is inside
-    /// the set being searched (#2454).
-    pub fn lower_bounds_from_data(
-        data: ArrayView2<'_, f64>,
-        spec: &TermCollectionSpec,
-        term_indices: &[usize],
-    ) -> Result<Self, BasisError> {
-        let mut values = Array1::<f64>::zeros(term_indices.len());
-        for (slot, &term_idx) in term_indices.iter().enumerate() {
-            values[slot] = spatial_term_psi_search_box(data, spec, term_idx)?.0;
-        }
-        Ok(Self {
-            values,
-            dims_per_term: vec![1; term_indices.len()],
-        })
-    }
-
-    /// Isotropic upper bounds for the κ SEARCH BOX — the ψ_hi edge of
-    /// `spatial_term_psi_search_box`; see [`Self::lower_bounds_from_data`].
-    pub fn upper_bounds_from_data(
-        data: ArrayView2<'_, f64>,
-        spec: &TermCollectionSpec,
-        term_indices: &[usize],
-    ) -> Result<Self, BasisError> {
-        let mut values = Array1::<f64>::zeros(term_indices.len());
-        for (slot, &term_idx) in term_indices.iter().enumerate() {
-            values[slot] = spatial_term_psi_search_box(data, spec, term_idx)?.1;
-        }
-        Ok(Self {
-            values,
-            dims_per_term: vec![1; term_indices.len()],
-        })
-    }
-
-    /// Anisotropic-aware lower bounds derived from per-term data geometry.
-    /// For hybrid anisotropic terms the scalar ψ_lo bound applies to the
-    /// mean `ψ̄`, not directly to every raw axis coordinate `ψ_a = ψ̄ + η_a`.
-    /// Shift each axis by the current centered `η_a` so projecting/clamping
-    /// the seed moves only the global scale direction and does not silently
-    /// shrink anisotropy that is already consistent with the current
-    /// `length_scale`.
-    ///
-    pub fn lower_bounds_aniso_from_data(
-        data: ArrayView2<'_, f64>,
-        spec: &TermCollectionSpec,
-        term_indices: &[usize],
-        dims_per_term: &[usize],
-    ) -> Result<Self, BasisError> {
-        Self::aniso_bounds_from_data(data, spec, term_indices, dims_per_term, AnisoBoundEnd::Lower)
-    }
-
-    /// Anisotropic-aware upper bounds derived from per-term data geometry.
-    /// See `lower_bounds_aniso_from_data` for the hybrid-aniso offsetting and
-    /// pure-Duchon dispatch rationale.
-    pub fn upper_bounds_aniso_from_data(
-        data: ArrayView2<'_, f64>,
-        spec: &TermCollectionSpec,
-        term_indices: &[usize],
-        dims_per_term: &[usize],
-    ) -> Result<Self, BasisError> {
-        Self::aniso_bounds_from_data(data, spec, term_indices, dims_per_term, AnisoBoundEnd::Upper)
-    }
-
-    /// Shared implementation for the lower/upper anisotropic bounds. The bound
-    /// end selects one element of the typed `(lo, hi)` data-geometry result;
-    /// the per-term cursor walk and anisotropy-offset handling are identical.
-    fn aniso_bounds_from_data(
-        data: ArrayView2<'_, f64>,
-        spec: &TermCollectionSpec,
-        term_indices: &[usize],
-        dims_per_term: &[usize],
-        end: AnisoBoundEnd,
-    ) -> Result<Self, BasisError> {
-        assert_eq!(term_indices.len(), dims_per_term.len());
-        let total: usize = dims_per_term.iter().sum();
-        let mut values = Array1::<f64>::zeros(total);
-        let mut cursor = 0;
-        for (slot, &term_idx) in term_indices.iter().enumerate() {
-            let d = dims_per_term[slot];
-            // Constant-curvature: the single signed-κ box from the data chart
-            // window (symmetric about κ = 0), never a κ = log-scale window.
-            if constant_curvature_term_spec(spec, term_idx).is_some() {
-                let (lo, hi) = constant_curvature_kappa_bounds(data, spec, term_idx);
-                if d >= 1 {
-                    values[cursor] = match end {
-                        AnisoBoundEnd::Lower => lo,
-                        AnisoBoundEnd::Upper => hi,
-                    };
-                }
-                cursor += d;
-                continue;
-            }
-            let psi_bound = {
-                // The SEARCH box, not the bare geometry window: the same
-                // incumbent-containment argument applies per axis, because the
-                // axis offsets `η_a` are added to a common scalar ψ̄ bound
-                // (#2454).
-                let (lo, hi) = spatial_term_psi_search_box(data, spec, term_idx)?;
-                match end {
-                    AnisoBoundEnd::Lower => lo,
-                    AnisoBoundEnd::Upper => hi,
-                }
-            };
-            let axis_offsets = if d <= 1 {
-                vec![0.0; d]
-            } else {
-                get_spatial_aniso_log_scales(spec, term_idx)
-                    .filter(|eta| eta.len() == d)
-                    .map(|eta| center_aniso_log_scales(&eta))
-                    .unwrap_or_else(|| vec![0.0; d])
-            };
-            for offset in 0..d {
-                values[cursor + offset] = psi_bound + axis_offsets[offset];
-            }
-            cursor += d;
-        }
-        Ok(Self {
-            values,
-            dims_per_term: dims_per_term.to_vec(),
-        })
-    }
-
-    /// Rewrite any ψ entries whose originating term has no resolved
-    /// `length_scale` yet so they sit at the midpoint of the per-term
-    /// data-derived ψ window. Used so the outer optimizer starts inside the
-    /// physically meaningful region instead of at the constructors' placeholder
-    /// ψ̄ = 0. A term whose learned (`Auto`) scale already carries a resolved
-    /// seed starts from it. Explicit scales never reach here: they are pinned
-    /// and enroll no ψ slot (gam#3020).
-    /// Anisotropy offsets η_a (those stored by `from_length_scales_aniso`) are
-    /// preserved: we re-center around the new ψ̄, keeping Ση_a = 0.
-    pub fn reseed_from_data(
-        mut self,
-        data: ArrayView2<'_, f64>,
-        spec: &TermCollectionSpec,
-        term_indices: &[usize],
-    ) -> Result<Self, BasisError> {
-        assert_eq!(term_indices.len(), self.dims_per_term.len());
-        let mut cursor = 0;
-        for (slot, &term_idx) in term_indices.iter().enumerate() {
-            let d = self.dims_per_term[slot];
-            // Constant-curvature κ is seeded from the spec (the user's curvature
-            // hint, default κ = 0); `clamp_to_bounds` projects it feasible. It
-            // is not a log-scale, so the log-κ recenter below never applies.
-            if constant_curvature_term_spec(spec, term_idx).is_some() {
-                cursor += d;
-                continue;
-            }
-            let Some(psi_bar_new) = spatial_term_psi_seed(data, spec, term_idx)? else {
-                cursor += d;
-                continue;
-            };
-            if d == 0 {
-                continue;
-            }
-            let current: Vec<f64> = self.values.slice(s![cursor..cursor + d]).to_vec();
-            let psi_bar_old = current.iter().sum::<f64>() / d as f64;
-            for (offset, &old_value) in current.iter().enumerate() {
-                self.values[cursor + offset] = psi_bar_new + (old_value - psi_bar_old);
-            }
-            cursor += d;
-        }
-        Ok(self)
-    }
-
-    /// Project ψ values into `[lower, upper]` element-wise. Used after
-    /// `from_length_scales*` + `reseed_from_data` when a user-supplied
-    /// `spec.length_scale` falls outside the data-derived ψ window set by
-    /// `{lower,upper}_bounds*_from_data`. BFGS requires theta0 ∈ [lower,
-    /// upper]; projecting is the unique closest feasible seed. The user's
-    /// length_scale was always a hint for the outer optimizer (the optimizer
-    /// is authoritative for κ), not a hard constraint — so clipping preserves
-    /// their intent as far as the geometry allows. Emits `log::debug!` when
-    /// any coordinate moves, so the outside-window case is diagnostically
-    /// visible (not silent).
-    pub fn clamp_to_bounds(
-        mut self,
-        lower: &SpatialLogKappaCoords,
-        upper: &SpatialLogKappaCoords,
-    ) -> Self {
-        assert_eq!(self.values.len(), lower.values.len());
-        assert_eq!(self.values.len(), upper.values.len());
-        let mut n_projected = 0usize;
-        let mut worst_delta = 0.0_f64;
-        for idx in 0..self.values.len() {
-            let lo = lower.values[idx];
-            let hi = upper.values[idx];
-            if !(lo.is_finite() && hi.is_finite()) {
-                continue;
-            }
-            let v = self.values[idx];
-            if v < lo {
-                worst_delta = worst_delta.max(lo - v);
-                self.values[idx] = lo;
-                n_projected += 1;
-            } else if v > hi {
-                worst_delta = worst_delta.max(v - hi);
-                self.values[idx] = hi;
-                n_projected += 1;
-            }
-        }
-        if n_projected > 0 {
-            log::debug!(
-                "[spatial-kappa] projected {n_projected}/{} ψ seed coords into data-derived bounds \
-                 (worst excess={worst_delta:.3} log units); user length_scale falls outside \
-                 the resolvable [sqrt(eps)/r_max, 1/(sqrt(eps)*r_min)] kernel-range window",
-                self.values.len()
-            );
-        }
-        self
-    }
-
     /// Reconstruct from theta tail with known dimensionality layout.
     pub fn from_theta_tail_with_dims(
         theta: &Array1<f64>,
@@ -1860,21 +1646,6 @@ impl SpatialLogKappaCoords {
 
     pub fn as_array(&self) -> &Array1<f64> {
         &self.values
-    }
-
-    /// #1464: overwrite the single ψ value of a scalar (1-D) logical term by its
-    /// position `slot` in this coords vector (the same ordering as the
-    /// `term_indices` slice the constructors were built from). Used to install
-    /// the continuously selected curvature-likelihood optimum into a
-    /// constant-curvature term's raw-κ slot before the nuisance joint solve.
-    /// No-op (returns `false`) when the slot is not scalar.
-    pub fn set_scalar_slot(&mut self, slot: usize, value: f64) -> bool {
-        if slot >= self.dims_per_term.len() || self.dims_per_term[slot] != 1 {
-            return false;
-        }
-        let offset = self.term_offset(slot);
-        self.values[offset] = value;
-        true
     }
 
     /// Split at a logical-term boundary. `mid` is the number of terms in the
@@ -1961,45 +1732,25 @@ pub fn center_aniso_log_scales(eta: &[f64]) -> Vec<f64> {
         .collect()
 }
 
-/// Whether a spatial term contributes per-axis ψ entries to the outer joint
-/// hyperparameter vector.
-pub fn spatial_term_uses_per_axis_psi(resolvedspec: &TermCollectionSpec, term_idx: usize) -> bool {
-    let Some(d) = get_spatial_feature_dim(resolvedspec, term_idx) else {
+/// Whether the search over length scales moves every axis of this smooth on its own.
+pub fn spatial_term_uses_per_axis_psi(spec: &TermCollectionSpec, term_idx: usize) -> bool {
+    let Some(basis) = spec.smooth_terms.get(term_idx).map(|term| &term.basis) else {
         return false;
     };
-    if d <= 1 {
+    let Some(radial) = basis.radial() else {
+        return false;
+    };
+    let d = radial.feature_cols.len();
+    if d <= 1 || radial.axis_log_scales.is_none_or(|eta| eta.len() != d) {
         return false;
     }
-    let Some(eta) = get_spatial_aniso_log_scales(resolvedspec, term_idx) else {
-        return false;
-    };
-    if eta.len() != d {
-        return false;
-    }
-    // gam#2735 — a hybrid Duchon's per-axis η IS a REML coordinate wherever its
-    // per-axis ψ derivative surface is complete.
-    //
-    // It used to be excluded outright, on the reading that "η is a FIXED,
-    // geometry-derived basis parameter … standardize the geometry, then learn
-    // the smoothness". That reading is right about the SEED and wrong about the
-    // estimand: `initial_aniso_contrasts` reads the per-axis spread of the KNOT
-    // CLOUD, which is a property of where the inputs are and carries no
-    // information about which axis the RESPONSE varies along. On a design whose
-    // inputs are isotropic and whose signal is not — `large_scale_reml_stress`
-    // draws `X ~ N(0, I)` and puts its entire non-linear content on one axis —
-    // the seeded contrasts are sampling noise, and freezing them there costs
-    // 1795 nats of criterion and 3.6x of held-out reconstruction error against
-    // the η the criterion itself prefers. The contrasts are identifiable (they
-    // change the kernel's shape, not merely its scale), so REML can and should
-    // estimate them, exactly as it already does for the anisotropic Matérn.
-    //
-    // The capability predicate — not this site — decides which specs qualify;
-    // anything it declines stays on its single isotropic ψ axis, bit-identically
-    // to before.
-    let Some(term) = resolvedspec.smooth_terms.get(term_idx) else {
-        return false;
-    };
-    match &term.basis {
+    // The contrasts of a hybrid Duchon smooth are searched, as those of a Matérn smooth are
+    // (gam#2735). `initial_aniso_contrasts` reads them off the spread of the knots, which says
+    // where the inputs are and nothing about the axis along which the response varies. With
+    // `X ~ N(0, I)` and all of the signal on one axis the start is sampling noise. Held there, the
+    // criterion was 1795 worse than at its best contrasts, and the error on new rows 3.6 times as
+    // large.
+    match basis {
         SmoothBasisSpec::Duchon { spec, .. } => {
             crate::basis::duchon_spec_supports_axis_psi(spec, d)
         }
@@ -2038,92 +1789,27 @@ pub fn get_spatial_length_scale(spec: &TermCollectionSpec, term_idx: usize) -> O
     spec.smooth_terms.get(term_idx)?.basis.radial()?.length_scale
 }
 
+/// Whether a fit searches the length scale of this smooth.
 pub fn spatial_term_supports_hyper_optimization(
     spec: &TermCollectionSpec,
     term_idx: usize,
 ) -> bool {
-    // Ordinary penalized thin-plate regression splines do not have an
-    // identifiable kernel scale once REML is already learning the smoothing
-    // penalty. Treat the resolved length scale as fixed geometry; enrolling a
-    // scalar TPS kappa axis creates the flat ρ/κ valleys reported in #718,
-    // #721, #731, and #732.
-    if let Some(term) = spec.smooth_terms.get(term_idx)
-        && let SmoothBasisSpec::ThinPlate { .. } = &term.basis
-    {
-        return false;
-    }
-
-    // Duchon anisotropy η is a literal model coordinate and, where the per-axis
-    // derivative surface is derived, ESTIMATED by REML (gam#2735). The forward
-    // build centres the requested contrasts (`centered_aniso_contrasts`) and
-    // never replaces them, an all-zero vector included: knot-cloud seeding is an
-    // opt-in of the Matérn forward (`resolve_matern_forward_aniso`), and a Duchon
-    // η = 0 is simply the isotropic design, continuous with small non-zero
-    // contrasts. A frozen η is a guess about which axis the RESPONSE varies
-    // along, so `spatial_term_uses_per_axis_psi` enrolls the contrasts as outer ψ
-    // coordinates wherever `duchon_spec_supports_axis_psi` certifies the
-    // per-axis derivative surface; a pure Duchon (no κ) is one of the
-    // configurations it declines, so that path is unchanged. Only an explicit
-    // kernel length scale κ (the Matérn / hybrid path) is optimized here.
-    //
-    // ISOTROPIC Matérn: the *default* `matern(x1, x2)` is isotropic
-    // (`scale_dims=false` → `aniso_log_scales = None`). It contributes exactly
-    // ONE κ optimization axis — its scalar log-κ. The shared GAMLSS /
-    // location-scale exact-joint ψ engine and the spatial-κ joint outer solver
-    // both require an isotropic Matérn block to expose this single isotropic κ
-    // axis (#822/#851); without it the per-block ψ-derivative lists are empty
-    // and the joint-ψ hooks degenerate to `None`. The isotropic κ is the lone
-    // kernel hyper axis here, mirroring the per-axis ψ ARD that the anisotropic
-    // path exposes (just collapsed to one dimension).
-    //
-    // ANISOTROPIC Matérn (`scale_dims=true` → `aniso_log_scales = Some`) keeps
-    // its per-axis kernel-η ARD: the d-dimensional ψ search is the *point* of
-    // the anisotropic request ("Matérn keeps its kernel-η ARD").
-    //
-    // Either way an Auto Matérn term enrolls a κ/ψ axis (1 isotropic, or d
-    // anisotropic), so `spatial_dims_per_term` reports the correct count.
-    //
-    // gam#3020 — an explicit `length_scale` is a REQUEST, not a seed: a
-    // `MaternLengthScale::Fixed(ℓ)` is pinned in every family, so it enrolls
-    // no outer coordinate at all. This predicate is the single enrollment gate
-    // every family reads (`spatial_length_scale_term_indices`), so declining
-    // here is what makes the standard, survival, BMS, GAMLSS, dispersion and
-    // transformation-normal fits agree that ℓ comes back exactly as supplied.
-    // A pinned κ with learned per-axis contrasts is a different request that
-    // the formula layer rejects (`length_scale=<number>` with `scale_dims`),
-    // so a Fixed term's η is literal geometry too.
-    if let Some(term) = spec.smooth_terms.get(term_idx)
-        && let SmoothBasisSpec::Matern { spec: matern, .. } = &term.basis
-    {
-        return !matern.length_scale.is_fixed();
-    }
-
-    // Constant-curvature smooths always enroll (#944 stage 3): κ̂ is the headline
-    // estimand, so unlike a fixed-ℓ kernel the geometry is fitted by default and
-    // not gated on a user-supplied scale. The term carries TWO outer
-    // coordinates — the raw signed κ (interior κ = 0) and the log range
-    // η = ln ℓ, which must be estimated because it is confounded with κ
-    // (gam#2747) — but both are owned by the term-local curvature profile
-    // (`constant_curvature_kappa_profile_optimum`), which certifies them BEFORE
-    // the joint spatial solve and is why `fit_term_collectionwith_spatial_
-    // length_scale_optimization` filters constant-curvature terms out of its
-    // `spatial_terms` list. Enrolling here keeps the term in the eligibility
-    // scan that reaches that profile.
-    if constant_curvature_term_spec(spec, term_idx).is_some() {
-        return true;
-    }
-
-    // Duchon: a pure Duchon (`None`) is scale-free and has no κ; a hybrid with
-    // an explicit `Fixed(ℓ)` is pinned (gam#3020); only a hybrid whose κ is
-    // `Auto` (seeded from the data, then learned) enrolls.
-    spec.smooth_terms
-        .get(term_idx)
-        .is_some_and(|term| match &term.basis {
-            SmoothBasisSpec::Duchon { spec, .. } => {
-                matches!(spec.length_scale, Some(MaternLengthScale::Auto { .. }))
-            }
-            _ => false,
-        })
+    spec.smooth_terms.get(term_idx).is_some_and(|term| match &term.basis {
+        // A length somebody gave stays as it is in every family (#3020). An isotropic smooth is
+        // searched as well as one with scales for its axes: without its one coordinate a family
+        // with two predictors has no derivatives in ψ at all (#822, #851).
+        SmoothBasisSpec::Matern { spec, .. } => !spec.length_scale.is_fixed(),
+        // A pure Duchon smooth has no length.
+        SmoothBasisSpec::Duchon { spec, .. } => {
+            spec.length_scale.as_ref().is_some_and(|length_scale| !length_scale.is_fixed())
+        }
+        // The curvature κ is what such a smooth is fitted for (#944), and the length is confounded
+        // with it (#2747). A profile of their own finds both, and finds the smooth by this answer.
+        SmoothBasisSpec::ConstantCurvature { .. } => true,
+        // Beside a strength that is learned, the criterion hardly sees the length of a thin-plate
+        // smooth: the two form a flat valley (#718, #721, #731, #732).
+        _ => false,
+    })
 }
 
 /// The spec of a constant-curvature smooth.
@@ -2199,18 +1885,6 @@ pub fn set_constant_curvature_kappa(
             "constant-curvature κ write-back: term index {term_idx} out of range"
         );
     };
-    let moved = set_single_term_constant_curvature_kappa(term, psi)?;
-    if moved {
-        spec.basis_moved(term_idx);
-    }
-    Ok(moved)
-}
-
-/// See [`set_constant_curvature_kappa`], for a term outside of a collection.
-pub fn set_single_term_constant_curvature_kappa(
-    term: &mut SmoothTermSpec,
-    psi: &[f64],
-) -> Result<bool, EstimationError> {
     if psi.len() != 1 {
         crate::bail_invalid_estim!(
             "constant-curvature κ write-back expects exactly one value, got {}",
@@ -2228,27 +1902,11 @@ pub fn set_single_term_constant_curvature_kappa(
             "constant-curvature κ write-back targeted a non-constant-curvature term"
         );
     };
-    Ok(std::mem::replace(&mut cc.kappa, next_kappa) != next_kappa)
-}
-
-pub(crate) fn spatial_identifiability_policy(
-    termspec: &SmoothTermSpec,
-) -> Option<&SpatialIdentifiability> {
-    match &termspec.basis {
-        SmoothBasisSpec::ThinPlate { spec, .. } => Some(&spec.identifiability),
-        SmoothBasisSpec::Duchon { spec, .. } => Some(&spec.identifiability),
-        _ => None,
+    let moved = std::mem::replace(&mut cc.kappa, next_kappa) != next_kappa;
+    if moved {
+        spec.basis_moved(term_idx);
     }
-}
-
-/// ψ̄ = −ln(length_scale) at the spec's own length scale: the point the scalar-ρ
-/// incumbent was realized at, so the joint route's θ₀ and that incumbent are one
-/// point (#2726). A term with no length scale gets ψ̄ = 0, a placeholder that
-/// [`SpatialLogKappaCoords::reseed_from_data`] replaces with the geometry
-/// midpoint. The re-centre there subtracts the old ψ̄ exactly, so the placeholder
-/// never reaches the optimizer.
-fn spatial_term_incumbent_psi(spec: &TermCollectionSpec, term_idx: usize) -> f64 {
-    get_spatial_length_scale(spec, term_idx).map_or(0.0, |length_scale| -length_scale.ln())
+    Ok(moved)
 }
 
 fn spatial_term_stored_input_scale(term: &SmoothTermSpec) -> Option<crate::IsotropicScale> {
@@ -2306,9 +1964,7 @@ pub fn spatial_term_psi_bounds(
     term_idx: usize,
 ) -> Result<(f64, f64), BasisError> {
     // Constant-curvature: the ψ coordinate is the raw signed κ, so its window is
-    // the chart-feasible κ bracket, NOT a log-ℓ window. Mirrors the aniso bounds
-    // path's `constant_curvature_kappa_bounds` branch so the isotropic
-    // (non-aniso) seed clamp projects κ into the right interval.
+    // the chart-feasible κ bracket, NOT a log-ℓ window.
     if constant_curvature_term_spec(spec, term_idx).is_some() {
         return Ok(constant_curvature_kappa_bounds(data, spec, term_idx));
     }
@@ -2372,9 +2028,7 @@ pub fn spatial_term_psi_bounds(
     //   κ_original = κ_eff / σ_geom
     //              = κ_eff * compensate_length_scale(1, scales).
     //
-    // Convert exactly once here. Previously these standardized κ bounds were
-    // written directly into the spec; the basis builder then divided ℓ by
-    // σ_geom again, making the realized endpoint too long by 1/σ_geom.
+    // The basis builder divides ℓ by σ_geom itself, so the spec takes the bounds of ψ_original.
     let psi_chart_offset = input_scale.reciprocal().ln();
     // The edges in log space, so a sub-normal `r_min` cannot overflow `1/r_min`.
     // `r_min ≤ r_max`, so the window is at least `ln(1/ε)` wide and never empty.
@@ -2382,81 +2036,6 @@ pub fn spatial_term_psi_bounds(
     let psi_lo = ln_half_mantissa - r_max.ln() + psi_chart_offset;
     let psi_hi = -ln_half_mantissa - r_min.ln() + psi_chart_offset;
     Ok((psi_lo, psi_hi))
-}
-
-/// The ψ box the κ optimizer SEARCHES, as opposed to the data-geometry window
-/// [`spatial_term_psi_bounds`] describes.
-///
-/// # Why these are two objects and not one (#2454)
-///
-/// [`spatial_term_psi_bounds`] answers a question about the DATA: over what
-/// kernel ranges does this point cloud keep a well-conditioned radial basis? It
-/// is a pure function of the geometry, equivariant under rotation and dilation
-/// of the inputs, and it knows nothing about which length scale anyone has
-/// actually used.
-///
-/// A search box has to answer a second question the geometry cannot: is the
-/// point the search STARTS at, and whose fit its answer will be GRADED against,
-/// inside the set being searched? The term's own resolved `length_scale` is an
-/// incumbent, not a hypothesis — a design was built and a fit converged at it,
-/// which is direct evidence that the geometry is admissible there, and evidence
-/// outranks a heuristic that was trying to predict admissibility.
-///
-/// Excluding the incumbent is not the conservative choice; it silently poses a
-/// different problem. Every consumer seeds at the incumbent,
-/// [`SpatialLogKappaCoords::clamp_to_bounds`] projects that seed onto the
-/// window's edge, and the joint optimizer's answer is then compared against a
-/// baseline fit at the point the projection discarded. Measured on the fixture
-/// #2454 was opened against — `length_scale = 12` against a geometry window
-/// `[e^-5.719, e^+0.0118]` — ψ is projected from −2.4849 onto the bound
-/// −0.011839795303285494, the optimizer starts THERE, its gradient points into
-/// the excluded region at every iteration, and it terminates on that bound with
-/// a criterion 14.7 nats WORSE than the baseline (−53.75 against −68.41). The
-/// route then reports the monotonicity failure as a solver failure when it is a
-/// feasible-set failure: `min` over a set that excludes the incumbent is under
-/// no obligation to beat the incumbent.
-///
-/// So the box is the geometry window WIDENED — never narrowed — to contain the
-/// incumbent.
-pub(crate) fn spatial_term_psi_search_box(
-    data: ArrayView2<'_, f64>,
-    spec: &TermCollectionSpec,
-    term_idx: usize,
-) -> Result<(f64, f64), BasisError> {
-    let (mut psi_lo, mut psi_hi) = spatial_term_psi_bounds(data, spec, term_idx)?;
-    // Constant-curvature terms carry a signed-κ chart, not a log-ℓ chart, so
-    // `-ln(length_scale)` is not their coordinate and the geometry bracket is
-    // already the feasible set. Leave that box exactly as it was.
-    if constant_curvature_term_spec(spec, term_idx).is_some() {
-        return Ok((psi_lo, psi_hi));
-    }
-    if let Some(length_scale) = get_spatial_length_scale(spec, term_idx)
-        && length_scale.is_finite()
-        && length_scale > 0.0
-    {
-        let psi_incumbent = -length_scale.ln();
-        if psi_incumbent.is_finite() {
-            psi_lo = psi_lo.min(psi_incumbent);
-            psi_hi = psi_hi.max(psi_incumbent);
-        }
-    }
-    Ok((psi_lo, psi_hi))
-}
-
-/// Data-derived ψ seed for an enrolled spatial term whose learned scale has no
-/// resolved value yet: the midpoint of the ψ window, i.e.
-/// `ℓ = √(r_min·r_max)` in the standardized frame, the geometric mean of the
-/// cloud's extreme pair distances.
-pub(crate) fn spatial_term_psi_seed(
-    data: ArrayView2<'_, f64>,
-    spec: &TermCollectionSpec,
-    term_idx: usize,
-) -> Result<Option<f64>, BasisError> {
-    if get_spatial_length_scale(spec, term_idx).is_some() {
-        return Ok(None); // an already-resolved seed wins
-    }
-    let (psi_lo, psi_hi) = spatial_term_psi_bounds(data, spec, term_idx)?;
-    Ok(Some(0.5 * (psi_lo + psi_hi)))
 }
 
 pub fn spatial_term_psi_to_length_scale_and_aniso(psi: &[f64]) -> (Option<f64>, Option<Vec<f64>>) {
@@ -2477,11 +2056,6 @@ pub fn get_spatial_aniso_log_scales(
     term_idx: usize,
 ) -> Option<Vec<f64>> {
     Some(spec.smooth_terms.get(term_idx)?.basis.radial()?.axis_log_scales?.to_vec())
-}
-
-/// The number of covariates of a [`SmoothBasisSpec::radial`] smooth.
-pub fn get_spatial_feature_dim(spec: &TermCollectionSpec, term_idx: usize) -> Option<usize> {
-    Some(spec.smooth_terms.get(term_idx)?.basis.radial()?.feature_cols.len())
 }
 
 /// Set the scales of the axes, centered.
@@ -2517,12 +2091,11 @@ pub fn set_spatial_aniso_log_scales(
 }
 
 /// Take over the scales of the axes that the first build found, for a search to start from.
-pub fn sync_aniso_contrasts_from_metadata(spec: &mut TermCollectionSpec, design: &SmoothDesign) {
+pub fn sync_aniso_contrasts(spec: &mut TermCollectionSpec, design: &SmoothDesign) {
     for (term_idx, term) in design.terms.iter().enumerate() {
-        if let BasisMetadata::Matern { aniso_log_scales: Some(eta), .. }
-        | BasisMetadata::Duchon { aniso_log_scales: Some(eta), .. } = &term.metadata
+        if let Some(eta) = term.basis.without_by().radial().and_then(|term| term.axis_log_scales)
             && eta.len() > 1
-            && let Err(err) = set_spatial_aniso_log_scales(spec, term_idx, eta.clone())
+            && let Err(err) = set_spatial_aniso_log_scales(spec, term_idx, eta.to_vec())
         {
             log::trace!("term {term_idx} keeps the scales of its axes: {err}");
         }
@@ -2843,7 +2416,7 @@ pub fn build_pca_smooth_basis(
     centered: bool,
     center_mean: Option<&Array1<f64>>,
     realize_penalties: bool,
-) -> Result<BasisBuildResult, BasisError> {
+) -> Result<BasisBuildResult<SmoothBasisSpec>, BasisError> {
     if basis_matrix.nrows() != feature_cols.len() {
         crate::bail_dim_basis!(
             "Pca basis row mismatch: basis rows={}, feature columns={}",
@@ -2878,7 +2451,7 @@ pub fn build_pca_smooth_basis(
         affine_offset: None,
         active_penalties: filtered.active,
         dropped_penalties: filtered.dropped,
-        metadata: BasisMetadata::Pca {
+        spec: SmoothBasisSpec::Pca {
             feature_cols: feature_cols.to_vec(),
             basis_matrix: basis_matrix.clone(),
             centered,
@@ -2951,12 +2524,12 @@ pub(crate) fn keep_constant_in_numeric_by_smooth(basis: &mut SmoothBasisSpec) {
 }
 
 pub(crate) fn apply_by_variable_to_local_build(
-    mut built: BasisBuildResult,
+    mut built: BasisBuildResult<SmoothBasisSpec>,
     data: ArrayView2<'_, f64>,
     by_col: usize,
     by: &ByVariableSpec,
     term_name: &str,
-) -> Result<BasisBuildResult, BasisError> {
+) -> Result<BasisBuildResult<SmoothBasisSpec>, BasisError> {
     if by_col >= data.ncols() {
         crate::bail_dim_basis!(
             "by-variable smooth term '{term_name}' references column {by_col}, but data has {} columns",
@@ -3124,7 +2697,7 @@ pub(crate) fn build_factor_smooth(
     spec: &FactorSmoothSpec,
     term_name: &str,
     realize_penalties: bool,
-) -> Result<BasisBuildResult, BasisError> {
+) -> Result<BasisBuildResult<FactorSmoothSpec>, BasisError> {
     use FactorSmoothFlavour::{Fs, Sz};
     let FactorSmoothSpec { feature_col, group_col, .. } = *spec;
     if feature_col >= data.ncols() || group_col >= data.ncols() {
@@ -3147,22 +2720,14 @@ pub(crate) fn build_factor_smooth(
     }
 
     // The free functions are penalized below, over the levels.
-    let marginal = build_single_local_smooth_term(
-        data,
-        &SmoothTermSpec {
-            frozen_parametric_residualization: None,
-            name: format!("{term_name}::marginal"),
-            basis: SmoothBasisSpec::BSpline1D {
-                feature_col,
-                spec: BSplineBasisSpec {
-                    identifiability: BSplineIdentifiability::None,
-                    double_penalty: false,
-                    ..spec.marginal.clone()
-                },
-            },
-            shape: ShapeSpec::None,
-        },
-    )?;
+    let curve = BSplineBasisSpec {
+        identifiability: BSplineIdentifiability::None,
+        double_penalty: false,
+        ..spec.marginal.clone()
+    };
+    let marginal = build_bspline_basis_1d(data.column(feature_col), &curve)?;
+    let marginal_penalties: Vec<_> =
+        marginal.active_penalties.into_iter().map(ActivePenalty::normalized).collect();
     if marginal.affine_offset.is_some() && !matches!(spec.flavour, Fs) {
         crate::bail_invalid_basis!(
             "factor smooth term '{}' cannot have a non-zero endpoint anchor: only bs=\"fs\" gives \
@@ -3170,22 +2735,6 @@ pub(crate) fn build_factor_smooth(
             term_name
         );
     }
-    let BasisMetadata::Curve { functions, identifiability_transform: chart, .. } =
-        &marginal.metadata
-    else {
-        crate::bail_invalid_basis!(
-            "factor smooth term '{}' produced an unexpected marginal metadata variant {:?}",
-            term_name,
-            marginal.metadata
-        );
-    };
-    let metadata = BasisMetadata::FactorSmooth {
-        feature_col,
-        group_col,
-        functions: functions.clone(),
-        group_levels: levels.clone(),
-    };
-
     let base = marginal
         .design
         .try_to_dense_by_chunks("factor smooth marginal")
@@ -3234,7 +2783,7 @@ pub(crate) fn build_factor_smooth(
         } else {
             vec![summed.clone()]
         };
-        for penalty in &marginal.active_penalties {
+        for penalty in &marginal_penalties {
             let curvature = penalty.quadratic("factor-smooth curvature")?;
             for over_levels in &over_levels {
                 let info = &penalty.info;
@@ -3242,7 +2791,7 @@ pub(crate) fn build_factor_smooth(
             }
         }
         if spec.marginal.double_penalty
-            && let Some(curvature) = marginal.active_penalties.first()
+            && let Some(curvature) = marginal_penalties.first()
         {
             let source = if matches!(spec.flavour, Sz) {
                 PenaltySource::DoublePenaltyNullspace
@@ -3251,8 +2800,8 @@ pub(crate) fn build_factor_smooth(
             };
             for component in factor_smooth_null_component_penalties(
                 &curvature.matrix,
-                functions,
-                chart.as_ref(),
+                &CurveFunctions::of(&marginal.spec)?,
+                marginal.spec.identifiability.chart(),
             )? {
                 penalize(&summed, &component, source.clone(), 1.0);
             }
@@ -3267,7 +2816,14 @@ pub(crate) fn build_factor_smooth(
         affine_offset: marginal.affine_offset,
         active_penalties: filtered.active,
         dropped_penalties,
-        metadata,
+        spec: FactorSmoothSpec {
+            marginal: BSplineBasisSpec {
+                knotspec: marginal.spec.knotspec,
+                ..spec.marginal.clone()
+            },
+            group_frozen_levels: Some(levels),
+            ..spec.clone()
+        },
     })
 }
 
@@ -3307,7 +2863,7 @@ pub(crate) fn resolve_factor_smooth_levels(
 pub fn build_single_local_smooth_term(
     data: ArrayView2<'_, f64>,
     term: &SmoothTermSpec,
-) -> Result<BasisBuildResult, BasisError> {
+) -> Result<BasisBuildResult<SmoothBasisSpec>, BasisError> {
     build_single_local_smooth_term_for(data, term, SmoothPenaltyDemand::Realize)
 }
 
@@ -3316,12 +2872,36 @@ fn standardized_length(scale: crate::IsotropicScale, length: f64) -> f64 {
     scale.to_standardized_units(crate::OriginalUnits::new(length)).standardized_value()
 }
 
+/// The policy that a thin-plate or Duchon smooth is built with. Its collection centers it beside
+/// the parametric columns, so its own build keeps every column.
+fn before_collection(policy: &SpatialIdentifiability) -> SpatialIdentifiability {
+    match policy {
+        SpatialIdentifiability::OrthogonalToParametric => SpatialIdentifiability::None,
+        policy => policy.clone(),
+    }
+}
+
+/// What the spec says of the `columns` of a smooth that was built [`before_collection`]: a rebuild
+/// is not to center them on its own rows (#2274).
+fn settled(
+    policy: &SpatialIdentifiability,
+    built: SpatialIdentifiability,
+    columns: usize,
+) -> SpatialIdentifiability {
+    match policy {
+        SpatialIdentifiability::OrthogonalToParametric => {
+            SpatialIdentifiability::FrozenTransform { transform: Array2::eye(columns) }
+        }
+        _ => built,
+    }
+}
+
 /// See [`build_single_local_smooth_term`]. A build of the design only has no penalties.
 pub(crate) fn build_single_local_smooth_term_for(
     data: ArrayView2<'_, f64>,
     term: &SmoothTermSpec,
     demand: SmoothPenaltyDemand,
-) -> Result<BasisBuildResult, BasisError> {
+) -> Result<BasisBuildResult<SmoothBasisSpec>, BasisError> {
     term.basis.validate_axes()?;
     validate_shape_request(term)?;
     if let SmoothBasisSpec::ByVariable {
@@ -3341,11 +2921,16 @@ pub(crate) fn build_single_local_smooth_term_for(
             shape: term.shape.clone(),
         };
         let built = build_single_local_smooth_term_for(data, &inner_term, demand)?;
-        return apply_by_variable_to_local_build(built, data, *by_col, by, &term.name);
+        let built = apply_by_variable_to_local_build(built, data, *by_col, by, &term.name)?;
+        return Ok(built.map_spec(|inner| SmoothBasisSpec::ByVariable {
+            inner: Box::new(inner),
+            by_col: *by_col,
+            by: by.clone(),
+        }));
     }
 
     let realize_penalties = demand == SmoothPenaltyDemand::Realize;
-    let mut built: BasisBuildResult = match &term.basis {
+    let mut built: BasisBuildResult<SmoothBasisSpec> = match &term.basis {
         SmoothBasisSpec::BSpline1D { feature_col, spec } => {
             if *feature_col >= data.ncols() {
                 crate::bail_dim_basis!(
@@ -3356,6 +2941,7 @@ pub(crate) fn build_single_local_smooth_term_for(
                 );
             }
             build_bspline_basis_1d_realizing(data.column(*feature_col), spec, realize_penalties)?
+                .map_spec(|spec| SmoothBasisSpec::BSpline1D { feature_col: *feature_col, spec })
         }
         SmoothBasisSpec::ThinPlate {
             feature_cols,
@@ -3369,37 +2955,37 @@ pub(crate) fn build_single_local_smooth_term_for(
                 &mut spec_local.center_strategy,
             )?;
             spec_local.length_scale = standardized_length(scale, spec.length_scale);
-            if matches!(
-                spec_local.identifiability,
-                SpatialIdentifiability::OrthogonalToParametric
-            ) {
-                spec_local.identifiability = SpatialIdentifiability::None;
-            }
-            let mut result = build_thin_plate_basis(x.view(), &spec_local).map_err(|err| {
+            spec_local.identifiability = before_collection(&spec.identifiability);
+            let result = build_thin_plate_basis(x.view(), &spec_local).map_err(|err| {
                 let err = name_thin_plate_term(err, &term.name, feature_cols.len(), spec);
                 name_thin_plate_outlier_span(err, &term.name, data, feature_cols)
             })?;
-            // The metadata keeps lengths in the data's units; a rebuild divides them again.
-            let BasisMetadata::ThinPlate { input_scale, length_scale, .. } = &mut result.metadata
-            else {
-                crate::bail_invalid_basis!(
-                    "the thin-plate build of term '{}' left metadata of another basis",
-                    term.name
-                );
-            };
-            *input_scale = scale;
-            *length_scale = crate::OriginalUnits::new(spec.length_scale);
-            result
+            let columns = result.design.ncols();
+            // Lengths stay in the data's units, and a rebuild divides them again.
+            result.map_spec(|built| SmoothBasisSpec::ThinPlate {
+                feature_cols: feature_cols.clone(),
+                input_scale: Some(scale),
+                spec: ThinPlateBasisSpec {
+                    length_scale: spec.length_scale,
+                    identifiability: settled(&spec.identifiability, built.identifiability, columns),
+                    ..built
+                },
+            })
         }
         SmoothBasisSpec::Sphere { feature_cols, spec } => {
             let x = select_columns(data, feature_cols)?;
             build_spherical_spline_basis_realizing(x.view(), spec, realize_penalties)?
+                .map_spec(|spec| {
+                    SmoothBasisSpec::Sphere { feature_cols: feature_cols.clone(), spec }
+                })
         }
         SmoothBasisSpec::ConstantCurvature { feature_cols, spec } => {
             // Not standardized: the coordinates are the geometry, and another scale would mean
             // another curvature.
             let x = select_columns(data, feature_cols)?;
-            build_constant_curvature_basis(x.view(), spec)?
+            build_constant_curvature_basis(x.view(), spec)?.map_spec(|spec| {
+                SmoothBasisSpec::ConstantCurvature { feature_cols: feature_cols.clone(), spec }
+            })
         }
         SmoothBasisSpec::Matern {
             feature_cols,
@@ -3419,17 +3005,17 @@ pub(crate) fn build_single_local_smooth_term_for(
                 &mut spec_local.center_strategy,
             )?;
             spec_local.length_scale.set_resolved(standardized_length(scale, original_length_scale));
-            let mut result = build_matern_basis_seeded(
+            let result = build_matern_basis_seeded(
                 x.view(),
                 &spec_local,
                 AnisoSeedMode::AutoSeedFromGeometry,
                 realize_penalties,
             )?;
-            if let BasisMetadata::Matern { input_scale, length_scale, .. } = &mut result.metadata {
-                *input_scale = scale;
-                *length_scale = crate::OriginalUnits::new(original_length_scale);
-            }
-            result
+            result.map_spec(|built| SmoothBasisSpec::Matern {
+                feature_cols: feature_cols.clone(),
+                input_scale: Some(scale),
+                spec: MaternBasisSpec { length_scale: spec.length_scale, ..built },
+            })
         }
         SmoothBasisSpec::Duchon {
             feature_cols,
@@ -3459,29 +3045,22 @@ pub(crate) fn build_single_local_smooth_term_for(
             for period in spec_local.periodic.iter_mut().flatten().flatten() {
                 *period = standardized_length(scale, *period);
             }
-            if matches!(
-                spec_local.identifiability,
-                SpatialIdentifiability::OrthogonalToParametric
-            ) {
-                spec_local.identifiability = SpatialIdentifiability::None;
-            }
-            let mut result = build_duchon_basis(x.view(), &spec_local)?;
-            if let BasisMetadata::Duchon { input_scale, length_scale, periodic, .. } =
-                &mut result.metadata
-            {
-                *input_scale = scale;
-                *length_scale = original_length_scale.map(crate::OriginalUnits::new);
-                // A formula states its periods in `periodic`; a spec built by hand may use
-                // `boundary`.
-                if let Some(declared) = spec
-                    .periodic
-                    .clone()
-                    .or_else(|| spec.boundary.period().map(|period| vec![Some(period)]))
-                {
-                    *periodic = Some(declared);
-                }
-            }
-            result
+            spec_local.identifiability = before_collection(&spec.identifiability);
+            let result = build_duchon_basis(x.view(), &spec_local)?;
+            let columns = result.design.ncols();
+            // A formula states its periods in `periodic`; a spec built by hand may use `boundary`.
+            let periods = || spec.boundary.period().map(|period| vec![Some(period)]);
+            result.map_spec(|built| SmoothBasisSpec::Duchon {
+                feature_cols: feature_cols.clone(),
+                input_scale: Some(scale),
+                spec: DuchonBasisSpec {
+                    length_scale: spec.length_scale,
+                    periodic: spec.periodic.clone().or_else(periods),
+                    boundary: spec.boundary.clone(),
+                    identifiability: settled(&spec.identifiability, built.identifiability, columns),
+                    ..built
+                },
+            })
         }
         SmoothBasisSpec::Pca {
             feature_cols,
@@ -3499,7 +3078,9 @@ pub(crate) fn build_single_local_smooth_term_for(
             )?
         }
         SmoothBasisSpec::TensorBSpline { feature_cols, spec } => {
-            build_tensor_bspline_basis(data, feature_cols, spec, realize_penalties)?
+            build_tensor_bspline_basis(data, feature_cols, spec, realize_penalties)?.map_spec(
+                |spec| SmoothBasisSpec::TensorBSpline { feature_cols: feature_cols.clone(), spec },
+            )
         }
         SmoothBasisSpec::ByVariable { .. } => {
             crate::bail_invalid_basis!(
@@ -3507,7 +3088,8 @@ pub(crate) fn build_single_local_smooth_term_for(
             );
         }
         SmoothBasisSpec::FactorSmooth { spec } => {
-            return build_factor_smooth(data, spec, &term.name, realize_penalties);
+            return Ok(build_factor_smooth(data, spec, &term.name, realize_penalties)?
+                .map_spec(|spec| SmoothBasisSpec::FactorSmooth { spec }));
         }
     };
 
@@ -3522,14 +3104,6 @@ pub(crate) fn build_single_local_smooth_term_for(
             term.shape,
             term.name
         );
-    }
-    if matches!(
-        spatial_identifiability_policy(term),
-        Some(SpatialIdentifiability::OrthogonalToParametric)
-    ) && let Some(chart) = chart_slot(&mut built.metadata)
-        && chart.is_none()
-    {
-        *chart = Some(Array2::eye(built.design.ncols()));
     }
     // PCA, constant curvature and spherical harmonics leave the scale of their penalties to this
     // place.

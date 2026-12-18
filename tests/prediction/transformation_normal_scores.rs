@@ -1,7 +1,7 @@
 //! The latent score of a transformation-normal model, `h(y | x)` with
 //! `P(Y <= y | x) = Φ(h(y | x))`, and the draws of its coefficients.
 
-use crate::common::{dataset, saved};
+use crate::common::{config, dataset, saved};
 use gam::data::EncodedDataset;
 use gam::inference::model::FittedModel;
 use gam::predict::input::build_transformation_normal_observed_scores;
@@ -10,26 +10,30 @@ use gam::sample::{CHAINS, PosteriorSampler, SamplingConfig, sample_saved_model};
 use gam::test_support::rng::TestRng;
 use gam::test_support::synthetic::SplitMixNormalRng;
 use gam::transformation_normal::TransformationNormalPosterior;
-use gam::FitConfig;
 use gam_math::probability::{normal_cdf, standard_normal_quantile};
 use ndarray::Array1;
-
-fn settings() -> FitConfig {
-    FitConfig { family: Some("transformation-normal".to_string()), ..FitConfig::default() }
-}
 
 /// The scores of the training rows that the fit itself found.
 fn fitted_scores(model: &FittedModel) -> Array1<f64> {
     model.fit_result.as_ref().expect("a saved fit").block_states[0].eta.clone()
 }
 
-/// Standard normal `z` and a model of `y = exp(z)`, whose transformation is `ln y`.
-fn lognormal() -> (Vec<f64>, EncodedDataset, FittedModel) {
+/// The scores of the rows of `data` as the saved model finds them.
+pub(super) fn scores(model: &FittedModel, data: &EncodedDataset) -> Array1<f64> {
+    let (rows, columns) = (data.values.view(), data.column_map());
+    let (y, zeros) = (rows.column(columns["y"]).to_owned(), Array1::zeros(rows.nrows()));
+    let headers = model.training_headers.as_ref();
+    build_transformation_normal_observed_scores(model, rows, &columns, headers, &y, &zeros)
+        .expect("the scores")
+}
+
+/// Standard normal `z` and a model of `y = unit exp(z)`, whose transformation is `ln(y / unit)`.
+pub(super) fn lognormal(unit: f64) -> (Vec<f64>, EncodedDataset, FittedModel) {
     let mut rng = SplitMixNormalRng::new(0x2600_C7D);
     let z: Vec<f64> = (0..256).map(|_| rng.standard_normal()).collect();
-    let y: Vec<f64> = z.iter().map(|z| z.exp()).collect();
+    let y: Vec<f64> = z.iter().map(|z| unit * z.exp()).collect();
     let data = dataset(&[("y", &y)]);
-    let model = saved("y ~ 1", &data, &settings());
+    let model = saved("y ~ 1", &data, &config("transformation-normal"));
     (z, data, model)
 }
 
@@ -39,7 +43,7 @@ fn lognormal() -> (Vec<f64>, EncodedDataset, FittedModel) {
 /// most samples: over 20 others the squared errors add up to 101, those of the ranks to 63.
 #[test]
 fn ctn_recovers_the_true_lognormal_transform_2600() {
-    let (z, _, model) = lognormal();
+    let (z, _, model) = lognormal(1.0);
     let fitted = fitted_scores(&model);
     let n = z.len();
     let mut order: Vec<usize> = (0..n).collect();
@@ -69,11 +73,11 @@ fn ctn_recovers_the_true_lognormal_transform_2600() {
 /// the draws converged without looking (#3724).
 #[test]
 fn transformation_normal_draws_come_from_the_likelihood_of_the_fit_3724() {
-    let (_, data, model) = lognormal();
-    let config = SamplingConfig { n_samples: 1000, seed: 3724 };
+    let (_, data, model) = lognormal(1.0);
+    let settings = SamplingConfig { n_samples: 1000, seed: 3724 };
     let headers = model.training_headers.as_ref();
     let draws =
-        sample_saved_model(&model, data.values.view(), &data.column_map(), headers, &config)
+        sample_saved_model(&model, data.values.view(), &data.column_map(), headers, &settings)
             .expect("posterior draws");
     assert!(matches!(draws.sampler, PosteriorSampler::ReflectiveHmc { .. }), "{:?}", draws.sampler);
     assert_eq!(draws.samples.nrows(), 1000 * CHAINS);
@@ -122,13 +126,8 @@ fn line() -> EncodedDataset {
 #[test]
 fn ctn_predict_score_reproduces_the_fitted_score_2680() {
     let data = line();
-    let model = saved("y ~ s(x, k=5)", &data, &settings());
-    let (y, zeros) = (data.values.column(1).to_owned(), Array1::zeros(data.values.nrows()));
-    let (rows, columns) = (data.values.view(), data.column_map());
-    let headers = model.training_headers.as_ref();
-    let scores =
-        build_transformation_normal_observed_scores(&model, rows, &columns, headers, &y, &zeros)
-            .expect("the scores of the training rows");
+    let model = saved("y ~ s(x, k=5)", &data, &config("transformation-normal"));
+    let scores = scores(&model, &data);
     for (row, (score, fitted)) in scores.iter().zip(&fitted_scores(&model)).enumerate() {
         assert!((score - fitted).abs() < 1e-9, "row {row}: {score}, but the fit has {fitted}");
     }

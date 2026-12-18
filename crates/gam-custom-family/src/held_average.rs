@@ -12,6 +12,8 @@ use super::*;
 
 /// The mode with the direction held at one place, and its share of the average.
 pub struct HeldMode {
+    /// The place on its line.
+    pub place: f64,
     pub share: f64,
     /// The options that hold the direction there.
     pub options: BlockwiseFitOptions,
@@ -43,19 +45,6 @@ fn law_at<F: CustomFamily + Clone + Send + Sync + 'static>(
         .reported_beta
         .unwrap_or_else(|| flatten_state_betas(&mode.inner.block_states, specs));
     Ok((mean, covariance))
-}
-
-/// The mean and the standard deviation of `vᵀβ`, with `v` the `direction`, under the law at `mode`,
-/// which `options` solved.
-pub fn extent_along<F: CustomFamily + Clone + Send + Sync + 'static>(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-    options: &BlockwiseFitOptions,
-    mode: &CustomFamilyJointHyperModeSelection,
-    direction: &Array1<f64>,
-) -> Result<[f64; 2], CustomFamilyError> {
-    let (mean, covariance) = law_at(family, specs, options, &mode.mode)?;
-    Ok([direction.dot(&mean), direction.dot(&covariance.dot(direction)).sqrt()])
 }
 
 /// The average of `places` as one normal law with its mean and covariance, which the fit's
@@ -277,7 +266,7 @@ mod tests {
                         psi_scores: Some(array![[-a[0]], [-a[1]]]),
                     },
                 };
-                HeldMode { share: (-objective).exp(), options, solved }
+                HeldMode { place, share: (-objective).exp(), options, solved }
             })
             .collect();
         let total: f64 = places.iter().map(|place| place.share).sum();

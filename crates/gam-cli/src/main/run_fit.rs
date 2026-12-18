@@ -43,7 +43,6 @@ pub(crate) fn fit_request_document(
         noise_formula: args.predict_noise.clone(),
         noise_offset: args.noise_offset_column.clone(),
         offset: args.offset_column.clone(),
-        scale_dimensions: args.scale_dimensions.then_some(true),
         sigma_time_k: args.sigma_time_k,
         slope_time_k: args.slope_time_k,
         // `None` (flag unset) flows through so the Surv() seam resolves the one

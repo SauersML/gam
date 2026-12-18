@@ -13,10 +13,10 @@
 use crate::predict::IntervalReference;
 use gam_data::EncodedDataset;
 use crate::difference_smooth::{
-    DifferenceSmoothInputs, DifferenceSmoothRequest, DifferenceSmoothRow, difference_smooth_report,
+    DifferenceSmooth, DifferenceSmoothInputs, DifferenceSmoothRequest, difference_smooth_report,
 };
 use crate::effects::{EffectBands, effect_bands};
-use crate::predict::covariance::PublishedPosterior;
+use crate::predict::covariance::{PublishedPosterior, band_missing};
 pub use crate::partial_dependence::PartialDependenceGrid;
 use crate::partial_dependence::{
     HeldValue, PARTIAL_DEPENDENCE_SCALE, PartialDependenceInputs, PartialDependenceTable,
@@ -115,14 +115,21 @@ pub fn standard_mean_design(
 }
 
 /// The difference of the fitted curve between the two levels of each pair of `request`, with the
-/// bands of the posterior that `predict` reads.
+/// bands of the posterior that `predict` reads where it has a mean.
 pub fn difference_smooth(
     model: &FittedModel,
     request: DifferenceSmoothRequest,
-) -> Result<Vec<DifferenceSmoothRow>, WorkflowError> {
+) -> Result<DifferenceSmooth, WorkflowError> {
     let fit = saved_fit_result(model)?;
-    let posterior = PublishedPosterior::of(fit, "difference_smooth")?;
-    let covariance = posterior.covariance_of(0..fit.beta.len())?;
+    let band_missing = band_missing(fit);
+    let posterior = match band_missing {
+        Some(_) => None,
+        None => {
+            let posterior = PublishedPosterior::of(fit, "difference_smooth")?;
+            let covariance = posterior.covariance_of(0..fit.beta.len())?;
+            Some((posterior.center, covariance))
+        }
+    };
     let schema = model.require_data_schema()?;
     let inputs = DifferenceSmoothInputs {
         schema,
@@ -134,14 +141,16 @@ pub fn difference_smooth(
             .as_ref()
             .ok_or("difference_smooth needs a model with additive terms")?,
         beta: fit.beta.view(),
-        center: posterior.center.view(),
-        covariance: covariance.view(),
-        covariance_source: posterior.source,
+        posterior: posterior
+            .as_ref()
+            .map(|(center, covariance)| (center.view(), covariance.view())),
+        covariance_source: fit.published_covariance_mode(),
         reference: IntervalReference::of_fit(fit)?,
     };
-    difference_smooth_report(inputs, request, |values| {
+    let rows = difference_smooth_report(inputs, request, |values| {
         standard_mean_design(model, EncodedDataset::new(schema.columns.clone(), values))
-    })
+    })?;
+    Ok(DifferenceSmooth { rows, band_missing })
 }
 
 /// One term's partial effect on a grid, on the linear-predictor scale.
@@ -153,6 +162,8 @@ pub struct PartialEffect {
     pub bands: EffectBands,
     /// The coefficient covariance the standard errors come from.
     pub covariance_source: InferenceCovarianceMode,
+    /// Why the curve has no band, if it has none.
+    pub band_missing: Option<String>,
 }
 
 /// The partial effect of `term` on `grid`, with pointwise and simultaneous
@@ -166,7 +177,9 @@ pub struct PartialEffect {
 /// `predict` reads, with the term block `V_tt` of its covariance:
 /// smoothing-parameter corrected when the fit carries it, conditional
 /// otherwise, and named in the result. Under a curved link that centre is
-/// beside the coefficients.
+/// beside the coefficients. Where the data say too little for it, the curve
+/// stands alone and the result says why.
+///
 /// The critical values come from the fit's [`IntervalReference`], the same
 /// pivot law its predict intervals and Wald tests read.
 pub fn partial_effect(
@@ -216,25 +229,31 @@ pub fn partial_effect(
             term_design.ncols()
         )).into());
     }
-    let reference = IntervalReference::of_fit(fit)?;
-    let posterior = PublishedPosterior::of(fit, &format!("partial effect of {term:?}"))?;
-    let covariance = posterior.covariance_of(block.clone())?;
-    let mut bands = effect_bands(
-        posterior.center.slice(s![block.clone()]),
-        covariance.view(),
-        term_design.view(),
-        level,
-        reference,
-    )
+    let curve = term_design.dot(&fit.beta.slice(s![block.clone()]));
+    let band_missing = band_missing(fit);
+    let bands = if band_missing.is_some() {
+        EffectBands::missing(curve, level)
+    } else {
+        let posterior = PublishedPosterior::of(fit, &format!("partial effect of {term:?}"))?;
+        let covariance = posterior.covariance_of(block.clone())?;
+        effect_bands(
+            posterior.center.slice(s![block]),
+            covariance.view(),
+            term_design.view(),
+            level,
+            IntervalReference::of_fit(fit)?,
+        )
+        .map(|bands| EffectBands { fit: curve, ..bands })
+    }
     .map_err(|error| {
         FitFailure::from(WorkflowError::from(error)).context(format!("partial effect of {term:?}"))
     })?;
-    bands.fit = term_design.dot(&fit.beta.slice(s![block]));
     Ok(PartialEffect {
         term: term.to_string(),
         table,
         bands,
-        covariance_source: posterior.source,
+        covariance_source: fit.published_covariance_mode(),
+        band_missing,
     })
 }
 
@@ -382,7 +401,7 @@ impl PartialEffect {
     }
 
     /// One CSV row per grid point: the axes (factor axes by level label), then
-    /// [`PARTIAL_EFFECT_COLUMNS`].
+    /// [`PARTIAL_EFFECT_COLUMNS`]. A missing band leaves its fields empty.
     pub fn to_csv(&self) -> String {
         let mut out = String::new();
         let header: Vec<String> = self
@@ -403,7 +422,10 @@ impl PartialEffect {
                     HeldValue::Number(number) => format_number(number),
                 });
             }
-            fields.extend(series.iter().map(|values| format_number(values[row])));
+            fields.extend(series.iter().map(|values| match values[row] {
+                missing if missing.is_nan() => String::new(),
+                value => format_number(value),
+            }));
             out.push_str(&fields.join(","));
             out.push('\n');
         }
@@ -443,11 +465,10 @@ pub struct PartialEffectRecord {
     pub quantity: String,
     pub contribution: String,
     pub covariance_source: String,
+    pub band_missing: Option<String>,
     pub level: f64,
     pub pointwise_critical: f64,
     pub simultaneous_critical: f64,
-    pub simulations: usize,
-    pub seed: u64,
     pub axes: Vec<String>,
     pub axis_levels: Vec<Option<PartialEffectAxisLevels>>,
     pub axis_values: Option<Vec<Vec<f64>>>,
@@ -474,11 +495,10 @@ impl PartialEffect {
             quantity: table.quantity.as_str().to_string(),
             contribution: table.contribution(),
             covariance_source: self.covariance_source.as_str().to_string(),
+            band_missing: self.band_missing.clone(),
             level: bands.level,
             pointwise_critical: bands.pointwise_critical,
             simultaneous_critical: bands.simultaneous_critical,
-            simulations: bands.simulations,
-            seed: bands.seed,
             axes: table.axes.clone(),
             axis_levels: table
                 .axis_levels

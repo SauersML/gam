@@ -65,16 +65,12 @@ pub(crate) fn marginal_slope_auxiliary(
         .map_err(|error| format!("the auxiliary columns of a marginal-slope model: {error}"))
 }
 
-/// The maps a fit applied to its latent score before any kernel read it: the
-/// saved normalisation, then the conditional location-scale calibration
-/// `ζ = (z − m(a))/√v(a)` (#905, gam#2926) if the fit has one.
+/// The maps a fit applied to its latent score before any kernel read it: the saved normalisation, then
+/// the conditional calibration `ζ = (z − m(a))/√v(a)` (#905, gam#2926) if the fit has one.
 ///
-/// This is the one owner of that composition (gam#3016). The fit computes the
-/// score its kernel is fitted on through it ([`Self::apply`] on the training
-/// rows, [`Self::calibrate`] wherever the fit applies a calibration it
-/// just estimated), the saved marginal-slope predictor reads its kernel score
-/// through it, and so does `FittedModel::latent_conditional_residual`, which
-/// returns ζ for new rows.
+/// The one place where the two are composed (gam#3016): for the fit ([`Self::apply`] on the training
+/// rows, [`Self::calibrate`] where it has just estimated a calibration), for the saved predictor, and
+/// for `FittedModel::latent_conditional_residual`, which returns ζ for new rows.
 #[derive(Clone, Copy)]
 pub(crate) struct FittedLatentScoreMap<'a> {
     pub(crate) normalization: &'a SavedLatentZNormalization,
@@ -228,13 +224,9 @@ impl RowLaw {
     }
 }
 
-/// One prediction row's anchored marginal-slope kernel: everything the rigid
-/// (standard-normal) or declared-law (empirical) intercept calibration needs
-/// besides the two primaries `(q, b)` it is anchored on.
-///
-/// [`Self::eta`] re-solves the anchor at the supplied primaries, so a caller
-/// integrating over the coefficient posterior evaluates the *anchored* model at
-/// every node instead of linearising it at `θ̂`. Built by
+/// The anchored kernel of one prediction row: all that the calibration of its intercept needs besides
+/// the primaries `(q, b)`. [`Self::eta`] solves the anchor at the primaries it is given, so an integral
+/// over the posterior reads the anchored model at every node and not its linearisation at `θ̂`. Built by
 /// [`BernoulliMarginalSlopePredictor::anchored_row_kernels`].
 pub struct AnchoredRowKernel {
     z: f64,
@@ -257,14 +249,11 @@ impl AnchoredRowKernel {
         self.probit_scale
     }
 
-    /// The base-scale linear predictor at primaries `(q, b)`, with the anchor
-    /// re-solved there: `η = c(b)·q + s·b·z` under the standard-normal law and
-    /// `η = a(q, b) + s·b·z` under an empirical law, `a` being the root of
-    /// `Σ wᵢ Φ(a + s·b·zᵢ) = Φ(q)`. The same formulas
-    /// [`BernoulliMarginalSlopePredictor::final_eta_from_theta`] evaluates at
-    /// `θ̂`. A posterior node can sit several standard deviations into the tail
-    /// of `q`; the root is solved from `q` in log space on the smaller tail, so
-    /// it resolves there like anywhere else (gam#2978).
+    /// The linear predictor at the primaries `(q, b)`: `η = c(b)·q + s·b·z` under the standard-normal
+    /// law, and `η = a(q, b) + s·b·z` under an empirical one, with `a` the root of
+    /// `Σ wᵢ Φ(a + s·b·zᵢ) = Φ(q)`. [`BernoulliMarginalSlopePredictor::final_eta_from_theta`] evaluates the
+    /// same formulas at `θ̂`. The root is found in log space on the smaller tail, so it also resolves at a
+    /// posterior node far out in `q` (gam#2978).
     pub fn eta(&self, q: f64, b: f64) -> Result<f64, EstimationError> {
         let sb = self.probit_scale * b;
         match &self.law {
@@ -286,11 +275,9 @@ impl AnchoredRowKernel {
         self.probit_scale * self.z_per_raw_score
     }
 
-    /// [`Self::eta`] together with its partials `(η, ∂η/∂q, ∂η/∂b)` at the
-    /// same primaries, the anchor re-solved there: `∂η/∂q = c(b)` and
-    /// `∂η/∂b = s²·b·q/c(b) + s·z` under the standard-normal law, and the
-    /// implicit-function derivatives `a_q = μ′(q)/F_a`, `a_b = −F_b/F_a` of the
-    /// calibrated intercept (plus `s·z` on `b`) under an empirical law.
+    /// `(η, ∂η/∂q, ∂η/∂b)` at the primaries, as in [`Self::eta`]: `∂η/∂q = c(b)` and
+    /// `∂η/∂b = s²·b·q/c(b) + s·z` under the standard-normal law; under an empirical one
+    /// `a_q = μ′(q)/F_a` and `a_b + s·z`, `a_b = −F_b/F_a`, of the calibrated intercept.
     pub fn eta_and_partials(&self, q: f64, b: f64) -> Result<(f64, f64, f64), EstimationError> {
         let scale = self.probit_scale;
         let sb = scale * b;
@@ -592,14 +579,10 @@ impl BernoulliMarginalSlopePredictor {
         Ok(theta.slice(ndarray::s![start..start + beta.len()]))
     }
 
-    /// The residual genetic repair row index (gam#2924) and its gradient with
-    /// respect to every coefficient: `η = c·q + s(g z + βᵀr)` with the anchor
-    /// `c = √(1 + s² b̃ᵀ Σ(a) b̃)` replayed from the saved joint covariance —
-    /// the pooled matrix, or the conditional model evaluated on the prediction
-    /// rows' conditioning span. Plug-in and posterior-mean prediction both read
-    /// this one function; the coefficient-uncertainty integration of the
-    /// posterior mean therefore carries `∂η/∂β` through the anchor, not only
-    /// through the linear read `s·r`.
+    /// The index of a row with a residual block (gam#2924) and its gradient by every coefficient:
+    /// `η = c·q + s(g z + βᵀr)` with `c = √(1 + s² b̃ᵀ Σ(a) b̃)` from the saved joint covariance, the
+    /// pooled one or the conditional model on the prediction rows' span. `∂η/∂β` therefore goes through
+    /// the anchor too, and not only through `s·r`.
     fn residual_eta_and_gradient(
         &self,
         input: &PredictInput,
@@ -652,19 +635,14 @@ impl BernoulliMarginalSlopePredictor {
                 .map(|i| {
                     let marginal = bernoulli_marginal_link_map(&self.base_link, marginal_eta[i])
                         .map_err(EstimationError::InvalidInput)?;
-                    let r = features.row(i);
-                    let r = r.as_slice().ok_or_else(|| {
-                        EstimationError::InvalidInput(
-                            "residual feature row is not contiguous".to_string(),
-                        )
-                    })?;
+                    let r = features.row(i).to_vec();
                     let grid = self.empirical_grid_for_prediction_row(input, i)?;
                     crate::bms::residual_row_index(
                         &marginal,
                         slope_eta[i],
                         &beta_residual,
                         z[i],
-                        r,
+                        &r,
                         field.at_row(i),
                         grid.as_ref(),
                         scale,
@@ -1094,15 +1072,9 @@ impl BernoulliMarginalSlopePredictor {
         Ok((eta.concat().into(), Some(gradient)))
     }
 
-    /// Per-row final (base-scale) linear predictor for an arbitrary
-    /// coefficient vector `theta` in the saved `[marginal | slope |
-    /// score_warp? | link_dev?]` block order. The marginal-slope rigid
-    /// kernel is applied exactly per row, so the returned η is the same
-    /// object the point predictor consumes — only parameterised by an
-    /// external draw instead of `self.theta()`. Used by the posterior
-    /// predictive path (#1049) to map each Laplace draw to its η surface
-    /// before the shared eta→bands collapse; the response scale is the
-    /// probit inverse link `μ = Φ(η)`.
+    /// The linear predictor of each row for any coefficient vector `theta`, in the saved order
+    /// `[marginal | slope | score_warp? | link_dev?]`: the point prediction's formulas at another
+    /// coefficient, such as a draw from the posterior (#1049). The response is `μ = Φ(η)`.
     pub fn final_eta_from_theta(
         &self,
         input: &PredictInput,

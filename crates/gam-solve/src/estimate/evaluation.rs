@@ -106,10 +106,6 @@ where
     crate::estimate::prefit::arm_jeffreys_on_prefit_binomial_separation(
         &mut cfg, opts, y, w, &x_fit, &canonical,
     )?;
-    let scale = cfg
-        .likelihood
-        .resolved_scale()
-        .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
     let mut reml_state = RemlState::new(
         y,
         x_fit,
@@ -124,12 +120,7 @@ where
     // here, it would hold from the second evaluation on, and a gradient evaluated first would not
     // be the slope of the values after it.
     reml_state.set_skewed_directions(super::reml::outer_eval::SkewedDirections::Deferred);
-    super::optimizer::freeze_lambda_search_nuisance_at_canonical_anchor(
-        &reml_state,
-        &scale,
-        first.len(),
-        0,
-    )?;
+    super::optimizer::freeze_lambda_search_nuisance_at_canonical_anchor(&reml_state, 0)?;
     reml_state.set_skewed_directions(super::reml::outer_eval::SkewedDirections::AtNextEvaluation);
     reml_state.compute_cost(first)?;
     evaluate(&ExternalCriterion { state: &reml_state, conditioning: &conditioning })

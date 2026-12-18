@@ -1,12 +1,10 @@
 //! What is checked at the converged survival marginal-slope fit: the declared law's
-//! compression, the latent law the fit was anchored on, and whether prediction can
-//! rebuild the conditioning span.
+//! compression and the latent law the fit was anchored on.
 
 use super::fit_problem::SurvivalFitProblem;
 use super::*;
 use crate::bms::{
-    ClosedFormAnchorResidual, LatentLawConsumed, LatentMeasureCalibration,
-    LatentMeasureKind, closed_form_certificate_pass,
+    LatentLawConsumed, LatentMeasureCalibration, LatentMeasureKind, closed_form_certificate,
 };
 use crate::fit_orchestration::FitFailure;
 use crate::latent_law_compression::{CompressedLaw, DeclaredLawCompressionRecord, DesignPoint};
@@ -102,29 +100,16 @@ pub(super) fn certify_compression(
     Ok((record, missed))
 }
 
-/// Certifies a closed form the adequacy screen chose, or a declared Gaussian law
-/// whose score failed the screen, by the error it controls: the anchoring residual
-/// under the estimated law at every row's exit, and at its entry where that survival
-/// is below one, against its sampling error (gam#2926).
-///
-/// The certificate is recorded in `consumed`. A declaration is refused when its loss is
-/// beyond the noise at its least-favourable null law (gam#2968); an estimated closed
-/// form is re-solved on the law that beats it.
+/// Measures the closed form of the converged fit, where that is due, by the anchoring residual under
+/// the estimated law at every row's exit, and at its entry where that survival is below one, and
+/// settles it (gam#2926). `Some` is that law, with these coefficients to start from.
 pub(super) fn certify_closed_form(
     problem: &SurvivalFitProblem,
     family: &SurvivalMarginalSlopeFamily,
     block_states: &[ParameterBlockState],
     consumed: &mut LatentLawConsumed,
 ) -> Result<Option<SurvivalReSolve>, FitFailure> {
-    if !matches!(
-        consumed,
-        LatentLawConsumed::EstimatedGaussianAdequate { residual: None, .. }
-            | LatentLawConsumed::DeclaredGaussian {
-                adequacy: Some(_),
-                residual: None,
-                ..
-            }
-    ) {
+    if !consumed.awaits_closed_form_certificate() {
         return Ok(None);
     }
     let spec = &problem.spec;
@@ -141,136 +126,57 @@ pub(super) fn certify_closed_form(
              score to certify or re-solve it on",
         )
     };
-    let weights = spec.weights.as_slice().ok_or_else(|| {
-        FitFailure::invariant("survival marginal-slope: the row weights are not contiguous")
-    })?;
-    // The estimated law was compressed from these weighted scores, so its sampling
-    // error scales with their Kish effective size.
-    let sqrt_effective_n =
-        weights.iter().sum::<f64>() / weights.iter().map(|w| w * w).sum::<f64>().sqrt();
-    let effective_n = sqrt_effective_n * sqrt_effective_n;
-    let (rows, noise, nodes) = if spec.z.ncols() == 1 {
+    let measured = if spec.z.ncols() == 1 {
         let law = laws.as_ref().and_then(|laws| laws.first()).ok_or_else(no_law)?;
-        let (rows, noise) = closed_form_certificate_pass(
-            family.n,
-            weights,
+        closed_form_certificate(
+            spec.weights.view(),
             &law.weights,
-            effective_n,
             || Ok(()),
             |_, row| family.closed_form_certificate_anchors(row, block_states, law),
         )
-        .map_err(FitFailure::numerical)?;
-        (rows, noise, law.nodes.len())
     } else {
         let (_, joint_law) = problem.latent.joint_law(spec)?;
-        let (rows, noise) = closed_form_certificate_pass(
-            family.n,
-            weights,
+        closed_form_certificate(
+            spec.weights.view(),
             joint_law.weights(),
-            effective_n,
             || super::calibration::JointCertificateWorkspace::new(family, &joint_law),
             |workspace, row| {
                 family.closed_form_joint_certificate_anchors(row, block_states, &joint_law, workspace)
             },
         )
-        .map_err(FitFailure::numerical)?;
-        (rows, noise, joint_law.node_count())
-    };
-    let certificate = ClosedFormAnchorResidual::from_rows(&rows, &noise, nodes, effective_n)
-        .map_err(FitFailure::numerical)?;
-    match consumed {
-        LatentLawConsumed::DeclaredGaussian {
-            adequacy: Some(adequacy),
-            residual,
-            ..
-        } => {
-            let test = noise
-                .declared_gaussian_loss_test(certificate.residual_energy)
-                .map_err(FitFailure::numerical)?;
-            if test.refused {
-                return Err(FitFailure::input(
-                    crate::bms::LatentLawRefusal::DeclaredGaussianAnchoringLoss {
-                        context: "survival marginal-slope".to_string(),
-                        certificate,
-                        test,
-                        adequacy: adequacy.ledger(),
-                    }
-                    .to_string(),
-                ));
-            }
-            log::debug!(
-                "[survival-marginal-slope latent-z] the declared Gaussian law is fitted although \
-                 the score fails the standard-normal adequacy screen (adequacy ledger, x = \
-                 statistic / bound, x<=1 passed: {}); the declaration's estimated excess \
-                 anchoring loss at the converged fit: {}; {} (gam#2926, gam#2968)",
-                adequacy.ledger(),
-                certificate.summary(),
-                test.summary()
-            );
-            *residual = Some(certificate);
-            Ok(None)
-        }
-        LatentLawConsumed::EstimatedGaussianAdequate {
-            evidence,
-            adequacy,
-            residual,
-        } => {
-            log::debug!(
-                "[survival-marginal-slope latent-z] the closed form at the converged fit: {} \
-                 (gam#2926)",
-                certificate.summary()
-            );
-            if certificate.closed_form_chosen {
-                *residual = Some(certificate);
-                return Ok(None);
-            }
-            if let Some(reason) = anchored_kernel_unavailable_reason(spec) {
-                let missing = format!(
-                    "at the converged closed-form fit the estimated law is expected to be the more \
-                     accurate anchor ({}), and nothing on this configuration can re-solve on it: \
-                     {reason}",
-                    certificate.summary()
-                );
-                let uncertified = LatentLawConsumed::GaussianUncertified {
-                    evidence: evidence.clone(),
-                    adequacy: Some(adequacy.clone()),
-                    certificate: Some(certificate),
-                    missing,
-                };
-                *consumed = uncertified;
-                return Ok(None);
-            }
-            let laws = laws.ok_or_else(no_law)?;
-            Ok(Some(SurvivalReSolve {
-                law: LatentLawChoice {
-                    calibrations: vec![LatentMeasureCalibration::None; laws.len()],
-                    measures: laws
-                        .into_iter()
-                        .map(|grid| LatentMeasureKind::GlobalEmpirical { grid })
-                        .collect(),
-                    primary_build: None,
-                    consumed: LatentLawConsumed::EstimatedGlobalByResidual {
-                        evidence: evidence.clone(),
-                        adequacy: adequacy.clone(),
-                        residual: certificate,
-                    },
-                },
-                // The closed form reads every score as given and the finite law reads
-                // its standard units. A flex surface's coefficients mean the same under
-                // either law's anchor (gam#2948).
-                hints: ThetaHints {
-                    slope_beta: slope_hint_across_score_axes(
-                        &problem.slope_topology,
-                        &vec![Some((0.0, 1.0)); problem.latent.score_units.len()],
-                        &problem.latent.score_units.iter().copied().map(Some).collect::<Vec<_>>(),
-                        &block_states[2].beta,
-                    ),
-                    ..problem.extra.converged_hints(block_states)
-                },
-            }))
-        }
-        _ => Ok(None),
     }
+    .map_err(FitFailure::numerical)?;
+    let Some(consumed) = consumed.settle_closed_form(
+        "survival marginal-slope",
+        measured,
+        anchored_kernel_unavailable_reason(spec),
+    )?
+    else {
+        return Ok(None);
+    };
+    let laws = laws.ok_or_else(no_law)?;
+    Ok(Some(SurvivalReSolve {
+        law: LatentLawChoice {
+            calibrations: vec![LatentMeasureCalibration::None; laws.len()],
+            measures: laws
+                .into_iter()
+                .map(|grid| LatentMeasureKind::GlobalEmpirical { grid })
+                .collect(),
+            primary_build: None,
+            consumed,
+        },
+        // The closed form reads every score as given and the finite law reads its standard units. A
+        // flex surface's coefficients mean the same under either law's anchor (gam#2948).
+        hints: ThetaHints {
+            slope_beta: slope_hint_across_score_axes(
+                &problem.slope_topology,
+                &vec![Some((0.0, 1.0)); problem.latent.score_units.len()],
+                &problem.latent.score_units.iter().copied().map(Some).collect::<Vec<_>>(),
+                &block_states[2].beta,
+            ),
+            ..problem.extra.converged_hints(block_states)
+        },
+    }))
 }
 
 /// Certifies the arm a moving law was fitted on against the other arms by their
@@ -324,38 +230,4 @@ pub(super) fn certify_moving_law(
         hints.link_dev_beta = None;
     }
     Ok(Some(SurvivalReSolve { law: arms.choice(certificate)?, hints }))
-}
-
-/// Whether prediction, which rebuilds the conditioning span `a(C)` from the resolved
-/// marginal spec, gets the span the latent law was conditioned on; a length-scale
-/// search can move that design after the gate ran (gam#2768, gam#2929).
-pub(super) fn conditioning_is_reproducible(
-    problem: &SurvivalFitProblem,
-    resolved_marginal: &TermCollectionDesign,
-) -> Result<bool, FitFailure> {
-    let latent = &problem.latent;
-    let joint_law_conditions = latent
-        .joint
-        .as_ref()
-        .is_some_and(|law| law.conditional.is_some());
-    let Some(gate) = latent.calibration.conditioning.as_ref() else {
-        return Ok(true);
-    };
-    if latent.calibration.primary_conditional().is_none() && !joint_law_conditions {
-        return Ok(true);
-    }
-    let resolved = resolved_marginal
-        .design
-        .try_to_dense_arc("survival marginal-slope resolved conditioning check")
-        .map_err(FitFailure::input)?;
-    // An unmoved design is rebuilt to within the rounding of the rotation of its
-    // columns, `γ_q·Σ|row|`; a moved one differs far beyond that.
-    Ok(gate.shape() == resolved.shape()
-        && gate.rows().into_iter().zip(resolved.rows()).all(|(gate, resolved)| {
-            let magnitude: f64 = resolved.iter().map(|value| value.abs()).sum();
-            let band = gam_linalg::roundoff::accumulation_band(resolved.len(), magnitude);
-            gate.iter()
-                .zip(resolved.iter())
-                .all(|(gate, value)| (gate - value).abs() <= band)
-        }))
 }

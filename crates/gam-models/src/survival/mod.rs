@@ -9,11 +9,12 @@
 //! - [`location_scale`]    — location-scale survival family.
 //! - [`marginal_slope`]    — survival marginal-slope family.
 //! - [`predict`]           — library-side survival prediction.
-//! - [`latent`]            — latent survival and binary deployment families.
+//! - [`latent`]            — latent survival, with a lognormal frailty.
 //! - `saved_posterior`     — the log posterior of a saved Royston-Parmar or Weibull fit.
 
 pub mod base;
 pub mod construction;
+pub(crate) mod hazard_row;
 pub mod latent;
 pub mod location_scale;
 pub mod lognormal_kernel;

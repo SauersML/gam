@@ -1,38 +1,25 @@
-//! Sensitivity of the global-empirical latent measure to the calibrated score
-//! it is built from — the `D = ∂node/∂ζ` half of the gam#2484 Murphy–Topel
-//! generalization.
+//! How the global-empirical latent measure moves with the calibrated score it is built from:
+//! `D = ∂node/∂ζ`, for the Murphy–Topel correction of gam#2484.
 //!
-//! # Why this exists
-//!
-//! On the BMS conditional location-scale branch the second-stage latent measure
-//! is **built from the first-stage output**: `ζ = (z − m̂(C))/√v̂(C)` is
-//! compressed into an equal-mass grid by
-//! [`build_empirical_z_grid_with_alpha`], and the row kernel then integrates
-//! against that grid. So a row's log-likelihood depends on `ζ` twice — directly
-//! through its own `ζ_i`, and through a grid that every other `ζ_j` helped
-//! build. The Murphy–Topel chain
+//! On the conditional location-scale branch `ζ = (z − m̂(C))/√v̂(C)` is compressed into an equal-mass
+//! grid ([`build_empirical_z_grid_with_alpha`]), and the row kernel integrates against that grid. A
+//! row's log-likelihood depends on its own `ζ_i` and, through the grid, on every other. So
 //!
 //! ```text
 //!   G = ∂(score_β)/∂θ₁ = Σ_j (d score_β / d ζ_j) · (∂ζ_j/∂θ₁)
 //! ```
 //!
-//! therefore needs the TOTAL `d score_β / d ζ_j`, not the per-row mixed partial
-//! the standard-normal kernel supplies. The cross-row half factors as
-//! `Σ_b u_b · D_{bj}` with `u_b = ∂(score_β)/∂node_b` (the row side, from
-//! [`rigid_empirical_score_zeta_channels`] or, with a score warp or a link deviation,
-//! [`super::BernoulliMarginalSlopeFamily::flex_score_zeta_channels`]) and `D = ∂node/∂ζ` (the measure
-//! side, from [`EmpiricalZGridBuild::node_zeta_vjp`]), which is what makes the
-//! correction assemble as one modified sensitivity matrix
-//! `S_eff = S + (U_Q·D)ᵀ` and leaves the whole downstream congruence untouched.
+//! needs the TOTAL derivative. Its part across rows is `Σ_b u_b · D_{bj}`, with
+//! `u_b = ∂(score_β)/∂node_b` from [`rigid_empirical_score_zeta_channels`] or, with a score warp or a
+//! link deviation, [`super::BernoulliMarginalSlopeFamily::flex_score_zeta_channels`], and `D` from
+//! [`EmpiricalZGridBuild::node_zeta_vjp`]. The correction then reads one sensitivity matrix
+//! `S_eff = S + (U_Q·D)ᵀ`.
 //!
-//! # Why `D` is a closed form and not a differentiated sort
+//! # `D` in closed form
 //!
-//! [`build_empirical_z_grid_with_alpha`] sorts the positive-weight rows by `ζ`,
-//! then walks bins of equal **weight**. Bin boundaries are therefore set by
-//! cumulative weight and are exactly independent of the `ζ` values; for a fixed
-//! sort order the allocation matrix `α` (how much of row `i`'s weight landed in
-//! bin `c`) is *exactly constant* in `ζ`, and the grid weights carry no
-//! `ζ`-sensitivity at all. Only the node VALUES move:
+//! The bins have equal **weight**, so their boundaries do not depend on the values of `ζ`: for a fixed
+//! order of the rows the allocation `α` (how much of row `i`'s weight fell into bin `c`) and the grid's
+//! weights are constant, and only the nodes move:
 //!
 //! ```text
 //!   raw node   n_c = Σ_i α_{ci} ζ_i / W_c ,   W_c = Σ_i α_{ci}
@@ -43,36 +30,18 @@
 //!   D = (1/sd)·M·A
 //! ```
 //!
-//! (`∂μ/∂n_c = w_c` and, using `Σ_c w_c (n_c − μ) = 0`, `∂sd/∂n_c = w_c·x_c`.)
-//! On the branch where the spread sits inside its rounding band the standardization is skipped, so
-//! `M = I` and the `1/sd` factor is absent.
+//! (`∂μ/∂n_c = w_c` and, using `Σ_c w_c (n_c − μ) = 0`, `∂sd/∂n_c = w_c·x_c`.) Where the spread lies
+//! inside its rounding band the grid is not standardized, and `M = I` without the factor `1/sd`.
 //!
-//! `M` is a PROJECTION, and that bounds the whole channel: `M·1 = 0` and
-//! `M·x = 0`, because the standardized grid carries weighted mean 0 and
-//! weighted sd 1 by construction. Shifting every `ζ_i` by the same amount, or
-//! rescaling them all, moves every raw node and no standardized one. So the
-//! cross-row channel only ever transmits the SHAPE of a node perturbation —
-//! which is why it is materially smaller in the published standard error than
-//! its own matrix norm suggests, and why what it scales with is the slope
-//! (the thing that lets a row see the latent axis at all) rather than the grid
-//! size.
+//! `M` is a PROJECTION with `M·1 = 0` and `M·x = 0`: shifting or rescaling all `ζ_i` moves no
+//! standardized node, so only the SHAPE of a perturbation passes from row to row.
 //!
-//! The one thing that is NOT differentiable is the sort order, and it fails in
-//! exactly one place: a tied group of rows whose cumulative-mass span a bin
-//! boundary cuts. There the left and right derivatives genuinely differ, so the
-//! build records a typed refusal rather than a number — see
-//! [`EmpiricalGridTieStraddle`].
+//! The order of the rows is not differentiable, and it matters in one place, where a bin boundary cuts a
+//! group of tied rows ([`EmpiricalGridTieStraddle`]). There the build records a refusal.
 //!
-//! # What is recorded, and where it lives
-//!
-//! `α`, `W`, and the standardization `sd` are **fit-time provenance**, not part
-//! of the measure. [`EmpiricalZGrid`] is on the persistence wire (it is inside
-//! `LatentMeasureKind`, which `predict_io` reads back), and its `PartialEq` is
-//! the measure's identity — two grids equal by nodes and weights must not
-//! compare unequal because they were built from different rows. So the record
-//! rides on a separate build product, [`EmpiricalZGridBuild`], returned only by
-//! [`build_empirical_z_grid_with_alpha`]; [`build_empirical_z_grid`] stays a thin
-//! wrapper over it and every existing caller and the wire are untouched.
+//! `α`, `W` and `sd` belong to the fit and not to the measure: [`EmpiricalZGrid`] is saved, and two
+//! grids with equal nodes and weights are equal whatever rows they came from. They stand beside it in
+//! [`EmpiricalZGridBuild`].
 
 use super::{
     EmpiricalZGrid, LatentMeasureKind,
@@ -80,19 +49,14 @@ use super::{
 use crate::latent_anchor::CalibrationUnit;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 
-/// A tied `ζ` group whose mass a bin boundary cuts, which is the only way the
-/// equal-mass compression stops being differentiable in `ζ`.
+/// A group of rows with one `ζ` whose mass a bin boundary cuts: the only way the compression stops being
+/// differentiable in `ζ`.
 ///
-/// Rows that share a `ζ` value have no defined order, and the fill loop hands
-/// whichever comes first the earlier bin. When the whole tied group lands in one
-/// bin that is harmless — every member contributes its full weight to that bin
-/// regardless of the order, so `α` is invariant to the permutation. When a
-/// boundary cuts the group, the split depends on the order, and moving one
-/// member's `ζ` up through the tie swaps the allocation: the left and right
-/// derivatives of `n_c` differ and `D` does not exist.
+/// Tied rows have no defined order. If all of them fall into one bin, `α` does not depend on it. If a
+/// boundary cuts the group, moving one member up through the tie swaps the allocation, and the left and
+/// right derivatives of `n_c` differ.
 ///
-/// This is a property of the DATA, computable from the sorted `(ζ, w)` pairs
-/// alone, and it is a yes/no rather than a tolerance.
+/// A yes or no that the sorted pairs `(ζ, w)` decide, without a tolerance on `ζ`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct EmpiricalGridTieStraddle {
     /// The tied `ζ` value.
@@ -103,58 +67,35 @@ pub(crate) struct EmpiricalGridTieStraddle {
     pub(crate) boundary: usize,
 }
 
-/// The equal-mass grid plus the fit-time provenance the Murphy–Topel correction
-/// needs to differentiate it in `ζ`.
-///
-/// Fit-time only, by construction: nothing here is on the persistence wire and
-/// nothing here is needed to APPLY the measure, only to differentiate it.
+/// The equal-mass grid and what is needed to differentiate it in `ζ`. Only the fit has it: APPLYING the
+/// measure needs the grid alone, which is all that is saved.
 #[derive(Clone, Debug)]
 pub(crate) struct EmpiricalZGridBuild {
-    /// The measure itself. There is exactly one builder, so the recorded
-    /// allocation below is the one the fit's own compression performed rather
-    /// than a reconstruction of it.
+    /// The measure itself.
     pub(crate) grid: EmpiricalZGrid,
     /// The allocation `α` as `(emitted node index, ORIGINAL row index, mass)`.
     ///
-    /// Indexed by EMITTED node, not by loop iteration: a bin whose weight came
-    /// out at zero is never emitted, so `nodes.len()` can be below the requested
-    /// `m` and the two indices are not the same counter.
-    ///
-    /// The original row index can only be RECORDED, never recovered: the builder
-    /// filters zero-weight rows out and sorts what is left, so the row identity
-    /// is destroyed before the fill loop runs.
-    ///
-    /// There is no fixed bound on entries per row. A row whose weight exceeds
-    /// the per-bin target fills several consecutive bins and appears once per
-    /// bin it touches; `nnz(α) ≤ n + m − 1`.
+    /// A bin of weight zero is not emitted, so there can be fewer nodes than requested. The builder
+    /// drops rows of weight zero and sorts the others, so the original row has to be recorded here. A
+    /// row heavier than a bin fills several of them: `nnz(α) ≤ n + m − 1`.
     pub(crate) alpha: Vec<(usize, usize, f64)>,
-    /// `W_c = Σ_i α_{ci}`, the UNNORMALIZED mass of each emitted bin. Length
-    /// equals `grid.nodes.len()`.
+    /// `W_c = Σ_i α_{ci}`, the UNNORMALIZED mass of each node.
     pub(crate) bin_mass: Vec<f64>,
-    /// The `sd` the standardization divided by, or `None` when
-    /// [`recenter_rescale_empirical_grid`] skipped it (degenerate spread). The
-    /// stored nodes have weighted sd 1 by construction, so this factor is not
-    /// recoverable from the grid.
+    /// The `sd` the nodes were divided by, or `None` where [`recenter_rescale_empirical_grid`] left them
+    /// as they are. The grid does not show it: its nodes have standard deviation 1.
     pub(crate) standardization_sd: Option<f64>,
-    /// Number of rows in the `ζ` vector the grid was built from — the width of
-    /// `D`, and the length of every vector [`Self::node_zeta_vjp`] returns.
-    /// Includes the zero-weight rows the builder filtered out; they simply have
-    /// an all-zero column.
+    /// The number of rows of `ζ`, the width of `D`. Rows of weight zero count; their columns are zero.
     pub(crate) n_rows: usize,
-    /// `Some` when the equal-mass compression is not differentiable in `ζ`. The
-    /// grid and the point estimates are unaffected; only `D` is refused.
+    /// `Some` when the grid is not differentiable in `ζ`. Only `D` is refused then, not the fit.
     pub(crate) tie_straddle: Option<EmpiricalGridTieStraddle>,
-    /// The empirical quantile break closing each emitted bin, in FILL order
-    /// (ascending cumulative mass): the `ζ` of the last row the fill loop took
-    /// into that bin. Break `c` is bin `c`'s upper edge and bin `c + 1`'s lower
-    /// edge; the first bin has no lower edge and the last no upper one. These are
-    /// what [`Self::node_sampling_influence`] clamps against.
+    /// The upper edge of each bin in FILL order: the `ζ` of the last row that went into it, which is also
+    /// the lower edge of the next. [`Self::node_sampling_influence`] clamps to them.
     pub(crate) fill_breaks: Vec<f64>,
-    /// Emitted node index of each fill-order bin. The nodes are re-sorted after
-    /// the fill (gam#2926), so the two orders can differ on a tie.
+    /// The node of each bin in fill order. The nodes are sorted after the fill (gam#2926), so the two
+    /// orders can differ on a tie.
     pub(crate) fill_to_node: Vec<usize>,
-    /// Every row's `ζ` and weight, zero-weight rows included, as the builder
-    /// received them — the empirical law whose sampling error the grid inherits.
+    /// The `ζ` and weight of every row, also those of weight zero: the empirical law whose sampling error
+    /// the grid inherits.
     pub(crate) row_zeta: Vec<f64>,
     pub(crate) row_weight: Vec<f64>,
     /// `W = Σ_i w_i` over the positive-weight rows.
@@ -162,21 +103,12 @@ pub(crate) struct EmpiricalZGridBuild {
 }
 
 impl EmpiricalZGridBuild {
-    /// `Dᵀ·V` for an `m × p` right-hand side `V`, i.e. the `n × p` matrix whose
-    /// row `i` is `Σ_b V_{b·}·D_{bi}`.
+    /// `Dᵀ·V` for an `m × p` matrix `V`: row `i` is `Σ_b V_{b·}·D_{bi}`. With `V = U_Qᵀ` it is what the
+    /// other rows add to the sensitivity matrix.
     ///
-    /// This is the direction the Murphy–Topel seam needs: `U_Q` is `p_β × m`, and
-    /// the cross-row contribution to the per-row sensitivity matrix is
-    /// `(U_Q·D)ᵀ = Dᵀ·U_Qᵀ`.
+    /// [`Self::raw_node_adjoint`] costs `O(m·p)`, and `Aᵀ` is a scatter through `α` in `O(nnz(α)·p)`.
     ///
-    /// Evaluated as `Aᵀ·(Mᵀ·V)/sd`. `Mᵀ` never has to be formed: two `m`-length
-    /// reductions give
-    /// `(Mᵀv)_c = (1/sd)·[v_c − w_c·Σ_b v_b − w_c·x_c·Σ_b x_b·v_b]` in `O(m·p)`,
-    /// after which `Aᵀ` is a sparse scatter through `α` in `O(nnz(α)·p)`. The
-    /// whole apply is therefore linear in the data, not quadratic in the grid.
-    ///
-    /// Returns `Err` when the build recorded a tie straddle: there is no
-    /// derivative to apply.
+    /// An error when the build recorded a tie at a boundary: there is no derivative then.
     pub(crate) fn node_zeta_vjp(&self, v: ArrayView2<'_, f64>) -> Result<Array2<f64>, String> {
         if let Some(tie) = self.tie_straddle.as_ref() {
             return Err(format!(
@@ -189,8 +121,7 @@ impl EmpiricalZGridBuild {
         }
         let p = v.ncols();
         let mt_v = self.raw_node_adjoint(v)?;
-        // Aᵀ·(Mᵀ V), scattered through the recorded allocation:
-        // row i accumulates (α_{ci}/W_c)·(Mᵀ V)_{c·} for every bin it touched.
+        // Row i collects (α_{ci}/W_c)·(Mᵀ V)_{c·} from every bin it touched.
         let mut out = Array2::<f64>::zeros((self.n_rows, p));
         for &(node, row, mass) in &self.alpha {
             let w_bin = self.bin_mass[node];
@@ -210,13 +141,12 @@ impl EmpiricalZGridBuild {
         Ok(out)
     }
 
-    /// `(1/sd)·Mᵀ·V`: carries an `m × p` adjoint on the STANDARDIZED nodes back
-    /// to the RAW bin means `n_c`. Row `c` is the first-order change in the
-    /// quantity `V` is the adjoint of per unit change in `n_c`.
+    /// `(1/sd)·Mᵀ·V`: carries an adjoint `V` (`m × p`) of the STANDARDIZED nodes back to the RAW bin means
+    /// `n_c`.
     ///
     /// With `M_{bc} = (δ_{bc} − w_c) − x_b·w_c·x_c`,
-    /// `(Mᵀ V)_{c·} = V_{c·} − w_c·Σ_b V_{b·} − w_c·x_c·Σ_b x_b·V_{b·}`.
-    /// On the skipped-standardization branch `M = I` and this is the identity.
+    /// `(Mᵀ V)_{c·} = V_{c·} − w_c·Σ_b V_{b·} − w_c·x_c·Σ_b x_b·V_{b·}`; the identity where the grid was
+    /// not standardized.
     fn raw_node_adjoint(&self, v: ArrayView2<'_, f64>) -> Result<Array2<f64>, String> {
         let m = self.grid.nodes.len();
         if v.nrows() != m {
@@ -249,37 +179,27 @@ impl EmpiricalZGridBuild {
         Ok(mt_v)
     }
 
-    /// Per-row influence of the grid's OWN sampling error on the quantity whose
-    /// node adjoint is `V` (`m × p`): the `n × p` matrix whose row `i` is the
-    /// first-order contribution of row `i` to that quantity through the equal-mass
-    /// grid, holding every row's `ζ` fixed (gam#3452).
+    /// What the grid's OWN sampling error adds, row by row, to the quantity whose node adjoint is `V`
+    /// (`m × p`), with every row's `ζ` held fixed (gam#3452).
     ///
-    /// [`Self::node_zeta_vjp`] carries rows MOVING through the grid (`ζ_i` changes
-    /// because `θ₁` does). This is the other half: at the true `θ₁` the grid is
-    /// still built from `n` draws of the latent law, so each raw node is an
-    /// L-estimator — a trimmed mean of the empirical quantile function over its
-    /// mass slice — with its own sampling error, and that error is a function of
-    /// the same `ζ_i` the first stage's influence is. Bin `c` spans mass fraction
-    /// `π_c = W_c/W` between quantiles `Q_{c−1}` and `Q_c`, so
+    /// [`Self::node_zeta_vjp`] carries rows that MOVE because `θ₁` does. This is the other half: also at
+    /// the true `θ₁` the grid is built from `n` draws of the latent law, so each raw node is an
+    /// L-estimator, a trimmed mean of the empirical quantile function, whose error is a function of the
+    /// same `ζ_i`. Bin `c` spans the mass `π_c = W_c/W` between the quantiles `Q_{c−1}` and `Q_c`, so
     ///
     /// ```text
     ///   n_c = (1/π_c)·∫_{slice c} F⁻¹(u) du
     ///   IF_{n_c}(t) = [clamp(t, Q_{c−1}, Q_c) − E_F clamp(ζ, Q_{c−1}, Q_c)] / π_c
     /// ```
     ///
-    /// (`d/dt` of `∫_a^b F⁻¹` is `1{Q_a < t < Q_b}`: an observation moves the
-    /// slice's mean only while it sits inside the slice, and otherwise shifts the
-    /// quantiles that bound it.) Row `i`'s contribution is `(w_i/W)·IF(ζ_i)`,
-    /// pushed through the raw-node adjoint `(1/sd)·Mᵀ·V`, and centered under the
-    /// empirical law so the rows sum to zero.
+    /// (an observation moves the mean of its own slice, and of another one only the quantiles that bound
+    /// it). Row `i` contributes `(w_i/W)·IF(ζ_i)` through the adjoint `(1/sd)·Mᵀ·V`, centred under the
+    /// empirical law, so that the rows sum to zero.
     ///
-    /// Evaluated in `O(n·log(m) + n·p + m·p)`: with `r_c = (Mᵀ V)_{c·}/(sd·π_c)` and `t` in
-    /// fill-order bin `k`, `Σ_c clamp_c(t)·r_c = Σ_{c<k} Q_c r_c + t·r_k +
-    /// Σ_{c>k} Q_{c−1} r_c` — a prefix sum, one term, and a suffix sum. The first
-    /// bin's missing lower edge and the last bin's missing upper edge only ever
-    /// meet `t` itself, so no infinity enters the arithmetic. `clamp` is
-    /// continuous, so a `t` equal to a break gives the same value on either side
-    /// and the bin search needs no tie rule.
+    /// `O(n·log(m) + n·p + m·p)`: with `r_c = (Mᵀ V)_{c·}/(sd·π_c)` and `t` in bin `k`,
+    /// `Σ_c clamp_c(t)·r_c = Σ_{c<k} Q_c r_c + t·r_k + Σ_{c>k} Q_{c−1} r_c`. The edges that the first and
+    /// the last bin lack only meet `t` itself. `clamp` is continuous, so a `t` equal to a break may be
+    /// taken into either bin.
     pub(crate) fn node_sampling_influence(
         &self,
         v: ArrayView2<'_, f64>,
@@ -336,8 +256,7 @@ impl EmpiricalZGridBuild {
                 suffix[[k, j]] = suffix[[k + 1, j]] + self.fill_breaks[k] * r[[k + 1, j]];
             }
         }
-        // Only the interior breaks bound a bin from both sides; the last one is
-        // the sample maximum and closes nothing the search needs.
+        // The last break is the sample's maximum and bounds no other bin.
         let interior = &self.fill_breaks[..bins - 1];
         let mut out = Array2::<f64>::zeros((self.n_rows, p));
         let mut mean = vec![0.0_f64; p];
@@ -372,12 +291,9 @@ impl EmpiricalZGridBuild {
     }
 }
 
-/// Equal-mass compression of `(z, weights)` into an at-most-`grid_size`-node
-/// discrete measure, WITH the allocation record that makes it differentiable.
-///
-/// This is the ONLY builder — `build_global_empirical_latent_measure` returns
-/// its `grid` and its record together — so the measure a fit integrates against
-/// and the measure the correction differentiates cannot drift apart.
+/// Compresses `(z, weights)` into at most `grid_size` nodes of equal mass and records the allocation that
+/// makes the result differentiable. The ONLY builder, so what a fit integrates against is what the
+/// correction differentiates.
 pub(crate) fn build_empirical_z_grid_with_alpha(
     z: ArrayView1<'_, f64>,
     weights: ArrayView1<'_, f64>,
@@ -396,10 +312,7 @@ pub(crate) fn build_empirical_z_grid_with_alpha(
             weights.len()
         ));
     }
-    // `(ζ, weight, ORIGINAL row)`. The row index is threaded through the filter
-    // and the sort because it cannot be reconstructed afterwards; the comparator
-    // still reads `.0` alone, so the stable sort's tie order is exactly what it
-    // was before the index existed.
+    // `(ζ, weight, ORIGINAL row)`, sorted by `ζ` alone.
     let mut pairs = Vec::<(f64, f64, usize)>::with_capacity(z.len());
     for (idx, (&zi, &wi)) in z.iter().zip(weights.iter()).enumerate() {
         if !zi.is_finite() {
@@ -444,14 +357,11 @@ pub(crate) fn build_empirical_z_grid_with_alpha(
         let mut need = bin_weight_target;
         let mut bin_weight = 0.0;
         let mut bin_sum = 0.0;
-        // Allocation entries for the bin under construction. Held aside because
-        // the emitted node index is only known once the bin is known to emit.
+        // Held aside: the bin's node has no index before it is known to have weight.
         let mut bin_alpha = Vec::<(usize, f64)>::new();
         let mut last_zeta = f64::NAN;
-        // `need` loses one rounded subtraction per pair it takes and a pair's
-        // `remaining` one per bin it feeds: a residual inside that accumulation's
-        // band `γ·weight` is filled to working precision, so the cursor advances
-        // instead of spinning on round-off.
+        // `need` loses one rounded subtraction per pair it takes, and a pair's `remaining` one per bin it
+        // feeds. A residual inside that band counts as filled, or the cursor would spin on round-off.
         let need_band = gam_linalg::roundoff::accumulation_growth(pairs.len() + 1) * bin_weight_target;
         while need > need_band && cursor < pairs.len() {
             let take = remaining.min(need);
@@ -479,10 +389,9 @@ pub(crate) fn build_empirical_z_grid_with_alpha(
             }
         }
     }
-    // Each node is its bin's rounded mean. The bins fill in ascending score order,
-    // so the exact means ascend, but on a tie two bins share the rounded means can
-    // come out in the wrong order, which the grid refuses (gam#2926). Sort the
-    // nodes once, carrying each node's weight, mass and allocation entries.
+    // The bins fill in ascending order of the score, but two bins that share a tie can have rounded means
+    // in the wrong order, which the grid refuses (gam#2926). The nodes are sorted once, with their
+    // weights, masses and allocations.
     let mut order: Vec<usize> = (0..nodes.len()).collect();
     order.sort_by(|&left, &right| nodes[left].total_cmp(&nodes[right]));
     let mut position_of = vec![0usize; order.len()];
@@ -523,14 +432,9 @@ pub(crate) fn build_empirical_z_grid_with_alpha(
     })
 }
 
-/// Center and scale the grid nodes to weighted mean 0 / weighted sd 1, and
-/// return the `(mean, sd)` the map used — `None` when the spread sat inside the
-/// weighted mean's rounding band `γ_{n+1}·max|node|` and the map was therefore
-/// skipped.
-///
-/// Returning the pair rather than `()` is what lets the sensitivity apply the
-/// `1/sd` factor without a second copy of the mean/sd formula that could drift
-/// from this one.
+/// Moves the nodes to weighted mean 0 and standard deviation 1 and returns the `(mean, sd)` it used.
+/// `None`, and nothing moves, where the spread lies inside the rounding band `γ_{n+1}·max|node|` of the
+/// weighted mean.
 pub(crate) fn recenter_rescale_empirical_grid(
     nodes: &mut [f64],
     weights: &[f64],
@@ -565,16 +469,10 @@ pub(crate) fn recenter_rescale_empirical_grid(
     }
 }
 
-/// The differentiability certificate: find the first tied `ζ` group whose
-/// cumulative-mass span an equal-mass bin boundary cuts.
+/// The first group of tied `ζ` that a bin boundary cuts, if any.
 ///
-/// A tied group that lies entirely inside one bin is harmless — every member
-/// contributes its whole weight to that bin whatever order the sort chose — so
-/// the check is exactly "does a boundary land strictly inside a tie", not "are
-/// there ties". Boundaries are at `k·total/m` for `k = 1..m−1`; "strictly
-/// inside" is measured with the same rounding band the fill loop uses to decide
-/// a bin is exhausted, so a boundary that coincides with a row edge to working
-/// precision counts as outside (which is what the fill loop does with it).
+/// The boundaries lie at `k·total/m` for `k = 1..m−1`. One that meets the edge of a row to within the
+/// rounding band of the fill loop counts as outside, because that loop takes the bin for full there.
 fn detect_tie_straddle(
     pairs: &[(f64, f64, usize)],
     total_weight: f64,
@@ -615,42 +513,28 @@ fn detect_tie_straddle(
     None
 }
 
-// ---------------------------------------------------------------------------
-// The row side: `S` (direct) and `U_Q` (through the grid)
-// ---------------------------------------------------------------------------
 
-/// The two `ζ`-sensitivity channels of a BMS fit's score.
-///
-/// Together with `D` these are everything the Murphy–Topel chain needs:
+/// The two ways the score of a fit depends on `ζ`:
 ///
 /// ```text
 ///   d score_β / d ζ_j  =  s_j  +  Σ_b u_b · D_{bj}
 ///   S_eff              =  S    +  Dᵀ·U_Qᵀ
 /// ```
 pub(crate) struct ScoreZetaChannels {
-    /// `S` (`n × p_β`): the DIRECT sensitivity `∂score_β,i/∂ζ_i` with the grid
-    /// held fixed — the analogue of what
-    /// [`super::gradient_paths::rigid_standard_normal_score_zeta_sensitivity`]
-    /// returns for the closed-form kernel, and NOT equal to it: the rigid empirical
-    /// row's observed index is `a(m, g) + s·g·ζ_i` around an implicitly solved
-    /// intercept, not `q·√(1+(s·g)²) + s·g·ζ_i`.
+    /// `S` (`n × p_β`): `∂score_β,i/∂ζ_i` with the grid held fixed. NOT that of the closed form
+    /// ([`super::gradient_paths::rigid_standard_normal_score_zeta_sensitivity`]): the index of a rigid
+    /// empirical row is `a(m, g) + s·g·ζ_i` around a solved intercept, not `q·√(1+(s·g)²) + s·g·ζ_i`.
     pub(crate) direct: Array2<f64>,
-    /// `U_Qᵀ` (`m × p_β`): `∂score_β/∂node_b` summed over ALL rows. This is the
-    /// channel that has no counterpart in the standard-normal kernel, because
-    /// there the measure is a fixed law rather than a statistic of the sample
-    /// (`m = 0`).
+    /// `U_Qᵀ` (`m × p_β`): `∂score_β/∂node_b` summed over ALL rows. A standard normal law has none
+    /// (`m = 0`), because it is no statistic of the sample.
     pub(crate) node: Array2<f64>,
 }
 
-/// Both `ζ`-sensitivity channels of the rigid empirical-grid kernel, in one
-/// pass over the rows (they share the per-row intercept solve, which is the
-/// expensive part).
+/// Both channels of the rigid empirical-grid kernel in one pass, because they share each row's solve for
+/// the intercept.
 ///
-/// # The derivation
-///
-/// Write the row's implicitly-solved intercept as `a`, the grid nodes as `x_b`
-/// with weights `π_b`, `s` for the probit frailty scale, and
-/// `η_b = a + s·g·x_b`. The calibration that defines `a` is
+/// With the solved intercept `a`, the nodes `x_b` and their weights `π_b`, the probit frailty scale `s`
+/// and `η_b = a + s·g·x_b`, the calibration is
 ///
 /// ```text
 ///   F(a; m, g, x) = Σ_b π_b Φ(η_b) − μ(m) = 0
@@ -663,13 +547,8 @@ pub(crate) struct ScoreZetaChannels {
 ///   a_x_b = −s·g·π_b Φ'(η_b)/Ψ_1
 /// ```
 ///
-/// The last line has the two properties that say the sign and scale are right:
-/// `Σ_b a_x_b = −s·g` (shifting every node by δ shifts every `η_b` by `s·g·δ`,
-/// which the intercept must absorb exactly), and it is exactly zero at `g = 0`
-/// (a fit with no slope cannot see the latent axis).
-///
-/// Differentiating `a_m` and `a_g` once more, through both `a` and the explicit
-/// `x_b`:
+/// (as it must be, `Σ_b a_x_b = −s·g`, and zero at `g = 0`). Differentiated once more, through `a` and
+/// through the explicit `x_b`:
 ///
 /// ```text
 ///   dΨ_1/dx_b = Ψ_2·a_x_b + s·g·π_b Φ''(η_b)
@@ -678,35 +557,20 @@ pub(crate) struct ScoreZetaChannels {
 ///   a_{g,x_b} = −[dΞ_1/dx_b + a_g·(dΨ_1/dx_b)]/Ψ_1
 /// ```
 ///
-/// The row's observed index is `e = a(m, g) + s·g·ζ_i`, so `e_m = a_m`,
-/// `e_g = a_g + s·ζ_i`, `e_{x_b} = a_{x_b}`, `e_ζ = s·g`, `e_{m,ζ} = 0`,
-/// `e_{g,ζ} = s`, and the second-order `e_{θ,x_b}` are the intercept's own. With
-/// `ℓ = −w·log Φ(σ·e)` and `k = [ℓ, ℓ', ℓ'']` the shared signed-probit stack
-/// ([`super::gradient_paths::signed_probit_neglog_unary_stack`], already carrying
-/// the row weight and the NEGATION), the LOG-LIKELIHOOD mixed partials are
+/// The row's index is `e = a(m, g) + s·g·ζ_i`, so `e_m = a_m`, `e_g = a_g + s·ζ_i`, `e_{x_b} = a_{x_b}`,
+/// `e_ζ = s·g`, `e_{m,ζ} = 0`, `e_{g,ζ} = s`, and the `e_{θ,x_b}` are the intercept's own. With
+/// `ℓ = −w·log Φ(σ·e)` and `k = [ℓ, ℓ', ℓ'']`
+/// ([`super::gradient_paths::signed_probit_neglog_unary_stack`], with the row weight and the NEGATION),
 ///
 /// ```text
-///   ∂²(log L)/∂θ∂u = −k₂·e_θ·e_u − σ·k₁·e_{θ,u}
+///   ∂²(log L)/∂θ∂u = −k₂·e_θ·e_u − σ·k₁·e_{θ,u}      u ∈ {ζ_i, x_b}
 /// ```
 ///
-/// for `u ∈ {ζ_i, x_b}`, which is what this function evaluates and contracts
-/// through the block design rows.
+/// is what this function evaluates and contracts through the rows of the designs. The sign is that of the
+/// LOG-LIKELIHOOD, as in [`super::gradient_paths::rigid_standard_normal_mixed_z_sensitivity`] (#1131), so
+/// that `Vb·G = +∂β̂/∂θ₁`.
 ///
-/// # Cost
-///
-/// One intercept root-solve and one `O(m)` node pass per row, then two
-/// `n × m` by `n × p` GEMMs — so `O(n·(solve + m) + n·m·p_β)`, once, after the
-/// fit. The row solve is the same one the fit performs at every inner
-/// iteration, so this pass is a small fraction of a fit that already ran
-/// thousands of them. Memory is two `n × m` coefficient blocks alongside the
-/// `n × p_β` sensitivity the standard-normal branch already builds.
-///
-/// # Sign convention
-///
-/// LOG-LIKELIHOOD, matching
-/// [`super::gradient_paths::rigid_standard_normal_mixed_z_sensitivity`] (#1131):
-/// the returned quantities are `∂²(log L)/∂(primary)∂u`, so the downstream
-/// `Vb·G` is `+∂β̂/∂θ₁` rather than its negative.
+/// It costs one solve and one pass over the nodes per row, then two products of `n × m` with `n × p`.
 pub(crate) fn rigid_empirical_score_zeta_channels(
     base_link: &gam_problem::InverseLink,
     marginal_eta: &Array1<f64>,
@@ -751,8 +615,7 @@ pub(crate) fn rigid_empirical_score_zeta_channels(
     let s = probit_scale;
 
     let mut direct = Array2::<f64>::zeros((n, p_beta));
-    // Per-row node coefficients, kept as two `n × m` blocks so the contraction
-    // into `U_Qᵀ` is two GEMMs rather than an `O(n·m·p_β)` scalar scatter.
+    // Two `n × m` blocks, so that the contraction into `U_Qᵀ` is two matrix products.
     let mut node_coeff_marginal = Array2::<f64>::zeros((n, m));
     let mut node_coeff_slope = Array2::<f64>::zeros((n, m));
 
@@ -769,17 +632,12 @@ pub(crate) fn rigid_empirical_score_zeta_channels(
             &grid.weights,
         )?;
         let observed_slope = s * g;
-        // The calibration constraint in the unit `N = Φ(−|q|)` the flex row
-        // program writes it in (gam#3639). Every quantity below is a ratio of
-        // two of `Ψ`, `Ξ`, `φ` and `μ′` (`a_m = μ′/Ψ₁`, `a_{x_b} ∝ φ_b/Ψ₁`, and
-        // their derivatives), homogeneous of degree zero in the constraint, so
-        // the unit leaves them unchanged while keeping each density a ratio
-        // of order `|q|` where `φ` and `μ′` both underflow past `|q| ≈ 37.5`.
+        // The constraint in the unit `N = Φ(−|q|)`, as the flexible row program has it (gam#3639). All
+        // that follows are ratios of `Ψ`, `Ξ`, `φ` and `μ′`, which the unit leaves unchanged, and it
+        // keeps each density of order `|q|` where `φ` and `μ′` both underflow, past `|q| ≈ 37.5`.
         let unit = CalibrationUnit::new(marginal.q);
 
-        // Ψ_1, Ψ_2, Ξ_1, Ξ_2 and the per-node CDF derivatives they are built
-        // from. `Φ' = φ`, `Φ'' = −η·φ` over `N`, taken from the same stack the
-        // flex row program uses so the two paths cannot drift.
+        // `Φ' = φ` and `Φ'' = −η·φ` over `N`, from the stack that the flexible row program uses.
         let (mut psi1, mut psi2, mut xi1, mut xi2) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
         for b in 0..m {
             let node = grid.nodes[b];
@@ -804,9 +662,7 @@ pub(crate) fn rigid_empirical_score_zeta_channels(
         let a_m = unit.density(marginal.q) / psi1;
         let a_g = -xi1 / psi1;
 
-        // The row's own observed index and the shared signed-probit stack. `k`
-        // already carries the row weight and the NLL negation, so
-        // `w·σ·L' = −σ·k₁` and `w·L'' = −k₂`.
+        // `k` has the row weight and the negation, so `w·σ·L' = −σ·k₁` and `w·L'' = −k₂`.
         let sigma = 2.0 * y[i] - 1.0;
         let e = a + observed_slope * zeta[i];
         let k = super::gradient_paths::signed_probit_neglog_unary_stack(sigma * e, weights[i]);
@@ -844,7 +700,7 @@ pub(crate) fn rigid_empirical_score_zeta_channels(
         }
     }
 
-    // `U_Qᵀ[b, ·] = Σ_i coeff[i, b]·design.row(i)`, i.e. `Cᵀ·X` per block.
+    // `U_Qᵀ[b, ·] = Σ_i coeff[i, b]·design.row(i)`.
     let node_marginal =
         gam_linalg::faer_ndarray::fast_atb(&node_coeff_marginal.view(), &marginal_design);
     let node_slope =
@@ -861,29 +717,16 @@ pub(crate) fn rigid_empirical_score_zeta_channels(
     Ok(ScoreZetaChannels { direct, node })
 }
 
-// ---------------------------------------------------------------------------
-// Which generated-regressor channel this fit's measure has
-// ---------------------------------------------------------------------------
 
-/// The seam's decision about the Murphy–Topel channel, as a value rather than a
-/// branch buried in the fit driver.
-///
-/// gam#2484 originally read "a non-StandardNormal second-stage measure has no
-/// generated-regressor correction". That is no longer the class: a
-/// `GlobalEmpirical` fit HAS one, with or without a score warp or a link deviation.
-/// What is left without a channel is a short, enumerable list, and this type is
-/// where the list lives — separately testable, so each arm has a witness that does
-/// not need a full fit.
+/// How the correction of gam#2484 gets the sensitivity of the score to `ζ` under the fit's measure. A
+/// value and no branch in the fit, so that each case can be tested without one.
 pub(crate) enum EmpiricalGeneratedRegressorChannel<'a> {
-    /// `StandardNormal`: the closed-form kernel, whose mixed derivative is local
-    /// in the row. Nothing extra to add.
+    /// `StandardNormal`: the mixed derivative of the closed form, local in the row.
     ClosedForm,
-    /// A global-empirical measure with a differentiable build record: the
-    /// direct channel is the empirical kernel's own and the cross-row channel is
-    /// pulled back through this record.
+    /// A global-empirical measure with a differentiable record: the empirical kernel's own derivative,
+    /// and that of the other rows through this record.
     Empirical(&'a EmpiricalZGridBuild),
-    /// No channel. The covariance is withheld and the reason says which shape or
-    /// which property of the data removed it.
+    /// None. The covariance is withheld, and the reason names the measure or the property of the data.
     Unavailable {
         latent_measure: String,
         unavailable_channel: String,

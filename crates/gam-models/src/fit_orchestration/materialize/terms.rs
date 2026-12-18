@@ -17,16 +17,12 @@ pub(crate) fn build_termspec_with_geometry_and_overrides(
     data: &Dataset,
     col_map: &HashMap<String, usize>,
     inference_notes: &mut FitNotes,
-    scale_dimensions: bool,
     smooths: &[SmoothOverride],
     adaptive_resolution: Option<AdaptivePlan<'_>>,
 ) -> Result<TermCollectionSpec, WorkflowError> {
     let terms = gam_terms::smooth_descriptor::apply(terms, smooths)
         .map_err(|reason| WorkflowError::InvalidConfig { reason })?;
     let mut spec = build_termspec(&terms, data, col_map, inference_notes)?;
-    if scale_dimensions {
-        enable_scale_dimensions(&mut spec);
-    }
     // The one place a formula default becomes its pilot: only a route whose
     // resolution loop grows the fit carries a plan, and it starts every basis
     // that loop grows at `gam_terms::smooth::starting_resolution`. Every other

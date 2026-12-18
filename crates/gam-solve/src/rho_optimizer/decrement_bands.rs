@@ -2,7 +2,7 @@
 //! face it is taken on, and the gradient bound it publishes (#2954).
 
 use super::native_coordinate;
-use super::run::{OuterConfig, StationarityBoundSource};
+use super::run::{OuterConfig, StationarityBound, StationarityBoundSource};
 use crate::estimate::outer_eval_capture::{CertificateEvidence, RhoGradientParts};
 use crate::model_types::{CurvatureEvidence, OuterCriterionCertificate};
 use ndarray::{Array1, Array2};
@@ -421,7 +421,7 @@ pub(crate) struct OuterDecrementDecision {
 pub(crate) fn decrement_stationarity_bound(
     projected_grad_norm: f64,
     verdict: &opt::DecrementVerdict,
-) -> Option<(f64, StationarityBoundSource)> {
+) -> Option<StationarityBound> {
     let along_direction = |evidence: &opt::DecrementEvidence| {
         let headroom = evidence.tolerance - evidence.band_lambda_sq;
         if !(headroom > 0.0) {
@@ -432,18 +432,19 @@ pub(crate) fn decrement_stationarity_bound(
             projected_grad_norm
         }
     };
-    match verdict {
-        opt::DecrementVerdict::Certified(evidence) => Some((
+    let (value, source) = match verdict {
+        opt::DecrementVerdict::Certified(evidence) => (
             along_direction(evidence).max(projected_grad_norm),
             StationarityBoundSource::NewtonDecrement,
-        )),
-        opt::DecrementVerdict::DecrementAboveTolerance(evidence) => Some((
+        ),
+        opt::DecrementVerdict::DecrementAboveTolerance(evidence) => (
             along_direction(evidence).min(projected_grad_norm.next_down()),
             StationarityBoundSource::NewtonDecrement,
-        )),
-        opt::DecrementVerdict::NotPositiveDefinite { .. } => None,
-        _ => Some((0.0, StationarityBoundSource::NewtonDecrementUndecided)),
-    }
+        ),
+        opt::DecrementVerdict::NotPositiveDefinite { .. } => return None,
+        _ => (0.0, StationarityBoundSource::NewtonDecrementUndecided),
+    };
+    Some(StationarityBound { value, source })
 }
 
 /// Mark the curvature of a certificate as not checked where the outer Hessian lacks terms the
@@ -454,9 +455,9 @@ pub(crate) fn withhold_unchecked_curvature(
     context: &str,
     evidence: &CertificateEvidence,
     certificate: &mut OuterCriterionCertificate,
-) -> bool {
+) {
     let Some(&missing) = evidence.missing_curvature.get() else {
-        return false;
+        return;
     };
     log::warn!(
         "{context}: the curvature at the optimum was not checked, because the model does not \
@@ -464,5 +465,4 @@ pub(crate) fn withhold_unchecked_curvature(
     );
     certificate.curvature = CurvatureEvidence::Incomplete { missing };
     certificate.curvature_floor = None;
-    true
 }

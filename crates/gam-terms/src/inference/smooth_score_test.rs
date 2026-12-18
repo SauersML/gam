@@ -934,18 +934,18 @@ mod tests {
         Estimated,
     }
 
-    /// A penalized regression with an intercept, an unpenalized linear column
-    /// and a penalized smooth of `x1` (the other terms), and the tested smooth of
-    /// `x2` in columns `4..14`. The tested term carries two penalties, as a
-    /// double-penalty smooth does: a second-difference penalty on its
-    /// coefficients and the projector onto that penalty's null space
-    /// `span{1, k}`, so together they shrink every direction.
+    /// A penalized regression with an intercept, an unpenalized linear column and a penalized
+    /// smooth of `x1` (the other terms), and the tested smooth of `x2` in columns `4..14`. The
+    /// tested term carries two penalties, as a double-penalty smooth does: a second-difference
+    /// penalty on its coefficients and the projector onto that penalty's null space `span{1, k}`,
+    /// so together they shrink every direction.
+    #[derive(Clone)]
     struct Design {
         x: Array2<f64>,
         weights: Array1<f64>,
         penalty: Array2<f64>,
-        wiggle: Array2<f64>,
-        null_space: Array2<f64>,
+        /// Those of the tested term.
+        penalties: Vec<Array2<f64>>,
         term: Range<usize>,
         random_effects: Vec<Range<usize>>,
     }
@@ -968,7 +968,8 @@ mod tests {
             x[[i, 3]] = (2.0 * std::f64::consts::PI * x1[i]).cos();
             for k in 0..m {
                 let t = x2[i];
-                x[[i, 4 + k]] = (std::f64::consts::PI * (k + 1) as f64 * t).cos() + 0.3 * t.powi(k as i32 + 1);
+                let wave = (std::f64::consts::PI * (k + 1) as f64 * t).cos();
+                x[[i, 4 + k]] = wave + 0.3 * t.powi(k as i32 + 1);
             }
         }
         // Center the tested columns so the term is identified apart from the
@@ -977,15 +978,7 @@ mod tests {
             let mean = x.column(k).mean().unwrap();
             x.column_mut(k).mapv_inplace(|v| v - mean);
         }
-        let mut wiggle = Array2::<f64>::zeros((m, m));
-        for r in 0..m - 2 {
-            let d = [1.0, -2.0, 1.0];
-            for a in 0..3 {
-                for b in 0..3 {
-                    wiggle[[r + a, r + b]] += d[a] * d[b];
-                }
-            }
-        }
+        let wiggle = differences(m, &[1.0, -2.0, 1.0]);
         let null_space = {
             let (u, v) = null_space_basis(m);
             Array2::from_shape_fn((m, m), |(a, b)| u[a] * u[b] + v[a] * v[b])
@@ -999,7 +992,21 @@ mod tests {
             }
         }
         let weights = Array1::from_shape_fn(n, |i| 1.0 + (i % 3) as f64);
-        Design { x, weights, penalty, wiggle, null_space, term, random_effects: Vec::new() }
+        let penalties = vec![wiggle, null_space];
+        Design { x, weights, penalty, penalties, term, random_effects: Vec::new() }
+    }
+
+    /// The sum of the squared differences of `m` coefficients, with the weights `row`.
+    fn differences(m: usize, row: &[f64]) -> Array2<f64> {
+        let mut penalty = Array2::<f64>::zeros((m, m));
+        for first in 0..=m - row.len() {
+            for (a, left) in row.iter().enumerate() {
+                for (b, right) in row.iter().enumerate() {
+                    penalty[[first + a, first + b]] += left * right;
+                }
+            }
+        }
+        penalty
     }
 
     /// An orthonormal basis `(constant, centered index)` of the
@@ -1039,32 +1046,84 @@ mod tests {
     }
 
     fn test(design: &Design, fit: &Fit, scale: Scale) -> SmoothTestResult {
-        test_with(design, fit, scale, &[design.wiggle.clone(), design.null_space.clone()])
-            .expect("the score test is defined")
+        try_test(design, fit, scale).expect("the score test is defined")
     }
 
-    fn test_with(
+    fn try_test(
         design: &Design,
         fit: &Fit,
         scale: Scale,
-        structural_penalties: &[Array2<f64>],
     ) -> Result<SmoothTestResult, SmoothScoreTestRefusal> {
         let scale = match scale {
             Scale::Known => ScoreTestScale::Known { covariance_scale: 1.0 },
             Scale::Estimated => fit.working.unpenalized_residual(&fit.working.gradient, &fit.gram)?,
         };
         smooth_score_test(SmoothScoreTestInput {
-            working_moment: fit.working.moment.view(),
-            penalized_hessian: &fit.hessian,
-            weighted_gram: &fit.gram,
             score_gram: &fit.score_gram,
-            coeff_range: design.term.clone(),
-            prior: EffectPrior::Penalties(structural_penalties),
+            prior: EffectPrior::Penalties(&design.penalties),
             random_effects: &design.random_effects,
+            ..input(&fit.working, &fit.hessian, &fit.gram, design.term.clone(), scale)
+        })
+    }
+
+    /// The test of the columns `term` as independent effects.
+    fn input<'a>(
+        working: &'a WorkingModel,
+        hessian: &'a Array2<f64>,
+        gram: &'a Array2<f64>,
+        term: Range<usize>,
+        scale: ScoreTestScale,
+    ) -> SmoothScoreTestInput<'a> {
+        SmoothScoreTestInput {
+            working_moment: working.moment.view(),
+            penalized_hessian: hessian,
+            weighted_gram: gram,
+            score_gram: gram,
+            coeff_range: term,
+            prior: EffectPrior::Independent,
+            random_effects: &[],
             kept_prior: None,
             prior_uncertainty: None,
             scale,
-        })
+        }
+    }
+
+    /// The p-values of `reps` fits whose responses have `effect` beside that of [`null_response`].
+    fn p_values(
+        design: &Design,
+        effect: &Array1<f64>,
+        scale: Scale,
+        reps: usize,
+        rng: &mut StdRng,
+    ) -> Vec<f64> {
+        (0..reps)
+            .map(|_| {
+                let y = null_response(design, rng) + effect;
+                test(design, &fit(design, &y), scale).p_value
+            })
+            .collect()
+    }
+
+    /// How many of `reps` fits with `effect` the test finds at 5 %, with the scale estimated.
+    fn found(design: &Design, effect: &Array1<f64>, reps: usize, rng: &mut StdRng) -> usize {
+        let p_values = p_values(design, effect, Scale::Estimated, reps, rng);
+        p_values.iter().filter(|&&p| p <= 0.05).count()
+    }
+
+    /// The straight line in the tested term, which its second differences do not charge.
+    fn straight_line(design: &Design) -> Array1<f64> {
+        let (_, slope) = null_space_basis(design.term.len());
+        design.x.slice(ndarray::s![.., design.term.clone()]).dot(&slope)
+    }
+
+    /// The p-values differ by at most `p`, the statistics and their degrees of freedom by the share
+    /// `relative`.
+    fn assert_same(what: &str, a: &SmoothTestResult, b: &SmoothTestResult, p: f64, relative: f64) {
+        let close = |a: f64, b: f64| (a - b).abs() <= relative * a;
+        let same = (a.p_value - b.p_value).abs() <= p
+            && close(a.statistic, b.statistic)
+            && close(a.ref_df, b.ref_df);
+        assert!(same, "{what}: {a:?} vs {b:?}");
     }
 
     /// `y = 1 + 2·x1 + ε/√w` with unit dispersion: the other terms' truth is in
@@ -1082,12 +1141,9 @@ mod tests {
     #[test]
     fn the_score_test_is_uniform_under_the_null() {
         let design = design(120);
-        let reps = 2000;
         for scale in [Scale::Known, Scale::Estimated] {
             let mut rng = StdRng::seed_from_u64(0x5c07e);
-            let p_values: Vec<f64> = (0..reps)
-                .map(|_| test(&design, &fit(&design, &null_response(&design, &mut rng)), scale).p_value)
-                .collect();
+            let p_values = p_values(&design, &Array1::zeros(120), scale, 2000, &mut rng);
             assert_uniform(&format!("{scale:?}"), p_values);
         }
     }
@@ -1129,16 +1185,10 @@ mod tests {
         }));
         design.penalty[[2, 2]] = 1e6;
         design.penalty[[3, 3]] = 1e6;
+        let neighbour = &design.x.column(2) * 2.0 + &design.x.column(3) * 1.5;
         for scale in [Scale::Known, Scale::Estimated] {
             let mut rng = StdRng::seed_from_u64(0xc0c);
-            let p_values: Vec<f64> = (0..2000)
-                .map(|_| {
-                    let y = null_response(&design, &mut rng)
-                        + &(&design.x.column(2) * 2.0)
-                        + &(&design.x.column(3) * 1.5);
-                    test(&design, &fit(&design, &y), scale).p_value
-                })
-                .collect();
+            let p_values = p_values(&design, &neighbour, scale, 2000, &mut rng);
             assert_uniform(&format!("correlated neighbour, {scale:?}"), p_values);
         }
     }
@@ -1187,74 +1237,102 @@ mod tests {
 
         let fitted = fit(&design, &draw(&design));
         design.random_effects.clear();
-        let penalties = [design.wiggle.clone(), design.null_space.clone()];
-        let refused = test_with(&design, &fitted, Scale::Known, &penalties);
+        let refused = try_test(&design, &fitted, Scale::Known);
         assert_eq!(refused.unwrap_err(), SmoothScoreTestRefusal::NotIdentified);
     }
 
-    /// A real smooth effect of `x2` is detected.
+    /// A smooth effect of `x2` is found, and so is a straight line, as in a varying coefficient
+    /// `z·x`, which lies in the null space of the first penalty. Inverting the summed penalty
+    /// `(Σ_l S_l/‖S_l‖_F)⁻¹` all but ignores that direction and found the line in 12 of 200 fits.
+    ///
+    /// The last case has a ridge that charges functionals of the curve, and the row of a
+    /// functional need not be the null function it pins down: that of a B-spline charges the mean
+    /// slope through the end coefficients. Here each row is a null function plus one of the
+    /// roughest bends. The ridge still shrinks exactly the null space, but its pseudo-inverse
+    /// points along the rows, and found the line in 62 of 200.
     #[test]
-    fn the_score_test_detects_a_smooth_effect() {
-        let design = design(120);
-        let reps = 200;
-        let mut rng = StdRng::seed_from_u64(0xe77ec7);
-        let mut rejections = 0;
-        for _ in 0..reps {
-            let mut y = null_response(&design, &mut rng);
-            for i in 0..y.len() {
-                y[i] += 0.8 * design.x[[i, 4]];
+    fn the_test_finds_an_effect_also_in_the_null_space() {
+        let plain = design(120);
+        let m = plain.term.len();
+        let (constant, slope) = null_space_basis(m);
+        let (_, bends) = plain.penalties[0].eigh(Side::Lower).expect("the penalty is symmetric");
+        let rows = [
+            &constant + &(&bends.column(m - 1) * 3.0),
+            &slope + &(&bends.column(m - 2) * 3.0),
+        ];
+        let mut functional = plain.clone();
+        functional.penalties[1] =
+            Array2::from_shape_fn((m, m), |(a, b)| rows.iter().map(|row| row[a] * row[b]).sum());
+        let block = &functional.penalties[0] * 20.0 + &functional.penalties[1];
+        let term = plain.term.clone();
+        functional.penalty.slice_mut(ndarray::s![term.clone(), term]).assign(&block);
+        for (what, design, effect, seed) in [
+            ("a wave", &plain, &plain.x.column(4) * 0.8, 0xe77ec7),
+            ("a line", &plain, straight_line(&plain) * 0.6, 0x9a11),
+            ("a line under a functional's ridge", &functional, straight_line(&plain) * 0.6, 0xe4d5),
+        ] {
+            let found = found(design, &effect, 200, &mut StdRng::seed_from_u64(seed));
+            assert!(found >= 180, "{what} is found in {found} of 200 fits");
+        }
+    }
+
+    /// The same curve with the same penalties has the same test, whatever describes them:
+    ///
+    /// * the scale of each penalty, since its component `a_l S_l` has the data's scale `a_l`;
+    /// * the center of the smooth, `X₂ = X₁ + 1·cᵀ`, which the intercept absorbs. Weights and
+    ///   repeated rows center it over different rows;
+    /// * its coefficients, `β = T·γ`. The Euclidean pseudo-inverse of a penalty does not move with
+    ///   them: it took the statistic from 3.39 on 3.28 degrees of freedom to 2.49 on 2.57.
+    ///
+    /// So it is for penalties that split the term, for one that leaves functions free, and for ones
+    /// that share directions, as those of a tensor product do.
+    #[test]
+    fn the_test_does_not_depend_on_how_a_smooth_is_written() {
+        let plain = design(100);
+        let (term, m) = (plain.term.clone(), plain.term.len());
+        let chart = Array2::from_shape_fn((m, m), |(a, b)| match a.cmp(&b) {
+            std::cmp::Ordering::Equal => 1.0 + 0.1 * a as f64,
+            std::cmp::Ordering::Less => 0.4 / (b - a) as f64,
+            std::cmp::Ordering::Greater => 0.0,
+        });
+        let effect = straight_line(&plain) * 0.25 + &plain.x.column(6) * 0.2;
+        let y = null_response(&plain, &mut StdRng::seed_from_u64(0xc4a27)) + &effect;
+        let [bends, null_space] = [0, 1].map(|l| plain.penalties[l].clone());
+        for (what, penalties) in [
+            ("two", vec![bends.clone(), null_space.clone()]),
+            ("the bends alone", vec![bends.clone()]),
+            ("overlapping", vec![bends, differences(m, &[-1.0, 1.0]), null_space]),
+        ] {
+            let first = Design { penalties, ..plain.clone() };
+            let expected = test(&first, &fit(&first, &y), Scale::Estimated);
+            let same = |how: &str, second: &Design, p: f64| {
+                let found = test(second, &fit(second, &y), Scale::Estimated);
+                assert_same(&format!("{what}, {how}"), &expected, &found, p, 10.0 * p);
+            };
+
+            let mut second = first.clone();
+            for (penalty, scale) in second.penalties.iter_mut().zip([37.0, 0.02, 5.0]) {
+                *penalty *= scale;
             }
-            let fitted = fit(&design, &y);
-            rejections += usize::from(test(&design, &fitted, Scale::Estimated).p_value <= 0.05);
-        }
-        assert!(rejections as f64 / reps as f64 >= 0.9, "power {rejections}/{reps}");
-    }
+            same("other scales", &second, 1e-10);
 
-    /// A real effect in the null space of the wiggliness penalty — the term's
-    /// linear part, as in a varying coefficient `z·x` — is detected. This is the
-    /// direction that inverting the summed penalty `(Σ_l S_l/‖S_l‖_F)⁻¹` all but
-    /// ignores: there the smoothest wiggly directions outweigh the null space by
-    /// orders of magnitude, and at this amplitude that kernel rejects 12 of 200
-    /// at 0.05 where this one rejects all 200.
-    #[test]
-    fn the_score_test_detects_an_effect_in_the_penalty_null_space() {
-        let design = design(120);
-        let (_, slope) = null_space_basis(design.term.len());
-        let effect = design.x.slice(ndarray::s![.., design.term.clone()]).dot(&slope);
-        let reps = 200;
-        let mut rng = StdRng::seed_from_u64(0x9a11);
-        let mut rejections = 0;
-        for _ in 0..reps {
-            let y = null_response(&design, &mut rng) + &(&effect * 0.6);
-            let fitted = fit(&design, &y);
-            rejections += usize::from(test(&design, &fitted, Scale::Estimated).p_value <= 0.05);
-        }
-        assert!(rejections as f64 / reps as f64 >= 0.9, "power {rejections}/{reps}");
-    }
+            let mut second = first.clone();
+            let shifts = [0.3, -0.2, 0.15, 0.05, -0.4, 0.1, 0.25, -0.05, 0.2, -0.3];
+            for (k, shift) in term.clone().zip(shifts) {
+                second.x.column_mut(k).mapv_inplace(|v| v + shift);
+            }
+            same("another center", &second, 1e-9);
 
-    /// Rescaling any one structural penalty rescales its data scale `a_l`
-    /// inversely, so its component `a_l S_l` and therefore neither the p-value nor the reported statistic
-    /// moves, whatever scale each penalty was built at.
-    #[test]
-    fn the_test_does_not_depend_on_the_penalty_scales() {
-        let design = design(80);
-        let mut rng = StdRng::seed_from_u64(7);
-        let mut y = null_response(&design, &mut rng);
-        for i in 0..y.len() {
-            y[i] += 0.2 * design.x[[i, 6]];
+            let mut second = first.clone();
+            let congruent = |penalty: &Array2<f64>| chart.t().dot(&penalty.dot(&chart));
+            let block = ndarray::s![term.clone(), term.clone()];
+            let moved = congruent(&first.penalty.slice(block).to_owned());
+            second.penalty.slice_mut(block).assign(&moved);
+            second.penalties = first.penalties.iter().map(congruent).collect();
+            let columns = first.x.slice(ndarray::s![.., term.clone()]).dot(&chart);
+            second.x.slice_mut(ndarray::s![.., term.clone()]).assign(&columns);
+            same("other coefficients", &second, 1e-9);
         }
-        let fitted = fit(&design, &y);
-        let base = test(&design, &fitted, Scale::Estimated);
-        let scaled = test_with(
-            &design,
-            &fitted,
-            Scale::Estimated,
-            &[&design.wiggle * 37.0, &design.null_space * 0.02],
-        )
-        .expect("the score test is defined");
-        assert!((base.p_value - scaled.p_value).abs() <= 1e-10, "{base:?} vs {scaled:?}");
-        assert!((base.statistic - scaled.statistic).abs() <= 1e-9 * base.statistic, "{base:?} vs {scaled:?}");
-        assert!((base.ref_df - scaled.ref_df).abs() <= 1e-9 * base.ref_df, "{base:?} vs {scaled:?}");
     }
 
     /// A column with next to no data puts its penalty on a data scale ten decades under the other
@@ -1274,13 +1352,14 @@ mod tests {
         let y = null_response(&full, &mut rng) + &(&full.x.column(6) * 0.2);
         let charges: [fn(usize) -> f64; 2] =
             [|k| [0.0, 1e-7].get(k).copied().unwrap_or(1.0), |k| f64::from(k == 0)];
-        let [a, b] = [&full, &short].map(|design| {
-            let penalties =
-                charges.map(|charge| Array2::from_diag(&Array1::from_shape_fn(design.term.len(), charge)));
-            test_with(design, &fit(design, &y), Scale::Known, &penalties).expect("the score test is defined")
+        let [a, b] = [full, short].map(|mut design| {
+            let size = design.term.len();
+            design.penalties = charges
+                .map(|charge| Array2::from_diag(&Array1::from_shape_fn(size, charge)))
+                .to_vec();
+            test(&design, &fit(&design, &y), Scale::Known)
         });
-        assert!((a.p_value - b.p_value).abs() <= 1e-9, "{a:?} vs {b:?}");
-        assert!((a.statistic - b.statistic).abs() <= 1e-8 * a.statistic, "{a:?} vs {b:?}");
+        assert_same("without the empty column", &a, &b, 1e-9, 1e-8);
         assert_eq!(a.ref_df, b.ref_df);
     }
 
@@ -1299,170 +1378,11 @@ mod tests {
         apart.x.column_mut(3).assign(&tested);
         let mut rng = StdRng::seed_from_u64(0xc011);
         let y = null_response(&apart, &mut rng) + &(&apart.x.column(6) * 0.2);
-        let [a, b] = [&nearly_equal, &apart].map(|design| test(design, &fit(design, &y), Scale::Known));
+        let [a, b] =
+            [&nearly_equal, &apart].map(|design| test(design, &fit(design, &y), Scale::Known));
         assert_eq!(b.ref_df, (apart.term.len() - 1) as f64);
         assert_eq!(a.ref_df, b.ref_df);
-        assert!((a.p_value - b.p_value).abs() <= 1e-6, "{a:?} vs {b:?}");
-        assert!((a.statistic - b.statistic).abs() <= 1e-6 * a.statistic, "{a:?} vs {b:?}");
-    }
-
-    /// Two centerings of one smooth are one model: `X₂ = X₁ + 1·cᵀ` on the term
-    /// columns, with the intercept absorbing the constant. The weighted fit's
-    /// residual is orthogonal to the intercept in the weighted metric, so the
-    /// score moves by nothing and the test is the same in both gauges. This is
-    /// the frequency-weights versus duplicated-rows case, where the sum-to-zero
-    /// constraint is taken over different row multisets.
-    #[test]
-    fn the_test_does_not_depend_on_the_smooth_centering() {
-        let first = design(90);
-        let mut second = design(90);
-        let c = [0.3, -0.2, 0.15, 0.05, -0.4, 0.1, 0.25, -0.05, 0.2, -0.3];
-        for (k, shift) in second.term.clone().zip(c) {
-            second.x.column_mut(k).mapv_inplace(|v| v + shift);
-        }
-        let mut rng = StdRng::seed_from_u64(11);
-        let mut y = null_response(&first, &mut rng);
-        for i in 0..y.len() {
-            y[i] += 0.3 * first.x[[i, 5]];
-        }
-        let a = test(&first, &fit(&first, &y), Scale::Estimated);
-        let b = test(&second, &fit(&second, &y), Scale::Estimated);
-        assert!((a.p_value - b.p_value).abs() <= 1e-9, "{a:?} vs {b:?}");
-        assert!((a.statistic - b.statistic).abs() <= 1e-8 * a.statistic, "{a:?} vs {b:?}");
-    }
-
-    /// The same smooth in a second coefficient chart, `β = T·γ`: term columns
-    /// `X·T` and every penalty `TᵀST`.
-    fn in_chart(source: &Design, chart: &Array2<f64>) -> Design {
-        let mut moved = design(source.x.nrows());
-        let term = source.term.clone();
-        let columns = source.x.slice(ndarray::s![.., term.clone()]).dot(chart);
-        moved.x.slice_mut(ndarray::s![.., term.clone()]).assign(&columns);
-        let congruent = |penalty: &Array2<f64>| chart.t().dot(&penalty.dot(chart));
-        moved.wiggle = congruent(&source.wiggle);
-        moved.null_space = congruent(&source.null_space);
-        let block = &(&moved.wiggle * 20.0) + &moved.null_space;
-        moved.penalty.slice_mut(ndarray::s![term.clone(), term]).assign(&block);
-        moved
-    }
-
-    /// A coefficient chart is not a property of the smooth: `β = T·γ` fits
-    /// the same curve with the same penalty, so the test must return the same
-    /// p-value and statistic. The Euclidean pseudo-inverse `S_l⁺` does not
-    /// transform with the chart once the penalty ranges are not orthogonal in
-    /// it; on this chart it moved the statistic from 3.39 on 3.28 reference df
-    /// to 2.49 on 2.57. The components of a penalty that separates the block do
-    /// transform with it.
-    #[test]
-    fn the_test_does_not_depend_on_the_coefficient_chart() {
-        let first = design(100);
-        let m = first.term.len();
-        let chart = Array2::from_shape_fn((m, m), |(a, b)| match a.cmp(&b) {
-            std::cmp::Ordering::Equal => 1.0 + 0.1 * a as f64,
-            std::cmp::Ordering::Less => 0.4 / (b - a) as f64,
-            std::cmp::Ordering::Greater => 0.0,
-        });
-        let second = in_chart(&first, &chart);
-        let (_, slope) = null_space_basis(m);
-        let linear = first.x.slice(ndarray::s![.., first.term.clone()]).dot(&slope);
-        let mut rng = StdRng::seed_from_u64(0xc4a27);
-        let mut y = null_response(&first, &mut rng);
-        for i in 0..y.len() {
-            y[i] += 0.25 * linear[i] + 0.2 * first.x[[i, 6]];
-        }
-        let a = test(&first, &fit(&first, &y), Scale::Estimated);
-        let b = test(&second, &fit(&second, &y), Scale::Estimated);
-        assert!((a.p_value - b.p_value).abs() <= 1e-9, "{a:?} vs {b:?}");
-        assert!((a.statistic - b.statistic).abs() <= 1e-8 * a.statistic, "{a:?} vs {b:?}");
-        // Without the second penalty the component of the free directions has to move with it.
-        let free = |design: &Design| {
-            test_with(design, &fit(design, &y), Scale::Estimated, &[design.wiggle.clone()])
-                .expect("a test")
-                .p_value
-        };
-        assert!((free(&first) - free(&second)).abs() <= 1e-9, "{} vs {}", free(&first), free(&second));
-    }
-
-    /// Penalties that share directions, as a tensor product's marginal
-    /// penalties do, admit no exact split into independent components, and
-    /// the test must still not depend on the chart. Here a first-difference
-    /// penalty overlaps the second-difference one on every wiggly direction.
-    /// The Euclidean pseudo-inverse of each penalty does not transform with
-    /// the chart; each penalty's share of the data-scaled prior covariance
-    /// does.
-    #[test]
-    fn overlapping_penalties_do_not_depend_on_the_coefficient_chart() {
-        let first = design(100);
-        let m = first.term.len();
-        let mut slope_penalty = Array2::<f64>::zeros((m, m));
-        for r in 0..m - 1 {
-            let d = [-1.0, 1.0];
-            for a in 0..2 {
-                for b in 0..2 {
-                    slope_penalty[[r + a, r + b]] += d[a] * d[b];
-                }
-            }
-        }
-        let chart = Array2::from_shape_fn((m, m), |(a, b)| match a.cmp(&b) {
-            std::cmp::Ordering::Equal => 1.0 + 0.1 * a as f64,
-            std::cmp::Ordering::Less => 0.4 / (b - a) as f64,
-            std::cmp::Ordering::Greater => 0.0,
-        });
-        let second = in_chart(&first, &chart);
-        let moved_slope_penalty = chart.t().dot(&slope_penalty.dot(&chart));
-        let mut rng = StdRng::seed_from_u64(0x0e71a9);
-        let mut y = null_response(&first, &mut rng);
-        for i in 0..y.len() {
-            y[i] += 0.2 * first.x[[i, 6]] - 0.15 * first.x[[i, 9]];
-        }
-        let a = test_with(
-            &first,
-            &fit(&first, &y),
-            Scale::Estimated,
-            &[first.wiggle.clone(), slope_penalty, first.null_space.clone()],
-        )
-        .expect("the score test is defined");
-        let b = test_with(
-            &second,
-            &fit(&second, &y),
-            Scale::Estimated,
-            &[second.wiggle.clone(), moved_slope_penalty, second.null_space.clone()],
-        )
-        .expect("the score test is defined");
-        assert!((a.p_value - b.p_value).abs() <= 1e-9, "{a:?} vs {b:?}");
-        assert!((a.statistic - b.statistic).abs() <= 1e-8 * a.statistic, "{a:?} vs {b:?}");
-        assert!((a.ref_df - b.ref_df).abs() <= 1e-8 * a.ref_df, "{a:?} vs {b:?}");
-    }
-
-    /// A null-space ridge charges functionals of the curve, and the row of a
-    /// functional need not be the null function it pins down: the B-spline
-    /// ridge charges the mean slope through the end coefficients. Here each row
-    /// is a null function plus one of the roughest wiggly directions. The ridge
-    /// still shrinks exactly the wiggliness null space, so the null-space
-    /// component still covaries along the null functions, and the linear effect
-    /// below is found. Its pseudo-inverse instead points along the rows, mostly
-    /// wiggly, and found the effect in 62 of 200 fits at 0.05.
-    #[test]
-    fn a_ridge_along_a_functional_still_tests_the_null_space() {
-        let mut design = design(120);
-        let m = design.term.len();
-        let (constant, slope) = null_space_basis(m);
-        let (_, wiggly) = design.wiggle.eigh(faer::Side::Lower).expect("the wiggliness penalty is symmetric");
-        let rows = [&constant + &(&wiggly.column(m - 1) * 3.0), &slope + &(&wiggly.column(m - 2) * 3.0)];
-        design.null_space = Array2::from_shape_fn((m, m), |(a, b)| rows.iter().map(|row| row[a] * row[b]).sum());
-        let block = &(&design.wiggle * 20.0) + &design.null_space;
-        let term = design.term.clone();
-        design.penalty.slice_mut(ndarray::s![term.clone(), term]).assign(&block);
-        let effect = design.x.slice(ndarray::s![.., design.term.clone()]).dot(&slope);
-        let reps = 200;
-        let mut rng = StdRng::seed_from_u64(0xe4d5);
-        let mut rejections = 0;
-        for _ in 0..reps {
-            let y = null_response(&design, &mut rng) + &(&effect * 0.6);
-            let fitted = fit(&design, &y);
-            rejections += usize::from(test(&design, &fitted, Scale::Estimated).p_value <= 0.05);
-        }
-        assert!(rejections as f64 / reps as f64 >= 0.9, "power {rejections}/{reps}");
+        assert_same("beside either pair", &a, &b, 1e-6, 1e-6);
     }
 
     /// Without the null-space penalty, or without any, the directions that no penalty shrinks are
@@ -1471,27 +1391,21 @@ mod tests {
     #[test]
     fn directions_no_penalty_shrinks_are_part_of_the_test() {
         let mut design = design(120);
+        let line = straight_line(&design) * 0.6;
         let term = design.term.clone();
-        let (_, slope) = null_space_basis(term.len());
-        let effect = design.x.slice(ndarray::s![.., term.clone()]).dot(&slope);
-        for penalties in [vec![design.wiggle.clone()], Vec::new()] {
-            let count = penalties.len();
-            let block = penalties.iter().fold(Array2::<f64>::zeros((term.len(), term.len())), |sum, s| sum + s * 20.0);
+        for count in [1, 0] {
+            design.penalties.truncate(count);
+            let block = design
+                .penalties
+                .iter()
+                .fold(Array2::<f64>::zeros((term.len(), term.len())), |sum, s| sum + s * 20.0);
             design.penalty.slice_mut(ndarray::s![term.clone(), term.clone()]).assign(&block);
             let mut rng = StdRng::seed_from_u64(3);
-            let mut p_values = |size: f64, reps: usize| -> Vec<f64> {
-                (0..reps)
-                    .map(|_| {
-                        let y = null_response(&design, &mut rng) + &(&effect * size);
-                        test_with(&design, &fit(&design, &y), Scale::Estimated, &penalties)
-                            .expect("a test")
-                            .p_value
-                    })
-                    .collect()
-            };
-            assert_uniform(&format!("{count} penalties"), p_values(0.0, 2000));
-            let found = p_values(0.6, 200).iter().filter(|&&p| p <= 0.05).count();
-            assert!(found >= 160, "{count} penalties: a straight line is found in {found} of 200 fits");
+            let nothing = Array1::zeros(120);
+            let p_values = p_values(&design, &nothing, Scale::Estimated, 2000, &mut rng);
+            assert_uniform(&format!("{count} penalties"), p_values);
+            let found = found(&design, &line, 200, &mut rng);
+            assert!(found >= 160, "{count} penalties: a line is found in {found} of 200 fits");
         }
     }
 
@@ -1511,12 +1425,7 @@ mod tests {
             fitted.gram[[k, k]] -= shift;
             fitted.score_gram[[k, k]] -= shift;
         }
-        let refused = test_with(
-            &design,
-            &fitted,
-            Scale::Known,
-            &[design.wiggle.clone(), design.null_space.clone()],
-        );
+        let refused = try_test(&design, &fitted, Scale::Known);
         assert_eq!(refused.unwrap_err(), SmoothScoreTestRefusal::IndefiniteCurvature);
     }
 
@@ -1532,32 +1441,25 @@ mod tests {
         let elsewhere = Array1::from_shape_fn(design.x.ncols(), |j| 0.1 * j as f64 - 0.4);
         let moved = Fit { working: working_at(&design, &y, &elsewhere), ..fitted };
         let moved = test(&design, &moved, Scale::Estimated);
-        assert!((base.p_value - moved.p_value).abs() <= 1e-8, "{base:?} vs {moved:?}");
-        assert!((base.statistic - moved.statistic).abs() <= 1e-7 * base.statistic, "{base:?} vs {moved:?}");
+        assert_same("at other coefficients", &base, &moved, 1e-8, 1e-7);
     }
 
     /// The test of columns `term` of `x` as independent effects, with unit
     /// weights and an estimated scale.
-    fn independent_effects(x: &Array2<f64>, y: &Array1<f64>, term: Range<usize>) -> SmoothTestResult {
+    fn independent_effects(
+        x: &Array2<f64>,
+        y: &Array1<f64>,
+        term: Range<usize>,
+    ) -> SmoothTestResult {
         let ones = Array1::ones(x.nrows());
         let design = DesignMatrix::Dense(DenseDesignMatrix::from(x.clone()));
         let zero = Array1::zeros(x.nrows());
         let working = WorkingModel::new(&design, zero.view(), ones.view(), ones.view(), y.view())
             .expect("the model is finite");
         let gram = x.t().dot(x);
-        smooth_score_test(SmoothScoreTestInput {
-            working_moment: working.moment.view(),
-            penalized_hessian: &gram,
-            weighted_gram: &gram,
-            score_gram: &gram,
-            coeff_range: term,
-            prior: EffectPrior::Independent,
-            random_effects: &[],
-            kept_prior: None,
-            prior_uncertainty: None,
-            scale: working.unpenalized_residual(&working.gradient, &gram).expect("the residual is resolved"),
-        })
-        .expect("the test is defined")
+        let scale = working.unpenalized_residual(&working.gradient, &gram);
+        let scale = scale.expect("the residual is resolved");
+        smooth_score_test(input(&working, &gram, &gram, term, scale)).expect("the test is defined")
     }
 
     #[test]
@@ -1667,17 +1569,12 @@ mod tests {
             hessian[[level, level]] += ridge;
         }
         let test = |prior_uncertainty: Option<&PriorUncertainty>| {
+            let scale = working.unpenalized_residual(&working.gradient, &gram);
+            let scale = scale.expect("the residual is resolved");
             smooth_score_test(SmoothScoreTestInput {
-                working_moment: working.moment.view(),
-                penalized_hessian: &hessian,
-                weighted_gram: &gram,
-                score_gram: &gram,
-                coeff_range: groups + 1..groups + 2,
-                prior: EffectPrior::Independent,
                 random_effects: &[1..groups + 1],
-                kept_prior: None,
                 prior_uncertainty,
-                scale: working.unpenalized_residual(&working.gradient, &gram).expect("the residual is resolved"),
+                ..input(&working, &hessian, &gram, groups + 1..groups + 2, scale)
             })
             .expect("the test is defined")
         };
@@ -1771,15 +1668,9 @@ mod tests {
     /// holds at any `n`: 10.1%, 5.0% and 0.95% at 0.10, 0.05 and 0.01.
     #[test]
     fn the_estimated_scale_is_calibrated_at_small_n() {
-        let design = small_n_design();
-        let reps = 8000;
         let mut rng = StdRng::seed_from_u64(0x3832);
-        let p_values: Vec<f64> = (0..reps)
-            .map(|_| {
-                test(&design, &fit(&design, &null_response(&design, &mut rng)), Scale::Estimated)
-                    .p_value
-            })
-            .collect();
+        let nothing = Array1::zeros(32);
+        let p_values = p_values(&small_n_design(), &nothing, Scale::Estimated, 8000, &mut rng);
         assert_uniform("estimated scale, n = 32", p_values);
     }
 
@@ -1803,25 +1694,15 @@ mod tests {
     #[test]
     fn the_estimated_scale_keeps_its_power_at_small_n() {
         let design = small_n_design();
-        let reps = 400;
-        let level = 0.05;
-        let mcse = (level * (1.0 - level) / reps as f64).sqrt();
-        let effect = design.x.column(4).to_owned();
-        let mut previous = 0.0;
+        let mut previous = 0;
         for amplitude in [1.0, 2.0, 4.0] {
-            let mut rng = StdRng::seed_from_u64(0x3832_0001);
-            let rejections = (0..reps)
-                .filter(|_| {
-                    let y = null_response(&design, &mut rng) + &(&effect * amplitude);
-                    test(&design, &fit(&design, &y), Scale::Estimated).p_value <= level
-                })
-                .count();
-            let power = rejections as f64 / reps as f64;
-            assert!(power > level + 3.0 * mcse, "power {power} at amplitude {amplitude}");
-            assert!(power >= previous, "power fell to {power} from {previous} at amplitude {amplitude}");
-            previous = power;
+            let effect = &design.x.column(4) * amplitude;
+            let found = found(&design, &effect, 400, &mut StdRng::seed_from_u64(0x3832_0001));
+            assert!(found > 33, "{found} of 400 at amplitude {amplitude}");
+            assert!(found >= previous, "from {previous} to {found} at amplitude {amplitude}");
+            previous = found;
         }
-        assert!(previous >= 0.9, "power {previous} at the largest amplitude");
+        assert!(previous >= 360, "{previous} of 400 at the largest amplitude");
     }
 
     /// A row of weight zero is an absent row: it adds nothing to `D′` and no
@@ -1834,11 +1715,7 @@ mod tests {
         let trimmed = Design {
             x: padded.x.slice(ndarray::s![..32, ..]).to_owned(),
             weights: padded.weights.slice(ndarray::s![..32]).to_owned(),
-            penalty: padded.penalty.clone(),
-            wiggle: padded.wiggle.clone(),
-            null_space: padded.null_space.clone(),
-            term: padded.term.clone(),
-            random_effects: Vec::new(),
+            ..padded.clone()
         };
         let mut rng = StdRng::seed_from_u64(0x3832_0002);
         let mut y = null_response(&padded, &mut rng);
@@ -1847,9 +1724,9 @@ mod tests {
         let with_row = fit(&padded, &y);
         let without_row = fit(&trimmed, &y.slice(ndarray::s![..32]).to_owned());
         assert_eq!(with_row.working.rows, 32);
-        let p_with = test(&padded, &with_row, Scale::Estimated).p_value;
-        let p_without = test(&trimmed, &without_row, Scale::Estimated).p_value;
-        assert!((p_with - p_without).abs() <= 1e-10, "p {p_with} with the row, {p_without} without");
+        let with_row = test(&padded, &with_row, Scale::Estimated);
+        let without_row = test(&trimmed, &without_row, Scale::Estimated);
+        assert_same("without the row", &with_row, &without_row, 1e-10, 1e-8);
     }
 
     /// Forty rows with an intercept, a slope and a smooth of 26 cosines. The first cosine is free, and
@@ -1908,17 +1785,10 @@ mod tests {
             [None, kept.as_ref()].map(|kept| {
                 let prior = kept.map(|kept| (kept, &beta));
                 let scale = working.residual_beside(&working.gradient, &self.gram, prior);
+                let scale = scale.expect("the residual is resolved");
                 smooth_score_test(SmoothScoreTestInput {
-                    working_moment: working.moment.view(),
-                    penalized_hessian: &self.hessian,
-                    weighted_gram: &self.gram,
-                    score_gram: &self.gram,
-                    coeff_range: 1..2,
-                    prior: EffectPrior::Independent,
-                    random_effects: &[],
                     kept_prior: kept,
-                    prior_uncertainty: None,
-                    scale: scale.expect("the residual is resolved"),
+                    ..input(&working, &self.hessian, &self.gram, 1..2, scale)
                 })
                 .expect("the slope is testable")
                 .p_value

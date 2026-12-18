@@ -1,7 +1,3 @@
-// Real concern-organized submodule of the gamlss family stack.
-// Cross-module items are re-exported flat through the parent (`gamlss.rs`),
-// so `use super::*;` makes the sibling-concern symbols this module references
-// resolve through the parent namespace.
 use super::*;
 use gam_math::special::scaled_positive_product_quotient;
 
@@ -103,29 +99,6 @@ impl From<crate::block_layout::block_count::BlockCountMismatch> for GamlssError 
             reason: err.message(),
         }
     }
-}
-
-pub(crate) const GAMLSS_PROJECTED_TRACE_TARGET_BYTES: usize = 32 * 1024 * 1024;
-
-pub(crate) const GAMLSS_PROJECTED_TRACE_MIN_CHUNK_ROWS: usize = 64;
-
-pub(crate) const GAMLSS_PROJECTED_TRACE_MAX_CHUNK_ROWS: usize = 8192;
-
-pub(crate) fn gamlss_projected_trace_chunk_rows(
-    rank: usize,
-    projected_channel_count: usize,
-    gram_column_count: usize,
-) -> usize {
-    let per_row_values = rank
-        .saturating_mul(projected_channel_count.max(1))
-        .saturating_add(gram_column_count.max(1))
-        .max(1);
-    let per_row_bytes = per_row_values.saturating_mul(std::mem::size_of::<f64>());
-    let rows = GAMLSS_PROJECTED_TRACE_TARGET_BYTES / per_row_bytes.max(1);
-    rows.clamp(
-        GAMLSS_PROJECTED_TRACE_MIN_CHUNK_ROWS,
-        GAMLSS_PROJECTED_TRACE_MAX_CHUNK_ROWS,
-    )
 }
 
 pub(crate) fn exact_design_row_chunks(
@@ -312,4 +285,40 @@ pub(crate) fn gaussian_diagonal_row_kernel(
         inv_sigma,
         kappa,
     })
+}
+
+/// Every row at the location `location(i)`, in row order. Of several rows that fail, the first is
+/// reported, whatever the number of threads.
+pub(crate) fn gaussian_diagonal_rows(
+    y: &Array1<f64>,
+    location: impl Fn(usize) -> f64 + Sync,
+    eta_log_sigma: &Array1<f64>,
+    weights: &Array1<f64>,
+    sigma_floor: f64,
+) -> Result<Vec<GaussianDiagonalRowKernel>, String> {
+    let ln2pi = (2.0 * std::f64::consts::PI).ln();
+    let rows: Vec<Result<GaussianDiagonalRowKernel, String>> = (0..y.len())
+        .into_par_iter()
+        .map(|i| {
+            let (eta, weight) = (eta_log_sigma[i], weights[i]);
+            gaussian_diagonal_row_kernel(i, y[i], location(i), eta, weight, sigma_floor, ln2pi)
+        })
+        .collect();
+    rows.into_iter().collect()
+}
+
+/// The log-likelihood of `rows`, summed in row order.
+pub(crate) fn gaussian_rows_log_likelihood(
+    rows: &[GaussianDiagonalRowKernel],
+    eta_log_sigma: &Array1<f64>,
+) -> Result<f64, String> {
+    let mut sum = 0.0;
+    for (i, row) in rows.iter().enumerate() {
+        sum += row.log_likelihood;
+        if !sum.is_finite() {
+            let quantity = "Gaussian cumulative log likelihood";
+            return Err(GamlssError::row_geometry_unrepresentable(i, quantity, eta_log_sigma[i], sum));
+        }
+    }
+    Ok(sum)
 }

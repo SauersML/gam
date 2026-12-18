@@ -321,7 +321,6 @@ impl<'a> SurvivalModel<'a, '_> {
             self.data,
             col_map,
             notes,
-            self.config.scale_dimensions,
             &self.config.smooths,
             None,
         )
@@ -805,31 +804,11 @@ impl<'a> SurvivalModel<'a, '_> {
         let stack = self.time_stack(&self.rows.exit, &time_build, None, Some(loading))?;
         let time_block =
             stack.time_block(Some(Array1::from_elem(stack.time_design_exit.ncols(), 1e-4)));
-        let data = self.data.values.view();
         let derivative_guard = self.derivative_guard();
-        let options = blockwise_fit_options(config);
-        let frailty = config.frailty.clone();
-        if self.mode == SurvivalLikelihoodMode::LatentBinary {
-            let request = LatentBinaryFitRequest {
-                data,
-                spec: LatentBinaryTermSpec {
-                    age_entry: self.rows.entry,
-                    age_exit: self.rows.exit,
-                    event_target: self.rows.codes,
-                    weights: self.rows.weights,
-                    derivative_guard,
-                    time_block,
-                    unloaded_mass_entry: stack.unloaded_mass_entry,
-                    unloaded_mass_exit: stack.unloaded_mass_exit,
-                    meanspec,
-                    mean_offset,
-                    baseline_config: self.baseline,
-                },
-                frailty,
-                options,
-            };
-            return Ok((FitRequest::LatentBinary(request), saved));
-        }
+        let response = match self.mode {
+            SurvivalLikelihoodMode::LatentBinary => LatentResponse::EventByExit,
+            _ => LatentResponse::EventTime,
+        };
         // An interval's right end reads the same basis, on the knots the left end
         // chose, so its exit row is the time design at `R`.
         let right_stack = match self.rows.right.as_ref() {
@@ -854,8 +833,9 @@ impl<'a> SurvivalModel<'a, '_> {
             None => (None, None, Array1::zeros(0)),
         };
         let request = LatentSurvivalFitRequest {
-            data,
+            data: self.data.values.view(),
             spec: LatentSurvivalTermSpec {
+                response,
                 age_entry: self.rows.entry,
                 age_exit: self.rows.exit,
                 event_target,
@@ -873,8 +853,8 @@ impl<'a> SurvivalModel<'a, '_> {
                 mean_offset,
                 baseline_config: self.baseline,
             },
-            frailty,
-            options,
+            frailty: config.frailty.clone(),
+            options: blockwise_fit_options(config),
         };
         Ok((FitRequest::LatentSurvival(request), saved))
     }

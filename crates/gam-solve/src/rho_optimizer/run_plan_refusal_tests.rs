@@ -115,7 +115,7 @@ fn a_solver_that_fails_says_what_its_last_evaluation_said_1561() {
 #[test]
 fn a_stalled_inner_solve_names_the_penalty_that_would_hold_it_2695() {
     let ended = |termination_reason: JointNewtonTerminalReason| {
-        unsolved(Some(InnerConvergenceTerminalState::JointNewton {
+        unsolved(Some(InnerConvergenceTerminalState {
             cycle: 51,
             stationarity_residual: 7.443,
             residual_tol: 2.791e-3,

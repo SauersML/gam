@@ -21,7 +21,7 @@
 
 use gam_terms::basis::BasisOptions;
 
-use crate::custom_family::{AdditiveBlockJacobian, BlockWorkingSet, BlockwiseFitOptions, ConstraintSet, CustomFamily, CustomFamilyBlockPsiDerivative, CustomFamilyError, CustomFamilyJointDesignChannel, CustomFamilyJointDesignPairContribution, CustomFamilyJointHyperModeSelection, CustomFamilyJointPsiOperator, ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, FamilyEvaluation, JointPoint, ParameterBlockSpec, ParameterBlockState, PsiDesignMap, evaluate_custom_family_joint_hyper, fit_custom_family, fit_custom_family_fixed_log_lambdas_from_owned_mode, resolve_custom_family_x_psi_map, resolve_custom_family_x_psi_psi_map};
+use crate::custom_family::{AdditiveBlockJacobian, BlockWorkingSet, BlockwiseFitOptions, CustomFamily, CustomFamilyBlockPsiDerivative, CustomFamilyError, CustomFamilyJointDesignChannel, CustomFamilyJointDesignPairContribution, CustomFamilyJointHyperModeSelection, CustomFamilyJointPsiOperator, ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, FamilyEvaluation, JointPoint, ParameterBlockSpec, ParameterBlockState, PsiDesignMap, evaluate_custom_family_joint_hyper, fit_custom_family, fit_custom_family_fixed_log_lambdas_from_owned_mode, resolve_custom_family_x_psi_map, resolve_custom_family_x_psi_psi_map};
 use gam_problem::{ExactNewtonJointPsiSecondOrderTerms, ExactNewtonJointPsiWorkspace};
 
 use crate::model_types::UnifiedFitResult;
@@ -49,7 +49,7 @@ use crate::spatial_psi_bridge::build_block_spatial_psi_derivatives;
 // `split_wiggle_penalty_orders`) are imported inside that block instead, so they
 // are not flagged unused in a non-test `--lib` build; downstream consumers import
 // from `families::wiggle` directly.
-use crate::wiggle::{CentredWarp, SelectedWiggleBasis, WiggleBlockConfig, monotone_wiggle_basis_with_derivative_order, monotone_wiggle_nonnegative_constraints, project_monotone_wiggle_beta_nonnegative, select_centred_warp_from_seed, select_wiggle_basis_from_seed, validate_monotone_wiggle_beta_nonnegative};
+use crate::wiggle::{CentredWarp, SelectedWiggleBasis, WiggleBlockConfig, monotone_wiggle_basis_with_derivative_order, monotone_wiggle_nonnegative_system, onto_monotone_wiggle_cone, select_centred_warp_from_seed, select_wiggle_basis_from_seed};
 
 
 use gam_linalg::matrix::SymmetricMatrix;
@@ -63,11 +63,11 @@ use crate::probability::{normal_logcdf, normal_logsf, standard_normal_quantile};
 use crate::fit_orchestration::drivers::{
     SpatialFitProvenance,
     freeze_term_collection_from_design, optimize_spatial_length_scale_exact_joint_typed,
-    spatial_dims_per_term, spatial_length_scale_term_indices,
+    spatial_length_scale_term_indices,
 };
 use gam_terms::smooth::{
-    SpatialLengthScaleOptimizationOptions, SpatialLogKappaCoords, TermCollectionDesign,
-    TermCollectionSpec,
+    SpatialLengthScaleOptimizationOptions, SpatialLogKappaCoords, SpatialSearchBox,
+    TermCollectionDesign, TermCollectionSpec,
 };
 use gam_terms::smooth::build_term_collection_design;
 

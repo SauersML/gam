@@ -58,16 +58,7 @@ impl OuterThetaLayout {
         theta: &Array1<f64>,
         context: &str,
     ) -> Result<(), ObjectiveEvalError> {
-        if theta.len() != self.n_params {
-            return Err(ObjectiveEvalError::fatal(format!(
-                "{context}: outer theta length mismatch: got {}, expected {} (rho_dim={}, psi_dim={})",
-                theta.len(),
-                self.n_params,
-                self.rho_dim(),
-                self.psi_dim
-            )));
-        }
-        Ok::<(), _>(())
+        self.validate_shape(theta.shape(), "theta", context)
     }
 
     pub(crate) fn validate_gradient_len(
@@ -75,16 +66,7 @@ impl OuterThetaLayout {
         gradient: &Array1<f64>,
         context: &str,
     ) -> Result<(), ObjectiveEvalError> {
-        if gradient.len() != self.n_params {
-            return Err(ObjectiveEvalError::fatal(format!(
-                "{context}: outer gradient length mismatch: got {}, expected {} (rho_dim={}, psi_dim={})",
-                gradient.len(),
-                self.n_params,
-                self.rho_dim(),
-                self.psi_dim
-            )));
-        }
-        Ok::<(), _>(())
+        self.validate_shape(gradient.shape(), "gradient", context)
     }
 
     pub(crate) fn validate_hessian_shape(
@@ -92,18 +74,26 @@ impl OuterThetaLayout {
         hessian: &Array2<f64>,
         context: &str,
     ) -> Result<(), ObjectiveEvalError> {
-        if hessian.nrows() != self.n_params || hessian.ncols() != self.n_params {
-            return Err(ObjectiveEvalError::fatal(format!(
-                "{context}: outer Hessian shape mismatch: got {}x{}, expected {}x{} (rho_dim={}, psi_dim={})",
-                hessian.nrows(),
-                hessian.ncols(),
-                self.n_params,
-                self.n_params,
-                self.rho_dim(),
-                self.psi_dim
-            )));
+        self.validate_shape(hessian.shape(), "Hessian", context)
+    }
+
+    /// Every side of `shape` has one entry for each outer coordinate.
+    fn validate_shape(
+        &self,
+        shape: &[usize],
+        what: &str,
+        context: &str,
+    ) -> Result<(), ObjectiveEvalError> {
+        if shape.iter().all(|&side| side == self.n_params) {
+            return Ok(());
         }
-        Ok::<(), _>(())
+        Err(ObjectiveEvalError::fatal(format!(
+            "{context}: outer {what} has shape {shape:?}, expected {} on each side (rho_dim={}, \
+             psi_dim={})",
+            self.n_params,
+            self.rho_dim(),
+            self.psi_dim
+        )))
     }
 }
 
@@ -140,6 +130,19 @@ impl OuterCapability {
 
     pub fn validate_layout(&self, context: &str) -> Result<(), EstimationError> {
         self.theta_layout().validate_capability(context)
+    }
+
+    /// The same capability with its Hessian in the search, where it has one and keeps it for the
+    /// certificate ([`Self::prefer_gradient_only`]).
+    ///
+    /// BFGS builds a positive definite model, which cannot follow negative curvature. A criterion
+    /// that is not convex shows some along the way (#2627), and beside a saddle the gradient is
+    /// within its band, so that BFGS stops where it starts (#2939).
+    pub(crate) fn with_curvature_search(&self) -> Option<Self> {
+        let keeps_its_hessian = self.prefer_gradient_only
+            && self.gradient == Derivative::Analytic
+            && self.hessian == Derivative::Analytic;
+        keeps_its_hessian.then(|| Self { prefer_gradient_only: false, ..self.clone() })
     }
 }
 
@@ -259,73 +262,21 @@ pub(crate) fn log_plan(context: &str, cap: &OuterCapability, the_plan: &OuterPla
     );
 }
 
-pub(crate) fn automatic_fallback_attempts(cap: &OuterCapability) -> Vec<OuterCapability> {
-    // Production fallback ladder is strictly analytic-gradient.
-    //
-    // The cascade is:
-    //   1. If the primary plan is Arc (declared (Analytic, Analytic)
-    //      capability), do NOT add a degraded fallback. Demoting to
-    //      BFGS+BfgsApprox in this case discards the analytic outer Hessian
-    //      ARC was using — a strictly weaker geometry — and silently masks
-    //      ARC's actual failure mode (e.g. budget exhaustion, indefinite
-    //      curvature) under a BFGS Strong-Wolfe plateau on a flat surface.
-    //      ARC retries are handled by the per-attempt budget-bump retry
-    //      ladder in `run_outer_with_strategy`; once that is exhausted, the
-    //      caller surfaces the underlying ARC failure verbatim.
-    //   2. If the primary plan is BFGS only because the capability prefers
-    //      gradient-only search over a declared analytic Hessian (#2359), retry
-    //      with that preference cleared, i.e. ARC on the declared curvature.
-    //   3. Otherwise ((Analytic, Unavailable), the BFGS primary), there is
-    //      nothing to degrade further — the caller surfaces the RemlOptimizationFailed error so the
-    //      non-convergence is visible.
-    let mut attempts = Vec::new();
-
-    // Gradient-only primary over a declared analytic Hessian: the search keeps
-    // order four out of every fit it certifies, and a search that exhausts
-    // without claiming convergence gets the declared curvature once before the
-    // refusal surfaces (#2898). A positive-definite secant model cannot follow
-    // negative curvature, which a nonconvex criterion such as the Firth-armed
-    // multinomial refit presents along its search path (#2627).
-    if cap.prefer_gradient_only
-        && cap.gradient == Derivative::Analytic
-        && cap.hessian == Derivative::Analytic
-    {
-        let mut exact_curvature = cap.clone();
-        exact_curvature.prefer_gradient_only = false;
-        attempts.push(exact_curvature);
-        return attempts;
-    }
-
-    // Arc primary: no lateral demotion to BFGS. The runner's ARC-budget-bump
-    // retry covers cases where ARC needed more iterations; if even that is
-    // exhausted, the caller sees the genuine analytic-Hessian non-convergence
-    // rather than a misleading BFGS-on-flat-surface plateau.
-    if matches!(plan(cap).solver, Solver::Arc) {
-        return attempts;
-    }
-
-    attempts
-}
-
+/// What the first search of a configuration runs with. Once a certificate has found a strict
+/// saddle, that includes the declared Hessian for the rest of the solve (#2939).
 pub(crate) fn primary_capability_for_config(
-    mut cap: OuterCapability,
+    cap: OuterCapability,
     config: &OuterConfig,
     context: &str,
 ) -> OuterCapability {
-    if config.curvature_search_latched
-        && cap.prefer_gradient_only
-        && cap.gradient == Derivative::Analytic
-        && cap.hessian == Derivative::Analytic
-    {
-        // A positive-definite secant model cannot follow the negative curvature
-        // the mint just measured, and restarted inside its own gradient band it
-        // stops at iteration 0 (#2939). The declared Hessian takes over the
-        // search for the rest of this solve.
-        log::debug!(
-            "[OUTER] {context}: a certified strict saddle latched the declared analytic \
-             Hessian into the search; planning ARC instead of gradient-only BFGS (#2939)"
-        );
-        cap.prefer_gradient_only = false;
+    match cap.with_curvature_search() {
+        Some(with_curvature) if config.curvature_search_latched => {
+            log::debug!(
+                "[OUTER] {context}: a certified strict saddle brought the declared analytic \
+                 Hessian into the search; planning ARC instead of BFGS (#2939)"
+            );
+            with_curvature
+        }
+        _ => cap,
     }
-    cap
 }

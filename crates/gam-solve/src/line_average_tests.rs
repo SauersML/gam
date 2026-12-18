@@ -137,6 +137,57 @@ fn a_part_behind_a_ridge_counts_once_it_is_known() {
     assert!((unnamed.cost - exact.0 - 2.0_f64.ln()).abs() < 1e-2, "{}", unnamed.cost);
 }
 
+/// Two normal densities whose widths differ by up to ten thousand, with either one the first, and
+/// with widths that are stated right, three times too large or 30 times too small.
+#[test]
+fn two_places_of_any_widths_take_few_points() {
+    for resolution in [1e-2, 2.5e-3] {
+        for ratio in [1.0_f64, 1e2, 1e4] {
+            for (first, second) in [(ratio.recip(), 1.0), (1.0, ratio.recip())] {
+                for wrong in [1.0, 3.0, 1.0 / 30.0] {
+                    let places = [2.0, 2.0 + 5.0 * (first + second)];
+                    let share = [0.3_f64, 0.7];
+                    let widths = [first, second];
+                    let pair = |x: f64| {
+                        let logs = [0, 1].map(|k| {
+                            let away = (x - places[k]) / widths[k];
+                            share[k].ln() - widths[k].ln() - 0.5 * away * away
+                        });
+                        let top = logs[0].max(logs[1]);
+                        (-top - logs.map(|log| (log - top).exp()).iter().sum::<f64>().ln(), x, 0.0)
+                    };
+                    let line = Line::Between { places, widths: widths.map(|width| wrong * width) };
+                    let name = format!("widths {widths:?}, stated {wrong} times as large");
+                    let got = average(line, resolution, pair).expect("the pair has an average");
+                    let mean = share[0] * places[0] + share[1] * places[1];
+                    let spread = |k: usize| share[k] * (widths[k].powi(2) + (places[k] - mean).powi(2));
+                    let exact = (-0.5 * (2.0 * PI).ln(), mean, spread(0) + spread(1));
+                    assert_matches(&name, resolution, &got, exact);
+                    let most = if wrong == 1.0 { 150 } else { 600 };
+                    assert!(got.nodes.len() <= most, "{name}: {} points", got.nodes.len());
+                }
+            }
+        }
+    }
+}
+
+/// `dx/dt` is the derivative of `x(t)`, and the places are the solutions of its equation.
+#[test]
+fn the_line_between_two_places_follows_its_equation() {
+    for widths in [[1.0, 1.0], [1e-4, 0.3], [2.0, 1e-3]] {
+        let line = Line::Between { places: [-1.0, 0.5], widths };
+        for quarter in -160..=160 {
+            let t = f64::from(quarter) / 4.0;
+            let (x, stretch) = line.place(t);
+            let sum = ((x + 1.0) / (8.0 * widths[0])).asinh() + ((x - 0.5) / (8.0 * widths[1])).asinh();
+            assert!((32.0 / 3.0 * sum - t).abs() < 1e-9 * (1.0 + t.abs()), "{widths:?} at {t}: {sum}");
+            let step = 1e-4;
+            let slope = (line.place(t + step).0 - line.place(t - step).0) / (2.0 * step);
+            assert!((slope / stretch.exp() - 1.0).abs() < 1e-6, "{widths:?} at {t}: {slope}");
+        }
+    }
+}
+
 /// Every halving finds the new points one higher than the last ones, so no step settles it.
 #[test]
 fn a_cost_that_no_step_resolves_is_refused() {

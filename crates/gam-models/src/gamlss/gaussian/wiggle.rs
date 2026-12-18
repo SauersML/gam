@@ -1,7 +1,3 @@
-// Real concern-organized submodule of the gamlss family stack.
-// Cross-module items are re-exported flat through the parent (`gamlss.rs`),
-// so `use super::*;` makes the sibling-concern symbols this module references
-// resolve through the parent namespace.
 use super::*;
 
 use gam_row_macros::row_program;
@@ -187,8 +183,7 @@ impl CustomFamily for GaussianLocationScaleWiggleFamily {
         self.weights.sum()
     }
 
-    // The self-limiting Jeffreys/Firth curvature bounds a coefficient the data do
-    // not, but it is armed only when the unarmed fit proves it is needed (#979).
+    // Armed only when the unarmed fit proves the prior is needed (#979).
     fn joint_jeffreys_term_required(&self) -> bool {
         self.jeffreys_armed
     }
@@ -197,65 +192,14 @@ impl CustomFamily for GaussianLocationScaleWiggleFamily {
         true
     }
 
-    fn block_linear_constraints(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_idx: usize,
-        spec: &ParameterBlockSpec,
-    ) -> Result<Option<ConstraintSet>, String> {
-        let state = block_states.get(block_idx).ok_or_else(|| {
-            format!(
-                "GaussianLocationScaleWiggleFamily block constraints: block {block_idx} is out of \
-                 range for {} blocks",
-                block_states.len()
-            )
-        })?;
-        if state.beta.len() != spec.design.ncols() {
-            return Err(format!(
-                "GaussianLocationScaleWiggleFamily block constraints: block {block_idx} carries {} \
-                 coefficients but its design has {} columns",
-                state.beta.len(),
-                spec.design.ncols()
-            ));
-        }
-        if block_idx != Self::BLOCK_WIGGLE {
-            return Ok(spec.linear_constraints.clone().map(ConstraintSet::Dense));
-        }
-        Ok(monotone_wiggle_nonnegative_constraints(spec.design.ncols()))
-    }
-
     fn post_update_block_beta(
         &self,
-        block_states: &[ParameterBlockState],
-        block_idx: usize,
-        block_spec: &ParameterBlockSpec,
+        _: &[ParameterBlockState],
+        block: usize,
+        _: &ParameterBlockSpec,
         beta: Array1<f64>,
     ) -> Result<Array1<f64>, String> {
-        assert!(!block_spec.name.is_empty());
-        let state = block_states.get(block_idx).ok_or_else(|| {
-            format!(
-                "GaussianLocationScaleWiggleFamily post-update: block {block_idx} is out of range \
-                 for {} blocks",
-                block_states.len()
-            )
-        })?;
-        if state.beta.len() != beta.len() {
-            return Err(format!(
-                "GaussianLocationScaleWiggleFamily post-update: block {block_idx} was updated from \
-                 {} coefficients to {}",
-                state.beta.len(),
-                beta.len()
-            ));
-        }
-        if block_idx != Self::BLOCK_WIGGLE {
-            return Ok(beta);
-        }
-        let beta = project_monotone_wiggle_beta_nonnegative(beta);
-        validate_monotone_wiggle_beta_nonnegative(
-            &beta,
-            "GaussianLocationScaleWiggleFamily post-update",
-        )?;
-        Ok(beta)
+        if block == Self::BLOCK_WIGGLE { onto_monotone_wiggle_cone(beta) } else { Ok(beta) }
     }
 
     /// `Σ wᵢ (yᵢ − (η_μ,ᵢ + η_w,ᵢ))²`: the mean is the wiggled predictor, and the
@@ -300,60 +244,16 @@ impl CustomFamily for GaussianLocationScaleWiggleFamily {
             }
             .into());
         }
-        let ln2pi = (2.0 * std::f64::consts::PI).ln();
-        let certified: Vec<Result<(GaussianDiagonalRowKernel, f64, f64), String>> = (0..n)
-            .into_par_iter()
-            .map(|i| {
-                let q = eta_mu[i] + etaw[i];
-                if !q.is_finite() {
-                    return Err(GamlssError::row_geometry_unrepresentable(i, "Gaussian mean-plus-wiggle predictor", eta_mu[i], q));
-                }
-                // A zero-weight row must be inert in the response channel too,
-                // not only in its weight. Substituting the row's own predictor
-                // `q = eta_mu + etaw` for `y` does that for BOTH split channels
-                // at once: `q - etaw = eta_mu` and `q - eta_mu = etaw`, i.e.
-                // each block's working response collapses to that block's own
-                // eta, which is exactly the neutralization
-                // `log_sigma_working_response` applies in the row kernel. Rows
-                // with positive weight are bit-unchanged.
-                let response = if self.weights[i] == 0.0 { q } else { self.y[i] };
-                let z_mu = response - etaw[i];
-                let z_wiggle = response - eta_mu[i];
-                if !z_mu.is_finite() || !z_wiggle.is_finite() {
-                    return Err(GamlssError::row_geometry_unrepresentable(i, "Gaussian wiggle working response", q, if z_mu.is_finite() { z_wiggle } else { z_mu }));
-                }
-                Ok((
-                    gaussian_diagonal_row_kernel(
-                        i,
-                        self.y[i],
-                        q,
-                        eta_ls[i],
-                        self.weights[i],
-                        self.sigma_floor,
-                        ln2pi,
-                    )?,
-                    z_mu,
-                    z_wiggle,
-                ))
-            })
-            .collect();
-        let mut rows = Vec::with_capacity(n);
-        for row in certified {
-            rows.push(row?);
-        }
-        let mut ll = 0.0;
-        for (i, row) in rows.iter().enumerate() {
-            ll += row.0.log_likelihood;
-            if !ll.is_finite() {
-                return Err(GamlssError::row_geometry_unrepresentable(i, "Gaussian wiggle cumulative log likelihood", eta_ls[i], ll));
-            }
-        }
-        let zmu = Array1::from_iter(rows.iter().map(|row| row.1));
-        let zw = Array1::from_iter(rows.iter().map(|row| row.2));
-        let wmu = Array1::from_iter(rows.iter().map(|row| row.0.location_working_weight));
+        let location = |i: usize| eta_mu[i] + etaw[i];
+        let rows =
+            gaussian_diagonal_rows(&self.y, location, eta_ls, &self.weights, self.sigma_floor)?;
+        let ll = gaussian_rows_log_likelihood(&rows, eta_ls)?;
+        let zmu = Array1::from_iter((0..n).map(|i| rows[i].location_working_response - etaw[i]));
+        let zw = Array1::from_iter((0..n).map(|i| rows[i].location_working_response - eta_mu[i]));
+        let wmu = Array1::from_iter(rows.iter().map(|row| row.location_working_weight));
         let ww = wmu.clone();
-        let zls = Array1::from_iter(rows.iter().map(|row| row.0.log_sigma_working_response));
-        let wls = Array1::from_iter(rows.iter().map(|row| row.0.log_sigma_working_weight));
+        let zls = Array1::from_iter(rows.iter().map(|row| row.log_sigma_working_response));
+        let wls = Array1::from_iter(rows.iter().map(|row| row.log_sigma_working_weight));
 
         Ok(FamilyEvaluation {
             log_likelihood: ll,
@@ -384,17 +284,10 @@ impl CustomFamily for GaussianLocationScaleWiggleFamily {
             }
             .into());
         }
-        let ln2pi = (2.0 * std::f64::consts::PI).ln();
-        let mut ll = 0.0;
-        for i in 0..self.y.len() {
-            let q = eta_mu[i] + etaw[i];
-            ll += gaussian_diagonal_row_kernel(i, self.y[i], q, eta_ls[i], self.weights[i], self.sigma_floor, ln2pi)?
-                .log_likelihood;
-            if !ll.is_finite() {
-                return Err(GamlssError::row_geometry_unrepresentable(i, "Gaussian wiggle cumulative log likelihood", eta_ls[i], ll));
-            }
-        }
-        Ok(ll)
+        let location = |i: usize| eta_mu[i] + etaw[i];
+        let rows =
+            gaussian_diagonal_rows(&self.y, location, eta_ls, &self.weights, self.sigma_floor)?;
+        gaussian_rows_log_likelihood(&rows, eta_ls)
     }
 
     // The joint gradient comes off the rows of the Hessian. The working sets of

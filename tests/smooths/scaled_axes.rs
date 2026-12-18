@@ -1,22 +1,15 @@
-//! `scale_dimensions` lets a radial smooth be rough along one covariate and nearly straight
+//! `scale_dims=true` lets a radial smooth be rough along one covariate and nearly straight
 //! along another.
 
 use crate::common::{config, dataset, eta_at, fit_standard, grid, term_spec};
 use gam::basis::{DuchonBasisSpec, DuchonNullspaceOrder, PenaltySource};
-use gam::data::EncodedDataset;
 use gam::smooth::SmoothBasisSpec;
-use gam::term_builder::enable_scale_dimensions;
 use gam::test_support::rng::{Distributions, TestRng};
-use gam::{FitConfig, StandardFitResult};
+use gam::StandardFitResult;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal};
 use std::f64::consts::TAU;
-
-fn fit_scaled(term: &str, data: &EncodedDataset, family: &str) -> StandardFitResult {
-    let config = FitConfig { scale_dimensions: true, ..config(family) };
-    fit_standard(&format!("y ~ {term}"), data, &config)
-}
 
 /// The Duchon spline of a fit. The logarithms of its scales sum to zero.
 fn duchon(fit: &StandardFitResult) -> &DuchonBasisSpec {
@@ -57,7 +50,7 @@ fn a_thin_plate_spline_gets_a_slope_penalty_for_each_covariate() {
                 })
                 .collect();
             let data = dataset(&[("x", &x), ("z", &z), ("y", &y)]);
-            let scaled = fit_scaled("tps(x, z)", &data, family);
+            let scaled = fit_standard("y ~ tps(x, z, scale_dims=true)", &data, &config(family));
             let spec = duchon(&scaled);
             assert_eq!((spec.power, &spec.length_scale), (0.0, &None), "{family}");
             assert_eq!(spec.nullspace_order, DuchonNullspaceOrder::Linear, "{family}");
@@ -84,11 +77,21 @@ fn a_thin_plate_spline_gets_a_slope_penalty_for_each_covariate() {
         eprintln!("{family}: the mean error is {scaled:.4} with scales, {plain:.4} without");
         assert!(scaled <= plain, "{family}: {scaled:.4} with scales, {plain:.4} without");
     }
-    let data = dataset(&[("x", &grid(50)), ("y", &grid(50))]);
-    let mut spec = term_spec("y ~ s(x, bs='tps')", &data).expect("a smooth of x");
-    enable_scale_dimensions(&mut spec);
-    let basis = &spec.smooth_terms[0].basis;
-    assert!(matches!(basis, SmoothBasisSpec::ThinPlate { .. }), "one covariate: {basis:?}");
+}
+
+/// What a thin plate with scales cannot honour is refused by name.
+#[test]
+fn a_thin_plate_with_scales_refuses_what_it_would_drop() {
+    let u = grid(50);
+    let data = dataset(&[("x", &u), ("z", &u), ("y", &u)]);
+    for (term, reason) in [
+        ("s(x, bs='tps', scale_dims=true)", "at least two covariates"),
+        ("tps(x, z, scale_dims=true, double_penalty=true)", "drop double_penalty="),
+        ("tps(x, z, scale_dims=true, length_scale=1)", "drop one of the two"),
+    ] {
+        let error = term_spec(&format!("y ~ {term}"), &data).expect_err(term);
+        assert!(error.contains(reason), "{term}: {error}");
+    }
 }
 
 /// The search for the scales tries values at which the kernel does not exist. One such value
@@ -108,8 +111,8 @@ fn a_scale_without_a_kernel_does_not_end_the_search() {
     let mean = y.iter().sum::<f64>() / 500.0;
     let total: f64 = y.iter().map(|y| (y - mean).powi(2)).sum();
     for options in ["", ", power=1, length_scale=auto"] {
-        let term = &format!("duchon(x, z, centers=15{options})");
-        let fit = fit_scaled(term, &data, "gaussian");
+        let term = &format!("duchon(x, z, centers=15, scale_dims=true{options})");
+        let fit = fit_standard(&format!("y ~ {term}"), &data, &config("gaussian"));
         let values = eta_at(&fit, 3, &[(0, &x), (1, &z)]);
         let left: f64 = values.iter().zip(&y).map(|(value, y)| (value - y).powi(2)).sum();
         eprintln!("{term}: {:?}, {:.4} is left", duchon(&fit).aniso_log_scales, left / total);

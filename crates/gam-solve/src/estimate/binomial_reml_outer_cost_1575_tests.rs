@@ -207,7 +207,7 @@ fn a_fit_knows_its_rank_and_the_step_over_which_it_holds_2901() {
     }
 
     let pirls = fit.artifacts.pirls.as_ref().expect("the inner solve");
-    let SymmetricMatrix::Dense(hessian) = &pirls.stabilizedhessian_transformed else {
+    let SymmetricMatrix::Dense(hessian) = &pirls.penalized_hessian_transformed else {
         panic!("31 coefficients have a dense Hessian")
     };
     let penalized = pirls.reparam_result.e_transformed.nrows();

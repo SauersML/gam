@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{ByVariableSpec, SmoothBasisSpec};
 use crate::basis::{
-    BSplineKnotPlacement, BSplineKnotSpec, BasisMetadata, CenterStrategy,
+    BSplineKnotPlacement, BSplineKnotSpec, CenterStrategy,
     SPHERICAL_HARMONIC_MAX_DEGREE, SphereMethod, center_strategy_is_auto,
     center_strategy_spectral_basis, center_strategy_with_num_centers, count_unique_coordinate_rows,
     default_num_centers, default_spherical_harmonic_degree,
@@ -661,22 +661,22 @@ pub fn starting_resolution(
     Some(start.capped_by(&support))
 }
 
-/// A bound on the bends of a basis at its [`starting_resolution`], from what a built basis says of
-/// itself: `rows` observations never start it with more, beside the functions its penalties leave
-/// free. `None` for a basis whose size stays as it was asked for, for the sphere and a
-/// curved space, and for a factor smooth: the random curves of `fs` keep their whole prior as it is.
-pub fn starting_bends(metadata: &BasisMetadata, rows: usize) -> Option<usize> {
+/// A bound on the bends of a basis at its [`starting_resolution`]: `rows` observations never start
+/// it with more, beside the functions its penalties leave free. `None` for a basis whose size stays
+/// as it was asked for, for the sphere and a curved space, and for a factor smooth: the random
+/// curves of `fs` keep their whole prior as it is.
+pub fn starting_bends(basis: &SmoothBasisSpec, rows: usize) -> Option<usize> {
     let resolved = |covariates| {
         penalized_resolution_rank(rows, covariates, minimal_embedding_order(covariates))
     };
-    match metadata {
-        BasisMetadata::Curve { .. } => Some(resolved(1)),
-        BasisMetadata::ThinPlate { centers, .. } => Some(resolved(centers.ncols())),
+    match basis.without_by() {
+        SmoothBasisSpec::BSpline1D { .. } => Some(resolved(1)),
+        SmoothBasisSpec::ThinPlate { feature_cols, .. } => Some(resolved(feature_cols.len())),
         // Its penalties can charge the constant and the lines too.
-        BasisMetadata::Duchon { centers, .. } => {
-            Some(resolved(centers.ncols()) + centers.ncols() + 1)
+        SmoothBasisSpec::Duchon { feature_cols, .. } => {
+            Some(resolved(feature_cols.len()) + feature_cols.len() + 1)
         }
-        BasisMetadata::TensorBSpline { feature_cols, .. } => {
+        SmoothBasisSpec::TensorBSpline { feature_cols, .. } => {
             let margins = feature_cols.len();
             let budget = default_num_centers(rows, margins);
             let sizes = tensor_margin_sizes(&vec![rows; margins], budget);

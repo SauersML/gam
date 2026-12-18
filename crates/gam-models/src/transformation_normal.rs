@@ -60,7 +60,7 @@ pub(crate) use gam_terms::basis::{
     ispline_function_penalties, ispline_modelling_interval, ispline_value_and_first_derivative,
 };
 pub(crate) use gam_terms::smooth::{
-    SpatialLengthScaleOptimizationOptions, SpatialLogKappaCoords, TermCollectionDesign,
+    SpatialLengthScaleOptimizationOptions, SpatialSearchBox, TermCollectionDesign,
     TermCollectionSpec,
 };
 // #1521: relocated DOWN into gam_terms::smooth (was drivers::build_term_collection_design).

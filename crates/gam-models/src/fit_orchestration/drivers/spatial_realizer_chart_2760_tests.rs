@@ -103,7 +103,8 @@ mod spatial_realizer_chart_2760_tests {
         design: &TermCollectionDesign,
     ) -> TermCollectionDesign {
         let spatial_terms = spatial_length_scale_term_indices(frozen);
-        let dims_per_term = spatial_dims_per_term(frozen, &spatial_terms);
+        let search = SpatialSearchBox::new(x, &[(frozen, &spatial_terms[..])]).expect("a box");
+        let dims_per_term = search.start.dims_per_term;
         let rho_dim = design.penalties.len();
         let mut cache = SingleBlockExactJointDesignCache::new(
             x,

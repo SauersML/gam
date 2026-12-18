@@ -1,46 +1,22 @@
-//! The CONDITIONAL score covariance `Σ(a) = Var(z | a)` (gam#2766).
+//! The CONDITIONAL score covariance `Σ(a) = Var(z | a)` on the marginal-index span (gam#2766).
 //!
-//! # What this fixes
-//!
-//! The marginal-slope probit identity, transcribed from
-//! `crate::bms::gradient_paths`, is
+//! The marginal-slope identity needs it:
 //!
 //! ```text
 //!   z | a ~ N(0, Σ(a)),   η = c(a)·q(t, a) + r(a)ᵀ z
 //!   E_z[Φ(−η) | a] = Φ(−q(t, a))    ⟺    c(a) = √(1 + r(a)ᵀ Σ(a) r(a))
 //! ```
 //!
-//! `Σ(a)`, conditional on the marginal-index span. Until this module existed the
-//! families supplied it from `marginal_slope_covariance_from_scores` — ONE
-//! weighted empirical covariance pooled over every row. Substituting a constant
-//! `c̄ = √(1 + rᵀΣ̄r)` into the exact integral leaves
+//! With one covariance `Σ̄` pooled over the rows the marginal index becomes `q · c̄/c(a)`, a distortion
+//! of the estimand that depends on the covariates. The per-coordinate calibration of gam#2768 gives
+//! every score a conditional mean of zero and a conditional variance of one; what it can't reach is
+//! `Cov(ζ_j, ζ_k | a)`.
 //!
-//! ```text
-//!   E_z[Φ(−η) | a] = Φ(−q · c̄ / √(1 + rᵀΣ(a)r))
-//! ```
+//! # The parameters
 //!
-//! so the realised marginal index is `q · c̄/c(a)`: a multiplicative,
-//! covariate-dependent distortion of the one estimand this family exists to
-//! deliver. It is the same failure the `homoskedastic_var` field doc records for
-//! the K=1 diagonal (`Φ(q√(1+b²)/√(1+b²v))`), one dimension up.
-//!
-//! gam#2768 removed the per-coordinate half of it: after that gate every
-//! coordinate satisfies `E[ζ_j|a] = 0` and `Var(ζ_j|a) = 1`. What no
-//! per-coordinate location-scale map can reach is the OFF-DIAGONAL —
-//! `Cov(ζ_j, ζ_k | a)` — and that is what this module models.
-//!
-//! # The parameterisation, and why this one
-//!
-//! A covariance-valued regression has to return a positive-definite matrix at
-//! every `a`, including rows the fit never saw. Modelling the entries of `Σ(a)`
-//! directly does not: nothing keeps a fitted `[[1, ρ(a)], [ρ(a), 1]]` inside
-//! `|ρ| < 1`, and one row over the edge makes `c(a)` the square root of a
-//! negative number.
-//!
-//! This module uses Pourahmadi's **modified Cholesky decomposition** (MCD),
-//! whose parameters are *unconstrained* — every real value of every parameter
-//! yields a positive-definite `Σ(a)`, so extrapolation cannot manufacture an
-//! inadmissible covariance:
+//! `Σ(a)` has to be positive definite at every `a`, also at rows the fit never saw. Nothing would keep
+//! a fitted entry `ρ(a)` inside `|ρ| < 1`. Pourahmadi's modified Cholesky decomposition has parameters
+//! without constraints:
 //!
 //! ```text
 //!   T(a) Σ(a) T(a)ᵀ = D(a),
@@ -48,99 +24,48 @@
 //!   D(a) = diag(d_0(a), …, d_{K−1}(a)),   log d_j(a) = γ_jᵀ A(a).
 //! ```
 //!
-//! Read forwards this is a triangular system of ordinary regressions, which is
-//! exactly why it is the right object here — it is the SAME shape as the
-//! machinery gam#2768 already ships, applied one coordinate at a time:
+//! It is a triangular system of regressions, each fitted as the calibration of gam#2768 fits its own:
 //!
 //! ```text
 //!   ζ_j = Σ_{k<j} φ_{jk}(a)·ζ_k + ε_j,     Var(ε_j | a) = d_j(a)
 //! ```
 //!
-//! the `φ` stage being a weighted ridge (like the conditional MEAN stage) and
-//! the `d` stage a log-linear variance fit (the conditional VARIANCE stage). The
-//! reconstruction `Σ(a) = T(a)⁻¹ D(a) T(a)⁻ᵀ` is one forward substitution, and
-//! `L(a) = T(a)⁻¹ D(a)^{1/2}` is its exact Cholesky factor — which is precisely
-//! the `Σ = L Lᵀ` shape [`MarginalSlopeCovariance::low_rank`] already admits, so
-//! the row program's quadratic forms stay exact sums of squares and no runtime
-//! eigendecomposition or PSD tolerance appears anywhere on this path.
+//! `L(a) = T(a)⁻¹ D(a)^{1/2}` is the exact Cholesky factor, the `Σ = L Lᵀ` that
+//! [`MarginalSlopeCovariance::low_rank`] admits, so the row program's quadratic forms stay sums of
+//! squares and need no eigendecomposition. `log d` and not `d` with a floor: a floor is a clamp that
+//! binds and has no derivative there.
 //!
-//! `log` d rather than a linear `d` with a floor (the shape gam#2768 used for
-//! the K=1 variance) because a floor is a non-differentiable clamp that can and
-//! does bind, whereas `exp` is positive by construction on the whole real line.
+//! # When it is fitted
 //!
-//! # What triggers it
-//!
-//! One robust Rao score test per score PAIR, on the same centred marginal-index
-//! span the gam#2768 gate uses and at the same level: `u_i = ζ_ij·ζ_ik − mean`
-//! against `ã(C)`. That statistic tests exactly the sentence this issue is
-//! titled with — "the covariance between two scores varies" — and nothing else.
-//! If no pair fires, this module returns `None` and the caller keeps the pooled
-//! `Σ̄` object it already built, byte for byte.
-//!
-//! Once a pair HAS fired, every stage of the MCD is fitted honestly with its own
-//! gate: a `φ_{jk}` becomes `a`-varying only if its own interaction test fires,
-//! a `log d_j` becomes `a`-varying only if its own Breusch-Pagan test fires.
-//! That ordering — escalate on the thing the issue names, then fit the escalated
-//! model without further hedging — is the one gam#2768 already uses (a
-//! pure-variance trigger there still fits the conditional mean).
+//! One robust Rao test per PAIR of scores, `ζ_ij·ζ_ik − mean` against the centred span, asks whether
+//! their covariance varies. If none does, the caller keeps the pooled `Σ̄` it has. Once one does, each
+//! `φ_{jk}` and each `log d_j` becomes `a`-varying by its own test.
 //!
 //! # Extrapolation
 //!
-//! Each fitted linear predictor (`φ_{jk}(a)` and `log d_j(a)`) is clamped at
-//! evaluation to the range it took over the TRAINING rows. The bound is the
-//! data's, not a constant: a linear predictor is identified only on the range
-//! the sample explored, so its boundary value is held beyond it. Without it a predict row far
-//! outside the training hull could return an arbitrarily large `Σ(a)` from a
-//! model that had no evidence there.
+//! Each `φ_{jk}(a)` and `log d_j(a)` is held to the range it took over the TRAINING rows: beyond it the
+//! sample has no evidence, and a row far outside could get an arbitrarily large `Σ(a)`.
 //!
-//! # What `Σ(a)` is a moment OF, and why the ordering with gam#2768 matters
+//! # After the calibration of the scores, never before
 //!
-//! The estimated object is the conditional SECOND CENTRAL MOMENT about the
-//! weighted GLOBAL score mean, `E[(z − z̄)(z − z̄)ᵀ | a]` — which is what makes
-//! the no-escalation limit of this model exactly the pooled
-//! `marginal_slope_covariance_from_scores` object it refines, rather than
-//! something merely close to it.
+//! What is estimated is `E[(z − z̄)(z − z̄)ᵀ | a]` about the weighted GLOBAL mean, so that a model in
+//! which nothing varies is exactly the pooled `marginal_slope_covariance_from_scores`. It equals
+//! `Var(z | a)` when `E[z | a]` is constant, and that is what the gate of gam#2768 has seen to. In the
+//! other order the covariance would absorb the mean's structure, and the mean would then be corrected
+//! on an axis whose scale had moved.
 //!
-//! That equals `Var(z | a)` precisely when `E[z | a]` is constant. It is, by the
-//! time this runs: the gam#2768 per-coordinate gate is sequenced FIRST, and it
-//! either removes a detected conditional mean (`ζ = (z − m(a))/√v(a)`) or
-//! certifies at the same `α` that there is none to remove. Running the two in
-//! the other order would be wrong in both directions — this model would absorb
-//! mean structure into a "covariance", and the mean gate would then be
-//! correcting an axis whose scale had already moved.
+//! # Edge cases
 //!
-//! # Numerical edge cases
+//! * **Collinear scores** are an expected input ([`MarginalSlopeCovariance::full`] admits them). Their
+//!   innovation variance is zero, which `log d` can't represent; it is held at the band inside which
+//!   that admission takes an eigenvalue for zero.
+//! * **Extreme magnitudes**: every stage refuses a value that is not finite, and names it.
+//! * **A rank-deficient span**: every regression here uses the relative ridge of the calibration of
+//!   gam#2768, so the two degrade alike.
+//! * **Derivatives**: `Σ(a_i)` is a constant of the row and does not depend on `β`.
 //!
-//! * **Degenerate (collinear) scores.** A rank-deficient score geometry is a
-//!   real, expected input — [`MarginalSlopeCovariance::full`] says so and admits
-//!   the exactly-singular matrix it produces. Here it lands as a zero innovation
-//!   variance, which `log d` cannot represent, so the innovation is floored at
-//!   the SAME band that admission clamps a numerically-zero eigenvalue inside
-//!   (`128·K·ε·max weighted second moment`). The result is positive definite
-//!   rather than singular, which is strictly better for the `√(1 + rᵀΣr)` that
-//!   consumes it.
-//! * **Extreme magnitudes.** Every stage checks finiteness of what it produces
-//!   and refuses with the offending value rather than propagating a `NaN`: a
-//!   score scale that overflows `ε²` overflows the pooled estimator too, and
-//!   this path says so at the point it happens.
-//! * **An ill-conditioned conditioning span.** A penalised-spline marginal index
-//!   is routinely rank-deficient. Every regression here — the couplings and the
-//!   Fisher-scoring step for the innovation alike — goes through the same
-//!   relative, column-scaled Tikhonov primitive the gam#2768 stages use, so the
-//!   two degrade identically instead of one of them having its own normal
-//!   equations.
-//! * **Parallel rows.** `Σ(a_i)` is a per-row CONSTANT, not a function of `β`, so
-//!   every existing derivative formula holds verbatim and nothing about the chain
-//!   rule changes. Each rayon chunk binds its own row workspace.
-//!
-//! # `K = 1` is deliberately out of scope
-//!
-//! At `K = 1` there is no off-diagonal, and `Var(z|a)` is gam#2768's
-//! per-coordinate branch. Running a second, differently parameterised
-//! conditional-variance model on top of the score that branch has already
-//! standardised would double-correct it. [`ConditionalScoreCovariance::fit`]
-//! therefore returns `None` at `K < 2`, and the K=1 path is bit-for-bit
-//! unchanged.
+//! At `K = 1` there is no covariance between scores, and `Var(z|a)` belongs to the calibration of the
+//! score; [`ConditionalScoreCovariance::fit`] returns `None`.
 
 use super::{
     AUTO_Z_CONDITIONAL_RAO_ALPHA, AUTO_Z_CONDITIONAL_RIDGE_REL, MarginalSlopeCovariance,
@@ -152,22 +77,15 @@ use serde::{Deserialize, Serialize};
 
 /// One coordinate of the modified Cholesky decomposition.
 ///
-/// `autoregression[k]` (for `k < j`) holds the coefficients of `φ_{jk}(a)` and
-/// `log_innovation` the coefficients of `log d_j(a)`, both over the
-/// intercept-augmented basis `A = [1 | a]`. A coefficient vector of length `1`
-/// is a CONSTANT — the stage's own gate did not fire — and one of length
-/// `1 + basis_ncols` is `a`-varying. The two lengths are the only encoding of
-/// "this stage varies"; there is no separate flag that could disagree with the
-/// coefficients.
+/// The coefficients of each stage stand over `A = [1 | a]`. A vector of length `1` is a CONSTANT, whose
+/// own test did not fire; one of length `1 + basis_ncols` varies with `a`. Nothing else says which.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ConditionalScoreCoordinate {
     /// `φ_{jk}(a)` for `k = 0 … j−1`, in `k` order. Empty for `j = 0`.
     pub autoregression: Vec<Vec<f64>>,
     /// `log d_j(a)`.
     pub log_innovation: Vec<f64>,
-    /// Training range `[min, max]` of each `φ_{jk}(a)` linear predictor, in the
-    /// same order as `autoregression`. Length-1 (constant) stages still carry
-    /// their degenerate range so evaluation has one code path.
+    /// The range `[min, max]` of each `φ_{jk}(a)` over the training rows, also of a constant one.
     pub autoregression_range: Vec<[f64; 2]>,
     /// Training range `[min, max]` of the `log d_j(a)` linear predictor.
     pub log_innovation_range: [f64; 2],
@@ -181,42 +99,21 @@ pub struct ConditionalScoreCoordinate {
 pub struct ConditionalScoreCovariance {
     /// Number of latent-score coordinates `K`. Always `≥ 2`.
     pub score_dim: usize,
-    /// Number of marginal-design columns in `a` (EXCLUDING the leading
-    /// intercept). A predict-time conditioning block must present exactly this
-    /// many columns.
+    /// The number of columns of `a`, without the intercept.
     pub basis_ncols: usize,
     /// Per-coordinate MCD blocks, in coordinate order. Length `score_dim`.
     pub coordinates: Vec<ConditionalScoreCoordinate>,
-    /// Weighted mean of each raw score column at fit time. `Σ(a)` is the second
-    /// CENTRAL moment about this vector, which is what makes the no-fire limit
-    /// of this model the pooled `marginal_slope_covariance_from_scores` object
-    /// it replaces.
+    /// Weighted mean of each score at the fit, about which `Σ(a)` is the second moment.
     pub score_mean: Vec<f64>,
-    /// The pair-wise Rao p-values that decided the escalation, `(j, k, p)` with
-    /// `j < k`. Diagnostic; carried so a fit can say WHY it escalated.
+    /// The Rao p-values `(j, k, p)`, `j < k`, that say WHY the fit has this model.
     pub pair_pvalues: Vec<(usize, usize, f64)>,
 }
 
-/// The score-covariance geometry a marginal-slope fit consumes, ROW BY ROW.
+/// The covariance of the scores ROW BY ROW: one pooled `Σ̄` for all of them, or a `Σ(a_i)` for each
+/// ([`ConditionalScoreCovariance::row_covariances`]), as the fit's own test decided.
 ///
-/// One object with two states, because every consumer wants the same thing —
-/// "the covariance at this row" — and only the fit's own gate decides which
-/// state it is in:
-///
-/// * `Pooled` — the single weighted empirical `Σ̄` from
-///   `marginal_slope_covariance_from_scores`. Every row returns the same
-///   object, so a fit that does not escalate is bit-for-bit what it was before
-///   gam#2766.
-/// * conditional — a materialised `Σ(a_i)` per row, produced by
-///   [`ConditionalScoreCovariance::row_covariances`]. The pooled object is
-///   RETAINED alongside it: it is still the fit's summary statistic (it is what
-///   the on-disk contract carries and what a diagnostic reports), and keeping it
-///   means no caller has to decide between "the covariance" and "the covariance
-///   here".
-///
-/// The row lane is an index, not a branch on a model: `at_row` is one match on
-/// an `Option` and one slice index, so the conditional path costs the hot loop
-/// nothing beyond the indirection.
+/// The pooled one is kept beside the conditional ones: it is the fit's summary, which is saved and
+/// reported.
 #[derive(Clone)]
 pub struct ScoreCovarianceField {
     pooled: MarginalSlopeCovariance,
@@ -225,9 +122,7 @@ pub struct ScoreCovarianceField {
 }
 
 impl std::fmt::Debug for ScoreCovarianceField {
-    /// Summarises rather than dumps. A derived `Debug` on a conditional field
-    /// prints one `K × K` matrix PER ROW, which on a biobank-scale fit is a
-    /// multi-gigabyte line the first time anything formats a family.
+    /// A summary: the derived one would print a `K × K` matrix PER ROW.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ScoreCovarianceField")
@@ -239,9 +134,8 @@ impl std::fmt::Debug for ScoreCovarianceField {
 }
 
 impl PartialEq for ScoreCovarianceField {
-    /// Compares the geometry, not the materialised stack: two fields built from
-    /// the same pooled covariance and the same conditional model ARE the same
-    /// field, and the per-row stack is a pure function of the two.
+    /// The matrices of the rows are a function of the pooled covariance and the model, which are
+    /// compared.
     fn eq(&self, other: &Self) -> bool {
         self.pooled == other.pooled && self.model == other.model
     }
@@ -258,15 +152,13 @@ impl From<MarginalSlopeCovariance> for ScoreCovarianceField {
 }
 
 impl ScoreCovarianceField {
-    /// The pooled, row-invariant field. This is the pre-gam#2766 object.
+    /// The same covariance at every row.
     pub fn pooled(pooled: MarginalSlopeCovariance) -> Self {
         Self::from(pooled)
     }
 
-    /// Materialise `Σ(a_i)` for every row of `a_block`, keeping `pooled` as the
-    /// fit's summary. Refuses a model whose score dimension disagrees with the
-    /// pooled covariance's, because the two are the same `K` by construction and
-    /// a mismatch means the caller paired a field with the wrong fit.
+    /// `Σ(a_i)` for every row of `a_block`, with `pooled` as the fit's summary. A model with another
+    /// number of scores belongs to another fit and is refused.
     pub fn conditional(
         pooled: MarginalSlopeCovariance,
         model: ConditionalScoreCovariance,
@@ -314,24 +206,21 @@ impl ScoreCovarianceField {
         self.per_row.is_some()
     }
 
-    /// The fitted conditional model, when the field carries one. This is the
-    /// object persistence and prediction need; the materialised stack is a
-    /// training-row cache and is never saved.
+    /// The fitted model, which is saved and which prediction needs; the matrices of the training rows
+    /// never are.
     #[inline]
     pub fn model(&self) -> Option<&ConditionalScoreCovariance> {
         self.model.as_deref()
     }
 
-    /// Rows the field was materialised for, when it is conditional. A caller
-    /// that indexes past this has mixed two samples.
+    /// The number of rows of a conditional field.
     #[inline]
     pub(crate) fn materialised_rows(&self) -> Option<usize> {
         self.per_row.as_ref().map(|stack| stack.len())
     }
 }
 
-/// Affine evaluation `coeffs·[1 | a]`, clamped to the training range of that
-/// linear predictor. A length-1 coefficient vector is the constant stage.
+/// `coeffs·[1 | a]`, held to the training range of that linear predictor.
 #[inline]
 fn clamped_affine(coeffs: &[f64], range: &[f64; 2], a_row: ArrayView1<'_, f64>) -> f64 {
     let mut acc = coeffs[0];
@@ -342,20 +231,15 @@ fn clamped_affine(coeffs: &[f64], range: &[f64; 2], a_row: ArrayView1<'_, f64>) 
 }
 
 impl ConditionalScoreCovariance {
-    /// The lower-triangular Cholesky factor `L(a)` of `Σ(a)`, written into
-    /// `factor` (shape `K × K`, fully overwritten including the strict upper
-    /// triangle).
+    /// Overwrites `factor` (`K × K`) with the lower-triangular Cholesky factor `L(a)` of `Σ(a)`.
     ///
-    /// `T(a)` is unit lower triangular with `T[j][k] = −φ_{jk}(a)`, so its
-    /// inverse `U = T⁻¹` is unit lower triangular and obtained by one forward
-    /// substitution:
+    /// `U = T(a)⁻¹` is unit lower triangular and comes from one forward substitution,
     ///
     /// ```text
     ///   U[j][j] = 1,   U[j][k] = φ_{jk}(a) + Σ_{m=k+1}^{j−1} φ_{jm}(a)·U[m][k]
     /// ```
     ///
-    /// and `L = U·D^{1/2}`, i.e. `L[j][k] = U[j][k]·√d_k(a)`. Positive
-    /// definiteness needs only `d_k(a) > 0`, which `exp` guarantees.
+    /// and `L[j][k] = U[j][k]·√d_k(a)`.
     pub fn factor_into(
         &self,
         a_row: ArrayView1<'_, f64>,
@@ -425,15 +309,10 @@ impl ConditionalScoreCovariance {
         Ok(())
     }
 
-    /// One admitted [`MarginalSlopeCovariance`] per row of `a_block`, in the
-    /// `Σ = L Lᵀ` low-rank representation whose quadratic forms are exact sums
-    /// of squares.
+    /// One [`MarginalSlopeCovariance`] per row of `a_block`, as `Σ = L Lᵀ`.
     ///
-    /// Materialising the whole stack once is deliberate. The row program
-    /// evaluates `rᵀΣ(a_i)r` inside the inner Newton loop, many times per row
-    /// per outer step; re-running the forward substitution there would put an
-    /// `O(K³)` triangular solve in the hot path to save `K²` doubles of storage.
-    /// The stack costs `K` times the score matrix `z` the family already holds.
+    /// All of them at once, because the row program reads `rᵀΣ(a_i)r` many times per row in the inner
+    /// Newton loop, and an `O(K³)` substitution there would save only `K²` doubles a row.
     pub fn row_covariances(
         &self,
         a_block: ArrayView2<'_, f64>,
@@ -454,14 +333,9 @@ impl ConditionalScoreCovariance {
         Ok(out)
     }
 
-    /// Fit the conditional covariance, or decide there is nothing to fit.
-    ///
-    /// `scores` are the latent scores the row kernel will actually see — i.e.
-    /// AFTER the gam#2768 per-coordinate calibration, because `Σ` is the
-    /// covariance of the axis the likelihood integrates over. Returns `None`
-    /// when `K < 2`, when the basis is degenerate, or when no score pair's
-    /// covariance is significantly non-constant on `a_block`; in every one of
-    /// those the caller must keep the pooled object unchanged.
+    /// Fits the conditional covariance of `scores`, as the row kernel sees them: AFTER their own
+    /// calibration (gam#2768). `None` when `K < 2`, when the basis is degenerate, or when no pair's
+    /// covariance varies on `a_block`; the caller then keeps the pooled one.
     pub fn fit(
         scores: ArrayView2<'_, f64>,
         weights: ArrayView1<'_, f64>,
@@ -487,8 +361,7 @@ impl ConditionalScoreCovariance {
             return Ok(None);
         }
 
-        // Centre on the weighted score mean, so the no-escalation limit of this
-        // model is exactly `marginal_slope_covariance_from_scores`.
+        // About the weighted mean, as `marginal_slope_covariance_from_scores` is.
         let mut score_mean = vec![0.0_f64; k];
         for coordinate in 0..k {
             score_mean[coordinate] = scores
@@ -506,9 +379,8 @@ impl ConditionalScoreCovariance {
             }
         }
 
-        // Centre the basis columns: the score tests are about conditional
-        // structure BEYOND the global level, and a constant column collapses to
-        // ~0 and is dropped by the statistic's own pseudo-inverse rank.
+        // The tests ask for structure BEYOND the global level; the statistic drops a column that is
+        // constant.
         let mut a_centered = a_block.to_owned();
         for column in 0..p {
             let column_mean = a_block
@@ -523,9 +395,7 @@ impl ConditionalScoreCovariance {
                 .mapv_inplace(|value| value - column_mean);
         }
 
-        // The escalation gate: one robust Rao score test per PAIR, on the
-        // cross-product residual. This is the statistic for the sentence the
-        // issue is titled with and nothing wider.
+        // One robust Rao score test per PAIR.
         let mut pair_pvalues = Vec::new();
         let mut any_pair_fires = false;
         for left in 0..k {
@@ -557,14 +427,9 @@ impl ConditionalScoreCovariance {
         }
 
         let basis = build_intercept_basis(a_block);
-        // The band inside which an innovation variance is indistinguishable
-        // from zero. Same form and same coefficient as the PSD band
-        // `MarginalSlopeCovariance::full` admits an eigenvalue inside
-        // (`128·k·ε·max|λ̂|`), against the largest weighted second moment of the
-        // centred scores -- the scale a variance of this sample can have. It is
-        // derived from the sample and the floating-point type, and it exists
-        // because `log 0` is not a number, not because a number had to be
-        // picked.
+        // The band inside which an innovation variance can't be told from zero, `128·k·ε` of the
+        // largest weighted second moment: the one in which `MarginalSlopeCovariance::full` takes an
+        // eigenvalue for zero.
         let score_scale = (0..k)
             .map(|coordinate| {
                 (0..n)
@@ -577,9 +442,8 @@ impl ConditionalScoreCovariance {
             .fold(0.0_f64, f64::max);
         let innovation_floor =
             (128.0 * k as f64 * f64::EPSILON * score_scale).max(f64::MIN_POSITIVE);
-        // One MCD block per coordinate, in order: the triangular structure means
-        // coordinate `j` regresses on the CENTRED scores below it, not on their
-        // innovations, so no state carries between iterations.
+        // Coordinate `j` regresses on the centred SCORES below it and not on their innovations, so
+        // nothing carries over between them.
         let mut coordinates = Vec::with_capacity(k);
         for j in 0..k {
             let (autoregression, autoregression_range, residual) =
@@ -610,14 +474,12 @@ impl ConditionalScoreCovariance {
     }
 }
 
-/// Fit `ζ_j = Σ_{k<j} φ_{jk}(a)·ζ_k + ε_j`, returning the coefficient blocks,
-/// their realised training ranges, and the residual `ε_j`.
+/// Fits `ζ_j = Σ_{k<j} φ_{jk}(a)·ζ_k + ε_j` and returns the coefficients, their training ranges and
+/// `ε_j`.
 ///
-/// Each `φ_{jk}` starts constant. A robust Rao score test of the constant-fit
-/// residual against `ã ⊙ ζ_k` — the exact LM statistic for "the coefficient of
-/// `ζ_k` depends on `a`" — decides whether that one coefficient is promoted to
-/// the full basis. Promotion is per `(j, k)`, so a model with one varying
-/// coupling does not spend `p` parameters on the couplings that are constant.
+/// Each `φ_{jk}` starts constant. A robust Rao test of that fit's residual against `ã ⊙ ζ_k`, the
+/// score statistic for "the coefficient of `ζ_k` depends on `a`", decides whether this one gets the
+/// full basis.
 fn fit_autoregression(
     centered: &Array2<f64>,
     j: usize,
@@ -703,28 +565,20 @@ fn fit_autoregression(
     Ok((blocks, ranges, residual))
 }
 
-/// The robust Rao p-value of "coupling `φ_k` is constant" for every column `k`
-/// of the constant-coupling design `X = ζ_{<j}`, with the constant couplings
-/// `φ̂` ESTIMATED (gam#3448).
+/// The robust Rao p-value of "coupling `φ_k` is constant" for every column `k` of the design
+/// `X = ζ_{<j}`, with the constant couplings `φ̂` ESTIMATED (gam#3448).
 ///
-/// The score `S_k(φ̂) = Σ_i w_i r_i ζ_ik ã_i` of the stage-1 residual
-/// `r = ζ_j − Xφ̂` moves with `φ̂` at first order, `∂S_k/∂φ = −G_k` with
-/// `G_k = Σ_i w_i ζ_ik ã_i X_iᵀ`, and the ridge solve gives
-/// `φ̂ − φ = M⁻¹ Σ_i w_i r_i X_i` for `M = XᵀWX + λR`. `E[G_k]/n` is
-/// `Cov(a, Σ_{<j,k}(a))`, which is not zero in exactly the regime this stage
-/// runs in: the pair gate fired because some `Σ(a)` moves, and the null
-/// "`φ_k` is constant" still lets `Σ_{<j}(a)` move. The contributions therefore
-/// carry the propagated stage,
+/// The score `S_k(φ̂) = Σ_i w_i r_i ζ_ik ã_i` of the residual `r = ζ_j − Xφ̂` moves with `φ̂` at first
+/// order: `∂S_k/∂φ = −G_k` with `G_k = Σ_i w_i ζ_ik ã_i X_iᵀ`, and
+/// `φ̂ − φ = M⁻¹ Σ_i w_i r_i X_i` for `M = XᵀWX + λR`. `E[G_k]/n = Cov(a, Σ_{<j,k}(a))` is not zero
+/// here: this stage runs because some `Σ(a)` moves. The contributions therefore are
 ///
 /// ```text
-/// ψ_i = w_i r_i ζ_ik ã_i − G_k M⁺ (w_i r_i X_i),
+/// ψ_i = w_i r_i ζ_ik ã_i − G_k M⁺ (w_i r_i X_i).
 /// ```
 ///
-/// so the meat is the variance of the score as it is computed, not as if `φ`
-/// were known. The estimated score means and the weighted centring of `ã` need
-/// no term: their derivatives `Σ w ζ_k ã`, `Σ w r ã` and `Σ w r ζ_k` are
-/// zero-mean under the null (calibrated scores, and the stage-1 normal
-/// equations).
+/// The estimated means of the scores and the centring of `ã` need no term: their derivatives
+/// `Σ w ζ_k ã`, `Σ w r ã` and `Σ w r ζ_k` have mean zero under the null.
 fn coupling_interaction_pvalues(
     design: ArrayView2<'_, f64>,
     residual: &[f64],
@@ -747,7 +601,7 @@ fn coupling_interaction_pvalues(
             .iter_mut()
             .for_each(|value| *value *= influence_scale);
     }
-    // The normal matrix `weighted_ridge_columns` solved in stage 1.
+    // The matrix that `weighted_ridge_columns` solved with.
     let mut normal = design.t().dot(&weighted_design);
     normal += &(ridge_penalty(design, weights) * AUTO_Z_CONDITIONAL_RIDGE_REL);
     let m_pinv = preconditioned_normal_pseudoinverse(&normal, n)?;
@@ -784,27 +638,8 @@ fn coupling_interaction_pvalues(
     Ok(p_values)
 }
 
-/// Fit `log d(a) = γᵀ[1 | a]` for the innovation `ε` by exact Fisher scoring of
-/// the Gaussian log-linear variance model, gated by a Breusch-Pagan score test.
-///
-/// With `ε_i ~ N(0, d_i)`, `d_i = exp(A_iᵀγ)`, the weighted log-likelihood score
-/// and Fisher information are
-///
-/// ```text
-///   s(γ) = ½ Σ_i w_i A_i (ε_i²/d_i − 1),     I(γ) = ½ Σ_i w_i A_i A_iᵀ
-/// ```
-///
-/// so the scoring step is `Δγ = (Σ w A Aᵀ)⁻¹ Σ w A (ε²/d − 1)`: the halves
-/// cancel and the information does not depend on the response. That is why this
-/// is a short exact loop rather than the log-of-squares linear regression
-/// (Harvey's two-step), whose intercept carries the `E[log χ²₁] = −1.2704` bias
-/// and whose slopes are inefficient.
-///
-/// `Σ w A Aᵀ` is the EXPECTED information, not the observed one — the observed
-/// Hessian carries an `ε²/d` weight — so the undamped step overshoots and the
-/// iteration is monotone in the log-likelihood but not in any norm of the step.
-/// The loop is therefore a line-searched ascent, not a bare Newton iteration;
-/// see the body for the measurement that forced it.
+/// Fits `log d(a) = γᵀ[1 | a]` for the innovation `ε`: a constant, or
+/// [`fisher_score_log_linear_variance`] when a Breusch-Pagan test finds that it varies.
 fn fit_log_innovation(
     residual: &[f64],
     basis: ArrayView2<'_, f64>,
@@ -829,15 +664,9 @@ fn fit_log_innovation(
     let constant = vec![homoskedastic.ln()];
     let constant_range = [constant[0], constant[0]];
 
-    // A direction the sample does not distinguish from a point. Collinear
-    // scores are a REAL and expected input -- `MarginalSlopeCovariance::full`
-    // says so, and admits an eigenvalue anywhere inside its own solver band as
-    // an exact zero -- so this cannot be a refusal. It is instead the one place
-    // the log parameterisation needs a floor, because `log 0` is not a number:
-    // the innovation is held at the same band `full` clamps inside, which
-    // contributes no spread at the working precision and keeps `Σ(a)` positive
-    // definite rather than singular. Below it there is nothing to model, so the
-    // Breusch-Pagan stage is skipped as well.
+    // Collinear scores are an expected input and not refused. `log 0` is no number, so the innovation
+    // is held at the band inside which `MarginalSlopeCovariance::full` takes an eigenvalue for zero: it
+    // adds no spread at the working precision. Below it there is nothing to model.
     if raw <= innovation_floor {
         return Ok((constant, constant_range));
     }
@@ -859,20 +688,17 @@ fn fit_log_innovation(
     Ok((gamma, range))
 }
 
-/// Maximum-likelihood fit of the Gaussian log-linear variance model
-/// `ε_i ~ N(0, exp(A_iᵀγ))` by exact Fisher scoring with a step-halving line
-/// search, started from the constant model `γ = (seed_log_variance, 0, …)`.
+/// The Gaussian maximum-likelihood fit of `ε_i ~ N(0, exp(A_iᵀγ))` by Fisher scoring with a line
+/// search, from the constant model `γ = (seed_log_variance, 0, …)`.
 ///
-/// With `d_i = exp(A_iᵀγ)` the weighted log-likelihood score and Fisher
-/// information are `s(γ) = ½ Σ_i w_i A_i (ε_i²/d_i − 1)` and
-/// `I(γ) = ½ Σ_i w_i A_i A_iᵀ`, so the scoring step is the weighted
-/// least-squares fit of `ε²/d − 1` on `A`. The returned `γ` is the fixed point
-/// where that step vanishes, i.e. `Σ_i w_i A_i (ε_i²/d_i − 1) = 0`: the ridge of
-/// the step's solve damps the step and never moves the root.
+/// With `d_i = exp(A_iᵀγ)` the score is `s(γ) = ½ Σ_i w_i A_i (ε_i²/d_i − 1)` and the information
+/// `I(γ) = ½ Σ_i w_i A_i A_iᵀ`, so the step is the weighted least-squares fit of `ε²/d − 1` on `A`. The
+/// `γ` returned solves `s(γ) = 0`: the ridge of that fit damps the step and does not move the root.
 ///
-/// Shared by the conditional score covariance's innovation variances and the
-/// K = 1 conditional latent calibration (gam#4019), so both variance models
-/// are the same estimator.
+/// A regression of `log ε²` (Harvey) would take one step, but its intercept is biased by
+/// `E[log χ²₁] = −1.2704` and its slopes are inefficient.
+///
+/// The one estimator of a moving variance, here and in the calibration of a single score (gam#4019).
 pub(crate) fn fisher_score_log_linear_variance(
     residual: &[f64],
     basis: ArrayView2<'_, f64>,
@@ -884,15 +710,10 @@ pub(crate) fn fisher_score_log_linear_variance(
     let mut gamma = vec![0.0_f64; width];
     gamma[0] = seed_log_variance;
 
-    // The Gaussian log-likelihood of the log-linear variance model, up to a
-    // constant: `ℓ(γ) = −½ Σ w (A_iᵀγ + ε_i²·exp(−A_iᵀγ))`, with the rounding band
-    // of the arithmetic that assembles it. `A_iᵀγ` is a `width`-term inner
-    // product, five more rounded operations form the row term (the square, the
-    // exponential, a product, a sum and the weight), and `n − 1` additions sum the
-    // rows, so the band is `γ_{n+width+4}` of the terms' absolute sum. Non-finite
-    // is a legitimate answer — an iterate that drives `exp(−A_iᵀγ)` past the
-    // representable range is simply not an ascent step, and the line search
-    // below halves past it rather than the whole fit refusing.
+    // `ℓ(γ) = −½ Σ w (A_iᵀγ + ε_i²·exp(−A_iᵀγ))` up to a constant, with its rounding band. `A_iᵀγ` is an
+    // inner product of `width` terms, five more operations form the term of the row, and `n − 1`
+    // additions sum them: `γ_{n+width+4}` of the absolute sum. An iterate past the range of `exp` is no
+    // step up, and the line search halves it.
     let log_likelihood = |coefficients: &[f64]| -> Option<(f64, f64)> {
         let mut total = 0.0_f64;
         let mut magnitude = 0.0_f64;
@@ -917,29 +738,15 @@ pub(crate) fn fisher_score_log_linear_variance(
         })
     };
 
-    // Fisher scoring with a step-halving line search.
-    //
-    // The scoring step `Δγ = (Σ w A Aᵀ)⁻¹ Σ w A (ε²/d − 1)` is literally a
-    // weighted least-squares fit of `u_i = ε_i²/d_i − 1` on `A`, so it is taken
-    // with the same regularised primitive the coupling stage uses; the two then
-    // degrade identically on a rank-deficient span instead of one of them having
-    // its own hand-rolled normal equations.
-    //
-    // The line search is not optional. `Σ w A Aᵀ` is the EXPECTED information;
-    // the observed one carries an `ε²/d` weight, so the undamped step
-    // systematically overshoots and the iteration is not monotone in any norm of
-    // the step. Measured on a cubic span: the raw step's `max|A·Δγ|` went
-    // 3.21 → 1.04 → 1.66, and an earlier "stop when the step stops shrinking"
-    // rule took that third reading as convergence and returned a `log d` short of
-    // the optimum by 4.5 nats. Damping restores monotone ASCENT, which is the
-    // property a strictly concave objective actually supports, and the same run
-    // then converges in 22 accepted steps.
+    // The line search is needed. `Σ w A Aᵀ` is the EXPECTED information and the observed one carries a
+    // weight `ε²/d`, so the full step overshoots: on a cubic span `max|A·Δγ|` went 3.21, 1.04, 1.66, and
+    // a rule that stopped when the step no longer shrank ended 4.5 nats of `log d` short of the optimum.
+    // Damped, the likelihood rises with every step, and it is strictly concave.
     let (mut current, mut current_band) = log_likelihood(&gamma).ok_or_else(|| {
         format!("log-linear variance seed log v = {} is not evaluable", gamma[0])
     })?;
-    // Every step that continues gains more than the two evaluations' bands, and a
-    // concave likelihood bounded above admits only finitely many such gains, so
-    // the ascent ends on its own derived exits and needs no iteration cap.
+    // Every step that continues gains more than the bands of its two evaluations, and a concave
+    // likelihood bounded above has only finitely many such gains: no cap on the steps is needed.
     loop {
         let mut deviation = Array1::<f64>::zeros(n);
         for row in 0..n {
@@ -957,10 +764,8 @@ pub(crate) fn fisher_score_log_linear_variance(
             deviation.as_slice().expect("deviation is standard layout"),
             weights,
         )?;
-        // Halve until the step ascends. Two derived exits and no chosen
-        // tolerance: a trial that no longer moves `γ` at all in floating point
-        // cannot ascend, and a gain inside the two evaluations' rounding bands is
-        // not a gain the arithmetic attests to.
+        // Halve until the step ascends, by more than the rounding bands. A trial that no longer moves
+        // `γ` can't.
         let mut trial = 1.0_f64;
         let mut accepted: Option<(Vec<f64>, f64, f64)> = None;
         while trial > 0.0 {
@@ -1001,8 +806,6 @@ pub(crate) fn fisher_score_log_linear_variance(
 }
 
 /// `[min, max]` of `coeffs·[1 | a]` over the training rows that carry weight.
-/// A constant stage returns its own degenerate range, so evaluation has exactly
-/// one code path.
 fn linear_predictor_range(
     coeffs: &[f64],
     basis: ArrayView2<'_, f64>,
@@ -1030,9 +833,8 @@ fn linear_predictor_range(
     [low, high]
 }
 
-/// Weighted ridge of `response` on `design` with the same relative,
-/// column-scaled Tikhonov penalty the conditional location-scale stages use.
-/// Returns the coefficients and the fitted values.
+/// Weighted ridge of `response` on `design`, with the penalty of the calibration of the scores. Returns
+/// the coefficients and the fitted values.
 fn weighted_ridge_columns(
     design: ArrayView2<'_, f64>,
     response: &[f64],
@@ -1054,9 +856,8 @@ fn weighted_ridge_columns(
     ))
 }
 
-/// The relative, column-scaled Tikhonov penalty `R = diag(Σ_i w_i x_ij²)` of
-/// [`weighted_ridge_columns`], floored positive so an all-zero column still
-/// receives a finite ridge.
+/// The penalty `R = diag(Σ_i w_i x_ij²)` of [`weighted_ridge_columns`], floored above zero for a column
+/// of zeros.
 fn ridge_penalty(design: ArrayView2<'_, f64>, weights: ArrayView1<'_, f64>) -> Array2<f64> {
     let width = design.ncols();
     let mut penalty = Array2::<f64>::zeros((width, width));

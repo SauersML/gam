@@ -24,10 +24,10 @@ fn equal_means(groups: &[Vec<f64>]) -> f64 {
     1.0 - law.cdf((between / above) / (within / below))
 }
 
-/// Five populations differ in two covariates that move a score. `gam fit` with `options` transforms
-/// the score to a normal one, given the covariates, and then neither the means nor the variances of
-/// the populations differ. Returns the saved model.
-fn equalized(options: &[&str]) -> String {
+/// Five populations differ in two covariates that move a score. `gam fit` transforms the score to a
+/// normal one, given the covariates, and then neither the means nor the variances of the populations
+/// differ. `scales` is added to the options of the smooth. Returns the saved model.
+fn equalized(scales: &str) -> String {
     let mut rng = StdRng::seed_from_u64(7);
     let mut x = vec![Vec::new(); 5];
     for i in 0..1500 {
@@ -51,8 +51,10 @@ fn equalized(options: &[&str]) -> String {
     let names = ["x1", "x2", "x3", "x4", "x5"];
     columns.extend(names.iter().zip(&x).map(|(name, values)| (*name, &values[..])));
     write_csv(&data, &columns);
-    let smooth = "duchon(x1, x2, x3, x4, x5, centers=12, order=0, power=8, length_scale=auto)";
-    let options = [&["--family", "transformation-normal"][..], options].concat();
+    let smooth = format!(
+        "duchon(x1, x2, x3, x4, x5, centers=12, order=0, power=8, length_scale=auto{scales})"
+    );
+    let options = ["--family", "transformation-normal"];
     cli_fit(&data, &format!("score ~ {smooth}"), &options, &model);
     // `gam predict` gives the mean of the response; the normal value of a row is its score.
     let mut command = Command::new(gam::gam_binary!());
@@ -83,12 +85,12 @@ fn equalized(options: &[&str]) -> String {
 
 #[test]
 fn a_transformed_score_has_one_law_in_every_population() {
-    equalized(&[]);
+    equalized("");
 }
 
 /// With a length scale for each covariate.
 #[test]
 fn a_transformed_score_has_one_law_in_every_population_with_scaled_axes_4567() {
-    let model = equalized(&["--scale-dimensions"]);
+    let model = equalized(", scale_dims=true");
     assert!(model.contains("\"aniso_log_scales\":["), "the axes have no scales of their own");
 }

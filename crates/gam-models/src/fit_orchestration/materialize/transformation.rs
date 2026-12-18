@@ -41,7 +41,6 @@ pub(crate) fn materialize_transformation_normal<'a>(
         data,
         col_map,
         &mut inference_notes,
-        config.scale_dimensions,
         &config.smooths,
         None,
     )?;

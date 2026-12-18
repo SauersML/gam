@@ -142,7 +142,7 @@ fn descending_ray_reading(
             penalties.push((block.unwrap_or(0), rho_first, 1, slope));
             rho_first += 1;
         }
-        // A held direction has no strength to raise, nor has a volume, which comes as one.
+        // A held direction has no strength to raise.
         if let Some(held) = bundle.held() {
             let off_place = held.direction.dot(start) - held.place;
             penalties.push((0, rho_first, 0, held.strength * off_place * held.direction.dot(delta)));
@@ -493,13 +493,20 @@ struct AcceptedStep {
     decrease: f64,
 }
 
-/// Why a trial step was refused; the index into the terminal rejection counts.
-#[derive(Clone, Copy)]
+/// Why a trial step was refused.
 enum Refusal {
-    Model = 0,
-    Likelihood = 1,
-    Objective = 2,
-    Feasibility = 3,
+    Model,
+    /// The family has no likelihood or no curvature there, and what it says about it.
+    Likelihood(String),
+    Objective,
+    Feasibility,
+}
+
+impl Refusal {
+    fn no_likelihood(error: CustomFamilyError) -> Self {
+        log::debug!("[joint-newton] trial refused: {error}");
+        Self::Likelihood(error.to_string())
+    }
 }
 
 /// The largest magnitude in `values`, NaN when one is NaN.
@@ -680,6 +687,8 @@ struct Problem<'a, F> {
     specs: &'a [ParameterBlockSpec],
     options: &'a BlockwiseFitOptions,
     roots: BlockPenaltyRoots,
+    /// The whole penalty over the coefficients of all blocks.
+    penalty: PenaltyRows,
     ranges: Vec<(usize, usize)>,
     total_p: usize,
     total_n: usize,
@@ -838,15 +847,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
         let Some(information) = at.information.as_ref() else {
             return Ok(None);
         };
-        information.term(self.family, &at.states, self.specs, at.workspace.as_ref())
-    }
-
-    /// The penalty as it acts at `beta`. The curvature of a volume beside the penalties moves with
-    /// the coefficients.
-    fn penalty_at(&self, beta: &Array1<f64>) -> PenaltyRows {
-        let joint = self.options.joint_penalties.as_deref().map(|bundle| bundle.at(beta.view()));
-        let held = joint.as_deref().and_then(|bundle| bundle.held());
-        self.roots.rows(&self.ranges, self.total_p, held)
+        information.term(self.family, &at.states, self.specs)
     }
 
     /// How fast `F` falls along `delta` at a trial, which keeps the Jeffreys term for the next
@@ -860,12 +861,11 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
         trial.jeffreys = self.jeffreys_term(trial)?;
         let prior =
             trial.jeffreys.as_ref().map_or(0.0, |jeffreys| jeffreys.term.gradient.dot(delta));
-        let penalty = self.penalty_at(&beta);
-        let rise = penalty.pull(&beta).dot(&penalty.root.dot(delta));
+        let rise = self.penalty.pull(&beta).dot(&self.penalty.root.dot(delta));
         Ok(trial.gradient.dot(delta) + prior - rise)
     }
 
-    /// Try the step `delta` from `at`, which a family barrier may shorten in place. The `first`
+    /// Try the step `delta` from `at`, which the family's domain may shorten in place. The `first`
     /// trial of a cycle is usually accepted, so its likelihood is read off a workspace that its
     /// gradient then reads too.
     ///
@@ -878,25 +878,18 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
         &self,
         at: &Iterate,
         model: &FaceModel,
-        block_constraints: &[Option<ConstraintSet>],
+        constraints: Option<&ConstraintSet>,
         delta: &mut Array1<f64>,
         search: &mut Search,
         first: bool,
     ) -> Result<Result<Iterate, Refusal>, CustomFamilyError> {
-        // A family barrier it does not state as linear rows. A step of the
-        // face model already satisfies the rows.
-        match compute_joint_feasibility_alpha(self.family, &at.states, &self.ranges, delta) {
-            Ok((fraction, block)) if fraction <= 0.0 => {
-                let stated_as_rows = block
-                    .and_then(|index| block_constraints.get(index))
-                    .is_some_and(Option::is_some);
-                if !stated_as_rows {
-                    return Ok(Err(Refusal::Feasibility));
-                }
-            }
-            Ok((fraction, _)) if fraction < 1.0 => *delta *= fraction,
-            Ok(_) => {}
-            Err(_) => return Ok(Err(Refusal::Feasibility)),
+        // The step of the face model satisfies the stated rows. Only the family knows a domain
+        // that is none of them.
+        match self.family.max_feasible_joint_step_size(&at.states, delta) {
+            Ok(None) => {}
+            Ok(Some(share)) if share > 0.0 && share <= 1.0 => *delta *= share,
+            Ok(Some(_)) => return Ok(Err(Refusal::Feasibility)),
+            Err(error) => return Ok(Err(Refusal::no_likelihood(error.into()))),
         }
         let length = model.length(delta);
         // No step is feasible too, so the model rises along its own step only by what the rounding
@@ -911,32 +904,40 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
         let half_digits = f64::EPSILON.sqrt() * (1.0 + start.abs());
         let by_slopes = predicted <= half_digits;
         let mut states = at.states.clone();
+        let (mut change, mut largest) = (Array1::<f64>::zeros(self.total_p), 0.0_f64);
         for (b, &(start, end)) in self.ranges.iter().enumerate() {
             let raw = &at.states[b].beta + &delta.slice(s![start..end]);
             let updated =
                 self.family.post_update_block_beta(&states, b, &self.specs[b], raw.clone())?;
-            reject_constrained_post_update_repair(
-                b,
-                &self.specs[b],
-                &raw,
-                &updated,
-                block_constraints[b].as_ref(),
-            )?;
+            if updated.len() != raw.len() {
+                return Err(CustomFamilyError::DimensionMismatch {
+                    reason: format!(
+                        "block '{}': the family's update of {} coefficients has {}",
+                        self.specs[b].name,
+                        raw.len(),
+                        updated.len(),
+                    ),
+                });
+            }
+            if updated != raw {
+                largest =
+                    raw.iter().chain(&updated).fold(largest, |top, value| top.max(value.abs()));
+                change.slice_mut(s![start..end]).assign(&(&updated - &raw));
+            }
             states[b].beta.assign(&updated);
+        }
+        if let Some(constraints) = constraints.filter(|_| change.iter().any(|&way| way != 0.0)) {
+            reject_constrained_post_update_repair(constraints, &change, largest)?;
         }
         refresh_all_block_etas(self.family, self.specs, &mut states)?;
         let penalty = self.roots.value(&states);
-        // A volume has no value where its size is not positive.
-        if !penalty.value.is_finite() {
-            return Ok(Err(Refusal::Feasibility));
-        }
         let mut information = None;
         if at.information.is_some()
             && let Some(basis) = self.jeffreys_basis.as_ref()
         {
             match JeffreysInformation::at(self.family, &states, self.specs, basis) {
                 Ok(found) => information = found,
-                Err(_) => return Ok(Err(Refusal::Likelihood)),
+                Err(error) => return Ok(Err(Refusal::no_likelihood(error))),
             }
         }
 
@@ -949,13 +950,9 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
                 .max(if by_slopes { half_digits } else { 0.0 });
         let evaluated =
             self.trial_log_likelihood(&states, highest - without_likelihood.value, first);
-        let refuse = |error: CustomFamilyError| {
-            log::debug!("[joint-newton] trial refused: {error}");
-            Ok(Err(Refusal::Likelihood))
-        };
         let (log_likelihood, workspace) = match evaluated {
             Ok(evaluated) => evaluated,
-            Err(error) => return refuse(error),
+            Err(error) => return Ok(Err(Refusal::no_likelihood(error))),
         };
         let knows_term = self.jeffreys_basis.is_none() || at.information.is_some();
         if knows_term && !by_slopes {
@@ -997,13 +994,13 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
                 if error.is_trial_point_infeasible()
                     || matches!(error, CustomFamilyError::NumericalFailure { .. }) =>
             {
-                return refuse(error);
+                return Ok(Err(Refusal::no_likelihood(error)));
             }
             Err(error) => return Err(error),
         };
         match self.with_curvature(trial, hessian) {
             Ok(trial) => judge(trial),
-            Err(error) => refuse(error),
+            Err(error) => Ok(Err(Refusal::no_likelihood(error))),
         }
     }
 
@@ -1019,11 +1016,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
         terminal_convergence_state: Option<gam_problem::InnerConvergenceTerminalState>,
         cycles: usize,
     ) -> Result<BlockwiseInnerResult, CustomFamilyError> {
-        let block_constraints =
-            collect_block_linear_constraints(self.family, &at.states, self.specs)?;
-        let constraints =
-            assemble_joint_linear_constraints(&block_constraints, &self.ranges, self.total_p)?;
-        let active_constraints = match constraints {
+        let active_constraints = match joint_constraint_set(self.family, &at.states, self.specs)? {
             Some(constraints) => {
                 tight_face(&constraints, &flatten_state_betas(&at.states, self.specs))?.map(Arc::new)
             }
@@ -1154,6 +1147,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         family,
         specs,
         options,
+        penalty: roots.rows(&ranges, total_p),
         roots,
         ranges,
         total_p,
@@ -1167,11 +1161,6 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
     };
     let (ranges, s_lambdas) = (problem.ranges.as_slice(), problem.roots.s_lambdas());
     let start = problem.iterate(states, None, None)?;
-    if !start.penalty.value.is_finite() {
-        return Err(CustomFamilyError::trial_point(
-            "the coefficient solve starts where the volume beside its penalties has no size",
-        ));
-    }
     let hessian = problem.hessian(&start)?;
     joint_hessian_finite_check(&hessian)?;
     let mut at = problem.with_curvature(start, hessian)?;
@@ -1200,9 +1189,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         // ---- the model at this iterate
         let objective = at.objective.value;
         let beta = flatten_state_betas(&at.states, specs);
-        let penalty = problem.penalty_at(&beta);
-        let block_constraints = collect_block_linear_constraints(family, &at.states, specs)?;
-        let constraints = assemble_joint_linear_constraints(&block_constraints, ranges, total_p)?;
+        let constraints = joint_constraint_set(family, &at.states, specs)?;
         let likelihood = match at.hessian.take() {
             Some(hessian) => hessian,
             None => problem.hessian(&at)?,
@@ -1240,7 +1227,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             slope: &slope,
             slope_band: &slope_band,
             scale: scale.view(),
-            penalty: &penalty,
+            penalty: &problem.penalty,
         };
         let model = if slope.iter().all(|value| value.is_finite()) {
             Some(FaceModel::new(expansion, &beta, constraints.as_ref())?)
@@ -1258,13 +1245,13 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             along_the_face.assign(&slope);
             inf_norm(&slope)
         };
-        let stationarity_scale = gradient_inf.max(inf_norm(&penalty.gradient(&beta)));
+        let stationarity_scale = gradient_inf.max(inf_norm(&problem.penalty.gradient(&beta)));
         let residual_tol = inner_tol * (1.0 + stationarity_scale);
         if residual < best_residual {
             best_residual = residual;
             best_residual_cycle = cycle;
         }
-        terminal = Some(gam_problem::InnerConvergenceTerminalState::JointNewton {
+        terminal = Some(gam_problem::InnerConvergenceTerminalState {
             cycle,
             stationarity_residual: residual,
             residual_tol,
@@ -1352,7 +1339,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                     ranges,
                     s_lambdas,
                     specs,
-                    joint_bundle.map(|bundle| bundle.at(step.from.view())).as_deref(),
+                    joint_bundle,
                     step.decrease,
                     objective_tol,
                 )
@@ -1370,14 +1357,20 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             let whole = spectrum.identified_step_length();
             search.radius = search.radius.max(whole).min(JOINT_TRUST_RADIUS_CEILING);
         }
-        let mut refusals = [0usize; 4];
+        let (mut refusals, mut no_likelihood) = ([0usize; 4], None);
         let accepted = loop {
             let mut delta = step_within(search.radius)?;
             let first = refusals == [0; 4];
-            match problem.try_step(&at, &model, &block_constraints, &mut delta, &mut search, first)?
-            {
+            let walls = constraints.as_ref();
+            match problem.try_step(&at, &model, walls, &mut delta, &mut search, first)? {
                 Ok(next) => break Some((next, inf_norm(&delta))),
-                Err(refusal) => refusals[refusal as usize] += 1,
+                Err(Refusal::Model) => refusals[0] += 1,
+                Err(Refusal::Likelihood(why)) => {
+                    refusals[1] += 1;
+                    no_likelihood = Some(why);
+                }
+                Err(Refusal::Objective) => refusals[2] += 1,
+                Err(Refusal::Feasibility) => refusals[3] += 1,
             }
             if search.radius <= JOINT_TRUST_RADIUS_FLOOR {
                 break None;
@@ -1394,6 +1387,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             reason = Reason::FullyRejectedAtTrustRegionFloor {
                 joint_trust_radius: search.radius,
                 rejection_counts: refusals,
+                no_likelihood,
             };
             break;
         };
@@ -1406,14 +1400,9 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         at = next;
     }
 
-    if let Some(gam_problem::InnerConvergenceTerminalState::JointNewton {
-        resolvable_negative_curvature,
-        termination_reason,
-        ..
-    }) = terminal.as_mut()
-    {
-        *resolvable_negative_curvature = saddle;
-        *termination_reason = reason;
+    if let Some(terminal) = terminal.as_mut() {
+        terminal.resolvable_negative_curvature = saddle;
+        terminal.termination_reason = reason;
     }
     log::debug!(
         "[joint-newton] terminal converged={} cycles={cycles}/{inner_max_cycles} \

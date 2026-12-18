@@ -46,7 +46,7 @@ use inference::{
     AcceptedFit, CoefficientCovariance, FittedDispersion, ModeFactors, NearestFeasible,
     reserve_inference_memory,
 };
-use search::{SearchProblem, ShapeSearch};
+use search::{SearchProblem, ShapeSearch, outer_information_count};
 
 /// Fit an external design. `heuristic_log_lambdas` is where the smoothing search
 /// starts, when it has one value for each penalty.
@@ -143,12 +143,8 @@ pub(crate) fn optimize_external_design_with_specs(
     // The directions to integrate are chosen once, at the certified optimum of Laplace's
     // criterion (#1082).
     state.set_skewed_directions(super::reml::outer_eval::SkewedDirections::Deferred);
-    let scale = cfg
-        .likelihood
-        .resolved_scale()
-        .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
     // Before any warm start can reach the state (#2363).
-    freeze_lambda_search_nuisance_at_canonical_anchor(&state, &scale, k, 0)?;
+    freeze_lambda_search_nuisance_at_canonical_anchor(&state, 0)?;
     // `W` is the working weight at the cold P-IRLS start under the frozen
     // nuisance, so the domain follows the response's units (#2812, #2902). It
     // needs no inner solve.
@@ -171,7 +167,7 @@ pub(crate) fn optimize_external_design_with_specs(
         cfg: Arc::clone(&cfg),
         weights: w,
         columns: p,
-        scale,
+        information_count: outer_information_count(cfg.likelihood.resolved_scale()?, w),
         heuristic: heuristic_log_lambdas
             .filter(|given| given.len() == k)
             .map(ArrayView1::from),
@@ -267,11 +263,11 @@ pub(crate) fn optimize_external_design_with_specs(
     }
 
     let gaussian = cfg.likelihood.spec.is_gaussian_identity();
-    let free = accept_fit(&state, &cfg, None, y, w, offset, &rho)?;
+    let free = accept_fit(&state, &cfg, None, &rho)?;
     let constrained = constraints
         .as_ref()
         .filter(|_| !gaussian)
-        .map(|constraints| accept_fit(&state, &cfg, Some(constraints), y, w, offset, &rho))
+        .map(|constraints| accept_fit(&state, &cfg, Some(constraints), &rho))
         .transpose()?;
     let accepted = constrained.as_ref().unwrap_or(&free);
     let rows = crate::model_types::weighted_row_count(w);
@@ -523,18 +519,11 @@ fn accept_fit(
     state: &RemlState<'_>,
     cfg: &RemlConfig,
     constraints: Option<&pirls::LinearInequalityConstraints>,
-    y: ArrayView1<'_, f64>,
-    w: ArrayView1<'_, f64>,
-    offset: ArrayView1<'_, f64>,
     rho: &Array1<f64>,
 ) -> Result<PirlsResult, EstimationError> {
     // The search's last mode is at this ρ.
-    let mode = state
-        .warm_start_beta
-        .read()
-        .expect("warm-start beta lock poisoned")
-        .clone();
-    fit_from(state, cfg, constraints, y, w, offset, rho, mode.as_ref())
+    let mode = state.current_original_basis_beta().map(Coefficients::new);
+    fit_from(state, cfg, constraints, rho, mode.as_ref())
 }
 
 /// [`accept_fit`] from the coefficients `start`, or from none where they lead nowhere.
@@ -542,9 +531,6 @@ fn fit_from(
     state: &RemlState<'_>,
     cfg: &RemlConfig,
     constraints: Option<&pirls::LinearInequalityConstraints>,
-    y: ArrayView1<'_, f64>,
-    w: ArrayView1<'_, f64>,
-    offset: ArrayView1<'_, f64>,
     rho: &Array1<f64>,
     start: Option<&Coefficients>,
 ) -> Result<PirlsResult, EstimationError> {
@@ -564,9 +550,9 @@ fn fit_from(
             rho,
             pirls::PirlsProblem {
                 x: state.x(),
-                offset,
-                y,
-                priorweights: w,
+                offset: state.offset.view(),
+                y: state.y,
+                priorweights: state.weights,
                 gaussian_fixed_cache: statistics.as_deref(),
                 glm_first_step_gram: None,
             },
@@ -581,7 +567,7 @@ fn fit_from(
             !held,
             None,
         )
-        .map(|(mut fit, _)| {
+        .map(|mut fit| {
             if held {
                 fit.likelihood = cfg.likelihood.clone();
             }

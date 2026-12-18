@@ -1,7 +1,3 @@
-// Real concern-organized submodule of the gamlss family stack.
-// Cross-module items are re-exported flat through the parent (`gamlss.rs`),
-// so `use super::*;` makes the sibling-concern symbols this module references
-// resolve through the parent namespace.
 use super::*;
 
 use gam_row_macros::row_atom;
@@ -475,82 +471,50 @@ pub(crate) fn binomial_location_scale_core(
     let el_slice = eta_ls.as_slice().expect("eta_ls must be contiguous");
     let ew_slice = etawiggle.map(|w| w.as_slice().expect("etawiggle must be contiguous"));
 
-    // Write each row's six scalars directly into preallocated output buffers
-    // in parallel, reducing the per-row log-likelihood alongside. The previous
-    // path collected a `Vec<BinomialLocationScaleRow>` (its scalar fields plus
-    // alignment) and then serially scattered into the `Array1`s, which at
-    // large scale n=3e5 cost ~50 MB of transient allocation and a
-    // single-threaded post-pass.
+    // Every row writes straight into the output arrays: collecting rows and scattering them
+    // afterwards costs about 50 MB and a serial pass at n = 3e5.
     let mut sigma = vec![0.0_f64; n];
     let mut q0 = vec![0.0_f64; n];
     let mut mu = vec![0.0_f64; n];
     let mut dmu_dq = vec![0.0_f64; n];
     let mut d2mu_dq2 = vec![0.0_f64; n];
     let mut d3mu_dq3 = vec![0.0_f64; n];
-
-    /// Wrapper to send raw pointers across threads for disjoint per-row writes.
-    /// Each parallel iteration writes to a unique index `i`, and the caller
-    /// ensures the pointers outlive the parallel region (see SAFETY: notes
-    /// on each `unsafe` site below).
-    #[derive(Clone, Copy)]
-    struct SendPtr(*mut f64);
-    // SAFETY: pointers are constructed from live writable buffers and used
-    // only for disjoint per-row writes inside a bounded parallel region; the
-    // owning `Vec`s outlive the region.
-    unsafe impl Send for SendPtr {}
-    // SAFETY: same live-buffer and disjoint-index invariants as `Send`; no
-    // two threads write the same offset through any shared `SendPtr` value.
-    unsafe impl Sync for SendPtr {}
-    impl SendPtr {
-        #[inline(always)]
-        // SAFETY: `self.0` points to a live writable allocation with length
-        // greater than `i`, and `i` is exclusively owned by the calling
-        // parallel iteration.
-        unsafe fn write(self, i: usize, v: f64) {
-            // SAFETY: see `write`'s function-level note: `i` is in-bounds
-            // and exclusively owned by this iteration.
-            unsafe { *self.0.add(i) = v };
-        }
+    let mut row_log_likelihoods = vec![0.0_f64; n];
+    let first_error = (
+        &mut sigma,
+        &mut q0,
+        &mut mu,
+        &mut dmu_dq,
+        &mut d2mu_dq2,
+        &mut d3mu_dq3,
+        &mut row_log_likelihoods,
+    )
+        .into_par_iter()
+        .enumerate()
+        .find_map_first(|(i, (sigma, q0, mu, d1, d2, d3, ll))| {
+            let row = match binomial_location_scalerow(
+                y_slice[i],
+                w_slice[i],
+                et_slice[i],
+                el_slice[i],
+                ew_slice.map_or(0.0, |w| w[i]),
+                link_kind,
+            ) {
+                Ok(row) => row,
+                Err(error) => return Some(error),
+            };
+            *sigma = row.sigma;
+            *q0 = row.q0;
+            *mu = row.inverse_link.mu;
+            *d1 = row.inverse_link.d1;
+            *d2 = row.inverse_link.d2;
+            *d3 = row.inverse_link.d3;
+            *ll = row.ll;
+            None
+        });
+    if let Some(error) = first_error {
+        return Err(error);
     }
-
-    let sigma_p = SendPtr(sigma.as_mut_ptr());
-    let q0_p = SendPtr(q0.as_mut_ptr());
-    let mu_p = SendPtr(mu.as_mut_ptr());
-    let dmu_p = SendPtr(dmu_dq.as_mut_ptr());
-    let d2mu_p = SendPtr(d2mu_dq2.as_mut_ptr());
-    let d3mu_p = SendPtr(d3mu_dq3.as_mut_ptr());
-
-    let ll = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
-        n,
-        move |range| -> Result<f64, String> {
-            let mut acc = 0.0_f64;
-            for i in range {
-                let row = binomial_location_scalerow(
-                    y_slice[i],
-                    w_slice[i],
-                    et_slice[i],
-                    el_slice[i],
-                    ew_slice.map_or(0.0, |w| w[i]),
-                    link_kind,
-                )?;
-                // SAFETY: `i` comes from `0..n`, so it is in-bounds for each
-                // preallocated length-`n` buffer, and every index is produced once;
-                // each pointer targets a distinct output buffer.
-                unsafe {
-                    sigma_p.write(i, row.sigma);
-                    q0_p.write(i, row.q0);
-                    mu_p.write(i, row.inverse_link.mu);
-                    dmu_p.write(i, row.inverse_link.d1);
-                    d2mu_p.write(i, row.inverse_link.d2);
-                    d3mu_p.write(i, row.inverse_link.d3);
-                }
-                acc += row.ll;
-            }
-            Ok(acc)
-        },
-        |a, b| Ok(a + b),
-    )?
-    .unwrap_or(0.0);
 
     Ok(BinomialLocationScaleCore {
         sigma: Array1::from_vec(sigma),
@@ -559,7 +523,7 @@ pub(crate) fn binomial_location_scale_core(
         dmu_dq: Array1::from_vec(dmu_dq),
         d2mu_dq2: Array1::from_vec(d2mu_dq2),
         d3mu_dq3: Array1::from_vec(d3mu_dq3),
-        log_likelihood: ll,
+        log_likelihood: gam_linalg::pairwise_reduce::pairwise_sum(&row_log_likelihoods),
     })
 }
 

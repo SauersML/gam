@@ -106,6 +106,11 @@ whether a standard normal is good enough. To decide yourself, set
 | `"global-empirical"` | Estimated once for everyone. |
 | `"conditional-location-scale"` | Estimated, with mean and spread that change with the covariates. |
 
+With the last one the model uses the score less its mean, divided by its spread, both at
+the person's covariates. `model.latent_conditional_residual(new)` returns that number,
+and `None` for a model with another distribution. If its spread in new data is far from
+one, the score behaves differently there.
+
 ## More options
 
 - **Several scores** (survival only): write one term per score in `slope_formula`,
@@ -116,7 +121,7 @@ whether a standard normal is good enough. To decide yourself, set
   `noise_offset=` does the same for a known part of the slope.
 - **Extra genetic features**: `residual_columns=[...]` adds columns that the score
   left out, all shrunk together. Each must have mean zero given the covariates.
-- **Several principal components**: use `matern(pc1, pc2, pc3)` in both formulas
-  with `scale_dimensions=True`.
+- **Several principal components**: use `matern(pc1, pc2, pc3, scale_dims=true)`
+  in both formulas.
 - **Frailty** (survival): `frailty_kind="gaussian-shift"` with a fixed
   `frailty_sd`.

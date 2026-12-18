@@ -49,7 +49,7 @@ fn solve_separated_rows(link: StandardLink) -> PirlsResult {
         linear_constraints_original: None,
     };
     let rho = LogSmoothingParamsView::new(rho.view()).expect("no smoothing parameter");
-    fit_model_for_fixed_rho(rho, problem, penalty, &config, None).expect("a Firth solve").0
+    fit_model_for_fixed_rho(rho, problem, penalty, &config, None).expect("a Firth solve")
 }
 
 /// The stored gradient is the one of the penalized objective, Jeffreys score included, because the

@@ -1,23 +1,22 @@
-//! A latent family's terms along its baseline-chart axes: first order (#2714), axis pairs
+//! The latent family's terms along its baseline-chart axes: first order (#2714), axis pairs
 //! (#2677) and their coefficient motion (#4510).
 //!
 //! The chart moves the additive time offsets, by `d_a = ∂q_i/∂θ_a` and `d_ab = ∂²q_i/∂θ_a∂θ_b`, and
 //! one axis of a loaded/unloaded chart is instead the log scale `ln m` of the background. Both are
 //! seeds `s_a` of the row's log-likelihood `ℓ_i`, so every term is the loss of derivatives of `ℓ_i`
-//! along them ([`LatentRowFamily::loss`]), or a derivative of that loss in the coefficients.
+//! along them ([`LatentSurvivalFamily::loss`]), or a derivative of that loss in the coefficients.
 
 use super::*;
-use crate::survival::construction::SurvivalBaselineOffsetGeometry;
 use smallvec::smallvec;
 
-pub(super) trait LatentChartPasses: LatentRowFamily {
+impl LatentSurvivalFamily {
     /// Refuses a chart without one of `axes`, or one realized over other rows.
     fn require_chart_axes(
         &self,
         rows: &SurvivalBaselineOffsetGeometry,
         axes: &[usize],
     ) -> Result<(), String> {
-        let (n, dim) = (self.row_weights().len(), rows.theta.len());
+        let (n, dim) = (self.weights.len(), rows.theta.len());
         if axes.iter().all(|&axis| axis < dim)
             && rows.offset_exit_theta_first.dim() == (n, dim)
             && rows.offset_exit_theta_second.dim() == (n, dim, dim)
@@ -25,20 +24,20 @@ pub(super) trait LatentChartPasses: LatentRowFamily {
             return Ok(());
         }
         Err(format!(
-            "latent {} baseline chart axes {axes:?} are outside a {dim}-coordinate chart with first partials {:?} and second partials {:?} for {n} observations",
-            Self::LABEL,
+            "{} baseline chart axes {axes:?} are outside a {dim}-coordinate chart with first partials {:?} and second partials {:?} for {n} observations",
+            self.response.name(),
             rows.offset_exit_theta_first.dim(),
             rows.offset_exit_theta_second.dim(),
         ))
     }
 
-    /// The primaries that a chart moves, those this family has a time design for.
+    /// The primaries that a chart moves, those with a time design.
     fn charted_primaries(&self) -> impl Iterator<Item = usize> {
         let designs = self.time_designs();
         (0..designs.len()).filter(move |&primary| designs[primary].is_some())
     }
 
-    /// `s_a`: the background's scale, or `d_a` over the primaries this family's time designs move.
+    /// `s_a`: the background's scale, or `d_a` over the primaries that the time designs move.
     fn chart_seed(
         &self,
         rows: &SurvivalBaselineOffsetGeometry,
@@ -89,7 +88,7 @@ pub(super) trait LatentChartPasses: LatentRowFamily {
     /// ```
     ///
     /// The Jeffreys information is the observed Hessian, so `H_θ` is also its explicit θ-derivative.
-    fn baseline_theta_psi_terms_dense(
+    pub(super) fn baseline_theta_psi_terms_dense(
         &self,
         block_states: &[ParameterBlockState],
         rows: &SurvivalBaselineOffsetGeometry,
@@ -111,7 +110,7 @@ pub(super) trait LatentChartPasses: LatentRowFamily {
     /// `D_β H_θ[u] = −Σ_i w_i X_iᵀ (∇²∂_s∂_{X_i u} ℓ_i) X_i` for baseline-chart axis `axis` (#2714):
     /// the mixed information derivative the explicit Jeffreys score and curvature read along every
     /// coefficient axis.
-    fn baseline_theta_hessian_directional_derivative_dense(
+    pub(super) fn baseline_theta_hessian_directional_derivative_dense(
         &self,
         block_states: &[ParameterBlockState],
         rows: &SurvivalBaselineOffsetGeometry,
@@ -143,7 +142,7 @@ pub(super) trait LatentChartPasses: LatentRowFamily {
     ///   V_ab = −Σ_i w_i ℓ_i,ab,   g_ab = −Σ_i w_i X_iᵀ ∇ℓ_i,ab,   H_ab = −Σ_i w_i X_iᵀ (∇²ℓ_i,ab) X_i,
     ///   ℓ_i,ab = ∂_{s_a}∂_{s_b} ℓ_i + ∂_{d_ab} ℓ_i.
     /// ```
-    fn baseline_theta_psisecond_order_terms_dense(
+    pub(super) fn baseline_theta_psisecond_order_terms_dense(
         &self,
         block_states: &[ParameterBlockState],
         rows: &SurvivalBaselineOffsetGeometry,
@@ -167,7 +166,7 @@ pub(super) trait LatentChartPasses: LatentRowFamily {
     /// coefficient motion of [`Self::baseline_theta_psisecond_order_terms_dense`]'s
     /// information derivative, which an armed Jeffreys curvature reads for every
     /// active chart pair.
-    fn baseline_theta_psisecond_order_hessian_axes_dense(
+    pub(super) fn baseline_theta_psisecond_order_hessian_axes_dense(
         &self,
         block_states: &[ParameterBlockState],
         rows: &SurvivalBaselineOffsetGeometry,
@@ -181,7 +180,7 @@ pub(super) trait LatentChartPasses: LatentRowFamily {
 
     /// `{∂_ψ D²_βH[v, e_a]}` over every coefficient axis (#4510): the mixed third
     /// information derivative the ψ-moving Jeffreys completion reads.
-    fn baseline_theta_psihessian_second_directional_axes_dense(
+    pub(super) fn baseline_theta_psihessian_second_directional_axes_dense(
         &self,
         block_states: &[ParameterBlockState],
         rows: &SurvivalBaselineOffsetGeometry,
@@ -194,19 +193,15 @@ pub(super) trait LatentChartPasses: LatentRowFamily {
     }
 }
 
-impl<F: LatentRowFamily> LatentChartPasses for F {}
-
-/// A latent family's motion along its ψ axes, all of them axes of its baseline chart.
-pub(super) struct LatentChartMotion<F> {
-    pub(super) family: F,
+/// The family's motion along its ψ axes, all of them axes of its baseline chart.
+pub(super) struct LatentChartMotion {
+    pub(super) family: LatentSurvivalFamily,
     pub(super) states: Vec<ParameterBlockState>,
     /// The chart and the axis in it that each ψ stands for.
     pub(super) axes: Vec<(Arc<SurvivalBaselineOffsetGeometry>, usize)>,
 }
 
-impl<F: LatentRowFamily + Send> gam_problem::ExactNewtonJointPsiWorkspace
-    for LatentChartMotion<F>
-{
+impl gam_problem::ExactNewtonJointPsiWorkspace for LatentChartMotion {
     fn first_order_terms(
         &self,
         psi: usize,

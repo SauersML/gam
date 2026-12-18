@@ -6,6 +6,8 @@
 use super::*;
 use gam_problem::custom_family::CoefficientModeRefusal;
 use gam_problem::ConstraintSet;
+use gam_runtime::resource::RayonSafeOnce;
+use crate::gamlss::likelihood_rows::PointDerivatives;
 
 impl SurvivalMarginalSlopeFamily {
     /// [`Self::per_score_axes_within`] in the coefficients' own basis, one matrix per axis.
@@ -39,23 +41,17 @@ impl crate::custom_family::JeffreysRotatedFirstDerivative for SurvivalMarginalSl
 /// The rigid contracted trace Hessian at one coefficient snapshot (gam#2979). The
 /// fourth derivatives of the rows do not depend on the trace weight, so every
 /// weight shares them; the first contraction forms them.
-struct SurvivalSnapshotTraceHessian<const P: usize, G: SlopeRowGeometry<P>> {
-    kernel: SurvivalMarginalSlopeRowKernel<P, G>,
-    fourth: std::sync::OnceLock<Vec<G::Derivative>>,
+struct RigidTraceHessian {
+    family: SurvivalMarginalSlopeFamily,
+    block_states: Vec<ParameterBlockState>,
+    fourth: RayonSafeOnce<Result<Box<dyn PointDerivatives>, String>>,
 }
 
-impl<const P: usize, G: SlopeRowGeometry<P>> crate::custom_family::ContractedTraceHessianAtSnapshot
-    for SurvivalSnapshotTraceHessian<P, G>
-{
+impl crate::custom_family::ContractedTraceHessianAtSnapshot for RigidTraceHessian {
     fn contract(&self, weight: &Array2<f64>) -> Result<Option<Array2<f64>>, String> {
-        let fourth = match self.fourth.get() {
-            Some(fourth) => fourth,
-            None => {
-                let built = self.kernel.row_derivatives(4)?;
-                self.fourth.get_or_init(|| built)
-            }
-        };
-        self.kernel.contracted_trace_hessian(weight, fourth).map(Some)
+        let rows = || self.family.rigid_loss(&self.block_states, 4..=4);
+        let fourth = self.fourth.get_or_compute(rows).as_ref().map_err(Clone::clone)?;
+        fourth.trace_curvature(weight).map(Some)
     }
 }
 
@@ -76,18 +72,7 @@ impl crate::custom_family::JeffreysThirdInformationDerivative for SurvivalMargin
         if self.composed() {
             return self.row_composition(states)?.sweep(&[u, v].map(JointAxis::Coefficients));
         }
-        in_slope_frame!(self, P, Frame, {
-            let kernel =
-                SurvivalMarginalSlopeRowKernel::<P, Frame>::new(self.clone(), states.to_vec());
-            kernel
-                .third_information_all_axes(
-                    u.as_slice()
-                        .ok_or("non-contiguous third information direction u")?,
-                    v.as_slice()
-                        .ok_or("non-contiguous third information direction v")?,
-                )
-                .map(Some)
-        })
+        self.rigid_loss(states, 5..=5)?.along_each(&[u, v]).map(Some)
     }
 
     fn contracted_trace_hessian_directional(
@@ -108,17 +93,12 @@ impl crate::custom_family::JeffreysThirdInformationDerivative for SurvivalMargin
         {
             return Ok(None);
         }
-        let kernel =
-            SurvivalMarginalSlopeRowKernel::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>::new(
-                self.clone(),
-                states.to_vec(),
-            );
-        let u = self.finite_flat_direction(states, u)?;
-        kernel
-            .contracted_trace_hessian_along(weight, |row| {
-                Ok(RowDirections { pair: None, single: Some(kernel.jacobian_action(row, u)) })
-            })
-            .map(Some)
+        let rows = RigidRows::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>::new(self, states);
+        let along = rows.channels.steps(u)?;
+        rows.trace_curvature_along(weight, |row| {
+            Ok(RowDirections { pair: None, single: Some(along[row]) })
+        })
+        .map(Some)
     }
 }
 
@@ -144,19 +124,12 @@ impl crate::custom_family::JeffreysCompletionOuterDerivatives for SurvivalMargin
         {
             return Ok(None);
         }
-        let kernel =
-            SurvivalMarginalSlopeRowKernel::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>::new(
-                self.clone(),
-                states.to_vec(),
-            );
-        let u = self.finite_flat_direction(states, u)?;
-        let w = self.finite_flat_direction(states, w)?;
-        kernel
-            .contracted_trace_hessian_along(weight, |row| {
-                let pair = (kernel.jacobian_action(row, u), kernel.jacobian_action(row, w));
-                Ok(RowDirections { pair: Some(pair), single: None })
-            })
-            .map(Some)
+        let rows = RigidRows::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>::new(self, states);
+        let (along_u, along_w) = (rows.channels.steps(u)?, rows.channels.steps(w)?);
+        rows.trace_curvature_along(weight, |row| {
+            Ok(RowDirections { pair: Some((along_u[row], along_w[row])), single: None })
+        })
+        .map(Some)
     }
 }
 
@@ -353,12 +326,7 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         }
         if !self.composed() && !self.per_z_slope_active() {
             return in_slope_frame!(self, P, Frame, {
-                let kern = SurvivalMarginalSlopeRowKernel::<P, Frame>::new(
-                    self.clone(),
-                    block_states.to_vec(),
-                );
-                Ok(Some(Arc::new(RowKernelHessianWorkspace::new(kern)?)
-                    as Arc<dyn ExactNewtonJointHessianWorkspace>))
+                Ok(Some(Arc::new(RigidRows::<P, Frame>::new(self, block_states).workspace()?)))
             });
         }
         Ok(Some(Arc::new(
@@ -385,18 +353,7 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
             )?;
             return Ok(terms.map(|(_, _, hessian)| hessian));
         }
-        let sl = d_beta_flat.as_slice().ok_or("non-contiguous d_beta")?;
-        in_slope_frame!(self, P, Frame, {
-            let kern = SurvivalMarginalSlopeRowKernel::<P, Frame>::new(
-                self.clone(),
-                block_states.to_vec(),
-            );
-            crate::row_kernel::row_kernel_directional_derivative(
-                &kern,
-                sl,
-            )
-            .map(Some)
-        })
+        self.rigid_loss(block_states, 3..=3)?.hessian_along(d_beta_flat).map(Some)
     }
 
     fn exact_newton_joint_hessiansecond_directional_derivative(
@@ -419,20 +376,8 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
             )?;
             return Ok(terms.map(|(_, _, hessian)| hessian));
         }
-        let su = d_beta_u_flat.as_slice().ok_or("non-contiguous d_beta_u")?;
-        let sv = d_beta_v_flat.as_slice().ok_or("non-contiguous d_beta_v")?;
-        in_slope_frame!(self, P, Frame, {
-            let kern = SurvivalMarginalSlopeRowKernel::<P, Frame>::new(
-                self.clone(),
-                block_states.to_vec(),
-            );
-            crate::row_kernel::row_kernel_second_directional_derivative(
-                &kern,
-                su,
-                sv,
-            )
-            .map(Some)
-        })
+        let loss = self.rigid_loss(block_states, 4..=4)?;
+        loss.hessian_along_both(d_beta_u_flat, d_beta_v_flat).map(Some)
     }
 
     fn joint_jeffreys_information_directional_derivative_all_axes_with_specs(
@@ -446,16 +391,7 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
                 .sweep(&[]);
         }
         if !self.per_z_slope_active() {
-            return in_slope_frame!(self, P, Frame, {
-                let kern = SurvivalMarginalSlopeRowKernel::<P, Frame>::new(
-                    self.clone(),
-                    block_states.to_vec(),
-                );
-                let axes = crate::row_kernel::row_kernel_directional_derivative_all_axes(
-                    &kern,
-                )?;
-                Ok(Some(axes))
-            });
+            return self.rigid_loss(block_states, 3..=3)?.along_each(&[]).map(Some);
         }
 
         self.per_score_axes::<1, Rate>(block_states, &[]).map(Some)
@@ -509,18 +445,7 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
                 &[JointAxis::Coefficients(d_beta_u_flat)],
             );
         }
-        let su = d_beta_u_flat.as_slice().ok_or("non-contiguous d_beta_u")?;
-        in_slope_frame!(self, P, Frame, {
-            let kern = SurvivalMarginalSlopeRowKernel::<P, Frame>::new(
-                self.clone(),
-                block_states.to_vec(),
-            );
-            crate::row_kernel::row_kernel_second_directional_derivative_all_axes(
-                &kern,
-                su,
-            )
-            .map(Some)
-        })
+        self.rigid_loss(block_states, 4..=4)?.along_each(&[d_beta_u_flat]).map(Some)
     }
 
     fn joint_jeffreys_information_second_directional_all_axes_each_with_specs(
@@ -532,18 +457,11 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
     ) -> Result<bool, String> {
         // Rigid path: the batch shares one list of fourth derivatives per row (#979).
         if !self.per_z_slope_active() && !self.composed() {
-            let slices = directions
-                .iter()
-                .map(|direction| direction.as_slice().ok_or("non-contiguous d_beta_u"))
-                .collect::<Result<Vec<_>, _>>()?;
-            return in_slope_frame!(self, P, Frame, {
-                let kern = SurvivalMarginalSlopeRowKernel::<P, Frame>::new(
-                    self.clone(),
-                    block_states.to_vec(),
-                );
-                kern.second_directional_derivative_all_axes_each(&slices, consume)?;
-                Ok(true)
-            });
+            let loss = self.rigid_loss(block_states, 4..=4)?;
+            for (index, direction) in directions.iter().enumerate() {
+                consume(index, loss.along_each(&[direction])?)?;
+            }
+            return Ok(true);
         }
         for (index, direction) in directions.iter().enumerate() {
             match self.joint_jeffreys_information_second_directional_all_axes_with_specs(
@@ -604,7 +522,7 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
     }
 
     /// The completion drifts ask for the contraction once per outer coordinate and once per
-    /// coordinate pair at one snapshot (gam#2894); see [`SurvivalSnapshotTraceHessian`].
+    /// coordinate pair at one snapshot (gam#2894); see [`RigidTraceHessian`].
     fn joint_jeffreys_information_contracted_trace_hessian_at_snapshot(
         &self,
         block_states: &[ParameterBlockState],
@@ -620,18 +538,11 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         {
             return Ok(None);
         }
-        in_slope_frame!(self, P, Frame, {
-            let kernel = SurvivalMarginalSlopeRowKernel::<P, Frame>::new(
-                self.clone(),
-                block_states.to_vec(),
-            );
-            let prepared: Arc<dyn crate::custom_family::ContractedTraceHessianAtSnapshot> =
-                Arc::new(SurvivalSnapshotTraceHessian::<P, Frame> {
-                    kernel,
-                    fourth: std::sync::OnceLock::new(),
-                });
-            Ok(Some(prepared))
-        })
+        Ok(Some(Arc::new(RigidTraceHessian {
+            family: self.clone(),
+            block_states: block_states.to_vec(),
+            fourth: RayonSafeOnce::new(),
+        })))
     }
 
     fn exact_newton_joint_psi_workspace(
@@ -697,25 +608,11 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         Ok(constraints)
     }
 
-    fn max_feasible_step_size(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_idx: usize,
-        delta: &Array1<f64>,
-    ) -> Result<Option<f64>, String> {
-        if block_idx == 0 {
-            return self.max_feasible_time_step(&block_states[0].beta, delta);
-        }
-        Ok(None)
-    }
-
     /// The follow-up-varying likelihood domain `η′₁ > 0` (gam#2765 / gam#2767).
     ///
-    /// It reads the time, marginal and slope blocks at once, so it cannot be
-    /// stated through `max_feasible_step_size`, which is asked one block at a
-    /// time: every block answers "unconstrained" while the joint step walks out
-    /// of the domain. `None` on the time-constant frame, where the time block's
-    /// linear guard already implies the condition.
+    /// It is no linear row: it reads products over the time, marginal and slope
+    /// blocks. `None` on the time-constant frame, where the time block's linear
+    /// guard already implies the condition.
     fn max_feasible_joint_step_size(
         &self,
         block_states: &[ParameterBlockState],

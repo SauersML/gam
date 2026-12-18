@@ -120,7 +120,7 @@ impl<'a> RemlState<'a> {
             let (_, c_array, d_array) = self.hessian_surface_arrays(pirls_result)?;
             (
                 DispersionHandling::Fixed {
-                    phi: reml_fixed_glm_dispersion(&pirls_result.likelihood)?,
+                    phi: crate::pirls::fixed_glm_dispersion(&pirls_result.likelihood)?,
                     include_logdet_h: true,
                     include_logdet_s: true,
                 },
@@ -168,7 +168,7 @@ impl<'a> RemlState<'a> {
         }
         let (w, c, d) = self.hessian_surface_arrays(pirls_result)?;
         let link = &likelihood.spec.link;
-        let phi = reml_fixed_glm_dispersion(likelihood)?;
+        let phi = crate::pirls::fixed_glm_dispersion(likelihood)?;
         let eta = &pirls_result.final_eta;
         let rows = crate::pirls::par_certified_rows(eta.len(), |row| {
             let [_, _, _, e, f] = crate::pirls::bernoulli_observed_information_jet(
@@ -348,153 +348,26 @@ impl<'a> RemlState<'a> {
         populate.then_some(residual)
     }
 
-    pub(crate) fn finish_assembly(
-        &self,
-        pirls_result: &PirlsResult,
-        ctx: DerivativeContext,
-        hessian_op: std::sync::Arc<dyn super::reml_outer_engine::HessianFactorization>,
-        beta: Array1<f64>,
-        penalty_logdet: super::reml_outer_engine::PenaltyLogdetDerivs,
-        penalty_rank: usize,
-        nullspace_dim: f64,
-        inner_kkt_residual: Option<crate::model_types::ProjectedKktResidual>,
-        cone_normalizer: Option<std::sync::Arc<super::reml_outer_engine::ConeNormalizerInput>>,
-    ) -> Result<super::assembly::InnerAssembly<'static>, EstimationError> {
-        use super::reml_outer_engine::InnerSolution;
-        // Null-split consistency (#2454). The reparameterization splits the
-        // coefficient space into a λ-invariant penalized subspace and its
-        // complement, and rebuilds the penalty the criterion applies as
-        // `S̃(λ) = E(λ)ᵀE(λ)` on the penalized subspace alone. The inner solve,
-        // `H`, `log|S|₊` and the value all use `S̃`, so each coordinate is
-        // projected onto that subspace: then `Σ_k λ_k S̃_k = S̃` and, the
-        // projection being λ-invariant, `∂S̃/∂ρ_k = λ_k S̃_k` exactly.
-        let null_split = pirls_result.reparam_result.null_split();
-        let penalty_coords = self
-            .build_penalty_coords()
-            .iter()
-            .map(|coord| null_split.project_coordinate(coord, PenaltyFrame::Original))
-            .collect();
-        crate::estimate::outer_eval_capture::if_audited(|audit| {
-            audit.penalty_frame = Some(crate::estimate::outer_eval_capture::PenaltyFrameAudit {
-                penalized_rank: pirls_result.reparam_result.e_transformed.nrows(),
-                logdet_rank: penalty_rank,
-                logdet_value: penalty_logdet.value,
-            });
-        });
-        // The mode response of a constrained mode lives in the tangent of the active face.
-        // The unified evaluator builds that response from this block and reads the same
-        // geometry for the motion `ġ = M_true β̂̇ + ∂_θ∇F` of the gradient the constrained
-        // Laplace term prices (gam#2765).
-        let active_constraints = cone_normalizer.as_ref().and_then(|_| {
-            let lin = pirls_result.linear_constraints_transformed.as_ref()?;
-            let face =
-                crate::active_set::active_face(pirls_result.beta_transformed.as_ref(), lin)?;
-            if face.active_idx.is_empty() {
-                return None;
-            }
-            Some(Arc::new(crate::model_types::ActiveLinearConstraintBlock {
-                a: Self::rows_in_original_basis(pirls_result, &face.a_active),
-                sources: None,
-            }))
-        });
-        // `log|H|₊`, its traces and the `H⁺` solves are projections of one operator, exact on H's
-        // identified subspace (#901, #2901 V22). The dense builder adds a second one for a Firth
-        // fit and for one with a learned link, whose modes move by another curvature.
-        let solution = InnerSolution {
-            deriv_provider: ctx.deriv_provider,
-            nullspace_dim,
-            gaussian_weight_log_sum_half: self.gaussian_weight_log_sum_half(),
-            dp_floor_scale: self.gaussian_dp_floor_scale(),
-            kkt_residual: inner_kkt_residual,
-            active_constraints,
-            ..InnerSolution::new(
-                ctx.log_likelihood,
-                pirls_result.stable_penalty_term,
-                beta,
-                // The rows with positive weight. A row of weight 0 adds nothing to any product
-                // or to the deviance. If it counted in the denominator `n − M_p`, φ̂ would be too
-                // small, λ would move and every interval would be too narrow (#584). mgcv
-                // leaves such rows out as well.
-                self.positive_weight_observation_count(),
-                hessian_op,
-                penalty_coords,
-                penalty_logdet,
-                ctx.dispersion,
-            )
-        };
-        Ok(super::assembly::InnerAssembly { solution, cone: cone_normalizer })
-    }
-
-    /// Build an `InnerAssembly` using the sparse-exact backend.
-    ///
-    /// Shared ingredient builder for all sparse Cholesky evaluation paths.
-    pub(crate) fn build_sparse_assembly(
-        &self,
-        rho: &Array1<f64>,
-        bundle: &EvalShared,
-        mode: super::reml_outer_engine::EvalMode,
-        populate_inner_kkt: bool,
-    ) -> Result<super::assembly::InnerAssembly<'static>, EstimationError> {
-        use super::reml_outer_engine::{HessianFactorization, SparseCholeskyOperator};
-        let sparse = bundle.sparse_exact.as_ref().ok_or_else(|| {
-            EstimationError::InvalidInput("missing sparse exact evaluation payload".to_string())
-        })?;
-        let pirls_result = bundle.pirls_result.as_ref();
-
-        let beta = self.sparse_exact_beta_original(pirls_result);
-        let p_dim = beta.len();
-        let hessian_op: std::sync::Arc<dyn HessianFactorization> = std::sync::Arc::new(
-            SparseCholeskyOperator::new(sparse.factor.clone(), sparse.logdet_h, p_dim)
-                .with_takahashi(sparse.takahashi.clone())
-                .with_hessian(sparse.hessian.clone()),
-        );
-
-        log::trace!(
-            "SparseCholeskyOperator: dim={}, active_rank={}",
-            hessian_op.dim(),
-            hessian_op.active_rank()
-        );
-
-        let (penalty_rank, penalty_logdet) = self.penalty_logdet_derivs(rho, bundle, mode)?;
-        let nullspace_dim = p_dim.saturating_sub(penalty_rank) as f64;
-
-        // Firth fits take the dense builder.
-        let ctx = self.build_derivative_context(pirls_result, None)?;
-        // `log|H|` of the sparse `H = XᵀWX + S_λ` comes from its Cholesky factor, without a ridge
-        // (#2901) and without a floor for small eigenvalues. An `H` without a factor is refused
-        // with `HessianNotPositiveDefinite`, and the Gershgorin bound only describes it (#2657).
-        //
-        // β, `H` and the residual are in the original basis here. Sparse fits have no constraints.
-        let inner_kkt_residual =
-            self.presented_inner_kkt_residual(pirls_result, populate_inner_kkt);
-        self.finish_assembly(
-            pirls_result,
-            ctx,
-            hessian_op,
-            beta,
-            penalty_logdet,
-            penalty_rank,
-            nullspace_dim,
-            inner_kkt_residual,
-            // A constrained mode is routed to the dense builder.
-            None,
-        )
-    }
-
-    /// Build an `InnerAssembly` using the dense spectral backend.
+    /// Build the `InnerAssembly` of `bundle`'s point with the factorization it was prepared for.
     ///
     /// The mode, Hessian, constraint rows and KKT gradient are rotated from the
     /// P-IRLS frame to the original basis, where the penalty, ψ and link
     /// coordinates live. The criterion is invariant under that orthogonal
     /// change; the products of its parts are not.
-    pub(crate) fn build_dense_assembly(
+    ///
+    /// `populate_inner_kkt` engages the inner-KKT envelope correction. Every
+    /// design-moving objective (ψ, anisotropy, flexible link) sets it, for values
+    /// as for derivatives, because its inner iterate may be capped (#2305).
+    pub(crate) fn build_assembly(
         &self,
         rho: &Array1<f64>,
         bundle: &EvalShared,
         mode: super::reml_outer_engine::EvalMode,
         populate_inner_kkt: bool,
     ) -> Result<super::assembly::InnerAssembly<'static>, EstimationError> {
-        use super::reml_outer_engine::DenseSpectralOperator;
+        use super::reml_outer_engine::{
+            DenseSpectralOperator, HessianFactorization, InnerSolution, SparseCholeskyOperator,
+        };
 
         let pirls_result = bundle.pirls_result.as_ref();
 
@@ -502,19 +375,36 @@ impl<'a> RemlState<'a> {
 
         let (penalty_rank, penalty_logdet) = self.penalty_logdet_derivs(rho, bundle, mode)?;
 
-        let root = self.penalized_root(rho, bundle)?;
-        // The Jeffreys remainder reads single directions, so with it the criterion takes the
-        // eigenpairs of that factorization.
-        let spectral = match bundle.firth_dense_operator {
-            Some(_) => {
-                Some(Arc::clone(&self.dense_rank_decision(rho, bundle, penalty_rank)?.operator))
-            }
-            None => None,
-        };
         let nullspace_dim = pirls_result.seen_dim().saturating_sub(penalty_rank) as f64;
-        let hessian_op: Arc<dyn super::reml_outer_engine::HessianFactorization> = match &spectral {
-            Some(spectral) => spectral.clone(),
-            None => root,
+        // A sparse bundle has no constraints, no Jeffreys term and no link with a shape: routing
+        // gives those fits a dense one.
+        let (hessian_op, spectral): (
+            Arc<dyn HessianFactorization>,
+            Option<Arc<DenseSpectralOperator>>,
+        ) = match &bundle.sparse_exact {
+            // `log|H|` of the sparse `H = XᵀWX + S_λ` comes from its Cholesky factor, without a
+            // ridge (#2901) and without a floor for small eigenvalues. An `H` without a factor is
+            // refused with `HessianNotPositiveDefinite`, and the Gershgorin bound only describes
+            // it (#2657).
+            Some(sparse) => {
+                let factor = sparse.factor.clone();
+                let operator = SparseCholeskyOperator::new(factor, sparse.logdet_h, beta.len())
+                    .with_takahashi(sparse.takahashi.clone())
+                    .with_hessian(sparse.hessian.clone());
+                (Arc::new(operator), None)
+            }
+            None => {
+                let root = self.penalized_root(rho, bundle)?;
+                // The Jeffreys remainder reads single directions, so with it the criterion takes
+                // the eigenpairs of that factorization.
+                if bundle.firth_dense_operator.is_some() {
+                    let decision = self.dense_rank_decision(rho, bundle, penalty_rank)?;
+                    let spectral = Arc::clone(&decision.operator);
+                    (spectral.clone(), Some(spectral))
+                } else {
+                    (root, None)
+                }
+            }
         };
 
         if log::log_enabled!(log::Level::Debug) {
@@ -558,27 +448,75 @@ impl<'a> RemlState<'a> {
             self.standard_cone_normalizer_input(pirls_result, &ctx, nullspace_dim)?;
         let inner_kkt_residual =
             self.presented_inner_kkt_residual(pirls_result, populate_inner_kkt);
-        let mut assembly = self.finish_assembly(
-            pirls_result,
-            ctx,
-            hessian_op,
-            beta,
-            penalty_logdet,
-            penalty_rank,
+        // Null-split consistency (#2454). The reparameterization splits the
+        // coefficient space into a λ-invariant penalized subspace and its
+        // complement, and rebuilds the penalty the criterion applies as
+        // `S̃(λ) = E(λ)ᵀE(λ)` on the penalized subspace alone. The inner solve,
+        // `H`, `log|S|₊` and the value all use `S̃`, so each coordinate is
+        // projected onto that subspace: then `Σ_k λ_k S̃_k = S̃` and, the
+        // projection being λ-invariant, `∂S̃/∂ρ_k = λ_k S̃_k` exactly.
+        let null_split = pirls_result.reparam_result.null_split();
+        let penalty_coords = self
+            .build_penalty_coords()
+            .iter()
+            .map(|coord| null_split.project_coordinate(coord, PenaltyFrame::Original))
+            .collect();
+        crate::estimate::outer_eval_capture::if_audited(|audit| {
+            audit.penalty_frame = Some(crate::estimate::outer_eval_capture::PenaltyFrameAudit {
+                penalized_rank: pirls_result.reparam_result.e_transformed.nrows(),
+                logdet_rank: penalty_rank,
+                logdet_value: penalty_logdet.value,
+            });
+        });
+        // The mode response of a constrained mode lives in the tangent of the active face.
+        // The unified evaluator builds that response from this block and reads the same
+        // geometry for the motion `ġ = M_true β̂̇ + ∂_θ∇F` of the gradient the constrained
+        // Laplace term prices (gam#2765).
+        let active_constraints = cone_normalizer.as_ref().and_then(|_| {
+            let lin = pirls_result.linear_constraints_transformed.as_ref()?;
+            let face =
+                crate::active_set::active_face(pirls_result.beta_transformed.as_ref(), lin)?;
+            if face.active_idx.is_empty() {
+                return None;
+            }
+            Some(Arc::new(crate::model_types::ActiveLinearConstraintBlock {
+                a: Self::rows_in_original_basis(pirls_result, &face.a_active),
+                sources: None,
+            }))
+        });
+        // `log|H|₊`, its traces and the `H⁺` solves are projections of one operator, exact on H's
+        // identified subspace (#901, #2901 V22). A Firth fit and one with a learned link get a
+        // second one below, because their modes move by another curvature.
+        let mut solution = InnerSolution {
+            deriv_provider: ctx.deriv_provider,
             nullspace_dim,
-            inner_kkt_residual,
-            cone_normalizer,
-        )?;
+            gaussian_weight_log_sum_half: self.gaussian_weight_log_sum_half(),
+            dp_floor_scale: self.gaussian_dp_floor_scale(),
+            kkt_residual: inner_kkt_residual,
+            active_constraints,
+            ..InnerSolution::new(
+                ctx.log_likelihood,
+                pirls_result.stable_penalty_term,
+                beta,
+                // The rows with positive weight. A row of weight 0 adds nothing to any product
+                // or to the deviance. If it counted in the denominator `n − M_p`, φ̂ would be too
+                // small, λ would move and every interval would be too narrow (#584). mgcv
+                // leaves such rows out as well.
+                self.positive_weight_observation_count(),
+                hessian_op,
+                penalty_coords,
+                penalty_logdet,
+                ctx.dispersion,
+            )
+        };
         if let Some((laplace, inner_curvature)) = firth {
-            assembly.solution.mode_response_op = Some(Arc::new(inner_curvature));
-            assembly.solution.firth =
-                Some(super::reml_outer_engine::ExactJeffreysTerm::new(laplace));
+            solution.mode_response_op = Some(Arc::new(inner_curvature));
+            solution.firth = Some(super::reml_outer_engine::ExactJeffreysTerm::new(laplace));
         }
         if let Some(expected) = &bundle.expected_curvature {
-            let solution = &mut assembly.solution;
-            self.price_expected_curvature(rho, bundle, expected, penalty_rank, solution)?;
+            self.price_expected_curvature(rho, bundle, expected, penalty_rank, &mut solution)?;
         }
-        Ok(assembly)
+        Ok(super::assembly::InnerAssembly { solution, cone: cone_normalizer })
     }
 
     /// The factorization of the `XᵀWX + S_λ` that the dense criterion is priced on at `bundle`'s
@@ -674,26 +612,6 @@ impl<'a> RemlState<'a> {
         let value = super::reml_outer_engine::EvalMode::ValueOnly;
         let (penalty_rank, _) = self.penalty_logdet_derivs(rho, bundle, value)?;
         self.dense_rank_decision(rho, bundle, penalty_rank).map(Some)
-    }
-
-    /// Build an `InnerAssembly` with the backend `bundle` was prepared for. Both
-    /// builders work in the original coefficient basis.
-    ///
-    /// `populate_inner_kkt` engages the inner-KKT envelope correction. Every
-    /// design-moving objective (ψ, anisotropy, flexible link) sets it, for values
-    /// as for derivatives, because its inner iterate may be capped (#2305).
-    pub(crate) fn build_auto_assembly(
-        &self,
-        rho: &Array1<f64>,
-        bundle: &EvalShared,
-        mode: super::reml_outer_engine::EvalMode,
-        populate_inner_kkt: bool,
-    ) -> Result<super::assembly::InnerAssembly<'static>, EstimationError> {
-        if bundle.geometry.geometry == RemlGeometry::SparseExactSpd {
-            self.build_sparse_assembly(rho, bundle, mode, populate_inner_kkt)
-        } else {
-            self.build_dense_assembly(rho, bundle, mode, populate_inner_kkt)
-        }
     }
 
     /// Build the soft prior tuple for the given mode.
@@ -837,7 +755,7 @@ impl<'a> RemlState<'a> {
         bundle: &EvalShared,
         mode: super::reml_outer_engine::EvalMode,
     ) -> Result<super::reml_outer_engine::RemlLamlResult, EstimationError> {
-        let assembly = self.build_auto_assembly(rho, bundle, mode, false)?;
+        let assembly = self.build_assembly(rho, bundle, mode, false)?;
         self.assemble_and_evaluate(rho, bundle, mode, assembly)
     }
 
@@ -849,7 +767,7 @@ impl<'a> RemlState<'a> {
     ) -> Result<super::reml_outer_engine::RemlLamlResult, EstimationError> {
         assert!(synthetic_ext_count > 0);
         let mode = super::reml_outer_engine::EvalMode::ValueOnly;
-        let mut assembly = self.build_auto_assembly(rho, bundle, mode, true)?;
+        let mut assembly = self.build_assembly(rho, bundle, mode, true)?;
         let p_dim = assembly.solution.beta.len();
         assembly.solution.ext_coords = (0..synthetic_ext_count)
             .map(|_| super::reml_outer_engine::HyperCoord {
@@ -897,7 +815,7 @@ impl<'a> RemlState<'a> {
         }
         let tau_build_ms = t1.elapsed().as_secs_f64() * 1000.0;
         let t2 = std::time::Instant::now();
-        let mut assembly = self.build_auto_assembly(rho, &bundle, mode, true)?;
+        let mut assembly = self.build_assembly(rho, &bundle, mode, true)?;
         tau.install(&mut assembly.solution)?;
         let result = self.assemble_and_evaluate(rho, &bundle, mode, assembly)?;
         let reml_eval_ms = t2.elapsed().as_secs_f64() * 1000.0;
@@ -1038,7 +956,7 @@ impl<'a> RemlState<'a> {
         // gradient along a link's shape is so steep (1e4 and more) that the residual a converged
         // mode may keep, about 1e-4 in `β̂`, hid it, and the search stopped at the wrong skewness
         // (#1876).
-        let mut assembly = self.build_auto_assembly(rho, &bundle, mode, true)?;
+        let mut assembly = self.build_assembly(rho, &bundle, mode, true)?;
         let p_dim = ext_coords.first().map(|coord| coord.g.len()).unwrap_or(0);
         let solution = &mut assembly.solution;
         solution.ext_coords = ext_coords;

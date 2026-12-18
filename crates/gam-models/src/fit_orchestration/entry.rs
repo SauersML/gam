@@ -1,58 +1,6 @@
 use super::*;
 use gam_problem::FailureCategory;
 
-/// Request-specific inputs to the canonical standard-fit `FitOptions`.
-///
-/// These vary per call. The settings that decide how the outer optimization behaves
-/// belong to [`canonical_standard_fit_options`] alone, so every front end fits the
-/// same model the same way (#1196).
-#[derive(Default)]
-pub struct StandardFitOptionsInputs {
-    pub latent_cloglog: Option<LatentCLogLogState>,
-    pub mixture_link: Option<MixtureLinkSpec>,
-    pub optimize_mixture: bool,
-    pub beta_logistic: Option<BetaLogisticState>,
-    pub optimize_beta_logistic: bool,
-    pub linear_constraints: Option<gam_solve::pirls::LinearInequalityConstraints>,
-    pub firth_bias_reduction: bool,
-}
-
-/// The single source of truth for standard-fit `FitOptions` *policy*.
-///
-/// Every standard request is built through it, so a policy field is set here and
-/// nowhere else (#1196).
-pub fn canonical_standard_fit_options(
-    config: &FitConfig,
-    inputs: StandardFitOptionsInputs,
-) -> FitOptions {
-    FitOptions {
-        latent_cloglog: inputs.latent_cloglog,
-        mixture_link: inputs.mixture_link,
-        optimize_mixture: inputs.optimize_mixture,
-        beta_logistic: inputs.beta_logistic,
-        optimize_beta_logistic: inputs.optimize_beta_logistic,
-        // Posterior covariance is always computed so `predict --uncertainty`
-        // works for every family.
-        compute_inference: true,
-        // The count for the loops that still take one: the negative-binomial
-        // alternation, the expectile LAWS iterations and the bounded-effect
-        // custom-family search. Each refuses with a typed error when it runs out
-        // without its certificate.
-        // The standard REML/LAML search takes no count (#2817).
-        max_iter: 200,
-        // Outer REML/LAML smoothing-selection tolerance. `1e-10` (effective
-        // projected-gradient threshold ≈ 1e-7) resolves λ̂ to optimiser
-        // precision and restores the `w=c ⇔ c-fold replication` invariance in
-        // smoothing selection (gam#893).
-        tol: 1e-10,
-        linear_constraints: inputs.linear_constraints,
-        firth_bias_reduction: inputs.firth_bias_reduction,
-        start_log_strengths: config.start_log_strengths.clone(),
-        start_likelihood: config.start_likelihood.clone(),
-        ..FitOptions::default()
-    }
-}
-
 /// A fit failure raised in this module under the category it belongs to.
 pub(super) fn raised_fit_failure(category: FailureCategory, reason: impl Into<String>) -> WorkflowError {
     WorkflowError::Fit(FitFailure::raised(category, reason))
@@ -124,9 +72,6 @@ fn fit_model_on_pool(request: FitRequest<'_>) -> Result<FitResult, WorkflowError
             .map_err(wrap_solver_err),
         FitRequest::LatentSurvival(request) => fit_latent_survival_model(request)
             .map(FitResult::LatentSurvival)
-            .map_err(wrap_solver_err),
-        FitRequest::LatentBinary(request) => fit_latent_binary_model(request)
-            .map(FitResult::LatentBinary)
             .map_err(wrap_solver_err),
         FitRequest::TransformationNormal(request) => fit_transformation_normal_model(request)
             .map(FitResult::TransformationNormal)
@@ -407,9 +352,6 @@ fn refuse_unread_term_constraints(request: &FitRequest<'_>) -> Result<(), Workfl
             ("a survival fit", specs)
         }
         FitRequest::LatentSurvival(request) => ("a survival fit", vec![&request.spec.meanspec]),
-        FitRequest::LatentBinary(request) => {
-            ("a latent-binary fit", vec![&request.spec.meanspec])
-        }
     };
     TermCollectionSpec::refuse_constrained_terms(model, specs)
         .map_err(|reason| WorkflowError::InvalidConfig { reason })
@@ -573,7 +515,8 @@ mod unread_firth_and_family_refusal_tests {
     #[test]
     fn an_expectile_of_a_survival_response_is_refused_by_its_own_name() {
         let config = FitConfig {
-            family: Some("expectile(0.2)".to_string()),
+            family: Some("expectile".to_string()),
+            expectile_tau: Some(vec![0.2]),
             ..FitConfig::default()
         };
         let message = match crate::fit_orchestration::fit_from_formula(
@@ -584,7 +527,7 @@ mod unread_firth_and_family_refusal_tests {
             Ok(_) => panic!("an expectile fit reads no Surv(...) response"),
             Err(error) => error.to_string(),
         };
-        assert!(message.contains("family `expectile(0.2)` conflicts with a Surv"), "{message}");
+        assert!(message.contains("family `expectile` conflicts with a Surv"), "{message}");
     }
 
     #[test]

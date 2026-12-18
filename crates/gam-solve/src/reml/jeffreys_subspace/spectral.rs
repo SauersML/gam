@@ -29,7 +29,12 @@ pub(crate) const INFORMATION_SCALE: f64 = 4.0;
 
 /// `R`: a direction with less information than this many observations is not told apart from one
 /// with none.
-pub(crate) const RESOLVED_INFORMATION: f64 = 1e-4;
+///
+/// Where a threshold separates `n` evenly spread rows of a logit, the mode of its slope has the
+/// information `39/n²`. With `R` above that the prior is level there and the slope runs up to four
+/// times too far: at 1e-4 from 600 rows on, at this value from 200 000 on. A much smaller `R` is
+/// below the rounding of the information of a million rows, which is 2e-10.
+pub(crate) const RESOLVED_INFORMATION: f64 = 1e-9;
 
 /// `40·S`. From here on `φ`, and `d` against the `1/λ` of Jeffreys' prior, are below the rounding
 /// of a double: `40·e^{−40} < 2⁻⁵²`.
@@ -283,15 +288,16 @@ mod tests {
     /// other falls without end.
     #[test]
     fn the_smoothing_shows_only_where_a_direction_loses_its_information() {
-        for lambda in [3e-2, 0.5, 4.0, 50.0] {
+        const R: f64 = RESOLVED_INFORMATION;
+        for lambda in [300.0 * R, 5e3 * R, 0.5, 4.0, 50.0] {
             let (unsmoothed, its_slope) = unsmoothed(lambda);
-            let apart = (RESOLVED_INFORMATION / lambda).powi(2);
+            let apart = (R / lambda).powi(2) + 1e-14;
             assert!((unsmoothed - value(lambda)).abs() <= 2.0 * apart, "φ({lambda})");
             let apart = 3.0 * apart * (1.0 + lambda / INFORMATION_SCALE);
             assert!((its_slope / slope(lambda) - 1.0).abs() <= apart, "d({lambda})");
         }
-        assert!(value(1e-6) - value(1e-9) < 0.01);
-        let fall = unsmoothed(1e-6).0 - unsmoothed(1e-9).0;
+        assert!(value(1e-2 * R) - value(1e-5 * R) < 0.01);
+        let fall = unsmoothed(1e-2 * R).0 - unsmoothed(1e-5 * R).0;
         assert!((fall - 1000.0_f64.ln()).abs() < 1e-6, "{fall}");
     }
 
@@ -299,7 +305,7 @@ mod tests {
     #[test]
     fn the_slope_is_positive_and_bounded_everywhere() {
         let bound = 0.5 / RESOLVED_INFORMATION;
-        for lambda in [-1e8, -30.0, -1.0, -1e-3, -1e-12, 0.0, 1e-12, 1e-5, 1e-3, 1.0, 100.0] {
+        for lambda in [-1e8, -30.0, -1.0, -1e-3, -1e-12, 0.0, 1e-12, 1e-9, 1e-3, 1.0, 100.0] {
             let slope = slope(lambda);
             assert!(slope > 0.0 && slope <= bound * (1.0 + 1e-3), "d({lambda}) = {slope}");
             assert!(value(lambda).is_finite(), "φ({lambda})");
@@ -310,8 +316,9 @@ mod tests {
     /// `d` is the derivative of `φ`, from the values alone.
     #[test]
     fn the_slope_is_the_derivative_of_the_value() {
-        for lambda in [-20.0, -1e-3, -1e-4, 2e-5, 1e-4, 1e-2, 0.7, 5.0, 40.0] {
-            let step = 1e-4 * f64::hypot(lambda, 2.0 * RESOLVED_INFORMATION);
+        const R: f64 = RESOLVED_INFORMATION;
+        for lambda in [-20.0, -10.0 * R, -R, 0.2 * R, R, 1e-2, 0.7, 5.0, 40.0] {
+            let step = 1e-4 * f64::hypot(lambda, 2.0 * R);
             let difference = (value(lambda - 2.0 * step) - 8.0 * value(lambda - step)
                 + 8.0 * value(lambda + step)
                 - value(lambda + 2.0 * step))
@@ -325,7 +332,8 @@ mod tests {
     /// and four nodes, on both sides of zero.
     #[test]
     fn the_series_continues_the_quotients() {
-        for centre in [-3.0, -2e-4, -1e-5, 0.0, 3e-5, 2e-4, 0.3, 4.0, 25.0] {
+        const R: f64 = RESOLVED_INFORMATION;
+        for centre in [-3.0, -2.0 * R, -0.1 * R, 0.0, 0.3 * R, 2.0 * R, 0.3, 4.0, 25.0] {
             let expansion = Expansion::at(centre);
             let reach = (expansion.radius / 8.0).min(INFORMATION_SCALE);
             let nodes = [0.0, 0.3, 0.7, 1.0].map(|share| centre + share * reach);

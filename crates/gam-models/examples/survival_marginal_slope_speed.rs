@@ -199,16 +199,23 @@ fn intercept(n: usize, frame: Frame) -> Result<Shape, Box<dyn Error>> {
 fn flex(n: usize, frame: Frame, wiggles: bool) -> Result<Shape, Box<dyn Error>> {
     let mut state = 0x3320_0000_5EED_0001_u64;
     let mut rows = Vec::with_capacity(n);
+    let mut exit_sum = 0.0;
     for _ in 0..n {
         let (x, z, noise) = (gauss(&mut state)?, gauss(&mut state)?, gauss(&mut state)?);
         let score = if z > 0.0 { 0.2 * z } else { 1.1 * z };
         let time = ((-noise + 1.15 - 0.4 * x - score) / 0.95).exp();
         let censor = 0.35 + 5.0 * unit(&mut state);
-        rows.push(vec![time.min(censor).clamp(1e-3, 1e3), f64::from(time <= censor), z, x]);
+        let exit = time.min(censor).clamp(1e-3, 1e3);
+        exit_sum += exit;
+        rows.push(vec![exit, f64::from(time <= censor), z, x]);
     }
-    // A time wiggle is the whole time structure, so its fit has no time basis to size.
     let mut base = base_config(frame);
-    if !wiggles {
+    if wiggles {
+        // A time wiggle bends a parametric baseline and is the whole time structure beside it.
+        base.baseline_target = "weibull".to_string();
+        base.baseline_scale = Some(exit_sum / n as f64);
+        base.baseline_shape = Some(1.0);
+    } else {
         base.time_num_internal_knots = 3;
     }
     Ok(Shape {
@@ -223,7 +230,6 @@ fn flex(n: usize, frame: Frame, wiggles: bool) -> Result<Shape, Box<dyn Error>> 
             slope_formula: Some(
                 if wiggles { "1 + linkwiggle(internal_knots=8)" } else { "1 + linkwiggle()" }.to_string(),
             ),
-            frozen_score: true,
             ..base
         },
     })
@@ -289,7 +295,6 @@ fn surface(
         data: encode(&headers, rows)?,
         config: FitConfig {
             slope_formula: Some(format!("1 + duchon({pc_list}, centers=20){warp}")),
-            frozen_score: warped && frame == Frame::Closed,
             ..base_config(frame)
         },
     })

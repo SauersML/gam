@@ -22,23 +22,25 @@ fn verdict(
     psi: usize,
 ) -> Result<Vec<RailCoordinate>, String> {
     let (still, face) = (Array1::zeros(rho.len()), Array1::from_elem(rho.len(), 30.0));
-    let (bounds, config) = ((-&face, face), declared());
-    let inputs = AsymptoteRailInputs {
-        rho: &rho,
-        projected_gradient: &still,
-        railed: &[0],
-        layout: OuterThetaLayout::new(rho.len(), psi),
-        hessian: &hessian,
-        bounds: &bounds,
-        stationarity_bound: StationarityBound::from_ladder(
-            1.0e-6,
-            StationarityBoundSource::SolverBand,
-        ),
-        objective_tol: outer_criterion_resolution(&config),
-        context: "a rail",
+    let config = declared();
+    let point = JudgedPoint {
         config: &config,
+        context: "a rail",
+        layout: OuterThetaLayout::new(rho.len(), psi),
+        rho,
+        bounds: (-&face, face),
+        cost: 0.0,
+        gradient: still.clone(),
+        projected_gradient: still,
+        projected_grad_norm: 0.0,
+        hessian: None,
+        railed: vec![0],
+        evidence: CertificateEvidence::default(),
+        value_band: 0.0,
+        resolution: outer_criterion_resolution(&config),
     };
-    try_certify_asymptote_rail(objective, &inputs)
+    let bound = StationarityBound { value: 1.0e-6, source: StationarityBoundSource::SolverBand };
+    try_certify_asymptote_rail(objective, &point, &hessian, None, bound)
         .expect("the criterion answers")
         .map(|(_, _, rails)| rails)
 }
@@ -50,16 +52,10 @@ fn verdict(
 #[test]
 fn a_proven_limit_certifies_a_rail_without_an_evaluation_2348() {
     let unasked = || {
-        analytic(1, Derivative::Unavailable).build_objective(
-            (),
-            |_: &mut (), rho: &Array1<f64>| -> Result<f64, EstimationError> {
-                panic!("a proof needs no value at {rho}")
-            },
-            |_: &mut (), rho: &Array1<f64>| -> Result<OuterEval, EstimationError> {
-                panic!("a proof needs no slope at {rho}")
-            },
-            None::<fn(&mut ())>,
-        )
+        let problem = analytic(1, Derivative::Unavailable);
+        problem.objective((), |_: &mut (), rho: &Array1<f64>, order: OuterEvalOrder| {
+            panic!("a proof needs no {order:?} at {rho}")
+        })
     };
     let end = 12.0_f64;
     let left = (-end).exp();

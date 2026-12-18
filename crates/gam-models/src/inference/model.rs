@@ -47,15 +47,12 @@ use std::path::Path;
 /// (`gam_problem::saved_model`).
 pub const SAVED_MODEL_KIND: &str = "gam";
 
-/// Saved-model schema version: the envelope version of every file of
-/// [`SAVED_MODEL_KIND`].
+/// The version of every file of [`SAVED_MODEL_KIND`]. A file of any other version, and a document
+/// that is no `gam` envelope, is refused and has to be fitted again.
 ///
-/// A file is read only at exactly this version; any other version, and any
-/// document that is not a `gam` envelope, is refused by name and must be
-/// refitted. Bump it whenever the on-wire shape or the meaning of any saved
-/// field changes, so that a reader never decodes a file it would misread. A file
-/// states each fact once, and an unknown field is refused.
-pub const MODEL_PAYLOAD_VERSION: u32 = 58;
+/// Bump it whenever the shape or the meaning of a saved field changes. A file states each fact once,
+/// and an unknown field is refused.
+pub const MODEL_PAYLOAD_VERSION: u32 = 59;
 
 /// Exact topology required to replay a saved survival location-scale fit.
 /// `None` for every other family; location-scale persistence requires `Some`.
@@ -199,12 +196,10 @@ impl From<FittedModelError> for crate::survival::predict::SurvivalPredictError {
     }
 }
 
-/// The ledger of a survival marginal-slope fit anchored on the certified
-/// compression of a declared law with many atoms (gam#2928): the law's size
-/// before and after, and the certified anchor error at every converged row
-/// against its target `10⁻³·SE_α`, beside measured errors on an audit sample
-/// re-solved on the declared atoms. `None` entries are errors that could not
-/// be certified (JSON has no infinity).
+/// How well the compression of a declared law with many atoms anchors a survival marginal slope
+/// (gam#2928): the size of the law before and after, the certified anchor error of every converged
+/// row against its target `10⁻³·SE_α`, and the measured errors of a sample solved again on the
+/// declared atoms. `None` stands for an error that could not be certified.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedDeclaredLawCompression {
     pub atoms: usize,
@@ -276,14 +271,8 @@ pub struct FittedModelPayload {
     /// thereby acquire a Gaussian observation law, so the estimator is saved
     /// beside the family.
     pub estimator: FittedEstimator,
-    /// Human-readable advisories produced while materializing this model —
-    /// e.g. an mgcv-style "k was reduced to the data support" note when a
-    /// cubic-regression marginal is capped, or a basis-degradation note: each
-    /// says the model differs from what was literally requested. These
-    /// are surfaced to CLI users via `print_inference_summary`; persisting them
-    /// here lets the Python (gamfit) interface surface the SAME advisories as
-    /// warnings / `model.notes` instead of silently dropping them at the FFI
-    /// boundary (#1543).
+    /// Where the model differs from what was asked for, such as a basis reduced to the support of
+    /// its data. The CLI prints them and Python gives them as warnings and `model.notes` (#1543).
     pub inference_notes: Vec<String>,
     /// Defaults the engine chose on the user's behalf while building the
     /// model — the internal-knot count of a default B-spline, per-margin
@@ -295,15 +284,9 @@ pub struct FittedModelPayload {
     /// removed before the fit, each with the formula it came from and the residual
     /// norm and rank tolerance that decided it (#2627).
     pub unidentified_scalar_terms: Vec<crate::fit_orchestration::UnidentifiedScalarTerm>,
-    /// Per-smooth basis-adequacy evidence measured at fit time (#2774): for each
-    /// smooth term, the residual lack-of-fit verdict against a higher-resolution
-    /// alternative over that term's own covariates, or a typed reason it could
-    /// not be measured.
-    ///
-    /// Persisted because it is EVIDENCE ABOUT THIS FIT, not a re-derivable
-    /// property of the saved model: it is computed from the converged IRLS row
-    /// state (weights, working response, linear predictor), and a saved model
-    /// carries none of those.
+    /// For each smooth term the lack-of-fit verdict against a finer basis over its own covariates, or
+    /// why there is none (#2774). It is saved because it comes from the weights, working response and
+    /// linear predictor of the converged rows, which a saved model doesn't have.
     pub basis_adequacy: Vec<crate::fit_orchestration::drivers::BasisAdequacyRow>,
     pub fit_result: Option<UnifiedFitResult>,
     /// O(n log n) multiresolution residual-cascade fit (#1032): the persisted
@@ -354,15 +337,12 @@ pub struct FittedModelPayload {
     pub declared_latent_law_compression: Option<SavedDeclaredLawCompression>,
     /// Optional conditional location-scale calibration of the latent score
     /// (#905). When `Some`, the marginal-slope predictor replaces the
-    /// (normalized) input `z` by `ζ = (z − m(C))/√v(C)`, as the fit did. A
-    /// Bernoulli model rebuilds the span `a(C)` from
-    /// [`Self::latent_conditioning_spec`]; a survival model from
-    /// [`Self::resolved_termspec`], since a fit whose search moved that surface
-    /// is not saved.
+    /// (normalized) input `z` by `ζ = (z − m(C))/√v(C)`, as the fit did, on the
+    /// span `a(C)` that [`Self::latent_conditioning_spec`] rebuilds.
     pub latent_z_conditional_calibration: Option<LatentZConditionalCalibration>,
-    /// The marginal surface of a Bernoulli marginal-slope fit at the length scales it
-    /// started from, on whose design the law of the score, or the covariance of a residual
-    /// repair, was conditioned. `None` when neither is conditional.
+    /// The marginal surface of a marginal-slope fit at the length scales it started from, on
+    /// whose design the law of its scores, or the covariance of a residual repair, was
+    /// conditioned. `None` when nothing is conditional.
     pub latent_conditioning_spec: Option<TermCollectionSpec>,
     /// The residual genetic repair block (gam#2924, Bernoulli marginal-slope):
     /// column names, the pooled joint `(z, r)` covariance, the conditional
@@ -375,26 +355,20 @@ pub struct FittedModelPayload {
     pub latent_law_consumed: Option<LatentLawConsumed>,
     pub marginal_baseline: Option<f64>,
     pub baseline_slope: Option<f64>,
-    /// Resolved follow-up time margin of the survival marginal-slope slope
-    /// block (gam#2765, gam#2767). `None` is the time-constant slope.
-    ///
-    /// With a margin present the fitted block's design is `X_cov ⊗ᵣ B(log t)`
-    /// while `resolved_slopespec` still names only the covariate factor,
-    /// so prediction MUST rebuild the tensor product against these knots. They
-    /// are fit-time values, never prediction-time estimates — the same contract
-    /// `threshold_time_basis` / `log_sigma_time_basis` hold for location-scale.
+    /// The follow-up margin of the slope of a survival marginal slope (gam#2765, gam#2767), `None` for
+    /// a slope that is constant in time. The slope's design is `X_cov ⊗ᵣ B(log t)`, of which
+    /// `resolved_slopespec` names only the first factor; prediction rebuilds the second from the knots
+    /// here, as for `threshold_time_basis` and `log_sigma_time_basis`.
     pub slope_time_basis: Option<SurvivalCovariateTimeBasis>,
     pub score_warp_runtime: Option<DeviationRuntime>,
     pub link_deviation_runtime: Option<DeviationRuntime>,
     /// Exact latent-score covariance used by the fitted survival
     /// marginal-slope preservation map.
     pub survival_marginal_slope_score_covariance: Option<Vec<Vec<f64>>>,
-    /// The joint latent law a `K ≥ 2` per-score survival marginal-slope fit
-    /// anchored its index on (gam#2929). When present the model's latent object
-    /// is this law of the score vector — `z_columns` names its coordinates and
-    /// `resolved_slopespecs` one slope surface per coordinate — and prediction
-    /// replays its anchor; `latent_measure` then describes the primary score
-    /// alone and no single-score predictor may serve the model.
+    /// The joint law of the `K ≥ 2` scores that a survival marginal slope anchored its index on
+    /// (gam#2929), and that a prediction anchors on again. `z_columns` names its coordinates and
+    /// `resolved_slopespecs` a slope for each. `latent_measure` then describes the first score alone,
+    /// and no predictor of a single score may serve the model.
     pub survival_marginal_slope_joint_latent_law:
         Option<crate::survival::marginal_slope::SurvivalJointLatentLaw>,
     pub survival_entry: Option<String>,
@@ -446,22 +420,11 @@ pub struct FittedModelPayload {
     pub resolved_termspec_noise: Option<TermCollectionSpec>,
     /// The slope surface of each of [`Self::z_columns`].
     pub resolved_slopespecs: Vec<TermCollectionSpec>,
-    /// Frozen penalty `Sλ` for the EXACT Gaussian-identity full-conformal set
-    /// (#942 Layer 1 + the frozen-ρ self-diagnostic).
-    ///
-    /// Populated only for a standard Gaussian-identity fit with unit prior
-    /// weights, no offset and no link wiggle. It persists only the p × p frozen
-    /// penalty: the prediction set that is exact GIVEN `Sλ` (a union of
-    /// intervals, valid for any penalized smooth) is replayed per test point
-    /// against labeled rows the caller supplies again at prediction time — one
-    /// Cholesky each, zero refits — so the saved model never grows with the
-    /// training rows. Because λ̂ was selected from all training responses, the
-    /// frozen-λ construction on the training rows is not permutation symmetric
-    /// in the augmented points; the distribution-free finite-sample coverage
-    /// theorem is asserted only per row where the surfaced frozen-ρ certificate
-    /// accepts (under the global-ρ grid-Lipschitz assumption). `None` for any
-    /// ineligible model, in which case the exact-set predict path errors with a
-    /// clear message and the caller uses split conformal or the posterior band.
+    /// The penalty that a full-conformal prediction refits with (#942), for a Gaussian identity fit
+    /// without prior weights, offset and link wiggle. The labeled rows are given again at prediction,
+    /// so the model does not grow with its training rows. What the set guarantees is in
+    /// [`crate::inference::full_conformal`]. `None` for any other model, which refuses such a
+    /// prediction.
     pub full_conformal: Option<crate::inference::full_conformal::ExactFullConformalPenalty>,
 }
 
@@ -479,22 +442,11 @@ pub struct SavedDeploymentExtension {
     pub prior: Option<JsonValue>,
 }
 
-/// Append deployment-only extension columns to the fitted design coordinate system.
+/// Append columns that a deployment adds to the fitted design, such as the indicator of a new group:
+/// `beta_ext = [beta_old, beta_new]`, with `beta_new` at its prior mean.
 ///
-/// No-refit group extension adds a new coefficient block after the fitted
-/// coefficient vector:
-///
-///   beta_ext = [beta_old, beta_new],    beta_new = mu_new.
-///
-/// For a new random-effect level g, the appended basis is the indicator
-/// e_g(x_i) = 1{x_i == g}.  The old fitted basis X_old is not rebuilt or
-/// reordered, so rows that do not exercise g have
-///
-///   eta_ext = X_old beta_old + 0 * beta_new = eta_old.
-///
-/// Rows at the new level get the exact prior-mean shift e_g beta_new.  This
-/// helper enforces the coordinate identity by requiring extension coefficient
-/// indices to be the consecutive tail columns of the base design.
+/// The fitted basis is neither rebuilt nor reordered, so a row that doesn't use the new columns keeps
+/// its linear predictor. For that the new coefficients have to be the columns right after the last.
 pub fn append_deployment_extension_columns(
     model: &FittedModelPayload,
     data: ndarray::ArrayView2<'_, f64>,
@@ -808,15 +760,12 @@ pub fn expectile_curve_column_name(tau: f64) -> String {
     format!("expectile_{tau}")
 }
 
-/// Statistical criterion represented by a saved fitted surface.
+/// What a saved surface was fitted to.
 ///
-/// `Likelihood` means the persisted [`LikelihoodSpec`] is also the fitted
-/// observation law. `Expectile` records the asymmetric least-squares target;
-/// it intentionally defines no observation sampler on its own.
-/// `ExpectileLocationScale` records a joint multi-level expectile fit on a
-/// Gaussian location-scale surface: level `levels[k]` is the curve
-/// `μ(x) + standardized_expectiles[k]·E[σ(x)]`. The standardized expectiles
-/// are strictly increasing, which is what makes the curves non-crossing.
+/// `Likelihood`: the saved [`LikelihoodSpec`] is the law of the observations. `Expectile`: an
+/// asymmetric least-squares target, which defines no sampler. `ExpectileLocationScale`: several
+/// expectiles on one Gaussian location-scale surface, `μ(x) + standardized_expectiles[k]·E[σ(x)]` at
+/// `levels[k]`; the factors increase strictly, so the curves do not cross.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "estimator_kind", rename_all = "kebab-case")]
 pub enum FittedEstimator {
@@ -901,16 +850,11 @@ pub enum PredictModelClass {
 }
 
 impl PredictModelClass {
-    /// Whether this class publishes the estimand-explicit prediction schema
-    /// (`linear_predictor_plugin`, `mean_plugin`, `posterior_mean`, and the
-    /// `posterior_mean_*` uncertainty columns; #2785).
-    ///
-    /// The three location-scale classes are GLM-mean models with a second
-    /// (scale) predictor, so their mean-side estimands are the same objects as
-    /// a standard fit's and carry the same names; the scale itself is the
-    /// separate `noise_scale` column. The classes whose point is a different
-    /// object -- a clipped marginal-slope probability, a transformation-normal
-    /// conditional mean, a survival grid -- keep their class-specific schema.
+    /// Whether predictions of this class carry the names that say which estimand they are:
+    /// `linear_predictor_plugin`, `mean_plugin`, `posterior_mean` and the `posterior_mean_*` columns
+    /// (#2785). The location-scale classes do, because their mean is that of a standard fit; the
+    /// scale is the column `noise_scale`. A clipped marginal-slope probability, a conditional mean of a
+    /// transformation or a survival grid is another object and keeps its own names.
     #[inline]
     pub const fn publishes_estimand_explicit_schema(self) -> bool {
         matches!(
@@ -1027,14 +971,10 @@ pub fn location_scale_noise_beta(fit: &UnifiedFitResult) -> Option<Array1<f64>> 
         .map(|block| block.beta.clone())
 }
 
-/// Whether a location-scale likelihood's response is one of the
-/// genuine-dispersion mean families (#913) — NegativeBinomial, Gamma, Beta or
-/// Tweedie. These carry a `noise_formula` overdispersion channel and must be
-/// predicted through the GLM mean inverse link (the
-/// [`PredictModelClass::DispersionLocationScale`] path), NOT the binomial
-/// threshold-scale predictor. The binomial location-scale (BMS ordinal) path is
-/// the only other non-Gaussian location-scale family, with a `Binomial`
-/// response.
+/// Whether a location-scale response is negative binomial, Gamma, Beta or Tweedie (#913): a family
+/// with a dispersion channel, whose mean comes from the inverse link of a GLM
+/// ([`PredictModelClass::DispersionLocationScale`]). The one other response that is not Gaussian is
+/// binomial, with its predictor of threshold and scale.
 fn is_dispersion_location_scale_response(response: &ResponseFamily) -> bool {
     matches!(
         response,
@@ -1110,12 +1050,10 @@ pub fn gaussian_location_scale_saved_sigma_floor(
     }
 }
 
-/// The saved response standardization scale of a Gaussian location-scale model:
-/// the factor that maps the standardized σ floor back to raw response units
-/// (`σ_raw = response_scale · sigma_floor + exp(η_noise)`). It is written together
-/// with [`gaussian_location_scale_saved_sigma_floor`], so a payload carrying the
-/// floor without it is corrupt; it is refused rather than read as `1.0`, which
-/// would report the floor in standardized units.
+/// The factor between the standardized and the raw response of a Gaussian location-scale model:
+/// `σ_raw = response_scale · sigma_floor + exp(η_noise)`. It is saved together with
+/// [`gaussian_location_scale_saved_sigma_floor`]; a floor without it is refused, because `1.0` would
+/// report the floor in standardized units.
 pub fn gaussian_location_scale_saved_response_scale(
     payload: &FittedModelPayload,
 ) -> Result<f64, FittedModelError> {
@@ -1401,12 +1339,9 @@ impl SavedLinkWiggleRuntime {
         &self,
         q0: &Array1<f64>,
     ) -> Result<Array1<f64>, FittedModelError> {
-        // Monotonicity is verified pointwise at the actual evaluation grid `q0`
-        // (the predict η). The fit guarantees a strictly-increasing warped link
-        // across the training η range (#1596); checking at `q0` here flags an
-        // extrapolation point where the learnable link genuinely turns
-        // non-invertible, without rejecting the whole model for a sign dip in the
-        // basis tail far outside any data or evaluation point.
+        // The fit makes the link increase over the training range of η (#1596). Checking it at the
+        // points that are evaluated refuses an extrapolation where it really turns back, and no model
+        // for a dip in the tail of its basis that no point reaches.
         let d_constrained = self.constrained_basis(q0, BasisOptions::first_derivative())?;
         let beta_link_wiggle = Array1::from_vec(self.beta.clone());
         let dq_dq0 = d_constrained.dot(&beta_link_wiggle) + 1.0;
@@ -1615,15 +1550,11 @@ pub(crate) fn unseen_numeric_factor_levels(
     out
 }
 
-/// Collect the factor columns a smooth basis estimates a per-level CURVE for:
-/// a factor `by=` level smooth (`s(x, by=g)`, stored as one `ByVariable`
-/// `Level` term per level) and the `fs`/`sz` factor smooths. None of them has a population
-/// curve that an unseen level could fall back to. The `by=` level gate reads
-/// an out-of-vocabulary code as "no level matches", so the row's curve would be
-/// silently zero; the `fs`/`sz` operators refuse such a row. Either way the
-/// held-out-group policy does not apply to the column, even when a
-/// `group(g)` on the same column is itself a genuine random effect
-/// (see [`FittedModel::random_effect_group_columns`]).
+/// The factor columns for whose levels a smooth estimates a curve each: `s(x, by=g)` with a factor,
+/// and `fs`/`sz` smooths. There is no curve of the population that an unseen level could take. A `by=`
+/// smooth would read its code as "no level" and give a silent zero, and `fs`/`sz` refuse the row. So
+/// such a column does not take unseen levels, even if a `group(g)` reads it too
+/// ([`FittedModel::random_effect_group_columns`]).
 fn collect_per_level_curve_group_cols(
     basis: &gam_terms::smooth::SmoothBasisSpec,
     out: &mut HashSet<usize>,
@@ -1737,11 +1668,9 @@ impl FittedModel {
     /// `data` with its continuous columns clamped to their training ranges, `None` if that changes
     /// no value.
     ///
-    /// A clamped column gives a plateau at its boundary value, with the standard error of the
-    /// boundary. This is meant for a basis without a law outside its data only: the columns of
-    /// every other term are read as they are (`Extrapolation`), so that a prediction here is the
-    /// one of the term's own design. Categorical and binary columns stay as they are too, so that
-    /// an unseen level is seen as one.
+    /// It is meant for a basis that has no law outside its data: there the prediction and its standard
+    /// error stay at those of the boundary. The columns of every other term are read as they are
+    /// (`Extrapolation`), and so are categorical and binary ones, so that an unseen level is seen.
     pub fn axis_clip_to_training_ranges(
         &self,
         data: ndarray::ArrayView2<'_, f64>,
@@ -1824,12 +1753,9 @@ impl FittedModel {
         else {
             return;
         };
-        // Each stateful link mirrors into the slot its own likelihood owns. The
-        // likelihood check is inside the arm, not a match guard, so that this
-        // match stays exhaustive over `FittedLinkState`: a new stateful link
-        // has to be given a home here instead of falling through a wildcard.
-        // A state whose likelihood disagrees is a builder inconsistency, not a
-        // routine case, so it is reported rather than dropped in silence.
+        // The likelihood is checked inside the arm and not in a guard, so that this match stays
+        // exhaustive and a new link with a state has to get a place here. A state that disagrees with
+        // its likelihood is a fault of the builder and is reported.
         match &fit.fitted_link {
             // Stateless: the link is fully described by the spec already on the
             // payload, so there is nothing to mirror.
@@ -1935,13 +1861,10 @@ impl FittedModel {
         }
     }
 
-    /// The columns that a prediction reads: those of every formula, a survival response's times,
-    /// and the offsets and scores.
-    ///
-    /// The response itself, the event of a survival response and the weights are not among them,
-    /// because no prediction needs them. Every way to predict loads this set and ignores the other
-    /// columns of a table: an unrelated label with a level that training never saw must not stop
-    /// a prediction (#840).
+    /// The columns that a prediction reads: those of every formula, a survival response's times, and
+    /// the offsets and scores. Not the response, the event or the weights. Every way to predict loads
+    /// these and ignores the rest of a table, so that an unrelated label which training never saw
+    /// does not stop it (#840).
     pub fn prediction_required_columns(&self) -> Result<BTreeSet<String>, String> {
         let payload = self.payload();
         let parsed = parse_formula(payload.formula.as_str()).map_err(|e| e.to_string())?;
@@ -2371,14 +2294,10 @@ impl FittedModel {
         self.payload().fit_result.as_ref()
     }
 
-    /// The saved document of this model: the `gam` envelope at
-    /// [`MODEL_PAYLOAD_VERSION`], as compact JSON.
-    ///
-    /// Every writer (the CLI's `save_to_path`, the Python surface) encodes
-    /// through here, so every saved model is synchronized and validated
-    /// before a byte is written. The shared writer refuses a non-finite float
-    /// by name (#2601): `serde_json` would write it as `null`, which an
-    /// `Option<f64>` reads back as `None`, silently.
+    /// The saved document of this model, a `gam` envelope at [`MODEL_PAYLOAD_VERSION`] in compact
+    /// JSON. Every writer goes through here, so every saved model is validated first. A float that is
+    /// not finite is refused by name (#2601): `serde_json` would write it as `null`, and an
+    /// `Option<f64>` read that back as `None`.
     pub fn to_saved_bytes(&self) -> Result<Vec<u8>, FittedModelError> {
         let normalized = self.clone().with_synchronized_stateful_link_metadata();
         // The document first: writing it walks every float the model holds and names
@@ -2449,53 +2368,28 @@ impl FittedModel {
         Ok(Some((saved.feature_columns.as_slice(), fit)))
     }
 
-    /// Grouping columns eligible for LENIENT unseen-level encoding at predict
-    /// time (the held-out-group policy: an unseen group is encoded as an
-    /// out-of-vocabulary code and shrunk toward the population mean).
+    /// The grouping columns whose unseen levels a prediction accepts and shrinks to the population
+    /// mean: the ones `UnseenCategoryPolicy::encode_unknown_for_columns` is given.
     ///
-    /// This is the whitelist the predict/`check` encode paths pass to
-    /// `UnseenCategoryPolicy::encode_unknown_for_columns`. It intentionally
-    /// covers ONLY genuine random effects (`group(g)`/`s(g, bs="re")`).
-    /// A FIXED categorical factor — a bare `+ g` OR an explicit `factor(g)` —
-    /// is auto-promoted to a penalized random block internally but is still a
-    /// fixed parametric factor: an unseen level of it must reach the strict
-    /// schema encode and raise a `SchemaMismatchError` rather than be silently
-    /// averaged to the factor's centering point (#2102/#2137). Such terms carry
-    /// `lenient_unseen == false` and are excluded here so they hit the strict
-    /// `UnseenCategoryPolicy::Error` arm.
-    ///
-    /// A column is lenient only if EVERY term that reads it tolerates an unseen
-    /// level. `y ~ s(x, by=g) + group(g)` pairs a genuine random intercept with
-    /// per-level curves `f_g(x)`. The random intercept has a population
-    /// fallback, but the curves do not: the `by=` level gate would read the
-    /// out-of-vocabulary code as "no level matches" and silently drop
-    /// `f_g(x)` from the prediction, its standard error and its band. Such a
-    /// column is therefore removed from the whitelist, so an unseen level hits
-    /// the strict schema encode (see `collect_per_level_curve_group_cols`).
+    /// Only random effects, `group(g)` and `s(g, bs="re")`, have a population to fall back to. A fixed
+    /// factor, `+ g` or `factor(g)`, is a penalized random block inside, but an unseen level of it has
+    /// to be refused (#2102, #2137); such a term has `lenient_unseen == false`. And every term that
+    /// reads the column has to tolerate an unseen level: in `y ~ s(x, by=g) + group(g)` the curves
+    /// `f_g(x)` would silently be missing (`collect_per_level_curve_group_cols`).
     pub fn random_effect_group_columns(&self) -> HashSet<String> {
         self.training_headers.as_ref().map_or_else(HashSet::new, |headers| {
             random_effect_group_columns(&self.saved_term_specs(), headers)
         })
     }
 
-    /// Refuse the out-of-vocabulary levels of FIXED-factor terms (`factor(g)`
-    /// or a bare `+ g`, i.e. `lenient_unseen == false`) whose feature column is
-    /// *numeric* in the data schema, one error per such column naming its first
-    /// unseen level.
+    /// The unseen levels of fixed factors whose column is numeric, one error for each such column with
+    /// its first unseen level.
     ///
-    /// A string factor is a `Categorical` schema column, so the schema
-    /// projection already refuses an out-of-vocabulary label. A numeric-coded
-    /// `factor(year)`, however, reaches the model as a `Continuous`/`Binary`
-    /// column with no categorical schema, so the projection has no level set to
-    /// validate against (#2137). This checks each such column against its frozen
-    /// numeric vocabulary (canonical `f64` bit patterns, signed-zero/NaN
-    /// normalized) with the same typed [`gam_data::DataError::InvalidCell`] the
-    /// projection gives a string factor, so `predict` and `check` on every front
-    /// end refuse the level before the design operator
-    /// (`build_random_effect_block`) is reached.
-    ///
-    /// Only the main effects of fixed factors are checked, as in the design. The factors of an
-    /// interaction are strings, and the schema refuses their unknown levels.
+    /// A string factor is `Categorical` in the schema, which already refuses an unknown label. A
+    /// numeric one, `factor(year)`, is `Continuous` or `Binary` there and has no levels to check
+    /// against (#2137). So it is checked here against its frozen levels, as `f64` bit patterns with
+    /// signed zeros and NaNs normalized, and gives the same [`gam_data::DataError::InvalidCell`].
+    /// Only main effects are checked: the factors of an interaction are strings.
     pub fn unseen_numeric_factor_levels(
         &self,
         headers: &[String],
@@ -2587,6 +2481,15 @@ impl FittedModel {
                     }
                     Some("marginal-slope") => {
                         self.validate_marginal_slope_state("survival marginal-slope model", frailty)?;
+                        let joint = self.survival_marginal_slope_joint_latent_law.as_ref();
+                        let conditional = self.latent_z_conditional_calibration.is_some()
+                            || joint.is_some_and(|law| {
+                                law.conditional.is_some() || law.calibrates_any_score()
+                            });
+                        require(
+                            !conditional || self.latent_conditioning_spec.is_some(),
+                            "latent_conditioning_spec",
+                        )?;
                     }
                     _ if !matches!(frailty, FrailtySpec::None) => {
                         return Err(FittedModelError::incompatible(
@@ -2839,17 +2742,13 @@ impl FittedModel {
         Err(FittedModelError::IncompatibleConfig { reason })
     }
 
-    /// Certify that a saved curved-link model can serve its default estimand.
+    /// That a saved model with a curved link can give its posterior mean `E[g⁻¹(η)]`, the default
+    /// estimate.
     ///
-    /// SPEC makes `E[g⁻¹(η)]` the default point estimate, never the plug-in
-    /// value `g⁻¹(η̂)`. A coefficient mode alone is therefore not a complete
-    /// saved model whenever the response map is curved. Persist either the
-    /// joint conditional covariance in the saved coefficient frame, or a
-    /// strictly-SPD penalized precision from which prediction can reconstruct
-    /// it: on the saved coefficients, or on the active coordinates `θ` of
-    /// `β = T·θ + a`, whose inverse prediction lifts by `T` (#1561). Anything
-    /// else is rejected at save/load time rather than failing on the first
-    /// prediction or silently changing the estimand.
+    /// The coefficients alone are not enough for that. The model has either their joint conditional
+    /// covariance or a positive definite penalized precision from which it can be rebuilt: on the
+    /// saved coefficients, or on the coordinates `θ` of `β = T·θ + a`, whose inverse is lifted by `T`
+    /// (#1561). Anything else is refused when it is saved or loaded, and not at the first prediction.
     fn validate_required_posterior_mean_state(&self) -> Result<(), FittedModelError> {
         if !self.likelihood().has_curved_mean() {
             return Ok(());
@@ -2876,14 +2775,10 @@ impl FittedModel {
                 ),
             });
         }
-        // A converged constrained fit whose posterior moments were declined is
-        // persisted as its optimizer mode under that typed decline (#979 ruling
-        // (c)): the decline is the saved statement of why no posterior mean
-        // exists, and every posterior-mean consumer refuses by it through
-        // `require_posterior_mean`. The penalized precision of such a fit is
-        // not positive definite by construction — that is what was declined —
-        // so factoring it here would only re-derive the decline as an untyped
-        // "corrupt payload" and lose the certified fit (gam#3008).
+        // A constrained fit whose posterior moments were declined is saved with that typed decline
+        // (#979), and every reader of a posterior mean refuses by it (`require_posterior_mean`). Its
+        // penalized precision is not positive definite, which is what was declined, so factoring it
+        // here would call a certified fit corrupt (gam#3008).
         if fit.posterior_moment_decline().is_some() {
             return Ok(());
         }
@@ -2959,15 +2854,12 @@ fn validate_frozen_term_collectionspec(
         .map_err(|reason| FittedModelError::SchemaMismatch { reason })
 }
 
-/// Refuse a rebuilt penalty layout that the saved smoothing parameters don't
-/// index.
+/// Refuse a rebuilt penalty layout that the saved smoothing parameters don't index.
 ///
-/// Every replay reads the λ of the mean predictor's terms by global index, from
-/// zero, through the design rebuilt from its frozen spec. A rebuild with another
-/// number of penalty blocks would silently read another block's λ. That spec
-/// builds the Mean block, or the Location block of a location-scale fit, so the
-/// block must lead the fit and only its λ are counted; a fit with neither role
-/// counts all of its λ.
+/// Every replay reads the λ of the mean predictor's terms by their index in the whole fit, through the
+/// design rebuilt from its frozen spec; with another number of penalty blocks it would silently read
+/// another block's λ. That spec builds the Mean block, or the Location block of a location-scale
+/// fit, so the block must lead the fit and only its λ are counted. A fit with neither counts all.
 pub fn saved_lambdas_index_rebuilt_layout(
     rebuilt_penalties: usize,
     fit: &UnifiedFitResult,

@@ -1,7 +1,3 @@
-// Real concern-organized submodule of the gamlss family stack.
-// Cross-module items are re-exported flat through the parent (`gamlss.rs`),
-// so `use super::*;` makes the sibling-concern symbols this module references
-// resolve through the parent namespace.
 use super::*;
 use crate::fit_orchestration::FitFailure;
 use crate::inference::model::SavedLinkWiggleRuntime;
@@ -519,7 +515,7 @@ fn fit_binomial_mean_wiggle(
     wiggle_block: ParameterBlockInput,
     options: &BlockwiseFitOptions,
 ) -> Result<(UnifiedFitResult, WorkingRows), String> {
-    let blocks = mean_wiggle_specs(eta_block, wiggle_block)?;
+    let blocks = mean_wiggle_specs(&family.warp, eta_block, wiggle_block)?;
     let mut fit = fit_custom_family(family, &blocks, options).map_err(|e| e.to_string())?;
     // The solver does not know the family. Prediction needs its response scale (#2748).
     let likelihood = gam_problem::inverse_link_to_binomial_spec(&family.link_kind)
@@ -530,16 +526,18 @@ fn fit_binomial_mean_wiggle(
     Ok((fit, index_rows))
 }
 
-/// The blocks of a learned link. The warp ranks below the index: a direction that both can
-/// describe on these rows is then not an ambiguity that stops the fit (#2748).
-fn mean_wiggle_specs(
+/// The blocks of a learned link, the warp's with the bound that keeps the link from falling. The warp
+/// ranks below the index: a direction that both can describe on these rows is then not an ambiguity
+/// that stops the fit (#2748).
+pub(super) fn mean_wiggle_specs(
+    warp: &CentredWarp,
     eta_block: ParameterBlockInput,
     wiggle_block: ParameterBlockInput,
 ) -> Result<Vec<ParameterBlockSpec>, String> {
-    Ok(vec![
-        eta_block.intospec("eta")?,
-        wiggle_block.intospec_with_gauge_priority("wiggle", LINK_WIGGLE_GAUGE_PRIORITY)?,
-    ])
+    let index = eta_block.intospec("eta")?;
+    let wiggle = wiggle_block.intospec_with_gauge_priority("wiggle", LINK_WIGGLE_GAUGE_PRIORITY)?;
+    let linear_constraints = Some(warp.never_falling());
+    Ok(vec![index, ParameterBlockSpec { linear_constraints, ..wiggle }])
 }
 
 /// A solver for the blocks of `F`.
@@ -689,6 +687,7 @@ pub(crate) fn location_scale_blocks<L: LocationScaleLikelihood>(
         own_output: 0,
         n_family_outputs: LOCATION_SCALE_N_OUTPUTS,
     }));
+    wiggle.linear_constraints = monotone_wiggle_nonnegative_system(wiggle.design.ncols());
     Ok(vec![mean, noise, wiggle])
 }
 
@@ -1267,26 +1266,9 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
         });
     }
 
-    let dims_per_term = spatial_dims_per_term(pilot_spec, &spatial_terms);
-    let log_kappa0 = SpatialLogKappaCoords::from_length_scales_aniso(pilot_spec, &spatial_terms)
-        .reseed_from_data(data, pilot_spec, &spatial_terms)
+    let search = SpatialSearchBox::new(data, &[(pilot_spec, &spatial_terms[..])])
         .map_err(|error| error.to_string())?;
-    let log_kappa_lower = SpatialLogKappaCoords::lower_bounds_aniso_from_data(
-        data,
-        pilot_spec,
-        &spatial_terms,
-        &dims_per_term,
-    )
-    .map_err(|error| error.to_string())?;
-    let log_kappa_upper = SpatialLogKappaCoords::upper_bounds_aniso_from_data(
-        data,
-        pilot_spec,
-        &spatial_terms,
-        &dims_per_term,
-    )
-    .map_err(|error| error.to_string())?;
-    // Project seed onto bounds; spec.length_scale is a hint, not a constraint.
-    let log_kappa0 = log_kappa0.clamp_to_bounds(&log_kappa_lower, &log_kappa_upper);
+    let dims_per_term = search.start.dims_per_term().to_vec();
 
     let eta_penalty_count = pilot_design.penalties.len();
     let wiggle_log_lambdas = initial_log_lambdas_orzeros(&wiggle_block)?;
@@ -1300,19 +1282,20 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
         }
         .into());
     }
-    let start_spec = log_kappa0
+    let start_spec = search
+        .start
         .apply_tospec(pilot_spec, &spatial_terms)
         .map_err(|e| e.to_string())?;
     let start_design =
         build_term_collection_design(data, &start_spec).map_err(|e| e.to_string())?;
-    let theta_dim = rho_dim + log_kappa0.len();
+    let theta_dim = rho_dim + search.start.len();
 
     // The domain of every smoothing parameter follows from its penalty and the design (#2812).
     let (rho_lower, rho_upper) =
         joint_rho_resolvability_domain(&start_design.design, &start_design.penalties, rho_dim);
-    let [lower, upper] = [(&rho_lower, &log_kappa_lower), (&rho_upper, &log_kappa_upper)]
-        .map(|(rho, log_kappa)| Array1::from_iter(rho.iter().chain(log_kappa.as_array()).copied()));
-    let start = pilot_log_lambdas.iter().chain(&wiggle_log_lambdas).chain(log_kappa0.as_array());
+    let [lower, upper] = [(&rho_lower, &search.lower), (&rho_upper, &search.upper)]
+        .map(|(rho, log_kappa)| Array1::from_iter(rho.iter().chain(log_kappa).copied()));
+    let start = pilot_log_lambdas.iter().chain(&wiggle_log_lambdas).chain(search.start.as_array());
     let theta0: Array1<f64> = start
         .zip(lower.iter().zip(&upper))
         .map(|(&start, (&low, &high))| start.clamp(low, high))
@@ -1349,7 +1332,7 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
         let eta_derivs = build_block_spatial_psi_derivatives(data, &resolvedspec, &design)?
             .ok_or("missing eta spatial psi derivatives for binomial mean wiggle")?;
         let (eta_block, wiggle_block) = blocks_at(theta, &design);
-        let blocks = mean_wiggle_specs(eta_block, wiggle_block)?;
+        let blocks = mean_wiggle_specs(&family.warp, eta_block, wiggle_block)?;
         // A length scale moves the warp's columns only through the index. The family's own
         // derivatives carry that, so the warp's block declares none.
         let hyper_layout = crate::custom_family::CustomFamilyHyperLayout::new(
@@ -1457,41 +1440,13 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
         })
     };
 
-    let mut obj = problem.build_objective_with_eval_order(
-        MeanWiggleOuterState {
-            warm_cache: None,
-            last_eval: None,
-        },
-        |state: &mut MeanWiggleOuterState, theta: &Array1<f64>| {
-            if let Some((cached_theta, cached_cost, _, _, cached_warm)) = &state.last_eval
-                && cached_theta == theta
-            {
-                state.warm_cache = Some(cached_warm.clone());
-                return Ok(*cached_cost);
-            }
-            let eval = build_eval(theta, state.warm_cache.as_ref(), false)
-                .map_err(|reason| EstimationError::TrialPointRefused { reason })?;
-            if !eval.inner_converged {
-                state.warm_cache = Some(eval.warm_start);
-                return Err(EstimationError::TrialPointRefused {
-                    reason: "binomial mean-wiggle exact spatial cost inner solve did not converge"
-                        .to_string(),
-                });
-            }
-            state.warm_cache = Some(eval.warm_start);
-            Ok(eval.objective)
-        },
-        |state: &mut MeanWiggleOuterState, theta: &Array1<f64>| {
-            eval_outer(state, theta, OuterEvalOrder::ValueGradientHessian)
-        },
-        |state: &mut MeanWiggleOuterState, theta: &Array1<f64>, order: OuterEvalOrder| {
-            eval_outer(state, theta, order)
-        },
-        Some(|state: &mut MeanWiggleOuterState| {
+    let start = MeanWiggleOuterState { warm_cache: None, last_eval: None };
+    let mut obj = problem
+        .objective(start, eval_outer)
+        .with_reset(|state: &mut MeanWiggleOuterState| {
             state.warm_cache = None;
             state.last_eval = None;
-        }),
-    );
+        });
 
     let outer = problem
         .run(&mut obj, "binomial mean wiggle exact spatial hyper")

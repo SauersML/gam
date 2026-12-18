@@ -242,26 +242,8 @@ pub(crate) fn fit_transformation_normal(
     // YES κ: use the N-block spatial length-scale optimizer (1 block).
     // ------------------------------------------------------------------
 
-    let kappa0 = SpatialLogKappaCoords::from_length_scales_aniso(covariate_spec, &spatial_terms)
-        .reseed_from_data(covariate_data, covariate_spec, &spatial_terms)
+    let search = SpatialSearchBox::new(covariate_data, &[(covariate_spec, &spatial_terms[..])])
         .map_err(FitFailure::from)?;
-    let kappa_dims = kappa0.dims_per_term().to_vec();
-    let kappa_lower = SpatialLogKappaCoords::lower_bounds_aniso_from_data(
-        covariate_data,
-        covariate_spec,
-        &spatial_terms,
-        &kappa_dims,
-    )
-    .map_err(FitFailure::from)?;
-    let kappa_upper = SpatialLogKappaCoords::upper_bounds_aniso_from_data(
-        covariate_data,
-        covariate_spec,
-        &spatial_terms,
-        &kappa_dims,
-    )
-    .map_err(FitFailure::from)?;
-    // Project seed onto bounds; spec.length_scale is a hint, not a constraint.
-    let kappa0 = kappa0.clamp_to_bounds(&kappa_lower, &kappa_upper);
 
     // Check analytic derivative capability. The ψ-derivative builder reads the
     // term bases of the design, so its refusals are the basis refusals the
@@ -300,8 +282,8 @@ pub(crate) fn fit_transformation_normal(
     log::debug!(
         "[transformation-normal] exact joint setup: rho_dim={} log_kappa_dim={} dims_per_term={:?}",
         n_penalties,
-        kappa0.len(),
-        kappa_dims,
+        search.start.len(),
+        search.start.dims_per_term(),
     );
     let outer_hessian_available =
         crate::custom_family::custom_family_outer_hessian_absence(&probe_family, &options)
@@ -319,7 +301,7 @@ pub(crate) fn fit_transformation_normal(
         "[transformation-normal] skipping baseline custom-family prefit before exact joint optimization \
          (rho_dim={}, log_kappa_dim={}, rho0_range=[{:.3}, {:.3}]); using CTN warm start and penalty-scale rho seed",
         n_penalties,
-        kappa0.len(),
+        search.start.len(),
         rho0_min,
         rho0_max,
     );
@@ -356,7 +338,7 @@ pub(crate) fn fit_transformation_normal(
     )
     .map_err(|failure| failure.context("transformation-normal"))?;
     let joint_setup =
-        ExactJointHyperSetup::new(rho0, rho_lower, rho_upper, kappa0, kappa_lower, kappa_upper);
+        ExactJointHyperSetup::new(rho0, rho_lower, rho_upper, search);
 
     let block_specs_slice = [boot_spec.clone()];
     let block_term_indices_slice = [spatial_terms.clone()];

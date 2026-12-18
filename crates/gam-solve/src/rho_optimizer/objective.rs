@@ -13,6 +13,23 @@ fn require_face_in_layout(rho: &Array1<f64>, face: &[usize]) -> Result<(), Estim
     Ok(())
 }
 
+/// The answer of an objective that has no closed form where the strengths of a face go to infinity.
+fn no_face_limit(rho: &Array1<f64>, face: &[usize]) -> Result<RailFaceLimit, FaceDecline> {
+    require_face_in_layout(rho, face)?;
+    Err(FaceDecline::OutsideClosedForm("this objective has no analytic face limit".into()))
+}
+
+/// The answer of an objective that has no closed form where they go to zero.
+fn no_zero_smoothing_face(
+    rho: &Array1<f64>,
+    face: &[usize],
+) -> Result<ZeroSmoothingFace, FaceDecline> {
+    require_face_in_layout(rho, face)?;
+    Err(FaceDecline::OutsideClosedForm(
+        "this objective has no analytic zero-smoothing face law".into(),
+    ))
+}
+
 /// Outcome of [`OuterObjective::seed_inner_state`] when it is not an error.
 ///
 /// - [`SeedOutcome::Installed`]: the β is stored and the next `eval*` starts from it.
@@ -93,44 +110,33 @@ impl std::fmt::Display for CriterionRank {
 /// What the outer search over smoothing parameters asks of a model.
 ///
 /// - `capability()` gives the same answer at every call.
-/// - `eval()` may return no Hessian at a single trial even where `capability().hessian` is
+/// - An evaluation may return no Hessian at a single trial even where `capability().hessian` is
 ///   `Analytic`. `opt` then takes that step to first order, and nobody has to make up a Hessian.
 /// - A trial that isn't feasible is an `Err` for which `EstimationError::is_trial_point_infeasible`
 ///   is true, such as `EstimationError::TrialPointRefused`. Its reason reaches the log, and
 ///   everybody reads the variant (#2735). Any other `Err` means that the evaluation itself can't be
 ///   done; it ends all starts and is never taken for a failed trial. An infinite cost
 ///   (`OuterEval::infeasible()`) is infeasible too, but names no reason.
-/// - `eval_cost()` serves the searches that only need a value, `eval()` all others.
 /// - `reset()` brings the state back to where it was before the first start.
 pub trait OuterObjective {
     /// Declare what this objective can compute analytically.
     fn capability(&self) -> OuterCapability;
 
-    /// Evaluate cost only for cost-based optimization paths.
-    fn eval_cost(&mut self, rho: &Array1<f64>) -> Result<f64, EstimationError>;
-
-    /// Evaluate cost + gradient + (if capable) Hessian.
-    fn eval(&mut self, rho: &Array1<f64>) -> Result<OuterEval, EstimationError>;
-
-    /// Evaluate the outer objective at the order requested by the active plan.
-    ///
-    /// The default preserves legacy behavior by delegating value-only requests
-    /// to [`OuterObjective::eval_cost`] and derivative requests to
-    /// [`OuterObjective::eval`].
+    /// Evaluate with the derivatives of `order`, or more of them.
     fn eval_with_order(
         &mut self,
         rho: &Array1<f64>,
         order: OuterEvalOrder,
-    ) -> Result<OuterEval, EstimationError> {
-        match order {
-            OuterEvalOrder::Value => {
-                let cost = self.eval_cost(rho)?;
-                Ok(OuterEval::value_only(cost, rho.len(), None))
-            }
-            OuterEvalOrder::ValueAndGradient | OuterEvalOrder::ValueGradientHessian => {
-                self.eval(rho)
-            }
-        }
+    ) -> Result<OuterEval, EstimationError>;
+
+    /// The value alone.
+    fn eval_cost(&mut self, rho: &Array1<f64>) -> Result<f64, EstimationError> {
+        Ok(self.eval_with_order(rho, OuterEvalOrder::Value)?.cost)
+    }
+
+    /// The value with every derivative that the objective declares.
+    fn eval(&mut self, rho: &Array1<f64>) -> Result<OuterEval, EstimationError> {
+        self.eval_with_order(rho, OuterEvalOrder::ValueGradientHessian)
     }
 
     /// The criterion's limit where the strengths in `face` go to infinity (#2348).
@@ -148,8 +154,7 @@ pub trait OuterObjective {
         rho: &Array1<f64>,
         face: &[usize],
     ) -> Result<RailFaceLimit, FaceDecline> {
-        require_face_in_layout(rho, face)?;
-        Err(FaceDecline::OutsideClosedForm("this objective has no analytic face limit".into()))
+        no_face_limit(rho, face)
     }
 
     /// The criterion's law where the strengths in `face` go to zero (#2348).
@@ -162,10 +167,7 @@ pub trait OuterObjective {
         rho: &Array1<f64>,
         face: &[usize],
     ) -> Result<ZeroSmoothingFace, FaceDecline> {
-        require_face_in_layout(rho, face)?;
-        Err(FaceDecline::OutsideClosedForm(
-            "this objective has no analytic zero-smoothing face law".into(),
-        ))
+        no_zero_smoothing_face(rho, face)
     }
 
     /// Directions of the outer coordinate at `theta` along which this criterion is constant by
@@ -233,8 +235,7 @@ pub trait OuterObjective {
     /// and by the evaluation inside `certify_outer_optimality`. With several inner modes the two
     /// can settle in different ones, each warm-started from what the step before left behind, and
     /// then the mode's objective and the certified value disagree by a whole basin. So an objective
-    /// that names an order gets a [`Self::reset`] before both (`terminal_state_is_reset`), as one
-    /// with `config.inner_progress` does.
+    /// that names an order gets a [`Self::reset`] before both (`terminal_state_is_reset`).
     ///
     /// `None` without such a mode: BFGS then ends with first order and ARC with second, and the
     /// objective keeps the state that its evaluation at `result.rho` left.
@@ -265,94 +266,37 @@ pub trait OuterObjective {
     }
 }
 
-/// Closure-based adapter for [`OuterObjective`].
+type FaceHook<'a, S, T> =
+    Box<dyn FnMut(&mut S, &Array1<f64>, &[usize]) -> Result<T, FaceDecline> + 'a>;
+
+/// An [`OuterObjective`] made of closures over a `state`.
 ///
-/// This allows any call site to construct an `OuterObjective` from closures
-/// without needing to define a wrapper struct or modify the state type.
-/// Each call site wraps its existing methods into closures and passes them here.
-pub struct ClosureObjective<
-    S,
-    Fc,
-    Fe,
-    Fr = fn(&mut S),
-    Feo = fn(&mut S, &Array1<f64>, OuterEvalOrder) -> Result<OuterEval, EstimationError>,
-    Fseed = fn(&mut S, &Array1<f64>) -> Result<SeedOutcome, EstimationError>,
-> {
+/// The criterion is one closure. It is told which derivatives an evaluation has to carry, and may
+/// answer with more of them. The `with_…` hooks say what else the objective knows; one left out
+/// answers as the trait does.
+pub struct ClosureObjective<'a, S, F> {
     pub state: S,
-    pub(crate) cap: OuterCapability,
-    pub(crate) cost_fn: Fc,
-    pub(crate) eval_fn: Fe,
-    /// Optional order-aware eval closure. When `None`, `eval_with_order()`
-    /// dispatches value-only work to `cost_fn` and derivative-bearing work to
-    /// `eval_fn`, matching the [`OuterObjective`] default contract.
-    pub(crate) eval_order_fn: Option<Feo>,
-    /// Optional reset closure. When `None`, `reset()` is a no-op.
-    pub(crate) reset_fn: Option<Fr>,
-    /// Optional analytic λ→∞ rail-face limit hook (#2348 Inc 5). Installed by
-    /// objectives whose criterion has an exact closed-form limit at an
-    /// infinite-smoothing face; `None` means the outer certificate falls back
-    /// to measuring the tail.
-    pub(crate) rail_face_limit_fn: Option<
-        Box<
-            dyn FnMut(
-                &mut S,
-                &Array1<f64>,
-                &[usize],
-            ) -> Result<RailFaceLimit, FaceDecline>,
-        >,
+    cap: OuterCapability,
+    eval_fn: F,
+    reset_fn: Option<Box<dyn FnMut(&mut S) + 'a>>,
+    rail_face_limit_fn: Option<FaceHook<'a, S, RailFaceLimit>>,
+    zero_smoothing_face_fn: Option<FaceHook<'a, S, ZeroSmoothingFace>>,
+    criterion_invariance_fn:
+        Option<Box<dyn FnMut(&mut S, &Array1<f64>) -> Option<Array2<f64>> + 'a>>,
+    criterion_rank_fn: Option<Box<dyn Fn(&S) -> Option<CriterionRank> + 'a>>,
+    incumbent_mode_excess_fn: Option<Box<dyn Fn(&S) -> Option<f64> + 'a>>,
+    seed_fn: Option<
+        Box<dyn FnMut(&mut S, &Array1<f64>) -> Result<SeedOutcome, EstimationError> + 'a>,
     >,
-    /// Optional analytic λ→0 zero-smoothing face hook (#2348 Inc 5). `None`
-    /// means the objective has no zero-smoothing face law.
-    pub(crate) zero_smoothing_face_fn: Option<
-        Box<
-            dyn FnMut(
-                &mut S,
-                &Array1<f64>,
-                &[usize],
-            ) -> Result<ZeroSmoothingFace, FaceDecline>,
-        >,
-    >,
-    /// Optional criterion-invariance hook (#2676). Installed by objectives whose
-    /// penalty map carries an exact linear redundancy; `None` means "no
-    /// invariance", and the certificate deflates nothing — the pre-#2676
-    /// behaviour, bit for bit.
-    pub(crate) criterion_invariance_fn:
-        Option<Box<dyn FnMut(&mut S, &Array1<f64>) -> Option<Array2<f64>>>>,
-    /// Optional kept-rank hook (#2765). Installed by objectives whose criterion is a
-    /// pseudo-log-determinant over a rank that moves with the inner mode; `None` means
-    /// one criterion everywhere.
-    pub(crate) criterion_rank_fn: Option<Box<dyn Fn(&S) -> Option<CriterionRank>>>,
-    /// Optional published-mode hook (gam#3173). Installed by objectives that select their inner
-    /// mode among several starts; `None` means one mode everywhere, or a mode the objective does
-    /// not publish.
-    pub(crate) incumbent_mode_excess_fn: Option<Box<dyn Fn(&S) -> Option<f64>>>,
-    /// Optional inner-state seeding closure. Objectives with PIRLS / Newton
-    /// inner state install cached β here before the first outer eval.
-    pub(crate) seed_fn: Option<Fseed>,
-    /// Analytic evaluator that must install the terminal owned state, whatever
-    /// order the solver itself finalizes at.
-    pub(crate) terminal_eval_order: Option<OuterEvalOrder>,
+    terminal_eval_order: Option<OuterEvalOrder>,
 }
 
-impl<S, Fc, Fe, Fr, Feo, Fseed> OuterObjective
-    for ClosureObjective<S, Fc, Fe, Fr, Feo, Fseed>
+impl<S, F> OuterObjective for ClosureObjective<'_, S, F>
 where
-    Fc: FnMut(&mut S, &Array1<f64>) -> Result<f64, EstimationError>,
-    Fe: FnMut(&mut S, &Array1<f64>) -> Result<OuterEval, EstimationError>,
-    Fr: FnMut(&mut S),
-    Feo: FnMut(&mut S, &Array1<f64>, OuterEvalOrder) -> Result<OuterEval, EstimationError>,
-    Fseed: FnMut(&mut S, &Array1<f64>) -> Result<SeedOutcome, EstimationError>,
+    F: FnMut(&mut S, &Array1<f64>, OuterEvalOrder) -> Result<OuterEval, EstimationError>,
 {
     fn capability(&self) -> OuterCapability {
         self.cap.clone()
-    }
-
-    fn eval_cost(&mut self, rho: &Array1<f64>) -> Result<f64, EstimationError> {
-        (self.cost_fn)(&mut self.state, rho)
-    }
-
-    fn eval(&mut self, rho: &Array1<f64>) -> Result<OuterEval, EstimationError> {
-        (self.eval_fn)(&mut self.state, rho)
     }
 
     fn eval_with_order(
@@ -360,18 +304,7 @@ where
         rho: &Array1<f64>,
         order: OuterEvalOrder,
     ) -> Result<OuterEval, EstimationError> {
-        match self.eval_order_fn.as_mut() {
-            Some(f) => f(&mut self.state, rho, order),
-            None => match order {
-                OuterEvalOrder::Value => {
-                    let cost = (self.cost_fn)(&mut self.state, rho)?;
-                    Ok(OuterEval::value_only(cost, rho.len(), None))
-                }
-                OuterEvalOrder::ValueAndGradient | OuterEvalOrder::ValueGradientHessian => {
-                    (self.eval_fn)(&mut self.state, rho)
-                }
-            },
-        }
+        (self.eval_fn)(&mut self.state, rho, order)
     }
 
     fn rail_face_limit(
@@ -379,13 +312,11 @@ where
         rho: &Array1<f64>,
         face: &[usize],
     ) -> Result<RailFaceLimit, FaceDecline> {
+        let Some(limit) = self.rail_face_limit_fn.as_mut() else {
+            return no_face_limit(rho, face);
+        };
         require_face_in_layout(rho, face)?;
-        match self.rail_face_limit_fn.as_mut() {
-            Some(f) => f(&mut self.state, rho, face),
-            None => Err(FaceDecline::OutsideClosedForm(
-                "this objective does not implement an analytic face limit".into(),
-            )),
-        }
+        limit(&mut self.state, rho, face)
     }
 
     fn zero_smoothing_face(
@@ -393,13 +324,11 @@ where
         rho: &Array1<f64>,
         face: &[usize],
     ) -> Result<ZeroSmoothingFace, FaceDecline> {
+        let Some(law) = self.zero_smoothing_face_fn.as_mut() else {
+            return no_zero_smoothing_face(rho, face);
+        };
         require_face_in_layout(rho, face)?;
-        match self.zero_smoothing_face_fn.as_mut() {
-            Some(f) => f(&mut self.state, rho, face),
-            None => Err(FaceDecline::OutsideClosedForm(
-                "this objective does not implement a zero-smoothing face law".into(),
-            )),
-        }
+        law(&mut self.state, rho, face)
     }
 
     fn criterion_invariant_directions(&mut self, theta: &Array1<f64>) -> Option<Array2<f64>> {
@@ -420,10 +349,8 @@ where
         let rho_dim = layout.rho_dim();
         let rho = theta.slice(ndarray::s![..rho_dim]).to_owned();
         let directions = self.criterion_invariance_fn.as_mut()?(&mut self.state, &rho)?;
-        // A hook answering in the wrong shape is reported as an ABSENCE rather
-        // than spliced in: deflating a direction that is not the criterion's
-        // invariance would remove real curvature from the certificate's view,
-        // which is the one failure this whole mechanism must not have.
+        // An answer of the wrong shape counts as none. Deflating a direction along which the
+        // criterion does change would hide real curvature from the certificate.
         if directions.nrows() != rho_dim
             || directions.ncols() == 0
             || !directions.iter().all(|value| value.is_finite())
@@ -455,18 +382,12 @@ where
     }
 
     fn seed_inner_state(&mut self, beta: &Array1<f64>) -> Result<SeedOutcome, EstimationError> {
-        // Empty β: by convention, "no warm-start available" — treat as a
-        // no-op install. Distinct from `NoSlot` because the objective may
-        // very well have a slot; the caller just didn't supply a β to fill
-        // it. Reporting `Installed` is correct: the slot's pre-existing
-        // state (cold default) is the post-seed state.
+        // No β is no warm start. The place for one, if there is any, keeps its cold start.
         if beta.is_empty() {
             return Ok(SeedOutcome::Installed);
         }
         match self.seed_fn.as_mut() {
-            Some(f) => f(&mut self.state, beta),
-            // No hook installed — the objective owns no inner-β slot.
-            // The caller logs the cache-provenance event.
+            Some(seed) => seed(&mut self.state, beta),
             None => Ok(SeedOutcome::NoSlot),
         }
     }
@@ -476,119 +397,110 @@ where
     }
 
     fn reset(&mut self) {
-        if let Some(f) = self.reset_fn.as_mut() {
-            f(&mut self.state);
+        if let Some(reset) = self.reset_fn.as_mut() {
+            reset(&mut self.state);
         }
     }
 }
 
-impl<S, Fc, Fe, Fr, Feo, Fseed> ClosureObjective<S, Fc, Fe, Fr, Feo, Fseed> {
-    /// Force final state installation through one analytic evaluator order.
-    /// Search-time solver selection remains unchanged.
+impl<'a, S, F> ClosureObjective<'a, S, F>
+where
+    F: FnMut(&mut S, &Array1<f64>, OuterEvalOrder) -> Result<OuterEval, EstimationError>,
+{
+    pub(crate) fn new(cap: OuterCapability, state: S, eval_fn: F) -> Self {
+        Self {
+            state,
+            cap,
+            eval_fn,
+            reset_fn: None,
+            rail_face_limit_fn: None,
+            zero_smoothing_face_fn: None,
+            criterion_invariance_fn: None,
+            criterion_rank_fn: None,
+            incumbent_mode_excess_fn: None,
+            seed_fn: None,
+            terminal_eval_order: None,
+        }
+    }
+
+    /// Bring the state back to where it was before the first start. Without this it has nothing to
+    /// bring back.
+    pub fn with_reset(mut self, reset: impl FnMut(&mut S) + 'a) -> Self {
+        self.reset_fn = Some(Box::new(reset));
+        self
+    }
+
+    /// Install the final state by an evaluation of `order`, whichever solver finds the optimum. The
+    /// objective then owns the mode that the fit is assembled from.
     pub fn with_terminal_eval_order(mut self, order: OuterEvalOrder) -> Self {
         self.terminal_eval_order = Some(order);
         self
     }
 
-    /// Install the analytic λ→∞ rail-face limit hook (#2348 Inc 5).
-    pub(crate) fn with_rail_face_limit<Fface>(mut self, limit: Fface) -> Self
-    where
-        Fface: FnMut(
-                &mut S,
-                &Array1<f64>,
-                &[usize],
-            ) -> Result<RailFaceLimit, FaceDecline>
-            + 'static,
-    {
+    /// The criterion's limit where strengths go to infinity (#2348).
+    pub(crate) fn with_rail_face_limit(
+        mut self,
+        limit: impl FnMut(&mut S, &Array1<f64>, &[usize]) -> Result<RailFaceLimit, FaceDecline>
+        + 'a,
+    ) -> Self {
         self.rail_face_limit_fn = Some(Box::new(limit));
         self
     }
 
-    /// Install the analytic λ→0 zero-smoothing face hook (#2348 Inc 5).
-    pub(crate) fn with_zero_smoothing_face<Fzero>(mut self, law: Fzero) -> Self
-    where
-        Fzero: FnMut(
-                &mut S,
-                &Array1<f64>,
-                &[usize],
-            ) -> Result<ZeroSmoothingFace, FaceDecline>
-            + 'static,
-    {
+    /// The criterion's law where strengths go to zero (#2348).
+    pub(crate) fn with_zero_smoothing_face(
+        mut self,
+        law: impl FnMut(&mut S, &Array1<f64>, &[usize]) -> Result<ZeroSmoothingFace, FaceDecline>
+        + 'a,
+    ) -> Self {
         self.zero_smoothing_face_fn = Some(Box::new(law));
         self
     }
 
     /// The directions along which the criterion is constant by construction (#2676).
     ///
-    /// The closure gets the full outer point and returns orthonormal columns in its coordinates,
-    /// zero outside the block of ρ. A criterion that doesn't stand on a penalty map leaves this
-    /// out: an empty matrix would look like an answer.
-    pub fn with_criterion_invariance<Finv>(mut self, invariance: Finv) -> Self
-    where
-        Finv: FnMut(&mut S, &Array1<f64>) -> Option<Array2<f64>> + 'static,
-    {
+    /// The closure is asked at the strengths and returns orthonormal columns in their coordinates.
+    /// A criterion that doesn't stand on a penalty map leaves this out: an empty matrix would look
+    /// like an answer.
+    pub fn with_criterion_invariance(
+        mut self,
+        invariance: impl FnMut(&mut S, &Array1<f64>) -> Option<Array2<f64>> + 'a,
+    ) -> Self {
         self.criterion_invariance_fn = Some(Box::new(invariance));
         self
     }
 
-    /// Publish the kept rank of the criterion the most recent evaluation priced (#2765).
-    ///
-    /// The closure reads the state the evaluation closures just wrote. An objective
-    /// whose criterion is one function at every point must not install this hook.
-    pub fn with_criterion_rank<Frank>(mut self, rank: Frank) -> Self
-    where
-        Frank: Fn(&S) -> Option<CriterionRank> + 'static,
-    {
+    /// The rank that the last evaluation kept (#2765), for a criterion that is a
+    /// pseudo-log-determinant over a rank that moves with the mode. One that is the same function
+    /// everywhere leaves this out.
+    pub fn with_criterion_rank(
+        mut self,
+        rank: impl Fn(&S) -> Option<CriterionRank> + 'a,
+    ) -> Self {
         self.criterion_rank_fn = Some(Box::new(rank));
         self
     }
 
-    /// Publish how far the incumbent's own mode sat above the mode the most recent evaluation
-    /// published, at that evaluation's θ (gam#3173).
-    ///
-    /// The closure reads the state the evaluation closures just wrote. An objective whose inner
-    /// problem has one mode, or that publishes no mode, must not install this hook.
-    pub fn with_incumbent_mode_excess<Fexcess>(mut self, excess: Fexcess) -> Self
-    where
-        Fexcess: Fn(&S) -> Option<f64> + 'static,
-    {
+    /// How far the mode reached from the incumbent's start lay above the one that the last
+    /// evaluation published (#3173). An objective whose inner problem has one mode leaves this out.
+    pub fn with_incumbent_mode_excess(
+        mut self,
+        excess: impl Fn(&S) -> Option<f64> + 'a,
+    ) -> Self {
         self.incumbent_mode_excess_fn = Some(Box::new(excess));
+        self
+    }
+
+    /// Start the inner solver of the next evaluation at a given `β`.
+    pub fn with_seed_inner_state(
+        mut self,
+        seed: impl FnMut(&mut S, &Array1<f64>) -> Result<SeedOutcome, EstimationError> + 'a,
+    ) -> Self {
+        self.seed_fn = Some(Box::new(seed));
         self
     }
 }
 
-impl<S, Fc, Fe, Fr, Feo> ClosureObjective<S, Fc, Fe, Fr, Feo>
-where
-    Fc: FnMut(&mut S, &Array1<f64>) -> Result<f64, EstimationError>,
-    Fe: FnMut(&mut S, &Array1<f64>) -> Result<OuterEval, EstimationError>,
-    Fr: FnMut(&mut S),
-    Feo: FnMut(&mut S, &Array1<f64>, OuterEvalOrder) -> Result<OuterEval, EstimationError>,
-{
-
-    pub fn with_seed_inner_state<Fseed>(
-        self,
-        seed_fn: Fseed,
-    ) -> ClosureObjective<S, Fc, Fe, Fr, Feo, Fseed>
-    where
-        Fseed: FnMut(&mut S, &Array1<f64>) -> Result<SeedOutcome, EstimationError>,
-    {
-        ClosureObjective {
-            state: self.state,
-            cap: self.cap,
-            cost_fn: self.cost_fn,
-            eval_fn: self.eval_fn,
-            eval_order_fn: self.eval_order_fn,
-            reset_fn: self.reset_fn,
-            rail_face_limit_fn: self.rail_face_limit_fn,
-            zero_smoothing_face_fn: self.zero_smoothing_face_fn,
-            criterion_invariance_fn: self.criterion_invariance_fn,
-            criterion_rank_fn: self.criterion_rank_fn,
-            incumbent_mode_excess_fn: self.incumbent_mode_excess_fn,
-            seed_fn: Some(seed_fn),
-            terminal_eval_order: self.terminal_eval_order,
-        }
-    }
-}
 /// Carry an [`EstimationError`] across the outer objective boundary as a typed source.
 ///
 /// Only the producer knows whether a failure is recoverable, so the variant decides it:
@@ -691,14 +603,39 @@ pub(crate) fn canonical_permutation(keys: &[u64]) -> Option<Vec<usize>> {
     }
 }
 
-/// Reorder a native-layout ρ vector into canonical order: `out[c] = native[perm[c]]`.
-fn permute_to_canonical(native: &Array1<f64>, perm: &[usize]) -> Array1<f64> {
-    Array1::from_iter(perm.iter().map(|&i| native[i]))
+/// `values[order[0]], values[order[1]], …`: with the run's permutation from native to canonical
+/// order, with its [`inverse_order`] back. Values of another length are no coordinates and are
+/// passed on as they are; where they should be, the validation names them.
+pub(crate) fn in_order<T: Clone>(values: ndarray::ArrayView1<'_, T>, order: &[usize]) -> Array1<T> {
+    if values.len() == order.len() {
+        values.select(ndarray::Axis(0), order)
+    } else {
+        values.to_owned()
+    }
+}
+
+/// [`in_order`] for the rows and columns of a Hessian, which belongs to a gradient in that order
+/// (#2735).
+fn hessian_in_order(hessian: Array2<f64>, order: &[usize]) -> Array2<f64> {
+    if hessian.dim() == (order.len(), order.len()) {
+        Array2::from_shape_fn(hessian.dim(), |(a, b)| hessian[[order[a], order[b]]])
+    } else {
+        hessian
+    }
+}
+
+/// The permutation that undoes `order`.
+pub(crate) fn inverse_order(order: &[usize]) -> Vec<usize> {
+    let mut inverse = vec![0; order.len()];
+    for (slot, &coordinate) in order.iter().enumerate() {
+        inverse[coordinate] = slot;
+    }
+    inverse
 }
 
 /// The native coordinate in canonical slot `c`, which is `order[c]` (#2817).
 ///
-/// `order` is the run's permutation, as in [`permute_to_native`]. Every index that a refusal or a
+/// `order` is the run's permutation, as in [`in_order`]. Every index that a refusal or a
 /// log line names goes through this, so that the text is in the caller's order from the start.
 /// `None` is a run in native order. An index beyond the block of ρ isn't permuted.
 pub(crate) fn native_coordinate(order: Option<&[usize]>, canonical: usize) -> usize {
@@ -715,75 +652,28 @@ pub(crate) fn native_coordinates(order: Option<&[usize]>, canonical: &[usize]) -
         .collect()
 }
 
-/// Reorder a canonical-layout ρ vector back into native order:
-/// `out[perm[c]] = canonical[c]`.
-pub(crate) fn permute_to_native(canonical: &Array1<f64>, perm: &[usize]) -> Array1<f64> {
-    let mut out = Array1::zeros(canonical.len());
-    for (c, &i) in perm.iter().enumerate() {
-        out[i] = canonical[c];
-    }
-    out
-}
-
-/// Map an `OuterResult` produced in CANONICAL coordinate order back to the
-/// objective's native layout, in place. Permutes every per-coordinate array
-/// (ρ, gradient, Hessian, reseed and seed points) consistently and renames the
-/// coordinates the criterion certificate names by index; scalar fields are
-/// untouched.
+/// A result of the canonical run in the objective's native order: every array over the coordinates,
+/// and every coordinate that the certificate names by its index.
 pub(crate) fn outer_result_to_native(mut result: OuterResult, perm: &[usize]) -> OuterResult {
-    if result.rho.len() == perm.len() {
-        result.rho = permute_to_native(&result.rho, perm);
-    }
-    let measurement_to_native = |measurement: OuterFirstOrderMeasurement| {
-        let (rho, value, gradient) = measurement.into_parts();
-        let to_native = |coordinates: Array1<f64>| {
-            if coordinates.len() == perm.len() {
-                permute_to_native(&coordinates, perm)
-            } else {
-                coordinates
-            }
-        };
-        OuterFirstOrderMeasurement::new(to_native(rho), value, to_native(gradient))
-    };
-    result.final_measurement = result.final_measurement.take().map(measurement_to_native);
-    if let Some(h) = result.final_hessian.as_ref()
-        && h.nrows() == perm.len()
-        && h.ncols() == perm.len()
-    {
-        // H_native[perm[a], perm[b]] = H_canon[a, b].
-        let mut hn = Array2::<f64>::zeros((perm.len(), perm.len()));
-        for (a, &ia) in perm.iter().enumerate() {
-            for (b, &ib) in perm.iter().enumerate() {
-                hn[[ia, ib]] = h[[a, b]];
-            }
-        }
-        result.final_hessian = Some(hn);
-    }
+    let inverse = inverse_order(perm);
+    let to_native = |canonical: &Array1<f64>| in_order(canonical.view(), &inverse);
+    result.rho = to_native(&result.rho);
+    result.final_measurement = result.final_measurement.map(|measured| {
+        let (rho, gradient) = (to_native(measured.rho()), to_native(measured.gradient()));
+        OuterFirstOrderMeasurement::new(rho, measured.value(), gradient)
+    });
+    result.final_hessian = result.final_hessian.map(|hessian| hessian_in_order(hessian, &inverse));
     if let Some(certificate) = result.criterion_certificate.as_mut() {
         criterion_certificate_to_native(certificate, perm);
     }
-    let reseeds = [
-        result.saddle_escape_reseed.as_mut(),
-        result.wrong_rail_reseed.as_mut(),
-    ];
-    let active_set = result
-        .active_set_reseed
-        .as_mut()
-        .map(|reseed| [&mut reseed.rho, &mut reseed.bounds.0, &mut reseed.bounds.1]);
-    for point in reseeds
-        .into_iter()
-        .flatten()
-        .chain(active_set.into_iter().flatten())
-        .chain(
-            result
-                .dominated_plateau
-                .as_mut()
-                .map(|plateau| &mut plateau.plateau_rho),
-        )
-    {
-        if point.len() == perm.len() {
-            *point = permute_to_native(point, perm);
+    if let Some(reseed) = result.reseed.as_mut() {
+        reseed.rho = to_native(&reseed.rho);
+        if let Some((lower, upper)) = reseed.bounds.as_mut() {
+            (*lower, *upper) = (to_native(lower), to_native(upper));
         }
+    }
+    if let Some(plateau) = result.dominated_plateau.as_mut() {
+        plateau.plateau_rho = to_native(&plateau.plateau_rho);
     }
     result
 }
@@ -793,58 +683,23 @@ pub(crate) fn outer_result_to_native(mut result: OuterResult, perm: &[usize]) ->
 /// order that would be another point with another value. The declined optimum of a plateau is
 /// mapped as well (#2953). The coordinates in `reason` are in native order already
 /// ([`native_coordinate`]).
-pub(crate) fn outer_error_to_native(error: EstimationError, perm: &[usize]) -> EstimationError {
-    let to_native = |rho: Vec<f64>| {
-        if rho.len() == perm.len() {
-            permute_to_native(&Array1::from_vec(rho), perm).to_vec()
-        } else {
-            rho
-        }
+pub(crate) fn outer_error_to_native(error: &mut EstimationError, perm: &[usize]) {
+    let reorder = |rho: &mut Vec<f64>| {
+        *rho = in_order(ndarray::aview1(rho), &inverse_order(perm)).to_vec();
     };
     match error {
-        EstimationError::RemlDidNotConverge {
-            context,
-            reason,
-            iterations,
-            final_value,
-            projected_grad_norm,
-            stationarity_standard,
-            rho_checkpoint,
-        } => EstimationError::RemlDidNotConverge {
-            context,
-            reason,
-            iterations,
-            final_value,
-            projected_grad_norm,
-            stationarity_standard,
-            rho_checkpoint: to_native(rho_checkpoint),
-        },
+        EstimationError::RemlDidNotConverge { rho_checkpoint, .. } => reorder(rho_checkpoint),
         EstimationError::DominatedCertifiedPlateau {
-            context,
-            kind,
             plateau_rho,
-            plateau_value,
             incumbent_rho,
-            incumbent_value,
-            incumbent_projected_grad_norm,
-            gap,
-            band,
-            continuation,
             terminal_refusal,
-        } => EstimationError::DominatedCertifiedPlateau {
-            context,
-            kind,
-            plateau_rho: to_native(plateau_rho),
-            plateau_value,
-            incumbent_rho: to_native(incumbent_rho),
-            incumbent_value,
-            incumbent_projected_grad_norm,
-            gap,
-            band,
-            continuation,
-            terminal_refusal: Box::new(outer_error_to_native(*terminal_refusal, perm)),
-        },
-        other => other,
+            ..
+        } => {
+            reorder(plateau_rho);
+            reorder(incumbent_rho);
+            outer_error_to_native(terminal_refusal, perm);
+        }
+        _ => {}
     }
 }
 
@@ -894,36 +749,20 @@ pub(crate) fn criterion_certificate_to_native(
 /// differs.
 pub(crate) struct CanonicalizedObjective<'a> {
     inner: &'a mut dyn OuterObjective,
-    /// Canonical→native map: `perm[c]` is the native index at canonical slot `c`.
+    /// `perm[c]` is the native coordinate in canonical slot `c`.
     perm: Vec<usize>,
+    /// `slots[i]` is the canonical slot of native coordinate `i`.
+    slots: Vec<usize>,
 }
 
 impl<'a> CanonicalizedObjective<'a> {
     pub(crate) fn new(inner: &'a mut dyn OuterObjective, perm: Vec<usize>) -> Self {
-        Self { inner, perm }
+        let slots = inverse_order(&perm);
+        Self { inner, perm, slots }
     }
 
-    #[inline]
     fn to_native(&self, canonical: &Array1<f64>) -> Array1<f64> {
-        if canonical.len() == self.perm.len() {
-            permute_to_native(canonical, &self.perm)
-        } else {
-            // Defensive: a length the permutation does not cover is forwarded
-            // verbatim rather than corrupted (should not occur for ρ-coords).
-            canonical.clone()
-        }
-    }
-
-    /// Map a native-order eval (gradient/Hessian) back into canonical order so
-    /// the optimizer sees a self-consistent canonical objective.
-    fn eval_to_canonical(&self, mut eval: OuterEval) -> OuterEval {
-        if eval.gradient.len() == self.perm.len() {
-            eval.gradient = permute_to_canonical(&eval.gradient, &self.perm);
-        }
-        eval.hessian = hessian_to_canonical(eval.hessian, &self.perm);
-        // `inner_beta_hint` is in the coefficient basis (not ρ-coordinate
-        // order), so it is forwarded unchanged.
-        eval
+        in_order(canonical.view(), &self.slots)
     }
 
     /// Asks the inner objective about `face` in its own order of the ρ-coordinates. The face it
@@ -952,7 +791,7 @@ impl<'a> CanonicalizedObjective<'a> {
         let native_rho = self.to_native(rho);
         let mut formed = ask(&mut *self.inner, &native_rho, &native_face)?;
         for coordinate in face_of(&mut formed).iter_mut() {
-            let Some(canonical) = self.perm.iter().position(|native| *native == *coordinate) else {
+            let Some(&canonical) = self.slots.get(*coordinate) else {
                 return Err(FaceDecline::FaceUnavailable(format!(
                     "the reported face names native coordinate {coordinate}, which the \
                      permutation does not cover"
@@ -964,30 +803,6 @@ impl<'a> CanonicalizedObjective<'a> {
     }
 }
 
-/// Reorder a native-layout dense Hessian into canonical order:
-/// `out[a, b] = native[perm[a], perm[b]]`.
-fn permute_dense_to_canonical(native: &Array2<f64>, perm: &[usize]) -> Array2<f64> {
-    let mut hc = Array2::<f64>::zeros((perm.len(), perm.len()));
-    for (a, &ia) in perm.iter().enumerate() {
-        for (b, &ib) in perm.iter().enumerate() {
-            hc[[a, b]] = native[[ia, ib]];
-        }
-    }
-    hc
-}
-
-/// Reorder a native-order outer Hessian into canonical order, the order of the
-/// gradient the optimizer pairs it with (#2735).
-fn hessian_to_canonical(hessian: Option<Array2<f64>>, perm: &[usize]) -> Option<Array2<f64>> {
-    hessian.map(|native| {
-        if native.dim() == (perm.len(), perm.len()) {
-            permute_dense_to_canonical(&native, perm)
-        } else {
-            native
-        }
-    })
-}
-
 impl<'a> OuterObjective for CanonicalizedObjective<'a> {
     fn capability(&self) -> OuterCapability {
         self.inner.capability()
@@ -997,25 +812,17 @@ impl<'a> OuterObjective for CanonicalizedObjective<'a> {
         self.inner.terminal_eval_order()
     }
 
-    fn eval_cost(&mut self, rho: &Array1<f64>) -> Result<f64, EstimationError> {
-        let native = self.to_native(rho);
-        self.inner.eval_cost(&native)
-    }
-
-    fn eval(&mut self, rho: &Array1<f64>) -> Result<OuterEval, EstimationError> {
-        let native = self.to_native(rho);
-        let eval = self.inner.eval(&native)?;
-        Ok(self.eval_to_canonical(eval))
-    }
-
     fn eval_with_order(
         &mut self,
         rho: &Array1<f64>,
         order: OuterEvalOrder,
     ) -> Result<OuterEval, EstimationError> {
         let native = self.to_native(rho);
-        let eval = self.inner.eval_with_order(&native, order)?;
-        Ok(self.eval_to_canonical(eval))
+        let mut eval = self.inner.eval_with_order(&native, order)?;
+        eval.gradient = in_order(eval.gradient.view(), &self.perm);
+        eval.hessian = eval.hessian.map(|hessian| hessian_in_order(hessian, &self.perm));
+        // `inner_beta_hint` is in the basis of the coefficients and stays as it is.
+        Ok(eval)
     }
 
     fn rail_face_limit(
@@ -1056,23 +863,17 @@ impl<'a> OuterObjective for CanonicalizedObjective<'a> {
     }
 
     fn criterion_invariant_directions(&mut self, rho: &Array1<f64>) -> Option<Array2<f64>> {
-        // The invariance columns are indexed by rho-coordinate, so their ROWS
-        // permute exactly like `eval_to_canonical` permutes the gradient. The
-        // columns index the invariance's own basis and do not permute. Getting
-        // this wrong would deflate the wrong coordinate pattern — a direction
-        // the criterion is NOT flat along — and silently hide real curvature.
+        // The rows belong to the coordinates and are permuted like the gradient, the columns to the
+        // invariance's own basis and are not. A wrong order would take out a direction along which
+        // the criterion is not flat, and hide real curvature.
         let native = self.to_native(rho);
         let directions = self.inner.criterion_invariant_directions(&native)?;
         if directions.nrows() != self.perm.len() {
             return None;
         }
-        let mut canonical = Array2::<f64>::zeros(directions.dim());
-        for (canonical_row, &native_row) in self.perm.iter().enumerate() {
-            for column in 0..directions.ncols() {
-                canonical[[canonical_row, column]] = directions[[native_row, column]];
-            }
-        }
-        Some(canonical)
+        Some(Array2::from_shape_fn(directions.dim(), |(row, column)| {
+            directions[[self.perm[row], column]]
+        }))
     }
 
     fn reset(&mut self) {

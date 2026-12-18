@@ -104,25 +104,17 @@ impl SurvivalMarginalSlopeFamily {
             return Ok(None);
         }
         let geometry = self.rigid_baseline_geometry()?;
-        let direction =
-            direction.map(|v| self.finite_flat_direction(block_states, v)).transpose()?;
-        let kernel =
-            SurvivalMarginalSlopeRowKernel::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>::new(
-                self.clone(),
-                block_states.to_vec(),
-            );
-        kernel
-            .contracted_trace_hessian_along(weight, |row| {
-                let shift = Self::rigid_baseline_primary_first(geometry, row, axis)?;
-                Ok(match direction {
-                    Some(v) => RowDirections {
-                        pair: Some((kernel.jacobian_action(row, v), shift)),
-                        single: None,
-                    },
-                    None => RowDirections { pair: None, single: Some(shift) },
-                })
+        let rows =
+            RigidRows::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>::new(self, block_states);
+        let along = direction.map(|v| rows.channels.steps(v)).transpose()?;
+        rows.trace_curvature_along(weight, |row| {
+            let shift = Self::rigid_baseline_primary_first(geometry, row, axis)?;
+            Ok(match &along {
+                Some(along) => RowDirections { pair: Some((along[row], shift)), single: None },
+                None => RowDirections { pair: None, single: Some(shift) },
             })
-            .map(Some)
+        })
+        .map(Some)
     }
 
     /// `⟨W, ∂²_θθ' H²[e_a, e_b]⟩` for a pair of baseline-chart coordinates (gam#2930).
@@ -137,14 +129,11 @@ impl SurvivalMarginalSlopeFamily {
             return Ok(None);
         }
         let geometry = self.rigid_baseline_geometry()?;
-        SurvivalMarginalSlopeRowKernel::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>::new(
-            self.clone(),
-            block_states.to_vec(),
-        )
-        .contracted_trace_hessian_along(weight, |row| {
-            Self::rigid_baseline_pair_shifts(geometry, row, axis, other_axis)
-        })
-        .map(Some)
+        RigidRows::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>::new(self, block_states)
+            .trace_curvature_along(weight, |row| {
+                Self::rigid_baseline_pair_shifts(geometry, row, axis, other_axis)
+            })
+            .map(Some)
     }
 
     /// Whether [`Self::design_contracted_trace_hessian_psi`] serves design axis
@@ -174,13 +163,8 @@ impl SurvivalMarginalSlopeFamily {
         if !self.baseline_contracted_trace_hessian_psi_available(block_states)? {
             return Ok(None);
         }
-        let direction =
-            direction.map(|v| self.finite_flat_direction(block_states, v)).transpose()?;
-        SurvivalMarginalSlopeRowKernel::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>::new(
-            self.clone(),
-            block_states.to_vec(),
-        )
-        .design_contracted_trace_hessian_psi(derivative_blocks, psi_index, weight, direction)
+        RigidRows::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>::new(self, block_states)
+            .design_contracted_trace_hessian_psi(derivative_blocks, psi_index, weight, direction)
     }
 
     /// `⟨W, ∂²_ψψ' H²[e_a, e_b]⟩` for a pair of design coordinates (gam#2930).
@@ -195,29 +179,7 @@ impl SurvivalMarginalSlopeFamily {
         if !self.baseline_contracted_trace_hessian_psi_available(block_states)? {
             return Ok(None);
         }
-        SurvivalMarginalSlopeRowKernel::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>::new(
-            self.clone(),
-            block_states.to_vec(),
-        )
-        .design_contracted_trace_hessian_psi_pair(derivative_blocks, psi_i, psi_j, weight)
-    }
-
-    /// A flat coefficient direction as a finite contiguous slice of the joint width.
-    pub(super) fn finite_flat_direction<'direction>(
-        &self,
-        block_states: &[ParameterBlockState],
-        d_beta_flat: &'direction Array1<f64>,
-    ) -> Result<&'direction [f64], String> {
-        let total = block_slices(self, block_states).total;
-        d_beta_flat
-            .as_slice()
-            .filter(|direction| {
-                direction.len() == total && direction.iter().all(|value| value.is_finite())
-            })
-            .ok_or_else(|| {
-                format!(
-                    "survival marginal-slope third information derivative needs a finite contiguous coefficient direction of length {total}"
-                )
-            })
+        RigidRows::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>::new(self, block_states)
+            .design_contracted_trace_hessian_psi_pair(derivative_blocks, psi_i, psi_j, weight)
     }
 }
