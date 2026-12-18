@@ -21,7 +21,7 @@ class Model(NamedTuple):
 
     @property
     def columns(self) -> list[str]:
-        grouped = self.truth in ("groups", "arms")
+        grouped = self.truth in ("groups", "arms", "group curves")
         return [f"x{j}" for j in range(1, self.covariates + 1 - grouped)] + ["g"] * grouped
 
 
@@ -80,7 +80,47 @@ def hard(row: dict[str, str]) -> tuple[str, Model]:
     return name, Model(family, truth, d, f"y ~ {gam}", mgcv, None, rows, options, row)
 
 
+def only_gam(response: str, truth: str, covariates: int, formula: str, rows: int, **options) -> Model:
+    return Model(response, truth, covariates, formula, None, None, rows, options)
+
+
+COMPONENTS = "duchon(x2, x3, x4, x5, x6, x7, centers={})"
+BY_SCORE = {"family": "bernoulli-marginal-slope", "z_column": "x1", "config": {"latent_measure": "global-empirical"}}
+SURFACE = "s(x5, x6, bs=duchon, centers=4)"
+# Fits that open issues call slow, as an ordinary user types them and as large as in the issue.
+SLOW = {
+    "curves of 50 groups (4655)": only_gam("gaussian", "group curves", 2, "y ~ s(x1) + fs(x1, g)", 50_000),
+    "cycle, line and sphere (4649)": only_gam(
+        "gaussian", "cycle, line and sphere", 4, "y ~ cyclic(x1, period=24) + s(x2) + sphere(x3, x4)", 2_000
+    ),
+    "sphere (4649)": only_gam("gaussian", "cycle, line and sphere", 4, "y ~ sphere(x3, x4)", 2_000),
+    "probit, 3 smooths (4595)": only_gam(
+        "binomial", "waiting times", 5, "y ~ s(x1) + s(x2) + s(x3) + x4 + x5 + link(type=probit)", 200_000
+    ),
+    "3-D duchon": only_gam("gaussian", "solid", 3, "y ~ duchon(x1, x2, x3)", 5_000),
+    "3-D surface": only_gam("gaussian", "solid", 3, "y ~ s(x1, x2, x3)", 50_000),
+    "transformation, 5-D duchon (4567)": only_gam(
+        "gaussian", "skewed response", 5,
+        "y ~ duchon(x1, x2, x3, x4, x5, centers=12, order=0, power=8, length_scale=1)", 300,
+        family="transformation-normal",
+    ),
+    "marginal slope (4580)": only_gam(
+        "binomial", "five groups", 7, f"y ~ {COMPONENTS.format(9)}", 4_000,
+        **BY_SCORE, slope_formula=f"1 + {COMPONENTS.format(8)}",
+    ),
+    "marginal slope, two link wiggles (4564)": only_gam(
+        "binomial", "five groups", 7, f"y ~ {COMPONENTS.format(9)} + linkwiggle()", 3_000,
+        **BY_SCORE, slope_formula=f"1 + {COMPONENTS.format(8)} + linkwiggle()",
+    ),
+    "survival marginal slope (4644)": only_gam(
+        "survival", "late entry", 6, f"Surv(x1, x2, y) ~ x4 + {SURFACE}", 5_000,
+        family="auto", survival_likelihood="marginal-slope", slope_formula=f"1 + {SURFACE}", z_column="x3",
+        config={"latent_measure": "global-empirical"},
+    ),
+}  # fmt: skip
+
+
 with open(Path(__file__).with_name("hard.tsv")) as table:
     HARD = dict(map(hard, csv.DictReader(table, delimiter="\t")))
 
-MODELS = EVERYDAY | HARD
+MODELS = EVERYDAY | HARD | SLOW

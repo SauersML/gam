@@ -51,7 +51,10 @@ else:
     version = pygam.__version__
 
 start = perf_counter()
-pred = np.asarray(fitted.predict(new_data), dtype=float)
+pred = fitted.predict(new_data)
+if hasattr(pred, "survival_at"):  # the chance of someone aged 50 to see 70
+    pred = np.divide(*np.asarray(pred.survival_at([70.0, 50.0])).T)
+pred = np.asarray(pred, dtype=float)
 predict_s = perf_counter() - start
 pred.tofile(folder / "pred.bin")
 (folder / "out.json").write_text(json.dumps({"fit_s": fit_s, "predict_s": predict_s, "version": version}))

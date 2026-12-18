@@ -38,6 +38,11 @@ beside the new one. A fit that gam refuses counts as a failure of gam. Where the
 column `kind` is filled in, gam also learns the link function (`flexible(probit)`) or fits a marginal
 slope; mgcv has no such model, so gam runs alone.
 
+`--slow` runs the fits that open issues call slow, as large as in the issue and typed the way an
+ordinary user would, gam alone. To hold a build against a release, run it once in an environment
+with each and compare the two reports. `where.py --only NAME` shows where such a fit spends its
+time: the share of every engine function with its callers, and how often each step runs.
+
 `optima.py` is a check, not a timing: 33 fits whose smoothing criterion has a second
 optimum with a much larger error. It fails when gam stops there. The weekly run ends with it.
 

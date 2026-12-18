@@ -4,6 +4,7 @@
     python bench/speed/run.py --rows 1000000 --repeats 1    a million rows
     python bench/speed/run.py --only logistic --tools gam,mgcv_bam
     python bench/speed/run.py --hard                        the hard models, each with its own rows
+    python bench/speed/run.py --slow                        the fits that open issues call slow, gam alone
     python bench/speed/run.py --report FILE...              print the report of earlier runs
 
 Each measurement is a fresh process that loads the data, fits once and predicts once. The
@@ -24,7 +25,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from models import EVERYDAY, HARD, MODELS
+from models import EVERYDAY, HARD, MODELS, SLOW
 
 HERE = Path(__file__).resolve().parent
 TOOLS = {
@@ -96,7 +97,7 @@ def machine() -> str:
 
 def run(args: argparse.Namespace) -> list[dict]:
     tools = [tool for tool in args.tools if available(tool) or print(f"{tool}: not installed, left out")]
-    names = [name for name in (HARD if args.hard else EVERYDAY) if any(part.lower() in name.lower() for part in args.only)]
+    names = [name for name in (HARD if args.hard else SLOW if args.slow else EVERYDAY) if any(part.lower() in name.lower() for part in args.only)]
     records, too_slow = [], {}
     host = {"machine": machine(), "threads": args.threads, "date": time.strftime("%Y-%m-%d")}
     with tempfile.TemporaryDirectory() as folder, open(args.out, "a") as out:
@@ -217,6 +218,7 @@ def main() -> None:
     p.add_argument("--rows", type=comma(int), default=[1_000, 10_000, 100_000])
     p.add_argument("--only", type=comma(str), default=[""], help="models whose name contains one of these")
     p.add_argument("--hard", action="store_true", help="the hard models instead of the everyday ones")
+    p.add_argument("--slow", action="store_true", help="the fits that open issues call slow")
     p.add_argument("--tools", type=comma(str), default=list(TOOLS), help=", ".join(TOOLS))
     p.add_argument("--repeats", type=int, default=3, help="data sets per case; the report shows medians")
     mine = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
