@@ -3,9 +3,12 @@ run-name: ${{ inputs.follow && 'Follow main' || '' }}
 
 # The gate on main: does it compile, with the repository's own lints enforced?
 #
-# Native Linux checks every target of every crate, gam-pyffi included. It runs
-# after a push and then follows main all day on one runner (.github/scripts/check_main.sh).
-# Before its job reaches GitHub's time limit it starts its successor with `follow`.
+# Native Linux checks every target of every crate, gam-pyffi included. A push starts
+# nothing: with `follow` one run looks at the newest main each time main has moved
+# (.github/scripts/check_main.sh), so pushes that come close together share a check.
+# It ends when main has been quiet for 20 minutes; start it again when main moves:
+#   gh workflow run cross-check.yml -f follow=true
+# Before its job reaches GitHub's time limit it starts its successor itself.
 # The windows-gnu check runs nightly and by hand. It compiles the other side of
 # every `cfg(target_os = "linux")`, which otherwise first fails in the release
 # wheels (#2377); it cross-installs in seconds. It leaves out gam-pyffi, whose PyO3
@@ -13,12 +16,6 @@ run-name: ${{ inputs.follow && 'Follow main' || '' }}
 # The rustdoc and doctest gates run nightly (rustdoc.yml).
 
 on:
-  push:
-    branches: [main]
-    paths-ignore:
-      - 'bench/gha_results/**'
-      - 'docs/**'
-      - '*.md'
   schedule:
     - cron: "40 4 * * *"
   workflow_dispatch:
@@ -29,10 +26,10 @@ on:
         default: false
 
 concurrency:
-  # One run follows main, and only the newest push waits behind it; a successor has a
-  # group of its own, so it can start while the old run still works. A running gate
-  # is never cancelled, so every verdict that starts completes.
-  group: cross-check-${{ github.event_name == 'push' && 'push' || inputs.follow && 'follow' || github.sha }}
+  # A follower has a group of its own, so its successor can start while it still works;
+  # the older one ends then. A running gate is never cancelled, so every verdict that
+  # starts completes.
+  group: cross-check-${{ inputs.follow && github.run_id || github.sha }}
   cancel-in-progress: false
 
 jobs:
@@ -47,8 +44,8 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          # A push that waited for a runner is outdated: take what main is now.
-          ref: ${{ (github.event_name == 'push' || inputs.follow) && 'main' || github.sha }}
+          # A run that waited for a runner is outdated: take what main is now.
+          ref: ${{ inputs.follow && 'main' || github.sha }}
           fetch-depth: 2 # the root build.rs compares SPEC.md with the parent commit
       - uses: ./.github/actions/warm-target
         with:
@@ -56,7 +53,7 @@ jobs:
           same-lock: 'true'
       - name: Check, lint and rules
         env:
-          FOLLOW: ${{ github.event_name == 'push' || inputs.follow || false }}
+          FOLLOW: ${{ inputs.follow || false }}
           GH_TOKEN: ${{ github.token }}
         run: .github/scripts/check_main.sh
       # What gha-run.yml and focused-rust-proof.yml start `cargo check` from.
@@ -66,7 +63,7 @@ jobs:
           kind: check
 
   windows-gnu-check:
-    if: github.event_name != 'push' && !inputs.follow
+    if: ${{ !inputs.follow }}
     name: Non-Linux cross (x86_64-pc-windows-gnu)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
