@@ -76,10 +76,11 @@ fn averaged_predictions_add_up_to_the_events() {
 }
 
 /// The published covariance has the curvature at the mode. A prediction averages over the inverse of
-/// the curvature that is averaged under that covariance itself, and five events make the two differ.
+/// the curvature that is averaged under that covariance itself. Five events crowded at one end leave
+/// the slope uncertain, and the two differ. Spread evenly, the events leave a flat line, and they agree.
 #[test]
 fn the_covariance_is_the_inverse_of_its_own_averaged_curvature() {
-    let model = fitted("binomial", 300, &[40, 130, 170, 220, 285]).expect("a fit");
+    let model = fitted("binomial", 300, &[2, 5, 9, 14, 20]).expect("a fit");
     let fit = &model.fit;
     let at_mode = fit.beta_covariance().expect("a covariance");
     let nearest = fit.nearest_normal().expect("another covariance");
