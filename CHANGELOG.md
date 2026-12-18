@@ -1,5 +1,8 @@
 ## Unreleased
 
+- **A marginal slope with residual columns no longer promises a second derivative it lacks.** Under the
+  Jeffreys prior its search was told that the criterion has an exact Hessian, and each point that asked
+  for one was refused. The search now runs on the exact gradient there.
 - **A bent link no longer refines its starting point at great cost.** The first fit under `linkwiggle()`, and
   the one before a search over length scales, only say where the next search starts. They still corrected their
   criterion for the shape of the posterior, and the result was thrown away. For a yes/no answer with 3,000
