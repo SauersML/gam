@@ -115,7 +115,6 @@ fn certify_beside_a_parent_2954(
                 })
             },
             None::<fn(&mut ())>,
-            None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
         );
     let mut result = OuterResult::new(
         array![theta],
@@ -491,7 +490,6 @@ fn certify_scripted_beside_a_parent_2954(
                 })
             },
             None::<fn(&mut ())>,
-            None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
         );
     let mut result = OuterResult::new(
         array![theta],
@@ -1167,7 +1165,6 @@ fn a_coupled_tail_is_railed_as_one_face_2954() {
                 })
             },
             None::<fn(&mut ())>,
-            None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
         );
     let start = array![5.0, 5.0];
     let mut result = OuterResult::new(
@@ -1305,7 +1302,6 @@ fn projected_newton_path_rails_the_tail_and_leaves_the_interior_free_2954() {
                 })
             },
             None::<fn(&mut ())>,
-            None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
         );
     let start = array![-10.4, -10.4, 15.7, 15.7, 15.7];
     let mut result = OuterResult::new(
@@ -1476,7 +1472,6 @@ fn certify_two_route_walk_2954(
                 Ok(evaluation)
             },
             None::<fn(&mut TwoRouteCache2954)>,
-            None::<fn(&mut TwoRouteCache2954, &Array1<f64>) -> Result<EfsEval, EstimationError>>,
         );
     let mut result = OuterResult::new(
         array![theta],

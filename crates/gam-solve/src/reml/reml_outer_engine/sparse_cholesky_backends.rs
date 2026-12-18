@@ -167,13 +167,8 @@ impl SparseCholeskyOperator {
     pub(crate) fn trace_hinv_operator_exact(&self, op: &dyn HyperOperator) -> f64 {
         let mut trace = 0.0_f64;
         self.for_each_operator_chunk(op, self.operator_range(op), |start, columns| {
-            trace += Self::solved(
-                gam_linalg::sparse_exact::solve_sparse_spdmulti_diagonal_sum(
-                    &self.factor,
-                    &columns,
-                    start,
-                ),
-            );
+            let solved = self.solve_columns(columns);
+            trace += (0..solved.ncols()).map(|col| solved[[start + col, col]]).sum::<f64>();
         });
         trace
     }
@@ -191,14 +186,7 @@ impl SparseCholeskyOperator {
             let offset = start - first;
             solved
                 .slice_mut(ndarray::s![.., offset..offset + columns.ncols()])
-                .assign(&Self::solved(
-                    gam_linalg::sparse_exact::solve_sparse_spdmulti_rows(
-                        &self.factor,
-                        &columns,
-                        rows.start,
-                        rows.end,
-                    ),
-                ));
+                .assign(&self.solve_columns(columns).slice(ndarray::s![rows.clone(), ..]));
         });
         solved
     }
@@ -509,12 +497,8 @@ impl SparseCholeskyOperator {
                     }
                 }
                 // (H⁻¹)_{Ib,Ia} Raᵀ for this chunk of Ra's rows.
-                let z = Self::solved(gam_linalg::sparse_exact::solve_sparse_spdmulti_rows(
-                    &self.factor,
-                    &rhs,
-                    other.start,
-                    other.end,
-                ));
+                let solved_columns = self.solve_columns(rhs.view());
+                let z = solved_columns.slice(ndarray::s![other.start..other.end, ..]);
                 let mut sum = 0.0;
                 for other_row in 0..other_rows.rows() {
                     let support = other_rows.row(other_row);
@@ -569,8 +553,7 @@ impl HessianFactorization for SparseCholeskyOperator {
     }
 
     fn assemble_h_dense_for_tangent_projection(&self) -> Result<Array2<f64>, String> {
-        let h = gam_linalg::sparse_exact::assemble_sparse_factor_h_dense(&self.factor)
-            .map_err(|e| e.to_string())?;
+        let h = self.factor.assemble_dense();
         if h.nrows() != self.n_dim || h.ncols() != self.n_dim {
             return Err(format!(
                 "sparse Cholesky tangent projection dense H has shape {}x{}, expected {}x{}",

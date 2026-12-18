@@ -61,7 +61,6 @@ pub struct InnerAssembly<'dp> {
     pub penalty_logdet: PenaltyLogdetDerivs,
     pub dispersion: DispersionHandling,
     pub rho_curvature_scale: f64,
-    pub rho_prior: gam_problem::RhoPrior,
     pub hessian_logdet_correction: f64,
     pub penalty_subspace_trace: Option<Arc<PenaltySubspaceTrace>>,
     /// See [`InnerSolution::free_curvature`].
@@ -118,7 +117,6 @@ impl<'dp> InnerAssembly<'dp> {
             penalty_logdet,
             dispersion,
             rho_curvature_scale: 1.0,
-            rho_prior: gam_problem::RhoPrior::Flat,
             hessian_logdet_correction: 0.0,
             penalty_subspace_trace: None,
             free_curvature: None,
@@ -317,7 +315,6 @@ impl<'dp> InnerAssembly<'dp> {
         Ok(InnerSolution {
             mode_response_op: self.mode_response_op,
             rho_curvature_scale: self.rho_curvature_scale,
-            rho_prior: self.rho_prior,
             hessian_logdet_correction: self.hessian_logdet_correction,
             penalty_subspace_trace: self.penalty_subspace_trace,
             free_curvature: self.free_curvature,
@@ -376,9 +373,8 @@ impl<'dp> InnerAssembly<'dp> {
 
 /// Evaluate a pre-built `InnerSolution` through the unified evaluator.
 ///
-/// Use this when the caller needs the `InnerSolution` to outlive the evaluation
-/// (e.g., for EFS step computation after evaluation). Prefer
-/// [`InnerAssembly::evaluate`] when the solution is not needed afterwards.
+/// Use this when the caller needs the `InnerSolution` to outlive the evaluation.
+/// Prefer [`InnerAssembly::evaluate`] when the solution is not needed afterwards.
 pub fn evaluate_solution(
     solution: &InnerSolution<'_>,
     rho: &[f64],

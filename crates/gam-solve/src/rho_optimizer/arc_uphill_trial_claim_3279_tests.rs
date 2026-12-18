@@ -52,7 +52,6 @@ fn an_arc_claim_above_the_iterate_it_left_is_declined_as_a_dominated_plateau_327
             })
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let mut config = problem.config();
     // A cubic regularisation well below the shoulder's curvature: the model's

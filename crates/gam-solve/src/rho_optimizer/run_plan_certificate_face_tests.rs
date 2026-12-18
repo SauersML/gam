@@ -115,7 +115,6 @@ fn joint_rho_psi_optimum_certifies_when_only_the_psi_coordinate_rails_2425() {
         |_: &mut (), theta: &Array1<f64>| Ok(psi_rail_cost(theta)),
         |_: &mut (), theta: &Array1<f64>| Ok(psi_rail_eval(theta)),
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let result = audit_stationary_point_in(
         &mut obj,
@@ -181,7 +180,6 @@ fn railed_psi_coordinate_is_in_the_certificates_evidence_not_only_on_its_face_26
         |_: &mut (), theta: &Array1<f64>| Ok(psi_rail_cost(theta)),
         |_: &mut (), theta: &Array1<f64>| Ok(psi_rail_eval(theta)),
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let config = problem.config();
     let result = audit_stationary_point_in(
@@ -300,7 +298,6 @@ fn certify_flat_valley_point_2596(
             })
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let mut result = OuterResult::new(
         array![offset],

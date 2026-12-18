@@ -375,8 +375,8 @@ impl<'a> RemlState<'a> {
     /// | `B`     | `X_τᵀWX + XᵀWX_τ + Xᵀdiag(c⊙X_τβ̂)X + S_τ` |
     /// | `ld_s`  | `tr(S⁺S_τ)` |
     ///
-    /// Every lane calls this one builder, so the value, gradient, Hessian and
-    /// EFS lanes cannot price different coordinate sets (gam#2987, gam#3572).
+    /// Every lane calls this one builder, so the value, gradient and Hessian
+    /// cannot price different coordinate sets (gam#2987, gam#3572).
     pub(crate) fn build_tau_objects(
         &self,
         rho: &Array1<f64>,
@@ -501,7 +501,7 @@ impl<'a> RemlState<'a> {
         let beta = &geometry.beta;
 
         let mut coords = Vec::with_capacity(hyper_dirs.len());
-        for (dir, direction) in hyper_dirs.iter().zip(&geometry.directions) {
+        for direction in &geometry.directions {
             let (energy, s_tau_beta) = direction.s_tau.at(beta);
             let mut a = energy - geometry.score.dot(&direction.eta_tau);
             let mut g = geometry
@@ -526,7 +526,6 @@ impl<'a> RemlState<'a> {
                 })),
                 ld_s: geometry.pld.tau_gradient_component(&direction.s_tau),
                 b_depends_on_beta: !is_gaussian_identity,
-                is_penalty_like: dir.is_penalty_like,
             });
         }
         let jeffreys = geometry.firth.is_some().then(|| Arc::clone(&geometry));
@@ -709,7 +708,6 @@ impl<'a> RemlState<'a> {
                 // The penalties do not depend on a parameter of the likelihood.
                 ld_s: 0.0,
                 b_depends_on_beta: true,
-                is_penalty_like: false,
             })
             .collect())
     }

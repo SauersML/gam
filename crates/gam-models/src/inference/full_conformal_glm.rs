@@ -1411,9 +1411,6 @@ impl GlmFullConformalSubstrate {
                 })
             },
             None::<fn(&mut Array1<f64>)>,
-            None::<
-                fn(&mut Array1<f64>, &Array1<f64>) -> Result<gam_problem::EfsEval, EstimationError>,
-            >,
         );
         let result = problem
             .run_certified(&mut objective, &context)

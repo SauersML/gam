@@ -616,7 +616,6 @@ impl<'a> ConstantCurvatureProfile<'a> {
                 })
             },
             None::<fn(&mut ())>,
-            None::<fn(&mut (), &Array1<f64>) -> Result<gam_problem::EfsEval, EstimationError>>,
         );
         let result = problem.run(&mut objective, &context)?;
         let eta = result.rho[0];
@@ -862,7 +861,6 @@ fn constant_curvature_kappa_problem(
         // gradient-only search would discard curvature it has already paid for,
         // and a line search cannot resolve ‖g‖ below `2√(L·ε_f)`, where ARC on
         // the exact second derivative can.
-        .with_disable_fixed_point(true)
         .with_fallback_policy(gam_solve::rho_optimizer::FallbackPolicy::Disabled)
         .with_psi_dim(1)
         .with_tolerance(options.tol)
@@ -969,12 +967,6 @@ fn solve_constant_curvature_kappa_profile(
             })
         },
         None::<fn(&mut ConstantCurvatureProfile<'_>)>,
-        None::<
-            fn(
-                &mut ConstantCurvatureProfile<'_>,
-                &Array1<f64>,
-            ) -> Result<gam_problem::EfsEval, EstimationError>,
-        >,
     );
     let result = problem.run(
         &mut objective,

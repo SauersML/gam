@@ -82,7 +82,6 @@ macro_rules! quadratic_objective {
             quadratic_cost,
             quadratic_eval,
             None::<fn(&mut QuadraticProbe)>,
-            None::<fn(&mut QuadraticProbe, &Array1<f64>) -> Result<EfsEval, EstimationError>>,
         )
     };
 }

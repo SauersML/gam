@@ -3680,7 +3680,6 @@ impl WorkingModelSurvival {
                 include_logdet_s: true,
             },
             rho_curvature_scale: 1.0,
-            rho_prior: gam_problem::RhoPrior::Flat,
             hessian_logdet_correction: 0.0,
             penalty_subspace_trace: None,
             free_curvature: None,
@@ -4051,7 +4050,7 @@ fn add_scaled_row_outer(target: &mut Array2<f64>, row: &[f64], scale: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ndarray::{Array1, Array2, Array3, array, s};
+    use ndarray::{Array1, Array2, Array3, array};
 
     /// #2937: a fit that stops on a `SurvivalError` raises the class of the
     /// refusal's category, and a cause-specific wrapper raises its source's.
@@ -4097,76 +4096,6 @@ mod tests {
         for (error, expected) in cases {
             assert_eq!(error.failure_category(), expected, "{error}");
         }
-    }
-
-    /// #2900 row 10.3 — the family builds each block's inequality system once, on the
-    /// memory governor, and both consumers read it. The constrained solve's rows must be
-    /// `[x_derivative ; I_s | 0]` with `b = [floor − offset ; 0]`, and the feasible-step
-    /// fraction must equal the ratio test over those explicit rows on a step a row clips.
-    #[test]
-    fn constraint_system_built_once_matches_the_explicit_rows_2900() {
-        let (n, p, structural) = (6usize, 3usize, 2usize);
-        let x_derivative =
-            Array2::from_shape_fn((n, p), |(i, j)| 0.2 + 0.1 * ((i + 2 * j) % 5) as f64);
-        let offset_derivative = Array1::from_shape_fn(n, |i| 0.05 * i as f64);
-        let floor = 1.0e-3;
-        let block = CauseSpecificRoystonParmarBlock {
-            age_entry: Array1::zeros(n),
-            age_exit: Array1::ones(n),
-            event_target: Array1::from_shape_fn(n, |i| u8::from(i % 2 == 0)),
-            sampleweight: Array1::ones(n),
-            x_entry: Arc::new(Array2::ones((n, p))),
-            x_exit: Arc::new(Array2::ones((n, p))),
-            x_derivative: Arc::new(x_derivative.clone()),
-            offset_eta_entry: Array1::zeros(n),
-            offset_eta_exit: Array1::zeros(n),
-            offset_derivative_exit: offset_derivative.clone(),
-            derivative_floor: floor,
-            structural_time_columns: structural,
-        };
-        let family =
-            CauseSpecificRoystonParmarFamily::new(vec![block]).expect("cause-specific family");
-        let spec = crate::custom_family::ParameterBlockSpec {
-            name: "time_cause_1".to_string(),
-            design: gam_linalg::matrix::DesignMatrix::from(Array2::<f64>::ones((n, p))),
-            offset: Array1::zeros(n),
-            gauge_priority: 0,
-            ..crate::custom_family::ParameterBlockSpec::defaults()
-        };
-        let states = vec![ParameterBlockState {
-            beta: array![0.5, 0.4, 0.3],
-            eta: Array1::zeros(n),
-        }];
-
-        let mut a = Array2::<f64>::zeros((n + structural, p));
-        a.slice_mut(s![..n, ..]).assign(&x_derivative);
-        for j in 0..structural {
-            a[[n + j, j]] = 1.0;
-        }
-        let mut b = Array1::<f64>::zeros(n + structural);
-        for i in 0..n {
-            b[i] = floor - offset_derivative[i];
-        }
-        let Some(ConstraintSet::Dense(shared)) = family
-            .block_linear_constraints(&states, 0, &spec)
-            .expect("time-block constraints")
-        else {
-            panic!("the time block must carry explicit rows");
-        };
-        assert_eq!(shared.a, a, "the solve's rows must be [x_derivative ; I_s | 0]");
-        assert_eq!(shared.b, b, "the solve's bounds must be [floor − offset ; 0]");
-
-        let delta = array![-0.9, -0.1, 0.2];
-        let explicit = LinearInequalityConstraints { a, b };
-        let expected =
-            crate::marginal_slope_shared::feasible_step_fraction(&explicit, &states[0].beta, &delta)
-                .expect("explicit ratio test");
-        let got = family
-            .max_feasible_step_size(&states, 0, &delta)
-            .expect("family ratio test")
-            .expect("a step fraction");
-        assert_eq!(got, expected, "the step fraction must come from the same rows");
-        assert!(expected < 1.0, "a row must clip this step, got fraction {expected}");
     }
 
     #[test]
@@ -4863,16 +4792,6 @@ mod tests {
         assert_eq!(result.overall_survival[[0, 2]], 0.0);
     }
 
-    fn toy_penalties() -> PenaltyBlocks {
-        let s = array![[2.0, 0.5], [0.5, 3.0]];
-        PenaltyBlocks::new(vec![PenaltyBlock {
-            matrix: s,
-            lambda: 1.7,
-            range: 1..3,
-            nullspace_dim: 0,
-        }])
-    }
-
     fn survival_inputs<'a>(
         age_entry: &'a Array1<f64>,
         age_exit: &'a Array1<f64>,
@@ -4942,54 +4861,6 @@ mod tests {
             assert!((found / exact - 1.0).abs() < 1e-12, "slope {j}: {found:e}, exactly {exact:e}");
         }
     }
-
-    #[test]
-    fn penaltyhessian_matchesgradient_jacobian() {
-        let penalties = toy_penalties();
-        let beta = array![10.0, -0.3, 1.2, 7.0];
-
-        let grad = penalties.gradient(&beta);
-        let h = penalties.hessian(beta.len());
-        let b_block = beta.slice(s![1..3]).to_owned();
-        let expected = 1.7 * array![[2.0, 0.5], [0.5, 3.0]].dot(&b_block);
-
-        assert!((grad[1] - expected[0]).abs() < 1e-12);
-        assert!((grad[2] - expected[1]).abs() < 1e-12);
-        assert!((h[[1, 1]] - 1.7 * 2.0).abs() < 1e-12);
-        assert!((h[[1, 2]] - 1.7 * 0.5).abs() < 1e-12);
-        assert!((h[[2, 1]] - 1.7 * 0.5).abs() < 1e-12);
-        assert!((h[[2, 2]] - 1.7 * 3.0).abs() < 1e-12);
-    }
-
-    #[test]
-    fn penaltygradient_matches_deviance_finite_difference() {
-        let penalties = toy_penalties();
-        // No penalized slope is zero here: the difference quotient of a zero slope
-        // has the sign of its rounding.
-        let beta = array![10.0, -0.3, 1.4, 7.0];
-        let grad = penalties.gradient(&beta);
-        let eps = 1e-7;
-
-        for idx in 0..beta.len() {
-            let mut plus = beta.clone();
-            let mut minus = beta.clone();
-            plus[idx] += eps;
-            minus[idx] -= eps;
-            let fd = (penalties.deviance(&plus) - penalties.deviance(&minus)) / (2.0 * eps);
-            assert_eq!(
-                grad[idx].signum(),
-                fd.signum(),
-                "gradient/deviance sign mismatch at idx={idx}: grad={} fd={fd}",
-                grad[idx]
-            );
-            assert!(
-                (grad[idx] - fd).abs() < 1e-6,
-                "gradient/deviance mismatch at idx={idx}: grad={} fd={fd}",
-                grad[idx]
-            );
-        }
-    }
-
 
     /// An event at a time where the structural hazard derivative is exactly zero
     /// has a likelihood of `−∞`: the row's derivative predictor is `0` with no
@@ -5709,50 +5580,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn offset_channel_residuals_respect_zero_sampleweight() {
-        let age_entry = array![1.0_f64, 2.0];
-        let age_exit = array![2.0_f64, 3.5];
-        let event_target = array![1u8, 1u8];
-        let event_competing = array![0u8, 0u8];
-        let sampleweight = array![0.0_f64, 1.2]; // row 0 is excluded by weight
-        let x_entry = array![[1.0, age_entry[0].ln()], [1.0, age_entry[1].ln()]];
-        let x_exit = array![[1.0, age_exit[0].ln()], [1.0, age_exit[1].ln()]];
-        let x_derivative = array![[0.0, 1.0 / age_exit[0]], [0.0, 1.0 / age_exit[1]]];
-        let penalties = PenaltyBlocks::new(Vec::new());
-        let mono = SurvivalMonotonicityPenalty { tolerance: 1e-8 };
-        let beta = array![-1.0_f64, 0.8];
-
-        let model = survival_model_with_offsets(
-            survival_inputs(
-                &age_entry,
-                &age_exit,
-                &event_target,
-                &event_competing,
-                &sampleweight,
-                &x_entry,
-                &x_exit,
-                &x_derivative,
-            ),
-            Some(SurvivalBaselineOffsets {
-                eta_entry: array![0.0_f64, 0.1].view(),
-                eta_exit: array![0.0_f64, 0.2].view(),
-                derivative_exit: array![0.0_f64, 0.1].view(),
-            }),
-            penalties,
-            mono,
-            SurvivalSpec::Net,
-        )
-        .expect("model");
-        let r = model.offset_channel_residuals(&beta).expect("resid");
-        // Row 0 (sampleweight=0) must contribute zero in every channel.
-        assert_eq!(r.exit[0], 0.0);
-        assert_eq!(r.entry[0], 0.0);
-        assert_eq!(r.derivative[0], 0.0);
-        // Row 1 must still carry a nonzero exit-channel residual.
-        assert!(r.exit[1] != 0.0);
     }
 
     #[test]

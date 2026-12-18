@@ -71,7 +71,6 @@ fn drive_first_order_bridge_2613(
             }
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let exit: Arc<Mutex<Option<CostStallExit>>> = Arc::new(Mutex::new(None));
     let config = claim_band_config(1.0e-3);
@@ -734,7 +733,6 @@ fn certify_quadratic_at_declared_curvature_2458(
                 })
             },
             None::<fn(&mut ())>,
-            None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
         );
     let mut result = OuterResult::new(
         array![theta],

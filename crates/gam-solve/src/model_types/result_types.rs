@@ -1257,13 +1257,11 @@ pub enum CovarianceDeclined {
     /// measure that is not `StandardNormal`, and no channel for a row's dependence on the other
     /// rows' `zeta_j` (gam#2484).
     ///
-    /// The ordinary rigid `global-empirical` fit has that channel in closed form, because the
+    /// A `global-empirical` fit has that channel in closed form, because the
     /// equal-mass bins are cut by cumulative weight and the allocation is constant in `zeta`;
-    /// its covariance is corrected and published. The shapes without one are a
+    /// its covariance is corrected and published. Without one are a
     /// `local-empirical` measure (per-row grids, only reachable by deserializing a saved model,
-    /// so there is no fit-time allocation record), a score-warp / link-deviation block (the
-    /// latent score enters the row a second time through a basis evaluated at it, so the rigid
-    /// intercept's node derivative is not the row's), and data on which the compression is not
+    /// so there is no fit-time allocation record) and data on which the compression is not
     /// differentiable (a tied `zeta` group that a bin boundary cuts, where the left and right
     /// derivatives differ).
     ///
@@ -1346,8 +1344,8 @@ impl CovarianceDeclined {
                      Murphy-Topel generated-regressor correction needs the TOTAL derivative of \
                      the score in the latent coordinate, which for a measure built from the \
                      whole calibrated-residual vector includes a cross-row channel through the \
-                     grid. gam#2484 derived that channel and the ordinary rigid global-empirical \
-                     fit now publishes the corrected covariance; this fit cannot, because \
+                     grid. gam#2484 derived that channel and a global-empirical fit publishes \
+                     the corrected covariance; this fit cannot, because \
                      {unavailable_channel}. Publishing the UNCORRECTED covariance instead is not \
                      admissible: it omits the first-stage uncertainty the correction exists to \
                      add, so the intervals would be too narrow and, on the wire, \

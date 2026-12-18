@@ -313,6 +313,112 @@ pub(crate) fn duchon_structural_trend_null_frame(
     }
 }
 
+/// How the kernel at the centers becomes the native penalties. The penalties and their derivatives
+/// go through the same steps.
+struct NativePenaltyChart<'a> {
+    /// Spans the kernel coefficients orthogonal to the polynomials at the centers.
+    z: &'a Array2<f64>,
+    /// The polynomials at the centers, around the mean of the centers.
+    polynomials: Array2<f64>,
+    identifiability: Option<&'a Array2<f64>>,
+}
+
+impl<'a> NativePenaltyChart<'a> {
+    fn new(
+        centers: ArrayView2<'_, f64>,
+        nullspace_order: DuchonNullspaceOrder,
+        z: &'a Array2<f64>,
+        identifiability: Option<&'a Array2<f64>>,
+    ) -> Self {
+        let mut centered = centers.to_owned();
+        for (axis, mut column) in centered.columns_mut().into_iter().enumerate() {
+            let mean = centers.column(axis).sum() / centers.nrows().max(1) as f64;
+            column.mapv_inplace(|value| value - mean);
+        }
+        let polynomials = polynomial_block_from_order(centered.view(), nullspace_order);
+        Self { z, polynomials, identifiability }
+    }
+
+    /// Kernel columns and polynomials, before the identifiability transform.
+    fn columns(&self) -> usize {
+        self.z.ncols() + self.polynomials.ncols()
+    }
+
+    /// The polynomials other than the constant, which every penalty leaves free.
+    fn slopes(&self) -> std::ops::Range<usize> {
+        self.z.ncols() + 1..self.columns()
+    }
+
+    /// The penalty with this curvature on the kernel columns and `ridge` on the slopes.
+    fn primary(&self, curvature: &Array2<f64>, ridge: f64) -> Array2<f64> {
+        let (kernel, columns) = (self.z.ncols(), self.columns());
+        let mut penalty = Array2::<f64>::zeros((columns, columns));
+        penalty.slice_mut(s![..kernel, ..kernel]).assign(curvature);
+        for slope in self.slopes() {
+            penalty[[slope, slope]] = ridge;
+        }
+        project_penalty_matrix(&penalty, self.identifiability)
+    }
+
+    /// [`Self::primary`] with the curvature `AᵀA` of the factor `A`.
+    ///
+    /// The polynomials are declared free. The rank of a matrix that holds the ridge on the slopes
+    /// cannot say so, and the ridge of the null space is rebuilt on this frame (#2445).
+    fn primary_of_factor(&self, curvature: &Array2<f64>) -> Result<PenaltyCandidate, BasisError> {
+        let (modes, kernel) = curvature.dim();
+        let slopes = self.slopes();
+        let mut factor = Array2::<f64>::zeros((modes + slopes.len(), self.columns()));
+        factor.slice_mut(s![..modes, ..kernel]).assign(curvature);
+        let size = curvature.iter().map(|a| a * a).sum::<f64>() / kernel.max(1) as f64;
+        for (row, slope) in slopes.enumerate() {
+            factor[[modes + row, slope]] = affine_ridge(size).sqrt();
+        }
+        let mut primary = self.penalty_of_factor(factor, PenaltySource::Primary)?;
+        primary.matrix = primary.matrix.with_structural_null_frame(
+            duchon_structural_trend_null_frame(kernel, self.columns(), self.identifiability)?,
+            "Duchon primary structural null declaration",
+        )?;
+        Ok(primary)
+    }
+
+    /// The energy of the slopes at the centers, `N(NᵀGN)Nᵀ` for the Gram `G` of all columns there,
+    /// where `N` spans the slopes. The projector `GN(NᵀGN)⁻¹NᵀG` would penalize the constant too
+    /// (#2372). It does not depend on the kernel, so a length scale does not move it.
+    fn trend(&self) -> Result<PenaltyCandidate, BasisError> {
+        let slopes = self.polynomials.slice(s![.., 1..]).to_owned();
+        let energy = ConstructiveQuadratic::try_from_dense_psd(fast_ata(&slopes), "Duchon trend")?;
+        let mut factor = Array2::<f64>::zeros((energy.factor().nrows(), self.columns()));
+        factor.slice_mut(s![.., self.slopes()]).assign(energy.factor());
+        self.penalty_of_factor(factor, PenaltySource::DoublePenaltyNullspace)
+    }
+
+    /// The normalized penalty `AᵀA`. The identifiability transform goes onto the factor `A`, so
+    /// nothing is decomposed again, and it comes last: a frame chosen after it is another functional
+    /// and can keep a penalty that the collection of all terms eliminates (#2433).
+    fn penalty_of_factor(
+        &self,
+        factor: Array2<f64>,
+        source: PenaltySource,
+    ) -> Result<PenaltyCandidate, BasisError> {
+        let factor = match self.identifiability {
+            Some(transform) => fast_ab(&factor, transform),
+            None => factor,
+        };
+        let quadratic = ConstructiveQuadratic::from_energy_factor(factor, "Duchon penalty")?;
+        normalize_constructive_penalty_candidate(quadratic, source)
+    }
+}
+
+fn mean_diagonal(matrix: &Array2<f64>) -> f64 {
+    matrix.diag().mean().unwrap_or(0.0)
+}
+
+/// [`DUCHON_AFFINE_NATIVE_RIDGE_REL`] relative to `size`, the mean diagonal of the curvature. A
+/// curvature of zero has no size, and the slopes still need a positive ridge.
+fn affine_ridge(size: f64) -> f64 {
+    DUCHON_AFFINE_NATIVE_RIDGE_REL * if size > 0.0 { size } else { 1.0 }
+}
+
 pub(crate) fn duchon_native_penalty_candidates(
     centers: ArrayView2<'_, f64>,
     length_scale: Option<f64>,
@@ -344,8 +450,7 @@ pub(crate) fn duchon_native_penalty_candidates_with_curvature(
     outer_identifiability: Option<&Array2<f64>>,
     reduced_curvature: Option<&Array2<f64>>,
 ) -> Result<Vec<PenaltyCandidate>, BasisError> {
-    let dim = centers.ncols();
-    if dim == 0 {
+    if centers.ncols() == 0 {
         crate::bail_invalid_basis!(
             "duchon_native_penalty_candidates: centers must have at least one column"
         );
@@ -368,51 +473,12 @@ pub(crate) fn duchon_native_penalty_candidates_with_curvature(
             kernel_transform,
         )?,
     };
-    let center = centers.mean_axis(Axis(0)).unwrap_or_else(|| Array1::zeros(dim));
-    let polynomials = polynomial_block_from_order((&centers - &center).view(), nullspace_order);
-    let n_pre = n_kernel + polynomials.ncols();
-    let trend = n_kernel + 1..n_pre;
-    // Both penalties are made as factors `A` with `S = AᵀA`. The chart of the smooth goes onto the
-    // factor, so nothing is decomposed again.
-    let gauge = outer_identifiability
-        .map(|transform| gam_problem::Gauge::from_block_transforms(&[transform.clone()]));
-    let penalty = |factor: Array2<f64>, source: PenaltySource| {
-        let factor = match &gauge {
-            Some(gauge) => gauge.restrict_quadratic_factor(&factor),
-            None => factor,
-        };
-        let quadratic = ConstructiveQuadratic::from_energy_factor(factor, "Duchon penalty")?;
-        normalize_constructive_penalty_candidate(quadratic, source)
-    };
-
-    let curvature = duchon_curvature_factor(&omega, n_pre)?;
-    let modes = curvature.nrows();
-    let mut factor = Array2::<f64>::zeros((modes + trend.len(), n_pre));
-    factor.slice_mut(s![..modes, ..n_kernel]).assign(&curvature);
-    // The ridge on the slopes is a fraction of the mean curvature, so that it stays small beside
-    // the penalty whatever its size (#880). Without any curvature it is the bare fraction.
-    let mean_curvature = curvature.iter().map(|a| a * a).sum::<f64>() / n_kernel.max(1) as f64;
-    let slope_ridge = DUCHON_AFFINE_NATIVE_RIDGE_REL
-        * if mean_curvature > 0.0 { mean_curvature } else { 1.0 };
-    for (row, column) in trend.clone().enumerate() {
-        factor[[modes + row, column]] = slope_ridge.sqrt();
-    }
-    let mut primary = penalty(factor, PenaltySource::Primary)?;
-    // The polynomials are free by construction. The rank of a matrix that holds the ridge above
-    // cannot say so, and the ridge of the null space is rebuilt on this frame (#2445).
-    primary.matrix = primary.matrix.with_structural_null_frame(
-        duchon_structural_trend_null_frame(n_kernel, n_pre, outer_identifiability)?,
-        "Duchon primary structural null declaration",
-    )?;
-    let mut out = vec![primary];
-    if !trend.is_empty() {
-        // The energy of the trend `N·γ` over the centers, `N(NᵀGN)Nᵀ` with `G` the Gram of all
-        // columns there. It is zero on the constant and on the kernel columns (#2372).
-        let slopes = polynomials.slice(s![.., 1..]).to_owned();
-        let energy = ConstructiveQuadratic::try_from_dense_psd(fast_ata(&slopes), "Duchon trend")?;
-        let mut factor = Array2::<f64>::zeros((energy.factor().nrows(), n_pre));
-        factor.slice_mut(s![.., trend]).assign(energy.factor());
-        out.push(penalty(factor, PenaltySource::DoublePenaltyNullspace)?);
+    let chart =
+        NativePenaltyChart::new(centers, nullspace_order, kernel_transform, outer_identifiability);
+    let curvature = duchon_curvature_factor(&omega, chart.columns())?;
+    let mut out = vec![chart.primary_of_factor(&curvature)?];
+    if !chart.slopes().is_empty() {
+        out.push(chart.trend()?);
     }
     // A frozen chart can have taken the last free direction of the primary penalty. The ridge
     // then goes here as it did in the fit (#2433).
@@ -420,6 +486,146 @@ pub(crate) fn duchon_native_penalty_candidates_with_curvature(
         rebuild_null_ridges(&mut out)?;
     }
     Ok(out)
+}
+
+/// The sources of some penalties, with their first and their second derivatives.
+pub(crate) type PenaltyDerivatives = (Vec<PenaltySource>, Vec<Array2<f64>>, Vec<Array2<f64>>);
+
+/// The derivatives of the penalties that [`duchon_native_penalty_candidates`] makes and the filter
+/// keeps, for each of `directions`.
+///
+/// All directions share the radial jets between the centers, which cost the most.
+pub(crate) fn build_duchon_native_penalty_psi_derivatives_in_directions(
+    centers: ArrayView2<'_, f64>,
+    spec: &DuchonBasisSpec,
+    identifiability_transform: Option<&Array2<f64>>,
+    workspace: &mut BasisWorkspace,
+    directions: &[DuchonPsiDirection],
+) -> Result<Vec<PenaltyDerivatives>, BasisError> {
+    let length_scale = spec.hybrid_length_scale()?.ok_or_else(|| {
+        BasisError::InvalidInput(
+            "exact Duchon native penalty log-kappa derivatives require hybrid Duchon with \
+             length_scale"
+                .to_string(),
+        )
+    })?;
+    let p_order = duchon_p_from_nullspace_order(spec.nullspace_order);
+    let s_order = spec.hybrid_s_order()?;
+    let (count, dim) = centers.dim();
+    // The kernel columns of the design are rotated, so those of the penalty are too (#1355).
+    let z = duchon_frozen_radial_chart(
+        kernel_constraint_nullspace(centers, spec.nullspace_order, &mut workspace.cache)?,
+        spec,
+        "native penalty",
+    )?;
+    let kappa = duchon_inverse_length_scale(length_scale, "Duchon native penalty")?;
+    let coeffs = duchon_partial_fraction_coeffs(p_order, s_order, kappa);
+    let aniso = spec.aniso_log_scales.as_deref();
+    let amplification = duchon_kernel_amplification(
+        centers,
+        Some(length_scale),
+        p_order,
+        s_order,
+        dim,
+        aniso,
+        Some(&coeffs),
+        None,
+    );
+
+    let scales = aniso.map(aniso_axis_scales);
+    let zero = Array2::<f64>::zeros((count, count));
+    let mut kernel = zero.clone();
+    let mut kernel_derivatives = vec![[zero.clone(), zero]; directions.len()];
+    for i in 0..count {
+        for j in i..count {
+            let r = match &scales {
+                Some(scales) => aniso_distance_rows_with_scales(centers, i, centers, j, scales),
+                None => euclidean_distance_rows(centers, i, centers, j),
+            };
+            let squares: Vec<f64> = (0..dim)
+                .map(|axis| {
+                    let scale = scales.as_ref().map_or(1.0, |scales| scales[axis]);
+                    let step = scale * (centers[[i, axis]] - centers[[j, axis]]);
+                    step * step
+                })
+                .collect();
+            let shares = duchon_axis_shares(&squares, r);
+            let core =
+                duchon_radial_core_value_jet(r, length_scale, p_order, s_order, dim, &coeffs)?;
+            kernel[[i, j]] = core.value;
+            kernel[[j, i]] = core.value;
+            for (&direction, [first, second]) in directions.iter().zip(&mut kernel_derivatives) {
+                let (slope, bend) = duchon_direction_derivatives(
+                    direction, core.value, core.first, core.second, core.exponent, r, dim, &shares,
+                );
+                first[[i, j]] = slope;
+                first[[j, i]] = slope;
+                second[[i, j]] = bend;
+                second[[j, i]] = bend;
+            }
+        }
+    }
+
+    let kept = filter_penalty_candidates(duchon_native_penalty_candidates(
+        centers,
+        Some(length_scale),
+        spec.power,
+        spec.nullspace_order,
+        aniso,
+        &z,
+        identifiability_transform,
+    )?)?
+    .active;
+    let chart =
+        NativePenaltyChart::new(centers, spec.nullspace_order, &z, identifiability_transform);
+    let kernel_gauge = gam_problem::Gauge::from_block_transforms(&[z.clone()]);
+    let squared_amplification = amplification * amplification;
+    let curvature = |kernel: &Array2<f64>| {
+        kernel_gauge.restrict_penalty(kernel).mapv(|value| value * squared_amplification)
+    };
+    let kernel_curvature = curvature(&kernel);
+
+    kernel_derivatives
+        .iter()
+        .map(|[first, second]| {
+            // The smallest eigenvalues are lifted to a multiple of the largest one (#1815), so they
+            // move with that one. Their own derivatives would overstate the slope by about 60%.
+            let floored = duchon_range_floor_curvature_psi_jet(
+                &kernel_curvature,
+                &curvature(first),
+                &curvature(second),
+                chart.columns(),
+            )?;
+            let size = mean_diagonal(&floored.value);
+            let moved_ridge = |curvature: &Array2<f64>| {
+                if size > 0.0 { DUCHON_AFFINE_NATIVE_RIDGE_REL * mean_diagonal(curvature) } else { 0.0 }
+            };
+            let (_, primary_first, primary_second, _) = normalize_penaltywith_psi_derivatives(
+                &chart.primary(&floored.value, affine_ridge(size)),
+                &chart.primary(&floored.first, moved_ridge(&floored.first)),
+                &chart.primary(&floored.second, moved_ridge(&floored.second)),
+            );
+            // The trend's penalty holds the polynomials alone, and the null space it is rebuilt on is
+            // declared, not found by a rank test (#2445). Neither moves with the kernel.
+            let still = Array2::<f64>::zeros(primary_first.raw_dim());
+
+            let mut derivatives = PenaltyDerivatives::default();
+            for penalty in &kept {
+                let source = &penalty.info.source;
+                let (first, second) = match source {
+                    PenaltySource::Primary => (&primary_first, &primary_second),
+                    PenaltySource::DoublePenaltyNullspace => (&still, &still),
+                    other => crate::bail_invalid_basis!(
+                        "unexpected Duchon native penalty source in derivative path: {other:?}"
+                    ),
+                };
+                derivatives.0.push(source.clone());
+                derivatives.1.push(first.clone());
+                derivatives.2.push(second.clone());
+            }
+            Ok(derivatives)
+        })
+        .collect()
 }
 
 /// Farthest-point collocation points per basis center for the lower-order

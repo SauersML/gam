@@ -37,13 +37,15 @@ use gam_models::survival::construction::{
     normalize_survival_time_pair, resolved_survival_time_basis_config_from_build,
 };
 use gam_models::survival::predict::{
-    fit_result_from_saved_model_for_prediction, require_saved_survival_likelihood_mode,
+    SurvivalPredictEstimand, SurvivalPredictRequest, fit_result_from_saved_model_for_prediction,
+    fitted_survival_rows, require_saved_survival_likelihood_mode,
     resolve_saved_survival_time_columns, resolve_termspec_for_prediction,
     saved_baseline_timewiggle_components, saved_survival_runtime_baseline_config,
 };
 use gam_models::survival::{
-    PenaltyBlock, PenaltyBlocks, SurvivalBaselineOffsets, SurvivalTimeCovarInputs,
-    WorkingModelSurvival, covariate_penalty_blocks, survival_event_code_from_value,
+    PenaltyBlock, PenaltyBlocks, SurvivalBaselineOffsets, SurvivalLocationScalePosterior,
+    SurvivalTimeCovarInputs, WorkingModelSurvival, covariate_penalty_blocks,
+    survival_event_code_from_value,
 };
 use gam_models::gamlss::{LocationScalePosterior, SavedRows};
 use gam_models::inference::model::FittedEstimator;
@@ -141,6 +143,45 @@ fn saved_offset(
     }
 }
 
+/// The offsets of the two predictors of a location-scale model, zero where the fit had none.
+fn saved_offsets(
+    model: &SavedModel,
+    data: ArrayView2<'_, f64>,
+    col_map: &HashMap<String, usize>,
+) -> Result<[Array1<f64>; 2], String> {
+    let offset = |column: &Option<String>| -> Result<Array1<f64>, String> {
+        Ok(saved_offset(column.as_deref(), data, col_map)?
+            .unwrap_or_else(|| Array1::zeros(data.nrows())))
+    };
+    Ok([offset(&model.offset_column)?, offset(&model.noise_offset_column)?])
+}
+
+/// The event type of each row of a survival model that was fitted to `causes` types, zero where
+/// the row is censored.
+fn saved_event_codes(
+    model: &SavedModel,
+    data: ArrayView2<'_, f64>,
+    col_map: &HashMap<String, usize>,
+    causes: usize,
+) -> Result<Array1<u8>, String> {
+    let name = model
+        .survival_event
+        .as_ref()
+        .ok_or("survival model missing event column metadata")?;
+    let events = data
+        .column(resolve_role_col(col_map, name, "event")?)
+        .iter()
+        .enumerate()
+        .map(|(row, &value)| survival_event_code_from_value(value, row))
+        .collect::<Result<Array1<u8>, _>>()?;
+    if let Some(code) = events.iter().find(|&&code| usize::from(code) > causes) {
+        return Err(format!(
+            "the event column has an event of type {code}, but the model was fitted to {causes}"
+        ));
+    }
+    Ok(events)
+}
+
 /// Draw from the coefficient posterior of a saved model.
 ///
 /// Dispatches on `model.predict_model_class()`:
@@ -153,7 +194,8 @@ fn saved_offset(
 ///   constraints of the fit and together with the coefficients of a learned link.
 /// * `Survival`: a Royston-Parmar or Weibull fit runs reflective HMC on its exact
 ///   posterior, inside the cone its time coefficients were fitted on, once for each
-///   event type. Every other survival likelihood draws the Laplace posterior.
+///   event type. So does a location-scale fit on its own. Marginal-slope and latent
+///   survival models draw the Laplace posterior.
 /// * Location-scale models run the same sampler on their exact posterior, with the
 ///   coefficients of a link wiggle inside their constraints.
 /// * Bernoulli marginal-slope models draw the Laplace posterior, truncated to the persisted coefficient cone whenever the fit
@@ -427,10 +469,7 @@ fn sample_location_scale(
     saved_cone(model, &fit).map_err(|reason| format!("location-scale posterior: {reason}"))?;
     let response = parse_formula(&model.formula)?.response;
     let response = data.column(resolve_role_col(col_map, &response, "response")?).to_owned();
-    let offset = |column: &Option<String>| -> Result<Array1<f64>, String> {
-        Ok(saved_offset(column.as_deref(), data, col_map)?
-            .unwrap_or_else(|| Array1::zeros(data.nrows())))
-    };
+    let [offset, offset_noise] = saved_offsets(model, data, col_map)?;
     let posterior = LocationScalePosterior::of_saved(
         model,
         SavedRows {
@@ -439,8 +478,8 @@ fn sample_location_scale(
             training_headers,
             response,
             prior_weights: saved_prior_weights(model, data, col_map)?,
-            offset: offset(&model.offset_column)?,
-            offset_noise: offset(&model.noise_offset_column)?,
+            offset,
+            offset_noise,
         },
     )
     .map_err(|reason| format!("location-scale posterior: {reason}"))?;
@@ -448,6 +487,53 @@ fn sample_location_scale(
         Box::new(|beta, gradient| posterior.log_density(beta, gradient))
     };
     sample_saved_posterior(&fit, cfg, Some(&chain))
+}
+
+/// Draws of a location-scale survival model from its own likelihood. A fit that armed its Jeffreys
+/// prior stays with the approximation, since the density has no such term.
+fn sample_survival_location_scale(
+    model: &SavedModel,
+    data: ArrayView2<'_, f64>,
+    col_map: &HashMap<String, usize>,
+    training_headers: Option<&Vec<String>>,
+    cfg: &SamplingConfig,
+) -> Result<PosteriorSamples, String> {
+    const CONTEXT: &str = "location-scale survival posterior";
+    let fit = fit_result_from_saved_model_for_prediction(model)?;
+    if fit.artifacts.jeffreys_arming_evidence.is_some() {
+        return sample_approximation(model, cfg, CONTEXT);
+    }
+    saved_cone(model, &fit).map_err(|reason| format!("{CONTEXT}: {reason}"))?;
+    let posterior = survival_location_scale_posterior(model, data, col_map, training_headers)
+        .map_err(|reason| format!("{CONTEXT}: {reason}"))?;
+    let chain = || -> LogDensity<'_> {
+        Box::new(|beta, gradient| posterior.log_density(beta, gradient))
+    };
+    sample_saved_posterior(&fit, cfg, Some(&chain))
+}
+
+fn survival_location_scale_posterior(
+    model: &SavedModel,
+    data: ArrayView2<'_, f64>,
+    col_map: &HashMap<String, usize>,
+    training_headers: Option<&Vec<String>>,
+) -> Result<SurvivalLocationScalePosterior, String> {
+    let [primary_offset, noise_offset] = saved_offsets(model, data, col_map)?;
+    let rows = fitted_survival_rows(&SurvivalPredictRequest {
+        model,
+        data,
+        col_map,
+        training_headers,
+        primary_offset: &primary_offset,
+        noise_offset: &noise_offset,
+        time_grid: None,
+        with_uncertainty: false,
+        estimand: SurvivalPredictEstimand::Plugin,
+    })
+    .map_err(|error| error.to_string())?;
+    let events = saved_event_codes(model, data, col_map, 1)?.mapv(f64::from);
+    let weights = saved_prior_weights(model, data, col_map)?;
+    SurvivalLocationScalePosterior::of_saved(model, rows, events, weights)
 }
 
 fn sample_standard(
@@ -897,9 +983,11 @@ fn sample_survival(
     let weibull = match likelihood_mode {
         SurvivalLikelihoodMode::Transformation => false,
         SurvivalLikelihoodMode::Weibull => true,
+        SurvivalLikelihoodMode::LocationScale => {
+            return sample_survival_location_scale(model, data, col_map, training_headers, cfg);
+        }
         SurvivalLikelihoodMode::Latent
         | SurvivalLikelihoodMode::LatentBinary
-        | SurvivalLikelihoodMode::LocationScale
         | SurvivalLikelihoodMode::MarginalSlope => {
             return sample_approximation(model, cfg, "survival posterior");
         }
@@ -922,11 +1010,6 @@ fn sample_survival(
 
     let n = data.nrows();
     let time_cols = resolve_saved_survival_time_columns(model, col_map)?;
-    let event_name = model
-        .survival_event
-        .as_ref()
-        .ok_or("survival model missing event column metadata")?;
-    let event_col = resolve_role_col(col_map, event_name, "event")?;
     let mut age_entry = Array1::<f64>::zeros(n);
     let mut age_exit = Array1::<f64>::zeros(n);
     for i in 0..n {
@@ -936,17 +1019,7 @@ fn sample_survival(
             i,
         )?;
     }
-    let events = data
-        .column(event_col)
-        .iter()
-        .enumerate()
-        .map(|(row, &value)| survival_event_code_from_value(value, row))
-        .collect::<Result<Array1<u8>, _>>()?;
-    if let Some(code) = events.iter().find(|&&code| usize::from(code) > causes) {
-        return Err(format!(
-            "the event column has an event of type {code}, but the model was fitted to {causes}"
-        ));
-    }
+    let events = saved_event_codes(model, data, col_map, causes)?;
 
     let termspec = resolve_termspec_for_prediction(
         &model.resolved_termspec,
@@ -1443,6 +1516,65 @@ mod tests {
         let payload =
             fit_formula_to_payload(formula.to_string(), &data, &config).expect("a fitted model");
         (SavedModel::from_payload(payload), data)
+    }
+
+    /// Thirty lives, some of them censored. The cone holds the time coefficients alone, so along
+    /// every other coefficient the slope of the log density averages to zero over its own draws.
+    #[test]
+    fn survival_location_scale_draws_are_from_the_likelihood_of_the_fit() {
+        use gam_models::fit_orchestration::{FitConfig, fit_formula_to_payload};
+
+        let mut rng = rand::rngs::StdRng::seed_from_u64(30);
+        let records = (0..30)
+            .map(|i| {
+                let x = f64::from(i) / 14.5 - 1.0;
+                let life = (0.5 * x + 0.6 * standard_normal(&mut rng)).exp();
+                let censoring = 1.0 + 0.1 * f64::from(i % 10);
+                [life.min(censoring), f64::from(u8::from(life <= censoring)), x]
+                    .map(|value| format!("{value:.17e}"))
+                    .to_vec()
+                    .into()
+            })
+            .collect();
+        let headers = ["time", "event", "x"].map(str::to_string).to_vec();
+        let data = gam_data::encode_recordswith_inferred_schema(headers, records).expect("encode");
+        let config = FitConfig {
+            survival_likelihood: Some("location-scale".to_string()),
+            survival_distribution: "gaussian".to_string(),
+            noise_formula: Some("1".to_string()),
+            ..FitConfig::default()
+        };
+        let formula = "Surv(time, event) ~ linear(x, double_penalty=false)".to_string();
+        let payload = fit_formula_to_payload(formula, &data, &config).expect("a fitted model");
+        let model = SavedModel::from_payload(payload);
+        let columns = data.column_map();
+        let posterior = survival_location_scale_posterior(
+            &model,
+            data.values.view(),
+            &columns,
+            model.training_headers.as_ref(),
+        )
+        .expect("the density");
+        let fit = fit_result_from_saved_model_for_prediction(&model).expect("saved fit");
+        let time_columns = fit.blocks[0].beta.len();
+        assert!(fit.beta.len() > time_columns + 1, "a location and a scale beside the time");
+
+        let draws = draws_of(&model, &data, 2000);
+        assert!(draws.sampler.acceptance_rate().is_some(), "the draws follow a density");
+        let mut slopes = Array2::<f64>::zeros(draws.samples.dim());
+        for (draw, mut slope) in draws.samples.rows().into_iter().zip(slopes.rows_mut()) {
+            let mut gradient = Array1::zeros(draw.len());
+            posterior
+                .log_density(&draw.to_owned(), &mut gradient)
+                .expect("a density at every draw");
+            slope.assign(&gradient);
+        }
+        for j in time_columns..fit.beta.len() {
+            let slope = slopes.column(j);
+            let mean = slope.mean().expect("draws");
+            let error = slope.std(1.0) / draws.ess.sqrt();
+            assert!(mean.abs() <= 5.0 * error, "coefficient {j}: mean slope {mean}, error {error}");
+        }
     }
 
     fn draws_of(

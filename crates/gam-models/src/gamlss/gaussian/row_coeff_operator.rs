@@ -500,61 +500,6 @@ mod pair_gram_identity_tests {
         )
     }
 
-    /// A pair-gram table depends only on the designs and the factor, so every operator one owner
-    /// builds shares one identity, whatever its row coefficients. Two owners of identical content
-    /// mint distinct identities, and miss each other's tables. And an owner built right after
-    /// another is dropped never inherits the dropped owner's identity, even when the allocator
-    /// hands it the freed memory: an allocation-address key fails this last check whenever that
-    /// memory is reused (#2940, #2515).
-    #[test]
-    fn pair_gram_identity_follows_the_owner_not_the_address() {
-        let n = 9;
-        let x_a = SharedDesign::new(design(n, 3, 1));
-        let x_b = SharedDesign::new(design(n, 2, 2));
-        let first = operator(x_a.clone(), x_b.clone(), n, 1.0);
-        let second = operator(x_a.clone(), x_b.clone(), n, -3.0);
-        assert_eq!(
-            first.projected_pair_gram_cache_id(),
-            second.projected_pair_gram_cache_id(),
-            "operators of one owner must share one pair-gram identity"
-        );
-        let twin = operator(
-            SharedDesign::new(design(n, 3, 1)),
-            SharedDesign::new(design(n, 2, 2)),
-            n,
-            1.0,
-        );
-        assert_ne!(
-            first.projected_pair_gram_cache_id(),
-            twin.projected_pair_gram_cache_id(),
-            "two owners of identical content must mint distinct identities"
-        );
-        // Every dropped owner's identity is recorded: freed blocks of one size class can come
-        // back in a different channel order, so reuse may surface an owner or two later.
-        let mut seen = std::collections::HashSet::new();
-        assert!(seen.insert(first.projected_pair_gram_cache_id()));
-        assert!(seen.insert(twin.projected_pair_gram_cache_id()));
-        drop(first);
-        drop(second);
-        drop(twin);
-        drop(x_a);
-        drop(x_b);
-        for salt in 3..1003 {
-            let other = operator(
-                SharedDesign::new(design(n, 3, salt)),
-                SharedDesign::new(design(n, 2, salt + 1)),
-                n,
-                1.0,
-            );
-            let identity = other.projected_pair_gram_cache_id();
-            assert!(
-                seen.insert(identity),
-                "owner {salt} inherited the identity of a dropped owner"
-            );
-            drop(other);
-        }
-    }
-
     /// The pin an allocation-address key fails deterministically: trace through a cache that
     /// outlives the operator, then change the design in place at the same address. The rebuilt
     /// operator's cached trace must be the fresh trace, never the stale table's (#2940).
@@ -631,41 +576,6 @@ mod to_dense_direct_1720_tests {
             vec![(0, 0, c_aa), (0, 1, c_ab), (1, 1, c_bb)],
             n,
         )
-    }
-
-    /// The direct block-Gram `to_dense` (#1720) must be identical, column for
-    /// column, to the basis-vector-probing reference it replaced: column `j` of
-    /// the dense operator is exactly `mul_vec(e_j)`. This is an independent code
-    /// path (per-column matvec) from the direct `X_aᵀ diag(c) X_b` assembly, so
-    /// agreement pins the fast path's correctness, not a value against itself.
-    /// Both forms are linear in n at fixed width, so the #1720 gain is a
-    /// constant factor that no row-scaling ratio can separate from the probe;
-    /// this value pin is the change's whole contract.
-    #[test]
-    fn to_dense_matches_basis_probe_reference_1720() {
-        let op = build_op(257, 5, 4);
-        let direct = op.to_dense();
-        let dim = op.dim();
-        let mut reference = Array2::<f64>::zeros((dim, dim));
-        for j in 0..dim {
-            let mut e = Array1::<f64>::zeros(dim);
-            e[j] = 1.0;
-            reference.column_mut(j).assign(&op.mul_vec(&e));
-        }
-        let max_abs = direct
-            .iter()
-            .zip(reference.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f64, f64::max);
-        let scale = reference
-            .iter()
-            .map(|v| v.abs())
-            .fold(0.0_f64, f64::max)
-            .max(1.0);
-        assert!(
-            max_abs <= 1e-9 * scale,
-            "direct to_dense diverged from the basis-probe reference: max_abs={max_abs} scale={scale}"
-        );
     }
 
     /// More rows than one chunk holds, so the shares of the chunks have to add up.

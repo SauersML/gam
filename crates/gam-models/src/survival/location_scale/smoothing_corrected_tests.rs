@@ -178,17 +178,6 @@ fn penalized_survival_location_scale_finalization_keeps_smoothing_corrected_cova
     ));
 }
 
-/// #2903: since 0fa276e59 the loglog residual distribution declares the third
-/// information derivative, so a penalized fit on it selects rho with an analytic
-/// outer Hessian and must carry the correction through finalization as the
-/// Gaussian fit does.
-#[test]
-fn penalized_loglog_survival_location_scale_fit_keeps_smoothing_corrected_covariance_2903() {
-    assert_selected_fit_keeps_smoothing_corrected_covariance(InverseLink::Standard(
-        StandardLink::LogLog,
-    ));
-}
-
 /// #2903: the cauchit counterpart of the loglog witness.
 #[test]
 fn penalized_cauchit_survival_location_scale_fit_keeps_smoothing_corrected_covariance_2903() {

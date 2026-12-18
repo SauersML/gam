@@ -226,8 +226,7 @@ pub trait HessianFactorization: Send + Sync {
 
     /// tr(H⁻¹ A H⁻¹ B) for dense symmetric Hessian drifts.
     ///
-    /// This is the second-order trace object used by EFS denominators and the
-    /// ψ-block trace Gram preconditioner. The default implementation computes
+    /// The default implementation computes
     /// both solved column stacks exactly and contracts them as
     /// `tr((H⁻¹A)(H⁻¹B))`.
     fn trace_hinv_product_cross(&self, a: &Array2<f64>, b: &Array2<f64>) -> f64 {
