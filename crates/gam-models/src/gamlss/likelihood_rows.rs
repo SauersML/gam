@@ -5,6 +5,7 @@
 
 use super::channel_rows::{Channels, RowLoss};
 use super::*;
+use crate::custom_family::Information;
 use gam_linalg::roundoff::GradientAccumulation;
 use gam_problem::{EvalMode, HyperOperator, ProjectedFactorCache, ProjectedFactorKey};
 use gam_runtime::resource::RayonSafeOnce;
