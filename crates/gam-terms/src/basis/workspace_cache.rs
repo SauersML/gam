@@ -337,40 +337,6 @@ pub(crate) fn matern_identifiability_transform(
     }
 }
 
-/// The penalties of a Matérn smooth, from what its metadata records.
-///
-/// The metadata keeps the length scale in the units of the data and the centers in the
-/// standardized frame, so the scale is converted. At another scale than the design's the
-/// penalty would charge functions the design does not hold (#706).
-pub fn matern_operator_penalty_triplet_from_metadata(
-    metadata: &BasisMetadata,
-) -> Result<FilteredPenalties, BasisError> {
-    let BasisMetadata::Matern {
-        centers,
-        length_scale,
-        periodic,
-        nu,
-        include_intercept,
-        identifiability_transform,
-        aniso_log_scales,
-        input_scale,
-    } = metadata
-    else {
-        crate::bail_invalid_basis!("Matérn operator penalties require Matérn metadata");
-    };
-    matern_operator_penalty_triplet_at_length_scale(
-        centers.view(),
-        periodic.as_deref(),
-        identifiability_transform.as_ref(),
-        *nu,
-        *include_intercept,
-        aniso_log_scales.as_deref(),
-        input_scale
-            .to_standardized_units(*length_scale)
-            .standardized_value(),
-    )
-}
-
 /// The mass, tension, stiffness and, from ν = 5/2 on, third-order energies of a Matérn smooth
 /// at its centers, each normalized and with a strength of its own.
 ///
