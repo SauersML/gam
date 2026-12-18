@@ -65,8 +65,7 @@ use gam_linalg::matrix::{
 };
 
 use gam_solve::mixture_link::{
-    inverse_link_jet_for_inverse_link, inverse_link_pdffourth_derivative_for_inverse_link,
-    inverse_link_pdfthird_derivative_for_inverse_link,
+    inverse_link_jet_for_inverse_link, inverse_link_pdfthird_derivative_for_inverse_link,
 };
 
 use gam_solve::pirls::LinearInequalityConstraints;
@@ -116,13 +115,14 @@ mod dense_linalg;
 mod error;
 mod family;
 mod family_solver;
+mod far_tail;
 mod fit;
 mod moments;
-pub mod paired_stacks;
 mod predict;
 mod prepare;
 mod residual_dist;
 mod row_kernel;
+mod row_terms;
 mod spec;
 mod time_block;
 mod truncated_moments;
@@ -153,6 +153,7 @@ pub(crate) use predict::*;
 pub(crate) use prepare::*;
 pub use residual_dist::*;
 pub use row_kernel::*;
+pub(crate) use row_terms::*;
 pub use spec::*;
 pub use time_block::*;
 pub(crate) use truncated_moments::*;

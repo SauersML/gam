@@ -101,17 +101,3 @@ pub(crate) struct SurvivalPredictorState {
     /// ([`SurvivalLocationScaleFamily::entry_active`]).
     pub(crate) entry_active: bool,
 }
-
-#[derive(Clone, Copy)]
-pub(crate) struct SurvivalRowDerivatives {
-    pub(crate) ll: f64,
-    /// Entry-only derivative: d ell / dq0 = w * r(u0).
-    pub(crate) d1_q0: f64,
-    /// Exit-only derivative: d ell / dq1.
-    pub(crate) d1_q1: f64,
-    /// Exit-only derivatives with respect to qdot1 = dq/dt at the event time.
-    pub(crate) d1_qdot1: f64,
-    pub(crate) grad_time_eta_h0: f64,
-    pub(crate) grad_time_eta_h1: f64,
-    pub(crate) grad_time_eta_d: f64,
-}

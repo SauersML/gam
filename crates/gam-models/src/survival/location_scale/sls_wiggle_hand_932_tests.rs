@@ -43,47 +43,20 @@ fn jet_row_order2(
     (out.g().to_vec(), out.h().to_vec())
 }
 
-/// Base primaries and outer stacks from the patterned SLS order-two fixture, with
-/// a nonzero third and fourth log-density slot. `event` sets the outcome, and an
-/// untruncated row carries an all-zero entry stack.
+/// A row of weight 1.3 with made-up parts. `event` sets the outcome, and an untruncated row
+/// has no entry part.
 fn row_fixture(event: f64, entry_truncated: bool) -> ([f64; SLS_ROW_K], SurvivalExactRowKernel) {
-    let mut kernel = SurvivalExactRowKernel {
-        w: 1.3,
-        d: event,
-        log_s0: -0.8,
-        r0: 0.7,
-        dr0: -0.3,
-        ddr0: 0.12,
-        dddr0: -0.05,
-        log_s1: -1.1,
-        r1: 0.9,
-        dr1: -0.4,
-        ddr1: 0.18,
-        dddr1: -0.08,
-        logphi1: -1.4,
-        dlogphi1: -0.6,
-        d2logphi1: -1.0,
-        d3logphi1: 0.35,
-        d4logphi1: -0.2,
-        log_pdf1_minus_log_s0: -1.4 - (-0.8),
-        log_s1_minus_log_s0: -1.1 - (-0.8),
-        log_g: -0.2,
-        d_log_g: 1.4,
-        d2_log_g: -1.96,
-        d3_log_g: 5.488,
-        d4_log_g: -23.0496,
+    let survival = [-1.1, -0.9, 0.4, -0.18, 0.08, 0.0];
+    let density = [-1.4, -0.6, -1.0, 0.35, -0.2, 0.0];
+    let entry_weight = if entry_truncated { 1.3 } else { 0.0 };
+    let kernel = SurvivalExactRowKernel {
+        u0: [-0.8, -0.7, 0.3, -0.12, 0.05, 0.0].map(|value| entry_weight * value),
+        u1: std::array::from_fn(|k| -1.3 * ((1.0 - event) * survival[k] + event * density[k])),
+        g: [-0.2, 1.4, -1.96, 5.488, -23.0496, 0.0].map(|value| -1.3 * event * value),
+        log_scale: 1.3 * event,
+        log_likelihood: 0.0,
     };
-    if !entry_truncated {
-        kernel.log_s0 = 0.0;
-        kernel.r0 = 0.0;
-        kernel.dr0 = 0.0;
-        kernel.ddr0 = 0.0;
-        kernel.dddr0 = 0.0;
-    }
-    (
-        [0.4, -0.7, 0.2, 0.8, -0.35, 0.11, -0.25, 0.31, -0.17],
-        kernel,
-    )
+    ([0.4, -0.7, 0.2, 0.8, -0.35, 0.11, -0.25, 0.31, -0.17], kernel)
 }
 
 /// Per-row warp basis stacks at the entry (`B, …, B⁗`) and exit (`B, …, B⁽⁵⁾`)
