@@ -109,6 +109,7 @@ pub(crate) struct PenalizedRoot {
     row_lengths: Array1<f64>,
     /// The length of each column of `R`, which is that of the weighted design.
     column_norms: Array1<f64>,
+    deviance_rounding: f64,
     source_rows: usize,
     /// Each penalty's rows of `B` and its strength.
     penalties: Vec<Option<(Range<usize>, f64)>>,
@@ -174,6 +175,17 @@ impl PenalizedRoot {
             edf: fit.range.slice(s![..seen, ..]).iter().map(|v| v * v).sum(),
             beta: fit.solution,
         };
+        // Rounding `ΔB` moves the least sum of squares by `2·(Bβ − b)ᵀΔB·β` to first order. Each of
+        // the `p` reflections rounds an entry of the design once, by either sign, and the row's
+        // residual is taken to have nothing to do with it. The rows of `B` are rounded at their own
+        // lengths. A bound that adds up the largest rounding of every step is a thousand times larger
+        // and would hide what the search still has to gain.
+        let of_design = (p as f64 / rows.source_rows.max(1) as f64 * solved.weighted_rss).sqrt();
+        let left = &fitted - &target;
+        let deviance_rounding = 2.0
+            * gam_math::roundoff::UNIT_ROUNDOFF
+            * length((&solved.beta * &size).view())
+            * of_design.hypot(length((&left * &row_lengths).view()));
         let growth = gam_math::roundoff::accumulation_growth(end.max(1) * p);
         // Row `s` of `B` is rounded by `γ·l_s`, with `l_s` in `rounded_at`. The directions left out
         // are off by `B⁺` times that, so a row `r` that acts on none of them still reaches
@@ -197,6 +209,7 @@ impl PenalizedRoot {
             logdet: 0.0,
             row_lengths,
             column_norms,
+            deviance_rounding,
             source_rows: rows.source_rows,
             penalties,
             projected: components.projected.clone(),
@@ -335,6 +348,10 @@ impl HessianFactorization for PenalizedRoot {
 
     fn dim(&self) -> usize {
         self.size.len()
+    }
+
+    fn deviance_rounding(&self) -> f64 {
+        self.deviance_rounding
     }
 
     /// To first order `Δ log|H| = 2·tr(B⁺ΔB)` with `B⁺ = W·Qᵀ`. With the longest rows first and
@@ -488,6 +505,29 @@ mod tests {
         let spectral = root.spectral(&h).expect("the eigenpairs");
         assert_eq!(spectral.active_rank(), 5);
         assert!((spectral.logdet() - root.logdet()).abs() < 1e-6);
+    }
+
+    /// A constant beside a column that is `2^26` larger than it varies: the deviance is that of a line
+    /// through the centred column, which carries no such rounding.
+    #[test]
+    fn the_rounding_of_a_deviance_is_stated() {
+        let n = 200;
+        let x = |i: usize| i as f64 - 0.5 * (n - 1) as f64;
+        let response = Array1::from_shape_fn(n, |i| 0.1 * i as f64 + 10.0 * (2.3 * i as f64).cos());
+        let design =
+            Array2::from_shape_fn((n, 2), |(i, j)| if j == 0 { 1.0 } else { 2f64.powi(26) + i as f64 });
+        let rows =
+            RowTriangle::new(&DesignMatrix::from(design), Array1::ones(n).view(), response.view())
+                .expect("the rows");
+        let components = PenaltyComponents { canonical: &[], projected: None, lambdas: &[] };
+        let (root, fit) = PenalizedRoot::new(&rows, &components).expect("the factorization");
+        let slope = (0..n).map(|i| x(i) * response[i]).sum::<f64>()
+            / (0..n).map(|i| x(i) * x(i)).sum::<f64>();
+        let mean = response.sum() / n as f64;
+        let exact = (0..n).map(|i| (response[i] - mean - slope * x(i)).powi(2)).sum::<f64>();
+        let stated = root.deviance_rounding();
+        assert!((fit.weighted_rss - exact).abs() <= stated, "{} for {exact}", fit.weighted_rss);
+        assert!(stated < 1e-9 * exact, "{stated:e} of {exact}");
     }
 
     /// At a strength far below the rounding of the rows, a third penalty is lost where nothing else

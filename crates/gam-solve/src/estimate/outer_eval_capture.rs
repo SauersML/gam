@@ -662,7 +662,8 @@ pub struct QuadratureCharge {
 }
 
 /// The inner-mode error an evaluation's value carries (#2954): `E_r = ½·rᵀH_β⁻¹r`
-/// in `V`'s own units, for the residual `r` the inner solve stopped at.
+/// in `V`'s own units, for the residual `r` the inner solve stopped at. Where the penalized deviance
+/// was read off the factorization and not at a mode, its rounding is added.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct InnerResidualCharge {
     pub energy: f64,
