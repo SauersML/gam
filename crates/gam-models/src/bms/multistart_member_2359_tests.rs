@@ -6,7 +6,7 @@
 use super::expected_information::InformationSlot;
 use super::family::*;
 use super::row_kernel::{
-    BernoulliMarginalSlopeExactNewtonJointHessianWorkspace, BernoulliRigidRowKernel,
+    BernoulliMarginalSlopeExactNewtonJointHessianWorkspace, RigidRows,
 };
 use super::*;
 use crate::custom_family::ExactNewtonJointHessianWorkspace;
@@ -108,32 +108,30 @@ fn a_multistart_member_reuses_only_its_own_exact_caches_2359() {
     );
 }
 
-/// The rigid per-row third and fourth tensors follow the same rule: a second
-/// kernel of one member at one β reads its tensors, another member's does not.
+/// The rigid per-row third and fourth tensors follow the same rule: the same rows of one
+/// member read its tensors, another member's do not.
 #[test]
 fn a_multistart_member_reuses_only_its_own_rigid_tensors_2359() {
     let (family, states) = rigid_fixture();
     let first = member(&family);
     let second = member(&family);
-    let kernel = |family: &BernoulliMarginalSlopeFamily| {
-        BernoulliRigidRowKernel::new(family.clone(), states.clone())
-    };
+    let rows = |family: &BernoulliMarginalSlopeFamily| RigidRows::new(family, &states);
     let (first_a, first_b, other, parent) =
-        (kernel(&first), kernel(&first), kernel(&second), kernel(&family));
+        (rows(&first), rows(&first), rows(&second), rows(&family));
     assert!(
-        std::ptr::eq(first_a.third_rows(), first_b.third_rows()),
+        Arc::ptr_eq(&first_a.third_table(), &first_b.third_table()),
         "a member did not keep its own third tensors"
     );
     assert!(
-        std::ptr::eq(first_a.fourth_rows(), first_b.fourth_rows()),
+        Arc::ptr_eq(&first_a.fourth_table(), &first_b.fourth_table()),
         "a member did not keep its own fourth tensors"
     );
     assert!(
-        !std::ptr::eq(other.third_rows(), first_a.third_rows()),
+        !Arc::ptr_eq(&other.third_table(), &first_a.third_table()),
         "a member reused another member's third tensors"
     );
     assert!(
-        !std::ptr::eq(parent.fourth_rows(), first_a.fourth_rows()),
+        !Arc::ptr_eq(&parent.fourth_table(), &first_a.fourth_table()),
         "a member reused the process-wide store's fourth tensors"
     );
 }

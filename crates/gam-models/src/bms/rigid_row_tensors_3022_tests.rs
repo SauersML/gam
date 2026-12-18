@@ -1,13 +1,14 @@
-//! gam#3022: the rigid row kernel's third and fourth tensors are per-row lazy
+//! gam#3022: the rigid rows' third and fourth tensors are per-row lazy
 //! tables shared through the same-β store. Readers that sweep every row
 //! concurrently build each row once, and the table's rows are bit-identical to
 //! a direct per-row build.
 
 use super::exact_eval_cache::RowTensors;
 use super::multistart_member_2359_tests::{member, rigid_fixture};
-use super::row_kernel::BernoulliRigidRowKernel;
-use crate::row_kernel::RowKernel;
+use super::row_kernel::RigidRows;
+use crate::gamlss::channel_rows::RowLoss;
 use rayon::prelude::*;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Sixteen tasks sweep all rows of one cold table in the same order, the way
@@ -53,33 +54,32 @@ fn a_failed_row_build_reaches_its_readers_3022() {
     assert!(table.row(3, || Ok(2.0)).is_err());
 }
 
-/// Two kernels at one β read one table; its rows, and the contractions served
-/// from them, are bit-identical to a direct per-row build.
+/// Rows built twice at one β read one table, whose rows, and the curvatures along directions
+/// that come out of them, are bit-identical to a direct build of each row.
 #[test]
-fn rigid_kernel_tables_match_direct_row_builds_3022() {
+fn rigid_tables_match_direct_row_builds_3022() {
     let (family, states) = rigid_fixture();
     let family = member(&family);
-    let first = BernoulliRigidRowKernel::new(family.clone(), states.clone());
-    let second = BernoulliRigidRowKernel::new(family, states);
-    let third = first.all_third_full().expect("third rows");
-    let fourth = first.all_fourth_full().expect("fourth rows");
-    assert!(std::ptr::eq(first.third_rows(), second.third_rows()));
-    assert!(std::ptr::eq(first.fourth_rows(), second.fourth_rows()));
+    let first = RigidRows::new(&family, &states);
+    let second = RigidRows::new(&family, &states);
+    let built = first.derivatives(2).expect("tensors of every row").rows;
+    assert!(Arc::ptr_eq(&first.third_table(), &second.third_table()));
+    assert!(Arc::ptr_eq(&first.fourth_table(), &second.fourth_table()));
     let (u, v) = ([0.7, -1.3], [-0.4, 0.9]);
-    for row in 0..third.len() {
-        let t3 = second.row_third_full(row).expect("direct third");
-        let t4 = second.row_fourth_full(row).expect("direct fourth");
-        assert_eq!(*third[row], t3, "row {row} third tensor");
-        assert_eq!(*fourth[row], t4, "row {row} fourth tensor");
+    assert_eq!(built.len(), family.y.len());
+    for (row, tensors) in built.iter().enumerate() {
+        let third = second.third(row).expect("direct third");
+        let fourth = second.fourth(row).expect("direct fourth");
         assert_eq!(
-            second.row_third_contracted(row, &u).expect("third contraction"),
-            super::gradient_paths::contract_third_full(&t3, u[0], u[1]),
+            tensors.curvature(&[&u]).expect("third contraction"),
+            super::gradient_paths::contract_third_full(&third, u[0], u[1]),
+            "row {row}"
         );
         assert_eq!(
-            second
-                .row_fourth_contracted(row, &u, &v)
-                .expect("fourth contraction"),
-            super::gradient_paths::contract_fourth_full(&t4, u[0], u[1], v[0], v[1]),
+            tensors.curvature(&[&u, &v]).expect("fourth contraction"),
+            super::gradient_paths::contract_fourth_full(&fourth, u[0], u[1], v[0], v[1]),
+            "row {row}"
         );
     }
+    assert!(second.derivatives(1).expect("thirds").rows[0].curvature(&[&u, &v]).is_err());
 }

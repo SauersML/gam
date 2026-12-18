@@ -26,7 +26,7 @@ use gam_linalg::matrix::{DesignMatrix, symmetrize};
 use gam_problem::row_reduction::{
     ARROW_ROW_CHUNK, arrow_row_chunk_count, par_reduce_rows, par_try_reduce_rows,
 };
-use gam_problem::{EvalMode, HyperOperator, ProjectedFactorCache, ProjectedFactorKey};
+use gam_problem::{HyperOperator, ProjectedFactorCache, ProjectedFactorKey};
 use ndarray::{Array1, Array2, ArrayView2, ArrayViewMut2, s};
 use rayon::prelude::*;
 use std::sync::{Arc, OnceLock};
@@ -147,32 +147,6 @@ pub trait RowKernel<const K: usize>: gam_math::jet_tower::RowProgram<K> + Send +
         gam_math::jet_tower::program_fourth_contracted(self, row, dir_u, dir_v)
     }
 
-    /// Optional warm-up hook: triggers any per-row caches the kernel keeps for
-    /// `row_third_contracted` / `row_fourth_contracted`. Called by
-    /// [`RowKernelHessianWorkspace::new`] **before** the outer ext-coordinate
-    /// `par_iter` enters, so the cache build runs at top-level rayon and
-    /// fans out across all worker threads. If the build instead runs nested
-    /// inside the outer `par_iter` (which holds 8 of 8 workers), the
-    /// cache builder's own `par_iter` collapses to a single worker — the
-    /// other seven threads are parked on the cache `OnceLock`. Default impl
-    /// is a no-op for kernels with no per-row jet cache to prime.
-    ///
-    /// `eval_mode` bounds which caches are worth priming (gam#979): a
-    /// [`EvalMode::ValueOnly`] eval reads neither directional cache, a
-    /// [`EvalMode::ValueAndGradient`] eval reads only the third-derivative
-    /// (`row_third_contracted`) cache, and only [`EvalMode::ValueGradientHessian`]
-    /// reads the fourth-derivative (`row_fourth_contracted`) cache. Priming a
-    /// cache the mode never touches is wasted O(n) work; under-priming is safe
-    /// because each cache is a lazy `get_or_compute`.
-    fn warm_up_directional_caches(&self, eval_mode: EvalMode) -> Result<(), String> {
-        // Default: no per-row jet cache to prime, for any mode.
-        match eval_mode {
-            EvalMode::ValueOnly | EvalMode::ValueAndGradient | EvalMode::ValueGradientHessian => {
-                Ok(())
-            }
-        }
-    }
-
     /// `Jᵢ · F` for the half-open row range `[start, end)`, one row-major line of
     /// `K` segments per row. A caller walks the rows a tile at a time, so the
     /// product with all rows is never held. A kernel whose designs give their rows
@@ -185,23 +159,6 @@ pub trait RowKernel<const K: usize>: gam_math::jet_tower::RowProgram<K> + Send +
         end: usize,
     ) -> Array2<f64> {
         row_kernel_jacobian_action_matrix_generic_rows(self, factor, start, end)
-    }
-
-    /// The first directional derivative of the dense Hessian,
-    /// `∂H/∂β[d_beta] = Σ_i Jᵢᵀ T³ᵢ[J·d_beta] Jᵢ`, by the kernel's own route, or
-    /// `None` where it declines and the caller runs the generic per-row path.
-    ///
-    /// The generic path scatters every row's contracted `K×K` third tensor through
-    /// `add_pullback_hessian`, a rank-`K` update of the dense `p×p` accumulator.
-    /// The Jeffreys/Firth term asks for this once for each column of its
-    /// subspace, `k·n·p²` scalar work in all. A kernel whose pullback is a pure
-    /// design-row Gram can gather the contraction weights of a row chunk instead
-    /// and close it with one `Xᵀ diag(w) X` product.
-    fn directional_derivative_dense_override(
-        &self,
-        d_beta: &[f64],
-    ) -> Option<Result<Array2<f64>, String>> {
-        Some(row_kernel_directional_derivative_generic(self, d_beta))
     }
 
     /// The first directional derivatives along every canonical axis at once, the `p`
@@ -568,21 +525,8 @@ pub fn row_kernel_directional_derivative<const K: usize>(
     kern: &(impl RowKernel<K> + ?Sized),
     d_beta: &[f64],
 ) -> Result<Array2<f64>, String> {
-    kern.directional_derivative_dense_override(d_beta)
-        .unwrap_or_else(|| row_kernel_directional_derivative_generic(kern, d_beta))
-}
-
-/// Generic per-row first directional derivative of the Hessian ∂H/∂β[d_beta].
-/// Default body of [`RowKernel::directional_derivative_dense_override`], and what runs
-/// where a kernel declines it.
-pub(crate) fn row_kernel_directional_derivative_generic<const K: usize>(
-    kern: &(impl RowKernel<K> + ?Sized),
-    d_beta: &[f64],
-) -> Result<Array2<f64>, String> {
     let n = kern.n_rows();
     let p = kern.n_coefficients();
-    // First directional derivative consumes only the third-derivative cache.
-    kern.warm_up_directional_caches(EvalMode::ValueAndGradient)?;
     par_try_reduce_rows(
         n,
         || Array2::<f64>::zeros((p, p)),
@@ -635,9 +579,6 @@ pub fn row_kernel_second_directional_derivative<const K: usize>(
 ) -> Result<Array2<f64>, String> {
     let n = kern.n_rows();
     let p = kern.n_coefficients();
-    // Second directional derivative consumes the fourth-derivative cache (and
-    // its third-derivative prerequisite): full outer-Hessian priming.
-    kern.warm_up_directional_caches(EvalMode::ValueGradientHessian)?;
     par_try_reduce_rows(
         n,
         || Array2::<f64>::zeros((p, p)),
@@ -1087,7 +1028,6 @@ pub(crate) fn row_kernel_second_correction_traces<const K: usize>(
             pairs.len(),
         ));
     }
-    kern.warm_up_directional_caches(EvalMode::ValueGradientHessian)?;
     let n = kern.n_rows();
     let partials = (0..arrow_row_chunk_count(n))
         .into_par_iter()
@@ -1404,23 +1344,6 @@ impl<const K: usize, T: RowKernel<K>> RowKernelHessianWorkspace<K, T> {
 impl<const K: usize, T: RowKernel<K> + 'static> ExactNewtonJointHessianWorkspace
     for RowKernelHessianWorkspace<K, T>
 {
-    fn warm_up_outer_caches_for_mode(&self, eval_mode: EvalMode) -> Result<(), String> {
-        // Forward to the kernel: any per-row third/fourth-contracted jet
-        // cache it keeps gets primed here, at the top-level rayon site
-        // where the outer-eval `compute_dh`/`compute_d2h` closures are
-        // wired up. Called exactly once per outer iter, far outside the
-        // ext-coord `par_iter`, so the cache build's `par_iter` enjoys
-        // full 8-core parallelism instead of a single lock-holder worker.
-        //
-        // gam#979: forward `eval_mode` so a value-only probe (line search,
-        // seed screen) primes nothing, and a
-        // first-order (`ValueAndGradient`) eval primes only the third-
-        // derivative cache its `coord_corrections` trace consumes — skipping
-        // the fourth-derivative outer-Hessian cache that only `ValueGradientHessian`
-        // reads. At biobank scale this is the dominant per-eval `O(n)` jet pass.
-        self.kern.warm_up_directional_caches(eval_mode)
-    }
-
     fn joint_log_likelihood_evaluation(&self) -> Result<Option<f64>, String> {
         Ok(Some(row_kernel_log_likelihood(&self.cache)))
     }

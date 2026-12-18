@@ -13,6 +13,7 @@ use super::hessian_paths::*;
 use super::residual_repair_kernel::{ResidualDriveKernel, residual_hessian_dense};
 use super::row_kernel::*;
 use super::*;
+use crate::gamlss::likelihood_rows::PointDerivatives;
 use crate::row_kernel::RowKernelCache;
 use gam_linalg::pairwise_reduce::par_deterministic_try_block_fold_by_work;
 use std::ops::Range;
@@ -252,11 +253,13 @@ impl BernoulliMarginalSlopeFamily {
             });
         }
         if !self.effective_flex_active(block_states)? {
-            let kernel = BernoulliRigidRowKernel::new(self.clone(), block_states.to_vec());
-            let cache = build_row_kernel_cache(&kernel)?;
+            let (log_likelihood, rows) = RigidRows::new(self, block_states).to_second_order()?;
             return Ok(ExactNewtonJointFusedDenseEvaluation {
-                gradient: Self::row_kernel_joint_gradient(&kernel, &cache),
-                hessian: row_kernel_hessian_dense(&kernel, &cache)?,
+                gradient: ExactNewtonJointGradientEvaluation {
+                    log_likelihood,
+                    gradient: -rows.gradient()?,
+                },
+                hessian: rows.hessian()?,
             });
         }
         let cache = self.exact_eval_cache(block_states)?;

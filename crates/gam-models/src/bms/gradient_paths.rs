@@ -1829,8 +1829,8 @@ pub(super) fn rigid_standard_normal_mixed_z_sensitivity(
 /// z-augmented row jet ([`rigid_standard_normal_mixed_z_sensitivity`]) at the
 /// converged marginal index `q_i` (`marginal_eta[i]`) and slope `g_i`
 /// (`slope_eta[i]`) and calibrated score `ζ_i` (`z[i]`), then contracted through
-/// the block Jacobian `J_iᵀ` (the same marginal+slope design-row scatter the
-/// row kernel exposes via `jacobian_transpose_action`):
+/// the block Jacobian `J_iᵀ` (the same marginal+slope design-row scatter as the
+/// joint score's):
 ///
 /// ```text
 ///   s_i[marginal_range]  = (∂²(log L_i)/∂q∂ζ_i) · marginal_design.row(i)
@@ -2212,7 +2212,7 @@ mod covariance_admission_tests {
 
 #[cfg(test)]
 mod jet_tower_oracle_tests {
-    //! #932 deployment step 2 for the BMS rigid Bernoulli `RowKernel<2>`.
+    //! The rigid Bernoulli row's derivatives against a second lowering (#932).
     //!
     //! The production rigid standard-normal row kernel
     //! ([`rigid_standard_normal_row_kernel`] / `_third_full` / `_fourth_full`)
