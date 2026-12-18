@@ -4,7 +4,6 @@ use crate::custom_family::{
     ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, FamilyEvaluation,
     FamilyLinearizationState, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix,
 };
-use crate::fit_orchestration::drivers::{ExactJointHyperSetup, spatial_length_scale_term_indices};
 use crate::inference::model::SavedLatentZNormalization;
 use crate::inference::predict_io::FittedLatentScoreMap;
 use crate::marginal_slope_shared::{
@@ -28,9 +27,7 @@ use gam_problem::{
     HyperOperator, InverseLink, StandardLink, WigglePenaltyConfig,
 };
 use gam_solve::pirls::LinearInequalityConstraints;
-use gam_terms::smooth::{
-    SpatialLogKappaCoords, TermCollectionDesign, TermCollectionSpec,
-};
+use gam_terms::smooth::{TermCollectionDesign, TermCollectionSpec};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayViewMut1, s};
 use rayon::iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use serde::{Deserialize, Serialize};
@@ -2416,18 +2413,20 @@ fn conditional_calibration_ridge_system(
     (penalty, normal)
 }
 
-/// Weighted mean of a slice of values.
-pub(crate) fn weighted_mean(
-    values: &[f64],
+/// The weighted mean `Σ w·v / W` and variance `Σ w·(v − mean)² / W` at the total weight `W`.
+pub(crate) fn weighted_mean_and_variance(
+    values: ArrayView1<'_, f64>,
     weights: ArrayView1<'_, f64>,
     total_weight: f64,
-) -> f64 {
-    values
+) -> (f64, f64) {
+    let mean = values.iter().zip(weights.iter()).map(|(&v, &w)| w * v).sum::<f64>() / total_weight;
+    let variance = values
         .iter()
         .zip(weights.iter())
-        .map(|(&v, &w)| w * v)
+        .map(|(&v, &w)| w * (v - mean) * (v - mean))
         .sum::<f64>()
-        / total_weight
+        / total_weight;
+    (mean, variance)
 }
 
 /// What the statistic `D` of a robust score test is read against. `D` cannot exceed the
@@ -2757,18 +2756,7 @@ pub(crate) fn fit_conditional_latent_calibration(
     if z.iter().any(|v| !v.is_finite()) || a_block.iter().any(|v| !v.is_finite()) {
         return Err("conditional latent calibration needs a finite score and span".to_string());
     }
-    let z_mean = z
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * zi)
-        .sum::<f64>()
-        / total_weight;
-    let global_var = z
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * (zi - z_mean) * (zi - z_mean))
-        .sum::<f64>()
-        / total_weight;
+    let (z_mean, global_var) = weighted_mean_and_variance(z.view(), weights.view(), total_weight);
     if !(global_var.is_finite() && global_var > 0.0) {
         return Err(format!(
             "conditional latent calibration needs a score with positive variance, got {global_var}"
@@ -2833,19 +2821,8 @@ pub(crate) fn fit_conditional_latent_calibration(
     // calibrated score is the fitted score map's (gam#3016).
     let calibrated = FittedLatentScoreMap::conditional_only(&calibration)
         .calibrate(z.view(), Some(a_block))?;
-    let post_mean = weighted_mean(
-        calibrated
-            .as_slice()
-            .expect("the fitted score map returns an owned standard-layout 1-D array"),
-        weights.view(),
-        total_weight,
-    );
-    let post_var = calibrated
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * (zi - post_mean) * (zi - post_mean))
-        .sum::<f64>()
-        / total_weight;
+    let (post_mean, post_var) =
+        weighted_mean_and_variance(calibrated.view(), weights.view(), total_weight);
     calibration.post_mean = post_mean;
     calibration.post_sd = post_var.max(0.0).sqrt();
 
@@ -3403,15 +3380,10 @@ fn normal_screen_bounds(n: f64) -> Result<NormalScreenBounds, String> {
 /// decreasing survival function.
 fn kolmogorov_upper_quantile(alpha: f64) -> f64 {
     // `P(K > λ) = 2 Σ_{j≥1} (−1)^{j−1} e^{−2j²λ²}` alternates with strictly
-    // decreasing terms, so the tail after term `j` is bounded by term `j + 1`.
-    // The series is therefore summed to COMPLETION rather than truncated at a
-    // chosen size: once a term no longer resolves against the partial sum it
-    // would be added to, the addition is the identity and every later term is
-    // smaller still, so the computed sum cannot move again. `e^{−2j²λ²}` falls
-    // under that bar at a finite `j` for every `λ > 0`, which is what
-    // terminates the loop; the bisection below only ever evaluates this on
-    // `(0.2, 5)`. The former fixed term count did the same job by accident and
-    // silently truncated whenever the bar was not reached inside it.
+    // decreasing terms, so the tail after term `j` is bounded by term `j + 1`,
+    // and the series is summed until a term no longer resolves against the
+    // partial sum: every later one is smaller still. `e^{−2j²λ²}` gets there at a
+    // finite `j` for every `λ > 0`; the bisection below evaluates it on `(0.2, 5)`.
     let survival = |lambda: f64| {
         let mut sum = 0.0_f64;
         let mut j = 1_u32;
@@ -3480,18 +3452,7 @@ pub(crate) fn latent_z_normal_adequacy(
                 .to_string(),
         );
     }
-    let mean = z
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * zi)
-        .sum::<f64>()
-        / weight_sum;
-    let var = z
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * (zi - mean) * (zi - mean))
-        .sum::<f64>()
-        / weight_sum;
+    let (mean, var) = weighted_mean_and_variance(z.view(), weights.view(), weight_sum);
     let sd = var.sqrt();
     // Every bound depends only on the effective sample size, so they are formed
     // before the degeneracy check and stated once for both exits.

@@ -34,18 +34,7 @@ pub(crate) fn weighted_location_scale(
             "{context} requires at least two effective observations for latent-score normalization"
         ));
     }
-    let mean = z
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * zi)
-        .sum::<f64>()
-        / weight_sum;
-    let var = z
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * (zi - mean) * (zi - mean))
-        .sum::<f64>()
-        / weight_sum;
+    let (mean, var) = weighted_mean_and_variance(z.view(), weights.view(), weight_sum);
     let sd = var.sqrt();
     // A spread inside the weighted mean's rounding band `γ_{n+1}·max|z|` is arithmetic,
     // not variation.
@@ -744,66 +733,6 @@ pub(super) fn rigid_pooled_probit_pilot_eta(
         out[i] = rigid_observed_eta(q_marg, b_pre, z[i], probit_scale);
     }
     Ok(out)
-}
-
-/// The BMS exact-joint setup: the ρ seed with the domain its caller derived over
-/// the realized blocks (#2812), and the marginal and slope κ geometry.
-pub(super) fn joint_setup(
-    data: ArrayView2<'_, f64>,
-    marginalspec: &TermCollectionSpec,
-    slopespec: &TermCollectionSpec,
-    rho0: Array1<f64>,
-    rho_lower: Array1<f64>,
-    rho_upper: Array1<f64>,
-) -> Result<ExactJointHyperSetup, gam_terms::basis::BasisError> {
-    let marginal_terms = spatial_length_scale_term_indices(marginalspec);
-    let slope_terms = spatial_length_scale_term_indices(slopespec);
-    let marginal_kappa = SpatialLogKappaCoords::from_length_scales_aniso(marginalspec, &marginal_terms)
-        .reseed_from_data(data, marginalspec, &marginal_terms)?;
-    let slope_kappa = SpatialLogKappaCoords::from_length_scales_aniso(slopespec, &slope_terms)
-        .reseed_from_data(data, slopespec, &slope_terms)?;
-    let mut values = marginal_kappa.as_array().to_vec();
-    values.extend(slope_kappa.as_array().iter());
-    let marginal_dims = marginal_kappa.dims_per_term().to_vec();
-    let slope_dims = slope_kappa.dims_per_term().to_vec();
-    let mut dims = marginal_dims.clone();
-    dims.extend(slope_dims.iter().copied());
-    let log_kappa0 = SpatialLogKappaCoords::new_with_dims(Array1::from_vec(values), dims.clone());
-    // Bounds: concatenate per-block data-aware bounds in the same order.
-    let marginal_lower = SpatialLogKappaCoords::lower_bounds_aniso_from_data(
-        data,
-        marginalspec,
-        &marginal_terms,
-        &marginal_dims,
-    )?;
-    let slope_lower =
-        SpatialLogKappaCoords::lower_bounds_aniso_from_data(data, slopespec, &slope_terms, &slope_dims)?;
-    let mut lower_vals = marginal_lower.as_array().to_vec();
-    lower_vals.extend(slope_lower.as_array().iter());
-    let log_kappa_lower =
-        SpatialLogKappaCoords::new_with_dims(Array1::from_vec(lower_vals), dims.clone());
-    let marginal_upper = SpatialLogKappaCoords::upper_bounds_aniso_from_data(
-        data,
-        marginalspec,
-        &marginal_terms,
-        &marginal_dims,
-    )?;
-    let slope_upper =
-        SpatialLogKappaCoords::upper_bounds_aniso_from_data(data, slopespec, &slope_terms, &slope_dims)?;
-    let mut upper_vals = marginal_upper.as_array().to_vec();
-    upper_vals.extend(slope_upper.as_array().iter());
-    let log_kappa_upper = SpatialLogKappaCoords::new_with_dims(Array1::from_vec(upper_vals), dims);
-    // Project seed onto bounds in case a user-provided spec.length_scale falls
-    // outside the data-derived ψ window; seed was a hint, not a hard constraint.
-    let log_kappa0 = log_kappa0.clamp_to_bounds(&log_kappa_lower, &log_kappa_upper);
-    Ok(ExactJointHyperSetup::new(
-        rho0,
-        rho_lower,
-        rho_upper,
-        log_kappa0,
-        log_kappa_lower,
-        log_kappa_upper,
-    ))
 }
 
 #[inline]
