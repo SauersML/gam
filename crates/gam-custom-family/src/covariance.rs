@@ -360,9 +360,7 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
         criterion_gram,
     };
 
-    let block_constraints = collect_block_linear_constraints(family, states, specs)?;
-    let constraints =
-        assemble_joint_linear_constraints(&block_constraints, &ranges, p)?;
+    let constraints = joint_constraint_set(family, states, specs)?;
     let mut improper_posterior = None;
     let mut curvature_beside_penalties = certified.jeffreys.clone();
     let (covariance, constrained_posterior, reported_beta) = match constraints {

@@ -68,7 +68,7 @@ fn walk(
     let mut end = End::Goes;
     for (k, point) in points.iter().enumerate() {
         step.set(k);
-        if let Err(stop) = eval_accepted_hessian_3017(&mut bridge, &ledger, point, k) {
+        if let Err(stop) = eval_accepted_hessian_3017(&mut bridge, &ledger, point) {
             let reason = stop.into_message();
             end = if reason == ARC_CURVATURE_STATIONARY_SENTINEL {
                 End::Stationary(k + 1)

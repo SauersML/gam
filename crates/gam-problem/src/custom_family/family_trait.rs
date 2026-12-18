@@ -11,8 +11,8 @@ use crate::custom_family::options::{
 use crate::custom_family::psi_design::{CustomFamilyHyperLayout, ExactNewtonJointHessianWorkspace};
 use gam_linalg::matrix::DesignMatrix;
 use crate::{
-    BlockWorkingSet, CustomFamilyError, ExactNewtonJointPsiWorkspace, ParameterBlockSpec,
-    ParameterBlockState, PseudoLogdetMode,
+    BlockWorkingSet, CustomFamilyError, ExactNewtonJointPsiWorkspace, LinearInequalityConstraints,
+    ParameterBlockSpec, ParameterBlockState, PseudoLogdetMode,
 };
 // The coordinate declaration `block_coefficient_coordinate` returns, re-exported
 // beside the constraint types it is derived from (#2748).
@@ -648,6 +648,22 @@ pub trait CustomFamily {
             "block linear constraints",
         );
         Ok(block_spec.linear_constraints.clone().map(ConstraintSet::Dense))
+    }
+
+    /// The inequality rows `A·β ≥ b` that read several blocks, over the coefficients of all of them
+    /// in block order. They bind beside the rows of [`Self::block_linear_constraints`], and by
+    /// default there are none.
+    ///
+    /// A family with such rows calls every block they read
+    /// [`CoefficientCoordinate::Structural`] in [`Self::block_coefficient_coordinate`]. The rows
+    /// must not move with a design axis: the criterion's gradient holds them fixed.
+    fn joint_linear_constraints(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+    ) -> Result<Option<LinearInequalityConstraints>, String> {
+        assert_states_match_specs(block_states, specs, "joint linear constraints");
+        Ok(None)
     }
 
     /// The rate of the rows of [`Self::block_linear_constraints`] along design axis `psi_index`,

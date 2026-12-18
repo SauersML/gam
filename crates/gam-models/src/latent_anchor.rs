@@ -46,10 +46,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use gam_linalg::utils::splitmix64_hash;
 use gam_math::jet_scalar::JetField;
 use gam_math::probability::{
-    normal_cdf_and_pdf, normal_logcdf, normal_logcdf_derivatives,
+    normal_cdf_and_pdf, normal_cdfs_and_pdfs, normal_logcdf, normal_logcdf_derivatives,
     normal_logcdf_derivatives_through_sixth, signed_probit_logcdf_and_mills_ratio,
 };
 use smallvec::SmallVec;
+
+/// Nodes whose `Φ` and `φ` are formed at once.
+pub(crate) const TOGETHER: usize = 32;
 
 /// `|log-residual|` at which the anchoring equation counts as solved. The
 /// residual is `log Σ_k w_k Φ(∓η_k) − log Φ(∓q)` on whichever tail is the
@@ -1120,7 +1123,7 @@ fn smaller_tail_hazard(q: f64, log_target: f64) -> f64 {
 /// subtracts nearly equal survival probabilities where `S` sits near one.
 /// `T` is summed in linear space whenever it sits above
 /// [`LINEAR_RESIDUAL_FLOOR`]: every node term is a positive probability from
-/// the table route [`normal_cdf_and_pdf`], so the sum keeps each term's
+/// the table route [`normal_cdfs_and_pdfs`], so the sum keeps each term's
 /// relative accuracy, at one exponential per node for both `Φ` and `φ` where
 /// the log-space form pays a scaled complementary error function, its
 /// logarithm and a log-sum-exp exponential.
@@ -1138,24 +1141,30 @@ fn anchor_log_residual(
     if log_target < LOG_LINEAR_RESIDUAL_FLOOR {
         return in_log_space();
     }
-    // T = Σ_k w_k Φ(∓η_k), and the density sums Σ w φ(η)·(1, η, η² − 1).
+    // T = Σ_k w_k Φ(x_k) at x_k = ∓η_k, and the density sums Σ w φ(x)·(1, x, x² − 1).
+    let side = if survival_side { -1.0 } else { 1.0 };
     let mut tail = 0.0;
     let mut density = [0.0; 3];
-    for (&u, &w) in grid.nodes.iter().zip(grid.weights.iter()) {
-        let eta = alpha + observed_slope * u;
-        // φ is even, and the table's φ is bitwise normal_pdf at ±η.
-        let (cdf, pdf) = normal_cdf_and_pdf(if survival_side { -eta } else { eta });
-        tail += w * cdf;
-        let weighted_pdf = w * pdf;
-        density[0] += weighted_pdf;
-        density[1] += weighted_pdf * eta;
-        density[2] += weighted_pdf * (eta * eta - 1.0);
+    let [mut x, mut cdfs, mut pdfs] = [[0.0; TOGETHER]; 3];
+    for (nodes, weights) in grid.nodes.chunks(TOGETHER).zip(grid.weights.chunks(TOGETHER)) {
+        let [x, cdfs, pdfs] = [&mut x, &mut cdfs, &mut pdfs].map(|all| &mut all[..nodes.len()]);
+        for (x, &u) in x.iter_mut().zip(nodes) {
+            *x = side * (alpha + observed_slope * u);
+        }
+        normal_cdfs_and_pdfs(x, cdfs, pdfs);
+        for (((&x, &cdf), &pdf), &w) in x.iter().zip(&*cdfs).zip(&*pdfs).zip(weights) {
+            tail += w * cdf;
+            let weighted_pdf = w * pdf;
+            density[0] += weighted_pdf;
+            density[1] += weighted_pdf * x;
+            density[2] += weighted_pdf * (x * x - 1.0);
+        }
     }
     if !(tail.is_finite() && tail >= LINEAR_RESIDUAL_FLOOR) {
         return in_log_space();
     }
     let value = tail.ln() - log_target;
-    let derivatives = tail_derivatives(survival_side, density.map(|sum| sum / tail));
+    let derivatives = tail_derivatives(side, density.map(|sum| sum / tail));
     if !(value.is_finite()
         && derivatives.iter().all(|derivative| derivative.is_finite())
         && derivatives[0] != 0.0)
@@ -1166,12 +1175,10 @@ fn anchor_log_residual(
 }
 
 /// The derivatives of `log T` in the intercept from
-/// `Σ_k w_k φ(η_k)·(1, η_k, η_k² − 1)/T`: `T′ = ±Σ w φ`, `T″ = ∓Σ w η φ` and
-/// `T‴ = ±Σ w (η² − 1) φ`, the lower sign on the survival side.
+/// `Σ_k w_k φ(x_k)·(1, x_k, x_k² − 1)/T` at `x_k = side·η_k`, `side = ±1`.
 #[inline]
-fn tail_derivatives(survival_side: bool, ratios: [f64; 3]) -> [f64; 3] {
-    let sign = if survival_side { -1.0 } else { 1.0 };
-    log_derivatives([sign * ratios[0], -sign * ratios[1], sign * ratios[2]])
+fn tail_derivatives(side: f64, ratios: [f64; 3]) -> [f64; 3] {
+    log_derivatives([side * ratios[0], -ratios[1], side * ratios[2]])
 }
 
 /// [`anchor_log_residual`] with the marginal tail formed by log-sum-exp, for
@@ -1192,10 +1199,10 @@ fn anchor_log_residual_in_log_space(
     let mut terms: SmallVec<[f64; 128]> = SmallVec::with_capacity(m);
     let mut mills: SmallVec<[f64; 128]> = SmallVec::with_capacity(m);
     let mut log_max = f64::NEG_INFINITY;
+    let side = if survival_side { -1.0 } else { 1.0 };
     for k in 0..m {
-        let eta = alpha + observed_slope * grid.nodes[k];
-        let (log_cdf, mills_ratio) =
-            signed_probit_logcdf_and_mills_ratio(if survival_side { -eta } else { eta });
+        let x = side * (alpha + observed_slope * grid.nodes[k]);
+        let (log_cdf, mills_ratio) = signed_probit_logcdf_and_mills_ratio(x);
         let term = grid.log_weights[k] + log_cdf;
         terms.push(term);
         mills.push(mills_ratio);
@@ -1222,24 +1229,16 @@ fn anchor_log_residual_in_log_space(
     // exponential per node.
     let mut ratios = [0.0; 3];
     for k in 0..m {
-        let eta = alpha + observed_slope * grid.nodes[k];
+        let x = side * (alpha + observed_slope * grid.nodes[k]);
         let ratio = terms[k] / sum * mills[k];
         ratios[0] += ratio;
-        ratios[1] += ratio * eta;
-        ratios[2] += ratio * (eta * eta - 1.0);
+        ratios[1] += ratio * x;
+        ratios[2] += ratio * (x * x - 1.0);
     }
-    let [first, second, third] = tail_derivatives(survival_side, ratios);
+    let [first, second, third] = tail_derivatives(side, ratios);
     // `F′` is mathematically non-zero on both sides; where every density ratio
     // underflowed the monotone solver only needs its sign to bracket.
-    let first = if first == 0.0 {
-        if survival_side {
-            -f64::MIN_POSITIVE
-        } else {
-            f64::MIN_POSITIVE
-        }
-    } else {
-        first
-    };
+    let first = if first == 0.0 { side * f64::MIN_POSITIVE } else { first };
     if !(value.is_finite() && [first, second, third].iter().all(|derivative| derivative.is_finite())) {
         return Err(format!(
             "survival marginal-slope anchor residual state is non-finite: F={value}, F′={first}, F″={second}, F‴={third} at α={alpha}"

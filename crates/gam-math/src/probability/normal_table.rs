@@ -21,7 +21,7 @@
 //! the function minus the stored polynomial, over a covering of the piece. The evaluation's
 //! rounding is propagated a priori through the same operation tree.
 
-use super::{normal_density_parts, finish_normal_density, square_residual};
+use super::{INV_SQRT_2PI, finish_normal_density, normal_density_parts, square_residual};
 
 /// `|x|` below which `Φ(x) = ½ + x·P(x²)` needs no exponential.
 const CENTRAL_REACH: f64 = 0.75;
@@ -264,14 +264,29 @@ fn estrin<const N: usize>(coefficients: &[f64; N], argument: f64) -> f64 {
     terms[0]
 }
 
+/// `P(square)`, with `Φ(x) = ½ + x·P(x²)` for `|x| < CENTRAL_REACH`.
+#[inline(always)]
+fn central(square: f64) -> f64 {
+    let mut sum = CENTRAL[CENTRAL_DEGREE];
+    for &coefficient in CENTRAL[1..CENTRAL_DEGREE].iter().rev() {
+        sum = sum * square + coefficient;
+    }
+    CENTRAL[0] + (square * sum + CENTRAL_LOW)
+}
+
+/// `Q` at `offset` from the midpoint of piece `index`.
+#[inline(always)]
+fn on_piece(index: usize, offset: f64) -> f64 {
+    PIECE_CONSTANTS[index] + (PIECE_LOWS[index] + offset * estrin(&PIECE_SLOPES[index], offset))
+}
+
 /// `Q(t) = e^{t²/2}·Φ(−t) = R(t)/√(2π)` for `t ≥ 0`, with `R` Mills' ratio, from the table. `+∞`
 /// gives 0, and NaN propagates.
 #[inline]
 fn scaled_tail(t: f64) -> f64 {
     if t < TABLE_REACH {
         let index = (t * PIECE_SCALE) as usize;
-        let offset = t - (index as f64 + 0.5) * PIECE_WIDTH;
-        PIECE_CONSTANTS[index] + (PIECE_LOWS[index] + offset * estrin(&PIECE_SLOPES[index], offset))
+        on_piece(index, t - (index as f64 + 0.5) * PIECE_WIDTH)
     } else if t.is_finite() {
         let reciprocal = 1.0 / t;
         let square = reciprocal * reciprocal;
@@ -299,13 +314,7 @@ pub fn normal_cdf_and_pdf(x: f64) -> (f64, f64) {
     let density = finish_normal_density(x, parts);
     let magnitude = x.abs();
     if magnitude < CENTRAL_REACH {
-        let square = parts.rounded_square;
-        let mut sum = CENTRAL[CENTRAL_DEGREE];
-        for &coefficient in CENTRAL[1..CENTRAL_DEGREE].iter().rev() {
-            sum = sum * square + coefficient;
-        }
-        let polynomial = CENTRAL[0] + (square * sum + CENTRAL_LOW);
-        return (0.5 + x * polynomial, density);
+        return (0.5 + x * central(parts.rounded_square), density);
     }
     let lower = parts.exponential * scaled_tail(magnitude);
     if parts.head == 0.0 || parts.head.is_nan() {
@@ -315,6 +324,96 @@ pub fn normal_cdf_and_pdf(x: f64) -> (f64, f64) {
     let residual = square_residual(x, parts.rounded_square);
     let lower = lower - 0.5 * residual * lower;
     (if x < 0.0 { lower } else { 1.0 - lower }, density)
+}
+
+/// The `|x|` at which [`near`] gives the words of [`normal_cdf_and_pdf`]: the table's reach, and from
+/// below the `|x|` whose `−x²/2` `libm::exp` treats like any other.
+const NEAR: std::ops::Range<f64> = 1.0 / 8192.0..TABLE_REACH;
+
+/// `(Φ(x), φ(x))` at every point of `x`, the words of [`normal_cdf_and_pdf`] at each.
+///
+/// Within [`NEAR`] the points are taken side by side, in vectors where the CPU has them.
+pub fn normal_cdfs_and_pdfs(x: &[f64], cdfs: &mut [f64], pdfs: &mut [f64]) {
+    assert_eq!([cdfs.len(), pdfs.len()], [x.len(); 2], "one Φ and one φ for each point");
+    near(x, cdfs, pdfs);
+    for ((&x, cdf), pdf) in x.iter().zip(cdfs).zip(pdfs) {
+        if !NEAR.contains(&x.abs()) {
+            (*cdf, *pdf) = normal_cdf_and_pdf(x);
+        }
+    }
+}
+
+/// [`near_one`] at every point, compiled for `fma,avx2` too, which the CPU gets where it has them.
+/// The words are the same either way.
+fn near(x: &[f64], cdfs: &mut [f64], pdfs: &mut [f64]) {
+    #[inline(always)]
+    fn body(x: &[f64], cdfs: &mut [f64], pdfs: &mut [f64]) {
+        for ((&x, cdf), pdf) in x.iter().zip(cdfs).zip(pdfs) {
+            (*cdf, *pdf) = near_one(x);
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "fma,avx2")]
+        fn wide(x: &[f64], cdfs: &mut [f64], pdfs: &mut [f64]) {
+            body(x, cdfs, pdfs)
+        }
+        if std::arch::is_x86_feature_detected!("fma")
+            && std::arch::is_x86_feature_detected!("avx2")
+        {
+            // SAFETY: the two probes are for exactly the features `wide` enables.
+            return unsafe { wide(x, cdfs, pdfs) };
+        }
+    }
+    body(x, cdfs, pdfs)
+}
+
+/// [`normal_cdf_and_pdf`] for `|x|` in [`NEAR`], and any two numbers elsewhere: its operations in its
+/// order, but both branches are computed and one is taken, so that a loop over it becomes vectors.
+#[inline(always)]
+fn near_one(x: f64) -> (f64, f64) {
+    let square = x * x;
+    let exponential = exp_of_negative(-0.5 * square);
+    let residual = square_residual(x, square);
+    let head = INV_SQRT_2PI * exponential;
+    let density = head.mul_add(-0.5 * residual, head);
+    let magnitude = x.abs();
+    let piece = (magnitude * PIECE_SCALE).trunc();
+    let index = (piece + WHOLE).to_bits() as usize % PIECE_COUNT;
+    let lower = exponential * on_piece(index, magnitude - (piece + 0.5) * PIECE_WIDTH);
+    let lower = lower - 0.5 * residual * lower;
+    let outer = if x < 0.0 { lower } else { 1.0 - lower };
+    (if magnitude < CENTRAL_REACH { 0.5 + x * central(square) } else { outer }, density)
+}
+
+/// `2⁵²`: the last bits of `WHOLE + k` are the whole number `k`, for `0 ≤ k < 2⁵²`.
+const WHOLE: f64 = 4_503_599_627_370_496.0;
+
+/// `libm::exp(y)` for `−32 ≤ y ≤ −2⁻²⁷`: its reduction `y = k·ln 2 + r` and its rational function of
+/// `r`, with its constants, but without its branches.
+#[inline(always)]
+fn exp_of_negative(y: f64) -> f64 {
+    /// Where `k` leaves 0: past `½·ln 2` in the high word, which alone decides there.
+    const REDUCED_FROM: f64 = f64::from_bits(0x3fd6_2e43 << 32);
+    const LN_2_HIGH: f64 = f64::from_bits(0x3fe6_2e42_fee0_0000);
+    const LN_2_LOW: f64 = f64::from_bits(0x3dea_39ef_3579_3c76);
+    const P: [f64; 5] = [
+        f64::from_bits(0x3fc5_5555_5555_553e),
+        f64::from_bits(0xbf66_c16c_16be_bd93),
+        f64::from_bits(0x3f11_566a_af25_de2c),
+        f64::from_bits(0xbebb_bd41_c5d2_6bf1),
+        f64::from_bits(0x3e66_3769_72be_a4d0),
+    ];
+    let reduced = (std::f64::consts::LOG2_E * y - 0.5).trunc();
+    let k = if -y < REDUCED_FROM { 0.0 } else { reduced };
+    let high = y - k * LN_2_HIGH;
+    let low = k * LN_2_LOW;
+    let r = high - low;
+    let square = r * r;
+    let series = P[0] + square * (P[1] + square * (P[2] + square * (P[3] + square * P[4])));
+    let c = r - square * series;
+    let unscaled = 1.0 + (r * c / (2.0 - c) - low + high);
+    unscaled * f64::from_bits((k + (WHOLE + 1023.0)).to_bits() << 52)
 }
 
 /// The bounded arithmetic of the certified Taylor models.
@@ -1097,6 +1196,22 @@ mod tests {
         assert_eq!(normal_cdf_and_pdf(0.0).0, 0.5);
         assert_eq!(scaled_tail(f64::INFINITY), 0.0);
         assert!(scaled_tail(f64::NAN).is_nan());
+    }
+
+    #[test]
+    fn many_points_at_once_give_the_words_of_each_alone() {
+        let ends = (0..=2 * PIECE_COUNT as u32).map(|k| 0.25 * f64::from(k)).chain([NEAR.start]);
+        // Where `−t²/2` is half-way between two multiples of `ln 2`.
+        let half_way = (0..50).map(|k| (f64::from(2 * k + 1) * std::f64::consts::LN_2).sqrt());
+        let around = ends.chain(half_way).flat_map(|t| [t.next_down(), t, t.next_up()]);
+        let grid = (0..=40_000).map(|k| 1.0e-3 * f64::from(k));
+        let x: Vec<f64> = grid.chain(around).chain([f64::INFINITY]).flat_map(|t| [t, -t]).collect();
+        let (mut cdfs, mut pdfs) = (vec![0.0; x.len()], vec![0.0; x.len()]);
+        normal_cdfs_and_pdfs(&x, &mut cdfs, &mut pdfs);
+        for ((&x, &cdf), &pdf) in x.iter().zip(&cdfs).zip(&pdfs) {
+            let alone = normal_cdf_and_pdf(x);
+            assert_eq!([cdf, pdf].map(f64::to_bits), [alone.0, alone.1].map(f64::to_bits), "at {x:e}");
+        }
     }
 
     #[test]

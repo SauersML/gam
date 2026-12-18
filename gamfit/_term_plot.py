@@ -83,10 +83,11 @@ def _band_labels(effect: PartialEffect) -> tuple[str, str]:
 def _draw_curve(effect: PartialEffect, ax: Any) -> None:
     pointwise, simultaneous = _band_labels(effect)
     x = effect.x
-    ax.fill_between(
-        x, effect.simultaneous_lower, effect.simultaneous_upper, color=_SIMULTANEOUS, label=simultaneous
-    )
-    ax.fill_between(x, effect.lower, effect.upper, color=_POINTWISE, label=pointwise)
+    if effect.band_missing is None:
+        ax.fill_between(
+            x, effect.simultaneous_lower, effect.simultaneous_upper, color=_SIMULTANEOUS, label=simultaneous
+        )
+        ax.fill_between(x, effect.lower, effect.upper, color=_POINTWISE, label=pointwise)
     ax.plot(x, effect.fit, color=_LINE, linewidth=2, label="fit")
     ax.axhline(0.0, color="#94a3b8", linestyle="--", linewidth=1)
     ax.set_xlabel(effect.axes[0])
@@ -97,8 +98,7 @@ def _draw_curve(effect: PartialEffect, ax: Any) -> None:
 def _draw_levels(effect: PartialEffect, ax: Any) -> None:
     pointwise, simultaneous = _band_labels(effect)
     positions = np.arange(effect.fit.size)
-    # Under a curved link the fitted value is not the middle of its band.
-    for lower, upper, label, style in (
+    bands = (
         (
             effect.simultaneous_lower,
             effect.simultaneous_upper,
@@ -106,7 +106,9 @@ def _draw_levels(effect: PartialEffect, ax: Any) -> None:
             {"ecolor": _POINTWISE, "elinewidth": 1, "capsize": 6},
         ),
         (effect.lower, effect.upper, pointwise, {"ecolor": _LINE, "elinewidth": 2, "capsize": 3}),
-    ):
+    )
+    # Under a curved link the fitted value is not the middle of its band.
+    for lower, upper, label, style in bands if effect.band_missing is None else ():
         middle, half = 0.5 * (lower + upper), 0.5 * (upper - lower)
         ax.errorbar(positions, middle, yerr=half, fmt="none", label=label, **style)
     ax.plot(positions, effect.fit, "o", color=_LINE, label="fit")
@@ -126,6 +128,8 @@ def _draw_curve_per_level(effect: PartialEffect, ax: Any, numeric: int, factor: 
         x = effect.grid[rows, numeric]
         order = np.argsort(x)
         (line,) = ax.plot(x[order], effect.fit[rows][order], linewidth=2, label=label)
+        if effect.band_missing is not None:
+            continue
         ax.fill_between(
             x[order],
             effect.lower[rows][order],
@@ -135,7 +139,10 @@ def _draw_curve_per_level(effect: PartialEffect, ax: Any, numeric: int, factor: 
         )
     ax.set_xlabel(effect.axes[numeric])
     ax.set_ylabel(effect.contribution)
-    ax.legend(title=f"{effect.axes[factor]} ({_band_labels(effect)[0]})", fontsize="small")
+    title = effect.axes[factor]
+    if effect.band_missing is None:
+        title += f" ({_band_labels(effect)[0]})"
+    ax.legend(title=title, fontsize="small")
 
 
 def _draw_surface(effect: PartialEffect, ax: Any) -> None:
@@ -143,11 +150,12 @@ def _draw_surface(effect: PartialEffect, ax: Any) -> None:
     first, second = effect.axis_values
     # surface()[i, j] is at (first[i], second[j]); contourf takes Z[row=y, col=x].
     fit = effect.surface("fit").T
-    se = effect.surface("se").T
     filled = ax.contourf(first, second, fit, levels=12, cmap="RdBu_r")
     ax.figure.colorbar(filled, ax=ax, label=effect.contribution)
-    se_lines = ax.contour(first, second, se, levels=5, colors="k", linewidths=0.8, linestyles="dashed")
-    ax.clabel(se_lines, fontsize="x-small", fmt="se %.2g")
+    if effect.band_missing is None:
+        se = effect.surface("se").T
+        lines = ax.contour(first, second, se, levels=5, colors="k", linewidths=0.8, linestyles="dashed")
+        ax.clabel(lines, fontsize="x-small", fmt="se %.2g")
     ax.set_xlabel(effect.axes[0])
     ax.set_ylabel(effect.axes[1])
 

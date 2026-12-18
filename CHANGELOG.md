@@ -1,5 +1,19 @@
 ## Unreleased
 
+- **A term's curve is given where its band can't be.** With very few events the data can say too little for the
+  mean of the posterior, which a band lies around. `partial_dependence()`, `plot_terms()`,
+  `difference_smooth()` and `gam partial-effect` then give the curve alone. The standard errors and the bands
+  are `NaN`, empty in a CSV file and `null` in JSON. A warning and `PartialEffect.band_missing` give the reason.
+- **A Duchon smooth no longer shrinks its own plane.** Its bending penalty also charged the slopes of the plane,
+  with 1.5e-8 of the curvature's size. That is nothing in most fits. Where the smoothing is very strong, as for
+  data that lie on a plane, it pulled the plane towards a constant. The criterion left it out and its slope in the
+  length scale did not, so the search for a length scale could go the wrong way there. The slopes keep the
+  penalty of their own.
+- **The smoothing search without second derivatives takes fewer steps.** Some models give the search for the
+  smoothing parameters only slopes. When a step reached a point where the model couldn't be fitted, that search
+  tried many more steps before it went on; now such a point only shortens the step. One of its tests for
+  convergence compared a value with itself and could end the search while the criterion was still falling. It now
+  compares the new value with the last one.
 - **Smooths that end as straight lines are found in fewer steps.** Where the data want a smoothing parameter to
   be infinite, the search went out by a factor of e per step, up to eight steps in a row, each a fit of the
   model. Once nothing else is left to gain it now goes to the end in one step. A
@@ -84,6 +98,10 @@
   score. Predictions, their errors, leave-one-out results and the conditional residual of such models change.
   The saved file now carries the first columns as well, so models saved before have to be fitted again. Fits
   without such a search predict as before.
+- **A survival marginal slope whose length scale is searched can be saved.** When the score depends on the
+  covariates and the main formula has a smooth without `length_scale=`, saving was refused, because the saved
+  model could not rebuild the columns its score was standardised on. It now carries them, as the yes/no model
+  does. Survival models saved before have to be fitted again; their predictions stay the same.
 - **A marginal slope with residual columns no longer promises a second derivative it lacks.** Under the
   Jeffreys prior its search was told that the criterion has an exact Hessian, and each point that asked
   for one was refused. The search now runs on the exact gradient there.

@@ -5,7 +5,7 @@ use crate::predict::InferenceCovarianceMode;
 use crate::predict::linalg::PredictionCovarianceBackend;
 use gam_linalg::matrix::SymmetricMatrix;
 use gam_problem::EstimationError;
-use gam_solve::model_types::{CovarianceDeclined, UnifiedFitResult};
+use gam_solve::model_types::{CovarianceDeclined, PosteriorCenter, UnifiedFitResult};
 use ndarray::{Array1, Array2, ArrayView2, s};
 use std::ops::Range;
 
@@ -193,11 +193,22 @@ pub fn reported_covariance<'a>(
     ))
 }
 
+/// Why a curve of `fit` has no band, `None` where it has one: the data say too little for the mean
+/// of the posterior that the band would lie around. The curve itself needs no posterior.
+pub(crate) fn band_missing(fit: &UnifiedFitResult) -> Option<String> {
+    let reason = match &fit.artifacts.posterior_center {
+        PosteriorCenter::NotFound(reason) => reason.clone(),
+        PosteriorCenter::AtCoefficients | PosteriorCenter::Shifted { .. } => {
+            fit.posterior_moment_decline()?.summary()
+        }
+    };
+    Some(format!("the curve has no standard errors and no band: {reason}"))
+}
+
 /// The normal law of a fit's coefficients behind every band whose covariance the caller does not
 /// name. Under a curved link neither moment is that of the mode.
 pub(crate) struct PublishedPosterior<'a> {
     pub center: Array1<f64>,
-    pub source: InferenceCovarianceMode,
     covariance: PredictionCovarianceBackend<'a>,
 }
 
@@ -209,7 +220,7 @@ impl<'a> PublishedPosterior<'a> {
         };
         let source = fit.published_covariance_mode();
         let covariance = reported_covariance(fit, center.len(), source, label)?;
-        Ok(Self { center, source, covariance })
+        Ok(Self { center, covariance })
     }
 
     /// The covariance of the coefficients `block`.

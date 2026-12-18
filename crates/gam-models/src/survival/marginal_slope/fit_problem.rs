@@ -382,6 +382,7 @@ impl ExtraBlocks {
 pub(super) struct SurvivalFitProblem {
     /// The caller's spec with the scores on the fit's axis and every offset composed.
     pub(super) spec: SurvivalMarginalSlopeTermSpec,
+    /// What rebuilds `marginal_design`, on which the law of the scores is conditioned.
     pub(super) marginal_spec: TermCollectionSpec,
     pub(super) marginal_design: TermCollectionDesign,
     pub(super) slope_spec: TermCollectionSpec,

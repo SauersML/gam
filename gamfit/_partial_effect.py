@@ -73,6 +73,10 @@ class PartialEffect:
         calibrated from :attr:`simulations` posterior draws (seed :attr:`seed`);
         the draw count holds the Monte-Carlo error of the attained coverage to
         a fixed fraction of its miss rate.
+    band_missing:
+        ``None``, or why the curve stands alone: the data say too little for the mean
+        of the posterior that a band would lie around. The standard errors, both bands
+        and the critical values are ``NaN`` then.
     scale, quantity, contribution, held:
         Always ``"linear_predictor"``; ``"term_contribution"`` or
         ``"coefficient_function"`` for a numeric ``by=`` smooth; how the curve
@@ -97,6 +101,7 @@ class PartialEffect:
     simulations: int
     seed: int
     covariance_source: str
+    band_missing: str | None
     scale: str
     quantity: str
     contribution: str
@@ -108,6 +113,8 @@ class PartialEffect:
         fields: dict[str, Any] = {
             name: np.array(record[name], dtype=float) for name in ("grid", *_SERIES)
         }
+        for name in ("pointwise_critical", "simultaneous_critical"):
+            fields[name] = np.nan if record[name] is None else record[name]
         fields["axes"] = tuple(record["axes"])
         fields["axis_values"] = None if swept is None else tuple(map(np.array, swept))
         fields["axis_levels"] = tuple(

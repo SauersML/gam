@@ -2022,26 +2022,12 @@ pub fn spatial_term_uses_per_axis_psi(resolvedspec: &TermCollectionSpec, term_id
     if eta.len() != d {
         return false;
     }
-    // gam#2735 — a hybrid Duchon's per-axis η IS a REML coordinate wherever its
-    // per-axis ψ derivative surface is complete.
-    //
-    // It used to be excluded outright, on the reading that "η is a FIXED,
-    // geometry-derived basis parameter … standardize the geometry, then learn
-    // the smoothness". That reading is right about the SEED and wrong about the
-    // estimand: `initial_aniso_contrasts` reads the per-axis spread of the KNOT
-    // CLOUD, which is a property of where the inputs are and carries no
-    // information about which axis the RESPONSE varies along. On a design whose
-    // inputs are isotropic and whose signal is not — `large_scale_reml_stress`
-    // draws `X ~ N(0, I)` and puts its entire non-linear content on one axis —
-    // the seeded contrasts are sampling noise, and freezing them there costs
-    // 1795 nats of criterion and 3.6x of held-out reconstruction error against
-    // the η the criterion itself prefers. The contrasts are identifiable (they
-    // change the kernel's shape, not merely its scale), so REML can and should
-    // estimate them, exactly as it already does for the anisotropic Matérn.
-    //
-    // The capability predicate — not this site — decides which specs qualify;
-    // anything it declines stays on its single isotropic ψ axis, bit-identically
-    // to before.
+    // The contrasts of a hybrid Duchon smooth are searched, as those of a Matérn smooth are
+    // (gam#2735). `initial_aniso_contrasts` reads them off the spread of the knots, which says
+    // where the inputs are and nothing about the axis along which the response varies. With
+    // `X ~ N(0, I)` and all of the signal on one axis the start is sampling noise. Held there, the
+    // criterion was 1795 worse than at its best contrasts, and the error on new rows 3.6 times as
+    // large.
     let Some(term) = resolvedspec.smooth_terms.get(term_idx) else {
         return false;
     };

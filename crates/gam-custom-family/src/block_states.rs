@@ -86,51 +86,64 @@ pub(crate) fn collect_block_linear_constraints<F: CustomFamily + ?Sized>(
     Ok(constraints)
 }
 
-/// Refuse an update of the family ([`CustomFamily::post_update_block_beta`]) that moves what the
-/// block's constraint rows read.
+/// Every inequality row of the family over all coefficients: the rows of each block in turn, then
+/// those that read several blocks ([`CustomFamily::joint_linear_constraints`]).
+pub(crate) fn joint_constraint_set<F: CustomFamily + ?Sized>(
+    family: &F,
+    states: &[ParameterBlockState],
+    specs: &[ParameterBlockSpec],
+) -> Result<Option<ConstraintSet>, CustomFamilyError> {
+    let ranges = block_param_ranges(specs);
+    let total = ranges.last().map_or(0, |(_, end)| *end);
+    let blocks = collect_block_linear_constraints(family, states, specs)?;
+    let of_blocks = assemble_joint_linear_constraints(&blocks, &ranges, total)?;
+    let Some(joint) = family.joint_linear_constraints(states, specs)? else {
+        return Ok(of_blocks);
+    };
+    if joint.a.dim() != (joint.b.len(), total) {
+        return Err(CustomFamilyError::DimensionMismatch {
+            reason: format!(
+                "joint linear constraints of shape {:?} with {} bounds for {total} coefficients",
+                joint.a.dim(),
+                joint.b.len(),
+            ),
+        });
+    }
+    let Some(of_blocks) = of_blocks else {
+        return Ok(Some(ConstraintSet::Dense(joint)));
+    };
+    let of_blocks = of_blocks.to_dense()?;
+    Ok(Some(ConstraintSet::Dense(LinearInequalityConstraints {
+        a: ndarray::concatenate![ndarray::Axis(0), of_blocks.a, joint.a],
+        b: ndarray::concatenate![ndarray::Axis(0), of_blocks.b, joint.b],
+    })))
+}
+
+/// Refuse a `change` by the family ([`CustomFamily::post_update_block_beta`]) that moves what a
+/// constraint row reads. `largest` is the largest coefficient of the blocks it changed.
 ///
 /// Such a repair hides a constraint from the solve, which takes its step under the rows of
 /// [`CustomFamily::block_linear_constraints`]. The solve holds a binding row only up to its own
 /// feasibility tolerance, so a change within it repairs nothing. A coefficient that no row reads is
 /// the family's to choose, as in a block without rows.
 pub(crate) fn reject_constrained_post_update_repair(
-    block_idx: usize,
-    spec: &ParameterBlockSpec,
-    raw_beta: &Array1<f64>,
-    updated_beta: &Array1<f64>,
-    constraints: Option<&ConstraintSet>,
+    constraints: &ConstraintSet,
+    change: &Array1<f64>,
+    largest: f64,
 ) -> Result<(), CustomFamilyError> {
-    let Some(constraints) = constraints else {
-        return Ok(());
-    };
-    let widths = [raw_beta.len(), updated_beta.len(), constraints.ncols()];
-    if widths.iter().any(|&width| width != widths[0]) {
-        return Err(CustomFamilyError::DimensionMismatch {
-            reason: format!(
-                "constrained block '{}' (idx {block_idx}): the step, the family's update and the \
-                 constraint rows have {widths:?} coefficients",
-                spec.name,
-            ),
-        });
-    }
-    if raw_beta == updated_beta {
-        return Ok(());
-    }
-    let moved = constraints.values((updated_beta - raw_beta).view())?;
-    let worst = moved
+    let worst = constraints
+        .values(change.view())?
         .iter()
         .zip(&constraints.all_row_norms())
         .filter(|(_, norm)| **norm > 0.0)
         .fold(0.0_f64, |worst, (moved, norm)| worst.max(moved.abs() / norm));
-    let largest = raw_beta.iter().chain(updated_beta).fold(0.0_f64, |top, v| top.max(v.abs()));
     let tolerance = gam_solve::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL * (1.0 + largest);
     if worst > tolerance {
         return Err(CustomFamilyError::ConstraintViolation {
             reason: format!(
-                "the family's update of constrained block '{}' (idx {block_idx}) moves a \
-                 constraint row by {worst:.3e}, more than {tolerance:.3e}: a constraint belongs \
-                 in block_linear_constraints, where the step is solved under it",
-                spec.name,
+                "the family's update of a step moves a constraint row by {worst:.3e}, more than \
+                 {tolerance:.3e}: a constraint belongs in block_linear_constraints, where the step \
+                 is solved under it"
             ),
         });
     }
@@ -279,19 +292,17 @@ pub(crate) fn check_linear_feasibility(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gam_problem::test_support::spec_from_dense;
     use ndarray::array;
 
     /// A row on the first coefficient: the family may still choose the second, as the bounded
     /// coefficient does whose logit has left the range that its interval map can tell apart.
     #[test]
     fn a_family_may_update_what_no_row_reads() {
-        let spec = spec_from_dense("mixed", array![[1.0, 1.0]]);
         let rows = LinearInequalityConstraints { a: array![[2.0, 0.0]], b: array![0.0] };
         let rows = ConstraintSet::Dense(rows);
         let raw = array![0.5, 40.0];
         let check = |updated: Array1<f64>| {
-            reject_constrained_post_update_repair(0, &spec, &raw, &updated, Some(&rows))
+            reject_constrained_post_update_repair(&rows, &(updated - &raw), 40.0)
         };
         assert!(check(raw.clone()).is_ok());
         assert!(check(array![0.5, 36.7]).is_ok(), "no row reads the second coefficient");

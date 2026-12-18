@@ -1838,7 +1838,7 @@ fn col_minmax_refuses_a_constant_column_and_keeps_a_tiny_real_range_2469() {
 
 /// #2469: how many directions a penalty has is decided in one place, the spectrum's rounding band.
 /// - Every smooth reports that rank, less the null directions it declares on top (a cyclic
-///   harmonic, the `√ε` ridge of a Duchon smooth). The measured null space lies in the declared.
+///   harmonic). The measured null space lies in the declared.
 /// - The mass factor of a Matérn smooth resolves every mode at a short and at a long range; the
 ///   Gram of the factor has lost some at a long one.
 /// - An eigenvalue below the retired cutoff `dim·1e-10·λmax` is kept.
