@@ -845,6 +845,13 @@ impl std::fmt::Debug for DriftDerivResult {
 }
 
 impl DriftDerivResult {
+    pub fn into_dense(self) -> Array2<f64> {
+        match self {
+            Self::Dense(matrix) => matrix,
+            Self::Operator(operator) => operator.to_dense(),
+        }
+    }
+
     pub fn into_operator(self) -> Arc<dyn HyperOperator> {
         match self {
             Self::Dense(matrix) => Arc::new(DenseMatrixHyperOperator { matrix }),

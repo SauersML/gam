@@ -2570,6 +2570,9 @@ mod jet_tower_oracle_tests {
     /// per outcome branch, each a `faster` contract on the shared
     /// [`SpeedGate`], which is what the release lane derives and fails
     /// closed on.
+    ///
+    /// Last timed 2026-12-18 on a Xeon 6975P-C, ns per 64 rows, shipped / by hand: `y = 1`
+    /// 2676 / 2825, `y = 0` 2676 / 2870.
     #[test]
     fn release_measure_rigid_bernoulli_vgh_vs_hand_chain_932() {
         use gam_math::paired_timing::{SpeedGate, batched, paired_interleaved};
@@ -2583,12 +2586,6 @@ mod jet_tower_oracle_tests {
         ];
         let probit_scale = 0.8;
 
-        // Repetitions x iterations, not rounds x iterations: the arms are timed
-        // adjacent within each repetition and in a randomised order, so drift
-        // slower than one repetition divides out of that repetition's ratio.
-        // The local `best_ns` this replaces timed each arm to completion in a
-        // fixed order and took a minimum, which is the shape that cannot
-        // separate a real margin from a systematic first-versus-second offset.
         // One arm call evaluates ROWS rows: a single row is ~90 ns, of the same
         // order as a closure call, and the harness must not be what is measured.
         const ROWS: usize = 64;

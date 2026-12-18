@@ -804,15 +804,8 @@ pub(crate) struct EvalShared {
     /// carrier. `obtain_eval_bundle` serves only `Observed` bundles; the pure-ρ
     /// outer criterion accepts either.
     pub(crate) rows: BundleRows,
-    /// The routing verdict this bundle was built under, carried WITH the
-    /// quantities it was decided from (#2465 instance 4). The bundle used to
-    /// hold the bare `RemlGeometry` label, so every consumer that reported
-    /// `backend {:?}` reported a two-valued enum and nothing that could
-    /// falsify it: `select_reml_geometry` measures a penalized-Hessian
-    /// density against `SPARSE_HESSIAN_MAX_DENSITY` on one of its routes
-    /// and never measures it on the others, and the label is identical
-    /// across all of them. Storing the decision rather than its outcome makes a
-    /// bundle unrepresentable without the basis for its own label.
+    /// The route this bundle was built on, with what decided it: the name alone does not say
+    /// whether a density was measured (#2465).
     pub(crate) geometry: SparseRemlDecision,
     /// The exact H_total matrix used for LAML cost computation.
     /// For Firth: effective Hessian minus hphi.
@@ -824,73 +817,44 @@ pub(crate) struct EvalShared {
     pub(crate) firth_dense_operator: Option<Arc<FirthDenseOperator>>,
     /// The curvature the criterion prices instead of the observed one, for a link with a shape.
     pub(crate) expected_curvature: Option<Arc<expected_curvature::ExpectedCurvature>>,
-    /// The ONE original-frame penalty pseudo-logdet factorization for this
-    /// evaluation point (#931 atom discipline). `log|Σ λ_k S_k|₊`'s VALUE,
-    /// ρ-derivatives, τ/ψ components, and ρ×τ cross blocks are all
-    /// contractions of this single eigendecomposition; the ρ-side criterion
-    /// assembly (`dense_penalty_logdet_derivs`, the sparse det2 path) and the
-    /// original-basis hyper-coordinate builders share it through
-    /// [`EvalShared::penalty_pseudologdet_original`]. Building a second
-    /// factorization of the same Sλ for the same evaluation point is the
-    /// objective↔gradient desync surface (#748/#752/#901) this cell removes:
-    /// the ridge and positive-eigenspace threshold are decided exactly once.
-    /// (The transformed-frame pair-callback path builds its own object — it
-    /// factorizes the canonical-TRANSFORMED, possibly constraint-projected
-    /// penalties, a genuinely different matrix, not a duplicate of this one.)
+    /// The one factorization of `Σ λ_k S_k` in the original basis at this point
+    /// ([`EvalShared::penalty_pseudologdet_original`]). The value of `log|Σ λ_k S_k|₊`, its
+    /// derivatives in ρ, τ and ψ and the mixed ones all come from it, so that its ridge and its
+    /// range are decided once. With two of them the gradient was not that of the value (#748, #752,
+    /// #901).
+    ///
+    /// The transformed frame factorizes other penalties, which the constraints may have projected,
+    /// and has its own.
     pub(crate) penalty_pseudologdet: std::sync::OnceLock<Arc<penalty_logdet::PenaltyPseudologdet>>,
     /// The factorization the dense criterion is priced on where the inner solve has none
     /// ([`RemlState::penalized_root`]).
     pub(crate) penalized_root: std::sync::OnceLock<Arc<penalized_root::PenalizedRoot>>,
     /// Its eigenpairs ([`RemlState::dense_rank_decision`]).
     pub(crate) criterion_rank_decision: std::sync::OnceLock<Arc<CriterionRankDecision>>,
-    /// The penalty components the criterion APPLIES, `S̃_k = Π S_k Π`, in the
-    /// ORIGINAL coefficient frame (#2454).
+    /// The penalties the criterion applies, `S̃_k = Π S_k Π`, in the original basis (#2454).
     ///
-    /// `RemlState::canonical_penalties` are the penalties as the term layer
-    /// built them. The penalty the model is actually fitted under is the
-    /// reparameterization's split-projected `S̃(λ) = Π(Σ_k λ_k S_k)Π`: that is
-    /// what the inner solve minimizes, what `H` contains, and what the reported
-    /// penalty energy `‖Eβ̂‖²` measures. `log|S|₊`, its rank, its ρ- and
-    /// ψ-derivatives, and the `M_p` that sets the REML denominator must all be
-    /// taken on THAT penalty, or the two halves of the LAML ratio saturate at
-    /// different rates and the criterion acquires an asymptotic ρ-slope of
-    /// `½(rank(S̃) − rank(S))` — unbounded below, no interior optimum.
+    /// `RemlState::canonical_penalties` are those the terms built. The fit is made under
+    /// `S̃(λ) = Π(Σ_k λ_k S_k)Π`: the inner solve minimizes with it, `H` contains it and the
+    /// reported energy `‖Eβ̂‖²` measures it. So `log|S|₊`, its rank, its derivatives and the `M_p`
+    /// of the denominator have to be those of `S̃`. Otherwise the criterion has a slope of
+    /// `½(rank(S̃) − rank(S))` for large ρ, and no optimum.
     ///
-    /// `Π` is λ-invariant (it comes from the balanced penalty, not the weighted
-    /// one), so this set is a function of the inner solve's reparameterization
-    /// alone and is computed once per bundle. It is the same `Arc` as the input
-    /// when the split declares nothing null or the projection falls below the
-    /// roots' own representation noise, which is the ordinary case.
+    /// `Π` does not depend on λ, so this is computed once per bundle. In an ordinary fit it is the
+    /// list of the terms itself.
     pub(crate) applied_canonical_penalties:
         std::sync::OnceLock<Arc<Vec<gam_terms::construction::CanonicalPenalty>>>,
-    /// Per-evaluation-point cache of the canonical penalty score vectors
-    /// `S_k β̂` evaluated at this bundle's inner mode `β̂ =
-    /// pirls_result.beta_transformed` (unscaled by λ_k). These depend ONLY
-    /// on the inner solution carried by this bundle and the `RemlState`'s
-    /// fixed `canonical_penalties` — never on which ρ-coordinate or eval
-    /// mode the assembly is running — so they are computed exactly once per
-    /// inner solution and shared by every assemble call that reuses the
-    /// bundle (cost + gradient evaluations at the same ρ, synthetic-ext
-    /// value probes). Exact hoist, not an approximation: every consumer sees
-    /// literally the same vectors it previously recomputed. Initialized via
-    /// plain ndarray matvecs (no rayon inside the `OnceLock` closure — the
-    /// `get_or_init`+`into_par_iter` deadlock trap does not apply).
+    /// `S_k β̂` at this bundle's mode, without the factor `λ_k`. They depend on the mode and the
+    /// penalties alone, and every assembly on this bundle shares them. No rayon in the cell's
+    /// closure: workers waiting for the cell could not run it.
     pub(crate) penalty_scores_at_mode: std::sync::OnceLock<Arc<Vec<Array1<f64>>>>,
 }
 
-/// The penalty components the criterion APPLIES, `S̃_k = Π S_k Π`, for an inner
-/// solve that ran under `reparam` (#2454).
+/// [`EvalShared::applied_canonical_penalties`] of an inner solve under `reparam` (#2454). A
+/// function of its own, because the sparse route needs it before its bundle exists; it puts the
+/// same object into the bundle afterwards.
 ///
-/// A free function rather than a method, because the sparse-exact lane has to
-/// build this BEFORE its `EvalShared` exists — and building it twice from two
-/// places is exactly the split this whole issue is about. `EvalShared` caches
-/// the result of this call; the sparse builder seeds that cache with the same
-/// object it used itself.
-///
-/// The identity `Arc` comes back whenever the split declares nothing null, the
-/// penalty list is empty, or every projection falls below the roots' own
-/// representation noise — so the ordinary fit allocates nothing and keeps each
-/// penalty's `op` handle, block chart and cached spectrum.
+/// The list itself comes back where the split declares nothing null or no projection exceeds the
+/// noise of its root, so that each penalty keeps its operator, blocks and spectrum.
 pub(crate) fn applied_canonical_penalties_for(
     reparam: &gam_terms::construction::ReparamResult,
     canonical_penalties: &Arc<Vec<gam_terms::construction::CanonicalPenalty>>,
@@ -941,27 +905,7 @@ impl EvalShared {
         }
     }
 
-    /// Lazily build — once per evaluation point — the original-frame
-    /// [`PenaltyPseudologdet`](penalty_logdet::PenaltyPseudologdet) of
-    /// `Σ λ_k S_k` and hand every caller the SAME factorization.
-    ///
-    /// This is the #931 port of the penalty-logdet term: value, ρ-first /
-    /// ρ-second derivatives, τ-gradient components, τ×τ and ρ×τ Hessian
-    /// blocks are all projections of one eigendecomposition, so no pair of
-    /// consumers can disagree about the positive-eigenspace threshold.
-    ///
-    /// `lambdas` must be the λ = exp(ρ) vector of this bundle's evaluation
-    /// point and `p` the original-basis coefficient dimension; on a cache
-    /// hit both are checked against the stored object where representable.
-    /// The penalty components the criterion APPLIES, `S̃_k = Π S_k Π`, in the
-    /// ORIGINAL frame — see [`EvalShared::applied_canonical_penalties`] the
-    /// field for why every criterion consumer must read these rather than the
-    /// term layer's raw blocks (#2454).
-    ///
-    /// Computed once per bundle and shared. Returns the SAME `Arc` as the input
-    /// whenever the split declares nothing null or the projection falls below
-    /// the roots' own representation noise, so the ordinary path allocates
-    /// nothing and keeps every penalty's `op` handle and block chart.
+    /// The field of this name, computed at the first call.
     pub(crate) fn applied_canonical_penalties(
         &self,
         canonical_penalties: &Arc<Vec<gam_terms::construction::CanonicalPenalty>>,
@@ -988,10 +932,12 @@ impl EvalShared {
         }
     }
 
+    /// The [`PenaltyPseudologdet`](penalty_logdet::PenaltyPseudologdet) of `Σ λ_k S_k` in the
+    /// original basis, built at the first call and then shared.
     ///
-    /// `spectra` must be the state's [`RemlState::penalty_unit_spectra`]; it
-    /// serves the factorization whenever the applied penalties are the
-    /// canonical list itself, which is the ordinary path.
+    /// `lambdas` is `exp(ρ)` at this bundle's point and `p` the number of coefficients. `spectra`
+    /// is the state's [`RemlState::penalty_unit_spectra`], which serves wherever the applied
+    /// penalties are the canonical list itself.
     pub(crate) fn penalty_pseudologdet_original(
         &self,
         canonical_penalties: &Arc<Vec<gam_terms::construction::CanonicalPenalty>>,
@@ -1042,14 +988,8 @@ impl PenalizedGeometry for EvalShared {
 }
 
 impl SparseRemlDecision {
-    /// One-line rendering of the quantities this routing verdict was decided
-    /// from, for emission beside the `backend=`/`geometry=` label itself
-    /// (#2465). `nnz_x`/`nnz_h_est`/`density_h_est` read `na` on the routes
-    /// that decide before the corresponding structure is measured — that
-    /// absence is itself the basis, and it is what tells
-    /// `penalized_hessian_too_dense` (a density genuinely measured above the
-    /// threshold) apart from `design_not_sparse` and its four siblings, which
-    /// never measure one.
+    /// What decided the route, for the log beside its name (#2465). `na` stands for what this route
+    /// never measured, which tells a density above the threshold from the reasons that need none.
     pub(crate) fn basis(&self) -> String {
         format!(
             "reason={} p={} nnz_x={} nnz_h_est={} density_h_est={} threshold={:.4}",
@@ -1069,17 +1009,11 @@ impl SparseRemlDecision {
     }
 }
 
-/// LRU cache keyed by sanitized ρ vectors that holds compacted PIRLS results
-/// for warm-starting outer line searches and revisited evaluations.
+/// The inner solves of a fit by their ρ, compacted, for a line search that comes back and for a
+/// gradient after a value.
 ///
-/// Eviction is byte-budgeted rather than entry-count-budgeted: each entry
-/// records its own estimated footprint (the surviving n-length vectors plus
-/// the two p×p Hessians plus per-entry overhead) and the cache evicts in
-/// LRU order until the running total fits under the budget. The newest entry
-/// is always kept, alone if it alone exceeds the budget, so the next
-/// evaluation at its ρ (a gradient after a value) reuses the solve: the cache
-/// holds at most the larger of its budget and one solve, which the evaluation
-/// that produced it held anyway.
+/// Its bound is in bytes: the oldest entries go until the rest fits. The newest one always stays,
+/// also where it alone exceeds the bound, since the evaluation that made it held it anyway.
 pub(crate) struct PirlsLruCache {
     // Stored tuple: (compacted result, last-touched clock, estimated bytes).
     pub(crate) map: HashMap<Vec<u64>, (Arc<PirlsResult>, u64, usize)>,
@@ -1106,9 +1040,8 @@ pub(crate) struct PirlsLruCache {
 /// for the scalars), never hashed, so two equal identities are the same problem.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct InnerProblemIdentity {
-    /// The frozen λ-search nuisance scalars (negative-binomial θ, Tweedie φ,
-    /// Gamma shape, Beta precision, dispersion), as bits; zero is "not frozen".
-    pub(crate) frozen_scales: [u64; 5],
+    /// [`RemlState::frozen_scale`], as bits.
+    pub(crate) frozen_scale: u64,
     pub(crate) mixture_link: Option<gam_problem::MixtureLinkState>,
     pub(crate) beta_logistic: Option<BetaLogisticState>,
     /// Student-t `(σ, ν)` as bits, for a Student-t likelihood.
@@ -1216,14 +1149,9 @@ impl PirlsLruCache {
                 .is_some_and(|solved| solved == problem)
     }
 
-    /// Drop every entry but the seed-independent solves of `problem` (#4595).
-    ///
-    /// An outer restart forgets the search path so that nothing it evaluates
-    /// depends on where an earlier search walked. A warm-started entry does:
-    /// its β came from that walk. A seed-independent solve of the current
-    /// problem does not: it is exactly what the restart's own cold solve at
-    /// that key computes, so keeping it replays the same computation instead
-    /// of repeating it.
+    /// Drop every entry but the seed-independent solves of `problem` (#4595). A restart must not
+    /// depend on where an earlier search walked, as a warm-started entry does. A seed-independent
+    /// one is what the restart would compute again.
     pub(crate) fn retain_seed_independent(&mut self, problem: &InnerProblemIdentity) {
         let seed_independent = &self.seed_independent;
         let mut freed = 0usize;
@@ -1304,20 +1232,13 @@ impl PenaltySubspaceCacheKey {
     }
 }
 
-/// Byte budget of one fit's PIRLS result cache.
+/// The bound of a fit's cache of inner solves, in bytes: the size of its dense design, or the
+/// newest solve where that is larger ([`PirlsLruCache::insert_with_provenance`]). A hit saves a
+/// solve, which costs passes over the design. A fixed bound of 128 MiB held 133 MB beside a design
+/// of 8.8 MB.
 ///
-/// A cache hit saves one P-IRLS solve, and a solve costs passes over the
-/// design, so the memo may hold as many bytes as the dense design it
-/// memoizes and no more: at any `n` and any number of outer evaluations it is
-/// one further design-sized store, or the newest solve alone where one solve
-/// outgrows the design (see [`PirlsLruCache::insert_with_provenance`]). The
-/// host bound is the governor's stationary per-operation ceiling rather than
-/// live availability, so which evaluations hit the cache never depends on
-/// what else the machine is doing (SPEC-20).
-///
-/// A fixed budget was pyGAM audit speed F11: 128 MiB regardless of the
-/// design, so a Poisson fit at n = 1e5 with an 8.8 MB design pinned 133 MB of
-/// cached solves.
+/// The machine enters by the governor's fixed ceiling and not by what is free now, so that hits do
+/// not depend on what else is running (SPEC-20).
 pub(crate) fn pirls_cache_byte_budget(x: &DesignMatrix) -> usize {
     let host_ceiling =
         gam_runtime::resource::MemoryGovernor::global().single_materialization_cap_bytes();
@@ -1325,21 +1246,19 @@ pub(crate) fn pirls_cache_byte_budget(x: &DesignMatrix) -> usize {
         .map_or(host_ceiling, |design_bytes| design_bytes.min(host_ceiling))
 }
 
-/// Estimate the in-cache footprint of a (compacted) PIRLS result.
+/// The bytes a compacted solve holds in the cache, all that `compact_for_reml_cache` keeps and the
+/// entry alone owns:
+/// - six arrays over the rows (final_eta, solveweights, solveworking_response, solvemu,
+///   solve_c_array, solve_d_array);
+/// - the coefficients, the penalized gradient, the Jeffreys row score and any transformed
+///   inequality constraints;
+/// - the two p×p Hessians, dense or sparse;
+/// - of the `ReparamResult`: `s_transformed`, `qs`, `e_transformed` and `u_truncated`, but not the
+///   penalties, which all evaluations share;
+/// - the factored root of a dense Gaussian fit.
 ///
-/// Mirrors what `compact_for_reml_cache` keeps:
-/// * six surviving n-length f64 arrays (final_eta, solveweights,
-///   solveworking_response, solvemu, solve_c_array, solve_d_array);
-/// * the p-length coefficient vector;
-/// * the two p×p Hessians (dense or CSC sparse);
-/// * the `ReparamResult` payload `s_transformed`, `qs`, `e_transformed` and
-///   `u_truncated`, but not its penalties, which all evaluations share;
-/// * the p-length penalized gradient, the Jeffreys row score and any
-///   transformed inequality constraints;
-/// * the factored root of a dense Gaussian fit.
-/// A small constant overhead absorbs scalar fields, enum discriminants, and
-/// the HashMap entry. Every array the entry alone owns is counted: an
-/// entry that under-reports lets the cache hold many times its byte budget.
+/// A constant stands for the scalars and the map's entry. An array left out here lets the cache
+/// hold many times its bound.
 pub(crate) fn pirls_result_cache_bytes(result: &PirlsResult) -> usize {
     use std::mem::size_of;
     let n_array_elems = result.final_eta.len()
@@ -1386,27 +1305,13 @@ pub(crate) fn symmetric_matrix_cache_bytes(m: &gam_linalg::matrix::SymmetricMatr
     }
 }
 
-/// Capacity (number of distinct rho-points) of the outer-eval reuse LRU.
-///
-/// Sized to comfortably span a binomial seed grid's local revisit window
-/// (baseline + isotropic shifts + per-axis refinements) plus a few
-/// line-search trial points without unbounded growth. Each slot holds one
-/// `OuterEval` (a scalar cost, a length-k gradient, an optional inner-beta
-/// hint, and a usually-`Unavailable` Hessian), so the footprint is tiny.
+/// How many outer evaluations are kept: the seeds around a start and a few trials of a line search.
+/// One is small, a value, a gradient and at most a hint and a Hessian over ρ.
 pub(crate) const OUTER_EVAL_LRU_CAPACITY: usize = 8;
 
-/// Bounded least-recently-used cache of converged outer REML evaluations,
-/// keyed by sanitized rho-bits plus the active inner-solve caps.
-///
-/// CORRECTNESS: the key starts with `Vec<u64>` of `f64::to_bits` (with ±0
-/// canonicalized) and appends the outer P-IRLS cap. Every
-/// other input to `OuterEval` — design matrix, prior weights, offset, penalty
-/// structure, link state, Firth/Jeffreys configuration, and the
-/// rho-prior — is immutable for the lifetime of the state that owns the cache.
-/// Inner fidelity is not immutable: the search-time cap deliberately changes it.
-/// Including that cap prevents a full-fidelity terminal request from
-/// replaying a coarse search entry at the same rho. Distinct rho/fidelity
-/// states never alias because lookups compare the full key vector.
+/// The last outer evaluations, by the bits of their ρ (±0 as one), compared in full. Whatever else
+/// an evaluation depends on is fixed for the life of the state, or clears this when it changes:
+/// design, penalties, link, likelihood parameters.
 pub(crate) struct OuterEvalLru {
     capacity: usize,
     /// Front = least-recently-used, back = most-recently-used. Each entry
@@ -1432,10 +1337,8 @@ impl OuterEvalLru {
         }
     }
 
-    /// Returns a clone of the eval stored under `key`, with the certificate
-    /// evidence stored beside it (`None` when its evaluation ran with the capture
-    /// disarmed), promoting it to most-recently-used. A miss returns `None` so
-    /// the caller recomputes — never a stale value from a different key.
+    /// The evaluation stored under `key` with its certificate's evidence, which is `None` if none
+    /// was recorded, and marks it as used last.
     pub(crate) fn get_with_evidence(
         &mut self,
         key: &[u64],
@@ -1450,10 +1353,8 @@ impl OuterEvalLru {
         Some(hit)
     }
 
-    /// Inserts (or refreshes) the eval for `key`, with the certificate evidence
-    /// the evaluation published, as most-recently-used, recording it as built
-    /// on a seed-independent solve of `seed_independent_problem` when it is,
-    /// and evicting the least-recently-used entry once capacity is exceeded.
+    /// Stores an evaluation as used last, with the evidence it published and, if it was built on
+    /// one, its seed-independent problem. The entry used longest ago goes when there are too many.
     pub(crate) fn insert_with_provenance(
         &mut self,
         key: Vec<u64>,
@@ -1502,26 +1403,13 @@ impl OuterEvalLru {
     }
 }
 
-/// Centralized cache/memoization owner for REML evaluations.
-///
-/// This keeps cache-key identity, bundle reuse, and invalidation policy out of
-/// the math kernels so objective/derivative routines can stay algebra-focused.
+/// All that is kept between evaluations: keys, shared bundles, and what makes them invalid.
 pub(crate) struct EvalCacheManager {
     pub(crate) pirls_cache: RwLock<PirlsLruCache>,
     pub(crate) penalty_subspace_cache: RwLock<PenaltySubspaceCache>,
     pub(crate) current_eval_bundle: RwLock<Option<Arc<EvalShared>>>,
-    /// Bounded multi-slot LRU of converged outer evaluations keyed by the
-    /// sanitized rho-bits (#1575).
-    ///
-    /// For a frozen `RemlState` (fixed design, prior weights, offset, penalty
-    /// structure, link state, Firth/Jeffreys configuration, and rho-prior — all
-    /// of which are immutable for the lifetime of the state that owns this
-    /// manager and therefore the lifetime of the cache), the remaining
-    /// result-determining input is `rho`: every inner solve runs at one
-    /// fidelity (#3536), so a value and a gradient request at one rho share an
-    /// inner mode. Line searches and certification probes revisit earlier
-    /// rho-points; this LRU returns the stored cost/gradient for them instead
-    /// of re-running a full n-sized P-IRLS.
+    /// The last outer evaluations by their ρ (#1575). Line searches and certificates come back to
+    /// earlier points, and a value and a gradient at one point share their mode (#3536).
     pub(crate) outer_eval_lru: RwLock<OuterEvalLru>,
     pub(crate) pirls_cache_enabled: AtomicBool,
 }
@@ -1539,12 +1427,8 @@ impl EvalCacheManager {
         }
     }
 
-    /// Memoizing wrapper for `PenaltySubspace` construction.
-    ///
-    /// The penalty-subspace eigendecomposition is shape-invariant: any two
-    /// outer evaluations at the same `E_transformed` produce bit-identical
-    /// subspaces. The single-slot cache amortizes consecutive fixed-S queries
-    /// (rank, logdet, trace) within a single outer iter.
+    /// The last `PenaltySubspace`. Rank, determinant and traces of one evaluation ask for the same
+    /// `E_transformed`, bit by bit.
     pub(super) fn cached_penalty_subspace<F>(
         &self,
         e_transformed: &ndarray::Array2<f64>,
@@ -1591,24 +1475,15 @@ impl EvalCacheManager {
 
     pub(crate) fn cached_outer_eval(&self, key: &Option<Vec<u64>>) -> Option<OuterEval> {
         let key = key.as_ref()?;
-        // The LRU is the authoritative multi-slot store; it always contains the
-        // most-recently-stored eval too (kept in sync by `store_outer_eval_with_provenance`), so
-        // a single LRU probe subsumes the old single-slot fast path while also
-        // serving revisited (non-immediate) rho-points. `get` is a tiny linear
-        // scan (capacity is `OUTER_EVAL_LRU_CAPACITY`) that promotes the hit to
-        // most-recently-used; hence the write lock.
+        // A write lock, because a hit is marked as used last.
         let (eval, evidence) = self
             .outer_eval_lru
             .write()
             .expect("outer-eval LRU lock is poisoned: a writer panicked while holding it")
             .get_with_evidence(key)?;
-        // #3331: an evaluation answered from this cache publishes nothing on its
-        // own, so a certificate armed around it read an empty window, derived no
-        // standard and fell back to the solver band — at exactly the terminal
-        // point an ARC stop hands it, which it evaluated moments before. The
-        // stored evaluation's evidence is published back instead; an entry
-        // computed while the capture was disarmed has none, and is answered by
-        // evaluating again rather than by an empty window.
+        // What a certificate armed now would have recorded is published again. Without it the
+        // certificate read nothing at the last point of a search and fell back to the solver's band
+        // (#3331). An entry without evidence is evaluated again instead.
         if crate::estimate::outer_eval_capture::certificate_parts_capture_enabled() {
             let evidence = evidence?;
             crate::estimate::outer_eval_capture::republish_certificate_evidence(&evidence);
@@ -1700,18 +1575,9 @@ impl EvalCacheManager {
 /// state invariants.
 pub(crate) struct RemlArena {
     pub(crate) cost_eval_count: RwLock<u64>,
-    /// Number of *actual* full-n inner P-IRLS solves performed (#1575).
-    ///
-    /// Distinct from `cost_eval_count`, which counts every outer cost/gradient
-    /// REQUEST including single-slot cache hits and prior short-circuits. This
-    /// counts only the cache-missing `prepare_eval_bundlewithkey` calls — i.e.
-    /// the genuinely expensive `O(n·p²)` inner solves the #1575 slowdown is
-    /// about ("~150 outer cost evals each running a full n-sized P-IRLS"). A
-    /// healthy warm-started fit performs roughly 2 inner solves per outer
-    /// cost-eval (one value, one gradient/Hessian), so a large ratio between
-    /// the two signals broken warm-starting or duplicate solving. This is pure
-    /// observability: it never feeds back into the optimization and changes no
-    /// fitted value.
+    /// The inner solves that were really run, while `cost_eval_count` counts every request, also
+    /// those a cache answers (#1575). About two for each value is healthy; many more mean that warm
+    /// starts fail or solves are repeated. For diagnosis only.
     pub(crate) inner_pirls_solve_count: AtomicU64,
 }
 
@@ -1724,21 +1590,14 @@ impl RemlArena {
     }
 }
 
-/// The ρ at which a fit decides the #784 block-local correction's admission,
-/// which [`RemlState::block_correction_admission`] then freezes for the fit
-/// (#2748, #1082).
+/// Where a fit decides on the block-local correction (#784), which
+/// [`RemlState::block_correction_admission`] then holds (#1082, #2748).
 ///
-/// A fixed-ρ evaluation publishes the ρ it is handed, so it decides there, at
-/// its first evaluation whose skewness verdict engages. A search publishes its
-/// certified optimum, and deciding at whichever ρ it evaluates first made the
-/// fitted criterion a function of the start. On
-/// `gam_tensor_te_2d_poisson_matches_mgcv` the verdict engaged at the first
-/// evaluation (`max|γ| = 0.238` against `τ = 0.126`) and not at the Laplace
-/// optimum (`0.066`), so that latch integrated an `m = 8` block at every one of
-/// 132 later inner solutions for a correction the published ρ declines (cluster
-/// run). A search therefore prices the Laplace criterion, decides once at
-/// its certified optimum, and either declines there or latches and continues
-/// the corrected search from that optimum.
+/// A fit at a fixed ρ decides there. A search uses Laplace's criterion, decides once at its
+/// certified optimum, and either stops there or goes on from it with the correction. Decided at the
+/// first point evaluated, the criterion depended on the start: one Poisson tensor fit had
+/// `max|γ| = 0.238` against `τ = 0.126` there but `0.066` at the optimum, and integrated a block of
+/// 8 at 132 points for a correction the final ρ does without.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BlockCorrectionDecision {
     /// Decided at the first evaluation whose verdict engages (a fixed-ρ caller).
@@ -1754,20 +1613,15 @@ pub(crate) enum BlockCorrectionDecision {
     AdmittedAtOptimum,
 }
 
-/// The #784 block quadrature latched beside the admission (#2623). The block
-/// marginal is integrated axis by axis, with a mixed-axis part over the pairs and
-/// triples of axes that need one, and both keep the rule they were admitted on. Every
-/// later evaluation integrates on these rules, so the criterion is one fixed rule's value at every ρ and its
-/// gradient is that rule's derivative (#2748).
+/// The block's quadrature, held with the admission (#784, #2623). The block is integrated axis by
+/// axis, with a part for those pairs and triples of axes that need one. All later evaluations use
+/// the rules it was admitted on, so the criterion is one fixed rule at every ρ, and the gradient is
+/// that rule's (#2748).
 ///
-/// The block itself is latched as its SPECTRAL POSITIONS: the ranks, in the
-/// ascending eigenvalue order of the penalized Hessian, of the directions the
-/// admission integrated (a rank, so it does not depend on which order the
-/// criterion's eigensolver returns its pairs in). Each later ρ takes the eigenvectors at those
-/// positions, so axis `r`'s rule stays attached to the direction it was
-/// certified on, and the block moves with ρ as continuously as the
-/// eigenvectors at those positions do (continuously away from an eigenvalue
-/// coincidence with a neighbouring position, steeply near an avoided one).
+/// The block is held by the positions of its directions in the ascending spectrum of the penalized
+/// Hessian. Each later ρ takes the eigenvectors at these positions, so a rule stays with the
+/// direction it was certified on. They move continuously away from a coincidence of eigenvalues,
+/// and steeply near an avoided one.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct BlockQuadratureLatch {
     pub(crate) block_positions: Vec<usize>,
@@ -1824,186 +1678,70 @@ pub(crate) struct RemlState<'a> {
     /// The ρ `warm_start_beta` was solved at, stored with it in the persistent
     /// record.
     pub(crate) warm_start_rho: RwLock<Option<Array1<f64>>>,
-    /// The #784 block-local correction's ADMISSION, frozen for the fit: `0` is
-    /// "not yet admitted anywhere", `m + 1` is "admitted, with a block of `m`
-    /// curvature-heavy directions" (#2748).
+    /// Whether the block-local correction (#784) is in the criterion, held for the fit: `0` for
+    /// "not admitted yet", `m + 1` for a block of `m` directions (#2748).
     ///
-    /// The correction used to be admitted or declined by predicates evaluated
-    /// at ρ — a skewness threshold `τ(n_eff)`, a quadrature-resolution test,
-    /// and a block-dimension cap. A criterion term switched on and off by a
-    /// function of ρ is not a function of ρ: it has a jump of the FULL `|Δ_b|`
-    /// across every switching surface, and the outer search descends onto one,
-    /// because the ON region's minimum is on its boundary. Measured on
-    /// `haberman_5yr` (#2748): `max|γ| = 0.125` against `τ = 0.125` at the
-    /// refused checkpoint, `V` jumping `1.744282e2 → 1.744593e2` — exactly
-    /// `Δ_b = 3.1144e-2` — between two adjacent line-search trial points while
-    /// `|g| = 2.045e-2`. No sufficient-decrease test can pass across a jump
-    /// larger than `c₁·α·|gᵀd|` for any `α`, so `StepSizeTooSmall after 50
-    /// attempt(s)` is the only reachable outcome.
+    /// Whether it is admitted depends on ρ: a skewness threshold `τ(n_eff)`, the resolution of the
+    /// quadrature, and a bound on the dimension. Asked at every point, the criterion would jump by
+    /// the whole `|Δ_b|` where the answer changes, and a search runs into such a jump, since the
+    /// lower side has its minimum there. In one binary fit `max|γ|` equalled `τ` at the last point,
+    /// the value jumped by `Δ_b = 3.1e-2` between two trials with `|g| = 2.0e-2`, and no line
+    /// search can pass that. The gradient also differentiates `Δ_b` for a fixed block only.
     ///
-    /// Freezing the admission is what makes the spliced objective a function.
-    /// It also keeps the spliced GRADIENT exact: the four channels differentiate
-    /// `Δ_b` at a FIXED block, and any admission that depends on ρ contributes
-    /// a `∂Δ_b/∂(admission)·∂(admission)/∂ρ` term the channels do not carry —
-    /// the same objective↔gradient desync this site already declines the splice
-    /// over for ψ coordinates and for the Beta family.
-    ///
-    /// Latched on FIRST admission rather than at the first evaluation, so a fit
-    /// whose correction never engages is bit-identical to the pre-#2748 fit and
-    /// a fit that engaged consistently keeps the same block it always had; only
-    /// the fits that were toggling change.
-    ///
-    /// WHERE that admission is decided is [`Self::block_correction_decision`]
-    /// (#1082).
+    /// Held from the first admission on, so a fit that never admits it is the Laplace fit. Where
+    /// that is decided: [`Self::block_correction_decision`] (#1082).
     pub(crate) block_correction_admission: AtomicUsize,
     /// The ρ at which [`Self::block_correction_admission`] is decided (#1082); see
     /// [`BlockCorrectionDecision`].
     pub(crate) block_correction_decision: std::sync::Mutex<BlockCorrectionDecision>,
-    /// The per-axis Gauss–Hermite orders latched beside
-    /// [`Self::block_correction_admission`] (#2623). They are selected once, at
-    /// admission, as the smallest orders whose paired differences resolve
-    /// `min(|Δ_b|, 1/n_eff²)`, and held for the fit, so the nodes, and with them
-    /// the value, gradient and moments, are one measure at every ρ. Whether the
-    /// block is integrated axis by axis is latched with them, for the same reason.
+    /// The Gauss–Hermite orders for each axis, held with [`Self::block_correction_admission`]
+    /// (#2623): the smallest whose paired differences resolve `min(|Δ_b|, 1/n_eff²)`. The nodes are
+    /// then the same at every ρ, and so is the choice to integrate axis by axis.
     pub(crate) block_correction_axis_orders: std::sync::Mutex<Option<BlockQuadratureLatch>>,
-    /// The certificate's own value resolution `band_f` at the ρ where the
-    /// correction's admission is decided (#3004): the error the evaluated `V`
-    /// already carries there, from its channels, its inner factor and its inner
-    /// mode's residual.
+    /// The certificate's resolution `band_f` where the admission is decided (#3004): the error that
+    /// `V` has there already from its parts, its factor and its mode's residual.
     ///
-    /// It is the ORDER TARGET. The quadrature exists to remove a term of the
-    /// criterion, and the criterion is read only through a certificate that
-    /// cannot distinguish two values closer than `band_f`, so a rule resolving
-    /// `Δ_b` below `band_f` buys no decision anywhere. `None` until the
-    /// admission supplies it, and a correction that reaches its order search
-    /// without one DECLINES: its own error would then be charged into `band_f`
-    /// against a target nothing derived.
+    /// It is the target of the orders. The criterion is only read through a certificate that cannot
+    /// tell two values closer than `band_f` apart, so a finer rule decides nothing. Without it the
+    /// correction is declined, since its error would be charged against a target that nothing
+    /// derives.
     pub(crate) block_correction_value_band: std::sync::Mutex<Option<f64>>,
     pub(crate) block_corrections: outer_eval::BlockCorrectionStore,
     pub(crate) warm_start_enabled: AtomicBool,
-    /// Inner-PIRLS feedback signal driven by `execute_pirls_if_needed` after
-    /// each inner solve: the iteration count at which the inner Newton
-    /// stopped, and whether it converged. The outer bridges read
-    /// `last_inner_converged` (through `InnerProgressFeedback`) so a
-    /// stationarity certificate is never issued at a non-converged inner
-    /// mode; `last_inner_iters == 0` means no solve has reported yet. The
-    /// outer never uses them to limit the inner iteration budget (#3536).
-    /// Default 0 / false.
+    /// How the last inner solve ended: its iterations, `0` before the first one, and whether it
+    /// converged. The outer search reads the second (`InnerProgressFeedback`), so that no point is
+    /// certified at a mode that did not converge. The inner budget never depends on them (#3536).
     pub(crate) last_inner_iters: Arc<AtomicUsize>,
     pub(crate) last_inner_converged: Arc<AtomicBool>,
 
-    /// The negative-binomial `θ` every inner solve holds, bit-packed `f64`
-    /// (`f64::to_bits`), `0` before it is set: the inner solve must not move a `θ`
-    /// the criterion is a function of (#1082). The standard fit's search over
-    /// `(ρ, ln θ)` sets it at each trial point; a caller that searches ρ alone
-    /// gets the maximum-likelihood `θ` at its first converged solve. Reset on
-    /// `reset_surface`.
-    pub(crate) frozen_negbin_theta: Arc<AtomicU64>,
+    /// The estimated scale every inner solve of the λ search holds, as bits, `0` before it is set:
+    /// the negative-binomial `θ`, the gamma shape, the beta precision, or the `φ` of a Tweedie,
+    /// inverse Gaussian or non-identity Gaussian. The criterion is a function of it, and one that
+    /// moved with each start is none of ρ alone (#1074, #1082, #1477, #2369); see
+    /// `GlmLikelihoodSpec::with_scale_held`. It is the estimate at the first converged predictor.
+    /// The search over `(ρ, ln θ)` sets `θ` at each trial point instead. `reset_surface` keeps it.
+    pub(crate) frozen_scale: Arc<AtomicU64>,
 
-    /// Tweedie exponential-dispersion `phi` frozen for the smoothing-parameter
-    /// (λ) search (#1477), bit-packed `f64` (`f64::to_bits`). `0` (the default)
-    /// signals "not yet frozen". On the first λ-search inner solve
-    /// of an estimated-φ Tweedie fit, the converged-η Pearson `phî` is captured
-    /// once and stored here; every subsequent λ-search evaluation pins the inner
-    /// solve to this value via
-    /// `GlmLikelihoodSpec::with_tweedie_phi_frozen_for_search`, so the REML
-    /// criterion `F(ρ) = REML(ρ, φ_frozen)` is a stationary function of ρ. The
-    /// Tweedie LAML omits the `phi`-dependent saddlepoint normalizer, so a `phi`
-    /// drifting with each warm-start η lets the criterion reward dispersion
-    /// inflation and rail a double-penalty null-space `λ` to the box bound (the
-    /// #1477 boundary blow-up). The single final reported fit still
-    /// Pearson-refreshes `phi` at the converged η. Reset on `reset_surface`.
-    pub(crate) frozen_tweedie_phi: Arc<AtomicU64>,
-
-    /// Gamma shape `k = 1/φ` frozen for the smoothing-parameter (λ) search
-    /// (#1074), bit-packed `f64` (`f64::to_bits`). `0` (the default) signals
-    /// "not yet frozen". On the first λ-search inner solve of an
-    /// estimated-shape Gamma fit, the seed's converged-η MLE `k̂` is captured
-    /// once and stored here; every subsequent λ-search evaluation pins the inner
-    /// solve to this value via
-    /// `GlmLikelihoodSpec::with_gamma_shape_frozen_for_search`, so the REML
-    /// criterion `F(ρ) = REML(ρ, k_frozen)` is a stationary function of ρ. With
-    /// `k` estimated the inner solver re-derives it from each warm-start η, and
-    /// because the Gamma working weight is `W = prior·k` and the
-    /// omitting-constants log-likelihood is `−k·½D`, a `k` swinging with η makes
-    /// BOTH the curvature `H = k·XᵀX + λS` and the data-fit `k·½D` jump with ρ —
-    /// the criterion grows deterministic spikes that floor the projected
-    /// gradient and rail `λ` to the over-smoothed corner (the #1074 te/Gamma
-    /// tensor under-recovery). The single final reported fit still ML-refreshes
-    /// `k` at the converged η. Reset on `reset_surface`.
-    pub(crate) frozen_gamma_shape: Arc<AtomicU64>,
-
-    /// Beta-regression precision `phi` frozen for the smoothing-parameter (λ)
-    /// search (#2369), bit-packed `f64` (`f64::to_bits`). `0` (the default)
-    /// signals "not yet frozen". On the first λ-search inner solve
-    /// of an estimated-φ Beta fit, the seed's converged-η Pearson `phî` is
-    /// captured once and stored here; every subsequent λ-search evaluation pins
-    /// the inner solve to this value via
-    /// `GlmLikelihoodSpec::with_beta_phi_frozen_for_search`, so the REML
-    /// criterion `F(ρ) = REML(ρ, φ_frozen)` is a stationary function of ρ. With
-    /// `phi` estimated the inner solver re-derives it from each warm-start η, and
-    /// because the Beta precision does not factor out of the digamma mean score
-    /// `∂ℓ/∂β = φ·Σ xᵢ(y*ᵢ − μ*ᵢ)`, a `phi` swinging with η makes both β̂(ρ) and
-    /// the REML data-fit / log-det terms jump with ρ while the analytic outer
-    /// gradient holds `phi` fixed — the projected gradient floors above tolerance
-    /// and the optimizer refuses ("NOT STATIONARY"), the family-unusable #2369
-    /// signature, identical to the sibling Gamma/Tweedie/NB drift. The single
-    /// final reported fit still Pearson-refreshes `phi` at the converged η. Reset
-    /// on `reset_surface`.
-    pub(crate) frozen_beta_phi: Arc<AtomicU64>,
-
-    /// Gaussian (non-identity link) / inverse Gaussian dispersion `phi` frozen
-    /// for the λ search, bit-packed `f64`; `0` means "not yet frozen". Captured
-    /// once as the converged-η MLE `Σwd/Σw` and applied via
-    /// `GlmLikelihoodSpec::with_dispersion_phi_frozen_for_search`, exactly like
-    /// [`Self::frozen_tweedie_phi`]; the final reported fit refreshes it.
-    pub(crate) frozen_dispersion_phi: Arc<AtomicU64>,
-
-    /// Precomputed `(XᵀWX, XᵀW(y − offset))` for the Gaussian + Identity
-    /// outer REML loop, populated once before the outer optimizer when the
-    /// family / link / constraint preconditions hold and the design supports
-    /// the Identity short-circuit at `pirls.rs:6237`. When present, each
-    /// inner `solve_penalized_least_squares_implicit` reads these matrices
-    /// instead of restreaming the O(N·p²) GEMM and O(N·p) matvec per outer
-    /// iteration — the penalty `λ·S` is still added per-λ.
-    ///
-    /// Invalidated jointly with the design in `reset_surface`.
+    /// `(XᵀWX, XᵀW(y − offset))` of a Gaussian fit with the identity link, formed once before the
+    /// search where [`RemlState`] is eligible. Each inner solve then only adds `λ·S`, without a
+    /// pass over the rows. Cleared with the design by `reset_surface`.
     pub(crate) gaussian_fixed_cache: RwLock<Option<Arc<crate::pirls::GaussianFixedCache>>>,
-    /// Once-built row placeholders for fixed-design Gaussian value-only
-    /// evaluations. These rows depend only on the immutable
-    /// `(offset, y, weights, link)` surface, so every distinct rho probe can
-    /// share them while its exact deviance/score comes from the Gaussian
-    /// sufficient statistics. Full derivative/final-fit evaluations never
-    /// consume this slot and continue to materialize their exact `X beta`
-    /// rows (#2435).
+    /// Placeholders for the row arrays of a Gaussian solve from its products. They depend on
+    /// nothing that moves, so all points share them. A final fit never uses them and forms its rows
+    /// (#2435).
     pub(crate) gaussian_cost_only_frozen_rows:
         RwLock<Option<Arc<crate::pirls::GaussianFrozenRows>>>,
-    /// Previous successful non-Gaussian fixed-design data-fit Gram `XᵀWX` in
-    /// the conditioned original frame, keyed to `warm_start_beta`.
+    /// `XᵀWX` at the last converged mode of a fit that is not Gaussian, in the conditioned original
+    /// basis, keyed to `warm_start_beta`. A solve that starts from that mode begins at the same
+    /// `η = Xβ` with the same weights, so its first pass over the rows is saved.
     ///
-    /// When the next outer trial uses a flat warm start, its first PIRLS
-    /// curvature build evaluates at the same `η = Xβ` as the previous converged
-    /// solve, so the Hessian weights and `XᵀWX` are identical. Reusing this
-    /// original-frame Gram skips one dense `O(n·p²)` pass per warm-started
-    /// trial while still letting later PIRLS iterations restream the moving
-    /// weights.
-    ///
-    /// The cached dense `p×p` Gram is coupled to a [`MemoryGovernor`] ledger
-    /// reservation ([`gam_runtime::resource::Governed`]) so a long-lived cache
-    /// entry never holds dense bytes off-ledger; a reservation refusal under
-    /// joint pressure skips caching (the streamed path remains available).
+    /// Its bytes are charged to the [`MemoryGovernor`] for as long as it is kept
+    /// ([`gam_runtime::resource::Governed`]). If they are refused it is not kept.
     pub(crate) flat_glm_first_step_gram:
         RwLock<Option<gam_runtime::resource::Governed<Arc<ndarray::Array2<f64>>>>>,
-    /// #1033: memoized fit-invariant O(n) response/weight scalars.
-    ///
-    /// `gaussian_weight_log_sum_half` (`½·Σ log wᵢ`),
-    /// `gaussian_dp_floor_scale` (which also reads the fixed offset), the
-    /// positive-weight observation count, and `rho_weight_anchor`
-    /// (`mean(log wᵢ)`) are pure functions of the borrowed `(y, weights)` —
-    /// fields `reset_surface` NEVER reassigns — so they are constant for the
-    /// whole life of the `RemlState`. Memoizing them once per fit keeps every
-    /// subsequent outer trial in coefficient space. Plain scalar closures, no
-    /// rayon inside `get_or_init` (no deadlock trap).
+    /// What is a sum over `(y, weights, offset)` and so never changes in the life of this state
+    /// (#1033): `gaussian_weight_log_sum_half`, `gaussian_dp_floor_scale`, the number of rows with
+    /// positive weight and `rho_weight_anchor`. No rayon inside `get_or_init`.
     pub(crate) gaussian_weight_log_sum_half_cache: std::sync::OnceLock<f64>,
     pub(crate) gaussian_dp_floor_scale_cache: std::sync::OnceLock<f64>,
     /// The log scale `RemlState::scale_log_normalizer` was last asked at, as bits, and its value.

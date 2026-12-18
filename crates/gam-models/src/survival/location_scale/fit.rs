@@ -279,10 +279,15 @@ pub(crate) fn survival_location_scale_terms_collapse_time_warp(
     data: ndarray::ArrayView2<'_, f64>,
     spec: &SurvivalLocationScaleTermSpec,
 ) -> Result<bool, FitFailure> {
-    let constant_scale =
-        build_term_collection_design(data, &spec.log_sigmaspec)?.penalties.is_empty();
+    let log_sigma_block = build_survival_covariate_block_from_design(
+        &build_term_collection_design(data, &spec.log_sigmaspec)?,
+        &spec.log_sigma_template,
+        &spec.log_sigma_offset,
+        None,
+    )
+    .map_err(|reason| FitFailure::raised(gam_problem::FailureCategory::Invariant, reason))?;
     Ok(log_time_rides_the_location(
-        constant_scale,
+        log_sigma_block.penalty_count() == 0,
         spec.timewiggle_block.as_ref().map_or(0, |w| w.ncols),
         spec.time_block.design_exit.ncols(),
     ))
@@ -334,9 +339,25 @@ pub(crate) fn fit_survival_location_scale_terms(
         .map_or_else(|| Array1::zeros(0), |chart| chart.initial_theta().clone());
     let outer_hessian_available = link_shape0.is_empty() && baseline_theta0.is_empty();
 
+    // The blocks that the preparation gets, so that both count the same strengths.
+    let threshold_boot_block = build_survival_covariate_block_from_design(
+        &threshold_boot_design,
+        &spec.threshold_template,
+        &spec.threshold_offset,
+        None,
+    )
+    .map_err(invariant)?;
+    let log_sigma_boot_block = build_survival_covariate_block_from_design(
+        &log_sigma_boot_design,
+        &spec.log_sigma_template,
+        &spec.log_sigma_offset,
+        None,
+    )
+    .map_err(invariant)?;
+
     // Without a warp the time block has no smoothing parameter, here as in
     // `prepare_survival_location_scale_model` (#736).
-    let constant_scale = log_sigma_boot_design.penalties.is_empty();
+    let constant_scale = log_sigma_boot_block.penalty_count() == 0;
     let protected_timewiggle_cols = spec.timewiggle_block.as_ref().map_or(0, |w| w.ncols);
     let k_time = if log_time_rides_the_location(
         constant_scale,
@@ -348,24 +369,24 @@ pub(crate) fn fit_survival_location_scale_terms(
         spec.time_block.penalties.len()
     };
     // The fully parametric model drops its shrinkage ridges, here as in the
-    // preparation, which reads the penalties of the same designs. The search then has
+    // preparation, which reads the penalties of the same blocks. The search then has
     // no coordinate, and the fit is one unpenalized maximum-likelihood fit.
     let drop_parametric_ridges = survival_reduced_parametric_aft_regime(
         k_time,
         protected_timewiggle_cols,
-        &threshold_boot_design.nullspace_dims,
-        threshold_boot_design.penalties.len(),
-        &log_sigma_boot_design.nullspace_dims,
-        log_sigma_boot_design.penalties.len(),
+        threshold_boot_block.nullspace_dims(),
+        threshold_boot_block.penalty_count(),
+        log_sigma_boot_block.nullspace_dims(),
+        log_sigma_boot_block.penalty_count(),
         spec.linkwiggle_block.is_some(),
     );
-    let covariate_strengths = |design: &TermCollectionDesign| {
-        if drop_parametric_ridges { 0 } else { design.penalties.len() }
+    let covariate_strengths = |block: &CovariateBlockKind| {
+        if drop_parametric_ridges { 0 } else { block.penalty_count() }
     };
     let layout = SurvivalLambdaLayout::new(
         k_time,
-        covariate_strengths(&threshold_boot_design),
-        covariate_strengths(&log_sigma_boot_design),
+        covariate_strengths(&threshold_boot_block),
+        covariate_strengths(&log_sigma_boot_block),
         // Counted on the penalties, never on a seed: a basis selected from a pilot
         // brings none, and gets its start below.
         spec.linkwiggle_block.as_ref().map_or(0, |wiggle| wiggle.penalties.len()),

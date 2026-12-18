@@ -39,7 +39,6 @@ fn survival_exact_newton_test_family() -> SurvivalLocationScaleFamily {
         wiggle_degree: None,
         location_log_time: None,
         entry_active: Arc::from(vec![true; 3]),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         jeffreys_armed: true,
         baseline_theta_tangents: None,
     }
@@ -141,11 +140,7 @@ fn baseline_theta_joint_psi_terms_match_offset_finite_difference_3413() {
                 .expect("baseline θ psi terms")
                 .expect("baseline θ axis");
             let drift = family
-                .baseline_theta_joint_psihessian_directional_derivative(
-                    &states,
-                    axis,
-                    direction.as_slice().expect("contiguous direction"),
-                )
+                .baseline_theta_joint_psihessian_directional_derivative(&states, axis, &direction)
                 .expect("baseline θ mixed drift")
                 .expect("baseline θ axis");
             let (plus, minus) = (shifted(axis, h), shifted(axis, -h));
@@ -552,7 +547,6 @@ fn survival_ls_default_guard_unit_family() -> SurvivalLocationScaleFamily {
         wiggle_degree: None,
         location_log_time: None,
         entry_active: Arc::from(vec![true; 1]),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         jeffreys_armed: true,
         baseline_theta_tangents: None,
     }
@@ -666,7 +660,6 @@ fn survival_ls_joint_oracle_family(
         wiggle_degree: None,
         location_log_time: None,
         entry_active: Arc::from(vec![true; n]),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         jeffreys_armed: true,
         baseline_theta_tangents: None,
     }

@@ -83,10 +83,7 @@ impl PreparedSurvivalLocationScaleModel {
 /// penalties, never reaches the seed-pinning branch, and keeps full
 /// screening.
 pub(crate) fn survival_constant_scale(spec: &SurvivalLocationScaleSpec) -> bool {
-    match &spec.log_sigma_block {
-        CovariateBlockKind::Static(block) => block.penalties.is_empty(),
-        CovariateBlockKind::TimeVarying(block) => block.penalties.is_empty(),
-    }
+    spec.log_sigma_block.penalty_count() == 0
 }
 
 pub(crate) fn survival_blockwise_fit_options() -> BlockwiseFitOptions {
@@ -678,7 +675,6 @@ pub(crate) fn prepare_survival_location_scale_model(
             .iter()
             .map(|&entry| entry > crate::survival::base::ENTRY_AT_ORIGIN_THRESHOLD)
             .collect(),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         jeffreys_armed: true,
         baseline_theta_tangents: spec.baseline_theta_tangents.clone(),
     };

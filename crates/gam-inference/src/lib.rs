@@ -8,6 +8,7 @@ pub mod draws;
 pub mod effects;
 pub mod glm_posterior;
 pub mod interval_reference;
+mod linear_exposure;
 mod mixing;
 pub mod model_comparison;
 pub mod partial_dependence;

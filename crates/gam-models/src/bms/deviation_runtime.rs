@@ -858,6 +858,7 @@ mod breakpoint_tests {
 #[cfg(test)]
 mod degree_tests {
     use super::*;
+    use crate::bms::{DeviationBlockConfig, build_score_warp_deviation_block_from_seed};
 
     fn runtime(degree: usize) -> DeviationRuntime {
         let knots = gam_terms::basis::monotone_warp_knots(-2.0, 1.0, degree, 2).expect("knots");
@@ -985,6 +986,30 @@ mod degree_tests {
                 );
             }
         }
+    }
+
+    /// A double penalty is one more penalty, on the deviation itself, with its own null space.
+    #[test]
+    fn a_double_penalty_adds_the_penalty_of_order_zero() {
+        let seed = Array1::from(vec![-1.5, -0.5, 0.0, 0.5, 1.5]);
+        let [single, double] = [false, true].map(|double_penalty| {
+            let config = DeviationBlockConfig {
+                num_internal_knots: 4,
+                double_penalty,
+                ..DeviationBlockConfig::default()
+            };
+            build_score_warp_deviation_block_from_seed(&seed, &config).expect("score warp")
+        });
+        let (penalty, nullity) =
+            double.runtime.integrated_derivative_penalty_with_nullity(0).expect("penalty");
+        assert_eq!(double.block.penalties.len(), single.block.penalties.len() + 1);
+        assert_eq!(double.block.nullspace_dims.last(), Some(&nullity));
+        let Some(gam_solve::estimate::PenaltySpec::Dense(last)) = double.block.penalties.last()
+        else {
+            panic!("the last penalty is a dense matrix");
+        };
+        let apart = (last - &penalty).iter().fold(0.0_f64, |apart, gap| apart.max(gap.abs()));
+        assert!(apart <= 1e-12, "the last penalty is {apart:e} from that of order zero");
     }
 
     /// A saved deviation is the fitted one, bit for bit, at any degree, and tables that are none are

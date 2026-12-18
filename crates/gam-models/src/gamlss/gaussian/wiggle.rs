@@ -132,11 +132,6 @@ pub struct GaussianLocationScaleWiggleFamily {
     pub sigma_floor: f64,
     pub wiggle_knots: Array1<f64>,
     pub wiggle_degree: usize,
-    /// Resource policy threaded into PsiDesignMap construction (and any other
-    /// per-call materialization decision) made during exact-Newton joint psi
-    /// derivative evaluation. Defaults to `ResourcePolicy::default_library()`
-    /// when the family is built without an explicit policy.
-    pub policy: gam_runtime::resource::ResourcePolicy,
     /// Whether this member's Jeffreys/Firth prior is armed. A fit arms it only
     /// on the unarmed fit's own evidence, through
     /// `fit_custom_family_arming_on_evidence` (#979).

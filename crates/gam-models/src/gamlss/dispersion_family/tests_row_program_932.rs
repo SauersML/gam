@@ -879,6 +879,18 @@ where
 /// hand arithmetic on the same special functions. The negative binomial's hand
 /// form calls the per-order polygamma scalars, which walk the recurrence once per
 /// order and argument where production's shift gap walks it once.
+///
+/// Last timed 2026-12-18 on a Xeon 6975P-C, µs per 64 rows, generated / by hand, whose Gamma and Beta
+/// derivatives still read digamma and trigamma then:
+///
+/// | | observed Hessian | along a direction | row kernel | log-likelihood |
+/// |---|---|---|---|---|
+/// | negative binomial | 4.5 / 4.7 | 5.5 / 6.5 | 13.0 / 13.4 | 8.7 / 9.0 |
+/// | gamma | 5.6 / 3.0 | 6.3 / 4.1 | 5.7 / 7.0 | 4.2 / 4.3 |
+/// | beta | 18.5 / 7.7 | 20.6 / 11.3 | 16.5 / 18.5 | 15.5 / 11.9 |
+/// | Tweedie | 112.4 / 112.1 | 112.8 / 112.6 | 112.3 / 112.4 | 111.8 / 112.1 |
+///
+/// Gamma and beta lose five of their eight.
 #[test]
 fn dispersion_row_programs_are_not_slower_than_the_retired_hand_932() {
     let fixtures: Vec<(Member, Vec<Row>)> = MEMBERS

@@ -5,6 +5,7 @@
 #![cfg(test)]
 
 use super::*;
+use crate::custom_family::PenaltyMatrix;
 use crate::test_support::design_derivative;
 use gam_solve::estimate::reml::jeffreys_subspace::{JeffreysHphiDriftBase, JointJeffreysPlan};
 use gam_terms::basis::initializewiggle_knots_from_seed;
@@ -40,25 +41,18 @@ pub(crate) fn the_binomial_location_scale_family_computes_on_the_specs_it_is_han
         link_kind: InverseLink::Standard(StandardLink::Probit),
         threshold_design: Some(dense(&threshold_dense)),
         log_sigma_design: Some(dense(log_sigma)),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         jeffreys_armed: false,
     };
     let built_wide = family_on(&full_log_sigma_dense);
     let built_on_specs = family_on(&reduced_log_sigma_dense);
     let spec = |name: &str, x: &Array2<f64>, output: usize| {
-        build_location_scale_block(
-            name,
-            dense(x),
-            Array1::zeros(n),
-            Vec::new(),
-            Vec::new(),
-            Array1::zeros(0),
-            None,
-            output,
-            LOCATION_SCALE_N_OUTPUTS,
-            "#3015 contract pin",
-        )
-        .expect("block spec")
+        let block = ParameterBlockSpec {
+            name: name.to_string(),
+            design: dense(x),
+            offset: Array1::zeros(n),
+            ..ParameterBlockSpec::defaults()
+        };
+        driving_output(block, output).expect("block spec")
     };
     let specs = vec![
         spec("threshold", &threshold_dense, 0),
@@ -194,7 +188,6 @@ pub(crate) fn nonwiggle_family_joint_exacthessiansecond_directional_derivative_m
         link_kind: InverseLink::Standard(StandardLink::Probit),
         threshold_design: Some(threshold_design.clone()),
         log_sigma_design: Some(log_sigma_design.clone()),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         jeffreys_armed: false,
     };
 
@@ -262,7 +255,6 @@ pub(crate) fn binomial_location_scale_outer_gradient_matches_finite_difference()
         link_kind: InverseLink::Standard(StandardLink::Probit),
         threshold_design: Some(base.threshold_design),
         log_sigma_design: Some(base.log_sigma_design),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         jeffreys_armed: false,
     };
 
@@ -348,7 +340,6 @@ pub(crate) fn binomial_mean_wiggle_operator_fixture() -> (
         weights: array![1.0, 0.8, 1.2, 1.0, 0.7, 1.1],
         link_kind: InverseLink::Standard(StandardLink::Logit),
         warp: CentredWarp::new(&knots, degree).expect("warp"),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         straight: false,
     };
     let basis = family.wiggle_design(eta.view()).expect("wiggle basis");
@@ -440,7 +431,6 @@ pub(crate) fn binomial_location_scale_expected_info_derivatives_match_finite_dif
         link_kind: InverseLink::Standard(StandardLink::Probit),
         threshold_design: Some(base.threshold_design.clone()),
         log_sigma_design: Some(base.log_sigma_design.clone()),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         jeffreys_armed: false,
     };
     let specs = vec![base.threshold_spec, base.log_sigma_spec];
@@ -564,7 +554,6 @@ pub(crate) fn binomial_location_scale_observed_psi_motion_is_not_the_expected_in
         link_kind: InverseLink::Standard(StandardLink::Probit),
         threshold_design: Some(base.threshold_design.clone()),
         log_sigma_design: Some(base.log_sigma_design.clone()),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         jeffreys_armed: false,
     };
     let specs = vec![base.threshold_spec, base.log_sigma_spec];
@@ -607,15 +596,16 @@ pub(crate) fn binomial_location_scale_observed_psi_motion_is_not_the_expected_in
     assert!(!family.joint_jeffreys_information_matches_observed_hessian());
     assert!(
         matches!(
-            family
-                .joint_jeffreys_information_psi_derivative(&states, &specs, &hyper_layout, 0)
-                .expect("psi derivative hook"),
-            crate::custom_family::JeffreysInformationMotion::Unpublished { .. }
+            family.jeffreys_information_motion(&states, &specs, &hyper_layout),
+            Err(crate::custom_family::CustomFamilyError::UnsupportedConfiguration { .. })
         ),
         "the family supplies no expected-information psi motion, so the explicit-psi Jeffreys terms refuse it"
     );
     let observed = family
-        .exact_newton_joint_psi_terms(&states, &specs, &hyper_layout, 0)
+        .exact_newton_joint_psi_workspace(&states, &specs, &hyper_layout)
+        .expect("psi workspace")
+        .expect("the design moves")
+        .first_order_terms(0)
         .expect("observed psi terms")
         .expect("the design axis publishes psi terms");
     let observed = match observed.hessian_psi_operator.as_ref() {
@@ -688,7 +678,6 @@ pub(crate) fn expected_info_jeffreys_does_not_reward_probit_saturation() {
         link_kind: InverseLink::Standard(StandardLink::Probit),
         threshold_design: Some(base.threshold_design.clone()),
         log_sigma_design: Some(base.log_sigma_design.clone()),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         jeffreys_armed: false,
     };
     let specs = vec![base.threshold_spec, base.log_sigma_spec];
@@ -783,7 +772,6 @@ pub(crate) fn binomial_location_scale_expected_hphi_drift_matches_finite_differe
         link_kind: InverseLink::Standard(StandardLink::Probit),
         threshold_design: Some(base.threshold_design.clone()),
         log_sigma_design: Some(base.log_sigma_design.clone()),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         jeffreys_armed: false,
     };
     let specs = vec![base.threshold_spec, base.log_sigma_spec];
@@ -1180,7 +1168,6 @@ pub(crate) fn bls_wiggle_workspace_fixture() -> (
         log_sigma_design: Some(log_sigma_design.clone()),
         wiggle_knots: knots,
         wiggle_degree: 2,
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         jeffreys_armed: false,
     };
     let q0 = Array1::from_iter(
@@ -1222,6 +1209,8 @@ pub(crate) fn bls_wiggle_workspace_fixture() -> (
 /// for both arms. Each arm is outlined so that its fixture-invariant work cannot
 /// be hoisted out of the batch, and the predictors are nudged per call so that no
 /// two calls share an input.
+///
+/// Last timed 2026-12-18 on a Xeon 6975P-C, µs per pass over the fixture's rows: 0.24 against 5.4.
 #[test]
 pub(crate) fn release_measure_bls_wiggle_order2_rows_vs_per_column_tower_932() {
     use super::super::binomial_q_derivs::binomial_neglog_q_derivatives_dispatch;
@@ -1360,6 +1349,16 @@ pub(crate) fn release_measure_bls_wiggle_order2_rows_vs_per_column_tower_932() {
     gate.finish();
 }
 
+/// A link wiggle of degree 2 with curvature penalty on clamped knots over `seed`.
+fn clamped_wiggle(seed: ArrayView1<'_, f64>) -> SelectedWiggleBasis {
+    let (block, knots) =
+        BinomialLocationScaleWiggleFamily::buildwiggle_block_input(seed, 2, 4, 2, false)
+            .expect("wiggle block");
+    let penalties = crate::wiggle::canonical_wiggle_function_penalties(&knots, 2, &[2], false)
+        .expect("wiggle penalties");
+    SelectedWiggleBasis { knots, degree: 2, block, penalty_metadata: penalties.metadata }
+}
+
 #[test]
 pub(crate) fn binomial_location_scalewiggle_termswith_matern_spatial_blocks_fit_finitely() {
     let n = 30usize;
@@ -1372,24 +1371,19 @@ pub(crate) fn binomial_location_scalewiggle_termswith_matern_spatial_blocks_fit_
     let y = Array1::from_iter((0..n).map(|i| if i % 4 == 0 || i % 9 == 0 { 1.0 } else { 0.0 }));
     let weights = Array1::from_elem(n, 1.0);
     let q_seed = Array1::linspace(-1.5, 1.5, n);
-    let (wiggle_block, knots) =
-        BinomialLocationScaleWiggleFamily::buildwiggle_block_input(q_seed.view(), 2, 4, 2, false)
-            .expect("wiggle block");
-    let spec = BinomialLocationScaleWiggleTermSpec {
+    let spec = LocationScaleTermSpec {
         y,
         weights,
-        link_kind: InverseLink::Standard(StandardLink::Probit),
-        thresholdspec: simple_matern_term_collection(&[0, 1], 0.45),
-        log_sigmaspec: single_linear_term_collection("t", 0),
-        threshold_offset: Array1::zeros(n),
-        log_sigma_offset: Array1::zeros(n),
-        wiggle_knots: knots,
-        wiggle_degree: 2,
-        wiggle_block,
+        meanspec: simple_matern_term_collection(&[0, 1], 0.45),
+        noisespec: single_linear_term_collection("t", 0),
+        mean_offset: Array1::zeros(n),
+        noise_offset: Array1::zeros(n),
     };
-    let fit = fit_binomial_location_scalewiggle_terms(
+    let fit = fit_binomial_location_scale_terms_with_selected_wiggle(
         data.view(),
         spec,
+        InverseLink::Standard(StandardLink::Probit),
+        clamped_wiggle(q_seed.view()),
         &spatial_fit_smoke_options(),
         &SpatialLengthScaleOptimizationOptions::default(),
     )
@@ -1430,33 +1424,23 @@ pub(crate) fn binomial_location_scalewiggle_optimum_is_budget_independent_2647()
     let q_seed = Array1::linspace(-1.5, 1.5, n);
 
     let fit_at = |inner_max_cycles: usize| -> f64 {
-        let (wiggle_block, knots) = BinomialLocationScaleWiggleFamily::buildwiggle_block_input(
-            q_seed.view(),
-            2,
-            4,
-            2,
-            false,
-        )
-        .expect("wiggle block");
-        let spec = BinomialLocationScaleWiggleTermSpec {
+        let spec = LocationScaleTermSpec {
             y: y.clone(),
             weights: weights.clone(),
-            link_kind: InverseLink::Standard(StandardLink::Probit),
-            thresholdspec: simple_matern_term_collection(&[0, 1], 0.45),
-            log_sigmaspec: single_linear_term_collection("t", 0),
-            threshold_offset: Array1::zeros(n),
-            log_sigma_offset: Array1::zeros(n),
-            wiggle_knots: knots,
-            wiggle_degree: 2,
-            wiggle_block,
+            meanspec: simple_matern_term_collection(&[0, 1], 0.45),
+            noisespec: single_linear_term_collection("t", 0),
+            mean_offset: Array1::zeros(n),
+            noise_offset: Array1::zeros(n),
         };
         let options = BlockwiseFitOptions {
             inner_max_cycles,
             ..spatial_fit_smoke_options()
         };
-        let fit = fit_binomial_location_scalewiggle_terms(
+        let fit = fit_binomial_location_scale_terms_with_selected_wiggle(
             data.view(),
             spec,
+            InverseLink::Standard(StandardLink::Probit),
+            clamped_wiggle(q_seed.view()),
             &options,
             &SpatialLengthScaleOptimizationOptions::default(),
         )
@@ -1651,7 +1635,6 @@ pub(crate) fn gaussian_location_scale_joint_hessian_is_observed_and_psi_layers_m
                 )),
                 log_sigma_design: family.log_sigma_design.clone(),
                 sigma_floor: TEST_SIGMA_FLOOR,
-                policy: gam_runtime::resource::ResourcePolicy::default_library(),
                 cached_row_scalars: std::sync::RwLock::new(None),
             };
             let states_t = vec![
@@ -1669,8 +1652,15 @@ pub(crate) fn gaussian_location_scale_joint_hessian_is_observed_and_psi_layers_m
 
         // (B) 1st-order ψ builder == central FD of the dense observed H.
         let layout = test_design_hyper_layout(&derivative_blocks);
-        let psi = family
-            .exact_newton_joint_psi_terms(&states, &specs, &layout, 0)
+        let motion_at = |states: &[ParameterBlockState]| {
+            family
+                .exact_newton_joint_psi_workspace(states, &specs, &layout)
+                .expect("psi workspace")
+                .expect("the design moves")
+        };
+        let motion = motion_at(&states);
+        let psi = motion
+            .first_order_terms(0)
             .expect("psi terms call")
             .expect("gaussian psi terms present");
         let h_psi = materialize(&psi.hessian_psi, psi.hessian_psi_operator.as_deref(), total);
@@ -1684,8 +1674,8 @@ pub(crate) fn gaussian_location_scale_joint_hessian_is_observed_and_psi_layers_m
         );
 
         // (C) 2nd-order ψ builder == second central FD.
-        let psi2 = family
-            .exact_newton_joint_psisecond_order_terms(&states, &specs, &layout, 0, 0)
+        let psi2 = motion
+            .second_order_terms(0, 0)
             .expect("psi 2nd-order call")
             .expect("gaussian psi 2nd-order present");
         let h_psi2 = materialize(
@@ -1715,16 +1705,17 @@ pub(crate) fn gaussian_location_scale_joint_hessian_is_observed_and_psi_layers_m
             }
             st[0].eta = xmu.dot(&st[0].beta);
             st[1].eta = xls.dot(&st[1].beta);
-            let psi_t = family
-                .exact_newton_joint_psi_terms(&st, &specs, &layout, 0)
+            let psi_t = motion_at(&st)
+                .first_order_terms(0)
                 .expect("perturbed psi terms call")
                 .expect("perturbed psi terms present");
             materialize(&psi_t.hessian_psi, psi_t.hessian_psi_operator.as_deref(), total)
         };
-        let mixed = family
-            .exact_newton_joint_psihessian_directional_derivative(&states, &specs, &layout, 0, &d_beta)
+        let mixed = motion
+            .hessian_directional_derivative(0, &d_beta)
             .expect("psi mixed-drift call")
-            .expect("gaussian psi mixed-drift present");
+            .expect("gaussian psi mixed-drift present")
+            .into_dense();
         assert_eq!(mixed.dim(), (total, total));
         let hb = 1e-5;
         let fdm = (&psi_h_at_beta(hb) - &psi_h_at_beta(-hb)) / (2.0 * hb);
@@ -1786,7 +1777,6 @@ pub(crate) fn gaussian_location_scale_joint_hessian_is_observed_and_psi_layers_m
                 sigma_floor: TEST_SIGMA_FLOOR,
                 wiggle_knots: family.wiggle_knots.clone(),
                 wiggle_degree: family.wiggle_degree,
-                policy: gam_runtime::resource::ResourcePolicy::default_library(),
                 jeffreys_armed: true,
             };
             let eta_mu_t = xmu_t.dot(&states[0].beta);
@@ -1828,8 +1818,15 @@ pub(crate) fn gaussian_location_scale_joint_hessian_is_observed_and_psi_layers_m
 
         // 1st-order ψ builder == central FD.
         let layout = test_design_hyper_layout(&derivative_blocks);
-        let psi = family
-            .exact_newton_joint_psi_terms(&states, &specs, &layout, 0)
+        let motion_at = |states: &[ParameterBlockState]| {
+            family
+                .exact_newton_joint_psi_workspace(states, &specs, &layout)
+                .expect("psi workspace")
+                .expect("the design moves")
+        };
+        let motion = motion_at(&states);
+        let psi = motion
+            .first_order_terms(0)
             .expect("wiggle psi terms call")
             .expect("wiggle psi terms present");
         let h_psi = materialize(&psi.hessian_psi, psi.hessian_psi_operator.as_deref(), total);
@@ -1843,8 +1840,8 @@ pub(crate) fn gaussian_location_scale_joint_hessian_is_observed_and_psi_layers_m
         );
 
         // 2nd-order ψ builder == second central FD.
-        let psi2 = family
-            .exact_newton_joint_psisecond_order_terms(&states, &specs, &layout, 0, 0)
+        let psi2 = motion
+            .second_order_terms(0, 0)
             .expect("wiggle psi 2nd-order call")
             .expect("wiggle psi 2nd-order present");
         let h_psi2 = materialize(
@@ -1882,16 +1879,17 @@ pub(crate) fn gaussian_location_scale_joint_hessian_is_observed_and_psi_layers_m
                 .wiggle_design(st[0].eta.view())
                 .expect("perturbed-β wiggle basis at q0")
                 .dot(&st[2].beta);
-            let psi_t = family
-                .exact_newton_joint_psi_terms(&st, &specs, &layout, 0)
+            let psi_t = motion_at(&st)
+                .first_order_terms(0)
                 .expect("perturbed-β wiggle psi terms call")
                 .expect("perturbed-β wiggle psi terms present");
             materialize(&psi_t.hessian_psi, psi_t.hessian_psi_operator.as_deref(), total)
         };
-        let mixed = family
-            .exact_newton_joint_psihessian_directional_derivative(&states, &specs, &layout, 0, &d_beta)
+        let mixed = motion
+            .hessian_directional_derivative(0, &d_beta)
             .expect("wiggle psi mixed-drift call")
-            .expect("wiggle psi mixed-drift present");
+            .expect("wiggle psi mixed-drift present")
+            .into_dense();
         assert_eq!(mixed.dim(), (total, total));
         let hb = 1e-5;
         let fdm = (&psi_h_at_beta(hb) - &psi_h_at_beta(-hb)) / (2.0 * hb);

@@ -58,8 +58,7 @@ pub(crate) use gam_problem::{
     ExactNewtonJointPsiSecondOrderTerms, ExactNewtonJointPsiTerms, ExactNewtonJointPsiWorkspace,
 };
 pub(crate) use gam_terms::basis::{
-    ISplineBoundary, ispline_function_penalties, ispline_modelling_interval,
-    ispline_value_and_first_derivative,
+    ispline_function_penalties, ispline_modelling_interval, ispline_value_and_first_derivative,
 };
 pub(crate) use gam_terms::smooth::{
     SpatialLengthScaleOptimizationOptions, SpatialLogKappaCoords, TermCollectionDesign,
@@ -83,6 +82,7 @@ mod likelihood;
 mod psi_operator;
 mod quantile_table;
 mod response_basis;
+mod saved_posterior;
 mod tensor_gram;
 mod tensor_penalties;
 mod warm_start;
@@ -97,6 +97,7 @@ pub use likelihood::ctn_row_nll_derivatives;
 pub use psi_operator::*;
 pub use quantile_table::*;
 pub use response_basis::effective_response_num_internal_knots;
+pub use saved_posterior::TransformationNormalPosterior;
 pub(crate) use response_basis::{ResponseBasis, affine_shape_direction, build_response_basis};
 pub(crate) use tensor_gram::*;
 pub(crate) use tensor_penalties::*;

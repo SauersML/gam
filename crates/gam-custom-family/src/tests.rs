@@ -1214,39 +1214,58 @@ impl CustomFamily for GaussianOfUnknownDispersion {
         Some(self)
     }
 
-    fn exact_newton_joint_psi_terms(
+    fn exact_newton_joint_psi_workspace(
         &self,
         states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
         layout: &CustomFamilyHyperLayout,
-        psi: usize,
-    ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
-        assert_eq!((specs.len(), layout.len(), psi), (1, 1, 0));
+    ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
+        assert_eq!((specs.len(), layout.len()), (1, 1));
         let (misfit, gradient, hessian) = self.misfit(states);
+        Ok(Some(Arc::new(MovingDispersion { rows: self.y.len(), misfit, gradient, hessian })))
+    }
+}
+
+/// The misfit and its derivatives, which scale with `1/φ`.
+struct MovingDispersion {
+    rows: usize,
+    misfit: f64,
+    gradient: Array1<f64>,
+    hessian: Array2<f64>,
+}
+
+impl ExactNewtonJointPsiWorkspace for MovingDispersion {
+    fn first_order_terms(&self, psi: usize) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
+        assert_eq!(psi, 0);
         Ok(Some(ExactNewtonJointPsiTerms {
-            objective_psi: 0.5 * self.y.len() as f64 - misfit,
-            score_psi: -gradient,
-            hessian_psi: -hessian,
+            objective_psi: 0.5 * self.rows as f64 - self.misfit,
+            score_psi: -&self.gradient,
+            hessian_psi: -&self.hessian,
             hessian_psi_operator: None,
         }))
     }
 
-    fn exact_newton_joint_psisecond_order_terms(
+    fn second_order_terms(
         &self,
-        states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        layout: &CustomFamilyHyperLayout,
         psi_i: usize,
         psi_j: usize,
     ) -> Result<Option<ExactNewtonJointPsiSecondOrderTerms>, String> {
-        assert_eq!((specs.len(), layout.len(), psi_i, psi_j), (1, 1, 0, 0));
-        let (misfit, gradient, hessian) = self.misfit(states);
+        assert_eq!((psi_i, psi_j), (0, 0));
         Ok(Some(ExactNewtonJointPsiSecondOrderTerms {
-            objective_psi_psi: misfit,
-            score_psi_psi: gradient,
-            hessian_psi_psi: hessian,
+            objective_psi_psi: self.misfit,
+            score_psi_psi: self.gradient.clone(),
+            hessian_psi_psi: self.hessian.clone(),
             hessian_psi_psi_operator: None,
         }))
+    }
+
+    fn hessian_directional_derivative(
+        &self,
+        psi: usize,
+        direction: &Array1<f64>,
+    ) -> Result<Option<DriftDerivResult>, String> {
+        assert_eq!((psi, direction.len()), (0, self.gradient.len()));
+        Ok(None)
     }
 }
 

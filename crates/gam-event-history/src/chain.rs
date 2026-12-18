@@ -220,8 +220,8 @@ impl GaussHermite {
     ///
     /// After `m` points the error is `m!/(2m)! · spread^{2m}` times the function's
     /// derivative of order `2m`. The rule is the shortest that leaves no more than
-    /// this one does at unit spread, and no more than a rounding. The degree-four
-    /// innovation moments need at least three points.
+    /// this one does at unit spread, and no more than a rounding, and has at least
+    /// three.
     pub(crate) fn normal_rule(&self, spread: f64) -> (&[f64], &[f64]) {
         if spread == 0.0 {
             return (&[0.0], &[1.0]);
@@ -1007,11 +1007,6 @@ pub(crate) struct ForwardKernel<'a, S> {
     curvature: Vec<S>,
     /// The factor `M` of the source's whitened law given a target.
     given: Vec<S>,
-    /// `F M`: the factor of the source state given a target.
-    state_factor: Vec<S>,
-    /// The slopes of the standardised innovation in the inner variable, atoms by
-    /// axes.
-    innovation_slopes: Vec<S>,
     rules: Vec<&'a [f64]>,
     log_inner_weights: Vec<f64>,
     /// The explicit factor `f` of the source density.
@@ -1025,9 +1020,6 @@ struct Target<S> {
     standardised: Vec<S>,
     /// The source state's mean given `z'`, by atom.
     state: Vec<S>,
-    /// The mean given `z'` of the standardised innovation `u = (z' − φz)/√q`, by
-    /// atom.
-    innovation: Vec<S>,
     /// `ln N(z'; Φμ, T)`.
     log_gauss: S,
 }
@@ -1039,7 +1031,7 @@ pub(crate) struct KernelRows<S> {
     pub targets: Range<usize>,
     points: InnerPoints<S>,
     /// The normalised inner weights `ŵ_{jl}`, the target `j` fastest, then axis 0.
-    pub weights: Vec<S>,
+    weights: Vec<S>,
 }
 
 impl<S: Jet> KernelRows<S> {
@@ -1466,20 +1458,6 @@ impl<'a, S: Jet> ForwardKernel<'a, S> {
             .collect();
         let SourceGivenTarget { gain, factor: given } = SourceGivenTarget::new(&from.factor, &from.atoms, transitions);
         let state_factor = product(&from.factor, &given, axes);
-        // The standardised innovation is `u = √q (T⁻¹ d)` on average, with `d = z' − Φμ`,
-        // and falls by `φ/√q` for every unit the source state rises. The difference
-        // `z' − φz` would cancel to roundoff at small `q` (a short gap or a slow atom),
-        // and the division by `√q` would amplify that without bound.
-        let roots: Vec<S> = transitions.iter().map(innovation_root).collect();
-        let innovation_slopes = (0..axes * axes)
-            .map(|at| {
-                let k = at / axes;
-                if roots[k].value() == 0.0 {
-                    return zero.clone();
-                }
-                div(&transitions[k].phi, &roots[k]).mul(&state_factor[at]).scale(-SQRT_2)
-            })
-            .collect();
         let covariance = product(&from.factor, &transposed(&from.factor, axes), axes);
         let root = covariance_factor(&predicted_covariance(&covariance, transitions), &from.atoms);
         let inverse = inverse_factor(&root, &from.atoms);
@@ -1501,15 +1479,6 @@ impl<'a, S: Jet> ForwardKernel<'a, S> {
                         .map(|(centre, step)| centre.add(&step))
                         .collect(),
                     standardised: whitened.iter().map(|y| y.scale(FRAC_1_SQRT_2)).collect(),
-                    innovation: (0..axes)
-                        .map(|k| {
-                            let solved = residual
-                                .iter()
-                                .enumerate()
-                                .fold(zero.clone(), |sum, (c, r)| sum.add(&inverse[c * axes + k].mul(r)));
-                            roots[k].mul(&solved)
-                        })
-                        .collect(),
                     log_gauss: residual.iter().fold(peak.clone(), |sum, r| sum.sub(&square(r).scale(0.5))),
                 }
             })
@@ -1521,8 +1490,6 @@ impl<'a, S: Jet> ForwardKernel<'a, S> {
             log_ratio,
             curvature,
             given,
-            state_factor,
-            innovation_slopes,
             rules,
             log_inner_weights,
             factor,
@@ -1569,19 +1536,6 @@ impl<'a, S: Jet> ForwardKernel<'a, S> {
             KernelRows { targets, points, weights }
         })
     }
-
-    /// Atom `k`'s standardised innovation `u` and its source state `z` at every inner
-    /// point of `targets`, the target fastest.
-    pub fn innovations(&self, targets: &Range<usize>, k: usize) -> (Vec<S>, Vec<S>) {
-        let axes = self.rules.len();
-        let row = k * axes..(k + 1) * axes;
-        let steps: Vec<S> = self.state_factor[row.clone()].iter().map(|f| f.scale(SQRT_2)).collect();
-        let targets = &self.targets[targets.clone()];
-        (
-            affine(targets.iter().map(|t| t.innovation[k].clone()).collect(), &self.innovation_slopes[row], &self.rules),
-            affine(targets.iter().map(|t| t.state[k].clone()).collect(), &steps, &self.rules),
-        )
-    }
 }
 
 /// The transition across one gap seen from its start: the inner points
@@ -1609,15 +1563,6 @@ pub(crate) struct BackwardKernel<'a, S> {
     state_factor: Vec<S>,
     /// `F⁻¹` times `state_factor`, lower triangular.
     standardised_factor: Vec<S>,
-}
-
-/// Where a state is at the end of a gap ([`BackwardKernel`]).
-struct Arrival<S> {
-    /// The mean at the gap's end, by atom.
-    centre: Vec<S>,
-    /// With readings there: the mean of the standardised innovation by axis, and
-    /// the log density of the readings.
-    read: Option<(Vec<S>, S)>,
 }
 
 impl<'a, S: Jet> BackwardKernel<'a, S> {
@@ -1654,12 +1599,14 @@ impl<'a, S: Jet> BackwardKernel<'a, S> {
         }
     }
 
-    fn arrival(&self, start: &[S]) -> Arrival<S> {
+    /// The state's mean at the gap's end, by atom, for the start `start`, and the log
+    /// density of the readings there.
+    fn arrival(&self, start: &[S]) -> (Vec<S>, Option<S>) {
         let centre: Vec<S> = self.transitions.iter().zip(start).map(|(transition, z)| transition.phi.mul(z)).collect();
-        let Some(law) = &self.readings else { return Arrival { centre, read: None } };
+        let Some(law) = &self.readings else { return (centre, None) };
         let (shift, density) = law.at(&centre);
         let steps = product(&self.innovation_factor, &shift, start.len());
-        Arrival { centre: centre.iter().zip(&steps).map(|(z, step)| z.add(step)).collect(), read: Some((shift, density)) }
+        (centre.iter().zip(&steps).map(|(z, step)| z.add(step)).collect(), Some(density))
     }
 
     /// `values` on `to`, at every inner point around each of `centres`, the centre
@@ -1692,13 +1639,7 @@ impl<'a, S: Jet> BackwardKernel<'a, S> {
     /// `starts`, the start fastest, with `L` the likelihood of the readings at the gap's
     /// end.
     pub fn terms(&self, starts: &[Vec<S>], factor: &FactorAround<S>, values: &[S]) -> Vec<S> {
-        let (centres, reads): (Vec<Vec<S>>, Vec<_>) = starts
-            .iter()
-            .map(|start| {
-                let Arrival { centre, read } = self.arrival(start);
-                (centre, read)
-            })
-            .unzip();
+        let (centres, reads): (Vec<Vec<S>>, Vec<Option<S>>) = starts.iter().map(|start| self.arrival(start)).unzip();
         let mut terms = factor.at(&centres);
         let values = self.read_around(&centres, values);
         for ((terms, values), &weight) in
@@ -1706,40 +1647,12 @@ impl<'a, S: Jet> BackwardKernel<'a, S> {
         {
             for ((term, value), read) in terms.iter_mut().zip(values).zip(&reads) {
                 *term = add_real(&term.add(value), weight);
-                if let Some((_, density)) = read {
+                if let Some(density) = read {
                     *term = term.add(density);
                 }
             }
         }
         terms
-    }
-
-    /// The standardised innovation `u` of every atom at every inner point of the
-    /// state `start`, where readings at the gap's end make it depend on the start.
-    /// `None` without them: [`Self::innovation_power`] then serves every start.
-    pub fn innovations(&self, start: &[S]) -> Option<Vec<Vec<S>>> {
-        let law = self.readings.as_ref()?;
-        let (shift, _) = self.arrival(start).read?;
-        let axes = start.len();
-        let mut by_atom = vec![Vec::new(); axes];
-        for (c, &k) in self.to.atoms.iter().enumerate() {
-            let slopes: Vec<S> = law.spread[c * axes..(c + 1) * axes].iter().map(|m| m.scale(SQRT_2)).collect();
-            by_atom[k] = affine(vec![shift[c].clone()], &slopes, &self.rules);
-        }
-        Some(by_atom)
-    }
-
-    /// `Π_k u_k^{powers[k]}` of the standardised innovations at every inner point of
-    /// any state, without readings at the gap's end.
-    pub fn innovation_power(&self, powers: &[u8]) -> Vec<f64> {
-        self.rules.iter().zip(&self.to.atoms).fold(vec![1.0], |products, (rule, &k)| {
-            rule.iter()
-                .flat_map(|x| {
-                    let factor = (SQRT_2 * x).powi(i32::from(powers[k]));
-                    products.iter().map(move |product| product * factor)
-                })
-                .collect()
-        })
     }
 }
 
