@@ -197,17 +197,6 @@ pub enum PartitionEdge {
     Crossing { tau: f64 },
 }
 
-impl PartitionEdge {
-    /// The boundary's z location at the row scalars `(a, b)`.
-    #[inline]
-    pub(crate) fn z_at(self, a: f64, b: f64) -> f64 {
-        match self {
-            Self::Fixed(z) => z,
-            Self::Crossing { tau } => (tau - a) / b,
-        }
-    }
-}
-
 pub const CELL_MOMENT_INLINE_CAPACITY: usize = 10;
 
 pub type CellMomentVec = SmallVec<[f64; CELL_MOMENT_INLINE_CAPACITY]>;
