@@ -133,36 +133,6 @@ fn timewiggle_time_jacobian_nonzero_at_zero_beta_linearization() {
 }
 
 #[test]
-fn survival_marginal_slope_advertises_outer_hvp_at_large_psi_dim() {
-    // `dummy_penalized_blockspec` materializes single-row designs, so the
-    // family row count must be 1 to satisfy the HVP availability row guard
-    // (`parameter_block_specs_match_rows`, added in 28a1c035f). The
-    // "large psi dim" under test is the 32-column block below, not `n`.
-    let n = 1usize;
-    let family = make_block_psi_test_family(n);
-    let specs = vec![
-        dummy_penalized_blockspec(0, 0),
-        dummy_penalized_blockspec(1, 31),
-        dummy_penalized_blockspec(1, 1),
-    ];
-    let options = BlockwiseFitOptions {
-        use_outer_hessian: true,
-        ..BlockwiseFitOptions::default()
-    };
-
-    let (gradient, hessian) = custom_family_outer_derivatives(&family, &specs, &options);
-
-    assert!(family.inner_coefficient_hessian_hvp_available(&specs));
-    assert!(family.outer_hyper_hessian_hvp_available(&specs));
-    assert_eq!(
-        family.exact_outer_derivative_order(&specs, &options),
-        ExactOuterDerivativeOrder::Second
-    );
-    assert_eq!(gradient, gam_problem::Derivative::Analytic);
-    assert_eq!(hessian, gam_problem::Derivative::Analytic);
-}
-
-#[test]
 fn exact_outer_row_work_gate_keeps_large_timewiggle_link_models_under_linear_flex_budget() {
     let link_runtime = test_link_deviation_runtime();
     let (time_wiggle_knots, time_wiggle_degree, time_wiggle_ncols) = standard_test_time_wiggle();

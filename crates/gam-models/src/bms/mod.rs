@@ -16,7 +16,7 @@ use crate::fit_orchestration::drivers::{
 use crate::inference::predict_io::FittedLatentScoreMap;
 use crate::marginal_slope_shared::{
     first_parameter_directional_order2_terms, first_parameter_order2_terms,
-    parameter_block_specs_match_rows, probit_frailty_scale,
+    probit_frailty_scale,
     psi_derivative_location, second_parameter_order2_terms,
 };
 use crate::model_types::UnifiedFitResult;

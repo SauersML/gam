@@ -755,10 +755,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
         &self,
         states: &[ParameterBlockState],
     ) -> Result<Option<Arc<dyn ExactNewtonJointHessianWorkspace>>, CustomFamilyError> {
-        let (specs, options) = (self.specs, self.options);
-        Ok(self
-            .family
-            .exact_newton_joint_hessian_workspace_with_options(states, specs, options)?)
+        Ok(self.family.exact_newton_joint_hessian_workspace(states, self.specs)?)
     }
 
     /// The log-likelihood of a trial, with the workspace it was read off, where the step is

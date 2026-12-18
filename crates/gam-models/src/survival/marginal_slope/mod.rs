@@ -49,7 +49,6 @@ pub use crate::survival::location_scale::SurvivalCovariateTermBlockTemplate;
 
 pub(crate) use crate::marginal_slope_shared::{
     chunked_row_reduction, first_parameter_directional_order2_terms,
-    parameter_block_specs_match_rows,
     probit_frailty_scale, psi_derivative_location,
 };
 

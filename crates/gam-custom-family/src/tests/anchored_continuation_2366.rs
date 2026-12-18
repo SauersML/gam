@@ -130,7 +130,7 @@ impl CustomFamily for Wells {
         self.potentials.len() > 1
     }
 
-    fn outer_hyper_hessian_dense_available(&self, specs: &[ParameterBlockSpec]) -> bool {
+    fn outer_hessian_available(&self, specs: &[ParameterBlockSpec]) -> bool {
         self.declares_outer_hessian && !specs.is_empty()
     }
 

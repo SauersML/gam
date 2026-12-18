@@ -1112,17 +1112,6 @@ impl CustomFamily for SurvivalLocationScaleFamily {
         )
     }
 
-    fn outer_hyper_hessian_hvp_available(
-        &self,
-        specs: &[crate::custom_family::ParameterBlockSpec],
-    ) -> bool {
-        self.validate_joint_specs(
-            specs,
-            "SurvivalLocationScaleFamily outer hyper Hessian HVP availability",
-        )
-        .is_ok()
-    }
-
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
         let (ll, block_gradients) =
             self.evaluate_log_likelihood_and_block_gradients(block_states)?;

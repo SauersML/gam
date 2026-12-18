@@ -99,7 +99,6 @@ impl StationarityRemainder {
         solved: &ModeCurvature,
         specs: &[ParameterBlockSpec],
         hyper_layout: &SharedCustomFamilyHyperLayout,
-        options: &BlockwiseFitOptions,
     ) -> Result<(Self, ModeCurvature), CustomFamilyError> {
         let unsupported = |reason: String| CustomFamilyError::UnsupportedConfiguration { reason };
         let missing = move |part: &str| {
@@ -117,7 +116,7 @@ impl StationarityRemainder {
             .clone()
             .ok_or_else(|| missing("the Hessian workspace"))?;
         let workspace = criterion
-            .exact_newton_joint_hessian_workspace_with_options(&solved.states, specs, options)?
+            .exact_newton_joint_hessian_workspace(&solved.states, specs)?
             .ok_or_else(|| missing("the Hessian workspace"))?;
         let hessian = symmetrized_square_matrix(
             workspace.hessian_dense()?.ok_or_else(|| missing("the Hessian"))?,
@@ -145,7 +144,7 @@ impl StationarityRemainder {
         };
         let families = [family.clone(), criterion.clone()];
         let (states, layout) = (Arc::clone(&solved.states), Arc::clone(hyper_layout));
-        let (specs, options) = (specs.to_vec(), options.clone());
+        let specs = specs.to_vec();
         let moved = OnceLock::<Vec<Array2<f64>>>::new();
         // `∂C/∂ψ` for every ψ. Neither family answers for one that moves no design.
         let along_psi = move |psi: usize, v: &Array1<f64>| {
@@ -155,9 +154,7 @@ impl StationarityRemainder {
             let mut curvatures = vec![Array2::<f64>::zeros((v.len(), v.len())); layout.len()];
             for (family, sign) in families.iter().zip([1.0, -1.0]) {
                 let workspace = family
-                    .exact_newton_joint_psi_workspace_with_options(
-                        &states, &specs, &layout, &options,
-                    )?
+                    .exact_newton_joint_psi_workspace(&states, &specs, &layout)?
                     .ok_or_else(|| missing("the ψ workspace"))?;
                 for (psi, curvature) in curvatures.iter_mut().enumerate() {
                     if let Some(terms) = workspace.first_order_terms(psi)? {

@@ -168,16 +168,11 @@ impl ModeCurvature {
         family: &F,
         inner: &BlockwiseInnerResult,
         specs: &[ParameterBlockSpec],
-        options: &BlockwiseFitOptions,
     ) -> Result<Self, CustomFamilyError> {
         let beta = flatten_state_betas(&inner.block_states, specs);
         let workspace = match inner.joint_workspace.clone() {
             Some(workspace) => Some(workspace),
-            None => family.exact_newton_joint_hessian_workspace_with_options(
-                &inner.block_states,
-                specs,
-                options,
-            )?,
+            None => family.exact_newton_joint_hessian_workspace(&inner.block_states, specs)?,
         };
         Ok(Self {
             beta,
@@ -219,7 +214,7 @@ impl ModeCurvature {
 /// [`JointDerivProvider`] owns the sign of the mode response.
 ///
 /// A family whose curvature moves with β and that publishes no second derivative of it has no
-/// outer Hessian. It says so in `outer_hyper_hessian_dense_available`.
+/// outer Hessian. It says so in `outer_hessian_available`.
 pub(crate) fn joint_curvature_drifts<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     states: &Arc<Vec<ParameterBlockState>>,
@@ -264,7 +259,7 @@ pub(crate) fn joint_curvature_drifts<F: CustomFamily + Clone + Send + Sync + 'st
                     reason: "the outer Hessian needs the second derivative of the family's \
                              curvature: implement \
                              `exact_newton_joint_hessiansecond_directional_derivative`, or \
-                             return false from `outer_hyper_hessian_dense_available` to search on \
+                             return false from `outer_hessian_available` to search on \
                              the gradient"
                         .to_string(),
                 });

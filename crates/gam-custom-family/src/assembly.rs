@@ -523,7 +523,7 @@ pub(crate) fn outerobjectiveefs<F: CustomFamily + Clone + Send + Sync + 'static>
 
     refuse_efs_where_the_cone_normalizer_is_priced(family, specs, &inner.block_states)?;
     let ranges = block_param_ranges(specs);
-    let mode = ModeCurvature::at(family, &inner, specs, options)?;
+    let mode = ModeCurvature::at(family, &inner, specs)?;
     mode.warm_up(EvalMode::ValueAndGradient)?;
     let drifts = mode.drifts(family, specs);
     let efs_eval = joint_outer_evaluate_efs(

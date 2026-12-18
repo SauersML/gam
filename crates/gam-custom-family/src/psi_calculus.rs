@@ -156,7 +156,6 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
         family: &F,
         states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
-        options: &BlockwiseFitOptions,
         layout: &SharedCustomFamilyHyperLayout,
         roots: &BlockPenaltyRoots,
         jeffreys: Option<&Arc<JeffreysCalculus<F>>>,
@@ -166,7 +165,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
         let second_order = eval_mode == EvalMode::ValueGradientHessian;
         let workspace = if second_order || family.exact_newton_joint_psi_workspace_for_first_order_terms()
         {
-            family.exact_newton_joint_psi_workspace_with_options(states, specs, layout, options)?
+            family.exact_newton_joint_psi_workspace(states, specs, layout)?
         } else {
             None
         };
