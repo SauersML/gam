@@ -45,10 +45,9 @@ pub(crate) fn inverse_link_failure_prob_checked(
 /// cloglog at `η ≈ 3.6`, logit at `η ≈ 37`), after which `1 − F` is a hard `0`
 /// while the model's survival is a representable number, and before that `1 − F`
 /// keeps only `ε/S` relative digits. The fitted likelihood never forms `1 − F`
-/// ([`inverse_link_survival_probvalue`]); this is the same value, with the
-/// inverse link's evaluation errors reported instead of panicking. The standard
-/// links use their closed forms ([`standard_link_survival_value`]); the stateful
-/// links use the shared cancellation-free complement
+/// either. The standard links use their closed forms
+/// ([`standard_link_survival_value`]); the stateful links use the shared
+/// cancellation-free complement
 /// ([`gam_solve::mixture_link::inverse_link_complement_for_inverse_link`]).
 pub(crate) fn inverse_link_survival_prob_checked(
     inverse_link: &InverseLink,
@@ -127,26 +126,6 @@ pub(crate) fn inverse_link_log_survival_checked(
     })
 }
 
-pub(crate) fn inverse_link_survival_probvalue(inverse_link: &InverseLink, eta: f64) -> f64 {
-    match inverse_link {
-        // SAFETY: survival families register only Probit/Logit/CLogLog/
-        // Identity/LatentCLogLog/BetaLogistic/Mixture inverse links;
-        // `validate_predict_inverse_link` rejects the log and reciprocal
-        // links upstream, so the `None` arm is unreachable on a validated
-        // survival model. A NaN sentinel there would silently corrupt the
-        // survival probability, so fail loudly on a contract violation instead.
-        InverseLink::Standard(link) => {
-            standard_link_survival_value(*link, eta).unwrap_or_else(|| {
-                panic!("the log and reciprocal inverse links are invalid for survival prediction")
-            })
-        }
-        InverseLink::LatentCLogLog(_)
-        | InverseLink::BetaLogistic(_)
-        | InverseLink::Mixture(_) => inverse_link_survival_prob_checked(inverse_link, eta)
-            .expect("validated inverse link should evaluate during prediction"),
-    }
-}
-
 #[cfg(test)]
 mod survival_prob_tail_tests {
     use super::*;
@@ -212,10 +191,9 @@ mod survival_prob_tail_tests {
         }
     }
 
-    /// The checked prediction value, the fit's unchecked value and the log-space
-    /// survival are one quantity, in both tails and at the centre.
+    /// The survival and the log-space survival are one quantity, in both tails and at the centre.
     #[test]
-    fn checked_unchecked_and_log_survival_agree() {
+    fn the_survival_and_its_logarithm_agree() {
         for link in [
             StandardLink::Probit,
             StandardLink::Logit,
@@ -228,8 +206,6 @@ mod survival_prob_tail_tests {
             // exp(−e⁶) ≈ 5e−176) while probit's 1 − Φ(6) would keep only ~7 digits.
             for eta in [-30.0, -3.0, -1.5, -0.4, 0.0, 0.37, 1.5, 3.0, 6.0] {
                 let s = checked(link, eta);
-                let unchecked = inverse_link_survival_probvalue(&inverse_link, eta);
-                assert_eq!(s, unchecked, "{link:?} at eta={eta}");
                 let log_s = inverse_link_log_survival_checked(&inverse_link, eta)
                     .expect("standard survival link evaluates at a finite eta");
                 assert!(s > 0.0, "{link:?} at eta={eta}: S underflowed to {s:e}");

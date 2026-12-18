@@ -1,7 +1,8 @@
 #![cfg(test)]
 //! Every derivative that a family with likelihood rows serves, against a Richardson
 //! difference of the one before it. The chain starts at the log-likelihood and runs
-//! along the coefficients and along the ψ that move its designs. The outer gradient
+//! along the coefficients, along the ψ that move its designs and along the family's own
+//! hyperparameters. The outer gradient
 //! and Hessian close it. An implicit design moves like its dense matrix.
 
 use super::dispersion_family::DispersionGlmLocationScaleFamily;
@@ -10,13 +11,18 @@ use super::*;
 use crate::custom_family::{
     CustomFamilyHyperLayout, CustomFamilyJointHyperResult, EmbeddedPsiDerivatives,
 };
-use crate::survival::location_scale::SurvivalLocationScaleFamily;
+use crate::survival::location_scale::{SurvivalBaselineThetaTangents, SurvivalLocationScaleFamily};
 use crate::test_support::design_derivative;
 use gam_problem::test_support::spec_from_dense;
-use gam_problem::{BetaLogisticState, EvalMode, LinearInequalityConstraints, PenaltyMatrix};
+use gam_problem::{
+    BetaLogisticState, EvalMode, LinearInequalityConstraints, LinkComponent, MixtureLinkSpec,
+    PenaltyMatrix,
+};
+use gam_solve::mixture_link::state_fromspec;
 use gam_terms::basis::{
     ImplicitDesignPsiDerivative, PsiDerivative, initializewiggle_knots_from_seed,
 };
+use ndarray::Array3;
 
 const N: usize = 12;
 const PT: usize = 3;
@@ -107,7 +113,8 @@ fn served<T>(answer: Result<Option<T>, String>) -> T {
 
 /// `H_a` as a matrix.
 fn hessian(terms: &gam_problem::ExactNewtonJointPsiTerms) -> Array2<f64> {
-    terms.hessian_psi_operator.as_ref().expect("the Hessian's motion is an operator").to_dense()
+    let operator = terms.hessian_psi_operator.as_ref();
+    operator.map_or_else(|| terms.hessian_psi.clone(), |operator| operator.to_dense())
 }
 
 fn scalar(value: f64) -> Array2<f64> {
@@ -118,12 +125,22 @@ fn column(vector: &Array1<f64>) -> Array2<f64> {
     vector.clone().insert_axis(Axis(1))
 }
 
+/// The hyperparameters of a family itself, which come after the ψ of its designs.
+struct OwnShapes<'a, F> {
+    count: usize,
+    /// The family with them at these values.
+    at: &'a dyn Fn(F, &[f64]) -> F,
+    /// What they add there to the predictors of the first block.
+    offset: &'a dyn Fn(&[f64]) -> Array1<f64>,
+}
+
 /// A family as a function of its case weights and predictor designs, which ψ
 /// move. `warp` is the wiggle's basis at the states of the predictor blocks, and
 /// `third_direction` says that the family has the ψ terms along every coefficient.
 struct Case<'a, F> {
     build: &'a dyn Fn(Array1<f64>, &[Array2<f64>]) -> F,
     predictors: Vec<MovingBlock>,
+    own: Option<OwnShapes<'a, F>>,
     warp: Option<&'a dyn Fn(&F, &[ParameterBlockState]) -> Array2<f64>>,
     beta: Array1<f64>,
     third_direction: bool,
@@ -145,7 +162,21 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Case<'_, F> {
         })
     }
 
-    fn states(&self, family: &F, designs: &[Array2<f64>], beta: &Array1<f64>) -> Vec<ParameterBlockState> {
+    fn family(&self, psi: &[f64], designs: &[Array2<f64>]) -> F {
+        let family = (self.build)(case_weights(), designs);
+        match &self.own {
+            Some(own) => (own.at)(family, &psi[self.design_axes()..]),
+            None => family,
+        }
+    }
+
+    fn states(
+        &self,
+        family: &F,
+        psi: &[f64],
+        designs: &[Array2<f64>],
+        beta: &Array1<f64>,
+    ) -> Vec<ParameterBlockState> {
         let mut start = 0;
         let mut states: Vec<ParameterBlockState> = designs
             .iter()
@@ -155,6 +186,9 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Case<'_, F> {
                 block(design, beta.slice(s![range]))
             })
             .collect();
+        if let Some(own) = &self.own {
+            states[0].eta += &(own.offset)(&psi[self.design_axes()..]);
+        }
         if let Some(warp) = self.warp {
             let basis = warp(family, &states);
             states.push(block(&basis, beta.slice(s![start..])));
@@ -179,7 +213,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Case<'_, F> {
         beta: &Array1<f64>,
     ) -> Arc<dyn ExactNewtonJointPsiWorkspace> {
         let designs = self.designs(psi);
-        let states = self.states(family, &designs, beta);
+        let states = self.states(family, psi, &designs, beta);
         let specs = self.specs(&designs, &states);
         let mut derivatives: Vec<_> = self
             .by_block(psi)
@@ -188,7 +222,8 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Case<'_, F> {
         if self.warp.is_some() {
             derivatives.push(Vec::new());
         }
-        let layout = CustomFamilyHyperLayout::new(derivatives, Vec::new(), Array1::zeros(psi.len()))
+        let own = (0..self.axes() - self.design_axes()).collect();
+        let layout = CustomFamilyHyperLayout::new(derivatives, own, Array1::zeros(psi.len()))
             .expect("layout");
         family
             .exact_newton_joint_psi_workspace(&states, &specs, &layout)
@@ -196,8 +231,12 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Case<'_, F> {
             .expect("the family has design motion")
     }
 
-    fn axes(&self) -> usize {
+    fn design_axes(&self) -> usize {
         self.predictors.iter().map(|block| block.first.len()).sum()
+    }
+
+    fn axes(&self) -> usize {
+        self.design_axes() + self.own.as_ref().map_or(0, |own| own.count)
     }
 
     fn direction(&self) -> Array1<f64> {
@@ -211,10 +250,11 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Case<'_, F> {
     /// block has a spec of zeros, so a score that reads its basis from there and not at the index
     /// fails (#4630), and so does one without the slope of the warp (#2621).
     fn check_coefficients(&self) {
-        let designs = self.designs(&vec![0.0; self.axes()]);
-        let family = (self.build)(case_weights(), &designs);
+        let origin = vec![0.0; self.axes()];
+        let designs = self.designs(&origin);
+        let family = self.family(&origin, &designs);
         let at = |along: &Array1<f64>, h: f64| {
-            self.states(&family, &designs, &(&self.beta + &(along * h)))
+            self.states(&family, &origin, &designs, &(&self.beta + &(along * h)))
         };
         let width = self.beta.len();
         let axis = |j: usize| Array1::from_shape_fn(width, |k| if j == k { 1.0 } else { 0.0 });
@@ -338,7 +378,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Case<'_, F> {
 
     fn check(&self) {
         self.check_coefficients();
-        let family_at = |psi: &[f64]| (self.build)(case_weights(), &self.designs(psi));
+        let family_at = |psi: &[f64]| self.family(psi, &self.designs(psi));
         let workspace_at =
             |psi: &[f64], beta: &Array1<f64>| self.workspace(&family_at(psi), psi, beta);
         let first = |a: usize, psi: &[f64], beta: &Array1<f64>| {
@@ -366,8 +406,9 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Case<'_, F> {
             assert_close(
                 &scalar(terms.objective_psi),
                 &richardson(|h| {
-                    let (family, designs) = (family_at(&along(a, h)), self.designs(&along(a, h)));
-                    let states = self.states(&family, &designs, beta);
+                    let psi = along(a, h);
+                    let (family, designs) = (family_at(&psi), self.designs(&psi));
+                    let states = self.states(&family, &psi, &designs, beta);
                     scalar(-family.log_likelihood_only(&states).expect("log-likelihood"))
                 }),
                 1e-7,
@@ -560,6 +601,7 @@ fn binomial_derivatives_match_differences_932() {
         Case {
             build: &|weights, _| binomial(link, weights),
             predictors: location_scale_predictors(),
+            own: None,
             warp: None,
             beta: location_scale_beta(),
             third_direction: false,
@@ -696,6 +738,7 @@ fn dispersion_derivatives_match_differences_1561() {
                 jeffreys_armed: true,
             },
             predictors: vec![MovingBlock::new(PT, 0, 0.4), MovingBlock::new(PLS, 0, 1.9)],
+            own: None,
             warp: None,
             beta: location_scale_beta(),
             third_direction: false,
@@ -709,6 +752,7 @@ fn gaussian_derivatives_match_differences_932() {
     Case {
         build: &|weights, _| gaussian(weights),
         predictors: location_scale_predictors(),
+        own: None,
         warp: None,
         beta: location_scale_beta(),
         third_direction: false,
@@ -730,6 +774,7 @@ fn binomial_wiggle_derivatives_match_differences_932() {
             jeffreys_armed: false,
         },
         predictors: location_scale_predictors(),
+        own: None,
         warp: Some(&|family, states| {
             let q0 = Array1::from_shape_fn(N, |i| -states[0].eta[i] * (-states[1].eta[i]).exp());
             family.wiggle_design(q0.view()).expect("basis")
@@ -754,6 +799,7 @@ fn gaussian_wiggle_derivatives_match_differences_932() {
             jeffreys_armed: false,
         },
         predictors: location_scale_predictors(),
+        own: None,
         warp: Some(&|family, states| family.wiggle_design(states[0].eta.view()).expect("basis")),
         beta: with_warp(location_scale_beta(), wiggle_width()),
         third_direction: false,
@@ -790,6 +836,7 @@ fn mean_wiggle_derivatives_match_differences_932() {
         Case {
             build: &|weights, _| mean_wiggle(link, weights),
             predictors: vec![MovingBlock::new(PT, 2, 0.4)],
+            own: None,
             warp: Some(&|family, states| family.wiggle_design(states[0].eta.view()).expect("basis")),
             beta: with_warp(mean_beta(), wiggle_width() - 1),
             third_direction: false,
@@ -899,11 +946,16 @@ fn the_outer_derivatives_of_a_location_scale_fit_match_differences() {
     check_criterion(&criterion(&gaussian(case_weights()), &predictors, None), &theta);
 }
 
-/// Two ψ move the location design and one moves the log-σ design. Blocks that
-/// vary with time stack their designs at exit and at entry and their rate. The knots
-/// of a `warp` reach that far to both sides of zero. One row entered at the origin and
-/// has no entry term, and one has the weight zero (#4278).
-fn check_survival(link: InverseLink, varying: bool, warp: Option<f64>) {
+/// Two ψ move the location design and one moves the log-σ design. The shape of a baseline moves
+/// the offsets of the time block (#3413), and `link` has as many shape parameters as it says
+/// (#2904). Blocks that vary with time stack their designs at exit and at entry and their rate. The
+/// knots of a `warp` reach that far to both sides of zero. One row entered at the origin and has no
+/// entry term, and one has the weight zero (#4278).
+fn check_survival(
+    (shapes, link): (usize, &dyn Fn(&[f64]) -> InverseLink),
+    varying: bool,
+    warp: Option<f64>,
+) {
     const TIME: usize = 2;
     let copies = if varying { 3 } else { 1 };
     let mut time = MovingBlock::stacked(3, TIME, 0, 0.7);
@@ -924,6 +976,22 @@ fn check_survival(link: InverseLink, varying: bool, warp: Option<f64>) {
         let q = Array1::from_shape_fn(N, |i| -states[1].eta[i] * (-states[2].eta[i]).exp());
         warp(q.view()).1
     };
+    // The time block stacks entry, exit and rate, and so do its offsets.
+    let baseline = MovingBlock::stacked(3, 1, 2, 3.3);
+    let tangents = |psi: &[f64]| {
+        let first = |copy: usize| {
+            Array2::from_shape_fn((N, 2), |(i, k)| baseline.first_at(k, psi)[[copy * N + i, 0]])
+        };
+        let second = |copy: usize| {
+            Array3::from_shape_fn((N, 2, 2), |(i, j, k)| baseline.second[j][k][[copy * N + i, 0]])
+        };
+        SurvivalBaselineThetaTangents {
+            entry: first(0),
+            exit: first(1),
+            deriv: first(2),
+            second: [0, 1, 2].map(second),
+        }
+    };
     Case {
         build: &|weights, designs| {
             let copy = |block: usize, copy: usize| {
@@ -934,7 +1002,7 @@ fn check_survival(link: InverseLink, varying: bool, warp: Option<f64>) {
                 n: N,
                 y: binary_response(),
                 w: weights,
-                inverse_link: link.clone(),
+                inverse_link: link(&vec![0.0; shapes]),
                 derivative_guard: 1e-8,
                 x_time_entry: Arc::new(copy(0, 0)),
                 x_time_exit: Arc::new(copy(0, 1)),
@@ -963,6 +1031,17 @@ fn check_survival(link: InverseLink, varying: bool, warp: Option<f64>) {
             MovingBlock::stacked(copies, PT, 2, 0.4),
             MovingBlock::stacked(copies, PLS, 1, 1.9),
         ],
+        own: Some(OwnShapes {
+            count: shapes + 2,
+            at: &|family: SurvivalLocationScaleFamily, psi: &[f64]| SurvivalLocationScaleFamily {
+                inverse_link: link(&psi[..shapes]),
+                baseline_theta_tangents: Some(Arc::new(tangents(&psi[shapes..]))),
+                ..family
+            },
+            offset: &|psi| {
+                (baseline.at(&psi[shapes..]) - &baseline.base).column(0).to_owned()
+            },
+        }),
         warp: if warped { Some(&at_exit) } else { None },
         beta: if warped { with_warp(base, width) } else { base },
         // The wiggle's row schedule stops at the fourth derivative.
@@ -975,17 +1054,24 @@ fn check_survival(link: InverseLink, varying: bool, warp: Option<f64>) {
 fn survival_derivatives_match_differences_3020() {
     for link in [StandardLink::Probit, StandardLink::Logit] {
         for varying in [false, true] {
-            check_survival(InverseLink::Standard(link), varying, None);
+            check_survival((0, &|_| InverseLink::Standard(link)), varying, None);
         }
     }
-    for link in [
-        InverseLink::Standard(StandardLink::CLogLog),
-        InverseLink::Standard(StandardLink::LogLog),
-        InverseLink::Standard(StandardLink::Cauchit),
-        InverseLink::BetaLogistic(BetaLogisticState::at(0.05, 0.1)),
-    ] {
-        check_survival(link, false, None);
+    for link in [StandardLink::CLogLog, StandardLink::LogLog, StandardLink::Cauchit] {
+        check_survival((0, &|_| InverseLink::Standard(link)), false, None);
     }
+    let beta_logistic = |shape: &[f64]| {
+        InverseLink::BetaLogistic(BetaLogisticState::at(0.05 + shape[0], 0.1 + shape[1]))
+    };
+    let mixture = |shape: &[f64]| {
+        let spec = MixtureLinkSpec {
+            components: vec![LinkComponent::Probit, LinkComponent::Logit, LinkComponent::CLogLog],
+            initial_rho: Array1::from_vec(vec![0.4 + shape[0], -0.3 + shape[1]]),
+        };
+        InverseLink::Mixture(state_fromspec(&spec).expect("a mixture"))
+    };
+    check_survival((2, &beta_logistic), false, None);
+    check_survival((2, &mixture), false, None);
 }
 
 /// The knots of a warp stay where the fit began, and the search takes the index beyond them.
@@ -994,7 +1080,8 @@ fn survival_derivatives_match_differences_3020() {
 #[test]
 fn survival_wiggle_derivatives_match_differences_3201() {
     for (varying, reach) in [(false, 1.5), (true, 1.5), (false, 0.6)] {
-        check_survival(InverseLink::Standard(StandardLink::Probit), varying, Some(reach));
+        let probit = |_: &[f64]| InverseLink::Standard(StandardLink::Probit);
+        check_survival((0, &probit), varying, Some(reach));
     }
 }
 

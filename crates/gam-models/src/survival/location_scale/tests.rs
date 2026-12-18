@@ -5,11 +5,15 @@
 
 use super::*;
 use crate::custom_family::evaluate_custom_family_joint_hyper_owned;
+use crate::gamlss::design_motion::PsiMotion;
+use crate::gamlss::likelihood_rows::{ChannelRowFamily, PointDerivatives};
 use gam_math::probability::normal_logsf;
 use gam_problem::test_support::spec_from_dense;
-use gam_problem::{BetaLogisticState, EvalMode, LinkComponent, MixtureLinkSpec};
+use gam_problem::{
+    BetaLogisticState, EvalMode, ExactNewtonJointPsiTerms, LinkComponent, MixtureLinkSpec,
+};
 use gam_solve::mixture_link::state_fromspec;
-use ndarray::{Array1, array};
+use ndarray::{Array1, Array3, array};
 
 mod event_rate;
 mod fits;
@@ -274,6 +278,21 @@ fn assert_slopes(
     }
 }
 
+/// What the `axes` hyperparameters of the family itself move at `states`.
+fn own_motion(
+    family: &Family,
+    states: &[ParameterBlockState],
+    axes: usize,
+) -> Arc<dyn ExactNewtonJointPsiWorkspace> {
+    let blocks = states.iter().map(|state| Array2::zeros((family.n, state.beta.len())));
+    let specs: Vec<_> = blocks.map(|design| spec_from_dense("block", design)).collect();
+    let layout = CustomFamilyHyperLayout::of_the_family(states.len(), Array1::zeros(axes));
+    family
+        .exact_newton_joint_psi_workspace(states, &specs, &layout.expect("a layout"))
+        .expect("the motions")
+        .expect("the family has shapes")
+}
+
 /// The shape of a parametric baseline moves the offsets of the time block (#3413).
 #[test]
 fn the_terms_of_a_baselines_shape_are_slopes_3413() {
@@ -281,23 +300,26 @@ fn the_terms_of_a_baselines_shape_are_slopes_3413() {
         entry: array![[0.3, -0.2], [0.0, 0.0], [-0.5, 0.4]],
         exit: array![[0.7, 0.1], [-0.4, 0.6], [0.2, -0.3]],
         deriv: array![[0.15, -0.05], [0.25, 0.1], [-0.1, 0.2]],
+        second: [0, 1, 2].map(|_| Array3::zeros((3, 2, 2))),
     });
     let u = array![0.4, -0.7, 0.25];
     for link in [probit(), beta_logistic([0.15, -0.25])] {
         let family =
             Family { baseline_theta_tangents: Some(tangents.clone()), ..family(link.clone()) };
         let states = states_at(&family, &array![0.35, 0.3, -0.1]);
+        let axes = family.link_param_axis_count() + tangents.axis_count();
+        let motion = own_motion(&family, &states, axes);
         for axis in 0..tangents.axis_count() {
-            let terms = family.baseline_theta_joint_psi_terms(&states, axis);
-            let drift =
-                family.baseline_theta_joint_psihessian_directional_derivative(&states, axis, &u);
+            let psi = family.link_param_axis_count() + axis;
+            let terms = motion.first_order_terms(psi);
+            let drift = motion.hessian_directional_derivative(psi, &u);
             let parts = [&tangents.entry, &tangents.exit, &tangents.deriv];
             let along: Array1<f64> =
                 parts.into_iter().flat_map(|part| part.column(axis).to_owned()).collect();
             assert_slopes(
                 &format!("{link:?}, axis {axis}"),
                 &terms.expect("the terms").expect("a shape axis"),
-                &drift.expect("the drift").expect("a shape axis"),
+                &drift.expect("the drift").expect("a shape axis").into_dense(),
                 |step| {
                     let mut states = states.clone();
                     states[Family::BLOCK_TIME].eta.scaled_add(step, &along);
@@ -333,14 +355,14 @@ fn the_terms_of_a_links_shape_are_slopes_2904() {
             let beta = [0.35].into_iter().chain(bend.clone()).chain([0.3, -0.1]).collect();
             let u = [0.4].into_iter().chain(bend.map(|c| 6.0 * c)).chain([-0.7, 0.25]).collect();
             let states = states_at(&family, &beta);
+            let motion = own_motion(&family, &states, 2);
             for axis in 0..2 {
-                let terms = family.link_param_joint_psi_terms(&states, axis);
-                let drift =
-                    family.link_param_joint_psihessian_directional_derivative(&states, axis, &u);
+                let terms = motion.first_order_terms(axis);
+                let drift = motion.hessian_directional_derivative(axis, &u);
                 assert_slopes(
                     &format!("{:?}, time wiggle {time_wiggle}, axis {axis}", link(shape)),
                     &terms.expect("the terms").expect("a shape axis"),
-                    &drift.expect("the drift").expect("a shape axis"),
+                    &drift.expect("the drift").expect("a shape axis").into_dense(),
                     |step| {
                         let mut shape = shape;
                         shape[axis] += step;
@@ -352,10 +374,27 @@ fn the_terms_of_a_links_shape_are_slopes_2904() {
     }
 }
 
-/// The criterion's gradient in the three strengths and the two shapes of the link is its slope
-/// (#2904). A ridge on every block keeps the inner solve from stalling.
+/// The partial along a link's shape has no fifth derivative, and says so instead of taking it as zero.
 #[test]
-fn the_criterions_gradient_in_the_links_shape_is_its_slope_2904() {
+fn the_partial_along_a_links_shape_refuses_a_fifth_derivative_2904() {
+    let family = family(beta_logistic([0.15, -0.25]));
+    let states = states_at(&family, &array![0.35, 0.3, -0.1]);
+    for axes in [&[0][..], &[0, 1]] {
+        let motion = ChannelRowFamily::<SLS_ROW_K>::own_motion(&family, &states, axes);
+        let PsiMotion::Likelihood(partial) = motion.expect("the partial") else {
+            panic!("a link's shape moves the likelihood");
+        };
+        let u = array![0.4, -0.7, 0.25];
+        assert!(partial.loss.along_each(&[&u]).is_ok());
+        assert!(partial.loss.along_each(&[&u, &u]).is_err());
+    }
+}
+
+/// The criterion's gradient in the three strengths, the two shapes of the link and one of the
+/// baseline is its slope, and its Hessian the slope of the gradient (#2904, #3413). A ridge on every
+/// block keeps the inner solve from stalling.
+#[test]
+fn the_criterions_derivatives_in_the_shapes_are_slopes_2904() {
     let block = |name: &str, design: &[f64], start: f64| ParameterBlockSpec {
         penalties: vec![PenaltyMatrix::Dense(Array2::eye(1))],
         initial_log_lambdas: array![0.0],
@@ -367,11 +406,29 @@ fn the_criterions_gradient_in_the_links_shape_is_its_slope_2904() {
         block("threshold", &[1.0, 0.4, -0.6], 0.35),
         block("log_sigma", &[1.0, -0.3, 0.5], -0.15),
     ];
-    let options = BlockwiseFitOptions { compute_covariance: false, ..Default::default() };
+    // The offsets of the time block are `slope·θ + bend·θ²/2`.
+    let slope = array![0.3, 0.1, -0.5, 0.7, -0.4, 0.2, 0.15, 0.25, -0.1];
+    let bend = array![-0.2, 0.3, 0.4, 0.1, 0.6, -0.3, 0.05, -0.1, 0.2];
+    let third = |of: &Array1<f64>, copy: usize| of.slice(s![3 * copy..3 * (copy + 1)]).to_owned();
+    let options =
+        BlockwiseFitOptions { compute_covariance: false, inner_tol: 1e-11, ..Default::default() };
     let evaluate = |theta: &Array1<f64>, warm_start: Option<&_>, mode: EvalMode| {
         let (rho, shape) = theta.view().split_at(Axis(0), 3);
-        let family = family(beta_logistic([shape[0], shape[1]]));
-        let layout = CustomFamilyHyperLayout::new(vec![Vec::new(); 3], vec![0, 1], shape.to_owned())
+        let tangent = &slope + &(&bend * shape[2]);
+        let first = |copy: usize| third(&tangent, copy).insert_axis(Axis(1));
+        let second = |copy: usize| third(&bend, copy).insert_axis(Axis(1)).insert_axis(Axis(2));
+        let family = Family {
+            baseline_theta_tangents: Some(Arc::new(SurvivalBaselineThetaTangents {
+                entry: first(0),
+                exit: first(1),
+                deriv: first(2),
+                second: [0, 1, 2].map(second),
+            })),
+            ..family(beta_logistic([shape[0], shape[1]]))
+        };
+        let mut specs = specs.clone();
+        specs[0].offset += &(0.5 * shape[2] * (&slope + &tangent));
+        let layout = CustomFamilyHyperLayout::of_the_family(3, shape.to_owned())
             .expect("the shapes' layout");
         let rho = rho.to_owned();
         let point = evaluate_custom_family_joint_hyper_owned(
@@ -382,21 +439,27 @@ fn the_criterions_gradient_in_the_links_shape_is_its_slope_2904() {
         assert!(point.inner_converged, "no inner mode at {theta}");
         point
     };
-    let theta = array![0.0, 0.0, 0.0, 0.15, -0.25];
-    let base = evaluate(&theta, None, EvalMode::ValueAndGradient);
-    assert_eq!(base.gradient.len(), theta.len());
+    let close = |what: String, exact: f64, slope: f64| {
+        let band = 1e-4 * slope.abs().max(1.0);
+        assert!((exact - slope).abs() <= band, "{what}: {exact} for {slope}");
+    };
+    let theta = array![0.0, 0.0, 0.0, 0.15, -0.25, 0.2];
+    let base = evaluate(&theta, None, EvalMode::ValueGradientHessian);
+    let hessian = base.outer_hessian.as_ref().expect("the criterion has an exact Hessian");
+    assert_eq!([base.gradient.len(), hessian.nrows()], [theta.len(); 2]);
     let h = 1e-4;
-    let slopes = Array1::from_shape_fn(theta.len(), |k| {
+    for k in 0..theta.len() {
         let [above, below] = [h, -h].map(|step| {
             let mut moved = theta.clone();
             moved[k] += step;
-            evaluate(&moved, Some(&base.warm_start), EvalMode::ValueOnly).objective
+            evaluate(&moved, Some(&base.warm_start), EvalMode::ValueAndGradient)
         });
-        (above - below) / (2.0 * h)
-    });
-    for (k, (&exact, &slope)) in base.gradient.iter().zip(&slopes).enumerate() {
-        let band = 1e-4 * slope.abs().max(1.0);
-        assert!((exact - slope).abs() <= band, "axis {k}: {} for {slopes}", base.gradient);
+        let slope = (above.objective - below.objective) / (2.0 * h);
+        close(format!("axis {k}"), base.gradient[k], slope);
+        for j in 0..theta.len() {
+            let slope = (above.gradient[j] - below.gradient[j]) / (2.0 * h);
+            close(format!("axes {j} and {k}"), hessian[[j, k]], slope);
+        }
     }
 }
 

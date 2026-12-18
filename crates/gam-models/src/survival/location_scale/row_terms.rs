@@ -14,8 +14,7 @@
 use super::*;
 use gam_solve::estimate::EstimationError;
 use gam_solve::mixture_link::{
-    BernoulliSide, LinkParamPartials, bernoulli_log_jet6_for_inverse_link,
-    inverse_link_pdfthird_derivative_param_partials, link_param_partials,
+    BernoulliSide, LinkShapeLadder, bernoulli_log_jet6_for_inverse_link, link_shape_ladder,
     log_density_jet_for_inverse_link,
 };
 
@@ -36,6 +35,8 @@ pub(crate) struct SurvivalExactRowKernel {
     /// The row's log-likelihood. In the far tail the parts are astronomically large and
     /// nearly cancel, so it is not their sum but [`LinkLog::over_entry`]'s.
     pub(crate) log_likelihood: f64,
+    /// Whether the last derivative of the parts is missing, as in the partial along a link's shape.
+    pub(crate) ends_at_fourth: bool,
 }
 
 impl SurvivalExactRowKernel {
@@ -47,6 +48,7 @@ impl SurvivalExactRowKernel {
         log_scale: 0.0,
         far_tail: None,
         log_likelihood: 0.0,
+        ends_at_fourth: false,
     };
 
     /// The row with its parts multiplied by `factor`, as a Hessian that is factorized in
@@ -185,70 +187,69 @@ impl LinkLog {
         }
     }
 
-    /// The partials of [`Self::jet`] along each shape parameter of the link (#2904),
-    /// through the third derivative: what a gradient, a Hessian and the Hessian's
-    /// derivative read. The survival is the stable complement the values take, which stays
-    /// representable where `1 − μ` rounds to zero.
-    fn shape_partials(self, link: &InverseLink, eta: f64) -> Result<Vec<[f64; 6]>, String> {
-        let failed = |error: EstimationError| {
-            format!("inverse-link shape partials failed at eta={eta}: {error}")
+    /// The partial of [`Self::jet`] and of its first four derivatives along the shape parameter
+    /// `axes` of the link, or along two of them (#2904). With `x` the survival or the density,
+    /// `∂_i ln x = x_i/x` and `∂_i∂_j ln x = x_ij/x − (x_i/x)·(x_j/x)`, and each is differentiated
+    /// in the index as a quotient. The survival is the stable complement that the values take, which
+    /// stays representable where `1 − μ` rounds to zero. The fifth derivative is not formed, and a
+    /// row of these refuses it ([`SurvivalExactRowKernel::ends_at_fourth`]).
+    fn shape_partial(
+        self,
+        link: &InverseLink,
+        eta: f64,
+        axes: &[usize],
+    ) -> Result<[f64; 6], String> {
+        let refused = |reason: String| {
+            String::from(SurvivalLocationScaleError::NumericalFailure {
+                reason: format!("the inverse link's shape partials at eta={eta}: {reason}"),
+            })
         };
-        let moved = match link_param_partials(link, eta) {
-            Some(LinkParamPartials::BetaLogistic(partials)) => {
-                vec![partials.djet_depsilon, partials.djet_dlog_delta]
-            }
-            Some(LinkParamPartials::Mixture(partials)) => partials.djet_drho,
-            None => return Ok(Vec::new()),
+        let LinkShapeLadder { value, first, second } = link_shape_ladder(link, eta)
+            .ok_or_else(|| refused("the link has no shape parameters".to_string()))?;
+        let own = |[_, survival, d1, d2, d3, d4, d5]: [f64; 7]| match self {
+            Self::Survival => [survival, -d1, -d2, -d3, -d4],
+            Self::Density => [d1, d2, d3, d4, d5],
         };
-        let jet = inverse_link_jet_for_inverse_link(link, eta).map_err(failed)?;
-        let positive = |value: f64, what: &str| {
-            if value.is_finite() && value > 0.0 {
-                return Ok(value);
-            }
-            Err(String::from(SurvivalLocationScaleError::NumericalFailure {
-                reason: format!("inverse-link {what} must be positive, got {value} at eta={eta}"),
-            }))
-        };
-        match self {
-            Self::Survival => {
-                let survival = positive(inverse_link_survival_probvalue(link, eta), "survival")?;
-                let values = [survival, -jet.d1, -jet.d2, -jet.d3];
-                let partials = moved.iter().map(|partial| {
-                    log_partial(values, [partial.mu, partial.d1, partial.d2, partial.d3].map(|v| -v))
-                });
-                Ok(partials.collect())
-            }
-            Self::Density => {
-                let density = positive(jet.d1, "density")?;
-                let third =
-                    inverse_link_pdfthird_derivative_for_inverse_link(link, eta).map_err(failed)?;
-                let moved_third = inverse_link_pdfthird_derivative_param_partials(link, eta)
-                    .ok_or("an inverse link with shape parameters has no density partials")?;
-                let values = [density, jet.d2, jet.d3, third];
-                let partials = moved.iter().zip(moved_third).map(|(partial, third)| {
-                    log_partial(values, [partial.d1, partial.d2, partial.d3, third])
-                });
-                Ok(partials.collect())
-            }
+        let own_value = own(value);
+        if !(own_value[0].is_finite() && own_value[0] > 0.0) {
+            return Err(refused(format!("{self:?} must be positive, got {}", own_value[0])));
         }
+        let relative = |partial: [f64; 7]| quotient(own(partial), own_value);
+        let [value, d1, d2, d3, d4] = match *axes {
+            [axis] => relative(first[axis]),
+            [i, j] => {
+                let both = product(relative(first[i]), relative(first[j]));
+                let relative = relative(second[i][j]);
+                std::array::from_fn(|k| relative[k] - both[k])
+            }
+            _ => return Err(refused(format!("no derivative along {} of them", axes.len()))),
+        };
+        Ok([value, d1, d2, d3, d4, 0.0])
     }
 }
 
-/// The partial of `ln x` and of its first three derivatives, for `x` with the value and
-/// derivatives `x` whose partials are `moved`. With `ρₖ = xₖ/x`: `(ln x)′ = ρ₁`,
-/// `(ln x)″ = ρ₂ − ρ₁²`, `(ln x)‴ = ρ₃ − 3ρ₁ρ₂ + 2ρ₁³`.
-fn log_partial(x: [f64; 4], moved: [f64; 4]) -> [f64; 6] {
-    let [_, r1, r2, _] = x.map(|value| value / x[0]);
-    let [m1, m2, m3] =
-        std::array::from_fn(|k| (moved[k + 1] - x[k + 1] / x[0] * moved[0]) / x[0]);
-    [
-        moved[0] / x[0],
-        m1,
-        m2 - 2.0 * r1 * m1,
-        m3 - 3.0 * (m1 * r2 + r1 * m2) + 6.0 * r1 * r1 * m1,
-        0.0,
-        0.0,
-    ]
+/// The binomial coefficients through the fourth row.
+const CHOOSE: [[f64; 5]; 5] = [
+    [1.0, 0.0, 0.0, 0.0, 0.0],
+    [1.0, 1.0, 0.0, 0.0, 0.0],
+    [1.0, 2.0, 1.0, 0.0, 0.0],
+    [1.0, 3.0, 3.0, 1.0, 0.0],
+    [1.0, 4.0, 6.0, 4.0, 1.0],
+];
+
+/// `x·y` and its first four derivatives, from those of both.
+fn product(x: [f64; 5], y: [f64; 5]) -> [f64; 5] {
+    std::array::from_fn(|k| (0..=k).map(|l| CHOOSE[k][l] * x[l] * y[k - l]).sum())
+}
+
+/// `x/y` and its first four derivatives, from those of both: `x = (x/y)·y`, solved order by order.
+fn quotient(x: [f64; 5], y: [f64; 5]) -> [f64; 5] {
+    let mut quotient = [0.0; 5];
+    for k in 0..5 {
+        let known: f64 = (1..=k).map(|l| CHOOSE[k][l] * y[l] * quotient[k - l]).sum();
+        quotient[k] = (x[k] - known) / y[0];
+    }
+    quotient
 }
 
 /// `log g` and its first five derivatives, continued below the modelling floor by its own
@@ -445,39 +446,37 @@ impl SurvivalLocationScaleFamily {
         Ok(Some(kernel))
     }
 
-    /// The partials of the row's likelihood along the `axes` shape parameters of the link
-    /// (#2904), as rows of their own: the row programs are linear in a row's parts, so on
-    /// these they return the partials of its gradient, Hessian and third derivative. The
-    /// event rate and the scale don't read the link.
-    pub(crate) fn link_shape_partial_rows(
+    /// The partial of the row's likelihood along the shape parameter `axes` of the link, or along
+    /// two of them (#2904), as a row of its own: the row programs are linear in a row's parts, so on
+    /// this one they return the partials of its gradient, of its Hessian and of that matrix's
+    /// derivatives. The event rate and the scale don't read the link.
+    pub(crate) fn link_shape_partial(
         &self,
         dynamic: &SurvivalDynamicGeometry,
         row: usize,
-        axes: usize,
-    ) -> Result<Vec<SurvivalExactRowKernel>, String> {
-        let mut rows = vec![SurvivalExactRowKernel::NONE; axes];
+        axes: &[usize],
+    ) -> Result<Option<SurvivalExactRowKernel>, String> {
         if self.w[row] <= 0.0 {
-            return Ok(rows);
+            return Ok(None);
         }
         let d = validated_event_target(self.y[row], row)?;
         let state = self.row_predictor_state_at(dynamic, row);
         let [entry, survived, event] = row_weights(self.w[row], d, state.entry_active);
+        let (u0, u1) = (state.h0 + state.q0, state.h1 + state.q1);
+        let mut kernel = SurvivalExactRowKernel::NONE;
         if entry != 0.0 {
-            let partials =
-                LinkLog::Survival.shape_partials(&self.inverse_link, state.h0 + state.q0)?;
-            for (kernel, partial) in rows.iter_mut().zip(&partials) {
-                accumulate(&mut kernel.u0, entry, partial);
-            }
+            let partial = LinkLog::Survival.shape_partial(&self.inverse_link, u0, axes)?;
+            accumulate(&mut kernel.u0, entry, &partial);
         }
         for (log, weight) in [(LinkLog::Survival, survived), (LinkLog::Density, event)] {
             if weight != 0.0 {
-                let partials = log.shape_partials(&self.inverse_link, state.h1 + state.q1)?;
-                for (kernel, partial) in rows.iter_mut().zip(&partials) {
-                    accumulate(&mut kernel.u1, -weight, partial);
-                }
+                let partial = log.shape_partial(&self.inverse_link, u1, axes)?;
+                accumulate(&mut kernel.u1, -weight, &partial);
             }
         }
-        Ok(rows)
+        kernel.log_likelihood = -(kernel.u0[0] + kernel.u1[0]);
+        kernel.ends_at_fourth = true;
+        Ok(Some(kernel))
     }
 }
 

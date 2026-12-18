@@ -251,6 +251,7 @@ fn a_level_that_another_block_can_take_is_fixed() {
         spec.baseline_theta_tangents = Some(Arc::new(SurvivalBaselineThetaTangents {
             entry: exit.clone(),
             deriv: Array2::zeros(exit.dim()),
+            second: [0, 1, 2].map(|_| Array3::zeros((n, exit.ncols(), exit.ncols()))),
             exit,
         }));
         assert_eq!(fixed(&spec).0, taken);

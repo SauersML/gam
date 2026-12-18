@@ -955,12 +955,6 @@ pub struct BetaLogisticJetWithParamPartials {
     pub d2d1_dparams2: Array2<f64>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum LinkParamPartials {
-    Mixture(MixtureJetWithRhoPartials),
-    BetaLogistic(BetaLogisticJetWithParamPartials),
-}
-
 pub(crate) fn validate_mixturespec(spec: &MixtureLinkSpec) -> Result<(), String> {
     if spec.components.is_empty() {
         return Err("mixture link requires at least 1 component".to_string());
@@ -1084,19 +1078,6 @@ pub fn inverse_link_jet_for_inverse_link(
             Ok(beta_logistic_inverse_link_jet(eta, state))
         }
         InverseLink::Mixture(state) => Ok(mixture_inverse_link_jet(state, eta)),
-    }
-}
-
-/// The jet's partials in the shape parameters of a link that has some.
-pub fn link_param_partials(link: &InverseLink, eta: f64) -> Option<LinkParamPartials> {
-    match link {
-        InverseLink::Standard(_) | InverseLink::LatentCLogLog(_) => None,
-        InverseLink::BetaLogistic(state) => Some(LinkParamPartials::BetaLogistic(
-            beta_logistic_inverse_link_jetwith_param_partials(eta, state),
-        )),
-        InverseLink::Mixture(state) => Some(LinkParamPartials::Mixture(
-            mixture_inverse_link_jetwith_rho_partials(state, eta),
-        )),
     }
 }
 
@@ -1235,41 +1216,58 @@ pub fn inverse_link_pdfthird_derivative_for_inverse_link(
     inverse_link_derivatives::<4>(link, eta).map(|derivatives| derivatives[3])
 }
 
-/// θ-partials of the inverse-link density's third derivative `f‴ = ∂⁴μ/∂η⁴`,
-/// the quantity [`inverse_link_pdfthird_derivative_for_inverse_link`] returns,
-/// one per free shape parameter in [`LinkParamPartials`] order: `(ε, log δ)` for
-/// Beta-Logistic, the free logits for a mixture. `None` for a link with
-/// no shape parameters. The jet partials stop at `f″`; a survival row program
-/// needs this one order further for the mixed information drift of a shape axis
-/// (#2904).
-pub fn inverse_link_pdfthird_derivative_param_partials(
-    link: &InverseLink,
-    eta: f64,
-) -> Option<Vec<f64>> {
+/// `[μ, 1 − μ, μ′, …, μ⁽⁵⁾]` of a link that has shape parameters, at one `η`, with the first and
+/// second partials in them. They are `(ε, log δ)` for a beta-logistic link and the free logits for a
+/// mixture. The complement isn't formed from the mean, so a small survival keeps its digits.
+#[derive(Clone, Debug)]
+pub struct LinkShapeLadder {
+    pub value: [f64; 7],
+    /// By parameter.
+    pub first: Vec<[f64; 7]>,
+    /// By pair of parameters.
+    pub second: Vec<Vec<[f64; 7]>>,
+}
+
+/// `None` for a link without shape parameters.
+pub fn link_shape_ladder(link: &InverseLink, eta: f64) -> Option<LinkShapeLadder> {
     match link {
         InverseLink::Standard(_) | InverseLink::LatentCLogLog(_) => None,
         InverseLink::BetaLogistic(state) => {
-            let [.., fourth] = beta_logistic_shape_towers(eta, state);
-            Some(fourth.g.to_vec())
+            let [mean, derivatives @ ..] = beta_logistic_shape_towers(eta, state);
+            let partial = |of: &dyn Fn(&Order2<2>) -> f64| {
+                let [d1, d2, d3, d4, d5] = derivatives.each_ref().map(of);
+                [of(&mean), -of(&mean), d1, d2, d3, d4, d5]
+            };
+            let [mu, complement] = beta_logistic_probabilities(eta, state);
+            let [d1, d2, d3, d4, d5, _] = beta_logistic_inverse_link_derivatives(eta, state);
+            let pairs = |i: usize| (0..2).map(|j| partial(&|tower| tower.h[i][j])).collect();
+            Some(LinkShapeLadder {
+                value: [mu, complement, d1, d2, d3, d4, d5],
+                first: (0..2).map(|i| partial(&|tower| tower.g[i])).collect(),
+                second: (0..2).map(pairs).collect(),
+            })
         }
         InverseLink::Mixture(state) => {
-            // `f‴ = Σ_j π_j f_j‴` with softmax weights, so a free logit moves it as
-            // `∂f‴/∂ρ_j = π_j (f_j‴ − f‴)`, the rule the jet partials use.
-            let k = state.components.len().min(state.pi.len());
-            let component_third: Vec<f64> = state.components[..k]
-                .iter()
-                .map(|&component| component_derivatives::<4>(component, eta)[3])
-                .collect();
-            let mixed_third: f64 = component_third
-                .iter()
-                .zip(state.pi.iter())
-                .map(|(&third, &weight)| weight * third)
-                .sum();
-            Some(
-                (0..k.saturating_sub(1))
-                    .map(|j| state.pi[j] * (component_third[j] - mixed_third))
-                    .collect(),
-            )
+            let of_component = |component: LinkComponent| {
+                let [d1, d2, d3, d4, d5] = component_derivatives(component, eta);
+                let mean = component_mean(component, eta);
+                [mean, component_complement(component, eta), d1, d2, d3, d4, d5]
+            };
+            // Every entry is `f = Σ_j π_j·f_j` with softmax weights, so its partials are
+            // `g_j = π_j·(f_j − f)` and `(1[j = k] − π_k)·g_j − π_j·g_k`.
+            let (value, weights) = (mixture_sum(state, &of_component), &state.pi);
+            let free = state.components.len().saturating_sub(1);
+            let partial = |j: usize| {
+                let own = of_component(state.components[j]);
+                std::array::from_fn(|entry| weights[j] * (own[entry] - value[entry]))
+            };
+            let first: Vec<[f64; 7]> = (0..free).map(partial).collect();
+            let pair = |j: usize, k: usize| {
+                let own = if j == k { 1.0 - weights[k] } else { -weights[k] };
+                std::array::from_fn(|entry| own * first[j][entry] - weights[j] * first[k][entry])
+            };
+            let second = (0..free).map(|j| (0..free).map(|k| pair(j, k)).collect()).collect();
+            Some(LinkShapeLadder { value, first, second })
         }
     }
 }
@@ -1486,12 +1484,12 @@ pub fn beta_logistic_inverse_link_jet(eta: f64, state: &BetaLogisticState) -> In
     InverseLinkJet { mu, d1, d2, d3 }
 }
 
-/// `μ` and its first four `η`-derivatives, each with its first and second partials in
+/// `μ` and its first five `η`-derivatives, each with its first and second partials in
 /// `(epsilon, log_delta)`.
 ///
 /// `μ = P(Z ≤ x)` with `x = E Z + s·η`, so each derivative is a power of `s` times the density at
 /// `x`, times a polynomial in `a(1 − u) − b·u` and the derivatives of `u = logistic(x)`.
-fn beta_logistic_shape_towers(eta: f64, state: &BetaLogisticState) -> [Order2<2>; 5] {
+fn beta_logistic_shape_towers(eta: f64, state: &BetaLogisticState) -> [Order2<2>; 6] {
     let law = state.law();
     let epsilon = Order2::<2>::variable(state.epsilon(), 0);
     let center = Order2::<2>::variable(state.log_delta(), 1);
@@ -1515,6 +1513,7 @@ fn beta_logistic_shape_towers(eta: f64, state: &BetaLogisticState) -> [Order2<2>
     let u2 = u1 * one_minus_2u;
     let u3 = u2 * one_minus_2u - 2.0 * u1 * u1;
     let u4 = u3 * one_minus_2u - 6.0 * u1 * u2;
+    let u5 = u4 * one_minus_2u - 8.0 * u1 * u3 - 6.0 * u2 * u2;
     let of_latent = |[f, f1, f2]: [f64; 3]| latent.compose_unary([f, f1, f2, 0.0, 0.0]);
     let log_d1 = law.log_density(latent.v);
     let exp_from = |mut log_density: Order2<2>| {
@@ -1530,6 +1529,7 @@ fn beta_logistic_shape_towers(eta: f64, state: &BetaLogisticState) -> [Order2<2>
     let slope_squared = slope * slope;
     let curvature = c * of_latent([u1, u2, u3]);
     let third = c * of_latent([u2, u3, u4]);
+    let fourth = c * of_latent([u3, u4, u5]);
 
     // The probability at a fixed `x`, then the motion of `x`.
     let fixed_density = exp_from(a * ln_u + b * ln_one_minus_u + minus_log_beta);
@@ -1566,6 +1566,14 @@ fn beta_logistic_shape_towers(eta: f64, state: &BetaLogisticState) -> [Order2<2>
         scale_squared
             * scale_squared
             * (density * (slope * (slope_squared + curvature * -3.0) - third)),
+        scale_squared
+            * scale_squared
+            * scale
+            * (density
+                * (slope_squared * (slope_squared + curvature * -6.0)
+                    + curvature * curvature * 3.0
+                    - slope * third * 4.0
+                    - fourth)),
     ]
 }
 
@@ -1574,7 +1582,7 @@ pub fn beta_logistic_inverse_link_jetwith_param_partials(
     eta: f64,
     state: &BetaLogisticState,
 ) -> BetaLogisticJetWithParamPartials {
-    let [mu, d1, d2, d3, _] = beta_logistic_shape_towers(eta, state);
+    let [mu, d1, d2, d3, ..] = beta_logistic_shape_towers(eta, state);
     let partial = |axis: usize| InverseLinkJet {
         mu: mu.g[axis],
         d1: d1.g[axis],
@@ -1688,9 +1696,9 @@ mod tests {
         assert!(failures.is_empty(), "{failures:#?}");
     }
 
-    /// The first partials in the shape parameters, of the jet and of the density's third
-    /// derivative (#2904), and the second ones of `μ` and `d1` (#2665), are the slopes of
-    /// what they are partials of. A link without shape parameters has none.
+    /// The first and second partials in the shape parameters are the slopes of the ladder and of its
+    /// first partials (#2904), and the second partials of the jets are the same ones (#2665). A link
+    /// without shape parameters has none.
     #[test]
     fn the_shape_partials_of_a_link_are_slopes_2665() {
         type Family<'a> = &'a dyn Fn(&[f64]) -> InverseLink;
@@ -1709,68 +1717,67 @@ mod tests {
             ("beta-logistic", &beta_at, vec![0.55, 0.6]),
             ("mixture", &blend_at, vec![0.3, -0.6, 0.2]),
         ];
-        let values = |link: &InverseLink, eta: f64| -> [f64; 5] {
-            let jet = inverse_link_jet_for_inverse_link(link, eta).expect("a jet");
-            let fourth =
-                inverse_link_pdfthird_derivative_for_inverse_link(link, eta).expect("finite eta");
-            [jet.mu, jet.d1, jet.d2, jet.d3, fourth]
-        };
-        let partials = |link: &InverseLink, eta: f64| -> (Vec<[f64; 5]>, [Array2<f64>; 2]) {
-            let (first, second) = match link_param_partials(link, eta).expect("shape parameters") {
-                LinkParamPartials::BetaLogistic(out) => (
-                    vec![out.djet_depsilon, out.djet_dlog_delta],
-                    [out.d2mu_dparams2, out.d2d1_dparams2],
-                ),
-                LinkParamPartials::Mixture(out) => {
-                    (out.djet_drho, [out.d2mu_drho2, out.d2d1_drho2])
-                }
-            };
-            let fourth = inverse_link_pdfthird_derivative_param_partials(link, eta)
-                .expect("shape parameters");
-            assert_eq!(first.len(), fourth.len());
-            let first = first
-                .iter()
-                .zip(&fourth)
-                .map(|(jet, &fourth)| [jet.mu, jet.d1, jet.d2, jet.d3, fourth])
-                .collect();
-            (first, second)
-        };
         let h = 1e-5;
         for (name, family, theta) in &cases {
             for eta in [-3.0, -0.4, 0.37, 1.7] {
-                let (first, second) = partials(&family(theta), eta);
-                assert_eq!(first.len(), theta.len(), "{name}");
+                let ladder = |theta: &[f64]| {
+                    link_shape_ladder(&family(theta), eta).expect("a link with shape parameters")
+                };
+                let close = |what: &str, exact: &[f64], other: &[f64]| {
+                    assert_eq!(exact.len(), other.len(), "{name}, {what}");
+                    for (entry, (exact, other)) in exact.iter().zip(other).enumerate() {
+                        let band = 1.0e-9 + 1.0e-6 * exact.abs().max(other.abs());
+                        assert!(
+                            (exact - other).abs() <= band,
+                            "{name} {theta:?} at {eta}, {what}, entry {entry}: {exact:e} against \
+                             {other:e}"
+                        );
+                    }
+                };
+                let link = family(theta);
+                let LinkShapeLadder { value, first, second } = ladder(theta);
+                assert_eq!([first.len(), second.len()], [theta.len(); 2], "{name}");
+                let mu = inverse_link_jet_for_inverse_link(&link, eta).expect("a jet").mu;
+                let derivatives = inverse_link_derivatives::<5>(&link, eta).expect("derivatives");
+                close("the ladder", &value[..2], &[mu, 1.0 - mu]);
+                close("the ladder", &value[2..], &derivatives);
                 for axis in 0..theta.len() {
                     let moved = |step: f64| {
                         let mut theta = theta.clone();
                         theta[axis] += step;
-                        family(&theta)
+                        ladder(&theta)
                     };
                     let (above, below) = (moved(h), moved(-h));
-                    let slope = |up: f64, down: f64| (up - down) / (2.0 * h);
-                    let (up, down) = (values(&above, eta), values(&below, eta));
-                    let mut pairs: Vec<(f64, f64)> =
-                        (0..5).map(|q| (first[axis][q], slope(up[q], down[q]))).collect();
-                    let (up, down) = (partials(&above, eta).0, partials(&below, eta).0);
+                    let slope = |above: &[f64; 7], below: &[f64; 7]| -> [f64; 7] {
+                        std::array::from_fn(|k| (above[k] - below[k]) / (2.0 * h))
+                    };
+                    let what = format!("parameter {axis}");
+                    close(&what, &first[axis], &slope(&above.value, &below.value));
                     for other in 0..theta.len() {
-                        for (q, second) in second.iter().enumerate() {
-                            pairs.push((second[[other, axis]], slope(up[other][q], down[other][q])));
-                        }
+                        let what = format!("parameters {other} and {axis}");
+                        let slope = slope(&above.first[other], &below.first[other]);
+                        close(&what, &second[other][axis], &slope);
                     }
-                    for (entry, (exact, slope)) in pairs.into_iter().enumerate() {
-                        let band = 1.0e-9 + 1.0e-6 * exact.abs().max(slope.abs());
-                        assert!(
-                            (exact - slope).abs() <= band,
-                            "{name} {theta:?} at {eta}, axis {axis}, entry {entry}: {exact:e} \
-                             against {slope:e}"
-                        );
+                }
+                let [of_mean, of_slope] = match &link {
+                    InverseLink::BetaLogistic(state) => {
+                        let jets = beta_logistic_inverse_link_jetwith_param_partials(eta, state);
+                        [jets.d2mu_dparams2, jets.d2d1_dparams2]
                     }
+                    InverseLink::Mixture(state) => {
+                        let jets = mixture_inverse_link_jetwith_rho_partials(state, eta);
+                        [jets.d2mu_drho2, jets.d2d1_drho2]
+                    }
+                    _ => panic!("{name} has no jets with partials"),
+                };
+                for (matrix, entry) in [(of_mean, 0), (of_slope, 2)] {
+                    let pairs: Vec<f64> = second.iter().flatten().map(|pair| pair[entry]).collect();
+                    close("the jets' pairs", &pairs, &matrix.iter().copied().collect::<Vec<_>>());
                 }
             }
         }
         let probit = InverseLink::Standard(StandardLink::Probit);
-        assert!(link_param_partials(&probit, 0.3).is_none());
-        assert!(inverse_link_pdfthird_derivative_param_partials(&probit, 0.3).is_none());
+        assert!(link_shape_ladder(&probit, 0.3).is_none());
     }
 
     /// With `z = e^{−η}` the derivatives of the logit are `z·P(z)/(1 + z)^{k+1}`. They keep

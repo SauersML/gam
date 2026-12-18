@@ -4,6 +4,7 @@
 //! the rest of the exact-Newton interface.
 
 use super::channel_rows::{Channels, RowLoss};
+use super::design_motion::PsiMotion;
 use super::*;
 use crate::custom_family::Information;
 use gam_linalg::roundoff::GradientAccumulation;
@@ -254,6 +255,21 @@ pub(crate) trait ChannelRowFamily<const K: usize>:
         block_states: &[ParameterBlockState],
         directions: usize,
     ) -> Result<LikelihoodRows<Self::Row>, String>;
+
+    /// What the family's own hyperparameters `axes` move, one of them or two together. Two that
+    /// move the channels give the second derivative of their values, two that move the likelihood
+    /// that of the likelihood, and one of each nothing.
+    fn own_motion(
+        &self,
+        block_states: &[ParameterBlockState],
+        axes: &[usize],
+    ) -> Result<PsiMotion<K, Self::Row>, String> {
+        Err(format!(
+            "{} with {} blocks has no hyperparameters {axes:?} of its own",
+            std::any::type_name::<Self>(),
+            block_states.len()
+        ))
+    }
 
     /// The information of the family's Jeffreys term, for derivatives along up to `directions`
     /// coefficient directions: the observed Hessian, where a family has no other.
