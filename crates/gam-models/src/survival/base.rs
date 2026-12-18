@@ -4279,7 +4279,6 @@ mod tests {
                 &mut candidate,
                 gam_problem::Coefficients::new(array![-0.7_f64, 0.6]),
                 &options,
-                None,
             )
             .expect("inner solve");
             assert!(

@@ -179,16 +179,6 @@ pub fn array1_l2_norm(v: &Array1<f64>) -> f64 {
     v.iter().map(|x| x * x).sum::<f64>().sqrt()
 }
 
-/// Per-iteration PIRLS diagnostic info reported to the callback.
-#[derive(Clone, Debug)]
-pub struct WorkingModelIterationInfo {
-    pub iteration: usize,
-    pub deviance: f64,
-    pub gradient_norm: f64,
-    pub step_size: f64,
-    pub step_halving: usize,
-}
-
 /// Result of the inner `runworking_model_pirls` loop.
 #[derive(Clone)]
 pub struct WorkingModelPirlsResult {
@@ -198,7 +188,6 @@ pub struct WorkingModelPirlsResult {
     pub iterations: usize,
     pub lastgradient_norm: f64,
     pub last_deviance_change: f64,
-    pub last_step_size: f64,
     pub last_step_halving: usize,
     pub max_abs_eta: f64,
     pub constraint_kkt: Option<ConstraintKktDiagnostics>,

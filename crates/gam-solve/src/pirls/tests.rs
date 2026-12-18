@@ -1285,7 +1285,7 @@ impl<F: Fn(&Array1<f64>) -> Point> Objective<F> {
                 .map(|bound| LinearInequalityConstraints { a: array![[1.0]], b: array![bound] }),
         };
         let start = Coefficients::new(start);
-        runworking_model_pirls(self, start, &options, None).expect("a last state")
+        runworking_model_pirls(self, start, &options).expect("a last state")
     }
 }
 

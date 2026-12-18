@@ -42,15 +42,14 @@ fn require_certified_survival_pirls(
     Err(format!(
         "{context} did not produce a strict PIRLS convergence certificate \
          (status={:?}, iterations={}, projected_gradient_norm={:.6e}, \
-         deviance={:.6e}, min_penalized_deviance={:.6e}, last_step_size={:.6e}, \
-         last_step_halving={}, parameter_checkpoint={parameter_checkpoint:?}). The accepted \
+         deviance={:.6e}, min_penalized_deviance={:.6e}, last_step_halving={}, \
+         parameter_checkpoint={parameter_checkpoint:?}). The accepted \
          iterate is checkpoint evidence only; no fit was minted.",
         summary.status,
         summary.iterations,
         summary.lastgradient_norm,
         summary.state.deviance,
         summary.min_penalized_deviance,
-        summary.last_step_size,
         summary.last_step_halving,
     ))
 }
@@ -75,21 +74,8 @@ fn run_survival_pirls(
     options: &gam_solve::pirls::WorkingModelPirlsOptions,
     stage: &str,
 ) -> Result<gam_solve::pirls::WorkingModelPirlsResult, gam_solve::estimate::EstimationError> {
-    gam_solve::pirls::runworking_model_pirls(
-        model,
-        gam_problem::Coefficients::new(start),
-        options,
-        Some(&mut |info: &gam_solve::pirls::WorkingModelIterationInfo| {
-            log::trace!(
-                "[{stage}] iter={} deviance={:.6e} |grad|={:.6e} step={:.3e} halvings={}",
-                info.iteration,
-                info.deviance,
-                info.gradient_norm,
-                info.step_size,
-                info.step_halving
-            );
-        }),
-    )
+    log::trace!("[{stage}] inner solve");
+    gam_solve::pirls::runworking_model_pirls(model, gam_problem::Coefficients::new(start), options)
 }
 
 impl SurvivalLocationScaleProfile {

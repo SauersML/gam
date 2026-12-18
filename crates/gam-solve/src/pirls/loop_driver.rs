@@ -16,7 +16,6 @@ use super::{
     PirlsResult,
     PirlsStatus,
     SparsePirlsDecision,
-    WorkingModelIterationInfo,
     WorkingModelPirlsOptions,
     WorkingModelPirlsResult,
     WorkingReparamTransform,
@@ -233,7 +232,6 @@ fn settle_scale(
     summary: &mut WorkingModelPirlsResult,
     penalty: &PirlsPenalty,
     options: &WorkingModelPirlsOptions,
-    log: &mut dyn FnMut(&WorkingModelIterationInfo),
 ) -> Result<(), EstimationError> {
     let Some(mut held) = model
         .likelihood
@@ -297,7 +295,7 @@ fn settle_scale(
         // A response without dispersion around the fitted mean shows here: with a Beta precision of
         // 1e12 the mean interpolates it and the step search is exhausted.
         model.likelihood = model.likelihood.clone().with_estimated_scale(next);
-        let solved = runworking_model_pirls(model, summary.beta.clone(), options, Some(&mut *log));
+        let solved = runworking_model_pirls(model, summary.beta.clone(), options);
         let unsolved = |ended: &str| {
             refused(next, format!("the mean solve there ended with '{ended}'"))
         };
@@ -705,7 +703,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             iterations: 1,
             lastgradient_norm: gradient_norm,
             last_deviance_change: 0.0,
-            last_step_size: 1.0,
             last_step_halving: 0,
             max_abs_eta,
             constraint_kkt: None,
@@ -843,32 +840,14 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         linear_constraints: linear_constraints.clone(),
     };
 
-    let mut iteration_logger = |info: &WorkingModelIterationInfo| {
-        log::trace!(
-            "[PIRLS] iter {:>3} | deviance {:.6e} | |grad| {:.3e} | step {:.3e} (halving {})",
-            info.iteration,
-            info.deviance,
-            info.gradient_norm,
-            info.step_size,
-            info.step_halving
-        );
-    };
-
     let mut working_summary = runworking_model_pirls(
         &mut working_model,
         Coefficients::new(in_solve_frame(&start)),
         &options,
-        Some(&mut iteration_logger),
     )?;
 
     if refine_dispersion_at_converged_eta {
-        settle_scale(
-            &mut working_model,
-            &mut working_summary,
-            &penalty_active,
-            &options,
-            &mut iteration_logger,
-        )?;
+        settle_scale(&mut working_model, &mut working_summary, &penalty_active, &options)?;
     }
 
     // Screened candidates and a refused polish leave their own arrays over the rows. The certified
