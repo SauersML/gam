@@ -43,7 +43,7 @@ impl<R: Sync> LikelihoodRows<R> {
     where
         R: ChannelRow<K>,
     {
-        Ok(self.channels(blocks)?.hessian::<K, R>(None, &self.rows)?.to_dense())
+        Ok(self.channels(blocks)?.hessian::<K, R>(&self.rows)?.to_dense())
     }
 
     /// The derivative of the Hessian along `u`.
@@ -57,7 +57,7 @@ impl<R: Sync> LikelihoodRows<R> {
     {
         let along = std::slice::from_ref(u);
         let channels = self.channels(blocks)?;
-        Ok(channels.hessians_along::<K, R>(along, None, &self.rows)?.remove(0).to_dense())
+        Ok(channels.hessians_along::<K, R>(along, &self.rows)?.remove(0).to_dense())
     }
 
     /// The second derivative of the Hessian along `u` and `v`.
@@ -72,7 +72,7 @@ impl<R: Sync> LikelihoodRows<R> {
     {
         let along = [(u.clone(), v.clone())];
         let channels = self.channels(blocks)?;
-        Ok(channels.hessians_along_both::<K, R>(&along, None, &self.rows)?.remove(0).to_dense())
+        Ok(channels.hessians_along_both::<K, R>(&along, &self.rows)?.remove(0).to_dense())
     }
 }
 
@@ -173,26 +173,20 @@ pub(crate) fn joint_gradient<const K: usize, F: ChannelRowFamily<K>>(
     }))
 }
 
-/// The joint-Hessian workspace of `family` at `block_states`. With a row
-/// subsample every row counts with its inverse inclusion probability, so the
-/// value Hessian and its derivatives estimate those of all rows without bias.
+/// The joint-Hessian workspace of `family` at `block_states`.
 pub(crate) fn hessian_workspace<const K: usize, F: ChannelRowFamily<K>>(
     family: &F,
     block_states: &[ParameterBlockState],
     specs: &[ParameterBlockSpec],
-    subsample: Option<&crate::outer_subsample::OuterScoreSubsample>,
 ) -> Result<Option<Arc<dyn ExactNewtonJointHessianWorkspace>>, String> {
     let blocks = predictor_designs(family, specs)?;
     let rows = family.likelihood_rows(block_states, 0)?;
-    let row_factor = subsample
-        .map(|sample| outer_subsample_row_factor(sample.rows.as_ref(), rows.rows.len()));
     let channels = rows.channels(&blocks)?;
-    let hessian = channels.hessian::<K, F::Row>(row_factor.as_ref(), &rows.rows)?;
+    let hessian = channels.hessian::<K, F::Row>(&rows.rows)?;
     Ok(Some(Arc::new(JointHessianWorkspace::<K, F> {
         family: family.clone(),
         block_states: block_states.to_vec(),
         blocks,
-        row_factor,
         value: (channels, rows.rows),
         hessian,
         derivatives: OnceLock::new(),
@@ -204,9 +198,6 @@ struct JointHessianWorkspace<const K: usize, F: ChannelRowFamily<K>> {
     family: F,
     block_states: Vec<ParameterBlockState>,
     blocks: Vec<SharedDesign>,
-    /// Horvitz–Thompson weights of an outer row subsample. The value Hessian and
-    /// its derivatives sum over the same rows.
-    row_factor: Option<Array1<f64>>,
     /// The channels and rows of the gradient and the Hessian.
     value: (Channels, Vec<F::Row>),
     hessian: RowCoeffOperator,
@@ -289,8 +280,7 @@ impl<const K: usize, F: ChannelRowFamily<K>> ExactNewtonJointHessianWorkspace
         directions: &[Array1<f64>],
     ) -> Result<Vec<Option<Arc<dyn HyperOperator>>>, String> {
         let (channels, rows) = self.derivatives()?;
-        let factor = self.row_factor.as_ref();
-        let operators = channels.hessians_along::<K, F::Row>(directions, factor, rows)?;
+        let operators = channels.hessians_along::<K, F::Row>(directions, rows)?;
         Ok(operators.into_iter().map(shared).collect())
     }
 
@@ -318,8 +308,7 @@ impl<const K: usize, F: ChannelRowFamily<K>> ExactNewtonJointHessianWorkspace
         pairs: &[(Array1<f64>, Array1<f64>)],
     ) -> Result<Vec<Option<Arc<dyn HyperOperator>>>, String> {
         let (channels, rows) = self.derivatives()?;
-        let factor = self.row_factor.as_ref();
-        let operators = channels.hessians_along_both::<K, F::Row>(pairs, factor, rows)?;
+        let operators = channels.hessians_along_both::<K, F::Row>(pairs, rows)?;
         Ok(operators.into_iter().map(shared).collect())
     }
 
@@ -336,7 +325,6 @@ impl<const K: usize, F: ChannelRowFamily<K>> ExactNewtonJointHessianWorkspace
             second_modes,
             directions,
             pairs,
-            self.row_factor.as_ref(),
             rows,
         )?;
         Ok(Some(traces))
@@ -394,17 +382,7 @@ macro_rules! joint_hessian_hooks {
             block_states: &[ParameterBlockState],
             specs: &[ParameterBlockSpec],
         ) -> Result<Option<Arc<dyn ExactNewtonJointHessianWorkspace>>, String> {
-            likelihood_rows::hessian_workspace(self, block_states, specs, None)
-        }
-
-        fn exact_newton_joint_hessian_workspace_with_options(
-            &self,
-            block_states: &[ParameterBlockState],
-            specs: &[ParameterBlockSpec],
-            options: &BlockwiseFitOptions,
-        ) -> Result<Option<Arc<dyn ExactNewtonJointHessianWorkspace>>, String> {
-            let subsample = options.outer_score_subsample.as_deref();
-            likelihood_rows::hessian_workspace(self, block_states, specs, subsample)
+            likelihood_rows::hessian_workspace(self, block_states, specs)
         }
 
         fn inner_coefficient_hessian_hvp_available(&self, specs: &[ParameterBlockSpec]) -> bool {

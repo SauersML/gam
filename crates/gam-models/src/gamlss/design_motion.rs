@@ -10,13 +10,11 @@
 //! ```
 //!
 //! The caller adds the motion of the penalties and the response of the
-//! coefficients. With an outer row subsample every sum runs over the sampled
-//! rows, each weighted by its inverse inclusion probability, as the value does.
+//! coefficients.
 
 use super::channel_rows::{self, Channels, Motion};
 use super::*;
 use crate::custom_family::CustomFamilyHyperLayout;
-use crate::outer_subsample::{OuterScoreSubsample, WeightedOuterRow};
 use gam_problem::{CustomFamilyError, DriftDerivResult, ExactNewtonJointPsiTerms};
 use gam_runtime::resource::ResourcePolicy;
 use std::ops::Range;
@@ -28,7 +26,6 @@ struct DesignMotionWorkspace<const K: usize, F: ChannelRowFamily<K>> {
     block_states: Vec<ParameterBlockState>,
     hyper_layout: CustomFamilyHyperLayout,
     designs: Vec<ChannelDesign>,
-    subsample: Option<Arc<OuterScoreSubsample>>,
     /// By ψ, `None` for one that moves no design.
     motions: Vec<Option<Motion>>,
     /// The rows for one coefficient direction, for two and for three.
@@ -42,7 +39,6 @@ pub(crate) fn workspace<const K: usize, F: ChannelRowFamily<K>>(
     block_states: &[ParameterBlockState],
     specs: &[ParameterBlockSpec],
     hyper_layout: &CustomFamilyHyperLayout,
-    subsample: Option<Arc<OuterScoreSubsample>>,
 ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
     let blocks = [block_states.len(), hyper_layout.block_count()];
     if specs.len() < F::PREDICTORS || blocks != [specs.len(); 2] {
@@ -64,7 +60,6 @@ pub(crate) fn workspace<const K: usize, F: ChannelRowFamily<K>>(
         block_states: block_states.to_vec(),
         hyper_layout: hyper_layout.clone(),
         designs: family.channel_designs(block_states, specs, policy)?,
-        subsample,
         motions: Vec::new(),
         rows: [const { OnceLock::new() }; 3],
     };
@@ -189,10 +184,6 @@ impl<const K: usize, F: ChannelRowFamily<K>> DesignMotionWorkspace<K, F> {
             .collect::<Result<_, _>>()
             .map(Some)
     }
-
-    fn sampled(&self) -> Option<&[WeightedOuterRow]> {
-        self.subsample.as_ref().map(|sample| sample.rows.as_slice())
-    }
 }
 
 impl<const K: usize, F: ChannelRowFamily<K>> ExactNewtonJointPsiWorkspace
@@ -203,8 +194,7 @@ impl<const K: usize, F: ChannelRowFamily<K>> ExactNewtonJointPsiWorkspace
             return Ok(None);
         };
         let rows = self.rows(1)?;
-        channel_rows::first_order(&self.channels(rows), motion, self.sampled(), &rows.rows)
-            .map(Some)
+        channel_rows::first_order(&self.channels(rows), motion, &rows.rows).map(Some)
     }
 
     fn second_order_terms(
@@ -219,15 +209,8 @@ impl<const K: usize, F: ChannelRowFamily<K>> ExactNewtonJointPsiWorkspace
             return Ok(None);
         };
         let rows = self.rows(2)?;
-        channel_rows::second_order(
-            &self.channels(rows),
-            first,
-            second,
-            &both,
-            self.sampled(),
-            &rows.rows,
-        )
-        .map(Some)
+        channel_rows::second_order(&self.channels(rows), first, second, &both, &rows.rows)
+            .map(Some)
     }
 
     fn hessian_directional_derivative(
@@ -239,7 +222,7 @@ impl<const K: usize, F: ChannelRowFamily<K>> ExactNewtonJointPsiWorkspace
             return Ok(None);
         };
         let rows = self.rows(2)?;
-        channel_rows::hessian_drift(&self.channels(rows), motion, u, self.sampled(), &rows.rows)
+        channel_rows::hessian_drift(&self.channels(rows), motion, u, &rows.rows)
             .map(|drift| Some(DriftDerivResult::Dense(drift)))
     }
 
@@ -254,8 +237,7 @@ impl<const K: usize, F: ChannelRowFamily<K>> ExactNewtonJointPsiWorkspace
         let rows = self.rows(3)?;
         let channels = self.channels(rows);
         Self::along_every_axis(&channels, |axis| {
-            let sampled = self.sampled();
-            channel_rows::hessian_second_drift(&channels, motion, u, axis, sampled, &rows.rows)
+            channel_rows::hessian_second_drift(&channels, motion, u, axis, &rows.rows)
         })
     }
 
@@ -274,8 +256,7 @@ impl<const K: usize, F: ChannelRowFamily<K>> ExactNewtonJointPsiWorkspace
         let channels = self.channels(rows);
         let motions = [first, second, &both];
         Self::along_every_axis(&channels, |axis| {
-            let sampled = self.sampled();
-            channel_rows::second_order_drift(&channels, motions, axis, sampled, &rows.rows)
+            channel_rows::second_order_drift(&channels, motions, axis, &rows.rows)
         })
     }
 }
@@ -290,24 +271,7 @@ macro_rules! design_motion_hooks {
             specs: &[ParameterBlockSpec],
             hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
         ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
-            design_motion::workspace(self, &self.policy, block_states, specs, hyper_layout, None)
-        }
-
-        fn exact_newton_joint_psi_workspace_with_options(
-            &self,
-            block_states: &[ParameterBlockState],
-            specs: &[ParameterBlockSpec],
-            hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-            options: &BlockwiseFitOptions,
-        ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
-            design_motion::workspace(
-                self,
-                &self.policy,
-                block_states,
-                specs,
-                hyper_layout,
-                options.outer_score_subsample.clone(),
-            )
+            design_motion::workspace(self, &self.policy, block_states, specs, hyper_layout)
         }
 
         fn exact_newton_joint_psi_workspace_for_first_order_terms(&self) -> bool {

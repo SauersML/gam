@@ -802,7 +802,6 @@ mod learned_link_tests {
             let wiggle: Vec<_> = (0..4).map(|_| Arc::new(matrix(60, 4))).collect();
             let channels = Channels::new(&[block], &wiggle);
             let (factor, second_modes, directions) = (matrix(7, 5), matrix(7, 6), matrix(7, 3));
-            let sample = matrix(60, 1).column(0).mapv(|value| value.max(0.0));
             let pairs = [(0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2)];
             let traces = channels
                 .second_correction_traces::<5, MeanWiggleRow>(
@@ -810,7 +809,6 @@ mod learned_link_tests {
                     &second_modes,
                     &directions,
                     &pairs,
-                    Some(&sample),
                     &rows,
                 )
                 .expect("the traces of all pairs");
@@ -819,10 +817,10 @@ mod learned_link_tests {
             let both = pairs
                 .map(|(a, b)| (directions.column(a).to_owned(), directions.column(b).to_owned()));
             let first = channels
-                .hessians_along::<5, MeanWiggleRow>(&modes, Some(&sample), &rows)
+                .hessians_along::<5, MeanWiggleRow>(&modes, &rows)
                 .expect("the drifts along the second modes");
             let second = channels
-                .hessians_along_both::<5, MeanWiggleRow>(&both, Some(&sample), &rows)
+                .hessians_along_both::<5, MeanWiggleRow>(&both, &rows)
                 .expect("the drifts along both directions");
             for (index, (first, second)) in first.iter().zip(&second).enumerate() {
                 let parts = [first, second].map(|part| part.trace_projected_factor(&factor));

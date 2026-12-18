@@ -1423,7 +1423,7 @@ impl CustomFamily for SurvivalLocationScaleFamily {
             }
             return self.baseline_theta_joint_psi_terms(block_states, axis - link_axes);
         }
-        match self.design_motion(block_states, specs, hyper_layout, None)? {
+        match self.design_motion(block_states, specs, hyper_layout)? {
             Some(workspace) => workspace.first_order_terms(psi_index),
             None => Ok(None),
         }
@@ -1440,19 +1440,6 @@ impl CustomFamily for SurvivalLocationScaleFamily {
         specs: &[ParameterBlockSpec],
         hyper_layout: &CustomFamilyHyperLayout,
     ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
-        let options = BlockwiseFitOptions::default();
-        self.exact_newton_joint_psi_workspace_with_options(
-            block_states, specs, hyper_layout, &options,
-        )
-    }
-
-    fn exact_newton_joint_psi_workspace_with_options(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &CustomFamilyHyperLayout,
-        options: &BlockwiseFitOptions,
-    ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
         if hyper_layout.family_axis_count() != 0 {
             return Err(
                 "SurvivalLocationScaleFamily has no exact-psi workspace over its family-owned \
@@ -1460,8 +1447,7 @@ impl CustomFamily for SurvivalLocationScaleFamily {
                     .to_string(),
             );
         }
-        let subsample = options.outer_score_subsample.clone();
-        self.design_motion(block_states, specs, hyper_layout, subsample)
+        self.design_motion(block_states, specs, hyper_layout)
     }
 
     fn exact_newton_joint_psihessian_directional_derivative(
@@ -1473,7 +1459,7 @@ impl CustomFamily for SurvivalLocationScaleFamily {
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
         let Some(axis) = hyper_layout.family_axis(psi_index) else {
-            let workspace = self.design_motion(block_states, specs, hyper_layout, None)?;
+            let workspace = self.design_motion(block_states, specs, hyper_layout)?;
             let drift = match workspace {
                 Some(workspace) => workspace.hessian_directional_derivative(psi_index, d_beta_flat)?,
                 None => None,
