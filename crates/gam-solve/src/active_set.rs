@@ -1144,62 +1144,6 @@ pub fn independent_row_positions(rows: ArrayView2<'_, f64>) -> Vec<usize> {
         .collect()
 }
 
-/// The rows of `set` tight at `beta` (scaled slack at most `membership_tol`),
-/// reduced to the first row of each independent direction. A zero row has none.
-///
-/// Ids live in the constraint-row space of `set`, which `values`, `bound` and
-/// `row_norm` share. A block-diagonal set stacks its members' rows, so a member's
-/// ids move by the rows before it, not by its coefficient offset. Rows of a
-/// Khatri-Rao cone in different slots have disjoint support, so each slot is
-/// reduced alone, on the covariate factor.
-pub fn independent_tight_rows(
-    set: &ConstraintSet,
-    beta: ArrayView1<'_, f64>,
-    membership_tol: f64,
-) -> Result<Vec<usize>, EstimationError> {
-    let reduce = |rows: ArrayView2<'_, f64>, slack: ArrayView1<'_, f64>| -> Vec<usize> {
-        let mut basis = ReorthogonalizedRowBasis::new();
-        (0..rows.nrows())
-            .filter(|&id| {
-                let row = rows.row(id);
-                let norm = row.dot(&row).sqrt();
-                norm > 0.0 && slack[id] / norm <= membership_tol && basis.admit(row)
-            })
-            .collect()
-    };
-    match set {
-        ConstraintSet::Dense(dense) => {
-            Ok(reduce(dense.a.view(), (dense.a.dot(&beta) - &dense.b).view()))
-        }
-        ConstraintSet::KhatriRaoCone(cone) => {
-            let slack = cone
-                .values(beta)
-                .map_err(EstimationError::ParameterConstraintViolation)?
-                - cone.all_bounds();
-            let psi = cone.factor();
-            let n = psi.nrows();
-            let mut rows = Vec::new();
-            for start in (0..cone.coupled_rows().len()).map(|slot| slot * n) {
-                let slot_rows = reduce(psi.view(), slack.slice(s![start..start + n]));
-                rows.extend(slot_rows.into_iter().map(|row| start + row));
-            }
-            Ok(rows)
-        }
-        ConstraintSet::BlockDiagonal { blocks, .. } => {
-            let mut rows = Vec::new();
-            let mut row_offset = 0;
-            for block in blocks {
-                let columns = block.col_start..block.col_start + block.set.ncols();
-                let member =
-                    independent_tight_rows(&block.set, beta.slice(s![columns]), membership_tol)?;
-                rows.extend(member.into_iter().map(|row| row_offset + row));
-                row_offset += block.set.nrows();
-            }
-            Ok(rows)
-        }
-    }
-}
-
 // ============================================================================
 // Operator constraint geometry and finite dual projection
 //
@@ -2547,10 +2491,6 @@ mod tests {
         );
     }
 
-    fn rows_at_origin(set: &ConstraintSet) -> Vec<usize> {
-        independent_tight_rows(set, Array1::zeros(set.ncols()).view(), 1e-8).expect("reduce")
-    }
-
     /// Six unit rows of `(1, x, …, x⁷)` at nodes `1, 1.05, …, 1.25`, then their
     /// unit-normalized fourth difference, which is in their span by construction
     /// (#2600).
@@ -2778,11 +2718,10 @@ mod tests {
 
     // ---- Which rows make a face ----
 
-    /// Every row binds at the origin, so what is left is the first row of each
-    /// direction. #2469: after `e₁`, the residual `3e-14` is above the Gram–Schmidt
-    /// band (`≈1.6e-15`) and is a direction of its own.
+    /// What is left is the first row of each direction. #2469: after `e₁`, the residual
+    /// `3e-14` is above the Gram–Schmidt band (`≈1.6e-15`) and is a direction of its own.
     #[test]
-    fn tight_rows_reduce_to_the_first_row_of_each_direction() {
+    fn rows_reduce_to_the_first_row_of_each_direction() {
         for (rows, expected) in [
             (array![[1.0_f64, 0.0], [0.0, 1.0]], vec![0, 1]),
             (array![[1.0, 0.0], [0.0, 1.0], [2.0, 0.0]], vec![0, 1]),
@@ -2795,51 +2734,8 @@ mod tests {
                 vec![0, 1],
             ),
         ] {
-            for set in [dense_set(rows.clone()), cone_set(rows.clone(), vec![1], 2)] {
-                assert_eq!(rows_at_origin(&set), expected, "{rows:?}");
-            }
+            assert_eq!(independent_row_positions(rows.view()), expected, "{rows:?}");
         }
-    }
-
-    /// Neither at a point nor at the zero step from it, whose bounds are the slacks there.
-    #[test]
-    fn a_slack_row_is_not_on_the_face() {
-        let rows = array![[1.0_f64, 0.0], [0.0, 1.0]];
-        for (set, beta) in [
-            (dense_set(rows.clone()), array![1.0, 0.0]),
-            (cone_set(rows, vec![1], 2), array![0.0, 0.0, 1.0, 0.0]),
-        ] {
-            let tight = independent_tight_rows(&set, beta.view(), 1e-8).expect("reduce");
-            assert_eq!(tight, vec![1]);
-            let steps = set.shifted_to_delta(beta.view(), 1.0).expect("the set of steps");
-            assert_eq!(rows_at_origin(&steps), vec![1]);
-        }
-    }
-
-    /// Slots of a cone have disjoint support, and ids run `slot·n + row`.
-    #[test]
-    fn each_cone_slot_is_reduced_on_its_own() {
-        let set = cone_set(array![[1.0_f64, 0.0], [0.0, 1.0]], vec![1, 2], 3);
-        assert_eq!(rows_at_origin(&set), vec![0, 1, 2, 3]);
-    }
-
-    /// The first member has one row over three columns, so the row offset of the
-    /// second (1) and its coefficient offset (3) differ (#2368).
-    #[test]
-    fn block_diagonal_rows_are_numbered_by_rows_and_not_by_columns() {
-        let place = |col_start, a| gam_problem::PlacedConstraintBlock {
-            col_start,
-            set: dense_set(a),
-        };
-        let set = ConstraintSet::block_diagonal(
-            vec![
-                place(0, array![[1.0_f64, 0.0, 0.0]]),
-                place(3, array![[1.0, 0.0], [2.0, 0.0], [0.0, 1.0]]),
-            ],
-            5,
-        )
-        .expect("block-diagonal");
-        assert_eq!(rows_at_origin(&set), vec![0, 1, 3]);
     }
 
     /// Rows of a smooth basis at close nodes, and one that is their fourth difference and cancels

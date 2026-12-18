@@ -1082,8 +1082,8 @@ fn exact_criterion(potential: Potential, rho: f64) -> f64 {
 }
 
 /// The average along the line through two solutions is the whole integral, below the fold that ends
-/// one of them and beyond it. The line is the one found at ρ = 0.5. Its derivatives are those of
-/// its value.
+/// one of them and beyond it, and where the penalty bends more than the hold does. The line is the
+/// one found at ρ = 0.5. Its derivatives are those of its value.
 #[test]
 fn the_average_over_two_wells_is_the_integral() {
     let setting = observed_a_thousand_times(double_well, 2.0);
@@ -1105,7 +1105,7 @@ fn the_average_over_two_wells_is_the_integral() {
             .expect("an average")
             .evaluation()
     };
-    for rho in [-6.0, -1.0, 0.0, 0.5, 0.9, 1.1, 2.0, 4.0] {
+    for rho in [-6.0, -1.0, 0.0, 0.5, 0.9, 1.1, 2.0, 4.0, 8.0] {
         let found = along(rho);
         let exact = exact_criterion(double_well, rho);
         assert!((found.objective - exact).abs() < 1e-3, "{} at {rho}: {exact}", found.objective);
