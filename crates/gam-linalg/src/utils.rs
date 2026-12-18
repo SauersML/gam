@@ -1,13 +1,16 @@
 use crate::LinalgError;
 use crate::faer_ndarray::{
-    FaerCholeskyFactor, array2_to_matmut, factorize_signed_symmetric, fast_ab,
+    FaerCholeskyFactor, array2_to_matmut, factorize_signed_symmetric, fast_ab, fast_abt,
+    strict_symmetric_eigh,
 };
 use crate::faer_ndarray::{FaerCholesky, FaerEigh};
 use crate::matrix::symmetrize_in_place;
-use crate::roundoff::{SymmetricAssembly, symmetric_assembly_band};
+use crate::roundoff::{
+    SymmetricAssembly, symmetric_assembly_band, symmetric_spectrum_rounding_band,
+};
 use faer::Side;
 use ndarray::{
-    Array1, Array2, Array3, ArrayBase, ArrayView1, ArrayView2, ArrayView3, Data, Dimension, s,
+    Array1, Array2, Array3, ArrayBase, ArrayView1, ArrayView2, ArrayView3, Axis, Data, Dimension, s,
 };
 
 /// SplitMix64: deterministic 64-bit hash / streaming RNG step.
@@ -1121,21 +1124,25 @@ pub fn rank_certified_psd_pseudoinverse(
             "PSD pseudoinverse relative cutoff must be finite in [0, 1), got {relative_cutoff:?}"
         )));
     }
-    let spectrum = crate::decompose::eigh(penalty.view(), assembly, None)
+    let (values, vectors) = strict_symmetric_eigh(penalty, assembly, Side::Lower)
         .map_err(|error| LinalgError::InvalidInput(error.to_string()))?;
-    let max_eigenvalue = spectrum
-        .values
-        .iter()
-        .fold(0.0_f64, |maximum, &value| maximum.max(value));
-    let absolute_cutoff = relative_cutoff * max_eigenvalue;
-    let pseudoinverse = spectrum
-        .psd_map(absolute_cutoff, |value| 1.0 / value)
-        .map_err(|error| LinalgError::InvalidInput(format!("PSD pseudoinverse input is {error}")))?;
-    let rank = spectrum
-        .values
-        .iter()
-        .filter(|&&value| value > absolute_cutoff)
-        .count();
+    let cutoff = relative_cutoff * values.iter().copied().fold(0.0_f64, f64::max);
+    let spectrum = values.as_slice().expect("eigenvalues are contiguous");
+    let band = symmetric_spectrum_rounding_band(spectrum).max(cutoff);
+    if let Some(value) = values.iter().find(|value| **value < -band) {
+        return Err(LinalgError::InvalidInput(format!(
+            "PSD pseudoinverse input is indefinite: eigenvalue {value:.3e} < -{band:.3e}"
+        )));
+    }
+    let kept: Vec<usize> = (0..values.len()).filter(|&index| values[index] > cutoff).collect();
+    let rank = kept.len();
+    let range = vectors.select(Axis(1), &kept);
+    let mut scaled = range.clone();
+    for (mut column, &index) in scaled.columns_mut().into_iter().zip(&kept) {
+        column *= 1.0 / values[index];
+    }
+    let mut pseudoinverse = fast_abt(&scaled, &range);
+    symmetrize_in_place(&mut pseudoinverse);
     if pseudoinverse.iter().any(|value| !value.is_finite()) {
         return Err(LinalgError::InvalidInput(
             "PSD pseudoinverse is not representable at the declared rank cutoff".to_string(),
