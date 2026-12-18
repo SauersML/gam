@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **Integrals by the Gauss-Legendre rule are right in their last digits, and so move there.** Near the ends of
+  the interval the weights were wrong by up to 2e-15 with 16 points, 3e-13 with 128 and 3e-12 with 384. Up to
+  384 points, all of them are now within 1.5e-16 of their exact values. The rule integrates penalties of
+  splines, survival predictions and several likelihoods, so the last digits of many fits can change.
+- **Rust: `ResourcePolicy` is gone, and with it `resource_policy` in `FitConfig` and `FitOptions`.** Its limits
+  were the memory budget of the process, which now refuses a matrix that is too large by itself.
 - **A bent link no longer refines its starting point at great cost.** The first fit under `linkwiggle()`, and
   the one before a search over length scales, only say where the next search starts. They still corrected their
   criterion for the shape of the posterior, and the result was thrown away. For a yes/no answer with 3,000
