@@ -19,17 +19,19 @@
 //!   is truncated to the feasible interval `η > 0`: its ends, and with them the
 //!   transported nodes and the interval's mass `ln Z`, move with ρ.
 //!
-//! Each stencil evaluation builds a fresh criterion, which latches its own
-//! block. Every point must engage the correction on the same block columns
-//! with the same axis orders, or the quotient differences two different
-//! functions and is not a derivative of either.
+//! * two groups of answers whose curvatures are equal, on a block admitted where
+//!   they are apart: the axes have derivatives there, unlike eigenvectors.
+//!
+//! A criterion fixes its block at the first point it is evaluated at, so a stencil
+//! runs on one criterion. Every point must engage the correction with the same axes
+//! and orders, or the quotient differences two different functions.
 
 use csv::StringRecord;
 use gam::matrix::DesignMatrix;
 use gam::estimate::outer_eval_capture::{enable_rho_outer_audit, take_rho_outer_audit};
 use gam::estimate::{
-    ExternalOptimOptions, FitOptions, evaluate_externalcost, evaluate_externalgradient,
-    evaluate_externalhessian, optimize_external_designwith_heuristic_log_lambdas,
+    ExternalCriterion, ExternalOptimOptions, FitOptions,
+    optimize_external_designwith_heuristic_log_lambdas, with_external_criterion,
 };
 use gam::smooth::{BlockwisePenalty, build_term_collection_design};
 use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
@@ -52,7 +54,7 @@ struct Criterion {
 /// The block the correction engaged on at one evaluation.
 #[derive(Debug, PartialEq)]
 struct EngagedBlock {
-    block_cols: Vec<usize>,
+    block_dim: usize,
     axis_orders: Vec<usize>,
     /// Per piece, whether it was integrated on a feasible interval with a
     /// finite end.
@@ -72,7 +74,7 @@ fn engaged_block(label: &str, rho: &Array1<f64>) -> EngagedBlock {
         )
     });
     EngagedBlock {
-        block_cols: record.block_cols,
+        block_dim: record.block_dim,
         axis_orders: record.axis_orders,
         truncated_pieces: record.truncated_pieces,
         composite_pieces: record.composite_pieces,
@@ -80,149 +82,174 @@ fn engaged_block(label: &str, rho: &Array1<f64>) -> EngagedBlock {
 }
 
 impl Criterion {
-    fn cost(&self, label: &str, rho: &Array1<f64>) -> (f64, EngagedBlock) {
-        enable_rho_outer_audit();
-        let cost = evaluate_externalcost(
+    /// `grade` on one criterion, which fixes its block at `first`.
+    fn on_one_criterion<R>(
+        &self,
+        first: &Array1<f64>,
+        grade: impl FnOnce(&ExternalCriterion<'_, '_>) -> R,
+    ) -> R {
+        with_external_criterion(
             self.y.view(),
             self.weights.view(),
             self.design.clone(),
             self.offset.view(),
             &self.penalties,
             &self.opts,
-            rho,
+            first,
+            |criterion| Ok(grade(criterion)),
         )
-        .unwrap_or_else(|error| panic!("[{label}] cost at {:?}: {error}", rho.to_vec()));
-        (cost, engaged_block(label, rho))
+        .expect("the criterion's state")
     }
 
-    fn gradient(&self, label: &str, rho: &Array1<f64>) -> (Array1<f64>, EngagedBlock) {
-        enable_rho_outer_audit();
-        let gradient = evaluate_externalgradient(
-            self.y.view(),
-            self.weights.view(),
-            self.design.clone(),
-            self.offset.view(),
-            &self.penalties,
-            &self.opts,
-            rho,
-        )
-        .unwrap_or_else(|error| panic!("[{label}] gradient at {:?}: {error}", rho.to_vec()));
-        (gradient, engaged_block(label, rho))
-    }
-
+    /// The block a criterion engages at `rho`, with its Hessian there.
     fn hessian(&self, label: &str, rho: &Array1<f64>) -> (Array2<f64>, EngagedBlock) {
-        enable_rho_outer_audit();
-        let hessian = evaluate_externalhessian(
-            self.y.view(),
-            self.weights.view(),
-            self.design.clone(),
-            self.offset.view(),
-            &self.penalties,
-            &self.opts,
-            rho,
-        )
-        .unwrap_or_else(|error| {
-            panic!(
-                "[{label}] a criterion carrying the #784 correction must have its exact \
-                 rho-Hessian at {:?}: {error}",
-                rho.to_vec()
-            )
+        self.on_one_criterion(rho, |criterion| hessian(criterion, label, rho))
+    }
+
+    /// Grades both derivatives at `rho`, on a block fixed there.
+    fn assert_derivatives_match_differences(&self, label: &str, rho: &Array1<f64>) {
+        self.on_one_criterion(rho, |criterion| {
+            assert_gradient_matches_cost_differences(criterion, label, rho);
+            assert_hessian_matches_gradient_differences(criterion, label, rho);
         });
-        (hessian, engaged_block(label, rho))
     }
+}
 
-    /// Grades the analytic gradient at `rho` against central differences of the
-    /// cost, relative to the gradient's scale.
-    fn assert_gradient_matches_cost_differences(&self, label: &str, rho: &Array1<f64>) {
-        const STEP: f64 = 1.0e-4;
-        const RELATIVE_TOLERANCE: f64 = 1.0e-4;
-        let (analytic, block) = self.gradient(label, rho);
-        let mut differenced = Array1::<f64>::zeros(rho.len());
-        for j in 0..rho.len() {
-            let mut plus = rho.clone();
-            plus[j] += STEP;
-            let mut minus = rho.clone();
-            minus[j] -= STEP;
-            let (cost_plus, block_plus) = self.cost(label, &plus);
-            let (cost_minus, block_minus) = self.cost(label, &minus);
-            assert_eq!(
-                block_plus, block, "[{label}] +{STEP} on rho[{j}] engaged a different block"
-            );
-            assert_eq!(
-                block_minus, block, "[{label}] -{STEP} on rho[{j}] engaged a different block"
-            );
-            differenced[j] = (cost_plus - cost_minus) / (2.0 * STEP);
-        }
-        let scale = analytic
-            .iter()
-            .fold(1.0_f64, |acc, value| acc.max(value.abs()));
-        let worst = analytic
-            .iter()
-            .zip(differenced.iter())
-            .fold(0.0_f64, |acc, (a, d)| acc.max((a - d).abs()));
-        eprintln!(
-            "[{label}] rho={:?} gradient={:?} differenced={:?} max|g - FD|={worst:.3e}",
-            rho.to_vec(),
-            analytic.to_vec(),
-            differenced.to_vec(),
-        );
-        assert!(
-            worst <= RELATIVE_TOLERANCE * scale,
-            "[{label}] analytic gradient disagrees with central differences of the cost: \
-             max|g - FD| = {worst:.3e} against scale {scale:.3e}"
-        );
-    }
+fn cost(criterion: &ExternalCriterion<'_, '_>, label: &str, rho: &Array1<f64>) -> (f64, EngagedBlock) {
+    enable_rho_outer_audit();
+    let cost = criterion
+        .cost(rho)
+        .unwrap_or_else(|error| panic!("[{label}] cost at {:?}: {error}", rho.to_vec()));
+    (cost, engaged_block(label, rho))
+}
 
-    /// Grades the analytic Hessian at `rho` against central differences of the
-    /// analytic gradient, column by column, relative to the Hessian's scale.
-    fn assert_hessian_matches_gradient_differences(&self, label: &str, rho: &Array1<f64>) {
-        const STEP: f64 = 1.0e-4;
-        const RELATIVE_TOLERANCE: f64 = 1.0e-4;
-        let (analytic, block) = self.hessian(label, rho);
-        let k = rho.len();
-        assert_eq!(analytic.dim(), (k, k), "[{label}] Hessian shape");
-        let mut differenced = Array2::<f64>::zeros((k, k));
-        for j in 0..k {
-            let mut plus = rho.clone();
-            plus[j] += STEP;
-            let mut minus = rho.clone();
-            minus[j] -= STEP;
-            let (gradient_plus, block_plus) = self.gradient(label, &plus);
-            let (gradient_minus, block_minus) = self.gradient(label, &minus);
-            assert_eq!(
-                block_plus, block, "[{label}] +{STEP} on rho[{j}] engaged a different block"
-            );
-            assert_eq!(
-                block_minus, block, "[{label}] -{STEP} on rho[{j}] engaged a different block"
-            );
-            for i in 0..k {
-                differenced[[i, j]] = (gradient_plus[i] - gradient_minus[i]) / (2.0 * STEP);
-            }
-        }
-        let scale = analytic
-            .iter()
-            .fold(0.0_f64, |acc, value| acc.max(value.abs()));
-        let worst = analytic
-            .iter()
-            .zip(differenced.iter())
-            .fold(0.0_f64, |acc, (a, d)| acc.max((a - d).abs()));
-        eprintln!(
-            "[{label}] rho={:?} block_cols={:?} axis_orders={:?} max|H|={scale:.3e} \
-             max|H - FD|={worst:.3e}\n  analytic={analytic:.6e}\n  differenced={differenced:.6e}",
-            rho.to_vec(),
-            block.block_cols,
-            block.axis_orders,
+fn gradient(
+    criterion: &ExternalCriterion<'_, '_>,
+    label: &str,
+    rho: &Array1<f64>,
+) -> (Array1<f64>, EngagedBlock) {
+    enable_rho_outer_audit();
+    let gradient = criterion
+        .gradient(rho)
+        .unwrap_or_else(|error| panic!("[{label}] gradient at {:?}: {error}", rho.to_vec()));
+    (gradient, engaged_block(label, rho))
+}
+
+fn hessian(
+    criterion: &ExternalCriterion<'_, '_>,
+    label: &str,
+    rho: &Array1<f64>,
+) -> (Array2<f64>, EngagedBlock) {
+    enable_rho_outer_audit();
+    let hessian = criterion.hessian(rho).unwrap_or_else(|error| {
+        panic!(
+            "[{label}] a criterion carrying the #784 correction must have its exact \
+             rho-Hessian at {:?}: {error}",
+            rho.to_vec()
+        )
+    });
+    (hessian, engaged_block(label, rho))
+}
+
+/// Grades the analytic gradient at `rho` against central differences of the
+/// cost, relative to the gradient's scale.
+fn assert_gradient_matches_cost_differences(
+    criterion: &ExternalCriterion<'_, '_>,
+    label: &str,
+    rho: &Array1<f64>,
+) {
+    const STEP: f64 = 1.0e-4;
+    const RELATIVE_TOLERANCE: f64 = 1.0e-4;
+    let (analytic, block) = gradient(criterion, label, rho);
+    let mut differenced = Array1::<f64>::zeros(rho.len());
+    for j in 0..rho.len() {
+        let mut plus = rho.clone();
+        plus[j] += STEP;
+        let mut minus = rho.clone();
+        minus[j] -= STEP;
+        let (cost_plus, block_plus) = cost(criterion, label, &plus);
+        let (cost_minus, block_minus) = cost(criterion, label, &minus);
+        assert_eq!(
+            block_plus, block, "[{label}] +{STEP} on rho[{j}] engaged a different block"
         );
-        assert!(
-            analytic.iter().all(|value| value.is_finite()),
-            "[{label}] the analytic Hessian is not finite"
+        assert_eq!(
+            block_minus, block, "[{label}] -{STEP} on rho[{j}] engaged a different block"
         );
-        assert!(
-            worst <= RELATIVE_TOLERANCE * scale,
-            "[{label}] analytic Hessian disagrees with central differences of the gradient: \
-             max|H - FD| = {worst:.3e} against max|H| = {scale:.3e}"
-        );
+        differenced[j] = (cost_plus - cost_minus) / (2.0 * STEP);
     }
+    let scale = analytic
+        .iter()
+        .fold(1.0_f64, |acc, value| acc.max(value.abs()));
+    let worst = analytic
+        .iter()
+        .zip(differenced.iter())
+        .fold(0.0_f64, |acc, (a, d)| acc.max((a - d).abs()));
+    eprintln!(
+        "[{label}] rho={:?} gradient={:?} differenced={:?} max|g - FD|={worst:.3e}",
+        rho.to_vec(),
+        analytic.to_vec(),
+        differenced.to_vec(),
+    );
+    assert!(
+        worst <= RELATIVE_TOLERANCE * scale,
+        "[{label}] analytic gradient disagrees with central differences of the cost: \
+         max|g - FD| = {worst:.3e} against scale {scale:.3e}"
+    );
+}
+
+/// Grades the analytic Hessian at `rho` against central differences of the
+/// analytic gradient, column by column, relative to the Hessian's scale.
+fn assert_hessian_matches_gradient_differences(
+    criterion: &ExternalCriterion<'_, '_>,
+    label: &str,
+    rho: &Array1<f64>,
+) {
+    const STEP: f64 = 1.0e-4;
+    const RELATIVE_TOLERANCE: f64 = 1.0e-4;
+    let (analytic, block) = hessian(criterion, label, rho);
+    let k = rho.len();
+    assert_eq!(analytic.dim(), (k, k), "[{label}] Hessian shape");
+    let mut differenced = Array2::<f64>::zeros((k, k));
+    for j in 0..k {
+        let mut plus = rho.clone();
+        plus[j] += STEP;
+        let mut minus = rho.clone();
+        minus[j] -= STEP;
+        let (gradient_plus, block_plus) = gradient(criterion, label, &plus);
+        let (gradient_minus, block_minus) = gradient(criterion, label, &minus);
+        assert_eq!(
+            block_plus, block, "[{label}] +{STEP} on rho[{j}] engaged a different block"
+        );
+        assert_eq!(
+            block_minus, block, "[{label}] -{STEP} on rho[{j}] engaged a different block"
+        );
+        for i in 0..k {
+            differenced[[i, j]] = (gradient_plus[i] - gradient_minus[i]) / (2.0 * STEP);
+        }
+    }
+    let scale = analytic
+        .iter()
+        .fold(0.0_f64, |acc, value| acc.max(value.abs()));
+    let worst = analytic
+        .iter()
+        .zip(differenced.iter())
+        .fold(0.0_f64, |acc, (a, d)| acc.max((a - d).abs()));
+    eprintln!(
+        "[{label}] rho={:?} block_dim={:?} axis_orders={:?} max|H|={scale:.3e} \
+         max|H - FD|={worst:.3e}\n  analytic={analytic:.6e}\n  differenced={differenced:.6e}",
+        rho.to_vec(),
+        block.block_dim,
+        block.axis_orders,
+    );
+    assert!(
+        analytic.iter().all(|value| value.is_finite()),
+        "[{label}] the analytic Hessian is not finite"
+    );
+    assert!(
+        worst <= RELATIVE_TOLERANCE * scale,
+        "[{label}] analytic Hessian disagrees with central differences of the gradient: \
+         max|H - FD| = {worst:.3e} against max|H| = {scale:.3e}"
+    );
 }
 
 fn standard_options(family: LikelihoodSpec) -> ExternalOptimOptions {
@@ -319,8 +346,40 @@ fn sparse_binomial_single_coefficient_block_hessian_matches_differences() {
              Gauss–Kronrod partition, or the composite rule's Hessian is not what this \
              test exercised: {block:?}"
         );
-        criterion.assert_gradient_matches_cost_differences("sparse binomial", &rho);
-        criterion.assert_hessian_matches_gradient_differences("sparse binomial", &rho);
+        criterion.assert_derivatives_match_differences("sparse binomial", &rho);
+    }
+}
+
+/// Two groups of twelve answers with one yes each, and a ridge for each group's
+/// coefficient. At equal `ρ` their curvatures are equal, so no eigenvector is determined
+/// there. With `shared`, the second coefficient also moves the first group.
+#[test]
+fn a_block_has_both_derivatives_where_its_curvatures_are_equal_2748() {
+    init_parallelism();
+    for shared in [0.0, 0.3] {
+        let mut opts = standard_options(logit());
+        opts.fit.nullspace_dims = vec![0, 0];
+        let design = Array2::from_shape_fn((24, 2), |(i, j)| match (i / 12, j) {
+            (0, 0) | (1, 1) => 1.0,
+            (0, _) => shared,
+            _ => 0.0,
+        });
+        let criterion = Criterion {
+            y: Array1::from_shape_fn(24, |i| f64::from(i % 12 == 0)),
+            weights: Array1::ones(24),
+            design: design.into(),
+            offset: Array1::zeros(24),
+            penalties: (0..2).map(|j| BlockwisePenalty::new(j..j + 1, array![[1.0]])).collect(),
+            opts,
+        };
+        let label = format!("equal curvatures, shared {shared}");
+        let (apart, equal) = (array![-3.0, -1.0], array![-1.0, -1.0]);
+        criterion.on_one_criterion(&apart, |criterion| {
+            let (_, block) = cost(criterion, &label, &apart);
+            assert_eq!(block.block_dim, 2, "[{label}] both groups are skewed");
+            assert_gradient_matches_cost_differences(criterion, &label, &equal);
+            assert_hessian_matches_gradient_differences(criterion, &label, &equal);
+        });
     }
 }
 
@@ -368,8 +427,7 @@ fn rare_event_binomial_block_hessian_matches_differences_at_its_optimum() {
         "binomial",
         &data,
     );
-    criterion.assert_gradient_matches_cost_differences("rare-event binomial", &optimum);
-    criterion.assert_hessian_matches_gradient_differences("rare-event binomial", &optimum);
+    criterion.assert_derivatives_match_differences("rare-event binomial", &optimum);
 }
 
 /// The Poisson speed cell's generator (see
@@ -413,8 +471,7 @@ fn poisson_tensor_axis_split_block_hessian_matches_differences_at_its_optimum() 
         "the fixture must engage a multi-axis block, or the mixed-axis term's Hessian is \
          not what this test exercised: {block:?}"
     );
-    criterion.assert_gradient_matches_cost_differences("poisson te", &optimum);
-    criterion.assert_hessian_matches_gradient_differences("poisson te", &optimum);
+    criterion.assert_derivatives_match_differences("poisson te", &optimum);
 }
 
 /// The sweep's n = 100 `p1` inverse-Gaussian cell (see
@@ -456,6 +513,5 @@ fn inverse_gaussian_truncated_block_hessian_matches_differences_at_its_optimum()
          the moving ends, transported nodes and ln Z are not what this test exercised: \
          {block:?}"
     );
-    criterion.assert_gradient_matches_cost_differences("inverse gaussian", &optimum);
-    criterion.assert_hessian_matches_gradient_differences("inverse gaussian", &optimum);
+    criterion.assert_derivatives_match_differences("inverse gaussian", &optimum);
 }

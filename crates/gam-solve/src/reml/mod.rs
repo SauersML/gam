@@ -1618,13 +1618,13 @@ pub(crate) enum BlockCorrectionDecision {
 /// the rules it was admitted on, so the criterion is one fixed rule at every ρ, and the gradient is
 /// that rule's (#2748).
 ///
-/// The block is held by the positions of its directions in the ascending spectrum of the penalized
-/// Hessian. Each later ρ takes the eigenvectors at these positions, so a rule stays with the
-/// direction it was certified on. They move continuously away from a coincidence of eigenvalues,
-/// and steeply near an avoided one.
+/// The block itself is latched as the `m` functionals `Gᵀβ` of the coefficients that the
+/// admission integrated over, in the coefficients' own frame. Each later ρ takes the axes
+/// that move them (`block_axes`), so axis `r`'s rule stays with functional `r`, and
+/// the criterion is continuous in ρ whatever order the curvatures sort into.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct BlockQuadratureLatch {
-    pub(crate) block_positions: Vec<usize>,
+    pub(crate) functionals: Arc<Array2<f64>>,
     pub(crate) pieces: Vec<LatchedPieceRule>,
     pub(crate) coupled: Arc<outer_eval::CoupledSets>,
 }

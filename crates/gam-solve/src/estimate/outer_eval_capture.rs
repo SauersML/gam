@@ -248,9 +248,8 @@ pub struct QuadratureMarginalAudit {
     pub node_count: usize,
     /// The nodes per axis of the latched rules.
     pub axis_orders: Vec<usize>,
-    /// The eigenvectors of `H` that form the block, ascending. A difference of criteria is a
-    /// derivative only where this is the same at both points.
-    pub block_cols: Vec<usize>,
+    /// How many axes the integrated block has.
+    pub block_dim: usize,
     /// Whether a piece has a feasible interval with an end, which moves with ρ.
     pub truncated_pieces: Vec<bool>,
     /// Whether a piece's rule is the composite Gauss–Kronrod partition.

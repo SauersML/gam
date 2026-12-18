@@ -44,7 +44,7 @@ fn it_follows_the_exact_marginal_likelihood_2623() {
     let (mut corrected, mut plain, mut certified) = (Vec::new(), Vec::new(), 0.0_f64);
     for rho in (-14..=-2).map(|half| 0.5 * f64::from(half)) {
         let (cost, Some(correction)) = problem.audited_cost(&[rho]) else { continue };
-        assert_eq!(correction.block_cols.len(), 1, "there is one direction");
+        assert_eq!(correction.block_dim, 1, "there is one direction");
         corrected.push(cost - exact_cost(rho));
         plain.push(cost + correction.delta_b - exact_cost(rho));
         certified = certified.max(correction.quadrature_error);
@@ -83,14 +83,71 @@ fn its_gradient_is_the_derivative_of_the_criterion_2623() {
     let problem = Problem::new((x, y), penalties, &[2, 2], response, link);
 
     let rho = [1.0, 1.05];
-    let block = |rho: &[f64]| problem.audited_cost(rho).1.map(|c| (c.block_cols, c.node_count));
-    let (columns, nodes) = block(&rho).expect("this problem needs the correction");
-    assert!(nodes > 0);
-    for moved in [[1.001, 1.05], [0.999, 1.05], [1.0, 1.051], [1.0, 1.049]] {
-        let (others, _) = block(&moved).expect("a neighbour needs it too");
-        assert_eq!(others, columns, "a difference across two blocks is no derivative");
-    }
+    let (_, correction) = problem.audited_cost(&rho);
+    assert!(correction.expect("this problem needs the correction").node_count > 0);
     problem.check("two blocks", &[&rho], 1e-3, 1e-4);
+}
+
+/// The curvature `Σ p(1 − p) + λ` at the mode of twelve answers with `events` yes and one
+/// coefficient under the ridge `λ = exp(rho)`.
+fn group_curvature(events: f64, rho: f64) -> f64 {
+    let [mut low, mut high] = [-30.0_f64, 30.0];
+    for _ in 0..200 {
+        let beta = 0.5 * (low + high);
+        let score = 12.0 / (1.0 + (-beta).exp()) - events + rho.exp() * beta;
+        if score > 0.0 { high = beta } else { low = beta }
+    }
+    let p = 1.0 / (1.0 + (-low).exp());
+    12.0 * p * (1.0 - p) + rho.exp()
+}
+
+/// The correction once followed a direction by the rank of its curvature. Where two
+/// curvatures cross, the rank names another direction, and the criterion stepped by the
+/// difference of their corrections. A search then certified a point on a slope of 0.52.
+///
+/// One yes in twelve answers and five in twelve, each group with a coefficient and a ridge
+/// of its own. The first ridge grows until the first group is the stiffer one. Over every
+/// piece of that path the criterion changes by its length times the mean of the slopes at
+/// its ends, up to the cube of the length. `shared` lets the second coefficient move the
+/// first group too, and the curvatures then pass each other without being equal.
+#[test]
+fn it_has_no_step_where_two_directions_swap_places_2748() {
+    const STEP: f64 = 0.05;
+    let (start, end) = (-3.0, 3.0);
+    let other = group_curvature(5.0, -1.0);
+    assert!(group_curvature(1.0, start) < other && other < group_curvature(1.0, end));
+    for shared in [0.0, 1e-3, 0.3] {
+        let x = Array2::from_shape_fn((24, 2), |(i, j)| match (i / 12, j) {
+            (0, 0) | (1, 1) => 1.0,
+            (0, _) => shared,
+            _ => 0.0,
+        });
+        let y = Array1::from_shape_fn(24, |i| f64::from(i == 0 || i >= 19));
+        let ridge = |j| BlockwisePenalty::new(j..j + 1, Array2::eye(1));
+        let (response, link) = (ResponseFamily::Binomial, StandardLink::Logit);
+        let problem = Problem::new((x, y), vec![ridge(0), ridge(1)], &[0, 0], response, link);
+        let (_, correction) = problem.audited_cost(&[start, -1.0]);
+        assert!(correction.is_some(), "the first group is skewed at the start");
+        problem.on_one_criterion(&[start, -1.0], |criterion| {
+            let at = |k: usize| {
+                let rho = Array1::from(vec![start + STEP * k as f64, -1.0]);
+                let value = criterion.cost(&rho).expect("outer criterion");
+                (value, criterion.gradient(&rho).expect("outer gradient")[0])
+            };
+            let (mut value, mut slope) = at(0);
+            for k in 1..=((end - start) / STEP).round() as usize {
+                let (next, next_slope) = at(k);
+                let expected = 0.5 * STEP * (slope + next_slope);
+                let step = next - value - expected;
+                assert!(
+                    step.abs() < 5e-5,
+                    "shared {shared}, rho {:.2}: {step:.2e} more than the slopes give",
+                    start + STEP * k as f64
+                );
+                (value, slope) = (next, next_slope);
+            }
+        });
+    }
 }
 
 /// The same 60 rows twice, with coefficients of their own each time, so at equal `ρ`
@@ -179,7 +236,7 @@ fn its_admission_does_not_depend_on_the_start_1082() {
         assert!(correction.is_some(), "`{formula}` is not skewed at the start -6");
         let [low, high] = [-6.0, 3.0].map(|start| problem.fit_from(start));
         let rule = |fit: &Optimum| {
-            fit.correction.as_ref().map(|c| (c.axis_orders.clone(), c.block_cols.clone()))
+            fit.correction.as_ref().map(|c| (c.axis_orders.clone(), c.block_dim))
         };
         assert_eq!(rule(&high).is_some(), corrected, "`{formula}` from 3: {:?}", rule(&high));
         assert_eq!(rule(&low), rule(&high), "`{formula}`: the starts decide differently");

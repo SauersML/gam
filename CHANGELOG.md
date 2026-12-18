@@ -6,6 +6,12 @@
 - **A yes/no fit with a noise formula knows which directions its penalties leave free.** It read them off
   the eigenvalues of the stored penalty, where rounding can make a free direction look penalized. It now takes
   the number known from the construction, as every other fit with a noise formula does.
+- **The criterion of a skewed fit no longer steps where two directions of the posterior swap places.** A
+  yes/no, count or other non-Gaussian fit with few events integrates its most skewed directions exactly.
+  While the smoothing changed, they were followed by the order of their curvatures. On 300 rows with
+  events at both ends, the criterion stepped by 0.58 where two curvatures crossed, and the fit was reported
+  as converged on a slope. The directions are now fixed once and followed continuously. Smoothing and
+  `reml_score` of such fits can change (#2748).
 - **A bent link no longer refines its starting point at great cost.** The first fit under `linkwiggle()`, and
   the one before a search over length scales, only say where the next search starts. They still corrected their
   criterion for the shape of the posterior, and the result was thrown away. For a yes/no answer with 3,000
