@@ -52,8 +52,8 @@ pub(super) struct BernoulliMarginalSlopeFamily {
     /// The residual genetic repair block (gam#2924): `K` conditionally centred
     /// features with constant coefficients entering the genetic drive beside
     /// the score, and the joint `(z, r)` covariance the anchor integrates.
-    /// `Some` routes every rigid-path consumer through the residual row kernel
-    /// (`RowKernel<2+K>`); `None` is the two-primary family unchanged.
+    /// `Some` routes every rigid-path consumer through the residual row kernel;
+    /// `None` is the two-primary family unchanged.
     pub(super) residual: Option<Arc<super::residual_repair::ResidualBlockRuntime>>,
     /// This member's own search state in a parallel multistart (gnomon#2359).
     /// `None` outside a multistart.

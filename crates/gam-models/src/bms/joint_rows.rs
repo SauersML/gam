@@ -10,10 +10,12 @@
 use super::exact_eval_cache::*;
 use super::family::*;
 use super::hessian_paths::*;
-use super::residual_repair_kernel::{ResidualDriveKernel, residual_hessian_dense};
+use super::residual_repair_kernel::{
+    ResidualDriveKernel, residual_gradient, residual_hessian_dense, residual_rows_to_second_order,
+};
 use super::row_kernel::*;
 use super::*;
-use crate::row_kernel::RowKernelCache;
+use crate::gamlss::likelihood_rows::PointDerivatives;
 use gam_linalg::pairwise_reduce::par_deterministic_try_block_fold_by_work;
 use std::ops::Range;
 
@@ -227,17 +229,6 @@ impl BernoulliMarginalSlopeFamily {
         )
     }
 
-    /// The log-likelihood and score of a row kernel's cached rows.
-    pub(super) fn row_kernel_joint_gradient<const K: usize>(
-        kernel: &impl RowKernel<K>,
-        cache: &RowKernelCache<K>,
-    ) -> ExactNewtonJointGradientEvaluation {
-        ExactNewtonJointGradientEvaluation {
-            log_likelihood: row_kernel_log_likelihood(cache),
-            gradient: -row_kernel_gradient(kernel, cache),
-        }
-    }
-
     /// The log-likelihood and score of whichever model is fitted. Refuses a deviation that is not
     /// monotone.
     pub(super) fn joint_gradient(
@@ -246,20 +237,17 @@ impl BernoulliMarginalSlopeFamily {
     ) -> Result<ExactNewtonJointGradientEvaluation, String> {
         self.validate_exact_monotonicity(block_states)?;
         if self.residual_active() {
-            // The tangent Jacobian's `v` row is `2Σ_rrβ`, so the generic
-            // gradient pullback is exact; only the Hessian channels carry the
-            // curvature of `v`.
             let kernel = ResidualDriveKernel::new(self.clone(), block_states.to_vec())?;
-            let cache = build_row_kernel_cache(&kernel)?;
-            return Ok(Self::row_kernel_joint_gradient(&kernel, &cache));
+            let (log_likelihood, rows) = residual_rows_to_second_order(&kernel)?;
+            let gradient = -residual_gradient(&kernel, &rows);
+            return Ok(ExactNewtonJointGradientEvaluation { log_likelihood, gradient });
         }
         if self.effective_flex_active(block_states)? {
             let cache = self.build_exact_eval_cache(block_states)?;
             return self.flex_joint_gradient(block_states, &cache);
         }
-        let kernel = BernoulliRigidRowKernel::new(self.clone(), block_states.to_vec());
-        let cache = build_row_kernel_cache(&kernel)?;
-        Ok(Self::row_kernel_joint_gradient(&kernel, &cache))
+        let (log_likelihood, rows) = RigidRows::new(self, block_states).to_second_order()?;
+        Ok(ExactNewtonJointGradientEvaluation { log_likelihood, gradient: -rows.gradient()? })
     }
 
     /// The log-likelihood, score and joint Hessian of whichever model is fitted.
@@ -269,18 +257,23 @@ impl BernoulliMarginalSlopeFamily {
     ) -> Result<ExactNewtonJointFusedDenseEvaluation, String> {
         if self.residual_active() {
             let kernel = ResidualDriveKernel::new(self.clone(), block_states.to_vec())?;
-            let cache = build_row_kernel_cache(&kernel)?;
+            let (log_likelihood, rows) = residual_rows_to_second_order(&kernel)?;
             return Ok(ExactNewtonJointFusedDenseEvaluation {
-                gradient: Self::row_kernel_joint_gradient(&kernel, &cache),
-                hessian: residual_hessian_dense(&kernel, &cache)?,
+                gradient: ExactNewtonJointGradientEvaluation {
+                    log_likelihood,
+                    gradient: -residual_gradient(&kernel, &rows),
+                },
+                hessian: residual_hessian_dense(&kernel, &rows)?,
             });
         }
         if !self.effective_flex_active(block_states)? {
-            let kernel = BernoulliRigidRowKernel::new(self.clone(), block_states.to_vec());
-            let cache = build_row_kernel_cache(&kernel)?;
+            let (log_likelihood, rows) = RigidRows::new(self, block_states).to_second_order()?;
             return Ok(ExactNewtonJointFusedDenseEvaluation {
-                gradient: Self::row_kernel_joint_gradient(&kernel, &cache),
-                hessian: row_kernel_hessian_dense(&kernel, &cache)?,
+                gradient: ExactNewtonJointGradientEvaluation {
+                    log_likelihood,
+                    gradient: -rows.gradient()?,
+                },
+                hessian: rows.hessian()?,
             });
         }
         let cache = self.exact_eval_cache(block_states)?;

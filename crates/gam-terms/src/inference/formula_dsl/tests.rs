@@ -277,48 +277,6 @@ fn parse_formula_rejects_unsupported_top_level_rhs_expressions() {
     }
 }
 
-/// Regression for #2290: chained Wilkinson-Rogers nesting `a/b/c` must be
-/// hierarchical — the deepest interaction crosses `c` with the FULL `a:b`,
-/// giving `{a, a:b, a:b:c}` with NO spurious `a:c`. Before the fix,
-/// `Rule::product`'s left-associative fold distributed `c` over every
-/// accumulated left term (`{a, a:b}`), minting `a:c`. Each expansion is
-/// pinned against R/mgcv `terms()` ground truth.
-#[test]
-fn parse_formula_chained_wr_nesting_is_hierarchical() {
-    // R: terms(y ~ a/b/c) -> a  a:b  a:b:c
-    assert_eq!(
-        wr_term_labels("y ~ a/b/c"),
-        vec!["a".to_string(), "a:b".to_string(), "a:b:c".to_string()],
-        "a/b/c must nest hierarchically with no spurious a:c"
-    );
-    // R: terms(y ~ a*b/c) -> a  b  a:b  a:b:c
-    assert_eq!(
-        wr_term_labels("y ~ a*b/c"),
-        vec![
-            "a".to_string(),
-            "b".to_string(),
-            "a:b".to_string(),
-            "a:b:c".to_string()
-        ],
-        "a*b/c nests c within the whole a*b group"
-    );
-    // R: terms(y ~ x/z) -> x  x:z  (single-level nesting unchanged)
-    assert_eq!(
-        wr_term_labels("y ~ x/z"),
-        vec!["x".to_string(), "x:z".to_string()],
-    );
-    // R: terms(y ~ a/b/c/d) -> a  a:b  a:b:c  a:b:c:d
-    assert_eq!(
-        wr_term_labels("y ~ a/b/c/d"),
-        vec![
-            "a".to_string(),
-            "a:b".to_string(),
-            "a:b:c".to_string(),
-            "a:b:c:d".to_string()
-        ],
-    );
-}
-
 /// `label` for a linear term, `a:b` for an interaction, as in R's
 /// `attr(terms(...), "term.labels")`.
 fn wr_term_labels(formula: &str) -> Vec<String> {
@@ -340,6 +298,10 @@ fn operators_expand_as_in_r() {
         ("y ~ x1 + x2 + x1:x2", "x1 x2 x1:x2"),
         ("y ~ x * z", "x z x:z"),
         ("y ~ x / z", "x x:z"),
+        // `c` is crossed with `a:b` alone, so there is no `a:c` (#2290).
+        ("y ~ a/b/c", "a a:b a:b:c"),
+        ("y ~ a/b/c/d", "a a:b a:b:c a:b:c:d"),
+        ("y ~ a*b/c", "a b a:b a:b:c"),
         ("y ~ (x + z)^2", "x z x:z"),
         ("y ~ (a + b + c)^2", "a b c a:b a:c b:c"),
         ("y ~ (a + b + c)^3", "a b c a:b a:c b:c a:b:c"),

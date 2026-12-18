@@ -19,7 +19,7 @@ import pandas as pd
 import pytest
 
 import gamfit
-from gamfit.errors import ConvergenceError, FormulaError
+from gamfit.errors import FormulaError
 
 ALPHA = 0.1
 # alpha * (n + 1) is an integer, so the conformal quantile has no rounding
@@ -88,23 +88,6 @@ def test_glm_full_conformal_set_is_a_set_in_the_support(family: str) -> None:
         assert np.all(hi <= 1.0)
 
 
-def _penalty_model(family: str, rng: np.random.Generator):
-    """A fit on an independent draw that supplies the frozen penalty.
-
-    The draw is independent of the labeled and test rows, so redrawing it when
-    the smoothing-parameter search refuses to certify an optimum leaves the
-    n + 1 augmented rows exchangeable and the coverage unbiased.
-    """
-
-    refusals = []
-    for _ in range(5):
-        try:
-            return gamfit.fit(_draw(family, rng, N_TRAIN), "y ~ s(x, k=6)", family=family)
-        except ConvergenceError as err:
-            refusals.append(err)
-    raise AssertionError(f"{family}: every penalty fit refused: {refusals}")
-
-
 @pytest.mark.parametrize("family", FAMILIES)
 def test_glm_full_conformal_covers_at_the_nominal_level(family: str) -> None:
     """Seeded Monte Carlo: coverage within 2 MCSE of 1 - alpha, both ways.
@@ -113,10 +96,10 @@ def test_glm_full_conformal_covers_at_the_nominal_level(family: str) -> None:
     than exact set); with alpha * (n + 1) integral the granularity is 0, and the
     randomized tie-break makes the discrete sets exact too.
 
-    The model that supplies the frozen penalty is fitted on an independent draw,
-    so the penalty is independent of the labeled and test rows and the n + 1
-    augmented rows are exchangeable: coverage is then exactly 1 - alpha, which
-    tests the set construction itself. Binomial and Poisson take only the penalty's
+    One model, fitted on rows of its own, supplies the penalty of every set. So the
+    penalty is independent of the labeled and test rows, and the n + 1 augmented rows
+    are exchangeable: coverage is then exactly 1 - alpha, which tests the set
+    construction itself. Binomial and Poisson take only the penalty's
     shape from that model and re-select its strengths for every candidate. The other
     families keep the penalty frozen; selecting it on the labeled rows (the usual
     call) then costs O(1/n) coverage, which is why their ``conformal_certificate`` is
@@ -124,10 +107,10 @@ def test_glm_full_conformal_covers_at_the_nominal_level(family: str) -> None:
     """
 
     rng = np.random.default_rng(20260919)
+    model = gamfit.fit(_draw(family, rng, N_TRAIN), "y ~ s(x, k=6)", family=family)
     per_rep = []
     fragmented = []
     for _ in range(REPS):
-        model = _penalty_model(family, rng)
         train = _draw(family, rng, N_TRAIN)
         test = _draw(family, rng, M_TEST)
         out = model.predict(

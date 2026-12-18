@@ -1,35 +1,25 @@
-//! Layer 3: the honest full-conformal set, whose fitting map re-selects the
-//! smoothing strength by REML on every augmented data set.
+//! The Gaussian full-conformal set whose fitting map selects the smoothing strength again, by REML
+//! on every augmented data set.
 //!
 //! # The fitting map
 //!
-//! The model has one penalty `S` (the stored `Sλ = λ̂S`; the stored scale is
-//! irrelevant, see below). For a candidate response `z` at the test row `x_*`
-//! the map fits the AUGMENTED rows `{(x_i, y_i)} ∪ {(x_*, z)}` with the strength
-//! `ρ̂(z)` that globally minimizes the profiled Gaussian REML criterion
+//! The model has one penalty `S`, stored as `Sλ = λ̂S`. For a candidate `z` at the test row the map
+//! fits the augmented rows with the strength `ρ̂(z)` that globally minimizes
 //!
 //! ```text
 //!   V(ρ; z) = c·ln D(ρ; z) + ln|M + e^ρ Sλ| − |P|·ρ ,   c = n + 1 − nullity(S)
 //! ```
 //!
-//! over the resolvability domain of the augmented Gram against `Sλ`
-//! (`rho_domain::resolvability_interval`), and scores every row with that fit.
-//! `ρ` is measured relative to the stored `Sλ`, so `ρ = 0` is the fit the user
-//! trained. Every ingredient — the augmented Gram `M = X_augᵀX_aug`, `D`, the
-//! domain — is a symmetric function of the `n + 1` rows, and the global
-//! minimizer set does not depend on how rows are ordered, so the map treats the
-//! test row exactly like a training row: exchangeability alone gives
-//! `P(y_* ∈ C_α) ≥ 1 − α` in finite samples. (Rescaling the stored `Sλ` shifts
-//! `ρ` by a constant and moves the domain with it, so the set does not depend on
-//! the stored `λ̂`. The basis, and a fixed ridge the normal matrix may carry,
-//! come from the training covariates; the map re-selects the scale of that
-//! fixed penalty, which is a symmetric function of the responses.)
+//! over the interval in which the augmented Gram `M = X_augᵀX_aug` resolves it
+//! (`rho_domain::resolvability_interval`). `ρ` is relative to the stored `Sλ`, whose scale therefore
+//! does not matter. `M`, `D` and the interval are symmetric functions of the `n + 1` rows, so the map
+//! treats the test row like every other, and exchangeability alone gives `P(y_* ∈ C_α) ≥ 1 − α`. The
+//! basis, and a fixed ridge in the normal matrix, come from the training covariates.
 //!
 //! # One factorization, then closed forms
 //!
-//! One Cholesky of Layer 1's matrix `B = M + Sλ` and one symmetric
-//! eigendecomposition of `L⁻¹SλL⁻ᵀ` give a basis `V'` with `V'ᵀMV' = I` and
-//! `V'ᵀSλV' = diag(s_k)`. With `t(z) = V'ᵀX_augᵀy_aug = t₀ + t₁z`,
+//! One Cholesky of `B = M + Sλ` and one eigendecomposition of `L⁻¹SλL⁻ᵀ` give a basis `V'` with
+//! `V'ᵀMV' = I` and `V'ᵀSλV' = diag(s_k)`. With `t(z) = V'ᵀX_augᵀy_aug = t₀ + t₁z`,
 //! `γ_k = logistic(ρ + ln s_k)` and `δ_k = 1 − γ_k`:
 //!
 //! ```text
@@ -38,62 +28,42 @@
 //!   r_i(ρ; z) = y_i − Σ_k (X_aug V')_ik δ_k t_k(z)
 //! ```
 //!
-//! so `D`, the stationarity numerator and every residual are polynomials in `z`
-//! with coefficients that are monotone or unimodal in `ρ`.
+//! So `D`, the numerator of `∂V/∂ρ` and every residual are polynomials in `z` whose coefficients are
+//! monotone or unimodal in `ρ`.
 //!
-//! # Bound, then local refit
+//! # The bound
 //!
-//! `z` ranges over three charts that cover the extended line with a
-//! homogeneous coordinate (`η`, `zη` affine in the chart variable `s ∈ [−1,1]`
-//! or `[0,1]`), so the tails `|z| → ∞` are compact cells rather than cut off.
-//! On a `z`-cell the engine keeps a TUBE of `ρ`-boxes that provably contains
-//! every global minimizer `ρ̂(z)`:
+//! Three charts with a homogeneous coordinate cover the extended line, so that its tails are compact
+//! cells. On a cell of `z` the engine keeps a tube of `ρ`-boxes that provably holds every global
+//! minimizer. A box is dropped when
 //!
-//! - a box on which `∂V/∂ρ > 0` (resp. `< 0`) for every `z` in the cell holds
-//!   its only candidate at its left (right) endpoint, and that endpoint is a
-//!   minimizer only if it is the end of the domain: inside the domain a
-//!   minimizer is stationary, so the box holds none;
-//! - a box whose REML value exceeds a surviving candidate's for every `z` in the
-//!   cell holds no global minimizer.
+//! - `∂V/∂ρ` has one sign on it for every `z` of the cell, unless its lower end in `V` is an end of
+//!   the domain: inside the domain a minimizer is stationary;
+//! - its REML value exceeds that of a surviving candidate for every `z` of the cell.
 //!
-//! Both tests are exact sign statements about quadratics in the chart variable
-//! (monotonicity of `γ`, `δ`, `L` in `ρ`), decided with their rounding band.
-//! On the same cell every rank comparison `e_i ≥ e_*` is enclosed over the tube
-//! (a centered form in `δ`). The threshold uses the same independent U as
-//! Layer 1. Counting uncertain or tied rows as possible strict dominators
-//! gives an upper bound on the smoothed rank, including for atomic response
-//! laws. Retained unresolved cells make this a conservative enclosure, not
-//! an exact-coverage claim. Each cell is a member, a non-member, or
-//! undecided. A box whose own `ρ`-width keeps it undecided is bisected in `ρ`;
-//! an undecided cell is bisected in `z`. Three undecided states are final and
-//! the cell is kept, so the returned set is a superset of the honest set, equal
-//! to it up to `f64` resolution:
+//! Both are signs of quadratics in the chart variable, decided with their rounding band. Every
+//! comparison `e_i ≥ e_*` is enclosed over the tube, a form centred in `δ`, and an uncertain or tied
+//! row counts as one that may dominate. The cell is then a member, a non-member or undecided. An
+//! undecided box is bisected in `ρ` where its own width keeps it so, and an undecided cell in `z`; there
+//! is no grid. Three undecided states are final, and their cells stay in the set, which so contains
+//! the honest one and equals it up to the resolution of `f64`:
 //!
-//! - a comparison blurred by rounding — even exact `δ` over the box leaves
-//!   `e_i² − e_*²` within the rounding of its own evaluation;
-//! - candidates that disagree while their REML values are tied within the
-//!   rounding band, so which one is the global minimizer is not determined
-//!   (the criterion separates strengths near a minimizer only to
-//!   `√(band/curvature)`, so a breakpoint is located to that resolution);
-//! - a cell at the floor of `f64` resolution (a breakpoint).
+//! - a comparison within the rounding of its own evaluation;
+//! - candidates that disagree while their REML values are tied within the rounding band, so that the
+//!   global minimizer is not determined (near a minimizer the criterion separates strengths only to
+//!   `√(band/curvature)`);
+//! - a cell at the floor of `f64`, a breakpoint.
 //!
-//! There is no grid: the cells and boxes that get split are exactly the ones
-//! the data make undecided.
-//!
-//! At every finite endpoint of the returned set one cold 1-D REML refit runs
-//! through [`gam_solve::rho_optimizer::OuterProblem`] — the seed-path engine
-//! every other smoothing selection uses — and is checked against the tube: a
-//! refit whose criterion beats every tube candidate by more than the rounding
-//! band contradicts the bound, and the row is refused rather than reported.
+//! At every finite end of the set one cold REML refit runs through
+//! [`gam_solve::rho_optimizer::OuterProblem`], as every other smoothing selection does. A refit whose
+//! criterion beats the whole tube by more than the rounding band contradicts the bound, and the row is
+//! refused.
 //!
 //! # What is refused
 //!
-//! Anything the map above does not cover returns the frozen-ρ Layer-1 set with a
-//! typed [`ConformalRefusal`], never a silent answer: several penalties
-//! (their relative strengths were selected without the test row, so re-selecting
-//! one common scale is not the fitting map), an unknown penalty structure (a
-//! payload written before the penalty count was persisted), a singular augmented
-//! Gram, an undefined REML criterion, and a refit the bound cannot account for.
+//! The frozen set of the parent module comes back with a typed [`ConformalRefusal`] for several
+//! penalties (one common scale is not the map that selected their ratios), a payload without its number
+//! of penalties, a singular augmented Gram, an undefined criterion, and a refit outside the bound.
 
 use faer::Side;
 use ndarray::{Array1, Array2};
@@ -188,13 +158,10 @@ impl ConformalCertificate {
         }
     }
 
-    /// Numeric code for column output: `0` exact_frozen, `1` honest_refit,
-    /// `2` conservative_frozen,
-    /// negative for a refusal (`-1` multi_penalty, `-2` unknown_penalty_structure,
-    /// `-3` augmented_gram_singular, `-4` reml_undefined, `-5` refit_outside_tube,
-    /// `-7` glm_frozen_penalty). `-6` was `refit_failed` and has no producer:
-    /// an outer engine that cannot certify a local refit is a solver failure,
-    /// which this map raises rather than records (#3394).
+    /// The code in a column of numbers: `0` exact_frozen, `1` honest_refit, `2` conservative_frozen,
+    /// and for a refusal `-1` multi_penalty, `-2` unknown_penalty_structure, `-3`
+    /// augmented_gram_singular, `-4` reml_undefined, `-5` refit_outside_tube, `-7`
+    /// glm_frozen_penalty. `-6` stood for a refit that did not certify, which is an error now (#3394).
     pub fn code(self) -> i32 {
         match self {
             ConformalCertificate::ExactFrozen => 0,
@@ -229,11 +196,9 @@ pub struct HonestFullConformal {
 
 // ── Enclosure arithmetic ───────────────────────────────────────────────────
 //
-// Every quantity the bound decides on is a polynomial of degree ≤ 2 in the
-// chart variable `s`, with `|s| ≤ 1` on every chart. Each coefficient carries
-// the absolute sum of the summands it was formed from; the rounding band of a
-// value is Wilkinson's growth for the whole computation times that magnitude
-// sum (Higham, Lemma 3.1), which `|s| ≤ 1` bounds by the plain sum.
+// What the bound decides on is a polynomial of degree ≤ 2 in the chart variable `s`, `|s| ≤ 1`. Each
+// coefficient carries the absolute sum of its summands, and the rounding band of a value is
+// Wilkinson's growth for the whole computation times the sum of those (Higham, Lemma 3.1).
 
 #[derive(Clone, Copy, Debug)]
 struct Affine {
@@ -583,11 +548,9 @@ impl Basis {
 
 // ── Charts of the extended candidate line ─────────────────────────────────
 
-/// A chart `z(s) = (f0 + f1·s)/(e0 + e1·s)`: the inner chart is the window
-/// `z_c + σ·s`, `s ∈ [−1, 1]`; the upper and lower charts are `z_c ± σ/s`,
-/// `s ∈ [0, 1]`, with `s = 0` the point at infinity. Every quantity the bound
-/// reads is homogeneous of even degree in `(η, zη)`, so the tails are cells
-/// like any other.
+/// A chart `z(s) = (f0 + f1·s)/(e0 + e1·s)`: the inner one is the window `z_c + σ·s`, `s ∈ [−1, 1]`,
+/// the upper and lower ones are `z_c ± σ/s`, `s ∈ [0, 1]`, with infinity at `s = 0`. What the bound
+/// reads is homogeneous of even degree in `(η, zη)`, so the tails are cells like any other.
 #[derive(Clone, Copy, Debug)]
 struct Chart {
     e: [f64; 2],
@@ -911,11 +874,9 @@ enum Verdict {
     },
 }
 
-/// One box's membership verdict over the cell: with the rounding band,
-/// without it, and at the box's centre alone (no `δ` radius, no band), whether
-/// only comparisons blurred at the arithmetic's resolution keep it undecided,
-/// and whether some comparison it leaves open is held open by the box's own
-/// `δ`-width more than by the cell.
+/// One box's verdict over the cell: with the rounding band, without it, and at the box's centre
+/// alone; whether only comparisons blurred by the arithmetic keep it undecided; and whether one of
+/// its open comparisons is open more through the box's `δ`-width than through the cell.
 #[derive(Clone, Copy, Debug)]
 struct BoxVerdict {
     banded: Option<bool>,
@@ -947,11 +908,9 @@ impl BoxVerdict {
         self.exact.is_none() && !self.resolution_limited
     }
 
-    /// Undecided short of resolution with an open comparison that its
-    /// `ρ`-width dominates: bisecting the box, not only the cell, is what
-    /// narrows it. Near a breakpoint the centre is undecided too, so
-    /// `rho_limited` alone never narrows the tube there, and every `z`-half
-    /// inherits the same wide boxes (gam#3338).
+    /// Undecided short of resolution, with an open comparison that the box's `ρ`-width dominates:
+    /// bisecting the box is what narrows it. Near a breakpoint the centre is undecided too, so
+    /// `rho_limited` alone would leave every half of the cell with the same wide boxes (gam#3338).
     fn width_dominated(&self) -> bool {
         self.width_limited() && self.width_dominated
     }
@@ -989,31 +948,19 @@ fn disagreement(boxes: &[BoxVerdict]) -> bool {
     member && non_member
 }
 
-/// Where an affine comparison certainly changes sign inside `[s1, s2]`, or
-/// `None` when this cell's own enclosure does not establish that it does
-/// (gam#3338).
+/// Where an affine comparison certainly changes sign inside `[s1, s2]`, or `None` when this cell's
+/// enclosure does not establish that it does (gam#3338).
 ///
-/// `value` is the enclosure's CENTRE — `m = e_i − e_*` or `p = e_i + e_*`,
-/// affine in the chart variable — and `radius` the certified half-width the
-/// box's `δ` leaves around it, to which evaluating the centre adds its own
-/// rounding `γ·Σ|coefficients|`. The enclosure over the cell is therefore
-/// `value(s) ± width`, and it establishes a sign change exactly when that whole
-/// interval is strictly positive at one end of the cell and strictly negative at
-/// the other: no `δ` the box admits and no rounding of this evaluation can move
-/// the crossing outside `(s1, s2)`.
+/// `value` is the centre of the enclosure, `m = e_i − e_*` or `p = e_i + e_*`, and `radius` what the
+/// box's `δ` leaves around it, to which the evaluation adds its rounding `γ·Σ|coefficients|`. The sign
+/// changes for certain when that whole interval is positive at one end of the cell and negative at
+/// the other.
 ///
-/// Where it does, the crossing of the centre line is the point the descent is
-/// bisecting TOWARD. Returning it is a statement about the work and not about
-/// the answer: the caller splits the cell there instead of at its midpoint, and
-/// every child re-derives its own tube over its own bounds, so the union of the
-/// children is the cell whatever point is chosen. Midpoint bisection reaches the
-/// same crossing in `log2(width / ε)` halvings — about forty at this chart's
-/// scale — and each halving pays for the sibling cell as well.
+/// The crossing is where the caller splits the cell. It changes the work and not the answer, because
+/// every child derives its own tube. Halving reaches the same point after about forty cells, each
+/// with a sibling to pay for.
 ///
-/// The root is formed by interpolating between the endpoint values rather than
-/// as `−c₀/c₁`, so a certified bracket returns a point in `[s1, s2]` by
-/// construction; the caller still refuses a point that is not strictly interior
-/// in `f64`, which is the same floor its midpoint arm has.
+/// Interpolating between the values at the ends, and not `−c₀/c₁`, keeps the point in `[s1, s2]`.
 fn certified_sign_change(
     value: &Affine,
     radius: f64,
@@ -1043,12 +990,11 @@ enum Comparison {
     Uncertain,
 }
 
-/// Each box's membership verdict for `z ∈ [s1, s2]`.
+/// Each box's verdict for `z ∈ [s1, s2]`.
 ///
-/// On a box `δ_k = δ̄_k + ε_k` with `|ε_k| ≤ h_k` (`δ` is monotone in `ρ`), so
-/// `m = e_i − e_*` and `p = e_i + e_*` are affine in `s` up to radii
-/// `Σ_k |ℓ_ik ∓ ℓ_*k|·h_k·max|τ_k|`, and `m·p` — whose sign is the comparison —
-/// is a quadratic up to the centered-form remainder.
+/// On a box `δ_k = δ̄_k + ε_k` with `|ε_k| ≤ h_k`, so `m = e_i − e_*` and `p = e_i + e_*` are affine in
+/// `s` up to `Σ_k |ℓ_ik ∓ ℓ_*k|·h_k·max|τ_k|`, and `m·p`, whose sign is the comparison, is a quadratic
+/// up to the remainder of the centred form.
 fn box_verdicts(
     basis: &Basis,
     data: &ChartData,
@@ -1131,12 +1077,9 @@ fn box_verdicts(
             if !blurred && matches!(compare(lo - remainder, hi + remainder, 0.0), Comparison::Uncertain) {
                 resolvable += 1;
                 width_dominated |= width_part > hi - lo;
-                // `m·p` is open over this cell, so the comparison's sign changes
-                // inside it. Where one of the two factors certifies WHERE, that
-                // point is what the descent is heading for (gam#3338). The one
-                // nearest the cell's midpoint is kept: it divides the cell's
-                // remaining crossings most evenly between the two children,
-                // which is the only thing the choice decides.
+                // The comparison changes sign inside this cell. Of the certified crossings the one
+                // nearest the midpoint is kept, which shares the others most evenly between the two
+                // children (gam#3338).
                 for (factor, radius) in [(&m, rad_m), (&p, rad_p)] {
                     let Some(root) = certified_sign_change(factor, radius, growth, s1, s2) else {
                         continue;
@@ -1242,12 +1185,9 @@ fn gradient_range(
     ))
 }
 
-/// Which boxes are tied with the best candidate at the arithmetic's
-/// resolution: `|V(ρ; z) − V(ρ_best; z)|` is within the rounding band for
-/// every `ρ` in the box and every `z` in the cell. No refinement can tell a
-/// tied box's candidates from the best — the dominance test needs a gap wider
-/// than the same band — so which of them is the global minimizer is not
-/// determined in `f64`.
+/// Which boxes are tied with the best candidate: `|V(ρ; z) − V(ρ_best; z)|` is within the rounding
+/// band for every `ρ` of the box and every `z` of the cell. Dropping a box needs a wider gap than
+/// that, so no refinement tells which of them holds the global minimizer.
 fn ties(
     basis: &Basis,
     data: &ChartData,
@@ -1291,16 +1231,13 @@ fn ties(
         .collect()
 }
 
-/// The tube, its boxes' verdicts, and which boxes are tied at resolution, once
-/// refining `ρ` can no longer help: every untied box whose own `ρ`-width keeps
-/// it undecided — its centre is decided, or an open comparison's enclosure is
-/// wider through the box's `δ`-width than `m·p` varies over the cell — is
-/// bisected and the tube pruned again. On a cell too narrow to bisect, every
-/// untied box undecided short of resolution is bisected, and so are untied
-/// boxes that disagree, so a candidate that is not a minimizer is
-/// pruned away. A tied box is never split: no split can separate its
-/// candidates from the best. Every intermediate tube is valid, so the rule
-/// only decides the work.
+/// The tube, its boxes' verdicts and the tied boxes, once refining `ρ` can no longer help.
+///
+/// An untied box is bisected, and the tube pruned again, while its own `ρ`-width keeps it undecided:
+/// its centre is decided, or an open comparison is wider through the box's `δ` than `m·p` varies over
+/// the cell. On a cell too narrow to bisect, every untied box that is undecided short of resolution or
+/// disagrees with another is bisected, so that a candidate that is no minimizer is pruned. Every
+/// tube on the way is valid; the rule decides only the work.
 fn settle(
     basis: &Basis,
     data: &ChartData,
@@ -1439,25 +1376,11 @@ fn branch_and_bound(
             // A cell `f64` cannot bisect: kept, for the same reason.
             Verdict::Undecided { .. } if !(mid > cell.s1 && mid < cell.s2) => true,
             Verdict::Undecided { .. } => {
-                // The cell straddles a breakpoint, or its candidates disagree:
-                // split it, and bisect the disagreeing boxes so the tube follows
-                // the parts.
-                //
-                // WHERE to split is decided by the cell's own certified widths
-                // (gam#3338). An open comparison whose enclosure is strictly
-                // positive at one end of the cell and strictly negative at the
-                // other has its crossing inside, at a point the centre line
-                // gives in closed form, and that crossing is exactly what
-                // repeated halving is converging to — `log2(width / ε)` cells
-                // deep, with a sibling paid for at every level. Splitting there
-                // puts the breakpoint on a child's boundary, so both children
-                // are decided rather than halved again. Where no comparison
-                // certifies a crossing — the cell is open through the boxes'
-                // `δ`-width, not through a breakpoint — the midpoint is the
-                // split, which is the guaranteed-progress arm and the only one
-                // that ran before. Both arms partition the same cell and every
-                // child re-derives its own tube from its own bounds, so this
-                // decides the work and not the answer.
+                // The cell straddles a breakpoint, or its candidates disagree: split it, and bisect
+                // the disagreeing boxes so that the tube follows the parts. A certified crossing
+                // (`certified_sign_change`, gam#3338) is where halving would arrive after many cells;
+                // with it on the boundary both children are decided. Without one the cell is open
+                // through the boxes' width, and the midpoint is the split.
                 let split = verdicts
                     .iter()
                     .filter_map(|v| v.split)
@@ -1535,16 +1458,12 @@ enum RefitCheck {
     Refused(ConformalRefusal),
 }
 
-/// One cold REML refit at the chart point `s`, through the outer engine,
-/// checked against the tube at that point: a refit whose criterion lies below
-/// the lower bound of every retained box contradicts the bound.
+/// One cold REML refit at the chart point `s`, through the outer engine, checked against the tube
+/// there: a criterion below the lower bound of every retained box contradicts the bound.
 ///
-/// A refit whose criterion is undefined at the point the engine reached is a fact
-/// about the row, `RemlUndefined`. An engine that runs and does not certify is a fact
-/// about the solver: this refit is one smooth coordinate on a box with an analytic
-/// gradient and Hessian, so no data make it fail legitimately. It is raised with the
-/// engine's own error, since as a row refusal nothing would name the termination
-/// (#3394).
+/// An undefined criterion is a fact about the row, `RemlUndefined`. An engine that does not certify
+/// one smooth coordinate with an analytic gradient and Hessian is a fault of the solver, so its error
+/// is raised and not recorded as a refusal of the row (#3394).
 fn refit_at(
     basis: &Basis,
     data: &ChartData,
@@ -1620,14 +1539,9 @@ fn refit_at(
 
 // ── Entry point ───────────────────────────────────────────────────────────
 
-/// The full-conformal set of the REML re-selecting map at miscoverage `alpha`,
-/// with its certificate (see the module doc).
-///
-/// `penalty_count` is the number of smoothing parameters the fit selected.
-/// Inputs are validated exactly as [`ExactGaussianFullConformal::new_with_uniform`] validates them.
-///
-/// `tie_uniform` is the smoothed p-value's `U` for this row; a prediction
-/// takes it from [`super::conformal_tie_uniform`] of the row's request position.
+/// The set of the map that selects the strength again, at miscoverage `alpha`, with its certificate
+/// (see the module doc). `penalty_count` is the number of strengths the fit selected, and
+/// `tie_uniform` the row's `U` ([`super::conformal_tie_uniform`]).
 pub fn honest_full_conformal_with_uniform(
     x: &Array2<f64>,
     y: &Array1<f64>,

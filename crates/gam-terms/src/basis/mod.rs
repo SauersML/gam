@@ -132,7 +132,4 @@ mod ispline_tests;
 mod tests;
 
 #[cfg(test)]
-mod zz_measure_2445_tests;
-
-#[cfg(test)]
-mod zz_duchon_axis_psi_2735_tests;
+mod duchon_axis_derivative_tests;

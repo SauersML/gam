@@ -10,6 +10,7 @@ use super::residual_repair_kernel::{
 use super::hessian_paths::*;
 use super::row_kernel::*;
 use super::*;
+use crate::gamlss::likelihood_rows::PointDerivatives;
 use gam_problem::ConstraintSet;
 
 impl crate::custom_family::JeffreysThirdInformationDerivative for BernoulliMarginalSlopeFamily {
@@ -157,11 +158,8 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
             return Ok(None);
         }
         if !self.effective_flex_active(block_states)? {
-            // Rigid path: use generic RowKernel<2> operator
-            let kern = BernoulliRigidRowKernel::new(self.clone(), block_states.to_vec());
-            Ok(Some(Arc::new(RowKernelHessianWorkspace::new(kern)?)))
+            Ok(Some(Arc::new(RigidRows::new(self, block_states).workspace()?)))
         } else {
-            // Flex path: keep existing workspace for variable-K primary space
             Ok(Some(Arc::new(
                 BernoulliMarginalSlopeExactNewtonJointHessianWorkspace::new(
                     self.clone(),
@@ -182,13 +180,7 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
             return residual_hessian_directional_derivative(&kern, sl).map(Some);
         }
         if !self.effective_flex_active(block_states)? {
-            let kern = BernoulliRigidRowKernel::new(self.clone(), block_states.to_vec());
-            let sl = d_beta_flat.as_slice().ok_or("non-contiguous d_beta")?;
-            crate::row_kernel::row_kernel_directional_derivative(
-                &kern,
-                sl,
-            )
-            .map(Some)
+            RigidRows::new(self, block_states).derivatives(1)?.hessian_along(d_beta_flat).map(Some)
         } else {
             let cache = self.exact_eval_cache(block_states)?;
             let derivatives = self.joint_hessian_derivatives(
@@ -213,15 +205,8 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
             return residual_hessian_second_directional_derivative(&kern, su, sv).map(Some);
         }
         if !self.effective_flex_active(block_states)? {
-            let kern = BernoulliRigidRowKernel::new(self.clone(), block_states.to_vec());
-            let su = d_beta_u_flat.as_slice().ok_or("non-contiguous d_beta_u")?;
-            let sv = d_beta_v_flat.as_slice().ok_or("non-contiguous d_beta_v")?;
-            crate::row_kernel::row_kernel_second_directional_derivative(
-                &kern,
-                su,
-                sv,
-            )
-            .map(Some)
+            let rows = RigidRows::new(self, block_states).derivatives(2)?;
+            rows.hessian_along_both(d_beta_u_flat, d_beta_v_flat).map(Some)
         } else {
             let cache = self.exact_eval_cache(block_states)?;
             let derivatives = self.joint_hessian_second_derivatives(

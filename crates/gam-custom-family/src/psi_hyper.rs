@@ -383,6 +383,20 @@ impl<'a, F: CustomFamily + Clone + Send + Sync + 'static> JointPoint<'a, F> {
             .map(|(line, first)| (line, CustomFamilyWarmStart { inner: first })))
     }
 
+    /// The line over the sum `vᵀβ > 0`, with `v` the `direction`, for a posterior whose likelihood
+    /// leaves that sum open down to zero and which no best fit stands for. `stiffness` has to be large
+    /// against the curvature of the likelihood in the log of the sum. The average along the line
+    /// around a `guess` of the sum's mean and standard deviation says where it really lies here. The
+    /// guess decides how many fits that takes, not what the average is.
+    pub fn line_over_a_sum(
+        &self,
+        direction: &Array1<f64>,
+        stiffness: f64,
+        guess: [f64; 2],
+    ) -> Result<ModeLine, CustomFamilyError> {
+        ModeLine::over_a_sum(self, direction, stiffness, guess)
+    }
+
     /// `selection`, which was priced at this very point, with the derivatives of `eval_mode` at its
     /// mode, or at the mode of every place where it is an average. Nothing is solved again.
     pub fn with_derivatives(

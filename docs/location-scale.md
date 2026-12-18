@@ -63,6 +63,9 @@ print(prediction.survival_at([1, 5, 10]))
 lower, upper = prediction.survival_interval_at([1, 5, 10])
 ```
 
+A slope kept in a range and a smooth with a [`shape=`](formulas.md#shape-constrained-smooths)
+hold in both formulas, unless the response is binomial or a survival time.
+
 `noise_formula` cannot be combined with `slope_formula`, `firth` or
 `family="transformation-normal"`.
 

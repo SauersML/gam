@@ -61,13 +61,8 @@ pub use latent_window::{
 };
 pub use gam_solve::model_types::InferenceCovarianceMode;
 
-/// Resolved survival entry/exit column indices for a saved survival model.
-///
-/// `entry_col` is `None` when the model was trained with the right-censored
-/// shorthand `Surv(time, event)`; callers synthesize a zero entry time per
-/// row in that case via [`SurvivalTimeColumns::row_entry_time`]. Mirrors
-/// the CLI predict path so every site that consumes saved survival
-/// metadata applies the same fallback contract.
+/// The entry and exit columns of a saved survival model. `entry_col` is `None` for a model of
+/// `Surv(time, event)`: every row then enters at zero ([`SurvivalTimeColumns::row_entry_time`]).
 pub struct SurvivalTimeColumns {
     pub entry_col: Option<usize>,
     pub exit_col: usize,
@@ -105,12 +100,7 @@ pub fn resolve_saved_survival_time_columns(
     })
 }
 
-/// Typed errors emitted by the survival prediction pipeline.
-///
-/// Each variant carries a pre-formatted `reason` string so `Display` is
-/// byte-equivalent to the original `format!(...)` outputs the module used
-/// before the typed-error migration. The category split lets callers
-/// pattern-match on the failure kind without dragging the string apart.
+/// What a survival prediction can be refused for. `Display` is the `reason` alone.
 #[derive(Debug, Clone)]
 pub enum SurvivalPredictError {
     /// Request-level input did not satisfy the predict contract: bad offset
@@ -127,21 +117,17 @@ pub enum SurvivalPredictError {
     /// options is not implemented in this library entry point (e.g.
     /// uncertainty for a plug-in prediction, or latent window prediction).
     UnsupportedConfiguration { reason: String },
-    /// Posterior-mean prediction requires the fitted joint coefficient
-    /// covariance in exactly the same block-concatenated coordinate system as
-    /// the saved coefficient vector. Missing, malformed, or dimensionally
-    /// incompatible covariance is an error; it must never change the requested
-    /// estimand by falling back to a plug-in surface.
+    /// The posterior mean needs the covariance of the coefficients in the order of the saved
+    /// coefficient vector. Without it there is no posterior mean, and the plug-in surface is a
+    /// different estimand, not a replacement.
     PosteriorCovariance { reason: String },
     /// A numerical step (hazard / derivative / survival reconstruction)
     /// produced a non-finite or out-of-domain value that downstream code
     /// cannot consume.
     NumericalFailure { reason: String },
-    /// The reported survival curve would increase at a requested cell,
-    /// `dH/dt < 0`, so no non-negative hazard is the derivative of the
-    /// cumulative hazard reported beside it (gam#3026). The fit's likelihood is
-    /// defined only where the survival index increases, so the cell is refused
-    /// rather than published with a hazard that belongs to a different curve.
+    /// The reported survival curve would increase at a requested cell (gam#3026), so no
+    /// non-negative hazard is the derivative of the cumulative hazard beside it. The fit's
+    /// likelihood is defined only where the survival index increases.
     DecreasingSurvival { reason: String },
     /// Saved-model validation failed below this prediction layer; the model
     /// source error keeps its own payload/schema category.
@@ -211,13 +197,8 @@ impl From<gam_data::DataError> for SurvivalPredictError {
     }
 }
 
-/// Statistical target returned by the survival prediction API.
-///
-/// Survival, cumulative hazard, and hazard are nonlinear in the fitted
-/// coefficients, so evaluating them at the posterior centre is not the same
-/// estimand as integrating the coefficient posterior. The default is the
-/// posterior-predictive surface. Callers that specifically need the historical
-/// coefficient-mode surface must opt in to [`Self::Plugin`].
+/// Which surface a survival prediction reports. Survival and hazard are nonlinear in the
+/// coefficients, so their value at the posterior centre is not their posterior mean.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SurvivalPredictEstimand {
     #[default]
@@ -268,37 +249,22 @@ pub struct SurvivalPredictResult {
     /// the requested mode. `None` iff the result carries no uncertainty
     /// surfaces.
     pub covariance_source: Option<InferenceCovarianceMode>,
-    /// The plug-in surface `S(eta_hat)` when `survival` carries the posterior
-    /// mean `E[S(eta) | data]`; `None` when `survival` IS the plug-in (the
-    /// [`SurvivalPredictEstimand::Plugin`] request).
-    ///
-    /// The posterior-mean path builds the plug-in prediction first and then
-    /// replaces its surfaces with the quadrature means, so this costs one
-    /// clone per CALL and no extra prediction. Publishing it means a presenter
-    /// reports both estimands BY NAME rather than asking for one with a mode:
-    /// `gam predict` has published `survival_prob_plugin` beside
-    /// `survival_prob` since #2670, and the Python payload could not, because
-    /// the surface it integrated was discarded here.
+    /// The plug-in surface `S(eta_hat)` when `survival` is the posterior mean `E[S(eta) | data]`,
+    /// so that a presenter can report both by name (#2670). `None` when `survival` is the plug-in.
     pub survival_plugin: Option<Array2<f64>>,
-    /// Lower and upper ends of the central posterior interval of `survival`,
-    /// cell by cell, at the level [`predict_survival_with_band`] was asked for
-    /// (gam#3560). They are quantiles of the posterior law of `S` itself — the
-    /// law whose mean `survival` publishes — so each end is a value `S`
-    /// attains and nothing is clamped; `mean ± z·survival_se` is not an
-    /// interval of that law. `None` unless the band was requested.
+    /// The ends of the central posterior interval of `survival`, cell by cell, at the level
+    /// [`predict_survival_with_band`] was asked for (gam#3560): quantiles of the law whose mean
+    /// `survival` is. `None` unless a band was asked for.
     pub survival_lower: Option<Array2<f64>>,
     pub survival_upper: Option<Array2<f64>>,
 }
 
-/// The weight, mean and centred second moment `Σ wᵢ (fᵢ − f̄)²` of one
-/// posterior functional over a weighted node rule.
+/// The weight, mean and centred second moment `Σ wᵢ (fᵢ − f̄)²` of one posterior functional over a
+/// weighted node rule.
 ///
-/// Nodes are merged by the Chan–Golub–LeVeque pairwise update, so the centred
-/// moment is a sum of non-negative terms: the variance is `≥ 0` by
-/// construction and exactly `0` for a functional that is constant over the
-/// nodes, at any node count. Recovering it as `E f² − (E f)²` instead cancels
-/// catastrophically, with a rounding error that grows with the node count and
-/// that no fixed multiple of machine epsilon bounds (gam#4086).
+/// Nodes are merged by the Chan–Golub–LeVeque pairwise update, a sum of non-negative terms: the
+/// variance is never negative, and exactly `0` for a functional that is constant over the nodes.
+/// `E f² − (E f)²` cancels, with an error that grows with the number of nodes (gam#4086).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PosteriorMoment {
     weight: f64,
@@ -463,35 +429,17 @@ fn survival_family<'a>(
     })
 }
 
-/// [`predict_survival`]'s posterior-mean prediction with, beside the posterior
-/// standard deviations, the central posterior interval of every survival cell
-/// at `level` (gam#3560), published as
-/// [`SurvivalPredictResult::survival_lower`] and
-/// [`SurvivalPredictResult::survival_upper`].
+/// [`predict_survival`]'s posterior mean and standard deviations with the central posterior
+/// interval of every survival cell at `level`, strictly inside `(0, 1)` (gam#3560).
+/// `req.with_uncertainty` must be set.
 ///
-/// The interval is a pair of quantiles of the posterior law of `S` that the
-/// published mean integrates, not `mean ± z·sd`: `S` is bounded and skewed near
-/// either rail, where a symmetric band puts all of its miss mass in one tail and
-/// covers values the law never reaches.
-///
-/// - A marginal-slope model of one score without a time wiggle, score warp or
-///   link deviation has `S = Φ(−η(q, b))`, and under a normal posterior `(q, b)`
-///   is bivariate normal. The band is the central interval of that law
-///   ([`gam_solve::quadrature::central_response_interval`]),
-///   taken on `η` and carried through the decreasing map `S = Φ(−η)`, which
-///   preserves quantiles and keeps both ends resolved where `S` is within
-///   rounding of a rail.
-/// - A location-scale band inverts the law of the two linear predictors behind
-///   its index in the same way.
-/// - Under a cone-truncated posterior or with a wiggle, either band is the
-///   certified pair of quantiles of `S` over the nodes of the coefficient law.
-/// - A transformation or Weibull cell's `log H` is linear in the coefficients
-///   and `S = exp(−H)` is decreasing in it. Under a normal posterior the band is
-///   the image of its Gaussian interval; under a cone-truncated one it is the
-///   certified pair of quantiles of `S` over the truncated law's nodes.
-///
-/// `req.with_uncertainty` must be set and `level` must lie strictly inside
-/// `(0, 1)`.
+/// Its ends are quantiles of the law of `S` that the mean integrates, and not `mean ± z·sd`: near
+/// `0` and `1` that law is skewed, and a symmetric band puts all its misses into one tail and covers
+/// values the law never reaches. Where `S` is a decreasing map of a normal quantity, as for one score
+/// without a warp or a wiggle, for location-scale and for a transformation or Weibull model, the band
+/// is the image of that quantity's interval, which stays resolved where `S` rounds to `0` or `1`.
+/// Under a truncated posterior or with a wiggle it is the certified pair of quantiles over the nodes
+/// of the coefficient law.
 pub fn predict_survival_with_band(
     req: SurvivalPredictRequest<'_>,
     covariance_mode: InferenceCovarianceMode,
@@ -539,15 +487,11 @@ impl SurvivalPosteriorMoments {
     }
 }
 
-/// Replace the plug-in surfaces of `result` with those of the posterior-predictive
-/// law in `moments`: survival `S̄ = E_θ[S]`, cumulative hazard `−log S̄`, and the
-/// hazard `E_θ[f]/E_θ[S]`, both expectations from the same rule. That is the
-/// predictive law's own hazard; the posterior mean of the hazard, `E_θ[f/S]`,
-/// is a different quantity wherever `S` varies across the posterior and is
-/// never published. Where `S̄ = 0` the hazard is infinite unless the plug-in's
-/// is zero. When `uncertainty` names the band's moments and their
-/// covariance definition, the posterior standard deviations under that law are
-/// added; the plug-in survival is kept by name in `survival_plugin`.
+/// Replace the plug-in surfaces of `result` with those of the predictive law in `moments`: the
+/// survival `S̄ = E_θ[S]`, the cumulative hazard `−log S̄`, and that law's own hazard
+/// `E_θ[f]/E_θ[S]`, which is not the posterior mean `E_θ[f/S]` of the hazard. Where `S̄ = 0` the
+/// hazard is infinite unless the plug-in's is zero. `uncertainty` gives the moments and the
+/// covariance definition of the standard deviations.
 fn publish_survival_posterior_moments(
     result: &mut SurvivalPredictResult,
     moments: &SurvivalPosteriorMoments,
@@ -648,21 +592,11 @@ pub fn predict_competing_risks_with_band(
     log_hazard_competing_risks(&req, covariance_mode, Some(level))
 }
 
-/// Trapezoidal integral of a per-row survival curve `s(t)` sampled at the shared
-/// increasing `times` grid, restricted to `[0, tau]` — the restricted mean
-/// survival time (RMST) at horizon `tau`.
+/// The restricted mean survival time `∫₀^τ S(t) dt` of each row, the mean of `min(T, τ)`: the
+/// trapezoidal area under the curve sampled at `times`. Before the first time the curve comes from
+/// `S(0) = 1`, and inside a grid cell `S(τ)` is interpolated linearly.
 ///
-/// `RMST_i(tau) = \int_0^{tau} S_i(t) dt`. This is the standard clinical-trial
-/// survival summary (`survRM2`, lifelines `restricted_mean_survival_time`,
-/// flexsurv `rmst_*`): the area under the survival curve up to `tau`, equal to
-/// the mean of `min(T_i, tau)`. The curve is integrated with the trapezoid rule
-/// over the prediction grid; the head segment `[0, times[0]]` uses `S(0) = 1`
-/// (every subject is alive at the time origin), and when `tau` falls strictly
-/// inside a grid cell the survival value at `tau` is linearly interpolated so the
-/// partial cell contributes exactly. Grid points beyond `tau` are dropped.
-///
-/// Returns `None` when the grid is empty or `tau <= 0` (no area to accumulate),
-/// or when any sampled survival value on the integrated span is non-finite.
+/// `None` for an empty grid, for `tau <= 0`, or where a survival value up to `tau` is not finite.
 fn restricted_mean_survival_time_from_curve(
     times: &[f64],
     survival_row: ndarray::ArrayView1<'_, f64>,
@@ -736,12 +670,7 @@ fn prediction_horizon(times: &[f64]) -> Option<f64> {
 }
 
 impl SurvivalPredictResult {
-    /// Restricted mean survival time over the prediction horizon — the area
-    /// under each row's survival curve out to the last time on the grid.
-    ///
-    /// This is the reporting default: the horizon is the grid the caller
-    /// already chose, so no separate knob decides it. Callers wanting a
-    /// different `tau` use [`Self::restricted_mean_survival_time`] directly.
+    /// The restricted mean survival time up to the last time of the prediction's own grid.
     pub fn rmst_over_prediction_horizon(&self) -> Option<RestrictedMeanSurvival> {
         let tau = prediction_horizon(&self.times)?;
         Some(RestrictedMeanSurvival {
@@ -750,12 +679,8 @@ impl SurvivalPredictResult {
         })
     }
 
-    /// Per-row restricted mean survival time `\int_0^{tau} S_i(t) dt` from the
-    /// predicted survival surface. `tau` is the restriction horizon (e.g. the
-    /// study follow-up bound). Length-`n` vector, one RMST per predicted row.
-    ///
-    /// Returns `None` if the prediction grid is empty, `tau <= 0`, or any row's
-    /// survival curve carries a non-finite value on `[0, tau]`.
+    /// The restricted mean survival time `∫₀^τ S_i(t) dt` of each predicted row. `None` for an
+    /// empty grid, for `tau <= 0`, or where a survival value up to `tau` is not finite.
     pub fn restricted_mean_survival_time(&self, tau: f64) -> Option<Array1<f64>> {
         let n = self.survival.nrows();
         let mut out = Array1::<f64>::zeros(n);
@@ -782,11 +707,7 @@ impl CompetingRisksPredictResult {
         })
     }
 
-    /// Per-row restricted mean survival time of the OVERALL (all-cause) survival
-    /// curve, `\int_0^{tau} S_overall_i(t) dt`. For competing risks the relevant
-    /// restricted-mean summary is taken on the all-cause survival
-    /// `exp(-sum_k H_k(t))`; cause-specific restricted-mean-time-lost is
-    /// `tau - RMST` partitioned by CIF and is left to the CIF surface directly.
+    /// The restricted mean survival time of the all-cause survival `exp(−Σ_k H_k(t))` of each row.
     pub fn restricted_mean_overall_survival_time(&self, tau: f64) -> Option<Array1<f64>> {
         let n = self.overall_survival.nrows();
         let mut out = Array1::<f64>::zeros(n);
@@ -802,34 +723,19 @@ impl CompetingRisksPredictResult {
     }
 }
 
-/// Harrell's concordance index (C-index) of a survival risk score against
-/// held-out outcomes. A larger `risk[i]` must predict a SHORTER survival time
-/// (higher hazard). A pair is comparable exactly when its failure ordering is
-/// observed: subject `a` had an event (`event[a] > 0.5`) and subject `b` was
-/// still at risk afterwards — either `time[b] > time[a]`, or `time[b] ==
-/// time[a]` with `b` censored (a censoring recorded at a death time happened
-/// after the death). Two events at the same time are NOT comparable: neither
-/// failed first, so the pair carries no ordering information. A comparable pair
-/// is concordant when the earlier-failing subject carries the larger risk;
-/// equal risks score half credit. `C = (concordant + 0.5·tied_risk) /
-/// comparable`. `C = 0.5` is random ranking, `C = 1.0` a perfect ordering.
+/// Harrell's concordance index of a risk score: the share of comparable pairs in which the subject
+/// that fails first has the larger risk, equal risks counting one half. `0.5` is a random order.
 ///
-/// These are the pair rules of `survival::concordance`,
-/// `lifelines.utils.concordance_index` and scikit-survival
-/// `concordance_index_censored`.
+/// A pair is comparable when its order is observed: `a` had an event (`event > 0.5`) and `b` was
+/// still at risk after it, so `time[b] > time[a]`, or the times are equal and `b` is censored. Two
+/// events at one time have no order. These are the pair rules of `survival::concordance`,
+/// `lifelines` and scikit-survival.
 ///
-/// Evaluated in `O(n log n)`: subjects are swept in descending time order one
-/// tie block at a time against a Fenwick tree of the risk ranks of every subject
-/// observed strictly later. A block's censored subjects enter the tree before
-/// its events are queried (they are comparable partners of those events) and
-/// its events enter after (tied events are not partners of each other). Counts
-/// are exact integers, so the value equals the pair-loop definition exactly.
+/// In `O(n log n)`: the times are swept downwards, one block of ties at a time, against a Fenwick
+/// tree of the risk ranks of every subject observed later. A block's censored subjects enter the tree
+/// before its events are counted, its events after. The counts are integers, so the value is exact.
 ///
-/// `time`, `event` (1 = event, 0 = censored), and `risk` must share length `n`.
-/// Returns `None` on a length mismatch, on any non-finite `time`, `event` or
-/// `risk` (the ordering of such a row is undefined), or when there are no
-/// comparable pairs
-/// (e.g. all rows censored).
+/// `None` when lengths differ, a value is not finite, or no pair is comparable.
 pub fn harrell_concordance(time: &[f64], event: &[f64], risk: &[f64]) -> Option<f64> {
     let n = time.len();
     if n != event.len() || n != risk.len() {
@@ -925,43 +831,23 @@ impl RiskRankCounts {
     }
 }
 
-/// IPCW (inverse-probability-of-censoring-weighted) Brier score of a predicted
-/// survival probability at a fixed horizon `tau` against held-out outcomes — the
-/// Graf et al. (1999) estimator used by scikit-survival `brier_score`, `pec`, and
-/// `survival::brier`.
+/// The Brier score of the predicted survival `s_pred[i] = Ŝ_i(τ)` at one horizon `τ`, weighted by
+/// the inverse probability of censoring (Graf et al. 1999): `(1/n) Σ_i w_i·(target_i − Ŝ_i(τ))²`
+/// over the `n` valid subjects, as scikit-survival, `pec` and `survival::brier` report it.
 ///
-/// `s_pred[i]` is the model's predicted survival probability `S(tau | x_i)`.
-/// `time`/`event` are the held-out observed time and event indicator.
-/// `censoring` is the Kaplan–Meier fit of the censoring survival
-/// `G(t) = P(C > t)` ([`KaplanMeier::fit_censoring`]). Each subject's squared
-/// residual `(target − Ŝ_i(τ))²` is reweighted by the inverse probability that
-/// the subject's outcome at `τ` was observed:
-///   * event at/before `τ` (`T_i ≤ τ, δ_i = 1`) → target `0` (dead), weight `1/G(T_i−)`;
-///   * still alive past `τ` (`T_i > τ`)         → target `1` (alive), weight `1/G(τ)`;
-///   * censored at/before `τ`                    → target undefined, contributes `0`.
+///   * an event up to `τ`: target `0`, weight `1/G(T_i−)`;
+///   * followed past `τ`: target `1`, weight `1/G(τ)`;
+///   * censored up to `τ`: no target, contributes `0`.
 ///
-/// The event weight is the left limit `G(T_i−) = P(C ≥ T_i)`, not `G(T_i)`: an
-/// event tied with a censoring is recorded as an event, so the probability that
-/// an event at `T_i` is observed is `P(C ≥ T_i)`, and
-/// `E[δ·1{T ≤ τ}/G(T−)] = P(T ≤ τ)` is the identity that makes the estimator
-/// unbiased (Gerds & Schumacher 2006). The right-continuous `G(T_i)` also removes
-/// the censorings tied at `T_i`, so on tied (discretised) times it overweights
-/// every such event by `1/(1 − c_j/n_j)`. A survivor past `τ` is observed when
-/// `C > τ`, so its weight is the right-continuous `1/G(τ)`.
+/// `censoring` is `G(t) = P(C > t)` ([`KaplanMeier::fit_censoring`]). An event is weighted with the
+/// left limit `G(T_i−) = P(C ≥ T_i)` because an event tied with a censoring is recorded as an event;
+/// that makes `E[δ·1{T ≤ τ}/G(T−)] = P(T ≤ τ)` (Gerds & Schumacher 2006). `G(T_i)` would overweight
+/// every tied event by `1/(1 − c_j/n_j)`.
 ///
-/// The score is the **sample mean over all valid subjects** (Graf normalization,
-/// dividing by `n`, not by the sum of weights):
-///   `BS(τ) = (1/n) Σ_i w_i·(target_i − Ŝ_i(τ))²`.
-/// This is the convention scikit-survival / pec / `survival::brier` report, so
-/// the value is directly comparable to those packages. Lower is better; `0` is
-/// perfect. Returns `None` on length mismatch or when no subject is valid.
-///
-/// Subjects with non-finite or non-positive `time`/`event` are dropped from both
-/// numerator and denominator. When `G` collapses to `0` at a weighting time the
-/// IPCW weight is undefined; such a subject contributes `0` (rather than `∞`),
-/// which keeps the estimator finite at the extreme tail where the censoring KM
-/// runs out of support. (A censoring fit on the scored sample itself never has
-/// `G(T_i−) = 0` at an observed `T_i`: subject `i` is in every earlier risk set.)
+/// A subject whose time is not finite and positive or whose event is not finite is left out of `n`.
+/// Where `G` is `0` the weight is undefined and the subject contributes `0`; a censoring fit on the
+/// scored sample itself never has that at an observed event. `None` when lengths differ or no subject
+/// is valid.
 pub fn ipcw_brier_score(
     s_pred: &[f64],
     time: &[f64],
@@ -1009,142 +895,69 @@ pub fn ipcw_brier_score(
     Some(acc / n_valid)
 }
 
-/// Per-subject scores read off a predicted survival path, from
-/// [`monotone_survival_and_hazard_scores`].
-#[derive(Clone, Debug, Default)]
-pub struct HazardPathScores {
-    /// `H(T_i) − δ_i·ln h(T_i)`: the negative log-likelihood of subject `i`
-    /// under the piecewise-constant hazard implied by its survival path.
-    pub log_losses: Vec<f64>,
-    /// `½∫₀^{T_i} h² − δ_i·h(T_i)`: a proper score for the hazard model, and
-    /// **not** a Brier score — see [`integrated_ipcw_brier_score`] for that.
-    pub hazard_quadratic_losses: Vec<f64>,
+/// `raw` as survival paths: each row is clamped into `[0, 1]`, forced non-increasing, and pinned to
+/// `1.0` in the first grid column.
+fn survival_paths(raw: ArrayView2<f64>) -> Array2<f64> {
+    let mut paths = raw.to_owned();
+    for mut row in paths.rows_mut() {
+        row[0] = 1.0;
+        let mut least = 1.0;
+        for value in row.iter_mut() {
+            *value = value.clamp(0.0, 1.0).min(least);
+            least = *value;
+        }
+    }
+    paths
 }
 
-/// Repair a predicted survival matrix into a valid survival path, then read the
-/// per-subject hazard scores off it.
+/// `H(T_i) − δ_i·ln h(T_i)`: the negative log-likelihood of each subject `i` under the hazard that
+/// its survival path implies, `(H(t_{k+1}) − H(t_k)) / Δt_k` with `H = −ln S` on interval `k` of
+/// `grid`. `observed[i]` is `δ_i`.
 ///
-/// Each row of `raw` is clamped into `[0, 1]`, forced non-increasing, and
-/// pinned to `1.0` in the first grid column. The piecewise-constant hazard on
-/// interval `k` is then `(H(t_{k+1}) − H(t_k)) / Δt_k` with `H = −ln S`, and
-/// each subject is scored at its own event time `T_i` — exactly on a grid point
-/// when one coincides, otherwise by linear accumulation inside the containing
-/// interval.
+/// A prediction the observation contradicts with certainty scores `+∞`, not a clipped finite
+/// number: a subject whose survival path reaches `0` by its time `T_i` has infinite cumulative
+/// hazard there, and an event at a time of zero predicted hazard has an infinite loss.
 ///
-/// A prediction the observation contradicts with certainty scores `+∞`, not a
-/// clipped finite number: a subject whose repaired survival reaches `0` by its
-/// time `T_i` has infinite cumulative hazard there, and an event at a time of
-/// zero predicted hazard has an infinite log-loss.
-///
-/// Returns the repaired matrix alongside the scores, because callers need the
-/// same repaired matrix for [`integrated_ipcw_brier_score`]; scoring a
-/// differently-repaired matrix would make the two metrics disagree about which
-/// prediction they scored.
-///
-/// `grid` must start at the time origin `0` (the only time where `S = 1`, which
-/// the pinned first column asserts) and be strictly increasing with at least two
-/// points, `observed[i]` is `δ_i`, and every `event_times[i]` must be finite and positive — callers
-/// validate that, since what to do about a malformed input is theirs to decide.
-pub fn monotone_survival_and_hazard_scores(
-    raw: ArrayView2<f64>,
+/// `grid` must start at `0`, the only time where `S = 1`, and be strictly increasing with at least
+/// two points, and every event time must be finite and positive.
+fn hazard_log_losses(
+    paths: &Array2<f64>,
     event_times: &[f64],
     observed: &[bool],
     grid: &[f64],
-) -> (Array2<f64>, HazardPathScores) {
-    let mut surv = raw.to_owned();
-    for mut row in surv.rows_mut() {
-        row[0] = 1.0;
-        let mut prev = 1.0;
-        for value in row.iter_mut() {
-            *value = value.clamp(0.0, 1.0).min(prev);
-            prev = *value;
-        }
-    }
-    let dt: Vec<f64> = grid.windows(2).map(|pair| pair[1] - pair[0]).collect();
-    let cumhaz = surv.mapv(|value| -value.ln());
-    let mut haz = Array2::<f64>::zeros((surv.nrows(), surv.ncols() - 1));
-    for row in 0..surv.nrows() {
-        for col in 0..surv.ncols() - 1 {
-            // Once the repaired survival has reached zero the cumulative hazard is
-            // infinite, and so is every later hazard; `∞ − ∞` has no other value.
-            haz[[row, col]] = if cumhaz[[row, col]].is_infinite() {
-                f64::INFINITY
-            } else {
-                ((cumhaz[[row, col + 1]] - cumhaz[[row, col]]) / dt[col]).max(0.0)
-            };
-        }
-    }
-    let mut haz_sq_prefix = Array2::<f64>::zeros((surv.nrows(), surv.ncols()));
-    for row in 0..surv.nrows() {
-        for col in 0..haz.ncols() {
-            haz_sq_prefix[[row, col + 1]] =
-                haz_sq_prefix[[row, col]] + haz[[row, col]] * haz[[row, col]] * dt[col];
-        }
-    }
-    let mut log_losses = vec![0.0; event_times.len()];
-    let mut hazard_quadratic_losses = vec![0.0; event_times.len()];
-    for (row, &time) in event_times.iter().enumerate() {
-        let mut j = grid.partition_point(|value| *value < time);
-        if j >= grid.len() {
-            j = grid.len() - 1;
-        }
-        let interval_idx = j.saturating_sub(1);
-        // An event time on a grid point reads the prefix sums there; any other time
-        // adds its interval's correction, which reaches the same values continuously.
-        let (h_z, h2_int, hcum_z) = if grid[j] == time {
-            (
-                haz[[row, interval_idx]],
-                haz_sq_prefix[[row, j]],
-                cumhaz[[row, j]],
-            )
+) -> Vec<f64> {
+    let loss = |(row, &time): (usize, &f64)| {
+        let cumulative = |column: usize| -paths[[row, column]].ln();
+        let end = grid.partition_point(|&point| point < time).min(grid.len() - 1);
+        let start = end - 1;
+        // Once the path has reached zero the cumulative hazard is infinite, and so is every later
+        // hazard; `∞ − ∞` has no other value.
+        let hazard = if cumulative(start).is_infinite() {
+            f64::INFINITY
         } else {
-            let elapsed = time - grid[interval_idx];
-            let h = haz[[row, interval_idx]];
-            (
-                h,
-                haz_sq_prefix[[row, interval_idx]] + h * h * elapsed,
-                cumhaz[[row, interval_idx]] + h * elapsed,
-            )
+            ((cumulative(end) - cumulative(start)) / (grid[end] - grid[start])).max(0.0)
         };
-        // A subject whose predicted survival is already zero at its own time is
-        // contradicted with certainty by being observed there: both scores are
-        // `+∞`, and the event terms `ln h` and `h` would otherwise form `∞ − ∞`.
-        if hcum_z.is_infinite() {
-            log_losses[row] = f64::INFINITY;
-            hazard_quadratic_losses[row] = f64::INFINITY;
-            continue;
+        let reached = if grid[end] == time {
+            cumulative(end)
+        } else {
+            cumulative(start) + hazard * (time - grid[start])
+        };
+        // The event term `ln h` would form `∞ − ∞` here.
+        if reached.is_infinite() {
+            return f64::INFINITY;
         }
-        log_losses[row] = hcum_z - if observed[row] { h_z.ln() } else { 0.0 };
-        hazard_quadratic_losses[row] = 0.5 * h2_int - if observed[row] { h_z } else { 0.0 };
-    }
-    (
-        surv,
-        HazardPathScores {
-            log_losses,
-            hazard_quadratic_losses,
-        },
-    )
+        reached - if observed[row] { hazard.ln() } else { 0.0 }
+    };
+    event_times.iter().enumerate().map(loss).collect()
 }
 
-/// Integrated IPCW Brier score (IBS) — the time-integrated [`ipcw_brier_score`],
-/// matching scikit-survival's `integrated_brier_score` and `pec`'s integrated
-/// prediction-error curve.
+/// The [`ipcw_brier_score`] averaged over time, `1/(t_max − t_min) · ∫ BS(t) dt` by the trapezoidal
+/// rule on `grid`, as `integrated_brier_score` of scikit-survival and `pec` compute it. Column `k` of
+/// `s_pred` is the survival at `grid[k]`.
 ///
-/// `s_pred` is the `n × m` matrix of predicted survival probabilities whose
-/// column `k` is `Ŝ_i(grid[k])`; `grid` is the strictly-increasing set of
-/// evaluation times. The per-time Graf Brier `BS(grid[k])` is integrated by the
-/// trapezoidal rule over the grid and normalized by the integration span:
-///   `IBS = (1 / (t_max − t_min)) ∫_{t_min}^{t_max} BS(t) dt`.
-///
-/// `censoring` is the Kaplan–Meier fit of the censoring survival
-/// `G(t) = P(C > t)` ([`KaplanMeier::fit_censoring`]).
-/// Integration is restricted to grid points within `[grid[0], horizon]`; pass
-/// `horizon = f64::INFINITY` to integrate the full grid. Restricting to the
-/// observed support is the standard guard against the extrapolation tail where
-/// no subject remains at risk and the IPCW weights become unstable.
-///
-/// Returns `None` if the grid is malformed (fewer than two usable points, wrong
-/// width, non-increasing) or every per-time Brier is undefined.
+/// Only grid points up to `horizon` count: past the observed times no subject is at risk and the
+/// weights blow up. `None` when the grid is malformed or has fewer than two usable points, or when no
+/// time has a score.
 pub fn integrated_ipcw_brier_score(
     s_pred: ArrayView2<f64>,
     time: &[f64],
@@ -1186,16 +999,12 @@ pub fn integrated_ipcw_brier_score(
     Some(integral / span)
 }
 
-/// The data-driven grid a held-out survival prediction is scored on: `0`, 24
-/// interior knots at the empirical quantiles `j / 25` of the finite positive
-/// training times, and the largest such time, strictly increasing.
+/// The grid a held-out survival prediction is scored on: `0`, the empirical quantiles `j / 25` of the
+/// finite positive training times, and the largest of them, strictly increasing; `[0, 1]` without
+/// any such time.
 ///
-/// A fixed grid such as `{0, 1, 2, 5, 10, median}` suits only O(1)–O(10) survival
-/// times; on any other scale it either runs far past the data, so an integrated
-/// Brier is dominated by an empty extrapolation tail, or never reaches it.
-/// Quantile knots resolve the event-dense region for both the survival-matrix
-/// evaluation and the [`integrated_ipcw_brier_score`] integration. With no finite
-/// positive time the grid is `[0, 1]`.
+/// A fixed grid either runs far past the data, so that an integrated Brier score is mostly an empty
+/// tail, or never reaches it.
 pub fn survival_score_grid(train_times: &[f64]) -> Vec<f64> {
     const INTERIOR: usize = 24;
     let mut times: Vec<f64> = train_times
@@ -1225,56 +1034,39 @@ pub fn survival_score_grid(train_times: &[f64]) -> Vec<f64> {
     grid
 }
 
-/// Held-out scores of a predicted survival matrix, and their skill relative to a
-/// null survival matrix when one is given. A field is `None` where the score has
-/// no value on this input.
+/// Held-out scores of a predicted survival matrix. A field is `None` where the score has no value on
+/// this input.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SurvivalPredictionScores {
     /// Integrated IPCW Brier score ([`integrated_ipcw_brier_score`]).
     pub brier: Option<f64>,
-    /// Mean hazard quadratic score `½∫h² − δ·h(T)` ([`HazardPathScores`]).
-    pub hazard_quadratic_score: Option<f64>,
-    /// Mean hazard-path negative log-likelihood ([`HazardPathScores`]).
-    pub logloss: Option<f64>,
-    /// `(null − model) / |null|` of the integrated IPCW Brier score.
+    /// `(null − model) / |null|` of that score, against the null survival matrix.
     pub lifted_brier: Option<f64>,
-    /// `(null − model) / |null|` of the mean hazard quadratic score.
-    pub lifted_hazard_quadratic_score: Option<f64>,
-    /// `(null − model) / |null|` of the mean hazard-path log-loss.
-    pub lifted_logloss: Option<f64>,
-    /// Nagelkerke R² of the hazard-path log-likelihood over the null matrix's.
-    pub nagelkerke_r2: Option<f64>,
+    /// Mean negative log-likelihood under the hazards that the survival paths imply, constant
+    /// between two grid points.
+    pub logloss: Option<f64>,
 }
 
 /// Score a predicted survival matrix against the observed `(event_times, events)`
-/// on `grid`, and against `null_survival` when it is given with the same shape.
+/// on `grid`, and against `null_survival`.
 ///
-/// Both matrices are repaired into survival paths by
-/// [`monotone_survival_and_hazard_scores`] before scoring. The censoring
-/// distribution is Kaplan–Meier on the evaluation set itself, so every model
-/// scored on the same fold gets the same IPCW weights, and integration stops at
-/// the largest observed time, before the tail where those weights blow up.
+/// Both matrices are made survival paths first: clamped, non-increasing, and `1` at the origin. The
+/// censoring distribution is the one of the scored rows, so every model scored on them gets the same
+/// weights, and integration stops at the largest observed time.
 ///
-/// Every field is `None` when the shapes disagree, the grid does not start at
-/// the time origin `0` or is not strictly increasing with at least two points,
-/// or an event time is not finite and positive. The hazard-path scores integrate
-/// from `t = 0`, where `S = 1`: a grid starting later has no column for the
-/// hazard accumulated before its first point, and no interval containing an
-/// event before it. What a malformed input means is decided here, once, for every front
-/// door.
+/// Every field is `None` when the shapes disagree, the grid does not start at `0` or is not strictly
+/// increasing with at least two points, or an event time is not finite and positive. A grid that
+/// starts later has no column for the hazard before its first point.
 pub fn survival_prediction_scores(
     event_times: &[f64],
     events: &[f64],
     grid: &[f64],
     survival: ArrayView2<f64>,
-    null_survival: Option<ArrayView2<f64>>,
+    null_survival: ArrayView2<f64>,
 ) -> SurvivalPredictionScores {
-    fn mean(values: &[f64]) -> f64 {
-        values.iter().sum::<f64>() / values.len() as f64
-    }
     if event_times.len() != events.len()
-        || survival.nrows() != event_times.len()
-        || survival.ncols() != grid.len()
+        || survival.dim() != (event_times.len(), grid.len())
+        || null_survival.dim() != survival.dim()
         || grid.len() < 2
         || grid[0] != 0.0
         || grid.windows(2).any(|pair| pair[1] <= pair[0])
@@ -1285,50 +1077,20 @@ pub fn survival_prediction_scores(
     let observed: Vec<bool> = events.iter().map(|value| *value > 0.5).collect();
     let censoring = KaplanMeier::fit_censoring(event_times, events);
     let horizon = event_times.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let score = |matrix: ArrayView2<f64>| {
-        let (repaired, path) =
-            monotone_survival_and_hazard_scores(matrix, event_times, &observed, grid);
-        let brier = integrated_ipcw_brier_score(
-            repaired.view(),
-            event_times,
-            events,
-            grid,
-            horizon,
-            &censoring,
-        );
-        (brier, path)
+    let brier_of = |paths: ArrayView2<f64>| {
+        integrated_ipcw_brier_score(paths, event_times, events, grid, horizon, &censoring)
     };
-    let (brier, path) = score(survival);
-    let hazard_quadratic_score = mean(&path.hazard_quadratic_losses);
-    let logloss = mean(&path.log_losses);
-    let mut scores = SurvivalPredictionScores {
-        brier,
-        hazard_quadratic_score: Some(hazard_quadratic_score),
-        logloss: Some(logloss),
-        ..SurvivalPredictionScores::default()
-    };
-    if let Some(null_matrix) = null_survival.filter(|matrix| matrix.dim() == survival.dim()) {
-        let (null_brier, null_path) = score(null_matrix);
-        // A relative skill over a null score of exactly zero, or over an infinite
-        // null score, has no value; it is not divided by a clipped denominator.
-        let relative_skill = |null: f64, model: f64| {
-            (null != 0.0 && null.is_finite()).then(|| (null - model) / null.abs())
-        };
-        scores.lifted_brier = brier
-            .zip(null_brier)
-            .and_then(|(model, null)| relative_skill(null, model));
-        scores.lifted_hazard_quadratic_score = relative_skill(
-            mean(&null_path.hazard_quadratic_losses),
-            hazard_quadratic_score,
-        );
-        scores.lifted_logloss = relative_skill(mean(&null_path.log_losses), logloss);
-        scores.nagelkerke_r2 = gam_problem::diagnostics::nagelkerke_r_squared_from_log_likelihoods(
-            -path.log_losses.iter().sum::<f64>(),
-            -null_path.log_losses.iter().sum::<f64>(),
-            event_times.len(),
-        );
-    }
-    scores
+    let paths = survival_paths(survival);
+    let brier = brier_of(paths.view());
+    let null_brier = brier_of(survival_paths(null_survival).view());
+    // A relative skill over a null score of exactly zero, or over an infinite
+    // null score, has no value; it is not divided by a clipped denominator.
+    let lifted_brier = brier.zip(null_brier).and_then(|(model, null)| {
+        (null != 0.0 && null.is_finite()).then(|| (null - model) / null.abs())
+    });
+    let losses = hazard_log_losses(&paths, event_times, &observed, grid);
+    let logloss = Some(losses.iter().sum::<f64>() / losses.len() as f64);
+    SurvivalPredictionScores { brier, lifted_brier, logloss }
 }
 
 /// Right-continuous Kaplan–Meier survival estimator `Ŝ(t) = ∏_{t_j ≤ t}(1 − d_j/n_j)`,
@@ -1346,15 +1108,13 @@ impl KaplanMeier {
         Self::product_limit(time, event, |deaths, _, at_risk| (deaths, at_risk))
     }
 
-    /// Fit the censoring survival `G(t) = P(C > t)`: a censored observation
-    /// (`event ≤ 0.5`) is an event of the censoring process.
+    /// The censoring survival `G(t) = P(C > t)`: a censored observation (`event ≤ 0.5`) is an event
+    /// of the censoring process.
     ///
-    /// A censoring tied with a death is the later of the two, the order
-    /// [`Self::fit`] reads by keeping a subject censored at `t` at risk there. So
-    /// the deaths at `t` have left the censoring process's risk set. Then
-    /// `Ŝ(t)·Ĝ(t)` is the observed fraction still followed after `t`, and the IPCW
-    /// weights of a sample scored on its own `Ĝ` sum to its size at every horizon
-    /// some subject is followed past.
+    /// Of a death and a censoring at one time the death is first, as in [`Self::fit`], so the deaths
+    /// at `t` have left the risk set of the censorings there. Then `Ŝ(t)·Ĝ(t)` is the observed
+    /// fraction followed past `t`, and the weights `1/Ĝ` of a sample scored on its own `Ĝ` sum to
+    /// its size.
     pub fn fit_censoring(time: &[f64], event: &[f64]) -> Self {
         Self::product_limit(time, event, |deaths, censored, at_risk| {
             (censored, at_risk - deaths)
@@ -1413,11 +1173,7 @@ impl KaplanMeier {
         grid.iter().map(|&t| self.at(t)).collect()
     }
 
-    /// Right-continuous step lookup: `Ŝ(t)` = survival at the last event time
-    /// `≤ t` (and `1.0` before the first event). `steps` is sorted by
-    /// construction, so the lookup is a binary search: IPCW scoring evaluates
-    /// the censoring curve once per subject per grid point against one step per
-    /// distinct censoring time. A NaN `t` precedes no step and reads `1.0`.
+    /// `Ŝ(t)`, the value after the last event time `≤ t`, and `1.0` before the first and for a NaN.
     pub fn at(&self, t: f64) -> f64 {
         let idx = self.steps.partition_point(|&(time, _)| time <= t);
         if idx == 0 { 1.0 } else { self.steps[idx - 1].1 }
@@ -1462,12 +1218,9 @@ pub struct CompetingRisksPredictResult {
     pub bands: Option<CompetingRisksBands>,
 }
 
-/// The single-event survival prediction `req.estimand` names, with its posterior
-/// standard deviations when `req.with_uncertainty` is set. A surface whose
-/// survival curve increases at a requested cell is refused by name (gam#3026).
-///
-/// The posterior mean is always `E[S | D, ρ̂]`: `covariance_mode` governs only
-/// the reported uncertainty, so requesting an interval never moves the point
+/// The single-event survival prediction `req.estimand` names, with its posterior standard deviations
+/// when `req.with_uncertainty` is set. A survival curve that increases at a requested cell is refused
+/// (gam#3026). `covariance_mode` changes only the reported uncertainty and never the posterior mean
 /// (gam#398, gam#3421).
 pub fn predict_survival(
     req: SurvivalPredictRequest<'_>,
@@ -1486,14 +1239,10 @@ pub fn predict_survival(
     Ok(result)
 }
 
-/// The survival law at the coefficients `req.model` carries, for an integrator
-/// that sums it over coefficient draws: a Monte Carlo reference reads it. It is
-/// the plug-in pass of [`predict_survival`] without the refusal of a decreasing
-/// survival curve: where the law's survival rises, its hazard is the negative
-/// `dH/dt` it is, so a sum of `S·h` over draws is exactly `−d/dt` of the same
-/// sum of `S`, and the integrator refuses only the curve it publishes
-/// (gam#3026). It is not a survival prediction; publish through
-/// [`predict_survival`].
+/// The survival law at the coefficients `req.model` carries, for an integrator that sums it over
+/// coefficient draws. It is the plug-in of [`predict_survival`] without the refusal of a survival
+/// curve that increases: there its hazard is the negative `dH/dt` it is, so a sum of `S·h` over draws
+/// stays `−d/dt` of the sum of `S`, and the integrator refuses only the curve it publishes (gam#3026).
 pub fn predict_survival_coefficient_law(
     req: SurvivalPredictRequest<'_>,
 ) -> Result<SurvivalPredictResult, SurvivalPredictError> {
@@ -1517,11 +1266,9 @@ pub fn predict_competing_risks_survival(
     log_hazard_competing_risks(&req, covariance_mode, None)
 }
 
-/// The named refusal of a published survival surface whose curve increases,
-/// `dH/dt < 0` (gam#3026). Every survival surface that is published, the
-/// plug-in ([`refuse_decreasing_survival`]) and the posterior mean
-/// ([`publish_survival_posterior_moments`]), declines such a cell through this
-/// one route. `detail` names the quantity that went negative and where.
+/// The refusal of a published survival surface that increases somewhere (gam#3026), of the plug-in
+/// ([`refuse_decreasing_survival`]) and of the posterior mean
+/// ([`publish_survival_posterior_moments`]). `detail` says which quantity was negative and where.
 #[cold]
 #[inline(never)]
 pub(crate) fn decreasing_survival_refusal(detail: String) -> SurvivalPredictError {
@@ -1534,11 +1281,9 @@ pub(crate) fn decreasing_survival_refusal(detail: String) -> SurvivalPredictErro
     }
 }
 
-/// Refuse a plug-in survival surface that reports a negative hazard anywhere.
-/// The hazard of every family is the derivative of the cumulative hazard
-/// reported beside it, sign included, so `h < 0` is a cell where the reported
-/// survival rises: no survival function reports it, and publishing `h = 0`
-/// there instead would pair the curve with the hazard of a different one.
+/// Refuse a plug-in surface with a negative hazard. Every family's hazard is the derivative of its
+/// cumulative hazard, sign included, so there the reported survival rises; `h = 0` instead would be
+/// the hazard of another curve.
 fn refuse_decreasing_survival(result: &SurvivalPredictResult) -> Result<(), SurvivalPredictError> {
     match result
         .hazard
@@ -1552,29 +1297,18 @@ fn refuse_decreasing_survival(result: &SurvivalPredictResult) -> Result<(), Surv
     }
 }
 
-/// Cumulative hazard and hazard of the probit survival law `S(t) = Φ(−η(t))`
-/// at one cell, from the index and its complete time derivative:
+/// Cumulative hazard and hazard of the probit survival law `S(t) = Φ(−η(t))` at one cell, from the
+/// index and its complete time derivative:
 ///
 /// ```text
 ///   H = −log Φ(−η),   h = dH/dt = φ(η)/Φ(−η) · η′
 /// ```
 ///
-/// `h` is the exact derivative of the `H` returned beside it for every finite
-/// rate, its sign included, so a consumer composing the two (the cumulative
-/// incidence `∫ exp(−Σ ΔH) h`) reads one curve, and an integrator summing
-/// `S·h` over coefficient draws or quadrature nodes obtains `−d/dt` of its sum
-/// of `S`. The survival domain is `η′ ≥ 0`, and it is the fit's own: its
-/// likelihood carries `log η′` at every event and holds
-/// `q′ ≥ derivative_guard ≥ 0` at every row. A time-constant slope has
-/// `η′ = α_q·q′ ≥ α_q·derivative_guard ≥ 0` at every `t` by construction (the
-/// I-spline time block has `M_k ≥ 0` on all of `ℝ` and is coned to `β ≥ 0`, the
-/// baseline offset's rate is `S₀h₀/φ ≥ 0`, and `α_q > 0`), so its fitted law
-/// never leaves the domain; `η′ = 0` is a flat stretch with `h = dH/dt = 0`
-/// exactly. A slope that varies along follow-up carries no such guarantee:
-/// `η′ = α_q·q′ + (α_b + z)·b′` is affine in `z` with an unsigned `b′(t)`
-/// (gam#2767). Where `η′ < 0` this returns the negative `h` it is; it is never
-/// clamped, and the surfaces that publish a hazard refuse it
-/// ([`decreasing_survival_refusal`]).
+/// `h` keeps the sign of `η′`, so that a sum of `S·h` over coefficient draws or nodes is `−d/dt` of
+/// the sum of `S`. A slope that does not vary along follow-up never has `η′ < 0`: `η′ = α_q·q′` with
+/// `α_q > 0`, and the fit holds `q′ ≥ 0` at every time. With one that does, `η′` is affine in the
+/// score with a slope of either sign (gam#2767), and the surfaces that publish a hazard refuse a
+/// negative one ([`decreasing_survival_refusal`]).
 #[inline]
 pub(crate) fn probit_survival_hazard_components(
     eta: f64,
@@ -1599,13 +1333,7 @@ pub(crate) fn probit_survival_hazard_components(
     } else {
         mills_ratio * eta_derivative
     };
-    // `>= 0.0` rejects NaN (a programming-bug signal) and accepts the full
-    // mathematical range [0, +∞] of the cumulative hazard. Saturated probit
-    // fits where the model genuinely says S(t)→0 produce a +∞ cumulative
-    // hazard — that is the truthful answer, and the consumer's
-    // `survival = exp(-cum).clamp(0,1)` handles it cleanly. Rejecting +∞ would
-    // force the predictor to fail on models that the inner solver has already
-    // certified as a valid fit.
+    // `+∞` is the value of a cumulative hazard where the survival is zero; only NaN is refused.
     if !(cumulative_hazard >= 0.0 && !hazard.is_nan()) {
         return Err(SurvivalPredictError::NumericalFailure {
             reason: format!(
@@ -1621,26 +1349,11 @@ fn royston_parmar_survival_hazard_components(
     eta: f64,
     eta_derivative: f64,
 ) -> Result<(f64, f64), SurvivalPredictError> {
-    // `eta = log Λ(t)` and `eta_derivative = d(log Λ)/dt`, so the instantaneous
-    // hazard is `h(t) = Λ(t) · eta_derivative = dΛ/dt`, its sign included. Where
-    // `eta_derivative < 0` the law's cumulative hazard falls and its survival
-    // rises, and `h` is the negative `dΛ/dt` it is (gam#3575): a coefficient
-    // node of a posterior rule can sit there, and the integrator's `Σ S·h` is
-    // `−d/dt` of its `Σ S` only if that node's `h` is not refused or clamped.
-    // The surfaces that PUBLISH a hazard refuse a negative one
-    // (`refuse_decreasing_survival`), exactly as for the probit law
-    // (`probit_survival_hazard_components`). Only a non-finite `eta` or
-    // derivative is refused here.
-    //
-    // `eta_derivative == 0` is a VALID boundary value, not a failure. The RP
-    // baseline `log Λ(t)` is an I-spline (monotone non-decreasing cumulative
-    // hazard): beyond its last interior knot every I-spline basis is flat, so
-    // its time-derivative is exactly 0 and the instantaneous hazard there is 0
-    // (`S(t)` locally constant). Any RP model predicted on a grid that extends
-    // past its training support hits this regime on the tail nodes. The earlier
-    // strict `> 0.0` gate spuriously failed those predictions (#1564). The
-    // probit / marginal-slope sibling (`probit_survival_hazard_components`)
-    // maps a zero derivative to a zero hazard; the RP guard must match.
+    // `eta = log Λ(t)`, so the hazard is `Λ·d(log Λ)/dt` with its sign: a node of a posterior rule can
+    // have a cumulative hazard that falls (gam#3575), and the sum of `S·h` over the nodes is `−d/dt`
+    // of the sum of `S` only if that node keeps its negative `h`. The surfaces that publish a hazard
+    // refuse one (`refuse_decreasing_survival`). A zero derivative is valid: past its last knot the
+    // I-spline baseline is flat (#1564).
     if !(eta.is_finite() && eta_derivative.is_finite()) {
         return Err(SurvivalPredictError::NumericalFailure {
             reason: format!(
@@ -1649,24 +1362,15 @@ fn royston_parmar_survival_hazard_components(
         });
     }
     let cumulative_hazard = eta.exp();
-    // `h(t) = Λ(t) · d(log Λ)/dt`. Compute the zero-derivative boundary FIRST so
-    // the `Λ = +∞` (saturated tail, `eta >~ 709.78`) × `0` (flat I-spline)
-    // indeterminate form resolves to the mathematically correct `0`, not the
-    // `NaN` that `f64::INFINITY * 0.0` produces. A flat cumulative hazard has
-    // zero instantaneous hazard regardless of its (possibly saturated) level.
+    // A flat cumulative hazard has zero hazard at any level, also where `Λ` overflows to `+∞` and the
+    // product would be NaN.
     let hazard = if eta_derivative == 0.0 {
         0.0
     } else {
         cumulative_hazard * eta_derivative
     };
-    // Royston-Parmar parameterizes `eta = log Lambda(t)`, so `Lambda = exp(eta)`
-    // is unbounded above and `exp(eta)` saturates to `+∞` in f64 once
-    // `eta >~ 709.78` — exactly the regime a saturated RP fit produces in the
-    // right tail. The math is well-defined (`S(t) → 0`, `h(t) → ∞`); rejecting
-    // `+∞` here would crash predict on a fit the inner solver already accepted.
-    // `>= 0.0` rejects NaN (the only true bug signal) while allowing the full
-    // [0, +∞] range. The consumer materializes survival via
-    // `survival = exp(-cum).clamp(0, 1)`, which collapses cleanly at saturation.
+    // `exp(eta)` overflows to `+∞` far in the right tail, where the survival is zero; only NaN is
+    // refused.
     if !(cumulative_hazard >= 0.0 && !hazard.is_nan()) {
         return Err(SurvivalPredictError::NumericalFailure {
             reason: format!(

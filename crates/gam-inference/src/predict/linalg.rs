@@ -22,34 +22,70 @@ enum Operator<'a> {
     /// `R` with `R·Rᵀ` the covariance. A row's variance is then the sum of squares `|Rᵀx|²`, also
     /// where nearly collinear columns make it a small difference of the covariance's entries.
     Root(&'a Array2<f64>),
-    Factorized {
-        factor: Box<dyn FactorizedSystem>,
-        dim: usize,
-        /// Multiplicative dispersion `φ` applied to the result of the solve.
-        ///
-        /// The fallback backend factorizes the *unscaled* penalized Hessian
-        /// `H = X'WX + S`, but the module invariant is `Vb = φ · H^{-1}`.
-        /// Without this scale the variance computed via
-        /// `H^{-1} rhs` would silently drop `φ` and disagree with the stored
-        /// `beta_covariance()` (which is already φ-scaled).
-        phi_scale: f64,
-        /// Factored variance removed by inequality truncation. The lift already
-        /// lives on the same φ-scaled covariance metric returned by this
-        /// backend, so it is subtracted after the ambient precision solve. It
-        /// is the truncation of the ambient covariance this backend applies:
-        /// the conditional one's, or `Vp`'s own when `smoothing_factor` is set.
-        constrained_correction: Option<Cow<'a, ConstrainedPosteriorCorrection>>,
-        /// The spread `B` of the smoothing correction on the active coordinates,
-        /// when the backend applies the smoothing-corrected law of a fit whose
-        /// inference stayed factorized (#3283). `B·Bᵀ` is added after the solve.
-        smoothing_factor: Option<Array2<f64>>,
-        /// The coefficient gauge's section `T` when the factorized precision
-        /// lives on active coordinates `θ` of `β = T·θ + a` rather than on the
-        /// saved coefficients. The backend then applies `T·Cov(θ)·Tᵀ`, the
-        /// covariance of the saved coefficients; the affine shift moves no
-        /// covariance.
-        gauge_lift: Option<&'a Array2<f64>>,
-    },
+    Factorized(FactorizedCovariance<'a>),
+}
+
+/// `T·(φ·H⁻¹ + B·Bᵀ − L·D·Lᵀ)·Tᵀ`, the covariance of a fit that saved its precision and no
+/// covariance.
+pub(crate) struct FactorizedCovariance<'a> {
+    /// Of the unscaled penalized Hessian `H = XᵀWX + S`.
+    factor: Box<dyn FactorizedSystem>,
+    active: usize,
+    /// `φ`, the dispersion that `H` doesn't have.
+    scale: f64,
+    /// `B`, what the smoothing correction adds to a fit whose inference stayed factorized (#3283).
+    pub smoothing: Option<Array2<f64>>,
+    /// `L` and `D`, the variance that the constraints of the fit cut off the law without them: off
+    /// the conditional one, or off the corrected one beside `B`.
+    pub truncation: Option<Cow<'a, ConstrainedPosteriorCorrection>>,
+    /// `T`, from the active coordinates `θ` that `H` is on to the saved coefficients
+    /// `β = T·θ + a` (#1561).
+    pub lift: Option<&'a Array2<f64>>,
+}
+
+impl<'a> FactorizedCovariance<'a> {
+    /// `scale·hessian⁻¹`.
+    pub fn new(hessian: Array2<f64>, scale: f64) -> Result<Self, String> {
+        // Zero is a legitimate value (the exact-fit profiled Gaussian, whose stored dense `Vb` is
+        // `0·H⁻¹`), so it is applied as it is. A non-finite or negative scale is not a covariance
+        // scale at all and is refused rather than replaced by 1, which would silently publish the
+        // unscaled `H⁻¹` as `Vb`.
+        if !(scale.is_finite() && scale >= 0.0) {
+            return Err(format!(
+                "prediction precision backend requires a finite non-negative coefficient-covariance \
+                 scale, got {scale}"
+            ));
+        }
+        let active = hessian.nrows();
+        // The design half of a persisted `XᵀWX + S` comes from `fast_xt_diag_x`, which mirrors, so
+        // only the penalty Gram, at most `active` accumulated rows, can leave the triangles apart.
+        let factor = SymmetricMatrix::Dense(hessian).factorize(
+            gam_linalg::roundoff::SymmetricAssembly::penalized_gram(0, active),
+        )?;
+        Ok(Self { factor, active, scale, smoothing: None, truncation: None, lift: None })
+    }
+
+    pub fn apply(&self, rhs: &Array2<f64>) -> Result<Array2<f64>, String> {
+        // Through a gauge the right-hand side is carried to the active coordinates, solved and
+        // corrected there, and lifted back.
+        let active_rhs = self.lift.map(|lift| lift.t().dot(rhs));
+        let rhs = active_rhs.as_ref().unwrap_or(rhs);
+        let mut solved = self.factor.solvemulti(rhs)?;
+        if self.scale != 1.0 {
+            solved.mapv_inplace(|value| value * self.scale);
+        }
+        if let Some(smoothing) = &self.smoothing {
+            solved += &smoothing.dot(&smoothing.t().dot(rhs));
+        }
+        if let Some(truncation) = &self.truncation {
+            let normal_rhs = truncation.lift.t().dot(rhs);
+            solved -= &truncation.lift.dot(&truncation.removed_normal_variance.dot(&normal_rhs));
+        }
+        Ok(match self.lift {
+            Some(lift) => lift.dot(&solved),
+            None => solved,
+        })
+    }
 }
 
 impl<'a> PredictionCovarianceBackend<'a> {
@@ -74,169 +110,15 @@ impl<'a> PredictionCovarianceBackend<'a> {
         root.map_or_else(|| Self::from_dense(covariance), Self::from_root)
     }
 
-    /// Factorize the penalized Hessian and multiply the resulting `H^{-1} rhs`
-    /// by the supplied dispersion `φ`, so the backend returns `φ · H^{-1} rhs`
-    /// (i.e. the `Vb = φ · H^{-1}` covariance application).
-    pub(crate) fn from_factorized_hessian_scaled(
-        hessian: SymmetricMatrix,
-        phi: f64,
-    ) -> Result<Self, String> {
-        Self::from_factorized_hessian_scaled_with_correction(hessian, phi, None)
-    }
-
-    pub fn from_factorized_hessian_scaled_with_correction(
-        hessian: SymmetricMatrix,
-        phi: f64,
-        constrained_correction: Option<&'a ConstrainedPosteriorCorrection>,
-    ) -> Result<Self, String> {
-        if hessian.nrows() != hessian.ncols() {
-            return Err(format!(
-                "prediction precision backend requires a square Hessian, got {}x{}",
-                hessian.nrows(),
-                hessian.ncols()
-            ));
-        }
-        let has_nonzero = match &hessian {
-            SymmetricMatrix::Dense(m) => m.iter().any(|v| v.abs() > 0.0),
-            SymmetricMatrix::Sparse(m) => {
-                let (_, vals) = m.parts();
-                vals.iter().any(|v| v.abs() > 0.0)
-            }
-        };
-        if !has_nonzero {
-            return Err("prediction precision backend requires a non-zero Hessian".to_string());
-        }
-        // `phi` is the coefficient-covariance scale of `Vb = phi * H^{-1}`.
-        // Zero is a legitimate value (the exact-fit profiled Gaussian, whose
-        // stored dense `Vb` is `0 * H^{-1}`), so it is applied as-is; a
-        // non-finite or negative scale is not a covariance scale at all and is
-        // refused rather than replaced by 1, which would silently publish the
-        // unscaled `H^{-1}` as `Vb`.
-        if !(phi.is_finite() && phi >= 0.0) {
-            return Err(format!(
-                "prediction precision backend requires a finite non-negative coefficient-covariance \
-                 scale, got {phi}"
-            ));
-        }
-        let dim = hessian.nrows();
-        // A persisted penalized Hessian `X'WX + S`: the design half comes
-        // from `fast_xt_diag_x`, which mirrors, so only the penalty Gram —
-        // at most `dim` accumulated rows — can leave the triangles apart.
-        let factor = hessian.factorize(gam_linalg::roundoff::SymmetricAssembly::penalized_gram(
-            0, dim,
-        ))?;
-        let phi_scale = phi;
-        Ok(Self::of(Operator::Factorized {
-            factor,
-            dim,
-            phi_scale,
-            constrained_correction: constrained_correction.map(Cow::Borrowed),
-            smoothing_factor: None,
-            gauge_lift: None,
-        }))
-    }
-
-    /// Add the spread `B·Bᵀ` of the smoothing correction to a factorized backend
-    /// built with no truncation, for a fit whose inference stayed factorized
-    /// (#3283). `smoothing_factor` is `B` on the backend's active coordinates. `truncation` builds a constrained fit's truncation from
-    /// this wider ambient law, which it reads through [`Self::apply_columns`]:
-    /// the corrected law is truncated once, at `Vp`, as the fit publishes it.
-    pub fn with_smoothing_correction(
-        self,
-        smoothing_factor: Array2<f64>,
-        truncation: impl FnOnce(&Self) -> Result<Option<ConstrainedPosteriorCorrection>, String>,
-    ) -> Result<Self, String> {
-        let Operator::Factorized {
-            factor,
-            dim,
-            phi_scale,
-            constrained_correction,
-            smoothing_factor: previous,
-            gauge_lift,
-        } = self.operator
-        else {
-            return Err(
-                "a dense prediction covariance already carries its smoothing correction; only a \
-                 factorized precision takes the correction's factor"
-                    .to_string(),
-            );
-        };
-        if constrained_correction.is_some() || previous.is_some() || gauge_lift.is_some() {
-            return Err(
-                "the smoothing correction's factor joins a conditional factorized precision \
-                 before any truncation or gauge lift"
-                    .to_string(),
-            );
-        }
-        if smoothing_factor.nrows() != dim {
-            return Err(format!(
-                "the smoothing correction factor has {} rows but the factorized precision is \
-                 {dim}x{dim}",
-                smoothing_factor.nrows()
-            ));
-        }
-        let mut corrected = Self::of(Operator::Factorized {
-            factor,
-            dim,
-            phi_scale,
-            constrained_correction: None,
-            smoothing_factor: Some(smoothing_factor),
-            gauge_lift: None,
-        });
-        let marginal_correction = truncation(&corrected)?;
-        if let Operator::Factorized {
-            constrained_correction,
-            ..
-        } = &mut corrected.operator
-        {
-            *constrained_correction = marginal_correction.map(Cow::Owned);
-        }
-        Ok(corrected)
-    }
-
-    /// Carry a factorized active-coordinate precision to the saved coefficient
-    /// frame through the coefficient gauge section `T` (#1561).
-    pub fn with_gauge_lift(self, lift: &'a Array2<f64>) -> Result<Self, String> {
-        match self.operator {
-            Operator::Dense(covariance) | Operator::Root(covariance) => Err(format!(
-                "a prediction covariance of {} coefficients is already on the saved coefficients; \
-                 only a factorized active-coordinate precision takes a gauge lift",
-                covariance.nrows()
-            )),
-            Operator::Factorized {
-                factor,
-                dim,
-                phi_scale,
-                constrained_correction,
-                smoothing_factor,
-                ..
-            } => {
-                if lift.ncols() != dim {
-                    return Err(format!(
-                        "the coefficient gauge lifts {} active coordinates but the factorized \
-                         precision is {dim}x{dim}",
-                        lift.ncols()
-                    ));
-                }
-                Ok(Self::of(Operator::Factorized {
-                    factor,
-                    dim,
-                    phi_scale,
-                    constrained_correction,
-                    smoothing_factor,
-                    gauge_lift: Some(lift),
-                }))
-            }
-        }
+    pub(crate) fn from_factorized(covariance: FactorizedCovariance<'a>) -> Self {
+        Self::of(Operator::Factorized(covariance))
     }
 
     /// The number of coefficients it is the covariance of.
     pub fn nrows(&self) -> usize {
         match &self.operator {
             Operator::Dense(matrix) | Operator::Root(matrix) => matrix.nrows(),
-            Operator::Factorized {
-                dim, gauge_lift, ..
-            } => gauge_lift.as_ref().map_or(*dim, |lift| lift.nrows()),
+            Operator::Factorized(law) => law.lift.map_or(law.active, |lift| lift.nrows()),
         }
     }
 
@@ -251,37 +133,7 @@ impl<'a> PredictionCovarianceBackend<'a> {
         match &self.operator {
             Operator::Dense(covariance) => Ok(covariance.dot(rhs)),
             Operator::Root(root) => Ok(root.dot(&root.t().dot(rhs))),
-            Operator::Factorized {
-                factor,
-                phi_scale,
-                constrained_correction,
-                smoothing_factor,
-                gauge_lift,
-                ..
-            } => {
-                // Through a gauge the right-hand side is carried to the active
-                // coordinates, solved and corrected there, and lifted back.
-                let active_rhs = gauge_lift.as_ref().map(|lift| lift.t().dot(rhs));
-                let rhs_active = active_rhs.as_ref().unwrap_or(rhs);
-                let mut solved = factor.solvemulti(rhs_active)?;
-                if (*phi_scale - 1.0).abs() > 0.0 {
-                    solved.mapv_inplace(|v| v * *phi_scale);
-                }
-                if let Some(smoothing) = smoothing_factor {
-                    solved += &smoothing.dot(&smoothing.t().dot(rhs_active));
-                }
-                if let Some(correction) = constrained_correction {
-                    let normal_rhs = correction.lift.t().dot(rhs_active);
-                    let removed = correction
-                        .lift
-                        .dot(&correction.removed_normal_variance.dot(&normal_rhs));
-                    solved -= &removed;
-                }
-                Ok(match gauge_lift {
-                    Some(lift) => lift.dot(&solved),
-                    None => solved,
-                })
-            }
+            Operator::Factorized(law) => law.apply(rhs),
         }
     }
 
@@ -531,9 +383,8 @@ mod tests {
     fn factorized_covariance_scaling_matches_independent_diagonal_inverse() {
         let rhs = array![[1.0, -3.0], [2.0, 5.0]];
         for phi in [0.0, -0.0, 1.0e-8, 0.25, 1.0, 2.5] {
-            let backend = PredictionCovarianceBackend::from_factorized_hessian_scaled(
-                SymmetricMatrix::Dense(array![[4.0, 0.0], [0.0, 9.0]]), phi).unwrap();
-            let got = backend.apply_columns(&rhs).unwrap();
+            let law = FactorizedCovariance::new(array![[4.0, 0.0], [0.0, 9.0]], phi).unwrap();
+            let got = law.apply(&rhs).unwrap();
             for row in 0..2 { for col in 0..2 {
                 let expected = phi * rhs[[row,col]] / [4.0,9.0][row];
                 assert!((got[[row,col]]-expected).abs() <= 4.0*f64::EPSILON*expected.abs(),
@@ -549,20 +400,13 @@ mod tests {
         // The exact-fit profiled Gaussian publishes `Vb = 0 * H^{-1}` on the
         // dense route; the factorized route must agree instead of returning
         // the unscaled `H^{-1}`.
-        let zero = PredictionCovarianceBackend::from_factorized_hessian_scaled(
-            SymmetricMatrix::Dense(precision.clone()),
-            0.0,
-        )
-        .expect("a zero coefficient-covariance scale is valid");
-        let columns = zero.apply_columns(&rhs).expect("covariance columns");
+        let zero = FactorizedCovariance::new(precision.clone(), 0.0)
+            .expect("a zero coefficient-covariance scale is valid");
+        let columns = zero.apply(&rhs).expect("covariance columns");
         assert!(columns.iter().all(|&v| v == 0.0), "{columns:?}");
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, -f64::MIN_POSITIVE] {
-            let refusal = PredictionCovarianceBackend::from_factorized_hessian_scaled(
-                SymmetricMatrix::Dense(precision.clone()),
-                bad,
-            );
             assert!(
-                refusal.is_err(),
+                FactorizedCovariance::new(precision.clone(), bad).is_err(),
                 "an invalid coefficient-covariance scale {bad} must be refused"
             );
         }
@@ -587,14 +431,12 @@ mod tests {
             walls: gam_problem::LinearInequalityConstraints { a: Array2::zeros((0, 2)), b: Array1::zeros(0) },
         };
         dense -= &correction.lift.dot(&correction.removed_normal_variance).dot(&correction.lift.t());
-        let backend = PredictionCovarianceBackend::from_factorized_hessian_scaled_with_correction(
-            SymmetricMatrix::Dense(precision),
-            phi,
-            Some(&correction),
-        )
-        .expect("factorized constrained covariance");
+        let law = FactorizedCovariance {
+            truncation: Some(Cow::Borrowed(&correction)),
+            ..FactorizedCovariance::new(precision, phi).expect("a factor")
+        };
         let rhs = array![[1.0, -0.5], [0.2, 2.0], [-0.7, 0.3]];
-        let actual = backend.apply_columns(&rhs).expect("covariance columns");
+        let actual = law.apply(&rhs).expect("covariance columns");
         let expected = dense.dot(&rhs);
         for (&left, &right) in actual.iter().zip(expected.iter()) {
             assert!((left - right).abs() <= 2e-12, "{left} != {right}");
@@ -633,14 +475,11 @@ mod tests {
             &correction.lift.dot(&correction.removed_normal_variance).dot(&correction.lift.t());
         let saved_covariance = lift.dot(&active_covariance).dot(&lift.t());
 
-        let backend = PredictionCovarianceBackend::from_factorized_hessian_scaled_with_correction(
-            SymmetricMatrix::Dense(precision.clone()),
-            phi,
-            Some(&correction),
-        )
-        .expect("factorized constrained covariance")
-        .with_gauge_lift(&lift)
-        .expect("a 5x3 section lifts a 3x3 precision");
+        let backend = PredictionCovarianceBackend::from_factorized(FactorizedCovariance {
+            truncation: Some(Cow::Borrowed(&correction)),
+            lift: Some(&lift),
+            ..FactorizedCovariance::new(precision, phi).expect("a factor")
+        });
         assert_eq!(backend.nrows(), 5);
         let rhs = array![[1.0, -0.5], [0.2, 2.0], [-0.7, 0.3], [0.4, 0.0], [-1.1, 0.6]];
         let actual = backend.apply_columns(&rhs).expect("saved covariance columns");
@@ -651,23 +490,6 @@ mod tests {
         assert!(
             actual.row(1).iter().all(|value| value.abs() <= 2e-12),
             "the dropped saved coefficient carries no covariance"
-        );
-
-        let narrow = array![[1.0, 0.0], [0.0, 1.0], [0.0, 0.0], [0.0, 0.0], [1.0, 1.0]];
-        let refusal = PredictionCovarianceBackend::from_factorized_hessian_scaled(
-            SymmetricMatrix::Dense(precision),
-            phi,
-        )
-        .expect("factorized covariance")
-        .with_gauge_lift(&narrow);
-        assert!(
-            refusal.is_err(),
-            "a 5x2 section must not lift a 3x3 precision"
-        );
-        let dense = PredictionCovarianceBackend::from_dense(&saved_covariance);
-        assert!(
-            dense.with_gauge_lift(&lift).is_err(),
-            "a dense saved covariance takes no gauge lift"
         );
     }
 

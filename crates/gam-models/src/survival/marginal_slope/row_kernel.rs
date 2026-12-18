@@ -1,53 +1,13 @@
-//! The rigid per-row `RowKernel<4>` implementation and its Jacobian-action
-//! assembly helpers: the memory-efficient row-at-a-time kernel used on the
-//! no-flex hot path.
+//! The rows of the rigid frames: their primaries, their inputs, the domain a row is admitted in,
+//! and the joint loss of all of them through the shared row walks.
 
 use super::*;
-
-use gam_math::jet_scalar::JetScalar;
-
-/// One coefficient block's columns and its designs, each with the primaries it moves.
-type HessianBlock<'a> = (core::ops::Range<usize>, Vec<(Vec<usize>, &'a DesignMatrix)>);
-
-// ── RowKernel<4> implementation ───────────────────────────────────────
-
-pub(crate) struct SurvivalMarginalSlopeRowKernel<const P: usize, G: SlopeRowGeometry<P>> {
-    pub(crate) family: SurvivalMarginalSlopeFamily,
-    pub(crate) block_states: Vec<ParameterBlockState>,
-    pub(crate) slices: BlockSlices,
-    pub(crate) geometry: std::marker::PhantomData<G>,
-}
-
-impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G> {
-    pub(crate) fn new(
-        family: SurvivalMarginalSlopeFamily,
-        block_states: Vec<ParameterBlockState>,
-    ) -> Self {
-        assert_eq!(
-            family.slope_is_follow_up_varying(),
-            G::FOLLOW_UP_VARYING,
-            "row kernel primary frame does not match the family's slope layout",
-        );
-        assert_eq!(
-            family.anchored_law_active(),
-            G::ANCHORED,
-            "row kernel primary frame does not match the family's latent law",
-        );
-        let slices = block_slices(&family, &block_states);
-        Self {
-            family,
-            block_states,
-            slices,
-            geometry: std::marker::PhantomData,
-        }
-    }
-
-    /// The slope block's `(primary, design)` channels for this frame.
-    #[inline]
-    pub(crate) fn slope_channels(&self) -> SlopeChannelDesigns<'_> {
-        self.family.slope_layout.primary_channels()
-    }
-}
+use crate::gamlss::SharedDesign;
+use crate::gamlss::channel_rows::{Channels, Moved, RowLoss, SecondOrderRow};
+use crate::gamlss::likelihood_rows::{PointDerivatives, PointRows, RowWorkspace};
+use gam_linalg::pairwise_reduce::pairwise_sum;
+use smallvec::smallvec;
+use std::ops::RangeInclusive;
 
 #[cfg(all(test, target_os = "linux"))]
 mod rigid_row_admission_tests {
@@ -126,9 +86,8 @@ pub(crate) fn rigid_row_kernel_primaries<const P: usize, G: SlopeRowGeometry<P>>
     Ok(primaries)
 }
 
-/// The scalar-independent per-row inputs the generic rigid row NLL
-/// ([`rigid_row_nll`]) consumes: the f64 quantities computed ONCE per row and
-/// reused across every derivative order.
+/// What a rigid row reads besides its primaries, computed once per row for every derivative
+/// order.
 pub(crate) struct RigidRowInputs<'a> {
     pub(crate) row: usize,
     pub(crate) wi: f64,
@@ -184,37 +143,6 @@ pub(crate) fn rigid_row_admission_witnesses<const P: usize, G: SlopeRowGeometry<
         inputs.probit_scale,
         follow_up_varying_flag::<P, G>(),
     )
-}
-
-/// The survival marginal-slope row negative log-likelihood, evaluated over a
-/// generic [`JetScalar`] after mechanically constructing the nine semantic
-/// features consumed by the sole `rigid_feature_program` AST (#736/#932). The
-/// feature map belongs to the frame `G`; all probability algebra lives in the
-/// feature program. Its `Tower4` instantiation is the oracle the direct
-/// lowerings and [`rigid_row_derivative`] are tested against.
-pub(crate) fn rigid_row_nll<const P: usize, G: SlopeRowGeometry<P>, S: JetScalar<P>>(
-    vars: &[S; P],
-    inputs: &RigidRowInputs,
-) -> Result<S, String> {
-    let features = G::feature_frame(vars, inputs);
-    let (nll, [neg_eta0, neg_eta1, adjusted_derivative]) =
-        rigid_feature_frame_program::<P, S>(
-            &features,
-            inputs.wi,
-            inputs.wi_entry,
-            inputs.di,
-            inputs.probit_scale,
-            follow_up_varying_flag::<P, G>(),
-        );
-
-    validate_rigid_row_admission::<P, G>(
-        vars[PRIMARY_QD1].value(),
-        inputs,
-        neg_eta0,
-        neg_eta1,
-        adjusted_derivative,
-    )?;
-    Ok(nll)
 }
 
 /// `∂/∂z` of the rigid row NLL's PRIMARY gradient: the mixed `(primary, latent
@@ -340,500 +268,193 @@ fn nonfinite_signed_margin(row: usize, frame: &str, margin: f64) -> String {
     .into()
 }
 
-/// The row NLL as a [`gam_math::jet_tower::RowProgram`], whose
-/// [`gam_math::jet_tower::program_full_tower`] is the dense oracle (#932).
-impl<const P: usize, G: SlopeRowGeometry<P>> gam_math::jet_tower::RowProgram<P>
-    for SurvivalMarginalSlopeRowKernel<P, G>
-{
-    fn n_rows(&self) -> usize {
-        self.family.n
-    }
+/// A rigid row's derivatives of one or several orders from the third on, one list for each.
+pub(crate) struct RigidRowLists<D>(Vec<D>);
 
-    fn primaries(&self, row: usize) -> Result<[f64; P], String> {
-        rigid_row_kernel_primaries::<P, G>(&self.family, &self.block_states, row)
-    }
-
-    fn eval<S: JetScalar<P>>(&self, row: usize, p: &[S; P]) -> Result<S, String> {
-        let inputs = rigid_row_inputs(
-            &self.family,
-            &self.block_states,
-            row,
-            "survival marginal-slope rigid row program",
-        )?;
-        rigid_row_nll::<P, G, S>(p, &inputs)
+impl<D> RigidRowLists<D> {
+    fn list<const P: usize>(&self, order: usize) -> Result<&D, String>
+    where
+        D: RowDerivative<P>,
+    {
+        let list = self.0.iter().find(|list| list.order() == order);
+        list.ok_or_else(|| format!("a rigid row's derivatives of order {order} were not built"))
     }
 }
 
-impl<const P: usize, G: SlopeRowGeometry<P>> RowKernel<P>
-    for SurvivalMarginalSlopeRowKernel<P, G>
-{
-    fn n_coefficients(&self) -> usize {
-        self.slices.total
+impl<const P: usize, D: RowDerivative<P>> RowLoss<P> for RigidRowLists<D> {
+    fn gradient(&self) -> Result<[f64; P], String> {
+        Err("the lists of a rigid row do not hold its gradient".to_string())
     }
 
-    fn row_kernel(&self, row: usize) -> Result<(f64, [f64; P], [[f64; P]; P]), String> {
-        // #932: the macro lowers value/gradient/Hessian directly from the SAME
-        // parsed SSA graph as `rigid_row_nll`. No dense higher-order
-        // tower, forward order-two jet, dependency mask, or hand chain rule is
-        // built on this inner-Newton hot path.
-        let inputs = rigid_row_inputs(
-            &self.family,
-            &self.block_states,
-            row,
-            "survival marginal-slope rigid row kernel",
-        )?;
-        let p = rigid_row_kernel_primaries::<P, G>(&self.family, &self.block_states, row)?;
-        rigid_row_order2::<P, G>(&p, &inputs)
+    fn curvature(&self, along: &[&[f64; P]]) -> Result<[[f64; P]; P], String> {
+        let list = *self.list::<P>(along.len() + 2)?;
+        Ok(along.iter().fold(list, |list, step| list.contract(step)).matrix())
     }
 
-    fn row_third_contracted(&self, row: usize, dir: &[f64; P]) -> Result<[[f64; P]; P], String> {
-        let third = self.family.row_derivative::<P, G>(row, &self.block_states, 3)?;
-        Ok(third.contract(dir).matrix())
+    fn slope_against(&self, gram: &[[f64; P]; P], along: &[usize]) -> Result<[f64; P], String> {
+        let traced = self.list::<P>(3)?.trace(gram).vector();
+        Ok(std::array::from_fn(|a| if along.contains(&a) { traced[a] } else { 0.0 }))
     }
 
-    fn row_fourth_contracted(
+    fn curvature_against(
+        &self,
+        gram: &[[f64; P]; P],
+        along: &[(usize, usize)],
+    ) -> Result<[[f64; P]; P], String> {
+        let traced = self.list::<P>(4)?.trace(gram).matrix();
+        let mut curvature = [[0.0; P]; P];
+        for &(a, b) in along {
+            curvature[a][b] = traced[a][b];
+            curvature[b][a] = traced[b][a];
+        }
+        Ok(curvature)
+    }
+}
+
+/// The rows of a rigid frame without a time wiggle, at fixed block states. Their primaries are
+/// linear in the coefficients, so the walks over [`Channels`] serve every derivative of the
+/// joint objective.
+pub(crate) struct RigidRows<const P: usize, G: SlopeRowGeometry<P>> {
+    pub(super) family: SurvivalMarginalSlopeFamily,
+    pub(super) block_states: Vec<ParameterBlockState>,
+    pub(super) slices: BlockSlices,
+    pub(super) channels: Channels,
+    geometry: std::marker::PhantomData<G>,
+}
+
+impl<const P: usize, G: SlopeRowGeometry<P>> RigidRows<P, G> {
+    pub(crate) fn new(
+        family: &SurvivalMarginalSlopeFamily,
+        block_states: &[ParameterBlockState],
+    ) -> Self {
+        assert_eq!(
+            family.slope_is_follow_up_varying(),
+            G::FOLLOW_UP_VARYING,
+            "the rows' primary frame does not match the family's slope layout",
+        );
+        assert_eq!(
+            family.anchored_law_active(),
+            G::ANCHORED,
+            "the rows' primary frame does not match the family's latent law",
+        );
+        let slices = block_slices(family, block_states);
+        let (time, marginal) = (slices.time.start, slices.marginal.start);
+        let mut channels: Vec<(usize, SharedDesign, Moved)> = vec![
+            (time, SharedDesign::new(&family.design_entry), smallvec![PRIMARY_Q0]),
+            (time, SharedDesign::new(&family.design_exit), smallvec![PRIMARY_Q1]),
+            (time, SharedDesign::new(&family.design_derivative_exit), smallvec![PRIMARY_QD1]),
+            (marginal, SharedDesign::new(&family.marginal_design), smallvec![PRIMARY_Q0, PRIMARY_Q1]),
+        ];
+        for &(primary, design) in family.slope_layout.primary_channels().as_slice() {
+            channels.push((slices.slope.start, SharedDesign::new(design), smallvec![primary]));
+        }
+        Self {
+            family: family.clone(),
+            block_states: block_states.to_vec(),
+            slices,
+            channels: Channels::moving(channels),
+            geometry: std::marker::PhantomData,
+        }
+    }
+
+    fn reading<R: RowLoss<P>>(&self, rows: Vec<R>) -> PointRows<P, R> {
+        PointRows { channels: self.channels.clone(), rows }
+    }
+
+    pub(super) fn row_point(&self, row: usize) -> Result<([f64; P], RigidRowInputs<'_>), String> {
+        let context = "survival marginal-slope row";
+        let inputs = rigid_row_inputs(&self.family, &self.block_states, row, context)?;
+        let primaries = rigid_row_kernel_primaries::<P, G>(&self.family, &self.block_states, row)?;
+        Ok((primaries, inputs))
+    }
+
+    /// The log-likelihood, and the rows of the loss to second order.
+    pub(crate) fn to_second_order(
+        &self,
+    ) -> Result<(f64, PointRows<P, SecondOrderRow<P>>), String> {
+        let rows = (0..self.family.n).into_par_iter().map(|row| self.second_order_row(row));
+        let rows = rows.collect::<Result<Vec<_>, String>>()?;
+        let (values, rows): (Vec<f64>, Vec<SecondOrderRow<P>>) = rows.into_iter().unzip();
+        Ok((-pairwise_sum(&values), self.reading(rows)))
+    }
+
+    /// Out of line, like [`Self::row_lists`], so that the row program is not part of Rayon's split
+    /// frame (gam#2967).
+    #[inline(never)]
+    fn second_order_row(&self, row: usize) -> Result<(f64, SecondOrderRow<P>), String> {
+        let (primaries, inputs) = self.row_point(row)?;
+        let (value, gradient, hessian) = rigid_row_order2::<P, G>(&primaries, &inputs)?;
+        Ok((value, SecondOrderRow { gradient, hessian }))
+    }
+
+    /// The rows' derivatives of the orders `orders`. They depend on the coefficients alone, so all
+    /// directions and weights at one point share them (gam#979, gam#2979).
+    pub(crate) fn lists(
+        &self,
+        orders: RangeInclusive<usize>,
+    ) -> Result<PointRows<P, RigidRowLists<G::Derivative>>, String> {
+        let rows = (0..self.family.n).into_par_iter().map(|row| self.row_lists(row, orders.clone()));
+        Ok(self.reading(rows.collect::<Result<Vec<_>, String>>()?))
+    }
+
+    #[inline(never)]
+    fn row_lists(
         &self,
         row: usize,
-        dir_u: &[f64; P],
-        dir_v: &[f64; P],
-    ) -> Result<[[f64; P]; P], String> {
-        let fourth = self.family.row_derivative::<P, G>(row, &self.block_states, 4)?;
-        Ok(fourth.contract(dir_u).contract(dir_v).matrix())
+        orders: RangeInclusive<usize>,
+    ) -> Result<RigidRowLists<G::Derivative>, String> {
+        let (primaries, inputs) = self.row_point(row)?;
+        let lists = orders.map(|order| rigid_row_derivative::<P, G>(order, &primaries, &inputs));
+        lists.collect::<Result<Vec<_>, String>>().map(RigidRowLists)
     }
 
-    fn jacobian_action(&self, row: usize, d_beta: &[f64]) -> [f64; P] {
-        let d_beta = ndarray::ArrayView1::from(d_beta);
-        let d_time = d_beta.slice(s![self.slices.time.clone()]);
-        let d_marginal = d_beta.slice(s![self.slices.marginal.clone()]);
-        let d_slope = d_beta.slice(s![self.slices.slope.clone()]);
-        let mut action = [0.0; P];
-        let marginal = self.family.marginal_design.dot_row_view(row, d_marginal);
-        action[PRIMARY_Q0] = self.family.design_entry.dot_row_view(row, d_time) + marginal;
-        action[PRIMARY_Q1] = self.family.design_exit.dot_row_view(row, d_time) + marginal;
-        action[PRIMARY_QD1] = self
-            .family
-            .design_derivative_exit
-            .dot_row_view(row, d_time);
-        for &(primary, design) in self.slope_channels().as_slice() {
-            action[primary] = design.dot_row_view(row, d_slope);
-        }
-        action
-    }
-
-    fn jacobian_action_matrix_rows(
+    /// `⟨W, D H²[e_a, e_b]⟩` along whatever moves the primaries of a row by its `directions` and
+    /// leaves the row's Jacobian fixed: coefficient directions (gam#2894) or the offsets of a
+    /// baseline chart (gam#2930).
+    pub(crate) fn trace_curvature_along(
         &self,
-        factor: ArrayView2<'_, f64>,
-        start: usize,
-        end: usize,
-    ) -> Array2<f64> {
-        assert_eq!(
-            factor.nrows(),
-            self.slices.total,
-            "survival marginal-slope tiled Jacobian factor width must match coefficients",
-        );
-        // Block-tiled build for one row-tile: dense designs slice to a
-        // contiguous row block and GEMM (`fast_ab`), operator/sparse designs
-        // fall to a row-local dot over the range. Bounds peak memory to the
-        // tile while keeping BLAS-3 on the materialized designs.
-        let b = end.saturating_sub(start);
-        self.assemble_jf(factor, b, |design, factor_block| {
-            crate::row_kernel::row_kernel_design_jf_rows(design, factor_block, start, end)
-        })
-    }
-
-    fn jacobian_transpose_action(&self, row: usize, v: &[f64; P], out: &mut [f64]) {
-        {
-            let mut time = ndarray::ArrayViewMut1::from(&mut out[self.slices.time.clone()]);
-            self.family
-                .design_entry
-                .axpy_row_into(row, v[PRIMARY_Q0], &mut time)
-                .expect("time entry axpy dim mismatch");
-            self.family
-                .design_exit
-                .axpy_row_into(row, v[PRIMARY_Q1], &mut time)
-                .expect("time exit axpy dim mismatch");
-            self.family
-                .design_derivative_exit
-                .axpy_row_into(row, v[PRIMARY_QD1], &mut time)
-                .expect("time deriv axpy dim mismatch");
-        }
-        {
-            let mut marginal = ndarray::ArrayViewMut1::from(&mut out[self.slices.marginal.clone()]);
-            self.family
-                .marginal_design
-                .axpy_row_into(row, v[PRIMARY_Q0] + v[PRIMARY_Q1], &mut marginal)
-                .expect("marginal axpy dim mismatch");
-        }
-        {
-            let mut slope = ndarray::ArrayViewMut1::from(&mut out[self.slices.slope.clone()]);
-            for &(primary, design) in self.slope_channels().as_slice() {
-                design
-                    .axpy_row_into(row, v[primary], &mut slope)
-                    .expect("slope axpy dim mismatch");
-            }
-        }
-    }
-
-    fn add_pullback_hessian(&self, row: usize, h: &[[f64; P]; P], target: &mut Array2<f64>) {
-        let mut h_arr = Array2::<f64>::zeros((P, P));
-        for a in 0..P {
-            for b in 0..P {
-                h_arr[[a, b]] = h[a][b];
-            }
-        }
-        self.family
-            .add_pullback_primary_hessian(target, row, &self.slices, &h_arr);
-    }
-
-    /// The rigid joint Hessian `Σ_r J_rᵀ H_r J_r`, block by block.
-    ///
-    /// Each leaf of the row fold weighs its design rows by the primary Hessians
-    /// and closes every block with sequential matrix products, so the rows are
-    /// read once, in cache, and the result does not depend on the pool width. A
-    /// leaf holds at least as many rows as there are coefficients, so summing the
-    /// leaves costs less than forming them.
-    fn hessian_dense_override(
-        &self,
-        row_hessians: &[[[f64; P]; P]],
-    ) -> Option<Result<Array2<f64>, String>> {
-        let total = self.slices.total;
-        let blocks = self.hessian_blocks();
-        let count = self.family.n;
-        let leaf = total.max(gam_linalg::pairwise_reduce::BASE_CHUNK);
-        let folded = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold_by_work(
-            count.div_ceil(leaf),
-            leaf,
-            |leaves| {
-                let rows = leaves.start * leaf..(leaves.end * leaf).min(count);
-                self.hessian_leaf(&blocks, rows, row_hessians)
-            },
-            |left, right| Ok::<_, String>(left + right),
-        );
-        Some(folded.map(|dense| {
-            let mut dense = dense.unwrap_or_else(|| Array2::zeros((total, total)));
-            for (at, (left, _)) in blocks.iter().enumerate() {
-                for (right, _) in &blocks[at + 1..] {
-                    let upper = dense.slice(s![left.clone(), right.clone()]).to_owned();
-                    dense.slice_mut(s![right.clone(), left.clone()]).assign(&upper.t());
-                }
-            }
-            dense
-        }))
-    }
-
-    /// The directional derivatives of the joint Hessian along every coefficient
-    /// axis, from one list of third derivatives per row (gam#979).
-    fn directional_derivative_all_axes_dense_override(
-        &self,
-        p: usize,
-    ) -> Option<Result<Vec<Array2<f64>>, String>> {
-        if p != self.n_coefficients() {
-            return Some(Err(format!(
-                "survival marginal-slope directional_derivative_all_axes_dense_override: \
-                 axis count {p} disagrees with n_coefficients() {}",
-                self.n_coefficients(),
-            )));
-        }
-        Some(self.row_derivatives(3).and_then(|third| {
-            let tensors: Vec<_> = third.iter().map(|list| list.tensor()).collect();
-            self.all_axes_primary_tensor_pullback(&tensors)
-        }))
-    }
-
-    /// The second directional derivatives of the joint Hessian along `d_beta_u`
-    /// and every coefficient axis (gam#979).
-    fn second_directional_derivative_all_axes_dense_override(
-        &self,
-        d_beta_u: &[f64],
-    ) -> Option<Result<Vec<Array2<f64>>, String>> {
-        if d_beta_u.len() != self.n_coefficients() {
-            return Some(Err(format!(
-                "survival marginal-slope second_directional_derivative_all_axes_dense_override: \
-                 fixed direction has {} entries, expected {}",
-                d_beta_u.len(),
-                self.n_coefficients(),
-            )));
-        }
-        Some(self.row_derivatives(4).and_then(|fourth| {
-            self.second_directional_derivative_from_lists(d_beta_u, &fourth)
-        }))
-    }
-}
-
-impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G> {
-    /// Assemble the `(n_out × P·rank)` joint Jacobian-action projection `Jᵢ · F`
-    /// from the four primary axes — `[entry+marginal | exit+marginal |
-    /// derivative | slope]` — given a per-axis builder `axis(design,
-    /// factor_block)` that produces that design's `n_out × rank` contribution.
-    /// The whole-projection path passes the batched builder; the block-tiled
-    /// path passes the row-range builder. Either way at most one axis transient
-    /// is alive at a time: the marginal block feeds both the entry and exit
-    /// axes, so it is built once and dropped, and every other axis is a
-    /// statement-scoped temporary — keeping the assembly peak at
-    /// `output + one n_out×rank block` rather than five blocks at once.
-    pub(crate) fn assemble_jf<F>(
-        &self,
-        factor: ArrayView2<'_, f64>,
-        n_out: usize,
-        axis: F,
-    ) -> Array2<f64>
-    where
-        F: Fn(&DesignMatrix, ArrayView2<'_, f64>) -> Array2<f64>,
-    {
-        let rank = factor.ncols();
-        if rank == 0 {
-            return Array2::<f64>::zeros((n_out, 0));
-        }
-        let f_time = factor.slice(s![self.slices.time.clone(), ..]);
-        let f_marginal = factor.slice(s![self.slices.marginal.clone(), ..]);
-        let f_slope = factor.slice(s![self.slices.slope.clone(), ..]);
-
-        let jf_marginal = axis(&self.family.marginal_design, f_marginal);
-        let mut axis0 = axis(&self.family.design_entry, f_time);
-        axis0 += &jf_marginal;
-        let mut axis1 = axis(&self.family.design_exit, f_time);
-        axis1 += &jf_marginal;
-        let axis2 = axis(&self.family.design_derivative_exit, f_time);
-        // One slot per primary, filled by index rather than by push order, so a
-        // frame whose slope owns three primaries cannot silently pack them into
-        // the wrong axes.
-        let mut slots: [Option<Array2<f64>>; P] = std::array::from_fn(|_| None);
-        slots[PRIMARY_Q0] = Some(axis0);
-        slots[PRIMARY_Q1] = Some(axis1);
-        slots[PRIMARY_QD1] = Some(axis2);
-        for &(primary, design) in self.slope_channels().as_slice() {
-            slots[primary] = Some(axis(design, f_slope));
-        }
-        let axes: [(usize, Array2<f64>); P] = std::array::from_fn(|primary| {
-            (
-                primary,
-                slots[primary].take().expect(
-                    "every primary of the frame owns exactly one J·F axis: the three location \
-                     channels plus the slope layout's follow-up channels",
-                ),
-            )
+        weight: &Array2<f64>,
+        directions: impl Fn(usize) -> Result<RowDirections<P>, String> + Sync,
+    ) -> Result<Array2<f64>, String> {
+        let rows = (0..self.family.n).into_par_iter().map(|row| {
+            let along = self.row_derivative_along(row, 4, directions(row)?)?;
+            Ok(RigidRowLists(vec![along]))
         });
-        crate::row_kernel::row_kernel_pack_jf_axes::<P>(n_out, rank, axes)
+        self.reading(rows.collect::<Result<Vec<_>, String>>()?).trace_curvature(weight)
+    }
+
+    pub(crate) fn workspace(self) -> Result<RowWorkspace, String> {
+        let (log_likelihood, rows) = self.to_second_order()?;
+        Ok(RowWorkspace::new(
+            Box::new(rows),
+            Some(0),
+            move || Ok(log_likelihood),
+            move |directions| Ok(Box::new(self.lists(3..=directions + 2)?)),
+        ))
     }
 }
 
-impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G> {
-    /// The coefficient blocks, each with its designs and the primaries a design
-    /// moves. The block with fewer designs comes first, because a pair of blocks
-    /// costs one matrix product per design of its first block.
-    fn hessian_blocks(&self) -> [HessianBlock<'_>; 3] {
-        let family = &self.family;
-        [
-            (
-                self.slices.marginal.clone(),
-                vec![(vec![PRIMARY_Q0, PRIMARY_Q1], &family.marginal_design)],
-            ),
-            (
-                self.slices.slope.clone(),
-                self.slope_channels()
-                    .as_slice()
-                    .iter()
-                    .map(|&(primary, design)| (vec![primary], design))
-                    .collect(),
-            ),
-            (
-                self.slices.time.clone(),
-                vec![
-                    (vec![PRIMARY_Q0], &family.design_entry),
-                    (vec![PRIMARY_Q1], &family.design_exit),
-                    (vec![PRIMARY_QD1], &family.design_derivative_exit),
-                ],
-            ),
-        ]
-    }
-
-    /// The upper blocks of the joint Hessian over the rows `rows`.
-    fn hessian_leaf(
+impl SurvivalMarginalSlopeFamily {
+    /// The log-likelihood and the loss to second order, on the frames [`RigidRows`] serves.
+    pub(crate) fn rigid_second_order(
         &self,
-        blocks: &[HessianBlock<'_>; 3],
-        rows: core::ops::Range<usize>,
-        row_hessians: &[[[f64; P]; P]],
-    ) -> Result<Array2<f64>, String> {
-        // A sparse design whose dense form exceeds this adds its stored entries'
-        // outer products; every other design is read as dense rows.
-        const SPARSE_PANEL_BYTES: usize = 64 << 20;
-        let panels = blocks
-            .iter()
-            .flat_map(|(_, members)| members)
-            .map(|&(_, design)| {
-                if design.is_sparse()
-                    && gam_runtime::resource::dense_f64_bytes(self.family.n, design.ncols())
-                        .is_none_or(|bytes| bytes > SPARSE_PANEL_BYTES)
-                {
-                    return Ok(None);
-                }
-                super::block_jacobians::design_row_block(
-                    design,
-                    rows.clone(),
-                    "survival marginal-slope joint Hessian",
-                )
-                .map(Some)
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        let weight = |row: usize, left: &[usize], right: &[usize]| {
-            left.iter()
-                .map(|&a| right.iter().map(|&b| row_hessians[row][a][b]).sum::<f64>())
-                .sum::<f64>()
-        };
-        let mut dense = Array2::<f64>::zeros((self.slices.total, self.slices.total));
-        let mut left_at = 0;
-        for (at, (left_columns, left_members)) in blocks.iter().enumerate() {
-            let left_panels = &panels[left_at..left_at + left_members.len()];
-            let mut right_at = left_at;
-            for (right_columns, right_members) in &blocks[at..] {
-                let right_panels = &panels[right_at..right_at + right_members.len()];
-                let mut target = dense.slice_mut(s![left_columns.clone(), right_columns.clone()]);
-                for ((left, left_design), left_panel) in left_members.iter().zip(left_panels) {
-                    let mut weighted = Array2::<f64>::zeros((rows.len(), right_columns.len()));
-                    for ((right, right_design), right_panel) in right_members.iter().zip(right_panels) {
-                        for (local, row) in rows.clone().enumerate() {
-                            let weight = weight(row, left, right);
-                            match (left_panel, right_panel) {
-                                (Some(_), Some(panel)) => {
-                                    weighted.row_mut(local).scaled_add(weight, &panel.row(local))
-                                }
-                                _ => left_design.row_outer_into_view(
-                                    row,
-                                    right_design,
-                                    weight,
-                                    target.view_mut(),
-                                )?,
-                            }
-                        }
-                    }
-                    if let Some(panel) = left_panel {
-                        target += &gam_linalg::faer_ndarray::fast_atb_with_parallelism(
-                            panel,
-                            &weighted,
-                            faer::Par::Seq,
-                        );
-                    }
-                }
-                right_at += right_members.len();
-            }
-            left_at += left_members.len();
-        }
-        Ok(dense)
-    }
-
-    /// `Σ_r Jᵀ K_r J` with `K_r = per_row(r, JWJᵀ)` and `J` the row's Jacobian.
-    ///
-    /// Each leaf of the row fold is three matrix products with its Jacobian rows,
-    /// and the result does not depend on the pool width.
-    pub(super) fn chunked_pullback_reduce(
-        &self,
-        weight: &Array2<f64>,
-        per_row: impl Fn(usize, &[[f64; P]; P]) -> Result<[[f64; P]; P], String> + Sync,
-    ) -> Result<Array2<f64>, String> {
-        let (n, p) = (self.family.n, self.slices.total);
-        if weight.dim() != (p, p) {
-            return Err(format!(
-                "survival contracted trace Hessian: trace weight {:?}, expected ({p}, {p})",
-                weight.dim()
-            ));
-        }
-        let identity = Array2::<f64>::eye(p);
-        let folded = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
-            n,
-            |rows| self.pullback_chunk(rows, identity.view(), weight, &per_row),
-            |left, right| Ok::<_, String>(left + right),
-        )?;
-        Ok(folded.unwrap_or_else(|| Array2::zeros((p, p))))
-    }
-
-    /// One block of [`Self::chunked_pullback_reduce`], out of line so that `per_row`'s
-    /// row program is not part of Rayon's split frame (gam#2967).
-    #[inline(never)]
-    fn pullback_chunk(
-        &self,
-        rows: core::ops::Range<usize>,
-        identity: ArrayView2<'_, f64>,
-        weight: &Array2<f64>,
-        per_row: &impl Fn(usize, &[[f64; P]; P]) -> Result<[[f64; P]; P], String>,
-    ) -> Result<Array2<f64>, String> {
-        let jacobian = self
-            .jacobian_action_matrix_rows(identity, rows.start, rows.end)
-            .into_shape_with_order((rows.len() * P, self.slices.total))
-            .map_err(|error| format!("survival contracted trace Hessian: {error}"))?;
-        let weighted = jacobian.dot(weight);
-        let mut pulled = Array2::<f64>::zeros(jacobian.dim());
-        for (position, row) in rows.enumerate() {
-            let at = position * P;
-            let projected = std::array::from_fn(|a| {
-                std::array::from_fn(|b| weighted.row(at + a).dot(&jacobian.row(at + b)))
-            });
-            let kernel = per_row(row, &projected)?;
-            for a in 0..P {
-                for b in 0..P {
-                    pulled.row_mut(at + a).scaled_add(kernel[a][b], &jacobian.row(at + b));
-                }
-            }
-        }
-        Ok(jacobian.t().dot(&pulled))
-    }
-
-    /// Pull back a symmetric primary third tensor along every coefficient axis.
-    /// Higher information derivatives first contract their fixed directions
-    /// into this tensor, so all orders share the same assembly
-    /// ([`crate::row_kernel::all_axes_symmetric_tensor_pullback`]).
-    pub(super) fn all_axes_primary_tensor_pullback(
-        &self,
-        tensors: &[[[[f64; P]; P]; P]],
-    ) -> Result<Vec<Array2<f64>>, String> {
-        use crate::row_kernel::AllAxesPullbackError;
-        crate::row_kernel::all_axes_symmetric_tensor_pullback(self, tensors).map_err(|error| match error {
-            AllAxesPullbackError::TensorRowCount { .. } => {
-                "survival all-axes primary tensor row count mismatch".to_string()
-            }
-            AllAxesPullbackError::TileShape { got, expected } => format!(
-                "survival marginal-slope all-axes J·I tile shape {got:?}, expected {expected:?}"
-            ),
+        block_states: &[ParameterBlockState],
+    ) -> Result<(f64, Box<dyn PointDerivatives>), String> {
+        in_slope_frame!(self, P, Frame, {
+            let (log_likelihood, rows) =
+                RigidRows::<P, Frame>::new(self, block_states).to_second_order()?;
+            Ok((log_likelihood, Box::new(rows)))
         })
     }
 
-    /// The second directional derivatives along `direction` and every coefficient
-    /// axis, from the fourth derivatives of the rows.
-    fn second_directional_derivative_from_lists(
+    /// The loss for derivatives of the Hessian, from the rows' derivatives of the orders `orders`.
+    pub(crate) fn rigid_loss(
         &self,
-        direction: &[f64],
-        fourth: &[G::Derivative],
-    ) -> Result<Vec<Array2<f64>>, String> {
-        let tensors: Vec<_> = fourth
-            .par_iter()
-            .enumerate()
-            .map(|(row, list)| {
-                let along = self.jacobian_action(row, direction);
-                list.contract(&along).tensor()
-            })
-            .collect();
-        self.all_axes_primary_tensor_pullback(&tensors)
-    }
-
-    /// The second directional derivatives along each of `directions` and every
-    /// coefficient axis. The fourth derivatives of the rows depend only on the
-    /// coefficient snapshot, so the batch shares them.
-    pub(crate) fn second_directional_derivative_all_axes_each(
-        &self,
-        directions: &[&[f64]],
-        consume: &mut dyn FnMut(usize, Vec<Array2<f64>>) -> Result<(), String>,
-    ) -> Result<(), String> {
-        let p = self.n_coefficients();
-        if let Some(direction) = directions.iter().find(|direction| direction.len() != p) {
-            return Err(format!(
-                "survival marginal-slope batched second directional derivative: direction has {} \
-                 entries, expected {p}",
-                direction.len()
-            ));
-        }
-        let fourth = self.row_derivatives(4)?;
-        for (index, direction) in directions.iter().enumerate() {
-            consume(index, self.second_directional_derivative_from_lists(direction, &fourth)?)?;
-        }
-        Ok(())
+        block_states: &[ParameterBlockState],
+        orders: RangeInclusive<usize>,
+    ) -> Result<Box<dyn PointDerivatives>, String> {
+        in_slope_frame!(self, P, Frame, {
+            Ok(Box::new(RigidRows::<P, Frame>::new(self, block_states).lists(orders)?))
+        })
     }
 }

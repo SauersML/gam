@@ -5,7 +5,6 @@
 use super::fit_problem::SurvivalFitProblem;
 use super::total_rise::TotalRise;
 use super::*;
-use crate::custom_family::fit_custom_family_fixed_log_lambdas_from_owned_mode;
 use crate::exact_mode_branch::{ExactCoefficientModeBranch, OuterWalkSignals};
 use crate::fit_orchestration::FitFailure;
 use std::cell::Cell;
@@ -230,7 +229,7 @@ impl<'a> SurvivalFitSearch<'a> {
             .into());
         }
         let walk_signals = OuterWalkSignals::default();
-        // The pilot's objective has no mode where the total rise is open.
+        // Without a hold the pilot has no mode to find where the total rise is open.
         if !self.pilot_is_moot.get() && problem.events_of_an_open_rise.is_none() {
             self.run_pilot(armed)?;
         }
@@ -295,7 +294,7 @@ impl<'a> SurvivalFitSearch<'a> {
             setup,
             outer_hessian_available,
             walk_signals.clone(),
-            |theta, specs: &[TermCollectionSpec], designs: &[TermCollectionDesign], provenance| {
+            |theta, _: &[TermCollectionSpec], designs: &[TermCollectionDesign], provenance| {
                 let (mut blocks, family) = self
                     .blocks_and_family(theta, [&designs[0], &designs[1]], armed)
                     .map_err(FitFailure::invariant)?;
@@ -309,31 +308,14 @@ impl<'a> SurvivalFitSearch<'a> {
                     SpatialFitProvenance::NoOuterOptimization => {
                         inner_fit(&family, &blocks, self.options)?
                     }
-                    SpatialFitProvenance::Certified { outer, mode } => match &total_rise {
-                        None => inner_fit_from_certified_outer(
-                            &family,
-                            &blocks,
-                            self.options,
-                            mode,
-                            theta,
-                            outer,
-                        )?,
-                        Some(rise) => {
-                            let rho = theta.slice(s![..setup.rho_dim()]).to_owned();
-                            let layout =
-                                layout_at(theta, specs, designs).map_err(FitFailure::invariant)?;
-                            let average =
-                                rise.average(&family, &blocks, &tolerances, &rho, &layout, &mode)?;
-                            fit_custom_family_fixed_log_lambdas_from_owned_mode(
-                                &family,
-                                &blocks,
-                                self.options,
-                                average,
-                                theta,
-                                outer,
-                            )?
-                        }
-                    },
+                    SpatialFitProvenance::Certified { outer, mode } => inner_fit_from_certified_outer(
+                        &family,
+                        &blocks,
+                        self.options,
+                        mode,
+                        theta,
+                        outer,
+                    )?,
                 };
                 self.pilot_is_moot.set(true);
                 self.hints
@@ -348,30 +330,28 @@ impl<'a> SurvivalFitSearch<'a> {
                 let started = std::time::Instant::now();
                 let rho = theta.slice(s![..setup.rho_dim()]).to_owned();
                 let (mut blocks, family) = self.blocks_and_family(theta, [&designs[0], &designs[1]], armed)?;
-                if let Some(rise) = &total_rise {
-                    rise.raise_the_start(&mut blocks);
-                }
                 family.retreat_seed_into_follow_up_domain(&mut blocks)?;
                 let layout = layout_at(theta, specs, designs)?;
-                let outer_options = match &total_rise {
-                    Some(rise) => rise
-                        .with_its_volume(&tolerances, &blocks)
-                        .map_err(ExactJointRefusal::from)?,
-                    None => tolerances.clone(),
-                };
                 // The refusal travels typed: the outer startup restores the seed from its
                 // certificate and the arming lifecycle reads it (gam#2695, gam#3467).
                 let refuse = |error: gam_problem::CustomFamilyError| {
                     log::debug!(
                         "[survival-marginal-slope/outer-eval] refused at inner cycle budget {}: {error}",
-                        outer_options.inner_max_cycles,
+                        tolerances.inner_max_cycles,
                     );
                     self.refusal_evidence.replace(error.jeffreys_arming_evidence());
                     ExactJointRefusal::from(error)
                 };
-                let evaluation = JointPoint::new(&family, &blocks, &outer_options, &rho, layout)
+                let evaluation = JointPoint::new(&family, &blocks, &tolerances, &rho, layout)
                     .and_then(|point| {
-                        mode_branch.borrow_mut().evaluate(&point, theta, mode, owned_value_mode)
+                        let mut branch = mode_branch.borrow_mut();
+                        if let Some(rise) = &total_rise
+                            && !branch.averages()
+                        {
+                            let line = rise.line(&point, &blocks)?;
+                            *branch = ExactCoefficientModeBranch::along(line, walk_signals.clone());
+                        }
+                        branch.evaluate(&point, theta, mode, owned_value_mode)
                     })
                     .map_err(refuse)?;
                 self.refusal_evidence.replace(None);

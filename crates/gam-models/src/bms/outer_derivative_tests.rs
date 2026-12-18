@@ -4,7 +4,7 @@
 use super::family::BernoulliMarginalSlopeFamily;
 use super::test_support::{five_point_law, rigid_family};
 use super::*;
-use crate::custom_family::{CustomFamilyBlockPsiDerivative, CustomFamilyHyperLayout};
+use crate::custom_family::{CustomFamilyBlockPsiDerivative, CustomFamilyHyperLayout, EvalMode};
 use crate::fit_orchestration::{FitConfig, FitRequest, materialize};
 use crate::spatial_psi_bridge::build_block_spatial_psi_derivatives;
 use gam_custom_family::{CustomFamilyJointHyperResult, evaluate_custom_family_joint_hyper};

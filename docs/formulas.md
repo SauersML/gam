@@ -86,10 +86,12 @@ expanded formula is in `model.formula`.
 midpoint if zero is outside the range), `prior=uniform`, `prior=center`, or
 `target=0.5, strength=3` for a Beta prior centred on the target.
 
-A range on a slope, and `shape=` on a smooth, need a standard fit with a fixed
-link. Models with a noise formula, a flexible link, a survival or event-history
-response, a slope formula, several classes or a response on a manifold refuse
-them and name the term.
+A range on a slope, and `shape=` on a smooth, also hold beside a `noise_formula=` and
+inside it, unless the response is binomial. `bounded` needs a model without one.
+These models take none of the three, and the error names the term: a flexible link, a
+survival or event-history response, a slope formula, a transformation, several classes
+and a response on a manifold. Several expectile levels together need
+`noise_formula="1"` beside a range or a shape.
 
 ## Groups
 
@@ -175,9 +177,7 @@ p-value is small.
 
 `shape=` takes `monotone_increasing`, `monotone_decreasing`, `convex`, `concave`,
 or a list such as `[monotone_increasing, concave]`. The constraint holds
-everywhere on the range of the data, not only at the data points. At a step or a
-corner of the true curve, the intervals of a constrained smooth cover less than they
-state.
+everywhere on the range of the data, not only at the data points.
 
 ```python
 dose = rng.uniform(0, 1, 300)
@@ -187,7 +187,8 @@ model = gamfit.fit(trial, "y ~ s(dose, shape=[monotone_increasing, concave])")
 
 `te(x, z, shape=[monotone_increasing, none])` constrains one direction of a
 surface. Shapes need a B-spline basis, so `cyclic`, `bs=cr`, `ti` and the radial
-smooths refuse them. A constrained term has no p-value.
+smooths refuse them. So do the models named under [Linear terms](#linear-terms).
+A constrained term has no p-value.
 
 **Its intervals are too narrow at a step or a corner.** The fitted curve is the mean of
 the curves that have the shape, weighted as a fit without the shape weighs them at the
@@ -208,10 +209,6 @@ If your curve may have a step or a corner, take the interval from the same model
 `shape=`. Where the data contradict the shape, compare the intervals with the closest
 curve that has it. A better method is being tested
 ([#4633](https://github.com/SauersML/gam/issues/4633)).
-
-Shapes, bounds on a slope and `bounded` hold in standard fits only. A fit with
-`noise_formula`, a survival response, a marginal slope, a transformation or a link
-wiggle refuses a constrained term.
 
 ### Fixed ends {#boundary-conditioned-1d-smooths}
 
@@ -260,6 +257,10 @@ model = gamfit.fit(pcs, "y ~ duchon(pc1, pc2, pc3, pc4, scale_dims=true)")
 | --- | --- |
 | `method = "REML"`, `gridsearch()` | Always on. |
 | `select = TRUE` | The default. `double_penalty=false` turns it off for an `s` or `te` term. |
+| `LogisticGAM`, `PoissonGAM` | `family="binomial"`, `family="poisson"`; a column of 0 and 1 or of counts is [recognized](families-and-links.md) without it. |
+| `f(1)`, `l(2)` | `factor(site)`, `x`; terms name columns, not positions. |
+| `offset(log(e))` | `gamfit.fit(df, "y ~ s(x)", offset="log_e")`, a column of the data |
+| `bam(...)` | `gamfit.fit(...)`; large data has no function of its own. |
 | `s(x, k = 20)`, `n_splines=20` | `s(x)`; the size [comes from the data](#choosing-k). |
 | `sp =`, `fx = TRUE`, `lam=` | Not available: REML chooses the smoothness. |
 | `s(x, bs = "cc")` | `cyclic(x, period=24)` |
@@ -272,6 +273,8 @@ model = gamfit.fit(pcs, "y ~ duchon(pc1, pc2, pc3, pc4, scale_dims=true)")
 | `family = gaulss()` | `gamfit.fit(df, "y ~ s(x)", noise_formula="s(x)")` |
 | `gam.check(m)` | `model.summary().basis_checks` and `model.plot(df, kind="residuals")` |
 | `plot(m)` | `model.plot_terms()` |
+| `m.partial_dependence(term=0)` | `model.partial_dependence("s(x)")` |
+| `coef(m)`, `residuals(m)` | `model.coefficients`, `model.residuals(df)` |
 | `predict(m, new, se.fit = TRUE)` | `model.predict(new, interval=0.95)` |
 | `AIC(m1, m2)` | `gamfit.compare_models([m1, m2])` |
 

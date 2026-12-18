@@ -51,10 +51,13 @@ use super::residual_repair::{
     mixture_anchor_node_sensitivity, residual_row_nll, residual_row_nll_perturbed,
 };
 use super::*;
-use crate::row_kernel::{RowKernel, RowKernelCache};
+use super::row_kernel::sum_row_log_likelihoods;
+use crate::gamlss::channel_rows::SecondOrderRow;
 use gam_math::jet_scalar::{JetScalar, SymmetricQuadraticCoefficients};
-use gam_math::jet_tower::RowProgram;
-use gam_problem::row_reduction::par_try_reduce_rows;
+use gam_math::jet_tower::{
+    RowProgram, program_fourth_contracted, program_row_kernel, program_third_contracted,
+};
+use gam_problem::row_reduction::{par_reduce_rows, par_try_reduce_rows};
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::ops::Range;
@@ -97,10 +100,22 @@ impl DriveMoments {
     }
 }
 
-/// What the coefficient-space assembly needs beyond [`RowKernel`]: where the
-/// residual coordinates sit, the residual rows of each row Jacobian, and the
-/// curvature `D²v = 2Σ_rr(a_i)` of the one quadratic primary.
-pub(super) trait ResidualDriveRows: RowKernel<5> {
+/// A row likelihood of the five primaries, with what its assembly in coefficient space needs: the
+/// tangent Jacobian `J_i`, where the residual coordinates sit, the residual rows of each `J_i`,
+/// and the curvature `D²v = 2Σ_rr(a_i)` of the one quadratic primary.
+pub(super) trait ResidualDriveRows: RowProgram<5> {
+    /// The length of the flat coefficient vector.
+    fn n_coefficients(&self) -> usize;
+
+    /// `J_i·d`.
+    fn jacobian_action(&self, row: usize, d_beta: &[f64]) -> [f64; 5];
+
+    /// `out += J_iᵀ·v`.
+    fn jacobian_transpose_action(&self, row: usize, v: &[f64; 5], out: &mut [f64]);
+
+    /// `target += J_iᵀ·h·J_i`.
+    fn add_pullback_hessian(&self, row: usize, h: &[[f64; 5]; 5], target: &mut Array2<f64>);
+
     /// The residual coefficient range inside the flat coefficient vector.
     fn residual_range(&self) -> Range<usize>;
 
@@ -285,22 +300,53 @@ fn transpose_vector(kern: &(impl ResidualDriveRows + ?Sized), row: usize, v: &[f
     out
 }
 
-/// The negative log-likelihood Hessian in coefficient space from a row cache:
+/// The log-likelihood, and the rows of its negative to second order in their primaries.
+pub(super) fn residual_rows_to_second_order(
+    kern: &(impl ResidualDriveRows + ?Sized),
+) -> Result<(f64, Vec<SecondOrderRow<5>>), String> {
+    let rows = (0..kern.n_rows()).into_par_iter().map(|row| {
+        let (value, gradient, hessian) = program_row_kernel(kern, row)?;
+        Ok((value, SecondOrderRow { gradient, hessian }))
+    });
+    let rows = rows.collect::<Result<Vec<_>, String>>()?;
+    let (values, rows): (Vec<f64>, Vec<SecondOrderRow<5>>) = rows.into_iter().unzip();
+    let log_likelihood = sum_row_log_likelihoods(values.len(), None, |row| Ok(-values[row]))?;
+    Ok((log_likelihood, rows))
+}
+
+/// The negative log-likelihood gradient in coefficient space, `Σ_i J_iᵀ g_i`. The `v` row of the
+/// tangent Jacobian is `2Σ_rrβ`, so the curvature of `v` does not enter.
+pub(super) fn residual_gradient(
+    kern: &(impl ResidualDriveRows + ?Sized),
+    rows: &[SecondOrderRow<5>],
+) -> Array1<f64> {
+    let p = kern.n_coefficients();
+    Array1::from_vec(par_reduce_rows(
+        rows.len(),
+        || vec![0.0_f64; p],
+        |mut sum, row| {
+            kern.jacobian_transpose_action(row, &rows[row].gradient, &mut sum);
+            sum
+        },
+        add_row_sums,
+    ))
+}
+
+/// The negative log-likelihood Hessian in coefficient space:
 /// `Σ_i J_iᵀ h_i J_i + h_{i,v}·2Σ_rr(a_i)`.
 pub(super) fn residual_hessian_dense(
     kern: &(impl ResidualDriveRows + ?Sized),
-    cache: &RowKernelCache<5>,
+    rows: &[SecondOrderRow<5>],
 ) -> Result<Array2<f64>, String> {
-    let n = kern.n_rows();
     let p = kern.n_coefficients();
     let residual = kern.residual_range();
     let invariant = kern.row_invariant_curvature();
     let (mut hessian, curvature_weight) = par_try_reduce_rows(
-        n,
+        rows.len(),
         || (Array2::<f64>::zeros((p, p)), 0.0_f64),
         |(mut acc, mut curvature_weight), row| -> Result<_, String> {
-            kern.add_pullback_hessian(row, &cache.hessians[row], &mut acc);
-            let scale = cache.gradients[row][V];
+            kern.add_pullback_hessian(row, &rows[row].hessian, &mut acc);
+            let scale = rows[row].gradient[V];
             if invariant.is_some() {
                 curvature_weight += scale;
             } else {
@@ -338,8 +384,8 @@ pub(super) fn residual_hessian_directional_derivative(
         || (Array2::<f64>::zeros((p, p)), vec![0.0_f64; sums_len], 0.0_f64),
         |(mut acc, mut h_v_sum, mut curvature_weight), row| -> Result<_, String> {
             let jd = kern.jacobian_action(row, d_beta);
-            let (_, _, h) = kern.row_kernel(row)?;
-            let third = kern.row_third_contracted(row, &jd)?;
+            let (_, _, h) = program_row_kernel(kern, row)?;
+            let third = program_third_contracted(kern, row, &jd)?;
             kern.add_pullback_hessian(row, &third, &mut acc);
             let scale = dot(&h[V], &jd);
             if invariant.is_some() {
@@ -405,11 +451,11 @@ pub(super) fn residual_hessian_second_directional_derivative(
         |(mut acc, mut third_e_sum, mut third_d_sum, mut curvature_weight, mut h_vv_sum), row| -> Result<_, String> {
             let jd = kern.jacobian_action(row, d_beta);
             let je = kern.jacobian_action(row, e_beta);
-            let (_, _, h) = kern.row_kernel(row)?;
-            let fourth = kern.row_fourth_contracted(row, &jd, &je)?;
+            let (_, _, h) = program_row_kernel(kern, row)?;
+            let fourth = program_fourth_contracted(kern, row, &jd, &je)?;
             kern.add_pullback_hessian(row, &fourth, &mut acc);
-            let third_d = kern.row_third_contracted(row, &jd)?;
-            let third_e = kern.row_third_contracted(row, &je)?;
+            let third_d = program_third_contracted(kern, row, &jd)?;
+            let third_e = program_third_contracted(kern, row, &je)?;
             let (mu_d, mu_e) = match &invariant_mu {
                 Some((mu_d, mu_e)) => (Cow::Borrowed(mu_d), Cow::Borrowed(mu_e)),
                 None => (
@@ -419,7 +465,7 @@ pub(super) fn residual_hessian_second_directional_derivative(
             };
             let kappa = dot(&d_beta[residual.clone()], &mu_e);
             if kappa != 0.0 {
-                let third_v = kern.row_third_contracted(row, &unit_v)?;
+                let third_v = program_third_contracted(kern, row, &unit_v)?;
                 kern.add_pullback_hessian(row, &scaled(&third_v, kappa), &mut acc);
             }
             let scale = dot(&third_d[V], &je) + kappa * h[V][V];
@@ -491,7 +537,7 @@ pub(super) fn residual_row_geometry(
     kern: &(impl ResidualDriveRows + ?Sized),
     row: usize,
 ) -> Result<(f64, Array1<f64>, Array2<f64>), String> {
-    let (nll, g, h) = kern.row_kernel(row)?;
+    let (nll, g, h) = program_row_kernel(kern, row)?;
     let rho = kern.residual_jacobian_rows(row);
     let k = rho[0].len();
     let width = 2 + k;
@@ -1200,7 +1246,7 @@ impl RowProgram<5> for ResidualDriveKernel {
     }
 }
 
-impl RowKernel<5> for ResidualDriveKernel {
+impl ResidualDriveRows for ResidualDriveKernel {
     fn n_coefficients(&self) -> usize {
         self.slices.total
     }
@@ -1300,9 +1346,7 @@ impl RowKernel<5> for ResidualDriveKernel {
             }
         }
     }
-}
 
-impl ResidualDriveRows for ResidualDriveKernel {
     fn residual_range(&self) -> Range<usize> {
         self.residual.clone()
     }
@@ -1476,7 +1520,7 @@ mod residual_drive_kernel_tests {
         }
     }
 
-    impl RowKernel<5> for DriveRow<'_> {
+    impl ResidualDriveRows for DriveRow<'_> {
         fn n_coefficients(&self) -> usize {
             self.theta.len()
         }
@@ -1504,9 +1548,6 @@ mod residual_drive_kernel_tests {
                 target[[2 + j, 1]] += c_g[j];
             }
         }
-    }
-
-    impl ResidualDriveRows for DriveRow<'_> {
         fn residual_range(&self) -> Range<usize> {
             2..self.theta.len()
         }
@@ -1584,8 +1625,8 @@ mod residual_drive_kernel_tests {
         );
     }
 
-    fn cache_of(row: &DriveRow<'_>) -> RowKernelCache<5> {
-        crate::row_kernel::build_row_kernel_cache(row).unwrap()
+    fn hessian_of(row: &DriveRow<'_>) -> Array2<f64> {
+        residual_hessian_dense(row, &residual_rows_to_second_order(row).unwrap().1).unwrap()
     }
 
     /// `invariant` selects the assemblies' pooled-law path, which applies `2Σ_rr`
@@ -1602,10 +1643,10 @@ mod residual_drive_kernel_tests {
         let law_label = if fixture.grid.is_some() { "declared law" } else { "normal law" };
         let label = format!("{law_label}, {} path", if invariant { "pooled" } else { "per-row" });
         let (nll_ref, grad_ref, hess_ref) = gam_math::jet_tower::program_row_kernel(&reference, 0).unwrap();
-        let cache = cache_of(&drive);
-        close(&format!("{label} K={k} value"), cache.nll[0], nll_ref, 1e-12);
-        let grad = transpose_vector(&drive, 0, &cache.gradients[0]);
-        let hess = residual_hessian_dense(&drive, &cache).unwrap();
+        let (log_likelihood, rows) = residual_rows_to_second_order(&drive).unwrap();
+        close(&format!("{label} K={k} value"), -log_likelihood, nll_ref, 1e-12);
+        let grad = residual_gradient(&drive, &rows);
+        let hess = residual_hessian_dense(&drive, &rows).unwrap();
         let d = direction(P, 0.3);
         let e = direction(P, 1.9);
         let third = residual_hessian_directional_derivative(&drive, &d).unwrap();
@@ -1651,13 +1692,9 @@ mod residual_drive_kernel_tests {
         };
         let gradient = |theta: &[f64]| {
             let row = at(theta);
-            let cache = cache_of(&row);
-            transpose_vector(&row, 0, &cache.gradients[0])
+            residual_gradient(&row, &residual_rows_to_second_order(&row).unwrap().1)
         };
-        let hessian = |theta: &[f64]| {
-            let row = at(theta);
-            residual_hessian_dense(&row, &cache_of(&row)).unwrap()
-        };
+        let hessian = |theta: &[f64]| hessian_of(&at(theta));
         let h = 1.0e-5;
         let law_label = if fixture.grid.is_some() { "declared law" } else { "normal law" };
         let label = format!("{law_label}, {} path", if invariant { "pooled" } else { "per-row" });
@@ -1814,22 +1851,23 @@ mod residual_drive_kernel_tests {
         let mut magnitude: [Array2<f64>; 3] = std::array::from_fn(|_| Array2::<f64>::zeros((p, p)));
         for &row in &rows {
             let one = DriveRow::new(row, base.clone(), false);
-            parts[0].push(residual_hessian_dense(&one, &cache_of(&one)).unwrap());
+            parts[0].push(hessian_of(&one));
             parts[1].push(residual_hessian_directional_derivative(&one, &d).unwrap());
             parts[2].push(residual_hessian_second_directional_derivative(&one, &d, &e).unwrap());
-            let (_, g, h) = one.row_kernel(0).unwrap();
+            let (_, g, h) = program_row_kernel(&one, 0).unwrap();
             let jd = one.jacobian_action(0, &d);
             let je = one.jacobian_action(0, &e);
-            let third_d = one.row_third_contracted(0, &jd).unwrap();
-            let third_e = one.row_third_contracted(0, &je).unwrap();
+            let third_d = program_third_contracted(&one, 0, &jd).unwrap();
+            let third_e = program_third_contracted(&one, 0, &je).unwrap();
             pullback_magnitude(&mut magnitude[0], &one, &h);
             curvature_magnitude(&mut magnitude[0], &curvature, g[V]);
             pullback_magnitude(&mut magnitude[1], &one, &third_d);
             rank_two_magnitude(&mut magnitude[1], &mu_d_abs, &transpose_vector(&one, 0, &h[V]));
             curvature_magnitude(&mut magnitude[1], &curvature, dot(&h[V], &jd));
-            pullback_magnitude(&mut magnitude[2], &one, &one.row_fourth_contracted(0, &jd, &je).unwrap());
+            let fourth = program_fourth_contracted(&one, 0, &jd, &je).unwrap();
+            pullback_magnitude(&mut magnitude[2], &one, &fourth);
             if kappa != 0.0 {
-                let third_v = one.row_third_contracted(0, &unit_v).unwrap();
+                let third_v = program_third_contracted(&one, 0, &unit_v).unwrap();
                 pullback_magnitude(&mut magnitude[2], &one, &scaled(&third_v, kappa_abs));
             }
             rank_two_magnitude(&mut magnitude[2], &mu_d_abs, &transpose_vector(&one, 0, &third_e[V]));
@@ -1842,10 +1880,7 @@ mod residual_drive_kernel_tests {
             outer_magnitude(&mut magnitude[2], &mu_d_abs, &mu_e_abs, h[V][V]);
         }
         let assembled = [
-            (
-                residual_hessian_dense(&per_row, &cache_of(&per_row)).unwrap(),
-                residual_hessian_dense(&pooled, &cache_of(&pooled)).unwrap(),
-            ),
+            (hessian_of(&per_row), hessian_of(&pooled)),
             (
                 residual_hessian_directional_derivative(&per_row, &d).unwrap(),
                 residual_hessian_directional_derivative(&pooled, &d).unwrap(),
@@ -1923,7 +1958,6 @@ mod row_covariance_cache_tests {
     use super::super::conditional_score_covariance::{ConditionalScoreCovariance, ScoreCovarianceField};
     use super::super::residual_repair::ResidualRepairGeometry;
     use super::*;
-    use crate::row_kernel::{build_row_kernel_cache, row_kernel_gradient};
     use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
     use gam_problem::{InverseLink, StandardLink};
     use ndarray::{Array1, Array2};
@@ -2044,10 +2078,10 @@ mod row_covariance_cache_tests {
         let p = kern.n_coefficients();
         let d: Vec<f64> = (0..p).map(|j| ((j as f64) * 0.53 + 0.8).sin()).collect();
         let e: Vec<f64> = (0..p).map(|j| ((j as f64) * 0.29 + 2.6).cos()).collect();
-        let cache = build_row_kernel_cache(kern).expect("row cache");
-        let mut bits: Vec<u64> = cache.nll.iter().map(|v| v.to_bits()).collect();
-        bits.extend(row_kernel_gradient(kern, &cache).iter().map(|v| v.to_bits()));
-        bits.extend(residual_hessian_dense(kern, &cache).expect("H").iter().map(|v| v.to_bits()));
+        let (log_likelihood, rows) = residual_rows_to_second_order(kern).expect("the rows");
+        let mut bits = vec![log_likelihood.to_bits()];
+        bits.extend(residual_gradient(kern, &rows).iter().map(|v| v.to_bits()));
+        bits.extend(residual_hessian_dense(kern, &rows).expect("H").iter().map(|v| v.to_bits()));
         bits.extend(residual_hessian_directional_derivative(kern, &d).expect("H'").iter().map(|v| v.to_bits()));
         bits.extend(
             residual_hessian_second_directional_derivative(kern, &d, &e)
