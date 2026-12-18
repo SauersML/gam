@@ -122,7 +122,8 @@ fn simulate(seed: u64) -> (Vec<f64>, Vec<f64>) {
 
 fn fit_expectile(data: &gam::data::EncodedDataset, tau: f64) -> gam::StandardFitResult {
     let cfg = FitConfig {
-        family: Some(format!("expectile({tau})")),
+        family: Some("expectile".to_string()),
+        expectile_tau: Some(vec![tau]),
         ..FitConfig::default()
     };
     match fit_from_formula("y ~ s(x)", data, &cfg).expect("expectile fit") {

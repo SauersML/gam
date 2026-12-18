@@ -282,21 +282,26 @@ impl FitConfig {
 
     /// The expectile levels this config requests, if any.
     ///
-    /// `Ok(Some(levels))` when `family` is `"expectile"` (optionally with
-    /// inline levels, `"expectile(0.9)"` or `"expectile(0.1, 0.9)"`);
-    /// `Ok(None)` for every other family with `expectile_tau` unset. The levels
-    /// are a parameter of the expectile family and never select it, so
-    /// `expectile_tau` with any other family (including an inferred one) is an
-    /// error rather than an ignored field. `Err` also when an expectile request
-    /// is malformed: a level outside `(0, 1)`, levels that are not strictly
-    /// increasing, inline levels that contradict `expectile_tau`, a
-    /// `noise_formula` beside a single level, or a frailty. When neither
-    /// spelling pins the levels, the single median level `[0.5]` (the ordinary
-    /// mean fit) is the default.
+    /// `Ok(Some(levels))` when `family` is `"expectile"`: those of `expectile_tau`, or the single
+    /// level `[0.5]` (the ordinary mean fit) without any. `Ok(None)` for every other family with
+    /// `expectile_tau` unset. The levels are a parameter of the expectile family and never select
+    /// it, so `expectile_tau` with any other family (including an inferred one) is an error rather
+    /// than an ignored field. `Err` also when an expectile request is malformed: a level inside the
+    /// name of the family or outside `(0, 1)`, levels that are not strictly increasing, a
+    /// `noise_formula` beside a single level, or a frailty.
     pub fn resolved_expectile_levels(&self) -> Result<Option<Vec<f64>>, String> {
         let trimmed = self.family.as_deref().map(str::trim).unwrap_or("");
         let lower = trimmed.to_ascii_lowercase();
-        if !(lower == "expectile" || lower.starts_with("expectile(")) {
+        // `tweedie(1.6)` has its number there, so this is easily tried.
+        if let Some(levels) = lower.strip_prefix("expectile(") {
+            let levels = levels.trim_end_matches(')');
+            return Err(format!(
+                "the levels of an expectile fit stand in expectile_tau: write \
+                 family = \"expectile\" and expectile_tau = [{levels}] \
+                 instead of family = \"{trimmed}\""
+            ));
+        }
+        if lower != "expectile" {
             return match &self.expectile_tau {
                 None => Ok(None),
                 Some(levels) => Err(format!(
@@ -307,38 +312,7 @@ impl FitConfig {
                 )),
             };
         }
-        // Optional inline levels: `expectile(0.9)` or `expectile(0.1, 0.5, 0.9)`.
-        let inline_levels = match lower.strip_prefix("expectile(") {
-            Some(rest) => {
-                let inner = rest.strip_suffix(')').ok_or_else(|| {
-                    format!(
-                        "expectile family levels must be written as `expectile(τ)` or \
-                         `expectile(τ₁, τ₂, …)`; got `{trimmed}`"
-                    )
-                })?;
-                let levels = inner
-                    .split(',')
-                    .map(|item| {
-                        item.trim().parse::<f64>().map_err(|_| {
-                            format!("expectile level `{}` is not a finite number", item.trim())
-                        })
-                    })
-                    .collect::<Result<Vec<f64>, _>>()?;
-                Some(levels)
-            }
-            None => None,
-        };
-        let levels = match (inline_levels, self.expectile_tau.clone()) {
-            (Some(a), Some(b)) if a != b => {
-                return Err(format!(
-                    "expectile levels given both inline (`{trimmed}`) and via expectile_tau \
-                     ({b:?}); supply exactly one"
-                ));
-            }
-            (Some(a), _) => a,
-            (None, Some(b)) => b,
-            (None, None) => vec![0.5],
-        };
+        let levels = self.expectile_tau.clone().unwrap_or_else(|| vec![0.5]);
         if levels.is_empty() {
             return Err("expectile_tau must name at least one expectile level".to_string());
         }
@@ -432,12 +406,15 @@ mod tests {
             let error = config(Some("expectile"), Some(&[0.5, tau])).resolve().unwrap_err();
             assert!(error.contains("strictly"), "{tau}: {error}");
         }
-        assert!(config(Some("expectile(1.5)"), None).resolve().is_err());
-        assert!(config(Some("expectile(0.9)"), Some(&[0.8])).resolve().is_err());
+        for levels in [None, Some(&[0.1, 0.9][..])] {
+            let error = config(Some("expectile(0.1, 0.9)"), levels).resolve().unwrap_err();
+            let instead = "write family = \"expectile\" and expectile_tau = [0.1, 0.9]";
+            assert!(error.contains(instead), "{error}");
+        }
         let resolved = config(Some("Expectile"), Some(&[0.9])).resolve().unwrap();
         assert_eq!(resolved.resolved_expectile_levels(), Ok(Some(vec![0.9])));
-        let inline = config(Some("expectile(0.25, 0.75)"), None).resolve().unwrap();
-        assert_eq!(inline.resolved_expectile_levels(), Ok(Some(vec![0.25, 0.75])));
+        let several = config(Some("expectile"), Some(&[0.25, 0.75])).resolve().unwrap();
+        assert_eq!(several.resolved_expectile_levels(), Ok(Some(vec![0.25, 0.75])));
         let median = config(Some("expectile"), None).resolve().unwrap();
         assert_eq!(median.resolved_expectile_levels(), Ok(Some(vec![0.5])));
     }

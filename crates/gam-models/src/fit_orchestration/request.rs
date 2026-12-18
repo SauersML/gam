@@ -453,8 +453,7 @@ pub struct FitConfig {
     /// `1 − τ` elsewhere, so `0.5` is the mean.
     ///
     /// One level is fitted by asymmetrically weighted least squares. Several, strictly increasing, are
-    /// one location-scale fit `e_τ(x) = μ(x) + c_τ·σ(x)`, whose curves cannot cross. They can also be
-    /// written as `family = "expectile(0.1, 0.9)"`; both spellings together must agree.
+    /// one location-scale fit `e_τ(x) = μ(x) + c_τ·σ(x)`, whose curves cannot cross.
     pub expectile_tau: Option<Vec<f64>>,
     /// Cross-fitted predictive CTN, saved with an ordinary marginal-slope outcome.
     pub ctn_stage1: Option<CtnStage1Recipe>,

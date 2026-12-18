@@ -4,7 +4,7 @@
 //! residual has to come nearer to 0 than a new search for the smoothing parameter can place it.
 
 use crate::common::{config, dataset};
-use gam::{FitResult, fit_from_formula};
+use gam::{FitConfig, FitResult, fit_from_formula};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
@@ -22,8 +22,8 @@ fn residuals(seed: u64, level: f64) -> Result<(f64, f64), String> {
     let mut row = |x: &f64| (TAU * x).sin() + (0.2 + 0.8 * x) * normal.sample(&mut rng);
     let y: Vec<f64> = x.iter().map(&mut row).collect();
     let data = dataset(&[("x", &x), ("y", &y)]);
-    let fit = fit_from_formula("y ~ s(x)", &data, &config(&format!("expectile({level})")))
-        .map_err(|error| error.to_string())?;
+    let request = FitConfig { expectile_tau: Some(vec![level]), ..config("expectile") };
+    let fit = fit_from_formula("y ~ s(x)", &data, &request).map_err(|error| error.to_string())?;
     let FitResult::Standard(fit) = fit else {
         return Err("not a standard fit".to_string());
     };

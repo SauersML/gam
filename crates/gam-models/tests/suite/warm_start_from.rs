@@ -256,7 +256,8 @@ fn a_fit_that_reads_no_warm_start_refuses_one() {
         ..config
     };
     let expectile = warm(FitConfig {
-        family: Some("expectile(0.3)".to_string()),
+        family: Some("expectile".to_string()),
+        expectile_tau: Some(vec![0.3]),
         ..FitConfig::default()
     });
     let weibull = warm(FitConfig {

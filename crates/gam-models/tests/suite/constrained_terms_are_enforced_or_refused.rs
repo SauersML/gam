@@ -354,7 +354,9 @@ fn a_location_scale_fit_holds_the_bound() {
 #[test]
 fn every_expectile_curve_holds_the_bound_or_the_fit_is_refused() {
     let data = table();
-    let levels = family("expectile(0.2, 0.8)");
+    let expectiles =
+        |levels: &[f64]| FitConfig { expectile_tau: Some(levels.to_vec()), ..family("expectile") };
+    let levels = expectiles(&[0.2, 0.8]);
     for term in ["nonnegative(x)", "linear(x, min=0, max=1)", "s(x, shape=monotone_increasing)"] {
         let formula = format!("y ~ {term}");
         assert_refused(&data, &formula, &levels);
@@ -364,8 +366,10 @@ fn every_expectile_curve_holds_the_bound_or_the_fit_is_refused() {
     }
     let formula = "y ~ nonnegative(x)";
     let together = coefficients(&data, formula, &with_noise(levels, "1"), BlockRole::Location)[1];
-    let alone = standard(&data, formula, "expectile(0.2)").fit.beta[1];
-    for (what, slope) in [("two levels", together), ("one level", alone)] {
+    let Ok(FitResult::Standard(one)) = fit_from_formula(formula, &data, &expectiles(&[0.2])) else {
+        panic!("one level is a standard fit");
+    };
+    for (what, slope) in [("two levels", together), ("one level", one.fit.beta[1])] {
         assert!((0.0..0.05).contains(&slope), "{what}: slope {slope:e} of a falling response");
     }
 }

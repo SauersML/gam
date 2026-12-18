@@ -515,7 +515,8 @@ mod unread_firth_and_family_refusal_tests {
     #[test]
     fn an_expectile_of_a_survival_response_is_refused_by_its_own_name() {
         let config = FitConfig {
-            family: Some("expectile(0.2)".to_string()),
+            family: Some("expectile".to_string()),
+            expectile_tau: Some(vec![0.2]),
             ..FitConfig::default()
         };
         let message = match crate::fit_orchestration::fit_from_formula(
@@ -526,7 +527,7 @@ mod unread_firth_and_family_refusal_tests {
             Ok(_) => panic!("an expectile fit reads no Surv(...) response"),
             Err(error) => error.to_string(),
         };
-        assert!(message.contains("family `expectile(0.2)` conflicts with a Surv"), "{message}");
+        assert!(message.contains("family `expectile` conflicts with a Surv"), "{message}");
     }
 
     #[test]

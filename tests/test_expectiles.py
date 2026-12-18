@@ -51,11 +51,6 @@ def test_levels_of_one_fit_do_not_cross(data, joint):
     assert np.all(np.diff(together) > 0)
 
 
-def test_a_level_can_stand_in_the_name_of_the_family(data):
-    named = gamfit.fit(data, FORMULA, family="expectile(0.9)")
-    np.testing.assert_allclose(curves(named), curves(fit(data, 0.9)), rtol=1e-12)
-
-
 # A level was once ignored in every other family, and 1.5 was accepted here.
 @pytest.mark.parametrize(
     ("family", "level", "words"),
@@ -64,6 +59,7 @@ def test_a_level_can_stand_in_the_name_of_the_family(data):
         ({"family": "auto"}, 0.9, "expectile_tau"),
         ({"family": "gaussian"}, 0.9, "expectile_tau"),
         ({"family": "poisson"}, 0.5, "expectile_tau"),
+        ({"family": "expectile(0.9)"}, None, r"expectile_tau = \[0.9\]"),
         *(
             ({"family": "expectile"}, level, r"strictly in \(0, 1\)")
             for level in (0.0, 1.0, 1.5, -0.2)

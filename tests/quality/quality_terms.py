@@ -246,7 +246,10 @@ def test_expectiles(quality: Quality, tau: float) -> None:
 
     x = grid.x.to_numpy()
     truth = np.sin(2 * PI * x) + (0.2 + 0.5 * x) * shift
-    errors = [rmse(predict(fit(s, "y ~ s(x)", family=f"expectile({tau})"), grid)["mean"], truth) for s in replicates(simulate, 5, seed=24)]
+    errors = []
+    for split in replicates(simulate, 5, seed=24):
+        model = fit(split, "y ~ s(x)", family="expectile", expectile_tau=tau)
+        errors.append(rmse(predict(model, grid)["mean"], truth))
     quality.bar("rmse_to_truth", float(np.mean(errors)), most=0.12)
 
 

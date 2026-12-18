@@ -146,6 +146,10 @@ fn family(name: &str) -> FitConfig {
     FitConfig { family: Some(name.to_string()), ..FitConfig::default() }
 }
 
+fn expectiles(levels: &[f64]) -> FitConfig {
+    FitConfig { expectile_tau: Some(levels.to_vec()), ..family("expectile") }
+}
+
 fn survival(likelihood: &str) -> FitConfig {
     FitConfig { survival_likelihood: Some(likelihood.to_string()), ..FitConfig::default() }
 }
@@ -158,10 +162,10 @@ fn mean_models() {
         ("binary ~ s(x, k=6)", "binomial"),
         ("count ~ s(x, k=6)", "poisson"),
         ("positive ~ s(x, k=6)", "gamma"),
-        ("y ~ s(x, k=6)", "expectile(0.8)"),
     ] {
         round_trips(formula, PredictModelClass::Standard, family(name));
     }
+    round_trips("y ~ s(x, k=6)", PredictModelClass::Standard, expectiles(&[0.8]));
 }
 
 /// Links whose parameters the fit finds or the frailty gives.
@@ -194,7 +198,7 @@ fn location_scale() {
         round_trips(formula, class, FitConfig { noise_formula: Some("x".to_string()), ..family(name) });
     }
     // Several expectiles are one location-scale fit.
-    let several = family("expectile(0.2, 0.8)");
+    let several = expectiles(&[0.2, 0.8]);
     round_trips("y ~ s(x, k=6)", PredictModelClass::GaussianLocationScale, several);
 }
 

@@ -1,5 +1,8 @@
 ## Unreleased
 
+- **The level of an expectile fit has one place.** Instead of `family="expectile(0.9)"` write
+  `family="expectile", expectile_tau=0.9`, and `expectile_tau=[0.1, 0.9]` for several levels. The old line is
+  refused, with the new one in the message. The name that a fitted model prints stays as it was.
 - **`difference_smooth()` has two options less.** `n_sim=` and `seed=` set how the band for the whole curve is
   simulated. The number of draws follows from the level, as in `partial_dependence()`, and a band is the same in
   every run. Its table no longer has `covariance_corrected`, which said the same as `covariance_kind`.
