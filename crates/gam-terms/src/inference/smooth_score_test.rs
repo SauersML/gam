@@ -42,7 +42,8 @@
 //! model has no term for, and a covariate that follows `x` would take it over. So the test of a
 //! term that has no covariate of theirs projects the average out
 //! ([`crate::smooth::CurveAverage`]), and only what the levels differ by keeps the prior. A term
-//! of `x` describes that average, which stays in its test.
+//! of `x` describes that average, which stays in its test. The strengths and the scale of such a
+//! test are those of its own model, not of the fit, whose prior also covers the average.
 //!
 //! The fit estimates that prior, and `φ`, from the data. Of the ten group means behind a
 //! covariate that is constant within ten groups, a slope leaves eight degrees of freedom for the
@@ -56,7 +57,9 @@
 //! g_k = −tr(K Aᵀ P_k A) / tr(K C),
 //! ```
 //!
-//! and `2/ν` is absent for a known `φ`. `v` grows as `C` falls because the score is the
+//! and `2/ν` is absent for a known `φ`. Beside a free average `D′` below holds the charges of these
+//! priors too, as shares `b_k`. `log φ̂` then moves with `ρ̂` by `b`, and the variance is
+//! `2/ν + (g + b)ᵀ Var(ρ̂) (g + b)`. `v` grows as `C` falls because the score is the
 //! generalized least-squares one: `s` carries `C` twice, its variance once. A term that lies
 //! within groups has `g = 0` and keeps `ν`. In a balanced design a slope between groups gets the
 //! `t` test of the group means. A strength at its limit is a variance fitted at zero. Its `g`
@@ -270,9 +273,9 @@ impl NeighbourSmooth {
 #[derive(Debug, Clone)]
 pub struct KeptPrior {
     /// Its precision, over all coefficients of the fit.
-    precision: Array2<f64>,
+    pub precision: Array2<f64>,
     /// The number of bends that have it.
-    bends: usize,
+    pub bends: usize,
 }
 
 impl KeptPrior {
@@ -307,6 +310,11 @@ impl KeptPrior {
             kept.bends += root.nrows();
         }
         Ok((kept.bends > 0).then_some(kept))
+    }
+
+    /// This prior and that of `other` coefficients.
+    pub fn with(self, other: &Self) -> Self {
+        Self { precision: self.precision + &other.precision, bends: self.bends + other.bends }
     }
 }
 
@@ -871,11 +879,12 @@ fn squared_norm(matrix: &Array2<f64>) -> f64 {
     matrix.iter().map(|v| v * v).sum()
 }
 
-struct PseudoInverse {
-    inverse: Array2<f64>,
-    rank: usize,
+/// A generalized inverse of a Gram matrix; see [`equilibrated_pseudo_inverse`].
+pub struct PseudoInverse {
+    pub inverse: Array2<f64>,
+    pub rank: usize,
     /// An eigenvalue is negative beyond the rounding of the matrix: it is no Gram.
-    indefinite: bool,
+    pub indefinite: bool,
 }
 
 /// Moore-Penrose inverse of a symmetric positive semi-definite Gram, taken on
@@ -890,7 +899,7 @@ struct PseudoInverse {
 /// `D^{-1/2} C⁺ D^{-1/2}` is a generalized inverse of `G` (not its Moore-Penrose
 /// inverse when `G` is singular), which is all a projection and a residual sum
 /// of squares require: `G G⁻ G = G` makes both invariant to the choice.
-fn equilibrated_pseudo_inverse(gram: &Array2<f64>) -> Option<PseudoInverse> {
+pub fn equilibrated_pseudo_inverse(gram: &Array2<f64>) -> Option<PseudoInverse> {
     let dim = gram.nrows();
     if dim == 0 || gram.ncols() != dim || gram.iter().any(|v| !v.is_finite()) {
         return None;
