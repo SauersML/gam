@@ -1848,9 +1848,11 @@ mod tests {
     use std::sync::Mutex;
 
     /// A block whose excess is a sum over its axes, `ΔF(t) = Σ_k f(t_k)`, each term with a strength
-    /// of its own: `∂ΔF/∂ρ_k = f(t_k)`. Row `i` scores `rows[i]·Σ_k t_k`.
+    /// of its own: `∂ΔF/∂ρ_k = f(t_k)`. Row `i` scores `rows[i]·Σ_k t_k`. The excess is known as well as
+    /// one formed by cancelling terms of size `cancelled`.
     struct Separable<F> {
         lambdas: Array1<f64>,
+        cancelled: f64,
         rows: Vec<f64>,
         cut: Option<Cut>,
         f: F,
@@ -1867,7 +1869,8 @@ mod tests {
     const ROW_SLOPES: [f64; 2] = [1.5, -0.8];
 
     fn block<F: Fn(f64) -> f64>(lambdas: &[f64], f: F) -> Separable<F> {
-        Separable { lambdas: Array1::from(lambdas.to_vec()), rows: Vec::new(), cut: None, f }
+        let lambdas = Array1::from(lambdas.to_vec());
+        Separable { lambdas, cancelled: 0.0, rows: Vec::new(), cut: None, f }
     }
 
     fn quartic(t: f64) -> f64 {
@@ -1890,8 +1893,8 @@ mod tests {
         }
         fn excess_rounding_band(&self, t: &Array1<f64>) -> f64 {
             // A term takes at most five rounded operations, and the sum one for each other term.
-            let terms = t.iter().map(|&t| (self.f)(t).abs()).sum();
-            gam_linalg::roundoff::accumulation_band(t.len() + 4, terms)
+            let terms: f64 = t.iter().map(|&t| (self.f)(t).abs()).sum();
+            gam_linalg::roundoff::accumulation_band(t.len() + 4, self.cancelled + terms)
         }
         fn excess_rho_gradient(&self, t: &Array1<f64>) -> Array1<f64> {
             t.mapv(|t| (self.f)(t))
@@ -2323,13 +2326,13 @@ mod tests {
         assert!(floor > refusal.resolution_target && floor.is_finite(), "floor {floor:e}");
         assert!(refusal.paired_error < 1e-12, "error {:e}", refusal.paired_error);
 
-        // A correction from 1e-15 down to nothing is no better known than rounding allows, which
-        // is far below what is asked for. Three rows with a yes among them had one.
-        for z0 in (34..=40).map(f64::from) {
-            let faint = block(&[1.0], |t: f64| (t - z0).exp());
-            let out = cells(&faint, 1e-9).unwrap_or_else(|refusal| panic!("z0 = {z0}: {refusal}"));
+        // An excess below the rounding of the terms it cancels: its mean is zero, so the error is
+        // above the value, and no partition lowers it. Both are far below what is asked for.
+        for size in [1e-16, 1e-20, 1e-30] {
+            let faint = Separable { cancelled: 1.0, ..block(&[1.0], |t: f64| size * (t * t - 1.0)) };
+            let out = cells(&faint, 1e-9).unwrap_or_else(|refusal| panic!("{size:e}: {refusal}"));
             let (value, error) = (out.marginal.value, out.marginal.quadrature_error);
-            assert!(value.abs() < 1e-13 && error < 1e-13, "z0 = {z0}: {value:e}, {error:e}");
+            assert!(value.abs() < error && error < size, "{size:e}: {value:e} ± {error:e}");
         }
     }
 
