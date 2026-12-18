@@ -708,7 +708,7 @@ fn compute_saved_bernoulli_marginal_slope_alo(
     let predictor = model
         .bernoulli_marginal_slope_predictor()
         .map_err(|reason| invalid(format!("saved marginal-slope ALO predictor: {reason}")))?;
-    let replay =
+    let row =
         predictor.saved_alo_replay(input, &observations.response, &observations.prior_weights)?;
     let slope_design = input.design_noise.as_ref();
     let slope_design =
@@ -721,15 +721,16 @@ fn compute_saved_bernoulli_marginal_slope_alo(
         coordinate("marginal-eta", &input.design, &marginal),
         coordinate("slope", slope_design, &slope),
     ];
-    for (label, width) in [
-        ("residual-repair", replay.residual_dimension),
-        ("score-warp", replay.score_warp_dimension),
-        ("link-deviation", replay.link_deviation_dimension),
+    for (label, beta) in [
+        ("residual-repair", &predictor.beta_residual),
+        ("score-warp", &predictor.beta_score_warp),
+        ("link-deviation", &predictor.beta_link_dev),
     ] {
+        let width = beta.as_ref().map_or(0, Array1::len);
         coordinates.extend(coefficient_coordinates(rows, label, end..end + width));
         end += width;
     }
-    multicoordinate_alo(model, rows, coordinates, replay.row)
+    multicoordinate_alo(model, rows, coordinates, row)
 }
 
 /// Replay exact saved-H ALO for a transformation-normal fit.
