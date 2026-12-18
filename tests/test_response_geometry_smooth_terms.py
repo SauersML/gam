@@ -106,3 +106,25 @@ def test_a_fit_on_the_sphere_turns_with_the_sphere() -> None:
     half = np.sqrt(0.5)
     turn = np.array([[half, -half, 0.0], [half, half, 0.0], [0.0, 0.0, 1.0]])
     np.testing.assert_allclose(curve(points @ turn.T), curve(points) @ turn.T, atol=1e-3)
+
+
+def test_one_vector_of_a_stiefel_response_is_a_point_of_the_sphere() -> None:
+    """The mean of such vectors was once not found (#2140)."""
+    # Only in a small cap is the mean on the sphere known to be unique.
+    x = np.linspace(0.0, 1.0, 80)
+    noise = np.random.default_rng(2140).normal(0.0, 0.01, (2, 80))
+    points = np.column_stack([np.ones(80), 0.2 * np.sin(5.0 * x), 0.2 * x - 0.1])
+    points[:, 1:] += noise.T
+    points = _on_sphere(points)
+    names = ["a", "b", "c"]
+    data = {"x": x, **dict(zip(names, points.T))}
+
+    def curve(geometry: str) -> np.ndarray:
+        model = gamfit.fit(
+            data, "~ s(x)", response_geometry=geometry, response_columns=names
+        )
+        return _values(model.predict(data, return_type="dict"), names)
+
+    sphere = curve("sphere")
+    np.testing.assert_allclose(curve("stiefel(k=1)"), sphere, rtol=0.0, atol=1e-8)
+    assert np.abs(sphere - points).max() < 0.05

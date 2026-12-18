@@ -1,21 +1,9 @@
-"""Generic variance-function x link cells (families F2, F3, F9).
+"""Every family with every link whose values can be its means.
 
-pyGAM ties each family to a hand-picked set of links and has no identity
-Poisson, log Gaussian or log-binomial (relative-risk) model at all. gamfit
-composes any exponential-dispersion variance function with any inverse link
-whose range meets the family's mean domain; a link whose range overshoots the
-domain carries a feasibility set on the linear predictor, enforced by step
-rejection inside the solver. These tests pin:
-
-* an unpenalized parametric fit in every generic cell is exactly the GLM
-  maximum-likelihood fit, checked against an independent Fisher-scoring
-  reference written here in numpy from the textbook ``V(mu)`` and ``mu(eta)``;
-* identity-Poisson, log-Gaussian, inverse-Gamma and log-binomial GAMs each
-  recover smooth truths drawn from the prior of the penalty, and over these
-  draws their pointwise credible bands cover the truth at the nominal rate,
-  neither under nor over;
-* binomial + identity stays illegal, with the message that says what to write
-  instead.
+A line is the maximum-likelihood fit of the textbook, here by Fisher scoring in numpy. A smooth
+finds curves drawn from the prior of its penalty, and its bands cover them at their level, neither
+less nor more. A link that gives means outside the family's range is limited to the predictors
+inside it. Only yes-or-no responses with an identity link are refused, with what to write instead.
 """
 
 from __future__ import annotations
