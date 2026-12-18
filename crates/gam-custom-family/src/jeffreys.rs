@@ -157,21 +157,17 @@ pub(crate) struct JeffreysTerm {
 }
 
 impl JeffreysInformation {
-    /// `None` where the family states no information.
-    ///
-    /// A point where the family cannot form it is an error and not `Φ = 0`: `−ℓ + ½βᵀSβ − Φ`
-    /// does not exist there, and zero would compare another objective with the incumbent's
-    /// (#2765). A trial step takes the error as it takes a refused likelihood.
-    pub(crate) fn at<F: CustomFamily + ?Sized>(
+    /// A point where the family cannot form its information is an error and not `Φ = 0`:
+    /// `−ℓ + ½βᵀSβ − Φ` does not exist there, and zero would compare another objective with the
+    /// incumbent's (#2765). A trial step takes the error as it takes a refused likelihood.
+    pub(crate) fn at<F: CustomFamily + Clone + Send + Sync + 'static>(
         family: &F,
         states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
         basis: &Array2<f64>,
-    ) -> Result<Option<Self>, CustomFamilyError> {
-        family
-            .joint_jeffreys_information_with_specs(states, specs)?
-            .map(|matrix| Self::of(matrix, family, states, specs, basis))
-            .transpose()
+    ) -> Result<Self, CustomFamilyError> {
+        let matrix = family.joint_jeffreys_information(states, specs).matrix(&[])?;
+        Self::of(matrix, family, states, specs, basis)
     }
 
     pub(crate) fn of<F: CustomFamily + ?Sized>(
@@ -276,15 +272,16 @@ impl FittedJeffreysPrior {
         if !family.joint_jeffreys_term_required() {
             return Err(refused("the family was built without it"));
         }
-        let information = family
-            .joint_jeffreys_information_with_specs(states, &self.specs)?
-            .ok_or_else(|| refused("the family states no information"))?;
-        let information =
-            symmetrized_square_matrix(information, span.nrows(), "joint Jeffreys information")?;
+        let information = family.joint_jeffreys_information(states, &self.specs);
+        let matrix = symmetrized_square_matrix(
+            information.matrix(&[])?,
+            span.nrows(),
+            "joint Jeffreys information",
+        )?;
         let band =
             family.joint_jeffreys_information_assembly_band_with_specs(states, &self.specs)?;
         let plan = JointJeffreysPlan::diagnose_with_assembly_band(
-            information.view(),
+            matrix.view(),
             span.view(),
             band.as_ref().map(|band| band.view()),
         )?;
@@ -294,7 +291,6 @@ impl FittedJeffreysPrior {
         let Some((prior, weight)) = plan.density() else {
             return Ok(None);
         };
-        let information = family.joint_jeffreys_information(states, &self.specs);
         let own = information.trace_gradient(&weight)?;
         let slope = match own {
             None if family.joint_jeffreys_information_matches_observed_hessian() => plan

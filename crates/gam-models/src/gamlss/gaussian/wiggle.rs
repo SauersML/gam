@@ -144,8 +144,6 @@ impl MonotoneWiggleFamily for GaussianLocationScaleWiggleFamily {
     }
 }
 
-jeffreys_information_forms!(GaussianLocationScaleWiggleFamily);
-
 impl crate::custom_family::JeffreysArming for GaussianLocationScaleWiggleFamily {
     fn with_jeffreys_armed(
         &self,
@@ -297,7 +295,7 @@ impl CustomFamily for GaussianLocationScaleWiggleFamily {
     // do not add up to the gradient of the joint likelihood (#2621).
     joint_hessian_hooks!(stored: mu_design, log_sigma_design);
 
-    jeffreys_information_hooks!();
+    jeffreys_information_hook!();
 
     design_motion_hooks!();
 

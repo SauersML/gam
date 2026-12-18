@@ -141,7 +141,7 @@ pub(crate) fn assert_derivatives(
 /// everything `family` answers at `beta` is the derivative of what it answers one order before.
 pub(crate) fn assert_likelihood_derivatives(
     case: &str,
-    family: &impl CustomFamily,
+    family: &(impl CustomFamily + Clone + Send + Sync + 'static),
     specs: &[ParameterBlockSpec],
     states_at: impl Fn(&Array1<f64>) -> Vec<ParameterBlockState>,
     beta: &Array1<f64>,
@@ -160,11 +160,9 @@ pub(crate) fn assert_likelihood_derivatives(
         .expect("workspace")
         .expect("the family has a workspace");
     let third = family
-        .jeffreys_third_information_derivative()
-        .expect("the family has a third derivative of its information")
-        .third_directional_all_axes(&states, specs, u, v)
-        .expect("third derivative")
-        .expect("the family has a third derivative of its information");
+        .joint_jeffreys_information(&states, specs)
+        .along_each_within(&[u, v], Array2::eye(beta.len()).view())
+        .expect("third derivative");
     let (slope, information) = (
         gradient(&states),
         workspace.hessian_dense().expect("information").expect("the family has an information"),
@@ -185,7 +183,7 @@ pub(crate) fn assert_likelihood_derivatives(
             -information.column(axis).to_owned(),
             entries(first),
             entries(second),
-            entries([third[axis].clone()]),
+            third.row(axis).to_owned(),
         ]
     };
     let before = |axis: usize, step: f64| {

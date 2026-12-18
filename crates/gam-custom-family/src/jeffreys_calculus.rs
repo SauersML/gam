@@ -84,10 +84,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> OuterJeffreys<F> {
         let Some(basis) = build_joint_jeffreys_subspace(family, specs)? else {
             return Ok(None);
         };
-        let Some(information) = JeffreysInformation::at(family, states, specs, &basis)? else {
-            return Ok(None);
-        };
-        information
+        JeffreysInformation::at(family, states, specs, &basis)?
             .term(family, states, specs)?
             .map(|term| Self::new(family, states, specs, term))
             .transpose()

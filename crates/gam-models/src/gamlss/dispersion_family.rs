@@ -14,8 +14,7 @@
 
 use super::channel_rows::ChannelRow;
 use super::likelihood_rows::{
-    self, ChannelRowFamily, LikelihoodRows, jeffreys_information_forms,
-    jeffreys_information_hooks, joint_hessian_hooks,
+    self, ChannelRowFamily, LikelihoodRows, jeffreys_information_hook, joint_hessian_hooks,
 };
 use super::{
     BlockwiseTermFitResult, FitBlocks, LocationScaleLikelihood, LocationScaleTermSpec,
@@ -1373,8 +1372,6 @@ impl ChannelRowFamily<2> for DispersionGlmLocationScaleFamily {
     }
 }
 
-jeffreys_information_forms!(DispersionGlmLocationScaleFamily);
-
 impl crate::custom_family::JeffreysArming for DispersionGlmLocationScaleFamily {
     fn with_jeffreys_armed(
         &self,
@@ -1542,7 +1539,7 @@ impl CustomFamily for DispersionGlmLocationScaleFamily {
     // gamma row at y = 4, μ = 2, ν = 3 has ν(1 − y/μ) = −3 (gam#1119).
     joint_hessian_hooks!();
 
-    jeffreys_information_hooks!();
+    jeffreys_information_hook!();
 }
 
 /// Warm start for a dispersion location-scale fit: each channel's target is the

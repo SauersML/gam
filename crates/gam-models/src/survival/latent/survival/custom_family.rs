@@ -1,7 +1,7 @@
 //! What the solver asks of the latent family.
 
 use super::*;
-use crate::gamlss::likelihood_rows::{jeffreys_information_forms, jeffreys_information_hooks};
+use crate::gamlss::likelihood_rows::jeffreys_information_hook;
 
 impl crate::custom_family::JeffreysArming for LatentSurvivalFamily {
     fn with_jeffreys_armed(
@@ -15,10 +15,6 @@ impl crate::custom_family::JeffreysArming for LatentSurvivalFamily {
     }
 }
 
-// The Jeffreys information is the observed joint Hessian, with the third derivative that an outer
-// gradient of its term reads (#2677).
-jeffreys_information_forms!(LatentSurvivalFamily, third);
-
 impl CustomFamily for LatentSurvivalFamily {
     fn observation_count(&self, _: &[ParameterBlockSpec]) -> f64 {
         self.weights.sum()
@@ -30,23 +26,12 @@ impl CustomFamily for LatentSurvivalFamily {
         self.jeffreys_armed
     }
 
-    jeffreys_information_hooks!();
+    jeffreys_information_hook!();
 
-    fn jeffreys_third_information_derivative(
-        &self,
-    ) -> Option<&dyn crate::custom_family::JeffreysThirdInformationDerivative> {
-        Some(self)
-    }
-
-    /// `∇²_β tr(W · H(β))` in one walk over the rows (#2714). The pairwise fallback assembles
-    /// `H''[e_a, e_b]` in `p(p+1)/2` of them.
-    fn joint_jeffreys_information_contracted_trace_hessian_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        weight: &Array2<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        self.jeffreys_information(block_states, specs, 2)?.trace_curvature(weight).map(Some)
+    /// The information is the observed joint Hessian. An outer gradient of its term reads the
+    /// third derivative (#2677).
+    fn jeffreys_information_order(&self) -> usize {
+        3
     }
 
     fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {

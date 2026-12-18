@@ -102,8 +102,6 @@ impl ChannelRowFamily<2> for BinomialLocationScaleFamily {
     }
 }
 
-jeffreys_information_forms!(BinomialLocationScaleFamily, third);
-
 impl crate::custom_family::JeffreysArming for BinomialLocationScaleFamily {
     fn with_jeffreys_armed(
         &self,
@@ -205,21 +203,10 @@ impl CustomFamily for BinomialLocationScaleFamily {
 
     joint_hessian_hooks!(stored: threshold_design, log_sigma_design);
 
-    jeffreys_information_hooks!();
+    jeffreys_information_hook!();
 
-    fn joint_jeffreys_information_contracted_trace_hessian_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        weight: &Array2<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        self.jeffreys_information(block_states, specs, 2)?.trace_curvature(weight).map(Some)
-    }
-
-    fn jeffreys_third_information_derivative(
-        &self,
-    ) -> Option<&dyn crate::custom_family::JeffreysThirdInformationDerivative> {
-        Some(self)
+    fn jeffreys_information_order(&self) -> usize {
+        3
     }
 
     fn joint_jeffreys_information_matches_observed_hessian(&self) -> bool {
