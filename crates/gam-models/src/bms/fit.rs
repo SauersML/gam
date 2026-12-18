@@ -28,9 +28,10 @@ use crate::fit_orchestration::FitFailure;
 use crate::fit_orchestration::drivers::{
     ExactJointEvaluation, ExactJointRefusal, SpatialFitProvenance,
     build_term_collection_designs_and_freeze_joint, optimize_spatial_length_scale_exact_joint_typed,
-    realized_blocks_rho_domain,
+    realized_blocks_rho_domain, spatial_length_scale_term_indices,
 };
 use crate::inference::predict_io::LatentConditioningSpan;
+use crate::location_scale_engine::build_location_scale_exact_joint_setup;
 use crate::spatial_psi_bridge::{
     CoefficientSpatialPsiBlockTransform, build_block_spatial_psi_derivatives,
     build_block_spatial_psi_derivatives_with_transform,
@@ -626,7 +627,13 @@ impl<'a> FitProblem<'a> {
             .blocks_and_family(&rho, &self.designs, start, self.sigma)
             .map_err(FitFailure::invariant)?;
         let (lower, upper) = realized_blocks_rho_domain(&blocks, self.options, rho.len())?;
-        let setup = joint_setup(self.data, &self.specs[0], &self.specs[1], rho, lower, upper)?;
+        let setup = build_location_scale_exact_joint_setup(
+            self.data,
+            &[&self.specs[0], &self.specs[1]],
+            rho,
+            lower,
+            upper,
+        )?;
         // A learned frailty scale owns one outer coordinate, ln σ, on the domain it derives for
         // itself (#2902, SPEC rule 20), as in the survival marginal-slope family.
         let setup = match self.learned_log_sigma {

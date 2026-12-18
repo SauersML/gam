@@ -4,7 +4,6 @@ use crate::custom_family::{
     ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, FamilyEvaluation,
     FamilyLinearizationState, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix,
 };
-use crate::fit_orchestration::drivers::{ExactJointHyperSetup, spatial_length_scale_term_indices};
 use crate::inference::model::SavedLatentZNormalization;
 use crate::inference::predict_io::FittedLatentScoreMap;
 use crate::marginal_slope_shared::{
@@ -28,9 +27,7 @@ use gam_problem::{
     HyperOperator, InverseLink, StandardLink, WigglePenaltyConfig,
 };
 use gam_solve::pirls::LinearInequalityConstraints;
-use gam_terms::smooth::{
-    SpatialLogKappaCoords, TermCollectionDesign, TermCollectionSpec,
-};
+use gam_terms::smooth::{TermCollectionDesign, TermCollectionSpec};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayViewMut1, s};
 use rayon::iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use serde::{Deserialize, Serialize};
