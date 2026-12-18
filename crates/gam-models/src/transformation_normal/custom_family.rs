@@ -292,19 +292,6 @@ impl CustomFamily for TransformationNormalFamily {
         self.covariate_cone_from_factor(Arc::new(factor))
     }
 
-    fn exact_newton_hessian_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_index: usize,
-        d_beta: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        if block_index != 0 {
-            return Ok(None);
-        }
-        let row = self.row_quantities(single_block_beta(block_states)?)?;
-        self.hessian_derivative(&row, d_beta).map(Some)
-    }
-
     fn exact_newton_joint_hessian(
         &self,
         block_states: &[ParameterBlockState],
@@ -318,7 +305,8 @@ impl CustomFamily for TransformationNormalFamily {
         block_states: &[ParameterBlockState],
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        self.exact_newton_hessian_directional_derivative(block_states, 0, d_beta_flat)
+        let row = self.row_quantities(single_block_beta(block_states)?)?;
+        self.hessian_derivative(&row, d_beta_flat).map(Some)
     }
 
     fn exact_newton_joint_hessiansecond_directional_derivative(

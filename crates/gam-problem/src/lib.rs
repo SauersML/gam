@@ -61,7 +61,6 @@ pub use block_role::BlockRole;
 pub use block_spec::{
     AdditiveBlockJacobian,
     BlockEffectiveJacobian,
-    BlockGeometryDirectionalDerivative,
     BlockWorkingSet,
     CoefficientCoordinate,
     FamilyLinearizationState,

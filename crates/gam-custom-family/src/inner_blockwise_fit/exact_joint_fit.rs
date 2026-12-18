@@ -1062,15 +1062,6 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
             }
             None => None,
         };
-        let working = match at.eval.map(|eval| eval.blockworking_sets).as_deref() {
-            Some([BlockWorkingSet::Diagonal { working_response, working_weights }]) => {
-                Some(WorkingGeometry {
-                    weights: working_weights.clone(),
-                    response: working_response.clone(),
-                })
-            }
-            _ => None,
-        };
         let converged = certified.is_some();
         let (mut kkt_residual, mut terminal_carrying_block) = (None, None);
         let (mut curvature, mut jeffreys) = (None, None);
@@ -1102,7 +1093,6 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
             cone_normalizer: None,
             solved_inner_tol: self.options.inner_tol,
             block_states: at.states,
-            working,
             gradient,
             curvature,
             jeffreys,

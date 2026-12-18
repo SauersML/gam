@@ -597,48 +597,6 @@ impl CustomFamily for SurvivalLocationScaleFamily {
         Ok(pairwise_sum(&values))
     }
 
-    fn exact_newton_hessian_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_idx: usize,
-        d_beta: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let dims = self.joint_block_dims();
-        if block_idx >= dims.len() {
-            return Ok(None);
-        }
-        if d_beta.len() != dims[block_idx] {
-            return Err(SurvivalLocationScaleError::DimensionMismatch {
-                reason: format!(
-                    "block {block_idx} d_beta length mismatch: got {}, expected {}",
-                    d_beta.len(),
-                    dims[block_idx]
-                ),
-            }
-            .into());
-        }
-        let offsets = self.joint_block_offsets();
-        let mut d_beta_flat = Array1::<f64>::zeros(
-            *offsets
-                .last()
-                .expect("joint block offsets always end with the total joint width"),
-        );
-        d_beta_flat
-            .slice_mut(s![offsets[block_idx]..offsets[block_idx + 1]])
-            .assign(d_beta);
-        // The derivative of the plain Hessian that `evaluate` returns, and not of the
-        // rescaled one that the outer curvature takes.
-        let d_joint = self.derivatives(block_states)?.hessian_along(&d_beta_flat)?;
-        Ok(Some(
-            d_joint
-                .slice(s![
-                    offsets[block_idx]..offsets[block_idx + 1],
-                    offsets[block_idx]..offsets[block_idx + 1]
-                ])
-                .to_owned(),
-        ))
-    }
-
     fn exact_newton_joint_hessian(
         &self,
         block_states: &[ParameterBlockState],

@@ -646,10 +646,6 @@ pub struct BlockwiseInnerResult {
     /// looser request; changing accuracy requires correcting the stored mode.
     pub(crate) solved_inner_tol: f64,
     pub block_states: Vec<ParameterBlockState>,
-    /// The rows' weights and responses at `block_states`, where the model is one block of
-    /// diagonal curvature. Several blocks have several row measures, and an exact Newton
-    /// block has none.
-    pub(crate) working: Option<WorkingGeometry>,
     /// `∇F = S_λβ − ∇ℓ − ∇Φ` at `block_states`, before any projection.
     pub(crate) gradient: Array1<f64>,
     /// `Some` for a certified mode.

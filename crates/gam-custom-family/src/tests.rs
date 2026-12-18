@@ -1049,34 +1049,30 @@ impl CustomFamily for OneBlockQuarticExactFamily {
         })
     }
 
-    fn exact_newton_hessian_directional_derivative(
+    fn exact_newton_joint_hessian_directional_derivative(
         &self,
         block_states: &[ParameterBlockState],
-        block_idx: usize,
         direction: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        assert_eq!(block_idx, 0);
         Ok(Some(array![[block_states[0].beta[0] * direction[0]]]))
     }
 
-    fn exact_newton_hessian_second_directional_derivative(
+    fn exact_newton_joint_hessiansecond_directional_derivative(
         &self,
         block_states: &[ParameterBlockState],
-        block_idx: usize,
         u: &Array1<f64>,
         v: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        assert_eq!(block_idx, 0);
         assert_states_finite(block_states, "quartic second directional derivative");
         Ok(Some(array![[self.second_scale * u[0] * v[0]]]))
     }
 }
 
-/// The second derivative that a block gives of its own curvature reaches the outer Hessian through
-/// the default joint hooks. With it the outer Hessian is the derivative of the outer gradient at a
-/// mode that moves with the strength, and a family that reports zero misses that by 0.037.
+/// The second derivative that a family gives of its curvature reaches the outer Hessian. With it the
+/// outer Hessian is the derivative of the outer gradient at a mode that moves with the strength, and
+/// a family that reports zero misses that by 0.037.
 #[test]
-pub(crate) fn generic_single_block_fallback_includes_nonzero_d2h_drift() {
+pub(crate) fn the_second_drift_of_the_curvature_reaches_the_outer_hessian() {
     let evaluate = |second_scale: f64, rho: f64, mode: EvalMode| {
         evaluate_custom_family_joint_hyper(
             &OneBlockQuarticExactFamily { second_scale },
@@ -1146,17 +1142,6 @@ impl CustomFamily for OneBlockGaussianFamily {
                 working_weights: Array1::ones(self.y.len()),
             }],
         })
-    }
-
-    fn diagonalworking_weights_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_idx: usize,
-        d_eta: &Array1<f64>,
-    ) -> Result<Option<Array1<f64>>, String> {
-        assert_eq!(block_idx, 0);
-        assert_states_finite(block_states, "Gaussian diagonal weight drift");
-        Ok(Some(Array1::zeros(d_eta.len())))
     }
 }
 
@@ -1812,14 +1797,15 @@ impl CustomFamily for MovingCompletionFamily {
         true
     }
 
-    fn diagonalworking_weights_directional_derivative(
+    fn exact_newton_joint_hessian_directional_derivative(
         &self,
         block_states: &[ParameterBlockState],
-        block_idx: usize,
-        d_eta: &Array1<f64>,
-    ) -> Result<Option<Array1<f64>>, String> {
-        assert_eq!(block_idx, 0);
-        Ok(Some((&block_states[0].eta * d_eta) * 2.0))
+        direction: &Array1<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        assert_joint_direction(block_states, direction, "moving completion Hessian drift");
+        let design = Self::design();
+        let weights = &block_states[0].eta * &design.dot(direction) * 2.0;
+        Ok(Some(design.t().dot(&(&design * &weights.insert_axis(ndarray::Axis(1))))))
     }
 
     fn exact_newton_joint_hessiansecond_directional_derivative(
