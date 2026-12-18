@@ -427,11 +427,9 @@ fn curvature_along(
     if let Some(jeffreys) = &curvature.jeffreys {
         precision += jeffreys;
     }
-    let beta = flatten_state_betas(&mode.block_states, specs);
-    let joint = joint.map(|joint| joint.at(beta.view()));
     let ranges = block_param_ranges(specs);
     let penalties = mode.penalties.s_lambdas();
-    add_joint_penalty_to_matrix(&mut precision, &ranges, penalties, joint.as_deref());
+    add_joint_penalty_to_matrix(&mut precision, &ranges, penalties, joint);
     Ok(precision.dot(way))
 }
 

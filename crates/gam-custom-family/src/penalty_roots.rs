@@ -45,9 +45,7 @@ pub struct BlockPenaltyRoots {
     s_lambdas: Vec<Array2<f64>>,
     /// A direction held at a place. It has no strength to choose, so it is not one of `terms`.
     held: Option<gam_problem::HeldDirection>,
-    /// The volume along one direction, which has no strength either.
-    volume: Option<gam_problem::VolumeAlong>,
-    /// Whether anything reads the concatenated coefficients: a joint-bundle term, `held` or `volume`.
+    /// Whether anything reads the concatenated coefficients: a joint-bundle term or `held`.
     has_joint: bool,
 }
 
@@ -92,14 +90,11 @@ impl BlockPenaltyRoots {
             }
         }
         let held = joint.and_then(|bundle| bundle.held().cloned());
-        let volume = joint.and_then(|bundle| bundle.volume().cloned());
-        let has_joint =
-            held.is_some() || volume.is_some() || terms.iter().any(|term| term.block.is_none());
+        let has_joint = held.is_some() || terms.iter().any(|term| term.block.is_none());
         Ok(Self {
             terms,
             s_lambdas,
             held,
-            volume,
             has_joint,
         })
     }
@@ -117,17 +112,16 @@ impl BlockPenaltyRoots {
     }
 
     /// `E` with `EᵀE` the Hessian of [`Self::value`] times `scale`, over the coefficients of all
-    /// blocks at `ranges`: a row `√(scale·λ)·r` for each row `r` of each root, and one for `held`,
-    /// the direction the bundle holds at the coefficients in question.
+    /// blocks at `ranges`: a row `√(scale·λ)·r` for each row `r` of each root, and a held
+    /// direction's own.
     pub(crate) fn stacked_root(
         &self,
         ranges: &[(usize, usize)],
         total: usize,
         scale: f64,
-        held: Option<&gam_problem::HeldDirection>,
     ) -> Array2<f64> {
         let rows = self.terms.iter().map(|term| term.root.nrows()).sum::<usize>();
-        let mut stacked = Array2::<f64>::zeros((rows + usize::from(held.is_some()), total));
+        let mut stacked = Array2::<f64>::zeros((rows + usize::from(self.held.is_some()), total));
         let mut row = 0;
         for term in &self.terms {
             let start = term.block.map_or(0, |block| ranges[block].0);
@@ -138,23 +132,18 @@ impl BlockPenaltyRoots {
                 .assign(&(term.root.as_ref() * (scale * term.lambda).sqrt()));
             row = end;
         }
-        if let Some(held) = held {
+        if let Some(held) = &self.held {
             stacked.row_mut(row).assign(&(&held.direction * (scale * held.strength).sqrt()));
         }
         stacked
     }
 
     /// The whole penalty as one least-squares term over the coefficients of all blocks at
-    /// `ranges`, with `held` as in [`Self::stacked_root`].
-    pub(crate) fn rows(
-        &self,
-        ranges: &[(usize, usize)],
-        total: usize,
-        held: Option<&gam_problem::HeldDirection>,
-    ) -> PenaltyRows {
-        let root = self.stacked_root(ranges, total, 1.0, held);
+    /// `ranges`.
+    pub(crate) fn rows(&self, ranges: &[(usize, usize)], total: usize) -> PenaltyRows {
+        let root = self.stacked_root(ranges, total, 1.0);
         let mut place = Array1::zeros(root.nrows());
-        if let Some(held) = held {
+        if let Some(held) = &self.held {
             place[root.nrows() - 1] = held.place * held.strength.sqrt();
         }
         PenaltyRows { root, place }
@@ -247,17 +236,11 @@ impl BlockPenaltyRoots {
         let terms = self.terms.iter().map(|term| term.root.ncols() + term.root.nrows() + 2);
         // One row, with the place as one more summand.
         let held = self.held.iter().map(|held| held.direction.len() + 4);
-        // The size, its logarithm and the power.
-        let volume = self.volume.iter().map(|volume| volume.direction.len() + 4);
-        terms.chain(held).chain(volume).max().unwrap_or(0)
-            + self.terms.len()
-            + usize::from(self.held.is_some())
-            + usize::from(self.volume.is_some())
+        terms.chain(held).max().unwrap_or(0) + self.terms.len() + usize::from(self.held.is_some())
     }
 
-    /// `½Σ_k λ_k‖R_kβ‖²` over every term, a held direction's `½τ(vᵀβ − c)²` and a volume's
-    /// `−m·ln vᵀβ`, with the accumulation that bounds the rounding. It is infinite where a volume has
-    /// no size.
+    /// `½Σ_k λ_k‖R_kβ‖²` over every term, and a held direction's `½τ(vᵀβ − c)²`, with the
+    /// accumulation that bounds the rounding.
     ///
     /// Error model (Higham, *ASNA* 2nd ed., §3.1 and 3.5), for the roots as given.
     /// Forming `y = R_kβ` by `q`-term dot products leaves `|ŷ_i − y_i| ≤ γ_q·m_i`
@@ -291,14 +274,6 @@ impl BlockPenaltyRoots {
         for term_value in terms.chain(held) {
             value += term_value.value;
             magnitude += term_value.magnitude;
-        }
-        if let Some(volume) = &self.volume {
-            let share = volume.value(joint.view());
-            let summed: f64 =
-                volume.direction.iter().zip(&joint).map(|(v, beta)| (v * beta).abs()).sum();
-            value += share;
-            // The logarithm carries the relative rounding of the size.
-            magnitude += share.abs() + volume.power * summed / volume.size(joint.view());
         }
         PenaltyValue {
             value,
