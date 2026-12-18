@@ -5,8 +5,36 @@ use crate::custom_family::{
     CustomFamily, CustomFamilyBlockPsiDerivative, ParameterBlockSpec, ParameterBlockState,
     build_embedded_dense_psi_operator,
 };
+use crate::bms::LatentMeasureKind;
+use crate::inference::model::SavedLatentZNormalization;
+use crate::inference::predict_io::BernoulliMarginalSlopePredictor;
 use crate::latent_anchor::AnchorGridOwned;
+use gam_problem::{InverseLink, StandardLink};
 use ndarray::{Array1, Array2};
+
+/// The marginal-slope predictor of a standard normal score with the coefficient `q` in the marginal
+/// index, `b` in the slope and nothing else. A test states what it changes.
+pub(crate) fn rigid_predictor(q: f64, b: f64) -> BernoulliMarginalSlopePredictor {
+    BernoulliMarginalSlopePredictor {
+        beta_marginal: Array1::from_elem(1, q),
+        beta_slope: Array1::from_elem(1, b),
+        beta_score_warp: None,
+        beta_link_dev: None,
+        beta_residual: None,
+        base_link: InverseLink::Standard(StandardLink::Probit),
+        z_column: "z".to_string(),
+        latent_z_normalization: SavedLatentZNormalization { mean: 0.0, sd: 1.0 },
+        latent_z_conditional_calibration: None,
+        latent_measure: LatentMeasureKind::StandardNormal,
+        prepared_law: Default::default(),
+        baseline_marginal: 0.0,
+        baseline_slope: 0.0,
+        score_warp_runtime: None,
+        link_deviation_runtime: None,
+        residual_repair: None,
+        gaussian_frailty_sd: None,
+    }
+}
 
 /// `at`, with its coordinate `axis` moved by `step`.
 pub(crate) fn moved(at: &Array1<f64>, axis: usize, step: f64) -> Array1<f64> {
