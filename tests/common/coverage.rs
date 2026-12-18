@@ -2,11 +2,10 @@
 //! claim. Too many hits fail as well as too few.
 
 use gam::test_support::calibration::{CalibrationRng, audit_coverage};
+pub(crate) use gam::test_support::calibration::COVERAGE_NOMINAL_LEVELS as LEVELS;
 use gam::test_support::rng::Distributions;
 use std::f64::consts::TAU;
 use std::ops::Range;
-
-pub(crate) const LEVELS: [f64; 3] = [0.80, 0.90, 0.95];
 
 /// An interval and the probability it claims to hold.
 #[derive(Clone, Copy, Debug)]

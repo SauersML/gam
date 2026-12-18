@@ -1533,16 +1533,6 @@ fn the_contracted_trace_hessian_and_its_drifts_are_derivatives_979_2894() {
     }
 }
 
-// ── #2352 ports: slope block-jacobian production contract ────────────────
-//
-// Moved from `tests/survival/misc/frailty_scale_audit_plumbing.rs` and
-// `tests/survival/survival/survival_marginal_slope_jacobian_hyperbolic_correction.rs`
-// when `SlopeBlockJacobian` construction went crate-internal (layout +
-// covariance record; probit scale read from the linearization state). The
-// old root-tree contract "Err when family_scalars is None at nonzero β" was
-// deliberately replaced by origin-linearization (q ≡ 0) for the pre-fit
-// structural audit, so the ports assert the CURRENT contract.
-
 /// Clamped degree-3 knot vector with no internal knots: `len = 8` gives
 /// `len - bs_degree - 1 - 1 = 3` monotone I-spline columns, the minimal valid
 /// degree-3 wiggle.
