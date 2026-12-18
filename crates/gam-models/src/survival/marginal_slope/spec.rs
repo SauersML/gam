@@ -144,8 +144,6 @@ pub struct SurvivalMarginalSlopeFitResult {
     /// basis by re-estimating quantile knots.
     pub slope_time_basis: Option<crate::survival::location_scale::SurvivalCovariateTimeBasis>,
     pub baseline_slope: f64,
-    pub baseline_offset_residuals: OffsetChannelResiduals,
-    pub baseline_offset_curvatures: OffsetChannelCurvatures,
     /// The fitted marginal survival index `q̂(t_i, a_i)` at every training
     /// row's exit time (gam#2923). Under the family's defining identity this
     /// is the probit of the row's marginal survival at exit — on the
@@ -220,7 +218,6 @@ pub struct SurvivalMarginalSlopeFitResult {
     /// gam#2766 gate escalated. Fit state prediction must replay, for the same
     /// reason [`Self::latent_measure`] is; `None` for a single score.
     pub joint_latent_law: Option<SurvivalJointLatentLaw>,
-    pub time_block_penalties_len: usize,
     pub time_wiggle_knots: Option<Array1<f64>>,
     pub time_wiggle_degree: Option<usize>,
     pub time_wiggle_ncols: usize,
