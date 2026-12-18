@@ -2954,11 +2954,10 @@ impl WorkingModelSurvival {
     ) -> Result<(f64, Array1<f64>, Option<Array2<f64>>, f64), EstimationError> {
         use gam_problem::PseudoLogdetMode;
         use gam_solve::estimate::reml::assembly::InnerAssembly;
+        use gam_solve::estimate::reml::penalty_logdet::PenaltyPseudologdet;
         use gam_solve::estimate::reml::reml_outer_engine::{
             ConeNormalizerInput, DenseSpectralOperator, DispersionHandling, HessianFactorization,
-        };
-        use gam_solve::estimate::reml::reparameterized_inner::{
-            RawInnerReparamContext, assemble_reparameterized_inner,
+            InnerSolution,
         };
         use gam_terms::construction::{
             PenaltyFrame, canonicalize_penalty_specs, stable_reparameterization,
@@ -2995,18 +2994,6 @@ impl WorkingModelSurvival {
         let lambdas: Vec<f64> = rho.iter().map(|&r| r.exp()).collect();
 
         let h_dense = state.hessian.to_dense();
-
-        // The joint normalizer `log|Σ_k λ_k S_k|₊` is taken of the blocks together, because
-        // their coefficient ranges may overlap (#2331).
-        let s_k_embedded: Vec<Array2<f64>> = active_penalty_blocks
-            .iter()
-            .map(|b| {
-                let mut s = Array2::<f64>::zeros((p, p));
-                let (rs, re) = (b.range.start, b.range.end);
-                s.slice_mut(ndarray::s![rs..re, rs..re]).assign(&b.matrix);
-                s
-            })
-            .collect();
 
         // Wood's (2011) stable reparameterization, an orthogonal `Q_s` from the same
         // penalties (#2331). Only a block of numerical rank zero is dropped from it; the
@@ -3048,21 +3035,16 @@ impl WorkingModelSurvival {
         )
         .map_err(|e| EstimationError::InvalidInput(e.to_string()))?;
 
-        // The inner solution in the frame of `Q_s`. The derivative provider works at the raw
-        // `β̂`, and the helper conjugates what it returns.
-        let provider = SurvivalDerivProvider::new(self.clone(), beta.clone());
-        let ctx = RawInnerReparamContext {
-            hessian: &h_dense,
-            beta,
-            penalties_embedded: &s_k_embedded,
-            lambdas: &lambdas,
-        };
-        let reparam_inner = assemble_reparameterized_inner(
-            &ctx,
-            Some(std::sync::Arc::new(provider)),
-            &reparam,
-        )
-        .map_err(EstimationError::InvalidInput)?;
+        // The inner solution in the frame of `Q_s`. That is orthogonal, so no determinant and no
+        // trace changes, and that of the penalties is taken where they are.
+        let qs = &reparam.qs;
+        let turned_hessian = qs.t().dot(&h_dense).dot(qs);
+        let turned_beta = qs.t().dot(beta);
+        // `log|Σ_k λ_k S_k|₊` is of the blocks together, because their coefficients may overlap
+        // (#2331).
+        let penalty_logdet = PenaltyPseudologdet::from_penalties(&canonical_penalties, &lambdas, p)
+            .map_err(EstimationError::InvalidInput)?
+            .log_strength_derivatives(&canonical_penalties, &lambdas);
 
         // The mode moves only along the monotonicity face as ρ changes, so the gradient
         // differentiates along the same face, or it is not the derivative of the value where
@@ -3082,7 +3064,7 @@ impl WorkingModelSurvival {
                 })?;
                 (rows.nrows() > 0).then(|| {
                     std::sync::Arc::new(gam_solve::model_types::ActiveLinearConstraintBlock {
-                        a: rows.dot(&reparam_inner.qs),
+                        a: rows.dot(qs),
                         sources: None,
                     })
                 })
@@ -3098,13 +3080,13 @@ impl WorkingModelSurvival {
                 // `Q_s` it has the rounding of `Q_s` for one, which the term would take for a row
                 // off its bound, whose multiplier it does not read. So the bounds are set there to
                 // the slack the mode has here.
-                let rows = inequalities.a.dot(&reparam_inner.qs);
+                let rows = inequalities.a.dot(qs);
                 let slack = inequalities.a.dot(beta) - &inequalities.b;
-                let bounds = rows.dot(&reparam_inner.beta_transformed) - slack;
+                let bounds = rows.dot(&turned_beta) - slack;
                 std::sync::Arc::new(ConeNormalizerInput {
                     rows,
                     bounds,
-                    gradient: reparam_inner.qs.t().dot(&state.gradient),
+                    gradient: qs.t().dot(&state.gradient),
                     constraint_motion: None,
                     profiled_scale: None,
                 })
@@ -3122,7 +3104,7 @@ impl WorkingModelSurvival {
         // of the problem: another λ adds curvature. So the search is told to step away, where
         // `InvalidInput` would end the fit (#2531).
         let hop = DenseSpectralOperator::from_symmetric_with_mode(
-            &reparam_inner.hessian_transformed,
+            &turned_hessian,
             hessian_logdet_mode,
         )
         .map_err(|reason| EstimationError::TrialPointRefused {
@@ -3133,7 +3115,7 @@ impl WorkingModelSurvival {
         // A large smoothing strength grades H' by orders of magnitude; the
         // eigensolver's normwise error then moves `log|H'|` by up to 1e-7 at a
         // fixed mode, which the LLT's componentwise error does not (#1561).
-        .with_cholesky_logdet(&reparam_inner.hessian_transformed);
+        .with_cholesky_logdet(&turned_hessian);
         let logdet_forward_error = hop.logdet_forward_error();
 
         let penalty_coords = reparam
@@ -3142,40 +3124,32 @@ impl WorkingModelSurvival {
             .map(|cp| cp.to_penalty_coordinate())
             .collect::<Vec<_>>();
 
-        let mut result = InnerAssembly {
-            cone_normalizer,
-            log_likelihood: state.log_likelihood,
-            // The full `βᵀSβ` in both contracts, and the same in either frame (#2301).
-            penalty_quadratic: state.penalty_term,
-            beta: reparam_inner.beta_transformed,
-            n_observations: self.nrows(),
-            hessian_op: std::sync::Arc::new(hop),
-            // The survival lane prices its logdet on the operator its inner
-            // solve converged against (#2612).
-            mode_response_op: None,
-            penalty_coords,
-            penalty_logdet: reparam_inner.penalty_logdet,
-            dispersion: DispersionHandling::Fixed {
-                phi: 1.0,
-                include_logdet_h: true,
-                include_logdet_s: true,
-            },
-            rho_curvature_scale: 1.0,
-            hessian_logdet_correction: 0.0,
-            penalty_subspace_trace: None,
-            free_curvature: None,
-            deriv_provider: reparam_inner.deriv_provider,
-            firth: None,
-            nullspace_dim: None,
-            ext_coords: Vec::new(),
-            ext_coord_pair_fn: None,
-            rho_ext_pair_fn: None,
-            fixed_drift_deriv: None,
-            contracted_psi_second_order: None,
-            // The mode is certified above, so the envelope has no residual term.
-            kkt_residual: None,
+        let solution = InnerSolution {
+            deriv_provider: std::sync::Arc::new(SurvivalDerivProvider {
+                model: self.clone(),
+                beta: beta.clone(),
+                frame: qs.clone(),
+            }),
             active_constraints,
-        }
+            // The mode is certified above, so the envelope has no residual term. The determinant is
+            // priced on the operator the inner solve converged against (#2612).
+            ..InnerSolution::new(
+                state.log_likelihood,
+                // The full `βᵀSβ` in both contracts, and the same in either frame (#2301).
+                state.penalty_term,
+                turned_beta,
+                self.nrows(),
+                std::sync::Arc::new(hop),
+                penalty_coords,
+                penalty_logdet,
+                DispersionHandling::Fixed {
+                    phi: 1.0,
+                    include_logdet_h: true,
+                    include_logdet_s: true,
+                },
+            )
+        };
+        let mut result = InnerAssembly { solution, cone: cone_normalizer }
         .evaluate(
             rho.as_slice().expect("rho must be contiguous"),
             mode,
@@ -3216,14 +3190,27 @@ impl WorkingModelSurvival {
 
 /// [`WorkingModelSurvival::hessian_drift`] at the inner mode, for the unified
 /// REML/LAML evaluator.
-pub(crate) struct SurvivalDerivProvider {
+struct SurvivalDerivProvider {
     model: WorkingModelSurvival,
     beta: Array1<f64>,
+    /// The orthogonal `Q` of the frame the evaluator works in: `D_βH′[v′] = Qᵀ D_βH[Qv′] Q`.
+    frame: Array2<f64>,
 }
 
 impl SurvivalDerivProvider {
-    pub(crate) fn new(model: WorkingModelSurvival, beta: Array1<f64>) -> Self {
-        Self { model, beta }
+    /// Every matrix as a drift in the frame of the evaluator, or the first refusal.
+    fn in_frame(
+        &self,
+        matrices: impl Iterator<Item = Result<Array2<f64>, EstimationError>>,
+    ) -> Result<Vec<Option<gam_problem::DriftDerivResult>>, String> {
+        let turned = |matrix: Array2<f64>| {
+            let matrix = self.frame.t().dot(&matrix).dot(&self.frame);
+            Some(gam_problem::DriftDerivResult::Dense(matrix))
+        };
+        matrices
+            .map(|matrix| matrix.map(turned))
+            .collect::<Result<_, _>>()
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -3239,9 +3226,9 @@ impl gam_solve::estimate::reml::reml_outer_engine::HessianDerivativeProvider
         responses: &[Array1<f64>],
     ) -> Result<Vec<Option<gam_problem::DriftDerivResult>>, String> {
         let drift = |response: &Array1<f64>| {
-            self.model.hessian_drift(&self.beta, &-response, None)
+            self.model.hessian_drift(&self.beta, &-self.frame.dot(response), None)
         };
-        as_drifts(responses.iter().map(drift))
+        self.in_frame(responses.iter().map(drift))
     }
 
     /// `D_βH[u_kl]` plus `D²_βH[−v_l, −v_k] = D²_βH[v_k, v_l]`, the same two terms the joint
@@ -3250,21 +3237,12 @@ impl gam_solve::estimate::reml::reml_outer_engine::HessianDerivativeProvider
         &self,
         pairs: &[gam_solve::estimate::reml::reml_outer_engine::PairResponse],
     ) -> Result<Vec<Option<gam_problem::DriftDerivResult>>, String> {
-        as_drifts(pairs.iter().map(|(v_k, v_l, u_kl)| {
-            let along_both = self.model.hessian_drift(&self.beta, v_k, Some(v_l))?;
-            Ok(self.model.hessian_drift(&self.beta, u_kl, None)? + &along_both)
+        self.in_frame(pairs.iter().map(|(v_k, v_l, u_kl)| {
+            let [v_k, v_l, u_kl] = [v_k, v_l, u_kl].map(|response| self.frame.dot(response));
+            let along_both = self.model.hessian_drift(&self.beta, &v_k, Some(&v_l))?;
+            Ok(self.model.hessian_drift(&self.beta, &u_kl, None)? + &along_both)
         }))
     }
-}
-
-/// Every matrix as a drift, or the first refusal.
-fn as_drifts(
-    matrices: impl Iterator<Item = Result<Array2<f64>, EstimationError>>,
-) -> Result<Vec<Option<gam_problem::DriftDerivResult>>, String> {
-    matrices
-        .map(|matrix| matrix.map(|matrix| Some(gam_problem::DriftDerivResult::Dense(matrix))))
-        .collect::<Result<_, _>>()
-        .map_err(|error| error.to_string())
 }
 
 #[derive(Debug, Clone)]
@@ -4316,19 +4294,22 @@ mod tests {
         }
     }
 
-    /// The survival LAML ρ-Hessian is the derivative of its ρ-gradient: central
-    /// differences of the analytic gradient, each side at its own certified
-    /// inner mode, on the delayed-entry fixture with one penalty per
-    /// coefficient so the mixed ρ-drift is exercised (#2912).
+    /// The ρ-gradient of the survival criterion is the derivative of its value, and the ρ-Hessian
+    /// that of the gradient (#2912): central differences with the mode solved again on each side.
+    /// The penalties overlap (#2331), and the first has axes across the coefficients, so the frame
+    /// the criterion is evaluated in is a rotation.
     #[test]
-    fn survival_laml_rho_hessian_matches_central_difference_of_rho_gradient_2912() {
-        let ridge = |range: std::ops::Range<usize>| PenaltyBlock {
-            matrix: array![[1.0_f64]],
+    fn survival_laml_rho_derivatives_match_central_differences_2912() {
+        let penalty = |matrix: Array2<f64>, range: std::ops::Range<usize>| PenaltyBlock {
+            matrix,
             lambda: 1.0,
             range,
             nullspace_dim: 0,
         };
-        let model = delayed_entry_model(PenaltyBlocks::new(vec![ridge(0..1), ridge(1..2)]));
+        let model = delayed_entry_model(PenaltyBlocks::new(vec![
+            penalty(array![[1.0, 0.6], [0.6, 1.5]], 0..2),
+            penalty(array![[1.0]], 1..2),
+        ]));
         let options = gam_solve::pirls::WorkingModelPirlsOptions {
             max_iterations: 400,
             convergence_tolerance: crate::survival::SURVIVAL_LAML_STATIONARITY_RELATIVE_TOL,
@@ -4361,7 +4342,7 @@ mod tests {
                 .expect("survival LAML")
         };
         let rho = array![0.3_f64, -0.4];
-        let (_, _, hessian, _) = laml(&rho, gam_problem::EvalMode::ValueGradientHessian);
+        let (_, gradient, hessian, _) = laml(&rho, gam_problem::EvalMode::ValueGradientHessian);
         let hessian = hessian.expect("the rho-Hessian was requested");
         assert!(
             hessian.iter().any(|value| value.abs() > 1e-3),
@@ -4373,8 +4354,10 @@ mod tests {
             let mut minus = rho.clone();
             plus[j] += h;
             minus[j] -= h;
-            let (_, gradient_plus, _, _) = laml(&plus, gam_problem::EvalMode::ValueAndGradient);
-            let (_, gradient_minus, _, _) = laml(&minus, gam_problem::EvalMode::ValueAndGradient);
+            let [(above, gradient_plus, ..), (below, gradient_minus, ..)] =
+                [plus, minus].map(|rho| laml(&rho, gam_problem::EvalMode::ValueAndGradient));
+            let slope = (above - below) / (2.0 * h);
+            assert!((gradient[j] - slope).abs() <= 1e-6, "{} and not {slope}", gradient[j]);
             let fd = (gradient_plus - gradient_minus) / (2.0 * h);
             for k in 0..rho.len() {
                 assert!(

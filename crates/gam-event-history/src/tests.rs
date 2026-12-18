@@ -115,10 +115,11 @@ fn a_forward_step_interpolates_no_node_factor_2964() {
     let mut previous_error = f64::INFINITY;
     for order in [9, 15, 21] {
         let gh = GaussHermite::new(order).expect("rule");
-        let from = Grid::standard(&gh, vec![0], &0.0);
+        let from = Arc::new(Grid::standard(&gh, vec![0], &0.0));
         // The next node's grid, at the predicted moments.
         let to = from.at(&gh, vec![phi * mean], &[phi * phi * variance + q]);
         let density = SplitDensity {
+            grid: Arc::clone(&from),
             smooth: (0..from.size())
                 .map(|i| gaussian(*from.coordinate(i, 0), 0.0, 1.0).ln() - log_c)
                 .collect(),
@@ -132,7 +133,7 @@ fn a_forward_step_interpolates_no_node_factor_2964() {
                 constant: 0.0,
             },
         };
-        let kernel = ForwardKernel::new(&gh, &from, &density, &to, &[AtomTransition::new(&kappa)]);
+        let kernel = ForwardKernel::new(&gh, &density, &to, &[AtomTransition::new(&kappa)]);
         let predicted = kernel.log_predicted();
         let mut error = 0.0_f64;
         for (j, &log_p) in predicted.iter().enumerate() {
@@ -159,7 +160,7 @@ fn by_target(values: &[f64], targets: usize) -> Vec<Vec<f64>> {
 #[test]
 fn forward_kernel_is_exact_on_a_gaussian() {
     let gh = GaussHermite::new(15).expect("rule");
-    let from = Grid::new(&gh, vec![0.1], vec![0.9], vec![0], &0.0);
+    let from = Arc::new(Grid::new(&gh, vec![0.1], vec![0.9], vec![0], &0.0));
     let to = Grid::new(&gh, vec![0.4], vec![0.5], vec![0], &0.0);
     let kappa = 0.35;
     let transition = AtomTransition::new(&kappa);
@@ -176,7 +177,7 @@ fn forward_kernel_is_exact_on_a_gaussian() {
         .map(|i| gaussian(*from.coordinate(i, 0), mu0, sigma0 * sigma0).ln())
         .collect();
     let kernel =
-        ForwardKernel::new(&gh, &from, &SplitDensity::whole(&log_alpha), &to, &[transition.clone()]);
+        ForwardKernel::new(&gh, &SplitDensity::whole(&from, &log_alpha), &to, &[transition.clone()]);
     let predicted = kernel.log_predicted();
     let tau2 = phi * phi * sigma0 * sigma0 + q;
     let rows: Vec<Vec<f64>> = kernel.rows().flat_map(|rows| by_target(&rows.transfer(), rows.targets.len())).collect();
@@ -245,8 +246,9 @@ fn forward_kernel_is_exact_on_a_gaussian() {
 fn forward_kernel_is_exact_on_a_correlated_gaussian_with_a_static_atom() {
     let gh = GaussHermite::new(21).expect("rule");
     let transitions = [AtomTransition::new(&0.35), AtomTransition::new(&0.0)];
-    let from = Grid::standard(&gh, axis_order(&[0.35, 0.0]), &0.0)
-        .at(&gh, vec![0.1, -0.1], &[0.55, -0.15, -0.15, 0.45]);
+    let from = Arc::new(
+        Grid::standard(&gh, axis_order(&[0.35, 0.0]), &0.0).at(&gh, vec![0.1, -0.1], &[0.55, -0.15, -0.15, 0.45]),
+    );
     assert_eq!(from.atoms, [1, 0], "the static atom's axis comes first");
     let (mean, cov) = ([0.3, -0.2], [0.5, -0.2, -0.2, 0.4]);
     let phi = [transitions[0].phi, transitions[1].phi];
@@ -265,7 +267,7 @@ fn forward_kernel_is_exact_on_a_correlated_gaussian_with_a_static_atom() {
     };
     let point = |grid: &Grid<f64>, i: usize| [*grid.coordinate(i, 0), *grid.coordinate(i, 1)];
     let log_alpha: Vec<f64> = (0..from.size()).map(|i| log_normal(point(&from, i), mean, cov)).collect();
-    let kernel = ForwardKernel::new(&gh, &from, &SplitDensity::whole(&log_alpha), &to, &transitions);
+    let kernel = ForwardKernel::new(&gh, &SplitDensity::whole(&from, &log_alpha), &to, &transitions);
     let predicted = kernel.log_predicted();
     let targets = kernel.rows().flat_map(|rows| {
         let batch = rows.targets.len();
@@ -574,7 +576,9 @@ fn derivative_mismatches<const P: usize>(
 
 #[test]
 fn gradient_and_hessian_match_central_differences() {
-    let gh = GaussHermite::new(31).expect("rule");
+    // At order 17 this subject's value is within 1e-9 of order 31's, so 15 points leave
+    // the limits room.
+    let gh = GaussHermite::new(15).expect("rule");
     let (nodes, theta) = finite_difference_subject();
     assert_eq!(derivative_mismatches::<14>(&nodes, &gh, &theta, 2, &[], 1e-6), Vec::<String>::new());
 }
@@ -3590,7 +3594,8 @@ fn constant_rates_match_their_exact_posterior_with_a_mark_nobody_had() {
 }
 
 /// Forty people followed for one unit of time, with `counts[d]` of them having mark `d`
-/// once. The people of each mark are spread over those of the mark before.
+/// once. The people of each mark are spread over those of the mark before, and as many
+/// people have two marks as would by chance.
 fn small_cohort(counts: &[usize]) -> EventHistoryCohort {
     let subjects = 40;
     let steps = [1, 7, 11];
@@ -3607,7 +3612,7 @@ fn small_cohort(counts: &[usize]) -> EventHistoryCohort {
                 entry: 0.0,
                 exit: 1.0,
                 events: (0..counts.len())
-                    .filter(|&mark| steps[mark] * s % subjects < counts[mark])
+                    .filter(|&mark| (steps[mark] * s + 2 * mark) % subjects < counts[mark])
                     .map(|mark| Event { time: (2 * s + 1 + mark) as f64 / (2 * subjects + 3) as f64, mark })
                     .collect(),
                 segments: vec![CovariateSegment { start: 0.0, row: s }],

@@ -7,12 +7,14 @@ from `gamfit.errors.GamfitError`, and there are five kinds:
 | --- | --- | --- |
 | `FormulaError` | The formula, an option or a column name is wrong. | Fix the call. |
 | `DataError` | The data cannot support the model: missing values, separation, too few rows. | Fix the data or simplify the model. |
-| `ConvergenceError` | The fit did not converge. No model is returned. | Simplify the model; see below. |
+| `ConvergenceError` | The fit did not converge, and no model is returned; or a later computation on the model did not finish. | Simplify the model; see below. |
 | `NotFittedError` | A scikit-learn estimator was used before `fit`. | Call `fit` first. |
 | `InternalError` | A bug in gamfit. | [Report it](https://github.com/SauersML/gam/issues), please. |
 
 `FormulaError` and `DataError` are also `ValueError`, and `ConvergenceError` is also
-a `RuntimeError`.
+a `RuntimeError`. Predictions, draws, residuals, reports and every other call on a
+fitted model raise the same classes: rows that lack a column are a `DataError`, and
+an option the model has no answer for is a `FormulaError`.
 
 ```python
 import gamfit

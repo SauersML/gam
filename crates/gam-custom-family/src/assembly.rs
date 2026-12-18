@@ -2,6 +2,8 @@
 //! penalties and the constraint rows of a block move with the hyperparameters.
 
 use super::*;
+use gam_solve::estimate::reml::assembly::InnerAssembly;
+use gam_solve::estimate::reml::reml_outer_engine::InnerSolution;
 
 /// The unified REML/LAML assembly of an inner mode, and the smoothing coordinates its
 /// penalties answer to: the blocks' own, then one per joint penalty (gam#1587).
@@ -20,7 +22,7 @@ fn inner_assembly<'dp>(
     options: &BlockwiseFitOptions,
     deriv_provider: Arc<dyn HessianDerivativeProvider + 'dp>,
     ext_bundle: Option<ExtCoordBundle>,
-) -> Result<(gam_solve::estimate::reml::assembly::InnerAssembly<'dp>, Vec<f64>), CustomFamilyError> {
+) -> Result<(InnerAssembly<'dp>, Vec<f64>), CustomFamilyError> {
     use gam_problem::PenaltyCoordinate;
 
     // The solve's objective, the criterion's ρ-gradient and its `log|S|₊` all read one set of
@@ -53,32 +55,15 @@ fn inner_assembly<'dp>(
 
     // `gam-solve` states the pair callbacks over rendered errors (gam#2689).
     let rendered = |pair: PsiPairFn| {
-        Box::new(move |i: usize, j: usize| pair(i, j).map_err(|error| error.to_string()))
-            as Box<dyn Fn(usize, usize) -> Result<HyperCoordPair, String> + Send + Sync>
+        Arc::new(move |i: usize, j: usize| pair(i, j).map_err(|error| error.to_string()))
+            as gam_problem::HyperCoordPairFn
     };
     let psi = ext_bundle.unwrap_or_default();
-    let assembly = gam_solve::estimate::reml::assembly::InnerAssembly {
-        log_likelihood: inner.log_likelihood,
-        // `β̂ᵀSβ̂`; the inner result carries half of it.
-        penalty_quadratic: 2.0 * inner.penalty_value,
-        beta: beta.clone(),
-        n_observations: inner.block_states.first().map_or(0, |state| state.eta.len()),
-        hessian_op,
-        mode_response_op: None,
-        penalty_coords,
-        penalty_logdet,
-        dispersion: DispersionHandling::Fixed {
-            phi: 1.0,
-            include_logdet_h: true,
-            include_logdet_s: true,
-        },
+    let solution = InnerSolution {
         rho_curvature_scale,
         hessian_logdet_correction,
         penalty_subspace_trace,
-        free_curvature: None,
-        deriv_provider: Some(deriv_provider),
-        firth: None,
-        nullspace_dim: None,
+        deriv_provider,
         ext_coords: psi.coords,
         ext_coord_pair_fn: psi.ext_ext_fn.map(rendered),
         rho_ext_pair_fn: psi.rho_ext_fn.map(rendered),
@@ -86,8 +71,23 @@ fn inner_assembly<'dp>(
         contracted_psi_second_order: psi.contracted_psi_fn,
         kkt_residual: inner.kkt_residual.clone(),
         active_constraints: inner.active_constraints.clone(),
-        cone_normalizer: inner.cone_normalizer.clone(),
+        ..InnerSolution::new(
+            inner.log_likelihood,
+            // `β̂ᵀSβ̂`; the inner result carries half of it.
+            2.0 * inner.penalty_value,
+            beta.clone(),
+            inner.block_states.first().map_or(0, |state| state.eta.len()),
+            hessian_op,
+            penalty_coords,
+            penalty_logdet,
+            DispersionHandling::Fixed {
+                phi: 1.0,
+                include_logdet_h: true,
+                include_logdet_s: true,
+            },
+        )
     };
+    let assembly = InnerAssembly { solution, cone: inner.cone_normalizer.clone() };
     Ok((assembly, log_lambdas))
 }
 
@@ -334,10 +334,10 @@ pub(crate) fn joint_outer_evaluate(
         provider,
         ext_bundle.map(|bundle| bundle.scaled(scale)),
     )?;
-    assembly.mode_response_op = mode_response_op;
+    assembly.solution.mode_response_op = mode_response_op;
     // The inner mode minimizes `−ℓ + ½βᵀSβ − Φ`, so the criterion subtracts the same `Φ(β̂)`
     // (gam#979).
-    assembly.firth = jeffreys
+    assembly.solution.firth = jeffreys
         .as_ref()
         .map(|jeffreys| ExactJeffreysTerm::value_only(jeffreys.value));
     let mut result = assembly
@@ -686,7 +686,7 @@ pub struct BlockwiseInnerResult {
     pub(crate) penalties: BlockPenaltyRoots,
     pub joint_workspace: Option<Arc<dyn ExactNewtonJointHessianWorkspace>>,
     /// Projected KKT residual at the converged inner iterate, propagated to
-    /// the unified evaluator's `InnerAssembly::kkt_residual` for the
+    /// the unified evaluator's `InnerSolution::kkt_residual` for the
     /// outer REML/LAML scoring path. `None` when the solve did not converge.
     pub kkt_residual: Option<ProjectedKktResidual>,
     /// Active linear-inequality constraint rows at the converged inner

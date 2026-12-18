@@ -358,10 +358,10 @@ pub fn predict_transformation_normal(
     training_headers: Option<&Vec<String>>,
     offset: &Array1<f64>,
     levels: &[f64],
-) -> Result<TransformationNormalPrediction, String> {
+) -> Result<TransformationNormalPrediction, PredictInputError> {
     require_transformation_normal(model)?;
     let design = prediction_design(model, data, col_map, training_headers)?;
-    Ok(predict(model, &design, offset, levels)?)
+    predict(model, &design, offset, levels)
 }
 
 /// Rows are read in chunks, so that memory does not grow with the table of each row's
@@ -453,7 +453,7 @@ pub fn build_transformation_normal_quantile_grid(
     col_map: &HashMap<String, usize>,
     training_headers: Option<&Vec<String>>,
     offset: &Array1<f64>,
-) -> Result<TransformationNormalQuantileGrid, String> {
+) -> Result<TransformationNormalQuantileGrid, PredictInputError> {
     require_transformation_normal(model)?;
     let design = prediction_design(model, data, col_map, training_headers)?;
     let offset = design
@@ -482,7 +482,7 @@ impl<'a> TransformationNormalMean<'a> {
         col_map: &HashMap<String, usize>,
         training_headers: Option<&Vec<String>>,
         offset: &Array1<f64>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, PredictInputError> {
         require_transformation_normal(model)?;
         let design = prediction_design(model, data, col_map, training_headers)?;
         let offset = design
@@ -495,12 +495,12 @@ impl<'a> TransformationNormalMean<'a> {
         })
     }
 
-    pub fn at(&self, coefficients: &Array1<f64>) -> Result<Array1<f64>, String> {
+    pub fn at(&self, coefficients: &Array1<f64>) -> Result<Array1<f64>, PredictInputError> {
         let matrix =
             coefficient_matrix(coefficients, self.chart.p_resp(), self.covariate_rows.ncols())?;
         let alpha = coordinates(&self.covariate_rows, &matrix);
         let table = CtnTransformTable::new(self.chart, &alpha, self.offset.view())?;
-        Ok(conditional_mean(&table.predictive_quadrature())?)
+        conditional_mean(&table.predictive_quadrature())
     }
 }
 
@@ -513,7 +513,7 @@ pub fn build_transformation_normal_observed_scores(
     training_headers: Option<&Vec<String>>,
     response: &Array1<f64>,
     offset: &Array1<f64>,
-) -> Result<Array1<f64>, String> {
+) -> Result<Array1<f64>, PredictInputError> {
     require_transformation_normal(model)?;
     let design = prediction_design(model, data, col_map, training_headers)?;
     let offset = design
@@ -524,11 +524,9 @@ pub fn build_transformation_normal_observed_scores(
             "{} responses for {} rows",
             response.len(),
             offset.len()
-        ))
-        .into());
+        )));
     }
-    let rows = CtnRows::new(model, &design, &offset, 0..offset.len())?;
-    Ok(rows.scores(response)?)
+    CtnRows::new(model, &design, &offset, 0..offset.len())?.scores(response)
 }
 
 #[cfg(test)]

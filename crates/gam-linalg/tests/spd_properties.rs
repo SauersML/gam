@@ -10,7 +10,7 @@ use proptest::prelude::*;
 const MAX_DIMENSION: usize = 6;
 
 /// The upper triangle of a symmetric matrix, as the sparse factorizations read it. A dependency on
-/// gam-linalg-test-support, which has the same function, would compile gam-linalg twice.
+/// gam-test-support, which has the same function, would compile gam-linalg twice.
 fn dense_to_upper_csc(matrix: &Array2<f64>) -> SparseColMat<usize, f64> {
     let entries: Vec<_> = matrix
         .indexed_iter()

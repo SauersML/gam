@@ -10,6 +10,7 @@ use faer::Side;
 use gam_linalg::faer_ndarray::FaerEigh;
 use crate::interval_reference::IntervalReference;
 use gam_math::quantile::quantile_from_sorted;
+use gam_models::fit_orchestration::{FitFailure, WorkflowError};
 use gam_solve::estimate::UnifiedFitResult;
 use gam_solve::model_types::InferenceCovarianceMode;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
@@ -300,6 +301,29 @@ impl fmt::Display for EffectError {
 }
 
 impl Error for EffectError {}
+
+/// A level or a number of draws that gives no band is a wrong call. The rest is about the saved
+/// fit, about two parts of the engine that disagree, or a computation that failed.
+impl From<EffectError> for WorkflowError {
+    fn from(error: EffectError) -> Self {
+        let reason = error.to_string();
+        match error {
+            EffectError::InvalidLevel { .. } | EffectError::InvalidSimulationCount => reason.into(),
+            EffectError::MissingCovariance { .. }
+            | EffectError::InvalidDegreesOfFreedom { .. }
+            | EffectError::NonFiniteInput { .. }
+            | EffectError::NonSymmetricCovariance { .. }
+            | EffectError::IndefiniteCovariance { .. } => FitFailure::input(reason).into(),
+            EffectError::EmptyCoefficients
+            | EffectError::EmptyContrastDesign
+            | EffectError::CovarianceShape { .. }
+            | EffectError::ContrastShape { .. } => FitFailure::invariant(reason).into(),
+            EffectError::Eigendecomposition { .. } | EffectError::ReferenceQuantile { .. } => {
+                FitFailure::numerical(reason).into()
+            }
+        }
+    }
+}
 
 
 /// Compute centers, standard errors, bounds, and the common critical value for

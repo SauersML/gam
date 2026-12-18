@@ -48,6 +48,27 @@ fn a_mode_is_certified_on_its_residual_and_after_its_step_2627() {
     }
 }
 
+/// A start may lie beyond a bound by the feasibility tolerance. The way back to the bound costs its
+/// multiplier 1e-8 here, and the step to the mode gains 1.5e-12.
+#[test]
+fn a_start_just_beyond_its_bound_reaches_the_mode() {
+    let family = Quadratic {
+        lower: Some(0.0),
+        ..Quadratic::new(array![-1.0, 0.3], array![[2.0, 0.1], [0.1, 3.0]])
+    };
+    let mode = 0.3 - 0.1 / 3.0;
+    let options = BlockwiseFitOptions { inner_tol: 1e-11, ..Default::default() };
+    for beyond in [0.0, 5e-9] {
+        let specs = [free_block("bounded", array![-beyond, mode + 1e-6])];
+        let result = inner_blockwise_fit(&family, &specs, &[Array1::zeros(0)], &options, None)
+            .unwrap_or_else(|error| panic!("{beyond:e} beyond the bound: {error}"));
+        let beta = &result.block_states[0].beta;
+        assert!(result.converged, "{beyond:e} beyond the bound: not certified");
+        assert_eq!(beta[0], 0.0, "{beyond:e} beyond the bound");
+        assert!((beta[1] - mode).abs() < 1e-10, "{beyond:e} beyond the bound: {beta}");
+    }
+}
+
 /// With cycles left, the solve leaves a saddle along its negative curvature. Out of cycles it says
 /// what the point is and takes no step past its budget, with a bound far away too (#2627).
 #[test]

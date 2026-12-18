@@ -28,7 +28,10 @@ pub(crate) use gam_problem::{
 };
 pub(crate) use gam_problem::OuterEval;
 pub(crate) use gam_terms::construction::precompute_reparam_invariant_from_canonical;
-pub(crate) use crate::estimate::reml::block_quadrature_contract::BlockExcessTarget;
+pub(crate) use crate::estimate::reml::block_quadrature_contract::{
+    BlockAxisCut, BlockAxisTruncation, BlockExcessTarget, BlockNodeEvaluation,
+    BlockQuadratureMarginal, BlockQuadratureMoments, CompositeNode, NodeParts,
+};
 pub(crate) use ndarray::{Array1, Array2, ArrayView1};
 pub(crate) use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 pub(crate) use std::sync::Arc;
@@ -54,6 +57,6 @@ mod rail_face_limit;
 #[path = "state_caches.rs"]
 mod state_caches;
 
-pub(crate) use block_quadrature_correction::{BlockCorrectionStore, CoupledSets, LaplaceValue};
+pub(crate) use block_quadrature_correction::{BlockCorrectionStore, LaplaceValue};
 pub(crate) use objective::*;
 pub(crate) use state_caches::*;

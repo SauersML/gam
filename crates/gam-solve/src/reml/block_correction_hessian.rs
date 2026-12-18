@@ -26,7 +26,6 @@ use super::*;
 use gam_linalg::faer_ndarray::{fast_ab, fast_atb, fast_atv, fast_xt_diag_y};
 use gam_linalg::pairwise_reduce::par_deterministic_try_block_fold;
 use ndarray::ShapeBuilder;
-use std::collections::BTreeMap;
 use std::ops::Range;
 
 /// `ψ'(η̂+s) − ψ'(η̂)` and `ψ''(η̂+s)` on the rows `rows`, which `s` displaces.
@@ -89,7 +88,7 @@ pub(super) enum PieceRule<'r> {
     /// The composite Gauss–Kronrod rule on the latched partition: fixed nodes in
     /// the oriented standardized axis, never truncated.
     Composite {
-        nodes: &'r [crate::estimate::reml::block_quadrature_contract::CompositeNode],
+        nodes: &'r [CompositeNode],
     },
 }
 
@@ -372,7 +371,7 @@ impl AxisEnd {
         value: f64,
         log_mass_gradient: f64,
         side: usize,
-        cut: crate::estimate::reml::block_quadrature_contract::BlockAxisCut,
+        cut: BlockAxisCut,
         axis: &AxisMotion,
         mode: &ModeMotion,
         pairs: &[(usize, usize)],
@@ -690,7 +689,7 @@ fn piece_second_order(
         );
     }
     let transport = if cuts.iter().any(Option::is_some) {
-        let end = |cut: Option<crate::estimate::reml::block_quadrature_contract::BlockAxisCut>, open: f64| {
+        let end = |cut: Option<BlockAxisCut>, open: f64| {
             cut.map_or(open, |cut| sqrt_lambda * cut.t)
         };
         Some(
@@ -741,21 +740,21 @@ fn piece_second_order(
         nodes.push(node);
     }
     let draws = Array2::from_shape_fn((1, nodes.len()), |(_, q)| nodes[q].0 / sqrt_lambda);
-    let excesses = piece_target.excess_batch(&draws);
-    if excesses.len() != nodes.len() {
+    let evaluated = piece_target.evaluate(&draws, NodeParts::Excess);
+    if evaluated.len() != nodes.len() {
         crate::bail_invalid_estim!(
-            "#784 ρ-Hessian: the excess batch returned {} nodes for {}",
-            excesses.len(),
+            "#784 ρ-Hessian: the target returned {} nodes for {}",
+            evaluated.len(),
             nodes.len()
         );
     }
     let log_node_weights: Vec<f64> = nodes.iter().map(|&(_, _, ln_w)| ln_w).collect();
     let log_norm = positive_log_sum_exp(&log_node_weights);
-    let feasible: Vec<(f64, [f64; 2], f64)> = excesses
-        .into_iter()
+    let feasible: Vec<(f64, [f64; 2], f64)> = evaluated
+        .iter()
         .zip(&nodes)
-        .filter(|(excess, _)| excess.is_finite())
-        .map(|(excess, &(tau, sensitivity, ln_w))| (tau, sensitivity, ln_w - excess))
+        .filter(|(node, _)| node.excess.is_finite())
+        .map(|(node, &(tau, sensitivity, ln_w))| (tau, sensitivity, ln_w - node.excess))
         .collect();
     if feasible.is_empty() {
         crate::bail_invalid_estim!("#784 ρ-Hessian: every node of the piece's rule was infeasible");
@@ -908,8 +907,8 @@ struct MixedNodeMoments {
     /// Per axis `⟨z_r F_es⟩` and `⟨z_r f_s⟩`.
     es: Vec<Array1<f64>>,
     s: Vec<Array1<f64>>,
-    /// `⟨z_r z_q F_ss⟩` for the axes `r ≤ q` that a node moves together.
-    ss: BTreeMap<(usize, usize), Array1<f64>>,
+    /// `⟨z_r z_q F_ss⟩` at [`Self::axis_pair`].
+    ss: Vec<Array1<f64>>,
 }
 
 impl MixedNodeMoments {
@@ -920,8 +919,13 @@ impl MixedNodeMoments {
             e: Array1::zeros(n),
             es: rows(m),
             s: rows(m),
-            ss: BTreeMap::new(),
+            ss: rows(m * (m + 1) / 2),
         }
+    }
+
+    fn axis_pair(r: usize, q: usize) -> usize {
+        let (low, high) = (r.min(q), r.max(q));
+        high * (high + 1) / 2 + low
     }
 
     /// Adds a node of weight `weight` that moves the axes `moved`, each `(r, z_r)`.
@@ -932,10 +936,7 @@ impl MixedNodeMoments {
             self.es[r].scaled_add(weight * z_r, &rows.f_es);
             self.s[r].scaled_add(weight * z_r, &rows.f_s);
             for &(q, z_q) in &moved[..=k] {
-                self.ss
-                    .entry((r.min(q), r.max(q)))
-                    .or_insert_with(|| Array1::zeros(rows.f_ss.len()))
-                    .scaled_add(weight * z_r * z_q, &rows.f_ss);
+                self.ss[Self::axis_pair(r, q)].scaled_add(weight * z_r * z_q, &rows.f_ss);
             }
         }
     }
@@ -964,9 +965,8 @@ impl MixedNodeMoments {
                     .map(|(r, es)| {
                         let mut with_axis = es * &e_l;
                         for (q, axis) in axes.iter().enumerate() {
-                            if let Some(ss) = self.ss.get(&(r.min(q), r.max(q))) {
-                                with_axis += &(ss * &on(rows, &axis.y_dot[l]));
-                            }
+                            let ss = &self.ss[Self::axis_pair(r, q)];
+                            with_axis += &(ss * &on(rows, &axis.y_dot[l]));
                         }
                         with_axis
                     })
@@ -1146,7 +1146,7 @@ mod mixed_axis_second_order_tests {
 
     #[test]
     fn assembly_matches_central_differences_of_the_cost() {
-        let rule = MixedAxisRule::over(&CoupledSets::all(4).sets);
+        let rule = MixedAxisRule::new(4);
         let theta = [0.3, -0.4];
         let (gradient, hessian) = assembled(&rule, theta);
         let h = 1e-5;

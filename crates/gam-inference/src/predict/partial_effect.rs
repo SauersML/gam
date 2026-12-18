@@ -21,11 +21,13 @@ use crate::partial_dependence::{
     HeldValue, PARTIAL_DEPENDENCE_SCALE, PartialDependenceInputs, PartialDependenceTable,
     partial_dependence_table,
 };
+use gam_models::fit_orchestration::{FitFailure, WorkflowError};
 use gam_models::inference::model::{
     FittedModel, PredictModelClass, append_deployment_extension_columns,
 };
 use gam_models::inference::saved_summary::prediction_model_class_label;
 use gam_models::survival::predict::{resolve_termspec_for_prediction, saved_fit_result};
+use gam_problem::BasisError;
 use gam_solve::model_types::InferenceCovarianceMode;
 use gam_terms::smooth::{
     TermCollectionPredictionDesign, TermCollectionSpec, build_term_collection_prediction_design,
@@ -38,35 +40,38 @@ const NONZERO_ANCHOR_DESIGN_ERROR: &str = "design_matrix cannot represent a mode
      smooth anchors as a single coefficient matrix; use Model.predict for the complete affine \
      predictor";
 
+fn design_failure(error: BasisError) -> FitFailure {
+    FitFailure::from(error).context("failed to build design matrix")
+}
+
 /// The frozen mean-block term specification a term-design diagnostic
 /// evaluates, resolved against the dataset's columns.
 fn standard_mean_termspec(
     model: &FittedModel,
     dataset: &EncodedDataset,
-) -> Result<TermCollectionSpec, String> {
+) -> Result<TermCollectionSpec, WorkflowError> {
     if !matches!(model.predict_model_class(), PredictModelClass::Standard) {
         return Err(format!(
             "design_matrix currently supports only standard GAM models; got '{}'. \
              For other classes use Model.predict / posterior.predict, which dispatch \
              through the saved-model predictor.",
             prediction_model_class_label(model)
-        ));
+        ).into());
     }
     if model.saved_link_wiggle()?.is_some() {
         return Err(
             "term-design diagnostics do not define an additive mean-block \
              decomposition for link-wiggle models; use design_matrix() for the \
              exact fitted affine predictor or Model.predict for response-scale output."
-                .to_string(),
+                .into(),
         );
     }
-    resolve_termspec_for_prediction(
+    Ok(resolve_termspec_for_prediction(
         &model.resolved_termspec,
         model.training_headers.as_ref(),
         &dataset.column_map(),
         "resolved_termspec",
-    )
-    .map_err(|err| err.to_string())
+    )?)
 }
 
 /// The undensified mean-block design behind [`standard_mean_design`], so a
@@ -74,12 +79,12 @@ fn standard_mean_termspec(
 fn standard_mean_prediction_design(
     model: &FittedModel,
     dataset: &EncodedDataset,
-) -> Result<TermCollectionPredictionDesign, String> {
+) -> Result<TermCollectionPredictionDesign, WorkflowError> {
     let spec = standard_mean_termspec(model, dataset)?;
     let design = build_term_collection_prediction_design(dataset.values.view(), &spec)
-        .map_err(|err| format!("failed to build design matrix: {err}"))?;
+        .map_err(design_failure)?;
     if design.affine_offset.iter().any(|value| *value != 0.0) {
-        return Err(NONZERO_ANCHOR_DESIGN_ERROR.to_string());
+        return Err(NONZERO_ANCHOR_DESIGN_ERROR.into());
     }
     Ok(design)
 }
@@ -93,19 +98,19 @@ fn standard_mean_prediction_design(
 pub fn standard_mean_design(
     model: &FittedModel,
     dataset: EncodedDataset,
-) -> Result<Array2<f64>, String> {
+) -> Result<Array2<f64>, WorkflowError> {
     let design = standard_mean_prediction_design(model, &dataset)?;
     let dense = design
         .design
-        .try_to_dense_by_chunks("design_matrix prediction design")?;
-    append_deployment_extension_columns(
+        .try_to_dense_by_chunks("design_matrix prediction design")
+        .map_err(FitFailure::input)?;
+    Ok(append_deployment_extension_columns(
         model.payload(),
         dataset.values.view(),
         &dataset.column_map(),
         model.training_headers.as_ref(),
         dense,
-    )
-    .map_err(|err| err.to_string())
+    )?)
 }
 
 /// The difference of the fitted curve between the two levels of each pair of `request`, with bands
@@ -113,16 +118,15 @@ pub fn standard_mean_design(
 pub fn difference_smooth(
     model: &FittedModel,
     request: DifferenceSmoothRequest,
-) -> Result<Vec<DifferenceSmoothRow>, String> {
+) -> Result<Vec<DifferenceSmoothRow>, WorkflowError> {
     let fit = saved_fit_result(model)?;
-    let covariance = select_published_covariance(fit).map_err(|error| error.to_string())?;
-    let schema = model.require_data_schema().map_err(|error| error.to_string())?;
+    let covariance = select_published_covariance(fit)?;
+    let schema = model.require_data_schema()?;
     let inputs = DifferenceSmoothInputs {
         schema,
-        training_feature_ranges: model
-            .training_feature_ranges
-            .as_deref()
-            .ok_or("difference_smooth needs the training ranges, which this model lacks")?,
+        training_feature_ranges: model.training_feature_ranges.as_deref().ok_or_else(|| {
+            FitFailure::input("difference_smooth needs the training ranges, which this model lacks")
+        })?,
         termspec: model
             .resolved_termspec
             .as_ref()
@@ -130,7 +134,7 @@ pub fn difference_smooth(
         beta: fit.beta.view(),
         covariance: covariance.matrix,
         covariance_source: covariance.source,
-        reference: IntervalReference::of_fit(fit).map_err(|error| error.to_string())?,
+        reference: IntervalReference::of_fit(fit)?,
     };
     difference_smooth_report(inputs, request, |values| {
         standard_mean_design(model, EncodedDataset::new(schema.columns.clone(), values))
@@ -164,11 +168,11 @@ pub fn partial_effect(
     term: &str,
     grid: PartialDependenceGrid,
     level: f64,
-) -> Result<PartialEffect, String> {
+) -> Result<PartialEffect, WorkflowError> {
     let table = partial_effect_table(model, term, grid)?;
     let spec = standard_mean_termspec(model, &table.table)?;
     if term_collection_has_nonzero_anchor(&spec) {
-        return Err(NONZERO_ANCHOR_DESIGN_ERROR.to_string());
+        return Err(NONZERO_ANCHOR_DESIGN_ERROR.into());
     }
     let fit = saved_fit_result(model)?;
     let covariance_source = fit.published_covariance_mode();
@@ -177,9 +181,10 @@ pub fn partial_effect(
         InferenceCovarianceMode::Conditional => fit.beta_covariance(),
     }
     .ok_or_else(|| {
-        "partial effects require a persisted coefficient covariance; refit before requesting \
-         partial-effect intervals"
-            .to_string()
+        FitFailure::input(
+            "partial effects require a persisted coefficient covariance; refit before requesting \
+             partial-effect intervals",
+        )
     })?;
     // The term's coefficient range is a property of the layout, not of the
     // rows, so one grid row places it; the grid itself then realizes only the
@@ -187,7 +192,7 @@ pub fn partial_effect(
     let rows = table.table.values.view();
     let layout =
         build_term_collection_prediction_design(rows.slice(s![..rows.nrows().min(1), ..]), &spec)
-            .map_err(|err| format!("failed to build design matrix: {err}"))?
+            .map_err(design_failure)?
             .layout;
     let block = layout.term_range(term).ok_or_else(|| {
         format!(
@@ -198,26 +203,26 @@ pub fn partial_effect(
     if block.is_empty() {
         return Err(format!(
             "partial effect: term {term:?} has no coefficients in the fitted model"
-        ));
+        ).into());
     }
     let p = fit.beta.len();
     if block.end > p || covariance.dim() != (p, p) {
-        return Err(format!(
+        return Err(FitFailure::input(format!(
             "partial effect of {term:?}: columns {block:?} and the {:?} covariance do not fit \
              the {p} saved coefficients",
             covariance.dim()
-        ));
+        )).into());
     }
-    let term_design = build_term_prediction_columns(rows, &spec, term)
-        .map_err(|err| format!("failed to build design matrix: {err}"))?;
+    let term_design =
+        build_term_prediction_columns(rows, &spec, term).map_err(design_failure)?;
     if term_design.ncols() != block.len() {
-        return Err(format!(
+        return Err(FitFailure::invariant(format!(
             "partial effect of {term:?}: the term realizes {} columns on the grid but spans \
              {block:?} in the model layout",
             term_design.ncols()
-        ));
+        )).into());
     }
-    let reference = IntervalReference::of_fit(fit).map_err(|error| error.to_string())?;
+    let reference = IntervalReference::of_fit(fit)?;
     let bands = effect_bands(
         fit.beta.slice(s![block.clone()]),
         covariance.slice(s![block.clone(), block]),
@@ -225,7 +230,9 @@ pub fn partial_effect(
         level,
         reference,
     )
-    .map_err(|error| format!("partial effect of {term:?}: {error}"))?;
+    .map_err(|error| {
+        FitFailure::from(WorkflowError::from(error)).context(format!("partial effect of {term:?}"))
+    })?;
     Ok(PartialEffect {
         term: term.to_string(),
         table,
@@ -240,24 +247,22 @@ pub fn partial_effect_table(
     model: &FittedModel,
     term: &str,
     grid: PartialDependenceGrid,
-) -> Result<PartialDependenceTable, String> {
+) -> Result<PartialDependenceTable, WorkflowError> {
     let payload = model.payload();
     let schema = payload
         .data_schema
         .as_ref()
-        .ok_or_else(|| "partial effects require a saved model schema".to_string())?;
-    let training_feature_ranges = payload
-        .training_feature_ranges
-        .as_deref()
-        .ok_or_else(|| "partial effects require saved training feature ranges".to_string())?;
-    let termspec = payload
-        .resolved_termspec
-        .as_ref()
-        .ok_or_else(|| "partial effects require a saved resolved term specification".to_string())?;
+        .ok_or_else(|| FitFailure::input("partial effects require a saved model schema"))?;
+    let training_feature_ranges = payload.training_feature_ranges.as_deref().ok_or_else(|| {
+        FitFailure::input("partial effects require saved training feature ranges")
+    })?;
+    let termspec = payload.resolved_termspec.as_ref().ok_or_else(|| {
+        FitFailure::input("partial effects require a saved resolved term specification")
+    })?;
     let training_headers = model
         .training_headers
         .as_deref()
-        .ok_or_else(|| "partial effects require saved training headers".to_string())?;
+        .ok_or_else(|| FitFailure::input("partial effects require saved training headers"))?;
     partial_dependence_table(
         PartialDependenceInputs {
             schema,

@@ -109,7 +109,7 @@ pub struct BlockQuadratureOrderRefusal {
     pub axis_orders: Vec<usize>,
     /// That axis's paired difference there; `+∞` when no rule was evaluated.
     pub paired_error: f64,
-    /// `min(|Δ_b|, next-order remainder)` there.
+    /// What the search was asked to resolve.
     pub resolution_target: f64,
     /// Why the next orders could not be evaluated.
     pub cause: BlockQuadratureRefusal,

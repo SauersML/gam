@@ -3,12 +3,12 @@
 
 use super::{
     CandidateEvaluation, ExportedLaplaceCurvature, HessianCurvatureKind, PirlsAcceptedStateCacheKey,
-    PirlsStatus, SoftAcceptProgress, WorkingModel, WorkingModelIterationInfo,
+    PirlsStatus, WorkingModel, WorkingModelIterationInfo,
     WorkingModelPirlsOptions, WorkingModelPirlsResult, WorkingState,
     add_scaled_diagonal,
     compute_constraint_kkt_diagnostics, compute_lm_d2, constraint_geometry_is_certified,
     constrained_stationarity_norm,
-    linear_constraints_from_lower_bounds, pirls_soft_acceptance,
+    linear_constraints_from_lower_bounds,
     project_coefficients_to_lower_bounds,
     objective_curvature_for_direction,
     newton_solve::gershgorin_min_eigenvalue_lower_bound,
@@ -236,54 +236,6 @@ where
                  beyond its rounding band; certified as a minimum to resolution"
             );
             Ok(None)
-        }
-    }
-}
-
-/// Whether a constrained iterate meets the band of the outer search's own check of the constraints
-/// (`enforce_constraint_kkt`), without which it is not accepted as a stalled minimum.
-///
-/// On a face near a vertex the objective can be flat while the constrained residual is far outside
-/// that check. Accepting such a point made the success of a fit depend on the start, a cached one
-/// or a cold one (#873).
-///
-/// Stationarity is held to `10·kkt_tolerance`, as in `near_stationary_kkt`, relative to
-/// `gradient_scale` (`crate::active_set::exceeds_at_gradient_scale`): a gradient that sums n terms
-/// does not leave a converged optimum outside a fixed band (#879, #989). `true` without
-/// constraints.
-pub(crate) fn constraint_kkt_admits_soft_accept(
-    options: &WorkingModelPirlsOptions,
-    beta: &Array1<f64>,
-    gradient: &Array1<f64>,
-    gradient_scale: f64,
-    kkt_tolerance: f64,
-) -> bool {
-    // Mirror the exported-diagnostic construction in the result assembly (and
-    // the outer gate's input): prefer explicit linear constraints, else derive
-    // the constraint rows from the coordinate lower bounds.
-    let diag = match options.linear_constraints.as_ref() {
-        Some(lin) => Some(compute_constraint_kkt_diagnostics(
-            beta,
-            gradient,
-            gradient_scale,
-            lin,
-        )),
-        None => options.coefficient_lower_bounds.as_ref().and_then(|lb| {
-            linear_constraints_from_lower_bounds(lb).map(|lin| {
-                compute_constraint_kkt_diagnostics(beta, gradient, gradient_scale, &lin)
-            })
-        }),
-    };
-    match diag {
-        None => true,
-        Some(kkt) => {
-            // By the predicate the outer check and the active-set solver use (#879, #989).
-            kkt.primal_feasibility <= crate::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL
-                && !crate::active_set::exceeds_at_gradient_scale(
-                    kkt.stationarity,
-                    kkt_tolerance * 10.0,
-                    kkt.gradient_scale,
-                )
         }
     }
 }
@@ -609,9 +561,6 @@ where
     let mut max_abs_eta = 0.0;
     let mut status = PirlsStatus::MaxIterationsReached;
     let mut iterations = 0usize;
-    // Two iterations in a row have to meet the soft rule before the loop ends by it: one can meet
-    // it by chance.
-    let mut plateau_iterations = 0usize;
     let polish_inequalities = polish_inequality_system(options);
     let has_explicit_constraints = polish_inequalities.is_some();
     let mut min_penalized_deviance = f64::INFINITY;
@@ -1129,117 +1078,29 @@ where
                             break 'pirls_loop;
                         }
 
-                        // A plateau is no constrained optimum by itself (#873,
-                        // `constraint_kkt_admits_soft_accept`).
-                        let soft_accept_kkt_ok = !has_explicit_constraints
-                            || constraint_kkt_admits_soft_accept(
-                                options,
-                                beta.as_ref(),
-                                &final_state_ref.gradient,
-                                final_state_ref.gradient_natural_scale,
-                                kkt_tolerance,
-                            );
-
-                        // The rule that would accept this fit at the end of its budget, asked now.
-                        // A constrained fit has no exit by a long plateau: a slow walk along a
-                        // direction without a minimum looks the same (#2902).
-                        let near_stationary_plateau = soft_accept_kkt_ok
-                            && pirls_soft_acceptance(
-                                final_state_ref,
-                                candidategrad_norm,
-                                SoftAcceptProgress::Realized {
-                                    dev_change: deviance_change,
-                                },
-                                options.convergence_tolerance,
-                                kkt_tolerance,
-                            );
-                        plateau_iterations =
-                            if near_stationary_plateau { plateau_iterations + 1 } else { 0 };
-                        if plateau_iterations >= 2 {
-                            log::trace!(
-                                "[PIRLS] iter {iter} early-exit on soft acceptance: \
-                                 near-stationary plateau (‖g‖={candidategrad_norm:.3e}, \
-                                 Δdev={deviance_change:.3e})"
-                            );
-                            status = PirlsStatus::StalledAtValidMinimum;
-                            break 'pirls_loop;
-                        }
-
                         break; // Break inner lambda loop, continue outer pirls loop
                     } else {
                         candidate_buf = candidate_beta.into();
                         // Reject Step
                         let stategrad_norm = stationarity_norm(&state.gradient, &beta);
-                        // Every trial was rejected, but the gradient is tiny and the model promises
-                        // almost nothing. By the same rule, with the promise in place of the
-                        // progress.
-                        let lm_rejection_soft = pirls_soft_acceptance(
-                            &state,
-                            stategrad_norm,
-                            SoftAcceptProgress::Predicted {
-                                predicted_reduction,
-                                current_penalized,
-                            },
-                            options.convergence_tolerance,
-                            kkt_tolerance,
-                        );
-                        let near_stationary_pass =
-                            state.near_stationary_kkt(stategrad_norm, kkt_tolerance);
-
-                        if lm_rejection_soft {
-                            log::trace!(
-                                "[PIRLS] LM-rejection soft acceptance: near-stationary plateau \
-                                 (‖g‖={stategrad_norm:.3e}, \
-                                 predicted_reduction={predicted_reduction:.3e})"
-                            );
+                        // More damping promises less. Once the promise is below the objective's
+                        // rounding, no trial can show a decrease, and the undamped steps and the
+                        // certificates below decide.
+                        let unresolved = predicted_reduction <= noise_floor;
+                        if unresolved || exhausted(attempts, loop_lambda) {
                             lastgradient_norm = stategrad_norm;
-                            last_deviance_change = 0.0;
-                            last_step_size = 0.0;
-                            last_step_halving = attempts;
                             max_abs_eta = inf_norm(state.eta.iter().copied());
-                            // `state` is unused after `break 'pirls_loop` — move it
-                            // instead of cloning to avoid an n+p² full-state copy.
-                            final_state = Some(state);
-                            status = PirlsStatus::StalledAtValidMinimum;
-                            break 'pirls_loop;
-                        }
-
-                        if exhausted(attempts, loop_lambda) {
-                            lastgradient_norm = stategrad_norm;
-                            // A stall counts as a minimum near stationarity only.
-                            if near_stationary_pass {
-                                status = PirlsStatus::StalledAtValidMinimum;
-                            } else {
-                                // Which bound was reached; the status does not say.
-                                let ceiling = !damping_can_grow(loop_lambda);
-                                let attempts_used = attempts >= lm_max_attempts;
-                                let max_abs_eta_now = state
-                                    .eta
-                                    .iter()
-                                    .copied()
-                                    .map(f64::abs)
-                                    .fold(0.0_f64, f64::max);
-                                let relative_grad = state.relative_gradient_norm(stategrad_norm);
-                                log::trace!(
-                                    "[PIRLS] LM step search exhausted at iter={}: \
-                                     attempts={}/{} lambda={:.3e} (ceiling={}) \
-                                     projected_grad={:.3e} (relative={:.3e}) \
-                                     current_pen={:.6e} predicted_reduction={:.3e} \
-                                     max|eta|={:.1} attempts_exhausted={}",
-                                    iter,
-                                    attempts,
-                                    lm_max_attempts,
-                                    loop_lambda,
-                                    ceiling,
-                                    stategrad_norm,
-                                    relative_grad,
-                                    current_penalized,
-                                    predicted_reduction,
-                                    max_abs_eta_now,
-                                    attempts_used,
-                                );
-                                status = PirlsStatus::LmStepSearchExhausted;
-                            }
+                            log::trace!(
+                                "[PIRLS] LM step search exhausted at iter={iter}: \
+                                 attempts={attempts}/{lm_max_attempts} lambda={loop_lambda:.3e} \
+                                 (ceiling={}) projected_grad={stategrad_norm:.3e} \
+                                 (relative={:.3e}) current_pen={current_penalized:.6e} \
+                                 predicted_reduction={predicted_reduction:.3e} \
+                                 (rounding={noise_floor:.3e}) max|eta|={max_abs_eta:.1}",
+                                !damping_can_grow(loop_lambda),
+                                state.relative_gradient_norm(stategrad_norm),
+                            );
+                            status = PirlsStatus::LmStepSearchExhausted;
                             final_state = Some(state);
                             break 'pirls_loop;
                         }
@@ -1453,12 +1314,18 @@ where
             let polish_dev_scale = model.penalized_deviance_scale()?;
             let obj_before = penalizedobjective(&state, polish_dev_scale);
             let obj_after = penalizedobjective(&polished_state, polish_dev_scale);
-            // "Did not increase" is judged at the resolution of the two
-            // evaluations: each carries its own rounding band, so an increase
-            // inside their sum is arithmetic, not overshoot (#2469).
+            // Two bounds on the rise. The difference of the values is one, up to their rounding,
+            // and that exceeds their bands where a predictor is a small difference of large
+            // products. The slope left at the end of the step is the other and takes no such
+            // difference: the Hessian is positive definite, so the objective is convex along the
+            // step and rises by at most `g₁·d`. One event in 50 rows has a predictor of 44,345. A
+            // step that shrank the gradient 44 times and lowered the objective by 5e-16 was
+            // refused there, because the values had risen by 2e-15.
+            let rise =
+                (obj_after - obj_before).min(polished_state.gradient.dot(&direction));
             let objective_ok = obj_before.is_finite()
                 && obj_after.is_finite()
-                && obj_after - obj_before
+                && rise
                     <= penalized_objective_rounding_band(&state, polish_dev_scale)
                         + penalized_objective_rounding_band(&polished_state, polish_dev_scale);
             let resolvable_decrease = obj_before - obj_after
@@ -1561,9 +1428,8 @@ where
         );
     }
     if can_still_certify {
-        // Strict KKT certifies however the loop ended, and the soft rule is the loop's own. The
-        // constraints' geometry is required beside both; `final_projected_grad` is the gradient's
-        // residual alone (#2705).
+        // Either certificate holds however the loop ended. The constraints' geometry is required
+        // beside both; `final_projected_grad` is the gradient's residual alone (#2705).
         let geometry_certified = constraint_geometry_is_certified(
             beta.as_ref(),
             &state.gradient,
@@ -1583,32 +1449,6 @@ where
                 final_exact_decrement_sq.unwrap_or(f64::NAN),
             );
             status = PirlsStatus::Converged;
-        } else if status.is_failed_max_iterations()
-            && pirls_soft_acceptance(
-                &state,
-                final_projected_grad,
-                SoftAcceptProgress::Realized {
-                    dev_change: last_deviance_change,
-                },
-                options.convergence_tolerance,
-                kkt_tolerance,
-            )
-            // A constrained fit also has to meet the outer search's own check (#873).
-            && (!has_explicit_constraints
-                || constraint_kkt_admits_soft_accept(
-                    options,
-                    beta.as_ref(),
-                    &state.gradient,
-                    state.gradient_natural_scale,
-                    kkt_tolerance,
-                ))
-        {
-            log::trace!(
-                "[PIRLS] post-loop rescue on soft acceptance \
-                 (‖g‖={final_projected_grad:.3e}, \
-                 Δdev={last_deviance_change:.3e})"
-            );
-            status = PirlsStatus::StalledAtValidMinimum;
         }
     }
 

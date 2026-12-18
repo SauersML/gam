@@ -721,7 +721,7 @@ fn a_suppressed_envelope_gradient_is_refused_never_zeroed_979() {
 // The outer gradient and Hessian.
 
 fn sparse_operator(h: &Array2<f64>, with_hessian: bool) -> SparseCholeskyOperator {
-    let h_sparse = gam_linalg_test_support::dense_to_upper_csc(h);
+    let h_sparse = gam_test_support::dense_to_upper_csc(h);
     let factor = Arc::new(gam_linalg::sparse_exact::factorize_sparse_spd(&h_sparse).unwrap());
     let op = SparseCholeskyOperator::new(factor, 0.0, h.nrows());
     if with_hessian {
@@ -1181,7 +1181,7 @@ fn assert_close(found: f64, expected: f64) {
 #[test]
 fn the_selected_inverse_gives_the_traces_of_block_roots() {
     let h = random_effect_hessian();
-    let h_sparse = gam_linalg_test_support::dense_to_upper_csc(&h);
+    let h_sparse = gam_test_support::dense_to_upper_csc(&h);
     let factor = Arc::new(gam_linalg::sparse_exact::factorize_sparse_spd(&h_sparse).unwrap());
     let selected = Arc::new(factor.selected_inverse().unwrap());
     let sparse = SparseCholeskyOperator::new(factor, 0.0, h.nrows()).with_takahashi(selected);
@@ -1206,7 +1206,7 @@ fn the_selected_inverse_gives_the_traces_of_block_roots() {
 fn the_sparse_factor_publishes_its_logdet_forward_error_3294() {
     let h = random_effect_hessian();
     let p = h.nrows();
-    let h_sparse = Arc::new(gam_linalg_test_support::dense_to_upper_csc(&h));
+    let h_sparse = Arc::new(gam_test_support::dense_to_upper_csc(&h));
     let factor = Arc::new(gam_linalg::sparse_exact::factorize_sparse_spd(&h_sparse).unwrap());
     let inverse =
         gam_linalg::sparse_exact::solve_sparse_spdmulti(&factor, &Array2::eye(p)).unwrap();
@@ -1261,7 +1261,7 @@ fn the_cross_trace_of_block_roots_is_the_dense_one() {
         let expected = solved(root_a, start_a).dot(&solved(root_b, start_b)).diag().sum();
         let (a, b) = (drift(root_a, start_a, 1.0), drift(root_b, start_b, 1.0));
         let sparse = sparse_operator(hessian, true);
-        let h_sparse = gam_linalg_test_support::dense_to_upper_csc(hessian);
+        let h_sparse = gam_test_support::dense_to_upper_csc(hessian);
         let schur = DiagonalBlockSchur::plan(&h_sparse, &a, &b);
         assert_eq!(schur.is_some(), schur_applies);
         if let Some(schur) = schur {
@@ -2014,35 +2014,10 @@ fn priced_cone_solution(
     hessian_op: Arc<dyn HessianFactorization>,
     cone: ConeNormalizerInput,
 ) -> InnerSolution<'static> {
-    let plain = fit.at(&SWITCH, beta);
-    crate::estimate::reml::assembly::InnerAssembly {
-        log_likelihood: plain.log_likelihood,
-        penalty_quadratic: plain.penalty_quadratic,
-        beta: plain.beta,
-        n_observations: plain.n_observations,
-        hessian_op,
-        mode_response_op: None,
-        penalty_coords: plain.penalty_coords,
-        penalty_logdet: plain.penalty_logdet,
-        dispersion: LAPLACE,
-        rho_curvature_scale: 1.0,
-        hessian_logdet_correction: 0.0,
-        penalty_subspace_trace: None,
-        free_curvature: None,
-        deriv_provider: None,
-        firth: None,
-        nullspace_dim: None,
-        kkt_residual: None,
-        active_constraints: None,
-        cone_normalizer: Some(Arc::new(cone)),
-        ext_coords: Vec::new(),
-        ext_coord_pair_fn: None,
-        rho_ext_pair_fn: None,
-        fixed_drift_deriv: None,
-        contracted_psi_second_order: None,
-    }
-    .build()
-    .unwrap_or_else(|error| panic!("the constrained mode prices its term: {error}"))
+    let solution = InnerSolution { hessian_op, dispersion: LAPLACE, ..fit.at(&SWITCH, beta) };
+    crate::estimate::reml::assembly::InnerAssembly { solution, cone: Some(Arc::new(cone)) }
+        .build()
+        .unwrap_or_else(|error| panic!("the constrained mode prices its term: {error}"))
 }
 
 /// gam#3209: a penalty of strength `e³¹` along no axis leaves the constrained term's

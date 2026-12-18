@@ -221,7 +221,8 @@ fn post_fit_commands_keep_the_data_refusal_category_and_remedy() {
 }
 
 /// The labeled rows of `--conformal` and the rows for a multinomial model have readers of their own.
-/// They keep category and remedy as well, and a table without rows is the data's fault everywhere.
+/// They keep category and remedy as well. A table without rows, or without a column the model was
+/// fitted on, is the data's fault everywhere; a column that only an option names is the call's.
 #[test]
 fn every_way_to_predict_keeps_the_data_refusal_category_and_remedy() {
     let scratch = Scratch::new();
@@ -236,6 +237,7 @@ fn every_way_to_predict_keeps_the_data_refusal_category_and_remedy() {
     scratch.write("nan.csv", "y,x\n1.0,0.5\n2.0,NaN\n");
     scratch.write("new.csv", "x\n0.5\n");
     scratch.write("empty.csv", "y,x\n");
+    scratch.write("lacking.csv", "z\n0.5\n");
     let fit = |formula: &str, family: &str, model: &str| {
         scratch.gam(&["fit", "training.csv", formula, "--family", family, "--out", model]);
     };
@@ -251,7 +253,12 @@ fn every_way_to_predict_keeps_the_data_refusal_category_and_remedy() {
     for model in ["line.gam", "kinds.gam"] {
         let error = scratch.refusal(&[&["predict", model, "empty.csv"][..], &out].concat(), Data);
         assert!(error.contains("no rows"), "{model}: {error}");
+        let error = scratch.refusal(&[&["predict", model, "lacking.csv"][..], &out].concat(), Data);
+        assert!(error.contains("column 'x' not found"), "{model}: {error}");
     }
+    let args = ["predict", "line.gam", "new.csv", "--offset-column", "exposure"];
+    let error = scratch.refusal(&[&args[..], &out].concat(), Formula);
+    assert!(error.contains("column 'exposure' not found"), "{error}");
 }
 
 /// The tables of `gam fit-events` have their own reader, with the same categories: a cell that
@@ -270,6 +277,10 @@ fn an_event_table_that_cannot_be_used_is_a_data_refusal() {
     assert!(error.contains("has an event at 1, after its exit 0.5"), "{error}");
     scratch.write("subjects.csv", "id,entry,exit\na,0,4\nb,0,4\n");
     scratch.refusal(&fit("s(time"), Formula);
+    // One missing number once made a category of the column, with a level for each number.
+    scratch.write("covariates.csv", "id,start,x\na,0,1.5\nb,0,NA\n");
+    let error = scratch.refusal(&[&fit("1")[..], &["--covariates", "covariates.csv"]].concat(), Data);
+    assert!(error.contains("covariate \"x\" is missing or not finite in row 2"), "{error}");
 }
 
 #[test]

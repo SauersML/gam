@@ -586,7 +586,7 @@ mod tests {
             rows: vec![0, 1],
             walls: gam_problem::LinearInequalityConstraints { a: Array2::zeros((0, 2)), b: Array1::zeros(0) },
         };
-        correction.apply_to_covariance_in_place(&mut dense);
+        dense -= &correction.lift.dot(&correction.removed_normal_variance).dot(&correction.lift.t());
         let backend = PredictionCovarianceBackend::from_factorized_hessian_scaled_with_correction(
             SymmetricMatrix::Dense(precision),
             phi,
@@ -629,7 +629,8 @@ mod tests {
             .solvemulti(&Array2::eye(3))
             .expect("active covariance");
         active_covariance *= phi;
-        correction.apply_to_covariance_in_place(&mut active_covariance);
+        active_covariance -=
+            &correction.lift.dot(&correction.removed_normal_variance).dot(&correction.lift.t());
         let saved_covariance = lift.dot(&active_covariance).dot(&lift.t());
 
         let backend = PredictionCovarianceBackend::from_factorized_hessian_scaled_with_correction(

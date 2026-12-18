@@ -24,6 +24,14 @@ fn correction_of(
         .expect("rows within reach")
 }
 
+fn covariance_under(
+    correction: &ConstrainedPosteriorCorrection,
+    covariance: &Array2<f64>,
+    constraints: &LinearInequalityConstraints,
+) -> Array2<f64> {
+    correction.truncated_covariance_psd(covariance, constraints).expect("a covariance")
+}
+
 /// The reported intervals of `contrasts`; `mode` is a point the rows allow.
 fn intervals(
     covariance: &Array2<f64>,
@@ -181,7 +189,7 @@ fn moments_are_those_of_the_density_inside_the_rows() {
         let wanted = array![[xx - x * x, xy - x * y], [xy - x * y, yy - y * y]];
         let correction = correction_of(&covariance, &center, &constraints);
         let mean = correction.posterior_mean(&center);
-        let found = correction.apply_to_covariance(&covariance);
+        let found = covariance_under(&correction, &covariance, &constraints);
         assert!(
             (mean[0] - x).abs() < tolerance && (mean[1] - y).abs() < tolerance,
             "{name}: mean {mean}, not [{x}, {y}]"
@@ -209,7 +217,7 @@ fn walls_on_single_coefficients_leave_them_independent() {
     let covariance = Array2::from_diag(&Array1::from_iter(variances));
     let correction = correction_of(&covariance, &Array1::from_iter(center), &constraints);
     let mean = correction.posterior_mean(&Array1::from_iter(center));
-    let found = correction.apply_to_covariance(&covariance);
+    let found = covariance_under(&correction, &covariance, &constraints);
     for i in 0..3 {
         let alone = walls.iter().filter(|(row, _)| row[i] != 0.0);
         let (a, b): (Vec<_>, Vec<_>) = alone.map(|(row, bound)| ([row[i], 0.0], *bound)).unzip();
@@ -268,7 +276,8 @@ fn a_corner_with_more_rows_than_directions_has_the_law_of_ranked_draws() {
     for side in [2, 3, 4] {
         let cells = side * side;
         let (covariance, center) = (Array2::<f64>::eye(cells), Array1::<f64>::zeros(cells));
-        let correction = correction_of(&covariance, &center, &rising_surface(side));
+        let rising = rising_surface(side);
+        let correction = correction_of(&covariance, &center, &rising);
         let mut counts = Array2::<f64>::zeros((cells, cells));
         count_rankings(side, &mut vec![0; side], &mut Vec::new(), &mut counts);
         let orders = counts.row(0).sum();
@@ -285,7 +294,7 @@ fn a_corner_with_more_rows_than_directions_has_the_law_of_ranked_draws() {
             }
         });
         let mean = correction.posterior_mean(&center);
-        let found = correction.apply_to_covariance(&covariance);
+        let found = covariance_under(&correction, &covariance, &rising);
         for cell in 0..cells {
             let [first, second] = [1, 2].map(|power| {
                 (0..cells)
@@ -312,13 +321,14 @@ fn a_bound_at_very_many_points_has_the_moments_of_all() {
         [1.0, angle.cos(), angle.sin()][column]
     });
     let (covariance, center) = (Array2::<f64>::eye(3), Array1::<f64>::zeros(3));
-    let correction = correction_of(&covariance, &center, &rows(a, Array1::zeros(ROWS)));
+    let cone = rows(a, Array1::zeros(ROWS));
+    let correction = correction_of(&covariance, &center, &cone);
     let edge = std::f64::consts::FRAC_1_SQRT_2;
     let along = (2.0 / std::f64::consts::PI).sqrt() * (1.0 + edge);
     let along_square = 1.0 + edge + edge * edge;
     let across = (3.0 - along_square) / 2.0;
     let off_mean = correction.posterior_mean(&center) - array![along, 0.0, 0.0];
-    let off = correction.apply_to_covariance(&covariance)
+    let off = covariance_under(&correction, &covariance, &cone)
         - Array2::from_diag(&array![along_square - along * along, across, across]);
     assert!(
         off_mean.iter().chain(&off).all(|off| off.abs() < 10.0 * ORTHANT_MOMENT_RELATIVE_TOLERANCE),
@@ -405,7 +415,8 @@ fn a_correction_survives_the_json_round_trip_2601() {
         let back: ConstrainedPosteriorCorrection = serde_json::from_str(&json).expect("a correction must reload");
         assert_eq!((&back.walls.a, &back.walls.b), (&saved.walls.a, &saved.walls.b));
         assert_eq!(back.posterior_mean(&center), saved.posterior_mean(&center));
-        assert_eq!(back.apply_to_covariance(&covariance), saved.apply_to_covariance(&covariance));
+        let [again, before] = [&back, &saved].map(|law| covariance_under(law, &covariance, &walls));
+        assert_eq!(again, before);
     }
 }
 
@@ -563,7 +574,7 @@ fn a_response_is_averaged_over_the_law_and_not_over_its_moments_2679() {
     let [wanted] = plane_means(&center, &covariance, &constraints, |x, y| {
         [normal_mean(contrast[0] * x + contrast[1] * y, own)]
     });
-    let variance = contrast.dot(&correction.apply_to_covariance(&covariance).dot(&contrast)) + own * own;
+    let variance = contrast.dot(&covariance_under(&correction, &covariance, &constraints).dot(&contrast)) + own * own;
     let by_moments = normal_mean(contrast.dot(&correction.posterior_mean(&center)), variance.sqrt()) - wanted;
     let by_nodes = mean(&|bounded, normal| response(bounded + own * normal)) - wanted;
     assert!(by_moments.abs() > 1e-4, "the two laws differ here: {by_moments:e}");

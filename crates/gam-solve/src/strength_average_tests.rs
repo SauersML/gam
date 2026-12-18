@@ -1,4 +1,5 @@
 use super::*;
+use gam_linalg::faer_ndarray::FaerCholesky;
 use ndarray::array;
 
 fn penalty(root: Array2<f64>, first: usize, total_dim: usize) -> CanonicalPenalty {
@@ -16,6 +17,22 @@ fn penalty(root: Array2<f64>, first: usize, total_dim: usize) -> CanonicalPenalt
 }
 
 impl QuadraticFit<'_> {
+    /// `Z` with `Z·Zᵀ = H⁻¹`.
+    fn root(&self) -> Array2<f64> {
+        let mut hessian = self.gram.clone();
+        for (penalty, &strength) in self.penalties.iter().zip(self.strengths) {
+            let columns = penalty.col_range.clone();
+            hessian.slice_mut(s![columns.clone(), columns]).scaled_add(strength, &penalty.local);
+        }
+        let upper = hessian.cholesky(Side::Lower).expect("a mode").lower_triangular().reversed_axes();
+        inverse_of_upper(&upper)
+    }
+
+    fn averaged(&self, index: usize, walls: Option<&Walls>) -> Option<StrengthAverage> {
+        let fit = self.whitened(&self.root(), walls).expect("a root");
+        self.averaged_over(index, &fit, None, walls).expect("the line has an average")
+    }
+
     fn smoothing_correction(
         &self,
         inverse_root: &Array2<f64>,
@@ -23,7 +40,7 @@ impl QuadraticFit<'_> {
         slopes: &Array2<f64>,
         walls: Option<&Walls>,
     ) -> Result<AveragedCorrection, String> {
-        let averages = self.averages(rho_covariance.nrows(), walls, None);
+        let averages = self.averages(inverse_root, rho_covariance.nrows(), walls, None);
         let law = averages.and_then(|averages| self.combined(averages, rho_covariance, slopes));
         let law = law.map_err(|error| error.to_string())?.about_the_coefficients();
         law.correction(inverse_root, walls)
@@ -128,8 +145,7 @@ impl Example {
             strengths,
             noise,
         }
-        .averaged_over(index, None, None)
-        .expect("the line has an average")
+        .averaged(index, None)
         .expect("the data see the penalized directions")
     }
 
@@ -243,8 +259,7 @@ fn a_steep_slope_keeps_its_strength_far_below_the_data() {
             floor: rows * slope * slope,
         },
     }
-    .averaged_over(0, None, None)
-    .expect("the line has an average")
+    .averaged(0, None)
     .expect("the data see the slope");
     let direction = average.directions[[0, 0]];
     let between = average.between.row(0).dot(&average.between.row(0));
@@ -269,6 +284,46 @@ fn the_average_does_not_depend_on_the_strength_it_starts_from() {
     for (gap, variance) in gaps.iter().zip(laws[0].1.diag()) {
         assert!(gap.abs() <= 1e-3 * variance.sqrt(), "{} against {}", laws[1].0, laws[0].0);
     }
+}
+
+/// A penalty at its limit is 1e15 times the curvature of the data, and a sum of the two rounds the data
+/// away where no entry of the penalty is exactly zero. The strength beside it keeps its average.
+#[test]
+fn a_strength_beside_one_at_its_limit_has_its_average() {
+    let mut example = Example::new();
+    example.gram *= 1e-3;
+    example.response *= 1e-3;
+    let axis = array![0.0, 1.0, 2.0, 3.0].insert_axis(Axis(1));
+    let mirror = Array2::<f64>::eye(4) - axis.dot(&axis.t()) / 7.0;
+    let within = mirror.slice(s![1.., 1..]);
+    let turned = Example {
+        gram: mirror.dot(&example.gram).dot(&mirror),
+        response: mirror.dot(&example.response),
+        energy: example.energy,
+        penalties: example.penalties.iter().map(|part| penalty(part.root.dot(&within), 1, 4)).collect(),
+        degrees: example.degrees,
+    };
+    let strengths = array![1.5e-3, 1e13];
+    let [plain, seen] = [&example, &turned].map(|example| QuadraticFit {
+        gram: &example.gram,
+        response: &example.response,
+        penalties: &example.penalties,
+        strengths: &strengths,
+        noise: NoiseVariance::Known(1.0),
+    });
+    let root = plain.root();
+    let [expected, found] = [(plain, root.clone()), (seen, mirror.dot(&root))].map(|(fit, root)| {
+        let averages = fit.averages(&root, 1, None, None).expect("no failure");
+        let average = averages.into_iter().flatten().next().expect("an average");
+        let spread = average.between.dot(&average.between.t()) + Array2::from_diag(&average.change());
+        (average.shift, average.directions.dot(&spread).dot(&average.directions.t()))
+    });
+    let largest = |gaps: &Array2<f64>| gaps.iter().fold(0.0_f64, |largest, gap| largest.max(gap.abs()));
+    let size = largest(&expected.1);
+    let shift = (mirror.dot(&found.0) - &expected.0).insert_axis(Axis(1));
+    assert!(largest(&shift) <= 1e-6 * size.sqrt(), "{found:?} for {expected:?}");
+    let gap = mirror.dot(&found.1).dot(&mirror) - &expected.1;
+    assert!(largest(&gap) <= 1e-6 * size, "{found:?} for {expected:?}");
 }
 
 /// Three curves of four coefficients, each with a bend, a level and a slope, are read apart. A
@@ -399,7 +454,7 @@ fn many_strengths_on_the_same_directions_leave_a_positive_variance() {
     let inverse = Array2::<f64>::eye(2) * (3.0 / 16.0);
     let mut added = inverse.clone();
     for index in 0..6 {
-        let average = fit.averaged_over(index, None, None).expect("no failure").expect("an average");
+        let average = fit.averaged(index, None).expect("an average");
         let spread = average.between.dot(&average.between.t()) + Array2::from_diag(&average.change());
         added += &average.directions.dot(&spread).dot(&average.directions.t());
     }
@@ -512,8 +567,7 @@ fn a_penalty_without_data_has_no_average() {
         strengths: &array![1.0],
         noise: NoiseVariance::Known(1.0),
     }
-    .averaged_over(0, None, None)
-    .expect("no failure");
+    .averaged(0, None);
     assert!(averaged.is_none());
 }
 
@@ -530,7 +584,7 @@ fn a_likelihood_without_a_mode_of_its_own_keeps_the_first_order_part() {
         strengths: &array![2.0],
         noise: NoiseVariance::Known(1.0),
     };
-    assert!(fit.averaged_over(0, None, None).expect("no failure").is_none());
+    assert!(fit.averaged(0, None).is_none());
     let inverse = Array2::from_diag(&array![1.0 / 3.0, 1.0 / 7.0, 1.0 / 1.8]);
     let slopes = array![[0.0], [-0.4], [-0.6]];
     let averaged = fit
@@ -613,7 +667,7 @@ fn a_held_coefficient_is_an_offset_of_the_others() {
             free: array![[1.0, 0.0], [0.0, 0.0], [0.0, 1.0]],
         };
         let [held, expected] = [(&whole, Some(&walls)), (&without, None)].map(|(fit, walls)| {
-            let average = fit.averaged_over(0, walls, None).expect("no failure").expect("an average");
+            let average = fit.averaged(0, walls).expect("an average");
             let spread = average.between.dot(&average.between.t()) + Array2::from_diag(&average.change());
             let added = average.directions.dot(&spread).dot(&average.directions.t());
             (average.shift, added)
@@ -706,7 +760,7 @@ fn the_factors_give_the_same_covariance_as_the_matrix() {
             .averaged_correction(&root_of(&conditional), &rho_covariance, &slopes, walls)
             .expect("no failure")
             .expect("an average");
-        let law = fit.averaged_law(&rho_covariance, &slopes, walls);
+        let law = fit.averaged_law(&root_of(&conditional), &rho_covariance, &slopes, walls);
         let factors = law.expect("no failure").expect("an average").factors(&hessian, walls);
         assert!(!factors.narrowing.is_empty(), "no direction lost variance");
         let covariance = inverse(&factors.grown(&hessian)) * factors.noise
@@ -757,7 +811,7 @@ fn columns_that_are_almost_the_same_have_an_average() {
         // The same from the assembled Hessian, for a fit without its inverse. The Hessian alone has
         // lost the weak directions to rounding here, and `M·Mᵀ` holds them.
         let hessian = &example.gram + &penalized.t().dot(&penalized);
-        let law = fit.averaged_law(&rho_covariance, &slopes, None).expect("no failure");
+        let law = fit.averaged_law(&inverse_root, &rho_covariance, &slopes, None).expect("no failure");
         let factors = law.expect("an average").factors(&hessian, None);
         let mut inverse = Array2::<f64>::eye(powers);
         factors

@@ -4,12 +4,13 @@
 /// The deviance accumulates `n` per-row terms and the penalty `p²` products, so
 /// two evaluations that differ by less than `γ_{n+p²}·u·magnitude` differ by
 /// arithmetic, not by progress (`γ_k` is Wilkinson's growth factor for a
-/// `k`-term accumulation, `u` the unit roundoff). Exact when the accumulated
-/// terms share a sign — a GLM deviance and a PSD penalty — and a LOWER bound
-/// when a likelihood's per-row terms cancel (a survival log-density can be
-/// positive), which is the safe direction: every certificate built on this band
-/// can refuse more, never certify more. A Jeffreys term is a `p`-term log-det
-/// on top and is covered by the `p²` count.
+/// `k`-term accumulation, `u` the unit roundoff). It is a LOWER bound: the
+/// per-row terms of a likelihood can cancel (a survival log-density can be
+/// positive), and so can the products in a predictor `xᵢ·β` and in `βᵀSβ`,
+/// whose rounding goes into the value. That is the safe direction for a
+/// certificate built on this band, which can refuse more, never certify more,
+/// but a rise beyond the band is no proof that a step overshot. A Jeffreys term
+/// is a `p`-term log-det on top and is covered by the `p²` count.
 #[inline]
 pub(super) fn objective_rounding_band(n: usize, p: usize, magnitude: f64) -> f64 {
     // `accumulation_growth` IS `γ_k = k·u/(1 − k·u)`: the unit roundoff is

@@ -513,7 +513,7 @@ fn draws_under_learnable_links_match_quadrature() {
     let scale = ((trigamma(1.0) + trigamma(b)) / (2.0 * trigamma(1.0))).sqrt();
     with_link(
         "beta-logistic link",
-        InverseLink::BetaLogistic(BetaLogisticState { epsilon, log_delta: epsilon }),
+        InverseLink::BetaLogistic(BetaLogisticState::at(epsilon, epsilon)),
         Box::new(move |y, eta| {
             let failure = -b * softplus(location + scale * eta);
             if y > 0.5 { (-failure.exp_m1()).ln() } else { failure }

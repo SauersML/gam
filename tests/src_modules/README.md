@@ -11,8 +11,6 @@ items that an integration test (which sees only the public API) cannot reach:
 | --- | --- |
 | `misc/families_bms_identifiability_rigid_tests.rs` | `crates/gam-models/src/bms/mod.rs` via `include!` |
 | `optimization/families_bms_joint_hessian_hvp_correction_tests.rs` | `crates/gam-models/src/bms/mod.rs` via `include!` |
-| `smooths/basis_duchon_matern_jet_derivative_tests.rs` | `crates/gam-terms/src/basis/tests.rs` via `include!` |
-| `smooths/basis_radial_periodic_thinplate_tests.rs` | `crates/gam-terms/src/basis/tests.rs` via `include!` |
 
 So a fixture's coverage is only as live as its consumer: deleting the
 `include!`/`#[path]` line silently retires the guards in the file it names,

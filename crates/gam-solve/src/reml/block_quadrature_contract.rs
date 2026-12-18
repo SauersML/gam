@@ -32,7 +32,7 @@ impl LaplaceTrustworthiness {
     }
 }
 
-/// Moments of the per-node gradient channels under `p ∝ q·e^{−ΔF}`.
+/// The moments under `p ∝ q·e^{−ΔF}` that the gradient of `Δ_b` is assembled from.
 ///
 /// They are taken over the nodes that produced the value, so the gradient assembled from them is
 /// that value's derivative (#901).
@@ -42,24 +42,21 @@ pub struct BlockQuadratureMoments {
     pub e_t: Array1<f64>,
     /// `E_p[t tᵀ]`, shape `m × m`.
     pub e_tt: Array2<f64>,
-    /// `E_p[ngs(η̂+s)]`, length `n`, with `ngs` = [`BlockExcessTarget::displaced_neg_score`].
+    /// `E_p[ngs(η̂+s)]`, length `n`, with `ngs` = [`BlockNodeEvaluation::displaced_neg_score`].
     pub e_neg_score: Array1<f64>,
     /// Column `r` = `E_p[t_r · ngs(η̂+s)]`, shape `n × m`.
     pub e_t_neg_score: Array2<f64>,
 }
 
-/// The integrated correction `Δ_b` of one block, with its certificate and gradient parts.
+/// The integrated correction `Δ_b` of one block, with its certificate and moments.
 ///
-/// `Δ_b` depends on ρ through four channels: the integrand's explicit ρ (a), and the nodes
-/// `t = z/√λ_r`, which move with the block eigenvalues (b), the eigenvectors (c) and the mode (d).
-/// `rho_gradient` is channel (a) alone; gam-solve assembles (b)–(d) from `moments` and the fields
-/// it owns. Only the four together are the gradient.
+/// `Δ_b` depends on ρ through the nodes `t = z/√λ_r`, which move with the block's eigenvalues and
+/// eigenvectors, and through the mode. With the displacement held fixed the integrand has no ρ in
+/// it. The gradient is assembled from `moments` and the motion of these three.
 #[derive(Clone, Debug)]
 pub struct BlockQuadratureMarginal {
     /// `Δ_b`: added to the block's marginal log-likelihood, subtracted from the REML/LAML cost.
     pub value: f64,
-    /// Channel (a) of `∂Δ_b/∂ρ`, length `rho_dim()`.
-    pub rho_gradient: Array1<f64>,
     /// Gauss–Hermite order of each axis of the product rule.
     pub axis_orders: Vec<usize>,
     /// For each axis `r`, the larger `|Δ_b − Δ_b⁽ʳ⁾|` over the integrals repeated with axis `r` one
@@ -157,13 +154,13 @@ fn axis_resolved(paired_error: f64, resolution_target: f64) -> bool {
 
 /// Choose each axis's Gauss–Hermite order, once, at admission (#2623).
 ///
-/// The correction removes the `O(1/n_eff)` Laplace error, so its own quadrature error must sit
-/// below the next-order remainder. An axis is resolved when its paired difference with the two next
-/// lower rules is below `min(|Δ_b|, next_order_remainder)`, with `next_order_remainder = 1/n_eff²`.
+/// An axis is resolved when its paired difference with the two next lower rules is below
+/// `resolution_target`, the least difference that the reader of the correction can tell. A
+/// correction smaller than that needs no digit of its own.
 ///
 /// Every axis starts at order four. At orders two and three one of the lower rules is the single
-/// node at the mode, where `ΔF = 0`, so the paired difference is `|Δ_b|` itself and cannot resolve
-/// `min(|Δ_b|, ·)`.
+/// node at the mode, where `ΔF = 0`, so the paired difference is `|Δ_b|` itself and says nothing
+/// about the rule.
 ///
 /// Each step raises ONE unresolved axis by one order (#784), because raising all of them would
 /// multiply the node count by every axis's factor. It takes the axis with the most raises still
@@ -189,21 +186,20 @@ fn axis_resolved(paired_error: f64, resolution_target: f64) -> bool {
 pub fn select_block_quadrature_orders(
     corrector: &dyn LaplaceMarginalCorrector,
     target: &dyn BlockExcessTarget,
-    next_order_remainder: f64,
+    resolution_target: f64,
 ) -> Result<BlockQuadratureMarginal, BlockQuadratureOrderRefusal> {
     let m = target.block_dim();
     let mut axis_orders = vec![4usize; m];
     // Each axis's paired difference at every order evaluated, for its contraction rate.
     let mut errors_by_order = vec![BTreeMap::<usize, f64>::new(); m];
-    // The axis raised on the last step, with its paired difference and target, for a refusal.
-    let mut raising: Option<(usize, f64, f64)> = None;
+    // The axis raised on the last step, with its paired difference, for a refusal.
+    let mut raising = (0, f64::INFINITY);
     loop {
         let marginal = match corrector.block_quadrature_marginal_correction(target, &axis_orders)
         {
             Ok(marginal) => marginal,
             Err(cause) => {
-                let (axis, paired_error, resolution_target) =
-                    raising.unwrap_or((0, f64::INFINITY, next_order_remainder));
+                let (axis, paired_error) = raising;
                 return Err(BlockQuadratureOrderRefusal {
                     axis,
                     axis_orders,
@@ -213,7 +209,6 @@ pub fn select_block_quadrature_orders(
                 });
             }
         };
-        let resolution_target = marginal.value.abs().min(next_order_remainder);
         for (axis, &error) in marginal.axis_quadrature_errors.iter().enumerate() {
             errors_by_order[axis].insert(axis_orders[axis], error);
         }
@@ -286,7 +281,7 @@ pub fn select_block_quadrature_orders(
                 axis_orders,
             });
         }
-        raising = Some((axis, marginal.axis_quadrature_errors[axis], resolution_target));
+        raising = (axis, marginal.axis_quadrature_errors[axis]);
         axis_orders[axis] += 1;
     }
 }
@@ -357,7 +352,7 @@ pub struct BlockQuadratureOrderStep {
     pub axis_quadrature_errors: Vec<f64>,
     /// `|Δ_b|` at `axis_orders`.
     pub abs_value: f64,
-    /// `min(|Δ_b|, next-order remainder)` at `axis_orders`.
+    /// What the search was asked to resolve.
     pub resolution_target: f64,
     /// The unresolved axis the search raises by one order next.
     pub raised_axis: usize,
@@ -396,102 +391,21 @@ impl std::fmt::Display for BlockQuadratureOrderStep {
 pub trait BlockExcessTarget {
     /// The number `m` of directions integrated.
     fn block_dim(&self) -> usize;
-    /// The number of ρ coordinates the gradient is reported against.
-    fn rho_dim(&self) -> usize;
+    /// The number of observations, the length of a node's score.
+    fn rows(&self) -> usize;
     /// The eigenvalues `λ_r` of `H` along the integrated directions, length `block_dim()`.
     fn block_curvatures(&self) -> &Array1<f64>;
-    /// `ΔF(t)`; non-finite where `t` leaves the likelihood's domain.
-    fn excess(&self, t: &Array1<f64>) -> f64;
-    /// How far the computed [`Self::excess`] at `t` can sit from the exact one, from the magnitudes
-    /// its sums accumulate. `ΔF` is a cancellation of like-sized terms at small `t`, so a
-    /// difference of `ΔF` values means something only above this band (#784).
-    fn excess_rounding_band(&self, t: &Array1<f64>) -> f64;
-    /// `∂ΔF/∂ρ_k` at fixed `t`, length `rho_dim()`: channel (a) of [`BlockQuadratureMarginal`].
-    fn excess_rho_gradient(&self, t: &Array1<f64>) -> Array1<f64>;
-    /// The per-row score `∂(D/2φ)/∂η` at `η̂ + s(t)`, one entry per observation. It is the only
-    /// per-node ingredient of the gradient channels (b)–(d) that the assembly cannot rebuild. A
-    /// failure in one row rejects the whole score.
-    fn displaced_neg_score(&self, t: &Array1<f64>) -> Result<Array1<f64>, String>;
-    /// The same score at the mode `η̂`.
-    fn base_neg_score(&self) -> Result<Array1<f64>, String>;
+    /// Every COLUMN of `nodes` as a displacement `t`, in their order. A part that is not `wanted`
+    /// may be left out.
+    fn evaluate(&self, nodes: &Array2<f64>, wanted: NodeParts) -> Vec<BlockNodeEvaluation>;
 
-    /// The most bytes one node holds live inside a batch evaluation: everything the implementor
+    /// The most bytes one node holds live inside [`Self::evaluate`]: everything the implementor
     /// allocates per node (displacements, the returned score and its entry, row transients).
     ///
     /// The corrector reserves `B` times this on the memory governor before it evaluates a batch of
     /// `B` nodes, so an implementor that changes what a batch allocates changes this with it.
     /// `None` when the count overflows `usize`.
     fn node_working_bytes(&self) -> Option<usize>;
-
-    /// `excess(t)` and `displaced_neg_score(t)` together, so an implementor can share the
-    /// displacement and the row jet. The score is `None` exactly when the excess is non-finite.
-    fn excess_with_displaced_neg_score(&self, t: &Array1<f64>) -> (f64, Option<Array1<f64>>) {
-        let excess = self.excess(t);
-        if excess.is_finite() {
-            match self.displaced_neg_score(t) {
-                Ok(score) => (excess, Some(score)),
-                Err(_) => (f64::INFINITY, None),
-            }
-        } else {
-            (excess, None)
-        }
-    }
-
-    /// [`Self::excess_with_displaced_neg_score`] at every COLUMN of `draws`, shape
-    /// `block_dim() × n_draws`. An override may share the linear algebra (one BLAS-3 product over
-    /// all columns); the values must be those of the single calls.
-    fn excess_with_displaced_neg_score_batch(
-        &self,
-        draws: &Array2<f64>,
-    ) -> Vec<(f64, Option<Array1<f64>>)> {
-        let n_draws = draws.ncols();
-        let mut out = Vec::with_capacity(n_draws);
-        let mut t = Array1::<f64>::zeros(draws.nrows());
-        for s in 0..n_draws {
-            t.assign(&draws.column(s));
-            out.push(self.excess_with_displaced_neg_score(&t));
-        }
-        out
-    }
-
-    /// [`Self::excess`] at every column of `nodes`, for the error rules, which read no score.
-    fn excess_batch(&self, nodes: &Array2<f64>) -> Vec<f64> {
-        let mut out = Vec::with_capacity(nodes.ncols());
-        let mut t = Array1::<f64>::zeros(nodes.nrows());
-        for column in nodes.columns() {
-            t.assign(&column);
-            out.push(self.excess(&t));
-        }
-        out
-    }
-
-    /// [`Self::excess_with_displaced_neg_score_batch`] with each node's
-    /// [`Self::excess_rounding_band`]: what an adaptive rule needs to decide a node's cell and to
-    /// integrate its moments, from one evaluation. An infeasible node has no score and a zero band.
-    /// An override can form the band in the same row sweep.
-    fn excess_band_and_displaced_neg_score_batch(
-        &self,
-        draws: &Array2<f64>,
-    ) -> Vec<BlockNodeEvaluation> {
-        let mut t = Array1::<f64>::zeros(draws.nrows());
-        self.excess_with_displaced_neg_score_batch(draws)
-            .into_iter()
-            .zip(draws.columns())
-            .map(|((excess, displaced_neg_score), column)| {
-                let rounding_band = if excess.is_finite() && displaced_neg_score.is_some() {
-                    t.assign(&column);
-                    self.excess_rounding_band(&t)
-                } else {
-                    0.0
-                };
-                BlockNodeEvaluation {
-                    excess,
-                    rounding_band,
-                    displaced_neg_score,
-                }
-            })
-            .collect()
-    }
 
     /// The feasible interval of a one-axis block, when the likelihood is defined only on part of
     /// the axis. `None` means every `t` is in the domain, or that the target does not describe it.
@@ -505,16 +419,36 @@ pub trait BlockExcessTarget {
     }
 }
 
-/// One node of [`BlockExcessTarget::excess_band_and_displaced_neg_score_batch`].
+/// What a rule reads of a node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeParts {
+    /// The excess alone, for a rule that only measures an error.
+    Excess,
+    /// The score too, for the moments.
+    Score,
+    /// The score and the rounding band, for a rule that decides by the excess where to refine.
+    ScoreAndBand,
+}
+
+/// One node of [`BlockExcessTarget::evaluate`].
 #[derive(Clone, Debug)]
 pub struct BlockNodeEvaluation {
-    /// `ΔF(t)`; non-finite for an infeasible node.
+    /// `ΔF(t)`; non-finite where `t` leaves the likelihood's domain.
     pub excess: f64,
-    /// [`BlockExcessTarget::excess_rounding_band`] at `t`; zero for an infeasible node.
+    /// How far the computed excess can sit from the exact one, from the magnitudes its sums
+    /// accumulate. `ΔF` is a cancellation of like-sized terms at small `t`, so a difference of
+    /// `ΔF` values means something only above this band (#784).
     pub rounding_band: f64,
-    /// [`BlockExcessTarget::displaced_neg_score`] at `t`; `None` exactly when the node
-    /// is infeasible.
+    /// The per-row score `∂(D/2φ)/∂η` at `η̂ + s(t)`, one entry per observation. It is the only
+    /// per-node ingredient of the gradient that the assembly cannot rebuild. A failure in one row
+    /// makes the node infeasible.
     pub displaced_neg_score: Option<Array1<f64>>,
+}
+
+impl BlockNodeEvaluation {
+    /// A node outside the likelihood's domain, which carries no mass.
+    pub const INFEASIBLE: Self =
+        Self { excess: f64::INFINITY, rounding_band: 0.0, displaced_neg_score: None };
 }
 
 /// One end of a one-axis block's feasible interval ([`BlockExcessTarget::axis_truncation`]).
@@ -539,7 +473,7 @@ pub trait BlockAxisTruncation {
     fn lower(&self) -> Option<BlockAxisCut>;
     /// `None` when the domain is unbounded above.
     fn upper(&self) -> Option<BlockAxisCut>;
-    /// `∂ΔF/∂t` at `t`, given [`BlockExcessTarget::displaced_neg_score`] there.
+    /// `∂ΔF/∂t` at `t`, given [`BlockNodeEvaluation::displaced_neg_score`] there.
     fn excess_slope(&self, t: f64, displaced_neg_score: &Array1<f64>) -> f64;
 }
 
@@ -559,7 +493,7 @@ pub trait LaplaceMarginalCorrector: Send + Sync {
         c_weights: &Array1<f64>,
     ) -> Result<(f64, Array1<f64>), String>;
 
-    /// Integrate `Δ_b` and its gradient parts with the product Gauss–Hermite rule of these orders.
+    /// Integrate `Δ_b` and its moments with the product Gauss–Hermite rule of these orders.
     fn block_quadrature_marginal_correction(
         &self,
         target: &dyn BlockExcessTarget,
@@ -592,7 +526,7 @@ pub trait LaplaceMarginalCorrector: Send + Sync {
     /// few bisections.
     ///
     /// The partition starts as the whole axis, and the cell with the largest error share is
-    /// bisected until the axis error resolves `min(|Δ|, next_order_remainder)`. The returned
+    /// bisected until the axis error resolves `resolution_target`. The returned
     /// partition is latched: every later evaluation uses
     /// [`Self::composite_axis_marginal_correction_on_partition`], so the criterion is one fixed
     /// rule's value, smooth in ρ, and its gradient is that rule's derivative.
@@ -603,7 +537,7 @@ pub trait LaplaceMarginalCorrector: Send + Sync {
     fn composite_axis_marginal_correction(
         &self,
         target: &dyn BlockExcessTarget,
-        next_order_remainder: f64,
+        resolution_target: f64,
     ) -> Result<CompositeAxisMarginal, BlockQuadratureOrderRefusal>;
 
     /// The composite rule on the interior `breakpoints` of a latched admission. No cell is

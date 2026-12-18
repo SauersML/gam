@@ -622,18 +622,6 @@ impl JointPenaltyBundle {
         }
     }
 
-    /// Add the diagonal of the Hessian of [`Self::quadratic`] to `diag`.
-    pub fn add_diag(&self, diag: &mut Array1<f64>) {
-        for (root, &lam) in self.roots.iter().zip(self.lambdas.iter()) {
-            for (i, column) in root.columns().into_iter().enumerate() {
-                diag[i] += lam * column.dot(&column);
-            }
-        }
-        if let Some(held) = self.held_everywhere() {
-            diag.zip_mut_with(&held.direction, |entry, &v| *entry += held.strength * v * v);
-        }
-    }
-
     /// Add the Hessian of [`Self::quadratic`] to the full `matrix`.
     pub fn add_to_matrix(&self, matrix: &mut Array2<f64>) {
         assert_eq!(matrix.nrows(), matrix.ncols());
@@ -731,13 +719,10 @@ mod tests {
             bundle.add_to_matrix(&mut hessian);
             let mut along = Array1::zeros(4);
             bundle.add_curvature_into(delta.view(), &mut along);
-            let mut diagonal = Array1::zeros(4);
-            bundle.add_diag(&mut diagonal);
             let change = bundle.quadratic((&beta + &delta).view()) - bundle.quadratic(beta.view());
             let model = gradient.dot(&delta) + 0.5 * delta.dot(&along);
             assert!((change - model).abs() < 1e-13 * change.abs().max(1.0), "{change} against {model}");
             assert!((&hessian.dot(&delta) - &along).iter().all(|gap| gap.abs() < 1e-13));
-            assert!((&hessian.diag() - &diagonal).iter().all(|gap| gap.abs() < 1e-13));
         }
         let narrow = HeldDirection { direction: array![1.0], strength: 1.0, place: 0.0 };
         assert!(penalties.clone().holding(narrow).is_err());

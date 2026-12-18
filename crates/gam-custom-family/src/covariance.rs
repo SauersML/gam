@@ -36,46 +36,6 @@ pub(crate) fn joint_penalty_gradient(
     out
 }
 
-/// The positive diagonal metric of the penalized Hessian: `|diag(H)|` plus the absolute
-/// row sums of the penalty blocks. It is the trust-region metric.
-///
-/// A symmetric decomposition resolves the metric only to `p·ε·‖D‖₂`, so an entry at or below
-/// that band is indistinguishable from zero and is raised to it. The band scales with the
-/// metric. A metric without a positive entry has no scale, and is the Euclidean one.
-///
-/// A negative diagonal of an observed Hessian is real curvature scale, so its magnitude
-/// enters. The row sum bounds the action of a penalty whose mass lies off its diagonal,
-/// as that of a high-order difference penalty does. `diag(S)` understates its scale,
-/// and conjugate gradients then crawl where the likelihood curvature vanishes (#715).
-pub(crate) fn joint_penalty_preconditioner_diag(
-    base_diagonal: &Array1<f64>,
-    ranges: &[(usize, usize)],
-    s_lambdas: &[Array2<f64>],
-    joint_full_width: Option<&gam_problem::JointPenaltyBundle>,
-) -> Array1<f64> {
-    assert!(s_lambdas.len() <= ranges.len());
-    let mut diag = base_diagonal.mapv(f64::abs);
-    for (s_lambda, &(start, end)) in s_lambdas.iter().zip(ranges) {
-        assert_eq!(s_lambda.dim(), (end - start, end - start));
-        for (entry, row) in diag.slice_mut(s![start..end]).iter_mut().zip(s_lambda.rows()) {
-            *entry += row.iter().map(|value| value.abs()).sum::<f64>();
-        }
-    }
-    if let Some(bundle) = joint_full_width
-        && !bundle.is_empty()
-    {
-        bundle.add_diag(&mut diag);
-    }
-    let largest =
-        diag.iter().filter(|value| value.is_finite()).fold(0.0_f64, |size, value| size.max(*value));
-    let floor = if largest > 0.0 {
-        2.0 * diag.len() as f64 * gam_linalg::roundoff::UNIT_ROUNDOFF * largest
-    } else {
-        1.0
-    };
-    diag.mapv(|value| if value.is_finite() && value > floor { value } else { floor })
-}
-
 pub(crate) fn add_joint_penalty_to_matrix(
     matrix: &mut Array2<f64>,
     ranges: &[(usize, usize)],
@@ -152,34 +112,6 @@ pub fn projected_linear_constraint_stationarity_vector(
     .map(|(projected, _active)| projected)
 }
 
-/// The gradient `residual` of the penalized objective without the multipliers of each
-/// block's tight rows.
-///
-/// At a minimum over `Aβ ≥ b` that gradient is `Aᵀλ` with `λ ≥ 0` and `λᵢ(Aᵢβ − bᵢ) = 0`,
-/// so the part it removes is no convergence defect. A block whose projection fails keeps
-/// its raw gradient, which is the stricter reading (#1025).
-pub(crate) fn projected_stationarity(
-    mut residual: Array1<f64>,
-    states: &[ParameterBlockState],
-    block_constraints: &[Option<ConstraintSet>],
-) -> Array1<f64> {
-    let mut start = 0;
-    for (state, constraints) in states.iter().zip(block_constraints) {
-        let end = start + state.beta.len();
-        if let Some(constraints) = constraints
-            && let Some(projected) = projected_linear_constraint_stationarity_vector(
-                &residual.slice(s![start..end]).to_owned(),
-                &state.beta,
-                constraints,
-            )
-        {
-            residual.slice_mut(s![start..end]).assign(&projected);
-        }
-        start = end;
-    }
-    residual
-}
-
 /// The joint log-likelihood score `∇ℓ` that per-block working sets hold.
 ///
 /// A diagonal working set stores `z = η + (∂ℓ/∂η)/w`, so its block's score is
@@ -233,22 +165,6 @@ pub(crate) fn exact_newton_joint_gradient_from_eval(
         score.extend(block_score);
     }
     Ok(Array1::from_vec(score))
-}
-
-/// The gradient `residual` of the penalized objective at a mode, projected
-/// ([`projected_stationarity`]) for the implicit-function correction.
-pub(crate) fn exact_newton_joint_kkt_residual_for_ift(
-    residual: Array1<f64>,
-    states: &[ParameterBlockState],
-    block_constraints: &[Option<ConstraintSet>],
-) -> Result<ProjectedKktResidual, CustomFamilyError> {
-    let residual = projected_stationarity(residual, states, block_constraints);
-    if let Some((index, value)) = residual.indexed_iter().find(|(_, value)| !value.is_finite()) {
-        return Err(CustomFamilyError::NumericalFailure {
-            reason: format!("the projected KKT residual has {value} at coefficient {index}"),
-        });
-    }
-    Ok(ProjectedKktResidual::from_active_projected(residual))
 }
 
 /// Positive-definite gate + exact inverse of a converged posterior precision.
@@ -351,7 +267,7 @@ fn improper_penalty_null_posterior(
 /// The Gaussian of precision `ambient⁻¹` truncated to `constraints`: its covariance, geometry
 /// and mean. `gradient` is `∇F` at `mode`, so the ambient centre is the Newton point from there.
 fn truncated_posterior(
-    ambient: Array2<f64>,
+    ambient: &Array2<f64>,
     mode: Array1<f64>,
     gradient: &Array1<f64>,
     constraints: LinearInequalityConstraints,
@@ -364,14 +280,11 @@ fn truncated_posterior(
     };
     let center = &mode - &ambient.dot(gradient);
     let correction =
-        constrained_posterior_correction_from_covariance(&ambient, &center, &constraints)?;
+        constrained_posterior_correction_from_covariance(ambient, &center, &constraints)?;
     let geometry =
         ConstrainedPosteriorGeometry::with_moments(constraints, mode, center, correction);
     let mean = geometry.posterior_mean()?;
-    let covariance = match geometry.correction()? {
-        Some(correction) => correction.apply_to_covariance(&ambient),
-        None => ambient,
-    };
+    let covariance = geometry.covariance(ambient)?;
     Ok((covariance, geometry, mean))
 }
 
@@ -522,7 +435,7 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
             ) {
                 Ok(ambient) => {
                     let (covariance, geometry, mean) =
-                        truncated_posterior(ambient, mode, &inner.gradient, constraints)?;
+                        truncated_posterior(&ambient, mode, &inner.gradient, constraints)?;
                     (Some(covariance), geometry.with_added_curvature(added), Some(mean))
                 }
                 // The mode is honest and is kept, without a covariance.
@@ -1266,6 +1179,28 @@ mod required_covariance_tests {
                 && covariance[[0, 1]].abs() <= 1e-14,
             "Cov[β] = diag({variance:e}, 1/2), got {covariance:?}"
         );
+    }
+
+    /// A coefficient that its score presses far outside the bound keeps next to nothing of its
+    /// variance `1/h`. Taken as `1/h` less what the bound removes, one in five of these came out
+    /// below zero.
+    #[test]
+    fn a_coefficient_held_on_its_bound_has_no_negative_variance() {
+        for information in (1..=40).map(f64::from) {
+            let variance = posterior_of_block(
+                1,
+                Array2::zeros((1, 1)),
+                1,
+                array![0.0],
+                &array![[information]],
+                array![1e9],
+                true,
+            )
+            .expect("a proper posterior on the half-line")
+            .covariance_conditional
+            .expect("requested truncated covariance")[[0, 0]];
+            assert!((0.0..=1e-15).contains(&variance), "information {information}: {variance:e}");
+        }
     }
 
     /// #2299: `M` is singular along `e₃` where the likelihood carries nothing

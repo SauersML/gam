@@ -17,7 +17,7 @@ import numpy as np
 
 from ._binding import rust_module
 from .errors import DataError, FormulaError
-from ._tables import _reject_unsupported_dtype, _table_column_views
+from ._tables import _column_payload, _reject_unsupported_dtype, _table_column_views
 from ._warnings import emit_inference_warnings
 
 if TYPE_CHECKING:
@@ -94,11 +94,11 @@ def _reading(value: Any) -> float | None:
     return float(value) if value is not None and _same_value(value, value) else None
 
 
-def _is_categorical(values: np.ndarray) -> bool:
-    """A covariate column is categorical when it is not numeric: strings,
-    booleans, pandas categoricals. Numeric codes stay continuous; declare
-    such a column categorical by giving it string labels."""
-    return values.dtype.kind in ("O", "U", "S", "b")
+def _covariate(name: str, view: Any) -> Any:
+    """A covariate column as every table hands it to the engine, but truth values as the labels
+    ``"False"`` and ``"True"``: they are levels here."""
+    values = np.asarray(view)
+    return [str(v) for v in values] if values.dtype.kind == "b" else _column_payload(name, view)
 
 
 class EventHistoryPredictor:
@@ -518,7 +518,8 @@ def fit_event_history(
     and the covariate columns, one row per covariate segment (a subject's
     covariates are constant from ``start`` until its next segment), or is absent
     for a model of time alone. String, boolean or categorical covariate columns
-    are categorical covariates; numeric columns are continuous. ``formula``
+    are categorical covariates; numeric columns are continuous. A missing cell in
+    one is refused. ``events`` may be ``[]`` when ``marks`` is given. ``formula``
     is the right-hand side of a gam formula over the covariate columns and
     ``time``, e.g. ``"x + s(time)"``, or ``"1"`` for an intercept alone.
 
@@ -555,6 +556,8 @@ def fit_event_history(
     same model at rank zero, where there are no loadings to centre.
     """
     rust = rust_module()
+    if isinstance(events, (list, tuple)) and not events:  # Records name the columns, and there are none.
+        events = dict.fromkeys((id_column, "time", "mark"), ())
     subject_table, event_table = _columns(subjects), _columns(events)
     subject_values = _column(subject_table, id_column, "subjects")
     subject_ids = _labels(subject_values, "subject identifiers")
@@ -587,20 +590,15 @@ def fit_event_history(
         _numbers(event_table, "value", "events", _reading)
         if "value" in event_table else [None] * len(event_time)
     )
-    covariate_table = (
+    covariate_views = (
         {id_column: subject_values, "start": subject_table["entry"]}
-        if covariates is None else _columns(covariates)
+        if covariates is None else _table_column_views(covariates)[0]
     )
-    covariate_names = [c for c in covariate_table if c not in (id_column, "start")]
-    # A string, boolean or categorical column crosses as its labels and any
-    # other column as numbers; the native cohort encoder codes both, as the CLI's does.
-    columns: list[list[Any]] = []
-    for name in covariate_names:
-        values = covariate_table[name]
-        columns.append(
-            [str(v) for v in values] if _is_categorical(values)
-            else _numbers(covariate_table, name, "covariates")
-        )
+    columns = [
+        (name, _covariate(name, view))
+        for name, view in covariate_views.items() if name not in (id_column, "start")
+    ]
+    covariate_table = {name: np.asarray(view) for name, view in covariate_views.items()}
     segment_start = _numbers(covariate_table, "start", "covariates")
     segment_subject = []
     for v in _column(covariate_table, id_column, "covariates"):
@@ -645,8 +643,7 @@ def fit_event_history(
             )
     native = rust.fit_event_history(
         declared_marks,
-        covariate_names,
-        columns,
+        rust.encoded_table_from_columns(columns, []) if columns else None,
         subject_ids,
         entry,
         exit_,

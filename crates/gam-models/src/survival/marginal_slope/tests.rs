@@ -2404,8 +2404,7 @@ fn time_penalties_are_seeded_against_the_part_they_act_on_3061() {
 #[test]
 fn survival_intercept_root_does_not_follow_its_warm_seed_2971() {
     use super::family::{
-        SurvivalInterceptSlotKind, SurvivalInterceptWarmStartCache, hash_intercept_warm_start_key,
-        new_intercept_warm_start_cache,
+        SurvivalInterceptSlotKind, SurvivalInterceptWarmStartCache, new_intercept_warm_start_cache,
     };
     let score_runtime = test_deviation_runtime();
     let link_runtime = test_link_deviation_runtime();
@@ -2449,19 +2448,14 @@ fn survival_intercept_root_does_not_follow_its_warm_seed_2971() {
     let beta_w = Array1::from_iter((0..w_dim).map(|k| 0.035 * (k as f64 + 0.7).cos()));
 
     let cold = make_family(None);
-    let (a_cold, rate_cold) = cold
-        .solve_row_survival_intercept_with_slot(q1v, gv, Some(&beta_h), Some(&beta_w), None)
-        .expect("cold survival intercept solve");
+    let cold = cold.flex_rows(Some(&beta_h), Some(&beta_w)).expect("cold rows");
+    let (a_cold, rate_cold) =
+        cold.intercept(q1v, gv, None).expect("cold survival intercept solve");
 
     // The slot is keyed on every input of the exit equation, exactly as the
     // production solve keys it; the entry equation at `q₀` shares the
     // coefficients and the row but must not share the key.
-    let law = cold.flex_law_grid(Some(0)).expect("row law");
-    let probit_scale = cold.probit_frailty_scale();
-    let exit_key =
-        hash_intercept_warm_start_key(q1v, gv, probit_scale, law, Some(&beta_h), Some(&beta_w));
-    let entry_key =
-        hash_intercept_warm_start_key(q0v, gv, probit_scale, law, Some(&beta_h), Some(&beta_w));
+    let (exit_key, entry_key) = (cold.key(q1v, gv), cold.key(q0v, gv));
     assert_ne!(
         exit_key, entry_key,
         "equations with different targets must not share a warm-start key"
@@ -2470,23 +2464,17 @@ fn survival_intercept_root_does_not_follow_its_warm_seed_2971() {
     cache.store(0, SurvivalInterceptSlotKind::Exit, a_cold + 0.5, exit_key);
     let warm = make_family(Some(Arc::clone(&cache)));
     let (a_warm, rate_warm) = warm
-        .solve_row_survival_intercept_with_slot(
-            q1v,
-            gv,
-            Some(&beta_h),
-            Some(&beta_w),
-            Some((0, SurvivalInterceptSlotKind::Exit)),
-        )
+        .flex_rows(Some(&beta_h), Some(&beta_w))
+        .and_then(|rows| rows.intercept(q1v, gv, Some((0, SurvivalInterceptSlotKind::Exit))))
         .expect("warm-seeded survival intercept solve");
 
     // The resolution is the solve's own.
     let log_target = crate::probability::normal_logcdf(q1v);
     let log_slope = rate_cold.abs();
     let [.., summed] = cold
-        .flex_deviations(Some(&beta_h), Some(&beta_w))
-        .expect("deviations")
+        .deviations
         .at_slope(gv)
-        .log_tail(CalibrationLaw::declared(law), a_cold, 1.0)
+        .log_tail(CalibrationLaw::declared(None), a_cold, 1.0)
         .expect("row calibration at its root");
     let rounding = crate::latent_anchor::anchor_residual_rounding(log_target, 0) + summed;
     let resolution = crate::latent_anchor::anchor_residual_resolution(a_cold, log_slope, rounding);
@@ -2536,17 +2524,17 @@ fn flex_survival_anchoring_residual_matches_its_calibration_and_the_rigid_form_2
     );
     let law = normal_quantile_law(4001);
     for &(q, slope) in &[(-1.5, 0.4), (0.3, 0.8), (2.0, -0.6)] {
-        let (flex_residual, _, _, _) = family
-            .flex_survival_anchoring_residual(q, slope, beta_h, None, &law)
-            .expect("flex anchoring residual");
+        let residual = |beta_h| {
+            family.flex_rows(beta_h, None).and_then(|rows| rows.anchoring_residual(q, slope, &law))
+        };
+        let (flex_residual, _, _, _) = residual(beta_h).expect("flex anchoring residual");
         assert!(
             flex_residual.abs() < 1e-5,
             "under the program's own N(0, 1) the flex residual must vanish: q={q} slope={slope} \
              residual={flex_residual:e}"
         );
-        let (through_flex, sd_through_flex, scale_through_flex, _) = family
-            .flex_survival_anchoring_residual(q, slope, None, None, &law)
-            .expect("rigid anchoring residual through the flex program");
+        let (through_flex, sd_through_flex, scale_through_flex, _) =
+            residual(None).expect("rigid anchoring residual through the flex program");
         let (rigid, sd_rigid, scale_rigid, _) =
             crate::bms::estimated_latent_law::closed_form_survival_anchoring_residual(
                 q,
@@ -2634,21 +2622,12 @@ fn link_deviation_row_likelihood_is_c1_across_its_support_end_2971() {
     let breakpoints = link_runtime.breakpoints();
     let right_end = breakpoints[breakpoints.len() - 1];
     let last_interior = breakpoints[breakpoints.len() - 2];
+    let rows = family.flex_rows(Some(&beta_h), Some(&beta_w)).expect("rows");
     let argument = |q1: f64| -> f64 {
-        let (a1, _) = family
-            .solve_row_survival_intercept_with_slot(q1, gv, Some(&beta_h), Some(&beta_w), None)
-            .expect("exit intercept solve");
+        let (a1, _) = rows.intercept(q1, gv, None).expect("exit intercept solve");
         a1 + gv * z_obs
     };
-    let neglog = |q1: f64| -> f64 {
-        let point = timepoint_exact::flex_row::FlexRowPoint {
-            q: [q0v, q1, qd1v],
-            slope: gv,
-            beta_h: Some(&beta_h),
-            beta_w: Some(&beta_w),
-        };
-        family.flex_row_value_at(0, &point).expect("row neglog")
-    };
+    let neglog = |q1: f64| rows.value(0, [q0v, q1, qd1v], gv).expect("row neglog");
 
     // The argument rises with q₁; bisect until the bracket stops shrinking.
     let (mut lo, mut hi) = (-4.0_f64, right_end + 2.0);

@@ -339,10 +339,9 @@ mod standard_convergence_gate_tests {
     }
 
     #[test]
-    fn survival_gate_rejects_every_exhausted_or_stalled_status() {
+    fn survival_gate_rejects_every_unfinished_status() {
         assert!(PirlsStatus::Converged.is_converged());
         for status in [
-            PirlsStatus::StalledAtValidMinimum,
             PirlsStatus::MaxIterationsReached,
             PirlsStatus::LmStepSearchExhausted,
             PirlsStatus::Unstable,

@@ -1097,6 +1097,9 @@ pub struct FitOptions {
     /// basis of another size shares and the normalized `λ` does not. An entry that
     /// is not finite is not known, and the search places it as in a first fit.
     pub start_log_strengths: Option<Vec<f64>>,
+    /// The likelihood that fit ended at. Where this one searches the shape of its link, or the
+    /// parameters of its likelihood, beside the strengths, it starts from the values there.
+    pub start_likelihood: Option<LikelihoodSpec>,
     /// The fit is only where another search starts. Its own search stops at the first
     /// certified point. It admits no block correction there and does not follow the
     /// criterion along level smoothing parameters: the later search does that at its own
@@ -1121,6 +1124,7 @@ impl Default for FitOptions {
             rho_prior: gam_problem::RhoPrior::default(),
             evidence_only: false,
             start_log_strengths: None,
+            start_likelihood: None,
             preliminary: false,
         }
     }
@@ -1905,8 +1909,8 @@ pub(crate) fn validate_fitted_link_estimation(
             finite("mixture_link_param_covariance", covariance.iter().flatten())
         }
         FittedLinkState::BetaLogistic { state, covariance } => {
-            finite("beta_logistic_epsilon", [&state.epsilon])?;
-            finite("beta_logistic_log_delta", [&state.log_delta])?;
+            finite("beta_logistic_epsilon", [&state.epsilon()])?;
+            finite("beta_logistic_log_delta", [&state.log_delta()])?;
             finite("beta_logistic_param_covariance", covariance.iter().flatten())
         }
     }

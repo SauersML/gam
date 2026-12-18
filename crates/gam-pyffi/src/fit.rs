@@ -2,9 +2,7 @@
 //! fit, and the choice between topologies.
 
 use crate::convert::json_to_py;
-use crate::errors::{
-    detach_py_result, detach_typed_py_result, py_value_error, workflow_error_to_pyerr,
-};
+use crate::errors::{detach_typed_py_result, py_value_error, workflow_error_to_pyerr};
 use crate::saved_model::{PyFittedModel, open_saved_model};
 use crate::table::PyEncodedTable;
 use crate::PyObject;
@@ -147,7 +145,7 @@ fn select_topology_table(
     let dataset = &rows.dataset;
     let candidates = serde_json::from_str(candidates_json)
         .map_err(|err| py_value_error(format!("invalid topology candidate: {err}")))?;
-    let (ranked, failures) = detach_py_result(py, "select_topology_table", move || {
+    let race = move || {
         let selection = gam_inference::predict::topology_selection::select_topology(
             dataset,
             &formula,
@@ -157,13 +155,12 @@ fn select_topology_table(
         let ranked = selection
             .ranked
             .into_iter()
-            .map(|row| match row.model.to_saved_bytes() {
-                Ok(saved) => Ok((row.name, row.score, saved)),
-                Err(error) => Err(error.to_string()),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+            .map(|row| Ok((row.name, row.score, row.model.to_saved_bytes()?)))
+            .collect::<Result<Vec<_>, WorkflowError>>()?;
         Ok((ranked, selection.failures))
-    })?;
+    };
+    let (ranked, failures) =
+        detach_typed_py_result(py, "select_topology_table", race, workflow_error_to_pyerr)?;
     let ranked = ranked
         .into_iter()
         .map(|(name, score, saved)| {

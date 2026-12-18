@@ -771,7 +771,7 @@ mod tests {
 
     #[test]
     fn an_adaptive_link_without_its_fitted_state_is_refused() {
-        let state = gam_problem::BetaLogisticState { epsilon: 0.7, log_delta: -0.4 };
+        let state = gam_problem::BetaLogisticState::at(0.7, -0.4);
         let family = LikelihoodSpec::new(ResponseFamily::Binomial, InverseLink::BetaLogistic(state));
         let mut fit = mean_fit(array![0.0], array![[0.25]]);
         let served = |fit: &UnifiedFitResult| {

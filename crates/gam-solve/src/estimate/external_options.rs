@@ -140,8 +140,8 @@ pub(crate) fn resolved_external_inverse_link(
             EstimationError::InvalidInput(format!("invalid blended inverse link: {e}"))
         })?));
     }
-    if let Some(BetaLogisticState { epsilon, log_delta }) = beta_logistic {
-        return BetaLogisticState::new(epsilon, log_delta)
+    if let Some(state) = beta_logistic {
+        return BetaLogisticState::new(state.epsilon(), state.log_delta())
             .map(InverseLink::BetaLogistic)
             .map_err(EstimationError::InvalidInput);
     }
