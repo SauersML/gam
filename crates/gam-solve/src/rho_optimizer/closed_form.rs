@@ -73,6 +73,7 @@ pub(crate) struct ClosedForm<F> {
     capability: OuterCapability,
     formula: F,
     published: fn(&OuterEval),
+    rank: Option<fn(&Array1<f64>) -> CriterionRank>,
     pub(crate) asked: Vec<(OuterEvalOrder, Array1<f64>)>,
     pub(crate) installed: Vec<Array1<f64>>,
 }
@@ -86,6 +87,7 @@ impl OuterProblem {
             capability: self.capability(),
             formula,
             published: |_| {},
+            rank: None,
             asked: Vec::new(),
             installed: Vec::new(),
         }
@@ -99,6 +101,11 @@ where
     /// What every evaluation with a derivative publishes beside its answer.
     pub(crate) fn publishing(self, published: fn(&OuterEval)) -> Self {
         Self { published, ..self }
+    }
+
+    /// The rank the criterion keeps at a point, which it tells of its last evaluation.
+    pub(crate) fn ranked(self, rank: fn(&Array1<f64>) -> CriterionRank) -> Self {
+        Self { rank: Some(rank), ..self }
     }
 
     /// The certificate's verdict on a search that claims to have converged at `rho`, and the
@@ -165,6 +172,11 @@ where
             Solver::Arc => OuterEvalOrder::ValueGradientHessian,
         };
         self.eval_with_order(rho, order).map(drop)
+    }
+
+    fn criterion_rank(&self) -> Option<CriterionRank> {
+        let (_, latest) = self.asked.last()?;
+        self.rank.map(|rank| rank(latest))
     }
 
     fn reset(&mut self) {}
