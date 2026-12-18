@@ -84,7 +84,7 @@ pub struct MarginalSlopeRows {
     pub(crate) marginal: DesignMatrix,
     pub(crate) marginal_offset: Array1<f64>,
     /// The design and the offset of each score's slope.
-    pub(crate) slopes: Vec<(DesignMatrix, Array1<f64>)>,
+    pub slopes: Vec<(DesignMatrix, Array1<f64>)>,
     /// The slope's entry and exit-rate designs, where it varies along follow-up (gam#2765).
     pub(crate) slope_follow_up: Option<(DesignMatrix, DesignMatrix)>,
     pub(crate) scores: ScoreRows,
