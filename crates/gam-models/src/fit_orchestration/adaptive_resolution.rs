@@ -69,19 +69,13 @@ pub(super) fn fit_at_certified_resolution(
         let nests = first.adaptive_bases.iter().map(|basis| basis.as_ref().is_some_and(can_nest));
         nests.map(|nests| if nests { usize::MAX } else { 0 }).collect()
     });
-    let most_centers: Vec<usize> = standard_result(&current).map_or_else(Vec::new, |first| {
-        let start = |basis: &_| gam_terms::smooth::adaptive_resolution_of(basis)?.scalar();
-        let starts = first.adaptive_bases.iter().map(|basis| basis.as_ref().and_then(start));
-        starts.map(|start| most_grown_centers(data.values.nrows(), start.unwrap_or(0))).collect()
-    });
     let mut notes = FitNotes::default();
     let mut smaller: Vec<(FitConfig, FormulaFitResult)> = Vec::new();
     loop {
         if standard_result(&current).is_some_and(grows_by_degree) {
             current.check_bases(data);
         }
-        let sizes = (&mut open[..], &most_centers[..]);
-        let larger = certified_refinement(formula, data, &config, &current, sizes, &mut notes)?;
+        let larger = certified_refinement(formula, data, &config, &current, &mut open, &mut notes)?;
         let Some(larger) = larger else {
             break;
         };
@@ -153,14 +147,14 @@ fn certified_refinement(
     data: &Dataset,
     config: &FitConfig,
     current: &FormulaFitResult,
-    (open, most_centers): (&mut [usize], &[usize]),
+    open: &mut [usize],
     notes: &mut FitNotes,
 ) -> Result<Option<(FitConfig, FormulaFitResult)>, WorkflowError> {
     let Some(current_standard) = standard_result(current) else {
         return Ok(None);
     };
     let mut refinements =
-        adaptive_refinements(current_standard, data, open, most_centers, &mut notes.advisories)?;
+        adaptive_refinements(current_standard, data, open, &mut notes.advisories)?;
     if refinements.is_empty() {
         return Ok(None);
     }
@@ -275,8 +269,7 @@ fn certified_refinement(
         if let Some(best) = best {
             return Ok(Some(best.fit));
         }
-        let notes = &mut notes.advisories;
-        refinements = adaptive_refinements(current_standard, data, open, most_centers, notes)?;
+        refinements = adaptive_refinements(current_standard, data, open, &mut notes.advisories)?;
     }
     Ok(None)
 }
@@ -880,9 +873,8 @@ fn widest_dense_hessian() -> usize {
 
 /// The most work ([`work_of_a_fit`]) for which a smooth without a size of its own grows. It takes
 /// about ten seconds on four cores, whatever the shape of the table: 520 centers in 2,000 rows, 350
-/// in 50,000, 200 in 200,000. Every smooth may still take the first step up from its start, which
-/// grows with the rows, and `k=` sets any number. A wave with twelve periods around a sphere needs
-/// 512 in 3,000 rows: 256 show nothing of it.
+/// in 50,000, 200 in 200,000. A smooth that starts with more keeps them, and `k=` sets any number.
+/// A wave with twelve periods around a sphere needs 512 in 3,000 rows: 256 show nothing of it.
 const WORK_OF_THE_LARGEST_GROWTH: f64 = 9e9;
 
 /// The operations of a fit with `centers` dense columns, up to one common factor: `n·k²` for their
@@ -894,31 +886,28 @@ fn work_of_a_fit(rows: usize, centers: usize) -> f64 {
     centers * centers * (rows + 60.0 * centers)
 }
 
-/// The most centers that a smooth which starts with `start` grows to in a table with `rows`.
-fn most_grown_centers(rows: usize, start: usize) -> usize {
+/// The most centers that a smooth in a table with `rows` grows to.
+fn most_grown_centers(rows: usize) -> usize {
     let affordable = |&centers: &usize| work_of_a_fit(rows, centers) <= WORK_OF_THE_LARGEST_GROWTH;
-    let most = (1..).take_while(affordable).last().unwrap_or(0);
-    most.max(gam_terms::basis::refined_num_centers(start))
+    (1..).take_while(affordable).last().unwrap_or(0)
 }
 
 /// The next nested chain level of every `open` adaptive term of the converged
 /// `result`, in formula order, in each of its [`growth_directions`] that the fit
 /// gives a reason for. A term with no identifiable next level is closed; one that
-/// needs none stays open, and one on centers grows to its `most_centers` at most. The B-splines
-/// that are sized by their evidence share one allowance ([`LOSS_PER_DEGREE_OF_FREEDOM`]). `notes`
-/// says where this machine's memory ends the sizes compared, and where a size is not certified.
+/// needs none stays open. The B-splines that are sized by their evidence share one allowance
+/// ([`LOSS_PER_DEGREE_OF_FREEDOM`]). `notes` says where this machine's memory
+/// ends the sizes compared, and where a size is not certified.
 fn adaptive_refinements(
     result: &StandardFitResult,
     data: &Dataset,
     open: &mut [usize],
-    most_centers: &[usize],
     notes: &mut Vec<String>,
 ) -> Result<Vec<AdaptiveRefinement>, WorkflowError> {
     let term_count = result.resolvedspec.smooth_terms.len();
     if result.adaptive_bases.len() != term_count
         || result.design.smooth.terms.len() != term_count
         || open.len() != term_count
-        || most_centers.len() != term_count
     {
         return Err(raised_fit_failure(
             FailureCategory::Invariant,
@@ -962,11 +951,12 @@ fn adaptive_refinements(
         let support = gam_terms::smooth::adaptive_resolution_support(basis, values)
             .ok_or_else(|| invariant("references covariates the data does not carry"))?;
         let mut support = support.at_most(open[term_index] - 1);
-        if let AdaptiveResolution::Centers(_) = current {
+        if let AdaptiveResolution::Centers(centers) = current {
             let grown = |support: &AdaptiveResolution| {
                 gam_terms::smooth::refined_adaptive_resolution(&current, support).exceeds(&current)
             };
-            let within_reach = support.clone().at_most(most_centers[term_index]);
+            let most = most_grown_centers(values.nrows()).max(centers);
+            let within_reach = support.clone().at_most(most);
             if grown(&support) && !grown(&within_reach) {
                 let note = format!(
                     "Adaptive resolution: '{term_name}' has {current}, and a smooth without a size \
@@ -1161,8 +1151,7 @@ mod adaptive_spatial_resolution_tests {
         let outcome = fit_once("y ~ s(x)", &data, &config).expect("the tone fits");
         let fit = standard_result(&outcome).expect("a standard fit");
         let ask = |open: usize| {
-            let found =
-                adaptive_refinements(fit, &data, &mut [open], &[usize::MAX], &mut Vec::new());
+            let found = adaptive_refinements(fit, &data, &mut [open], &mut Vec::new());
             found.expect("a matching term list").pop()
         };
         let knots = |resolution: &AdaptiveResolution| match resolution {
@@ -1248,13 +1237,10 @@ mod adaptive_spatial_resolution_tests {
     /// before a fit takes minutes, and a few thousand rows more never allow more centers.
     #[test]
     fn a_smooth_grows_as_far_as_one_fit_is_affordable() {
-        let most = [2_000, 3_000, 20_000, 50_000, 200_000, 1_000_000];
-        let most = most.map(|rows| most_grown_centers(rows, 10));
+        let most = [2_000, 3_000, 20_000, 50_000, 200_000, 1_000_000].map(most_grown_centers);
         assert!(most.is_sorted_by(|a, b| a > b), "{most:?}");
         assert!((512..896).contains(&most[1]) && most[0] < 896, "{most:?}");
         assert!((216..432).contains(&most[3]), "{most:?}");
-        // The start grows with the rows, and the first step up from it is always open.
-        assert_eq!([100_000, 1_000_000].map(|rows| most_grown_centers(rows, 143)), [286, 286]);
     }
 
     /// A trial size under constraints is judged by its evidence and forms no moments, whatever
@@ -1331,9 +1317,8 @@ mod adaptive_spatial_resolution_tests {
     ) -> Vec<AdaptiveResolution> {
         let (data, outcome) = fitted(formula, start, noise, surface);
         let fit = standard_result(&outcome).expect("a standard fit");
-        let levels =
-            adaptive_refinements(fit, &data, &mut [usize::MAX], &[usize::MAX], &mut Vec::new())
-                .expect("a matching term list");
+        let levels = adaptive_refinements(fit, &data, &mut [usize::MAX], &mut Vec::new())
+            .expect("a matching term list");
         levels.into_iter().map(|level| level.proposed).collect()
     }
 
@@ -1390,8 +1375,7 @@ mod adaptive_spatial_resolution_tests {
         };
         let outcome = fit_once("y ~ fs(x, g)", &data, &config).expect("the waves fit");
         let fit = standard_result(&outcome).expect("a standard fit");
-        let found =
-            adaptive_refinements(fit, &data, &mut [usize::MAX], &[usize::MAX], &mut Vec::new());
+        let found = adaptive_refinements(fit, &data, &mut [usize::MAX], &mut Vec::new());
         let found = found.expect("a matching term list");
         let [refinement] = found.as_slice() else { panic!("{found:?}") };
         let size = refinement.proposed.scalar();
@@ -1436,8 +1420,7 @@ mod adaptive_spatial_resolution_tests {
     /// The size that a fit of one smooth asks for.
     fn asked_size(data: &Dataset, outcome: &FormulaFitResult) -> Option<usize> {
         let fit = standard_result(outcome).expect("a standard fit");
-        let found =
-            adaptive_refinements(fit, data, &mut [usize::MAX], &[usize::MAX], &mut Vec::new());
+        let found = adaptive_refinements(fit, data, &mut [usize::MAX], &mut Vec::new());
         let found = found.expect("a matching term list");
         found.first().and_then(|refinement| refinement.proposed.scalar())
     }
@@ -1592,8 +1575,7 @@ mod adaptive_spatial_resolution_tests {
             let outcome = fit_once(formula, &data, &config).expect("the waves fit");
             let fit = standard_result(&outcome).expect("a standard fit");
             assert!(!fit.evidence_only, "the fit has its posterior already");
-            let found =
-                adaptive_refinements(fit, &data, &mut [usize::MAX], &[usize::MAX], &mut Vec::new());
+            let found = adaptive_refinements(fit, &data, &mut [usize::MAX], &mut Vec::new());
             let found = found.expect("a matching term list");
             found.first().and_then(|refinement| refinement.proposed.scalar())
         };
