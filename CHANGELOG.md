@@ -3,6 +3,9 @@
 - **A marginal slope with residual columns no longer promises a second derivative it lacks.** Under the
   Jeffreys prior its search was told that the criterion has an exact Hessian, and each point that asked
   for one was refused. The search now runs on the exact gradient there.
+- **A yes/no fit with a noise formula knows which directions its penalties leave free.** It read them off
+  the eigenvalues of the stored penalty, where rounding can make a free direction look penalized. It now takes
+  the number known from the construction, as every other fit with a noise formula does.
 - **A bent link no longer refines its starting point at great cost.** The first fit under `linkwiggle()`, and
   the one before a search over length scales, only say where the next search starts. They still corrected their
   criterion for the shape of the posterior, and the result was thrown away. For a yes/no answer with 3,000
@@ -92,6 +95,9 @@
   draw from their own likelihood, with `method == "hmc"`. With few rows the approximation put the spread too
   low, because its center ignores what the mean took from the residuals. A fit whose outcomes are
   separated by a covariate keeps the approximation, and so does a joint expectile fit.
+- **`sample()` draws from the exact posterior of a transformation-normal model.** The draws came from a
+  normal distribution, cut where the transformation would fall. They now come from the model's own
+  likelihood inside the same bounds, with `method == "hmc"`.
 - **`threshold_time_k` and `sigma_time_k` no longer end in an internal error.** They let the location or the
   scale of a location-scale survival model vary along follow-up. The search counted the smoothing
   parameters of the covariates alone, without those of the time margin.
@@ -267,6 +273,7 @@ posterior diagnostic, and in `gamfit.reml` `gaussian_reml_fit_formula`, `init_la
 - The smoothing of a binomial fit with a learned link is chosen by a corrected criterion, so these fits change.
 - `summary()` has one p-value for each smooth, and it hardly depends on how the other smooths were shrunk. Interactions have one, and so do smooths without a second penalty.
 - Event-history fits take a third less time: 80 s instead of 120 s for 120 people with 704 events, on seven threads. The saved model is the same.
+- Event histories with a hidden factor: forecasts for sixty people take 1.8 s instead of 15.3 s, both in a build with debug checks. In a model of eight kinds of events with a slow factor, a solve takes about 3 Newton steps instead of 125.
 - A default smooth starts with a small basis and grows while the data ask for more. It now stops when everything still to be gained is too small to matter: about what a 1% larger error of the fit would be worth. In 5,400 simulated data sets with one smooth, this changed the error by at most 0.30% on average (standard error 0.10%) in any of 72 situations. In 20 simulated settings with several smooths it was 0.08% on average and 0.60% at worst.
 - A default `te(x, z)` is refined only along the covariates that its residuals ask for, with one refit for each step. Where twice the resolution is too much for the data but the residuals still show a clear pattern, it now tries a step of half that size: on three of five simulated waves across both covariates (800 rows) the error fell by a quarter to almost a half, for up to two more seconds.
 - Marginal-slope fits for yes/no outcomes take about as long as in 0.1.277: 7 to 8 s instead of 6 for a plain fit with 6,000 rows, 182 to 184 s instead of 201 to 206 for 16,000 rows with 13 smoothing parameters. Small fits can take longer: 2.3 s instead of 1.7 with 768 rows. The search now looks for a better optimum far from its first solutions only once, from the best of its starts. Looking from every start gave a slightly lower criterion in 3 of 90 simulated tables, by 0.0064, 0.0014 and 0.0010; the error of the predicted risk differed by at most 0.0002 ([#4580](https://github.com/SauersML/gam/issues/4580)).

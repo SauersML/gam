@@ -5,9 +5,11 @@ use crate::common::{dataset, saved};
 use gam::data::EncodedDataset;
 use gam::inference::model::FittedModel;
 use gam::predict::input::build_transformation_normal_observed_scores;
+use gam::families::gamlss::SavedRows;
 use gam::sample::{CHAINS, PosteriorSampler, SamplingConfig, sample_saved_model};
 use gam::test_support::rng::TestRng;
 use gam::test_support::synthetic::SplitMixNormalRng;
+use gam::transformation_normal::TransformationNormalPosterior;
 use gam::FitConfig;
 use gam_math::probability::{normal_cdf, standard_normal_quantile};
 use ndarray::Array1;
@@ -60,28 +62,51 @@ fn ctn_recovers_the_true_lognormal_transform_2600() {
     assert!(distance < limit, "the levels are {distance} from uniform, over {limit}");
 }
 
-/// The published coefficients are the mean of a normal law cut off where the transformation
-/// falls. The sampler once cut that mean's own normal law a second time, and called the
-/// draws converged without looking (#3724).
+/// The transformation rises where `β` lies in a cone with its tip at zero, so no flow along `β`
+/// leaves the cone. With `p` coefficients and `g` the slope of the log posterior the mean of
+/// `β·g + p` is then zero, and so is that of the slope in the free location. The sampler once
+/// drew from a normal law around the published mean, cut at the cone a second time, and called
+/// the draws converged without looking (#3724).
 #[test]
-fn transformation_normal_draws_come_from_the_persisted_truncated_law_3724() {
+fn transformation_normal_draws_come_from_the_likelihood_of_the_fit_3724() {
     let (_, data, model) = lognormal();
     let config = SamplingConfig { n_samples: 1000, seed: 3724 };
     let headers = model.training_headers.as_ref();
     let draws =
         sample_saved_model(&model, data.values.view(), &data.column_map(), headers, &config)
             .expect("posterior draws");
-    assert_eq!(draws.sampler, PosteriorSampler::TruncatedLaplaceHmc);
+    assert!(matches!(draws.sampler, PosteriorSampler::ReflectiveHmc { .. }), "{:?}", draws.sampler);
     assert_eq!(draws.samples.nrows(), 1000 * CHAINS);
     assert!(draws.converged, "rhat {}, ess {}", draws.rhat, draws.ess);
-    let published = &model.fit_result.as_ref().expect("a saved fit").beta;
-    assert_eq!(draws.samples.ncols(), published.len());
-    for (j, wanted) in published.iter().enumerate() {
-        let (mean, sd) = (draws.posterior_mean[j], draws.posterior_std[j]);
-        let rounding = draws.samples.nrows() as f64 * f64::EPSILON * wanted.abs();
-        let limit = 5.0 * sd / draws.ess.sqrt() + rounding;
-        let gap = (mean - wanted).abs();
-        assert!(gap <= limit, "{j}: the draws have the mean {mean}, not {wanted}");
+    let (rows, columns) = (data.values.nrows(), data.column_map());
+    let posterior = TransformationNormalPosterior::of_saved(
+        &model,
+        SavedRows {
+            data: data.values.view(),
+            col_map: &columns,
+            training_headers: headers,
+            response: data.values.column(columns["y"]).to_owned(),
+            prior_weights: Array1::ones(rows),
+            offset: Array1::zeros(rows),
+            offset_noise: Array1::zeros(rows),
+        },
+    )
+    .expect("the density");
+    let p = draws.samples.ncols();
+    let mut slope = Array1::zeros(p);
+    let (outward, location): (Vec<f64>, Vec<f64>) = draws
+        .samples
+        .rows()
+        .into_iter()
+        .map(|beta| {
+            posterior.log_density(&beta.to_owned(), &mut slope).expect("a density at every draw");
+            (beta.dot(&slope) + p as f64, slope[0])
+        })
+        .unzip();
+    for (what, values) in [("flow along the draw", outward), ("slope in the location", location)] {
+        let values = Array1::from_vec(values);
+        let (mean, error) = (values.mean().expect("draws"), values.std(1.0) / draws.ess.sqrt());
+        assert!(mean.abs() <= 5.0 * error, "mean {what}: {mean}, error {error}");
     }
 }
 

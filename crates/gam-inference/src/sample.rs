@@ -53,6 +53,7 @@ use gam_models::survival::{
 };
 use gam_models::fit_orchestration::drivers::BoundedTangent;
 use gam_models::gamlss::{LocationScalePosterior, SavedRows};
+use gam_models::transformation_normal::TransformationNormalPosterior;
 use gam_models::inference::model::FittedEstimator;
 use gam_models::inference::model_payload_builders::RealizedRawPenaltyTopology;
 use gam_models::wiggle::{
@@ -204,10 +205,10 @@ fn saved_event_codes(
 ///   survival models draw the Laplace posterior.
 /// * Location-scale models run the same sampler on their exact posterior, with the
 ///   coefficients of a link wiggle inside their constraints.
-/// * Bernoulli marginal-slope models draw the Laplace posterior, truncated to the persisted coefficient cone whenever the fit
-///   certified one. Transformation-normal always draws its persisted
-///   monotonicity-cone-truncated posterior with the exact reflective HMC of
-///   [`crate::truncated_gaussian`].
+/// * Transformation-normal models run it on theirs, inside the cone where the transformation
+///   rises.
+/// * Bernoulli marginal-slope models draw the Laplace posterior, truncated to the persisted
+///   coefficient cone whenever the fit certified one.
 pub fn sample_saved_model(
     model: &SavedModel,
     data: ArrayView2<'_, f64>,
@@ -241,15 +242,7 @@ pub fn sample_saved_model(
             sample_approximation(model, cfg, "bernoulli marginal-slope posterior")
         }
         PredictModelClass::TransformationNormal => {
-            // The CTN posterior is the Laplace Gaussian TRUNCATED to the
-            // monotonicity cone Γ = Ψ Aᵀ ≥ 0 (gam#2306 §5). The fit persists
-            // that law's identity — the KKT mode, the ambient centre
-            // `mode − Σ·∇` and the exact `A β ≥ b` — and publishes the
-            // truncated posterior MEAN as its coefficients, so the reported
-            // coefficient vector is neither the centre nor the start of the
-            // draw (gam#3724). Sample the persisted law exactly.
-            let fit = fit_result_from_saved_model_for_prediction(model)?;
-            sample_saved_posterior(&fit, cfg, None)
+            sample_transformation_normal(model, data, col_map, training_headers, cfg)
         }
     }
 }
@@ -473,26 +466,52 @@ fn sample_location_scale(
         return sample_approximation(model, cfg, "location-scale posterior");
     }
     saved_cone(model, &fit).map_err(|reason| format!("location-scale posterior: {reason}"))?;
-    let response = parse_formula(&model.formula)?.response;
-    let response = data.column(resolve_role_col(col_map, &response, "response")?).to_owned();
-    let [offset, offset_noise] = saved_offsets(model, data, col_map)?;
-    let posterior = LocationScalePosterior::of_saved(
-        model,
-        SavedRows {
-            data,
-            col_map,
-            training_headers,
-            response,
-            prior_weights: saved_prior_weights(model, data, col_map)?,
-            offset,
-            offset_noise,
-        },
-    )
-    .map_err(|reason| format!("location-scale posterior: {reason}"))?;
+    let rows = saved_rows(model, data, col_map, training_headers)?;
+    let posterior = LocationScalePosterior::of_saved(model, rows)
+        .map_err(|reason| format!("location-scale posterior: {reason}"))?;
     let chain = || -> LogDensity<'_> {
         Box::new(|beta, gradient| posterior.log_density(beta, gradient))
     };
     sample_saved_posterior(&fit, cfg, Some(&chain))
+}
+
+/// Draws of a transformation-normal model from its own likelihood.
+fn sample_transformation_normal(
+    model: &SavedModel,
+    data: ArrayView2<'_, f64>,
+    col_map: &HashMap<String, usize>,
+    training_headers: Option<&Vec<String>>,
+    cfg: &SamplingConfig,
+) -> Result<PosteriorSamples, String> {
+    let fit = fit_result_from_saved_model_for_prediction(model)?;
+    let rows = saved_rows(model, data, col_map, training_headers)?;
+    let posterior = TransformationNormalPosterior::of_saved(model, rows)
+        .map_err(|reason| format!("transformation-normal posterior: {reason}"))?;
+    let chain = || -> LogDensity<'_> {
+        Box::new(|beta, gradient| posterior.log_density(beta, gradient))
+    };
+    sample_saved_posterior(&fit, cfg, Some(&chain))
+}
+
+/// What the likelihood of a saved model reads from its training rows.
+fn saved_rows<'a>(
+    model: &SavedModel,
+    data: ArrayView2<'a, f64>,
+    col_map: &'a HashMap<String, usize>,
+    training_headers: Option<&'a Vec<String>>,
+) -> Result<SavedRows<'a>, String> {
+    let response = parse_formula(&model.formula)?.response;
+    let response = data.column(resolve_role_col(col_map, &response, "response")?).to_owned();
+    let [offset, offset_noise] = saved_offsets(model, data, col_map)?;
+    Ok(SavedRows {
+        data,
+        col_map,
+        training_headers,
+        response,
+        prior_weights: saved_prior_weights(model, data, col_map)?,
+        offset,
+        offset_noise,
+    })
 }
 
 /// Draws of a location-scale survival model from its own likelihood. A fit that armed its Jeffreys
