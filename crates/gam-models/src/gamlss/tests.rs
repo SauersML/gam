@@ -579,7 +579,6 @@ fn warped_rows() -> (BinomialLocationScaleWiggleFamily, [ParameterBlockState; 3]
 /// Last timed 2026-12-18 on a Xeon 6975P-C, µs per pass over the fixture's rows: 0.24 against 5.4.
 #[test]
 fn release_measure_bls_wiggle_order2_rows_vs_per_column_tower_932() {
-    use super::super::binomial_q_derivs::binomial_neglog_q_derivatives_dispatch;
     use gam_math::jet_scalar::{JetField, JetScalar, Order2};
     use gam_math::paired_timing::{SpeedGate, batched, paired_interleaved};
 
