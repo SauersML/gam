@@ -1,25 +1,17 @@
 use super::*;
 
-/// Re-export of the neutral basis-error contract. #1521: `BasisError` lives
-/// in `gam-problem` so `EstimationError` can wrap it (`#[from]`) without a
-/// back-edge; gam-terms re-exports it to preserve `gam_terms::basis::BasisError`.
 pub use gam_problem::{BasisError, CovariateSpan};
-
-// ============================================================================
-// Unified Basis Generation API
-// ============================================================================
 
 /// Which functions `create_basis` evaluates.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BasisOptions {
     /// Derivative order; 0 is the value.
     pub derivative_order: usize,
-    /// Basis family to evaluate.
     pub basis_family: BasisFamily,
 }
 
 impl BasisOptions {
-    /// Create options for evaluating basis functions (no derivative).
+    /// The values of B-splines.
     pub const fn value() -> Self {
         Self {
             derivative_order: 0,
@@ -27,7 +19,7 @@ impl BasisOptions {
         }
     }
 
-    /// Create options for evaluating first derivatives of basis functions.
+    /// Their first derivatives.
     pub const fn first_derivative() -> Self {
         Self {
             derivative_order: 1,
@@ -35,7 +27,7 @@ impl BasisOptions {
         }
     }
 
-    /// Create options for evaluating second derivatives of basis functions.
+    /// Their second derivatives.
     pub const fn second_derivative() -> Self {
         Self {
             derivative_order: 2,
@@ -43,7 +35,7 @@ impl BasisOptions {
         }
     }
 
-    /// Create options for evaluating I-spline basis values.
+    /// The values of I-splines.
     pub const fn i_spline() -> Self {
         Self {
             derivative_order: 0,
@@ -52,44 +44,31 @@ impl BasisOptions {
     }
 }
 
-/// Basis-family selector for 1D spline evaluation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BasisFamily {
-    /// Standard B-splines.
     #[default]
     BSpline,
-    /// I-splines: integrated M-splines, implemented by right-cumulative
-    /// sums of B-splines at degree k+1.
+    /// Integrated M-splines: sums of B-splines of one degree more, taken from the right.
     ISpline,
 }
 
-/// Specifies the source of knots for basis generation.
+/// Where `create_basis` takes its knots from.
 #[derive(Clone, Debug)]
 pub enum KnotSource<'a> {
-    /// Use a pre-computed knot vector.
     Provided(ArrayView1<'a, f64>),
-    /// Generate uniformly spaced knots based on data range.
+    /// Equally spaced.
     Generate {
-        /// Data range (min, max) for knot placement.
         data_range: (f64, f64),
-        /// Number of internal knots to place between boundaries.
         num_internal_knots: usize,
     },
 }
-/// Thin-plate regression spline basis and penalty.
+
+/// A thin-plate regression spline and its penalties.
 ///
-/// The returned basis has columns `[K_c | P]` where:
-/// - `K_c` is the constrained radial basis block (`K * Z`) with
-///   `P(knots)^T * α = 0` enforced via nullspace projection
-/// - `P` is the polynomial null-space block of the spline's [`ThinPlateOrder`]
-///   (`[1, x_1, ..., x_d]` for `d <= 3` and more than `d + 1` centers)
-///
-/// The returned penalty matrix is block-diagonal with:
-/// - upper-left `Omega_c = Z^T Omega Z` for the constrained radial block
-/// - zero lower-right block for unpenalized polynomial terms.
-///
-/// For double-penalty GAMs, a second ridge penalty `I` is also returned so the
-/// caller can optimize `(lambda_bending, lambdaridge)` jointly.
+/// The columns are `[K·Z | P]`. `K` holds the kernel at the centers, `Z` keeps the coefficients `α`
+/// with `P(centers)ᵀ·α = 0`, and `P` holds the polynomials of the spline's [`ThinPlateOrder`]
+/// (`[1, x_1, ..., x_d]` for `d <= 3` and more than `d + 1` centers). The bending penalty is
+/// `Zᵀ·Ω·Z` on the first block and zero on the polynomials; `penalty_ridge` shrinks those.
 #[derive(Debug, Clone)]
 pub(crate) struct ThinPlateSplineBasis {
     pub basis: Array2<f64>,
@@ -97,17 +76,13 @@ pub(crate) struct ThinPlateSplineBasis {
     pub penalty_ridge: Array2<f64>,
     pub num_kernel_basis: usize,
     pub num_polynomial_basis: usize,
-    /// Wood-TPRS radial reparameterization matrix `V`.
-    ///
-    /// Rows live in the side-constrained radial coefficient space. Columns are
-    /// the retained positive bending eigendirections of `Z' Ω Z`; numerically
-    /// near-null radial directions are dropped before the basis is exposed.
-    /// Therefore `V` can be rectangular: design columns are `Φ Z V`, and the
-    /// radial penalty is `diag(Λ_retained)`.
+    /// The directions of `ZᵀΩZ` with positive bending energy, one per column. The others leave the
+    /// basis, so this can be rectangular: the design is `K·Z·V` and its penalty the diagonal of the
+    /// kept eigenvalues.
     pub radial_reparam: Array2<f64>,
 }
 
-/// Matérn smoothness parameter `nu` (half-integer variants with closed forms).
+/// The smoothness ν of a Matérn kernel. Half-integers have closed forms.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub enum MaternNu {
     Half,
@@ -118,7 +93,6 @@ pub enum MaternNu {
 }
 
 impl MaternNu {
-    /// The half-integer smoothness value ν as an `f64` (0.5, 1.5, …).
     pub const fn half_integer_value(self) -> f64 {
         match self {
             MaternNu::Half => 0.5,
@@ -152,16 +126,13 @@ pub(crate) struct DuchonBasisDesign {
     pub(crate) basis: Array2<f64>,
 }
 
-/// Boundary-condition policy for one-dimensional smooth bases.
+/// Whether a smooth of one covariate ends or goes round.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub enum OneDimensionalBoundary {
-    /// Ordinary open interval basis with clamped endpoint behavior.
     #[default]
     Open,
-    /// Periodic/cyclic basis over the half-open interval `[start, end)`.
-    ///
-    /// Values are evaluated modulo `period = end - start`; the basis and its
-    /// first `degree - 1` derivatives agree at the two endpoints for B-splines.
+    /// The two ends are one point: `x` and `x + (end − start)` give the same row, and B-splines
+    /// agree there up to their derivative `degree − 1`.
     Cyclic { start: f64, end: f64 },
 }
 
@@ -177,84 +148,56 @@ impl OneDimensionalBoundary {
     }
 }
 
-/// Which knot strategy to use for 1D B-spline bases.
+/// The knots of a B-spline basis.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum BSplineKnotSpec {
     Generate {
         data_range: (f64, f64),
         num_internal_knots: usize,
     },
-    /// Uniform cyclic B-spline basis on `[data_range.0, data_range.1)`.
-    ///
-    /// The first and last endpoints are identified, so evaluating at `x` and
-    /// `x + m * period` gives identical rows. `num_basis` is the number of
-    /// periodic control sites around the loop and must be at least
-    /// `degree + 1` for an unaliased local support stencil.
+    /// Equally spaced around the loop `[data_range.0, data_range.1)`. `num_basis` must be at least
+    /// `degree + 1`, or a function would meet itself.
     PeriodicUniform {
         data_range: (f64, f64),
         num_basis: usize,
-        /// `true` when nobody chose `num_basis`: it is the formula default's
-        /// starting resolution, which the standard formula workflow refines
-        /// from the converged fit's own evidence (see
-        /// [`BSplineKnotSpec::Automatic`]'s `adaptive`). An explicit `k=` is
-        /// `false` and honoured verbatim.
+        /// `true` when nobody chose `num_basis`, see [`BSplineKnotSpec::Automatic`].
         adaptive: bool,
     },
     Automatic {
-        /// Internal-knot count. Always resolved by the caller (the formula
-        /// default is `provisioned_internal_knots_for_column`, and the standard
-        /// workflow starts a default it grows at its pilot); the basis builder
-        /// has no second, row-count-based default of its own.
+        /// The caller always gives it. The builder has no default of its own.
         num_internal_knots: usize,
         placement: BSplineKnotPlacement,
-        /// `true` when nobody chose `num_internal_knots`: it is the formula
-        /// default's starting resolution, which the standard formula workflow
-        /// refines from the converged fit's own adequacy evidence (the same
-        /// loop that resolves `CenterStrategy::Auto` spatial smooths). An
-        /// explicit `k=`/`knots=` count is `false` and is honoured verbatim.
-        /// Freezing replaces the whole variant with `Provided`, so a fitted
-        /// model never re-reads it.
+        /// `true` when nobody chose `num_internal_knots`. The formula workflow then starts from it
+        /// and refines while the fitted model shows a need. A `k=` or `knots=` is `false` and stays
+        /// as it is.
         adaptive: bool,
     },
     Provided(Array1<f64>),
-    /// Natural cubic regression spline (`bs="cr"`) knot set (#1074).
-    ///
-    /// Unlike the open-spline variants above, these `knots` are the `k`
-    /// Lancaster–Salkauskas knots `x*_1 < … < x*_k` that *directly* index the
-    /// basis values `β_i = f(x*_i)` — the basis dimension equals `knots.len()`
-    /// (not `knots.len() - degree - 1`). The 1-D builder routes this variant to
-    /// the cubic-regression builder; the cr identity therefore round-trips
-    /// through freeze/reload by virtue of the variant itself (no separate
-    /// metadata marker is required), and tensor margins inherit cr by carrying
-    /// this knotspec into `build_bspline_basis_1d`.
+    /// A natural cubic regression spline (`bs="cr"`). Its coefficients are the values at these `k`
+    /// knots, so it has as many functions as knots.
     NaturalCubicRegression {
         knots: Array1<f64>,
     },
 }
 
-/// Internal-knot placement strategy when knots are automatically inferred.
+/// Where knots go that nobody placed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BSplineKnotPlacement {
     Uniform,
     Quantile,
-    /// The formula default, where nobody chose the number of knots (#3993). Each
-    /// knot splits the interval that holds the most distinct observed values
-    /// (ties left to right), at the coarsest dyadic point of the interval that
-    /// separates them. So the knots at `K` are among those at `K + 1`.
+    /// The formula default, where nobody chose the number of knots (#3993). Each knot splits the
+    /// interval with the most distinct observed values, the leftmost of equals, at the coarsest
+    /// dyadic point that separates them. So the knots at `K` are among those at `K + 1`.
     ///
-    /// Where the data cover the range evenly, `2^j − 1` knots are the uniform
-    /// grid. Most of the range of a skewed covariate is a tail with few rows, and
-    /// one outlier makes nearly all of it empty: a uniform grid spends its knots
-    /// there while the bulk stays coarse. This chain resolves the bulk with few
-    /// columns, and the tail once its intervals are the fullest. An interval that
-    /// holds one value gains nothing, because a knot there separates no two
-    /// observations. The chain reaches the support bound `K = u − degree − 1`,
-    /// because `K + 1` intervals over `u` distinct values always leave one that
-    /// holds two.
+    /// Where the data cover the range evenly, `2^j − 1` knots are the uniform grid. But one outlier
+    /// makes most of a range empty, and a uniform grid would spend its knots there and leave the
+    /// bulk coarse. An interval that holds one value is never split, because a knot there separates
+    /// nothing. `K` can reach `u − degree − 1` for `u` distinct values: `K + 1` intervals always
+    /// leave one that holds two.
     Fullest,
 }
 
-/// 1D B-spline basis configuration.
+/// A B-spline smooth of one covariate.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BSplineBasisSpec {
     pub degree: usize,
@@ -263,26 +206,20 @@ pub struct BSplineBasisSpec {
     pub double_penalty: bool,
     pub identifiability: BSplineIdentifiability,
     pub boundary: OneDimensionalBoundary,
-    /// Optional endpoint boundary constraints (Hermite-style pin of value and/or
-    /// derivative at the left/right knot extents). Default = `Free` on both
-    /// sides which is a no-op.
     pub boundary_conditions: BSplineBoundaryConditions,
 }
 
-/// Per-endpoint boundary constraint policy for B-spline 1D bases.
+/// What is fixed at one end of a B-spline.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
 pub enum BSplineEndpointBoundaryCondition {
-    /// No endpoint constraint.
     #[default]
     Free,
-    /// Pin the first derivative to zero at this endpoint.
+    /// The slope is zero.
     Clamped,
-    /// Hermite pin: fix the endpoint value to `value` and its first derivative
-    /// to zero.
+    /// The slope is zero and the function has this value.
     Anchored { value: f64 },
 }
 
-/// Left/right pair of B-spline endpoint constraints.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
 pub struct BSplineBoundaryConditions {
     pub left: BSplineEndpointBoundaryCondition,
@@ -295,17 +232,11 @@ impl BSplineBoundaryConditions {
             && matches!(self.right, BSplineEndpointBoundaryCondition::Free)
     }
 
-    /// Whether either endpoint fixes the function's absolute level.
+    /// Whether an end fixes the level of the function, one end or both (#2297).
     ///
-    /// An anchored endpoint (one *or* both sides) replaces the global intercept
-    /// as the level-setting constraint: the fitted function itself, not only a
-    /// centered deviation, must obey the endpoint pin. Centering that same
-    /// smooth to zero would impose a second, incompatible level constraint and
-    /// exclude every non-zero-mean anchored function from the model space, and a
-    /// free global intercept would float the whole curve off its pin. A
-    /// *two*-sided anchor fixes the level even more strongly than a one-sided
-    /// one, so it must be treated identically here — the earlier XOR (exactly
-    /// one endpoint) silently dropped both pins for the two-sided case (#2297).
+    /// It then does the intercept's work. Centering the smooth as well would exclude every anchored
+    /// function whose mean isn't zero, and a free intercept would lift the whole curve off its
+    /// anchor.
     pub const fn has_anchor(&self) -> bool {
         matches!(self.left, BSplineEndpointBoundaryCondition::Anchored { .. })
             || matches!(
@@ -314,7 +245,6 @@ impl BSplineBoundaryConditions {
             )
     }
 
-    /// Whether either endpoint carries an inhomogeneous value constraint.
     pub(crate) fn has_nonzero_anchor(&self) -> bool {
         let nonzero = |condition: BSplineEndpointBoundaryCondition| {
             matches!(
@@ -326,32 +256,21 @@ impl BSplineBoundaryConditions {
     }
 }
 
-/// Per-smooth identifiability policy for 1D B-spline bases.
-///
-/// These constraints are applied directly in the builder via a reparameterization
-/// `B_constrained = B * Z`, and every penalty matrix is projected as
-/// `S_constrained = Z' S Z`, so solver geometry stays consistent.
+/// How a B-spline smooth is told apart from the rest of the model: its design becomes `B·Z` and
+/// every penalty `Zᵀ·S·Z`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum BSplineIdentifiability {
-    /// Keep unconstrained basis columns.
     None,
-    /// Enforce weighted sum-to-zero: `B' w = 0` (or unweighted when `weights=None`).
-    // Smooth terms are centered by default to avoid intercept confounding.
+    /// `Bᵀ·w = 0`, by default with equal weights, so that the smooth can't take over the intercept.
     WeightedSumToZero { weights: Option<Array1<f64>> },
-    /// Remove intercept + linear trend in coefficient space using Greville geometry.
+    /// Without its constant and its straight line, found from the Greville abscissae.
     RemoveLinearTrend,
-    /// Enforce orthogonality to supplied design columns `C` (n x q):
-    /// `B_c' W C = 0` (or unweighted when `weights=None`).
-    ///
-    /// To enforce `[intercept, x, ...]`, provide `columns` with those columns.
+    /// `(B·Z)ᵀ·W·C = 0` for the given columns `C`.
     OrthogonalToDesignColumns {
         columns: Array2<f64>,
         weights: Option<Array1<f64>>,
     },
-    /// Apply an explicit coefficient-space transform `Z` learned at fit time.
-    ///
-    /// This freezes identifiability behavior so prediction cannot drift based on
-    /// new-data distribution. The constrained basis is `B * Z`.
+    /// The `Z` of a fitted model. A prediction must not compute one from its own rows.
     FrozenTransform { transform: Array2<f64> },
 }
 
@@ -361,27 +280,22 @@ impl Default for BSplineIdentifiability {
     }
 }
 
-/// Spatial center selection strategy.
-///
-/// `num_centers` is the exact number of knot/center rows selected by the
-/// strategy. Polynomial nullspace columns are added separately by each basis
-/// builder and must never be folded into this count.
+/// How the centers of a radial smooth are chosen. `num_centers` counts centers alone; the builders
+/// add the polynomials.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CenterStrategy {
     Auto(Box<CenterStrategy>),
-    /// Select a potentially rich knot cloud, then retain an explicit
-    /// low-dimensional spectral subspace of its kernel. The knot strategy and
-    /// retained rank are independent by construction.
+    /// Many knots, of whose kernel only the leading eigenfunctions are kept.
     DuchonSpectral {
         knots: Box<CenterStrategy>,
         basis: DuchonSpectralBasis,
     },
     UserProvided(Array2<f64>),
-    /// Joint multidimensional equal-mass partitioning in the full smooth space.
+    /// Cells with equally many rows, over all axes together.
     EqualMass {
         num_centers: usize,
     },
-    /// Covariate-representative equal-mass partitioning along one selected axis.
+    /// Cells with equally many rows along one chosen axis.
     EqualMassCovarRepresentative {
         num_centers: usize,
     },
@@ -398,12 +312,8 @@ pub enum CenterStrategy {
 }
 
 impl CenterStrategy {
-    /// The number of centers this strategy will select, computed from the
-    /// strategy alone (no data pass). `d` is the smooth's covariate
-    /// dimensionality, needed only by `UniformGrid` whose count is
-    /// `points_per_dim^d`. Adaptive-fit provenance consults this before freeze,
-    /// because the frozen center matrix can contain periodic image expansion
-    /// and therefore is not the requested resolution for the next refit.
+    /// How many centers this will select from data of `d` covariates. The frozen matrix can't tell:
+    /// in a periodic smooth it also holds the images of the centers.
     pub fn planned_num_centers(&self, d: usize) -> usize {
         match self {
             Self::Auto(inner) => inner.planned_num_centers(d),
@@ -420,37 +330,13 @@ impl CenterStrategy {
     }
 }
 
-/// Provisioned default center count for a spatial smooth (thin plate, Duchon,
-/// Matérn, constant curvature, Wahba sphere) whose size nobody chose.
+/// How many centers a radial smooth gets when nobody chose and nothing will refine it. A fit that
+/// refines starts lower, at [`starting_num_centers`].
 ///
-/// This is the size a route WITHOUT a resolution loop builds at, and the size
-/// a basis the loop cannot grow keeps (#3149). The route that does grow its
-/// bases starts them one step lower, at [`starting_num_centers`], and refines
-/// from there on the converged fit's own REML evidence.
-///
-/// # Where the number comes from
-///
-/// Two derived quantities and nothing else:
-///
-/// * [`penalized_resolution_rank`]`(n, d, `[`minimal_embedding_order`]`(d))` —
-///   the number of directions an optimally smoothed order-`m` penalized smooth
-///   on `d` covariates keeps at `n` rows, `⌈n^{d/(2m+d)}⌉`. It carries the
-///   domain dimension through the SAME exponent the smoothing rate does, which
-///   is the property the deleted `1 + 0.15·(d−1)` factor claimed and did not
-///   have: a 15%-per-axis widening keeps per-axis mesh density constant in no
-///   dimension, so in 16-D it bought a 2000-column dense block and not one
-///   extra resolved direction (#2993).
-/// * one level of [`refined_num_centers`] on top of it. The rank is the
-///   SMALLEST basis that does not bias the fit before λ is chosen; a route
-///   that will never refine has to enter above that floor, and the loop's own
-///   refinement step — every center's cell receives one new center — is the
-///   step this basis is being handed in advance instead of earning.
-///
-/// The result is held to what can be built and to what exists: the widest
-/// center set whose dense center–center Gram fits
-/// [`SPATIAL_CENTER_CENTER_MAX_BYTES`]
-/// ([`SPATIAL_CENTER_GRAM_MAX_COLUMNS`]), and the row count, since a center is
-/// a row.
+/// [`penalized_resolution_rank`] is the least number that doesn't bias the fit before its smoothing
+/// parameter is chosen, `⌈n^{d/(2m+d)}⌉` with `m` from [`minimal_embedding_order`]. One step of
+/// [`refined_num_centers`] above it is the step a fit without refinement cannot earn. More than
+/// [`SPATIAL_CENTER_GRAM_MAX_COLUMNS`] cannot be built, and more than there are rows do not exist.
 ///
 /// | n         | d=1 | d=2 | d=3 | d=5 | d=16 |
 /// |-----------|-----|-----|-----|-----|------|
@@ -460,25 +346,8 @@ impl CenterStrategy {
 /// | 100 000   | 94  | 94  | 278 | 376 | 452  |
 /// | 300 000   | 134 | 134 | 446 | 618 | 756  |
 ///
-/// The 16-D column is the one #2993 reported: a joint Duchon over 16 ancestry
-/// PCs took 1 971 centers at n = 50 000 and the 2 000-column cap from n =
-/// 250 000 up, two dense `n x 2000` blocks in a marginal-slope fit. It now
-/// takes 326 and 694, and it keeps GROWING with n instead of saturating,
-/// because the count is a resolution rate and not a cap.
-///
-/// # What is NOT here any more
-///
-/// `C = 8`, the `n^0.4` growth exponent, the 15%-per-dimension factor, the
-/// `K_MIN = 200` floor, the `K_MAX = 2000` cap, the `n/4` conditioning cap and
-/// the `n/8` support divisor: seven hand-set constants, none of which came from
-/// the data, from `eps`, or from a stated budget (#3149). Conditioning is not
-/// bought by an `n/4` ratio — it is what the REML penalty weight λ is for, as
-/// the deleted comment itself said — and a floor of 200 columns on 1 600 rows
-/// was the cost that floor was introduced to avoid (#718).
-///
-/// # Arguments
-/// * `n` - sample size (number of observations)
-/// * `d` - covariate dimensionality (number of input variables in the smooth)
+/// No floor, cap or factor per dimension was chosen by hand (#2993, #3149). Conditioning is the
+/// smoothing parameter's work.
 pub fn default_num_centers(n: usize, d: usize) -> usize {
     let pilot = starting_num_centers(n, d, 0);
     refined_num_centers(pilot)
@@ -487,64 +356,37 @@ pub fn default_num_centers(n: usize, d: usize) -> usize {
         .max(1)
 }
 
-/// Widest center set whose dense center–center Gram is inside the basis
-/// layer's declared materialization budget: `k` centers form a `k × k` `f64`
-/// kernel matrix, so the budget bounds `k` at
-/// `sqrt(SPATIAL_CENTER_CENTER_MAX_BYTES / size_of::<f64>())`.
-///
-/// Derived from the budget rather than chosen, so moving the budget moves the
-/// width and the two cannot drift apart. It is the same budget
-/// `assert_spatial_centers_below_large_scale_cap` refuses a realized center set
-/// against, so a default can never ask for a center set the realization would
-/// then reject.
+/// The most centers whose `k × k` kernel matrix fits into [`SPATIAL_CENTER_CENTER_MAX_BYTES`], the
+/// budget that `assert_spatial_centers_below_large_scale_cap` holds a realized set against.
 pub const SPATIAL_CENTER_GRAM_MAX_COLUMNS: usize =
     (SPATIAL_CENTER_CENTER_MAX_BYTES / std::mem::size_of::<f64>()).isqrt();
 
-/// Conservative center count for a *secondary* (distributional) predictor's
-/// spatial smooth — e.g. the log-σ scale model in a Gaussian location-scale
-/// fit.
+/// How many centers a smooth of a scale or shape parameter gets when nobody chose.
 ///
-/// The mean is identified directly by the response, so it warrants the
-/// generous [`default_num_centers`] basis. A scale/shape predictor is
-/// identified only through (noisy) squared residuals: handing it a basis sized
-/// for the mean lets REML/LAML smoothing selection over-fit it, because where
-/// the fitted scale is driven small the *observed* information collapses and
-/// the determinant penalty stops holding the wiggle down (#501). This mirrors
-/// standard GAMLSS/mgcv practice of giving distribution parameters a modest
-/// default (mgcv's modest default basis for a 1-D `s()`), grown gently with
-/// dimensionality and never exceeding the generous primary-predictor default.
+/// The response shows the mean directly, but a scale only through noisy squared residuals. Where
+/// the fitted scale is small the observed information collapses, and with it the determinant that
+/// holds the wiggles down, so a basis as rich as the mean's overfits (#501).
 pub fn conservative_secondary_centers(n: usize, d: usize) -> usize {
     const BASE_1D_CENTERS: usize = 15;
     let modest = BASE_1D_CENTERS.saturating_mul(d.max(1));
     default_num_centers(n, d).min(modest).max(1)
 }
 
-/// Rank of the penalized function space that `n` rows resolve under an
-/// order-`m` roughness penalty in `d` dimensions: the smallest integer
-/// `r >= n^{d/(2m+d)}`.
+/// How many directions `n` rows resolve under a roughness penalty of order `m` in `d` dimensions:
+/// the least integer `r >= n^{d/(2m+d)}`.
 ///
-/// This is the rate at which the effective dimension of an order-`m`
-/// penalized smoother on `d` covariates grows at its REML/GCV-optimal
-/// smoothing parameter: the eigenvalues of an order-`m` roughness penalty over
-/// a `d`-dimensional domain grow as `j^{2m/d}`, so the count of directions the
-/// optimally smoothed fit keeps grows as `n^{d/(2m+d)}` (Wahba, Utreras;
-/// Claeskens, Krivobokova & Opsomer 2009 for penalized splines). A basis whose
-/// penalized span holds fewer directions biases the fit before λ is chosen; one
-/// holding more is harmless because the penalty shrinks what the data do not
-/// support. It is therefore the smallest data-derived basis resolution — the
-/// *pilot* — and the adequacy loop grows past it only on the fit's own evidence.
-///
-/// Computed exactly in integers wherever the powers fit in `u128`, so a sample
-/// size that is a perfect power (`n = 10^5`, `m = 2`, `d = 1`) is not bumped
-/// past its exact rank by floating-point rounding.
+/// The eigenvalues of that penalty grow as `j^{2m/d}`, so an optimally smoothed fit keeps a number
+/// of directions that grows as `n^{d/(2m+d)}` (Wahba; Utreras; Claeskens, Krivobokova & Opsomer
+/// 2009). A basis with fewer biases the fit before its smoothing parameter is chosen. One with more
+/// does no harm, because the penalty shrinks what the data do not support.
 pub fn penalized_resolution_rank(n: usize, d: usize, m: usize) -> usize {
     let d = d.max(1) as u32;
     let q = 2u32.saturating_mul(m.max(1) as u32).saturating_add(d);
     least_root_bound(n, d, q)
 }
 
-/// The least integer `r >= 1` with `r^den >= n^num` (`n` itself for `n <= 1`),
-/// exact in integers wherever the powers fit in `u128`.
+/// The least integer `r >= 1` with `r^den >= n^num`, `n` itself for `n <= 1`. It is exact wherever
+/// the powers fit into `u128`, so rounding cannot lift `n = 10^5` with `m = 2`, `d = 1` above 10.
 fn least_root_bound(n: usize, num: u32, den: u32) -> usize {
     if n <= 1 {
         return n;
@@ -575,67 +417,42 @@ fn greatest_common_divisor(mut a: u32, mut b: u32) -> u32 {
     a.max(1)
 }
 
-/// The least derivative order `m` whose roughness penalty is a reproducing
-/// kernel norm on `d`-dimensional space: `2m > d`, i.e. `m = ⌊d/2⌋ + 1`.
-///
-/// A radial smooth's penalty must at least embed its function space in the
-/// continuous functions (Duchon's condition), so this is the smoothness a
-/// radial basis can be assumed to carry without reading its kernel options.
-/// It is the most demanding admissible order for the pilot's rank, since a
-/// rougher order leaves more directions for the fit to resolve.
+/// The least order `m` whose roughness penalty is the norm of a reproducing kernel in `d`
+/// dimensions: `2m > d` (Duchon). Of all orders a radial smooth can have it leaves the most
+/// directions to resolve.
 pub const fn minimal_embedding_order(d: usize) -> usize {
     d / 2 + 1
 }
 
-/// Starting center count for evidence-driven spatial fitting.
-///
-/// The term's unpenalized polynomial null space (`nullspace_dim` columns) plus
-/// the [`penalized_resolution_rank`] of its minimal-embedding-order penalty:
-/// the smallest basis whose penalized span holds every direction an optimally
-/// smoothed fit on `n` rows keeps. It grows with `n` without bound other than
-/// the row count (a center is a row); the adequacy loop refines it further only
-/// when the converged fit's own evidence says the surface is under-resolved
-/// (#1689).
+/// How many centers a fit starts with that refines its smooths (#1689): the polynomials of the null
+/// space and the [`penalized_resolution_rank`] of the least smooth penalty.
 pub fn starting_num_centers(n: usize, d: usize, nullspace_dim: usize) -> usize {
     let rank = penalized_resolution_rank(n, d, minimal_embedding_order(d));
     nullspace_dim.saturating_add(rank).min(n).max(1)
 }
 
-/// One level of nested refinement of a knot grid: every one of the
-/// `internal_knots + 1` intervals is split once, giving
-/// `2 * internal_knots + 1` internal knots.
+/// One step of refinement of a grid of knots: each of the `internal_knots + 1` intervals is split
+/// once.
 ///
-/// Nesting is what makes the refined fit comparable to the current one: the
-/// old spline space is a subspace of the new, so the refined REML fit can only
-/// resolve *more*, and the evidence comparison in the adequacy loop decides
-/// whether it did. Splitting each interval once is the least nested
-/// refinement that reaches every interval — one split per interval is the
-/// smallest integer ratio above one. Where each split lands, and which
-/// intervals the data can resolve at all, is the knot chain's business
-/// ([`BSplineKnotPlacement::Fullest`]): this is only the count.
+/// The old spline space lies in the new one, so the evidence of the two fits can be compared. Where
+/// the knots go is the matter of [`BSplineKnotPlacement::Fullest`].
 pub const fn refined_internal_knots(internal_knots: usize) -> usize {
     internal_knots.saturating_mul(2).saturating_add(1)
 }
 
-/// One level of uniform nested refinement of a periodic knot grid: each of the
-/// `num_basis` intervals around the loop is split once (see
-/// [`refined_internal_knots`]).
+/// One step of refinement around a loop: each of the `num_basis` intervals is split once.
 pub const fn refined_periodic_basis(num_basis: usize) -> usize {
     num_basis.saturating_mul(2)
 }
 
-/// One level of refinement of a radial center set: every existing center's
-/// cell receives one new center, the radial analogue of splitting every knot
-/// interval once. The old centers are kept, so the new span contains the old.
+/// One step of refinement of a set of centers: each cell receives one more. The old ones stay, so
+/// the new span contains the old one.
 pub const fn refined_num_centers(centers: usize) -> usize {
     centers.saturating_mul(2)
 }
 
-/// One level of refinement of a spherical-harmonic basis of maximum degree
-/// `max_degree`: the least degree whose non-constant harmonic span
-/// `L(L + 2)` at least matches one refinement of the current span (every
-/// existing direction paired with one new one), mirroring
-/// [`refined_num_centers`] for the harmonic chart.
+/// One step of refinement of spherical harmonics: the least degree `L` whose `L(L + 2)` functions
+/// beside the constant are at least twice as many as now.
 pub fn refined_harmonic_degree(max_degree: usize) -> usize {
     let target = refined_num_centers(max_degree.saturating_mul(max_degree.saturating_add(2)));
     let mut degree = max_degree.saturating_add(1);
@@ -645,15 +462,12 @@ pub fn refined_harmonic_degree(max_degree: usize) -> usize {
     degree
 }
 
-/// The one center-placement rule for a spatial (radial-kernel) smooth of
-/// dimension `d`.
+/// Where the centers of a radial smooth of dimension `d` go.
 ///
-/// In low dimensions (`d <= 3`) a center count is a resolution request, so the
-/// centers are deterministic maximin (farthest-point) geometry: kriging and
-/// Duchon accuracy are governed by fill distance, and equal-mass midpoints
-/// leave holes and endpoint under-resolution that REML then compensates for by
-/// over-smoothing low-noise signals (#504). In higher dimensions the centers
-/// are equal-mass covariance representatives.
+/// Up to three dimensions each new center is the row farthest from the others. Kriging and Duchon
+/// errors follow the largest gap, and midpoints of cells of equal mass leave holes and bare edges,
+/// which REML answers by smoothing too much (#504). In higher dimensions they are representatives
+/// of cells of equal mass.
 pub const fn default_spatial_center_strategy(num_centers: usize, d: usize) -> CenterStrategy {
     if d <= 3 {
         CenterStrategy::FarthestPoint { num_centers }
@@ -662,8 +476,7 @@ pub const fn default_spatial_center_strategy(num_centers: usize, d: usize) -> Ce
     }
 }
 
-/// [`default_spatial_center_strategy`] for an inferred center count, wrapped in
-/// `Auto` so adaptive resolution may resize it before the centers are frozen.
+/// [`default_spatial_center_strategy`] for a number nobody chose, which the fit may refine.
 pub(crate) fn auto_spatial_center_strategy(num_centers: usize, d: usize) -> CenterStrategy {
     CenterStrategy::Auto(Box::new(default_spatial_center_strategy(num_centers, d)))
 }
@@ -694,13 +507,8 @@ pub(crate) fn center_strategy_spectral_basis(
     }
 }
 
-/// Whether a Duchon center plan is fully fit-time-resolved.
-///
-/// A spectral plan is frozen only when both pieces of fit-time state are
-/// explicit: the selected knots and the learned kernel-to-basis transform.
-/// Keeping this predicate beside the state types prevents model validation
-/// from accidentally treating the spectral wrapper itself as an unresolved
-/// center-selection strategy.
+/// Whether the plan of a Duchon smooth holds all a fit has settled: the centers and, for a spectral
+/// one, the transform learned from them.
 pub(crate) fn duchon_center_strategy_is_frozen(strategy: &CenterStrategy) -> bool {
     match strategy {
         CenterStrategy::UserProvided(_) => true,
@@ -796,7 +604,7 @@ pub fn center_strategy_with_num_centers(
     })
 }
 
-/// Thin-plate basis configuration.
+/// A thin-plate smooth.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ThinPlateBasisSpec {
     pub center_strategy: CenterStrategy,
@@ -804,45 +612,24 @@ pub struct ThinPlateBasisSpec {
     pub length_scale: f64,
     pub double_penalty: bool,
     pub identifiability: SpatialIdentifiability,
-    /// Frozen Wood-TPRS radial reparameterization. When `Some`, the builder
-    /// reuses this `(raw_radial_cols) × (kept_radial_cols)` matrix instead of
-    /// recomputing it from the constrained kernel penalty eigensystem. The
-    /// rectangular case is the truncated regression-spline path; carrying it
-    /// into prediction guarantees identical radial modes to fit-time.
+    /// The radial directions of a fitted model, which a prediction must use as they are.
     pub radial_reparam: Option<Array2<f64>>,
 }
 
-/// Per-smooth identifiability policy for spatial (TPS / Duchon) bases.
-///
-/// For a raw local basis `B` and parametric design block `C`, the orthogonalized
-/// basis is `B_c = B Z` where columns of `Z` span `null((B^T C)^T)`. This enforces:
-///   `B_c^T C = 0`
-/// in the unweighted inner product, so spatial effects cannot absorb parametric
-/// directions that actually exist in the model. The standalone basis builder has
-/// only an implicit intercept available, so it centers smooths against that
-/// intercept. The term-collection builder augments `C` with explicit linear
-/// terms when those terms are present in the formula.
+/// How a thin-plate or Duchon smooth is told apart from the parametric columns `C` of the model:
+/// its design becomes `B·Z` with `(B·Z)ᵀ·C = 0`. Alone, a smooth knows the intercept; the builder
+/// of the whole model adds the linear terms.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub enum SpatialIdentifiability {
-    /// Keep unconstrained basis columns.
     None,
-    /// Orthogonalize the smooth against model-owned parametric columns.
-    // "Magic" default for modular GAMs with explicit parametric block:
-    // keep spatial smooth orthogonal to intercept/linear terms.
-    // ApproxKind: Exact (orthogonalization is an exact projection).
     #[default]
     OrthogonalToParametric,
-    /// Freeze a fit-time transform `Z`; prediction uses `B_new * Z` unchanged.
+    /// The `Z` of a fitted model.
     FrozenTransform { transform: Array2<f64> },
 }
 
-/// User intent and resolved numeric state for a Matérn kernel length scale.
-///
-/// `Auto` remains auto-owned after the planner resolves its data-dependent
-/// numeric seed.  This is deliberately not represented by a magic floating
-/// point value: callers can distinguish an omitted `length_scale` from an
-/// explicit value before and after center planning, and subsequent κ updates
-/// preserve that provenance.
+/// The length scale of a kernel, and whose it is. An automatic one stays automatic after the
+/// planner has given it a value and while the fit searches for a better one.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub enum MaternLengthScale {
     Auto { resolved: Option<f64> },
@@ -858,8 +645,7 @@ impl MaternLengthScale {
         Self::Fixed(value)
     }
 
-    /// An engine-owned (learned) scale whose numeric value is already known,
-    /// e.g. a data-derived seed or a value replayed from a frozen fit.
+    /// An automatic scale that has a value, from the data or from a fitted model.
     pub const fn auto_resolved(value: f64) -> Self {
         Self::Auto {
             resolved: Some(value),
@@ -877,7 +663,7 @@ impl MaternLengthScale {
         }
     }
 
-    /// Install a numeric value without changing who owns the scale.
+    /// Give the scale a value. Whose it is stays.
     pub fn set_resolved(&mut self, value: f64) {
         match self {
             Self::Auto { resolved } => *resolved = Some(value),
@@ -885,8 +671,7 @@ impl MaternLengthScale {
         }
     }
 
-    /// Resolve an omitted scale exactly once.  Replanning a frozen or
-    /// κ-updated Auto scale must retain its current numeric value.
+    /// Give an automatic scale its first value. A later plan keeps the one it has.
     pub(crate) fn resolve_auto_once(&mut self, value: f64) {
         if let Self::Auto { resolved } = self
             && resolved.is_none()
@@ -896,7 +681,7 @@ impl MaternLengthScale {
     }
 }
 
-/// Matérn basis configuration.
+/// A Matérn smooth.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MaternBasisSpec {
     pub center_strategy: CenterStrategy,
@@ -905,80 +690,36 @@ pub struct MaternBasisSpec {
     pub nu: MaternNu,
     pub include_intercept: bool,
     pub identifiability: MaternIdentifiability,
-    /// Per-axis anisotropy log-scales η_a (contrasts with Ση_a = 0).
+    /// The anisotropy `η_a` of the axes, with `Ση_a = 0`: the kernel sees the distance
+    /// `r = κ·√(Σ_a exp(2η_a)·(x_a − c_a)²)`, and without it `κ·‖x − c‖`.
     ///
-    /// This implements geometric anisotropy: Λ = κA where A = diag(exp(η_a)),
-    /// det(A) = 1. The kernel is evaluated at r = κ|Ah| instead of r = κ|h|.
-    /// The decomposition preserves the isotropic scaling law for global κ
-    /// and adds d−1 shape parameters for directional relevance.
-    ///
-    /// Conditional positive definiteness is preserved under any invertible
-    /// linear coordinate transform (Schoenberg), so the kernel remains valid.
-    ///
-    /// When Some, the distance is r = √(Σ_a exp(2η_a) · (x_a - c_a)²).
-    /// When None, isotropic distance r = ‖x - c‖ is used.
+    /// The common scale κ keeps its meaning, and the axes add `d − 1` shapes. The kernel stays
+    /// positive definite under every invertible linear map (Schoenberg).
     pub aniso_log_scales: Option<Vec<f64>>,
 }
 
-/// Per-smooth identifiability policy for Matérn kernel coefficients.
-///
-/// These constraints are geometric (center-based), so they are stable across
-/// train/predict and do not depend on response weights.
+/// How a Matérn smooth is told apart from the rest of the model. The conditions are on its
+/// coefficients at the centers, so they do not depend on the rows or their weights.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub enum MaternIdentifiability {
-    /// Keep the unconstrained kernel coefficient space.
     None,
-    /// Enforce `1^T alpha = 0` at center locations (removes constant drift).
-    // Safe default with model intercepts: prevent kernel block from absorbing
-    // a global mean level.
+    /// The coefficients sum to zero, so that the smooth can't take over the mean level.
     #[default]
     CenterSumToZero,
-    /// Enforce orthogonality to `[1, c_1, ..., c_d]` at centers.
-    /// Use this when explicit linear terms should own global trends.
+    /// They are orthogonal to `[1, c_1, ..., c_d]`, for models with linear terms of their own.
     CenterLinearOrthogonal,
-    /// Freeze a fit-time transform `Z` so prediction cannot drift.
+    /// The `Z` of a fitted model.
     FrozenTransform { transform: Array2<f64> },
 }
 
-/// Duchon null-space polynomial degree.
+/// The greatest degree of the polynomials a Duchon spline leaves unpenalized, `order=` in a
+/// formula: `Zero`, `Linear` or `Degree(k)` for `k ≥ 2`. Duchon's `m` is one more, because
+/// `‖D^m f‖²` vanishes on the polynomials of degree below `m`.
 ///
-/// Controls the polynomial null space of the Duchon / polyharmonic spline. The
-/// Duchon seminorm `‖D^m f‖²` annihilates all polynomials of total degree
-/// `< m`, so those polynomials must be handled as explicit unpenalized columns.
-///
-/// The user-facing `order` knob selects the polynomial degree cutoff `r`, and
-/// the resulting polynomial null space has dimension `C(d + r, r)` where `d`
-/// is the covariate dimension.  In the `duchon(...)` formula DSL:
-///
-/// | `order=` | Variant         | max total degree | null-space dim  |
-/// |----------|-----------------|------------------|-----------------|
-/// | `0`      | `Zero`          | 0                | `C(d+0,0) = 1`  |
-/// | `1`      | `Linear`        | 1                | `C(d+1,1) = d+1`|
-/// | `k≥2`    | `Degree(k)`     | k                | `C(d+k,k)`      |
-///
-/// **How the polynomial null space is consumed during basis construction:**
-///
-/// 1. `polynomial_block_from_order` materialises an `(n, C(d+r,r))` block `P`
-///    of monomials up to total degree `r` at the selected `centers`.
-/// 2. `kernel_constraint_nullspace` computes `Z = null(P_centers^T)`, a
-///    `(k, k − C(d+r,r))` matrix. Reparameterising the radial kernel
-///    coefficients as `α = Z γ` enforces the side condition `P_centers^T α = 0`
-///    and yields `k − C(d+r,r)` free kernel parameters.
-/// 3. The polynomial block `P_data` evaluated at the data rows is appended to
-///    the kernel block `Φ Z`, giving a total of
-///    `(k − C(d+r,r)) + C(d+r,r) = k` columns before the spatial
-///    identifiability transform.  Crucially, the total width equals the
-///    requested center count `k`, **not** `k + C(d+r,r)`.
-///
-/// **Example — `duchon(PC1, PC2, PC3, centers=10, order=1)` (d=3):**
-///
-/// - Polynomial null space: `C(3+1,1) = 4` monomials `{1, x₁, x₂, x₃}`.
-/// - Kernel columns after constraint: `10 − 4 = 6`.
-/// - Appended polynomial block: 4 columns.
-/// - Pre-identifiability total: `6 + 4 = 10` columns, i.e. exactly `centers`.
-///
-/// The variant naming matches the Duchon `m` parameter:
-/// `Zero` → `m=1`, `Linear` → `m=2`, `Degree(k)` → `m=k+1`.
+/// There are `C(d + k, k)` of them. The kernel's coefficients `α` are held to `P(centers)ᵀ·α = 0`,
+/// which takes as many directions as the polynomials then add. So the design has exactly as many
+/// columns as centers: `duchon(a, b, c, centers=10, order=1)` has 6 of the kernel and the 4 columns
+/// `1, a, b, c`, before the smooth is made orthogonal to the parametric terms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DuchonNullspaceOrder {
     Zero,
@@ -997,15 +738,11 @@ impl DuchonNullspaceOrder {
     }
 }
 
-/// Explicit low-rank spectral construction for a Duchon kernel.
+/// The leading eigenfunctions of a Duchon kernel. `rank` counts them with the polynomials.
 ///
-/// `rank` is the total retained spline dimension, including the polynomial
-/// null space. `Fresh` asks the basis builder to compute the dominant
-/// center-kernel eigenspace once. `Frozen` carries both the resulting direct
-/// center-to-radial transform and the reduced bending operator into prediction
-/// and derivative rebuilds. Keeping both pieces in the state is essential:
-/// recomputing `Vᵀ K V` after a residual-certified Ritz solve silently replaces
-/// the tiny tridiagonal's Galerkin operator by a numerically different one.
+/// `Fresh` asks the builder to compute them. `Frozen` carries the transform from the centers and
+/// the reduced bending energy to predictions and derivatives. Both are kept, because `Vᵀ·K·V`
+/// computed again is not to rounding the operator the eigensolver certified.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DuchonSpectralBasis {
@@ -1045,76 +782,47 @@ impl DuchonSpectralBasis {
     }
 }
 
-/// Duchon-like basis configuration with explicit low-frequency null-space
-/// control and explicit spectral power.
+/// A Duchon smooth.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DuchonBasisSpec {
     pub center_strategy: CenterStrategy,
     pub periodic: Option<Vec<Option<f64>>>,
-    /// Optional hybrid Matérn width, with its provenance (#3020).
-    ///
-    /// * `None` — pure scale-free Duchon, spectrum `||w||^(2p + 2s)`; there is
-    ///   no κ to learn or pin.
-    /// * `Some(_)` — the hybrid spectrum `||w||^(2p) * (kappa^2 + ||w||^2)^s`,
-    ///   `kappa = 1/length_scale`, where the [`MaternLengthScale`] records who
-    ///   owns ℓ: `Fixed(ℓ)` is a user-pinned width that no family re-learns,
-    ///   and `Auto` is a width the planner seeds from the data and REML then
-    ///   estimates. A κ write-back goes through [`MaternLengthScale::set_resolved`],
-    ///   so a learned value never masquerades as a typed one.
+    /// Without one the spectrum is `‖w‖^(2p + 2s)` and the kernel has no scale. With one it is
+    /// `‖w‖^(2p)·(κ² + ‖w‖²)^s` with `κ = 1/length_scale`, and [`MaternLengthScale`] says whether
+    /// the user fixed it or the fit searches for it (#3020).
     pub length_scale: Option<MaternLengthScale>,
-    /// Literal Duchon spectral power `s` (`f64`, fractional values fully
-    /// threaded end-to-end). The pure-Duchon kernel exponent is `2(p + s) − d`,
-    /// so this is the knob that sets `φ(r)`: `s = 0` is the integer-order Duchon
-    /// kernel `r^{2p−d}` (its `r²·log r` log case in even `d`, ≡ the thin-plate
-    /// kernel); `s = (d − 1)/2` gives the cubic `r³` in every dimension.
+    /// The spectral power `s`. The kernel without a scale is `r^(2(p + s) − d)`, with a logarithm
+    /// where that exponent is an even integer: `s = 0` gives the thin plate's, and `s = (d − 1)/2`
+    /// the cubic `r³` in every dimension.
     ///
-    /// This field is taken LITERALLY by the basis builder — `power = 0` means
-    /// `s = 0`, NOT "use a default". The magic cubic default (applied when the
-    /// user gives no explicit power) is a request-layer choice resolved by the
-    /// formula / CLI / pyffi front-ends via [`duchon_cubic_default`]; by the time
-    /// a spec reaches the builder this value is the final intended `s`. The
-    /// hybrid Duchon–Matérn path (`length_scale = Some`) requires an integer
-    /// `s` and refuses a fractional one (`DuchonBasisSpec::hybrid_s_order`).
+    /// It is taken literally. The cubic default for a spline whose power nobody gave is chosen
+    /// before, by [`duchon_cubic_default`]. With a length scale it must be an integer
+    /// (`DuchonBasisSpec::hybrid_s_order`).
     pub power: f64,
     pub nullspace_order: DuchonNullspaceOrder,
     pub identifiability: SpatialIdentifiability,
-    /// Per-axis anisotropy log-scales η_a.
-    ///
-    /// For hybrid Duchon (`length_scale=Some`), these are centered contrasts in
-    /// the decomposition Λ = κA with det(A)=1. For pure Duchon
-    /// (`length_scale=None`), they parameterize shape-only axis warping on the
-    /// public path and are centered before basis evaluation/writeback so no
-    /// global length scale is introduced.
-    ///
-    /// When Some, the distance is r = √(Σ_a exp(2η_a) · (x_a - c_a)²).
-    /// When None, isotropic distance r = ‖x - c‖ is used.
+    /// The anisotropy `η_a` of the axes, as in [`MaternBasisSpec`]. Without a length scale it is
+    /// centered before use, so it brings none in.
     pub aniso_log_scales: Option<Vec<f64>>,
     pub operator_penalties: DuchonOperatorPenaltySpec,
     pub boundary: OneDimensionalBoundary,
-    /// Data-metric radial reparameterization `V` (#1355), mirroring the
-    /// thin-plate Wood-TPRS reparam. When `Some`, the constrained kernel
-    /// transform is folded to `Z·V` so the realized design columns rotate into
-    /// the `G_c`-orthonormal generalized eigenbasis of `Ω_c v = μ G_c v` and the
-    /// native penalty becomes the diagonal curvature-per-unit-data-variance
-    /// spectrum (mgcv's cliff), preventing the REML over-smoothing collapse to
-    /// EDF = 1. Frozen at the cold dense build and replayed verbatim by the
-    /// predict / κ-trial / ψ-derivative paths so they stay bit-consistent with
-    /// the fit-time design. `None` on the lazy/streaming path (huge `n`), which
-    /// retains the original constrained basis.
+    /// The radial directions `V` of the dense builder: generalized eigenvectors of
+    /// `Ω_c·v = μ·G_c·v`, orthonormal under the Gram matrix `G_c` of the data. The penalty is then
+    /// the diagonal of the curvatures per unit of variance, which keeps REML from smoothing down to
+    /// a straight line (#1355). Predictions and derivatives use the fitted `V` as it is. A streamed
+    /// design has none.
     pub radial_reparam: Option<Array2<f64>>,
 }
 
 impl DuchonBasisSpec {
-    /// Whether the hybrid width is user-pinned (`length_scale=ℓ`).
+    /// Whether the user fixed the length scale.
     pub const fn length_scale_is_fixed(&self) -> bool {
         matches!(self.length_scale, Some(MaternLengthScale::Fixed(_)))
     }
 
-    /// The realized hybrid width ℓ = 1/κ: `Ok(None)` for the scale-free
-    /// kernel, `Ok(Some(ℓ))` for a pinned or resolved hybrid width, and an
-    /// error for an `Auto` width the planner has not resolved yet — building
-    /// from it would silently realize the scale-free kernel instead.
+    /// The length scale, `None` for a kernel without one. An automatic one that the planner hasn't
+    /// given a value is an error; building without it would give the other kernel.
     pub fn hybrid_length_scale(&self) -> Result<Option<f64>, BasisError> {
         match self.length_scale {
             None => Ok(None),
@@ -1127,20 +835,14 @@ impl DuchonBasisSpec {
         }
     }
 
-    /// The integer Matérn order `s` of a hybrid spec (`length_scale = Some`);
-    /// see [`duchon_hybrid_s_order`].
     pub(crate) fn hybrid_s_order(&self) -> Result<usize, BasisError> {
         duchon_hybrid_s_order(self.power)
     }
 }
 
-/// The integer Matérn order `s` of a hybrid Duchon–Matérn kernel
-/// (`length_scale = Some`), or a refusal when `power` is not a non-negative
-/// integer. The hybrid kernel is built from the partial-fraction split of
-/// `1/(ρ^{2p}(κ²+ρ²)^s)`, which exists only for integer `s`; a fractional
-/// request has no hybrid kernel to build, so it is refused rather than read
-/// as some other order (#3541). The scale-free kernel (`length_scale = None`)
-/// takes a fractional `power` literally and never asks for this.
+/// The order `s` of a Duchon kernel with a length scale. The kernel comes from the partial
+/// fractions of `1/(ρ^{2p}(κ² + ρ²)^s)`, which exist for integers only, so a fractional one is
+/// refused (#3541).
 pub(crate) fn duchon_hybrid_s_order(power: f64) -> Result<usize, BasisError> {
     if !power.is_finite() || power < 0.0 || power.fract() != 0.0 {
         crate::bail_invalid_basis!(
@@ -1152,12 +854,8 @@ pub(crate) fn duchon_hybrid_s_order(power: f64) -> Result<usize, BasisError> {
     Ok(power as usize)
 }
 
-/// The integer order handed to kernel routines that dispatch on
-/// `length_scale`. Only their hybrid branch reads it, and a hybrid power has
-/// already passed [`duchon_hybrid_s_order`] through
-/// `validate_duchon_kernel_orders`, so there it is that same integer. The
-/// scale-free branch evaluates the literal `power` and ignores this value,
-/// which is why a fractional `power` maps to `0` here instead of refusing.
+/// `power` for the kernel routines that ask for an integer. Only a kernel with a length scale reads
+/// it, and [`duchon_hybrid_s_order`] has checked that one. The others read `power` itself.
 pub(crate) fn duchon_power_to_usize(power: f64) -> usize {
     if power.is_finite() && power >= 0.0 && power.fract() == 0.0 {
         power as usize
@@ -1186,14 +884,9 @@ pub enum OperatorPenaltySpec {
 
 impl Default for DuchonOperatorPenaltySpec {
     fn default() -> Self {
-        // ALL ON. The Duchon penalty is a Hilbert scale: curvature is the
-        // always-on exact RKHS `Primary` Gram and the trend ridge is always on;
-        // the lower orders — mass (amplitude `Σ(f−f̄)²`) and tension (first-order
-        // roughness `Σ‖∇f‖²`) — are active here, collocated on a density-blind
-        // data-support sample. REML deselects any the data don't support (SPEC:
-        // recover the null by default, opt INTO overfitting). Stiffness (`D2`)
-        // stays off — `Primary` is the exact, superior curvature. (SAE
-        // atoms, which ship only `Primary`, use `all_disabled()`.)
+        // The kernel's own penalty is the exact curvature. The energies of the values and of the
+        // first derivatives complete the scale below it, and REML drops those the data don't
+        // support. A second measure of curvature would add nothing.
         Self {
             mass: OperatorPenaltySpec::Active {
                 initial_log_lambda: 0.0,
@@ -1224,55 +917,34 @@ impl DuchonOperatorPenaltySpec {
     }
 }
 
-/// Metadata returned by generic basis builders.
+/// What a built basis must remember, so that a prediction builds the same one.
 #[derive(Debug, Clone)]
 pub enum BasisMetadata {
     BSpline1D {
         knots: Array1<f64>,
         identifiability_transform: Option<Array2<f64>>,
         periodic: Option<(f64, f64, usize)>,
-        /// The degree of the B-splines on `knots`. `None` stands for the degree of the
-        /// `BSplineBasisSpec`.
+        /// The degree on `knots`; `None` stands for that of the `BSplineBasisSpec`.
         degree: Option<usize>,
-        /// Raw-basis particular-solution coefficients `β_p` for a *non-zero*
-        /// endpoint anchor (#2297), if any. The term carries a fixed affine
-        /// offset function `B_raw(x) · β_p` in addition to its constrained
-        /// design `B_raw(x) · Z`; the design assembler realizes that offset into
-        /// the model's linear predictor at both fit and predict time. `None`
-        /// for free / clamped / zero-anchor bases (the ordinary pure-linear
-        /// chart). Recomputed deterministically from the frozen `knots`,
-        /// `degree` and boundary conditions on every rebuild, so a saved model
-        /// replays the identical offset; it is serialized here so the assembler
-        /// need not re-derive it from the spec. This metadata is transient
-        /// (rebuilt at predict from the serialized frozen spec), not persisted.
+        /// The coefficients `β_p` of the fixed offset `B(x)·β_p` that an end with a value other
+        /// than zero needs beside its design `B(x)·Z` (#2297).
         anchor_offset_coeffs: Option<Array1<f64>>,
     },
-    /// Natural cubic regression spline (`bs="cr"`) metadata (#1074).
-    ///
-    /// `knots` are the `k` Lancaster–Salkauskas knots that index the basis
-    /// values directly (basis dim = `knots.len()`). Predict-time rebuilds
-    /// reconstruct the cr geometry from `knots` and replay the captured
-    /// `identifiability_transform` exactly, mirroring `BSpline1D`.
     CubicRegression1D {
         knots: Array1<f64>,
         identifiability_transform: Option<Array2<f64>>,
     },
     ThinPlate {
-        /// Kernel centers in the STANDARDIZED frame (`x / input_scale`).
+        /// In the STANDARDIZED frame, `x / input_scale`.
         centers: Array2<f64>,
-        /// Kernel range in the user's ORIGINAL units — a different frame from
-        /// `centers`.  Any consumer that evaluates the kernel against
-        /// `centers` must first go through
-        /// [`crate::IsotropicScale::to_standardized_units`]; the frame tag is
-        /// what makes forgetting that a compile error (#2636).
+        /// In the user's ORIGINAL units, unlike `centers`.
+        /// [`crate::IsotropicScale::to_standardized_units`] brings it into theirs, and the type
+        /// makes forgetting that a compile error (#2636).
         length_scale: crate::OriginalUnits,
         periodic: Option<Vec<Option<f64>>>,
         identifiability_transform: Option<Array2<f64>>,
-        /// Uniform coordinate scale used for isotropic input standardization.
         input_scale: crate::IsotropicScale,
-        /// Wood-TPRS radial reparameterization carried into prediction so the
-        /// rotated radial basis at predict-time matches fit-time exactly. `None`
-        /// in the lazy/streaming path which retains the original basis.
+        /// The radial directions of the dense builder, for predictions. A streamed design has none.
         radial_reparam: Option<Array2<f64>>,
     },
     Sphere {
@@ -1283,11 +955,7 @@ pub enum BasisMetadata {
         wahba_kernel: SphereWahbaKernel,
         constraint_transform: Option<Array2<f64>>,
     },
-    /// Constant-curvature (`M_κ`) geodesic-kernel smooth (#944). `kappa` and
-    /// the realized `length_scale` are persisted so predict-time (and the
-    /// future ψ-channel per-trial) rebuilds replay the exact fit-time
-    /// geometry; `constraint_transform` is the composed `z · z_parametric`
-    /// frozen by the global identifiability pipeline (#532 pattern).
+    /// A smooth of geodesic distances on a space of constant curvature (#944).
     ConstantCurvature {
         centers: Array2<f64>,
         kappa: f64,
@@ -1295,44 +963,34 @@ pub enum BasisMetadata {
         constraint_transform: Option<Array2<f64>>,
     },
     Matern {
-        /// Kernel centers in the STANDARDIZED frame (`x / input_scale`).
+        /// In the STANDARDIZED frame, `x / input_scale`.
         centers: Array2<f64>,
-        /// Kernel range in the user's ORIGINAL units; see
-        /// [`BasisMetadata::ThinPlate::length_scale`] for the frame contract.
+        /// In the user's ORIGINAL units, see [`BasisMetadata::ThinPlate::length_scale`].
         length_scale: crate::OriginalUnits,
         periodic: Option<Vec<Option<f64>>>,
         nu: MaternNu,
         include_intercept: bool,
         identifiability_transform: Option<Array2<f64>>,
-        /// Uniform coordinate scale used for isotropic input standardization.
         input_scale: crate::IsotropicScale,
-        /// Per-axis anisotropy log-scales η_a for geometric anisotropy.
-        /// When Some, distance is r = √(Σ_a exp(2η_a) · (x_a - c_a)²).
+        /// The anisotropy of the axes, as in [`MaternBasisSpec`].
         aniso_log_scales: Option<Vec<f64>>,
     },
     Duchon {
-        /// Kernel centers in the STANDARDIZED frame (`x / input_scale`).
+        /// In the STANDARDIZED frame, `x / input_scale`.
         centers: Array2<f64>,
-        /// Hybrid Duchon–Matérn range in the user's ORIGINAL units, or `None`
-        /// for the pure scale-free spectrum; see
-        /// [`BasisMetadata::ThinPlate::length_scale`] for the frame contract.
+        /// In the user's ORIGINAL units, see [`BasisMetadata::ThinPlate::length_scale`]. `None` for
+        /// a kernel without a scale.
         length_scale: Option<crate::OriginalUnits>,
         periodic: Option<Vec<Option<f64>>>,
         power: f64,
         nullspace_order: DuchonNullspaceOrder,
         identifiability_transform: Option<Array2<f64>>,
-        /// Uniform coordinate scale used for isotropic input standardization.
         input_scale: crate::IsotropicScale,
-        /// Per-axis anisotropy log-scales η_a, stored for prediction.
         aniso_log_scales: Option<Vec<f64>>,
-        /// Data-metric radial reparameterization `V` (#1355). When `Some`, the
-        /// constrained kernel transform is folded to `Z·V` so predict-time and
-        /// κ-trial rebuilds replay the exact fit-time rotated radial basis.
-        /// `None` on the lazy/streaming path (original constrained basis).
+        /// The radial directions `V` of [`DuchonBasisSpec`].
         radial_reparam: Option<Array2<f64>>,
-        /// Frozen direct center-to-radial transform for an explicitly spectral
-        /// basis. Unlike `radial_reparam`, this already includes the polynomial
-        /// side-condition projection and therefore has `centers.nrows()` rows.
+        /// The transform from the centers, unlike `V` with the side conditions of the polynomials
+        /// in it.
         spectral_basis: Option<DuchonSpectralBasis>,
     },
     Pca {
@@ -1346,21 +1004,11 @@ pub enum BasisMetadata {
         knots: Vec<Array1<f64>>,
         degrees: Vec<usize>,
         periods: Vec<Option<f64>>,
-        /// Per-margin flag: `true` when that margin is a natural cubic
-        /// regression spline (`NaturalCubicRegression` knotspec) rather than an
-        /// open/periodic B-spline (#1074). Persisted so the tensor freeze
-        /// rebuilds the cr marginal knotspec (value-at-knot) instead of an open
-        /// `Provided(knots)` B-spline, keeping predict-time marginals identical
-        /// to the fit-time cr margins. Defaults to all-`false` (legacy B-spline
-        /// tensors) when deserialized from an older persisted model (the
-        /// older-model default is applied on the persisted `SmoothBasisSpec`
-        /// side; `BasisMetadata` itself is transient builder output and is not
-        /// serde-serialized, so it carries no `#[serde]` attributes).
+        /// Which margins are natural cubic regression splines (`bs="cr"`) and not B-splines.
         is_cr: Vec<bool>,
         identifiability_transform: Option<Array2<f64>>,
     },
-    /// The marginal B-spline and the levels of a factor smooth
-    /// (`s(x, g, bs="fs"|"sz")`).
+    /// The B-spline and the levels of `s(x, g, bs="fs"|"sz")`.
     FactorSmooth {
         feature_col: usize,
         group_col: usize,
@@ -1371,27 +1019,15 @@ pub enum BasisMetadata {
     },
 }
 
-/// Standardized basis build result for engine-level composition.
+/// A built basis.
 #[derive(Clone)]
 pub struct BasisBuildResult {
     pub design: DesignMatrix,
-    /// Fixed row-wise contribution carried by an affine basis chart.
-    ///
-    /// Ordinary bases are linear in their fitted coefficients and leave this
-    /// as `None`. An inhomogeneous boundary condition, such as a non-zero
-    /// B-spline endpoint anchor, realizes the basis as
-    /// `offset(x) + design(x) * beta`; the known `offset(x)` belongs here, not
-    /// in a fake coefficient column. Term-collection assembly sums these
-    /// channels and routes the result through the model's ordinary likelihood
-    /// offset at fit and prediction time.
+    /// A known function that the basis adds to `design·β`, from an end fixed at a value other than
+    /// zero. It joins the offset of the likelihood, in fits and in predictions.
     pub affine_offset: Option<Array1<f64>>,
-    /// Canonical active penalties. Matrix, spectral metadata, operator form,
-    /// and semantic identity are one record so dropping an earlier candidate
-    /// cannot shift one channel without shifting all of them.
     pub active_penalties: Vec<ActivePenalty>,
-    /// Candidate diagnostics excluded from the active smoothing-parameter
-    /// layout. Dropped candidates never share a positional container with
-    /// active matrices.
+    /// Penalties that turned out empty. They get no smoothing parameter.
     pub dropped_penalties: Vec<DroppedPenaltyInfo>,
     pub metadata: BasisMetadata,
 }
@@ -1418,23 +1054,17 @@ pub enum PenaltySource {
     OperatorMass,
     OperatorTension,
     OperatorStiffness,
-    /// Collocated third-derivative energy `Σ_abc (∂³f/∂x_a∂x_b∂x_c)²` of a
-    /// Matérn smooth whose kernel admits it, under the isotropic or an
-    /// anisotropic metric ([`MaternNu::penalty_orders`]): the order-3 term of the
-    /// kernel's Sobolev norm, which mass, tension and stiffness do not control.
+    /// The energy `Σ_abc (∂³f/∂x_a∂x_b∂x_c)²` of a Matérn smooth whose kernel has it
+    /// ([`MaternNu::penalty_orders`]).
     OperatorThirdOrder,
-    /// One per input axis `a` of a multivariate Duchon smooth: the gradient
-    /// energy along axis `a`, `Σ(∂f/∂x_a)²`, each with its own REML λ_a. REML
-    /// shrinks an axis's contribution toward flat only when it does not earn
-    /// its keep — penalty-based ARD / variable relevance, the replacement for
-    /// brittle kernel-η optimization. Emitted when `scale_dims` is on.
+    /// The energy `Σ(∂f/∂x_a)²` along one axis of a Duchon smooth with `scale_dims`. Each axis has
+    /// its own smoothing parameter, so REML flattens the ones that don't matter.
     OperatorRelevance {
         axis: usize,
     },
-    /// One functional-ANOVA part of te margin `dim`'s roughness
-    /// `∫ (∂ᵐ_dim f)²`: the other margins in `range_margins` enter through the
-    /// mass of their functions' complement to their penalty null functions, the
-    /// rest through the mass of their null-function component (#3951).
+    /// A part of the roughness `∫ (∂ᵐ_dim f)²` of a margin of `te()`. The margins in
+    /// `range_margins` enter with the mass outside the null space of their penalties, the others
+    /// with the mass inside (#3951).
     TensorMarginal {
         dim: usize,
         range_margins: Vec<usize>,
@@ -1447,8 +1077,8 @@ pub enum PenaltySource {
 }
 
 impl PenaltySource {
-    /// Whether this is the curvature of a smooth, whose null space the ridge of the double
-    /// penalty shrinks. A smooth can have several: one for every level.
+    /// Whether this is the curvature of a smooth, whose null space the double penalty shrinks. A
+    /// smooth can have one for every level.
     pub(crate) fn is_curvature(&self) -> bool {
         matches!(self, Self::Primary)
     }
@@ -1458,65 +1088,36 @@ impl PenaltySource {
 pub enum PenaltyDropReason {
     ZeroMatrix,
     NumericalRankZero,
-    /// The builder declared a structural null frame spanning the whole chart,
-    /// so the seminorm vanishes on every representable function whatever the
-    /// spectrum's roundoff or alias energy says.
+    /// The builder declared every function of the basis free, whatever rounding says.
     DeclaredNullOnWholeChart,
 }
 
-/// Metadata for one retained penalty coordinate.
-///
-/// This type is active-only by construction. In particular it has no
-/// `active` flag or optional drop reason: those fields allowed a metadata
-/// position to exist without a corresponding matrix and made positional
-/// indexing silently wrong after an earlier candidate was dropped.
+/// What a penalty with a smoothing parameter is.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActivePenaltyInfo {
     pub source: PenaltySource,
     pub original_index: usize,
     pub effective_rank: usize,
     pub normalization_scale: f64,
-    /// Structural null frame carried from the candidate's
-    /// [`ConstructiveQuadratic`] (see
-    /// `ConstructiveQuadratic::with_structural_null_frame`): the declared
-    /// null space of the seminorm this penalty represents, in the penalty's
-    /// own coefficient chart. Downstream rebuilds
-    /// (`rebuild_metric_consistent_ridge` at the term-collection chokepoint)
-    /// re-attach it so the double-penalty topology stays a carried theorem
-    /// through every chart instead of a per-chart rank measurement (#2445).
-    /// Runtime-only: a frozen replay rebuilds it from the basis factory, which is
-    /// the single source.
+    /// The functions the penalty leaves free, as its builder declared them
+    /// (`ConstructiveQuadratic::with_structural_null_frame`), in the penalty's own coefficients.
+    /// Not saved: a rebuilt basis declares them again.
     #[serde(skip)]
     pub structural_null_frame: Option<Array2<f64>>,
-    /// The candidate's energy factor `A` with `AᵀA = matrix`, when its factory
-    /// built the quadratic from one (`ConstructiveQuadratic::from_energy_factor`).
+    /// The factor `A` with `AᵀA = matrix`, if the builder had one. The ridge of a linear or random
+    /// effect has none.
     ///
-    /// It is carried because the RANK of an accumulated penalty cannot be read
-    /// back off its matrix. A direction whose factor singular value is `σ`
-    /// appears in `S = AᵀA` as `σ²`, so resolving it against the Gram's band
-    /// `p·ε·‖S‖₂` needs `σ/σ_max > √(p·ε) ≈ 1e-7`, while resolving it against
-    /// the factor's own band needs `σ/σ_max > max(m,n)·ε ≈ 1e-14`. Squaring
-    /// throws away half the digits the factor has, which is why a Matérn
-    /// collocation Gram "loses genuine modes to its band" (gam#3236) and why a
-    /// rank frozen at one κ cannot be realized at another (gam#2959, gam#1561).
+    /// The rank must be read from it. A singular value `σ` of `A` is `σ²` in the matrix, whose
+    /// rounding hides everything below `σ/σ_max ≈ 1e-7`; the factor's own hides only what is below
+    /// `1e-14`. A Matérn penalty has real directions between the two (#1561, #2959, #3236).
     ///
-    /// `None` for the ridge of a linear or random effect, whose matrix is
-    /// authoritative and not accumulated: reading its Gram IS reading the object.
-    ///
-    /// Runtime-only, like `structural_null_frame`: a frozen replay rebuilds it from
-    /// the basis factory, the single source.
-    /// It travels with `matrix` through every congruence -- a chart `T`
-    /// sends `matrix ← TᵀST` and `A ← AT`, since `(AT)ᵀ(AT) = TᵀAᵀAT` -- so
-    /// `AᵀA` equals `matrix` wherever the record goes, to the rounding of the
-    /// symmetrization `matrix` carries and the congruence's own arithmetic. It
-    /// is not a bitwise identity and no consumer may test it as one.
+    /// A change of coefficients `T` makes `TᵀST` and `A·T`, so the two agree everywhere to
+    /// rounding, but not to the last bit. Not saved, like the frame.
     #[serde(skip)]
     pub energy_factor: Option<Array2<f64>>,
 }
 
-/// Diagnostic for one penalty candidate excluded from the optimizer layout.
-/// It is intentionally a different type from [`ActivePenaltyInfo`] so a
-/// dropped record cannot be used as an active matrix index.
+/// A penalty that turned out empty.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DroppedPenaltyInfo {
     pub source: PenaltySource,
@@ -1525,11 +1126,7 @@ pub struct DroppedPenaltyInfo {
     pub normalization_scale: f64,
 }
 
-/// One atomic active penalty identity.
-///
-/// Every field describes the same retained candidate. Consumers may reorder,
-/// transform, or remove a penalty only by moving the whole record, which makes
-/// matrix/role/nullity skew unrepresentable.
+/// A penalty with a smoothing parameter. All that belongs to it moves with it.
 #[derive(Clone)]
 pub struct ActivePenalty {
     pub matrix: Array2<f64>,
@@ -1588,23 +1185,12 @@ pub struct FilteredPenalties {
 }
 
 impl FilteredPenalties {
-    /// Give a re-filter's records the numbering of the build it re-filtered.
+    /// Give penalties that were filtered a second time the numbers of the first.
     ///
-    /// `filter_penalty_candidates` numbers its input from zero. A re-filter's
-    /// input is an earlier build's ACTIVE penalties after a chart change, one
-    /// candidate each and in order, so a candidate's position equals its
-    /// `original_index` only while that build dropped nothing. Once it did, the
-    /// positions compact. A Matérn trial whose odd-order collocation Grams
-    /// underflowed kept [Mass 0, Stiffness 2] and dropped Tension 1 and
-    /// ThirdOrder 3, and the re-filter handed the survivors back as [Mass 0,
-    /// Stiffness 1] beside those drops. A consumer selecting by
-    /// `original_index` then reads the wrong block: the incremental realizer
-    /// paired the cached Tension slot with Stiffness and aborted the fit instead
-    /// of refusing the trial (#2817, #2953).
-    ///
-    /// `original_indices[j]` is the `original_index` of the j-th candidate the
-    /// re-filter was given. Each survivor, and each block the re-filter itself
-    /// drops, takes back its candidate's index.
+    /// `filter_penalty_candidates` counts from zero, and a second pass sees only what the first one
+    /// kept. A Matérn trial that had kept mass 0 and stiffness 2 got them back as 0 and 1. The fit
+    /// then paired the cached tension 1 with the stiffness and stopped (#2817, #2953).
+    /// `original_indices[j]` is the number of the j-th candidate of the second pass.
     pub fn with_build_numbering(mut self, original_indices: &[usize]) -> Result<Self, BasisError> {
         let build_index = |position: usize| {
             original_indices.get(position).copied().ok_or_else(|| {
@@ -1624,32 +1210,23 @@ impl FilteredPenalties {
     }
 }
 
-/// A positive-semidefinite quadratic with a construction witness.
-///
-/// `factor` is the authoritative representation: for coefficients `β`, the
-/// penalty is `‖factor · β‖²`, hence its dense matrix is
-/// `factorᵀ factor` by construction.  The cached dense matrix exists only for
-/// consumers that require it; rank/null-space logic must use the factor and
-/// must never attempt to recover PSD provenance from signed eigenvalues of a
-/// rounded dense congruence (#2318).
+/// A penalty `‖A·β‖²`, positive semidefinite because it is built from its factor `A`. The matrix
+/// `AᵀA` is kept for those who need one. Ranks and null spaces come from the factor, never from the
+/// signs of a rounded matrix's eigenvalues (#2318).
 #[derive(Clone)]
 pub struct ConstructiveQuadratic {
     factor: Array2<f64>,
     matrix: Array2<f64>,
-    /// Orthonormal basis, in this quadratic's own coefficient chart, for the
-    /// null space of the seminorm this matrix REPRESENTS — as opposed to the
-    /// numerical null space of the matrix itself, which can differ by a
-    /// deliberate conditioning term (#2445: the Duchon affine native ridge is
-    /// `√ε`-relative and sits within a decade of the spectral rank cutoff, so
-    /// a rank test on the shipped matrix decides penalty TOPOLOGY by the
-    /// Gram's conditioning). `None` means "no structural declaration; a
-    /// consumer that needs the null space must measure it". `Some` with zero
-    /// columns is a declaration that the seminorm is structurally full rank.
+    /// An orthonormal frame of the functions the penalty leaves free, if the builder knows them.
+    ///
+    /// The matrix cannot tell: that of a Duchon spline holds a ridge of relative size `√ε` on its
+    /// polynomials, which a rank test counts as a penalty (#1561, #2445). A frame without columns
+    /// says that no function is free.
     structural_null_frame: Option<Array2<f64>>,
 }
 
 impl ConstructiveQuadratic {
-    /// Construct directly from an energy factor `A`, representing `AᵀA`.
+    /// The penalty `AᵀA`.
     pub(crate) fn from_energy_factor(factor: Array2<f64>, context: &str) -> Result<Self, BasisError> {
         if factor.iter().any(|value| !value.is_finite()) {
             crate::bail_invalid_basis!(
@@ -1667,13 +1244,8 @@ impl ConstructiveQuadratic {
         })
     }
 
-    /// Declare the structural null frame of the represented seminorm (see the
-    /// field doc). The frame is a carried certificate (#2427): the factory
-    /// that BUILT the seminorm knows its null space as a theorem (Duchon's
-    /// polynomial block), and consumers that decide topology
-    /// (`crate::basis::rebuild_metric_consistent_ridge`) consume the
-    /// declaration instead of re-deriving it from a rank test on a matrix
-    /// that deliberately contains a conditioning term.
+    /// Declare the functions the penalty leaves free, as an orthonormal frame. Its builder knows
+    /// them as a theorem, for a Duchon spline the polynomials.
     pub(crate) fn with_structural_null_frame(
         mut self,
         frame: Array2<f64>,
@@ -1689,24 +1261,10 @@ impl ConstructiveQuadratic {
         if frame.iter().any(|value| !value.is_finite()) {
             crate::bail_invalid_basis!("{context}: structural null frame is not finite");
         }
-        // Orthonormality is what makes the congruence transport below exact. How
-        // far a frame that IS orthonormal may read off `FᵀF = I` is not a taste
-        // parameter; it is the sum of three bands, each read off the frame:
-        //
-        //  * the frame was orthogonalized in binary64, so a column's residual
-        //    against the other `ncols − 1` directions sits inside
-        //    `gram_schmidt_residual_band` at unit norm — that band covers a
-        //    reorthogonalized Gram-Schmidt append and bounds the shorter
-        //    Householder-QR residual;
-        //  * a column normalized in binary64 reads `‖f‖² = 1` only within
-        //    `unit_normalization_band(rows)`;
-        //  * forming `FᵀF` is a `rows`-term inner product per entry, within
-        //    `accumulation_band(rows, Σ|F_ir·F_ic|)` of the exact Gram, and
-        //    Cauchy-Schwarz bounds that magnitude sum by `‖f_r‖·‖f_c‖`.
-        //
-        // The last term is per-entry and read at the columns' own scale, so a
-        // frame that is not normalized at all is judged at its own magnitude
-        // rather than at an assumed unit one.
+        // How far `FᵀF` of an orthonormal frame may read from one, from three kinds of rounding:
+        // that of its Gram-Schmidt pass, or of a Householder QR, which is smaller; that of a
+        // column's length; and that of the inner product itself. The last goes by the lengths of
+        // the two columns, so a frame that was never normalized is judged by its own size.
         let gram = fast_ata(&frame);
         let rows = frame.nrows();
         let column_energy: Vec<f64> = (0..frame.ncols())
@@ -1745,21 +1303,13 @@ impl ConstructiveQuadratic {
         Ok(self)
     }
 
-    /// The declared structural null frame, if any (see
-    /// `Self::with_structural_null_frame`).
+    /// The declared frame of the functions the penalty leaves free.
     pub fn structural_null_frame(&self) -> Option<&Array2<f64>> {
         self.structural_null_frame.as_ref()
     }
 
-    /// Checked bridge for legacy dense factories that already produce a PSD
-    /// function quadratic but do not yet expose their native energy factor.
-    ///
-    /// This is deliberately fallible and reconstructs a factor from the
-    /// canonical range spectrum. Material negative curvature is rejected; a
-    /// caller can no longer place an unchecked `Array2` in a
-    /// [`PenaltyCandidate`]. New factories should use
-    /// `Self::from_energy_factor` so PSD is true by construction rather than
-    /// inferred after dense assembly.
+    /// The penalty of a matrix whose factor nobody has. A factor is taken from its spectrum, and a
+    /// matrix with negative curvature beyond rounding is refused.
     pub fn try_from_dense_psd(dense: Array2<f64>, context: &str) -> Result<Self, BasisError> {
         if dense.nrows() != dense.ncols() {
             crate::bail_dim_basis!(
@@ -1799,24 +1349,17 @@ impl ConstructiveQuadratic {
         Self::from_energy_factor(factor, context)
     }
 
-    /// The authoritative rectangular energy factor.
+    /// The factor `A`.
     pub fn factor(&self) -> &Array2<f64> {
         &self.factor
     }
 
-    /// Dense materialization `AᵀA` for consumers that require a matrix.
+    /// The matrix `AᵀA`.
     pub fn dense(&self) -> &Array2<f64> {
         &self.matrix
     }
 
-    /// Apply a coefficient gauge to the factor, preserving PSD by
-    /// construction instead of multiplying the rounded dense Gram twice.
-    ///
-    /// A declared structural null frame is transported through the same
-    /// congruence: for the (single-block) transform `T`, the structural null
-    /// space of `TᵀST` is `{γ : Tγ ∈ span(F)} = null((I − FFᵀ)T)`, which is a
-    /// well-conditioned computation on orthonormal inputs — the rank decision
-    /// has O(1) principal-angle gaps, never the conditioning of `S` (#2445).
+    /// The penalty in the coefficients of `gauge`, `A·T`. The declared frame goes along (#2445).
     pub fn restricted(
         &self,
         gauge: &gam_problem::Gauge,
@@ -1829,14 +1372,12 @@ impl ConstructiveQuadratic {
                 let transform = gauge.block_transform(0);
                 out.structural_null_frame = transport_structural_null_frame(frame, &transform);
             }
-            // Multi-block gauges do not arise on the paths that declare
-            // frames; dropping the declaration is always safe (consumers
-            // fall back to measuring), inventing one is not.
+            // No penalty with a frame meets a gauge of several blocks. Without a frame the free
+            // functions are measured, which is always safe.
         }
         Ok(out)
     }
 
-    /// Multiply the represented quadratic by a finite non-negative scalar.
     pub fn scaled(&self, scale: f64, context: &str) -> Result<Self, BasisError> {
         if !scale.is_finite() || scale < 0.0 {
             crate::bail_invalid_basis!(
@@ -1851,8 +1392,7 @@ impl ConstructiveQuadratic {
         Ok(Self {
             factor: self.factor.mapv(|value| value * root),
             matrix,
-            // A positive rescale does not move the null space; scaling to exactly
-            // zero collapses the seminorm and voids the declaration.
+            // Zero times a penalty leaves everything free, and the frame would no longer say so.
             structural_null_frame: (scale > 0.0).then(|| self.structural_null_frame.clone()).flatten(),
         })
     }
@@ -1886,7 +1426,7 @@ impl ConstructiveQuadratic {
         }
     }
 
-    /// Sum PSD quadratics by vertically concatenating their energy factors.
+    /// The sum: its factor is all factors under each other.
     pub fn sum(terms: &[Self], context: &str) -> Result<Self, BasisError> {
         let coefficient_dim = terms.first().map(|term| term.factor.ncols()).unwrap_or(0);
         if terms
@@ -1914,7 +1454,6 @@ impl ConstructiveQuadratic {
         Ok(out)
     }
 
-    /// The exact zero quadratic on a coefficient chart of `dimension`.
     pub fn zero(dimension: usize) -> Self {
         Self {
             factor: Array2::zeros((0, dimension)),
@@ -1924,13 +1463,8 @@ impl ConstructiveQuadratic {
     }
 }
 
-/// Transport a structural null frame through an injective coefficient
-/// transform `T` (raw → reduced): the structural null space of `TᵀST` is
-/// `{γ : Tγ ∈ span(F)} = null((I − FFᵀ)T)`, computed with a rank-revealing QR
-/// on orthonormal inputs. Returns `Some` with possibly zero columns (a
-/// structural "no null space survives the chart" is a valid declaration);
-/// `None` only when the shapes cannot compose or the factorization fails, in
-/// which case the declaration is dropped rather than guessed.
+/// The frame of `TᵀST` when `frame` is that of `S`: the `γ` with `T·γ` in its span, or the null
+/// space of `(I − FFᵀ)·T`. `None` only if the shapes don't fit or the factorization fails.
 fn transport_structural_null_frame(
     frame: &Array2<f64>,
     transform: &Array2<f64>,
@@ -1939,16 +1473,13 @@ fn transport_structural_null_frame(
         return None;
     }
     let projected = transform - &frame.dot(&frame.t().dot(transform));
-    // `rrqr_nullspace_basis_with_cutoff(a, _)` returns an orthonormal basis of
-    // `null(aᵀ)`, so pass `projectedᵀ` to obtain `null(projected)` over the
-    // reduced coordinates. The singular values here are sines of principal
-    // angles between orthonormal frames, so the rank gap is O(1) unless the
-    // chart genuinely grazes the subspace.
+    // The function returns the null space of its argument's transpose. The singular values are
+    // sines of angles between frames, so the gap is wide unless the new coefficients graze the free
+    // functions.
     //
-    // A direction inside `span(F)` leaves `T`'s share of the frame's defect and
-    // of the two products' rounding, and the factorization adds its backward
-    // error. All three are fractions of `T`, not of `projected`: where the frame
-    // holds the whole chart, `projected` is nothing but this rounding.
+    // What lies inside the span leaves only rounding: the frame's own defect, that of the two
+    // products and that of the factorization. All three go by the size of `T` and not of
+    // `projected`, which is nothing but this rounding where the frame holds everything.
     let size = stable_euclidean_norm(transform.iter().copied());
     let (raw, reduced) = transform.dim();
     let held = frame.ncols();
@@ -1993,8 +1524,6 @@ impl std::ops::Deref for ConstructiveQuadratic {
 
 #[derive(Clone)]
 pub struct PenaltyCandidate {
-    /// Constructive PSD quadratic. Raw dense matrices cannot inhabit a
-    /// candidate without passing through a checked constructor.
     pub matrix: ConstructiveQuadratic,
     pub source: PenaltySource,
     pub normalization_scale: f64,
@@ -2016,15 +1545,12 @@ impl std::fmt::Debug for PenaltyCandidate {
 #[derive(Clone)]
 pub struct CanonicalPenaltyBlock {
     pub sym_penalty: Array2<f64>,
-    /// Eigenvalues from spectral decomposition (retained to avoid recomputation).
     pub eigenvalues: Array1<f64>,
-    /// Eigenvectors from spectral decomposition (retained to avoid recomputation).
     pub eigenvectors: Array2<f64>,
     pub rank: usize,
     pub nullity: usize,
-    /// Number of genuine negative-curvature eigendirections (`ev < -tol`).
-    /// A non-PSD penalty has `negative_dim > 0`; these directions are
-    /// neither range nor null (#1425).
+    /// Directions of negative curvature, which belong neither to the range nor to the null space
+    /// (#1425).
     pub negative_dim: usize,
     pub rank_tol: f64,
     pub noise_tol: f64,
@@ -2083,9 +1609,7 @@ pub struct BasisPsiSecondDerivativeResult {
 pub struct BasisPsiDerivativeBundle {
     pub first: BasisPsiDerivativeResult,
     pub second: BasisPsiSecondDerivativeResult,
-    /// Shared operator-backed design derivative for the first and second
-    /// psi derivatives. Bundled callers consume this once instead of storing
-    /// duplicate materialized/streaming operators in both derivative payloads.
+    /// The derivatives of the design as one operator for both orders.
     pub implicit_operator: Option<ImplicitDesignPsiDerivative>,
 }
 
@@ -2113,39 +1637,27 @@ impl BasisPsiDerivativeBundle {
     }
 }
 
-/// Per-axis psi_a derivative package for anisotropic spatial terms.
+/// The derivatives of an anisotropic smooth by the `ψ_a = log κ_a` of its axes: `d` first ones, `d`
+/// second ones, and the mixed ones on demand.
 ///
-/// For a d-dimensional anisotropic term, the kernel phi(r) depends on
-/// the anisotropic distance r = |Lambda h| where Lambda = diag(kappa_a). Each axis a
-/// has its own log-scale psi_a = log(kappa_a), yielding d first derivatives,
-/// d diagonal second derivatives, and d*(d-1)/2 cross second derivatives.
-///
-/// The cross second derivative d2 phi/(d psi_a d psi_b) = t * s_a * s_b (a != b)
-/// is rank-1, so `implicit_operator` stores the t_values and s_components
-/// vectors rather than d^2 matrices. A bundle without that operator has no
-/// mixed design derivative: at most one of its axes moves the design.
+/// A mixed one is `∂²φ/∂ψ_a∂ψ_b = t·s_a·s_b`, so `implicit_operator` keeps `t` and the `s_a` and
+/// not `d²` matrices. Without that operator at most one axis moves the design, and there is no
+/// mixed one.
 #[derive(Clone)]
 pub struct AnisoBasisPsiDerivatives {
-    /// d matrices, each (n x p_smooth): dX/d psi_a.
+    /// `∂X/∂ψ_a`, one matrix per axis. Empty where only the operator has it.
     pub design_first: Vec<Array2<f64>>,
-    /// d matrices, each (n x p_smooth): d2X/d psi_a^2 (diagonal second derivatives).
+    /// `∂²X/∂ψ_a²`, one matrix per axis. Empty where only the operator has it.
     pub design_second_diag: Vec<Array2<f64>>,
-    /// d x num_penalties: dS_m/d psi_a for each axis a and penalty m.
+    /// `∂S_m/∂ψ_a` for each axis and penalty.
     pub penalties_first: Vec<Vec<PenaltyPsiDerivative>>,
-    /// d x num_penalties: d2S_m/d psi_a^2 for each axis a and penalty m.
+    /// `∂²S_m/∂ψ_a²` for each axis and penalty.
     pub penalties_second_diag: Vec<Vec<PenaltyPsiDerivative>>,
-    /// The (a, b) axis pairs supported by the on-demand cross-penalty
-    /// provider. Only the upper triangle (a < b) is stored.
+    /// The pairs `a < b` for which there is a mixed derivative of the penalties.
     pub penalties_cross_pairs: Vec<(usize, usize)>,
-    /// On-demand cross-penalty second-derivative provider. Exact anisotropic
-    /// cross-axis penalty seconds are streamed one pair at a time rather than
-    /// stored as a dense upper triangle of blocks.
+    /// Those derivatives, one pair at a time.
     pub penalties_cross_provider: Option<AnisoPenaltyCrossProvider>,
-    /// Shared operator-backed representation of the anisotropic kernel-side
-    /// design derivatives. When `design_first` / `design_second_diag` are empty,
-    /// callers must use this operator directly; when they are present, this
-    /// operator still provides exact cross-axis second derivatives without
-    /// duplicating separate `t` / `s_a` storage layouts.
+    /// The derivatives of the design as an operator, the mixed ones included.
     pub implicit_operator: Option<ImplicitDesignPsiDerivative>,
 }
 
@@ -2179,33 +1691,19 @@ impl AnisoPenaltyCrossProvider {
     }
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-//  Implicit derivative operator for scalable anisotropic REML gradients
-// ═══════════════════════════════════════════════════════════════════════════
 
 pub const SPATIAL_CENTER_CENTER_MAX_BYTES: usize = 512 * 1024 * 1024; // 512 MiB
 pub(crate) const DESIGN_CROSS_CHUNK_SIZE: usize = 1024;
 
-/// Determine whether implicit operators should be used based on problem size
-/// and the supplied `ResourcePolicy`.
-///
-/// Returns `true` when the dense materialization of D first-derivative
-/// matrices would exceed `policy.max_single_materialization_bytes`.
-///
-/// For D axes with n data points and p_smooth basis columns, the dense path
-/// allocates D * n * p_smooth * 8 bytes for first-derivative matrices alone
-/// (plus a similar amount for second derivatives). The implicit path stores
-/// only the compact (n * n_knots) radial jets plus (n * n_knots * D) axis
-/// fractions, which is O(n * k * D) instead of O(n * p * D).
+/// Whether the derivatives of an `n × p` design by `d` axes are kept as an operator: whether the
+/// first, second and mixed ones as matrices, about `3d` of them, would take more than
+/// `policy.max_single_materialization_bytes`. The operator takes `n · centers · d` numbers.
 pub fn should_use_implicit_operators_with_policy(
     n: usize,
     p: usize,
     d: usize,
     policy: &gam_runtime::resource::ResourcePolicy,
 ) -> bool {
-    // Each first-derivative matrix is (n x p) f64 → n*p*8 bytes.
-    // We need D of them for first derivatives, D for second diag, plus
-    // the cross-t matrix and s_components. Conservative estimate: 3*D matrices.
     let dense_bytes = 3usize
         .saturating_mul(n)
         .saturating_mul(p)
@@ -2232,24 +1730,14 @@ pub(crate) fn should_cache_implicit_radial_components(
 pub(crate) fn assert_no_dense_derivative_materialization(n: usize, p: usize, d_pc: usize) {
     let first = dense_design_bytes(n, p).saturating_mul(d_pc);
     let second = dense_design_bytes(n, p).saturating_mul(d_pc.saturating_mul(d_pc));
-    // Consult the library default ResourcePolicy. Production large-scale runs
-    // configure `AnalyticOperatorRequired`, which still refuses every dense
-    // materialization here. The default `MaterializeIfSmall` mode lets tiny
-    // problems (and small-data/test usage) materialize as long as the combined
-    // first- and second-order dense bytes fit under the single-materialization
-    // byte budget.
+    // A policy that demands operators refuses every dense derivative, the default one only those
+    // that together exceed the budget for one matrix.
     let policy = gam_runtime::resource::ResourcePolicy::default_library();
     let budget = policy.max_single_materialization_bytes;
     let needed = first.saturating_add(second);
     match policy.derivative_storage_mode {
         gam_runtime::resource::DerivativeStorageMode::AnalyticOperatorRequired => {
-            // SAFETY: this assertion helper exists specifically to enforce
-            // the large-scale invariant that spatial-PC Duchon derivative
-            // designs never persist as dense `Array2<f64>` storage. When the
-            // resource policy is `AnalyticOperatorRequired`, any caller that
-            // reached this point has materialized something the strict
-            // operator contract forbids.
-            // SAFETY: AnalyticOperatorRequired forbids dense derivative materialization.
+            // SAFETY: the caller has built what the policy forbids.
             panic!(
                 "spatial PC Duchon derivative designs must remain operator-backed; refused persistent dense derivative materialization (n={n}, p={p}, d_pc={d_pc}, first_order={:.1} MiB, second_order={:.1} MiB)",
                 first as f64 / (1024.0 * 1024.0),
@@ -2257,10 +1745,7 @@ pub(crate) fn assert_no_dense_derivative_materialization(n: usize, p: usize, d_p
             );
         }
         gam_runtime::resource::DerivativeStorageMode::MaterializeIfSmall => {
-            // SAFETY: exceeding the single-materialization budget here is a
-            // contract violation by an upstream caller that must route through
-            // the operator-backed path; failing loudly surfaces it rather than
-            // silently materializing an oversized dense derivative design.
+            // SAFETY: the caller should have taken the operator.
             assert!(
                 needed <= budget,
                 "spatial PC Duchon derivative designs would exceed the single-materialization budget; refused persistent dense derivative materialization (n={n}, p={p}, d_pc={d_pc}, first_order={:.1} MiB, second_order={:.1} MiB, budget={:.1} MiB)",
@@ -2383,48 +1868,23 @@ fn design_cross_and_optional_gram(
     Ok((cross, gram))
 }
 
-/// The orthonormal coefficient frame of the positive part of `gram`.
+/// The eigenvectors of `gram` whose eigenvalues stand out of rounding, an orthonormal frame. The
+/// others carry nothing of the design on the rows `gram` was formed from.
 ///
-/// Returns the eigenvectors of `gram` whose eigenvalues exceed the relative
-/// rank tolerance `α·ε·n·max_eval`, as an `(n × keep)` matrix with
-/// orthonormal columns. Directions at or below the tolerance are *dropped*:
-/// they carry nothing of the design's column space on the rows `gram` was
-/// formed from, and removing them keeps the post-transform orthogonality
-/// residual at the genuine floating-point limit.
-///
-/// # Why a frame and not a whitener
-///
-/// This used to return `U₊·Λ₊^{-1/2}`, the chart in which the realized
-/// design is orthonormal on the FIT rows. That chart is conditioned on where
-/// the fit rows happen to fall, and nothing downstream is invariant to it:
-///
-/// * a direction with little energy on the fit rows — a basis function whose
-///   support sits in a gap of the data, as every level of a sparse
-///   `s(x, by=factor)` has — is scaled by `1/√λ`, so its column is O(1) on the
-///   fit rows and `‖X_new u‖/√λ` at a new row inside the gap: 2·10⁵ measured
-///   on a nine-row level;
-/// * the penalty is carried by congruence, `TᵀST`, so its spectrum picks up
-///   the same `1/λ` spread (4·10¹⁰ on that level), and every penalty-rank
-///   decision downstream is relative to the largest eigenvalue. Genuinely
-///   penalized directions are read as null, handed to the null-space ridge,
-///   and fitted without their curvature penalty — which is what then
-///   extrapolates across the gap.
-///
-/// An orthonormal `T` is norm-preserving, so `TᵀST` interlaces the spectrum
-/// of `S` and a rank decision made on it is the one made on `S`. The realized
-/// span is the same as the whitener's; only the coordinate chart differs,
-/// and it is the one the local sum-to-zero constraint already uses.
+/// They are not divided by `√λ`, which would make the design orthonormal on those rows. A function
+/// whose support lies in a gap of the data has a small `λ`, and `s(x, by=factor)` with a sparse
+/// level always has one: at a new row in the gap its column would read `1/√λ`, 2·10⁵ on a level of
+/// nine rows. The penalty `TᵀST` would spread by `1/λ`, and since its rank is read against its
+/// largest eigenvalue, penalized directions would pass for free ones and lose their curvature
+/// penalty. An orthonormal `T` interlaces the spectrum of `S`, so the rank stays what it was.
 pub(crate) fn positive_spectral_frame_from_gram(
     gram: &Array2<f64>,
 ) -> Result<Array2<f64>, BasisError> {
     let (eigenvalues, eigenvectors) = gram.eigh(Side::Lower).map_err(BasisError::LinalgError)?;
     let max_eval = eigenvalues.iter().copied().fold(0.0_f64, f64::max);
-    // Scale-invariant rank tolerance: the cutoff is the eigensolver's own
-    // backward-error band `n·ε·max|λ|` (Weyl), so `keep` is invariant to a
-    // uniform rescaling of the Gram. An absolute floor would swallow the whole
-    // spectrum of a well-conditioned but small-magnitude Gram (e.g. a Duchon
-    // hybrid whose kernel sits far below unit scale in high d). An all-zero Gram
-    // has a zero band and an exactly zero spectrum, so it keeps nothing (#4045).
+    // The eigensolver's own rounding, which scales with the matrix. An absolute floor would swallow
+    // a sound but small one, such as that of a Duchon kernel with a length scale in many
+    // dimensions. A matrix of zeros keeps nothing (#4045).
     let tol = gam_linalg::roundoff::symmetric_spectrum_rounding_band(
         eigenvalues.as_slice().expect("contiguous eigenvalues"),
     );
@@ -2441,8 +1901,7 @@ pub(crate) fn positive_spectral_frame_from_gram(
             ),
         });
     }
-    // `eigh` returns eigenvalues in ascending order, so the largest `keep`
-    // eigenvalues live at the tail.
+    // Eigenvalues come in ascending order.
     let eig_start = eigenvalues.len() - keep;
     Ok(eigenvectors.slice(s![.., eig_start..]).to_owned())
 }
@@ -2463,15 +1922,9 @@ pub(crate) fn orthogonality_transform_from_cross_and_gram(
     constraint_cross: &Array2<f64>,
     gram: &Array2<f64>,
 ) -> Result<Array2<f64>, BasisError> {
-    // Compute null(M^T) directly on M = B^T W C (k × q) via column-pivoted QR.
-    // Working in the original k-dim coefficient space rather than first
-    // whitening by B^T B avoids a fundamental failure mode: when B is heavily
-    // collinear, `positive_spectral_frame_from_gram` truncates the design
-    // column-space to a `keep`-dim subspace, and if `keep <= q` the subsequent
-    // nullspace search has no room — even though dim null(M^T) = k - rank(M)
-    // ≥ k - q is always positive when k > q. The constraint nullspace is a
-    // property of M alone; conditioning of the design only matters for the
-    // downstream stabilization of B*K_raw.
+    // The null space is taken from the cross product alone, in the coefficients of the design. In
+    // the range of a collinear design it might find no room, although `k − rank(M) > 0` whenever
+    // the constraints are fewer than the columns.
     if constraint_cross.nrows() == 0 {
         return Err(BasisError::InsufficientColumnsForConstraint { found: 0 });
     }
@@ -2480,22 +1933,16 @@ pub(crate) fn orthogonality_transform_from_cross_and_gram(
         "orthogonality_transform_from_cross_and_gram",
     )?;
 
-    // Restrict K_raw to the directions the design actually spans. If the
-    // constrained Gram K_raw^T G K_raw is rank-deficient (because some
-    // directions in null(M^T) collapse under B), the spectral frame drops
-    // them — a degenerate column never contributes to B's column space and
-    // shouldn't appear in the reparameterized basis. The kept directions stay
-    // orthonormal in coefficient space (see `positive_spectral_frame_from_gram`).
+    // Of those coefficients keep the ones the design can see.
     stabilized_orthogonality_transform_from_gram(gram, &transform_raw)
 }
 
 /// `constraint_matrix` with columns of unit length.
 ///
-/// The number of directions a constraint takes from a design `B` is the rank of `BᵀC` against a
-/// floor that is absolute for a small cross product. With constraint columns of unit length that
-/// rank is a statement about cosines. A raw column of ones has length √n, which lifts the
-/// rounding of a design already orthogonal to it up to the floor, and a rotation of the
-/// covariates then deleted a direction or did not (#1818).
+/// How many directions a constraint takes from a design is the rank of `BᵀC`, against a floor that
+/// is absolute for a small product. Unit columns make that a statement about cosines. A column of
+/// ones has length √n and lifted the rounding of a design already orthogonal to it up to the floor,
+/// so that turning the covariates decided whether a direction was lost (#1818).
 fn with_unit_columns(constraint_matrix: ArrayView2<'_, f64>) -> Array2<f64> {
     let mut constraint = constraint_matrix.to_owned();
     for mut column in constraint.columns_mut() {
