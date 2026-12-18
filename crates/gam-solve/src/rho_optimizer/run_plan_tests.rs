@@ -878,6 +878,20 @@ fn a_stall_at_a_saddle_goes_on_2357() {
     assert!(published.claim.converged());
 }
 
+/// A search led from a low start to a corner of the box where the criterion is flat and far higher
+/// hands back its start: a slope of zero up there is no optimum.
+#[test]
+fn a_flat_corner_far_above_the_start_is_not_handed_back_1355() {
+    let mut stall = Stall::starting(1.0e-3, array![0.0], -231.86, 2.5, None);
+    let first = stall.stepped(10.0, 587.84, 0.0, None);
+    assert!(matches!(first, CostStallVerdict::StuckKeepDescending { .. }), "{first:?}");
+    let again = stall.stepped(10.0, 587.84, 0.0, None);
+    assert!(matches!(again, CostStallVerdict::FlatValleyStall { .. }), "{again:?}");
+    let published = stall.published();
+    assert_eq!((published.rho, published.value), (array![0.0], -231.86));
+    assert!(!published.claim.converged());
+}
+
 /// An edge without a multiplier holds nothing back: the direction into the box still counts.
 #[test]
 fn an_edge_takes_its_direction_out_only_with_a_slope_2316() {
