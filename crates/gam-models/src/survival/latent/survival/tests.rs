@@ -1,2838 +1,964 @@
-    use super::tests_multidir_channels::{
-        latent_survival_row_primary_fourth_contracted_multidir_reference,
-        latent_survival_row_primary_gradient_hessian_multidir_reference,
-        latent_survival_row_primary_third_contracted_multidir_reference,
+//! The latent families: every derivative of the likelihood is that of the one before it, a row
+//! keeps its digits where a mass nearly vanishes, and what a fit refuses.
+
+use super::baseline_chart_pairs::LatentChartPasses;
+use super::row_likelihood::{LatentJet, latent_log_difference};
+use super::*;
+use crate::survival::construction::{
+    SurvivalBaselineOffsetChart, SurvivalBaselineTarget, build_latent_survival_baseline_offsets,
+};
+use crate::survival::lognormal_kernel::log_kernel_bundle;
+use crate::test_support::{
+    assert_derivatives, assert_likelihood_derivatives, entries, moved, unit,
+};
+use gam_problem::test_support::spec_from_dense;
+use ndarray::array;
+
+const KINDS: [(&str, u8); 3] =
+    [("right-censored", 0), ("exact", 1), ("interval", LATENT_SURVIVAL_EVENT_INTERVAL)];
+
+fn dense(matrix: Array2<f64>) -> DesignMatrix {
+    DesignMatrix::Dense(DenseDesignMatrix::from(matrix))
+}
+
+/// Rows whose whole hazard carries the frailty, with its spread to be learned. The time designs are
+/// those of `q` at entry and exit, of its rate at exit, and of `q` at the right end of an interval.
+fn survival_rows(
+    events: Array1<u8>,
+    weights: Array1<f64>,
+    [entry, exit, rate, right]: [Array2<f64>; 4],
+    mean: Array2<f64>,
+) -> LatentSurvivalFamily {
+    let none = Array1::<f64>::zeros(events.len());
+    LatentSurvivalFamily {
+        entry_at_origin: Array1::from_elem(events.len(), false),
+        event_target: events,
+        weights,
+        latent_sd_fixed: None,
+        hazard_loading: HazardLoading::Full,
+        unloaded_mass_entry: none.clone(),
+        unloaded_mass_exit: none.clone(),
+        unloaded_hazard_exit: none.clone(),
+        x_time_entry: Arc::new(entry),
+        x_time_exit: Arc::new(exit),
+        x_time_derivative_exit: Arc::new(rate),
+        x_time_right: Arc::new(right),
+        time_offset_right: none.clone(),
+        unloaded_mass_right: none,
+        x_mean: dense(mean),
+        time_derivative_guard_rows: None,
+        kernels: Arc::new(KernelStore::new(64)),
+        baseline_theta_rows: None,
+        jeffreys_armed: true,
+    }
+}
+
+/// `rows` of which only `events` is seen: whether the event came before the exit. The spread is
+/// given.
+fn binary_rows(
+    rows: LatentSurvivalFamily,
+    events: Array1<u8>,
+    latent_sd: f64,
+) -> LatentBinaryFamily {
+    LatentBinaryFamily {
+        entry_at_origin: rows.entry_at_origin,
+        event_target: events,
+        weights: rows.weights,
+        latent_sd,
+        hazard_loading: rows.hazard_loading,
+        unloaded_mass_entry: rows.unloaded_mass_entry,
+        unloaded_mass_exit: rows.unloaded_mass_exit,
+        x_time_entry: rows.x_time_entry,
+        x_time_exit: rows.x_time_exit,
+        x_mean: rows.x_mean,
+        time_derivative_guard_rows: None,
+        kernels: rows.kernels,
+        baseline_theta_rows: None,
+        jeffreys_armed: true,
+    }
+}
+
+/// One row whose coefficients are its primaries: `q` at entry and exit, its rate at exit, `q` at
+/// the right end of an interval, the location of the log frailty and the log of its spread.
+fn own_primaries(event: u8) -> LatentSurvivalFamily {
+    let designs = [0, 1, 2, 3].map(|column| {
+        Array2::from_shape_fn((1, 4), |(_, other)| if other == column { 1.0 } else { 0.0 })
+    });
+    LatentSurvivalFamily {
+        hazard_loading: HazardLoading::LoadedVsUnloaded,
+        unloaded_mass_entry: array![0.01],
+        unloaded_mass_exit: array![0.02],
+        unloaded_mass_right: array![0.05],
+        unloaded_hazard_exit: array![0.08],
+        ..survival_rows(array![event], array![1.0], designs, array![[1.0]])
+    }
+}
+
+/// A row of each kind, with a hazard that no frailty multiplies beside the one it does.
+fn three_rows() -> LatentSurvivalFamily {
+    let designs = [
+        array![[1.0, -0.2], [0.4, 0.7], [0.6, 0.3]],
+        array![[1.3, 0.1], [0.9, 1.0], [1.1, 0.5]],
+        array![[0.8, 0.4], [0.6, 0.5], [0.7, 0.45]],
+        array![[1.3, 0.1], [0.9, 1.0], [1.4, 0.8]],
+    ];
+    let mean = array![[1.0, -0.3], [0.2, 0.9], [0.5, 0.4]];
+    let events = array![1, 0, LATENT_SURVIVAL_EVENT_INTERVAL];
+    LatentSurvivalFamily {
+        hazard_loading: HazardLoading::LoadedVsUnloaded,
+        unloaded_mass_entry: array![0.02, 0.03, 0.025],
+        unloaded_mass_exit: array![0.05, 0.08, 0.06],
+        unloaded_mass_right: array![0.0, 0.0, 0.09],
+        unloaded_hazard_exit: array![0.04, 0.0, 0.0],
+        ..survival_rows(events, array![1.0, 0.7, 0.9], designs, mean)
+    }
+}
+
+fn three_rows_at() -> Array1<f64> {
+    array![0.15, 0.25, 0.1, -0.15, 0.35_f64.ln()]
+}
+
+/// Rows with `q_entry = β₀` and `q_exit = β₀ + dβ₁` for a positive `d` of each: whatever the
+/// coefficients, `q` rises to the exit and on to the right end as long as `β₁` is positive.
+fn four_rows(events: Array1<u8>) -> LatentSurvivalFamily {
+    let line = |slopes: [f64; 4]| {
+        Array2::from_shape_fn((4, 2), |(row, column)| if column == 0 { 1.0 } else { slopes[row] })
     };
-    use super::baseline_chart_pairs::LatentChartPasses;
-    use super::row_likelihood::{LatentJet, latent_log_difference};
-    use super::*;
-    use crate::survival::lognormal_kernel::log_kernel_bundle;
-    use gam_linalg::matrix::DenseDesignMatrix;
-    use ndarray::array;
+    let rate = Array2::from_shape_fn((4, 2), |(_, column)| column as f64);
+    let designs = [line([0.0; 4]), line([0.35, 0.9, 1.7, 2.6]), rate, line([0.35, 0.9, 2.2, 2.6])];
+    survival_rows(events, array![1.0, 0.8, 1.1, 1.3], designs, line([-0.4, 0.15, 0.6, -0.9]))
+}
 
-    fn learnable_sigma_test_family() -> LatentSurvivalFamily {
-        LatentSurvivalFamily {
-            entry_at_origin: Array1::from_elem(2, false),
-            event_target: array![1u8, 0u8],
-            weights: array![1.0, 0.7],
-            latent_sd_fixed: None,
-            hazard_loading: HazardLoading::LoadedVsUnloaded,
-            unloaded_mass_entry: array![0.02, 0.03],
-            unloaded_mass_exit: array![0.05, 0.08],
-            unloaded_hazard_exit: array![0.04, 0.0],
-            x_time_entry: Arc::new(array![[1.0, -0.2], [0.4, 0.7]]),
-            x_time_exit: Arc::new(array![[1.3, 0.1], [0.9, 1.0]]),
-            x_time_derivative_exit: Arc::new(array![[0.8, 0.4], [0.6, 0.5]]),
-            x_time_right: Arc::new(array![[1.3, 0.1], [0.9, 1.0]]),
-            time_offset_right: Array1::zeros(2),
-            unloaded_mass_right: Array1::zeros(2),
-            x_mean: DesignMatrix::Dense(DenseDesignMatrix::from(array![[1.0, -0.3], [0.2, 0.9]])),
-            time_derivative_guard_rows: None,
-            kernels: Arc::new(KernelStore::new(64)),
-            baseline_theta_rows: None,
-            jeffreys_armed: true,
+fn four_rows_at(log_sigma: f64) -> Array1<f64> {
+    array![-0.60, 0.85, -0.25, 0.40, log_sigma]
+}
+
+/// Exact and censored rows with four columns of time and three of the mean.
+fn many_rows() -> LatentSurvivalFamily {
+    let rows = 24;
+    let over_rows = |value: fn(usize) -> f64| Array1::from_shape_fn(rows, value);
+    let over_time = |value: fn(usize, usize) -> f64| {
+        Array2::from_shape_fn((rows, 4), |(row, column)| value(row, column))
+    };
+    let exit = over_time(|i, j| {
+        0.35 + 0.025 * ((2 * i + j) % 10) as f64 - if j == 2 { 0.08 } else { 0.0 }
+    });
+    let designs = [
+        over_time(|i, j| 0.2 + 0.03 * ((i + 2 * j) % 9) as f64 - if j == 1 { 0.12 } else { 0.0 }),
+        exit.clone(),
+        over_time(|i, j| 0.45 + 0.015 * ((i + 3 * j) % 8) as f64),
+        exit,
+    ];
+    let mean = Array2::from_shape_fn((rows, 3), |(i, j)| {
+        0.1 + 0.04 * ((3 * i + j) % 7) as f64 - if j == 0 { 0.18 } else { 0.0 }
+    });
+    let events = Array1::from_shape_fn(rows, |i| u8::from(i % 3 == 0));
+    LatentSurvivalFamily {
+        hazard_loading: HazardLoading::LoadedVsUnloaded,
+        unloaded_mass_entry: over_rows(|i| 0.015 + 0.0015 * (i % 11) as f64),
+        unloaded_mass_exit: over_rows(|i| 0.06 + 0.002 * (i % 13) as f64),
+        unloaded_hazard_exit: over_rows(|i| {
+            if i % 4 == 0 { 0.018 + 0.001 * (i % 5) as f64 } else { 0.0 }
+        }),
+        ..survival_rows(events, over_rows(|i| 0.55 + 0.03 * (i % 7) as f64), designs, mean)
+    }
+}
+
+/// The blocks of `family` at the coefficients `beta`.
+fn states_at<F: LatentRowFamily>(family: &F, beta: &Array1<f64>) -> Vec<ParameterBlockState> {
+    let slices = family.joint_slices();
+    let rows = family.row_weights().len();
+    let time = beta.slice(s![slices.time]).to_owned();
+    let mean = beta.slice(s![slices.mean]).to_owned();
+    let mut eta = Array1::<f64>::zeros(3 * rows);
+    for (part, design) in family.time_designs().into_iter().take(3).enumerate() {
+        if let Some(design) = design {
+            eta.slice_mut(s![part * rows..(part + 1) * rows]).assign(&design.dot(&time));
         }
     }
-
-    fn learnable_sigma_test_joint_beta() -> Array1<f64> {
-        array![0.15, 0.25, 0.1, -0.15, 0.35_f64.ln()]
+    let mut states = vec![
+        ParameterBlockState { beta: time, eta },
+        ParameterBlockState { eta: family.mean_design().dot(&mean), beta: mean },
+    ];
+    if let Some(range) = slices.log_sigma {
+        let log_sigma = beta.slice(s![range]).to_owned();
+        states.push(ParameterBlockState { eta: log_sigma.clone(), beta: log_sigma });
     }
+    states
+}
 
-    #[test]
-    fn saved_latent_survival_alo_matches_deterministic_frailty_oracle() {
-        const K: usize = 5;
-        let weight = 1.7;
-        let quadrature = QuadratureContext::new();
-        let geometry = latent_survival_alo_row_geometry(LatentSurvivalAloRowInput {
-            quadrature: &quadrature,
-            hazard_loading: HazardLoading::Full,
-            event_code: 0,
-            prior_weight: weight,
-            entry_at_origin: false,
-            q_entry: -0.4,
-            q_exit: 0.2,
-            qdot_exit: 1.1,
-            q_right: 0.2,
-            mu: -0.1,
-            sigma: LatentSurvivalAloSigma::Fixed(0.0),
-            unloaded_mass_entry: 0.0,
-            unloaded_mass_exit: 0.0,
-            unloaded_mass_right: 0.0,
-            unloaded_hazard_exit: 0.0,
-        })
-        .expect("exact saved latent-survival row");
+fn specs_of(states: &[ParameterBlockState]) -> Vec<ParameterBlockSpec> {
+    states
+        .iter()
+        .map(|state| spec_from_dense("block", Array2::zeros((state.eta.len(), state.beta.len()))))
+        .collect()
+}
 
-        let values: [f64; K] = geometry
-            .coordinate_values
-            .as_slice()
-            .expect("owned coordinates are contiguous")
-            .try_into()
-            .expect("fixed-scale latent survival has five primaries");
-        let variables: [Order2<K>; K] =
-            std::array::from_fn(|axis| Order2::variable(values[axis], axis));
-        // At sigma=0 and full loading, right-censoring has
-        // NLL = w[exp(q_exit + mu) - exp(q_entry + mu)].
-        let oracle = variables[1]
-            .add(&variables[4])
-            .exp()
-            .sub(&variables[0].add(&variables[4]).exp())
-            .scale(weight);
-        for left in 0..K {
-            assert!((geometry.nll_score[left] - oracle.g[left]).abs() <= 3e-12);
-            for right in 0..K {
+fn directions(length: usize) -> [Array1<f64>; 2] {
+    [
+        Array1::from_shape_fn(length, |i| (1.7 * i as f64).cos()),
+        Array1::from_shape_fn(length, |i| (0.5 + 2.3 * i as f64).sin()),
+    ]
+}
+
+fn check<F: LatentRowFamily + CustomFamily>(case: &str, family: &F, beta: &Array1<f64>) {
+    let specs = specs_of(&states_at(family, beta));
+    let [u, v] = directions(beta.len());
+    let states = |beta: &Array1<f64>| states_at(family, beta);
+    assert_likelihood_derivatives(case, family, &specs, states, beta, [&u, &v]);
+}
+
+#[test]
+fn a_row_of_each_kind_has_the_derivatives_of_its_likelihood_2677() {
+    let point = array![-1.2, -0.4, 0.73, 0.5, -0.15, 0.3];
+    for (kind, event) in KINDS {
+        let learned = own_primaries(event);
+        check(&format!("{kind}, spread learned"), &learned, &point);
+        let given = LatentSurvivalFamily { latent_sd_fixed: Some(1.35), ..learned };
+        check(&format!("{kind}, spread given"), &given, &point.slice(s![..5]).to_owned());
+    }
+}
+
+#[test]
+fn a_survival_fit_has_the_derivatives_of_its_likelihood_2714_2677() {
+    check("a hazard without frailty beside", &three_rows(), &three_rows_at());
+    for log_sigma in [-2.0, -0.7, 0.0, 0.9, 2.0] {
+        let family = four_rows(array![1, 0, 1, 1]);
+        check(&format!("log spread {log_sigma}"), &family, &four_rows_at(log_sigma));
+    }
+    let beta = array![0.18, 0.11, 0.07, 0.13, -0.09, 0.05, 0.12, 0.42_f64.ln()];
+    check("many rows", &many_rows(), &beta);
+}
+
+#[test]
+fn a_yes_or_no_fit_has_the_derivatives_of_its_likelihood_2677() {
+    let family = binary_rows(three_rows(), array![1, 0, 1], 0.35);
+    for beta in [array![0.15, 0.25, 0.1, -0.15], array![0.6, 0.25, -0.2, 0.15]] {
+        check(&format!("at {beta}"), &family, &beta);
+    }
+}
+
+/// A step is judged by the difference of two log-likelihoods from different hooks. A gap between
+/// them does not shrink with the step: at a small radius it once refused every one.
+#[test]
+fn a_fit_has_one_log_likelihood_2714() {
+    let family = four_rows(array![1, 0, 1, 1]);
+    for log_sigma in [-2.5, -1.5, -0.7, 0.0, 0.7, 1.5, 2.5] {
+        for shift in [-0.8, -0.3, 0.0, 0.35, 0.9] {
+            let states = states_at(&family, &moved(&four_rows_at(log_sigma), 0, shift));
+            let judged = family.log_likelihood_only(&states).expect("the value of a trial step");
+            let stepped = family
+                .exact_newton_joint_gradient_evaluation(&states, &specs_of(&states))
+                .expect("gradient")
+                .expect("the family has a joint gradient")
+                .log_likelihood;
+            let summed = family.evaluate(&states).expect("working sets").log_likelihood;
+            for other in [stepped, summed] {
                 assert!(
-                    (geometry.observed_hessian[[left, right]] - oracle.h[left][right]).abs()
-                        <= 4e-12
+                    (judged - other).abs() <= 1e-13 * judged.abs().max(1.0),
+                    "log spread {log_sigma}, shift {shift}: {judged} against {other}"
                 );
             }
         }
     }
+}
 
-    #[test]
-    fn saved_latent_binary_alo_matches_deterministic_frailty_oracle() {
-        const K: usize = 3;
-        let weight = 0.8;
-        let quadrature = QuadratureContext::new();
-        let geometry = latent_binary_alo_row_geometry(LatentBinaryAloRowInput {
-            quadrature: &quadrature,
-            hazard_loading: HazardLoading::Full,
-            event: 1,
-            prior_weight: weight,
-            entry_at_origin: false,
-            q_entry: -0.6,
-            q_exit: 0.3,
-            mu: -0.2,
-            sigma: 0.0,
-            unloaded_mass_entry: 0.0,
-            unloaded_mass_exit: 0.0,
-        })
-        .expect("exact saved latent-binary row");
+/// The coordinates of a baseline move the offsets of the rows, and one of them the hazard that no
+/// frailty multiplies. Along one, the terms are derivatives of the fit with the baseline held;
+/// along two, they are derivatives of the terms along one.
+fn check_baseline<F: LatentRowFamily + LatentBaselineChartFamily>(
+    case: &str,
+    family: &F,
+    baseline: &SurvivalBaselineConfig,
+    loading: HazardLoading,
+    beta: &Array1<f64>,
+) {
+    let entry = array![0.4, 0.7, 1.1, 0.5];
+    let (exit, right) = (array![1.9, 2.6, 3.4, 4.2], array![2.5, 3.2, 4.6, 5.0]);
+    let [to_exit, to_right] = [&exit, &right].map(|end| {
+        build_latent_survival_baseline_offsets(&entry, end, baseline, loading).expect("offsets")
+    });
+    let chart = SurvivalBaselineOffsetChart::new(
+        &entry,
+        &exit,
+        Some(&right),
+        baseline,
+        loading,
+        &to_exit.loaded_eta_entry,
+        &to_exit.loaded_eta_exit,
+        &to_exit.loaded_derivative_exit,
+        &to_right.loaded_eta_exit,
+    )
+    .expect("chart")
+    .expect("the baseline has coordinates");
+    let [direction, _] = directions(beta.len());
 
-        let values: [f64; K] = geometry
-            .coordinate_values
-            .as_slice()
-            .expect("owned coordinates are contiguous")
-            .try_into()
-            .expect("latent binary has three live primaries");
-        let variables: [Order2<K>; K] =
-            std::array::from_fn(|axis| Order2::variable(values[axis], axis));
-        let log_survival = variables[0]
-            .add(&variables[2])
-            .exp()
-            .sub(&variables[1].add(&variables[2]).exp());
-        let one = variables[0].compose_unary([1.0, 0.0, 0.0, 0.0, 0.0]);
-        // Event NLL = -w log(1 - exp(log_survival)).
-        let oracle = one.sub(&log_survival.exp()).ln().neg().scale(weight);
-        for left in 0..K {
-            assert!((geometry.nll_score[left] - oracle.g[left]).abs() <= 4e-12);
-            for right in 0..K {
-                assert!(
-                    (geometry.observed_hessian[[left, right]] - oracle.h[left][right]).abs()
-                        <= 6e-12
-                );
-            }
-        }
-    }
-
-    fn latent_survival_states_from_joint_beta(
-        family: &LatentSurvivalFamily,
-        joint_beta: &Array1<f64>,
-    ) -> Vec<ParameterBlockState> {
-        let slices = family.joint_slices();
-        let n = family.event_target.len();
-        let beta_time = joint_beta.slice(s![slices.time.clone()]).to_owned();
-        let beta_mean = joint_beta.slice(s![slices.mean.clone()]).to_owned();
-
-        let mut eta_time = Array1::<f64>::zeros(3 * n);
-        eta_time
-            .slice_mut(s![0..n])
-            .assign(&gam_linalg::faer_ndarray::fast_av(
-                &family.x_time_entry,
-                &beta_time,
-            ));
-        eta_time
-            .slice_mut(s![n..2 * n])
-            .assign(&gam_linalg::faer_ndarray::fast_av(
-                &family.x_time_exit,
-                &beta_time,
-            ));
-        eta_time
-            .slice_mut(s![2 * n..3 * n])
-            .assign(&gam_linalg::faer_ndarray::fast_av(
-                &family.x_time_derivative_exit,
-                &beta_time,
-            ));
-
-        let mut states = vec![
-            ParameterBlockState {
-                beta: beta_time,
-                eta: eta_time,
-            },
-            ParameterBlockState {
-                beta: beta_mean.clone(),
-                eta: family.x_mean.dot(&beta_mean),
-            },
-        ];
-        if let Some(log_sigma) = slices.log_sigma {
-            let beta_log_sigma = array![joint_beta[log_sigma.start]];
-            states.push(ParameterBlockState {
-                beta: beta_log_sigma.clone(),
-                eta: beta_log_sigma,
-            });
-        }
-        states
-    }
-
-    fn max_relative_array1(left: &Array1<f64>, right: &Array1<f64>) -> f64 {
-        left.iter()
-            .zip(right.iter())
-            .map(|(l, r)| (l - r).abs() / l.abs().max(r.abs()).max(1e-12))
-            .fold(0.0_f64, f64::max)
-    }
-
-    fn max_relative_array2(left: &Array2<f64>, right: &Array2<f64>) -> f64 {
-        left.iter()
-            .zip(right.iter())
-            .map(|(l, r)| (l - r).abs() / l.abs().max(r.abs()).max(1e-12))
-            .fold(0.0_f64, f64::max)
-    }
-
-    fn frobenius_relative_array2(left: &Array2<f64>, right: &Array2<f64>) -> f64 {
-        let mut diff2 = 0.0_f64;
-        let mut scale2 = 0.0_f64;
-        for (l, r) in left.iter().zip(right.iter()) {
-            let d = l - r;
-            diff2 += d * d;
-            scale2 += l * l + r * r;
-        }
-        diff2.sqrt() / scale2.sqrt().max(1e-12)
-    }
-
-    fn row_at<'a>(
-        kernels: RowKernels<'a>,
-        row: &LatentSurvivalRow,
-        point: LatentSurvivalPrimaryPoint,
-        estimates_sigma: bool,
-    ) -> LatentRowPoint<'a> {
-        LatentRowPoint {
-            kernels,
-            row: *row,
-            point,
-            estimates_sigma,
-            outcome: LatentOutcome::Survival,
-        }
-    }
-
-    /// A row's value, gradient and information, each differentiated along `seeds`.
-    fn channels(
-        at: &LatentRowPoint<'_>,
-        seeds: &[LatentSeed],
-    ) -> RowResult<(f64, Array1<f64>, Array2<f64>)> {
-        let (value, gradient, hessian) = at.along(seeds)?.into_channels();
-        Ok((value, Array1::from_iter(gradient), -ndarray::arr2(&hessian)))
-    }
-
-    fn seed(direction: &Array1<f64>) -> LatentSeed {
-        LatentSeed::Primaries(std::array::from_fn(|a| direction[a]))
-    }
-
-    fn latent_survival_row_loglik_from_primary(
-        kernels: RowKernels<'_>,
-        row: &LatentSurvivalRow,
-        primary: &Array1<f64>,
-    ) -> f64 {
-        let q_entry = primary[LATENT_SURVIVAL_PRIMARY_Q_ENTRY];
-        let q_exit = primary[LATENT_SURVIVAL_PRIMARY_Q_EXIT];
-        let qdot_exit = primary[LATENT_SURVIVAL_PRIMARY_QDOT_EXIT];
-        let q_right = primary[LATENT_SURVIVAL_PRIMARY_Q_RIGHT];
-        let mu = primary[LATENT_SURVIVAL_PRIMARY_MU];
-        let sigma = primary[LATENT_SURVIVAL_PRIMARY_LOG_SIGMA].exp();
-        let point = LatentSurvivalPrimaryPoint {
-            q_entry,
-            q_exit,
-            qdot_exit,
-            q_right,
-            mu,
-            sigma,
-        };
-        row_at(kernels, row, point, true)
-            .value()
-            .expect("row primary evaluation")
-    }
-
-    fn latent_test_specs(n: usize, block_dims: &[(&str, usize)]) -> Vec<ParameterBlockSpec> {
-        block_dims
-            .iter()
-            .map(|(name, p)| ParameterBlockSpec {
-                name: (*name).to_string(),
-                design: DesignMatrix::Dense(DenseDesignMatrix::from(Array2::zeros((n, *p)))),
-                offset: Array1::zeros(n),
-                ..ParameterBlockSpec::defaults()
-            })
-            .collect()
-    }
-
-    fn fixed_sigma_binary_test_family() -> LatentBinaryFamily {
-        LatentBinaryFamily {
-            entry_at_origin: Array1::from_elem(2, false),
-            event_target: array![1u8, 0u8],
-            weights: array![1.0, 0.7],
-            latent_sd: 0.35,
-            hazard_loading: HazardLoading::LoadedVsUnloaded,
-            unloaded_mass_entry: array![0.02, 0.03],
-            unloaded_mass_exit: array![0.05, 0.08],
-            x_time_entry: Arc::new(array![[1.0, -0.2], [0.4, 0.7]]),
-            x_time_exit: Arc::new(array![[1.3, 0.1], [0.9, 1.0]]),
-            x_mean: DesignMatrix::Dense(DenseDesignMatrix::from(array![[1.0, -0.3], [0.2, 0.9]])),
-            time_derivative_guard_rows: None,
-            kernels: Arc::new(KernelStore::new(64)),
-            baseline_theta_rows: None,
-            jeffreys_armed: true,
-        }
-    }
-
-    fn latent_binary_states_from_joint_beta(
-        family: &LatentBinaryFamily,
-        joint_beta: &Array1<f64>,
-    ) -> Vec<ParameterBlockState> {
-        let slices = family.joint_slices();
-        let n = family.event_target.len();
-        let beta_time = joint_beta.slice(s![slices.time.clone()]).to_owned();
-        let beta_mean = joint_beta.slice(s![slices.mean.clone()]).to_owned();
-
-        let mut eta_time = Array1::<f64>::zeros(3 * n);
-        eta_time
-            .slice_mut(s![0..n])
-            .assign(&gam_linalg::faer_ndarray::fast_av(
-                &family.x_time_entry,
-                &beta_time,
-            ));
-        eta_time
-            .slice_mut(s![n..2 * n])
-            .assign(&gam_linalg::faer_ndarray::fast_av(
-                &family.x_time_exit,
-                &beta_time,
-            ));
-
+    let realized = |theta: &Array1<f64>| {
+        let geometry = Arc::new(chart.evaluate(theta).expect("a point of the chart"));
+        let family = family.at_chart_point(Arc::clone(&geometry), None);
+        let mut states = states_at(&family, beta);
+        states[F::TIME_BLOCK].eta += &gam_linalg::utils::stack_offsets(&[
+            &geometry.offset_entry,
+            &geometry.offset_exit,
+            &geometry.derivative_offset_exit,
+        ]);
+        (family, geometry, states)
+    };
+    let held = |theta: &Array1<f64>| {
+        let (family, _, states) = realized(theta);
+        let (log_likelihood, gradient, information) =
+            family.evaluate_exact_newton_joint_dense(&states).expect("the fit");
+        let loss = family.negative_log_likelihood(&states).expect("the rows");
         vec![
-            ParameterBlockState {
-                beta: beta_time,
-                eta: eta_time,
-            },
-            ParameterBlockState {
-                beta: beta_mean.clone(),
-                eta: family.x_mean.dot(&beta_mean),
-            },
+            Array1::from_elem(1, -log_likelihood),
+            -gradient,
+            entries([information]),
+            entries(loss.along_each(&[]).expect("first derivative")),
+            entries(loss.along_each(&[&direction]).expect("second derivative")),
         ]
-    }
-
-    #[test]
-    fn binary_log_survival_math_is_cancellation_free_and_derivative_order_aware() {
-        let near_one_survival: f64 = -1.0e-16;
-        let expected = (-near_one_survival.exp_m1()).ln();
-        let event = |log_survival: f64, order: usize| {
-            latent_unary_derivatives_log1mexp_negative(log_survival, order, "binary event")
-        };
-        let got = event(near_one_survival, 0).expect("near-boundary binary event likelihood")[0];
-        assert_eq!(got.to_bits(), expected.to_bits());
-
-        // At s=-1e-100 the value and three derivatives are representable, while the fourth is beyond
-        // the range of f64. A caller is refused only where it reads the fourth.
-        let extreme = -1.0e-100;
-        let through_third = event(extreme, 3).expect("three derivatives are representable");
-        assert!(through_third.iter().all(|value| value.is_finite()));
-        let fourth = event(extreme, 4).expect_err("the fourth derivative must be refused");
-        assert!(
-            fourth.to_string().contains("derivative order 4"),
-            "unexpected fourth-derivative error: {fourth}"
-        );
-    }
-
-    #[test]
-    fn zero_weight_likelihood_rows_are_dormant_before_response_and_predictor_access() {
-        let mut survival = learnable_sigma_test_family();
-        survival.weights = array![1.0, 0.0];
-        let beta = learnable_sigma_test_joint_beta();
-        let states = latent_survival_states_from_joint_beta(&survival, &beta);
-        let expected = survival
-            .evaluate_exact_newton_joint_dense(&states)
-            .expect("clean zero-weight survival reference");
-
-        survival.event_target[1] = 17;
-        survival.unloaded_mass_entry[1] = f64::NAN;
-        survival.unloaded_mass_exit[1] = f64::NEG_INFINITY;
-        survival.unloaded_mass_right[1] = -1.0;
-        survival.unloaded_hazard_exit[1] = f64::NAN;
-        survival.time_offset_right[1] = f64::NAN;
-        let mut dormant_states = states.clone();
-        let n = survival.event_target.len();
-        dormant_states[LatentSurvivalFamily::BLOCK_TIME].eta[1] = f64::NAN;
-        dormant_states[LatentSurvivalFamily::BLOCK_TIME].eta[n + 1] = f64::INFINITY;
-        dormant_states[LatentSurvivalFamily::BLOCK_TIME].eta[2 * n + 1] = f64::NEG_INFINITY;
-        dormant_states[LatentSurvivalFamily::BLOCK_MEAN].eta[1] = f64::NAN;
-        let got = survival
-            .evaluate_exact_newton_joint_dense(&dormant_states)
-            .expect("zero-weight survival row must not inspect dormant response/predictors");
-        assert_eq!(got, expected);
-
-        let mut binary = fixed_sigma_binary_test_family();
-        binary.weights = array![1.0, 0.0];
-        let binary_beta = array![0.15, 0.25, 0.1, -0.15];
-        let binary_states = latent_binary_states_from_joint_beta(&binary, &binary_beta);
-        let expected = binary
-            .evaluate_exact_newton_joint_dense(&binary_states)
-            .expect("clean zero-weight binary reference");
-        binary.event_target[1] = 17;
-        binary.unloaded_mass_entry[1] = f64::NAN;
-        binary.unloaded_mass_exit[1] = f64::NEG_INFINITY;
-        let mut dormant_binary_states = binary_states.clone();
-        let n = binary.event_target.len();
-        dormant_binary_states[LatentBinaryFamily::BLOCK_TIME].eta[1] = f64::NAN;
-        dormant_binary_states[LatentBinaryFamily::BLOCK_TIME].eta[n + 1] = f64::INFINITY;
-        dormant_binary_states[LatentBinaryFamily::BLOCK_MEAN].eta[1] = f64::NAN;
-        let got = binary
-            .evaluate_exact_newton_joint_dense(&dormant_binary_states)
-            .expect("zero-weight binary row must not inspect dormant response/predictors");
-        assert_eq!(got, expected);
-    }
-
-    // --- shared latent-interval validation engine: parity / contract tests ---
-
-    use crate::survival::location_scale::TimeBlockInput;
-
-    /// Minimal, structurally valid `TimeBlockInput` for `n` rows and `p_time`
-    /// columns, used to exercise the shared validation driver without standing
-    /// up a full term-collection design.
-    fn validation_time_block(n: usize, p_time: usize) -> TimeBlockInput {
-        let design = |fill: f64| {
-            DesignMatrix::Dense(DenseDesignMatrix::from(Array2::from_elem(
-                (n, p_time),
-                fill,
-            )))
-        };
-        TimeBlockInput {
-            design_entry: design(0.1),
-            design_exit: design(0.2),
-            design_derivative_exit: design(0.3),
-            offset_entry: Array1::zeros(n),
-            offset_exit: Array1::zeros(n),
-            derivative_offset_exit: Array1::zeros(n),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            initial_log_lambdas: None,
-            initial_beta: None,
-        }
-    }
-
-    fn empty_meanspec() -> TermCollectionSpec {
-        TermCollectionSpec {
-            linear_terms: Vec::new(),
-            random_effect_terms: Vec::new(),
-            smooth_terms: Vec::new(),
-            level: Default::default(),
-        }
-    }
-
-    /// Quadratic form `nᵀ M n`.
-    fn quad_form(m: &Array2<f64>, n_vec: &Array1<f64>) -> f64 {
-        n_vec.dot(&m.dot(n_vec))
-    }
-
-    /// The latent-survival time-block ridge must COVER the monotone baseline's
-    /// unpenalized affine null direction — the exact direction whose flat MAP
-    /// makes the interval-censored warm-start refuse.
-    ///
-    /// The I-spline value-space penalty leaves a 1-D null space spanned by the
-    /// constant coefficient direction (`constant γ ↦ affine log Λ`). We stand it
-    /// in here with the first-difference penalty `D₁ᵀD₁`, whose null space is
-    /// exactly that constant/level direction, on a full-rank endpoint design so
-    /// the function Gram is SPD. Before installation the direction carries no
-    /// penalty curvature; after installation the appended shrinkage penalty
-    /// gives it the block's function-norm curvature, so the assembled penalty is
-    /// no longer flat there.
-    #[test]
-    fn latent_time_nullspace_shrinkage_covers_affine_null_direction() {
-        let n = 12usize;
-        let p = 4usize;
-
-        // Full column-rank endpoint designs (a Vandermonde over a spread grid),
-        // so the endpoint-averaged function Gram is SPD.
-        let design_at = |shift: f64| {
-            Array2::<f64>::from_shape_fn((n, p), |(i, j)| {
-                let t = shift + (i as f64) / (n as f64 - 1.0);
-                t.powi(j as i32)
-            })
-        };
-        let x_entry = design_at(0.0);
-        let x_exit = design_at(0.3);
-
-        // First-difference penalty D₁ᵀD₁ (order-1 P-spline): PSD with a 1-D null
-        // space = the constant (level) direction, mirroring the I-spline
-        // value-space penalty's affine null.
-        let mut penalty = Array2::<f64>::zeros((p, p));
-        for k in 0..p - 1 {
-            penalty[[k, k]] += 1.0;
-            penalty[[k + 1, k + 1]] += 1.0;
-            penalty[[k, k + 1]] -= 1.0;
-            penalty[[k + 1, k]] -= 1.0;
-        }
-
-        let mut time_block = TimeBlockInput {
-            design_entry: DesignMatrix::Dense(DenseDesignMatrix::from(x_entry.clone())),
-            design_exit: DesignMatrix::Dense(DenseDesignMatrix::from(x_exit.clone())),
-            design_derivative_exit: DesignMatrix::Dense(DenseDesignMatrix::from(x_exit.clone())),
-            offset_entry: Array1::zeros(n),
-            offset_exit: Array1::zeros(n),
-            derivative_offset_exit: Array1::zeros(n),
-            penalties: vec![penalty.clone()],
-            nullspace_dims: vec![1],
-            initial_log_lambdas: Some(Array1::from_elem(1, 0.5)),
-            initial_beta: None,
-        };
-
-        // The constant (level) direction is the penalty's null direction.
-        let null_dir = Array1::from_elem(p, 1.0 / (p as f64).sqrt());
-        let primary_before = quad_form(&penalty, &null_dir);
-        let penalty_scale = penalty.iter().fold(0.0_f64, |a, &b| a.max(b.abs()));
-        assert!(
-            primary_before < 1e-9 * penalty_scale,
-            "affine direction must start unpenalized: nᵀ S n = {primary_before:.3e}"
-        );
-
-        let installed = install_latent_time_nullspace_shrinkage_penalty(&mut time_block)
-            .expect("shrinkage installation must succeed on a full-rank endpoint design");
-        assert!(installed, "a penalty with a null space must gain a ridge");
-
-        // Bookkeeping stays self-consistent: one extra penalty, its structural
-        // nullspace dim recorded as 0 (a full-rank-on-support ridge), and the
-        // seed ρ vector widened to match.
-        assert_eq!(time_block.penalties.len(), 2);
-        assert_eq!(time_block.nullspace_dims, vec![1, 0]);
-        assert_eq!(
-            time_block.initial_log_lambdas.as_ref().map(|s| s.len()),
-            Some(2)
-        );
-
-        // The appended ridge gives the previously-null direction the block's
-        // function-norm curvature: `nᵀ R n ≈ nᵀ G n`, the endpoint-averaged
-        // function Gram of the null direction (the Marra & Wood identity for
-        // `n` spanning the 1-D null space).
-        let shrinkage = &time_block.penalties[1];
-        let function_gram =
-            (x_entry.t().dot(&x_entry) + x_exit.t().dot(&x_exit)).mapv(|v| v / (2 * n) as f64);
-        let ridge_curvature = quad_form(shrinkage, &null_dir);
-        let function_norm = quad_form(&function_gram, &null_dir);
-        assert!(
-            function_norm > 0.0,
-            "the null direction has positive function norm on a full-rank design"
-        );
-        assert!(
-            ridge_curvature > 0.5 * function_norm,
-            "ridge must cover the affine null direction: nᵀ R n = {ridge_curvature:.3e} vs \
-             nᵀ G n = {function_norm:.3e}"
-        );
-        assert!(
-            (ridge_curvature - function_norm).abs() < 1e-6 * function_norm.max(1.0),
-            "ridge curvature on the 1-D null must equal the function norm: \
-             nᵀ R n = {ridge_curvature:.3e}, nᵀ G n = {function_norm:.3e}"
-        );
-
-        // The assembled time-block penalty is no longer flat along the direction
-        // the MAP-uniqueness audit flagged.
-        let total: Array2<f64> = &penalty + shrinkage;
-        assert!(
-            quad_form(&total, &null_dir) > 0.5 * function_norm,
-            "assembled penalty must cover the previously-null direction"
-        );
-    }
-
-    /// A valid two-row latent-survival term spec (one exact event under loaded
-    /// hazard, one right-censored row).
-    fn valid_survival_spec(n: usize, p_time: usize) -> LatentSurvivalTermSpec {
-        LatentSurvivalTermSpec {
-            age_entry: Array1::zeros(n),
-            age_exit: Array1::from_elem(n, 1.0),
-            event_target: Array1::from_shape_fn(n, |i| (i % 2) as u8),
-            weights: Array1::from_elem(n, 1.0),
-            derivative_guard: 0.0,
-            time_block: validation_time_block(n, p_time),
-            time_design_right: None,
-            time_offset_right: None,
-            age_right: None,
-            unloaded_mass_entry: Array1::from_elem(n, 0.01),
-            unloaded_mass_exit: Array1::from_elem(n, 0.05),
-            unloaded_mass_right: Array1::zeros(0),
-            unloaded_hazard_exit: Array1::from_elem(n, 0.02),
-            meanspec: empty_meanspec(),
-            mean_offset: Array1::zeros(n),
-            baseline_config: validation_baseline_config(),
-        }
-    }
-
-    fn validation_baseline_config() -> SurvivalBaselineConfig {
-        SurvivalBaselineConfig {
-            target: crate::survival::construction::SurvivalBaselineTarget::Weibull,
-            scale: Some(1.0),
-            shape: Some(1.0),
-            rate: None,
-            makeham: None,
-        }
-    }
-
-    /// A valid latent-binary term spec mirroring `valid_survival_spec` but
-    /// without the per-row unloaded hazard.
-    fn valid_binary_spec(n: usize, p_time: usize) -> LatentBinaryTermSpec {
-        LatentBinaryTermSpec {
-            age_entry: Array1::zeros(n),
-            age_exit: Array1::from_elem(n, 1.0),
-            event_target: Array1::from_shape_fn(n, |i| (i % 2) as u8),
-            weights: Array1::from_elem(n, 1.0),
-            derivative_guard: 0.0,
-            time_block: validation_time_block(n, p_time),
-            unloaded_mass_entry: Array1::from_elem(n, 0.01),
-            unloaded_mass_exit: Array1::from_elem(n, 0.05),
-            meanspec: empty_meanspec(),
-            mean_offset: Array1::zeros(n),
-            baseline_config: validation_baseline_config(),
-        }
-    }
-
-    fn loaded_frailty() -> FrailtySpec {
-        FrailtySpec::HazardMultiplier {
-            scale: FrailtyScale::Fixed { sigma: 0.3 },
-            loading: HazardLoading::LoadedVsUnloaded,
-        }
-    }
-
-    #[test]
-    fn latent_interval_validation_treats_exact_zero_rows_as_response_dormant() {
-        let n = 2;
-        let data = Array2::<f64>::zeros((n, 1));
-
-        let mut survival = valid_survival_spec(n, 1);
-        survival.weights[0] = 0.0;
-        survival.age_entry[0] = f64::NAN;
-        survival.age_exit[0] = f64::NEG_INFINITY;
-        survival.event_target[0] = 19;
-        survival.unloaded_mass_entry[0] = f64::NAN;
-        survival.unloaded_mass_exit[0] = -1.0;
-        survival.unloaded_hazard_exit[0] = f64::INFINITY;
-        validate_latent_survival_inputs(data.view(), &survival, &loaded_frailty())
-            .expect("zero-weight survival response row must be dormant");
-
-        let mut binary = valid_binary_spec(n, 1);
-        binary.weights[0] = 0.0;
-        binary.age_entry[0] = f64::NAN;
-        binary.age_exit[0] = f64::NEG_INFINITY;
-        binary.event_target[0] = 19;
-        binary.unloaded_mass_entry[0] = f64::NAN;
-        binary.unloaded_mass_exit[0] = -1.0;
-        validate_latent_binary_inputs(data.view(), &binary, &loaded_frailty())
-            .expect("zero-weight binary response row must be dormant");
-
-        // The weight scan is whole-vector and precedes response geometry. A
-        // later invalid weight therefore wins deterministically over the bad
-        // active response in row 1.
-        survival.weights = array![1.0, f64::NAN];
-        let error = validate_latent_survival_inputs(data.view(), &survival, &loaded_frailty())
-            .expect_err("non-finite weight must atomically refuse validation");
-        assert!(
-            error
-                .to_string()
-                .contains("latent-survival row 2 has invalid weight"),
-            "unexpected atomic preflight error: {error}"
-        );
-    }
-
-    #[test]
-    fn latent_binary_exact_joint_hessian_and_workspace_derivative_match_fd() {
-        let family = fixed_sigma_binary_test_family();
-        let beta = array![0.15, 0.25, 0.1, -0.15];
-        let states = latent_binary_states_from_joint_beta(&family, &beta);
-        // `exact_newton_joint_gradient_evaluation` takes states and specs as
-        // parallel per-block arrays; an empty spec slice is an inconsistent
-        // parameter partition, not "no opinion".
-        let specs = latent_test_specs(family.event_target.len(), &[("time", 2), ("mean", 2)]);
-        let h = 1e-6;
-
-        let analytic_hessian = family
-            .exact_newton_joint_hessian(&states)
-            .expect("analytic latent binary joint hessian evaluation")
-            .expect("latent binary should expose exact joint hessian");
-
-        for j in 0..beta.len() {
-            let mut beta_plus = beta.clone();
-            beta_plus[j] += h;
-            let gradient_plus = family
-                .exact_newton_joint_gradient_evaluation(
-                    &latent_binary_states_from_joint_beta(&family, &beta_plus),
-                    &specs,
-                )
-                .expect("joint gradient plus")
-                .expect("joint gradient should exist")
-                .gradient;
-
-            let mut beta_minus = beta.clone();
-            beta_minus[j] -= h;
-            let gradient_minus = family
-                .exact_newton_joint_gradient_evaluation(
-                    &latent_binary_states_from_joint_beta(&family, &beta_minus),
-                    &specs,
-                )
-                .expect("joint gradient minus")
-                .expect("joint gradient should exist")
-                .gradient;
-
-            let fd_column = -((&gradient_plus - &gradient_minus) / (2.0 * h));
-            let analytic_column = analytic_hessian.column(j).to_owned();
-            let rel = max_relative_array1(&analytic_column, &fd_column);
-            assert!(
-                rel < 5e-4,
-                "latent binary joint Hessian column {j} mismatch: rel={rel}, analytic={analytic_column:?}, fd={fd_column:?}"
-            );
-        }
-
-        let workspace = family
-            .exact_newton_joint_hessian_workspace(&states, &specs)
-            .expect("latent binary hessian workspace")
-            .expect("workspace should exist");
-        let direction = array![0.4, -0.2, 0.3, 0.1];
-        let dh = workspace
-            .directional_derivative(&direction)
-            .expect("workspace dH")
-            .expect("workspace should support dH");
-        let fd_step = 1e-5;
-        let h_plus = family
-            .exact_newton_joint_hessian(&latent_binary_states_from_joint_beta(
-                &family,
-                &(beta.clone() + &(fd_step * &direction)),
-            ))
-            .expect("hessian plus")
-            .expect("hessian plus should exist");
-        let h_minus = family
-            .exact_newton_joint_hessian(&latent_binary_states_from_joint_beta(
-                &family,
-                &(beta - &(fd_step * &direction)),
-            ))
-            .expect("hessian minus")
-            .expect("hessian minus should exist");
-        let fd_dh = (&h_plus - &h_minus) / (2.0 * fd_step);
-        assert!(
-            max_relative_array2(&dh, &fd_dh) < 2e-4,
-            "latent binary workspace dH mismatch: dh={dh:?}, fd={fd_dh:?}"
-        );
-
-        let direction_v = array![-0.15, 0.25, 0.08, -0.12];
-        let d2h = family
-            .exact_newton_joint_hessiansecond_directional_derivative(
-                &states,
-                &direction,
-                &direction_v,
-            )
-            .expect("latent binary d2H")
-            .expect("latent binary should expose d2H");
-        let d2_step = 4e-4;
-        let dh_plus = family
-            .exact_newton_joint_hessian_directional_derivative(
-                &latent_binary_states_from_joint_beta(
-                    &family,
-                    &(array![0.15, 0.25, 0.1, -0.15] + d2_step * &direction_v),
-                ),
-                &direction,
-            )
-            .expect("latent binary dH plus")
-            .expect("latent binary should expose dH plus");
-        let dh_minus = family
-            .exact_newton_joint_hessian_directional_derivative(
-                &latent_binary_states_from_joint_beta(
-                    &family,
-                    &(array![0.15, 0.25, 0.1, -0.15] - d2_step * &direction_v),
-                ),
-                &direction,
-            )
-            .expect("latent binary dH minus")
-            .expect("latent binary should expose dH minus");
-        let fd_d2h = (dh_plus - dh_minus) / (2.0 * d2_step);
-        let d2h_rel = frobenius_relative_array2(&d2h, &fd_d2h);
-        assert!(
-            d2h_rel < 2e-2,
-            "latent binary combined TwoSeed d2H mismatch: rel={d2h_rel}, analytic={d2h:?}, fd={fd_d2h:?}"
-        );
-    }
-
-    #[test]
-    fn latent_survival_exact_joint_hessian_matches_gradient_fd() {
-        let family = learnable_sigma_test_family();
-        let beta = learnable_sigma_test_joint_beta();
-        let states = latent_survival_states_from_joint_beta(&family, &beta);
-        // States and specs are parallel per-block arrays for this hook.
-        let specs = latent_test_specs(
-            family.event_target.len(),
-            &[("time", 2), ("mean", 2), ("log_sigma", 1)],
-        );
-        let h = 1e-6;
-
-        let analytic_hessian = family
-            .exact_newton_joint_hessian(&states)
-            .expect("analytic joint hessian evaluation")
-            .expect("latent survival should expose exact joint hessian");
-
-        for j in 0..beta.len() {
-            let mut beta_plus = beta.clone();
-            beta_plus[j] += h;
-            let gradient_plus = family
-                .exact_newton_joint_gradient_evaluation(
-                    &latent_survival_states_from_joint_beta(&family, &beta_plus),
-                    &specs,
-                )
-                .expect("joint gradient plus")
-                .expect("joint gradient should exist")
-                .gradient;
-
-            let mut beta_minus = beta.clone();
-            beta_minus[j] -= h;
-            let gradient_minus = family
-                .exact_newton_joint_gradient_evaluation(
-                    &latent_survival_states_from_joint_beta(&family, &beta_minus),
-                    &specs,
-                )
-                .expect("joint gradient minus")
-                .expect("joint gradient should exist")
-                .gradient;
-
-            let fd_column = (&gradient_plus - &gradient_minus) / (2.0 * h);
-            let analytic_column = analytic_hessian.column(j).to_owned();
-            let rel = max_relative_array1(&analytic_column, &(-fd_column));
-            assert!(
-                rel < 5e-4,
-                "joint Hessian column {j} mismatch: rel={rel}, analytic={analytic_column:?}, fd={:?}",
-                -((&gradient_plus - &gradient_minus) / (2.0 * h))
-            );
-        }
-    }
-
-    #[test]
-    fn latent_survival_exact_joint_dh_matches_hessian_fd() {
-        let family = learnable_sigma_test_family();
-        let beta = learnable_sigma_test_joint_beta();
-        let states = latent_survival_states_from_joint_beta(&family, &beta);
-        let h = 2e-4;
-        let direction = array![0.07, -0.03, 0.05, 0.02, -0.04];
-
-        let analytic = family
-            .exact_newton_joint_hessian_directional_derivative(&states, &direction)
-            .expect("analytic joint dH evaluation")
-            .expect("latent survival should expose exact joint dH");
-
-        let hessian_plus = family
-            .exact_newton_joint_hessian(&latent_survival_states_from_joint_beta(
-                &family,
-                &(beta.clone() + h * &direction),
-            ))
-            .expect("joint hessian plus")
-            .expect("joint hessian should exist");
-        let hessian_minus = family
-            .exact_newton_joint_hessian(&latent_survival_states_from_joint_beta(
-                &family,
-                &(beta.clone() - h * &direction),
-            ))
-            .expect("joint hessian minus")
-            .expect("joint hessian should exist");
-
-        let fd = (&hessian_plus - &hessian_minus) / (2.0 * h);
-        let rel = frobenius_relative_array2(&analytic, &fd);
-        assert!(rel < 2e-3, "joint dH mismatch: rel={rel}");
-    }
-
-    #[test]
-    fn latent_survival_exact_joint_d2h_matches_directional_fd() {
-        let family = learnable_sigma_test_family();
-        let beta = learnable_sigma_test_joint_beta();
-        let states = latent_survival_states_from_joint_beta(&family, &beta);
-        let h = 5e-4;
-        let direction_u = array![0.07, -0.03, 0.05, 0.02, -0.04];
-        let direction_v = array![-0.02, 0.06, -0.01, 0.03, 0.05];
-
-        let analytic = family
-            .exact_newton_joint_hessiansecond_directional_derivative(
-                &states,
-                &direction_u,
-                &direction_v,
-            )
-            .expect("analytic joint d2H evaluation")
-            .expect("latent survival should expose exact joint d2H");
-        let swapped = family
-            .exact_newton_joint_hessiansecond_directional_derivative(
-                &states,
-                &direction_v,
-                &direction_u,
-            )
-            .expect("swapped analytic joint d2H evaluation")
-            .expect("latent survival should expose exact joint d2H");
-        let symmetry_rel = max_relative_array2(&analytic, &swapped);
-        assert!(
-            symmetry_rel < 1e-10,
-            "joint d2H should be symmetric in directions, got rel={symmetry_rel}"
-        );
-
-        let dh_plus = family
-            .exact_newton_joint_hessian_directional_derivative(
-                &latent_survival_states_from_joint_beta(
-                    &family,
-                    &(beta.clone() + h * &direction_v),
-                ),
-                &direction_u,
-            )
-            .expect("joint dH plus")
-            .expect("joint dH should exist");
-        let dh_minus = family
-            .exact_newton_joint_hessian_directional_derivative(
-                &latent_survival_states_from_joint_beta(
-                    &family,
-                    &(beta.clone() - h * &direction_v),
-                ),
-                &direction_u,
-            )
-            .expect("joint dH minus")
-            .expect("joint dH should exist");
-
-        let fd = (&dh_plus - &dh_minus) / (2.0 * h);
-        let rel = frobenius_relative_array2(&analytic, &fd);
-        assert!(rel < 2.5e-2, "joint d2H mismatch: rel={rel}");
-    }
-
-    #[test]
-    fn latent_survival_interval_row_primary_derivatives_match_fd() {
-        // Interval-censored row jet `ℓ = log[S(L) − S(R)] − log S(entry)`. The
-        // dynamic two-state numerator differentiates BOTH boundary masses
-        // `M_L = exp(q_exit)` (left, `q_exit`) and `M_R = exp(q_right)` (right,
-        // `q_right`) independently. This
-        // FD-verifies the gradient AND neg-Hessian of the interval contribution
-        // w.r.t. ALL six primary coordinates (q_entry, q_exit/L, qdot_exit,
-        // q_right/R, mu, log_sigma) on a WELL-POSED bracket where `S(L) − S(R)` is
-        // comfortably positive (M_L = e^{−0.4} ≈ 0.67 well below M_R = e^{0.5} ≈
-        // 1.65, so the survival-mass difference is large and the log-of-a-
-        // difference curvature is well-conditioned).
-        let quadctx = QuadratureContext::new();
-        let kernels = RowKernels::once(&quadctx);
-        // Bracket masses: entry < L < R with comfortable gaps.
-        let q_entry = -1.2_f64; // M_entry = e^{−1.2} ≈ 0.30
-        let q_exit = -0.4_f64; // L: M_L = e^{−0.4} ≈ 0.67
-        let q_right = 0.5_f64; // R: M_R = e^{0.5} ≈ 1.65 (> M_L)
-        let mu = -0.15_f64;
-        let log_sigma = 0.3_f64; // σ ≈ 1.35
-        // Small, monotone unloaded masses (entry ≤ left ≤ right); qdot is inert
-        // for the interval contribution.
-        let row = LatentSurvivalRow::interval_censored(
-            q_entry.exp(), // mass_entry (consistency only; jet reads q's)
-            q_exit.exp(),  // mass_left
-            q_right.exp(), // mass_right
-            0.01,          // mass_unloaded_entry
-            0.02,          // mass_unloaded_left
-            0.05,          // mass_unloaded_right
-        );
-        assert!(matches!(
-            row.event_type,
-            LatentSurvivalEventType::IntervalCensored
-        ));
-
-        // [q_entry, q_exit/L, qdot_exit, q_right/R, mu, log_sigma]. qdot_exit is
-        // inert for interval rows (no hazard-derivative channel); the FD loop
-        // confirms its gradient/Hessian entries are 0.
-        let primary = array![q_entry, q_exit, 0.7, q_right, mu, log_sigma];
-        let sigma = primary[LATENT_SURVIVAL_PRIMARY_LOG_SIGMA].exp();
-        let h_grad = 1e-6;
-        let h_hess = 2e-4;
-
-        let point = LatentSurvivalPrimaryPoint {
-            q_entry: primary[LATENT_SURVIVAL_PRIMARY_Q_ENTRY],
-            q_exit: primary[LATENT_SURVIVAL_PRIMARY_Q_EXIT],
-            qdot_exit: primary[LATENT_SURVIVAL_PRIMARY_QDOT_EXIT],
-            q_right: primary[LATENT_SURVIVAL_PRIMARY_Q_RIGHT],
-            mu: primary[LATENT_SURVIVAL_PRIMARY_MU],
-            sigma,
-        };
-        let (_, gradient, neg_hessian) = channels(&row_at(kernels, &row, point, true), &[])
-            .expect("analytic interval row primary gradient/hessian");
-
-        // The interval contribution must be a positive survival-mass difference
-        // at this bracket, so the value channel is finite.
-        let value = latent_survival_row_loglik_from_primary(kernels, &row, &primary);
-        assert!(
-            value.is_finite(),
-            "interval row log-likelihood must be finite on a well-posed bracket, got {value}"
-        );
-
-        for j in 0..LATENT_SURVIVAL_PRIMARY_DIM {
-            let mut plus = primary.clone();
-            plus[j] += h_grad;
-            let mut minus = primary.clone();
-            minus[j] -= h_grad;
-            let fd_grad = (latent_survival_row_loglik_from_primary(kernels, &row, &plus)
-                - latent_survival_row_loglik_from_primary(kernels, &row, &minus))
-                / (2.0 * h_grad);
-            let rel_grad =
-                (gradient[j] - fd_grad).abs() / gradient[j].abs().max(fd_grad.abs()).max(1e-12);
-            assert!(
-                rel_grad < 2e-4,
-                "interval row primary grad[{j}] mismatch: analytic={}, fd={fd_grad}, rel={rel_grad}",
-                gradient[j]
-            );
-
-            for k in 0..LATENT_SURVIVAL_PRIMARY_DIM {
-                let mut pp = primary.clone();
-                pp[j] += h_hess;
-                pp[k] += h_hess;
-                let mut pm = primary.clone();
-                pm[j] += h_hess;
-                pm[k] -= h_hess;
-                let mut mp = primary.clone();
-                mp[j] -= h_hess;
-                mp[k] += h_hess;
-                let mut mm = primary.clone();
-                mm[j] -= h_hess;
-                mm[k] -= h_hess;
-                let fd_neg_hess = -(latent_survival_row_loglik_from_primary(kernels, &row, &pp)
-                    - latent_survival_row_loglik_from_primary(kernels, &row, &pm)
-                    - latent_survival_row_loglik_from_primary(kernels, &row, &mp)
-                    + latent_survival_row_loglik_from_primary(kernels, &row, &mm))
-                    / (4.0 * h_hess * h_hess);
-                let analytic = neg_hessian[[j, k]];
-                let abs_err = (analytic - fd_neg_hess).abs();
-                let rel = abs_err / analytic.abs().max(fd_neg_hess.abs()).max(1e-10);
-                assert!(
-                    abs_err < 5e-5 || rel < 3e-3,
-                    "interval row primary neg_hess[{j},{k}] mismatch: analytic={analytic}, fd={fd_neg_hess}, abs_err={abs_err}, rel={rel}"
-                );
-            }
-        }
-    }
-
-    type LatentFullPrimaryChannels = (f64, Array1<f64>, Array2<f64>, Array2<f64>, Array2<f64>);
-
-    fn latent_full_primary_channels_at(
-        kernels: RowKernels<'_>,
-        row: &LatentSurvivalRow,
-        include_log_sigma: bool,
-        use_multidir_reference: bool,
-        point: LatentSurvivalPrimaryPoint,
-    ) -> LatentFullPrimaryChannels {
-        let direction_u = array![
-            0.17,
-            -0.11,
-            0.09,
-            0.13,
-            -0.07,
-            if include_log_sigma { 0.05 } else { 0.0 }
-        ];
-        let direction_v = array![
-            -0.08,
-            0.14,
-            -0.06,
-            0.04,
-            0.12,
-            if include_log_sigma { -0.09 } else { 0.0 }
-        ];
-        if use_multidir_reference {
-            let (value, gradient, hessian) =
-                latent_survival_row_primary_gradient_hessian_multidir_reference(
-                    kernels,
-                    row,
-                    point,
-                    include_log_sigma,
-                )
-                .expect("pre-cutover MultiDirJet VGH reference");
-            let third = latent_survival_row_primary_third_contracted_multidir_reference(
-                kernels,
-                row,
-                point,
-                &direction_u,
-                include_log_sigma,
-            )
-            .expect("pre-cutover MultiDirJet third reference");
-            let fourth = latent_survival_row_primary_fourth_contracted_multidir_reference(
-                kernels,
-                row,
-                point,
-                &direction_u,
-                &direction_v,
-                include_log_sigma,
-            )
-            .expect("pre-cutover MultiDirJet fourth reference");
-            (value, gradient, hessian, third, fourth)
-        } else {
-            let at = row_at(kernels, row, point, include_log_sigma);
-            let (value, gradient, hessian) =
-                channels(&at, &[]).expect("value, gradient and Hessian");
-            let third = channels(&at, &[seed(&direction_u)]).expect("contracted third").2;
-            let fourth = channels(&at, &[seed(&direction_u), seed(&direction_v)])
-                .expect("contracted fourth")
-                .2;
-            (value, gradient, hessian, third, fourth)
-        }
-    }
-
-    fn latent_full_primary_channels(
-        kernels: RowKernels<'_>,
-        row: &LatentSurvivalRow,
-        include_log_sigma: bool,
-        use_multidir_reference: bool,
-    ) -> LatentFullPrimaryChannels {
-        latent_full_primary_channels_at(
-            kernels,
-            row,
-            include_log_sigma,
-            use_multidir_reference,
-            LatentSurvivalPrimaryPoint {
-                q_entry: -1.2,
-                q_exit: -0.4,
-                qdot_exit: 0.73,
-                q_right: 0.5,
-                mu: -0.15,
-                sigma: 0.3_f64.exp(),
-            },
-        )
-    }
-
-    /// Exact-event tail audit: small/large loaded masses, displaced frailty
-    /// locations, narrow/wide scales, and the learnable-scale axis remain
-    /// representable in both implementations.
-    ///
-    /// This deliberately does not assert floating output against floating
-    /// output. Every production cumulant is the uniquely rounded exact
-    /// recurrence over its rounded moments; the test-only MultiDir primitive
-    /// independently proves its output lies in a `γ_n·Σ|term|` band derived
-    /// from its 457-operation K=4 schedule. In a large-mass K=6 channel the two
-    /// certified bands legitimately differ by 1.9e-9, so equality would make
-    /// the less accurate implementation the specification. The ordinary-scale
-    /// all-event test above still cross-checks the shared row algebra.
-    #[test]
-    fn latent_survival_exact_tails_are_independently_certified_all_channels_932() {
-        let quadctx = QuadratureContext::new();
-        let kernels = RowKernels::once(&quadctx);
-        let regimes: [(&str, f64, f64, f64, f64, f64, f64); 3] = [
-            (
-                "tiny-mass-left",
-                -14.0_f64,
-                -10.0_f64,
-                0.31,
-                0.0,
-                -5.0,
-                0.08,
-            ),
-            ("large-mass-right", 2.0, 6.0, 1.7, 0.0, 3.5, 0.45),
-            ("wide-frailty", -3.0, 1.5, 0.62, 0.0, -1.8, 4.0),
-        ];
-        for (name, q_entry, q_exit, qdot, q_right, mu, sigma) in regimes {
-            let row =
-                LatentSurvivalRow::exact_event(q_entry.exp(), q_exit.exp(), 0.01, 0.04, qdot, 0.07);
-            let point = LatentSurvivalPrimaryPoint {
-                q_entry,
-                q_exit,
-                qdot_exit: qdot,
-                q_right,
-                mu,
-                sigma,
-            };
-            for include_log_sigma in [false, true] {
-                let reference =
-                    latent_full_primary_channels_at(kernels, &row, include_log_sigma, true, point);
-                let got = latent_full_primary_channels_at(
-                    kernels,
-                    &row,
-                    include_log_sigma,
-                    false,
-                    point,
-                );
-                let all_finite = |channels: &LatentFullPrimaryChannels| {
-                    channels.0.is_finite()
-                        && channels.1.iter().all(|value| value.is_finite())
-                        && channels.2.iter().all(|value| value.is_finite())
-                        && channels.3.iter().all(|value| value.is_finite())
-                        && channels.4.iter().all(|value| value.is_finite())
-                };
-                let dimension = if include_log_sigma { 6 } else { 5 };
-                assert!(
-                    all_finite(&got),
-                    "exact-tail={name}, K={dimension}: certified one-pass output is non-finite"
-                );
-                assert!(
-                    all_finite(&reference),
-                    "exact-tail={name}, K={dimension}: forward-error-graded MultiDir output is non-finite"
-                );
-            }
-        }
-    }
-
-    fn best_elapsed_seconds(mut run: impl FnMut(), iterations: usize, samples: usize) -> f64 {
-        let mut best = f64::INFINITY;
-        for _ in 0..samples {
-            let started = std::time::Instant::now();
-            for _ in 0..iterations {
-                run();
-            }
-            best = best.min(started.elapsed().as_secs_f64());
-        }
-        best
-    }
-
-    fn measured_channel_ratio(
-        mut reference: impl FnMut(),
-        mut one_pass: impl FnMut(),
-        iterations: usize,
-        samples: usize,
-    ) -> (f64, f64, f64) {
-        reference();
-        one_pass();
-        let reference_seconds = best_elapsed_seconds(&mut reference, iterations, samples);
-        let one_pass_seconds = best_elapsed_seconds(&mut one_pass, iterations, samples);
-        (
-            reference_seconds * 1e6 / iterations as f64,
-            one_pass_seconds * 1e6 / iterations as f64,
-            one_pass_seconds / reference_seconds,
-        )
-    }
-
-    /// Full-output pre-cutover benchmark: the baseline includes all 21/28 VGH
-    /// row sweeps and all 15/21 third/fourth pair sweeps; the candidate returns
-    /// the identical five-channel payload from three evaluations of the row.  Run with `--release -- --nocapture` for the
-    /// reported ratios; the debug configuration uses one iteration to keep the
-    /// ordinary suite bounded while still enforcing the direction of the win.
-    #[test]
-    fn measure_latent_survival_one_pass_full_output_k5_k6_932() {
-        let quadctx = QuadratureContext::new();
-        let kernels = RowKernels::once(&quadctx);
-        let row = LatentSurvivalRow::exact_event(0.3, 0.67, 0.01, 0.02, 0.73, 0.08);
-        let q_entry = -1.2;
-        let q_exit = -0.4;
-        let qdot_exit = 0.73;
-        let q_right = 0.5;
-        let mu = -0.15;
-        let sigma = 0.3_f64.exp();
-        let point = LatentSurvivalPrimaryPoint {
-            q_entry,
-            q_exit,
-            qdot_exit,
-            q_right,
-            mu,
-            sigma,
-        };
-        let iterations = if cfg!(debug_assertions) { 1 } else { 5 };
-        let samples = if cfg!(debug_assertions) { 1 } else { 3 };
-
-        for include_log_sigma in [false, true] {
-            let direction_u = array![
-                0.17,
-                -0.11,
-                0.09,
-                0.13,
-                -0.07,
-                if include_log_sigma { 0.05 } else { 0.0 }
-            ];
-            let direction_v = array![
-                -0.08,
-                0.14,
-                -0.06,
-                0.04,
-                0.12,
-                if include_log_sigma { -0.09 } else { 0.0 }
-            ];
-            let at = row_at(kernels, &row, point, include_log_sigma);
-            let dimension = if include_log_sigma { 6 } else { 5 };
-            let (vgh_reference_us, vgh_one_pass_us, vgh_ratio) = measured_channel_ratio(
-                || {
-                    std::hint::black_box(
-                        latent_survival_row_primary_gradient_hessian_multidir_reference(
-                            std::hint::black_box(kernels),
-                            std::hint::black_box(&row),
-                            point,
-                            include_log_sigma,
-                        )
-                        .expect("prechange VGH benchmark"),
-                    );
-                },
-                || {
-                    std::hint::black_box(
-                        std::hint::black_box(&at)
-                            .along(&[])
-                            .expect("one-pass VGH benchmark"),
-                    );
-                },
-                iterations,
-                samples,
-            );
-            let (third_reference_us, third_one_pass_us, third_ratio) = measured_channel_ratio(
-                || {
-                    std::hint::black_box(
-                        latent_survival_row_primary_third_contracted_multidir_reference(
-                            std::hint::black_box(kernels),
-                            std::hint::black_box(&row),
-                            point,
-                            std::hint::black_box(&direction_u),
-                            include_log_sigma,
-                        )
-                        .expect("prechange third benchmark"),
-                    );
-                },
-                || {
-                    std::hint::black_box(
-                        std::hint::black_box(&at)
-                            .along(&[seed(std::hint::black_box(&direction_u))])
-                            .expect("one-pass third benchmark"),
-                    );
-                },
-                iterations,
-                samples,
-            );
-            let (fourth_reference_us, fourth_one_pass_us, fourth_ratio) = measured_channel_ratio(
-                || {
-                    std::hint::black_box(
-                        latent_survival_row_primary_fourth_contracted_multidir_reference(
-                            std::hint::black_box(kernels),
-                            std::hint::black_box(&row),
-                            point,
-                            std::hint::black_box(&direction_u),
-                            std::hint::black_box(&direction_v),
-                            include_log_sigma,
-                        )
-                        .expect("prechange fourth benchmark"),
-                    );
-                },
-                || {
-                    std::hint::black_box(
-                        std::hint::black_box(&at)
-                            .along(&[
-                                seed(std::hint::black_box(&direction_u)),
-                                seed(std::hint::black_box(&direction_v)),
-                            ])
-                            .expect("one-pass fourth benchmark"),
-                    );
-                },
-                iterations,
-                samples,
-            );
-            let (full_reference_us, full_one_pass_us, full_ratio) = measured_channel_ratio(
-                || {
-                    std::hint::black_box(latent_full_primary_channels(
-                        std::hint::black_box(kernels),
-                        std::hint::black_box(&row),
-                        include_log_sigma,
-                        true,
-                    ));
-                },
-                || {
-                    std::hint::black_box(latent_full_primary_channels(
-                        std::hint::black_box(kernels),
-                        std::hint::black_box(&row),
-                        include_log_sigma,
-                        false,
-                    ));
-                },
-                iterations,
-                samples,
-            );
-            let pair_count = dimension * (dimension + 1) / 2;
-            let order2_width = 1 + dimension + pair_count;
-            let vgh_reference_bundle_allocs = 2 * (1 + dimension + pair_count);
-            let contracted_reference_bundle_allocs = 2 * pair_count;
-            eprintln!(
-                "LATENT-ONE-PASS-OPS-932 K={dimension} signed-term-reductions/state VGH {}->{order2_width} T3 {}->{} T4 {}->{}",
-                1 + 2 * dimension + 4 * pair_count,
-                8 * pair_count,
-                2 * order2_width,
-                16 * pair_count,
-                4 * order2_width,
-            );
-            eprintln!(
-                "LATENT-ONE-PASS-932 K={dimension} VGH prechange={vgh_reference_us:.3}us one-pass={vgh_one_pass_us:.3}us ratio={vgh_ratio:.4} speedup={:.2}x bundle-Vec-allocs={vgh_reference_bundle_allocs}->2; T3 prechange={third_reference_us:.3}us one-pass={third_one_pass_us:.3}us ratio={third_ratio:.4} speedup={:.2}x bundle-Vec-allocs={contracted_reference_bundle_allocs}->2; T4 prechange={fourth_reference_us:.3}us one-pass={fourth_one_pass_us:.3}us ratio={fourth_ratio:.4} speedup={:.2}x bundle-Vec-allocs={contracted_reference_bundle_allocs}->2; FULL-3PASS prechange={full_reference_us:.3}us one-pass={full_one_pass_us:.3}us ratio={full_ratio:.4} speedup={:.2}x bundle-Vec-allocs={}->6; derivative-plan-heap-allocs=0",
-                1.0 / vgh_ratio,
-                1.0 / third_ratio,
-                1.0 / fourth_ratio,
-                1.0 / full_ratio,
-                vgh_reference_bundle_allocs + 2 * contracted_reference_bundle_allocs,
-            );
-            for (channel, ratio) in [
-                ("VGH", vgh_ratio),
-                ("T3", third_ratio),
-                ("T4", fourth_ratio),
-                ("full-3pass", full_ratio),
-            ] {
-                // #932: release-only. Every entry here is a wall-clock ratio,
-                // and without optimization the one-pass schedule's advantage is
-                // not generated -- measured in the default test lane, K=5 VGH
-                // reports ratio=3.2125, i.e. three times SLOWER, which is the
-                // missing optimizer rather than a pessimization. The channel
-                // values themselves are checked for exactness by
-                // `latent_survival_one_pass_exact_tails_match_multidir_all_channels_932`,
-                // which is build-independent and unaffected by this gate.
-                assert!(
-                    cfg!(debug_assertions) || ratio < 1.0,
-                    "K={dimension} one-pass {channel} must beat the exact pre-cutover path: ratio={ratio}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn latent_cumulant_expansion_certifies_ill_conditioned_k6_channel_2597() {
-        // Exact rounded moment inputs dumped from the large-mass K=6
-        // fourth[1,5] channel. The pre-cutover MultiDir composition returned
-        // -1.1184771812986583 for this raw cumulant, while 100-decimal exact
-        // recurrence over these binary64 moments rounds to the value below.
-        // This fixture pins the production contract to the inputs rather than
-        // to either floating implementation.
-        let log_abs = [
-            0.0,
-            3.401906354177129,
-            5.202067255568281,
-            8.594448894699298,
-            2.6768393081078585,
-            6.071040407753003,
-            7.870357096670745,
-            11.25488513810204,
-            3.185899672908363,
-            6.579844920691869,
-            8.379473650793713,
-            11.763744180619511,
-            5.854469159372471,
-            9.24057751754387,
-            11.039349558929501,
-            14.415629263653415,
-        ];
-        let signs = [
-            1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0,
-            -1.0, 1.0, -1.0, 1.0,
-        ];
-        let moments: [LatentSignedLog; 16] = std::array::from_fn(|index| LatentSignedLog {
-            log_abs: log_abs[index],
-            sign: signs[index],
-        });
-        let cumulants =
-            latent_certified_cumulants(moments, 0b1111, "2597 K6 exact-expansion oracle")
-                .expect("the K6 rounded moments have a uniquely rounded cumulant");
-        let certified = cumulants[0b1111];
-        assert_eq!(certified.value, -1.118477179328992);
-
-        // Grade the pre-cutover implementation against its own structural
-        // forward-error entitlement. It is inside that band, but the band spans
-        // many rounding cells, so its 1.97e-9 disagreement is explicitly
-        // cancellation-unresolved rather than accepted as exact.
-        const MULTIDIR_MAX_OPERATIONS: usize = 34 * 10 + 17 * 5 + 32;
-        const _: () = assert!(MULTIDIR_MAX_OPERATIONS == 457);
-        let accumulated = MULTIDIR_MAX_OPERATIONS as f64 * f64::EPSILON;
-        let gamma =
-            LatentExactExpansion::next_up(accumulated / (1.0 - accumulated));
-        let relative_roundoff =
-            LatentExactExpansion::next_up(gamma * certified.absolute_term_mass);
-        let gradual_underflow =
-            MULTIDIR_MAX_OPERATIONS as f64 * f64::from_bits(1);
-        let forward_error_bound =
-            LatentExactExpansion::next_up(relative_roundoff + gradual_underflow);
-        let multidir = -1.1184771812986583_f64;
-        let observed_error =
-            LatentExactExpansion::next_up((multidir - certified.value).abs());
-        assert!(
-            observed_error <= forward_error_bound,
-            "MultiDir escaped its derived K=4 composition band: error={observed_error:e}, \
-             bound={forward_error_bound:e}"
-        );
-        let rounding_cell_radius = 0.5
-            * (certified.value - LatentExactExpansion::next_down(certified.value))
-                .min(LatentExactExpansion::next_up(certified.value) - certified.value);
-        assert!(
-            forward_error_bound >= rounding_cell_radius,
-            "the ill-conditioned MultiDir channel must be typed cancellation-unresolved: \
-             bound={forward_error_bound:e}, rounding_cell_radius={rounding_cell_radius:e}"
-        );
-    }
-
-    /// gam#2714: a monomial whose exact residual binary64 cannot represent is
-    /// not a derivative binary64 cannot represent.
-    ///
-    /// `two_product` is error-free only while the product stays at or above
-    /// `2^-970`; below it the FMA residual can need bits under `2^-1074` and
-    /// calling it exact would be a lie. That premise is right. Refusing on it
-    /// is not — it throws away the whole derivative over a monomial that cannot
-    /// move the answer by an ulp.
-    ///
-    /// The witness is the smallest possible instance of the recurrence. Two
-    /// perfectly ordinary normal moments, `e^-350 ≈ 1e-152` each, against a
-    /// leading moment of `1`:
-    ///
-    /// ```text
-    /// κ(0b0011) = m(0b0011) − κ(0b0001)·m(0b0010) = 1 − 1e-304
-    /// ```
-    ///
-    /// `1e-304` is 304 orders below `1` and 252 orders below `1`'s own half-ulp
-    /// `2^-53`, so the correctly rounded cumulant is `1.0` and nothing about
-    /// the arithmetic is in doubt. The product is nonetheless under `2^-970`,
-    /// which is what refused it — the same shape as the tie-to-even refusal
-    /// this file already fixed for gam#2538, where the certification refused
-    /// precisely the inputs it can decide.
-    ///
-    /// Measured on the #2714 witness: five of the seven outer seeds of the
-    /// veteran latent-frailty fit die with `derivative mask 0b1111 has no
-    /// certified binary64 value: an exact-expansion product entered the
-    /// unprovable underflow range`.
-    #[test]
-    fn latent_cumulant_expansion_certifies_a_monomial_binary64_cannot_carry_2714() {
-        let tiny = LatentSignedLog {
-            log_abs: -350.0,
-            sign: 1.0,
-        };
-        // The two factors of the refused monomial are ordinary normals, and
-        // their product is not: that separation is the whole fixture.
-        let factor = tiny.log_abs.exp();
-        assert!(
-            factor >= f64::MIN_POSITIVE && factor.is_finite(),
-            "each factor must be an ordinary normal binary64, got {factor:e}"
-        );
-        assert!(
-            factor * factor < f64::MIN_POSITIVE / f64::EPSILON,
-            "the fixture is only a witness if the PRODUCT lands under 2^-970, got {:e}",
-            factor * factor
-        );
-
-        let mut moments = [LatentSignedLog::ZERO; 16];
-        moments[0] = LatentSignedLog::ONE;
-        moments[0b0001] = tiny;
-        moments[0b0010] = tiny;
-        moments[0b0011] = LatentSignedLog::ONE;
-
-        let certified = latent_certified_cumulants(moments, 0b0011, "2714 subnormal monomial")
-            .expect(
-                "a monomial 304 orders below the leading moment cannot decide the rounding of \
-                 the cumulant, so it cannot refuse it either",
-            );
-        assert_eq!(
-            certified[0b0011].value, 1.0,
-            "κ(0b0011) = 1 − 1e-304 rounds to 1.0 in binary64; the subtracted monomial is 252 \
-             orders below 1.0's own half-ulp"
-        );
-        assert_eq!(
-            certified[0b0001].value, factor,
-            "the pointed singleton cumulant is its own moment"
-        );
-    }
-
-    /// The other side of gam#2714, so the repair above cannot become "drop the
-    /// small terms": where the mass binary64 genuinely cannot carry REACHES the
-    /// answer's rounding cell, the derivative must still be refused.
-    ///
-    /// The bound is one subnormal ulp, `2^-1074`, per underflowing monomial, so
-    /// it competes with a rounding cell only at the very bottom of the normal
-    /// range. This fixture puts the cumulant in the binade `[2^-1021, 2^-1020)`,
-    /// where the half-ulp is exactly `2^-1074` — the same size as the mass — and
-    /// nothing above that binade can be affected by one such monomial. The
-    /// fixture asserts both facts rather than trusting them, so a change to the
-    /// bound cannot leave the test silently exercising a different regime.
-    #[test]
-    fn latent_cumulant_expansion_refuses_when_the_unrepresentable_mass_reaches_the_cell_2714() {
-        // `e^-707.4 ≈ 5.5e-308`: an ordinary normal, one binade above the
-        // smallest, whose rounding cell radius is one subnormal ulp.
-        let leading = LatentSignedLog {
-            log_abs: -707.4,
-            sign: 1.0,
-        };
-        let magnitude = leading.log_abs.exp();
-        assert!(
-            magnitude >= f64::MIN_POSITIVE,
-            "the leading moment must be a normal binary64, got {magnitude:e}"
-        );
-        let cell_radius = 0.5 * (LatentExactExpansion::next_up(magnitude) - magnitude);
-        assert_eq!(
-            cell_radius,
-            2.0_f64.powi(-1074),
-            "the fixture is only in the contested regime if the rounding cell radius IS the \
-             per-monomial bound"
-        );
-
-        // A monomial whose two factors are ordinary normals and whose product
-        // is not: the same construction as the certifying witness above, at a
-        // scale where what it loses is no longer negligible.
-        let factor = LatentSignedLog {
-            log_abs: -370.0,
-            sign: 1.0,
-        };
-        let factor_magnitude = factor.log_abs.exp();
-        assert!(
-            factor_magnitude >= f64::MIN_POSITIVE
-                && factor_magnitude * factor_magnitude < f64::MIN_POSITIVE / f64::EPSILON,
-            "the monomial must underflow the product bar while its factors do not"
-        );
-
-        let mut moments = [LatentSignedLog::ZERO; 16];
-        moments[0] = LatentSignedLog::ONE;
-        moments[0b0001] = factor;
-        moments[0b0010] = factor;
-        moments[0b0011] = leading;
-
-        let error = latent_certified_cumulants(moments, 0b0011, "2714 cell-scale residual")
-            .expect_err(
-                "an unrepresentable residual the size of the rounding cell must stay refused",
-            );
-        assert!(
-            matches!(
-                error,
-                LatentSurvivalError::DerivativeAccuracyUnresolved { .. }
-            ),
-            "accuracy loss must use the typed refusal, got {error:?}"
-        );
-    }
-
-    /// The `log σ` curvature is the derivative of the `log σ` score, from a frailty
-    /// that hardly matters to one that spans thousands of log-hazard units (#2566).
-    ///
-    /// At shift 0 the exit boundary sits 0.03 from the location where every even
-    /// derivative of the kernel vanishes. Judging those entries by their relative
-    /// error sent the whole sum to the rungs there, which left the curvature 8 %
-    /// wrong at `log σ = 5` and `10^5` times too large at 7.5.
-    #[test]
-    fn log_sigma_curvature_is_the_derivative_of_the_score_2566() {
-        let quadctx = QuadratureContext::new();
-        let kernels = RowKernels::once(&quadctx);
-        let s = LATENT_SURVIVAL_PRIMARY_LOG_SIGMA;
-        for shift in [-4.0_f64, 0.0, 3.0] {
-            let (q_entry, q_exit, q_right) = (shift - 1.2, shift - 0.4, shift + 0.5);
-            let (entry, exit, right) = (q_entry.exp(), q_exit.exp(), q_right.exp());
-            for (kind, row) in [
-                ("right", LatentSurvivalRow::right_censored(entry, exit, 0.01, 0.02)),
-                ("exact", LatentSurvivalRow::exact_event(entry, exit, 0.01, 0.02, 0.73, 0.08)),
-                (
-                    "interval",
-                    LatentSurvivalRow::interval_censored(entry, exit, right, 0.01, 0.02, 0.05),
-                ),
-            ] {
-                for step in 0..=22 {
-                    let log_sigma = -3.0 + 0.5 * f64::from(step);
-                    let at = |offset: f64| {
-                        let point = LatentSurvivalPrimaryPoint {
-                            q_entry,
-                            q_exit,
-                            qdot_exit: 0.73,
-                            q_right,
-                            mu: -0.15,
-                            sigma: (log_sigma + offset).exp(),
-                        };
-                        let (_, gradient, hessian) = row_at(kernels, &row, point, true)
-                            .along(&[])
-                            .expect("row derivatives")
-                            .into_channels();
-                        (gradient[s], -hessian[s][s])
-                    };
-                    let h = 1e-2;
-                    let score = |offset: f64| at(offset).0;
-                    let quotient = (score(2.0 * h) - score(-2.0 * h)
-                        - 8.0 * (score(h) - score(-h)))
-                        / (12.0 * h);
-                    let curvature = at(0.0).1;
-                    assert!(
-                        (curvature - quotient).abs() <= 1e-6 * quotient.abs(),
-                        "{kind} row, shift {shift}, log sigma {log_sigma}: curvature \
-                         {curvature:.9e}, derivative of the score {quotient:.9e}"
-                    );
-                }
-            }
-        }
-    }
-
-    /// The primary-jet producer must REFUSE a non-finite operating coordinate
-    /// rather than carry it into the channels it returns.
-    ///
-    /// #2541 asked which producer level loses finiteness in the log-sigma
-    /// gradient. Part of that answer is negative and worth pinning: the boundary
-    /// this routine presents to its callers is sound, so a non-finite channel
-    /// downstream is GENERATED inside the row expression rather than inherited
-    /// from a diverged scale or location handed in by the caller. Without this
-    /// gate that distinction is re-derived by hand every time a row-named
-    /// refusal appears.
-    ///
-    /// `sigma == 0.0` is the one accepted degenerate input: it is the fixed
-    /// zero-frailty case `LatentSurvivalPrimaryPoint::log_sigma_factor`
-    /// documents, and it must return finite channels rather than refuse.
-    #[test]
-    fn latent_primary_jet_refuses_non_finite_operating_coordinates_2541() {
-        let quadctx = QuadratureContext::new();
-        let kernels = RowKernels::once(&quadctx);
-        let rows: [(&str, LatentSurvivalRow); 3] = [
-            (
-                "right",
-                LatentSurvivalRow::right_censored(0.3, 0.67, 0.01, 0.02),
-            ),
-            (
-                "exact",
-                LatentSurvivalRow::exact_event(0.3, 0.67, 0.01, 0.02, 0.73, 0.08),
-            ),
-            (
-                "interval",
-                LatentSurvivalRow::interval_censored(0.3, 0.67, 1.65, 0.01, 0.02, 0.05),
-            ),
-        ];
-        let healthy = LatentSurvivalPrimaryPoint {
-            q_entry: -1.2,
-            q_exit: -0.4,
-            qdot_exit: 0.73,
-            q_right: 0.5,
-            mu: -0.15,
-            sigma: 0.3_f64.exp(),
-        };
-        let refused: [(&str, LatentSurvivalPrimaryPoint); 8] = [
-            (
-                "sigma=NaN",
-                LatentSurvivalPrimaryPoint { sigma: f64::NAN, ..healthy },
-            ),
-            (
-                "sigma=+inf",
-                LatentSurvivalPrimaryPoint { sigma: f64::INFINITY, ..healthy },
-            ),
-            (
-                "sigma=-1",
-                LatentSurvivalPrimaryPoint { sigma: -1.0, ..healthy },
-            ),
-            (
-                "mu=NaN",
-                LatentSurvivalPrimaryPoint { mu: f64::NAN, ..healthy },
-            ),
-            (
-                "mu=+inf",
-                LatentSurvivalPrimaryPoint { mu: f64::INFINITY, ..healthy },
-            ),
-            (
-                "q_exit=NaN",
-                LatentSurvivalPrimaryPoint { q_exit: f64::NAN, ..healthy },
-            ),
-            (
-                "q_exit=+inf",
-                LatentSurvivalPrimaryPoint { q_exit: f64::INFINITY, ..healthy },
-            ),
-            (
-                "q_exit=-inf",
-                LatentSurvivalPrimaryPoint { q_exit: f64::NEG_INFINITY, ..healthy },
-            ),
-        ];
-        for (event, row) in &rows {
-            for (name, point) in refused {
-                let outcome = channels(&row_at(kernels, row, point, true), &[]);
-                match outcome {
-                    Err(_) => {}
-                    Ok((value, gradient, hessian)) => panic!(
-                        "event={event}: the primary jet accepted {name} instead of refusing it; \
-                         value={value:?}, log-sigma gradient={:?}, log-sigma curvature={:?}",
-                        gradient[LATENT_SURVIVAL_PRIMARY_LOG_SIGMA],
-                        hessian[[
-                            LATENT_SURVIVAL_PRIMARY_LOG_SIGMA,
-                            LATENT_SURVIVAL_PRIMARY_LOG_SIGMA
-                        ]],
-                    ),
-                }
-            }
-
-            // The documented degenerate case: fixed zero frailty is admissible
-            // and must produce finite channels, not a refusal.
-            let zero_scale = LatentSurvivalPrimaryPoint { sigma: 0.0, ..healthy };
-            let (value, gradient, hessian) =
-                channels(&row_at(kernels, row, zero_scale, true), &[])
-                    .unwrap_or_else(|error| {
-                        panic!("event={event}: fixed zero frailty must be admissible: {error}")
-                    });
-            assert!(
-                value.is_finite()
-                    && gradient.iter().all(|entry| entry.is_finite())
-                    && hessian.iter().all(|entry| entry.is_finite()),
-                "event={event}: fixed zero frailty produced a non-finite channel: \
-                 value={value:?}, gradient={gradient:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn latent_interval_log_difference_stays_finite_at_small_absolute_mass_2565() {
-        let quadctx = QuadratureContext::new();
-        let kernels = RowKernels::once(&quadctx);
-        let row =
-            LatentSurvivalRow::interval_censored(0.3, 0.67, 1.65, 0.01, 0.02, 0.05);
-        let cases = [
-            ("small Hessian tail", -6.0_f64, 20.0_f64, -1.0_f64),
-            ("small gradient tail", 12.0, 5.0, -1.0),
-            ("deep location tail", 20.0, 20.0, 0.0),
-            ("deep mass tail", 40.0, -0.15, 0.0),
-        ];
-        let point_at = |log_mass: f64, mu: f64, log_sigma: f64| {
-            LatentSurvivalPrimaryPoint {
-                q_entry: log_mass,
-                q_exit: log_mass + 0.8,
-                qdot_exit: 0.73,
-                q_right: log_mass + 1.6,
-                mu,
-                sigma: log_sigma.exp(),
-            }
-        };
-
-        for (label, log_mass, mu, log_sigma) in cases {
-            let point = point_at(log_mass, mu, log_sigma);
-            let (value, gradient, hessian) =
-                channels(&row_at(kernels, &row, point, true), &[])
-                    .unwrap_or_else(|error| panic!("{label} must remain representable: {error}"));
-            assert!(
-                value.is_finite()
-                    && gradient.iter().all(|entry| entry.is_finite())
-                    && hessian.iter().all(|entry| entry.is_finite()),
-                "{label} returned Ok with a non-finite channel: \
-                 value={value:?}, gradient={gradient:?}, hessian={hessian:?}"
-            );
-        }
-
-        // The same log-difference primitive serves the contracted third and
-        // fourth channels; exercise them at the first old Hessian-overflow point.
-        let point = point_at(-6.0, 20.0, -1.0);
-        let mut direction = Array1::<f64>::zeros(LATENT_SURVIVAL_PRIMARY_DIM);
-        direction[LATENT_SURVIVAL_PRIMARY_LOG_SIGMA] = 1.0;
-        let at = row_at(kernels, &row, point, true);
-        for seeds in [&[seed(&direction)][..], &[seed(&direction); 2][..]] {
-            let (_, _, information) = channels(&at, seeds).unwrap_or_else(|error| {
-                panic!("a small interval mass must have {} more derivatives: {error}", seeds.len())
-            });
-            assert!(information.iter().all(|entry| entry.is_finite()));
-        }
-    }
-
-    /// A narrow interval keeps `ℓ = const + log Δ` (#2277): the row takes the
-    /// difference of two log-survivals, so it loses `ε/Δ` of the width and nothing
-    /// more.
-    #[test]
-    fn a_narrow_interval_follows_the_log_of_its_width_2277() {
-        let quadctx = QuadratureContext::new();
-        let kernels = RowKernels::once(&quadctx);
-        // The width the row holds, not the nominal one: near a mass of one the
-        // doubles are 2.2e-16 apart.
-        let row_value_and_width = |gap: f64| {
-            let right = 1.0 + gap;
-            let row = LatentSurvivalRow::interval_censored(0.0, 1.0, right, 0.0, 0.0, 0.0);
-            let point = LatentSurvivalPrimaryPoint {
-                q_entry: f64::NEG_INFINITY,
-                q_exit: 0.0,
-                qdot_exit: 1.0,
-                q_right: right.ln(),
-                mu: 0.0,
-                sigma: 0.6,
-            };
-            let value = row_at(kernels, &row, point, false)
-                .value()
-                .expect("narrow interval row");
-            (value, right - 1.0)
-        };
-        let (reference, reference_width) = row_value_and_width(1e-5);
-        for gap in [1e-6, 1e-8, 1e-10, 1e-12] {
-            let (value, width) = row_value_and_width(gap);
-            let residual = value - reference - (width / reference_width).ln();
-            let bound = 32.0 * f64::EPSILON / width + 1e-4;
-            assert!(
-                residual.abs() <= bound,
-                "width {width:e}: off the log-width law by {residual:e}, bound {bound:e}"
-            );
-        }
-    }
-
-    /// A row that enters at the origin is the row whose entry lies before any mass, whatever the
-    /// baseline has gathered at the small age that stands for the origin in the time basis.
-    #[test]
-    fn a_row_entering_at_the_origin_is_not_truncated() {
-        fn compare<F: LatentRowFamily>(origin: &F, truncated: &F, states: &[ParameterBlockState]) {
-            let mut before_any_mass = states.to_vec();
-            before_any_mass[0].eta.slice_mut(s![0..2]).fill(-700.0);
-            let rows = origin.rows_at(states).expect("rows at the origin");
-            let early_rows = truncated.rows_at(&before_any_mass).expect("rows of an early entry");
-            let ones = LatentSeed::Primaries([1.0; LATENT_SURVIVAL_PRIMARY_DIM]);
-            for row in 0..2 {
-                let orders = |at: &LatentRowPoint<'_>| {
-                    let (value, gradient, information) = channels(at, &[]).expect("order two");
-                    let (_, _, third) = channels(at, &[ones]).expect("third");
-                    let (_, _, fourth) = channels(at, &[ones, ones]).expect("fourth");
-                    let mut all = vec![value];
-                    all.extend(gradient.iter().chain(&information).chain(&third).chain(&fourth));
-                    all
-                };
-                let (at, early) = (rows(row).expect("row"), early_rows(row).expect("early row"));
-                let (found, expected) = (orders(&at), orders(&early));
-                for (channel, (found, expected)) in found.iter().zip(&expected).enumerate() {
-                    assert!(
-                        (found - expected).abs() <= 1e-13 * expected.abs().max(1.0),
-                        "{} row {row}, channel {channel}: {found} against {expected}",
-                        F::LABEL
-                    );
-                }
-            }
-        }
-        let truncated = fixed_sigma_binary_test_family();
-        let mut origin = truncated.clone();
-        origin.entry_at_origin.fill(true);
-        let states = latent_binary_states_from_joint_beta(&origin, &array![0.15, 0.25, 0.1, -0.15]);
-        compare(&origin, &truncated, &states);
-
-        let truncated = learnable_sigma_test_family();
-        let mut origin = truncated.clone();
-        origin.entry_at_origin.fill(true);
-        let states =
-            latent_survival_states_from_joint_beta(&origin, &learnable_sigma_test_joint_beta());
-        compare(&origin, &truncated, &states);
-    }
-
-    /// Entry at time zero (`q = −∞`) leaves the survival to exit untruncated.
-    #[test]
-    fn a_window_from_time_zero_is_the_survival_to_its_end() {
-        let quadctx = QuadratureContext::new();
-        let (q_exit, mu, sigma) = (0.4_f64, -0.2, 0.7);
-        let from_zero = latent_window_log_survival(
-            &quadctx,
-            (f64::NEG_INFINITY, q_exit),
-            (0.0, 0.3),
-            mu,
-            sigma,
-        )
-        .expect("window from time zero");
-        let kernel = log_kernel_bundle(&quadctx, q_exit.exp(), mu, sigma, 0)
-            .expect("kernel at exit")
-            .get(0);
-        assert!((from_zero - (kernel - 0.3)).abs() <= 4.0 * f64::EPSILON);
-    }
-
-    /// The row built from its masses alone, entered at time zero: the values are the
-    /// kernels, and the score and information are the derivatives of the values.
-    #[test]
-    fn a_row_from_its_masses_has_the_frailty_score_of_its_kernels() {
-        let quadctx = QuadratureContext::new();
-        let (exit, right, hazard, mu) = (0.8_f64, 1.3, 0.1_f64, -0.2);
-        let kernel = |mass: f64, k: usize, sigma: f64| {
-            log_kernel_bundle(&quadctx, mass, mu, sigma, k)
-                .expect("kernel")
-                .get(k)
-        };
-        for (kind, row) in [
-            ("right", LatentSurvivalRow::right_censored(0.0, exit, 0.0, 0.0)),
-            ("exact", LatentSurvivalRow::exact_event(0.0, exit, 0.0, 0.0, hazard, 0.0)),
-            ("interval", LatentSurvivalRow::interval_censored(0.0, exit, right, 0.0, 0.0, 0.0)),
-        ] {
-            let value = |log_sigma: f64| {
-                let sigma = log_sigma.exp();
-                match kind {
-                    "right" => kernel(exit, 0, sigma),
-                    "exact" => hazard.ln() + kernel(exit, 1, sigma),
-                    _ => (kernel(exit, 0, sigma).exp() - kernel(right, 0, sigma).exp()).ln(),
-                }
-            };
-            let log_sigma: f64 = -0.7;
-            let [log_lik, score, information] =
-                latent_survival_row_frailty_score(&quadctx, &row, mu, log_sigma.exp())
-                    .expect("row from masses");
-            let h = 1e-2;
-            let (up, down) = (value(log_sigma + h), value(log_sigma - h));
-            let (up2, down2) = (value(log_sigma + 2.0 * h), value(log_sigma - 2.0 * h));
-            let slope = (8.0 * (up - down) - (up2 - down2)) / (12.0 * h);
-            let bend =
-                (16.0 * (up + down) - (up2 + down2) - 30.0 * value(log_sigma)) / (12.0 * h * h);
-            assert!((log_lik - value(log_sigma)).abs() <= 1e-12, "{kind}: value {log_lik}");
-            assert!((score - slope).abs() <= 1e-7, "{kind}: score {score}, {slope}");
-            assert!(
-                (information + bend).abs() <= 1e-7,
-                "{kind}: information {information}, {}",
-                -bend
-            );
-        }
-    }
-
-    #[test]
-    fn latent_interval_log_difference_matches_closed_form_curvature_2565() {
-        // With A = exp(a), B = 1/2, and a = 0,
-        //
-        //   log(A - B) = -log(2),
-        //   d/da log(A - B) = 2,
-        //   d²/da² log(A - B) = -2.
-        //
-        // This is an algebraic oracle independent of the multi-direction
-        // reference, which deliberately shares the stable production primitive.
-        let left = LatentJet([Order2::variable(0.0, 0)]);
-        let right = LatentJet::constant(-std::f64::consts::LN_2);
-        let LatentJet([out]) =
-            latent_log_difference(&left, &right, 2, "interval closed-form discriminator")
-                .expect("the closed-form interval mass and derivatives are representable");
-        assert_eq!(out.value(), -std::f64::consts::LN_2);
-        assert_eq!(out.g[0], 2.0);
-        assert_eq!(out.h[0][0], -2.0);
-    }
-
-    #[test]
-    fn latent_interval_log_difference_refuses_domain_and_derivative_overflow_2565() {
-        let refusal = |right: Order2<LATENT_SURVIVAL_PRIMARY_DIM>, context: &str| {
-            latent_log_difference(&LatentJet([Order2::constant(0.0)]), &LatentJet([right]), 2, context)
-                .err()
-                .expect("the difference must be refused")
-        };
-        let domain_error = refusal(Order2::constant(0.0), "interval boundary discriminator");
-        assert!(matches!(
-            &domain_error,
-            LatentSurvivalError::NumericalFailure { .. }
-        ));
-        assert!(
-            domain_error.to_string().contains("positive survival-mass difference"),
-            "domain refusal must identify the estimand: {domain_error}"
-        );
-
-        // The value log(1-exp(delta)) is finite here, as is its first
-        // derivative, but the true second derivative exceeds f64. The producer
-        // must refuse that derivative domain instead of returning Ok with inf.
-        let near_boundary = Order2::variable(-f64::MIN_POSITIVE, 0);
-        let overflow_error = refusal(near_boundary, "interval derivative discriminator");
-        assert!(matches!(
-            &overflow_error,
-            LatentSurvivalError::NumericalFailure { .. }
-        ));
-        assert!(
-            overflow_error.to_string().contains("derivative order 2"),
-            "refusal must name the first unrepresentable derivative: {overflow_error}"
-        );
-    }
-
-    /// The #2714 witness's own family shape: a frailty multiplying the WHOLE
-    /// hazard (`HazardLoading::Full`, so every unloaded component is zero), a
-    /// LEARNED scale, and both event types present.
-    ///
-    /// This is deliberately not `learnable_sigma_test_family`, which is
-    /// `LoadedVsUnloaded` with non-zero unloaded masses. The two shapes reach
-    /// different kernel term lists — `Full` leaves the exact-event numerator as
-    /// the single `q·q̇·K₁` rung with no `K₀` companion — and the gates below are
-    /// about which basis that rung is evaluated in.
-    fn full_loading_learned_sigma_family() -> LatentSurvivalFamily {
-        let n = 4;
-        LatentSurvivalFamily {
-            entry_at_origin: Array1::from_elem(n, false),
-            event_target: array![1u8, 0u8, 1u8, 1u8],
-            weights: array![1.0, 0.8, 1.0, 1.3],
-            latent_sd_fixed: None,
-            hazard_loading: HazardLoading::Full,
-            unloaded_mass_entry: Array1::zeros(n),
-            unloaded_mass_exit: Array1::zeros(n),
-            unloaded_hazard_exit: Array1::zeros(n),
-            // `q_entry = β₀` and `q_exit = β₀ + dᵢ·β₁` with `dᵢ > 0`, so
-            // `q_exit ≥ q_entry` holds at EVERY β the sweeps below visit as long
-            // as `β₁ > 0` — which they hold fixed. `build_latent_survival_row`
-            // refuses a non-monotone cumulative mass, so a fixture that only
-            // happened to be monotone at the one β I picked would be measuring
-            // that refusal instead of the likelihood.
-            x_time_entry: Arc::new(array![[1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [1.0, 0.0]]),
-            x_time_exit: Arc::new(array![[1.0, 0.35], [1.0, 0.90], [1.0, 1.70], [1.0, 2.60]]),
-            // `q̇_exit = β₁ > 0`, which the exact-event rows also require — the
-            // same choice buys both.
-            x_time_derivative_exit: Arc::new(array![
-                [0.0, 1.00],
-                [0.0, 1.00],
-                [0.0, 1.00],
-                [0.0, 1.00]
-            ]),
-            x_time_right: Arc::new(array![[1.0, 0.35], [1.0, 0.90], [1.0, 1.70], [1.0, 2.60]]),
-            time_offset_right: Array1::zeros(n),
-            unloaded_mass_right: Array1::zeros(n),
-            x_mean: DesignMatrix::Dense(DenseDesignMatrix::from(array![
-                [1.0, -0.40],
-                [1.0, 0.15],
-                [1.0, 0.60],
-                [1.0, -0.90]
-            ])),
-            time_derivative_guard_rows: None,
-            kernels: Arc::new(KernelStore::new(64)),
-            baseline_theta_rows: None,
-            jeffreys_armed: true,
-        }
-    }
-
-    /// The #2714 loaded/unloaded fixture: a Gompertz-Makeham hazard whose Makeham
-    /// background is not frailty-modified, a learned scale, and an exact event, a
-    /// right-censored row and an interval row, so every row kind reads the
-    /// background components the `ln m` chart axis moves. The unloaded arrays are
-    /// placeholders: realizing the family at a chart point installs them.
-    fn loaded_vs_unloaded_learned_sigma_family() -> LatentSurvivalFamily {
-        let n = 4;
-        LatentSurvivalFamily {
-            entry_at_origin: Array1::from_elem(n, false),
-            event_target: array![1u8, 0u8, LATENT_SURVIVAL_EVENT_INTERVAL, 1u8],
-            weights: array![1.0, 0.8, 1.1, 1.3],
-            latent_sd_fixed: None,
-            hazard_loading: HazardLoading::LoadedVsUnloaded,
-            unloaded_mass_entry: Array1::zeros(n),
-            unloaded_mass_exit: Array1::zeros(n),
-            unloaded_hazard_exit: Array1::zeros(n),
-            x_time_entry: Arc::new(array![[1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [1.0, 0.0]]),
-            x_time_exit: Arc::new(array![[1.0, 0.35], [1.0, 0.90], [1.0, 1.70], [1.0, 2.60]]),
-            x_time_derivative_exit: Arc::new(array![
-                [0.0, 1.00],
-                [0.0, 1.00],
-                [0.0, 1.00],
-                [0.0, 1.00]
-            ]),
-            // The interval row's upper bound lies past its exit, so `q_right > q_exit`
-            // at every β the sweep visits.
-            x_time_right: Arc::new(array![[1.0, 0.35], [1.0, 0.90], [1.0, 2.20], [1.0, 2.60]]),
-            time_offset_right: Array1::zeros(n),
-            unloaded_mass_right: Array1::zeros(n),
-            x_mean: DesignMatrix::Dense(DenseDesignMatrix::from(array![
-                [1.0, -0.40],
-                [1.0, 0.15],
-                [1.0, 0.60],
-                [1.0, -0.90]
-            ])),
-            time_derivative_guard_rows: None,
-            kernels: Arc::new(KernelStore::new(64)),
-            baseline_theta_rows: None,
-            jeffreys_armed: true,
-        }
-    }
-
-    fn gompertz_makeham_seed() -> SurvivalBaselineConfig {
-        SurvivalBaselineConfig {
-            target: crate::survival::construction::SurvivalBaselineTarget::GompertzMakeham,
-            scale: None,
-            shape: Some(0.3),
-            rate: Some(0.05),
-            makeham: Some(0.02),
-        }
-    }
-
-    /// #2714: a loaded/unloaded chart's `ln m` axis moves only the Makeham
-    /// background, which no row primary carries, so its terms come from the
-    /// background-share jet rather than an offset direction; the Gompertz axes
-    /// move the offsets the split realizes from the Gompertz part alone. With the
-    /// family realized at `θ ± h` through the chart, every term of every axis must
-    /// match the central difference of the production hook it differentiates.
-    #[test]
-    fn loaded_vs_unloaded_chart_psi_terms_match_central_differences_2714() {
-        let family = loaded_vs_unloaded_learned_sigma_family();
-        let n = family.event_target.len();
-        let age_entry = array![0.4, 0.7, 1.1, 0.5];
-        let age_exit = array![1.9, 2.6, 3.4, 4.2];
-        let age_right = array![2.5, 3.2, 4.6, 5.0];
-        let seed = gompertz_makeham_seed();
-        let seed_offsets = crate::survival::construction::build_latent_survival_baseline_offsets(
-            &age_entry,
-            &age_exit,
-            &seed,
-            HazardLoading::LoadedVsUnloaded,
-        )
-        .expect("seed loaded offsets");
-        let seed_right = crate::survival::construction::build_latent_survival_baseline_offsets(
-            &age_entry,
-            &age_right,
-            &seed,
-            HazardLoading::LoadedVsUnloaded,
-        )
-        .expect("seed loaded right offsets");
-        let chart = crate::survival::construction::SurvivalBaselineOffsetChart::new(
-            &age_entry,
-            &age_exit,
-            Some(&age_right),
-            &seed,
-            HazardLoading::LoadedVsUnloaded,
-            &seed_offsets.loaded_eta_entry,
-            &seed_offsets.loaded_eta_exit,
-            &seed_offsets.loaded_derivative_exit,
-            &seed_right.loaded_eta_exit,
-        )
-        .expect("chart construction")
-        .expect("a Gompertz-Makeham baseline has chart coordinates");
-        let beta = array![-0.60, 0.85, -0.25, 0.40, -0.3_f64];
-        let realized = |point: &Array1<f64>| {
-            let geometry = Arc::new(chart.evaluate(point).expect("chart evaluation"));
-            let at_point = family.at_chart_point(Arc::clone(&geometry), None);
-            let mut states = latent_survival_states_from_joint_beta(&at_point, &beta);
-            let eta = &mut states[LatentSurvivalFamily::BLOCK_TIME].eta;
-            eta.slice_mut(s![0..n]).scaled_add(1.0, &geometry.offset_entry);
-            eta.slice_mut(s![n..2 * n]).scaled_add(1.0, &geometry.offset_exit);
-            eta.slice_mut(s![2 * n..3 * n])
-                .scaled_add(1.0, &geometry.derivative_offset_exit);
-            (geometry, at_point, states)
-        };
-        let theta = chart.initial_theta().clone();
-        assert_eq!(theta.len(), 3, "precondition: the chart carries ln rate, shape and ln m");
-        let (rows, at_theta, states) = realized(&theta);
-        assert!(
-            rows.unloaded
-                .as_ref()
-                .is_some_and(|unloaded| unloaded.axis == 2),
-            "precondition: the split realizes its background along ln m"
-        );
-        let h = 1e-5_f64;
-        let close = |analytic: f64, central: f64| {
-            (analytic - central).abs() <= 1e-6 * analytic.abs().max(central.abs()).max(1.0)
-        };
-        let direction = array![0.3, -0.2, 0.5, 0.1, -0.4_f64];
-        for axis in 0..theta.len() {
-            let terms = at_theta
-                .baseline_theta_psi_terms_dense(&states, &rows, axis)
-                .expect("baseline psi terms");
-            let mixed = at_theta
+    };
+    let along_one = |theta: &Array1<f64>, axis: usize| {
+        let (family, geometry, states) = realized(theta);
+        let terms = family
+            .baseline_theta_psi_terms_dense(&states, &geometry, axis)
+            .expect("terms along one coordinate");
+        let first = |coefficient: usize| {
+            let along = unit(beta.len(), coefficient);
+            family
                 .baseline_theta_hessian_directional_derivative_dense(
-                    &states, &rows, axis, &direction,
+                    &states, &geometry, axis, &along,
                 )
-                .expect("baseline mixed information derivative");
-            let mut plus = theta.clone();
-            plus[axis] += h;
-            let mut minus = theta.clone();
-            minus[axis] -= h;
-            let realized_plus = realized(&plus);
-            let realized_minus = realized(&minus);
-            let (family_plus, states_plus) = (&realized_plus.1, &realized_plus.2);
-            let (family_minus, states_minus) = (&realized_minus.1, &realized_minus.2);
-
-            let central_objective = -(family_plus
-                .log_likelihood_only(states_plus)
-                .expect("log likelihood")
-                - family_minus
-                    .log_likelihood_only(states_minus)
-                    .expect("log likelihood"))
-                / (2.0 * h);
-            assert!(
-                close(terms.objective_psi, central_objective),
-                "axis {axis}: V_θ {} against central difference {central_objective}",
-                terms.objective_psi
-            );
-
-            let central_score = (family_minus
-                .evaluate_exact_newton_joint_dense(states_minus)
-                .expect("joint gradient")
-                .1
-                - family_plus
-                    .evaluate_exact_newton_joint_dense(states_plus)
-                    .expect("joint gradient")
-                    .1)
-                / (2.0 * h);
-            for (a, (&analytic, &central)) in
-                terms.score_psi.iter().zip(central_score.iter()).enumerate()
-            {
-                assert!(
-                    close(analytic, central),
-                    "axis {axis}: g_θ[{a}] {analytic} against central difference {central}"
-                );
-            }
-
-            let central_information = (family_plus
-                .evaluate_exact_newton_joint_dense(states_plus)
-                .expect("joint Hessian")
-                .2
-                - family_minus
-                    .evaluate_exact_newton_joint_dense(states_minus)
-                    .expect("joint Hessian")
-                    .2)
-                / (2.0 * h);
-            for ((a, b), &analytic) in terms.hessian_psi.indexed_iter() {
-                let central = central_information[[a, b]];
-                assert!(
-                    close(analytic, central),
-                    "axis {axis}: H_θ[{a},{b}] {analytic} against central difference {central}"
-                );
-            }
-
-            let central_mixed = (family_plus
-                .negative_log_likelihood(states_plus)
-                .and_then(|loss| loss.hessian_along(&direction))
-                .expect("joint Hessian directional derivative")
-                - family_minus
-                    .negative_log_likelihood(states_minus)
-                    .and_then(|loss| loss.hessian_along(&direction))
-                    .expect("joint Hessian directional derivative"))
-                / (2.0 * h);
-            for ((a, b), &analytic) in mixed.indexed_iter() {
-                let central = central_mixed[[a, b]];
-                assert!(
-                    close(analytic, central),
-                    "axis {axis}: D_β H_θ[u][{a},{b}] {analytic} against central difference {central}"
-                );
-            }
-        }
-    }
-
-    /// #2677: `(V_ij, g_ij, H_ij)` of one baseline-chart axis pair against the
-    /// central `θ_j`-difference of the production first-order hook `(V_i, g_i, H_i)`
-    /// realized at `θ ± h`. The bar is relative above magnitude one and absolute
-    /// `1e-6` below it, so the pair must carry a channel above that absolute floor
-    /// for agreement to say anything.
-    fn assert_psi_pair_matches_central_difference(
-        label: &str,
-        pair: &gam_problem::ExactNewtonJointPsiSecondOrderTerms,
-        plus: &gam_problem::ExactNewtonJointPsiTerms,
-        minus: &gam_problem::ExactNewtonJointPsiTerms,
-        h: f64,
-    ) {
-        let absolute_floor = 1e-6;
-        let close = |analytic: f64, central: f64| {
-            (analytic - central).abs() <= absolute_floor * analytic.abs().max(central.abs()).max(1.0)
+                .expect("first derivative")
         };
-        let magnitude = std::iter::once(pair.objective_psi_psi)
-            .chain(pair.score_psi_psi.iter().copied())
-            .chain(pair.hessian_psi_psi.iter().copied())
-            .fold(0.0_f64, |worst, value| worst.max(value.abs()));
-        assert!(
-            magnitude > absolute_floor,
-            "{label}: every second-order channel is at most {magnitude:e}, below the bar's absolute floor {absolute_floor:e}"
-        );
-        let central_objective = (plus.objective_psi - minus.objective_psi) / (2.0 * h);
-        assert!(
-            close(pair.objective_psi_psi, central_objective),
-            "{label}: V_ij {} against central difference {central_objective}",
-            pair.objective_psi_psi
-        );
-        let central_score = (&plus.score_psi - &minus.score_psi) / (2.0 * h);
-        for (a, (&analytic, &central)) in
-            pair.score_psi_psi.iter().zip(central_score.iter()).enumerate()
-        {
-            assert!(
-                close(analytic, central),
-                "{label}: g_ij[{a}] {analytic} against central difference {central}"
-            );
-        }
-        let central_information = (&plus.hessian_psi - &minus.hessian_psi) / (2.0 * h);
-        for ((a, b), &analytic) in pair.hessian_psi_psi.indexed_iter() {
-            let central = central_information[[a, b]];
-            assert!(
-                close(analytic, central),
-                "{label}: H_ij[{a},{b}] {analytic} against central difference {central}"
-            );
-        }
-    }
-
-    /// #2677: the baseline-chart hyper axes serve the exact fixed-β second-order
-    /// terms of every axis pair, the θ-derivatives of the first-order terms. The
-    /// family is realized at `θ ± h` through the chart, on a fully loaded Weibull
-    /// chart and on a loaded/unloaded Gompertz-Makeham split whose `ln m` axis moves
-    /// no offset, so the loaded pairs, the `(ln m, loaded)` pairs and `(ln m, ln m)`
-    /// are each checked.
-    #[test]
-    fn baseline_chart_psi_pair_terms_match_central_differences_2677() {
-        let h = 1e-5_f64;
-        let beta = array![-0.60, 0.85, -0.25, 0.40, -0.3_f64];
-        let age_entry = array![0.4, 0.7, 1.1, 0.5];
-        let age_exit = array![1.9, 2.6, 3.4, 4.2];
-        let age_right = array![2.5, 3.2, 4.6, 5.0];
-        let full = full_loading_learned_sigma_family();
-        let weibull = SurvivalBaselineConfig {
-            target: crate::survival::construction::SurvivalBaselineTarget::Weibull,
-            scale: Some(2.0),
-            shape: Some(1.3),
-            rate: None,
-            makeham: None,
-        };
-        let (seed_entry, seed_exit, seed_derivative) =
-            crate::survival::construction::build_survival_baseline_offsets(
-                &age_entry, &age_exit, &weibull,
+        let second = family
+            .baseline_theta_psihessian_second_directional_axes_dense(
+                &states, &geometry, axis, &direction,
             )
-            .expect("seed baseline offsets");
-        let full_chart = crate::survival::construction::SurvivalBaselineOffsetChart::new(
-            &age_entry,
-            &age_exit,
-            None,
-            &weibull,
-            HazardLoading::Full,
-            &seed_entry,
-            &seed_exit,
-            &seed_derivative,
-            &Array1::zeros(full.event_target.len()),
-        )
-        .expect("chart construction")
-        .expect("a Weibull baseline has chart coordinates");
-        let split = loaded_vs_unloaded_learned_sigma_family();
-        let gompertz_makeham = gompertz_makeham_seed();
-        let seed_offsets = crate::survival::construction::build_latent_survival_baseline_offsets(
-            &age_entry,
-            &age_exit,
-            &gompertz_makeham,
-            HazardLoading::LoadedVsUnloaded,
-        )
-        .expect("seed loaded offsets");
-        let seed_right = crate::survival::construction::build_latent_survival_baseline_offsets(
-            &age_entry,
-            &age_right,
-            &gompertz_makeham,
-            HazardLoading::LoadedVsUnloaded,
-        )
-        .expect("seed loaded right offsets");
-        let split_chart = crate::survival::construction::SurvivalBaselineOffsetChart::new(
-            &age_entry,
-            &age_exit,
-            Some(&age_right),
-            &gompertz_makeham,
-            HazardLoading::LoadedVsUnloaded,
-            &seed_offsets.loaded_eta_entry,
-            &seed_offsets.loaded_eta_exit,
-            &seed_offsets.loaded_derivative_exit,
-            &seed_right.loaded_eta_exit,
-        )
-        .expect("chart construction")
-        .expect("a Gompertz-Makeham baseline has chart coordinates");
-        for (label, family, chart) in [
-            ("full Weibull", &full, &full_chart),
-            ("Gompertz-Makeham split", &split, &split_chart),
+            .expect("second derivative");
+        vec![
+            Array1::from_elem(1, terms.objective_psi),
+            terms.score_psi,
+            entries([terms.hessian_psi]),
+            entries((0..beta.len()).map(first)),
+            entries(second),
+        ]
+    };
+    let along_two = |theta: &Array1<f64>, one: usize, other: usize| {
+        let (family, geometry, states) = realized(theta);
+        let terms = family
+            .baseline_theta_psisecond_order_terms_dense(&states, &geometry, one, other)
+            .expect("terms along two coordinates");
+        let first = family
+            .baseline_theta_psisecond_order_hessian_axes_dense(&states, &geometry, one, other)
+            .expect("first derivative");
+        vec![
+            Array1::from_elem(1, terms.objective_psi_psi),
+            terms.score_psi_psi,
+            entries([terms.hessian_psi_psi]),
+            entries(first),
+        ]
+    };
+
+    let orders = [
+        ("value", 1e-6),
+        ("score", 1e-6),
+        ("information", 1e-6),
+        ("first derivative of the information", 1e-6),
+        ("second derivative of the information", 1e-6),
+    ];
+    let theta = chart.initial_theta().clone();
+    assert_derivatives(
+        &format!("{case}, one coordinate"),
+        &orders,
+        theta.len(),
+        |axis| along_one(&theta, axis),
+        |axis, step| held(&moved(&theta, axis, step)),
+    );
+    for one in 0..theta.len() {
+        assert_derivatives(
+            &format!("{case}, coordinate {one} and another"),
+            &orders[..4],
+            theta.len(),
+            |other| along_two(&theta, one, other),
+            |other, step| along_one(&moved(&theta, other, step), one),
+        );
+    }
+}
+
+#[test]
+fn a_fit_has_its_derivatives_along_the_baseline_2714_2677() {
+    let weibull = SurvivalBaselineConfig {
+        target: SurvivalBaselineTarget::Weibull,
+        scale: Some(2.0),
+        shape: Some(1.3),
+        rate: None,
+        makeham: None,
+    };
+    let gompertz_makeham = SurvivalBaselineConfig {
+        target: SurvivalBaselineTarget::GompertzMakeham,
+        scale: None,
+        shape: Some(0.3),
+        rate: Some(0.05),
+        makeham: Some(0.02),
+    };
+    let (whole, split) = (HazardLoading::Full, HazardLoading::LoadedVsUnloaded);
+    let beta = four_rows_at(-0.3);
+    let family = four_rows(array![1, 0, 1, 1]);
+    check_baseline("Weibull", &family, &weibull, whole, &beta);
+    let family = LatentSurvivalFamily {
+        hazard_loading: split,
+        ..four_rows(array![1, 0, LATENT_SURVIVAL_EVENT_INTERVAL, 1])
+    };
+    check_baseline("Gompertz-Makeham", &family, &gompertz_makeham, split, &beta);
+    let family = binary_rows(family, array![1, 0, 1, 0], 0.4);
+    let beta = beta.slice(s![..4]).to_owned();
+    check_baseline("yes or no", &family, &gompertz_makeham, split, &beta);
+}
+
+/// The information on the log spread, from a frailty that hardly matters to one over thousands of
+/// units of the log hazard. Where the exit is next to the zero of every even derivative of the
+/// kernel it was 8 % off at a log spread of 5 and 10⁵ times too large at 7.5.
+#[test]
+fn the_information_on_the_spread_is_the_derivative_of_its_score_2566() {
+    for (kind, event) in KINDS {
+        let family = own_primaries(event);
+        for shift in [-4.0, 0.0, 3.0] {
+            for step in 0..=22 {
+                let log_sigma = -3.0 + 0.5 * f64::from(step);
+                let at = |offset: f64| {
+                    let (entry, exit, right) = (shift - 1.2, shift - 0.4, shift + 0.5);
+                    let point = array![entry, exit, 0.73, right, -0.15, log_sigma + offset];
+                    let (_, gradient, information) = family
+                        .evaluate_exact_newton_joint_dense(&states_at(&family, &point))
+                        .expect("the row");
+                    (gradient[5], information[[5, 5]])
+                };
+                let h = 1e-2;
+                let score = |offset: f64| at(offset).0;
+                let want = (score(2.0 * h) - score(-2.0 * h) - 8.0 * (score(h) - score(-h)))
+                    / (12.0 * h);
+                let found = at(0.0).1;
+                assert!(
+                    (found - want).abs() <= 1e-6 * want.abs(),
+                    "{kind}, shift {shift}, log spread {log_sigma}: {found:.9e} for {want:.9e}"
+                );
+            }
+        }
+    }
+}
+
+/// The value, the score, the information and its first two derivatives along `u` and `v`.
+fn through_the_fourth<F: LatentRowFamily>(
+    family: &F,
+    states: &[ParameterBlockState],
+    [u, v]: [&Array1<f64>; 2],
+) -> Result<Array1<f64>, String> {
+    let (value, gradient, information) = family.evaluate_exact_newton_joint_dense(states)?;
+    let loss = family.negative_log_likelihood(states)?;
+    let matrices = entries([information, loss.hessian_along(u)?, loss.hessian_along_both(u, v)?]);
+    Ok(std::iter::once(value).chain(gradient).chain(matrices).collect())
+}
+
+#[test]
+fn a_row_far_from_its_mass_has_finite_derivatives_932_2565() {
+    for (case, point) in [
+        ("little mass", array![-14.0, -10.0, 0.31, 0.0, -5.0, 0.08_f64.ln()]),
+        ("much mass", array![2.0, 6.0, 1.7, 0.0, 3.5, 0.45_f64.ln()]),
+        ("a wide frailty", array![-3.0, 1.5, 0.62, 0.0, -1.8, 4.0_f64.ln()]),
+    ] {
+        let learned = own_primaries(1);
+        let given =
+            LatentSurvivalFamily { latent_sd_fixed: Some(point[5].exp()), ..learned.clone() };
+        for (family, length) in [(learned, 6), (given, 5)] {
+            let states = states_at(&family, &point.slice(s![..length]).to_owned());
+            let [u, v] = directions(length);
+            let found = through_the_fourth(&family, &states, [&u, &v]).expect(case);
+            assert!(found.iter().all(|entry| entry.is_finite()), "{case}: {found}");
+        }
+    }
+
+    // The difference of two survivals that are both nearly one or nearly nothing.
+    let family = own_primaries(LATENT_SURVIVAL_EVENT_INTERVAL);
+    let interval = |log_mass: f64, location: f64, log_sigma: f64| {
+        let point = array![log_mass, log_mass + 0.8, 0.73, log_mass + 1.6, location, log_sigma];
+        states_at(&family, &point)
+    };
+    for (log_mass, location, log_sigma) in
+        [(-6.0, 20.0, -1.0), (12.0, 5.0, -1.0), (20.0, 20.0, 0.0), (40.0, -0.15, 0.0)]
+    {
+        let (value, gradient, information) = family
+            .evaluate_exact_newton_joint_dense(&interval(log_mass, location, log_sigma))
+            .unwrap_or_else(|error| panic!("log mass {log_mass}, location {location}: {error}"));
+        let finite = gradient.iter().chain(&information).all(|entry| entry.is_finite());
+        assert!(
+            value.is_finite() && finite,
+            "log mass {log_mass}, location {location}: {value}, {gradient}"
+        );
+    }
+    let spread = unit(6, 5);
+    let found = through_the_fourth(&family, &interval(-6.0, 20.0, -1.0), [&spread, &spread])
+        .expect("the first of them has two more derivatives");
+    assert!(found.iter().all(|entry| entry.is_finite()), "{found}");
+}
+
+/// `row` with the primaries `q` at entry and exit, its rate, `q` at the right end, the location and
+/// the spread, which here is no logarithm.
+fn row_at(
+    quadrature: &QuadratureContext,
+    row: LatentSurvivalRow,
+    [q_entry, q_exit, qdot_exit, q_right, mu, sigma]: [f64; 6],
+) -> LatentRowPoint<'_> {
+    LatentRowPoint {
+        kernels: RowKernels::once(quadrature),
+        row,
+        point: LatentSurvivalPrimaryPoint { q_entry, q_exit, qdot_exit, q_right, mu, sigma },
+        estimates_sigma: true,
+        outcome: LatentOutcome::Survival,
+    }
+}
+
+#[test]
+fn a_row_at_no_finite_point_is_refused_2541() {
+    let quadrature = QuadratureContext::new();
+    let (infinite, unknown) = (f64::INFINITY, f64::NAN);
+    for (kind, event) in KINDS {
+        let row = own_primaries(event).build_row_at(0, -1.2, -0.4, 0.73, 0.5).expect("a row");
+        let at = |q_exit: f64, mu: f64, sigma: f64| {
+            row_at(&quadrature, row, [-1.2, q_exit, 0.73, 0.5, mu, sigma]).along(&[])
+        };
+        for (q_exit, mu, sigma) in [
+            (-0.4, -0.15, unknown),
+            (-0.4, -0.15, infinite),
+            (-0.4, -0.15, -1.0),
+            (-0.4, unknown, 1.35),
+            (-0.4, infinite, 1.35),
+            (unknown, -0.15, 1.35),
+            (infinite, -0.15, 1.35),
+            (-infinite, -0.15, 1.35),
         ] {
-            let n = family.event_target.len();
-            let realized = |point: &Array1<f64>| {
-                let geometry = Arc::new(chart.evaluate(point).expect("chart evaluation"));
-                let at_point = family.at_chart_point(Arc::clone(&geometry), None);
-                let mut states = latent_survival_states_from_joint_beta(&at_point, &beta);
-                let eta = &mut states[LatentSurvivalFamily::BLOCK_TIME].eta;
-                eta.slice_mut(s![0..n]).scaled_add(1.0, &geometry.offset_entry);
-                eta.slice_mut(s![n..2 * n]).scaled_add(1.0, &geometry.offset_exit);
-                eta.slice_mut(s![2 * n..3 * n])
-                    .scaled_add(1.0, &geometry.derivative_offset_exit);
-                (geometry, at_point, states)
-            };
-            let theta = chart.initial_theta().clone();
-            let (rows, at_theta, states) = realized(&theta);
-            for i in 0..theta.len() {
-                for j in 0..theta.len() {
-                    let pair = at_theta
-                        .baseline_theta_psisecond_order_terms_dense(&states, &rows, i, j)
-                        .expect("baseline psi pair terms");
-                    let mut plus = theta.clone();
-                    plus[j] += h;
-                    let mut minus = theta.clone();
-                    minus[j] -= h;
-                    let (rows_plus, family_plus, states_plus) = realized(&plus);
-                    let (rows_minus, family_minus, states_minus) = realized(&minus);
-                    let first_plus = family_plus
-                        .baseline_theta_psi_terms_dense(&states_plus, &rows_plus, i)
-                        .expect("baseline psi terms at θ + h");
-                    let first_minus = family_minus
-                        .baseline_theta_psi_terms_dense(&states_minus, &rows_minus, i)
-                        .expect("baseline psi terms at θ − h");
-                    assert_psi_pair_matches_central_difference(
-                        &format!("{label} pair ({i}, {j})"),
-                        &pair,
-                        &first_plus,
-                        &first_minus,
-                        h,
-                    );
-                }
-            }
+            assert!(at(q_exit, mu, sigma).is_err(), "{kind}: exit {q_exit}, {mu}, {sigma}");
         }
+        assert!(at(-0.4, -0.15, 0.0).is_ok(), "{kind}: without a frailty there is a likelihood");
     }
+}
 
-    /// #2714: the binary deployment of a loaded/unloaded chart. A survivor's
-    /// `ln m` term is the β-free background shift; an event's runs through the
-    /// binary chain. Realized at `θ ± h` through the chart, every term must match
-    /// the central difference of the production hook it differentiates.
-    #[test]
-    fn binary_loaded_vs_unloaded_chart_psi_terms_match_central_differences_2714() {
-        let n = 4;
-        let family = LatentBinaryFamily {
-            entry_at_origin: Array1::from_elem(n, false),
-            event_target: array![1u8, 0u8, 1u8, 0u8],
-            weights: array![1.0, 0.8, 1.1, 1.3],
-            latent_sd: 0.4,
-            hazard_loading: HazardLoading::LoadedVsUnloaded,
-            unloaded_mass_entry: Array1::zeros(n),
-            unloaded_mass_exit: Array1::zeros(n),
-            x_time_entry: Arc::new(array![[1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [1.0, 0.0]]),
-            x_time_exit: Arc::new(array![[1.0, 0.35], [1.0, 0.90], [1.0, 1.70], [1.0, 2.60]]),
-            x_mean: DesignMatrix::Dense(DenseDesignMatrix::from(array![
-                [1.0, -0.40],
-                [1.0, 0.15],
-                [1.0, 0.60],
-                [1.0, -0.90]
-            ])),
-            time_derivative_guard_rows: None,
-            kernels: Arc::new(KernelStore::new(64)),
-            baseline_theta_rows: None,
-            jeffreys_armed: true,
-        };
-        let age_entry = array![0.4, 0.7, 1.1, 0.5];
-        let age_exit = array![1.9, 2.6, 3.4, 4.2];
-        let seed = gompertz_makeham_seed();
-        let seed_offsets = crate::survival::construction::build_latent_survival_baseline_offsets(
-            &age_entry,
-            &age_exit,
-            &seed,
-            HazardLoading::LoadedVsUnloaded,
-        )
-        .expect("seed loaded offsets");
-        let chart = crate::survival::construction::SurvivalBaselineOffsetChart::new(
-            &age_entry,
-            &age_exit,
-            None,
-            &seed,
-            HazardLoading::LoadedVsUnloaded,
-            &seed_offsets.loaded_eta_entry,
-            &seed_offsets.loaded_eta_exit,
-            &seed_offsets.loaded_derivative_exit,
-            &Array1::zeros(n),
-        )
-        .expect("chart construction")
-        .expect("a Gompertz-Makeham baseline has chart coordinates");
-        let beta = array![-0.60, 0.85, -0.25, 0.40_f64];
-        let realized = |point: &Array1<f64>| {
-            let geometry = Arc::new(chart.evaluate(point).expect("chart evaluation"));
-            let at_point = family.at_chart_point(Arc::clone(&geometry), None);
-            let mut states = latent_binary_states_from_joint_beta(&at_point, &beta);
-            let eta = &mut states[LatentBinaryFamily::BLOCK_TIME].eta;
-            eta.slice_mut(s![0..n]).scaled_add(1.0, &geometry.offset_entry);
-            eta.slice_mut(s![n..2 * n]).scaled_add(1.0, &geometry.offset_exit);
-            (geometry, at_point, states)
-        };
-        let theta = chart.initial_theta().clone();
-        let (rows, at_theta, states) = realized(&theta);
-        let h = 1e-5_f64;
-        let close = |analytic: f64, central: f64| {
-            (analytic - central).abs() <= 1e-6 * analytic.abs().max(central.abs()).max(1.0)
-        };
-        let direction = array![0.3, -0.2, 0.5, 0.1_f64];
-        for axis in 0..theta.len() {
-            let terms = at_theta
-                .baseline_theta_psi_terms_dense(&states, &rows, axis)
-                .expect("binary baseline psi terms");
-            let mixed = at_theta
-                .baseline_theta_hessian_directional_derivative_dense(
-                    &states, &rows, axis, &direction,
-                )
-                .expect("binary baseline mixed information derivative");
-            let mut plus = theta.clone();
-            plus[axis] += h;
-            let mut minus = theta.clone();
-            minus[axis] -= h;
-            let realized_plus = realized(&plus);
-            let realized_minus = realized(&minus);
-            let (ll_plus, gradient_plus, information_plus) = realized_plus
-                .1
-                .evaluate_exact_newton_joint_dense(&realized_plus.2)
-                .expect("binary joint value, gradient and Hessian");
-            let (ll_minus, gradient_minus, information_minus) = realized_minus
-                .1
-                .evaluate_exact_newton_joint_dense(&realized_minus.2)
-                .expect("binary joint value, gradient and Hessian");
+/// The likelihood of a narrow interval is its width times a density (#2277). The row takes the
+/// difference of two log survivals, so it loses `ε` over the width and no more.
+#[test]
+fn a_narrow_interval_follows_the_log_of_its_width_2277() {
+    let quadrature = QuadratureContext::new();
+    // The width that the row holds: near one, doubles are 2.2e-16 apart.
+    let value_and_width = |gap: f64| {
+        let right = 1.0 + gap;
+        let row = LatentSurvivalRow::interval_censored(0.0, 1.0, right, 0.0, 0.0, 0.0);
+        let point = [f64::NEG_INFINITY, 0.0, 1.0, right.ln(), 0.0, 0.6];
+        (row_at(&quadrature, row, point).value().expect("a narrow interval"), right - 1.0)
+    };
+    let (reference, reference_width) = value_and_width(1e-5);
+    for gap in [1e-6, 1e-8, 1e-10, 1e-12] {
+        let (value, width) = value_and_width(gap);
+        let off = value - reference - (width / reference_width).ln();
+        assert!(off.abs() <= 32.0 * f64::EPSILON / width + 1e-4, "width {width:e}: off by {off:e}");
+    }
+}
 
-            let central_objective = -(ll_plus - ll_minus) / (2.0 * h);
+/// A row that enters at the origin is the one whose entry lies before any mass, whatever the
+/// baseline has gathered at the small age that stands for the origin in the time basis.
+#[test]
+fn a_row_entering_at_the_origin_is_not_truncated() {
+    fn compare<F: LatentRowFamily>(origin: &F, truncated: &F, beta: &Array1<f64>) {
+        let states = states_at(origin, beta);
+        let mut before_any_mass = states.clone();
+        let rows = origin.row_weights().len();
+        before_any_mass[0].eta.slice_mut(s![..rows]).fill(-700.0);
+        let ones = Array1::ones(beta.len());
+        let all = [&ones, &ones];
+        let found = through_the_fourth(origin, &states, all).expect("from the origin");
+        let want = through_the_fourth(truncated, &before_any_mass, all).expect("an early entry");
+        for (entry, (found, want)) in found.iter().zip(&want).enumerate() {
             assert!(
-                close(terms.objective_psi, central_objective),
-                "axis {axis}: V_θ {} against central difference {central_objective}",
-                terms.objective_psi
+                (found - want).abs() <= 1e-13 * want.abs().max(1.0),
+                "{}, entry {entry}: {found} for {want}",
+                F::LABEL
             );
-            let central_score = (gradient_minus - gradient_plus) / (2.0 * h);
-            for (a, (&analytic, &central)) in
-                terms.score_psi.iter().zip(central_score.iter()).enumerate()
-            {
-                assert!(
-                    close(analytic, central),
-                    "axis {axis}: g_θ[{a}] {analytic} against central difference {central}"
-                );
-            }
-            let central_information = (information_plus - information_minus) / (2.0 * h);
-            for ((a, b), &analytic) in terms.hessian_psi.indexed_iter() {
-                let central = central_information[[a, b]];
-                assert!(
-                    close(analytic, central),
-                    "axis {axis}: H_θ[{a},{b}] {analytic} against central difference {central}"
-                );
-            }
-            let central_mixed = (realized_plus
-                .1
-                .negative_log_likelihood(&realized_plus.2)
-                .and_then(|loss| loss.hessian_along(&direction))
-                .expect("binary joint Hessian directional derivative")
-                - realized_minus
-                    .1
-                    .negative_log_likelihood(&realized_minus.2)
-                    .and_then(|loss| loss.hessian_along(&direction))
-                    .expect("binary joint Hessian directional derivative"))
-                / (2.0 * h);
-            for ((a, b), &analytic) in mixed.indexed_iter() {
-                let central = central_mixed[[a, b]];
-                assert!(
-                    close(analytic, central),
-                    "axis {axis}: D_β H_θ[u][{a},{b}] {analytic} against central difference {central}"
-                );
-            }
         }
     }
+    let at_origin = Array1::from_elem(3, true);
+    let truncated = three_rows();
+    let origin =
+        LatentSurvivalFamily { entry_at_origin: at_origin.clone(), ..truncated.clone() };
+    compare(&origin, &truncated, &three_rows_at());
+    let truncated = binary_rows(three_rows(), array![1, 0, 1], 0.35);
+    let origin = LatentBinaryFamily { entry_at_origin: at_origin, ..truncated.clone() };
+    compare(&origin, &truncated, &array![0.15, 0.25, 0.1, -0.15]);
+}
 
-    /// #2677: the binary deployment's second-order baseline-chart terms on a
-    /// loaded/unloaded Gompertz-Makeham split. Its event and survivor rows run the
-    /// loaded pairs, the `(ln m, loaded)` pairs and `(ln m, ln m)`, each against the
-    /// central `θ_j`-difference of the first-order hook realized at `θ ± h`.
-    #[test]
-    fn binary_baseline_chart_psi_pair_terms_match_central_differences_2677() {
-        let n = 4;
-        let family = LatentBinaryFamily {
-            entry_at_origin: Array1::from_elem(n, false),
-            event_target: array![1u8, 0u8, 1u8, 0u8],
-            weights: array![1.0, 0.8, 1.1, 1.3],
-            latent_sd: 0.4,
-            hazard_loading: HazardLoading::LoadedVsUnloaded,
-            unloaded_mass_entry: Array1::zeros(n),
-            unloaded_mass_exit: Array1::zeros(n),
-            x_time_entry: Arc::new(array![[1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [1.0, 0.0]]),
-            x_time_exit: Arc::new(array![[1.0, 0.35], [1.0, 0.90], [1.0, 1.70], [1.0, 2.60]]),
-            x_mean: DesignMatrix::Dense(DenseDesignMatrix::from(array![
-                [1.0, -0.40],
-                [1.0, 0.15],
-                [1.0, 0.60],
-                [1.0, -0.90]
-            ])),
-            time_derivative_guard_rows: None,
-            kernels: Arc::new(KernelStore::new(64)),
-            baseline_theta_rows: None,
-            jeffreys_armed: true,
+#[test]
+fn a_window_from_time_zero_is_the_survival_to_its_end() {
+    let quadrature = QuadratureContext::new();
+    let (q_exit, mu, sigma) = (0.4_f64, -0.2, 0.7);
+    let window = (f64::NEG_INFINITY, q_exit);
+    let from_zero = latent_window_log_survival(&quadrature, window, (0.0, 0.3), mu, sigma)
+        .expect("a window from time zero");
+    let kernel = log_kernel_bundle(&quadrature, q_exit.exp(), mu, sigma, 0).expect("kernel").get(0);
+    assert!((from_zero - (kernel - 0.3)).abs() <= 4.0 * f64::EPSILON);
+}
+
+/// The value of a row given by its masses is that of its kernels, and its score and information are
+/// the derivatives of the value.
+#[test]
+fn a_row_from_its_masses_has_the_frailty_score_of_its_kernels() {
+    let quadrature = QuadratureContext::new();
+    let (exit, right, hazard, mu) = (0.8_f64, 1.3, 0.1_f64, -0.2);
+    let kernel = |mass: f64, k: usize, sigma: f64| {
+        log_kernel_bundle(&quadrature, mass, mu, sigma, k).expect("kernel").get(k)
+    };
+    let rows = [
+        LatentSurvivalRow::right_censored(0.0, exit, 0.0, 0.0),
+        LatentSurvivalRow::exact_event(0.0, exit, 0.0, 0.0, hazard, 0.0),
+        LatentSurvivalRow::interval_censored(0.0, exit, right, 0.0, 0.0, 0.0),
+    ];
+    for ((kind, event), row) in KINDS.into_iter().zip(rows) {
+        let value = |log_sigma: f64| {
+            let sigma = log_sigma.exp();
+            match event {
+                0 => kernel(exit, 0, sigma),
+                1 => hazard.ln() + kernel(exit, 1, sigma),
+                _ => (kernel(exit, 0, sigma).exp() - kernel(right, 0, sigma).exp()).ln(),
+            }
         };
-        let age_entry = array![0.4, 0.7, 1.1, 0.5];
-        let age_exit = array![1.9, 2.6, 3.4, 4.2];
-        let seed = gompertz_makeham_seed();
-        let seed_offsets = crate::survival::construction::build_latent_survival_baseline_offsets(
-            &age_entry,
-            &age_exit,
-            &seed,
-            HazardLoading::LoadedVsUnloaded,
-        )
-        .expect("seed loaded offsets");
-        let chart = crate::survival::construction::SurvivalBaselineOffsetChart::new(
-            &age_entry,
-            &age_exit,
-            None,
-            &seed,
-            HazardLoading::LoadedVsUnloaded,
-            &seed_offsets.loaded_eta_entry,
-            &seed_offsets.loaded_eta_exit,
-            &seed_offsets.loaded_derivative_exit,
-            &Array1::zeros(n),
-        )
-        .expect("chart construction")
-        .expect("a Gompertz-Makeham baseline has chart coordinates");
-        let beta = array![-0.60, 0.85, -0.25, 0.40_f64];
-        let realized = |point: &Array1<f64>| {
-            let geometry = Arc::new(chart.evaluate(point).expect("chart evaluation"));
-            let at_point = family.at_chart_point(Arc::clone(&geometry), None);
-            let mut states = latent_binary_states_from_joint_beta(&at_point, &beta);
-            let eta = &mut states[LatentBinaryFamily::BLOCK_TIME].eta;
-            eta.slice_mut(s![0..n]).scaled_add(1.0, &geometry.offset_entry);
-            eta.slice_mut(s![n..2 * n]).scaled_add(1.0, &geometry.offset_exit);
-            (geometry, at_point, states)
-        };
-        let theta = chart.initial_theta().clone();
-        let (rows, at_theta, states) = realized(&theta);
-        let h = 1e-5_f64;
-        for i in 0..theta.len() {
-            for j in 0..theta.len() {
-                let pair = at_theta
-                    .baseline_theta_psisecond_order_terms_dense(&states, &rows, i, j)
-                    .expect("binary baseline psi pair terms");
-                let mut plus = theta.clone();
-                plus[j] += h;
-                let mut minus = theta.clone();
-                minus[j] -= h;
-                let (rows_plus, family_plus, states_plus) = realized(&plus);
-                let (rows_minus, family_minus, states_minus) = realized(&minus);
-                let first_plus = family_plus
-                    .baseline_theta_psi_terms_dense(&states_plus, &rows_plus, i)
-                    .expect("binary baseline psi terms at θ + h");
-                let first_minus = family_minus
-                    .baseline_theta_psi_terms_dense(&states_minus, &rows_minus, i)
-                    .expect("binary baseline psi terms at θ − h");
-                assert_psi_pair_matches_central_difference(
-                    &format!("binary Gompertz-Makeham split pair ({i}, {j})"),
-                    &pair,
-                    &first_plus,
-                    &first_minus,
-                    h,
-                );
-            }
+        let (at, h) = (-0.7_f64, 1e-2);
+        let [found, score, information] =
+            latent_survival_row_frailty_score(&quadrature, &row, mu, at.exp()).expect("the row");
+        let (up, down) = (value(at + h), value(at - h));
+        let (up2, down2) = (value(at + 2.0 * h), value(at - 2.0 * h));
+        let slope = (8.0 * (up - down) - (up2 - down2)) / (12.0 * h);
+        let bend = (16.0 * (up + down) - (up2 + down2) - 30.0 * value(at)) / (12.0 * h * h);
+        assert!((found - value(at)).abs() <= 1e-12, "{kind}: value {found}");
+        assert!((score - slope).abs() <= 1e-7, "{kind}: score {score} for {slope}");
+        assert!((information + bend).abs() <= 1e-7, "{kind}: information {information}, {bend}");
+    }
+}
+
+/// `log(eᵃ − ½)` at `a = 0` is `−log 2`, with the derivatives 2 and −2.
+#[test]
+fn the_log_of_a_difference_of_masses_has_its_closed_form_2565() {
+    let left = LatentJet([Order2::variable(0.0, 0)]);
+    let right = LatentJet::constant(-std::f64::consts::LN_2);
+    let LatentJet([found]) =
+        latent_log_difference(&left, &right, 2, "difference").expect("a difference of one half");
+    assert_eq!(found.value(), -std::f64::consts::LN_2);
+    assert_eq!((found.g[0], found.h[0][0]), (2.0, -2.0));
+}
+
+/// No mass has no log. Next to that the value and its first derivative are numbers, and the second
+/// is beyond the largest.
+#[test]
+fn a_difference_of_masses_without_a_number_is_refused_2565() {
+    for (right, reason) in [
+        (Order2::constant(0.0), "positive survival-mass difference"),
+        (Order2::variable(-f64::MIN_POSITIVE, 0), "derivative order 2"),
+    ] {
+        let left = LatentJet([Order2::constant(0.0)]);
+        let error = latent_log_difference(&left, &LatentJet([right]), 2, "difference")
+            .err()
+            .expect("the difference is refused");
+        assert!(matches!(error, LatentSurvivalError::NumericalFailure { .. }), "{error}");
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+}
+
+/// An event of a yes-or-no fit that hardly could have happened keeps the digits of its log
+/// probability, and is refused only where a derivative that is read is beyond the largest number.
+#[test]
+fn an_event_of_little_probability_keeps_its_digits() {
+    let event = |log_survival: f64, order: usize| {
+        latent_unary_derivatives_log1mexp_negative(log_survival, order, "binary event")
+    };
+    let log_survival = -1.0e-16_f64;
+    let found = event(log_survival, 0).expect("a probability of 1e-16")[0];
+    assert_eq!(found.to_bits(), (-log_survival.exp_m1()).ln().to_bits());
+
+    let through_the_third = event(-1.0e-100, 3).expect("three derivatives are numbers");
+    assert!(through_the_third.iter().all(|value| value.is_finite()));
+    let error = event(-1.0e-100, 4).expect_err("the fourth is none");
+    assert!(error.to_string().contains("derivative order 4"), "{error}");
+}
+
+/// The derivatives of the loss of a row without frailty are those of its closed form, `loss` of the
+/// primaries.
+fn check_leverage_row<const K: usize>(
+    row: &AloRowGeometry,
+    loss: impl Fn([Order2<K>; K]) -> Order2<K>,
+    [score_bar, curvature_bar]: [f64; 2],
+) {
+    assert_eq!(row.coordinate_values.len(), K);
+    let primary = |axis: usize| Order2::variable(row.coordinate_values[axis], axis);
+    let want = loss(std::array::from_fn(primary));
+    for a in 0..K {
+        assert!((row.nll_score[a] - want.g[a]).abs() <= score_bar, "score {a}");
+        for b in 0..K {
+            let found = row.observed_hessian[[a, b]];
+            assert!((found - want.h[a][b]).abs() <= curvature_bar, "curvature {a}, {b}");
         }
     }
+}
 
-    /// The three log-likelihoods a latent-survival family exposes, at one β.
-    ///
-    /// `accept_test` is [`CustomFamily::log_likelihood_only`] — what the
-    /// joint-Newton trust region evaluates at the TRIAL point. `gradient_source`
-    /// is `exact_newton_joint_gradient_evaluation`'s scalar — what becomes
-    /// `current_log_likelihood`, hence `old_objective`, hence the OTHER end of
-    /// `actual_reduction = old_objective − trial_objective`. `working_sets` is
-    /// `evaluate`'s, which the same solver reads on the non-joint path.
-    fn latent_survival_three_log_likelihoods(
-        family: &LatentSurvivalFamily,
-        specs: &[ParameterBlockSpec],
-        states: &[ParameterBlockState],
-    ) -> (f64, f64, f64) {
-        let accept_test = family
-            .log_likelihood_only(states)
-            .expect("log_likelihood_only");
-        let gradient_source = family
-            .exact_newton_joint_gradient_evaluation(states, specs)
-            .expect("joint gradient evaluation")
-            .expect("latent survival exposes a joint gradient evaluation")
-            .log_likelihood;
-        let working_sets = family.evaluate(states).expect("evaluate").log_likelihood;
-        (accept_test, gradient_source, working_sets)
-    }
+#[test]
+fn a_saved_row_without_frailty_has_the_leverage_of_its_closed_form() {
+    let quadrature = QuadratureContext::new();
+    let survival = latent_survival_alo_row_geometry(LatentSurvivalAloRowInput {
+        quadrature: &quadrature,
+        hazard_loading: HazardLoading::Full,
+        event_code: 0,
+        prior_weight: 1.7,
+        entry_at_origin: false,
+        q_entry: -0.4,
+        q_exit: 0.2,
+        qdot_exit: 1.1,
+        q_right: 0.2,
+        mu: -0.1,
+        sigma: LatentSurvivalAloSigma::Fixed(0.0),
+        unloaded_mass_entry: 0.0,
+        unloaded_mass_exit: 0.0,
+        unloaded_mass_right: 0.0,
+        unloaded_hazard_exit: 0.0,
+    })
+    .expect("a censored row");
+    // The loss of a censored row is its weight times the mass between entry and exit.
+    let loss = |[q_entry, q_exit, _, _, mu]: [Order2<5>; 5]| {
+        q_exit.add(&mu).exp().sub(&q_entry.add(&mu).exp()).scale(1.7)
+    };
+    check_leverage_row(&survival, loss, [3e-12, 4e-12]);
 
-    /// #2714: a family must have ONE log-likelihood, not one per consumer.
-    ///
-    /// The joint-Newton trust ratio is
-    ///
-    /// ```text
-    /// ρ = (old_objective − trial_objective) / (rhs·δ − ½δᵀHδ)
-    /// ```
-    ///
-    /// and the two halves of that numerator are produced by DIFFERENT family
-    /// hooks. `old_objective` is built from `current_log_likelihood`, which
-    /// the joint solver reads off
-    /// `exact_newton_joint_gradient_evaluation`; `trial_objective` is built from
-    /// `log_likelihood_only`, which the line search calls at `β + δ`. Writing
-    /// `b(β) = ℓ_accept(β) − ℓ_gradient(β)` for the gap between them,
-    ///
-    /// ```text
-    /// actual_reduction = −[ℓ_gradient(β+δ) − ℓ_gradient(β)] − b(β+δ) + (penalty terms),
-    /// ```
-    ///
-    /// so ANY non-zero `b` enters the numerator as a term that does not vanish
-    /// with `‖δ‖`. The trust region then shrinks the step without shrinking the
-    /// disagreement, `ρ` stops approaching 1, and every attempt is refused on the
-    /// objective while the model and the likelihood accept it — the
-    /// `rejects[model,likelihood,objective,feasibility] = [0,0,2,0]` signature at
-    /// radius `1e-12` this issue is filed on.
-    ///
-    /// The bar is `1e-13` relative, which is a statement about ONE function
-    /// evaluated twice, not about two approximations of one integral: `b` is
-    /// what the trust region must not see, and the objective's own resolution
-    /// witness works at `|F|·ε`.
-    #[test]
-    fn latent_survival_family_has_one_log_likelihood_2714() {
-        let family = full_loading_learned_sigma_family();
-        let specs = latent_test_specs(
-            family.event_target.len(),
-            &[("time", 2), ("mean", 2), ("log_sigma", 1)],
-        );
-        let slices = family.joint_slices();
-        let sigma_idx = slices
-            .log_sigma
-            .as_ref()
-            .expect("learned scale exposes a log_sigma block")
-            .start;
+    let binary = latent_binary_alo_row_geometry(LatentBinaryAloRowInput {
+        quadrature: &quadrature,
+        hazard_loading: HazardLoading::Full,
+        event: 1,
+        prior_weight: 0.8,
+        entry_at_origin: false,
+        q_entry: -0.6,
+        q_exit: 0.3,
+        mu: -0.2,
+        sigma: 0.0,
+        unloaded_mass_entry: 0.0,
+        unloaded_mass_exit: 0.0,
+    })
+    .expect("a row with an event");
+    let loss = |[q_entry, q_exit, mu]: [Order2<3>; 3]| {
+        let survival = q_entry.add(&mu).exp().sub(&q_exit.add(&mu).exp()).exp();
+        Order2::constant(1.0).sub(&survival).ln().scale(-0.8)
+    };
+    check_leverage_row(&binary, loss, [4e-12, 6e-12]);
+}
 
-        // A β sweep rather than one point: the disagreement this gate exists for
-        // is state-dependent by construction (each term list is summed in the basis
-        // with the smaller measured error), so a single β can sit on either side of
-        // that choice and say nothing about the other.
-        let base = array![-0.60, 0.85, -0.25, 0.40, 0.0_f64];
-        let mut worst_accept_vs_gradient = 0.0_f64;
-        let mut worst_accept_vs_working_sets = 0.0_f64;
-        let mut worst_at = (0.0_f64, 0.0_f64);
-        let mut evaluated = 0usize;
-        for log_sigma in [-2.5_f64, -1.5, -0.7, 0.0, 0.7, 1.5, 2.5] {
-            for time_shift in [-0.8_f64, -0.3, 0.0, 0.35, 0.9] {
-                let mut beta = base.clone();
-                beta[0] += time_shift;
-                beta[sigma_idx] = log_sigma;
-                let states = latent_survival_states_from_joint_beta(&family, &beta);
-                let (accept_test, gradient_source, working_sets) =
-                    latent_survival_three_log_likelihoods(&family, &specs, &states);
-                let scale = accept_test
-                    .abs()
-                    .max(gradient_source.abs())
-                    .max(working_sets.abs())
-                    .max(1.0);
-                let gap_gradient = (accept_test - gradient_source).abs() / scale;
-                let gap_working = (accept_test - working_sets).abs() / scale;
-                if gap_gradient > worst_accept_vs_gradient {
-                    worst_accept_vs_gradient = gap_gradient;
-                    worst_at = (log_sigma, time_shift);
-                }
-                worst_accept_vs_working_sets = worst_accept_vs_working_sets.max(gap_working);
-                evaluated += 1;
-            }
+#[test]
+fn a_row_without_weight_is_never_read() {
+    fn unread(states: &mut [ParameterBlockState], rows: usize) {
+        for (part, value) in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY].into_iter().enumerate() {
+            states[0].eta[part * rows + 1] = value;
         }
-        eprintln!(
-            "[2714] one-log-likelihood: {evaluated} states; worst |accept − gradient|/scale = \
-             {worst_accept_vs_gradient:.6e} at (log_sigma, time_shift) = {worst_at:?}; \
-             worst |accept − evaluate|/scale = {worst_accept_vs_working_sets:.6e}"
-        );
-        assert!(
-            worst_accept_vs_gradient <= 1e-13,
-            "#2714: the log-likelihood the accept test evaluates at the trial β and the one the \
-             base-point objective is built from disagree by {worst_accept_vs_gradient:.6e} \
-             relative at (log_sigma, time_shift) = {worst_at:?}. That gap enters \
-             `actual_reduction` as a term independent of ‖δ‖, so no trust radius can make ρ \
-             approach 1 and every step is refused on the objective."
-        );
-        assert!(
-            worst_accept_vs_working_sets <= 1e-13,
-            "#2714: `log_likelihood_only` and `evaluate` disagree by \
-             {worst_accept_vs_working_sets:.6e} relative"
-        );
+        states[1].eta[1] = f64::NAN;
     }
+    let mut survival =
+        LatentSurvivalFamily { weights: array![1.0, 0.0, 0.9], ..three_rows() };
+    let mut states = states_at(&survival, &three_rows_at());
+    let want = survival.evaluate_exact_newton_joint_dense(&states).expect("sound rows");
+    survival.event_target[1] = 17;
+    survival.unloaded_mass_entry[1] = f64::NAN;
+    survival.unloaded_mass_exit[1] = f64::NEG_INFINITY;
+    survival.unloaded_mass_right[1] = -1.0;
+    survival.unloaded_hazard_exit[1] = f64::NAN;
+    survival.time_offset_right[1] = f64::NAN;
+    unread(&mut states, 3);
+    let found = survival.evaluate_exact_newton_joint_dense(&states).expect("the row has no weight");
+    assert_eq!(found, want);
 
-    /// #2714: the joint gradient must differentiate the objective the accept test
-    /// evaluates, in every coordinate and from a small frailty to a large one.
-    ///
-    /// The step is `ε^{1/3}(1+|β_j|)` — the central-difference optimum for a
-    /// value known to `ε` — and the bar `64·ε^{2/3}(1+|analytic|)` is that
-    /// optimum's own error with slack for the `f'''` factor. A gradient that
-    /// belongs to a DIFFERENT function than the one differenced fails this by
-    /// orders, not by the slack.
-    #[test]
-    fn latent_survival_joint_gradient_differentiates_the_accept_objective_2714() {
-        let family = full_loading_learned_sigma_family();
-        let specs = latent_test_specs(
-            family.event_target.len(),
-            &[("time", 2), ("mean", 2), ("log_sigma", 1)],
-        );
-        let slices = family.joint_slices();
-        let sigma_idx = slices
-            .log_sigma
-            .as_ref()
-            .expect("learned scale exposes a log_sigma block")
-            .start;
-        let base = array![-0.60, 0.85, -0.25, 0.40, 0.0_f64];
+    let mut binary = binary_rows(three_rows(), array![1, 0, 1], 0.35);
+    binary.weights[1] = 0.0;
+    let mut states = states_at(&binary, &array![0.15, 0.25, 0.1, -0.15]);
+    let want = binary.evaluate_exact_newton_joint_dense(&states).expect("sound rows");
+    binary.event_target[1] = 17;
+    binary.unloaded_mass_entry[1] = f64::NAN;
+    binary.unloaded_mass_exit[1] = f64::NEG_INFINITY;
+    unread(&mut states, 3);
+    let found = binary.evaluate_exact_newton_joint_dense(&states).expect("the row has no weight");
+    assert_eq!(found, want);
+}
 
-        let mut worst_ratio = 0.0_f64;
-        let mut worst_report = String::new();
-        for log_sigma in [-2.0_f64, -0.7, 0.0, 0.9, 2.0] {
-            let mut beta = base.clone();
-            beta[sigma_idx] = log_sigma;
-            let states = latent_survival_states_from_joint_beta(&family, &beta);
-            let analytic = family
-                .exact_newton_joint_gradient_evaluation(&states, &specs)
-                .expect("joint gradient evaluation")
-                .expect("latent survival exposes a joint gradient evaluation")
-                .gradient;
-            for j in 0..beta.len() {
-                let h = f64::EPSILON.cbrt() * (1.0 + beta[j].abs());
-                let mut beta_plus = beta.clone();
-                beta_plus[j] += h;
-                let mut beta_minus = beta.clone();
-                beta_minus[j] -= h;
-                let ll_plus = family
-                    .log_likelihood_only(&latent_survival_states_from_joint_beta(
-                        &family, &beta_plus,
-                    ))
-                    .expect("accept-test log-likelihood at +h");
-                let ll_minus = family
-                    .log_likelihood_only(&latent_survival_states_from_joint_beta(
-                        &family,
-                        &beta_minus,
-                    ))
-                    .expect("accept-test log-likelihood at −h");
-                let fd = (ll_plus - ll_minus) / (2.0 * h);
-                let bound =
-                    64.0 * f64::EPSILON.powf(2.0 / 3.0) * (1.0 + analytic[j].abs()).max(1.0);
-                let ratio = (analytic[j] - fd).abs() / bound;
-                if ratio > worst_ratio {
-                    worst_ratio = ratio;
-                    worst_report = format!(
-                        "coordinate {j} at log_sigma={log_sigma}: analytic={:.12e}, \
-                         central difference of log_likelihood_only={fd:.12e}, \
-                         |gap|={:.6e}, bound={bound:.6e}",
-                        analytic[j],
-                        (analytic[j] - fd).abs()
-                    );
-                }
-            }
-        }
-        eprintln!("[2714] gradient-vs-accept-objective: worst gap/bound = {worst_ratio:.6e}");
-        assert!(
-            worst_ratio <= 1.0,
-            "#2714: the joint gradient is not the derivative of the objective the accept test \
-             evaluates — {worst_report} (gap/bound = {worst_ratio:.6e}). rhs·δ and \
-             actual_reduction then measure two different functions and ρ cannot approach 1."
-        );
+fn time_block(design: Array2<f64>) -> TimeBlockInput {
+    let none = Array1::<f64>::zeros(design.nrows());
+    TimeBlockInput {
+        design_entry: dense(design.clone()),
+        design_exit: dense(design.clone()),
+        design_derivative_exit: dense(design),
+        offset_entry: none.clone(),
+        offset_exit: none.clone(),
+        derivative_offset_exit: none,
+        penalties: Vec::new(),
+        nullspace_dims: Vec::new(),
+        initial_log_lambdas: None,
+        initial_beta: None,
     }
+}
+
+/// A fit reads no answer of a row without weight, and a weight that is no number is refused before
+/// any answer is read.
+#[test]
+fn the_answers_of_a_row_without_weight_are_not_validated() {
+    let data = Array2::<f64>::zeros((2, 1));
+    let frailty = FrailtySpec::HazardMultiplier {
+        scale: FrailtyScale::Fixed { sigma: 0.3 },
+        loading: HazardLoading::LoadedVsUnloaded,
+    };
+    let baseline_config = SurvivalBaselineConfig {
+        target: SurvivalBaselineTarget::Weibull,
+        scale: Some(1.0),
+        shape: Some(1.0),
+        rate: None,
+        makeham: None,
+    };
+    let meanspec = TermCollectionSpec {
+        linear_terms: Vec::new(),
+        random_effect_terms: Vec::new(),
+        smooth_terms: Vec::new(),
+        level: Default::default(),
+    };
+    // The first row has no weight and no sound answer.
+    let binary = LatentBinaryTermSpec {
+        age_entry: array![f64::NAN, 0.0],
+        age_exit: array![f64::NEG_INFINITY, 1.0],
+        event_target: array![19, 1],
+        weights: array![0.0, 1.0],
+        derivative_guard: 0.0,
+        time_block: time_block(array![[0.1], [0.1]]),
+        unloaded_mass_entry: array![f64::NAN, 0.01],
+        unloaded_mass_exit: array![-1.0, 0.05],
+        meanspec: meanspec.clone(),
+        mean_offset: Array1::zeros(2),
+        baseline_config: baseline_config.clone(),
+    };
+    validate_latent_binary_inputs(data.view(), &binary, &frailty).expect("a yes-or-no fit");
+    let mut survival = LatentSurvivalTermSpec {
+        age_entry: binary.age_entry.clone(),
+        age_exit: binary.age_exit.clone(),
+        event_target: binary.event_target.clone(),
+        weights: binary.weights.clone(),
+        derivative_guard: 0.0,
+        time_block: time_block(array![[0.1], [0.1]]),
+        time_design_right: None,
+        time_offset_right: None,
+        age_right: None,
+        unloaded_mass_entry: binary.unloaded_mass_entry.clone(),
+        unloaded_mass_exit: binary.unloaded_mass_exit.clone(),
+        unloaded_mass_right: Array1::zeros(0),
+        unloaded_hazard_exit: array![f64::INFINITY, 0.02],
+        meanspec,
+        mean_offset: Array1::zeros(2),
+        baseline_config,
+    };
+    validate_latent_survival_inputs(data.view(), &survival, &frailty).expect("a survival fit");
+
+    survival.weights = array![1.0, f64::NAN];
+    let error = validate_latent_survival_inputs(data.view(), &survival, &frailty)
+        .expect_err("a weight that is no number");
+    assert!(error.to_string().contains("latent-survival row 2 has invalid weight"), "{error}");
+}
+
+/// The penalty on the bends of the baseline leaves its level free, and with intervals only the data
+/// may not hold it. The fit adds a penalty on what the first one leaves free, as large as the mean
+/// square of the functions there.
+#[test]
+fn the_free_direction_of_a_latent_baseline_is_penalized() {
+    let powers = |shift: f64| {
+        Array2::from_shape_fn((12, 4), |(row, power)| {
+            (shift + row as f64 / 11.0).powi(power as i32)
+        })
+    };
+    let (entry, exit) = (powers(0.0), powers(0.3));
+    let differences = Array2::from_shape_fn((3, 4), |(row, column)| {
+        if column == row + 1 { 1.0 } else if column == row { -1.0 } else { 0.0 }
+    });
+    let penalty = differences.t().dot(&differences);
+    let mut block = TimeBlockInput {
+        design_entry: dense(entry.clone()),
+        penalties: vec![penalty.clone()],
+        nullspace_dims: vec![1],
+        initial_log_lambdas: Some(array![0.5]),
+        ..time_block(exit.clone())
+    };
+    assert!(install_latent_time_nullspace_shrinkage_penalty(&mut block).expect("a second penalty"));
+    assert_eq!(block.penalties.len(), 2);
+    assert_eq!(block.nullspace_dims, [1, 0]);
+    assert_eq!(block.initial_log_lambdas.expect("starts").len(), 2);
+
+    let free = Array1::from_elem(4, 0.5);
+    assert!(free.dot(&penalty.dot(&free)) < 1e-9, "the first penalty leaves the level free");
+    let square = |design: &Array2<f64>| design.dot(&free).mapv(|value| value * value).sum();
+    let mean_square = (square(&entry) + square(&exit)) / 24.0;
+    let found = free.dot(&block.penalties[1].dot(&free));
+    assert!(
+        (found - mean_square).abs() < 1e-6 * mean_square.max(1.0),
+        "{found} for a mean square of {mean_square}"
+    );
+}
+
+/// The moments of a row with a large mass, whose cumulant is a small rest of large terms. In exact
+/// arithmetic over these doubles it rounds to the value below. Sums in doubles were off in the
+/// ninth digit.
+#[test]
+fn a_cumulant_that_cancels_is_rounded_once_2597() {
+    let log_abs = [
+        0.0,
+        3.401906354177129,
+        5.202067255568281,
+        8.594448894699298,
+        2.6768393081078585,
+        6.071040407753003,
+        7.870357096670745,
+        11.25488513810204,
+        3.185899672908363,
+        6.579844920691869,
+        8.379473650793713,
+        11.763744180619511,
+        5.854469159372471,
+        9.24057751754387,
+        11.039349558929501,
+        14.415629263653415,
+    ];
+    let negative = [1, 3, 5, 7, 8, 10, 12, 14];
+    let moments: [LatentSignedLog; 16] = std::array::from_fn(|index| LatentSignedLog {
+        log_abs: log_abs[index],
+        sign: if negative.contains(&index) { -1.0 } else { 1.0 },
+    });
+    let cumulants = latent_certified_cumulants(moments, 0b1111, "a cumulant that cancels")
+        .expect("one double is nearest");
+    assert_eq!(cumulants[0b1111].value, -1.118477179328992);
+}
+
+/// The cumulant `m₁₂ − m₁m₂` from the logs of the moments.
+fn second_cumulant(joint: f64, single: f64) -> Result<f64, LatentSurvivalError> {
+    let moment = |log_abs: f64| LatentSignedLog { log_abs, sign: 1.0 };
+    let mut moments = [LatentSignedLog::ZERO; 16];
+    moments[0] = LatentSignedLog::ONE;
+    moments[0b01] = moment(single);
+    moments[0b10] = moment(single);
+    moments[0b11] = moment(joint);
+    latent_certified_cumulants(moments, 0b11, "a second cumulant").map(|found| found[0b11].value)
+}
+
+/// A product below `2⁻⁹⁷⁰` has a rounding error that no double holds. Beside a term of one it
+/// cannot change the rounded sum, and five of the seven starts of one fit were refused for it.
+/// Beside a term whose own half unit is as small as that error it can, and the sum stays refused.
+#[test]
+fn a_product_too_small_for_doubles_is_refused_only_where_it_counts_2714() {
+    let single: f64 = -350.0;
+    assert!(single.exp().is_normal() && single.exp().powi(2) < 2.0_f64.powi(-970));
+    assert_eq!(second_cumulant(0.0, single).expect("one, and nothing beside it"), 1.0);
+
+    let joint: f64 = -707.4;
+    let half_unit = 0.5 * (joint.exp().next_up() - joint.exp());
+    assert!(joint.exp().is_normal() && half_unit == 2.0_f64.powi(-1074));
+    let error = second_cumulant(joint, -370.0).expect_err("either neighbour could be nearest");
+    assert!(matches!(error, LatentSurvivalError::DerivativeAccuracyUnresolved { .. }), "{error}");
+}

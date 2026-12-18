@@ -6,9 +6,10 @@
 use crate::errors::{
     category_error, detach_typed_py_result, py_value_error, saved_document_error_to_pyerr,
 };
+use crate::table::PyEncodedTable;
 use gam::families::custom_family::BlockwiseFitOptions;
 use gam::event_history::{
-    CovariateCells, CovariateSegment, CovariateValue, EventHistoryCohort, EventHistoryError,
+    CovariateSegment, CovariateValue, EventHistoryCohort, EventHistoryError,
     EventHistoryFit, EventHistoryPredictor, ForecastRequest, FutureSegment, MarkKind,
     PopulationForecastRequest, ReferenceStrata, SubjectHistory, code_covariate_value,
     fit_event_history_formulas, mark_index_of, pit_uniform_distance, resolve_mark_vocabulary,
@@ -570,12 +571,11 @@ impl PyEventHistoryPredictor {
 
 /// Fit an event-history model from flat arrays.
 #[pyfunction]
-#[pyo3(signature = (declared_marks, covariate_names, covariate_columns, subject_ids, entry, exit, event_subject, event_time, event_marks, event_values, segment_subject, segment_start, segment_row, formulas, reference_rows, reference_stratum))]
+#[pyo3(signature = (declared_marks, covariates, subject_ids, entry, exit, event_subject, event_time, event_marks, event_values, segment_subject, segment_start, segment_row, formulas, reference_rows, reference_stratum))]
 fn fit_event_history(
     py: Python<'_>,
     declared_marks: Option<Vec<(String, String)>>,
-    covariate_names: Vec<String>,
-    covariate_columns: Vec<Bound<'_, PyAny>>,
+    covariates: Option<PyRef<'_, PyEncodedTable>>,
     subject_ids: Vec<String>,
     entry: Vec<f64>,
     exit: Vec<f64>,
@@ -621,40 +621,17 @@ fn fit_event_history(
     let event_mark_labels: Vec<&str> = event_marks.iter().map(String::as_str).collect();
     let (mark_names, mark_kinds, event_mark) = resolve_mark_vocabulary(declared, &event_mark_labels)
         .map_err(event_error_to_pyerr)?;
-    if covariate_columns.len() != covariate_names.len() {
-        return Err(py_value_error(format!(
-            "{} covariate columns for {} covariate names",
-            covariate_columns.len(),
-            covariate_names.len()
-        )));
-    }
-    // A column of labels is categorical; any other column is continuous. The
-    // shared cohort encoder codes both, as the CLI's does.
-    let mut encoded = Vec::with_capacity(covariate_columns.len());
-    for column in &covariate_columns {
-        let cells = match column.extract::<Vec<String>>() {
-            Ok(labels) => CovariateCells::Labels(labels),
-            Err(_) => CovariateCells::Numbers(column.extract::<Vec<f64>>()?),
-        };
-        encoded.push(cells.encode());
-    }
-    let rows = segment_row.iter().copied().max().map_or(0, |row| row + 1);
-    let rows = encoded.first().map_or(rows, |(codes, _)| codes.len());
-    let mut covariates = Array2::<f64>::zeros((rows, encoded.len()));
-    let mut covariate_levels = Vec::with_capacity(encoded.len());
-    for (j, (codes, levels)) in encoded.into_iter().enumerate() {
-        if codes.len() != rows {
-            return Err(py_value_error(format!(
-                "covariate {:?} has {} values for {rows} rows",
-                covariate_names[j],
-                codes.len()
-            )));
+    let (covariate_names, covariate_levels, covariates) = match covariates {
+        Some(table) => {
+            let table = &table.dataset;
+            let levels = table.schema.columns.iter().map(|column| column.levels.clone()).collect();
+            (table.headers.clone(), levels, table.values.clone())
         }
-        for (i, code) in codes.into_iter().enumerate() {
-            covariates[[i, j]] = code;
+        None => {
+            let rows = segment_row.iter().copied().max().map_or(0, |row| row + 1);
+            (Vec::new(), Vec::new(), Array2::zeros((rows, 0)))
         }
-        covariate_levels.push(levels);
-    }
+    };
     let mut subjects: Vec<SubjectHistory> = subject_ids
         .iter()
         .zip(entry.iter().zip(exit.iter()))

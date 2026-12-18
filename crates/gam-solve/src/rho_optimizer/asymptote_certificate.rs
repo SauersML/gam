@@ -482,323 +482,167 @@ pub(crate) fn assess_coordinate(
 #[cfg(test)]
 mod asymptote_certificate_tests {
     use super::*;
+    use AsymptoteSide::{Lower, Upper};
 
-    /// Relative rounding bound attached to the synthetic gradients below: the
-    /// size of a few dozen `f64` roundings, far below any tail structure.
-    const SYNTHETIC_REL_BAND: f64 = 1.0e-12;
-
-    /// A pure lower-rail exponential tail with a KNOWN pencil constant `c`:
-    /// `ρ_k = ρ0 − k·dρ` (running toward −∞), `grad_k = c·e^{ρ_k}`, and
-    /// coefficient moves `‖Δβ‖_k = a·e^{ρ_k}` (decaying with the tail's own
-    /// ratio `q = e^{−dρ}`).
-    fn lower_tail_window(c: f64, a: f64, rho0: f64, drho: f64, n: usize) -> AsymptoteWindow {
-        let mut w = AsymptoteWindow::with_capacity(n);
-        for k in 0..n {
-            let rho = rho0 - (k as f64) * drho;
-            let grad = c * rho.exp();
-            w.push(AsymptoteSample {
+    /// Slopes at each `rho` on the way to `side` of a tail with the constant `constant(rho)`, each
+    /// known to one part in 1e12. The coefficients settle with it.
+    fn window(
+        side: AsymptoteSide,
+        rhos: &[f64],
+        constant: impl Fn(f64) -> f64,
+    ) -> AsymptoteWindow {
+        let mut window = AsymptoteWindow::with_capacity(rhos.len());
+        for &rho in rhos {
+            let (left, sign) = match side {
+                Upper => ((-rho).exp(), -1.0),
+                Lower => (rho.exp(), 1.0),
+            };
+            let grad = sign * constant(rho) * left;
+            window.push(AsymptoteSample {
                 rho,
                 grad,
-                grad_band: grad.abs() * SYNTHETIC_REL_BAND,
-                coef_step_norm: a * rho.exp(),
+                grad_band: 1.0e-12 * grad.abs(),
+                coef_step_norm: 1.0e-3 * left,
             });
         }
-        w
+        window
     }
 
-    /// `ĉ = e^{−ρ}·grad` is recovered on a pure lower tail, and the certified
-    /// value gap is the tail integral `|grad|` widened only by the settlement
-    /// radius.
+    /// The verdict at the last slope of `window`.
+    fn verdict(window: &AsymptoteWindow, side: AsymptoteSide, resolves: f64) -> AsymptoteVerdict {
+        let last = window.latest().expect("a slope").rho;
+        assess_coordinate(window, side, last, resolves)
+    }
+
+    /// Three steps and more show the constant of a tail at either end. What is left of the
+    /// criterion is the last slope, and what is left of the coefficients' way the sum of a
+    /// geometric series.
     #[test]
-    fn lower_tail_recovers_constant_and_value_gap() {
-        let c = 6723.0;
-        let window = lower_tail_window(c, 1.0e-3, -7.0, 0.5, 8);
-        let latest = *window.latest().unwrap();
-        match assess_coordinate(&window, AsymptoteSide::Lower, latest.rho, 1.0) {
-            AsymptoteVerdict::CertifiedAtAsymptote {
-                side,
+    fn a_tail_shows_its_constant_and_what_is_left() {
+        for (side, start, step, constant) in [(Lower, -7.0, -0.5, 6723.0), (Upper, 8.0, 0.5, 42.0)]
+        {
+            let rhos: Vec<f64> = (0..8).map(|k| start + step * f64::from(k)).collect();
+            let window = window(side, &rhos, |_| constant);
+            let last = *window.latest().expect("a slope");
+            let AsymptoteVerdict::CertifiedAtAsymptote {
+                side: at,
                 tail_constant,
                 extrapolation_radius,
                 gradient_band,
                 value_gap,
-                ..
-            } => {
-                assert_eq!(side, AsymptoteSide::Lower);
-                assert!(
-                    (tail_constant - c).abs() / c < 1.0e-9,
-                    "recovered ĉ={tail_constant} should equal c={c}"
-                );
-                assert!((tail_constant - c).abs() <= extrapolation_radius);
-                assert_eq!(gradient_band, latest.grad_band);
-                let g = latest.grad.abs();
-                assert!(
-                    value_gap >= g && value_gap <= g * (1.0 + 1.0e-9),
-                    "value gap {value_gap} must bound the tail integral |grad|={g} tightly"
-                );
-            }
-            other => panic!("expected CertifiedAtAsymptote on a pure tail, got {other:?}"),
-        }
-    }
-
-    /// The value gap decides certify versus keep-stepping: the same settled
-    /// tail certifies against a resolution above its gap and stays
-    /// `OnTailNotYetEquivalent` (not demoted to `NoAsymptote`) below it. The
-    /// estimand travel bound is the geometric tail sum of the observed moves.
-    #[test]
-    fn value_gap_gate_decides_certify_vs_on_tail() {
-        let window = lower_tail_window(6723.0, 1.0e-3, -7.0, 0.5, 8);
-        let latest = *window.latest().unwrap();
-        let gap = match assess_coordinate(&window, AsymptoteSide::Lower, latest.rho, f64::MAX) {
-            AsymptoteVerdict::CertifiedAtAsymptote { value_gap, .. } => value_gap,
-            other => panic!("expected Certified under an unbounded resolution, got {other:?}"),
-        };
-        let q = (-0.5_f64).exp();
-        let expected_travel = latest.coef_step_norm * q / (1.0 - q);
-
-        match assess_coordinate(&window, AsymptoteSide::Lower, latest.rho, 2.0 * gap) {
-            AsymptoteVerdict::CertifiedAtAsymptote {
                 estimand_travel_bound,
-                ..
-            } => {
-                assert!(
-                    (estimand_travel_bound - expected_travel).abs() <= 1.0e-9 * expected_travel,
-                    "travel bound {estimand_travel_bound} should match the geometric tail sum \
-                     {expected_travel}"
-                );
-            }
-            other => panic!("expected Certified with resolution above the gap, got {other:?}"),
-        }
-
-        match assess_coordinate(&window, AsymptoteSide::Lower, latest.rho, 0.5 * gap) {
-            AsymptoteVerdict::OnTailNotYetEquivalent {
-                side,
-                value_gap,
-                value_gap_tol,
-                ..
-            } => {
-                assert_eq!(side, AsymptoteSide::Lower);
-                assert_eq!(value_gap, gap);
-                assert!(value_gap > value_gap_tol);
-            }
-            other => panic!("expected OnTailNotYetEquivalent below the gap, got {other:?}"),
+            } = verdict(&window, side, 1.0)
+            else {
+                panic!("an exact tail at {side:?} is one");
+            };
+            assert_eq!((at, gradient_band), (side, last.grad_band));
+            assert!((tail_constant / constant - 1.0).abs() < 1.0e-9, "{tail_constant}");
+            assert!((tail_constant - constant).abs() <= extrapolation_radius);
+            let slope = last.grad.abs();
+            assert!((slope..=slope * (1.0 + 1.0e-9)).contains(&value_gap), "{value_gap}, {slope}");
+            let shrinks = (-0.5_f64).exp();
+            let travel = last.coef_step_norm * shrinks / (1.0 - shrinks);
+            assert!((estimand_travel_bound / travel - 1.0).abs() < 1.0e-9);
         }
     }
 
-    /// An upper-rail pure tail is certified on the `Upper` side: the sign
-    /// convention `ĉ = −e^{+ρ}·grad` recovers a positive constant.
+    /// A tail is an optimum once what is left is less than the criterion resolves, and stays a tail
+    /// before that. In other units of the criterion everything is the same.
     #[test]
-    fn upper_tail_side_and_constant() {
-        let c = 42.0;
-        let mut w = AsymptoteWindow::with_capacity(6);
-        for k in 0..6 {
-            let rho = 8.0 + (k as f64) * 0.5;
-            let grad = -c * (-rho).exp();
-            w.push(AsymptoteSample {
-                rho,
-                grad,
-                grad_band: grad.abs() * SYNTHETIC_REL_BAND,
-                coef_step_norm: 1.0e-4 * (-rho).exp(),
-            });
+    fn a_tail_ends_where_the_criterion_resolves_no_more() {
+        let rhos = [-7.0, -7.5, -8.0, -8.5];
+        for unit in [1.0, 1.0e-9, 1.0e6] {
+            let window = window(Lower, &rhos, |_| unit * 6723.0);
+            let left = unit * 6723.0 * (-8.5_f64).exp();
+            let constant = match verdict(&window, Lower, 2.0 * left) {
+                AsymptoteVerdict::CertifiedAtAsymptote { tail_constant, .. } => tail_constant,
+                other => panic!("{unit}: {other:?}"),
+            };
+            assert!((constant / unit / 6723.0 - 1.0).abs() < 1.0e-12, "{unit}: {constant}");
+            match verdict(&window, Lower, 0.5 * left) {
+                AsymptoteVerdict::OnTailNotYetEquivalent { side, tail_constant, .. } => {
+                    assert_eq!((side, tail_constant), (Lower, constant));
+                }
+                other => panic!("{unit}: {other:?}"),
+            }
         }
-        let rho_hat = w.latest().unwrap().rho;
-        match assess_coordinate(&w, AsymptoteSide::Upper, rho_hat, 1.0) {
+    }
+
+    #[test]
+    fn what_shows_no_tail_says_why() {
+        let drifts = window(Lower, &[-9.0, -9.5, -10.0, -10.5], |rho| match rho {
+            -9.0 => 6723.0,
+            -9.5 => 6731.0,
+            -10.0 => 9111.0,
+            _ => 4200.0,
+        });
+        let few = window(Lower, &[-7.0, -7.5], |_| 6723.0);
+        // A slope smaller than its error has no sign.
+        let mut unknown = AsymptoteWindow::new();
+        for rho in [1.0, 1.1, 1.2, 1.3] {
+            let (grad, grad_band, coef_step_norm) = (1.0e-12, 1.0e-10, 1.0e-9);
+            unknown.push(AsymptoteSample { rho, grad, grad_band, coef_step_norm });
+        }
+        for (window, why) in
+            [(drifts, "settling"), (few, "too few samples"), (unknown, "rounding band")]
+        {
+            match verdict(&window, Lower, f64::MAX) {
+                AsymptoteVerdict::NoAsymptote { reason } => {
+                    assert!(reason.contains(why), "{why}: {reason}");
+                }
+                other => panic!("{why}: {other:?}"),
+            }
+        }
+    }
+
+    /// Slopes of a real fit from differences of its criterion, right to one part in 2,000. From 14
+    /// to 24 they show the constant 6723. From 28 on they are noise.
+    #[test]
+    fn a_measured_tail_is_told_from_noise() {
+        let measured = |slopes: &[(f64, f64, f64)]| {
+            let mut window = AsymptoteWindow::with_capacity(slopes.len());
+            for &(rho, grad, coef_step_norm) in slopes {
+                let grad_band = 5.0e-4 * grad.abs();
+                window.push(AsymptoteSample { rho, grad, grad_band, coef_step_norm });
+            }
+            verdict(&window, Upper, 1.0)
+        };
+        match measured(&[
+            (14.0, -5.589576e-3, 6.196e-5),
+            (16.0, -7.565987e-4, 8.398e-6),
+            (18.0, -1.023966e-4, 1.137e-6),
+            (20.0, -1.385843e-5, 1.539e-7),
+            (22.0, -1.874980e-6, 2.082e-8),
+            (24.0, -2.538059e-7, 2.818e-9),
+        ]) {
             AsymptoteVerdict::CertifiedAtAsymptote {
-                side,
-                tail_constant,
-                ..
-            } => {
-                assert_eq!(side, AsymptoteSide::Upper);
-                assert!((tail_constant - c).abs() / c < 1.0e-9);
-            }
-            other => panic!("expected Certified Upper tail, got {other:?}"),
-        }
-    }
-
-    /// A pencil constant whose steps GROW toward the rail (the noise-dominated
-    /// band beside a rail, or a curved region) is not a settled tail.
-    #[test]
-    fn drifting_constant_is_rejected_as_not_settling() {
-        let rhos = [-9.0_f64, -9.5, -10.0, -10.5];
-        let cs = [6723.0_f64, 6731.0, 9111.0, 4200.0];
-        let mut w = AsymptoteWindow::with_capacity(4);
-        for (&rho, &c) in rhos.iter().zip(cs.iter()) {
-            let grad = c * rho.exp();
-            w.push(AsymptoteSample {
-                rho,
-                grad,
-                grad_band: grad.abs() * SYNTHETIC_REL_BAND,
-                coef_step_norm: 1.0e-3 * rho.exp(),
-            });
-        }
-        match assess_coordinate(&w, AsymptoteSide::Lower, -10.5, f64::MAX) {
-            AsymptoteVerdict::NoAsymptote { reason } => {
-                assert!(reason.contains("settling"), "should reject as unsettled: {reason}");
-            }
-            other => panic!("drifting ĉ must not certify, got {other:?}"),
-        }
-    }
-
-    /// A gradient inside its own rounding band carries no sign, so it cannot
-    /// witness a tail, whatever its absolute size.
-    #[test]
-    fn gradient_inside_its_band_is_not_an_asymptote() {
-        let mut w = AsymptoteWindow::new();
-        for k in 0..4 {
-            w.push(AsymptoteSample {
-                rho: 1.0 + k as f64 * 0.1,
-                grad: 1.0e-12,
-                grad_band: 1.0e-10,
-                coef_step_norm: 1.0e-9,
-            });
-        }
-        match assess_coordinate(&w, AsymptoteSide::Lower, 1.3, f64::MAX) {
-            AsymptoteVerdict::NoAsymptote { reason } => {
-                assert!(reason.contains("rounding band"), "{reason}");
-            }
-            other => panic!("an unresolved gradient must not be an asymptote, got {other:?}"),
-        }
-    }
-
-    /// The exp4_rail.py tail, fed as verified `(ρ, ∂V/∂ρ)` literals whose
-    /// finite-difference gradients are resolved to `5·10⁻⁴` relative:
-    ///
-    /// * on the confirmed rows `ρ ∈ {14,…,24}` the pencil constant settles at
-    ///   `≈ 6723` and the certificate holds with the limit inside its radius;
-    /// * on the noise floor `ρ ∈ {28,30,32}` (`ĉ ≈ 6577, 9112, −11221`) the
-    ///   certificate refuses.
-    #[test]
-    fn exp4_verified_tail_certifies_and_noise_floor_refuses() {
-        const FD_REL_BAND: f64 = 5.0e-4;
-        let confirmed: [(f64, f64); 6] = [
-            (14.0, -5.589576e-03),
-            (16.0, -7.565987e-04),
-            (18.0, -1.023966e-04),
-            (20.0, -1.385843e-05),
-            (22.0, -1.874980e-06),
-            (24.0, -2.538059e-07),
-        ];
-        let coef = [6.196e-05, 8.398e-06, 1.137e-06, 1.539e-07, 2.082e-08, 2.818e-09];
-        let mut tail = AsymptoteWindow::with_capacity(confirmed.len());
-        for (&(rho, grad), &step) in confirmed.iter().zip(coef.iter()) {
-            tail.push(AsymptoteSample {
-                rho,
-                grad,
-                grad_band: grad.abs() * FD_REL_BAND,
-                coef_step_norm: step,
-            });
-        }
-        match assess_coordinate(&tail, AsymptoteSide::Upper, 24.0, 1.0) {
-            AsymptoteVerdict::CertifiedAtAsymptote {
-                side,
+                side: Upper,
                 tail_constant,
                 extrapolation_radius,
                 ..
-            } => {
-                assert_eq!(side, AsymptoteSide::Upper);
-                assert!(
-                    (tail_constant - 6723.0).abs() <= extrapolation_radius,
-                    "exp4 pencil constant 6723 must lie within {tail_constant} ± \
-                     {extrapolation_radius}"
-                );
-            }
-            other => panic!("exp4 confirmed-tail rows must certify, got {other:?}"),
+            } => assert!(
+                (tail_constant - 6723.0).abs() <= extrapolation_radius,
+                "{tail_constant} ± {extrapolation_radius}"
+            ),
+            other => panic!("{other:?}"),
         }
-
-        let noise: [(f64, f64); 3] = [
-            (28.0, -4.547474e-09),
-            (30.0, -8.526513e-10),
-            (32.0, 1.421085e-10),
-        ];
-        let mut floor = AsymptoteWindow::with_capacity(noise.len());
-        for &(rho, grad) in noise.iter() {
-            floor.push(AsymptoteSample {
-                rho,
-                grad,
-                grad_band: grad.abs() * FD_REL_BAND,
-                coef_step_norm: 1.0e-11,
-            });
-        }
-        match assess_coordinate(&floor, AsymptoteSide::Upper, 32.0, f64::MAX) {
-            AsymptoteVerdict::NoAsymptote { .. } => {}
-            other => panic!("the FD noise floor must NOT certify as a tail, got {other:?}"),
-        }
+        let noise = measured(&[
+            (28.0, -4.547474e-9, 1.0e-11),
+            (30.0, -8.526513e-10, 1.0e-11),
+            (32.0, 1.421085e-10, 1.0e-11),
+        ]);
+        assert!(matches!(noise, AsymptoteVerdict::NoAsymptote { .. }), "{noise:?}");
     }
 
-    /// Too few samples never certify (a snapshot cannot confirm a tail).
+    /// The next term of a tail, `d exp(-rho)` beside the constant, is within the stated distance
+    /// from the limit, and that is no larger than it has to be.
     #[test]
-    fn too_few_samples_never_certify() {
-        let w = lower_tail_window(6723.0, 1.0e-3, -7.0, 0.5, 2);
-        match assess_coordinate(&w, AsymptoteSide::Lower, -7.5, f64::MAX) {
-            AsymptoteVerdict::NoAsymptote { reason } => {
-                assert!(reason.contains("too few samples"), "{reason}");
-            }
-            other => panic!("two samples must not certify, got {other:?}"),
-        }
-    }
-
-    /// The verdict is invariant to the criterion's units: scaling every
-    /// gradient, its band and the criterion resolution by `s` scales the
-    /// constant, radius and gap by `s` and changes nothing else.
-    #[test]
-    fn verdict_is_invariant_to_criterion_scale() {
-        let base = lower_tail_window(6723.0, 1.0e-3, -7.0, 0.5, 8);
-        let rho_hat = base.latest().unwrap().rho;
-        let reference = assess_coordinate(&base, AsymptoteSide::Lower, rho_hat, f64::MAX);
-        let AsymptoteVerdict::CertifiedAtAsymptote {
-            tail_constant: c_ref,
-            value_gap: gap_ref,
-            ..
-        } = reference
-        else {
-            panic!("reference tail must certify, got {reference:?}");
-        };
-        for s in [1.0e-9, 1.0, 1.0e6] {
-            let mut scaled = AsymptoteWindow::with_capacity(8);
-            for sample in base.samples() {
-                scaled.push(AsymptoteSample {
-                    grad: sample.grad * s,
-                    grad_band: sample.grad_band * s,
-                    ..*sample
-                });
-            }
-            for (tol_factor, certifies) in [(2.0, true), (0.5, false)] {
-                let verdict =
-                    assess_coordinate(&scaled, AsymptoteSide::Lower, rho_hat, tol_factor * gap_ref * s);
-                match (verdict, certifies) {
-                    (AsymptoteVerdict::CertifiedAtAsymptote { tail_constant, .. }, true)
-                    | (AsymptoteVerdict::OnTailNotYetEquivalent { tail_constant, .. }, false) => {
-                        assert!(
-                            (tail_constant / s - c_ref).abs() <= 1.0e-12 * c_ref,
-                            "scale {s}: ĉ/s={} vs {c_ref}",
-                            tail_constant / s
-                        );
-                    }
-                    (other, _) => panic!("scale {s}, factor {tol_factor}: got {other:?}"),
-                }
-            }
-        }
-    }
-
-    /// A tail with a live next-order term, `ĉ(ρ) = c + d·e^{−ρ}` toward the
-    /// upper rail, settles to a radius that covers the true limit `c`.
-    #[test]
-    fn settlement_radius_covers_next_order_limit() {
-        let (c, d) = (7.1, 400.0);
-        let constants: Vec<f64> = [7.0_f64, 8.0, 9.0]
-            .iter()
-            .map(|&rho| c + d * (-rho).exp())
-            .collect();
-        let bands = vec![SYNTHETIC_REL_BAND; constants.len()];
-        let settled = settle_tail_constant(&constants, &bands).expect("geometric tail settles");
+    fn the_distance_from_the_limit_covers_the_next_term() {
+        let next = |rho: f64| 400.0 * (-rho).exp();
+        let constants = [7.0, 8.0, 9.0].map(|rho| 7.1 + next(rho));
+        let settled = settle_tail_constant(&constants, &[1.0e-12; 3]).expect("it settles");
         assert_eq!(settled.limit, constants[2]);
-        assert!(
-            (settled.limit - c).abs() <= settled.radius,
-            "limit {c} must lie within {} ± {}",
-            settled.limit,
-            settled.radius
-        );
-        // The bound is tight: the exact remaining series is d·e^{−9}, and the
-        // radius exceeds it only by the band terms.
-        assert!(settled.radius <= d * (-9.0_f64).exp() * (1.0 + 1.0e-6));
+        assert!((settled.limit - 7.1).abs() <= settled.radius, "{}", settled.radius);
+        assert!(settled.radius <= next(9.0) * (1.0 + 1.0e-6), "{}", settled.radius);
     }
 }

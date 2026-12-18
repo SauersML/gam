@@ -112,14 +112,9 @@ impl SurvivalMarginalSlopeFamily {
                     }
                     let q_geom = self.row_dynamic_q_values(row, block_states)?;
                     let (gradient, hessian) = if let Some(primary) = primary.as_ref() {
-                        let (_, gradient, hessian) = self
-                            .compute_row_flex_primary_gradient_hessian_exact(
-                                row,
-                                block_states,
-                                &q_geom,
-                                primary,
-                            )?;
-                        (gradient, hessian)
+                        let q = [q_geom.q0, q_geom.q1, q_geom.qd1];
+                        let row = self.flex_row(row, block_states, primary, q)?;
+                        (row.gradient(), row.hessian())
                     } else {
                         let (_, gradient, hessian) =
                             self.compute_row_primary_gradient_hessian_uncached(row, block_states)?;

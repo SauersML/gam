@@ -45,10 +45,9 @@ judge() { # all checks of the commit that is checked out; sets `bad`
   # `--locked` refuses a Cargo.lock the manifests have drifted from; a plain check
   # would rewrite it and pass, and the drift would first fail at publish time.
   # Whether main compiles and whether it is tidy are two verdicts: a warning is refused
-  # by the second only, after every crate has been looked at. So neither takes the
-  # RUSTFLAGS=-D warnings that warm-target exports.
-  if run compiles env -u RUSTFLAGS cargo check --locked --workspace --all-targets --keep-going; then
-    run lints env -u RUSTFLAGS CARGO_BUILD_WARNINGS=deny cargo clippy --locked --workspace --all-targets --keep-going || bad=1
+  # by the second only, after every crate has been looked at.
+  if run compiles cargo check --locked --workspace --all-targets --keep-going; then
+    run lints env CARGO_BUILD_WARNINGS=deny cargo clippy --locked --workspace --all-targets --keep-going || bad=1
   else
     bad=1
   fi

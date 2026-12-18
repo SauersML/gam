@@ -3,6 +3,7 @@
 //! (stable `xlogy`, log-gamma corrections, Stirling) they rely on.
 
 use super::*;
+use gam_math::roundoff::CompensatedSum;
 use gam_math::special::{
     HALF_LN_TWO_PI, bd0, bernoulli_kl_from_logits, expm1_minus_x, ln_gamma_binet_remainder,
     log_abs_one_minus_exp, log_exprel, log1p_minus_x, logaddexp, softplus, stirling_gap,
@@ -212,7 +213,7 @@ fn representable_half(direct: f64) -> Option<f64> {
 
 /// Deterministic signed reduction that cannot overflow on an intermediate
 /// partial sum when the final sum is representable.  Scaling by the largest
-/// magnitude keeps every add bounded; Neumaier compensation retains small
+/// magnitude keeps every add bounded; the compensated sum retains small
 /// residuals across cancellation, and the final rescale happens in log space.
 pub fn stable_finite_signed_sum(
     values: &[f64],
@@ -230,19 +231,11 @@ pub fn stable_finite_signed_sum(
     if max_abs == 0.0 {
         return Ok(0.0);
     }
-    let mut sum = 0.0_f64;
-    let mut compensation = 0.0_f64;
+    let mut sum = CompensatedSum::default();
     for &value in values {
-        let term = value / max_abs;
-        let next = sum + term;
-        compensation += if sum.abs() >= term.abs() {
-            (sum - next) + term
-        } else {
-            (term - next) + sum
-        };
-        sum = next;
+        sum.add(value / max_abs);
     }
-    let normalized = sum + compensation;
+    let normalized = sum.value();
     if normalized == 0.0 {
         return Ok(0.0);
     }
@@ -2256,17 +2249,8 @@ pub(crate) fn tweedie_exact_series_loglik_from_eta(
     let f_peak = log_term(k_peak)?;
     require_row(f_peak.is_finite(), row, "exact Tweedie peak term", eta, f_peak)?;
     let mut terms = 1_usize;
-    let compensated_add = |sum: &mut f64, compensation: &mut f64, term: f64| {
-        let next = *sum + term;
-        *compensation += if sum.abs() >= term.abs() {
-            (*sum - next) + term
-        } else {
-            (term - next) + *sum
-        };
-        *sum = next;
-    };
-    let mut accumulator = 1.0_f64;
-    let mut compensation = 0.0_f64;
+    let mut series = CompensatedSum::default();
+    series.add(1.0);
 
     // The lower tail has finitely many terms. Sum every one through k=1; no
     // heuristic truncation is needed or permitted.
@@ -2281,7 +2265,7 @@ pub(crate) fn tweedie_exact_series_loglik_from_eta(
                 difference,
             ));
         }
-        compensated_add(&mut accumulator, &mut compensation, difference.exp());
+        series.add(difference.exp());
         k -= 1.0;
         terms += 1;
         if terms > MAX_EXACT_TERMS {
@@ -2306,7 +2290,7 @@ pub(crate) fn tweedie_exact_series_loglik_from_eta(
             eta,
             difference,
         )?;
-        compensated_add(&mut accumulator, &mut compensation, difference.exp());
+        series.add(difference.exp());
         terms += 1;
         if terms > MAX_EXACT_TERMS {
             return Err(work_limit(terms as f64));
@@ -2327,14 +2311,14 @@ pub(crate) fn tweedie_exact_series_loglik_from_eta(
         if log_ratio < 0.0 {
             let one_minus_ratio = -log_ratio.exp_m1();
             let remaining_bound = next_difference.exp() / one_minus_ratio;
-            let represented_sum = accumulator + compensation;
+            let represented_sum = series.value();
             if represented_sum + remaining_bound == represented_sum {
                 break;
             }
         }
         k += 1.0;
     }
-    let value = f_peak + (accumulator + compensation).ln();
+    let value = f_peak + series.value().ln();
     if value.is_finite() {
         Ok(value)
     } else {

@@ -386,7 +386,7 @@ impl BandedRows for PeriodicBsplineRows {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::basis::clamped_knots;
     use ndarray::Array1;
@@ -398,7 +398,7 @@ mod tests {
     /// `B_{i,degree}^{(order)}(x)` straight from the recursive definition, with
     /// no local support, span search or reused level. `from_left` takes the
     /// degree-0 functions on `(t_i, t_{i+1}]` instead of `[t_i, t_{i+1})`.
-    fn by_definition(
+    pub(in crate::basis) fn by_definition(
         knots: &[f64],
         i: usize,
         degree: usize,
@@ -429,13 +429,13 @@ mod tests {
             + over((knots[i + degree + 1] - x) * lower(i + 1), right_width)
     }
 
-    struct Case {
-        name: &'static str,
-        degree: usize,
-        knots: Array1<f64>,
+    pub(in crate::basis) struct Case {
+        pub(in crate::basis) name: &'static str,
+        pub(in crate::basis) degree: usize,
+        pub(in crate::basis) knots: Array1<f64>,
     }
 
-    fn cases() -> Vec<Case> {
+    pub(in crate::basis) fn cases() -> Vec<Case> {
         let mut cases = Vec::new();
         for degree in 1..=5usize {
             let open = Array1::from_iter((0..2 * degree + 6).map(|k| -1.0 + 0.5 * k as f64));
@@ -475,7 +475,7 @@ mod tests {
     }
 
     /// The knots of the domain, their neighbouring floats, and points between.
-    fn domain_points(rows: &BsplineRows<'_>) -> Vec<f64> {
+    pub(in crate::basis) fn domain_points(rows: &BsplineRows<'_>) -> Vec<f64> {
         let (left, right) = rows.domain();
         let mut points: Vec<f64> = rows
             .knots

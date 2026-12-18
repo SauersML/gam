@@ -448,11 +448,13 @@ mod tests {
         }
     }
 
-    /// The fraction and the integral are two ways to one number wherever the tail isn't flat, at
-    /// shapes far below one, near one, large and far apart.
+    /// The fraction is a second way to the number that the expansion of a flat tail gives where `w` is
+    /// small, a little past the flat part, and that the integral gives elsewhere: at shapes far below
+    /// one, near one, large and far apart. Near the flat part the integrand bends sharply, and the
+    /// integral is good to about `1e-10` there.
     #[test]
-    fn the_fraction_of_a_tail_is_its_integral() {
-        let mut compared = 0;
+    fn the_fraction_of_a_tail_is_its_expansion_and_its_integral() {
+        let (mut expanded, mut integrated) = (0, 0);
         for (p, q) in [
             (1.0, 1.0),
             (0.046, 5.6e-4),
@@ -462,6 +464,7 @@ mod tests {
             (900.0, 1100.0),
             (1e-9, 3.0),
             (1.8e3, 0.03),
+            (20.0, 0.03),
             (1e9, 0.5),
         ] {
             for x in [-700.0_f64, -30.0, -3.0, -0.5, 0.0, 0.7, 2.0, 4.0, 7.4, 20.7] {
@@ -469,20 +472,28 @@ mod tests {
                 if p * point.one_minus_u < q * point.u || is_flat(p, &point) {
                     continue;
                 }
-                let [wanted] = tail_integrals::<1>(p, q, x, &point);
-                if let Some(ratio) = tail_fraction(p, q, &point) {
-                    compared += 1;
-                    assert_close(ratio, wanted, 1e-11, format_args!("({p}, {q}) at {x}"));
+                let Some(ratio) = tail_fraction(p, q, &point) else {
+                    continue;
+                };
+                if point.one_minus_u <= 0.125 && p * point.one_minus_u <= 4.0 {
+                    expanded += 1;
+                    let wanted = flat_tail(p, q, flat_constant(p, q).v, &point);
+                    assert_close(ratio, wanted, 1e-12, format_args!("({p}, {q}) at {x}"));
+                } else {
+                    integrated += 1;
+                    let [wanted] = tail_integrals::<1>(p, q, x, &point);
+                    assert_close(ratio, wanted, 1e-10, format_args!("({p}, {q}) at {x}"));
                 }
             }
         }
-        assert!(compared >= 45, "only {compared} points have a short fraction");
+        assert!(expanded >= 2 && integrated >= 40, "{expanded} and {integrated} points compared");
         let centre = LogisticPoint::at(0.0);
         assert!(tail_fraction(1e8, 1e8, &centre).is_none(), "the root of 1e8 counts the steps");
     }
 
     /// The partials of a flat tail are the slopes of the tail, and at the edge of the flat part they
-    /// are those of the integral.
+    /// are those of the integral. The tail is `1/p` and more at small `p`, and what `q` changes in it is
+    /// small beside that: its partials keep the digits that the tail itself has, and no more.
     #[test]
     fn the_partials_of_a_flat_tail_are_its_slopes() {
         for (p, q) in [(0.3_f64, 0.01), (1.0, 0.02), (2.0, 0.1), (6.0, 0.4), (1.8e3, 0.03), (1e-6, 3e-8)] {
@@ -494,27 +505,34 @@ mod tests {
                 let at = |p: f64, q: f64| LogitBeta::new(p, q).tail_with_shape_partials(x).1;
                 let [_, by_p, by_q, by_pp, by_pq, by_qq] = at(p, q);
                 let (dp, dq) = (1e-5 * p, 1e-5 * q);
+                let whole = at(p, q)[0] / p;
                 let (up, down) = (at(p + dp, q), at(p - dp, q));
                 let along_p = |k: usize| (up[k] - down[k]) / (2.0 * dp);
                 let (more, less) = (at(p, q + dq), at(p, q - dq));
                 let along_q = |k: usize| (more[k] - less[k]) / (2.0 * dq);
-                for (what, exact, slope, size) in [
-                    ("p", by_p, along_p(0), up[0] / p),
-                    ("q", by_q, along_q(0), up[0] / q),
-                    ("pp", by_pp, along_p(1), by_p / p),
-                    ("pq", by_pq, along_q(1), by_p / q),
-                    ("qp", by_pq, along_p(2), by_q / p),
-                    ("qq", by_qq, along_q(2), by_q / q),
+                for (what, exact, slope, size, step) in [
+                    ("p", by_p, along_p(0), up[0] / p, dp),
+                    ("q", by_q, along_q(0), up[0] / q, dq),
+                    ("pp", by_pp, along_p(1), by_p / p, dp),
+                    ("pq", by_pq, along_q(1), by_p / q, dq),
+                    ("qp", by_pq, along_p(2), by_q / p, dp),
+                    ("qq", by_qq, along_q(2), by_q / q, dq),
                 ] {
+                    let rounding = 1e-15 * whole / step;
                     assert!(
-                        (exact - slope).abs() <= 1e-8 * (exact.abs() + size.abs()),
+                        (exact - slope).abs() <= 1e-8 * (exact.abs() + size.abs()) + rounding,
                         "{what} at ({p}, {q}), {x}: {exact:e} against {slope:e}"
                     );
                 }
                 if x == 2.0 {
                     let wanted = tail_integrals::<6>(p, q, x, &point);
+                    let orders = [0, 1, 1, 2, 2, 2];
                     for (k, (value, wanted)) in at(p, q).into_iter().zip(wanted).enumerate() {
-                        assert_close(value, wanted, 1e-9, format_args!("{k} at ({p}, {q})"));
+                        let rounding = 1e-15 * at(p, q)[0] * p.powi(-orders[k]);
+                        assert!(
+                            (value - wanted).abs() <= 1e-9 * wanted.abs() + rounding,
+                            "{k} at ({p}, {q}): {value:e} where the integral is {wanted:e}"
+                        );
                     }
                 }
             }

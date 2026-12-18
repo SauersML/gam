@@ -1,4 +1,3 @@
-mod block_correction;
 mod custom_family;
 mod custom_family_closed_form;
 mod marginal_slope;

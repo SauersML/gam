@@ -127,50 +127,6 @@ impl MarkKind {
     }
 }
 
-/// One covariate column as an input surface read it: numbers for a continuous
-/// covariate, labels for a categorical one.
-#[derive(Clone, Debug, PartialEq)]
-pub enum CovariateCells {
-    Numbers(Vec<f64>),
-    Labels(Vec<String>),
-}
-
-impl CovariateCells {
-    /// Type a column read as text, as from a CSV table: continuous when every
-    /// cell parses as a number, categorical otherwise.
-    pub fn from_text(cells: &[&str]) -> Self {
-        match cells
-            .iter()
-            .map(|cell| cell.parse::<f64>())
-            .collect::<Result<Vec<f64>, _>>()
-        {
-            Ok(numbers) => Self::Numbers(numbers),
-            Err(_) => Self::Labels(cells.iter().map(|cell| (*cell).to_string()).collect()),
-        }
-    }
-
-    /// Encode the column for the covariate table: continuous values pass
-    /// through with no levels; a categorical column is coded `0, 1, …` by its
-    /// distinct labels in sorted order, which are its levels.
-    pub fn encode(self) -> (Vec<f64>, Vec<String>) {
-        match self {
-            Self::Numbers(numbers) => (numbers, Vec::new()),
-            Self::Labels(labels) => {
-                let mut levels = labels.clone();
-                levels.sort();
-                levels.dedup();
-                let codes = labels
-                    .iter()
-                    .map(|label| match levels.binary_search(label) {
-                        Ok(index) | Err(index) => index as f64,
-                    })
-                    .collect();
-                (codes, levels)
-            }
-        }
-    }
-}
-
 /// One value of a covariate record, as a forecast supplies it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CovariateValue {
@@ -470,14 +426,20 @@ impl EventHistoryCohort {
                 "an event-history cohort needs at least one subject",
             ));
         }
-        if self.covariates.iter().any(|v| !v.is_finite()) {
-            return Err(invalid_data("covariate table contains a non-finite value"));
-        }
         if self.covariate_names.len() != self.covariates.ncols() {
             return Err(invalid(format!(
                 "{} covariate names for a table with {} columns",
                 self.covariate_names.len(),
                 self.covariates.ncols()
+            )));
+        }
+        if let Some(((row, column), _)) =
+            self.covariates.indexed_iter().find(|(_, value)| !value.is_finite())
+        {
+            return Err(invalid_data(format!(
+                "covariate {:?} is missing or not finite in row {}",
+                self.covariate_names[column],
+                row + 1
             )));
         }
         {

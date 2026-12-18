@@ -462,21 +462,25 @@ fn a_thin_plate_has_the_kernel_of_its_dimension() {
 /// The bend penalty leaves the constant and the line free, or the constant and the first wave on a
 /// circle, less the constant in a centered smooth. A second penalty takes exactly these, so the
 /// data can shrink the whole smooth to zero (#1266, #1476). Without it, an uncentered smooth has
-/// the constant of the intercept and isn't fitted (#2783).
+/// the constant of the intercept and isn't fitted (#2783). An end without a slope leaves no line.
 #[test]
 fn a_double_penalty_leaves_no_function_free() {
     let x = Array1::linspace(0.0, 1.0, 64);
     let centered = BSplineIdentifiability::WeightedSumToZero { weights: None };
     let circle = OneDimensionalBoundary::Cyclic { start: 0.0, end: 1.0 };
     let line = OneDimensionalBoundary::Open;
-    for (identifiability, boundary, num_internal_knots, free) in [
-        (centered.clone(), line.clone(), 4, 1),
-        (centered.clone(), line.clone(), 16, 1),
-        (BSplineIdentifiability::None, line, 6, 2),
-        (centered, circle.clone(), 8, 2),
-        (BSplineIdentifiability::None, circle, 8, 3),
+    let (open, flat) =
+        (BSplineEndpointBoundaryCondition::Free, BSplineEndpointBoundaryCondition::Clamped);
+    for (identifiability, boundary, left, num_internal_knots, free) in [
+        (centered.clone(), line.clone(), open, 4, 1),
+        (centered.clone(), line.clone(), open, 16, 1),
+        (BSplineIdentifiability::None, line.clone(), open, 6, 2),
+        (BSplineIdentifiability::None, line, flat, 5, 1),
+        (centered, circle.clone(), open, 8, 2),
+        (BSplineIdentifiability::None, circle, open, 8, 3),
     ] {
-        let case = format!("{identifiability:?}, {boundary:?}, {num_internal_knots} knots");
+        let case =
+            format!("{identifiability:?}, {boundary:?}, {left:?}, {num_internal_knots} knots");
         let spec = BSplineBasisSpec {
             degree: 3,
             penalty_order: 2,
@@ -484,7 +488,7 @@ fn a_double_penalty_leaves_no_function_free() {
             double_penalty: true,
             identifiability,
             boundary,
-            boundary_conditions: BSplineBoundaryConditions::default(),
+            boundary_conditions: BSplineBoundaryConditions { left, right: open },
         };
         let built = build_bspline_basis_1d(x.view(), &spec).expect("a basis");
         let [bend, ridge] = &built.active_penalties[..] else {

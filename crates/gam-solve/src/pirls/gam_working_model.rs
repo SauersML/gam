@@ -519,9 +519,9 @@ impl<'a> GamWorkingModel<'a> {
             // Only the materialized arm can use the shared dense assembly path.
             // Lazy operator-backed dense designs (TPS/Matern at large scale)
             // cannot be densified; fall through to the operator XᵀWX path.
-            DesignMatrix::Dense(x) if x.is_materialized_dense() => Ok(
-                crate::estimate::reml::assembly::xt_diag_x_dense(&x.to_dense_arc(), weights),
-            ),
+            DesignMatrix::Dense(x) if x.is_materialized_dense() => {
+                Ok(gam_linalg::faer_ndarray::fast_xt_diag_x(&*x.to_dense_arc(), weights))
+            }
             // Observed-Hessian assembly: working weights may be signed
             // (binomial + cloglog, Gamma + identity, etc.). Route through the
             // signed-Gram API so the CSC / sparse-accumulator paths preserve

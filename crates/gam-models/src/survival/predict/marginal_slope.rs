@@ -35,8 +35,7 @@ use crate::inference::predict_io::{
 use crate::survival::construction::{SlopeTimeMarginRows, replay_slope_follow_up_designs};
 use crate::survival::lognormal_kernel::FrailtySpec;
 use crate::survival::marginal_slope::{
-    JointAnchorRowWorkspace, JointLatentLawRuntime, SurvivalJointLatentLaw,
-    joint_anchored_index_and_rate,
+    JointLawAtRows, SurvivalJointLatentLaw, saved_score_covariance,
 };
 use gam_math::probability::normal_pdf;
 use gam_math::special::gauss_legendre;
@@ -51,7 +50,7 @@ enum Anchor {
     Joint {
         scores: Array2<f64>,
         probit_scale: f64,
-        law: Box<JointLatentLawRuntime>,
+        law: JointLawAtRows,
     },
 }
 
@@ -259,10 +258,11 @@ impl MarginalSlopeModel {
                             .frailty()
                             .map_or(Ok(None), FrailtySpec::fixed_gaussian_shift_sd)?,
                     ),
-                    law: Box::new(law.runtime(
+                    law: law.at_rows(
+                        saved_score_covariance(model.payload())?,
                         span.as_ref().filter(|_| conditional).map(|span| span.view()),
                         req.data.nrows(),
-                    )?),
+                    )?,
                 }
             }
             None => {
@@ -505,21 +505,19 @@ impl MarginalSlopeModel {
             }
             (Anchor::OneScore(_), None) => None,
             (Anchor::Joint { scores, probit_scale, law }, _) => {
-                let mut workspace = JointAnchorRowWorkspace::new(law);
+                let mut workspace = None;
                 for node in 0..nodes.nrows() {
                     for (cell, row, _) in layout.iter() {
                         let table_row = chunk.rows.start + row;
                         let b: Vec<f64> =
                             slopes.iter().map(|slope| slope.at(node, row, cell).0).collect();
                         (index[[node, cell]], index_rate[[node, cell]]) =
-                            joint_anchored_index_and_rate(
+                            law.index_and_rate(
                                 table_row,
-                                q[[node, cell]],
-                                q_rate[[node, cell]],
+                                [q[[node, cell]], q_rate[[node, cell]]],
                                 &b,
                                 &scores.row(table_row).to_vec(),
                                 *probit_scale,
-                                law,
                                 &mut workspace,
                             )?;
                     }

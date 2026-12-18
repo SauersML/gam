@@ -546,21 +546,7 @@ impl OuterProblem {
         Fe: FnMut(&mut S, &Array1<f64>) -> Result<OuterEval, EstimationError>,
         Fr: FnMut(&mut S),
     {
-        ClosureObjective {
-            state,
-            cap: self.capability(),
-            cost_fn,
-            eval_fn,
-            eval_order_fn: None,
-            reset_fn,
-            rail_face_limit_fn: None,
-            zero_smoothing_face_fn: None,
-            criterion_invariance_fn: None,
-            criterion_rank_fn: None,
-            incumbent_mode_excess_fn: None,
-            seed_fn: None::<fn(&mut S, &Array1<f64>) -> Result<SeedOutcome, EstimationError>>,
-            terminal_eval_order: None,
-        }
+        self.objective_of(state, cost_fn, eval_fn, None, reset_fn)
     }
 
     /// A [`ClosureObjective`] that is told which derivatives an evaluation has to carry.
@@ -578,12 +564,23 @@ impl OuterProblem {
         Feo: FnMut(&mut S, &Array1<f64>, OuterEvalOrder) -> Result<OuterEval, EstimationError>,
         Fr: FnMut(&mut S),
     {
+        self.objective_of(state, cost_fn, eval_fn, Some(eval_order_fn), reset_fn)
+    }
+
+    fn objective_of<S, Fc, Fe, Feo, Fr>(
+        &self,
+        state: S,
+        cost_fn: Fc,
+        eval_fn: Fe,
+        eval_order_fn: Option<Feo>,
+        reset_fn: Option<Fr>,
+    ) -> ClosureObjective<S, Fc, Fe, Fr, Feo> {
         ClosureObjective {
             state,
             cap: self.capability(),
             cost_fn,
             eval_fn,
-            eval_order_fn: Some(eval_order_fn),
+            eval_order_fn,
             reset_fn,
             rail_face_limit_fn: None,
             zero_smoothing_face_fn: None,

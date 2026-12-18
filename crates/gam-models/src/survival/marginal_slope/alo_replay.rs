@@ -7,7 +7,7 @@
 //! optimizer, and returns one exact coefficient score/Hessian per row.
 
 use super::*;
-use crate::inference::model::FittedModel;
+use crate::inference::model::{FittedModel, FittedModelPayload};
 use crate::survival::construction::{
     SurvivalLikelihoodMode, survival_derivative_guard_for_likelihood,
 };
@@ -32,7 +32,7 @@ pub(super) struct SurvivalMarginalSlopeSavedRows<'a> {
     pub scores: Array2<f64>,
     pub event: &'a Array1<f64>,
     pub prior_weights: &'a Array1<f64>,
-    pub score_covariance: MarginalSlopeCovariance,
+    pub score_covariance: ScoreCovarianceField,
     pub derivative_guard: f64,
     pub time_wiggle_knots: Option<&'a Array1<f64>>,
     pub time_wiggle_degree: Option<usize>,
@@ -231,6 +231,24 @@ fn slope_layout_of_rows(rows: &MarginalSlopeRows) -> Result<SlopeLayout, String>
     }
 }
 
+/// The covariance of the scores over all rows of the fit.
+pub(crate) fn saved_score_covariance(
+    payload: &FittedModelPayload,
+) -> Result<MarginalSlopeCovariance, String> {
+    match payload.survival_marginal_slope_score_covariance.as_deref() {
+        Some([row]) if row.len() == 1 => {
+            MarginalSlopeCovariance::diagonal(Array1::from_elem(1, row[0]))
+        }
+        Some(rows) if rows.iter().all(|row| row.len() == rows.len()) => {
+            let covariance = Array2::from_shape_fn((rows.len(), rows.len()), |(i, j)| rows[i][j]);
+            MarginalSlopeCovariance::full(covariance)
+        }
+        _ => {
+            Err("a saved survival marginal-slope model has no covariance of its scores".to_string())
+        }
+    }
+}
+
 /// The family of the saved fit of a model on its rebuilt rows, and its blocks at the fitted
 /// coefficients.
 pub(super) fn saved_family_of_model(
@@ -254,7 +272,7 @@ pub(super) fn saved_family_of_model(
         ));
     }
     let beta = |block: usize| &fit.blocks[block].beta;
-    let (scores, latent_law) = match &rows.scores {
+    let (scores, latent_law, score_covariance) = match &rows.scores {
         // The fitted coefficients are defined on the calibrated latent axis (gam#2768). The fit
         // regressed the score on the marginal design.
         ScoreRows::One { score, local_law_conditioning } => {
@@ -263,26 +281,16 @@ pub(super) fn saved_family_of_model(
                 .map_err(|error| error.to_string())?;
             let kind = payload.latent_measure.as_ref();
             let law = law_of_one_score(kind, local_law_conditioning.as_ref(), event.len())?;
-            (score.insert_axis(Axis(1)), law)
+            (score.insert_axis(Axis(1)), law, saved_score_covariance(payload)?.into())
         }
-        ScoreRows::Joint { scores, law } => {
+        ScoreRows::Joint { scores, law: JointLawAtRows::Normal(covariance) } => {
+            (scores.clone(), None, covariance.clone())
+        }
+        ScoreRows::Joint { scores, law: JointLawAtRows::Finite(law) } => {
             let kind = payload.latent_measure.clone();
             let kind = kind.unwrap_or(crate::bms::LatentMeasureKind::StandardNormal);
-            (scores.clone(), Some(SurvivalLatentLaw::from_joint(kind, (**law).clone())))
-        }
-    };
-    let score_covariance = match payload.survival_marginal_slope_score_covariance.as_deref() {
-        Some([row]) if row.len() == 1 => {
-            MarginalSlopeCovariance::diagonal(Array1::from_elem(1, row[0]))?
-        }
-        Some(rows) if rows.iter().all(|row| row.len() == rows.len()) => {
-            let covariance = Array2::from_shape_fn((rows.len(), rows.len()), |(i, j)| rows[i][j]);
-            MarginalSlopeCovariance::full(covariance)?
-        }
-        _ => {
-            return Err(
-                "a saved survival marginal-slope model has no covariance of its scores".to_string(),
-            );
+            let law = SurvivalLatentLaw::from_joint(kind, (**law).clone());
+            (scores.clone(), Some(law), saved_score_covariance(payload)?.into())
         }
     };
     let gaussian_frailty_sd = payload
@@ -368,7 +376,7 @@ fn saved_family_at_fit(
         event: Arc::new(input.event.clone()),
         weights: Arc::new(input.prior_weights.clone()),
         z: Arc::new(input.scores),
-        score_covariance: input.score_covariance.into(),
+        score_covariance: input.score_covariance,
         gaussian_frailty_sd: input.gaussian_frailty_sd,
         family_hyper: SurvivalMarginalSlopeFamilyHyperState::default(),
         derivative_guard: input.derivative_guard,
@@ -512,7 +520,8 @@ mod tests {
                 event: &events,
                 prior_weights: &weights,
                 score_covariance: MarginalSlopeCovariance::diagonal(Array1::ones(1))
-                    .expect("a variance"),
+                    .expect("a variance")
+                    .into(),
                 derivative_guard: 1.0e-6,
                 time_wiggle_knots: None,
                 time_wiggle_degree: None,

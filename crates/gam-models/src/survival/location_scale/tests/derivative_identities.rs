@@ -141,13 +141,14 @@ fn residual_links() -> Vec<InverseLink> {
 }
 
 /// Each entry of `log S` and of `log f` is the slope of the one above it, through the fifth
-/// derivative and for every link. The identity link's support ends at one.
+/// derivative and for every link. The identity link's support ends at one, and next to that the
+/// slope of a step this long is no measure.
 #[test]
 fn each_log_derivative_is_the_slope_of_the_one_above_it_932() {
     let h = 1.0e-3;
     for link in residual_links() {
         for log in [LinkLog::Survival, LinkLog::Density] {
-            for eta in [-0.8, -0.2, 0.4, 0.9] {
+            for eta in [-0.8, -0.2, 0.4, 0.8] {
                 let jet = |step: f64| log.jet(&link, eta + step * h).expect("a log jet");
                 let [here, plus, minus, plus2, minus2] = [0.0, 1.0, -1.0, 2.0, -2.0].map(jet);
                 for k in 0..5 {
