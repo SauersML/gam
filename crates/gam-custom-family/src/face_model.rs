@@ -29,7 +29,7 @@ use gam_linalg::faer_ndarray::{FaerCholesky, fast_ab, fast_abt, fast_ata, fast_a
 use gam_linalg::graded::GradedCoordinates;
 use gam_linalg::roundoff::accumulation_growth;
 use gam_linalg::triangular::forward_substitution_lower_matrix;
-use gam_solve::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL;
+use gam_solve::active_set::{ACTIVE_SET_PRIMAL_FEASIBILITY_TOL, shortest_solution};
 use ndarray::ArrayView1;
 
 /// `√ε`: the smallest size a coefficient has in the metric, where its curvatures are near one.
@@ -217,10 +217,10 @@ impl FaceModel {
             return Ok(delta);
         };
         if feasible_fraction(constraints, beta, &delta)?.0 == 1.0 {
-            return onto_bounds(delta, beta, constraints, &self.pinned);
+            return onto_bounds(delta, beta, constraints, &self.pinned, &self.slopes);
         }
         let (mut best, mut face) =
-            self.step_against_walls(beta, constraints, radius, free.trust_region_shift)?;
+            self.step_against_walls(beta, constraints, radius, &delta, free.trust_region_shift)?;
         // The convexified step is blind to a negative direction the right-hand
         // side does not excite, so a saddle is left along that direction itself,
         // on whichever side the walls leave open.
@@ -238,7 +238,7 @@ impl FaceModel {
                 }
             }
         }
-        onto_bounds(best, beta, constraints, &face)
+        onto_bounds(best, beta, constraints, &face, &self.slopes)
     }
 
     /// `H + λD`, with `D` the metric of the region, is strictly convex once λ clears the most
@@ -253,11 +253,15 @@ impl FaceModel {
     /// `(κ + λ)‖δ‖_D/r − κ`. That is iterated inside a bracket. With any other curvature in place
     /// of the step's own, a weak mode is damped by a λ of the stiff ones' size: such a step stayed
     /// far inside the region, which then never grew (gam#4592).
+    ///
+    /// The step is solved for as a multiple of the length of `free`, the step without walls. The
+    /// solver lets a row pass its bound by an absolute tolerance, which so shrinks with the radius.
     fn step_against_walls(
         &self,
         beta: &Array1<f64>,
         constraints: &ConstraintSet,
         radius: f64,
+        free: &Array1<f64>,
         free_shift: f64,
     ) -> Result<(Array1<f64>, Vec<usize>), CustomFamilyError> {
         let lowest = self
@@ -272,11 +276,14 @@ impl FaceModel {
         } else {
             free_shift.max(clearance - lowest)
         };
-        let walls = shift_linear_constraints_to_delta(constraints, beta)?;
+        let unit = free.dot(free).sqrt();
+        let walls = constraints
+            .shifted_to_delta(beta.view(), unit)
+            .map_err(CustomFamilyError::trial_point)?;
         let origin = Array1::<f64>::zeros(beta.len());
         let hessian = fast_atb(&self.steps, &fast_ab(&self.hessian, &self.steps));
         let metric = fast_ata(&self.steps);
-        let rhs = self.downhill();
+        let rhs = self.downhill() / unit;
         let mut active = self.pinned.clone();
         let aim = 0.5 * (TRUST_BOUNDARY_SHARE + 1.0) * radius;
         // The last λ whose step was too long, and the last whose step was too short, with it.
@@ -285,7 +292,7 @@ impl FaceModel {
         loop {
             let mut convex = &hessian + &(&metric * shift);
             symmetrize_in_place(&mut convex);
-            let (delta, rows) = gam_solve::active_set::solve_quadratic_with_constraint_set(
+            let (share, rows) = gam_solve::active_set::solve_quadratic_with_constraint_set(
                 &convex,
                 &rhs,
                 &origin,
@@ -293,6 +300,7 @@ impl FaceModel {
                 Some(active.as_slice()),
             )
             .map_err(|error| CustomFamilyError::trial_point(error.to_string()))?;
+            let delta = share * unit;
             let step = self.steps.dot(&delta);
             let length = step.dot(&step).sqrt();
             let fits = length <= radius;
@@ -358,37 +366,105 @@ impl FaceModel {
     }
 }
 
-/// `delta` with every coefficient that a row of `face` bounds on its own ending exactly on that
-/// bound. The solves put it there up to the rounding of the other coefficients, which is no
-/// rounding of a coefficient whose bound is zero: the criterion's cone term would read it as
-/// free, without its multiplier, and refuse the negative curvature across the wall.
+/// `delta` with the rows of `face` ending on their bounds, and with them every row that would end
+/// beyond its own. The way there is the shortest one as `slopes` measures it, which climbs a
+/// strong penalty as little as it can.
 ///
-/// So does a coefficient that would end beyond its bound, which the feasibility tolerance allows.
-/// Once that bound has a multiplier, the way back costs more than a step near the mode gains, and
-/// a solve that starts there refuses its steps at every radius.
+/// A row is on its bound up to the rounding of its own terms ([`slacks`]). The solves end there
+/// up to the rounding of every coefficient, and let a row pass its bound by their tolerance. The
+/// criterion's cone term reads such a row as free, without its multiplier, and refuses the
+/// negative curvature across the wall. And where the row has the multiplier `μ`, `F` moves by `μ`
+/// times that distance, which near the mode is more than a step gains.
 pub(crate) fn onto_bounds(
     mut delta: Array1<f64>,
     beta: &Array1<f64>,
     constraints: &ConstraintSet,
     face: &[usize],
+    slopes: &Array2<f64>,
 ) -> Result<Array1<f64>, CustomFamilyError> {
-    let ends = constraints.values((beta + &delta).view())?;
-    let bounds = constraints.all_bounds();
-    let beyond = (0..ends.len()).filter(|&row| ends[row] < bounds[row]);
-    for row in face.iter().copied().chain(beyond) {
-        let wall = constraints.gather_rows(&[row])?;
-        let normal = wall.a.row(0);
+    let mut seated = face.to_vec();
+    let mut farthest = f64::INFINITY;
+    let rows = loop {
+        let end = beta + &delta;
+        // One at a time: where neighbours cross together, the way back of the farthest usually
+        // takes the others along.
+        if seated.len() < beta.len()
+            && let Some(row) = farthest_beyond(constraints, &end, &seated)?
+        {
+            seated.push(row);
+            farthest = f64::INFINITY;
+        }
+        if seated.is_empty() {
+            return Ok(delta);
+        }
+        let rows = constraints.gather_rows(&seated)?;
+        let mut normals = fast_abt(&rows.a, slopes);
+        let mut way = Array1::<f64>::zeros(seated.len());
+        let mut off = 0.0_f64;
+        for (k, (slack, band)) in slacks(&rows, &end).into_iter().enumerate() {
+            let mut normal = normals.row_mut(k);
+            let norm = normal.dot(&normal).sqrt();
+            if norm > 0.0 {
+                normal /= norm;
+                way[k] = -slack / norm;
+                off = off.max(if slack.abs() > band { way[k].abs() } else { 0.0 });
+            }
+        }
+        if !(off > 0.0 && off <= 0.5 * farthest) {
+            break rows;
+        }
+        farthest = off;
+        let way = shortest_solution(&normals, &way).ok_or_else(|| {
+            CustomFamilyError::trial_point(format!(
+                "no way onto the bounds of {} constraint rows was found",
+                seated.len()
+            ))
+        })?;
+        delta += &slopes.t().dot(&way);
+    };
+    for (normal, &bound) in rows.a.rows().into_iter().zip(&rows.b) {
         let mut entries = normal.iter().enumerate().filter(|(_, weight)| **weight != 0.0);
         if let (Some((j, &weight)), None) = (entries.next(), entries.next()) {
-            delta[j] = wall.b[0] / weight - beta[j];
+            delta[j] = bound / weight - beta[j];
         }
     }
     Ok(delta)
 }
 
+/// The slack `a·β − b` of each row, and how far the rounding of its own terms can move it. The
+/// criterion's cone term tells a row on its bound from one inside by the same band.
+fn slacks(rows: &LinearInequalityConstraints, beta: &Array1<f64>) -> Vec<(f64, f64)> {
+    let growth = accumulation_growth(beta.len() + 1);
+    let slack = |row: ArrayView1<'_, f64>, bound: f64| {
+        let size: f64 = row.iter().zip(beta).map(|(weight, value)| (weight * value).abs()).sum();
+        (row.dot(beta) - bound, growth * (size + bound.abs()))
+    };
+    rows.a.rows().into_iter().zip(&rows.b).map(|(row, &bound)| slack(row, bound)).collect()
+}
+
+/// The row not among `seated` that `beta` is farthest beyond, by more than its rounding.
+fn farthest_beyond(
+    constraints: &ConstraintSet,
+    beta: &Array1<f64>,
+    seated: &[usize],
+) -> Result<Option<usize>, CustomFamilyError> {
+    let values = constraints.values(beta.view())?;
+    let norms = constraints.all_row_norms();
+    let bounds = constraints.all_bounds();
+    let beyond = |row: usize| (bounds[row] - values[row]) / norms[row];
+    let farthest = (0..values.len())
+        .filter(|&row| norms[row] > 0.0 && beyond(row) > 0.0 && !seated.contains(&row))
+        .max_by(|&left, &right| beyond(left).total_cmp(&beyond(right)));
+    let Some(row) = farthest else {
+        return Ok(None);
+    };
+    let (slack, band) = slacks(&constraints.gather_rows(&[row])?, beta)[0];
+    Ok((slack < -band).then_some(row))
+}
+
 /// The largest fraction of `delta` that keeps `beta + fraction·delta` feasible, and the row
-/// that limits it. A row the whole step leaves within the feasibility tolerance does not limit
-/// it, so drift at rounding level off a tight row never shortens a step.
+/// that limits it. A row that ends beyond its bound by less than the solver's tolerance, taken
+/// of the step's own length, or by rounding does not limit it: [`onto_bounds`] puts it back.
 fn feasible_fraction(
     constraints: &ConstraintSet,
     beta: &Array1<f64>,
@@ -398,6 +474,9 @@ fn feasible_fraction(
     let rates = constraints.values(delta.view())?;
     let norms = constraints.all_row_norms();
     let bounds = constraints.all_bounds();
+    let growth = accumulation_growth(beta.len() + 1);
+    let room = ACTIVE_SET_PRIMAL_FEASIBILITY_TOL * delta.dot(delta).sqrt()
+        + growth * beta.dot(beta).sqrt();
     let (mut fraction, mut wall) = (1.0_f64, None);
     for row in 0..values.len() {
         let slack = values[row] - bounds[row];
@@ -409,7 +488,7 @@ fn feasible_fraction(
                 rates[row], norms[row],
             )));
         }
-        if rates[row] < 0.0 && end < -ACTIVE_SET_PRIMAL_FEASIBILITY_TOL * norms[row] {
+        if rates[row] < 0.0 && end < -(room * norms[row] + growth * bounds[row].abs()) {
             let reached = slack.max(0.0) / -rates[row];
             if reached < fraction {
                 (fraction, wall) = (reached, Some(row));
@@ -421,6 +500,10 @@ fn feasible_fraction(
 
 /// The rows tight at `beta` with a positive multiplier, and those rows as `slopes` turns them.
 /// `rhs` is `−∇F` turned.
+///
+/// Tight is a slack of zero, up to its rounding. Beside a penalty of `e¹⁹` a mode can lie 5e-9 off
+/// a bound that does not hold it. With any fixed distance for tight it was pinned there, and each
+/// step went onto the bound at a cost that did not fall with the radius.
 fn pinned_rows(
     constraints: &ConstraintSet,
     beta: &Array1<f64>,
@@ -430,16 +513,29 @@ fn pinned_rows(
     let values = constraints.values(beta.view())?;
     let norms = constraints.all_row_norms();
     let bounds = constraints.all_bounds();
-    let tight: Vec<usize> = (0..constraints.nrows())
+    // `Σ|a_jβ_j| ≤ ‖a‖‖β‖`, so these hold every row that is tight by its own terms.
+    let growth = accumulation_growth(beta.len() + 1);
+    let size = beta.dot(beta).sqrt();
+    let near: Vec<usize> = (0..constraints.nrows())
         .filter(|&row| {
-            norms[row] > 0.0
-                && values[row] - bounds[row] < ACTIVE_SET_PRIMAL_FEASIBILITY_TOL * norms[row]
+            let band = growth * (norms[row] * size + bounds[row].abs());
+            norms[row] > 0.0 && values[row] - bounds[row] <= band
         })
         .collect();
+    if near.is_empty() {
+        return Ok((near, Array2::zeros((0, beta.len()))));
+    }
+    let rows = constraints.gather_rows(&near)?;
+    let (tight, places): (Vec<usize>, Vec<usize>) = slacks(&rows, beta)
+        .iter()
+        .enumerate()
+        .filter(|(_, (slack, band))| slack <= band)
+        .map(|(place, _)| (near[place], place))
+        .unzip();
     if tight.is_empty() {
         return Ok((tight, Array2::zeros((0, beta.len()))));
     }
-    let normals = fast_abt(&constraints.gather_rows(&tight)?.a, slopes);
+    let normals = fast_abt(&rows.a.select(ndarray::Axis(0), &places), slopes);
     let face = positive_multiplier_face(&normals, &-rhs).ok_or_else(
         || {
             CustomFamilyError::trial_point(format!(
@@ -575,9 +671,8 @@ mod tests {
         );
     }
 
-    /// A coefficient off its bound by less than any rounding of the others is back on it after
-    /// the step, whether the wall was pinned, met on the way or reached along a negative
-    /// direction.
+    /// A coefficient off its bound by less than any rounding of the others ends exactly on it,
+    /// also where the wall is met on the way or reached along a negative direction.
     #[test]
     fn a_bounded_coefficient_ends_exactly_on_its_bound() {
         let set = walls(
@@ -587,10 +682,8 @@ mod tests {
         let coupled = array![[3.0, 0.7, 0.2], [0.7, 2.0, 0.5], [0.2, 0.5, 4.0]];
         let metric = array![3.0, 2.0, 4.0];
         let beta = array![1e-20, 0.3, -0.7];
-        let (model, step) =
-            solve(&coupled, &array![-5.0, 0.1, -2.0], &metric, &beta, &set, 100.0);
-        assert_eq!(model.pinned, vec![0]);
-        assert_eq!((&beta + &step)[0], 0.0, "pinned");
+        let (_, step) = solve(&coupled, &array![-5.0, 0.1, -2.0], &metric, &beta, &set, 100.0);
+        assert_eq!((&beta + &step)[0], 0.0, "beside it");
         assert!((&beta + &step)[1] > 0.0);
         let (_, step) = solve(&coupled, &array![-5.0, -9.0, -2.0], &metric, &beta, &set, 100.0);
         assert_eq!((&beta + &step).slice(s![..2]), array![0.0, 0.0], "met on the way");
@@ -613,6 +706,56 @@ mod tests {
         let reached = &beta + &step;
         assert_eq!(reached[0], 0.0);
         assert!((reached[1] - end[1]).abs() < 1e-12, "{reached}");
+    }
+
+    /// Every row the step ends on has a slack of zero by its own terms, whatever its weights, and
+    /// also where the step alone passes a second one by less than the solver's tolerance.
+    #[test]
+    fn a_row_of_several_coefficients_ends_on_its_bound() {
+        let rows = array![[0.37, 1.0, 0.0], [0.21, 0.4, -0.9]];
+        let curvature = array![[3e6, 0.7, 0.2], [0.7, 2.0, 0.05], [0.2, 0.05, 4e-3]];
+        let beta = array![0.013, 1.7, -40.0];
+        for beyond in [0.0, 5e-9, -5e-9] {
+            // Along the first row, up to `beyond` of the second one's bound.
+            let along = array![1.0, -0.37, 0.7];
+            let end = &beta + &along;
+            let bounds = array![rows.row(0).dot(&beta), rows.row(1).dot(&end) + beyond];
+            let set = walls(rows.clone(), bounds);
+            let rhs = curvature.dot(&along) - &rows.row(0) * 3.0;
+            let sizes = curvature.diag().to_owned();
+            let (model, step) = solve(&curvature, &rhs, &sizes, &beta, &set, 1e6);
+            assert_eq!(model.pinned, vec![0]);
+            let ends = slacks(&set.to_dense().expect("rows"), &(&beta + &step));
+            assert!(ends[0].0.abs() <= ends[0].1, "{beyond:e}: {ends:?}");
+            assert!(ends[1].0 >= -ends[1].1, "{beyond:e}: {ends:?}");
+            assert_close(&step, along.as_slice().expect("contiguous"), 1e-7);
+        }
+    }
+
+    /// The minimum lies 5e-9 inside a bound, held there by a penalty of `e¹⁹`, and the slope at the
+    /// iterate points at the bound by less than it can matter. The bound is not taken for a wall.
+    #[test]
+    fn a_bound_near_a_strongly_penalized_minimum_does_not_pin() {
+        let set = walls(array![[1.0, 0.0]], array![0.0]);
+        let root = 19.0_f64.exp().sqrt();
+        let (beta, sizes) = (array![5e-9, 0.3], Array1::ones(2));
+        let penalty = PenaltyRows {
+            root: array![[root, 0.0]],
+            place: array![root * beta[0]],
+        };
+        let at = Expansion {
+            curvature: &array![[1.0, 0.2], [0.2, 1.0]],
+            slope: &array![-1e-10, 0.0],
+            slope_band: &Array1::zeros(2),
+            scale: sizes.view(),
+            penalty: &penalty,
+        };
+        let model = FaceModel::new(at, &beta, Some(&set)).expect("model");
+        assert!(model.pinned.is_empty());
+        for radius in [1.0, 1e-12] {
+            let step = model.step(&beta, Some(&set), radius).expect("step");
+            assert!(model.reduction(&step) > 0.0, "{radius:e}: {step}");
+        }
     }
 
     /// Two copies of one wall pin one direction, and the unpinned copy does not
