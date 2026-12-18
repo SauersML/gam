@@ -829,7 +829,7 @@ const ACTIVE_SET_INTERIOR_SEED_MARGIN: f64 = 1e-6;
 
 /// The point of `{β : A·β ≥ b}` nearest to `point`, which is `point` itself where it satisfies
 /// the rows. Refused when no point does.
-pub(crate) fn nearest_feasible_point(
+pub fn nearest_feasible_point(
     point: &Array1<f64>,
     constraints: &LinearInequalityConstraints,
 ) -> Result<Array1<f64>, EstimationError> {

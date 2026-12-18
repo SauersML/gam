@@ -557,16 +557,9 @@ fn sample_standard(
             LinearCoefficientGeometry::Bounded { .. }
         )
     });
-    let constrained = saved_cone(model, &fit)
-        .map_err(|reason| format!("standard constrained-coefficient posterior: {reason}"))?
-        .is_some();
-    if has_bounded && constrained {
-        return Err(
-            "standard posterior sampling does not support a model that combines bounded() latent \
-             coordinates with linear inequality constraints"
-                .to_string(),
-        );
-    }
+    let cone = saved_cone(model, &fit)
+        .map_err(|reason| format!("standard constrained-coefficient posterior: {reason}"))?;
+    let constrained = cone.is_some();
     let is_gaussian = model.likelihood().is_gaussian_identity();
     let is_normal = is_gaussian && !has_bounded && !constrained;
     // Everything but the plain normal draws from the Gaussian working likelihood's own
@@ -587,7 +580,7 @@ fn sample_standard(
         return sample_normal_approximation(model, cfg, "standard gaussian posterior");
     }
     // The quadratic expansion of a Gaussian posterior is the posterior.
-    if constrained && is_gaussian {
+    if constrained && is_gaussian && !has_bounded {
         return sample_saved_posterior(&fit, cfg, None);
     }
 
@@ -603,9 +596,7 @@ fn sample_standard(
     let design = build_term_collection_design(data, &spec)
         .map_err(|e| format!("failed to build term collection design: {e}"))?;
 
-    // bounded() coefficients live on a nonlinear latent-logit chart rather
-    // than in the linear inequality polytope above. Keep their exact
-    // push-forward sampler separate.
+    // A bounded() coefficient is drawn as its logit and mapped into its interval.
     if has_bounded {
         let bounded_columns: Vec<gam_models::fit_orchestration::drivers::BoundedSampleColumn> =
             spec.linear_terms
@@ -622,7 +613,10 @@ fn sample_standard(
                     LinearCoefficientGeometry::Unconstrained => None,
                 })
                 .collect();
-        return sample_standard_bounded(model, cfg, &bounded_columns);
+        return match cone {
+            Some(law) => sample_bounded_beside_constraints(&fit, law, cfg, &bounded_columns),
+            None => sample_standard_bounded(model, cfg, &bounded_columns),
+        };
     }
 
     // Any other GLM: its exact posterior over the raw design, under the same prior weights
@@ -857,6 +851,31 @@ fn sample_standard_bounded(
     .map_err(|e| format!("standard bounded-coefficient posterior sampling failed: {e}"))?;
 
     Ok(PosteriorSamples::independent(samples, InferenceCovarianceMode::Conditional))
+}
+
+/// Draws of a fit with constraints beside its `bounded()` coefficients. In the tangent of the
+/// intervals its posterior is the saved normal cut off at the constraints, which read no bounded
+/// coefficient, and every draw goes from there into the intervals.
+fn sample_bounded_beside_constraints(
+    fit: &UnifiedFitResult,
+    law: &ConstrainedPosteriorGeometry,
+    cfg: &SamplingConfig,
+    bounded_columns: &[gam_models::fit_orchestration::drivers::BoundedSampleColumn],
+) -> Result<PosteriorSamples, String> {
+    let maps = bounded_columns
+        .iter()
+        .map(|column| {
+            let into_interval = column
+                .interval_map(&law.mode, &fit.beta)
+                .map_err(|error| format!("bounded posterior draws: {error}"))?;
+            Ok((column.col_idx, into_interval))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    sample_bent_posterior(fit, cfg, None, |mut draws| {
+        for (column, into_interval) in &maps {
+            draws.column_mut(*column).mapv_inplace(into_interval);
+        }
+    })
 }
 
 /// Draws from the posterior of a saved fit at its smoothing parameters.

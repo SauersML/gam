@@ -5,8 +5,9 @@ use csv::StringRecord;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
 use gam_problem::BlockRole;
 use gam_linalg::utils::splitmix64;
+use gam_math::probability::signed_probit_logcdf_and_mills_ratio;
 use gam_models::fit_orchestration::{
-    FitConfig, FitRequest, FitResult, fit_from_formula, fit_model, materialize,
+    FitConfig, FitRequest, FitResult, StandardFitResult, fit_from_formula, fit_model, materialize,
 };
 use gam_models::multinomial::MultinomialFitRequest;
 use gam_models::survival::lognormal_kernel::{FrailtyScale, FrailtySpec, HazardLoading};
@@ -146,6 +147,132 @@ fn a_bounded_fit_reports_its_deviance_and_its_log_density() {
         close(fit.deviance, deviance, "deviance");
         close(fit.log_likelihood, log_likelihood, "log-likelihood");
     }
+}
+
+fn standard(data: &EncodedDataset, formula: &str, name: &str) -> StandardFitResult {
+    match fit_from_formula(formula, data, &family(name)) {
+        Ok(FitResult::Standard(fit)) => fit,
+        Ok(_) => panic!("{formula}: expected a standard fit"),
+        Err(error) => panic!("{formula}: {error}"),
+    }
+}
+
+/// A slope that the data pull across its bound, beside a coefficient in an interval. The posterior
+/// of the slope is a normal one cut off at zero, whose mean and variance have a closed form in the
+/// centre and the curvature that the fit saves.
+#[test]
+fn a_constraint_holds_beside_a_bounded_coefficient() {
+    let data = table();
+    for (response, name, sign) in
+        [("y", "gaussian", 1.0), ("positive", "gamma", 1.0), ("binary", "binomial", -1.0)]
+    {
+        let held = if sign > 0.0 { "nonnegative(x)" } else { "nonpositive(x)" };
+        let formula = format!("{response} ~ {held} + bounded(z, min=-1, max=1)");
+        let fit = standard(&data, &formula, name).fit;
+        assert!(-1.0 < fit.beta[2] && fit.beta[2] < 1.0, "{formula}: {}", fit.beta);
+        let geometry = fit.geometry.as_ref().expect("the curvature");
+        let law = geometry.constrained_posterior.as_ref().expect("the posterior cut off at zero");
+        assert!(law.mode[1].abs() < 1e-8, "{formula}: the mode {} is not on the bound", law.mode);
+
+        let h = geometry.penalized_hessian.as_array();
+        let minor = |i: usize, j: usize| {
+            let rows = [(i + 1) % 3, (i + 2) % 3];
+            let columns = [(j + 1) % 3, (j + 2) % 3];
+            h[[rows[0], columns[0]]] * h[[rows[1], columns[1]]]
+                - h[[rows[0], columns[1]]] * h[[rows[1], columns[0]]]
+        };
+        let determinant: f64 = (0..3).map(|j| h[[1, j]] * minor(1, j)).sum();
+        let scale = fit.coefficient_covariance_scale().expect("the scale");
+        let error = (scale * minor(1, 1) / determinant).sqrt();
+        let centre = law.unconstrained_center().expect("the centre")[1];
+        let reach = sign * centre / error;
+        assert!(reach < 0.0, "{formula}: the free slope {centre} satisfies the constraint");
+        let (_, pull) = signed_probit_logcdf_and_mills_ratio(reach);
+        let mean = centre + sign * error * pull;
+        let variance = error * error * (1.0 - reach * pull - pull * pull);
+        let covariance = fit.beta_covariance().expect("the covariance");
+        for (what, got, want) in
+            [("mean", fit.beta[1], mean), ("variance", covariance[[1, 1]], variance)]
+        {
+            assert!((got / want - 1.0).abs() < 1e-5, "{formula}: {what} {got:e}, not {want:e}");
+        }
+    }
+}
+
+/// A bound out of reach changes nothing, and one that zero does not satisfy is one like any other.
+/// The dispersion is then that of the residuals at the bound, ten times those of the free fit.
+#[test]
+fn the_place_of_a_bound_beside_a_bounded_coefficient() {
+    let data = table();
+    let fit = |limits: &str| {
+        let formula =
+            format!("y ~ linear(x{limits}, double_penalty=false) + bounded(z, min=-1, max=1)");
+        standard(&data, &formula, "gaussian").fit
+    };
+    let (free, far) = (fit(""), fit(", min=-50"));
+    let apart = (&free.beta - &far.beta).iter().fold(0.0_f64, |most, gap| most.max(gap.abs()));
+    assert!(apart < 1e-6, "{} without a bound, {} with a far one", free.beta, far.beta);
+    let ratio = far.standard_deviation / free.standard_deviation;
+    assert!((ratio - 1.0).abs() < 1e-6, "the far bound moves the noise by {ratio}");
+
+    let held = fit(", min=2");
+    assert!((2.0..2.1).contains(&held.beta[1]), "the slope {} under min=2", held.beta[1]);
+    let column = |name: &str| {
+        let at = data.headers.iter().position(|header| header == name).expect("the column");
+        data.values.column(at).to_owned()
+    };
+    let rest = column("y") - column("x") * 2.0;
+    let spread = rest.std(1.0);
+    let ratio = held.standard_deviation / spread;
+    assert!((ratio - 1.0).abs() < 0.05, "noise {} of {spread}", held.standard_deviation);
+}
+
+/// The strength of a smooth and the dispersion are chosen together beside the constraint, and the
+/// smooth of a covariate without an effect takes nothing from the noise.
+#[test]
+fn a_smooth_beside_a_constraint_and_a_bounded_coefficient() {
+    let data = table();
+    let plain = "y ~ nonnegative(x) + bounded(z, min=-1, max=1)";
+    let [plain, smooth] = [plain.to_string(), format!("{plain} + s(time)")]
+        .map(|formula| standard(&data, &formula, "gaussian").fit);
+    assert!((0.0..0.05).contains(&smooth.beta[1]), "slope {:e}", smooth.beta[1]);
+    let ratio = smooth.standard_deviation / plain.standard_deviation;
+    assert!((ratio - 1.0).abs() < 0.1, "the smooth changes the noise by {ratio}");
+}
+
+/// A shape is a set of constraints too. The response falls, so a rising curve ends up flat.
+#[test]
+fn a_shape_holds_beside_a_bounded_coefficient() {
+    let data = table();
+    let formula = "y ~ s(x, shape=monotone_increasing) + bounded(z, min=-1, max=1)";
+    let result = standard(&data, formula, "gaussian");
+    let column = |name: &str| {
+        let at = data.headers.iter().position(|header| header == name).expect("the column");
+        data.values.column(at).to_owned()
+    };
+    let beta = &result.fit.beta;
+    let curve = result.design.design.to_dense().dot(beta) - column("z") * beta[1];
+    let x = column("x");
+    let mut order: Vec<usize> = (0..N).collect();
+    order.sort_by(|&a, &b| x[a].total_cmp(&x[b]));
+    for pair in order.windows(2) {
+        let step = curve[pair[1]] - curve[pair[0]];
+        assert!(step >= -1e-6, "the curve falls by {:.2e} at x = {}", -step, x[pair[1]]);
+    }
+    let rise = curve[order[N - 1]] - curve[order[0]];
+    assert!(rise < 0.2, "a flat curve rises by {rise}");
+}
+
+/// Without noise the posterior is the mode alone, and the slope of a constant is the bound itself.
+#[test]
+fn a_constant_response_beside_a_bounded_coefficient_has_the_slope_zero() {
+    let row = |x: i32| [x, 7 * x % 40, 2].map(|value| value.to_string()).to_vec();
+    let rows = (0..40).map(|x| StringRecord::from(row(x)));
+    let headers = ["x", "z", "y"].map(String::from).to_vec();
+    let data = encode_recordswith_inferred_schema(headers, rows.collect()).expect("the fixture");
+    let formula = "y ~ nonnegative(x) + bounded(z, min=-1, max=1)";
+    let fit = standard(&data, formula, "gaussian").fit;
+    assert!((0.0..1e-6).contains(&fit.beta[1]), "the slope {:e} of a constant", fit.beta[1]);
 }
 
 /// A constant response leaves no dispersion, and without one there is no density to report.
