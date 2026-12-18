@@ -594,7 +594,7 @@ fn two_isotropic_smooths_have_no_design_derivative_across_the_pair() {
         let mut design = Array2::<f64>::zeros((n, p));
         design.slice_mut(ndarray::s![.., columns]).assign(&(local * 2.0));
         assert_eq!(first.row_chunk(0..n).expect("its rows"), design);
-        assert_eq!(first.forward_mul(u.view()).expect("its product"), design.dot(&u));
+        assert_eq!(first.forward_mul(u.view()), design.dot(&u));
     }
 
     // Two axes of one anisotropic group have one, whichever operator object serves each.
@@ -627,7 +627,7 @@ fn two_isotropic_smooths_have_no_design_derivative_across_the_pair() {
 }
 
 #[test]
-fn rowwise_kronecker_psi_row_chunks_are_window_consistent() {
+fn a_lifted_design_derivative_has_the_rows_and_products_of_its_matrix() {
     let first = array![[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]];
     let second_diag = array![[0.5, 1.0], [1.5, 2.0], [2.5, 3.0]];
     let second_cross = array![[-1.0, 0.25], [-1.5, 0.5], [-2.0, 0.75]];
@@ -644,39 +644,19 @@ fn rowwise_kronecker_psi_row_chunks_are_window_consistent() {
     let time_b = Arc::new(array![[0.25, 2.0], [-1.0, 0.75], [0.0, 1.25]]);
     let op = build_rowwise_kronecker_psi_operator(base, vec![time_a, time_b])
         .expect("rowwise kronecker psi operator");
-    let mat = op
-        .as_materializable()
-        .expect("rowwise operator dense reference");
-    let rows = 1..5;
-
-    let first_dense = mat.materialize_first(0).expect("dense first");
-    let first_chunk = op.row_chunk_first(0, rows.clone()).expect("chunk first");
-    assert_eq!(
-        first_chunk,
-        first_dense.slice(ndarray::s![rows.clone(), ..]).to_owned()
-    );
-
-    let diag_full = op
-        .row_chunk_second_diag(0, 0..op.n_data())
-        .expect("full row-chunk diag");
-    let diag_chunk = op
-        .row_chunk_second_diag(0, rows.clone())
-        .expect("chunk diag");
-    assert_eq!(
-        diag_chunk,
-        diag_full.slice(ndarray::s![rows.clone(), ..]).to_owned()
-    );
-
-    let cross_full = op
-        .row_chunk_second_cross(0, 1, 0..op.n_data())
-        .expect("full row-chunk cross");
-    let cross_chunk = op
-        .row_chunk_second_cross(0, 1, rows.clone())
-        .expect("chunk cross");
-    assert_eq!(
-        cross_chunk,
-        cross_full.slice(ndarray::s![rows, ..]).to_owned()
-    );
+    for derivative in
+        [PsiDerivative::First(0), PsiDerivative::Second(0, 0), PsiDerivative::Second(0, 1)]
+    {
+        let whole = op.matrix(derivative).expect("a derivative");
+        let rows = op.row_chunk(derivative, 1..5).expect("its rows");
+        assert_eq!(rows, whole.slice(ndarray::s![1..5, ..]), "{derivative:?}");
+        let (u, v) = (array![0.5, -1.0, 2.0, 0.25], array![1.0, -2.0, 0.5, 3.0, -1.0, 0.75]);
+        let forward = op.forward(derivative, &u.view()).expect("a product");
+        let back = op.transpose(derivative, &v.view()).expect("a product");
+        for (found, expected) in [(forward, whole.dot(&u)), (back, whole.t().dot(&v))] {
+            assert!((found - expected).iter().all(|gap| gap.abs() < 1e-13), "{derivative:?}");
+        }
+    }
 }
 
 /// Every row is `(radius, ‖δ‖, actual, predicted, ε_f)` and what must follow.

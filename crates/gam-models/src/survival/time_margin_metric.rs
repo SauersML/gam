@@ -29,7 +29,7 @@
 use crate::spatial_psi_bridge::{OwnedPenaltyPsiComponents, SpatialPsiAxisDesign, SpatialPsiBlockTransform};
 use crate::survival::location_scale::SurvivalCovariateTermBlockTemplate;
 use gam_linalg::matrix::{DesignMatrix, LinearOperator, symmetrize_in_place};
-use gam_problem::penalty_matrix::kronecker_product;
+use gam_problem::{PsiDerivative, penalty_matrix::kronecker_product};
 use ndarray::{Array1, Array2};
 
 /// `Ḡ_t`: the margin's exact L² Gram over its modeling interval divided by the
@@ -241,7 +241,7 @@ pub(crate) fn time_penalty_psi_components(
         if let Some(operator) = axis.operator.as_ref() {
             for i in axis.range.clone() {
                 let column = operator
-                    .forward_mul(axis.axis, &unit(i).view())
+                    .forward(PsiDerivative::First(axis.axis), &unit(i).view())
                     .map_err(|e| e.to_string())?;
                 columns.push((i, column));
             }
@@ -280,12 +280,9 @@ pub(crate) fn time_penalty_psi_components(
             if one_term {
                 let mut curved_columns = Vec::with_capacity(axes[a].range.len());
                 for i in axes[a].range.clone() {
-                    let column = if a == b {
-                        operator.forward_mul_second_diag(axes[a].axis, &unit(i).view())
-                    } else {
-                        operator.forward_mul_second_cross(axes[a].axis, axes[b].axis, &unit(i).view())
-                    }
-                    .map_err(|e| e.to_string())?;
+                    let second = PsiDerivative::Second(axes[a].axis, axes[b].axis);
+                    let column =
+                        operator.forward(second, &unit(i).view()).map_err(|e| e.to_string())?;
                     curved_columns.push((i, column));
                 }
                 let curved = transpose_rows(&curved_columns)?;

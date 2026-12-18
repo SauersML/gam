@@ -7,12 +7,14 @@
 
 use super::test_support::assert_jeffreys_walks;
 use super::*;
-use crate::custom_family::{CustomFamilyHyperLayout, EmbeddedImplicitPsiDerivativeOperator};
+use crate::custom_family::{CustomFamilyHyperLayout, EmbeddedPsiDerivatives};
 use gam_problem::EvalMode;
 use crate::survival::location_scale::{
     ResidualDistribution, SurvivalLocationScaleFamily, residual_distribution_inverse_link,
 };
-use gam_terms::basis::{ImplicitDesignPsiDerivative, initializewiggle_knots_from_seed};
+use gam_terms::basis::{
+    ImplicitDesignPsiDerivative, PsiDerivative, initializewiggle_knots_from_seed,
+};
 
 const N: usize = 12;
 const PT: usize = 3;
@@ -711,12 +713,12 @@ fn an_implicit_design_moves_like_its_dense_matrix_932() {
         1,
     ));
     let dense = axis(
-        base.materialize_first(0).expect("first derivative"),
-        vec![base.materialize_second_diag(0).expect("second derivative")],
+        base.matrix(PsiDerivative::First(0)).expect("first derivative"),
+        vec![base.matrix(PsiDerivative::Second(0, 0)).expect("second derivative")],
     );
     let mut implicit = axis(Array2::zeros((0, 0)), vec![Array2::zeros((0, 0))]);
     implicit.implicit_operator = Some(Arc::new(
-        EmbeddedImplicitPsiDerivativeOperator::new(base, 0..PT, PT).expect("operator"),
+        EmbeddedPsiDerivatives::new(base, 0..PT, PT).expect("operator"),
     ));
     let family = binomial(StandardLink::Logit, case_weights());
     let designs = [design(N, PT, 0.4), design(N, PLS, 1.9)];

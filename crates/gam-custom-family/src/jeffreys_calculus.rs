@@ -571,7 +571,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
                     &policy,
                 )?;
                 for direction in directions.columns() {
-                    let moved = design.forward_mul(direction)?;
+                    let moved = design.forward_mul(direction);
                     let predictor = self.specs[block].design.apply_view(direction);
                     if moved.dot(&moved) > still * still * predictor.dot(&predictor) {
                         return Err(refuse(block, "design"));
