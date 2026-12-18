@@ -163,7 +163,7 @@ fn radial_triplets_are_derivatives() {
         }
     };
     let scale_free = |r| {
-        let kernel = PolyharmonicBlockCoeff::new(1.0, 3);
+        let kernel = LogPower::polyharmonic(1.0, 3);
         let [value, first, second] = kernel.derivatives(r).expect("the derivatives");
         (value, first, second)
     };
@@ -276,6 +276,243 @@ fn matern_penalties_have_mixed_derivatives_for_two_axes() {
     assert!(!mixed.is_empty() && mixed.iter().all(|penalty| penalty.matrix.dim() == (width, width)));
 }
 
+/// `(−Δ)^m φ = δ`: known solutions, and `−Δ` of the one of order `m` is the one of order `m − 1` up
+/// to a multiple of `r^{2m−2−d}`, which only the logarithmic orders leave. Half-integer orders have
+/// the logarithm in odd dimensions, whole ones in even dimensions.
+#[test]
+fn polyharmonic_kernels_are_fundamental_solutions_in_every_dimension() {
+    for (m, d, constant, logarithmic) in [
+        (1.0, 2, -1.0 / (2.0 * PI), true),
+        (2.0, 2, 1.0 / (8.0 * PI), true),
+        (3.0, 4, 1.0 / (64.0 * PI * PI), true),
+        (0.5, 1, -1.0 / PI, true),
+        (1.5, 1, 1.0 / (2.0 * PI), true),
+        (1.5, 3, -1.0 / (2.0 * PI * PI), true),
+        (2.5, 3, 1.0 / (12.0 * PI * PI), true),
+        (1.0, 3, 1.0 / (4.0 * PI), false),
+        (2.0, 3, -1.0 / (8.0 * PI), false),
+        (2.0, 1, 1.0 / 12.0, false),
+    ] {
+        let (found, log) = polyharmonic_constant(m, d);
+        assert_eq!(log, logarithmic, "m={m} d={d}");
+        assert_near(found, constant, 2e-12, format_args!("m={m} d={d}"));
+    }
+    for d in 1..=9_usize {
+        for m in (3..=20).map(|twice| 0.5 * f64::from(twice)) {
+            let kernel = LogPower::polyharmonic(m, d);
+            let (_, logarithmic) = kernel.exponent_and_log();
+            let [near, far] = [0.7_f64, 2.9].map(|r| {
+                let [_, first, second] = kernel.derivatives(r).expect("the derivatives");
+                let (slope, lower) =
+                    ((d as f64 - 1.0) * first / r, polyharmonic_kernel(r, m - 1.0, d));
+                let unit = r.powf(2.0 * m - 2.0 - d as f64);
+                let size = second.abs() + slope.abs() + lower.abs();
+                ((-second - slope - lower) / unit, size / unit)
+            });
+            let band = 1e-12 * (near.1 + far.1);
+            assert!(
+                (near.0 - far.0).abs() <= band && (logarithmic || near.0.abs() <= band),
+                "m={m} d={d}: −Δφ_m − φ_(m−1) is {near:?} and {far:?} units"
+            );
+        }
+    }
+}
+
+/// `c·r³` and `c·r⁴ ln r`: four derivatives, `q = φ'/r` and `t = q'/r`.
+#[test]
+fn a_power_of_the_distance_has_its_derivatives_and_its_limits_at_a_center() {
+    for (m, d, logarithmic) in [(2, 1, false), (4, 5, false), (3, 2, true), (5, 6, true)] {
+        let order = m as f64;
+        let (c, log) = polyharmonic_constant(order, d);
+        assert_eq!(log, logarithmic, "m={m} d={d}");
+        let found = |r: f64| -> ([f64; 5], [f64; 2]) {
+            let derivatives = LogPower::polyharmonic(order, d).derivatives(r);
+            (derivatives.expect("a distance"), polyharmonic_quotients(r, m, d))
+        };
+        for r in [1e-40_f64, 1e-12, 0.2, 1.0, 12.0, 1e40] {
+            let (l, square, cube) = (r.ln(), r * r, r.powi(3));
+            let (derivatives, quotients) = if logarithmic {
+                let slope = 4.0 * l + 1.0;
+                let bend = square * (12.0 * l + 7.0);
+                (
+                    [r * cube * l, cube * slope, bend, r * (24.0 * l + 26.0), 24.0 * l + 50.0],
+                    [square * slope, 8.0 * l + 6.0],
+                )
+            } else {
+                ([cube, 3.0 * square, 6.0 * r, 6.0, 0.0], [3.0 * r, 3.0 / r])
+            };
+            let (value, quotient) = found(r);
+            let exact = derivatives.into_iter().chain(quotients);
+            for (part, (got, exact)) in value.into_iter().chain(quotient).zip(exact).enumerate() {
+                assert_near(got, c * exact, 2e-12, format_args!("m={m} d={d} r={r}, {part}"));
+            }
+        }
+        let infinite = f64::INFINITY.copysign(c);
+        let at_center = if logarithmic {
+            ([0.0, 0.0, 0.0, 0.0, -infinite], [0.0, -infinite])
+        } else {
+            ([0.0, 0.0, 0.0, 6.0 * c, 0.0], [0.0, infinite])
+        };
+        assert_eq!(found(0.0), at_center, "m={m} d={d}");
+    }
+}
+
+/// `K₀` and `K₁` on both sides of `x = 2`, where a series gives way to a Chebyshev fit, against
+/// `mpmath.besselk` with 50 digits. A step there is a step of the kernel in its length scale.
+#[test]
+fn bessel_functions_have_fourteen_digits() {
+    for [x, k0, k1] in [
+        [1e-08, 18.536612259610777, 99999999.9999999],
+        [0.0001, 9.326271913450276, 9999.999508686404],
+        [0.01, 4.721244730161095, 99.97389411829624],
+        [0.1, 2.4270690247020164, 9.853844780870606],
+        [0.5, 0.9244190712276659, 1.656441120003301],
+        [1.0, 0.42102443824070834, 0.6019072301972346],
+        [1.5, 0.21380556264752573, 0.2773878004568438],
+        [1.99, 0.1153017675517768, 0.14171756162240132],
+        [2.0, 0.11389387274953344, 0.13986588181652243],
+        [2.01, 0.11250436099872804, 0.1380408773192077],
+        [2.5, 0.06234755320036619, 0.07389081634774707],
+        [3.0, 0.03473950438627925, 0.040156431128194184],
+        [5.0, 0.0036910983340425942, 0.004044613445452165],
+        [8.0, 0.0001464707052228154, 0.00015536921180500115],
+        [12.0, 2.2008253973114916e-06, 2.290757464767188e-06],
+        [20.0, 5.741237815336525e-10, 5.883057969557038e-10],
+        [50.0, 3.4101677497894956e-23, 3.4441022267175555e-23],
+        [150.0, 7.336371406107646e-67, 7.36078548876807e-67],
+        [400.0, 1.199780043200976e-175, 1.2012788332610325e-175],
+        [700.0, 4.669776431685377e-306, 4.6731107967079664e-306],
+    ] {
+        assert_near(bessel_k0_stable(x), k0, 8e-15, format_args!("K0({x})"));
+        assert_near(bessel_k1_stable(x), k1, 8e-15, format_args!("K1({x})"));
+    }
+}
+
+/// Points in general position in `[−1, 1]^dim`.
+fn scattered(count: usize, dim: usize) -> Array2<f64> {
+    Array2::from_shape_fn((count, dim), |(row, axis)| {
+        2.0 * ((row as f64 + 1.0) * (axis as f64 + 1.5).sqrt()).fract() - 1.0
+    })
+}
+
+/// gam#3020: in even dimensions the odd orders of the series are zero. One that ended at the first
+/// of them missed every order past `r⁴`.
+#[test]
+fn the_reduced_kernel_is_the_kernel_without_its_polynomial_3020() {
+    let (p, s, d) = (2, 1, 2);
+    for length_scale in [0.7, 1.0] {
+        let (kernel, kappa) = (Hybrid { p, s, d, length_scale }.kernel(), 1.0 / length_scale);
+        let coefficients = duchon_partial_fraction_coeffs(p, s, kappa);
+        for r in (1..=56).map(|step| 0.05 * f64::from(step)) {
+            let powers =
+                coefficients.powers().map(|(m, a)| a * polyharmonic_kernel(r, m as f64, d));
+            let materns = coefficients
+                .materns()
+                .map(|(n, b)| b * duchon_matern_block(r, kappa, n, d).expect("a Matérn part"));
+            let parts: Vec<f64> = powers.chain(materns).collect();
+            let head = duchon_center_polynomial(r, kappa, p, s, d);
+            let size = parts.iter().map(|part| part.abs()).sum::<f64>() + head.abs();
+            let band = gam_linalg::roundoff::accumulation_band(2 * (parts.len() + 2), size);
+            let expected = kernel.value(r).expect("the value") - head;
+            let reduced = kernel.reduced_value(r).expect("the reduced kernel");
+            assert!(
+                (reduced - expected).abs() <= band,
+                "ℓ={length_scale} r={r}: {reduced:e} is not {expected:e} within {band:e}"
+            );
+        }
+    }
+}
+
+/// gam#4558: for `p = s = 2` in one dimension and `z = r/ℓ` the reduced kernel is
+/// `ℓ⁷ Σ_{k≥4} (5 − k)/4·(−z)^k/k!`. At `ℓ = 100` the kernel is 1.25e14 and its reduced value at
+/// `r = 1` is 1e4, so their difference would keep seven digits.
+#[test]
+fn the_reduced_kernel_keeps_its_digits_at_a_long_length_scale_4558() {
+    for length_scale in [0.5_f64, 1.0, 10.0, 100.0] {
+        let kernel = Hybrid { p: 2, s: 2, d: 1, length_scale }.kernel();
+        assert_eq!(kernel.reduced_value(0.0).expect("the center"), 0.0);
+        for r in [1e-8, 1e-4, 0.01, 0.1, 0.25, 0.5, 1.0, 1.5, 2.0] {
+            let z = r / length_scale;
+            let (mut series, mut power) = (0.0, z.powi(4) / 24.0);
+            for k in (4..60).map(f64::from) {
+                series += 0.25 * (5.0 - k) * power;
+                power *= -z / (k + 1.0);
+            }
+            let reduced = kernel.reduced_value(r).expect("the reduced kernel");
+            let exact = length_scale.powi(7) * series;
+            assert_near(reduced, exact, 1e-12, format_args!("ℓ={length_scale} r={r}"));
+        }
+    }
+}
+
+/// The two forms of the reduced kernel give one number where the second takes over.
+#[test]
+fn the_reduced_kernel_has_no_step_where_its_two_forms_meet() {
+    for d in 1..=8_usize {
+        for (p, s) in (d.div_ceil(2)..=4).flat_map(|p| (1..=3).map(move |s| (p, s))) {
+            // `κ` and `6/κ` are exact.
+            for length_scale in [1.0, 8.0] {
+                let kernel = Hybrid { p, s, d, length_scale }.kernel();
+                let [last, next] = [6.0, 6.0 * (1.0 + f64::EPSILON)]
+                    .map(|z| kernel.reduced_value(z * length_scale).expect("the reduced kernel"));
+                assert_near(next, last, 1e-11, format_args!("d={d} p={p} s={s} ℓ={length_scale}"));
+            }
+        }
+    }
+}
+
+/// gam#4558: the polynomials that the reduced kernel leaves out vanish on the side conditions. Both
+/// kernels give one penalty, here at a length scale where both keep their digits.
+#[test]
+fn the_reduced_kernel_gives_the_penalty_of_the_whole_one_4558() {
+    let (centers, lines) = (scattered(12, 1), DuchonNullspaceOrder::Linear);
+    let z = duchon_side_conditions(centers.view(), lines).expect("the side conditions");
+    let kernel = DuchonKernel::new(centers.view(), Some(0.5), 2.0, lines, None).expect("a kernel");
+    let reduced = kernel.bending_penalty(&z).expect("the penalty");
+    let whole = z.t().dot(&kernel.between_centers().expect("the values")).dot(&z);
+    let whole = whole * (kernel.chart.scale * kernel.chart.scale);
+    let largest = |values: &Array2<f64>| values.iter().fold(0.0_f64, |most, v| most.max(v.abs()));
+    let (gap, size) = (largest(&(&reduced - &whole)), largest(&whole));
+    assert!(gap <= 1e-10 * size, "the penalties of {size:e} differ by {gap:e}");
+}
+
+/// The kernel has the positive density `ρ^{−2p}(κ² + ρ²)^{−s}`, and `bending_penalty` refuses a
+/// penalty with a negative direction. Each of these had one. In 16 dimensions the parts of the
+/// kernel cancelled (gam#1424), in one the value at the center missed a part (gam#1604), and in two
+/// the reduced kernel missed the orders past `r⁴` (gam#3020).
+#[test]
+fn a_duchon_penalty_has_no_negative_direction() {
+    let lines = DuchonNullspaceOrder::Linear;
+    for (count, dim, power, length_scales) in [
+        (64, 16, 7.0, &[1.0][..]),
+        (12, 1, 2.0, &[0.5, 1.0, 10.0, 100.0]),
+        (12, 1, 3.0, &[0.5, 1.0, 10.0, 100.0]),
+        (30, 2, 1.0, &[0.7, 1.0]),
+    ] {
+        let centers = scattered(count, dim);
+        let z = duchon_side_conditions(centers.view(), lines).expect("the side conditions");
+        for &length_scale in length_scales {
+            DuchonKernel::new(centers.view(), Some(length_scale), power, lines, None)
+                .and_then(|kernel| kernel.bending_penalty(&z))
+                .unwrap_or_else(|error| panic!("d={dim} s={power} ℓ={length_scale}: {error}"));
+        }
+    }
+}
+
+/// `2s < d` is asked for whatever is free (#2278), and only without a length scale.
+#[test]
+fn a_power_that_is_too_high_is_refused_for_every_null_space_2278() {
+    for (length_scale, p, power, definite) in [
+        (None, 1, 1.0, false),
+        (None, 2, 1.0, false),
+        (None, 2, 0.5, true),
+        (Some(1.0), 2, 1.0, true),
+    ] {
+        let orders = validate_duchon_kernel_orders(length_scale, p, power, 2);
+        assert_eq!(orders.is_ok(), definite, "{length_scale:?} p={p} s={power}");
+    }
+}
+
 /// With this power and only the constants free, some weights on three centers have a negative
 /// penalty.
 #[test]
@@ -305,6 +542,49 @@ fn a_duchon_kernel_that_is_not_definite_is_refused() {
 fn a_singular_polyharmonic_kernel_is_infinite_at_a_center() {
     assert_eq!(polyharmonic_kernel(0.0, 2.0, 10), f64::INFINITY);
     assert_near(polyharmonic_kernel(1e-3, 2.0, 10), 1e18 / (8.0 * PI.powi(5)), 1e-12, "1e-3");
+}
+
+#[test]
+fn a_distance_neither_overflows_nor_vanishes() {
+    let root = std::f64::consts::SQRT_2;
+    for (components, norm) in [
+        (&[3.0, 4.0][..], 5.0),
+        (&[-0.0, 0.0], 0.0),
+        (&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 91.0_f64.sqrt()),
+        (&[1e200, 1e200], root * 1e200),
+        (&[1e-200, 1e-200], root * 1e-200),
+    ] {
+        let found = stable_euclidean_norm(components.iter().copied());
+        assert_near(found, norm, 2e-15, format_args!("{components:?}"));
+    }
+    for unusable in [[1.0, f64::NAN], [f64::INFINITY, 1.0]] {
+        assert_eq!(stable_euclidean_norm(unusable.into_iter()), f64::INFINITY);
+    }
+}
+
+/// #1033: past 1024 rows the largest distance is that of a sample, which was once the first rows.
+/// It was then half as large, and with it the range that is searched for a length scale.
+#[test]
+fn the_sampled_diameter_does_not_depend_on_the_number_of_rows_1033() {
+    for rows in [1000, 1025, 1500, 2000, 4000, 50_000] {
+        let x = Array2::from_shape_fn((rows, 1), |(row, _)| {
+            6.0 * row as f64 / (rows as f64 - 1.0) - 3.0
+        });
+        let (least, largest) = pairwise_distance_bounds_sampled(x.view()).expect("distances");
+        assert!(least > 0.0 && (largest - 6.0).abs() <= 0.06, "{rows}: {least} to {largest}");
+    }
+}
+
+/// Zero once became the length scale 1e-300 (#2469).
+#[test]
+fn a_length_scale_without_an_inverse_is_refused_2469() {
+    assert_eq!(duchon_inverse_length_scale(0.25, "a kernel").expect("an inverse"), 4.0);
+    for unusable in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e-310] {
+        let refused = duchon_inverse_length_scale(unusable, "a kernel").err().expect("a refusal");
+        let refused = refused.to_string();
+        let named = refused.contains("a kernel") && refused.contains(&format!("got {unusable}"));
+        assert!(named, "{unusable:e}: {refused}");
+    }
 }
 
 #[test]

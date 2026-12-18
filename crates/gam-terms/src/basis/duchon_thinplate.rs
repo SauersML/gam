@@ -1240,7 +1240,7 @@ pub enum ThinPlateKernel {
     /// `−r`, three covariates, or only the constants free.
     Linear,
     /// The polyharmonic kernel of the smallest order `m` with `2m > d`.
-    Polyharmonic(PolyharmonicBlockCoeff),
+    Polyharmonic(LogPower),
 }
 
 impl ThinPlateKernel {
@@ -1258,7 +1258,7 @@ impl ThinPlateKernel {
             Self::Cubic => dist2 * dist2.sqrt(),
             Self::LogQuadratic => 0.5 * dist2 * dist2.ln(),
             Self::Linear => -dist2.sqrt(),
-            Self::Polyharmonic(block) => block.eval(dist2.sqrt()),
+            Self::Polyharmonic(kernel) => kernel.value(dist2.sqrt()),
         })
     }
 
@@ -1268,7 +1268,7 @@ impl ThinPlateKernel {
             Self::Cubic => (3.0, false),
             Self::LogQuadratic => (2.0, true),
             Self::Linear => (1.0, false),
-            Self::Polyharmonic(block) => (block.power, block.is_log_case),
+            Self::Polyharmonic(kernel) => kernel.exponent_and_log(),
         }
     }
 
@@ -1360,7 +1360,7 @@ impl ThinPlateOrder {
             (1, _) | (_, 3) => ThinPlateKernel::Linear,
             (_, 1) => ThinPlateKernel::Cubic,
             (_, 2) => ThinPlateKernel::LogQuadratic,
-            (_, dimension) => ThinPlateKernel::Polyharmonic(PolyharmonicBlockCoeff::new(
+            (_, dimension) => ThinPlateKernel::Polyharmonic(LogPower::polyharmonic(
                 thin_plate_penalty_order(dimension) as f64,
                 dimension,
             )),
