@@ -4,7 +4,8 @@
 use crate::interval_reference::IntervalReference;
 use crate::probability::{
     beta_moment_matched_interval, binomial_proportion_interval, gamma_moment_matched_interval,
-    inverse_gaussian_moment_matched_interval, poisson_moment_matched_interval,
+    inverse_gaussian_moment_matched_interval, poisson_moment_matched_content,
+    poisson_moment_matched_interval, tweedie_moment_matched_content,
     tweedie_moment_matched_interval,
 };
 use gam_math::probability::is_binomial_trial_count;
@@ -44,6 +45,10 @@ impl MeanMoments {
 pub struct ObservationBand {
     pub lower: Array1<f64>,
     pub upper: Array1<f64>,
+    /// The probability the band holds under the law it was read from: the level for a continuous
+    /// response, and more than that by the atoms at its ends for a discrete one (gam#3534). `None`
+    /// for a binomial proportion of several trials, whose quantiles come without it.
+    pub content: Option<Array1<f64>>,
 }
 
 /// `Var(Y) = E[Var(Y | μ)] + Var(μ)` of a fresh response at every row, for a family whose dispersion
@@ -187,8 +192,7 @@ fn row_dispersion(
 /// gam#1194), so a row's ends are quantiles of a law in the response's own family, with its atoms, at
 /// the mean and the total variance `variance`. They lie on the response's support, and nothing clamps
 /// them. That law is the conditional one exactly where the mean is certain. A Gaussian response is
-/// centred on `μ` with the fit's `reference`. The band of a discrete response holds more than its
-/// level, by the atoms at its ends (gam#3534). `trials` are the trial counts of a proportion response,
+/// centred on `μ` with the fit's `reference`. `trials` are the trial counts of a proportion response,
 /// one per row (gam#4228).
 ///
 /// `None` for Student-t: its predictive is a Gaussian convolved with a scaled t, whose quantiles have
@@ -215,38 +219,55 @@ pub(crate) fn observation_band(
     }
     let half_width = reference.central_multiplier(level)?;
     let (low, high) = (0.5 * (1.0 - level), 0.5 * (1.0 + level));
-    let row_band = |row: usize| -> Option<(f64, f64)> {
+    let row_band = |row: usize| -> Option<(f64, f64, Option<f64>)> {
         let (mean, complement) = (moments.mean[row], moments.complement[row]);
         let total = variance[row];
+        // With no variance the law is a point mass, which its band holds whole.
+        let continuous = |ends: Option<(f64, f64)>| {
+            ends.map(|(lower, upper)| {
+                (lower, upper, Some(if total == 0.0 { 1.0 } else { level }))
+            })
+        };
         match response {
             ResponseFamily::Gaussian => {
                 let half = half_width * total.sqrt();
-                Some((mean - half, mean + half))
+                continuous(Some((mean - half, mean + half)))
             }
             // A negative binomial of variance `total`, which is the Poisson law at `total = mean`.
             ResponseFamily::Poisson | ResponseFamily::NegativeBinomial { .. } => {
-                poisson_moment_matched_interval(mean, total, low, high)
+                let (lower, upper) = poisson_moment_matched_interval(mean, total, low, high)?;
+                let content = poisson_moment_matched_content(mean, total, lower, upper);
+                Some((lower, upper, content))
             }
             ResponseFamily::Tweedie { p } => {
-                tweedie_moment_matched_interval(mean, 1.0, *p, total, low, high)
+                let (lower, upper) =
+                    tweedie_moment_matched_interval(mean, 1.0, *p, total, low, high)?;
+                let content = tweedie_moment_matched_content(mean, 1.0, *p, total, lower, upper);
+                Some((lower, upper, content))
             }
-            ResponseFamily::Gamma => gamma_moment_matched_interval(mean, total, low, high),
+            ResponseFamily::Gamma => {
+                continuous(gamma_moment_matched_interval(mean, total, low, high))
+            }
             ResponseFamily::InverseGaussian => {
-                inverse_gaussian_moment_matched_interval(mean, total, low, high)
+                continuous(inverse_gaussian_moment_matched_interval(mean, total, low, high))
             }
             ResponseFamily::Beta { .. } => {
-                beta_moment_matched_interval(mean, complement, total, low, high)
+                continuous(beta_moment_matched_interval(mean, complement, total, low, high))
             }
             ResponseFamily::Binomial | ResponseFamily::RoystonParmar => {
                 match trials.map(|trials| trials[row]).filter(|&count| count != 1.0) {
                     Some(count) => {
                         let spread = moments.variance[row];
                         binomial_proportion_interval(mean, complement, count, spread, low, high)
+                            .map(|(lower, upper)| (lower, upper, None))
                     }
                     // One trial: the quantiles of a law on {0, 1}, never a band between them.
                     None => {
                         let quantile = |tail: f64| f64::from(tail > 1.0 - mean);
-                        Some((quantile(low), quantile(high)))
+                        let (lower, upper) = (quantile(low), quantile(high));
+                        let zero = if lower == 0.0 { complement } else { 0.0 };
+                        let one = if upper == 1.0 { mean } else { 0.0 };
+                        Some((lower, upper, Some(zero + one)))
                     }
                 }
             }
@@ -269,6 +290,7 @@ pub(crate) fn observation_band(
     Ok(Some(ObservationBand {
         lower: bands.iter().map(|band| band.0).collect(),
         upper: bands.iter().map(|band| band.1).collect(),
+        content: bands.iter().map(|band| band.2).collect(),
     }))
 }
 
@@ -357,7 +379,7 @@ mod tests {
         let beta = ResponseFamily::Beta { phi: 1.0 };
         let saturated = at(beta.clone(), 40.0, 0.5);
         assert!(saturated.complement[0] > 0.0 && saturated.complement[0] < 1e-16);
-        let ObservationBand { lower, upper } =
+        let ObservationBand { lower, upper, .. } =
             band(&beta, &saturated, &fit, None).expect("a Beta band");
         assert!(0.0 <= lower[0] && lower[0] <= upper[0] && upper[0] <= 1.0);
 
@@ -368,6 +390,7 @@ mod tests {
         assert!(total[0] > 0.0 && total[0] == saturated.complement[0]);
         let held = band(&ResponseFamily::Binomial, &saturated, &fit, None).expect("a set");
         assert_eq!((held.lower[0], held.upper[0]), (1.0, 1.0));
+        assert_eq!(held.content.expect("its mass")[0], 1.0);
     }
 
     /// gam#3140: moments that no law of the family has are an error naming the row, never a symmetric
@@ -417,7 +440,7 @@ mod tests {
         );
     }
 
-    /// gam#3534: the band of an indicator is a set of support points.
+    /// gam#3534: the band of an indicator is a set of support points and states the mass it holds.
     #[test]
     fn an_indicator_band_is_a_set_of_support_points() {
         let fit = mean_fit(array![0.0], Array2::eye(1));
@@ -425,6 +448,10 @@ mod tests {
         let held = band(&ResponseFamily::RoystonParmar, &survival, &fit, None).expect("a set");
         assert_eq!(held.lower, array![0.0, 1.0, 0.0]);
         assert_eq!(held.upper, array![1.0, 1.0, 0.0]);
+        assert_eq!(
+            held.content.expect("its mass"),
+            array![1.0, 0.999, 1.0 - 0.001]
+        );
         // The quantile at exactly F(0) is the lower support point.
         let boundary = moments(array![0.25], array![0.0]);
         let held = observation_band(
