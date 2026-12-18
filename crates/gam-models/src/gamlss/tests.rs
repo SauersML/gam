@@ -1675,7 +1675,12 @@ pub(crate) fn binomial_location_scale_builder_refuses_log_sigma_intercept_3879()
         &None,
         &Array1::zeros(0),
     );
-    builder
+    let blocks = builder
         .build_blocks(&rho, &mean_design, &noise_design, None, None)
         .expect("#3879: the gauge-fixed log_sigma design builds");
+    // Without the declaration the solver reads the rank off the stored matrix, where a structural
+    // zero can stand above the eigensolver's band (#2921).
+    assert!(!mean_design.nullspace_dims.is_empty());
+    assert_eq!(blocks[0].nullspace_dims, mean_design.nullspace_dims);
+    assert_eq!(blocks[1].nullspace_dims, noise_design.nullspace_dims);
 }

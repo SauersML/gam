@@ -1,5 +1,8 @@
 ## Unreleased
 
+- **A yes/no fit with a noise formula knows which directions its penalties leave free.** It read them off
+  the eigenvalues of the stored penalty, where rounding can make a free direction look penalized. It now takes
+  the number known from the construction, as every other fit with a noise formula does.
 - **A bent link no longer refines its starting point at great cost.** The first fit under `linkwiggle()`, and
   the one before a search over length scales, only say where the next search starts. They still corrected their
   criterion for the shape of the posterior, and the result was thrown away. For a yes/no answer with 3,000
