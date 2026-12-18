@@ -1470,7 +1470,6 @@ impl GlmFullConformalSubstrate {
             gam_solve::estimate::reml::penalty_logdet::PenaltyPseudologdet::from_components(
                 &reselection.units,
                 &lambdas,
-                0.0,
             )
             .map_err(|error| {
                 format!(

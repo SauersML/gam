@@ -107,8 +107,8 @@ impl TruncatedEta<'_> {
 pub struct ScoreDerivative {
     /// `p̄′(z) = E_θ[φ(η)·∂η/∂z]`, on the probability scale.
     pub mean: Array1<f64>,
-    /// `∂Φ⁻¹(p̄)/∂z = p̄′/φ(Φ⁻¹(p̄))`, on the probit scale. NaN where `p̄` rounds to 0 or 1 and has no
-    /// finite probit.
+    /// `∂Φ⁻¹(p̄)/∂z = p̄′/φ(Φ⁻¹(p̄))`, on the probit scale, from the smaller of `p̄` and `1 − p̄` in
+    /// logarithms: finite also where `p̄` rounds to 0 or 1.
     pub probit: Array1<f64>,
 }
 
@@ -307,6 +307,8 @@ pub struct CredibleBand {
     pub standard_error: Array1<f64>,
     pub lower: Array1<f64>,
     pub upper: Array1<f64>,
+    /// [`MeanMoments::complement`].
+    pub complement: Array1<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -495,6 +497,7 @@ impl Posterior<'_> {
                     &mut band.standard_error,
                     &mut band.lower,
                     &mut band.upper,
+                    &mut band.complement,
                 ] {
                     values[row] = f64::NAN;
                 }
@@ -591,6 +594,7 @@ impl Posterior<'_> {
                 standard_error: moments.variance.mapv(f64::sqrt),
                 lower,
                 upper,
+                complement: moments.complement,
             },
             observation,
         ))

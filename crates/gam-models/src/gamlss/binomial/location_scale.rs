@@ -3,7 +3,6 @@
 // so `use super::*;` makes the sibling-concern symbols this module references
 // resolve through the parent namespace.
 use super::*;
-use gam_problem::HyperOperator;
 
 #[derive(Clone)]
 pub struct BinomialLocationScaleFamily {
@@ -98,28 +97,21 @@ impl ChannelRowFamily<2> for BinomialLocationScaleFamily {
             basis: Vec::new(),
         })
     }
-}
 
-impl crate::custom_family::JeffreysThirdInformationDerivative for BinomialLocationScaleFamily {
-    /// `{D³I[u, v, e_a]}` of the expected joint information the Jeffreys term reads (#2677).
-    fn third_directional_all_axes(
+    /// The expected information. The observed one grows on saturated misclassified rows exactly
+    /// where the expected one collapses and the prior must act (gam#1020).
+    fn jeffreys_information(
         &self,
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
-        d_beta_u_flat: &Array1<f64>,
-        d_beta_v_flat: &Array1<f64>,
-    ) -> Result<Option<Vec<Array2<f64>>>, String> {
+        directions: usize,
+    ) -> Result<Box<dyn PointDerivatives>, String> {
         let designs = likelihood_rows::predictor_designs(self, specs)?;
-        let rows = self.information_rows(block_states, 3)?;
-        let channels = rows.channels(&designs)?;
-        let axes = channels.hessians_along_both_and_each::<2, _>(
-            d_beta_u_flat,
-            d_beta_v_flat,
-            &rows.rows,
-        )?;
-        Ok(Some(axes.iter().map(RowCoeffOperator::to_dense).collect()))
+        self.information_rows(block_states, directions)?.derivatives(&designs)
     }
 }
+
+jeffreys_information_forms!(BinomialLocationScaleFamily, third);
 
 impl crate::custom_family::JeffreysArming for BinomialLocationScaleFamily {
     fn with_jeffreys_armed(
@@ -249,43 +241,9 @@ impl CustomFamily for BinomialLocationScaleFamily {
 
     design_motion_hooks!();
 
-    fn has_explicit_joint_hessian(&self) -> bool {
-        true
-    }
-
     joint_hessian_hooks!(stored: threshold_design, log_sigma_design);
 
-    fn joint_jeffreys_information_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-    ) -> Result<Option<Array2<f64>>, String> {
-        let designs = likelihood_rows::predictor_designs(self, specs)?;
-        self.information_rows(block_states, 0)?.hessian(&designs).map(Some)
-    }
-
-    fn joint_jeffreys_information_directional_derivative_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let designs = likelihood_rows::predictor_designs(self, specs)?;
-        self.information_rows(block_states, 1)?.hessian_along(&designs, d_beta_flat).map(Some)
-    }
-
-    fn joint_jeffreys_information_second_directional_derivative_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        d_beta_u_flat: &Array1<f64>,
-        d_betav_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let designs = likelihood_rows::predictor_designs(self, specs)?;
-        self.information_rows(block_states, 2)?
-            .hessian_along_both(&designs, d_beta_u_flat, d_betav_flat)
-            .map(Some)
-    }
+    jeffreys_information_hooks!();
 
     fn joint_jeffreys_information_contracted_trace_hessian_with_specs(
         &self,
@@ -293,10 +251,7 @@ impl CustomFamily for BinomialLocationScaleFamily {
         specs: &[ParameterBlockSpec],
         weight: &Array2<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        let designs = likelihood_rows::predictor_designs(self, specs)?;
-        let rows = self.information_rows(block_states, 2)?;
-        let channels = rows.channels(&designs)?;
-        Ok(Some(channels.trace_curvature::<2, _>(weight, &rows.rows)?.to_dense()))
+        self.jeffreys_information(block_states, specs, 2)?.trace_curvature(weight).map(Some)
     }
 
     fn jeffreys_third_information_derivative(

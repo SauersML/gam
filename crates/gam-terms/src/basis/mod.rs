@@ -31,7 +31,6 @@ mod cubic_regression;
 mod curve_penalties;
 mod derivative_penalty;
 pub(crate) mod duchon_kernel_math;
-mod duchon_pair_kernel;
 mod duchon_psi_derivatives;
 mod duchon_radial_profile;
 mod duchon_thinplate;
@@ -48,7 +47,6 @@ mod invariant_tie_break;
 pub mod matern_gradient;
 mod matern_kernel;
 mod duchon_penalties;
-mod duchon_operator_psi;
 mod matern_basis;
 mod matern_operators;
 mod normalized_penalty;
@@ -90,14 +88,13 @@ pub use bspline_eval::*;
 pub(crate) use bspline_rows::{
     BandedRows, BsplineRows, PeriodicBsplineRows, ROWS_PER_TASK, matrix_by_rows,
 };
-pub use center_selection::*;
+pub(crate) use center_selection::*;
 pub use cubic_regression::CubicRegressionBasis;
 pub(crate) use cubic_regression::{natural_cubic_chart, select_cr_knots};
 pub(crate) use curve_penalties::{CurvePenalties, with_placed_curve_ridge};
 pub use derivative_penalty::*;
 pub use duchon_kernel_math::*;
 pub(crate) use duchon_radial_profile::*;
-pub(crate) use duchon_pair_kernel::DuchonPairKernel;
 pub use duchon_psi_derivatives::*;
 pub use duchon_thinplate::*;
 pub use fixed::FixedBasis;
@@ -110,7 +107,6 @@ pub use ispline_boundary::*;
 pub use ispline_ramp::*;
 pub(crate) use matern_kernel::*;
 pub use duchon_penalties::*;
-pub use duchon_operator_psi::*;
 pub use matern_basis::*;
 pub(crate) use matern_operators::*;
 pub(crate) use normalized_penalty::*;
@@ -133,5 +129,3 @@ mod zz_basis_is_capacity_determined_2684_tests;
 
 #[cfg(test)]
 mod zz_duchon_axis_psi_2735_tests;
-#[cfg(test)]
-mod zz_duchon_chart_psi_979_tests;

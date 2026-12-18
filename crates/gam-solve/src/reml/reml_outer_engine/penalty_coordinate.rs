@@ -317,45 +317,21 @@ impl PenaltySubspaceTrace {
         gam_linalg::faer_ndarray::fast_av(&self.u_s, &proj_a)
     }
 
-    /// Apply the projected pseudo-inverse `K = U_S · H_proj⁻¹ · U_Sᵀ` to a
-    /// vector `a`, returning the minimum-norm solution `v = K · a` of the
-    /// system `H v = a` restricted to `range(S₊)`.
-    ///
-    /// This is the correct stand-in for `H⁻¹ · a` in all per-coordinate
-    /// outer-gradient/Hessian formulas when the rank-deficient LAML fix is
-    /// active (`penalty_subspace_trace = Some`). The full `H⁻¹ · a` solve
-    /// amplifies any component of `a` outside `range(H_free)` by
-    /// `1/σ_min(H_active_normal)` — which on large-scale survival
-    /// marginal-slope is ~10¹² and propagates into outer gradients of
-    /// magnitude 10¹⁴, suppressed by the envelope tripwire downstream and
-    /// killing every seed before the fit can take a step. Dropping the
-    /// `ker(M)` component of `a` is exactly what the cost `½ log|M|₊` demands —
-    /// that subspace is the cost's gauge, so the drop is bit-invariant for the
-    /// correction regardless of the residual's gauge-direction magnitude;
-    /// `ProjectedKktResidual::projected_into_reduced_range` certifies only that
-    /// the dropped component is genuinely invisible to this kernel (no retained-
-    /// range leakage / orthonormal `U_S`) before the IFT correction uses it. The
-    /// returned gradient lives on the identifiable manifold, matching the
-    /// projected `½ log|M|₊` term.
-    ///
-    /// Costs `O(p·r + r²)` for the two `U_S`-contractions plus the `r × r`
-    /// solve — strictly cheaper than the `O(p²)` full `hop.solve_multi`
-    /// when `r ≪ p`, and bounded regardless of `σ_min(H)`.
-    pub fn apply_pseudo_inverse(&self, a: &Array1<f64>) -> Array1<f64> {
-        // The one sensitivity operator (#935): the projected inverse action
-        // `U_S · H_proj⁻¹ · U_Sᵀ · a` has a single spelling, shared with every
-        // other consumer of `FittedInverse::Projected`.
-        self.sensitivity().apply(a)
-    }
-
     /// View this projected trace kernel as the unified `FitSensitivity`
     /// (#935) over the rank-deficient LAML convention `K = U_S · H_proj⁻¹ ·
     /// U_Sᵀ`. The trace machinery stays here; the *inverse action* is the
     /// shared operator, so no site can disagree about what `H⁻¹` means.
+    ///
+    /// `K a` is the minimum-norm solution of `H v = a` within `range(S₊)`, and stands for `H⁻¹ a`
+    /// in every per-coordinate formula of the outer gradient and Hessian. The full solve amplifies
+    /// a component of `a` outside that range by `1/σ_min` of `H` on the active normals, about 10¹²
+    /// on a large survival marginal-slope fit, where outer gradients of 10¹⁴ refused every seed.
+    /// The criterion `½ log|M|₊` does not see that subspace, so dropping the component changes no
+    /// correction; `ProjectedKktResidual::projected_into_reduced_range` certifies that this kernel
+    /// does not see it either. It costs `O(p·r + r²)` and the `r × r` solve.
     pub fn sensitivity(&self) -> crate::sensitivity::FitSensitivity<'_> {
         crate::sensitivity::FitSensitivity::from_projected(&self.u_s, &self.h_proj_inverse)
     }
-
 }
 
 /// An orthonormal `p × r` basis `B` and the eigenvalues `σ` a mode-response kernel divides by on
@@ -381,8 +357,8 @@ impl InvertedSpan {
     }
 
     /// The active eigenpairs of an exact dense spectral operator, with the regularized eigenvalues
-    /// its `solve` divides by. An operator priced from a root resolves `σ` wherever the root
-    /// resolves `√σ`, so its band is the square of the root's. Where an LLT proved a floor under
+    /// its `solve` divides by. One read off a root resolves the softest to the root's own relative
+    /// error, as [`InverseRoot::span`] does. Where an LLT proved a floor under
     /// `H`'s smallest eigenvalue, the computed one is at most its distance to that floor too high.
     /// A computed one below the floor is off by its own size, and the kernels were built from it:
     /// it keeps the eigensolver's band.
@@ -395,13 +371,13 @@ impl InvertedSpan {
             op.eigenvectors.select(ndarray::Axis(1), &active),
             active.iter().map(|&j| op.reg_eigenvalues[j]).collect(),
         );
-        if let Some(root) = &op.root {
-            span.rounding_band = root.band * root.band;
-        }
         let softest = active
             .iter()
             .map(|&j| op.raw_eigenvalues[j])
             .fold(f64::INFINITY, f64::min);
+        if let Some(root) = &op.root {
+            span.rounding_band = softest * root.logdet_error;
+        }
         if let Some(floor) = op.softest_floor.filter(|floor| softest > *floor) {
             span.rounding_band = span.rounding_band.min(softest - floor);
         }
@@ -412,8 +388,8 @@ impl InvertedSpan {
 /// `t₃ = vᵀ D_β M[v] v` along a unit `v`, at the provider's curvature scale, where `M` is the complete
 /// operator the mode response inverts (gam#2765). A provider that declares no corrections has a
 /// curvature that does not move with `β`, so its drift is zero and is not requested. Otherwise
-/// `hessian_derivative_correction(v) = −D_β M_logdet[v]` is applied along `v` without materializing
-/// it, and `mode_response_rhs_correction` adds the motion `D_β C[−v]·v` of the stationarity
+/// the provider's first-order drift `−D_β M_logdet[v]` is applied along `v` without materializing
+/// it, and [`ModeResponseMotion`] adds the motion `D_β C[−v]·v` of the stationarity
 /// operator's difference `C` from the log-determinant operator, with the same sign and scale; with
 /// no outer coordinate named it carries no explicit partial. When that difference moves but the
 /// provider declares its motion not supplied, `t₃` is the log-determinant operator's share alone
@@ -424,15 +400,15 @@ pub fn inner_mode_third_derivative(
 ) -> Result<(f64, CompletionShare), String> {
     let mut image = Array1::<f64>::zeros(direction.len());
     if provider.has_corrections()
-        && let Some(correction) = provider.hessian_derivative_correction_result(direction)?
+        && let Some(correction) = provider.first_along(direction)?
     {
         image += &correction.apply(direction);
     }
-    let completion = match provider.mode_response_rhs_correction() {
-        None => CompletionShare::Priced,
-        Some(_) if !provider.mode_response_rhs_correction_supplied() => CompletionShare::NotSupplied,
-        Some(correction) => {
-            image += &correction(None, None, direction, direction)?;
+    let completion = match provider.mode_response_motion() {
+        ModeResponseMotion::Constant => CompletionShare::Priced,
+        ModeResponseMotion::NotSupplied => CompletionShare::NotSupplied,
+        ModeResponseMotion::Supplied(motion) => {
+            image += &motion(None, None, direction, direction)?;
             CompletionShare::Priced
         }
     };

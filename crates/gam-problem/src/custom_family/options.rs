@@ -325,33 +325,6 @@ pub struct BlockwiseFitOptions {
     /// above it, because the remaining rows cannot bring the trial back under it. `None` sums
     /// every row; only the backtracking test sets it.
     pub early_exit_threshold: Option<f64>,
-    /// Stable public API for installing outer-score subsampling.
-    ///
-    /// Optional stratified row subsample used by outer-only score/gradient
-    /// passes. When `Some(s)`, outer score/gradient hot loops should iterate
-    /// only over `s.rows` and multiply each contribution by that row's
-    /// Horvitz-Thompson inverse-inclusion weight. Inner-PIRLS and final
-    /// covariance passes always run on the full data, so this field is
-    /// consulted only by outer-only call sites. Default `None` preserves the
-    /// full-data behavior. Wrapping in `Arc` keeps `Clone` cheap across the
-    /// many places `BlockwiseFitOptions` is duplicated per-eval.
-    pub outer_score_subsample: Option<Arc<crate::outer_subsample::OuterScoreSubsample>>,
-    /// Gate for marginal-slope families to auto-derive a stratified
-    /// outer-score subsample whenever the shared size rule picks `K < n` (see
-    /// `gam_models::marginal_slope_shared::auto_outer_score_subsample`).
-    ///
-    /// **Default `true`.** Auto-subsampling makes the early rho-gradient
-    /// evaluations unbiased stochastic estimators with relative noise about
-    /// `1/√K` (1 % at `K = 10_000`, 2 % at `K = 2_000`), then the family switches
-    /// back to full-data gradients for the remaining outer iterations. That
-    /// keeps large marginal-slope fits fast during the high-motion part of the
-    /// trajectory while preserving the default tight `outer_tol` polish on
-    /// exact gradients. For small datasets the auto path declines to install a
-    /// mask and the fit remains full-data throughout.
-    ///
-    /// When `outer_score_subsample` is already `Some(...)` the auto
-    /// path is bypassed entirely (caller-provided masks always win).
-    pub auto_outer_subsample: bool,
     /// The earlier fit's certified outer point to start from; see [`WarmStart`].
     pub warm_start: Option<WarmStart>,
     /// Penalties that span the blocks, with their current `log λ` from the outer ρ. They add
@@ -399,8 +372,6 @@ impl Default for BlockwiseFitOptions {
             use_outer_hessian: true,
             compute_covariance: false,
             early_exit_threshold: None,
-            outer_score_subsample: None,
-            auto_outer_subsample: true,
             warm_start: None,
             joint_penalties: None,
         }

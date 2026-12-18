@@ -112,7 +112,7 @@ impl<'a> Snapshot<'a> {
 
     fn explicit_score(&self, u: &Point) -> Array1<f64> {
         self.base
-            .explicit_score(&self.rows.derivative(&self.at, &[u]), Some(&self.rotated(&[u])))
+            .explicit_score(&self.rows.derivative(&self.at, &[u]), &self.rotated(&[u]))
             .expect("explicit score")
     }
 

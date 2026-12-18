@@ -121,7 +121,7 @@ fn fit_survival_location_scale_spec_from_outer(
     let fit = fit_custom_family_fixed_log_lambdas_from_owned_mode(
         &prepared.family,
         &prepared.blockspecs,
-        &crate::outer_subsample::exact_outer_options(&survival_blockwise_fit_options()),
+        &survival_blockwise_fit_options(),
         mode,
         theta,
         outer,
@@ -699,9 +699,7 @@ pub(crate) fn fit_survival_location_scale_terms(
                 }
                 other => other,
             };
-            let eval_options = crate::outer_subsample::exact_outer_options(
-                &survival_blockwise_fit_options(),
-            );
+            let eval_options = survival_blockwise_fit_options();
             let start = exact_mode_branch.candidates(eval_mode, theta, &rho).1;
             let owned = evaluate_custom_family_joint_hyper_owned(
                 &prepared.family,

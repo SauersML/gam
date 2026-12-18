@@ -42,12 +42,24 @@ def test_the_classes_are_the_sorted_labels(three) -> None:
     names = np.array(["alpha", "beta", "gamma"])
     words = {"x": frame["x"].tolist(), "y": names[classes].tolist()}
     numbers = {"x": frame["x"].tolist(), "y": frame["y"].tolist()}
+    whole = frame.assign(y=classes)
     shuffled = frame.sample(frac=1.0, random_state=123)
-    cases = ((words, names, 1e-9), (numbers, "012", 1e-9), (shuffled, "012", 1e-3))
+    cases = (
+        (words, names, 1e-9),
+        (numbers, "012", 1e-9),
+        (whole, "012", 1e-9),
+        (shuffled, "012", 1e-3),
+    )
     for data, labels, gap in cases:
         other = gamfit.fit(data, "y ~ s(x)", family="multinomial")
         assert list(other.classes_) == list(labels)
         np.testing.assert_allclose(np.asarray(other.predict(frame[["x"]])), fitted, atol=gap)
+
+
+def test_a_measurement_is_no_class(three) -> None:
+    frame = three[0].assign(y=np.linspace(0.0, 1.0, 700))
+    with pytest.raises(gamfit.errors.GamfitError, match="a measurement and not a class"):
+        gamfit.fit(frame, "y ~ x", family="multinomial")
 
 
 # A multinomial model once had no `save` and no `dumps`, and `loads` built another kind (#2078).

@@ -21,11 +21,12 @@
 //! weight. [`BendMotion`] has what the difference of the two matrices adds at second order.
 
 use super::hyper::TauGeometry;
+use super::penalized_root::PenalizedRoot;
 use super::reml_outer_engine::{
     DenseSpectralOperator, FreeCurvature, ModeResponseRhsCorrectionFn, SinglePredictorGlmDerivatives,
 };
 use super::*;
-use gam_linalg::matrix::{DesignMatrix, FiniteSignedWeightsView, LinearOperator as _};
+use gam_linalg::matrix::{DesignMatrix, LinearOperator as _};
 use gam_terms::construction::PenaltyFrame;
 
 /// The rows' curvature at one mode, prior weights included.
@@ -38,7 +39,7 @@ pub(crate) struct ExpectedCurvature {
     bend: Array1<f64>,
     bend_slope: Array1<f64>,
     /// `XᵀWX + S`, which the mode moves by.
-    inner: std::sync::OnceLock<Arc<DenseSpectralOperator>>,
+    inner: std::sync::OnceLock<Arc<PenalizedRoot>>,
 }
 
 /// How the bend `C = Xᵀdiag(W − w)X` moves with the coordinates beside the strengths.
@@ -159,36 +160,12 @@ impl<'a> RemlState<'a> {
         penalties: &[CanonicalPenalty],
         lambdas: &[f64],
     ) -> Result<Array2<f64>, EstimationError> {
-        let mut hessian = FiniteSignedWeightsView::try_from_array(&expected.weight)
-            .and_then(|weight| self.x().xt_diag_x_signed_op(weight))
-            .map_err(EstimationError::InvalidInput)?;
+        let mut hessian =
+            self.x().diag_xtw_x(&expected.weight).map_err(EstimationError::InvalidInput)?;
         for (penalty, &lambda) in penalties.iter().zip(lambdas) {
             penalty.accumulate_weighted(&mut hessian, lambda);
         }
         Ok(hessian)
-    }
-
-    /// `XᵀWX + S` at `bundle`'s point, decomposed once.
-    pub(super) fn learned_link_inner_operator(
-        &self,
-        rho: &Array1<f64>,
-        bundle: &EvalShared,
-        expected: &ExpectedCurvature,
-        penalty_rank: usize,
-    ) -> Result<Arc<DenseSpectralOperator>, EstimationError> {
-        if let Some(operator) = expected.inner.get() {
-            return Ok(Arc::clone(operator));
-        }
-        let pirls_result = bundle.pirls_result.as_ref();
-        let hessian = self.bundle_matrix_in_original_basis(pirls_result, bundle.h_total.as_ref());
-        let (operator, _) = self.identified_operator(
-            rho,
-            bundle,
-            &hessian,
-            pirls_result.finalweights.view(),
-            penalty_rank,
-        )?;
-        Ok(Arc::clone(expected.inner.get_or_init(|| Arc::new(operator))))
     }
 
     /// The determinant of the coefficients no penalty reaches, `None` where the penalties reach all.
@@ -228,7 +205,6 @@ impl<'a> RemlState<'a> {
         penalty_rank: usize,
         assembly: &mut super::assembly::InnerAssembly<'_>,
     ) -> Result<(), EstimationError> {
-        let inner = self.learned_link_inner_operator(rho, bundle, expected, penalty_rank)?;
         let hessian_rank = assembly.hessian_op.active_rank();
         assembly.free_curvature = self.free_curvature(
             bundle.pirls_result.as_ref(),
@@ -236,9 +212,17 @@ impl<'a> RemlState<'a> {
             hessian_rank,
             penalty_rank,
         )?;
+        let inner = match expected.inner.get() {
+            Some(inner) => Arc::clone(inner),
+            None => {
+                let weights = bundle.pirls_result.finalweights.view();
+                let factored = self.factored_rows(rho, bundle, weights)?;
+                Arc::clone(expected.inner.get_or_init(|| factored))
+            }
+        };
         assembly.mode_response_op = Some(inner);
         assembly.deriv_provider =
-            Some(Box::new(expected.derivatives(self.x(), BendMotion::Strengths)));
+            Some(Arc::new(expected.derivatives(self.x(), BendMotion::Strengths)));
         Ok(())
     }
 }

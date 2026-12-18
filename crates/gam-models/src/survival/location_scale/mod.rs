@@ -10,25 +10,27 @@
 //!                          smoothing-parameter layout, and `survival_fit_from_parts`.
 //! - `family`           — the `SurvivalLocationScaleFamily` struct and its small
 //!                          per-row state companions.
-//! - `row_kernel`       — the exact-Newton per-row likelihood kernel, the
-//!                          `RowKernel<9>` adapter, joint-quantity collection, and the
-//!                          ratio / log-pdf / survival-derivative math.
-//! - `wiggle_geometry`  — dynamic (link/time-wiggle) geometry assembly.
-//! - `dense_linalg`     — weighted cross-product, row-scaling, and block-assignment
-//!                          dense linear-algebra helpers.
+//! - `row_terms`        — one row's likelihood in its three indices.
+//! - `row_kernel`       — the row program without a wiggle, the replay of one saved row,
+//!                          block validation, and the feasible steps.
+//! - `wiggle_row`       — the row program with a link wiggle, a time wiggle or both.
+//! - `far_tail`         — the entry and exit terms of a far-tail row, added.
+//! - `channel_rows`     — the rows as channels of the coefficients: the gradient, the
+//!                          Hessian and its derivatives, and the design motions.
+//! - `wiggle_geometry`  — the rows' indices at one β, and the wiggles that bend them.
+//! - `baseline_theta`   — the parametric baseline's shape as outer hyper axes.
 //! - `covariate_blocks` — covariate-block preparation, time-varying tensor designs,
 //!                          and the spatial-ψ transform.
 //! - `time_block`       — time-block identifiability, structural constraints, the
 //!                          reduced-AFT time-warp pinning, and projection helpers.
 //! - `moments`          — covariance factorization and the finalization gauge.
-//! - `family_solver`    — the `CustomFamily` impl, joint-Hessian / gradient
-//!                          assembly, the parametric-AFT direct MLE, and the
-//!                          exact-Newton workspaces.
+//! - `family_solver`    — the `CustomFamily` impl, the parametric-AFT direct MLE,
+//!                          and the exact-Newton workspace.
 //! - `prepare`          — spec validation and prepared-model assembly / finalization.
 //! - `fit`              — the fit entry points and the reduced-parametric-AFT route.
 //! - `predict`          — the residual distribution's survival function.
 //! - `truncated_moments` — the cone-truncated coefficient posterior as a rule.
-//! - `numeric_guards`   — overflow-safe scalar/array arithmetic primitives.
+//! - `numeric_guards`   — the stable softplus and the compensated subtraction.
 
 use crate::custom_family::{BlockWorkingSet, BlockwiseFitOptions, CustomFamily, CustomFamilyBlockPsiDerivative, CustomFamilyHyperLayout, ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, ExactNewtonOuterCurvature, FamilyEvaluation, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix, build_rowwise_kronecker_psi_operator, evaluate_custom_family_joint_hyper_owned, fit_custom_family_arming_on_evidence, fit_custom_family_fixed_log_lambdas_from_owned_mode, shared_dense_arc};
 
@@ -37,7 +39,7 @@ use gam_problem::{
 };
 
 use gam_linalg::faer_ndarray::{
-    FaerEigh, fast_atb_with_parallelism, fast_atv, fast_av,
+    FaerEigh, fast_atv, fast_av,
 };
 
 use crate::location_scale_engine::build_location_scale_exact_joint_setup;
@@ -97,19 +99,12 @@ use std::sync::Arc;
 
 mod numeric_guards;
 
-// Re-export the overflow-safe arithmetic primitives so the concern submodules
-// can reach them through `use super::*` exactly as the pre-split single
-// namespace did. The primitives themselves are `pub(super)` in `numeric_guards`.
-pub(in crate::survival::location_scale) use numeric_guards::{
-    compensated_difference, require_finite_row_weights, safe_hadamard_product, safe_product,
-    safe_product3, safe_sum2, softplus,
-};
+pub(in crate::survival::location_scale) use numeric_guards::{compensated_difference, softplus};
 
 mod baseline_theta;
 mod channel_rows;
 mod constants;
 mod covariate_blocks;
-mod dense_linalg;
 mod error;
 mod family;
 mod family_solver;
@@ -140,7 +135,6 @@ mod tests;
 pub(crate) use constants::*;
 pub use baseline_theta::SurvivalBaselineThetaTangents;
 pub use covariate_blocks::*;
-pub(crate) use dense_linalg::*;
 pub use error::*;
 pub(crate) use family::*;
 pub(crate) use fit::*;

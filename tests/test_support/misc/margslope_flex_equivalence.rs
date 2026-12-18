@@ -93,7 +93,7 @@ fn pc16_duchon_smooth(name: &str) -> SmoothTermSpec {
                 nullspace_order: DuchonNullspaceOrder::Linear,
                 identifiability: Default::default(),
                 aniso_log_scales: Some(vec![0.0; LARGE_SCALE_SHAPE_PC_DIM]),
-                operator_penalties: DuchonOperatorPenaltySpec::default(),
+                operator_penalties: DuchonOperatorPenaltySpec::all_disabled(),
 
                 periodic: None,
                 boundary: gam::basis::OneDimensionalBoundary::Open,

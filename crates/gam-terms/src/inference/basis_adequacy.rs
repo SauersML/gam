@@ -592,8 +592,20 @@ fn whitening(design: &Array2<f64>, weights: &Array1<f64>) -> Option<Array2<f64>>
     whitening_of(fast_xt_diag_x(design, weights))
 }
 
+/// [`whitening`] of a design with few nonzeros. The rounding of a singular Gram matrix can pass for
+/// a direction of its own. `R` then has a column that `X` sends to rounding and not to unit
+/// length, and it is no degree of freedom.
 fn sparse_whitening(design: &SparseDesignMatrix, weights: &Array1<f64>) -> Option<Array2<f64>> {
-    whitening_of(DesignMatrix::Sparse(design.clone()).diag_xtw_x(weights).ok()?)
+    const COLUMN_BLOCK: usize = 64;
+    let root = whitening_of(DesignMatrix::Sparse(design.clone()).diag_xtw_x(weights).ok()?)?;
+    let mut seen = Vec::with_capacity(root.ncols());
+    for block in root.axis_chunks_iter(Axis(1), COLUMN_BLOCK) {
+        let mut rows = Array2::zeros((design.nrows(), block.ncols()));
+        design.subtract_product(&block.to_owned(), &mut rows).ok()?;
+        seen.extend(weights.dot(&(&rows * &rows)).iter().map(|&length| length > 0.5));
+    }
+    let seen: Vec<usize> = (0..root.ncols()).filter(|&column| seen[column]).collect();
+    (!seen.is_empty()).then(|| root.select(Axis(1), &seen))
 }
 
 fn whitening_of(gram: Array2<f64>) -> Option<Array2<f64>> {

@@ -29,6 +29,9 @@ pub(crate) struct SurvivalExactRowKernel {
     /// The coefficient of `eta_ls` at exit: an event's `log(du1/dt)` is `log g − eta_ls`,
     /// with the rate `g` free of the scale (#2695).
     pub(crate) log_scale: f64,
+    /// The first and the second derivative of the parts in the entry and in the exit index,
+    /// added, for a row so far in the tail that their own sum would lose it ([`far_tail`]).
+    pub(crate) far_tail: Option<[f64; 2]>,
     /// The row's log-likelihood. In the far tail the parts are astronomically large and
     /// nearly cancel, so it is not their sum but [`LinkLog::over_entry`]'s.
     pub(crate) log_likelihood: f64,
@@ -41,6 +44,7 @@ impl SurvivalExactRowKernel {
         u1: [0.0; 6],
         g: [0.0; 6],
         log_scale: 0.0,
+        far_tail: None,
         log_likelihood: 0.0,
     };
 
@@ -53,16 +57,9 @@ impl SurvivalExactRowKernel {
             }
         }
         self.log_scale *= factor;
+        self.far_tail = self.far_tail.map(|sums| sums.map(|sum| factor * sum));
         self
     }
-}
-
-/// Whether a part of a row is exactly zero. The row programs skip such a part instead of
-/// composing it: in the far tail an index has derivatives that overflow, and `0·∞` would
-/// make a NaN of a term the row doesn't have (#2342).
-#[inline(always)]
-pub(crate) fn stack_is_exactly_zero(stack: &[f64; 6]) -> bool {
-    stack.iter().all(|value| *value == 0.0)
 }
 
 /// `total += weight·term`.
@@ -415,6 +412,8 @@ impl SurvivalLocationScaleFamily {
         let entry_jet = if entry != 0.0 {
             let entry_jet = jet(LinkLog::Survival, u0)?;
             accumulate(&mut kernel.u0, entry, &entry_jet);
+            kernel.far_tail = far_tail::index_sums_at(inverse_link, &state, d)
+                .map(|sums| sums.map(|sum| -w * sum));
             Some(entry_jet)
         } else {
             None

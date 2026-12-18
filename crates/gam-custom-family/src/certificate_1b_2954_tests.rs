@@ -5,27 +5,31 @@ use crate::test_support::label_layout;
 use gam_problem::test_support::spec_from_dense;
 use ndarray::array;
 
-/// One block whose design is `diag(√γ₁, √γ₂)` under an identity penalty, so its
-/// penalty-range spectrum is exactly `{γ₁, γ₂}`.
-fn diagonal_term(gammas: [f64; 2]) -> (Vec<ParameterBlockSpec>, PenaltyLabelLayout) {
+/// One block of two coefficients with `design` under an identity penalty.
+fn ridge(design: Array2<f64>) -> (Vec<ParameterBlockSpec>, PenaltyLabelLayout) {
     let specs = vec![ParameterBlockSpec {
         penalties: vec![PenaltyMatrix::Dense(Array2::eye(2))],
         nullspace_dims: vec![0],
         initial_log_lambdas: array![0.0],
         initial_beta: Some(array![0.0, 0.0]),
-        ..spec_from_dense("wiggle", Array2::from_diag(&array![gammas[0].sqrt(), gammas[1].sqrt()]))
+        ..spec_from_dense("wiggle", design)
     }];
     let layout = label_layout(&specs);
     (specs, layout)
 }
 
+/// The term with design `diag(√γ₁, √γ₂)`: its penalty-range spectrum is exactly `{γ₁, γ₂}`.
+fn diagonal_term(gammas: [f64; 2]) -> (Vec<ParameterBlockSpec>, PenaltyLabelLayout) {
+    ridge(Array2::from_diag(&array![gammas[0].sqrt(), gammas[1].sqrt()]))
+}
+
 #[test]
 fn an_edge_is_a_limit_face_where_the_term_s_own_curvature_sets_it_2954() {
-    let domain = |gammas: [f64; 2], floor: Option<f64>| {
-        let (specs, layout) = diagonal_term(gammas);
+    let domain_of = |(specs, layout): (Vec<ParameterBlockSpec>, PenaltyLabelLayout), floor| {
         resolvability_rho_domain_and_limit_faces(&specs, &layout, 1, floor, None)
             .expect("domain construction")
     };
+    let domain = |gammas, floor| domain_of(diagonal_term(gammas), floor);
     let faces = |domain: &ResolvabilityRhoDomain| {
         (domain.lower_is_limit.clone(), domain.upper_is_limit.clone())
     };
@@ -45,9 +49,11 @@ fn an_edge_is_a_limit_face_where_the_term_s_own_curvature_sets_it_2954() {
     // Without curvature in the design the precision box stands.
     assert_eq!(faces(&domain([0.0, 0.0], None)), (vec![false], vec![false]));
 
-    // `γ₂ = 1e-20` is inside the rounding of its Gram, about 4.4e-16, so only the penalty identifies
-    // that coefficient as `λ → 0`.
-    assert_eq!(faces(&domain([1.0, 1.0e-20], None)), (vec![false], vec![true]));
+    // A coefficient in a tiny unit is identified by its own rows. Where the columns mix the same two
+    // directions, the weak one is inside the rounding of the Gram, and only the penalty holds it.
+    assert_eq!(faces(&domain([1.0, 1.0e-20], None)), (vec![true], vec![true]));
+    let mixed = array![[1.0, 1.0], [1.0e-10, -1.0e-10]];
+    assert_eq!(faces(&domain_of(ridge(mixed), None)), (vec![false], vec![true]));
 }
 
 /// A family that moves the likelihood's curvature widens a strength's range at both ends, so that

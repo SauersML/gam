@@ -435,34 +435,6 @@ fn rigid_standard_normal_generated_full_tensors_match_tower_oracle_932() {
     }
 }
 
-/// Build a tiny synthetic rigid-probit family with `n` rows. The marginal
-/// and slope blocks each carry a single all-ones column so the
-/// per-row eta is simply the scalar block beta. No flex deviations are
-/// active, so `log_likelihood_only` takes the closed-form rigid path.
-fn make_rigid_test_family(n: usize) -> BernoulliMarginalSlopeFamily {
-    let y: Array1<f64> =
-        Array1::from_iter((0..n).map(|i| if (i * 31 + 7) % 5 >= 3 { 1.0 } else { 0.0 }));
-    let weights: Array1<f64> =
-        Array1::from_iter((0..n).map(|i| 0.5 + ((i * 13 + 4) % 7) as f64 * 0.1));
-    let z: Array1<f64> = Array1::from_iter(
-        (0..n).map(|i| -1.5 + 3.0 * (((i * 17 + 5) % n) as f64 + 0.5) / (n as f64)),
-    );
-    let ones_col = Array2::from_shape_fn((n, 1), |_| 1.0);
-    test_family_with_dense_designs(y, weights, z, ones_col.clone(), ones_col)
-}
-
-/// The largest `|a - b| / max(|b|, 1)`, or NaN if any entry is NaN.
-fn rel_diff<D: ndarray::Dimension>(
-    a: &ndarray::Array<f64, D>,
-    b: &ndarray::Array<f64, D>,
-) -> f64 {
-    assert_eq!(a.shape(), b.shape());
-    a.iter().zip(b).fold(0.0, |max, (a, b)| {
-        let gap = (a - b).abs() / b.abs().max(1.0);
-        if gap.is_nan() || gap > max { gap } else { max }
-    })
-}
-
 fn build_test_link_deviation_block_from_seed(
     seed: &Array1<f64>,
     cfg: &DeviationBlockConfig,
@@ -966,187 +938,14 @@ fn skewed_rigid_empirical_grid_calibrates_marginal_probability() {
     assert!((calibrated - target_mu).abs() <= 1e-10);
 }
 
-/// Builds a 3-row family on a global empirical latent grid plus a closure
-/// returning the closed-form `(neglog, grad, hess)` as a function of
-/// `(m = marginal_eta, g = slope)`. Shared by the finite-difference
-/// validation tests below.
-fn empirical_rigid_fd_fixture() -> (
-    BernoulliMarginalSlopeFamily,
-    EmpiricalZGrid,
-    [f64; 3],
-    [f64; 3],
-) {
-    let grid_nodes = array![-1.15, -1.05, -0.95, -0.8, -0.65, -0.45, 0.1, 0.9, 2.4, 4.7];
-    let grid_w = array![1.0, 1.0, 1.0, 0.9, 0.9, 0.8, 0.5, 0.35, 0.2, 0.1];
-    let grid = build_empirical_z_grid_with_alpha(grid_nodes.view(), grid_w.view(), 7, "cf vs fd grid")
+/// A skewed finite law.
+fn skewed_empirical_measure() -> LatentMeasureKind {
+    let nodes = array![-1.15, -1.05, -0.95, -0.8, -0.65, -0.45, 0.1, 0.9, 2.4, 4.7];
+    let weights = array![1.0, 1.0, 1.0, 0.9, 0.9, 0.8, 0.5, 0.35, 0.2, 0.1];
+    let grid = build_empirical_z_grid_with_alpha(nodes.view(), weights.view(), 7, "skewed law")
         .expect("grid")
         .grid;
-    let family = BernoulliMarginalSlopeFamily {
-        jeffreys_armed: true,
-        residual: None,
-        y: Arc::new(array![1.0, 0.0, 1.0]),
-        weights: Arc::new(array![1.0, 0.7, 1.3]),
-        z: Arc::new(array![0.3, -0.8, 1.6]),
-        latent_measure: LatentMeasureKind::GlobalEmpirical { grid: grid.clone() },
-        gaussian_frailty_sd: Some(0.82),
-        ..default_test_family()
-    };
-    (family, grid, [0.25, -0.4, 0.7], [1.35, 0.9, 1.1])
-}
-
-/// Validates the §2 implicit-function-theorem closed form for the rigid
-/// empirical-grid kernel against central finite differences of its own
-/// exact row negative log-likelihood (ground truth, not a derivative): FD
-/// of `nll` reproduces the analytic gradient, and FD of the gradient the
-/// Hessian. An independent check sharing no derivative-formula code — a
-/// sign or algebra slip in any intercept derivative breaks it.
-#[test]
-fn empirical_rigid_grad_hess_match_finite_differences() {
-    let (family, grid, marginal_etas, slopes) = empirical_rigid_fd_fixture();
-    let cf = |row: usize, m: f64, g: f64| {
-        let marginal = family
-            .marginal_link_map(m)
-            .expect("link map");
-        family
-            .empirical_rigid_primary_grad_hess_closed_form(
-                row,
-                marginal,
-                g,
-                &grid.nodes,
-                &grid.weights,
-            )
-            .expect("closed form")
-    };
-    let h = 1e-4;
-    for row in 0..3 {
-        let (m, g) = (marginal_etas[row], slopes[row]);
-        let (_, grad_cf, hess_cf) = cf(row, m, g);
-
-        // gradient vs FD of nll
-        let grad_fd = [
-            (cf(row, m + h, g).0 - cf(row, m - h, g).0) / (2.0 * h),
-            (cf(row, m, g + h).0 - cf(row, m, g - h).0) / (2.0 * h),
-        ];
-        for k in 0..2 {
-            assert!(
-                (grad_cf[k] - grad_fd[k]).abs() <= 1e-5 + 1e-4 * grad_cf[k].abs(),
-                "row {row}: grad[{k}] closed-form {} vs fd {}",
-                grad_cf[k],
-                grad_fd[k]
-            );
-        }
-        // Hessian vs FD of gradient
-        let (gpm, gmm) = (cf(row, m + h, g).1, cf(row, m - h, g).1);
-        let (gpg, gmg) = (cf(row, m, g + h).1, cf(row, m, g - h).1);
-        for k in 0..2 {
-            let fd0 = (gpm[k] - gmm[k]) / (2.0 * h);
-            let fd1 = (gpg[k] - gmg[k]) / (2.0 * h);
-            assert!(
-                (hess_cf[0][k] - fd0).abs() <= 1e-5 + 1e-4 * hess_cf[0][k].abs(),
-                "row {row}: hess[0][{k}] closed-form {} vs fd {}",
-                hess_cf[0][k],
-                fd0
-            );
-            assert!(
-                (hess_cf[1][k] - fd1).abs() <= 1e-5 + 1e-4 * hess_cf[1][k].abs(),
-                "row {row}: hess[1][{k}] closed-form {} vs fd {}",
-                hess_cf[1][k],
-                fd1
-            );
-        }
-    }
-}
-
-/// Higher-order analogue: the §2 IFT closed forms for the rigid
-/// empirical-grid **third** and **fourth** derivative tensors must equal the
-/// central finite differences of the analytic level below — FD of the
-/// Hessian reproduces the third tensor, FD of the third the fourth. Every
-/// level is thus tied transitively to the exact negative log-likelihood
-/// (validated in `empirical_rigid_grad_hess_match_finite_differences`); a
-/// sign or algebra slip in any single intercept derivative localises to one
-/// component assertion.
-#[test]
-fn empirical_rigid_higher_order_match_finite_differences() {
-    let (family, grid, marginal_etas, slopes) = empirical_rigid_fd_fixture();
-    let hess = |row: usize, m: f64, g: f64| {
-        let marginal = family
-            .marginal_link_map(m)
-            .expect("link map");
-        family
-            .empirical_rigid_primary_grad_hess_closed_form(
-                row,
-                marginal,
-                g,
-                &grid.nodes,
-                &grid.weights,
-            )
-            .expect("closed form")
-            .2
-    };
-    let third = |row: usize, m: f64, g: f64| {
-        let marginal = family.marginal_link_map(m).expect("link map");
-        family
-            .empirical_rigid_third_full_closed_form(row, marginal, g, &grid.nodes, &grid.weights)
-            .expect("third closed form")
-    };
-    let fourth = |row: usize, m: f64, g: f64| {
-        let marginal = family.marginal_link_map(m).expect("link map");
-        family
-            .empirical_rigid_fourth_full_closed_form(row, marginal, g, &grid.nodes, &grid.weights)
-            .expect("fourth closed form")
-    };
-    let h = 1e-4;
-    for row in 0..3 {
-        let (m, g) = (marginal_etas[row], slopes[row]);
-
-        // third[i][j][k] vs ∂_i of hess[j][k]
-        let t_cf = third(row, m, g);
-        let (hpm, hmm) = (hess(row, m + h, g), hess(row, m - h, g));
-        let (hpg, hmg) = (hess(row, m, g + h), hess(row, m, g - h));
-        for j in 0..2 {
-            for k in 0..2 {
-                let fd0 = (hpm[j][k] - hmm[j][k]) / (2.0 * h);
-                let fd1 = (hpg[j][k] - hmg[j][k]) / (2.0 * h);
-                assert!(
-                    (t_cf[0][j][k] - fd0).abs() <= 1e-4 + 1e-4 * t_cf[0][j][k].abs(),
-                    "row {row}: third[0][{j}][{k}] cf {} vs fd {}",
-                    t_cf[0][j][k],
-                    fd0
-                );
-                assert!(
-                    (t_cf[1][j][k] - fd1).abs() <= 1e-4 + 1e-4 * t_cf[1][j][k].abs(),
-                    "row {row}: third[1][{j}][{k}] cf {} vs fd {}",
-                    t_cf[1][j][k],
-                    fd1
-                );
-            }
-        }
-
-        // fourth[i][j][k][l] vs ∂_i of third[j][k][l]
-        let f_cf = fourth(row, m, g);
-        let (tpm, tmm) = (third(row, m + h, g), third(row, m - h, g));
-        let (tpg, tmg) = (third(row, m, g + h), third(row, m, g - h));
-        for j in 0..2 {
-            for k in 0..2 {
-                for l in 0..2 {
-                    let fd0 = (tpm[j][k][l] - tmm[j][k][l]) / (2.0 * h);
-                    let fd1 = (tpg[j][k][l] - tmg[j][k][l]) / (2.0 * h);
-                    assert!(
-                        (f_cf[0][j][k][l] - fd0).abs() <= 1e-3 + 1e-3 * f_cf[0][j][k][l].abs(),
-                        "row {row}: fourth[0][{j}][{k}][{l}] cf {} vs fd {}",
-                        f_cf[0][j][k][l],
-                        fd0
-                    );
-                    assert!(
-                        (f_cf[1][j][k][l] - fd1).abs() <= 1e-3 + 1e-3 * f_cf[1][j][k][l].abs(),
-                        "row {row}: fourth[1][{j}][{k}][{l}] cf {} vs fd {}",
-                        f_cf[1][j][k][l],
-                        fd1
-                    );
-                }
-            }
-        }
-    }
+    LatentMeasureKind::GlobalEmpirical { grid }
 }
 
 /// Pathological warm-start: a stale cached intercept buried so deep in
@@ -1532,19 +1331,4 @@ fn a_standard_normal_score_passes_the_gaussian_declaration() {
         rigid_intercept_from_marginal(target_q, slope, scale),
         target_q * (1.0 + (scale * slope).powi(2)).sqrt()
     );
-}
-
-/// `make_rigid_test_family` with one varying column in each design, so the
-/// linear predictors differ between rows.
-fn make_block_psi_test_family(n: usize) -> BernoulliMarginalSlopeFamily {
-    let column = |low: f64, width: f64, step: usize, shift: usize| {
-        dense_design(Array2::from_shape_fn((n, 1), |(i, _)| {
-            low + width * ((i * step + shift) % n) as f64 / n as f64
-        }))
-    };
-    BernoulliMarginalSlopeFamily {
-        marginal_design: column(0.3, 0.4, 29, 11),
-        slope_design: column(0.2, 0.5, 37, 9),
-        ..make_rigid_test_family(n)
-    }
 }

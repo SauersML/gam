@@ -70,10 +70,6 @@ macro_rules! latent_family_hooks {
             true
         }
 
-        fn has_explicit_joint_hessian(&self) -> bool {
-            true
-        }
-
         fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
             self.evaluate_blocks(block_states)
         }
@@ -85,7 +81,7 @@ macro_rules! latent_family_hooks {
         ///
         /// The trust ratio's numerator is `old_objective − trial_objective`, and the
         /// two ends are produced by different hooks: `old_objective` is built from
-        /// `current_log_likelihood`, which `load_joint_gradient_evaluation` reads off
+        /// `current_log_likelihood`, which the joint solver reads off
         /// [`Self::exact_newton_joint_gradient_evaluation`], while `trial_objective`
         /// is built from here. Writing `b(β)` for the gap between them, and noting
         /// that the base point does not move across a backtracking ladder,
@@ -102,7 +98,7 @@ macro_rules! latent_family_hooks {
         /// partition at trust radius `1e-12` this family was filed on.
         ///
         /// So it evaluates the row expression of the gradient hook
-        /// ([`LatentRowFamily::row_value`]) and sums it through the same deterministic
+        /// ([`LatentRowPoint::value`]) and sums it through the same deterministic
         /// reduction: the two scalars are bit-identical and `b ≡ 0`. The value backend
         /// builds the gradient hook's kernel bundle and evaluates one term list instead
         /// of `K + K(K+1)/2` normalised moments.
@@ -443,10 +439,8 @@ impl CustomFamily for LatentSurvivalFamily {
         specs: &[ParameterBlockSpec],
         weight: &Array2<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        if !self.outer_default_trustworthy_for_joint_hessian(specs)
-            && !self.joint_hessian_is_structurally_coupled(block_states)?
-        {
-            return Ok(None);
+        if specs.len() != block_states.len() {
+            return Err("the specs and the states have different block counts".into());
         }
         self.jeffreys_information_contracted_trace_hessian_dense(block_states, weight)
             .map(Some)

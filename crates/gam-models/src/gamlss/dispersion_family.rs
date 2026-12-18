@@ -4,7 +4,10 @@
 //! dispersion-channel joint-curvature corrections.
 
 use super::channel_rows::ChannelRow;
-use super::likelihood_rows::{self, ChannelRowFamily, LikelihoodRows, joint_hessian_hooks};
+use super::likelihood_rows::{
+    self, ChannelRowFamily, LikelihoodRows, jeffreys_information_forms,
+    jeffreys_information_hooks, joint_hessian_hooks,
+};
 use super::{
     BlockwiseTermFitResult, GamlssLambdaLayout, LOCATION_SCALE_N_OUTPUTS,
     LocationScaleFamilyBuilder, build_location_scale_block, fit_location_scale_terms,
@@ -1485,6 +1488,8 @@ impl ChannelRowFamily<2> for DispersionGlmLocationScaleFamily {
     }
 }
 
+jeffreys_information_forms!(DispersionGlmLocationScaleFamily);
+
 impl crate::custom_family::JeffreysArming for DispersionGlmLocationScaleFamily {
     fn with_jeffreys_armed(
         &self,
@@ -1653,6 +1658,8 @@ impl CustomFamily for DispersionGlmLocationScaleFamily {
 
     joint_hessian_hooks!();
 
+    jeffreys_information_hooks!();
+
     /// The joint likelihood Hessian is NOT block-diagonal for any member:
     /// even the Fisher-orthogonal parameterizations — NB2 `(μ, θ)`, Gamma
     /// shape `ν`, Tweedie `log(1/φ)` — have zero EXPECTED cross information
@@ -1664,12 +1671,6 @@ impl CustomFamily for DispersionGlmLocationScaleFamily {
     /// dispatch to the trusted coupled override instead (gam#1119).
     fn likelihood_blocks_uncoupled(&self) -> bool {
         false
-    }
-
-    /// The joint Hessian is the true coupled observed one for every member, so mark
-    /// it explicit for the outer-REML trust dispatch.
-    fn has_explicit_joint_hessian(&self) -> bool {
-        true
     }
 }
 

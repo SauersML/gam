@@ -391,18 +391,6 @@ impl CustomFamily for TransformationNormalFamily {
     fn exact_newton_joint_psi_workspace_for_first_order_terms(&self) -> bool {
         true
     }
-
-    fn inner_coefficient_hessian_hvp_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        matches!(specs, [spec] if spec.design.ncols() == self.p_total())
-    }
-
-    fn outer_hyper_hessian_hvp_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        self.inner_coefficient_hessian_hvp_available(specs)
-    }
-
-    fn outer_hyper_hessian_dense_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        self.inner_coefficient_hessian_hvp_available(specs)
-    }
 }
 
 fn single_block_beta(block_states: &[ParameterBlockState]) -> Result<&Array1<f64>, String> {
@@ -421,7 +409,7 @@ impl TransformationNormalFamily {
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
     ) -> Result<RowQuantities, String> {
-        if !self.inner_coefficient_hessian_hvp_available(specs) {
+        if !matches!(specs, [spec] if spec.design.ncols() == self.p_total()) {
             return Err(TransformationNormalError::InvalidInput {
                 reason: format!(
                     "TransformationNormalFamily expects one block of {} coefficients",

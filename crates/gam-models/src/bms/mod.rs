@@ -16,13 +16,13 @@ use crate::fit_orchestration::drivers::{
 use crate::inference::model::SavedLatentZNormalization;
 use crate::inference::predict_io::FittedLatentScoreMap;
 use crate::marginal_slope_shared::{
-    LogFrailtyDerivative, parameter_block_specs_match_rows, probit_frailty_scale,
-    psi_derivative_location,
+    LogFrailtyDerivative, probit_frailty_scale, psi_derivative_location,
 };
 use crate::model_types::UnifiedFitResult;
 use crate::parameter_block::ParameterBlockInput;
 use crate::probability::{
-    chi_square_sf, normal_cdf, normal_logcdf, normal_pdf, normal_two_sided_probability,
+    chi_square_sf, fisher_snedecor_sf, normal_cdf, normal_logcdf, normal_pdf,
+    normal_two_sided_probability,
     signed_probit_logcdf_and_mills_ratio, standard_normal_quantile,
 };
 use crate::row_kernel::{
@@ -2444,21 +2444,36 @@ pub(crate) fn weighted_mean(
         / total_weight
 }
 
+/// What the statistic `D` of a robust score test is read against. `D` cannot exceed the
+/// number of rows.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ScoreReference {
+    /// [`sign_symmetric_share_law`], which has the same bound: for contributions linear in a
+    /// centred response, where no sign is preferred under the null.
+    FreeSigns,
+    /// The large-sample limit `χ²_{rank Ω̂}`, for all others. A square leans to one side, and
+    /// read against the law of free signs its test fires too often. The limit has no bound:
+    /// at `D = n` its tail is still above `10⁻³` from 17 directions on 40 rows, so there
+    /// the test cannot fire on any data.
+    LargeSample,
+}
+
 /// Robust (heteroskedasticity-consistent) Rao/LM score-test p-value for the
 /// null that the centered basis columns `ã(C)` carry no information about the
 /// centered response `u`. This is the LAN locally-optimal statistic the issue
 /// names: `s = Σ_i w_i u_i ã(C_i)`, `Ω̂ = Σ_i w_i² u_i² ã(C_i)ã(C_i)ᵀ`,
-/// `D = sᵀ Ω̂⁺ s ⟶ χ²_{rank Ω̂}`. Both the conditional-mean test
+/// `D = sᵀ Ω̂⁺ s`, read against `reference`. Both the conditional-mean test
 /// (`u_i = z_i − z̄`) and the conditional-variance / Breusch-Pagan test
 /// (`u_i = û_i² − σ̂²_û` on the conditional-mean residual `û = z − m̂(C)`)
 /// are this statistic with the same centered basis.
 ///
 /// Returns `None` when the test is degenerate (no usable basis directions),
-/// otherwise the asymptotic p-value.
+/// otherwise the p-value.
 pub(crate) fn robust_conditional_score_pvalue(
     a_centered: ArrayView2<'_, f64>,
     u: &[f64],
     weights: ArrayView1<'_, f64>,
+    reference: ScoreReference,
 ) -> Result<Option<f64>, String> {
     let n = a_centered.nrows();
     let r = a_centered.ncols();
@@ -2489,23 +2504,25 @@ pub(crate) fn robust_conditional_score_pvalue(
         }
         b.row_mut(i).iter_mut().for_each(|value| *value *= scale);
     }
-    robust_score_contributions_pvalue(&b, 3)
+    robust_score_contributions_pvalue(&b, 3, reference)
 }
 
 /// The robust score test from its per-row contributions `ψ_i` (the rows of
-/// `contributions`): `s = Σ_i ψ_i`, `Ω̂ = Σ_i ψ_i ψ_iᵀ`, `D = sᵀ Ω̂⁺ s ⟶
-/// χ²_{rank Ω̂}`. A contribution that carries an estimated nuisance's
+/// `contributions`): `s = Σ_i ψ_i`, `Ω̂ = Σ_i ψ_i ψ_iᵀ`, `D = sᵀ Ω̂⁺ s`, read
+/// against `reference`. A contribution that carries an estimated nuisance's
 /// first-order effect makes `Ω̂` the variance of the score as it is actually
 /// computed, not as if the nuisance were known. `row_roundings` bounds the
 /// roundings that formed each `ψ_ij`, for the rank cutoff.
 ///
-/// `None` means the test is degenerate — no contributions, or an `Ω̂` with no
-/// usable direction — so there is no evidence either way. A score, meat,
+/// `None` means the test is degenerate — no contributions, an `Ω̂` with no
+/// usable direction, or, for free signs, as many directions as rows, where
+/// `D = n` on any data — so there is no evidence either way. A score, meat,
 /// statistic or tail probability that is not finite is a numerical failure,
 /// not an absence of evidence, and is an error.
 pub(crate) fn robust_score_contributions_pvalue(
     contributions: &Array2<f64>,
     row_roundings: usize,
+    reference: ScoreReference,
 ) -> Result<Option<f64>, String> {
     let n = contributions.nrows();
     let r = contributions.ncols();
@@ -2544,30 +2561,83 @@ pub(crate) fn robust_score_contributions_pvalue(
     if rank == 0 {
         return Ok(None);
     }
-    // `D = sᵀΩ̂⁺s` is formed as `‖Ψ Ω̂⁺ s‖²`, `Ψ` the contribution rows: the
-    // rank-truncated pseudo-inverse satisfies `Ω̂⁺ Ω̂ Ω̂⁺ = Ω̂⁺` with `Ω̂ = ΨᵀΨ`, so
+    // `D = sᵀΩ̂⁺s` is formed as `‖P1‖²`, `P1 = Ψ Ω̂⁺ s` and `Ψ` the contribution rows:
+    // the rank-truncated pseudo-inverse satisfies `Ω̂⁺ Ω̂ Ω̂⁺ = Ω̂⁺` with `Ω̂ = ΨᵀΨ`, so
     // the two agree, and a sum of squares cannot round below zero the way the
     // quadratic form can when `s` lies in `Ω̂`'s discarded null space.
-    let direction = omega_pinv.dot(&s);
-    let d_stat = contributions
-        .dot(&direction)
-        .iter()
-        .map(|value| value * value)
-        .sum::<f64>();
+    let projected_ones = contributions.dot(&omega_pinv.dot(&s));
+    let d_stat = projected_ones.iter().map(|value| value * value).sum::<f64>();
     if !d_stat.is_finite() {
         return Err(format!(
             "robust score test over {n} rows at rank {rank}: the statistic sᵀΩ⁺s is not finite"
         ));
     }
-    // The shared survival primitive owns both the direct upper-gamma identity
-    // and its exact `Q(a, 0) = 1` boundary.
-    let p_value = chi_square_sf(d_stat, rank as f64);
+    let p_value = match reference {
+        // The shared survival primitive owns both the direct upper-gamma identity
+        // and its exact `Q(a, 0) = 1` boundary.
+        ScoreReference::LargeSample => chi_square_sf(d_stat, rank as f64),
+        ScoreReference::FreeSigns => {
+            // `n − D = ‖1 − P1‖²`, and the leverages `h_i = ψ_iᵀ Ω̂⁺ ψ_i = P_ii`. A row that
+            // contributes nothing has no sign.
+            let coordinates = gam_linalg::faer_ndarray::fast_ab(contributions, &omega_pinv);
+            let (mut rows, mut unexplained, mut spread) = (0_usize, 0.0, 0.0);
+            for ((psi, coordinate), &one) in contributions
+                .rows()
+                .into_iter()
+                .zip(coordinates.rows())
+                .zip(&projected_ones)
+            {
+                if psi.iter().all(|&value| value == 0.0) {
+                    continue;
+                }
+                let leverage = psi.dot(&coordinate).clamp(0.0, 1.0);
+                rows += 1;
+                unexplained += (1.0 - one) * (1.0 - one);
+                spread += leverage * (1.0 - leverage);
+            }
+            let Some([explained_df, unexplained_df]) = sign_symmetric_share_law(rank, rows, spread)
+            else {
+                return Ok(None);
+            };
+            let ratio = (d_stat / explained_df) / (unexplained / unexplained_df);
+            // A pattern of signs and its mirror image give the same `D`, and there are
+            // `2ⁿ` patterns: no outcome is rarer than `2^{1−n}`.
+            let rarest = (1.0 - rows as f64).exp2();
+            fisher_snedecor_sf(ratio, explained_df, unexplained_df).max(rarest)
+        }
+    };
     if !p_value.is_finite() {
         return Err(format!(
-            "robust score test: the chi-square({rank}) tail at D = {d_stat:e} is not finite"
+            "robust score test at rank {rank}: the {reference:?} tail at D = {d_stat:e} is not finite"
         ));
     }
     Ok(Some(p_value))
+}
+
+/// The law of the share `D/n = 1ᵀP1/n` of a robust score test when the
+/// contributions `ψ_i` have no preferred sign, as degrees of freedom `[d₁, d₂]`:
+/// `D/n ~ Beta(d₁/2, d₂/2)`, which is `(D/d₁)/((n − D)/d₂) ~ F(d₁, d₂)`.
+///
+/// Flipping the signs of rows, `Ψ → EΨ`, turns `D` into `εᵀPε` with the same `P`,
+/// so over independent signs, whatever the sizes of the contributions are,
+///
+/// ```text
+/// E D = tr P = r,     Var D = 2 Σ_{i≠j} P_ij² = 2 Σ_i h_i(1 − h_i),   h_i = P_ii.
+/// ```
+///
+/// The Beta law has these two moments and the support `[0, n]`. With equal
+/// leverages it is Hotelling's `F(r, n − r)` up to `O(1/n)` in the degrees of
+/// freedom, and `χ²_r` once `n ≫ r`. A direction that one row carries alone has
+/// `h_i = 1`: it adds exactly one to `D` whatever the data say, and nothing here.
+///
+/// `rank` is `r`, `rows` counts the rows that contribute, `spread` is
+/// `Σ_i h_i(1 − h_i)`. `None` where `D` has no spread, or only two values.
+fn sign_symmetric_share_law(rank: usize, rows: usize, spread: f64) -> Option<[f64; 2]> {
+    let (rank, rows) = (rank as f64, rows as f64);
+    // `a + b` of the Beta law, from `Var = m(1 − m)/(a + b + 1)` at the mean `m = r/n`.
+    let shapes = rank * (rows - rank) / (2.0 * spread) - 1.0;
+    (shapes.is_finite() && shapes > 0.0)
+        .then(|| [2.0 * shapes * rank / rows, 2.0 * shapes * (rows - rank) / rows])
 }
 
 /// Fit the conditional location-scale calibration (#905) if the conditional
@@ -3611,11 +3681,9 @@ pub(super) const BMS_ROW_PRIMARY_HESSIAN_GLOBAL_FRACTION_DEN: u64 = 2;
 pub(crate) mod block_specs;
 pub mod conditional_score_covariance;
 pub(crate) mod estimated_latent_law;
-mod axis_rows;
 pub(crate) mod exact_eval_cache;
 mod expected_information;
 pub(crate) mod family;
-pub(crate) mod flex_row_program;
 pub(crate) mod gradient_paths;
 pub(crate) mod hessian_paths;
 pub(crate) mod install_flex;
@@ -3655,30 +3723,113 @@ mod tests {
 
     #[test]
     fn robust_score_test_statistic_is_the_score_quadratic_form() {
-        // s = 1.5, Ω̂ = 1 + 1 + 0.25 = 2.25, so D = s²/Ω̂ = 1 on one direction.
+        // s = 1.5, Ω̂ = 1 + 1 + 0.25 = 2.25, so D = s²/Ω̂ = 1 of 3 on one direction.
+        // The leverages are 4/9, 4/9 and 1/9, so Σh(1 − h) = 16/27, a + b = 11/16
+        // and the degrees of freedom are 11/24 and 11/12.
         let contributions = ndarray::array![[1.0], [1.0], [-0.5]];
-        let p = super::robust_score_contributions_pvalue(&contributions, 1)
+        for (reference, expected) in [
+            (super::ScoreReference::LargeSample, super::chi_square_sf(1.0, 1.0)),
+            (
+                super::ScoreReference::FreeSigns,
+                super::fisher_snedecor_sf(1.0, 11.0 / 24.0, 11.0 / 12.0),
+            ),
+        ] {
+            let p = super::robust_score_contributions_pvalue(&contributions, 1, reference)
+                .expect("finite contributions")
+                .expect("one usable direction");
+            assert!((p - expected).abs() <= 1e-12 * expected, "{reference:?}: {p} vs {expected}");
+        }
+    }
+
+    /// Contributions with no structure, different in every entry.
+    fn waves(rows: usize, columns: usize) -> ndarray::Array2<f64> {
+        ndarray::Array2::from_shape_fn((rows, columns), |(i, j)| {
+            (1.7 * ((i + 1) * (j + 1)) as f64 + 0.3 * (i * i) as f64).sin()
+        })
+    }
+
+    /// The reference law has the mean and the variance of `D` over all patterns
+    /// of signs, enumerated.
+    #[test]
+    fn robust_score_test_reference_has_the_moments_of_all_sign_patterns() {
+        let (rows, columns) = (9, 3);
+        let contributions = waves(rows, columns);
+        let omega = contributions.t().dot(&contributions);
+        let (values, vectors) =
+            gam_linalg::faer_ndarray::FaerEigh::eigh(&omega, faer::Side::Lower).expect("eigh");
+        let basis = contributions.dot(&vectors) / values.mapv(f64::sqrt);
+        let statistics: Vec<f64> = (0..1_u32 << rows)
+            .map(|pattern| {
+                let signs = ndarray::Array1::from_shape_fn(rows, |i| {
+                    if (pattern >> i) & 1 == 1 { 1.0 } else { -1.0 }
+                });
+                basis.t().dot(&signs).iter().map(|v| v * v).sum::<f64>()
+            })
+            .collect();
+        let count = statistics.len() as f64;
+        let mean = statistics.iter().sum::<f64>() / count;
+        let variance = statistics.iter().map(|d| (d - mean) * (d - mean)).sum::<f64>() / count;
+        let spread = basis
+            .rows()
+            .into_iter()
+            .map(|row| row.dot(&row) * (1.0 - row.dot(&row)))
+            .sum::<f64>();
+        let [explained, unexplained] = super::sign_symmetric_share_law(columns, rows, spread)
+            .expect("nine rows on three directions");
+        let (total, n) = (explained + unexplained, rows as f64);
+        let law_mean = n * explained / total;
+        let law_variance =
+            n * n * explained * unexplained / (total * total * (0.5 * total + 1.0));
+        assert!((law_mean - mean).abs() <= 1e-10 * mean, "{law_mean} vs {mean}");
+        assert!(
+            (law_variance - variance).abs() <= 1e-10 * variance,
+            "{law_variance} vs {variance}"
+        );
+    }
+
+    /// Twenty directions on forty rows, nearly all rows on one side: `D` is close
+    /// to its largest value 40, where a chi-square with twenty degrees of freedom
+    /// still has a tail of 0.005.
+    #[test]
+    fn robust_score_test_fires_with_two_rows_per_direction() {
+        let mut contributions = waves(40, 20);
+        contributions
+            .column_mut(0)
+            .mapv_inplace(|wave| 1.0 + 0.3 * wave);
+        let p = super::robust_score_contributions_pvalue(&contributions, 1, super::ScoreReference::FreeSigns)
             .expect("finite contributions")
-            .expect("one usable direction");
-        let expected = super::chi_square_sf(1.0, 1.0);
-        assert!((p - expected).abs() <= 1e-12 * expected, "{p} vs {expected}");
+            .expect("twenty usable directions");
+        assert!(p < super::AUTO_Z_CONDITIONAL_RAO_ALPHA, "p = {p}");
+        assert!(crate::probability::chi_square_sf(40.0, 20.0) > super::AUTO_Z_CONDITIONAL_RAO_ALPHA);
+    }
+
+    /// With as many directions as rows `D = n` on any data: no test, not a finding.
+    #[test]
+    fn robust_score_test_with_as_many_directions_as_rows_is_no_test() {
+        for columns in [6, 8] {
+            let p = super::robust_score_contributions_pvalue(&waves(6, columns), 1, super::ScoreReference::FreeSigns)
+                .expect("finite contributions");
+            assert_eq!(p, None, "{columns} columns on 6 rows");
+        }
     }
 
     #[test]
     fn robust_score_test_with_a_null_space_score_reports_p_one() {
-        // The score is zero and Ω̂ = diag(2, 0) has rank 1: D = 0 is evidence of
+        // The score is zero and Ω̂ = diag(4, 0) has rank 1: D = 0 is evidence of
         // no departure, p = 1, not a degenerate test.
-        let contributions = ndarray::array![[1.0, 0.0], [-1.0, 0.0]];
-        let p = super::robust_score_contributions_pvalue(&contributions, 1)
-            .expect("finite contributions")
-            .expect("one usable direction");
-        assert_eq!(p, 1.0);
+        let contributions = ndarray::array![[1.0, 0.0], [-1.0, 0.0], [1.0, 0.0], [-1.0, 0.0]];
+        for reference in [super::ScoreReference::LargeSample, super::ScoreReference::FreeSigns] {
+            let p = super::robust_score_contributions_pvalue(&contributions, 1, reference)
+                .expect("finite contributions")
+                .expect("one usable direction");
+            assert_eq!(p, 1.0, "{reference:?}");
+        }
     }
 
     #[test]
     fn robust_score_test_refuses_a_non_finite_score() {
         let contributions = ndarray::array![[1.0e300, 1.0], [1.0e300, -1.0]];
-        let err = super::robust_score_contributions_pvalue(&contributions, 1)
+        let err = super::robust_score_contributions_pvalue(&contributions, 1, super::ScoreReference::FreeSigns)
             .expect_err("an overflowed meat is a numerical failure, not a degenerate test");
         assert!(err.contains("not finite"), "{err}");
     }
@@ -3971,7 +4122,7 @@ mod stacked_first_stage_sandwich_2484_tests {
 pub(crate) mod cell_moment_assembly;
 pub(crate) mod custom_family_impl;
 pub(crate) mod empirical_measure_sensitivity;
-mod flex_index;
+pub(crate) mod flex_index;
 mod flex_row;
 mod joint_rows;
 pub(crate) mod psi_rows;
@@ -3993,15 +4144,13 @@ mod empirical_intercept_solve_tests;
 #[cfg(test)]
 mod empirical_measure_2484_tests;
 #[cfg(test)]
-mod factored_link_block_3290_tests;
-#[cfg(test)]
 mod thread_count_sums_tests;
 #[cfg(test)]
 mod first_stage_variance_stage_tests;
 #[cfg(test)]
 mod flex_measure_932_tests;
 #[cfg(test)]
-mod flex_verify_932_tests;
+mod flex_row_tests;
 #[cfg(test)]
 mod latent_measure_2768_tests;
 #[cfg(test)]
@@ -4011,15 +4160,11 @@ mod multistart_member_2359_tests;
 #[cfg(test)]
 mod normal_screen_2926_tests;
 #[cfg(test)]
-mod psi_axis_contractions_979_tests;
-#[cfg(test)]
 mod residual_score_zeta_2985_tests;
 #[cfg(test)]
 mod rigid_row_tensors_3022_tests;
 #[cfg(test)]
 mod test_support;
-#[cfg(test)]
-mod third_trace_2998_tests;
 
 pub(crate) use block_specs::finite_law_in_standard_units;
 pub(crate) use block_specs::fit_bernoulli_marginal_slope_terms;

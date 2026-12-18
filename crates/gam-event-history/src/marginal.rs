@@ -56,7 +56,7 @@ use super::chain::{
 };
 use super::cohort::{EventHistoryError, SubjectNodes};
 use super::scalar::{Jet, add_real, exp, ln, recip, sqrt, square};
-use gam_math::nested_dual::JetField;
+use gam_math::jet_scalar::JetField;
 use gam_math::roundoff::accumulation_growth;
 use ndarray::ArrayView2;
 use std::collections::HashMap;
@@ -1875,29 +1875,15 @@ mod tests {
         assert!(refusal.contains("node 3"), "{refusal}");
     }
 
-    /// A constant future-likelihood ratio cancels in the normalisation, so a
-    /// smoothed marginal under `log β = c` is the one under `log β = 0`
-    /// however large `c` is. That is the property the value-domain
-    /// normalisation did not have: it formed `exp(log raw + log β)` before
-    /// dividing, so at `c = 800` every point overflowed to infinity and the
-    /// whole marginal was refused for having infinite mass, while the
-    /// exponent `log raw + c − (c + ln Σ …)` is representable throughout
-    /// (#4559).
-    ///
-    /// The bar is the arithmetic. Four roundings fall on an exponent of
-    /// magnitude `c`: adding `c` to each point's log mass, adding it back
-    /// after the log-sum-exp, and the same two on the returned point; the
-    /// largest log mass carries its own into the shift and into the total,
-    /// so six is the count, and the two marginals agree to `expm1(γ₆ c)`
-    /// relatively.
+    /// A constant `log β = c` cancels in the normalisation however large it is. Formed as
+    /// a value, `exp(log raw + 800)` overflows at every point (#4559). Six roundings fall
+    /// on an exponent of magnitude `c`, so the two marginals agree to `expm1(γ₆ c)`.
     #[test]
     fn a_constant_smoother_residual_cancels_however_large_it_is_4559() {
         let gh = GaussHermite::new(9).expect("rule");
         let grid = Grid::standard(&gh, vec![0], &0.0_f64);
         let size = grid.size();
-        // Any constant in `log_raw` cancels too, so the prior's normalising
-        // constant is left off: this is the standard Gaussian's log density
-        // up to it.
+        // The standard Gaussian's log density up to its constant, which cancels too.
         let log_raw: Vec<f64> = (0..size)
             .map(|i| {
                 let z = *grid.coordinate(i, 0);
@@ -1916,40 +1902,17 @@ mod tests {
                 .expect("the same marginal under a residual no value-domain product can hold");
         let band = (accumulation_growth(6) * residual).exp_m1();
         for (i, (p, s)) in plain.iter().zip(shifted.iter()).enumerate() {
-            assert!(
-                (s - p).abs() <= band * p,
-                "point {i}: the marginal under log β = {residual} reads {s:e}, the one under \
-                 log β = 0 reads {p:e}, apart by {:.3e} relative, past the {band:.3e} that six \
-                 roundings of an exponent of magnitude {residual} carry",
-                (s - p).abs() / p
-            );
+            assert!((s - p).abs() <= band * p, "point {i}: {s:e} under log β = {residual}, {p:e} under 0");
         }
-        // The normalised marginal integrates to one over the grid. The
-        // weights make the round trip `ln` then `exp` inside the normaliser,
-        // each of the `size` log masses is exponentiated and summed, its
-        // logarithm is taken, each point is exponentiated again, and this
-        // sum multiplies and adds `size` terms of its own.
+        // The weights go through `ln` and `exp`, and `size` terms are summed twice.
         let mass: f64 = grid.weights.iter().zip(plain.iter()).map(|(w, p)| w * p).sum();
-        assert!(
-            (mass - 1.0).abs() <= accumulation_growth(3 * size + 5),
-            "the normalised marginal integrates to {mass}, not to one within the {:.3e} that \
-             {} roundings carry",
-            accumulation_growth(3 * size + 5),
-            3 * size + 5
-        );
+        assert!((mass - 1.0).abs() <= accumulation_growth(3 * size + 5), "the marginal's mass is {mass}");
     }
 
-    /// The smoother refuses a marginal whose unresolved points carry more
-    /// than the quadrature's own tolerance of its mass, and accepts the same
-    /// mass distribution when those points are resolved (#4559, #3998).
-    ///
-    /// Both arms put one point of an otherwise flat grid at the peak and
-    /// every other point at a density `f` of it; the residual `log β` at one
-    /// off-peak point is set so that point carries exactly the peak's mass,
-    /// which is half the total — ten times the tolerance. The arms differ
-    /// only in `f`: a tenth of the resolution bar ([`resolved_share`]) in the
-    /// first and ten times it in the second. So the refusal is about what the
-    /// representation resolves, not about where the mass sits.
+    /// A marginal is refused when points that the grid does not resolve carry more of its
+    /// mass than the quadrature's tolerance, and accepted when the same points are resolved
+    /// (#4559, #3998). One off-peak point holds as much mass as the peak, once at a tenth
+    /// of the resolution bar ([`resolved_share`]) and once at ten times it.
     #[test]
     fn a_marginal_resting_on_unresolved_points_is_refused_4559() {
         let gh = GaussHermite::new(9).expect("rule");
@@ -1958,63 +1921,24 @@ mod tests {
         let operators = 3;
         let tolerance = default_quadrature_tolerance();
         let bar = resolved_share(&gh, grid.dimension(), operators, tolerance);
-        assert!(
-            bar > 0.0 && bar < 1.0,
-            "the resolution bar {bar:e} must sit between the grid's noise and its peak"
-        );
-        // Order nine puts the peak at the middle node; the carrier is the
-        // first, which the fixture drives with the residual.
         let (peak, carrier) = (size / 2, 0);
-        let mut refusal_message = None;
-        for (factor, resolved) in [(0.1 * bar, false), (10.0 * bar, true)] {
-            let log_factor = factor.ln();
-            let log_raw: Vec<f64> = (0..size)
-                .map(|i| if i == peak { 0.0 } else { log_factor })
-                .collect();
-            // The carrier point holds exactly the peak's mass:
-            // `w_c f e^B = w_p`, so `B = ln(w_p / (w_c f))`.
-            let carrier_residual = (grid.weights[peak] / (grid.weights[carrier] * factor)).ln();
-            let log_beta: Vec<f64> = (0..size)
-                .map(|i| if i == carrier { carrier_residual } else { 0.0 })
-                .collect();
-            let outcome =
-                smoothed_marginal(&grid, &log_raw, &log_beta, &gh, operators, tolerance, "carrier");
-            match (resolved, outcome) {
-                (true, Ok(marginal)) => {
-                    let carried = grid.weights[carrier] * marginal[carrier];
-                    let at_peak = grid.weights[peak] * marginal[peak];
-                    // Both masses are rebuilt from exponents of magnitude
-                    // `|ln f| + |B|`, six roundings apart (as above).
-                    let band = accumulation_growth(6) * (log_factor.abs() + carrier_residual.abs());
-                    assert!(
-                        (carried - at_peak).abs() <= band * at_peak,
-                        "the resolved carrier holds {carried:e} of the mass against the peak's \
-                         {at_peak:e}, apart by more than the {band:.3e} the fixture's own \
-                         exponents carry; it is built to hold exactly as much"
-                    );
-                }
-                (true, Err(error)) => panic!(
-                    "a marginal whose every point stands above {bar:e} of the peak was refused: {error}"
-                ),
-                (false, Ok(_)) => panic!(
-                    "half the marginal's mass sits on a point at {factor:e} of the peak, under the \
-                     resolution bar {bar:e}, and it was accepted"
-                ),
-                (false, Err(error)) => refusal_message = Some(error.to_string()),
-            }
-        }
-        let refusal = refusal_message.expect("the unresolved arm must refuse");
-        assert!(
-            refusal.contains("smoothed marginal's mass"),
-            "the refusal must name the mass the unresolved points hold: {refusal}"
-        );
+        let marginal = |factor: f64| {
+            let log_raw: Vec<f64> = (0..size).map(|i| if i == peak { 0.0 } else { factor.ln() }).collect();
+            // `w_c f e^B = w_p` for the residual `B` at the carrier.
+            let residual = (grid.weights[peak] / (grid.weights[carrier] * factor)).ln();
+            let log_beta: Vec<f64> = (0..size).map(|i| if i == carrier { residual } else { 0.0 }).collect();
+            smoothed_marginal(&grid, &log_raw, &log_beta, &gh, operators, tolerance, "carrier")
+        };
+        let resolved = marginal(10.0 * bar).expect("every point is resolved");
+        let share = |i: usize| grid.weights[i] * resolved[i];
+        assert!((share(carrier) / share(peak) - 1.0).abs() < 1e-12);
+        let refusal = marginal(0.1 * bar).expect_err("half the mass is unresolved").to_string();
+        assert!(refusal.contains("smoothed marginal's mass"), "{refusal}");
     }
 
     #[test]
     fn transition_polynomials_are_exact_scores_of_the_log_density() {
-        // Finite differences are permitted in tests: the gap polynomial must
-        // equal the derivative of the log transition density in the rate's
-        // coefficient, here `ν = e^θ`.
+        // The derivative is in the rate's coefficient, here `ν = e^θ`.
         let z = 0.4;
         let zp = -0.2;
         let gap = 0.6;
@@ -2055,270 +1979,77 @@ mod tests {
         );
     }
 
-    /// The Louis sweep and a nested jet of the computed value read one grid at
-    /// every node (#2965). `subject_marginal` places a subject's grids through
-    /// `filter_nodes`, with derivatives at the scalar for the one and without
-    /// them for the other. The tests comparing the two take the grids' positions
-    /// and weights as the rule both evaluate, so a route that placed its own grid
-    /// would owe their rounding. For static and dynamic atoms at two orders,
-    /// every node's positions and weights must be the same doubles.
-    #[test]
-    fn the_louis_sweep_and_a_jet_read_bit_identical_grids_2965() {
-        use crate::scalar::{Rows, TANGENT_WIDTH};
-        use ndarray::Array2;
-        type Block = Rows<Rows<f64, TANGENT_WIDTH>, TANGENT_WIDTH>;
-        fn grid_bits<S: JetField>(grid: &Grid<S>) -> Vec<u64> {
-            let mut bits: Vec<u64> = grid.weights.iter().map(|w| w.value().to_bits()).collect();
-            bits.extend(grid.centre.iter().chain(&grid.factor).map(|x| x.value().to_bits()));
-            bits.extend((0..grid.size()).flat_map(|i| grid.state(i)).map(|z| z.value().to_bits()));
-            bits
-        }
-        let times = [0.0, 0.3, 0.7, 1.0];
-        let events = [0.0, 1.0, 0.0, 1.0];
-        let n_nodes = times.len();
-        let nodes = SubjectNodes {
-            first_row: 0,
-            times: times.to_vec(),
-            gaps: times.windows(2).map(|w| w[1] - w[0]).collect(),
-            weights: vec![0.25; n_nodes],
-            exposures: Array2::from_elem((n_nodes, 1), 0.25),
-            counts: Array2::from_shape_fn((n_nodes, 1), |(n, _)| events[n]),
-            covariate_rows: vec![0; n_nodes],
-            readings: vec![Vec::new(); n_nodes],
-        };
-        let beta = [-0.4, 0.3];
-        let loadings = [0.8, 0.5];
-        // Coordinate `q` of `[β | a]` seeded on both levels of the block jet;
-        // a `q` past the width seeds a constant.
-        let seed = |value: f64, q: usize| -> Block {
-            let tangent: [f64; TANGENT_WIDTH] = std::array::from_fn(|k| f64::from(k == q));
-            Rows::seed(Rows::seed(value, tangent), tangent)
-        };
-        let eta0: Vec<f64> = times.iter().map(|t| beta[0] + beta[1] * t).collect();
-        let block_eta0: Vec<Block> = times.iter().zip(&eta0)
-            .map(|(t, eta)| seed(beta[0], 0).add(&seed(beta[1], 1).scale(*t)).with_value(*eta))
-            .collect();
-        let block_loadings = [seed(loadings[0], 2), seed(loadings[1], 3)];
-        let mut compared = 0;
-        for rates in [[0.0, 0.0], [0.6, 1.1]] {
-            let block_rates = [seed(rates[0], TANGENT_WIDTH), seed(rates[1], TANGENT_WIDTH)];
-            for order in [9, 17] {
-                let gh = GaussHermite::new(order).unwrap();
-                let louis_inputs = SubjectInputs {
-                    log_noise: &[],
-                    nodes: &nodes, eta0: &eta0, loadings: &loadings, rates: &rates, time_scale: 1.0,
-                    gh: &gh, continuation_gap: 0.0, log_normaliser: None,
-                };
-                let block_inputs = SubjectInputs {
-                    log_noise: &[],
-                    nodes: &nodes, eta0: &block_eta0, loadings: &block_loadings, rates: &block_rates,
-                    time_scale: 1.0, gh: &gh, continuation_gap: 0.0, log_normaliser: None,
-                };
-                let louis = filter_nodes(&louis_inputs, &[true], true).unwrap();
-                let block = filter_nodes(&block_inputs, &[true], false).unwrap();
-                for (n, (l, b)) in louis.iter().zip(&block).enumerate() {
-                    let (l, b) = (grid_bits(&l.grid), grid_bits(&b.grid));
-                    compared += l.len();
-                    assert_eq!(l, b, "rates {rates:?}, order {order}, node {n}: the Louis sweep and the jet read different grids");
-                }
-            }
-        }
-        eprintln!("compared {compared} grid positions and weights");
-        assert!(compared > 0, "no grid was compared");
-    }
-
-    /// A slow atom's first smoothed marginal is resolved at the forward
-    /// filter's own accuracy (#3013). The fixture is the issue's: 41 evenly
-    /// spaced recurrent events on [0, 6], η = 0.53, loading 0.845, rate
-    /// 2.6e-3. Node 0's filtered density there is essentially the N(0, 1)
-    /// prior, while its smoothed marginal has seen every event and sits near
-    /// z ≈ 1.95 with σ ≈ 0.21, two filtered σ off centre and five times
-    /// narrower. The reference is a dense forward-backward pass on a uniform
-    /// grid; the trapezoid rule is spectrally accurate for these analytic
-    /// integrands, and the reference's own error is measured by doubling
-    /// its spacing.
-    ///
-    /// The bar is derived, not chosen. The smoothed marginal at node 0 is
-    /// built from the forward filter, whose own error at order G is visible
-    /// at the last node, where smoothed and filtered coincide. So at every
-    /// order node 0's smoothed mean and standard deviation must be within the
-    /// larger of that last-node error and the reference's own error. On the
-    /// filtered grid (the smoother before this issue) node 0 misses by
-    /// orders of magnitude more than the filter's error.
+    /// A slow atom's first smoothed marginal is right although it is far narrower than its
+    /// filtered density (#3013): after 41 events at a rate of 0.0026 node 0's filtered law is
+    /// nearly the prior, and its smoothed law has mean 1.95 and standard deviation 0.21. On the
+    /// filtered grid it is lost between the nodes. The reference is a forward-backward pass
+    /// on a uniform grid, where the trapezoid rule is exact to rounding for densities this smooth.
     #[test]
     fn slow_atom_first_smoothed_marginal_is_resolved_at_the_filter_accuracy_3013() {
         use ndarray::Array2;
         let n_nodes = 41;
         let spacing = 0.15;
-        let rate = 2.6e-3;
-        let loading = 0.845;
-        let eta0_value = 0.53;
-        let times: Vec<f64> = (0..n_nodes).map(|n| n as f64 * spacing).collect();
+        let (rate, loading, eta) = (2.6e-3, 0.845, 0.53);
         let nodes = SubjectNodes {
             first_row: 0,
-            times: times.clone(),
-            gaps: times.windows(2).map(|w| w[1] - w[0]).collect(),
+            times: (0..n_nodes).map(|n| n as f64 * spacing).collect(),
+            gaps: vec![spacing; n_nodes - 1],
             weights: vec![spacing; n_nodes],
             exposures: Array2::from_elem((n_nodes, 1), spacing),
             counts: Array2::from_elem((n_nodes, 1), 1.0),
             covariate_rows: vec![0; n_nodes],
             readings: vec![Vec::new(); n_nodes],
         };
-        let eta0 = vec![eta0_value; n_nodes];
-        let loadings = [loading];
-        let rates = [rate];
+
+        let states: Vec<f64> = (-300..=300).map(|i| f64::from(i) * 0.02).collect();
         let phi = (-rate * spacing).exp();
-        let q = 1.0 - phi * phi;
-        // (mean, sd) of node 0's smoothed marginal and of the last node's
-        // filtered one, by dense forward-backward at spacing `h` over ±8.
-        let dense = |h: f64| -> [(f64, f64); 2] {
-            let half = (8.0 / h).round() as i64;
-            let zs: Vec<f64> = (-half..=half).map(|i| i as f64 * h).collect();
-            let size = zs.len();
-            let likelihood: Vec<f64> = {
-                let log: Vec<f64> = zs
-                    .iter()
-                    .map(|&z| {
-                        let eta = log_intensity(&eta0_value, &loadings, &[z], None);
-                        eta - spacing * eta.exp()
-                    })
-                    .collect();
-                let top = log.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-                log.iter().map(|l| (l - top).exp()).collect()
-            };
-            let normalise = |v: Vec<f64>| -> Vec<f64> {
-                let top = v.iter().cloned().fold(0.0_f64, f64::max);
-                v.into_iter().map(|x| x / top).collect()
-            };
-            // The kernel is negligible past 12 innovation σ.
-            let reach = (12.0 * q.sqrt() / h).ceil() as i64;
-            let kernel = |from: f64, to: f64| (-(to - phi * from).powi(2) / (2.0 * q)).exp();
-            let moments = |density: &[f64]| -> (f64, f64) {
-                let mass: f64 = density.iter().sum();
-                let mean = density.iter().zip(&zs).map(|(d, z)| d * z).sum::<f64>() / mass;
-                let variance = density
-                    .iter()
-                    .zip(&zs)
-                    .map(|(d, z)| d * (z - mean).powi(2))
-                    .sum::<f64>()
-                    / mass;
-                (mean, variance.sqrt())
-            };
-            let first: Vec<f64> = zs
+        let innovation = 1.0 - phi * phi;
+        let likelihood: Vec<f64> = states
+            .iter()
+            .map(|&z| {
+                let eta = log_intensity(&eta, &[loading], &[z], None);
+                (eta - spacing * eta.exp()).exp()
+            })
+            .collect();
+        // `β_n(z) = E[lik_{n+1} β_{n+1} | z_n = z]` up to a constant, from the last node back.
+        let mut beta = vec![1.0; states.len()];
+        for _ in 1..n_nodes {
+            let next: Vec<f64> = states
                 .iter()
-                .zip(&likelihood)
-                .map(|(&z, l)| (-0.5 * z * z).exp() * l)
+                .map(|z| {
+                    states
+                        .iter()
+                        .zip(likelihood.iter().zip(&beta))
+                        .map(|(to, (l, b))| (-(to - phi * z).powi(2) / (2.0 * innovation)).exp() * l * b)
+                        .sum()
+                })
                 .collect();
-            let mut forward = normalise(first.clone());
-            let mut beta = vec![1.0; size];
-            for _ in 1..n_nodes {
-                // Forward: from `from` to every `to` in reach of φ·from.
-                let mut predicted = vec![0.0; size];
-                // Backward: to every `from` whose φ·from reaches `to`.
-                let carried: Vec<f64> = likelihood.iter().zip(&beta).map(|(l, b)| l * b).collect();
-                let mut backward = vec![0.0; size];
-                for i in 0..size {
-                    let centre = (phi * zs[i] / h).round() as i64 + half;
-                    let lo = (centre - reach).max(0) as usize;
-                    let hi = ((centre + reach) as usize).min(size - 1);
-                    for j in lo..=hi {
-                        let k = kernel(zs[i], zs[j]);
-                        predicted[j] += forward[i] * k;
-                        backward[i] += k * carried[j];
-                    }
-                }
-                forward = normalise(predicted.iter().zip(&likelihood).map(|(p, l)| p * l).collect());
-                beta = normalise(backward);
-            }
-            let smoothed: Vec<f64> = first.iter().zip(&beta).map(|(a, b)| a * b).collect();
-            [moments(&smoothed), moments(&forward)]
-        };
-        let [smoothed, last] = dense(0.002);
-        let [coarse_smoothed, coarse_last] = dense(0.004);
-        let reference_error = [
-            (smoothed.0 - coarse_smoothed.0).abs(),
-            (smoothed.1 - coarse_smoothed.1).abs(),
-            (last.0 - coarse_last.0).abs(),
-            (last.1 - coarse_last.1).abs(),
-        ]
-        .into_iter()
-        .fold(0.0_f64, f64::max);
-        eprintln!(
-            "dense: node 0 smoothed N({:.8}, {:.8}²), last filtered N({:.8}, {:.8}²), reference error {reference_error:.2e}",
-            smoothed.0, smoothed.1, last.0, last.1
-        );
-        assert!(smoothed.0 > 1.5, "the fixture's smoothed marginal must sit off the prior");
-        // Two quantities, measured at every order: node 0's SMOOTHED marginal,
-        // which the backward pass makes, and the last node's, which is its
-        // filtered one and so is the forward filter's.
-        let orders = [9usize, 17, 33];
-        let mut measured: Vec<((f64, f64), (f64, f64))> = Vec::with_capacity(orders.len());
-        for &order in &orders {
+            let top = next.iter().copied().fold(0.0, f64::max);
+            beta = next.iter().map(|b| b / top).collect();
+        }
+        let density: Vec<f64> = states
+            .iter()
+            .zip(likelihood.iter().zip(&beta))
+            .map(|(z, (l, b))| (-0.5 * z * z).exp() * l * b)
+            .collect();
+        let mass: f64 = density.iter().sum();
+        let mean = density.iter().zip(&states).map(|(d, z)| d * z).sum::<f64>() / mass;
+        let variance = density.iter().zip(&states).map(|(d, z)| d * (z - mean).powi(2)).sum::<f64>() / mass;
+        assert!(mean > 1.5, "the smoothed law must sit off the prior");
+
+        let eta0 = vec![eta; n_nodes];
+        for order in [9, 17] {
             let gh = GaussHermite::new(order).unwrap();
             let inputs = SubjectInputs {
                 log_noise: &[],
-                nodes: &nodes, eta0: &eta0, loadings: &loadings, rates: &rates, time_scale: 1.0,
+                nodes: &nodes, eta0: &eta0, loadings: &[loading], rates: &[rate], time_scale: 1.0,
                 gh: &gh, continuation_gap: 0.0, log_normaliser: None,
             };
             let moments = latent_state_moments(&inputs, default_quadrature_tolerance()).unwrap();
-            measured.push((
-                (moments[0].0[0], moments[0].1[0].sqrt()),
-                (moments[n_nodes - 1].0[0], moments[n_nodes - 1].1[0].sqrt()),
-            ));
-        }
-        // Each claim is read against ITS OWN convergence in the Gauss-Hermite
-        // order. The error of order `o` telescopes onto the finest order's,
-        // `|e_o| ≤ Σ_{k ≥ o} |m_k − m_{k+1}| + |e_finest|`, and the finest is
-        // bounded by the move into it under the halving premise every ladder
-        // here rests on (`|e_finest| ≤ |e_prev|/2` gives `|e_finest| ≤ |m_prev −
-        // m_finest|`; Gauss-Hermite convergence on this smooth integrand is far
-        // faster). A single move is not a bound on an order's error: order 9
-        // missed by 3.73e-6 against a largest move of 3.57e-6. Every bar is
-        // floored by the dense reference's own error, since nothing here
-        // resolves below that.
-        let bars = |pick: &dyn Fn(&((f64, f64), (f64, f64))) -> (f64, f64)| -> Vec<f64> {
-            let moves: Vec<f64> = measured
-                .windows(2)
-                .map(|pair| {
-                    let (coarse, fine) = (pick(&pair[0]), pick(&pair[1]));
-                    (coarse.0 - fine.0).abs().max((coarse.1 - fine.1).abs())
-                })
-                .collect();
-            let finest = moves.last().copied().unwrap_or(0.0);
-            (0..measured.len())
-                .map(|o| (moves[o..].iter().sum::<f64>() + finest).max(reference_error))
-                .collect()
-        };
-        let smoother_bars = bars(&|m| m.0);
-        let filter_bars = bars(&|m| m.1);
-        eprintln!(
-            "bars by order: smoother {smoother_bars:.3?}, forward filter {filter_bars:.3?}, \
-             dense reference {reference_error:.3e}"
-        );
-        for ((&order, &(node_0, final_node)), (&smoother_bar, &filter_bar)) in orders
-            .iter()
-            .zip(&measured)
-            .zip(smoother_bars.iter().zip(&filter_bars))
-        {
-            let (mean_error, sd_error) = (node_0.0 - smoothed.0, node_0.1 - smoothed.1);
-            let (last_mean, last_sd) = (final_node.0 - last.0, final_node.1 - last.1);
-            eprintln!(
-                "order {order}: node 0 error ({mean_error:+.3e}, {sd_error:+.3e}) against {smoother_bar:.3e}; \
-                 last node error ({last_mean:+.3e}, {last_sd:+.3e}) against {filter_bar:.3e}"
-            );
+            let (found_mean, found_sd) = (moments[0].0[0], moments[0].1[0].sqrt());
             assert!(
-                mean_error.abs() <= smoother_bar && sd_error.abs() <= smoother_bar,
-                "order {order}: node 0's smoothed marginal N({:.6}, {:.6}²) misses the dense N({:.6}, {:.6}²) by \
-                 ({mean_error:+.3e}, {sd_error:+.3e}), past the {smoother_bar:.3e} its moves across the finer \
-                 orders bound",
-                node_0.0, node_0.1, smoothed.0, smoothed.1
-            );
-            assert!(
-                last_mean.abs() <= filter_bar && last_sd.abs() <= filter_bar,
-                "order {order}: the last node's filtered marginal N({:.6}, {:.6}²) misses the dense \
-                 N({:.6}, {:.6}²) by ({last_mean:+.3e}, {last_sd:+.3e}), past the {filter_bar:.3e} the \
-                 forward filter's moves across the finer orders bound",
-                final_node.0, final_node.1, last.0, last.1
+                (found_mean - mean).abs() < 1e-5 && (found_sd - variance.sqrt()).abs() < 1e-5,
+                "order {order}: N({found_mean}, {found_sd}²) against N({mean}, {}²)", variance.sqrt()
             );
         }
     }

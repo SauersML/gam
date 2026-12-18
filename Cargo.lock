@@ -1155,7 +1155,6 @@ dependencies = [
 name = "gam-math"
 version = "0.3.157"
 dependencies = [
- "bumpalo",
  "gam-workspace-hack",
  "libm",
  "statrs",
@@ -1167,7 +1166,6 @@ version = "0.3.157"
 dependencies = [
  "approx",
  "csv",
- "cudarc",
  "faer",
  "gam-custom-family",
  "gam-data",

@@ -230,7 +230,8 @@ impl IndexGeometry {
                 gradient.push((gamma, basis(side, 0, l)));
                 trace = trace + basis(side, 1, l).scale(2.0 * weight[[side, gamma]]);
             }
-            let value = Pairs::constant(self.sides[side].h) + moved[side] + m(side, 0);
+            // `m₁` carries the identity, so `m₀` along the motion holds that of `h` too.
+            let value = Pairs::constant(self.sides[side].h) + m(side, 0);
             TracedMarginal::new(weight, value, gradient, trace)
         };
         let dr = Pairs::constant(self.dr) + moved[ZETA_DR];

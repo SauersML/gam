@@ -242,10 +242,8 @@ pub(crate) fn rigid_row_order2<const P: usize, G: SlopeRowGeometry<P>>(
     G::row_order2(primaries, inputs)
 }
 
-/// Apply the scalar domain contract shared by the ordinary row evaluator and
-/// the already-admitted GPU gather. The three witnesses come from the same
-/// `row_program!` declaration: directly from the generic program on CPU and
-/// from its dependency-sliced scalar witness schedule during GPU admission.
+/// Apply the scalar domain contract of a row. The three witnesses come from the same
+/// `row_program!` declaration as its value.
 ///
 /// Inlined into every row: the check is three compares on the success path,
 /// and the error constructors below are cold and out of line, so the row
@@ -342,28 +340,6 @@ fn nonfinite_signed_margin(row: usize, frame: &str, margin: f64) -> String {
     .into()
 }
 
-/// The model a rigid cache build on frame `G` asks the device row jet for,
-/// read from the frame's own declarations.
-pub(crate) const fn rigid_row_jet_model<const P: usize, G: SlopeRowGeometry<P>>()
--> crate::gpu_kernels::survival_rowjet::SurvivalRowJetModel {
-    crate::gpu_kernels::survival_rowjet::SurvivalRowJetModel {
-        follow_up_varying_slope: G::FOLLOW_UP_VARYING,
-        anchored_latent_law: G::ANCHORED,
-    }
-}
-
-/// Which kernel evaluates an `n`-row rigid cache build on frame `G`: the one
-/// decision, read at fit entry (where `gpu=required` for a frame the row jet
-/// does not compute is refused before any seed) and by every batched build.
-pub(crate) fn rigid_row_jet_decision<const P: usize, G: SlopeRowGeometry<P>>(
-    n: usize,
-) -> Result<gam_gpu::GpuDecision, String> {
-    crate::gpu_kernels::survival_rowjet::survival_rigid_row_vgh_decision(
-        &rigid_row_jet_model::<P, G>(),
-        n,
-    )
-}
-
 /// The row NLL as a [`gam_math::jet_tower::RowProgram`], whose
 /// [`gam_math::jet_tower::program_full_tower`] is the dense oracle (#932).
 impl<const P: usize, G: SlopeRowGeometry<P>> gam_math::jet_tower::RowProgram<P>
@@ -388,74 +364,6 @@ impl<const P: usize, G: SlopeRowGeometry<P>> gam_math::jet_tower::RowProgram<P>
     }
 }
 
-impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G> {
-    /// Every row's `(nll, grad, hess)` through the A100 NVRTC survival row jet
-    /// (#932-GPU): gather every row's primaries and scalar inputs, then run the
-    /// device dispatcher ([`crate::gpu_kernels::survival_rowjet`]), which
-    /// evaluates the same order-2 `rigid_row_nll` lowering for all `n` rows in
-    /// parallel. The host gather applies the canonical derivative and
-    /// signed-margin domain checks before launch, because the device kernel
-    /// consumes already-admitted primaries.
-    #[cfg(target_os = "linux")]
-    pub(super) fn rigid_row_jet_on_device(
-        &self,
-    ) -> Result<(Vec<f64>, Vec<[f64; P]>, Vec<[[f64; P]; P]>), String> {
-        use crate::gpu_kernels::survival_rowjet::{SurvivalRowInputs, survival_rigid_row_vgh};
-        let n = self.family.n;
-        let probit_scale = self.family.probit_frailty_scale();
-        // Gather per-row inputs in parallel (the pure-f64 score summary + primary
-        // projections — the same quantities the per-row path computes).
-        let gather: Result<Vec<SurvivalRowInputs>, String> = (0..n)
-            .into_par_iter()
-            .map(|row| {
-                let p = rigid_row_kernel_primaries::<P, G>(&self.family, &self.block_states, row)?;
-                let inputs = rigid_row_inputs(
-                    &self.family,
-                    &self.block_states,
-                    row,
-                    "survival marginal-slope rigid row kernel (batched)",
-                )?;
-                let [neg_eta0, neg_eta1, adjusted_derivative] =
-                    rigid_row_admission_witnesses::<P, G>(&p, &inputs);
-                validate_rigid_row_admission::<P, G>(
-                    p[PRIMARY_QD1],
-                    &inputs,
-                    neg_eta0,
-                    neg_eta1,
-                    adjusted_derivative,
-                )?;
-                Ok(SurvivalRowInputs {
-                    // `G::FOLLOW_UP_VARYING` is false on this branch, so
-                    // `P == STATIC_SLOPE_PRIMARIES` and this is a copy, not
-                    // a truncation.
-                    primaries: std::array::from_fn(|axis| p[axis]),
-                    wi: inputs.wi,
-                    wi_entry: inputs.wi_entry,
-                    di: inputs.di,
-                    z_sum: inputs.z_sum,
-                    cov_ones: inputs.covariance_ones,
-                })
-            })
-            .collect();
-        let rows = gather?;
-        let ch = survival_rigid_row_vgh(&rows, probit_scale)?;
-        let mut grads = vec![[0.0_f64; P]; n];
-        let mut hesss = vec![[[0.0_f64; P]; P]; n];
-        for row in 0..n {
-            for a in 0..STATIC_SLOPE_PRIMARIES {
-                grads[row][a] = ch.grad[row * STATIC_SLOPE_PRIMARIES + a];
-                for b in 0..STATIC_SLOPE_PRIMARIES {
-                    hesss[row][a][b] =
-                        ch.hess[row * STATIC_SLOPE_PRIMARIES * STATIC_SLOPE_PRIMARIES
-                            + a * STATIC_SLOPE_PRIMARIES
-                            + b];
-                }
-            }
-        }
-        Ok((ch.value, grads, hesss))
-    }
-}
-
 impl<const P: usize, G: SlopeRowGeometry<P>> RowKernel<P>
     for SurvivalMarginalSlopeRowKernel<P, G>
 {
@@ -465,7 +373,7 @@ impl<const P: usize, G: SlopeRowGeometry<P>> RowKernel<P>
 
     fn row_kernel(&self, row: usize) -> Result<(f64, [f64; P], [[f64; P]; P]), String> {
         // #932: the macro lowers value/gradient/Hessian directly from the SAME
-        // parsed SSA graph as `rigid_row_nll` and CUDA. No dense higher-order
+        // parsed SSA graph as `rigid_row_nll`. No dense higher-order
         // tower, forward order-two jet, dependency mask, or hand chain rule is
         // built on this inner-Newton hot path.
         let inputs = rigid_row_inputs(
@@ -491,47 +399,6 @@ impl<const P: usize, G: SlopeRowGeometry<P>> RowKernel<P>
     ) -> Result<[[f64; P]; P], String> {
         let fourth = self.family.row_derivative::<P, G>(row, &self.block_states, 4)?;
         Ok(fourth.contract(dir_u).contract(dir_v).matrix())
-    }
-
-    /// Batched all-rows `(nll, grad, hess)` through the device row jet
-    /// ([`Self::rigid_row_jet_on_device`]), under the one row-kernel decision.
-    /// A frame outside the row jet's declaration, `off`, a host without a
-    /// device, and a shape whose CPU executor timed faster return `None` and
-    /// take the ordinary per-row cache path. Under `auto` a shape this process
-    /// has not timed races the per-row loop against the device pass once and
-    /// returns the per-row result (gam#3024). Once the device is selected,
-    /// probe/compile/launch/transfer failures are returned and never hidden by
-    /// a CPU retry.
-    fn batched_value_grad_hess_all(
-        &self,
-    ) -> Option<Result<(Vec<f64>, Vec<[f64; P]>, Vec<[[f64; P]; P]>), String>> {
-        // The device pullback is written for the four-primary Gaussian frame,
-        // and the decision reads that declaration: a follow-up-varying slope, or
-        // a declared latent law, takes the ordinary per-row CPU path under
-        // `auto` rather than a silently different lowering, and is refused
-        // under `required`.
-        match rigid_row_jet_decision::<P, G>(self.family.n) {
-            Err(error) => Some(Err(error)),
-            #[cfg(target_os = "linux")]
-            Ok(decision) => {
-                if let Some(shape) = decision.race {
-                    Some(gam_gpu::race_row_kernel(
-                        shape,
-                        || crate::row_kernel::evaluate_every_row(self),
-                        || self.rigid_row_jet_on_device().map(|_| ()),
-                    ))
-                } else if decision.use_gpu {
-                    Some(self.rigid_row_jet_on_device())
-                } else {
-                    None
-                }
-            }
-            // The row jet is compiled only on Linux, so off it no decision
-            // selects the device or races it, and the per-row path handles
-            // every row.
-            #[cfg(not(target_os = "linux"))]
-            Ok(_) => None,
-        }
     }
 
     fn jacobian_action(&self, row: usize, d_beta: &[f64]) -> [f64; P] {
@@ -652,59 +519,6 @@ impl<const P: usize, G: SlopeRowGeometry<P>> RowKernel<P>
             }
             dense
         }))
-    }
-
-    fn add_diagonal_quadratic(&self, row: usize, h: &[[f64; P]; P], diag: &mut [f64]) {
-        let designs: [(usize, &DesignMatrix); 3] = [
-            (PRIMARY_Q0, &self.family.design_entry),
-            (PRIMARY_Q1, &self.family.design_exit),
-            (PRIMARY_QD1, &self.family.design_derivative_exit),
-        ];
-        for &(pi, des) in &designs {
-            {
-                let mut td = ndarray::ArrayViewMut1::from(&mut diag[self.slices.time.clone()]);
-                des.squared_axpy_row_into(row, h[pi][pi], &mut td)
-                    .expect("time squared_axpy dim mismatch");
-            }
-            for &(pj, des_j) in &designs {
-                if pj <= pi {
-                    continue;
-                }
-                let mut td = ndarray::ArrayViewMut1::from(&mut diag[self.slices.time.clone()]);
-                des.crossdiag_axpy_row_into(row, des_j, 2.0 * h[pi][pj], &mut td)
-                    .expect("time crossdiag dim mismatch");
-            }
-        }
-        {
-            let alpha =
-                h[PRIMARY_Q0][PRIMARY_Q0] + 2.0 * h[PRIMARY_Q0][PRIMARY_Q1] + h[PRIMARY_Q1][PRIMARY_Q1];
-            let mut md = ndarray::ArrayViewMut1::from(&mut diag[self.slices.marginal.clone()]);
-            self.family
-                .marginal_design
-                .squared_axpy_row_into(row, alpha, &mut md)
-                .expect("marginal squared_axpy dim mismatch");
-        }
-        {
-            let channels = self.slope_channels();
-            let slope_designs = channels.as_slice();
-            for (index, &(primary, design)) in slope_designs.iter().enumerate() {
-                let mut gd =
-                    ndarray::ArrayViewMut1::from(&mut diag[self.slices.slope.clone()]);
-                design
-                    .squared_axpy_row_into(row, h[primary][primary], &mut gd)
-                    .expect("slope squared_axpy dim mismatch");
-                for &(other_primary, other_design) in &slope_designs[index + 1..] {
-                    design
-                        .crossdiag_axpy_row_into(
-                            row,
-                            other_design,
-                            2.0 * h[primary][other_primary],
-                            &mut gd,
-                        )
-                        .expect("slope crossdiag dim mismatch");
-                }
-            }
-        }
     }
 
     /// The directional derivatives of the joint Hessian along every coefficient

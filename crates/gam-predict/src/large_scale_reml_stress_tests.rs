@@ -121,11 +121,7 @@ fn simulate(n: usize, pc_dim: usize, seed: u64) -> (Array2<f64>, Array1<f64>, Ar
     (x, y, y_true)
 }
 
-/// Length scale of the hybrid (Matérn-blended) Duchon kernel.
-const HYBRID_LENGTH_SCALE: f64 = 1.0;
-
-/// Build the anisotropic-hybrid Duchon term spec used throughout the
-/// test.
+/// Build the anisotropic Duchon term spec used throughout the test.
 fn duchon_aniso_pc_spec(name: &str, pc_dim: usize, k_centers: usize) -> TermCollectionSpec {
     // The smallest power whose kernel has the first derivatives that the default
     // penalties need: 2·(2 + power) > pc_dim + 1.
@@ -143,8 +139,7 @@ fn duchon_aniso_pc_spec(name: &str, pc_dim: usize, k_centers: usize) -> TermColl
                     center_strategy: CenterStrategy::FarthestPoint {
                         num_centers: k_centers,
                     },
-                    // Hybrid Duchon — required for aniso_log_scales.
-                    length_scale: Some(gam_terms::basis::MaternLengthScale::auto_resolved(HYBRID_LENGTH_SCALE)),
+                    length_scale: None,
                     power: power as f64,
                     nullspace_order: DuchonNullspaceOrder::Linear,
                     identifiability: gam_terms::basis::SpatialIdentifiability::default(),

@@ -108,6 +108,22 @@ fn a_duchon_spline_starts_with_every_penalty() {
     }
 }
 
+/// Beside the norm of a kernel with a length scale, penalties on the values and the slopes made the
+/// fit slower and no better (#1718).
+#[test]
+fn penalties_on_values_and_slopes_need_a_kernel_without_a_length_scale_1718() {
+    let data = synthetic_data(60, 2, 3);
+    let length_scale = Some(MaternLengthScale::fixed(1.0));
+    let spec = DuchonBasisSpec { length_scale, power: 1.0, ..cubic(12, 2) };
+    let error = build_duchon_basis(data.view(), &spec).err().expect("a refusal");
+    assert!(error.to_string().contains("all_disabled()"), "{error}");
+
+    let operator_penalties = DuchonOperatorPenaltySpec::all_disabled();
+    let built = build(&data, &DuchonBasisSpec { operator_penalties, ..spec });
+    let sources: Vec<_> = built.active_penalties.iter().map(|p| p.info.source.clone()).collect();
+    assert_eq!(sources, [PenaltySource::Primary, PenaltySource::DoublePenaltyNullspace]);
+}
+
 /// `c' S c` is the penalty of the function with the coefficients `c`. The bending energy is
 /// zero for a line, which the ridge then has to hold. The sample of rows must see a wave as
 /// short as the centers can follow.
@@ -173,6 +189,7 @@ fn the_penalty_of_a_cyclic_duchon_spline_has_norm_one() {
     let spec = DuchonBasisSpec {
         center_strategy: CenterStrategy::UserProvided(centers),
         length_scale: Some(MaternLengthScale::auto_resolved(0.25)),
+        operator_penalties: DuchonOperatorPenaltySpec::all_disabled(),
         power: 2.0,
         nullspace_order: DuchonNullspaceOrder::Zero,
         boundary: OneDimensionalBoundary::Cyclic { start: 0.0, end: 1.0 },

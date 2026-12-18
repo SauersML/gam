@@ -42,15 +42,12 @@ pub(crate) use crate::bms::{
     unary_derivatives_neglog_phi, unary_derivatives_sqrt,
 };
 
-pub(crate) use crate::index_quadrature as exact_kernel;
-
 pub(crate) use crate::survival::lognormal_kernel::{FrailtyScale, FrailtySpec};
 
 pub use crate::survival::location_scale::SurvivalCovariateTermBlockTemplate;
 
 pub(crate) use crate::marginal_slope_shared::{
-    LogFrailtyDerivative, chunked_row_reduction, parameter_block_specs_match_rows,
-    probit_frailty_scale, psi_derivative_location,
+    LogFrailtyDerivative, chunked_row_reduction, probit_frailty_scale, psi_derivative_location,
 };
 
 pub(crate) use crate::parameter_block::ParameterBlockInput;
@@ -78,8 +75,6 @@ pub(crate) use crate::wiggle::monotone_wiggle_basis_with_derivative_order;
 pub(crate) use gam_linalg::matrix::{DesignMatrix, LinearOperator, SymmetricMatrix};
 
 pub(crate) use gam_solve::pirls::LinearInequalityConstraints;
-
-pub(crate) use crate::probability::signed_probit_logcdf_and_mills_ratio;
 
 pub(crate) use crate::fit_orchestration::drivers::{
     ExactJointEvaluation, ExactJointHyperSetup, ExactJointRefusal,
@@ -150,6 +145,7 @@ pub(crate) mod slope_geometry;
 mod spec;
 pub(crate) mod timepoint_exact;
 mod timewiggle_geometry;
+mod total_rise;
 
 pub use alo_replay::*;
 pub(crate) use anchor::*;
@@ -176,7 +172,7 @@ pub(crate) use row_kernel::*;
 pub use row_math::*;
 pub(crate) use slope_geometry::*;
 pub use spec::*;
-pub(crate) use timepoint_exact::flex_index::CalibrationLaw;
+pub(crate) use crate::bms::flex_index::{CalibrationLaw, Deviations};
 pub(crate) use timepoint_exact::flex_row::{FlexRow, LINK_DEGREE};
 pub(crate) use timepoint_exact::flex_row::scores::FlexRowInScores;
 

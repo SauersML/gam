@@ -1,9 +1,9 @@
 //! What the latent families sum over their rows, written once for the survival and the binary
 //! deployment.
 //!
-//! A deployment says what one row contributes, in the row's primaries
-//! `(q_entry, q_exit, q̇_exit, q_right, μ, ln σ)`, and which time designs move those primaries
-//! ([`LatentRowFamily`]). The passes weight the rows, pull them back to the coefficients and add
+//! A deployment says where its rows stand and which time designs move their primaries
+//! `(q_entry, q_exit, q̇_exit, q_right, μ, ln σ)` ([`LatentRowFamily`]); what a row contributes is
+//! [`LatentRowPoint::along`]. The passes weight the rows, pull them back to the coefficients and add
 //! them up in the fixed chunks of [`deterministic_latent_survival_row_reduction`]. So every pass
 //! runs in parallel, and two passes that read the same row function add it up in the same order.
 //! The joint-Newton accept test depends on the second: it compares
@@ -11,14 +11,6 @@
 //! pass returned at the base point (#2714).
 
 use super::*;
-
-/// One row of positive weight at a pass's coefficients.
-pub(super) struct LatentPassRow<'a> {
-    pub(super) row_idx: usize,
-    pub(super) kernels: RowKernels<'a>,
-    pub(super) row: LatentSurvivalRow,
-    pub(super) point: LatentSurvivalPrimaryPoint,
-}
 
 pub(super) type RowResult<T> = Result<T, LatentSurvivalError>;
 
@@ -33,9 +25,6 @@ pub(super) fn unit_axis(index: usize, len: usize) -> Array1<f64> {
 }
 
 /// A latent family as its rows.
-///
-/// `ℓ` is a row's log-likelihood and `φ = ∂ℓ/∂ln m` its derivative along the background scale of a
-/// loaded/unloaded hazard (#2714). Directions are over the primaries.
 pub(super) trait LatentRowFamily: Sync {
     /// The deployment's name in refusals.
     const LABEL: &'static str;
@@ -50,56 +39,7 @@ pub(super) trait LatentRowFamily: Sync {
     fn rows_at<'a>(
         &'a self,
         block_states: &'a [ParameterBlockState],
-    ) -> RowResult<impl Fn(usize) -> RowResult<LatentPassRow<'a>> + Sync>;
-
-    /// `ℓ`, equal in every bit to [`Self::row_channels`]'s value.
-    fn row_value(&self, at: &LatentPassRow<'_>) -> RowResult<f64>;
-    /// `(ℓ, ∇ℓ, −∇²ℓ)`.
-    fn row_channels(&self, at: &LatentPassRow<'_>) -> RowResult<LatentChannels>;
-    /// `(∇ℓ, −∇²ℓ, −∇³ℓ[u])`.
-    fn row_one_seed(
-        &self,
-        at: &LatentPassRow<'_>,
-        u: &Array1<f64>,
-    ) -> RowResult<(Array1<f64>, Array2<f64>, Array2<f64>)>;
-    /// `−∇³ℓ[u]`.
-    fn row_third(&self, at: &LatentPassRow<'_>, u: &Array1<f64>) -> RowResult<Array2<f64>>;
-    /// `−∇⁴ℓ[u, v]`.
-    fn row_fourth(
-        &self,
-        at: &LatentPassRow<'_>,
-        u: &Array1<f64>,
-        v: &Array1<f64>,
-    ) -> RowResult<Array2<f64>>;
-    /// `−∇⁵ℓ[u, v, w]`.
-    fn row_fifth(
-        &self,
-        at: &LatentPassRow<'_>,
-        u: &Array1<f64>,
-        v: &Array1<f64>,
-        w: &Array1<f64>,
-    ) -> RowResult<Array2<f64>>;
-    /// `(φ, ∇φ, ∇²φ)`, or the same of `∂φ/∂ln m` at order `Second`.
-    fn row_scale_channels(
-        &self,
-        at: &LatentPassRow<'_>,
-        order: LatentBackgroundScaleOrder,
-    ) -> RowResult<LatentChannels>;
-    /// `∇³φ[u]`.
-    fn row_scale_third(&self, at: &LatentPassRow<'_>, u: &Array1<f64>) -> RowResult<Array2<f64>>;
-    /// `∇⁴φ[u, v]`.
-    fn row_scale_fourth(
-        &self,
-        at: &LatentPassRow<'_>,
-        u: &Array1<f64>,
-        v: &Array1<f64>,
-    ) -> RowResult<Array2<f64>>;
-    /// `∇³(∂φ/∂ln m)[u]`.
-    fn row_second_scale_third(
-        &self,
-        at: &LatentPassRow<'_>,
-        u: &Array1<f64>,
-    ) -> RowResult<Array2<f64>>;
+    ) -> RowResult<impl Fn(usize) -> RowResult<LatentRowPoint<'a>> + Sync>;
 
     fn joint_slices(&self) -> LatentSurvivalJointSlices {
         let time_end = self.time_designs()[0].1.ncols();
@@ -137,8 +77,8 @@ pub(super) trait LatentRowFamily: Sync {
         row: usize,
         slices: &LatentSurvivalJointSlices,
         d_beta_flat: &Array1<f64>,
-    ) -> Array1<f64> {
-        let mut out = Array1::<f64>::zeros(LATENT_SURVIVAL_PRIMARY_DIM);
+    ) -> [f64; LATENT_SURVIVAL_PRIMARY_DIM] {
+        let mut out = [0.0; LATENT_SURVIVAL_PRIMARY_DIM];
         let d_time = d_beta_flat.slice(s![slices.time.clone()]);
         for (primary, design) in self.time_designs() {
             out[primary] = design.row(row).dot(&d_time);
@@ -150,6 +90,16 @@ pub(super) trait LatentRowFamily: Sync {
             out[LATENT_SURVIVAL_PRIMARY_LOG_SIGMA] = d_beta_flat[range.start];
         }
         out
+    }
+
+    /// The coefficient direction `d` as a seed of the row.
+    fn coefficient_seed(
+        &self,
+        row: usize,
+        slices: &LatentSurvivalJointSlices,
+        d_beta_flat: &Array1<f64>,
+    ) -> LatentSeed {
+        LatentSeed::Primaries(self.row_primary_direction_from_flat(row, slices, d_beta_flat))
     }
 
     /// The primaries some coefficient moves in this row.
@@ -309,7 +259,7 @@ pub(super) trait LatentRowFamily: Sync {
         &self,
         block_states: &[ParameterBlockState],
         init: impl Fn() -> Acc + Sync,
-        add: impl Fn(&LatentPassRow<'_>, f64, &mut Acc) -> Result<(), String> + Sync,
+        add: impl Fn(&LatentRowPoint<'_>, f64, &mut Acc) -> Result<(), String> + Sync,
         combine: impl FnMut(&mut Acc, Acc),
     ) -> Result<Acc, String> {
         let weights =
@@ -335,7 +285,7 @@ pub(super) trait LatentRowFamily: Sync {
         &self,
         block_states: &[ParameterBlockState],
         quantity: &str,
-        channels: impl Fn(&LatentPassRow<'_>) -> RowResult<LatentChannels> + Sync,
+        channels: impl Fn(&LatentRowPoint<'_>) -> RowResult<LatentChannels> + Sync,
     ) -> Result<LatentChannels, String> {
         let slices = self.joint_slices();
         let total = slices.total;
@@ -379,7 +329,7 @@ pub(super) trait LatentRowFamily: Sync {
         &self,
         block_states: &[ParameterBlockState],
         quantity: &str,
-        information: impl Fn(&LatentPassRow<'_>) -> RowResult<Array2<f64>> + Sync,
+        information: impl Fn(&LatentRowPoint<'_>) -> RowResult<Array2<f64>> + Sync,
     ) -> Result<Array2<f64>, String> {
         let slices = self.joint_slices();
         let summed = self.sum_rows(
@@ -404,7 +354,7 @@ pub(super) trait LatentRowFamily: Sync {
             |at, weight, sum| {
                 sum.add(checked_weighted_row_value(
                     weight,
-                    self.row_value(at)?,
+                    at.value()?,
                     at.row_idx,
                     "log likelihood",
                 )?);
@@ -425,7 +375,7 @@ pub(super) trait LatentRowFamily: Sync {
             block_states,
             || (CompensatedRowSum::default(), Array1::<f64>::zeros(slices.total)),
             |at, weight, (value, gradient)| {
-                let (row_value, row_gradient, _) = self.row_channels(at)?;
+                let (row_value, row_gradient, _) = at.along(&[])?;
                 value.add(checked_weighted_row_value(
                     weight,
                     row_value,
@@ -455,9 +405,7 @@ pub(super) trait LatentRowFamily: Sync {
         &self,
         block_states: &[ParameterBlockState],
     ) -> Result<LatentChannels, String> {
-        self.sum_channels(block_states, "log likelihood, gradient and Hessian", |at| {
-            self.row_channels(at)
-        })
+        self.sum_channels(block_states, "log likelihood, gradient and Hessian", |at| at.along(&[]))
     }
 
     /// The working sets of the blocks: the block diagonal of
@@ -483,27 +431,6 @@ pub(super) trait LatentRowFamily: Sync {
         })
     }
 
-    /// `H v` without the `p × p` matrix.
-    fn joint_hessian_product(
-        &self,
-        block_states: &[ParameterBlockState],
-        v: &Array1<f64>,
-    ) -> Result<Array1<f64>, String> {
-        let slices = self.slices_for("Hessian product", &[v])?;
-        let product = self.sum_rows(
-            block_states,
-            || Array1::<f64>::zeros(slices.total),
-            |at, weight, product| {
-                let (_, _, information) = self.row_channels(at)?;
-                let moved = information.dot(&self.row_primary_direction_from_flat(at.row_idx, &slices, v));
-                self.add_pullback_primary_gradient(product, at.row_idx, &slices, &moved, weight)
-            },
-            |product, chunk| *product += &chunk,
-        )?;
-        require_finite_likelihood_vector(&product, "Hessian product")?;
-        Ok(product)
-    }
-
     /// `D_β H[d]`.
     fn exact_newton_joint_hessian_directional_derivative_dense(
         &self,
@@ -512,10 +439,7 @@ pub(super) trait LatentRowFamily: Sync {
     ) -> Result<Array2<f64>, String> {
         let slices = self.slices_for("joint dH", &[d_beta_flat])?;
         self.sum_information(block_states, "contracted third", |at| {
-            self.row_third(
-                at,
-                &self.row_primary_direction_from_flat(at.row_idx, &slices, d_beta_flat),
-            )
+            at.information_along(&[self.coefficient_seed(at.row_idx, &slices, d_beta_flat)])
         })
     }
 
@@ -528,11 +452,10 @@ pub(super) trait LatentRowFamily: Sync {
     ) -> Result<Array2<f64>, String> {
         let slices = self.slices_for("joint d2H", &[d_beta_u_flat, d_beta_v_flat])?;
         self.sum_information(block_states, "contracted fourth", |at| {
-            self.row_fourth(
-                at,
-                &self.row_primary_direction_from_flat(at.row_idx, &slices, d_beta_u_flat),
-                &self.row_primary_direction_from_flat(at.row_idx, &slices, d_beta_v_flat),
-            )
+            at.information_along(&[
+                self.coefficient_seed(at.row_idx, &slices, d_beta_u_flat),
+                self.coefficient_seed(at.row_idx, &slices, d_beta_v_flat),
+            ])
         })
     }
 
@@ -543,7 +466,7 @@ pub(super) trait LatentRowFamily: Sync {
         block_states: &[ParameterBlockState],
     ) -> Result<Vec<Array2<f64>>, String> {
         self.joint_hessian_axes_from_primary_lifts(block_states, "contracted third", |at, seed| {
-            self.row_third(at, seed)
+            at.information_along(&[seed])
         })
     }
 
@@ -557,12 +480,11 @@ pub(super) trait LatentRowFamily: Sync {
     ) -> Result<Vec<Array2<f64>>, String> {
         let slices = self.slices_for("joint d3H", &[d_beta_u_flat, d_beta_v_flat])?;
         self.joint_hessian_axes_from_primary_lifts(block_states, "contracted fifth", |at, seed| {
-            self.row_fifth(
-                at,
-                &self.row_primary_direction_from_flat(at.row_idx, &slices, d_beta_u_flat),
-                &self.row_primary_direction_from_flat(at.row_idx, &slices, d_beta_v_flat),
+            at.information_along(&[
+                self.coefficient_seed(at.row_idx, &slices, d_beta_u_flat),
+                self.coefficient_seed(at.row_idx, &slices, d_beta_v_flat),
                 seed,
-            )
+            ])
         })
     }
 
@@ -580,7 +502,7 @@ pub(super) trait LatentRowFamily: Sync {
         &self,
         block_states: &[ParameterBlockState],
         channel: &str,
-        lift: impl Fn(&LatentPassRow<'_>, &Array1<f64>) -> RowResult<Array2<f64>> + Sync,
+        lift: impl Fn(&LatentRowPoint<'_>, LatentSeed) -> RowResult<Array2<f64>> + Sync,
     ) -> Result<Vec<Array2<f64>>, String> {
         use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
@@ -599,10 +521,7 @@ pub(super) trait LatentRowFamily: Sync {
                 let at = row_at(row_idx)?;
                 self.moved_primaries(row_idx, &slices)
                     .into_iter()
-                    .map(|gamma| {
-                        lift(&at, &unit_axis(gamma, LATENT_SURVIVAL_PRIMARY_DIM))
-                            .map(|kernel| (gamma, kernel))
-                    })
+                    .map(|gamma| lift(&at, LatentSeed::primary(gamma)).map(|kernel| (gamma, kernel)))
                     .collect()
             })
             .collect::<RowResult<Vec<_>>>()?;
@@ -654,7 +573,7 @@ pub(super) trait LatentRowFamily: Sync {
     ///   M_i = Σ_γδ Wp_i[γ, δ] · F_i(e_γ, e_δ),   Wp_i = X_i W X_iᵀ,
     /// ```
     ///
-    /// where `F_i(u, v)` is the row's [`Self::row_fourth`] and `X_i` its primary
+    /// where `F_i(u, v)` is the row's information along `u` and `v` and `X_i` its primary
     /// Jacobian. `F_i` is symmetric in `(u, v)`, so the sum runs over the upper
     /// triangle with the off-diagonal weight doubled: at most 21 row jets per row,
     /// independent of `p`. Linear in `W` and never factorizes it, so a signed
@@ -673,7 +592,6 @@ pub(super) trait LatentRowFamily: Sync {
                 weight.dim()
             ));
         }
-        let primary_axis = |primary: usize| unit_axis(primary, LATENT_SURVIVAL_PRIMARY_DIM);
         let shape = (LATENT_SURVIVAL_PRIMARY_DIM, LATENT_SURVIVAL_PRIMARY_DIM);
         let summed = self.sum_rows(
             block_states,
@@ -688,16 +606,16 @@ pub(super) trait LatentRowFamily: Sync {
                         &mut x_delta,
                         at.row_idx,
                         &slices,
-                        &primary_axis(delta),
+                        &unit_axis(delta, LATENT_SURVIVAL_PRIMARY_DIM),
                         1.0,
                     )?;
-                    primary_weight
-                        .column_mut(delta)
-                        .assign(&self.row_primary_direction_from_flat(
+                    primary_weight.column_mut(delta).assign(&ndarray::aview1(
+                        &self.row_primary_direction_from_flat(
                             at.row_idx,
                             &slices,
                             &weight.dot(&x_delta),
-                        ));
+                        ),
+                    ));
                 }
                 let mut contracted = Array2::<f64>::zeros(shape);
                 for (first, &gamma) in moved.iter().enumerate() {
@@ -708,8 +626,10 @@ pub(super) trait LatentRowFamily: Sync {
                             primary_weight[[gamma, delta]] + primary_weight[[delta, gamma]]
                         };
                         if pair_weight != 0.0 {
-                            let fourth =
-                                self.row_fourth(at, &primary_axis(gamma), &primary_axis(delta))?;
+                            let fourth = at.information_along(&[
+                                LatentSeed::primary(gamma),
+                                LatentSeed::primary(delta),
+                            ])?;
                             contracted.scaled_add(pair_weight, &fourth);
                         }
                     }
@@ -756,7 +676,7 @@ impl LatentRowFamily for LatentSurvivalFamily {
     fn rows_at<'a>(
         &'a self,
         block_states: &'a [ParameterBlockState],
-    ) -> RowResult<impl Fn(usize) -> RowResult<LatentPassRow<'a>> + Sync> {
+    ) -> RowResult<impl Fn(usize) -> RowResult<LatentRowPoint<'a>> + Sync> {
         let (q_entry, q_exit, qdot_exit, mu) = self.split_time_eta(block_states)?;
         let q_right = self.time_q_right(block_states)?;
         let sigma = self.latent_sd(block_states)?;
@@ -769,7 +689,7 @@ impl LatentRowFamily for LatentSurvivalFamily {
                 mu: mu[row_idx],
                 sigma,
             };
-            Ok(LatentPassRow {
+            Ok(LatentRowPoint {
                 row_idx,
                 kernels: self.kernels.row(row_idx),
                 row: self.build_row_at(
@@ -780,133 +700,10 @@ impl LatentRowFamily for LatentSurvivalFamily {
                     point.q_right,
                 )?,
                 point,
+                estimates_sigma: self.estimates_sigma(),
+                outcome: LatentOutcome::Survival,
             })
         })
-    }
-
-    fn row_value(&self, at: &LatentPassRow<'_>) -> RowResult<f64> {
-        latent_survival_row_primary_value(at.kernels, &at.row, at.point, self.estimates_sigma())
-    }
-
-    fn row_channels(&self, at: &LatentPassRow<'_>) -> RowResult<LatentChannels> {
-        latent_survival_row_primary_gradient_hessian(
-            at.kernels,
-            &at.row,
-            at.point,
-            self.estimates_sigma(),
-        )
-    }
-
-    fn row_one_seed(
-        &self,
-        at: &LatentPassRow<'_>,
-        u: &Array1<f64>,
-    ) -> RowResult<(Array1<f64>, Array2<f64>, Array2<f64>)> {
-        latent_survival_row_primary_one_seed_channels(
-            at.kernels,
-            &at.row,
-            at.point,
-            u,
-            self.estimates_sigma(),
-        )
-    }
-
-    fn row_third(&self, at: &LatentPassRow<'_>, u: &Array1<f64>) -> RowResult<Array2<f64>> {
-        latent_survival_row_primary_third_contracted(
-            at.kernels,
-            &at.row,
-            at.point,
-            u,
-            self.estimates_sigma(),
-        )
-    }
-
-    fn row_fourth(
-        &self,
-        at: &LatentPassRow<'_>,
-        u: &Array1<f64>,
-        v: &Array1<f64>,
-    ) -> RowResult<Array2<f64>> {
-        latent_survival_row_primary_fourth_contracted(
-            at.kernels,
-            &at.row,
-            at.point,
-            u,
-            v,
-            self.estimates_sigma(),
-        )
-    }
-
-    fn row_fifth(
-        &self,
-        at: &LatentPassRow<'_>,
-        u: &Array1<f64>,
-        v: &Array1<f64>,
-        w: &Array1<f64>,
-    ) -> RowResult<Array2<f64>> {
-        latent_survival_row_primary_fifth_contracted(
-            at.kernels,
-            &at.row,
-            at.point,
-            u,
-            v,
-            w,
-            self.estimates_sigma(),
-        )
-    }
-
-    fn row_scale_channels(
-        &self,
-        at: &LatentPassRow<'_>,
-        order: LatentBackgroundScaleOrder,
-    ) -> RowResult<LatentChannels> {
-        latent_survival_row_background_scale_channels(
-            at.kernels,
-            &at.row,
-            at.point,
-            self.estimates_sigma(),
-            order,
-        )
-    }
-
-    fn row_scale_third(&self, at: &LatentPassRow<'_>, u: &Array1<f64>) -> RowResult<Array2<f64>> {
-        latent_survival_row_unloaded_scale_third(
-            at.kernels,
-            &at.row,
-            at.point,
-            u,
-            self.estimates_sigma(),
-        )
-    }
-
-    fn row_scale_fourth(
-        &self,
-        at: &LatentPassRow<'_>,
-        u: &Array1<f64>,
-        v: &Array1<f64>,
-    ) -> RowResult<Array2<f64>> {
-        latent_survival_row_unloaded_scale_fourth(
-            at.kernels,
-            &at.row,
-            at.point,
-            u,
-            v,
-            self.estimates_sigma(),
-        )
-    }
-
-    fn row_second_scale_third(
-        &self,
-        at: &LatentPassRow<'_>,
-        u: &Array1<f64>,
-    ) -> RowResult<Array2<f64>> {
-        latent_survival_row_unloaded_scale_second_third(
-            at.kernels,
-            &at.row,
-            at.point,
-            u,
-            self.estimates_sigma(),
-        )
     }
 }
 
@@ -938,7 +735,7 @@ impl LatentRowFamily for LatentBinaryFamily {
     fn rows_at<'a>(
         &'a self,
         block_states: &'a [ParameterBlockState],
-    ) -> RowResult<impl Fn(usize) -> RowResult<LatentPassRow<'a>> + Sync> {
+    ) -> RowResult<impl Fn(usize) -> RowResult<LatentRowPoint<'a>> + Sync> {
         let (q_entry, q_exit, mu) = self.split_time_eta(block_states)?;
         Ok(move |row_idx: usize| {
             let point = LatentSurvivalPrimaryPoint {
@@ -949,134 +746,14 @@ impl LatentRowFamily for LatentBinaryFamily {
                 mu: mu[row_idx],
                 sigma: self.latent_sd,
             };
-            Ok(LatentPassRow {
+            Ok(LatentRowPoint {
                 row_idx,
                 kernels: self.kernels.row(row_idx),
                 row: self.build_right_censored_row_at(row_idx, point.q_entry, point.q_exit)?,
                 point,
+                estimates_sigma: false,
+                outcome: LatentOutcome::of_binary(self.event_target[row_idx])?,
             })
         })
-    }
-
-    fn row_value(&self, at: &LatentPassRow<'_>) -> RowResult<f64> {
-        let log_survival = latent_survival_row_primary_value(at.kernels, &at.row, at.point, false)?;
-        binary_log_likelihood_from_log_survival(log_survival, self.event_target[at.row_idx])
-    }
-
-    fn row_channels(&self, at: &LatentPassRow<'_>) -> RowResult<LatentChannels> {
-        let (log_survival, survival_gradient, survival_hessian) =
-            latent_survival_row_primary_gradient_hessian(at.kernels, &at.row, at.point, false)?;
-        let binary = binary_from_log_survival(log_survival, self.event_target[at.row_idx])?;
-        let mut information = binary.grad_scale * survival_hessian;
-        for ((a, b), entry) in information.indexed_iter_mut() {
-            *entry += binary.outer_scale * survival_gradient[a] * survival_gradient[b];
-        }
-        Ok((binary.log_lik, binary.grad_scale * &survival_gradient, information))
-    }
-
-    fn row_one_seed(
-        &self,
-        at: &LatentPassRow<'_>,
-        u: &Array1<f64>,
-    ) -> RowResult<(Array1<f64>, Array2<f64>, Array2<f64>)> {
-        latent_binary_row_one_seed_channels(
-            at.kernels,
-            &at.row,
-            at.point,
-            self.event_target[at.row_idx],
-            u,
-        )
-    }
-
-    fn row_third(&self, at: &LatentPassRow<'_>, u: &Array1<f64>) -> RowResult<Array2<f64>> {
-        self.row_one_seed(at, u).map(|(_, _, third)| third)
-    }
-
-    fn row_fourth(
-        &self,
-        at: &LatentPassRow<'_>,
-        u: &Array1<f64>,
-        v: &Array1<f64>,
-    ) -> RowResult<Array2<f64>> {
-        latent_binary_row_contracted_fourth(
-            at.kernels,
-            &at.row,
-            at.point,
-            self.event_target[at.row_idx],
-            u,
-            v,
-        )
-    }
-
-    fn row_fifth(
-        &self,
-        at: &LatentPassRow<'_>,
-        u: &Array1<f64>,
-        v: &Array1<f64>,
-        w: &Array1<f64>,
-    ) -> RowResult<Array2<f64>> {
-        latent_binary_row_contracted_fifth(
-            at.kernels,
-            &at.row,
-            at.point,
-            self.event_target[at.row_idx],
-            u,
-            v,
-            w,
-        )
-    }
-
-    fn row_scale_channels(
-        &self,
-        at: &LatentPassRow<'_>,
-        order: LatentBackgroundScaleOrder,
-    ) -> RowResult<LatentChannels> {
-        latent_binary_row_background_scale_channels(
-            at.kernels,
-            &at.row,
-            at.point,
-            self.event_target[at.row_idx],
-            order,
-        )
-    }
-
-    fn row_scale_third(&self, at: &LatentPassRow<'_>, u: &Array1<f64>) -> RowResult<Array2<f64>> {
-        latent_binary_row_unloaded_scale_third(
-            at.kernels,
-            &at.row,
-            at.point,
-            self.event_target[at.row_idx],
-            u,
-        )
-    }
-
-    fn row_scale_fourth(
-        &self,
-        at: &LatentPassRow<'_>,
-        u: &Array1<f64>,
-        v: &Array1<f64>,
-    ) -> RowResult<Array2<f64>> {
-        latent_binary_row_unloaded_scale_fourth(
-            at.kernels,
-            &at.row,
-            at.point,
-            self.event_target[at.row_idx],
-            u,
-            v,
-        )
-    }
-
-    fn row_second_scale_third(
-        &self,
-        at: &LatentPassRow<'_>,
-        u: &Array1<f64>,
-    ) -> RowResult<Array2<f64>> {
-        latent_binary_row_unloaded_scale_second_third(
-            at.kernels,
-            &at.row,
-            at.point,
-            self.event_target[at.row_idx],
-            u,
-        )
     }
 }

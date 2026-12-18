@@ -136,7 +136,7 @@ fn classes_have_degrees_of_freedom_and_strengths_have_names() {
     assert!(model.lambdas.iter().all(|value| value.is_finite() && *value >= 0.0));
 
     let p = model.p_per_class;
-    let of_penalties = model.edf_per_penalty.as_ref().expect("degrees of freedom");
+    let of_penalties = &model.edf_per_penalty;
     assert_eq!(of_penalties.len(), model.lambdas.len());
     assert!(of_penalties.iter().all(|edf| (0.0..=p as f64).contains(edf)), "{of_penalties:?}");
 
@@ -154,7 +154,7 @@ fn classes_have_degrees_of_freedom_and_strengths_have_names() {
         }
     }
     let influence = model.coefficient_covariance().expect("a covariance").dot(&information);
-    let of_classes = model.edf_per_class.as_ref().expect("degrees of freedom");
+    let of_classes = &model.edf_per_class;
     assert_eq!(of_classes.len(), 2);
     for (class, edf) in of_classes.iter().enumerate() {
         let expected: f64 = (class * p..(class + 1) * p).map(|i| influence[[i, i]]).sum();
@@ -200,7 +200,7 @@ fn a_wavy_and_a_straight_term_are_both_found_1373() {
         let least = own.iter().copied().fold(f64::INFINITY, f64::min);
         let greatest = own.iter().copied().fold(0.0, f64::max);
         assert!(greatest > 5.0 * least, "from {init_lambda}: one strength for all, {own:?}");
-        let edf = model.edf_per_class.as_ref().expect("degrees of freedom");
+        let edf = &model.edf_per_class;
         let most = 0.9 * model.p_per_class as f64;
         assert!(edf.iter().all(|edf| *edf > 0.0 && *edf < most), "from {init_lambda}: {edf:?}");
         predict_multinomial_formula(&model, &data).expect("probabilities")

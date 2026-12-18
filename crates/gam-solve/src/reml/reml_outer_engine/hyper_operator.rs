@@ -509,12 +509,10 @@ impl HyperOperator for DesignDriftOperator {
         let Some(c) = self.curvature.as_ref().filter(|_| self.moved.is_empty()) else {
             return self.mul_mat(&Array2::eye(self.dim()));
         };
-        let gram = FiniteSignedWeightsView::try_from_array(c)
-            .and_then(|weights| self.x.xt_diag_x_signed_op(weights))
-            // SAFETY: the weights are finite, and there is one for each row of the design.
-            .unwrap_or_else(|error| {
-                reml_contract_panic(format!("Gram of a design drift failed: {error}"))
-            });
+        // SAFETY: the weights are finite, and there is one for each row of the design.
+        let gram = self.x.diag_xtw_x(c).unwrap_or_else(|error| {
+            reml_contract_panic(format!("Gram of a design drift failed: {error}"))
+        });
         match self.penalty.as_ref() {
             Some(penalty) => gram + &penalty.total,
             None => gram,

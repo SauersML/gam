@@ -2,6 +2,7 @@
 //! offsets, latent law, extra blocks, ρ domain), and the family and block specs
 //! every solve of it is built from.
 
+use super::total_rise::events_of_an_open_rise;
 use super::*;
 use crate::bms::pilot_total_jacobian::BmsCalibratedPilot;
 use crate::bms::{
@@ -396,6 +397,8 @@ pub(super) struct SurvivalFitProblem {
     pub(super) declared_latent_law: Option<EmpiricalZGrid>,
     pub(super) extra: ExtraBlocks,
     pub(super) setup: ExactJointHyperSetup,
+    /// See [`events_of_an_open_rise`].
+    pub(super) events_of_an_open_rise: Option<f64>,
     /// Smoothing parameters of the `[time, marginal, slope]` blocks.
     pub(super) core_rho_dim: usize,
     baseline_axis_count: usize,
@@ -657,6 +660,7 @@ impl SurvivalFitProblem {
             family_upper.push(upper);
         }
         let surfaces = [&marginal_spec, &slope_spec];
+        let events_of_an_open_rise = events_of_an_open_rise(&spec, &entry_at_origin);
         let setup = crate::location_scale_engine::build_location_scale_exact_joint_setup(
             data,
             if kappa_options.enabled { &surfaces[..] } else { &[] },
@@ -668,7 +672,8 @@ impl SurvivalFitProblem {
             Array1::from_vec(family0),
             Array1::from_vec(family_lower),
             Array1::from_vec(family_upper),
-        );
+        )
+        .with_strengths_searched(events_of_an_open_rise.is_some());
         let time_wiggle_ncols = spec
             .timewiggle_block
             .as_ref()
@@ -708,6 +713,7 @@ impl SurvivalFitProblem {
             declared_latent_law,
             extra,
             setup,
+            events_of_an_open_rise,
             baseline_axis_count,
             initial_sigma,
             time_wiggle_ncols,

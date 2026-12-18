@@ -92,11 +92,6 @@ impl crate::custom_family::JeffreysCompletionOuterDerivatives for SurvivalMargin
         if specs.len() != states.len() {
             return Err("survival contracted trace Hessian derivative block count mismatch".into());
         }
-        if !self.outer_default_trustworthy_for_joint_hessian(specs)
-            && !self.joint_hessian_is_structurally_coupled(states)?
-        {
-            return Ok(None);
-        }
         if self.per_z_slope_active()
             || self.effective_flex_active(states)?
             || self.flex_timewiggle_active()
@@ -130,11 +125,6 @@ impl crate::custom_family::JeffreysCompletionOuterDerivatives for SurvivalMargin
             return Err(
                 "survival contracted trace Hessian second derivative block count mismatch".into(),
             );
-        }
-        if !self.outer_default_trustworthy_for_joint_hessian(specs)
-            && !self.joint_hessian_is_structurally_coupled(states)?
-        {
-            return Ok(None);
         }
         if self.per_z_slope_active()
             || self.effective_flex_active(states)?
@@ -311,10 +301,6 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         self.log_likelihood(block_states)
     }
 
-    fn has_explicit_joint_hessian(&self) -> bool {
-        true
-    }
-
     /// The dense joint Hessian at every coefficient width. The workspace serves
     /// this same matrix at any width in one row pass, so a width cutoff here
     /// would remove the default Jeffreys information, the joint polish and the dense
@@ -374,10 +360,7 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
                 block_states.len()
             ));
         }
-        if self.per_z_slope_active() {
-            return Ok(None);
-        }
-        if !self.composed() {
+        if !self.composed() && !self.per_z_slope_active() {
             return in_slope_frame!(self, P, Frame, {
                 let kern = SurvivalMarginalSlopeRowKernel::<P, Frame>::new(
                     self.clone(),
@@ -393,48 +376,6 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
                 block_states.to_vec(),
             )?,
         )))
-    }
-
-    fn inner_coefficient_hessian_hvp_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        // The workspace impl above unconditionally returns `Some(workspace)`
-        // — the rigid path produces a `RowKernelHessianWorkspace` and the
-        // flex path produces a
-        // `SurvivalMarginalSlopeExactNewtonJointHessianWorkspace`. Both
-        // route the joint Hessian through Hv operators rather than dense
-        // assembly.
-        !self.per_z_slope_active() && parameter_block_specs_match_rows(specs, self.n)
-    }
-
-    fn inner_joint_workspace_gradient_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        // Both survival workspaces publish the gradient from the same row
-        // cache/pass that built the Hessian: rigid uses
-        // RowKernelHessianWorkspace::joint_gradient_evaluation, while flex /
-        // timewiggle stores joint_gradient in its typed workspace. Advertising
-        // this capability lets an accepted trial carry that workspace into the
-        // reload instead of streaming every row again at identical beta.
-        !self.per_z_slope_active() && parameter_block_specs_match_rows(specs, self.n)
-    }
-
-    fn inner_joint_workspace_log_likelihood_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        // Exact twin of the gradient capability above. The first trust attempt
-        // may read the workspace's cached scalar likelihood for its acceptance
-        // test and retain the same workspace for the post-accept gradient.
-        !self.per_z_slope_active() && parameter_block_specs_match_rows(specs, self.n)
-    }
-
-    fn outer_hyper_hessian_dense_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        parameter_block_specs_match_rows(specs, self.n)
-    }
-
-    fn outer_hyper_hessian_hvp_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        // The exact outer Hessian over θ=(ρ,ψ[,log σ]) can be applied without
-        // pairwise θθ materialization: coefficient-Hessian drift terms use the
-        // joint-Hessian workspace's directional-derivative operators, and ψ
-        // drift terms use `SurvivalMarginalSlopePsiWorkspace` to return
-        // `DriftDerivResult::Operator`. Advertising this capability lets the
-        // outer planner keep ARC/Newton curvature at large n or large ψ_dim
-        // while routing the representation through matrix-free HVPs.
-        !self.per_z_slope_active() && parameter_block_specs_match_rows(specs, self.n)
     }
 
     fn exact_newton_joint_hessian_directional_derivative(
@@ -508,12 +449,6 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
     ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        if !self.outer_default_trustworthy_for_joint_hessian(specs)
-            && !self.joint_hessian_is_structurally_coupled(block_states)?
-        {
-            return Ok(None);
-        }
-
         if self.composed() {
             return self
                 .row_composition(block_states)?
@@ -544,11 +479,6 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         specs: &[ParameterBlockSpec],
         d_beta_u_flat: &Array1<f64>,
     ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        if !self.outer_default_trustworthy_for_joint_hessian(specs)
-            && !self.joint_hessian_is_structurally_coupled(block_states)?
-        {
-            return Ok(None);
-        }
         if self.per_z_slope_active() {
             return per_score_all_axes(specs, |axis| {
                 self.per_score_joint_hessian_along::<2, Rate<Rate>>(
@@ -584,11 +514,6 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         directions: &[Array1<f64>],
         consume: &mut dyn FnMut(usize, Vec<Array2<f64>>) -> Result<(), String>,
     ) -> Result<bool, String> {
-        if !self.outer_default_trustworthy_for_joint_hessian(specs)
-            && !self.joint_hessian_is_structurally_coupled(block_states)?
-        {
-            return Ok(false);
-        }
         // Rigid path: the batch shares one list of fourth derivatives per row (#979).
         if !self.per_z_slope_active() && !self.composed() {
             let slices = directions
@@ -670,10 +595,8 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         specs: &[ParameterBlockSpec],
     ) -> Result<Option<Arc<dyn crate::custom_family::ContractedTraceHessianAtSnapshot>>, String>
     {
-        if !self.outer_default_trustworthy_for_joint_hessian(specs)
-            && !self.joint_hessian_is_structurally_coupled(block_states)?
-        {
-            return Ok(None);
+        if specs.len() != block_states.len() {
+            return Err("the specs and the states have different block counts".into());
         }
         if self.per_z_slope_active()
             || self.effective_flex_active(block_states)?

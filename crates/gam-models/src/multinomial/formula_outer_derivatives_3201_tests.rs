@@ -147,7 +147,8 @@ fn tensor_parts() -> PenalizedMultinomialFormulaParts {
 #[test]
 fn formula_fits_declare_their_exact_outer_hessian_at_27_coordinates() {
     for parts in [smooth_by_factor_parts(), tensor_parts()] {
-        assert_eq!(parts.family.joint_smoothing_dimension(), OUTER_COORDINATES);
+        let penalties = parts.family.class_penalty_specs().expect("penalties");
+        assert_eq!(penalties.len(), OUTER_COORDINATES);
         for armed in [false, true] {
             let family = parts.family.clone().with_joint_jeffreys_term(armed);
             assert_eq!(
@@ -194,7 +195,7 @@ fn check_outer_derivatives(parts: PenalizedMultinomialFormulaParts, armed: bool)
         .expect("rho-only layout");
     let joint_specs = Arc::new(
         family
-            .equivariant_class_penalty_specs()
+            .class_penalty_specs()
             .expect("class-function penalties"),
     );
     let total_p = specs.iter().map(|spec| spec.design.ncols()).sum();

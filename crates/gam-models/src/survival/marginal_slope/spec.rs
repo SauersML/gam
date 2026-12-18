@@ -101,7 +101,7 @@ pub(crate) fn survival_derivative_guard_violated(qd1: f64, derivative_guard: f64
         return true;
     }
     // NEG_INFINITY is the "no lower bound" sentinel used by callers that want to
-    // skip the guard entirely (e.g. GPU rowjet tests that don't compute a bound).
+    // skip the guard entirely.
     // Production paths assert derivative_guard is finite and positive before
     // calling this function, so this branch only fires in the unbounded case.
     if derivative_guard == f64::NEG_INFINITY {

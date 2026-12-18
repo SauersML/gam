@@ -25,7 +25,7 @@
 //!                   and the binomial location-scale / wiggle families.
 //!
 //! Pre-existing leaf concerns keep their own modules: `dispersion_family`,
-//! `binomial_q_derivs`, `validation` and `weighted_design_products`.
+//! `binomial_q_derivs` and `validation`.
 
 use gam_terms::basis::BasisOptions;
 
@@ -129,13 +129,13 @@ pub(crate) mod channel_rows;
 use channel_rows::ChannelRow;
 
 pub(crate) mod likelihood_rows;
-use likelihood_rows::{ChannelDesign, ChannelRowFamily, LikelihoodRows, joint_hessian_hooks};
+use likelihood_rows::{
+    ChannelDesign, ChannelRowFamily, LikelihoodRows, PointDerivatives,
+    jeffreys_information_forms, jeffreys_information_hooks, joint_hessian_hooks,
+};
 
 pub(crate) mod design_motion;
 use design_motion::design_motion_hooks;
-
-mod weighted_design_products;
-use weighted_design_products::{xt_diag_x_dense, xt_diag_x_design, xt_diag_y_design};
 
 // ---------------------------------------------------------------------------
 // Concern modules of the family stack itself. Each opens with `use super::*;`

@@ -45,7 +45,7 @@ fn a_face_without_any_effect_is_not_published_561_2627() {
             ..MultinomialFitRequest::new(&data, formula, &config)
         };
         let model = fit_penalized_multinomial_formula(&request).expect("a fit");
-        let edf = model.edf_per_class.as_deref().expect("degrees of freedom");
+        let edf = &model.edf_per_class;
         // The intercept and the line have at most two.
         let range = 2.0..=model.p_per_class as f64;
         assert!(

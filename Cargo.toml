@@ -39,8 +39,10 @@ resolver = "3"
 # Every crate inherits these with `[lints] workspace = true`. The clippy ones are
 # read by the `cargo clippy` of the compile gate; the group is off, so a lint is
 # on because it is listed here. Paths they forbid are in clippy.toml.
+# A leftover import stops no build, or it would hide the errors in every crate behind
+# it; the gate refuses all warnings on its own (CARGO_BUILD_WARNINGS=deny).
 [workspace.lints.rust]
-warnings = "deny"
+warnings = "warn"
 
 [workspace.lints.clippy]
 all = { level = "allow", priority = -1 }
@@ -75,7 +77,7 @@ unwrap_used = "deny"
 # opt main; opt carries no other branch. Pinning the source commit makes the
 # line-search semantics reproducible.
 opt = { version = "=0.9.0", git = "https://github.com/SauersML/opt.git", rev = "6383c81868698d6a9db7892618b21de43626b6b9" }
-cudarc = { version = "0.19.8", default-features = false, features = ["std", "driver", "runtime", "nvrtc", "cublas", "fallback-dynamic-loading", "cuda-12000"] }
+cudarc = { version = "0.19.8", default-features = false, features = ["std", "driver", "runtime", "cublas", "fallback-dynamic-loading", "cuda-12000"] }
 
 [lints]
 workspace = true
@@ -120,11 +122,6 @@ libm = "0.2.16"
 [[bench]]
 name = "spatial_basis_construction"
 path = "bench/cargo_benches/spatial_basis_construction.rs"
-harness = false
-
-[[bench]]
-name = "bvn_large_scale_shape"
-path = "bench/cargo_benches/bvn_large_scale_shape.rs"
 harness = false
 
 [[bench]]

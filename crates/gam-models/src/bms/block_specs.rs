@@ -1965,7 +1965,7 @@ fn inner_fit_from_certified_outer(
     theta: &Array1<f64>,
     outer: &gam_solve::rho_optimizer::CertifiedOuterResult,
 ) -> Result<UnifiedFitResult, FitFailure> {
-    let mut options = crate::outer_subsample::exact_outer_options(options);
+    let mut options = options.clone();
     options.use_outer_hessian = false;
     fit_custom_family_fixed_log_lambdas_from_mode_selection(
         family, blocks, &options, mode, theta, outer,
@@ -3156,9 +3156,8 @@ fn fit_bernoulli_marginal_slope_terms_under(
                 }
                 other => other,
             };
-            let tolerance_options =
+            let eval_options =
                 joint_hyper_options_for_outer_tolerance(options, exact_spatial_outer_tol);
-            let eval_options = crate::outer_subsample::exact_outer_options(&tolerance_options);
             // At the θ of a value-only evaluation (a line search's accepted
             // step) the driver hands over that evaluation's converged mode.
             // Derivatives are assembled on it: re-solving from the anchor

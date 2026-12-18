@@ -192,17 +192,17 @@ enum DesignRow<'a> {
 }
 
 impl DesignRow<'_> {
-    /// `out[j] += term(x_j)` over the stored entries.
-    fn add_to(&self, mut out: ArrayViewMut1<'_, f64>, term: impl Fn(f64) -> f64) {
+    /// `out += scale · self`.
+    fn add_to(&self, mut out: ArrayViewMut1<'_, f64>, scale: f64) {
         match self {
             Self::Dense(entries) => {
                 for (out, &value) in out.iter_mut().zip(entries) {
-                    *out += term(value);
+                    *out += scale * value;
                 }
             }
             Self::Sparse(columns, values) => {
                 for (&column, &value) in columns.iter().zip(*values) {
-                    out[column] += term(value);
+                    out[column] += scale * value;
                 }
             }
         }
@@ -212,7 +212,7 @@ impl DesignRow<'_> {
     fn add_outer(&self, other: &DesignRow<'_>, alpha: f64, mut target: ArrayViewMut2<'_, f64>) {
         let mut add = |i: usize, value: f64| {
             if value != 0.0 {
-                other.add_to(target.row_mut(i), |with| alpha * value * with);
+                other.add_to(target.row_mut(i), alpha * value);
             }
         };
         match self {
@@ -396,26 +396,6 @@ impl DesignMatrix {
         alpha: f64,
         out: &mut ArrayViewMut1<'_, f64>,
     ) -> Result<(), String> {
-        self.add_row(row, alpha, out, |value| alpha * value)
-    }
-
-    /// Add `alpha * X[row, :]^2` elementwise into `out`.
-    pub fn squared_axpy_row_into(
-        &self,
-        row: usize,
-        alpha: f64,
-        out: &mut ArrayViewMut1<'_, f64>,
-    ) -> Result<(), String> {
-        self.add_row(row, alpha, out, |value| alpha * value * value)
-    }
-
-    fn add_row(
-        &self,
-        row: usize,
-        alpha: f64,
-        out: &mut ArrayViewMut1<'_, f64>,
-        term: impl Fn(f64) -> f64,
-    ) -> Result<(), String> {
         if out.len() != self.ncols() {
             return Err(format!(
                 "a row of {} columns cannot be added to {} entries",
@@ -424,47 +404,7 @@ impl DesignMatrix {
             ));
         }
         if alpha != 0.0 {
-            self.stored_row(row)?.add_to(out.view_mut(), term);
-        }
-        Ok(())
-    }
-
-    /// Add `alpha * self[row, :] * other[row, :]` elementwise into `out`. Both
-    /// designs have as many columns as `out` has entries.
-    pub fn crossdiag_axpy_row_into(
-        &self,
-        row: usize,
-        other: &DesignMatrix,
-        alpha: f64,
-        out: &mut ArrayViewMut1<'_, f64>,
-    ) -> Result<(), String> {
-        assert_eq!(self.ncols(), other.ncols());
-        assert_eq!(out.len(), self.ncols());
-        if alpha == 0.0 {
-            return Ok(());
-        }
-        match (self.stored_row(row)?, other.stored_row(row)?) {
-            (DesignRow::Dense(left), DesignRow::Dense(right)) => {
-                for (out, (&x, &y)) in out.iter_mut().zip(left.iter().zip(&right)) {
-                    *out += alpha * x * y;
-                }
-            }
-            (DesignRow::Sparse(columns, values), DesignRow::Dense(dense))
-            | (DesignRow::Dense(dense), DesignRow::Sparse(columns, values)) => {
-                for (&column, &value) in columns.iter().zip(values) {
-                    out[column] += alpha * value * dense[column];
-                }
-            }
-            (DesignRow::Sparse(columns, values), DesignRow::Sparse(others, with)) => {
-                // Both lists of columns ascend.
-                let mut right = others.iter().zip(with).peekable();
-                for (&column, &value) in columns.iter().zip(values) {
-                    while right.next_if(|&(&other, _)| other < column).is_some() {}
-                    if let Some((_, &with)) = right.next_if(|&(&other, _)| other == column) {
-                        out[column] += alpha * value * with;
-                    }
-                }
-            }
+            self.stored_row(row)?.add_to(out.view_mut(), alpha);
         }
         Ok(())
     }
@@ -715,6 +655,23 @@ impl DesignMatrix {
 
     pub fn diag_gram(&self, weights: &Array1<f64>) -> Result<Array1<f64>, String> {
         <Self as LinearOperator>::diag_gram(self, weights)
+    }
+
+    /// `selfᵀ·diag(weights)·right`. Neither design is formed as a whole.
+    pub fn weighted_cross(
+        &self,
+        weights: &Array1<f64>,
+        right: &Self,
+    ) -> Result<Array2<f64>, String> {
+        if right.nrows() != self.nrows() {
+            return Err(format!(
+                "weighted_cross: {} rows on the left and {} on the right",
+                self.nrows(),
+                right.nrows()
+            ));
+        }
+        certify_signed_weights("DesignMatrix::weighted_cross", weights, self.nrows())?;
+        DesignBlock::from(self).weighted_cross(weights, &right.into())
     }
 
     pub(crate) fn quadratic_form_diag(&self, middle: &Array2<f64>) -> Result<Array1<f64>, String> {

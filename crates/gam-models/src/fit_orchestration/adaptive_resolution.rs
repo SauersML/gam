@@ -133,9 +133,7 @@ fn complete_fit(
             let complete = FitConfig {
                 evidence_only: false,
                 start_log_strengths: standard.log_strengths(),
-                start_lengths: (0..standard.resolvedspec.smooth_terms.len())
-                    .map(|term| standard.learned_length(term))
-                    .collect(),
+                start_lengths: standard.learned_lengths(),
                 ..config.clone()
             };
             fit_once(formula, data, &complete)
@@ -197,7 +195,9 @@ fn certified_refinement(
                 continue;
             }
             let candidate_config = FitConfig {
+                // The strengths belong to these lengths.
                 start_log_strengths: refit_start(current_standard, &attempt),
+                start_lengths: current_standard.learned_lengths(),
                 ..config_with_refinements(config, term_count, &attempt)
             };
             // A refit that does not converge certifies nothing, which is the

@@ -11,8 +11,7 @@ use gam_solve::pirls::{
     ConstraintSet, LinearInequalityConstraints, WorkingModel as PirlsWorkingModel, WorkingState,
     array1_l2_norm,
 };
-use ndarray::{Array1, Array2, ArrayView1, ArrayView3, Axis};
-use serde::{Deserialize, Serialize};
+use ndarray::{Array1, Array2, ArrayView1, Axis};
 use std::ops::Range;
 use std::sync::Arc;
 use thiserror::Error;
@@ -82,13 +81,6 @@ impl From<crate::block_layout::block_count::BlockCountMismatch> for SurvivalErro
             reason: err.message(),
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-pub enum SurvivalSpec {
-    #[default]
-    Net,
-    Crude,
 }
 
 /// The rows and designs of a fit on `[time | covariates]`. The covariates do not enter the
@@ -2949,7 +2941,7 @@ impl WorkingModelSurvival {
         };
         let reparam_inner = assemble_reparameterized_inner(
             &ctx,
-            Some(Box::new(provider)),
+            Some(std::sync::Arc::new(provider)),
             &reparam,
         )
         .map_err(EstimationError::InvalidInput)?;
@@ -3113,37 +3105,41 @@ impl SurvivalDerivProvider {
 impl gam_solve::estimate::reml::reml_outer_engine::HessianDerivativeProvider
     for SurvivalDerivProvider
 {
-    fn hessian_derivative_correction(
-        &self,
-        v_k: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        // The trait gives `v_k = H⁻¹(A_k β̂)`; the mode moves by `−v_k`.
-        self.model
-            .hessian_drift(&self.beta, &-v_k, None)
-            .map(Some)
-            .map_err(|e| e.to_string())
-    }
-
-    /// The outer-Hessian drift for the ρ pair `(k, l)`: `D_β H[u_kl]` plus
-    /// `D²_β H[−v_l, −v_k] = D²_β H[v_k, v_l]`, the same two terms the joint
-    /// custom-family providers assemble (#2912).
-    fn hessian_second_derivative_correction(
-        &self,
-        v_k: &Array1<f64>,
-        v_l: &Array1<f64>,
-        u_kl: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let drift = |u: &Array1<f64>, v: Option<&Array1<f64>>| {
-            self.model
-                .hessian_drift(&self.beta, u, v)
-                .map_err(|e| e.to_string())
-        };
-        Ok(Some(drift(u_kl, None)? + &drift(v_k, Some(v_l))?))
-    }
-
     fn has_corrections(&self) -> bool {
         true
     }
+
+    fn first(
+        &self,
+        responses: &[Array1<f64>],
+    ) -> Result<Vec<Option<gam_problem::DriftDerivResult>>, String> {
+        let drift = |response: &Array1<f64>| {
+            self.model.hessian_drift(&self.beta, &-response, None)
+        };
+        as_drifts(responses.iter().map(drift))
+    }
+
+    /// `D_βH[u_kl]` plus `D²_βH[−v_l, −v_k] = D²_βH[v_k, v_l]`, the same two terms the joint
+    /// custom-family providers assemble (#2912).
+    fn second(
+        &self,
+        pairs: &[gam_solve::estimate::reml::reml_outer_engine::PairResponse],
+    ) -> Result<Vec<Option<gam_problem::DriftDerivResult>>, String> {
+        as_drifts(pairs.iter().map(|(v_k, v_l, u_kl)| {
+            let along_both = self.model.hessian_drift(&self.beta, v_k, Some(v_l))?;
+            Ok(self.model.hessian_drift(&self.beta, u_kl, None)? + &along_both)
+        }))
+    }
+}
+
+/// Every matrix as a drift, or the first refusal.
+fn as_drifts(
+    matrices: impl Iterator<Item = Result<Array2<f64>, EstimationError>>,
+) -> Result<Vec<Option<gam_problem::DriftDerivResult>>, String> {
+    matrices
+        .map(|matrix| matrix.map(|matrix| Some(gam_problem::DriftDerivResult::Dense(matrix))))
+        .collect::<Result<_, _>>()
+        .map_err(|error| error.to_string())
 }
 
 #[derive(Debug, Clone)]
@@ -3165,27 +3161,6 @@ pub struct CompetingRisksCifResult {
 /// subject and collect the rows in index order, so the assembled CIF is identical.
 /// When several subjects fail, which one's error comes back can differ.
 const COMPETING_RISKS_CIF_PARALLEL_ROW_MIN: usize = 256;
-
-pub fn assemble_competing_risks_cif(
-    times: ArrayView1<'_, f64>,
-    cumulative_hazard: ArrayView3<'_, f64>,
-) -> Result<CompetingRisksCifResult, SurvivalError> {
-    let (n_endpoints, n_rows, n_times) = cumulative_hazard.dim();
-    if n_endpoints == 0 {
-        return Err(SurvivalError::DimensionMismatch);
-    }
-    let endpoint_hazards = cumulative_hazard
-        .axis_iter(Axis(0))
-        .map(|view| view.to_owned())
-        .collect::<Vec<_>>();
-    assemble_competing_risks_cif_from_endpoints(times, &endpoint_hazards).and_then(|result| {
-        if result.overall_survival.dim() != (n_rows, n_times) {
-            Err(SurvivalError::DimensionMismatch)
-        } else {
-            Ok(result)
-        }
-    })
-}
 
 /// Aalen-Johansen CIF assembly from per-endpoint cumulative hazards.
 ///
@@ -3700,6 +3675,10 @@ mod tests {
         }
     }
 
+    fn by_cause(hazards: &Array3<f64>) -> Vec<Array2<f64>> {
+        hazards.outer_iter().map(|cause| cause.to_owned()).collect()
+    }
+
     #[test]
     fn competing_risks_cif_constant_hazard_matches_closed_form() {
         let times = array![0.0, 2.0, 5.0, 10.0];
@@ -3715,7 +3694,7 @@ mod tests {
         });
 
         let result =
-            assemble_competing_risks_cif(times.view(), cumulative.view()).expect("assemble CIF");
+            assemble_competing_risks_cif_from_endpoints(times.view(), &by_cause(&cumulative)).expect("assemble CIF");
 
         for row in 0..2 {
             let total_rate = disease_rates[row] + death_rates[row];
@@ -3741,7 +3720,7 @@ mod tests {
     fn competing_risks_cif_rejects_nonmonotone_hazards() {
         let times = array![0.0, 1.0, 2.0];
         let cumulative = Array3::from_shape_vec((1, 1, 3), vec![0.0, 0.2, 0.1]).expect("shape");
-        let err = assemble_competing_risks_cif(times.view(), cumulative.view())
+        let err = assemble_competing_risks_cif_from_endpoints(times.view(), &by_cause(&cumulative))
             .expect_err("nonmonotone cumulative hazard should be rejected");
         assert!(matches!(err, SurvivalError::NonMonotoneCumulativeHazard));
     }
@@ -3783,7 +3762,7 @@ mod tests {
         .expect("shape");
 
         let result =
-            assemble_competing_risks_cif(times.view(), cumulative.view()).expect("assemble CIF");
+            assemble_competing_risks_cif_from_endpoints(times.view(), &by_cause(&cumulative)).expect("assemble CIF");
 
         for row in 0..2 {
             for time_idx in 0..times.len() {
@@ -3822,14 +3801,14 @@ mod tests {
         let cumulative = Array3::zeros((2, 1, 2));
 
         for times in [array![0.0, 0.0], array![1.0, 0.5], array![-1.0, 1.0]] {
-            let err = assemble_competing_risks_cif(times.view(), cumulative.view())
+            let err = assemble_competing_risks_cif_from_endpoints(times.view(), &by_cause(&cumulative))
                 .expect_err("bad time grid should be rejected");
             assert!(matches!(err, SurvivalError::InvalidTimeGrid));
         }
 
         let times = array![0.0, 1.0];
         let nonfinite = Array3::from_shape_vec((1, 1, 2), vec![0.0, f64::NAN]).expect("shape");
-        let err = assemble_competing_risks_cif(times.view(), nonfinite.view())
+        let err = assemble_competing_risks_cif_from_endpoints(times.view(), &by_cause(&nonfinite))
             .expect_err("nonfinite hazard should be rejected");
         assert!(matches!(err, SurvivalError::NonFiniteInput));
     }
@@ -3842,7 +3821,7 @@ mod tests {
                 .expect("shape");
 
         let result =
-            assemble_competing_risks_cif(times.view(), cumulative.view()).expect("assemble CIF");
+            assemble_competing_risks_cif_from_endpoints(times.view(), &by_cause(&cumulative)).expect("assemble CIF");
 
         for value in result
             .cif

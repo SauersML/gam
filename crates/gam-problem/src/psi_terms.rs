@@ -79,24 +79,6 @@ pub struct ExactNewtonJointPsiSecondOrderContracted {
     pub hessian: Vec<DriftDerivResult>,
 }
 
-/// Contracts, for every ψ axis, the tensor `{∂_ψ Hdot[e_a]}_a` of
-/// [`ExactNewtonJointPsiWorkspace::hessian_directional_derivatives_all_beta_axes`] in one pass over
-/// the rows, without forming it.
-pub trait ExactNewtonJointPsiAxisContractions {
-    /// For ψ axis `i`, `(kernel_contractions, mixed_contractions)` with
-    /// `kernel_contractions[[a, b]] = ⟨∂_ψᵢ Hdot[e_a], K_b⟩` and
-    /// `mixed_contractions[a] = ⟨∂_ψᵢ Hdot[e_a], mixed_weights[i]⟩`.
-    ///
-    /// `kernels` gives the symmetric `K_b`; only a pass that runs calls it. Every weight must be
-    /// symmetric. `None` means the pass does not cover this point's axes, and the caller forms the
-    /// tensors.
-    fn hessian_all_beta_axes_contractions(
-        &self,
-        kernels: &dyn Fn() -> Vec<Array2<f64>>,
-        mixed_weights: &[Array2<f64>],
-    ) -> Result<Option<Vec<(Array2<f64>, Array1<f64>)>>, String>;
-}
-
 /// The ψ derivatives of one family at one point. `None` from a method means the workspace has no
 /// such form and the caller takes its more general path.
 pub trait ExactNewtonJointPsiWorkspace: Send + Sync {
@@ -155,12 +137,6 @@ pub trait ExactNewtonJointPsiWorkspace: Send + Sync {
         total: usize,
     ) -> Result<Option<Vec<DriftDerivResult>>, String> {
         per_axis_psi_hessian_directional_derivatives(self, psi_index, total)
-    }
-
-    /// This workspace's one-pass contraction of every ψ axis's coefficient-axis tensor, if it has
-    /// one.
-    fn all_beta_axes_contractions(&self) -> Option<&dyn ExactNewtonJointPsiAxisContractions> {
-        None
     }
 
     /// `{D_beta_axis D_beta_direction D_psi H}`, under this workspace's row measure.

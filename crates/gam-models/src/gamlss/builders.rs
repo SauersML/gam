@@ -1409,11 +1409,10 @@ pub(crate) fn fit_location_scale_terms<B: LocationScaleFamilyBuilder>(
                             ));
                         }
                     };
-                    let exact_options = crate::outer_subsample::exact_outer_options(options);
                     fit_custom_family_fixed_log_lambdas_from_owned_mode(
                         &family,
                         &blocks,
-                        &exact_options,
+                        options,
                         mode,
                         theta,
                         certified_outer,
@@ -1459,13 +1458,10 @@ pub(crate) fn fit_location_scale_terms<B: LocationScaleFamilyBuilder>(
                 theta.slice(s![joint_setup.rho_dim()..]).to_owned(),
             )?;
             let start = exact_mode_branch.borrow_mut().candidates(eval_mode, theta, &rho).1;
-            // The spatial driver evaluates every row, so the family sees
-            // no inherited pilot mask and no automatic sample.
-            let eval_options = crate::outer_subsample::exact_outer_options(options);
             let owned = evaluate_custom_family_joint_hyper_owned(
                 &family,
                 &blocks,
-                &eval_options,
+                options,
                 &rho,
                 &hyper_layout,
                 start[0].as_ref(),

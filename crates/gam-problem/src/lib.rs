@@ -37,7 +37,6 @@ pub mod joint_penalty;
 mod linear_constraints;
 pub mod log_strength;
 pub mod model_spec;
-pub mod outer_subsample;
 pub mod penalty_coordinate;
 pub mod penalty_matrix;
 pub mod penalty_null_basis;
@@ -163,7 +162,6 @@ pub use psi_design_contract::{
     SharedCustomFamilyHyperLayout,
 };
 pub use psi_terms::{
-    ExactNewtonJointPsiAxisContractions,
     ExactNewtonJointPsiSecondOrderContracted,
     ExactNewtonJointPsiSecondOrderTerms,
     ExactNewtonJointPsiTerms,

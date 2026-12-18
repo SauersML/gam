@@ -4,7 +4,6 @@ use crate::faer_ndarray::{FaerArrayView, array2_to_matmut, fast_ab};
 use super::gram::certify_signed_weights;
 use super::materialize::{dense_materialization_chunk_rows, dense_operator_to_dense_by_chunks};
 use super::sparse_factor::SparseFactor;
-use super::weights::FiniteSignedWeightsView;
 use faer::Accum;
 use faer::linalg::matmul::matmul;
 use gam_runtime::resource::{MaterializationPolicy, MatrixMaterializationError};
@@ -277,19 +276,11 @@ pub trait LinearOperator {
     fn ncols(&self) -> usize;
     fn apply(&self, vector: &Array1<f64>) -> Array1<f64>;
     fn apply_transpose(&self, vector: &Array1<f64>) -> Array1<f64>;
-    fn diag_xtw_x(&self, weights: &Array1<f64>) -> Result<Array2<f64>, String>;
 
-    /// Observed-Hessian / non-canonical-link Gram: `XᵀWX` with sign-honest
-    /// weights. Returns a dense `Array2<f64>` because the result is symmetric
-    /// but not guaranteed PSD (so consumers cannot assume the `SymmetricMatrix`
-    /// PSD contract). Default impl delegates to `diag_xtw_x` for legacy
-    /// operators; overriding impls may take a sign-aware fast path.
-    fn xt_diag_x_signed_op(
-        &self,
-        weights: FiniteSignedWeightsView<'_>,
-    ) -> Result<Array2<f64>, String> {
-        self.diag_xtw_x(&weights.view().to_owned())
-    }
+    /// `XᵀWX`. The weights may be negative, as the observed curvature of a non-canonical link is, so
+    /// the result is symmetric and not always positive semidefinite. A design refuses a weight that
+    /// is not finite.
+    fn diag_xtw_x(&self, weights: &Array1<f64>) -> Result<Array2<f64>, String>;
 
     fn diag_gram(&self, weights: &Array1<f64>) -> Result<Array1<f64>, String> {
         let xtwx = self.diag_xtw_x(weights)?;

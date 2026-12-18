@@ -61,6 +61,38 @@ impl SurvivalMarginalSlopeFamily {
         })
     }
 
+    /// `(q₀, q₁, q̇₁)` of a per-score row, with its slopes left in `slopes` and the Jacobian of all
+    /// its `3 + K` primaries in the coefficients in `jacobian`.
+    pub(crate) fn per_score_row_into(
+        &self,
+        row: usize,
+        block_states: &[ParameterBlockState],
+        slices: &BlockSlices,
+        slopes: &mut SlopeRowWorkspace,
+        jacobian: &mut Array2<f64>,
+    ) -> Result<[f64; 3], String> {
+        let q = self.row_dynamic_q_values(row, block_states)?;
+        self.fill_slope_values_for_row(row, block_states, slopes)?;
+        for (primary, design, block) in [
+            (PRIMARY_Q0, &self.design_entry, &slices.time),
+            (PRIMARY_Q1, &self.design_exit, &slices.time),
+            (PRIMARY_QD1, &self.design_derivative_exit, &slices.time),
+            (PRIMARY_Q0, &self.marginal_design, &slices.marginal),
+            (PRIMARY_Q1, &self.marginal_design, &slices.marginal),
+        ] {
+            design
+                .row_chunk_into(
+                    row..row + 1,
+                    jacobian.slice_mut(s![primary..primary + 1, block.clone()]),
+                )
+                .map_err(|error| format!("per-score joint design row {row}: {error}"))?;
+        }
+        jacobian
+            .slice_mut(s![3.., slices.slope.clone()])
+            .assign(&slopes.channel_rows());
+        Ok([q.q0, q.q1, q.qd1])
+    }
+
     /// The joint terms of a per-score slope, whose rows have one slope primary per score.
     pub(crate) fn evaluate_exact_newton_joint_dense_per_z(
         &self,
@@ -70,13 +102,6 @@ impl SurvivalMarginalSlopeFamily {
         let total = slices.total;
         let primaries = 3 + self.score_dim();
         let probit_scale = self.probit_frailty_scale();
-        let location_designs = [
-            (PRIMARY_Q0, &self.design_entry, &slices.time),
-            (PRIMARY_Q1, &self.design_exit, &slices.time),
-            (PRIMARY_QD1, &self.design_derivative_exit, &slices.time),
-            (PRIMARY_Q0, &self.marginal_design, &slices.marginal),
-            (PRIMARY_Q1, &self.marginal_design, &slices.marginal),
-        ];
         let zero = || {
             (
                 0.0,
@@ -92,17 +117,22 @@ impl SurvivalMarginalSlopeFamily {
                 let mut slopes = self.slope_row_workspace()?;
                 let mut jacobian = Array2::<f64>::zeros((primaries, total));
                 for row in range {
-                    let q = self.row_dynamic_q_values(row, block_states)?;
-                    self.fill_slope_values_for_row(row, block_states, &mut slopes)?;
+                    let [q0, q1, qd1] = self.per_score_row_into(
+                        row,
+                        block_states,
+                        &slices,
+                        &mut slopes,
+                        &mut jacobian,
+                    )?;
                     let z_row = self.z.row(row);
                     let z = z_row
                         .as_slice()
                         .ok_or("per-score joint score row must be contiguous")?;
                     sum.0 -= row_program.evaluate_row(
                         row,
-                        q.q0,
-                        q.q1,
-                        q.qd1,
+                        q0,
+                        q1,
+                        qd1,
                         slopes.values(),
                         z,
                         self.weights[row],
@@ -111,17 +141,6 @@ impl SurvivalMarginalSlopeFamily {
                         self.derivative_guard,
                         probit_scale,
                     )?;
-                    for (primary, design, block) in location_designs {
-                        design
-                            .row_chunk_into(
-                                row..row + 1,
-                                jacobian.slice_mut(s![primary..primary + 1, block.clone()]),
-                            )
-                            .map_err(|error| format!("per-score joint design row {row}: {error}"))?;
-                    }
-                    jacobian
-                        .slice_mut(s![3.., slices.slope.clone()])
-                        .assign(&slopes.channel_rows());
                     let (gradient, hessian) = row_program.derivatives();
                     sum.1 -= &jacobian.t().dot(&gradient);
                     sum.2 += &jacobian.t().dot(&hessian.dot(&jacobian));

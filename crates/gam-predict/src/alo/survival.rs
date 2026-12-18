@@ -350,30 +350,15 @@ fn location_scale_alo(
             eta_log_sigma_derivative_exit: log_scale_rate[row],
             entry_active: !entry_at_origin[row],
             time_wiggle: time_wiggle.as_ref().map(|(beta, basis)| {
-                SurvivalLocationScaleAloWiggleInput {
-                    beta,
-                    entry_basis: basis_row(&basis.entry.value, row),
-                    entry_basis_d1: basis_row(&basis.entry.d1, row),
-                    entry_basis_d2: basis_row(&basis.entry.d2, row),
-                    entry_basis_d3: basis_row(&basis.entry.d3, row),
-                    exit_basis: basis_row(&basis.exit.value, row),
-                    exit_basis_d1: basis_row(&basis.exit.d1, row),
-                    exit_basis_d2: basis_row(&basis.exit.d2, row),
-                    exit_basis_d3: basis_row(&basis.exit.d3, row),
-                }
+                let [entry, exit] = [&basis.entry, &basis.exit].map(|end| {
+                    [&end.value, &end.d1, &end.d2, &end.d3].map(|basis| basis_row(basis, row))
+                });
+                SurvivalLocationScaleAloWiggleInput { beta, entry, exit }
             }),
             link_wiggle: link_wiggle.as_ref().map(|(beta, (entry, exit))| {
-                SurvivalLocationScaleAloWiggleInput {
-                    beta,
-                    entry_basis: basis_row(&entry[0], row),
-                    entry_basis_d1: basis_row(&entry[1], row),
-                    entry_basis_d2: basis_row(&entry[2], row),
-                    entry_basis_d3: basis_row(&entry[3], row),
-                    exit_basis: basis_row(&exit[0], row),
-                    exit_basis_d1: basis_row(&exit[1], row),
-                    exit_basis_d2: basis_row(&exit[2], row),
-                    exit_basis_d3: basis_row(&exit[3], row),
-                }
+                let [entry, exit] = [entry, exit]
+                    .map(|end| std::array::from_fn(|order| basis_row(&end[order], row)));
+                SurvivalLocationScaleAloWiggleInput { beta, entry, exit }
             }),
         })
     })
