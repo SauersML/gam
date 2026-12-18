@@ -4,9 +4,7 @@ pub mod manifolds;
 pub mod response_curvature;
 pub mod response_geometry;
 
-// Re-export each manifold submodule at the crate root so the historical paths
-// (`gam_geometry::sphere::SphereManifold`, …) keep resolving after the
-// `manifolds/` regrouping.
+// Each manifold's module is reachable at the crate root too.
 pub use manifolds::{
     circle, constant_curvature, euclidean, grassmann, product, simplex, spd, sphere,
     stiefel, torus,
@@ -27,11 +25,11 @@ pub use response_geometry::{ResponseGeometry, ResponseManifold, TangentFrame};
 
 use ndarray::{Array1, ArrayView1};
 
-/// Validate and normalize per-row weights for a manifold barycenter computation.
+/// Per-row weights for a barycenter, divided by their total; uniform `1/n` without any.
 ///
-/// With `None`, returns uniform weights `1/n`. With `Some(w)`, requires `w.len() == n`
-/// and every entry finite, non-negative, with positive total, then returns `w` divided
-/// by its total so the weights sum to one.
+/// # Errors
+///
+/// When there are not `n` of them, or one is negative or not finite, or all are zero.
 pub(crate) fn normalize_weights(
     n: usize,
     weights: Option<ArrayView1<'_, f64>>,

@@ -9,24 +9,17 @@ use crate::table::{
 use csv::StringRecord;
 use rayon::prelude::*;
 
-/// Is this cell a MISSING-VALUE marker rather than a value?
+/// Whether a cell marks a MISSING VALUE.
 ///
-/// The tokens are the ones the tools gam ingests from actually write for a
-/// missing cell: `NA` is what R's `write.csv` emits and is by far the most
-/// common in practice; `N/A` comes out of spreadsheet exports; `NULL` out of SQL
-/// dumps. Matched case-insensitively because the same tools disagree on case.
+/// The markers are what the tools that write such files use: `NA` from R's `write.csv`, `N/A` from
+/// spreadsheets, `NULL` from SQL dumps, in any case. They neither parse as a number nor are plainly
+/// a category (#2495). A marker says nothing about its column's kind: among numbers it is a missing
+/// number, and among labels it is a label, because `NA` is a real category (Namibia's ISO code).
 ///
-/// Deliberately NOT here:
-/// * the empty field — it is refused with its own error, except that an empty
-///   label at prediction is a level the fit never saw;
-/// * `NaN` / `inf` — those *do* parse via `f64::from_str`, so they hit the
-///   finiteness check and are refused. That is loud and correct.
-///
-/// The silent-wrong-data class this exists to kill is exactly the tokens that
-/// neither parse as a number nor are a genuine category (#2495). A marker says
-/// nothing about its column's kind: among numbers it is a missing number, and
-/// among labels it is a label, because `NA` is a real category in the wild (it
-/// is Namibia's ISO code).
+/// Not here:
+/// * the empty field, which is refused with its own error, except that an empty label at
+///   prediction is a level the fit never saw;
+/// * `NaN` and `inf`, which parse as `f64` and are refused as not finite.
 fn is_missing_marker(cell: &str) -> bool {
     ["NA", "N/A", "NULL"].iter().any(|marker| cell.eq_ignore_ascii_case(marker))
 }
@@ -78,8 +71,7 @@ fn read_cell(
             let value = match cell.parse::<f64>() {
                 Ok(value) => value,
                 Err(_) if cell.is_empty() => return Err(DataError::empty_cell(name, row)),
-                // The model cannot read a missing value, so it is refused here,
-                // where the row and the column are known.
+                // Refused below, as not finite.
                 Err(_) if is_missing_marker(cell) => f64::NAN,
                 Err(_) => {
                     return Err(DataError::SchemaMismatch {
@@ -148,14 +140,12 @@ impl TextColumns<'_> {
     }
 }
 
-/// Encode a text table with `pass`, which reads every row under the columns it
-/// is given.
+/// Encode a text table with `pass`, which reads every row under the columns it is given.
 ///
-/// A column with no declared kind is read as numbers first. When a pass finds
-/// text in it the whole column is a factor whose labels are the cells as they
-/// were written, `01` and `1` apart, so the rows are read again with that
-/// column as labels. A pass that goes on to the last row has seen every such
-/// column, so there are at most two of those.
+/// A column with no declared kind is read as numbers first. Text in it makes the whole column a
+/// factor whose labels are the cells as written, `01` and `1` apart, so the rows are read again
+/// with that column as labels. A pass that reaches the last row has seen every such column, so
+/// there are at most two of those.
 pub(crate) fn encode_text_table(
     headers: Vec<String>,
     mut reads: Vec<Reads<'_>>,

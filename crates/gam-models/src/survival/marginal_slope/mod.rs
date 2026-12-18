@@ -48,7 +48,7 @@ pub(crate) use crate::survival::lognormal_kernel::{FrailtyScale, FrailtySpec};
 pub use crate::survival::location_scale::SurvivalCovariateTermBlockTemplate;
 
 pub(crate) use crate::marginal_slope_shared::{
-    chunked_row_reduction, parameter_block_specs_match_rows,
+    LogFrailtyDerivative, chunked_row_reduction, parameter_block_specs_match_rows,
     probit_frailty_scale, psi_derivative_location,
 };
 

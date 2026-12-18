@@ -1,28 +1,19 @@
-//! Fisher–Rao precision-weight normalization for response-geometry REML.
+//! The per-row precision metric `W` of a response-geometry fit, which weights the tangent residuals
+//! as `rᵀ W r`.
 //!
-//! A caller may supply the per-observation Fisher–Rao precision metric coupling
-//! the tangent-coordinate residuals as a 1-D vector (a shared isotropic scale
-//! per row), a single 2-D `(dim, dim)` matrix (shared across all rows), or a
-//! full 3-D `(n_rows, dim, dim)` stack. This broadcasts any of those to the
-//! canonical per-row block form, keeps each block's symmetric part, and
-//! validates finiteness and positive semidefiniteness. A precision metric
-//! induces the squared residual `rᵀ W r`, which sees only the symmetric part of
-//! `W` and must be non-negative for every residual `r`; that holds iff each
-//! symmetric block is PSD (all eigenvalues `≥ 0`). Symmetry plus a non-negative
-//! diagonal is **not** sufficient — e.g. `[[1, 2], [2, 1]]` is symmetric with a
-//! non-negative diagonal yet `z = (1, −1)` gives `zᵀ W z = −2 < 0`. Single
-//! source of truth shared by the `response_geometry_normalize_fisher_rao` FFI
-//! shim and any core consumer.
+//! Only the symmetric part of `W` enters `rᵀ W r`, and the value is non-negative for every `r`
+//! exactly when that part is positive semidefinite. A non-negative diagonal is not enough:
+//! `[[1, 2], [2, 1]]` gives `−2` at `(1, −1)`.
 
 use faer::Side;
 use gam_linalg::faer_ndarray::FaerEigh;
 use ndarray::{Array3, ArrayViewD, IxDyn};
 
-/// Broadcast and validate a Fisher–Rao weight array into `(n_rows, dim, dim)`
-/// **positive-semidefinite** precision blocks (the general metric API). Accepts
-/// a 1-D `(n_rows,)` isotropic scale, a 2-D `(dim, dim)` shared matrix, or a 3-D
-/// `(n_rows, dim, dim)` stack. Rank-deficient (PSD-singular) blocks are
-/// accepted; indefinite blocks are rejected.
+/// One `(dim, dim)` block per row, shape `(n_rows, dim, dim)`, symmetrised and checked.
+///
+/// `arr` is 1-D `(n_rows,)`, an isotropic scale per row; 2-D `(dim, dim)`, one matrix for all rows;
+/// or 3-D `(n_rows, dim, dim)`. A singular semidefinite block is accepted, an indefinite one
+/// refused.
 pub fn normalize_fisher_rao_blocks(
     arr: ArrayViewD<'_, f64>,
     n_rows: usize,
@@ -85,9 +76,7 @@ pub fn normalize_fisher_rao_blocks(
         }
         _ => return Err("fisher_rao_w must be a 1-D, 2-D, or 3-D numeric array".to_string()),
     };
-    // Only the symmetric part of a block enters the squared residual `rᵀ W r`,
-    // so that part is the metric: each block is replaced by `½(W + Wᵀ)` before
-    // it is validated and returned.
+    // `rᵀ W r` sees only `½(W + Wᵀ)`, so that is the metric.
     let mut out = out;
     for row in 0..n_rows {
         for r in 0..dim {
@@ -105,12 +94,8 @@ pub fn normalize_fisher_rao_blocks(
     Ok(out)
 }
 
-/// Validate that a single symmetric `(dim, dim)` precision block is positive
-/// semidefinite by checking its eigenvalue spectrum, so that the induced squared
-/// residual `rᵀ W r` is never negative. A negative eigenvalue is roundoff only
-/// while it lies inside the symmetric eigensolve's backward-error band
-/// `dim·ε·max|λ|`, which carries the units of the metric and is zero for a zero
-/// block.
+/// Refuse a symmetric block with a negative eigenvalue. One inside the eigensolver's error band
+/// `dim·ε·max|λ|` counts as zero.
 fn validate_block_psd(block: ndarray::ArrayView2<'_, f64>, row: usize) -> Result<(), String> {
     if block.nrows() == 0 {
         return Ok(());

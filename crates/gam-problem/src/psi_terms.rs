@@ -1,14 +1,15 @@
-//! Exact-Newton joint-ψ term carriers and the joint-ψ workspace trait.
+//! Derivatives of a family's joint log-likelihood terms along the hyperparameters `ψ` that move its
+//! design, and the workspace that computes them.
 //!
-//! These ψ-hyperparameter term types and the [`ExactNewtonJointPsiWorkspace`]
-//! trait are neutral carriers in the criterion contract: they reference only
-//! [`HyperOperator`] / [`DriftDerivResult`] (defined in this crate) and ndarray
-//! arrays, so `gam-problem` is their public namespace.
+//! All of them are taken at fixed β. `total` is the number of joint coefficients. An information
+//! matrix `H` comes dense or as a [`HyperOperator`].
 
 use crate::{DriftDerivResult, HyperOperator};
 use ndarray::{Array1, Array2};
 use std::sync::Arc;
 
+/// Along one ψ coordinate: the derivative of the objective, of its β-gradient (length `total`) and
+/// of its β-Hessian, which is the operator where there is one and the dense matrix otherwise.
 #[derive(Clone)]
 pub struct ExactNewtonJointPsiTerms {
     pub objective_psi: f64,
@@ -50,14 +51,10 @@ pub struct ExactNewtonJointPsiSecondOrderTerms {
     pub hessian_psi_psi_operator: Option<Arc<dyn HyperOperator>>,
 }
 
-/// Direction-contracted second-order ψ terms for the profiled θ-HVP (#740).
+/// The second-order ψ terms summed along one outer direction, for a matrix-free product with the
+/// profiled outer Hessian (#740).
 ///
-/// The per-pair [`ExactNewtonJointPsiSecondOrderTerms`] are the `(ψ_i, ψ_j)`
-/// entries of the joint hyper-Hessian; assembling the full outer Hessian from
-/// them costs one O(n) family row pass per pair, i.e. `K²·n`. A matrix-free
-/// profiled θ-HVP never needs the individual pairs — it needs, for one applied
-/// outer direction with ψ-weights `α_ψ`, the `α`-contraction of those pairs
-/// against the combined ψ-direction `ψ(α) = Σ_j α_j ψ_j`:
+/// With the direction's ψ-weights `α` and the combined ψ-direction `ψ(α) = Σ_j α_j ψ_j`,
 ///
 /// ```text
 ///   objective[i] = Σ_j α_j V_{ψ_i ψ_j}
@@ -66,37 +63,33 @@ pub struct ExactNewtonJointPsiSecondOrderTerms {
 ///                = D²_β H_L[ψ_i, ψ(α)]            (bilinearity)
 /// ```
 ///
-/// All `psi_dim` output rows share the SAME contracted second leg `ψ(α)`, so a
-/// family that streams its rows once over `ψ(α)` (carrying every fixed first
-/// leg `ψ_i` as a batched factor column) produces every row in a SINGLE n-pass.
-/// That is the cost the profiled θ-HVP turns into `K·n`-to-densify /
-/// `m·n`-in-CG instead of the dense path's `K²·n`.
+/// One pass over the rows per pair would cost `K²·n`. Every output row shares the second leg
+/// `ψ(α)`, so a family can produce all of them in one pass, with the first legs `ψ_i` as a batch of
+/// columns.
 ///
-/// Indexing is over the flattened ψ coordinates in the same order as
-/// [`ExactNewtonJointPsiWorkspace::second_order_terms`]; `hessian[i]` carries
-/// the `D²_β H_L[ψ_i, ψ(α)]` drift as a [`DriftDerivResult`] (dense or
-/// operator-backed) plus any block-local `S_{ψ_i ψ_j}` penalty motion folded by
-/// the family, exactly mirroring the per-pair `hessian_psi_psi(_operator)`.
+/// The ψ coordinates are in the order of [`ExactNewtonJointPsiWorkspace::second_order_terms`].
+/// `hessian[i]` includes the block-local penalty motion `S_{ψ_i ψ_j}` that the family folds in, as
+/// the per-pair `hessian_psi_psi` does.
 pub struct ExactNewtonJointPsiSecondOrderContracted {
-    /// `objective[i] = Σ_j α_j V_{ψ_i ψ_j}`, one scalar per ψ output row.
+    /// One scalar per ψ coordinate.
     pub objective: Array1<f64>,
-    /// `score[i] = Σ_j α_j g_{ψ_i ψ_j}`, the `psi_dim × total` matrix whose
-    /// row `i` is the contracted fixed-β score derivative for output row `i`.
+    /// `psi_dim × total`.
     pub score: Array2<f64>,
-    /// `hessian[i] = D²_β H_L[ψ_i, ψ(α)]` for each ψ output row `i`.
+    /// One matrix per ψ coordinate.
     pub hessian: Vec<DriftDerivResult>,
 }
 
-/// A one-pass contraction of every ψ axis's coefficient-axis tensor `{∂_ψ Hdot[e_a]}_a`,
-/// the matrices [`ExactNewtonJointPsiWorkspace::hessian_directional_derivatives_all_beta_axes`]
-/// materializes, on its two information slots, without forming it.
+/// Contracts, for every ψ axis, the tensor `{∂_ψ Hdot[e_a]}_a` of
+/// [`ExactNewtonJointPsiWorkspace::hessian_directional_derivatives_all_beta_axes`] in one pass over
+/// the rows, without forming it.
 pub trait ExactNewtonJointPsiAxisContractions {
-    /// For ψ axis `i` the result holds `(kernel_contractions, mixed_contractions)` with
+    /// For ψ axis `i`, `(kernel_contractions, mixed_contractions)` with
     /// `kernel_contractions[[a, b]] = ⟨∂_ψᵢ Hdot[e_a], K_b⟩` and
-    /// `mixed_contractions[a] = ⟨∂_ψᵢ Hdot[e_a], mixed_weights[i]⟩`. The symmetric
-    /// kernels `K_b` come from `kernels`, which only a pass that runs calls, and every
-    /// weight is symmetric. `None` means the pass does not cover this point's axes and the
-    /// caller materializes the tensors instead.
+    /// `mixed_contractions[a] = ⟨∂_ψᵢ Hdot[e_a], mixed_weights[i]⟩`.
+    ///
+    /// `kernels` gives the symmetric `K_b`; only a pass that runs calls it. Every weight must be
+    /// symmetric. `None` means the pass does not cover this point's axes, and the caller forms the
+    /// tensors.
     fn hessian_all_beta_axes_contractions(
         &self,
         kernels: &dyn Fn() -> Vec<Array2<f64>>,
@@ -104,15 +97,15 @@ pub trait ExactNewtonJointPsiAxisContractions {
     ) -> Result<Option<Vec<(Array2<f64>, Array1<f64>)>>, String>;
 }
 
+/// The ψ derivatives of one family at one point. `None` from a method means the workspace has no
+/// such form and the caller takes its more general path.
 pub trait ExactNewtonJointPsiWorkspace: Send + Sync {
     fn first_order_terms(
         &self,
         psi_index: usize,
     ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
-        // A workspace that materializes every axis in one pass still answers
-        // the per-index query: select row `psi_index` out of that batch. A
-        // workspace that implements neither method falls through to `Ok(None)`
-        // and the caller uses the family's own per-index path.
+        // A workspace that computes all axes in one pass answers for a single index out of that
+        // batch.
         let Some(all) = self.first_order_terms_all()? else {
             return Ok(None);
         };
@@ -136,27 +129,15 @@ pub trait ExactNewtonJointPsiWorkspace: Send + Sync {
         psi_j: usize,
     ) -> Result<Option<ExactNewtonJointPsiSecondOrderTerms>, String>;
 
-    /// Direction-contracted second-order ψ terms for the profiled θ-HVP (#740).
+    /// The second-order ψ terms summed along `α`, the ψ part (length `psi_dim`) of one outer
+    /// direction; see [`ExactNewtonJointPsiSecondOrderContracted`] (#740).
     ///
-    /// Given the ψ-block weights `alpha_psi` (length `psi_dim`, the ψ slice of
-    /// one applied outer direction α), return the `α`-contraction of every
-    /// `(ψ_i, ψ_j)` second-order term against the combined ψ-direction
-    /// `ψ(α) = Σ_j alpha_psi[j] · ψ_j`, as
-    /// [`ExactNewtonJointPsiSecondOrderContracted`]. A family that can stream
-    /// its rows once over `ψ(α)` overrides this so the outer Hessian takes one
-    /// n-pass per ψ axis instead of `K²` per-pair [`Self::second_order_terms`]
-    /// passes.
-    ///
-    /// Default returns `None`, which keeps the per-pair passes. Overriding
-    /// this method is purely a cost choice — it must produce the
-    /// exact same contraction the per-pair terms would, which the
-    /// `profiled_theta_hvp_outer_hessian_fd` finite-difference cross-check
-    /// guards.
+    /// Overriding it only saves passes over the rows: the result must equal the sum of the
+    /// [`Self::second_order_terms`]. `None` keeps the per-pair passes.
     fn second_order_terms_contracted(
         &self,
         _: &[f64],
     ) -> Result<Option<ExactNewtonJointPsiSecondOrderContracted>, String> {
-        // Default implementation ignores this parameter.
         Ok(None)
     }
 
@@ -166,9 +147,8 @@ pub trait ExactNewtonJointPsiWorkspace: Send + Sync {
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<DriftDerivResult>, String>;
 
-    /// Materialize the psi-Hessian derivative along each joint coefficient
-    /// basis vector, in coefficient order. Row-streaming workspaces can compute
-    /// this same tensor in one pass by implementing this method directly.
+    /// The ψ-Hessian's derivative along each joint coefficient axis, in coefficient order. A
+    /// workspace that streams rows can override this with a single pass.
     fn hessian_directional_derivatives_all_beta_axes(
         &self,
         psi_index: usize,
@@ -177,13 +157,13 @@ pub trait ExactNewtonJointPsiWorkspace: Send + Sync {
         per_axis_psi_hessian_directional_derivatives(self, psi_index, total)
     }
 
-    /// This workspace's one-pass contraction of every ψ axis's coefficient-axis tensor.
-    /// `None` means it has no such pass and the caller materializes the tensors instead.
+    /// This workspace's one-pass contraction of every ψ axis's coefficient-axis tensor, if it has
+    /// one.
     fn all_beta_axes_contractions(&self) -> Option<&dyn ExactNewtonJointPsiAxisContractions> {
         None
     }
 
-    /// {D_beta_axis D_beta_direction D_psi H}, under this workspace's row measure.
+    /// `{D_beta_axis D_beta_direction D_psi H}`, under this workspace's row measure.
     fn hessian_second_directional_derivative_all_beta_axes(
         &self,
         psi_index: usize,
@@ -192,7 +172,7 @@ pub trait ExactNewtonJointPsiWorkspace: Send + Sync {
         Err(format!("exact third information derivatives are unavailable for psi axis {psi_index} and coefficient direction of length {}", d_beta_flat.len()))
     }
 
-    /// {D_beta_axis D_psi_i D_psi_j H}, under this workspace's row measure.
+    /// `{D_beta_axis D_psi_i D_psi_j H}`, under this workspace's row measure.
     fn second_order_hessian_directional_derivative_all_beta_axes(
         &self,
         psi_i: usize,
@@ -201,14 +181,14 @@ pub trait ExactNewtonJointPsiWorkspace: Send + Sync {
         Err(format!("exact third information derivatives are unavailable for psi pair ({psi_i}, {psi_j})"))
     }
     /// The ψ axes on which [`Self::contracted_trace_hessian_psi`] and its directional and pair
-    /// forms serve a one-pass contraction (gam#2930); empty where the workspace has no such pass.
+    /// forms work (#2930).
     fn contracted_trace_hessian_psi_axes(&self) -> Result<Vec<usize>, String> {
         Ok(Vec::new())
     }
-    /// {⟨W, D_psi D_beta_a D_beta_b H⟩} for every coefficient axis pair, under this workspace's row
-    /// measure: the explicit ψ derivative of the contracted trace Hessian, which the ψ drift of a
-    /// priced Jeffreys completion reads (gam#2930). Served on the axes
-    /// [`Self::contracted_trace_hessian_psi_axes`] names.
+    /// `{⟨W, D_psi D_beta_a D_beta_b H⟩}` for every pair of coefficient axes, under this
+    /// workspace's row measure: the explicit ψ derivative of the contracted trace Hessian, which
+    /// the ψ drift of a priced Jeffreys completion reads. Only for the axes of
+    /// [`Self::contracted_trace_hessian_psi_axes`].
     fn contracted_trace_hessian_psi(
         &self,
         psi_index: usize,
@@ -219,9 +199,9 @@ pub trait ExactNewtonJointPsiWorkspace: Send + Sync {
             weight.dim()
         ))
     }
-    /// {⟨W, D_psi D_beta_v D_beta_a D_beta_b H⟩} for every coefficient axis pair along coefficient
-    /// direction `v`, under this workspace's row measure (gam#2930). Served on the axes
-    /// [`Self::contracted_trace_hessian_psi_axes`] names.
+    /// `{⟨W, D_psi D_beta_v D_beta_a D_beta_b H⟩}`: the derivative of
+    /// [`Self::contracted_trace_hessian_psi`] along the coefficient direction `v`, on the same
+    /// axes.
     fn contracted_trace_hessian_psi_directional(
         &self,
         psi_index: usize,
@@ -234,9 +214,8 @@ pub trait ExactNewtonJointPsiWorkspace: Send + Sync {
             d_beta_flat.len()
         ))
     }
-    /// {⟨W, D_psi_i D_psi_j D_beta_a D_beta_b H⟩} for every coefficient axis pair, under this
-    /// workspace's row measure (gam#2930). Served where both axes are among
-    /// [`Self::contracted_trace_hessian_psi_axes`].
+    /// `{⟨W, D_psi_i D_psi_j D_beta_a D_beta_b H⟩}`: the derivative of
+    /// [`Self::contracted_trace_hessian_psi`] along a second ψ axis; both must be among its axes.
     fn contracted_trace_hessian_psi_pair(
         &self,
         psi_i: usize,
@@ -250,8 +229,8 @@ pub trait ExactNewtonJointPsiWorkspace: Send + Sync {
     }
 }
 
-/// Assemble the coefficient-axis tensor from exact directional derivatives.
-/// A missing axis makes the whole tensor unavailable; errors propagate intact.
+/// The coefficient-axis tensor from one directional derivative per axis; `None` as soon as one axis
+/// has none.
 pub fn per_axis_psi_hessian_directional_derivatives(
     workspace: &(impl ExactNewtonJointPsiWorkspace + ?Sized),
     psi_index: usize,

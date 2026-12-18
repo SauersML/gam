@@ -268,9 +268,9 @@ impl Cloud {
         }
     }
 
-    /// `W` at `kappa`, from the best center there next to `near`, by Newton steps. Along a
-    /// direction in which `V` bends down a step has the length for the opposite bend, and a step
-    /// that does not lower `V`, or that leaves the chart, is halved.
+    /// `W` at `kappa`, from the best center there next to `near`, by Newton steps. Where `V` bends
+    /// down a step has the length for the opposite bend. A step that does not lower `V`, or that
+    /// leaves the chart, is halved.
     fn settle(&self, kappa: f64, near: &Array1<f64>) -> Result<Point, String> {
         let mut at = self.at(kappa, near.clone());
         loop {

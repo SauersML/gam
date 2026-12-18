@@ -19,6 +19,9 @@
   the strength they share, and up to 40,320 times less for higher orders. Such a smooth now changes.
 - **The length of a `matern()` on many rows is first learned on 20,000 of them.** With at least 40,000
   rows, the search on all rows starts at the length and the smoothing found there. It is the same model.
+- **A Parquet column of whole numbers used as a factor keeps all of them apart.** IDs above 2^53 that
+  differ in their last digit became one group, where the same table as CSV had two. `-0.0` and `0.0` are now
+  one level.
 - **`mjs()` is gone.** Instead of this measure-jet smooth write `matern()` for points near a curve, a branching
   web or a rolled sheet in a larger space, `te()` for points that fill a plane, and `s()` for one covariate.
   In a comparison on seven such data sets each of these came closer to the truth than `mjs()` at its best
