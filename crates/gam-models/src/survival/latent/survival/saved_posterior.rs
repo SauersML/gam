@@ -181,9 +181,9 @@ mod tests {
         let [follow_up, intervals] =
             ["Surv(entry, exit, event) ~ x", "SurvInterval(left, right, event) ~ x"];
         for (likelihood, formula, scale) in [
-            ("latent", follow_up, given.clone()),
+            ("latent", follow_up, given),
             ("latent", follow_up, learned),
-            ("latent", intervals, given.clone()),
+            ("latent", intervals, given),
             ("latent-binary", follow_up, given),
         ] {
             let rows = (0..400).map(|i| {
@@ -196,13 +196,13 @@ mod tests {
                 let offset = 0.2 * f64::from(i % 3);
                 let hazard = 0.2 * (0.6 * x + offset + frailty).exp();
                 let failure = (-uniform(0.754_877_666_25).ln() / hazard).powf(0.8);
-                let censoring = match likelihood {
-                    "latent-binary" => 4.0,
-                    _ => 1.0 + 9.0 * uniform(0.569_840_290_99),
+                let window = 1.0 + 9.0 * uniform(0.569_840_290_99);
+                let exit = match likelihood {
+                    "latent-binary" => window,
+                    _ => failure.min(window),
                 };
-                let exit = failure.min(censoring);
                 let entry = if i % 4 == 0 { 0.3 * exit } else { 0.0 };
-                let event = f64::from(u8::from(failure <= censoring));
+                let event = f64::from(u8::from(failure <= window));
                 let left = exit.floor().max(0.25);
                 let right = left.floor() + 1.0;
                 [entry, exit, left, right, event, x, f64::from(1 + i % 2), offset]
