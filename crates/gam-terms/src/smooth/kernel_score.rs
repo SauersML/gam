@@ -23,7 +23,7 @@ use super::{
     standardized_length,
 };
 use crate::basis::{
-    BasisError, BasisWorkspace, DuchonKernel, DuchonOperatorPenaltySpec, OneDimensionalBoundary,
+    BasisError, DuchonKernel, DuchonOperatorPenaltySpec, OneDimensionalBoundary,
     SpatialIdentifiability, ThinPlateKernel, ThinPlateOrder, center_strategy_spectral_basis,
     centered_aniso_contrasts, from_mean_of, select_centers_by_strategy, thin_plate_side_conditions,
 };
@@ -106,8 +106,7 @@ impl KernelSmooth {
                 let columns = select_columns(data, feature_cols)?;
                 let (x, scale) = standardize_euclidean_frame(columns, *input_scale, &mut strategy)?;
                 let centers = select_centers_by_strategy(x.view(), &strategy)?;
-                let mut workspace = BasisWorkspace::default();
-                let (order, _) = thin_plate_side_conditions(centers.view(), &mut workspace.cache)?;
+                let (order, _) = thin_plate_side_conditions(centers.view())?;
                 let kernel = Kernel::ThinPlate {
                     radial: order.kernel(),
                     order,
