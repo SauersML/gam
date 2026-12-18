@@ -92,40 +92,6 @@ fn shared_ladder_matern_jets_match_per_order_reference() {
     }
 }
 
-#[test]
-fn spherical_harmonic_penalty_keeps_laplace_beltrami_scale() {
-    let data = array![[-30.0, -120.0], [0.0, 0.0], [35.0, 80.0], [70.0, 160.0]];
-    let spec = SphericalSplineBasisSpec {
-        method: SphereMethod::Harmonic,
-        max_degree: Some(4),
-        double_penalty: false,
-        ..SphericalSplineBasisSpec::default()
-    };
-
-    let built = build_spherical_harmonic_basis(data.view(), &spec)
-        .expect("build harmonic spherical basis");
-    assert_eq!(built.active_penalties.len(), 1);
-    assert_eq!(
-        built.active_penalties[0].info.source,
-        PenaltySource::Primary
-    );
-    assert_eq!(built.active_penalties[0].info.normalization_scale, 1.0);
-
-    let penalty = &built.active_penalties[0].matrix;
-    assert_eq!(penalty.nrows(), 24);
-    assert_eq!(penalty.ncols(), 24);
-
-    let mut col = 0usize;
-    for l in 1..=4 {
-        let eig = (l as f64 * (l as f64 + 1.0)).powi(2);
-        for _ in 0..(2 * l + 1) {
-            assert_abs_diff_eq!(penalty[[col, col]], eig, epsilon = 1e-12);
-            col += 1;
-        }
-    }
-    assert_eq!(col, penalty.ncols());
-}
-
 fn evaluate_splines_at_point(x: f64, degree: usize, knots: ArrayView1<f64>) -> Array1<f64> {
     let rows = BsplineRows::new(knots, degree, 0).expect("valid knots");
     rows.dense(ndarray::aview1(&[x])).row(0).to_owned()

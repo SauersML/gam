@@ -97,8 +97,9 @@ impl FixedBasis {
     }
 
     pub fn sphere(spec: SphericalSplineBasisSpec) -> Result<Self, BasisError> {
-        // The width of given centers or of a given degree does not depend on the points.
-        let functions = spherical_spline_basis_width(&spec, 0)?;
+        // Given centers or a given degree have the same functions at every point.
+        let anywhere = Array2::<f64>::zeros((1, 2));
+        let functions = spherical_spline_partials(anywhere.view(), &spec, 0)?.len_of(Axis(1));
         Ok(Self::Sphere { spec, functions })
     }
 
@@ -260,39 +261,63 @@ impl FixedBasis {
                 centers,
                 nu,
                 length_scale,
-            } => {
-                let centers = centers.view();
-                match order {
-                    0 => Ok(matern_design_nd(points, centers, *length_scale, *nu, None)?
-                        .insert_axis(Axis(2))),
-                    1 => matern_input_location_jet_nd(points, centers, *length_scale, *nu, None),
-                    _ => flatten_axes(matern_input_location_hessian_nd(
-                        points,
-                        centers,
-                        *length_scale,
-                        *nu,
-                        None,
-                    )?),
-                }
-            }
-            Self::Sphere { spec, .. } => match order {
-                0 => Ok(build_spherical_spline_basis(points, spec)?
-                    .design
-                    .to_dense()
-                    .insert_axis(Axis(2))),
-                1 => spherical_spline_design_jet(points, spec),
-                _ => flatten_axes(spherical_spline_design_hessian(points, spec)?),
-            },
+            } => matern_partials(points, centers.view(), *length_scale, *nu, order),
+            Self::Sphere { spec, .. } => spherical_spline_partials(points, spec, order),
         }
     }
 }
 
-/// Second derivatives with their two axes written as one.
-fn flatten_axes(hessian: Array4<f64>) -> Result<Array3<f64>, BasisError> {
-    let (rows, columns, dim, _) = hessian.dim();
-    hessian
-        .into_shape_with_order((rows, columns, dim * dim))
-        .map_err(|error| BasisError::DimensionMismatch(error.to_string()))
+/// The Matérn kernel between the points and the centers, or its partial derivatives of one `order`,
+/// as [`FixedBasis::partials`] lays them out.
+///
+/// A fit drops centers that its data cannot tell apart. Here every center has a column, so a row
+/// never depends on the other points.
+fn matern_partials(
+    points: ArrayView2<'_, f64>,
+    centers: ArrayView2<'_, f64>,
+    length_scale: f64,
+    nu: MaternNu,
+    order: usize,
+) -> Result<Array3<f64>, BasisError> {
+    let dim = centers.ncols();
+    let mut out = Array3::zeros((points.nrows(), centers.nrows(), dim.pow(order as u32)));
+    out.axis_iter_mut(Axis(0))
+        .into_par_iter()
+        .zip(points.axis_iter(Axis(0)))
+        .try_for_each(|(mut row, point)| -> Result<(), BasisError> {
+            for (mut partials, center) in row.outer_iter_mut().zip(centers.rows()) {
+                let away = &point - &center;
+                let r2 = away.iter().map(|gap| gap * gap).sum::<f64>();
+                let r = r2.sqrt();
+                if order == 0 {
+                    partials[0] = matern_kernel_from_distance(r, length_scale, nu)?;
+                    continue;
+                }
+                let at_center = r <= 0.0;
+                if order == 1 && at_center {
+                    // The top of a peak.
+                    continue;
+                }
+                let (_, slope, bend, ratio) =
+                    matern_kernel_radial_tripletwith_safe_ratio(r, length_scale, nu)?;
+                let ratio = if at_center { ratio } else { slope / r };
+                for (index, partial) in partials.iter_mut().enumerate() {
+                    if order == 1 {
+                        *partial = ratio * away[index];
+                        continue;
+                    }
+                    let (a, b) = (away[index / dim], away[index % dim]);
+                    if !at_center {
+                        *partial = bend * (a / r) * (b / r) - ratio * a * b * (1.0 / r2);
+                    }
+                    if index / dim == index % dim {
+                        *partial += ratio;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -321,6 +346,10 @@ mod tests {
             adaptive_degree: false,
         })
         .expect("a sphere basis")
+    }
+
+    fn matern(nu: MaternNu) -> FixedBasis {
+        FixedBasis::matern(scattered(6, 2, 0.2), nu, 0.8).expect("a Matérn basis")
     }
 
     fn bases() -> Vec<FixedBasis> {
@@ -365,8 +394,11 @@ mod tests {
             closed(),
             values(),
             FixedBasis::Tensor(vec![open(2), closed(), values()]),
-            FixedBasis::matern(scattered(6, 2, 0.2), MaternNu::FiveHalves, 0.8)
-                .expect("a Matérn basis"),
+            matern(MaternNu::Half),
+            matern(MaternNu::ThreeHalves),
+            matern(MaternNu::FiveHalves),
+            matern(MaternNu::SevenHalves),
+            matern(MaternNu::NineHalves),
             sphere(None),
             sphere(Some(3)),
         ];
@@ -406,6 +438,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `exp(−r)` has a cusp there and no curvature.
+    #[test]
+    fn a_matern_kernel_is_at_its_peak_at_its_center() {
+        let center = scattered(6, 2, 0.2);
+        let center = center.slice(s![2..3, ..]);
+        for nu in [MaternNu::ThreeHalves, MaternNu::FiveHalves, MaternNu::NineHalves] {
+            let partials = |order| matern(nu).partials(center, order).expect("the partials");
+            assert_eq!(partials(0)[[0, 2, 0]], 1.0);
+            assert_eq!(partials(1).slice(s![0, 2, ..]), Array1::<f64>::zeros(2));
+            let bend = partials(2).slice_move(s![0, 2, ..]);
+            assert!(bend[0] < 0.0 && bend[0] == bend[3] && bend[1] == 0.0 && bend[2] == 0.0);
+        }
+        assert!(matern(MaternNu::Half).partials(center, 1).is_ok());
+        assert!(matern(MaternNu::Half).partials(center, 2).is_err());
     }
 
     #[test]
