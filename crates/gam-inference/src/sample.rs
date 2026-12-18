@@ -489,8 +489,7 @@ fn sample_transformation_normal(
     sample_saved_posterior(&fit, cfg, Some(&chain))
 }
 
-/// Draws of a Bernoulli marginal-slope model from its own likelihood. A fit that armed its
-/// Jeffreys prior stays with the approximation, since the density has no such term.
+/// Draws of a Bernoulli marginal-slope model from its own likelihood.
 fn sample_marginal_slope(
     model: &SavedModel,
     data: ArrayView2<'_, f64>,
@@ -500,9 +499,6 @@ fn sample_marginal_slope(
 ) -> Result<PosteriorSamples, WorkflowError> {
     const CONTEXT: &str = "marginal-slope posterior";
     let fit = fit_result_from_saved_model_for_prediction(model)?;
-    if fit.artifacts.jeffreys_arming_evidence.is_some() {
-        return sample_approximation(model, cfg, CONTEXT);
-    }
     saved_cone(model, &fit).map_err(|failure| failure.context(CONTEXT))?;
     let rows = saved_rows(model, data, col_map, training_headers)?;
     let input = build_predict_input_for_model(
@@ -601,8 +597,7 @@ fn sample_latent_survival(
     sample_saved_posterior(&fit, cfg, Some(&chain))
 }
 
-/// Draws of a marginal-slope survival model from its own likelihood. A fit that armed its Jeffreys
-/// prior stays with the approximation, since the density has no such term.
+/// Draws of a marginal-slope survival model from its own likelihood.
 fn sample_survival_marginal_slope(
     model: &SavedModel,
     data: ArrayView2<'_, f64>,
@@ -612,9 +607,6 @@ fn sample_survival_marginal_slope(
 ) -> Result<PosteriorSamples, WorkflowError> {
     const CONTEXT: &str = "survival marginal-slope posterior";
     let fit = fit_result_from_saved_model_for_prediction(model)?;
-    if fit.artifacts.jeffreys_arming_evidence.is_some() {
-        return sample_approximation(model, cfg, CONTEXT);
-    }
     saved_cone(model, &fit).map_err(|failure| failure.context(CONTEXT))?;
     let rows = saved_survival_rows(model, data, col_map, training_headers)?;
     let events = saved_event_codes(model, data, col_map, 1)?.mapv(f64::from);

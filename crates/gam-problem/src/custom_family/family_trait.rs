@@ -1036,8 +1036,10 @@ pub trait CustomFamily {
     /// The slope of `tr(W I_J(β))` in the coefficients for a symmetric `W`, with `I_J` that of
     /// [`Self::joint_jeffreys_information_with_specs`].
     ///
-    /// The default forms the derivative of `I_J` along every coefficient. A family whose
-    /// information is a Gram matrix of design rows overrides it with one pass over them.
+    /// The default forms the derivative of an expected information along every coefficient. For an
+    /// observed one it is `None`: a third derivative of the likelihood is symmetric, so the caller
+    /// reads the slope off the derivatives along the few eigenvectors of `W`. A family that has it
+    /// from one pass over its rows overrides this.
     fn joint_jeffreys_information_trace_slope_with_specs(
         &self,
         block_states: &[ParameterBlockState],
@@ -1047,6 +1049,9 @@ pub trait CustomFamily {
     where
         Self: Sync,
     {
+        if self.joint_jeffreys_information_matches_observed_hessian() {
+            return Ok(None);
+        }
         let axes = self
             .joint_jeffreys_information_directional_derivative_all_axes_with_specs(block_states, specs)?;
         Ok(axes.map(|axes| axes.iter().map(|axis| (axis * weight).sum()).collect()))

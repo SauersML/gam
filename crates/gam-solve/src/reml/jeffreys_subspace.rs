@@ -477,8 +477,50 @@ impl JointJeffreysPlan {
     where
         Second: Fn(&Array1<f64>, &Array1<f64>) -> Result<Option<Array2<f64>>, String> + Sync,
     {
-        use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
         let p = self.basis.nrows();
+        let Some(passes) = self.along_open_directions(|u| second(u, u))? else {
+            return Ok(None);
+        };
+        let mut completion = Array2::<f64>::zeros((p, p));
+        for (i, moved) in passes {
+            completion.scaled_add(-0.5 * self.differences.slopes()[i], &moved);
+        }
+        symmetrize_in_place(&mut completion);
+        Ok(Some(completion))
+    }
+
+    /// `⟨K, DI[e_a]⟩` for every coefficient `a`, with the `K` of [`Self::density`] where that is one,
+    /// for an information that is the Hessian of one scalar.
+    ///
+    /// `DI[u]_ab` is then symmetric in all three slots, so the slope is `Σ_i d(λ_i)·DI[u_i]·u_i`: one
+    /// full-data pass for each direction that the data leave open. `None` where `first` is.
+    pub fn observed_hessian_slope<First>(
+        &self,
+        first: First,
+    ) -> Result<Option<Array1<f64>>, String>
+    where
+        First: Fn(&Array1<f64>) -> Result<Option<Array2<f64>>, String> + Sync,
+    {
+        let Some(passes) = self.along_open_directions(first)? else {
+            return Ok(None);
+        };
+        let mut slope = Array1::zeros(self.basis.nrows());
+        for (i, moved) in passes {
+            let (_, weight) = spectral::unsmoothed(self.evals[i]);
+            slope.scaled_add(weight, &moved.dot(&self.basis.column(i)));
+        }
+        Ok(Some(slope))
+    }
+
+    /// `derivative(u_i)` with its `i`, for each eigenvector `u_i` that the data leave open.
+    fn along_open_directions<Derivative>(
+        &self,
+        derivative: Derivative,
+    ) -> Result<Option<Vec<(usize, Array2<f64>)>>, String>
+    where
+        Derivative: Fn(&Array1<f64>) -> Result<Option<Array2<f64>>, String> + Sync,
+    {
+        use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
         let open: Vec<usize> = (0..self.evals.len())
             .filter(|&i| self.evals[i] < spectral::SILENT_INFORMATION)
             .collect();
@@ -486,18 +528,13 @@ impl JointJeffreysPlan {
             .par_iter()
             .map(|&i| {
                 let direction = self.basis.column(i).to_owned();
-                gam_problem::with_nested_parallel(|| second(&direction, &direction))
+                gam_problem::with_nested_parallel(|| derivative(&direction))
             })
             .collect();
-        let mut completion = Array2::<f64>::zeros((p, p));
-        for (&i, pass) in open.iter().zip(passes) {
-            let Some(moved) = expected_shape(pass?, p)? else {
-                return Ok(None);
-            };
-            completion.scaled_add(-0.5 * self.differences.slopes()[i], &moved);
-        }
-        symmetrize_in_place(&mut completion);
-        Ok(Some(completion))
+        open.into_iter()
+            .zip(passes)
+            .map(|(i, pass)| Ok(expected_shape(pass?, self.basis.nrows())?.map(|moved| (i, moved))))
+            .collect()
     }
 
     /// `C` for any information: `−½⟨K, D²I[e_a, e_b]⟩`, one full-data pass for each pair of
@@ -540,7 +577,7 @@ fn expected_shape(
 ) -> Result<Option<Array2<f64>>, String> {
     match derivative {
         Some(derivative) if derivative.dim() != (p, p) => Err(format!(
-            "joint_jeffreys_term: a second information derivative has shape {:?}, expected {p} \
+            "joint_jeffreys_term: an information derivative has shape {:?}, expected {p} \
              coefficients",
             derivative.dim()
         )),

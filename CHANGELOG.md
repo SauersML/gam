@@ -102,9 +102,10 @@
   prior, and its predictions were averaged over the normal at the mode. With the last 12 of 300 rows as the
   events, the predicted probabilities added up to 17.8. They are now averaged over the normal nearest to the
   posterior, as in every other fit with a curved mean, and the prior counts in it.
-- **Draws of a separated fit with a noise formula and of a separated location-scale or latent survival fit
-  follow their exact posterior.** Such a fit has the Jeffreys prior, for which the draws fell back to a normal law. A
-  location-scale survival fit did not even say that it has that prior, and its draws left it out.
+- **Draws of a separated fit with a noise formula or a marginal slope, and of a separated location-scale or
+  latent survival fit, follow their exact posterior.** Such a fit has the Jeffreys prior, for which the draws
+  fell back to a normal law. A location-scale survival fit did not even say that it has that prior, and its
+  draws left it out.
 - **Draws of a model with a `bounded()` slope follow its exact posterior.** They came from a normal law for
   the slope's logit. They now also carry the uncertainty of its shrinkage, and `posterior.method` says `"hmc"`.
 - **Constraints can stand beside `bounded()`.** `linear(x, min=0)`, `nonnegative(x)` and smooths with a
@@ -171,8 +172,8 @@
 - **`sample()` draws from the exact posterior of a model with a `noise_formula` and of a location-scale
   survival model.** These models drew from a normal approximation, cut at their constraints. They now
   draw from their own likelihood, with `method == "hmc"`. With few rows the approximation put the spread too
-  low, because its center ignores what the mean took from the residuals. A fit whose outcomes are
-  separated by a covariate keeps the approximation, and so does a joint expectile fit.
+  low, because its center ignores what the mean took from the residuals. A joint expectile fit keeps the
+  approximation.
 - **`sample()` draws from the exact posterior of a marginal-slope model.** For a yes/no response and
   for survival times the draws came from a normal approximation, cut at the constraints of the model.
   They now come from the model's own likelihood, with `method == "hmc"`. A yes/no model without a

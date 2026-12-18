@@ -291,9 +291,20 @@ impl FittedJeffreysPrior {
         let Some((prior, weight)) = plan.density() else {
             return Ok(None);
         };
-        let slope = family
-            .joint_jeffreys_information_trace_slope_with_specs(states, &self.specs, &weight)?
-            .ok_or_else(|| refused("the information of the family has no slope"))?;
+        let own =
+            family.joint_jeffreys_information_trace_slope_with_specs(states, &self.specs, &weight)?;
+        let slope = match own {
+            None if family.joint_jeffreys_information_matches_observed_hessian() => plan
+                .observed_hessian_slope(|u| {
+                    family.joint_jeffreys_information_directional_derivative_with_specs(
+                        states,
+                        &self.specs,
+                        u,
+                    )
+                })?,
+            own => own,
+        }
+        .ok_or_else(|| refused("the information of the family has no slope"))?;
         let strength = family.joint_jeffreys_term_strength();
         Ok(Some((value + strength * prior, slopes + slope * (0.5 * strength))))
     }
