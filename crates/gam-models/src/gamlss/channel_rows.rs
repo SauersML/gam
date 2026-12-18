@@ -692,11 +692,15 @@ impl Channels {
         (0..self.designs.len()).filter(|&c| !self.ranges[c].is_empty()).collect()
     }
 
-    /// The pairs of these channels, the first never behind the second.
-    fn pairs(&self) -> Vec<(usize, usize)> {
+    /// The pairs of these channels, the first never behind the second, in which a derivative of
+    /// the Hessian of rows `R` along `directions` directions has an entry.
+    fn pairs<const K: usize, R: ChannelRow<K>>(&self, directions: i32) -> Vec<(usize, usize)> {
         let reading = self.reading_channels();
         let from = |(at, &c): (usize, &usize)| reading[at..].iter().map(move |&d| (c, d));
-        reading.iter().enumerate().flat_map(from).collect()
+        let live = |&(c, d): &(usize, usize)| {
+            R::TAYLOR_ORDER[c] + R::TAYLOR_ORDER[d] <= directions
+        };
+        reading.iter().enumerate().flat_map(from).filter(live).collect()
     }
 
     /// `Xᵀ M X`, where `M` is a derivative of the Hessian of rows `R` along
@@ -706,11 +710,7 @@ impl Channels {
         directions: i32,
         weights: impl Fn(usize) -> [[f64; K]; K] + Sync,
     ) -> Result<RowCoeffOperator, String> {
-        let pairs: Vec<(usize, usize)> = self
-            .pairs()
-            .into_iter()
-            .filter(|&(c, d)| R::TAYLOR_ORDER[c] + R::TAYLOR_ORDER[d] <= directions)
-            .collect();
+        let pairs = self.pairs::<K, R>(directions);
         let used = pairs.iter().map(|&(_, d)| d + 1).max().unwrap_or(0);
         let channels = self.ranges.iter().cloned().zip(self.designs.iter().cloned());
         let n = self.designs[0].matrix().nrows();
@@ -874,7 +874,7 @@ impl Channels {
             self.reads(weight.ncols())?;
         }
         let moved = self.along_each(&directions.iter().collect::<Vec<_>>())?;
-        let pairs = self.pairs();
+        let pairs = self.pairs::<K, R>(2);
         let nothing = Array2::<f64>::zeros((self.coefficient_count(), weights.len()));
         let mut traces = vec![nothing; directions.len()];
         let chunk = chunk_rows(pairs.len() * weights.len());
@@ -961,17 +961,15 @@ impl Channels {
                 }
             }
         }
+        let pairs = self.pairs::<K, R>(2);
         self.congruence::<K, R>(2, |i| {
-            std::array::from_fn(|c| {
-                std::array::from_fn(|d| {
-                    // The assembly reads the entries from the diagonal on.
-                    if d < c {
-                        return 0.0;
-                    }
-                    let fourth = rows[i].curvature_along_both(&unit(c), &unit(d));
-                    grams[i].iter().zip(&fourth).map(|(gram, line)| dot(gram, line)).sum()
-                })
-            })
+            let mut curvature = [[0.0; K]; K];
+            for &(c, d) in &pairs {
+                let fourth = rows[i].curvature_along_both(&unit(c), &unit(d));
+                curvature[c][d] =
+                    grams[i].iter().zip(&fourth).map(|(gram, line)| dot(gram, line)).sum();
+            }
+            curvature
         })
     }
 

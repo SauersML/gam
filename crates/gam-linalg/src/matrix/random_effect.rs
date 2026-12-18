@@ -186,8 +186,6 @@ impl DenseDesignOperator for RandomEffectOperator {
         Ok(())
     }
 
-    // Restored: the dead-code sweep (d484a091a) deleted this override; it is
-    // reached only through the trait, so the sweep fell back to the default.
     /// diag(X M X') for one-hot X: out\[i\] = M[group\[i\], group\[i\]].
     fn quadratic_form_diag(&self, middle: &Array2<f64>) -> Result<Array1<f64>, String> {
         use rayon::prelude::*;

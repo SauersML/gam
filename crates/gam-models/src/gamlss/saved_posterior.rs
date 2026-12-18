@@ -221,7 +221,7 @@ impl LocationScalePosterior {
         family: &F,
         states: &[ParameterBlockState],
     ) -> Result<(f64, Array1<f64>), String> {
-        let loss = family.likelihood_rows(states, 0)?.gradient(&self.designs)?;
+        let loss = family.likelihood_rows(states, 0)?.derivatives(&self.designs)?.gradient()?;
         Ok((family.log_likelihood_only(states)?, -loss))
     }
 }

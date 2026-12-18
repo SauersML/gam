@@ -43,9 +43,10 @@ fn cohort() -> EncodedDataset {
         let logits = [0.9 * (x1 + 0.4).sin() + 0.3 * x2, 0.7 * x1.cos() - 0.3 * x2 - 0.4];
         let (p, u) = (softmax(&logits), rng.unit());
         let three = ["c0", "c1", "c2"][usize::from(u > p[0]) + usize::from(u > p[0] + p[1])];
-        StringRecord::from(vec![x1.to_string(), x2.to_string(), two.into(), three.into()])
+        let coded = if two == "hi" { "0" } else { "1" };
+        StringRecord::from(vec![x1.to_string(), x2.to_string(), two.into(), three.into(), coded.into()])
     });
-    let names = ["x1", "x2", "two", "three"].map(str::to_string).to_vec();
+    let names = ["x1", "x2", "two", "three", "coded"].map(str::to_string).to_vec();
     encode_recordswith_inferred_schema(names, rows.collect()).expect("the cohort")
 }
 
@@ -225,4 +226,13 @@ fn a_row_with_too_much_missing_mass_has_no_interval_1082() {
             assert_eq!(declined, 0);
         }
     }
+}
+
+/// A column of zeros and ones names the classes "0" and "1", and the fit is that of the same rows
+/// with words for them.
+#[test]
+fn a_response_of_zeros_and_ones_has_two_classes() {
+    let coded = fit(&TWO.replace("two", "coded"));
+    assert_eq!(coded.class_levels, ["0", "1"]);
+    assert_eq!(coded.coefficients_flat, fit(TWO).coefficients_flat);
 }

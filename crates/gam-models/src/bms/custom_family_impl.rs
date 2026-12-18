@@ -22,11 +22,7 @@ impl crate::custom_family::JeffreysThirdInformationDerivative for BernoulliMargi
         d_beta_u_flat: &Array1<f64>,
         d_beta_v_flat: &Array1<f64>,
     ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        if !self.outer_default_trustworthy_for_joint_hessian(specs)
-            && !self.joint_hessian_is_structurally_coupled(block_states)?
-        {
-            return Ok(None);
-        }
+        self.expected_information_specs_match(specs)?;
         if self.residual_active() {
             // The residual row kernel derives its channels from the canonical
             // jet lowering, which stops at the fourth order; the order-five
@@ -130,10 +126,6 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
         options: &BlockwiseFitOptions,
     ) -> Result<f64, String> {
         self.log_likelihood(block_states, options.early_exit_threshold)
-    }
-
-    fn has_explicit_joint_hessian(&self) -> bool {
-        true
     }
 
     /// The dense joint Hessian at every coefficient width, built in one row pass.
@@ -296,13 +288,6 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
                 d_beta_flat,
             );
         }
-        // An untrusted, structurally-decoupled spec returns `None`, so the inner
-        // Jeffreys term keeps its value-only contribution, as the observed drift did.
-        if !self.outer_default_trustworthy_for_joint_hessian(specs)
-            && !self.joint_hessian_is_structurally_coupled(block_states)?
-        {
-            return Ok(None);
-        }
         let slots = [InformationSlot::Coefficients(d_beta_flat)];
         self.expected_information(block_states, &slots, None).map(Some)
     }
@@ -322,11 +307,6 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
                 d_beta_v_flat,
             );
         }
-        if !self.outer_default_trustworthy_for_joint_hessian(specs)
-            && !self.joint_hessian_is_structurally_coupled(block_states)?
-        {
-            return Ok(None);
-        }
         let slots = [d_beta_u_flat, d_beta_v_flat].map(InformationSlot::Coefficients);
         self.expected_information(block_states, &slots, None).map(Some)
     }
@@ -338,11 +318,7 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
     ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        if !self.outer_default_trustworthy_for_joint_hessian(specs)
-            && !self.joint_hessian_is_structurally_coupled(block_states)?
-        {
-            return Ok(None);
-        }
+        self.expected_information_specs_match(specs)?;
         if self.residual_active() {
             let kern = ResidualDriveKernel::new(self.clone(), block_states.to_vec())?;
             return residual_hessian_directional_derivative_all_axes(&kern).map(Some);
@@ -357,11 +333,7 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
         specs: &[ParameterBlockSpec],
         d_beta_u_flat: &Array1<f64>,
     ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        if !self.outer_default_trustworthy_for_joint_hessian(specs)
-            && !self.joint_hessian_is_structurally_coupled(block_states)?
-        {
-            return Ok(None);
-        }
+        self.expected_information_specs_match(specs)?;
         if self.residual_active() {
             let su = d_beta_u_flat
                 .as_slice()
@@ -470,11 +442,7 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
         specs: &[ParameterBlockSpec],
         weight: &Array2<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        if !self.outer_default_trustworthy_for_joint_hessian(specs)
-            && !self.joint_hessian_is_structurally_coupled(block_states)?
-        {
-            return Ok(None);
-        }
+        self.expected_information_specs_match(specs)?;
         if self.residual_active() {
             // The residual fit keeps the observed information: contract the residual
             // kernel's generic second directional derivative along the weight's

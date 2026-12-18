@@ -10,7 +10,8 @@ use crate::latent_anchor::{
 use crate::marginal_slope_shared::probit_frailty_scale as marginal_slope_probit_frailty_scale;
 use crate::probability::signed_probit_logcdf_and_mills_ratio;
 use crate::survival::lognormal_kernel::FrailtySpec;
-use crate::survival::marginal_slope::timepoint_exact::flex_index::{CalibrationLaw, FlexIndex};
+use crate::bms::flex_index::{CalibrationLaw, Deviations, FlexIndex};
+use crate::survival::marginal_slope::timepoint_exact::flex_row::TERMS;
 use gam_linalg::matrix::DesignMatrix;
 use gam_problem::types::{InverseLink, LikelihoodSpec};
 use gam_runtime::resource::prediction_chunk_rows;
@@ -548,11 +549,6 @@ impl BernoulliMarginalSlopePredictor {
         }
     }
 
-    fn rigid_intercept_from_marginal(&self, marginal_eta: f64, slope: f64) -> f64 {
-        let probit_scale = self.probit_frailty_scale();
-        marginal_eta * (1.0 + (probit_scale * slope).powi(2)).sqrt() / probit_scale
-    }
-
     fn empirical_rigid_intercept_and_gradient(
         &self,
         marginal_eta: f64,
@@ -990,35 +986,28 @@ impl BernoulliMarginalSlopePredictor {
         Ok((marginal, slope, score_warp, link_dev))
     }
 
-    /// The index of a flexible row as a function of its intercept, at the slope `b` and the blocks'
-    /// coefficients, the score warp's first.
-    fn flex_index<'a>(
+    /// Both deviations at the blocks' coefficients, the score warp's first.
+    fn flex_deviations<'a>(
         &'a self,
-        b: f64,
         [score_warp, link_deviation]: [Option<&'a Array1<f64>>; 2],
-    ) -> FlexIndex<'a> {
-        FlexIndex {
-            scale: self.probit_frailty_scale(),
-            slope: b,
-            warp: self.score_warp_runtime.as_ref().zip(score_warp),
-            link: self.link_deviation_runtime.as_ref().zip(link_deviation),
-        }
+    ) -> Result<Deviations<'a, TERMS>, EstimationError> {
+        Deviations::new(
+            self.probit_frailty_scale(),
+            self.score_warp_runtime.as_ref().zip(score_warp),
+            self.link_deviation_runtime.as_ref().zip(link_deviation),
+        )
+        .map_err(EstimationError::InvalidInput)
     }
 
     /// The intercept that calibrates `index` to `Φ(q)` on `law`. The fit solves the same equation
     /// to the same resolution, so the root is the fitted one whatever the start.
     fn flexible_intercept(
         &self,
-        index: &FlexIndex<'_>,
+        index: &FlexIndex<'_, TERMS>,
         law: CalibrationLaw<'_>,
         q: f64,
     ) -> Result<f64, String> {
-        // The start is exact for a deviation that is affine about the rigid intercept.
-        let rigid = self.rigid_intercept_from_marginal(q, index.slope);
-        let [value, stretch, _] = index.at(rigid, 0.0)?;
-        let target = q * (1.0 + (stretch * index.slope).powi(2)).sqrt();
-        let (intercept, _) = index.solve(law, q, rigid + (target - value) / stretch)?;
-        Ok(intercept)
+        index.solve(law, q, index.cold_start(q)).map(|(intercept, _)| intercept)
     }
 
     /// The row's index at the score `z` and its derivatives, through the intercept `a` its
@@ -1031,7 +1020,7 @@ impl BernoulliMarginalSlopePredictor {
     /// Both sides are the smaller tail in log units, so no derivative underflows with it.
     fn flexible_row(
         &self,
-        index: &FlexIndex<'_>,
+        index: &FlexIndex<'_, TERMS>,
         law: CalibrationLaw<'_>,
         q: f64,
         z: f64,
@@ -1040,7 +1029,7 @@ impl BernoulliMarginalSlopePredictor {
         let intercept = self.flexible_intercept(index, law, q)?;
         let sign = if q >= 0.0 { -1.0 } else { 1.0 };
         let [log_tail, tail_by_a, _, tail_by_b, _] = index.log_tail(law, intercept, sign)?;
-        let [value, by_a, by_b] = index.at(intercept, z)?;
+        let [value, by_a, by_b] = index.at(intercept, z);
         let by_tail = by_a / tail_by_a;
         let (_, mills) = signed_probit_logcdf_and_mills_ratio(sign * q);
         let by_coefficients = if coefficients {
@@ -1228,16 +1217,16 @@ impl BernoulliMarginalSlopePredictor {
         let refused = |i: usize, reason: String| {
             EstimationError::InvalidInput(format!("marginal-slope prediction row {i}: {reason}"))
         };
+        let deviations = self.flex_deviations(coefficients)?;
         if !need_gradient {
             let eta = (0..n)
                 .into_par_iter()
                 .map(|i| {
                     let grid = self.prediction_row_law(input, i)?;
                     let law = CalibrationLaw::declared(grid.as_ref().map(AnchorGridOwned::view));
-                    let index = self.flex_index(slope_eta[i], coefficients);
+                    let index = deviations.at_slope(slope_eta[i]);
                     self.flexible_intercept(&index, law, marginal_eta[i])
-                        .and_then(|intercept| index.at(intercept, z[i]))
-                        .map(|[eta, _, _]| eta)
+                        .map(|intercept| index.at(intercept, z[i])[0])
                         .map_err(|reason| refused(i, reason))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
@@ -1265,7 +1254,7 @@ impl BernoulliMarginalSlopePredictor {
                 for (local, i) in rows.enumerate() {
                     let grid = self.prediction_row_law(input, i)?;
                     let law = CalibrationLaw::declared(grid.as_ref().map(AnchorGridOwned::view));
-                    let index = self.flex_index(slope_eta[i], coefficients);
+                    let index = deviations.at_slope(slope_eta[i]);
                     let row = self
                         .flexible_row(&index, law, marginal_eta[i], z[i], true)
                         .map_err(|reason| refused(i, reason))?;
@@ -1462,11 +1451,12 @@ impl BernoulliMarginalSlopePredictor {
         [q_rate, b_rate]: [&Array1<f64>; 2],
         [score_warp, link_deviation]: [Option<&Array1<f64>>; 2],
     ) -> Result<(Array1<f64>, Array1<f64>), EstimationError> {
+        let deviations = self.flex_deviations([score_warp, link_deviation])?;
         let rows = (0..rows.score.len())
             .into_par_iter()
             .map(|row| {
                 let law = rows.laws[row].as_ref().map(AnchorGridOwned::view);
-                let index = self.flex_index(b[row], [score_warp, link_deviation]);
+                let index = deviations.at_slope(b[row]);
                 let law = CalibrationLaw::declared(law);
                 self.flexible_row(&index, law, q[row], rows.score[row], false)
                     .map(|at| (at.index, at.by_q * q_rate[row] + at.by_b * b_rate[row]))

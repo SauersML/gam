@@ -183,14 +183,6 @@ impl<'a> SurvivalFitSearch<'a> {
         blocks: &[ParameterBlockSpec],
     ) -> Result<OuterDerivatives, FitFailure> {
         let setup = &self.problem.setup;
-        // `gpu=required` for a frame the device row jet does not compute is refused
-        // here, once, instead of at every trial point (gam#3000).
-        if !(family.flex_active() || family.flex_timewiggle_active() || family.per_z_slope_active())
-        {
-            in_slope_frame!(family, P, Frame, {
-                rigid_row_jet_decision::<P, Frame>(family.n).map_err(FitFailure::input)?;
-            });
-        }
         let (gradient, hessian) = custom_family_outer_derivatives(family, blocks, self.options);
         // The armed completion's explicit σ derivative needs the σ-mixed third
         // information derivative, which has no closed form here. Whether the member
@@ -242,14 +234,8 @@ impl<'a> SurvivalFitSearch<'a> {
             .into());
         }
         let walk_signals = OuterWalkSignals::default();
-        let total_rise = problem.events_of_an_open_rise.and_then(|events| {
-            let columns = problem.spec.time_block.design_exit.ncols() - problem.time_wiggle_ncols;
-            let hints = self.hints.borrow();
-            let start = hints.time_beta.as_ref().map(|beta| beta.slice(s![..columns]).sum());
-            TotalRise::new(events, self.data.nrows(), columns, start, walk_signals.clone())
-        });
         // Without a hold the pilot has no mode to find where the total rise is open.
-        if !self.pilot_is_moot.get() && total_rise.is_none() {
+        if !self.pilot_is_moot.get() && problem.events_of_an_open_rise.is_none() {
             self.run_pilot(armed)?;
         }
         let (seed_blocks, seed_family) = self
@@ -265,6 +251,15 @@ impl<'a> SurvivalFitSearch<'a> {
                 "[survival-marginal-slope] assembled block specs invalid: {reason}"
             ))
         })?;
+        let total_rise = problem
+            .events_of_an_open_rise
+            .map(|events| {
+                let columns = seed_blocks[0].design.ncols() - problem.time_wiggle_ncols;
+                let hints = self.hints.borrow();
+                let start = hints.time_beta.as_ref().map(|beta| beta.slice(s![..columns]).sum());
+                TotalRise::new(events, columns, &seed_blocks[..3], start, walk_signals.clone())
+            })
+            .transpose()?;
         let derivatives = self.outer_derivatives(&seed_family, &seed_blocks)?;
         log::debug!(
             "[survival-marginal-slope/outer] solve start armed={armed} rho_dim={} log_kappa_dim={} aux_dim={} exact gradient={} hessian={}",

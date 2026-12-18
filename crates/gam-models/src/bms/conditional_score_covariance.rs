@@ -129,11 +129,9 @@
 //!   relative, column-scaled Tikhonov primitive the gam#2768 stages use, so the
 //!   two degrade identically instead of one of them having its own normal
 //!   equations.
-//! * **Parallel and GPU row lanes.** `Σ(a_i)` is a per-row CONSTANT, not a
-//!   function of `β`, so every existing derivative formula holds verbatim and
-//!   nothing about the chain rule changes. Each rayon chunk binds its own row
-//!   workspace, and the survival GPU row kernel already carried `cov_ones` per
-//!   row, so the conditional lane needed no new device state.
+//! * **Parallel rows.** `Σ(a_i)` is a per-row CONSTANT, not a function of `β`, so
+//!   every existing derivative formula holds verbatim and nothing about the chain
+//!   rule changes. Each rayon chunk binds its own row workspace.
 //!
 //! # `K = 1` is deliberately out of scope
 //!

@@ -139,7 +139,7 @@ row_program! {
     )
     emit [generic, order2, third, fourth];
     leaves {
-        exponential => exp_stack => exp_stack_cuda,
+        exponential => exp_stack,
         // Each residual-distribution stack is supplied, exactly as the
         // production program (`sls_row_program`) declares it: the kernel
         // builder evaluated it at the point the program recomputes, and an

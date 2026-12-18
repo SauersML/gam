@@ -260,11 +260,8 @@ fn measure_branch(is_score_warp: bool) {
         .empirical_grid_for_training_row(0)
         .expect("measured grid query")
         .expect("forced empirical grid");
-    let breakpoints = |runtime: &Option<DeviationRuntime>| {
-        runtime.iter().flat_map(|runtime| runtime.breakpoints().to_vec()).collect::<Vec<_>>()
-    };
-    let (warp, link) = (breakpoints(&fx.family.score_warp), breakpoints(&fx.family.link_dev));
-    let edges = super::flex_index::score_edges(&warp, &link, intercept, pt.b);
+    let deviations = fx.family.flex_deviations(beta_h, beta_w).expect("deviations");
+    let edges = deviations.at_slope(pt.b).edges(intercept);
     let occupied_cells = edges
         .windows(2)
         .filter(|ends| grid.nodes.iter().any(|&node| node >= ends[0] && node < ends[1]))

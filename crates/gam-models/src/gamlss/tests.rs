@@ -1538,7 +1538,8 @@ pub(crate) fn gaussian_joint_second_directional_hessian_matches_autodiff() {
 
     let designs = [SharedDesign::new(&xmu), SharedDesign::new(&x_ls)];
     let analytic = gaussian_rows(&y, &weights, &etamu, &eta_ls)
-        .hessian_along_both(&designs, &u, &v)
+        .derivatives(&designs)
+        .and_then(|loss| loss.hessian_along_both(&u, &v))
         .expect("gaussian joint second-directional H");
 
     // AD ground truth for ∂⁴N/∂β_i ∂β_j ∂ε_u ∂ε_v at (ε_u, ε_v) = (0, 0).
@@ -1810,7 +1811,7 @@ pub(crate) fn binomial_location_scale_expected_information_third_directional_mat
         let second_at = |coefficients: &Array1<f64>| {
             family
                 .information_rows(&states_at(coefficients), 2)
-                .and_then(|rows| rows.hessian_along_both(&designs, &u, &v))
+                .and_then(|rows| rows.derivatives(&designs)?.hessian_along_both(&u, &v))
                 .expect("second information derivative")
         };
         let mut scale = 0.0_f64;

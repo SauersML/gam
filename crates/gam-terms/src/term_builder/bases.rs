@@ -97,7 +97,7 @@ pub(crate) fn build_smooth_basis(
     ds: &Dataset,
     default_size: DefaultSize,
     notes: &mut dyn FitNoteSink,
-) -> Result<SmoothBasisSpec, String> {
+) -> Result<SmoothBasisSpec, TermBuilderError> {
     crate::removed_spellings::reject_removed_smooth_spellings("s", options)?;
     let smooth = Smooth { kind, vars, cols, options, ds, default_size };
     if let Some(centers) = options.get("centers").filter(|raw| option_list(raw).is_some()) {
@@ -118,16 +118,17 @@ pub(crate) fn build_smooth_basis(
         "matern" => smooth.matern(),
         "duchon" => smooth.duchon(),
         "pca" => smooth.pca(),
-        "auto" => Err(TermBuilderError::incompatible_config(
+        "auto" => Err(
             "bs=auto is the term that select_topology fills with each candidate; a fit needs a \
-             smooth type",
-        )
-        .to_string()),
-        other => Err(TermBuilderError::unsupported_feature(format!(
+             smooth type"
+                .to_string()
+                .into(),
+        ),
+        other => Err(format!(
             "unsupported smooth type '{other}'; bs= takes ps, cr, cyclic, tps, matern, duchon, \
              sphere, curv, pca, fs, sz or re"
-        ))
-        .to_string()),
+        )
+        .into()),
     }
 }
 
@@ -166,11 +167,10 @@ impl Smooth<'_> {
     fn only_column(&self) -> Result<usize, String> {
         match self.cols {
             &[col] => Ok(col),
-            _ => Err(TermBuilderError::incompatible_config(format!(
+            _ => Err(format!(
                 "a spline of one variable cannot take ({}); use te() for a tensor product",
                 self.names()
-            ))
-            .to_string()),
+            )),
         }
     }
 
@@ -186,7 +186,7 @@ impl Smooth<'_> {
     /// A smooth of coordinates that never move could only fit the mean. One that
     /// stands still leaves a smooth of the others, except on the sphere, where the
     /// points of one parallel or meridian do not say how the function leaves it.
-    fn refuse_constant_coordinates(&self, each_must_vary: bool) -> Result<(), String> {
+    fn refuse_constant_coordinates(&self, each_must_vary: bool) -> Result<(), TermBuilderError> {
         let constant = |col: usize| {
             let mut cells = self.column(col).into_iter().map(|&v| gam_data::canonical_level_bits(v));
             cells.next().is_none_or(|first| cells.all(|cell| cell == first))
@@ -208,21 +208,22 @@ impl Smooth<'_> {
         if still.is_empty() || (still.len() < coordinates.len() && !each_must_vary) {
             return Ok(());
         }
-        Err(TermBuilderError::degenerate_data(format!(
-            "'{}' is constant (only one unique value in the training data), so {}; drop the term \
-             or check the data",
-            still.join("', '"),
-            if each_must_vary {
-                "the sphere smooth is degenerate: it needs both latitude and longitude to vary"
-            } else {
-                "the smooth is degenerate and could only fit the mean of the response"
-            }
-        ))
-        .to_string())
+        let what = if each_must_vary {
+            "the sphere smooth is degenerate: it needs both latitude and longitude to vary"
+        } else {
+            "the smooth is degenerate and could only fit the mean of the response"
+        };
+        Err(TermBuilderError::DegenerateData {
+            reason: format!(
+                "'{}' is constant (only one unique value in the training data), so {what}; drop \
+                 the term or check the data",
+                still.join("', '")
+            ),
+        })
     }
 
     /// The least and the greatest value of the variable on `axis`.
-    fn range(&self, axis: usize) -> Result<(f64, f64), String> {
+    fn range(&self, axis: usize) -> Result<(f64, f64), TermBuilderError> {
         col_minmax(&self.vars[axis], self.column(self.cols[axis]))
     }
 
@@ -262,10 +263,10 @@ impl Smooth<'_> {
         name: &str,
         flavour: FactorSmoothFlavour,
         notes: &mut dyn FitNoteSink,
-    ) -> Result<SmoothBasisSpec, String> {
+    ) -> Result<SmoothBasisSpec, TermBuilderError> {
         validate_known_options(name, self.options, FACTOR_SMOOTH_OPTION_KEYS)?;
         let &[first, second] = self.cols else {
-            return Err(format!("bs={name} takes one numeric variable and one factor"));
+            return Err(format!("bs={name} takes one numeric variable and one factor").into());
         };
         let (continuous, factor) =
             factor_smooth_operands([first, second], self.ds).ok_or_else(|| {
@@ -321,7 +322,7 @@ impl Smooth<'_> {
         &self,
         cubic_regression: bool,
         notes: &mut dyn FitNoteSink,
-    ) -> Result<SmoothBasisSpec, String> {
+    ) -> Result<SmoothBasisSpec, TermBuilderError> {
         validate_known_options("s", self.options, BSPLINE_SMOOTH_OPTION_KEYS)?;
         let col = self.only_column()?;
         let x = self.column(col);
@@ -387,18 +388,17 @@ impl Smooth<'_> {
             [("degree", CR_MARGIN_DEGREE), ("penalty_order", CR_MARGIN_PENALTY_ORDER)]
         {
             if let Some(value) = option_usize(self.options, key)?.filter(|value| *value != fixed) {
-                return Err(TermBuilderError::incompatible_config(format!(
+                return Err(format!(
                     "{key}={value} does not apply to bs=cr, where it is always {fixed}; use bs=ps"
-                ))
-                .to_string());
+                ));
             }
         }
         if self.options.contains_key("knot_placement") {
-            return Err(TermBuilderError::incompatible_config(
+            return Err(
                 "knot_placement= does not apply to bs=cr, whose knots sit at the quantiles of the \
-                 data; give their positions with knots=[...]",
-            )
-            .to_string());
+                 data; give their positions with knots=[...]"
+                    .to_string(),
+            );
         }
         Ok(())
     }
@@ -442,7 +442,7 @@ impl Smooth<'_> {
         Ok(knots)
     }
 
-    fn cyclic_spline(&self) -> Result<SmoothBasisSpec, String> {
+    fn cyclic_spline(&self) -> Result<SmoothBasisSpec, TermBuilderError> {
         validate_known_options("cyclic", self.options, CYCLIC_SMOOTH_OPTION_KEYS)?;
         let col = self.only_column()?;
         let wrap = parse_wraps(self.options, self.vars, &[true])?.remove(0).unwrap_or_default();
@@ -454,15 +454,15 @@ impl Smooth<'_> {
         &self,
         col: usize,
         (start, period): (f64, f64),
-    ) -> Result<SmoothBasisSpec, String> {
+    ) -> Result<SmoothBasisSpec, TermBuilderError> {
         if let Some(key) =
             OPEN_SPLINE_OPTION_KEYS.iter().find(|key| self.options.contains_key(**key))
         {
-            return Err(TermBuilderError::incompatible_config(format!(
+            return Err(format!(
                 "{key}= does not apply to an axis that wraps, whose knots are a uniform cyclic \
                  grid over the period; set its size with k=<basis_dim>"
-            ))
-            .to_string());
+            )
+            .into());
         }
         let degree = option_usize(self.options, "degree")?.unwrap_or(DEFAULT_BSPLINE_DEGREE);
         validate_spline_degree("degree", degree)?;
@@ -472,10 +472,10 @@ impl Smooth<'_> {
         let num_basis = requested
             .unwrap_or_else(|| provisioned_cyclic_basis_dim(self.column(col), degree));
         if num_basis <= degree {
-            return Err(TermBuilderError::invalid_option(format!(
+            return Err(format!(
                 "periodic smooth: k={num_basis} too small for degree {degree}; expected k > {degree}"
-            ))
-            .to_string());
+            )
+            .into());
         }
         let end = start + period;
         Ok(SmoothBasisSpec::BSpline1D {
@@ -501,21 +501,22 @@ impl Smooth<'_> {
     }
 
     /// A tensor product of splines, with one smoothing parameter per margin.
-    fn tensor_product(&self, notes: &mut dyn FitNoteSink) -> Result<SmoothBasisSpec, String> {
+    fn tensor_product(
+        &self,
+        notes: &mut dyn FitNoteSink,
+    ) -> Result<SmoothBasisSpec, TermBuilderError> {
         let (options, dim) = (self.options, self.dim());
         if options.contains_key("bc") {
-            return Err(TermBuilderError::invalid_option(
+            return Err(
                 "a tensor smooth has no end conditions; a margin that wraps takes a period, \
-                 e.g. period=[2*pi, none]",
-            )
-            .to_string());
+                 e.g. period=[2*pi, none]"
+                    .to_string()
+                    .into(),
+            );
         }
         validate_known_options("te", options, TENSOR_SMOOTH_OPTION_KEYS)?;
         if dim < 2 {
-            return Err(TermBuilderError::incompatible_config(format!(
-                "a tensor smooth needs at least 2 variables, got {dim}"
-            ))
-            .to_string());
+            return Err(format!("a tensor smooth needs at least 2 variables, got {dim}").into());
         }
         let bases = parse_per_margin(options, "bs", dim, |name| {
             let name = name.to_ascii_lowercase();
@@ -563,16 +564,16 @@ impl Smooth<'_> {
             let domain = domains[axis];
             if let Some(domain) = domain {
                 if wraps[axis].is_some() {
-                    return Err(in_margin(DOMAIN_ON_A_WRAP.to_string()));
+                    return Err(in_margin(DOMAIN_ON_A_WRAP.to_string()).into());
                 }
                 check_data_inside_domain(domain, range, &self.vars[axis]).map_err(in_margin)?;
             }
             let k = requested_k[axis].unwrap_or(default_k[axis]);
             if k < 2 {
-                return Err(TermBuilderError::invalid_option(format!(
+                return Err(format!(
                     "tensor smooth: k[{axis}]={k} too small; tensor margins require k >= 2"
-                ))
-                .to_string());
+                )
+                .into());
             }
             // A binary margin of `te(age, flag, k=5)` is linear.
             let distinct = unique_count_column(x).max(2);
@@ -695,10 +696,7 @@ impl Smooth<'_> {
                  not wrap"
             ),
         };
-        Err(TermBuilderError::unsupported_feature(format!(
-            "{function}({names}) cannot be periodic; use {instead}"
-        ))
-        .to_string())
+        Err(format!("{function}({names}) cannot be periodic; use {instead}"))
     }
 
     /// The smooth with these centers. It is the one with as many centers of its own, which
@@ -707,15 +705,15 @@ impl Smooth<'_> {
         &self,
         centers: Array2<f64>,
         notes: &mut dyn FitNoteSink,
-    ) -> Result<SmoothBasisSpec, String> {
+    ) -> Result<SmoothBasisSpec, TermBuilderError> {
         if centers.ncols() != self.dim() {
-            return Err(TermBuilderError::invalid_option(format!(
+            return Err(format!(
                 "centers= has {} coordinates per center, but the smooth of {} has {}",
                 centers.ncols(),
                 self.names(),
                 self.dim()
-            ))
-            .to_string());
+            )
+            .into());
         }
         let mut counted = self.options.clone();
         counted.insert("centers".to_string(), centers.nrows().to_string());
@@ -732,11 +730,11 @@ impl Smooth<'_> {
             },
             // The other smooths have refused `centers=` by now.
             _ => {
-                return Err(TermBuilderError::invalid_option(format!(
+                return Err(format!(
                     "the smooth of {} has no centers",
                     self.names()
-                ))
-                .to_string());
+                )
+                .into());
             }
         };
         *strategy = CenterStrategy::UserProvided(centers);
@@ -769,11 +767,10 @@ impl Smooth<'_> {
     fn centers(&self, default: usize, fewest: usize) -> Result<CenterStrategy, String> {
         let count = parse_countwith_basis_alias(self.options, "centers", default)?;
         if count < fewest {
-            return Err(TermBuilderError::invalid_option(format!(
+            return Err(format!(
                 "the smooth of ({}) needs at least {fewest} centers, got {count}",
                 self.names()
-            ))
-            .to_string());
+            ));
         }
         Ok(self.place_centers(count))
     }
@@ -781,10 +778,9 @@ impl Smooth<'_> {
     /// The `length_scale=` of a kernel, or `None` when it is left to the fit.
     fn length_scale(&self) -> Result<Option<f64>, String> {
         match option_f64(self.options, "length_scale")? {
-            Some(value) if value <= 0.0 => Err(TermBuilderError::invalid_option(format!(
+            Some(value) if value <= 0.0 => Err(format!(
                 "length_scale must be a positive finite value (or omitted for auto), got {value}"
-            ))
-            .to_string()),
+            )),
             length_scale => Ok(length_scale),
         }
     }
@@ -796,11 +792,11 @@ impl Smooth<'_> {
             return Ok(None);
         }
         if pinned {
-            return Err(TermBuilderError::incompatible_config(
+            return Err(
                 "length_scale=<number> pins the kernel and scale_dims=true learns its scales; \
-                 drop one of the two",
-            )
-            .to_string());
+                 drop one of the two"
+                    .to_string(),
+            );
         }
         Ok(Some(vec![0.0; self.dim()]))
     }
@@ -813,7 +809,7 @@ impl Smooth<'_> {
         Ok(parse_choice(self.options, "identifiability", &choices)?.unwrap_or_default())
     }
 
-    fn thin_plate(&self) -> Result<SmoothBasisSpec, String> {
+    fn thin_plate(&self) -> Result<SmoothBasisSpec, TermBuilderError> {
         self.refuse_wrap("tps")?;
         validate_known_options("tps", self.options, THINPLATE_SMOOTH_OPTION_KEYS)?;
         let default = self.capped(self.default_centers());
@@ -835,11 +831,12 @@ impl Smooth<'_> {
 
     /// A smooth on the sphere: a reproducing kernel at centers, or the spherical
     /// harmonics up to a degree.
-    fn sphere(&self) -> Result<SmoothBasisSpec, String> {
+    fn sphere(&self) -> Result<SmoothBasisSpec, TermBuilderError> {
         let options = self.options;
         validate_known_options("sphere", options, SPHERE_SMOOTH_OPTION_KEYS)?;
         if self.dim() != 2 {
-            return Err(format!("sphere() takes a latitude and a longitude, got ({})", self.names()));
+            let names = self.names();
+            return Err(format!("sphere() takes a latitude and a longitude, got ({names})").into());
         }
         let choices = [("sobolev", SphereMethod::Wahba), ("harmonic", SphereMethod::Harmonic)];
         let method = parse_choice(options, "method", &choices)?.unwrap_or(
@@ -853,10 +850,7 @@ impl Smooth<'_> {
         let (name, foreign): (_, &[&str]) =
             if harmonic { ("harmonic", &["centers", "lmax"][..]) } else { ("sobolev", &["max_degree"][..]) };
         if let Some(key) = foreign.iter().find(|key| options.contains_key(**key)) {
-            return Err(TermBuilderError::incompatible_config(format!(
-                "{key}= does not apply to sphere(method={name})"
-            ))
-            .to_string());
+            return Err(format!("{key}= does not apply to sphere(method={name})").into());
         }
         let penalty_order = parse_penalty_order(options)?.unwrap_or(DEFAULT_PENALTY_ORDER);
         let (center_strategy, max_degree) = if harmonic {
@@ -873,12 +867,12 @@ impl Smooth<'_> {
                 SphereWahbaKernel::SobolevTruncated { lmax: lmax as u16 }
             }
             Some(lmax) => {
-                return Err(TermBuilderError::invalid_option(format!(
+                return Err(format!(
                     "sphere(): lmax={lmax} is outside {}..={}",
                     SPHERE_TRUNCATION_LMAX_RANGE.start(),
                     SPHERE_TRUNCATION_LMAX_RANGE.end()
-                ))
-                .to_string());
+                )
+                .into());
             }
         };
         Ok(SmoothBasisSpec::Sphere {
@@ -904,10 +898,7 @@ impl Smooth<'_> {
         let given = option_usize(self.options, "max_degree")?;
         let degree = match (given, option_usize(self.options, "k")?) {
             (Some(_), Some(_)) => {
-                return Err(TermBuilderError::incompatible_config(
-                    "sphere(): give max_degree= or k=, not both",
-                )
-                .to_string());
+                return Err("sphere(): give max_degree= or k=, not both".to_string());
             }
             (Some(degree), None) => degree,
             (None, Some(k)) => (1..=SPHERICAL_HARMONIC_MAX_DEGREE)
@@ -918,18 +909,17 @@ impl Smooth<'_> {
         if (1..=SPHERICAL_HARMONIC_MAX_DEGREE).contains(&degree) {
             return Ok(degree);
         }
-        Err(TermBuilderError::invalid_option(format!(
+        Err(format!(
             "sphere(method=harmonic) takes a max_degree from 1 to {SPHERICAL_HARMONIC_MAX_DEGREE}, \
              which is up to {} functions",
             SPHERICAL_HARMONIC_MAX_DEGREE * (SPHERICAL_HARMONIC_MAX_DEGREE + 2)
         ))
-        .to_string())
     }
 
     /// A kernel of the geodesic distance in a space of constant curvature. A curvature
     /// or range the formula gives is kept (gam#2152); otherwise the fit estimates both,
     /// since a wrong range would be read as curvature (gam#2747).
-    fn constant_curvature(&self) -> Result<SmoothBasisSpec, String> {
+    fn constant_curvature(&self) -> Result<SmoothBasisSpec, TermBuilderError> {
         validate_known_options("curv", self.options, CURVATURE_SMOOTH_OPTION_KEYS)?;
         let kappa = option_f64(self.options, "kappa")?;
         let length_scale = self.length_scale()?;
@@ -946,7 +936,7 @@ impl Smooth<'_> {
         })
     }
 
-    fn matern(&self) -> Result<SmoothBasisSpec, String> {
+    fn matern(&self) -> Result<SmoothBasisSpec, TermBuilderError> {
         let options = self.options;
         self.refuse_wrap("matern")?;
         validate_known_options("matern", options, MATERN_SMOOTH_OPTION_KEYS)?;
@@ -986,12 +976,11 @@ impl Smooth<'_> {
     /// A Duchon spline, by default with the cubic kernel `r^3` in every dimension.
     /// `length_scale=` makes it the hybrid of a Duchon and a Matern kernel, with that
     /// scale or, for `auto`, one the fit learns (gam#3020).
-    fn duchon(&self) -> Result<SmoothBasisSpec, String> {
+    fn duchon(&self) -> Result<SmoothBasisSpec, TermBuilderError> {
         let (options, dim) = (self.options, self.dim());
         validate_known_options("duchon", options, DUCHON_SMOOTH_OPTION_KEYS)?;
         let refuse = |reason: String| {
-            TermBuilderError::incompatible_config(format!("duchon({}): {reason}", self.names()))
-                .to_string()
+            TermBuilderError::from(format!("duchon({}): {reason}", self.names()))
         };
         let length_scale = match options.get("length_scale") {
             Some(raw) if raw.eq_ignore_ascii_case("auto") => Some(MaternLengthScale::auto()),
@@ -1092,20 +1081,20 @@ impl Smooth<'_> {
     }
 
     /// A linear function of a few projections of the variables, one for each column of `basis=`.
-    fn pca(&self) -> Result<SmoothBasisSpec, String> {
+    fn pca(&self) -> Result<SmoothBasisSpec, TermBuilderError> {
         let options = self.options;
         validate_known_options("pca", options, PCA_SMOOTH_OPTION_KEYS)?;
-        let refuse = |what: String| TermBuilderError::incompatible_config(what).to_string();
         let rows = options.get("basis").ok_or_else(|| {
-            refuse("pca() needs its projections as basis=[[...], ...], a row per variable".into())
+            "pca() needs its projections as basis=[[...], ...], a row per variable".to_string()
         })?;
         let basis_matrix = parse_number_rows("basis", rows)?;
         if basis_matrix.nrows() != self.dim() {
-            return Err(refuse(format!(
+            return Err(format!(
                 "basis= of pca() has {} rows and the term {} variables; it needs a row per variable",
                 basis_matrix.nrows(),
                 self.dim()
-            )));
+            )
+            .into());
         }
         Ok(SmoothBasisSpec::Pca {
             feature_cols: self.cols.to_vec(),

@@ -36,7 +36,8 @@
 //! Two classes get `h_i/2` each, Firth's correction. Where the rows are groups with their own
 //! parameters every class of a group gets one half, and `Φ` is exactly the log likelihood of these
 //! observations. Row `i` has `h_i·K/(2(K − 1))` of them, and with the prior carried as that weight
-//! every objective below is concave and has a proper posterior.
+//! every objective below is concave and has a proper posterior. The prior of the fit fades where the
+//! data say enough about a direction, and `H_i` with it.
 //!
 //! # No label enters
 //!
