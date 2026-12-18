@@ -63,13 +63,25 @@ fn given_knots_are_used_as_they_are() {
 }
 
 #[test]
-fn knots_of_a_given_size_are_even_unless_quantiles_are_asked_for() {
-    for formula in ["y ~ s(x, bs=ps, k=8)", "y ~ s(x, bs=ps, k=8, knot_placement=uniform)"] {
-        assert!(matches!(knots(formula), BSplineKnotSpec::Generate { .. }), "`{formula}`");
+fn the_rows_place_a_given_number_of_knots_unless_the_formula_does() {
+    // `k` counts the functions, four more than the inner knots that `knots=8` counts.
+    for (size, count) in [("k=8", 4), ("knots=8", 8)] {
+        let open = knots(&format!("y ~ s(x, bs=ps, {size})"));
+        let BSplineKnotSpec::Automatic {
+            num_internal_knots,
+            placement: BSplineKnotPlacement::QuantileOrUniform,
+            adaptive: false,
+        } = open
+        else {
+            panic!("{size}: {open:?}");
+        };
+        assert_eq!(num_internal_knots, count, "{size}");
+        let even = knots(&format!("y ~ s(x, bs=ps, {size}, knot_placement=uniform)"));
+        let BSplineKnotSpec::Generate { num_internal_knots, .. } = even else {
+            panic!("{size}: {even:?}");
+        };
+        assert_eq!(num_internal_knots, count, "{size}");
     }
-    // A single number is a count.
-    let count = knots("y ~ s(x, bs=ps, knots=8)");
-    assert!(matches!(count, BSplineKnotSpec::Generate { num_internal_knots: 8, .. }), "{count:?}");
     // Without a size the fit starts small and adds knots where there are rows.
     let grows = knots("y ~ s(x)");
     assert!(
