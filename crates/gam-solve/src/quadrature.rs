@@ -124,9 +124,9 @@ const LOG_SURVIVAL_PANEL_MIN_NODES: usize = 65;
 /// near `σ = 180`; beyond that the rule is capped and reports its own
 /// conditioning, which is what the derivative-tower gate reads.
 const LOG_SURVIVAL_PANEL_MAX_NODES: usize = 4097;
-/// The highest order of the derivative in μ. `log_kernel_bundle` asks for `k + 4` at most. The
-/// bound makes the tower an array without an allocation for each row.
-pub(crate) const LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER: usize = 8;
+/// The highest order of the derivative in μ, which the fifth derivative of a latent survival row
+/// needs. The bound makes the tower an array without an allocation for each row.
+pub const LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER: usize = 12;
 
 impl QuadratureContext {
     pub fn new() -> Self {
@@ -831,53 +831,6 @@ pub struct LogSurvivalJet {
     pub order: usize,
 }
 
-/// Streaming signed log-sum-exp that also accumulates `ln Σ|terms|`.
-struct SignedLogAccumulator {
-    running_max: f64,
-    signed_sum: f64,
-    abs_sum: f64,
-}
-
-impl SignedLogAccumulator {
-    #[inline]
-    fn new() -> Self {
-        Self {
-            running_max: f64::NEG_INFINITY,
-            signed_sum: 0.0,
-            abs_sum: 0.0,
-        }
-    }
-
-    #[inline]
-    fn push(&mut self, log_abs: f64, sign: f64) {
-        if !log_abs.is_finite() {
-            return;
-        }
-        if log_abs > self.running_max {
-            let rescale = (self.running_max - log_abs).exp();
-            self.signed_sum = self.signed_sum * rescale + sign;
-            self.abs_sum = self.abs_sum * rescale + 1.0;
-            self.running_max = log_abs;
-        } else {
-            let weight = (log_abs - self.running_max).exp();
-            self.signed_sum += sign * weight;
-            self.abs_sum += weight;
-        }
-    }
-
-    #[inline]
-    fn finish(self) -> LogSurvivalSignedValue {
-        if self.running_max == f64::NEG_INFINITY || self.signed_sum == 0.0 {
-            return LogSurvivalSignedValue::ZERO;
-        }
-        LogSurvivalSignedValue {
-            log_abs: self.running_max + self.signed_sum.abs().ln(),
-            sign: self.signed_sum.signum(),
-            log_cancellation: (self.abs_sum / self.signed_sum.abs()).ln().max(0.0),
-        }
-    }
-}
-
 /// `∫ He_j(z) φ(z)·tilt(z) dz` for `j = 0..=order`, all on the same nodes and the same values of
 /// the tilt.
 fn log_survival_panel_moments(
@@ -892,28 +845,35 @@ fn log_survival_panel_moments(
     let half = 0.5 * (panel.z_hi - panel.z_lo);
     let mid = 0.5 * (panel.z_hi + panel.z_lo);
     let log_gaussian_norm = -0.5 * (2.0 * std::f64::consts::PI).ln();
-    let mut accumulators: Vec<SignedLogAccumulator> =
-        (0..=order).map(|_| SignedLogAccumulator::new()).collect();
-    for (&node, &weight) in rule.nodes.iter().zip(rule.weights.iter()) {
+    let log_terms = rule.nodes.iter().zip(rule.weights.iter()).map(|(&node, &weight)| {
         let z = half * node + mid;
-        let base = (weight * half).ln() + log_gaussian_norm - 0.5 * z * z
-            + branch.log_tilt(mu, sigma, z);
-        if !base.is_finite() {
-            continue;
-        }
-        for (j, accumulator) in accumulators.iter_mut().enumerate() {
-            let hermite = hermite_he(j, z);
-            if hermite == 0.0 {
-                continue;
-            }
-            accumulator.push(base + hermite.abs().ln(), hermite.signum());
+        let gaussian = (weight * half).ln() + log_gaussian_norm - 0.5 * z * z;
+        (z, gaussian + branch.log_tilt(mu, sigma, z))
+    });
+    let log_terms: Vec<(f64, f64)> = log_terms.filter(|(_, term)| term.is_finite()).collect();
+    let largest = log_terms.iter().fold(f64::NEG_INFINITY, |largest, &(_, term)| largest.max(term));
+    let mut sums = [(0.0_f64, 0.0_f64); LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER + 1];
+    for (z, log_term) in log_terms {
+        let weight = (log_term - largest).exp();
+        let (mut hermite, mut before) = (1.0, 0.0);
+        for (j, (sum, size)) in sums[..=order].iter_mut().enumerate() {
+            let term = weight * hermite;
+            *sum += term;
+            *size += term.abs();
+            (hermite, before) = (z * hermite - (j as f64) * before, hermite);
         }
     }
-    let mut out = [LogSurvivalSignedValue::ZERO; LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER + 1];
-    for (slot, accumulator) in out.iter_mut().zip(accumulators.into_iter()) {
-        *slot = accumulator.finish();
-    }
-    (out, panel.nodes)
+    let moments = sums.map(|(sum, size)| {
+        if sum == 0.0 || !size.is_finite() {
+            return LogSurvivalSignedValue::ZERO;
+        }
+        LogSurvivalSignedValue {
+            log_abs: largest + sum.abs().ln(),
+            sign: sum.signum(),
+            log_cancellation: (size / sum.abs()).ln().max(0.0),
+        }
+    });
+    (moments, panel.nodes)
 }
 
 /// `ln S(μ,σ)` and its scaled derivatives `σ^j ∂_μ^j S`, on one panel.
@@ -924,14 +884,17 @@ fn log_survival_panel_moments(
 ///   σ^j ∂_μ^j S = ∫ He_j(z) φ(z) exp(−e^{μ+σz}) dz.
 /// ```
 ///
-/// `S` decreases in `μ`, so the odd orders are negative.
+/// `S` decreases in `μ`, so the first order is negative.
 pub fn log_survival_jet(
     ctx: &QuadratureContext,
     mu: f64,
     sigma: f64,
     order: usize,
 ) -> LogSurvivalJet {
-    let order = order.min(LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER);
+    assert!(
+        order <= LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER,
+        "derivative {order} of a survival that has {LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER}"
+    );
     if !(mu.is_finite() && sigma.is_finite()) || sigma <= CLOGLOG_SIGMA_DEGENERATE {
         // σ = 0: S = exp(−e^μ) and σ^j ∂_μ^j S = 0 for j ≥ 1 (the SCALED
         // derivative carries a σ^j that annihilates the finite ∂_μ^j S).
@@ -1004,21 +967,6 @@ pub fn log_survival_jet(
         scaled_mu_derivatives: scaled,
         order,
     }
-}
-
-#[inline]
-fn hermite_he(n: usize, x: f64) -> f64 {
-    let mut previous = 1.0_f64;
-    if n == 0 {
-        return previous;
-    }
-    let mut current = x;
-    for order in 1..n {
-        let next = x * current - (order as f64) * previous;
-        previous = current;
-        current = next;
-    }
-    current
 }
 
 /// Standardized half-width of the adaptive Gaussian window: `φ(15)/φ(0) =
@@ -2534,9 +2482,24 @@ mod tests {
 #[cfg(test)]
 mod log_survival_panel_2714_tests {
     use super::{
-        LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER, LogSurvivalBranch, QuadratureContext, hermite_he,
+        LOG_SURVIVAL_MAX_MU_DERIVATIVE_ORDER, LogSurvivalBranch, QuadratureContext,
         log_complement_peak_z, log_survival_jet, log_survival_panel, log_survival_panel_moments,
     };
+
+    /// The Hermite polynomial `He_n`.
+    fn hermite_he(n: usize, x: f64) -> f64 {
+        let mut previous = 1.0_f64;
+        if n == 0 {
+            return previous;
+        }
+        let mut current = x;
+        for order in 1..n {
+            let next = x * current - (order as f64) * previous;
+            previous = current;
+            current = next;
+        }
+        current
+    }
 
     /// The cancellation, in nats, up to which a tower entry must be accurate to
     /// `1e-13`: the solve of `ε · e^c = 1e-13`.
