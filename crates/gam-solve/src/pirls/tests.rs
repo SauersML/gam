@@ -1426,6 +1426,25 @@ fn a_solve_that_runs_out_is_judged_by_its_last_state() {
     assert_eq!(end.status, PirlsStatus::LmStepSearchExhausted, "{} steps", end.iterations);
 }
 
+/// The last undamped step is judged by the slope it leaves where two values are too coarse. Here
+/// the value at its end is 1e-12 too high, far beyond its band. A slope of zero says that the step
+/// went to the minimum. A slope uphill, back toward the start, says that it went past.
+#[test]
+fn a_last_step_is_judged_by_its_slope_where_the_values_are_noise() {
+    for (left, status) in
+        [(0.0, PirlsStatus::Converged), (-9e-8, PirlsStatus::LmStepSearchExhausted)]
+    {
+        let mut model = Objective::new(|beta: &Array1<f64>| {
+            let arrived = beta[0].abs() < 1e-8;
+            let (value, slope) = if arrived { (1.0 + 1e-12, left) } else { (1.0, 1e-7) };
+            Point { scale: 1.0, ..incline(value, slope) }
+        });
+        model.rise = 1.0;
+        let end = model.solve(array![1e-7], 5, 4, None);
+        assert_eq!(end.status, status, "a slope of {left:e} is left");
+    }
+}
+
 /// At a bound that holds the point the slope is a multiplier, and the solve is done.
 #[test]
 fn a_solve_converges_where_a_constraint_holds_it() {
