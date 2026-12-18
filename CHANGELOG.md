@@ -1,5 +1,8 @@
 ## Unreleased
 
+- **The rows of a survival marginal slope are always computed on the processor.** A graphics card could save at
+  most 2% of such a fit. The matrix products still use one, and `config={"gpu": "required"}` no longer
+  refuses a survival slope that varies along follow-up or has a declared law of the score.
 - **Rust: a custom family has six methods fewer, and the curvature's derivatives have eight instead of
   fifteen.** `CustomFamily` loses the flags `inner_coefficient_hessian_hvp_available`,
   `inner_joint_workspace_gradient_available`, `inner_joint_workspace_log_likelihood_available` and

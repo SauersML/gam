@@ -34,7 +34,6 @@ pub(crate) mod saved_prior;
 pub mod block_layout;
 pub mod bms;
 pub mod coefficient_law;
-pub mod gpu_kernels;
 pub mod custom_family;
 pub(crate) mod exact_mode_branch;
 pub mod family_runtime;
