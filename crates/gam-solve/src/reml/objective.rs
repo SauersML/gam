@@ -176,7 +176,7 @@ impl<'a> RemlState<'a> {
             SinglePredictorGlmDerivatives,
         };
 
-        let is_gaussian_identity = reml_is_gaussian_identity(&pirls_result.likelihood);
+        let is_gaussian_identity = pirls_result.likelihood.spec.is_gaussian_identity();
 
         // Dispersion and derivative provider depend on family.
         let (dispersion, deriv_provider): (
@@ -217,7 +217,6 @@ impl<'a> RemlState<'a> {
                 self.y,
                 &pirls_result.final_eta.to_owned(),
                 &pirls_result.likelihood,
-                &self.config.link_kind,
                 self.weights,
             )? + self.scale_log_normalizer(&pirls_result.likelihood)?
         };
@@ -235,11 +234,11 @@ impl<'a> RemlState<'a> {
         pirls_result: &PirlsResult,
     ) -> Result<super::firth_laplace::ObservedWeightJets, EstimationError> {
         let likelihood = &pirls_result.likelihood;
-        if !matches!(reml_spec(likelihood).response, ResponseFamily::Binomial) {
+        if !matches!(likelihood.spec.response, ResponseFamily::Binomial) {
             crate::bail_invalid_estim!("the Jeffreys term is defined for Bernoulli responses only");
         }
         let (w, c, d) = self.hessian_surface_arrays(pirls_result)?;
-        let link = &self.config.link_kind;
+        let link = &likelihood.spec.link;
         let phi = reml_fixed_glm_dispersion(likelihood)?;
         let eta = &pirls_result.final_eta;
         let rows = crate::pirls::par_certified_rows(eta.len(), |row| {
@@ -380,7 +379,7 @@ impl<'a> RemlState<'a> {
         pirls_result: &PirlsResult,
     ) -> Option<crate::model_types::ProjectedKktResidual> {
         let residual = &pirls_result.penalized_gradient_transformed;
-        if reml_robust_jeffreys_link(&self.config).is_some()
+        if self.config.carries_jeffreys()
             || self.prices_constrained_laplace(pirls_result)
             || residual.is_empty()
             || residual.iter().any(|value| !value.is_finite())
@@ -1228,7 +1227,7 @@ impl<'a> RemlState<'a> {
 
     /// Check that Firth/Jeffreys is not active (incompatible with link ext_coords).
     pub(crate) fn reject_firth_link_ext(&self) -> Result<(), EstimationError> {
-        if reml_robust_jeffreys_link(&self.config).is_some() {
+        if self.config.carries_jeffreys() {
             crate::bail_invalid_estim!(
                 "link-parameter ext_coord optimization is incompatible with \
                  Firth-adjusted outer gradients"

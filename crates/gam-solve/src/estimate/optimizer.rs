@@ -108,7 +108,7 @@ pub(crate) fn optimize_external_design_with_specs(
         "[GAM fit] n={} p={p} k={k} fam={:?} link={:?} reml_iter={} firth={}",
         y.len(),
         opts.family,
-        cfg.link_function(),
+        cfg.likelihood.link_function(),
         opts.fit.max_iter,
         cfg.firth_bias_reduction
     );
@@ -378,13 +378,7 @@ pub(crate) fn optimize_external_design_with_specs(
             let deviance = if gaussian {
                 residual_sum_of_squares(eta.view())
             } else {
-                pirls::calculate_deviance_from_eta(
-                    y,
-                    &eta,
-                    &accepted.likelihood,
-                    &cfg.link_kind,
-                    w,
-                )?
+                pirls::calculate_deviance_from_eta(y, &eta, &accepted.likelihood, w)?
             };
             let transformed = qs.t().dot(&beta);
             let penalty =
@@ -446,19 +440,16 @@ pub(crate) fn optimize_external_design_with_specs(
     drop(memory);
 
     let standard_deviation = dispersion.response.phi().sqrt();
-    // The shape of a blended or beta-logistic link is fitted too, and the likelihood belongs
-    // to the fitted one.
-    let mut likelihood = accepted.likelihood.clone();
-    likelihood.spec.link = cfg.link_kind.clone();
+    let likelihood = &accepted.likelihood;
     let (log_likelihood, log_likelihood_normalization) =
-        pirls::fitted_log_likelihood(y, eta.view(), &likelihood, standard_deviation, w)?;
-    let fitted_link = FittedLinkState::from(cfg.link_kind.clone());
+        pirls::fitted_log_likelihood(y, eta.view(), likelihood, standard_deviation, w)?;
+    let fitted_link = FittedLinkState::from(likelihood.spec.link.clone());
     let mut result = ExternalOptimResult {
         log_lambdas: rho,
         lambdas,
         // The accepted fit's own family, which carries the fitted `θ`, `φ` or
         // `(σ, ν)` where its kernel reads them (#802, #1608).
-        likelihood_family: likelihood.spec,
+        likelihood_family: likelihood.spec.clone(),
         likelihood_scale: likelihood.scale,
         log_likelihood_normalization,
         log_likelihood,

@@ -100,7 +100,6 @@ fn row(inverse_link: &InverseLink, y: f64, eta: f64) -> Result<DevianceEtaRow, E
             ResponseFamily::Binomial,
             inverse_link.clone(),
         )),
-        inverse_link,
         1.0,
         0.0,
     )

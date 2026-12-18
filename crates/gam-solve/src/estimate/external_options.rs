@@ -167,17 +167,16 @@ pub(crate) fn resolved_external_config(
         crate::bail_invalid_estim!("latent_cloglog is only supported with BinomialLatentCLogLog");
     }
     let effective_beta_logistic = effective_beta_logistic_for_family(&opts.family, fit.beta_logistic);
-    let (likelihood, firth_active) =
+    let (mut likelihood, firth_active) =
         resolve_external_family(&opts.family, fit.firth_bias_reduction)?;
     let link = likelihood.link_function();
-    let mut cfg = RemlConfig::external(likelihood, fit.tol, firth_active);
-    cfg.link_kind = resolved_external_inverse_link(
+    likelihood.spec.link = resolved_external_inverse_link(
         link,
         fit.latent_cloglog,
         fit.mixture_link.as_ref(),
         effective_beta_logistic,
     )?;
-    Ok((cfg, effective_beta_logistic))
+    Ok((RemlConfig::external(likelihood, fit.tol, firth_active), effective_beta_logistic))
 }
 
 /// Shape/bounds validation for a single [`PenaltySpec`] against the total

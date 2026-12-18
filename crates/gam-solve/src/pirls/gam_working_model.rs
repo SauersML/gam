@@ -47,7 +47,6 @@ pub(crate) struct GamWorkingModel<'a> {
     pub(crate) penalty: PirlsPenalty,
     pub(crate) workspace: PirlsWorkspace,
     pub(crate) likelihood: GlmLikelihoodSpec,
-    pub(crate) link_kind: InverseLink,
     pub(crate) firth_bias_reduction: bool,
     pub(crate) lastmu: Array1<f64>,
     pub(crate) lastweights: Array1<f64>,
@@ -194,7 +193,6 @@ impl<'a> GamWorkingModel<'a> {
             self.y,
             &self.workspace.eta_buf,
             &self.likelihood,
-            &self.link_kind,
             self.priorweights,
         )? {
             return Ok(objective);
@@ -203,14 +201,12 @@ impl<'a> GamWorkingModel<'a> {
             self.y,
             &self.workspace.eta_buf,
             &self.likelihood,
-            &self.link_kind,
             self.priorweights,
         )?;
         let log_kernel = pirls_data_log_kernel_from_eta(
             self.y,
             &self.workspace.eta_buf,
             &self.likelihood,
-            &self.link_kind,
             self.priorweights,
             deviance,
         )?;
@@ -224,7 +220,6 @@ impl<'a> GamWorkingModel<'a> {
         priorweights: ArrayView1<'a, f64>,
         penalty: PirlsPenalty,
         likelihood: GlmLikelihoodSpec,
-        link_kind: InverseLink,
         firth_bias_reduction: bool,
         transform: Option<WorkingReparamTransform>,
         glm_first_step_gram: Option<Array2<f64>>,
@@ -243,7 +238,6 @@ impl<'a> GamWorkingModel<'a> {
             penalty,
             workspace: PirlsWorkspace::default(),
             likelihood,
-            link_kind,
             firth_bias_reduction,
             lastmu: Array1::zeros(n),
             lastweights: Array1::zeros(n),
@@ -601,7 +595,7 @@ impl<'a> GamWorkingModel<'a> {
     }
 
     pub(crate) fn supports_observed_hessian_curvature(&self) -> bool {
-        supports_observed_hessian_curvature_for_likelihood(&self.likelihood, &self.link_kind)
+        supports_observed_hessian_curvature_for_likelihood(&self.likelihood)
     }
 
     /// Compute the Hessian-side weight arrays (w, c, d) for the requested curvature kind.
@@ -637,7 +631,6 @@ impl<'a> GamWorkingModel<'a> {
 
         compute_observed_hessian_curvature_arrays_into(
             &self.likelihood,
-            &self.link_kind,
             &self.workspace.eta_buf,
             self.y,
             self.priorweights,
@@ -682,7 +675,7 @@ impl<'a> GamWorkingModel<'a> {
             self.scale_held = true;
         }
 
-        WorkingRowRule::new(&self.likelihood, &self.link_kind)?.fill(
+        WorkingRowRule::new(&self.likelihood)?.fill(
             self.y,
             &self.workspace.eta_buf,
             self.priorweights,
@@ -739,10 +732,10 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         size_buffer(&mut self.workspace.weighted_residual, n);
         let mut firth = FirthDiagnostics::Inactive;
         if self.firth_bias_reduction {
-            if !self.link_kind.has_fisher_weight_jet() {
+            let link = &self.likelihood.spec.link;
+            if !link.has_fisher_weight_jet() {
                 crate::bail_invalid_estim!(
-                    "Firth/Jeffreys PIRLS requested for unsupported inverse link {:?}",
-                    self.link_kind
+                    "Firth/Jeffreys PIRLS requested for unsupported inverse link {link:?}"
                 );
             }
             // IMPORTANT: Jeffreys/Firth bias reduction must be computed in the
@@ -776,7 +769,7 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
             let (jeffreys_logdet, eta_score, firth_hessian) =
                 jeffreys_pirls_diagnostics_and_hessian_from_factor(
                     &factor,
-                    &self.link_kind,
+                    &self.likelihood.spec.link,
                     self.workspace.eta_buf.view(),
                 )?;
             self.last_firth_hessian = Some(firth_hessian);

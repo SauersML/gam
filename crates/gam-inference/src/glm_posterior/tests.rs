@@ -760,7 +760,6 @@ fn exact_eta_geometry(
         y.view(),
         eta,
         likelihood,
-        &likelihood.spec.link,
         weights.view(),
         &mut score,
     )

@@ -10,7 +10,7 @@ use gam::pirls::{
     PirlsProblem, fit_model_for_fixed_rho,
 };
 use gam::types::{
-    GlmLikelihoodSpec, InverseLink, LikelihoodSpec, LogSmoothingParamsView, StandardLink,
+    GlmLikelihoodSpec, LikelihoodSpec, LogSmoothingParamsView,
 };
 use gam_linalg::faer_ndarray::FaerCholesky;
 use ndarray::{Array1, Array2, Axis, array};
@@ -55,7 +55,6 @@ fn stored_products_and_rows_give_the_penalized_solution() {
             .expect("a penalty that is not zero");
     let config = PirlsConfig {
         likelihood: GlmLikelihoodSpec::canonical(LikelihoodSpec::gaussian_identity()),
-        link_kind: InverseLink::Standard(StandardLink::Identity),
         max_iterations: 200,
         convergence_tolerance: 1e-12,
         firth_bias_reduction: false,

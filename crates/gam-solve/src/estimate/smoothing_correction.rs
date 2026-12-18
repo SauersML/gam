@@ -11,7 +11,6 @@ pub(crate) const PIRLS_INNER_TOLERANCE_FLOOR: f64 = 1e-6;
 #[derive(Clone)]
 pub(crate) struct RemlConfig {
     pub(crate) likelihood: GlmLikelihoodSpec,
-    pub(crate) link_kind: InverseLink,
     pub(crate) pirls_convergence_tolerance: f64,
     pub(crate) max_iterations: usize,
     pub(crate) reml_convergence_tolerance: f64,
@@ -27,10 +26,8 @@ impl RemlConfig {
         // The inner tolerance is at most the outer tolerance, so tightening the outer also
         // tightens the inner, and never coarser than the floor.
         let pirls_tol = reml_tol.min(PIRLS_INNER_TOLERANCE_FLOOR);
-        let link_kind = likelihood.spec.link.clone();
         Self {
             likelihood,
-            link_kind,
             pirls_convergence_tolerance: pirls_tol,
             max_iterations: 0,
             reml_convergence_tolerance: reml_tol,
@@ -44,20 +41,17 @@ impl RemlConfig {
         self
     }
 
-    pub(crate) fn link_function(&self) -> LinkFunction {
-        self.link_kind.link_function()
+    /// Whether the criterion and its inner solve carry the Jeffreys term.
+    pub(crate) fn carries_jeffreys(&self) -> bool {
+        self.firth_bias_reduction && self.likelihood.spec.supports_firth()
     }
 
     pub(crate) fn as_pirls_config(&self) -> pirls::PirlsConfig {
         pirls::PirlsConfig {
             likelihood: self.likelihood.clone(),
-            link_kind: self.link_kind.clone(),
             max_iterations: self.max_iterations,
             convergence_tolerance: self.pirls_convergence_tolerance,
             firth_bias_reduction: self.firth_bias_reduction,
-            // Caller (the REML runtime) populates this hint just before
-            // each `execute_pirls_if_needed` call from the cached final
-            // λ of the previous successful PIRLS solve.
         }
     }
 }

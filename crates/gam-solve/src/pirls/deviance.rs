@@ -638,7 +638,6 @@ pub(crate) fn deviance_eta_rows_on_measures_into(
     base: ArrayView1<f64>,
     shift: ArrayView1<f64>,
     likelihood: &GlmLikelihoodSpec,
-    inverse_link: &InverseLink,
     measures: &[DevianceRowMeasure],
     half_out: &mut [f64],
     mut score_out: Option<&mut [f64]>,
@@ -671,7 +670,6 @@ pub(crate) fn deviance_eta_rows_on_measures_into(
             y[i],
             base[i] + shift[i],
             likelihood,
-            inverse_link,
             &measures[i],
         )?;
         half_out[i] = row.half_deviance;
@@ -690,7 +688,6 @@ pub fn deviance_eta_row_with_log_measure_scale(
     y: f64,
     eta: f64,
     likelihood: &GlmLikelihoodSpec,
-    inverse_link: &InverseLink,
     prior_weight: f64,
     log_measure_scale: f64,
 ) -> Result<DevianceEtaRow, EstimationError> {
@@ -699,18 +696,14 @@ pub fn deviance_eta_row_with_log_measure_scale(
         y,
         eta,
         likelihood,
-        inverse_link,
         &DevianceRowMeasure::new(prior_weight, log_measure_scale),
     )
 }
 
 /// The `η` the family's rows are defined on. A row of zero prior weight is
 /// outside this rule: the oracle returns zeros for it before any domain check.
-pub fn linear_predictor_domain(
-    likelihood: &GlmLikelihoodSpec,
-    inverse_link: &InverseLink,
-) -> gam_problem::EtaFeasibility {
-    EdmCell::classify(&likelihood.spec.response, inverse_link)
+pub fn linear_predictor_domain(likelihood: &GlmLikelihoodSpec) -> gam_problem::EtaFeasibility {
+    EdmCell::classify(&likelihood.spec.response, &likelihood.spec.link)
         .map_or(gam_problem::EtaFeasibility::Unrestricted, |cell| cell.feasibility)
 }
 
@@ -721,7 +714,6 @@ pub fn deviance_eta_row_on_measure(
     y: f64,
     eta: f64,
     likelihood: &GlmLikelihoodSpec,
-    inverse_link: &InverseLink,
     measure: &DevianceRowMeasure,
 ) -> Result<DevianceEtaRow, EstimationError> {
     let DevianceRowMeasure {
@@ -751,6 +743,7 @@ pub fn deviance_eta_row_on_measure(
         eta,
         log_measure_scale,
     )?;
+    let inverse_link = &likelihood.spec.link;
     if let Some(cell) = EdmCell::classify(&likelihood.spec.response, inverse_link) {
         let (half_deviance, eta_score) = cell.deviance_row(row, y, eta, weight)?;
         return Ok(DevianceEtaRow {
@@ -1141,7 +1134,6 @@ pub(crate) fn deviance_eta_rows_with_log_measure_scale(
     y: ArrayView1<f64>,
     eta: &Array1<f64>,
     likelihood: &GlmLikelihoodSpec,
-    inverse_link: &InverseLink,
     priorweights: ArrayView1<f64>,
     log_measure_scale: f64,
 ) -> Result<Vec<DevianceEtaRow>, EstimationError> {
@@ -1154,7 +1146,6 @@ pub(crate) fn deviance_eta_rows_with_log_measure_scale(
             y[i],
             eta[i],
             likelihood,
-            inverse_link,
             priorweights[i],
             log_measure_scale,
         )
@@ -1165,23 +1156,14 @@ pub fn calculate_deviance_from_eta(
     y: ArrayView1<f64>,
     eta: &Array1<f64>,
     likelihood: &GlmLikelihoodSpec,
-    inverse_link: &InverseLink,
     priorweights: ArrayView1<f64>,
 ) -> Result<f64, EstimationError> {
     validate_deviance_row_inputs(y, eta.view(), likelihood, priorweights)?;
     // Only the half-deviance summands are needed; the eta score is never
     // materialized, so the transient is one n-vector.
     let half_values = super::par_certified_rows(eta.len(), |i| {
-        deviance_eta_row_with_log_measure_scale(
-            i,
-            y[i],
-            eta[i],
-            likelihood,
-            inverse_link,
-            priorweights[i],
-            0.0,
-        )
-        .map(|row| row.half_deviance)
+        deviance_eta_row_with_log_measure_scale(i, y[i], eta[i], likelihood, priorweights[i], 0.0)
+            .map(|row| row.half_deviance)
     })?;
     let half = stable_finite_signed_sum(&half_values, "deviance half-sum")?;
     let value = 2.0 * half;
@@ -1449,19 +1431,17 @@ pub fn calculate_null_deviance(
     };
     let inverse_link = InverseLink::Standard(link);
     let null_likelihood = match response {
-        ResponseFamily::Gaussian | ResponseFamily::StudentT { .. } => likelihood.clone(),
         ResponseFamily::RoystonParmar => GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
             ResponseFamily::Gaussian,
-            inverse_link.clone(),
+            inverse_link,
         )),
         _ => GlmLikelihoodSpec {
-            spec: LikelihoodSpec::new(response.clone(), inverse_link.clone()),
+            spec: LikelihoodSpec::new(response.clone(), inverse_link),
             scale: likelihood.scale,
         },
     };
     let eta = Array1::from_elem(y.len(), eta_value);
-    let deviance =
-        calculate_deviance_from_eta(y, &eta, &null_likelihood, &inverse_link, priorweights)?;
+    let deviance = calculate_deviance_from_eta(y, &eta, &null_likelihood, priorweights)?;
     if deviance < 0.0 {
         return Err(EstimationError::InvalidInput(format!(
             "intercept-only deviance must be non-negative; got {deviance}"
@@ -1593,7 +1573,6 @@ pub(super) fn log_likelihood_rows(
     y: ArrayView1<f64>,
     eta: &Array1<f64>,
     likelihood: &GlmLikelihoodSpec,
-    inverse_link: &InverseLink,
     priorweights: ArrayView1<f64>,
     log_measure_scale: f64,
 ) -> Result<(Vec<DevianceEtaRow>, Vec<f64>), EstimationError> {
@@ -1604,18 +1583,17 @@ pub(super) fn log_likelihood_rows(
             y[i],
             eta[i],
             likelihood,
-            inverse_link,
             priorweights[i],
             log_measure_scale,
         )?;
-        let response = &likelihood.spec.response;
+        let LikelihoodSpec { response, link } = &likelihood.spec;
         let value = omitted_log_likelihood_row(
             i,
             y[i],
             eta[i],
             priorweights[i],
             response,
-            inverse_link,
+            link,
             deviance,
         )?;
         Ok((deviance, value))
@@ -1632,7 +1610,6 @@ pub fn eta_log_likelihood_value_and_score_into(
     y: ArrayView1<f64>,
     eta: &Array1<f64>,
     likelihood: &GlmLikelihoodSpec,
-    inverse_link: &InverseLink,
     priorweights: ArrayView1<f64>,
     eta_score: &mut Array1<f64>,
 ) -> Result<f64, EstimationError> {
@@ -1644,8 +1621,7 @@ pub fn eta_log_likelihood_value_and_score_into(
         );
     }
     let log_measure_scale = eta_log_measure_scale(likelihood)?;
-    let (rows, values) =
-        log_likelihood_rows(y, eta, likelihood, inverse_link, priorweights, log_measure_scale)?;
+    let (rows, values) = log_likelihood_rows(y, eta, likelihood, priorweights, log_measure_scale)?;
     let value = stable_finite_signed_sum(&values, "log-likelihood reduction")?;
     for (out, row) in eta_score.iter_mut().zip(&rows) {
         *out = -row.eta_score;
@@ -1657,12 +1633,10 @@ pub(crate) fn calculate_loglikelihood_omitting_constants_from_eta(
     y: ArrayView1<f64>,
     eta: &Array1<f64>,
     likelihood: &GlmLikelihoodSpec,
-    inverse_link: &InverseLink,
     priorweights: ArrayView1<f64>,
 ) -> Result<f64, EstimationError> {
     let log_measure_scale = eta_log_measure_scale(likelihood)?;
-    let (_, values) =
-        log_likelihood_rows(y, eta, likelihood, inverse_link, priorweights, log_measure_scale)?;
+    let (_, values) = log_likelihood_rows(y, eta, likelihood, priorweights, log_measure_scale)?;
     stable_finite_signed_sum(&values, "log-likelihood reduction")
 }
 
@@ -1675,7 +1649,6 @@ pub(crate) fn pirls_data_log_kernel_from_eta(
     y: ArrayView1<f64>,
     eta: &Array1<f64>,
     likelihood: &GlmLikelihoodSpec,
-    inverse_link: &InverseLink,
     priorweights: ArrayView1<f64>,
     conventional_deviance: f64,
 ) -> Result<f64, EstimationError> {
@@ -1696,13 +1669,7 @@ pub(crate) fn pirls_data_log_kernel_from_eta(
         }
         Ok(-0.5 * conventional_deviance)
     } else {
-        calculate_loglikelihood_omitting_constants_from_eta(
-            y,
-            eta,
-            likelihood,
-            inverse_link,
-            priorweights,
-        )
+        calculate_loglikelihood_omitting_constants_from_eta(y, eta, likelihood, priorweights)
     }
 }
 
@@ -1715,7 +1682,6 @@ pub(crate) fn unit_measure_deviance_and_log_kernel_from_eta(
     y: ArrayView1<f64>,
     eta: &Array1<f64>,
     likelihood: &GlmLikelihoodSpec,
-    inverse_link: &InverseLink,
     priorweights: ArrayView1<f64>,
 ) -> Result<Option<(f64, f64)>, EstimationError> {
     if matches!(likelihood.spec.response, ResponseFamily::Tweedie { .. })
@@ -1729,8 +1695,7 @@ pub(crate) fn unit_measure_deviance_and_log_kernel_from_eta(
     if eta_log_measure_scale(likelihood)? != 0.0 {
         return Ok(None);
     }
-    let (rows, log_likelihood_rows) =
-        log_likelihood_rows(y, eta, likelihood, inverse_link, priorweights, 0.0)?;
+    let (rows, log_likelihood_rows) = log_likelihood_rows(y, eta, likelihood, priorweights, 0.0)?;
     let half_values: Vec<f64> = rows.iter().map(|row| row.half_deviance).collect();
     let deviance = 2.0 * stable_finite_signed_sum(&half_values, "deviance half-sum")?;
     if !deviance.is_finite() {
@@ -1984,7 +1949,6 @@ pub fn evaluate_full_log_likelihood_from_eta(
             y[row],
             eta[row],
             likelihood,
-            &likelihood.spec.link,
             priorweights[row],
             log_measure_scale,
         )?;

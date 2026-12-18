@@ -45,7 +45,7 @@ use faer::sparse::{SparseColMat, Triplet};
 use gam_linalg::matrix::{DesignMatrix, LinearOperator, ReparamOperator};
 use gam_linalg::faer_ndarray::factorize_signed_symmetric;
 use gam_problem::{
-    Coefficients, GlmLikelihoodSpec, InverseLink, LinearPredictor, LinkFunction,
+    Coefficients, GlmLikelihoodSpec, LinearPredictor, LinkFunction,
     LogSmoothingParamsView, ResolvedLikelihoodScale, ResponseFamily,
 };
 use ndarray::{ArcArray1, Array1, Array2, ArrayView1, ArrayView2};
@@ -408,7 +408,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
     let resolved_likelihood_scale = likelihood
         .resolved_scale()
         .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-    let link_function = config.link_function();
+    let link_function = likelihood.link_function();
 
     use gam_terms::construction::{PenaltyFrame, stable_reparameterization};
 
@@ -610,7 +610,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
                         y,
                         &final_eta,
                         likelihood,
-                        &config.link_kind,
                         priorweights,
                     )?;
                     (gradient_data, [xt_w_eta, xt_w_y], deviance)
@@ -620,14 +619,12 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
                 y,
                 &final_eta,
                 likelihood,
-                &config.link_kind,
                 priorweights,
                 deviance,
             )?;
             let max_abs_eta = inf_norm(final_eta.iter().copied());
             let (c, d) = computeworkingweight_derivatives_from_eta(
                 &config.likelihood,
-                &config.link_kind,
                 y,
                 &final_eta,
                 priorweights_owned.view(),
@@ -777,18 +774,12 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
     let deviance_scale = super::curvature::penalized_objective_deviance_scale(likelihood)?;
     let objective = |beta: &Array1<f64>| {
         let eta = x_original.matrixvectormultiply(beta) + &offset;
-        calculate_deviance_from_eta(y, &eta, likelihood, &config.link_kind, priorweights)
-            .map_or(f64::INFINITY, |deviance| {
-                deviance_scale * deviance + penalty_active.quadratic(&in_solve_frame(beta))
-            })
+        calculate_deviance_from_eta(y, &eta, likelihood, priorweights).map_or(
+            f64::INFINITY,
+            |deviance| deviance_scale * deviance + penalty_active.quadratic(&in_solve_frame(beta)),
+        )
     };
-    let mean = start_coefficients(
-        &x_original,
-        &config.likelihood.spec.response,
-        &config.link_kind,
-        y,
-        priorweights,
-    );
+    let mean = start_coefficients(&x_original, &config.likelihood.spec, y, priorweights);
     let warm = warm_start_beta.map(|beta| &beta.0).filter(|&beta| {
         beta.len() == penalty.p && {
             let value = objective(beta);
@@ -797,6 +788,10 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
     });
 
     let x_original_for_result = x_original.clone();
+    // Under Firth exactly when the caller asked for it: the outer derivatives carry the Jeffreys
+    // term only then (`RemlConfig::carries_jeffreys`), and the inner mode must belong to the same
+    // objective (#825).
+    let firth_active = config.firth_bias_reduction && likelihood.spec.supports_firth();
     let mut working_model = GamWorkingModel::new(
         x_original.clone(),
         offset,
@@ -804,13 +799,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         priorweights,
         penalty_active.clone(),
         config.likelihood.clone(),
-        config.link_kind.clone(),
-        // Under Firth exactly when the caller asked for it: the outer derivatives carry the
-        // Jeffreys term only then (`reml_robust_jeffreys_link`), and the inner mode must belong to
-        // the same objective (#825).
-        config.firth_bias_reduction
-            && matches!(config.likelihood.spec.response, ResponseFamily::Binomial)
-            && config.link_kind.has_fisher_weight_jet(),
+        firth_active,
         transform_active.clone(),
         // The Gram of the first Fisher step, in the original frame. Not under Firth, which shifts
         // the working response at every step. It is the Gram at the given start and serves no
@@ -823,9 +812,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
     );
 
     let start = warm.cloned().unwrap_or(mean);
-    let firth_active = config.firth_bias_reduction
-        && matches!(config.likelihood.spec.response, ResponseFamily::Binomial)
-        && config.link_kind.has_fisher_weight_jet();
     let base_max_step_halving = if firth_active { 60 } else { 30 };
     let options = WorkingModelPirlsOptions {
         // The Jeffreys term is smooth and bounded, so a Firth fit gets no more iterations than
@@ -940,17 +926,9 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
 #[derive(Clone)]
 pub struct PirlsConfig {
     pub likelihood: GlmLikelihoodSpec,
-    pub link_kind: InverseLink,
     pub max_iterations: usize,
     pub convergence_tolerance: f64,
     pub firth_bias_reduction: bool,
-}
-
-impl PirlsConfig {
-    #[inline]
-    pub fn link_function(&self) -> LinkFunction {
-        self.link_kind.link_function()
-    }
 }
 
 #[inline]

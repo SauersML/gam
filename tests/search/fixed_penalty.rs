@@ -42,10 +42,9 @@ impl Problem {
         y: Array1<f64>,
         free: usize,
     ) -> Self {
-        let link = InverseLink::Standard(link);
+        let spec = LikelihoodSpec::new(family, InverseLink::Standard(link));
         let config = PirlsConfig {
-            likelihood: GlmLikelihoodSpec::canonical(LikelihoodSpec::new(family, link.clone())),
-            link_kind: link,
+            likelihood: GlmLikelihoodSpec::canonical(spec),
             max_iterations: 500,
             convergence_tolerance: 1e-10,
             firth_bias_reduction: false,

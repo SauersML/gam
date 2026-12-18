@@ -66,7 +66,7 @@ impl RemlState<'_> {
         let outside = if self.linear_constraints.is_some() {
             Some("the fit carries coefficient constraints, so the limit is a constrained optimum")
         } else if matches!(
-            self.config.link_kind,
+            self.config.likelihood.spec.link,
             InverseLink::Mixture(_) | InverseLink::BetaLogistic(_)
         ) {
             Some(
@@ -162,7 +162,7 @@ impl RemlState<'_> {
         let outside = if self.linear_constraints.is_some() {
             Some("the fit carries coefficient constraints, so the limit is a constrained optimum")
         } else if matches!(
-            self.config.link_kind,
+            self.config.likelihood.spec.link,
             InverseLink::Mixture(_) | InverseLink::BetaLogistic(_)
         ) {
             Some(

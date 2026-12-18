@@ -1299,7 +1299,6 @@ fn fit_bounded_term_collection_with_design(
         y,
         &reported.eta,
         &likelihood,
-        &likelihood.spec.link,
         weights,
     )?;
     let training_sample_size = gam_solve::model_types::weighted_row_count(weights);

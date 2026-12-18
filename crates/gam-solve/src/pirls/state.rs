@@ -3,7 +3,7 @@ use crate::estimate::EstimationError;
 use crate::estimate::reml::penalized_root::PenalizedRoot;
 use gam_linalg::matrix::{DesignMatrix, ReparamOperator, SignedWeightsView, SymmetricMatrix};
 use gam_problem::LinearInequalityConstraints;
-use gam_problem::{Coefficients, GlmLikelihoodSpec, InverseLink, LinearPredictor};
+use gam_problem::{Coefficients, GlmLikelihoodSpec, LinearPredictor};
 use gam_terms::construction::ReparamResult;
 use ndarray::{ArcArray1, Array1, Array2, ArrayView1};
 use serde::{Deserialize, Serialize};
@@ -422,7 +422,6 @@ impl PirlsResult {
         y: ArrayView1<'_, f64>,
         priorweights: ArrayView1<'_, f64>,
         offset: ArrayView1<'_, f64>,
-        inverse_link: &InverseLink,
     ) -> Result<Self, EstimationError> {
         if !self.cache_compacted {
             return Ok(self.clone());
@@ -437,7 +436,6 @@ impl PirlsResult {
         ) = if self.hessian_curvature == HessianCurvatureKind::Observed {
             let (fw, sc, sd) = compute_observed_hessian_curvature_arrays(
                 &self.likelihood,
-                inverse_link,
                 &final_eta_owned,
                 y,
                 priorweights,
@@ -446,7 +444,6 @@ impl PirlsResult {
         } else {
             let (c, d) = computeworkingweight_derivatives_from_eta(
                 &self.likelihood,
-                inverse_link,
                 y,
                 &final_eta_owned,
                 priorweights,

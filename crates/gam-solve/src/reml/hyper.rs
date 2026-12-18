@@ -601,7 +601,7 @@ impl<'a> RemlState<'a> {
 
         let (y, eta) = (&self.y, &bundle.pirls_result.final_eta);
         let likelihood = &self.config.likelihood;
-        let link = &self.config.link_kind;
+        let link = &likelihood.spec.link;
         let columns = if let InverseLink::BetaLogistic(shape) = link {
             ParameterColumns::of(2, self.weights, |i| {
                 let jets = links::beta_logistic_inverse_link_jetwith_param_partials(eta[i], shape);

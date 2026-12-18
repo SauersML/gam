@@ -30,7 +30,6 @@ fn solve_separated_rows(link: StandardLink) -> PirlsResult {
             ResponseFamily::Binomial,
             InverseLink::Standard(link),
         )),
-        link_kind: InverseLink::Standard(link),
         max_iterations: 100,
         convergence_tolerance: TOLERANCE,
         firth_bias_reduction: true,

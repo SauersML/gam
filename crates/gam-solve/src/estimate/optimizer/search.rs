@@ -461,7 +461,7 @@ impl ShapeSearch {
         at: ArrayView1<'_, f64>,
     ) -> Result<RemlConfig, EstimationError> {
         let mut cfg = cfg.clone();
-        let family_link = cfg.link_function();
+        let family_link = cfg.likelihood.link_function();
         let link = |mixture: Option<&MixtureLinkSpec>, shape: Option<BetaLogisticState>| {
             resolved_external_inverse_link(family_link, None, mixture, shape)
         };
@@ -471,11 +471,11 @@ impl ShapeSearch {
                     components: spec.components.clone(),
                     initial_rho: at.to_owned(),
                 };
-                cfg.link_kind = link(Some(&spec), None)?;
+                cfg.likelihood.spec.link = link(Some(&spec), None)?;
             }
             Self::BetaLogistic(_) => {
                 let shape = BetaLogisticState::at(at[0], at[1]);
-                cfg.link_kind = link(None, Some(shape))?;
+                cfg.likelihood.spec.link = link(None, Some(shape))?;
             }
             Self::StudentT(reference) => {
                 cfg.likelihood = cfg

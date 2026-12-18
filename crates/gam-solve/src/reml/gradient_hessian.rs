@@ -252,18 +252,17 @@ impl<'a> RemlState<'a> {
     /// the shape of a learned link, the `(σ, ν)` of a Student-t response or the `θ` of an estimated
     /// negative binomial. A change of any moves the working weights.
     pub(crate) fn install_shape(&mut self, cfg: &RemlConfig) {
-        let (link, response) = (&cfg.link_kind, &cfg.likelihood.spec.response);
+        let likelihood = &cfg.likelihood;
         // Every inner solve holds `θ` where this pins it.
-        if let ResponseFamily::NegativeBinomial { theta, theta_fixed: false } = response {
+        if let ResponseFamily::NegativeBinomial { theta, theta_fixed: false } =
+            likelihood.spec.response
+        {
             self.frozen_scale.store(theta.to_bits(), Ordering::Relaxed);
         }
-        let held = &self.config;
-        if &held.link_kind == link && &held.likelihood.spec.response == response {
+        if self.config.likelihood.spec == likelihood.spec {
             return;
         }
-        let held = Arc::make_mut(&mut self.config);
-        held.link_kind = link.clone();
-        held.likelihood = cfg.likelihood.clone();
+        Arc::make_mut(&mut self.config).likelihood = likelihood.clone();
         self.invalidate_link_dependent_state();
     }
 
@@ -529,7 +528,7 @@ impl<'a> RemlState<'a> {
     pub(crate) fn rho_weight_anchor(&self) -> f64 {
         // No profiled scale takes up the size of the weights here, and an anchor would tell a
         // weight of `c` from `c` copies of a row (#893).
-        if !reml_is_gaussian_identity(&self.config.likelihood) {
+        if !self.config.likelihood.spec.is_gaussian_identity() {
             return 0.0;
         }
         // The anchor is a sufficient statistic of immutable prior weights, not
@@ -1221,10 +1220,7 @@ impl<'a> RemlState<'a> {
 
     fn update_flat_glm_first_step_gram_from(&self, pr: &PirlsResult) {
         if self.config.firth_bias_reduction
-            || matches!(
-                reml_spec(&self.config.likelihood).response,
-                ResponseFamily::Gaussian
-            )
+            || matches!(self.config.likelihood.spec.response, ResponseFamily::Gaussian)
             || pr.cache_compacted
             || pr.reparam_result.s_transformed.nrows() != pr.penalized_hessian_transformed.nrows()
             || pr.reparam_result.s_transformed.ncols() != pr.penalized_hessian_transformed.ncols()
@@ -1347,7 +1343,7 @@ impl<'a> RemlState<'a> {
             .map(f64::to_bits);
         InnerProblemIdentity {
             frozen_scale: self.frozen_scale.load(Ordering::Relaxed),
-            link: self.config.link_kind.clone(),
+            link: self.config.likelihood.spec.link.clone(),
             student_t: match self.config.likelihood.student_t_parameters() {
                 Some(Ok((sigma, nu))) => Some((sigma.to_bits(), nu.to_bits())),
                 _ => None,
@@ -1436,9 +1432,8 @@ impl<'a> RemlState<'a> {
         if !solved.cache_compacted {
             return Ok(solved);
         }
-        let (offset, link) = (self.offset.view(), &self.config.link_kind);
         solved
-            .rehydrate_after_reml_cache(self.x(), self.y, self.weights, offset, link)
+            .rehydrate_after_reml_cache(self.x(), self.y, self.weights, self.offset.view())
             .map(Arc::new)
     }
 
@@ -1460,14 +1455,7 @@ impl<'a> RemlState<'a> {
     /// everything the criterion needs (`gaussian_fixed_cache_if_eligible`,
     /// `solve_penalized_least_squares_implicit`).
     pub(crate) fn gaussian_fixed_cache_eligible(&self) -> bool {
-        let spec = reml_spec(&self.config.likelihood);
-        let family_ok = matches!(spec.response, ResponseFamily::Gaussian);
-        let link_ok = matches!(
-            self.config.link_kind,
-            gam_problem::InverseLink::Standard(StandardLink::Identity)
-        );
-        family_ok
-            && link_ok
+        self.config.likelihood.spec.is_gaussian_identity()
             && !self.config.firth_bias_reduction
             && self.linear_constraints.is_none()
     }
@@ -1600,7 +1588,6 @@ impl<'a> RemlState<'a> {
             self.y,
             self.weights,
             &self.config.likelihood,
-            &self.config.link_kind,
         )?);
         *guard = Some(Arc::clone(&rows));
         Ok(Some(rows))
@@ -1617,7 +1604,7 @@ impl<'a> RemlState<'a> {
         &self,
         pirls_result: &PirlsResult,
     ) -> Result<Option<Arc<FirthDenseOperator>>, EstimationError> {
-        if reml_robust_jeffreys_link(&self.config).is_none() {
+        if !self.config.carries_jeffreys() {
             return Ok(None);
         }
         let x_dense = self
@@ -1625,7 +1612,7 @@ impl<'a> RemlState<'a> {
             .try_to_dense_arc("the Jeffreys operator requires a dense design")
             .map_err(EstimationError::InvalidInput)?;
         FirthDenseOperator::build_with_observation_weights_for_link(
-            &self.config.link_kind,
+            &self.config.likelihood.spec.link,
             x_dense.as_ref(),
             &pirls_result.final_eta.to_owned(),
             self.weights,
