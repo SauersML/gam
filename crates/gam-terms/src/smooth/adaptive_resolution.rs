@@ -18,13 +18,13 @@ use serde::{Deserialize, Serialize};
 use super::bspline_size::scores_sizes_of;
 use super::{ByVariableSpec, SmoothBasisSpec};
 use crate::basis::{
-    BSplineKnotSpec, BasisMetadata, CenterStrategy, DuchonNullspaceOrder, OneDimensionalBoundary,
+    BSplineKnotSpec, BasisMetadata, CenterStrategy, OneDimensionalBoundary,
     SPHERICAL_HARMONIC_MAX_DEGREE, SphereMethod, center_strategy_is_auto,
     center_strategy_spectral_basis, center_strategy_with_num_centers, count_unique_coordinate_rows,
-    default_num_centers, default_spherical_harmonic_degree, duchon_nullspace_dimension,
+    default_num_centers, default_spherical_harmonic_degree,
     minimal_embedding_order, penalized_resolution_rank,
     realized_center_strategy, refined_harmonic_degree, refined_internal_knots, refined_num_centers,
-    refined_periodic_basis, starting_num_centers, thin_plate_polynomial_basis_dimension,
+    refined_periodic_basis, starting_num_centers, ThinPlateOrder,
 };
 use crate::term_builder::{
     default_tensor_margin_sizes, factor_smooth_pilot_internal_knots, pilot_cyclic_basis_dim,
@@ -536,13 +536,7 @@ pub fn starting_resolution(
                     feature_cols, spec, ..
                 } => {
                     let d = feature_cols.len();
-                    let polynomial_cols = match spec.nullspace_order {
-                        DuchonNullspaceOrder::Zero => 1,
-                        DuchonNullspaceOrder::Linear => d + 1,
-                        DuchonNullspaceOrder::Degree(degree) => {
-                            duchon_nullspace_dimension(d, degree)
-                        }
-                    };
+                    let polynomial_cols = spec.nullspace_order.polynomials(d);
                     let univariate_floor = match feature_cols.as_slice() {
                         [col] => pilot_univariate_spline_basis_dim(column(data, *col)?, n),
                         _ => 0,
@@ -551,7 +545,8 @@ pub fn starting_resolution(
                 }
                 B::ThinPlate { feature_cols, .. } if feature_cols.len() > 1 => {
                     let d = feature_cols.len();
-                    starting_num_centers(n, d, thin_plate_polynomial_basis_dimension(d))
+                    // The polynomials the smooth has room for: there are at most `n` centers.
+                    starting_num_centers(n, d, ThinPlateOrder::on_centers(d, n).polynomials())
                 }
                 B::ConstantCurvature { feature_cols, .. } if feature_cols.len() > 1 => {
                     starting_num_centers(n, feature_cols.len(), 1)

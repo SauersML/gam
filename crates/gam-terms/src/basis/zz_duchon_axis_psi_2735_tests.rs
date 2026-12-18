@@ -114,7 +114,7 @@ fn shift_raw_psi(spec: &DuchonBasisSpec, axis: usize, h: f64) -> DuchonBasisSpec
 
 fn frozen_chart(centers: ArrayView2<'_, f64>, spec: &DuchonBasisSpec) -> Array2<f64> {
     let mut workspace = BasisWorkspace::default();
-    let order = duchon_effective_nullspace_order(centers, spec.nullspace_order);
+    let order = spec.nullspace_order;
     let mut z = kernel_constraint_nullspace(centers, order, &mut workspace.cache)
         .expect("kernel constraint nullspace");
     if let Some(v) = spec.radial_reparam.as_ref() {
@@ -357,7 +357,7 @@ fn duchon_native_penalty_axis_psi_matches_a_central_difference_of_the_value_2735
     let dim = centers.ncols();
     let transform = frozen_transform(&spec);
     let z = frozen_chart(centers.view(), &spec);
-    let order = duchon_effective_nullspace_order(centers.view(), spec.nullspace_order);
+    let order = spec.nullspace_order;
     let mut workspace = BasisWorkspace::default();
 
     let analytic = build_duchon_native_penalty_psi_derivatives_in_directions(
@@ -586,7 +586,7 @@ fn duchon_operator_penalty_psi_matches_a_central_difference_of_the_value_2735() 
     let centers = fixture_centers(&spec);
     let dim = centers.ncols();
     let transform = frozen_transform(&spec);
-    let order = duchon_effective_nullspace_order(centers.view(), spec.nullspace_order);
+    let order = spec.nullspace_order;
     let collocation = select_thin_plate_knots(
         data.view(),
         (DUCHON_COLLOCATION_OVERSAMPLE * centers.nrows()).min(data.nrows()),

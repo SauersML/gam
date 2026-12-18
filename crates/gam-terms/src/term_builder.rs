@@ -17,7 +17,7 @@ use crate::basis::{
     DuchonOperatorPenaltySpec, MaternLengthScale, MaternNu, OneDimensionalBoundary,
     count_unique_coordinate_rows, default_num_centers, default_spatial_center_strategy,
     minimal_embedding_order, penalized_resolution_rank, starting_num_centers,
-    thin_plate_penalty_order,
+    ThinPlateOrder,
 };
 use crate::fit_notes::FitNoteSink;
 use crate::inference::formula_dsl::{
@@ -1335,9 +1335,9 @@ pub fn enable_scale_dimensions(spec: &mut TermCollectionSpec) {
 /// Rewrite a thin plate of several axes as the Duchon spline with the same kernel, so
 /// that `scale_dimensions` can act on it (gam#1676).
 ///
-/// The one curvature penalty of a thin plate treats all axes alike. Its kernel
-/// `r^(2m - d)` is the Duchon kernel of power 0 with the same polynomials, and a Duchon
-/// spline has a gradient penalty that splits into one per axis.
+/// The one curvature penalty of a thin plate treats all axes alike. A Duchon spline has
+/// a gradient penalty that splits into one per axis, and the kernel and the polynomials of
+/// the thin plate on as many centers.
 fn promote_thin_plate_for_scale_dimensions(basis: &mut SmoothBasisSpec) {
     let SmoothBasisSpec::ThinPlate {
         feature_cols,
@@ -1351,18 +1351,13 @@ fn promote_thin_plate_for_scale_dimensions(basis: &mut SmoothBasisSpec) {
     if d <= 1 {
         return;
     }
-    // A Duchon null space of degree `m - 1` belongs to a penalty of order `m`.
-    let m = thin_plate_penalty_order(d);
-    let nullspace_order = match m {
-        0 | 1 => DuchonNullspaceOrder::Zero,
-        2 => DuchonNullspaceOrder::Linear,
-        _ => DuchonNullspaceOrder::Degree(m - 1),
-    };
+    let centers = spec.center_strategy.planned_num_centers(d);
+    let (nullspace_order, power) = ThinPlateOrder::on_centers(d, centers).duchon();
     let duchon_spec = DuchonBasisSpec {
         center_strategy: spec.center_strategy.clone(),
         periodic: spec.periodic.clone(),
         length_scale: None,
-        power: 0.0,
+        power,
         nullspace_order,
         identifiability: spec.identifiability.clone(),
         aniso_log_scales: Some(vec![0.0; d]),

@@ -1421,9 +1421,7 @@ pub(crate) fn constant_curvature_term_indices(spec: &TermCollectionSpec) -> Vec<
 /// will short-circuit `select_centers_by_strategy` (KMeans / FarthestPoint /
 /// EqualMass cluster searches over n×d data) and isotropic scale estimation,
 /// leaving only the κ-dependent kernel
-/// values and basis assembly. Returns `None` for non-spatial families or when
-/// the metadata does not yet expose the required pieces (for instance when a
-/// ThinPlate request was auto-promoted to Duchon during the build).
+/// values and basis assembly. Returns `None` for non-spatial families.
 fn freeze_geometry_from_metadata(
     termspec: &SmoothTermSpec,
     metadata: &BasisMetadata,
@@ -1495,8 +1493,6 @@ fn freeze_geometry_from_metadata(
             *spec_scale = Some(*metadata_scale);
             Some(frozen)
         }
-        // Family mismatch (e.g. ThinPlate auto-promotion to Duchon) leaves the
-        // cache empty; we'll retry materialization on the next κ apply.
         _ => None,
     }
 }
@@ -1899,9 +1895,6 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
         })?;
 
         // Populate the geometry cache from the realized metadata on first use.
-        // Family auto-promotion (ThinPlate -> Duchon) is detected as a basis /
-        // metadata mismatch in `freeze_geometry_from_metadata` and leaves the
-        // cache empty so the next call re-tries with the (now stable) family.
         if self.spatial_realization_geometry[term_idx].is_none()
             && let Some(frozen) = freeze_geometry_from_metadata(&build_spec, &local.metadata)
         {
@@ -3975,15 +3968,6 @@ fn spatial_kappa_incumbent(
         &preliminary,
     )?;
     resolvedspec = freeze_term_collection_from_design(&resolvedspec, &best.design)?;
-    // The freeze step can rewrite a term's basis variant — most notably when
-    // `build_thin_plate_basis_with_workspace` auto-promotes an infeasible
-    // canonical-TPS request to a pure Duchon spline (length_scale = None,
-    // no anisotropy). The pre-fit eligibility list was computed against the
-    // ThinPlate spec, which has length_scale set, so it included that term.
-    // After the rewrite the same term is a *pure* Duchon basis with no free
-    // length-scale parameter to optimize, and the downstream kappa solver
-    // (which assumes hybrid Duchon for log-κ derivatives) errors out. Refresh
-    // the index list so it reflects the post-freeze spec.
     // Constant curvature is no longer a joint-REML coordinate at this point.
     // A free κ was just certified by the curvature profile; a user-pinned
     // κ is fixed geometry. In both cases `best` has already profiled rho at that

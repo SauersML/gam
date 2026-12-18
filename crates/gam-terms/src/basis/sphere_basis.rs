@@ -1591,8 +1591,7 @@ pub(crate) fn build_duchon_operator_penalty_psi_derivatives_in_directions(
                 .to_string(),
         )
     })?;
-    let effective_nullspace_order = duchon_effective_nullspace_order(centers, spec.nullspace_order);
-    let p_order = duchon_p_from_nullspace_order(effective_nullspace_order);
+    let p_order = duchon_p_from_nullspace_order(spec.nullspace_order);
     let s_order = spec.hybrid_s_order()?;
     let dim = centers.ncols();
     let two_pps = 2.0 * (p_order as f64 + spec.power);
@@ -1686,7 +1685,7 @@ pub(crate) fn build_duchon_operator_penalty_psi_derivatives_in_directions(
     // mass/tension log-κ gradient orders of magnitude off a central difference
     // of the rebuilt penalty.
     let z_kernel = duchon_frozen_radial_chart(
-        kernel_constraint_nullspace(centers, effective_nullspace_order, &mut workspace.cache)?,
+        kernel_constraint_nullspace(centers, spec.nullspace_order, &mut workspace.cache)?,
         spec,
         "operator penalty",
     )?;
@@ -1918,7 +1917,7 @@ pub(crate) fn build_duchon_operator_penalty_psi_derivatives_in_directions(
     let d1_raw_psi_psi = raw.d1_psi_psi;
     let d2_raw_psi_psi = raw.d2_psi_psi;
 
-    let poly = polynomial_block_from_order(centers, effective_nullspace_order);
+    let poly = polynomial_block_from_order(centers, spec.nullspace_order);
     let kernel_cols = d0_raw.ncols();
     let poly_cols = poly.ncols();
     let total_cols = kernel_cols + poly_cols;
@@ -1952,13 +1951,13 @@ pub(crate) fn build_duchon_operator_penalty_psi_derivatives_in_directions(
         d0.slice_mut(s![.., kernel_cols..total_cols])
             .assign(&polynomial_block_from_order(
                 collocation_points,
-                effective_nullspace_order,
+                spec.nullspace_order,
             ));
         if need_d1 {
             d1.slice_mut(s![.., kernel_cols..total_cols])
                 .assign(&polynomial_derivative_block(
                     collocation_points,
-                    effective_nullspace_order,
+                    spec.nullspace_order,
                     1,
                 ));
         }
@@ -1966,7 +1965,7 @@ pub(crate) fn build_duchon_operator_penalty_psi_derivatives_in_directions(
             d2.slice_mut(s![.., kernel_cols..total_cols])
                 .assign(&polynomial_derivative_block(
                     collocation_points,
-                    effective_nullspace_order,
+                    spec.nullspace_order,
                     2,
                 ));
         }
@@ -2266,19 +2265,18 @@ pub(crate) fn build_duchon_native_penalty_psi_derivatives_in_directions(
                 .to_string(),
         )
     })?;
-    let effective_nullspace_order = duchon_effective_nullspace_order(centers, spec.nullspace_order);
-    let p_order = duchon_p_from_nullspace_order(effective_nullspace_order);
+    let p_order = duchon_p_from_nullspace_order(spec.nullspace_order);
     let s_order = spec.hybrid_s_order()?;
     let dim = centers.ncols();
     // #1355: project the penalty ψ-derivatives in the SAME rotated radial basis
     // as the forward penalty (`Vᵀ Ω(ψ) V`), bit-consistent with the design.
     let z = duchon_frozen_radial_chart(
-        kernel_constraint_nullspace(centers, effective_nullspace_order, &mut workspace.cache)?,
+        kernel_constraint_nullspace(centers, spec.nullspace_order, &mut workspace.cache)?,
         spec,
         "native penalty",
     )?;
     let kernel_cols = z.ncols();
-    let poly_cols = polynomial_block_from_order(centers, effective_nullspace_order).ncols();
+    let poly_cols = polynomial_block_from_order(centers, spec.nullspace_order).ncols();
     let total_cols = kernel_cols + poly_cols;
     let coeffs = duchon_partial_fraction_coeffs(
         p_order,
@@ -2355,7 +2353,7 @@ pub(crate) fn build_duchon_native_penalty_psi_derivatives_in_directions(
         centers,
         Some(length_scale),
         spec.power,
-        effective_nullspace_order,
+        spec.nullspace_order,
         aniso,
         &z,
         identifiability_transform,
@@ -2454,7 +2452,7 @@ pub(crate) fn build_duchon_native_penalty_psi_derivatives_in_directions(
         let mean = center_mean[axis];
         centered.column_mut(axis).mapv_inplace(|value| value - mean);
     }
-    let center_poly = polynomial_block_from_order(centered.view(), effective_nullspace_order);
+    let center_poly = polynomial_block_from_order(centered.view(), spec.nullspace_order);
     let kernel_center_design = fast_ab(&kernel, &z).mapv(|value| value * kernel_amp);
     let kernel_center_design_psi = fast_ab(&kernel_psi, &z).mapv(|value| value * kernel_amp);
     let kernel_center_design_psi_psi =

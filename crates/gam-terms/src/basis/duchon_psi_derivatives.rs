@@ -1288,19 +1288,18 @@ pub(crate) fn build_duchon_design_psi_derivativeswithworkspace(
     // 2. project the kernel block with the same nullspace constraint used by the basis
     // 3. append polynomial columns; their psi derivatives are zero because p and s are fixed
     // 4. apply any frozen identifiability transform
-    let effective_nullspace_order = duchon_effective_nullspace_order(centers, spec.nullspace_order);
-    let p_order = duchon_p_from_nullspace_order(effective_nullspace_order);
+    let p_order = duchon_p_from_nullspace_order(spec.nullspace_order);
     let s_order = spec.hybrid_s_order()?;
     let kappa = 1.0 / length_scale;
     let coeffs = duchon_partial_fraction_coeffs(p_order, s_order, kappa);
     // #1355/#2638: the design ψ-derivatives assemble in the SAME frozen radial
     // chart `Z·V` as the forward design and penalty.
     let z_kernel = duchon_frozen_radial_chart(
-        kernel_constraint_nullspace(centers, effective_nullspace_order, &mut workspace.cache)?,
+        kernel_constraint_nullspace(centers, spec.nullspace_order, &mut workspace.cache)?,
         spec,
         "design",
     )?;
-    let poly_cols = polynomial_block_from_order(data, effective_nullspace_order).ncols();
+    let poly_cols = polynomial_block_from_order(data, spec.nullspace_order).ncols();
     let p_padded = z_kernel.ncols() + poly_cols;
     if let Some(zf) = identifiability_transform
         && p_padded != zf.nrows()
@@ -1388,16 +1387,15 @@ pub fn build_duchon_basis_log_kappa_aniso_derivativeswith_collocationwithworkspa
         .aniso_log_scales
         .clone()
         .expect("capability check requires resolved anisotropy");
-    let effective_nullspace_order = duchon_effective_nullspace_order(centers, spec.nullspace_order);
-    let p_order = duchon_p_from_nullspace_order(effective_nullspace_order);
+    let p_order = duchon_p_from_nullspace_order(spec.nullspace_order);
     let s_order = spec.hybrid_s_order()?;
     let coeffs = duchon_partial_fraction_coeffs(p_order, s_order, 1.0 / length_scale);
     let z_kernel = duchon_frozen_radial_chart(
-        kernel_constraint_nullspace(centers, effective_nullspace_order, &mut workspace.cache)?,
+        kernel_constraint_nullspace(centers, spec.nullspace_order, &mut workspace.cache)?,
         spec,
         "aniso design",
     )?;
-    let poly_cols = polynomial_block_from_order(data, effective_nullspace_order).ncols();
+    let poly_cols = polynomial_block_from_order(data, spec.nullspace_order).ncols();
     let p_padded = z_kernel.ncols() + poly_cols;
     if let Some(zf) = identifiability_transform
         && p_padded != zf.nrows()
@@ -1756,9 +1754,6 @@ pub(crate) fn build_duchon_basis_designwithworkspace(
     if data.iter().any(|v| !v.is_finite()) || centers.iter().any(|v| !v.is_finite()) {
         crate::bail_invalid_basis!("Duchon basis requires finite data and center values");
     }
-    // Auto-degrade the null-space order to Zero when centers are insufficient
-    // to span the requested polynomial block; emits a warning inside the helper.
-    let nullspace_order = duchon_effective_nullspace_order(centers, nullspace_order);
     let p_order = duchon_p_from_nullspace_order(nullspace_order);
     let s_order: f64 = power;
     // Validate the requested power itself: the hybrid kernel refuses a

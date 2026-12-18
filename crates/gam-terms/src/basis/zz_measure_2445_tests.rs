@@ -76,7 +76,7 @@ fn frozen_chart_transforms(
     spec: &DuchonBasisSpec,
 ) -> (Array2<f64>, Option<Array2<f64>>, usize, usize) {
     let mut workspace = BasisWorkspace::default();
-    let order = duchon_effective_nullspace_order(centers, spec.nullspace_order);
+    let order = spec.nullspace_order;
     let mut z = kernel_constraint_nullspace(centers, order, &mut workspace.cache)
         .expect("kernel constraint nullspace");
     if let Some(v) = spec.radial_reparam.as_ref() {
@@ -129,7 +129,7 @@ fn zz_measure_2445_rank_test_frame_moves_with_psi() {
             centers.view(),
             Some(length_scale),
             spec.power,
-            duchon_effective_nullspace_order(centers.view(), spec.nullspace_order),
+            spec.nullspace_order,
             None,
             &z,
             transform.as_ref(),
@@ -261,7 +261,7 @@ fn duchon_trend_ridge_topology_is_kappa_invariant_2445() {
             centers.view(),
             Some(length_scale),
             spec.power,
-            duchon_effective_nullspace_order(centers.view(), spec.nullspace_order),
+            spec.nullspace_order,
             None,
             &z,
             transform.as_ref(),

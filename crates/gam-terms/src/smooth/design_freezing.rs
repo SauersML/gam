@@ -3,8 +3,7 @@ use super::*;
 
 use crate::basis::{
     CenterStrategy, ConstantCurvatureIdentifiability, DuchonSpectralBasis, MaternIdentifiability,
-    MeasureJetFrozenQuadrature, MeasureJetIdentifiability, OneDimensionalBoundary,
-    SphericalSplineIdentifiability,
+    MeasureJetFrozenQuadrature, MeasureJetIdentifiability, SphericalSplineIdentifiability,
 };
 
 fn frozen_knots(periodic: Option<(f64, f64, usize)>, knots: &Array1<f64>) -> BSplineKnotSpec {
@@ -106,48 +105,6 @@ fn freeze_smooth_basis_from_metadata(
             s.radial_reparam.clone_from(radial_reparam);
             s.periodic.clone_from(periodic);
             *scale = Some(*input_scale);
-        }
-        // The builder makes a pure Duchon spline of a thin-plate request with fewer functions
-        // than its polynomials need, and the specification follows.
-        (
-            SmoothBasisSpec::ThinPlate {
-                feature_cols,
-                spec: s,
-                ..
-            },
-            BasisMetadata::Duchon {
-                centers,
-                length_scale,
-                periodic,
-                power,
-                nullspace_order,
-                identifiability_transform,
-                input_scale,
-                aniso_log_scales,
-                radial_reparam,
-                spectral_basis,
-                ..
-            },
-        ) => {
-            freeze_spatial_chart(&mut s.identifiability, identifiability_transform);
-            *basis = SmoothBasisSpec::Duchon {
-                feature_cols: feature_cols.clone(),
-                spec: DuchonBasisSpec {
-                    periodic: periodic.clone(),
-                    center_strategy: frozen_duchon_centers(centers, spectral_basis),
-                    // The scale of such a spline is learned, and stays learnable.
-                    length_scale: length_scale
-                        .map(|scale| MaternLengthScale::auto_resolved(scale.original_value())),
-                    power: *power,
-                    nullspace_order: *nullspace_order,
-                    identifiability: s.identifiability.clone(),
-                    aniso_log_scales: aniso_log_scales.clone(),
-                    operator_penalties: Default::default(),
-                    boundary: OneDimensionalBoundary::Open,
-                    radial_reparam: radial_reparam.clone(),
-                },
-                input_scale: Some(*input_scale),
-            };
         }
         (
             SmoothBasisSpec::Sphere { spec: s, .. },
