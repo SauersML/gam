@@ -77,7 +77,7 @@ impl TotalRise {
         point: &JointPoint<'_, SurvivalMarginalSlopeFamily>,
         blocks: &[ParameterBlockSpec],
     ) -> Result<ModeLine, CustomFamilyError> {
-        let width = blocks.iter().map(|block| block.design.ncols()).sum();
+        let width: usize = blocks.iter().map(|block| block.design.ncols()).sum();
         let mut direction = Array1::<f64>::zeros(width);
         direction.slice_mut(s![..self.columns]).fill(1.0);
         // The index is that of a probit, on whose scale a rise of one is an ordinary one.
