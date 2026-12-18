@@ -2202,20 +2202,26 @@ pub fn evaluate_full_log_likelihood_from_eta(
 }
 
 /// The normalized log-likelihood a fit reports at `eta`. A profiled Gaussian has no variance of its
-/// own (#2096), so it is read at the square of the fitted `standard_deviation`.
+/// own (#2096), so it is read at the square of the fitted `standard_deviation`. Where that is zero
+/// there is no normalized density: the fit declines the number, and so does everything that ranks
+/// fits by it (#2595).
 pub fn fitted_log_likelihood(
     y: ArrayView1<'_, f64>,
     eta: ArrayView1<'_, f64>,
     likelihood: &GlmLikelihoodSpec,
     standard_deviation: f64,
     priorweights: ArrayView1<'_, f64>,
-) -> Result<f64, EstimationError> {
-    use gam_problem::LikelihoodScaleMetadata as Scale;
+) -> Result<(f64, gam_problem::LogLikelihoodNormalization), EstimationError> {
+    use gam_problem::{LikelihoodScaleMetadata as Scale, LogLikelihoodNormalization as Normalization};
     let mut at_scale = likelihood.clone();
     if matches!(at_scale.scale, Scale::ProfiledGaussian) {
+        if standard_deviation == 0.0 {
+            return Ok((0.0, Normalization::UserProvided));
+        }
         at_scale.scale = Scale::FixedDispersion { phi: standard_deviation * standard_deviation };
     }
-    evaluate_full_log_likelihood_from_eta(y, eta, &at_scale, priorweights).map(|value| value.total())
+    let value = evaluate_full_log_likelihood_from_eta(y, eta, &at_scale, priorweights)?;
+    Ok((value.total(), Normalization::Full))
 }
 
 /// Exact compound-Poisson–gamma density in log-mean coordinates. A finite work

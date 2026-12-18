@@ -443,16 +443,8 @@ pub(crate) fn optimize_external_design_with_specs(
     // to the fitted one.
     let mut likelihood = accepted.likelihood.clone();
     likelihood.spec.link = cfg.link_kind.clone();
-    // At `σ̂² = 0` there is no normalized density, and the profiled criterion's
-    // `½ν·log(D_p/ν)` diverges: the fit declines both, and so does everything
-    // that ranks fits by them (#2595).
-    let (log_likelihood, log_likelihood_normalization) = if dispersion.is_zero {
-        (0.0, LogLikelihoodNormalization::UserProvided)
-    } else {
-        let value =
-            pirls::fitted_log_likelihood(y, eta.view(), &likelihood, standard_deviation, w)?;
-        (value, LogLikelihoodNormalization::Full)
-    };
+    let (log_likelihood, log_likelihood_normalization) =
+        pirls::fitted_log_likelihood(y, eta.view(), &likelihood, standard_deviation, w)?;
     let fitted_link = FittedLinkState::from(cfg.link_kind.clone());
     let mut result = ExternalOptimResult {
         log_lambdas: rho,
@@ -486,6 +478,7 @@ pub(crate) fn optimize_external_design_with_specs(
         inference,
         covariance_conditional: covariance.conditional,
         covariance_corrected: covariance.corrected,
+        // At `σ̂² = 0` the profiled criterion's `½ν·log(D_p/ν)` diverges (#2595).
         reml_score: (!dispersion.is_zero)
             .then(|| outer.final_value + conditioning.criterion_shift()),
         artifacts: FitArtifacts {
