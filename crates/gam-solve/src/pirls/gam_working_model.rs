@@ -977,15 +977,14 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         self.supports_observed_hessian_curvature()
     }
 
-    fn solve_unconstrained_direction(
+    fn solve_direction_from_root(
         &mut self,
         beta: &Coefficients,
         state: &WorkingState,
         loop_lambda: f64,
         lm_d2: &Array1<f64>,
-        regularized_hessian: &Array2<f64>,
         direction_out: &mut Array1<f64>,
-    ) -> Result<(), EstimationError> {
+    ) -> Result<bool, EstimationError> {
         // Firth scoring is itself defined by the adjusted working residual.
         // Forming X'W(eta-z*) before solving discards digits whenever the
         // Jeffreys score cancels the ordinary score, even when the penalty is
@@ -995,37 +994,27 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         // noncanonical curvature is not the curvature of the Firth working
         // residual (even when every realized row weight happens to be
         // positive), so it retains the assembled dense solve.
-        if self.prepare_root_solve(beta, state, "square-root operand")? {
-            let firth_hessian = if self.firth_bias_reduction {
-                Some(self.last_firth_hessian.as_ref().ok_or_else(|| {
-                    EstimationError::InvalidInput(
-                        "Firth root solve is missing the state-local Jeffreys Hessian".to_string(),
-                    )
-                })?)
-            } else {
-                None
-            };
-            self.solve_fisher_direction_from_root(
-                beta,
-                state,
-                loop_lambda,
-                lm_d2,
-                firth_hessian,
-                direction_out,
-            )?;
-            Ok(())
-        } else {
-            // The assembled Hessian is `XᵀWX + S` without `HΦ`, so the direction is solved from the
-            // objective's own curvature, as the root branch above does by congruence (#2273). With
-            // the Jeffreys score in the gradient and no Jeffreys curvature in the system the
-            // iteration is Newton for no objective and contracts only linearly.
-            let curvature = objective_curvature_for_direction(
-                regularized_hessian,
-                self.objective_hessian_matrix_correction(),
-            )?;
-            solve_newton_direction_dense(curvature.as_ref(), &state.gradient, direction_out)?;
-            Ok(())
+        if !self.prepare_root_solve(beta, state, "square-root operand")? {
+            return Ok(false);
         }
+        let firth_hessian = if self.firth_bias_reduction {
+            Some(self.last_firth_hessian.as_ref().ok_or_else(|| {
+                EstimationError::InvalidInput(
+                    "Firth root solve is missing the state-local Jeffreys Hessian".to_string(),
+                )
+            })?)
+        } else {
+            None
+        };
+        self.solve_fisher_direction_from_root(
+            beta,
+            state,
+            loop_lambda,
+            lm_d2,
+            firth_hessian,
+            direction_out,
+        )?;
+        Ok(true)
     }
 
     /// The Jeffreys coefficient Hessian `HΦ`, which `WorkingState.hessian`

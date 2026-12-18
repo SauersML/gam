@@ -12,7 +12,8 @@ use super::{
     project_coefficients_to_lower_bounds,
     objective_curvature_for_direction,
     newton_solve::gershgorin_min_eigenvalue_lower_bound,
-    solve_newton_directionwith_linear_constraints, solve_newton_directionwith_lower_bounds,
+    solve_newton_direction_dense, solve_newton_directionwith_linear_constraints,
+    solve_newton_directionwith_lower_bounds,
 };
 use super::damping::{DAMPING_CAP, DAMPING_FLOOR, DampingSchedule, damping_can_grow};
 use crate::estimate::EstimationError;
@@ -751,8 +752,8 @@ where
                             .to_string(),
                     )
                 })?;
-                // The curvature kept outside the stored Hessian belongs to the constrained solves
-                // as well (#2273).
+                // The curvature kept outside the stored Hessian is taken off here, once for all
+                // three solves (#2273).
                 let dense_reg = objective_curvature_for_direction(
                     dense_reg,
                     model.objective_hessian_matrix_correction(),
@@ -777,14 +778,24 @@ where
                         bound_active_hint.as_mut(),
                     )
                 } else {
-                    model.solve_unconstrained_direction(
-                        &beta,
-                        &state,
-                        loop_lambda,
-                        &lm_d2,
-                        dense_reg,
-                        &mut newton_direction,
-                    )
+                    model
+                        .solve_direction_from_root(
+                            &beta,
+                            &state,
+                            loop_lambda,
+                            &lm_d2,
+                            &mut newton_direction,
+                        )
+                        .and_then(|solved| {
+                            if solved {
+                                return Ok(());
+                            }
+                            solve_newton_direction_dense(
+                                dense_reg,
+                                &state.gradient,
+                                &mut newton_direction,
+                            )
+                        })
                 }
             } {
                 Ok(()) => &newton_direction,

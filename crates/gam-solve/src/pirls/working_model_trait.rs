@@ -48,44 +48,18 @@ pub trait WorkingModel {
         false
     }
 
-    /// Solve the unconstrained LM system in the model's native numerical
-    /// representation.  Generic working models own only an assembled Hessian;
-    /// concrete models that retain a better-conditioned square root can
-    /// override this atom without changing constraints or trust-region logic.
-    fn solve_unconstrained_direction(
+    /// The damped Newton direction `(H + λD² − HΦ)·d = −g` from a square root of the model's
+    /// Hessian, whose condition is not squared. `false` where the model has none for this state:
+    /// the loop then solves the assembled system.
+    fn solve_direction_from_root(
         &mut self,
-        beta: &Coefficients,
-        state: &WorkingState,
-        loop_lambda: f64,
-        lm_d2: &Array1<f64>,
-        regularized_hessian: &Array2<f64>,
-        direction_out: &mut Array1<f64>,
-    ) -> Result<(), EstimationError> {
-        if beta.as_ref().len() != state.gradient.len() {
-            crate::bail_invalid_estim!(
-                "PIRLS coefficient length {} does not match gradient length {}",
-                beta.as_ref().len(),
-                state.gradient.len()
-            );
-        }
-        if !(loop_lambda.is_finite() && loop_lambda >= 0.0) {
-            crate::bail_invalid_estim!(
-                "PIRLS LM damping must be finite and nonnegative, got {loop_lambda}"
-            );
-        }
-        if lm_d2.len() != state.gradient.len() {
-            crate::bail_invalid_estim!(
-                "PIRLS LM diagonal length {} does not match gradient length {}",
-                lm_d2.len(),
-                state.gradient.len()
-            );
-        }
-        let curvature = objective_curvature_for_direction(
-            regularized_hessian,
-            self.objective_hessian_matrix_correction(),
-        )?;
-        solve_newton_direction_dense(curvature.as_ref(), &state.gradient, direction_out)?;
-        Ok(())
+        _: &Coefficients,
+        _: &WorkingState,
+        _: f64,
+        _: &Array1<f64>,
+        _: &mut Array1<f64>,
+    ) -> Result<bool, EstimationError> {
+        Ok(false)
     }
 
     /// Return an exact squared Newton decrement for the supplied coefficient
