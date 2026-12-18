@@ -820,14 +820,16 @@ pub(crate) fn feasible_point_for_linear_constraints(
 /// negligible distance from the data-driven projection it is derived from.
 const ACTIVE_SET_INTERIOR_SEED_MARGIN: f64 = 1e-6;
 
-/// The strictly-interior cold-start margin (scaled-slack units) that
-/// [`project_point_strictly_into_feasible_cone`] guarantees on its returned
-/// seed. Exposed so the P-IRLS seed builder can decide, on the same scale,
-/// whether the current seed is already strictly interior (and may be used as-is)
-/// or sits on / outside the cone boundary (and must be projected).
-#[inline]
-pub(crate) fn interior_seed_margin() -> f64 {
-    ACTIVE_SET_INTERIOR_SEED_MARGIN
+/// The point of `{β : A·β ≥ b}` nearest to `point`, which is `point` itself where it satisfies
+/// the rows. Refused when no point does.
+pub(crate) fn nearest_feasible_point(
+    point: &Array1<f64>,
+    constraints: &LinearInequalityConstraints,
+) -> Result<Array1<f64>, EstimationError> {
+    let distance = Array2::eye(point.len());
+    let (nearest, _) =
+        solve_quadratic_with_linear_constraints(&distance, point, point, constraints, None)?;
+    Ok(nearest)
 }
 
 /// Project `point` to a *strictly interior* feasible point of the polyhedron `{β : A·β ≥ b}`:
@@ -3374,6 +3376,26 @@ mod tests {
             min_slack >= 0.5 * ACTIVE_SET_INTERIOR_SEED_MARGIN,
             "projected seed must be strictly interior on every row; min scaled slack = {min_slack:.3e}"
         );
+    }
+
+    /// The rows `β₁ ≥ 0`, `β₂ ≥ 0`, `β₁ + β₂ ≤ 0` leave the origin alone, so nothing keeps a
+    /// margin from them and a start moved inside does not exist. The nearest point does.
+    #[test]
+    fn the_nearest_feasible_point_exists_where_no_interior_does() {
+        let rows = array![[1.0, 0.0], [0.0, 1.0], [-1.0, -1.0]];
+        let constraints =
+            LinearInequalityConstraints::new(rows, Array1::zeros(3)).expect("three finite rows");
+        let outside = array![0.4, -0.3];
+        assert!(project_point_strictly_into_feasible_cone(&outside, &constraints).is_none());
+        let nearest = super::nearest_feasible_point(&outside, &constraints).expect("the origin");
+        assert!(nearest.iter().all(|value| value.abs() < 1e-12), "{nearest}");
+
+        let half_plane = LinearInequalityConstraints::new(array![[1.0, 0.0]], array![0.25])
+            .expect("one finite row");
+        let inside = array![0.7, -0.3];
+        assert_eq!(super::nearest_feasible_point(&inside, &half_plane).unwrap(), inside);
+        let moved = super::nearest_feasible_point(&array![-1.0, -0.3], &half_plane).unwrap();
+        assert!((moved[0] - 0.25).abs() < 1e-12 && moved[1] == -0.3, "{moved}");
     }
 
     /// Mirrors `s(x, shape=concave, bc=clamped)`: independent coordinate lower bounds `γ_j ≥ 0`

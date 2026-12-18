@@ -390,7 +390,7 @@ pub fn custom_family_blockwise_edf(
     lambdas: &ndarray::ArrayView1<'_, f64>,
     joint: Option<&gam_problem::JointPenaltyBundle>,
 ) -> Result<BlockwiseEdf, CustomFamilyError> {
-    use gam_linalg::faer_ndarray::{FaerArrayView, factorize_symmetricwith_fallback};
+    use gam_linalg::faer_ndarray::{FaerArrayView, factorize_signed_symmetric};
     use gam_solve::estimate::reml::reml_outer_engine::penalty_matrix_root;
 
     let p = penalized_hessian.nrows();
@@ -420,11 +420,8 @@ pub fn custom_family_blockwise_edf(
     // The Hessian of a cone-constrained mode may be indefinite (#2635), so the factor is not a
     // Cholesky one there. Every trace takes its band from the residual of its own solve.
     let symmetric_part = (penalized_hessian + &penalized_hessian.t()) * 0.5;
-    let factor = factorize_symmetricwith_fallback(
-        FaerArrayView::new(&symmetric_part).as_ref(),
-        faer::Side::Lower,
-    )
-    .map_err(|error| failed("the penalized Hessian does not factor", format!("{error:?}")))?;
+    let factor = factorize_signed_symmetric(&symmetric_part)
+        .map_err(|error| failed("the penalized Hessian does not factor", error.to_string()))?;
     let solve_columns = |rhs: &Array2<f64>| -> Result<Array2<f64>, String> {
         let solved = factor.solve(FaerArrayView::new(rhs).as_ref());
         let solved = Array2::from_shape_fn(rhs.dim(), |(row, column)| solved[(row, column)]);

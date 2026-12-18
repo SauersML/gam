@@ -16,7 +16,6 @@ use super::prefit::{
 };
 use super::*;
 use crate::mixture_link::{sas_inverse_link_jet, sas_inverse_link_jetwith_param_partials};
-use gam_linalg::utils::StableSolver;
 use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use ndarray::{Array1, Array2, array};
 use rand::rngs::StdRng;
@@ -1746,8 +1745,7 @@ fn sas_beta_epsilon_sensitivity_matchesfd_at_seed19() {
         }
         j
     };
-    let factor = StableSolver::new()
-        .factorize(&score_beta_jacobian)
+    let factor = gam_linalg::faer_ndarray::factorize_signed_symmetric(&score_beta_jacobian)
         .expect("observed-jacobian factorization for dbeta");
     let mut dbeta_exact = rhs.clone();
     let mut dbeta_matrix = gam_linalg::faer_ndarray::array1_to_col_matmut(&mut dbeta_exact);

@@ -826,36 +826,16 @@ impl FaerLblt {
         self.l.nrows()
     }
 
-    /// `ln det A` of a positive semidefinite `A`, read off `B`: `det A = det B`
-    /// because `L` is unit lower triangular and `det P = ±1` enters squared, and
-    /// `det B` is the product of its 1×1 pivots and 2×2 block determinants
-    /// `a d − c²`. By Sylvester's law of inertia `A` is positive semidefinite
-    /// exactly when every block is, so any block with a negative eigenvalue gives
-    /// NaN (as the log of a negative pivot does) even when an even count of them
-    /// would make `det A` positive; a zero eigenvalue gives `−∞`.
-    pub fn logdet(&self) -> f64 {
-        let n = self.l.nrows();
-        let mut total = 0.0_f64;
-        let mut k = 0;
-        while k < n {
-            let a = self.b_diag[k];
-            if k + 1 < n && self.b_subdiag[k] != 0.0 {
-                let c = self.b_subdiag[k];
-                let d = self.b_diag[k + 1];
-                let det = a * d - c * c;
-                // A symmetric 2×2 block has both eigenvalues negative exactly
-                // when its determinant is nonnegative and its trace negative.
-                if det >= 0.0 && a + d < 0.0 {
-                    return f64::NAN;
-                }
-                total += det.ln();
-                k += 2;
-            } else {
-                total += a.ln();
-                k += 1;
-            }
-        }
-        total
+    /// The max-norm backward-error band of a solve by this factor of a matrix with max entry
+    /// `matrix_max_abs`, at the factor's own measured `‖ |L||B||Lᵀ| ‖_max` and pivot-block
+    /// constant (#4038).
+    pub fn solve_backward_band(&self, matrix_max_abs: f64) -> f64 {
+        crate::roundoff::symmetric_factor_solve_backward_band(
+            self.nrows(),
+            self.pivot_block_roundings(),
+            self.factor_product_bound(),
+            matrix_max_abs,
+        )
     }
 
     /// Overwrite `rhs` with `A⁻¹ rhs`.
@@ -886,6 +866,22 @@ impl FaerLblt {
         self.solve_in_place(out.as_mut());
         out
     }
+}
+
+/// Factor a symmetric matrix whose eigenvalues may have either sign, from its lower triangle.
+///
+/// It solves `A x = b` for every nonsingular `A` and says nothing about definiteness. Where the
+/// answer needs a positive definite `A`, as a minimum's Newton step does, take
+/// [`FaerCholesky::cholesky`], which refuses any other.
+pub fn factorize_signed_symmetric<S: Data<Elem = f64>>(
+    matrix: &ArrayBase<S, Ix2>,
+) -> Result<FaerLblt, FaerLinalgError> {
+    if matrix.nrows() != matrix.ncols() || matrix.iter().any(|value| !value.is_finite()) {
+        return Err(FaerLinalgError::FactorizationFailed {
+            context: "Bunch-Kaufman of a matrix that is not square or not finite",
+        });
+    }
+    Ok(FaerLblt::new(FaerArrayView::new(matrix).as_ref(), Side::Lower))
 }
 
 /// `⌊log₂ |x|⌋` of a finite nonzero `x`, subnormals included.
@@ -1311,11 +1307,6 @@ pub fn shortest_least_squares(
     Ok(ShortestLeastSquares { solution, range, factor, order: qr.forward, unseen, reach })
 }
 
-pub enum FaerSymmetricFactor {
-    Llt(FaerLlt<f64>),
-    Lblt(FaerLblt),
-}
-
 #[inline]
 pub fn cholesky_factor_logdet(factor: MatRef<'_, f64>) -> f64 {
     2.0 * diagonal_log_sum(factor.diagonal())
@@ -1328,111 +1319,6 @@ fn diagonal_log_sum(diagonal: DiagRef<'_, f64>) -> f64 {
         .iter()
         .map(|&x| x.ln())
         .sum::<f64>()
-}
-
-impl FaerSymmetricFactor {
-    /// Returns the dimension of the factorized square matrix.
-    #[inline]
-    pub fn n(&self) -> usize {
-        match self {
-            FaerSymmetricFactor::Llt(f) => f.nrows(),
-            FaerSymmetricFactor::Lblt(f) => f.nrows(),
-        }
-    }
-
-    #[inline]
-    pub fn solve(&self, rhs: MatRef<'_, f64>) -> Mat<f64> {
-        match self {
-            FaerSymmetricFactor::Llt(f) => f.solve(rhs),
-            FaerSymmetricFactor::Lblt(f) => f.solve(rhs),
-        }
-    }
-
-    #[inline]
-    pub fn solve_in_place(&self, rhs: MatMut<'_, f64>) {
-        match self {
-            FaerSymmetricFactor::Llt(f) => f.solve_in_place(rhs),
-            FaerSymmetricFactor::Lblt(f) => f.solve_in_place(rhs),
-        }
-    }
-
-    /// The max-norm backward-error band of a solve by this factor of a matrix
-    /// with max entry `matrix_max_abs` (#4038): the Cholesky band, which needs no
-    /// growth factor, or the indefinite band at this factor's own measured
-    /// `‖ |L||B||Lᵀ| ‖_max` and pivot-block constant.
-    pub fn solve_backward_band(&self, matrix_max_abs: f64) -> f64 {
-        match self {
-            FaerSymmetricFactor::Llt(f) => {
-                crate::roundoff::cholesky_solve_backward_band(f.nrows())
-            }
-            FaerSymmetricFactor::Lblt(f) => crate::roundoff::symmetric_factor_solve_backward_band(
-                f.nrows(),
-                f.pivot_block_roundings(),
-                f.factor_product_bound(),
-                matrix_max_abs,
-            ),
-        }
-    }
-}
-
-impl crate::matrix::FactorizedSystem for FaerSymmetricFactor {
-    fn solve(&self, rhs: &Array1<f64>) -> Result<Array1<f64>, String> {
-        let mut out = rhs.clone();
-        let mut out_mat = array1_to_col_matmut(&mut out);
-        self.solve_in_place(out_mat.as_mut());
-        if !out.iter().all(|v| v.is_finite()) {
-            return Err("symmetric factor solve produced non-finite values".to_string());
-        }
-        Ok(out)
-    }
-
-    fn solvemulti(&self, rhs: &Array2<f64>) -> Result<Array2<f64>, String> {
-        let mut out = Array2::<f64>::zeros(rhs.raw_dim());
-        for j in 0..rhs.ncols() {
-            for i in 0..rhs.nrows() {
-                out[[i, j]] = rhs[[i, j]];
-            }
-        }
-        let mut out_mat = array2_to_matmut(&mut out);
-        self.solve_in_place(out_mat.as_mut());
-        if !out.iter().all(|v| v.is_finite()) {
-            return Err("symmetric factor multi-solve produced non-finite values".to_string());
-        }
-        Ok(out)
-    }
-
-    fn logdet(&self) -> f64 {
-        match self {
-            FaerSymmetricFactor::Llt(f) => cholesky_factor_logdet(f.lower()),
-            FaerSymmetricFactor::Lblt(f) => f.logdet(),
-        }
-    }
-}
-
-/// Factorize a symmetric system: Cholesky when the matrix is positive definite
-/// to working precision, Bunch–Kaufman `P A Pᵀ = L B Lᵀ` otherwise.
-///
-/// There is no unpivoted `L D Lᵀ` rung between the two (#3519). Once Cholesky
-/// has refused, the matrix is indefinite or not positive definite to working
-/// precision, and unpivoted `L D Lᵀ` has unbounded element growth there: it
-/// accepts any nonzero leading pivot, however tiny, and returns a solve that is
-/// not backward stable (on `[[1e-17, 1], [1, 1]]`, `cond₂ ≈ 2.6`, it returns
-/// `x₁ = 0` for the exact `x₁ ≈ 1`). Bunch–Kaufman's pivoting bounds the growth,
-/// so it is the backward-stable factorization for exactly this class of input.
-#[inline]
-pub fn factorize_symmetricwith_fallback(
-    matrix: MatRef<'_, f64>,
-    side: Side,
-) -> Result<FaerSymmetricFactor, FaerLinalgError> {
-    if let Ok(llt) = FaerLlt::new(matrix, side) {
-        return Ok(FaerSymmetricFactor::Llt(llt));
-    }
-    let lblt = catch_unwind(AssertUnwindSafe(|| FaerLblt::new(matrix, side))).map_err(|_| {
-        FaerLinalgError::FactorizationFailed {
-            context: "Bunch-Kaufman LBLT of a symmetric matrix Cholesky refused",
-        }
-    })?;
-    Ok(FaerSymmetricFactor::Lblt(lblt))
 }
 
 #[inline]

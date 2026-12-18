@@ -226,7 +226,8 @@ pub fn invert_identified_rho_hessian(
     let deflated = crate::penalty_invariance::deflated_directions(n, &not_deflated);
 
     let mut block = judged.t().dot(hessian_rho).dot(&judged);
-    let symmetrization_defect = gam_linalg::matrix::symmetrization_defect_2norm(&block);
+    let symmetrization_defect = gam_linalg::matrix::symmetrization_defect_2norm(&block)
+        .map_err(|error| format!("symmetrization defect of the rho Hessian: {error}"))?;
     gam_linalg::matrix::symmetrize_in_place(&mut block);
     let (curvatures, vectors) = if block.is_empty() {
         (Array1::zeros(0), Array2::zeros((0, 0)))
@@ -244,23 +245,16 @@ pub fn invert_identified_rho_hessian(
         MeasuredHessianError::new("symmetrization defect |(H - H')/2|_2", symmetrization_defect),
     ];
     errors.extend_from_slice(measured_error);
-    errors.extend(
-        deflated
-            .as_ref()
-            .and_then(|directions| {
-                crate::penalty_invariance::invariance_residual_2norm(
-                    hessian_rho,
-                    outer_gradient,
-                    directions,
-                )
-            })
-            .map(|value| {
-                MeasuredHessianError::new(
-                    "penalty-map invariance residual |T'(H - diag(g))T|_2",
-                    value,
-                )
-            }),
-    );
+    if let Some(directions) = deflated.as_ref().filter(|_| !outer_gradient.is_empty()) {
+        errors.push(MeasuredHessianError::new(
+            "penalty-map invariance residual |T'(H - diag(g))T|_2",
+            crate::penalty_invariance::invariance_residual_2norm(
+                hessian_rho,
+                outer_gradient,
+                directions,
+            )?,
+        ));
+    }
     let resolution = CurvatureResolution::analytic_weyl_from_components(&errors)
         .map_err(|error| error.to_string())?;
 
