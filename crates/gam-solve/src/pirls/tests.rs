@@ -1203,7 +1203,7 @@ fn a_maximum_on_the_edge_of_the_link_is_an_error() {
     let config = config(canonical(ResponseFamily::Poisson, &standard(StandardLink::Identity)), 200);
     let none = [penalty(array![[0.0, 0.0]])];
     let error = fit(&DesignMatrix::from(x), &y, &config, &none, &array![0.0], None)
-        .map(|(result, _)| result.status)
+        .map(|result| result.status)
         .expect_err("no interior maximum");
     assert!(
         matches!(error, EstimationError::LinkFeasibilityBoundaryOptimum { link: "identity", .. }),
