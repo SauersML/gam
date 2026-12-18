@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **A term's curve is given where its band can't be.** With very few events the data can say too little for the
+  mean of the posterior, which a band lies around. `partial_dependence()`, `plot_terms()`,
+  `difference_smooth()` and `gam partial-effect` then give the curve alone. The standard errors and the bands
+  are `NaN`, empty in a CSV file and `null` in JSON. A warning and `PartialEffect.band_missing` give the reason.
 - **A Duchon smooth no longer shrinks its own plane.** Its bending penalty also charged the slopes of the plane,
   with 1.5e-8 of the curvature's size. That is nothing in most fits. Where the smoothing is very strong, as for
   data that lie on a plane, it pulled the plane towards a constant. The criterion left it out and its slope in the

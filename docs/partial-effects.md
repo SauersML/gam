@@ -38,6 +38,9 @@ print(dict(zip(school.labels(), school.fit)))
   band covers the whole curve at once; use it to ask whether the curve is flat. Under a
   curved link the curve need not run through the middle of its band: the band is that of the
   posterior, as in [`predict`](predictions.md#the-design-matrix).
+- **No band.** With very few events the data can say too little for a posterior mean, and
+  `predict` refuses. The curve needs none and is still given. Its standard errors and bands
+  are `NaN` (empty fields in a CSV file), and a warning gives the reason.
 - **Scale.** The curve is the term's part of the linear predictor, centred around
   zero. For a logit or log link it is on that scale. For effects on the response,
   compare predictions instead.

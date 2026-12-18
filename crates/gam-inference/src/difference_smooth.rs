@@ -50,15 +50,23 @@ pub struct DifferenceSmoothRow {
     pub covariance_corrected: bool,
 }
 
+/// The differences between groups, and why their rows have no band if they don't: `se`, `lower`,
+/// `upper` and `critical` are `NaN` then.
+#[derive(Clone, Debug, Serialize)]
+pub struct DifferenceSmooth {
+    pub rows: Vec<DifferenceSmoothRow>,
+    pub band_missing: Option<String>,
+}
+
 pub struct DifferenceSmoothInputs<'a> {
     pub schema: &'a DataSchema,
     pub training_feature_ranges: &'a [(f64, f64)],
     pub termspec: &'a TermCollectionSpec,
     /// The coefficients of the curves that are compared.
     pub beta: ArrayView1<'a, f64>,
-    /// The centre and the covariance of their posterior, which the bands are of.
-    pub center: ArrayView1<'a, f64>,
-    pub covariance: ArrayView2<'a, f64>,
+    /// The centre and the covariance of their posterior, which the bands are of. Without it no row
+    /// has a band.
+    pub posterior: Option<(ArrayView1<'a, f64>, ArrayView2<'a, f64>)>,
     pub covariance_source: InferenceCovarianceMode,
     /// Law of the standardized band pivot, from [`IntervalReference::of_fit`]:
     /// Student-t on `n − edf` when `covariance` carries an estimated
@@ -238,13 +246,16 @@ pub fn difference_smooth_report(
             zero_ranges(&mut contrast, &group_ranges)?;
         }
         let difference = contrast.dot(&inputs.beta);
-        let report = effects::effect_report(
-            inputs.center,
-            inputs.covariance,
-            contrast.view(),
-            band_options,
-            inputs.reference,
-        )?;
+        let report = match inputs.posterior {
+            Some((center, covariance)) => effects::effect_report(
+                center,
+                covariance,
+                contrast.view(),
+                band_options,
+                inputs.reference,
+            )?,
+            None => effects::EffectReport::missing(grid.len()),
+        };
         for (index, &x) in grid.iter().enumerate() {
             output.push(DifferenceSmoothRow {
                 view_value: BTreeMap::from([(request.view.clone(), x)]),
@@ -411,8 +422,7 @@ mod tests {
                 training_feature_ranges: ranges,
                 termspec: spec,
                 beta: beta.view(),
-                center: center.view(),
-                covariance: covariance.view(),
+                posterior: Some((center.view(), covariance.view())),
                 covariance_source: InferenceCovarianceMode::Conditional,
                 reference: IntervalReference::Normal,
             },
