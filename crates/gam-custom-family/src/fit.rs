@@ -1,7 +1,5 @@
-//! The public fit entry points (`fit_custom_family`,
-//! `fit_custom_family_with_rho_prior`, fixed-lambda variants), result assembly +
-//! output-channel wiring, the raw-coordinate lift, and the effective-df-floor
-//! rho-bound machinery.
+//! The way into a fit: with strengths the search selects, with given ones, or from a mode that is
+//! solved already.
 
 use super::*;
 use std::borrow::Cow;
