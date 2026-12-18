@@ -2799,16 +2799,9 @@ impl WorkingModelSurvival {
         let score_operand_norm = array1_l2_norm(&interval_score) + array1_l2_norm(&event_score);
 
         let (penalty_energy, penaltygrad) = self.penalty_energy_and_gradient(beta);
-        // The WorkingState contract (`gam_solve::pirls::WorkingState`) defines
-        // `penalty_term` as the FULL quadratic form βᵀSβ: the shared LM objective
-        // is `½(deviance + penalty_term)` (reweight.rs), so the penalty ENERGY is
-        // `½·penalty_term`. `penalty_energy_and_gradient` returns the energy, so
-        // the full quadratic is twice it. Storing the energy directly here (as this
-        // path historically did) made the LM's accept/reject objective read
-        // `½·deviance + ¼βᵀSβ` — under-penalized by 2× against the `Sβ` step gradient
-        // in `gradient` below — desyncing objective and step into a non-convergent
-        // Levenberg–Marquardt crawl at large λ (#2301 defect B). Downstream survival
-        // consumers that want the energy read `½·penalty_term`.
+        // `WorkingState::penalty_term` is the full `βᵀSβ`, twice the energy: the solver's
+        // objective is `½(deviance + penalty_term)`, and it must be the one whose gradient
+        // is below (#2301).
         let penalty_quadratic_form = 2.0 * penalty_energy;
         let penaltygrad_norm = array1_l2_norm(&penaltygrad);
 
@@ -3133,16 +3126,119 @@ impl WorkingModelSurvival {
         Ok(symmetric)
     }
 
-    /// Build an [`InnerSolution`](gam_solve::estimate::reml::reml_outer_engine::InnerSolution) from
-    /// the survival working state, suitable for the unified REML/LAML evaluator.
+    /// Refuses `beta` unless it is a mode of the penalized likelihood on the
+    /// monotonicity face, to the digits the arithmetic has.
     ///
-    /// Evaluate the survival outer objective and gradient via the unified REML/LAML
-    /// evaluator, using the canonical assembly module.
-    /// Returns `(cost, ∂cost/∂ρ, ∂²cost/∂ρ², resolution)`, where the resolution
-    /// is the criterion's round-off band — machine precision times the sum of
-    /// the magnitudes of its four additive terms (#2812). The ρ-Hessian is the
-    /// evaluator's analytic one when `mode` requests it, assembled from the
-    /// provider's second-order drift (#2912).
+    /// The Laplace envelope is defined at the inner mode alone. A one-step Newton
+    /// correction for the residual is no substitute: the likelihood's Hessian moves
+    /// with β, so the correction's own ρ-derivative needs higher orders than the
+    /// provider has, and value and gradient would be of different functions (#2491).
+    ///
+    /// The test accepts what the inner solver certifies, by the solver's own rules:
+    /// a stricter one would refuse, fatally, a mode the solver was right to return.
+    /// - The projected gradient is small against its natural scale.
+    /// - It is inside its own rounding band (#2668, #2812).
+    /// - The exact Newton decrement `gᵀH⁻¹g` on the face is inside the objective's
+    ///   rounding band. At a large λ the Hessian is stiff, and a residual the
+    ///   objective cannot act on stays above every gradient band (#2705). The
+    ///   decrement is also what the envelope depends on: the value's error is
+    ///   `½·gᵀH⁻¹g`, and the error `gᵀH⁻¹(λ_k S_k β)` of a ρ-gradient is at most
+    ///   `√(gᵀH⁻¹g)·√((λ_k S_k β)ᵀH⁻¹(λ_k S_k β))`, by Cauchy–Schwarz.
+    fn certify_inner_mode(
+        &self,
+        beta: &Array1<f64>,
+        state: &WorkingState,
+        active_penalty_blocks: &[&PenaltyBlock],
+        monotonicity: Option<&LinearInequalityConstraints>,
+    ) -> Result<(), EstimationError> {
+        // A binding constraint contributes `Aᵀλ` to the gradient, which is no residual.
+        let projected_norm = match monotonicity {
+            Some(constraints) => array1_l2_norm(
+                &projected_linear_constraint_stationarity_vector(
+                    &state.gradient,
+                    beta,
+                    &ConstraintSet::Dense(constraints.clone()),
+                )
+                .ok_or_else(|| {
+                    EstimationError::InvalidInput(
+                        "survival LAML could not project the monotonicity KKT residual".to_string(),
+                    )
+                })?,
+            ),
+            None => array1_l2_norm(&state.gradient),
+        };
+        let rounding_band = Self::residual_rounding_band(beta, state, active_penalty_blocks);
+        let decrement = gam_solve::pirls::exact_newton_decrement_evidence(
+            state,
+            beta,
+            monotonicity,
+            PirlsWorkingModel::objective_hessian_matrix_correction(self),
+            PirlsWorkingModel::penalized_deviance_scale(self)?,
+        );
+        if projected_norm.is_finite()
+            && (state.certifies_kkt(projected_norm, SURVIVAL_LAML_STATIONARITY_RELATIVE_TOL)
+                || projected_norm <= rounding_band
+                || decrement.certifies())
+        {
+            return Ok(());
+        }
+        let decrement_note = match decrement.decrement_sq {
+            Some(decrement_sq) => format!("{decrement_sq:.3e}"),
+            None => "unavailable (the face curvature did not factorize)".to_string(),
+        };
+        Err(EstimationError::TrialPointRefused {
+            reason: format!(
+                "survival LAML requires a stationary inner mode: projected KKT residual \
+                 {projected_norm:.3e} (relative {:.3e}) is not certified by the inner \
+                 solver's convergence test at tolerance \
+                 {SURVIVAL_LAML_STATIONARITY_RELATIVE_TOL:.3e}, sits above the \
+                 residual's own rounding band {rounding_band:.3e}, and its exact \
+                 Newton decrement gᵀH⁻¹g = {decrement_note} is above the objective's \
+                 rounding threshold {:.3e}; a one-step residual surrogate is not a \
+                 differentiable substitute for the Laplace mode",
+                state.relative_gradient_norm(projected_norm),
+                decrement.threshold,
+            ),
+        })
+    }
+
+    /// The rounding band of the penalized gradient at a mode: the penalty gradient
+    /// `Σ_k λ_k S_k β_k`, which there equals the data score, accumulated over the
+    /// rows, and each block's `|λ_k S_k|·|β_k|` over its `p_k + 1` products.
+    fn residual_rounding_band(
+        beta: &Array1<f64>,
+        state: &WorkingState,
+        active_penalty_blocks: &[&PenaltyBlock],
+    ) -> f64 {
+        let mut penalty_gradient_inf = 0.0_f64;
+        let mut penalty_band = 0.0_f64;
+        for block in active_penalty_blocks {
+            let p_k = block.range.len();
+            if p_k == 0 || block.matrix.nrows() != p_k || block.matrix.ncols() != p_k {
+                continue;
+            }
+            let growth = gam_linalg::roundoff::accumulation_growth(p_k + 1);
+            for j in 0..p_k {
+                let mut signed = 0.0_f64;
+                let mut magnitude = 0.0_f64;
+                for l in 0..p_k {
+                    let product = block.lambda * block.matrix[[j, l]] * beta[block.range.start + l];
+                    signed += product;
+                    magnitude += product.abs();
+                }
+                penalty_gradient_inf = penalty_gradient_inf.max(signed.abs());
+                penalty_band = penalty_band.max(growth * magnitude);
+            }
+        }
+        gam_linalg::roundoff::accumulation_growth(state.eta.len().max(1)) * penalty_gradient_inf
+            + penalty_band
+    }
+
+    /// The survival LAML objective at `rho` and its inner mode `beta`, from the
+    /// unified REML/LAML evaluator: `(cost, ∂cost/∂ρ, ∂²cost/∂ρ², resolution)`.
+    /// The resolution is the criterion's round-off band, machine precision times the
+    /// sum of the magnitudes of its additive terms (#2812). The ρ-Hessian is there
+    /// when `mode` requests it.
     ///
     /// A model with its total rise held (#4593) is priced on the monotonicity
     /// cone, by the constrained Laplace term (#2765): along the line of rises the
@@ -3184,150 +3280,23 @@ impl WorkingModelSurvival {
         }
         let k_count = active_penalty_blocks.len();
 
-        // The Laplace/LAML envelope is defined at a stationary inner mode.
-        // Certify that primary precondition before constructing penalty roots,
-        // reparameterizing, or factorizing the observed Hessian. An arbitrary
-        // off-mode point can also be indefinite, but it is not yet a candidate
-        // Laplace mode; reporting or computing the secondary spectral condition
-        // first both obscures the root refusal and wastes the expensive setup. A
-        // one-step Newton residual surrogate is not an interchangeable
-        // criterion when the likelihood Hessian moves with beta: its scalar
-        // moving-Hessian response requires higher-order rho derivatives that
-        // the survival provider does not emit. Attaching that partial surrogate
-        // made the value and gradient different functions at rho=4 (#2491).
-        //
-        // Certify the active-set-projected KKT condition in the RAW frame. A
-        // binding monotonicity constraint contributes r = A^T lambda and must
-        // be projected out before the stationarity decision. Once certified,
-        // the exact envelope has no residual term; the transformed assembly
-        // therefore carries kkt_residual=None deliberately.
-        let projected_norm = {
-            let raw = state.gradient.clone();
-            let projected = match self.monotonicity_linear_constraints() {
-                Some(constraints) => {
-                    let constraints = ConstraintSet::Dense(constraints);
-                    projected_linear_constraint_stationarity_vector(&raw, beta, &constraints)
-                        .ok_or_else(|| {
-                            EstimationError::InvalidInput(
-                                "survival LAML could not project the monotonicity KKT residual"
-                                    .to_string(),
-                            )
-                        })?
-                }
-                None => raw,
-            };
-            array1_l2_norm(&projected)
-        };
-        // Accept exactly what the inner solver certified. `certifies_kkt` is the
-        // producer's own convergence predicate on the dimensionless residual
-        // `‖g‖/‖g‖_scale`. Re-deriving a different bound here would make this
-        // gate disagree with the contract PIRLS was run under, so a mode the
-        // solver certified would be refused here, fatally. Same tolerance,
-        // same rule, one owner.
-        // The residual's own rounding band: the penalty gradient `Σ_k λ_k S_k β_k`
-        // accumulated over n rows (it equals the data score at the mode, up to
-        // the residual) plus each block's `|λ_k S_k|·|β_k|` over its `p_k + 1`
-        // products. A residual inside it is stationary to the digits the
-        // arithmetic has; asking for `1e-8` relative below that asks the inner
-        // solve for digits it cannot produce (#2668, #2812), and the inner's
-        // own certificate — a Newton decrement under the objective's rounding
-        // band — is exactly what says so.
-        let residual_rounding_band = {
-            let mut penalty_gradient_inf = 0.0_f64;
-            let mut penalty_band = 0.0_f64;
-            for block in &active_penalty_blocks {
-                let p_k = block.range.len();
-                if p_k == 0 || block.matrix.nrows() != p_k || block.matrix.ncols() != p_k {
-                    continue;
-                }
-                let growth = gam_linalg::roundoff::accumulation_growth(p_k + 1);
-                for j in 0..p_k {
-                    let mut signed = 0.0_f64;
-                    let mut magnitude = 0.0_f64;
-                    for l in 0..p_k {
-                        let product =
-                            block.lambda * block.matrix[[j, l]] * beta[block.range.start + l];
-                        signed += product;
-                        magnitude += product.abs();
-                    }
-                    penalty_gradient_inf = penalty_gradient_inf.max(signed.abs());
-                    penalty_band = penalty_band.max(growth * magnitude);
-                }
-            }
-            let data_band = gam_linalg::roundoff::accumulation_growth(state.eta.len().max(1))
-                * penalty_gradient_inf;
-            data_band + penalty_band
-        };
-        // The inner certificate's other half. P-IRLS mints `Converged` under strict
-        // KKT OR an exact Newton decrement inside the objective's rounding band,
-        // and this gate re-checked only the gradient half. On a smoothing block
-        // railed at a large λ the penalized Hessian is stiff, so a residual the
-        // objective cannot act on stays above every gradient band. Measured on
-        // the #2705 fixture: ‖Pg‖ = 2.267e-6 (relative 8.061e-8 against 1e-8,
-        // band 1.747e-7) with gᵀH⁻¹g = 1.536e-13 against a threshold of
-        // 1.730e-10. The solve certified the mode, this gate refused it, and the
-        // whole fit was refused with it.
-        //
-        // The decrement is also what the envelope depends on. The Laplace mode's
-        // value error is ½·gᵀH⁻¹g, and each ρ-gradient error gᵀH⁻¹(λ_k S_k β) is
-        // at most √(gᵀH⁻¹g)·√((λ_k S_k β)ᵀH⁻¹(λ_k S_k β)), by Cauchy–Schwarz in the
-        // H⁻¹ inner product. Both are first order in the decrement, not in ‖g‖.
-        // The system and curvature are the ones the solve ran under: the
-        // monotonicity rows the projection above uses, and the model's own
-        // curvature correction and deviance scale.
+        // Before any factorization: a point off the mode may be indefinite too, and that
+        // refusal would hide this one.
         let monotonicity_constraints = self.monotonicity_linear_constraints();
-        let decrement = gam_solve::pirls::exact_newton_decrement_evidence(
-            state,
+        self.certify_inner_mode(
             beta,
+            state,
+            &active_penalty_blocks,
             monotonicity_constraints.as_ref(),
-            PirlsWorkingModel::objective_hessian_matrix_correction(self),
-            PirlsWorkingModel::penalized_deviance_scale(self)?,
-        );
-        let stationary_to_resolution = projected_norm.is_finite()
-            && (state.certifies_kkt(projected_norm, SURVIVAL_LAML_STATIONARITY_RELATIVE_TOL)
-                || projected_norm <= residual_rounding_band
-                || decrement.certifies());
-        if !stationary_to_resolution {
-            let decrement_note = match decrement.decrement_sq {
-                Some(decrement_sq) => format!("{decrement_sq:.3e}"),
-                None => "unavailable (the face curvature did not factorize)".to_string(),
-            };
-            return Err(EstimationError::TrialPointRefused {
-                reason: format!(
-                    "survival LAML requires a stationary inner mode: projected KKT residual \
-                     {projected_norm:.3e} (relative {:.3e}) is not certified by the inner \
-                     solver's convergence test at tolerance \
-                     {SURVIVAL_LAML_STATIONARITY_RELATIVE_TOL:.3e}, sits above the \
-                     residual's own rounding band {residual_rounding_band:.3e}, and its exact \
-                     Newton decrement gᵀH⁻¹g = {decrement_note} is above the objective's \
-                     rounding threshold {:.3e}; a one-step residual surrogate is not a \
-                     differentiable substitute for the Laplace mode",
-                    state.relative_gradient_norm(projected_norm),
-                    decrement.threshold,
-                ),
-            });
-        }
+        )?;
 
-        // λ_k = e^{ρ_k}, in active-block (== ρ) order. Shared by the joint
-        // normalizer and the Wood reparameterization below.
+        // In the order of the active blocks, which is that of ρ, as everything below.
         let lambdas: Vec<f64> = rho.iter().map(|&r| r.exp()).collect();
 
-        // --- Raw penalized Hessian + its LAML logdet mode -------------------
-        // Survival LAML is a Laplace approximation at the fitted inner mode.
-        // Its observed penalized Hessian must therefore be positive definite on
-        // the fitted coefficient space. Delayed entry can make trial Hessians
-        // indefinite; such a trial is not a Laplace mode and is refused instead
-        // of being converted into a positive-subspace pseudo-objective. The
-        // exact positive spectrum is also the full IFT system for beta_rho, so
-        // value, trace, and mode response now use one Hessian (#2491).
         let h_dense = state.hessian.to_dense();
 
-        // --- Raw per-block penalties, embedded p×p, in ρ order --------------
-        // Feeds the joint pseudo-logdet `log|Σ_k λ_k S_k|₊` (frame-invariant,
-        // computed INSIDE the reparam helper from these raw blocks — #2331 R7:
-        // value/det1/det2 from a single W-factor eigendecomposition, not a
-        // per-block sum; blocks may overlap in coefficient range, so the joint
-        // normalizer is the real objective, #2331 Finding 3a).
+        // The joint normalizer `log|Σ_k λ_k S_k|₊` is taken of the blocks together, because
+        // their coefficient ranges may overlap (#2331).
         let s_k_embedded: Vec<Array2<f64>> = active_penalty_blocks
             .iter()
             .map(|b| {
@@ -3338,25 +3307,9 @@ impl WorkingModelSurvival {
             })
             .collect();
 
-        // --- Wood (2011) stable reparameterization at the outer LAML seam ---
-        // (#2331 Inc 2). Build the orthogonal Q_s from the SAME active penalty
-        // set, in ρ order, so `canonical_transformed[k] ↔ ρ[k]`.
-        //
-        // λ-DEPENDENCE / recompute policy:
-        //   * `canonical_penalties` and `reparam_invariant` (the subspace split /
-        //     q_pen|q_null basis `qs_base`) depend ONLY on the penalty block
-        //     matrices+ranges — λ-INDEPENDENT, fixed across the whole outer loop
-        //     (a future WorkingModelSurvival cache can memoize them; see the cost
-        //     note in the Inc-2 handoff).
-        //   * `stable_reparameterization` embeds λ = e^{ρ} into
-        //     `e_transformed` / `canonical_transformed`, so it MUST be recomputed
-        //     at every outer iterate. This is the only λ-dependent piece here.
-        //
-        // canonicalize_penalty_spec drops a block only when it is numerically
-        // rank-0; a λ>0 survival penalty (I-spline 2nd-difference, incl. the
-        // rank-deficient nullspace ones) is rank>0, so no active block drops. A
-        // drop would desync the transformed penalty coordinates from ρ, so we
-        // assert the count is preserved rather than let it slip silently.
+        // Wood's (2011) stable reparameterization, an orthogonal `Q_s` from the same
+        // penalties (#2331). Only a block of numerical rank zero is dropped from it; the
+        // penalty coordinates would then no longer line up with ρ, which is refused below.
         let penalty_specs: Vec<PenaltySpec> = active_penalty_blocks
             .iter()
             .map(|b| PenaltySpec::Block {
@@ -3394,11 +3347,8 @@ impl WorkingModelSurvival {
         )
         .map_err(|e| EstimationError::InvalidInput(e.to_string()))?;
 
-        // --- Conjugate the raw inner solution into the Q_s frame ------------
-        // H′ = Q_sᵀ H Q_s, β̂′ = Q_sᵀ β̂, the joint logdet triple (value/det1/det2),
-        // and the SurvivalDerivProvider conjugated into the transformed frame.
-        // The provider is built on the RAW β̂ (it evaluates raw-frame family
-        // curvature); the helper wraps it so every consumed trace is invariant.
+        // The inner solution in the frame of `Q_s`. The derivative provider works at the raw
+        // `β̂`, and the helper conjugates what it returns.
         let provider = SurvivalDerivProvider::new(self.clone(), beta.clone());
         let ctx = RawInnerReparamContext {
             hessian: &h_dense,
@@ -3413,14 +3363,10 @@ impl WorkingModelSurvival {
         )
         .map_err(EstimationError::InvalidInput)?;
 
-        // The inner P-IRLS minimizes on the monotonicity face, so the mode moves
-        // only along that face as rho changes. The mode response the LAML
-        // gradient differentiates through must be restricted to the same face
-        // (`try_tangent_projected_evaluate`), or the gradient is not the derivative
-        // of the value whenever a time coefficient binds. The binding rows are
-        // the ones carrying a positive multiplier at this mode, the rule the
-        // inner certificate's exact decrement above already uses, mapped into
-        // the Qs frame as `A·Qs`.
+        // The mode moves only along the monotonicity face as ρ changes, so the gradient
+        // differentiates along the same face, or it is not the derivative of the value where
+        // a time coefficient binds. The binding rows are those with a positive multiplier, as
+        // in the inner solver's certificate, in the frame of `Q_s`.
         let active_constraints = match monotonicity_constraints.as_ref() {
             Some(inequalities) => {
                 let rows = gam_solve::active_set::binding_constraint_rows(
@@ -3463,25 +3409,10 @@ impl WorkingModelSurvival {
             PseudoLogdetMode::PositiveDefinite
         };
 
-        // Hessian operator on the transformed H′. Orthogonal similarity
-        // preserves strict positive definiteness and the exact spectrum.
-        // An indefinite inner Hessian here is a property of THIS rho, not of the
-        // problem: `H_pen = H + S(lambda)`, so a neighbouring lambda adds PSD
-        // curvature on a penalized offending direction and the same design
-        // evaluates fine. `InvalidInput` is classified FATAL by `is_trial_point_infeasible`,
-        // so raising it aborted the entire fit at the first indefinite trial
-        // instead of letting the outer lambda-search mark the point infeasible
-        // and step away -- on a 6-row delayed-entry design that is the whole
-        // difference between a fit and
-        //
-        //   positive-definite Hessian required for Laplace evaluation:
-        //   eigenvalue 0 is -1.034960e-2
-        //
-        // The sibling refusal 130 lines above already draws this distinction for
-        // exactly the same reason (#2531); this call site was left behind. The
-        // positive-definiteness REQUIREMENT is unchanged -- a saddle is still not
-        // a Laplace mode and is still refused. Only the blast radius of the
-        // refusal is corrected.
+        // Late entry can make the Hessian indefinite at a trial ρ. That is no Laplace mode and is
+        // refused, never priced on its positive part (#2491). It is a property of this ρ, not
+        // of the problem: another λ adds curvature. So the search is told to step away, where
+        // `InvalidInput` would end the fit (#2531).
         let hop = DenseSpectralOperator::from_symmetric_with_mode(
             &reparam_inner.hessian_transformed,
             hessian_logdet_mode,
@@ -3497,28 +3428,17 @@ impl WorkingModelSurvival {
         .with_cholesky_logdet(&reparam_inner.hessian_transformed);
         let logdet_forward_error = hop.logdet_forward_error();
 
-        // Penalty coordinates: the per-block TRANSFORMED roots (Q_s frame), the
-        // single source of truth for penalty roots there. One coordinate per ρ
-        // block, in order (canonical_transformed is built root-by-root from the
-        // input penalties, so its order matches ρ). This is exactly the standard
-        // lane's `reparam_result.canonical_transformed → to_penalty_coordinate`
-        // path (gam-solve reml/objective.rs build_penalty_coords).
         let penalty_coords = reparam
             .canonical_transformed
             .iter()
             .map(|cp| cp.to_penalty_coordinate())
             .collect::<Vec<_>>();
 
-        // `penalty_term` is the full quadratic βᵀSβ (WorkingState contract),
-        // which IS the unified evaluator's `penalty_quadratic` (#2301 defect B).
-        // It is a scalar and invariant under the orthogonal transform
-        // (β′ᵀS′β′ = βᵀSβ), so it carries over unchanged.
-        let penalty_quadratic = state.penalty_term;
-
         let mut result = InnerAssembly {
             cone_normalizer,
             log_likelihood: state.log_likelihood,
-            penalty_quadratic,
+            // The full `βᵀSβ` in both contracts, and the same in either frame (#2301).
+            penalty_quadratic: state.penalty_term,
             beta: reparam_inner.beta_transformed,
             n_observations: self.nrows(),
             hessian_op: std::sync::Arc::new(hop),
@@ -3544,6 +3464,7 @@ impl WorkingModelSurvival {
             rho_ext_pair_fn: None,
             fixed_drift_deriv: None,
             contracted_psi_second_order: None,
+            // The mode is certified above, so the envelope has no residual term.
             kkt_residual: None,
             active_constraints,
         }
@@ -3583,7 +3504,6 @@ impl WorkingModelSurvival {
             + 0.5 * logdet_forward_error.unwrap_or(f64::INFINITY);
         Ok((result.cost, gradient, result.hessian, resolution))
     }
-
 }
 
 /// [`WorkingModelSurvival::hessian_drift`] at the inner mode, for the unified
