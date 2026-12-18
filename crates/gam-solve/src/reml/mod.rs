@@ -5270,7 +5270,7 @@ pub(crate) enum LatchedPieceRule {
     /// A tensor Gauss–Hermite rule of these per-axis orders, with the paired-rule
     /// errors measured at admission: the certificate every later evaluation at those
     /// orders carries, since the paired error switches nothing once they are latched.
-    /// A one-axis piece whose target is truncated (a positive-domain link) is
+    /// A one-axis piece whose target is truncated (a positive-domain link) is always
     /// integrated here, by the truncated-normal transport of its Gauss–Hermite rule.
     GaussHermite {
         axis_orders: Vec<usize>,

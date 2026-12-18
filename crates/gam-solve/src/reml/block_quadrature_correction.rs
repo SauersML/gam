@@ -12,9 +12,11 @@
 //! Nothing here changed in the move - same `impl RemlState`, same visibility,
 //! so every call site is untouched.
 
-use super::block_quadrature::BlockQuadrature;
+use super::block_quadrature::{BlockQuadrature, hermite_axis_marginal_correction};
 use super::*;
-use gam_problem::laplace_sampler_contract::LaplaceMarginalCorrector;
+use gam_problem::laplace_sampler_contract::{
+    LaplaceMarginalCorrector, select_block_quadrature_orders,
+};
 use ndarray::ShapeBuilder;
 use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
 use std::collections::BTreeMap;
@@ -827,6 +829,7 @@ impl<'a> RemlState<'a> {
         let mut pieces: Vec<BlockPieceQuadrature> = Vec::with_capacity(m);
         let mut axis_orders: Vec<usize> = Vec::with_capacity(m);
         let mut piece_rules: Vec<LatchedPieceRule> = Vec::with_capacity(m);
+        let mut every_axis_open = true;
         let mut truncated_pieces: Vec<bool> = Vec::new();
         let mut composite_pieces: Vec<bool> = Vec::new();
         for k in 0..m {
@@ -842,18 +845,24 @@ impl<'a> RemlState<'a> {
                         stage: BlockQuadratureCorrectionStage::OrderSearchRefused(refusal),
                     }
                 };
-            // A piece is one axis, integrated by the composite Gauss–Kronrod rule, whose
-            // bisection resolves a wall no representable Gauss–Hermite order reaches.
-            // The partition is adapted once, at admission, and latched: every later ρ
-            // integrates on the same cells in the oriented standardized axis, so the
+            // A piece is one axis, integrated by the Gauss–Hermite rule of the lowest order
+            // that resolves it. Where that takes as many nodes as a cell of the composite
+            // Gauss–Kronrod rule, cells take over, whose bisection resolves a wall no
+            // representable Gauss–Hermite order reaches.
+            // The rule is chosen once, at admission, and latched: every later ρ
+            // integrates on the same nodes in the oriented standardized axis, so the
             // criterion is one rule's value and its channels are that rule's gradient.
-            // A truncated axis (a link defined on one side of zero) keeps the Gauss–Hermite rule,
-            // whose truncated-normal transport integrates exactly to the cut; the
-            // composite rule would meet the cut as infeasible nodes.
+            // A truncated axis (a link defined on one side of zero) takes no cells: its
+            // truncated-normal transport integrates exactly to the cut, which the
+            // composite rule would meet as infeasible nodes.
             let latched_piece = latched_quadrature.as_ref().map(|latch| &latch.pieces[k]);
-            let composite_axis = match latched_piece {
-                Some(rule) => matches!(rule, LatchedPieceRule::Composite { .. }),
-                None => piece_target.axis_truncation().is_none(),
+            let open_axis = piece_target.axis_truncation().is_none();
+            every_axis_open &= open_axis;
+            let hermite = if latched_piece.is_none() && open_axis {
+                hermite_axis_marginal_correction(corrector, piece_target, resolution_band)
+                    .map_err(|refusal| EstimationError::InvalidInput(refusal.to_string()))?
+            } else {
+                None
             };
             let (mut quadrature, piece_rule, composite_nodes) = match latched_piece {
                 Some(LatchedPieceRule::Composite { breakpoints }) => {
@@ -885,7 +894,7 @@ impl<'a> RemlState<'a> {
                     },
                     None,
                 ),
-                None if composite_axis => {
+                None if open_axis && hermite.is_none() => {
                     let adapted = corrector
                         .composite_axis_marginal_correction(piece_target, resolution_band)
                         .map_err(order_search_refused)?;
@@ -898,13 +907,13 @@ impl<'a> RemlState<'a> {
                     )
                 }
                 None => {
-                    let selected =
-                        gam_problem::laplace_sampler_contract::select_block_quadrature_orders(
-                            corrector,
-                            piece_target,
-                            resolution_band,
-                        )
-                        .map_err(order_search_refused)?;
+                    let selected = match hermite {
+                        Some(marginal) => marginal,
+                        None => {
+                            select_block_quadrature_orders(corrector, piece_target, resolution_band)
+                                .map_err(order_search_refused)?
+                        }
+                    };
                     let rule = LatchedPieceRule::GaussHermite {
                         axis_orders: selected.axis_orders.clone(),
                         certified_axis_errors: selected.axis_quadrature_errors.clone(),
@@ -944,12 +953,7 @@ impl<'a> RemlState<'a> {
         let coupled = match &latched_quadrature {
             Some(latch) => Arc::clone(&latch.coupled),
             // The derivatives at the mode do not see the end of a truncated axis.
-            None if piece_rules
-                .iter()
-                .any(|rule| matches!(rule, LatchedPieceRule::GaussHermite { .. })) =>
-            {
-                Arc::new(CoupledSets::all(m))
-            }
+            None if !every_axis_open => Arc::new(CoupledSets::all(m)),
             None => {
                 let inv_sqrt = target.block_lambdas.mapv(|lambda| lambda.sqrt().recip());
                 Arc::new(CoupledSets::of_rows(
