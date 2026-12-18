@@ -467,8 +467,6 @@ pub(crate) enum MovingLawError {
     NoArmWithinStandardError(Vec<MovingLawArmScore>),
     /// A location-scale arm was asked for where neither conditional moment moved.
     NoLocationScale(MovingLawArm),
-    /// The location-scale empirical arm has no residual law.
-    NoResidualLaw,
     /// The fit's anchor program failed at a row the certificate scores.
     AnchorProgram { reason: String },
     /// A route the certificate does not evaluate.
@@ -500,8 +498,7 @@ impl MovingLawError {
             | Self::FittedArmInadmissible(_)
             | Self::ArmCount { .. }
             | Self::NoArmWithinStandardError(_)
-            | Self::NoLocationScale(_)
-            | Self::NoResidualLaw => FailureCategory::Invariant,
+            | Self::NoLocationScale(_) => FailureCategory::Invariant,
         }
     }
 }
@@ -558,10 +555,6 @@ impl std::fmt::Display for MovingLawError {
                 "moving-law certificate: the {} arm needs a location-scale calibration, and \
                  neither conditional moment moved",
                 arm.label()
-            ),
-            Self::NoResidualLaw => write!(
-                f,
-                "moving-law certificate: the location-scale empirical arm has no residual law"
             ),
             Self::AnchorProgram { reason } => {
                 write!(f, "moving-law certificate: the fit's anchor program failed: {reason}")
@@ -741,17 +734,24 @@ pub(crate) fn moving_law_row_losses(
     Ok(losses)
 }
 
-/// The location-scale arms' laws built without one fold's rows.
-struct FoldLocationScale {
-    /// The fold's standardised residual law of `ζ_f`, the law the location-scale
-    /// empirical arm anchors on.
-    residual: EmpiricalZGrid,
+/// What the two location-scale arms are built from, where a conditional moment moves.
+struct LocationScaleArms {
+    /// The full-data calibration. The fitted axis is its `ζ = (z − m)/√v`.
+    calibration: LatentZConditionalCalibration,
+    /// Per row, `(m(a_i), √v(a_i))` under `calibration`.
+    location: Vec<(f64, f64)>,
+    /// Per row, the same under the calibration of its own fold.
+    fold_location: Vec<(f64, f64)>,
+    /// The law of `ζ`, which the empirical arm anchors on, and its compression record.
+    residual: (LatentMeasureKind, empirical_measure_sensitivity::EmpiricalZGridBuild),
+    /// Per fold, the law of the `ζ` of its own calibration.
+    fold_residuals: Vec<EmpiricalZGrid>,
+    /// The adequacy screen of `ζ`, which the Gaussian arm takes for standard normal.
+    screen: LatentNormalAdequacy,
 }
 
-/// The arms' laws built without one fold's rows, kept only for that fold's rows.
+/// The estimated laws of the score built without one fold's rows, kept only for that fold's rows.
 struct FoldLaws {
-    /// `Some` exactly when the full-data fit is location-scale.
-    location_scale: Option<FoldLocationScale>,
     /// The fold's pooled law of the score on its own axis.
     pooled: EmpiricalZGrid,
     /// The fold's local law at the full-data law's context count, read at the
@@ -766,18 +766,8 @@ pub(crate) struct MovingLawCandidates {
     evidence: ConditionalLawEvidence,
     /// The adequacy screen of the Gaussian arm's residual, the score as given.
     gaussian_screen: LatentNormalAdequacy,
-    /// The adequacy screen of the location-scale Gaussian arm's residual `ζ`;
-    /// `None` without a calibration.
-    location_scale_screen: Option<LatentNormalAdequacy>,
-    /// The full-data calibration; `Some` makes the fitted arm location-scale
-    /// Gaussian on the `ζ` axis.
-    calibration: Option<LatentZConditionalCalibration>,
-    /// Per row, `(m(a_i), √v(a_i))` under `calibration`: the fitted axis is
-    /// `ζ = (z − m)/√v`. Empty without a calibration.
-    location: Vec<(f64, f64)>,
-    /// Per row, `(m_f(a_i), √v_f(a_i))` under its own fold's calibration. Empty
-    /// without a calibration.
-    fold_location: Vec<(f64, f64)>,
+    /// `None` where neither conditional moment moves.
+    location_scale: Option<LocationScaleArms>,
     /// `(m, s)` of the score's standard units, the axis `(z − m)/s` a fit on an
     /// uncalibrated estimated law solves in (gam#3231); `(0, 1)` until the
     /// caller sets them.
@@ -787,12 +777,6 @@ pub(crate) struct MovingLawCandidates {
     /// Per row, its position among its fold's scored rows.
     position: Vec<usize>,
     fold_laws: Vec<FoldLaws>,
-    /// The full-data location-scale empirical arm: the residual law of `ζ` and
-    /// its compression record.
-    residual: Option<(
-        LatentMeasureKind,
-        empirical_measure_sensitivity::EmpiricalZGridBuild,
-    )>,
     pooled: EmpiricalZGrid,
     local: LatentMeasureKind,
     contexts: usize,
@@ -846,29 +830,27 @@ impl MovingLawCandidates {
         let law = |what: &'static str| move |reason: String| MovingLawError::Law { what, reason };
         let calibration = fit_conditional_latent_calibration_if_needed(z, weights, conditioning)
             .map_err(law("location-scale calibration"))?;
-        let location: Vec<(f64, f64)> = calibration
-            .as_ref()
-            .map(|cal| (0..n).map(|row| location_at(cal, conditioning, row)).collect())
-            .unwrap_or_default();
         let gaussian_screen =
             latent_z_normal_adequacy(z, weights).map_err(law("score adequacy screen"))?;
-        let (residual, location_scale_screen) = match &calibration {
-            Some(cal) => {
-                let zeta = FittedLatentScoreMap::conditional_only(cal)
+        let mut location_scale = match calibration {
+            Some(calibration) => {
+                let zeta = FittedLatentScoreMap::conditional_only(&calibration)
                     .calibrate(z.view(), Some(conditioning))
                     .map_err(law("location-scale score"))?;
-                (
-                    Some(
-                        build_global_empirical_latent_measure(&zeta, weights, grid_size)
-                            .map_err(law("location-scale residual law"))?,
-                    ),
-                    Some(
-                        latent_z_normal_adequacy(&zeta, weights)
-                            .map_err(law("location-scale residual adequacy screen"))?,
-                    ),
-                )
+                Some(LocationScaleArms {
+                    location: (0..n)
+                        .map(|row| location_at(&calibration, conditioning, row))
+                        .collect(),
+                    calibration,
+                    fold_location: vec![(0.0, 1.0); n],
+                    residual: build_global_empirical_latent_measure(&zeta, weights, grid_size)
+                        .map_err(law("location-scale residual law"))?,
+                    fold_residuals: Vec::with_capacity(MOVING_LAW_FOLDS),
+                    screen: latent_z_normal_adequacy(&zeta, weights)
+                        .map_err(law("location-scale residual adequacy screen"))?,
+                })
             }
-            None => (None, None),
+            None => None,
         };
         let pooled = estimated_latent_law::build_empirical_law_on_own_axis(
             z.view(),
@@ -902,43 +884,33 @@ impl MovingLawCandidates {
                 reason,
             })
         };
-        let mut fold_location = if calibration.is_some() {
-            vec![(0.0, 1.0); n]
-        } else {
-            Vec::new()
-        };
         let mut fold_laws = Vec::with_capacity(folds.count());
         for (held_out, rows) in scored_rows.iter().enumerate() {
             let fold_weights = folds.training_weights(held_out, weights);
             // The full fit's structure, with no gate: the mean always, the
             // variance exactly when the full fit has one.
-            let location_scale = match &calibration {
-                Some(full) => {
-                    let arm = MovingLawArm::LocationScaleGaussian;
-                    let cal = fit_conditional_latent_calibration(
-                        z,
-                        &fold_weights,
-                        conditioning,
-                        !full.log_var_coeffs.is_empty(),
-                    )
-                    .map_err(|reason| refusal(held_out, arm, reason))?;
-                    for &row in rows {
-                        fold_location[row] = location_at(&cal, conditioning, row);
-                    }
-                    let zeta = FittedLatentScoreMap::conditional_only(&cal)
-                        .calibrate(z.view(), Some(conditioning))
-                        .map_err(|reason| refusal(held_out, arm, reason))?;
-                    let (kind, _) =
-                        build_global_empirical_latent_measure(&zeta, &fold_weights, grid_size)
-                            .map_err(|reason| {
-                                refusal(held_out, MovingLawArm::LocationScaleEmpirical, reason)
-                            })?;
-                    Some(FoldLocationScale {
-                        residual: global_grid(kind, "held-out residual law")?,
-                    })
+            if let Some(full) = &mut location_scale {
+                let arm = MovingLawArm::LocationScaleGaussian;
+                let own = fit_conditional_latent_calibration(
+                    z,
+                    &fold_weights,
+                    conditioning,
+                    !full.calibration.log_var_coeffs.is_empty(),
+                )
+                .map_err(|reason| refusal(held_out, arm, reason))?;
+                for &row in rows {
+                    full.fold_location[row] = location_at(&own, conditioning, row);
                 }
-                None => None,
-            };
+                let zeta = FittedLatentScoreMap::conditional_only(&own)
+                    .calibrate(z.view(), Some(conditioning))
+                    .map_err(|reason| refusal(held_out, arm, reason))?;
+                let (kind, _) =
+                    build_global_empirical_latent_measure(&zeta, &fold_weights, grid_size)
+                        .map_err(|reason| {
+                            refusal(held_out, MovingLawArm::LocationScaleEmpirical, reason)
+                        })?;
+                full.fold_residuals.push(global_grid(kind, "held-out residual law")?);
+            }
             let pooled = estimated_latent_law::build_empirical_law_on_own_axis(
                 z.view(),
                 fold_weights.view(),
@@ -955,11 +927,7 @@ impl MovingLawCandidates {
             )
             .and_then(|parts| parts.held_out(rows))
             .map_err(|reason| refusal(held_out, MovingLawArm::Local, reason))?;
-            fold_laws.push(FoldLaws {
-                location_scale,
-                pooled,
-                local,
-            });
+            fold_laws.push(FoldLaws { pooled, local });
         }
         let held_out_local: Vec<_> = fold_laws
             .iter()
@@ -976,16 +944,12 @@ impl MovingLawCandidates {
         Ok(Self {
             evidence,
             gaussian_screen,
-            location_scale_screen,
-            calibration,
-            location,
-            fold_location,
+            location_scale,
             standard_units: (0.0, 1.0),
             z: z.clone(),
             folds,
             position,
             fold_laws,
-            residual,
             pooled,
             local,
             contexts,
@@ -995,7 +959,7 @@ impl MovingLawCandidates {
 
     /// The arms, simplest first.
     pub(crate) fn arms(&self) -> &'static [MovingLawArm] {
-        if self.calibration.is_some() {
+        if self.location_scale.is_some() {
             &[
                 MovingLawArm::Gaussian,
                 MovingLawArm::LocationScaleGaussian,
@@ -1017,7 +981,9 @@ impl MovingLawCandidates {
     pub(crate) fn screen_of(&self, arm: MovingLawArm) -> Option<LatentNormalAdequacy> {
         match arm {
             MovingLawArm::Gaussian => Some(self.gaussian_screen.clone()),
-            MovingLawArm::LocationScaleGaussian => self.location_scale_screen.clone(),
+            MovingLawArm::LocationScaleGaussian => {
+                self.location_scale.as_ref().map(|arms| arms.screen.clone())
+            }
             MovingLawArm::PooledEmpirical
             | MovingLawArm::LocationScaleEmpirical
             | MovingLawArm::Local => None,
@@ -1031,7 +997,7 @@ impl MovingLawCandidates {
     /// estimated law otherwise. It is the simplest admissible arm of its structure,
     /// so the certificate never has to re-solve off an arm the data reject.
     pub(crate) fn fitted_arm(&self) -> MovingLawArm {
-        let (gaussian, estimated) = if self.calibration.is_some() {
+        let (gaussian, estimated) = if self.location_scale.is_some() {
             (MovingLawArm::LocationScaleGaussian, MovingLawArm::LocationScaleEmpirical)
         } else {
             (MovingLawArm::Gaussian, MovingLawArm::PooledEmpirical)
@@ -1068,8 +1034,11 @@ impl MovingLawCandidates {
     /// The fitted arm's axis at a row: `(m, √v)` with the fitted score
     /// `(z − m)/√v`.
     fn fitted_location(&self, row: usize) -> (f64, f64) {
-        self.score_axis(self.fitted_arm())
-            .unwrap_or_else(|| self.location[row])
+        match (&self.location_scale, self.fitted_arm()) {
+            (Some(arms), _) => arms.location[row],
+            (None, MovingLawArm::Gaussian) => (0.0, 1.0),
+            (None, _) => self.standard_units,
+        }
     }
 
     /// The scored row whose times a survival anchor of `row` is read at
@@ -1093,53 +1062,36 @@ impl MovingLawCandidates {
     /// ([`MovingLawRowLaw`]).
     pub(crate) fn row_laws(&self, row: usize) -> Result<Vec<MovingLawRowLaw>, MovingLawError> {
         let (m, s) = self.fitted_location(row);
-        let fold = &self.fold_laws[self.folds.fold_of(row)];
-        let on_fitted_axis = |nodes: &[f64], weights: &[f64], shift: f64, scale: f64| {
+        let fold = self.folds.fold_of(row);
+        let FoldLaws { pooled, local } = &self.fold_laws[fold];
+        let finite = |law: &EmpiricalZGrid, (shift, scale): (f64, f64)| {
             EmpiricalZGrid::new(
-                nodes.iter().map(|&u| (shift + scale * u - m) / s).collect(),
-                weights.to_vec(),
+                law.nodes.iter().map(|&u| (shift + scale * u - m) / s).collect(),
+                law.weights.clone(),
                 "moving-law held-out latent law",
             )
             .map(MovingLawRowLaw::Finite)
             .map_err(|reason| MovingLawError::Law { what: "held-out law", reason })
         };
-        let gaussian_on_fitted_axis = |shift: f64, scale: f64| MovingLawRowLaw::Gaussian {
+        let gaussian = |(shift, scale): (f64, f64)| MovingLawRowLaw::Gaussian {
             mean: (shift - m) / s,
             sd: scale / s,
         };
-        let location_scale = |arm: MovingLawArm| {
-            match (&fold.location_scale, self.fold_location.get(row)) {
-                (Some(laws), Some(&location)) => Ok((laws, location)),
-                _ => Err(MovingLawError::NoLocationScale(arm)),
+        let as_given = (0.0, 1.0);
+        let mut laws = vec![gaussian(as_given)];
+        match &self.location_scale {
+            Some(arms) => {
+                let location = arms.fold_location[row];
+                laws.push(gaussian(location));
+                laws.push(finite(&arms.fold_residuals[fold], location)?);
             }
-        };
-        self.arms()
-            .iter()
-            .map(|arm| match arm {
-                MovingLawArm::Gaussian => Ok(gaussian_on_fitted_axis(0.0, 1.0)),
-                MovingLawArm::PooledEmpirical => {
-                    on_fitted_axis(&fold.pooled.nodes, &fold.pooled.weights, 0.0, 1.0)
-                }
-                MovingLawArm::LocationScaleGaussian => {
-                    let (_, (shift, scale)) = location_scale(*arm)?;
-                    Ok(gaussian_on_fitted_axis(shift, scale))
-                }
-                MovingLawArm::LocationScaleEmpirical => {
-                    let (laws, (shift, scale)) = location_scale(*arm)?;
-                    on_fitted_axis(&laws.residual.nodes, &laws.residual.weights, shift, scale)
-                }
-                MovingLawArm::Local => {
-                    let grid = fold
-                        .local
-                        .grid(self.position[row], self.resolution)
-                        .map_err(|reason| MovingLawError::Law {
-                            what: "held-out local law",
-                            reason,
-                        })?;
-                    on_fitted_axis(&grid.nodes, &grid.weights, 0.0, 1.0)
-                }
-            })
-            .collect()
+            None => laws.push(finite(pooled, as_given)?),
+        }
+        let local = local
+            .grid(self.position[row], self.resolution)
+            .map_err(|reason| MovingLawError::Law { what: "held-out local law", reason })?;
+        laws.push(finite(&local, as_given)?);
+        Ok(laws)
     }
 
     /// Apply the rule to every row's losses, taken at the fitted arm.
@@ -1174,33 +1126,27 @@ impl MovingLawCandidates {
             certificate,
             uncertified: None,
         };
-        let location_scale = || {
-            self.calibration
-                .clone()
-                .map(LatentMeasureCalibration::ConditionalLocationScale)
-                .ok_or(MovingLawError::NoLocationScale(arm))
+        let location_scale =
+            self.location_scale.as_ref().ok_or(MovingLawError::NoLocationScale(arm));
+        let calibrated = |arms: &LocationScaleArms| {
+            LatentMeasureCalibration::ConditionalLocationScale(arms.calibration.clone())
         };
         let (kind, calibration, empirical_build) = match arm {
-            MovingLawArm::Gaussian => (
-                LatentMeasureKind::StandardNormal,
-                LatentMeasureCalibration::None,
-                None,
-            ),
+            MovingLawArm::Gaussian => {
+                (LatentMeasureKind::StandardNormal, LatentMeasureCalibration::None, None)
+            }
             MovingLawArm::PooledEmpirical => (
-                LatentMeasureKind::GlobalEmpirical {
-                    grid: self.pooled.clone(),
-                },
+                LatentMeasureKind::GlobalEmpirical { grid: self.pooled.clone() },
                 LatentMeasureCalibration::None,
                 None,
             ),
-            MovingLawArm::LocationScaleGaussian => (
-                LatentMeasureKind::StandardNormal,
-                location_scale()?,
-                None,
-            ),
+            MovingLawArm::LocationScaleGaussian => {
+                (LatentMeasureKind::StandardNormal, calibrated(location_scale?), None)
+            }
             MovingLawArm::LocationScaleEmpirical => {
-                let (kind, build) = self.residual.clone().ok_or(MovingLawError::NoResidualLaw)?;
-                (kind, location_scale()?, Some(build))
+                let arms = location_scale?;
+                let (kind, build) = arms.residual.clone();
+                (kind, calibrated(arms), Some(build))
             }
             MovingLawArm::Local => (self.local.clone(), LatentMeasureCalibration::None, None),
         };
