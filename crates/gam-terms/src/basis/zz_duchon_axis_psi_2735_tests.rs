@@ -14,7 +14,7 @@ use super::*;
 /// a cold build so nothing but `(ℓ, η)` moves when ψ does — the same discipline
 /// the isotropic FD fixtures use, and the reason the #2444/#2445 frame-motion
 /// residue cannot leak into these numbers.
-fn frozen_aniso_fixture() -> (Array2<f64>, DuchonBasisSpec) {
+fn frozen_aniso_fixture() -> DuchonBasisSpec {
     let n = 60usize;
     let dim = 3usize;
     let mut data = Array2::<f64>::zeros((n, dim));
@@ -37,7 +37,7 @@ fn frozen_aniso_fixture() -> (Array2<f64>, DuchonBasisSpec) {
         // Explicitly non-zero so `auto_seed_aniso_contrasts` honours it
         // verbatim instead of replacing it with the knot-cloud seed.
         aniso_log_scales: Some(vec![0.35, -0.10, -0.25]),
-        operator_penalties: DuchonOperatorPenaltySpec::default(),
+        operator_penalties: DuchonOperatorPenaltySpec::all_disabled(),
         boundary: OneDimensionalBoundary::Open,
     };
     let base = build_duchon_basis(data.view(), &spec).expect("cold base build");
@@ -61,7 +61,7 @@ fn frozen_aniso_fixture() -> (Array2<f64>, DuchonBasisSpec) {
     } else {
         panic!("expected Duchon metadata");
     }
-    (data, spec)
+    spec
 }
 
 fn fixture_centers(spec: &DuchonBasisSpec) -> Array2<f64> {
@@ -204,7 +204,7 @@ fn duchon_direct_pfd_axis_collision_uses_exact_algebraic_carrier_2735() {
 /// shipped value block along the raw ψ_a coordinate.
 #[test]
 fn duchon_native_penalty_axis_psi_matches_a_central_difference_of_the_value_2735() {
-    let (_, spec) = frozen_aniso_fixture();
+    let spec = frozen_aniso_fixture();
     let centers = fixture_centers(&spec);
     let dim = centers.ncols();
     let transform = frozen_transform(&spec);
@@ -261,7 +261,7 @@ fn duchon_native_penalty_axis_psi_matches_a_central_difference_of_the_value_2735
 /// per-axis first, along the same coordinate.
 #[test]
 fn duchon_native_penalty_axis_psi_second_matches_a_difference_of_the_first_2735() {
-    let (_, spec) = frozen_aniso_fixture();
+    let spec = frozen_aniso_fixture();
     let centers = fixture_centers(&spec);
     let dim = centers.ncols();
     let transform = frozen_transform(&spec);
@@ -304,186 +304,6 @@ fn duchon_native_penalty_axis_psi_second_matches_a_difference_of_the_first_2735(
                 gap < 5e-4,
                 "native block {block}, axis {axis}: analytic ∂²S/∂ψ_a² differs from \
                  the central difference of the analytic first by {gap:.3e}"
-            );
-        }
-    }
-}
-
-/// Operator penalty: the per-axis second derivative is the derivative of the
-/// per-axis first.
-#[test]
-fn duchon_operator_penalty_axis_psi_second_matches_a_difference_of_the_first_2735() {
-    let (data, spec) = frozen_aniso_fixture();
-    let centers = fixture_centers(&spec);
-    let dim = centers.ncols();
-    let transform = frozen_transform(&spec);
-    let collocation = select_thin_plate_knots(
-        data.view(),
-        (DUCHON_COLLOCATION_OVERSAMPLE * centers.nrows()).min(data.nrows()),
-    )
-    .expect("collocation points");
-    let mut workspace = BasisWorkspace::default();
-
-    let analytic = build_duchon_operator_penalty_psi_derivatives_in_directions(
-        collocation.view(),
-        centers.view(),
-        &spec,
-        transform.as_ref(),
-        &mut workspace,
-        &axis_directions(dim),
-    )
-    .expect("operator per-axis derivatives");
-
-    let eps = 1e-5_f64;
-    for axis in 0..dim {
-        let mut ws_plus = BasisWorkspace::default();
-        let mut ws_minus = BasisWorkspace::default();
-        let plus = build_duchon_operator_penalty_psi_derivatives_in_directions(
-            collocation.view(),
-            centers.view(),
-            &shift_raw_psi(&spec, axis, eps),
-            transform.as_ref(),
-            &mut ws_plus,
-            &[DuchonPsiDirection::Axis(axis)],
-        )
-        .expect("plus");
-        let minus = build_duchon_operator_penalty_psi_derivatives_in_directions(
-            collocation.view(),
-            centers.view(),
-            &shift_raw_psi(&spec, axis, -eps),
-            transform.as_ref(),
-            &mut ws_minus,
-            &[DuchonPsiDirection::Axis(axis)],
-        )
-        .expect("minus");
-        for (block, second) in analytic[axis].2.iter().enumerate() {
-            let fd = (&plus[0].1[block] - &minus[0].1[block]) / (2.0 * eps);
-            let gap = relative_gap(second, &fd);
-            assert!(
-                gap < 5e-4,
-                "operator block {block}, axis {axis}: analytic ∂²S/∂ψ_a² differs from \
-                 the central difference of the analytic first by {gap:.3e}"
-            );
-        }
-    }
-}
-
-/// Operator penalty: the ψ derivative is the derivative of the **shipped**
-/// value blocks — the test whose absence let a value/derivative desync live.
-///
-/// The value side builds its collocation operators with `aniso = None` and, on
-/// a `scale_dims` term, REPLACES the single isotropic tension block with `dim`
-/// per-axis `OperatorRelevance` blocks. The derivative side used to do neither:
-/// it differentiated an anisotropic operator penalty the design never ships,
-/// and emitted one tension block against the design's `dim` relevance blocks,
-/// which the consumer then zipped positionally. Two independent desyncs, both
-/// invisible to a sum-identity or second-vs-first check, because those compare
-/// the derivative against ITSELF.
-///
-/// This differences the value.
-#[test]
-fn duchon_operator_penalty_psi_matches_a_central_difference_of_the_value_2735() {
-    let (data, spec) = frozen_aniso_fixture();
-    let centers = fixture_centers(&spec);
-    let dim = centers.ncols();
-    let transform = frozen_transform(&spec);
-    let order = spec.nullspace_order;
-    let collocation = select_thin_plate_knots(
-        data.view(),
-        (DUCHON_COLLOCATION_OVERSAMPLE * centers.nrows()).min(data.nrows()),
-    )
-    .expect("collocation points");
-
-    let mut directions = vec![DuchonPsiDirection::Global];
-    directions.extend(axis_directions(dim));
-    let mut workspace = BasisWorkspace::default();
-    let analytic = build_duchon_operator_penalty_psi_derivatives_in_directions(
-        collocation.view(),
-        centers.view(),
-        &spec,
-        transform.as_ref(),
-        &mut workspace,
-        &directions,
-    )
-    .expect("operator per-direction derivatives");
-
-    // The value, through the SAME entry the realized design uses.
-    let value_blocks = |local: &DuchonBasisSpec| -> (Vec<PenaltySource>, Vec<Array2<f64>>) {
-        let mut ws = BasisWorkspace::default();
-        let candidates = duchon_operator_penalty_candidates(
-            collocation.view(),
-            centers.view(),
-            &local.operator_penalties,
-            local.hybrid_length_scale().expect("resolved hybrid scale"),
-            local.power,
-            order,
-            local.aniso_log_scales.is_some(),
-            transform.as_ref(),
-            local.radial_reparam.as_ref(),
-            &mut ws,
-        )
-        .expect("operator penalty candidates");
-        let filtered = filter_penalty_candidates(candidates).expect("filter operator candidates");
-        (
-            filtered
-                .active
-                .iter()
-                .map(|penalty| penalty.info.source.clone())
-                .collect(),
-            filtered
-                .active
-                .iter()
-                .map(|penalty| penalty.matrix.to_owned())
-                .collect(),
-        )
-    };
-
-    let (value_sources, _) = value_blocks(&spec);
-    assert_eq!(
-        analytic[0].0, value_sources,
-        "the derivative's active penalty SOURCES must be the design's, in order"
-    );
-    assert!(
-        value_sources
-            .iter()
-            .any(|source| matches!(source, PenaltySource::OperatorRelevance { .. })),
-        "the fixture must exercise the per-axis relevance split: got {value_sources:?}"
-    );
-
-    let eps = 1e-5_f64;
-    // Global: ψ = log κ, so ℓ ↦ ℓ·e^{∓h}.
-    {
-        let mut plus = spec.clone();
-        plus.length_scale = Some(crate::basis::MaternLengthScale::fixed(spec.hybrid_length_scale().unwrap().unwrap() * (-eps).exp()));
-        let mut minus = spec.clone();
-        minus.length_scale = Some(crate::basis::MaternLengthScale::fixed(spec.hybrid_length_scale().unwrap().unwrap() * eps.exp()));
-        let (_, blocks_plus) = value_blocks(&plus);
-        let (_, blocks_minus) = value_blocks(&minus);
-        for (block, first) in analytic[0].1.iter().enumerate() {
-            let fd = (&blocks_plus[block] - &blocks_minus[block]) / (2.0 * eps);
-            let gap = relative_gap(first, &fd);
-            assert!(
-                gap < 5e-5,
-                "operator block {block} ({:?}): analytic ∂S/∂ψ differs from the central \
-                 difference of the shipped value by {gap:.3e}",
-                value_sources[block]
-            );
-        }
-    }
-    // Per axis: the raw ψ_a moves ℓ at rate 1/d and every contrast, and the
-    // operator penalty ignores the contrasts — so the FD must come out at 1/d
-    // of the isotropic one, which is what the analytic claims.
-    for axis in 0..dim {
-        let (_, blocks_plus) = value_blocks(&shift_raw_psi(&spec, axis, eps));
-        let (_, blocks_minus) = value_blocks(&shift_raw_psi(&spec, axis, -eps));
-        for (block, first) in analytic[1 + axis].1.iter().enumerate() {
-            let fd = (&blocks_plus[block] - &blocks_minus[block]) / (2.0 * eps);
-            let gap = relative_gap(first, &fd);
-            assert!(
-                gap < 5e-5,
-                "operator block {block} ({:?}), axis {axis}: analytic ∂S/∂ψ_a differs from \
-                 the central difference of the shipped value by {gap:.3e}",
-                value_sources[block]
             );
         }
     }

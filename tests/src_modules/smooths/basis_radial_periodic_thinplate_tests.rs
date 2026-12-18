@@ -615,7 +615,7 @@ fn hybrid_duchon_fractional_power_is_refused_in_every_dimension_3541() {
             nullspace_order: DuchonNullspaceOrder::Linear,
             identifiability: SpatialIdentifiability::None,
             aniso_log_scales: None,
-            operator_penalties: DuchonOperatorPenaltySpec::default(),
+            operator_penalties: DuchonOperatorPenaltySpec::all_disabled(),
             periodic: None,
             boundary: OneDimensionalBoundary::Open,
         };
@@ -652,14 +652,11 @@ fn duchon_collocation_refuses_a_derivative_the_kernel_does_not_have() {
         (2, DuchonNullspaceOrder::Linear, 0.0, "D2 collocation"),
     ] {
         let centers = grid.slice(s![..3usize.pow(dim as u32), ..dim]);
-        let refusal = build_duchon_collocation_operator_matriceswithworkspace(
+        let refusal = duchon_collocation(
             centers,
             centers,
-            None,
-            None,
             power,
             order,
-            None,
             None,
             2,
             None,
@@ -768,181 +765,5 @@ fn matern_cold_zero_rank_cloud_fails_loudly() {
     assert!(
         msg.contains("numerical rank 0"),
         "expected a rank-0 degeneracy error, got: {msg}"
-    );
-}
-
-/// Compare analytic D0_psi/D1_psi/D2_psi (from
-/// `build_duchon_operator_penalty_psi_derivatives` internals) against
-/// FD of the cost-side collocation operators. Isolates whether the
-/// bug lives in the operator-derivative formulas
-/// (duchon_radial_core_value_jet + jets) vs the gram chain rule.
-#[test]
-fn test_duchon_operator_psi_derivatives_fd_dim1() {
-    use ndarray::array;
-    let centers = array![[0.0_f64], [0.2], [0.45], [0.7]];
-    let nullspace_order = DuchonNullspaceOrder::Linear;
-    let power = 1.0;
-    let length_scale = 1.0_f64;
-    let mut workspace = BasisWorkspace::default();
-    let eps: f64 = 1e-5;
-    let ls_plus = 1.0 / eps.exp();
-    let ls_minus = 1.0 / (-eps).exp();
-    let ops_plus = build_duchon_collocation_operator_matriceswithworkspace(
-        centers.view(),
-        centers.view(),
-        None,
-        Some(ls_plus),
-        power,
-        nullspace_order,
-        None,
-        None,
-        2,
-        None,
-        &mut workspace,
-    )
-    .expect("plus ops");
-    let ops_minus = build_duchon_collocation_operator_matriceswithworkspace(
-        centers.view(),
-        centers.view(),
-        None,
-        Some(ls_minus),
-        power,
-        nullspace_order,
-        None,
-        None,
-        2,
-        None,
-        &mut workspace,
-    )
-    .expect("minus ops");
-    let fd_d0 = (&ops_plus.d0 - &ops_minus.d0) / (2.0 * eps);
-    let fd_d1 = (&ops_plus.d1 - &ops_minus.d1) / (2.0 * eps);
-    let fd_d2 = (&ops_plus.d2 - &ops_minus.d2) / (2.0 * eps);
-    eprintln!(
-        "[op_psi_fd_d1] D0_plus[0..,0..] sample = {:?}",
-        ops_plus.d0.row(0).to_vec()
-    );
-    eprintln!(
-        "[op_psi_fd_d1] D0_minus[0..,0..] sample = {:?}",
-        ops_minus.d0.row(0).to_vec()
-    );
-    eprintln!(
-        "[op_psi_fd_d1] fd_D0 shape=({} x {}) norm={:.4e}",
-        fd_d0.nrows(),
-        fd_d0.ncols(),
-        fd_d0.iter().map(|v| v * v).sum::<f64>().sqrt()
-    );
-    eprintln!(
-        "[op_psi_fd_d1] fd_D1 norm={:.4e}",
-        fd_d1.iter().map(|v| v * v).sum::<f64>().sqrt()
-    );
-    eprintln!(
-        "[op_psi_fd_d1] fd_D2 norm={:.4e}",
-        fd_d2.iter().map(|v| v * v).sum::<f64>().sqrt()
-    );
-    // Print a few values of fd_D0 vs analytic.
-    // Analytic d0_psi (kernel cols only): the same internals as
-    // build_duchon_operator_penalty_psi_derivatives reach out for.
-    let p_order = 2usize;
-    let s_order = duchon_power_to_usize(power);
-    let d = 1usize;
-    let coeffs = duchon_partial_fraction_coeffs(p_order, s_order, 1.0 / length_scale);
-    let z_kernel =
-        kernel_constraint_nullspace(centers.view(), nullspace_order, &mut workspace.cache)
-            .expect("z kernel");
-    let p = centers.nrows();
-    let kernel_cols = z_kernel.ncols();
-    let value_and_psi = |r: f64| {
-        let core =
-            duchon_radial_core_value_jet(r, length_scale, p_order, s_order, d, &coeffs).unwrap();
-        let (phi_psi, _) = duchon_direction_derivatives(
-            DuchonPsiDirection::Global,
-            core.value,
-            core.first,
-            core.second,
-            core.exponent,
-            r,
-            d,
-            &[],
-        );
-        (core.value, phi_psi)
-    };
-    // The forward operators ship `α·Φ·Z`, with `α = 1/|φ(r*)|` at the chart's
-    // frozen farthest center pair (`duchon_kernel_chart`, gam#2735), here (0, 3).
-    // So `∂(α·Φ·Z)/∂ψ = α·(Φ_ψ + (ln α)_ψ·Φ)·Z` with `(ln α)_ψ = −φ_ψ(r*)/φ(r*)`.
-    let amplification = duchon_kernel_amplification(
-        centers.view(),
-        Some(length_scale),
-        p_order,
-        s_order,
-        d,
-        None,
-        Some(&coeffs),
-        None,
-    );
-    let (reference_value, reference_psi) =
-        value_and_psi((centers[[0, 0]] - centers[[p - 1, 0]]).abs());
-    let log_amplification_psi = -reference_psi / reference_value;
-    let mut d0_psi_analytic = ndarray::Array2::<f64>::zeros((p, kernel_cols));
-    for k in 0..p {
-        for j in 0..p {
-            let (phi, phi_psi) = value_and_psi((centers[[k, 0]] - centers[[j, 0]]).abs());
-            let charted = amplification * (phi_psi + log_amplification_psi * phi);
-            for col in 0..kernel_cols {
-                d0_psi_analytic[[k, col]] += charted * z_kernel[[j, col]];
-            }
-        }
-    }
-    // FD of D0 is the cost-side D0 (which after `fast_ab(d0_raw, z)` gives
-    // the same kernel-col matrix as analytic_kernel). Account for the
-    // polynomial padding: cost-side D0 has total_cols = kernel + poly.
-    // Take only the first kernel_cols columns.
-    let fd_d0_kernel = fd_d0.slice(ndarray::s![.., 0..kernel_cols]).to_owned();
-    let err = (&d0_psi_analytic - &fd_d0_kernel)
-        .iter()
-        .map(|v| v * v)
-        .sum::<f64>()
-        .sqrt();
-    let a_norm = d0_psi_analytic.iter().map(|v| v * v).sum::<f64>().sqrt();
-    let fd_norm = fd_d0_kernel.iter().map(|v| v * v).sum::<f64>().sqrt();
-    eprintln!(
-        "[op_psi_fd_d1] analytic D0_psi vs FD D0_psi: analytic_norm={:.4e} fd_norm={:.4e} err={:.4e}",
-        a_norm, fd_norm, err
-    );
-    // Gate the residual this test has always printed and never checked.
-    //
-    // Step: central difference in psi = log(kappa) at eps = 1e-5, taken as
-    // kappa*e^{+eps} vs kappa*e^{-eps}, so the stencil is exactly symmetric
-    // in psi. Error floor of that stencil:
-    //   truncation = (eps^2/6)*|d3 D0/dpsi3| = 1.7e-11 * O(1)
-    //   roundoff   = f64_eps*|D0|/eps = 2.2e-16/1e-5 = 2.2e-11 per entry,
-    //                over a 4x2 kernel block that is 2.8x that in Frobenius,
-    //                ~6e-11
-    // so the honest floor is ~1e-10 absolute. The bound below is 1e-6, four
-    // orders above it.
-    //
-    // Scaling: RELATIVE to max(1, ||analytic||, ||fd||). The kernel columns of
-    // D0 are alpha*Phi(r;kappa)*Z with entries of order 1, so max(1.0) neither
-    // inflates nor deflates the gate here; it is present so a legitimately
-    // near-zero derivative cannot divide the roundoff by itself and read as
-    // rel = 1 (the failure mode documented at the frozen sibling below).
-    //
-    // The comparison is exact in the limit, with no chart motion to absorb:
-    // D0 = [Phi(r;kappa)*Z | P(collocation)], Z comes from
-    // `kernel_constraint_nullspace(centers, ...)` and the polynomial block from
-    // the collocation coordinates -- both kappa-independent -- and the test
-    // slices only the first `kernel_cols` columns.
-    let tol = 1e-6_f64;
-    let scale = a_norm.max(fd_norm).max(1.0);
-    assert!(
-        err.is_finite() && a_norm.is_finite() && fd_norm.is_finite(),
-        "[op_psi_fd_d1] non-finite norms: err={err} analytic={a_norm} fd={fd_norm}"
-    );
-    assert!(
-        err <= tol * scale,
-        "[op_psi_fd_d1] analytic dD0/dpsi disagrees with its central difference: \
-         err={err:.6e} analytic_norm={a_norm:.6e} fd_norm={fd_norm:.6e} \
-         rel={:.6e} tol={tol:.1e}",
-        err / scale,
     );
 }

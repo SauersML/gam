@@ -380,7 +380,7 @@ mod adaptive_bounded_duchon_tests {
                     nullspace_order: DuchonNullspaceOrder::Linear,
                     identifiability: SpatialIdentifiability::default(),
                     aniso_log_scales: None,
-                    operator_penalties: DuchonOperatorPenaltySpec::default(),
+                    operator_penalties: DuchonOperatorPenaltySpec::all_disabled(),
                     boundary: OneDimensionalBoundary::Open,
                 },
                 input_scale: None,

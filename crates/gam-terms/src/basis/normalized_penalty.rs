@@ -32,17 +32,6 @@ pub(crate) fn normalize_penalty(matrix: &Array2<f64>) -> (Array2<f64>, f64) {
     }
 }
 
-pub(crate) fn normalize_penalty_candidate(
-    matrix: Array2<f64>,
-    source: PenaltySource,
-) -> Result<PenaltyCandidate, BasisError> {
-    let matrix = ConstructiveQuadratic::try_from_dense_psd(
-        matrix,
-        "function penalty candidate before normalization",
-    )?;
-    normalize_constructive_penalty_candidate(matrix, source)
-}
-
 /// Normalize a witnessed PSD quadratic without discarding its energy factor.
 ///
 /// In particular, callers that have already restricted `A` as `A M` must not
@@ -120,29 +109,6 @@ pub(crate) fn centered_columns(d: &Array2<f64>) -> Array2<f64> {
         Some(means) => d - &means,
         None => d.clone(),
     }
-}
-
-pub(crate) fn centered_operator_gram_and_psi_derivatives(
-    d: &Array2<f64>,
-    d_psi: &Array2<f64>,
-    d_psi_psi: &Array2<f64>,
-) -> (Array2<f64>, Array2<f64>, Array2<f64>) {
-    gram_and_psi_derivatives_from_operator(
-        &centered_columns(d),
-        &centered_columns(d_psi),
-        &centered_columns(d_psi_psi),
-    )
-}
-
-pub(crate) fn gram_and_psi_derivatives_from_operator(
-    d: &Array2<f64>,
-    d_psi: &Array2<f64>,
-    d_psi_psi: &Array2<f64>,
-) -> (Array2<f64>, Array2<f64>, Array2<f64>) {
-    //   S = DᵀD,  S' = DᵀD' + (DᵀD')ᵀ,  S'' = P + Pᵀ with P = DᵀD'' + D'ᵀD'.
-    let first = fast_atb(d, d_psi);
-    let second = fast_atb(d, d_psi_psi) + fast_ata(d_psi);
-    (fast_ata(d), &first + &first.t(), &second + &second.t())
 }
 
 /// `∂²(S/‖S‖_F)/∂ψ_a∂ψ_b` from the raw penalty `S` and its raw derivatives.

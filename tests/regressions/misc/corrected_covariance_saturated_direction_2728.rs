@@ -52,15 +52,16 @@ use rand_distr::{Distribution, Normal};
 
 // ─── Fixture: the #2728 configuration ───────────────────────────────────────
 //
-// Hybrid anisotropic Duchon on 4 PC coordinates, `K = 80` farthest-point
-// centers, Gaussian identity, `n = 4000`. This is the configuration the issue
-// measured, reduced only in the number of Monte-Carlo refits.
+// Anisotropic Duchon on 4 PC coordinates, `K = 80` farthest-point centers,
+// Gaussian identity, `n = 4000`, with a penalty on the values and one on the
+// slope along each axis, some of which the fit drives to an edge. The issue
+// measured the same with a length scale of 1 in the kernel, and the numbers in
+// this file are from there.
 const PC_DIM: usize = 4;
 const K_CENTERS: usize = 80;
 const N_TRAIN: usize = 4_000;
 const N_EVAL: usize = 400;
 const NOISE_SD: f64 = 0.30;
-const HYBRID_LENGTH_SCALE: f64 = 1.0;
 const SEED_DESIGN: u64 = 0xB10B_0001_0001_0001;
 const SEED_EVAL: u64 = 0x0EFA_1000_0000_0001;
 const SEED_NOISE: u64 = 0x51E5_0000_0000_0000;
@@ -151,9 +152,7 @@ fn duchon_aniso_pc_spec() -> TermCollectionSpec {
                     center_strategy: CenterStrategy::FarthestPoint {
                         num_centers: K_CENTERS,
                     },
-                    length_scale: Some(gam::basis::MaternLengthScale::auto_resolved(
-                        HYBRID_LENGTH_SCALE,
-                    )),
+                    length_scale: None,
                     // The smallest power whose kernel has the first derivatives that the
                     // default penalties need: 2·(2 + power) > PC_DIM + 1.
                     power: 1.0,

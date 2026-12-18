@@ -364,6 +364,13 @@ fn build_duchon_basis_uncached(
     workspace: &mut BasisWorkspace,
 ) -> Result<BasisBuildResult, BasisError> {
     let hybrid_length_scale = spec.hybrid_length_scale()?;
+    if hybrid_length_scale.is_some() && spec.operator_penalties.any_active() {
+        crate::bail_invalid_basis!(
+            "a Duchon spline with a length scale has the penalty of its kernel and no penalties on \
+             mass, tension or stiffness; leave out the length scale or take \
+             DuchonOperatorPenaltySpec::all_disabled()"
+        );
+    }
     let centers = select_centers_by_strategy(data, &spec.center_strategy)?;
     assert_spatial_centers_below_large_scale_cap(data.ncols(), centers.view())?;
     // A cyclic boundary is a closed axis. Only its length matters, because the kernel depends on
@@ -393,13 +400,11 @@ fn build_duchon_basis_uncached(
     // Geometry initialization belongs before construction, outside this map.
     let aniso = centered_aniso_contrasts(spec.aniso_log_scales.as_deref());
     // The native reproducing-norm Gram penalty (`Primary`) is assembled from
-    // kernel VALUES at the center pairs (K_CC), not from collocated D1/D2
-    // derivative operators, so the build only requires the pointwise kernel to
-    // EXIST (`2(p+s) > d`). The stricter operator-collocation orders
-    // (`2(p+s) > d+1` / `> d+2`) are a property of the old triple-operator
-    // penalties that this path no longer builds; enforcing them here would
-    // spuriously reject valid kernels — e.g. the `s=0` thin-plate `r²·log r`
-    // (`2(p+s)=d+2` in 2D), which the native Gram handles fine.
+    // kernel VALUES at the center pairs (K_CC), so the build only requires the
+    // pointwise kernel to EXIST (`2(p+s) > d`). The penalties on slopes and
+    // second derivatives need more (`2(p+s) > d+1` / `> d+2`) and check it
+    // themselves; asking for it here would reject valid kernels — e.g. the
+    // `s=0` thin-plate `r²·log r` (`2(p+s)=d+2` in 2D).
     //
     // Validate the requested power itself. The scale-free native Gram
     // (`length_scale=None`) evaluates the literal fractional `spec.power`; the
@@ -688,11 +693,8 @@ fn build_duchon_basis_uncached(
         // that point `kernel_transform` is still the raw `Z`.
         //
         // The reparam is adopted for EVERY configuration, including the default
-        // all-on Hilbert scale (mass+tension active). The frozen `V` is threaded
-        // into the operator collocation builder (`duchon_operator_penalty_candidates`
-        // → `build_duchon_collocation_operator_matriceswithworkspace`) so the
-        // mass/tension blocks are assembled directly in the same `K·Z·V` frame as
-        // the design and the native `Primary` penalty — no design↔penalty desync.
+        // all-on Hilbert scale (mass+tension active), whose blocks are assembled in
+        // the same `K·Z·V` frame as the design and the native `Primary` penalty.
         // Skipping the reparam whenever operators were active (the old gate) left
         // the default Duchon on the raw cliff-less Mercer spectrum, so REML
         // over-selected EDF (a single 2-D bump fit to EDF≈30/49), which in turn
@@ -762,33 +764,9 @@ fn build_duchon_basis_uncached(
             identifiability_transform,
         )
     };
-    // The Duchon penalty is a HILBERT SCALE of pure function-penalties, each a
-    // plain block with its own REML λ (REML deselects what the data don't need):
-    //   * curvature = the EXACT RKHS reproducing-norm Gram (`Primary`), `n`-free;
-    //   * trend     = the affine null-space slope ridge (`DoublePenaltyNullspace`);
-    //   * tension `Σ‖∇f‖²` + mass `Σ(f−f̄)²` = collocated on a density-blind `O(k)`
-    //     farthest-point sample of the data support (their continuous integrals
-    //     diverge for the polyharmonic kernel, so the support quadrature *is* the
-    //     penalty — `O(k)`-in-`n`, not the old sparse-center collocation that
-    //     under-resolved the basis and exploded).
-    let operator_collocation_points = {
-        let any_operator = matches!(
-            spec.operator_penalties.mass,
-            OperatorPenaltySpec::Active { .. }
-        ) || matches!(
-            spec.operator_penalties.tension,
-            OperatorPenaltySpec::Active { .. }
-        ) || matches!(
-            spec.operator_penalties.stiffness,
-            OperatorPenaltySpec::Active { .. }
-        );
-        if any_operator {
-            let m = (DUCHON_COLLOCATION_OVERSAMPLE * centers.nrows()).min(data.nrows());
-            Some(select_thin_plate_knots(data, m)?)
-        } else {
-            None
-        }
-    };
+    // Each penalty has its own λ, so REML takes out what the data do not need: the norm of the
+    // kernel (`Primary`), the slopes of the polynomials (`DoublePenaltyNullspace`) and the lower
+    // orders.
     let mut candidates = duchon_native_penalty_candidates_with_curvature(
         centers.view(),
         hybrid_length_scale,
@@ -799,12 +777,12 @@ fn build_duchon_basis_uncached(
         identifiability_transform.as_ref(),
         spectral_bending_penalty.as_ref(),
     )?;
-    if let Some(points) = operator_collocation_points.as_ref() {
+    if spec.operator_penalties.any_active() {
+        let count = (DUCHON_COLLOCATION_OVERSAMPLE * centers.nrows()).min(data.nrows());
         candidates.extend(duchon_operator_penalty_candidates(
-            points.view(),
+            select_thin_plate_knots(data, count)?.view(),
             centers.view(),
             &spec.operator_penalties,
-            hybrid_length_scale,
             spec.power,
             spec.nullspace_order,
             aniso.is_some(),
@@ -833,7 +811,6 @@ fn build_duchon_basis_uncached(
             identifiability_transform,
             input_scale: crate::IsotropicScale::ONE,
             aniso_log_scales: aniso,
-            operator_collocation_points,
             radial_reparam: frozen_radial_reparam,
             spectral_basis: realized_spectral_basis,
         },
