@@ -98,7 +98,7 @@ macro_rules! latent_family_hooks {
         /// partition at trust radius `1e-12` this family was filed on.
         ///
         /// So it evaluates the row expression of the gradient hook
-        /// ([`LatentRowFamily::row_value`]) and sums it through the same deterministic
+        /// ([`LatentRowPoint::value`]) and sums it through the same deterministic
         /// reduction: the two scalars are bit-identical and `b ≡ 0`. The value backend
         /// builds the gradient hook's kernel bundle and evaluates one term list instead
         /// of `K + K(K+1)/2` normalised moments.
