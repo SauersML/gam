@@ -138,24 +138,6 @@ fn guarded_stop(
     Ok(result)
 }
 
-/// Adds what was spent before a new start to what the new start reports (#2817).
-fn with_enclosing_attempt_ledger(
-    outcome: PlanRunOutcome,
-    spent_seed_iterations: usize,
-) -> PlanRunOutcome {
-    match outcome {
-        PlanRunOutcome::Converged(mut result) => {
-            result.iterations = result.iterations.saturating_add(spent_seed_iterations);
-            PlanRunOutcome::Converged(result)
-        }
-        PlanRunOutcome::Exhausted(mut checkpoint) => {
-            checkpoint.iterations = checkpoint.iterations.saturating_add(spent_seed_iterations);
-            PlanRunOutcome::Exhausted(checkpoint)
-        }
-        other => other,
-    }
-}
-
 /// The one point the search starts from: the caller's `initial_rho` where its length fits, else
 /// `heuristic_log_lambdas`, else `ρ = 0`, which is `λ = 1` on the normalized penalties. It is
 /// clamped into the model's domain (SPEC 20, #2902).
@@ -306,40 +288,18 @@ fn eval_seed_restoring_rays(
     }
 }
 
-/// A solver's claim that the certificate has accepted. Only this enters `best`, so that a status
-/// flag ranks nothing.
-struct CertifiedOuterCandidate(OuterResult);
-
-impl CertifiedOuterCandidate {
-    fn from_solver_claim(
-        obj: &mut dyn OuterObjective,
-        config: &OuterConfig,
-        context: &str,
-        mut candidate: OuterResult,
-    ) -> Result<Self, (OuterResult, EstimationError)> {
-        // A screening, without a Hessian (#2359). A stationary point with the wrong curvature
-        // passes here and is refused at the end.
-        match certify_outer_optimality_with_fidelity(
-            obj,
-            config,
-            context,
-            &mut candidate,
-            CertificationFidelity::Screening,
-        ) {
-            Ok(certificate) => {
-                candidate.criterion_certificate = Some(certificate);
-                Ok(Self(candidate))
-            }
-            Err(error) => Err((candidate, error)),
-        }
-    }
-
-    fn result(&self) -> &OuterResult {
-        &self.0
-    }
-
-    fn into_result(self) -> OuterResult {
-        self.0
+/// Screen a solver's claim with the certificate, without a Hessian (#2359). A stationary point with
+/// the wrong curvature passes here and is refused at the end.
+fn screen_claim(
+    obj: &mut dyn OuterObjective,
+    config: &OuterConfig,
+    context: &str,
+    mut claim: OuterResult,
+) -> Result<OuterResult, (OuterResult, EstimationError)> {
+    let fidelity = CertificationFidelity::Screening;
+    match certify_outer_optimality_with_fidelity(obj, config, context, &mut claim, fidelity) {
+        Ok(_) => Ok(claim),
+        Err(error) => Err((claim, error)),
     }
 }
 
@@ -448,7 +408,7 @@ struct RankRun {
 
 /// How the search from the start ended.
 enum SearchEnd {
-    Certified(CertifiedOuterCandidate),
+    Certified(OuterResult),
     /// Without a certificate: the state it ended at, and what is said where that has no value.
     Unfinished { state: Option<OuterResult>, refusal: EstimationError },
 }
@@ -1028,8 +988,7 @@ impl Search<'_> {
             ));
             return Ok((spent, SearchEnd::Unfinished { state: Some(candidate), refusal }));
         }
-        let judged = CertifiedOuterCandidate::from_solver_claim(obj, config, context, candidate);
-        let end = match judged {
+        let end = match screen_claim(obj, config, context, candidate) {
             Ok(certified) => SearchEnd::Certified(certified),
             Err((state, error)) => {
                 log::debug!(
@@ -1088,7 +1047,7 @@ impl Search<'_> {
         beaten: LowerState,
         may_search: bool,
         spent: usize,
-    ) -> Result<PlanRunOutcome, EstimationError> {
+    ) -> Result<OuterResult, EstimationError> {
         let Search { config, context, cap, plan, .. } = *self;
         let LowerState { value, band, refusal } = beaten;
         lower.final_value = value;
@@ -1101,71 +1060,69 @@ impl Search<'_> {
             plateau.final_value,
             lower.rho.to_vec(),
         );
-        let continuation = match refusal {
-            Some(refusal) => DominanceContinuationStop::Failed {
-                error: format!(
-                    "re-evaluating the checkpoint at its own rho was refused: {refusal}"
-                ),
-            },
-            None if !may_search => DominanceContinuationStop::NotRun,
-            None => {
-                let mut retry_config = config.clone();
-                // It judges what it certifies against the state it starts from, so it cannot
-                // publish the optimum that state just beat (#2953).
-                retry_config.carried_checkpoint = Some(carried_checkpoint_of(&lower));
-                retry_config.initial_rho = Some(lower.rho.clone());
-                let (stop, state) =
-                    match run_outer_with_plan(obj, &retry_config, context, cap, plan, false) {
-                        // Screened only: if the final certificate refuses it, the declined optimum
-                        // is reported with the refusal (#2953).
-                        Ok(PlanRunOutcome::Converged(mut certified)) => {
-                            let declined = DominatedPlateauRecord {
-                                plateau_rho: plateau.rho,
-                                plateau_value: plateau.final_value,
-                                gap,
-                                band,
-                                continuation: DominanceContinuationStop::Certified {
-                                    final_value: certified.final_value,
-                                },
-                            };
-                            certified.dominated_plateau = lowest_dominated_plateau(
-                                certified.dominated_plateau.take(),
-                                Some(declined),
-                            );
-                            certified.iterations = certified.iterations.saturating_add(spent);
-                            return Ok(PlanRunOutcome::Converged(certified));
-                        }
-                        Ok(PlanRunOutcome::Exhausted(state)) => {
-                            let final_value = state.final_value;
-                            (DominanceContinuationStop::Exhausted { final_value }, Some(state))
-                        }
-                        Ok(PlanRunOutcome::DominatedPlateau(again)) => {
-                            let plateau_value = again.plateau.final_value;
-                            let stop = DominanceContinuationStop::DominatedAgain { plateau_value };
-                            (stop, Some(again.incumbent))
-                        }
-                        Err(error) => {
-                            (DominanceContinuationStop::Failed { error: error.to_string() }, None)
-                        }
-                    };
-                log::debug!("[OUTER] {context}: the search from the lower state: {stop} (#2627)");
+        let mut declined = DominatedPlateauRecord {
+            plateau_rho: plateau.rho,
+            plateau_value: plateau.final_value,
+            gap,
+            band,
+            continuation: DominanceContinuationStop::NotRun,
+        };
+        if let Some(refusal) = refusal {
+            let error =
+                format!("re-evaluating the checkpoint at its own rho was refused: {refusal}");
+            declined.continuation = DominanceContinuationStop::Failed { error };
+        } else if may_search {
+            let mut retry_config = config.clone();
+            // It judges what it certifies against the state it starts from, so it cannot publish
+            // the optimum that state just beat (#2953).
+            retry_config.carried_checkpoint = Some(carried_checkpoint_of(&lower));
+            retry_config.initial_rho = Some(lower.rho.clone());
+            let ended = run_outer_with_plan(obj, &retry_config, context, cap, plan, false);
+            declined.continuation = match &ended {
+                Ok(end) if end.converged() => {
+                    DominanceContinuationStop::Certified { final_value: end.final_value }
+                }
+                Ok(end) => match &end.dominated_plateau {
+                    Some(again) => DominanceContinuationStop::DominatedAgain {
+                        plateau_value: again.plateau_value,
+                    },
+                    None => DominanceContinuationStop::Exhausted { final_value: end.final_value },
+                },
+                Err(error) => DominanceContinuationStop::Failed { error: error.to_string() },
+            };
+            log::debug!(
+                "[OUTER] {context}: the search from the lower state: {} (#2627)",
+                declined.continuation
+            );
+            match ended {
+                // Screened only: if the final certificate refuses it, the declined optimum is
+                // reported with the refusal (#2953).
+                Ok(mut certified) if certified.converged() => {
+                    certified.dominated_plateau = lowest_dominated_plateau(
+                        certified.dominated_plateau.take(),
+                        Some(declined),
+                    );
+                    certified.iterations = certified.iterations.saturating_add(spent);
+                    return Ok(certified);
+                }
                 // The whole result: its other fields describe its own point, and a gradient left
                 // from another one once certified a point that was not stationary (#2953).
-                if let Some(state) = state.filter(|state| state.final_value < value) {
-                    lower = state;
-                }
-                stop
+                Ok(state) if state.final_value < value => lower = state,
+                Ok(_) | Err(_) => {}
             }
-        };
+        }
         lower.iterations = spent;
-        let incumbent = lower;
-        let declined = DominatedPlateau { plateau, incumbent, gap, band, continuation };
-        Ok(PlanRunOutcome::DominatedPlateau(declined))
+        lower.dominated_plateau = Some(declined);
+        Ok(lower)
     }
 }
 
-/// One attempt with one plan. The new starts from a saddle and from a lower evaluated state are
-/// taken only with `allow_certify_reseed`, and a retry runs without, so that none recurses.
+/// One attempt with one plan. Without a certificate ([`OuterResult::converged`]) what it returns is
+/// a state to go on from, never a fit. A certified optimum that an evaluated state beat is named in
+/// that state's `dominated_plateau`.
+///
+/// The new starts from a saddle and from a lower evaluated state are taken only with
+/// `allow_certify_reseed`, and a retry runs without, so that none recurses.
 pub(crate) fn run_outer_with_plan(
     obj: &mut dyn OuterObjective,
     config: &OuterConfig,
@@ -1173,7 +1130,7 @@ pub(crate) fn run_outer_with_plan(
     cap: &OuterCapability,
     the_plan: &OuterPlan,
     allow_certify_reseed: bool,
-) -> Result<PlanRunOutcome, EstimationError> {
+) -> Result<OuterResult, EstimationError> {
     if the_plan.solver == Solver::Bfgs && cap.gradient != Derivative::Analytic {
         return Err(EstimationError::RemlOptimizationFailed(format!(
             "{context}: outer BFGS requires an analytic gradient capability; no non-analytic \
@@ -1194,8 +1151,7 @@ pub(crate) fn run_outer_with_plan(
     // optimum has to lie no higher. It begins with an earlier attempt's (#2953).
     let mut checkpoint = config.carried_checkpoint.clone();
     let (state, refusal) = match end {
-        SearchEnd::Certified(certified) => {
-            let mut winner = certified.into_result();
+        SearchEnd::Certified(mut winner) => {
             if let Some(lower) = checkpoint
                 && let Some(beaten) = search.lower_state(obj, &winner, &lower)?
             {
@@ -1205,7 +1161,7 @@ pub(crate) fn run_outer_with_plan(
             // evaluation of that certificate is the state the fit is assembled from.
             winner.iterations = spent;
             install_terminal_state(obj, &winner.rho, the_plan)?;
-            return Ok(PlanRunOutcome::Converged(winner));
+            return Ok(winner);
         }
         SearchEnd::Unfinished { state, refusal } => (state, refusal),
     };
@@ -1228,7 +1184,10 @@ pub(crate) fn run_outer_with_plan(
         retry_config.initial_rho = Some(reseed);
         obj.reset();
         match run_outer_with_plan(obj, &retry_config, context, cap, the_plan, false) {
-            Ok(outcome) => return Ok(with_enclosing_attempt_ledger(outcome, spent)),
+            Ok(mut end) => {
+                end.iterations = end.iterations.saturating_add(spent);
+                return Ok(end);
+            }
             Err(retry_error) => log::debug!(
                 "[OUTER] {context}: saddle-escape reseed retry failed ({retry_error}); \
                  reporting the first attempt"
@@ -1239,7 +1198,7 @@ pub(crate) fn run_outer_with_plan(
         return Err(refusal);
     };
     checkpoint.iterations = spent;
-    Ok(PlanRunOutcome::Exhausted(checkpoint))
+    Ok(checkpoint)
 }
 
 /// Bring the objective to the state of the point `rho`. An objective that starts every inner solve
@@ -1354,12 +1313,11 @@ fn accepted_where_it_stands(
     seed: &Array1<f64>,
     bounds: &(Array1<f64>, Array1<f64>),
     context: &str,
-) -> Option<Result<CertifiedOuterCandidate, EstimationError>> {
+) -> Option<Result<OuterResult, EstimationError>> {
     let cost = claim_prior_terminal_certificate(obj, config, seed, bounds, context)?;
     let mut claim = OuterResult::new(seed.clone(), cost, 0, true, *plan);
     claim.origin = OuterResultOrigin::SeedAcceptedWithoutIteration;
-    let judged = CertifiedOuterCandidate::from_solver_claim(obj, config, context, claim);
-    Some(judged.map_err(|(_, error)| error))
+    Some(screen_claim(obj, config, context, claim).map_err(|(_, error)| error))
 }
 
 /// Accept an earlier fit's certified point where it stands, or decline (#3002,
@@ -1389,8 +1347,7 @@ pub(crate) fn resume_prior_certificate(
         .ok_or_else(|| {
             declined("the point is not certified for this search's criterion".to_string())
         })?
-        .map_err(|error| declined(format!("the analytic certificate refused it: {error}")))?
-        .into_result();
+        .map_err(|error| declined(format!("the analytic certificate refused it: {error}")))?;
     install_terminal_state(obj, &result.rho, &the_plan)?;
     Ok(result)
 }

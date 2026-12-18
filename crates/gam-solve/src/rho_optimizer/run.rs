@@ -594,36 +594,6 @@ impl OuterProblem {
     }
 }
 
-/// How one attempt of a plan ended. An exhausted one carries a checkpoint to resume from, which
-/// never becomes a fit.
-pub(crate) enum PlanRunOutcome {
-    Converged(OuterResult),
-    Exhausted(OuterResult),
-    /// A certified candidate an evaluated state beat (#2596, #2627); see
-    /// [`DominatedPlateau`].
-    DominatedPlateau(DominatedPlateau),
-}
-
-/// A certified candidate that an evaluated but uncertified state of the same attempt beats by more
-/// than the dominance band (#2596, #2627, #4024). A certificate says that a point is stationary,
-/// not that it is the best one measured: on a face of the domain the criterion is flat and a seed
-/// there certifies in no iterations, whatever its value, while a search in the interior that got
-/// far lower may fail to certify. The candidate is not published, and the search goes on from the
-/// lower state.
-pub(crate) struct DominatedPlateau {
-    /// The certified candidate the attempt declined to publish.
-    pub(crate) plateau: OuterResult,
-    /// The lowest state of the attempt, evaluated again, or with its stored value where the
-    /// objective refused that (#2953). A continuation that ends lower moves it there.
-    pub(crate) incumbent: OuterResult,
-    /// The plateau's value less the incumbent's, at the decline.
-    pub(crate) gap: f64,
-    /// The band the gap was judged against (`outer_dominance_band`; #4024).
-    pub(crate) band: f64,
-    /// How the search from the incumbent ended (#2953).
-    pub(crate) continuation: DominanceContinuationStop,
-}
-
 /// How the search from the state that beat a declined certified optimum ended (#2953).
 #[derive(Clone, Debug, PartialEq)]
 pub enum DominanceContinuationStop {
@@ -660,8 +630,12 @@ impl std::fmt::Display for DominanceContinuationStop {
     }
 }
 
-/// A [`DominatedPlateau`] as the result carries it, so that a terminal refusal can report it
-/// (#2953).
+/// A certified optimum that an evaluated state without a certificate beat by more than the
+/// dominance band (#2596, #2627, #4024). A certificate says that a point is stationary, not that it
+/// is the best one measured: on a face of the domain the criterion is flat and a seed there
+/// certifies in no iterations, whatever its value, while a search in the interior that got far
+/// lower may fail to certify. The optimum is not published, and the search goes on from the lower
+/// state. That carries this record, so that a terminal refusal can report it (#2953).
 #[derive(Clone, Debug, PartialEq)]
 pub struct DominatedPlateauRecord {
     /// Where the declined optimum sits.
@@ -1723,68 +1697,55 @@ pub(super) fn outer_nonconvergence_error(
     // Why the search stopped here, in every refusal: "7 outer iterations" at 75 times the bound,
     // with nothing railed, leaves exactly that open (#1561, #1575). `converged` separates a solver
     // that claimed convergence, which alone is resumed (#2273, #2374), from one that ran out.
-    let reason = format!(
-        "{reason}; solver provenance: origin={:?}, plan={}, claimed_converged={}{}{}",
-        result.origin,
-        result.plan_used,
-        result.solver_claimed_convergence(),
+    let mut facts = vec![
+        format!("{reason}; solver provenance: origin={:?}", result.origin),
+        format!("plan={}", result.plan_used),
+        format!("claimed_converged={}", result.solver_claimed_convergence()),
         // The test the solver applied and what it was judged against (#2547), or that it made no
         // claim of stationarity.
-        result
-            .solver_termination
-            .map(|t| {
-                let evidence = match t.stationarity_evidence() {
-                    Some(e) => format!(
-                        " [measured={:.6e} vs threshold={:.6e}, {:?}, {:?}]",
-                        e.measured, e.threshold, e.norm, e.scaling
-                    ),
-                    None => " [made no stationarity claim]".to_string(),
-                };
-                format!(", termination={t}{evidence}")
-            })
-            .unwrap_or_else(|| ", termination=<no opt solver produced this result>".to_string()),
-        result
-            .converged_via()
-            .map(|via| format!(", converged_via={via:?}"))
-            .unwrap_or_default(),
-    );
+        match result.solver_termination {
+            Some(t) => match t.stationarity_evidence() {
+                Some(e) => format!(
+                    "termination={t} [measured={:.6e} vs threshold={:.6e}, {:?}, {:?}]",
+                    e.measured, e.threshold, e.norm, e.scaling
+                ),
+                None => format!("termination={t} [made no stationarity claim]"),
+            },
+            None => "termination=<no opt solver produced this result>".to_string(),
+        },
+    ];
+    facts.extend(result.converged_via().map(|via| format!("converged_via={via:?}")));
     // The window of a cost stall: reported, and no bound reads it (#2817).
-    let reason = match result.cost_stall_probe_scale {
-        Some((noise_floor, probe_radius)) => format!(
-            "{reason}, cost_stall_window=[noise_floor={noise_floor:.6e}, \
-             probe_radius={probe_radius:.6e}]"
-        ),
-        None => reason,
-    };
+    facts.extend(result.cost_stall_probe_scale.map(|(noise_floor, probe_radius)| {
+        format!(
+            "cost_stall_window=[noise_floor={noise_floor:.6e}, probe_radius={probe_radius:.6e}]"
+        )
+    }));
     // Where the kept rank ended: the rank, the trials refused, and the band that was missed
     // (#2939).
-    let reason = match &result.rank_boundary_stall {
-        Some(stall) => format!(
-            "{reason}, rank_boundary=[kept_rank={}, refused_trials={}, band={:.6e}: every \
-             trial in the filled window kept a different rank, so the search stopped where its \
-             rank ends]",
+    facts.extend(result.rank_boundary_stall.as_ref().map(|stall| {
+        format!(
+            "rank_boundary=[kept_rank={}, refused_trials={}, band={:.6e}: every trial in the \
+             filled window kept a different rank, so the search stopped where its rank ends]",
             stall.kept_rank, stall.refused_trials, stall.band,
-        ),
-        None => reason,
-    };
-    let reason = match &result.refused_trials {
-        Some(RefusedTrials { count, last_reason }) => format!(
-            "{reason}, trials refused by the objective since the last accepted step: {count}, \
-             the last one: {last_reason}"
-        ),
-        None => reason,
-    };
-    let reason = match result.line_search_failure {
-        Some((failure_reason, max_attempts)) => format!(
-            "{reason}, line_search={failure_reason:?} after {max_attempts} attempt(s) \
-             [StepSizeTooSmall = the direction descended but no step improved the \
-             objective; MaxAttempts = the bracket never closed]"
-        ),
-        None => reason,
-    };
+        )
+    }));
+    facts.extend(result.refused_trials.as_ref().map(|refused| {
+        format!(
+            "trials refused by the objective since the last accepted step: {}, the last one: {}",
+            refused.count, refused.last_reason
+        )
+    }));
+    facts.extend(result.line_search_failure.map(|(failure_reason, max_attempts)| {
+        format!(
+            "line_search={failure_reason:?} after {max_attempts} attempt(s) [StepSizeTooSmall = \
+             the direction descended but no step improved the objective; MaxAttempts = the \
+             bracket never closed]"
+        )
+    }));
     EstimationError::RemlDidNotConverge {
         context: context.to_string(),
-        reason,
+        reason: facts.join(", "),
         iterations: result.iterations,
         final_value: result.final_value,
         projected_grad_norm,
@@ -3672,13 +3633,13 @@ pub(crate) fn run_outer(
     // own evaluation is the state that the fit is assembled from, bit by bit.
     let certify_and_install = |obj: &mut dyn OuterObjective,
                                result: &mut OuterResult|
-     -> Result<OuterCriterionCertificate, EstimationError> {
+     -> Result<(), EstimationError> {
         // The state of `result.rho`, and not of the last point the search tried: a start for β
         // restores no weights, factors or link. The reset makes it a real installation instead of a
         // stored value. An objective outside `terminal_state_is_reset` keeps the state its
         // evaluation depends on.
         install_terminal_state(obj, &result.rho, &result.plan_used)?;
-        certify_outer_optimality(obj, config, context, result)
+        certify_outer_optimality(obj, config, context, result).map(drop)
     };
     // Where the certificate refuses and says where to start again ([`OuterResult::reseed`]), the
     // search runs from there and is certified in turn (#2348, #2357, #2392), whether or not the
@@ -3699,8 +3660,8 @@ pub(crate) fn run_outer(
     let mut saddle_escapes = 0usize;
     let outcome = loop {
         let (refusal, reseed) = match certify_and_install(obj, &mut result) {
-            Ok(certificate) => match fall_from_certified_point(obj, config, context, &mut result)? {
-                None => break Ok(certificate),
+            Ok(()) => match fall_from_certified_point(obj, config, context, &mut result)? {
+                None => break Ok(()),
                 Some((refusal, reseed)) => {
                     if stands.as_ref().is_none_or(|one| result.final_value < one.final_value) {
                         stands = Some(result.clone());
@@ -3774,7 +3735,7 @@ pub(crate) fn run_outer(
         }
     };
     let lower = |stands: &OuterResult| outcome.is_ok() && result.final_value < stands.final_value;
-    let certificate = match stands.filter(|stands| !lower(stands)) {
+    match stands.filter(|stands| !lower(stands)) {
         None => outcome?,
         Some(stands) => {
             log::warn!("[OUTER] {context}: {NOTHING_LOWER_CERTIFIED}");
@@ -3782,10 +3743,9 @@ pub(crate) fn run_outer(
                 log::debug!("[OUTER] {context}: the search from the lower state ended: {refusal}");
             }
             result = stands;
-            certify_and_install(obj, &mut result)?
+            certify_and_install(obj, &mut result)?;
         }
-    };
-    result.criterion_certificate = Some(certificate);
+    }
     Ok(result)
 }
 
@@ -3943,7 +3903,7 @@ pub(crate) fn run_outer_uncertified(
             }
         }
         if attempt_idx > 0 {
-            log::trace!("[OUTER] {context}: primary plan failed; falling back to {the_plan}");
+            log::trace!("[OUTER] {context}: the search goes on with {the_plan}");
         }
         log_plan(context, attempt_cap, &the_plan);
 
@@ -3970,83 +3930,46 @@ pub(crate) fn run_outer_uncertified(
         }
         // An exhausted budget is no reason to search on: the checkpoint goes to the certificate,
         // which accepts only a stationary point (SPEC 21 and 23, #2817).
-        let outcome = match run_outer_with_plan(
-            obj,
-            &attempt_config,
-            context,
-            attempt_cap,
-            &the_plan,
-            true,
-        ) {
-            Ok(PlanRunOutcome::Converged(result) | PlanRunOutcome::Exhausted(result)) => Ok(result),
-            Ok(PlanRunOutcome::DominatedPlateau(dominated)) => {
-                log::debug!(
-                    "[OUTER] {context}: attempt {} (plan={the_plan}) declined a certified \
-                     winner at cost {:.6e}, dominated by an evaluated state at cost {:.6e} \
-                     (gap {:.3e} > dominance band {:.3e}); that state is the resume \
-                     checkpoint (#2596, #2627)",
-                    attempt_idx + 1,
-                    dominated.plateau.final_value,
-                    dominated.incumbent.final_value,
-                    dominated.gap,
-                    dominated.band,
-                );
-                dominated_plateau = lowest_dominated_plateau(
-                    dominated_plateau,
-                    Some(DominatedPlateauRecord {
-                        plateau_rho: dominated.plateau.rho,
-                        plateau_value: dominated.plateau.final_value,
-                        gap: dominated.gap,
-                        band: dominated.band,
-                        continuation: dominated.continuation,
-                    }),
-                );
-                Ok(dominated.incumbent)
-            }
-            Err(e) => Err(e),
-        };
-
-        match outcome {
-            Ok(mut result) => {
-                if result.solver_claimed_convergence() {
-                    result.iterations = result.iterations.saturating_add(spent_iterations);
-                    result.dominated_plateau =
-                        lowest_dominated_plateau(result.dominated_plateau.take(), dominated_plateau);
-                    return Ok(result);
-                }
-
-                spent_iterations = spent_iterations.saturating_add(result.iterations);
-                if result.final_value.is_finite() {
-                    if result.domain_wall_refusals > 0 {
-                        // The first one: a later wall is the last plan's own.
-                        walled_incumbent.get_or_insert_with(|| result.clone());
-                    } else if ladder_incumbent
-                        .as_ref()
-                        .is_none_or(|incumbent| result.final_value < incumbent.final_value)
-                    {
-                        ladder_incumbent = Some(result.clone());
-                    }
-                }
-                retain_best_outer_checkpoint(&mut best_checkpoint, result);
-
-                let message = format!(
-                    "{context}: attempt {} (plan={the_plan}) exhausted without convergence",
-                    attempt_idx + 1
-                );
-                log::trace!("[OUTER] {message}; trying degraded fallback plan");
-                last_error = Some(EstimationError::RemlOptimizationFailed(message));
-            }
-            Err(e) => {
-                if e.is_fatal_outer_evaluation() {
-                    return Err(e);
-                }
+        let searched =
+            run_outer_with_plan(obj, &attempt_config, context, attempt_cap, &the_plan, true);
+        let mut result = match searched {
+            Ok(result) => result,
+            Err(error) if error.is_fatal_outer_evaluation() => return Err(error),
+            Err(error) => {
                 log::trace!(
-                    "[OUTER] {context}: attempt {} (plan={the_plan}) failed: {e}",
+                    "[OUTER] {context}: attempt {} (plan={the_plan}) failed: {error}",
                     attempt_idx + 1
                 );
-                last_error = Some(e);
+                last_error = Some(error);
+                continue;
+            }
+        };
+        let declined = result.dominated_plateau.take();
+        if result.solver_claimed_convergence() {
+            result.iterations = result.iterations.saturating_add(spent_iterations);
+            result.dominated_plateau = lowest_dominated_plateau(declined, dominated_plateau);
+            return Ok(result);
+        }
+        dominated_plateau = lowest_dominated_plateau(dominated_plateau, declined);
+        spent_iterations = spent_iterations.saturating_add(result.iterations);
+        if result.final_value.is_finite() {
+            if result.domain_wall_refusals > 0 {
+                // The first one: a later wall is the last plan's own.
+                walled_incumbent.get_or_insert_with(|| result.clone());
+            } else if ladder_incumbent
+                .as_ref()
+                .is_none_or(|incumbent| result.final_value < incumbent.final_value)
+            {
+                ladder_incumbent = Some(result.clone());
             }
         }
+        retain_best_outer_checkpoint(&mut best_checkpoint, result);
+        let message = format!(
+            "{context}: attempt {} (plan={the_plan}) exhausted without convergence",
+            attempt_idx + 1
+        );
+        log::trace!("[OUTER] {message}");
+        last_error = Some(EstimationError::RemlOptimizationFailed(message));
     }
 
     if let Some(mut checkpoint) = best_checkpoint {

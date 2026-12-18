@@ -123,10 +123,7 @@ fn a_level_trial_above_the_start_is_not_where_a_search_ends_3279() {
         &plan(&capability),
         false,
     );
-    let end = match outcome.expect("an end") {
-        PlanRunOutcome::DominatedPlateau(declined) => declined.incumbent,
-        PlanRunOutcome::Converged(end) | PlanRunOutcome::Exhausted(end) => end,
-    };
+    let end = outcome.expect("an end");
     assert!(objective.asked.iter().any(|(_, rho)| rho[0] > 30.0), "the plateau was never tried");
     assert!(end.final_value <= shelf(&start).cost, "ended at {}, {}", end.rho, end.final_value);
 }
