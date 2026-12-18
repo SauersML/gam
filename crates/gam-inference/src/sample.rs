@@ -41,15 +41,16 @@ use gam_models::survival::construction::{
     normalize_survival_time_pair, resolved_survival_time_basis_config_from_build,
 };
 use gam_models::survival::predict::{
-    SurvivalPredictEstimand, SurvivalPredictRequest, fit_result_from_saved_model_for_prediction,
-    fitted_survival_rows, require_saved_survival_likelihood_mode,
+    FittedSurvivalRows, SurvivalPredictEstimand, SurvivalPredictRequest,
+    fit_result_from_saved_model_for_prediction, fitted_survival_rows,
+    require_saved_survival_likelihood_mode,
     resolve_saved_survival_time_columns, resolve_termspec_for_prediction,
     saved_baseline_timewiggle_components, saved_survival_runtime_baseline_config,
 };
 use gam_models::survival::{
-    PenaltyBlock, PenaltyBlocks, SurvivalBaselineOffsets, SurvivalLocationScalePosterior,
-    SurvivalTimeCovarInputs, WorkingModelSurvival, covariate_penalty_blocks,
-    survival_event_code_from_value,
+    LatentSurvivalPosterior, PenaltyBlock, PenaltyBlocks, SurvivalBaselineOffsets,
+    SurvivalLocationScalePosterior, SurvivalTimeCovarInputs, WorkingModelSurvival,
+    covariate_penalty_blocks, survival_event_code_from_value,
 };
 use gam_models::fit_orchestration::drivers::BoundedTangent;
 use gam_models::gamlss::{LocationScalePosterior, SavedRows};
@@ -201,7 +202,7 @@ fn saved_event_codes(
 ///   the coefficients of a learned link.
 /// * `Survival`: a Royston-Parmar or Weibull fit runs reflective HMC on its exact
 ///   posterior, inside the cone its time coefficients were fitted on, once for each
-///   event type. So does a location-scale fit on its own. Marginal-slope and latent
+///   event type. So do a location-scale and a latent fit on their own. Marginal-slope
 ///   survival models draw the Laplace posterior.
 /// * Location-scale models run the same sampler on their exact posterior, with the
 ///   coefficients of a link wiggle inside their constraints.
@@ -543,8 +544,47 @@ fn survival_location_scale_posterior(
     col_map: &HashMap<String, usize>,
     training_headers: Option<&Vec<String>>,
 ) -> Result<SurvivalLocationScalePosterior, String> {
+    let rows = saved_survival_rows(model, data, col_map, training_headers)?;
+    let events = saved_event_codes(model, data, col_map, 1)?.mapv(f64::from);
+    let weights = saved_prior_weights(model, data, col_map)?;
+    SurvivalLocationScalePosterior::of_saved(model, rows, events, weights)
+}
+
+/// Draws of a latent survival model from its own likelihood. A fit that armed its Jeffreys prior
+/// stays with the approximation, since the density has no such term.
+fn sample_latent_survival(
+    model: &SavedModel,
+    data: ArrayView2<'_, f64>,
+    col_map: &HashMap<String, usize>,
+    training_headers: Option<&Vec<String>>,
+    cfg: &SamplingConfig,
+) -> Result<PosteriorSamples, String> {
+    const CONTEXT: &str = "latent survival posterior";
+    let fit = fit_result_from_saved_model_for_prediction(model)?;
+    if fit.artifacts.jeffreys_arming_evidence.is_some() {
+        return sample_approximation(model, cfg, CONTEXT);
+    }
+    saved_cone(model, &fit).map_err(|reason| format!("{CONTEXT}: {reason}"))?;
+    let rows = saved_survival_rows(model, data, col_map, training_headers)?;
+    let events = saved_event_codes(model, data, col_map, 1)?;
+    let weights = saved_prior_weights(model, data, col_map)?;
+    let posterior = LatentSurvivalPosterior::of_saved(model, rows, events, weights)
+        .map_err(|reason| format!("{CONTEXT}: {reason}"))?;
+    let chain = || -> LogDensity<'_> {
+        Box::new(|beta, gradient| posterior.log_density(beta, gradient))
+    };
+    sample_saved_posterior(&fit, cfg, Some(&chain))
+}
+
+/// The rows on which the likelihood of a saved survival model stands.
+fn saved_survival_rows(
+    model: &SavedModel,
+    data: ArrayView2<'_, f64>,
+    col_map: &HashMap<String, usize>,
+    training_headers: Option<&Vec<String>>,
+) -> Result<FittedSurvivalRows, String> {
     let [primary_offset, noise_offset] = saved_offsets(model, data, col_map)?;
-    let rows = fitted_survival_rows(&SurvivalPredictRequest {
+    fitted_survival_rows(&SurvivalPredictRequest {
         model,
         data,
         col_map,
@@ -555,10 +595,7 @@ fn survival_location_scale_posterior(
         with_uncertainty: false,
         estimand: SurvivalPredictEstimand::Plugin,
     })
-    .map_err(|error| error.to_string())?;
-    let events = saved_event_codes(model, data, col_map, 1)?.mapv(f64::from);
-    let weights = saved_prior_weights(model, data, col_map)?;
-    SurvivalLocationScalePosterior::of_saved(model, rows, events, weights)
+    .map_err(|error| error.to_string())
 }
 
 fn sample_standard(
@@ -1021,9 +1058,10 @@ fn sample_survival(
         SurvivalLikelihoodMode::LocationScale => {
             return sample_survival_location_scale(model, data, col_map, training_headers, cfg);
         }
-        SurvivalLikelihoodMode::Latent
-        | SurvivalLikelihoodMode::LatentBinary
-        | SurvivalLikelihoodMode::MarginalSlope => {
+        SurvivalLikelihoodMode::Latent | SurvivalLikelihoodMode::LatentBinary => {
+            return sample_latent_survival(model, data, col_map, training_headers, cfg);
+        }
+        SurvivalLikelihoodMode::MarginalSlope => {
             return sample_approximation(model, cfg, "survival posterior");
         }
     };
