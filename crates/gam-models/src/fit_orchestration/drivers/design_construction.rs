@@ -3292,7 +3292,7 @@ fn fit_bounded_term_collection_with_design(
         profiled_gaussian_standard_deviation,
     )?;
     let standard_deviation = dispersion.phi().sqrt();
-    let log_likelihood = gam_solve::pirls::fitted_log_likelihood(
+    let (log_likelihood, log_likelihood_normalization) = gam_solve::pirls::fitted_log_likelihood(
         y,
         eta_state.eta.view(),
         &glm_likelihood,
@@ -3426,7 +3426,7 @@ fn fit_bounded_term_collection_with_design(
                 lambdas,
                 likelihood_scale: glm_likelihood.scale,
                 likelihood_family: Some(glm_likelihood.spec),
-                log_likelihood_normalization: gam_problem::LogLikelihoodNormalization::Full,
+                log_likelihood_normalization,
                 log_likelihood,
                 deviance,
                 reml_score: fit_objective,
