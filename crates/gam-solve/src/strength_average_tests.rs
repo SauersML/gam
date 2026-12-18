@@ -659,14 +659,15 @@ fn a_held_coefficient_takes_no_part_in_what_the_others_lose() {
 }
 
 /// The powers of `x` between 1 and 1.01 are almost the same column, and two penalties hold every
-/// coefficient. Their narrowed directions span the same space twice, and the sum
-/// `1 + MᵀH⁻¹M` was rounded to a matrix without a factor.
+/// coefficient. The response is noise, so each penalty wants to be far stronger than it is. Their
+/// narrowed directions then span the same space twice, and the sum `1 + MᵀH⁻¹M` was rounded to a
+/// matrix without a factor.
 #[test]
 fn columns_that_are_almost_the_same_have_an_average() {
     let powers = 16;
     let x = |row: usize| 1.0 + 0.01 * (row as f64 + 0.5) / 200.0;
     let design = Array2::from_shape_fn((200, powers), |(row, power)| x(row).powi(power as i32));
-    let y = Array1::from_shape_fn(200, |row| (600.0 * x(row)).sin() + 0.3 * (2.3 * row as f64).cos());
+    let y = Array1::from_shape_fn(200, |row| 0.3 * (2.3 * row as f64).cos());
     let by_degree = Array2::from_diag(&Array1::from_shape_fn(powers, |power| (power as f64 + 1.0).powi(2)));
     let roots = [by_degree, Array2::eye(powers)];
     let example = Example::of(design.clone(), y, roots.iter().map(|root| penalty(root.clone(), 0, powers)).collect());
@@ -686,7 +687,7 @@ fn columns_that_are_almost_the_same_have_an_average() {
         }
         .smoothing_correction(&inverse_root, &Array2::zeros((2, 2)), &Array2::zeros((powers, 2)), None)
         .expect("an average");
-        assert!(correction.narrowing.ncols() > powers, "too few directions lose variance");
+        assert_eq!(correction.narrowing.ncols(), 2 * powers, "every direction loses variance");
         let root = correction.covariance_root(&inverse_root);
         let conditional = inverse_root.dot(&inverse_root.t()) * 0.05;
         let size = conditional.diag().iter().fold(0.0_f64, |size, &value| size.max(value));
