@@ -1,7 +1,7 @@
 //! A Duchon basis on given centers, for use outside a formula fit.
 //!
 //! A formula smooth rotates its kernel columns into a chart of the data it is fitted on and stores
-//! that chart with the model (`BasisMetadata::Duchon::radial_reparam`). Here the columns are
+//! that chart with the model (`DuchonBasisSpec::radial_reparam`). Here the columns are
 //! `Φ(t) = [α·K(t, C)·Z, P(t − origin)]` and depend on the centers alone, so the design, its
 //! derivatives and the penalty describe one function whatever rows they are asked at.
 
@@ -397,17 +397,14 @@ mod tests {
                 radial_reparam: None,
             };
             let built = build_duchon_basis(data.view(), &spec).expect("the formula smooth");
-            let BasisMetadata::Duchon { centers, input_scale, radial_reparam: Some(chart), .. } =
-                &built.metadata
-            else {
-                panic!("a Duchon smooth stores its chart");
-            };
+            let centers = built.spec.center_strategy.centers().expect("its centers");
+            let chart = built.spec.radial_reparam.as_ref().expect("its chart");
             let smooth = built
                 .design
                 .try_to_dense_by_chunks("the formula smooth")
                 .expect("a dense design");
             let fixed = FixedDuchonBasis::new(centers.view(), 2, &[None], None, Some(power))
-                .and_then(|basis| basis.design((&data / input_scale.get()).view()))
+                .and_then(|basis| basis.design(data.view()))
                 .expect("the fixed basis");
             let kernel_columns = chart.nrows();
             let rotated = fixed.slice(s![.., ..kernel_columns]).dot(chart);

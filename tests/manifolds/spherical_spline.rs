@@ -3,7 +3,6 @@ use gam::basis::{
     BasisBuildResult, CenterStrategy, PenaltySource, SphereMethod, SphereWahbaKernel,
     SphericalSplineBasisSpec, build_spherical_spline_basis,
 };
-use gam::terms::basis::BasisMetadata;
 use gam::terms::smooth::SmoothBasisSpec;
 use ndarray::{Array2, Axis, array, concatenate, s};
 
@@ -12,7 +11,10 @@ fn points() -> Array2<f64> {
     array![[-80.0, -170.0], [-40.0, -60.0], [0.0, 0.0], [35.0, 80.0], [70.0, 160.0]]
 }
 
-fn penalty(basis: &BasisBuildResult, source: PenaltySource) -> &Array2<f64> {
+fn penalty(
+    basis: &BasisBuildResult<SphericalSplineBasisSpec>,
+    source: PenaltySource,
+) -> &Array2<f64> {
     let found = basis.active_penalties.iter().find(|penalty| penalty.info.source == source);
     &found.unwrap_or_else(|| panic!("no {source:?} penalty")).matrix
 }
@@ -59,19 +61,12 @@ fn spherical_basis_builds_raw_wahba_design_and_penalties() {
         .map(|source| penalty(&basis, source));
     let sizes = norm(first) * norm(second);
     assert!(sizes > 0.0 && norm(&second.dot(first)) < 1e-8 * sizes, "both penalize a function");
-    let BasisMetadata::Sphere {
-        centers,
-        penalty_order: 2,
-        method: SphereMethod::Wahba,
-        max_degree: None,
-        wahba_kernel,
-        constraint_transform: Some(transform),
-    } = basis.metadata
-    else {
-        panic!("the metadata are {:?}", basis.metadata);
-    };
-    assert_eq!((centers, wahba_kernel), (data, Default::default()));
-    let gap = &transform - &Array2::<f64>::eye(5);
+    let built = &basis.spec;
+    assert_eq!(built.center_strategy, CenterStrategy::UserProvided(data));
+    assert_eq!((built.penalty_order, built.max_degree), (2, None));
+    assert_eq!((built.method, built.wahba_kernel), (SphereMethod::Wahba, Default::default()));
+    let transform = built.identifiability.chart().expect("a transform");
+    let gap = transform - &Array2::<f64>::eye(5);
     assert!(gap.iter().all(|v| v.abs() < 1e-12), "the coefficients are not raw: {transform}");
 }
 

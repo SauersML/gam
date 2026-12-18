@@ -326,23 +326,17 @@ fn mean_derivative_rows(
 
 /// Give a one-dimensional smooth that a collection placed in its own chart the
 /// ridge of that chart, as the frozen replay of the saved smooth builds it.
-/// `metadata` carries the placed chart.
 pub(crate) fn with_placed_curve_ridge(
     mut candidates: Vec<PenaltyCandidate>,
     spec: &BSplineBasisSpec,
-    metadata: &BasisMetadata,
+    chart: &Array2<f64>,
 ) -> Result<Vec<PenaltyCandidate>, BasisError> {
     if !spec.double_penalty {
         return Ok(candidates);
     }
-    let BasisMetadata::Curve { functions, identifiability_transform: Some(transform), .. } =
-        metadata
-    else {
-        return Ok(candidates);
-    };
-    let penalties = functions.penalties(spec.penalty_order, true)?;
-    let roughness = penalties.roughness_in_chart(Some(transform))?;
-    let ridge = penalties.ridge_in_chart(&roughness, Some(transform))?;
+    let penalties = CurveFunctions::of(spec)?.penalties(spec.penalty_order, true)?;
+    let roughness = penalties.roughness_in_chart(Some(chart))?;
+    let ridge = penalties.ridge_in_chart(&roughness, Some(chart))?;
     for candidate in &mut candidates {
         if let Some(ridge) = &ridge
             && matches!(candidate.source, PenaltySource::DoublePenaltyNullspace)
@@ -410,14 +404,8 @@ mod tests {
             let ridge = &built.active_penalties[1].matrix;
             assert_eq!(built.active_penalties[1].info.effective_rank, order - 1);
             // The same smooth on a fine grid.
-            spec.identifiability = BSplineIdentifiability::FrozenTransform {
-                transform: match &built.metadata {
-                    BasisMetadata::Curve {
-                        identifiability_transform: Some(transform), ..
-                    } => transform.clone(),
-                    other => panic!("{label}: unexpected metadata {other:?}"),
-                },
-            };
+            assert!(built.spec.identifiability.chart().is_some(), "{label}");
+            spec = built.spec.clone();
             let near = 1e-4;
             let ends = array![2.0, 2.0 + near, 5.0 - near, 5.0];
             let at_ends = build_bspline_basis_1d(ends.view(), &spec)

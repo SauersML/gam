@@ -46,9 +46,7 @@ impl TensorMargin {
         // The chart of the product decides what is identifiable. A margin keeps all its columns.
         spec.identifiability = BSplineIdentifiability::None;
         let built = build_bspline_basis_1d(x, &spec)?;
-        let BasisMetadata::Curve { functions, .. } = built.metadata else {
-            crate::bail_invalid_basis!("internal: margin {dim} of a tensor smooth is no curve");
-        };
+        let functions = CurveFunctions::of(&built.spec)?;
         let gram = functions.mass()?;
         let roughness = match functions {
             // The plain `∮ (f^(m))²`, and not the harmonic roughness of a smooth on a circle.
@@ -639,14 +637,14 @@ fn ridges_of_free_blocks(
 }
 
 /// Build a product smooth. Its penalties are left out unless `realize_penalties` is set: the
-/// design and the metadata never read them, and they are most of the work when a fitted smooth
+/// design and the spec never read them, and they are most of the work when a fitted smooth
 /// is evaluated on new rows.
 pub(super) fn build_tensor_bspline_basis(
     data: ArrayView2<'_, f64>,
     feature_cols: &[usize],
     spec: &TensorBSplineSpec,
     realize_penalties: bool,
-) -> Result<BasisBuildResult, BasisError> {
+) -> Result<BasisBuildResult<TensorBSplineSpec>, BasisError> {
     let count = feature_cols.len();
     if count == 0 {
         crate::bail_invalid_basis!("TensorBSpline requires at least one feature column");
@@ -695,10 +693,18 @@ pub(super) fn build_tensor_bspline_basis(
         affine_offset: None,
         active_penalties: filtered.active,
         dropped_penalties: filtered.dropped,
-        metadata: BasisMetadata::TensorBSpline {
-            feature_cols: feature_cols.to_vec(),
-            margins: margins.into_iter().map(|margin| margin.functions).collect(),
-            identifiability_transform: chart,
+        spec: TensorBSplineSpec {
+            marginalspecs: spec
+                .marginalspecs
+                .iter()
+                .zip(&margins)
+                .map(|(asked, margin)| BSplineBasisSpec {
+                    knotspec: margin.functions.knotspec(),
+                    ..asked.clone()
+                })
+                .collect(),
+            identifiability: chart.into(),
+            ..spec.clone()
         },
     })
 }

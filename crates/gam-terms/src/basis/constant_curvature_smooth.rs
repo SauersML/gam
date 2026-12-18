@@ -36,7 +36,7 @@ use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix, symmetrize};
 use gam_problem::{Gauge, PsiDerivative, PsiDerivativeMatrices};
 
 use super::{
-    BasisBuildResult, BasisError, BasisMetadata, BasisPsiDerivatives, CenterStrategy,
+    BasisBuildResult, BasisError, BasisPsiDerivatives, CenterStrategy,
     ConstructiveQuadratic, DesignPsiDerivatives, PenaltyCandidate, PenaltySource,
     filter_penalty_candidates, realized_center_strategy, select_centers_by_strategy,
 };
@@ -52,6 +52,8 @@ pub enum ConstantCurvatureIdentifiability {
     /// (#532).
     FrozenTransform { transform: Array2<f64> },
 }
+
+crate::basis::frozen_chart!(ConstantCurvatureIdentifiability);
 
 /// Constant-curvature smooth configuration (`curv(x, z, kappa = …)`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -342,7 +344,7 @@ impl Realized {
 pub fn build_constant_curvature_basis(
     data: ArrayView2<'_, f64>,
     spec: &ConstantCurvatureBasisSpec,
-) -> Result<BasisBuildResult, BasisError> {
+) -> Result<BasisBuildResult<ConstantCurvatureBasisSpec>, BasisError> {
     let realized = Realized::new(data, spec)?;
     let (centers, length_scale) = (realized.centers.view(), realized.length_scale);
     let at_centers = constant_curvature_kernel_matrix(centers, centers, spec.kappa, length_scale)?;
@@ -368,11 +370,13 @@ pub fn build_constant_curvature_basis(
         affine_offset: None,
         active_penalties: filtered.active,
         dropped_penalties: filtered.dropped,
-        metadata: BasisMetadata::ConstantCurvature {
-            centers: realized.centers,
-            kappa: spec.kappa,
+        spec: ConstantCurvatureBasisSpec {
+            center_strategy: CenterStrategy::UserProvided(realized.centers),
             length_scale,
-            constraint_transform: Some(realized.transform),
+            identifiability: ConstantCurvatureIdentifiability::FrozenTransform {
+                transform: realized.transform,
+            },
+            ..spec.clone()
         },
     })
 }

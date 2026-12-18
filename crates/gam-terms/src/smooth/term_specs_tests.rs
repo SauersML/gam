@@ -257,7 +257,9 @@ mod term_specs_tests {
         })
     }
 
-    fn cubic_tensor(identifiability: TensorBSplineIdentifiability) -> BasisBuildResult {
+    fn cubic_tensor(
+        identifiability: TensorBSplineIdentifiability,
+    ) -> BasisBuildResult<TensorBSplineSpec> {
         let margins = [margin(3, 2, two_knots()), margin(3, 2, two_knots())];
         let spec = tensor(margins, true, identifiability);
         build_tensor_bspline_basis(unit_square().view(), &[0, 1], &spec, true).expect("a basis")
@@ -272,7 +274,7 @@ mod term_specs_tests {
     /// Every ridge of `built` is the mean square of one of `functions` and 0 for the others.
     /// `coefficients` finds those of a function from its values.
     fn assert_a_ridge_for_each(
-        built: &BasisBuildResult,
+        built: &BasisBuildResult<TensorBSplineSpec>,
         functions: &[NullFunction],
         coefficients: impl Fn(&Array1<f64>) -> Array1<f64>,
     ) {
@@ -322,11 +324,7 @@ mod term_specs_tests {
     #[test]
     fn the_ridges_of_a_saved_tensor_do_not_depend_on_the_scales_of_its_columns() {
         let centered = cubic_tensor(TensorBSplineIdentifiability::SumToZero);
-        let BasisMetadata::TensorBSpline { identifiability_transform: Some(sum_to_zero), .. } =
-            &centered.metadata
-        else {
-            panic!("a centered tensor has a transform");
-        };
+        let sum_to_zero = centered.spec.identifiability.chart().expect("a transform");
         // The chart `H·D`: a reflection and scales over six decades.
         let q = sum_to_zero.ncols();
         let v = Array2::from_shape_fn((q, 1), |(i, _)| i as f64 + 1.0);
@@ -360,7 +358,10 @@ mod term_specs_tests {
         }
     }
 
-    fn scores(data: &Array2<f64>, basis: &Array2<f64>) -> Result<BasisBuildResult, BasisError> {
+    fn scores(
+        data: &Array2<f64>,
+        basis: &Array2<f64>,
+    ) -> Result<BasisBuildResult<SmoothBasisSpec>, BasisError> {
         build_pca_smooth_basis(data.view(), &[0, 1], basis, false, None, true)
     }
 
@@ -413,7 +414,7 @@ mod term_specs_tests {
         flavour: FactorSmoothFlavour,
         double_penalty: bool,
         group_frozen_levels: Option<Vec<u64>>,
-    ) -> Result<BasisBuildResult, BasisError> {
+    ) -> Result<BasisBuildResult<FactorSmoothSpec>, BasisError> {
         let marginal = margin(3, 2, BSplineKnotSpec::Provided(uneven_knots()));
         let spec = FactorSmoothSpec {
             feature_col: 0,

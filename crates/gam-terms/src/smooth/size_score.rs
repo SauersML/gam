@@ -283,7 +283,7 @@ pub struct SmoothScore {
 /// The only smooth of a model, in the coefficients of its builder.
 #[derive(Clone)]
 pub struct LoneSmooth {
-    pub smooth: BasisBuildResult,
+    pub smooth: BasisBuildResult<SmoothBasisSpec>,
     /// Whether the model has a constant beside it.
     pub level: bool,
 }

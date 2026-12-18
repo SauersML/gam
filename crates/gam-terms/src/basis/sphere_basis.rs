@@ -6,7 +6,7 @@ use super::*;
 pub fn build_spherical_spline_basis(
     data: ArrayView2<'_, f64>,
     spec: &SphericalSplineBasisSpec,
-) -> Result<BasisBuildResult, BasisError> {
+) -> Result<BasisBuildResult<SphericalSplineBasisSpec>, BasisError> {
     build_spherical_spline_basis_realizing(data, spec, true)
 }
 
@@ -16,7 +16,7 @@ pub(crate) fn build_spherical_spline_basis_realizing(
     data: ArrayView2<'_, f64>,
     spec: &SphericalSplineBasisSpec,
     realize_penalties: bool,
-) -> Result<BasisBuildResult, BasisError> {
+) -> Result<BasisBuildResult<SphericalSplineBasisSpec>, BasisError> {
     validate_sphere_request(data, spec)?;
     match spec.method {
         SphereMethod::Harmonic => build_spherical_harmonic_basis(data, spec, realize_penalties),
@@ -132,7 +132,7 @@ fn build_wahba_basis(
     data: ArrayView2<'_, f64>,
     spec: &SphericalSplineBasisSpec,
     realize_penalties: bool,
-) -> Result<BasisBuildResult, BasisError> {
+) -> Result<BasisBuildResult<SphericalSplineBasisSpec>, BasisError> {
     let basis = WahbaBasis::new(sphere_centers(data, spec)?, spec)?;
     let low_degree = |points: ArrayView2<'_, f64>| {
         spherical_harmonics(points, SPHERE_UNPENALIZED_LOW_DEGREE, spec.radians, 0)
@@ -176,7 +176,7 @@ fn build_spherical_harmonic_basis(
     data: ArrayView2<'_, f64>,
     spec: &SphericalSplineBasisSpec,
     realize_penalties: bool,
-) -> Result<BasisBuildResult, BasisError> {
+) -> Result<BasisBuildResult<SphericalSplineBasisSpec>, BasisError> {
     let degree = spherical_harmonic_degree(data.nrows(), spec)?;
     let design =
         spherical_harmonics(data, degree, spec.radians, 0).index_axis_move(Axis(2), 0);
@@ -229,20 +229,18 @@ fn sphere_build_result(
     centers: Array2<f64>,
     max_degree: Option<usize>,
     transform: Array2<f64>,
-) -> Result<BasisBuildResult, BasisError> {
+) -> Result<BasisBuildResult<SphericalSplineBasisSpec>, BasisError> {
     let penalties = filter_penalty_candidates(candidates)?;
     Ok(BasisBuildResult {
         design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(design)),
         affine_offset: None,
         active_penalties: penalties.active,
         dropped_penalties: penalties.dropped,
-        metadata: BasisMetadata::Sphere {
-            centers,
-            penalty_order: spec.penalty_order,
-            method: spec.method,
+        spec: SphericalSplineBasisSpec {
+            center_strategy: CenterStrategy::UserProvided(centers),
             max_degree,
-            wahba_kernel: spec.wahba_kernel,
-            constraint_transform: Some(transform),
+            identifiability: SphericalSplineIdentifiability::FrozenTransform { transform },
+            ..spec.clone()
         },
     })
 }

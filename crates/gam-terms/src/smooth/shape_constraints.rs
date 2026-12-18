@@ -14,7 +14,7 @@ use super::{
 };
 use crate::basis::{
     BSplineBasisSpec, BSplineIdentifiability, BSplineKnotSpec, BasisBuildResult, BasisError,
-    BasisMetadata, CurveFunctions,
+    CurveFunctions,
 };
 use crate::inference::formula_dsl::{option_entries, option_list};
 use gam_problem::LinearInequalityConstraints;
@@ -427,42 +427,32 @@ fn cone_rows_in_chart(
 /// both convex and concave).
 pub(super) fn shape_constraint_rows(
     term: &SmoothTermSpec,
-    built: &BasisBuildResult,
+    built: &BasisBuildResult<SmoothBasisSpec>,
 ) -> Result<Option<LinearInequalityConstraints>, BasisError> {
     let fail = |why: &str| {
         BasisError::InvalidInput(format!("shape={} on term '{}' {why}", term.shape, term.name))
     };
-    let (raw, chart) = match (&term.shape, &built.metadata) {
+    let raw = match (&term.shape, built.spec.without_by()) {
         (ShapeSpec::None, _) => return Ok(None),
         (
             ShapeSpec::Joint(set),
-            BasisMetadata::Curve {
-                functions: CurveFunctions::Open { knots, degree },
-                identifiability_transform,
+            SmoothBasisSpec::BSpline1D {
+                spec: BSplineBasisSpec { knotspec: BSplineKnotSpec::Provided(knots), degree, .. },
                 ..
             },
-        ) => (
-            bspline_shape_set_linear_constraints(knots.view(), *degree, *set)?,
-            identifiability_transform,
-        ),
-        (ShapeSpec::Joint(_), _) => {
-            return Err(fail("requires realized open B-spline knot and degree metadata"));
+        ) => bspline_shape_set_linear_constraints(knots.view(), *degree, *set)?,
+        (ShapeSpec::Joint(_), _) => return Err(fail("needs an open B-spline")),
+        (ShapeSpec::PerMargin(shapes), SmoothBasisSpec::TensorBSpline { spec, .. }) => {
+            let margins = spec.marginalspecs.iter().map(CurveFunctions::of);
+            let margins = margins.collect::<Result<Vec<_>, _>>()?;
+            tensor_bspline_shape_linear_constraints(&margins, shapes)?
         }
-        (
-            ShapeSpec::PerMargin(shapes),
-            BasisMetadata::TensorBSpline { margins, identifiability_transform, .. },
-        ) => (
-            tensor_bspline_shape_linear_constraints(margins, shapes)?,
-            identifiability_transform,
-        ),
-        (ShapeSpec::PerMargin(_), _) => {
-            return Err(fail("requires realized tensor B-spline metadata"));
-        }
+        (ShapeSpec::PerMargin(_), _) => return Err(fail("needs a tensor product of B-splines")),
     };
     let Some(raw) = raw.filter(|rows| rows.a.nrows() > 0) else {
         return Ok(None);
     };
-    let rows = cone_rows_in_chart(raw, chart.as_ref()).map_err(|why| fail(&why))?;
+    let rows = cone_rows_in_chart(raw, built.spec.chart()).map_err(|why| fail(&why))?;
     if rows.a.ncols() != built.design.ncols() {
         return Err(fail("produced a cone whose width does not match the term's coefficients"));
     }

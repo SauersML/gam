@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **Rust: a built smooth is described by the spec that builds it again.** `BasisBuildResult::spec` and
+  `SmoothTerm::basis` have the knots, centers, scales and chart that the build found, in the types a model is
+  specified and saved in. The enum `BasisMetadata` is gone. `SmoothTerm::placed_chart()` is the chart of the fitted
+  coefficients.
 - **A weight of 3 gives the same fit as three rows in more models.** With three or more classes the probabilities
   could differ by up to 7.6e-5 on a table with 15 rows, because the search for the smoothing started at another
   place and stopped at a resolution counted in rows. It starts now where a penalty weighs as much as the data, and

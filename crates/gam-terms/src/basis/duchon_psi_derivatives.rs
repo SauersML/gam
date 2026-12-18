@@ -142,7 +142,9 @@ pub(crate) fn duchon_frozen_radial_chart(
             return Ok(z_kernel);
         }
         crate::bail_invalid_basis!(
-            "Duchon {site} ψ-derivative requires the frozen data-metric radial reparam V, but the spec carries none while the constrained kernel block has {} columns. The forward build adopts a fresh V(ψ) for this spec, so a derivative taken in the raw Z chart is the exact derivative of a different penalty (#2638). Replay BasisMetadata::Duchon::radial_reparam onto the spec first, as the κ-optimizer does.",
+            "internal: the {site} derivatives of a Duchon smooth with {} kernel columns need the \
+             `radial_reparam` of the built spec. Without it a build turns the columns anew at \
+             every length scale, and these would be the derivatives of another penalty (#2638)",
             z_kernel.ncols()
         );
     };

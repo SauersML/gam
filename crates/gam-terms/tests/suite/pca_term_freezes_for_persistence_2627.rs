@@ -1,19 +1,16 @@
 //! A Pca smooth term freezes for persistence (#2627).
 //!
-//! `freeze_term_collection_from_design` rewrites every smooth term's spec from
-//! its fit-time metadata, so save → load → predict rebuilds the training design.
-//! The freezer had no Pca arm, so every Pca term reached the catch-all
-//! "smooth metadata/spec type mismatch while freezing term" refusal and no
-//! `pca()` fit could be assembled. A frozen centred term must carry the TRAINING
-//! mean: a rebuild over a few rows then reproduces those rows of the training
-//! design instead of recentring on the subset.
+//! `freeze_term_collection_from_design` gives every smooth term the spec its fit
+//! settled, so save → load → predict rebuilds the training design. It once refused
+//! every Pca term, and no `pca()` fit could be assembled. A frozen centred term
+//! must carry the TRAINING mean: a rebuild over a few rows then reproduces those
+//! rows of the training design instead of recentring on the subset.
 
-use gam_terms::basis::BasisMetadata;
 use gam_terms::smooth::{
     ShapeConstraint, SmoothBasisSpec, SmoothTermSpec, TermCollectionSpec,
     build_term_collection_design, freeze_term_collection_from_design,
 };
-use ndarray::{Array2, s};
+use ndarray::{Array2, Axis, s};
 
 const N: usize = 40;
 
@@ -57,13 +54,7 @@ fn a_pca_term_freezes_its_training_centering_2627() {
     let data = covariates();
     let spec = pca_spec();
     let training = build_term_collection_design(data.view(), &spec).expect("fit-time pca design");
-    let BasisMetadata::Pca {
-        center_mean: Some(training_mean),
-        ..
-    } = &training.smooth.terms[0].metadata
-    else {
-        panic!("a centred pca term records its training mean in its metadata");
-    };
+    let training_mean = data.mean_axis(Axis(0)).expect("rows");
 
     let frozen = freeze_term_collection_from_design(&spec, &training)
         .expect("a pca term must freeze for persistence");
@@ -76,7 +67,7 @@ fn a_pca_term_freezes_its_training_centering_2627() {
     };
     assert_eq!(
         center_mean.as_ref(),
-        Some(training_mean),
+        Some(&training_mean),
         "the frozen term carries the training mean"
     );
 

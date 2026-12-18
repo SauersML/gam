@@ -1240,7 +1240,7 @@ fn no_whitelisted_smooth_option_is_accepted_and_inert() {
 }
 
 /// #3632: a Matérn `include_intercept=true` term realizes `[K·Z | 1]`, and
-/// its metadata chart `Z` acts on the kernel columns `K` alone. A collection
+/// its chart `Z` acts on the kernel columns `K` alone. A collection
 /// transform acts on all realized columns, so it cannot compose with `Z`. When
 /// the transform drops exactly one column, its shape matches `Z`'s, and it used
 /// to be taken for `Z` silently. That gave a penalty one column wider than the
@@ -1370,7 +1370,7 @@ fn sz_has_a_curvature_penalty_per_level_and_the_pooled_ridges_of_fs() {
         crate::smooth::build_factor_smooth(ds.values.view(), &spec, "term", true)
             .unwrap_or_else(|error| panic!("{options}: {error}"))
     };
-    let curvature = |built: &crate::basis::BasisBuildResult| {
+    let curvature = |built: &crate::basis::BasisBuildResult<crate::smooth::FactorSmoothSpec>| {
         let sources = built.active_penalties.iter().map(|penalty| &penalty.info.source);
         let count = sources.clone().filter(|&source| *source == PenaltySource::Primary).count();
         let mut ridges = sources.skip(count);

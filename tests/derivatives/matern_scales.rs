@@ -62,7 +62,7 @@ impl Fixture {
     }
 
     /// The basis with `ψ_axis` moved by `step`.
-    fn moved(&self, axis: usize, step: f64) -> BasisBuildResult {
+    fn moved(&self, axis: usize, step: f64) -> BasisBuildResult<MaternBasisSpec> {
         let mut psi = PSI;
         psi[axis] += step;
         build_matern_basis(self.data.view(), &self.spec(psi)).expect("anisotropic basis")
