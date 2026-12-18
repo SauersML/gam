@@ -53,7 +53,6 @@ fn well_objective() -> impl OuterObjective {
             })
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     )
 }
 
@@ -194,7 +193,6 @@ fn a_same_rho_gradient_disagreement_does_not_widen_the_stationarity_bound_3531()
             })
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let mut result = OuterResult::new(
         array![POINT],

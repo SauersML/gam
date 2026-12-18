@@ -375,7 +375,6 @@ fn quadratic_outer(
         &specs,
         EvalMode::ValueAndGradient,
         &options,
-        gam_problem::RhoPrior::Flat,
         pseudo_logdet_mode,
         None,
         None,
@@ -2115,7 +2114,6 @@ pub(crate) fn certified_test_outer(
     let problem = gam_solve::rho_optimizer::OuterProblem::new(dimension)
         .with_gradient(gam_problem::Derivative::Analytic)
         .with_hessian(gam_problem::Derivative::Analytic)
-        .with_disable_fixed_point(true)
         .with_fallback_policy(gam_solve::rho_optimizer::FallbackPolicy::Disabled)
         .with_initial_rho(theta);
     let mut outer_objective = problem.build_objective(
@@ -2137,9 +2135,6 @@ pub(crate) fn certified_test_outer(
             })
         },
         None::<fn(&mut ())>,
-        None::<
-            fn(&mut (), &Array1<f64>) -> Result<gam_problem::EfsEval, gam_problem::EstimationError>,
-        >,
     );
     problem
         .run_certified(&mut outer_objective, "custom-family certificate fixture")

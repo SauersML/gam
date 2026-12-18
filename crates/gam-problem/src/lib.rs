@@ -172,7 +172,6 @@ pub use psi_terms::{
 pub use seeding::OrderedRhoBounds;
 pub use solver_contract::{
     Derivative,
-    EfsEval,
     ObjectiveEvalError,
     OuterEval,
     OuterEvalOrder,
@@ -791,7 +790,6 @@ pub struct HyperCoord {
     pub drift: HyperCoordDrift,
     pub ld_s: f64,
     pub b_depends_on_beta: bool,
-    pub is_penalty_like: bool,
 }
 
 /// The second derivatives of the same quantities as in [`HyperCoord`], along two outer coordinates.

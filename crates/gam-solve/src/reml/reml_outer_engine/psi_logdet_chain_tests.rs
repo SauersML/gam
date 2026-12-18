@@ -283,7 +283,6 @@ impl PsiModel {
                 drift: HyperCoordDrift::from_dense(self.a_psi.clone()),
                 ld_s: 0.0,
                 b_depends_on_beta: false,
-                is_penalty_like: false,
             }],
             active_constraints: self.active_constraints(),
             ..super::tests::plain_solution()

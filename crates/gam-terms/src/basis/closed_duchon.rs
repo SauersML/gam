@@ -68,16 +68,15 @@ pub(crate) struct AxisSumKernel {
     /// `k_m` and `(−1)^(m+1)·k_2m`, where `k_n = B_n/n!`.
     single: BernoulliJet,
     double: BernoulliJet,
-    /// `(2m)!`.
-    factorial: f64,
 }
 
 enum AxisKernel {
-    /// `(−1)^(m+1)·B_2m(|x − c|/length)`, up to a factor the kernel with the spectrum `|w|^(−2m)`.
+    /// `(−1)^(m+1)·k_2m(|x − c|)` on the circle scaled to length one: the reproducing kernel of
+    /// `∫(f⁽ᵐ⁾)²` without the constant.
     Closed { length: f64 },
     /// `k_m(x)·k_m(c) + (−1)^(m+1)·k_2m(|x − c|)` on the range of the centers scaled to `[0, 1]`:
-    /// the reproducing kernel of `∫(f⁽ᵐ⁾)²` without its polynomials (Wahba 1990). Beyond the
-    /// centers it keeps its value at the nearer end.
+    /// the reproducing kernel of the same integral without the polynomials (Wahba 1990). Beyond
+    /// the centers it keeps its value at the nearer end.
     Open { start: f64, length: f64 },
 }
 
@@ -116,12 +115,11 @@ impl AxisSumKernel {
             axes,
             single: BernoulliJet::new(order, 1.0),
             double: BernoulliJet::new(2 * order, alternating_sign(order)),
-            factorial: factorial_f64(2 * order),
         })
     }
 
-    /// The length of the circle if the one axis is closed. The kernel is then `(2m)!/L^(2m−1)`
-    /// times the reproducing kernel of `∫(f⁽ᵐ⁾)²`.
+    /// The length `L` of the circle if the one axis is closed. In the units of the circle the
+    /// reproducing kernel of `∫(f⁽ᵐ⁾)²` is `L^(2m−1)` times this one.
     pub(crate) fn circle(&self) -> Option<f64> {
         match self.axes[..] {
             [AxisKernel::Closed { length }] => Some(length),
@@ -140,9 +138,7 @@ impl AxisSumKernel {
         match self.axes[axis] {
             AxisKernel::Closed { length } => {
                 let offset = offset_on_circle(x, center, length);
-                turn(offset)
-                    * self.factorial
-                    * self.double.derivative(order, offset.abs() / length)
+                turn(offset) * self.double.derivative(order, offset.abs() / length)
                     / length.powi(order as i32)
             }
             AxisKernel::Open { start, length } => {
@@ -545,6 +541,30 @@ mod tests {
                 let column = design.ncols() - free.len() + offset;
                 assert!((&design.column(column) - function).iter().all(|gap| gap.abs() < 1e-12));
                 assert!(penalty.column(column).iter().all(|value| value.abs() < 1e-12));
+            }
+        }
+    }
+
+    /// `Σ_k 2·cos(2πk·t)/(2πk)^(2m)` is the reproducing kernel of `∫(f⁽ᵐ⁾)²` over one turn. An open
+    /// axis has the one of the same integral over its range, so the one strength of a smooth on a
+    /// cylinder charges the same for bending along both.
+    #[test]
+    fn a_closed_axis_charges_as_much_for_bending_as_an_open_one() {
+        let turn = std::f64::consts::TAU;
+        let centers = ndarray::array![[0.0, 0.0], [1.0, 1.0]];
+        let (length, terms) = (3.0, 4000_i32);
+        for order in 1..=BernoulliJet::MAX / 2 {
+            let kernel = AxisSumKernel::new(centers.view(), order, &[Some(length), None])
+                .expect("a cylinder");
+            let power = 2 * order as i32;
+            let first = 2.0 / turn.powi(power);
+            let left_out = first / f64::from(power - 1) / f64::from(terms).powi(power - 1);
+            for t in [0.0, 0.1, 0.35, 0.5, 0.8] {
+                let series: f64 = (1..=terms)
+                    .map(|k| first * (turn * f64::from(k) * t).cos() / f64::from(k).powi(power))
+                    .sum();
+                let gap = (kernel.derivative(0, 0, length * t, 0.0) - series).abs();
+                assert!(gap <= left_out + 1e-12 * first, "order {order}, t = {t}: off by {gap:e}");
             }
         }
     }

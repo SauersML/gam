@@ -6,7 +6,7 @@
 //! `log` backend it installs.
 
 use gam_problem::{
-    Derivative, EfsEval, EstimationError, OuterEval,
+    Derivative, EstimationError, OuterEval,
 };
 use gam_solve::rho_optimizer::OuterProblem;
 use ndarray::{Array1, array};
@@ -64,7 +64,6 @@ fn a_refused_gradient_names_its_reason_and_the_search_goes_on_2982() {
             })
         },
         None::<fn(&mut bool)>,
-        None::<fn(&mut bool, &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let result = problem
         .run(&mut objective, "refused gradient #2982")

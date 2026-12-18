@@ -76,7 +76,6 @@ fn drive_refused_probes_3219(
             }
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let config = claim_band_config(1.0e-3);
     let exit: Arc<Mutex<Option<CostStallExit>>> = Arc::new(Mutex::new(None));

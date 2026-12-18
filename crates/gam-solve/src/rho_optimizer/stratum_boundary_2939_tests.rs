@@ -101,9 +101,7 @@ impl OuterObjective for RecordingStratum {
             hessian: Derivative::Unavailable,
             n_params: 2,
             psi_dim: 0,
-            fixed_point_available: false,
             prefer_gradient_only: true,
-            disable_fixed_point: true,
         }
     }
     fn eval_cost(&mut self, rho: &Array1<f64>) -> Result<f64, EstimationError> {

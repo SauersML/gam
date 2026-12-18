@@ -11,7 +11,7 @@ use crate::rho_optimizer::{
     InnerProgressFeedback, OuterEvalOrder, OuterProblem, OuterResult, SeedOutcome,
     probe_face_for_a_lower_basin,
 };
-use gam_problem::{Derivative, EfsEval, OrderedRhoBounds, OuterEval};
+use gam_problem::{Derivative, OrderedRhoBounds, OuterEval};
 use std::sync::atomic::AtomicUsize;
 
 /// What every search of one fit reads.
@@ -49,10 +49,6 @@ impl SearchProblem<'_> {
             .with_preliminary(self.preliminary)
             .with_gradient(Derivative::Analytic)
             .with_hessian(Derivative::Analytic)
-            // The EFS step models the penalty traces of the gradient. The
-            // constrained Laplace term adds a part that is no penalty trace, so
-            // its fixed point belongs to another criterion (gam#2765).
-            .with_disable_fixed_point(state.fit_prices_constrained_laplace())
             .with_tolerance(self.cfg.reml_convergence_tolerance)
             .with_inner_progress_feedback(InnerProgressFeedback {
                 accepted_iter: Arc::new(AtomicUsize::new(0)),
@@ -85,7 +81,7 @@ impl SearchProblem<'_> {
         let first = problem
             .clone()
             .with_initial_rho(self.start_rho(state, restart)?);
-        let certified = run_over_rho(state, &first, corrected)?;
+        let certified = run_over_rho(state, &first)?;
         if corrected || domain.lower.is_empty() {
             return Ok((certified, None));
         }
@@ -99,7 +95,7 @@ impl SearchProblem<'_> {
             |state, rho| state.compute_cost(rho),
             |state, start| {
                 let from_face = problem.clone().with_initial_rho(start);
-                run_over_rho(state, &from_face, corrected)
+                run_over_rho(state, &from_face)
             },
         )
     }
@@ -272,7 +268,6 @@ impl SearchProblem<'_> {
                     state.reset_outer_seed_state();
                     install_shape(state, &self.cfg);
                 }),
-                None::<fn(&mut &mut RemlState<'_>, &Array1<f64>) -> Result<EfsEval, EstimationError>>,
             )
             .with_criterion_invariance(|state: &mut &mut RemlState<'_>, rho: &Array1<f64>| {
                 state.criterion_invariant_directions(rho)
@@ -291,7 +286,6 @@ fn joint(rho: &Array1<f64>, shape: Vec<f64>) -> Array1<f64> {
 fn run_over_rho(
     state: &mut RemlState<'_>,
     search: &OuterProblem,
-    corrected: bool,
 ) -> Result<OuterResult, EstimationError> {
     let mut objective = search
         .build_objective_with_eval_order(
@@ -304,11 +298,6 @@ fn run_over_rho(
                 state.compute_outer_eval_with_order(rho, order)
             },
             Some(|state: &mut &mut RemlState<'_>| state.reset_outer_seed_state()),
-            // The EFS map is a fixed point of the Laplace trace identity alone,
-            // and never sees the #784 correction's ρ-gradient.
-            (!corrected).then_some(|state: &mut &mut RemlState<'_>, rho: &Array1<f64>| {
-                state.compute_efs_steps(rho)
-            }),
         )
         // Both ends of λ have exact limits, so a certificate can prove a rail
         // there instead of measuring a tail beside the box (#2348).

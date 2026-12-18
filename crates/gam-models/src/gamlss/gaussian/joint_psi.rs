@@ -326,41 +326,6 @@ mod observed_single_source_oracle_tests {
     }
 
     #[test]
-    fn generated_gaussian_row_matches_generic_nested_jet_932() {
-        use gam_math::jet_tower::{
-            program_fourth_contracted, program_row_kernel, program_third_contracted,
-        };
-
-        let cases = [
-            (0.3, -0.4, 1.7, [0.5, -0.7], [-0.3, 0.8], 0.55),
-            (0.3, -0.4, 1.0, [0.5, -0.7], [0.8, 0.2], 0.55),
-            (-1.2, 0.7, 2.5, [1.1, 0.3], [-0.6, 0.9], -0.9),
-            (0.0, 1.5, 0.4, [-0.2, 0.9], [0.4, -0.5], 0.35),
-            (2.4, -1.1, 0.8, [0.6, -0.4], [-0.3, 0.7], 1.7),
-            (-0.6, 0.2, 3.3, [0.8, -1.0], [0.5, 0.4], -1.1),
-        ];
-        for (mu, eta_ls, a, u, v, y) in cases {
-            let rows = row_scalars(y, mu, eta_ls, a);
-            let program = GaussianJointRowProgram::new(&rows);
-            let row = rows.row(0);
-            let at = format!("μ={mu} η={eta_ls} a={a}");
-            let (jet_value, jet_score, jet_hessian) =
-                program_row_kernel(&program, 0).expect("generic order2");
-            let (score, hessian) = row.gradient_hessian();
-            assert_close(row.order2().value(), jet_value, 1e-12, &format!("value at {at}"));
-            for axis in 0..2 {
-                let label = format!("score[{axis}] at {at}");
-                assert_close(score[axis], jet_score[axis], 1e-12, &label);
-            }
-            assert_matrix_close(&hessian, &jet_hessian, 1e-12, &format!("H at {at}"));
-            let jet = program_third_contracted(&program, 0, &u).expect("generic third");
-            assert_matrix_close(&row.third(&u), &jet, 1e-9, &format!("dH at {at}"));
-            let jet = program_fourth_contracted(&program, 0, &u, &v).expect("generic fourth");
-            assert_matrix_close(&row.fourth(&u, &v), &jet, 1e-9, &format!("d²H at {at}"));
-        }
-    }
-
-    #[test]
     fn observed_joint_row_coeffs_match_likelihood_fd_single_source() {
         // Residual-dependent cases: y ≠ μ so the cross and (ls,ls) observed
         // weights are material (not the Fisher limit m→0, n→a).

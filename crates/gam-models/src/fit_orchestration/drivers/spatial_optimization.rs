@@ -27,43 +27,21 @@ include!("spatial_single_block_caches.rs");
 ///
 /// A coordinate whose penalty geometry cannot be projected (no positive
 /// penalty eigenvalue, or a design that does not reach its range) keeps the
-/// precision box `[ln ε, ln(1/ε)]` around unit strength; so does a coordinate
-/// beyond the penalties the design carries, with a warning, since the layout
-/// then disagrees with the fit.
+/// precision box around unit strength, and so does a coordinate
+/// beyond the penalties the design carries. The rule is the one that every other search uses
+/// ([`resolvability_domain_from_gram_blocks`](gam_solve::estimate::rho_domain::resolvability_domain_from_gram_blocks)),
+/// with the penalties that share columns read together.
 pub(crate) fn joint_rho_resolvability_domain(
     design: &DesignMatrix,
     penalties: &[gam_terms::smooth::BlockwisePenalty],
     rho_dim: usize,
 ) -> (Array1<f64>, Array1<f64>) {
-    let precision_box = gam_solve::estimate::rho_domain::precision_box();
-    let mut lower = Array1::<f64>::from_elem(rho_dim, precision_box.0);
-    let mut upper = Array1::<f64>::from_elem(rho_dim, precision_box.1);
-    if rho_dim > penalties.len() {
-        log::debug!(
-            "[spatial-kappa] joint rho domain: {rho_dim} coordinates but {} penalty blocks; \
-             the coordinates past the blocks keep the precision box",
-            penalties.len()
-        );
-    }
     let dense = design.to_dense();
-    for (k, penalty) in penalties.iter().take(rho_dim).enumerate() {
-        let range = penalty.col_range.clone();
-        if range.end > dense.ncols() || range.start >= range.end {
-            continue;
-        }
-        let block = dense.slice(ndarray::s![.., range.start..range.end]);
-        let gram = block.t().dot(&block);
-        let Some(gammas) = gam_custom_family::penalty_range_gammas_from_gram(&gram, &penalty.local)
-        else {
-            continue;
-        };
-        let Some((lo, hi)) = gam_custom_family::resolvability_interval(&gammas) else {
-            continue;
-        };
-        lower[k] = lo.max(gam_problem::LOG_STRENGTH_MIN);
-        upper[k] = hi.min(gam_problem::LOG_STRENGTH_MAX);
-    }
-    (lower, upper)
+    gam_solve::estimate::rho_domain::resolvability_domain_from_gram_blocks(
+        &dense.t().dot(&dense),
+        penalties.iter().map(|penalty| (penalty.col_range.clone(), &penalty.local)),
+        rho_dim,
+    )
 }
 
 /// [`joint_rho_resolvability_domain`] for a search that starts from `incumbent`. The ridge of a
@@ -117,27 +95,18 @@ pub(crate) fn realized_blocks_rho_domain(
 
 /// The per-coordinate ρ domain of one penalized block given as a design and
 /// its penalties as full-block matrices (a survival time block, a prepared
-/// score-warp or link-deviation block): each penalty's resolvability interval
-/// against the block's Gram, intersected with the representable strength
-/// range; a penalty without design curvature keeps the precision box.
-pub(crate) fn penalized_block_rho_domain<'a>(
+/// score-warp or link-deviation block), by the rule of
+/// [`joint_rho_resolvability_domain`].
+pub(crate) fn penalized_block_rho_domain(
     design: &DesignMatrix,
-    penalties: impl IntoIterator<Item = &'a Array2<f64>>,
-) -> (Vec<f64>, Vec<f64>) {
+    penalties: &[Array2<f64>],
+) -> (Array1<f64>, Array1<f64>) {
     let dense = design.to_dense();
-    let gram = dense.t().dot(&dense);
-    let mut lower = Vec::new();
-    let mut upper = Vec::new();
-    for penalty in penalties {
-        let interval = (penalty.nrows() == gram.nrows() && penalty.ncols() == gram.ncols())
-            .then(|| gam_custom_family::penalty_range_gammas_from_gram(&gram, penalty))
-            .flatten()
-            .and_then(|gammas| gam_custom_family::resolvability_interval(&gammas));
-        let (lo, hi) = gam_solve::estimate::rho_domain::coordinate_domain(interval, None);
-        lower.push(lo);
-        upper.push(hi);
-    }
-    (lower, upper)
+    gam_solve::estimate::rho_domain::resolvability_domain_from_gram_blocks(
+        &dense.t().dot(&dense),
+        penalties.iter().map(|penalty| (0..dense.ncols(), penalty)),
+        penalties.len(),
+    )
 }
 
 /// Search the length scales jointly with the smoothing strengths and return the better of two
@@ -1067,12 +1036,6 @@ fn run_exact_joint_spatial_optimization(
         Some(|ctx: &mut &mut SpatialJointContext<'_>| {
             ctx.reset();
         }),
-        None::<
-            fn(
-                &mut &mut SpatialJointContext<'_>,
-                &Array1<f64>,
-            ) -> Result<gam_problem::EfsEval, EstimationError>,
-        >,
     );
 
     // #2676: publish the criterion's EXACT invariance so the outer certificate
@@ -2956,7 +2919,7 @@ pub(crate) fn exact_joint_outer_problem(
 #[cfg(test)]
 mod exact_joint_outer_step_budget_tests {
     use super::*;
-    use gam_problem::{Derivative, EfsEval, OuterEval};
+    use gam_problem::{Derivative, OuterEval};
 
     #[test]
     fn a_distant_kernel_scale_is_reached_without_a_per_iteration_step_budget() {
@@ -2993,7 +2956,6 @@ mod exact_joint_outer_step_budget_tests {
                 })
             },
             None::<fn(&mut ())>,
-            None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
         );
         let result = problem
             .run(&mut objective, "exact-joint step budget")
@@ -3370,12 +3332,6 @@ where
                     ctx.terminal_mode = None;
                 })
             }),
-            None::<
-                fn(
-                    &mut &mut NBlockExactJointState<'_, Mode>,
-                    &Array1<f64>,
-                ) -> Result<gam_problem::EfsEval, EstimationError>,
-            >,
         );
         let mut obj = obj
             // Declare the terminal evaluation order, which is what makes this

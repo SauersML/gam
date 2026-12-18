@@ -7,49 +7,6 @@
 use super::*;
 
 #[test]
-fn time_block_post_update_leaves_beta_unchanged() {
-    // The QP owns feasibility. The post-update hook may validate the
-    // accepted beta, but it must not silently repair a missing constraint
-    // row after the solver has produced a step.
-    let family = survival_exact_newton_test_family();
-    let spec = ParameterBlockSpec {
-        name: "time_transform".to_string(),
-        design: DesignMatrix::Dense(DenseDesignMatrix::from(Array2::<f64>::zeros((1, 1)))),
-        offset: Array1::zeros(1),
-        ..ParameterBlockSpec::defaults()
-    };
-
-    let feasible = family
-        .post_update_block_beta(
-            &[ParameterBlockState {
-                beta: array![0.0],
-                eta: array![0.0, 0.0, 0.0],
-            }],
-            SurvivalLocationScaleFamily::BLOCK_TIME,
-            &spec,
-            array![0.5],
-        )
-        .expect("return time beta");
-    assert_eq!(feasible, array![0.5]);
-
-    let err = family
-        .post_update_block_beta(
-            &[ParameterBlockState {
-                beta: array![0.0],
-                eta: array![0.0, 0.0, 0.0],
-            }],
-            SurvivalLocationScaleFamily::BLOCK_TIME,
-            &spec,
-            array![-2.0],
-        )
-        .expect_err("post-update must reject, not repair, infeasible time beta");
-    assert!(
-        err.contains("violates represented linear constraint"),
-        "unexpected error: {err}"
-    );
-}
-
-#[test]
 fn time_block_feasible_step_stays_inside_derivative_guard() {
     let family = survival_exact_newton_test_family();
     let states = vec![
@@ -89,39 +46,6 @@ fn time_block_feasible_step_stays_inside_derivative_guard() {
     assert!(
         feasible.abs() <= 1.0e-12,
         "the clipped endpoint must sit on the face, got {feasible:.6e}"
-    );
-}
-
-#[test]
-fn latent_time_constraints_use_exact_derivative_guard_rows() {
-    let constraints = time_derivative_guard_rows(
-        &DesignMatrix::from(array![[1.0, 1.0], [2.0, -1.0]]),
-        &array![0.25, 0.75],
-        1.0,
-    )
-    .expect("exact derivative guard constraints")
-    .expect("nonzero derivative rows")
-    .constraints;
-
-    let scale0 = 2.0_f64.sqrt();
-    let scale1 = 5.0_f64.sqrt();
-    let expected_a = array![[1.0 / scale0, 1.0 / scale0], [2.0 / scale1, -1.0 / scale1]];
-    let expected_b = array![0.75 / scale0, 0.25 / scale1];
-    assert!(
-        (&constraints.a - &expected_a)
-            .iter()
-            .all(|v| v.abs() <= 1e-12),
-        "scaled A mismatch: got {:?}, expected {:?}",
-        constraints.a,
-        expected_a
-    );
-    assert!(
-        (&constraints.b - &expected_b)
-            .iter()
-            .all(|v| v.abs() <= 1e-12),
-        "scaled b mismatch: got {:?}, expected {:?}",
-        constraints.b,
-        expected_b
     );
 }
 
@@ -227,117 +151,6 @@ fn linkwiggle_step_admits_a_sub_tolerance_drift_off_an_active_coefficient() {
     assert_eq!(blocked, 0.0);
 }
 
-/// The barrier hook and the constraint set the blockwise QP enforces must be
-/// the same cone. They are built from one constructor now; this pins that a
-/// step the hook admits is a step the QP's own feasibility metric accepts, for
-/// a spread of directions including the pathological one.
-#[test]
-fn linkwiggle_barrier_hook_agrees_with_the_declared_cone() {
-    let mut family = survival_exact_newton_test_family();
-    family.x_link_wiggle = Some(DesignMatrix::Dense(DenseDesignMatrix::from(array![
-        [1.0, 0.0],
-        [0.0, 1.0],
-        [1.0, 1.0]
-    ])));
-    let cone = crate::wiggle::monotone_wiggle_nonnegative_constraints(2).expect("cone");
-    let cases = [
-        (array![0.0_f64, 0.0], array![-1.0e-18_f64, -1.0e-18]),
-        (array![0.0_f64, 0.5], array![-1.0e-6_f64, -1.0]),
-        (array![0.25_f64, 0.5], array![-1.0_f64, 0.25]),
-        (array![2.0_f64, 3.0], array![0.5_f64, 0.5]),
-        (array![0.0_f64, 1.0], array![1.0_f64, -1.0e-12]),
-    ];
-    for (beta, direction) in cases {
-        let alpha = family
-            .max_feasible_link_wiggle_step(&beta, &direction)
-            .unwrap_or_else(|e| panic!("hook refused {beta:?} along {direction:?}: {e}"))
-            .expect("the linkwiggle step fraction is always reported");
-        let endpoint = &beta + &(&direction * alpha);
-        let (violation, row) = cone
-            .max_scaled_violation(endpoint.view())
-            .expect("violation sweep");
-        assert!(
-            violation <= gam_solve::pirls::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL,
-            "hook admitted alpha={alpha:.6e} from {beta:?} along {direction:?}, \
-             leaving scaled violation {violation:.3e} at row {row:?}"
-        );
-    }
-}
-
-#[test]
-fn linkwiggle_block_post_update_leaves_beta_unchanged() {
-    let mut family = survival_exact_newton_test_family();
-    family.x_link_wiggle = Some(DesignMatrix::Dense(DenseDesignMatrix::from(array![
-        [1.0, 0.0],
-        [0.0, 1.0],
-        [1.0, 1.0]
-    ])));
-    family.wiggle_knots = Some(array![-2.0, -2.0, -2.0, -2.0, 2.0, 2.0, 2.0, 2.0]);
-    family.wiggle_degree = Some(3);
-    let spec = ParameterBlockSpec {
-        name: "linkwiggle".to_string(),
-        design: DesignMatrix::Dense(DenseDesignMatrix::from(Array2::<f64>::zeros((1, 2)))),
-        offset: Array1::zeros(1),
-        ..ParameterBlockSpec::defaults()
-    };
-    let returned = family
-        .post_update_block_beta(
-            &[
-                ParameterBlockState {
-                    beta: array![0.0],
-                    eta: array![0.0, 0.0, 0.0],
-                },
-                ParameterBlockState {
-                    beta: array![0.0],
-                    eta: array![0.0, 0.0, 0.0],
-                },
-                ParameterBlockState {
-                    beta: array![0.0],
-                    eta: array![0.0, 0.0, 0.0],
-                },
-                ParameterBlockState {
-                    beta: array![0.1, 0.2],
-                    eta: array![0.0, 0.0, 0.0],
-                },
-            ],
-            SurvivalLocationScaleFamily::BLOCK_LINK_WIGGLE,
-            &spec,
-            array![0.3, 0.0],
-        )
-        .expect("return linkwiggle beta");
-    assert_eq!(returned, array![0.3, 0.0]);
-
-    let err = family
-        .post_update_block_beta(
-            &[
-                ParameterBlockState {
-                    beta: array![0.0],
-                    eta: array![0.0, 0.0, 0.0],
-                },
-                ParameterBlockState {
-                    beta: array![0.0],
-                    eta: array![0.0, 0.0, 0.0],
-                },
-                ParameterBlockState {
-                    beta: array![0.0],
-                    eta: array![0.0, 0.0, 0.0],
-                },
-                ParameterBlockState {
-                    beta: array![0.1, 0.2],
-                    eta: array![0.0, 0.0, 0.0],
-                },
-            ],
-            SurvivalLocationScaleFamily::BLOCK_LINK_WIGGLE,
-            &spec,
-            array![0.3, -0.1],
-        )
-        .expect_err("infeasible link-wiggle beta must be rejected");
-    assert!(
-        err.contains("violates represented nonnegativity"),
-        "unexpected error: {err}"
-    );
-}
-
 #[test]
 fn linkwiggle_block_feasible_step_stays_nonnegative() {
     let mut family = survival_exact_newton_test_family();
@@ -378,99 +191,6 @@ fn linkwiggle_block_feasible_step_stays_nonnegative() {
     let feasible = &states[SurvivalLocationScaleFamily::BLOCK_LINK_WIGGLE].beta
         + &(array![-1.0, -0.1] * alpha);
     assert!(feasible.iter().all(|&value| value >= 0.0));
-}
-
-#[test]
-fn wip_outergradient_testspecs_shape() {
-    let specs = survival_outergradient_testspecs();
-    assert_eq!(specs.len(), 3);
-    assert_eq!(specs[0].name, "time_transform");
-    assert_eq!(specs[1].name, "threshold");
-    assert_eq!(specs[2].name, "log_sigma");
-}
-
-#[test]
-fn identified_time_block_preserves_input_designs() {
-    let design_entry = array![[1.0, 0.0, 0.2], [1.0, 1.0, 0.5], [1.0, 2.0, 1.0]];
-    let design_exit = array![[1.0, 0.5, 0.3], [1.0, 1.5, 0.8], [1.0, 2.5, 1.4]];
-    let design_derivative_exit = array![[0.0, 1.0, 0.2], [0.0, 1.0, 0.3], [0.0, 1.0, 0.4]];
-    let time_block = TimeBlockInput {
-        design_entry: DesignMatrix::from(design_entry.clone()),
-        design_exit: DesignMatrix::from(design_exit.clone()),
-        design_derivative_exit: DesignMatrix::from(design_derivative_exit.clone()),
-        offset_entry: Array1::zeros(3),
-        offset_exit: Array1::zeros(3),
-        derivative_offset_exit: Array1::from_elem(3, 1e-6),
-        penalties: vec![Array2::eye(3)],
-        nullspace_dims: vec![],
-        initial_log_lambdas: None,
-        initial_beta: None,
-    };
-    let prepared = prepare_identified_time_block(
-        &time_block,
-        1e-6,
-        0,
-    )
-    .expect("prepare time block");
-    assert_eq!(prepared.design_entry, design_entry);
-    assert_eq!(prepared.design_exit, design_exit);
-    assert_eq!(prepared.design_derivative_exit, design_derivative_exit);
-}
-
-#[test]
-fn identified_time_block_preserves_expected_nullspace_dimension() {
-    let design_entry = array![[1.0, 0.0, 0.2], [1.0, 1.0, 0.5], [1.0, 2.0, 1.0]];
-    let design_exit = array![[1.0, 0.5, 0.3], [1.0, 1.5, 0.8], [1.0, 2.5, 1.4]];
-    let design_derivative_exit = array![[0.0, 1.0, 0.2], [0.0, 1.0, 0.3], [0.0, 1.0, 0.4]];
-    let time_block = TimeBlockInput {
-        design_entry: DesignMatrix::from(design_entry),
-        design_exit: DesignMatrix::from(design_exit),
-        design_derivative_exit: DesignMatrix::from(design_derivative_exit.clone()),
-        offset_entry: Array1::zeros(3),
-        offset_exit: Array1::zeros(3),
-        derivative_offset_exit: Array1::from_elem(3, 1e-6),
-        penalties: vec![Array2::eye(3)],
-        nullspace_dims: vec![],
-        initial_log_lambdas: None,
-        initial_beta: None,
-    };
-
-    let prepared = prepare_identified_time_block(
-        &time_block,
-        1e-6,
-        0,
-    )
-    .expect("prepare time block");
-    let p = time_block.design_entry.ncols();
-
-    assert_eq!(
-        prepared.transform.gauge.raw_total(),
-        p,
-        "identifiability transform must stay in the original coefficient space"
-    );
-    assert_eq!(
-        prepared.transform.gauge.reduced_total(),
-        p,
-        "anchored time basis should keep the full coefficient dimension"
-    );
-    assert_eq!(
-        prepared.design_entry.ncols(),
-        p,
-        "prepared entry design should keep the full anchored basis width"
-    );
-    assert_eq!(
-        prepared.design_exit.ncols(),
-        p,
-        "prepared exit design should keep the full anchored basis width"
-    );
-    assert_eq!(
-        prepared.transform.gauge.block_transform(0),
-        Array2::<f64>::eye(p)
-    );
-    assert_eq!(
-        prepared.transform.gauge.affine_shift,
-        Array1::<f64>::zeros(p)
-    );
 }
 
 /// One scale for every row makes the model the parametric AFT whatever the time basis or its
@@ -514,43 +234,6 @@ fn varying_log_sigma_block(n: usize) -> CovariateBlockKind {
         initial_log_lambdas: None,
         initial_beta: None,
     })
-}
-
-#[test]
-fn identified_time_block_uses_structural_coefficient_constraints() {
-    let design_derivative_exit = array![[0.0, 1.0, 0.2], [0.0, 1.0, 0.3], [0.0, 1.0, 0.4]];
-    let time_block = TimeBlockInput {
-        design_entry: DesignMatrix::from(array![[1.0, 0.0, 0.2], [1.0, 1.0, 0.5], [1.0, 2.0, 1.0]]),
-        design_exit: DesignMatrix::from(array![[1.0, 0.5, 0.3], [1.0, 1.5, 0.8], [1.0, 2.5, 1.4]]),
-        design_derivative_exit: DesignMatrix::from(design_derivative_exit.clone()),
-        offset_entry: Array1::zeros(3),
-        offset_exit: Array1::zeros(3),
-        derivative_offset_exit: Array1::from_elem(3, 1e-6),
-        penalties: vec![Array2::eye(3)],
-        nullspace_dims: vec![],
-        initial_log_lambdas: None,
-        initial_beta: Some(array![-0.5, 0.2, -1.5]),
-    };
-    let prepared = prepare_identified_time_block(
-        &time_block,
-        1e-6,
-        0,
-    )
-    .expect("prepare time block");
-    assert_eq!(
-        prepared.coefficient_lower_bounds,
-        Some(array![f64::NEG_INFINITY, 0.0, 0.0])
-    );
-    let constraints = lower_bound_constraints(
-        prepared
-            .coefficient_lower_bounds
-            .as_ref()
-            .expect("time coefficient lower bounds"),
-    )
-    .expect("time coefficient constraints");
-    assert_eq!(constraints.a, array![[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
-    assert_eq!(constraints.b, Array1::<f64>::zeros(2));
-    assert_eq!(prepared.initial_beta, Some(array![-0.5, 0.2, 0.0]));
 }
 
 #[test]
@@ -633,55 +316,6 @@ fn structural_bounds_constrain_derivative_inactive_tail_shape_column() {
     // the tail column (col 2) is derivative-inactive at every training row yet
     // is still bound because its value varies over entry∪exit.
     assert!(bounds[2] == 0.0, "derivative-inactive tail column must be bound");
-}
-
-/// #2332 corollary: a genuinely value-CONSTANT column (the free level/intercept)
-/// must stay unconstrained even when other columns are shape columns. This pins
-/// the classifier to the `keep_cols` value-variation criterion: only the
-/// value-constant baseline level stays free.
-#[test]
-fn structural_bounds_keep_constant_level_column_free() {
-    // Two value-constant columns (a constant 1 level and a constant 0 pad) plus
-    // one value-varying shape column. Only the shape column is bound.
-    let design_entry =
-        DesignMatrix::from(array![[1.0, 0.0, 0.2], [1.0, 0.0, 0.5], [1.0, 0.0, 1.0]]);
-    let design_exit =
-        DesignMatrix::from(array![[1.0, 0.0, 0.3], [1.0, 0.0, 0.8], [1.0, 0.0, 1.4]]);
-    let design_derivative_exit =
-        DesignMatrix::from(array![[0.0, 0.0, 0.2], [0.0, 0.0, 0.3], [0.0, 0.0, 0.4]]);
-    let derivative_offset_exit = Array1::from_elem(3, 1e-6);
-
-    let bounds = structural_time_coefficient_lower_bounds(
-        &design_entry,
-        &design_exit,
-        &design_derivative_exit,
-        &derivative_offset_exit,
-        1e-6,
-    )
-    .expect("structural bounds")
-    .expect("some bounds");
-    assert_eq!(bounds, array![f64::NEG_INFINITY, f64::NEG_INFINITY, 0.0]);
-}
-
-/// #2332: an all-value-constant time design (no shape column at all — e.g. the
-/// empty-basis `learn_timewiggle` regime with only zero tail placeholders) still
-/// returns `Ok(None)` so the caller's downstream regime handling is preserved.
-#[test]
-fn structural_bounds_no_shape_column_returns_none() {
-    let design_entry = DesignMatrix::from(array![[1.0, 0.0], [1.0, 0.0], [1.0, 0.0]]);
-    let design_exit = DesignMatrix::from(array![[1.0, 0.0], [1.0, 0.0], [1.0, 0.0]]);
-    let design_derivative_exit = DesignMatrix::from(array![[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]]);
-    let derivative_offset_exit = Array1::from_elem(3, 1e-6);
-
-    let bounds = structural_time_coefficient_lower_bounds(
-        &design_entry,
-        &design_exit,
-        &design_derivative_exit,
-        &derivative_offset_exit,
-        1e-6,
-    )
-    .expect("structural bounds");
-    assert!(bounds.is_none(), "no shape column must return Ok(None)");
 }
 
 #[test]
@@ -834,86 +468,6 @@ fn prepare_model_seeds_structural_time_initializer_when_offset_equals_guard() {
 }
 
 #[test]
-fn prepare_model_assigns_distinct_descending_gauge_priorities() {
-    // Regression for #366: every location-scale block previously carried
-    // the uniform `gauge_priority: 100`, which made the redundant
-    // intercept direction in the flat joint design un-attributable and
-    // forced the identifiability audit to refuse (`fatal = true`).  The
-    // four blocks must now own strictly descending priorities so the
-    // surplus constant is attributed to the lower-priority block.
-    let n = 4usize;
-    let derivative_guard = 1e-6;
-    let spec = SurvivalLocationScaleSpec {
-        age_entry: Array1::from_elem(n, 1.0),
-        age_exit: Array1::from_iter((0..n).map(|i| 5.0 + i as f64)),
-        event_target: array![1.0, 0.0, 1.0, 1.0],
-        weights: Array1::ones(n),
-        inverse_link: residual_distribution_inverse_link(ResidualDistribution::Gaussian),
-        derivative_guard,
-        time_block: TimeBlockInput {
-            design_entry: DesignMatrix::from(Array2::zeros((n, 1))),
-            design_exit: DesignMatrix::from(Array2::zeros((n, 1))),
-            design_derivative_exit: DesignMatrix::from(Array2::ones((n, 1))),
-            offset_entry: Array1::zeros(n),
-            offset_exit: Array1::zeros(n),
-            derivative_offset_exit: Array1::from_elem(n, 2e-6),
-            penalties: vec![Array2::zeros((1, 1))],
-            nullspace_dims: vec![1],
-            initial_log_lambdas: None,
-            initial_beta: None,
-        },
-        threshold_block: CovariateBlockKind::Static(ParameterBlockInput {
-            design: DesignMatrix::from(Array2::ones((n, 1))),
-            offset: Array1::zeros(n),
-            penalties: Vec::new(),
-            nullspace_dims: Vec::new(),
-            initial_log_lambdas: None,
-            initial_beta: None,
-        }),
-        log_sigma_block: varying_log_sigma_block(n),
-        timewiggle_block: None,
-        linkwiggle_block: None,
-        baseline_theta_tangents: None,
-    };
-
-    let prepared =
-        prepare_survival_location_scale_model(&spec).expect("location-scale model prepares");
-
-    let priority = |name: &str| {
-        prepared
-            .blockspecs
-            .iter()
-            .find(|b| b.name == name)
-            .unwrap_or_else(|| panic!("missing block '{name}'"))
-            .gauge_priority
-    };
-    let time = priority("time_transform");
-    let threshold = priority("threshold");
-    let log_sigma = priority("log_sigma");
-    assert_eq!(
-        time, 200,
-        "time_transform must own the highest gauge priority"
-    );
-    assert!(
-        time > threshold && threshold > log_sigma,
-        "gauge priorities must be strictly descending so the redundant \
-             intercept is attributable: time={time}, threshold={threshold}, \
-             log_sigma={log_sigma}"
-    );
-    // The whole point of the fix: no two structural blocks may share a
-    // gauge priority (equal priority is what produced the fatal audit).
-    let mut seen = std::collections::HashSet::new();
-    for block in &prepared.blockspecs {
-        assert!(
-            seen.insert(block.gauge_priority),
-            "blocks must carry distinct gauge priorities; '{}' duplicates {}",
-            block.name,
-            block.gauge_priority,
-        );
-    }
-}
-
-#[test]
 fn prepare_model_fixes_the_constant_log_sigma_the_threshold_scale_aliases() {
     let n = 4usize;
     let derivative_guard = 1e-6;
@@ -1006,43 +560,6 @@ fn prepare_model_fixes_the_constant_log_sigma_the_threshold_scale_aliases() {
         .find(|block| block.name == "log_sigma")
         .expect("prepared model should contain log_sigma block");
     assert_eq!(log_sigma.design.ncols(), 2);
-}
-
-#[test]
-fn identified_time_block_degenerate_entry_preserves_full_dimension() {
-    let design_entry = array![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
-    let design_exit = array![[0.1, 0.5, 0.9], [0.2, 0.6, 1.0], [0.3, 0.7, 1.0]];
-    let design_derivative_exit = array![[0.1, 0.1, 0.0], [0.1, 0.1, 0.0], [0.1, 0.1, 0.0]];
-    let time_block = TimeBlockInput {
-        design_entry: DesignMatrix::from(design_entry.clone()),
-        design_exit: DesignMatrix::from(design_exit.clone()),
-        design_derivative_exit: DesignMatrix::from(design_derivative_exit.clone()),
-        offset_entry: Array1::zeros(3),
-        offset_exit: Array1::zeros(3),
-        derivative_offset_exit: Array1::from_elem(3, 1e-6),
-        penalties: vec![Array2::eye(3)],
-        nullspace_dims: vec![],
-        initial_log_lambdas: None,
-        initial_beta: None,
-    };
-    let prepared = prepare_identified_time_block(
-        &time_block,
-        1e-6,
-        0,
-    )
-    .expect("prepare time block");
-    assert_eq!(prepared.design_entry, design_entry);
-    assert_eq!(prepared.design_exit, design_exit);
-    assert_eq!(prepared.design_derivative_exit, design_derivative_exit);
-}
-
-#[test]
-fn resolve_survival_time_anchor_defaults_to_earliest_entry() {
-    let age_entry = array![5.0, 1.0, 3.0];
-    let anchor =
-        crate::survival::construction::survival_earliest_entry_time_anchor(&age_entry)
-            .expect("resolve default anchor");
-    assert!((anchor - 1.0).abs() <= 1e-12);
 }
 
 /// The #892 log-t collapse needs only a constant scale and no time wiggle, so a

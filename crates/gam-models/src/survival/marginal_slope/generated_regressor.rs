@@ -80,7 +80,7 @@ impl SurvivalMarginalSlopeFamily {
         let law_build = match self.latent_law.as_ref() {
             None => None,
             Some(law) => {
-                match classify_empirical_generated_regressor_channel(&law.kind, law_build, false) {
+                match classify_empirical_generated_regressor_channel(&law.kind, law_build) {
                     EmpiricalGeneratedRegressorChannel::ClosedForm => None,
                     EmpiricalGeneratedRegressorChannel::Empirical(build) => Some(build),
                     EmpiricalGeneratedRegressorChannel::Unavailable {
