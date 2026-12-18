@@ -527,11 +527,11 @@ impl<'a> RemlState<'a> {
         // Dispersion and derivative provider depend on family.
         let (dispersion, deriv_provider): (
             _,
-            Box<dyn super::reml_outer_engine::HessianDerivativeProvider>,
+            Arc<dyn super::reml_outer_engine::HessianDerivativeProvider>,
         ) = if is_gaussian_identity {
             (
                 DispersionHandling::ProfiledGaussian,
-                Box::new(GaussianDerivatives),
+                Arc::new(GaussianDerivatives),
             )
         } else {
             let (_, c_array, d_array) = self.hessian_surface_arrays(pirls_result)?;
@@ -541,7 +541,7 @@ impl<'a> RemlState<'a> {
                     include_logdet_h: true,
                     include_logdet_s: true,
                 },
-                Box::new(SinglePredictorGlmDerivatives {
+                Arc::new(SinglePredictorGlmDerivatives {
                     c_array,
                     d_array: Some(d_array),
                     x_transformed: self.x().clone(),
@@ -1877,7 +1877,7 @@ impl<'a> RemlState<'a> {
         assembly.ext_coords = ext_coords;
         if let Some(expected) = &bundle.expected_curvature {
             let motion = super::expected_curvature::BendMotion::Shape(columns.bend.clone());
-            assembly.deriv_provider = Some(Box::new(expected.derivatives(self.x(), motion)));
+            assembly.deriv_provider = Some(Arc::new(expected.derivatives(self.x(), motion)));
         }
         if mode == super::reml_outer_engine::EvalMode::ValueGradientHessian {
             // ── rho–link block ──

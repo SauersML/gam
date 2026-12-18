@@ -997,17 +997,6 @@ impl CustomFamily for SurvivalLocationScaleFamily {
         )
     }
 
-    fn outer_hyper_hessian_hvp_available(
-        &self,
-        specs: &[crate::custom_family::ParameterBlockSpec],
-    ) -> bool {
-        self.validate_joint_specs(
-            specs,
-            "SurvivalLocationScaleFamily outer hyper Hessian HVP availability",
-        )
-        .is_ok()
-    }
-
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
         let (ll, block_gradients) =
             self.evaluate_log_likelihood_and_block_gradients(block_states)?;
@@ -1552,8 +1541,8 @@ impl crate::custom_family::JeffreysAxisContractions for SurvivalLocationScaleFam
     }
 }
 
-/// The joint Hessian's derivatives along many directions at one β: the geometry and the scale are
-/// computed once.
+/// The joint Hessian and its derivatives along many directions at one β: the geometry and the scale
+/// are computed once.
 struct SurvivalLocationScaleExactNewtonJointHessianWorkspace {
     family: SurvivalLocationScaleFamily,
     dynamic: SurvivalDynamicGeometry,
@@ -1561,6 +1550,10 @@ struct SurvivalLocationScaleExactNewtonJointHessianWorkspace {
 }
 
 impl ExactNewtonJointHessianWorkspace for SurvivalLocationScaleExactNewtonJointHessianWorkspace {
+    fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
+        self.family.joint_hessian(&self.dynamic, 0.0).map(Some)
+    }
+
     fn directional_derivative(
         &self,
         d_beta_flat: &Array1<f64>,

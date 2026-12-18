@@ -212,73 +212,10 @@ impl BernoulliMarginalSlopeFamily {
 
 #[cfg(test)]
 mod tests {
-    use super::super::flex_verify_932_tests::standard_normal_flex_fixture;
-    use super::super::{EmpiricalZGrid, LatentMeasureKind};
+    use super::super::LatentMeasureKind;
+    use super::super::test_support::{FlexFixture, five_point_law};
     use super::*;
     use crate::custom_family::CustomFamily;
-    use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
-    use std::sync::Arc;
-
-    /// The flex fixture of `flex_verify_932_tests` widened to six rows with
-    /// two-column designs, so the marginal and slope pullbacks are not scalars.
-    fn six_row_flex_fixture(
-        latent_measure: LatentMeasureKind,
-        flex: bool,
-    ) -> (BernoulliMarginalSlopeFamily, Vec<ParameterBlockState>) {
-        let (mut family, one_row_states) = standard_normal_flex_fixture();
-        let n = 6usize;
-        let covariate = Array1::linspace(-0.9, 1.1, n);
-        let marginal_x =
-            Array2::from_shape_fn((n, 2), |(i, j)| if j == 0 { 1.0 } else { covariate[i] });
-        let slope_x = Array2::from_shape_fn((n, 2), |(i, j)| {
-            if j == 0 {
-                1.0
-            } else {
-                0.5 * covariate[n - 1 - i]
-            }
-        });
-        family.y = Arc::new(Array1::from_vec(vec![1.0, 0.0, 1.0, 1.0, 0.0, 0.0]));
-        family.weights = Arc::new(Array1::from_vec(vec![0.9, 1.1, 0.8, 1.0, 1.2, 0.7]));
-        family.z = Arc::new(Array1::linspace(-1.2, 1.4, n));
-        family.marginal_design = DesignMatrix::Dense(DenseDesignMatrix::from(marginal_x.clone()));
-        family.slope_design = DesignMatrix::Dense(DenseDesignMatrix::from(slope_x.clone()));
-        family.latent_measure = latent_measure;
-        let marginal_beta = Array1::from_vec(vec![0.18, -0.12]);
-        let slope_beta = Array1::from_vec(vec![0.32, 0.08]);
-        let mut states = vec![
-            ParameterBlockState {
-                eta: marginal_x.dot(&marginal_beta),
-                beta: marginal_beta,
-            },
-            ParameterBlockState {
-                eta: slope_x.dot(&slope_beta),
-                beta: slope_beta,
-            },
-        ];
-        if flex {
-            states.push(ParameterBlockState {
-                eta: Array1::zeros(n),
-                beta: one_row_states[2].beta.clone(),
-            });
-            states.push(ParameterBlockState {
-                eta: Array1::zeros(n),
-                beta: one_row_states[3].beta.clone(),
-            });
-        } else {
-            family.score_warp = None;
-            family.link_dev = None;
-        }
-        (family, states)
-    }
-
-    fn empirical_grid() -> EmpiricalZGrid {
-        let nodes = vec![-1.4_f64, -0.6, 0.1, 0.8, 1.5];
-        let raw = [0.14_f64, 0.24, 0.28, 0.20, 0.14];
-        let total: f64 = raw.iter().sum();
-        let weights: Vec<f64> = raw.iter().map(|w| w / total).collect();
-        EmpiricalZGrid::new(nodes, weights, "second correction traces 2922 grid")
-            .expect("valid grid")
-    }
 
     /// Checks the row kernel against the formed drifts: for every pair,
     /// `tr(Fᵀ·(D_β H[u_i] + D²_β H[d_a, d_b])·F)` from the family's dense
@@ -368,25 +305,16 @@ mod tests {
     }
 
     #[test]
-    fn flex_empirical_second_correction_traces_match_the_formed_drifts_2922() {
-        let (family, states) = six_row_flex_fixture(
-            LatentMeasureKind::GlobalEmpirical {
-                grid: empirical_grid(),
-            },
-            true,
-        );
-        assert_traces_match_formed_drifts(&family, &states, "flex global-empirical");
-    }
-
-    #[test]
-    fn flex_standard_normal_second_correction_traces_match_the_formed_drifts_2922() {
-        let (family, states) = six_row_flex_fixture(LatentMeasureKind::StandardNormal, true);
-        assert_traces_match_formed_drifts(&family, &states, "flex standard-normal");
-    }
-
-    #[test]
-    fn rigid_second_correction_traces_match_the_formed_drifts_2922() {
-        let (family, states) = six_row_flex_fixture(LatentMeasureKind::StandardNormal, false);
-        assert_traces_match_formed_drifts(&family, &states, "rigid standard-normal");
+    fn second_correction_traces_match_the_formed_drifts_2922() {
+        let finite = LatentMeasureKind::GlobalEmpirical { grid: five_point_law() };
+        for (label, law, flexible) in [
+            ("flexible, finite law", finite, true),
+            ("flexible, standard normal", LatentMeasureKind::StandardNormal, true),
+            ("rigid, standard normal", LatentMeasureKind::StandardNormal, false),
+        ] {
+            let fixture = FlexFixture::new(law, 3).keep([flexible; 2]);
+            let states = fixture.states(&fixture.beta);
+            assert_traces_match_formed_drifts(&fixture.family, &states, label);
+        }
     }
 }

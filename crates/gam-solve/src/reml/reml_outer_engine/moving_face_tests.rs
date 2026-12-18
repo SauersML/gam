@@ -82,24 +82,20 @@ struct SeparableDrift {
 }
 
 impl HessianDerivativeProvider for SeparableDrift {
-    fn hessian_derivative_correction(
-        &self,
-        response: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        Ok(Some(Array2::from_diag(&-(&self.third * response))))
-    }
-
-    fn hessian_second_derivative_correction(
-        &self,
-        left: &Array1<f64>,
-        right: &Array1<f64>,
-        second: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        Ok(Some(Array2::from_diag(&(&self.third * second + quartic() * left * right))))
-    }
-
     fn has_corrections(&self) -> bool {
         true
+    }
+
+    fn first(&self, responses: &[Array1<f64>]) -> Result<Vec<Option<DriftDerivResult>>, String> {
+        let drift = |v: &Array1<f64>| Array2::from_diag(&-(&self.third * v));
+        Ok(responses.iter().map(|v| Some(DriftDerivResult::Dense(drift(v)))).collect())
+    }
+
+    fn second(&self, pairs: &[PairResponse]) -> Result<Vec<Option<DriftDerivResult>>, String> {
+        let drift = |(left, right, second): &PairResponse| {
+            Array2::from_diag(&(&self.third * second + quartic() * left * right))
+        };
+        Ok(pairs.iter().map(|pair| Some(DriftDerivResult::Dense(drift(pair)))).collect())
     }
 }
 
@@ -262,7 +258,7 @@ impl MovingRows {
             hessian_logdet_correction: 0.0,
             penalty_subspace_trace: None,
             free_curvature: None,
-            deriv_provider: Some(Box::new(SeparableDrift { third: cubic() + quartic() * &beta })),
+            deriv_provider: Some(Arc::new(SeparableDrift { third: cubic() + quartic() * &beta })),
             firth: None,
             nullspace_dim: None,
             kkt_residual: None,

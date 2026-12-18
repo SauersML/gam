@@ -2650,7 +2650,7 @@ fn link_deviation_row_likelihood_is_c1_across_its_support_end_2971() {
     };
 
     // The argument rises with q₁; bisect until the bracket stops shrinking.
-    let (mut lo, mut hi) = (-4.0_f64, 4.0_f64);
+    let (mut lo, mut hi) = (-4.0_f64, right_end + 2.0);
     assert!(
         argument(lo) < right_end && argument(hi) > right_end,
         "the bracket must straddle the support end {right_end}: u(lo)={:.6} u(hi)={:.6}",

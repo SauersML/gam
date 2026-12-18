@@ -238,7 +238,7 @@ impl<'a> RemlState<'a> {
         )?;
         assembly.mode_response_op = Some(inner);
         assembly.deriv_provider =
-            Some(Box::new(expected.derivatives(self.x(), BendMotion::Strengths)));
+            Some(Arc::new(expected.derivatives(self.x(), BendMotion::Strengths)));
         Ok(())
     }
 }

@@ -50,7 +50,7 @@ impl TauObjects {
     ) -> Result<(), EstimationError> {
         assembly.ext_coords = self.coords;
         if let Some(derivatives) = self.learned_link {
-            assembly.deriv_provider = Some(Box::new(derivatives));
+            assembly.deriv_provider = Some(Arc::new(derivatives));
         }
         if let Some(second_order) = self.second_order {
             assembly.ext_coord_pair_fn = Some(second_order.ext_pair);

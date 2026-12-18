@@ -412,8 +412,8 @@ impl InvertedSpan {
 /// `t₃ = vᵀ D_β M[v] v` along a unit `v`, at the provider's curvature scale, where `M` is the complete
 /// operator the mode response inverts (gam#2765). A provider that declares no corrections has a
 /// curvature that does not move with `β`, so its drift is zero and is not requested. Otherwise
-/// `hessian_derivative_correction(v) = −D_β M_logdet[v]` is applied along `v` without materializing
-/// it, and `mode_response_rhs_correction` adds the motion `D_β C[−v]·v` of the stationarity
+/// the provider's first-order drift `−D_β M_logdet[v]` is applied along `v` without materializing
+/// it, and [`ModeResponseMotion`] adds the motion `D_β C[−v]·v` of the stationarity
 /// operator's difference `C` from the log-determinant operator, with the same sign and scale; with
 /// no outer coordinate named it carries no explicit partial. When that difference moves but the
 /// provider declares its motion not supplied, `t₃` is the log-determinant operator's share alone
@@ -424,15 +424,15 @@ pub fn inner_mode_third_derivative(
 ) -> Result<(f64, CompletionShare), String> {
     let mut image = Array1::<f64>::zeros(direction.len());
     if provider.has_corrections()
-        && let Some(correction) = provider.hessian_derivative_correction_result(direction)?
+        && let Some(correction) = provider.first_along(direction)?
     {
         image += &correction.apply(direction);
     }
-    let completion = match provider.mode_response_rhs_correction() {
-        None => CompletionShare::Priced,
-        Some(_) if !provider.mode_response_rhs_correction_supplied() => CompletionShare::NotSupplied,
-        Some(correction) => {
-            image += &correction(None, None, direction, direction)?;
+    let completion = match provider.mode_response_motion() {
+        ModeResponseMotion::Constant => CompletionShare::Priced,
+        ModeResponseMotion::NotSupplied => CompletionShare::NotSupplied,
+        ModeResponseMotion::Supplied(motion) => {
+            image += &motion(None, None, direction, direction)?;
             CompletionShare::Priced
         }
     };

@@ -4,8 +4,8 @@
 
 use gam::basis::{
     ActivePenalty, CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder,
-    DuchonOperatorPenaltySpec, MaternLengthScale, OneDimensionalBoundary, OperatorPenaltySpec,
-    PenaltySource, SpatialIdentifiability,
+    DuchonOperatorPenaltySpec, MaternLengthScale, OneDimensionalBoundary, PenaltySource,
+    SpatialIdentifiability,
 };
 use gam::estimate::FitOptions;
 use gam::smooth::{
@@ -37,20 +37,7 @@ fn spec_1d(length_scale: f64) -> TermCollectionSpec {
                     nullspace_order: DuchonNullspaceOrder::Linear,
                     identifiability: SpatialIdentifiability::default(),
                     aniso_log_scales: None,
-                    operator_penalties: DuchonOperatorPenaltySpec {
-                        mass: OperatorPenaltySpec::Active {
-                            initial_log_lambda: 0.0,
-                            prior: None,
-                        },
-                        tension: OperatorPenaltySpec::Active {
-                            initial_log_lambda: 0.0,
-                            prior: None,
-                        },
-                        stiffness: OperatorPenaltySpec::Active {
-                            initial_log_lambda: 0.0,
-                            prior: None,
-                        },
-                    },
+                    operator_penalties: DuchonOperatorPenaltySpec::all_disabled(),
                     boundary: OneDimensionalBoundary::Open,
                 },
                 input_scale: None,

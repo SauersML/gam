@@ -11,7 +11,7 @@ pub enum SurvivalMarginalSlopeError {
     /// Lengths, row/column counts, basis widths, or coefficient block
     /// sizes do not agree (covariance dim vs z, design rows vs n,
     /// basis/beta length mismatch, post-update beta length, time
-    /// constraints A vs b, hessian_matvec dim mismatch, ...).
+    /// constraints A vs b, ...).
     IncompatibleDimensions { reason: String },
     /// A row's transformed time derivative or structural slack fell
     /// below `derivative_guard` (`qd1 < guard`), violating the

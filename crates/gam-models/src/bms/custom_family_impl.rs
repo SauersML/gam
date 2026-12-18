@@ -110,51 +110,6 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
         crate::custom_family::PseudoLogdetMode::HardPseudo
     }
 
-    fn exact_outer_derivative_order(
-        &self,
-        specs: &[ParameterBlockSpec],
-        options: &BlockwiseFitOptions,
-    ) -> crate::custom_family::ExactOuterDerivativeOrder {
-        use crate::custom_family::ExactOuterDerivativeOrder;
-
-        // This reports CAPABILITY, so the caller's `use_outer_hessian` must not
-        // change the answer. The options are still
-        // a precondition of the reported order being usable: the declared
-        // order is consumed against the outer convergence test, and a
-        // non-finite or negative outer tolerance would make that test
-        // meaningless. Reject it here rather than downstream — the same check
-        // `assert_valid_options` bottoms out in on the trait's own
-        // options-carrying entry points.
-        assert!(
-            options.outer_tol.is_finite() && options.outer_tol >= 0.0,
-            "BernoulliMarginalSlopeFamily exact outer derivative order: \
-             outer_tol must be finite and non-negative"
-        );
-
-        let dense_available = self.outer_hyper_hessian_dense_available(specs);
-        let hvp_available = self.outer_hyper_hessian_hvp_available(specs);
-        // FLEX (`score_warp` / `link_dev`) advertises the EXACT matrix-free
-        // profiled outer θ-HVP just like the rigid path: the operator is
-        // assembled from the family's directional-derivative kernels and
-        // reuses the flex row stream once per Hv (near-gradient cost), so the
-        // outer Newton/ARC loop converges in a couple of iterations rather
-        // than the several full-inner-resolve BFGS line searches a first-order
-        // demotion would pay. The REML/LAML optimum is unchanged; only the
-        // outer optimizer geometry improves. When the HVP operator is not
-        // available we still fall through to the gradient-only route below.
-        if !dense_available && !hvp_available {
-            return ExactOuterDerivativeOrder::First;
-        }
-
-        assert!(
-            crate::custom_family::validate_blockspec_consistency(specs).is_ok(),
-            "BernoulliMarginalSlopeFamily exact outer derivative order: \
-             inconsistent parameter block specs"
-        );
-        let order = ExactOuterDerivativeOrder::Second;
-        order
-    }
-
     fn exact_newton_joint_psi_workspace_for_first_order_terms(&self) -> bool {
         true
     }
@@ -245,48 +200,6 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
                 )?,
             )))
         }
-    }
-
-    fn inner_coefficient_hessian_hvp_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        // The workspace impl above returns `Some(workspace)` on the rigid path
-        // (a `RowKernelHessianWorkspace`) and the flex path (a
-        // `BernoulliMarginalSlopeExactNewtonJointHessianWorkspace`), and both
-        // route the joint Hessian through Hv operators rather than dense
-        // assembly. With the residual block it returns `None` and the dense
-        // channels serve the solve, so no Hv workspace is advertised then.
-        // This advertises β-space representation support only; it does not
-        // imply a profiled outer θ-HVP.
-        !self.residual_active() && parameter_block_specs_match_rows(specs, self.y.len())
-    }
-
-    fn outer_hyper_hessian_hvp_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        // Binary twin of `SurvivalMarginalSlopeFamily`: the exact profiled
-        // outer Hessian over θ=(ρ,ψ[,log σ]) is applied matrix-free, without
-        // pairwise θθ materialization. The coefficient-Hessian drift terms
-        // (D_β H[u_k]) come from `exact_newton_joint_hessian_directional_derivative`
-        // and `...second_directional_derivative`; the ψ-drift terms come from
-        // `exact_newton_joint_psi_terms`; the joint mode response H u_k = −g_k
-        // is solved through the inner Hv workspace. The generic exact
-        // joint-hyper assembler in `custom_family::outer_objective` consumes
-        // these directional kernels to produce the
-        // exact outer Hessian, so advertising this capability lifts the
-        // outer-derivative order to `Second` and routes the planner to ARC /
-        // exact outer Newton instead of BFGS — converging the outer ρ-loop in
-        // ≤ a couple of iterations rather than several BFGS line searches, each
-        // of which costs a full inner re-solve. The Hessian is the EXACT
-        // analytic one (no finite differences, no quasi-Newton surrogate),
-        // so the REML/LAML optimum is bit-identical to the first-order path.
-        parameter_block_specs_match_rows(specs, self.y.len())
-    }
-
-    // The residual block builds no workspace: its gradient and log-likelihood
-    // come from `exact_newton_joint_gradient_evaluation` and `evaluate`.
-    fn inner_joint_workspace_gradient_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        !self.residual_active() && parameter_block_specs_match_rows(specs, self.y.len())
-    }
-
-    fn inner_joint_workspace_log_likelihood_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        !self.residual_active() && parameter_block_specs_match_rows(specs, self.y.len())
     }
 
     fn exact_newton_joint_hessian_directional_derivative(

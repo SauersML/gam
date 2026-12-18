@@ -144,7 +144,7 @@ impl<'a> ConeDerivatives<'a> {
                     (v_i.clone(), v_j.clone(), pair.second_response.clone())
                 })
                 .collect();
-            deriv.hessian_second_derivative_corrections_applied(&triples, &self.loads)?
+            deriv.second_applied(&triples, &self.loads)?
         } else {
             vec![None; pairs.len()]
         };
@@ -236,7 +236,7 @@ impl<'a> ConeDerivatives<'a> {
         let solution = first.solution;
         let k = first.lambdas.len();
         let total = first.scores.len();
-        let rhs_correction = solution.deriv_provider.mode_response_rhs_correction();
+        let rhs_correction = solution.deriv_provider.mode_response_motion().required()?;
         let indices: Vec<(usize, usize)> =
             (0..total).flat_map(|i| (i..total).map(move |j| (i, j))).collect();
         // A family's pair is a pass over the rows. The solution keeps it, so the criterion's own

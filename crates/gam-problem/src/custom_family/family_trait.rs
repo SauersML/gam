@@ -380,13 +380,8 @@ pub trait CustomFamily {
     /// Options-aware log-likelihood evaluation for line search.
     ///
     /// Default forwards to `log_likelihood_only` and ignores `_options`.
-    /// Families that consult `options.outer_score_subsample` (or other
-    /// per-call options that affect the LL value) must override this so the
-    /// joint-Newton line search and the post-accept gradient reload agree
-    /// on which row subset is being evaluated. Large-scale outer-only
-    /// callers (including the joint-Newton line-search screening path) can
-    /// override this to evaluate a deterministic paired Horvitz-Thompson
-    /// estimate without constructing a full exact-Newton workspace.
+    /// A family overrides it to stop a sum over rows as soon as it is certain to end below
+    /// `−options.early_exit_threshold`, where the trial is refused anyway.
     fn log_likelihood_only_with_options(
         &self,
         block_states: &[ParameterBlockState],
@@ -465,24 +460,15 @@ pub trait CustomFamily {
     /// Declares how much exact outer calculus this family wants to expose for
     /// the current realized problem size.
     ///
-    /// The default exposes exact second-order calculus whenever the family
-    /// advertises either dense outer Hessian blocks or profiled outer-Hessian
-    /// HVPs. Large problems must stay exact and select an operator
-    /// representation; they are not demoted to first-order optimizers.
-    ///
-    /// **Capability vs representation.** This method reports the highest
-    /// analytic order this family implements. Dense versus operator
-    /// representation is chosen below this declaration and never downgrades a
-    /// second-order family to a first-order optimizer.
+    /// It is the second wherever [`Self::outer_hessian_available`]. The size of a problem doesn't
+    /// change it.
     fn exact_outer_derivative_order(
         &self,
         specs: &[ParameterBlockSpec],
         options: &BlockwiseFitOptions,
     ) -> ExactOuterDerivativeOrder {
         assert_valid_options(options, "exact outer derivative order");
-        if !self.outer_hyper_hessian_dense_available(specs)
-            && !self.outer_hyper_hessian_hvp_available(specs)
-        {
+        if !self.outer_hessian_available(specs) {
             return ExactOuterDerivativeOrder::First;
         }
         assert_valid_blockspecs(specs, "exact outer derivative order");
@@ -964,69 +950,11 @@ pub trait CustomFamily {
         Ok(None)
     }
 
-    /// Outer-aware variant of `exact_newton_joint_hessian_workspace`.
-    ///
-    /// Families that consume the optional outer-only stratified row subsample
-    /// (`options.outer_score_subsample`) override this method so the joint
-    /// Hessian workspace can be constructed with the subsample mask attached.
-    /// Generic families can stick with the default implementation, which
-    /// simply forwards to the legacy no-options method and ignores the
-    /// options. This keeps full backward compatibility with existing
-    /// implementors while letting the marginal-slope families thread the
-    /// subsample down into the cached per-evaluation joint-Hessian directional
-    /// derivative paths.
-    fn exact_newton_joint_hessian_workspace_with_options(
-        &self,
-        states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        options: &BlockwiseFitOptions,
-    ) -> Result<Option<Arc<dyn ExactNewtonJointHessianWorkspace>>, String> {
-        assert_valid_options(options, "exact Newton joint Hessian workspace");
-        self.exact_newton_joint_hessian_workspace(states, specs)
-    }
-
-    /// Explicit name for the inner coefficient-space Hessian HVP capability.
-    ///
-    /// Kept separate from outer hyper-Hessian capabilities so CTN/GAMLSS row
-    /// operators do not accidentally advertise pairwise θθ calculus as cheap.
-    fn inner_coefficient_hessian_hvp_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        assert_valid_blockspecs(specs, "inner coefficient Hessian HVP availability");
-        false
-    }
-
-    /// Whether the joint workspace returns the exact flattened coefficient gradient.
-    ///
-    /// `specs` must be a valid block layout. The default validates it and
-    /// returns `false`; implementations returning `true` must also return
-    /// `Some` from the workspace gradient evaluation.
-    fn inner_joint_workspace_gradient_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        assert_valid_blockspecs(specs, "inner joint workspace gradient availability");
-        false
-    }
-
-    /// Whether the joint workspace returns the exact current log likelihood.
-    ///
-    /// `specs` must be a valid block layout. The default validates it and
-    /// returns `false`; implementations returning `true` must also return
-    /// `Some` from the workspace log-likelihood evaluation.
-    fn inner_joint_workspace_log_likelihood_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        assert_valid_blockspecs(specs, "inner joint workspace log-likelihood availability");
-        false
-    }
-
-    /// True only when the family has a real profiled outer Hessian-vector
-    /// product over θ = (ρ, ψ), without enumerating all θ_i θ_j pairs.
-    fn outer_hyper_hessian_hvp_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        assert_valid_blockspecs(specs, "outer hyper-Hessian HVP availability");
-        false
-    }
-
-    /// True when the family can expose the dense profiled outer Hessian.
-    /// Generic custom-family pairwise derivative paths default to dense
-    /// availability; families with only inner HVP support should override this
-    /// if dense θθ assembly is not a valid capability for their path.
-    fn outer_hyper_hessian_dense_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        assert_valid_blockspecs(specs, "outer hyper-Hessian dense availability");
+    /// Whether the family gives the second derivatives that an outer Hessian is made of. A family
+    /// whose curvature moves with β and that publishes only its first derivative answers `false`,
+    /// and its strengths are searched on the gradient.
+    fn outer_hessian_available(&self, specs: &[ParameterBlockSpec]) -> bool {
+        assert_valid_blockspecs(specs, "outer Hessian availability");
         true
     }
 
@@ -1890,27 +1818,6 @@ pub trait CustomFamily {
         assert_states_match_specs(block_states, specs, "exact Newton joint psi workspace");
         assert_hyper_layout_matches_specs(hyper_layout, specs, "exact Newton joint psi workspace");
         Ok(None)
-    }
-
-    /// Outer-aware variant of `exact_newton_joint_psi_workspace`.
-    ///
-    /// Families that consume the optional outer-only stratified row subsample
-    /// (`options.outer_score_subsample`) override this method so the workspace
-    /// can be constructed with the subsample mask attached. Generic families
-    /// can stick with the default implementation, which simply forwards to
-    /// the legacy no-options method and ignores the options. This keeps full
-    /// backward compatibility with existing implementors while letting the
-    /// marginal-slope families thread the subsample down into the cached
-    /// per-evaluation ψ calculus.
-    fn exact_newton_joint_psi_workspace_with_options(
-        &self,
-        states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &CustomFamilyHyperLayout,
-        options: &BlockwiseFitOptions,
-    ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
-        assert_valid_options(options, "exact Newton joint psi workspace");
-        self.exact_newton_joint_psi_workspace(states, specs, hyper_layout)
     }
 
     /// Whether the family's exact joint ψ workspace should also be built for

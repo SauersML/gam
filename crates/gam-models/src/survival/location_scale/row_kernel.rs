@@ -1323,31 +1323,6 @@ impl crate::row_kernel::RowKernel<SLS_ROW_K> for SurvivalLsRowKernel<'_> {
         add_channel_pullback(&self.cached_channel_rows(row), |a, b| h[a][b], target);
     }
 
-    fn add_diagonal_quadratic(
-        &self,
-        row: usize,
-        h: &[[f64; SLS_ROW_K]; SLS_ROW_K],
-        diag: &mut [f64],
-    ) {
-        // diag[c] += Σ_{a,b ∈ block(c)} h[a][b]·row_a[c]·row_b[c]: only channel
-        // pairs of one block touch a coefficient's diagonal slot.
-        let channels = self.cached_channel_rows(row);
-        for a in 0..SLS_ROW_K {
-            for b in 0..SLS_ROW_K {
-                let hab = h[a][b];
-                if hab == 0.0 || self.channel_block(a) != self.channel_block(b) {
-                    continue;
-                }
-                let (Some((offset, row_a)), Some((_, row_b))) = (&channels[a], &channels[b]) else {
-                    continue;
-                };
-                for (k, (&va, &vb)) in row_a.iter().zip(row_b.iter()).enumerate() {
-                    diag[offset + k] += hab * va * vb;
-                }
-            }
-        }
-    }
-
     /// `{∂H/∂β[e_a]}` for every axis `a`, the generated third contraction per axis.
     fn directional_derivative_all_axes_dense_override(
         &self,

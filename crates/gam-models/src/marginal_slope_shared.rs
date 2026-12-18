@@ -1,7 +1,7 @@
 //! Shared kernels and outer-evaluation infrastructure for the
 //! marginal-slope family of GAMs (BMS, survival, latent survival).
 
-use crate::custom_family::{CustomFamilyBlockPsiDerivative, ParameterBlockSpec};
+use crate::custom_family::CustomFamilyBlockPsiDerivative;
 use crate::survival::lognormal_kernel::probit_frailty_scale_components;
 use ndarray::{Array1, Array2};
 use std::sync::Arc;
@@ -55,20 +55,6 @@ pub(crate) fn psi_derivative_location(
         cursor += block.len();
     }
     None
-}
-
-/// Predicate used by every marginal-slope family's persistent-warm-start
-/// fingerprint guard: the caller's parameter blocks must each have row count
-/// matching the family's `n`, and the list must be non-empty.
-#[inline]
-pub(crate) fn parameter_block_specs_match_rows(
-    specs: &[ParameterBlockSpec],
-    expected_n: usize,
-) -> bool {
-    !specs.is_empty()
-        && specs
-            .iter()
-            .all(|spec| spec.design.nrows() == expected_n && spec.offset.len() == expected_n)
 }
 
 /// Shared monotonicity line-search safeguard for linear inequality constraints

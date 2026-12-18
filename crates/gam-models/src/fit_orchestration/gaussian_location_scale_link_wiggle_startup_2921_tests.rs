@@ -73,9 +73,14 @@ fn gnomon_48_row_table() -> Table {
 /// gnomon's `build_marginal_termspec` with no PCs, or the issue's pure Duchon
 /// variant of it.
 fn termspec(request: Request) -> TermCollectionSpec {
-    let (length_scale, power, linear_feature_cols) = match request {
-        Request::Gnomon => (Some(gam_terms::basis::MaternLengthScale::fixed(1.0)), 1.0, Vec::new()),
-        Request::Issue => (None, 0.0, vec![1]),
+    let (length_scale, power, linear_feature_cols, operator_penalties) = match request {
+        Request::Gnomon => (
+            Some(gam_terms::basis::MaternLengthScale::fixed(1.0)),
+            1.0,
+            Vec::new(),
+            DuchonOperatorPenaltySpec::all_disabled(),
+        ),
+        Request::Issue => (None, 0.0, vec![1], DuchonOperatorPenaltySpec::default()),
     };
     TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
@@ -100,7 +105,7 @@ fn termspec(request: Request) -> TermCollectionSpec {
                     nullspace_order: DuchonNullspaceOrder::Linear,
                     identifiability: SpatialIdentifiability::default(),
                     aniso_log_scales: None,
-                    operator_penalties: DuchonOperatorPenaltySpec::default(),
+                    operator_penalties,
                     boundary: OneDimensionalBoundary::Open,
                     radial_reparam: None,
                 },

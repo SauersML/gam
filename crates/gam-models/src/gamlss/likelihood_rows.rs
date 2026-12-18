@@ -409,10 +409,6 @@ macro_rules! joint_hessian_hooks {
         ) -> Result<Option<Arc<dyn ExactNewtonJointHessianWorkspace>>, String> {
             likelihood_rows::hessian_workspace(self, block_states, specs)
         }
-
-        fn inner_coefficient_hessian_hvp_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-            likelihood_rows::predictor_designs(self, specs).is_ok()
-        }
     };
     (stored: $location:ident, $log_scale:ident) => {
         joint_hessian_hooks!();

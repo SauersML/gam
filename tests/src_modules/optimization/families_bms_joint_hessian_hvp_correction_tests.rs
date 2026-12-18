@@ -6,7 +6,7 @@ fn rigid_psi_all_beta_axes_matches_directional_and_finite_difference_979() {
         let n = 97;
         let mut family = make_block_psi_test_family(n);
         if empirical {
-            family.latent_measure = empirical_rigid_fd_fixture().0.latent_measure;
+            family.latent_measure = skewed_empirical_measure();
             family.gaussian_frailty_sd = Some(0.82);
         }
         let widths = [2, 3];
@@ -231,7 +231,7 @@ fn rigid_outer_gradient_is_the_derivative_of_the_criterion_in_log_lambda() {
         z: Arc::new(request.spec.z.clone()),
         marginal_design: specs[0].design.clone(),
         slope_design: specs[1].design.clone(),
-        latent_measure: empirical_rigid_fd_fixture().0.latent_measure,
+        latent_measure: skewed_empirical_measure(),
         ..default_test_family()
     };
     let layout = bms_test_design_hyper_layout(vec![Vec::new(), Vec::new()], Array1::zeros(0));
