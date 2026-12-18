@@ -76,10 +76,8 @@ impl AffineFaceReml {
         );
         let pencil = &tangent.pencil;
         let mut modal_shift = dense_atb(pencil.coefficient_basis.view(), slope.view());
-        for (mut row, delta) in modal_shift
-            .rows_mut()
-            .into_iter()
-            .zip(pencil.range_spectrum())
+        for (mut row, &delta) in
+            modal_shift.rows_mut().into_iter().zip(&pencil.penalty_eigenvalues)
         {
             row.mapv_inplace(|value| if delta > 0.0 { value / delta } else { 0.0 });
         }
@@ -210,10 +208,7 @@ fn range_penalty_energy(
     penalty: &Array2<f64>,
     beta: &Array2<f64>,
 ) -> Result<f64, EstimationError> {
-    let (eigenvalues, eigenvectors) = penalty
-        .eigh(Side::Lower)
-        .map_err(EstimationError::EigendecompositionFailed)?;
-    let tolerance = penalty_range_tolerance(eigenvalues.view());
+    let (eigenvalues, eigenvectors, tolerance) = penalty_spectrum(penalty.view())?;
     let modal = eigenvectors.t().dot(&beta.column(0));
     Ok(eigenvalues
         .iter()

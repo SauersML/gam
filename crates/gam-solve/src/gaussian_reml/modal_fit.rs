@@ -89,7 +89,7 @@ impl ModalFit {
         modes.slice_mut(s![.., seen..]).assign(&pencil.data_null_basis);
         // The penalty is one in the modes the design doesn't see, and holds them at zero.
         let penalty = Array1::from_shape_fn(count, |mode| {
-            lambda * if mode < seen { pencil.classified_penalty_eigenvalue(mode) } else { 1.0 }
+            lambda * if mode < seen { pencil.penalty_eigenvalues[mode] } else { 1.0 }
         });
         let inverse = Array1::from_shape_fn(count, |mode| {
             (penalty[mode] + if mode < seen { 1.0 } else { 0.0 }).recip()

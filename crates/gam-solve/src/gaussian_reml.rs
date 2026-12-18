@@ -677,6 +677,8 @@ fn canonicalize_penalty(penalty: ArrayView2<'_, f64>) -> Array2<f64> {
 /// `data_null_basis`.
 #[derive(Clone, Debug)]
 pub struct GaussianRemlPencil {
+    /// Ascending. The first `nullity` are exactly zero, whatever rounding an eigensolver leaves
+    /// there, so the score and its adjoint read one range of the penalty (#2740).
     pub penalty_eigenvalues: Array1<f64>,
     pub eigenvectors: Array2<f64>,
     pub coefficient_basis: Array2<f64>,
@@ -685,22 +687,6 @@ pub struct GaussianRemlPencil {
     pub logdet_penalty_positive: f64,
     pub penalty_rank: usize,
     pub nullity: usize,
-}
-
-impl GaussianRemlPencil {
-    /// `δ_i` where direction `i` is in the range of `S`, and exactly zero where it is not. The
-    /// score and its adjoint both read the range here (#2740). Its dimension comes from the
-    /// supplied penalty, before the data whiten it (#2833): the first `nullity` of the ascending
-    /// spectrum represent the null space, whatever rounding the eigensolver left there.
-    pub(crate) fn classified_penalty_eigenvalue(&self, index: usize) -> f64 {
-        if index >= self.nullity { self.penalty_eigenvalues[index] } else { 0.0 }
-    }
-
-    /// Every [`Self::classified_penalty_eigenvalue`], in ascending order.
-    fn range_spectrum(&self) -> impl Iterator<Item = f64> + '_ {
-        let all = 0..self.penalty_eigenvalues.len();
-        all.map(move |index| self.classified_penalty_eigenvalue(index))
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -724,10 +710,10 @@ pub struct GaussianRemlMultiResult {
     pub reml_score_roundoff: Option<f64>,
     pub reml_hess_rho: f64,
     /// Forward-error bound on `reml_hess_rho`, accumulated by the same evaluator from the same
-    /// term bounds; `None` as in `reml_score_roundoff`. The implicit λ̂-root channel
+    /// term bounds. The implicit λ̂-root channel
     /// `−V_ρθ/V_ρρ` divides by this curvature, and a curvature not resolved above its own bound
     /// does not identify that channel.
-    pub reml_hess_rho_roundoff: Option<f64>,
+    pub reml_hess_rho_roundoff: f64,
     pub edf: f64,
     pub sigma2: Array1<f64>,
     pub pencil: GaussianRemlPencil,
@@ -939,10 +925,9 @@ fn gaussian_reml_logdet_term(
     // individually large and differenced, so the difference's absolute error is
     // set by the SUMMANDS' magnitudes, not by the (possibly tiny) difference.
     let mut logdet_magnitude = pencil.logdet_xtwx.abs();
-    // ONE predicate: `δ > 0.0` below is applied to the CLASSIFIED value, so the
-    // directions summed here are exactly the `penalty_rank` directions the
-    // offset below counts (see [`GaussianRemlPencil::range_spectrum`], #2740).
-    for delta in pencil.range_spectrum() {
+    // The directions with `δ > 0.0` are exactly the `penalty_rank` directions the
+    // offset below counts (#2740).
+    for &delta in &pencil.penalty_eigenvalues {
         let mode = modal_kernels(rho, delta);
         logdet_h += mode.log_one_plus_t;
         logdet_magnitude += mode.log_one_plus_t.abs();
@@ -1022,7 +1007,7 @@ fn dispersion_residual_parts(
     // `dp_grad` is its own magnitude sum and needs no second accumulator.
     let mut dp_hess_magnitude = 0.0;
     let squares = problem.projected_rhs_squared.column(output);
-    for (delta, &c2) in problem.pencil.range_spectrum().zip(squares) {
+    for (&delta, &c2) in problem.pencil.penalty_eigenvalues.iter().zip(squares) {
         let mode = modal_kernels(rho, delta);
         total_c2 += c2;
         penalized_residual += c2 * mode.u;
@@ -1142,7 +1127,7 @@ pub fn gaussian_reml_multi_closed_form(
         reml_score: eval.cost,
         reml_score_roundoff: Some(eval.cost_roundoff),
         reml_hess_rho: eval.hess,
-        reml_hess_rho_roundoff: Some(eval.hess_roundoff),
+        reml_hess_rho_roundoff: eval.hess_roundoff,
         edf: eval.edf,
         sigma2,
         pencil: prepared.pencil,
@@ -1175,12 +1160,9 @@ pub fn gaussian_reml_multi_closed_form_backward(
     // `rho_domain`, so a railed rho-hat is the wall value itself (#2469).
     let rho_at_bound = fit.rho == fit.rho_domain.0 || fit.rho == fit.rho_domain.1;
     // "Usable ρ-curvature" is a question about resolution. A Hessian at or below its own
-    // forward error was not measured, so the quotient `−V_ρθ/V_ρρ` would divide by noise. A
-    // result carrying no bound has no established resolution and is not usable.
+    // forward error was not measured, so the quotient `−V_ρθ/V_ρρ` would divide by noise.
     let implicit_rho_usable = fit.reml_hess_rho.is_finite()
-        && fit
-            .reml_hess_rho_roundoff
-            .is_some_and(|band| fit.reml_hess_rho.abs() > band)
+        && fit.reml_hess_rho.abs() > fit.reml_hess_rho_roundoff
         && !rho_at_bound;
     let weight = gaussian_reml_weights(x.nrows(), weights)?;
     // The forward's residual degrees of freedom: a row of weight zero is not observed.
@@ -1224,12 +1206,27 @@ pub fn gaussian_reml_multi_closed_form_backward(
 
 /// Relative rank tolerance in the supplied penalty's coefficient frame.
 /// Applying it to the data-whitened spectrum would make rank depend on X.
-/// No absolute floor is used, preserving invariance under S -> c S.
+/// No absolute floor is used, preserving invariance under S -> c S: one would count genuine modes
+/// of a small penalty as null (a Wahba pseudo-spline with `m = 4` has entries near 3e-4).
 fn penalty_range_tolerance(eigenvalues: ArrayView1<'_, f64>) -> f64 {
     let max_abs = eigenvalues
         .iter()
         .fold(0.0_f64, |acc, &value| acc.max(value.abs()));
     max_abs * EIGEN_REL_TOL
+}
+
+/// The eigenvalues and eigenvectors of a penalty in its own coefficient frame, and the
+/// [tolerance](penalty_range_tolerance) that an eigenvalue of its range exceeds.
+fn penalty_spectrum(
+    penalty: ArrayView2<'_, f64>,
+) -> Result<(Array1<f64>, Array2<f64>, f64), EstimationError> {
+    let (eigenvalues, eigenvectors) =
+        penalty.eigh(Side::Lower).map_err(EstimationError::EigendecompositionFailed)?;
+    let tolerance = penalty_range_tolerance(eigenvalues.view());
+    if eigenvalues.iter().any(|&value| value < -tolerance) {
+        crate::bail_invalid_estim!("Gaussian REML penalty is not positive semidefinite");
+    }
+    Ok((eigenvalues, eigenvectors, tolerance))
 }
 
 impl GaussianRemlPencil {
@@ -1243,7 +1240,7 @@ impl GaussianRemlPencil {
     pub fn resolvability_rho_domain(&self) -> (f64, f64) {
         let mut delta_min = f64::INFINITY;
         let mut delta_max = 0.0_f64;
-        for delta in self.range_spectrum() {
+        for &delta in &self.penalty_eigenvalues {
             if delta > 0.0 {
                 delta_min = delta_min.min(delta);
                 delta_max = delta_max.max(delta);
@@ -1271,7 +1268,7 @@ fn penalty_pseudoinverse(
     let (p, data_rank) = pencil.coefficient_basis.dim();
     // Divide only on the natural penalty range. A positive roundoff mode in
     // its nullspace must never enter this inverse (#2739/#2740).
-    let spectrum: Vec<f64> = pencil.range_spectrum().collect();
+    let spectrum = &pencil.penalty_eigenvalues;
     let selected: Vec<usize> = (0..data_rank).filter(|&eig| spectrum[eig] > 0.0).collect();
     if selected.len() != pencil.penalty_rank {
         crate::bail_invalid_estim!(
@@ -1348,16 +1345,16 @@ struct WeightedDesignQr {
     row_signs: Vec<f64>,
 }
 
+/// The Householder QR of `W½X`: the weighted design is factored before `XᵀWX` could square its
+/// condition number.
 fn weighted_design_qr(
     x: ArrayView2<'_, f64>,
     weight: ArrayView1<'_, f64>,
-) -> Result<WeightedDesignQr, EstimationError> {
-    // Factor the weighted design before squaring its condition number in X'WX.
+) -> gam_linalg::faer_ndarray::HouseholderQr {
     let weighted_design = Array2::from_shape_fn(x.dim(), |(row, col)| {
         weight[row].sqrt() * x[[row, col]]
     });
-    let weighted_view = FaerArrayView::new(&weighted_design);
-    sign_normalized_design_qr(gam_linalg::faer_ndarray::HouseholderQr::new(weighted_view.as_ref()))
+    gam_linalg::faer_ndarray::HouseholderQr::new(FaerArrayView::new(&weighted_design).as_ref())
 }
 
 fn householder_upper(qr: &gam_linalg::faer_ndarray::HouseholderQr) -> Array2<f64> {
@@ -1428,11 +1425,7 @@ fn weighted_design_range(
     weight: ArrayView1<'_, f64>,
 ) -> Result<WeightedDesignRange, EstimationError> {
     let p = x.ncols();
-    let weighted_design = Array2::from_shape_fn(x.dim(), |(row, col)| {
-        weight[row].sqrt() * x[[row, col]]
-    });
-    let weighted_view = FaerArrayView::new(&weighted_design);
-    let qr = gam_linalg::faer_ndarray::HouseholderQr::new(weighted_view.as_ref());
+    let qr = weighted_design_qr(x, weight);
     let upper = householder_upper(&qr);
     if upper.iter().any(|value| !value.is_finite()) {
         return Err(EstimationError::FitResultInvariantViolated(
@@ -1464,11 +1457,11 @@ fn weighted_design_range(
             range_basis.dim()
         )));
     }
-    let factor = weighted_design_qr(dense_ab(x, range_basis.view()).view(), weight)?;
+    let seen = dense_ab(x, range_basis.view());
     Ok(WeightedDesignRange {
         null_basis,
         range_basis: Some(range_basis),
-        factor,
+        factor: sign_normalized_design_qr(weighted_design_qr(seen.view(), weight))?,
     })
 }
 
@@ -1507,13 +1500,7 @@ fn pencil_from_design_range(
     let unidentified = || EstimationError::ModelIsUnidentified {
         context: "the penalty leaves a direction of the design's null space unpenalized",
     };
-    let (natural_eigenvalues, _) = penalty
-        .eigh(Side::Lower)
-        .map_err(EstimationError::EigendecompositionFailed)?;
-    let natural_tolerance = penalty_range_tolerance(natural_eigenvalues.view());
-    if natural_eigenvalues.iter().any(|&value| value < -natural_tolerance) {
-        crate::bail_invalid_estim!("Gaussian REML penalty is not positive semidefinite");
-    }
+    let (natural_eigenvalues, _, natural_tolerance) = penalty_spectrum(penalty)?;
     let penalty_on_null = dense_ab(penalty, null_basis.view());
     let null_block = canonicalize_penalty(dense_atb(null_basis.view(), penalty_on_null.view()).view());
     let (null_eigenvalues, null_eigenvectors) = null_block
@@ -1641,13 +1628,8 @@ pub(crate) fn pencil_from_lower(
     let logdet_xtwx = 2.0 * lower.diag().iter().map(|v| v.ln()).sum::<f64>();
     // Congruence preserves rank. Determine it in the supplied penalty's frame:
     // data whitening can give even S=I a 1e12 spectral spread (#2833).
-    let (natural_eigenvalues, natural_eigenvectors) = penalty
-        .eigh(Side::Lower)
-        .map_err(EstimationError::EigendecompositionFailed)?;
-    let natural_tolerance = penalty_range_tolerance(natural_eigenvalues.view());
-    if natural_eigenvalues.iter().any(|&value| value < -natural_tolerance) {
-        crate::bail_invalid_estim!("Gaussian REML penalty is not positive semidefinite");
-    }
+    let (natural_eigenvalues, natural_eigenvectors, natural_tolerance) =
+        penalty_spectrum(penalty)?;
     let penalty_rank = natural_eigenvalues
         .iter()
         .filter(|&&value| value > natural_tolerance)
@@ -1675,24 +1657,9 @@ pub(crate) fn pencil_from_lower(
     })?;
     let mut penalty_eigenvalues = Array1::from_shape_fn(p, |col| singular[p - 1 - col].powi(2));
     let eigenvectors = Array2::from_shape_fn((p, p), |(row, col)| vt[[p - 1 - col, row]]);
-    // The rank tolerance is RELATIVE to the largest eigenvalue, with no absolute floor. A floor
-    // would classify genuine modes of a small-scale penalty as null (a Wahba pseudo-spline with
-    // `m = 4` has entries near 3e-4) and break REML's invariance under `S → c·S`.
-    let eig_tol = penalty_range_tolerance(penalty_eigenvalues.view());
-    for value in &mut penalty_eigenvalues {
-        if *value < 0.0 && value.abs() <= eig_tol {
-            *value = 0.0;
-        }
-        if *value < 0.0 {
-            crate::bail_invalid_estim!(
-                "Gaussian REML penalty is not positive semidefinite; eigenvalue={value:.3e}"
-            );
-        }
-    }
     if penalty_eigenvalues.iter().skip(nullity).any(|&value| value <= 0.0) {
         return Err(EstimationError::FitResultInvariantViolated(format!(
-            "the penalty spectrum has a non-positive eigenvalue past its nullity {nullity} \
-             after the tolerance sweep accepted it"
+            "the penalty spectrum has an eigenvalue of zero past its nullity {nullity}"
         )));
     }
     penalty_eigenvalues.slice_mut(s![..nullity]).fill(0.0);
@@ -1796,7 +1763,8 @@ impl GaussianRemlPrepared {
 
     fn coefficients(&self, lambda: f64) -> Array2<f64> {
         let mut scaled = self.projected_rhs.clone();
-        for (mut row, delta) in scaled.rows_mut().into_iter().zip(self.pencil.range_spectrum()) {
+        let spectrum = &self.pencil.penalty_eigenvalues;
+        for (mut row, &delta) in scaled.rows_mut().into_iter().zip(spectrum) {
             row *= 1.0 / (1.0 + lambda * delta);
         }
         dense_ab(self.pencil.coefficient_basis.view(), scaled.view())
@@ -1865,7 +1833,8 @@ impl GaussianRemlPrepared {
         for (squares, &left) in outputs.zip(&self.unpenalized_residual) {
             let energy = self
                 .pencil
-                .range_spectrum()
+                .penalty_eigenvalues
+                .iter()
                 .zip(squares)
                 .map(|(delta, square)| delta * square)
                 .sum::<f64>();
@@ -1906,11 +1875,12 @@ impl GaussianRemlPrepared {
         let half_nu = 0.5 * self.nu();
         let modes: Vec<(f64, KernelRange)> = self
             .pencil
-            .range_spectrum()
-            .map(|delta| (delta, kernel_ranges(a + delta.ln(), b + delta.ln())))
+            .penalty_eigenvalues
+            .iter()
+            .map(|&delta| (delta, kernel_ranges(a + delta.ln(), b + delta.ln())))
             .collect();
         // The enclosure must bound the expression the evaluator computes, so these sums run over
-        // the positive classified eigenvalues, as those of `gaussian_reml_logdet_term` do, and
+        // the positive penalty eigenvalues, as those of `gaussian_reml_logdet_term` do, and
         // their population is again exactly `rank` (#2740).
         let (mut sum_u, mut sum_w) = (Interval::ZERO, Interval::ZERO);
         for (_, range) in modes.iter().filter(|(delta, _)| *delta > 0.0) {
@@ -2944,11 +2914,12 @@ mod tests {
         let p = eigenvalues.len();
         let tolerance = penalty_range_tolerance(ArrayView1::from(eigenvalues));
         let range = || eigenvalues.iter().filter(move |&&delta| delta > tolerance);
+        let exact = eigenvalues.iter().map(|&delta| if delta > tolerance { delta } else { 0.0 });
         let projected_rhs_squared =
             Array2::from_shape_vec((p, 1), energies.to_vec()).expect("one energy per mode");
         GaussianRemlPrepared {
             pencil: GaussianRemlPencil {
-                penalty_eigenvalues: Array1::from(eigenvalues.to_vec()),
+                penalty_eigenvalues: exact.collect(),
                 eigenvectors: Array2::eye(p),
                 coefficient_basis: Array2::eye(p),
                 data_null_basis: Array2::zeros((p, 0)),
@@ -3337,15 +3308,18 @@ mod tests {
         }
     }
 
-    /// The eigensolver returns a null direction as a small positive number. Such a spectrum has
-    /// two directions, and three that are none.
-    const NULL_BY_ROUNDING: [f64; 5] = [0.0, 3.2e-18, 5.0e-11, 1.0, 4.0];
-
     /// `½(Σ t/(1+t) − rank)` runs over the directions that the rank counts, so it ends at zero as
-    /// `λ → ∞`. A sum over `δ > 0` would keep half a mode for every direction of rounding (#2740).
+    /// `λ → ∞`. This penalty has two directions, and three that are none. A sum over the
+    /// eigenvalues as an eigensolver returns them would keep half a mode for each of the three
+    /// (#2740).
     #[test]
     fn a_direction_of_rounding_adds_no_slope_at_large_strengths_2740() {
-        let pencil = spectral_fit(&NULL_BY_ROUNDING, &[1.0; 5], 1.0, 20).pencil;
+        let basis = Array2::from_shape_fn((5, 5), |(row, column)| dct(5, row, column));
+        let spectrum = Array2::from_diag(&array![0.0, 3.2e-18, 5.0e-11, 1.0, 4.0]);
+        let penalty = canonicalize_penalty(basis.dot(&spectrum).dot(&basis.t()).view());
+        let pencil = pencil_from_lower(Array2::eye(5), penalty.view()).expect("a pencil");
+        assert_eq!(pencil.penalty_rank, 2);
+        assert_eq!(pencil.penalty_eigenvalues.iter().filter(|&&delta| delta > 0.0).count(), 2);
         // Even the smallest of them is saturated here, at `λδ = 100`.
         let (term, _) = gaussian_reml_logdet_term(&pencil, (100.0_f64 / 3.2e-18).ln(), 1.0);
         assert!(term.grad.abs() <= 1.0e-14, "{:e}", term.grad);
