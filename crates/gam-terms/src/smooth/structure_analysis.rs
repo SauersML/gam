@@ -1,11 +1,7 @@
-use crate::basis::{
-    BSplineIdentifiability, CenterStrategy, ConstantCurvatureIdentifiability,
-    MaternIdentifiability, SpatialIdentifiability,
-    SphericalSplineIdentifiability,
-};
+use crate::basis::CenterStrategy;
 
 use super::term_design::factor_by_level_gate;
-use super::{SmoothBasisSpec, SmoothTermSpec, TensorBSplineIdentifiability};
+use super::{SmoothBasisSpec, SmoothTermSpec};
 
 /// Every column the smooth reads: its covariates and, in column order with
 /// them, its `by=` or grouping column.
@@ -47,44 +43,17 @@ pub(crate) fn smooth_has_frozen_identifiability(term: &SmoothTermSpec) -> bool {
 }
 
 fn basis_has_frozen_identifiability(basis: &SmoothBasisSpec) -> bool {
-    match basis {
-        SmoothBasisSpec::ByVariable { inner, .. } => basis_has_frozen_identifiability(inner),
-        SmoothBasisSpec::BSpline1D { spec, .. } => {
-            matches!(spec.identifiability, BSplineIdentifiability::FrozenTransform { .. })
+    let given = |centers: &CenterStrategy| matches!(centers, CenterStrategy::UserProvided(_));
+    basis.chart().is_some()
+        || match basis.without_by() {
+            SmoothBasisSpec::Sphere { spec, .. } => given(&spec.center_strategy),
+            SmoothBasisSpec::ConstantCurvature { spec, .. } => given(&spec.center_strategy),
+            SmoothBasisSpec::FactorSmooth { spec } => spec.group_frozen_levels.is_some(),
+            SmoothBasisSpec::Pca { centered, center_mean, .. } => {
+                !*centered || center_mean.is_some()
+            }
+            _ => false,
         }
-        SmoothBasisSpec::ThinPlate { spec, .. } => {
-            matches!(spec.identifiability, SpatialIdentifiability::FrozenTransform { .. })
-        }
-        SmoothBasisSpec::Sphere { spec, .. } => {
-            matches!(spec.center_strategy, CenterStrategy::UserProvided(_))
-                || matches!(
-                    spec.identifiability,
-                    SphericalSplineIdentifiability::FrozenTransform { .. }
-                )
-        }
-        SmoothBasisSpec::ConstantCurvature { spec, .. } => {
-            matches!(spec.center_strategy, CenterStrategy::UserProvided(_))
-                || matches!(
-                    spec.identifiability,
-                    ConstantCurvatureIdentifiability::FrozenTransform { .. }
-                )
-        }
-        SmoothBasisSpec::Matern { spec, .. } => {
-            matches!(spec.identifiability, MaternIdentifiability::FrozenTransform { .. })
-        }
-        SmoothBasisSpec::FactorSmooth { spec } => spec.group_frozen_levels.is_some(),
-        SmoothBasisSpec::Duchon { spec, .. } => {
-            matches!(spec.identifiability, SpatialIdentifiability::FrozenTransform { .. })
-        }
-        SmoothBasisSpec::Pca {
-            centered,
-            center_mean,
-            ..
-        } => !*centered || center_mean.is_some(),
-        SmoothBasisSpec::TensorBSpline { spec, .. } => {
-            matches!(spec.identifiability, TensorBSplineIdentifiability::FrozenTransform { .. })
-        }
-    }
 }
 
 /// Whether `target` leaves to `owner` what both can describe: it reads all columns of `owner`.
@@ -149,9 +118,10 @@ pub(crate) fn analyze_smooth_ownership(smoothspecs: &[SmoothTermSpec]) -> Smooth
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::basis::{BSplineBasisSpec, BSplineKnotSpec};
+    use crate::basis::{BSplineBasisSpec, BSplineIdentifiability, BSplineKnotSpec};
     use crate::smooth::{
-        ByVariableSpec, FactorSmoothFlavour, FactorSmoothSpec, ShapeConstraint, TensorBSplineSpec,
+        ByVariableSpec, FactorSmoothFlavour, FactorSmoothSpec, ShapeConstraint,
+        TensorBSplineIdentifiability, TensorBSplineSpec,
     };
 
     fn bspline(feature_col: usize) -> SmoothBasisSpec {

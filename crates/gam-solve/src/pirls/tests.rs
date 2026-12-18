@@ -747,6 +747,7 @@ fn the_reported_log_likelihood_is_the_log_density() {
 
 /// A row as far out as a double reaches keeps the log-likelihood and the score that it has there. A
 /// window of ±700 on `η` once cut the posterior off (`None`: the value holds constants of `y`).
+/// Both are exponentials of their logarithms, and the rounding of a logarithm grows with its size.
 #[test]
 fn a_row_far_out_keeps_its_log_likelihood() {
     use StandardLink::{CLogLog, Log, Logit, Probit};
@@ -774,8 +775,10 @@ fn a_row_far_out_keeps_its_log_likelihood() {
         let label = format!("{} at {eta:e}", likelihood.spec.pretty_name());
         let found = at(likelihood, y, eta).unwrap_or_else(|error| panic!("{label}: {error}"));
         assert!(found.0.is_finite(), "{label}: {found:?}");
-        assert_close(found.0, value.unwrap_or(found.0), 1e-14, &label);
-        assert_close(found.1, score, 1e-14, &label);
+        for (found, value) in [(found.0, value.unwrap_or(found.0)), (found.1, score)] {
+            let rounding = 1e-14 + f64::EPSILON * value.abs().max(1.0).ln();
+            assert_close(found, value, rounding, &label);
+        }
     }
     assert!(at(&poisson, 3.0, 710.0).is_err(), "a mean past every double");
 }

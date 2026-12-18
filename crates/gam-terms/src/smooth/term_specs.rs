@@ -248,6 +248,31 @@ impl SmoothBasisSpec {
         }
     }
 
+    /// The smooth itself, without the `by=` column that multiplies it.
+    pub fn without_by(&self) -> &Self {
+        match self {
+            Self::ByVariable { inner, .. } => inner.without_by(),
+            basis => basis,
+        }
+    }
+
+    /// The chart of a built smooth, which makes its columns from the raw ones. A Matérn smooth with
+    /// a constant of its own has that column after them. The kinds without a chart are listed, so
+    /// that a new kind has to answer.
+    pub fn chart(&self) -> Option<&Array2<f64>> {
+        match self {
+            Self::ByVariable { inner, .. } => inner.chart(),
+            Self::BSpline1D { spec, .. } => spec.identifiability.chart(),
+            Self::ThinPlate { spec, .. } => spec.identifiability.chart(),
+            Self::Sphere { spec, .. } => spec.identifiability.chart(),
+            Self::ConstantCurvature { spec, .. } => spec.identifiability.chart(),
+            Self::Matern { spec, .. } => spec.identifiability.chart(),
+            Self::Duchon { spec, .. } => spec.identifiability.chart(),
+            Self::TensorBSpline { spec, .. } => spec.identifiability.chart(),
+            Self::FactorSmooth { .. } | Self::Pca { .. } => None,
+        }
+    }
+
     /// What a thin plate, a Matérn and a Duchon smooth have in common, `None` for the others.
     pub(crate) fn radial(&self) -> Option<RadialTerm<'_>> {
         let (feature_cols, input_scale, centers, length_scale, axis_log_scales) = match self {
@@ -410,6 +435,9 @@ pub struct SmoothTermSpec {
     pub frozen_parametric_residualization: Option<ParametricResidualizationChart>,
 }
 
+crate::basis::frozen_chart!(TensorBSplineIdentifiability);
+crate::basis::policy_from_chart!(TensorBSplineIdentifiability);
+
 /// How a smooth's block is kept orthogonal to `C`, the columns other terms carry: it is
 /// `X·T − C·R`, with `X` the smooth's own build.
 ///
@@ -450,9 +478,6 @@ pub struct SmoothCollectionGauge {
     /// `X·T`, if `C` has columns of other smooths, to subtract from it again after one of them
     /// moved ([`place_followers`]).
     pub own_columns: Option<DesignMatrix>,
-    /// `z`, the chart of the smooth's own build. The metadata has the composition `z·T`, which
-    /// a rebuild must not start from: it would apply `T` twice (#2760).
-    pub local_identifiability_transform: Option<Array2<f64>>,
 }
 
 #[derive(Debug, Clone)]
@@ -462,7 +487,9 @@ pub struct SmoothTerm {
     pub shape: ShapeSpec,
     pub active_penalties: Vec<ActivePenalty>,
     pub dropped_penalties: Vec<DroppedPenaltyInfo>,
-    pub metadata: BasisMetadata,
+    /// What builds the smooth's own columns `X` on any rows, with the chart `z` of that build and
+    /// without the `T` of the collection. A rebuild applies `T` after it (#2760).
+    pub basis: SmoothBasisSpec,
     /// The rows `A·β ≥ b` of a shape, in the coefficients of this smooth.
     pub linear_constraints_local: Option<LinearInequalityConstraints>,
     /// What the collection took from this smooth, or `None` when it took nothing. The freeze
@@ -470,7 +497,26 @@ pub struct SmoothTerm {
     pub collection_gauge: Option<SmoothCollectionGauge>,
 }
 
+/// `z·T`: the chart of a smooth's own build, and after it the `T` of its collection. `None` where
+/// neither changes the raw columns.
+pub(crate) fn placed_chart(
+    basis: &SmoothBasisSpec,
+    transform: Option<&Array2<f64>>,
+) -> Option<Array2<f64>> {
+    match (basis.chart(), transform) {
+        (Some(own), Some(transform)) => Some(own.dot(transform)),
+        (own, transform) => own.or(transform).cloned(),
+    }
+}
+
 impl SmoothTerm {
+    /// What makes the columns of the fitted coefficients from the raw ones, before the collection
+    /// takes the columns of other terms out of them.
+    pub fn placed_chart(&self) -> Option<Array2<f64>> {
+        let gauge = self.collection_gauge.as_ref();
+        placed_chart(&self.basis, gauge.map(|gauge| &gauge.chart.coefficient_transform))
+    }
+
     /// How many directions no penalty of the term touches.
     ///
     /// This is the null space of the sum of the penalties, not the sum of their null spaces. The
@@ -2199,18 +2245,6 @@ pub fn set_constant_curvature_kappa(
             "constant-curvature κ write-back: term index {term_idx} out of range"
         );
     };
-    let moved = set_single_term_constant_curvature_kappa(term, psi)?;
-    if moved {
-        spec.basis_moved(term_idx);
-    }
-    Ok(moved)
-}
-
-/// See [`set_constant_curvature_kappa`], for a term outside of a collection.
-pub fn set_single_term_constant_curvature_kappa(
-    term: &mut SmoothTermSpec,
-    psi: &[f64],
-) -> Result<bool, EstimationError> {
     if psi.len() != 1 {
         crate::bail_invalid_estim!(
             "constant-curvature κ write-back expects exactly one value, got {}",
@@ -2228,17 +2262,11 @@ pub fn set_single_term_constant_curvature_kappa(
             "constant-curvature κ write-back targeted a non-constant-curvature term"
         );
     };
-    Ok(std::mem::replace(&mut cc.kappa, next_kappa) != next_kappa)
-}
-
-pub(crate) fn spatial_identifiability_policy(
-    termspec: &SmoothTermSpec,
-) -> Option<&SpatialIdentifiability> {
-    match &termspec.basis {
-        SmoothBasisSpec::ThinPlate { spec, .. } => Some(&spec.identifiability),
-        SmoothBasisSpec::Duchon { spec, .. } => Some(&spec.identifiability),
-        _ => None,
+    let moved = std::mem::replace(&mut cc.kappa, next_kappa) != next_kappa;
+    if moved {
+        spec.basis_moved(term_idx);
     }
+    Ok(moved)
 }
 
 /// ψ̄ = −ln(length_scale) at the spec's own length scale: the point the scalar-ρ
@@ -2517,12 +2545,11 @@ pub fn set_spatial_aniso_log_scales(
 }
 
 /// Take over the scales of the axes that the first build found, for a search to start from.
-pub fn sync_aniso_contrasts_from_metadata(spec: &mut TermCollectionSpec, design: &SmoothDesign) {
+pub fn sync_aniso_contrasts(spec: &mut TermCollectionSpec, design: &SmoothDesign) {
     for (term_idx, term) in design.terms.iter().enumerate() {
-        if let BasisMetadata::Matern { aniso_log_scales: Some(eta), .. }
-        | BasisMetadata::Duchon { aniso_log_scales: Some(eta), .. } = &term.metadata
+        if let Some(eta) = term.basis.without_by().radial().and_then(|term| term.axis_log_scales)
             && eta.len() > 1
-            && let Err(err) = set_spatial_aniso_log_scales(spec, term_idx, eta.clone())
+            && let Err(err) = set_spatial_aniso_log_scales(spec, term_idx, eta.to_vec())
         {
             log::trace!("term {term_idx} keeps the scales of its axes: {err}");
         }
@@ -2843,7 +2870,7 @@ pub fn build_pca_smooth_basis(
     centered: bool,
     center_mean: Option<&Array1<f64>>,
     realize_penalties: bool,
-) -> Result<BasisBuildResult, BasisError> {
+) -> Result<BasisBuildResult<SmoothBasisSpec>, BasisError> {
     if basis_matrix.nrows() != feature_cols.len() {
         crate::bail_dim_basis!(
             "Pca basis row mismatch: basis rows={}, feature columns={}",
@@ -2878,7 +2905,7 @@ pub fn build_pca_smooth_basis(
         affine_offset: None,
         active_penalties: filtered.active,
         dropped_penalties: filtered.dropped,
-        metadata: BasisMetadata::Pca {
+        spec: SmoothBasisSpec::Pca {
             feature_cols: feature_cols.to_vec(),
             basis_matrix: basis_matrix.clone(),
             centered,
@@ -2951,12 +2978,12 @@ pub(crate) fn keep_constant_in_numeric_by_smooth(basis: &mut SmoothBasisSpec) {
 }
 
 pub(crate) fn apply_by_variable_to_local_build(
-    mut built: BasisBuildResult,
+    mut built: BasisBuildResult<SmoothBasisSpec>,
     data: ArrayView2<'_, f64>,
     by_col: usize,
     by: &ByVariableSpec,
     term_name: &str,
-) -> Result<BasisBuildResult, BasisError> {
+) -> Result<BasisBuildResult<SmoothBasisSpec>, BasisError> {
     if by_col >= data.ncols() {
         crate::bail_dim_basis!(
             "by-variable smooth term '{term_name}' references column {by_col}, but data has {} columns",
@@ -3124,7 +3151,7 @@ pub(crate) fn build_factor_smooth(
     spec: &FactorSmoothSpec,
     term_name: &str,
     realize_penalties: bool,
-) -> Result<BasisBuildResult, BasisError> {
+) -> Result<BasisBuildResult<FactorSmoothSpec>, BasisError> {
     use FactorSmoothFlavour::{Fs, Sz};
     let FactorSmoothSpec { feature_col, group_col, .. } = *spec;
     if feature_col >= data.ncols() || group_col >= data.ncols() {
@@ -3147,22 +3174,14 @@ pub(crate) fn build_factor_smooth(
     }
 
     // The free functions are penalized below, over the levels.
-    let marginal = build_single_local_smooth_term(
-        data,
-        &SmoothTermSpec {
-            frozen_parametric_residualization: None,
-            name: format!("{term_name}::marginal"),
-            basis: SmoothBasisSpec::BSpline1D {
-                feature_col,
-                spec: BSplineBasisSpec {
-                    identifiability: BSplineIdentifiability::None,
-                    double_penalty: false,
-                    ..spec.marginal.clone()
-                },
-            },
-            shape: ShapeSpec::None,
-        },
-    )?;
+    let curve = BSplineBasisSpec {
+        identifiability: BSplineIdentifiability::None,
+        double_penalty: false,
+        ..spec.marginal.clone()
+    };
+    let marginal = build_bspline_basis_1d(data.column(feature_col), &curve)?;
+    let marginal_penalties: Vec<_> =
+        marginal.active_penalties.into_iter().map(ActivePenalty::normalized).collect();
     if marginal.affine_offset.is_some() && !matches!(spec.flavour, Fs) {
         crate::bail_invalid_basis!(
             "factor smooth term '{}' cannot have a non-zero endpoint anchor: only bs=\"fs\" gives \
@@ -3170,22 +3189,6 @@ pub(crate) fn build_factor_smooth(
             term_name
         );
     }
-    let BasisMetadata::Curve { functions, identifiability_transform: chart, .. } =
-        &marginal.metadata
-    else {
-        crate::bail_invalid_basis!(
-            "factor smooth term '{}' produced an unexpected marginal metadata variant {:?}",
-            term_name,
-            marginal.metadata
-        );
-    };
-    let metadata = BasisMetadata::FactorSmooth {
-        feature_col,
-        group_col,
-        functions: functions.clone(),
-        group_levels: levels.clone(),
-    };
-
     let base = marginal
         .design
         .try_to_dense_by_chunks("factor smooth marginal")
@@ -3234,7 +3237,7 @@ pub(crate) fn build_factor_smooth(
         } else {
             vec![summed.clone()]
         };
-        for penalty in &marginal.active_penalties {
+        for penalty in &marginal_penalties {
             let curvature = penalty.quadratic("factor-smooth curvature")?;
             for over_levels in &over_levels {
                 let info = &penalty.info;
@@ -3242,7 +3245,7 @@ pub(crate) fn build_factor_smooth(
             }
         }
         if spec.marginal.double_penalty
-            && let Some(curvature) = marginal.active_penalties.first()
+            && let Some(curvature) = marginal_penalties.first()
         {
             let source = if matches!(spec.flavour, Sz) {
                 PenaltySource::DoublePenaltyNullspace
@@ -3251,8 +3254,8 @@ pub(crate) fn build_factor_smooth(
             };
             for component in factor_smooth_null_component_penalties(
                 &curvature.matrix,
-                functions,
-                chart.as_ref(),
+                &CurveFunctions::of(&marginal.spec)?,
+                marginal.spec.identifiability.chart(),
             )? {
                 penalize(&summed, &component, source.clone(), 1.0);
             }
@@ -3267,7 +3270,14 @@ pub(crate) fn build_factor_smooth(
         affine_offset: marginal.affine_offset,
         active_penalties: filtered.active,
         dropped_penalties,
-        metadata,
+        spec: FactorSmoothSpec {
+            marginal: BSplineBasisSpec {
+                knotspec: marginal.spec.knotspec,
+                ..spec.marginal.clone()
+            },
+            group_frozen_levels: Some(levels),
+            ..spec.clone()
+        },
     })
 }
 
@@ -3307,7 +3317,7 @@ pub(crate) fn resolve_factor_smooth_levels(
 pub fn build_single_local_smooth_term(
     data: ArrayView2<'_, f64>,
     term: &SmoothTermSpec,
-) -> Result<BasisBuildResult, BasisError> {
+) -> Result<BasisBuildResult<SmoothBasisSpec>, BasisError> {
     build_single_local_smooth_term_for(data, term, SmoothPenaltyDemand::Realize)
 }
 
@@ -3316,12 +3326,36 @@ fn standardized_length(scale: crate::IsotropicScale, length: f64) -> f64 {
     scale.to_standardized_units(crate::OriginalUnits::new(length)).standardized_value()
 }
 
+/// The policy that a thin-plate or Duchon smooth is built with. Its collection centers it beside
+/// the parametric columns, so its own build keeps every column.
+fn before_collection(policy: &SpatialIdentifiability) -> SpatialIdentifiability {
+    match policy {
+        SpatialIdentifiability::OrthogonalToParametric => SpatialIdentifiability::None,
+        policy => policy.clone(),
+    }
+}
+
+/// What the spec says of the `columns` of a smooth that was built [`before_collection`]: a rebuild
+/// is not to center them on its own rows (#2274).
+fn settled(
+    policy: &SpatialIdentifiability,
+    built: SpatialIdentifiability,
+    columns: usize,
+) -> SpatialIdentifiability {
+    match policy {
+        SpatialIdentifiability::OrthogonalToParametric => {
+            SpatialIdentifiability::FrozenTransform { transform: Array2::eye(columns) }
+        }
+        _ => built,
+    }
+}
+
 /// See [`build_single_local_smooth_term`]. A build of the design only has no penalties.
 pub(crate) fn build_single_local_smooth_term_for(
     data: ArrayView2<'_, f64>,
     term: &SmoothTermSpec,
     demand: SmoothPenaltyDemand,
-) -> Result<BasisBuildResult, BasisError> {
+) -> Result<BasisBuildResult<SmoothBasisSpec>, BasisError> {
     term.basis.validate_axes()?;
     validate_shape_request(term)?;
     if let SmoothBasisSpec::ByVariable {
@@ -3341,11 +3375,16 @@ pub(crate) fn build_single_local_smooth_term_for(
             shape: term.shape.clone(),
         };
         let built = build_single_local_smooth_term_for(data, &inner_term, demand)?;
-        return apply_by_variable_to_local_build(built, data, *by_col, by, &term.name);
+        let built = apply_by_variable_to_local_build(built, data, *by_col, by, &term.name)?;
+        return Ok(built.map_spec(|inner| SmoothBasisSpec::ByVariable {
+            inner: Box::new(inner),
+            by_col: *by_col,
+            by: by.clone(),
+        }));
     }
 
     let realize_penalties = demand == SmoothPenaltyDemand::Realize;
-    let mut built: BasisBuildResult = match &term.basis {
+    let mut built: BasisBuildResult<SmoothBasisSpec> = match &term.basis {
         SmoothBasisSpec::BSpline1D { feature_col, spec } => {
             if *feature_col >= data.ncols() {
                 crate::bail_dim_basis!(
@@ -3356,6 +3395,7 @@ pub(crate) fn build_single_local_smooth_term_for(
                 );
             }
             build_bspline_basis_1d_realizing(data.column(*feature_col), spec, realize_penalties)?
+                .map_spec(|spec| SmoothBasisSpec::BSpline1D { feature_col: *feature_col, spec })
         }
         SmoothBasisSpec::ThinPlate {
             feature_cols,
@@ -3369,37 +3409,37 @@ pub(crate) fn build_single_local_smooth_term_for(
                 &mut spec_local.center_strategy,
             )?;
             spec_local.length_scale = standardized_length(scale, spec.length_scale);
-            if matches!(
-                spec_local.identifiability,
-                SpatialIdentifiability::OrthogonalToParametric
-            ) {
-                spec_local.identifiability = SpatialIdentifiability::None;
-            }
-            let mut result = build_thin_plate_basis(x.view(), &spec_local).map_err(|err| {
+            spec_local.identifiability = before_collection(&spec.identifiability);
+            let result = build_thin_plate_basis(x.view(), &spec_local).map_err(|err| {
                 let err = name_thin_plate_term(err, &term.name, feature_cols.len(), spec);
                 name_thin_plate_outlier_span(err, &term.name, data, feature_cols)
             })?;
-            // The metadata keeps lengths in the data's units; a rebuild divides them again.
-            let BasisMetadata::ThinPlate { input_scale, length_scale, .. } = &mut result.metadata
-            else {
-                crate::bail_invalid_basis!(
-                    "the thin-plate build of term '{}' left metadata of another basis",
-                    term.name
-                );
-            };
-            *input_scale = scale;
-            *length_scale = crate::OriginalUnits::new(spec.length_scale);
-            result
+            let columns = result.design.ncols();
+            // Lengths stay in the data's units, and a rebuild divides them again.
+            result.map_spec(|built| SmoothBasisSpec::ThinPlate {
+                feature_cols: feature_cols.clone(),
+                input_scale: Some(scale),
+                spec: ThinPlateBasisSpec {
+                    length_scale: spec.length_scale,
+                    identifiability: settled(&spec.identifiability, built.identifiability, columns),
+                    ..built
+                },
+            })
         }
         SmoothBasisSpec::Sphere { feature_cols, spec } => {
             let x = select_columns(data, feature_cols)?;
             build_spherical_spline_basis_realizing(x.view(), spec, realize_penalties)?
+                .map_spec(|spec| {
+                    SmoothBasisSpec::Sphere { feature_cols: feature_cols.clone(), spec }
+                })
         }
         SmoothBasisSpec::ConstantCurvature { feature_cols, spec } => {
             // Not standardized: the coordinates are the geometry, and another scale would mean
             // another curvature.
             let x = select_columns(data, feature_cols)?;
-            build_constant_curvature_basis(x.view(), spec)?
+            build_constant_curvature_basis(x.view(), spec)?.map_spec(|spec| {
+                SmoothBasisSpec::ConstantCurvature { feature_cols: feature_cols.clone(), spec }
+            })
         }
         SmoothBasisSpec::Matern {
             feature_cols,
@@ -3419,17 +3459,17 @@ pub(crate) fn build_single_local_smooth_term_for(
                 &mut spec_local.center_strategy,
             )?;
             spec_local.length_scale.set_resolved(standardized_length(scale, original_length_scale));
-            let mut result = build_matern_basis_seeded(
+            let result = build_matern_basis_seeded(
                 x.view(),
                 &spec_local,
                 AnisoSeedMode::AutoSeedFromGeometry,
                 realize_penalties,
             )?;
-            if let BasisMetadata::Matern { input_scale, length_scale, .. } = &mut result.metadata {
-                *input_scale = scale;
-                *length_scale = crate::OriginalUnits::new(original_length_scale);
-            }
-            result
+            result.map_spec(|built| SmoothBasisSpec::Matern {
+                feature_cols: feature_cols.clone(),
+                input_scale: Some(scale),
+                spec: MaternBasisSpec { length_scale: spec.length_scale, ..built },
+            })
         }
         SmoothBasisSpec::Duchon {
             feature_cols,
@@ -3459,29 +3499,22 @@ pub(crate) fn build_single_local_smooth_term_for(
             for period in spec_local.periodic.iter_mut().flatten().flatten() {
                 *period = standardized_length(scale, *period);
             }
-            if matches!(
-                spec_local.identifiability,
-                SpatialIdentifiability::OrthogonalToParametric
-            ) {
-                spec_local.identifiability = SpatialIdentifiability::None;
-            }
-            let mut result = build_duchon_basis(x.view(), &spec_local)?;
-            if let BasisMetadata::Duchon { input_scale, length_scale, periodic, .. } =
-                &mut result.metadata
-            {
-                *input_scale = scale;
-                *length_scale = original_length_scale.map(crate::OriginalUnits::new);
-                // A formula states its periods in `periodic`; a spec built by hand may use
-                // `boundary`.
-                if let Some(declared) = spec
-                    .periodic
-                    .clone()
-                    .or_else(|| spec.boundary.period().map(|period| vec![Some(period)]))
-                {
-                    *periodic = Some(declared);
-                }
-            }
-            result
+            spec_local.identifiability = before_collection(&spec.identifiability);
+            let result = build_duchon_basis(x.view(), &spec_local)?;
+            let columns = result.design.ncols();
+            // A formula states its periods in `periodic`; a spec built by hand may use `boundary`.
+            let periods = || spec.boundary.period().map(|period| vec![Some(period)]);
+            result.map_spec(|built| SmoothBasisSpec::Duchon {
+                feature_cols: feature_cols.clone(),
+                input_scale: Some(scale),
+                spec: DuchonBasisSpec {
+                    length_scale: spec.length_scale,
+                    periodic: spec.periodic.clone().or_else(periods),
+                    boundary: spec.boundary.clone(),
+                    identifiability: settled(&spec.identifiability, built.identifiability, columns),
+                    ..built
+                },
+            })
         }
         SmoothBasisSpec::Pca {
             feature_cols,
@@ -3499,7 +3532,9 @@ pub(crate) fn build_single_local_smooth_term_for(
             )?
         }
         SmoothBasisSpec::TensorBSpline { feature_cols, spec } => {
-            build_tensor_bspline_basis(data, feature_cols, spec, realize_penalties)?
+            build_tensor_bspline_basis(data, feature_cols, spec, realize_penalties)?.map_spec(
+                |spec| SmoothBasisSpec::TensorBSpline { feature_cols: feature_cols.clone(), spec },
+            )
         }
         SmoothBasisSpec::ByVariable { .. } => {
             crate::bail_invalid_basis!(
@@ -3507,7 +3542,8 @@ pub(crate) fn build_single_local_smooth_term_for(
             );
         }
         SmoothBasisSpec::FactorSmooth { spec } => {
-            return build_factor_smooth(data, spec, &term.name, realize_penalties);
+            return Ok(build_factor_smooth(data, spec, &term.name, realize_penalties)?
+                .map_spec(|spec| SmoothBasisSpec::FactorSmooth { spec }));
         }
     };
 
@@ -3522,14 +3558,6 @@ pub(crate) fn build_single_local_smooth_term_for(
             term.shape,
             term.name
         );
-    }
-    if matches!(
-        spatial_identifiability_policy(term),
-        Some(SpatialIdentifiability::OrthogonalToParametric)
-    ) && let Some(chart) = chart_slot(&mut built.metadata)
-        && chart.is_none()
-    {
-        *chart = Some(Array2::eye(built.design.ncols()));
     }
     // PCA, constant curvature and spherical harmonics leave the scale of their penalties to this
     // place.

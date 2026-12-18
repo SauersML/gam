@@ -4,6 +4,7 @@
 //! a row product and a gauged operator forms `X·(T·F)`, so the gate is accuracy, not
 //! equal bits.
 
+use super::test_support::rigid_family;
 use super::*;
 use faer::sparse::{SparseColMat, Triplet};
 use gam_linalg::matrix::{
@@ -109,35 +110,18 @@ fn fixture(time_storage: Storage, covariate_storage: Storage) -> Fixture {
     let slope = source(SLOPE_COLS, 5.0, covariate_storage);
     let n = N_ROWS;
     let family = SurvivalMarginalSlopeFamily {
-        jeffreys_armed: true,
-        latent_law: None,
-        n,
-        entry_at_origin: Arc::new(Array1::from_elem(n, false)),
         event: Arc::new(Array1::from_shape_fn(n, |r| ((r % 3 == 0) as u8) as f64)),
         weights: Arc::new(Array1::from_shape_fn(n, |r| 0.7 + 0.5 * ((r % 5) as f64) / 5.0)),
         z: Arc::new(Array2::from_shape_fn((n, 1), |(r, _)| ((r as f64) * 0.37).sin() * 1.1)),
-        score_covariance: ScoreCovarianceField::pooled(
-            MarginalSlopeCovariance::diagonal(ndarray::array![1.0])
-                .expect("a 1x1 unit latent-score covariance"),
-        ),
-        gaussian_frailty_sd: None,
-        family_hyper: SurvivalMarginalSlopeFamilyHyperState::default(),
         derivative_guard: 1e-8,
         design_entry: design(&time[0], time_storage),
         design_exit: design(&time[1], time_storage),
         design_derivative_exit: design(&time[2], time_storage),
         offset_entry: Arc::new(Array1::from_shape_fn(n, |r| 0.05 * (r as f64).sin() - 0.2)),
         offset_exit: Arc::new(Array1::from_shape_fn(n, |r| 0.15 - 0.03 * (r as f64).cos())),
-        derivative_offset_exit: Arc::new(Array1::from_elem(n, 1.0)),
         marginal_design: design(&marginal, covariate_storage),
         slope_layout: design(&slope, covariate_storage).into(),
-        score_warp: None,
-        link_dev: None,
-        time_linear_constraints: None,
-        time_wiggle_knots: None,
-        time_wiggle_degree: None,
-        time_wiggle_ncols: 0,
-        intercept_warm_starts: None,
+        ..rigid_family(n)
     };
     let beta_marginal = Array1::from_shape_fn(MARGINAL_COLS, |j| 0.03 * (j as f64) - 0.08);
     let beta_slope = Array1::from_shape_fn(SLOPE_COLS, |j| 0.05 - 0.04 * (j as f64));

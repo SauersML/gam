@@ -1689,14 +1689,14 @@ mod latent_saved_baseline_tests {
 mod survival_payload_decline_tests {
     use super::*;
     use crate::fit_orchestration::SurvivalTransformationFitResult;
+    use crate::test_support::fit_parts;
     use gam_problem::BlockRole;
     use gam_problem::LinearInequalityConstraints;
-    use gam_problem::types::{LikelihoodScaleMetadata, LogLikelihoodNormalization};
+    use gam_problem::types::LikelihoodScaleMetadata;
     use gam_solve::constrained_posterior::{
         ConePosteriorMomentDecline, ConePropernessEvidence, ConstrainedPosteriorGeometry,
     };
-    use gam_solve::estimate::{FitArtifacts, FitGeometry, FittedBlock};
-    use gam_solve::pirls::PirlsStatus;
+    use gam_solve::estimate::{FitGeometry, FittedBlock, UnifiedFitResultParts};
     use ndarray::{Array1, Array2, array};
 
     /// A two-coefficient Royston-Parmar fit. Declined, it stores the mode `(0, 0.5)`
@@ -1721,41 +1721,18 @@ mod survival_payload_decline_tests {
             )),
             working: None,
         });
-        UnifiedFitResult::try_from_parts(gam_solve::estimate::UnifiedFitResultParts {
-            blocks: vec![FittedBlock {
+        UnifiedFitResult::try_from_parts(UnifiedFitResultParts {
+            likelihood_family: Some(LikelihoodSpec::royston_parmar()),
+            likelihood_scale: LikelihoodScaleMetadata::Unspecified,
+            covariance_conditional: (!declined).then(|| Array2::eye(2)),
+            covariance_corrected: None,
+            geometry,
+            ..fit_parts(vec![FittedBlock {
                 beta: array![0.0, 0.5],
                 role: BlockRole::Threshold,
                 edf: 0.0,
                 lambdas: Array1::zeros(0),
-            }],
-            training_sample_size: 16,
-            training_response_fingerprint: None,
-            log_lambdas: Array1::zeros(0),
-            lambdas: Array1::zeros(0),
-            likelihood_family: Some(LikelihoodSpec::royston_parmar()),
-            likelihood_scale: LikelihoodScaleMetadata::Unspecified,
-            log_likelihood_normalization: LogLikelihoodNormalization::Full,
-            log_likelihood: 0.0,
-            deviance: 0.0,
-            reml_score: Some(0.0),
-            stable_penalty_term: 0.0,
-            penalized_objective: Some(0.0),
-            outer_iterations: 0,
-            outer_gradient_norm: None,
-            standard_deviation: 1.0,
-            covariance_conditional: (!declined).then(|| Array2::eye(2)),
-            covariance_corrected: None,
-            inference: None,
-            fitted_link: FittedLinkState::Standard(None),
-            geometry,
-            block_states: Vec::new(),
-            pirls_status: PirlsStatus::Converged,
-            max_abs_eta: 0.0,
-            artifacts: FitArtifacts {
-                pirls: None,
-                ..Default::default()
-            },
-            inner_cycles: 0,
+            }])
         })
         .expect("the survival fixture fit must assemble")
     }

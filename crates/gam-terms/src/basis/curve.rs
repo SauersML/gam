@@ -66,6 +66,26 @@ impl CurveFunctions {
         Ok(Self::Periodic { range, degree, count })
     }
 
+    /// The functions of a built smooth, whose `spec` has their knots.
+    pub(crate) fn of(spec: &BSplineBasisSpec) -> Result<Self, BasisError> {
+        Self::place(ndarray::aview1(&[]), spec)
+    }
+
+    /// The knots that make these functions on any rows.
+    pub(crate) fn knotspec(&self) -> BSplineKnotSpec {
+        match self {
+            Self::Open { knots, .. } => BSplineKnotSpec::Provided(knots.clone()),
+            Self::Periodic { range, count, .. } => BSplineKnotSpec::PeriodicUniform {
+                data_range: *range,
+                num_basis: *count,
+                adaptive: false,
+            },
+            Self::NaturalCubic { knots } => {
+                BSplineKnotSpec::NaturalCubicRegression { knots: knots.clone() }
+            }
+        }
+    }
+
     /// How many functions there are.
     pub(crate) fn count(&self) -> usize {
         match self {

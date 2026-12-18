@@ -9,7 +9,7 @@ use gam::basis::{
 };
 use gam::data::EncodedDataset;
 use gam::smooth::{SmoothBasisSpec, TermCollectionSpec};
-use gam::terms::basis::{BasisMetadata, PenaltySource};
+use gam::terms::basis::PenaltySource;
 use gam::test_support::rng::TestRng;
 use gam::{fit_from_formula, init_parallelism};
 use ndarray::{Array2, array};
@@ -79,16 +79,10 @@ fn basis(kappa: f64) -> (Array2<f64>, Array2<f64>, Array2<f64>) {
         .iter()
         .find(|penalty| matches!(penalty.info.source, PenaltySource::Primary))
         .expect("the kernel penalty");
-    let BasisMetadata::ConstantCurvature {
-        centers,
-        kappa: kept,
-        length_scale,
-        constraint_transform: Some(transform),
-    } = &basis.metadata
-    else {
-        panic!("not a constant-curvature basis with a constraint: {:?}", basis.metadata);
-    };
-    assert_eq!((centers, *kept, *length_scale), (&points, kappa, LENGTH));
+    let built = &basis.spec;
+    assert_eq!(built.center_strategy, spec.center_strategy);
+    assert_eq!((built.kappa, built.length_scale), (kappa, LENGTH));
+    let transform = built.identifiability.chart().expect("a constraint");
     (basis.design.to_dense(), primary.matrix.clone(), transform.clone())
 }
 

@@ -3,8 +3,8 @@
 use gam::basis::BSplineEndpointBoundaryCondition::{Anchored, Clamped, Free};
 use gam::basis::{
     BSplineBasisSpec, BSplineBoundaryConditions, BSplineEndpointBoundaryCondition,
-    BSplineIdentifiability, BSplineKnotSpec, BasisBuildResult, BasisError, BasisMetadata,
-    BasisOptions, CenterStrategy, CurveFunctions, Dense, FixedBasis, KnotSource,
+    BSplineIdentifiability, BSplineKnotSpec, BasisBuildResult, BasisError,
+    BasisOptions, CenterStrategy, Dense, FixedBasis, KnotSource,
     SphereMethod, SphericalSplineBasisSpec, build_bspline_basis_1d,
     build_spherical_spline_basis, create_basis, cyclic_bspline_derivative_penalty_matrix,
 };
@@ -103,7 +103,7 @@ fn cyclic_penalty_ignores_constants_at_every_size() {
 fn at_ends(
     left: BSplineEndpointBoundaryCondition,
     right: BSplineEndpointBoundaryCondition,
-) -> (BasisBuildResult, Array2<f64>) {
+) -> (BasisBuildResult<BSplineBasisSpec>, Array2<f64>) {
     let spec = BSplineBasisSpec {
         degree: 3,
         penalty_order: 2,
@@ -137,13 +137,8 @@ fn endpoint_conditions_hold_exactly_in_every_combination() {
             let (built, design) = at_ends(left, right);
             let removed = constraints(left) + constraints(right);
             assert_eq!(design.ncols() + removed, free, "{left:?}, {right:?}");
-            let BasisMetadata::Curve {
-                functions: CurveFunctions::Open { knots, .. },
-                identifiability_transform,
-                ..
-            } = built.metadata
-            else {
-                panic!("not a B-spline")
+            let BSplineKnotSpec::Provided(knots) = &built.spec.knotspec else {
+                panic!("not an open B-spline")
             };
             for (row, end) in [left, right].into_iter().enumerate() {
                 let what = format!("end {row} of {left:?}, {right:?}");
@@ -151,7 +146,7 @@ fn endpoint_conditions_hold_exactly_in_every_combination() {
                     assert!(design.row(row).iter().all(|v| v.abs() < 1e-9), "{what}");
                 }
                 if constraints(end) > 0 {
-                    let transform = identifiability_transform.as_ref().expect("a constraint");
+                    let transform = built.spec.identifiability.chart().expect("a constraint");
                     let (slope, _) = create_basis::<Dense>(
                         array![row as f64].view(),
                         KnotSource::Provided(knots.view()),

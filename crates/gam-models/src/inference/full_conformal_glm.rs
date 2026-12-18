@@ -1253,6 +1253,10 @@ impl GlmFullConformalSubstrate {
     /// from the step of `max_i y_i > 0` on it is the first count of that step, the
     /// capped responses are the labeled ones and that cap, and the selection no
     /// longer depends on `z`.
+    ///
+    /// Without a cap no count could end the walk. The test row's score rises with
+    /// `z` at fixed strengths, but along `ρ` it changes by `μ_*·x_*ᵀH⁻¹S_ρβ̂`,
+    /// which can have either sign, so a larger count could come back into the set.
     fn selection_cap(&self, z: f64) -> f64 {
         if self.family == ConformalGlmFamily::BernoulliLogit {
             return f64::INFINITY;

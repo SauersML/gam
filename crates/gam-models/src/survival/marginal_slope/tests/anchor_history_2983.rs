@@ -50,38 +50,21 @@ fn family() -> SurvivalMarginalSlopeFamily {
     let design = |columns: [&dyn Fn(f64) -> f64; 2]| {
         DesignMatrix::from(Array2::from_shape_fn((ROWS, 2), |(row, k)| columns[k](place(row))))
     };
-    let no_time = || DesignMatrix::from(Array2::zeros((ROWS, 0)));
     let z = column(&|k| -1.0 + ((7 * k + 5) % EQUATIONS) as f64 / 6.0);
     SurvivalMarginalSlopeFamily {
-        jeffreys_armed: true,
         latent_law: Some(skewed_law()),
-        n: ROWS,
         event: Arc::new(column(&|k| f64::from(k % 3 == 1))),
         weights: Arc::new(column(&|k| 0.5 + (k % 5) as f64 * 0.1)),
         z: Arc::new(z.insert_axis(Axis(1))),
-        score_covariance: ScoreCovarianceField::pooled(
-            MarginalSlopeCovariance::diagonal(array![1.0]).expect("a covariance"),
-        ),
-        gaussian_frailty_sd: None,
         family_hyper: SurvivalMarginalSlopeFamilyHyperState::new(Some(Arc::clone(&baseline)), None)
             .expect("the parameters of the baseline"),
         derivative_guard: 1e-8,
-        design_entry: no_time(),
-        design_exit: no_time(),
-        design_derivative_exit: no_time(),
         offset_entry: Arc::new(baseline.offset_entry.clone()),
         offset_exit: Arc::new(baseline.offset_exit.clone()),
         derivative_offset_exit: Arc::new(baseline.derivative_offset_exit.clone()),
-        entry_at_origin: Arc::new(Array1::from_elem(ROWS, false)),
         marginal_design: design([&|t| 0.30 + 0.40 * t, &|t| -0.20 + 0.55 * (2.3 * t).sin()]),
         slope_layout: design([&|t| 0.20 + 0.50 * t, &|t| 0.15 * (1.7 * t + 0.4).cos()]).into(),
-        score_warp: None,
-        link_dev: None,
-        time_linear_constraints: None,
-        time_wiggle_knots: None,
-        time_wiggle_degree: None,
-        time_wiggle_ncols: 0,
-        intercept_warm_starts: None,
+        ..rigid_family(ROWS)
     }
 }
 

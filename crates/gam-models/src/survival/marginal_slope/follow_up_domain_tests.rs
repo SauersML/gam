@@ -20,6 +20,7 @@
 //! program's own admission are the SAME arithmetic, so they cannot disagree
 //! about which side of the boundary a coefficient is on.
 
+use super::test_support::rigid_family;
 use super::*;
 use crate::custom_family::CustomFamily;
 use gam_linalg::matrix::DenseDesignMatrix;
@@ -27,13 +28,6 @@ use ndarray::{Array1, Array2, Axis};
 use std::sync::Arc;
 
 const N_ROWS: usize = 16;
-
-fn unit_score_covariance() -> ScoreCovarianceField {
-    ScoreCovarianceField::pooled(
-        MarginalSlopeCovariance::diagonal(ndarray::array![1.0])
-            .expect("a 1x1 unit latent-score covariance"),
-    )
-}
 
 /// The slope exit design: an intercept and one covariate, which is the
 /// tensored shape the acceptance fixture's `slope_formula = "1"` produces
@@ -108,33 +102,14 @@ fn family(frame_is_follow_up_varying: bool) -> SurvivalMarginalSlopeFamily {
         layout
     };
     SurvivalMarginalSlopeFamily {
-        jeffreys_armed: true,
-        latent_law: None,
-        n: N_ROWS,
-        entry_at_origin: Arc::new(Array1::from_elem(N_ROWS, false)),
         event: Arc::new(events()),
-        weights: Arc::new(Array1::from_elem(N_ROWS, 1.0)),
         z: Arc::new(latent_scores().insert_axis(Axis(1))),
-        score_covariance: unit_score_covariance(),
-        gaussian_frailty_sd: None,
-        family_hyper: SurvivalMarginalSlopeFamilyHyperState::new(None, None)
-            .expect("a family with no baseline chart and no learned sigma"),
         derivative_guard: 1e-8,
-        design_entry: DesignMatrix::from(Array2::zeros((N_ROWS, 0))),
-        design_exit: DesignMatrix::from(Array2::zeros((N_ROWS, 0))),
-        design_derivative_exit: DesignMatrix::from(Array2::zeros((N_ROWS, 0))),
         offset_entry: Arc::new(Array1::from_elem(N_ROWS, -0.9)),
         offset_exit: Arc::new(Array1::from_elem(N_ROWS, -0.3)),
-        derivative_offset_exit: Arc::new(Array1::from_elem(N_ROWS, 1.0)),
         marginal_design: DesignMatrix::from(marginal_design()),
         slope_layout,
-        score_warp: None,
-        link_dev: None,
-        time_linear_constraints: None,
-        time_wiggle_knots: None,
-        time_wiggle_degree: None,
-        time_wiggle_ncols: 0,
-        intercept_warm_starts: None,
+        ..rigid_family(N_ROWS)
     }
 }
 

@@ -14,8 +14,7 @@ use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;
 use gam_terms::basis::{
     BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotPlacement,
-    BSplineKnotSpec, BasisMetadata, CurveFunctions,
-    build_bspline_basis_1d, generate_full_knot_vector,
+    BSplineKnotSpec, build_bspline_basis_1d, generate_full_knot_vector,
 };
 use gam_terms::smooth::build_term_collection_design;
 use ndarray::{Array1, Array2};
@@ -54,8 +53,7 @@ fn chain_internal_knots(x: &[f64], num_internal_knots: usize) -> Vec<f64> {
     // than the 1-D B-spline it was asked for, is a fixture defect.
     let built = build_bspline_basis_1d(data.view(), &spec)
         .unwrap_or_else(|e| panic!("chain at K={num_internal_knots}: {e:?}"));
-    let BasisMetadata::Curve { functions: CurveFunctions::Open { knots, .. }, .. } = built.metadata
-    else {
+    let BSplineKnotSpec::Provided(knots) = built.spec.knotspec else {
         panic!("expected an open B-spline");
     };
     assert_eq!(knots.len(), num_internal_knots + 2 * (DEGREE + 1));

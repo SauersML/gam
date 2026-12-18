@@ -6,7 +6,7 @@ use ndarray::{Array1, Array2, s};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 pub mod assembly;
 pub(crate) mod eval;
@@ -43,276 +43,46 @@ pub(crate) enum RemlGeometry {
     SparseExactSpd,
 }
 
+/// A derivative of the design along a hyperparameter, on all coefficients.
 #[derive(Clone)]
-pub(crate) enum DerivativeMatrixStorage {
+pub struct HyperDesignDerivative {
+    source: DesignDerivativeSource,
+    token: u64,
+}
+
+#[derive(Clone)]
+enum DesignDerivativeSource {
     Dense(Array2<f64>),
-    Embedded(EmbeddedDerivativeMatrix),
-    Implicit(ImplicitDerivativeOp),
-}
-
-/// Mechanical surface every `DerivativeMatrixStorage` variant must expose so
-/// `HyperDesignDerivative` can dispatch with a single per-call
-/// `storage_dispatch!`. Each backend owns its variant's substantive math; the
-/// wrapper contains only one-line routing.
-trait DerivativeStorageBackend {
-    fn design_nrows(&self) -> usize;
-    fn design_ncols(&self) -> usize;
-    fn materialize(&self) -> Array2<f64>;
-    fn implicit_axis_count_hint(&self) -> Option<usize>;
-    fn design_forward_mul_original(&self, u: &Array1<f64>) -> Result<Array1<f64>, EstimationError>;
-    fn design_transpose_mul_original(
-        &self,
-        v: &Array1<f64>,
-    ) -> Result<Array1<f64>, EstimationError>;
-}
-
-/// Fans `expr` over the four `DerivativeMatrixStorage` variants in one place
-/// so every wrapper method is a single dispatch line — the compiler enforces
-/// exhaustiveness here, so adding a new variant produces one hard error at
-/// this site rather than a silent miss in any of the (currently 16) ladders.
-macro_rules! storage_dispatch {
-    ($scrutinee:expr, $backend:ident => $body:expr) => {
-        match $scrutinee {
-            DerivativeMatrixStorage::Dense($backend) => $body,
-            DerivativeMatrixStorage::Embedded($backend) => $body,
-            DerivativeMatrixStorage::Implicit($backend) => $body,
-        }
-    };
+    Operator(OperatorDerivative),
 }
 
 /// A derivative that an operator has: products go to it, and the dense form is made only on demand.
 #[derive(Clone)]
-pub(crate) struct ImplicitDerivativeOp {
-    pub(crate) operator: Arc<dyn CustomFamilyPsiDerivativeOperator>,
-    pub(crate) derivative: PsiDerivative,
+struct OperatorDerivative {
+    operator: Arc<dyn CustomFamilyPsiDerivativeOperator>,
+    derivative: PsiDerivative,
     /// How many coordinates the operator has.
-    pub(crate) axes: usize,
-    pub(crate) global_range: Range<usize>,
-    pub(crate) total_dim: usize,
+    axes: usize,
+    /// The columns of the operator's term. The others are zero.
+    global_range: Range<usize>,
+    total_dim: usize,
     /// The dense matrix, made when something first needs all of it. A streaming basis fills it on
     /// Rayon's threads. With a plain `OnceLock`, workers that ask at the same time would sleep in
     /// it and the first one would wait for them forever, so it is a `RayonSafeOnce`.
-    pub(crate) cached_dense: std::sync::Arc<gam_runtime::resource::RayonSafeOnce<Array2<f64>>>,
-}
-
-impl ImplicitDerivativeOp {
-    pub(crate) fn materialize_local(&self) -> Array2<f64> {
-        self.operator
-            .matrix(self.derivative)
-            .expect("radial scalar evaluation failed during implicit derivative materialization")
-    }
-
-    pub(crate) fn materialize_dense(&self) -> &Array2<f64> {
-        self.cached_dense.get_or_compute(|| {
-            let local = self.materialize_local();
-            let mut out = Array2::<f64>::zeros((local.nrows(), self.total_dim));
-            out.slice_mut(s![.., self.global_range.clone()])
-                .assign(&local);
-            out
-        })
-    }
-
-    pub(crate) fn nrows(&self) -> usize {
-        self.operator.n_data()
-    }
-
-    pub(crate) fn ncols(&self) -> usize {
-        self.total_dim
-    }
-
-    pub(crate) fn transpose_mul(&self, v: &Array1<f64>) -> Array1<f64> {
-        let local = self
-            .operator
-            .transpose(self.derivative, &v.view())
-            .expect("radial scalar evaluation failed during implicit derivative transpose_mul");
-        let mut out = Array1::<f64>::zeros(self.total_dim);
-        out.slice_mut(s![self.global_range.clone()]).assign(&local);
-        out
-    }
-
-    pub(crate) fn forward_mul(&self, u: &Array1<f64>) -> Array1<f64> {
-        self.operator
-            .forward(self.derivative, &u.slice(s![self.global_range.clone()]))
-            .expect("radial scalar evaluation failed during implicit derivative forward_mul")
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct EmbeddedDerivativeMatrix {
-    pub(crate) local: Array2<f64>,
-    pub(crate) global_range: Range<usize>,
-    pub(crate) total_dim: usize,
-}
-
-impl EmbeddedDerivativeMatrix {
-    pub(crate) fn new(local: Array2<f64>, global_range: Range<usize>, total_dim: usize) -> Self {
-        Self {
-            local,
-            global_range,
-            total_dim,
-        }
-    }
-}
-
-impl DerivativeStorageBackend for Array2<f64> {
-    fn design_nrows(&self) -> usize {
-        Array2::nrows(self)
-    }
-    fn design_ncols(&self) -> usize {
-        Array2::ncols(self)
-    }
-    fn materialize(&self) -> Array2<f64> {
-        self.clone()
-    }
-    fn implicit_axis_count_hint(&self) -> Option<usize> {
-        None
-    }
-
-    fn design_forward_mul_original(&self, u: &Array1<f64>) -> Result<Array1<f64>, EstimationError> {
-        if Array2::ncols(self) != u.len() {
-            crate::bail_invalid_estim!(
-                "dense hyper design derivative forward_mul_original width mismatch: matrix={}x{}, vector={}",
-                Array2::nrows(self),
-                Array2::ncols(self),
-                u.len()
-            );
-        }
-        Ok(self.dot(u))
-    }
-
-    fn design_transpose_mul_original(
-        &self,
-        v: &Array1<f64>,
-    ) -> Result<Array1<f64>, EstimationError> {
-        if Array2::nrows(self) != v.len() {
-            crate::bail_invalid_estim!(
-                "dense hyper design derivative transpose_mul_original height mismatch: matrix={}x{}, vector={}",
-                Array2::nrows(self),
-                Array2::ncols(self),
-                v.len()
-            );
-        }
-        Ok(self.t().dot(v))
-    }
-}
-
-impl DerivativeStorageBackend for EmbeddedDerivativeMatrix {
-    fn design_nrows(&self) -> usize {
-        self.local.nrows()
-    }
-    fn design_ncols(&self) -> usize {
-        self.total_dim
-    }
-    fn materialize(&self) -> Array2<f64> {
-        let mut dense = Array2::<f64>::zeros((self.local.nrows(), self.total_dim));
-        dense
-            .slice_mut(s![.., self.global_range.clone()])
-            .assign(&self.local);
-        dense
-    }
-    fn implicit_axis_count_hint(&self) -> Option<usize> {
-        None
-    }
-
-    fn design_forward_mul_original(&self, u: &Array1<f64>) -> Result<Array1<f64>, EstimationError> {
-        if self.total_dim != u.len() {
-            crate::bail_invalid_estim!(
-                "embedded hyper design derivative forward_mul_original width mismatch: total_dim={}, vector={}",
-                self.total_dim,
-                u.len()
-            );
-        }
-        let u_local = u.slice(s![self.global_range.clone()]).to_owned();
-        Ok(self.local.dot(&u_local))
-    }
-
-    fn design_transpose_mul_original(
-        &self,
-        v: &Array1<f64>,
-    ) -> Result<Array1<f64>, EstimationError> {
-        if self.local.nrows() != v.len() {
-            crate::bail_invalid_estim!(
-                "embedded hyper design derivative transpose_mul_original height mismatch: local_rows={}, vector={}",
-                self.local.nrows(),
-                v.len()
-            );
-        }
-        let mut out = Array1::<f64>::zeros(self.total_dim);
-        let pulled = self.local.t().dot(v);
-        out.slice_mut(s![self.global_range.clone()]).assign(&pulled);
-        Ok(out)
-    }
-}
-
-impl DerivativeStorageBackend for ImplicitDerivativeOp {
-    fn design_nrows(&self) -> usize {
-        self.nrows()
-    }
-    fn design_ncols(&self) -> usize {
-        self.ncols()
-    }
-    fn materialize(&self) -> Array2<f64> {
-        self.materialize_dense().clone()
-    }
-    fn implicit_axis_count_hint(&self) -> Option<usize> {
-        Some(self.axes)
-    }
-
-    fn design_forward_mul_original(&self, u: &Array1<f64>) -> Result<Array1<f64>, EstimationError> {
-        if self.ncols() != u.len() {
-            crate::bail_invalid_estim!(
-                "implicit hyper design derivative forward_mul_original width mismatch: operator_cols={}, vector={}",
-                self.ncols(),
-                u.len()
-            );
-        }
-        Ok(self.forward_mul(u))
-    }
-
-    fn design_transpose_mul_original(
-        &self,
-        v: &Array1<f64>,
-    ) -> Result<Array1<f64>, EstimationError> {
-        if self.nrows() != v.len() {
-            crate::bail_invalid_estim!(
-                "implicit hyper design derivative transpose_mul_original height mismatch: operator_rows={}, vector={}",
-                self.nrows(),
-                v.len()
-            );
-        }
-        Ok(self.transpose_mul(v))
-    }
-}
-
-#[derive(Clone)]
-pub struct HyperDesignDerivative {
-    pub(crate) storage: DerivativeMatrixStorage,
-    token: u64,
+    cached_dense: Arc<gam_runtime::resource::RayonSafeOnce<Array2<f64>>>,
 }
 
 impl HyperDesignDerivative {
-    fn new(storage: DerivativeMatrixStorage) -> Self {
+    fn new(source: DesignDerivativeSource) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let token = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Self { storage, token }
+        Self { source, token }
     }
 
     /// The name of this derivative in a cache of products with it. Its clones share it and no other
     /// derivative of the process has it, while an address comes back once its owner is dropped.
     pub(crate) fn token(&self) -> u64 {
         self.token
-    }
-
-    pub fn from_embedded(
-        local: Array2<f64>,
-        global_range: Range<usize>,
-        total_cols: usize,
-    ) -> Self {
-        Self::new(DerivativeMatrixStorage::Embedded(EmbeddedDerivativeMatrix::new(
-            local,
-            global_range,
-            total_cols,
-        )))
     }
 
     /// One of the derivatives of `operator`, which has `axes` coordinates and the columns
@@ -324,31 +94,44 @@ impl HyperDesignDerivative {
         global_range: Range<usize>,
         total_cols: usize,
     ) -> Self {
-        Self::new(DerivativeMatrixStorage::Implicit(ImplicitDerivativeOp {
+        Self::new(DesignDerivativeSource::Operator(OperatorDerivative {
             operator,
             derivative,
             axes,
             global_range,
             total_dim: total_cols,
-            cached_dense: std::sync::Arc::new(gam_runtime::resource::RayonSafeOnce::new()),
+            cached_dense: Arc::new(gam_runtime::resource::RayonSafeOnce::new()),
         }))
     }
 
     pub(crate) fn nrows(&self) -> usize {
-        storage_dispatch!(&self.storage, b => b.design_nrows())
+        match &self.source {
+            DesignDerivativeSource::Dense(dense) => dense.nrows(),
+            DesignDerivativeSource::Operator(of) => of.operator.n_data(),
+        }
     }
 
     pub(crate) fn ncols(&self) -> usize {
-        storage_dispatch!(&self.storage, b => b.design_ncols())
+        match &self.source {
+            DesignDerivativeSource::Dense(dense) => dense.ncols(),
+            DesignDerivativeSource::Operator(of) => of.total_dim,
+        }
     }
 
     /// The global columns this derivative can be nonzero in, or `None` for a
     /// dense matrix, which records no support.
     pub(crate) fn column_support(&self) -> Option<Range<usize>> {
-        match &self.storage {
-            DerivativeMatrixStorage::Dense(_) => None,
-            DerivativeMatrixStorage::Embedded(backend) => Some(backend.global_range.clone()),
-            DerivativeMatrixStorage::Implicit(backend) => Some(backend.global_range.clone()),
+        match &self.source {
+            DesignDerivativeSource::Dense(_) => None,
+            DesignDerivativeSource::Operator(of) => Some(of.global_range.clone()),
+        }
+    }
+
+    /// How many coordinates the operator behind this derivative has, if there is one.
+    pub(crate) fn implicit_axis_count_hint(&self) -> Option<usize> {
+        match &self.source {
+            DesignDerivativeSource::Dense(_) => None,
+            DesignDerivativeSource::Operator(of) => Some(of.axes),
         }
     }
 
@@ -359,53 +142,87 @@ impl HyperDesignDerivative {
         rows: Range<usize>,
         factor: &Array2<f64>,
     ) -> Array2<f64> {
-        match &self.storage {
-            DerivativeMatrixStorage::Dense(dense) => {
+        match &self.source {
+            DesignDerivativeSource::Dense(dense) => {
                 gam_linalg::faer_ndarray::fast_ab(&dense.slice(s![rows, ..]), factor)
             }
-            DerivativeMatrixStorage::Embedded(backend) => gam_linalg::faer_ndarray::fast_ab(
-                &backend.local.slice(s![rows, ..]),
-                &factor.slice(s![backend.global_range.clone(), ..]),
+            DesignDerivativeSource::Operator(of) => gam_linalg::faer_ndarray::fast_ab(
+                &of.operator
+                    .row_chunk(of.derivative, rows)
+                    .expect("radial scalar evaluation failed during implicit derivative row chunk"),
+                &factor.slice(s![of.global_range.clone(), ..]),
             ),
-            DerivativeMatrixStorage::Implicit(backend) => {
-                let local = backend
-                    .operator
-                    .row_chunk(backend.derivative, rows)
-                    .expect("radial scalar evaluation failed during implicit derivative row chunk");
-                gam_linalg::faer_ndarray::fast_ab(
-                    &local,
-                    &factor.slice(s![backend.global_range.clone(), ..]),
-                )
-            }
         }
     }
 
     pub(crate) fn materialize(&self) -> Array2<f64> {
-        storage_dispatch!(&self.storage, b => b.materialize())
+        match &self.source {
+            DesignDerivativeSource::Dense(dense) => dense.clone(),
+            DesignDerivativeSource::Operator(of) => {
+                let whole = of.cached_dense.get_or_compute(|| {
+                    let local = of
+                        .operator
+                        .matrix(of.derivative)
+                        .expect("radial scalar evaluation failed in a dense design derivative");
+                    let mut out = Array2::<f64>::zeros((local.nrows(), of.total_dim));
+                    out.slice_mut(s![.., of.global_range.clone()]).assign(&local);
+                    out
+                });
+                whole.clone()
+            }
+        }
     }
 
+    /// `X_τ u`.
     pub(crate) fn forward_mul_original(
         &self,
         u: &Array1<f64>,
     ) -> Result<Array1<f64>, EstimationError> {
-        storage_dispatch!(&self.storage, b => b.design_forward_mul_original(u))
+        self.require_length("columns", self.ncols(), u)?;
+        Ok(match &self.source {
+            DesignDerivativeSource::Dense(dense) => dense.dot(u),
+            DesignDerivativeSource::Operator(of) => {
+                of.operator.forward(of.derivative, &u.slice(s![of.global_range.clone()]))?
+            }
+        })
     }
 
+    /// `X_τᵀ v`.
     pub(crate) fn transpose_mul_original(
         &self,
         v: &Array1<f64>,
     ) -> Result<Array1<f64>, EstimationError> {
-        storage_dispatch!(&self.storage, b => b.design_transpose_mul_original(v))
+        self.require_length("rows", self.nrows(), v)?;
+        Ok(match &self.source {
+            DesignDerivativeSource::Dense(dense) => dense.t().dot(v),
+            DesignDerivativeSource::Operator(of) => {
+                let mut out = Array1::<f64>::zeros(of.total_dim);
+                out.slice_mut(s![of.global_range.clone()])
+                    .assign(&of.operator.transpose(of.derivative, &v.view())?);
+                out
+            }
+        })
     }
 
-    pub(crate) fn implicit_axis_count_hint(&self) -> Option<usize> {
-        storage_dispatch!(&self.storage, b => b.implicit_axis_count_hint())
+    fn require_length(
+        &self,
+        side: &str,
+        length: usize,
+        vector: &Array1<f64>,
+    ) -> Result<(), EstimationError> {
+        if vector.len() != length {
+            crate::bail_invalid_estim!(
+                "a derivative of the design with {length} {side} was given a vector of {} entries",
+                vector.len()
+            );
+        }
+        Ok(())
     }
 }
 
 impl From<Array2<f64>> for HyperDesignDerivative {
     fn from(value: Array2<f64>) -> Self {
-        Self::new(DerivativeMatrixStorage::Dense(value))
+        Self::new(DesignDerivativeSource::Dense(value))
     }
 }
 
@@ -673,23 +490,11 @@ impl DirectionalHyperParam {
         self
     }
 
-    pub(crate) fn x_tau_dense(&self) -> Array2<f64> {
-        self.x_tau_original.materialize()
-    }
-
     pub(crate) fn x_tau_tau_entry_at(&self, j: usize) -> Option<HyperDesignDerivative> {
         self.x_tau_tau_original
             .as_ref()
             .and_then(|rows| rows.get(j))
             .and_then(|entry| entry.clone())
-    }
-
-    pub(crate) fn implicit_axis_count_hint(&self) -> Option<usize> {
-        self.x_tau_original.implicit_axis_count_hint()
-    }
-
-    pub(crate) fn penalty_first_components(&self) -> &[PenaltyDerivativeComponent] {
-        &self.penalty_first_components
     }
 
     pub(crate) fn penaltysecond_components_for(
@@ -811,12 +616,12 @@ pub(crate) struct EvalShared {
     ///
     /// The transformed frame factorizes other penalties, which the constraints may have projected,
     /// and has its own.
-    pub(crate) penalty_pseudologdet: std::sync::OnceLock<Arc<penalty_logdet::PenaltyPseudologdet>>,
+    pub(crate) penalty_pseudologdet: OnceLock<Arc<penalty_logdet::PenaltyPseudologdet>>,
     /// The factorization the dense criterion is priced on where the inner solve has none
     /// ([`RemlState::penalized_root`]).
-    pub(crate) penalized_root: std::sync::OnceLock<Arc<penalized_root::PenalizedRoot>>,
+    pub(crate) penalized_root: OnceLock<Arc<penalized_root::PenalizedRoot>>,
     /// Its eigenpairs ([`RemlState::dense_rank_decision`]).
-    pub(crate) criterion_rank_decision: std::sync::OnceLock<Arc<CriterionRankDecision>>,
+    pub(crate) criterion_rank_decision: OnceLock<Arc<CriterionRankDecision>>,
     /// The penalties the criterion applies, `S̃_k = Π S_k Π`, in the original basis (#2454).
     ///
     /// `RemlState::canonical_penalties` are those the terms built. The fit is made under
@@ -828,7 +633,7 @@ pub(crate) struct EvalShared {
     /// `Π` does not depend on λ, so this is computed once per bundle. In an ordinary fit it is the
     /// list of the terms itself.
     pub(crate) applied_canonical_penalties:
-        std::sync::OnceLock<Arc<Vec<gam_terms::construction::CanonicalPenalty>>>,
+        OnceLock<Arc<Vec<gam_terms::construction::CanonicalPenalty>>>,
 }
 
 /// [`EvalShared::applied_canonical_penalties`] of an inner solve under `reparam` (#2454). A
@@ -882,7 +687,7 @@ pub(crate) fn projected_canonical_penalties(
 /// that was stored first, and neither waits for the other: rayon's workers could not run what a
 /// waiting one holds up.
 pub(crate) fn kept_or_made<T>(
-    cell: &std::sync::OnceLock<Arc<T>>,
+    cell: &OnceLock<Arc<T>>,
     make: impl FnOnce() -> Result<Arc<T>, EstimationError>,
 ) -> Result<Arc<T>, EstimationError> {
     if let Some(kept) = cell.get() {
@@ -890,6 +695,11 @@ pub(crate) fn kept_or_made<T>(
     }
     let made = make()?;
     Ok(Arc::clone(cell.get_or_init(|| made)))
+}
+
+/// What `lock` guards. It is poisoned only where a holder panicked, and that has ended the fit.
+pub(crate) fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+    lock.lock().expect("a holder of this lock panicked")
 }
 
 impl EvalShared {
@@ -964,22 +774,78 @@ impl SparseRemlDecision {
     }
 }
 
-/// The inner solves of a fit by their ρ, compacted, for a line search that comes back and for a
-/// gradient after a value.
+/// What was computed at the last points of a search, by the bits of their ρ (±0 as one), compared
+/// in full: a line search comes back to a point, and a gradient follows a value.
 ///
-/// Its bound is in bytes: the oldest entries go until the rest fits. The newest one always stays,
-/// also where it alone exceeds the bound, since the evaluation that made it held it anyway.
-pub(crate) struct PirlsLruCache {
-    // Stored tuple: (compacted result, last-touched clock, estimated bytes).
-    pub(crate) map: HashMap<Vec<u64>, (Arc<PirlsResult>, u64, usize)>,
-    /// The entries of `map` that were solved without a warm start or a first Gram matrix and
-    /// reached a certified minimum, each with the problem it solved (#4595). Such a solve depends
-    /// on its key and that problem alone, so it may stay when an outer restart forgets its path
-    /// ([`Self::retain_seed_independent`]).
-    pub(crate) seed_independent: HashMap<Vec<u64>, InnerProblemIdentity>,
-    pub(crate) byte_budget: usize,
-    pub(crate) current_bytes: usize,
-    pub(crate) clock: u64,
+/// Whatever else an entry depends on is fixed for the life of the state, or clears this when it
+/// changes: design, penalties, link, likelihood parameters.
+pub(crate) struct RecentPoints<V> {
+    /// The one used last is at the back.
+    pub(crate) entries: std::collections::VecDeque<RecentPoint<V>>,
+    /// The bound on the sum of the entries' sizes. Those used longest ago go until the rest fits.
+    /// The newest one always stays, also where it alone exceeds the bound, since the evaluation
+    /// that made it held it anyway.
+    room: usize,
+}
+
+pub(crate) struct RecentPoint<V> {
+    key: Vec<u64>,
+    value: V,
+    size: usize,
+    /// Of an inner solve without a warm start or a first Gram matrix that reached a certified
+    /// minimum, and of an evaluation built on one, the problem it solved (#4595). Such a solve
+    /// depends on its key and that problem alone, so it may stay when an outer restart forgets its
+    /// path ([`RecentPoints::retain_seed_independent`]).
+    seed_independent: Option<InnerProblemIdentity>,
+}
+
+impl<V: Clone> RecentPoints<V> {
+    fn new(room: usize) -> Self {
+        Self { entries: std::collections::VecDeque::new(), room }
+    }
+
+    /// The value at `key`, which counts as used last from now on.
+    pub(crate) fn get(&mut self, key: &[u64]) -> Option<V> {
+        let place = self.entries.iter().position(|entry| entry.key == key)?;
+        let entry = self.entries.remove(place)?;
+        let value = entry.value.clone();
+        self.entries.push_back(entry);
+        Some(value)
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        key: Vec<u64>,
+        value: V,
+        size: usize,
+        seed_independent: Option<InnerProblemIdentity>,
+    ) {
+        self.entries.retain(|entry| entry.key != key);
+        let mut used: usize = self.entries.iter().map(|entry| entry.size).sum();
+        while used + size > self.room
+            && let Some(oldest) = self.entries.pop_front()
+        {
+            used -= oldest.size;
+        }
+        self.entries.push_back(RecentPoint { key, value, size, seed_independent });
+    }
+
+    /// Whether the entry at `key` is a seed-independent solve of `problem`.
+    pub(crate) fn is_seed_independent_solve_of(
+        &self,
+        key: &[u64],
+        problem: &InnerProblemIdentity,
+    ) -> bool {
+        let solves = |entry: &RecentPoint<V>| entry.seed_independent.as_ref() == Some(problem);
+        self.entries.iter().any(|entry| entry.key == key && solves(entry))
+    }
+
+    /// Drop every entry but the seed-independent solves of `problem` (#4595). A restart must not
+    /// depend on where an earlier search walked, as a warm-started entry does. A seed-independent
+    /// one is what the restart would compute again.
+    fn retain_seed_independent(&mut self, problem: &InnerProblemIdentity) {
+        self.entries.retain(|entry| entry.seed_independent.as_ref() == Some(problem));
+    }
 }
 
 /// What an inner solve and the evaluation built on it read besides ρ and what can change while a
@@ -987,7 +853,7 @@ pub(crate) struct PirlsLruCache {
 /// `reset_surface` clears every cache itself when it replaces the penalties; their list is held by
 /// identity all the same, so no entry outlives it. All of it is compared exactly and never by a
 /// hash.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct InnerProblemIdentity {
     /// [`RemlState::frozen_scale`], as bits.
     pub(crate) frozen_scale: u64,
@@ -997,129 +863,22 @@ pub(crate) struct InnerProblemIdentity {
     pub(crate) rho_prior: gam_problem::RhoPrior,
     /// Which directions the criterion integrates (#784).
     pub(crate) skewed_directions: outer_eval::SkewedDirections,
-    pub(crate) penalties: PenaltySurfaceIdentity,
+    pub(crate) penalties: PenaltySurface,
 }
 
-/// An `Arc` compared by allocation, and held so the allocation cannot be reused
+/// A penalty list compared by allocation, and held so the allocation cannot be reused
 /// while the comparison is still possible.
 #[derive(Clone)]
-pub(crate) struct ArcIdentity<T>(pub(crate) Arc<T>);
+pub(crate) struct PenaltySurface(pub(crate) Arc<Vec<gam_terms::construction::CanonicalPenalty>>);
 
-impl<T> std::fmt::Debug for ArcIdentity<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "ArcIdentity({:p})", Arc::as_ptr(&self.0))
-    }
-}
-
-impl<T> PartialEq for ArcIdentity<T> {
+impl PartialEq for PenaltySurface {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
-pub(crate) type PenaltySurfaceIdentity =
-    ArcIdentity<Vec<gam_terms::construction::CanonicalPenalty>>;
-
-impl PirlsLruCache {
-    pub(crate) fn new(byte_budget: usize) -> Self {
-        Self {
-            map: HashMap::new(),
-            seed_independent: HashMap::new(),
-            byte_budget: byte_budget.max(1),
-            current_bytes: 0,
-            clock: 0,
-        }
-    }
-
-    pub(crate) fn get(&mut self, key: &Vec<u64>) -> Option<Arc<PirlsResult>> {
-        if let Some(entry) = self.map.get_mut(key) {
-            self.clock += 1;
-            entry.1 = self.clock;
-            Some(entry.0.clone())
-        } else {
-            None
-        }
-    }
-
-    /// Insert a solve at `key`, recording it as a seed-independent solve of
-    /// `seed_independent_problem` when it is one.
-    pub(crate) fn insert_with_provenance(
-        &mut self,
-        key: Vec<u64>,
-        value: Arc<PirlsResult>,
-        seed_independent_problem: Option<InnerProblemIdentity>,
-    ) {
-        self.clock += 1;
-        let bytes = pirls_result_cache_bytes(&value);
-        if let Some((_, _, prev_bytes)) = self.map.remove(&key) {
-            self.current_bytes = self.current_bytes.saturating_sub(prev_bytes);
-        }
-        self.seed_independent.remove(&key);
-        while !self.map.is_empty() && self.current_bytes + bytes > self.byte_budget {
-            let evict_key = self
-                .map
-                .iter()
-                .min_by_key(|(_, (_, ts, _))| *ts)
-                .map(|(k, _)| k.clone());
-            match evict_key {
-                Some(k) => {
-                    if let Some((_, _, evict_bytes)) = self.map.remove(&k) {
-                        self.current_bytes = self.current_bytes.saturating_sub(evict_bytes);
-                    }
-                    self.seed_independent.remove(&k);
-                }
-                None => break,
-            }
-        }
-        self.current_bytes += bytes;
-        if let Some(problem) = seed_independent_problem {
-            self.seed_independent.insert(key.clone(), problem);
-        }
-        self.map.insert(key, (value, self.clock, bytes));
-    }
-
-    /// Whether the entry at `key` is a seed-independent solve of `problem`.
-    pub(crate) fn is_seed_independent_solve_of(
-        &self,
-        key: &[u64],
-        problem: &InnerProblemIdentity,
-    ) -> bool {
-        self.map.contains_key(key)
-            && self
-                .seed_independent
-                .get(key)
-                .is_some_and(|solved| solved == problem)
-    }
-
-    /// Drop every entry but the seed-independent solves of `problem` (#4595). A restart must not
-    /// depend on where an earlier search walked, as a warm-started entry does. A seed-independent
-    /// one is what the restart would compute again.
-    pub(crate) fn retain_seed_independent(&mut self, problem: &InnerProblemIdentity) {
-        let seed_independent = &self.seed_independent;
-        let mut freed = 0usize;
-        self.map.retain(|key, (_, _, bytes)| {
-            let keep = seed_independent
-                .get(key)
-                .is_some_and(|solved| solved == problem);
-            if !keep {
-                freed += *bytes;
-            }
-            keep
-        });
-        self.current_bytes = self.current_bytes.saturating_sub(freed);
-        let map = &self.map;
-        self.seed_independent.retain(|key, _| map.contains_key(key));
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.map.clear();
-        self.seed_independent.clear();
-        self.current_bytes = 0;
-    }
-}
-
 /// The bound of a fit's cache of inner solves, in bytes: the size of its dense design, or the
-/// newest solve where that is larger ([`PirlsLruCache::insert_with_provenance`]). A hit saves a
+/// newest solve where that is larger ([`RecentPoints::insert`]). A hit saves a
 /// solve, which costs passes over the design. A fixed bound of 128 MiB held 133 MB beside a design
 /// of 8.8 MB.
 ///
@@ -1195,109 +954,19 @@ pub(crate) fn symmetric_matrix_cache_bytes(m: &gam_linalg::matrix::SymmetricMatr
 
 /// How many outer evaluations are kept: the seeds around a start and a few trials of a line search.
 /// One is small, a value, a gradient and at most a hint and a Hessian over ρ.
-pub(crate) const OUTER_EVAL_LRU_CAPACITY: usize = 8;
-
-/// The last outer evaluations, by the bits of their ρ (±0 as one), compared in full. Whatever else
-/// an evaluation depends on is fixed for the life of the state, or clears this when it changes:
-/// design, penalties, link, likelihood parameters.
-pub(crate) struct OuterEvalLru {
-    capacity: usize,
-    /// Front = least-recently-used, back = most-recently-used. Each entry
-    /// carries the certificate evidence its evaluation published, when the
-    /// capture was armed while it ran (#3331).
-    entries: std::collections::VecDeque<(
-        Vec<u64>,
-        OuterEval,
-        Option<crate::estimate::outer_eval_capture::CertificateEvidence>,
-    )>,
-    /// The entries whose evaluation was built on a seed-independent inner solve,
-    /// with the problem it priced (#4595); see
-    /// [`PirlsLruCache::retain_seed_independent`].
-    seed_independent: Vec<(Vec<u64>, InnerProblemIdentity)>,
-}
-
-impl OuterEvalLru {
-    pub(crate) fn new(capacity: usize) -> Self {
-        Self {
-            capacity: capacity.max(1),
-            entries: std::collections::VecDeque::new(),
-            seed_independent: Vec::new(),
-        }
-    }
-
-    /// The evaluation stored under `key` with its certificate's evidence, which is `None` if none
-    /// was recorded, and marks it as used last.
-    pub(crate) fn get_with_evidence(
-        &mut self,
-        key: &[u64],
-    ) -> Option<(
-        OuterEval,
-        Option<crate::estimate::outer_eval_capture::CertificateEvidence>,
-    )> {
-        let pos = self.entries.iter().position(|(k, _, _)| k.as_slice() == key)?;
-        let entry = self.entries.remove(pos)?;
-        let hit = (entry.1.clone(), entry.2.clone());
-        self.entries.push_back(entry);
-        Some(hit)
-    }
-
-    /// Stores an evaluation as used last, with the evidence it published and, if it was built on
-    /// one, its seed-independent problem. The entry used longest ago goes when there are too many.
-    pub(crate) fn insert_with_provenance(
-        &mut self,
-        key: Vec<u64>,
-        eval: OuterEval,
-        evidence: Option<crate::estimate::outer_eval_capture::CertificateEvidence>,
-        seed_independent_problem: Option<InnerProblemIdentity>,
-    ) {
-        if let Some(pos) = self
-            .entries
-            .iter()
-            .position(|(k, _, _)| k.as_slice() == key.as_slice())
-        {
-            self.entries.remove(pos);
-        }
-        self.seed_independent
-            .retain(|(solved, _)| solved.as_slice() != key.as_slice());
-        if let Some(problem) = seed_independent_problem {
-            self.seed_independent.push((key.clone(), problem));
-        }
-        self.entries.push_back((key, eval, evidence));
-        while self.entries.len() > self.capacity {
-            self.entries.pop_front();
-        }
-        let entries = &self.entries;
-        self.seed_independent
-            .retain(|(solved, _)| entries.iter().any(|(k, _, _)| k == solved));
-    }
-
-    /// Drop every entry but those built on a seed-independent solve of
-    /// `problem` (#4595); see [`PirlsLruCache::retain_seed_independent`].
-    pub(crate) fn retain_seed_independent(&mut self, problem: &InnerProblemIdentity) {
-        let seed_independent = &self.seed_independent;
-        self.entries.retain(|(key, _, _)| {
-            seed_independent
-                .iter()
-                .any(|(solved, identity)| solved == key && identity == problem)
-        });
-        let entries = &self.entries;
-        self.seed_independent
-            .retain(|(solved, _)| entries.iter().any(|(k, _, _)| k == solved));
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.entries.clear();
-        self.seed_independent.clear();
-    }
-}
+const OUTER_EVALUATIONS_KEPT: usize = 8;
 
 /// All that is kept between evaluations: keys, shared bundles, and what makes them invalid.
 pub(crate) struct EvalCacheManager {
-    pub(crate) pirls_cache: RwLock<PirlsLruCache>,
-    pub(crate) current_eval_bundle: RwLock<Option<Arc<EvalShared>>>,
+    /// The inner solves, compacted ([`pirls_result_cache_bytes`]).
+    pub(crate) pirls_cache: Mutex<RecentPoints<Arc<PirlsResult>>>,
+    pub(crate) current_eval_bundle: Mutex<Option<Arc<EvalShared>>>,
     /// The last outer evaluations by their ρ (#1575). Line searches and certificates come back to
-    /// earlier points, and a value and a gradient at one point share their mode (#3536).
-    pub(crate) outer_eval_lru: RwLock<OuterEvalLru>,
+    /// earlier points, and a value and a gradient at one point share their mode (#3536). Each has
+    /// the evidence it published for a certificate, if the capture was armed while it ran (#3331).
+    outer_eval_lru: Mutex<
+        RecentPoints<(OuterEval, Option<crate::estimate::outer_eval_capture::CertificateEvidence>)>,
+    >,
 }
 
 impl EvalCacheManager {
@@ -1305,39 +974,25 @@ impl EvalCacheManager {
     /// derived once per fit by [`pirls_cache_byte_budget`].
     pub(crate) fn new(pirls_cache_byte_budget: usize) -> Self {
         Self {
-            pirls_cache: RwLock::new(PirlsLruCache::new(pirls_cache_byte_budget)),
-            current_eval_bundle: RwLock::new(None),
-            outer_eval_lru: RwLock::new(OuterEvalLru::new(OUTER_EVAL_LRU_CAPACITY)),
+            pirls_cache: Mutex::new(RecentPoints::new(pirls_cache_byte_budget)),
+            current_eval_bundle: Mutex::new(None),
+            outer_eval_lru: Mutex::new(RecentPoints::new(OUTER_EVALUATIONS_KEPT)),
         }
     }
 
     /// The cached bundle at `key`, whichever rows it carries; callers that
     /// read rows check [`EvalShared::rows`].
     pub(crate) fn cached_eval_bundle(&self, key: &Option<Vec<u64>>) -> Option<Arc<EvalShared>> {
-        self.current_eval_bundle
-            .read()
-            .expect("current eval bundle lock is poisoned: a writer panicked while holding it")
-            .as_ref()
-            .filter(|bundle| bundle.matches(key))
-            .cloned()
+        held(&self.current_eval_bundle).as_ref().filter(|bundle| bundle.matches(key)).cloned()
     }
 
     pub(crate) fn store_eval_bundle(&self, bundle: Arc<EvalShared>) {
-        *self
-            .current_eval_bundle
-            .write()
-            .expect("current eval bundle lock is poisoned: a writer panicked while holding it") =
-            Some(bundle);
+        *held(&self.current_eval_bundle) = Some(bundle);
     }
 
     pub(crate) fn cached_outer_eval(&self, key: &Option<Vec<u64>>) -> Option<OuterEval> {
         let key = key.as_ref()?;
-        // A write lock, because a hit is marked as used last.
-        let (eval, evidence) = self
-            .outer_eval_lru
-            .write()
-            .expect("outer-eval LRU lock is poisoned: a writer panicked while holding it")
-            .get_with_evidence(key)?;
+        let (eval, evidence) = held(&self.outer_eval_lru).get(key)?;
         // What a certificate armed now would have recorded is published again. Without it the
         // certificate read nothing at the last point of a search and fell back to the solver's band
         // (#3331). An entry without evidence is evaluated again instead.
@@ -1348,32 +1003,25 @@ impl EvalCacheManager {
         Some(eval)
     }
 
-    /// Store an outer evaluation at `key`, priced on `problem` when the caller
-    /// knows it: the entry is marked seed-independent when the inner solve it was
-    /// built on, the PIRLS entry at the same key, is a seed-independent solve of
-    /// that same problem (#4595).
-    pub(crate) fn store_outer_eval_with_provenance(
+    /// Store an outer evaluation at `key`, priced on `problem`. It is seed-independent when the
+    /// inner solve it was built on, the PIRLS entry at the same key, is a seed-independent solve of
+    /// that problem (#4595).
+    pub(crate) fn store_outer_eval(
         &self,
         key: &Option<Vec<u64>>,
         eval: &OuterEval,
-        problem: Option<&InnerProblemIdentity>,
+        problem: InnerProblemIdentity,
     ) {
         if let Some(key) = key.clone() {
-            let seed_independent = problem
-                .filter(|problem| {
-                    self.pirls_cache
-                        .read()
-                        .expect("PIRLS result cache lock poisoned")
-                        .is_seed_independent_solve_of(&key, problem)
-                })
-                .cloned();
-            // The evidence this evaluation published, if the capture was armed
-            // while it ran, travels with it (#3331).
+            let seed_independent =
+                held(&self.pirls_cache).is_seed_independent_solve_of(&key, &problem);
             let evidence = crate::estimate::outer_eval_capture::peek_certificate_evidence();
-            self.outer_eval_lru
-                .write()
-                .expect("outer-eval LRU lock is poisoned: a writer panicked while holding it")
-                .insert_with_provenance(key, eval.clone(), evidence, seed_independent);
+            held(&self.outer_eval_lru).insert(
+                key,
+                (eval.clone(), evidence),
+                1,
+                seed_independent.then_some(problem),
+            );
         }
     }
 
@@ -1382,50 +1030,25 @@ impl EvalCacheManager {
     /// seed-independent solves of `problem`, and the current bundle when it was
     /// built on one. Everything else is dropped, as a full restart drops it.
     pub(crate) fn retain_seed_independent(&self, problem: &InnerProblemIdentity) {
-        let mut pirls = self
-            .pirls_cache
-            .write()
-            .expect("PIRLS result cache lock poisoned");
+        let mut pirls = held(&self.pirls_cache);
         pirls.retain_seed_independent(problem);
-        let mut bundle = self
-            .current_eval_bundle
-            .write()
-            .expect("current eval bundle lock is poisoned: a writer panicked while holding it");
-        let bundle_is_seed_independent = bundle.as_ref().is_some_and(|bundle| {
-            bundle
-                .key
-                .as_ref()
-                .is_some_and(|key| pirls.is_seed_independent_solve_of(key, problem))
-        });
-        if !bundle_is_seed_independent {
-            bundle.take();
+        let mut bundle = held(&self.current_eval_bundle);
+        let stays = bundle.as_ref().and_then(|bundle| bundle.key.as_ref());
+        if !stays.is_some_and(|key| pirls.is_seed_independent_solve_of(key, problem)) {
+            *bundle = None;
         }
-        drop(bundle);
-        drop(pirls);
-        self.outer_eval_lru
-            .write()
-            .expect("outer-eval LRU lock is poisoned: a writer panicked while holding it")
-            .retain_seed_independent(problem);
+        held(&self.outer_eval_lru).retain_seed_independent(problem);
     }
 
     pub(crate) fn invalidate_eval_bundle(&self) {
-        self.current_eval_bundle
-            .write()
-            .expect("current eval bundle lock is poisoned: a writer panicked while holding it")
-            .take();
-        self.outer_eval_lru
-            .write()
-            .expect("outer-eval LRU lock is poisoned: a writer panicked while holding it")
-            .clear();
+        *held(&self.current_eval_bundle) = None;
+        held(&self.outer_eval_lru).entries.clear();
     }
 
     /// Forget every evaluation and every inner solve.
     pub(crate) fn clear(&self) {
         self.invalidate_eval_bundle();
-        self.pirls_cache
-            .write()
-            .expect("PIRLS result cache lock poisoned")
-            .clear();
+        held(&self.pirls_cache).entries.clear();
     }
 }
 
@@ -1449,6 +1072,20 @@ impl RemlArena {
     }
 }
 
+/// Where the next inner solve starts: the last converged mode, or coefficients that a caller gave.
+#[derive(Clone)]
+pub(crate) struct WarmStart {
+    /// In the conditioned original basis.
+    pub(crate) beta: Coefficients,
+    /// `XᵀWX` at `beta` in that basis, where a solve of a fit that is not Gaussian has just ended
+    /// there. The next one begins at the same `η = Xβ` with the same weights, so its first pass
+    /// over the rows is saved.
+    ///
+    /// Its bytes are charged for as long as it is kept. If they are refused it is not kept, and the
+    /// next solve forms it again.
+    gram: Option<Arc<gam_runtime::resource::Governed<Array2<f64>>>>,
+}
+
 pub(crate) struct RemlState<'a> {
     pub(crate) y: ArrayView1<'a, f64>,
     pub(crate) x: DesignMatrix,
@@ -1470,9 +1107,10 @@ pub(crate) struct RemlState<'a> {
 
     pub(crate) cache_manager: EvalCacheManager,
     pub(crate) arena: RemlArena,
-    pub(crate) warm_start_beta: RwLock<Option<Coefficients>>,
+    /// `None` for a cold start.
+    pub(crate) warm_start: Mutex<Option<WarmStart>>,
     /// The directions whose integrals the criterion has in place of Laplace's parabola (#784).
-    pub(crate) skewed_directions: std::sync::Mutex<outer_eval::SkewedDirections>,
+    pub(crate) skewed_directions: Mutex<outer_eval::SkewedDirections>,
     pub(crate) skewness_corrections: outer_eval::CorrectionStore,
     pub(crate) warm_start_enabled: AtomicBool,
     /// How the last inner solve ended: its iterations, `0` before the first one, and whether it
@@ -1492,30 +1130,21 @@ pub(crate) struct RemlState<'a> {
     /// `(XᵀWX, XᵀW(y − offset))` of a Gaussian fit with the identity link, formed once before the
     /// search where [`RemlState`] is eligible. Each inner solve then only adds `λ·S`, without a
     /// pass over the rows. Cleared with the design by `reset_surface`.
-    pub(crate) gaussian_fixed_cache: RwLock<Option<Arc<crate::pirls::GaussianFixedCache>>>,
+    pub(crate) gaussian_fixed_cache: OnceLock<Arc<crate::pirls::GaussianFixedCache>>,
     /// Placeholders for the row arrays of a Gaussian solve from its products. They depend on
     /// nothing that moves, so all points share them. A final fit never uses them and forms its rows
     /// (#2435).
-    pub(crate) gaussian_cost_only_frozen_rows:
-        RwLock<Option<Arc<crate::pirls::GaussianFrozenRows>>>,
-    /// `XᵀWX` at the last converged mode of a fit that is not Gaussian, in the conditioned original
-    /// basis, keyed to `warm_start_beta`. A solve that starts from that mode begins at the same
-    /// `η = Xβ` with the same weights, so its first pass over the rows is saved.
-    ///
-    /// Its bytes are charged to the [`MemoryGovernor`] for as long as it is kept
-    /// ([`gam_runtime::resource::Governed`]). If they are refused it is not kept.
-    pub(crate) flat_glm_first_step_gram:
-        RwLock<Option<gam_runtime::resource::Governed<Arc<ndarray::Array2<f64>>>>>,
+    pub(crate) gaussian_cost_only_frozen_rows: OnceLock<Arc<crate::pirls::GaussianFrozenRows>>,
     /// What is a sum over `(y, weights, offset)` and so never changes in the life of this state
     /// (#1033): `gaussian_weight_log_sum_half`, `gaussian_dp_floor_scale`, the number of rows with
     /// positive weight and `rho_weight_anchor`. No rayon inside `get_or_init`.
-    pub(crate) gaussian_weight_log_sum_half_cache: std::sync::OnceLock<f64>,
-    pub(crate) gaussian_dp_floor_scale_cache: std::sync::OnceLock<f64>,
+    pub(crate) gaussian_weight_log_sum_half_cache: OnceLock<f64>,
+    pub(crate) gaussian_dp_floor_scale_cache: OnceLock<f64>,
     /// The log scale `RemlState::scale_log_normalizer` was last asked at, as bits, and its value.
-    pub(crate) scale_log_normalizer_cache: std::sync::Mutex<Option<(u64, f64)>>,
-    pub(crate) positive_weight_observation_count_cache: std::sync::OnceLock<usize>,
-    pub(crate) rho_weight_anchor_cache: std::sync::OnceLock<f64>,
+    pub(crate) scale_log_normalizer_cache: Mutex<Option<(u64, f64)>>,
+    pub(crate) positive_weight_observation_count_cache: OnceLock<usize>,
+    pub(crate) rho_weight_anchor_cache: OnceLock<f64>,
     /// Each penalty block's structural rank, which every evaluation's `log|Sλ|₊`
     /// reads, for the list in `canonical_penalties`. See [`Self::penalty_unit_spectra`].
-    pub(crate) penalty_unit_spectra: RwLock<Option<Arc<penalty_logdet::PenaltyUnitSpectra>>>,
+    pub(crate) penalty_unit_spectra: OnceLock<Arc<penalty_logdet::PenaltyUnitSpectra>>,
 }

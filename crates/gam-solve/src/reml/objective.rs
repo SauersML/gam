@@ -1001,11 +1001,7 @@ impl<'a> RemlState<'a> {
         };
         // A value alone is not stored: the cache answers requests for derivatives too.
         if mode != EvalMode::ValueOnly {
-            self.cache_manager.store_outer_eval_with_provenance(
-                &rho_key,
-                &eval,
-                Some(&self.inner_problem_identity()),
-            );
+            self.cache_manager.store_outer_eval(&rho_key, &eval, self.inner_problem_identity());
         }
         Ok(eval)
     }

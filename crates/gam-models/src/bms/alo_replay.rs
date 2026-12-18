@@ -151,9 +151,8 @@ impl BernoulliMarginalSlopePredictor {
 mod tests {
     use super::*;
     use crate::bms::{DeviationRuntime, EmpiricalZGrid};
-    use crate::inference::model::SavedLatentZNormalization;
+    use crate::test_support::rigid_predictor;
     use gam_math::probability::normal_cdf;
-    use gam_problem::{InverseLink, StandardLink};
     use ndarray::array;
 
     fn assert_close(label: &str, actual: f64, expected: f64, tolerance: f64) {
@@ -208,23 +207,10 @@ mod tests {
         .expect("the identity as a deviation");
         let law = EmpiricalZGrid::new(vec![-0.8, 0.9], vec![0.35, 0.65], "two atoms");
         let predictor = BernoulliMarginalSlopePredictor {
-            beta_marginal: array![marginal_eta],
-            beta_slope: array![slope],
             beta_score_warp: Some(array![score_beta]),
-            beta_link_dev: None,
-            base_link: InverseLink::Standard(StandardLink::Probit),
-            z_column: "z".to_string(),
-            latent_z_normalization: SavedLatentZNormalization { mean: 0.0, sd: 1.0 },
             latent_measure: LatentMeasureKind::GlobalEmpirical { grid: law.expect("a law") },
-            prepared_law: Default::default(),
-            baseline_marginal: 0.0,
-            baseline_slope: 0.0,
             score_warp_runtime: Some(score_runtime),
-            link_deviation_runtime: None,
-            gaussian_frailty_sd: None,
-            latent_z_conditional_calibration: None,
-            residual_repair: None,
-            beta_residual: None,
+            ..rigid_predictor(marginal_eta, slope)
         };
         let input = PredictInput {
             design: array![[1.0]].into(),

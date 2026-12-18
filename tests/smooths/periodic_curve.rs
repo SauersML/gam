@@ -164,13 +164,10 @@ fn periodic_bspline_terms_build_with_cyclic_penalty() {
         },
     )
     .unwrap();
-    match &built.metadata {
-        gam::terms::basis::BasisMetadata::Curve {
-            functions: gam::terms::basis::CurveFunctions::Periodic { range, degree, count },
-            ..
-        } => assert_eq!((*range, *degree, *count), ((0.0, 1.0), 3, 10)),
-        other => panic!("unexpected metadata {other:?}"),
-    }
+    let BSplineKnotSpec::PeriodicUniform { data_range, num_basis, .. } = built.spec.knotspec else {
+        panic!("not periodic: {:?}", built.spec.knotspec);
+    };
+    assert_eq!((data_range, num_basis, built.spec.degree), ((0.0, 1.0), 10, 3));
 }
 
 /// The period was once dropped for the observed range in some spellings (#815, #816).
@@ -263,19 +260,10 @@ fn radial_periodic_smooth_uses_ghost_centers_but_freezes_original_centers() {
         "one periodic axis should add ±period ghosts"
     );
 
-    match &design.smooth.terms[0].metadata {
-        gam::terms::basis::BasisMetadata::Matern {
-            centers: frozen,
-            periodic,
-            ..
-        } => {
-            assert_eq!(
-                frozen.nrows(),
-                centers.nrows(),
-                "metadata stores unexpanded centers"
-            );
-            assert_eq!(periodic.as_ref().unwrap()[0], Some(TAU));
-        }
-        other => panic!("expected Matern metadata, got {other:?}"),
-    }
+    let SmoothBasisSpec::Matern { spec: built, .. } = &design.smooth.terms[0].basis else {
+        panic!("not a Matérn smooth");
+    };
+    let kept = built.center_strategy.centers().expect("the centers");
+    assert_eq!(kept.nrows(), centers.nrows(), "the spec has the centers without their images");
+    assert_eq!(built.periodic.as_ref().unwrap()[0], Some(TAU));
 }

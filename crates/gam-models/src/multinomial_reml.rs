@@ -225,6 +225,138 @@ impl FisherDerivative {
     }
 }
 
+/// `g = ⟨T, W⟩` of one row, for its Fisher block `W` and a table `T` that does not move, with the
+/// derivatives of `g` in the row's predictors.
+///
+/// Only the symmetric part of `T` counts. With `s = diag T`, `t = Tp`, `q = pᵀTp` and `E` the mean
+/// under `p`, `g = w (E[s] − q)`. The values about their means, `σ = s − E[s]` and `τ = t − q`, give
+///
+/// ```text
+/// ∂_a g     = w p_a h_a,                        h_a  = σ_a − 2τ_a,
+/// ∂_a ∂_b g = w (δ_ab p_a h_a + p_a p_b B_ab),  B_ab = 4(τ_a + τ_b) − σ_a − σ_b − 2(T_ab − q).
+/// ```
+///
+/// Along a direction `u`, about its mean, a probability moves by `p_c u_c`. So `E[s]` moves by
+/// `E[uσ]`, `t` by `T(p∘u)` and `q` by `2E[uτ]`, and the product rule gives the third derivative.
+/// One row costs `O(K²)`; [`FisherDerivative`] writes a whole block for every pair of classes.
+struct TracedFisher {
+    active: usize,
+    /// The symmetric part of `T`, row-major in the active classes.
+    table: Vec<f64>,
+    /// `t` with a zero for the reference, whose row of `T` is zero.
+    image: Vec<f64>,
+    /// `σ`, `τ` and `T_aa − q`, the reference last where it has an entry.
+    diagonal: Vec<f64>,
+    centred: Vec<f64>,
+    own: Vec<f64>,
+    /// `u` about its mean, and how `τ` moves along it.
+    direction: Vec<f64>,
+    moved: Vec<f64>,
+}
+
+/// `x_a − E[x]` under `p`, as a mean of differences: where one probability rounds to one, the
+/// subtraction would lose the small complement it stands for.
+fn about_its_mean(p: &[f64], x: impl Fn(usize) -> f64, a: usize) -> f64 {
+    p.iter().enumerate().map(|(c, p)| p * (x(a) - x(c))).sum()
+}
+
+impl TracedFisher {
+    fn new(active: usize) -> Self {
+        let classes = || vec![0.0; active + 1];
+        Self {
+            active,
+            table: vec![0.0; active * active],
+            image: classes(),
+            diagonal: classes(),
+            centred: classes(),
+            own: vec![0.0; active],
+            direction: classes(),
+            moved: vec![0.0; active],
+        }
+    }
+
+    fn entry(&self, a: usize, b: usize) -> f64 {
+        if a < self.active && b < self.active { self.table[a * self.active + b] } else { 0.0 }
+    }
+
+    /// Reads `T` at the probabilities `p`, the reference last.
+    fn read(&mut self, p: &[f64], table: ArrayView2<'_, f64>) {
+        let active = self.active;
+        for a in 0..active {
+            for b in 0..active {
+                self.table[a * active + b] = 0.5 * (table[[a, b]] + table[[b, a]]);
+            }
+            self.image[a] = (0..active).map(|b| self.table[a * active + b] * p[b]).sum();
+        }
+        for a in 0..=active {
+            self.diagonal[a] = about_its_mean(p, |c| self.entry(c, c), a);
+            self.centred[a] = about_its_mean(p, |c| self.image[c], a);
+            if a < active {
+                self.own[a] = about_its_mean(p, |c| self.entry(a, c), a) + self.centred[a];
+            }
+        }
+    }
+
+    /// `h_a`.
+    fn pull(&self, a: usize) -> f64 {
+        self.diagonal[a] - 2.0 * self.centred[a]
+    }
+
+    /// `B_ab`.
+    fn pair(&self, a: usize, b: usize) -> f64 {
+        let apart = if a == b {
+            self.own[a]
+        } else {
+            self.entry(a, b) - self.image[a] + self.centred[a]
+        };
+        4.0 * (self.centred[a] + self.centred[b])
+            - (self.diagonal[a] + self.diagonal[b])
+            - 2.0 * apart
+    }
+
+    /// `∂_a g / w`.
+    fn slope(&self, p: &[f64], a: usize) -> f64 {
+        p[a] * self.pull(a)
+    }
+
+    /// `∂_a ∂_b g / w`.
+    fn curvature(&self, p: &[f64], a: usize, b: usize) -> f64 {
+        let diagonal = if a == b { p[a] * self.pull(a) } else { 0.0 };
+        diagonal + p[a] * p[b] * self.pair(a, b)
+    }
+
+    /// Adds `D_u ∂_a ∂_b g / w` to `out`, row-major. `along(c)` is asked only for active classes,
+    /// since the predictor of the reference stays at zero.
+    fn add_curvature_along(&mut self, p: &[f64], along: impl Fn(usize) -> f64, out: &mut [f64]) {
+        let active = self.active;
+        let along = |class: usize| if class < active { along(class) } else { 0.0 };
+        for a in 0..=active {
+            self.direction[a] = about_its_mean(p, &along, a);
+        }
+        let u = &self.direction;
+        let mean = |of: &[f64]| (0..=active).map(|c| p[c] * u[c] * of[c]).sum::<f64>();
+        // How `E[s]` and `q` move.
+        let diagonal = mean(&self.diagonal);
+        let form = 2.0 * mean(&self.centred);
+        for (a, moved) in self.moved.iter_mut().enumerate() {
+            let image: f64 = (0..active).map(|c| self.table[a * active + c] * p[c] * u[c]).sum();
+            *moved = image - form;
+        }
+        for a in 0..active {
+            let pull = -diagonal - 2.0 * self.moved[a];
+            out[a * active + a] += p[a] * (u[a] * self.pull(a) + pull);
+            for b in 0..=a {
+                let pair = 4.0 * (self.moved[a] + self.moved[b]) + 2.0 * (diagonal + form);
+                let moved = p[a] * p[b] * ((u[a] + u[b]) * self.pair(a, b) + pair);
+                out[a * active + b] += moved;
+                if a != b {
+                    out[b * active + a] += moved;
+                }
+            }
+        }
+    }
+}
+
 /// Numerical rank of a symmetric PSD penalty matrix, using the SAME relative
 /// zero classification as [`gam_problem::JointPenaltySpec::validate`]
 /// (`tol = 100·p·ε·max|eig|`), so the `nullspace_dim` a joint-spec builder
@@ -814,63 +946,70 @@ impl MultinomialFamily {
         })
     }
 
-    /// `{Σ ⟨T, D W[…, e_a]⟩}`, `(N, M)`, and `{Σ ⟨T, D² W[…, e_a, e_b]⟩}`, `(N, M, M)`, for the
-    /// Fisher block `W` of every row and its predictors `a`, `b`. `T` is the row's `M × M` block in
-    /// `tables`. With `moved` there is one table per class, which meets the derivative along that
-    /// class' predictor.
-    fn contracted_fisher_derivatives(
+    /// `{∂_a ⟨T, W⟩}`, `(N, M)`, and `{∂_a ∂_b ⟨T, W⟩}`, `(N, M, M)`, for the Fisher block `W` of
+    /// every row and its predictors `a`, `b`. `T` is the row's `M × M` block in `tables`.
+    fn traced_fisher_derivatives(
+        &self,
+        probabilities: &Array2<f64>,
+        tables: &Array3<f64>,
+    ) -> (Array2<f64>, Array3<f64>) {
+        self.each_traced_row(probabilities, |traced, row, p, slope, curvature| {
+            traced.read(p, tables.index_axis(ndarray::Axis(0), row));
+            let m = slope.len();
+            for a in 0..m {
+                slope[a] = traced.slope(p, a);
+                for b in 0..m {
+                    curvature[a * m + b] = traced.curvature(p, a, b);
+                }
+            }
+        })
+    }
+
+    /// `{Σ_e ∂_e ∂_a ⟨T_e, W⟩}` and `{Σ_e ∂_e ∂_a ∂_b ⟨T_e, W⟩}`: one table per class, which meets
+    /// the derivative along that class' predictor.
+    fn moved_traced_fisher_derivatives(
         &self,
         probabilities: &Array2<f64>,
         tables: &[Array3<f64>],
-        moved: bool,
+    ) -> (Array2<f64>, Array3<f64>) {
+        self.each_traced_row(probabilities, |traced, row, p, slope, curvature| {
+            for (moving, table) in tables.iter().enumerate() {
+                traced.read(p, table.index_axis(ndarray::Axis(0), row));
+                for (a, slope) in slope.iter_mut().enumerate() {
+                    *slope += traced.curvature(p, moving, a);
+                }
+                traced.add_curvature_along(p, |class| f64::from(class == moving), curvature);
+            }
+        })
+    }
+
+    /// `write(kernel, row, p, slope, curvature)` for every row with weight, which then multiplies
+    /// what was written into the zeros.
+    fn each_traced_row(
+        &self,
+        probabilities: &Array2<f64>,
+        write: impl Fn(&mut TracedFisher, usize, &[f64], &mut [f64], &mut [f64]) + Sync,
     ) -> (Array2<f64>, Array3<f64>) {
         let (n, m) = (self.weights.len(), self.active_classes());
-        assert!(tables.len() == if moved { m } else { 1 }, "one table for each derivative it meets");
         let mut slope = Array2::<f64>::zeros((n, m));
         let mut curvature = Array3::<f64>::zeros((n, m, m));
-        slope
-            .axis_iter_mut(ndarray::Axis(0))
-            .into_par_iter()
-            .zip(curvature.axis_iter_mut(ndarray::Axis(0)))
-            .enumerate()
-            .filter(|(row, _)| self.weights[*row] != 0.0)
-            .for_each_init(
-                || {
-                    let first = 1 + usize::from(moved);
-                    let kernel = |directions| FisherDerivative::new(m, directions);
-                    (kernel(first), kernel(first + 1), vec![0.0_f64; m * m])
-                },
-                |(lower, upper, fisher), (row, (mut slope, mut curvature))| {
-                    let mut met = |kernel: &mut FisherDerivative, of: usize, classes: [usize; 3]| {
-                        kernel.write(
-                            self.weights[row],
-                            |class| probabilities[[row, class]],
-                            |class, d| f64::from(class == classes[d]),
-                            fisher,
-                        );
-                        let table = tables[of].index_axis(ndarray::Axis(0), row);
-                        table.iter().zip(fisher.iter()).map(|(x, y)| x * y).sum::<f64>()
-                    };
-                    for of in 0..tables.len() {
-                        // The derivative the table meets comes first, where there is one.
-                        let along = |a: usize, b: usize| if moved { [of, a, b] } else { [a, b, b] };
-                        for a in 0..m {
-                            slope[a] += met(lower, of, along(a, a));
-                            for b in 0..=a {
-                                let value = met(upper, of, along(a, b));
-                                curvature[[a, b]] += value;
-                                if a != b {
-                                    curvature[[b, a]] += value;
-                                }
-                            }
-                        }
-                    }
-                },
-            );
+        let p = probabilities.as_slice().expect("the probabilities are contiguous");
+        let slopes = slope.as_slice_mut().expect("contiguous").par_chunks_mut(m);
+        let curvatures = curvature.as_slice_mut().expect("contiguous").par_chunks_mut(m * m);
+        slopes.zip(curvatures).zip(p.par_chunks(m + 1)).enumerate().for_each_init(
+            || TracedFisher::new(m),
+            |traced, (row, ((slope, curvature), p))| {
+                let weight = self.weights[row];
+                if weight != 0.0 {
+                    write(traced, row, p, slope, curvature);
+                    slope.iter_mut().chain(curvature).for_each(|value| *value *= weight);
+                }
+            },
+        );
         (slope, curvature)
     }
 
-    /// The row derivatives of [`Self::contracted_fisher_derivatives`] over the coefficients: the
+    /// The row derivatives of [`Self::traced_fisher_derivatives`] over the coefficients: the
     /// first as a gradient, the second for every pair of the columns of `directions`.
     fn over_coefficients(
         &self,
@@ -903,7 +1042,9 @@ impl MultinomialFamily {
         eta: ArrayView2<'_, f64>,
         trace_weight: &Array2<f64>,
     ) -> Result<Array2<f64>, String> {
-        self.trace_hessian(eta, &[self.trace_forms(trace_weight)?], false)
+        let forms = self.trace_forms(trace_weight)?;
+        let (_, curvature) = self.traced_fisher_derivatives(&self.row_probabilities(eta), &forms);
+        self.over_classes(&curvature)
     }
 
     /// `C_r[c, d]` of [`Self::contracted_fisher_trace_hessian`].
@@ -918,16 +1059,9 @@ impl MultinomialFamily {
         Ok(row_forms(self.design.view(), trace_weight.view(), self.active_classes()))
     }
 
-    /// `X_blockᵀ {∇²_η ⟨T, W⟩} X_block` for the tables `T` of [`Self::contracted_fisher_derivatives`].
-    fn trace_hessian(
-        &self,
-        eta: ArrayView2<'_, f64>,
-        tables: &[Array3<f64>],
-        moved: bool,
-    ) -> Result<Array2<f64>, String> {
-        let probabilities = self.row_probabilities(eta);
-        let (_, curvature) = self.contracted_fisher_derivatives(&probabilities, tables, moved);
-        dense_block_xtwx(self.design.view(), curvature.view(), None)
+    /// `X_blockᵀ {R_r} X_block` for one `M × M` block `R_r` per row.
+    fn over_classes(&self, rows: &Array3<f64>) -> Result<Array2<f64>, String> {
+        dense_block_xtwx(self.design.view(), rows.view(), None)
             .map_err(|error| format!("multinomial contracted Fisher trace Hessian: {error}"))
     }
 
@@ -1180,12 +1314,10 @@ impl JeffreysThirdInformationDerivative for MultinomialFamily {
             .collect();
         let eta = self.collect_eta_matrix(block_states)?;
         let probabilities = self.row_probabilities(eta.view());
-        let rows = self.contracted_fisher_derivatives(&probabilities, &tables, true);
+        let rows = self.moved_traced_fisher_derivatives(&probabilities, &tables);
         Ok(Some(self.over_coefficients(rows, directions)))
     }
 
-    /// The direction moves the predictor of class `e` by `X u_e`, so the table that meets the
-    /// derivative along that predictor is the weight's own, times that.
     fn contracted_trace_hessian_directional(
         &self,
         block_states: &[ParameterBlockState],
@@ -1196,19 +1328,14 @@ impl JeffreysThirdInformationDerivative for MultinomialFamily {
         self.check_spec_coefficient_width(specs, "moved contracted trace Hessian")?;
         let eta = self.collect_eta_matrix(block_states)?;
         let forms = self.trace_forms(weight)?;
-        let moves = self.predictor_moves(&[u])?;
-        let tables: Vec<Array3<f64>> = moves[0]
-            .columns()
-            .into_iter()
-            .map(|moved| {
-                let mut table = forms.clone();
-                for (mut block, &rate) in table.outer_iter_mut().zip(moved) {
-                    block *= rate;
-                }
-                table
-            })
-            .collect();
-        self.trace_hessian(eta.view(), &tables, true).map(Some)
+        let moves = self.d_eta_from_d_beta(u)?;
+        let probabilities = self.row_probabilities(eta.view());
+        let (_, curvature) =
+            self.each_traced_row(&probabilities, |traced, row, p, _, curvature| {
+                traced.read(p, forms.index_axis(ndarray::Axis(0), row));
+                traced.add_curvature_along(p, |class| moves[[row, class]], curvature);
+            });
+        self.over_classes(&curvature).map(Some)
     }
 }
 
@@ -1664,8 +1791,7 @@ impl ExactNewtonJointHessianWorkspace for MultinomialHessianWorkspace {
         };
         let kept = self.projection.get_or_compute(new);
         let own = if kept.is_of(factor) { Arc::clone(kept) } else { new() };
-        let forms = std::slice::from_ref(&own.row_products);
-        let rows = family.contracted_fisher_derivatives(&self.probs, forms, false);
+        let rows = family.traced_fisher_derivatives(&self.probs, &own.row_products);
         let (slope, curvature) = family.over_coefficients(rows, directions);
         let trace = |(mode, &pair): (ndarray::ArrayView1<'_, f64>, &(usize, usize))| {
             slope.dot(&mode) + curvature[pair]

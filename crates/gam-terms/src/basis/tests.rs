@@ -862,10 +862,7 @@ fn a_fitted_matern_smooth_keeps_its_centers_in_a_prediction() {
     let one_point = Array2::from_shape_fn((80, 2), |(row, _)| 0.5 + 1e-6 * row as f64 / 79.0);
     let built = build_matern_basis(one_point.view(), &spec).expect("the basis of the fit");
     assert_eq!(built.design.ncols(), columns);
-    let BasisMetadata::Matern { centers: kept, .. } = &built.metadata else {
-        panic!("{:?}", built.metadata);
-    };
-    assert_eq!(kept.nrows(), centers.nrows());
+    assert_eq!(built.spec.center_strategy, spec.center_strategy);
 
     // A fit on data so far away that the kernel is 0 has nothing to estimate, and says so.
     spec.identifiability = MaternIdentifiability::None;

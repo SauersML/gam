@@ -64,7 +64,7 @@ fn ensure_thin_plate_bulk_resolvable(
 pub fn build_thin_plate_basis(
     data: ArrayView2<'_, f64>,
     spec: &ThinPlateBasisSpec,
-) -> Result<BasisBuildResult, BasisError> {
+) -> Result<BasisBuildResult<ThinPlateBasisSpec>, BasisError> {
     let original_centers = select_centers_by_strategy(data, &spec.center_strategy)?;
     let centers = expand_periodic_centers(&original_centers, spec.periodic.as_deref())?;
     let (order, internal_kernel_transform) = thin_plate_side_conditions(centers.view())?;
@@ -264,16 +264,11 @@ pub fn build_thin_plate_basis(
         affine_offset: None,
         active_penalties: filtered.active,
         dropped_penalties: filtered.dropped,
-        metadata: BasisMetadata::ThinPlate {
-            centers: original_centers,
-            // `input_scale: ONE` below: the builder standardizes nothing, so
-            // the range it was handed is this metadata's original-units
-            // range.  See the Duchon builder for the full contract.
-            length_scale: crate::OriginalUnits::new(spec.length_scale),
-            periodic: spec.periodic.clone(),
-            identifiability_transform,
-            input_scale: crate::IsotropicScale::ONE,
+        spec: ThinPlateBasisSpec {
+            center_strategy: CenterStrategy::UserProvided(original_centers),
+            identifiability: identifiability_transform.into(),
             radial_reparam: radial_reparam_meta,
+            ..spec.clone()
         },
     })
 }

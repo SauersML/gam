@@ -2613,7 +2613,7 @@ impl<'family> VectorRowWorkspace<'family> {
 
 #[cfg(test)]
 mod joint_latent_law_tests {
-    use super::super::test_support::{gauss_hermite_probabilists, skewed_grid};
+    use super::super::test_support::{gauss_hermite_probabilists, rigid_family, skewed_grid};
     use super::*;
     use gam_math::probability::normal_cdf;
 
@@ -3103,15 +3103,10 @@ mod joint_latent_law_tests {
         let family = SurvivalMarginalSlopeFamily {
             jeffreys_armed: false,
             latent_law,
-            n,
-            entry_at_origin: Arc::new(Array1::from_elem(n, false)),
             event: Arc::new(event),
             weights: Arc::new(weights),
             z: Arc::new(z),
             score_covariance: ScoreCovarianceField::pooled(pooled),
-            gaussian_frailty_sd: None,
-            family_hyper: SurvivalMarginalSlopeFamilyHyperState::default(),
-            derivative_guard: 1e-6,
             design_entry: DesignMatrix::from(entry),
             design_exit: DesignMatrix::from(exit),
             design_derivative_exit: DesignMatrix::from(derivative),
@@ -3120,13 +3115,7 @@ mod joint_latent_law_tests {
             derivative_offset_exit: Arc::new(Array1::from_elem(n, 0.9)),
             marginal_design: DesignMatrix::from(marginal.clone()),
             slope_layout,
-            score_warp: None,
-            link_dev: None,
-            time_linear_constraints: None,
-            time_wiggle_knots: None,
-            time_wiggle_degree: None,
-            time_wiggle_ncols: 0,
-            intercept_warm_starts: None,
+            ..rigid_family(n)
         };
         let mut beta = Array1::<f64>::zeros(3 + 2 * k);
         beta[0] = 0.15;

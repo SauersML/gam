@@ -705,6 +705,29 @@ fn certificate_reevaluations_after_a_reset_replay_the_cold_solve_4595() {
     }
 }
 
+/// A solve from given coefficients is the same whatever was solved before. Its first step once took
+/// the weighted product of the last solve's mode.
+#[test]
+fn a_given_start_brings_nothing_of_another_mode() {
+    let (y, w, x, s0) = logit_reset_fixture();
+    let cfg = RemlConfig::external(binomial_logit_glm_spec(), 1e-10, false);
+    let solve = |state: &RemlState<'_>, rho: f64| {
+        let bundle = state.obtain_eval_bundle(&array![rho]).expect("an inner mode");
+        let beta = state.current_original_basis_beta().expect("a mode to start from");
+        (bundle.pirls_result.iteration, beta)
+    };
+    let (_, start) = solve(&build_logit_state(&y, &w, &x, &s0, &cfg), 1.0);
+    let [fresh, used] = [false, true].map(|solved_before| {
+        let state = build_logit_state(&y, &w, &x, &s0, &cfg);
+        if solved_before {
+            solve(&state, -4.0);
+        }
+        state.setwarm_start_original_beta(Some(start.view()));
+        solve(&state, 0.4)
+    });
+    assert_eq!(used, fresh);
+}
+
 /// #4595: the kept solve is that of one problem. After the frozen scale has changed, as the
 /// negative-binomial alternation changes it, a reset drops it and the next evaluation solves again.
 #[test]
@@ -720,7 +743,7 @@ fn a_changed_inner_problem_is_not_replayed_across_a_reset_4595() {
     let before = evaluate();
     state.frozen_scale.store(1.5_f64.to_bits(), Ordering::Relaxed);
     state.reset_outer_seed_state();
-    let kept = state.cache_manager.pirls_cache.read().expect("no writer panicked").map.len();
+    let kept = super::held(&state.cache_manager.pirls_cache).entries.len();
     assert_eq!(kept, 0, "a solve of the previous problem must not survive the reset");
     state.frozen_scale.store(0, Ordering::Relaxed);
     assert_eq!(evaluate(), before + 1);

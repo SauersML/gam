@@ -3,11 +3,8 @@
 
 use super::*;
 
-/// Relative ridge added to the weighted normal equations when regressing the
-/// latent score on the marginal-index span for the conditional correction.
-/// Stabilizes the solve when `a(C)` is rank-deficient or collinear (penalized
-/// spline marginal indices routinely are) without materially biasing the
-/// conditional mean/variance fit.
+/// Relative ridge of the regression of the score on the marginal-index span. That span is often
+/// rank-deficient (penalized splines); the ridge makes the solve stable and hardly moves the fit.
 pub(crate) const AUTO_Z_CONDITIONAL_RIDGE_REL: f64 = 1.0e-8;
 
 /// The map a fit applies to the latent score before the kernel runs. Only the
@@ -22,46 +19,31 @@ pub enum LatentMeasureCalibration {
 /// Conditional location-scale calibration of the latent score (#905):
 /// `ζ = (z − m(C))/√v(C)` on the marginal-index span `a(C)`.
 ///
-/// A conditional shift `E[z | C] = m(C) ≠ 0`, such as a mean that differs between
-/// groups, passes every test of the pooled law of `z` and still puts `b(C)·m(C)`
-/// into the influence channel `q`. No map of `z` alone fixes this: no transform
-/// `T` depending only on the marginal `F_Z` can enforce `E[T(Z) | C] ≡ const` for
-/// all joint laws.
+/// A conditional mean `m(C) ≠ 0`, such as one that differs between groups, passes every test of the
+/// pooled law of `z` and still puts `b(C)·m(C)` into the marginal index. No map of `z` alone can
+/// remove it.
 ///
-/// `m` is the weighted ridge regression of `z` on `[1 | a(C)]`, and `log v` the
-/// Gaussian maximum-likelihood log-linear fit of its residual on the same span
-/// (gam#4019). The log link keeps `v` positive at every `C`; a linear `v` goes
-/// non-positive at the low end of a span along which the variance grows convexly.
+/// `m` is the weighted ridge regression of `z` on `[1 | a(C)]`, and `log v` the Gaussian
+/// maximum-likelihood log-linear fit of its residual on the same span (gam#4019). The log keeps `v`
+/// positive at every `C`; a linear `v` goes below zero where the variance grows convexly.
 ///
-/// Two matched conditional moments do **not** make `ζ` standard normal (a two-point
-/// residual law survives the correction unchanged in shape), so `ζ` is anchored on
-/// its empirical law and never on the closed form (gam#2926). Persisted, so that
-/// prediction rebuilds `a(C)` from the marginal surface it was fitted on and applies the same map.
+/// Two matched moments do **not** make `ζ` standard normal, so `ζ` is anchored on its empirical law
+/// and never on the closed form (gam#2926). Persisted: prediction applies the same map.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LatentZConditionalCalibration {
-    /// Coefficients for the conditional mean `m(C) = β_m·[1 | a(C)]` over the
-    /// basis `[1 | marginal-design row]`. Length `1 + basis_ncols` (leading
-    /// entry is the intercept).
+    /// `m(C) = [1 | a(C)]·mean_coeffs`, the intercept first.
     pub mean_coeffs: Vec<f64>,
-    /// Coefficients for the conditional log-variance
-    /// `log v(C) = γ·[1 | a(C)]`. Length `1 + basis_ncols`, or empty when the
-    /// conditional-variance block of the Rao gate was not significant
-    /// (mean-only correction); then `v(C) ≡ homoskedastic_var`.
+    /// `log v(C) = [1 | a(C)]·log_var_coeffs`, or empty where the Rao gate found no moving variance;
+    /// then `v(C) ≡ homoskedastic_var`.
     pub log_var_coeffs: Vec<f64>,
-    /// Number of marginal-design columns in the basis (excludes the leading
-    /// intercept). The predict-time marginal design must present exactly this
-    /// many columns.
+    /// The number of columns of `a(C)`, without the intercept.
     pub basis_ncols: usize,
-    /// The constant conditional variance `v(C) ≡ Var(z | C)`, used when the
-    /// conditional-variance block of the Rao gate was not significant.
+    /// The constant conditional variance, used when the Rao gate found no moving one.
     ///
-    /// This is the *residual* variance of the conditional-mean regression,
-    /// `Σ w (z − m̂(C))² / Σ w`, not the marginal variance of z (gam#2768). The
-    /// identity that makes `q` the MARGINAL index,
-    /// `E_ζ[Φ(q√(1+b²) + bζ)] = Φ(q)`, holds only at `Var(ζ|C) = 1`; at
-    /// `Var(ζ|C) = v` it becomes `Φ(q√(1+b²)/√(1+b²v))`, a multiplicative
-    /// distortion of every marginal coefficient. The marginal variance exceeds the
-    /// residual one by `Var(m(C))`, exactly the structure the gate has just found.
+    /// This is the *residual* variance `Σ w (z − m̂(C))² / Σ w`, not the marginal one, which is larger
+    /// by `Var(m(C))` (gam#2768). `q` is the MARGINAL index, `E[Φ(q√(1+b²) + bζ)] = Φ(q)`, only at
+    /// `Var(ζ|C) = 1`; at `v` it becomes `Φ(q√(1+b²)/√(1+b²v))`, which distorts every marginal
+    /// coefficient.
     ///
     /// Its on-disk name is `global_var`.
     #[serde(rename = "global_var")]
@@ -70,15 +52,11 @@ pub struct LatentZConditionalCalibration {
     pub post_mean: f64,
     /// Weighted SD of the calibrated training sample (sanity-check, ≈ 1).
     pub post_sd: f64,
-    /// Joint first-stage (generated-regressor) sandwich covariance of
-    /// `θ₁ = (mean_coeffs, variance stage)`, `dim θ₁ =` [`Self::theta1_dim`]. The
-    /// variance stage is `log_var_coeffs`, or the estimated constant
-    /// `log homoskedastic_var` when those are empty (gam#3030, gam#4019): both in
-    /// log units, so the two are one parameterisation.
+    /// Joint sandwich covariance of the first stage `θ₁ = (mean_coeffs, variance stage)`. The
+    /// variance stage is `log_var_coeffs`, or `log homoskedastic_var` when those are empty (gam#3030,
+    /// gam#4019).
     ///
-    /// The stages are not independent: the second fits the variance of the first's
-    /// residual on the same basis, so the stacked bread is block lower-triangular
-    /// and the meat has a cross-block proportional to the residual's third moment
+    /// The stages are not independent: the second fits the variance of the first's residual
     /// (gam#2484). Built as `ΨᵀΨ` from `stacked_first_stage_row_influence`.
     ///
     /// Fit-time only: prediction applies the map and never reads its uncertainty.
@@ -107,11 +85,8 @@ impl LatentZConditionalCalibration {
         }
     }
 
-    /// Apply `ζ = (z − m(C))/√v(C)` to a batch. `a_block` is the marginal
-    /// design (`n × basis_ncols`); `z` is the (normalized) latent score. Used
-    /// at both training and predict time, so the map is identical. Crate-private:
-    /// every reader goes through the fitted latent score map
-    /// (`FittedLatentScoreMap`, gam#3016), outside the crate through
+    /// `ζ = (z − m(C))/√v(C)` for the rows of `a_block`, in the fit and in prediction. Every reader
+    /// goes through `FittedLatentScoreMap` (gam#3016), outside the crate through
     /// `FittedModel::fitted_latent_score`.
     pub(crate) fn apply(
         &self,
@@ -166,28 +141,17 @@ impl LatentZConditionalCalibration {
         Ok(out)
     }
 
-    /// Dimension of the first-stage parameter vector `θ₁ = (mean_coeffs,
-    /// variance stage)` whose estimation uncertainty the generated-regressor
-    /// correction propagates: `len(mean_coeffs) + len(log_var_coeffs)` when the
-    /// Breusch-Pagan stage fired, otherwise `len(mean_coeffs) + 1` -- the
-    /// constant `log homoskedastic_var` is estimated too (gam#3030).
+    /// The length of `θ₁`. A constant variance is estimated too and counts as one (gam#3030).
     pub fn theta1_dim(&self) -> usize {
         self.mean_coeffs.len() + self.log_var_coeffs.len().max(1)
     }
 
-    /// Per-row sensitivity `∂ζ_i/∂θ₁` of the calibrated score to the first-stage
-    /// calibration parameters, stacked as `[∂ζ/∂mean_coeffs | ∂ζ/∂variance]`
-    /// (length [`Self::theta1_dim`]). With `ζ = (z − m(C))/√v(C)`,
-    /// `A_i = [1 | a(C_i)]`, `m = A_iᵀ·mean_coeffs`:
+    /// `∂ζ_i/∂θ₁` of one row, mean stage first. With `A_i = [1 | a(C_i)]`,
     ///
-    ///   `∂ζ/∂m = −1/√v`,  `∂ζ/∂log v = −(z − m)/(2√v) = −ζ/2`,
+    ///   `∂ζ/∂mean_coeffs = −A_i/√v`,  `∂ζ/∂log v = −(z − m)/(2√v) = −ζ/2`,
     ///
-    /// and by the chain rule `∂ζ/∂mean_coeffs = (∂ζ/∂m)·A_i`. The variance
-    /// block is `(∂ζ/∂log v)·A_i` for the fitted `log v = A_iᵀ·log_var_coeffs`,
-    /// and the single entry `∂ζ/∂log v` for the constant
-    /// `log v = log homoskedastic_var` (gam#3030, gam#4019). The applied map is
-    /// smooth in every parameter at every row, so no row is exempt. `z` is the
-    /// (normalized) raw latent score at this row.
+    /// the latter times `A_i` for a fitted `log v` and alone for a constant one (gam#3030, gam#4019).
+    /// `z` is the normalized score of the row before this map.
     pub fn zeta_theta1_jacobian_row(&self, z: f64, a_row: ArrayView1<'_, f64>) -> Vec<f64> {
         let m = self.conditional_mean(a_row);
         let v = self.conditional_var(a_row);
@@ -209,20 +173,12 @@ impl LatentZConditionalCalibration {
         out
     }
 
-    /// The Murphy–Topel generated-regressor correction `(Vb·G)·V₁·(Vb·G)ᵀ` that is
-    /// added to the second-stage slope covariance, `V₁` being `theta1_cov`.
+    /// The Murphy–Topel correction `(Vb·G)·V₁·(Vb·G)ᵀ`, which adds the uncertainty of `θ₁`
+    /// (`V₁ =` `theta1_cov`) to the covariance of the second-stage slope.
     ///
-    /// `score_zeta_sensitivity` (`n × p_β`) has row `i` = `s_i = ∂score_β,i/∂ζ_i`,
-    /// the mixed `(β, ζ)` second derivative of the warped row kernel contracted
-    /// through the slope design, at the converged `β̂` and in the same reduced frame
-    /// as `vb`. `G = Σ_i s_i·(∂ζ_i/∂θ₁)ᵀ` with `∂ζ_i/∂θ₁ =`
-    /// [`Self::zeta_theta1_jacobian_row`]`(z_i, a_row_i)`, and the naive covariance
-    /// `vb` (`p_β × p_β`) IS `H_β⁻¹`, so `H_β⁻¹G = Vb·G`. `z` is the normalized
-    /// latent score and `a_block` the marginal design (`n × basis_ncols`).
-    ///
-    /// The term is PSD (a congruence of the PSD `V₁`): the corrected slope SE is
-    /// never below the naive one, and equals it when no row's slope score responds
-    /// to `ζ` (`G = 0`).
+    /// `G = Σ_i s_i·(∂ζ_i/∂θ₁)ᵀ`, where row `i` of `score_zeta_sensitivity` is
+    /// `s_i = ∂score_β,i/∂ζ_i` at `β̂`, in the reduced frame of `vb`. The naive covariance `vb` IS
+    /// `H_β⁻¹`. The term is positive semidefinite, and zero when no row's score responds to `ζ`.
     pub fn generated_regressor_correction(
         &self,
         score_zeta_sensitivity: ArrayView2<'_, f64>,
@@ -231,39 +187,29 @@ impl LatentZConditionalCalibration {
         vb: ArrayView2<'_, f64>,
     ) -> Result<Array2<f64>, String> {
         self.check_generated_regressor_inputs(score_zeta_sensitivity, z, a_block, vb)?;
-        // `G = Σ_i s_i ⊗ (∂ζ_i/∂θ₁) = Sᵀ·J`: `J` is formed row by row in
-        // O(n·dim θ₁), and one matrix product replaces the O(n·p_β·dim θ₁) loop,
-        // which dominated the correction at n ≈ 2e5.
+        // One matrix product: a loop over rows, coefficients and `θ₁` dominated at n ≈ 2e5.
         let j_mat = self.build_zeta_theta1_jacobian(z, a_block);
         let vb_g = self.beta_theta1_sensitivity(score_zeta_sensitivity, j_mat.view(), vb)?;
         Ok(vb_g.dot(&self.theta1_cov).dot(&vb_g.t()))
     }
 
-    /// The generated-regressor correction when the second-stage latent measure
-    /// is ITSELF estimated from the calibrated score, as the global-empirical
-    /// grid is (gam#3452).
+    /// The same correction when the second stage's latent measure is ITSELF estimated from the
+    /// calibrated score, as the global-empirical grid is (gam#3452).
     ///
-    /// [`Self::generated_regressor_correction`] propagates `δθ₁` alone: the rows
-    /// move with `θ₁`, and the grid moves with them through `D` (which
-    /// `score_zeta_sensitivity` already carries). The grid has a sampling error
-    /// of its own, though. At the true `θ₁` it is the equal-mass compression of
-    /// the EMPIRICAL law of `ζ`, not of its population law, and the second-stage
-    /// estimand is defined at the population grid. That error is a function of
-    /// the same rows as `δθ₁`, so the two cannot be added as independent
-    /// covariances; they are summed row by row and the Gram is taken once:
+    /// The grid moves with `θ₁`, which `score_zeta_sensitivity` already carries, and has a sampling
+    /// error of its own: it compresses the EMPIRICAL law of `ζ`, while the estimand is defined at the
+    /// population's. Both errors are functions of the same rows, so they are summed row by row before
+    /// the Gram is taken, and not added as independent covariances:
     ///
     /// ```text
     /// φ_i = G·ψ_i + g_i ,   Cov(β̂) ⊇ Vb·(Σ_i φ_i φ_iᵀ)·Vb
     /// ```
     ///
-    /// with `ψ_i` the stacked first-stage row influence
-    /// ([`Self::theta1_row_influence`]), `G = Sᵀ·J` as in the closed form, and
-    /// `g_i` (`measure_influence`, `n × p_β`) the score's response to row `i`'s
-    /// influence on the grid, from
-    /// [`empirical_measure_sensitivity::EmpiricalZGridBuild::node_sampling_influence`].
-    /// With `g = 0` this is exactly `(Vb·G)·V₁·(Vb·G)ᵀ`. The cross term with
-    /// the second-stage score is zero: that score has conditional mean zero
-    /// given the rows' covariates and scores at the true parameters.
+    /// with `ψ_i` from [`Self::theta1_row_influence`] and `g_i` (`measure_influence`, `n × p_β`) the
+    /// score's response to row `i`'s influence on the grid
+    /// ([`empirical_measure_sensitivity::EmpiricalZGridBuild::node_sampling_influence`]). The cross
+    /// term with the second-stage score is zero: that score has mean zero given the rows' covariates
+    /// and scores.
     ///
     /// `weights` are the prior weights the calibration was fitted with.
     pub(crate) fn generated_regressor_correction_with_measure_influence(
@@ -298,14 +244,9 @@ impl LatentZConditionalCalibration {
         Ok(correction)
     }
 
-    /// Per-row first-stage influence `Ψ` (`n × dim θ₁`) of this calibration on
-    /// the rows it was fitted to: [`stacked_first_stage_row_influence`] at the
-    /// stored coefficients, so `ΨᵀΨ` is `theta1_cov`. Recomputed rather than
-    /// stored because it is `O(n)` and fit-time only.
-    ///
-    /// The residuals are those of the stored map: `û = z − Aᵀβ_m`, and
-    /// `r = û² − Bᵀβ_v` fired or `û² − Σwû²/Σw` (the raw, unfloored constant
-    /// stage) not.
+    /// The rows' influence `Ψ` (`n × dim θ₁`) on this calibration, with `ΨᵀΨ = theta1_cov`
+    /// ([`stacked_first_stage_row_influence`]). Computed again and not stored: it is `O(n)` and only
+    /// the fit reads it.
     pub(crate) fn theta1_row_influence(
         &self,
         z: ArrayView1<'_, f64>,
@@ -328,21 +269,15 @@ impl LatentZConditionalCalibration {
         let mean_residuals: Vec<f64> = (0..n)
             .map(|i| z[i] - self.conditional_mean(a_block.row(i)))
             .collect();
-        // The `v_i` are read off this calibration's own applied map
-        // (`conditional_var`), so the influence and the map it describes cannot
-        // be built from different variances. The branch below chooses only the
-        // basis the variance stage was fitted on; the variance score itself,
-        // `r_i = û_i²/v_i − 1`, is formed inside
-        // [`stacked_first_stage_row_influence`] from these `v_i` (gam#4019).
+        // The `v_i` are those of the applied map, so the influence and the map it describes have one
+        // variance. The branch chooses only the basis of the variance stage (gam#4019).
         let var_fitted: Vec<f64> = (0..n)
             .map(|i| self.conditional_var(a_block.row(i)))
             .collect();
         let constant_var_basis;
         let var_basis = if self.log_var_coeffs.is_empty() {
-            // gam#3030: the constant `log v̂` is the same Gaussian likelihood on
-            // the column of ones, and it is no less estimated:
-            // `∂ζ/∂log v̂ = −ζ/2` is O(1), so dropping it would understate the
-            // slope variance by a term of the SAME order as the mean stage's.
+            // A constant `log v̂` is the same likelihood on a column of ones, and as much estimated:
+            // `∂ζ/∂log v̂ = −ζ/2` is of the order of the mean stage's term (gam#3030).
             constant_var_basis = Array2::<f64>::ones((n, 1));
             constant_var_basis.view()
         } else {
@@ -359,8 +294,7 @@ impl LatentZConditionalCalibration {
         )
     }
 
-    /// Shape checks shared by both generated-regressor corrections, including
-    /// the refusal of an absent or pre-gam#3030 first-stage covariance.
+    /// The shape checks of both corrections.
     fn check_generated_regressor_inputs(
         &self,
         score_zeta_sensitivity: ArrayView2<'_, f64>,
@@ -392,9 +326,7 @@ impl LatentZConditionalCalibration {
                 vb.ncols()
             ));
         }
-        // gam#2484: an ill-shaped first-stage covariance is refused, because leaving
-        // the term out would understate the interval by exactly the amount the
-        // correction exists to add.
+        // Refused, because without the term the interval is too narrow (gam#2484).
         let dim_theta1 = self.theta1_dim();
         if self.theta1_cov.nrows() != dim_theta1 || self.theta1_cov.ncols() != dim_theta1 {
             return Err(format!(
@@ -407,8 +339,7 @@ impl LatentZConditionalCalibration {
         Ok(())
     }
 
-    /// Per-row ζ-Jacobian matrix `J` (`n × dim θ₁`, row `i` = `∂ζ_i/∂θ₁`) built
-    /// row-by-row from [`Self::zeta_theta1_jacobian_row`].
+    /// `J` (`n × dim θ₁`), whose row `i` is [`Self::zeta_theta1_jacobian_row`].
     pub(super) fn build_zeta_theta1_jacobian(
         &self,
         z: ArrayView1<'_, f64>,
@@ -421,64 +352,40 @@ impl LatentZConditionalCalibration {
         j_mat
     }
 
-    /// Signed first-order sensitivity `∂β̂/∂θ₁ = Vb·G` (`p_β × dim θ₁`) of the
-    /// converged second-stage slope to the first-stage calibration parameters,
-    /// the SIGNED quantity the Murphy–Topel correction is built from.
+    /// `∂β̂/∂θ₁ = +Vb·G` (`p_β × dim θ₁`), the SIGNED response of the converged slope to the first
+    /// stage.
     ///
-    /// `G = Sᵀ·J = Σ_i s_i ⊗ (∂ζ_i/∂θ₁)` with `s_i = ∂score_β,i/∂ζ_i` the
-    /// LOG-LIKELIHOOD-score sensitivity (the sign convention #1131 fixes at the
-    /// source in [`gradient_paths::rigid_standard_normal_mixed_z_sensitivity`]),
-    /// and `Vb = H_β⁻¹` the NLL-Hessian inverse. Under this convention the
-    /// implicit-function theorem on `∂(log L)/∂β = 0` gives
-    /// `∂β̂/∂θ₁ = +H_β⁻¹·G = +Vb·G`, so the returned matrix matches the finite
-    /// difference of the refit slope in θ₁ in BOTH sign and magnitude — unlike
-    /// the PSD correction term [`Self::generated_regressor_correction`], which is
-    /// invariant to this sign. `j_zeta` is the per-row ζ-Jacobian matrix
-    /// (`n × dim θ₁`, row `i` = `∂ζ_i/∂θ₁`).
+    /// `G = Sᵀ·J`, with `S` the sensitivity of the LOG-LIKELIHOOD score (the convention of #1131, set in
+    /// [`gradient_paths::rigid_standard_normal_mixed_z_sensitivity`]) and `Vb` the inverse Hessian of
+    /// its negative; the implicit-function theorem then gives the plus. The correction
+    /// [`Self::generated_regressor_correction`] cannot see this sign.
     pub(super) fn beta_theta1_sensitivity(
         &self,
         score_zeta_sensitivity: ArrayView2<'_, f64>,
         j_zeta: ArrayView2<'_, f64>,
         vb: ArrayView2<'_, f64>,
     ) -> Result<Array2<f64>, String> {
-        // G = Sᵀ·J (p_β × dim θ₁) via the SIMD/GPU-routed cross product.
         let g = gam_linalg::faer_ndarray::fast_atb(&score_zeta_sensitivity, &j_zeta);
-        // Vb·G = H_β⁻¹·G (vb is the naive reduced-frame covariance the fit
-        // already produced — reused, never recomputed).
         Ok(vb.dot(&g))
     }
 }
 
-/// `M⁺` for a weighted-ridge normal matrix `M = AᵀWA + λR`, in RAW coordinates,
-/// computed on the Jacobi-preconditioned matrix.
+/// `M⁺` for a weighted-ridge normal matrix `M = AᵀWA + λR` summed over `rows` rows, in raw
+/// coordinates.
 ///
-/// Pseudo-inverse rather than inverse: identifiable directions get the usual
-/// `(λ_eff)⁻¹` weight, and directions `A` does not identify are zeroed -- they
-/// carry no asymptotic distribution, so `V₁` is zero there and the Murphy-Topel
-/// propagation through identifiable functionals of β stays finite. The ordinary
-/// inverse let an unregularized direction's `1/ε` blow the sandwich through the
-/// f64 range whenever a wide marginal-index span had a near-null direction (the
-/// bug behind "conditional latent calibration sandwich covariance is
-/// non-finite" on wide rank-deficient duchon/spline conditioning).
+/// A pseudo-inverse: a direction `A` does not identify has no asymptotic distribution, so `V₁` is
+/// zero there. Its inverse, `1/ε`, would carry the sandwich out of the range of `f64`.
 ///
-/// Jacobi preconditioning. When the conditioning basis spans many orders of
-/// magnitude -- a power-9 Duchon RBF over 16 standardized PCs produces columns
-/// differing by ~30 decades -- the relative truncation tolerance is set by
-/// `λ_max(M)`, so an identified small-scale direction can be dropped while a
-/// near-null one is kept. Precondition by `S = diag(1/√M_jj)`: because the
-/// ridge penalty diagonal is the weighted Gram diagonal itself
-/// (`R_jj = (AᵀWA)_jj`), `M̃ = S·M·S` has exact unit diagonal and
-/// `M̃ = C + (λ/(1+λ))·I` with `C` the basis correlation matrix, so
-/// `λ_min(M̃) ≥ λ/(1+λ)` even for a fully collinear basis. That clears the
-/// formation band `jacobi_scaled_normal_relative_cutoff` whenever `n·p` stays
-/// below about `λ/u`, so no direction is spuriously dropped and
-/// `M⁺ = S·M̃⁻¹·S = M⁻¹`. The same holds for the constant variance stage's
-/// `1 × 1` normal matrix `Σ w`, where `M̃ = 1`.
+/// It is taken of `M̃ = S·M·S` with `S = diag(1/√M_jj)`. The columns of a basis can differ by 30
+/// decades (a power-9 Duchon spline over 16 components), and a cutoff relative to `λ_max(M)` would
+/// drop an identified direction of small scale and keep a near-null one. `R` is the diagonal of the
+/// Gram matrix itself, so `M̃ = C + (λ/(1+λ))·I` with `C` the correlation matrix of the basis and
+/// `λ_min(M̃) ≥ λ/(1+λ)` even for a collinear basis. That is above
+/// [`jacobi_scaled_normal_relative_cutoff`] while `n·p` stays below about `λ/u`; then no direction is
+/// dropped and `M⁺ = M⁻¹`.
 ///
-/// Returning `M⁺` in raw coordinates loses nothing to the scaling: in a raw
-/// product `(M⁺ X)_ij = Σ_k M⁺_ik X_kj` against a matrix `X` carried in the
-/// dual scale, every term carries the same factor `S_ii/S_jj`, so no sum mixes
-/// scales. `rows` is the number of observation rows `M` was accumulated over.
+/// Scaling back loses nothing: in a product `(M⁺ X)_ij = Σ_k M⁺_ik X_kj` with an `X` of the dual
+/// scale, every term carries the same factor `S_ii/S_jj`.
 pub(crate) fn preconditioned_normal_pseudoinverse(
     normal_matrix: &Array2<f64>,
     rows: usize,
@@ -493,9 +400,7 @@ pub(crate) fn preconditioned_normal_pseudoinverse(
     }
     let mut m_sym = normal_matrix.clone();
     gam_linalg::matrix::symmetrize_in_place(&mut m_sym);
-    // A column that is zero on every row is no direction: its diagonal holds at
-    // most the ridge on its floored penalty, below the normal range, and `1/M_jj`
-    // is infinite.
+    // A column that is zero on every row is no direction: `1/M_jj` is infinite.
     let scale: Vec<f64> = (0..p)
         .map(|j| match m_sym[[j, j]] {
             mass if mass > f64::MIN_POSITIVE => 1.0 / mass.sqrt(),
@@ -523,75 +428,53 @@ pub(crate) fn preconditioned_normal_pseudoinverse(
     Ok(pinv)
 }
 
-/// Relative eigenvalue cutoff for the Jacobi-scaled weighted-ridge normal matrix
-/// `M̃ = S·(AᵀWA + λR)·S`, `S = diag(1/√M_jj)`: its formation band against
-/// `λ_max(M̃)`.
+/// The formation band of `M̃ = S·(AᵀWA + λR)·S`, `S = diag(1/√M_jj)`, relative to `λ_max(M̃)`. An
+/// eigenvalue at or below it is not resolved from rounding.
 ///
-/// Each entry of `M` sums `rows` products `a_ij·(w_i·a_ik)`, two roundings each,
-/// and the scaling adds four more. With non-negative weights that gives
-/// `|E_jk| ≤ γ_{rows+6}·√(M̃_jj·M̃_kk) ≤ γ_{rows+6}` and
-/// `‖E‖₂ ≤ ‖E‖_F ≤ p·γ_{rows+6}`, while `λ_max(M̃) ≥ max_j M̃_jj = 1`. The
-/// `p·ε` term is the eigensolver's backward error. An eigenvalue at or below
-/// the cutoff is not resolved from rounding, so its direction is not identified.
+/// Each entry of `M` sums `rows` products of two roundings each, and the scaling adds four more. With
+/// non-negative weights that gives `|E_jk| ≤ γ_{rows+6}·√(M̃_jj·M̃_kk) ≤ γ_{rows+6}` and
+/// `‖E‖₂ ≤ p·γ_{rows+6}`, while `λ_max(M̃) ≥ max_j M̃_jj = 1`. `p·ε` is the eigensolver's backward
+/// error.
 fn jacobi_scaled_normal_relative_cutoff(rows: usize, p: usize) -> f64 {
     gam_linalg::roundoff::accumulation_growth(rows + 6) * p as f64 + p as f64 * f64::EPSILON
 }
 
-/// Per-row influence `Ψ` (`n × (p+q)`) of the STACKED first stage of
-/// `θ₁ = (β_m, γ)`, the conditional mean then the conditional log-variance
-/// (gam#2484, gam#3047, gam#3030, gam#4019).
+/// The rows' influence `Ψ` (`n × (p+q)`) on the STACKED first stage `θ₁ = (β_m, γ)`, the conditional
+/// mean and then the conditional log-variance (gam#2484, gam#3047, gam#3030, gam#4019).
 ///
-/// With `A` the mean basis `[1 | a(C)]`, `B` the variance basis, `W = diag(w)`,
-/// `û_i = z_i − A_iᵀβ_m` and `v_i = exp(B_iᵀγ)`, the stages solve
+/// With `A` the mean basis `[1 | a(C)]`, `B` the variance basis, `û_i = z_i − A_iᵀβ_m` and
+/// `v_i = exp(B_iᵀγ)`, the stages solve
 ///
 /// ```text
 /// ψ^m = Σ_i w_i A_i û_i − λR_m β_m = 0      ψ^v = Σ_i w_i B_i (û_i²/v_i − 1) = 0
 /// ```
 ///
-/// the ridge-stabilised mean regression and the Gaussian log-linear variance
-/// score, whose root
-/// [`conditional_score_covariance::fisher_score_log_linear_variance`] returns (the ridge of
-/// its scoring step damps the step and never moves the root, so `ψ^v` carries
-/// no penalty). With `M = AᵀWA + λR_m`, the observed variance information
+/// The second is what [`conditional_score_covariance::fisher_score_log_linear_variance`] solves; the
+/// ridge there damps its step and does not move the root. With `M = AᵀWA + λR_m`,
 /// `N = −∂ψ^v/∂γ = Σ_i w_i (û_i²/v_i) B_i B_iᵀ` and
-/// `M_vm = ∂ψ^v/∂β_m = −2·Σ_i w_i (û_i/v_i) B_i A_iᵀ`, the bread is
+/// `M_vm = ∂ψ^v/∂β_m = −2·Σ_i w_i (û_i/v_i) B_i A_iᵀ`,
 ///
 /// ```text
 /// J = −∂ψ/∂θ₁ = [  M      0 ]        J⁻¹ = [ M⁻¹   0   ]   K = N⁻¹·M_vm·M⁻¹
 ///               [ −M_vm   N ]              [ K     N⁻¹ ]
 /// ```
 ///
-/// (the lower-left block of `J·J⁻¹` is `−M_vm·M⁻¹ + N·K = 0`). The sign of `K`
-/// is the whole of gam#3047: the variance stage's response to a mean-stage
-/// error is `dγ̂ = N⁻¹·M_vm·dβ̂_m`, and `M_vm` is already the NEGATIVE of the
-/// weighted `û/v`-Gram, so a second minus reverses the direction in which a
-/// mean-stage error moves `γ̂`. A reversed `K` leaves the covariance PSD and
-/// the diagonal blocks plausible, which is why only a refit of the system
-/// itself pins it.
+/// The sign of `K` is all of gam#3047: `dγ̂ = N⁻¹·M_vm·dβ̂_m`, and `M_vm` is already NEGATIVE. With a
+/// second minus the covariance stays positive semidefinite and its diagonal blocks plausible, so only
+/// a refit of the system shows it.
 ///
-/// Row `i` is `ψ_i = J⁻¹ S_i` with `S_i = [w_i û_i A_iᵀ | w_i (û_i²/v_i − 1) B_iᵀ]`,
-/// so that `θ̂₁ − θ₁ = Σ_i ψ_i + o_p(n^{-1/2})` and `V₁ = ΨᵀΨ = J⁻¹ Ω J⁻ᵀ` with the
-/// robust (HC0) meat `Ω = SᵀS`. Both off-diagonal channels, `M_vm` in the bread and
-/// `Ω_mv ∝ E[û³]` in the meat, vanish for a Gaussian residual and neither vanishes
-/// on the branch this serves (gam#2484).
+/// Row `i` is `ψ_i = J⁻¹ S_i` with `S_i = [w_i û_i A_iᵀ | w_i (û_i²/v_i − 1) B_iᵀ]`, so that
+/// `θ̂₁ − θ₁ = Σ_i ψ_i + o_p(n^{-1/2})` and `V₁ = ΨᵀΨ` is the robust (HC0) sandwich. The coupling of
+/// the stages, `M_vm` and the third moment of `û` in `SᵀS`, vanishes for a Gaussian residual, but not here.
 ///
-/// The covariance alone cannot combine the first stage with a second influence
-/// that is a function of the same rows -- the sampling error of the
-/// global-empirical latent measure built from `ζ` (gam#3452). The row influence
-/// can: the total per-row influence is summed before the Gram is taken, so
-/// every cross-covariance between the two channels is carried exactly.
+/// The rows and not only the covariance, because the sampling error of a global-empirical latent
+/// measure is a function of the same rows and is summed with them before the Gram is taken (gam#3452).
 ///
-/// Two variance stages share this system:
+/// Where the variance moves, `B = A`. Where it does not, its constant is still ESTIMATED (gam#3030):
+/// the same score on `B = 1` with `v_i ≡ v̂`, where `N = Σw`.
 ///
-///   - the Breusch-Pagan stage fired: `B = A` and `v_i` is the fitted
-///     `exp(A_iᵀγ̂)`;
-///   - it did not: `log v̂ = log(Σwû²/Σw)` is still ESTIMATED (gam#3030), and is
-///     the same score on `B = 1` with `v_i ≡ v̂`, where `N = Σwû²/v̂ = Σw`.
-///
-/// `M⁺` and `N⁺` are [`preconditioned_normal_pseudoinverse`]; the pseudo-inverse
-/// solves `J` exactly on the identified span, which is the only span on which
-/// the Murphy-Topel propagation is defined. `var_fitted` are the `v_i`, and
-/// `mean_normal` is `M`.
+/// `var_fitted` are the `v_i` and `mean_normal` is `M`; both inverses are
+/// [`preconditioned_normal_pseudoinverse`].
 fn stacked_first_stage_row_influence(
     mean_basis: ArrayView2<'_, f64>,
     var_basis: ArrayView2<'_, f64>,
@@ -634,22 +517,15 @@ fn stacked_first_stage_row_influence(
     Ok(psi)
 }
 
-/// The weighted-ridge system of the conditional calibration's mean stage on the
-/// basis `A = [1 | a(C)]`: the per-column penalty `R = diag(Σ_i w_i A_ij²)` and
-/// the normal matrix `M = AᵀWA + λR`, `λ = AUTO_Z_CONDITIONAL_RIDGE_REL`.
-///
-/// One definition, read by the fit and by the row influence the correction
-/// recomputes at the seam, so the two cannot drift apart.
+/// The system of the mean stage on `A = [1 | a(C)]`: the penalty `R = diag(Σ_i w_i A_ij²)` and the
+/// normal matrix `M = AᵀWA + λR`, `λ = AUTO_Z_CONDITIONAL_RIDGE_REL`. The fit and the row influence
+/// both read it here.
 fn conditional_calibration_ridge_system(
     basis: ArrayView2<'_, f64>,
     weights: ArrayView1<'_, f64>,
 ) -> (Array2<f64>, Array2<f64>) {
-    // Per-column Tikhonov penalty scaled by the weighted Gram diagonal, so the
-    // ridge is *relative* to each column's scale (a 1e-8 absolute ridge would
-    // be negligible against an O(n) Gram and would not stabilize a
-    // rank-deficient penalized-spline marginal index). `diag_jj = Σ_i w_i a_ij²`;
-    // floored positive so the all-zero (already-dropped) directions still
-    // receive a finite ridge and the factorization cannot fail.
+    // Relative to each column's own scale: an absolute ridge would vanish beside a Gram matrix of
+    // order `n`. Floored above zero, so that a column of zeros still factorizes.
     let mut penalty = Array2::<f64>::zeros((basis.ncols(), basis.ncols()));
     for j in 0..basis.ncols() {
         let diag_jj = basis
@@ -661,11 +537,6 @@ fn conditional_calibration_ridge_system(
             .max(f64::MIN_POSITIVE);
         penalty[[j, j]] = diag_jj;
     }
-    // First-stage (generated-regressor) normal matrix `M = AᵀWA + λR`, the same
-    // weighted-ridge system `gaussian_weighted_ridge` factorizes internally;
-    // rebuilt here so its inverse can form the closed-form coefficient sandwich
-    // `V₁` that the second-stage Murphy–Topel correction consumes. `p` is the
-    // marginal-index width (small), so this is a cheap dense `(p+1)²` form.
     let mut wa = basis.to_owned();
     for i in 0..wa.nrows() {
         let wi = weights[i];
@@ -712,13 +583,10 @@ pub(crate) fn fit_conditional_latent_calibration_if_needed(
         return Ok(None);
     }
 
-    // The conditional mean is tested on `z − z̄`, and the conditional variance
-    // on the residual of the conditional mean, `û² − Σwû²/Σw` with
-    // `û = z − m̂(C)`, as a Breusch-Pagan test is on OLS residuals. Testing
-    // `(z − z̄)²` instead has score expectation `Cov(a, (m(a) − m̄)²) +
-    // Cov(a, Var(z|a))`: a moving mean masks or fakes heteroskedasticity
-    // (gam#3335). The estimated mean's first-order effect on that score is
-    // propagated into its meat, so the χ² law holds under a curved mean too.
+    // The conditional variance is tested on the residual of the conditional mean, as a Breusch-Pagan
+    // test is. On `(z − z̄)²` the score has expectation `Cov(a, (m(a) − m̄)²) + Cov(a, Var(z|a))`: a
+    // moving mean would hide or feign a moving variance (gam#3335). The effect of the estimated mean
+    // is propagated into the score's meat, so the χ² law holds under a curved mean too.
     let evidence = estimated_latent_law::conditional_law_evidence(z, weights, Some(a_block))?;
     let mean_fires = ConditionalLawEvidence::fires(evidence.mean_p_value, evidence.alpha);
     let var_fires = ConditionalLawEvidence::fires(evidence.variance_p_value, evidence.alpha);
@@ -739,20 +607,14 @@ pub(crate) struct ConditionalMeanStage {
     pub(crate) residuals: Vec<f64>,
 }
 
-/// Fit the conditional mean over the full basis `[1 | a(C)]` via a weighted
-/// ridge (the ridge stabilizes a rank-deficient marginal-index span; it does
-/// not meaningfully shrink the few directions that trigger the gate). Shared
-/// by the Rao gates, whose variance tests run on this residual, and the fit.
+/// The weighted ridge regression of the score on `[1 | a(C)]`, for the fit and for the Rao gates, whose
+/// variance tests run on its residual.
 pub(crate) fn fit_conditional_mean_stage(
     z: &Array1<f64>,
     weights: &Array1<f64>,
     a_block: ArrayView2<'_, f64>,
 ) -> Result<ConditionalMeanStage, String> {
     let basis = build_intercept_basis(a_block);
-    // The ridge penalty and the dense `(p+1)²` normal matrix it factorizes,
-    // whose inverse propagates the mean stage into the Rao gates and the
-    // Murphy–Topel `V₁` -- the one system the first-stage row influence
-    // (gam#3452) rebuilds too.
     let (penalty, normal) = conditional_calibration_ridge_system(basis.view(), weights.view());
     let z_col = z.view().insert_axis(ndarray::Axis(1));
     let (coeffs_mat, fitted) = gam_linalg::utils::gaussian_weighted_ridge(
@@ -775,11 +637,9 @@ pub(crate) fn fit_conditional_mean_stage(
     })
 }
 
-/// Fit the conditional location-scale calibration at a given structure, with no
-/// gate: the mean `m(a)` always, and the variance `v(a)` when `fit_variance`.
-/// [`fit_conditional_latent_calibration_if_needed`] fits it at the structure its
-/// Rao gate chose; the moving-law certificate refits every fold at the full-data
-/// fit's structure (gam#2926). Inputs that admit no fit are refused.
+/// Fits the calibration at a given structure: the mean `m(a)` always, the variance `v(a)` when
+/// `fit_variance`. [`fit_conditional_latent_calibration_if_needed`] takes the structure of its Rao
+/// gate; the moving-law certificate refits every fold at the structure of the full fit (gam#2926).
 pub(crate) fn fit_conditional_latent_calibration(
     z: &Array1<f64>,
     weights: &Array1<f64>,

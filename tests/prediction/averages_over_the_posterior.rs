@@ -17,17 +17,21 @@ use gam_inference::predict::{
     predict_survival_surfaces, predict_table,
 };
 use gam_math::probability::{normal_cdf, normal_pdf, standard_normal_quantile};
+use gam_solve::model_types::{CovarianceRoots, PosteriorCenter};
 use ndarray::{Array1, Array2, ArrayView1, Axis, s};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
 /// The model with three times the uncertainty, within which no curve is a line. The smoothing
-/// parameters add as much variance again.
+/// parameters add as much variance again. Its posterior is the normal law of `mirrored_draws`:
+/// around the coefficients, and with these covariances, not with the roots of the fit's own.
 fn less_certain(formula: &str, data: &EncodedDataset, config: &FitConfig) -> FittedModel {
     let mut model = saved(formula, data, config);
     let fit = model.fit_result.as_mut().expect("a saved fit");
     let covariance = fit.covariance_conditional.as_ref().expect("a covariance") * 9.0;
     fit.covariance_corrected = Some(&covariance * 2.0);
     fit.covariance_conditional = Some(covariance);
+    fit.artifacts.covariance_roots = CovarianceRoots::default();
+    fit.artifacts.posterior_center = PosteriorCenter::AtCoefficients;
     model
 }
 

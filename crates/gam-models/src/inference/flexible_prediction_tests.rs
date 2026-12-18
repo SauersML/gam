@@ -2,11 +2,10 @@
 //! `E[Φ(η(Z))] = Φ(q)`, and the gradient is the derivative of the index.
 
 use crate::bms::{DeviationRuntime, EmpiricalZGrid, LatentMeasureKind};
-use crate::inference::model::SavedLatentZNormalization;
 use crate::inference::predict_io::{BernoulliMarginalSlopePredictor, PredictInput};
 use crate::probability::normal_logcdf;
+use crate::test_support::rigid_predictor;
 use gam_linalg::matrix::DesignMatrix;
-use gam_problem::types::{InverseLink, StandardLink};
 use ndarray::{Array1, Array2, array};
 
 /// A deviation on simple knots one apart, enough of them for its degree. The coefficients keep
@@ -44,19 +43,11 @@ fn predictors(degree: usize) -> Vec<(String, BernoulliMarginalSlopePredictor)> {
                 beta_slope: array![0.05, 0.1],
                 beta_score_warp: beta_warp,
                 beta_link_dev: beta_link,
-                base_link: InverseLink::Standard(StandardLink::Probit),
-                z_column: "z".to_string(),
-                latent_z_normalization: SavedLatentZNormalization { mean: 0.0, sd: 1.0 },
                 latent_measure: measure.clone(),
-                baseline_marginal: 0.0,
-                baseline_slope: 0.0,
                 score_warp_runtime: warp,
                 link_deviation_runtime: link,
                 gaussian_frailty_sd: Some(0.6),
-                latent_z_conditional_calibration: None,
-                prepared_law: Default::default(),
-                residual_repair: None,
-                beta_residual: None,
+                ..rigid_predictor(0.0, 0.0)
             };
             all.push((format!("{blocks}, {law} law, degree {degree}"), predictor));
         }

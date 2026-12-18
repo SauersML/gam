@@ -4,7 +4,7 @@
 use crate::common::spectrum;
 use faer::Side;
 use gam::basis::{
-    BasisBuildResult, BasisMetadata, CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder,
+    BasisBuildResult, CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder,
     DuchonOperatorPenaltySpec, MaternLengthScale, OneDimensionalBoundary, PenaltySource,
     SpatialIdentifiability, build_duchon_basis,
 };
@@ -37,7 +37,7 @@ fn cubic(centers: usize, d: usize) -> DuchonBasisSpec {
     }
 }
 
-fn build(data: &Array2<f64>, spec: &DuchonBasisSpec) -> BasisBuildResult {
+fn build(data: &Array2<f64>, spec: &DuchonBasisSpec) -> BasisBuildResult<DuchonBasisSpec> {
     build_duchon_basis(data.view(), spec).expect("a Duchon basis")
 }
 
@@ -60,9 +60,7 @@ fn a_duchon_design_has_one_column_for_each_center() {
             assert_eq!(penalty.matrix.dim(), (k, k), "{:?}", penalty.info.source);
         }
         // The last columns are the monomials about the mean of the centers.
-        let BasisMetadata::Duchon { centers, .. } = &built.metadata else {
-            panic!("the metadata are {:?}", built.metadata);
-        };
+        let centers = built.spec.center_strategy.centers().expect("the centers");
         let polynomials = design.slice(s![.., k - monomials..]);
         assert!(polynomials.column(0).iter().all(|v| (v - 1.0).abs() < 1e-12));
         for (j, column) in polynomials.columns().into_iter().skip(1).take(d).enumerate() {

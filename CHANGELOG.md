@@ -1,5 +1,13 @@
 ## Unreleased
 
+- **Smooths that end as straight lines are found in fewer steps.** Where the data want a smoothing parameter to
+  be infinite, the search went out by a factor of e per step, up to eight steps in a row, each a fit of the
+  model. Once nothing else is left to gain it now goes to the end in one step. A
+  yes/no model with three smooths and 50,000 rows takes 7 such fits instead of 15, with the same result.
+- **Rust: a built smooth is described by the spec that builds it again.** `BasisBuildResult::spec` and
+  `SmoothTerm::basis` have the knots, centers, scales and chart that the build found, in the types a model is
+  specified and saved in. The enum `BasisMetadata` is gone. `SmoothTerm::placed_chart()` is the chart of the fitted
+  coefficients.
 - **A marginal slope that learns its frailty can be saved and predicts.** With `frailty_kind="gaussian-shift"` and
   no `frailty_sd=`, where the data can tell the two apart, the fit found the standard deviation and then ended
   with "requires a fixed GaussianShift sigma". The model now keeps the one that the fit found.
