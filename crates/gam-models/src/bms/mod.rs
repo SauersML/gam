@@ -2758,7 +2758,7 @@ pub(crate) fn fit_conditional_latent_calibration(
     if z.iter().any(|v| !v.is_finite()) || a_block.iter().any(|v| !v.is_finite()) {
         return Err("conditional latent calibration needs a finite score and span".to_string());
     }
-    let (z_mean, global_var) = weighted_mean_and_variance(z.view(), weights.view(), total_weight);
+    let (_, global_var) = weighted_mean_and_variance(z.view(), weights.view(), total_weight);
     if !(global_var.is_finite() && global_var > 0.0) {
         return Err(format!(
             "conditional latent calibration needs a score with positive variance, got {global_var}"
