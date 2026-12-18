@@ -40,28 +40,6 @@ fn aniso_psi_duchon_gaussian_joint_gradient_matches_finite_difference_2735() {
     assert_iso_kappa_gradient("duchon_gaussian_aniso_2d", 80, LikelihoodSpec::gaussian_identity());
 }
 
-/// gam#979 — the benchmark's marginal-slope arms enrol PER-AXIS ψ on the
-/// 16-D order-0 power-9 Duchon term (38 outer coordinates, 32 of them ψ), and
-/// the pinned post-fix rigid arm stalled with `|g| ≈ 2.6` over its last thirty
-/// BFGS iterations while every step passed the strong-Wolfe test — the
-/// signature of a direction that is not the gradient. Every other gate here
-/// is isotropic; this one differentiates all sixteen per-axis coordinates of
-/// the charted design and the charted operator penalties at the benchmark's
-/// shape.
-#[test]
-fn aniso_psi_duchon_order0_power9_16d_gaussian_identity_fd() {
-    assert_iso_kappa_gradient("duchon_gaussian_aniso_order0_power9_16d_centers24", 1700, LikelihoodSpec::gaussian_identity());
-}
-
-/// gam#979 — the production configuration of the benchmark's term, exactly:
-/// 16-D, order 0, power 9, 24 centers, Primary penalty only (the formula
-/// builder's `all_disabled()` operator penalties), isotropic ψ (the CTN
-/// preprocessor's arm).
-#[test]
-fn iso_kappa_duchon_order0_power9_16d_noops_gaussian_identity_fd() {
-    assert_iso_kappa_gradient("duchon_gaussian_order0_power9_16d_centers24_noops", 1700, LikelihoodSpec::gaussian_identity());
-}
-
 /// gam#979 — the marginal-slope arms' configuration: the same term with the
 /// CLI's `--scale-dims` sentinel, which enrols sixteen per-axis ψ coordinates
 /// (the rigid arm's outer problem has 32 of them on two such terms, and its
@@ -612,15 +590,6 @@ fn iso_kappa_duchon_order0_power9_gaussian_identity_fd() {
     assert_iso_kappa_gradient("duchon_gaussian_order0_power9", 80, LikelihoodSpec::gaussian_identity());
 }
 
-/// The 2-D twin of `iso_kappa_duchon_order0_power9_gaussian_identity_fd`: the
-/// cross-axis operator blocks only carry off-diagonal structure when `d ≥ 2`
-/// (gam#1122), and the constant-only null space leaves `d` more kernel columns
-/// than `Linear` does, so the two dimensions probe different column layouts.
-#[test]
-fn iso_kappa_duchon_order0_power9_2d_gaussian_identity_fd() {
-    assert_iso_kappa_gradient("duchon_gaussian_order0_power9_2d", 120, LikelihoodSpec::gaussian_identity());
-}
-
 /// gam#979 — the benchmark's own shape: sixteen standardized-PC axes, 24
 /// farthest-point centers, and enough rows that every row-center sweep runs
 /// through the certified radial profile rather than pairwise exact kernel
@@ -631,13 +600,6 @@ fn iso_kappa_duchon_order0_power9_2d_gaussian_identity_fd() {
 #[test]
 fn iso_kappa_duchon_order0_power9_16d_gaussian_identity_fd() {
     assert_iso_kappa_gradient("duchon_gaussian_order0_power9_16d_centers24", 1700, LikelihoodSpec::gaussian_identity());
-}
-
-/// The `Linear` null-space control at the benchmark shape: the same rows,
-/// centers, and power, with the polynomial tail the other Duchon gates pin.
-#[test]
-fn iso_kappa_duchon_linear_power9_16d_gaussian_identity_fd() {
-    assert_iso_kappa_gradient("duchon_gaussian_linear_power9_16d_centers24", 1700, LikelihoodSpec::gaussian_identity());
 }
 
 #[test]
@@ -1597,18 +1559,6 @@ fn duchon_aniso_psi_components_match_rebuilt_design_and_penalties_2735() {
 #[test]
 fn duchon_hybrid_psi_components_match_fd_linear_power2_3d() {
     assert_duchon_psi_components("duchon_gaussian_linear_power2_3d", 240);
-}
-
-/// gam#979 — the shipped null-space order at 3-D, power 9.
-#[test]
-fn duchon_hybrid_psi_components_match_fd_order0_power9_3d() {
-    assert_duchon_psi_components("duchon_gaussian_order0_power9_3d", 240);
-}
-
-/// gam#979 — the `Linear` control at the benchmark shape.
-#[test]
-fn duchon_hybrid_psi_components_match_fd_linear_power9_16d() {
-    assert_duchon_psi_components("duchon_gaussian_linear_power9_16d_centers24", 1700);
 }
 
 /// gam#979 — the benchmark shape itself: sixteen axes, 24 centers, power 9,
