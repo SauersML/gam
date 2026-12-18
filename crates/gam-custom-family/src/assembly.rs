@@ -485,7 +485,7 @@ pub(crate) fn assemble_block_local_s_psi_psi(
 /// Inequality rows of one block, or those that read several: how many, and over which joint
 /// coefficients.
 struct ConedBlock {
-    /// `None` for the rows that read several blocks, which don't move with ψ.
+    /// `None` for the rows that read several blocks.
     block: Option<usize>,
     rows: usize,
     columns: std::ops::Range<usize>,
@@ -548,14 +548,15 @@ impl<F> CustomFamilyConeRowMotion<F> {
     /// The rates of all blocks, stacked. `None` when no block moves.
     fn assemble(
         &self,
-        rate: impl Fn(usize) -> Result<Option<ConstraintSet>, String>,
+        of_block: impl Fn(usize) -> Result<Option<ConstraintSet>, String>,
+        joint: impl Fn() -> Result<Option<LinearInequalityConstraints>, String>,
     ) -> Result<Option<gam_solve::constrained_posterior::ConeRowMotion>, String> {
         let rates = self
             .blocks
             .iter()
-            .map(|coned| {
-                let moved = coned.block.map_or(Ok(None), &rate)?;
-                moved.map(|set| set.to_dense()).transpose()
+            .map(|coned| match coned.block {
+                Some(block) => of_block(block)?.map(|set| set.to_dense()).transpose(),
+                None => joint(),
             })
             .collect::<Result<Vec<_>, String>>()?;
         if rates.iter().all(Option::is_none) {
@@ -574,15 +575,17 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static>
         &self,
         psi_index: usize,
     ) -> Result<Option<gam_solve::constrained_posterior::ConeRowMotion>, String> {
-        self.assemble(|block| {
-            self.family.block_linear_constraint_psi_derivative(
-                &self.states,
-                &self.specs,
-                &self.hyper_layout,
-                block,
-                psi_index,
-            )
-        })
+        let (states, specs, layout) = (&self.states, &self.specs, &self.hyper_layout);
+        self.assemble(
+            |block| {
+                self.family
+                    .block_linear_constraint_psi_derivative(states, specs, layout, block, psi_index)
+            },
+            || {
+                self.family
+                    .joint_linear_constraints_psi_derivative(states, specs, layout, psi_index)
+            },
+        )
     }
 
     fn second(
@@ -590,16 +593,28 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static>
         psi_index_e: usize,
         psi_index_f: usize,
     ) -> Result<Option<gam_solve::constrained_posterior::ConeRowMotion>, String> {
-        self.assemble(|block| {
-            self.family.block_linear_constraint_psi_second_derivative(
-                &self.states,
-                &self.specs,
-                &self.hyper_layout,
-                block,
-                psi_index_e,
-                psi_index_f,
-            )
-        })
+        let (states, specs, layout) = (&self.states, &self.specs, &self.hyper_layout);
+        self.assemble(
+            |block| {
+                self.family.block_linear_constraint_psi_second_derivative(
+                    states,
+                    specs,
+                    layout,
+                    block,
+                    psi_index_e,
+                    psi_index_f,
+                )
+            },
+            || {
+                self.family.joint_linear_constraints_psi_second_derivative(
+                    states,
+                    specs,
+                    layout,
+                    psi_index_e,
+                    psi_index_f,
+                )
+            },
+        )
     }
 }
 
