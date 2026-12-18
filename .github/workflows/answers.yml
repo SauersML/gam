@@ -34,12 +34,20 @@ jobs:
       - uses: SauersML/gam/.github/actions/warm-target@main
         with:
           kinds: test
+      - name: A user for the questions, without sudo and without a view of the token
+        run: |
+          sudo useradd --create-home question
+          sudo chmod o-rwx "$HOME"/*
+          sudo chmod o+x "$HOME" "$HOME/work" "$RUNNER_TEMP/.." "$RUNNER_TEMP"
+          sudo chown -R question "$GITHUB_WORKSPACE" "$HOME/.cargo" "$HOME/.rustup"
+          cp .github/scripts/answer.py "$RUNNER_TEMP/"
       - name: Answer
         env:
           TOKEN: ${{ github.token }}
+          QUESTIONS_AS: question
+          CARGO_HOME: /home/runner/.cargo
+          RUSTUP_HOME: /home/runner/.rustup
           # This runner builds again and again, so it keeps what each crate's last build learned.
           CARGO_INCREMENTAL: "1"
-        run: |
-          cp .github/scripts/answer.py "$RUNNER_TEMP/"
-          # The token goes in on standard input: no process that answers a question has it.
-          exec env -u TOKEN python3 -u "$RUNNER_TEMP/answer.py" <<< "$TOKEN"
+        # The token goes in on standard input and is in nobody's environment.
+        run: exec env -u TOKEN python3 -u "$RUNNER_TEMP/answer.py" <<< "$TOKEN"

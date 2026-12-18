@@ -8,8 +8,10 @@ question left in $OUT. While a question is being answered, its answer says "star
 another one. Refs outside refs/heads and refs/tags start no workflow and no clone fetches them. Whoever asked
 deletes the answer once it is read; what nobody fetched goes after two days.
 
-Each question finds exactly its commit's files, and compiles only what differs from the last one's. It runs
-without the token, which comes in on standard input and goes only to the git that talks to refs/ask. In a question, `tests ARGS` is
+Each question finds exactly its commit's files, and compiles only what differs from the last one's. It runs as
+the user QUESTIONS_AS, who may not use sudo and can't look into this process: the token, which comes in on
+standard input, stays with the git that talks to refs/ask. Two rules on top: a question installs nothing from
+outside Cargo.lock, and no file that is published gets built here; both belong to other workflows. In a question, `tests ARGS` is
 `cargo test --locked ARGS` with the tests' own lines in the log and everything in $OUT; it fails if no test ran.
 The runner is given back after 20 minutes without a question, before five hours are over, or when its disk is nearly full.
 """
@@ -21,11 +23,14 @@ ORIGIN = os.environ.get("ORIGIN") or f"{os.environ['GITHUB_SERVER_URL']}/{os.env
 TEMP = os.environ["RUNNER_TEMP"]
 MAIL = TEMP + "/mail.git"  # questions and answers have a repository of their own here
 TOKEN = sys.stdin.readline().strip()
+AS = os.environ.get("QUESTIONS_AS", "")
+KEPT = ("PATH", "LANG", "CI", "CARGO_HOME", "RUSTUP_HOME", "RUSTFLAGS", "CARGO_INCREMENTAL")  # all a question gets to see
 AS_BOT = {"GIT_AUTHOR_NAME": "answers", "GIT_AUTHOR_EMAIL": "answers@users.noreply.github.com"}
 AS_BOT |= {k.replace("AUTHOR", "COMMITTER"): v for k, v in AS_BOT.items()}
 if TOKEN:
     AS_BOT |= {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "url.https://x-access-token:%s@github.com/.insteadOf" % TOKEN,
                "GIT_CONFIG_VALUE_0": "https://github.com/"}
+REMOVE = "import os, shutil, sys; p = sys.argv[1]; shutil.rmtree(p) if os.path.isdir(p) and not os.path.islink(p) else os.unlink(p)"
 PRELUDE = r"""tests() {
   local all code; all=$(mktemp "$OUT/tests-XXXXXX")
   cargo test --locked "$@" 2>&1 | tee "$all" |
@@ -37,6 +42,12 @@ PRELUDE = r"""tests() {
   return "$code"
 }
 """
+
+
+def asker(*args, **env):
+    """The command that runs ARGS as the user questions run as, with a small environment."""
+    env = {k: os.environ[k] for k in KEPT if k in os.environ} | env
+    return [*(["sudo", "-n", "-H", "-u", AS] if AS else []), "env", *(f"{k}={v}" for k, v in env.items()), *args]
 
 
 def mail(*args, **more):
@@ -86,16 +97,20 @@ def sweep():
         if when.isdigit() and time.time() - int(when) > 2 * 86400: mail("push", "-q", f"--force-with-lease={ref}:{oid}", ORIGIN, ":" + ref)
 
 
+def own(folder, user):
+    """Hands a folder to the user questions run as, or back."""
+    if AS: subprocess.run(["sudo", "-n", "chown", "-R", user or str(os.getuid()), folder], check=True)
+
+
 def checkout(sha):
-    here = lambda *args: subprocess.run(["git", *args], capture_output=True, text=True)
+    here = lambda *args: subprocess.run(asker("git", *args), capture_output=True, text=True)
     if here("cat-file", "-e", sha + "^{commit}").returncode:
         p = here("fetch", "-q", "--depth=1", ORIGIN, sha)
         if p.returncode: return p.stderr
     p = here("checkout", "-q", "--force", "--detach", sha)
     if p.returncode: return p.stderr
     for left in here("ls-files", "-z", "--others", "--directory").stdout.split("\0"):  # what the last question left, but not its build
-        if left.endswith("/") and left != "target/" and not os.path.islink(left[:-1]): shutil.rmtree(left)
-        elif left and left != "target/": os.unlink(left.rstrip("/"))
+        if left and left != "target/": subprocess.run(asker("python3", "-I", "-c", REMOVE, left.rstrip("/")))
 
 
 def answer(name, oid, old):
@@ -106,30 +121,31 @@ def answer(name, oid, old):
     if mail("push", "-q", f"--force-with-lease=refs/ask/answers/{name}:{old}", ORIGIN, f"{claim}:refs/ask/answers/{name}").returncode: return  # another runner was faster
     began = time.time(); print(f"== {name} at {sha}, waited {facts['waited']} s", flush=True)
     folder = state(name, state="answered", **facts); out = TEMP + "/out"; tmp = TEMP + "/tmp"
-    for d in (out, tmp): shutil.rmtree(d, ignore_errors=True); os.makedirs(d)
+    for d in (out, tmp): shutil.rmtree(d, ignore_errors=True); os.makedirs(d); own(d, AS)
     trouble = checkout(sha) if re.fullmatch("[0-9a-f]{40}", sha) else "not a full commit number"
     with open(folder + "/log", "w") as log:
         if trouble: log.write(f"the commit can't be checked out: {trouble}"); code = 128
         else:
             with open(TEMP + "/question.sh", "w") as f: f.write(part("question.sh"))
             with open(TEMP + "/prelude.sh", "w") as f: f.write(PRELUDE)
-            env = os.environ | {"OUT": out, "TMPDIR": tmp, "ASK": name, "BASH_ENV": TEMP + "/prelude.sh"}
-            p = subprocess.Popen(["bash", TEMP + "/question.sh"], stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env, start_new_session=True)
+            p = subprocess.Popen(asker("bash", TEMP + "/question.sh", OUT=out, TMPDIR=tmp, ASK=name, BASH_ENV=TEMP + "/prelude.sh"),
+                                 stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
             try: code = p.wait(60 * minutes)
             except subprocess.TimeoutExpired: code = "cut off"
-            for s, wait in ((signal.SIGTERM, 10), (signal.SIGKILL, 0)):  # also what it left running
-                try: os.killpg(p.pid, s)
-                except ProcessLookupError: break
-                try: p.wait(wait)
-                except subprocess.TimeoutExpired: pass
-                time.sleep(min(wait, 1))
+            for s in ("TERM", "KILL"):  # also what it left running
+                if AS: subprocess.run(["sudo", "-n", "pkill", "-" + s, "-u", AS])
+                else:
+                    try: os.killpg(p.pid, getattr(signal, "SIG" + s))
+                    except (ProcessLookupError, PermissionError): pass  # nothing is left
+                time.sleep(1 if code != "cut off" or s == "KILL" else 10)
             p.wait()
+    for d in (out, tmp): own(d, "")
     text = open(folder + "/log", errors="replace").read()
     if len(text) > 4e6: text = text[:1_000_000] + "\n[... cut ...]\n" + text[-3_000_000:]; open(folder + "/log", "w").write(text)
     size = sum(os.path.getsize(os.path.join(d, x)) for d, _, names in os.walk(out) for x in names)
     if size < 50e6: shutil.copytree(out, folder + "/out", symlinks=True)
     s = json.load(open(folder + "/state.json"))
-    first = lambda *args: subprocess.run(args, capture_output=True, text=True).stdout.strip()
+    first = lambda *args: subprocess.run(asker(*args), capture_output=True, text=True).stdout.strip()
     s |= {"compiler": first("rustc", "--version"), "machine": f"{os.cpu_count()} x " + first("sed", "-n", "s/^model name.*: //p;T;q", "/proc/cpuinfo"), "exit": code, "seconds": round(time.time() - began), "built": re.findall(r"Finished .* in ([\dmhs. ]+)", text), "out": size, "free": shutil.disk_usage(".").free}
     with open(folder + "/state.json", "w") as f: json.dump(s, f)
     print(text[-20000:]); print(f"== {name}: {code}, {s['seconds']} s, built in {s['built']}, {s['free'] / 1e9:.1f} GB free", flush=True)
