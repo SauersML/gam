@@ -55,6 +55,7 @@ fn a_forward_step_interpolates_no_node_factor_2964() {
         let mark = FactorMark { count, log_exposure: Some(exposure.ln()), base, loadings: vec![loading] };
         let density = SplitDensity {
             grid: Arc::clone(&from),
+            envelope: from.envelope(),
             smooth: (0..from.size()).map(|i| (gaussian(*from.coordinate(i, 0), 0.0, 1.0) / mass).ln()).collect(),
             factor: LogFactor { marks: vec![mark], constant: 0.0 },
         };

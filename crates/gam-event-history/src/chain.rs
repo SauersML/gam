@@ -664,6 +664,11 @@ impl<S: JetField> Grid<S> {
             .collect()
     }
 
+    /// The grid's own Gaussian.
+    pub fn envelope(&self) -> Envelope<S> {
+        Envelope { centre: self.centre.clone(), factor: self.factor.clone() }
+    }
+
     /// One rule per axis, for [`Self::states`].
     pub fn rules(&self) -> Vec<&[f64]> {
         vec![self.nodes.as_slice(); self.dimension()]
@@ -972,8 +977,8 @@ fn inner_rules<'a, S: JetField>(gh: &'a GaussHermite, factor: &[S], axes: usize)
 /// The Gaussian transition across one gap, from a filtered density on its grid `from`
 /// to the grid `to`, evaluated a batch of target points at a time.
 ///
-/// `z' | z ~ N(Φz, Q)`. Write the filtered density against the envelope
-/// `e = N(μ, F Fᵀ)` of `from` as `α(z) = e(z) r(z)`. The product of the kernel and
+/// `z' | z ~ N(Φz, Q)`. Write the filtered density against its [`Envelope`]
+/// `e = N(μ, F Fᵀ)` as `α(z) = e(z) r(z)`. The product of the kernel and
 /// the envelope is `N(z'; Φμ, T) p(z | z')` with `T = Φ F Fᵀ Φ + Q`, so
 ///
 /// ```text
@@ -1056,7 +1061,8 @@ impl<S: Jet> KernelRows<S> {
 /// and an end pair among them may point upwards as steeply.
 ///
 /// The kernel interpolates `ln r = ln h + ln(γ/e)`, and along axis `c` `ln(γ/e)` is a
-/// quadratic with coefficient `κ = 1 − Σ_k F_{kc}²` in the standardised coordinate. In terms
+/// quadratic with coefficient `κ = Σ_k (E⁻¹F)_{kc}² − Σ_k F_{kc}²` in the standardised
+/// coordinate, with `F` the grid's factor and `E` the envelope's. In terms
 /// of `ln r` the line through a pair is therefore the parabola
 /// `line(x) + κ (x − x_i)(x − x_{i+1})`. A concave function restricted to a line is
 /// concave, so the bounds hold at every stage of an axis-by-axis interpolation.
@@ -1423,15 +1429,30 @@ impl<'a, S: JetField> GivenReadings<'a, S> {
 #[derive(Clone, Debug)]
 pub(crate) struct SplitDensity<S> {
     pub grid: Arc<Grid<S>>,
+    /// The Gaussian next to `α`, which the kernel divides out. A grid placed by the whole
+    /// history is narrower than the density filtered so far, so this isn't always the grid's.
+    pub envelope: Envelope<S>,
     /// `s` at the points of `grid`.
     pub smooth: Vec<S>,
     pub factor: LogFactor<S>,
 }
 
+/// The Gaussian `N(μ, F Fᵀ)`, with `F` atoms by axes and triangular as a grid's factor is.
+#[derive(Clone, Debug)]
+pub(crate) struct Envelope<S> {
+    pub centre: Vec<S>,
+    pub factor: Vec<S>,
+}
+
 impl<S: JetField> SplitDensity<S> {
     /// `ln α` carried whole by its grid values, with no explicit factor.
     pub fn whole(grid: &Arc<Grid<S>>, log_alpha: &[S]) -> Self {
-        Self { grid: Arc::clone(grid), smooth: log_alpha.to_vec(), factor: LogFactor::zero(&log_alpha[0]) }
+        Self {
+            grid: Arc::clone(grid),
+            envelope: grid.envelope(),
+            smooth: log_alpha.to_vec(),
+            factor: LogFactor::zero(&log_alpha[0]),
+        }
     }
 }
 
@@ -1442,41 +1463,59 @@ impl<'a, S: Jet> ForwardKernel<'a, S> {
         to: &Grid<S>,
         transitions: &[AtomTransition<S>],
     ) -> Self {
-        let from = &density.grid;
+        let (from, envelope) = (&density.grid, &density.envelope);
         let axes = from.dimension();
         let zero = density.smooth[0].constant_like(0.0);
+        // `ln N(offset; 0, R Rᵀ)`, from `R` and its inverse.
+        let log_gauss = |root: &[S], inverse: &[S], offset: &[S]| {
+            let peak = from.atoms.iter().enumerate().fold(zero.clone(), |peak, (c, &k)| {
+                add_real(&peak.sub(&ln(&root[k * axes + c])), -LOG_SQRT_TWO_PI)
+            });
+            product(inverse, offset, axes).iter().fold(peak, |sum, r| sum.sub(&square(r).scale(0.5)))
+        };
+        let whitening = inverse_factor(&envelope.factor, &from.atoms);
         // ln r_i = s_i − ln e(z_i).
-        let log_ratio = density.smooth.iter().zip(from.log_envelope()).map(|(s, e)| s.sub(&e)).collect();
-        let curvature = (0..axes)
-            .map(|c| {
-                let spread = (0..axes).fold(zero.clone(), |sum, k| sum.add(&square(&from.factor[k * axes + c])));
-                add_real(&spread.neg(), 1.0)
+        let log_ratio = density
+            .smooth
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let offset: Vec<S> = (0..axes).map(|k| from.coordinate(i, k).sub(&envelope.centre[k])).collect();
+                s.sub(&log_gauss(&envelope.factor, &whitening, &offset))
             })
             .collect();
-        let SourceGivenTarget { gain, factor: given } = SourceGivenTarget::new(&from.factor, &from.atoms, transitions);
-        let state_factor = product(&from.factor, &given, axes);
-        let covariance = product(&from.factor, &transposed(&from.factor, axes), axes);
+        let across = product(&whitening, &from.factor, axes);
+        let curvature = (0..axes)
+            .map(|c| {
+                let bend = |root: &[S]| (0..axes).fold(zero.clone(), |sum, k| sum.add(&square(&root[k * axes + c])));
+                bend(&across).sub(&bend(&from.factor))
+            })
+            .collect();
+        let SourceGivenTarget { gain, factor: spread } =
+            SourceGivenTarget::new(&envelope.factor, &from.atoms, transitions);
+        let state_factor = product(&envelope.factor, &spread, axes);
+        // The envelope's whitened coordinates in the grid's, `y = origin + relative · w`.
+        let inward = inverse_factor(&from.factor, &from.atoms);
+        let apart: Vec<S> = envelope.centre.iter().zip(&from.centre).map(|(e, g)| e.sub(g)).collect();
+        let origin = product(&inward, &apart, axes);
+        let relative = product(&inward, &envelope.factor, axes);
+        let given = product(&relative, &spread, axes);
+        let covariance = product(&envelope.factor, &transposed(&envelope.factor, axes), axes);
         let root = covariance_factor(&predicted_covariance(&covariance, transitions), &from.atoms);
         let inverse = inverse_factor(&root, &from.atoms);
-        let peak = from.atoms.iter().enumerate().fold(zero.clone(), |peak, (c, &k)| {
-            add_real(&peak.sub(&ln(&root[k * axes + c])), -LOG_SQRT_TWO_PI)
-        });
         let targets = (0..to.size())
             .map(|j| {
                 let offset: Vec<S> = (0..axes)
-                    .map(|k| to.coordinate(j, k).sub(&transitions[k].phi.mul(&from.centre[k])))
+                    .map(|k| to.coordinate(j, k).sub(&transitions[k].phi.mul(&envelope.centre[k])))
                     .collect();
                 let whitened = product(&gain, &offset, axes);
-                let residual = product(&inverse, &offset, axes);
+                let moved = |start: &[S], factor: &[S]| -> Vec<S> {
+                    start.iter().zip(product(factor, &whitened, axes)).map(|(a, step)| a.add(&step)).collect()
+                };
                 Target {
-                    state: from
-                        .centre
-                        .iter()
-                        .zip(product(&from.factor, &whitened, axes))
-                        .map(|(centre, step)| centre.add(&step))
-                        .collect(),
-                    standardised: whitened.iter().map(|y| y.scale(FRAC_1_SQRT_2)).collect(),
-                    log_gauss: residual.iter().fold(peak.clone(), |sum, r| sum.sub(&square(r).scale(0.5))),
+                    state: moved(&envelope.centre, &envelope.factor),
+                    standardised: moved(&origin, &relative).iter().map(|y| y.scale(FRAC_1_SQRT_2)).collect(),
+                    log_gauss: log_gauss(&root, &inverse, &offset),
                 }
             })
             .collect();

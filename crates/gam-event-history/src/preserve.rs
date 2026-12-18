@@ -274,7 +274,7 @@ fn kill<S: JetField>(
             );
         }
         masses.push(state.log_normaliser.add(&eta0[0].constant_like(likelihood.shift)));
-        densities.push(conditioned_density(Arc::clone(grid), log_density.clone(), &likelihood,
+        densities.push(conditioned_density(Arc::clone(grid), grid.envelope(), log_density.clone(), &likelihood,
             &state.log_normaliser));
         out.push((Arc::clone(grid), state.log_alpha));
     }

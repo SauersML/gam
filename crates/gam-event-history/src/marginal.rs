@@ -50,7 +50,7 @@
 //! derivative of the computed value (see [`super::family`]).
 
 use super::chain::{
-    AtomTransition, BackwardKernel, FactorMark, ForwardKernel, GaussHermite, Grid, LogFactor, Readings,
+    AtomTransition, BackwardKernel, Envelope, FactorMark, ForwardKernel, GaussHermite, Grid, LogFactor, Readings,
     SplitDensity, axis_order, log_standard_prior, log_sum_exp, log_sums_exp, predicted_covariance, stands_still,
 };
 use super::cohort::{EventHistoryError, SubjectNodes};
@@ -643,16 +643,17 @@ fn normalised_factor<S: JetField>(likelihood: &NodeLikelihood<S>, log_normaliser
 
 /// The split of a density conditioned on a node, `ln α = s + (ell − shift − ln c)`, with `s`
 /// the smooth part on `grid` and the counting marks' term kept as the function it is. A
-/// reading joins `s`: the grid already follows it, so against that grid's Gaussian `s`
+/// reading joins `s`: the `envelope` already follows it, so against that Gaussian `s`
 /// stays as smooth as it was.
 pub(crate) fn conditioned_density<S: JetField>(
     grid: Arc<Grid<S>>,
+    envelope: Envelope<S>,
     smooth: Vec<S>,
     likelihood: &NodeLikelihood<S>,
     log_normaliser: &S,
 ) -> SplitDensity<S> {
     let factor = normalised_factor(likelihood, log_normaliser);
-    SplitDensity { smooth: with_readings(&grid, smooth, likelihood), grid, factor }
+    SplitDensity { smooth: with_readings(&grid, smooth, likelihood), grid, envelope, factor }
 }
 
 /// `smooth` on `grid` plus the node's readings there.
@@ -752,7 +753,8 @@ fn filtered_node<S: JetField>(
     let likelihood = node_terms(&grid, derivatives);
     let state = condition(&grid, &log_predicted, &likelihood.ell, likelihood.shift, label)?;
     let smooth = if Arc::ptr_eq(&grid, &handed_on) { log_predicted.clone() } else { predicted(&handed_on) };
-    let density = conditioned_density(handed_on, smooth, &likelihood, &state.log_normaliser);
+    let envelope = handed_on.envelope();
+    let density = conditioned_density(handed_on, envelope, smooth, &likelihood, &state.log_normaliser);
     Ok(FilteredNode {
         grid,
         transitions: transitions.to_vec(),
@@ -878,7 +880,7 @@ fn filter_history<S: Jet>(
         return crate::static_state::filter(inputs, initial, compensated, derivatives, visit);
     }
     let mut previous: Option<Arc<FilteredNode<S>>> = None;
-    for (n, grid) in whole_history_grids(inputs, initial, compensated)?.into_iter().enumerate() {
+    for (n, (grid, envelope)) in whole_history_grids(inputs, initial, compensated)?.into_iter().enumerate() {
         let (transitions, log_predicted) = match previous.as_deref().or(initial) {
             None => (Vec::new(), log_standard_prior(&grid, &inputs.eta0[0])),
             Some(from) => {
@@ -891,8 +893,8 @@ fn filter_history<S: Jet>(
         };
         let likelihood = inputs.node_likelihood(&grid, n, compensated, derivatives);
         let state = normalise(&grid, &log_predicted, &likelihood.ell, likelihood.shift, &format!("node {n}"))?;
-        let density =
-            conditioned_density(Arc::clone(&grid), log_predicted.clone(), &likelihood, &state.log_normaliser);
+        let smooth = log_predicted.clone();
+        let density = conditioned_density(Arc::clone(&grid), envelope, smooth, &likelihood, &state.log_normaliser);
         let node = Arc::new(FilteredNode {
             grid,
             transitions,
