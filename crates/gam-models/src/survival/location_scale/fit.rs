@@ -543,10 +543,9 @@ pub(crate) fn fit_survival_location_scale_terms(
         )?;
         (rho_lower, rho_upper, prepared.time_parameterization())
     };
-    let joint_setup = build_survival_two_block_exact_joint_setup(
+    let joint_setup = build_location_scale_exact_joint_setup(
         data.view(),
-        &spec.thresholdspec,
-        &spec.log_sigmaspec,
+        &[&spec.thresholdspec, &spec.log_sigmaspec],
         rho0,
         rho_lower,
         rho_upper,
