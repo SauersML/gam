@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **A Duchon smooth no longer shrinks its own plane.** Its bending penalty also charged the slopes of the plane,
+  with 1.5e-8 of the curvature's size. That is nothing in most fits. Where the smoothing is very strong, as for
+  data that lie on a plane, it pulled the plane towards a constant. The criterion left it out and its slope in the
+  length scale did not, so the search for a length scale could go the wrong way there. The slopes keep the
+  penalty of their own.
 - **Rust: a built smooth is described by the spec that builds it again.** `BasisBuildResult::spec` and
   `SmoothTerm::basis` have the knots, centers, scales and chart that the build found, in the types a model is
   specified and saved in. The enum `BasisMetadata` is gone. `SmoothTerm::placed_chart()` is the chart of the fitted
