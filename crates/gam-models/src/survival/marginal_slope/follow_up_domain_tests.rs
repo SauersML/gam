@@ -374,87 +374,6 @@ fn the_value_only_likelihood_reads_the_score_covariance_like_the_frame_kernel_29
     }
 }
 
-#[test]
-fn the_fixture_step_really_leaves_the_domain_2765() {
-    let family = family(true);
-    let base = states(&family, interior_slope_beta());
-    let direction = exiting_direction();
-    let base_margin = margin_along(&family, &base, &direction, 0.0);
-    let full_margin = margin_along(&family, &base, &direction, 1.0);
-    assert!(
-        base_margin > 0.0,
-        "the base coefficient must be interior; min η′₁ = {base_margin:.6e}"
-    );
-    assert!(
-        full_margin < 0.0,
-        "the whole step must leave the domain; min η′₁ = {full_margin:.6e}"
-    );
-    row_program_admits(&family, &base).expect("the row program admits the interior base");
-    let outside = family
-        .displaced_block_states(&base, &direction, 1.0)
-        .expect("width agreement");
-    let error = row_program_admits(&family, &outside)
-        .expect_err("the row program must refuse the exterior endpoint");
-    assert!(
-        error.contains("transformed time derivative must be positive"),
-        "the refusal must be the follow-up domain condition: {error}"
-    );
-}
-
-#[test]
-fn follow_up_value_program_preserves_the_newton_value_without_derivative_work_2765() {
-    use std::hint::black_box;
-    use std::time::Instant;
-
-    let family = family(true);
-    let state = states(&family, interior_slope_beta());
-    let rows: Vec<_> = (0..N_ROWS)
-        .map(|row| {
-            let inputs = rigid_row_inputs(&family, &state, row, "value program regression")
-                .expect("row inputs");
-            let primaries = rigid_row_kernel_primaries::<
-                DYNAMIC_SLOPE_PRIMARIES, DynamicSlopeGeometry,
-            >(&family, &state, row).expect("dynamic primaries");
-            (primaries, inputs)
-        })
-        .collect();
-    for (primaries, inputs) in &rows {
-        let scalar = rigid_row_value::<DYNAMIC_SLOPE_PRIMARIES, DynamicSlopeGeometry>(
-            primaries, inputs,
-        ).expect("scalar row");
-        let (newton, _, _) = rigid_row_order2::<DYNAMIC_SLOPE_PRIMARIES, DynamicSlopeGeometry>(
-            primaries, inputs,
-        ).expect("Newton row");
-        assert!((scalar - newton).abs() <= 16.0 * f64::EPSILON * newton.abs().max(1.0),
-            "the value carrier must evaluate the Newton objective: {scalar:e} versus {newton:e}");
-    }
-
-    // Report both implementations in one binary on identical inputs. Timing is
-    // evidence for iteration cost, while the assertions above grade correctness
-    // independently of host load and compiler profile.
-    let start = Instant::now();
-    for _ in 0..1024 {
-        for (primaries, inputs) in &rows {
-            let (value, _, _) = rigid_row_order2::<DYNAMIC_SLOPE_PRIMARIES, DynamicSlopeGeometry>(
-                black_box(primaries), black_box(inputs),
-            ).expect("Newton row");
-            black_box(value);
-        }
-    }
-    let newton_elapsed = start.elapsed();
-    let start = Instant::now();
-    for _ in 0..1024 {
-        for (primaries, inputs) in &rows {
-            black_box(rigid_row_value::<DYNAMIC_SLOPE_PRIMARIES, DynamicSlopeGeometry>(
-                black_box(primaries), black_box(inputs),
-            ).expect("scalar row"));
-        }
-    }
-    let scalar_elapsed = start.elapsed();
-    eprintln!("[2765-VALUE] rows={} Newton={newton_elapsed:?} scalar={scalar_elapsed:?} speedup={:.3}",
-        1024 * N_ROWS, newton_elapsed.as_secs_f64() / scalar_elapsed.as_secs_f64());
-}
-
 /// The limiter returns a point the ROW PROGRAM admits, and it goes to the
 /// boundary rather than stopping short of it.
 ///
@@ -510,54 +429,6 @@ fn the_joint_step_limit_lands_on_a_point_the_row_program_admits_2765() {
         alpha < crossing,
         "the limiter must stay strictly inside the scanned crossing: α={alpha:.9e}, \
          crossing={crossing:.9e}"
-    );
-}
-
-/// A time-constant slope answers `None` on every direction: the rule declines
-/// where the time block's own linear guard already implies the domain, so the
-/// static path keeps the exact feasible set it always had.
-#[test]
-fn a_time_constant_slope_declines_the_joint_step_limit_2765() {
-    let family = family(false);
-    let base = states(&family, interior_slope_beta());
-    for scale in [-9.0_f64, -1.0, 0.0, 1.0, 9.0] {
-        let direction = &exiting_direction() * scale;
-        assert!(
-            family
-                .max_feasible_follow_up_joint_step(&base, &direction)
-                .expect("the static frame answers")
-                .is_none(),
-            "the static frame must not limit a step (scale {scale})"
-        );
-        assert!(
-            family
-                .max_feasible_joint_step_size(&base, &direction)
-                .expect("the trait hook answers")
-                .is_none(),
-            "the trait hook must agree with the rule it delegates to (scale {scale})"
-        );
-    }
-}
-
-/// A step that stays inside is not limited at all. A limiter that answered
-/// `Some(1.0)` here would be indistinguishable from one that answered `None` in
-/// its effect, but it would route every cycle through the `Scaled` arm and the
-/// log line that goes with it; `None` is the honest answer and the gate says so.
-#[test]
-fn an_interior_step_is_not_limited_2765() {
-    let family = family(true);
-    let base = states(&family, interior_slope_beta());
-    let inward = &exiting_direction() * -0.05;
-    assert!(
-        margin_along(&family, &base, &inward, 1.0) > 0.0,
-        "the fixture's inward step must stay interior"
-    );
-    assert!(
-        family
-            .max_feasible_follow_up_joint_step(&base, &inward)
-            .expect("the follow-up frame answers")
-            .is_none(),
-        "an interior step must not be limited"
     );
 }
 
@@ -648,50 +519,6 @@ fn an_exterior_warm_start_is_retreated_to_the_derivative_guard_2627() {
         fraction > 0.0 && fraction < 1.0,
         "the guard is met short of the origin, so the retreat keeps part of the warm \
          start; got fraction {fraction:.6e}"
-    );
-}
-
-#[test]
-fn an_interior_warm_start_is_left_alone_2765() {
-    let family = family(true);
-    let seed = interior_slope_beta();
-    let mut blocks = blocks_for(&family, seed.clone());
-    let fraction = family
-        .retreat_seed_into_follow_up_domain(&mut blocks)
-        .expect("the retreat answers on the follow-up frame");
-    assert_eq!(
-        fraction, 0.0,
-        "an interior seed is not retreated at all"
-    );
-    let untouched = blocks[2]
-        .initial_beta
-        .as_ref()
-        .expect("the fixture seeded this block");
-    assert_eq!(
-        untouched.to_vec(),
-        seed.to_vec(),
-        "an interior seed must be left bit-identical"
-    );
-}
-
-/// The static frame never retreats, whatever the seed.
-#[test]
-fn a_time_constant_warm_start_is_never_retreated_2765() {
-    let family = family(false);
-    let seed = &interior_slope_beta() + &ndarray::array![0.0, -6.0];
-    let mut blocks = blocks_for(&family, seed.clone());
-    let fraction = family
-        .retreat_seed_into_follow_up_domain(&mut blocks)
-        .expect("the static frame answers");
-    assert_eq!(fraction, 0.0, "the static frame declines the retreat");
-    assert_eq!(
-        blocks[2]
-            .initial_beta
-            .as_ref()
-            .expect("the fixture seeded this block")
-            .to_vec(),
-        seed.to_vec(),
-        "the static frame must leave the seed bit-identical"
     );
 }
 

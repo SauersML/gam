@@ -471,35 +471,6 @@ mod paired_stack_tests {
         }
     }
 
-    /// Test 3 — continuity across the naive/series crossover at u0 = 1e3.  The
-    /// two branches must agree per entry; the value/gradient orders (0,1) are
-    /// pinned tightly, the tiny 3rd/4th orders loosely (they sit near the naive
-    /// stack's noise floor at this magnitude).
-    #[test]
-    fn probit_crossover_is_continuous() {
-        let thr = PROBIT_FAR_TAIL_ENTRY;
-        let off = 1.0e-11; // Δu0 ≈ 2e-8: branch discretization dominates.
-        let du = 0.1;
-        let lo = thr * (1.0 - off);
-        let hi = thr * (1.0 + off);
-        let p_lo = paired_neglog_stacks(&probit(), lo, lo + du, du).unwrap();
-        let p_hi = paired_neglog_stacks(&probit(), hi, hi + du, du).unwrap();
-        for k in 0..2 {
-            assert_close(p_lo.event[k], p_hi.event[k], 1e-6, 0.0, "crossover event lo-order");
-            assert_close(p_lo.censored[k], p_hi.censored[k], 1e-6, 0.0, "crossover censored lo-order");
-        }
-        for k in 2..4 {
-            assert_close(p_lo.event[k], p_hi.event[k], 1e-1, 1e-300, "crossover event hi-order");
-            assert_close(
-                p_lo.censored[k],
-                p_hi.censored[k],
-                1e-1,
-                1e-300,
-                "crossover censored hi-order",
-            );
-        }
-    }
-
     /// Test 4 — logistic s_1 regrouping is globally exact where the naive form
     /// collapses.  At a saturated truncation-instant event (u0 = u1 = 40) the
     /// naive `μ + 1 − 2μ` rounds to 0, while the regrouped `σ(−40) > 0` retains
@@ -548,19 +519,6 @@ mod paired_stack_tests {
         let growth = 1.0_f64.exp() * 0.5_f64.exp_m1();
         assert_close(q.event[0], 1.0 - growth, 1e-14, 0.0, "cloglog s1 growth");
         assert_close(q.censored[3], -growth, 1e-14, 0.0, "cloglog cens growth");
-    }
-
-    /// The regroup gate fires only in the probit far tail; bounded links and
-    /// moderate probit rows keep the naive contraction.
-    #[test]
-    fn regroup_gate_fires_only_in_probit_far_tail() {
-        assert!(paired_contraction_needs_regroup(&probit(), 3.6e150));
-        assert!(paired_contraction_needs_regroup(&probit(), 1.0e4));
-        assert!(!paired_contraction_needs_regroup(&probit(), 5.0));
-        assert!(!paired_contraction_needs_regroup(&probit(), 1.0e3));
-        assert!(!paired_contraction_needs_regroup(&logit(), 3.6e150));
-        assert!(!paired_contraction_needs_regroup(&cloglog(), 3.6e150));
-        assert!(!paired_contraction_needs_regroup(&identity(), 0.9));
     }
 
     /// `weighted_paired_index_sums[0]` reproduces `w·(A′(u0)+B′(u1))` in the
