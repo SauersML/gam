@@ -268,6 +268,15 @@ impl<'a> BmsFlexRowKernelInputs<'a> {
                 reason: "bms_flex_row inputs: r must be > 0".to_string(),
             });
         }
+        // The kernel does not read `s_f`: the host has baked it into the cell coefficients.
+        if !self.s_f.is_finite() || self.s_f <= 0.0 {
+            return Err(GpuError::DriverCallFailed {
+                reason: format!(
+                    "bms_flex_row inputs: s_f must be positive and finite, got {}",
+                    self.s_f
+                ),
+            });
+        }
         let decomposed_r = 2_usize
             .checked_add(self.p_h)
             .and_then(|value| value.checked_add(self.p_w))
@@ -728,16 +737,6 @@ pub(crate) fn generated_row_kernel_source() -> &'static str {
     })
 }
 
-// Force `s_f` to be considered used at the Rust level even though Stage 2 of
-// the kernel doesn't consume it on-device (the host has already baked the
-// probit frailty scale into the per-cell cubic coefficients). The dispatcher
-// validates that the host-baked cubic coefficients came from a finite,
-// positive frailty scale; reading it here also avoids a `let _` silencer.
-#[inline]
-pub(crate) fn s_f_diagnostic_finite(inputs: &BmsFlexRowKernelInputs<'_>) -> bool {
-    inputs.s_f.is_finite() && inputs.s_f > 0.0
-}
-
 #[cfg(target_os = "linux")]
 pub(crate) struct RowKernelBackend {
     pub(crate) stream: Arc<CudaStream>,
@@ -793,18 +792,23 @@ pub(crate) fn launch_bms_flex_row_kernel(
     inputs: BmsFlexRowKernelInputs<'_>,
 ) -> Result<BmsFlexRowKernelOutputs, GpuError> {
     inputs.validate()?;
-    if !s_f_diagnostic_finite(&inputs) {
-        return Err(GpuError::DriverCallFailed {
-            reason: format!(
-                "bms_flex_row inputs: s_f must be positive and finite, got {}",
-                inputs.s_f
-            ),
-        });
-    }
 
     #[cfg(target_os = "linux")]
     {
-        launch_linux(inputs)
+        let rows = run_row_kernel(&inputs)?;
+        let stream = &RowKernelBackend::probe()?.stream;
+        let download = |buffer: &CudaSlice<f64>, label: &str| {
+            stream
+                .clone_dtoh(buffer)
+                .map_err(|err| GpuError::DriverCallFailed {
+                    reason: format!("bms_flex_row download {label}: {err}"),
+                })
+        };
+        Ok(BmsFlexRowKernelOutputs {
+            neglog: download(&rows.neglog, "neglog")?,
+            grad: download(&rows.grad, "grad")?,
+            hess: download(&rows.hess, "hess")?,
+        })
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -814,10 +818,18 @@ pub(crate) fn launch_bms_flex_row_kernel(
     }
 }
 
+/// The row kernel's results, still on the device.
 #[cfg(target_os = "linux")]
-pub(crate) fn launch_linux(
-    inputs: BmsFlexRowKernelInputs<'_>,
-) -> Result<BmsFlexRowKernelOutputs, GpuError> {
+struct RowKernelBuffers {
+    neglog: CudaSlice<f64>,
+    grad: CudaSlice<f64>,
+    hess: CudaSlice<f64>,
+}
+
+/// Uploads validated inputs, runs the row kernel and keeps its results on the device. The uploads and the
+/// scratch are freed on return.
+#[cfg(target_os = "linux")]
+fn run_row_kernel(inputs: &BmsFlexRowKernelInputs<'_>) -> Result<RowKernelBuffers, GpuError> {
     let backend = RowKernelBackend::probe()?;
     let stream = &backend.stream;
 
@@ -1004,23 +1016,11 @@ pub(crate) fn launch_linux(
         });
     }
 
-    let neglog = stream
-        .clone_dtoh(&d_neglog)
-        .map_err(|err| GpuError::DriverCallFailed {
-            reason: format!("bms_flex_row download neglog: {err}"),
-        })?;
-    let grad = stream
-        .clone_dtoh(&d_grad)
-        .map_err(|err| GpuError::DriverCallFailed {
-            reason: format!("bms_flex_row download grad: {err}"),
-        })?;
-    let hess = stream
-        .clone_dtoh(&d_hess)
-        .map_err(|err| GpuError::DriverCallFailed {
-            reason: format!("bms_flex_row download hess: {err}"),
-        })?;
-
-    Ok(BmsFlexRowKernelOutputs { neglog, grad, hess })
+    Ok(RowKernelBuffers {
+        neglog: d_neglog,
+        grad: d_grad,
+        hess: d_hess,
+    })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1789,14 +1789,6 @@ pub(crate) fn launch_bms_flex_row_kernel_device_resident(
     primary: BmsFlexPrimaryLayout,
 ) -> Result<DeviceResidentRowHess, GpuError> {
     inputs.validate()?;
-    if !s_f_diagnostic_finite(&inputs) {
-        return Err(GpuError::DriverCallFailed {
-            reason: format!(
-                "bms_flex_row device-resident: s_f must be positive and finite, got {}",
-                inputs.s_f
-            ),
-        });
-    }
     let n = inputs.n_rows;
     let r = inputs.r;
     let nr = checked_shape_len("bms_flex_row device-resident [n,r]", &[n, r])?;
@@ -1830,228 +1822,19 @@ pub(crate) fn launch_bms_flex_row_kernel_device_resident(
         });
     }
 
-    // Ensure the row kernel backend is compiled & loaded (this also compiles
-    // the HVP backend on first use so the caller surfaces failures here).
-    let backend = RowKernelBackend::probe()?;
+    // A failing compile of the kernels that read these rows surfaces before the rows are computed.
     HvpKernelBackend::probe()?;
-    let stream = backend.stream.clone();
-
-    let upload_f64 = |slice: &[f64], label: &str| {
+    let rows = run_row_kernel(&inputs)?;
+    let stream = &RowKernelBackend::probe()?.stream;
+    let upload = |design: &[f64], label: &str| {
         stream
-            .clone_htod(slice)
+            .clone_htod(design)
             .map_err(|err| GpuError::DriverCallFailed {
                 reason: format!("bms_flex_row device-resident upload {label}: {err}"),
             })
     };
-    let upload_u32 = |slice: &[u32], label: &str| {
-        stream
-            .clone_htod(slice)
-            .map_err(|err| GpuError::DriverCallFailed {
-                reason: format!("bms_flex_row device-resident upload {label}: {err}"),
-            })
-    };
-
-    let d_q = upload_f64(inputs.q, "q")?;
-    let d_b = upload_f64(inputs.b, "b")?;
-    let d_mu1 = upload_f64(inputs.mu_1, "mu_1")?;
-    let d_mu2 = upload_f64(inputs.mu_2, "mu_2")?;
-    let d_zobs = upload_f64(inputs.z_obs, "z_obs")?;
-    let d_y = upload_f64(inputs.y, "y")?;
-    let d_w = upload_f64(inputs.w, "w")?;
-    let d_offsets = upload_u32(inputs.cell_offsets, "cell_offsets")?;
-    let d_c0 = upload_f64(inputs.cell_c0, "cell_c0")?;
-    let d_c1 = upload_f64(inputs.cell_c1, "cell_c1")?;
-    let d_c2 = upload_f64(inputs.cell_c2, "cell_c2")?;
-    let d_c3 = upload_f64(inputs.cell_c3, "cell_c3")?;
-    let d_a = upload_f64(inputs.cell_a, "cell_a")?;
-    let d_aa = upload_f64(inputs.cell_aa, "cell_aa")?;
-    let d_r = upload_f64(inputs.cell_r, "cell_r")?;
-    let d_ar = upload_f64(inputs.cell_ar, "cell_ar")?;
-    let d_sbb = upload_f64(inputs.cell_sbb, "cell_sbb")?;
-    let d_sbh = upload_f64(inputs.cell_sbh, "cell_sbh")?;
-    let d_sbw = upload_f64(inputs.cell_sbw, "cell_sbw")?;
-    // Phase-4: optionally consume device-resident moments (no host upload).
-    let owned_host_moments: CudaSlice<f64>;
-    let d_moments_ref: &CudaSlice<f64> = match &inputs.cell_moments {
-        CellMomentsSource::Host(slice) => {
-            owned_host_moments = upload_f64(slice, "cell_moments")?;
-            &owned_host_moments
-        }
-        CellMomentsSource::Device(d) => *d,
-    };
-    let d_chi = upload_f64(inputs.chi_obs, "chi_obs")?;
-    let d_xi = upload_f64(inputs.xi_obs, "xi_obs")?;
-    let d_rho = upload_f64(inputs.rho_u, "rho_u")?;
-    let d_tau = upload_f64(inputs.tau_u, "tau_u")?;
-    let d_ruv = upload_f64(inputs.r_uv, "r_uv")?;
-    let d_e_obs = upload_f64(inputs.e_obs, "e_obs")?;
-    let d_crossing = upload_f64(inputs.crossing, "crossing")?;
-
-    let d_marginal = upload_f64(marginal_design_row_major, "marginal_design")?;
-    let d_slope = upload_f64(slope_design_row_major, "slope_design")?;
-
-    let mut d_neglog = stream
-        .alloc_zeros::<f64>(n)
-        .map_err(|err| GpuError::DriverCallFailed {
-            reason: format!("bms_flex_row device-resident alloc neglog: {err}"),
-        })?;
-    let mut d_grad = stream
-        .alloc_zeros::<f64>(nr)
-        .map_err(|err| GpuError::DriverCallFailed {
-            reason: format!("bms_flex_row device-resident alloc grad: {err}"),
-        })?;
-    let mut d_hess = stream
-        .alloc_zeros::<f64>(nrr)
-        .map_err(|err| GpuError::DriverCallFailed {
-            reason: format!("bms_flex_row device-resident alloc hess: {err}"),
-        })?;
-    let mut d_f_au = stream
-        .alloc_zeros::<f64>(nr)
-        .map_err(|err| GpuError::DriverCallFailed {
-            reason: format!("bms_flex_row device-resident alloc F_au scratch: {err}"),
-        })?;
-    let mut d_status = stream
-        .alloc_zeros::<u32>(n)
-        .map_err(|err| GpuError::DriverCallFailed {
-            reason: format!("bms_flex_row device-resident alloc status: {err}"),
-        })?;
-
-    let func = backend
-        .module
-        .load_function("bms_flex_row_kernel")
-        .map_err(|err| GpuError::DriverCallFailed {
-            reason: format!("bms_flex_row device-resident load_function: {err}"),
-        })?;
-
-    let n_u32 = u32::try_from(n).map_err(|_| GpuError::DriverCallFailed {
-        reason: format!("bms_flex_row device-resident: n_rows={n} exceeds CUDA grid range"),
-    })?;
-    let cfg = LaunchConfig {
-        grid_dim: (n_u32, 1, 1),
-        block_dim: (ROW_KERNEL_THREADS, 1, 1),
-        shared_mem_bytes: 0,
-    };
-    let n_i32 = i32::try_from(n).map_err(|_| GpuError::DriverCallFailed {
-        reason: format!("bms_flex_row device-resident: n_rows={n} exceeds i32 range"),
-    })?;
-    let r_i32 = i32::try_from(r).map_err(|_| GpuError::DriverCallFailed {
-        reason: format!("bms_flex_row device-resident: r={r} exceeds i32 range"),
-    })?;
-    let p_h_i32 = i32::try_from(inputs.p_h).map_err(|_| GpuError::DriverCallFailed {
-        reason: format!(
-            "bms_flex_row device-resident: p_h={} exceeds i32 range",
-            inputs.p_h
-        ),
-    })?;
-    let p_w_i32 = i32::try_from(inputs.p_w).map_err(|_| GpuError::DriverCallFailed {
-        reason: format!(
-            "bms_flex_row device-resident: p_w={} exceeds i32 range",
-            inputs.p_w
-        ),
-    })?;
-    let s_f_val = inputs.s_f;
-
-    let mut builder = stream.launch_builder(&func);
-    builder
-        .arg(&n_i32)
-        .arg(&r_i32)
-        .arg(&p_h_i32)
-        .arg(&p_w_i32)
-        .arg(&s_f_val)
-        .arg(&d_q)
-        .arg(&d_b)
-        .arg(&d_mu1)
-        .arg(&d_mu2)
-        .arg(&d_zobs)
-        .arg(&d_y)
-        .arg(&d_w)
-        .arg(&d_offsets)
-        .arg(&d_c0)
-        .arg(&d_c1)
-        .arg(&d_c2)
-        .arg(&d_c3)
-        .arg(&d_a)
-        .arg(&d_aa)
-        .arg(&d_r)
-        .arg(&d_ar)
-        .arg(&d_sbb)
-        .arg(&d_sbh)
-        .arg(&d_sbw)
-        .arg(d_moments_ref)
-        .arg(&d_chi)
-        .arg(&d_xi)
-        .arg(&d_rho)
-        .arg(&d_tau)
-        .arg(&d_ruv)
-        .arg(&d_e_obs)
-        .arg(&d_crossing)
-        .arg(&mut d_f_au)
-        .arg(&mut d_neglog)
-        .arg(&mut d_grad)
-        .arg(&mut d_hess)
-        .arg(&mut d_status);
-    // SAFETY: same shape contract as `launch_linux`: every kernel parameter is
-    // either a primitive scalar by-value, a const device pointer whose
-    // capacity was validated by `inputs.validate()`, or one of the three
-    // output buffers we just allocated with the expected element count.
-    unsafe { builder.launch(cfg) }.map_err(|err| GpuError::DriverCallFailed {
-        reason: format!("bms_flex_row device-resident launch: {err}"),
-    })?;
-    stream
-        .synchronize()
-        .map_err(|err| GpuError::DriverCallFailed {
-            reason: format!("bms_flex_row device-resident synchronize: {err}"),
-        })?;
-
-    let status = stream
-        .clone_dtoh(&d_status)
-        .map_err(|err| GpuError::DriverCallFailed {
-            reason: format!("bms_flex_row device-resident download status: {err}"),
-        })?;
-    if let Some((row, code)) = status
-        .iter()
-        .copied()
-        .enumerate()
-        .find(|(_, code)| *code != 0)
-    {
-        return Err(GpuError::DriverCallFailed {
-            reason: format!(
-                "bms_flex_row device-resident rejected non-finite row {row} with status {code}"
-            ),
-        });
-    }
-    drop(d_status);
-    drop(d_f_au);
-
-    // Drop the per-cell uploads; keep the canonical row value, gradient,
-    // Hessian, and both pullback designs in one device-resident authority.
-    drop(d_q);
-    drop(d_b);
-    drop(d_mu1);
-    drop(d_mu2);
-    drop(d_zobs);
-    drop(d_y);
-    drop(d_w);
-    drop(d_offsets);
-    drop(d_c0);
-    drop(d_c1);
-    drop(d_c2);
-    drop(d_c3);
-    drop(d_a);
-    drop(d_aa);
-    drop(d_r);
-    drop(d_ar);
-    drop(d_sbb);
-    drop(d_sbh);
-    drop(d_sbw);
-    // `owned_host_moments` (if any) and the borrowed `d_moments_ref` both
-    // go out of scope at the end of the function; the device-resident
-    // moments owned by the caller stay alive.
-    drop(d_chi);
-    drop(d_xi);
-    drop(d_rho);
-    drop(d_tau);
-    drop(d_ruv);
+    let d_marginal = upload(marginal_design_row_major, "marginal_design")?;
+    let d_slope = upload(slope_design_row_major, "slope_design")?;
 
     let resident_elements = n
         .checked_add(nr)
@@ -2072,9 +1855,9 @@ pub(crate) fn launch_bms_flex_row_kernel_device_resident(
         ),
     })?;
     Ok(DeviceResidentRowHess {
-        neglog: d_neglog,
-        grad: d_grad,
-        hess: d_hess,
+        neglog: rows.neglog,
+        grad: rows.grad,
+        hess: rows.hess,
         marginal_design: d_marginal,
         slope_design: d_slope,
         n,
