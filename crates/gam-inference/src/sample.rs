@@ -17,7 +17,7 @@ use rand::SeedableRng;
 
 use crate::draws::chain_stream_seed;
 use crate::glm_posterior::{
-    GlmFlatInputs, explicit_fit_hessian_for_whitening, sample_glm_posterior,
+    Cone, GlmFlatInputs, explicit_fit_hessian_for_whitening, sample_glm_posterior,
 };
 use crate::truncated_gaussian::{
     GaussianReference, LogDensity, sample_reflective_hmc, sample_truncated_gaussian_posterior,
@@ -145,8 +145,9 @@ fn saved_offset(
 ///   `N(mode, φ·H⁻¹)` posterior, where `mode`, `φ`, and `H` all come from the
 ///   training fit. Every other standard GLM runs Hamiltonian Monte Carlo on its
 ///   exact posterior, split around the saved mode and curvature, at the fitted
-///   smoothing parameters and dispersion ([`crate::glm_posterior`]). A
-///   link-wiggle fit draws its persisted cone-truncated posterior.
+///   smoothing parameters and dispersion ([`crate::glm_posterior`]), inside the
+///   constraints of the fit. A link-wiggle fit draws its persisted cone-truncated
+///   posterior.
 /// * `Survival`: a one-hazard Royston-Parmar or Weibull fit runs reflective HMC
 ///   on its exact posterior, inside the cone its time coefficients were fitted
 ///   on. Every other survival likelihood draws the Laplace posterior.
@@ -432,7 +433,8 @@ fn sample_standard(
                 .to_string(),
         );
     }
-    let is_normal = model.likelihood().is_gaussian_identity() && !has_bounded && cone.is_none();
+    let is_gaussian = model.likelihood().is_gaussian_identity();
+    let is_normal = is_gaussian && !has_bounded && cone.is_none();
     // Everything but the plain normal draws from the Gaussian working likelihood's own
     // posterior (its Hessian, or its log density). An expectile fit has no such likelihood:
     // its coefficient uncertainty is the published Newey–Powell sandwich, which only the
@@ -450,7 +452,8 @@ fn sample_standard(
     if is_normal {
         return sample_normal_approximation(model, cfg, "standard gaussian posterior");
     }
-    if cone.is_some() {
+    // Cut to its constraints, a Gaussian posterior is exact. That of a learned link is not.
+    if cone.is_some() && (is_gaussian || model.has_link_wiggle()) {
         return sample_truncated_approximation(&fit, cfg);
     }
 
@@ -488,8 +491,8 @@ fn sample_standard(
         return sample_standard_bounded(model, cfg, &bounded_columns);
     }
 
-    // Unconstrained non-Gaussian GLM: its exact posterior over the raw design, under
-    // the same prior weights the fit optimized (#2245 finding 16).
+    // Any other GLM: its exact posterior over the raw design, under the same prior weights
+    // the fit optimized (#2245 finding 16).
     let weights = saved_prior_weights(model, data, col_map)?;
     let dense_design_hmc = design
         .design
@@ -531,6 +534,17 @@ fn sample_standard(
     let offset_vec = design
         .compose_offset(base_offset.view(), "saved standard model sampling")
         .map_err(|error| error.to_string())?;
+    // A constrained fit reports the mean of its posterior. The chains start at its mode.
+    let mode = cone.map_or(&fit.beta, |cone| &cone.mode);
+    let cone = cone
+        .map(|cone| {
+            Ok::<_, String>(Cone {
+                constraints: &cone.constraints,
+                center: cone.unconstrained_center()?,
+            })
+        })
+        .transpose()?;
+    let constrained = cone.is_some();
     let mut result = sample_glm_posterior(
         likelihood,
         &GlmFlatInputs {
@@ -538,21 +552,25 @@ fn sample_standard(
             y: y.view(),
             weights: weights.view(),
             penalty_matrix: penalty.view(),
-            mode: fit.beta.view(),
+            mode: mode.view(),
             hessian: explicit_fit_hessian_for_whitening(&fit, p, "saved standard model")?.view(),
             likelihood_scale: fit.likelihood_scale,
             dispersion: resolved_fit_dispersion(&fit, "saved standard model")?,
             firth_bias_reduction: fit.artifacts.firth_bias_reduction,
             offset: Some(offset_vec.view()),
+            cone,
         },
         cfg,
     )
     .map_err(|e| format!("posterior sampling failed: {e}"))?;
-    recolor_to_smoothing_corrected_covariance(
-        &mut result,
-        fit.beta_covariance(),
-        fit.beta_covariance_corrected(),
-    )?;
+    // The correction is a linear map, which would carry draws across a constraint.
+    if !constrained {
+        recolor_to_smoothing_corrected_covariance(
+            &mut result,
+            fit.beta_covariance(),
+            fit.beta_covariance_corrected(),
+        )?;
+    }
     Ok(result)
 }
 
@@ -714,15 +732,13 @@ fn sample_standard_bounded(
     Ok(PosteriorSamples::independent(samples, InferenceCovarianceMode::Conditional))
 }
 
-/// Exact posterior draws for a standard GLM whose coefficients carry linear
-/// *inequality* constraints `A β ≥ b` — `nonnegative()` / `linear(min,max)` /
-/// `linear(min=, max=)` box bounds on a parametric term (#1507) and the
-/// monotone/convex/concave shape cone `γ_j ≥ 0` on a spline (#1509).
+/// Draws for a fit whose coefficients carry linear *inequality* constraints
+/// `A β ≥ b`: box bounds on a parametric term (#1507), the shape cone of a
+/// monotone or convex spline (#1509), a warped link or a transformation that has to rise.
 ///
 /// The posterior is the Laplace Gaussian `N(mode, φ·H⁻¹)` *truncated* to the
 /// feasible polytope. For a Gaussian-identity model this is the exact
-/// posterior; for a non-Gaussian GLM it is the constraint-respecting Laplace
-/// approximation — the same modelling choice the `bounded()` term makes. The
+/// posterior; for the others that come here it is an approximation. The
 /// draws are produced by exact reflective Hamiltonian Monte Carlo
 /// ([`crate::truncated_gaussian`]), so every draw is feasible and each draw's
 /// marginal law is exactly the truncated Gaussian. Successive draws are only

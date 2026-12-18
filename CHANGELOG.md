@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **`sample()` draws from the exact posterior of a GLM with constraints.** A model with a shape constraint
+  or a slope kept in a range by `min=` or `max=` drew from a normal distribution cut at the constraint,
+  unless it was Gaussian, where that is exact. All of them now draw from their own likelihood and
+  report `method == "hmc"`. With few events the difference is large: for two events in ten rows, the
+  old draws put the intercept half a standard deviation too high, with four fifths of its spread. A
+  `flexible(...)` link still draws from the normal approximation.
 - **Degrees of freedom of a joint fit no longer count what a bound holds.** A learned link has to rise,
   and where the data press against that bound the curvature across it can be small or negative. The
   total of a model with a learned link, a `noise_formula` or two flexible blocks still read that
