@@ -223,6 +223,59 @@ fn the_products_of_a_design_are_those_of_its_matrix() {
 }
 
 /// #4113: rounding below zero is zero, and `f64::max` would have made zero of `NaN` and `−∞` too.
+/// A stored row, a stored list of its nonzeros and a computed row, and every pair of them.
+#[test]
+fn one_row_adds_what_the_row_of_its_matrix_adds() {
+    let (n, p, row, alpha) = (30, 5, 17, -1.75);
+    let full = matrix(n, p, 1.0);
+    let holes = |step: usize| {
+        Array2::from_shape_fn((n, p), |(i, j)| if (i + step * j) % 3 == 0 { 0.0 } else { noise(i, j, 4.0) })
+    };
+    let (some, others, turn) = (holes(1), holes(2), matrix(p, p, 5.0));
+    let computed = ReparamOperator::new(DesignMatrix::Dense(dense(&full)), Arc::new(turn.clone()));
+    let designs = [
+        (DesignMatrix::Dense(dense(&full)), full.clone()),
+        (DesignMatrix::Sparse(sparse(&some)), some),
+        (DesignMatrix::Sparse(sparse(&others)), others),
+        (DesignMatrix::Dense(DenseDesignMatrix::from(Arc::new(computed))), full.dot(&turn)),
+    ];
+    let near = |got: Array2<f64>, want: Array2<f64>| {
+        assert_eq!(got.dim(), want.dim());
+        let furthest = (got - want).iter().fold(0.0_f64, |most, gap| most.max(gap.abs()));
+        assert!(furthest <= 32.0 * f64::EPSILON, "off by {furthest:e}");
+    };
+    let start = matrix(p, p, 6.0);
+    for (left, x) in &designs {
+        let x = x.row(row);
+        let first = start.row(0).to_owned();
+        near(array![[left.dot_row(row, &first)]], array![[x.dot(&first)]]);
+        let added = |add: &dyn Fn(&mut ndarray::ArrayViewMut1<'_, f64>) -> Result<(), String>| {
+            let mut sum = first.clone();
+            add(&mut sum.view_mut()).expect("a row of five");
+            column(sum)
+        };
+        near(added(&|out| left.axpy_row_into(row, alpha, out)), column(&first + &(&x * alpha)));
+        near(added(&|out| left.squared_axpy_row_into(row, alpha, out)), column(&first + &(&x * &x * alpha)));
+        let mut square = start.clone();
+        left.syr_row_into_view(row, alpha, square.view_mut()).expect("five by five");
+        let outer = |y: ndarray::ArrayView1<'_, f64>| {
+            Array2::from_shape_fn((p, p), |(i, j)| start[[i, j]] + alpha * x[i] * y[j])
+        };
+        near(square, outer(x));
+        for (right, y) in &designs {
+            let y = y.row(row);
+            near(
+                added(&|out| left.crossdiag_axpy_row_into(row, right, alpha, out)),
+                column(&first + &(&x * &y * alpha)),
+            );
+            let mut product = start.clone();
+            left.row_outer_into_view(row, right, alpha, product.view_mut()).expect("five by five");
+            near(product, outer(y));
+        }
+        assert!(left.syr_row_into_view(row, alpha, Array2::zeros((p, p + 1)).view_mut()).is_err());
+    }
+}
+
 #[test]
 fn a_variance_is_finite_and_not_negative() {
     let kept = certified_quadratic_form_diag("Test", array![1.5, -1e-18, 0.0, 7.25]).expect("finite");
