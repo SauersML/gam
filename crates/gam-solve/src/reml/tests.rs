@@ -379,7 +379,7 @@ fn a_value_along_a_moving_design_is_corrected_for_the_inner_residual_2305() {
     let state = build_logit_state(&y, &w, &x, &s0, &cfg);
     let rho = array![0.2];
     for (residual, off_the_mode) in
-        [(array![0.18, -0.11, 0.07], true), (Array1::zeros(3), false)]
+        [(array![0.18_f64, -0.11, 0.07], true), (Array1::zeros(3), false)]
     {
         let mut bundle = state
             .prepare_eval_bundlewithkey(&rho, None, BundleRows::Observed)
