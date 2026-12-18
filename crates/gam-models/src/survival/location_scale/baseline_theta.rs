@@ -51,19 +51,12 @@ fn prepend_column(design: &Array2<f64>, column: ArrayView1<'_, f64>) -> Array2<f
 impl SurvivalLocationScaleFamily {
     /// Number of free inverse-link shape parameters, the leading family-owned
     /// hyper axes (#2904). The baseline θ axes follow them.
-    pub(crate) fn link_param_axis_count(&self) -> Result<usize, String> {
-        use gam_solve::mixture_link::{InverseLinkKernel, LinkParamPartials};
-        Ok(
-            match self
-                .inverse_link
-                .param_partials(0.0)
-                .map_err(|e| format!("inverse-link param partials probe failed: {e}"))?
-            {
-                None => 0,
-                Some(LinkParamPartials::BetaLogistic(_)) => 2,
-                Some(LinkParamPartials::Mixture(partials)) => partials.djet_drho.len(),
-            },
-        )
+    pub(crate) fn link_param_axis_count(&self) -> usize {
+        match &self.inverse_link {
+            InverseLink::Standard(_) | InverseLink::LatentCLogLog(_) => 0,
+            InverseLink::BetaLogistic(_) => 2,
+            InverseLink::Mixture(state) => state.rho.len(),
+        }
     }
 
     /// The family and block states with baseline tangent `axis` prepended as
