@@ -163,7 +163,7 @@ fn model_variance_share_impl(
         .collect();
     Ok(gam_inference::predict::term_diagnostics::term_variance_shares(
         x.view(),
-        fit.beta.view(),
+        fit.posterior_mean(fit.published_covariance_mode())?.view(),
         &selected,
     )?)
 }

@@ -95,11 +95,7 @@ impl AffineDesign {
 fn fitted_covariances(fit: &gam_solve::estimate::UnifiedFitResult) -> AffineCovariances {
     use gam_solve::model_types::InferenceCovarianceMode::{Conditional, SmoothingCorrected};
 
-    let center = |mode| match fit.posterior_shift(mode) {
-        Ok(Some(shift)) => Some(&fit.beta + shift),
-        Ok(None) => Some(fit.beta.clone()),
-        Err(_) => None,
-    };
+    let center = |mode| fit.posterior_mean(mode).ok();
     let covariance = |mode, published: Option<&Array2<f64>>| match fit.posterior_root(mode) {
         Some(root) => Some(root.dot(&root.t())),
         None => published.cloned(),
@@ -311,10 +307,8 @@ mod tests {
             array![0.5, -0.25],
             AffineCoefficientFrame::Full,
             AffineCovariances {
-                center: None,
                 conditional: Some(Array2::eye(1)),
-                smoothing_corrected: None,
-                frequentist: None,
+                ..AffineCovariances::default()
             },
         )
         .expect_err("cross-frame covariance must fail")

@@ -36,13 +36,12 @@ class PartialEffect:
 
     The curve is on the linear-predictor scale and is the centred effect the fit
     estimated: the term's basis already carries its identifiability constraint.
-    The curves of all terms add up to ``linear_predictor_plugin`` of ``predict``.
-
     The bands are those of the posterior that ``predict`` averages over, with the
     covariance named by :attr:`covariance_source` (``"smoothing-corrected"``
-    whenever the fit carries it, otherwise ``"conditional"``). Their middle is
-    :attr:`fit`, except under a curved link: there the centre of the posterior
-    lies beside the fitted coefficients (``Model.design_matrix`` returns both).
+    whenever the fit carries it, otherwise ``"conditional"``), and the curve is its
+    mean. The curves of all terms add up to the predictor at
+    ``Model.design_matrix(...).posterior_center_smoothing_corrected``, not to the
+    ``linear_predictor_plugin`` of the coefficients at the best smoothing parameters.
 
     Attributes
     ----------
@@ -61,13 +60,13 @@ class PartialEffect:
     fit, se:
         The curve and its standard error, one entry per grid row.
     lower, upper:
-        Pointwise intervals at :attr:`level`: ``middle ∓ pointwise_critical · se``.
+        Pointwise intervals at :attr:`level`: ``fit ∓ pointwise_critical · se``.
         The critical value is the two-sided quantile of the fit's pivot law:
         Student-t on ``n - edf_total`` when the fit estimates its dispersion
         (Gaussian, Gamma, ...), standard normal when the scale is known.
     simultaneous_lower, simultaneous_upper:
         A band that covers the whole curve over the grid with probability
-        :attr:`level`: ``middle ∓ simultaneous_critical · se``. The critical value
+        :attr:`level`: ``fit ∓ simultaneous_critical · se``. The critical value
         is the ``level`` quantile of ``max |standardized curve error|`` over
         the grid (a multivariate-t supremum when the dispersion is estimated),
         calibrated from :attr:`simulations` posterior draws (seed :attr:`seed`);

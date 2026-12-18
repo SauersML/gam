@@ -987,7 +987,8 @@ class Model:
     ) -> dict[str, float] | float:
         """Term-wise variance decomposition ``cov(X_t β_t, X β) / var(X β)``.
 
-        Computed by the Rust core (``model_variance_share``) on the rows of
+        ``β`` is the posterior mean that ``partial_dependence`` draws. Computed by the
+        Rust core (``model_variance_share``) on the rows of
         ``data``; the intercept is excluded. Cross-covariances between terms
         are split symmetrically (the Shapley allocation for a sum of terms),
         so the shares of all non-intercept terms sum to exactly 1 — unlike a

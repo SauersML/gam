@@ -271,4 +271,8 @@ fn a_posterior_without_a_centre_refuses_every_average() {
     model.fit.artifacts.posterior_center = PosteriorCenter::NotFound("too few events".to_string());
     let error = predicted(&model).expect_err("no centre");
     assert!(error.to_string().contains("too few events"), "{error}");
+    // The coefficients of a term's curve, of a difference and of the report.
+    let mean = model.fit.posterior_mean(model.fit.published_covariance_mode());
+    let error = mean.expect_err("no centre");
+    assert!(error.to_string().contains("too few events"), "{error}");
 }

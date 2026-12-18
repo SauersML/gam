@@ -133,8 +133,7 @@ pub fn difference_smooth(
             .resolved_termspec
             .as_ref()
             .ok_or("difference_smooth needs a model with additive terms")?,
-        beta: fit.beta.view(),
-        center: posterior.center.view(),
+        beta: posterior.center.view(),
         covariance: covariance.view(),
         covariance_source: posterior.source,
         reference: IntervalReference::of_fit(fit)?,
@@ -219,7 +218,7 @@ pub fn partial_effect(
     let reference = IntervalReference::of_fit(fit)?;
     let posterior = PublishedPosterior::of(fit, &format!("partial effect of {term:?}"))?;
     let covariance = posterior.covariance_of(block.clone())?;
-    let mut bands = effect_bands(
+    let bands = effect_bands(
         posterior.center.slice(s![block.clone()]),
         covariance.view(),
         term_design.view(),
@@ -229,7 +228,6 @@ pub fn partial_effect(
     .map_err(|error| {
         FitFailure::from(WorkflowError::from(error)).context(format!("partial effect of {term:?}"))
     })?;
-    bands.fit = term_design.dot(&fit.beta.slice(s![block]));
     Ok(PartialEffect {
         term: term.to_string(),
         table,

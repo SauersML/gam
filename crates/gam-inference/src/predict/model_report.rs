@@ -537,6 +537,7 @@ fn add_smooths(
             status: status.to_string(),
         });
     }
+    let mean = fit.posterior_mean(fit.published_covariance_mode())?;
     let anchored = term_collection_has_nonzero_anchor(&spec);
     for (name, range) in design.column_layout().smooth_ranges {
         let term = spec.smooth_terms.iter().find(|term| term.name == name);
@@ -544,7 +545,7 @@ fn add_smooths(
             continue;
         };
         let mut coefficients = Array1::<f64>::zeros(design.design.ncols());
-        coefficients.slice_mut(s![range.clone()]).assign(&fit.beta.slice(s![range]));
+        coefficients.slice_mut(s![range.clone()]).assign(&mean.slice(s![range]));
         let mut effect = design.design.dot(&coefficients);
         if anchored {
             // The fixed parts of the anchored smooths are one sum in the design. The design of this

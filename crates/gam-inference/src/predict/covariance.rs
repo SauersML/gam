@@ -189,8 +189,8 @@ pub fn reported_covariance<'a>(
     ))
 }
 
-/// The normal law of a fit's coefficients behind every band whose covariance the caller does not
-/// name. Under a curved link neither moment is that of the mode.
+/// The normal law of a fit's coefficients behind every curve and band whose covariance the caller does
+/// not name.
 pub(crate) struct PublishedPosterior<'a> {
     pub center: Array1<f64>,
     pub source: InferenceCovarianceMode,
@@ -199,11 +199,8 @@ pub(crate) struct PublishedPosterior<'a> {
 
 impl<'a> PublishedPosterior<'a> {
     pub fn of(fit: &'a UnifiedFitResult, label: &str) -> Result<Self, EstimationError> {
-        let center = match fit.posterior_shift()? {
-            Some(shift) => &fit.beta + shift,
-            None => fit.beta.clone(),
-        };
         let source = fit.published_covariance_mode();
+        let center = fit.posterior_mean(source)?;
         let covariance = reported_covariance(fit, center.len(), source, label)?;
         Ok(Self { center, source, covariance })
     }
