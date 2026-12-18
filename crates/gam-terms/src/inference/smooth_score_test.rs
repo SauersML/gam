@@ -180,7 +180,7 @@
 
 use faer::Side;
 use gam_linalg::faer_ndarray::{FaerEigh, FaerSvd, strict_symmetric_eigh};
-use gam_linalg::matrix::DesignMatrix;
+use gam_linalg::matrix::{DesignMatrix, symmetrize};
 use ndarray::{Array1, Array2, ArrayView1};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -239,7 +239,7 @@ impl NeighbourSmooth {
     /// `H` and `G` on the columns.
     fn kept(&self, h: &Array2<f64>, g: &Array2<f64>) -> Result<Array2<f64>, SmoothScoreTestRefusal> {
         let spectrum = |matrix: &Array2<f64>| {
-            symmetrized(matrix)
+            symmetrize(matrix)
                 .eigh(Side::Lower)
                 .map_err(|_| SmoothScoreTestRefusal::InconsistentFit)
         };
@@ -662,7 +662,7 @@ pub fn smooth_score_test(
         let summed = trace
             + 2.0 * (&v_oj.mapv(f64::abs) * &reach).sum()
             + (&reach * &spread.mapv(f64::abs).dot(&reach)).sum();
-        (score, symmetrized(&cov), a, summed)
+        (score, symmetrize(&cov), a, summed)
     };
     // `C` is a covariance whenever `G` is; a likelihood curvature that is not (an
     // observed information away from a likelihood maximum) gives the score no
@@ -802,7 +802,7 @@ struct SpectralRange {
 
 impl SpectralRange {
     fn of(matrix: &Array2<f64>) -> Result<Self, SmoothScoreTestRefusal> {
-        let (evals, evecs) = symmetrized(matrix)
+        let (evals, evecs) = symmetrize(matrix)
             .eigh(faer::Side::Lower)
             .map_err(|_| SmoothScoreTestRefusal::InconsistentFit)?;
         let tolerance = crate::basis::spectral_tolerance(&evals);
@@ -957,10 +957,6 @@ pub fn equilibrated_pseudo_inverse(gram: &Array2<f64>) -> Option<PseudoInverse> 
             rank,
             indefinite: eigenvalues.iter().any(|&eigenvalue| eigenvalue < -noise),
         })
-}
-
-fn symmetrized(matrix: &Array2<f64>) -> Array2<f64> {
-    (matrix + &matrix.t()) * 0.5
 }
 
 fn select(matrix: &Array2<f64>, rows: &[usize], cols: &[usize]) -> Array2<f64> {

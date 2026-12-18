@@ -1,4 +1,3 @@
-use crate::cubic_cell_kernel as exact_kernel;
 use crate::custom_family::{
     BlockEffectiveJacobian, BlockWorkingSet, BlockwiseFitOptions,
     CustomFamily, CustomFamilyJointHyperModeSelection, CustomFamilyWarmStart, EvalMode,
@@ -1221,7 +1220,7 @@ impl EmpiricalZGrid {
     /// Construct a grid whose node/weight invariants (equal length ≥ 2, finite
     /// ascending nodes, finite positive weights, weights summing to 1 within
     /// `empirical_weight_sum_band`) are enforced up-front. Sorted order is part of the input contract
-    /// so hot denested-cell kernels can consume contiguous buckets without a
+    /// so row kernels can walk its cells in order without a
     /// constructor-side reorder or allocation. Prefer this over building the
     /// struct literally; every code path that goes through `new` satisfies the
     /// same contract that `validate_empirical_z_grid` checks on read.

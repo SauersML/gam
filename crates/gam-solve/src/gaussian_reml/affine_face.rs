@@ -237,9 +237,8 @@ impl AffineFaceReml {
             },
             Some(init_rho),
             (lower, upper),
-            None,
         )?;
-        self.at(selected.rho)
+        self.at(selected)
     }
 }
 

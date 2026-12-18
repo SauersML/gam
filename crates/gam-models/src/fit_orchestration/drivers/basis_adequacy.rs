@@ -406,11 +406,23 @@ fn term_enrichment(
     // The budget bounds the whole alternative, so the curves share it.
     let width = enrichment_width(realized_width, rows.len(), fitted_rows)
         .ok_or(BasisAdequacyProvenance::EnrichmentBudgetBelowRealizedWidth)?;
+    finer_columns(data, &features, rows, &curves, width)
+}
+
+/// Radial bases over the covariates `features` for each of `curves`, with `width` centers
+/// together.
+fn finer_columns(
+    data: ArrayView2<'_, f64>,
+    features: &[usize],
+    rows: &[usize],
+    curves: &[Vec<(usize, f64)>],
+    width: usize,
+) -> Result<Array2<f64>, BasisAdequacyProvenance> {
     let mut missing = BasisAdequacyProvenance::DegenerateCovariates;
     let mut blocks = Vec::new();
-    for curve in &curves {
+    for curve in curves {
         let own: Vec<usize> = curve.iter().map(|&(row, _)| rows[row]).collect();
-        let Some(covariates) = standardized_covariates(data, &features, &own) else {
+        let Some(covariates) = standardized_covariates(data, features, &own) else {
             continue;
         };
         missing = BasisAdequacyProvenance::EnrichmentBuildFailed;
@@ -533,8 +545,7 @@ fn model_at_fit(
 ///
 /// The report asks for any structure at all, with an alternative of at most
 /// [`ENRICHMENT_WIDTH_MAX`] directions, so it has no answer for a wider smooth. This asks about
-/// the refinement at hand and has one at every size. Its row cap keeps the products near
-/// [`CONDITIONAL_REFERENCE_FLOP_BUDGET`] and leaves three rows for the scale per column tested.
+/// the refinement at hand and has one at every size.
 pub(crate) fn refinement_lack_of_fit(
     design: &DesignMatrix,
     given: Option<&DesignMatrix>,
@@ -542,8 +553,7 @@ pub(crate) fn refinement_lack_of_fit(
     fit: &UnifiedFitResult,
 ) -> Option<f64> {
     let width = design.ncols() + given.map_or(0, |given| given.ncols()) + finer.ncols();
-    let affordable = CONDITIONAL_REFERENCE_FLOP_BUDGET / (width as f64).powi(2);
-    let rows = report_rows(design.nrows(), width, (affordable as usize).max(4 * width));
+    let rows = refinement_rows(design.nrows(), width);
     let finer = gather_design_rows(finer, &rows)?;
     let mut fitted = gather_design_rows(design, &rows)?;
     if let Some(given) = given {
@@ -553,6 +563,38 @@ pub(crate) fn refinement_lack_of_fit(
     let model = model_at_fit(DesignRows::Dense(fitted), design.nrows(), fit, &rows).ok()?;
     let tested = model.test(finer).ok()?;
     Some(tested.p_value)
+}
+
+/// The rows for a test with `width` columns in all. Their cap keeps the products near
+/// [`CONDITIONAL_REFERENCE_FLOP_BUDGET`] and leaves three rows for the scale per column tested.
+fn refinement_rows(n_rows: usize, width: usize) -> Vec<usize> {
+    let affordable = CONDITIONAL_REFERENCE_FLOP_BUDGET / (width as f64).powi(2);
+    report_rows(n_rows, width, (affordable as usize).max(4 * width))
+}
+
+/// The least lack-of-fit p-value of `fit` on `design` against radial bases with each of these
+/// numbers of `centers` over the covariates of its smooth `basis`. `None` where the rows leave no
+/// test.
+///
+/// The larger sizes of that smooth themselves would answer the same question, but their penalties
+/// take longer than the test: for 688 centers seconds, on any number of rows.
+pub(crate) fn finer_centers_lack_of_fit(
+    basis: &SmoothBasisSpec,
+    data: ArrayView2<'_, f64>,
+    design: &DesignMatrix,
+    centers: &[usize],
+    fit: &UnifiedFitResult,
+) -> Option<f64> {
+    let width = design.ncols() + centers.iter().max()?;
+    let rows = refinement_rows(design.nrows(), width);
+    let model = model_at_fit(DesignRows::of(design, &rows)?, design.nrows(), fit, &rows).ok()?;
+    let features = basis.structural_feature_cols();
+    let curves = fitted_curves(basis, data, &rows)?;
+    let tested = centers.iter().filter_map(|&centers| {
+        let finer = finer_columns(data, &features, &rows, &curves, centers).ok()?;
+        Some(model.test(finer).ok()?.p_value)
+    });
+    tested.reduce(f64::min)
 }
 
 /// The basis check of every smooth of a fitted standard model.

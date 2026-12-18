@@ -389,7 +389,7 @@ pub struct LatentSurvivalFamily {
     /// their per-row θ partials: the family-owned hyper axes it serves. `None`
     /// when the baseline carries no outer coordinates (#2714).
     pub(crate) baseline_theta_rows:
-        Option<Arc<crate::survival::construction::LatentSurvivalOffsetGeometry>>,
+        Option<Arc<crate::survival::construction::SurvivalBaselineOffsetGeometry>>,
     /// Whether this member's Jeffreys/Firth prior is armed. A fit arms it only
     /// on the unarmed fit's own evidence, through
     /// `fit_custom_family_arming_on_evidence` (#979).
@@ -415,7 +415,7 @@ pub(crate) struct LatentBinaryFamily {
     /// The baseline chart point this family's time offsets were realized at (see
     /// [`LatentSurvivalFamily::baseline_theta_rows`]).
     pub(crate) baseline_theta_rows:
-        Option<Arc<crate::survival::construction::LatentSurvivalOffsetGeometry>>,
+        Option<Arc<crate::survival::construction::SurvivalBaselineOffsetGeometry>>,
     /// Whether this member's Jeffreys/Firth prior is armed. A fit arms it only
     /// on the unarmed fit's own evidence, through
     /// `fit_custom_family_arming_on_evidence` (#979).
@@ -805,7 +805,7 @@ pub(crate) fn fit_latent_survival_terms(
     // The baseline chart is a set of family-owned outer coordinates selected
     // together with ρ (#2714): a fully loaded hazard moves only the time offsets,
     // and a loaded/unloaded split also moves its background components.
-    let chart = crate::survival::construction::LatentSurvivalFrozenOffsetChart::new(
+    let chart = crate::survival::construction::SurvivalBaselineOffsetChart::new(
         &spec.age_entry,
         &spec.age_exit,
         spec.age_right.as_ref(),
@@ -852,7 +852,7 @@ trait LatentBaselineChartFamily: CustomFamily + Clone + Send + Sync + 'static {
     /// the moved `o_D` realizes.
     fn at_chart_point(
         &self,
-        geometry: Arc<crate::survival::construction::LatentSurvivalOffsetGeometry>,
+        geometry: Arc<crate::survival::construction::SurvivalBaselineOffsetGeometry>,
         time_derivative_guard_rows: Option<TimeDerivativeGuardRows>,
     ) -> Self;
 
@@ -862,7 +862,7 @@ trait LatentBaselineChartFamily: CustomFamily + Clone + Send + Sync + 'static {
     /// The chart point this family was realized at.
     fn chart_point(
         &self,
-    ) -> Option<&Arc<crate::survival::construction::LatentSurvivalOffsetGeometry>>;
+    ) -> Option<&Arc<crate::survival::construction::SurvivalBaselineOffsetGeometry>>;
 }
 
 impl LatentBaselineChartFamily for LatentSurvivalFamily {
@@ -870,7 +870,7 @@ impl LatentBaselineChartFamily for LatentSurvivalFamily {
 
     fn at_chart_point(
         &self,
-        geometry: Arc<crate::survival::construction::LatentSurvivalOffsetGeometry>,
+        geometry: Arc<crate::survival::construction::SurvivalBaselineOffsetGeometry>,
         time_derivative_guard_rows: Option<TimeDerivativeGuardRows>,
     ) -> Self {
         let mut family = self.clone();
@@ -892,7 +892,7 @@ impl LatentBaselineChartFamily for LatentSurvivalFamily {
 
     fn chart_point(
         &self,
-    ) -> Option<&Arc<crate::survival::construction::LatentSurvivalOffsetGeometry>> {
+    ) -> Option<&Arc<crate::survival::construction::SurvivalBaselineOffsetGeometry>> {
         self.baseline_theta_rows.as_ref()
     }
 }
@@ -904,7 +904,7 @@ impl LatentBaselineChartFamily for LatentBinaryFamily {
     /// constraints, a split's background masses and the chart point move.
     fn at_chart_point(
         &self,
-        geometry: Arc<crate::survival::construction::LatentSurvivalOffsetGeometry>,
+        geometry: Arc<crate::survival::construction::SurvivalBaselineOffsetGeometry>,
         time_derivative_guard_rows: Option<TimeDerivativeGuardRows>,
     ) -> Self {
         let mut family = self.clone();
@@ -923,7 +923,7 @@ impl LatentBaselineChartFamily for LatentBinaryFamily {
 
     fn chart_point(
         &self,
-    ) -> Option<&Arc<crate::survival::construction::LatentSurvivalOffsetGeometry>> {
+    ) -> Option<&Arc<crate::survival::construction::SurvivalBaselineOffsetGeometry>> {
         self.baseline_theta_rows.as_ref()
     }
 }
@@ -936,7 +936,7 @@ fn realize_latent_chart_point<F: LatentBaselineChartFamily>(
     seed_blocks: &[ParameterBlockSpec],
     guard_design: &DesignMatrix,
     derivative_guard: f64,
-    chart: &crate::survival::construction::LatentSurvivalFrozenOffsetChart,
+    chart: &crate::survival::construction::SurvivalBaselineOffsetChart,
     theta: &Array1<f64>,
 ) -> Result<(F, Vec<ParameterBlockSpec>), String> {
     let rho_dim: usize = seed_blocks.iter().map(|block| block.penalties.len()).sum();
@@ -995,7 +995,7 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
     meanspec: &TermCollectionSpec,
     guard_design: &DesignMatrix,
     derivative_guard: f64,
-    chart: &crate::survival::construction::LatentSurvivalFrozenOffsetChart,
+    chart: &crate::survival::construction::SurvivalBaselineOffsetChart,
     options: &BlockwiseFitOptions,
 ) -> Result<(UnifiedFitResult, F, SurvivalBaselineConfig), FitFailure> {
     use crate::fit_orchestration::drivers::{
@@ -1010,7 +1010,7 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
     );
     let theta0 = chart.initial_theta().clone();
     let axis_count = theta0.len();
-    let (theta_lower, theta_upper) = chart.theta_domain().map_err(FitFailure::input)?;
+    let (theta_lower, theta_upper) = chart.theta_bounds();
     let no_kappa =
         || gam_terms::smooth::SpatialLogKappaCoords::new_with_dims(Array1::zeros(0), Vec::new());
     // ρ is searched on the #2812 domain `fit_custom_family` gives these same seed
@@ -1025,7 +1025,7 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
         no_kappa(),
         no_kappa(),
     )
-    .with_auxiliary(theta0, theta_lower, theta_upper);
+    .with_auxiliary(theta0, theta_lower.clone(), theta_upper.clone());
 
     let realize = |theta: &Array1<f64>| {
         realize_latent_chart_point(seed_family, seed_blocks, guard_design, derivative_guard, chart, theta)
@@ -1224,7 +1224,7 @@ pub(crate) fn fit_latent_binary_terms(
     ];
     // The binary deployment selects its baseline chart together with ρ, as the
     // survival family does (#2714).
-    let chart = crate::survival::construction::LatentSurvivalFrozenOffsetChart::new(
+    let chart = crate::survival::construction::SurvivalBaselineOffsetChart::new(
         &spec.age_entry,
         &spec.age_exit,
         None,
@@ -3375,7 +3375,7 @@ impl LatentSurvivalFamily {
         &self,
         hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
         psi_index: usize,
-    ) -> Result<(Arc<crate::survival::construction::LatentSurvivalOffsetGeometry>, usize), String>
+    ) -> Result<(Arc<crate::survival::construction::SurvivalBaselineOffsetGeometry>, usize), String>
     {
         latent_baseline_theta_family_axis(self.baseline_theta_rows.as_ref(), hyper_layout, psi_index)
     }
@@ -4055,10 +4055,10 @@ pub fn latent_binary_alo_row_geometry(
 /// The baseline-chart axis a hyper coordinate addresses, after checking that the
 /// manifest carries exactly the chart point the family was realized at (#2714).
 fn latent_baseline_theta_family_axis(
-    rows: Option<&Arc<crate::survival::construction::LatentSurvivalOffsetGeometry>>,
+    rows: Option<&Arc<crate::survival::construction::SurvivalBaselineOffsetGeometry>>,
     hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
     psi_index: usize,
-) -> Result<(Arc<crate::survival::construction::LatentSurvivalOffsetGeometry>, usize), String> {
+) -> Result<(Arc<crate::survival::construction::SurvivalBaselineOffsetGeometry>, usize), String> {
     let rows = rows.ok_or_else(|| {
         "latent family was realized with no baseline chart, so it owns no hyper axes".to_string()
     })?;
@@ -4297,7 +4297,7 @@ impl LatentBinaryFamily {
         &self,
         hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
         psi_index: usize,
-    ) -> Result<(Arc<crate::survival::construction::LatentSurvivalOffsetGeometry>, usize), String>
+    ) -> Result<(Arc<crate::survival::construction::SurvivalBaselineOffsetGeometry>, usize), String>
     {
         latent_baseline_theta_family_axis(self.baseline_theta_rows.as_ref(), hyper_layout, psi_index)
     }

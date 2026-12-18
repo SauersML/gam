@@ -22,8 +22,7 @@
 //! The Gaussian is centred at the UNCONSTRAINED centre `β_unc`, not at the
 //! boundary mode: truncating a Gaussian does not move its pre-truncation mean,
 //! so a law centred at the KKT mode is a different (half-normal-shaped)
-//! distribution. This is the same law `sample_truncated_gaussian_posterior`
-//! draws from, and for the same reason.
+//! distribution. The posterior draws of a constrained Gaussian fit are of this law.
 //!
 //! # The exact decomposition this module computes
 //!

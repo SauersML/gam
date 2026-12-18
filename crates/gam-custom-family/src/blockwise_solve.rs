@@ -923,10 +923,6 @@ fn root_term_value(
     }
 }
 
-pub(crate) fn symmetrize_dense_in_place(matrix: &mut Array2<f64>) {
-    gam_linalg::matrix::symmetrize_in_place(matrix);
-}
-
 /// Eigenpairs of a Laplace precision `M = H + S_λ (+ H_Φ)` that its generalized
 /// log-determinant `log|M|₊` sums and its pseudo-inverse `M⁺` spans: the top
 /// [`DenseSpectralOperator::identified_rank`] eigenpairs, the rule standard REML
@@ -982,7 +978,7 @@ pub(crate) fn penalty_rank_at_rounding_band(penalty: &Array2<f64>) -> Result<usi
         return Ok(0);
     }
     let mut sym = penalty.clone();
-    symmetrize_dense_in_place(&mut sym);
+    symmetrize_in_place(&mut sym);
     let (spectrum, _) = FaerEigh::eigh(&sym, Side::Lower)
         .map_err(|e| format!("penalty rank eigendecomposition failed: {e}"))?;
     let eigenvalues = spectrum

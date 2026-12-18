@@ -1,6 +1,7 @@
 use std::fmt;
 use std::num::NonZeroUsize;
 
+pub(crate) use gam_linalg::matrix::symmetrize as sym;
 use ndarray::{Array1, Array2, ArrayView1};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -408,16 +409,6 @@ pub(crate) fn identity(n: usize) -> Array2<f64> {
 pub(crate) fn wrap_angle(theta: f64) -> f64 {
     let two_pi = std::f64::consts::PI * 2.0;
     (theta + std::f64::consts::PI).rem_euclid(two_pi) - std::f64::consts::PI
-}
-
-pub(crate) fn sym(a: &Array2<f64>) -> Array2<f64> {
-    let mut out = a.clone();
-    for i in 0..a.nrows() {
-        for j in 0..a.ncols() {
-            out[[i, j]] = 0.5 * (a[[i, j]] + a[[j, i]]);
-        }
-    }
-    out
 }
 
 pub(crate) fn from_flat(

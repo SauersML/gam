@@ -2,6 +2,7 @@ use super::exact_eval_cache::*;
 
 use super::family::*;
 use super::flex_index::{FlexIndex, ScoreLaw};
+use super::flex_row::TERMS;
 use super::flex_row_program::{
     BmsFlexCalibrationProgramNode, BmsFlexIndexProgram, BmsFlexRowProgram,
 };
@@ -83,7 +84,7 @@ fn shared_exact_cache_store() -> &'static Mutex<SharedExactCacheStore> {
 }
 
 /// The exact-cache store `family` reuses from: its own search's in a parallel
-/// multistart (gnomon#2359), else the process-wide one.
+/// multistart, else the process-wide one.
 fn exact_cache_store(family: &BernoulliMarginalSlopeFamily) -> &Mutex<SharedExactCacheStore> {
     match family.search.as_deref() {
         Some(member) => &member.exact_caches,
@@ -204,7 +205,7 @@ impl BernoulliMarginalSlopeFamily {
     /// ```
     ///
     /// The marginal target enters only through the link derivatives
-    /// `μ'(m) = marginal.mu1`, `μ''(m) = marginal.mu2`, so this stays correct
+    /// `μ'(m)` and `μ''(m)`, so this stays correct
     /// for any marginal link, not just probit. The observed index is
     /// `η = a + s·g·z`, hence `η_m = a_m`, `η_g = a_g + s·z`, and the
     /// second-order observed derivatives equal the intercept's (`s·g·z` is
@@ -249,7 +250,7 @@ impl BernoulliMarginalSlopeFamily {
     /// `Dg(G_{p,r}) = G_{p+1,r}·a_g + G_{p,r+1}` to the order-`n−1` identity and
     /// solving for the top term `D·a_{(i,j)}` (`D = G_a`). The needed CDF
     /// derivatives are `Φ' = φ`, `Φ'' = −η·φ`, `Φ''' = (η²−1)·φ`. The marginal
-    /// link enters only as `μ', μ'', μ'''` (`marginal.mu1/mu2/mu3`), so this is
+    /// link enters only as `μ', μ'', μ'''`, so this is
     /// correct for any marginal link. The negative-log-likelihood chain reuses
     /// the standard-normal signed-probit scalar kernel (`u1=s·k1`, `u2=k2`,
     /// `u3=s·k3`).
@@ -285,8 +286,8 @@ impl BernoulliMarginalSlopeFamily {
     /// total operators `Dm(G_{p,r}) = G_{p+1,r}·a_m` and
     /// `Dg(G_{p,r}) = G_{p+1,r}·a_g + G_{p,r+1}` and isolating `D·a_{(i,j)}`.
     /// Needed CDF derivatives: `Φ'=φ`, `Φ''=−ηφ`, `Φ'''=(η²−1)φ`,
-    /// `Φ''''=(3η−η³)φ`. The marginal link enters only as `μ'..μ''''`
-    /// (`marginal.mu1..mu4`). The ℓ-chain uses the shared signed-probit kernel
+    /// `Φ''''=(3η−η³)φ`. The marginal link enters only as `μ'..μ''''`.
+    /// The ℓ-chain uses the shared signed-probit kernel
     /// (`u1=s·k1, u2=k2, u3=s·k3, u4=k4`).
     pub(super) fn empirical_rigid_fourth_full_closed_form(
         &self,
@@ -571,52 +572,27 @@ impl BernoulliMarginalSlopeFamily {
         slope: f64,
         z: f64,
     ) -> Result<BmsFlexIndexProgram, String> {
-        let score_values = if let Some(range) = primary.h.as_ref() {
+        let mut score_values = vec![0.0; primary.h.as_ref().map_or(0, |range| range.len())];
+        if primary.h.is_some() {
             let runtime = self.score_warp.as_ref().ok_or_else(|| {
                 "empirical BMS score-warp primary range without runtime".to_string()
             })?;
-            let mut values = vec![0.0; range.len()];
-            Self::for_each_deviation_basis_cubic_at(
-                runtime,
-                range,
-                z,
-                "empirical BMS score-warp plan",
-                |local, _, cubic| {
-                    values[local] = cubic.evaluate(z);
-                    Ok(())
-                },
-            )?;
-            values
-        } else {
-            Vec::new()
-        };
-
-        let link_stacks = if let Some(range) = primary.w.as_ref() {
+            runtime.for_each_basis_polynomial_at::<TERMS>(z, |basis, span| {
+                [score_values[basis]] = span.derivatives(z);
+                Ok(())
+            })?;
+        }
+        let mut link_stacks = vec![[0.0; 5]; primary.w.as_ref().map_or(0, |range| range.len())];
+        if primary.w.is_some() {
             let runtime = self.link_dev.as_ref().ok_or_else(|| {
                 "empirical BMS link-deviation primary range without runtime".to_string()
             })?;
             let u = intercept + slope * z;
-            let mut stacks = vec![[0.0; 5]; range.len()];
-            Self::for_each_deviation_basis_cubic_at(
-                runtime,
-                range,
-                u,
-                "empirical BMS link-deviation plan",
-                |local, _, cubic| {
-                    stacks[local] = [
-                        cubic.evaluate(u),
-                        cubic.first_derivative(u),
-                        cubic.second_derivative(u),
-                        6.0 * cubic.c3,
-                        0.0,
-                    ];
-                    Ok(())
-                },
-            )?;
-            stacks
-        } else {
-            Vec::new()
-        };
+            runtime.for_each_basis_polynomial_at::<TERMS>(u, |basis, span| {
+                link_stacks[basis] = span.derivatives(u);
+                Ok(())
+            })?;
+        }
         Ok(BmsFlexIndexProgram {
             z,
             score_values,
@@ -1356,29 +1332,6 @@ impl BernoulliMarginalSlopeFamily {
         Ok(())
     }
 
-    #[inline]
-    pub(super) fn for_each_deviation_basis_cubic_at<F>(
-        runtime: &DeviationRuntime,
-        primary_range: &std::ops::Range<usize>,
-        value: f64,
-        label: &str,
-        mut visit: F,
-    ) -> Result<(), String>
-    where
-        F: FnMut(usize, usize, exact_kernel::LocalSpanCubic) -> Result<(), String>,
-    {
-        if primary_range.len() != runtime.basis_dim() {
-            return Err(format!(
-                "{label} primary range length {} does not match deviation basis dimension {}",
-                primary_range.len(),
-                runtime.basis_dim()
-            ));
-        }
-        runtime.for_each_basis_cubic_at(value, |local_idx, basis_span| {
-            visit(local_idx, primary_range.start + local_idx, basis_span)
-        })
-    }
-
     /// The moving-law certificate's `(ln P, ln(1 − P))` of the row's anchor at
     /// intercept `a` under one arm's law of the score (gam#2926, gam#4028):
     /// `P = E[Φ(η(U))]` for `η` the row's index.
@@ -1441,7 +1394,7 @@ impl BernoulliMarginalSlopeFamily {
         self.score_warp.is_some() || self.link_dev.is_some()
     }
 
-    /// The denested exact path is active whenever either deviation runtime is
+    /// The flexible row is active whenever either deviation runtime is
     /// configured. Zero coefficient vectors still keep the flexible geometry
     /// live so derivatives with respect to those coefficients remain available.
     pub(super) fn effective_flex_active(

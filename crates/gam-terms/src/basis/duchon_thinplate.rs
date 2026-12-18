@@ -364,53 +364,16 @@ fn build_duchon_basis_uncached(
     workspace: &mut BasisWorkspace,
 ) -> Result<BasisBuildResult, BasisError> {
     let hybrid_length_scale = spec.hybrid_length_scale()?;
-    if let Some((_start, _end, period)) = spec.boundary.period() {
-        // A 1-D cyclic boundary is the formula-DSL spelling of periodicity.
-        // Normalize it onto `spec.periodic` so ALL periodic 1-D Duchon terms
-        // share the single Bernoulli Green's-function construction
-        // (`build_periodic_duchon_basis_1d`): the exact periodic kernel of
-        // `(d²/dx²)^m` with the exact RKHS Gram penalty `ω = zᵀK_centers z`.
-        // The former wrapped-min-distance kernel + coefficient-difference
-        // penalty path was both a SPEC 5 violation (penalty on coefficients,
-        // not the function) and a live forward/derivative desync: every
-        // derivative/jet consumer (the log-κ derivative builders,
-        // `FixedDuchonBasis`) reconstructs
-        // the Bernoulli design, never the wrapped-distance one. Only the
-        // period LENGTH matters — the periodic kernel depends on cyclic
-        // distance mod period, so the boundary's absolute phase anchor is
-        // immaterial (the wrap anchor is re-derived deterministically from
-        // the frozen center set at fit and predict time alike).
-        if data.ncols() != 1 {
-            crate::bail_invalid_basis!(
-                "cyclic-boundary Duchon smooths require exactly one covariate"
-            );
-        }
-        let mut spec_periodic = spec.clone();
-        spec_periodic.boundary = crate::basis::OneDimensionalBoundary::Open;
-        spec_periodic.periodic = Some(vec![Some(period)]);
-        let centers = select_centers_by_strategy(data, &spec_periodic.center_strategy)?;
-        assert_spatial_centers_below_large_scale_cap(data.ncols(), centers.view())?;
-        return build_periodic_duchon_basis_1d(data, &spec_periodic, centers, workspace);
-    }
     let centers = select_centers_by_strategy(data, &spec.center_strategy)?;
     assert_spatial_centers_below_large_scale_cap(data.ncols(), centers.view())?;
-    if let Some(periodic) = spec.periodic.as_ref() {
-        if periodic.len() != data.ncols() {
-            crate::bail_invalid_basis!(
-                "periodic must have length d={}, got {}",
-                data.ncols(),
-                periodic.len()
-            );
-        }
-        if data.ncols() > 1 && periodic.iter().any(Option::is_some) {
-            let flags = periodic.iter().map(Option::is_some).collect::<Vec<_>>();
-            let periods = periodic
-                .iter()
-                .map(|axis| axis.unwrap_or(1.0))
-                .collect::<Vec<_>>();
-            return build_duchon_basis_mixed_periodicity(data, spec, centers, &flags, &periods);
-        }
-        return build_periodic_duchon_basis_1d(data, spec, centers, workspace);
+    // A cyclic boundary is a closed axis. Only its length matters, because the kernel depends on
+    // the distance around the circle.
+    let periods = match spec.boundary.period() {
+        Some((_, _, period)) => vec![Some(period)],
+        None => spec.periodic.clone().unwrap_or_default(),
+    };
+    if periods.iter().any(Option::is_some) {
+        return build_closed_duchon_basis(data, spec, centers, &periods);
     }
     // `spec.power` is the LITERAL Duchon spectral power `s` at the basis layer.
     // The kernel exponent is `2(p+s) − d`, so `power = 0` means `s = 0` — the

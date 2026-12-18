@@ -855,7 +855,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
                 .slice_mut(s![start..end, start..end])
                 .assign(&block);
         }
-        symmetrize_dense_in_place(&mut hessian);
+        symmetrize_in_place(&mut hessian);
         Ok(hessian)
     }
 

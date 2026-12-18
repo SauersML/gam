@@ -133,23 +133,8 @@ path = "bench/cargo_benches/margslope_flex_large_scale_hv.rs"
 harness = false
 
 [[bench]]
-name = "non_affine_cell_hv_shape"
-path = "bench/cargo_benches/non_affine_cell_hv_shape.rs"
-harness = false
-
-[[bench]]
 name = "joint_line_search_speculative"
 path = "bench/cargo_benches/joint_line_search_speculative.rs"
-harness = false
-
-[[bench]]
-name = "row_cell_moments_large_scale_shape"
-path = "bench/cargo_benches/row_cell_moments_large_scale_shape.rs"
-harness = false
-
-[[bench]]
-name = "bms_hv_row_skip"
-path = "bench/cargo_benches/bms_hv_row_skip.rs"
 harness = false
 
 [profile.release]

@@ -2519,654 +2519,112 @@ pub fn marginal_slope_baseline_offset_theta_partials(
 // Baseline offsets
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
-enum BaselineOffsetEvaluator {
-    LogCumulativeHazard,
-    ProbitSurvival,
+/// How a family reads the baseline hazard as an additive time offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BaselineOffsetScale {
+    /// `ln H(t)` of the part of the hazard that the frailty multiplies. The rest, a Makeham
+    /// background, enters the likelihood as unloaded components.
+    LogCumulativeHazard(HazardLoading),
+    /// The probit index `q(t)` with `Φ(−q) = exp(−H)`.
+    Probit,
 }
 
-impl BaselineOffsetEvaluator {
-    fn length_error(self) -> String {
-        match self {
-            Self::LogCumulativeHazard => SurvivalConstructionError::IncompatibleDimensions {
-                reason: "survival baseline offsets require matching entry/exit lengths".to_string(),
-            }
-            .into(),
-            Self::ProbitSurvival => {
-                "survival probit baseline offsets require matching entry/exit lengths".to_string()
-            }
-        }
-    }
-
-    fn finite_error(self) -> &'static str {
-        match self {
-            Self::LogCumulativeHazard => "non-finite survival baseline offsets computed",
-            Self::ProbitSurvival => "non-finite survival probit baseline offsets computed",
-        }
-    }
-
-    fn evaluate(self, age: f64, cfg: &SurvivalBaselineConfig) -> Result<(f64, f64), String> {
-        match self {
-            Self::LogCumulativeHazard => evaluate_survival_baseline(age, cfg),
-            Self::ProbitSurvival => evaluate_survival_marginal_slope_baseline(age, cfg),
-        }
-    }
-
-    fn exit_is_finite(self, value: f64, age: f64) -> bool {
-        match self {
-            Self::LogCumulativeHazard => {
-                value.is_finite() || (age == 0.0 && value == f64::NEG_INFINITY)
-            }
-            Self::ProbitSurvival => value.is_finite(),
-        }
+impl From<HazardLoading> for BaselineOffsetScale {
+    fn from(loading: HazardLoading) -> Self {
+        Self::LogCumulativeHazard(loading)
     }
 }
 
-fn build_survival_offsets_with_evaluator(
+/// The additive offset `evaluate` gives at each row's entry and exit, and its time derivative at
+/// exit.
+fn build_survival_offsets(
     age_entry: &Array1<f64>,
     age_exit: &Array1<f64>,
-    cfg: &SurvivalBaselineConfig,
-    evaluator: BaselineOffsetEvaluator,
+    evaluate: impl Fn(f64) -> Result<(f64, f64), String> + Sync,
 ) -> Result<(Array1<f64>, Array1<f64>, Array1<f64>), String> {
     if age_entry.len() != age_exit.len() {
-        return Err(evaluator.length_error());
+        return Err(SurvivalConstructionError::IncompatibleDimensions {
+            reason: "survival baseline offsets require matching entry/exit lengths".to_string(),
+        }
+        .into());
     }
-    let n = age_entry.len();
-    // Each row's three offsets are independent across i. Compute the triplets
-    // in parallel, then unpack into three Array1 outputs preserving order.
-    let triples: Vec<(f64, f64, f64)> = (0..n)
+    let rows = (0..age_exit.len())
         .into_par_iter()
-        .map(|i| -> Result<(f64, f64, f64), String> {
-            // Origin-entry rows are multiplied out by the survival engines, so
-            // keep their entry channel finite even when the evaluator's natural
-            // value at t=0 is undefined or -inf.
-            let entry_age = age_entry[i];
-            let e0 = if !entry_age.is_finite() {
+        .map(|i| -> Result<[f64; 3], String> {
+            let (entry_age, exit_age) = (age_entry[i], age_exit[i]);
+            if !entry_age.is_finite() {
                 return Err(SurvivalConstructionError::DataValidationFailed {
                     reason: format!("non-finite entry age at row {i}"),
                 }
                 .into());
-            } else if entry_age <= 0.0 {
+            }
+            // The likelihoods do not read the entry of a row that enters at the origin.
+            let entry = if entry_age <= 0.0 {
                 0.0
             } else {
-                evaluator.evaluate(entry_age, cfg)?.0
+                evaluate(entry_age)?.0
             };
-            let exit_age = age_exit[i];
-            let (e1, d1) = evaluator.evaluate(exit_age, cfg)?;
-            if !e0.is_finite() || !evaluator.exit_is_finite(e1, exit_age) || !d1.is_finite() {
+            let (exit, derivative) = evaluate(exit_age)?;
+            let exit_at_origin = exit_age == 0.0 && exit == f64::NEG_INFINITY;
+            if !(entry.is_finite() && (exit.is_finite() || exit_at_origin) && derivative.is_finite())
+            {
                 return Err(SurvivalConstructionError::DataValidationFailed {
-                    reason: evaluator.finite_error().to_string(),
+                    reason: format!("non-finite survival baseline offsets computed at row {i}"),
                 }
                 .into());
             }
-            Ok((e0, e1, d1))
+            Ok([entry, exit, derivative])
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let mut eta_entry = Array1::<f64>::zeros(n);
-    let mut eta_exit = Array1::<f64>::zeros(n);
-    let mut derivative_exit = Array1::<f64>::zeros(n);
-    for (i, (e0, e1, d1)) in triples.into_iter().enumerate() {
-        eta_entry[i] = e0;
-        eta_exit[i] = e1;
-        derivative_exit[i] = d1;
-    }
-    Ok((eta_entry, eta_exit, derivative_exit))
+    let column = |k: usize| rows.iter().map(|row| row[k]).collect::<Array1<f64>>();
+    Ok((column(0), column(1), column(2)))
 }
 
-/// Compute baseline target offsets for all observations.
-/// Returns `(eta_entry, eta_exit, derivative_exit)`.
+/// The offsets `(ln H(entry), ln H(exit), d ln H/dt(exit))` of the baseline `cfg`.
 pub fn build_survival_baseline_offsets(
     age_entry: &Array1<f64>,
     age_exit: &Array1<f64>,
     cfg: &SurvivalBaselineConfig,
 ) -> Result<(Array1<f64>, Array1<f64>, Array1<f64>), String> {
-    build_survival_offsets_with_evaluator(
-        age_entry,
-        age_exit,
-        cfg,
-        BaselineOffsetEvaluator::LogCumulativeHazard,
-    )
+    build_survival_offsets(age_entry, age_exit, |age| {
+        evaluate_survival_baseline(age, cfg)
+    })
 }
 
-/// Compute probit-survival baseline target offsets for all observations.
-/// Returns `(q_entry, q_exit, q_derivative_exit)` where `Phi(-q(t)) = exp(-H0(t))`.
+/// The offsets `(q(entry), q(exit), dq/dt(exit))` of the baseline `cfg`, with `Φ(−q) = exp(−H)`.
 pub(crate) fn build_survival_marginal_slope_baseline_offsets(
     age_entry: &Array1<f64>,
     age_exit: &Array1<f64>,
     cfg: &SurvivalBaselineConfig,
 ) -> Result<(Array1<f64>, Array1<f64>, Array1<f64>), String> {
-    build_survival_offsets_with_evaluator(
-        age_entry,
-        age_exit,
-        cfg,
-        BaselineOffsetEvaluator::ProbitSurvival,
-    )
+    build_survival_offsets(age_entry, age_exit, |age| {
+        evaluate_survival_marginal_slope_baseline(age, cfg)
+    })
 }
 
-/// Rowwise value, gradient, and Hessian of the complete marginal-slope time
-/// offset with respect to a nonlinear survival-baseline chart.
+/// The additive time offsets at one point `θ` of a baseline chart, with their first (`n × d`) and
+/// second (`n × d × d`) partials in `θ`.
 ///
-/// The first-derivative arrays have shape `n × d` and the second-derivative
-/// arrays have shape `n × d × d`, where `d = theta.len()`. The value arrays may
-/// include a frozen non-baseline residual; that residual has zero derivatives.
+/// `theta` is the caller's, bit for bit: `θ → config → θ` is not the identity in f64, and a family
+/// compares the coordinates it was realized at with the outer point's bits (#2765).
 #[derive(Clone, Debug)]
-pub struct SurvivalMarginalSlopeOffsetGeometry {
+pub struct SurvivalBaselineOffsetGeometry {
     pub baseline_config: SurvivalBaselineConfig,
     pub theta: Array1<f64>,
     pub offset_entry: Array1<f64>,
     pub offset_exit: Array1<f64>,
     pub derivative_offset_exit: Array1<f64>,
+    /// The offset at an interval's upper bound.
+    pub offset_right: Array1<f64>,
     pub offset_entry_theta_first: Array2<f64>,
     pub offset_exit_theta_first: Array2<f64>,
     pub derivative_offset_exit_theta_first: Array2<f64>,
+    pub offset_right_theta_first: Array2<f64>,
     pub offset_entry_theta_second: Array3<f64>,
     pub offset_exit_theta_second: Array3<f64>,
     pub derivative_offset_exit_theta_second: Array3<f64>,
-}
-
-/// Evaluate the nonlinear parametric baseline on every marginal-slope row.
-///
-/// This function evaluates only baseline-dependent offset geometry. It never
-/// constructs or mutates time designs, wiggle knots, penalties, or linear
-/// constraints. Linear baselines have no hyperparameter chart and return
-/// `None`.
-pub(crate) fn build_survival_marginal_slope_baseline_geometry(
-    age_entry: &Array1<f64>,
-    age_exit: &Array1<f64>,
-    cfg: &SurvivalBaselineConfig,
-) -> Result<Option<SurvivalMarginalSlopeOffsetGeometry>, String> {
-    let Some(theta) = survival_baseline_theta_from_config(cfg)? else {
-        // A linear baseline has no hyperparameter chart. The length check below
-        // is not reached in that case, and must not be: this arm is the
-        // "no chart" answer, not an error.
-        if age_entry.len() != age_exit.len() {
-            return Err(
-                "survival marginal-slope baseline geometry requires matching entry/exit lengths"
-                    .to_string(),
-            );
-        }
-        return Ok(None);
-    };
-    build_survival_marginal_slope_baseline_geometry_at_theta(age_entry, age_exit, cfg, theta)
-}
-
-/// The θ-authored entry: realize the same geometry, but record the caller's own
-/// `theta` VERBATIM instead of re-deriving it from `cfg`.
-///
-/// The two differ, and the difference is not academic. A chart evaluation is
-/// `θ → cfg → rows`, and the config-authored entry above closes the loop with
-/// `cfg → θ`. For a Weibull that loop is `ln(exp(θ))`, which is **not** the
-/// identity in `f64`: measured over a grid on `[-3, 3]`, **17.3%** of
-/// coordinates come back a ulp or more away, and `θ = 1e-5` comes back 57 269
-/// ulps away.
-///
-/// `SurvivalMarginalSlopeFamilyHyperState` stores this `theta` as the family's
-/// realized coordinates and `validate_layout` compares them to the outer
-/// manifest with `to_bits()` equality — deliberately, so a workspace cannot
-/// reuse row geometry from a neighbouring outer probe. With a re-derived `θ`
-/// that exactness invariant fails for reasons that have nothing to do with the
-/// geometry, and the inner solve refuses a point the outer optimizer is merely
-/// trying to evaluate. See the #2765 measurement: at the acceptance fixture's
-/// checkpoint the certificate probe refused coordinate 3 side `−` (round trip
-/// `+1` ulp) and coordinate 4 on BOTH sides (`−57269` and `+3383` ulps), and
-/// evaluated cleanly everywhere the round trip happened to be exact.
-///
-/// So: when a caller HAS a θ, that θ is the authority. `cfg` still drives every
-/// row's arithmetic; only the recorded coordinates change.
-pub(crate) fn build_survival_marginal_slope_baseline_geometry_at_theta(
-    age_entry: &Array1<f64>,
-    age_exit: &Array1<f64>,
-    cfg: &SurvivalBaselineConfig,
-    theta: Array1<f64>,
-) -> Result<Option<SurvivalMarginalSlopeOffsetGeometry>, String> {
-    if age_entry.len() != age_exit.len() {
-        return Err(
-            "survival marginal-slope baseline geometry requires matching entry/exit lengths"
-                .to_string(),
-        );
-    }
-    if theta.iter().any(|value| !value.is_finite()) {
-        return Err(
-            "survival marginal-slope baseline theta coordinates must be finite".to_string(),
-        );
-    }
-    // Round-trip through the public chart decoder before touching row storage.
-    // This validates every target-specific config value even when `n == 0`.
-    survival_baseline_config_from_theta(cfg.target, &theta)?;
-    let dim = theta.len();
-    let jet_at = |age: f64, channel: &str, row: usize| -> Result<BaselineJet, String> {
-        if !age.is_finite() || age < 0.0 {
-            return Err(format!(
-                "survival marginal-slope {channel} age must be finite and non-negative at row {row}"
-            ));
-        }
-        // The origin is anchored outside the probit chart.
-        if age == 0.0 {
-            return Ok(BaselineJet::zero(dim));
-        }
-        let jet = BaselineHazard::new(age, cfg)?
-            .ok_or_else(|| "a linear survival baseline has no θ geometry".to_string())?
-            .probit_jet(age)?;
-        if !jet.is_finite() {
-            return Err(format!(
-                "survival marginal-slope baseline {channel} geometry must be finite"
-            ));
-        }
-        Ok(jet)
-    };
-    let rows = (0..age_exit.len())
-        .into_par_iter()
-        .map(|row| -> Result<(BaselineJet, BaselineJet), String> {
-            Ok((
-                jet_at(age_entry[row], "entry", row)?,
-                jet_at(age_exit[row], "exit", row)?,
-            ))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-
-    let n = rows.len();
-    let mut offset_entry = Array1::<f64>::zeros(n);
-    let mut offset_exit = Array1::<f64>::zeros(n);
-    let mut derivative_offset_exit = Array1::<f64>::zeros(n);
-    let mut offset_entry_theta_first = Array2::<f64>::zeros((n, dim));
-    let mut offset_exit_theta_first = Array2::<f64>::zeros((n, dim));
-    let mut derivative_offset_exit_theta_first = Array2::<f64>::zeros((n, dim));
-    let mut offset_entry_theta_second = Array3::<f64>::zeros((n, dim, dim));
-    let mut offset_exit_theta_second = Array3::<f64>::zeros((n, dim, dim));
-    let mut derivative_offset_exit_theta_second = Array3::<f64>::zeros((n, dim, dim));
-    for (row_index, (entry, exit)) in rows.into_iter().enumerate() {
-        offset_entry[row_index] = entry.value.0;
-        offset_exit[row_index] = exit.value.0;
-        derivative_offset_exit[row_index] = exit.value.1;
-        for axis in 0..dim {
-            offset_entry_theta_first[[row_index, axis]] = entry.first[axis].0;
-            offset_exit_theta_first[[row_index, axis]] = exit.first[axis].0;
-            derivative_offset_exit_theta_first[[row_index, axis]] = exit.first[axis].1;
-            for other_axis in 0..dim {
-                offset_entry_theta_second[[row_index, axis, other_axis]] =
-                    entry.second[axis][other_axis].0;
-                offset_exit_theta_second[[row_index, axis, other_axis]] =
-                    exit.second[axis][other_axis].0;
-                derivative_offset_exit_theta_second[[row_index, axis, other_axis]] =
-                    exit.second[axis][other_axis].1;
-            }
-        }
-    }
-    Ok(Some(SurvivalMarginalSlopeOffsetGeometry {
-        baseline_config: cfg.clone(),
-        theta,
-        offset_entry,
-        offset_exit,
-        derivative_offset_exit,
-        offset_entry_theta_first,
-        offset_exit_theta_first,
-        derivative_offset_exit_theta_first,
-        offset_entry_theta_second,
-        offset_exit_theta_second,
-        derivative_offset_exit_theta_second,
-    }))
-}
-
-/// A nonlinear baseline chart over already-prepared marginal-slope offsets.
-///
-/// Construction subtracts the initial parametric baseline from the prepared
-/// offset channels exactly once. Candidate evaluations add a new baseline to
-/// that same frozen residual. Consequently candidate theta values cannot move
-/// any prepared time design, wiggle knot, penalty, or feasibility cone; only
-/// the three row-offset value channels move, with analytic first and second
-/// derivatives supplied by the same evaluation.
-#[derive(Clone, Debug)]
-pub struct SurvivalMarginalSlopeFrozenOffsetChart {
-    age_entry: Array1<f64>,
-    age_exit: Array1<f64>,
-    target: SurvivalBaselineTarget,
-    initial_theta: Array1<f64>,
-    lower_theta: Array1<f64>,
-    upper_theta: Array1<f64>,
-    fixed_offset_entry: Array1<f64>,
-    fixed_offset_exit: Array1<f64>,
-    fixed_derivative_offset_exit: Array1<f64>,
-}
-
-impl SurvivalMarginalSlopeFrozenOffsetChart {
-    pub fn new(
-        age_entry: &Array1<f64>,
-        age_exit: &Array1<f64>,
-        initial_config: &SurvivalBaselineConfig,
-        prepared_offset_entry: &Array1<f64>,
-        prepared_offset_exit: &Array1<f64>,
-        prepared_derivative_offset_exit: &Array1<f64>,
-    ) -> Result<Self, String> {
-        let n = age_exit.len();
-        if age_entry.len() != n
-            || prepared_offset_entry.len() != n
-            || prepared_offset_exit.len() != n
-            || prepared_derivative_offset_exit.len() != n
-        {
-            return Err(format!(
-                "survival marginal-slope frozen offset chart length mismatch: entry={}, exit={n}, prepared_entry={}, prepared_exit={}, prepared_derivative={}",
-                age_entry.len(),
-                prepared_offset_entry.len(),
-                prepared_offset_exit.len(),
-                prepared_derivative_offset_exit.len(),
-            ));
-        }
-        if prepared_offset_entry
-            .iter()
-            .chain(prepared_offset_exit.iter())
-            .chain(prepared_derivative_offset_exit.iter())
-            .any(|value| !value.is_finite())
-        {
-            return Err(
-                "survival marginal-slope prepared offsets must be finite before freezing"
-                    .to_string(),
-            );
-        }
-        let initial_geometry =
-            build_survival_marginal_slope_baseline_geometry(age_entry, age_exit, initial_config)?
-                .ok_or_else(|| {
-                String::from(
-                    "survival marginal-slope frozen offset chart requires a nonlinear baseline",
-                )
-            })?;
-        let (lower_theta, upper_theta) = survival_baseline_theta_domain(
-            initial_config.target,
-            &initial_geometry.theta,
-            age_exit.view(),
-        )?;
-        Ok(Self {
-            age_entry: age_entry.clone(),
-            age_exit: age_exit.clone(),
-            target: initial_config.target,
-            initial_theta: initial_geometry.theta,
-            lower_theta,
-            upper_theta,
-            fixed_offset_entry: prepared_offset_entry - &initial_geometry.offset_entry,
-            fixed_offset_exit: prepared_offset_exit - &initial_geometry.offset_exit,
-            fixed_derivative_offset_exit: prepared_derivative_offset_exit
-                - &initial_geometry.derivative_offset_exit,
-        })
-    }
-
-    pub fn target(&self) -> SurvivalBaselineTarget {
-        self.target
-    }
-
-    pub(crate) fn initial_theta(&self) -> &Array1<f64> {
-        &self.initial_theta
-    }
-
-    /// Finite domain of this frozen nonlinear chart, derived at construction by
-    /// `derived_theta_domain` and owned by the chart so a joint solver and its
-    /// terminal certificate cannot silently choose a different domain.
-    pub(crate) fn theta_bounds(&self) -> (&Array1<f64>, &Array1<f64>) {
-        (&self.lower_theta, &self.upper_theta)
-    }
-
-    pub fn evaluate(
-        &self,
-        theta: &Array1<f64>,
-    ) -> Result<SurvivalMarginalSlopeOffsetGeometry, String> {
-        let config = survival_baseline_config_from_theta(self.target, theta)?;
-        // θ-authored: this chart was ASKED to realize `theta`, so `theta` is
-        // what the geometry records. Re-deriving it from `config` closes a
-        // `ln(exp(·))` loop that is not the identity in `f64`, and the family's
-        // `to_bits()` manifest check then refuses the point (#2765).
-        let mut geometry = build_survival_marginal_slope_baseline_geometry_at_theta(
-            &self.age_entry,
-            &self.age_exit,
-            &config,
-            theta.clone(),
-        )?
-        .ok_or_else(|| {
-            "survival marginal-slope nonlinear baseline chart lost its theta coordinates"
-                .to_string()
-        })?;
-        geometry.offset_entry += &self.fixed_offset_entry;
-        geometry.offset_exit += &self.fixed_offset_exit;
-        geometry.derivative_offset_exit += &self.fixed_derivative_offset_exit;
-        Ok(geometry)
-    }
-}
-
-/// The survival location-scale time offsets realized at one baseline chart
-/// point, with their per-row θ-tangents (#3413).
-#[derive(Clone, Debug)]
-pub struct SurvivalLocationScaleBaselineOffsets {
-    pub baseline_config: SurvivalBaselineConfig,
-    pub offset_entry: Array1<f64>,
-    pub offset_exit: Array1<f64>,
-    pub derivative_offset_exit: Array1<f64>,
-    pub tangents: crate::survival::location_scale::SurvivalBaselineThetaTangents,
-}
-
-/// Frozen nonlinear-baseline offset chart for the survival location-scale
-/// time block (#3413).
-///
-/// The time stack is prepared once, at the seed baseline. Everything the
-/// preparation derives from that baseline besides the offsets (the time
-/// designs, their penalties, the time-wiggle knots, the feasibility cone) is
-/// then held fixed, and the prepared offsets are split into the seed baseline
-/// and a frozen residual (the derivative guard, any user offset). A chart
-/// point θ realizes `residual + b(θ)` on the entry, exit and exit-derivative
-/// channels together with `∂b/∂θ`, so the outer optimizer carries θ as
-/// ordinary family-owned hyper coordinates next to ρ instead of an inner
-/// search whose value and gradient are different functions.
-#[derive(Clone, Debug)]
-pub struct SurvivalLocationScaleBaselineChart {
-    age_entry: Array1<f64>,
-    age_exit: Array1<f64>,
-    target: SurvivalBaselineTarget,
-    probit_survival: bool,
-    initial_theta: Array1<f64>,
-    lower_theta: Array1<f64>,
-    upper_theta: Array1<f64>,
-    fixed_offset_entry: Array1<f64>,
-    fixed_offset_exit: Array1<f64>,
-    fixed_derivative_offset_exit: Array1<f64>,
-}
-
-impl SurvivalLocationScaleBaselineChart {
-    pub fn new(
-        age_entry: &Array1<f64>,
-        age_exit: &Array1<f64>,
-        initial_config: &SurvivalBaselineConfig,
-        inverse_link: &InverseLink,
-        prepared_offset_entry: &Array1<f64>,
-        prepared_offset_exit: &Array1<f64>,
-        prepared_derivative_offset_exit: &Array1<f64>,
-    ) -> Result<Self, String> {
-        let n = age_exit.len();
-        if age_entry.len() != n
-            || prepared_offset_entry.len() != n
-            || prepared_offset_exit.len() != n
-            || prepared_derivative_offset_exit.len() != n
-        {
-            return Err(format!(
-                "survival location-scale baseline chart length mismatch: entry={}, exit={n}, prepared_entry={}, prepared_exit={}, prepared_derivative={}",
-                age_entry.len(),
-                prepared_offset_entry.len(),
-                prepared_offset_exit.len(),
-                prepared_derivative_offset_exit.len(),
-            ));
-        }
-        if prepared_offset_entry
-            .iter()
-            .chain(prepared_offset_exit.iter())
-            .chain(prepared_derivative_offset_exit.iter())
-            .any(|value| !value.is_finite())
-        {
-            return Err(
-                "survival location-scale prepared offsets must be finite before freezing"
-                    .to_string(),
-            );
-        }
-        let initial_theta = survival_baseline_theta_from_config(initial_config)?.ok_or_else(|| {
-            "survival location-scale baseline chart requires a nonlinear baseline".to_string()
-        })?;
-        let (lower_theta, upper_theta) =
-            survival_baseline_theta_domain(initial_config.target, &initial_theta, age_exit.view())?;
-        let probit_survival = location_scale_uses_probit_survival_baseline(Some(inverse_link));
-        let mut chart = Self {
-            age_entry: age_entry.clone(),
-            age_exit: age_exit.clone(),
-            target: initial_config.target,
-            probit_survival,
-            initial_theta,
-            lower_theta,
-            upper_theta,
-            fixed_offset_entry: Array1::zeros(n),
-            fixed_offset_exit: Array1::zeros(n),
-            fixed_derivative_offset_exit: Array1::zeros(n),
-        };
-        let (seed_entry, seed_exit, seed_derivative) = chart.baseline_offsets(initial_config)?;
-        chart.fixed_offset_entry = prepared_offset_entry - &seed_entry;
-        chart.fixed_offset_exit = prepared_offset_exit - &seed_exit;
-        chart.fixed_derivative_offset_exit = prepared_derivative_offset_exit - &seed_derivative;
-        Ok(chart)
-    }
-
-    pub fn target(&self) -> SurvivalBaselineTarget {
-        self.target
-    }
-
-    pub(crate) fn initial_theta(&self) -> &Array1<f64> {
-        &self.initial_theta
-    }
-
-    /// Finite θ domain, derived at construction by
-    /// `survival_baseline_theta_domain` and owned by the chart.
-    pub(crate) fn theta_bounds(&self) -> (&Array1<f64>, &Array1<f64>) {
-        (&self.lower_theta, &self.upper_theta)
-    }
-
-    fn baseline_offsets(
-        &self,
-        cfg: &SurvivalBaselineConfig,
-    ) -> Result<(Array1<f64>, Array1<f64>, Array1<f64>), String> {
-        if self.probit_survival {
-            build_survival_marginal_slope_baseline_offsets(&self.age_entry, &self.age_exit, cfg)
-        } else {
-            build_survival_baseline_offsets(&self.age_entry, &self.age_exit, cfg)
-        }
-    }
-
-    fn theta_partials(
-        &self,
-        age: f64,
-        cfg: &SurvivalBaselineConfig,
-    ) -> Result<Vec<(f64, f64)>, String> {
-        let partials = if self.probit_survival {
-            marginal_slope_baseline_offset_theta_partials(age, cfg)?
-        } else {
-            baseline_offset_theta_partials(age, cfg)?
-        };
-        partials.ok_or_else(|| {
-            "survival location-scale nonlinear baseline chart lost its θ partials".to_string()
-        })
-    }
-
-    pub fn evaluate(
-        &self,
-        theta: &Array1<f64>,
-    ) -> Result<SurvivalLocationScaleBaselineOffsets, String> {
-        let d = self.initial_theta.len();
-        if theta.len() != d {
-            return Err(format!(
-                "survival location-scale baseline chart has {d} coordinates, got θ of length {}",
-                theta.len()
-            ));
-        }
-        let config = survival_baseline_config_from_theta(self.target, theta)?;
-        let (mut offset_entry, mut offset_exit, mut derivative_offset_exit) =
-            self.baseline_offsets(&config)?;
-        let n = self.age_exit.len();
-        let rows = (0..n)
-            .into_par_iter()
-            .map(|i| -> Result<(Vec<f64>, Vec<(f64, f64)>), String> {
-                // An origin-entry row's entry channel is the constant 0 the
-                // offset builder writes, so its tangent is 0.
-                let entry = if self.age_entry[i] <= 0.0 {
-                    vec![0.0; d]
-                } else {
-                    self.theta_partials(self.age_entry[i], &config)?
-                        .into_iter()
-                        .map(|(eta, _)| eta)
-                        .collect()
-                };
-                let exit = self.theta_partials(self.age_exit[i], &config)?;
-                if entry.len() != d || exit.len() != d {
-                    return Err(format!(
-                        "survival location-scale baseline partials have the wrong width at row {i}"
-                    ));
-                }
-                Ok((entry, exit))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        let mut entry_tangent = Array2::<f64>::zeros((n, d));
-        let mut exit_tangent = Array2::<f64>::zeros((n, d));
-        let mut deriv_tangent = Array2::<f64>::zeros((n, d));
-        for (i, (entry, exit)) in rows.into_iter().enumerate() {
-            for k in 0..d {
-                entry_tangent[[i, k]] = entry[k];
-                exit_tangent[[i, k]] = exit[k].0;
-                deriv_tangent[[i, k]] = exit[k].1;
-            }
-        }
-        if entry_tangent
-            .iter()
-            .chain(exit_tangent.iter())
-            .chain(deriv_tangent.iter())
-            .any(|value| !value.is_finite())
-        {
-            return Err(
-                "survival location-scale baseline θ tangents must be finite".to_string(),
-            );
-        }
-        offset_entry += &self.fixed_offset_entry;
-        offset_exit += &self.fixed_offset_exit;
-        derivative_offset_exit += &self.fixed_derivative_offset_exit;
-        Ok(SurvivalLocationScaleBaselineOffsets {
-            baseline_config: config,
-            offset_entry,
-            offset_exit,
-            derivative_offset_exit,
-            tangents: crate::survival::location_scale::SurvivalBaselineThetaTangents {
-                entry: entry_tangent,
-                exit: exit_tangent,
-                deriv: deriv_tangent,
-            },
-        })
-    }
-}
-
-/// The additive time offsets of a latent-survival fit and their first and second
-/// partials with respect to a nonlinear baseline chart, realized at one chart
-/// point (#2714, #2677).
-///
-/// The four channels are the ones the latent row reads through additive offsets:
-/// `q_entry`, `q_exit`, `q̇_exit` and the interval upper bound `q_right`. Each
-/// `*_theta` array is `n × d` and each `*_theta_theta` array is `n × d × d`,
-/// `d = theta.len()`. A loaded/unloaded split's `ln m` axis moves no offset, so
-/// its rows and columns are zero.
-#[derive(Clone, Debug)]
-pub(crate) struct LatentSurvivalOffsetGeometry {
-    pub(crate) baseline_config: SurvivalBaselineConfig,
-    pub(crate) theta: Array1<f64>,
-    pub(crate) offset_entry: Array1<f64>,
-    pub(crate) offset_exit: Array1<f64>,
-    pub(crate) derivative_offset_exit: Array1<f64>,
-    pub(crate) offset_right: Array1<f64>,
-    pub(crate) offset_entry_theta: Array2<f64>,
-    pub(crate) offset_exit_theta: Array2<f64>,
-    pub(crate) derivative_offset_exit_theta: Array2<f64>,
-    pub(crate) offset_right_theta: Array2<f64>,
-    pub(crate) offset_entry_theta_theta: ndarray::Array3<f64>,
-    pub(crate) offset_exit_theta_theta: ndarray::Array3<f64>,
-    pub(crate) derivative_offset_exit_theta_theta: ndarray::Array3<f64>,
-    pub(crate) offset_right_theta_theta: ndarray::Array3<f64>,
-    /// The background components a loaded/unloaded split realizes at this chart
-    /// point; `None` for a fully loaded hazard, whose chart moves only offsets.
+    pub offset_right_theta_second: Array3<f64>,
+    /// The background of a hazard the frailty loads in part.
     pub(crate) unloaded: Option<LatentSurvivalUnloadedGeometry>,
 }
 
@@ -3188,91 +2646,105 @@ pub(crate) struct LatentSurvivalUnloadedGeometry {
     pub(crate) mass_right: Array1<f64>,
 }
 
-/// A nonlinear baseline chart over the prepared offsets of a latent-survival fit
-/// (#2714).
-///
-/// Construction subtracts the seed baseline from the prepared channels once, so
-/// the time-derivative guard offset and every other θ-free part stay frozen, and
-/// a candidate θ adds its own log cumulative hazard back. No time design, knot or
-/// penalty moves with θ. A fully loaded hazard realizes its offsets as that log
-/// cumulative hazard alone. A loaded/unloaded split realizes them as the Gompertz
-/// part's, and realizes the Makeham background as unloaded components.
-#[derive(Clone, Debug)]
-pub(crate) struct LatentSurvivalFrozenOffsetChart {
-    age_entry: Array1<f64>,
-    age_exit: Array1<f64>,
-    /// Interval upper bounds. `None` leaves the `q_right` channel θ-free: the fit
-    /// reads no interval row.
-    age_right: Option<Array1<f64>>,
-    target: SurvivalBaselineTarget,
-    loading: HazardLoading,
-    initial_theta: Array1<f64>,
-    fixed_offset_entry: Array1<f64>,
-    fixed_offset_exit: Array1<f64>,
-    fixed_derivative_offset_exit: Array1<f64>,
-    fixed_offset_right: Array1<f64>,
+/// One offset channel over the rows: its values and its first and second partials. A coordinate the
+/// jets do not have, the log of an unloaded background, moves no offset.
+fn offset_channel(
+    jets: &[BaselineJet],
+    dim: usize,
+    read: fn((f64, f64)) -> f64,
+) -> (Array1<f64>, Array2<f64>, Array3<f64>) {
+    let n = jets.len();
+    let partial = |pair: Option<&(f64, f64)>| pair.map_or(0.0, |&pair| read(pair));
+    (
+        jets.iter().map(|jet| read(jet.value)).collect(),
+        Array2::from_shape_fn((n, dim), |(row, k)| partial(jets[row].first.get(k))),
+        Array3::from_shape_fn((n, dim, dim), |(row, k, l)| {
+            partial(jets[row].second.get(k).and_then(|second| second.get(l)))
+        }),
+    )
 }
 
-impl LatentSurvivalFrozenOffsetChart {
-    /// The chart of `initial_config` over the prepared offsets of a `loading`
-    /// hazard, or `None` for a linear baseline, which has no chart coordinates.
-    pub(crate) fn new(
+/// A nonlinear baseline whose coordinates `θ` the outer optimizer selects together with `ρ`
+/// (#2714, #3413).
+///
+/// Time designs, penalties, wiggle knots and constraints are prepared once, at the seed baseline.
+/// Construction subtracts that baseline from the prepared offsets, and a candidate `θ` adds its own
+/// to the frozen rest (the derivative guard, an offset of the user's). Only the offsets move with
+/// `θ`, and the background of a hazard the frailty loads in part.
+#[derive(Clone, Debug)]
+pub struct SurvivalBaselineOffsetChart {
+    age_entry: Array1<f64>,
+    age_exit: Array1<f64>,
+    age_right: Option<Array1<f64>>,
+    target: SurvivalBaselineTarget,
+    scale: BaselineOffsetScale,
+    initial_theta: Array1<f64>,
+    lower_theta: Array1<f64>,
+    upper_theta: Array1<f64>,
+    /// The rest of the entry, exit, exit-derivative and right offsets.
+    fixed: [Array1<f64>; 4],
+}
+
+impl SurvivalBaselineOffsetChart {
+    /// The chart of `initial_config` over offsets prepared at it, or `None` for the linear
+    /// baseline, which has no coordinates. Without `age_right` the fit reads no interval, and
+    /// `offset_right` does not move.
+    pub fn new(
         age_entry: &Array1<f64>,
         age_exit: &Array1<f64>,
         age_right: Option<&Array1<f64>>,
         initial_config: &SurvivalBaselineConfig,
-        loading: HazardLoading,
-        prepared_offset_entry: &Array1<f64>,
-        prepared_offset_exit: &Array1<f64>,
-        prepared_derivative_offset_exit: &Array1<f64>,
-        prepared_offset_right: &Array1<f64>,
+        scale: impl Into<BaselineOffsetScale>,
+        offset_entry: &Array1<f64>,
+        offset_exit: &Array1<f64>,
+        derivative_offset_exit: &Array1<f64>,
+        offset_right: &Array1<f64>,
     ) -> Result<Option<Self>, String> {
         let Some(initial_theta) = survival_baseline_theta_from_config(initial_config)? else {
             return Ok(None);
         };
-        if matches!(loading, HazardLoading::LoadedVsUnloaded)
-            && initial_config.target != SurvivalBaselineTarget::GompertzMakeham
-        {
-            return Err(format!(
-                "HazardLoading::LoadedVsUnloaded requires --baseline-target gompertz-makeham, got {}",
-                survival_baseline_targetname(initial_config.target)
-            ));
-        }
         let n = age_exit.len();
-        if age_entry.len() != n
-            || age_right.is_some_and(|ages| ages.len() != n)
-            || prepared_offset_entry.len() != n
-            || prepared_offset_exit.len() != n
-            || prepared_derivative_offset_exit.len() != n
-            || prepared_offset_right.len() != n
-        {
+        let lengths = [
+            age_entry.len(),
+            age_right.map_or(n, |ages| ages.len()),
+            offset_entry.len(),
+            offset_exit.len(),
+            derivative_offset_exit.len(),
+            offset_right.len(),
+        ];
+        if lengths.iter().any(|&length| length != n) {
             return Err(format!(
-                "latent survival frozen offset chart length mismatch: exit={n}, entry={}, right={:?}, prepared entry={}, exit={}, derivative={}, right={}",
-                age_entry.len(),
-                age_right.map(|ages| ages.len()),
-                prepared_offset_entry.len(),
-                prepared_offset_exit.len(),
-                prepared_derivative_offset_exit.len(),
-                prepared_offset_right.len(),
+                "survival baseline chart length mismatch: {n} exit ages, and {lengths:?} entry \
+                 ages, right ages and entry, exit, derivative and right offsets"
             ));
         }
+        let fixed = [offset_entry, offset_exit, derivative_offset_exit, offset_right]
+            .map(|offset| offset.clone());
+        if fixed.iter().flatten().any(|value| !value.is_finite()) {
+            return Err("survival baseline chart needs finite prepared offsets".to_string());
+        }
+        let (lower_theta, upper_theta) = survival_baseline_theta_domain(
+            initial_config.target,
+            &initial_theta,
+            age_exit.view(),
+        )?;
         let mut chart = Self {
             age_entry: age_entry.clone(),
             age_exit: age_exit.clone(),
             age_right: age_right.cloned(),
             target: initial_config.target,
-            loading,
+            scale: scale.into(),
             initial_theta: initial_theta.clone(),
-            fixed_offset_entry: prepared_offset_entry.clone(),
-            fixed_offset_exit: prepared_offset_exit.clone(),
-            fixed_derivative_offset_exit: prepared_derivative_offset_exit.clone(),
-            fixed_offset_right: prepared_offset_right.clone(),
+            lower_theta,
+            upper_theta,
+            fixed,
         };
-        let seed = chart.baseline_geometry(initial_config, &initial_theta)?;
-        chart.fixed_offset_entry -= &seed.offset_entry;
-        chart.fixed_offset_exit -= &seed.offset_exit;
-        chart.fixed_derivative_offset_exit -= &seed.derivative_offset_exit;
-        chart.fixed_offset_right -= &seed.offset_right;
+        let seed = chart.baseline_geometry(initial_config, initial_theta)?;
+        let [entry, exit, derivative, right] = &mut chart.fixed;
+        *entry -= &seed.offset_entry;
+        *exit -= &seed.offset_exit;
+        *derivative -= &seed.derivative_offset_exit;
+        *right -= &seed.offset_right;
         Ok(Some(chart))
     }
 
@@ -3280,155 +2752,157 @@ impl LatentSurvivalFrozenOffsetChart {
         &self.initial_theta
     }
 
-    pub(crate) fn theta_domain(&self) -> Result<(Array1<f64>, Array1<f64>), String> {
-        survival_baseline_theta_domain(self.target, &self.initial_theta, self.age_exit.view())
+    /// The finite domain of `θ`, from `survival_baseline_theta_domain`.
+    pub(crate) fn theta_bounds(&self) -> (&Array1<f64>, &Array1<f64>) {
+        (&self.lower_theta, &self.upper_theta)
     }
 
-    /// The prepared offsets moved to the baseline at `theta`, with their partials.
-    /// `theta` is recorded verbatim, for the family's bitwise manifest check.
-    pub(crate) fn evaluate(
-        &self,
-        theta: &Array1<f64>,
-    ) -> Result<LatentSurvivalOffsetGeometry, String> {
+    /// The prepared offsets moved to the baseline at `theta`.
+    pub fn evaluate(&self, theta: &Array1<f64>) -> Result<SurvivalBaselineOffsetGeometry, String> {
         let config = survival_baseline_config_from_theta(self.target, theta)?;
-        let mut geometry = self.baseline_geometry(&config, theta)?;
-        geometry.offset_entry += &self.fixed_offset_entry;
-        geometry.offset_exit += &self.fixed_offset_exit;
-        geometry.derivative_offset_exit += &self.fixed_derivative_offset_exit;
-        geometry.offset_right += &self.fixed_offset_right;
+        let mut geometry = self.baseline_geometry(&config, theta.clone())?;
+        let [entry, exit, derivative, right] = &self.fixed;
+        geometry.offset_entry += entry;
+        geometry.offset_exit += exit;
+        geometry.derivative_offset_exit += derivative;
+        geometry.offset_right += right;
         Ok(geometry)
     }
 
-    /// The parametric baseline `config` alone, whose coordinates are `theta`: `(η, ∂η/∂t)` from
-    /// `evaluate_survival_baseline` and the chart partials from
-    /// `baseline_offset_theta_partials`, per row and channel.
-    ///
-    /// A loaded/unloaded split realizes its offsets from the Gompertz part alone,
-    /// whose partials fill every axis but the last, `ln m`, and realizes the
-    /// Makeham background as unloaded components linear in `m`.
+    /// The offsets of the baseline `config` alone, whose coordinates are `theta`.
     fn baseline_geometry(
         &self,
         config: &SurvivalBaselineConfig,
-        theta: &Array1<f64>,
-    ) -> Result<LatentSurvivalOffsetGeometry, String> {
-        type Channel = ((f64, f64), Vec<(f64, f64)>);
-        let dim = theta.len();
-        let n = self.age_exit.len();
-        let (loaded_config, makeham) = match self.loading {
-            HazardLoading::Full => (config.clone(), None),
-            HazardLoading::LoadedVsUnloaded => {
-                let makeham = config.makeham.ok_or_else(|| {
-                    "gompertz-makeham latent survival chart is missing its makeham rate".to_string()
-                })?;
-                let loaded_config = SurvivalBaselineConfig {
-                    target: SurvivalBaselineTarget::Gompertz,
-                    scale: None,
-                    shape: config.shape,
-                    rate: config.rate,
-                    makeham: None,
-                };
-                (loaded_config, Some(makeham))
-            }
-        };
-        let loaded_dim = if makeham.is_some() { dim - 1 } else { dim };
-        let channel = |age: f64| -> Result<Channel, String> {
-            let value = evaluate_survival_baseline(age, &loaded_config)?;
-            let partials =
-                baseline_offset_theta_partials(age, &loaded_config)?.ok_or_else(|| {
-                    "latent survival nonlinear baseline chart lost its theta partials".to_string()
-                })?;
-            if partials.len() != loaded_dim {
+        theta: Array1<f64>,
+    ) -> Result<SurvivalBaselineOffsetGeometry, String> {
+        let (n, dim) = (self.age_exit.len(), theta.len());
+        let mut loaded_config = config.clone();
+        let mut background = None;
+        if self.scale == BaselineOffsetScale::LogCumulativeHazard(HazardLoading::LoadedVsUnloaded) {
+            if config.target != SurvivalBaselineTarget::GompertzMakeham {
                 return Err(format!(
-                    "latent survival baseline chart has {} partials for the {loaded_dim} loaded coordinates of a {dim}-coordinate theta",
-                    partials.len()
+                    "HazardLoading::LoadedVsUnloaded requires --baseline-target gompertz-makeham, got {}",
+                    survival_baseline_targetname(config.target)
                 ));
             }
-            Ok((value, partials))
-        };
-        type SecondChannel = Vec<Vec<(f64, f64)>>;
-        let second = |age: f64| -> Result<SecondChannel, String> {
-            let partials = log_cumulative_hazard_offset_theta_second_partials(age, &loaded_config)?;
-            if partials.len() != loaded_dim {
-                return Err(format!(
-                    "latent survival baseline chart has {} second partials for the {loaded_dim} loaded coordinates of a {dim}-coordinate theta",
-                    partials.len()
-                ));
-            }
-            Ok(partials)
-        };
-        type RowChannel = (Channel, SecondChannel);
-        let at_age = |age: f64| -> Result<RowChannel, String> { Ok((channel(age)?, second(age)?)) };
-        let rows = (0..n)
-            .into_par_iter()
-            .map(|row| -> Result<(RowChannel, RowChannel, Option<RowChannel>), String> {
-                let entry = at_age(self.age_entry[row])?;
-                let exit = at_age(self.age_exit[row])?;
-                let right = self
-                    .age_right
-                    .as_ref()
-                    .map(|ages| at_age(ages[row]))
-                    .transpose()?;
-                Ok((entry, exit, right))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        let mut geometry = LatentSurvivalOffsetGeometry {
-            baseline_config: config.clone(),
-            theta: theta.clone(),
-            offset_entry: Array1::zeros(n),
-            offset_exit: Array1::zeros(n),
-            derivative_offset_exit: Array1::zeros(n),
-            offset_right: Array1::zeros(n),
-            offset_entry_theta: Array2::zeros((n, dim)),
-            offset_exit_theta: Array2::zeros((n, dim)),
-            derivative_offset_exit_theta: Array2::zeros((n, dim)),
-            offset_right_theta: Array2::zeros((n, dim)),
-            offset_entry_theta_theta: ndarray::Array3::zeros((n, dim, dim)),
-            offset_exit_theta_theta: ndarray::Array3::zeros((n, dim, dim)),
-            derivative_offset_exit_theta_theta: ndarray::Array3::zeros((n, dim, dim)),
-            offset_right_theta_theta: ndarray::Array3::zeros((n, dim, dim)),
-            unloaded: makeham.map(|makeham| LatentSurvivalUnloadedGeometry {
-                axis: loaded_dim,
-                mass_entry: self.age_entry.mapv(|age| makeham * age),
-                mass_exit: self.age_exit.mapv(|age| makeham * age),
-                hazard_exit: Array1::from_elem(n, makeham),
-                mass_right: self
-                    .age_right
-                    .as_ref()
-                    .map_or_else(|| Array1::zeros(n), |ages| ages.mapv(|age| makeham * age)),
-            }),
-        };
-        for (row, ((entry, entry_second), (exit, exit_second), right)) in
-            rows.into_iter().enumerate()
-        {
-            geometry.offset_entry[row] = entry.0.0;
-            geometry.offset_exit[row] = exit.0.0;
-            geometry.derivative_offset_exit[row] = exit.0.1;
-            for axis in 0..loaded_dim {
-                geometry.offset_entry_theta[[row, axis]] = entry.1[axis].0;
-                geometry.offset_exit_theta[[row, axis]] = exit.1[axis].0;
-                geometry.derivative_offset_exit_theta[[row, axis]] = exit.1[axis].1;
-                for other in 0..loaded_dim {
-                    geometry.offset_entry_theta_theta[[row, axis, other]] =
-                        entry_second[axis][other].0;
-                    geometry.offset_exit_theta_theta[[row, axis, other]] =
-                        exit_second[axis][other].0;
-                    geometry.derivative_offset_exit_theta_theta[[row, axis, other]] =
-                        exit_second[axis][other].1;
-                }
-            }
-            if let Some((((value, _), partials), right_second)) = right {
-                geometry.offset_right[row] = value;
-                for axis in 0..loaded_dim {
-                    geometry.offset_right_theta[[row, axis]] = partials[axis].0;
-                    for other in 0..loaded_dim {
-                        geometry.offset_right_theta_theta[[row, axis, other]] =
-                            right_second[axis][other].0;
-                    }
-                }
-            }
+            loaded_config.target = SurvivalBaselineTarget::Gompertz;
+            background = loaded_config.makeham.take();
         }
-        Ok(geometry)
+        let jets = |ages: &Array1<f64>, zero_at_origin: bool| {
+            (0..n)
+                .into_par_iter()
+                .map(|row| -> Result<BaselineJet, String> {
+                    let age = ages[row];
+                    if age == 0.0 && zero_at_origin {
+                        return Ok(BaselineJet::zero(dim));
+                    }
+                    let jet = match self.scale {
+                        BaselineOffsetScale::LogCumulativeHazard(_) => {
+                            log_cumulative_hazard_jet(age, &loaded_config)?
+                        }
+                        BaselineOffsetScale::Probit => BaselineHazard::new(age, &loaded_config)?
+                            .ok_or_else(|| {
+                                "a linear survival baseline has no θ geometry".to_string()
+                            })?
+                            .probit_jet(age)?,
+                    };
+                    if !jet.is_finite() {
+                        return Err(format!(
+                            "survival baseline {config:?} has a non-finite offset or θ-partial at \
+                             age {age} (row {row})"
+                        ));
+                    }
+                    Ok(jet)
+                })
+                .collect::<Result<Vec<_>, String>>()
+        };
+        // No likelihood reads the entry of a row that enters at the origin, and the probit families
+        // anchor `S(0) = 1` themselves.
+        let entry = jets(&self.age_entry, true)?;
+        let exit = jets(&self.age_exit, self.scale == BaselineOffsetScale::Probit)?;
+        let (offset_entry, offset_entry_theta_first, offset_entry_theta_second) =
+            offset_channel(&entry, dim, |(offset, _)| offset);
+        let (offset_exit, offset_exit_theta_first, offset_exit_theta_second) =
+            offset_channel(&exit, dim, |(offset, _)| offset);
+        let (
+            derivative_offset_exit,
+            derivative_offset_exit_theta_first,
+            derivative_offset_exit_theta_second,
+        ) = offset_channel(&exit, dim, |(_, derivative)| derivative);
+        let (offset_right, offset_right_theta_first, offset_right_theta_second) =
+            match &self.age_right {
+                Some(ages) => offset_channel(&jets(ages, false)?, dim, |(offset, _)| offset),
+                None => (
+                    Array1::zeros(n),
+                    Array2::zeros((n, dim)),
+                    Array3::zeros((n, dim, dim)),
+                ),
+            };
+        let unloaded = background.map(|makeham| LatentSurvivalUnloadedGeometry {
+            axis: dim - 1,
+            mass_entry: self.age_entry.mapv(|age| makeham * age),
+            mass_exit: self.age_exit.mapv(|age| makeham * age),
+            hazard_exit: Array1::from_elem(n, makeham),
+            mass_right: self
+                .age_right
+                .as_ref()
+                .map_or_else(|| Array1::zeros(n), |ages| ages.mapv(|age| makeham * age)),
+        });
+        Ok(SurvivalBaselineOffsetGeometry {
+            baseline_config: config.clone(),
+            theta,
+            offset_entry,
+            offset_exit,
+            derivative_offset_exit,
+            offset_right,
+            offset_entry_theta_first,
+            offset_exit_theta_first,
+            derivative_offset_exit_theta_first,
+            offset_right_theta_first,
+            offset_entry_theta_second,
+            offset_exit_theta_second,
+            derivative_offset_exit_theta_second,
+            offset_right_theta_second,
+            unloaded,
+        })
     }
+}
+
+/// The probit offsets of the baseline `cfg` with nothing frozen beside them, or `None` for the
+/// linear baseline.
+#[cfg(test)]
+pub(crate) fn build_survival_marginal_slope_baseline_geometry(
+    age_entry: &Array1<f64>,
+    age_exit: &Array1<f64>,
+    cfg: &SurvivalBaselineConfig,
+) -> Result<Option<SurvivalBaselineOffsetGeometry>, String> {
+    let zeros = Array1::zeros(age_exit.len());
+    SurvivalBaselineOffsetChart::new(
+        age_entry,
+        age_exit,
+        None,
+        cfg,
+        BaselineOffsetScale::Probit,
+        &zeros,
+        &zeros,
+        &zeros,
+        &zeros,
+    )?
+    .map(|chart| chart.baseline_geometry(cfg, chart.initial_theta.clone()))
+    .transpose()
+}
+
+/// `(ln H, d ln H/dt)` with first and second partials.
+fn log_cumulative_hazard_jet(
+    age: f64,
+    cfg: &SurvivalBaselineConfig,
+) -> Result<BaselineJet, String> {
+    let (first, second) = baseline_offset_theta_jets(age, cfg)?;
+    Ok(BaselineJet {
+        value: evaluate_survival_baseline(age, cfg)?,
+        first,
+        second,
+    })
 }
 
 /// The first and second θ-partials of the log-cumulative-hazard baseline
@@ -3442,16 +2916,7 @@ pub fn baseline_offset_theta_jets(
 ) -> Result<(Vec<(f64, f64)>, Vec<Vec<(f64, f64)>>), String> {
     let first = baseline_offset_theta_partials(age, cfg)?
         .ok_or_else(|| "a baseline with no θ-parameters has no θ-jets".to_string())?;
-    let second = log_cumulative_hazard_offset_theta_second_partials(age, cfg)?;
-    if second.len() != first.len() || second.iter().any(|row| row.len() != first.len()) {
-        return Err(format!(
-            "baseline θ-jets disagree on the dimension: {} first partials, {}×{} second",
-            first.len(),
-            second.len(),
-            second.first().map_or(0, Vec::len)
-        ));
-    }
-    Ok((first, second))
+    Ok((first, log_cumulative_hazard_offset_theta_second_partials(age, cfg)?))
 }
 
 /// Second partials `(∂²η/∂θ_k∂θ_l, ∂²o_D/∂θ_k∂θ_l)` of the log-cumulative-hazard
@@ -4192,21 +3657,8 @@ mod tests {
         SurvivalLikelihoodMode::LatentBinary,
     ];
 
-    use super::{
-        SURVIVAL_TIME_FLOOR, SurvivalBaselineConfig, SurvivalBaselineTarget, SurvivalLikelihoodMode,
-        SurvivalMarginalSlopeFrozenOffsetChart, SurvivalTimeBasisConfig,
-        baseline_chain_rule_gradient, baseline_offset_theta_partials,
-        build_survival_marginal_slope_baseline_geometry,
-        build_survival_marginal_slope_baseline_offsets, build_survival_time_basis,
-        build_survival_timewiggle_from_baseline, evaluate_survival_baseline,
-        evaluate_survival_marginal_slope_baseline, fitted_weibull_baseline_from_linear_time_beta,
-        gompertz_cumulative_shape_derivative, gompertz_cumulative_shape_second_derivative,
-        gompertz_first_shape_series_switch, gompertz_second_shape_series_switch,
-        marginal_slope_baseline_offset_theta_partials, resolve_survival_time_anchor_for_mode,
-        survival_baseline_config_from_theta, survival_baseline_theta_from_config,
-        survival_data_is_left_truncated, survival_earliest_entry_time_anchor,
-        survival_robust_interior_time_anchor,
-    };
+    use super::{SURVIVAL_TIME_FLOOR,SurvivalBaselineConfig, SurvivalBaselineTarget, SurvivalLikelihoodMode, BaselineOffsetScale, SurvivalBaselineOffsetChart, SurvivalTimeBasisConfig, baseline_chain_rule_gradient, baseline_offset_theta_partials, build_survival_marginal_slope_baseline_geometry, build_survival_marginal_slope_baseline_offsets, build_survival_time_basis, build_survival_timewiggle_from_baseline, evaluate_survival_baseline, evaluate_survival_marginal_slope_baseline, fitted_weibull_baseline_from_linear_time_beta, gompertz_cumulative_shape_derivative, gompertz_cumulative_shape_second_derivative, gompertz_first_shape_series_switch, gompertz_offset_shape_series_switch, gompertz_second_shape_series_switch, gompertz_shape_derivatives, gompertz_hazard_components, marginal_slope_baseline_offset_theta_partials, resolve_survival_time_anchor_for_mode, survival_baseline_config_from_theta, survival_baseline_theta_from_config, survival_data_is_left_truncated, survival_earliest_entry_time_anchor, survival_robust_interior_time_anchor};
+    use super::optimize_survival_baseline_config;
     use super::{
         center_survival_time_designs_at_anchor, evaluate_survival_time_basis_row,
         resolved_survival_time_basis_config_from_build,
@@ -4228,7 +3680,6 @@ mod tests {
     /// residual reproduces the prepared offsets at the seed.
     #[test]
     fn location_scale_baseline_chart_tangents_match_finite_difference_3413() {
-        use super::SurvivalLocationScaleBaselineChart;
         use gam_problem::{InverseLink, StandardLink};
         let seed = SurvivalBaselineConfig {
             target: SurvivalBaselineTarget::GompertzMakeham,
@@ -4254,16 +3705,24 @@ mod tests {
             let prepared_entry = &seed_entry + &guard;
             let prepared_exit = &seed_exit - &guard;
             let prepared_deriv = &seed_deriv + &guard;
-            let chart = SurvivalLocationScaleBaselineChart::new(
+            let scale = if super::location_scale_uses_probit_survival_baseline(Some(&link)) {
+                BaselineOffsetScale::Probit
+            } else {
+                super::HazardLoading::Full.into()
+            };
+            let chart = SurvivalBaselineOffsetChart::new(
                 &age_entry,
                 &age_exit,
+                None,
                 &seed,
-                &link,
+                scale,
                 &prepared_entry,
                 &prepared_exit,
                 &prepared_deriv,
+                &Array1::zeros(age_exit.len()),
             )
-            .expect("chart");
+            .expect("chart")
+            .expect("a nonlinear baseline");
             let theta0 = chart.initial_theta().clone();
             let at_seed = chart.evaluate(&theta0).expect("seed realization");
             for i in 0..age_exit.len() {
@@ -4285,12 +3744,12 @@ mod tests {
                 let plus = chart.evaluate(&plus).expect("plus");
                 let minus = chart.evaluate(&minus).expect("minus");
                 let channels = [
-                    (&plus.offset_entry, &minus.offset_entry, &at_seed.tangents.entry),
-                    (&plus.offset_exit, &minus.offset_exit, &at_seed.tangents.exit),
+                    (&plus.offset_entry, &minus.offset_entry, &at_seed.offset_entry_theta_first),
+                    (&plus.offset_exit, &minus.offset_exit, &at_seed.offset_exit_theta_first),
                     (
                         &plus.derivative_offset_exit,
                         &minus.derivative_offset_exit,
-                        &at_seed.tangents.deriv,
+                        &at_seed.derivative_offset_exit_theta_first,
                     ),
                 ];
                 for (channel, (up, down, tangent)) in channels.into_iter().enumerate() {
@@ -4305,7 +3764,7 @@ mod tests {
                 }
             }
             assert!(
-                at_seed.tangents.entry.row(0).iter().all(|value| *value == 0.0),
+                at_seed.offset_entry_theta_first.row(0).iter().all(|value| *value == 0.0),
                 "an origin-entry row carries no entry tangent"
             );
         }
@@ -4449,6 +3908,20 @@ mod tests {
         }
     }
 
+    /// The origin convention is the likelihood engines' own: an entry exactly at
+    /// the threshold is still "at the origin", one above it is delayed entry.
+    #[test]
+    fn left_truncation_predicate_uses_the_engine_origin_threshold() {
+        assert!(!survival_data_is_left_truncated(&array![
+            0.0,
+            ENTRY_AT_ORIGIN_THRESHOLD
+        ]));
+        assert!(survival_data_is_left_truncated(&array![
+            0.0,
+            ENTRY_AT_ORIGIN_THRESHOLD * 1.000_001
+        ]));
+    }
+
     /// gnomon#2336: gating an origin entry must be the limit of delayed entry,
     /// not a jump. A row entering at `ε` below the first exit reads the time
     /// basis on its linear lower tail, so at fixed coefficients its entry index
@@ -4520,6 +3993,25 @@ mod tests {
             "the origin stand-in {at_origin} must sit at the left boundary, above the tail value {at_1e2}"
         );
         assert!(entry_factor(at_origin) < gap_1e4);
+    }
+
+    /// Odd row counts take the true middle exit; the anchor is always floored so
+    /// `log(anchor)` stays finite.
+    #[test]
+    fn robust_interior_anchor_is_the_median_and_is_floored() {
+        assert!(
+            (survival_robust_interior_time_anchor(&array![30.0, 12.0, 18.0])
+                .expect("odd-count median")
+                - 18.0)
+                .abs()
+                <= 1e-12
+        );
+        assert_eq!(
+            survival_robust_interior_time_anchor(&array![0.0, 0.0]).expect("zero exits"),
+            SURVIVAL_TIME_FLOOR
+        );
+        assert!(survival_robust_interior_time_anchor(&Array1::<f64>::zeros(0)).is_err());
+        assert!(survival_earliest_entry_time_anchor(&Array1::<f64>::zeros(0)).is_err());
     }
 
     /// The MECHANISM behind the rule, measured rather than asserted (#751/#1790,
@@ -4635,6 +4127,34 @@ mod tests {
             "the robust interior anchor must leave the trend coordinate two-signed \
              (the exit-event likelihood then pins the linear trend); measured \
              {robust_sign} of rows sharing one sign"
+        );
+    }
+
+    /// `SURVIVAL_LIKELIHOOD_MODES` must list every variant, or the cross-mode
+    /// contracts above silently stop covering one. The `match` is what enforces
+    /// it: adding a variant to the enum breaks this compilation until the new
+    /// mode is added to the array too.
+    #[test]
+    fn survival_likelihood_modes_is_exhaustive() {
+        fn slot(mode: SurvivalLikelihoodMode) -> usize {
+            match mode {
+                SurvivalLikelihoodMode::Transformation => 0,
+                SurvivalLikelihoodMode::Weibull => 1,
+                SurvivalLikelihoodMode::LocationScale => 2,
+                SurvivalLikelihoodMode::MarginalSlope => 3,
+                SurvivalLikelihoodMode::Latent => 4,
+                SurvivalLikelihoodMode::LatentBinary => 5,
+            }
+        }
+        let mut seen = [false; 6];
+        for mode in SURVIVAL_LIKELIHOOD_MODES {
+            let slot = slot(mode);
+            assert!(!seen[slot], "{mode:?} listed twice");
+            seen[slot] = true;
+        }
+        assert!(
+            seen.iter().all(|&hit| hit),
+            "SURVIVAL_LIKELIHOOD_MODES is missing a variant: {seen:?}"
         );
     }
 
@@ -4971,15 +4491,19 @@ mod tests {
         )
         .expect("initial baseline geometry")
         .expect("Weibull is a nonlinear chart");
-        let chart = SurvivalMarginalSlopeFrozenOffsetChart::new(
+        let chart = SurvivalBaselineOffsetChart::new(
             &age_entry,
             &age_exit,
+            None,
             &initial_config,
+            BaselineOffsetScale::Probit,
             &baseline.offset_entry,
             &baseline.offset_exit,
             &baseline.derivative_offset_exit,
+            &Array1::zeros(age_exit.len()),
         )
-        .expect("freeze the Weibull chart");
+        .expect("freeze the Weibull chart")
+        .expect("a nonlinear chart");
 
         // `θ₄ = ±1e-5` are the two coordinates the acceptance fixture's
         // certificate probe refused on BOTH sides; `1e-5` comes back 57_269
@@ -5009,6 +4533,127 @@ mod tests {
                      manifest check is bitwise"
                 );
             }
+        }
+    }
+
+    /// The frozen chart's domain is derived from the gradient resolution, not
+    /// handed in (SPEC rule 20): `ln(1/√ε)` e-folds either side of the seed on
+    /// every log-scale coordinate, and the same e-folds at the oldest exit age
+    /// on the Gompertz shape.
+    #[test]
+    fn a_frozen_baseline_chart_derives_its_domain_from_the_gradient_resolution() {
+        let e_folds = -gam_problem::log_gradient_resolution();
+        let age_entry = array![0.0, 0.75, 2.0];
+        let age_exit = array![1.5, 3.0, 5.5];
+        let cases = [
+            (
+                SurvivalBaselineConfig {
+                    target: SurvivalBaselineTarget::Weibull,
+                    scale: Some(2.0),
+                    shape: Some(1.3),
+                    rate: None,
+                    makeham: None,
+                },
+                vec![e_folds, e_folds],
+            ),
+            (
+                SurvivalBaselineConfig {
+                    target: SurvivalBaselineTarget::GompertzMakeham,
+                    scale: None,
+                    shape: Some(0.04),
+                    rate: Some(0.013),
+                    makeham: Some(0.002),
+                },
+                vec![e_folds, e_folds / 5.5, e_folds],
+            ),
+        ];
+        for (config, radii) in cases {
+            let baseline =
+                build_survival_marginal_slope_baseline_geometry(&age_entry, &age_exit, &config)
+                    .expect("initial baseline geometry")
+                    .expect("a nonlinear chart");
+            let chart = SurvivalBaselineOffsetChart::new(
+                &age_entry,
+                &age_exit,
+                None,
+                &config,
+                BaselineOffsetScale::Probit,
+                &baseline.offset_entry,
+                &baseline.offset_exit,
+                &baseline.derivative_offset_exit,
+                &Array1::zeros(age_exit.len()),
+            )
+            .expect("freeze the chart")
+            .expect("a nonlinear chart");
+            let seed = chart.initial_theta();
+            let (lower, upper) = chart.theta_bounds();
+            assert_eq!(seed.len(), radii.len(), "chart coordinate count");
+            let weibull_shape_axis = config.target == SurvivalBaselineTarget::Weibull;
+            for axis in 0..seed.len() {
+                assert_eq!(
+                    upper[axis],
+                    seed[axis] + radii[axis],
+                    "upper edge of chart axis {axis} of {}",
+                    seed.len()
+                );
+                if weibull_shape_axis && axis == 1 {
+                    // #2969: the Weibull chart's log-shape runs DOWN to the
+                    // log-normal limit, and the interval ends where the
+                    // published scale leaves the normal f64 range, not at the
+                    // gradient resolution. The face is checked against that
+                    // definition, not against a literal: one step further down
+                    // must publish a scale below the smallest normal f64, and
+                    // the face itself must publish one at or above it, both at
+                    // the box's upper slope.
+                    assert!(
+                        lower[axis] > seed[axis] - radii[axis],
+                        "the representability face must bind before the resolution radius on \
+                         this seed: face {}, resolution edge {}",
+                        lower[axis],
+                        seed[axis] - radii[axis]
+                    );
+                    let face_scale = super::weibull_chart_log_scale(upper[0], lower[axis]);
+                    assert!(
+                        face_scale >= f64::MIN_POSITIVE.ln(),
+                        "the face publishes ln λ = {face_scale}, below the smallest normal f64"
+                    );
+                    let below =
+                        super::weibull_chart_log_scale(upper[0], lower[axis] - f64::EPSILON.sqrt());
+                    assert!(
+                        below < f64::MIN_POSITIVE.ln(),
+                        "the face is not the crossing: one √ε step below it still publishes \
+                         ln λ = {below}"
+                    );
+                } else {
+                    assert_eq!(
+                        lower[axis],
+                        seed[axis] - radii[axis],
+                        "lower edge of chart axis {axis} of {}",
+                        seed.len()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn marginal_slope_baseline_theta_partials_match_fd_for_gompertz_makeham() {
+        let cfg = SurvivalBaselineConfig {
+            target: SurvivalBaselineTarget::GompertzMakeham,
+            scale: None,
+            shape: Some(0.04),
+            rate: Some(0.013),
+            makeham: Some(0.002),
+        };
+        let age = 17.0;
+        let analytic = marginal_slope_baseline_offset_theta_partials(age, &cfg)
+            .expect("partials")
+            .expect("nonlinear");
+        let fd = fd_marginal_slope_baseline_offset(age, &cfg, &[1e-5, 1e-5, 1e-5]);
+        assert_eq!(analytic.len(), fd.len());
+        for (k, ((aq, aqt), (fq, fqt))) in analytic.iter().zip(fd.iter()).enumerate() {
+            assert_close(*aq, *fq, 1e-6, &format!("gm-probit q theta[{k}]"));
+            assert_close(*aqt, *fqt, 1e-6, &format!("gm-probit q' theta[{k}]"));
         }
     }
 
@@ -5393,6 +5038,56 @@ mod tests {
         );
     }
 
+    /// gam#2714: do not execute a nested REML objective twice when the outer
+    /// engine requests cost and derivatives consecutively at one theta.
+    #[test]
+    fn baseline_optimizer_reuses_cost_evaluation_for_gradient_at_same_theta_2714() {
+        use std::cell::RefCell;
+
+        let initial = SurvivalBaselineConfig {
+            target: SurvivalBaselineTarget::Weibull,
+            scale: Some(2.0),
+            shape: Some(1.5),
+            rate: None,
+            makeham: None,
+        };
+        let previous_theta = RefCell::new(None::<Array1<f64>>);
+        let fitted = optimize_survival_baseline_config(
+            &initial,
+            ndarray::array![1.5, 3.0, 5.5].view(),
+            "#2714 duplicate-evaluation regression",
+            |cfg| {
+                let theta = survival_baseline_theta_from_config(cfg)?
+                    .expect("Weibull baseline exposes theta");
+                assert_ne!(
+                    previous_theta.borrow().as_ref(),
+                    Some(&theta),
+                    "the adapter re-executed the expensive objective at the same theta"
+                );
+                *previous_theta.borrow_mut() = Some(theta.clone());
+                Ok((
+                    theta.dot(&theta),
+                    theta.mapv(|value| 2.0 * value),
+                    Array2::<f64>::eye(theta.len()) * 2.0,
+                ))
+            },
+        )
+        .expect("strictly convex baseline objective converges");
+
+        let theta = survival_baseline_theta_from_config(&fitted)
+            .expect("valid fitted baseline")
+            .expect("Weibull baseline exposes theta");
+        // The search certifies its optimum to the criterion's statistical
+        // resolution `τ_stat = 1/(2n)` over the `n = 3` exit ages: the decrease
+        // it leaves, `θ·θ` on this quadratic whose minimum is 0, is at most that.
+        let resolution = gam_solve::rho_optimizer::criterion_statistical_resolution(3)
+            .expect("three exit ages resolve the criterion");
+        assert!(
+            theta.dot(&theta) <= resolution,
+            "fitted theta {theta:?} leaves more than the resolution {resolution} undescended"
+        );
+    }
+
     /// Weibull (dim=2) companion to
     /// `gompertz_makeham_baseline_chain_rule_gradient_matches_finite_difference`.
     ///
@@ -5564,6 +5259,130 @@ mod tests {
     }
 
     #[test]
+    fn gompertz_offset_partials_match_central_diff() {
+        // Several (rate, shape, age) combinations spanning the small-shape
+        // Taylor branch (`shape·t` below its switch) and the closed-form branch,
+        // plus sign-reversed shape.
+        let cases = [
+            (0.5_f64, 0.01_f64, 30.0_f64),
+            (0.2, 0.05, 60.0),
+            (1.0, 0.001, 10.0),
+            (0.4, 5e-11, 25.0),
+            (0.4, -5e-11, 25.0),
+            (0.3, -0.02, 40.0),
+            (0.8, 0.2, 5.0),
+        ];
+        for &(rate, shape, age) in &cases {
+            let cfg = SurvivalBaselineConfig {
+                target: SurvivalBaselineTarget::Gompertz,
+                scale: None,
+                shape: Some(shape),
+                rate: Some(rate),
+                makeham: None,
+            };
+            let analytic = baseline_offset_theta_partials(age, &cfg)
+                .expect("ok")
+                .expect("non-linear");
+            // Keep the FD probe inside the Taylor branch for tiny |shape| so
+            // the numeric derivative matches the same small-shape map as the
+            // analytic helper. log_rate always uses the normal step — rate
+            // is a moderate-scale parameter and a 1e-11 step would swamp the
+            // FD with cancellation noise.
+            let h_shape = if shape.abs() < 1e-9 { 1e-11 } else { 1e-5 };
+            let fd = fd_baseline_offset(age, &cfg, &[1e-5, h_shape]);
+            assert_eq!(analytic.len(), 2);
+            // Gompertz θ=(log_rate, shape). Rate channel: ∂eta/∂log_rate=1, ∂o_D/∂log_rate=0.
+            assert_close(
+                analytic[0].0,
+                fd[0].0,
+                1e-7,
+                &format!("gompertz ∂eta/∂log_rate (rate={rate}, shape={shape}, age={age})"),
+            );
+            assert_close(
+                analytic[0].1,
+                fd[0].1,
+                1e-7,
+                &format!("gompertz ∂o_D/∂log_rate (rate={rate}, shape={shape}, age={age})"),
+            );
+            // shape channel — larger tol because finite-differencing near
+            // shape=0 amplifies rounding; 1e-5 is fine.
+            assert_close(
+                analytic[1].0,
+                fd[1].0,
+                1e-5,
+                &format!("gompertz ∂eta/∂shape (rate={rate}, shape={shape}, age={age})"),
+            );
+            assert_close(
+                analytic[1].1,
+                fd[1].1,
+                1e-5,
+                &format!("gompertz ∂o_D/∂shape (rate={rate}, shape={shape}, age={age})"),
+            );
+        }
+    }
+
+    #[test]
+    fn gompertz_offset_partials_log_rate_channel_is_trivial() {
+        // Pure Gompertz: rate cancels in o_D, so ∂o_D/∂log_rate must be
+        // exactly 0 and ∂eta/∂log_rate must be exactly 1. Verify the
+        // analytic implementation returns the exact values, not FD-close.
+        let cfg = SurvivalBaselineConfig {
+            target: SurvivalBaselineTarget::Gompertz,
+            scale: None,
+            shape: Some(0.05),
+            rate: Some(0.3),
+            makeham: None,
+        };
+        let partials = baseline_offset_theta_partials(42.0, &cfg)
+            .expect("ok")
+            .expect("non-linear");
+        assert_eq!(partials[0].0, 1.0);
+        assert_eq!(partials[0].1, 0.0);
+    }
+
+    #[test]
+    fn gompertz_offset_partials_small_shape_taylor_agrees_with_direct_branch() {
+        // `gompertz_shape_derivatives` switches from its Taylor series to the closed
+        // form at `|shape·t| = gompertz_offset_shape_series_switch()`, where the two
+        // routes' error bounds cross at `6ε/|x|`, about `1.6e-12`. Straddle the switch
+        // on both signs and hold both sides to that bound against the series carried
+        // two orders further, whose own truncation at these `x` is below `1e-20`.
+        let age = 25.0;
+        let t = age;
+        let switch = gompertz_offset_shape_series_switch();
+        let bound = 6.0 * f64::EPSILON / switch + 32.0 * f64::EPSILON;
+        for factor in [0.5, 0.9, 1.1, 2.0, -0.9, -1.1] {
+            let x = factor * switch;
+            let (d_eta, d_od) = gompertz_shape_derivatives(age, x / age);
+            let d_eta_ref = t * (0.5 + x / 12.0 - x.powi(3) / 720.0 + x.powi(5) / 30240.0);
+            let dlog_ref = t * (0.5 - x / 12.0 + x.powi(3) / 720.0 - x.powi(5) / 30240.0);
+            let od_ref =
+                (1.0 + x / 2.0 + x * x / 12.0 - x.powi(4) / 720.0 + x.powi(6) / 30240.0) / t;
+            let d_od_ref = od_ref * dlog_ref;
+            let eta_error = ((d_eta - d_eta_ref) / d_eta_ref).abs();
+            let od_error = ((d_od - d_od_ref) / d_od_ref).abs();
+            assert!(
+                eta_error <= bound,
+                "x = {x:e}: ∂η/∂shape relative error {eta_error:e} > {bound:e}"
+            );
+            assert!(
+                od_error <= bound,
+                "x = {x:e}: ∂o_D/∂shape relative error {od_error:e} > {bound:e}"
+            );
+        }
+        // The public entry reaches the same helper.
+        let cfg = SurvivalBaselineConfig {
+            target: SurvivalBaselineTarget::Gompertz,
+            scale: None,
+            shape: Some(0.9 * switch / age),
+            rate: Some(0.4),
+            makeham: None,
+        };
+        let partials = baseline_offset_theta_partials(age, &cfg).expect("ok").expect("nl");
+        assert_eq!(partials[1], gompertz_shape_derivatives(age, 0.9 * switch / age));
+    }
+
+    #[test]
     fn gompertz_hazard_shape_series_switches_hold_their_derived_errors() {
         // `∂H_G/∂shape = rate·t²·φ₁(x)` and `∂²H_G/∂shape² = rate·t³·φ₂(x)` switch to
         // their three-term series below the crossings of the two routes' error
@@ -5619,6 +5438,117 @@ mod tests {
     // ----------------------------------------------------------------------
 
     #[test]
+    fn gompertz_hazard_shape_derivatives_match_central_diff() {
+        // shape stays well above the 1e-10 Taylor cutoff so the exact
+        // closed-form branch is exercised and the expm1/exp arithmetic is
+        // numerically clean. FD on the analytic value/first-derivative
+        // confirms the first and second shape derivatives.
+        let cases = [
+            (10.0_f64, 0.012_f64, 0.05_f64),
+            (2.5, 0.5, 0.2),
+            (15.0, 0.003, 0.01),
+            (40.0, 0.3, 0.001),
+        ];
+        let h = 1e-6;
+        for &(age, rate, shape) in &cases {
+            // First shape derivative of (H_G, h_G) vs central diff of value.
+            let (d_cum, d_inst) = gompertz_cumulative_shape_derivative(age, rate, shape);
+            let (cum_p, inst_p) = gompertz_hazard_components(age, rate, shape + h);
+            let (cum_m, inst_m) = gompertz_hazard_components(age, rate, shape - h);
+            assert_close(
+                d_cum,
+                (cum_p - cum_m) / (2.0 * h),
+                1e-6,
+                &format!("∂H_G/∂shape (age={age}, rate={rate}, shape={shape})"),
+            );
+            assert_close(
+                d_inst,
+                (inst_p - inst_m) / (2.0 * h),
+                1e-6,
+                &format!("∂h_G/∂shape (age={age}, rate={rate}, shape={shape})"),
+            );
+
+            // Second shape derivative vs central diff of the first derivative.
+            let (d2_cum, d2_inst) = gompertz_cumulative_shape_second_derivative(age, rate, shape);
+            let (dcum_p, dinst_p) = gompertz_cumulative_shape_derivative(age, rate, shape + h);
+            let (dcum_m, dinst_m) = gompertz_cumulative_shape_derivative(age, rate, shape - h);
+            assert_close(
+                d2_cum,
+                (dcum_p - dcum_m) / (2.0 * h),
+                1e-5,
+                &format!("∂²H_G/∂shape² (age={age}, rate={rate}, shape={shape})"),
+            );
+            assert_close(
+                d2_inst,
+                (dinst_p - dinst_m) / (2.0 * h),
+                1e-5,
+                &format!("∂²h_G/∂shape² (age={age}, rate={rate}, shape={shape})"),
+            );
+        }
+    }
+
+    #[test]
+    fn gompertz_hazard_shape_derivatives_small_shape_match_analytic_limit() {
+        // At small x = shape·age the shape derivatives collapse to closed-form
+        // limits. These MUST hold even for large ages with tiny shapes, which
+        // is precisely the regime where the (cancelling) exact branch loses all
+        // precision and the x-based pivot routes to the Taylor branch.
+        //   ∂H_G/∂shape   -> rate·t²/2
+        //   ∂h_G/∂shape   -> rate·t
+        //   ∂²H_G/∂shape² -> rate·t³/3
+        //   ∂²h_G/∂shape² -> rate·t²
+        // The bug this guards: the second derivative's old `shape < 1e-10`
+        // pivot ignored `age`, so e.g. (age=100, shape=1e-5 -> x=1e-3) took the
+        // cancelling exact branch and returned a wildly wrong curvature.
+        let cases = [
+            (25.0_f64, 0.4_f64, 1e-9_f64),
+            (100.0, 0.4, 1e-6),   // x = 1e-4
+            (100.0, 0.012, 1e-6), // x = 1e-4, the old-pivot band (large age, tiny shape)
+            (50.0, 1.2, 1e-8),
+        ];
+        // NOTE: every quantity below is compared against its shape->0 *limit*.
+        // For the cancelling cumulative branches (∂H/∂shape, ∂²H/∂shape²,
+        // ∂²h/∂shape²) the limit is the correct shape->0 target and the
+        // implementation routes through Taylor in this band. But the
+        // instantaneous first derivative ∂h_G/∂shape = rate·age·e^x carries NO
+        // cancellation: it is exact, and its departure from the limit rate·t is
+        // a genuine O(x) effect. At x=1e-3 that departure is ~1.2e-3 (> tol),
+        // so the cases here keep x <= 1e-4 where the limit is a valid 1e-3
+        // oracle for *all four* quantities. The cancelling-branch regression at
+        // larger x is covered by gompertz_second_shape_derivative_is_accurate_in_old_pivot_gap.
+        for &(age, rate, shape) in &cases {
+            let t = age;
+            let (d_cum, d_inst) = gompertz_cumulative_shape_derivative(age, rate, shape);
+            assert_close(
+                d_cum,
+                rate * t * t / 2.0,
+                1e-3,
+                &format!("∂H_G/∂shape limit (age={age}, shape={shape})"),
+            );
+            assert_close(
+                d_inst,
+                rate * t,
+                1e-3,
+                &format!("∂h_G/∂shape limit (age={age}, shape={shape})"),
+            );
+
+            let (d2_cum, d2_inst) = gompertz_cumulative_shape_second_derivative(age, rate, shape);
+            assert_close(
+                d2_cum,
+                rate * t * t * t / 3.0,
+                1e-3,
+                &format!("∂²H_G/∂shape² limit (age={age}, shape={shape})"),
+            );
+            assert_close(
+                d2_inst,
+                rate * t * t,
+                1e-3,
+                &format!("∂²h_G/∂shape² limit (age={age}, shape={shape})"),
+            );
+        }
+    }
+
+    #[test]
     fn gompertz_second_shape_derivative_is_accurate_in_old_pivot_gap() {
         // Regression: in the band shape ∈ [1e-10, ~1e-4] with a realistic age,
         // the OLD `shape < 1e-10` pivot sent ∂²H_G/∂shape² through the
@@ -5644,6 +5574,46 @@ mod tests {
                 1e-3,
                 &format!("∂²H_G/∂shape² in old-pivot gap (age={age}, shape=1e-{k})"),
             );
+        }
+    }
+
+    #[test]
+    fn weibull_offset_partials_match_central_diff() {
+        let cases = [
+            (0.5_f64, 1.2_f64, 25.0_f64),
+            (2.0, 0.8, 60.0),
+            (0.1, 3.0, 10.0),
+        ];
+        for &(scale, shape, age) in &cases {
+            let cfg = SurvivalBaselineConfig {
+                target: SurvivalBaselineTarget::Weibull,
+                scale: Some(scale),
+                shape: Some(shape),
+                rate: None,
+                makeham: None,
+            };
+            let analytic = baseline_offset_theta_partials(age, &cfg)
+                .expect("ok")
+                .expect("nl");
+            let fd = fd_baseline_offset(age, &cfg, &[1e-5, 1e-5]);
+            assert_eq!(analytic.len(), 2);
+            for k in 0..2 {
+                assert_close(
+                    analytic[k].0,
+                    fd[k].0,
+                    1e-7,
+                    &format!("weibull ∂eta/∂θ[{k}] (scale={scale}, shape={shape}, age={age})"),
+                );
+                assert_close(
+                    analytic[k].1,
+                    fd[k].1,
+                    1e-7,
+                    &format!("weibull ∂o_D/∂θ[{k}] (scale={scale}, shape={shape}, age={age})"),
+                );
+            }
+            // Weibull o_D = k/t reads the chart's log-shape alone, never its
+            // slope coordinate (#2969); verify exactly.
+            assert_eq!(analytic[0].1, 0.0);
         }
     }
 
@@ -5839,6 +5809,86 @@ mod tests {
         }
     }
 
+    /// gam#2969: the chart's cumulative hazard is the RATIO form on every member
+    /// the chart could evaluate before the reparameterization — bit for bit, so
+    /// no fit that ran then reads a different number now — and the log form only
+    /// where the ratio cannot be formed at all.
+    ///
+    /// The log form is not a free substitute: `exp` turns the absolute error of
+    /// `k·(ln t − ln λ)` into a relative error of `H`, so at the entry floor,
+    /// where that exponent is about −37, it lands `H` roughly thirteen times
+    /// further out than the ratio form. The entry-floor θ partials of `q′` are
+    /// graded on a finite-difference bar across a 15-to-26-fold cancellation,
+    /// which multiplies exactly that error, and that is what this pin protects.
+    #[test]
+    fn the_weibull_hazard_takes_the_ratio_form_wherever_the_ratio_is_normal_2969() {
+        for (scale, shape, age) in [
+            (1.2093_f64.exp(), 0.5365_f64.exp(), SURVIVAL_TIME_FLOOR),
+            (1.2093_f64.exp(), 0.5365_f64.exp(), 3.0),
+            (0.5, 1.2, 25.0),
+            (2.0, 0.8, 60.0),
+            (0.1, 3.0, 10.0),
+        ] {
+            let ratio = age / scale;
+            assert!(
+                ratio.is_finite() && ratio >= f64::MIN_POSITIVE,
+                "this witness has stopped being one: t/λ = {ratio:e} is no longer a normal f64"
+            );
+            let ratio_form = ratio.powf(shape);
+            let (cumulative, instant) = super::weibull_hazard_components(age, scale, shape);
+            assert_eq!(
+                cumulative.to_bits(),
+                ratio_form.to_bits(),
+                "H at (λ={scale}, k={shape}, t={age}) must be the ratio form bit for bit"
+            );
+            assert_eq!(
+                instant.to_bits(),
+                (shape * ratio_form / age).to_bits(),
+                "h at (λ={scale}, k={shape}, t={age}) must follow the same H"
+            );
+        }
+
+        // The far end of the chart's limit axis: the published scale is at the
+        // bottom of the normal f64 range, so the ratio overflows while `H` is
+        // O(1) in the exponent. Only the log form reaches this member, which is
+        // why it is in the chart at all (gam#2969).
+        let far_scale = f64::MIN_POSITIVE;
+        let far_shape = (-2.9_f64).exp();
+        let far_age = 10.0_f64;
+        assert!(
+            !(far_age / far_scale).is_finite(),
+            "this witness has stopped being one: t/λ no longer overflows at the limit's far end"
+        );
+        let (cumulative, instant) = super::weibull_hazard_components(far_age, far_scale, far_shape);
+        assert_eq!(
+            cumulative.to_bits(),
+            (far_shape * (far_age.ln() - far_scale.ln()))
+                .exp()
+                .to_bits(),
+            "the unrepresentable ratio takes the log form"
+        );
+        assert!(
+            cumulative.is_finite() && cumulative > 0.0 && instant.is_finite() && instant > 0.0,
+            "the far member's hazard is finite and positive: H={cumulative:e}, h={instant:e}"
+        );
+
+        // The other end: a small age against a large scale, where the ratio
+        // underflows to zero and the ratio form would report a cumulative hazard
+        // of exactly zero — which the point evaluator refuses — although `H` is
+        // positive.
+        let (tiny_age, huge_scale, shape) = (1e-300_f64, 1e300_f64, 0.5_f64);
+        assert_eq!(
+            tiny_age / huge_scale,
+            0.0,
+            "this witness has stopped being one: t/λ no longer underflows"
+        );
+        let (cumulative, _) = super::weibull_hazard_components(tiny_age, huge_scale, shape);
+        assert!(
+            cumulative.is_finite() && cumulative > 0.0,
+            "the underflowing ratio takes the log form: H={cumulative:e}"
+        );
+    }
+
     #[test]
     fn gompertz_makeham_offset_partials_match_central_diff() {
         let cases = [
@@ -5887,7 +5937,157 @@ mod tests {
         }
     }
 
+    #[test]
+    fn linear_baseline_has_no_theta_partials() {
+        let cfg = SurvivalBaselineConfig {
+            target: SurvivalBaselineTarget::Linear,
+            scale: None,
+            shape: None,
+            rate: None,
+            makeham: None,
+        };
+        assert!(baseline_offset_theta_partials(5.0, &cfg).unwrap().is_none());
+    }
+
+    #[test]
+    fn baseline_offset_partials_reject_non_positive_ages() {
+        let cfg = SurvivalBaselineConfig {
+            target: SurvivalBaselineTarget::Gompertz,
+            scale: None,
+            shape: Some(0.01),
+            rate: Some(0.5),
+            makeham: None,
+        };
+        assert!(baseline_offset_theta_partials(0.0, &cfg).is_err());
+        assert!(baseline_offset_theta_partials(-1.0, &cfg).is_err());
+        assert!(baseline_offset_theta_partials(f64::NAN, &cfg).is_err());
+    }
+
     // ─── baseline_chain_rule_gradient — mechanical and FD-vs-θ tests ─────
+
+    /// Mechanical sanity check: with only one event observation at known
+    /// (r_X, r_E, r_D, age_exit, age_entry), the Gompertz chain-rule gradient
+    /// reduces to the analytic linear combination of `baseline_offset_theta_partials`.
+    #[test]
+    fn chain_rule_gradient_single_obs_reduces_to_pointwise_contract() {
+        let cfg = SurvivalBaselineConfig {
+            target: SurvivalBaselineTarget::Gompertz,
+            scale: None,
+            shape: Some(0.05),
+            rate: Some(0.3),
+            makeham: None,
+        };
+        let age_entry = array![10.0_f64];
+        let age_exit = array![25.0_f64];
+        let residuals = OffsetChannelResiduals {
+            exit: array![0.7_f64],
+            entry: array![-0.2_f64],
+            derivative: array![-0.4_f64],
+            right: Array1::<f64>::zeros(1),
+        };
+        let grad = baseline_chain_rule_gradient(
+            age_entry.view(),
+            age_exit.view(),
+            age_exit.view(),
+            &cfg,
+            &residuals,
+        )
+        .expect("ok")
+        .expect("non-linear");
+        // Hand-compute: grad[k] = r_X·∂eta_exit/∂θ_k + r_D·∂o_D_exit/∂θ_k + r_E·∂eta_entry/∂θ_k.
+        let p_exit = baseline_offset_theta_partials(age_exit[0], &cfg)
+            .unwrap()
+            .unwrap();
+        let p_entry = baseline_offset_theta_partials(age_entry[0], &cfg)
+            .unwrap()
+            .unwrap();
+        for k in 0..p_exit.len() {
+            let expected = 0.7 * p_exit[k].0 + (-0.4) * p_exit[k].1 + (-0.2) * p_entry[k].0;
+            assert!(
+                (grad[k] - expected).abs() < 1e-12,
+                "chain-rule contract mismatch at k={k}: got={:.6e} expected={:.6e}",
+                grad[k],
+                expected
+            );
+        }
+    }
+
+    /// Origin-entry rows (r_entry == 0) must skip the baseline partials call at
+    /// `age_entry = 0`, which would otherwise fail the positive-age precondition.
+    #[test]
+    fn chain_rule_gradient_skips_entry_call_for_origin_entry_rows() {
+        let cfg = SurvivalBaselineConfig {
+            target: SurvivalBaselineTarget::Gompertz,
+            scale: None,
+            shape: Some(0.05),
+            rate: Some(0.3),
+            makeham: None,
+        };
+        let age_entry = array![0.0_f64, 5.0_f64];
+        let age_exit = array![10.0_f64, 20.0_f64];
+        let residuals = OffsetChannelResiduals {
+            exit: array![0.5_f64, 0.3_f64],
+            entry: array![0.0_f64, -0.1_f64], // row 0 is origin-entry (r_E = 0)
+            derivative: array![-0.2_f64, 0.0_f64],
+            right: Array1::<f64>::zeros(2),
+        };
+        // Must not error despite age_entry[0] == 0.
+        let grad = baseline_chain_rule_gradient(
+            age_entry.view(),
+            age_exit.view(),
+            age_exit.view(),
+            &cfg,
+            &residuals,
+        )
+        .expect("must not fail on origin-entry row with r_entry=0")
+        .expect("non-linear");
+        assert_eq!(grad.len(), 2);
+        // Row 1's entry channel contributes, row 0's does not.
+        let p_exit_0 = baseline_offset_theta_partials(10.0, &cfg).unwrap().unwrap();
+        let p_exit_1 = baseline_offset_theta_partials(20.0, &cfg).unwrap().unwrap();
+        let p_entry_1 = baseline_offset_theta_partials(5.0, &cfg).unwrap().unwrap();
+        for k in 0..2 {
+            let expected = 0.5 * p_exit_0[k].0
+                + (-0.2) * p_exit_0[k].1
+                + 0.3 * p_exit_1[k].0
+                + (-0.1) * p_entry_1[k].0;
+            assert!(
+                (grad[k] - expected).abs() < 1e-12,
+                "origin-entry contract at k={k}: got={:.6e} expected={:.6e}",
+                grad[k],
+                expected
+            );
+        }
+    }
+
+    /// Linear target has no θ-parameters; contractor returns None.
+    #[test]
+    fn chain_rule_gradient_linear_target_returns_none() {
+        let cfg = SurvivalBaselineConfig {
+            target: SurvivalBaselineTarget::Linear,
+            scale: None,
+            shape: None,
+            rate: None,
+            makeham: None,
+        };
+        let age_entry = array![1.0_f64];
+        let age_exit = array![2.0_f64];
+        let residuals = OffsetChannelResiduals {
+            exit: array![0.1_f64],
+            entry: array![0.0_f64],
+            derivative: array![0.0_f64],
+            right: Array1::<f64>::zeros(1),
+        };
+        let grad = baseline_chain_rule_gradient(
+            age_entry.view(),
+            age_exit.view(),
+            age_exit.view(),
+            &cfg,
+            &residuals,
+        )
+        .expect("ok");
+        assert!(grad.is_none());
+    }
 
     /// End-to-end envelope-theorem check: the chain-rule gradient at
     /// residuals-evaluated-at-β-fixed matches the central FD of the
@@ -6010,6 +6210,35 @@ mod tests {
                 fd
             );
         }
+    }
+
+    /// Length-mismatch surfaces as an error, not a silent contraction.
+    #[test]
+    fn chain_rule_gradient_rejects_length_mismatch() {
+        let cfg = SurvivalBaselineConfig {
+            target: SurvivalBaselineTarget::Gompertz,
+            scale: None,
+            shape: Some(0.05),
+            rate: Some(0.3),
+            makeham: None,
+        };
+        let age_entry = array![1.0_f64, 2.0]; // length 2
+        let age_exit = array![5.0_f64, 6.0, 7.0]; // length 3
+        let residuals = OffsetChannelResiduals {
+            exit: array![0.1_f64, 0.2, 0.3],
+            entry: array![0.0_f64, 0.0, 0.0],
+            derivative: array![0.0_f64, 0.0, 0.0],
+            right: Array1::<f64>::zeros(3),
+        };
+        let err = baseline_chain_rule_gradient(
+            age_entry.view(),
+            age_exit.view(),
+            age_exit.view(),
+            &cfg,
+            &residuals,
+        )
+        .expect_err("length mismatch must error");
+        assert!(err.contains("length mismatch"), "err={err}");
     }
 
     // ── gam#2765 / gam#2767: the slope follow-up margin replays exactly ──

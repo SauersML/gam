@@ -2555,244 +2555,49 @@ pub fn solve_quadratic_with_linear_constraints(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use approx::assert_relative_eq;
+    use gam_problem::KhatriRaoConeConstraints;
+    use ndarray::{array, concatenate};
+    use std::sync::Arc;
 
-    /// A gradient-unit KKT residual is judged at the gradient's own scale: complementarity
-    /// `9.65e-5` against `‖g‖∞ = 1.52e6` is roundoff, and the same geometry gets the same
-    /// verdict at every response scale. A residual that is large relative to the gradient stays
-    /// a violation at every scale.
-    #[test]
-    fn gradient_unit_kkt_residual_verdict_is_invariant_to_response_scale() {
-        use super::exceeds_at_gradient_scale;
-        let tolerance = 1.0e-7;
-        let (roundoff, gradient) = (9.650e-5_f64, 1.519e6_f64);
-        let violation = 1.0e-3 * gradient;
-        for scale in [1.0e-12, 1.0e-6, 1.0e-3, 1.0, 1.0e3, 1.0e6, 1.0e12] {
-            assert!(
-                !exceeds_at_gradient_scale(roundoff * scale, tolerance, gradient * scale),
-                "scale {scale}: a residual at 6e-11 of the gradient is roundoff, not a violation"
-            );
-            assert!(
-                exceeds_at_gradient_scale(violation * scale, tolerance, gradient * scale),
-                "scale {scale}: a residual at 1e-3 of the gradient is a violation"
-            );
-        }
-        assert!(
-            exceeds_at_gradient_scale(f64::NAN, tolerance, gradient),
-            "a non-finite residual is never within tolerance"
-        );
-        assert!(
-            exceeds_at_gradient_scale(1.0e-6, tolerance, f64::NAN),
-            "an unknown scale certifies nothing"
-        );
-        assert!(
-            exceeds_at_gradient_scale(1.0e-6, tolerance, f64::INFINITY),
-            "an overflowed scale certifies nothing"
-        );
-        assert!(
-            exceeds_at_gradient_scale(1.0e-300, tolerance, 0.0),
-            "a vanishing scale certifies only an exactly zero residual"
-        );
-        assert!(!exceeds_at_gradient_scale(0.0, tolerance, 0.0));
+    fn half_spaces(a: Array2<f64>, b: Array1<f64>) -> LinearInequalityConstraints {
+        LinearInequalityConstraints::new(a, b).expect("finite rows")
     }
 
-    /// Rescaling the objective `½βᵀHβ − rhsᵀβ` by `c` leaves its constrained minimizer, its
-    /// active face and every KKT verdict unchanged, so the solver and the diagnostics decide
-    /// identically at every `c`.
-    #[test]
-    fn kkt_decisions_do_not_move_when_the_objective_is_rescaled() {
-        use super::{exceeds_at_gradient_scale, gradient_inf_norm};
-        let hessian = array![
-            [4.0, 1.0, 0.5, 0.0],
-            [1.0, 3.0, 0.25, 0.5],
-            [0.5, 0.25, 2.0, 0.75],
-            [0.0, 0.5, 0.75, 5.0],
-        ];
-        let rhs = array![-2.0, 1.0, -1.5, 3.0];
-        // β₀ ≥ 0, β₀ + β₂ ≥ 0.25, β₃ ≤ 0.4: the free minimizer violates the
-        // first two, so the solved face is non-empty.
-        let constraints = LinearInequalityConstraints::new(
-            array![
-                [1.0, 0.0, 0.0, 0.0],
-                [1.0, 0.0, 1.0, 0.0],
-                [0.0, 0.0, 0.0, -1.0],
-            ],
-            array![0.0, 0.25, -0.4],
+    fn dense_set(a: Array2<f64>) -> ConstraintSet {
+        let bounds = Array1::zeros(a.nrows());
+        ConstraintSet::Dense(half_spaces(a, bounds))
+    }
+
+    fn cone_set(psi: Array2<f64>, coupled: Vec<usize>, blocks: usize) -> ConstraintSet {
+        ConstraintSet::KhatriRaoCone(
+            KhatriRaoConeConstraints::new(Arc::new(psi), coupled, blocks).expect("cone"),
         )
-        .expect("constraints");
-        let start = array![1.0, 0.0, 1.0, 0.0];
-
-        let (reference_beta, reference_active) =
-            solve_quadratic_with_linear_constraints(&hessian, &rhs, &start, &constraints, None)
-                .expect("unit-scale solve");
-        assert!(!reference_active.is_empty(), "the fixture must bind a face");
-        let reference_gradient = hessian.dot(&reference_beta) - &rhs;
-        let reference_scale =
-            gradient_inf_norm(&hessian.dot(&reference_beta)) + gradient_inf_norm(&rhs);
-
-        // A point off the optimum, stepped along a free tangent direction of
-        // the reference face: a real stationarity violation at every scale.
-        let off_optimum = &reference_beta + &array![0.0, 1.0e-3, 0.0, 0.0];
-        let off_gradient = hessian.dot(&off_optimum) - &rhs;
-        let off_scale = gradient_inf_norm(&hessian.dot(&off_optimum)) + gradient_inf_norm(&rhs);
-
-        for c in [1.0e-6, 1.0, 1.0e6] {
-            let scaled_hessian = hessian.mapv(|v| v * c);
-            let scaled_rhs = rhs.mapv(|v| v * c);
-            let (beta, mut active) = solve_quadratic_with_linear_constraints(
-                &scaled_hessian,
-                &scaled_rhs,
-                &start,
-                &constraints,
-                None,
-            )
-            .unwrap_or_else(|error| panic!("c = {c}: solve refused: {error}"));
-            let mut expected_active = reference_active.clone();
-            active.sort_unstable();
-            expected_active.sort_unstable();
-            assert_eq!(active, expected_active, "c = {c}: the active face moved");
-            for (got, want) in beta.iter().zip(reference_beta.iter()) {
-                assert_relative_eq!(*got, *want, epsilon = 1e-12, max_relative = 1e-10);
-            }
-
-            let certified = compute_constraint_kkt_diagnostics(
-                &reference_beta,
-                &reference_gradient.mapv(|v| v * c),
-                reference_scale * c,
-                &constraints,
-            );
-            assert!(
-                !exceeds_at_gradient_scale(
-                    certified.stationarity,
-                    super::ACTIVE_SET_KKT_STATIONARITY_TOL,
-                    certified.gradient_scale,
-                ),
-                "c = {c}: the optimum must be certified (stat={:.3e}, scale={:.3e})",
-                certified.stationarity,
-                certified.gradient_scale,
-            );
-
-            let refused = compute_constraint_kkt_diagnostics(
-                &off_optimum,
-                &off_gradient.mapv(|v| v * c),
-                off_scale * c,
-                &constraints,
-            );
-            assert!(
-                exceeds_at_gradient_scale(
-                    refused.stationarity,
-                    super::ACTIVE_SET_KKT_STATIONARITY_TOL,
-                    refused.gradient_scale,
-                ),
-                "c = {c}: a point off the optimum must be refused (stat={:.3e}, scale={:.3e})",
-                refused.stationarity,
-                refused.gradient_scale,
-            );
-        }
     }
 
-    /// #2469: a direction joins the active set's Gram–Schmidt bases when
-    /// `ReorthogonalizedRowBasis` resolves its residual. Against `e₁` in three dimensions,
-    /// `(1, 1e-14, 0)` leaves a residual of `1e-14`, above the band (`≈1.6e-15`). A vector
-    /// already in the span is refused. On the #2600 face the dual's thin QR refuses the
-    /// fourth-difference column that the band alone would admit, and factors the six rows it is
-    /// a difference of.
-    #[test]
-    fn gram_schmidt_appends_admit_a_residual_resolved_above_their_band_2469() {
-        use ndarray::array;
-        let gap = 1.0e-14_f64;
-        let band = gam_math::roundoff::gram_schmidt_residual_band(
-            gam_math::roundoff::GRAM_SCHMIDT_PASSES,
-            1,
-            3,
-            1.0,
-        );
-        assert!(
-            gap > band && gap < 100.0 * 3.0 * f64::EPSILON,
-            "fixture premise: the residual {gap:.1e} sits between the band {band:.3e} and the \
-             replaced cutoff {:.3e}",
-            100.0 * 3.0 * f64::EPSILON
-        );
-        let mut basis = super::ReorthogonalizedRowBasis::new();
-        assert!(basis.admit(array![1.0_f64, 0.0, 0.0].view()));
-        assert!(basis.admit(array![1.0_f64, gap, 0.0].view()));
-        assert_eq!(basis.len(), 2);
-        assert!(!basis.admit(array![0.6_f64, 0.8, 0.0].view()));
-        assert_eq!(basis.len(), 2);
-
-        let face = ill_conditioned_face_2600();
-        let columns: Vec<Array1<f64>> = face.rows().into_iter().map(|row| row.to_owned()).collect();
-        assert!(
-            super::thin_qr_reorthogonalized(&columns[..6]).is_some(),
-            "the six near-collinear rows are independent"
-        );
-        assert!(
-            super::thin_qr_reorthogonalized(&columns).is_none(),
-            "their fourth difference is in their span"
-        );
-
-        let columns = vec![array![2.0_f64, 0.0, 0.0], array![2.0_f64, 2.0 * gap, 0.0]];
-        let (q, r) = super::thin_qr_reorthogonalized(&columns)
-            .expect("a column resolved above its band is independent");
-        assert_eq!(q.len(), 2);
-        assert!(
-            (r[[1, 1]] - 2.0 * gap).abs()
-                <= gam_math::roundoff::gram_schmidt_residual_band(
-                    gam_math::roundoff::GRAM_SCHMIDT_PASSES,
-                    1,
-                    3,
-                    2.0
-                )
-        );
-        assert!(
-            super::thin_qr_reorthogonalized(&[
-                array![2.0_f64, 0.0, 0.0],
-                array![3.0_f64, 0.0, 0.0]
-            ])
-            .is_none(),
-            "a column in its predecessors' span is dependent"
-        );
-
-        // A zero vector is never admitted: it adds no direction to a basis, and a
-        // thin QR over it is the dependent-column refusal. Upstream,
-        // `gather_unit_rows` refuses a zero-norm row typed before either append
-        // sees it.
-        let mut empty = super::ReorthogonalizedRowBasis::new();
-        assert!(!empty.admit(array![0.0_f64, 0.0, 0.0].view()));
-        assert!(empty.is_empty());
-        assert!(super::thin_qr_reorthogonalized(&[array![0.0_f64, 0.0, 0.0]]).is_none());
+    /// The rows `A·β ≥ 0` once written out and once as a cone of one slot.
+    fn both_carriers(a: &Array2<f64>) -> [ConstraintSet; 2] {
+        [dense_set(a.clone()), cone_set(a.clone(), vec![0], 1)]
     }
 
-    /// #2469: batch separation adds a violated row only when it adds a resolved
-    /// normal direction to the active face. With the six near-collinear #2600 rows
-    /// active and all eight rows violated at the origin, their fourth difference is
-    /// in the face's span and is not selected, though its residual clears its own
-    /// band. `e₈` is resolved and is selected.
-    #[test]
-    fn batch_separation_skips_a_violated_row_in_a_near_collinear_face_span_2469() {
-        let face = ill_conditioned_face_2600();
-        let mut a = Array2::<f64>::zeros((8, 8));
-        a.slice_mut(ndarray::s![..7, ..]).assign(&face);
-        a[[7, 7]] = 1.0;
-        let set = ConstraintSet::Dense(
-            LinearInequalityConstraints::new(a, Array1::<f64>::ones(8)).expect("dense"),
+    /// Four rows over two columns, an unconstrained block and two coupled ones: `p = 6` and
+    /// eight rows.
+    fn small_cone() -> KhatriRaoConeConstraints {
+        let psi = array![[1.0_f64, 0.2], [1.0, -0.4], [1.0, 1.3], [1.0, 0.8]];
+        KhatriRaoConeConstraints::new(Arc::new(psi), vec![1, 2], 3).expect("small cone")
+    }
+
+    fn assert_near(got: &Array1<f64>, want: &Array1<f64>, tolerance: f64) {
+        assert_eq!(got.len(), want.len());
+        assert!(
+            got.iter().zip(want).all(|(got, want)| (got - want).abs() <= tolerance),
+            "{got} is not {want}"
         );
-        let ops = ConstraintSetOps::new(&set, 0.0).expect("operator geometry");
-        let values = ops
-            .values(&Array1::<f64>::zeros(8))
-            .expect("values at the origin");
-        let active: Vec<usize> = (0..6).collect();
-        let mut is_active = vec![false; 8];
-        for &row in &active {
-            is_active[row] = true;
-        }
-        let scan = scan_operator_violations(&ops, &values, &is_active).expect("scan");
-        let selected = independent_violated_operator_rows(&ops, &active, &scan.inactive, 2)
-            .expect("batch separation");
-        assert_eq!(
-            selected,
-            vec![7],
-            "the fourth difference is in the active face's span and e₈ is not"
-        );
+    }
+
+    fn rows_at_origin(set: &ConstraintSet) -> Vec<usize> {
+        independent_tight_rows(set, Array1::zeros(set.ncols()).view(), 1e-8).expect("reduce")
     }
 
     /// Six unit rows of `(1, x, …, x⁷)` at nodes `1, 1.05, …, 1.25`, then their
@@ -2814,11 +2619,8 @@ mod tests {
             let normalized = &rows.row(index).to_owned() / norm;
             rows.row_mut(index).assign(&normalized);
         }
-        // Fourth finite difference of the first five rows: coefficients
-        // 1, -4, 6, -4, 1 — exactly in the span, with an O(1e-3) norm.
-        let difference_weights = [1.0_f64, -4.0, 6.0, -4.0, 1.0];
         let mut combination = Array1::<f64>::zeros(p);
-        for (index, weight) in difference_weights.iter().enumerate() {
+        for (index, weight) in [1.0_f64, -4.0, 6.0, -4.0, 1.0].iter().enumerate() {
             combination.scaled_add(*weight, &rows.row(index));
         }
         let combination_norm = combination.dot(&combination).sqrt();
@@ -2827,1320 +2629,203 @@ mod tests {
         rows
     }
 
-    /// The metric projection's stationarity is judged above its operands'
-    /// roundoff floor (#1561). The measured refusal, one unit in the last place
-    /// of `(Hβ)_0 ≈ rhs_0 ≈ 5.566932e12`, is certified. The same residual under
-    /// unit operands is not, a residual far above the floor at the same
-    /// operands is not, the active rows' products count toward the floor, and a
-    /// non-finite residual never certifies. With no active rows a length-2
-    /// inner product minus `rhs` is a depth-3 accumulation; one active row
-    /// deepens the Hessian terms' path to 4.
+    // ---- The verdict on a point ----
+
+    /// Rescaling the objective `½βᵀHβ − rhsᵀβ` by `c` leaves its constrained minimizer, its
+    /// active face and every KKT verdict unchanged, so the solver and the diagnostics decide
+    /// identically at every `c`.
+    #[test]
+    fn kkt_decisions_do_not_move_when_the_objective_is_rescaled() {
+        let hessian = array![
+            [4.0, 1.0, 0.5, 0.0],
+            [1.0, 3.0, 0.25, 0.5],
+            [0.5, 0.25, 2.0, 0.75],
+            [0.0, 0.5, 0.75, 5.0],
+        ];
+        let rhs = array![-2.0, 1.0, -1.5, 3.0];
+        // The free minimizer violates the first two rows.
+        let constraints = half_spaces(
+            array![[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, -1.0]],
+            array![0.0, 0.25, -0.4],
+        );
+        let solve = |c: f64| {
+            let start = array![1.0, 0.0, 1.0, 0.0];
+            let (hessian, rhs) = (&hessian * c, &rhs * c);
+            let (beta, mut active) =
+                solve_quadratic_with_linear_constraints(&hessian, &rhs, &start, &constraints, None)
+                    .unwrap_or_else(|error| panic!("c = {c}: {error}"));
+            active.sort_unstable();
+            (beta, active)
+        };
+        let (optimum, face) = solve(1.0);
+        assert!(!face.is_empty());
+        // One step along a direction the face leaves free.
+        let beside = &optimum + &array![0.0, 1.0e-3, 0.0, 0.0];
+        for c in [1.0e-6, 1.0, 1.0e6] {
+            let (beta, active) = solve(c);
+            assert_eq!(active, face, "c = {c}");
+            assert_near(&beta, &optimum, 1e-10);
+            for (point, refused) in [(&optimum, false), (&beside, true)] {
+                let curved = hessian.dot(point);
+                let gradient = (&curved - &rhs) * c;
+                let scale = c * (gradient_inf_norm(&curved) + gradient_inf_norm(&rhs));
+                let verdict =
+                    compute_constraint_kkt_diagnostics(point, &gradient, scale, &constraints);
+                assert_eq!(
+                    exceeds_at_gradient_scale(
+                        verdict.stationarity,
+                        ACTIVE_SET_KKT_STATIONARITY_TOL,
+                        verdict.gradient_scale,
+                    ),
+                    refused,
+                    "c = {c}: stationarity {:e} at scale {:e}",
+                    verdict.stationarity,
+                    verdict.gradient_scale
+                );
+            }
+        }
+    }
+
+    /// A multiplier and its complementarity are judged at the gradient's scale. A slack of
+    /// rounding under a multiplier of `2e9` is a certified face (#2695, #2714), and what is not
+    /// finite certifies nothing.
+    #[test]
+    fn dual_kkt_channels_are_judged_at_the_gradient_scale_2695() {
+        let large = 1.913580e9;
+        for (dual, complementarity, scale, refused) in [
+            (0.0, 4.778e-6, large, (false, false)),
+            (0.0, 4.778e-6, 1.0, (false, true)),
+            (0.0, 1.0e-4 * large, large, (false, true)),
+            (3.0e-8, 0.0, 1.0, (true, false)),
+            (3.0e-8, 0.0, large, (false, false)),
+            (0.0, 0.0, 0.0, (false, false)),
+            (f64::NAN, 0.0, 1.0, (true, false)),
+            (0.0, 0.0, f64::INFINITY, (true, true)),
+        ] {
+            assert_eq!(
+                kkt_dual_channel_violations(dual, complementarity, scale),
+                refused,
+                "dual {dual:e}, complementarity {complementarity:e}, scale {scale:e}"
+            );
+        }
+    }
+
+    /// Stationarity is judged above the rounding of the products that cancel in it (#1561). One
+    /// unit in the last place of `(Hβ)₀ ≈ rhs₀ ≈ 5.6e12` is certified, the same residual under
+    /// unit operands is not, and the products of the active rows count.
     #[test]
     fn stationarity_is_judged_above_its_operands_roundoff_floor_1561() {
-        use ndarray::array;
-        let no_rows = ndarray::Array1::<f64>::zeros(0);
+        let excess = |hessian: &Array2<f64>,
+                      rhs: &Array1<f64>,
+                      beta: &Array1<f64>,
+                      face: Option<(&Array2<f64>, &Array1<f64>)>,
+                      residual: Array1<f64>| {
+            let none = Array1::zeros(0);
+            let (rows, multipliers) = match face {
+                Some((rows, multipliers)) => (Some(rows), multipliers),
+                None => (None, &none),
+            };
+            // Two products and `rhs` are three terms, and an active row is a fourth.
+            let depth = if rows.is_some() { 4 } else { 3 };
+            stationarity_roundoff_excess(hessian, rhs, beta, rows, multipliers, &residual, depth)
+                .excess
+        };
         let stiff = array![[4.289375e23, 0.0], [0.0, 1.0]];
         let stiff_beta = array![5.566932e12 / 4.289375e23, 0.5];
         let stiff_rhs = array![5.566932e12, 0.5];
         let one_unit = array![-9.765625e-4, 0.0];
-        let measured = super::stationarity_roundoff_excess(
-            &stiff,
-            &stiff_rhs,
-            &stiff_beta,
-            None,
-            &no_rows,
-            &one_unit,
-            3,
-        );
-        assert_eq!(
-            measured.excess, 0.0,
-            "one unit in the last place of 5.6e12 is roundoff (floor {:.3e})",
-            measured.floor
+        assert_eq!(excess(&stiff, &stiff_rhs, &stiff_beta, None, one_unit.clone()), 0.0);
+        assert!(excess(&stiff, &stiff_rhs, &stiff_beta, None, array![1.0, 0.0]) > 0.5);
+        assert!(
+            excess(&stiff, &stiff_rhs, &stiff_beta, None, array![f64::NAN, 0.0]).is_infinite()
         );
 
-        let unit = array![[1.0, 0.0], [0.0, 1.0]];
-        let unit_state = array![0.5, 0.5];
-        let at_unit_scale = super::stationarity_roundoff_excess(
-            &unit,
-            &unit_state,
-            &unit_state,
-            None,
-            &no_rows,
-            &one_unit,
-            3,
-        );
-        assert!(
-            at_unit_scale.excess > super::ACTIVE_SET_KKT_STATIONARITY_TOL
-                && at_unit_scale.coordinate == 0,
-            "the same residual under unit operands is real: excess {:.3e} at {}",
-            at_unit_scale.excess,
-            at_unit_scale.coordinate
-        );
+        let unit = Array2::eye(2);
+        let half = array![0.5, 0.5];
+        assert!(excess(&unit, &half, &half, None, one_unit) > ACTIVE_SET_KKT_STATIONARITY_TOL);
 
-        let far_above = super::stationarity_roundoff_excess(
-            &stiff,
-            &stiff_rhs,
-            &stiff_beta,
-            None,
-            &no_rows,
-            &array![1.0, 0.0],
-            3,
-        );
-        assert!(
-            far_above.excess > 0.5 && far_above.coordinate == 0,
-            "a residual far above its floor is refused: excess {:.3e} over floor {:.3e}",
-            far_above.excess,
-            far_above.floor
-        );
-
-        // `(Hβ)_1 = 4e12` cancels against `(A_Aᵀμ)_1 = 4e12 − ½`: the floor is
-        // about 1.3e-3 from the Hessian and rhs terms alone and about 3.6e-3
-        // once the row product joins, so a 2.5e-3 residual separates them.
-        let tall_beta = array![0.5, 4.0e12];
-        let small_rhs = array![0.5, 0.5];
-        let rows = array![[0.0, 1.0]];
-        let multipliers = array![4.0e12 - 0.5];
-        let tangent_residual = array![0.0, 2.5e-3];
-        let with_rows = super::stationarity_roundoff_excess(
-            &unit,
-            &small_rhs,
-            &tall_beta,
-            Some(&rows),
-            &multipliers,
-            &tangent_residual,
-            4,
-        );
-        let without_rows = super::stationarity_roundoff_excess(
-            &unit,
-            &small_rhs,
-            &tall_beta,
-            None,
-            &no_rows,
-            &tangent_residual,
-            3,
-        );
-        assert!(
-            with_rows.excess == 0.0 && without_rows.excess > super::ACTIVE_SET_KKT_STATIONARITY_TOL,
-            "row products count toward the floor: with rows {:.3e} (floor {:.3e}), without {:.3e} (floor {:.3e})",
-            with_rows.excess,
-            with_rows.floor,
-            without_rows.excess,
-            without_rows.floor
-        );
-
-        let non_finite = super::stationarity_roundoff_excess(
-            &stiff,
-            &stiff_rhs,
-            &stiff_beta,
-            None,
-            &no_rows,
-            &array![f64::NAN, 0.0],
-            3,
-        );
-        assert!(
-            non_finite.excess.is_infinite() && non_finite.coordinate == 0,
-            "a non-finite residual never certifies"
-        );
+        // `(Hβ)₁ = 4e12` cancels against `(Aᵀμ)₁ = 4e12 − ½`: the floor is about 1.3e-3 without
+        // the row's product and 3.6e-3 with it.
+        let tall = array![0.5, 4.0e12];
+        let (rows, multipliers) = (array![[0.0, 1.0]], array![4.0e12 - 0.5]);
+        let residual = array![0.0, 2.5e-3];
+        let with_row = excess(&unit, &half, &tall, Some((&rows, &multipliers)), residual.clone());
+        assert_eq!(with_row, 0.0);
+        assert!(excess(&unit, &half, &tall, None, residual) > ACTIVE_SET_KKT_STATIONARITY_TOL);
     }
 
-    /// The dual KKT channels are judged relative to the gradient scale, as the
-    /// stationarity channel is (gam#2695, gam#2714): the measured refusal —
-    /// `dual = 0`, `|μ·slack| = 4.778e-6` under `‖g‖∞ = 1.913580e9` — is a
-    /// certified face, the same product at unit scale is a real violation, and
-    /// a violation that is material at the gradient's own scale is refused.
+    /// An equality of a face holds when its residual is the rounding of its products and of the
+    /// solve that made the point. A drift that the public feasibility tolerance accepts is
+    /// neither, and a face that carries it moves the next step (#979).
     #[test]
-    fn dual_kkt_channels_are_judged_at_the_gradient_scale_2695() {
-        let (dual, complementarity) = super::kkt_dual_channel_violations(0.0, 4.778e-6, 1.913580e9);
-        assert!(
-            !dual && !complementarity,
-            "a roundoff slack under a 2e9 multiplier is certified"
-        );
-        let (dual, complementarity) = super::kkt_dual_channel_violations(0.0, 4.778e-6, 1.0);
-        assert!(
-            !dual && complementarity,
-            "the same product at unit gradient scale is refused"
-        );
-        let (dual, complementarity) =
-            super::kkt_dual_channel_violations(0.0, 1.0e-4 * 1.913580e9, 1.913580e9);
-        assert!(
-            !dual && complementarity,
-            "a material relative complementarity is refused"
-        );
-        let (dual, complementarity) = super::kkt_dual_channel_violations(0.0, 0.0, 1.0);
-        assert!(
-            !dual && !complementarity,
-            "a zero dual violation is certified"
-        );
-        let (dual, complementarity) = super::kkt_dual_channel_violations(3.0e-8, 0.0, 1.0);
-        assert!(
-            dual && !complementarity,
-            "a negative multiplier at unit scale is refused"
-        );
-        let (dual, complementarity) = super::kkt_dual_channel_violations(3.0e-8, 0.0, 1.0e9);
-        assert!(
-            !dual && !complementarity,
-            "the same multiplier under a 1e9 gradient is roundoff"
-        );
-    }
-    #[test]
-    fn a_metric_projection_lands_on_the_binding_face_and_names_it_2695() {
-        use ndarray::array;
-        // x >= 0, y >= 0, x + y >= 1, written as A·β >= b.
-        let set = ConstraintSet::Dense(
-            LinearInequalityConstraints::new(
-                array![[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]],
-                array![0.0, 0.0, 1.0],
-            )
-            .expect("constraint construction"),
-        );
-        // Euclidean projection of the origin onto x + y >= 1 is (½, ½); only the
-        // diagonal row binds there, and it binds exactly — no interior margin.
-        let (euclid, face) =
-            super::project_point_onto_constraint_set_in_metric(&array![0.0, 0.0], None, &set, None)
-                .expect("euclidean projection");
-        assert!(
-            (euclid[0] - 0.5).abs() <= 1e-12 && (euclid[1] - 0.5).abs() <= 1e-12,
-            "{euclid:?}"
-        );
-        assert_eq!(face, vec![2], "the binding row is reported exactly");
-        assert!(
-            (euclid[0] + euclid[1] - 1.0).abs() <= 1e-12,
-            "the point sits ON the face"
-        );
-        // In the metric diag(1, 4) the same projection minimises x² + 4y² on the
-        // face, which is (4/5, 1/5): the metric is honoured, not merely accepted.
-        let (metric, face) = super::project_point_onto_constraint_set_in_metric(
-            &array![0.0, 0.0],
-            Some(&array![1.0, 4.0]),
-            &set,
-            None,
-        )
-        .expect("metric projection");
-        assert!(
-            (metric[0] - 0.8).abs() <= 1e-12 && (metric[1] - 0.2).abs() <= 1e-12,
-            "{metric:?}"
-        );
-        assert_eq!(face, vec![2]);
-        // A feasible interior point is returned unchanged with an empty face.
-        let (same, face) = super::project_point_onto_constraint_set_in_metric(
-            &array![0.7, 0.9],
-            Some(&array![3.0, 0.5]),
-            &set,
-            None,
-        )
-        .expect("interior projection");
-        assert!((same[0] - 0.7).abs() <= 1e-12 && (same[1] - 0.9).abs() <= 1e-12);
-        assert!(
-            face.is_empty(),
-            "no row binds at an interior point: {face:?}"
-        );
-        // (-1, 0.2) projects onto the line x + y = 1 at x = -0.1, outside the
-        // quadrant, so the true projection is the vertex (0, 1) where x >= 0 and
-        // x + y >= 1 bind together — both are named.
-        let (vertex, mut face) = super::project_point_onto_constraint_set_in_metric(
-            &array![-1.0, 0.2],
-            None,
-            &set,
-            None,
-        )
-        .expect("vertex projection");
-        face.sort_unstable();
-        assert!(
-            vertex[0].abs() <= 1e-12 && (vertex[1] - 1.0).abs() <= 1e-12,
-            "{vertex:?}"
-        );
-        assert_eq!(face, vec![0, 2], "both rows bind at the vertex");
-    }
-
-    use super::{
-        ACTIVE_SET_INTERIOR_SEED_MARGIN, ACTIVE_SET_KKT_DUAL_FEASIBILITY_TOL,
-        ACTIVE_SET_PRIMAL_FEASIBILITY_TOL, ConstraintSet, ConstraintSetOps,
-        LinearInequalityConstraints, array_is_finite,
-        certify_active_equalities, compute_constraint_kkt_diagnostics,
-        constraint_set_rows_tight_at_point, independent_row_positions, independent_tight_rows,
-        independent_violated_operator_rows, least_squares,
-        nonnegative_cone_multipliers, project_point_strictly_into_feasible_cone,
-        project_point_strictly_into_feasible_constraint_set,
-        project_stationarity_residual_on_constraint_cone,
-        project_stationarity_residual_on_constraint_set,
-        scaled_constraint_slack,
-        scan_operator_violations, solve_on_face,
-        solve_newton_direction_with_linear_constraints, solve_quadratic_with_constraint_set,
-        solve_quadratic_with_linear_constraints,
-    };
-    use crate::estimate::EstimationError;
-    use approx::assert_relative_eq;
-    use gam_linalg::faer_ndarray::FaerCholesky;
-    use gam_problem::KhatriRaoConeConstraints;
-    use ndarray::{Array1, Array2, array};
-
-    fn gather_linear_constraint_rows(
-        constraints: &LinearInequalityConstraints,
-        rows: &[usize],
-    ) -> Result<LinearInequalityConstraints, EstimationError> {
-        let p = constraints.a.ncols();
-        let mut a = Array2::<f64>::zeros((rows.len(), p));
-        let mut b = Array1::<f64>::zeros(rows.len());
-        for (out, &row) in rows.iter().enumerate() {
-            if row >= constraints.a.nrows() {
-                crate::bail_invalid_estim!(
-                    "active constraint row {} out of bounds for {} rows",
-                    row,
-                    constraints.a.nrows()
-                );
-            }
-            a.row_mut(out).assign(&constraints.a.row(row));
-            b[out] = constraints.b[row];
-        }
-        LinearInequalityConstraints::new(a, b)
-            .map_err(|error| EstimationError::ParameterConstraintViolation(error.to_string()))
-    }
-
-    fn moreau_projection_via_strict_qp(
-        residual: &Array1<f64>,
-        active_a: &Array2<f64>,
-    ) -> Option<(Array1<f64>, Array1<f64>)> {
-        let p = residual.len();
-        let m = active_a.nrows();
-        let constraints =
-            LinearInequalityConstraints::new(active_a.clone(), Array1::<f64>::zeros(m))
-                .ok()?
-                .canonicalized()
-                .ok()?;
-
-        // Independent oracle: solve the strictly convex primal tangent-cone QP
-        // and reconstruct its canonical-face multipliers.
-        let identity = Array2::<f64>::eye(p);
-        let origin = Array1::<f64>::zeros(p);
-        let rhs = -residual;
-        let (tangent_direction, tangent_active) =
-            solve_quadratic_with_linear_constraints(&identity, &rhs, &origin, &constraints, None)
-                .ok()?;
-        if !array_is_finite(&tangent_direction) {
-            return None;
-        }
-        let projected = -&tangent_direction;
-
-        let mut lambda_canonical = Array1::<f64>::zeros(m);
-        if !tangent_active.is_empty() {
-            let gathered = gather_linear_constraint_rows(&constraints, &tangent_active).ok()?;
-            let design = gathered.a.t().to_owned();
-            let solved =
-                least_squares(&design, &(residual + &tangent_direction))?;
-            let scale = residual
-                .iter()
-                .fold(0.0_f64, |acc, &value| acc.max(value.abs()));
-            let tol = 100.0 * f64::EPSILON * (p.max(m) as f64) * scale;
-            for (position, &row) in tangent_active.iter().enumerate() {
-                let value = solved[position];
-                if !value.is_finite() || value < -tol {
-                    return None;
-                }
-                lambda_canonical[row] = value.max(0.0);
-            }
-        }
-        let reconstructed = residual - &constraints.a.t().dot(&lambda_canonical);
-        let reconstruction_error = reconstructed
-            .iter()
-            .zip(projected.iter())
-            .fold(0.0_f64, |acc, (&left, &right)| {
-                acc.max((left - right).abs())
-            });
-        // Relative to the residual being projected, so the oracle's verdict
-        // does not move when the residual is rescaled.
-        let scale = residual
-            .iter()
-            .fold(0.0_f64, |acc, &value| acc.max(value.abs()));
-        if reconstruction_error > 1e-8 * scale || !array_is_finite(&lambda_canonical) {
-            return None;
-        }
-
-        let mut lambda = Array1::<f64>::zeros(m);
-        for row in 0..m {
-            let norm = active_a.row(row).dot(&active_a.row(row)).sqrt();
-            if norm > 0.0 {
-                lambda[row] = lambda_canonical[row] / norm;
-            }
-        }
-        Some((projected, lambda))
-    }
-
-    #[test]
-    fn active_equality_certificate_rejects_public_tolerance_band_drift() {
-        // The public 1e-8 primal gate accepts this much active-equality drift. Against a
-        // unit-normalized active row it is many orders above roundoff and must not seed the
-        // next reduced-face quadratic (#979).
-        let active_a = array![[1.0, 0.0]];
-        let rhs = array![0.0];
-        let direction = array![8.604942e-9, 0.0];
-        let certificate = certify_active_equalities(&active_a, &rhs, &direction);
-        assert!(
-            !certificate.is_certified(),
-            "a tolerance-band endpoint is not a roundoff-resolved active equality"
-        );
-        assert_eq!(certificate.worst_row, 0);
-        assert_relative_eq!(certificate.residual, 8.604942e-9, epsilon = 0.0);
-        assert!(certificate.residual > 1.0e6 * certificate.allowed);
-    }
-
-    #[test]
-    fn active_equality_certificate_uses_the_solve_scale_not_the_collapsed_row_scale() {
-        // A degenerate face: row 0 is supported only on coordinate 2, which the solve drove to
-        // a pure-underflow residue while the rest of the direction stayed O(1).
-        // `sum_j |a_ij d_j|` alone would bound the row at ~1e-48, a residual no f64 arithmetic
-        // can produce (#979).
-        let active_a = array![[0.0, 0.0, 1.0, 0.0], [1.0, 0.0, 0.0, 0.0]];
-        let rhs = array![0.0, 0.5];
-        let collapsed = array![0.5, 0.3, 1.0e-33, 0.0];
-        let certificate = certify_active_equalities(&active_a, &rhs, &collapsed);
-        assert!(
-            certificate.is_certified(),
-            "an equality residual {:.3e} that is 1e-33 of the solve scale is \
-             roundoff-resolved, not a face defect (allowed {:.3e})",
-            certificate.residual,
-            certificate.allowed
-        );
-
-        // …and the ambient scale does NOT become a blanket loosening: a drift in
-        // the public tolerance band on the same face is still refused, because
-        // `gamma · ||a_i||_1 · ||d||_inf` is ~1e-16 here, not ~1e-9.
-        let drifted = array![0.5, 0.3, 1.0e-9, 0.0];
-        let certificate = certify_active_equalities(&active_a, &rhs, &drifted);
-        assert!(
-            !certificate.is_certified(),
-            "a 1e-9 equality drift against an O(1) solve scale is a real defect"
-        );
-        assert_eq!(certificate.worst_row, 0);
-    }
-
-    fn on_face(
-        hessian: &Array2<f64>,
-        rhs: &Array1<f64>,
-        a: &Array2<f64>,
-        b: &Array1<f64>,
-    ) -> (Array1<f64>, Array1<f64>) {
-        let lower = hessian
-            .cholesky(faer::Side::Lower)
-            .expect("a definite metric")
-            .lower_triangular();
-        let whitened_rhs = gam_linalg::triangular::forward_substitution_lower_vector(&lower, rhs);
-        let face = LinearInequalityConstraints::new(a.clone(), b.clone()).expect("a face");
-        solve_on_face(lower.view(), &whitened_rhs, &face).expect("the minimizer on the face")
-    }
-
-    #[test]
-    fn stiff_face_solve_returns_roundoff_resolved_active_equality() {
-        // A strongly anisotropic SPD metric coupled to an oblique equality.
-        // Normwise backward stability against the 1e16 Hessian entry alone is
-        // insufficient: the active equality itself must resolve to its
-        // length-p dot-product floor.
-        let hessian = array![[1.0e16, 1.0e8], [1.0e8, 2.0]];
-        let rhs = array![-1.0e8, 3.0];
-        let active_a = array![[0.6, 0.8]];
-        let active_residual = array![1.0e-4];
-        let (direction, multiplier) = on_face(&hessian, &rhs, &active_a, &active_residual);
-
-        let certificate = certify_active_equalities(&active_a, &active_residual, &direction);
-        assert!(
-            certificate.is_certified(),
-            "active equality residual {:.3e} exceeds its roundoff bound {:.3e}",
-            certificate.residual,
-            certificate.allowed,
-        );
-        assert!(multiplier.iter().all(|value| value.is_finite()));
-    }
-
-    /// `½(x² + y² + 10¹⁴z²) + x + 3y` on `x + y + 2z ≥ 0` has its minimum at `x = 1`, `y = −1` and
-    /// `z = 4·10⁻¹⁴`, each up to `10⁻¹³`. An orthonormal basis of the face mixes `z` into `x` and
-    /// `y`, and `10¹⁴` rounds away their digits (#4567).
-    #[test]
-    fn stiff_projection_keeps_the_soft_directions_4567() {
-        let hessian = array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0e14]];
-        let rhs = array![-1.0, -3.0, 0.0];
-        let half_space = LinearInequalityConstraints::new(array![[1.0, 1.0, 2.0]], array![0.0])
-            .expect("one half-space");
-        let (point, face) = solve_quadratic_with_linear_constraints(
-            &hessian,
-            &rhs,
-            &Array1::zeros(3),
-            &half_space,
-            None,
-        )
-        .expect("the projection onto one half-space");
-        assert_eq!(face, vec![0]);
-        assert_relative_eq!(point[0], 1.0, epsilon = 1e-12);
-        assert_relative_eq!(point[1], -1.0, epsilon = 1e-12);
-        let off_face = point[0] + point[1] + 2.0 * point[2];
-        assert!(off_face.abs() <= 1e-14, "the end point left its face: {point:?}");
-    }
-
-    #[test]
-    fn dependent_active_equalities_are_one_face() {
-        // Two scaled copies of one equality describe one geometric face, and its
-        // minimizer satisfies both rows.
-        let hessian = array![[1.0e12, 0.0, 0.0], [0.0, 3.0, 0.5], [0.0, 0.5, 2.0],];
-        let rhs = array![-2.0e5, 4.0, -1.0];
-        let active_a = array![[1.0, 2.0, 0.0], [2.0, 4.0, 0.0]];
-        let active_residual = array![1.0e-4, 2.0e-4];
-        let (direction, multiplier) = on_face(&hessian, &rhs, &active_a, &active_residual);
-
-        let residual = &active_a.dot(&direction) - &active_residual;
-        assert!(
-            residual.iter().all(|value| value.abs() <= 1.0e-14),
-            "dependent active equations were not resolved: {residual:?}"
-        );
-        assert!(multiplier.iter().all(|value| value.is_finite()));
-    }
-
-    #[test]
-    fn warm_face_rows_are_point_local_for_dense_and_operator_constraints() {
-        // The previous QP endpoint was x=0, where x>=0 binds, but a trust step accepted only an
-        // interior point x=1. The quadratic has its feasible minimizer at x=2, so both carriers
-        // must discard the slack warm row and return the unconstrained interior minimizer with
-        // an empty face.
-        let hessian = array![[1.0_f64]];
-        let rhs = array![2.0_f64];
-        let interior = array![1.0_f64];
-        let dense = LinearInequalityConstraints::new(array![[1.0]], array![0.0])
-            .expect("one-dimensional half-line");
-        let (dense_solution, dense_active) =
-            solve_quadratic_with_linear_constraints(&hessian, &rhs, &interior, &dense, Some(&[0]))
-                .expect("dense stale-face solve");
-        assert_relative_eq!(dense_solution[0], 2.0, epsilon = 1e-12);
-        assert!(dense_active.is_empty());
-
-        let factor = std::sync::Arc::new(array![[1.0_f64]]);
-        let cone = KhatriRaoConeConstraints::new(factor, vec![0], 1)
-            .expect("one-dimensional factored half-line");
-        let operator = ConstraintSet::KhatriRaoCone(cone);
-        let stale_terminal_face = constraint_set_rows_tight_at_point(&operator, &interior, &[0])
-            .expect("terminal face classification");
-        assert!(stale_terminal_face.is_empty());
-        let (operator_solution, operator_active) =
-            solve_quadratic_with_constraint_set(&hessian, &rhs, &interior, &operator, Some(&[0]))
-                .expect("operator stale-face solve");
-        assert_relative_eq!(operator_solution[0], 2.0, epsilon = 1e-12);
-        assert!(operator_active.is_empty());
-    }
-
-    /// A `β = 0` seed sits on the boundary of EVERY row of a homogeneous (`b = 0`)
-    /// convex/concave second-difference cone. The strict-interior projection must move it to a
-    /// point with a strictly positive scaled slack on every row, so the inner active-set QP
-    /// starts from an EMPTY working set (#873).
-    #[test]
-    fn strict_interior_projection_lifts_vertex_seed_off_every_constraint_row() {
-        // Signed second-difference rows of a 5-coefficient concave smooth:
-        // -(β_{i+2} - 2β_{i+1} + β_i) ≥ 0 for i = 0..3.
-        let p = 5usize;
-        let rows = p - 2;
-        let mut a = Array2::<f64>::zeros((rows, p));
-        for i in 0..rows {
-            a[[i, i]] = -1.0;
-            a[[i, i + 1]] = 2.0;
-            a[[i, i + 2]] = -1.0;
-        }
-        let constraints = LinearInequalityConstraints::new(a, Array1::zeros(rows))
-            .expect("test constraint shape invariant");
-
-        let vertex = Array1::<f64>::zeros(p);
-        // The vertex is feasible (all rows exactly tight) but on every boundary.
-        for i in 0..rows {
-            assert!(
-                scaled_constraint_slack(&vertex, &constraints, i).abs() < 1e-12,
-                "vertex seed should sit exactly on row {i}"
+    fn a_face_equality_is_judged_by_its_rounding_979() {
+        let face = array![[0.0, 0.0, 1.0, 0.0], [1.0, 0.0, 0.0, 0.0]];
+        for (point, holds) in [
+            // Row 0 multiplies underflow only, while the point stays `O(1)`.
+            (array![0.5, 0.3, 1.0e-33, 0.0], true),
+            (array![0.5, 0.3, 1.0e-9, 0.0], false),
+            (array![0.5, 0.3, -8.604942e-9, 0.0], false),
+        ] {
+            let certificate = certify_active_equalities(&face, &array![0.0, 0.5], &point);
+            assert_eq!(
+                certificate.is_certified(),
+                holds,
+                "{point}: residual {:e}, allowed {:e}",
+                certificate.residual,
+                certificate.allowed
             );
-        }
-
-        let interior = project_point_strictly_into_feasible_cone(&vertex, &constraints)
-            .expect("strict-interior projection of the vertex must succeed");
-        let min_slack = (0..rows)
-            .map(|i| scaled_constraint_slack(&interior, &constraints, i))
-            .fold(f64::INFINITY, f64::min);
-        assert!(
-            min_slack >= 0.5 * ACTIVE_SET_INTERIOR_SEED_MARGIN,
-            "projected seed must be strictly interior on every row; min scaled slack = {min_slack:.3e}"
-        );
-    }
-
-    /// The rows `β₁ ≥ 0`, `β₂ ≥ 0`, `β₁ + β₂ ≤ 0` leave the origin alone, so nothing keeps a
-    /// margin from them and a start moved inside does not exist. The nearest point does.
-    #[test]
-    fn the_nearest_feasible_point_exists_where_no_interior_does() {
-        let rows = array![[1.0, 0.0], [0.0, 1.0], [-1.0, -1.0]];
-        let constraints =
-            LinearInequalityConstraints::new(rows, Array1::zeros(3)).expect("three finite rows");
-        let outside = array![0.4, -0.3];
-        assert!(project_point_strictly_into_feasible_cone(&outside, &constraints).is_none());
-        let nearest = super::nearest_feasible_point(&outside, &constraints).expect("the origin");
-        assert!(nearest.iter().all(|value| value.abs() < 1e-12), "{nearest}");
-
-        let half_plane = LinearInequalityConstraints::new(array![[1.0, 0.0]], array![0.25])
-            .expect("one finite row");
-        let inside = array![0.7, -0.3];
-        assert_eq!(super::nearest_feasible_point(&inside, &half_plane).unwrap(), inside);
-        let moved = super::nearest_feasible_point(&array![-1.0, -0.3], &half_plane).unwrap();
-        assert!((moved[0] - 0.25).abs() < 1e-12 && moved[1] == -0.3, "{moved}");
-    }
-
-    /// Mirrors `s(x, shape=concave, bc=clamped)`: independent coordinate lower bounds `γ_j ≥ 0`
-    /// merged with a boundary condition encoded as an anti-parallel inequality PAIR
-    /// `{r·β ≥ t, −r·β ≥ −t}`, an equality. Shifting every row inward would make that pair the
-    /// empty set `t+δ ≤ r·β ≤ t−δ`. The margin must leave the pair tight while pushing the
-    /// shape rows strictly interior.
-    #[test]
-    fn strict_interior_projection_keeps_equality_pairs_tight_with_shape_bounds() {
-        let p = 5usize;
-        // Rows 0..3: shape lower bounds γ_2,γ_3,γ_4 ≥ 0 (homogeneous, b = 0).
-        // Rows 3,4: endpoint equality β_0 = 0 as {e_0·β ≥ 0, −e_0·β ≥ 0}.
-        let m = 3 + 2;
-        let mut a = Array2::<f64>::zeros((m, p));
-        a[[0, 2]] = 1.0;
-        a[[1, 3]] = 1.0;
-        a[[2, 4]] = 1.0;
-        a[[3, 0]] = 1.0;
-        a[[4, 0]] = -1.0;
-        let constraints = LinearInequalityConstraints::new(a, Array1::zeros(m))
-            .expect("test constraint shape invariant");
-
-        // A seed that violates the shape bounds (negative curvature coords) and
-        // the equality (β_0 ≠ 0).
-        let point = Array1::from_vec(vec![0.7, -0.2, -0.5, -0.3, -0.1]);
-        let seed = project_point_strictly_into_feasible_cone(&point, &constraints).expect(
-            "strict-interior projection must succeed when an equality pair is present, \
-             not collapse to the empty set and fall back to the vertex",
-        );
-
-        // Genuine one-sided shape rows are pushed strictly interior.
-        for i in 0..3 {
-            assert!(
-                scaled_constraint_slack(&seed, &constraints, i)
-                    >= 0.4 * ACTIVE_SET_INTERIOR_SEED_MARGIN,
-                "shape row {i} not strictly interior: scaled slack = {:.3e}",
-                scaled_constraint_slack(&seed, &constraints, i)
-            );
-        }
-        // The equality pair stays tight (β_0 ≈ 0), i.e. the seed is projected
-        // onto the boundary hyperplane rather than shifted off it.
-        assert!(
-            seed[0].abs() <= 1e-6,
-            "boundary equality must be enforced, got β_0 = {:.3e}",
-            seed[0]
-        );
-    }
-
-    /// The sorted search finds the pairs a comparison of every two rows finds: exact and nearly
-    /// opposite ones at any scale, never a zero row, also where the mean direction is zero.
-    #[test]
-    fn opposite_rows_are_the_ones_a_comparison_of_every_pair_finds() {
-        let mut a = Array2::<f64>::zeros((60, 4));
-        for i in 0..60 {
-            for j in 0..4 {
-                a[[i, j]] = ((i * 7 + j * 13) as f64 * 0.731).sin();
-            }
-        }
-        for (copy, of, scale) in [(3, 11, -2.5), (40, 5, -1e-3), (41, 5, -7.0), (59, 0, -1.0)] {
-            let row = &a.row(of) * scale;
-            a.row_mut(copy).assign(&row);
-        }
-        a[[41, 2]] += 1e-6;
-        a.row_mut(20).fill(0.0);
-        let centred = ndarray::concatenate![ndarray::Axis(0), a, -&a];
-        for rows in [a, centred] {
-            let norms = super::row_norms(&rows);
-            let mut expected = Vec::new();
-            for i in 0..rows.nrows() {
-                for j in (i + 1)..rows.nrows() {
-                    let scale = norms[i] * norms[j];
-                    if scale > 0.0 && rows.row(i).dot(&rows.row(j)) <= (1e-9 - 1.0) * scale {
-                        expected.push((i, j));
-                    }
-                }
-            }
-            let mut found = super::antiparallel_rows(&rows, &norms);
-            found.sort_unstable();
-            assert!(expected.len() >= 4, "{expected:?}");
-            assert_eq!(found, expected);
+            assert!(holds || certificate.worst_row == 0);
         }
     }
 
-    /// A seed that already carries genuine (concave) curvature and clears the
-    /// interior margin is returned essentially unchanged — the projection only
-    /// nudges boundary/violating seeds, it does not discard usable curvature.
+    /// For a minimised objective under `A β ≥ b`, `∇f = Aᵀλ` with `λ ≥ 0` is stationary. An
+    /// affine `β` has every second difference tight to the last bit, on dependent rows (#2601).
     #[test]
-    fn strict_interior_projection_preserves_a_curvature_carrying_seed() {
-        let p = 5usize;
-        let rows = p - 2;
-        let mut a = Array2::<f64>::zeros((rows, p));
-        for i in 0..rows {
-            a[[i, i]] = -1.0;
-            a[[i, i + 1]] = 2.0;
-            a[[i, i + 2]] = -1.0;
-        }
-        let constraints = LinearInequalityConstraints::new(a, Array1::zeros(rows))
-            .expect("test constraint shape invariant");
-        // A strictly concave coefficient profile (-(j-2)^2): every second
-        // difference is -(-2) = +2 > 0 after the concave sign flip, well above
-        // the interior margin.
-        let seed = Array1::from_iter((0..p).map(|j| -((j as f64 - 2.0).powi(2))));
-        let projected = project_point_strictly_into_feasible_cone(&seed, &constraints)
-            .expect("already-interior seed must project");
-        let max_move = seed
-            .iter()
-            .zip(projected.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f64, f64::max);
-        assert!(
-            max_move < 1e-3,
-            "strictly-interior curvature-carrying seed should be preserved; max move = {max_move:.3e}"
-        );
+    fn the_kkt_cone_convention_is_grad_equals_a_transpose_lambda_2601() {
+        let constraints = half_spaces(-concave_rows(6), Array1::zeros(4));
+        let beta = Array1::from_shape_fn(6, |j| 0.5 + 2.0 * (j as f64));
+        let gradient = constraints.a.t().dot(&array![0.25, 1.5, 0.0, 3.0]);
+        let scale = gradient_inf_norm(&gradient);
+        let verdict = compute_constraint_kkt_diagnostics(&beta, &gradient, scale, &constraints);
+        assert_eq!(verdict.n_active, 4);
+        assert!(verdict.stationarity <= 1e-12 * scale, "{:e}", verdict.stationarity);
+        assert!(verdict.dual_feasibility <= 1e-12, "{:e}", verdict.dual_feasibility);
     }
 
-    #[test]
-    fn dense_dual_newton_returns_the_exact_boundary_solution() {
-        let hessian = array![[1.0]];
-        let gradient = array![-1.0];
-        let beta = array![0.0];
-        let constraints = LinearInequalityConstraints {
-            a: array![[-1.0]],
-            b: array![-0.1],
-        };
-        let mut direction = Array1::zeros(1);
-        let mut active_hint = Vec::new();
-
-        solve_newton_direction_with_linear_constraints(
-            &hessian,
-            &gradient,
-            &beta,
-            &constraints,
-            &mut direction,
-            Some(&mut active_hint),
-        )
-        .expect("finite dual solve should return the unique boundary solution");
-
-        assert_relative_eq!(direction[0], 0.1, epsilon = 1e-12);
-        assert_eq!(active_hint, vec![0]);
-    }
-
-    #[test]
-    fn dense_dual_releases_a_boundary_with_negative_multiplier() {
-        // At x=0 under x>=0, gradient=-1 points toward increasing x: the
-        // equality multiplier is negative and the exact constrained minimizer
-        // leaves the face. A warm row is an ordering hint, not permission to
-        // retain that non-KKT boundary.
-        let hessian = array![[1.0_f64]];
-        let beta = array![0.0_f64];
-        let gradient = array![-1.0_f64];
-        let constraints =
-            LinearInequalityConstraints::new(array![[1.0]], array![0.0]).expect("one-sided bound");
-        let mut direction = Array1::<f64>::zeros(1);
-        let mut active = vec![0];
-        solve_newton_direction_with_linear_constraints(
-            &hessian,
-            &gradient,
-            &beta,
-            &constraints,
-            &mut direction,
-            Some(&mut active),
-        )
-        .expect("negative-multiplier face must be released");
-
-        assert_relative_eq!(direction[0], 1.0, epsilon = 1e-12);
-        assert!(gradient.dot(&direction) < 0.0);
-        assert!(active.is_empty(), "descent moves strictly into the cone");
-    }
-
-    #[test]
-    fn rank_reduce_agrees_with_a_rank_revealing_factorization_on_an_ill_conditioned_face_2600() {
-        // Six unit rows sampled from a smooth basis at closely spaced nodes, the shape of a
-        // spline/Khatri-Rao constraint face, plus one row that is EXACTLY their fourth finite
-        // difference. The block's rank is six by construction.
-        //
-        // The kept six run `sigma` from `2.8` down to `3.6e-7`, and a fourth difference of
-        // near-collinear rows cancels down to `2e-3`. Its weights on the kept rows sum to about
-        // 8000, so the kept directions are only good to about `4e-11` for it, far above the
-        // row's own Gram–Schmidt band (`≈ 1.6e-14`), and `ReorthogonalizedRowBasis` calls it
-        // dependent (#2469). Rank seven would hand a singular system to the reduced-face
-        // factorization (#2600).
-        //
-        // The assertion is not a hardcoded six but that this scan and a rank-revealing
-        // factorization of the same block agree, which is what the reduced face needs.
-        use gam_linalg::faer_ndarray::FaerSvd;
-
-        let p = 8usize;
-        let independent = 6usize;
-        let rows = ill_conditioned_face_2600();
-
-        let (_u, singular, _vt) = rows.svd(false, false).expect("face SVD");
-        let singular_max = singular.iter().copied().fold(0.0_f64, f64::max);
-        let svd_floor = 100.0 * f64::EPSILON * (rows.nrows().max(p) as f64) * singular_max;
-        let svd_rank = singular.iter().filter(|&&s| s > svd_floor).count();
-        assert_eq!(
-            svd_rank, independent,
-            "the fixture must be rank-deficient by construction, not by tolerance \
-             (singular values {singular:?})"
-        );
-
-        let kept = independent_row_positions(rows.view());
-        assert_eq!(
-            kept.len(),
-            svd_rank,
-            "the scan kept rows {kept:?} where the SVD of the same block finds rank {svd_rank}"
-        );
-    }
-
-    #[test]
-    fn zero_rows_add_no_direction() {
-        assert!(independent_row_positions(Array2::zeros((2, 2)).view()).is_empty());
-    }
-
-    /// Three equations in four unknowns, the third twice the first: the solution fits them and has
-    /// nothing along the two directions the equations do not see.
-    #[test]
-    fn a_wide_system_gets_its_shortest_solution() {
-        let a = array![[1.0, 0.0, 1.0, 0.0], [0.0, 2.0, 0.0, -1.0], [2.0, 0.0, 2.0, 0.0]];
-        let z = least_squares(&a, &array![3.0, 5.0, 6.0]).expect("a solution");
-        for (value, expected) in z.iter().zip([1.5, 2.0, 1.5, -1.0]) {
-            assert!((value - expected).abs() < 1e-12, "{z}");
-        }
-    }
-
-    #[test]
-    fn cone_projection_solves_nonnegative_least_squares_not_one_way_pruning() {
-        let active_a = array![
-            [0.85258593, -0.77270261],
-            [-1.22152485, 2.05129351],
-            [0.22794844, 1.56987265],
-        ];
-        let residual = array![-0.50524761, -1.10104911];
-
-        let (projected, multipliers) =
-            project_stationarity_residual_on_constraint_cone(&residual, &active_a)
-                .expect("cone projection should solve");
-
-        let row0 = active_a.row(0);
-        let expected_mu0 = row0.dot(&residual) / row0.dot(&row0);
-        assert_relative_eq!(multipliers[0], expected_mu0, epsilon = 1e-8);
-        assert_relative_eq!(multipliers[1], 0.0, epsilon = 1e-10);
-        assert_relative_eq!(multipliers[2], 0.0, epsilon = 1e-10);
-
-        let raw_norm2 = residual.dot(&residual);
-        let projected_norm2 = projected.dot(&projected);
-        assert!(
-            projected_norm2 < raw_norm2 - 0.1,
-            "NNLS projection should keep the improving active row: raw={raw_norm2:.6e}, projected={projected_norm2:.6e}"
-        );
-        let dual = active_a.dot(&projected);
-        for (idx, (&mu, &w)) in multipliers.iter().zip(dual.iter()).enumerate() {
-            if mu <= 1e-10 {
-                assert!(
-                    w <= 1e-8,
-                    "inactive cone generator {idx} has positive reduced gradient {w:.3e}"
-                );
-            }
-        }
-    }
-
-    /// The direct Lawson–Hanson route must agree with the strict-QP Moreau
-    /// projection wherever the latter succeeds: both compute the projection
-    /// of `residual` onto the polar of the generated cone.
-    #[test]
-    fn nnls_moreau_projection_matches_strict_qp_route() {
-        let cases: Vec<(Array2<f64>, Array1<f64>)> = vec![
-            (
-                array![
-                    [0.85258593, -0.77270261],
-                    [-1.22152485, 2.05129351],
-                    [0.22794844, 1.56987265],
-                ],
-                array![-0.50524761, -1.10104911],
-            ),
-            (array![[1.0, 0.0], [0.0, 1.0]], array![3.0, -2.0]),
-            (
-                array![[1.0, 1.0, 0.0], [1.0, -1.0, 0.0], [2.0, 2.0, 0.0]],
-                array![1.5, 0.25, -0.75],
-            ),
-        ];
-        for (rows, target) in cases {
-            let qp = moreau_projection_via_strict_qp(&target, &rows)
-                .expect("strict QP route must solve these well-posed instances");
-            let (lambda, projected) = nonnegative_cone_multipliers(&rows, &target)
-                .expect("LH route must solve the same instances");
-            for (left, right) in qp.0.iter().zip(projected.iter()) {
-                assert_relative_eq!(left, right, epsilon = 1e-8);
-            }
-            // λ ≥ 0 and exact reconstruction by construction.
-            assert!(lambda.iter().all(|&v| v >= 0.0));
-            let reconstructed = &target - &rows.t().dot(&lambda);
-            for (left, right) in reconstructed.iter().zip(projected.iter()) {
-                assert_relative_eq!(left, right, epsilon = 1e-12);
-            }
-        }
-    }
-
-    /// #2469: the cone projection enters, and certifies polarity for, every correlation
-    /// resolved above its own rounding band `γ_p·‖r‖ + ‖band‖`.
-    ///
-    /// * Target `(1e-11, 1)` against the generator `e₁` has correlation `1e-11`, far above the
-    ///   band (`≈ 2.2e-16`). The projection is `(0, 1)` with `λ = 1e-11`.
-    /// * A correlation at rounding level is not entered: the target `e₂` against `e₁` is
-    ///   already polar.
-    #[test]
-    fn nnls_enters_every_correlation_resolved_above_its_band_2469() {
-        let rows = array![[1.0, 0.0]];
-        let gap = 1.0e-11_f64;
-        let band = gam_math::roundoff::accumulation_growth(2) * (1.0 + gap * gap).sqrt();
-        assert!(
-            gap > band && gap < 1.0e-10,
-            "fixture premise: the correlation {gap:.1e} sits between the band {band:.3e} and the \
-             replaced 1e-10 cutoff"
-        );
-        let (lambda, projected) = nonnegative_cone_multipliers(&rows, &array![gap, 1.0])
-            .expect("a resolved correlation is projected");
-        assert!(
-            (lambda[0] - gap).abs() <= band,
-            "the resolved correlation enters with its multiplier: {lambda:?}"
-        );
-        assert!(
-            projected[0].abs() <= band,
-            "the projection is polar: {projected:?}"
-        );
-        assert_eq!(projected[1], 1.0);
-
-        let (lambda, projected) =
-            nonnegative_cone_multipliers(&rows, &array![0.0, 1.0]).expect("already polar");
-        assert_eq!(lambda[0], 0.0);
-        assert_eq!(projected, array![0.0, 1.0]);
-    }
-
-    #[test]
-    fn nnls_projects_axis_cone_exactly() {
-        let rows = array![[1.0, 0.0], [0.0, 1.0]];
-        let target = array![3.0, -2.0];
-        let (lambda, projected) =
-            nonnegative_cone_multipliers(&rows, &target).expect("axis cone NNLS");
-        assert_relative_eq!(lambda[0], 3.0, epsilon = 1e-10);
-        assert_relative_eq!(lambda[1], 0.0, epsilon = 1e-10);
-        assert_relative_eq!(projected[0], 0.0, epsilon = 1e-10);
-        assert_relative_eq!(projected[1], -2.0, epsilon = 1e-10);
-    }
-
-    /// A dependent active row that is weakly aligned with every kept row
-    /// individually (`a3 = (a1 + a2)/(2ε)`, pairwise alignment ≈ ε) breaks the
-    /// single-target multiplier attribution: `λ/coeff` explodes by `1/ε` and
-    /// manufactures phantom huge duals. The existence-form certificate sees the
-    /// exact nonnegative closure `g = 1·a3` and must certify stationarity.
-    #[test]
-    fn nnls_closes_stationarity_on_weakly_aligned_dependent_face() {
-        let eps = 1e-8_f64;
-        let rows = array![[1.0, eps], [-1.0, eps], [0.0, 1.0]];
-        let target = array![0.0, 1.0];
-        let (lambda, projected) =
-            nonnegative_cone_multipliers(&rows, &target).expect("dependent-face NNLS");
-        let closure = projected.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-        assert!(
-            closure <= 1e-10,
-            "λ = e3 closes stationarity exactly; got closure {closure:.3e}"
-        );
-        assert!(lambda.iter().all(|&v| v >= 0.0));
-    }
-
-    /// End-to-end: the constrained Newton solve on the same weakly-aligned
-    /// degenerate face must certify the vertex instead of chasing phantom
-    /// negative duals into a working-set cycle and refusing (#2298 survival
-    /// monotonicity faces, #979 CTN faces).
-    #[test]
-    fn degenerate_face_with_weak_alignment_certifies_instead_of_cycling() {
-        let eps = 1e-8_f64;
-        let a = array![[1.0, eps], [-1.0, eps], [0.0, 1.0]];
-        let b = array![0.0, 0.0, 0.0];
-        let constraints = LinearInequalityConstraints::new(a.clone(), b).expect("constraints");
-        let hessian = Array2::<f64>::eye(2);
-        // KKT at d* = 0 with λ = e3 ≥ 0: gradient = A^T e3 = a3.
-        let gradient = array![0.0, 1.0];
-        let beta = array![0.0, 0.0];
-        let mut direction = Array1::<f64>::zeros(2);
-        solve_newton_direction_with_linear_constraints(
-            &hessian,
-            &gradient,
-            &beta,
-            &constraints,
-            &mut direction,
-            None,
-        )
-        .expect("the vertex is a certified KKT point; refusal is the #2298 defect");
-        let step = direction.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-        assert!(
-            step <= 1e-8,
-            "optimum is the vertex itself; got |d|∞ = {step:.3e}"
-        );
-    }
-
-    #[test]
-    fn cone_projection_preserves_original_multiplier_units_after_row_canonicalization() {
-        let residual = array![2.0, -1.0];
-        let unit_row = array![[1.0, 0.0]];
-        let scaled_row = array![[4.0, 0.0]];
-
-        let (projected_unit, multiplier_unit) =
-            project_stationarity_residual_on_constraint_cone(&residual, &unit_row)
-                .expect("unit-row cone projection should solve");
-        let (projected_scaled, multiplier_scaled) =
-            project_stationarity_residual_on_constraint_cone(&residual, &scaled_row)
-                .expect("scaled-row cone projection should solve");
-
-        assert_relative_eq!(projected_unit[0], 0.0, epsilon = 1e-12);
-        assert_relative_eq!(projected_unit[1], -1.0, epsilon = 1e-12);
-        assert_relative_eq!(projected_scaled[0], projected_unit[0], epsilon = 1e-12);
-        assert_relative_eq!(projected_scaled[1], projected_unit[1], epsilon = 1e-12);
-        assert_relative_eq!(multiplier_unit[0], 2.0, epsilon = 1e-12);
-        assert_relative_eq!(multiplier_scaled[0], 0.5, epsilon = 1e-12);
-
-        let reconstructed_unit = &residual - &unit_row.t().dot(&multiplier_unit);
-        let reconstructed_scaled = &residual - &scaled_row.t().dot(&multiplier_scaled);
-        assert_relative_eq!(reconstructed_unit[0], projected_unit[0], epsilon = 1e-12);
-        assert_relative_eq!(
-            reconstructed_scaled[0],
-            projected_scaled[0],
-            epsilon = 1e-12
-        );
-    }
-
-    // #2601: a cone-projection REFUSAL is visible in what a reader is shown.
-    //
-    // `project_stationarity_residual_on_constraint_cone` returns `None` on a non-finite target,
-    // so a non-finite gradient on a fully active face drives the production diagnostic down the
-    // real refusal path. The flag is set, and the note that carries it into a rendered verdict
-    // says that the residual is unprojected.
+    /// A refused projection leaves the residual as it was, and a reader of the verdict is told
+    /// so (#2601).
     #[test]
     fn a_refused_cone_projection_is_named_in_the_rendered_verdict_2601() {
-        // β on the boundary of both rows, so the face is fully active and the
-        // projector is actually reached (it is skipped on an empty face).
-        let beta = array![0.0, 0.0];
-        let constraints = LinearInequalityConstraints {
-            a: array![[1.0, 0.0], [0.0, 1.0]],
-            b: array![0.0, 0.0],
+        let constraints = half_spaces(Array2::eye(2), Array1::zeros(2));
+        let origin = Array1::zeros(2);
+        let verdict = |gradient: Array1<f64>, scale: f64| {
+            compute_constraint_kkt_diagnostics(&origin, &gradient, scale, &constraints)
         };
+        let projected = verdict(array![1.0, 2.0], 2.0);
+        assert!(!projected.cone_projection_refused);
+        assert_eq!(projected.cone_projection_note(), "");
 
-        let finite =
-            compute_constraint_kkt_diagnostics(&beta, &array![1.0, 2.0], 2.0, &constraints);
-        assert!(
-            !finite.cone_projection_refused,
-            "a finite gradient on a full-rank active face must be projected, not refused"
-        );
-        assert_eq!(
-            finite.cone_projection_note(),
-            "",
-            "a projection that happened must contribute no note"
-        );
-
-        let refused = compute_constraint_kkt_diagnostics(
-            &beta,
-            &array![f64::NAN, 2.0],
-            f64::NAN,
-            &constraints,
-        );
-        assert_eq!(
-            refused.n_active, 2,
-            "the fixture must reach the projector: an empty active face skips it entirely"
-        );
-        assert!(
-            refused.cone_projection_refused,
-            "a non-finite target is one of the projector's documented refusals"
-        );
-        assert!(
-            refused.cone_projection_note().contains("REFUSED"),
-            "the rendered note must name the refusal; got {:?}",
-            refused.cone_projection_note()
-        );
-        assert!(
-            refused.cone_projection_note().contains("UNPROJECTED"),
-            "the note must say the reported stat was never projected; got {:?}",
-            refused.cone_projection_note()
-        );
+        let refused = verdict(array![f64::NAN, 2.0], f64::NAN);
+        assert_eq!(refused.n_active, 2);
+        assert!(refused.cone_projection_refused);
+        let note = refused.cone_projection_note();
+        assert!(note.contains("REFUSED") && note.contains("UNPROJECTED"), "{note}");
     }
 
-    // #500: the KKT primal residual is the *geometric* distance to the constraint hyperplane,
-    // invariant to how the constraint row is scaled. A B-spline endpoint-derivative clamp
-    // carries a large row norm, which inflates the raw slack `a·β − b`.
+    /// The primal residual is the distance to the hyperplane, at any length of its row. The row
+    /// of a clamped spline end is long, and its raw slack is no distance (#500).
     #[test]
-    fn kkt_primal_is_per_row_scale_invariant() {
-        // β sits 2.071e-8 on the infeasible side of the hyperplane `row·β ≥ 0`
-        // (the exact geometric residual reported in #500's startup abort).
-        let geometric_violation = 2.071e-8_f64;
-        let gradient = Array1::<f64>::zeros(2);
-
-        // Unit-norm row: raw slack == geometric distance.
-        let beta_unit = array![-geometric_violation, 0.0];
-        let unit = LinearInequalityConstraints {
-            a: array![[1.0, 0.0]],
-            b: array![0.0],
-        };
-        let diag_unit = compute_constraint_kkt_diagnostics(&beta_unit, &gradient, 0.0, &unit);
-
-        // Same hyperplane, row scaled ×1000: raw slack would be 2.071e-5, but
-        // the *scaled* primal must still equal the geometric distance.
-        let beta_big = array![-geometric_violation, 0.0];
-        let big = LinearInequalityConstraints {
-            a: array![[1000.0, 0.0]],
-            b: array![0.0],
-        };
-        let diag_big = compute_constraint_kkt_diagnostics(&beta_big, &gradient, 0.0, &big);
-
-        assert_relative_eq!(
-            diag_unit.primal_feasibility,
-            geometric_violation,
-            epsilon = 1e-14
-        );
-        assert_relative_eq!(
-            diag_big.primal_feasibility,
-            geometric_violation,
-            epsilon = 1e-14
-        );
-        // The scaled diagnostic must NOT report the ‖a‖-inflated raw slack.
-        assert!(
-            diag_big.primal_feasibility < 1e-7,
-            "scaled primal {:.3e} should pass a 1e-7 gate; raw slack would be {:.3e}",
-            diag_big.primal_feasibility,
-            1000.0 * geometric_violation
-        );
-    }
-
-    // A B-spline `bc=clamped`/`bc=anchored` constraint is an EQUALITY `a·β = b` encoded as two
-    // opposing inequalities `a·β ≥ b` and `−a·β ≥ −b`. The active-set solver must drive the
-    // unconstrained optimum back onto the hyperplane `a·β = b`.
-    #[test]
-    fn opposing_inequality_pair_pins_equality_to_target() {
-        // Minimize ½‖β‖² − rhs·β  (H = I) ⇒ unconstrained optimum β* = rhs.
-        // rhs = [5,5,0,0] ⇒ a·β* = 10 with a = [1,1,0,0].
-        // The opposing pair must pull a·β back to the target 0.
-        let hessian = array![
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ];
-        let rhs = array![5.0, 5.0, 0.0, 0.0];
-        let beta_start = Array1::<f64>::zeros(4);
-        let constraints = LinearInequalityConstraints {
-            a: array![[1.0, 1.0, 0.0, 0.0], [-1.0, -1.0, 0.0, 0.0]],
-            b: array![0.0, 0.0],
-        };
-
-        let (beta, _active) = solve_quadratic_with_linear_constraints(
-            &hessian,
-            &rhs,
-            &beta_start,
-            &constraints,
-            None,
-        )
-        .expect("opposing-inequality equality QP must solve");
-
-        let a_dot_beta = beta[0] + beta[1];
-        assert!(
-            a_dot_beta.abs() < 1e-8,
-            "opposing inequalities must pin a·β to 0, got {a_dot_beta:.6e} (β = {beta:?})"
-        );
-    }
-
-    // Same as above but with a non-zero target and a large row norm — the
-    // exact shape of a B-spline endpoint-derivative clamp, whose rows carry
-    // ‖a‖ ≫ 1. The equality must still be pinned in geometric coordinates.
-    #[test]
-    fn opposing_inequality_pair_pins_scaled_equality_to_nonzero_target() {
-        let hessian = array![
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ];
-        let rhs = array![5.0, 5.0, 0.0, 0.0];
-        let beta_start = Array1::<f64>::zeros(4);
-        // Row scaled ×1000 (mimics a derivative-clamp row norm) with target 3000
-        // ⇒ geometric target a·β = 3.0 in unit coordinates.
-        let constraints = LinearInequalityConstraints {
-            a: array![[1000.0, 1000.0, 0.0, 0.0], [-1000.0, -1000.0, 0.0, 0.0]],
-            b: array![3000.0, -3000.0],
-        };
-
-        let (beta, _active) = solve_quadratic_with_linear_constraints(
-            &hessian,
-            &rhs,
-            &beta_start,
-            &constraints,
-            None,
-        )
-        .expect("scaled opposing-inequality equality QP must solve");
-
-        let a_dot_beta = 1000.0 * (beta[0] + beta[1]);
-        assert!(
-            (a_dot_beta - 3000.0).abs() < 1e-5,
-            "opposing inequalities must pin a·β to 3000, got {a_dot_beta:.6e} (β = {beta:?})"
-        );
-    }
-
-    // `bc=clamped` at BOTH ends produces TWO opposing-inequality equalities
-    // (4 rows total). The real abort reports `active=2/4` — only ONE of the
-    // two equalities is being pinned. Reproduce two independent equalities
-    // and require BOTH to be driven to their targets.
-    #[test]
-    fn two_opposing_inequality_equalities_both_pinned() {
-        let hessian = array![
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ];
-        let rhs = array![5.0, 5.0, 5.0, 5.0];
-        let beta_start = Array1::<f64>::zeros(4);
-        // Equality A: β0 + β1 = 0 (rows 0,1). Equality B: β2 + β3 = 0 (rows 2,3).
-        let constraints = LinearInequalityConstraints {
-            a: array![
-                [1.0, 1.0, 0.0, 0.0],
-                [-1.0, -1.0, 0.0, 0.0],
-                [0.0, 0.0, 1.0, 1.0],
-                [0.0, 0.0, -1.0, -1.0],
-            ],
-            b: array![0.0, 0.0, 0.0, 0.0],
-        };
-
-        let (beta, _active) = solve_quadratic_with_linear_constraints(
-            &hessian,
-            &rhs,
-            &beta_start,
-            &constraints,
-            None,
-        )
-        .expect("two-equality QP must solve");
-
-        assert!(
-            (beta[0] + beta[1]).abs() < 1e-8,
-            "equality A not pinned: β0+β1 = {:.6e}",
-            beta[0] + beta[1]
-        );
-        assert!(
-            (beta[2] + beta[3]).abs() < 1e-8,
-            "equality B not pinned: β2+β3 = {:.6e}",
-            beta[2] + beta[3]
-        );
-    }
-
-    // The penalized IRLS Hessian `X'WX + λS` with λ at the over-smoothing ceiling is severely
-    // ill-conditioned: directions in null(S) are governed by a tiny `X'WX` block while
-    // penalized directions carry a huge λ. The opposing-inequality equalities must still be
-    // pinned.
-    #[test]
-    fn opposing_inequality_equalities_pinned_under_ill_conditioned_penalty() {
-        // H = diag(1, 1, λ, λ) with λ = 1e8 — penalized directions 2,3 are
-        // ~1e8 stiffer than the data directions 0,1.
-        let lam = 1.0e8_f64;
-        let hessian = array![
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0, 0.0],
-            [0.0, 0.0, lam, 0.0],
-            [0.0, 0.0, 0.0, lam],
-        ];
-        let rhs = array![5.0, 5.0, 5.0, 5.0];
-        let beta_start = Array1::<f64>::zeros(4);
-        // Two equalities that COUPLE a stiff and a soft coordinate, like a
-        // B-spline derivative row spanning penalized and unpenalized parts:
-        // A: β0 + β2 = 0, B: β1 + β3 = 0.
-        let constraints = LinearInequalityConstraints {
-            a: array![
-                [1.0, 0.0, 1.0, 0.0],
-                [-1.0, 0.0, -1.0, 0.0],
-                [0.0, 1.0, 0.0, 1.0],
-                [0.0, -1.0, 0.0, -1.0],
-            ],
-            b: array![0.0, 0.0, 0.0, 0.0],
-        };
-
-        let (beta, _active) = solve_quadratic_with_linear_constraints(
-            &hessian,
-            &rhs,
-            &beta_start,
-            &constraints,
-            None,
-        )
-        .expect("ill-conditioned two-equality QP must solve");
-
-        assert!(
-            (beta[0] + beta[2]).abs() < 1e-6,
-            "equality A not pinned under ill-conditioning: β0+β2 = {:.6e}",
-            beta[0] + beta[2]
-        );
-        assert!(
-            (beta[1] + beta[3]).abs() < 1e-6,
-            "equality B not pinned under ill-conditioning: β1+β3 = {:.6e}",
-            beta[1] + beta[3]
-        );
-    }
-
-    /// A row violated by `δ` at the free minimizer has the multiplier `δ / nᵀH⁻¹n`. With
-    /// curvatures from `1e-3` to `1e9` that is below the rounding of the gradient, about
-    /// `1e-7`, so its recomputed sign is noise. Releasing the row on that sign would put it
-    /// back in violation, without end.
-    #[test]
-    fn a_weakly_active_row_on_a_stiff_quadratic_does_not_cycle() {
-        let normal = Array1::<f64>::from_elem(3, 3.0_f64.sqrt().recip());
-        let target = array![1.0, -0.5, 0.7];
-        for step in 0..40 {
-            let (sin, cos) = (0.1 + 0.07 * f64::from(step)).sin_cos();
-            let turn = array![[cos, -sin, 0.0], [sin, cos, 0.0], [0.0, 0.0, 1.0]]
-                .dot(&array![[1.0, 0.0, 0.0], [0.0, cos, -sin], [0.0, sin, cos]]);
-            let scaled = &turn * &array![1.0e9, 1.0, 1.0e-3];
-            let hessian = scaled.dot(&turn.t());
-            let hessian = 0.5 * (&hessian + &hessian.t());
-            let rhs = hessian.dot(&target);
-            for violation in [1.0e-6, 1.0e-5, 1.0e-4] {
-                let bound = normal.dot(&target) + violation;
-                let constraints = LinearInequalityConstraints {
-                    a: normal.clone().insert_axis(ndarray::Axis(0)),
-                    b: array![bound],
-                };
-                let (beta, _) = solve_quadratic_with_linear_constraints(
-                    &hessian,
-                    &rhs,
-                    &target,
-                    &constraints,
-                    None,
-                )
-                .unwrap_or_else(|error| {
-                    panic!("step {step}, violation {violation:e}: {error}")
-                });
-                assert!(
-                    normal.dot(&beta) >= bound - ACTIVE_SET_PRIMAL_FEASIBILITY_TOL,
-                    "step {step}, violation {violation:e}: row left at {:e} below its bound",
-                    bound - normal.dot(&beta)
-                );
-            }
+    fn the_primal_residual_is_a_distance_at_any_row_length_500() {
+        let distance = 2.071e-8;
+        for length in [1.0, 1000.0] {
+            let row = half_spaces(array![[length, 0.0]], array![0.0]);
+            let beta = array![-distance, 0.0];
+            let verdict = compute_constraint_kkt_diagnostics(&beta, &Array1::zeros(2), 0.0, &row);
+            assert_relative_eq!(verdict.primal_feasibility, distance, epsilon = 1e-14);
         }
     }
 
-    // ==== gam#2306: operator (ConstraintSet) solver vs dense oracle ====
-
-    /// Small Khatri-Rao cone whose dense materialization is exact: Ψ is
-    /// 4 × 2, coefficient block is 3 × 2 (row 0 unconstrained location,
-    /// rows 1–2 coupled), so p = 6 and the cone has 8 rows.
-    fn small_cone() -> KhatriRaoConeConstraints {
-        let psi = array![[1.0_f64, 0.2], [1.0, -0.4], [1.0, 1.3], [1.0, 0.8],];
-        KhatriRaoConeConstraints::new(std::sync::Arc::new(psi), vec![1, 2], 3).expect("small cone")
-    }
-
-    fn rows_at_origin(set: &ConstraintSet) -> Vec<usize> {
-        independent_tight_rows(set, Array1::zeros(set.ncols()).view(), 1e-8).expect("reduce")
-    }
-
-    fn dense_set(a: Array2<f64>) -> ConstraintSet {
-        let bounds = Array1::zeros(a.nrows());
-        ConstraintSet::Dense(LinearInequalityConstraints::new(a, bounds).expect("dense"))
-    }
-
-    fn cone_set(psi: Array2<f64>, coupled: Vec<usize>) -> ConstraintSet {
-        let blocks = coupled.len() + 1;
-        ConstraintSet::KhatriRaoCone(
-            KhatriRaoConeConstraints::new(std::sync::Arc::new(psi), coupled, blocks).expect("cone"),
-        )
-    }
+    // ---- Which rows make a face ----
 
     /// Every row binds at the origin, so what is left is the first row of each
     /// direction. #2469: after `e₁`, the residual `3e-14` is above the Gram–Schmidt
@@ -4159,8 +2844,9 @@ mod tests {
                 vec![0, 1],
             ),
         ] {
-            assert_eq!(rows_at_origin(&dense_set(rows.clone())), expected, "{rows:?}");
-            assert_eq!(rows_at_origin(&cone_set(rows.clone(), vec![1])), expected, "{rows:?}");
+            for set in [dense_set(rows.clone()), cone_set(rows.clone(), vec![1], 2)] {
+                assert_eq!(rows_at_origin(&set), expected, "{rows:?}");
+            }
         }
     }
 
@@ -4170,7 +2856,7 @@ mod tests {
         let rows = array![[1.0_f64, 0.0], [0.0, 1.0]];
         for (set, beta) in [
             (dense_set(rows.clone()), array![1.0, 0.0]),
-            (cone_set(rows, vec![1]), array![0.0, 0.0, 1.0, 0.0]),
+            (cone_set(rows, vec![1], 2), array![0.0, 0.0, 1.0, 0.0]),
         ] {
             let tight = independent_tight_rows(&set, beta.view(), 1e-8).expect("reduce");
             assert_eq!(tight, vec![1]);
@@ -4182,7 +2868,7 @@ mod tests {
     /// Slots of a cone have disjoint support, and ids run `slot·n + row`.
     #[test]
     fn each_cone_slot_is_reduced_on_its_own() {
-        let set = cone_set(array![[1.0_f64, 0.0], [0.0, 1.0]], vec![1, 2]);
+        let set = cone_set(array![[1.0_f64, 0.0], [0.0, 1.0]], vec![1, 2], 3);
         assert_eq!(rows_at_origin(&set), vec![0, 1, 2, 3]);
     }
 
@@ -4205,882 +2891,562 @@ mod tests {
         assert_eq!(rows_at_origin(&set), vec![0, 1, 3]);
     }
 
-    /// Deterministic PD Hessian with off-diagonal coupling so active-set
-    /// choices are not axis-trivial.
-    fn coupled_pd_hessian(p: usize) -> Array2<f64> {
-        let mut h = Array2::<f64>::eye(p) * 2.0;
-        for i in 0..p {
-            for j in 0..p {
-                if i != j {
-                    h[[i, j]] = 0.3 / (1.0 + (i as f64 - j as f64).abs());
+    /// Rows of a smooth basis at close nodes, and one that is their fourth difference and cancels
+    /// to `2e-3`. Its weights on the kept rows sum to about 8000, so they are good to `4e-11` for
+    /// it, far above its own Gram–Schmidt band of `1.6e-14`. A rank of seven would hand a singular
+    /// system to the solve on the face (#2600, #2469).
+    #[test]
+    fn a_face_keeps_as_many_rows_as_its_singular_values_resolve_2600() {
+        let rows = ill_conditioned_face_2600();
+        let (_, singular, _) = rows.svd(false, false).expect("face SVD");
+        let largest = singular.iter().copied().fold(0.0_f64, f64::max);
+        let rank = singular
+            .iter()
+            .filter(|&&value| value > 100.0 * f64::EPSILON * 8.0 * largest)
+            .count();
+        assert_eq!(rank, 6, "{singular:?}");
+        assert_eq!(independent_row_positions(rows.view()).len(), rank);
+    }
+
+    /// One scan brings in every direction the active rows lack and no row that lies in their
+    /// span: the fourth difference of #2600, or a repeated row of a cone with one row per
+    /// observation (#2469, #979).
+    #[test]
+    fn a_batch_of_violated_rows_adds_every_missing_direction_once() {
+        let mut near_collinear = Array2::<f64>::zeros((8, 8));
+        near_collinear.slice_mut(s![..7, ..]).assign(&ill_conditioned_face_2600());
+        near_collinear[[7, 7]] = 1.0;
+        let repeated = Array2::from_shape_fn((12, 3), |(row, column)| {
+            if column == row % 3 { 1.0 } else { 0.0 }
+        });
+        for (rows, held, directions) in [(near_collinear, 6, vec![7]), (repeated, 1, vec![1, 2])] {
+            let (m, p) = rows.dim();
+            let set = ConstraintSet::Dense(half_spaces(rows, Array1::ones(m)));
+            let ops = ConstraintSetOps::new(&set, 0.0).expect("operator geometry");
+            let values = ops.values(&Array1::zeros(p)).expect("values at the origin");
+            let active: Vec<usize> = (0..held).collect();
+            let is_active: Vec<bool> = (0..m).map(|row| row < held).collect();
+            let scan = scan_operator_violations(&ops, &values, &is_active).expect("scan");
+            let mut entering =
+                independent_violated_operator_rows(&ops, &active, &scan.inactive, p - held)
+                    .expect("batch separation");
+            entering.sort_unstable();
+            assert_eq!(entering, directions);
+        }
+    }
+
+    /// The sorted search finds the pairs a comparison of every two rows finds: exact and nearly
+    /// opposite ones at any scale, never a zero row, also where the mean direction is zero.
+    #[test]
+    fn opposite_rows_are_the_ones_a_comparison_of_every_pair_finds() {
+        let mut a = Array2::<f64>::zeros((60, 4));
+        for i in 0..60 {
+            for j in 0..4 {
+                a[[i, j]] = ((i * 7 + j * 13) as f64 * 0.731).sin();
+            }
+        }
+        for (copy, of, scale) in [(3, 11, -2.5), (40, 5, -1e-3), (41, 5, -7.0), (59, 0, -1.0)] {
+            let row = &a.row(of) * scale;
+            a.row_mut(copy).assign(&row);
+        }
+        a[[41, 2]] += 1e-6;
+        a.row_mut(20).fill(0.0);
+        let centred = concatenate![Axis(0), a, -&a];
+        for rows in [a, centred] {
+            let norms = row_norms(&rows);
+            let mut expected = Vec::new();
+            for i in 0..rows.nrows() {
+                for j in (i + 1)..rows.nrows() {
+                    let scale = norms[i] * norms[j];
+                    if scale > 0.0 && rows.row(i).dot(&rows.row(j)) <= (1e-9 - 1.0) * scale {
+                        expected.push((i, j));
+                    }
                 }
             }
-        }
-        h
-    }
-
-    #[test]
-    fn operator_cone_qp_matches_dense_oracle_when_constraints_bind() {
-        let cone = small_cone();
-        let set = ConstraintSet::KhatriRaoCone(cone.clone());
-        let dense = cone.to_dense().expect("dense oracle");
-        let p = set.ncols();
-        let hessian = coupled_pd_hessian(p);
-        // rhs pulls the coupled rows negative so the unconstrained optimum
-        // violates the cone and several rows must bind.
-        let rhs = array![0.5_f64, -0.3, -2.0, 1.0, -1.5, -0.7];
-        // Feasible start: coupled coefficient rows give strictly positive
-        // functionals under every Ψ row (constant 1 with small slope loads).
-        let beta_start = array![0.0_f64, 0.0, 1.0, 0.1, 1.0, 0.1];
-
-        let (beta_op, mut active_op) =
-            solve_quadratic_with_constraint_set(&hessian, &rhs, &beta_start, &set, None)
-                .expect("operator solve");
-        let (beta_dense, mut active_dense) =
-            solve_quadratic_with_linear_constraints(&hessian, &rhs, &beta_start, &dense, None)
-                .expect("dense solve");
-
-        for j in 0..p {
-            assert!(
-                (beta_op[j] - beta_dense[j]).abs() < 1e-7,
-                "operator/dense coefficient {j} mismatch: {} vs {}",
-                beta_op[j],
-                beta_dense[j]
-            );
-        }
-        // The binding face must agree GEOMETRICALLY: both carriers land on the
-        // same point (asserted above), so every reported active row must be
-        // tight there, and both must carry the same number of independent
-        // rows. Exact row-id equality is too strong — the fixture's coupled
-        // rows admit alternate representations of the same face, and which
-        // redundant row a carrier keeps is a tie-break, not semantics.
-        active_op.sort_unstable();
-        active_dense.sort_unstable();
-        let values_at_solution = set.values(beta_op.view()).expect("values at solution");
-        let tight_at_solution: Vec<usize> = (0..set.nrows())
-            .filter(|&row| {
-                let norm = set.row_norm(row).expect("norm");
-                norm > 0.0 && values_at_solution[row] / norm <= 1e-7
-            })
-            .collect();
-        for &row in active_op.iter().chain(active_dense.iter()) {
-            assert!(
-                tight_at_solution.contains(&row),
-                "reported active row {row} is not tight at the common solution \
-                 (op face {active_op:?}, dense face {active_dense:?}, tight {tight_at_solution:?})"
-            );
-        }
-        assert_eq!(
-            active_op.len(),
-            active_dense.len(),
-            "carriers disagree on the face dimension: op {active_op:?} vs dense {active_dense:?}"
-        );
-        assert!(
-            !active_op.is_empty(),
-            "fixture must actually bind at least one cone row"
-        );
-        // And the operator answer must be feasible on the full cone.
-        let values = set.values(beta_op.view()).expect("values");
-        let (worst, _) = set.max_scaled_violation(beta_op.view()).expect("violation");
-        assert!(worst <= 1e-8, "operator answer infeasible: {worst:.3e}");
-        assert_eq!(values.len(), 8);
-    }
-
-    #[test]
-    fn operator_metric_dual_solves_the_non_diagonal_projection() {
-        // Nonnegative quadrant with a genuinely coupled metric. The free
-        // solution violates x>=0. On the binding face x=0, the exact minimizer
-        // is y=1 and its row multiplier is 2:
-        //
-        // H [0,1]' - rhs = [2,0]'.
-        //
-        // An identity-metric Moreau projection would return a different point,
-        // so this pins the H-metric dual rather than only cone feasibility.
-        let psi = array![[1.0_f64, 0.0], [0.0, 1.0]];
-        let cone = KhatriRaoConeConstraints::new(std::sync::Arc::new(psi), vec![0], 1)
-            .expect("nonnegative quadrant");
-        let set = ConstraintSet::KhatriRaoCone(cone);
-        let hessian = array![[4.0_f64, 1.0], [1.0, 2.0]];
-        let rhs = array![-1.0_f64, 2.0];
-        let beta_start = array![0.0_f64, 0.0];
-
-        let (candidate, active) =
-            solve_quadratic_with_constraint_set(&hessian, &rhs, &beta_start, &set, None)
-                .expect("strict metric projection");
-
-        assert_relative_eq!(candidate[0], 0.0, epsilon = 1e-12);
-        assert_relative_eq!(candidate[1], 1.0, epsilon = 1e-12);
-        assert_eq!(active, vec![0]);
-        let gradient = hessian.dot(&candidate) - rhs;
-        assert_relative_eq!(gradient[0], 2.0, epsilon = 1e-12);
-        assert_relative_eq!(gradient[1], 0.0, epsilon = 1e-12);
-    }
-
-    /// A KKT tolerance is an acceptance bound, not permission for a warm face to
-    /// change the unique minimizer of a strictly convex QP. Here the free
-    /// optimum is `epsilon` inside the cone while the warm boundary face has a
-    /// negative multiplier whose magnitude is only half the dual tolerance.
-    /// The history-independent Moreau solve must return the interior optimum,
-    /// not retain the numerically admissible but suboptimal boundary point.
-    #[test]
-    fn operator_metric_dual_uses_the_certificate_multiplier_cone_2432() {
-        let psi = array![[1.0_f64, 0.0], [0.0, 1.0]];
-        let cone = KhatriRaoConeConstraints::new(std::sync::Arc::new(psi), vec![0], 1)
-            .expect("nonnegative quadrant");
-        let set = ConstraintSet::KhatriRaoCone(cone);
-        let hessian = Array2::<f64>::eye(2);
-        let epsilon = 0.5 * ACTIVE_SET_KKT_DUAL_FEASIBILITY_TOL;
-        let rhs = array![epsilon, 1.0];
-        let beta_start = array![0.0_f64, 0.0];
-
-        let (candidate, active) =
-            solve_quadratic_with_constraint_set(&hessian, &rhs, &beta_start, &set, Some(&[0]))
-                .expect("warm face must not perturb the unique cone projection");
-
-        assert!(
-            active.is_empty(),
-            "the exact interior optimum has no active cone row"
-        );
-        assert_relative_eq!(candidate[0], epsilon, epsilon = 1e-14);
-        assert_relative_eq!(candidate[1], 1.0, epsilon = 1e-14);
-        let gradient = hessian.dot(&candidate) - rhs;
-        assert_relative_eq!(gradient[0], 0.0, epsilon = 1e-14);
-        assert_relative_eq!(gradient[1], 0.0, epsilon = 1e-14);
-    }
-
-    /// A point that is feasible, with exactly three of 332 rows tight, but whose face has a
-    /// negative dual of `6.987e-1` and a tangential stationarity residual of `1.130e1` (#2366,
-    /// #2432). Feasibility is not a QP solution: a cold solve and a warm solve seeded with that
-    /// wrong face must return the same unique KKT point, with strictly positive multipliers on
-    /// the two rows that truly bind.
-    #[test]
-    fn dense_metric_dual_leaves_feasible_nonstationary_three_of_332_face_2432() {
-        let p = 5usize;
-        let m = 332usize;
-        let mut a = Array2::<f64>::zeros((m, p));
-        let mut b = Array1::<f64>::from_elem(m, -100.0);
-        for row in 0..3 {
-            a[[row, row]] = 1.0;
-            b[row] = 0.0;
-        }
-        // The remaining rows are deliberately slack but non-vacuous. They pin
-        // the production cardinality without changing the five-dimensional
-        // geometry of the bad face.
-        for row in 3..m {
-            a[[row, (row - 3) % p]] = 1.0;
-        }
-        let constraints =
-            LinearInequalityConstraints::new(a, b).expect("332-row dense constraint system");
-        let hessian = Array2::from_diag(&array![1.0_f64, 2.0, 3.0, 1.0, 4.0]);
-        let rhs = array![0.6987_f64, -2.0, -3.0, -11.3, 0.0];
-        let wrong_face_point = Array1::<f64>::zeros(p);
-
-        let (cold, cold_active) = solve_quadratic_with_linear_constraints(
-            &hessian,
-            &rhs,
-            &wrong_face_point,
-            &constraints,
-            None,
-        )
-        .expect("cold finite dual solve");
-        let (warm, warm_active) = solve_quadratic_with_linear_constraints(
-            &hessian,
-            &rhs,
-            &wrong_face_point,
-            &constraints,
-            Some(&[0, 1, 2]),
-        )
-        .expect("wrong-face warm hint must affect ordering only");
-
-        assert!(
-            cold.iter()
-                .zip(warm.iter())
-                .all(|(&left, &right)| left.to_bits() == right.to_bits()),
-            "strictly-convex QP answer must be bitwise warm-history independent: \
-             cold={cold:?}, warm={warm:?}"
-        );
-        assert_eq!(cold_active, vec![1, 2]);
-        assert_eq!(warm_active, vec![1, 2]);
-        let expected = array![0.6987_f64, 0.0, 0.0, -11.3, 0.0];
-        for (&actual, &target) in cold.iter().zip(expected.iter()) {
-            assert_relative_eq!(actual, target, epsilon = 1e-13);
-        }
-
-        let gradient = hessian.dot(&cold) - &rhs;
-        let active_rows = LinearInequalityConstraints::new(
-            constraints.a.select(ndarray::Axis(0), &[1, 2]),
-            constraints.b.select(ndarray::Axis(0), &[1, 2]),
-        )
-        .expect("true active face");
-        let (_, multipliers) = on_face(&hessian, &rhs, &active_rows.a, &active_rows.b);
-        assert_relative_eq!(multipliers[0], 2.0, epsilon = 1e-13);
-        assert_relative_eq!(multipliers[1], 3.0, epsilon = 1e-13);
-        assert!(
-            multipliers.iter().all(|&value| value > 0.0),
-            "the returned face must carry nonnegative KKT multipliers"
-        );
-        let certified = compute_constraint_kkt_diagnostics(
-            &cold,
-            &gradient,
-            super::gradient_inf_norm(&gradient),
-            &constraints,
-        );
-        assert!(certified.primal_feasibility <= 1e-14);
-        assert!(certified.dual_feasibility <= 1e-14);
-        assert!(certified.complementarity <= 1e-14);
-        assert!(certified.stationarity <= 1e-13);
-    }
-
-    /// A globalized CTN step can retain only a small subset of the previous
-    /// endpoint face. The next H-metric projection must recover every missing
-    /// independent normal direction in one separator batch, not pay one dense
-    /// face solve per observation-row id.
-    #[test]
-    fn operator_metric_projection_batches_a_partial_warm_face_979() {
-        let rows = 24_000;
-        let p = 24;
-        let psi = Array2::from_shape_fn(
-            (rows, p),
-            |(row, column)| {
-                if column == row % p { 1.0 } else { 0.0 }
-            },
-        );
-        let cone = KhatriRaoConeConstraints::new(std::sync::Arc::new(psi), vec![0], 1)
-            .expect("many-row coordinate cone");
-        let set = ConstraintSet::KhatriRaoCone(cone);
-        let hessian = Array2::<f64>::eye(p);
-        let rhs = Array1::<f64>::from_elem(p, -1.0);
-        let beta_start = Array1::<f64>::zeros(p);
-        let warm = [0usize, 1, 2, 3];
-
-        let ops = ConstraintSetOps::new(&set, 0.0).expect("operator geometry");
-        let unconstrained = rhs.clone();
-        let values = ops.values(&unconstrained).expect("free values");
-        let mut is_active = vec![false; rows];
-        for &row in &warm {
-            is_active[row] = true;
-        }
-        let scan = scan_operator_violations(&ops, &values, &is_active).expect("scan");
-        let selected =
-            independent_violated_operator_rows(&ops, &warm, &scan.inactive, p - warm.len())
-                .expect("batch separation");
-        assert_eq!(
-            selected.len(),
-            p - warm.len(),
-            "one scan must recover every coefficient-space direction missing from the warm face"
-        );
-
-        let (candidate, active) =
-            solve_quadratic_with_constraint_set(&hessian, &rhs, &beta_start, &set, Some(&warm))
-                .expect("batched metric projection");
-        assert!(
-            candidate.iter().all(|value| value.abs() <= 1e-12),
-            "projection onto the repeated coordinate cone must be the origin: {candidate:?}"
-        );
-        assert_eq!(
-            active.len(),
-            p,
-            "the returned face must contain one representative per independent coordinate"
-        );
-    }
-
-    /// The strict-interior repair is an identity-metric projection, so a carrier with many
-    /// repeated observation rows costs one finite dual face in coefficient space; the number of
-    /// rows only increases the operator scans.
-    #[test]
-    fn operator_strict_interior_projection_is_coefficient_bounded_on_repeated_rows_979() {
-        let rows = 24_000;
-        let p = 24;
-        let psi = Array2::from_shape_fn(
-            (rows, p),
-            |(row, column)| {
-                if column == row % p { 1.0 } else { 0.0 }
-            },
-        );
-        let cone = KhatriRaoConeConstraints::new(std::sync::Arc::new(psi), vec![0], 1)
-            .expect("many-row coordinate cone");
-        let set = ConstraintSet::KhatriRaoCone(cone);
-        let point = Array1::<f64>::from_elem(p, -1.0);
-
-        let projected = project_point_strictly_into_feasible_constraint_set(&point, &set)
-            .expect("finite dual strict-interior projection");
-        let values = set.values(projected.view()).expect("projected values");
-        for row in 0..set.nrows() {
-            let norm = set.row_norm(row).expect("row norm");
-            let scaled_slack = values[row] / norm;
-            assert!(
-                scaled_slack >= 0.5 * ACTIVE_SET_INTERIOR_SEED_MARGIN - 1e-9,
-                "row {row} missed the certified interior: {scaled_slack:.3e}"
-            );
-        }
-        for (column, value) in projected.iter().enumerate() {
-            assert!(
-                *value < ACTIVE_SET_INTERIOR_SEED_MARGIN + 1e-8,
-                "identity projection moved coordinate {column} past its nearest interior face: {value:.3e}"
-            );
+            let mut found = antiparallel_rows(&rows, &norms);
+            found.sort_unstable();
+            assert!(expected.len() >= 4, "{expected:?}");
+            assert_eq!(found, expected);
         }
     }
 
+    // ---- Multipliers of a point ----
+
+    /// `r = Aᵀλ + q` with `λ ≥ 0`, `A q ≤ 0` and `λᵢ (A q)ᵢ = 0` is the one split of `r` into its
+    /// projections on the cone of the rows and on that cone's polar (Moreau).
     #[test]
-    fn operator_scan_separates_primal_feasibility_from_active_equality_979() {
-        let psi = array![[1.0_f64, 0.0], [0.0, 1.0]];
-        let cone = KhatriRaoConeConstraints::new(std::sync::Arc::new(psi), vec![0], 1)
-            .expect("two-row operator cone");
-        let set = ConstraintSet::KhatriRaoCone(cone);
-        let ops = ConstraintSetOps::new(&set, 0.0).expect("operator geometry");
-        // Row zero has drifted to the feasible side of its nominal equality.
-        // This is public-primal feasible but not a certified active face: the
-        // two contracts must remain distinct.
-        let beta = array![2.0 * ACTIVE_SET_PRIMAL_FEASIBILITY_TOL, 1.0];
-        let values = ops.values(&beta).expect("operator values");
-        let scan = scan_operator_violations(&ops, &values, &[true, false])
-            .expect("full-set violation scan");
-
-        assert!(
-            scan.inactive.is_empty(),
-            "an active equality is not an admissible entering separator"
-        );
-        assert!(
-            scan.is_primal_feasible(),
-            "positive active-row slack is feasible for the one-sided public contract"
-        );
-        assert_relative_eq!(scan.worst.violation, 0.0, epsilon = 0.0);
-
-        let active_rows = ops.gather_unit_rows(&[0]).expect("one-row active equality");
-        let equality = certify_active_equalities(&active_rows.a, &active_rows.b, &beta);
-        assert_eq!(
-            equality.worst_row, 0,
-            "the only active row must own the equality residual"
-        );
-        assert!(
-            !equality.is_certified(),
-            "feasible-side drift must still fail the two-sided active-equality certificate"
-        );
-        assert!(
-            equality.residual > equality.allowed,
-            "active equality residual {:.3e} must exceed its roundoff bound {:.3e}",
-            equality.residual,
-            equality.allowed,
-        );
-    }
-
-    #[test]
-    fn operator_metric_projection_finishes_a_separator_after_partial_drop_979() {
-        // Unit normals n0=(1,0) and n1=(c,s), with H=I. The free point is chosen so that
-        // admitting n0 first and then pivoting toward n1 releases n0 with only half the public
-        // feasibility tolerance left on n1. The unique optimum has only n1 active and n0
-        // strictly feasible: n1 must stay pending until its multiplier is recorded.
-        let sine = 0.1_f64;
-        let cosine = (1.0 - sine * sine).sqrt();
-        let residual_after_drop = 0.5 * ACTIVE_SET_PRIMAL_FEASIBILITY_TOL;
-        let psi = array![[1.0_f64, 0.0], [cosine, sine]];
-        let cone = KhatriRaoConeConstraints::new(std::sync::Arc::new(psi), vec![0], 1)
-            .expect("partial-drop operator cone");
-        let set = ConstraintSet::KhatriRaoCone(cone);
-        let hessian = Array2::<f64>::eye(2);
-        let unconstrained = array![-1.0_f64, -sine / cosine - residual_after_drop / sine];
-        let beta_start = Array1::<f64>::zeros(2);
-
-        let (candidate, active) = solve_quadratic_with_constraint_set(
-            &hessian,
-            &unconstrained,
-            &beta_start,
-            &set,
-            Some(&[0]),
-        )
-        .expect("a pending separator must survive its partial dual drop");
-
-        let normal = array![cosine, sine];
-        let multiplier = -normal.dot(&unconstrained);
-        let expected = &unconstrained + &(&normal * multiplier);
-        assert!(
-            residual_after_drop <= ACTIVE_SET_PRIMAL_FEASIBILITY_TOL,
-            "the fixture must leave the pending separator inside the public tolerance after \
-             its partial drop"
-        );
-        assert!(
-            multiplier > 1.0,
-            "the true multiplier must be cumulative, not the tolerance-sized final step: \
-             {multiplier:.3e}"
-        );
-        for (&actual, &oracle) in candidate.iter().zip(expected.iter()) {
-            assert_relative_eq!(actual, oracle, epsilon = 5e-14);
-        }
-        let gradient = &candidate - &unconstrained;
-        let expected_gradient = &normal * multiplier;
-        for (&actual, &oracle) in gradient.iter().zip(expected_gradient.iter()) {
-            assert_relative_eq!(actual, oracle, epsilon = 5e-14);
-        }
-        assert_eq!(
-            active,
-            vec![1],
-            "the unique optimum is supported by the second normal only"
-        );
-        let values = set.values(candidate.view()).expect("candidate values");
-        let scan = scan_operator_violations(
-            &ConstraintSetOps::new(&set, 0.0).expect("operator geometry"),
-            &values,
-            &[false, true],
-        )
-        .expect("candidate feasibility");
-        assert!(scan.is_primal_feasible());
-        assert!(
-            candidate[0] > 0.0,
-            "released row zero must be strictly feasible at the optimum"
-        );
-    }
-
-    #[test]
-    fn operator_cone_qp_takes_unconstrained_path_when_interior() {
-        let cone = small_cone();
-        let set = ConstraintSet::KhatriRaoCone(cone);
-        let p = set.ncols();
-        let hessian = coupled_pd_hessian(p);
-        // rhs pushing every coupled functional UP: unconstrained optimum is
-        // strictly interior, so the operator path must equal the plain solve.
-        let rhs = array![0.2_f64, 0.1, 3.0, 0.2, 2.5, 0.1];
-        let beta_start = array![0.0_f64, 0.0, 1.0, 0.0, 1.0, 0.0];
-        let (beta_op, active_op) =
-            solve_quadratic_with_constraint_set(&hessian, &rhs, &beta_start, &set, None)
-                .expect("operator solve");
-        // Dense unconstrained oracle: H β = rhs.
-        let beta_unconstrained = hessian
-            .cholesky(faer::Side::Lower)
-            .expect("positive definite")
-            .solvevec(&rhs);
-        for j in 0..p {
-            assert!(
-                (beta_op[j] - beta_unconstrained[j]).abs() < 1e-8,
-                "interior operator solve must match unconstrained optimum at {j}"
-            );
-        }
-        assert!(
-            active_op.is_empty(),
-            "interior optimum must have empty face"
-        );
-    }
-
-    #[test]
-    fn operator_projection_returns_strictly_interior_point() {
-        let cone = small_cone();
-        let set = ConstraintSet::KhatriRaoCone(cone);
-        // Infeasible point: coupled row 1 loaded negative everywhere.
-        let point = array![0.4_f64, -0.2, -1.0, -0.5, 0.3, 0.05];
-        let projected = project_point_strictly_into_feasible_constraint_set(&point, &set)
-            .expect("projection must succeed on a one-sided homogeneous cone");
-        let values = set.values(projected.view()).expect("values");
-        for row in 0..set.nrows() {
-            let norm = set.row_norm(row).expect("norm");
-            if norm <= 0.0 {
-                continue;
-            }
-            let slack = values[row] / norm;
-            assert!(
-                slack >= 0.5 * ACTIVE_SET_INTERIOR_SEED_MARGIN - 1e-9,
-                "projected point not strictly interior on row {row}: slack {slack:.3e}"
-            );
-        }
-        // The location coordinates (unconstrained) must be untouched by the
-        // projection objective's optimum only if already optimal; at minimum
-        // they must remain finite and close to the input (they carry no
-        // constraint rows, and the identity-Hessian QP has no incentive to
-        // move them).
-        assert!((projected[0] - point[0]).abs() < 1e-8);
-        assert!((projected[1] - point[1]).abs() < 1e-8);
-    }
-
-    /// #2378: the operator strict-interior projection onto an over-complete cone face (three of
-    /// a 2-D block's four half-spaces try to bind, rank 2) is the correct Euclidean projection,
-    /// not merely a feasible point. It must match the dense oracle over the same materialized
-    /// rows, and the pair that binds is {1,2}, not {1,3}.
-    #[test]
-    fn operator_projection_adjudicates_the_over_complete_face_2378() {
-        let cone = small_cone();
-        let set = ConstraintSet::KhatriRaoCone(cone.clone());
-        // The #2378 witness point: coupled block 1 = coords[2..4] = (-1, -0.5)
-        // is over-complete; block 2 is left feasible.
-        let point = array![0.4_f64, -0.2, -1.0, -0.5, 0.3, 0.05];
-        let projected = project_point_strictly_into_feasible_constraint_set(&point, &set)
-            .expect("operator projection must certify the over-complete-face vertex");
-
-        // Ground-truth oracle: the SAME projection over the dense materialization
-        // of the cone rows, through the independent dense arm.
-        let dense = ConstraintSet::Dense(cone.to_dense().expect("dense oracle"));
-        let dense_proj = project_point_strictly_into_feasible_constraint_set(&point, &dense)
-            .expect("dense projection oracle");
-        for j in 0..point.len() {
-            assert!(
-                (projected[j] - dense_proj[j]).abs() < 1e-7,
-                "operator projection diverged from the dense oracle at {j}: \
-                 op={:.9e} dense={:.9e}",
-                projected[j],
-                dense_proj[j]
-            );
-        }
-
-        // The correct binding pair is block-1 rows {1,2} (flat ids 1 and 2 in slot 0). Rows are
-        // `slot*n + obs`, n = 4 Ψ rows, coupled slot 0.
-        let values = set.values(projected.view()).expect("values");
-        let scaled = |row: usize| values[row] / set.row_norm(row).expect("norm");
-        // Rows 1 and 2 bind at (near) the strict-interior margin floor…
-        for row in [1usize, 2] {
-            assert!(
-                scaled(row) < ACTIVE_SET_INTERIOR_SEED_MARGIN + 1e-7,
-                "block-1 row {row} should bind, scaled slack {:.3e}",
-                scaled(row)
-            );
-        }
-        // …while rows 0 and 3 stay strictly slacker than the binding pair.
-        for row in [0usize, 3] {
-            assert!(
-                scaled(row) > scaled(2) + 1e-9,
-                "non-binding row {row} (slack {:.3e}) must exceed the binding \
-                 row 2 (slack {:.3e})",
-                scaled(row),
-                scaled(2)
-            );
-        }
-    }
-
-    /// #2378 at the QP level (non-identity Hessian): the operator-native metric projection
-    /// reaches the same constrained minimizer as the dense oracle when three half-spaces of a
-    /// coupled block contend at the optimum.
-    #[test]
-    fn operator_cone_qp_over_complete_face_matches_dense_oracle_2378() {
-        let cone = small_cone();
-        let set = ConstraintSet::KhatriRaoCone(cone.clone());
-        let dense = cone.to_dense().expect("dense oracle");
-        let p = set.ncols();
-        let hessian = coupled_pd_hessian(p);
-        // Drive block-1's unconstrained optimum deep into the infeasible corner
-        // where the extreme Ψ rows 1 and 2 both contend (the over-complete face),
-        // and pin block-2 with its own mild load.
-        let rhs = array![0.3_f64, -0.1, -2.5, -1.2, -0.4, 0.2];
-        let beta_start = array![0.0_f64, 0.0, 1.0, 0.1, 1.0, 0.1];
-
-        let (beta_op, active_op) =
-            solve_quadratic_with_constraint_set(&hessian, &rhs, &beta_start, &set, None)
-                .expect("operator QP solve over an over-complete face");
-        let (beta_dense, _active_dense) =
-            solve_quadratic_with_linear_constraints(&hessian, &rhs, &beta_start, &dense, None)
-                .expect("dense QP oracle");
-
-        for j in 0..p {
-            assert!(
-                (beta_op[j] - beta_dense[j]).abs() < 1e-7,
-                "operator/dense coefficient {j} mismatch: {} vs {}",
-                beta_op[j],
-                beta_dense[j]
-            );
-        }
-        // The operator answer is feasible on the full factored cone.
-        let values = set.values(beta_op.view()).expect("values");
-        for row in 0..set.nrows() {
-            let norm = set.row_norm(row).expect("norm");
-            if norm > 0.0 {
+    fn a_residual_splits_into_its_projections_on_the_cone_and_its_polar() {
+        let weak = 1.0e-8;
+        let vertex = array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0, 0.0]];
+        for (a, residual) in [
+            // Dropping rows and never taking one back ends on a wrong face.
+            (
+                array![
+                    [0.85258593, -0.77270261],
+                    [-1.22152485, 2.05129351],
+                    [0.22794844, 1.56987265],
+                ],
+                array![-0.50524761, -1.10104911],
+            ),
+            (Array2::eye(2), array![3.0, -2.0]),
+            (
+                array![[1.0, 1.0, 0.0], [1.0, -1.0, 0.0], [2.0, 2.0, 0.0]],
+                array![1.5, 0.25, -0.75],
+            ),
+            // The multiplier belongs to the row at its own length.
+            (array![[4.0, 0.0]], array![2.0, -1.0]),
+            // `λ = e₃` closes this. Multipliers made from the first two rows are `1/ε` (#2298).
+            (array![[1.0, weak], [-1.0, weak], [0.0, 1.0]], array![0.0, 1.0]),
+            // A correlation of `1e-11` is far above its rounding, so its row enters (#2469).
+            (array![[1.0, 0.0]], array![1.0e-11, 1.0]),
+            // Four rows meet in three dimensions (#979).
+            (vertex.clone(), array![3.0, 2.0, 0.0]),
+            (vertex, array![1.0, 0.0, -1.0]),
+        ] {
+            let (polar, lambda) = project_stationarity_residual_on_constraint_cone(&residual, &a)
+                .expect("a projection");
+            assert_near(&(&polar + &a.t().dot(&lambda)), &residual, 1e-12);
+            for (&multiplier, &slope) in lambda.iter().zip(&a.dot(&polar)) {
                 assert!(
-                    values[row] / norm >= -ACTIVE_SET_PRIMAL_FEASIBILITY_TOL,
-                    "row {row} violated at the operator optimum: {:.3e}",
-                    values[row] / norm
+                    multiplier >= 0.0 && slope <= 1e-12 && (multiplier * slope).abs() <= 1e-12,
+                    "{a}: multiplier {multiplier:e} with slope {slope:e}"
+                );
+            }
+            let origin = Array1::zeros(residual.len());
+            for set in both_carriers(&a) {
+                let (carried, _) =
+                    project_stationarity_residual_on_constraint_set(&residual, &origin, &set, &[])
+                        .expect("a projection");
+                assert_near(&carried, &polar, 1e-12);
+            }
+        }
+    }
+
+    /// Only a row that is tight at the point has a multiplier there, and directions along it obey
+    /// `aᵀd ≥ 0` whatever its bound is.
+    #[test]
+    fn only_tight_rows_shape_the_projection_at_a_point() {
+        let fan = array![[1.0, 0.0], [1.0, 1.0], [1.0, -1.0]];
+        for (set, beta, residual, projected, face) in [
+            (
+                ConstraintSet::Dense(half_spaces(Array2::eye(2), array![0.0, -1.0])),
+                array![0.0, 0.0],
+                array![0.0, 1.0],
+                array![0.0, 1.0],
+                vec![],
+            ),
+            (
+                cone_set(fan, vec![1], 2),
+                array![0.0, 0.0, 1.0, 0.0],
+                array![0.0, 0.0, 1.0, 0.0],
+                array![0.0, 0.0, 1.0, 0.0],
+                vec![],
+            ),
+            (
+                ConstraintSet::Dense(half_spaces(array![[1.0, 0.0]], array![2.0])),
+                array![2.0, 0.0],
+                array![1.0, -1.0],
+                array![0.0, -1.0],
+                vec![0],
+            ),
+        ] {
+            let (rest, active) =
+                project_stationarity_residual_on_constraint_set(&residual, &beta, &set, &[])
+                    .expect("a projection");
+            assert_near(&rest, &projected, 1e-12);
+            assert_eq!(active, face);
+        }
+    }
+
+    /// Three equations in four unknowns, the third twice the first: the solution fits them and has
+    /// nothing along the two directions the equations do not see.
+    #[test]
+    fn a_wide_system_gets_its_shortest_solution() {
+        let a = array![[1.0, 0.0, 1.0, 0.0], [0.0, 2.0, 0.0, -1.0], [2.0, 0.0, 2.0, 0.0]];
+        let z = least_squares(&a, &array![3.0, 5.0, 6.0]).expect("a solution");
+        assert_near(&z, &array![1.5, 2.0, 1.5, -1.0], 1e-12);
+    }
+
+    // ---- The minimizer of a quadratic ----
+
+    fn on_face(
+        hessian: &Array2<f64>,
+        rhs: &Array1<f64>,
+        a: &Array2<f64>,
+        b: &Array1<f64>,
+    ) -> Array1<f64> {
+        let lower = hessian
+            .cholesky(Side::Lower)
+            .expect("a definite metric")
+            .lower_triangular();
+        let whitened_rhs = gam_linalg::triangular::forward_substitution_lower_vector(&lower, rhs);
+        let face = half_spaces(a.clone(), b.clone());
+        let (point, multipliers) =
+            solve_on_face(lower.view(), &whitened_rhs, &face).expect("the minimizer on the face");
+        assert!(array_is_finite(&multipliers));
+        point
+    }
+
+    /// A solve that is backward stable against the `1e16` entry of the Hessian may still leave the
+    /// face. Its equality has to hold to the rounding of its own products.
+    #[test]
+    fn the_minimizer_on_a_stiff_face_is_on_the_face() {
+        let hessian = array![[1.0e16, 1.0e8], [1.0e8, 2.0]];
+        let (a, b) = (array![[0.6, 0.8]], array![1.0e-4]);
+        let point = on_face(&hessian, &array![-1.0e8, 3.0], &a, &b);
+        assert!(certify_active_equalities(&a, &b, &point).is_certified(), "{point}");
+    }
+
+    #[test]
+    fn dependent_active_equalities_are_one_face() {
+        let hessian = array![[1.0e12, 0.0, 0.0], [0.0, 3.0, 0.5], [0.0, 0.5, 2.0]];
+        let (a, b) = (array![[1.0, 2.0, 0.0], [2.0, 4.0, 0.0]], array![1.0e-4, 2.0e-4]);
+        let point = on_face(&hessian, &array![-2.0e5, 4.0, -1.0], &a, &b);
+        assert_near(&a.dot(&point), &b, 1.0e-14);
+    }
+
+    /// `½(x² + y² + 10¹⁴z²) + x + 3y` on `x + y + 2z ≥ 0` has its minimum at `x = 1`, `y = −1` and
+    /// `z = 4·10⁻¹⁴`, each up to `10⁻¹³`. An orthonormal basis of the face mixes `z` into `x` and
+    /// `y`, and `10¹⁴` rounds away their digits (#4567).
+    #[test]
+    fn stiff_projection_keeps_the_soft_directions_4567() {
+        let hessian = Array2::from_diag(&array![1.0, 1.0, 1.0e14]);
+        let rhs = array![-1.0, -3.0, 0.0];
+        let half_space = half_spaces(array![[1.0, 1.0, 2.0]], array![0.0]);
+        let start = Array1::zeros(3);
+        let (point, face) =
+            solve_quadratic_with_linear_constraints(&hessian, &rhs, &start, &half_space, None)
+                .expect("the projection onto one half-space");
+        assert_eq!(face, vec![0]);
+        assert_relative_eq!(point[0], 1.0, epsilon = 1e-12);
+        assert_relative_eq!(point[1], -1.0, epsilon = 1e-12);
+        let off_face = point[0] + point[1] + 2.0 * point[2];
+        assert!(off_face.abs() <= 1e-14, "the end point left its face: {point:?}");
+    }
+
+    /// A strictly convex quadratic has one minimizer on a cone. The rows handed over from an
+    /// earlier solve order the search and never move its end (#2366, #2432).
+    #[test]
+    fn warm_rows_never_move_the_minimizer_2432() {
+        let quadrant = Array2::<f64>::eye(2);
+        let inside = 0.5 * ACTIVE_SET_KKT_DUAL_FEASIBILITY_TOL;
+        let (sine, cosine) = (0.1_f64, 0.99_f64.sqrt());
+        let oblique = array![cosine, sine];
+        let free = array![
+            -1.0,
+            -sine / cosine - 0.5 * ACTIVE_SET_PRIMAL_FEASIBILITY_TOL / sine
+        ];
+        let landed = &free - &(&oblique * oblique.dot(&free));
+        for (a, hessian, rhs, start, warm, minimizer, face) in [
+            // The metric is not diagonal, so the nearest point of the cone is another one.
+            (
+                quadrant.clone(),
+                array![[4.0, 1.0], [1.0, 2.0]],
+                array![-1.0, 2.0],
+                array![0.0, 0.0],
+                vec![],
+                array![0.0, 1.0],
+                vec![0],
+            ),
+            // The multiplier of the warm row is negative by less than its tolerance.
+            (
+                quadrant.clone(),
+                quadrant.clone(),
+                array![inside, 1.0],
+                array![0.0, 0.0],
+                vec![0],
+                array![inside, 1.0],
+                vec![],
+            ),
+            // The warm row is not tight at the start.
+            (
+                array![[1.0]],
+                array![[1.0]],
+                array![2.0],
+                array![1.0],
+                vec![0],
+                array![2.0],
+                vec![],
+            ),
+            // Releasing row 0 leaves row 1 violated by half the feasibility tolerance, and row 1
+            // still has to be recorded (#979).
+            (
+                array![[1.0, 0.0], [cosine, sine]],
+                quadrant,
+                free,
+                array![0.0, 0.0],
+                vec![0],
+                landed,
+                vec![1],
+            ),
+            // The start is feasible on the warm face and is no minimizer there: row 0 has a
+            // multiplier of −0.7 and the fourth coordinate a slope of 11.
+            (
+                Array2::from_shape_fn((3, 5), |(row, column)| f64::from(u8::from(row == column))),
+                Array2::from_diag(&array![1.0, 2.0, 3.0, 1.0, 4.0]),
+                array![0.6987, -2.0, -3.0, -11.3, 0.0],
+                Array1::zeros(5),
+                vec![0, 1, 2],
+                array![0.6987, 0.0, 0.0, -11.3, 0.0],
+                vec![1, 2],
+            ),
+        ] {
+            for set in both_carriers(&a) {
+                let (point, mut active) =
+                    solve_quadratic_with_constraint_set(&hessian, &rhs, &start, &set, Some(&warm))
+                        .expect("a minimizer");
+                active.sort_unstable();
+                assert_near(&point, &minimizer, 1e-13);
+                assert_eq!(active, face, "{a}");
+            }
+        }
+    }
+
+    /// Inside the cone, on a face, and where more rows contend than a block has columns, the
+    /// factored cone and its rows written out have one minimizer, and it is a KKT point (#2378).
+    #[test]
+    fn a_factored_cone_and_its_written_rows_have_one_minimizer_2378() {
+        let written = ConstraintSet::Dense(small_cone().to_dense().expect("rows"));
+        let set = ConstraintSet::KhatriRaoCone(small_cone());
+        let hessian = Array2::from_shape_fn((6, 6), |(i, j)| {
+            if i == j { 2.0 } else { 0.3 / (1.0 + i.abs_diff(j) as f64) }
+        });
+        let start = array![0.0, 0.0, 1.0, 0.1, 1.0, 0.1];
+        for (rhs, inside) in [
+            (array![0.5, -0.3, -2.0, 1.0, -1.5, -0.7], false),
+            (array![0.3, -0.1, -2.5, -1.2, -0.4, 0.2], false),
+            (array![0.2, 0.1, 3.0, 0.2, 2.5, 0.1], true),
+        ] {
+            let solve = |set: &ConstraintSet| {
+                solve_quadratic_with_constraint_set(&hessian, &rhs, &start, set, None)
+                    .expect("a minimizer")
+            };
+            let (point, active) = solve(&set);
+            assert_near(&point, &solve(&written).0, 1e-7);
+            assert_eq!(active.is_empty(), inside);
+            let (violation, _) = set.max_scaled_violation(point.view()).expect("violation");
+            assert!(violation <= ACTIVE_SET_PRIMAL_FEASIBILITY_TOL, "{violation:e}");
+            let gradient = hessian.dot(&point) - &rhs;
+            let (rest, _) =
+                project_stationarity_residual_on_constraint_set(&gradient, &point, &set, &active)
+                    .expect("multipliers");
+            assert_near(&rest, &Array1::zeros(6), 1e-7);
+        }
+    }
+
+    /// 4,096 observations say the same half-space. One row carries its multiplier, and it is the
+    /// one handed over (#979).
+    #[test]
+    fn one_of_many_equal_rows_carries_the_face_979() {
+        let mut psi = Array2::<f64>::zeros((4096, 2));
+        psi.column_mut(0).fill(1.0);
+        let set = cone_set(psi, vec![1], 2);
+        let rhs = array![0.3, -0.2, -1.0, 0.0];
+        let start = Array1::zeros(4);
+        let (beta, active) =
+            solve_quadratic_with_constraint_set(&Array2::eye(4), &rhs, &start, &set, Some(&[2048]))
+                .expect("the vertex");
+        assert_eq!(active, vec![2048]);
+        assert_near(&beta, &array![0.3, -0.2, 0.0, 0.0], ACTIVE_SET_PRIMAL_FEASIBILITY_TOL);
+    }
+
+    /// A clamped or anchored end of a spline is an equality, written as two opposite rows. It is
+    /// met at any length of its row and where the penalty is `1e8` times stiffer than the data.
+    #[test]
+    fn opposite_rows_pin_their_equality() {
+        for (stiffness, a, b, tolerance) in [
+            (1.0, array![[1000.0, 1000.0, 0.0, 0.0]], array![3000.0], 1e-8),
+            (1.0, array![[1.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 1.0]], array![0.0, 0.0], 1e-8),
+            (1.0e8, array![[1.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.0, 1.0]], array![0.0, 0.0], 1e-6),
+        ] {
+            let pairs = half_spaces(concatenate![Axis(0), a, -&a], concatenate![Axis(0), b, -&b]);
+            let hessian = Array2::from_diag(&array![1.0, 1.0, stiffness, stiffness]);
+            let (rhs, start) = (Array1::from_elem(4, 5.0), Array1::zeros(4));
+            let (beta, _) =
+                solve_quadratic_with_linear_constraints(&hessian, &rhs, &start, &pairs, None)
+                    .expect("a minimizer");
+            for ((got, want), length) in a.dot(&beta).iter().zip(&b).zip(row_norms(&a)) {
+                assert!((got - want).abs() <= tolerance * length, "{got} is not {want}");
+            }
+        }
+    }
+
+    /// A row violated by `δ` at the free minimizer has the multiplier `δ / nᵀH⁻¹n`. With
+    /// curvatures from `1e-3` to `1e9` that is below the rounding of the gradient, about
+    /// `1e-7`, so its recomputed sign is noise. Releasing the row on that sign would put it
+    /// back in violation, without end.
+    #[test]
+    fn a_weakly_active_row_on_a_stiff_quadratic_does_not_cycle() {
+        let normal = Array1::<f64>::from_elem(3, 3.0_f64.sqrt().recip());
+        let target = array![1.0, -0.5, 0.7];
+        for step in 0..40 {
+            let (sin, cos) = (0.1 + 0.07 * f64::from(step)).sin_cos();
+            let turn = array![[cos, -sin, 0.0], [sin, cos, 0.0], [0.0, 0.0, 1.0]]
+                .dot(&array![[1.0, 0.0, 0.0], [0.0, cos, -sin], [0.0, sin, cos]]);
+            let scaled = &turn * &array![1.0e9, 1.0, 1.0e-3];
+            let hessian = scaled.dot(&turn.t());
+            let hessian = 0.5 * (&hessian + &hessian.t());
+            let rhs = hessian.dot(&target);
+            for violation in [1.0e-6, 1.0e-5, 1.0e-4] {
+                let bound = normal.dot(&target) + violation;
+                let row = half_spaces(normal.clone().insert_axis(Axis(0)), array![bound]);
+                let (beta, _) =
+                    solve_quadratic_with_linear_constraints(&hessian, &rhs, &target, &row, None)
+                        .unwrap_or_else(|error| {
+                            panic!("step {step}, violation {violation:e}: {error}")
+                        });
+                assert!(
+                    normal.dot(&beta) >= bound - ACTIVE_SET_PRIMAL_FEASIBILITY_TOL,
+                    "step {step}, violation {violation:e}: row left at {:e} below its bound",
+                    bound - normal.dot(&beta)
                 );
             }
         }
-        assert!(
-            active_op.len() <= p,
-            "operator passive face must contain at most one row per coefficient-space direction: \
-             active={}, p={p}",
-            active_op.len()
-        );
     }
 
+    /// A step ends on the row it meets and names it, leaves a row that descent leaves, and stays
+    /// at a vertex that is the minimizer. Rows that oppose each other up to `ε` there once gave
+    /// multipliers of `±1/ε` and a search without end (#2298, #979).
     #[test]
-    fn operator_cone_does_not_materialize_a_whole_tight_face() {
-        // All 4,096 observation rows describe the same half-space. At the cone vertex every row
-        // is tight, but one generator describes the dual support, and the operator solver must
-        // return that one (#979).
-        let mut psi = Array2::<f64>::zeros((4096, 2));
-        psi.column_mut(0).fill(1.0);
-        let cone = KhatriRaoConeConstraints::new(std::sync::Arc::new(psi), vec![1], 2)
-            .expect("repeated-row cone");
-        let set = ConstraintSet::KhatriRaoCone(cone);
-        let hessian = Array2::<f64>::eye(4);
-        let rhs = array![0.3_f64, -0.2, -1.0, 0.0];
-        let beta_start = Array1::<f64>::zeros(4);
-
-        // Seed a non-first representative. The operator arm must consume this
-        // point-tight warm face instead of rescanning 4,096 equivalent rows and
-        // deterministically rediscovering row zero.
-        let warm_row = 2048usize;
-        let (beta, active) = solve_quadratic_with_constraint_set(
-            &hessian,
-            &rhs,
-            &beta_start,
-            &set,
-            Some(&[warm_row]),
-        )
-        .expect("vertex solve");
-
-        assert_eq!(
-            active,
-            vec![warm_row],
-            "the compact point-tight warm representative was discarded or redundant rows entered"
-        );
-        assert!(beta[2].abs() <= ACTIVE_SET_PRIMAL_FEASIBILITY_TOL);
-        assert!((beta[0] - 0.3).abs() < 1e-10);
-        assert!((beta[1] + 0.2).abs() < 1e-10);
-    }
-
-    /// The KKT diagnostic's sign convention (#2601). Constraints are `A β ≥ b`, so for a
-    /// MINIMISED objective the Lagrangian is `f − λᵀ(Aβ − b)` and stationarity is
-    /// `∇f = Aᵀλ, λ ≥ 0`.
-    ///
-    /// The face has second-difference (convexity) rows and an affine β, so every row is tight
-    /// to the last bit and `A_active` is rank-deficient by construction.
-    #[test]
-    fn the_kkt_cone_convention_is_grad_equals_a_transpose_lambda_2601() {
-        let p = 6usize;
-        let m = p - 2;
-        let mut a = Array2::<f64>::zeros((m, p));
-        for i in 0..m {
-            a[[i, i]] = 1.0;
-            a[[i, i + 1]] = -2.0;
-            a[[i, i + 2]] = 1.0;
-        }
-        // Affine β has exactly zero second differences, so all m rows are
-        // tight and the active face is the whole constraint set.
-        let beta = Array1::from_shape_fn(p, |j| 0.5 + 2.0 * (j as f64));
-        let constraints = LinearInequalityConstraints::new(a.clone(), Array1::<f64>::zeros(m))
-            .expect("second-difference constraints");
-
-        // The diagnostic works in per-row-normalised units, so build the
-        // gradient from the SAME scaled rows its λ will be expressed in.
-        let row_norm = 6.0_f64.sqrt(); // ‖[1, −2, 1]‖
-        let a_scaled = a.mapv(|v| v / row_norm);
-        let lambda_true = Array1::from_vec(vec![0.25, 1.5, 0.0, 3.0]);
-        assert_eq!(lambda_true.len(), m);
-
-        let aligned = a_scaled.t().dot(&lambda_true);
-        let diag = compute_constraint_kkt_diagnostics(
-            &beta,
-            &aligned,
-            super::gradient_inf_norm(&aligned),
-            &constraints,
-        );
-        assert_eq!(
-            diag.n_active, m,
-            "an affine β must make every second-difference row tight"
-        );
-        assert!(
-            diag.stationarity <= 1e-12 * diag.gradient_scale,
-            "∇f = Aᵀλ with λ ≥ 0 IS the stationarity condition for A β ≥ b; the cone \
-             projector must absorb it entirely (stat={:.6e}, ‖g‖∞={:.6e}, active={}/{})",
-            diag.stationarity,
-            diag.gradient_scale,
-            diag.n_active,
-            diag.n_constraints,
-        );
-        assert!(
-            diag.dual_feasibility <= 1e-12,
-            "recovered multipliers must stay nonnegative (dual={:.6e})",
-            diag.dual_feasibility,
-        );
-
-        // The negated gradient is not absorbed. Exactly half of it is, because the cone
-        // generated by second-difference rows is not self-polar: some `−a_iᵀ(Aᵀλ_true)` are
-        // still positive and enter the passive set. A residual EQUAL to the gradient on this
-        // face therefore means a refusal, not a flipped sign.
-        let opposed = aligned.mapv(|v| -v);
-        let flipped = compute_constraint_kkt_diagnostics(
-            &beta,
-            &opposed,
-            super::gradient_inf_norm(&opposed),
-            &constraints,
-        );
-        let opposed_scale = opposed.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-        assert!(
-            !flipped.cone_projection_refused,
-            "the projector answered for the negated gradient; it did not refuse"
-        );
-        let absorbed_fraction = 1.0 - flipped.stationarity / opposed_scale;
-        assert!(
-            absorbed_fraction > 0.25,
-            "a polar-cone gradient still recruits rows on this face -- it does NOT \
-             reproduce #2601's stat_rel = 1.0, which is why a flipped sign cannot be \
-             the explanation there (stat={:.6e}, ‖g‖∞={:.6e}, absorbed={:.6e})",
-            flipped.stationarity,
-            opposed_scale,
-            absorbed_fraction,
-        );
-        assert_eq!(
-            flipped.n_active, m,
-            "the face is a property of β, not of the gradient's sign"
-        );
-    }
-    /// #979: the operator-native Lawson-Hanson Moreau solve certifies a degenerate fully-pinned
-    /// vertex directly.
-    #[test]
-    fn operator_nnls_certifies_pinned_degenerate_vertex_projection_979() {
-        // Four generators in R^3 (degenerate: a4 = a1 + a2), all tight at the
-        // origin. The stationarity residual is a nonnegative combination, so
-        // the projected residual is exactly zero.
-        let a = array![
-            [1.0_f64, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [0.0, 0.0, 1.0],
-            [1.0, 1.0, 0.0],
-        ];
-        let b = array![0.0_f64, 0.0, 0.0, 0.0];
-        let set = ConstraintSet::Dense(
-            LinearInequalityConstraints::new(a, b).expect("degenerate vertex cone"),
-        );
-        let beta = array![0.0_f64, 0.0, 0.0];
-        let residual = array![3.0_f64, 2.0, 0.0]; // = a1 + 2·a4
-        let (projected, active) =
-            project_stationarity_residual_on_constraint_set(&residual, &beta, &set, &[0, 1])
-                .expect("operator NNLS must solve the degenerate vertex");
-        let closure = projected.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-        assert!(
-            closure <= 1e-9,
-            "residual is in the cone; projection must close to zero, got {closure:.3e}"
-        );
-        assert!(!active.is_empty(), "a supported face must be reported");
-
-        // A component outside the cone must survive the projection exactly.
-        let outside = array![1.0_f64, 0.0, -1.0];
-        let (projected_outside, _) =
-            project_stationarity_residual_on_constraint_set(&outside, &beta, &set, &[])
-                .expect("operator NNLS must solve the outside-component case");
-        assert_relative_eq!(projected_outside[0], 0.0, epsilon = 1e-9);
-        assert_relative_eq!(projected_outside[1], 0.0, epsilon = 1e-9);
-        assert_relative_eq!(projected_outside[2], -1.0, epsilon = 1e-9);
-    }
-
-    /// The projector is a KKT certificate input, so a row that is NOT tight at
-    /// `beta` must never enter the generator set: a residual
-    /// aligned with a slack row must stay unprojected rather than be absorbed
-    /// by a constraint that is not active at the iterate.
-    #[test]
-    fn operator_nnls_excludes_rows_not_tight_at_beta() {
-        let a = array![[1.0_f64, 0.0], [0.0, 1.0]];
-        let b = array![0.0_f64, -1.0]; // row 1 has slack 1 at the origin
-        let set = ConstraintSet::Dense(
-            LinearInequalityConstraints::new(a, b).expect("half-tight system"),
-        );
-        let beta = array![0.0_f64, 0.0];
-        let residual = array![0.0_f64, 1.0];
-        let (projected, active) =
-            project_stationarity_residual_on_constraint_set(&residual, &beta, &set, &[])
-                .expect("operator NNLS must solve the half-tight system");
-        assert_relative_eq!(projected[1], 1.0, epsilon = 1e-12);
-        assert!(
-            !active.contains(&1),
-            "slack row 1 must not appear in the certified face"
-        );
-    }
-
-    #[test]
-    fn separable_khatri_rao_tangent_projection_matches_dense_oracle() {
-        let cone = small_cone();
-        let set = ConstraintSet::KhatriRaoCone(cone.clone());
-        let dense = cone.to_dense().expect("dense projection oracle");
-        let beta = Array1::<f64>::zeros(set.ncols());
-        let residual = array![0.4_f64, -0.2, 1.1, -0.7, -0.9, 0.8];
-
-        let (operator_projected, _) =
-            project_stationarity_residual_on_constraint_set(&residual, &beta, &set, &[])
-                .expect("separable operator projection");
-        let (dense_projected, _) =
-            project_stationarity_residual_on_constraint_cone(&residual, &dense.a)
-                .expect("dense cone projection");
-
-        for index in 0..residual.len() {
-            assert_relative_eq!(
-                operator_projected[index],
-                dense_projected[index],
-                epsilon = 1e-8
-            );
+    fn a_newton_step_names_the_rows_it_ends_on_2298() {
+        let weak = 1.0e-8;
+        for (a, b, gradient, mut hint, step, face) in [
+            (array![[-1.0]], array![-0.1], array![-1.0], vec![], array![0.1], Some(vec![0])),
+            (array![[1.0]], array![0.0], array![-1.0], vec![0], array![1.0], Some(vec![])),
+            (
+                array![[1.0, weak], [-1.0, weak], [0.0, 1.0]],
+                Array1::zeros(3),
+                array![0.0, 1.0],
+                vec![],
+                array![0.0, 0.0],
+                None,
+            ),
+        ] {
+            let p = gradient.len();
+            let mut direction = Array1::zeros(p);
+            solve_newton_direction_with_linear_constraints(
+                &Array2::eye(p),
+                &gradient,
+                &Array1::zeros(p),
+                &half_spaces(a, b),
+                &mut direction,
+                Some(&mut hint),
+            )
+            .expect("a step");
+            assert_near(&direction, &step, 1e-8);
+            assert!(face.is_none_or(|face| face == hint), "{hint:?}");
         }
     }
 
-    /// The current #979 production shape has hundreds of thousands of
-    /// factored rows over only 24 coefficients. Projection work must scale
-    /// with batched row products plus the coefficient-dimensional passive
-    /// set, not with one primal-QP transition per row id.
+    // ---- The point a solve starts from ----
+
+    /// A step cut short by a row has to land on that row and name it, or the next one is cut
+    /// short there again (#2695).
     #[test]
-    fn operator_moreau_projection_has_coefficient_sized_support_979() {
-        let rows = 24_000;
-        let psi = Array2::from_shape_fn((rows, 3), |(row, column)| {
-            let axis = (row % 6) / 2;
-            if column == axis {
-                if row % 2 == 0 { 1.0 } else { -1.0 }
-            } else {
-                0.0
+    fn a_metric_projection_lands_on_the_binding_face_and_names_it_2695() {
+        let rows = array![[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
+        let set = ConstraintSet::Dense(half_spaces(rows, array![0.0, 0.0, 1.0]));
+        for (point, metric, landed, face) in [
+            (array![0.0, 0.0], None, array![0.5, 0.5], vec![2]),
+            (array![0.0, 0.0], Some(array![1.0, 4.0]), array![0.8, 0.2], vec![2]),
+            (array![0.7, 0.9], Some(array![3.0, 0.5]), array![0.7, 0.9], vec![]),
+            (array![-1.0, 0.2], None, array![0.0, 1.0], vec![0, 2]),
+        ] {
+            let (nearest, mut bound) =
+                project_point_onto_constraint_set_in_metric(&point, metric.as_ref(), &set, None)
+                    .expect("a projection");
+            bound.sort_unstable();
+            assert_near(&nearest, &landed, 1e-12);
+            assert_eq!(bound, face, "{point}");
+        }
+    }
+
+    /// The rows `β₁ ≥ 0`, `β₂ ≥ 0`, `β₁ + β₂ ≤ 0` leave the origin alone, so nothing keeps a
+    /// margin from them and a start moved inside does not exist. The nearest point does.
+    #[test]
+    fn the_nearest_feasible_point_exists_where_no_interior_does() {
+        let constraints =
+            half_spaces(array![[1.0, 0.0], [0.0, 1.0], [-1.0, -1.0]], Array1::zeros(3));
+        let outside = array![0.4, -0.3];
+        assert!(project_point_strictly_into_feasible_cone(&outside, &constraints).is_none());
+        let nearest = nearest_feasible_point(&outside, &constraints).expect("the origin");
+        assert_near(&nearest, &array![0.0, 0.0], 1e-12);
+
+        let half_plane = half_spaces(array![[1.0, 0.0]], array![0.25]);
+        let inside = array![0.7, -0.3];
+        assert_eq!(nearest_feasible_point(&inside, &half_plane).unwrap(), inside);
+        let moved = nearest_feasible_point(&array![-1.0, -0.3], &half_plane).unwrap();
+        assert_near(&moved, &array![0.25, -0.3], 1e-12);
+    }
+
+    /// `−(β_{i+2} − 2β_{i+1} + β_i)`, which is positive for a concave smooth.
+    fn concave_rows(p: usize) -> Array2<f64> {
+        Array2::from_shape_fn((p - 2, p), |(i, j)| match j.checked_sub(i) {
+            Some(0 | 2) => -1.0,
+            Some(1) => 2.0,
+            _ => 0.0,
+        })
+    }
+
+    /// `β = 0` lies on every row of a concave smooth, and a solve that starts there starts with
+    /// all of them bound (#873). A start that has curvature keeps it.
+    #[test]
+    fn a_start_is_moved_off_every_row_and_no_further_873() {
+        let constraints = half_spaces(concave_rows(5), Array1::zeros(3));
+        let curved = Array1::from_shape_fn(5, |j| -(j as f64 - 2.0).powi(2));
+        for start in [Array1::zeros(5), curved] {
+            let moved = project_point_strictly_into_feasible_cone(&start, &constraints)
+                .expect("a point inside");
+            assert_near(&moved, &start, 1e-3);
+            for row in 0..3 {
+                let slack = scaled_constraint_slack(&moved, &constraints, row);
+                assert!(slack >= 0.5 * ACTIVE_SET_INTERIOR_SEED_MARGIN, "row {row}: {slack:e}");
             }
-        });
-        let cone = KhatriRaoConeConstraints::new(std::sync::Arc::new(psi), vec![0], 1)
-            .expect("many-row low-dimensional cone");
-        let dense = cone.to_dense().expect("dense parity oracle");
-        let set = ConstraintSet::KhatriRaoCone(cone);
-        let beta = Array1::<f64>::zeros(3);
-        let residual = array![3.0_f64, -2.0, 1.0];
-
-        let (operator_projected, active) =
-            project_stationarity_residual_on_constraint_set(&residual, &beta, &set, &[])
-                .expect("operator Moreau projection");
-        let (_, dense_projected) =
-            nonnegative_cone_multipliers(&dense.a, &residual).expect("dense NNLS oracle");
-
-        for index in 0..residual.len() {
-            assert_relative_eq!(
-                operator_projected[index],
-                dense_projected[index],
-                epsilon = 1e-10
-            );
-            assert_relative_eq!(operator_projected[index], 0.0, epsilon = 1e-10);
         }
-        assert!(
-            active.len() <= residual.len(),
-            "a three-dimensional cone projection gathered {} supported rows",
-            active.len()
-        );
     }
 
+    /// Two opposite rows are the equality `β₀ = 0`. Moving both inwards would leave no point at
+    /// all, so they stay tight while the shape rows get their margin.
     #[test]
-    fn operator_tangent_projection_does_not_constrain_interior_rows() {
-        let psi = array![[1.0_f64, 0.0], [1.0, 1.0], [1.0, -1.0]];
-        let cone = KhatriRaoConeConstraints::new(std::sync::Arc::new(psi), vec![1], 2)
-            .expect("interior tangent cone");
-        let set = ConstraintSet::KhatriRaoCone(cone);
-        // The shaped response row is strictly positive for every observation,
-        // so its tangent cone is the complete coefficient space. A projection
-        // against the original cone at the origin would incorrectly erase the
-        // shaped constant component of this residual.
-        let beta = array![0.0_f64, 0.0, 1.0, 0.0];
-        let residual = array![0.0_f64, 0.0, 1.0, 0.0];
-        let (projected, active) =
-            project_stationarity_residual_on_constraint_set(&residual, &beta, &set, &[])
-                .expect("interior tangent projection");
-
-        for index in 0..residual.len() {
-            assert_relative_eq!(projected[index], residual[index], epsilon = 1e-12);
+    fn a_start_stays_on_an_equality_and_inside_the_shape_rows() {
+        let mut a = Array2::<f64>::zeros((5, 5));
+        for (row, column, value) in
+            [(0, 2, 1.0), (1, 3, 1.0), (2, 4, 1.0), (3, 0, 1.0), (4, 0, -1.0)]
+        {
+            a[[row, column]] = value;
         }
-        assert!(active.is_empty(), "interior rows entered the tangent face");
+        let constraints = half_spaces(a, Array1::zeros(5));
+        let start = array![0.7, -0.2, -0.5, -0.3, -0.1];
+        let moved = project_point_strictly_into_feasible_cone(&start, &constraints)
+            .expect("a point on the equality");
+        for row in 0..3 {
+            let slack = scaled_constraint_slack(&moved, &constraints, row);
+            assert!(slack >= 0.4 * ACTIVE_SET_INTERIOR_SEED_MARGIN, "row {row}: {slack:e}");
+        }
+        assert!(moved[0].abs() <= 1e-6, "{moved}");
     }
 
+    /// Three of a block's four rows contend for this start and only rows 1 and 2 bind (#2378).
+    /// The block without rows stays where it is.
     #[test]
-    fn operator_tangent_projection_homogenizes_an_affine_boundary() {
-        let set = ConstraintSet::Dense(
-            LinearInequalityConstraints::new(array![[1.0_f64, 0.0]], array![2.0])
-                .expect("affine half-space"),
-        );
-        let beta = array![2.0_f64, 0.0];
-        let residual = array![1.0_f64, -1.0];
-        let (projected, active) =
-            project_stationarity_residual_on_constraint_set(&residual, &beta, &set, &[0])
-                .expect("affine-boundary tangent projection");
-
-        assert_relative_eq!(projected[0], 0.0, epsilon = 1e-12);
-        assert_relative_eq!(projected[1], -1.0, epsilon = 1e-12);
-        assert_eq!(active, vec![0]);
+    fn a_start_lands_on_the_right_pair_of_contending_rows_2378() {
+        let start = array![0.4, -0.2, -1.0, -0.5, 0.3, 0.05];
+        let set = ConstraintSet::KhatriRaoCone(small_cone());
+        let written = ConstraintSet::Dense(small_cone().to_dense().expect("rows"));
+        let moved = project_point_strictly_into_feasible_constraint_set(&start, &set)
+            .expect("a point inside");
+        let same = project_point_strictly_into_feasible_constraint_set(&start, &written)
+            .expect("a point inside");
+        assert_near(&moved, &same, 1e-7);
+        assert_near(&moved.slice(s![..2]).to_owned(), &array![0.4, -0.2], 1e-8);
+        let values = set.values(moved.view()).expect("values");
+        let slack = |row: usize| values[row] / set.row_norm(row).expect("norm");
+        for row in 0..set.nrows() {
+            assert!(slack(row) >= 0.5 * ACTIVE_SET_INTERIOR_SEED_MARGIN - 1e-9, "row {row}");
+        }
+        for (bound, free) in [(1, 0), (2, 3)] {
+            assert!(slack(bound) < ACTIVE_SET_INTERIOR_SEED_MARGIN + 1e-7, "row {bound}");
+            assert!(slack(free) > slack(2) + 1e-9, "row {free}");
+        }
     }
 }
