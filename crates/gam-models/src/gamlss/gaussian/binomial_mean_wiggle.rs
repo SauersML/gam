@@ -839,6 +839,9 @@ mod learned_link_tests {
     /// The row's third and fourth derivatives against the hand factorizations
     /// they replaced, in value and in speed (#932). The entries that
     /// `TAYLOR_ORDER` rules out are exactly zero.
+    ///
+    /// Last timed 2026-12-18 on a Xeon 6975P-C, ns per 64 rows, derived / by hand: third
+    /// 1008 / 968, fourth 1734 / 1191. Both lose.
     #[test]
     fn mean_wiggle_rows_match_and_are_not_slower_than_hand_932() {
         let mut draw = random_rows();

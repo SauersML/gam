@@ -2187,6 +2187,9 @@ mod tests {
     /// #932 release sweep for the feature pullback against every canonical
     /// correctness oracle. Production and strongest-hand both reuse derivative
     /// output and covariance scratch so timing includes row arithmetic only.
+    ///
+    /// Last timed 2026-12-18 on a Xeon 6975P-C: 1.4 to 1.5 times as fast as by hand with one
+    /// score, 2.0 to 3.0 times with eight, and no width loses.
     #[test]
     fn release_measure_packed_widths_k1_to_k14_vs_strongest_hand_932() {
         use gam_math::paired_timing::{SpeedGate, batched, paired_interleaved};
@@ -2339,6 +2342,9 @@ mod tests {
     /// The packed-widths gate above times the VECTOR workspace path only, so
     /// this is the dedicated scalar cell: one per event branch, release
     /// profile only (`SpeedGate::open` documents why).
+    ///
+    /// Last timed 2026-12-18 on a Xeon 6975P-C, µs per 64 rows, shipped / by hand:
+    /// censored 3.8 / 6.5, event 2.7 / 5.1.
     #[test]
     fn release_measure_rigid_scalar_order2_vs_strongest_hand_932() {
         use gam_math::paired_timing::{SpeedGate, batched, paired_interleaved};
