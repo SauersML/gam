@@ -2354,9 +2354,6 @@ impl FitConvergenceEvidence {
                     bound: value.stationarity.bound(),
                 }
             }),
-            // The solver exports no accepted-step residual on this path, so
-            // there is no step comparison to report either.
-            step: FitStationarityEvidence::NoComparison,
             rho_checkpoint: parts.log_lambdas.to_vec(),
         }
     }
