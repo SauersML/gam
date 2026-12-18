@@ -215,7 +215,7 @@ impl ModeCurvature {
 /// [`JointDerivProvider`] owns the sign of the mode response.
 ///
 /// A family whose curvature moves with β and that publishes no second derivative of it has no
-/// outer Hessian. It says so in `outer_hessian_available`.
+/// outer Hessian, and a fit that asks for one is refused.
 pub(crate) fn joint_curvature_drifts<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     states: &Arc<Vec<ParameterBlockState>>,
@@ -260,8 +260,7 @@ pub(crate) fn joint_curvature_drifts<F: CustomFamily + Clone + Send + Sync + 'st
                     reason: "the outer Hessian needs the second derivative of the family's \
                              curvature: implement \
                              `exact_newton_joint_hessiansecond_directional_derivative`, or \
-                             return false from `outer_hessian_available` to search on \
-                             the gradient"
+                             set `use_outer_hessian` to false to search on the gradient"
                         .to_string(),
                 });
             }
@@ -373,51 +372,17 @@ pub(crate) fn distinct_direction_index<'d>(
     distinct.len() - 1
 }
 
-pub fn custom_family_outer_derivatives<F: CustomFamily + ?Sized>(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-    options: &BlockwiseFitOptions,
-) -> (gam_problem::Derivative, gam_problem::Derivative) {
-    use gam_problem::Derivative;
-
-    // The outer declaration follows the family's capability: what it can
-    // compute analytically, whatever the problem size.
-    let policy = family.outer_derivative_policy(specs, options);
-    let gradient = if policy.capability.has_gradient() {
-        Derivative::Analytic
-    } else {
-        Derivative::Unavailable
-    };
-    let hessian = if custom_family_outer_hessian_absence(family, specs, options).is_none() {
-        Derivative::Analytic
-    } else {
-        Derivative::Unavailable
-    };
-
-    (gradient, hessian)
-}
-
-/// Why the custom-family outer search declares no analytic ρ-Hessian, or `None` when it declares
-/// one. [`custom_family_outer_derivatives`] and the smoothing-correction mint read this one
-/// predicate, so a fit's typed absence names exactly the condition that withheld the Hessian
-/// (#2677).
+/// Why the outer search of a fit has no exact Hessian, or `None` where it has one. The gradient is
+/// always exact. The search, its certificate and the correction for the smoothing parameters read
+/// this one answer (#2677).
 pub fn custom_family_outer_hessian_absence<F: CustomFamily + ?Sized>(
     family: &F,
-    specs: &[ParameterBlockSpec],
     options: &BlockwiseFitOptions,
 ) -> Option<gam_solve::model_types::OuterHessianAbsence> {
     use gam_solve::model_types::OuterHessianAbsence;
 
-    // An armed Jeffreys term needs the family's third information derivative for its exact
-    // outer Hessian (`JeffreysCalculus`).
     if !options.use_outer_hessian {
         Some(OuterHessianAbsence::DisabledByOptions)
-    } else if !family
-        .outer_derivative_policy(specs, options)
-        .capability
-        .has_hessian()
-    {
-        Some(OuterHessianAbsence::FirstOrderCapability)
     } else if family.joint_jeffreys_term_required()
         && family.jeffreys_third_information_derivative().is_none()
     {

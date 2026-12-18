@@ -2895,28 +2895,11 @@ fn fit_bernoulli_marginal_slope_terms_under(
     };
     let marginal_terms = spatial_length_scale_term_indices(&marginalspec_boot);
     let slope_terms = spatial_length_scale_term_indices(&slopespec_boot);
-    let marginal_has_spatial = !marginal_terms.is_empty();
-    let slope_has_spatial = !slope_terms.is_empty();
-    let analytic_joint_derivatives_available =
-        marginal_has_spatial || slope_has_spatial || setup.log_kappa_dim() == 0;
-    if setup.log_kappa_dim() > 0 && !analytic_joint_derivatives_available {
-        return Err(FitFailure::raised(
-            gam_problem::FailureCategory::Input,
-            "exact bernoulli marginal-slope spatial optimization requires analytic joint psi derivatives",
-        ));
-    }
     let initial_family = make_family(&marginal_design, &slope_design, initial_sigma);
-    let (joint_gradient, joint_hessian) =
-        custom_family_outer_derivatives(&initial_family, &initial_blocks, options);
-    let analytic_joint_gradient_available = analytic_joint_derivatives_available
-        && matches!(joint_gradient, gam_problem::Derivative::Analytic);
-    // Keep the analytic outer Hessian advertised at large scale. The
-    // row-tensor terms below are represented through block-local
-    // `HyperOperator`s and cached exact-Hessian workspaces, so ARC/trust-region
-    // can consume exact HVPs without falling back to BFGS merely because the
-    // realized problem is large.
-    let analytic_joint_hessian_available =
-        analytic_joint_derivatives_available && joint_hessian.is_analytic();
+    // The size of the problem doesn't take the outer Hessian away: the row terms are block-local
+    // operators, and the search applies them.
+    let outer_hessian_available =
+        custom_family_outer_hessian_absence(&initial_family, options).is_none();
     let kappa_options_ref: &SpatialLengthScaleOptimizationOptions = &effective_kappa_options;
     let sigma_from_theta = |theta: &Array1<f64>| -> Option<f64> {
         if sigma_learnable {
@@ -3009,7 +2992,6 @@ fn fit_bernoulli_marginal_slope_terms_under(
             Ok(layout)
         };
 
-    let outer_policy = initial_family.outer_derivative_policy(&initial_blocks, options);
     let exact_spatial_outer_tol = kappa_options_ref.rel_tol;
     // `warm_start_from` resumes the outer search that `fit_custom_family` owns on
     // the driver's fast path; a fit that also searches length-scale or auxiliary
@@ -3034,10 +3016,8 @@ fn fit_bernoulli_marginal_slope_terms_under(
         &[marginal_terms.clone(), slope_terms.clone()],
         kappa_options_ref,
         &setup,
-        analytic_joint_gradient_available,
-        analytic_joint_hessian_available,
+        outer_hessian_available,
         Some(walk_signals),
-        outer_policy,
         |theta, specs: &[TermCollectionSpec], designs: &[TermCollectionDesign], provenance| {
             if let Some(err) = runaway_error.borrow().as_ref().cloned() {
                 // A separation-scale runaway: the data leave the probit
@@ -3140,15 +3120,6 @@ fn fit_bernoulli_marginal_slope_terms_under(
             final_sigma_cell.set(sigma);
             let family = make_family(&designs[0], &designs[1], sigma);
             let hyper_layout = get_hyper_layout(theta, specs, designs)?;
-            // Downgrade to ValueAndGradient when the caller asks for a
-            // Hessian we can't provide; preserve ValueOnly probes for
-            // line-search cost-only evaluation.
-            let effective_mode = match eval_mode {
-                EvalMode::ValueGradientHessian if !analytic_joint_hessian_available => {
-                    EvalMode::ValueAndGradient
-                }
-                other => other,
-            };
             let eval_options =
                 joint_hyper_options_for_outer_tolerance(options, exact_spatial_outer_tol);
             // At the θ of a value-only evaluation (a line search's accepted
@@ -3167,13 +3138,13 @@ fn fit_bernoulli_marginal_slope_terms_under(
                     &rho,
                     hyper_layout,
                     value_selection,
-                    effective_mode,
+                    eval_mode,
                 )
                 .map_err(record_refusal)?
             } else {
                 let (first_iterate, candidates) = exact_mode_branch
                     .borrow_mut()
-                    .candidates(effective_mode, theta, &rho);
+                    .candidates(eval_mode, theta, &rho);
                 if first_iterate {
                     log::debug!(
                         "[BMS] first derivative-bearing outer evaluation: its certified mode becomes the coefficient-mode anchor every later probe starts from"
@@ -3186,7 +3157,7 @@ fn fit_bernoulli_marginal_slope_terms_under(
                     &rho,
                     hyper_layout,
                     &candidates,
-                    effective_mode,
+                    eval_mode,
                 )
                 .map_err(record_refusal)?
             };
@@ -3212,7 +3183,6 @@ fn fit_bernoulli_marginal_slope_terms_under(
                 );
             }
             if matches!(eval_mode, EvalMode::ValueGradientHessian)
-                && analytic_joint_hessian_available
                 && selection.result.outer_hessian.is_none()
             {
                 return Err("exact bernoulli marginal-slope joint [rho, psi] objective did not return an outer Hessian"

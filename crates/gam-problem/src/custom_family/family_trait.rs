@@ -4,19 +4,16 @@
 
 use crate::custom_family::joint_newton_defaults::{block_diagonal_hessian, constant_hessian_drift};
 use crate::custom_family::options::{
-    BlockwiseFitOptions, OuterDerivativePolicy, assert_block_index_matches_spec,
-    assert_block_local_beta_direction, assert_blockstates_are_a_point,
-    assert_hyper_layout_matches_specs, assert_psi_index_in_layout, assert_states_match_specs,
-    assert_valid_blockspecs, assert_valid_options,
+    BlockwiseFitOptions, assert_block_index_matches_spec, assert_block_local_beta_direction,
+    assert_blockstates_are_a_point, assert_hyper_layout_matches_specs, assert_psi_index_in_layout,
+    assert_states_match_specs, assert_valid_blockspecs, assert_valid_options,
 };
-use crate::custom_family::psi_design::{
-    CustomFamilyHyperLayout, ExactNewtonJointHessianWorkspace,
-};
+use crate::custom_family::psi_design::{CustomFamilyHyperLayout, ExactNewtonJointHessianWorkspace};
 use gam_linalg::matrix::DesignMatrix;
 use crate::{
     BlockWorkingSet, DriftDerivResult, ExactNewtonJointPsiSecondOrderTerms,
-    ExactNewtonJointPsiTerms, ExactNewtonJointPsiWorkspace,
-    ExactOuterDerivativeOrder, ParameterBlockSpec, ParameterBlockState, PseudoLogdetMode,
+    ExactNewtonJointPsiTerms, ExactNewtonJointPsiWorkspace, ParameterBlockSpec,
+    ParameterBlockState, PseudoLogdetMode,
 };
 // The coordinate declaration `block_coefficient_coordinate` returns, re-exported
 // beside the constraint types it is derived from (#2748).
@@ -451,36 +448,6 @@ pub trait CustomFamily {
         Ok(None)
     }
 
-    /// Declares how much exact outer calculus this family wants to expose for
-    /// the current realized problem size.
-    ///
-    /// It is the second wherever [`Self::outer_hessian_available`]. The size of a problem doesn't
-    /// change it.
-    fn exact_outer_derivative_order(
-        &self,
-        specs: &[ParameterBlockSpec],
-        options: &BlockwiseFitOptions,
-    ) -> ExactOuterDerivativeOrder {
-        assert_valid_options(options, "exact outer derivative order");
-        if !self.outer_hessian_available(specs) {
-            return ExactOuterDerivativeOrder::First;
-        }
-        assert_valid_blockspecs(specs, "exact outer derivative order");
-        ExactOuterDerivativeOrder::Second
-    }
-
-    /// Realized outer-derivative policy: the capability query
-    /// [`Self::exact_outer_derivative_order`], wrapped for the outer planner.
-    fn outer_derivative_policy(
-        &self,
-        specs: &[ParameterBlockSpec],
-        options: &BlockwiseFitOptions,
-    ) -> OuterDerivativePolicy {
-        OuterDerivativePolicy {
-            capability: self.exact_outer_derivative_order(specs, options),
-        }
-    }
-
     /// The likelihood's own parameters that the outer search chooses, if it has any.
     fn outer_parameters(&self) -> Option<&(dyn OuterParameters<Self> + Sync)>
     where
@@ -819,14 +786,6 @@ pub trait CustomFamily {
         assert_valid_blockspecs(specs, "exact Newton joint Hessian workspace");
         assert_states_match_specs(block_states, specs, "exact Newton joint Hessian workspace");
         Ok(None)
-    }
-
-    /// Whether the family gives the second derivatives that an outer Hessian is made of. A family
-    /// whose curvature moves with β and that publishes only its first derivative answers `false`,
-    /// and its strengths are searched on the gradient.
-    fn outer_hessian_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        assert_valid_blockspecs(specs, "outer Hessian availability");
-        true
     }
 
     /// The joint Hessian from the realized block specs, for a family that does not keep their

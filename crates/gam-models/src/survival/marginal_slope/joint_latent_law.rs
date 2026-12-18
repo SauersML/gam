@@ -3036,16 +3036,15 @@ mod joint_latent_law_tests {
 
     #[test]
     fn a_per_score_family_declares_its_outer_hessian() {
-        use crate::custom_family::{BlockwiseFitOptions, custom_family_outer_derivatives};
+        use crate::custom_family::{BlockwiseFitOptions, custom_family_outer_hessian_absence};
         let (mut family, ..) = per_score_family(2, 40, false);
-        let specs = [gam_problem::test_support::spec_from_dense("rows", Array2::ones((40, 1)))];
-        let declared = |family: &SurvivalMarginalSlopeFamily| {
-            custom_family_outer_derivatives(family, &specs, &BlockwiseFitOptions::default()).1
+        let absence = |family: &SurvivalMarginalSlopeFamily| {
+            custom_family_outer_hessian_absence(family, &BlockwiseFitOptions::default())
         };
-        assert_eq!(declared(&family), gam_problem::Derivative::Analytic);
+        assert_eq!(absence(&family), None);
         // The Jeffreys term needs one derivative more, which a slope per score doesn't have.
         family.jeffreys_armed = true;
-        assert_eq!(declared(&family), gam_problem::Derivative::Unavailable);
+        assert!(absence(&family).is_some());
     }
 
     /// gam#2938: a per-score likelihood reads a Gaussian-shift frailty only through the

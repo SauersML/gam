@@ -1826,8 +1826,6 @@ pub enum SmoothingCorrectionAbsence {
 pub enum OuterHessianAbsence {
     /// The fit's options turned the outer Hessian off.
     DisabledByOptions,
-    /// The family's derivative policy exposes first-order calculus only.
-    FirstOrderCapability,
     /// The armed Jeffreys term needs a third information derivative the family does not provide.
     ArmedJeffreysWithoutThirdInformationDerivative,
     /// The smoothing selector published no analytic ρ-Hessian at its terminal point, or its
@@ -1839,7 +1837,6 @@ impl std::fmt::Display for OuterHessianAbsence {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::DisabledByOptions => "the fit's options turned the outer Hessian off",
-            Self::FirstOrderCapability => "the family exposes first-order outer calculus only",
             Self::ArmedJeffreysWithoutThirdInformationDerivative => {
                 "the armed Jeffreys term needs a third information derivative the family does not provide"
             }

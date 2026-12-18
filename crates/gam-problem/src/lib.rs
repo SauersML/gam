@@ -27,7 +27,6 @@ pub mod dispersion_cov;
 mod error_category;
 pub mod estimation_error;
 pub mod failure_category;
-pub mod family_options;
 pub mod finite_validation;
 pub mod fisher_rao;
 pub mod gauge;
@@ -105,7 +104,6 @@ pub use estimation_error::{
 pub use estimation_error::FitStationarityEvidence;
 pub use failure_category::FailureCategory;
 pub use error_category::ErrorCategory;
-pub use family_options::ExactOuterDerivativeOrder;
 pub use finite_validation::{
     bail_if_cached_beta_non_finite,
     ensure_finite_scalar,

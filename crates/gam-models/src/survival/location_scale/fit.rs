@@ -319,32 +319,10 @@ pub(crate) fn fit_survival_location_scale_terms(
 ) -> Result<SurvivalLocationScaleTermFitResult, FitFailure> {
     let threshold_boot_design = build_term_collection_design(data, &spec.thresholdspec)?;
     let log_sigma_boot_design = build_term_collection_design(data, &spec.log_sigmaspec)?;
-    let threshold_bootspec =
-        freeze_term_collection_from_design(&spec.thresholdspec, &threshold_boot_design)?;
-    let log_sigma_bootspec =
-        freeze_term_collection_from_design(&spec.log_sigmaspec, &log_sigma_boot_design)?;
-
-    // The psi derivatives differentiate the designs built above, and every spec below
-    // is rebuilt from parts validated at entry, so failing to build either is an
-    // engine defect (#2937).
+    // Every spec below is rebuilt from parts validated at entry, so failing to build one is
+    // an engine defect (#2937).
     let invariant =
         |reason: String| FitFailure::raised(gam_problem::FailureCategory::Invariant, reason);
-    let threshold_boot_derivs = build_survival_covariate_block_psi_derivatives(
-        data,
-        &threshold_bootspec,
-        &threshold_boot_design,
-        &spec.threshold_template,
-    )
-    .map_err(invariant)?;
-    let log_sigma_boot_derivs = build_survival_covariate_block_psi_derivatives(
-        data,
-        &log_sigma_bootspec,
-        &log_sigma_boot_design,
-        &spec.log_sigma_template,
-    )
-    .map_err(invariant)?;
-    let analytic_joint_gradient_available =
-        threshold_boot_derivs.is_some() && log_sigma_boot_derivs.is_some();
     // The inverse-link shape parameters (#2904) and a nonlinear baseline's
     // shape θ (#3413) are family-owned outer coordinates. The family serves
     // their first-order terms and declines the second-order ones, so a fit
@@ -354,9 +332,7 @@ pub(crate) fn fit_survival_location_scale_terms(
         .baseline_chart
         .as_ref()
         .map_or_else(|| Array1::zeros(0), |chart| chart.initial_theta().clone());
-    let analytic_joint_hessian_available = analytic_joint_gradient_available
-        && link_shape0.is_empty()
-        && baseline_theta0.is_empty();
+    let outer_hessian_available = link_shape0.is_empty() && baseline_theta0.is_empty();
 
     // Without a warp the time block has no smoothing parameter, here as in
     // `prepare_survival_location_scale_model` (#736).
@@ -588,24 +564,14 @@ pub(crate) fn fit_survival_location_scale_terms(
 
     let threshold_terms = spatial_length_scale_term_indices(&spec.thresholdspec);
     let log_sigma_terms = spatial_length_scale_term_indices(&spec.log_sigmaspec);
-    let outer_policy = {
-        let capability = if analytic_joint_hessian_available {
-            crate::custom_family::ExactOuterDerivativeOrder::Second
-        } else {
-            crate::custom_family::ExactOuterDerivativeOrder::First
-        };
-        crate::custom_family::OuterDerivativePolicy { capability }
-    };
     let solved = optimize_spatial_length_scale_exact_joint_typed(
         data,
         &[spec.thresholdspec.clone(), spec.log_sigmaspec.clone()],
         &[threshold_terms, log_sigma_terms],
         kappa_options,
         &joint_setup,
-        analytic_joint_gradient_available,
-        analytic_joint_hessian_available,
+        outer_hessian_available,
         Some(walk_signals),
-        outer_policy,
         // The final fit, with the inverse link and baseline it was taken at: the fit's
         // own result does not carry these outer coordinates.
         |theta, _, designs: &[TermCollectionDesign], provenance| {
@@ -635,11 +601,6 @@ pub(crate) fn fit_survival_location_scale_terms(
          designs: &[TermCollectionDesign],
          eval_mode,
          _| {
-            use gam_problem::EvalMode;
-            if !analytic_joint_gradient_available {
-                return Err(SurvivalLocationScaleError::InvalidConfiguration { reason: "analytic spatial psi derivatives are unavailable for survival exact two-block path"
-                        .to_string(), }.into());
-            }
             let rho = theta.slice(s![..joint_setup.rho_dim()]).to_owned();
             let baseline = baseline_at(theta)?;
             let assembled = build_spec(
@@ -673,16 +634,6 @@ pub(crate) fn fit_survival_location_scale_terms(
                 (0..family_dim).collect(),
                 theta.slice(s![joint_setup.rho_dim()..]).to_owned(),
             )?;
-            // If the caller asked for a Hessian but the family can't provide
-            // an analytic one, downgrade the request to ValueAndGradient.
-            // ValueOnly stays ValueOnly so cost-only line-search probes skip
-            // gradient assembly entirely.
-            let effective_mode = match eval_mode {
-                EvalMode::ValueGradientHessian if !analytic_joint_hessian_available => {
-                    EvalMode::ValueAndGradient
-                }
-                other => other,
-            };
             let eval_options = survival_blockwise_fit_options();
             let start = exact_mode_branch.candidates(eval_mode, theta, &rho).1;
             let owned = evaluate_custom_family_joint_hyper_owned(
@@ -692,7 +643,7 @@ pub(crate) fn fit_survival_location_scale_terms(
                 &rho,
                 &hyper_layout,
                 start[0].as_ref(),
-                effective_mode,
+                eval_mode,
             )?;
             exact_mode_branch.record_value(
                 eval_mode,
