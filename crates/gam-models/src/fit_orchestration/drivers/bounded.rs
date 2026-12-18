@@ -213,23 +213,23 @@ impl BoundedTangent {
 
     /// The log prior of the bounded coefficients at `coordinates`, with its slopes added to
     /// `gradient`. The default prior is the ridge `½·ridges[column]·t²` on the fitted coordinate
-    /// `t`. `None` where a prior cannot be represented.
+    /// `t`.
     pub fn log_prior(
         &self,
         coordinates: &Array1<f64>,
         ridges: &Array1<f64>,
         gradient: &mut Array1<f64>,
-    ) -> Option<f64> {
+    ) -> Result<f64, String> {
         let mut sum = 0.0;
         for column in &self.0 {
             let index = column.term.col_idx;
             let logit = column.logit_at(coordinates[index]);
-            let [value, slope, ..] = bounded_log_prior(logit, &column.term.prior).ok()?;
+            let [value, slope, ..] = bounded_log_prior(logit, &column.term.prior)?;
             let from_center = logit - column.term.latent_center;
             sum += value - 0.5 * ridges[index] * from_center.powi(2);
             gradient[index] += (slope - ridges[index] * from_center) / column.slope;
         }
-        Some(sum)
+        Ok(sum)
     }
 }
 
@@ -1022,15 +1022,12 @@ fn fit_bounded_term_collection_with_design(
     let penalties = &design.penalties;
     let p = fit_design.ncols();
 
-    // A start that is not finite is not known, and the search places it as in a first fit.
-    let placed = |&start: &f64| if start.is_finite() { start } else { 0.0 };
-    let initial_log_lambdas = heuristic_log_lambdas
-        .map(|starts| starts.iter().map(placed).collect())
-        .unwrap_or_else(|| Array1::zeros(penalties.len()));
-    if initial_log_lambdas.len() != penalties.len() {
+    if let Some(starts) = heuristic_log_lambdas
+        && starts.len() != penalties.len()
+    {
         crate::bail_invalid_estim!(
             "heuristic log-lambda length mismatch for bounded model: got {}, expected {}",
-            initial_log_lambdas.len(),
+            starts.len(),
             penalties.len()
         );
     }
@@ -1067,11 +1064,18 @@ fn fit_bounded_term_collection_with_design(
     } else {
         None
     };
-    // The heuristic strengths are those of a unit dispersion.
-    let initial_log_lambdas = match &log_dispersion {
-        Some(domain) => initial_log_lambdas - domain.start[0],
-        None => initial_log_lambdas,
-    };
+    // The search multiplies a strength of a unit dispersion by `1/φ`. The heuristic strengths are
+    // such, and a start that is not known, or not finite, is a strength of one. For the ridge of a
+    // bounded coefficient that is one after the division: a logit has no unit, and `φ` has the
+    // square of the response's.
+    let log_phi = log_dispersion.as_ref().map_or(0.0, |domain| domain.start[0]);
+    let known = |k: usize| heuristic_log_lambdas.map(|starts| starts[k]).filter(|at| at.is_finite());
+    let on_a_logit =
+        |k: usize| bounded_terms.iter().any(|term| penalties[k].col_range.contains(&term.col_idx));
+    let initial_log_lambdas = Array1::from_shape_fn(penalties.len(), |k| match known(k) {
+        None if on_a_logit(k) => 0.0,
+        start => start.unwrap_or(0.0) - log_phi,
+    });
     let family = BoundedLinearFamily::new(
         likelihood.clone(),
         y.to_owned(),

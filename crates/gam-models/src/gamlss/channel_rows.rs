@@ -439,6 +439,20 @@ fn finite_rows<const K: usize, const F: usize, const P: usize>(
         .collect()
 }
 
+/// The `width × width` symmetric matrices, one per row, whose upper triangles `upper` holds
+/// line by line.
+pub(crate) fn symmetric_rows(upper: &Array2<f64>, width: usize) -> Array2<f64> {
+    let mut whole = Array2::<f64>::zeros((upper.nrows(), width * width));
+    for (mut whole, upper) in whole.rows_mut().into_iter().zip(upper.rows()) {
+        let places = (0..width).flat_map(|s| (s..width).map(move |t| (s, t)));
+        for ((s, t), &entry) in places.zip(upper) {
+            whole[s * width + t] = entry;
+            whole[t * width + s] = entry;
+        }
+    }
+    whole
+}
+
 /// Rows to hold at once when each takes `entries` numbers.
 fn chunk_rows(entries: usize) -> usize {
     gam_runtime::resource::rows_for_target_bytes(
@@ -1009,15 +1023,7 @@ impl Channels {
                 upper_c += &fast_atb(&designs[c], &weighted);
             }
         }
-        let mut axes = Array2::<f64>::zeros((upper.nrows(), width * width));
-        for (mut axis, upper) in axes.rows_mut().into_iter().zip(upper.rows()) {
-            let places = (0..width).flat_map(|s| (s..width).map(move |t| (s, t)));
-            for ((s, t), &entry) in places.zip(upper) {
-                axis[s * width + t] = entry;
-                axis[t * width + s] = entry;
-            }
-        }
-        Ok(axes)
+        Ok(symmetric_rows(&upper, width))
     }
 
     /// `⟨D_a D_u H, W_b⟩` for every coefficient `a` and each symmetric `W_b` of `weights`, one
@@ -1179,6 +1185,15 @@ impl Channels {
     ) -> Result<RowCoeffOperator, String> {
         let pairs = self.primary_pairs::<K, R>(2);
         self.congruence::<K, R>(2, |i| rows[i].curvature_against(&grams[i], &pairs))
+    }
+
+    /// The slope of `tr(W H)` in the coefficients, for a fixed symmetric `W`.
+    pub(crate) fn trace_slope<const K: usize, R: RowLoss<K> + Sync>(
+        &self,
+        weight: &Array2<f64>,
+        rows: &[R],
+    ) -> Result<Array1<f64>, String> {
+        self.slope_against(&self.weighted_grams::<K>(weight, rows.len())?, rows)
     }
 
     /// The second derivative of `tr(W H)` in the coefficients, for a fixed symmetric `W`.

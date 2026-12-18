@@ -3,9 +3,7 @@ use super::*;
 use crate::bms::LatentMeasureKind;
 use crate::coefficient_law::{CoefficientLaw, FunctionalScale, Functionals};
 use crate::inference::model::SavedLatentZNormalization;
-use crate::inference::predict_io::{
-    BernoulliMarginalSlopePredictor, LatentConditioningSpan, PredictInput,
-};
+use crate::inference::predict_io::{BernoulliMarginalSlopePredictor, PredictInput};
 use crate::probability::{normal_cdf, normal_pdf};
 use crate::survival::construction::{SurvivalInverseLinkInput, parse_survival_inverse_link};
 use crate::survival::location_scale::inverse_link_log_survival_checked;
@@ -181,7 +179,6 @@ fn the_index_of_a_saved_model_moves_with_its_slope_2767() {
         link_deviation_runtime: None,
         gaussian_frailty_sd: None,
         latent_z_conditional_calibration: None,
-        latent_conditioning_span: LatentConditioningSpan::PrimaryDesign,
         residual_repair: None,
         beta_residual: None,
     };

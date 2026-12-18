@@ -206,6 +206,8 @@ pub(crate) struct JointPosteriorAssembly {
     pub(crate) improper_penalty_null_posterior:
         Option<gam_problem::jeffreys_arming::JeffreysArmingEvidence>,
     pub(crate) likelihood: LikelihoodQuadratic,
+    /// [`gam_solve::model_types::FitArtifacts::curvature_beside_penalties`].
+    pub(crate) curvature_beside_penalties: Option<Array2<f64>>,
 }
 
 /// The likelihood as a quadratic at the mode `β̂`, with the Jeffreys term `Φ` in it:
@@ -368,6 +370,7 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
     let constraints =
         assemble_joint_linear_constraints(&block_constraints, &ranges, p)?;
     let mut improper_posterior = None;
+    let mut curvature_beside_penalties = certified.jeffreys.clone();
     let (covariance, constrained_posterior, reported_beta) = match constraints {
         None => {
             if !family.joint_jeffreys_term_required() {
@@ -415,6 +418,10 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
                     let shift = &raised.precision - &precision;
                     likelihood.response += &shift.dot(&mode);
                     likelihood.gram += &shift;
+                    curvature_beside_penalties = Some(match curvature_beside_penalties {
+                        Some(jeffreys) => jeffreys + &shift,
+                        None => shift,
+                    });
                     precision = raised.precision;
                     added = Some(gam_solve::constrained_posterior::AddedCurvature {
                         lowest: raised.lowest,
@@ -464,6 +471,7 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
         reported_beta,
         improper_penalty_null_posterior: improper_posterior,
         likelihood,
+        curvature_beside_penalties,
     })
 }
 

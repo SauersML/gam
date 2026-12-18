@@ -884,6 +884,16 @@ pub(crate) fn rescale_gaussian_location_scale_to_raw_with_units(
             )?;
         }
     }
+    if precision_on_saved_frame {
+        let artifacts = &mut result.fit.fit.artifacts;
+        if let Some(curvature) = artifacts.curvature_beside_penalties.as_mut() {
+            rescale_precision_coordinates(curvature, &row_factors)?;
+        }
+        // Directions among the coefficients, which move as those do.
+        if let Some(span) = artifacts.jeffreys_span.as_mut() {
+            span.rows_mut().into_iter().zip(&row_factors).for_each(|(mut row, &by)| row *= by);
+        }
+    }
     if let Some(inference) = result.fit.fit.inference.as_mut() {
         if precision_on_saved_frame {
             rescale_precision_coordinates(&mut inference.penalized_hessian.0, &row_factors)?;

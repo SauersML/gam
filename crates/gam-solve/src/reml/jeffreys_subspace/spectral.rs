@@ -51,12 +51,22 @@ fn positive_information(lambda: f64) -> f64 {
 
 /// `φ(λ)`.
 pub(super) fn value(lambda: f64) -> f64 {
-    let x = positive_information(lambda) / INFORMATION_SCALE;
+    log_one_minus_exp(positive_information(lambda) / INFORMATION_SCALE)
+}
+
+/// `ln(1 − e^{−x})`.
+fn log_one_minus_exp(x: f64) -> f64 {
     if x < std::f64::consts::LN_2 {
         (-(-x).exp_m1()).ln()
     } else {
         (-(-x).exp()).ln_1p()
     }
+}
+
+/// `ln(1 − e^{−λ/S})` and its derivative at `λ > 0`: `φ` and `d` for `R = 0`.
+pub(super) fn unsmoothed(lambda: f64) -> (f64, f64) {
+    let x = lambda / INFORMATION_SCALE;
+    (log_one_minus_exp(x), (INFORMATION_SCALE * x.exp_m1()).recip())
 }
 
 /// `d(λ) = φ'(λ) > 0`.
@@ -267,6 +277,22 @@ mod tests {
         assert!(value(SILENT_INFORMATION).abs() < f64::EPSILON);
         assert!(slope(SILENT_INFORMATION) * SILENT_INFORMATION < f64::EPSILON);
         assert_eq!(slope(1e300), 0.0);
+    }
+
+    /// The smoothing adds `R²/λ` to the information. Towards zero one form levels off and the
+    /// other falls without end.
+    #[test]
+    fn the_smoothing_shows_only_where_a_direction_loses_its_information() {
+        for lambda in [3e-2, 0.5, 4.0, 50.0] {
+            let (unsmoothed, its_slope) = unsmoothed(lambda);
+            let apart = (RESOLVED_INFORMATION / lambda).powi(2);
+            assert!((unsmoothed - value(lambda)).abs() <= 2.0 * apart, "φ({lambda})");
+            let apart = 3.0 * apart * (1.0 + lambda / INFORMATION_SCALE);
+            assert!((its_slope / slope(lambda) - 1.0).abs() <= apart, "d({lambda})");
+        }
+        assert!(value(1e-6) - value(1e-9) < 0.01);
+        let fall = unsmoothed(1e-6).0 - unsmoothed(1e-9).0;
+        assert!((fall - 1000.0_f64.ln()).abs() < 1e-6, "{fall}");
     }
 
     /// Indefinite information has a value, and the slope points back to positive information.

@@ -30,7 +30,7 @@ use super::*;
 use crate::coefficient_law::{CoefficientLaw, CutGaussian, CutLine};
 use crate::inference::predict_io::{
     AnchoredRowKernel, BernoulliMarginalSlopePredictor, FittedLatentScoreMap, FlexibleRows,
-    LatentConditioningSpan, PredictInput,
+    PredictInput, marginal_slope_auxiliary,
 };
 use crate::survival::construction::{SlopeTimeMarginRows, replay_slope_follow_up_designs};
 use crate::survival::lognormal_kernel::FrailtySpec;
@@ -70,19 +70,19 @@ impl OneScore {
     }
 
     /// What the predictor reads of `rows` of the table to place their scores, `design` being
-    /// their marginal designs.
-    fn input(&self, rows: &[usize], design: Array2<f64>) -> PredictInput {
-        PredictInput {
+    /// their marginal designs. The fit conditioned the score on those (gam#2768); one whose
+    /// length-scale search moved them is not saved.
+    fn input(&self, rows: &[usize], design: Array2<f64>) -> Result<PredictInput, String> {
+        let span = self.predictor.conditioning_width().map(|_| design.clone());
+        let local = self.conditioning.as_ref().map(|matrix| matrix.select(Axis(0), rows));
+        Ok(PredictInput {
             design: design.into(),
             offset: Array1::zeros(rows.len()),
             design_noise: None,
             offset_noise: None,
             auxiliary_scalar: Some(self.score.select(Axis(0), rows)),
-            auxiliary_matrix: self
-                .conditioning
-                .as_ref()
-                .map(|matrix| matrix.select(Axis(0), rows)),
-        }
+            auxiliary_matrix: marginal_slope_auxiliary(span, local, None)?,
+        })
     }
 }
 
@@ -291,10 +291,6 @@ impl MarginalSlopeModel {
                         runtime.score_warp,
                         runtime.link_deviation,
                         model.latent_z_conditional_calibration.clone(),
-                        // The fit conditioned the score on the marginal covariates (gam#2768).
-                        LatentConditioningSpan::PrimaryDesignTail {
-                            ncols: covariates.design.ncols(),
-                        },
                         // Only a Bernoulli model has a residual repair block (gam#2923).
                         None,
                     )?,
@@ -390,7 +386,7 @@ impl MarginalSlopeModel {
                     let design = marginal.design.select(Axis(0), &within);
                     let table: Vec<usize> = within.iter().map(|row| rows.start + row).collect();
                     one.predictor
-                        .flexible_rows(&one.input(&table, design))
+                        .flexible_rows(&one.input(&table, design)?)
                         .map_err(|error| error.to_string())
                 };
                 IndexRule::Flexible(
@@ -400,7 +396,7 @@ impl MarginalSlopeModel {
             }
             Anchor::OneScore(one) => {
                 let table: Vec<usize> = rows.clone().collect();
-                let input = one.input(&table, marginal.design.clone());
+                let input = one.input(&table, marginal.design.clone())?;
                 IndexRule::Kernels(
                     one.predictor
                         .anchored_row_kernels(&input)

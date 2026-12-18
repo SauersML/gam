@@ -229,11 +229,11 @@ impl ResidualRepairGeometry {
         self.columns.len()
     }
 
-    /// Rebuild the row-wise covariance field over `(z, r)` for a block of
-    /// marginal-design rows (fit or predict).
+    /// Rebuild the row-wise covariance field over `(z, r)` for a block of rows of the
+    /// conditioning span. Only a conditional covariance reads them, and it refuses their absence.
     pub fn covariance_field(
         &self,
-        a_block: ArrayView2<'_, f64>,
+        a_block: Option<ArrayView2<'_, f64>>,
     ) -> Result<ScoreCovarianceField, String> {
         let dim = self.width() + 1;
         let mut dense = Array2::<f64>::zeros((dim, dim));
@@ -255,10 +255,14 @@ impl ResidualRepairGeometry {
             }
         }
         let pooled = MarginalSlopeCovariance::full(dense)?;
-        match self.conditional_covariance.as_ref() {
-            None => Ok(ScoreCovarianceField::pooled(pooled)),
-            Some(model) => ScoreCovarianceField::conditional(pooled, model.clone(), a_block),
-        }
+        let Some(model) = self.conditional_covariance.as_ref() else {
+            return Ok(ScoreCovarianceField::pooled(pooled));
+        };
+        let a_block = a_block.ok_or(
+            "the conditional covariance of a residual repair needs its conditioning span a, and \
+             none was supplied",
+        )?;
+        ScoreCovarianceField::conditional(pooled, model.clone(), a_block)
     }
 }
 
@@ -440,7 +444,7 @@ impl ResidualBlockRuntime {
     pub fn from_geometry(
         geometry: ResidualRepairGeometry,
         features: Array2<f64>,
-        a_block: ArrayView2<'_, f64>,
+        a_block: Option<ArrayView2<'_, f64>>,
     ) -> Result<Self, String> {
         if features.ncols() != geometry.width() {
             return Err(format!(
@@ -449,11 +453,12 @@ impl ResidualBlockRuntime {
                 geometry.width()
             ));
         }
-        if features.nrows() != a_block.nrows() {
+        if let Some(rows) = a_block.map(|a_block| a_block.nrows())
+            && rows != features.nrows()
+        {
             return Err(format!(
-                "residual repair feature rows {} do not match the conditioning rows {}",
+                "residual repair feature rows {} do not match the conditioning rows {rows}",
                 features.nrows(),
-                a_block.nrows()
             ));
         }
         let field = geometry.covariance_field(a_block)?;

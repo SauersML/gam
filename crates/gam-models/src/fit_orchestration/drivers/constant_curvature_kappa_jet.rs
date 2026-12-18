@@ -1,11 +1,5 @@
 // #2458 — the constant-curvature ψ profile's exact derivative jet.
 // #2747 — ψ is TWO coordinates, not one.
-//
-// Extracted from `spatial_optimization.rs` rather than added to it: that file
-// is 9231 lines at the point this landed, and a file that crosses 10,000 goes on
-// permanent probation requiring ≤7000, which is a 30% cut rather than a trim.
-// `include!`d into `drivers/mod.rs` exactly like the sibling files, so the flat
-// module namespace and every private-item reference are unchanged.
 
 /// Value, exact gradient AND exact Hessian of the λ-profiled Gaussian REML
 /// negative log evidence in the constant-curvature smooth's TWO outer

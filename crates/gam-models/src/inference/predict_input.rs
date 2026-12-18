@@ -6,14 +6,16 @@ use crate::bms::LatentMeasureKind;
 use crate::inference::model::{
     FittedModel, FittedModelError, PredictModelClass, append_deployment_extension_columns,
 };
-use crate::inference::predict_io::{FittedLatentScoreMap, LatentConditioningSpan, PredictInput};
+use crate::inference::predict_io::{FittedLatentScoreMap, PredictInput, marginal_slope_auxiliary};
 use crate::survival::predict::SurvivalPredictError;
 use crate::survival::predict::{
     fit_result_from_saved_model_for_prediction, resolve_termspec_for_prediction,
 };
 use gam_linalg::matrix::DesignMatrix;
 use gam_problem::BlockRole;
-use gam_terms::smooth::{TermCollectionPredictionDesign, build_term_collection_prediction_design};
+use gam_terms::smooth::{
+    TermCollectionPredictionDesign, TermCollectionSpec, build_term_collection_prediction_design,
+};
 
 /// Typed errors emitted while assembling a [`PredictInput`] from a saved model.
 ///
@@ -271,17 +273,24 @@ fn prediction_design(
     col_map: &HashMap<String, usize>,
     training_headers: Option<&Vec<String>>,
 ) -> Result<TermCollectionPredictionDesign, PredictInputError> {
-    let spec = resolve_termspec_for_prediction(
-        &model.resolved_termspec,
-        training_headers,
-        col_map,
-        "resolved_termspec",
-    )?;
     let clipped = model.axis_clip_to_training_ranges(data, col_map);
-    let design_input = clipped.as_ref().map_or(data, |rows| rows.view());
-    build_term_collection_prediction_design(design_input, &spec).map_err(|error| {
+    let rows = clipped.as_ref().map_or(data, |rows| rows.view());
+    surface_design(&model.resolved_termspec, "resolved_termspec", rows, col_map, training_headers)
+}
+
+/// The design of one saved surface of a model, the payload's field `label`, at new rows that are
+/// already clipped to the training ranges.
+fn surface_design(
+    spec: &Option<TermCollectionSpec>,
+    label: &str,
+    rows: ndarray::ArrayView2<'_, f64>,
+    col_map: &HashMap<String, usize>,
+    training_headers: Option<&Vec<String>>,
+) -> Result<TermCollectionPredictionDesign, PredictInputError> {
+    let spec = resolve_termspec_for_prediction(spec, training_headers, col_map, label)?;
+    build_term_collection_prediction_design(rows, &spec).map_err(|error| {
         PredictInputError::InvalidInput {
-            reason: format!("failed to build prediction design: {error}"),
+            reason: format!("failed to build the prediction design of {label}: {error}"),
         }
     })
 }
@@ -299,19 +308,12 @@ pub fn build_predict_input_for_model(
     offset_noise: &Array1<f64>,
     noise_offset_supplied: bool,
 ) -> Result<PredictInput, PredictInputError> {
-    let spec = resolve_termspec_for_prediction(
-        &model.resolved_termspec,
-        training_headers,
-        col_map,
-        "resolved_termspec",
-    )?;
     let clipped = model.axis_clip_to_training_ranges(data, col_map);
     let design_input = clipped.as_ref().map_or(data, |arr| arr.view());
-    let design = build_term_collection_prediction_design(design_input, &spec).map_err(|e| {
-        PredictInputError::InvalidInput {
-            reason: format!("failed to build prediction design: {e}"),
-        }
-    })?;
+    let surface = |spec: &Option<TermCollectionSpec>, label: &str| {
+        surface_design(spec, label, design_input, col_map, training_headers)
+    };
+    let design = surface(&model.resolved_termspec, "resolved_termspec")?;
     let n = data.nrows();
     if offset.len() != n || offset_noise.len() != n {
         return Err(PredictInputError::DimensionMismatch {
@@ -421,16 +423,7 @@ pub fn build_predict_input_for_model(
         PredictModelClass::BernoulliMarginalSlope => {
             let z = crate::inference::ctn::latent_scores(model, data, col_map)
                 .map_err(|reason| PredictInputError::InvalidInput { reason })?;
-            let spec_slope = resolve_termspec_for_prediction(
-                &model.resolved_slopespec().cloned(),
-                training_headers,
-                col_map,
-                "resolved_slopespec",
-            )?;
-            let design_slope = build_term_collection_prediction_design(design_input, &spec_slope)
-                .map_err(|e| PredictInputError::InvalidInput {
-                    reason: format!("failed to build slope prediction design: {e}"),
-                })?;
+            let design_slope = surface(&model.resolved_slopespec().cloned(), "resolved_slopespec")?;
             let mean_offset = design
                 .compose_offset(offset.view(), "marginal-slope mean prediction")
                 .map_err(|error| PredictInputError::InvalidInput {
@@ -454,19 +447,15 @@ pub fn build_predict_input_for_model(
                 })?
                 * score_sd;
             let local = build_marginal_slope_local_auxiliary_matrix(model, design_input, col_map)?;
-            let auxiliary_matrix = match model.residual_repair.as_ref() {
-                None => local,
-                // Local-empirical conditioning columns first, the residual
-                // features after them; the predictor reads each block by width.
-                Some(geometry) => {
-                    let residual =
-                        build_residual_repair_feature_matrix(geometry, design_input, col_map)?;
-                    Some(match local {
-                        None => residual,
-                        Some(local) => ndarray::concatenate![ndarray::Axis(1), local, residual],
-                    })
-                }
+            let span = match &model.latent_conditioning_spec {
+                None => None,
+                spec => Some(surface(spec, "latent_conditioning_spec")?.design.to_dense()),
             };
+            let residual = model.residual_repair.as_ref().map(|geometry| {
+                build_residual_repair_feature_matrix(geometry, design_input, col_map)
+            });
+            let auxiliary_matrix = marginal_slope_auxiliary(span, local, residual.transpose()?)
+                .map_err(|reason| PredictInputError::DimensionMismatch { reason })?;
             Ok(PredictInput {
                 design: design.design.clone(),
                 offset: mean_offset,
@@ -506,10 +495,9 @@ impl FittedModel {
     /// the conditional law absorbs.
     ///
     /// Both marginal-slope hosts read ζ from the same two pieces their predictors
-    /// read: the score column (`ctn::latent_scores`) and the
-    /// design of `resolved_termspec`. That design is the Bernoulli predictor's
-    /// primary design and the trailing covariate block of the survival predictor's
-    /// q-design, so no survival time column is needed.
+    /// read: the score column (`ctn::latent_scores`) and the design of the marginal
+    /// surface the score was conditioned on. That surface holds covariates alone, so
+    /// no survival time column is needed.
     pub fn latent_conditional_residual(
         &self,
         data: ndarray::ArrayView2<'_, f64>,
@@ -528,7 +516,13 @@ impl FittedModel {
         }
         let z_raw = crate::inference::ctn::latent_scores(self, data, col_map)
             .map_err(|reason| PredictInputError::InvalidInput { reason })?;
-        let design = prediction_design(self, data, col_map, self.training_headers.as_ref())?;
+        let (spec, label) = match self.predict_model_class() {
+            PredictModelClass::Survival => (&self.resolved_termspec, "resolved_termspec"),
+            _ => (&self.latent_conditioning_spec, "latent_conditioning_spec"),
+        };
+        let clipped = self.axis_clip_to_training_ranges(data, col_map);
+        let rows = clipped.as_ref().map_or(data, |rows| rows.view());
+        let design = surface_design(spec, label, rows, col_map, self.training_headers.as_ref())?;
         self.fitted_latent_score(&z_raw, &design.design, "latent conditional residual")
             .map(Some)
     }
@@ -549,15 +543,11 @@ impl FittedModel {
                 reason: format!("{context} requires the saved latent-z normalization"),
             }
         })?;
-        FittedLatentScoreMap {
-            normalization,
-            conditional: self.latent_z_conditional_calibration.as_ref(),
-            span: LatentConditioningSpan::PrimaryDesign,
-        }
-        .apply(z_raw, conditioning, context)
-        .map_err(|error| PredictInputError::InvalidInput {
-            reason: error.to_string(),
-        })
+        let conditional = self.latent_z_conditional_calibration.as_ref();
+        let span = conditional.map(|_| conditioning.to_dense());
+        let map = FittedLatentScoreMap { normalization, conditional };
+        map.apply(z_raw, span.as_ref().map(|span| span.view()), context)
+            .map_err(|error| PredictInputError::InvalidInput { reason: error.to_string() })
     }
 }
 

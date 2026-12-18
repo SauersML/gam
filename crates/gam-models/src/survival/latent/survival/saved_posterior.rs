@@ -8,6 +8,7 @@ use crate::survival::predict::{
     EntryExitBlock, FittedSurvivalBlocks, FittedSurvivalRows, LatentWindowRows,
     require_saved_survival_likelihood_mode,
 };
+use gam_custom_family::FittedJeffreysPrior;
 use ndarray::{Axis, concatenate};
 
 enum Family {
@@ -22,6 +23,7 @@ pub struct LatentSurvivalPosterior {
     time: EntryExitBlock,
     mean: DesignMatrix,
     mean_offset: Array1<f64>,
+    jeffreys: FittedJeffreysPrior,
     prior: SavedPrior,
 }
 
@@ -69,6 +71,7 @@ impl LatentSurvivalPosterior {
         let n = events.len();
         let dense = |design: &DesignMatrix| design.try_to_dense_arc("saved time transform");
         let [x_time_entry, x_time_exit] = [dense(&time.entry)?, dense(&time.exit)?];
+        let jeffreys_armed = fit.artifacts.jeffreys_arming_evidence.is_some();
         let kernels = Arc::new(KernelStore::new(n));
         let family = if binary {
             Family::Binary(LatentBinaryFamily {
@@ -85,7 +88,7 @@ impl LatentSurvivalPosterior {
                 time_derivative_guard_rows: None,
                 kernels,
                 baseline_theta_rows: None,
-                jeffreys_armed: false,
+                jeffreys_armed,
             })
         } else {
             let event_target = match &right {
@@ -118,10 +121,16 @@ impl LatentSurvivalPosterior {
                 time_derivative_guard_rows: None,
                 kernels,
                 baseline_theta_rows: None,
-                jeffreys_armed: false,
+                jeffreys_armed,
             })
         };
-        let posterior = Self { family, time, mean, mean_offset, prior: SavedPrior::of_fit(fit)? };
+        let mut blocks = vec![time.exit.clone(), mean.clone()];
+        if learned {
+            blocks.push(Array2::<f64>::ones((n, 1)).into());
+        }
+        let jeffreys = FittedJeffreysPrior::of_fit(fit, blocks)?;
+        let prior = SavedPrior::of_fit(fit)?;
+        let posterior = Self { family, time, mean, mean_offset, jeffreys, prior };
         // A sampler only learns that a point has no density. Why the fitted one has none is said
         // here.
         posterior
@@ -132,11 +141,15 @@ impl LatentSurvivalPosterior {
 
     /// The log density at `beta` up to a constant, with its gradient. `None` where there is none.
     pub fn log_density(&self, beta: &Array1<f64>, gradient: &mut Array1<f64>) -> Option<f64> {
-        let likelihood = self.log_likelihood(beta).ok()?;
+        let likelihood = self.log_likelihood(beta).ok()??;
         self.prior.log_posterior(beta, likelihood, gradient)
     }
 
-    fn log_likelihood(&self, beta: &Array1<f64>) -> Result<(f64, Array1<f64>), String> {
+    /// With the Jeffreys prior of a fit that armed it. `None` where that one has no density.
+    fn log_likelihood(
+        &self,
+        beta: &Array1<f64>,
+    ) -> Result<Option<(f64, Array1<f64>)>, String> {
         let (time, rest) = beta.view().split_at(Axis(0), self.time.exit.ncols());
         let (mean, log_sd) = rest.split_at(Axis(0), self.mean.ncols());
         let [entry, exit, exit_rate] = self.time.at(time);
@@ -155,9 +168,14 @@ impl LatentSurvivalPosterior {
             });
         }
         match &self.family {
-            Family::Survival(family) => family.log_likelihood_and_gradient(&states),
-            Family::Binary(family) => family.log_likelihood_and_gradient(&states),
+            Family::Survival(family) => {
+                self.jeffreys.add_to(family, &states, family.log_likelihood_and_gradient(&states)?)
+            }
+            Family::Binary(family) => {
+                self.jeffreys.add_to(family, &states, family.log_likelihood_and_gradient(&states)?)
+            }
         }
+        .map_err(|error| error.to_string())
     }
 }
 
@@ -173,19 +191,24 @@ mod tests {
 
     /// Rows that enter late, are censored, weigh differently and carry offsets, for each kind of
     /// latent fit: a given and a learned spread, events seen only within an interval, and a yes or
-    /// no at the end of a window.
+    /// no at the end of a window. In the last two the group `g` has no events, which arms their
+    /// Jeffreys prior.
     #[test]
     fn saved_latent_survival_posterior_has_the_slope_and_curvature_of_the_fit() {
         let given = FrailtyScale::Fixed { sigma: 0.5 };
         let learned = FrailtyScale::Learned { initial_sigma: 0.5 };
         let [follow_up, intervals] =
             ["Surv(entry, exit, event) ~ x", "SurvInterval(left, right, event) ~ x"];
+        let grouped = "Surv(entry, exit, event) ~ x + linear(g, double_penalty=false)";
         for (likelihood, formula, scale) in [
             ("latent", follow_up, given),
             ("latent", follow_up, learned),
             ("latent", intervals, given),
             ("latent-binary", follow_up, given),
+            ("latent", grouped, given),
+            ("latent-binary", grouped, given),
         ] {
+            let without_events = formula == grouped;
             let rows = (0..400).map(|i| {
                 let at = f64::from(i);
                 let uniform = |step: f64| (0.5 + step * at).fract();
@@ -202,15 +225,17 @@ mod tests {
                     _ => failure.min(window),
                 };
                 let entry = if i % 4 == 0 { 0.3 * exit } else { 0.0 };
-                let event = f64::from(u8::from(failure <= window));
+                let g = i >= 300;
+                let event = f64::from(u8::from(failure <= window && !(g && without_events)));
                 let left = exit.floor().max(0.25);
                 let right = left.floor() + 1.0;
-                [entry, exit, left, right, event, x, f64::from(1 + i % 2), offset]
+                let [g, weight] = [f64::from(u8::from(g)), f64::from(1 + i % 2)];
+                [entry, exit, left, right, event, x, weight, offset, g]
                     .map(|value| format!("{value:.17e}"))
                     .to_vec()
                     .into()
             });
-            let headers = ["entry", "exit", "left", "right", "event", "x", "w", "o"];
+            let headers = ["entry", "exit", "left", "right", "event", "x", "w", "o", "g"];
             let data = gam_data::encode_recordswith_inferred_schema(
                 headers.map(str::to_string).to_vec(),
                 rows.collect(),
@@ -247,6 +272,8 @@ mod tests {
             let posterior = LatentSurvivalPosterior::of_saved(&model, rows, events, column("w"))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let fit = model.unified().expect("a saved fit");
+            let armed = fit.artifacts.jeffreys_arming_evidence.is_some();
+            assert_eq!(armed, without_events, "{name}: the armed prior");
             assert_posterior_of_fit(&name, fit, |beta, gradient| {
                 posterior.log_density(beta, gradient)
             });

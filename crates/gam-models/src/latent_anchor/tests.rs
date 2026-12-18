@@ -475,19 +475,17 @@ fn residual_of_a_wrong_tail(alpha: f64, q: f64, error: f64, declared: f64) -> Lo
     let hazard = normal_pdf(alpha) / tail;
     LogTailResidual {
         value: tail.ln() + shift - log_target,
-        first: -hazard,
-        second: hazard * (alpha - hazard),
+        derivatives: log_derivatives([-hazard, hazard * alpha, hazard * (1.0 - alpha * alpha)]),
         rounding: declared + anchor_residual_rounding(log_target, 1),
     }
 }
 
 /// A tail that is a sum of integrals is right only to an error far above rounding, and its residual
 /// can jump over zero. A solve that knows the error accepts the jump; one that does not is refused.
-/// The error's square is above rounding, because a step of Halley's ends a solve whose squared
-/// residual is not.
+/// The error is so large that the last term of a step is above rounding, which ends a solve too.
 #[test]
 fn a_root_is_found_to_the_declared_error_of_its_tail_3216() {
-    let (q, error) = (5.0_f64, 1e-7_f64);
+    let (q, error) = (5.0_f64, 1e-3_f64);
     let solve = |declared: f64| {
         let residual = |alpha| Ok(residual_of_a_wrong_tail(alpha, q, error, declared));
         solve_log_tail_root(q + 3.0, true, residual, "wrong tail", String::new)
@@ -495,7 +493,7 @@ fn a_root_is_found_to_the_declared_error_of_its_tail_3216() {
     let refused = solve(0.0).expect_err("no float has a residual of zero");
     assert!(refused.contains("adjacent floats"), "{refused}");
     let declared = error.exp_m1();
-    let (root, _) = solve(declared).expect("the declared error covers the jump");
+    let root = solve(declared).expect("the declared error covers the jump").root;
     let hazard = normal_pdf(q) / normal_cdf(-q);
     assert!((root - q).abs() * hazard <= 2.0 * declared, "{root} against {q}");
 }
@@ -506,11 +504,11 @@ fn a_start_whose_tail_underflows_leads_to_the_root_3216() {
     let (q, seed) = (5.0_f64, 60.0_f64);
     let residual = |alpha: f64| residual_of_a_wrong_tail(alpha, q, 0.0, 0.0);
     assert_eq!(residual(seed).value, f64::NEG_INFINITY);
-    let (root, _) =
-        solve_log_tail_root(seed, true, |alpha| Ok(residual(alpha)), "far start", String::new)
-            .expect("root");
+    let root = solve_log_tail_root(seed, true, |alpha| Ok(residual(alpha)), "far start", String::new)
+        .expect("root")
+        .root;
     let at_root = residual(root);
-    let resolution = 4.0 * at_root.rounding.max(ANCHOR_LOG_RESIDUAL_TOL) / at_root.first.abs();
+    let resolution = 4.0 * at_root.rounding.max(ANCHOR_LOG_RESIDUAL_TOL) / at_root.derivatives[0].abs();
     assert!((root - q).abs() <= resolution, "{root} against {q}");
 }
 

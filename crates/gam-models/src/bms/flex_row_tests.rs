@@ -225,7 +225,7 @@ fn the_root_of_a_flexible_row_does_not_depend_on_its_seed_3333() {
         let sign = if q >= 0.0 { -1.0 } else { 1.0 };
         family
             .with_row_law(case.row, |law| {
-                let [_, by_a, _, _, summed] = index.log_tail(law, root, sign)?;
+                let [_, by_a, .., summed] = index.log_tail(law, root, sign)?;
                 let rounding = summed + anchor_residual_rounding(smaller_tail_log_target(q), 0);
                 let resolution = 4.0 * rounding / by_a.abs();
                 for shift in [-0.75, 0.75, 3.0] {
@@ -264,7 +264,7 @@ fn the_normal_tail_is_exact_on_both_sides_of_the_underflow_4504() {
         for sign in [1.0, -1.0] {
             for h in [-1.0_f64, -8.0, -20.0, -40.0, -60.0] {
                 let a = sign * h * s;
-                let [log_tail, by_a, by_aa, by_b, summed] =
+                let [log_tail, by_a, by_aa, _, by_b, summed] =
                     straight.at_slope(b).log_tail(law, a, sign).expect("tail");
                 let (exact, mills) = signed_probit_logcdf_and_mills_ratio(h);
                 let band = summed + anchor_residual_rounding(exact, 300);

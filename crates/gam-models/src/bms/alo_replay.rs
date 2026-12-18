@@ -7,7 +7,7 @@ use gam_linalg::matrix::DesignMatrix;
 use gam_solve::inference::alo::{AloRowGeometry, AloRowProgram};
 use gam_problem::InverseLink;
 use gam_problem::ParameterBlockState;
-use ndarray::{Array1, Array2};
+use ndarray::{Array1, Array2, ArrayView2};
 
 /// Replay of the fitted Bernoulli marginal-slope likelihood.
 pub struct BernoulliMarginalSlopeSavedAloReplay {
@@ -44,6 +44,9 @@ pub(crate) struct BernoulliMarginalSlopeSavedRows<'a> {
     pub residual_geometry: Option<&'a super::residual_repair::ResidualRepairGeometry>,
     pub residual_beta: Option<&'a Array1<f64>>,
     pub residual_features: Option<&'a Array2<f64>>,
+    /// The rows of the span the covariance of the residual repair block is conditioned on, if it
+    /// is.
+    pub conditioning: Option<ArrayView2<'a, f64>>,
 }
 
 fn validate_optional_flex_block(
@@ -187,6 +190,12 @@ pub(super) fn saved_family_at_fit(
                         .to_string(),
                 );
             }
+            if features.nrows() != n {
+                return Err(format!(
+                    "saved marginal-slope residual features have {} rows; the response has {n}",
+                    features.nrows()
+                ));
+            }
             if beta.len() != geometry.width() {
                 return Err(format!(
                     "saved marginal-slope residual beta has {} coefficients; the geometry names {}",
@@ -204,14 +213,11 @@ pub(super) fn saved_family_at_fit(
                     "saved marginal-slope residual beta[{coordinate}] must be finite, got {value}"
                 ));
             }
-            let a_block = input
-                .marginal_design
-                .try_to_dense_arc("saved marginal-slope residual repair conditioning span")?;
             Some(Arc::new(
                 super::residual_repair::ResidualBlockRuntime::from_geometry(
                     geometry.clone(),
                     features.clone(),
-                    a_block.view(),
+                    input.conditioning,
                 )?,
             ))
         }
@@ -433,6 +439,7 @@ mod tests {
                 residual_geometry: None,
                 residual_beta: None,
                 residual_features: None,
+                conditioning: None,
             })
             .expect("saved empirical-flex row must replay");
         assert_eq!(replay.score_warp_dimension, 1);

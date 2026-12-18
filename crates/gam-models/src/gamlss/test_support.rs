@@ -9,12 +9,12 @@ use super::channel_rows::ChannelRow;
 use super::dispersion_family::{DispersionFamilyKind, DispersionRow};
 use crate::custom_family::{CustomFamily, ParameterBlockSpec, ParameterBlockState};
 use gam_problem::custom_family::jeffreys_rotated_axis_rows;
-use ndarray::{Array1, Array2};
+use ndarray::{Array1, Array2, Axis};
 
 /// The derivatives of the Jeffreys information that `family` forms along every coefficient in one
 /// walk over its rows, against its derivatives along one direction at a time.
 pub(crate) fn assert_jeffreys_walks(
-    family: &impl CustomFamily,
+    family: &(impl CustomFamily + Sync),
     states: &[ParameterBlockState],
     specs: &[ParameterBlockSpec],
     u: &Array1<f64>,
@@ -48,6 +48,14 @@ pub(crate) fn assert_jeffreys_walks(
         .first_directional_rotated_all_axes(states, specs, basis.view())
         .expect("first derivative");
     close(&walk, &rotated(&first), "first derivative");
+
+    let weight = Array2::from_shape_fn((p, p), |(i, j)| (1.3 * (i + j) as f64).cos());
+    let slope = family
+        .joint_jeffreys_information_trace_slope_with_specs(states, specs, &weight)
+        .expect("slope of a trace")
+        .expect("the information moves");
+    let want: Array1<f64> = first.iter().map(|axis| (axis * &weight).sum()).collect();
+    close(&slope.insert_axis(Axis(1)), &want.insert_axis(Axis(1)), "slope of a trace");
 
     let second = [u.clone(), u.mapv(|entry| 0.4 - entry * entry)].map(|u| {
         let second = axes(&|axis| {

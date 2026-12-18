@@ -1033,6 +1033,30 @@ pub trait CustomFamily {
         Ok(Some(axes))
     }
 
+    /// The slope of `tr(W I_J(β))` in the coefficients for a symmetric `W`, with `I_J` that of
+    /// [`Self::joint_jeffreys_information_with_specs`].
+    ///
+    /// The default forms the derivative of an expected information along every coefficient. For an
+    /// observed one it is `None`: a third derivative of the likelihood is symmetric, so the caller
+    /// reads the slope off the derivatives along the few eigenvectors of `W`. A family that has it
+    /// from one pass over its rows overrides this.
+    fn joint_jeffreys_information_trace_slope_with_specs(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        weight: &Array2<f64>,
+    ) -> Result<Option<Array1<f64>>, String>
+    where
+        Self: Sync,
+    {
+        if self.joint_jeffreys_information_matches_observed_hessian() {
+            return Ok(None);
+        }
+        let axes = self
+            .joint_jeffreys_information_directional_derivative_all_axes_with_specs(block_states, specs)?;
+        Ok(axes.map(|axes| axes.iter().map(|axis| (axis * weight).sum()).collect()))
+    }
+
     /// The first information derivatives this family forms directly in a Jeffreys basis, if
     /// any (see [`JeffreysRotatedFirstDerivative`]). `None` means the Jeffreys term, its gate
     /// and floor motion, and its drift base reduce the dense axes of
