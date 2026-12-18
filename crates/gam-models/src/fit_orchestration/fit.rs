@@ -1313,7 +1313,8 @@ fn survival_transformation_edf(
     (f64, Vec<f64>, Vec<f64>, Vec<gam_solve::estimate::EdfRankBound>, Array2<f64>),
     String,
 > {
-    let h_dense = state.hessian.to_dense();
+    let mut h_dense = state.hessian.to_dense();
+    gam_linalg::matrix::symmetrize_in_place(&mut h_dense);
     let (edf_total, edf_by_block, penalty_block_trace, rank_bound) =
         survival_edf_from_dense_hessian(&h_dense, penalty_blocks)?;
     Ok((edf_total, edf_by_block, penalty_block_trace, rank_bound, h_dense))
@@ -2237,7 +2238,7 @@ fn survival_unified_fit_result(
     };
     let covariance_conditional = match constrained_posterior.as_ref() {
         Some(geometry) => geometry.covariance(&ambient_conditional)?,
-        None => ambient_conditional.clone(),
+        None => ambient_conditional,
     };
     // Standard errors derive from this matrix (#2955) under the one gate that
     // owns the negative-diagonal judgement (`gam_problem::se_from_covariance`),
@@ -2247,156 +2248,60 @@ fn survival_unified_fit_result(
     gam_problem::se_from_covariance(&covariance_conditional).map_err(|reason| {
         format!("survival transformation conditional standard errors are invalid: {reason}")
     })?;
-    let penalized_hessian = gam_problem::dispersion_cov::UnscaledPrecision::wrap(penalized_hessian);
+    let geometry = gam_solve::estimate::FitGeometry {
+        coefficient_gauge: gam_problem::gauge::Gauge::identity(&[beta.len()]),
+        penalized_hessian: gam_problem::dispersion_cov::UnscaledPrecision::wrap(penalized_hessian),
+        constrained_posterior,
+        working: None,
+    };
 
     // Strengths that are constants of the model and no estimates (`outer_iterations == 0` without a
     // certificate, as in a parametric Weibull fit) have no variance, so the corrected covariance is
     // `Vp = Vb` exactly. It is published, because predictions ask for the corrected one by default
-    // (#2627).
-    //
-    // Selected strengths give `Vp = Vb + C`, the correction averaged over every strength
-    // (`gam_solve::strength_average`), with `V_ρ` from the Hessian the certificate judged (#2912).
-    // A strength at its limit has no finite variance in `ρ` (#2337), but the data still allow it
-    // smaller values, and the average carries those. The first-order correction `A·V_ρ·A'`, `A =
-    // Vb·U`, stays beside it for the corrected degrees of freedom. Column `k` of `U` is `∂(S_λ
-    // β̂)/∂ρ_k = λ_k S_k β̂` over the range of block `k`. A refused interior keeps its typed
-    // absence: `Vb` in its place would under-report every interval. Where draws meet the baseline
-    // cone, the strengths of the baseline keep the first-order correction
-    // (`ConstrainedPosteriorGeometry::averaged_correction`).
+    // (#2627). A strength at its limit has no finite variance in `ρ` (#2337). A refusal keeps its
+    // typed absence: `Vb` in its place would under-report every interval.
     let lambda_is_fixed = outer_iterations == 0 && criterion_certificate.is_none();
-    let (smoothing_corrected, mut smoothing_correction_absence) = if lambda_is_fixed {
-        (None, None)
-    } else {
-        // `A = Vb·U` is the sensitivity of the UNTRUNCATED law's centre, so the
-        // correction is built from the ambient `Vb`, and the corrected law is
-        // truncated afterwards at its own `Vp`.
-        match (outer_hessian.as_ref(), criterion_certificate.as_ref()) {
-            (Some(outer_hessian), Some(certificate)) => {
-                let mut excluded: Vec<usize> = certificate.lambdas_railed.clone();
-                for rail in certificate.stationarity.rails() {
-                    if !excluded.contains(&rail.index) {
-                        excluded.push(rail.index);
-                    }
-                }
-                let mut u_mat = Array2::<f64>::zeros((beta.len(), lambdas.len()));
-                for (coordinate, block) in penalty_blocks.iter().enumerate() {
-                    let s_beta = block.matrix.dot(&beta.slice(s![block.range.clone()]));
-                    u_mat
-                        .slice_mut(s![block.range.clone(), coordinate])
-                        .scaled_add(lambdas[coordinate], &s_beta);
-                }
-                let no_gradient = Array1::<f64>::zeros(0);
-                let gradient = outer_gradient.as_ref().unwrap_or(&no_gradient);
-                let failed =
-                    |reason: String| format!("survival transformation smoothing correction: {reason}");
-                match gam_solve::estimate::invert_identified_rho_hessian(
-                    outer_hessian,
-                    0,
-                    gradient,
-                    None,
-                    &excluded,
-                    &[],
-                ) {
-                    Ok(inverted) => {
-                        let slopes = ambient_conditional.dot(&u_mat);
-                        let factor = slopes.dot(&inverted.root);
-                        let mut first_order = factor.dot(&factor.t());
-                        gam_linalg::matrix::symmetrize_in_place(&mut first_order);
-                        let inverse_root = {
-                            use gam_linalg::faer_ndarray::{FaerCholesky, inverse_of_upper};
-                            let factor = penalized_hessian
-                                .as_array()
-                                .cholesky(faer::Side::Lower)
-                                .map_err(|error| failed(error.to_string()))?;
-                            inverse_of_upper(&factor.lower_triangular().reversed_axes())
-                        };
-                        let average = |walls: Option<&gam_solve::strength_average::Walls>| {
-                            let penalties = survival_canonical_penalties(penalty_blocks, beta.len())?;
-                            gam_solve::strength_average::QuadraticFit {
-                                gram: &weighted_gram,
-                                response: &(weighted_gram.dot(&beta) - &likelihood.gradient),
-                                penalties: &penalties,
-                                strengths: &lambdas,
-                                noise: gam_solve::strength_average::NoiseVariance::Known(1.0),
-                            }
-                            .averaged_correction(
-                                &inverse_root,
-                                &inverted.inverse(),
-                                &slopes,
-                                walls,
-                            )
-                        };
-                        let averaged = match constrained_posterior.as_ref() {
-                            Some(law) => law.averaged_correction(&ambient_conditional, average),
-                            None => average(None),
-                        }
-                        .map_err(failed)?;
-                        use gam_solve::model_types::SmoothingCorrectionMethod;
-                        let corrected = match averaged {
-                            Some(averaged) => (averaged.matrix, (averaged.method, Some(first_order))),
-                            None => {
-                                let method = SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-                                    active_rank: inverted.root.ncols(),
-                                    rho_dimension: lambdas.len(),
-                                };
-                                (first_order, (method, None))
-                            }
-                        };
-                        (Some(corrected), None)
-                    }
-                    Err(refusal) => (
-                        None,
-                        Some(
-                            gam_solve::model_types::SmoothingCorrectionAbsence::InteriorRhoHessianRefused {
-                                refusal,
-                            },
-                        ),
-                    ),
-                }
-            }
-            (None, _) => {
-                log::debug!(
-                    "[smoothing-correction] branch=unavailable reason=outer-hessian-not-published \
-                     rho_dimension={}",
-                    lambdas.len(),
-                );
-                (
-                    None,
-                    Some(gam_solve::model_types::SmoothingCorrectionAbsence::OuterHessianUndeclared {
-                        reason: gam_solve::model_types::OuterHessianAbsence::NotPublished,
-                    }),
-                )
-            }
-            _ => (None, None),
+    let absence = gam_solve::model_types::SmoothingCorrectionAbsence::OuterHessianUndeclared {
+        reason: gam_solve::model_types::OuterHessianAbsence::NotPublished,
+    };
+    let corrected = match (outer_hessian.as_ref(), criterion_certificate.as_ref()) {
+        _ if lambda_is_fixed => None,
+        (None, _) => Some(Err(absence)),
+        (Some(_), None) => None,
+        (Some(hessian), Some(certificate)) => {
+            let mut excluded = certificate.lambdas_railed.clone();
+            excluded.extend(certificate.stationarity.rails().iter().map(|rail| rail.index));
+            let corrected = gam_custom_family::smoothing_corrected(
+                &geometry,
+                &covariance_conditional,
+                gam_custom_family::LikelihoodQuadratic {
+                    mode: beta.clone(),
+                    response: weighted_gram.dot(&beta) - &likelihood.gradient,
+                    gram: weighted_gram.clone(),
+                    criterion_gram: None,
+                },
+                &gam_custom_family::OuterOptimum {
+                    strengths: lambdas.clone(),
+                    penalties: survival_canonical_penalties(penalty_blocks, beta.len())?,
+                    searched: lambdas.len(),
+                    psi_scores: None,
+                    hessian,
+                    gradient: outer_gradient.as_ref().unwrap_or(&Array1::zeros(0)),
+                    excluded: &excluded,
+                },
+            )
+            .map_err(|error| format!("survival transformation smoothing correction: {error}"))?;
+            Some(corrected)
         }
     };
-    // A constrained posterior's corrected law is the Gaussian of covariance `Vb + C` and the
-    // same slope at the mode, truncated once.
+    let (corrected, smoothing_correction_absence) = match corrected.transpose() {
+        Ok(corrected) => (corrected, None),
+        Err(absence) => (None, Some(absence)),
+    };
     let covariance_corrected = if lambda_is_fixed {
         Some(covariance_conditional.clone())
     } else {
-        match (smoothing_corrected.as_ref(), constrained_posterior.as_ref()) {
-            (Some((correction, _)), Some(geometry)) => {
-                let truncated = geometry
-                    .slope_at_mode(penalized_hessian.as_array(), 1.0)
-                    .and_then(|slope| {
-                        geometry.smoothing_corrected(&ambient_conditional, correction, &slope)
-                    })
-                    .and_then(|(ambient, law)| law.covariance(&ambient));
-                match truncated {
-                    Ok(truncated) => Some(truncated),
-                    Err(detail) => {
-                        smoothing_correction_absence = Some(
-                            gam_solve::model_types::SmoothingCorrectionAbsence::ConstrainedTruncationRefused {
-                                detail,
-                            },
-                        );
-                        None
-                    }
-                }
-            }
-            (terms, _) => terms.map(|(correction, _)| &ambient_conditional + correction),
-        }
+        corrected.as_ref().map(|corrected| corrected.covariance.clone())
     };
     covariance_corrected
         .as_ref()
@@ -2405,8 +2310,10 @@ fn survival_unified_fit_result(
         .map_err(|reason| {
             format!("survival transformation corrected standard errors are invalid: {reason}")
         })?;
-    let (smoothing_correction, provenance) = smoothing_corrected.unzip();
-    let (smoothing_correction_method, smoothing_correction_first_order) = provenance.unzip();
+    let (smoothing_correction, smoothing_correction_method, smoothing_correction_first_order) =
+        corrected.map_or((None, None, None), |corrected| {
+            (Some(corrected.correction), Some(corrected.method), corrected.first_order)
+        });
 
     let inference = gam_solve::estimate::FitInference {
         edf_by_block: edf_by_block.clone(),
@@ -2415,9 +2322,9 @@ fn survival_unified_fit_result(
         edf_total,
         smoothing_correction_method,
         smoothing_correction,
-        smoothing_correction_first_order: smoothing_correction_first_order.flatten(),
+        smoothing_correction_first_order,
         smoothing_correction_absence,
-        penalized_hessian: penalized_hessian.clone(),
+        penalized_hessian: geometry.penalized_hessian.clone(),
         dispersion: gam_solve::estimate::Dispersion::UNIT,
         factorized_standard_errors: None,
         smoothing_correction_factorized: None,
@@ -2432,9 +2339,10 @@ fn survival_unified_fit_result(
     // reproduces its own statistics (gam#2921). The REML score, penalized
     // objective and penalty stay the certified criterion at the mode; the mode's
     // log-likelihood is kept on the geometry beside the mode.
-    let (published_beta, log_likelihood, deviance) = match constrained_posterior.as_ref() {
-        Some(geometry) => {
-            let mean = geometry.posterior_mean()?;
+    let posterior = geometry.constrained_posterior.as_ref();
+    let (published_beta, log_likelihood, deviance) = match posterior {
+        Some(posterior) => {
+            let mean = posterior.posterior_mean()?;
             let published = evaluate_at(&mean)?;
             gam_solve::estimate::ensure_finite_scalar(
                 "survival posterior-mean log_likelihood",
@@ -2483,12 +2391,7 @@ fn survival_unified_fit_result(
         covariance_corrected,
         inference: Some(inference),
         fitted_link: FittedLinkState::Standard(None),
-        geometry: Some(gam_solve::estimate::FitGeometry {
-            coefficient_gauge: gam_problem::gauge::Gauge::identity(&[beta.len()]),
-            penalized_hessian,
-            constrained_posterior,
-            working: None,
-        }),
+        geometry: Some(geometry),
         block_states: Vec::new(),
         pirls_status: summary.status,
         max_abs_eta: summary.max_abs_eta,

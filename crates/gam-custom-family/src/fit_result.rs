@@ -58,7 +58,7 @@ fn audit_converged_identifiability<F: CustomFamily + ?Sized>(
 pub(crate) struct CertifiedOuter<'a> {
     pub(crate) result: &'a gam_solve::rho_optimizer::CertifiedOuterResult,
     pub(crate) rho: &'a Array1<f64>,
-    /// See [`OuterOptimum::strength_of`].
+    /// See [`crate::covariance::strengths_with_penalties`].
     pub(crate) strength_of: &'a [Option<usize>],
     pub(crate) psi_dimension: usize,
     /// See [`OuterOptimum::psi_scores`]. `None` where the evaluation recorded none.
@@ -136,15 +136,16 @@ fn certified_smoothing_correction(
     let mut excluded = certificate.lambdas_railed.clone();
     excluded.extend(certificate.stationarity.rails().iter().map(|rail| rail.index));
     let no_gradient = Array1::<f64>::zeros(0);
+    let (strengths, penalties) =
+        crate::covariance::strengths_with_penalties(specs, &inner.penalties, strength_of, rho)?;
     smoothing_corrected(
         geometry,
         v_cond,
         likelihood,
         &OuterOptimum {
-            specs,
-            penalties: &inner.penalties,
-            strength_of,
-            rho,
+            strengths,
+            penalties,
+            searched: rho.len(),
             psi_scores: psi_scores.filter(|_| psi_dimension > 0),
             hessian: outer_hessian,
             gradient: result.final_gradient().unwrap_or(&no_gradient),
