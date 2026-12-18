@@ -266,9 +266,21 @@ pub use transformation_normal::{
     predict_transformation_normal,
 };
 
-/// The design of one saved surface of the model, the payload's field `label`, at new rows that are
-/// already clipped to the training ranges.
+/// The saved mean-term design at new rows, clipped to the training ranges.
 fn prediction_design(
+    model: &FittedModel,
+    data: ndarray::ArrayView2<'_, f64>,
+    col_map: &HashMap<String, usize>,
+    training_headers: Option<&Vec<String>>,
+) -> Result<TermCollectionPredictionDesign, PredictInputError> {
+    let clipped = model.axis_clip_to_training_ranges(data, col_map);
+    let rows = clipped.as_ref().map_or(data, |rows| rows.view());
+    surface_design(&model.resolved_termspec, "resolved_termspec", rows, col_map, training_headers)
+}
+
+/// The design of one saved surface of a model, the payload's field `label`, at new rows that are
+/// already clipped to the training ranges.
+fn surface_design(
     spec: &Option<TermCollectionSpec>,
     label: &str,
     rows: ndarray::ArrayView2<'_, f64>,
@@ -299,7 +311,7 @@ pub fn build_predict_input_for_model(
     let clipped = model.axis_clip_to_training_ranges(data, col_map);
     let design_input = clipped.as_ref().map_or(data, |arr| arr.view());
     let surface = |spec: &Option<TermCollectionSpec>, label: &str| {
-        prediction_design(spec, label, design_input, col_map, training_headers)
+        surface_design(spec, label, design_input, col_map, training_headers)
     };
     let design = surface(&model.resolved_termspec, "resolved_termspec")?;
     let n = data.nrows();
@@ -510,8 +522,7 @@ impl FittedModel {
         };
         let clipped = self.axis_clip_to_training_ranges(data, col_map);
         let rows = clipped.as_ref().map_or(data, |rows| rows.view());
-        let design =
-            prediction_design(spec, label, rows, col_map, self.training_headers.as_ref())?;
+        let design = surface_design(spec, label, rows, col_map, self.training_headers.as_ref())?;
         self.fitted_latent_score(&z_raw, &design.design, "latent conditional residual")
             .map(Some)
     }
