@@ -1,13 +1,10 @@
-//! Leaf error type for basis construction.
-//!
-//! `BasisError` lives in the neutral `gam-problem` crate (not `gam-terms`) so
-//! that downstream consumers — families, design assembly, the terms cluster —
-//! can resolve it without dragging in a `gam-terms` dependency cycle.
+//! Why a basis could not be built. It lives here, below `gam-terms`, so that families and design
+//! assembly can name it without a dependency cycle.
 
 use gam_linalg::faer_ndarray::FaerLinalgError;
 use thiserror::Error;
 
-/// A comprehensive error type for all operations within the basis module.
+/// A failure to build a basis, its derivatives or its constraints.
 #[derive(Error, Debug)]
 pub enum BasisError {
     #[error("Spline degree must be at least 1, but was {0}.")]
@@ -83,11 +80,9 @@ pub enum BasisError {
         cross_rank: usize,
         coeff_dim: usize,
         cross_frobenius: f64,
-        /// Pre-formatted constrained-Gram spectrum summary. The structural
-        /// early-return sites bail at the cross-rank check before the Gram is
-        /// ever eigendecomposed, so they report `not computed` rather than a
-        /// misleading NaN; only the spectral-rank-deficiency site fills in real
-        /// max/min eigenvalues and tolerance.
+        /// The spectrum of the constrained Gram matrix in words: largest and smallest eigenvalue
+        /// and tolerance, or `not computed` where the cross-rank check refuses before the
+        /// decomposition.
         gram_spectrum: String,
     },
 
@@ -120,10 +115,9 @@ pub enum BasisError {
     #[error("Invalid input: {0}")]
     InvalidInput(String),
 
-    /// A smooth term's block, placed in its collection's frozen gauge, is not
-    /// orthogonal to the collection's constraint block at the relative bar the
-    /// placement is held to. At a trial length scale where the term's block is
-    /// numerically inside the constraint span, the placement cannot resolve it.
+    /// A smooth term's block, placed in its collection's frozen gauge, is not orthogonal to the
+    /// collection's constraint block within the relative tolerance. It happens at a trial length
+    /// scale where the block lies numerically inside the constraint span.
     #[error(
         "smooth orthogonality residual too large for term '{term}': {residual:.3e} > {tolerance:.1e}"
     )]
@@ -146,10 +140,9 @@ pub enum BasisError {
         message: &'static str,
     },
 
-    /// A Duchon spline is not smooth enough for an operator a fit path applies
-    /// to its radial kernel: the kernel's spectral order `2(p+s)` must exceed
-    /// the covariate dimension by `margin` for that operator to be finite at
-    /// the origin.
+    /// A Duchon spline is not smooth enough for an operator that a fit applies to its radial
+    /// kernel. The operator is finite at the origin only when the spectral order `2(p+s)` exceeds
+    /// the covariate dimension by `margin`.
     #[error(
         "{}",
         duchon_smoothness_message(operator, *margin, *spectral_order, *dimension, *nullspace_order, *power, *minimum_power)
@@ -160,7 +153,7 @@ pub enum BasisError {
         operator: String,
         /// The required excess of `2(p+s)` over the dimension.
         margin: usize,
-        /// The realised spectral order `2(p+s)`.
+        /// `2(p+s)`.
         spectral_order: f64,
         dimension: usize,
         /// The Duchon nullspace order `p`.
@@ -171,16 +164,16 @@ pub enum BasisError {
         minimum_power: usize,
     },
 
-    /// A cold thin-plate basis cannot bend across the bulk of its rows: an
-    /// outlying span dominates the global r-power kernel, so every bending
-    /// direction that varies inside the covariate's middle half falls below the
-    /// double-precision rank floor and the smooth would be silently linear there.
+    /// A thin-plate basis cannot bend across the bulk of its rows: outlying rows stretch the span
+    /// and dominate the r-power kernel, so every bending direction that varies inside the
+    /// covariate's middle half falls below the double-precision rank floor. The smooth would
+    /// silently be linear there.
     #[error(
         "{}",
         thin_plate_bulk_message(term.as_deref(), *axis, *bulk_fraction, *resolvable_fraction, *retained, *available, spans)
     )]
     ThinPlateBulkUnresolvable {
-        /// The smooth's name, once the term builder attaches it.
+        /// The smooth's name, once the term builder adds it.
         term: Option<String>,
         /// The (standardized) axis whose middle half cannot be resolved.
         axis: usize,
@@ -193,8 +186,8 @@ pub enum BasisError {
         retained: usize,
         /// Bending directions the centres span.
         available: usize,
-        /// Each covariate's range and middle half in its original units, once
-        /// the term builder attaches them.
+        /// Each covariate's range and middle half in its original units, once the term builder adds
+        /// them.
         spans: Vec<CovariateSpan>,
     },
 
@@ -269,8 +262,7 @@ fn duchon_smoothness_message(
 }
 
 impl BasisError {
-    /// The typed Duchon smoothness refusal for `operator`, computing the
-    /// smallest admitting power from the same inequality that refused.
+    /// The Duchon refusal for `operator`, with the smallest power that would admit it.
     #[must_use]
     pub fn duchon_smoothness_insufficient(
         operator: impl Into<String>,
@@ -279,8 +271,7 @@ impl BasisError {
         nullspace_order: usize,
         power: f64,
     ) -> Self {
-        // `2(p+s) > dimension + margin` ⇔ `s > (dimension + margin)/2 − p`; the
-        // smallest integer power satisfying it is `⌊(dimension + margin)/2⌋ + 1 − p`.
+        // `2(p+s) > dimension + margin` ⇔ `s > (dimension + margin)/2 − p`.
         let minimum_power = ((dimension + margin) / 2 + 1).saturating_sub(nullspace_order);
         Self::DuchonSmoothnessInsufficient {
             operator: operator.into(),
@@ -293,9 +284,8 @@ impl BasisError {
         }
     }
 
-    /// The remediation a user can act on, when the failure has one. This is
-    /// the single source of the advice every front end prints beside the
-    /// error; it is keyed on the variant, never on the rendered text (#2470).
+    /// What the user can do about it, if anything. Every front end prints this beside the error; it
+    /// follows from the variant, never from the text (#2470).
     #[must_use]
     pub fn advice(&self) -> Option<String> {
         match self {

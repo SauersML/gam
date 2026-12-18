@@ -120,13 +120,12 @@ impl<'p> DelimitedFile<'p> {
         })
     }
 
-    /// Parse the data rows with `parse`, in parallel, and give the results to
-    /// `take` in file order, together with how many bytes of rows they cover.
+    /// Parse the data rows with `parse`, in parallel, and give the results to `take` in file
+    /// order, together with how many bytes of rows they cover.
     ///
-    /// `parse` returns how many rows it read. A piece does not know its
-    /// position in the file until every piece before it has been counted, so it
-    /// numbers its rows from 1; when it fails it is parsed again with its true
-    /// first row, and that error names the file's row.
+    /// `parse` returns how many rows it read. A piece does not know its place in the file before
+    /// the ones ahead are counted, so it numbers its rows from 1. If it fails it is parsed again
+    /// with its true first row, and that error names the file's row.
     fn scan<T: Send>(
         &self,
         parse: impl Fn(&Records<'_>) -> Result<(usize, T), DataError> + Sync,
@@ -229,12 +228,11 @@ impl<R: Read> BlockReader<R> {
     }
 }
 
-/// Record ends in `bytes`, which start at a record: the first one at least
-/// `piece` bytes past the previous one, each time, and the last one there is.
+/// Record ends in `bytes`, which start at a record: each time the first one at least `piece` bytes
+/// past the previous one, and the last one there is.
 ///
-/// A record ends at a newline outside quotes. The quoting rule is the one the
-/// record parser applies: a quote opens a field only as its first character,
-/// and a doubled quote inside a quoted field is a quote.
+/// A record ends at a newline outside quotes, by the record parser's rule: a quote opens a field
+/// only as its first character, and a doubled quote inside a quoted field is a quote.
 fn record_ends(bytes: &[u8], delimiter: u8, piece: usize) -> Vec<usize> {
     let mut ends = Vec::new();
     if !bytes.contains(&b'"') {

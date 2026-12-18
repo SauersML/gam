@@ -1,23 +1,22 @@
 //! Posterior moments of a mean whose linear predictor is confined to a half-line.
 //!
-//! `1/η` and `η^{-1/2}` are means for `η > 0` only, and `e^η` is a probability for
-//! `η < 0` only. A normal posterior `N(m, s²)` crosses that boundary: `1/η` then has
-//! no mean, and `E[e^η]` can exceed one. The law used here stays inside:
+//! `1/η` and `η^{-1/2}` are means for `η > 0` only, and `e^η` is a probability for `η < 0` only. A
+//! normal posterior `N(m, s²)` crosses that boundary: `1/η` then has no mean, and `E[e^η]` can
+//! exceed one. The law used here stays inside:
 //!
 //! ```text
 //! p(x) = [φ_s(x − m) − φ_s(x + m)] / erf(m/(√2 s)),   x > 0, m > 0,
 //! ```
 //!
-//! with `x` the distance of `η` from the boundary. It is the law at time `s²` of a
-//! Brownian motion that starts at `m`, is killed at zero, and survived. It is the
-//! normal density times `1 − e^{−2mx/s²}`, normalised, so it differs from the normal by
-//! terms of order `e^{−m²/2s²}` and every moment keeps the normal's expansion in `s/m`.
-//! At `s = 0` each moment is the plug-in.
+//! with `x` the distance of `η` from the boundary. It is the law at time `s²` of a Brownian motion
+//! that starts at `m`, is killed at zero, and survived. It is the normal density times
+//! `1 − e^{−2mx/s²}`, normalised, so it differs from the normal by terms of order `e^{−m²/2s²}` and
+//! every moment keeps the normal's expansion in `s/m`. At `s = 0` each moment is the plug-in.
 //!
-//! The density falls to zero at the boundary, as a likelihood does that rules the
-//! boundary out: the gamma's at `η = 0`, and the binomial's at `μ = 1` once a trial has
-//! failed. The likelihood of an inverse Gaussian, and of trials that all succeeded, stays
-//! positive there, and the law puts too little mass beside the boundary.
+//! The density falls to zero at the boundary, as a likelihood does that rules the boundary out: the
+//! gamma's at `η = 0`, and the binomial's at `μ = 1` once a trial has failed. The likelihood of an
+//! inverse Gaussian, and of trials that all succeeded, stays positive there, and the law puts too
+//! little mass beside the boundary.
 //!
 //! Every routine requires `m > 0` and `s ≥ 0`.
 
@@ -68,11 +67,10 @@ fn per_mass(n: [f64; 4], m: f64, s: f64) -> [f64; 4] {
 
 /// The variance of `1/x`.
 ///
-/// `E[1/x²]` diverges at the boundary for every `s > 0`, however little mass is there.
-/// The value is the moment expansion of a posterior clear of the boundary, continued by
-/// the finite part of the integral. All terms of that expansion are positive, so it
-/// exceeds its first, `s²/m⁴`. Where the continuation no longer does (`m/s` below about
-/// 2.7) the posterior reaches the pole, and the variance is `+∞`.
+/// `E[1/x²]` diverges at the boundary for every `s > 0`. The value is the moment expansion of a
+/// posterior clear of the boundary, continued by the finite part of the integral. All terms of that
+/// expansion are positive, so it exceeds its first, `s²/m⁴`. Where the continuation does not (`m/s`
+/// below about 2.7) the posterior reaches the pole, and the variance is `+∞`.
 pub fn inverse_variance(m: f64, s: f64) -> f64 {
     if m >= CLEAR_OF_BOUNDARY * s {
         return expanded_variance(1.0, m, s);

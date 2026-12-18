@@ -1,35 +1,23 @@
-//! The penalty coordinate shared by the criterion and solver layers.
+//! One smoothing penalty `λ_k S_k` as its root `R_k`, with `S_k = R_kᵀ R_k`, for the criterion and
+//! the solver.
 
 use gam_linalg::dense;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayViewMut1};
 
-/// `R ↦ R Π` for a block-local root, with `Π = I − N Nᵀ` the projector that
-/// removes the declared-null directions `N` (orthonormal, `total_dim × m`).
+/// `R Π` for a block-local root `R`, where `Π = I − N Nᵀ` removes the declared-null directions `N`
+/// (orthonormal, `total_dim × m`).
 ///
-/// This is the ONE implementation of the null-split projection on a penalty
-/// root (#2454). Both penalty carriers that can hold a root — the solver's
-/// [`PenaltyCoordinate`] and the term layer's `CanonicalPenalty` — project
-/// through it, so the criterion's penalty, its ρ-derivatives, and its
-/// `log|S|₊` cannot end up on three slightly different projections of the same
-/// subspace.
+/// The solver's [`PenaltyCoordinate`] and the term layer's `CanonicalPenalty` both project through
+/// this, so the penalty, its ρ-derivatives and its `log|S|₊` see one projection (#2454).
 ///
-/// The root is block-local, so `R Π = R − (R N_b) Nᵀ` with `N_b` the rows of
-/// `N` inside `[start, end)`: only the `rank × m` coefficient matrix `R N_b`
-/// is ever formed, and a zero-filled full-width copy of the root exists only
-/// when the projection genuinely leaves the block. When `R N_b` is exactly
-/// zero — every null direction supported outside the block, the ordinary case
-/// for a random-effect factor beside unpenalized fixed columns — `R Π = R`
-/// and nothing is allocated.
+/// `R Π = R − (R N_b) Nᵀ` with `N_b` the rows of `N` in `[start, end)`, so only the `rank × m`
+/// matrix `R N_b` is formed. When it is exactly zero, `R Π = R`; that is the ordinary case for a
+/// random-effect factor beside unpenalized fixed columns. When `N` is itself block-local (the
+/// non-overlapping reparameterization, whose balanced penalty sum is block-diagonal), the result
+/// stays in the block and its caller keeps the block-local fast paths.
 ///
-/// Block locality survives whenever the null basis is itself block-local —
-/// which is the case for the non-overlapping reparameterization, whose
-/// balanced penalty sum is block-diagonal and whose eigenvectors therefore
-/// are too. The caller keeps its block chart (and every block-local trace
-/// fast path) instead of widening to a dense `p`-column root for nothing.
-///
-/// "Stayed inside the block" is decided against the projected root's OWN
-/// magnitude: an out-of-block entry at `‖R Π‖_max · ε · total_dim` is the
-/// projection's rounding, not support.
+/// An out-of-block entry up to `‖R Π‖_max · ε · total_dim` is the projection's rounding, not
+/// support.
 pub fn project_block_root_out_of_null_directions(
     root: ArrayView2<'_, f64>,
     start: usize,
@@ -50,8 +38,7 @@ pub fn project_block_root_out_of_null_directions(
     let mut moved = max_abs(block_correction.iter());
     let mut root_scale = max_abs(block.iter());
 
-    // `−(R N_b) Nᵀ` on the columns outside the block, in the order
-    // `[0, start) ++ [end, total_dim)`.
+    // `−(R N_b) Nᵀ` on the columns `[0, start) ++ [end, total_dim)`.
     let outside_null = ndarray::concatenate(
         ndarray::Axis(0),
         &[
@@ -88,17 +75,14 @@ fn max_abs<'a>(values: impl Iterator<Item = &'a f64>) -> f64 {
     values.fold(0.0_f64, |acc, value| acc.max(value.abs()))
 }
 
-/// `R Π` for a block-local root `R`, from
-/// [`project_block_root_out_of_null_directions`].
+/// The result of [`project_block_root_out_of_null_directions`].
 #[derive(Clone, Debug)]
 pub enum ProjectedBlockRoot {
     /// `R N = 0` exactly, so `R Π = R`.
     Unchanged,
-    /// `R Π` is supported inside `[start, end)`; `block` is its
-    /// `rank × (end − start)` restriction.
+    /// `R Π` stays inside `[start, end)`; `block` is that part, `rank × (end − start)`.
     BlockLocal { block: Array2<f64>, moved: f64 },
-    /// `R Π` leaves the block (or the block spans every column); `root` is the
-    /// full `rank × total_dim` projection.
+    /// `R Π` leaves the block, or the block spans every column; `root` is `rank × total_dim`.
     FullWidth { root: Array2<f64>, moved: f64 },
 }
 
@@ -112,15 +96,11 @@ impl ProjectedBlockRoot {
     }
 }
 
-/// The diagonal of `RᵀR` when that Gram is diagonal by structure: every row
-/// of the penalty root `R` (rank × width) carries at most one nonzero.
+/// The diagonal of `RᵀR` when every row of `R` (rank × width) has at most one nonzero; else `None`.
 ///
-/// Rows with disjoint supports make every off-diagonal product `R_rj R_rk`
-/// (j ≠ k) exactly zero, so the Gram is `diag(Σ_r R_rj²)`. A random-effect
-/// factor's ridge root has this form, and at thousands of levels the dense
-/// product is an `O(width³)` step whose result is zero off its diagonal. The
-/// structural test reads each entry once, the same scan the diagonal sum
-/// needs; `None` means some row couples two columns.
+/// Such rows make every product `R_rj R_rk` with `j ≠ k` exactly zero, so the Gram is
+/// `diag(Σ_r R_rj²)`. The ridge root of a random-effect factor has this form, and at thousands of
+/// levels the dense `O(width³)` product would only add zeros.
 pub fn penalty_root_gram_diagonal(root: ArrayView2<'_, f64>) -> Option<Array1<f64>> {
     let mut diagonal = Array1::<f64>::zeros(root.ncols());
     for row in root.outer_iter() {
@@ -141,8 +121,8 @@ pub fn penalty_root_gram_diagonal(root: ArrayView2<'_, f64>) -> Option<Array1<f6
     Some(diagonal)
 }
 
-/// `RᵀR` for a penalty root `R`, formed in `O(rank · width)` when
-/// [`penalty_root_gram_diagonal`] finds it diagonal and densely otherwise.
+/// `RᵀR`, in `O(rank · width)` when [`penalty_root_gram_diagonal`] applies and by a dense product
+/// otherwise.
 pub fn penalty_root_gram(root: ArrayView2<'_, f64>) -> Array2<f64> {
     match penalty_root_gram_diagonal(root) {
         Some(diagonal) => Array2::from_diag(&diagonal),
@@ -150,15 +130,11 @@ pub fn penalty_root_gram(root: ArrayView2<'_, f64>) -> Array2<f64> {
     }
 }
 
-/// A rho-coordinate always contributes
+/// The root `R_k` (rank × columns) of the penalty that one ρ-coordinate scales: `A_k = λ_k S_k`,
+/// `S_k = R_kᵀ R_k`, `λ_k = exp(ρ_k)`.
 ///
-///   A_k = λ_k S_k,
-///   S_k = R_k^T R_k.
-///
-/// For single-block/small problems it is fine to store the full-root `R_k`
-/// in the joint basis. For exact-joint multi-block paths that scaling is
-/// wasteful: the root is naturally block-local. This enum lets the unified
-/// evaluator consume both forms through one interface.
+/// `DenseRoot` spans all joint coefficients. `BlockRoot` acts on the columns `[start, end)` of
+/// `total_dim`, so many blocks do not each carry a full-width root.
 #[derive(Clone, Debug)]
 pub enum PenaltyCoordinate {
     DenseRoot(Array2<f64>),
@@ -211,11 +187,10 @@ impl PenaltyCoordinate {
         matches!(self, Self::BlockRoot { .. })
     }
 
-    /// Borrow the canonical penalty root in its native block chart.
+    /// The root in its own block and the block's column range.
     ///
-    /// The root rows are the authoritative structural range coordinates: their
-    /// count is `rank()` and must not be rediscovered by eigendecomposing the
-    /// squared Gram `RᵀR`, which can promote roundoff in a structural zero.
+    /// The number of rows is the penalty's rank. Do not find the rank again by an
+    /// eigendecomposition of `RᵀR`: that can promote rounding in a structural zero.
     pub fn block_local_root(&self) -> Option<(&Array2<f64>, usize, usize)> {
         match self {
             Self::DenseRoot(root) => Some((root, 0, root.ncols())),
@@ -225,41 +200,22 @@ impl PenaltyCoordinate {
         }
     }
 
-    /// Remove this coordinate's support along the declared-null directions
-    /// `N` (orthonormal, shape `p × m`), returning the coordinate for
-    /// `Π S_k Π` with `Π = I − N Nᵀ`.
+    /// The coordinate of `Π S_k Π`, with root `R_k Π` and `Π = I − N Nᵀ`, for the declared-null
+    /// directions `N` (orthonormal, `p × m`). It is block-local when
+    /// [`project_block_root_out_of_null_directions`] finds it so, and dense when a null direction
+    /// straddles blocks.
     ///
-    /// # Why a penalty coordinate must know about the null split (#2454)
+    /// # Why the null split must be applied here (#2454)
     ///
-    /// The penalty reparameterization splits the coefficient space into a
-    /// **λ-invariant penalized subspace** and its complement, and rebuilds the
-    /// penalty the criterion actually applies as `S̃(λ) = E(λ)ᵀE(λ)` on the
-    /// penalized subspace ALONE — so that `H`, `log|S|₊`, the inner solve and
-    /// the criterion value all share one rank structure. A per-block `S_k`
-    /// whose own root rank exceeds the split's penalized rank therefore
-    /// describes a penalty that is NOT the one being optimized: it charges
-    /// energy in directions `S̃` does not penalize. Because `β̂` is free in
-    /// exactly those directions it accumulates `O(1)` coefficient energy there,
-    /// and `∂/∂ρ_k` multiplies that phantom energy by `λ_k` — an additive
-    /// `c·λ` contamination of the outer gradient that is invisible at `‖ρ‖ ≤ 1`
-    /// and flips the gradient's sign a dozen e-folds up.
+    /// The penalty reparameterization splits the coefficients into a λ-invariant penalized subspace
+    /// and its complement, and the criterion applies `S̃(λ) = E(λ)ᵀE(λ)` on the penalized subspace
+    /// alone. A raw `S_k` of larger rank charges energy in directions that `S̃` leaves free. `β̂`
+    /// has `O(1)` size there, and `∂/∂ρ_k` multiplies that energy by `λ_k`: an error `c·λ` in the
+    /// outer gradient that is invisible at `‖ρ‖ ≤ 1` and flips its sign a dozen e-folds up.
     ///
-    /// Projecting restores the identity the outer derivatives are built on:
-    /// `Σ_k λ_k (Π S_k Π) = Π (Σ_k λ_k S_k) Π = S̃(λ)` and, because `Π` is
-    /// λ-invariant by construction, `∂S̃/∂ρ_k = λ_k · Π S_k Π` exactly. One
-    /// penalty object then serves the value, the quadratic, the per-block
-    /// scores, the `tr(H⁻¹ Ḣ_k)` drift and the outer Hessian.
-    ///
-    /// # Structure
-    ///
-    /// `Π` is applied on both sides, i.e. the root becomes `R_k Π`. Block
-    /// locality is preserved whenever the null basis is block-local (the
-    /// non-overlapping reparameterization path, where the balanced penalty sum
-    /// is block-diagonal and its eigenvectors therefore are too); when a null
-    /// direction straddles blocks the projected root genuinely is not
-    /// block-local and a dense coordinate is returned.
-    ///
-    /// Returns `self` unchanged when `N` has no columns.
+    /// With the projection, `Σ_k λ_k (Π S_k Π) = Π (Σ_k λ_k S_k) Π = S̃(λ)`, and because `Π` does
+    /// not depend on λ, `∂S̃/∂ρ_k = λ_k · Π S_k Π`. The value, the per-block scores, the
+    /// `tr(H⁻¹ Ḣ_k)` drift and the outer Hessian then all describe the penalty that is optimized.
     pub fn project_out_null_directions(&self, null_basis: ArrayView2<'_, f64>) -> Self {
         if null_basis.ncols() == 0 {
             return self.clone();
@@ -277,8 +233,6 @@ impl PenaltyCoordinate {
             Some(parts) => parts,
             None => return self.clone(),
         };
-        // `R Π = R − (R N) Nᵀ`, through the shared primitive so this coordinate
-        // and the term layer's `CanonicalPenalty` project identically.
         match project_block_root_out_of_null_directions(
             root.view(),
             start,
@@ -390,9 +344,7 @@ impl PenaltyCoordinate {
         }
     }
 
-    /// Returns the block-local scaled penalty matrix (p_block × p_block) along
-    /// with the embedding range, WITHOUT materializing into total_dim × total_dim.
-    /// For DenseRoot (full-rank, no block structure), returns (matrix, 0, p).
+    /// `scale · S_k` on its own block, and the block's column range (`0..p` for a dense root).
     pub fn scaled_block_local(&self, scale: f64) -> (Array2<f64>, usize, usize) {
         match self {
             Self::DenseRoot(root) => {
@@ -411,22 +363,18 @@ impl PenaltyCoordinate {
         }
     }
 
-    /// Whether this coordinate has block structure (not full-rank dense).
+    /// Whether the root is stored on a block of columns.
     pub fn is_block_local(&self) -> bool {
         matches!(self, Self::BlockRoot { .. })
     }
 
-    /// The block-local scaled penalty ROOT `√scale · R_k` (rank × p_block) with
-    /// its embedding range, so `scale · S_k = rootᵀroot` on that block.
+    /// The scaled root `√scale · R_k` on its own block, and the block's column range, so that
+    /// `scale · S_k = rootᵀ root` there. `None` when `scale` is negative or not finite.
     ///
-    /// This is what [`Self::scaled_block_local`] squares before handing the
-    /// result to a consumer, and the squaring is not free: `S_k` is a sum of
-    /// squares, so contracting it against a metric scaled by `σ(H)^{-1}` (or
-    /// `σ(S_λ)^{-1}`) carries `R_k`'s roundoff LINEARLY and divides it by the
-    /// smallest eigenvalue, giving `O(ε·κ)` on traces the theory bounds by
-    /// `rank(S_k)`. A consumer that keeps the root and forms a Gram instead
-    /// squares that residual (#2644). Every variant returns `Some` for a finite,
-    /// non-negative `scale`.
+    /// Prefer it to [`Self::scaled_block_local`] for traces against `H⁻¹` or `S_λ⁻¹`. A squared
+    /// `S_k` carries the root's rounding linearly, and the inverse divides it by the smallest
+    /// eigenvalue: an error `O(ε·κ)` on a trace that is at most `rank(S_k)`. A Gram formed from the
+    /// root squares that residual instead (#2644).
     pub fn scaled_block_root(&self, scale: f64) -> Option<(Array2<f64>, usize, usize)> {
         if !(scale.is_finite() && scale >= 0.0) {
             return None;
@@ -440,8 +388,7 @@ impl PenaltyCoordinate {
         }
     }
 
-    /// Apply λ_k S_k to a vector v without materializing the full matrix.
-    /// For BlockRoot: extracts v[start..end], multiplies by local S_k, embeds result.
+    /// `scale · S_k v`, formed through the root.
     pub fn scaled_matvec(&self, v: &Array1<f64>, scale: f64) -> Array1<f64> {
         match self {
             Self::DenseRoot(root) => {
@@ -465,62 +412,36 @@ impl PenaltyCoordinate {
         }
     }
 
-    /// A stable, formula-order-independent signature of this penalty
-    /// coordinate's STRUCTURAL CONTENT.
+    /// A signature of the penalty itself, whatever its place in the joint coefficient vector.
     ///
-    /// Two penalty coordinates that represent the same smoothing structure —
-    /// the same wiggliness root, the same null-space ridge, the same tensor
-    /// margin — produce the same key regardless of which block of the joint
-    /// coefficient vector they happen to occupy or which order the user typed
-    /// the terms in. It is derived ENTIRELY from rotation/placement-invariant
-    /// content (rank, block width, the spectrum of the block-local penalty
-    /// `Sₖ = RₖᵀRₖ`), and NEVER from a coordinate's position (`start`) in the
-    /// joint layout. Swapping `s(x)+s(z)` ↔ `s(z)+s(x)` or
-    /// `te(x,z)` ↔ `te(z,x)` permutes the coordinates but leaves each
-    /// coordinate's key fixed.
-    ///
-    /// This is the key the outer REML driver sorts on to present an identical
-    /// canonical coordinate layout to the smoothing-parameter optimizer
-    /// regardless of term/margin order, so the flat double-penalty REML valley
-    /// is resolved order-invariantly (#1538/#1539). Values are quantized to a
-    /// coarse relative grid so that floating-point round-off in the roots does
-    /// not split an otherwise-identical key.
+    /// It is a hash of the rank, the block width and three invariants of the spectrum of
+    /// `S_k = R_kᵀ R_k`; the position `start` does not enter. Writing `s(z) + s(x)` for
+    /// `s(x) + s(z)`, or `te(z, x)` for `te(x, z)`, permutes the coordinates but leaves each key as
+    /// it is. The outer REML driver sorts on it, so the optimizer sees one coordinate order and a
+    /// flat double-penalty valley resolves the same way for every term order (#1538, #1539).
     pub fn canonical_structural_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
 
-        // Quantize a magnitude to a coarse log-relative grid so tiny numeric
-        // differences in equivalent roots collapse to the same bucket, while
-        // genuinely different roughness scales stay distinct.
+        // Round `ln|v|` to 6 decimals (about 1e-6 relative), so rounding in equivalent roots rarely
+        // separates their keys.
         let quant = |v: f64| -> i64 {
-            // Only an exact zero has no logarithm to quantise; any nonzero
-            // value, however small, is a distinct coordinate.
+            // Zero has no logarithm; every other value is quantised, however small.
             if !v.is_finite() || v == 0.0 {
                 return 0;
             }
-            // ~1e-6 relative resolution: round log|v| to 6 decimals and keep sign.
             let q = (v.abs().ln() * 1.0e6).round() as i64;
             if v < 0.0 { -q } else { q }
         };
 
         match self {
             Self::DenseRoot(root) | Self::BlockRoot { root, .. } => {
-                // Tag the rooted family uniformly: placement (start/end/total)
-                // is deliberately excluded so a block that moves between term
-                // orders keeps its key. The spectrum of Sₖ = RₖᵀRₖ is the
-                // rotation-invariant fingerprint of the penalty.
                 0u8.hash(&mut hasher);
                 root.nrows().hash(&mut hasher); // rank
                 root.ncols().hash(&mut hasher); // block width
-                // Orthogonal-invariants of the symmetric Sₖ = RₖᵀRₖ: the power
-                // sums Σλ (trace), Σλ² (= ‖Sₖ‖²_F), Σλ³ (tr(Sₖ³)). Each is a
-                // symmetric function of Sₖ's eigenvalues, so they are unchanged
-                // by any orthonormal change of basis of the block coordinates
-                // (hence by which joint block the penalty occupies) and by the
-                // order of the terms. Together with rank and width they form a
-                // strong placement-independent fingerprint without an
-                // eigendecomposition.
-                // A structurally diagonal Sₖ has its diagonal as spectrum.
+                // The power sums Σλ, Σλ² (= ‖S_k‖²_F) and Σλ³ of the eigenvalues of S_k are
+                // unchanged by an orthonormal change of basis and need no eigendecomposition. A
+                // diagonal S_k has its diagonal as spectrum.
                 let (trace1, frob_sq, trace3) = match penalty_root_gram_diagonal(root.view()) {
                     Some(d) => (
                         d.sum(),
@@ -538,8 +459,6 @@ impl PenaltyCoordinate {
                     }
                 };
                 let mut invariants = [quant(trace1), quant(frob_sq), quant(trace3)];
-                // Power sums are already order-agnostic; sorting is a harmless
-                // guard against any future addition of non-symmetric summaries.
                 invariants.sort_unstable();
                 invariants.hash(&mut hasher);
             }
