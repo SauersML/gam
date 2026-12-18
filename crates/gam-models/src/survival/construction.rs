@@ -3268,7 +3268,7 @@ impl LatentSurvivalFrozenOffsetChart {
             fixed_derivative_offset_exit: prepared_derivative_offset_exit.clone(),
             fixed_offset_right: prepared_offset_right.clone(),
         };
-        let seed = chart.baseline_geometry(&initial_theta)?;
+        let seed = chart.baseline_geometry(initial_config, &initial_theta)?;
         chart.fixed_offset_entry -= &seed.offset_entry;
         chart.fixed_offset_exit -= &seed.offset_exit;
         chart.fixed_derivative_offset_exit -= &seed.derivative_offset_exit;
@@ -3290,7 +3290,8 @@ impl LatentSurvivalFrozenOffsetChart {
         &self,
         theta: &Array1<f64>,
     ) -> Result<LatentSurvivalOffsetGeometry, String> {
-        let mut geometry = self.baseline_geometry(theta)?;
+        let config = survival_baseline_config_from_theta(self.target, theta)?;
+        let mut geometry = self.baseline_geometry(&config, theta)?;
         geometry.offset_entry += &self.fixed_offset_entry;
         geometry.offset_exit += &self.fixed_offset_exit;
         geometry.derivative_offset_exit += &self.fixed_derivative_offset_exit;
@@ -3298,7 +3299,7 @@ impl LatentSurvivalFrozenOffsetChart {
         Ok(geometry)
     }
 
-    /// The parametric baseline alone at `theta`: `(η, ∂η/∂t)` from
+    /// The parametric baseline `config` alone, whose coordinates are `theta`: `(η, ∂η/∂t)` from
     /// `evaluate_survival_baseline` and the chart partials from
     /// `baseline_offset_theta_partials`, per row and channel.
     ///
@@ -3307,10 +3308,10 @@ impl LatentSurvivalFrozenOffsetChart {
     /// Makeham background as unloaded components linear in `m`.
     fn baseline_geometry(
         &self,
+        config: &SurvivalBaselineConfig,
         theta: &Array1<f64>,
     ) -> Result<LatentSurvivalOffsetGeometry, String> {
         type Channel = ((f64, f64), Vec<(f64, f64)>);
-        let config = survival_baseline_config_from_theta(self.target, theta)?;
         let dim = theta.len();
         let n = self.age_exit.len();
         let (loaded_config, makeham) = match self.loading {
