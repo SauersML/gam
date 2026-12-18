@@ -5,7 +5,7 @@ use super::*;
 
 use gam::terms::inference::automatic_formula::formula_has_automatic_term;
 use gam::terms::inference::formula_dsl::formula_with_response;
-use gam_predict::response_geometry::{
+use gam_inference::predict::response_geometry::{
     ResponseGeometryModel, ResponseGeometryRequest, fit_response_geometry,
 };
 use gam_problem::saved_model::write_saved_model;

@@ -52,7 +52,7 @@ PRELUDE = r"""tests() {
 """
 
 
-USUAL = """for target in "gam-terms --lib" "gam-solve --lib" "gam-models --lib" "gam-predict --lib" "gam --test suite"
+USUAL = """for target in "gam-terms --lib" "gam-solve --lib" "gam-models --lib" "gam-inference --lib" "gam --test suite"
 do cargo test --locked --no-run -p $target; done"""
 if TIMED: USUAL = USUAL.replace("--no-run", "--no-run --profile release-dev")
 

@@ -3,7 +3,7 @@
 //!
 //! `gamfit`'s `Model.summary()` serializes [`saved_model_summary`]. Both report
 //! front doors render [`saved_model_report_input`] with the diagnostics that
-//! `gam_predict::model_report` adds for the rows they are given.
+//! `gam_inference::predict::model_report` adds for the rows they are given.
 
 use crate::inference::coefficient_layout::coefficient_names;
 use crate::inference::model::{

@@ -1,8 +1,8 @@
 use super::*;
 use gam::ErrorCategory;
 use gam::event_history::EventHistoryError;
-use gam_predict::conformal_routes::FullConformalError;
-use gam_predict::response_geometry::ResponseGeometryError;
+use gam_inference::predict::conformal_routes::FullConformalError;
+use gam_inference::predict::response_geometry::ResponseGeometryError;
 
 pub(crate) type CliResult<T> = Result<T, CliError>;
 

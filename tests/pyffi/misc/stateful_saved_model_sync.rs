@@ -1,7 +1,7 @@
 use gam::families::survival::location_scale::ResidualDistribution;
 use gam::families::survival::lognormal_kernel::FrailtySpec;
 // `predictor()` is provided by the predict extension trait,
-// which moved into `gam-predict` when the prediction engine was peeled out.
+// which moved into `gam_inference::predict` when the prediction engine was peeled out.
 use gam::inference::model::{
     FittedEstimator, FittedFamily, FittedModel, FittedModelPayload, MODEL_PAYLOAD_VERSION,
     PredictModelClass, SAVED_MODEL_KIND,
@@ -14,7 +14,7 @@ use gam::types::{
     InverseLink, LatentCLogLogState, LikelihoodScaleMetadata, LikelihoodSpec,
     LogLikelihoodNormalization, ResponseFamily, StandardLink,
 };
-use gam_predict::FittedModelPredictExt;
+use gam_inference::predict::FittedModelPredictExt;
 use ndarray::{Array1, Array2};
 use serde_json::Value;
 use std::collections::BTreeMap;

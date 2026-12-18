@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use gam_solve::model_types::{OuterCriterionCertificate, OuterStationarityCertificate};
 use gam_solve::rho_optimizer::asymptote_certificate::AsymptoteSide;
 
-/// What a report shows. `gam_predict::model_report` computes every value.
+/// What a report shows. `gam_inference::predict::model_report` computes every value.
 pub struct ReportInput {
     pub model_path: String,
     pub family_name: String,

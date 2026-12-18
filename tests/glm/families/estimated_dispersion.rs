@@ -16,7 +16,7 @@ use gam::types::{
 use gam::{FitConfig, StandardFitResult, fit_from_formula};
 use gam_math::probability::{inverse_gaussian_cdf, regularized_incomplete_gamma_pair};
 use gam_math::special::{digamma, logistic, trigamma};
-use gam_predict::{
+use gam_inference::predict::{
     BandRequest, InferenceCovarianceMode, IntervalReference, RowTerms, predict_gam_posterior,
 };
 use ndarray::{Array1, Array2, Axis, array};
