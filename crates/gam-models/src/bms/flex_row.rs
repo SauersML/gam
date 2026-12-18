@@ -1916,30 +1916,8 @@ impl BernoulliMarginalSlopeFamily {
         need_hessian: bool,
         scratch: &mut BernoulliMarginalSlopeFlexRowScratch,
     ) -> Result<f64, String> {
-        self.lower_flex_row_at(
-            row,
-            block_states[0].eta[row],
-            block_states[1].eta[row],
-            self.score_beta(block_states)?,
-            self.link_beta(block_states)?,
-            row_ctx,
-            need_hessian,
-            scratch,
-        )
-    }
-
-    /// [`Self::lower_flex_row`] at explicit primaries.
-    pub(super) fn lower_flex_row_at(
-        &self,
-        row: usize,
-        q: f64,
-        b: f64,
-        beta_h: Option<&Array1<f64>>,
-        beta_w: Option<&Array1<f64>>,
-        row_ctx: &BernoulliMarginalSlopeRowExactContext,
-        need_hessian: bool,
-        scratch: &mut BernoulliMarginalSlopeFlexRowScratch,
-    ) -> Result<f64, String> {
+        let (q, b) = (block_states[0].eta[row], block_states[1].eta[row]);
+        let (beta_h, beta_w) = (self.score_beta(block_states)?, self.link_beta(block_states)?);
         let degree = if need_hessian { HESSIAN_DEGREE } else { GRADIENT_DEGREE };
         self.with_flex_row_at(row, q, b, beta_h, beta_w, row_ctx, degree, |lowered| {
             let order2 = lowered.order2(need_hessian);
