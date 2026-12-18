@@ -148,6 +148,26 @@ fn forecast_json(f: &gam::event_history::Forecast) -> Value {
     })
 }
 
+fn rank_step_json(step: &gam::event_history::RankStep) -> Value {
+    json!({
+        "rank": step.rank,
+        "score_eigenvalue": step.score_eigenvalue,
+        "standardised_gain": step.standardised_gain,
+        "proposed_rate": step.proposed_rate,
+        "at_resolution_limit": step.at_resolution_limit,
+        "rate_held": step.rate_held,
+        "ridge_log_lambda": step.ridge_log_lambda,
+        "evidence_gain": step.evidence_gain,
+        "log_likelihood_gain": step.log_likelihood_gain,
+        "accepted": step.accepted(),
+        "growth_unresolved": step.unresolved().map(|growth| json!({
+            "gauss_hermite_order": growth.gauss_hermite_order,
+            "integral": growth.integral.name(),
+            "reason": growth.reason,
+        })),
+    })
+}
+
 /// `gam forecast-events`: the forecasts a saved predictor makes for the tables' histories.
 pub(crate) fn run_forecast_events(args: ForecastEventsArgs) -> CliResult<()> {
     let predictor = EventHistoryPredictor::load(&args.model)?;
@@ -330,155 +350,59 @@ pub(crate) fn run_fit_events(args: FitEventsArgs) -> CliResult<()> {
         &fit.inference_notes.informational,
     );
 
-    let mut summary = Map::new();
-    summary.insert("marks".to_string(), json!(mark_names));
-    summary.insert(
-        "mark_kinds".to_string(),
-        json!(mark_kinds.iter().map(|k| k.name()).collect::<Vec<_>>()),
-    );
-    let noise = fit.measurement_noise();
-    if !noise.is_empty() {
-        let noise: Map<String, Value> =
-            noise.into_iter().map(|(mark, sd)| (mark_names[mark].clone(), json!(sd))).collect();
-        summary.insert("measurement_noise".to_string(), Value::Object(noise));
+    let mut pits = Vec::new();
+    for (subject, &stratum) in cohort.subjects.iter().zip(&subject_stratum) {
+        pits.extend(predictor.predictive_pit(cohort.covariates.view(), subject, stratum)?);
     }
-    summary.insert("covariates".to_string(), json!(covariate_names));
-    summary.insert("covariate_levels".to_string(), json!(covariate_levels));
-    summary.insert(
-        "formula".to_string(),
-        if formulas.len() == 1 {
-            json!(formulas[0])
-        } else {
-            json!(formulas)
-        },
-    );
-    // The formulas' notes: where the fitted bases differ from the literal
-    // request, and the defaults chosen on the user's behalf.
-    summary.insert(
-        "inference_notes".to_string(),
-        json!({
+    let reml_score = fit
+        .fit
+        .comparable_reml_score()
+        .map_err(|error| format!("failed to compute comparable REML score: {error}"))?;
+    let q = &fit.quadrature;
+    let mut summary: Map<String, Value> = [
+        ("marks", json!(mark_names)),
+        ("mark_kinds", json!(mark_kinds.iter().map(|kind| kind.name()).collect::<Vec<_>>())),
+        ("covariates", json!(covariate_names)),
+        ("covariate_levels", json!(covariate_levels)),
+        // One formula for all marks, or one for each.
+        ("formula", if let [formula] = &formulas[..] { json!(formula) } else { json!(formulas) }),
+        // Where the fitted bases differ from the literal request, and the defaults chosen for it.
+        ("inference_notes", json!({
             "advisories": fit.inference_notes.advisories,
             "informational": fit.inference_notes.informational,
-        }),
-    );
-    summary.insert("rank".to_string(), json!(fit.rank()));
-    // Whether the rank is the one the evidence selected, or the certified
-    // incumbent a decision the quadrature could not resolve stopped at.
-    summary.insert(
-        "rank_verdict".to_string(),
-        json!(if fit.unresolved_growth().is_some() {
-            "growth_unresolved"
-        } else {
-            "evidence"
-        }),
-    );
-    if has_reference {
-        // The reference grid's fixed-coefficient moves and its certificate,
-        // in posterior standard deviations.
-        summary.insert(
-            "reference_refinements".to_string(),
-            json!(fit.reference_refinements),
-        );
-        summary.insert("reference_masks".to_string(), json!(fit.centring.as_ref().map_or(0, |c| c.masks)));
-        summary.insert(
-            "reference_certificate".to_string(),
-            json!(fit.reference_certificate),
-        );
-    }
-    summary.insert("atom_evidence".to_string(), json!(fit.atom_evidence()));
-    summary.insert(
-        "rank_path".to_string(),
-        json!(
-            fit.rank_path
-                .iter()
-                .map(|step| {
-                    json!({
-                        "rank": step.rank,
-                        "score_eigenvalue": step.score_eigenvalue,
-                        "standardised_gain": step.standardised_gain,
-                        "proposed_rate": step.proposed_rate,
-                        "at_resolution_limit": step.at_resolution_limit,
-                        "rate_held": step.rate_held,
-                        "ridge_log_lambda": step.ridge_log_lambda,
-                        "evidence_gain": step.evidence_gain,
-                        "log_likelihood_gain": step.log_likelihood_gain,
-                        "accepted": step.accepted(),
-                        "growth_unresolved": step.unresolved().map(|growth| json!({
-                            "gauss_hermite_order": growth.gauss_hermite_order,
-                            "integral": growth.integral.name(),
-                            "reason": growth.reason,
-                        })),
-                    })
-                })
-                .collect::<Vec<_>>()
-        ),
-    );
-    summary.insert("covariance".to_string(), json!(rows(&fit.covariance)));
-    summary.insert("eigenvalues".to_string(), json!(fit.eigenvalues.to_vec()));
-    summary.insert(
-        "eigenvalue_sd".to_string(),
-        json!(fit.eigenvalue_sd.to_vec()),
-    );
-    summary.insert("eigenvectors".to_string(), json!(rows(&fit.eigenvectors)));
-    summary.insert("effective_rank".to_string(), json!(fit.effective_rank));
-    if fit.rank() > 0 {
-        let mut states = Vec::with_capacity(cohort.subjects.len());
-        for (i, subject) in cohort.subjects.iter().enumerate() {
-            let state =
-                predictor.latent_state(cohort.covariates.view(), subject, subject_stratum[i])?;
-            states.push(json!({
-                "id": subject.id,
-                "time": state.times,
-                "mean": rows(&state.mean),
-                "covariance": state.covariance.iter().map(rows).collect::<Vec<_>>(),
-            }));
-        }
-        summary.insert("latent_states".to_string(), Value::Array(states));
-    }
-    summary.insert("log_likelihood".to_string(), json!(fit.fit.log_likelihood));
-    summary.insert(
-        "reml_score".to_string(),
-        json!(fit
-            .fit
-            .comparable_reml_score()
-            .map_err(|err| format!("failed to compute comparable REML score: {err}"))?),
-    );
-    summary.insert("raw_reml_score".to_string(), json!(fit.fit.reml_score()));
-    // The cost decomposition of the certified fit (#2986): a wall time alone
-    // cannot say whether a cohort spent it on more outer iterations or on
-    // costlier ones, and the cost of one iteration is set by how many nodes
-    // each evaluation walks and how far the longest subject's chain reaches.
-    summary.insert(
-        "outer_iterations".to_string(),
-        json!(fit.fit.outer_iterations),
-    );
-    summary.insert("inner_cycles".to_string(), json!(fit.fit.inner_cycles));
-    summary.insert(
-        "outer_gradient_norm".to_string(),
-        json!(fit.fit.outer_gradient_norm),
-    );
-    summary.insert("total_nodes".to_string(), json!(fit.nodes.total_nodes));
-    summary.insert(
-        "max_subject_nodes".to_string(),
-        json!(fit.nodes.max_subject_nodes()),
-    );
-    summary.insert("time_scale".to_string(), json!(fit.time_scale));
-    summary.insert("loadings".to_string(), json!(rows(&fit.loadings)));
-    summary.insert("rates".to_string(), json!(fit.rates));
-    summary.insert("rate_held".to_string(), json!(fit.rate_held));
-    summary.insert("atom_log_lambdas".to_string(), json!(fit.atom_log_lambdas));
-    summary.insert(
-        "coefficients".to_string(),
-        json!(
-            (0..fit.marks())
-                .map(|d| fit.mark_coefficients(d).to_vec())
-                .collect::<Vec<_>>()
-        ),
-    );
-    let q = &fit.quadrature;
-    summary.insert(
-        "quadrature".to_string(),
-        json!({
+        })),
+        ("rank", json!(fit.rank())),
+        // Whether the evidence chose the rank, or a decision stopped the search because the
+        // quadrature could not resolve it.
+        ("rank_verdict", json!(match fit.unresolved_growth() {
+            Some(_) => "growth_unresolved",
+            None => "evidence",
+        })),
+        ("rank_path", json!(fit.rank_path.iter().map(rank_step_json).collect::<Vec<_>>())),
+        ("atom_evidence", json!(fit.atom_evidence())),
+        ("covariance", json!(rows(&fit.covariance))),
+        ("eigenvalues", json!(fit.eigenvalues.to_vec())),
+        ("eigenvalue_sd", json!(fit.eigenvalue_sd.to_vec())),
+        ("eigenvectors", json!(rows(&fit.eigenvectors))),
+        ("effective_rank", json!(fit.effective_rank)),
+        ("log_likelihood", json!(fit.fit.log_likelihood)),
+        ("reml_score", json!(reml_score)),
+        ("raw_reml_score", json!(fit.fit.reml_score())),
+        // What the fit cost (#2986): the number of iterations, and the nodes that one walks.
+        ("outer_iterations", json!(fit.fit.outer_iterations)),
+        ("inner_cycles", json!(fit.fit.inner_cycles)),
+        ("outer_gradient_norm", json!(fit.fit.outer_gradient_norm)),
+        ("total_nodes", json!(fit.nodes.total_nodes)),
+        ("max_subject_nodes", json!(fit.nodes.max_subject_nodes())),
+        ("time_scale", json!(fit.time_scale)),
+        ("loadings", json!(rows(&fit.loadings))),
+        ("rates", json!(fit.rates)),
+        ("rate_held", json!(fit.rate_held)),
+        ("atom_log_lambdas", json!(fit.atom_log_lambdas)),
+        ("coefficients", json!(
+            (0..fit.marks()).map(|d| fit.mark_coefficients(d).to_vec()).collect::<Vec<_>>()
+        )),
+        ("quadrature", json!({
             "gauss_hermite_order": q.gauss_hermite_order,
             "mesh_refinement": q.mesh_refinement,
             "log_likelihood": q.log_likelihood,
@@ -492,22 +416,39 @@ pub(crate) fn run_fit_events(args: FitEventsArgs) -> CliResult<()> {
                 "coefficient_shift": q.mesh.coefficient_shift,
                 "log_likelihood": q.mesh.log_likelihood,
             },
-        }),
-    );
-    let mut pits = Vec::new();
-    for (i, subject) in cohort.subjects.iter().enumerate() {
-        let stratum = subject_stratum[i];
-        pits.extend(predictor.predictive_pit(cohort.covariates.view(), subject, stratum)?);
+        })),
+        ("pit_spells", json!(pits.len())),
+        ("pit_events", json!(pits.iter().filter(|p| p.observed).count())),
+        ("pit_distance", json!(pit_uniform_distance(&pits))),
+    ]
+    .map(|(name, value)| (name.to_string(), value))
+    .into_iter()
+    .collect();
+    let mut add = |name: &str, value: Value| summary.insert(name.to_string(), value);
+    let noise = fit.measurement_noise();
+    if !noise.is_empty() {
+        let noise = noise.into_iter().map(|(mark, sd)| (mark_names[mark].clone(), json!(sd)));
+        add("measurement_noise", Value::Object(noise.collect()));
     }
-    summary.insert("pit_spells".to_string(), json!(pits.len()));
-    summary.insert(
-        "pit_events".to_string(),
-        json!(pits.iter().filter(|p| p.observed).count()),
-    );
-    summary.insert(
-        "pit_distance".to_string(),
-        json!(pit_uniform_distance(&pits)),
-    );
+    if has_reference {
+        // The steps of the reference grid and its certificate, in posterior standard deviations.
+        add("reference_refinements", json!(fit.reference_refinements));
+        add("reference_masks", json!(fit.centring.as_ref().map_or(0, |c| c.masks)));
+        add("reference_certificate", json!(fit.reference_certificate));
+    }
+    if fit.rank() > 0 {
+        let mut states = Vec::with_capacity(cohort.subjects.len());
+        for (subject, &stratum) in cohort.subjects.iter().zip(&subject_stratum) {
+            let state = predictor.latent_state(cohort.covariates.view(), subject, stratum)?;
+            states.push(json!({
+                "id": subject.id,
+                "time": state.times,
+                "mean": rows(&state.mean),
+                "covariance": state.covariance.iter().map(rows).collect::<Vec<_>>(),
+            }));
+        }
+        add("latent_states", Value::Array(states));
+    }
     if !args.tables.horizons_after_exit.is_empty() {
         insert_forecasts(&mut summary, &predictor, cohort.covariates.view(), &cohort.subjects, &subject_stratum, &args.tables)?;
     }
