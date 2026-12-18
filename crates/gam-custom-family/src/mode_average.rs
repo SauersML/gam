@@ -492,23 +492,21 @@ impl OuterCriterion<'_> {
         start: &BlockwiseInnerResult,
         objective: f64,
     ) -> Result<CustomFamilyOwnedMode, CustomFamilyError> {
-        let family = self.layout.family_at(family, rho)?;
-        let strengths = expand_labeled_log_lambdas(rho, self.layout)?;
+        let point = self.at(family, rho)?.spread;
         let mut specs = self.specs.to_vec();
-        let own_strengths = split_log_lambdas(&strengths, &self.layout.penalty_counts)?;
-        for (spec, own) in specs.iter_mut().zip(own_strengths) {
+        let strengths = split_log_lambdas(point.rho(), &self.layout.penalty_counts)?;
+        for (spec, own) in specs.iter_mut().zip(strengths) {
             spec.initial_log_lambdas = own;
         }
-        let options = labeled_options_for_rho(self.options, self.specs, self.layout, rho)?;
-        let parameters = self.layout.parameters_of(rho);
         // The scores of the family's own parameters come with a gradient.
-        let mode =
-            if parameters.is_empty() { EvalMode::ValueOnly } else { EvalMode::ValueAndGradient };
-        let parameters = CustomFamilyHyperLayout::of_the_family(specs.len(), parameters)?;
-        let point = JointPoint::new(&*family, &specs, &options, &strengths, Arc::new(parameters))?;
-        let start = constrained_warm_start_from_inner(&strengths, start);
+        let mode = if self.layout.family_parameters == 0 {
+            EvalMode::ValueOnly
+        } else {
+            EvalMode::ValueAndGradient
+        };
+        let start = constrained_warm_start_from_inner(point.rho(), start);
         let places = line.average(&point, Some(&start), mode)?.into_modes();
-        let joint = options.joint_penalties.as_deref();
-        average_of_held_modes(&*family, &specs, joint, places, objective)
+        let joint = point.options().joint_penalties.as_deref();
+        average_of_held_modes(&*point.family, &specs, joint, places, objective)
     }
 }
