@@ -1131,12 +1131,6 @@ impl CalibrationUnit {
         }
     }
 
-    /// `log N`.
-    #[inline]
-    pub(crate) fn log_unit(&self) -> f64 {
-        self.log_unit
-    }
-
     /// `φ(η)/N`.
     #[inline]
     pub(crate) fn density(&self, eta: f64) -> f64 {

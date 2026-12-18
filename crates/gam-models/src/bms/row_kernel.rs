@@ -209,66 +209,14 @@ impl gam_math::jet_tower::RowProgram<2> for BernoulliRigidRowKernel {
         if row >= self.family.y.len() {
             return Err(format!("BernoulliRigidRowKernel: row {row} out of range"));
         }
-        let marginal = self
-            .family
-            .marginal_link_map(self.block_states[0].eta[row])?;
-        let slope = self.block_states[1].eta[row];
-        match self.family.training_row_grid(row)? {
-            None => rigid_standard_normal_row_nll_generic(
-                p,
-                marginal,
-                self.family.z[row],
-                self.family.y[row],
-                self.family.weights[row],
-                self.family.probit_frailty_scale(),
-            ),
-            Some(grid) => {
-                let plan = self
-                    .family
-                    .compile_empirical_rigid_bms_row_program(row, marginal, slope, &grid)?;
-                let vars = [
-                    gam_math::jet_scalar::FixedRuntimeJet::from_inner(p[0]),
-                    gam_math::jet_scalar::FixedRuntimeJet::from_inner(p[1]),
-                ];
-                plan.evaluate(&vars, 4, &())
-                    .map(gam_math::jet_scalar::FixedRuntimeJet::into_inner)
-            }
-        }
+        let marginal = self.family.marginal_link_map(self.block_states[0].eta[row])?;
+        self.family.rigid_row_jet(row, marginal, p)
     }
 }
 
 impl RowKernel<2> for BernoulliRigidRowKernel {
     fn n_coefficients(&self) -> usize {
         self.slices.total
-    }
-
-    /// Empirical-grid rows read value, score and curvature off the closed form
-    /// every rigid evaluation shares (`empirical_rigid_primary_grad_hess_closed_form`,
-    /// pinned by `empirical_rigid_jet_oracle_tests` and against the inherited
-    /// program by `rigid_row_kernel_closed_form_tests`). The inherited program
-    /// compiles the FLEX row program for the row on every call: a second Newton
-    /// polish of the intercept root and one index program per grid node, only to
-    /// read its order-two channels. That compile was half the CPU of a
-    /// production-shape fit, paid once per row per joint-Newton cycle.
-    fn row_kernel(&self, row: usize) -> Result<(f64, [f64; 2], [[f64; 2]; 2]), String> {
-        if row >= self.family.y.len() {
-            return Err(format!("BernoulliRigidRowKernel: row {row} out of range"));
-        }
-        match self.family.training_row_grid(row)? {
-            None => gam_math::jet_tower::program_row_kernel(self, row),
-            Some(grid) => {
-                let marginal = self
-                    .family
-                    .marginal_link_map(self.block_states[0].eta[row])?;
-                self.family.empirical_rigid_primary_grad_hess_closed_form(
-                    row,
-                    marginal,
-                    self.block_states[1].eta[row],
-                    &grid.nodes,
-                    &grid.weights,
-                )
-            }
-        }
     }
 
     fn jacobian_action(&self, row: usize, d_beta: &[f64]) -> [f64; 2] {
@@ -747,14 +695,7 @@ mod early_exit_soundness_tests {
 }
 
 #[cfg(test)]
-mod rigid_row_kernel_closed_form_tests {
-    //! The rigid kernel's empirical-grid `row_kernel` and third/fourth tensors
-    //! read the closed forms the family's own rigid paths use instead of
-    //! compiling the FLEX row program for the row. Both are the same row NLL at
-    //! the same calibration root, so every channel must match the inherited
-    //! program's value, score, curvature and tensors to the 1e-9
-    //! scaled error the closed form is pinned at against its exact oracle
-    //! (`empirical_rigid_all_channels_match_independent_polynomial_932`).
+mod dense_override_tests {
     use super::*;
     use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
     use gam_problem::{InverseLink, ParameterBlockState, StandardLink};
@@ -818,58 +759,6 @@ mod rigid_row_kernel_closed_form_tests {
             ParameterBlockState { eta: slope_x.dot(&slope_beta), beta: slope_beta },
         ];
         (family, states)
-    }
-
-    fn scaled_error(actual: f64, expected: f64) -> f64 {
-        if !actual.is_finite() || !expected.is_finite() {
-            return f64::INFINITY;
-        }
-        (actual - expected).abs() / actual.abs().max(expected.abs()).max(1.0)
-    }
-
-    #[test]
-    fn empirical_row_kernel_matches_the_inherited_program_channels() {
-        let mut worst = 0.0_f64;
-        for frailty_sd in [None, Some(0.6)] {
-            let (family, states) = fixture(frailty_sd);
-            let n = family.y.len();
-            let kern = BernoulliRigidRowKernel::new(family, states);
-            for row in 0..n {
-                let (value, gradient, hessian) = kern.row_kernel(row).expect("closed-form row");
-                let (p_value, p_gradient, p_hessian) =
-                    gam_math::jet_tower::program_row_kernel(&kern, row).expect("program row");
-                let mut pairs = vec![(value, p_value)];
-                for a in 0..2 {
-                    pairs.push((gradient[a], p_gradient[a]));
-                    for b in 0..2 {
-                        pairs.push((hessian[a][b], p_hessian[a][b]));
-                    }
-                }
-                let tower = gam_math::jet_tower::program_full_tower(&kern, row).expect("program tower");
-                let third = kern.row_third_full(row).expect("closed-form third");
-                let fourth = kern.row_fourth_full(row).expect("closed-form fourth");
-                for a in 0..2 {
-                    for b in 0..2 {
-                        for c in 0..2 {
-                            pairs.push((third[a][b][c], tower.t3[a][b][c]));
-                            for d in 0..2 {
-                                pairs.push((fourth[a][b][c][d], tower.t4[a][b][c][d]));
-                            }
-                        }
-                    }
-                }
-                for (channel, (actual, expected)) in pairs.into_iter().enumerate() {
-                    let error = scaled_error(actual, expected);
-                    assert!(
-                        error <= 1e-9,
-                        "frailty={frailty_sd:?} row={row} channel={channel}: closed form {actual:.16e} \
-                         vs program {expected:.16e} (scaled error {error:.3e})"
-                    );
-                    worst = worst.max(error);
-                }
-            }
-        }
-        eprintln!("RIGID-ROW-KERNEL-CLOSED-FORM worst_scaled_error={worst:.3e}");
     }
 
     /// gam#3035: the four BLAS-3 dense overrides agree with the generic per-row

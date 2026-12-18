@@ -3778,7 +3778,6 @@ mod axis_rows;
 pub(crate) mod exact_eval_cache;
 mod expected_information;
 pub(crate) mod family;
-pub(crate) mod flex_row_program;
 pub(crate) mod gradient_paths;
 pub(crate) mod hessian_paths;
 pub(crate) mod install_flex;
@@ -4156,15 +4155,13 @@ mod empirical_intercept_solve_tests;
 #[cfg(test)]
 mod empirical_measure_2484_tests;
 #[cfg(test)]
-mod factored_link_block_3290_tests;
-#[cfg(test)]
 mod thread_count_sums_tests;
 #[cfg(test)]
 mod first_stage_variance_stage_tests;
 #[cfg(test)]
 mod flex_measure_932_tests;
 #[cfg(test)]
-mod flex_verify_932_tests;
+mod flex_row_tests;
 #[cfg(test)]
 mod latent_measure_2768_tests;
 #[cfg(test)]
@@ -4181,8 +4178,6 @@ mod residual_score_zeta_2985_tests;
 mod rigid_row_tensors_3022_tests;
 #[cfg(test)]
 mod test_support;
-#[cfg(test)]
-mod third_trace_2998_tests;
 
 pub(crate) use block_specs::finite_law_in_standard_units;
 pub(crate) use block_specs::fit_bernoulli_marginal_slope_terms;
