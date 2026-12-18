@@ -12,6 +12,8 @@ use super::*;
 
 /// The mode with the direction held at one place, and its share of the average.
 pub struct HeldMode {
+    /// The place on its line.
+    pub place: f64,
     pub share: f64,
     /// The options that hold the direction there.
     pub options: BlockwiseFitOptions,
@@ -264,7 +266,7 @@ mod tests {
                         psi_scores: Some(array![[-a[0]], [-a[1]]]),
                     },
                 };
-                HeldMode { share: (-objective).exp(), options, solved }
+                HeldMode { place, share: (-objective).exp(), options, solved }
             })
             .collect();
         let total: f64 = places.iter().map(|place| place.share).sum();

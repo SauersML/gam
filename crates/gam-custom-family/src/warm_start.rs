@@ -48,6 +48,7 @@ pub(crate) fn constrained_warm_start_from_inner(
             .map(|state| state.beta.clone())
             .collect(),
         agreement: None,
+        along: Vec::new(),
     }
 }
 
@@ -74,7 +75,8 @@ pub(crate) fn constrained_warm_start_from_cached_beta(
             block
         })
         .collect();
-    Ok(ConstrainedWarmStart { rho: Array1::zeros(rho_dim), block_beta, agreement: None })
+    let rho = Array1::zeros(rho_dim);
+    Ok(ConstrainedWarmStart { rho, block_beta, agreement: None, along: Vec::new() })
 }
 
 #[derive(Clone)]

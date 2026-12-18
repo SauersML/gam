@@ -44,11 +44,13 @@ use gam_problem::{HeldDirection, JointPenaltyBundle};
 use gam_solve::estimate::outer_eval_capture::{
     CertificateCriterion, CertificateEvidence, InnerFactorCondition, InnerResidualCharge,
     QuadratureCharge, RhoGradientParts, certificate_parts_capture_enabled,
-    peek_certificate_evidence, republish_certificate_evidence,
+    republish_certificate_evidence, with_own_certificate_evidence,
 };
 use gam_solve::line_average::{
     HOLD_OVER_DATA, Line, LineError, LinePoint, average_over_line,
 };
+use rayon::prelude::*;
+use std::collections::BTreeMap;
 
 /// The first step along a sum, in its standard deviations. Longer ones are mostly halved, and
 /// shorter ones only cost fits.
@@ -103,6 +105,7 @@ pub struct ModeLine {
 /// The fit held at one place, with its share of the average and what it told a listening
 /// certificate.
 struct HeldFit {
+    place: f64,
     share: f64,
     /// The options that hold it there.
     options: BlockwiseFitOptions,
@@ -111,17 +114,27 @@ struct HeldFit {
 }
 
 impl HeldFit {
+    /// `listening` says whether a certificate waits for the average.
     fn at(
+        place: f64,
         options: BlockwiseFitOptions,
+        listening: bool,
         fit: impl FnOnce(&BlockwiseFitOptions) -> Result<OuterObjectiveEvalResult, CustomFamilyError>,
     ) -> Result<Self, CustomFamilyError> {
-        if certificate_parts_capture_enabled() {
-            republish_certificate_evidence(&CertificateEvidence::default());
-        }
-        let mut evaluation = fit(&options)?;
+        let (evaluation, evidence) = with_own_certificate_evidence(listening, || fit(&options));
+        let mut evaluation = evaluation?;
         evaluation.inner.joint_workspace = None;
         evaluation.inner.cone_normalizer = None;
-        Ok(Self { share: 0.0, options, evaluation, evidence: peek_certificate_evidence() })
+        Ok(Self { place, share: 0.0, options, evaluation, evidence })
+    }
+}
+
+/// `work` on each of `items`, side by side where no parallel work encloses this.
+fn side_by_side<T: Send, R: Send>(items: Vec<T>, work: impl Fn(T) -> R + Send + Sync) -> Vec<R> {
+    if gam_runtime::parallel::at_top_level() {
+        gam_runtime::parallel::fan_out(|| items.into_par_iter().map(work).collect())
+    } else {
+        items.into_iter().map(work).collect()
     }
 }
 
@@ -169,25 +182,48 @@ impl ModeLine {
         Ok(Some((Self { direction, hold, line, resolution }, way)))
     }
 
-    /// The criterion at `point` in `eval_mode` as the average along the line. The first fit starts
-    /// from `start` and every other from its neighbour's mode.
-    pub(crate) fn average<P: SearchPoint>(
+    /// The criterion at `point` in `eval_mode` as the average along the line.
+    ///
+    /// The places that `start` comes with are fitted first, side by side and each from its own
+    /// coefficients. Every other one starts from its neighbour's mode, the first from `start` itself,
+    /// and so does a place whose own coefficients lead to no mode here.
+    pub(crate) fn average<P: SearchPoint + Sync>(
         &self,
         point: &P,
         start: Option<&ConstrainedWarmStart>,
         eval_mode: EvalMode,
     ) -> Result<HeldFits, CustomFamilyError> {
+        let listening = certificate_parts_capture_enabled();
+        let fit_at = |place: f64, start: Option<&ConstrainedWarmStart>| {
+            HeldFit::at(place, self.holding(point, place)?, listening, |options| {
+                point.price(options, point.certified_mode(options, start)?, eval_mode)
+            })
+        };
+        let own = start.map_or_else(Vec::new, |start| start.along.iter().collect());
+        let known = side_by_side(own, |(place, block_beta)| {
+            let start = ConstrainedWarmStart {
+                rho: point.rho().clone(),
+                block_beta: block_beta.clone(),
+                agreement: None,
+                along: Vec::new(),
+            };
+            fit_at(*place, Some(&start)).ok().map(|fit| (place.to_bits(), fit))
+        });
+        let mut known: BTreeMap<u64, HeldFit> = known.into_iter().flatten().collect();
         let average = average_over_line(
             self.line,
             self.resolution,
             |place, next: Option<&LinePoint<HeldFit>>| {
-                let neighbour = next.map(|next| {
-                    constrained_warm_start_from_inner(point.rho(), &next.carried.evaluation.inner)
-                });
-                let start = neighbour.as_ref().or(start);
-                let fit = HeldFit::at(self.holding(point, place)?, |options| {
-                    point.price(options, point.certified_mode(options, start)?, eval_mode)
-                })?;
+                let fit = match known.remove(&place.to_bits()) {
+                    Some(fit) => fit,
+                    None => {
+                        let neighbour = next.map(|next| {
+                            let mode = &next.carried.evaluation.inner;
+                            constrained_warm_start_from_inner(point.rho(), mode)
+                        });
+                        fit_at(place, neighbour.as_ref().or(start))?
+                    }
+                };
                 let [.., own_share] = self.hold.at(place);
                 Ok(LinePoint {
                     cost: fit.evaluation.objective - own_share,
@@ -241,7 +277,7 @@ impl ModeLine {
     /// The line with a hold that is stiff against the objective at every place that counts, and not
     /// only at the two solutions: next to a fold the objective hardly bends at them. `way` leads from
     /// the first to the second.
-    fn settled<P: SearchPoint>(
+    fn settled<P: SearchPoint + Sync>(
         mut self,
         way: &Array1<f64>,
         point: &P,
@@ -287,7 +323,7 @@ impl ModeLine {
     }
 
     /// See [`JointPoint::line_over_a_sum`].
-    pub(crate) fn over_a_sum<P: SearchPoint>(
+    pub(crate) fn over_a_sum<P: SearchPoint + Sync>(
         point: &P,
         direction: &Array1<f64>,
         stiffness: f64,
@@ -327,7 +363,7 @@ impl ModeLine {
     /// The solutions are those that `starts` lead to, and one more past the saddle next to the
     /// first ([`InnerModeFold::saddle_crossing_displacement`]), where the density at that saddle
     /// still counts. A start that leads to no solution names none.
-    pub(crate) fn through_two_solutions<P: SearchPoint>(
+    pub(crate) fn through_two_solutions<P: SearchPoint + Sync>(
         point: &P,
         starts: &[Option<&ConstrainedWarmStart>],
     ) -> Result<Option<(Self, ConstrainedWarmStart)>, CustomFamilyError> {
@@ -509,20 +545,21 @@ impl HeldFits {
         fit: impl Fn(
             &BlockwiseFitOptions,
             CustomFamilyJointHyperOwnedResult,
-        ) -> Result<OuterObjectiveEvalResult, CustomFamilyError>,
+        ) -> Result<OuterObjectiveEvalResult, CustomFamilyError>
+        + Send
+        + Sync,
     ) -> Result<Self, CustomFamilyError> {
-        let fits = held
-            .into_iter()
-            .map(|HeldMode { share, options, solved }| {
-                let fit = HeldFit::at(options, |options| fit(options, solved))?;
-                Ok(HeldFit { share, ..fit })
-            })
-            .collect::<Result<_, CustomFamilyError>>()?;
+        let listening = certificate_parts_capture_enabled();
+        let fits = side_by_side(held, |HeldMode { place, share, options, solved }| {
+            let fit = HeldFit::at(place, options, listening, |options| fit(options, solved))?;
+            Ok(HeldFit { share, ..fit })
+        });
+        let fits = fits.into_iter().collect::<Result<_, CustomFamilyError>>()?;
         Ok(Self { cost, fits })
     }
 
-    /// The average as one evaluation. Its mode is that of the heaviest place, where a later
-    /// evaluation starts.
+    /// The average as one evaluation. Its mode is that of the heaviest place. A later evaluation
+    /// starts there, with the coefficients of every place.
     pub(crate) fn evaluation(&self) -> OuterObjectiveEvalResult {
         let Self { cost, ref fits } = *self;
         let heaviest = fits
@@ -563,6 +600,13 @@ impl HeldFits {
             ext_mode_response_cols: None,
             psi_scores: None,
             incumbent_mode_excess: None,
+            warm_start: ConstrainedWarmStart {
+                along: fits
+                    .iter()
+                    .map(|fit| (fit.place, fit.evaluation.warm_start.block_beta.clone()))
+                    .collect(),
+                ..heaviest.evaluation.warm_start.clone()
+            },
             ..heaviest.evaluation.clone()
         }
     }
@@ -570,7 +614,8 @@ impl HeldFits {
     pub(crate) fn into_modes(self) -> Vec<HeldMode> {
         self.fits
             .into_iter()
-            .map(|HeldFit { share, options, evaluation, .. }| HeldMode {
+            .map(|HeldFit { place, share, options, evaluation, .. }| HeldMode {
+                place,
                 share,
                 options,
                 solved: outer_eval_result_into_joint_hyper_owned_result(evaluation),

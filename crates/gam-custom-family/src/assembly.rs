@@ -740,6 +740,9 @@ pub(crate) struct ConstrainedWarmStart {
     pub(crate) block_beta: Vec<Array1<f64>>,
     /// Whether the starts of the evaluation that published this mode agreed on it.
     pub(crate) agreement: Option<StartAgreement>,
+    /// Where an average along a line published this start: each place of the line with the
+    /// coefficients of the fit held there. Empty otherwise.
+    pub(crate) along: Vec<(f64, Vec<Array1<f64>>)>,
 }
 
 impl ConstrainedWarmStart {

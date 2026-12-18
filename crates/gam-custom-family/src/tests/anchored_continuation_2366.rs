@@ -10,6 +10,9 @@ use crate::anchored_continuation::{
 };
 use crate::outer_search::OuterCriterion;
 use gam_problem::RhoPrior;
+use gam_solve::estimate::outer_eval_capture::{
+    begin_certificate_parts_capture, take_certificate_evidence,
+};
 use gam_solve::rho_optimizer::{OuterEvalOrder, outer_value_agreement_bound};
 
 /// The derivative of an order from 0 to 4 of a block's `−ℓ` in its one coefficient.
@@ -171,7 +174,8 @@ fn options() -> BlockwiseFitOptions {
 
 /// A start with the coefficient `beta`, as a fit's fixed start carries it: from another θ.
 fn start_at(beta: f64) -> ConstrainedWarmStart {
-    ConstrainedWarmStart { rho: array![0.0], block_beta: vec![array![beta]], agreement: None }
+    let block_beta = vec![array![beta]];
+    ConstrainedWarmStart { rho: array![0.0], block_beta, agreement: None, along: Vec::new() }
 }
 
 /// A family with a ridge on every block's coefficient and the caller's starts.
@@ -1139,6 +1143,13 @@ fn a_joint_evaluation_averages_over_both_wells() {
     let exact = |rho: f64| exact_criterion(double_well, rho);
     assert!((cost - exact(0.5)).abs() < 1e-3, "{cost}, exactly {}", exact(0.5));
 
+    // An evaluation that starts from this one's places finds the same fits.
+    let start = value.result.warm_start.clone();
+    assert_eq!(start.inner.along.len(), places);
+    let again = point.along(&line, Some(&start), EvalMode::ValueOnly).expect("an average");
+    assert_eq!(again.held.len(), places);
+    assert!((again.result.objective - cost).abs() < 1e-9, "{}, first {cost}", again.result.objective);
+
     let sloped = point.with_derivatives(value, EvalMode::ValueAndGradient).expect("its slope");
     assert_eq!(sloped.result.objective.to_bits(), cost.to_bits());
     assert_eq!(sloped.held.len(), places);
@@ -1153,6 +1164,37 @@ fn a_joint_evaluation_averages_over_both_wells() {
     let exact = moment(double_well, 0.5, 1) / moment(double_well, 0.5, 0);
     assert!((mean - exact).abs() < 1e-3, "a mean of {mean}, exactly {exact}");
     assert_eq!(posterior.objective.to_bits(), cost.to_bits());
+}
+
+/// On one thread and on four, an average has the same value and derivatives to the last bit and
+/// tells a listening certificate the same.
+#[test]
+fn an_average_is_the_same_on_any_number_of_threads() {
+    let on = |threads: usize| {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("a pool");
+        let average = || {
+            let setting = observed_a_thousand_times(double_well, 2.0);
+            let [shallow, deep] = [2.0, -2.0].map(start_at);
+            let point = setting.criterion().at(&setting.family, &array![0.5]).expect("a point");
+            let (line, first) =
+                ModeLine::through_two_solutions(&point, &[Some(&shallow), Some(&deep)])
+                    .expect("both wells solve")
+                    .expect("both wells count");
+            assert!(first.along.len() > 1, "there are places to fit side by side");
+            begin_certificate_parts_capture();
+            let found = line
+                .average(&point, Some(&first), EvalMode::ValueGradientHessian)
+                .expect("an average")
+                .evaluation();
+            let evidence = take_certificate_evidence();
+            assert_eq!(evidence.parts.len(), 1, "the one strength has its parts");
+            let hessian = found.outer_hessian.expect("a Hessian")[[0, 0]];
+            let numbers = [found.objective, found.gradient[0], hessian].map(f64::to_bits);
+            (numbers, format!("{evidence:?}"))
+        };
+        pool.install(|| gam_runtime::parallel::with_top_level(true, average))
+    };
+    assert_eq!(on(1), on(4));
 }
 
 /// Two solutions with the same mass give a fit with the mean and the variance of the whole

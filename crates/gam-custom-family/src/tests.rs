@@ -1403,6 +1403,7 @@ fn infeasible_warm_seed_is_seated_inside_this_evaluations_constraints_2714() {
             rho: Array1::zeros(0),
             block_beta: vec![array![seed]],
             agreement: None,
+            along: Vec::new(),
         };
         let solved =
             inner_blockwise_fit(&family, &[spec], &[Array1::zeros(0)], &options, Some(&warm))

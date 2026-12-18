@@ -528,6 +528,7 @@ mod mode_selection_value_tests {
                 rho: Array1::zeros(0),
                 block_beta: Vec::new(),
                 agreement: None,
+                along: Vec::new(),
             },
             inner_converged,
             hyper_values: Array1::zeros(0),
