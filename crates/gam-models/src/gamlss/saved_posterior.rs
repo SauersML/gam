@@ -27,10 +27,11 @@ enum Family {
     WarpedGaussian(GaussianLocationScaleWiggleFamily),
     Binomial(BinomialLocationScaleFamily),
     WarpedBinomial(BinomialLocationScaleWiggleFamily),
+    Dispersion(DispersionGlmLocationScaleFamily),
 }
 
-/// `log p(y | β) − ½ βᵀSβ` in the saved coefficients: those of the location, of the log scale and
-/// of the link wiggle, in this order.
+/// `log p(y | β) − ½ βᵀSβ` in the saved coefficients: those of the location, of the log scale (or
+/// log precision) and of the link wiggle, in this order.
 pub struct LocationScalePosterior {
     family: Family,
     designs: [Governed<Array2<f64>>; 2],
@@ -46,18 +47,17 @@ impl LocationScalePosterior {
         if *model.estimator() != FittedEstimator::Likelihood {
             return Err("an expectile fit has no likelihood of its own".to_string());
         }
-        let gaussian = match model.predict_model_class() {
-            PredictModelClass::GaussianLocationScale => true,
-            PredictModelClass::BinomialLocationScale => false,
-            class => return Err(format!("{class:?} is no Gaussian or binomial location-scale fit")),
-        };
+        let class = model.predict_model_class();
         // A Gaussian fit solves for `y/s`. Its coefficients and its scale are saved in the units
         // of `y`, its smoothing parameters are not.
-        let scale = if gaussian {
-            gaussian_location_scale_saved_response_scale(model.payload())
-                .map_err(|error| error.to_string())?
-        } else {
-            1.0
+        let scale = match class {
+            PredictModelClass::GaussianLocationScale => {
+                gaussian_location_scale_saved_response_scale(model.payload())
+                    .map_err(|error| error.to_string())?
+            }
+            PredictModelClass::BinomialLocationScale
+            | PredictModelClass::DispersionLocationScale => 1.0,
+            class => return Err(format!("{class:?} is no location-scale fit")),
         };
         let warp = model.saved_link_wiggle().map_err(|error| error.to_string())?;
 
@@ -122,7 +122,17 @@ impl LocationScalePosterior {
 
         let policy = ResourcePolicy::default_library();
         let (y, weights) = (rows.response, rows.prior_weights);
-        let family = if gaussian {
+        let family = if class == PredictModelClass::DispersionLocationScale {
+            let response = model.likelihood().response;
+            let kind = DispersionFamilyKind::of_response(&response)
+                .ok_or_else(|| format!("{response:?} has no dispersion to model"))?;
+            Family::Dispersion(DispersionGlmLocationScaleFamily {
+                kind,
+                y,
+                weights,
+                jeffreys_armed: false,
+            })
+        } else if class == PredictModelClass::GaussianLocationScale {
             let floor = gaussian_location_scale_saved_sigma_floor(model.payload())
                 .map_err(|error| error.to_string())?;
             let sigma_floor = scale * floor;
@@ -236,6 +246,11 @@ impl LocationScalePosterior {
         match &self.family {
             Family::Gaussian(family) => self.of_rows::<2, _>(family, &states),
             Family::Binomial(family) => self.of_rows::<2, _>(family, &states),
+            Family::Dispersion(family) => {
+                let (value, [mean, precision]) = family.log_likelihood_and_scores(&states)?;
+                let scores = [fast_atv(location, &mean), fast_atv(log_scale, &precision)];
+                Ok((value, ndarray::concatenate![Axis(0), scores[0], scores[1]]))
+            }
             Family::WarpedGaussian(family) => {
                 states.push(bend(family.wiggle_design(states[0].eta.view())?));
                 self.of_rows::<6, _>(family, &states)
@@ -318,11 +333,16 @@ mod tests {
     fn saved_location_scale_posterior_has_the_slope_and_curvature_of_the_fit() {
         let gaussian = ("gaussian", None, 500.0);
         let binomial = ("binomial", Some("probit"), 1.0);
+        let other = |family| (family, None, 1.0);
         for ((family, link, unit), formula) in [
             (gaussian, "y ~ s(x)"),
             (binomial, "y ~ s(x)"),
             (gaussian, "y ~ s(x) + linkwiggle(internal_knots=4)"),
             (binomial, "y ~ s(x) + linkwiggle(internal_knots=4)"),
+            (other("gamma"), "y ~ s(x)"),
+            (other("negative-binomial"), "y ~ s(x)"),
+            (other("beta"), "y ~ s(x)"),
+            (other("tweedie(1.5)"), "y ~ s(x)"),
         ] {
             let rows = (0..400).map(|i| {
                 let x = -2.0 + i as f64 / 100.0;
@@ -333,6 +353,10 @@ mod tests {
                 let deviation = (0.3 * x - 0.7 + noise_offset).exp() * noise;
                 let y = match family {
                     "gaussian" => unit * (latent + deviation),
+                    "gamma" => (latent + deviation).exp(),
+                    "negative-binomial" => (1.0 + latent + deviation).exp().floor(),
+                    "beta" => (1.0 + (latent + deviation).exp()).recip(),
+                    "tweedie(1.5)" => ((latent + deviation).exp() - 0.5).max(0.0),
                     _ => f64::from(u8::from(latent * (-0.3 * x - noise_offset).exp() < noise)),
                 };
                 let weight = f64::from(1 + i % 2);

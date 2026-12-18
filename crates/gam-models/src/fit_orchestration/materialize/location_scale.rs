@@ -109,7 +109,7 @@ pub(crate) fn materialize_location_scale<'a>(
             inference_notes,
             unidentified_scalar_terms: Vec::new(),
         })
-    } else if let Some(kind) = dispersion_location_scale_kind(&family.response) {
+    } else if let Some(kind) = DispersionFamilyKind::of_response(&family.response) {
         // Genuine-dispersion mean families (NegativeBinomial / Gamma / Beta /
         // Tweedie): `noise_formula` models the overdispersion channel (#913).
         // A link-wiggle is mean-only and not defined here.
@@ -190,19 +190,6 @@ pub(crate) fn materialize_location_scale<'a>(
             inference_notes,
             unidentified_scalar_terms: Vec::new(),
         })
-    }
-}
-
-/// Map a [`ResponseFamily`] to the dispersion-GAM kind whose overdispersion
-/// channel can carry a `noise_formula` (#913), or `None` for families handled
-/// by the Gaussian/Binomial location-scale paths.
-fn dispersion_location_scale_kind(response: &ResponseFamily) -> Option<DispersionFamilyKind> {
-    match response {
-        ResponseFamily::NegativeBinomial { .. } => Some(DispersionFamilyKind::NegativeBinomial),
-        ResponseFamily::Gamma => Some(DispersionFamilyKind::Gamma),
-        ResponseFamily::Beta { .. } => Some(DispersionFamilyKind::Beta),
-        ResponseFamily::Tweedie { p } => Some(DispersionFamilyKind::Tweedie { p: *p }),
-        _ => None,
     }
 }
 

@@ -154,10 +154,9 @@ fn saved_offset(
 /// * `Survival`: a Royston-Parmar or Weibull fit runs reflective HMC on its exact
 ///   posterior, inside the cone its time coefficients were fitted on, once for each
 ///   event type. Every other survival likelihood draws the Laplace posterior.
-/// * Gaussian and binomial location-scale models run the same sampler on their exact
-///   posterior, with the coefficients of a link wiggle inside their constraints.
-/// * The other location-scale models and bernoulli marginal-slope draw the Laplace
-///   posterior, truncated to the persisted coefficient cone whenever the fit
+/// * Location-scale models run the same sampler on their exact posterior, with the
+///   coefficients of a link wiggle inside their constraints.
+/// * Bernoulli marginal-slope models draw the Laplace posterior, truncated to the persisted coefficient cone whenever the fit
 ///   certified one. Transformation-normal always draws its persisted
 ///   monotonicity-cone-truncated posterior with the exact reflective HMC of
 ///   [`crate::truncated_gaussian`].
@@ -177,10 +176,12 @@ pub fn sample_saved_model(
         PredictModelClass::Standard => {
             sample_standard(model, data, col_map, training_headers, cfg)
         }
-        PredictModelClass::GaussianLocationScale | PredictModelClass::BinomialLocationScale => {
+        PredictModelClass::GaussianLocationScale
+        | PredictModelClass::BinomialLocationScale
+        | PredictModelClass::DispersionLocationScale => {
             sample_location_scale(model, data, col_map, training_headers, cfg)
         }
-        // The remaining classes have no exact sampler and draw from the Laplace
+        // This class has no exact sampler and draws from the Laplace
         // (Gaussian) approximation of the posterior around the fitted
         // joint mode, using the saved penalised Hessian. This is the
         // standard "Bayesian credible interval" surface used by mgcv
@@ -188,9 +189,6 @@ pub fn sample_saved_model(
         // but lets every downstream consumer (credible intervals,
         // posterior predictive, etc.) keep working uniformly across
         // model classes.
-        PredictModelClass::DispersionLocationScale => {
-            sample_approximation(model, cfg, "dispersion location-scale posterior")
-        }
         PredictModelClass::BernoulliMarginalSlope => {
             sample_approximation(model, cfg, "bernoulli marginal-slope posterior")
         }
@@ -409,7 +407,7 @@ fn sample_approximation(
     }
 }
 
-/// Draws of a Gaussian or binomial location-scale model from its own likelihood.
+/// Draws of a location-scale model that is no survival model from its own likelihood.
 ///
 /// Two kinds of fit stay with the approximation. One armed its Jeffreys prior, a term the density
 /// does not have. The other holds joint expectiles, whose Gaussian likelihood is only a working one.
