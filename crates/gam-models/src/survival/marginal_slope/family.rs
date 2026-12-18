@@ -332,9 +332,9 @@ pub(crate) enum SurvivalInterceptSlotKind {
     Exit = 1,
 }
 
-/// Per-row roots keyed by the complete calibration equation. Each slot's
-/// key and value share a mutex: concurrent trial writers cannot publish a
-/// value under another trial's key, even when an equation key recurs.
+/// Per-row roots keyed by the calibration equation ([`FlexRows::key`]). A cache serves the families of
+/// one fit problem, whose rows keep their law. Each slot's key and value share a mutex: concurrent trial
+/// writers cannot publish a value under another trial's key, even when an equation key recurs.
 pub(crate) struct SurvivalInterceptWarmStartCache {
     entry: Vec<std::sync::Mutex<Option<(u64, f64)>>>,
     exit: Vec<std::sync::Mutex<Option<(u64, f64)>>>,
@@ -408,48 +408,6 @@ mod intercept_cache_concurrency_tests {
         assert_eq!(cache.load(0, SurvivalInterceptSlotKind::Entry, 7), None);
         assert_eq!(cache.load(2, SurvivalInterceptSlotKind::Exit, 7), None);
     }
-}
-
-/// FNV-1a 64-bit key of one row's intercept calibration equation
-/// `T(a; q, slope, s, law, β_h, β_w) = Φ(∓q)`: the marginal index `q`, the
-/// slope, the probit frailty scale `s`, the row's finite latent law (nodes and
-/// log weights; `None` is the Gaussian law) and the deviation coefficients.
-/// These are every input the equation reads, so equal keys mean the same
-/// equation and a cached root is that equation's certified root. Keying only
-/// the deviation coefficients made the time, marginal and slope blocks share
-/// one key, so a cached "warm start" was the root of a different equation.
-/// The tag is non-zero (zero is remapped to one) so the cache's "never
-/// written" sentinel cannot collide with a real key.
-#[inline]
-pub(crate) fn hash_intercept_warm_start_key(
-    q: f64,
-    slope: f64,
-    probit_scale: f64,
-    law: Option<AnchorGrid<'_>>,
-    beta_h: Option<&Array1<f64>>,
-    beta_w: Option<&Array1<f64>>,
-) -> u64 {
-    let mut hash = Fnv1a::new();
-    hash.mix_byte(0xa3);
-    hash.mix_f64(q);
-    hash.mix_f64(slope);
-    hash.mix_f64(probit_scale);
-    hash.mix_byte(0xa4);
-    match law {
-        None => hash.mix_byte(0xff),
-        Some(grid) => {
-            for b in (grid.len() as u64).to_le_bytes() {
-                hash.mix_byte(b);
-            }
-            for (&node, &log_weight) in grid.nodes.iter().zip(grid.log_weights) {
-                hash.mix_f64(node);
-                hash.mix_f64(log_weight);
-            }
-        }
-    }
-    hash.mix_opt_beta(0xa1, beta_h);
-    hash.mix_opt_beta(0xa2, beta_w);
-    hash.finish_nonzero()
 }
 
 #[derive(Clone, Default)]
