@@ -19,8 +19,8 @@ use crate::index_quadrature::{
     interval_probe_point, shifted_polynomial, visit_polynomial_log_quadrature,
 };
 use crate::latent_anchor::{
-    AnchorGrid, LINEAR_RESIDUAL_FLOOR, LogTailResidual, anchor_residual_rounding,
-    smaller_tail_log_target, solve_log_tail_root,
+    AnchorGrid, LINEAR_RESIDUAL_FLOOR, LogTailResidual, LogTailRoot, anchor_residual_rounding,
+    log_derivatives, smaller_tail_log_target, solve_log_tail_root,
 };
 use gam_math::probability::{normal_cdf_and_pdf, signed_probit_logcdf_and_mills_ratio};
 use gam_math::special::logaddexp;
@@ -146,11 +146,11 @@ pub(crate) struct Piece<'n, const TERMS: usize> {
 #[derive(Clone, Copy)]
 struct ScaledSum {
     log_unit: f64,
-    sums: [f64; 4],
+    sums: [f64; 5],
 }
 
 impl ScaledSum {
-    const ZERO: Self = Self { log_unit: f64::NEG_INFINITY, sums: [0.0; 4] };
+    const ZERO: Self = Self { log_unit: f64::NEG_INFINITY, sums: [0.0; 5] };
 
     fn add(&mut self, mut other: Self) {
         if other.log_unit > self.log_unit {
@@ -165,6 +165,18 @@ impl ScaledSum {
     }
 }
 
+/// `[∂_a, ∂_a², ∂_a³, ∂_b] Φ(η)` over `φ(η)` from `[η, η_a, η_b, η_aa, η_aaa]`.
+#[inline]
+fn probability_derivatives([eta, by_a, by_b, by_aa, by_aaa]: [f64; 5]) -> [f64; 4] {
+    let square = by_a * by_a;
+    [
+        by_a,
+        by_aa - eta * square,
+        by_aaa - by_a * (3.0 * eta * by_aa - (eta * eta - 1.0) * square),
+        by_b,
+    ]
+}
+
 /// A row's index as a function of the intercept and the score.
 #[derive(Clone, Copy)]
 pub(crate) struct FlexIndex<'a, const TERMS: usize> {
@@ -176,7 +188,7 @@ pub(crate) struct FlexIndex<'a, const TERMS: usize> {
 
 impl<const TERMS: usize> FlexIndex<'_, TERMS> {
     /// The degree of `η_aa − η·η_a²`, which the calibration's second derivative integrates against
-    /// `φ(z)·φ(η)`.
+    /// `φ(z)·φ(η)`. The third only sets the length of a search's step.
     const TAIL_DEGREE: usize = 3 * TERMS - 5;
 
     /// The coefficients of the score warp and of the link deviation.
@@ -199,7 +211,7 @@ impl<const TERMS: usize> FlexIndex<'_, TERMS> {
             .map(|(curve, x)| curve.map_or(constant(0.0), |curve| *curve.at(x)))
     }
 
-    /// `[η, η_a, η_b, η_aa]` at the score `z` on the polynomials `warp` and `link`.
+    /// `[η, η_a, η_b, η_aa, η_aaa]` at the score `z` on the polynomials `warp` and `link`.
     #[inline]
     fn on_spans(
         &self,
@@ -207,16 +219,17 @@ impl<const TERMS: usize> FlexIndex<'_, TERMS> {
         z: f64,
         warp: &LocalPolynomial<TERMS>,
         link: &LocalPolynomial<TERMS>,
-    ) -> [f64; 4] {
+    ) -> [f64; 5] {
         let u = a + self.slope * z;
         let [h] = warp.derivatives(z);
-        let [w, slope, bend] = link.derivatives(u);
+        let [w, slope, bend, twist] = link.derivatives(u);
         let chi = self.scale * (1.0 + slope);
         [
             self.scale * (u + self.slope * h + w),
             chi,
             z * chi + self.scale * h,
             self.scale * bend,
+            self.scale * twist,
         ]
     }
 
@@ -224,7 +237,7 @@ impl<const TERMS: usize> FlexIndex<'_, TERMS> {
     #[inline]
     pub(crate) fn at(&self, a: f64, z: f64) -> [f64; 3] {
         let [warp, link] = self.spans(a, z);
-        let [eta, eta_a, eta_b, _] = self.on_spans(a, z, &warp, &link);
+        let [eta, eta_a, eta_b, ..] = self.on_spans(a, z, &warp, &link);
         [eta, eta_a, eta_b]
     }
 
@@ -336,7 +349,7 @@ impl<const TERMS: usize> FlexIndex<'_, TERMS> {
         Ok(log_dropped)
     }
 
-    /// `[ln T, T_a/T, T_aa/T, T_b/T, r]` of `T = E[Φ(sign·η(Z))]` at the intercept `a`: the event's
+    /// `[ln T, T_a/T, T_aa/T, T_aaa/T, T_b/T, r]` of `T = E[Φ(sign·η(Z))]` at the intercept `a`: the event's
     /// probability for `sign = 1` and its complement's for `sign = −1`. Every term is a positive
     /// probability, so nothing subtracts probabilities near one. `r` bounds the relative error of
     /// `T` as a sum: the rounding of the longest piece and of the pieces' sum, and the mass that the
@@ -349,21 +362,21 @@ impl<const TERMS: usize> FlexIndex<'_, TERMS> {
         law: CalibrationLaw<'_>,
         a: f64,
         sign: f64,
-    ) -> Result<[f64; 5], String> {
+    ) -> Result<[f64; 6], String> {
         let (mut pieces, mut longest) = (0_usize, 0_usize);
-        let mut sums = [0.0; 4];
+        let mut sums = [0.0; 5];
         let log_dropped = self.for_each_piece(law, a, sign, Self::TAIL_DEGREE, |piece| {
             (pieces, longest) = (pieces + 1, longest.max(piece.nodes.len()));
-            let mut own = [0.0; 4];
+            let mut own = [0.0; 5];
             for &(z, log_weight) in piece.nodes {
-                let [eta, eta_a, eta_b, eta_aa] = self.on_spans(a, z, &piece.warp, &piece.link);
-                let (probability, density) = normal_cdf_and_pdf(sign * eta);
+                let on_spans = self.on_spans(a, z, &piece.warp, &piece.link);
+                let (probability, density) = normal_cdf_and_pdf(sign * on_spans[0]);
                 let weight = log_weight.exp();
                 let density = sign * weight * density;
                 own[0] += weight * probability;
-                own[1] += density * eta_a;
-                own[2] += density * (eta_aa - eta * eta_a * eta_a);
-                own[3] += density * eta_b;
+                for (sum, by) in own[1..].iter_mut().zip(probability_derivatives(on_spans)) {
+                    *sum += density * by;
+                }
             }
             for (sum, own) in sums.iter_mut().zip(own) {
                 *sum += own;
@@ -376,13 +389,14 @@ impl<const TERMS: usize> FlexIndex<'_, TERMS> {
             self.for_each_piece(law, a, sign, Self::TAIL_DEGREE, |piece| {
                 let mut own = ScaledSum::ZERO;
                 for &(z, log_weight) in piece.nodes {
-                    let [eta, eta_a, eta_b, eta_aa] = self.on_spans(a, z, &piece.warp, &piece.link);
-                    let (log_probability, mills) = signed_probit_logcdf_and_mills_ratio(sign * eta);
-                    let density = sign * mills;
-                    let curvature = eta_aa - eta * eta_a * eta_a;
+                    let on_spans = self.on_spans(a, z, &piece.warp, &piece.link);
+                    let (log_probability, mills) =
+                        signed_probit_logcdf_and_mills_ratio(sign * on_spans[0]);
+                    let [by_a, by_aa, by_aaa, by_b] =
+                        probability_derivatives(on_spans).map(|by| sign * mills * by);
                     own.add(ScaledSum {
                         log_unit: log_weight + log_probability,
-                        sums: [1.0, density * eta_a, density * curvature, density * eta_b],
+                        sums: [1.0, by_a, by_aa, by_aaa, by_b],
                     });
                 }
                 total.add(own);
@@ -398,13 +412,13 @@ impl<const TERMS: usize> FlexIndex<'_, TERMS> {
                 self.slope
             ));
         }
-        let [by_a, by_aa, by_b] = slopes.map(|slope| slope / tail);
+        let [by_a, by_aa, by_aaa, by_b] = slopes.map(|slope| slope / tail);
         let dropped = if log_dropped == f64::NEG_INFINITY {
             0.0
         } else {
             (log_dropped - log_tail).exp()
         };
-        Ok([log_tail, by_a, by_aa, by_b, f64::EPSILON * (pieces + longest) as f64 + dropped])
+        Ok([log_tail, by_a, by_aa, by_aaa, by_b, f64::EPSILON * (pieces + longest) as f64 + dropped])
     }
 
     /// `T`'s derivatives over `T` at the fixed intercept `a`, in the coefficients of the score warp,
@@ -457,30 +471,28 @@ impl<const TERMS: usize> FlexIndex<'_, TERMS> {
         let sign = if survival_side { -1.0 } else { 1.0 };
         let log_target = smaller_tail_log_target(q);
         let logarithms = anchor_residual_rounding(log_target, 0);
-        // The last evaluation: the root is at most one step from it, short enough for the slope to
-        // follow to rounding.
-        let (mut last, mut slope, mut curvature) = (start, 0.0, 0.0);
-        let (a, _) = solve_log_tail_root(
+        let LogTailRoot { root, slope, .. } = solve_log_tail_root(
             start,
             survival_side,
             |a| {
-                let [log_tail, by_a, by_aa, _, summed] = self.log_tail(law, a, sign)?;
-                (last, slope, curvature) = (a, by_a, by_aa - by_a * by_a);
-                let (value, rounding) = (log_tail - log_target, logarithms + summed);
-                Ok(LogTailResidual { value, first: slope, second: curvature, rounding })
+                let [log_tail, by_a, by_aa, by_aaa, _, summed] = self.log_tail(law, a, sign)?;
+                Ok(LogTailResidual {
+                    value: log_tail - log_target,
+                    derivatives: log_derivatives([by_a, by_aa, by_aaa]),
+                    rounding: logarithms + summed,
+                })
             },
             "a flexible row's intercept",
             || format!("q={q}, slope={}", self.slope),
         )?;
-        let rate = slope + curvature * (a - last);
-        if !(rate.is_finite() && rate * sign > 0.0) {
+        if !(slope.is_finite() && slope * sign > 0.0) {
             return Err(format!(
-                "a flexible row's calibration does not rise with its intercept: d ln T/da={rate:.3e} \
-                 at intercept {a:.6e} (q={q:.6e}, slope={:.6e})",
+                "a flexible row's calibration does not rise with its intercept: d ln T/da={slope:.3e} \
+                 at intercept {root:.6e} (q={q:.6e}, slope={:.6e})",
                 self.slope
             ));
         }
-        Ok((a, rate))
+        Ok((root, slope))
     }
 
     /// `(ln P, ln(1 − P))` of `P = E[Φ(sign·η(U))]` at the intercept `a` under one arm's law of the
