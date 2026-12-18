@@ -32,10 +32,11 @@ pub trait JeffreysArming: CustomFamily + Clone {
 /// - A refusal carrying [`CustomFamilyError::jeffreys_arming_evidence`] arms the
 ///   refit from the caller's specs. There is no certified mode to start from. A
 ///   refusal without evidence is returned unchanged.
-/// - A certified fit whose own posterior is proved improper arms the refit,
-///   warm-started from the unarmed fit's coefficients and smoothing strengths:
-///   either its cone-truncated posterior, or, unconstrained, the posterior along
-///   a direction no penalty reaches (`ker(S_λ)` carrying singular information).
+/// - A certified fit whose own posterior is proved improper arms the refit. Where
+///   the cone-truncated posterior is, the constrained mode is finite, and the refit
+///   starts from its coefficients and smoothing strengths. Where the information is
+///   singular along a direction no penalty reaches, there is no mode, and the refit
+///   starts from the caller's specs.
 ///
 /// The armed fit publishes its evidence on
 /// `FitArtifacts::jeffreys_arming_evidence`.
@@ -97,7 +98,7 @@ pub fn fit_custom_family_arming_on_evidence_with_rho_prior<
 ///   returned as it is; a refusal whose `refusal_evidence` is `None` is
 ///   returned unchanged.
 /// - Otherwise `armed` solves the armed member once, given the evidence and,
-///   when the unarmed member certified, its outcome to warm-start from.
+///   when the unarmed member certified a finite mode, its outcome to warm-start from.
 ///
 /// The armed fit publishes its evidence on
 /// `FitArtifacts::jeffreys_arming_evidence`.
@@ -110,6 +111,11 @@ pub fn arm_on_evidence<T, E>(
     let (evidence, certified) = match unarmed {
         Ok(mut outcome) => match certified_fit_evidence(fit_of(&mut outcome)) {
             None => return Ok(outcome),
+            // The fit stopped somewhere on a likelihood ray. The armed prior is level that far
+            // out, and a refit from there would stop where it starts.
+            Some(evidence @ JeffreysArmingEvidence::ImproperPenaltyNullPosterior { .. }) => {
+                (evidence, None)
+            }
             Some(evidence) => (evidence, Some(outcome)),
         },
         Err(refusal) => match refusal_evidence(&refusal) {
