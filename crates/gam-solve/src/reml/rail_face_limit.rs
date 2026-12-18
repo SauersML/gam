@@ -61,35 +61,18 @@ impl RemlState<'_> {
         rho: &Array1<f64>,
         face: &[usize],
     ) -> Result<RailFaceLimitOutcome, EstimationError> {
-        // Scope clauses shared by BOTH closed forms: each names a criterion
-        // term (or a geometry) neither form models.
-        let outside = if self.linear_constraints.is_some() {
-            Some("the fit carries coefficient constraints, so the limit is a constrained optimum")
-        } else if matches!(
-            self.config.likelihood.spec.link,
-            InverseLink::Mixture(_) | InverseLink::BetaLogistic(_)
-        ) {
-            Some(
-                "the link has shape parameters, so the criterion is not one the closed forms model",
-            )
-        } else if !self
-            .rho_prior
-            .upper_tail_gradient_vanishes_everywhere(rho.len())
-        {
-            // Not `matches!(prior, Flat)`: `Gamma(1, 0)` is the same flat
-            // coordinate spelled differently, and an `Independent` prior can be
-            // flat on the face and configured elsewhere. The question is the
-            // one the λ=∞ law actually asks — does the prior's gradient survive
-            // into the tail — and `RhoPrior` carries the answer (#2450/#2427).
-            Some(
+        let mut outside = self.outside_every_closed_form();
+        // Not `matches!(prior, Flat)`: `Gamma(1, 0)` is the same flat
+        // coordinate spelled differently, and an `Independent` prior can be
+        // flat on the face and configured elsewhere. The question is the
+        // one the λ=∞ law actually asks — does the prior's gradient survive
+        // into the tail — and `RhoPrior` carries the answer (#2450/#2427).
+        if !self.rho_prior.upper_tail_gradient_vanishes_everywhere(rho.len()) {
+            outside = outside.or(Some(
                 "the rho-prior's gradient survives into the lambda -> infinity tail, so this \
                  criterion has no lambda = infinity face for the closed form to describe",
-            )
-        } else if !matches!(self.x, DesignMatrix::Dense(_)) {
-            Some("the design is not dense")
-        } else {
-            None
-        };
+            ));
+        }
         if let Some(reason) = outside {
             return Ok(RailFaceLimitOutcome::OutsideClosedForm {
                 reason: reason.to_string(),
@@ -99,15 +82,10 @@ impl RemlState<'_> {
             .x
             .try_to_dense_by_chunks("rail face limit")
             .map_err(EstimationError::RemlOptimizationFailed)?;
-        if reml_is_gaussian_identity(&self.config.likelihood) {
-            // The builder wants the response already net of any offset.
-            let mut response = self.y.to_owned();
-            if self.offset.len() == response.len() {
-                response -= &self.offset;
-            }
+        if self.config.likelihood.spec.is_gaussian_identity() {
             return Ok(gaussian_rail_face_limit(
                 design.view(),
-                response.view(),
+                (&self.y - &self.offset).view(),
                 self.weights,
                 self.canonical_penalties.as_slice(),
                 rho,
@@ -147,6 +125,22 @@ impl RemlState<'_> {
         self.laml_rail_face_limit_via_limit_fit(&design, rho, face)
     }
 
+    /// Why neither the λ→∞ nor the λ→0 form describes this fit, whatever its face.
+    fn outside_every_closed_form(&self) -> Option<&'static str> {
+        if self.linear_constraints.is_some() {
+            Some("the fit carries coefficient constraints, so the limit is a constrained optimum")
+        } else if matches!(
+            self.config.likelihood.spec.link,
+            InverseLink::Mixture(_) | InverseLink::BetaLogistic(_)
+        ) {
+            Some("the link has shape parameters, and no closed form models such a criterion")
+        } else if !matches!(self.x, DesignMatrix::Dense(_)) {
+            Some("the design is not dense")
+        } else {
+            None
+        }
+    }
+
     /// Build the analytic λ→0 (zero-smoothing) face law for `face` (ρ-block
     /// indices) at `rho`: the exact slopes `c′_j = ∂V/∂λ_j` at `λ_face = 0`
     /// (see [`crate::rho_optimizer::zero_smoothing_face`]).
@@ -159,25 +153,13 @@ impl RemlState<'_> {
         rho: &Array1<f64>,
         face: &[usize],
     ) -> Result<ZeroSmoothingFaceOutcome, EstimationError> {
-        let outside = if self.linear_constraints.is_some() {
-            Some("the fit carries coefficient constraints, so the limit is a constrained optimum")
-        } else if matches!(
-            self.config.likelihood.spec.link,
-            InverseLink::Mixture(_) | InverseLink::BetaLogistic(_)
-        ) {
-            Some(
-                "the link has shape parameters, so the criterion is not one the closed form models",
-            )
-        } else if !reml_is_gaussian_identity(&self.config.likelihood) {
-            Some(
+        let mut outside = self.outside_every_closed_form();
+        if !self.config.likelihood.spec.is_gaussian_identity() {
+            outside = outside.or(Some(
                 "the zero-smoothing closed form is derived for profiled-Gaussian REML; this \
                  family's criterion carries terms the form does not",
-            )
-        } else if !matches!(self.x, DesignMatrix::Dense(_)) {
-            Some("the design is not dense")
-        } else {
-            None
-        };
+            ));
+        }
         if let Some(reason) = outside {
             return Ok(ZeroSmoothingFaceOutcome::OutsideClosedForm {
                 reason: reason.to_string(),
@@ -202,13 +184,9 @@ impl RemlState<'_> {
             .x
             .try_to_dense_by_chunks("zero-smoothing face")
             .map_err(EstimationError::RemlOptimizationFailed)?;
-        let mut response = self.y.to_owned();
-        if self.offset.len() == response.len() {
-            response -= &self.offset;
-        }
         Ok(gaussian_zero_smoothing_face(
             design.view(),
-            response.view(),
+            (&self.y - &self.offset).view(),
             self.weights,
             self.canonical_penalties.as_slice(),
             rho,
