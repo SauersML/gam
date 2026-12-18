@@ -54,7 +54,7 @@ mod multinomial_row_weights_equal_repeated_rows;
 #[cfg(test)]
 mod multinomial_saved_model;
 #[cfg(test)]
-mod multinomial_separation_arming_2612;
+mod multinomial_separation;
 #[cfg(test)]
 mod penguin_species_2612;
 #[cfg(test)]
