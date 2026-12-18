@@ -45,6 +45,8 @@ use gam_models::survival::{
     PenaltyBlock, PenaltyBlocks, SurvivalBaselineOffsets, SurvivalTimeCovarInputs,
     WorkingModelSurvival, covariate_penalty_blocks, survival_event_code_from_value,
 };
+use gam_models::gamlss::{LocationScalePosterior, SavedRows};
+use gam_models::inference::model::FittedEstimator;
 use gam_models::inference::model_payload_builders::RealizedRawPenaltyTopology;
 use gam_models::wiggle::{
     CentredWarp, buildwiggle_block_input_from_orders, split_wiggle_penalty_orders,
@@ -126,11 +128,11 @@ fn saved_prior_weights(
 /// sampled the wrong target for any `--offset-column` GLM (#882, #2245
 /// finding 16).
 fn saved_offset(
-    model: &SavedModel,
+    column: Option<&str>,
     data: ArrayView2<'_, f64>,
     col_map: &HashMap<String, usize>,
 ) -> Result<Option<Array1<f64>>, String> {
-    match model.offset_column.as_deref() {
+    match column {
         Some(name) => {
             let idx = resolve_role_col(col_map, name, "offset")?;
             Ok(Some(data.column(idx).to_owned()))
@@ -152,7 +154,9 @@ fn saved_offset(
 /// * `Survival`: a Royston-Parmar or Weibull fit runs reflective HMC on its exact
 ///   posterior, inside the cone its time coefficients were fitted on, once for each
 ///   event type. Every other survival likelihood draws the Laplace posterior.
-/// * Location-scale GLM and bernoulli marginal-slope draw the Laplace
+/// * Gaussian and binomial location-scale models run the same sampler on their exact
+///   posterior, with the coefficients of a link wiggle inside their constraints.
+/// * The other location-scale models and bernoulli marginal-slope draw the Laplace
 ///   posterior, truncated to the persisted coefficient cone whenever the fit
 ///   certified one. Transformation-normal always draws its persisted
 ///   monotonicity-cone-truncated posterior with the exact reflective HMC of
@@ -173,6 +177,9 @@ pub fn sample_saved_model(
         PredictModelClass::Standard => {
             sample_standard(model, data, col_map, training_headers, cfg)
         }
+        PredictModelClass::GaussianLocationScale | PredictModelClass::BinomialLocationScale => {
+            sample_location_scale(model, data, col_map, training_headers, cfg)
+        }
         // The remaining classes have no exact sampler and draw from the Laplace
         // (Gaussian) approximation of the posterior around the fitted
         // joint mode, using the saved penalised Hessian. This is the
@@ -181,12 +188,6 @@ pub fn sample_saved_model(
         // but lets every downstream consumer (credible intervals,
         // posterior predictive, etc.) keep working uniformly across
         // model classes.
-        PredictModelClass::GaussianLocationScale => {
-            sample_approximation(model, cfg, "gaussian location-scale posterior")
-        }
-        PredictModelClass::BinomialLocationScale => {
-            sample_approximation(model, cfg, "binomial location-scale posterior")
-        }
         PredictModelClass::DispersionLocationScale => {
             sample_approximation(model, cfg, "dispersion location-scale posterior")
         }
@@ -408,6 +409,49 @@ fn sample_approximation(
     }
 }
 
+/// Draws of a Gaussian or binomial location-scale model from its own likelihood.
+///
+/// Two kinds of fit stay with the approximation. One armed its Jeffreys prior, a term the density
+/// does not have. The other holds joint expectiles, whose Gaussian likelihood is only a working one.
+fn sample_location_scale(
+    model: &SavedModel,
+    data: ArrayView2<'_, f64>,
+    col_map: &HashMap<String, usize>,
+    training_headers: Option<&Vec<String>>,
+    cfg: &SamplingConfig,
+) -> Result<PosteriorSamples, String> {
+    let fit = fit_result_from_saved_model_for_prediction(model)?;
+    if *model.estimator() != FittedEstimator::Likelihood
+        || fit.artifacts.jeffreys_arming_evidence.is_some()
+    {
+        return sample_approximation(model, cfg, "location-scale posterior");
+    }
+    saved_cone(model, &fit).map_err(|reason| format!("location-scale posterior: {reason}"))?;
+    let response = parse_formula(&model.formula)?.response;
+    let response = data.column(resolve_role_col(col_map, &response, "response")?).to_owned();
+    let offset = |column: &Option<String>| -> Result<Array1<f64>, String> {
+        Ok(saved_offset(column.as_deref(), data, col_map)?
+            .unwrap_or_else(|| Array1::zeros(data.nrows())))
+    };
+    let posterior = LocationScalePosterior::of_saved(
+        model,
+        SavedRows {
+            data,
+            col_map,
+            training_headers,
+            response,
+            prior_weights: saved_prior_weights(model, data, col_map)?,
+            offset: offset(&model.offset_column)?,
+            offset_noise: offset(&model.noise_offset_column)?,
+        },
+    )
+    .map_err(|reason| format!("location-scale posterior: {reason}"))?;
+    let chain = || -> LogDensity<'_> {
+        Box::new(|beta, gradient| posterior.log_density(beta, gradient))
+    };
+    sample_saved_posterior(&fit, cfg, Some(&chain))
+}
+
 fn sample_standard(
     model: &SavedModel,
     data: ArrayView2<'_, f64>,
@@ -541,7 +585,7 @@ fn sample_standard(
     // The warp's penalties are matrix products, symmetric up to their rounding.
     let penalty = (&penalty + &penalty.t()) / 2.0;
 
-    let saved_offset_vec = saved_offset(model, data, col_map)?;
+    let saved_offset_vec = saved_offset(model.offset_column.as_deref(), data, col_map)?;
     let base_offset =
         saved_offset_vec.unwrap_or_else(|| Array1::<f64>::zeros(design.design.nrows()));
     let offset_vec = design
@@ -1028,7 +1072,7 @@ fn sample_survival(
     // its time derivative.
     for eta in [&mut eta_offset_entry, &mut eta_offset_exit] {
         *eta += &covariates.affine_offset;
-        if let Some(offset) = saved_offset(model, data, col_map)? {
+        if let Some(offset) = saved_offset(model.offset_column.as_deref(), data, col_map)? {
             *eta += &offset;
         }
     }
@@ -1378,5 +1422,160 @@ mod tests {
         let error = sample_approximation(&SavedModel::from_payload(payload), &config, "draws")
             .expect_err("a wiggle without its cone");
         assert!(error.contains("saved no posterior cut to the constraints"), "{error}");
+    }
+
+    /// A Gaussian location-scale model of `rows`, pairs of `x` and `y`, with its data.
+    fn location_scale_model(
+        formula: &str,
+        rows: &[[f64; 2]],
+    ) -> (SavedModel, gam_data::EncodedDataset) {
+        use gam_models::fit_orchestration::{FitConfig, fit_formula_to_payload};
+
+        let records = rows
+            .iter()
+            .map(|[x, y]| vec![format!("{x:.17e}"), format!("{y:.17e}")].into())
+            .collect();
+        let headers = vec!["x".to_string(), "y".to_string()];
+        let data = gam_data::encode_recordswith_inferred_schema(headers, records).expect("encode");
+        let config = FitConfig {
+            family: Some("gaussian".to_string()),
+            noise_formula: Some("1".to_string()),
+            ..FitConfig::default()
+        };
+        let payload =
+            fit_formula_to_payload(formula.to_string(), &data, &config).expect("a fitted model");
+        (SavedModel::from_payload(payload), data)
+    }
+
+    fn draws_of(
+        model: &SavedModel,
+        data: &gam_data::EncodedDataset,
+        n_samples: usize,
+    ) -> PosteriorSamples {
+        let columns = data.column_map();
+        let config = SamplingConfig { n_samples, seed: 4 };
+        let headers = model.training_headers.as_ref();
+        sample_saved_model(model, data.values.view(), &columns, headers, &config).expect("draws")
+    }
+
+    /// Twelve rows and three coefficients: the mean and both 2.5 % points of the draws are those of
+    /// numerical integration over the coefficients. The normal law around the fit misses the scale,
+    /// whose maximum ignores what the line took from the residuals.
+    #[test]
+    fn location_scale_draws_are_those_of_the_integrated_posterior() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(12);
+        let rows: Vec<[f64; 2]> = (0..12)
+            .map(|i| f64::from(i) / 5.5 - 1.0)
+            .map(|x| [x, 3.0 + 2.0 * x + standard_normal(&mut rng)])
+            .collect();
+        let (model, data) = location_scale_model("y ~ linear(x, double_penalty=false)", &rows);
+        let fit = fit_result_from_saved_model_for_prediction(&model).expect("saved fit");
+        assert_eq!((fit.beta.len(), fit.lambdas.len()), (3, 0));
+        let spread = fit.beta_covariance().expect("a covariance").diag().mapv(f64::sqrt);
+        let columns = data.column_map();
+        let zeros = Array1::zeros(rows.len());
+        let posterior = LocationScalePosterior::of_saved(
+            &model,
+            SavedRows {
+                data: data.values.view(),
+                col_map: &columns,
+                training_headers: model.training_headers.as_ref(),
+                response: data.values.column(columns["y"]).to_owned(),
+                prior_weights: Array1::ones(rows.len()),
+                offset: zeros.clone(),
+                offset_noise: zeros,
+            },
+        )
+        .expect("the density");
+
+        // Each coefficient from 6 deviations below the fit to 9 above it.
+        const STEPS: usize = 50;
+        let node = |j: usize, k: usize| fit.beta[j] + spread[j] * (0.3 * k as f64 - 6.0);
+        let mut gradient = Array1::zeros(3);
+        let peak = posterior.log_density(&fit.beta, &mut gradient).expect("a density at the fit");
+        let mut marginals = Array2::<f64>::zeros((3, STEPS));
+        for (a, b, c) in cube(STEPS) {
+            let beta = ndarray::array![node(0, a), node(1, b), node(2, c)];
+            let value = posterior.log_density(&beta, &mut gradient).expect("a density everywhere");
+            let mass = (value - peak).exp();
+            for (j, k) in [a, b, c].into_iter().enumerate() {
+                marginals[[j, k]] += mass;
+            }
+        }
+        let quantile = |j: usize, level: f64| {
+            let row = marginals.row(j);
+            let target = level * row.sum();
+            let mut below = 0.0;
+            for k in 1..STEPS {
+                let cell = (row[k - 1] + row[k]) / 2.0;
+                if below + cell >= target {
+                    // The density is a line on the cell, so its mass up to `t` is a quadratic.
+                    let (left, rise, wanted) = (row[k - 1], row[k] - row[k - 1], target - below);
+                    let t = 2.0 * wanted / (left + (left * left + 2.0 * rise * wanted).sqrt());
+                    return node(j, k - 1) + t * (node(j, k) - node(j, k - 1));
+                }
+                below += cell;
+            }
+            panic!("the grid ends before the {level} point of coefficient {j}");
+        };
+
+        let draws = draws_of(&model, &data, 20_000);
+        let normal = sample_normal_approximation(
+            &model,
+            &SamplingConfig { n_samples: 20_000, seed: 4 },
+            "the normal law",
+        )
+        .expect("normal draws");
+        let empirical = |samples: &Array2<f64>, j: usize, level: f64| {
+            let mut column = samples.column(j).to_vec();
+            column.sort_by(f64::total_cmp);
+            column[(level * column.len() as f64) as usize]
+        };
+        let error = 1.0 / draws.ess.sqrt();
+        for j in 0..3 {
+            let row = marginals.row(j);
+            let mean = (0..STEPS).map(|k| row[k] * node(j, k)).sum::<f64>() / row.sum();
+            let off = (draws.posterior_mean[j] - mean).abs() / spread[j];
+            assert!(off < 6.0 * error + 0.01, "mean of coefficient {j}: off by {off:.3}");
+            for level in [0.025, 0.975] {
+                let off = (empirical(&draws.samples, j, level) - quantile(j, level)) / spread[j];
+                assert!(
+                    off.abs() < 18.0 * error + 0.02,
+                    "the {level} point of coefficient {j}: off by {off:.3} deviations"
+                );
+            }
+        }
+        let missed = (quantile(2, 0.975) - empirical(&normal.samples, 2, 0.975)) / spread[2];
+        assert!(missed > 0.2, "the normal law misses the scale's upper point by {missed:.3}");
+    }
+
+    fn cube(side: usize) -> impl Iterator<Item = (usize, usize, usize)> {
+        (0..side * side * side).map(move |i| (i / (side * side), i / side % side, i % side))
+    }
+
+    /// The units of the response are only units: a response 1024 times as large gives the same
+    /// draws, with the location 1024 times as large and the log scale higher by `ln 1024`. A power
+    /// of two leaves every rounding of the standardized fit as it was.
+    #[test]
+    fn location_scale_draws_follow_the_units_of_the_response() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(1024);
+        let rows: Vec<[f64; 2]> = (0..150)
+            .map(|i| f64::from(i) / 37.0 - 2.0)
+            .map(|x| [x, x.tanh() + 0.2 * standard_normal(&mut rng)])
+            .collect();
+        let larger: Vec<[f64; 2]> = rows.iter().map(|[x, y]| [*x, 1024.0 * y]).collect();
+        let [first, second] = [&rows, &larger].map(|rows| {
+            let (model, data) = location_scale_model("y ~ s(x)", rows);
+            draws_of(&model, &data, 200).samples
+        });
+        let scale = first.ncols() - 1;
+        for (small, large) in first.rows().into_iter().zip(second.rows()) {
+            for j in 0..scale {
+                let error = (large[j] / 1024.0 - small[j]).abs();
+                assert!(error <= 1e-6 * (1.0 + small[j].abs()), "coefficient {j}: {error:.2e}");
+            }
+            let error = (large[scale] - 1024_f64.ln() - small[scale]).abs();
+            assert!(error <= 1e-6, "log scale: {error:.2e}");
+        }
     }
 }
