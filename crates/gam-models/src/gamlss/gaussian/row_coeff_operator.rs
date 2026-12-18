@@ -198,47 +198,6 @@ impl RowCoeffOperator {
             .push(scratch);
     }
 
-    /// Exact diagonal of the assembled operator, `O(n · Σ_a p_a)`.
-    ///
-    /// `H = Σ_{pairs} X_aᵀ diag(c) X_b (+ transpose when a ≠ b)`, so a pair
-    /// contributes diagonal mass only when both channels read the SAME
-    /// coefficients: `Σ_i c_i · X_a[i,j]²` for `a == b`, and
-    /// `2 Σ_i c_i · X_a[i,j] · X_b[i,j]` for distinct channels of one block.
-    /// Cross-block pairs land strictly off the block diagonal.
-    ///
-    /// This is what lets a matvec-only workspace hand
-    /// `exact_newton_joint_hessian_source_from_workspace` a complete
-    /// operator source: the resolver requires a finite diagonal (probe +
-    /// preconditioner) alongside the HVP, and returning `None` there makes
-    /// every joint-workspace fit of the family fail at the inner-solve
-    /// boundary with "supplied no inner-solve curvature source" (#2299).
-    pub(crate) fn diagonal(&self) -> Array1<f64> {
-        let mut diag = Array1::<f64>::zeros(self.dim);
-        for pair in &self.pair_coeffs {
-            let (a, b) = (&self.channels[pair.a], &self.channels[pair.b]);
-            if a.range != b.range {
-                continue;
-            }
-            let mut block = diag.slice_mut(s![a.range.clone()]);
-            if pair.a == pair.b {
-                let squares = a.design.matrix().diag_gram(&pair.coeff);
-                block += &squares.expect("one finite coefficient per row");
-                continue;
-            }
-            for rows in exact_design_row_chunks(self.nrows, 2 * a.range.len()) {
-                let left = a.design.rows(rows.clone());
-                let right = b.design.rows(rows.clone());
-                let lines = left.rows().into_iter().zip(right.rows());
-                for ((left, right), c) in lines.zip(pair.coeff.slice(s![rows])) {
-                    for ((entry, x_a), x_b) in block.iter_mut().zip(left).zip(right) {
-                        *entry += 2.0 * c * x_a * x_b;
-                    }
-                }
-            }
-        }
-        diag
-    }
-
     /// The rows `rows` of every channel's design.
     fn design_rows(&self, rows: Range<usize>) -> Vec<CowArray<'_, f64, Ix2>> {
         self.channels.iter().map(|ch| ch.design.rows(rows.clone())).collect()
@@ -664,59 +623,6 @@ mod pair_gram_identity_tests {
             "the rebuilt operator read a stale pair-gram table: cached {cached}, fresh {fresh}, \
              before {before}"
         );
-    }
-}
-
-#[cfg(test)]
-mod diagonal_exactness_tests {
-    use super::*;
-    use gam_problem::HyperOperator;
-
-    /// The closed-form diagonal must match the dense assembly entry-for-entry
-    /// across every pair kind: same-channel (`a == a`), distinct channels on
-    /// one block (`2·c·X_a[i,j]·X_b[i,j]` — the mean-wiggle basis/basis_d1
-    /// layout), and cross-block pairs (no diagonal mass).
-    #[test]
-    fn diagonal_matches_dense_assembly_for_every_pair_kind() {
-        let n = 23;
-        let (p0, p1) = (4, 3);
-        let mix = |i: usize, j: usize, salt: usize| -> f64 {
-            (((i * 31 + j * 17 + salt * 101) % 97) as f64 / 48.5) - 1.0
-        };
-        let x_eta = SharedDesign::new(Array2::from_shape_fn((n, p0), |(i, j)| mix(i, j, 1)));
-        let basis = SharedDesign::new(Array2::from_shape_fn((n, p1), |(i, j)| mix(i, j, 2)));
-        let basis_d1 = SharedDesign::new(Array2::from_shape_fn((n, p1), |(i, j)| mix(i, j, 3)));
-        let c0 = Array1::from_shape_fn(n, |i| 0.4 + mix(i, 0, 4).abs());
-        let c1 = Array1::from_shape_fn(n, |i| mix(i, 0, 5));
-        let c2 = Array1::from_shape_fn(n, |i| mix(i, 0, 6));
-        let c3 = Array1::from_shape_fn(n, |i| 0.3 + mix(i, 0, 7).abs());
-        let c4 = Array1::from_shape_fn(n, |i| mix(i, 0, 8));
-        let op = RowCoeffOperator::new(
-            p0 + p1,
-            vec![(0..p0, x_eta), (p0..p0 + p1, basis), (p0..p0 + p1, basis_d1)],
-            vec![
-                (0, 0, c0), // same channel, block 0
-                (0, 1, c1), // cross block: no diagonal mass
-                (0, 2, c2), // cross block: no diagonal mass
-                (1, 1, c3), // same channel, block 1
-                (1, 2, c4), // distinct channels sharing block 1
-            ],
-            n,
-        );
-        let diag = op.diagonal();
-        let total = p0 + p1;
-        assert_eq!(diag.len(), total);
-        for j in 0..total {
-            let mut e = Array1::<f64>::zeros(total);
-            e[j] = 1.0;
-            let column = op.mul_vec(&e);
-            assert!(
-                (diag[j] - column[j]).abs() <= 1e-12 * (1.0 + column[j].abs()),
-                "diagonal entry {j}: closed-form {} vs dense {}",
-                diag[j],
-                column[j]
-            );
-        }
     }
 }
 

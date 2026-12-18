@@ -271,29 +271,6 @@ impl<const K: usize, F: ChannelRowFamily<K>> ExactNewtonJointHessianWorkspace
         Ok(Some(self.hessian.to_dense()))
     }
 
-    fn hessian_matvec_available(&self) -> bool {
-        true
-    }
-
-    fn hessian_matvec(&self, v: &Array1<f64>) -> Result<Option<Array1<f64>>, String> {
-        if v.len() != self.hessian.dim {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "joint Hessian of dimension {} applied to {} entries",
-                    self.hessian.dim,
-                    v.len()
-                ),
-            }
-            .into());
-        }
-        Ok(Some(self.hessian.mul_vec(v)))
-    }
-
-    /// The curvature source needs a finite diagonal next to the product (#2299).
-    fn hessian_diagonal(&self) -> Result<Option<Array1<f64>>, String> {
-        Ok(Some(self.hessian.diagonal()))
-    }
-
     fn directional_derivative(&self, u: &Array1<f64>) -> Result<Option<Array2<f64>>, String> {
         Ok(self
             .directional_derivative_operator(u)?
