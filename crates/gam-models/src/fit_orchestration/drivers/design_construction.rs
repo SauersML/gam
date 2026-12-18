@@ -2429,126 +2429,6 @@ fn xt_diag_x_dense(x: ArrayView2<'_, f64>, w: ArrayView1<'_, f64>) -> Result<Arr
     Ok(gam_linalg::faer_ndarray::fast_xt_diag_x(&x, &w))
 }
 
-/// `tr(C·S)` for a posterior covariance `C` and a PSD penalty `S`, accumulated
-/// as a sum of squares.
-///
-/// The obvious spelling — `Σ_ij C_ij·S_ji` — sums mixed-sign products of two
-/// PSD matrices, and on a penalized fit it cancels catastrophically: measured
-/// `Σ|terms| / |Σ terms|` on a second-difference penalty rose from 8.4e1 at
-/// λ=1 to **3.9e13 at λ=1e12**, where the computed trace has no significant
-/// digits left. That is not a tolerance problem, and no backward-error bound
-/// repairs it — a forward-error bound is linear in `Σ|terms|`, so a *correct*
-/// bound over a cancelling sum is correctly enormous (issue #2470).
-///
-/// Factor both operands instead. With `S = RᵀR` (`penalty_matrix_root`) and
-/// `C = L·Lᵀ` (Cholesky; `C` is a principal submatrix of an SPD inverse, hence
-/// SPD),
-///
-/// ```text
-/// tr(C·S) = tr(C·RᵀR) = tr(R·C·Rᵀ) = ‖R·L‖_F²
-/// ```
-///
-/// and every summand is a square. Measured ratio: **exactly 1.000 at every λ**.
-///
-/// Factoring only the penalty is NOT enough, and the near-miss is worth
-/// recording: accumulating `Σ_i (R·C·Rᵀ)_ii` gives a clean *outer* sum, because
-/// those diagonal entries are non-negative — but each one is itself the
-/// mixed-sign quadratic form `rᵢᵀ·C·rᵢ`, which cancels by **6.4e13** at λ=1e12,
-/// worse than the elementwise form. The cancellation moves one level down,
-/// where an error bound taken over the outer sum cannot see it. A sum of
-/// squares is the only shape with nothing to cancel at either level.
-fn trace_of_factored_product(
-    penalty_root: &Array2<f64>,
-    covariance: &Array2<f64>,
-) -> Result<f64, String> {
-    let m = covariance.nrows();
-    if m != covariance.ncols() {
-        return Err(SmoothError::dimension_mismatch(
-            "trace_of_factored_product needs a square covariance",
-        )
-        .into());
-    }
-    if penalty_root.ncols() != m {
-        return Err(SmoothError::dimension_mismatch(
-            "trace_of_factored_product penalty root and covariance disagree on the block width",
-        )
-        .into());
-    }
-    if penalty_root
-        .iter()
-        .chain(covariance.iter())
-        .any(|value| !value.is_finite())
-    {
-        return Err("trace_of_factored_product requires finite factors".to_string());
-    }
-    if m == 0 || penalty_root.nrows() == 0 {
-        return Ok(0.0);
-    }
-    // `C = V·W·Vᵀ` with `W ≥ 0` (the block is a principal submatrix of an SPD
-    // inverse), so `L = V·W^{1/2}` is a PSD factor. A negative eigenvalue here
-    // is roundoff on an exactly-zero one, not a direction of negative variance;
-    // clamping at zero is what keeps `L` real, and a materially negative one
-    // would have been refused when the covariance was certified.
-    use gam_linalg::faer_ndarray::FaerEigh as _;
-    let (eigenvalues, eigenvectors) = covariance.eigh(faer::Side::Lower).map_err(|err| {
-        format!("trace_of_factored_product could not factor the covariance block: {err}")
-    })?;
-    let mut covariance_factor = eigenvectors;
-    for (col, eigenvalue) in eigenvalues.iter().enumerate() {
-        let scale = eigenvalue.max(0.0).sqrt();
-        covariance_factor
-            .column_mut(col)
-            .mapv_inplace(|v| v * scale);
-    }
-    let scaled = penalty_root.dot(&covariance_factor);
-    let mut trace = gam_math::sparse_grid::CompensatedSum::default();
-    for value in scaled.iter() {
-        let term = value * value;
-        if !term.is_finite() {
-            return Err("trace_of_factored_product term is not representable".to_string());
-        }
-        trace.add(term);
-    }
-    let trace = trace.value();
-    if !trace.is_finite() {
-        return Err("trace_of_factored_product sum is not representable".to_string());
-    }
-    Ok(trace)
-}
-
-fn certify_bounded_edf_interval(
-    value: f64,
-    lower: f64,
-    upper: f64,
-    dimension: usize,
-    label: &str,
-) -> Result<f64, EstimationError> {
-    if !(value.is_finite() && lower.is_finite() && upper.is_finite() && lower <= upper) {
-        crate::bail_invalid_estim!(
-            "{label} has invalid EDF interval/value: value={value}, interval=[{lower}, {upper}]"
-        );
-    }
-    let scale = 1.0_f64.max(value.abs()).max(lower.abs()).max(upper.abs());
-    // A dense trace has p^2 rounded products/additions. This is a backward-
-    // error allowance for that declared operation count, not a statistical
-    // projection: values materially outside the mathematical interval fail.
-    let allowed = 256.0 * f64::EPSILON * (dimension.max(1) as f64).powi(2) * scale;
-    if value < lower {
-        if lower - value <= allowed {
-            return Ok(lower);
-        }
-    } else if value > upper {
-        if value - upper <= allowed {
-            return Ok(upper);
-        }
-    } else {
-        return Ok(value);
-    }
-    crate::bail_invalid_estim!(
-        "{label}={value} lies outside [{lower}, {upper}] by more than the dense-trace backward-error allowance {allowed}"
-    )
-}
-
 /// Tolerance for the profiled dispersion's root on `ln phi`: the residual
 /// `|ln g(phi) - ln phi|` it accepts, and the width of the bracket that certifies
 /// the root to that resolution.
@@ -2575,11 +2455,23 @@ fn bounded_penalty_sum(penalties: &[PenaltySpec], lambdas: &Array1<f64>, p: usiz
     s_lambda
 }
 
+/// The effective degrees of freedom of a bounded fit, from its latent `precision`
+/// `H = H_data + Σ_k λ_k S_k` at unit dispersion.
+///
+/// With `S_k = RᵀR` the penalty trace of a block is `λ_k·tr(H⁻¹S_k) = λ_k·Σ_c r_cᵀH⁻¹r_c`,
+/// solved for the rows `r_c` of `R` against the factor of `H`. A finished inverse can't give
+/// it. Where a penalty has shrunk its block away, `H⁻¹` has eigenvalues near `1/λ_k` beside
+/// the large ones of the directions no penalty holds. They are rounded on the scale of the
+/// largest, and `λ_k` multiplies that rounding: a block of rank 12 traced `12 + 2.6e-6`.
+///
+/// The curvature of a bounded coefficient includes the score of its transform and can be
+/// negative, so `H ⪰ λ_k S_k` is certified for each block and not assumed.
 fn exact_bounded_edf(
     penalties: &[PenaltySpec],
     lambdas: &Array1<f64>,
-    latent_cov: &Array2<f64>,
-) -> Result<(Vec<f64>, Vec<f64>, f64), EstimationError> {
+    precision: &Array2<f64>,
+) -> Result<gam_solve::estimate::EdfBundle, EstimationError> {
+    use gam_solve::estimate::reml::reml_outer_engine::penalty_matrix_root;
     if penalties.len() != lambdas.len() {
         crate::bail_invalid_estim!(
             "bounded EDF penalty/lambda mismatch: {} penalties vs {} lambdas",
@@ -2587,112 +2479,80 @@ fn exact_bounded_edf(
             lambdas.len()
         );
     }
-    if latent_cov.nrows() != latent_cov.ncols() {
-        crate::bail_invalid_estim!("bounded EDF covariance must be square");
-    }
-
-    let p = latent_cov.nrows();
-    let mut s_lambda = Array2::<f64>::zeros((p, p));
-    let mut edf_by_block = Vec::with_capacity(penalties.len());
-    // Raw per-block penalty trace tr_kk = λ_kk·tr(H⁻¹S_kk) (issue #1219).
-    let mut penalty_block_trace = Vec::with_capacity(penalties.len());
-    let mut trace_sum = gam_math::sparse_grid::CompensatedSum::default();
-
-    for (k, ps) in penalties.iter().enumerate() {
-        let lambda_k = lambdas[k];
-        if !(lambda_k.is_finite() && lambda_k >= 0.0) {
+    let invalid = |error: String| EstimationError::InvalidInput(format!("bounded EDF: {error}"));
+    let p = precision.nrows();
+    let factor = gam_linalg::utils::certified_spd_factorize(
+        precision,
+        gam_linalg::roundoff::SymmetricAssembly::Mirrored,
+        "bounded latent posterior precision",
+    )
+    .map_err(|error| invalid(error.to_string()))?;
+    let solve = |values: &mut [f64]| -> Result<(), EstimationError> {
+        let solved = factor
+            .solve(&Array1::from_vec(values.to_vec()))
+            .map_err(|error| invalid(error.to_string()))?;
+        for (slot, value) in values.iter_mut().zip(solved.solution()) {
+            *slot = *value;
+        }
+        Ok(())
+    };
+    let inverse_one_norm = gam_linalg::condition::estimate_inverse_one_norm(p, solve, solve)?;
+    let mut traces = Vec::with_capacity(penalties.len());
+    let mut bands = Vec::with_capacity(penalties.len());
+    let mut ranks = Vec::with_capacity(penalties.len());
+    let mut rank_bounds = Vec::with_capacity(penalties.len());
+    for (k, (penalty, &lambda)) in penalties.iter().zip(lambdas).enumerate() {
+        if !(lambda.is_finite() && lambda >= 0.0) {
             crate::bail_invalid_estim!(
-                "bounded EDF smoothing strength at block {k} must be finite and non-negative, got {lambda_k}"
+                "bounded EDF smoothing strength at block {k} must be finite and non-negative, got {lambda}"
             );
         }
-        match ps {
+        let (start, matrix) = match penalty {
             PenaltySpec::Block {
                 local, col_range, ..
-            } => {
-                s_lambda
-                    .slice_mut(ndarray::s![col_range.clone(), col_range.clone()])
-                    .scaled_add(lambda_k, local);
-                // Compute penalty rank from the block-local matrix directly.
-                let penalty_rank =
-                    local
-                        .nrows()
-                        .saturating_sub(estimate_penalty_nullity(local).map_err(|e| {
-                            EstimationError::InvalidInput(format!("bounded EDF rank failed: {e}"))
-                        })?);
-                // Trace only involves the block slice of latent_cov.
-                let cov_block = latent_cov.slice(ndarray::s![col_range.clone(), col_range.clone()]);
-                // The rank oracle is deliberately left on `estimate_penalty_nullity`
-                // above: this root is used for the ACCUMULATION only, and adopting
-                // the root's rank here would move published per-block EDF, which
-                // is a separate, measured increment (#2469).
-                //
-                // THE STATED REASON NO LONGER HOLDS AND THE DECISION IS NOW
-                // UNJUSTIFIED RATHER THAN WRONG (#1561). This said "the two
-                // disagree — `penalty_matrix_root` cuts at `n·ε·λmax` and
-                // `spectral_tolerance` at `n·1e-10·λmax`, a factor of 4.5e5".
-                // `0f72c1e70e` (#2901) moved `spectral_tolerance` to the
-                // eigensolver's own band, which is `n·ε·λmax`: the factor of
-                // 4.5e5 is gone and the two cut at the same place. Whether they
-                // now AGREE on this block's rank is a measurement, not a
-                // reading — equal cutoffs on two different matrices (a root's
-                // singular values against a Gram's eigenvalues) need not give
-                // equal counts, which is the `√ε`-versus-`ε` gap. Left as it
-                // stands, with the reason corrected, because changing it moves
-                // published EDF and that needs the increment #2469 describes.
-                let penalty_root =
-                    gam_solve::estimate::reml::reml_outer_engine::penalty_matrix_root(local)
-                        .map_err(EstimationError::InvalidInput)?;
-                let trace_k = lambda_k
-                    * trace_of_factored_product(&penalty_root, &cov_block.to_owned())
-                        .map_err(EstimationError::InvalidInput)?;
-                trace_sum.add(trace_k);
-                penalty_block_trace.push(trace_k);
-                let p_k = penalty_rank as f64;
-                edf_by_block.push(certify_bounded_edf_interval(
-                    p_k - trace_k,
-                    0.0,
-                    p_k,
-                    p,
-                    &format!("bounded EDF block {k}"),
-                )?);
-            }
-            PenaltySpec::Dense(m) => {
-                s_lambda.scaled_add(lambda_k, m);
-                let penalty_rank = p.saturating_sub(estimate_penalty_nullity(m).map_err(|e| {
-                    EstimationError::InvalidInput(format!("bounded EDF rank failed: {e}"))
-                })?);
-                let penalty_root =
-                    gam_solve::estimate::reml::reml_outer_engine::penalty_matrix_root(m)
-                        .map_err(EstimationError::InvalidInput)?;
-                let trace_k = lambda_k
-                    * trace_of_factored_product(&penalty_root, latent_cov)
-                        .map_err(EstimationError::InvalidInput)?;
-                trace_sum.add(trace_k);
-                penalty_block_trace.push(trace_k);
-                let p_k = penalty_rank as f64;
-                edf_by_block.push(certify_bounded_edf_interval(
-                    p_k - trace_k,
-                    0.0,
-                    p_k,
-                    p,
-                    &format!("bounded EDF block {k}"),
-                )?);
-            }
-        }
+            } => (col_range.start, local),
+            PenaltySpec::Dense(matrix) => (0, matrix),
+        };
+        let root = penalty_matrix_root(matrix).map_err(invalid)?;
+        let (trace, band) = if root.nrows() == 0 {
+            (0.0, 0.0)
+        } else {
+            let mut rhs = Array2::<f64>::zeros((p, root.nrows()));
+            rhs.slice_mut(ndarray::s![start..start + root.ncols(), ..])
+                .assign(&root.t());
+            let (solution, _) = factor
+                .solve_matrix(&rhs)
+                .map_err(|error| invalid(error.to_string()))?;
+            gam_linalg::roundoff::solved_penalty_trace(
+                lambda,
+                rhs.view(),
+                solution.view(),
+                precision.view(),
+                inverse_one_norm,
+            )
+            .map_err(invalid)?
+        };
+        traces.push(trace);
+        bands.push(band);
+        ranks.push(root.nrows());
+        rank_bounds.push(gam_solve::estimate::numerical_rank_bound(
+            precision.view(),
+            (matrix * lambda).view(),
+            start,
+            gam_runtime::resource::MemoryGovernor::global(),
+        )?);
     }
-
-    let nullity_total = estimate_penalty_nullity(&s_lambda)
-        .map_err(|e| EstimationError::InvalidInput(format!("bounded EDF nullity failed: {e}")))?
-        as f64;
-    let trace_sum = trace_sum.value();
-    let edf_total = certify_bounded_edf_interval(
-        p as f64 - trace_sum,
-        nullity_total,
-        p as f64,
+    // The directions no penalty holds are a property of the penalties, whatever their strengths.
+    let joint = bounded_penalty_sum(penalties, &Array1::ones(penalties.len()), p);
+    let joint_rank = penalty_matrix_root(&joint).map_err(invalid)?.nrows();
+    gam_solve::estimate::penalized_edf_bundle_within_bands(
+        &traces,
+        &bands,
+        &rank_bounds,
+        &ranks,
         p,
-        "bounded total EDF",
-    )?;
-    Ok((edf_by_block, penalty_block_trace, edf_total))
+        (p - joint_rank) as f64,
+    )
 }
 
 /// Certified, unperturbed posterior-precision inverse for a bounded fit.
@@ -3081,11 +2941,7 @@ fn fit_bounded_term_collection_with_design(
                 .map_err(EstimationError::InvalidInput)?;
             let mut precision = h_fit * phi;
             precision += &bounded_penalty_sum(&fit_penalties, &lambdas_unit, p_fit);
-            let cov = certified_bounded_posterior_covariance(
-                &precision,
-                "bounded Gaussian profiled-scale posterior precision",
-            )?;
-            let (_, _, edf) = exact_bounded_edf(&fit_penalties, &lambdas_unit, &cov)?;
+            let edf = exact_bounded_edf(&fit_penalties, &lambdas_unit, &precision)?.edf_total;
             let rss = -2.0 * unit_state.log_likelihood;
             let sigma = certified_profiled_gaussian_scale(rss, n_obs - edf, "bounded Gaussian")?;
             // A residual no larger than the rounding of `y - offset - X beta` is
@@ -3267,23 +3123,21 @@ fn fit_bounded_term_collection_with_design(
     };
     // EDF `p − Σ_k λ_k tr(H_latent⁻¹ S_k)` is computed in the *latent*
     // (untransformed) coordinate system the penalties `fit_penalties` live in,
-    // so it needs the latent posterior covariance `(H_latent + S_λ)⁻¹`, not the
-    // user-scale one. Invert the same latent precision that produced the
-    // reported user precision so the two are an exact transform pair. The EDF
-    // sets the dispersion the fit was solved at, so it is formed whether or not
-    // the covariance is asked for.
-    let latent_cov = certified_bounded_posterior_covariance(
-        &latent_precision,
-        "bounded latent posterior precision",
-    )?;
+    // so it reads the latent precision `H_latent + S_λ` that produced the
+    // reported user precision. The EDF sets the dispersion the fit was solved
+    // at, so it is formed whether or not the covariance is asked for.
+    let gam_solve::estimate::EdfBundle {
+        edf_total,
+        edf_by_block,
+        penalty_block_trace,
+        rank_bound: edf_rank_bound,
+    } = exact_bounded_edf(&fit_penalties, &lambdas, &latent_precision)?;
     // The penalty the fit minimised, in the coordinates it acts on: user-scale
     // penalties are conditioned into `s_lambda_internal`, which leaves their
     // quadratic form unchanged, and a latent shrinkage ridge reads the latent
     // coordinate it is centred on.
     let penalty_term = latent_beta.dot(&s_lambda_internal.dot(&latent_beta));
     let deviance = -2.0 * eta_state.log_likelihood;
-    let (edf_by_block, penalty_block_trace, edf_total) =
-        exact_bounded_edf(&fit_penalties, &lambdas, &latent_cov)?;
 
     // Dispersion. The bounded fit's working weight is scale-free for a profiled
     // Gaussian (`W = priorweights`), so the unscaled penalized Hessian carries
@@ -3402,7 +3256,7 @@ fn fit_bounded_term_collection_with_design(
             let inf = FitInference {
                 edf_by_block,
                 penalty_block_trace,
-                edf_rank_bound: Vec::new(),
+                edf_rank_bound,
                 edf_total,
                 smoothing_correction,
                 smoothing_correction_method: fit.smoothing_correction_method(),
