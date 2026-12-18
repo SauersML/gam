@@ -2336,27 +2336,8 @@ pub fn assemble_competing_risks_cif_from_endpoints(
                 cif_flat[endpoint * n_times + time_idx] = previous_cif[endpoint].clamp(0.0, 1.0);
             }
             previous_total_cumulative += total_increment;
-            // Derive `S(t)` from the stored cause-specific CIFs at this time so
-            // that the competing-risks closure identity
-            //   Σ_k F_k(t) + S(t) = 1
-            // holds bit-exactly. Computing `S` independently as
-            // `exp(-Σ_k H_k(t))` and then comparing against the (clamped, ratio-
-            // split) Σ F_k introduces O(machine-eps) closure error because the
-            // float increments
-            //   ΔF_k = S_left·(1-exp(-ΔH))·ΔH_k/ΔH_total
-            // do not sum to `S_left - S_new` bit-exactly. By summing the stored
-            // CIFs in the same left-fold order as `slice.iter().sum::<f64>()`
-            // and defining `S := 1.0 - Σ F_k`, the IEEE-754 round-trip
-            //   (1.0 - f) + f
-            // restores the identity for finite f ∈ [0, 1]. The mathematically
-            // consistent survival value `exp(-H_total)` is still tracked up to
-            // ulp-level precision because the ΔF_k construction matches
-            // `S_left - S_new` to leading order.
-            let mut fsum_at_t = 0.0_f64;
-            for endpoint in 0..n_endpoints {
-                fsum_at_t += cif_flat[endpoint * n_times + time_idx];
-            }
-            surv_row[time_idx] = (1.0_f64 - fsum_at_t).clamp(0.0, 1.0);
+            // From the total hazard itself: `1 − Σ F_k` is zero once that hazard passes about 37.
+            surv_row[time_idx] = (-previous_total_cumulative).exp();
         }
         Ok((cif_flat, surv_row))
     };
@@ -2688,6 +2669,18 @@ mod tests {
         }
         assert!((result.cif[0][[0, 2]] + result.cif[1][[0, 2]] - 1.0).abs() < 1e-12);
         assert_eq!(result.overall_survival[[0, 2]], 0.0);
+    }
+
+    /// Few survive, but not nobody.
+    #[test]
+    fn overall_survival_keeps_its_digits_at_a_large_hazard() {
+        let cumulative = [array![[1.0, 20.0]], array![[2.0, 30.0]]];
+        let times = array![1.0, 2.0];
+        let result = assemble_competing_risks_cif_from_endpoints(times.view(), &cumulative)
+            .expect("assemble CIF");
+        for (found, exact) in result.overall_survival.iter().zip([(-3.0_f64).exp(), (-50.0_f64).exp()]) {
+            assert!((found / exact - 1.0).abs() < 1e-14, "{found}, exactly {exact}");
+        }
     }
 
     /// Rows whose columns are all time columns.
