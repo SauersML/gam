@@ -30,7 +30,6 @@ pub(crate) fn run_fit_response_geometry(args: &FitArgs, geometry: &str) -> CliRe
     let fit_config = crate::config_resolve::parse_fit_config_json(Some(&config))?;
     let factors = fit_factor_columns(&named, &fit_config)?;
     let dataset = load_dataset_with_factors(&args.data, &columns, &factors)?;
-    require_dataset_rows("fit", &args.data, dataset.values.nrows())?;
     let request = ResponseGeometryRequest {
         geometry: geometry.to_string(),
         response_columns: args.response_columns.clone(),
@@ -102,7 +101,6 @@ pub(crate) fn run_predict_response_geometry(args: &PredictArgs) -> CliResult<()>
     let model = load(&args.model)?;
     let dataset = load_datasetwith_model_schema_extra(&args.new_data, model.template(), &[])?;
     let rows = dataset.values.nrows();
-    require_dataset_rows("predict", &args.new_data, rows)?;
     let ids = IdColumn::read(&args.new_data, args.id_column.as_deref(), rows)?;
     let response = model.predict(dataset)?;
     let columns: Vec<(&str, Vec<f64>)> = model

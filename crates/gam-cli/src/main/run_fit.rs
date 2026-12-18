@@ -80,9 +80,7 @@ pub(crate) fn load_fit_dataset(
         fit_required_columns(&parse_formula(formula)?, config)?.into_iter().collect()
     };
     let factors = fit_factor_columns(formula, config)?;
-    let dataset = load_dataset_with_factors(path, &columns, &factors)?;
-    require_dataset_rows("fit", path, dataset.values.nrows())?;
-    Ok(dataset)
+    load_dataset_with_factors(path, &columns, &factors)
 }
 
 /// Mistakes that would otherwise show as a syntax error, or only after the fit.

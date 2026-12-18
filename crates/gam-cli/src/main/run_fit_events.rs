@@ -2,7 +2,7 @@
 //! forecasts histories from a saved one. Both write a JSON document.
 
 use crate::cli_args::{EventTablesArgs, FitEventsArgs, ForecastEventsArgs};
-use crate::cli_errors::CliResult;
+use crate::cli_errors::{CliError, CliResult};
 use crate::model_build::print_inference_summary;
 use crate::text_table::{TextTable, declared_marks, write_json};
 use gam::families::custom_family::BlockwiseFitOptions;
@@ -24,7 +24,7 @@ struct EventTables<'a> {
 }
 
 impl<'a> EventTables<'a> {
-    fn read(args: &'a EventTablesArgs) -> Result<Self, String> {
+    fn read(args: &'a EventTablesArgs) -> CliResult<Self> {
         Ok(Self {
             subjects: TextTable::read(&args.subjects)?,
             events: TextTable::read(&args.events)?,
@@ -36,15 +36,18 @@ impl<'a> EventTables<'a> {
     /// the kind of each mark; a measured mark's row has its value in the optional column
     /// `value`, which is empty elsewhere. A segment's row is its row in the covariates
     /// table; without that table everybody has row zero throughout.
-    fn histories(&self, marks: &[usize], kinds: &[MarkKind]) -> Result<Vec<SubjectHistory>, String> {
+    fn histories(&self, marks: &[usize], kinds: &[MarkKind]) -> CliResult<Vec<SubjectHistory>> {
         let ids = self.subjects.column("id")?;
         let index: HashMap<&str, usize> = ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
         if index.len() < ids.len() {
-            return Err("the subjects table names a subject in two rows".to_string());
+            let message = "the subjects table names a subject in two rows";
+            return Err(CliError::data(message.to_string()));
         }
         let position = |id: &str, table: &str| {
             index.get(id).copied().ok_or_else(|| {
-                format!("subject {id:?} of the {table} table is not in the subjects table")
+                CliError::data(format!(
+                    "subject {id:?} of the {table} table is not in the subjects table"
+                ))
             })
         };
         let mut histories: Vec<SubjectHistory> = ids
@@ -67,10 +70,13 @@ impl<'a> EventTables<'a> {
             vec![""; times.len()]
         };
         for (((id, time), &mark), value) in self.events.column("id")?.into_iter().zip(times).zip(marks).zip(values) {
-            let value = (!value.is_empty())
-                .then(|| value.parse::<f64>().map_err(|_| format!("the value {value:?} of a measured mark is not a number")))
-                .transpose()?;
-            histories[position(id, "events")?].record(kinds, time, mark, value).map_err(|e| e.to_string())?;
+            let value = match value {
+                "" => None,
+                text => Some(text.parse::<f64>().map_err(|_| {
+                    CliError::data(format!("the value {text:?} of a measured mark is not a number"))
+                })?),
+            };
+            histories[position(id, "events")?].record(kinds, time, mark, value)?;
         }
         if let Some(table) = &self.covariates {
             let starts = table.numbers("start")?;
@@ -95,13 +101,13 @@ impl<'a> EventTables<'a> {
     fn covariate_matrix(
         &self,
         names: &[String],
-        mut coded: impl FnMut(usize, &[&str]) -> Result<Vec<f64>, String>,
-    ) -> Result<Array2<f64>, String> {
+        mut coded: impl FnMut(usize, &[&str]) -> CliResult<Vec<f64>>,
+    ) -> CliResult<Array2<f64>> {
         let Some(table) = &self.covariates else {
             return if names.is_empty() {
                 Ok(Array2::zeros((1, 0)))
             } else {
-                Err(format!("the model has the covariates {names:?}, so it needs --covariates"))
+                Err(format!("the model has the covariates {names:?}, so it needs --covariates").into())
             };
         };
         let mut matrix = Array2::zeros((table.rows.len(), names.len()));
@@ -113,13 +119,15 @@ impl<'a> EventTables<'a> {
 
     /// The reference stratum of every subject, from `column` of the subjects table; zero
     /// without one.
-    fn strata(&self, column: Option<&str>) -> Result<Vec<usize>, String> {
+    fn strata(&self, column: Option<&str>) -> CliResult<Vec<usize>> {
         let Some(name) = column else {
             return Ok(vec![0; self.subjects.rows.len()]);
         };
         let index = |cell: &str| {
             cell.parse::<usize>().map_err(|_| {
-                format!("reference stratum {cell:?} in column {name:?} must be a nonnegative integer index")
+                CliError::data(format!(
+                    "reference stratum {cell:?} in column {name:?} must be a nonnegative integer index"
+                ))
             })
         };
         self.subjects.column(name)?.into_iter().map(index).collect()
@@ -144,10 +152,10 @@ fn forecast_json(f: &gam::event_history::Forecast) -> Value {
 pub(crate) fn run_forecast_events(args: ForecastEventsArgs) -> CliResult<()> {
     let predictor = EventHistoryPredictor::load(&args.model)?;
     if args.tables.horizons_after_exit.is_empty() {
-        return Err("a forecast needs --horizons-after-exit".to_string().into());
+        return Err("a forecast needs --horizons-after-exit".into());
     }
     let tables = EventTables::read(&args.tables)?;
-    let mark = |label| mark_index_of(predictor.mark_names(), label).map_err(|e| e.to_string());
+    let mark = |label| mark_index_of(predictor.mark_names(), label);
     let marks = tables.events.column("mark")?.into_iter().map(mark).collect::<Result<Vec<_>, _>>()?;
     let histories = tables.histories(&marks, predictor.mark_kinds())?;
     let names = predictor.covariate_names();
@@ -158,15 +166,15 @@ pub(crate) fn run_forecast_events(args: ForecastEventsArgs) -> CliResult<()> {
                 Ok(number) if levels.is_empty() => CovariateValue::Number(number),
                 _ => CovariateValue::Label(cell.to_string()),
             };
-            code_covariate_value(&names[j], levels, value).map_err(|e| e.to_string())
+            code_covariate_value(&names[j], levels, value)
         };
-        cells.iter().map(code).collect()
+        Ok(cells.iter().map(code).collect::<Result<_, _>>()?)
     })?;
     let strata = tables.strata(args.tables.reference_stratum.as_deref())?;
     let mut document = Map::new();
     document.insert("marks".to_string(), json!(predictor.mark_names()));
     insert_forecasts(&mut document, &predictor, covariates.view(), &histories, &strata, &args.tables)?;
-    Ok(write_json(args.tables.out.as_deref(), &Value::Object(document))?)
+    write_json(args.tables.out.as_deref(), &Value::Object(document))
 }
 
 /// The forecast of every history that is under follow-up at the cutoff, if there is one, and beside
@@ -179,26 +187,24 @@ fn insert_forecasts(
     histories: &[SubjectHistory],
     strata: &[usize],
     args: &EventTablesArgs,
-) -> Result<(), String> {
+) -> CliResult<()> {
     let mut forecasts = Vec::with_capacity(histories.len());
     for (history, &stratum) in histories.iter().zip(strata) {
         let history = match args.forecast_cutoff {
             Some(cutoff) if cutoff <= history.entry || cutoff > history.exit => continue,
-            Some(cutoff) => &history.prefix(cutoff, predictor.mark_kinds()).map_err(|e| e.to_string())?,
+            Some(cutoff) => &history.prefix(cutoff, predictor.mark_kinds())?,
             None => history,
         };
         let horizons: Vec<f64> = args.horizons_after_exit.iter().map(|h| history.exit + h).collect();
         let request = ForecastRequest { history, covariates, stratum, horizons: &horizons, future: &[] };
-        let informed = predictor.forecast(&request).map_err(|e| e.to_string())?;
+        let informed = predictor.forecast(&request)?;
         let row = history.covariate_row_at(history.exit, false);
-        let alone = predictor
-            .population_forecast(&PopulationForecastRequest {
-                start: history.exit,
-                horizons: &horizons,
-                future: &[FutureSegment { start: history.exit, covariates: covariates.row(row).to_vec() }],
-                stratum,
-            })
-            .map_err(|e| e.to_string())?;
+        let alone = predictor.population_forecast(&PopulationForecastRequest {
+            start: history.exit,
+            horizons: &horizons,
+            future: &[FutureSegment { start: history.exit, covariates: covariates.row(row).to_vec() }],
+            stratum,
+        })?;
         let mut entry = forecast_json(&informed);
         entry["id"] = json!(history.id);
         entry["without_history"] = forecast_json(&alone);
@@ -269,12 +275,11 @@ pub(crate) fn run_fit_events(args: FitEventsArgs) -> CliResult<()> {
     if args.marks.is_empty() && event_marks.is_empty() {
         return Err(
             "the events table has no rows, so the marks must be declared with --marks name:kind,..."
-                .to_string()
                 .into(),
         );
     }
-    let (mark_names, mark_kinds, marks) = resolve_mark_vocabulary(declared_marks(&args.marks)?, &event_marks)
-        .map_err(|e| e.to_string())?;
+    let (mark_names, mark_kinds, marks) =
+        resolve_mark_vocabulary(declared_marks(&args.marks)?, &event_marks)?;
     let subjects = tables.histories(&marks, &mark_kinds)?;
     let covariate_names = tables.covariate_names();
     let mut covariate_levels = Vec::with_capacity(covariate_names.len());
@@ -314,9 +319,8 @@ pub(crate) fn run_fit_events(args: FitEventsArgs) -> CliResult<()> {
         &formulas,
         BlockwiseFitOptions::default(),
         reference,
-    )
-    .map_err(|e| e.to_string())?;
-    let predictor = EventHistoryPredictor::of(&fit, &cohort).map_err(|e| e.to_string())?;
+    )?;
+    let predictor = EventHistoryPredictor::of(&fit, &cohort)?;
     // Before anything that may be refused, such as a horizon: the fit is the costly part.
     if let Some(path) = &args.save_model {
         predictor.save(path)?;
@@ -420,9 +424,8 @@ pub(crate) fn run_fit_events(args: FitEventsArgs) -> CliResult<()> {
     if fit.rank() > 0 {
         let mut states = Vec::with_capacity(cohort.subjects.len());
         for (i, subject) in cohort.subjects.iter().enumerate() {
-            let state = predictor
-                .latent_state(cohort.covariates.view(), subject, subject_stratum[i])
-                .map_err(|e| e.to_string())?;
+            let state =
+                predictor.latent_state(cohort.covariates.view(), subject, subject_stratum[i])?;
             states.push(json!({
                 "id": subject.id,
                 "time": state.times,
@@ -493,11 +496,8 @@ pub(crate) fn run_fit_events(args: FitEventsArgs) -> CliResult<()> {
     );
     let mut pits = Vec::new();
     for (i, subject) in cohort.subjects.iter().enumerate() {
-        pits.extend(
-            predictor
-                .predictive_pit(cohort.covariates.view(), subject, subject_stratum[i])
-                .map_err(|e| e.to_string())?,
-        );
+        let stratum = subject_stratum[i];
+        pits.extend(predictor.predictive_pit(cohort.covariates.view(), subject, stratum)?);
     }
     summary.insert("pit_spells".to_string(), json!(pits.len()));
     summary.insert(
@@ -511,5 +511,5 @@ pub(crate) fn run_fit_events(args: FitEventsArgs) -> CliResult<()> {
     if !args.tables.horizons_after_exit.is_empty() {
         insert_forecasts(&mut summary, &predictor, cohort.covariates.view(), &cohort.subjects, &subject_stratum, &args.tables)?;
     }
-    Ok(write_json(args.tables.out.as_deref(), &Value::Object(summary))?)
+    write_json(args.tables.out.as_deref(), &Value::Object(summary))
 }

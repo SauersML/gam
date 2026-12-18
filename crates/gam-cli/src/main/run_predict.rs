@@ -29,34 +29,24 @@ fn predict_conformal(
     table: &Dataset,
     extras: &[String],
     options: &PredictOptions<'_>,
-) -> Result<Prediction, String> {
-    let labeled = |flag: &str, path: &Path| {
+) -> CliResult<Prediction> {
+    let labeled = |path: &Path| -> CliResult<Dataset> {
         let response =
             gam::terms::inference::formula_dsl::formula_response_column(&model.payload().formula)
-                .ok_or_else(|| {
-                    format!("{flag}: could not resolve the response column from the saved formula")
-                })?;
-        let columns = [extras, &[response]].concat();
-        let rows = load_datasetwith_model_schema_extra(path, model, &columns)?;
-        require_dataset_rows(&format!("predict {flag}"), path, rows.values.nrows())?;
-        Ok::<_, String>(rows)
+                .ok_or("could not resolve the response column from the saved formula")?;
+        load_datasetwith_model_schema_extra(path, model, &[extras, &[response]].concat())
     };
     match (args.training_data.as_deref(), args.calibration.as_deref()) {
         (None, None) => Err(
             "predict --conformal needs its labeled rows: pass --training-data <the table the \
              model was fit on> for the exact full-conformal set, or --calibration <a held-out \
              labeled table> for the split-conformal band"
-                .to_string(),
+                .into(),
         ),
-        (Some(_), Some(_)) => {
-            Err("--training-data and --calibration are mutually exclusive".to_string())
-        }
-        (Some(path), None) => {
-            full_conformal_prediction(model, table, &labeled("--training-data", path)?, options)
-                .map_err(|error| error.to_string())
-        }
+        // The parser refuses both together.
+        (Some(path), _) => Ok(full_conformal_prediction(model, table, &labeled(path)?, options)?),
         (None, Some(path)) => {
-            split_conformal_prediction(model, table, &labeled("--calibration", path)?, options)
+            Ok(split_conformal_prediction(model, table, &labeled(path)?, options)?)
         }
     }
 }
@@ -93,7 +83,7 @@ pub(crate) fn run_predict(args: PredictArgs) -> CliResult<()> {
                     .to_string()
                     .into());
             }
-            return Ok(run_predict_multinomial(&args, &saved)?);
+            return run_predict_multinomial(&args, &saved);
         }
     };
     let (offset_column, noise_offset_column) = effective_predict_offset_columns(&model, &args);
@@ -110,7 +100,6 @@ pub(crate) fn run_predict(args: PredictArgs) -> CliResult<()> {
         .collect();
     let ds = load_datasetwith_model_schema_extra(&args.new_data, &model, &extras)?;
     let rows = ds.values.nrows();
-    require_dataset_rows("predict", &args.new_data, rows)?;
     let ids = IdColumn::read(&args.new_data, args.id_column.as_deref(), rows)?;
     let options = PredictOptions {
         level: (args.uncertainty || args.conformal).then_some(args.level),
@@ -179,11 +168,6 @@ pub(crate) fn run_transformation_score(args: TransformationScoreArgs) -> CliResu
         extras.push(offset_column.to_string());
     }
     let dataset = load_datasetwith_model_schema_extra(&args.labelled_data, &model, &extras)?;
-    require_dataset_rows(
-        "transformation-score",
-        &args.labelled_data,
-        dataset.values.nrows(),
-    )?;
     let ids = IdColumn::read(
         &args.labelled_data,
         args.id_column.as_deref(),
@@ -221,7 +205,6 @@ pub(crate) fn run_latent_residual(args: LatentResidualArgs) -> CliResult<()> {
         .into_iter()
         .collect::<Vec<_>>();
     let dataset = load_datasetwith_model_schema_columns(&args.data, &model, &columns)?;
-    require_dataset_rows("latent-residual", &args.data, dataset.values.nrows())?;
     let ids = IdColumn::read(
         &args.data,
         args.id_column.as_deref(),

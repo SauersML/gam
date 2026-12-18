@@ -43,7 +43,6 @@ fn print_multicoordinate_alo(alo: &gam_predict::SavedModelAloDiagnostics) {
 pub(crate) fn run_diagnose(args: DiagnoseArgs) -> CliResult<()> {
     let model = load_formula_model(&args.model, "diagnose")?;
     let ds = load_datasetwith_model_schema_for_diagnostics(&args.data, &model)?;
-    require_dataset_rows("diagnose", &args.data, ds.values.nrows())?;
     let observed = gam_predict::SavedAloObservations::read(&model, &ds)?;
     let input = gam_predict::saved_alo_input(&model, &ds)
         .map_err(|error| CliError::from(error).context("diagnose cannot replay this model"))?;

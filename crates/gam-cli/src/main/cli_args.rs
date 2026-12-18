@@ -687,16 +687,6 @@ pub(crate) fn parse_time_basis_cli(raw: &str) -> Result<String, String> {
     }
 }
 
-pub(crate) fn require_dataset_rows(command: &str, path: &Path, rows: usize) -> Result<(), String> {
-    if rows == 0 {
-        return Err(format!(
-            "{command} input '{}' has no rows; refusing to write an empty result",
-            path.display()
-        ));
-    }
-    Ok::<(), _>(())
-}
-
 pub(crate) fn default_output_path_from_model(model: &Path, suffix: &str) -> PathBuf {
     let stem = model
         .file_stem()

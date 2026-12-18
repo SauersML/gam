@@ -1,14 +1,26 @@
 use super::*;
 
+/// A table without rows is refused by every command: there is nothing to fit, and the result for
+/// it would be an empty file.
+fn refuse_empty(path: &Path, dataset: Dataset) -> CliResult<Dataset> {
+    if dataset.values.nrows() == 0 {
+        return Err(CliError::data(format!("'{}' has no rows", path.display())));
+    }
+    Ok(dataset)
+}
+
 /// Load the `columns` of a file, or all of them if none is named, and read those in `factors` as
 /// labels although they may hold numbers.
 pub(crate) fn load_dataset_with_factors(
     path: &Path,
     columns: &[String],
     factors: &BTreeSet<String>,
-) -> Result<Dataset, gam::data::DataError> {
+) -> CliResult<Dataset> {
     let factors = factors.iter().map(String::as_str).collect();
-    gam::data::load_dataset_projected_with_categorical_roles(path, columns, &factors)
+    refuse_empty(
+        path,
+        gam::data::load_dataset_projected_with_categorical_roles(path, columns, &factors)?,
+    )
 }
 
 /// Load a dataset for a *post-fit diagnostic* command (diagnose / sample /
@@ -68,6 +80,7 @@ pub(crate) fn load_datasetwith_model_schema_columns(
     // The typed `DataError` keeps its advice through `?`: a NaN cell or an
     // unseen level names its column, row and remedy on the `help:` line.
     let dataset = load_dataset_auto_with_schema_projected(path, schema, policy, columns)?;
+    let dataset = refuse_empty(path, dataset)?;
     if let Some(unseen) = model
         .unseen_numeric_factor_levels(&dataset.headers, dataset.values.view())
         .into_iter()

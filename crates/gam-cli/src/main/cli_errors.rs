@@ -1,5 +1,7 @@
 use super::*;
 use gam::ErrorCategory;
+use gam::event_history::EventHistoryError;
+use gam_predict::conformal_routes::FullConformalError;
 use gam_predict::response_geometry::ResponseGeometryError;
 
 pub(crate) type CliResult<T> = Result<T, CliError>;
@@ -21,6 +23,11 @@ pub(crate) struct CliError {
 impl CliError {
     fn new(message: String, category: ErrorCategory) -> Self {
         Self { message, advice: None, category }
+    }
+
+    /// A table that a command can't use.
+    pub(crate) fn data(message: String) -> Self {
+        Self::new(message, ErrorCategory::Data)
     }
 
     /// A defect of this program.
@@ -51,12 +58,6 @@ impl From<String> for CliError {
 impl From<&str> for CliError {
     fn from(message: &str) -> Self {
         Self::from(message.to_string())
-    }
-}
-
-impl From<CliError> for String {
-    fn from(error: CliError) -> Self {
-        error.message
     }
 }
 
@@ -93,6 +94,30 @@ impl From<gam::inference::model::FittedModelError> for CliError {
 impl From<gam_problem::saved_model::SavedModelError> for CliError {
     fn from(error: gam_problem::saved_model::SavedModelError) -> Self {
         Self::new(error.to_string(), error.error_category())
+    }
+}
+
+impl From<EventHistoryError> for CliError {
+    fn from(error: EventHistoryError) -> Self {
+        let category = match error {
+            EventHistoryError::InvalidInput { .. } => ErrorCategory::Formula,
+            EventHistoryError::NumericalFailure { .. }
+            | EventHistoryError::ReferenceStep { .. }
+            | EventHistoryError::Fit { .. } => ErrorCategory::Convergence,
+        };
+        Self::new(error.to_string(), category)
+    }
+}
+
+impl From<FullConformalError> for CliError {
+    fn from(error: FullConformalError) -> Self {
+        let category = match error {
+            FullConformalError::PriorWeights { .. } | FullConformalError::Unsupported(_) => {
+                ErrorCategory::Formula
+            }
+            FullConformalError::Failed(_) => ErrorCategory::Data,
+        };
+        Self::new(error.to_string(), category)
     }
 }
 
