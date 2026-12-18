@@ -5,10 +5,7 @@ use libm::erfc;
 
 mod normal_table;
 mod weighted_chi_square;
-pub use normal_table::{
-    NORMAL_CDF_RELATIVE_ERROR, NORMAL_CDF_UNDERFLOW_FLOOR, NORMAL_SCALED_TAIL_RELATIVE_ERROR,
-    normal_cdf_and_pdf, normal_scaled_tail,
-};
+pub use normal_table::{NORMAL_CDF_RELATIVE_ERROR, NORMAL_CDF_UNDERFLOW_FLOOR, normal_cdf_and_pdf};
 use statrs::function::beta::{beta_reg, inv_beta_reg, ln_beta};
 pub use weighted_chi_square::{
     TailProbability, WeightedChiSquareTerm, signed_weighted_chi_square_sf,
@@ -1621,9 +1618,6 @@ pub fn normal_logcdf_derivatives(x: f64) -> [f64; 5] {
 /// and not from `erfcx`.
 const LEFT_CONTINUED_FRACTION_SWITCH: f64 = -4.0;
 
-/// An upper bound on `√(π/2) = 1.2533…`, the largest Mills ratio `R(t)` over `t ≥ 0`.
-const HALF_PI_ROOT_UPPER: f64 = 1.26;
-
 /// The Laplace continued-fraction **correction** to the left-tail Mills ratio,
 ///
 /// `q(t) = λ(−t) − t = 1/(t + 2/(t + 3/(...)))`,   `λ(x) = φ(x)/Φ(x)`,
@@ -1683,85 +1677,6 @@ fn mills_correction_at_depth<const ORDERS: usize>(t: f64, depth: u32) -> [f64; O
         q = p.map(|p| value * p);
     }
     q
-}
-
-/// Why [`normal_left_tail_ratios`] refused its arguments.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum NormalLeftTailError {
-    /// The argument is NaN or infinite.
-    NonFiniteArgument { value: f64 },
-    /// The argument, within its rounding, may lie right of the origin, outside the left tail.
-    PositiveArgument { value: f64 },
-    /// The argument's rounding bound is negative, NaN or infinite.
-    InvalidArgumentRounding { bound: f64 },
-}
-
-/// The left tail's two Mills ratios at `x ≤ 0`, each with a rigorous bound on its absolute
-/// error.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct NormalLeftTailRatios {
-    /// `Φ(x)/φ(x) = 1/λ(x)` with `λ = φ/Φ`: Mills' ratio `R` at `−x`.
-    pub cdf_over_density: f64,
-    /// Bound on the absolute error of `cdf_over_density`.
-    pub cdf_over_density_rounding: f64,
-    /// `E[(x + E)₊]/φ(x) = 1 + x·Φ(x)/φ(x) = q(x)/λ(x)`, with `q = λ + x` and
-    /// `E ~ N(0, 1)`.
-    pub positive_part_over_density: f64,
-    /// Bound on the absolute error of `positive_part_over_density`.
-    pub positive_part_over_density_rounding: f64,
-}
-
-/// `Φ(x)/φ(x)` and `E[(x + E)₊]/φ(x)` for `x ≤ 0`, without subtracting nearly equal
-/// quantities and with a rigorous bound on each absolute error. No libm call enters, and
-/// every bound rests on IEEE-754 semantics. Write `t = −x`, `R = 1/λ` and
-/// `N = q/λ = 1 − t·R`.
-///
-/// Both come from the table route (see [`normal_scaled_tail`] and
-/// `normal_table::positive_part_ratio`): `R = √(2π)·Q` and `N` from its own table, so
-/// `1 − t·R` is never formed. Their bounds are the proven constants
-/// [`NORMAL_SCALED_TAIL_RELATIVE_ERROR`] and `POSITIVE_PART_RATIO_RELATIVE_ERROR` times the
-/// values, plus the constant's and the quotient's rounding. The proofs run in
-/// `normal_table`'s tests against certified double-double moments.
-///
-/// **Argument rounding.** `x_rounding` bounds the computed argument's error, and the interval
-/// it spans must stay in `x ≤ 0`. There `|∂_x R| = N ≤ 1`, `|N′| ≤ R ≤ √(π/2)` and
-/// `|R′| = |zR − 1| ≤ 1`, so `1/λ` moves by at most `(N + √(π/2)·δ)·δ` and `q/λ` by at most
-/// `(R + δ)·δ`.
-pub fn normal_left_tail_ratios(x: f64, x_rounding: f64) -> Result<NormalLeftTailRatios, NormalLeftTailError> {
-    if !x.is_finite() {
-        return Err(NormalLeftTailError::NonFiniteArgument { value: x });
-    }
-    if !(x_rounding.is_finite() && x_rounding >= 0.0) {
-        return Err(NormalLeftTailError::InvalidArgumentRounding { bound: x_rounding });
-    }
-    if x + x_rounding > 0.0 {
-        return Err(NormalLeftTailError::PositiveArgument { value: x });
-    }
-    let t = -x;
-    // R = √(2π)·Q, divided by the density's constant 0.398_942_280_401_432_7, which lies
-    // 0.563u from 1/√(2π). Past t ≈ 2⁵¹¹ N = s·K_N lands among the subnormals, where it errs
-    // by up to η beyond its relative band.
-    let tail = normal_table::scaled_tail(t);
-    let reciprocal = tail / INV_SQRT_2PI;
-    let reciprocal_rounding =
-        inflated((NORMAL_SCALED_TAIL_RELATIVE_ERROR + 1.57 * UNIT_ROUNDOFF) * reciprocal, 4);
-    let ratio = normal_table::positive_part_ratio(t);
-    let ratio_rounding =
-        inflated(normal_table::POSITIVE_PART_RATIO_RELATIVE_ERROR * ratio, 1) + 2.0 * SMALLEST_SUBNORMAL;
-    // `m = 11` for each argument term: the upper values, the products and the sums, plus the
-    // charged magnitudes.
-    Ok(NormalLeftTailRatios {
-        cdf_over_density: reciprocal,
-        cdf_over_density_rounding: inflated(
-            reciprocal_rounding + (ratio + ratio_rounding + HALF_PI_ROOT_UPPER * x_rounding) * x_rounding,
-            11,
-        ),
-        positive_part_over_density: ratio,
-        positive_part_over_density_rounding: inflated(
-            ratio_rounding + (reciprocal + reciprocal_rounding + x_rounding) * x_rounding,
-            11,
-        ),
-    })
 }
 
 #[inline]
@@ -2284,48 +2199,6 @@ mod tests {
         }
         assert_eq!(inverse_gaussian_cdf(0.0, 1.0, 1.0), 0.0);
         assert_eq!(inverse_gaussian_cdf(-1.0, 1.0, 1.0), 0.0);
-    }
-
-    #[test]
-    fn normal_left_tail_ratios_refuse_what_they_do_not_describe() {
-        assert_eq!(
-            normal_left_tail_ratios(0.5, 0.0),
-            Err(NormalLeftTailError::PositiveArgument { value: 0.5 })
-        );
-        // An argument whose rounding reaches past the origin is refused, not extrapolated.
-        assert_eq!(
-            normal_left_tail_ratios(-1.0e-17, 1.0e-16),
-            Err(NormalLeftTailError::PositiveArgument { value: -1.0e-17 })
-        );
-        assert!(matches!(
-            normal_left_tail_ratios(f64::NAN, 0.0),
-            Err(NormalLeftTailError::NonFiniteArgument { .. })
-        ));
-        assert_eq!(
-            normal_left_tail_ratios(f64::NEG_INFINITY, 0.0),
-            Err(NormalLeftTailError::NonFiniteArgument { value: f64::NEG_INFINITY })
-        );
-        assert_eq!(
-            normal_left_tail_ratios(-1.0, -1.0e-16),
-            Err(NormalLeftTailError::InvalidArgumentRounding { bound: -1.0e-16 })
-        );
-        // Positive control: the origin is inside the domain, where N = q/λ = 1 exactly and 1/λ = √(π/2) within its
-        // bound.
-        let origin = normal_left_tail_ratios(0.0, 0.0).expect("the origin is in the left tail's domain");
-        let half_pi_root = (0.5 * std::f64::consts::PI).sqrt();
-        assert!(
-            (origin.positive_part_over_density - 1.0).abs() <= origin.positive_part_over_density_rounding,
-            "q/λ(0) = {} against 1 within {:e}",
-            origin.positive_part_over_density,
-            origin.positive_part_over_density_rounding
-        );
-        assert!(
-            (origin.cdf_over_density - half_pi_root).abs()
-                <= origin.cdf_over_density_rounding + UNIT_ROUNDOFF * half_pi_root,
-            "1/λ(0) = {} against √(π/2) = {half_pi_root} within {:e}",
-            origin.cdf_over_density,
-            origin.cdf_over_density_rounding
-        );
     }
 
     #[test]

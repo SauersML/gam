@@ -8,9 +8,8 @@
 #![cfg(test)]
 
 use crate::edm_row::{EdmRow, EdmVariance};
-use crate::jet_scalar::JetScalar;
+use crate::jet_scalar::{JetField, JetScalar};
 use crate::jet_tower::Tower4;
-use crate::nested_dual::JetField;
 use crate::probability::normal_cdf;
 
 /// Relative-to-magnitude agreement: `|a − b| ≤ tol · max(1, |a|, |b|)`.

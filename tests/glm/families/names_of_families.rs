@@ -93,16 +93,16 @@ fn a_wrong_name_is_refused_with_the_reason() {
 #[test]
 fn a_link_with_parameters_reaches_the_fit() {
     let data = dataset(&[("y", &[0.0, 1.0, 0.0, 1.0]), ("x", &[1.0, 0.0, -1.0, 2.0])]);
-    let sas = FitConfig {
+    let config = FitConfig {
         family: Some("binomial".to_string()),
-        link: Some("sas".to_string()),
+        link: Some("beta-logistic".to_string()),
         ..FitConfig::default()
     };
-    let FitRequest::Standard(request) = materialize("y ~ x", &data, &sas).expect("a model").request
+    let FitRequest::Standard(request) = materialize("y ~ x", &data, &config).expect("a model").request
     else {
         panic!("another kind of fit");
     };
-    assert!(matches!(request.family.link, InverseLink::Sas(_)), "{:?}", request.family);
+    assert!(matches!(request.family.link, InverseLink::BetaLogistic(_)), "{:?}", request.family);
 }
 
 /// Counts were once taken as Gaussian (#1065).

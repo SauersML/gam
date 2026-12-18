@@ -11,9 +11,8 @@ use crate::fit_orchestration::FitFailure;
 use gam_terms::basis::{
     BasisError, BasisMetadata, BasisPsiDerivativeResult, BasisPsiSecondDerivativeResult,
     BasisWorkspace, CenterStrategy, FixedRowSpaceProjector, MaternIdentifiability,
-    SpatialIdentifiability, build_constant_curvature_basis_kappa_derivatives,
+    build_constant_curvature_basis_kappa_derivatives,
     build_matern_basis_log_kappa_aniso_derivatives, build_matern_basis_log_kappa_derivatives,
-    build_thin_plate_basis_log_kappa_derivatives,
 };
 
 use gam_custom_family::{
@@ -169,7 +168,7 @@ include!("design_assembly_constraint_tests.rs");
 // left with the engine they tested, #2670). Same story:
 // commented out of `gam_terms::smooth::tests` by #1601 "for relocation" and
 // parked in the `tests/src_modules/` tree that compiled into no binary. Re-homed
-// here where its `build_term_collection_design` / freeze / SAS-link-state /
+// here where its `build_term_collection_design` / freeze / link-state /
 // joint-hyper FD deps resolve post-#1521 carve. Self-contained `#[cfg(test)] mod`.
 include!("adaptive_bounded_duchon_tests.rs");
 

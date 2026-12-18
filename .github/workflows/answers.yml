@@ -51,3 +51,8 @@ jobs:
           CARGO_INCREMENTAL: "1"
         # The token goes in on standard input and is in nobody's environment.
         run: exec env -u TOKEN python3 -u "$RUNNER_TEMP/answer.py" <<< "$TOKEN"
+      - name: Give back the question it was at
+        if: ${{ !success() }}
+        env:
+          TOKEN: ${{ github.token }}
+        run: env -u TOKEN python3 "$RUNNER_TEMP/answer.py" --give-back <<< "$TOKEN"

@@ -60,7 +60,7 @@ impl SurvivalLocationScaleFamily {
                 .map_err(|e| format!("inverse-link param partials probe failed: {e}"))?
             {
                 None => 0,
-                Some(LinkParamPartials::Sas(_)) => 2,
+                Some(LinkParamPartials::BetaLogistic(_)) => 2,
                 Some(LinkParamPartials::Mixture(partials)) => partials.djet_drho.len(),
             },
         )

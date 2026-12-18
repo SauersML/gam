@@ -109,7 +109,7 @@ impl ExpectedCurvature {
 impl<'a> RemlState<'a> {
     /// Whether the link has shape parameters, searched here or held.
     pub(crate) fn link_has_shape(&self) -> bool {
-        self.runtime_sas_link_state.is_some()
+        self.runtime_beta_logistic_state.is_some()
             || self.runtime_mixture_link_state.as_ref().is_some_and(|mix| !mix.rho.is_empty())
     }
 

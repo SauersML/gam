@@ -11,8 +11,7 @@ use gam_solve::pirls::{
     ConstraintSet, LinearInequalityConstraints, WorkingModel as PirlsWorkingModel, WorkingState,
     array1_l2_norm,
 };
-use ndarray::{Array1, Array2, ArrayView1, ArrayView3, Axis};
-use serde::{Deserialize, Serialize};
+use ndarray::{Array1, Array2, ArrayView1, Axis};
 use std::ops::Range;
 use std::sync::Arc;
 use thiserror::Error;
@@ -82,13 +81,6 @@ impl From<crate::block_layout::block_count::BlockCountMismatch> for SurvivalErro
             reason: err.message(),
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-pub enum SurvivalSpec {
-    #[default]
-    Net,
-    Crude,
 }
 
 /// The rows and designs of a fit on `[time | covariates]`. The covariates do not enter the
@@ -3170,27 +3162,6 @@ pub struct CompetingRisksCifResult {
 /// When several subjects fail, which one's error comes back can differ.
 const COMPETING_RISKS_CIF_PARALLEL_ROW_MIN: usize = 256;
 
-pub fn assemble_competing_risks_cif(
-    times: ArrayView1<'_, f64>,
-    cumulative_hazard: ArrayView3<'_, f64>,
-) -> Result<CompetingRisksCifResult, SurvivalError> {
-    let (n_endpoints, n_rows, n_times) = cumulative_hazard.dim();
-    if n_endpoints == 0 {
-        return Err(SurvivalError::DimensionMismatch);
-    }
-    let endpoint_hazards = cumulative_hazard
-        .axis_iter(Axis(0))
-        .map(|view| view.to_owned())
-        .collect::<Vec<_>>();
-    assemble_competing_risks_cif_from_endpoints(times, &endpoint_hazards).and_then(|result| {
-        if result.overall_survival.dim() != (n_rows, n_times) {
-            Err(SurvivalError::DimensionMismatch)
-        } else {
-            Ok(result)
-        }
-    })
-}
-
 /// Aalen-Johansen CIF assembly from per-endpoint cumulative hazards.
 ///
 /// Every value must be `>= 0` and every endpoint's cumulative hazard nondecreasing along each row,
@@ -3704,6 +3675,10 @@ mod tests {
         }
     }
 
+    fn by_cause(hazards: &Array3<f64>) -> Vec<Array2<f64>> {
+        hazards.outer_iter().map(|cause| cause.to_owned()).collect()
+    }
+
     #[test]
     fn competing_risks_cif_constant_hazard_matches_closed_form() {
         let times = array![0.0, 2.0, 5.0, 10.0];
@@ -3719,7 +3694,7 @@ mod tests {
         });
 
         let result =
-            assemble_competing_risks_cif(times.view(), cumulative.view()).expect("assemble CIF");
+            assemble_competing_risks_cif_from_endpoints(times.view(), &by_cause(&cumulative)).expect("assemble CIF");
 
         for row in 0..2 {
             let total_rate = disease_rates[row] + death_rates[row];
@@ -3745,7 +3720,7 @@ mod tests {
     fn competing_risks_cif_rejects_nonmonotone_hazards() {
         let times = array![0.0, 1.0, 2.0];
         let cumulative = Array3::from_shape_vec((1, 1, 3), vec![0.0, 0.2, 0.1]).expect("shape");
-        let err = assemble_competing_risks_cif(times.view(), cumulative.view())
+        let err = assemble_competing_risks_cif_from_endpoints(times.view(), &by_cause(&cumulative))
             .expect_err("nonmonotone cumulative hazard should be rejected");
         assert!(matches!(err, SurvivalError::NonMonotoneCumulativeHazard));
     }
@@ -3787,7 +3762,7 @@ mod tests {
         .expect("shape");
 
         let result =
-            assemble_competing_risks_cif(times.view(), cumulative.view()).expect("assemble CIF");
+            assemble_competing_risks_cif_from_endpoints(times.view(), &by_cause(&cumulative)).expect("assemble CIF");
 
         for row in 0..2 {
             for time_idx in 0..times.len() {
@@ -3826,14 +3801,14 @@ mod tests {
         let cumulative = Array3::zeros((2, 1, 2));
 
         for times in [array![0.0, 0.0], array![1.0, 0.5], array![-1.0, 1.0]] {
-            let err = assemble_competing_risks_cif(times.view(), cumulative.view())
+            let err = assemble_competing_risks_cif_from_endpoints(times.view(), &by_cause(&cumulative))
                 .expect_err("bad time grid should be rejected");
             assert!(matches!(err, SurvivalError::InvalidTimeGrid));
         }
 
         let times = array![0.0, 1.0];
         let nonfinite = Array3::from_shape_vec((1, 1, 2), vec![0.0, f64::NAN]).expect("shape");
-        let err = assemble_competing_risks_cif(times.view(), nonfinite.view())
+        let err = assemble_competing_risks_cif_from_endpoints(times.view(), &by_cause(&nonfinite))
             .expect_err("nonfinite hazard should be rejected");
         assert!(matches!(err, SurvivalError::NonFiniteInput));
     }
@@ -3846,7 +3821,7 @@ mod tests {
                 .expect("shape");
 
         let result =
-            assemble_competing_risks_cif(times.view(), cumulative.view()).expect("assemble CIF");
+            assemble_competing_risks_cif_from_endpoints(times.view(), &by_cause(&cumulative)).expect("assemble CIF");
 
         for value in result
             .cif

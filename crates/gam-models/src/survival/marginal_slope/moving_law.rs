@@ -344,7 +344,7 @@ impl JointMovingLawCandidates {
                 &calibrated_covariance.0,
                 calibrated_covariance.1.as_ref(),
                 Some(conditioning),
-                &vec![LatentZNormalization { mean: 0.0, sd: 1.0 }; k],
+                &vec![SavedLatentZNormalization { mean: 0.0, sd: 1.0 }; k],
                 &vec![LatentMeasureCalibration::None; k],
                 DEFAULT_JOINT_LATENT_NODES,
             )

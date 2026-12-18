@@ -166,7 +166,7 @@ pub(crate) fn kernel_constraint_nullspace(
     order: DuchonNullspaceOrder,
     cache: &mut BasisCacheContext,
 ) -> Result<Array2<f64>, BasisError> {
-    let centers_centered = mean_centered_centers(centers);
+    let centers_centered = from_mean_of(centers, centers);
     let centers = centers_centered.view();
     let key = ConstraintNullspaceCacheKey {
         centersrows: centers.nrows(),
@@ -184,30 +184,21 @@ pub(crate) fn kernel_constraint_nullspace(
     Ok((*z).clone())
 }
 
-/// Translation-invariant side-condition frame (#1375, mirroring the #1269 tp
-/// fix). `Z = null(P(centers)ᵀ)` is mathematically invariant to subtracting a
-/// per-axis constant from `centers` (the polynomial columns `{1, x, …}` and
-/// `{1, x − x̄, …}` span the same space, so `P` has the same column space and
-/// `P^T` the same null space), but the RRQR pivoting that materialises `Z`
-/// drifts under a large coordinate mean — landing on a different orthonormal
-/// basis of the SAME null space, which would desync the design `K·Z` from the
-/// penalty `ZᵀK_CC Z` across a covariate translation. Subtract the center-cloud
-/// per-axis mean so the factorisation is location-standardized; both a raw and
-/// an already-centered caller then produce bit-identical `Z`. The mean is a
-/// fixed property of the (frozen `UserProvided`) centers, replayed identically
-/// at predict.
-pub(crate) fn mean_centered_centers(centers: ArrayView2<'_, f64>) -> Array2<f64> {
-    let k = centers.nrows();
-    let d = centers.ncols();
-    let center_mean: Vec<f64> = (0..d)
-        .map(|c| centers.column(c).sum() / (k.max(1) as f64))
-        .collect();
-    let mut centers_centered = centers.to_owned();
-    for c in 0..d {
-        let mu = center_mean[c];
-        centers_centered.column_mut(c).mapv_inplace(|v| v - mu);
+/// `points` from the mean of `centers`, where the polynomials of a spline have their origin.
+///
+/// Far from zero `1` and `x` are nearly parallel, and a shift of a covariate would then change the
+/// side conditions, the design and the fit (#1269, #1375). The centers move with the data and are
+/// saved with the smooth, so a prediction finds the same origin.
+pub(crate) fn from_mean_of(
+    centers: ArrayView2<'_, f64>,
+    points: ArrayView2<'_, f64>,
+) -> Array2<f64> {
+    let mut points = points.to_owned();
+    for (mut column, centers) in points.columns_mut().into_iter().zip(centers.columns()) {
+        let mean = centers.sum() / centers.len().max(1) as f64;
+        column.mapv_inplace(|value| value - mean);
     }
-    centers_centered
+    points
 }
 
 /// Refuse centers that the polynomials of `order` use up. The coefficients of the kernel
@@ -249,7 +240,7 @@ pub fn duchon_kernel_constraint_nullspace(
     centers: ArrayView2<'_, f64>,
     order: DuchonNullspaceOrder,
 ) -> Result<Array2<f64>, BasisError> {
-    duchon_constraint_nullspace_of_centered(mean_centered_centers(centers).view(), order)
+    duchon_constraint_nullspace_of_centered(from_mean_of(centers, centers).view(), order)
 }
 
 /// The order of the thin plate on `centers` and the frame `Z = null(P(centers)ᵀ)` of its
@@ -274,7 +265,7 @@ pub(crate) fn thin_plate_side_conditions(
     cache: &mut BasisCacheContext,
 ) -> Result<(ThinPlateOrder, Array2<f64>), BasisError> {
     let (k, dimension) = centers.dim();
-    let centers_centered = mean_centered_centers(centers);
+    let centers_centered = from_mean_of(centers, centers);
     let centers = centers_centered.view();
     let key = ConstraintNullspaceCacheKey {
         centersrows: k,

@@ -558,7 +558,6 @@ pub(crate) fn build_survival_covariate_block_from_design(
     template: &SurvivalCovariateTermBlockTemplate,
     offset: &Array1<f64>,
     initial_log_lambdas: Option<Array1<f64>>,
-    initial_beta: Option<Array1<f64>>,
 ) -> Result<CovariateBlockKind, String> {
     match template {
         SurvivalCovariateTermBlockTemplate::Static => {
@@ -575,7 +574,7 @@ pub(crate) fn build_survival_covariate_block_from_design(
                     .collect(),
                 nullspace_dims: cov_design.nullspace_dims.clone(),
                 initial_log_lambdas,
-                initial_beta,
+                initial_beta: None,
             }))
         }
         SurvivalCovariateTermBlockTemplate::TimeVarying {
@@ -658,7 +657,7 @@ pub(crate) fn build_survival_covariate_block_from_design(
                     penalties,
                     nullspace_dims,
                     initial_log_lambdas,
-                    initial_beta,
+                    initial_beta: None,
                     offset: offset.clone(),
                 },
             ))
@@ -790,11 +789,4 @@ pub(crate) fn build_survival_two_block_exact_joint_setup(
         rho_lower,
         rho_upper,
     )
-}
-
-pub(crate) fn filtered_initial_beta(
-    hint: Option<&Array1<f64>>,
-    expected: usize,
-) -> Option<Array1<f64>> {
-    hint.filter(|beta| beta.len() == expected).cloned()
 }

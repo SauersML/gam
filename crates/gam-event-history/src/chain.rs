@@ -35,7 +35,7 @@
 
 use super::cohort::EventHistoryError;
 use super::scalar::{Jet, add_real, div, exp, ln, recip, sqrt, square};
-use gam_math::nested_dual::JetField;
+use gam_math::jet_scalar::JetField;
 use std::f64::consts::{FRAC_1_SQRT_2, SQRT_2};
 use std::ops::Range;
 

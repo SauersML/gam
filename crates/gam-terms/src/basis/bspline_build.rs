@@ -494,22 +494,6 @@ fn bspline_identifiability_transform(
     })
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct PsdSpectralSummary {
-    pub(crate) min_eigenvalue: f64,
-    pub(crate) max_abs_eigenvalue: f64,
-    /// The bound [`validate_psd_penalty`] refused a negative eigenvalue beyond:
-    /// the NOISE cutoff [`spectral_noise_tolerance`], not the rank cutoff
-    /// `effective_rank` was counted at. The two were one number until
-    /// `0f72c1e70e` (#2901) moved the rank cutoff to `dim·ε·max|λ|`, and this
-    /// field kept reporting the rank cutoff while the check applied the noise
-    /// cutoff, 4.5e5 times wider. A caller asserting `min_eigenvalue ≥
-    /// −tolerance` on a summary the check had just accepted could then fail on
-    /// roundoff the check deliberately admits.
-    pub(crate) tolerance: f64,
-    pub(crate) effective_rank: usize,
-}
-
 pub(crate) fn symmetrize_penalty(penalty: &Array2<f64>) -> Array2<f64> {
     gam_linalg::matrix::symmetrize(penalty)
 }
@@ -800,39 +784,24 @@ pub(crate) fn spectral_summary(
     Ok((sym, evals, evecs))
 }
 
+/// Refuse a penalty with an eigenvalue below zero by more than rounding
+/// ([`spectral_noise_tolerance`]). As a free direction or a penalized one it would be another
+/// penalty (#1425).
 pub(crate) fn validate_psd_penalty(
     penalty: &Array2<f64>,
     context: &str,
     guidance: &str,
-) -> Result<PsdSpectralSummary, BasisError> {
+) -> Result<(), BasisError> {
     if penalty.nrows() != penalty.ncols() {
         crate::bail_dim_basis!("{context}: penalty matrix must be square for PSD validation");
     }
-    if penalty.nrows() == 0 {
-        return Ok(PsdSpectralSummary {
-            min_eigenvalue: 0.0,
-            max_abs_eigenvalue: 0.0,
-            // An empty block has no spectrum to scale against; carry the noise
-            // convention itself, as `analyze_penalty_block` does.
-            tolerance: SPECTRAL_NOISE_RELATIVE_TOLERANCE,
-            effective_rank: 0,
-        });
+    if penalty.is_empty() {
+        return Ok(());
     }
-
     let (_, evals, _) = spectral_summary(penalty)?;
-    let tolerance = spectral_noise_tolerance(&evals);
-    let classes = SpectralClassification::new(&evals, spectral_tolerance(&evals), tolerance);
     let min_eigenvalue = evals.iter().copied().fold(f64::INFINITY, f64::min);
-    let max_abs_eigenvalue = evals
-        .iter()
-        .copied()
-        .fold(0.0_f64, |acc, v| acc.max(v.abs()));
-    let effective_rank = classes.rank();
-
-    // A PSD penalty has no negative-curvature class. Surface any genuine
-    // negative eigendirection as an indefinite-penalty error rather than
-    // letting it masquerade as range or null downstream (#1425).
-    if classes.is_indefinite() {
+    let tolerance = spectral_noise_tolerance(&evals);
+    if min_eigenvalue < -tolerance {
         return Err(BasisError::IndefinitePenalty {
             context: context.to_string(),
             min_eigenvalue,
@@ -840,13 +809,7 @@ pub(crate) fn validate_psd_penalty(
             guidance: guidance.to_string(),
         });
     }
-
-    Ok(PsdSpectralSummary {
-        min_eigenvalue,
-        max_abs_eigenvalue,
-        tolerance,
-        effective_rank,
-    })
+    Ok(())
 }
 
 pub fn analyze_penalty_block(penalty: &Array2<f64>) -> Result<CanonicalPenaltyBlock, BasisError> {
@@ -1578,68 +1541,6 @@ fn strict_metric_inverse(matrix: &Array2<f64>) -> Result<Array2<f64>, BasisError
     Ok(fast_abt(&scaled, &evecs))
 }
 
-/// The metric projector `G N (Nᵀ G N)⁻¹ Nᵀ G` of a fixed frame `N`, and its first two
-/// derivatives along one hyper-coordinate that moves the basis Gram `G`.
-pub(crate) struct SubspaceShrinkageJet {
-    pub(crate) value: Array2<f64>,
-    pub(crate) first: Array2<f64>,
-    pub(crate) second: Array2<f64>,
-}
-
-/// `gram`, `gram_1` and `gram_2` are the Gram and its two derivatives.
-pub(crate) fn function_space_subspace_shrinkage_derivatives(
-    frame: &Array2<f64>,
-    gram: &Array2<f64>,
-    gram_1: &Array2<f64>,
-    gram_2: &Array2<f64>,
-) -> Result<SubspaceShrinkageJet, BasisError> {
-    let p = gram.nrows();
-    if gram.ncols() != p
-        || frame.nrows() != p
-        || gram_1.dim() != gram.dim()
-        || gram_2.dim() != gram.dim()
-    {
-        crate::bail_dim_basis!(
-            "function-space subspace derivative shape mismatch: frame={:?}, G={:?}, G'={:?}, G''={:?}",
-            frame.dim(),
-            gram.dim(),
-            gram_1.dim(),
-            gram_2.dim()
-        );
-    }
-    if frame.ncols() == 0 {
-        let zero = || Array2::<f64>::zeros((p, p));
-        return Ok(SubspaceShrinkageJet { value: zero(), first: zero(), second: zero() });
-    }
-
-    let [(w, c), (w_1, c_1), (w_2, c_2)] = [gram, gram_1, gram_2].map(|g| {
-        let w = g.dot(frame);
-        let c = frame.t().dot(&w);
-        (w, c)
-    });
-    let inverse = strict_metric_inverse(&c)?;
-    let inverse_1 = -fast_ab(&fast_ab(&inverse, &c_1), &inverse);
-    let inverse_2 = fast_ab(&fast_ab(&inverse_1, &c_1), &inverse).mapv(|value| -2.0 * value)
-        - fast_ab(&fast_ab(&inverse, &c_2), &inverse);
-
-    let sandwich = |left: &Array2<f64>, middle: &Array2<f64>, right: &Array2<f64>| {
-        fast_abt(&fast_ab(left, middle), right)
-    };
-    let value = sandwich(&w, &inverse, &w);
-    // The terms left out here are the transposes of those that count twice.
-    let first = sandwich(&w_1, &inverse, &w) * 2.0 + sandwich(&w, &inverse_1, &w);
-    let second = sandwich(&w_2, &inverse, &w) * 2.0
-        + sandwich(&w_1, &inverse_1, &w) * 4.0
-        + sandwich(&w_1, &inverse, &w_1) * 2.0
-        + sandwich(&w, &inverse_2, &w);
-
-    Ok(SubspaceShrinkageJet {
-        value: symmetrize_penalty(&value),
-        first: symmetrize_penalty(&first),
-        second: symmetrize_penalty(&second),
-    })
-}
-
 /// Function-space double-penalty ridge: shrink the *function* component that
 /// the primary penalty cannot see, not the raw coefficients (SPEC rule 5).
 ///
@@ -1762,30 +1663,85 @@ pub(crate) fn rebuild_metric_consistent_ridge(
 /// as it stands. Where the curvature leaves nothing free the ridge becomes zero, which
 /// [`filter_penalty_candidates`] drops.
 pub(crate) fn rebuild_null_ridges(candidates: &mut [PenaltyCandidate]) -> Result<(), BasisError> {
-    let is_ridge = |candidate: &PenaltyCandidate| {
-        matches!(candidate.source, PenaltySource::DoublePenaltyNullspace)
-    };
-    if !candidates.iter().any(is_ridge) {
+    let Some((curvature, _)) = curvature_and_null_ridges(candidates)? else {
         return Ok(());
-    }
-    let physical = |candidate: &PenaltyCandidate| {
-        candidate.matrix.scaled(candidate.normalization_scale, "smooth penalty in its own units")
     };
-    let curvature = candidates
-        .iter()
-        .filter(|candidate| candidate.source.is_curvature())
-        .map(physical)
-        .collect::<Result<Vec<_>, _>>()?;
-    if curvature.is_empty() {
-        return Ok(());
-    }
-    let curvature = ConstructiveQuadratic::sum(&curvature, "curvature of a smooth")?;
-    for candidate in candidates.iter_mut().filter(|candidate| is_ridge(candidate)) {
-        let ridge = rebuild_metric_consistent_ridge(&curvature, &physical(candidate)?)?
+    for candidate in candidates.iter_mut().filter(|candidate| is_null_ridge(&candidate.source)) {
+        let ridge = rebuild_metric_consistent_ridge(&curvature, &in_own_units(candidate)?)?
             .unwrap_or_else(|| ConstructiveQuadratic::zero(curvature.nrows()));
         *candidate = normalize_constructive_penalty_candidate(ridge, candidate.source.clone())?;
     }
     Ok(())
+}
+
+/// Give the null-space ridges of a `bs="sz"` smooth the functions that its place leaves free.
+///
+/// [`rebuild_null_ridges`] charges the part of a coefficient vector along the free functions `N`
+/// that is orthogonal to the rest in the coefficients. Here their lengths depend on which level is
+/// the last one, so other names of the levels gave another fit. These ridges charge the mass of the
+/// curves along the constant and along the line, and their sum `AᵀA` is the `L²` product with every
+/// null function. So `Π = N(AN)⁺A` is the `L²` projection of the curves on the free functions, and
+/// each ridge `R` becomes `ΠᵀRΠ`. That is `R` itself where the place took no function away, and
+/// zero where it left none free.
+pub(crate) fn project_null_ridges(candidates: &mut [PenaltyCandidate]) -> Result<(), BasisError> {
+    let Some((curvature, ridges)) = curvature_and_null_ridges(candidates)? else {
+        return Ok(());
+    };
+    let free = free_functions(&curvature)?;
+    let projection = free.map(|free| projection_on(&free, ridges.factor())).transpose()?;
+    for candidate in candidates.iter_mut().filter(|candidate| is_null_ridge(&candidate.source)) {
+        let ridge = match &projection {
+            None => ConstructiveQuadratic::zero(curvature.nrows()),
+            Some(projection) => ConstructiveQuadratic::from_energy_factor(
+                fast_ab(in_own_units(candidate)?.factor(), projection),
+                "ridge of the free functions",
+            )?,
+        };
+        *candidate = normalize_constructive_penalty_candidate(ridge, candidate.source.clone())?;
+    }
+    Ok(())
+}
+
+/// `N(AN)⁺A`, which takes each coefficient vector to the one in the span of `N` whose image
+/// under `A` is nearest.
+fn projection_on(n: &Array2<f64>, a: &Array2<f64>) -> Result<Array2<f64>, BasisError> {
+    let image = fast_ab(a, n);
+    let (Some(left), singular, Some(right)) =
+        image.svd(true, true).map_err(BasisError::LinalgError)?
+    else {
+        crate::bail_invalid_basis!("a projection needs both sets of singular vectors");
+    };
+    let largest = singular.iter().copied().fold(0.0_f64, f64::max);
+    let band = gam_linalg::roundoff::factor_singular_band(image.nrows(), image.ncols(), largest);
+    let mut coordinates = fast_atb(&left, a);
+    for (mut row, &value) in coordinates.rows_mut().into_iter().zip(&singular) {
+        row *= if value > band { value.recip() } else { 0.0 };
+    }
+    Ok(fast_ab(n, &fast_atb(&right, &coordinates)))
+}
+
+fn is_null_ridge(source: &PenaltySource) -> bool {
+    matches!(source, PenaltySource::DoublePenaltyNullspace)
+}
+
+fn in_own_units(candidate: &PenaltyCandidate) -> Result<ConstructiveQuadratic, BasisError> {
+    candidate.matrix.scaled(candidate.normalization_scale, "smooth penalty in its own units")
+}
+
+/// The sum of a smooth's curvature penalties and that of its null-space ridges, each in its own
+/// units, or `None` where it lacks one of the two.
+fn curvature_and_null_ridges(
+    candidates: &[PenaltyCandidate],
+) -> Result<Option<(ConstructiveQuadratic, ConstructiveQuadratic)>, BasisError> {
+    let sum = |wanted: fn(&PenaltySource) -> bool| {
+        let chosen = candidates.iter().filter(|candidate| wanted(&candidate.source));
+        let chosen = chosen.map(in_own_units).collect::<Result<Vec<_>, BasisError>>()?;
+        if chosen.is_empty() {
+            return Ok(None);
+        }
+        ConstructiveQuadratic::sum(&chosen, "sum of a smooth's penalties").map(Some)
+    };
+    Ok(sum(PenaltySource::is_curvature)?.zip(sum(is_null_ridge)?))
 }
 
 /// The clamped knot vector a [`BSplineKnotSpec::Automatic`] spec realizes on
@@ -1902,79 +1858,6 @@ mod function_space_null_shrinkage_tests {
             .zip(right.iter())
             .map(|(&a, &b)| (a - b).abs())
             .fold(0.0_f64, f64::max)
-    }
-
-    fn max_abs(matrix: &Array2<f64>) -> f64 {
-        matrix
-            .iter()
-            .map(|value| value.abs())
-            .fold(0.0_f64, f64::max)
-    }
-
-    fn assert_matrix_close(
-        label: &str,
-        analytic: &Array2<f64>,
-        finite_difference: &Array2<f64>,
-        relative_tolerance: f64,
-        absolute_tolerance: f64,
-    ) {
-        let error = max_abs_difference(analytic, finite_difference);
-        let scale = max_abs(analytic).max(max_abs(finite_difference));
-        let bound = absolute_tolerance + relative_tolerance * scale;
-        assert!(
-            error <= bound,
-            "{label}: max error {error:.3e} exceeds {bound:.3e} (analytic scale {:.3e}, FD scale {:.3e})",
-            max_abs(analytic),
-            max_abs(finite_difference),
-        );
-    }
-
-    #[test]
-    fn function_space_subspace_shrinkage_derivatives_match_independent_central_differences() {
-        // G(t) is the Gram of an explicitly moving, full-rank chart B(t) = B + t B'. The frame is
-        // neither a coordinate frame nor orthogonal, so every term of the product and inverse
-        // rules contributes. The differences rebuild the value from its formula.
-        let base = array![
-            [1.0, 0.2, -0.3],
-            [0.1, 1.1, 0.4],
-            [-0.5, 0.3, 1.2],
-            [0.7, -0.8, 0.2],
-            [-0.2, 0.6, -0.9],
-        ];
-        let tangent = array![
-            [0.2, -0.4, 0.1],
-            [-0.3, 0.2, 0.5],
-            [0.4, 0.1, -0.2],
-            [0.1, 0.3, 0.4],
-            [-0.5, 0.2, 0.3],
-        ];
-        let frame = array![[1.0, 0.25], [-0.4, 1.1], [0.7, -0.3]];
-        let gram_at =
-            |t: f64| symmetrize_penalty(&fast_ata(&(&base + &tangent.mapv(|value| t * value))));
-        let gram_1 = symmetrize_penalty(&(fast_atb(&tangent, &base) + fast_atb(&base, &tangent)));
-        let gram_2 = symmetrize_penalty(&fast_ata(&tangent)).mapv(|value| 2.0 * value);
-        let analytic =
-            function_space_subspace_shrinkage_derivatives(&frame, &gram_at(0.0), &gram_1, &gram_2)
-                .expect("analytic moving-metric projector jet");
-        let value_at = |t: f64| {
-            let action = gram_at(t).dot(&frame);
-            let m = frame.t().dot(&action);
-            let determinant = m[[0, 0]] * m[[1, 1]] - m[[0, 1]] * m[[1, 0]];
-            let inverse = array![[m[[1, 1]], -m[[0, 1]]], [-m[[1, 0]], m[[0, 0]]]] / determinant;
-            action.dot(&inverse).dot(&action.t())
-        };
-        let value = value_at(0.0);
-        assert_matrix_close("value", &analytic.value, &value, 5.0e-13, 5.0e-14);
-        let step = 1.0e-5;
-        let first = (value_at(step) - value_at(-step)) / (2.0 * step);
-        assert_matrix_close("first", &analytic.first, &first, 2.0e-7, 2.0e-10);
-        let step = 2.0e-4;
-        let second = (value_at(step) - &value * 2.0 + value_at(-step)) / (step * step);
-        assert_matrix_close("second", &analytic.second, &second, 2.0e-5, 2.0e-7);
-        // A derivative hard-coded to zero cannot pass.
-        for (label, derivative) in [("first", &first), ("second", &second)] {
-            assert!(max_abs(derivative) > 1.0e-4, "the {label} derivative is not resolved here");
-        }
     }
 
     #[test]
@@ -2487,38 +2370,20 @@ mod anchor_offset_tests {
 }
 
 #[cfg(test)]
-mod psd_summary_tolerance_tests {
+mod psd_penalty_tests {
     use super::*;
     use ndarray::array;
 
-    /// A summary the PSD check accepted must satisfy its own reported bound.
-    ///
-    /// `−1e-13` relative to `λ_max = 1` is inside the noise cutoff the check
-    /// refuses beyond (`2·1e-10`) and outside the rank cutoff (`2·ε`). Before the
-    /// fix the summary reported the rank cutoff, so `min ≥ −tolerance` failed on
-    /// a penalty `validate_psd_penalty` had just accepted, which is what the
-    /// thin-plate builder asserts after calling it: the positive control is this
-    /// assertion on the old field.
+    /// `−1e-13` beside 1 is rounding, though it is beyond the cutoff at which the rank is counted.
+    /// `−1e-3` is not.
     #[test]
-    fn an_accepted_penalty_satisfies_the_bound_its_summary_reports() {
-        let penalty = array![[1.0, 0.0], [0.0, -1.0e-13]];
+    fn a_negative_eigenvalue_is_refused_beyond_rounding_alone() {
         let evals = array![-1.0e-13, 1.0];
-        assert!(
-            -1.0e-13 < -spectral_tolerance(&evals) && -1.0e-13 > -spectral_noise_tolerance(&evals),
-            "the fixture's negative eigenvalue must sit between the two cutoffs"
-        );
-        let summary = validate_psd_penalty(
-            &penalty,
-            "noise-band penalty",
-            "roundoff inside the noise band is not indefiniteness",
-        )
-        .expect("a negative eigenvalue inside the noise cutoff is accepted");
-        assert!(
-            summary.min_eigenvalue >= -summary.tolerance,
-            "accepted summary violates its own bound: min_eigenvalue={:e}, tolerance={:e}",
-            summary.min_eigenvalue,
-            summary.tolerance
-        );
-        assert_eq!(summary.effective_rank, 1, "the rank is still counted at the rank cutoff");
+        assert!(evals[0] < -spectral_tolerance(&evals));
+        let check = |smallest: f64| {
+            validate_psd_penalty(&array![[1.0, 0.0], [0.0, smallest]], "a penalty", "")
+        };
+        check(-1.0e-13).expect("rounding is accepted");
+        assert!(matches!(check(-1.0e-3), Err(BasisError::IndefinitePenalty { .. })));
     }
 }

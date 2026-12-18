@@ -590,7 +590,7 @@ pub(crate) fn build_aniso_design_psi_derivatives(
     )?;
     let dim = data.ncols();
     let policy = gam_runtime::resource::ResourcePolicy::default_library();
-    let has_matrices = !kind.is_duchon_family()
+    let has_matrices = matches!(kind, RadialScalarKind::Matern { .. })
         && !should_use_implicit_operators_with_policy(
             data.nrows(),
             operator.p_out(),

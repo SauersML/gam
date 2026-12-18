@@ -5,8 +5,8 @@
 //! link–link one used to carry the *same* zeros under the *same* comment, which
 //! asserts `−∂²ℓ/∂θ_i∂θ_j = 0` — that the log-likelihood has no second
 //! derivative in the link parameters. It has one, it dominates the block, and
-//! its absence reads as a sign flip: the SAS fixtures certify stationarity and
-//! are then refused on `hessian_psd=NO` with `λ_min = −1721.5` where the true
+//! its absence reads as a sign flip: fits certified stationarity and
+//! were then refused on `hessian_psd=NO` with `λ_min = −1721.5` where the true
 //! directional curvature is `+121.6`.
 //!
 //! The block had **no gate at all** — the only tests reaching this evaluator
@@ -25,16 +25,13 @@
 
 use super::*;
 use crate::estimate::reml::reml_outer_engine::{EvalMode, RemlLamlResult};
-use crate::mixture_link::state_from_sasspec;
-use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, SasLinkSpec};
+use gam_problem::{BetaLogisticState, InverseLink, LikelihoodSpec, ResponseFamily};
 use ndarray::{Array1, Array2};
 
 /// A ρ away from both rails, so the criterion is smooth in every coordinate the
 /// finite difference walks and no barrier term dominates the comparison.
 const PROBE_RHO: f64 = 1.0;
-/// Link parameters well inside both SAS domain bounds, so the
-/// smooth-bound maps are in their identity region and the block under test is
-/// the genuine SAS curvature rather than a clamp's.
+/// Link parameters at which the link is neither the logit nor near a limit.
 const PROBE_EPSILON: f64 = 0.3;
 const PROBE_LOG_DELTA: f64 = 0.2;
 
@@ -54,23 +51,18 @@ fn binomial_response(n: usize) -> Array1<f64> {
     Array1::from_iter((0..n).map(|i| if (i * 7 + 3) % 5 < 2 { 1.0 } else { 0.0 }))
 }
 
-fn sas_config_at(epsilon: f64, log_delta: f64) -> RemlConfig {
-    let sas_state = state_from_sasspec(SasLinkSpec {
-        initial_epsilon: epsilon,
-        initial_log_delta: log_delta,
-    })
-    .expect("SAS state at the probe point");
+fn config_at(epsilon: f64, log_delta: f64) -> RemlConfig {
     RemlConfig::external(
         gam_problem::GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
             ResponseFamily::Binomial,
-            InverseLink::Sas(sas_state),
+            InverseLink::BetaLogistic(BetaLogisticState { epsilon, log_delta }),
         )),
         1e-10,
         false,
     )
 }
 
-fn sas_state<'a>(
+fn state_of<'a>(
     y: &'a Array1<f64>,
     w: &'a Array1<f64>,
     offset: &'a Array1<f64>,
@@ -102,8 +94,8 @@ fn sas_state<'a>(
         None,
         None,
     )
-    .expect("build the SAS-link REML state");
-    state.set_link_states(None, cfg.link_kind.sas_state().copied());
+    .expect("build the learned-link REML state");
+    state.set_link_states(None, cfg.link_kind.beta_logistic_state().copied());
     state
 }
 
@@ -129,11 +121,11 @@ fn evaluate([rho, epsilon, log_delta]: [f64; 3], mode: EvalMode) -> RemlLamlResu
     let y = binomial_response(n);
     let w = Array1::<f64>::ones(n);
     let offset = Array1::<f64>::zeros(n);
-    let cfg = sas_config_at(epsilon, log_delta);
-    let state = sas_state(&y, &w, &offset, &x, &cfg);
+    let cfg = config_at(epsilon, log_delta);
+    let state = state_of(&y, &w, &offset, &x, &cfg);
     state
         .evaluate_unified_with_link_ext(&Array1::from_elem(1, rho), mode)
-        .expect("the SAS link-ext criterion must evaluate")
+        .expect("the link-ext criterion must evaluate")
 }
 
 /// The analytic θ-Hessian of the link-ext criterion at `[rho, epsilon, log_delta]`.
@@ -170,7 +162,7 @@ fn fd_hessian_at(base: [f64; 3], step: f64) -> Array2<f64> {
         assert_eq!(
             g_plus.len(),
             dim,
-            "the link-ext gradient must be theta-length (rho plus the two SAS \
+            "the link-ext gradient must be theta-length (rho plus the two link \
              coordinates); a shorter one means the fixture fell back to standard REML \
              and this gate is measuring a different objective"
         );
@@ -225,7 +217,7 @@ fn link_link_outer_hessian_block_matches_finite_difference() {
     assert_eq!(
         analytic.dim(),
         (3, 3),
-        "the probe is one rho plus the two SAS link coordinates"
+        "the probe is one rho plus the two link coordinates"
     );
 
     // Two steps, an order apart. A finite-difference truncation error falls
@@ -279,7 +271,7 @@ fn link_link_outer_hessian_block_is_not_a_first_order_residue() {
         "the link-link block is {psi_psi:e}; a zero or non-finite block is the #2665 \
          stub, not a measurement"
     );
-    // The SAS likelihood curvature in (epsilon, log delta) is an O(n) sum; on
+    // The likelihood curvature in (epsilon, log delta) is an O(n) sum; on
     // this 60-row fixture it cannot be a rounding-scale residue of the rho
     // block. Stated as a ratio so the fixture shrinking cannot satisfy it.
     assert!(
@@ -300,8 +292,7 @@ fn criterion_and_gradient(rho: f64, epsilon: f64, log_delta: f64) -> (f64, Array
 }
 
 /// The analytic θ-gradient is the derivative of the criterion it is shipped
-/// with, at the probe point and at the heavy-tailed, small-δ region the
-/// pyGAM-audit SAS reproducer (families.md F4) walks through. A gradient that
+/// with, at the probe point and at heavy tails, small `δ`. A gradient that
 /// disagreed with its own cost there would stall the outer trust region on a
 /// criterion it cannot descend.
 #[test]
@@ -337,8 +328,7 @@ fn link_ext_outer_gradient_is_the_derivative_of_the_criterion() {
 }
 
 /// The whole analytic θ-Hessian matches a central difference of the analytic
-/// θ-gradient in the heavy-tailed, small-δ region the families.md F4 SAS
-/// reproducer converges into, not only at the mild probe point. The outer
+/// θ-gradient at heavy tails, small `δ`, not only at the mild probe point. The outer
 /// trust region reads its model curvature from this matrix, so a wrong block
 /// there would make it propose steps the criterion rejects.
 #[test]
@@ -357,27 +347,11 @@ fn link_ext_outer_hessian_matches_finite_difference_at_small_delta() {
     }
 }
 
-/// The criterion has a floor in the shape of the link. For large `ε` and `δ = 1` the link reads
-/// `asinh(η) + ε = −ln(−2ηe^{−ε}) + O(η⁻²)`, so a step in `ε` rescales `η`, and `ρ − 2ε` takes the
-/// penalty along. Such a step changes no probability and must not change the criterion either. The
-/// Laplace value falls by one for each unit of `ε`, because its intercept has a flat prior in the units
-/// of `η`. The three determinants together stay positive at every shape.
+/// The determinants of the criterion together stay positive at every shape, so it has a floor.
 #[test]
-fn the_criterion_does_not_fall_with_the_scale_of_the_link() {
-    let along = |epsilon: f64| {
-        let result = evaluate([1.0 - 2.0 * epsilon, epsilon, 0.0], EvalMode::ValueOnly);
-        let parts = result.criterion_components;
-        assert!(
-            parts.logdet_h + parts.logdet_s >= -1e-9,
-            "the determinants at ε = {epsilon} add up to {:e}",
-            parts.logdet_h + parts.logdet_s
-        );
-        result.cost
-    };
+fn the_determinants_of_a_learned_link_have_a_floor() {
     for shape in [[1.0, 0.3, 0.2], [4.8, 0.12, -2.1], [-2.6, 0.12, -2.1], [1.0, -0.5, 1.0]] {
         let parts = evaluate(shape, EvalMode::ValueOnly).criterion_components;
         assert!(parts.logdet_h + parts.logdet_s >= -1e-9, "at {shape:?}: {parts:?}");
     }
-    let (near, far) = (along(6.0), along(8.0));
-    assert!((near - far).abs() <= 1e-3, "{near:.9} at ε = 6 against {far:.9} at ε = 8");
 }

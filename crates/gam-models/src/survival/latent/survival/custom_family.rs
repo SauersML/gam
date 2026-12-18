@@ -2,6 +2,7 @@
 //! the row; most hooks are the same for both.
 
 use super::*;
+use crate::gamlss::likelihood_rows::{jeffreys_information_forms, jeffreys_information_hooks};
 
 impl crate::custom_family::JeffreysArming for LatentSurvivalFamily {
     fn with_jeffreys_armed(
@@ -15,40 +16,10 @@ impl crate::custom_family::JeffreysArming for LatentSurvivalFamily {
     }
 }
 
-/// The latent-survival Jeffreys information is the observed joint Hessian (trait
-/// default), so its third information derivative is `{D³H[u, v, e_a]}` (#2677).
-impl crate::custom_family::JeffreysThirdInformationDerivative for LatentSurvivalFamily {
-    fn third_directional_all_axes(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        d_beta_u_flat: &Array1<f64>,
-        d_beta_v_flat: &Array1<f64>,
-    ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        require_one_spec_per_state("third_directional_all_axes", specs, block_states)?;
-        self.exact_newton_joint_hessian_third_directional_derivative_all_axes_dense(
-            block_states,
-            d_beta_u_flat,
-            d_beta_v_flat,
-        )
-        .map(Some)
-    }
-
-    /// The rows `vec(sym(Uᵀ D³H[u, v, e_a] U))` from each row's fifth-order primary lifts,
-    /// without the `p` dense axis matrices (#2992).
-    fn third_directional_rotated_all_axes(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        d_beta_u_flat: &Array1<f64>,
-        d_beta_v_flat: &Array1<f64>,
-        basis: ndarray::ArrayView2<'_, f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        require_one_spec_per_state("third_directional_rotated_all_axes", specs, block_states)?;
-        self.third_directional_rotated_axis_rows(block_states, d_beta_u_flat, d_beta_v_flat, basis)
-            .map(Some)
-    }
-}
+// The Jeffreys information of both families is the observed joint Hessian, with the third derivative
+// that an outer gradient of its term reads (#2677).
+jeffreys_information_forms!(LatentSurvivalFamily, third);
+jeffreys_information_forms!(LatentBinaryFamily, third);
 
 /// The hooks of [`CustomFamily`] both latent families answer from their rows. A macro, because a trait of
 /// another crate cannot be implemented for every [`LatentRowFamily`] at once.
@@ -60,10 +31,23 @@ macro_rules! latent_family_hooks {
             self.jeffreys_armed
         }
 
+        jeffreys_information_hooks!();
+
         fn jeffreys_third_information_derivative(
             &self,
         ) -> Option<&dyn crate::custom_family::JeffreysThirdInformationDerivative> {
             Some(self)
+        }
+
+        /// `∇²_β tr(W · H(β))` in one walk over the rows (#2714). The pairwise fallback assembles
+        /// `H''[e_a, e_b]` in `p(p+1)/2` of them.
+        fn joint_jeffreys_information_contracted_trace_hessian_with_specs(
+            &self,
+            block_states: &[ParameterBlockState],
+            specs: &[ParameterBlockSpec],
+            weight: &Array2<f64>,
+        ) -> Result<Option<Array2<f64>>, String> {
+            self.jeffreys_information(block_states, specs, 2)?.trace_curvature(weight).map(Some)
         }
 
         fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
@@ -98,10 +82,9 @@ macro_rules! latent_family_hooks {
         /// partition at trust radius `1e-12` this family was filed on.
         ///
         /// So it evaluates the row expression of the gradient hook
-        /// ([`LatentRowFamily::row_value`]) and sums it through the same deterministic
-        /// reduction: the two scalars are bit-identical and `b ≡ 0`. The value backend
-        /// builds the gradient hook's kernel bundle and evaluates one term list instead
-        /// of `K + K(K+1)/2` normalised moments.
+        /// ([`LatentRowPoint::value`]) and adds it up in the same order: the two scalars are
+        /// bit-identical and `b ≡ 0`. A row's value builds the gradient hook's kernel bundle
+        /// and evaluates one term list instead of `K + K(K+1)/2` normalised moments.
         fn log_likelihood_only(&self, block_states: &[ParameterBlockState]) -> Result<f64, String> {
             self.summed_log_likelihood(block_states)
         }
@@ -216,8 +199,8 @@ macro_rules! latent_family_hooks {
                 block_specs,
                 block_states,
             )?;
-            self.evaluate_exact_newton_joint_gradient_dense(block_states)
-                .map(|(log_likelihood, gradient)| {
+            self.evaluate_exact_newton_joint_dense(block_states)
+                .map(|(log_likelihood, gradient, _)| {
                     Some(ExactNewtonJointGradientEvaluation {
                         log_likelihood,
                         gradient,
@@ -230,8 +213,7 @@ macro_rules! latent_family_hooks {
             block_states: &[ParameterBlockState],
             d_beta_flat: &Array1<f64>,
         ) -> Result<Option<Array2<f64>>, String> {
-            self.exact_newton_joint_hessian_directional_derivative_dense(block_states, d_beta_flat)
-                .map(Some)
+            self.negative_log_likelihood(block_states)?.hessian_along(d_beta_flat).map(Some)
         }
 
         fn exact_newton_joint_hessiansecond_directional_derivative(
@@ -240,28 +222,8 @@ macro_rules! latent_family_hooks {
             d_beta_u_flat: &Array1<f64>,
             d_beta_v_flat: &Array1<f64>,
         ) -> Result<Option<Array2<f64>>, String> {
-            self.exact_newton_joint_hessian_second_directional_derivative_dense(
-                block_states,
-                d_beta_u_flat,
-                d_beta_v_flat,
-            )
-            .map(Some)
-        }
-
-        /// All `p` axes of `exact_newton_joint_hessian_directional_derivative` from
-        /// one build of the row lifts (#2714). The trait default sweeps that hook
-        /// once per axis, and every sweep step is a full row pass.
-        fn joint_jeffreys_information_directional_derivative_all_axes_with_specs(
-            &self,
-            block_states: &[ParameterBlockState],
-            specs: &[ParameterBlockSpec],
-        ) -> Result<Option<Vec<Array2<f64>>>, String> {
-            require_one_spec_per_state(
-                "joint_jeffreys_information_directional_derivative_all_axes_with_specs",
-                specs,
-                block_states,
-            )?;
-            self.exact_newton_joint_hessian_directional_derivative_all_axes_dense(block_states)
+            self.negative_log_likelihood(block_states)?
+                .hessian_along_both(d_beta_u_flat, d_beta_v_flat)
                 .map(Some)
         }
 
@@ -380,36 +342,6 @@ macro_rules! latent_family_hooks {
 impl CustomFamily for LatentSurvivalFamily {
     latent_family_hooks!();
 
-    /// The latent-survival Jeffreys term, its drift base and its gate read the first
-    /// information derivative as rotated rows formed in one row pass (#2992).
-    fn jeffreys_rotated_first_derivative(
-        &self,
-    ) -> Option<&dyn crate::custom_family::JeffreysRotatedFirstDerivative> {
-        Some(self)
-    }
-
-    /// Every direction's rotated second information rows from one row pass that builds each row
-    /// once, in place of the trait default's `p` row passes per direction (#2992).
-    fn joint_jeffreys_information_second_directional_rotated_all_axes_each_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        directions: &[Array1<f64>],
-        basis: ndarray::ArrayView2<'_, f64>,
-        consume: &mut dyn FnMut(usize, Array2<f64>) -> Result<(), String>,
-    ) -> Result<bool, String> {
-        require_one_spec_per_state(
-            "joint_jeffreys_information_second_directional_rotated_all_axes_each_with_specs",
-            specs,
-            block_states,
-        )?;
-        let all_rows = self.second_directional_rotated_axis_rows_each(block_states, directions, basis)?;
-        for (index, rows) in all_rows.into_iter().enumerate() {
-            consume(index, rows)?;
-        }
-        Ok(true)
-    }
-
     /// The time baseline `q(a)`, the frailty mean `μ = Xβ` and the learnable log σ
     /// are three separate outputs. The log-σ design is one column of ones, which on
     /// a shared channel would read as an alias of the mean intercept and be dropped,
@@ -427,24 +359,6 @@ impl CustomFamily for LatentSurvivalFamily {
                 .collect(),
         )
     }
-
-    /// One-pass Jeffreys completion (#2714). The latent-survival Jeffreys
-    /// information is the observed joint Hessian (trait default), so the
-    /// contracted second derivative is `∇²_β tr(W · H(β))`, the object the
-    /// pairwise `H''[e_a, e_b]` fallback assembles in `p(p+1)/2` full-data
-    /// passes. Gated exactly as that fallback's delegate is.
-    fn joint_jeffreys_information_contracted_trace_hessian_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        weight: &Array2<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        if specs.len() != block_states.len() {
-            return Err("the specs and the states have different block counts".into());
-        }
-        self.jeffreys_information_contracted_trace_hessian_dense(block_states, weight)
-            .map(Some)
-    }
 }
 
 impl crate::custom_family::JeffreysArming for LatentBinaryFamily {
@@ -456,26 +370,6 @@ impl crate::custom_family::JeffreysArming for LatentBinaryFamily {
             jeffreys_armed: evidence.is_some(),
             ..self.clone()
         }
-    }
-}
-
-/// The latent-binary Jeffreys information is the observed joint Hessian (trait
-/// default), so its third information derivative is `{D³H[u, v, e_a]}` (#2677).
-impl crate::custom_family::JeffreysThirdInformationDerivative for LatentBinaryFamily {
-    fn third_directional_all_axes(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        d_beta_u_flat: &Array1<f64>,
-        d_beta_v_flat: &Array1<f64>,
-    ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        require_one_spec_per_state("third_directional_all_axes", specs, block_states)?;
-        self.exact_newton_joint_hessian_third_directional_derivative_all_axes_dense(
-            block_states,
-            d_beta_u_flat,
-            d_beta_v_flat,
-        )
-        .map(Some)
     }
 }
 

@@ -1145,27 +1145,6 @@ fn nb_location_scale_inner_solve_converges_on_heteroscedastic_counts() {
     );
 }
 
-// =====================================================================
-// #2155 inner-mode geography measurement harness (zz_measure diagnostics).
-//
-// The outer-optimizer half of #2155 mode (b) landed (6966b2a31 / 8739251b6 /
-// ece539920); the residual blocker is the measured warm/cold inner-solve
-// bimodality: a warm-started binomial mean-wiggle solve reaches a strictly
-// lower mode than a cold solve at the same ρ, so the cold-reproducible
-// terminal state is not the mode the search descended. These zz tests map the
-// mode geography of the REAL #2155 fixture (600 rows, seed 2155, y ~ x with a
-// flexible link) at FIXED wiggle log-λ, comparing:
-//   (a) the production cold seed (pilot β, β_w = 0) jumped straight to the
-//       target λ, against
-//   (b) a deterministic warp-penalty continuation: the same solve reached
-//       through a descending λ ladder anchored at the exact large-λ limit
-//       (the pilot fit — see fit_orchestration/fit.rs on the wiggle model
-//       containing the baseline as its large-λ limiting case).
-// If (b) reaches a strictly lower penalized objective than (a) in a λ region,
-// the graduated continuation is the correct canonical cold solve for this
-// family and becomes the production fix.
-// =====================================================================
-
 /// A binomial location-scale wiggle family with one converged-looking state
 /// per block (threshold, log-sigma, wiggle), for the row-lowering gates.
 ///
@@ -1241,7 +1220,7 @@ pub(crate) fn bls_wiggle_workspace_fixture() -> (
 
 /// Release speed gate for the Hessian of a binomial location-scale wiggle row
 /// (#932): one evaluation in Taylor coordinates, whose cost does not grow with
-/// the basis width `pw`, must beat `pw` independent `Tower2<3>` compositions.
+/// the basis width `pw`, must beat `pw` independent `Order2<3>` compositions.
 ///
 /// The timed unit is one row, over cores, bases and link derivatives built once
 /// for both arms. Each arm is outlined so that its fixture-invariant work cannot
@@ -1250,7 +1229,7 @@ pub(crate) fn bls_wiggle_workspace_fixture() -> (
 #[test]
 pub(crate) fn release_measure_bls_wiggle_order2_rows_vs_per_column_tower_932() {
     use super::super::binomial_q_derivs::binomial_neglog_q_derivatives_dispatch;
-    use gam_math::jet_tower::Tower2;
+    use gam_math::jet_scalar::{JetField, JetScalar, Order2};
     use gam_math::paired_timing::{SpeedGate, batched, paired_interleaved};
 
     let (family, states) = bls_wiggle_workspace_fixture();
@@ -1271,7 +1250,7 @@ pub(crate) fn release_measure_bls_wiggle_order2_rows_vs_per_column_tower_932() {
         h[0][0] + h[0][1] + h[2][2] + h[0][2]
     }
 
-    // The naive generic assembly: per (row, column) an independent Tower2<3>
+    // The naive generic assembly: per (row, column) an independent Order2<3>
     // over (eta_t, eta_ls, betaw_j), composed exactly as the oracle above,
     // over the same core and bases built once.
     let core = binomial_location_scale_core(
@@ -1320,8 +1299,8 @@ pub(crate) fn release_measure_bls_wiggle_order2_rows_vs_per_column_tower_932() {
     #[inline(never)]
     fn tower_row(batch: &TowerBatch<'_>, row: usize, eta_t: f64, eta_ls: f64) -> f64 {
         let [m1, m2] = batch.loss[row];
-        let eta_t_t = Tower2::<3>::variable(eta_t, 0);
-        let eta_ls_t = Tower2::<3>::variable(eta_ls, 1);
+        let eta_t_t = Order2::<3>::variable(eta_t, 0);
+        let eta_ls_t = Order2::<3>::variable(eta_ls, 1);
         let q0_tower = (eta_t_t * -1.0) * (eta_ls_t * -1.0).exp();
         let pw = batch.b0.ncols();
         let mut folded = 0.0;
@@ -1329,15 +1308,15 @@ pub(crate) fn release_measure_bls_wiggle_order2_rows_vs_per_column_tower_932() {
             let mut q = q0_tower;
             for k in 0..pw {
                 let coef = if k == j {
-                    Tower2::<3>::variable(batch.betaw[j], 2)
+                    Order2::<3>::variable(batch.betaw[j], 2)
                 } else {
-                    Tower2::<3>::constant(batch.betaw[k])
+                    Order2::<3>::constant(batch.betaw[k])
                 };
                 let basis_k =
-                    q0_tower.compose_unary([batch.b0[[row, k]], batch.d0[[row, k]], batch.dd0[[row, k]]]);
+                    q0_tower.compose_unary([batch.b0[[row, k]], batch.d0[[row, k]], batch.dd0[[row, k]], 0.0, 0.0]);
                 q = q + coef * basis_k;
             }
-            let nll = q.compose_unary([0.0, m1, m2]);
+            let nll = q.compose_unary([0.0, m1, m2, 0.0, 0.0]);
             folded += nll.h[0][0] + nll.h[0][2] + nll.h[2][2];
         }
         folded
@@ -1929,202 +1908,59 @@ pub(crate) fn gaussian_location_scale_joint_hessian_is_observed_and_psi_layers_m
     }
 }
 
+/// The joint score of a warped Gaussian fit is the derivative of its own log-likelihood. The warp's
+/// basis is evaluated at the moving index, so the score needs the slope `dq/dq₀` of the warp and
+/// the basis at the point itself. A score put together block by block had neither (#2621). It was
+/// off by `5e-4` at the first point, where the slope is near one, and by over `1e-2` at the second,
+/// with six times the mean and twelve times the warp.
 #[test]
-pub(crate) fn gls_wiggle_joint_loglik_gradient_matches_finite_difference_and_legacy_does_not_2621() {
-    let (family, states, specs, xmu, xls, xw_seed) = gls_wiggle_workspace_fixture();
-    let n = family.y.len();
-    let p_mu = states[0].beta.len();
-    let p_ls = states[1].beta.len();
-    let pw = states[2].beta.len();
-    let total = p_mu + p_ls + pw;
-
-    // Rebuild the three-block state from coefficients, re-evaluating the
-    // q0-dependent wiggle basis. A frozen basis would drop the basis-drift
-    // channel from the FD reference and the FD would agree with a gradient
-    // that is wrong for the model the fit actually solves.
-    let rebuild = |beta_mu: &Array1<f64>,
-                   beta_ls: &Array1<f64>,
-                   beta_w: &Array1<f64>|
-     -> Vec<ParameterBlockState> {
-        let eta_mu = xmu.dot(beta_mu);
-        let eta_ls = xls.dot(beta_ls);
-        let eta_w = family
-            .wiggle_design(eta_mu.view())
-            .expect("wiggle basis at q0")
-            .dot(beta_w);
-        vec![
-            ParameterBlockState {
-                beta: beta_mu.clone(),
-                eta: eta_mu,
-            },
-            ParameterBlockState {
-                beta: beta_ls.clone(),
-                eta: eta_ls,
-            },
-            ParameterBlockState {
-                beta: beta_w.clone(),
-                eta: eta_w,
-            },
-        ]
+fn gls_wiggle_joint_loglik_gradient_matches_finite_difference_2621() {
+    let (family, states, specs, xmu, xls, _) = gls_wiggle_workspace_fixture();
+    let widths = [states[0].beta.len(), states[1].beta.len()];
+    let state_at = |beta: &Array1<f64>| {
+        let (mu, rest) = beta.view().split_at(Axis(0), widths[0]);
+        let (ls, warp) = rest.split_at(Axis(0), widths[1]);
+        let (eta_mu, eta_ls) = (xmu.dot(&mu), xls.dot(&ls));
+        let basis = family.wiggle_design(eta_mu.view()).expect("the warp's basis at the index");
+        let eta_warp = basis.dot(&warp);
+        [(mu, eta_mu), (ls, eta_ls), (warp, eta_warp)]
+            .map(|(beta, eta)| ParameterBlockState { beta: beta.to_owned(), eta })
     };
-
-    let loglik = |beta_mu: &Array1<f64>, beta_ls: &Array1<f64>, beta_w: &Array1<f64>| -> f64 {
-        family
-            .log_likelihood_only(&rebuild(beta_mu, beta_ls, beta_w))
-            .expect("wiggle log likelihood")
+    let loglik = |beta: &Array1<f64>| {
+        family.log_likelihood_only(&state_at(beta)).expect("a log-likelihood")
     };
-
-    // One measurement point: the analytic hook, the legacy working-set
-    // assembly, and a central finite difference of the family's own log
-    // likelihood, all at the same coefficients. Returns the worst per-coordinate
-    // absolute error of each candidate against the FD, scaled by the FD's own
-    // magnitude, plus the same quantity restricted to the scale block and to the
-    // wiggle block.
-    struct GradientAudit {
-        exact: f64,
-        legacy: f64,
-        legacy_scale_block: f64,
-        legacy_wiggle_block: f64,
-    }
-
-    let audit = |beta_mu: &Array1<f64>, beta_ls: &Array1<f64>, beta_w: &Array1<f64>| -> GradientAudit {
-        let point = rebuild(beta_mu, beta_ls, beta_w);
+    for (mean, warp) in [(1.0, 1.0), (6.0, 12.0)] {
+        let beta: Array1<f64> = states
+            .iter()
+            .zip([mean, 1.0, warp])
+            .flat_map(|(state, factor)| state.beta.iter().map(move |value| factor * value))
+            .collect();
         let evaluation = family
-            .exact_newton_joint_gradient_evaluation(&point, &specs)
-            .expect("joint gradient evaluation")
-            .expect("this family must now serve its own joint score");
-        assert_eq!(
-            evaluation.gradient.len(),
-            total,
-            "joint score must span all three blocks"
-        );
-        let value = loglik(beta_mu, beta_ls, beta_w);
-        assert!(
-            (evaluation.log_likelihood - value).abs() <= 1e-12 * (1.0 + value.abs()),
-            "the hook's log likelihood must be the family's own: got {:.12e}, expected {:.12e}",
-            evaluation.log_likelihood,
-            value,
-        );
+            .exact_newton_joint_gradient_evaluation(&state_at(&beta), &specs)
+            .expect("a joint gradient evaluation")
+            .expect("the family serves its own joint score");
+        assert_eq!(evaluation.gradient.len(), beta.len());
+        let value = loglik(&beta);
+        assert!((evaluation.log_likelihood - value).abs() <= 1e-12 * (1.0 + value.abs()));
 
-        let eps = 1e-6;
-        let mut fd = Array1::<f64>::zeros(total);
-        for j in 0..total {
-            let bump = |sign: f64| -> f64 {
-                let mut mu = beta_mu.clone();
-                let mut ls = beta_ls.clone();
-                let mut w = beta_w.clone();
-                if j < p_mu {
-                    mu[j] += sign * eps;
-                } else if j < p_mu + p_ls {
-                    ls[j - p_mu] += sign * eps;
-                } else {
-                    w[j - p_mu - p_ls] += sign * eps;
-                }
-                loglik(&mu, &ls, &w)
-            };
-            fd[j] = (bump(1.0) - bump(-1.0)) / (2.0 * eps);
+        let step = 1e-6;
+        let difference = Array1::from_shape_fn(beta.len(), |j| {
+            let [above, below] = [step, -step].map(|step| {
+                let mut moved = beta.clone();
+                moved[j] += step;
+                loglik(&moved)
+            });
+            (above - below) / (2.0 * step)
+        });
+        let scale = 1.0 + difference.iter().fold(0.0_f64, |most, value| most.max(value.abs()));
+        for (j, (score, difference)) in evaluation.gradient.iter().zip(&difference).enumerate() {
+            assert!(
+                (score - difference).abs() <= 5e-6 * scale,
+                "mean × {mean}, warp × {warp}, coefficient {j}: score {score:.9e}, \
+                 difference {difference:.9e}"
+            );
         }
-
-        // The legacy working-set assembly, reconstructed here from the family's
-        // own `evaluate` exactly as `exact_newton_joint_gradient_from_eval` does.
-        let eval = family.evaluate(&point).expect("wiggle evaluate");
-        let designs = [&xmu, &xls, &xw_seed];
-        let mut legacy = Array1::<f64>::zeros(total);
-        let mut offset = 0usize;
-        for block in 0..3 {
-            let width = point[block].beta.len();
-            match &eval.blockworking_sets[block] {
-                BlockWorkingSet::Diagonal {
-                    working_response,
-                    working_weights,
-                } => {
-                    let weighted = Array1::from_shape_fn(n, |i| {
-                        working_weights[i] * (working_response[i] - point[block].eta[i])
-                    });
-                    legacy
-                        .slice_mut(s![offset..offset + width])
-                        .assign(&designs[block].t().dot(&weighted));
-                }
-                BlockWorkingSet::ExactNewton { gradient, .. } => {
-                    legacy.slice_mut(s![offset..offset + width]).assign(gradient);
-                }
-                BlockWorkingSet::NaturalDiagonal { score, .. } => {
-                    legacy
-                        .slice_mut(s![offset..offset + width])
-                        .assign(&designs[block].t().dot(score));
-                }
-            }
-            offset += width;
-        }
-
-        let scale = 1.0 + fd.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
-        let worst = |candidate: &Array1<f64>, lo: usize, hi: usize| -> (usize, f64) {
-            (lo..hi).fold((lo, 0.0_f64), |(arg, worst), j| {
-                let err = (candidate[j] - fd[j]).abs() / scale;
-                if err > worst { (j, err) } else { (arg, worst) }
-            })
-        };
-
-        let (exact_arg, exact_err) = worst(&evaluation.gradient, 0, total);
-        assert!(
-            exact_err <= 5e-6,
-            "the single-source joint score must be the derivative of the family's own log \
-             likelihood: worst coordinate {exact_arg} of {total} is off by {exact_err:.3e} \
-             (relative to FD scale {scale:.6e}); analytic={:.12e} fd={:.12e}",
-            evaluation.gradient[exact_arg],
-            fd[exact_arg],
-        );
-
-        GradientAudit {
-            exact: exact_err,
-            legacy: worst(&legacy, 0, total).1,
-            legacy_scale_block: worst(&legacy, p_mu, p_mu + p_ls).1,
-            legacy_wiggle_block: worst(&legacy, p_mu + p_ls, total).1,
-        }
-    };
-
-    // (1) The shared fixture's own point. `beta_w` there is O(0.05), so
-    // `dq_dq0` is within 1e-2 of 1 and the two Gauss-Seidel offsets nearly
-    // cancel: the legacy gradient is only ~5e-4 wrong here. That is why this
-    // point alone cannot be the non-vacuity gate.
-    let mild = audit(&states[0].beta, &states[1].beta, &states[2].beta);
-
-    // (2) A stiff point in the regime the production refusals sit in: a wiggle
-    // amplitude an order up and a mean an order up, so `dq_dq0` departs from 1
-    // and the two halves of the shared linear predictor are both large. This is
-    // where the legacy assembly's missing `dq_dq0` factor and its static seed
-    // basis both bite.
-    let stiff_mu = states[0].beta.mapv(|v| v * 6.0);
-    let stiff_ls = states[1].beta.clone();
-    let stiff_w = states[2].beta.mapv(|v| v * 12.0);
-    let stiff = audit(&stiff_mu, &stiff_ls, &stiff_w);
-
-    // Non-vacuity: the legacy assembly this hook replaces must be measurably
-    // wrong, or the gate proves nothing. Reported alongside the analytic error
-    // at the same point so the separation is legible rather than asserted.
-    assert!(
-        stiff.legacy > 1e-2,
-        "the legacy working-set assembly is expected to DISAGREE with the finite \
-         difference at the stiff point — if it now agrees, the Gauss-Seidel working \
-         responses have changed and this gate no longer measures #2621: legacy is off \
-         by {:.3e} where the single-source score is off by {:.3e} (mild point: legacy \
-         {:.3e}, exact {:.3e})",
-        stiff.legacy,
-        stiff.exact,
-        mild.legacy,
-        mild.exact,
-    );
-
-    // And the error is concentrated on the wiggle block — the block that shares
-    // the mean's linear predictor — not on the independently-channelled scale
-    // block, which is what localized the fault in the first place.
-    assert!(
-        stiff.legacy_scale_block < stiff.legacy_wiggle_block,
-        "the legacy error must be concentrated on the wiggle block, not on the \
-         independently-channelled scale block: scale block {:.3e} vs wiggle block {:.3e}",
-        stiff.legacy_scale_block,
-        stiff.legacy_wiggle_block,
-    );
+    }
 }
 
 /// #932. `GaussianLocationScaleWiggleFamily` reads its Hessian and directional

@@ -6,6 +6,11 @@
 # and a half it asks for a successor, and it ends once a younger follower is at work.
 # By hand and at night it looks at one commit. Each verdict is a check run on the commit
 # it is about, with the errors in it. The exit code is that of the last commit.
+#
+# A check generates no code, so it can't see a crash while the compiler does that. Beside
+# the quick verdicts a follower therefore builds the usual test programs, at the lowest
+# priority: always at the newest commit that compiles once the last build is done. That is
+# the verdict `builds`.
 set -uo pipefail
 
 mark() { # NAME COMMIT EXIT-CODE LOG
@@ -44,6 +49,7 @@ judge() { # all checks of the commit that is checked out; sets `bad`
   # by the second only, after every crate has been looked at. So neither takes the
   # RUSTFLAGS=-D warnings that warm-target exports.
   if run compiles env -u RUSTFLAGS cargo check --locked --workspace --all-targets --keep-going; then
+    echo "$sha" > "$RUNNER_TEMP/compiles"
     run lints env -u RUSTFLAGS CARGO_BUILD_WARNINGS=deny cargo clippy --locked --workspace --all-targets --keep-going || bad=1
   else
     bad=1
@@ -51,8 +57,39 @@ judge() { # all checks of the commit that is checked out; sets `bad`
   run rules pipx run pytest -q --noconftest tests/test_repository_rules.py || bad=1
 }
 
+build_tests() { # runs beside the rest, with a checkout, a target and temporary files of its own
+  local last='' target code
+  echo 1000 > /proc/self/oom_score_adj # if memory runs out, this gives way and not the quick check
+  export RUNNER_TEMP=$RUNNER_TEMP/builds
+  mkdir -p "$RUNNER_TEMP"
+  git worktree add --quiet --detach "$RUNNER_TEMP/tree" && cd "$RUNNER_TEMP/tree" || return
+  # The profile and the incremental build are those of answers.yml. Two jobs, because the
+  # quick check needs the memory too. The compiler's stack is what everybody has.
+  unset RUSTFLAGS RUST_MIN_STACK
+  export CARGO_TARGET_DIR=$RUNNER_TEMP/target CARGO_INCREMENTAL=1 CARGO_BUILD_JOBS=2
+  while sleep 10; do
+    sha=$(cat "$RUNNER_TEMP/../compiles" 2>/dev/null)
+    [ -n "$sha" ] && [ "$sha" != "$last" ] || continue
+    if [ "$(df --output=avail -k . | tail -n 1)" -lt 6000000 ]; then
+      echo "builds: under 6 GB free, no more test builds on this runner"
+      return
+    fi
+    git checkout --quiet --force --detach "$sha" || continue
+    last=$sha code=0
+    : > "$RUNNER_TEMP/log"
+    for target in "gam-terms --lib" "gam-solve --lib" "gam-models --lib" "gam-predict --lib" "gam --test suite"; do
+      # shellcheck disable=SC2086
+      cargo test --locked --no-run -p $target >> "$RUNNER_TEMP/log" 2>&1 || code=1
+    done
+    grep -q 'signal: 9' "$RUNNER_TEMP/log" || mark builds "$sha" "$code" "$RUNNER_TEMP/log"
+  done
+}
+
 judged() { # does the commit have its verdict already?
-  [ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/check-runs?check_name=compiles" --jq .total_count)" -gt 0 ] 2>/dev/null
+  local verdict
+  verdict=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/check-runs?check_name=compiles" --jq '.check_runs[0].conclusion // empty')
+  [ "$verdict" != success ] || echo "$sha" > "$RUNNER_TEMP/compiles"
+  [ -n "$verdict" ]
 }
 
 younger() { # the jobs of followers that were started after this one and have a runner
@@ -72,6 +109,10 @@ if [ "${FOLLOW:-false}" != true ]; then
   judge
   exit "$bad"
 fi
+export -f mark build_tests
+setsid nice -n 19 bash -c build_tests &
+builder=$!
+trap 'kill -- "-$builder" 2>/dev/null' EXIT
 judged || judge
 looked=$SECONDS moved=$SECONDS successor='' seen=''
 while [ "$SECONDS" -lt 19800 ]; do

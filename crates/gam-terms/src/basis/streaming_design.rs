@@ -1,12 +1,11 @@
 use super::*;
 
-/// Which radial kernel family is being used. Stored in the streaming operator
-/// so that (q, t) scalars can be recomputed on the fly without a closure.
+/// The kernel of a radial smooth whose length scale is searched for. Thin plates and Duchon splines
+/// without a scale have none.
 #[derive(Debug, Clone)]
 pub enum RadialScalarKind {
-    /// Matern kernel: (length_scale, nu).
     Matern { length_scale: f64, nu: MaternNu },
-    /// Hybrid Duchon kernel: parameters needed for `duchon_radial_jets`.
+    /// A Duchon spline with a length scale.
     Duchon {
         length_scale: f64,
         p_order: usize,
@@ -14,75 +13,13 @@ pub enum RadialScalarKind {
         dim: usize,
         coeffs: DuchonPartialFractionCoeffs,
     },
-    /// Pure Duchon kernel: a single intrinsic polyharmonic block, held as the
-    /// coefficients the design evaluates, whose order may be fractional.
-    PureDuchon {
-        block: PolyharmonicBlockCoeff,
-        dim: usize,
-    },
-    /// Thin-Plate Spline kernel: isotropic with a scalar length-scale, used
-    /// only with `n_axes = 1` (`ScalarTotal` streaming mode). The chain rule
-    /// for ψ = log κ = -log(length_scale) and r̃ = ‖x − c‖ gives
-    /// ∂φ/∂ψ   = φ'(z)·z
-    /// ∂²φ/∂ψ² = φ''(z)·z² + φ'(z)·z
-    /// where z = r̃ / length_scale. With the operator's c=0, s_0 = r̃²,
-    /// `shape_0 = q·s_0` and `shape_00 = t·s_0² + 2 q s_0` reproduce both
-    /// derivatives exactly when q = φ'(r̃)/r̃ and t = (φ''(r̃) − q)/r̃².
-    ThinPlate { length_scale: f64, kernel: ThinPlateKernel },
 }
 
 impl RadialScalarKind {
-    /// Evaluate the `(phi, q, t)` radial scalars for a given distance `r`.
+    /// The kernel `φ` at the distance `r`, with `q = φ'/r` and `t = (φ'' − q)/r²`.
     ///
-    /// `q = φ'(r)/r` and `t = (φ''(r) - q)/r²` (with the appropriate
-    /// finite limits at `r → 0`). This is exactly the scalar pair needed
-    /// to assemble the first and second derivatives of `Φ(t) = φ(‖t − c‖)`
-    /// with respect to the input location `t`:
-    ///
-    /// ```text
-    /// ∂Φ/∂t_a       = q · (t − c)_a
-    /// ∂²Φ/∂t_a∂t_b  = q · δ_ab + t · (t − c)_a (t − c)_b
-    /// ```
-    ///
-    /// Returns `true` iff both `q = φ'(r)/r` and `t = (φ''(r) − q)/r²` have
-    /// finite limits as `r → 0+` for this kernel. When this returns `false`
-    /// the design-row gradient/Hessian at a center collision (`r = 0`) is not
-    /// defined by a single finite value; callers must either move off the
-    /// collision or surface a `BasisError::DegenerateAtCollision`.
-    ///
-    /// Smoothness criteria used here (matching the analytic limits derived
-    /// in this file and the comments on `eval_design_triplet`):
-    ///   - Matérn ν = 1/2: `q = -s·E/r → -∞`, not smooth.
-    ///   - Matérn ν = 3/2: `q` finite but `t = s³E/r → ∞`, not smooth.
-    ///   - Matérn ν = 5/2, 7/2, 9/2: both finite, smooth.
-    ///   - Duchon hybrid (`Duchon`): finite via the hybrid PFD identity;
-    ///     the radial-jets routine produces a finite limit, so smooth.
-    ///   - PureDuchon (raw polyharmonic block, exponent α = 2m − d):
-    ///       non-log case and α ≥ 4 ⇒ both `q` and `t` vanish (smooth);
-    ///       log case at any α, or α < 4 ⇒ at least one derivative diverges.
-    ///   - ThinPlate dim = 1: φ = r³, `q = 3r → 0`, but `t = 3/r → ∞`. The
-    ///     1-D Hessian formula `q·δ + t·s·s` at r = 0 has the only diagonal
-    ///     entry contracted by `s_a = 0`, but the bare scalar limit is still
-    ///     not finite, so we report it as non-smooth and let callers in 1-D
-    ///     (where `s_a` literally vanishes) opt in by handling the error.
-    ///     Dim 2 (log r), Dim 3 (-r) both diverge.
-    #[inline]
-    pub(crate) fn is_smooth_at_collision(&self) -> bool {
-        match self {
-            RadialScalarKind::Matern { nu, .. } => matches!(
-                nu,
-                MaternNu::FiveHalves | MaternNu::SevenHalves | MaternNu::NineHalves
-            ),
-            RadialScalarKind::Duchon { .. } => true,
-            // The block evaluates `φ(r) = c·r^α (log r)` with its own exponent
-            // `α = 2m − d`. It is not the ψ-scaling exponent `d − 2(p + s)` of
-            // `duchon_scaling_exponent`, which has the opposite sign and describes
-            // how the kernel moves with `κ`, not how it behaves at `r = 0`.
-            RadialScalarKind::PureDuchon { block, .. } => !block.is_log_case && block.power >= 4.0,
-            RadialScalarKind::ThinPlate { .. } => false,
-        }
-    }
-
+    /// They give the derivatives of `φ(‖x − c‖)` by `x`: `q·(x − c)_a`, and
+    /// `q·δ_ab + t·(x − c)_a·(x − c)_b`.
     pub fn eval_design_triplet(&self, r: f64) -> Result<(f64, f64, f64), BasisError> {
         match self {
             RadialScalarKind::Matern { length_scale, nu } => {
@@ -95,74 +32,9 @@ impl RadialScalarKind {
                 };
                 Ok((ladder.rung(0, 0), ratio(1), ratio(2)))
             }
-            RadialScalarKind::Duchon {
-                length_scale,
-                p_order,
-                s_order,
-                dim,
-                coeffs,
-            } => {
+            RadialScalarKind::Duchon { length_scale, p_order, s_order, dim, coeffs } => {
                 let jets = duchon_radial_jets(r, *length_scale, *p_order, *s_order, *dim, coeffs)?;
                 Ok((jets.phi, jets.q, jets.t))
-            }
-            RadialScalarKind::PureDuchon { block, dim } => {
-                if !r.is_finite() || r < 0.0 {
-                    crate::bail_invalid_basis!(
-                        "polyharmonic distance must be finite and non-negative"
-                    );
-                }
-                if r == 0.0 {
-                    // Collision: q = φ'/r and t = (φ'' − q)/r² generally
-                    // diverge here. Only the non-log, α = 2m − d ≥ 4 case
-                    // gives finite limits (both 0). Otherwise the design
-                    // gradient/Hessian at r = 0 is undefined: surface a
-                    // `DegenerateAtCollision` so callers can detect it.
-                    if !self.is_smooth_at_collision() {
-                        return Err(BasisError::DegenerateAtCollision {
-                            kernel: "PureDuchon (polyharmonic)",
-                            dim: *dim,
-                            m: 0.5 * (block.power + *dim as f64),
-                            message: "raw polyharmonic block φ(r) = c r^α (log r) is \
-                                      not C² at r = 0 for α = 2m − d < 4 or for log \
-                                      cases; first/second radial derivatives diverge",
-                        });
-                    }
-                    return Ok((block.origin_limit(), 0.0, 0.0));
-                }
-                Ok(block.operator_scalars(r))
-            }
-            RadialScalarKind::ThinPlate { length_scale, kernel } => {
-                // (q, t) individually diverge at r = 0 for ThinPlate
-                // (q = 2 log r + 1 → −∞ in dim 2, q = −1/r → −∞ in dim 3,
-                // t = 3/r → ∞ in dim 1, …) but the chain-rule coefficient
-                // The kernel has no factor `κ^δ`, so every
-                // consumer multiplies q by a squared displacement s_a and t
-                // by s_a · s_b before use (design row uses φ alone, and
-                // φ(0) = 0). The products
-                //   q · s_a = (φ'(r) · r) · (s_a / r²),
-                //   t · s_a · s_b = (φ''(r) · r² − φ'(r) · r) · (s_a/r²)·(s_b/r²)
-                // both vanish as r → 0+, since r · φ'(r) → 0 and r² · φ''(r) → 0
-                // for every standard TPS kernel (φ = r³ in dim 1, r² log r in
-                // dim 2, −r in dim 3, and the general polyharmonic case for
-                // d ≥ 4) and the ratios s_a/r², s_b/r² are bounded. The
-                // closed-form ψ-derivative limit at the collision is
-                // therefore (0, 0, 0).
-                if r == 0.0 {
-                    return Ok((0.0, 0.0, 0.0));
-                }
-                let scaled_r = r / *length_scale;
-                let (phi, phi_kernel_first, phi_kernel_second) = kernel.triplet(scaled_r)?;
-                // The implicit operator uses derivatives w.r.t. the unscaled r
-                // (the operator's chain rule will rescale them to ψ-derivatives
-                // via s_0 = r²). Convert φ'(z), φ''(z) → φ'(r), φ''(r) by the
-                // length-scale chain rule:
-                //   φ'(r)  = φ'(z) / length_scale
-                //   φ''(r) = φ''(z) / length_scale²
-                let phi_r = phi_kernel_first / *length_scale;
-                let phi_rr = phi_kernel_second / (*length_scale * *length_scale);
-                let q = phi_r / r;
-                let t = (phi_rr - q) / (r * r);
-                Ok((phi, q, t))
             }
         }
     }
@@ -325,31 +197,18 @@ impl RadialScalarKind {
     /// `δ` of a kernel `κ^δ H(κr)`.
     pub(crate) fn scaling_exponent(&self) -> f64 {
         match self {
-            RadialScalarKind::Matern { .. } | RadialScalarKind::ThinPlate { .. } => 0.0,
+            RadialScalarKind::Matern { .. } => 0.0,
             RadialScalarKind::Duchon { p_order, s_order, dim, .. } => {
                 duchon_scaling_exponent(*p_order, *s_order, *dim)
             }
-            RadialScalarKind::PureDuchon { block, .. } => -block.power,
         }
     }
 
-    #[inline]
-    pub(crate) fn is_duchon_family(&self) -> bool {
-        matches!(
-            self,
-            RadialScalarKind::Duchon { .. } | RadialScalarKind::PureDuchon { .. }
-        )
-    }
-
-    /// Whether an exact `(φ, q, t)` is one exponential or logarithm and a short
-    /// polynomial, and so costs less than the three Clenshaw sums of a
-    /// [`radial_profile::RadialProfile`].
+    /// Whether an exact `(φ, q, t)` is one exponential and a short polynomial, and so costs less
+    /// than the three Clenshaw sums of a [`radial_profile::RadialProfile`].
     #[inline]
     pub(crate) fn has_elementary_triplet(&self) -> bool {
-        matches!(
-            self,
-            RadialScalarKind::Matern { .. } | RadialScalarKind::ThinPlate { .. }
-        )
+        matches!(self, RadialScalarKind::Matern { .. })
     }
 }
 

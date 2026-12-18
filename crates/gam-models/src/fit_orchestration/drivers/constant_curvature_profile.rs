@@ -19,7 +19,7 @@
 ///
 /// The bracketing scan calls this and the Newton refinement calls the full jet.
 /// The split is worth its own function because the two costs are not close: the
-/// value needs one kernel pass (`distance`), the jet needs the Tower2 κ-jet of
+/// value needs one kernel pass (`distance`), the jet needs the second-order κ-jet of
 /// every pair plus five more `n×p` blocks. A thirteen-point deterministic
 /// bracket at jet cost would multiply a production `curv(...)` fit's outer work
 /// by an order of magnitude for information the bracket does not use.

@@ -861,7 +861,7 @@ fn covariance_of_hessian_only_model(
             link: Some(StandardLink::Logit),
             latent_cloglog_state: None,
             mixture_state: None,
-            sas_state: None,
+            beta_logistic_state: None,
         },
         "binomial-logit".to_string(),
     );
@@ -980,10 +980,10 @@ fn hessian_only_saved_model_reports_the_truncated_covariance_on_an_active_face()
 fn cli_binomial_links_with_parameters_fit_1571() {
     let fixture = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/bug_hunt_sas_link_cap_guard.csv"
+        "/tests/fixtures/learned_link_a.csv"
     );
     let work = Workspace::new(&fs::read_to_string(fixture).expect("read the committed fixture"));
-    for formula in ["y ~ s(x) + link(type=sas)", "y ~ x + link(type=beta-logistic)"] {
+    for formula in ["y ~ s(x) + link(type=beta-logistic)", "y ~ x + link(type=beta-logistic)"] {
         let saved = work.fit(formula, &[]).unwrap_or_else(|e| panic!("`{formula}` failed: {e}"));
         assert!(saved.fit_result.is_some(), "`{formula}` saved no fit result");
     }
@@ -2157,7 +2157,7 @@ fn survival_location_scale_rejects_linkwiggle_for_mixture_inverse_link() {
         .map(|_| ())
         .expect_err("mixture-backed survival linkwiggle should be rejected before fitting");
     assert!(
-        err.contains("does not support latent-cloglog, SAS, BetaLogistic, or Mixture links"),
+        err.contains("does not support latent-cloglog, BetaLogistic, or Mixture links"),
         "unexpected error: {err}",
     );
 }
@@ -2496,14 +2496,14 @@ fn survival_location_scale_linear_pc_log_scale_fits_and_predicts_3037() {
     assert_eq!(csv_column(&table, "survival_prob").len(), 18);
 }
 
-/// gam#2904: a SAS survival location-scale fit selects the link shape together
+/// gam#2904: a beta-logistic survival location-scale fit selects the link shape together
 /// with ρ by the LAML, as auxiliary coordinates of one certified outer. The truth
 /// is a Weibull AFT, whose log-time residual law is the skewed Gumbel minimum and
-/// not the Gaussian that the default SAS seed `(ε, log δ) = (0, 0)` encodes, so the
+/// not the logistic law that the seed `(ε, log δ) = (0, 0)` encodes, so the
 /// outer has a shape gradient to follow. Inert shape axes would save the seed
 /// bitwise.
 #[test]
-fn survival_location_scale_sas_link_shape_is_selected_by_the_outer_2904() {
+fn survival_location_scale_link_shape_is_selected_by_the_outer_2904() {
     gam_runtime::test_support::install_diagnostic_logger();
     let mut rows = String::from("entry,exit,event,x\n");
     let n = 240usize;
@@ -2517,40 +2517,39 @@ fn survival_location_scale_sas_link_shape_is_selected_by_the_outer_2904() {
         rows.push_str(&format!("0,{t:.6},{event},{x:.6}\n"));
     }
     let seed = match parse_config_survival_inverse_link(SurvivalInverseLinkInput {
-        link: Some("sas"),
+        link: Some("beta-logistic"),
         mixture_rho: None,
-        sas_init: None,
         beta_logistic_init: None,
         survival_distribution: "gaussian",
     })
-    .expect("default survival SAS link")
+    .expect("default survival beta-logistic link")
     {
-        InverseLink::Sas(state) => state,
-        _ => panic!("survival --link sas did not parse to an SAS link"),
+        InverseLink::BetaLogistic(state) => state,
+        _ => panic!("survival --link beta-logistic parsed to another link"),
     };
     let saved = Workspace::new(&rows)
         .fit_request(
             "Surv(entry, exit, event) ~ 1 + x",
-            r#"{"survival_likelihood":"location-scale","link":"sas","time_degree":3,"time_num_internal_knots":6}"#,
+            r#"{"survival_likelihood":"location-scale","link":"beta-logistic","time_degree":3,"time_num_internal_knots":6}"#,
         )
-        .unwrap_or_else(|e| panic!("SAS survival location-scale fit failed: {e}"));
+        .unwrap_or_else(|e| panic!("beta-logistic survival location-scale fit failed: {e}"));
     // A survival fit persists its fitted link in the payload's `link`, the field
     // survival predict resolves; `resolved_inverse_link` answers `None` for every
     // survival family.
     let fitted = match saved.link.as_ref() {
-        Some(InverseLink::Sas(state)) => *state,
-        _ => panic!("a survival --link sas fit saved a non-SAS inverse link"),
+        Some(InverseLink::BetaLogistic(state)) => *state,
+        _ => panic!("a survival --link beta-logistic fit saved another link"),
     };
     assert!(
         fitted.epsilon.is_finite() && fitted.log_delta.is_finite(),
-        "fitted SAS shape is not finite: epsilon={}, log_delta={}",
+        "the fitted shape is not finite: epsilon={}, log_delta={}",
         fitted.epsilon,
         fitted.log_delta
     );
     assert!(
         fitted.epsilon.to_bits() != seed.epsilon.to_bits()
             || fitted.log_delta.to_bits() != seed.log_delta.to_bits(),
-        "the certified outer left the SAS shape at its seed (epsilon={}, log_delta={})",
+        "the certified outer left the shape at its seed (epsilon={}, log_delta={})",
         fitted.epsilon,
         fitted.log_delta
     );

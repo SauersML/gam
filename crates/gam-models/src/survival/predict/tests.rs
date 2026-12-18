@@ -1820,6 +1820,73 @@ fn marginal_slope_posterior_mean_integrates_the_cone_truncated_law() {
     }
 }
 
+/// One of the patients held out of this fit has an ejection fraction of 80, 3.7 deviations from the mean
+/// of the others. Their survival is close to one, and its spread is that of slopes so rare that no
+/// number of nodes finds enough of them. The table is predicted all the same.
+#[test]
+fn a_marginal_slope_survival_is_predicted_at_a_score_far_from_the_fit() {
+    const HELD_OUT: [usize; 60] = [
+        0, 6, 12, 13, 19, 23, 24, 28, 29, 33, 36, 38, 47, 48, 51, 64, 67, 76, 82, 93, 94, 101, 105, 114,
+        125, 128, 130, 133, 135, 136, 140, 142, 144, 151, 157, 158, 160, 168, 172, 173, 174, 177, 186,
+        187, 197, 199, 209, 213, 215, 217, 227, 229, 239, 242, 272, 274, 275, 278, 286, 298,
+    ];
+    let columns = ["age", "sex", "ejection_fraction", "time", "DEATH_EVENT"];
+    let mut table = csv::Reader::from_path(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../bench/datasets/heart_failure_clinical_records_dataset.csv"
+    ))
+    .expect("the heart failure table");
+    let header = table.headers().expect("a header").clone();
+    let places = columns
+        .map(|name| header.iter().position(|field| field == name).expect("a column of the table"));
+    let (held_out, fitted): (Vec<_>, Vec<_>) = table
+        .records()
+        .map(|record| {
+            let record = record.expect("a patient");
+            places.map(|place| record[place].parse::<f64>().expect("a number"))
+        })
+        .enumerate()
+        .partition(|patient| HELD_OUT.contains(&patient.0));
+    let (model, col_map, headers) = fitted_table(
+        &columns,
+        fitted.iter().map(|patient| text_record(&patient.1)).collect(),
+        "Surv(time, DEATH_EVENT) ~ sex + age",
+        &crate::fit_orchestration::FitConfig {
+            survival_likelihood: Some("marginal-slope".to_string()),
+            slope_formula: Some("s(age, k=4)".to_string()),
+            z_column: Some("ejection_fraction".to_string()),
+            baseline_target: "linear".to_string(),
+            ..Default::default()
+        },
+    );
+    let frame =
+        Array2::from_shape_fn((held_out.len(), columns.len()), |(row, at)| held_out[row].1[at]);
+    let zeros = Array1::<f64>::zeros(frame.nrows());
+    let published = predict_survival(
+        SurvivalPredictRequest {
+            model: &model,
+            data: frame.view(),
+            col_map: &col_map,
+            training_headers: Some(&headers),
+            primary_offset: &zeros,
+            noise_offset: &zeros,
+            time_grid: Some(&[10.0, 60.0, 100.0, 150.0, 250.0]),
+            with_uncertainty: true,
+            estimand: SurvivalPredictEstimand::PosteriorMean,
+        },
+        InferenceCovarianceMode::Conditional,
+    )
+    .expect("a survival in its tail is integrated along its index");
+    let spread = published.survival_se.as_ref().expect("survival SE");
+    for (mean, spread) in published.survival.iter().zip(spread) {
+        assert!((0.0..=1.0).contains(mean) && *spread > 0.0, "survival {mean} with spread {spread}");
+    }
+    let far = held_out.iter().position(|patient| patient.1[2] == 80.0).expect("the far score");
+    for (mean, spread) in published.survival.row(far).iter().zip(spread.row(far)) {
+        assert!(1.0 - mean < *spread, "survival {mean} with spread {spread} is not in its tail");
+    }
+}
+
 /// gam#3575 and gam#3560 for competing risks: a cause with a gap in its event
 /// times pins baseline coefficients on their bound, and every published
 /// competing-risks surface describes the cone-truncated law of the joint

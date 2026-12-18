@@ -24,18 +24,17 @@
 use crate::estimate::reml::{DirectionalHyperParam, RemlState};
 
 // Crate-level imports
-use crate::mixture_link::{state_from_beta_logisticspec, state_from_sasspec, state_fromspec};
+use crate::mixture_link::state_fromspec;
 pub use crate::model_types::{Dispersion, EstimationError, PenaltySpec};
 use crate::pirls::{self, PirlsResult};
 use gam_linalg::matrix::DesignMatrix;
 use gam_linalg::utils::row_mismatch_message;
 use gam_math::roundoff::CompensatedSum;
 use gam_problem::{
-    Coefficients, GlmLikelihoodSpec, InverseLink, LatentCLogLogState, LikelihoodScaleMetadata,
-    LikelihoodSpec, LinkFunction, LogLikelihoodNormalization, LogSmoothingParamsView,
-    ResponseFamily, StandardLink,
+    BetaLogisticState, Coefficients, GlmLikelihoodSpec, InverseLink, LatentCLogLogState,
+    LikelihoodScaleMetadata, LikelihoodSpec, LinkFunction, LogLikelihoodNormalization,
+    LogSmoothingParamsView, MixtureLinkSpec, ResponseFamily, StandardLink,
 };
-use gam_problem::{MixtureLinkSpec, SasLinkSpec};
 use gam_terms::construction::{CanonicalPenalty, ReparamInvariant};
 use gam_terms::smooth::BlockwisePenalty;
 
@@ -83,7 +82,7 @@ pub use crate::model_types::{
     FittedBlock, FittedLinkState, NO_COMPARABLE_CRITERION_WITHOUT_NULL_SPACE,
     OuterCriterionCertificate, OuterStationarityCertificate,
     UnifiedFitResult, UnifiedFitResultParts, WorkingGeometry, is_zero_dispersion_boundary,
-    saved_latent_cloglog_state_from_fit, saved_mixture_state_from_fit, saved_sas_state_from_fit,
+    saved_latent_cloglog_state_from_fit, saved_mixture_state_from_fit, saved_beta_logistic_state_from_fit,
     validate_dense_hessian_export, validate_explicit_dense_hessian_for_whitening,
 };
 pub use active_face::penalty_root_on_face;
@@ -94,7 +93,7 @@ pub use edf_accounting::{
 pub use evaluation::{evaluate_externalcost, evaluate_externalgradient, evaluate_externalhessian};
 pub use external_options::{ExternalOptimOptions, ExternalOptimResult};
 pub(crate) use external_options::{
-    effective_sas_link_for_family, resolved_external_config, validate_penalty_spec_shape,
+    effective_beta_logistic_for_family, resolved_external_config, validate_penalty_spec_shape,
 };
 pub use fit::{fit_gam_with_penalty_specs, fit_gamwith_heuristic_log_lambdas, with_link_state};
 pub use gam_problem::{ensure_finite_scalar, validate_all_finite};

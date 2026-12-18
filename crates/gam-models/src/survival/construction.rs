@@ -24,9 +24,9 @@ use crate::wiggle::{monotone_wiggle_basis_with_derivative_order, split_wiggle_pe
 use gam_linalg::matrix::{
     DenseDesignMatrix, DesignMatrix, SparseDesignMatrix, symmetrize_in_place,
 };
-use gam_problem::types::{LinkComponent, LinkFunction, MixtureLinkSpec, SasLinkSpec};
+use gam_problem::types::{BetaLogisticState, LinkComponent, LinkFunction, MixtureLinkSpec};
 use gam_problem::{InverseLink, StandardLink};
-use gam_solve::mixture_link::{state_from_beta_logisticspec, state_from_sasspec, state_fromspec};
+use gam_solve::mixture_link::state_fromspec;
 use gam_terms::basis::{
     BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotSpec,
     BasisMetadata, BasisOptions, Dense, ISplineBoundary, KnotSource, OneDimensionalBoundary,
@@ -404,7 +404,6 @@ pub fn parse_survival_distribution(raw: &str) -> Result<ResidualDistribution, St
 pub struct SurvivalInverseLinkInput<'a> {
     pub link: Option<&'a str>,
     pub mixture_rho: Option<&'a str>,
-    pub sas_init: Option<&'a str>,
     pub beta_logistic_init: Option<&'a str>,
     pub survival_distribution: &'a str,
 }
@@ -433,7 +432,7 @@ pub fn effective_link_to_standard(
 ) -> Result<StandardLink, String> {
     StandardLink::try_from(link).map_err(|_| {
         format!(
-            "{context}: state-bearing link `{}` must be routed through `InverseLink::Sas` / `InverseLink::BetaLogistic`, not `Standard(_)`",
+            "{context}: state-bearing link `{}` must be routed through `InverseLink::BetaLogistic`, not `Standard(_)`",
             link.name()
         )
     })
@@ -445,7 +444,6 @@ pub fn parse_survival_inverse_link(
     let SurvivalInverseLinkInput {
         link,
         mixture_rho,
-        sas_init,
         beta_logistic_init,
         survival_distribution,
     } = input;
@@ -455,7 +453,6 @@ pub fn parse_survival_inverse_link(
         None => Ok(()),
     };
     let refuse_mixture = || refuse("--mixture-rho", mixture_rho, "blended(...)/mixture(...)");
-    let refuse_sas = || refuse("--sas-init", sas_init, "sas");
     let refuse_beta_logistic =
         || refuse("--beta-logistic-init", beta_logistic_init, "beta-logistic");
     let mixture = |components: Vec<LinkComponent>, initial_rho: Array1<f64>, name: &str| {
@@ -476,7 +473,6 @@ pub fn parse_survival_inverse_link(
         _ => None,
     };
     if let (Some(component), Some(name)) = (single, &name) {
-        refuse_sas()?;
         refuse_beta_logistic()?;
         refuse_mixture()?;
         return mixture(vec![component], Array1::zeros(0), name);
@@ -496,13 +492,11 @@ pub fn parse_survival_inverse_link(
     })?;
     let Some(choice) = choice else {
         refuse_mixture()?;
-        refuse_sas()?;
         refuse_beta_logistic()?;
         return parse_survival_distribution(survival_distribution)
             .map(residual_distribution_inverse_link);
     };
     if let Some(components) = choice.mixture_components {
-        refuse_sas()?;
         refuse_beta_logistic()?;
         let expected = components.len().saturating_sub(1);
         let initial_rho = match mixture_rho {
@@ -520,47 +514,27 @@ pub fn parse_survival_inverse_link(
     }
     refuse_mixture()?;
 
-    let initial_pair = |option: &str, raw: Option<&str>, names: &str| {
-        let Some(raw) = raw else {
-            return Ok((0.0, 0.0));
-        };
-        match parse_comma_f64(raw, option)?[..] {
-            [first, second] => Ok((first, second)),
-            ref values => Err(format!(
-                "{option} expects two values: {names} (got {})",
-                values.len()
-            )),
-        }
-    };
     match choice.link {
-        LinkFunction::Sas => {
-            refuse_beta_logistic()?;
-            let (initial_epsilon, initial_log_delta) =
-                initial_pair("--sas-init", sas_init, "epsilon,log_delta")?;
-            state_from_sasspec(SasLinkSpec {
-                initial_epsilon,
-                initial_log_delta,
-            })
-            .map(InverseLink::Sas)
-            .map_err(|e| format!("invalid survival SAS link state: {e}"))
-        }
         LinkFunction::BetaLogistic => {
-            refuse_sas()?;
-            let (initial_epsilon, initial_log_delta) =
-                initial_pair("--beta-logistic-init", beta_logistic_init, "epsilon,delta")?;
-            state_from_beta_logisticspec(SasLinkSpec {
-                initial_epsilon,
-                initial_log_delta,
-            })
-            .map(InverseLink::BetaLogistic)
-            .map_err(|e| format!("invalid survival Beta-Logistic link state: {e}"))
+            let (epsilon, log_delta) = match beta_logistic_init {
+                None => (0.0, 0.0),
+                Some(raw) => match parse_comma_f64(raw, "--beta-logistic-init")?[..] {
+                    [epsilon, log_delta] => (epsilon, log_delta),
+                    ref values => {
+                        return Err(format!(
+                            "--beta-logistic-init expects two values: epsilon,log_delta (got {})",
+                            values.len()
+                        ));
+                    }
+                },
+            };
+            BetaLogisticState::new(epsilon, log_delta).map(InverseLink::BetaLogistic)
         }
         LinkFunction::Log => Err(format!(
             "unsupported survival --link 'log'; {}",
             survival_link_usage()
         )),
         other => {
-            refuse_sas()?;
             refuse_beta_logistic()?;
             effective_link_to_standard(other, "survival inverse link").map(InverseLink::Standard)
         }
@@ -568,7 +542,7 @@ pub fn parse_survival_inverse_link(
 }
 
 fn survival_link_usage() -> &'static str {
-    "use identity|logit|probit|cloglog|loglog|cauchit|sas|beta-logistic|blended(...)/mixture(...) or flexible(...)"
+    "use identity|logit|probit|cloglog|loglog|cauchit|beta-logistic|blended(...)/mixture(...) or flexible(...)"
 }
 
 pub(crate) const fn survival_baseline_targetname(target: SurvivalBaselineTarget) -> &'static str {
@@ -2772,7 +2746,6 @@ pub fn location_scale_uses_probit_survival_baseline(inverse_link: Option<&Invers
         Some(
             InverseLink::Standard(StandardLink::Probit)
                 | InverseLink::LatentCLogLog(_)
-                | InverseLink::Sas(_)
                 | InverseLink::BetaLogistic(_)
                 | InverseLink::Mixture(_)
         )

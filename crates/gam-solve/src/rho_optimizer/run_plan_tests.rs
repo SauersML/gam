@@ -1,25 +1,6 @@
 use super::*;
 use ndarray::array;
 
-/// A problem with an exact gradient and, if `curvature` is, an exact Hessian.
-fn analytic(n_params: usize, curvature: Derivative) -> OuterProblem {
-    OuterProblem::new(n_params).with_gradient(Derivative::Analytic).with_hessian(curvature)
-}
-
-/// The box `[−edge, edge]` for every coordinate.
-fn cube(n_params: usize, edge: f64) -> OuterConfig {
-    let face = Array1::from_elem(n_params, edge);
-    OuterConfig { model_domain_bounds: Some((-&face, face)), ..OuterConfig::default() }
-}
-
-fn sized(n_obs: usize, p_coefficients: usize) -> OuterProblemSize {
-    OuterProblemSize {
-        n_obs: Some(n_obs),
-        p_coefficients: Some(p_coefficients),
-        information_count: None,
-    }
-}
-
 // ─── What the certificate of a finished search says ───────────────
 
 /// A gradient of another function than the value leads the search to a point that function is
@@ -923,20 +904,11 @@ mod run_plan_dominated_plateau_2953_tests;
 #[path = "run_plan_ladder_continuation_2980_tests.rs"]
 mod run_plan_ladder_continuation_2980_tests;
 
-#[path = "run_plan_warm_start_tests.rs"]
-mod run_plan_warm_start_tests;
-
 #[path = "run_plan_saddle_escape_tests.rs"]
 mod run_plan_saddle_escape_tests;
 
 #[path = "stratum_boundary_2939_tests.rs"]
 mod stratum_boundary_2939_tests;
-
-#[path = "run_plan_measurement_point_2953_tests.rs"]
-mod run_plan_measurement_point_2953_tests;
-
-#[path = "run_plan_stopped_run_2953_tests.rs"]
-mod run_plan_stopped_run_2953_tests;
 
 #[path = "run_plan_certificate_face_tests.rs"]
 mod run_plan_certificate_face_tests;
@@ -953,17 +925,11 @@ mod newton_decrement_certificate_2954_tests;
 #[path = "arc_curvature_stationary_2817_tests.rs"]
 mod arc_curvature_stationary_2817_tests;
 
-#[path = "typed_objective_failure_propagation_1561_tests.rs"]
-mod typed_objective_failure_propagation_1561_tests;
-
 #[path = "arc_rejected_trials_3017_tests.rs"]
 mod arc_rejected_trials_3017_tests;
 
 #[path = "cost_stall_objective_band_3018_tests.rs"]
 mod cost_stall_objective_band_3018_tests;
 
-#[path = "arc_uphill_trial_claim_3279_tests.rs"]
-mod arc_uphill_trial_claim_3279_tests;
-
-#[path = "probe_refusal_derived_bound_3219_tests.rs"]
-mod probe_refusal_derived_bound_3219_tests;
+#[path = "run_plan_refusal_tests.rs"]
+mod run_plan_refusal_tests;

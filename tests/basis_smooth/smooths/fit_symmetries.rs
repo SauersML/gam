@@ -297,7 +297,8 @@ fn a_fit_does_not_depend_on_the_names_of_the_levels() {
 }
 
 /// This smooth has one curvature penalty for each level. Beside a line its null-space ridge was
-/// rebuilt from the penalty of the first level alone.
+/// once rebuilt from the penalty of the first level alone, and then from lengths of coefficients,
+/// which depend on the level that is the last.
 #[test]
 fn a_sum_to_zero_smooth_beside_a_line_ignores_the_names_of_the_levels() {
     let mut rng = StdRng::seed_from_u64(3);
