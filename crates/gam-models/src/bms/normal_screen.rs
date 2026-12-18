@@ -149,8 +149,6 @@ fn normal_screen_bounds(n: f64) -> Result<NormalScreenBounds, String> {
     } else {
         (4.0, 20.0)
     };
-    let root_n = n.sqrt();
-    let ks = kolmogorov_upper_quantile(alpha) / (root_n + 0.12 + 0.11 / root_n);
     let tail = |sigma: f64| {
         poisson_upper_quantile(n * normal_two_sided_probability(sigma), alpha) / n
     };
@@ -159,21 +157,28 @@ fn normal_screen_bounds(n: f64) -> Result<NormalScreenBounds, String> {
     let per_draw = -((-alpha).ln_1p() / n).exp_m1();
     let max_abs = -standard_normal_quantile(per_draw / 2.0)?;
     Ok(NormalScreenBounds {
-        mean: two_sided / root_n,
+        mean: two_sided / n.sqrt(),
         sd: two_sided / (2.0 * (n - 1.0).max(1.0)).sqrt(),
         skew,
         excess_kurtosis,
-        ks,
+        ks: kolmogorov_critical_distance(alpha, n),
         tail_inner: tail(AUTO_Z_NORMAL_TAIL_SIGMA_INNER),
         tail_outer: tail(AUTO_Z_NORMAL_TAIL_SIGMA_OUTER),
         max_abs,
     })
 }
 
+/// The distance from their law that `n` draws exceed with probability `alpha`, in Stephens'
+/// finite-`n` form of Kolmogorov's limit.
+pub(super) fn kolmogorov_critical_distance(alpha: f64, n: f64) -> f64 {
+    let root_n = n.sqrt();
+    kolmogorov_upper_quantile(alpha) / (root_n + 0.12 + 0.11 / root_n)
+}
+
 /// `λ` with `P(K > λ) = α` for Kolmogorov's limit law,
 /// `P(K > λ) = 2 Σ_{j≥1} (−1)^{j−1} e^{−2 j² λ²}`, by bisection on its
 /// decreasing survival function.
-pub(super) fn kolmogorov_upper_quantile(alpha: f64) -> f64 {
+fn kolmogorov_upper_quantile(alpha: f64) -> f64 {
     // `P(K > λ) = 2 Σ_{j≥1} (−1)^{j−1} e^{−2j²λ²}` alternates with strictly
     // decreasing terms, so the tail after term `j` is bounded by term `j + 1`,
     // and the series is summed until a term no longer resolves against the
@@ -374,3 +379,6 @@ pub(crate) fn weighted_tail_mass(
         .sum::<f64>()
         / total_weight
 }
+
+#[cfg(test)]
+mod tests;

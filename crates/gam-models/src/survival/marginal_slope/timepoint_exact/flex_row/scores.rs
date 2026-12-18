@@ -70,15 +70,14 @@ impl Timepoint {
 /// A flexible row with the index its latent scores move.
 pub(crate) struct FlexRowInScores<'a> {
     row: FlexRow,
-    deviations: Deviations<'a, TERMS>,
-    slope: f64,
+    deviations: &'a Deviations<'a, TERMS>,
 }
 
 impl FlexRowInScores<'_> {
     /// `∂∇ℓ/∂z` in the row's own score.
     pub(crate) fn own(&self) -> Result<Array1<f64>, String> {
         let FlexRow { entry, exit, stacks: [entry_stack, exit_stack, chi_stack, ..], .. } = &self.row;
-        let index = self.deviations.at_slope(self.slope);
+        let index = self.deviations.at_slope(exit.b);
         let mut out = Array1::zeros(exit.primaries);
         let entry = entry.iter().map(|entry| (entry, entry_stack, None));
         for (timepoint, eta_stack, chi_stack) in entry.chain([(exit, exit_stack, Some(chi_stack))]) {
@@ -99,7 +98,7 @@ impl FlexRowInScores<'_> {
     /// Visits `∂∇ℓ/∂z_k` for every node of a finite law, in the law's order: at the entry, then at
     /// the exit.
     pub(crate) fn law_nodes(&self, mut visit: impl FnMut(usize, &Array1<f64>)) -> Result<(), String> {
-        let (row, index) = (&self.row, self.deviations.at_slope(self.slope));
+        let (row, index) = (&self.row, self.deviations.at_slope(self.row.exit.b));
         let (gradient, hessian) = (row.gradient(), row.hessian());
         for timepoint in row.entry.iter().chain([&row.exit]) {
             let (axis, q) = (timepoint.q_axis, timepoint.q);
@@ -134,20 +133,14 @@ impl FlexRowInScores<'_> {
     }
 }
 
-impl SurvivalMarginalSlopeFamily {
-    /// [`Self::flex_row`] with the index its latent scores move.
-    pub(crate) fn flex_row_in_scores<'a>(
-        &'a self,
+impl FlexRows<'_> {
+    /// [`Self::at`] with the index its latent scores move.
+    pub(crate) fn in_scores(
+        &self,
         row: usize,
-        block_states: &'a [ParameterBlockState],
-        primary: &FlexPrimarySlices,
         q: [f64; 3],
-    ) -> Result<FlexRowInScores<'a>, String> {
-        let point = self.flex_row_point(row, block_states, q)?;
-        Ok(FlexRowInScores {
-            row: self.flex_row_at(row, primary, &point)?,
-            deviations: self.flex_deviations(point.beta_h, point.beta_w)?,
-            slope: point.slope,
-        })
+        slope: f64,
+    ) -> Result<FlexRowInScores<'_>, String> {
+        Ok(FlexRowInScores { row: self.at(row, q, slope)?, deviations: &self.deviations })
     }
 }

@@ -26,7 +26,6 @@ use super::*;
 use gam_linalg::faer_ndarray::{fast_ab, fast_atb, fast_atv, fast_xt_diag_y};
 use gam_linalg::pairwise_reduce::par_deterministic_try_block_fold;
 use ndarray::ShapeBuilder;
-use std::collections::BTreeMap;
 use std::ops::Range;
 
 /// `ψ'(η̂+s) − ψ'(η̂)` and `ψ''(η̂+s)` on the rows `rows`, which `s` displaces.
@@ -907,8 +906,8 @@ struct MixedNodeMoments {
     /// Per axis `⟨z_r F_es⟩` and `⟨z_r f_s⟩`.
     es: Vec<Array1<f64>>,
     s: Vec<Array1<f64>>,
-    /// `⟨z_r z_q F_ss⟩` for the axes `r ≤ q` that a node moves together.
-    ss: BTreeMap<(usize, usize), Array1<f64>>,
+    /// `⟨z_r z_q F_ss⟩` at [`Self::axis_pair`].
+    ss: Vec<Array1<f64>>,
 }
 
 impl MixedNodeMoments {
@@ -919,8 +918,13 @@ impl MixedNodeMoments {
             e: Array1::zeros(n),
             es: rows(m),
             s: rows(m),
-            ss: BTreeMap::new(),
+            ss: rows(m * (m + 1) / 2),
         }
+    }
+
+    fn axis_pair(r: usize, q: usize) -> usize {
+        let (low, high) = (r.min(q), r.max(q));
+        high * (high + 1) / 2 + low
     }
 
     /// Adds a node of weight `weight` that moves the axes `moved`, each `(r, z_r)`.
@@ -931,10 +935,7 @@ impl MixedNodeMoments {
             self.es[r].scaled_add(weight * z_r, &rows.f_es);
             self.s[r].scaled_add(weight * z_r, &rows.f_s);
             for &(q, z_q) in &moved[..=k] {
-                self.ss
-                    .entry((r.min(q), r.max(q)))
-                    .or_insert_with(|| Array1::zeros(rows.f_ss.len()))
-                    .scaled_add(weight * z_r * z_q, &rows.f_ss);
+                self.ss[Self::axis_pair(r, q)].scaled_add(weight * z_r * z_q, &rows.f_ss);
             }
         }
     }
@@ -963,9 +964,8 @@ impl MixedNodeMoments {
                     .map(|(r, es)| {
                         let mut with_axis = es * &e_l;
                         for (q, axis) in axes.iter().enumerate() {
-                            if let Some(ss) = self.ss.get(&(r.min(q), r.max(q))) {
-                                with_axis += &(ss * &on(rows, &axis.y_dot[l]));
-                            }
+                            let ss = &self.ss[Self::axis_pair(r, q)];
+                            with_axis += &(ss * &on(rows, &axis.y_dot[l]));
                         }
                         with_axis
                     })
@@ -1145,7 +1145,7 @@ mod mixed_axis_second_order_tests {
 
     #[test]
     fn assembly_matches_central_differences_of_the_cost() {
-        let rule = MixedAxisRule::over(&CoupledSets::all(4).sets);
+        let rule = MixedAxisRule::new(4);
         let theta = [0.3, -0.4];
         let (gradient, hessian) = assembled(&rule, theta);
         let h = 1e-5;

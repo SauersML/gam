@@ -725,6 +725,33 @@ pub(crate) fn expectile_working_config(
     })
 }
 
+/// The curves `μ(x) + c_τ·σ(x)` of several levels have the bounds and shapes of `μ` only while `σ`
+/// is constant.
+pub(crate) fn refuse_constraints_beside_a_varying_spread(
+    request: &FitRequest<'_>,
+) -> Result<(), WorkflowError> {
+    let FitRequest::GaussianLocationScale(request) = request else {
+        return Ok(());
+    };
+    let spread = &request.spec.noisespec;
+    if spread.linear_terms.is_empty()
+        && spread.random_effect_terms.is_empty()
+        && spread.smooth_terms.is_empty()
+    {
+        return Ok(());
+    }
+    TermCollectionSpec::refuse_constrained_terms(
+        "a fit of several expectiles",
+        [&request.spec.meanspec],
+    )
+    .map_err(|reason| WorkflowError::InvalidConfig {
+        reason: format!(
+            "{reason}, keep the spread constant with noise_formula=\"1\", or fit one level at \
+             a time"
+        ),
+    })
+}
+
 /// Joint non-crossing multi-level expectile fit.
 ///
 /// Fitting each level on its own lets the curves cross: nothing ties the

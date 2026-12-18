@@ -1314,12 +1314,18 @@ where
             let polish_dev_scale = model.penalized_deviance_scale()?;
             let obj_before = penalizedobjective(&state, polish_dev_scale);
             let obj_after = penalizedobjective(&polished_state, polish_dev_scale);
-            // "Did not increase" is judged at the resolution of the two
-            // evaluations: each carries its own rounding band, so an increase
-            // inside their sum is arithmetic, not overshoot (#2469).
+            // Two bounds on the rise. The difference of the values is one, up to their rounding,
+            // and that exceeds their bands where a predictor is a small difference of large
+            // products. The slope left at the end of the step is the other and takes no such
+            // difference: the Hessian is positive definite, so the objective is convex along the
+            // step and rises by at most `g₁·d`. One event in 50 rows has a predictor of 44,345. A
+            // step that shrank the gradient 44 times and lowered the objective by 5e-16 was
+            // refused there, because the values had risen by 2e-15.
+            let rise =
+                (obj_after - obj_before).min(polished_state.gradient.dot(&direction));
             let objective_ok = obj_before.is_finite()
                 && obj_after.is_finite()
-                && obj_after - obj_before
+                && rise
                     <= penalized_objective_rounding_band(&state, polish_dev_scale)
                         + penalized_objective_rounding_band(&polished_state, polish_dev_scale);
             let resolvable_decrease = obj_before - obj_after

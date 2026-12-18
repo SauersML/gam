@@ -1187,8 +1187,15 @@ fn fit_bounded_term_collection_with_design(
             && !penalties.is_empty(),
         ..BlockwiseFitOptions::default()
     };
-    let fit = fit_custom_family_arming_on_evidence(&family, &[block], &fit_options)
-        .map_err(EstimationError::CustomFamily)?;
+    // The Jeffreys prior is for a likelihood that rises without end. A Gaussian's falls along every
+    // direction the design resolves, and the prior of a bounded coefficient holds its logit. The
+    // information of a Gaussian also has the unit of `1/y²`, so a large unit would arm the prior.
+    let fit = if profiled {
+        fit_custom_family(&family.with_jeffreys_armed(None), &[block], &fit_options)
+    } else {
+        fit_custom_family_arming_on_evidence(&family, &[block], &fit_options)
+    }
+    .map_err(EstimationError::CustomFamily)?;
 
     // The dispersion is the last coordinate of the certified point. The strengths there weigh the
     // penalty against a likelihood scaled by `1/φ`, so those of a unit dispersion, on which all

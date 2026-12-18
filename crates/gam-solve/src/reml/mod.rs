@@ -1589,8 +1589,8 @@ pub(crate) enum BlockCorrectionDecision {
 }
 
 /// The block's quadrature, held with the admission (#784, #2623). The block is integrated axis by
-/// axis, with a part for those pairs and triples of axes that need one. All later evaluations use
-/// the rules it was admitted on, so the criterion is one fixed rule at every ρ, and the gradient is
+/// axis, with a part for every pair and triple of axes. All later evaluations use the rules it was
+/// admitted on, so the criterion is one fixed rule at every ρ, and the gradient is
 /// that rule's (#2748).
 ///
 /// The block itself is latched as the `m` functionals `Gᵀβ` of the coefficients that the
@@ -1601,7 +1601,6 @@ pub(crate) enum BlockCorrectionDecision {
 pub(crate) struct BlockQuadratureLatch {
     pub(crate) functionals: Arc<Array2<f64>>,
     pub(crate) pieces: Vec<LatchedPieceRule>,
-    pub(crate) coupled: Arc<outer_eval::CoupledSets>,
 }
 
 /// One latched piece of a #784 block. The variant is the rule, so a consumer that

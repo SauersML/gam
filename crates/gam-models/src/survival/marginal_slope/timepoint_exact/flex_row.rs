@@ -740,16 +740,6 @@ impl Timepoint {
     }
 }
 
-/// Where a flexible row is read: the marginal indices `[q₀, q₁, q̇₁]`, the slope, and the score
-/// warp's and the link deviation's coefficients.
-#[derive(Clone, Copy)]
-pub(crate) struct FlexRowPoint<'a> {
-    pub(crate) q: [f64; 3],
-    pub(crate) slope: f64,
-    pub(crate) beta_h: Option<&'a Array1<f64>>,
-    pub(crate) beta_w: Option<&'a Array1<f64>>,
-}
-
 /// A flexible row at one point: its value, and its nodes, from which every derivative in its
 /// primaries is read.
 pub(crate) struct FlexRow {
@@ -899,25 +889,39 @@ pub(super) fn require_positive_chi(row: usize, chi: f64) -> Result<(), String> {
 }
 
 impl SurvivalMarginalSlopeFamily {
-    /// Row `row` at its entry or its exit, whichever `slot` names.
-    fn flex_timepoint(
+    /// Refuses a row whose marginal index does not rise at its exit.
+    pub(super) fn require_rising_index(&self, row: usize, qd1: f64) -> Result<(), String> {
+        if survival_derivative_guard_violated(qd1, self.derivative_guard) {
+            return Err(SurvivalMarginalSlopeError::MonotonicityViolation {
+                reason: format!(
+                    "survival marginal-slope monotonicity violated at row {row}: qd1={qd1:.3e} < guard={:.3e}",
+                    self.derivative_guard
+                ),
+            }
+            .into());
+        }
+        Ok(())
+    }
+}
+
+impl FlexRows<'_> {
+    /// Row `row` at its entry or its exit, whichever `slot` names, with the marginal index `q` there.
+    fn timepoint(
         &self,
         row: usize,
-        primary: &FlexPrimarySlices,
-        point: &FlexRowPoint<'_>,
+        q: f64,
+        b: f64,
         slot: SurvivalInterceptSlotKind,
         with_density: bool,
     ) -> Result<Timepoint, String> {
-        let (q, q_axis) = match slot {
-            SurvivalInterceptSlotKind::Entry => (point.q[0], primary.q0),
-            SurvivalInterceptSlotKind::Exit => (point.q[1], primary.q1),
+        let primary = &self.primary;
+        let q_axis = match slot {
+            SurvivalInterceptSlotKind::Entry => primary.q0,
+            SurvivalInterceptSlotKind::Exit => primary.q1,
         };
-        let FlexRowPoint { slope: b, beta_h, beta_w, .. } = *point;
-        let (a, _) =
-            self.solve_row_survival_intercept_with_slot(q, b, beta_h, beta_w, Some((row, slot)))?;
-        let deviations = self.flex_deviations(beta_h, beta_w)?;
-        let index = deviations.at_slope(b);
-        let grid = self.flex_law_grid(Some(row))?;
+        let (a, _) = self.intercept(q, b, Some((row, slot)))?;
+        let index = self.deviations.at_slope(b);
+        let grid = self.family.flex_law_grid(Some(row))?;
         if let (None, Some(link)) = (grid, index.link)
             && link.runtime.degree() < LINK_DEGREE
         {
@@ -958,71 +962,22 @@ impl SurvivalMarginalSlopeFamily {
             target_density: (-0.5 * (q * q + std::f64::consts::TAU.ln()) - log_target).exp(),
             slope,
             calibration,
-            observed: Nodes::observed(&index, a, self.observed_score_projection(row))?,
+            observed: Nodes::observed(&index, a, self.family.observed_score_projection(row))?,
             with_density,
         })
     }
 
-    /// Row `row` at the fit's current states and the marginal indices `q`.
-    pub(crate) fn flex_row(
-        &self,
-        row: usize,
-        block_states: &[ParameterBlockState],
-        primary: &FlexPrimarySlices,
-        q: [f64; 3],
-    ) -> Result<FlexRow, String> {
-        self.flex_row_at(row, primary, &self.flex_row_point(row, block_states, q)?)
-    }
-
-    /// Where row `row` is read at the fit's current states and the marginal indices `q`.
-    pub(super) fn flex_row_point<'a>(
-        &self,
-        row: usize,
-        block_states: &'a [ParameterBlockState],
-        q: [f64; 3],
-    ) -> Result<FlexRowPoint<'a>, String> {
-        Ok(FlexRowPoint {
-            q,
-            slope: block_states[2].eta[row],
-            beta_h: self.flex_score_beta(block_states)?,
-            beta_w: self.flex_link_beta(block_states)?,
-        })
-    }
-
-    /// Refuses a row whose marginal index does not rise at its exit.
-    pub(super) fn require_rising_index(&self, row: usize, qd1: f64) -> Result<(), String> {
-        if survival_derivative_guard_violated(qd1, self.derivative_guard) {
-            return Err(SurvivalMarginalSlopeError::MonotonicityViolation {
-                reason: format!(
-                    "survival marginal-slope monotonicity violated at row {row}: qd1={qd1:.3e} < guard={:.3e}",
-                    self.derivative_guard
-                ),
-            }
-            .into());
-        }
-        Ok(())
-    }
-
-    /// [`Self::flex_row`] at an explicit point.
-    pub(crate) fn flex_row_at(
-        &self,
-        row: usize,
-        primary: &FlexPrimarySlices,
-        point: &FlexRowPoint<'_>,
-    ) -> Result<FlexRow, String> {
-        let [_, q1, qd1] = point.q;
-        self.require_rising_index(row, qd1)?;
-        let entry_weight = self.entry_weight(row);
-        let event = self.weights[row] * self.event[row];
-        let censored = self.weights[row] * (1.0 - self.event[row]);
+    /// Row `row` at its marginal indices `q = [q₀, q₁, q̇₁]` and its slope.
+    pub(crate) fn at(&self, row: usize, q: [f64; 3], slope: f64) -> Result<FlexRow, String> {
+        let (family, primary, [q0, q1, qd1]) = (self.family, &self.primary, q);
+        family.require_rising_index(row, qd1)?;
+        let entry_weight = family.entry_weight(row);
+        let event = family.weights[row] * family.event[row];
+        let censored = family.weights[row] * (1.0 - family.event[row]);
         let entry = (entry_weight != 0.0)
-            .then(|| {
-                let slot = SurvivalInterceptSlotKind::Entry;
-                self.flex_timepoint(row, primary, point, slot, false)
-            })
+            .then(|| self.timepoint(row, q0, slope, SurvivalInterceptSlotKind::Entry, false))
             .transpose()?;
-        let slot = SurvivalInterceptSlotKind::Exit;
-        let exit = self.flex_timepoint(row, primary, point, slot, event != 0.0)?;
+        let exit = self.timepoint(row, q1, slope, SurvivalInterceptSlotKind::Exit, event != 0.0)?;
 
         let mut stacks = [[0.0; 6]; 5];
         if let Some(entry) = &entry {

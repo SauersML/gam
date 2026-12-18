@@ -605,13 +605,13 @@ impl ConstraintSet {
         }
     }
 
-    /// The same constraints in the coordinate `δ` around `beta`: `A(β + δ) ≥ b  ⇔  Aδ ≥ b − Aβ`. A
-    /// factored cone keeps its shared factor; only the `O(nrows)` bounds change.
-    pub fn shifted_to_delta(&self, beta: ArrayView1<'_, f64>) -> Result<Self, String> {
+    /// The same constraints in the coordinate `y` of the points `β + unit·y`: `Ay ≥ (b − Aβ)/unit`.
+    /// A factored cone keeps its shared factor; only the `O(nrows)` bounds change.
+    pub fn shifted_to_delta(&self, beta: ArrayView1<'_, f64>, unit: f64) -> Result<Self, String> {
         let values = self.values(beta)?;
         match self {
             ConstraintSet::Dense(dense) => Ok(ConstraintSet::Dense(
-                LinearInequalityConstraints::new(dense.a.clone(), &dense.b - &values)?,
+                LinearInequalityConstraints::new(dense.a.clone(), (&dense.b - &values) / unit)?,
             )),
             ConstraintSet::KhatriRaoCone(cone) => {
                 let mut shifted = cone.clone();
@@ -619,7 +619,7 @@ impl ConstraintSet {
                     .bounds
                     .take()
                     .unwrap_or_else(|| Array1::zeros(values.len()));
-                shifted.bounds = Some(&base - &values);
+                shifted.bounds = Some((&base - &values) / unit);
                 Ok(ConstraintSet::KhatriRaoCone(shifted))
             }
             ConstraintSet::BlockDiagonal { blocks, total_cols } => {
@@ -629,7 +629,7 @@ impl ConstraintSet {
                     let local = beta.slice(ndarray::s![block.col_start..block.col_start + width]);
                     shifted_blocks.push(PlacedConstraintBlock {
                         col_start: block.col_start,
-                        set: block.set.shifted_to_delta(local)?,
+                        set: block.set.shifted_to_delta(local, unit)?,
                     });
                 }
                 Ok(ConstraintSet::BlockDiagonal {
@@ -780,7 +780,7 @@ mod tests {
     fn batched_row_metrics_match_per_row_accessors() {
         let beta = beta_fixture();
         let shifted = ConstraintSet::KhatriRaoCone(cone_fixture())
-            .shifted_to_delta(beta.view())
+            .shifted_to_delta(beta.view(), 1.0)
             .expect("shifted cone");
         let dense = ConstraintSet::Dense(cone_fixture().to_dense().expect("dense"));
         let joint = ConstraintSet::block_diagonal(
@@ -894,7 +894,7 @@ mod tests {
         let cone = cone_fixture();
         let set = ConstraintSet::KhatriRaoCone(cone);
         let beta = beta_fixture();
-        let shifted = set.shifted_to_delta(beta.view()).expect("shift");
+        let shifted = set.shifted_to_delta(beta.view(), 1.0).expect("shift");
         // Oracle: dense shift b' = b − Aβ.
         let dense = set.to_dense().expect("dense");
         let expected_b = &dense.b - &dense.a.dot(&beta);

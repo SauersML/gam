@@ -38,7 +38,7 @@ mod posterior_center;
 mod response_units;
 mod search;
 
-pub(super) use inference_factor::InferenceHessianFactor;
+pub(super) use mode_inverse::ModeInverse;
 pub(crate) use response_units::ResponseUnits;
 pub(crate) use search::freeze_lambda_search_nuisance_at_canonical_anchor;
 
@@ -338,7 +338,7 @@ pub(crate) fn optimize_external_design_with_specs(
         hessian: &penalized_hessian,
         railed: &railed,
     };
-    let factors = ModeFactors::at(&fit, y.len(), dense)?;
+    let factors = ModeFactors::at(&fit, dense)?;
     let edf = factors.edf.edf_total;
     // The accepted fit of a Gaussian response is the one without the constraints. What they
     // keep out of the mode is in its residuals.
@@ -356,7 +356,7 @@ pub(crate) fn optimize_external_design_with_specs(
             Some(inference::constrained_posterior(
                 accepted,
                 nearest,
-                &factors.transformed,
+                factors.inverse(),
                 &dispersion,
                 constraints,
             )?)
@@ -413,7 +413,7 @@ pub(crate) fn optimize_external_design_with_specs(
         {
             posterior_center = posterior_center::posterior_center(
                 &fit,
-                &factors,
+                factors.inverse(),
                 &covariance,
                 dispersion.covariance_scale,
             );

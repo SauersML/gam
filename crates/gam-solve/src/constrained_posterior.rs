@@ -147,30 +147,27 @@ pub use normal_lift::RaisedPrecision;
 /// reported standard error by half of that. At `3e-3` that is 0.15 % of an
 /// interval's width where the constraints remove little, and 1.5 % where they
 /// leave a tenth of the variance. A credible interval is not known to that
-/// resolution. Demanding more is not free: at `1e-3` a rising smooth with 101
-/// functions took 14 times as long. The orthant integrand is unbounded at
-/// the cube boundary (the second moment grows like `log 1/(1−x)`), so the
-/// quasi-Monte-Carlo rate is closer to `N⁻¹` than the `N⁻²` a bounded
-/// integrand would give, and every extra digit costs two decades of nodes.
+/// resolution. Demanding more is not free: with many constraints the error falls
+/// little faster than `N^{−1/2}`, and a third of it costs nearly nine times the nodes.
 ///
 /// What is certified to this accuracy is the replicate STANDARD ERROR of every
 /// moment entry ([`orthant_rule::certified_orthant_moments`]): the spread of
-/// [`ORTHANT_MOMENT_REPLICATES`] independently shifted lattices around their
+/// [`ORTHANT_MOMENT_REPLICATES`] independently permuted sequences around their
 /// pooled estimate, measured in the same metric. That is the estimator's own
 /// error at the node count it stopped at, which is what an accuracy claim about
 /// a cubature is a statement about.
 const ORTHANT_MOMENT_RELATIVE_TOLERANCE: f64 = 3e-3;
 
-/// Nodes per replicate lattice at the first pass. Each later pass EXTENDS every
+/// Nodes per replicate at the first pass. Each later pass EXTENDS every
 /// replicate, reusing every node already evaluated, until the replicate standard
 /// error is within the accuracy asked for. This is a starting point rather than a
 /// budget.
 const ORTHANT_MOMENT_INITIAL_POINTS: usize = 1 << 9;
 
-/// Number of independently shifted replicate lattices the certificate is read
-/// from. Each replicate is the same Kronecker lattice under a deterministic
-/// shift, so the replicates are distinct equidistributed point sets whose
-/// spread is the estimator's error at the current node count.
+/// Number of replicates the certificate is read from. Each is a Halton sequence
+/// under digit permutations of its own, so the replicates are distinct
+/// equidistributed point sets whose spread is the estimator's error at the
+/// current node count.
 ///
 /// The certificate is the LARGEST standard error over the `O(q²)` moment entries,
 /// so it reads the upper tail of a `χ` on `replicates − 1` degrees of freedom, and
@@ -179,9 +176,9 @@ const ORTHANT_MOMENT_INITIAL_POINTS: usize = 1 << 9;
 /// which costs 2.5 times the nodes. On 31 degrees of freedom it reads 1.3 times.
 const ORTHANT_MOMENT_REPLICATES: usize = 32;
 
-/// Replicate lattices of a [`ConstrainedPosteriorJointRule`]. Fewer than the moments'
+/// Replicates of a [`ConstrainedPosteriorJointRule`]. Fewer than the moments'
 /// own: its consumers keep one accumulator per replicate for every row they predict,
-/// and the lattice converges faster than the replicates average.
+/// and a longer sequence gains at least what another replicate does.
 const JOINT_RULE_REPLICATES: usize = 8;
 
 /// Total node count, over all replicates, past which the cubature refuses
@@ -1095,7 +1092,7 @@ impl ConstrainedPosteriorGeometry {
 }
 
 /// One low-discrepancy rule over the coordinates and the tangent of an inequality-truncated
-/// Gaussian, served a replicate lattice at a time (#2679). It integrates a nonlinear functional
+/// Gaussian, served a replicate at a time (#2679). It integrates a nonlinear functional
 /// of `β` over that law.
 ///
 /// The moment-matched normal has an error no work removes, since the image of a truncated law
@@ -1105,13 +1102,13 @@ impl ConstrainedPosteriorGeometry {
 ///
 /// This rule has dimension `q + tangent_dimension`. Its first `q` coordinates run the map, tilt
 /// and weights of the module's own cubature, so at equal node counts a replicate has the
-/// `u`-marginal of that replicate of the certified moments, bit for bit. The others carry
+/// `u`-marginal of that replicate of the certified moments, to rounding. The others carry
 /// standard normals for the tangent, without the accuracy a Gauss–Hermite tensor rule has on a
 /// smooth integrand.
 ///
 /// A consumer certifies its integrand on the spread of the replicates (#2917). Each is the
-/// lattice under a deterministic shift of its own and a prefix sequence, so it grows from `N`
-/// to `2N` nodes by visiting `N..2N` alone. Comparing consecutive doublings of one lattice
+/// sequence under digit permutations of its own, and a prefix sequence, so it grows from `N`
+/// to `2N` nodes by visiting `N..2N` alone. Comparing consecutive doublings of one replicate
 /// cannot see its bias.
 pub struct ConstrainedPosteriorJointRule {
     rule: OrthantRule,
@@ -1138,7 +1135,7 @@ impl ConstrainedPosteriorJointRule {
         Ok(Self { rule })
     }
 
-    /// Independently shifted replicate lattices the rule carries. A certificate
+    /// Independent replicates the rule carries. A certificate
     /// read from their spread has one degree of freedom fewer.
     pub fn replicates(&self) -> usize {
         self.rule.replicates()
@@ -1151,7 +1148,7 @@ impl ConstrainedPosteriorJointRule {
         ORTHANT_MOMENT_RELATIVE_TOLERANCE
     }
 
-    /// Visit nodes `first..last` of replicate lattice `replicate`.
+    /// Visit nodes `first..last` of replicate `replicate`.
     ///
     /// Each visit hands over the node's UNNORMALIZED log weight, its
     /// constraint-normal coordinates `u = Aβ − b` on the retained rows — non-negative

@@ -1,6 +1,7 @@
 //! The first stage: how each row moves the calibration of a score, how the correction carries that
 //! to the second stage, and whether the interval built from it covers at its level.
 
+use super::super::test_support::assert_uniform;
 use super::*;
 use gam_math::special::gauss_legendre;
 use gam_test_support::calibration::{
@@ -180,9 +181,10 @@ fn the_correction_adds_the_influences_of_a_row_before_it_squares_them_3452() {
 /// The interval of a second-stage slope covers at its level, neither less nor more, and its
 /// p-values are uniform. Every replication fits the first stage, then `y = ζ* + N(0, ¼)` on the
 /// fitted score without an intercept, and widens the slope's variance by the correction. `ζ*` is
-/// standardized by what the first stage converges to, so the slope is exactly one. A reversed
-/// effect of the mean on the variance covered too much (#3047), and a constant variance taken as
-/// known too little (#3030).
+/// standardized by what the first stage converges to, so the slope is exactly one, and is not if
+/// the residual keeps the width that the fitted mean left it (#2768). A reversed effect of the mean
+/// on the variance covered too much (#3047), and a constant variance taken as known too little
+/// (#3030).
 fn check_the_slope_interval(fit_variance: bool, seed: u64) {
     const ROWS: usize = 2000;
     const NOISE: f64 = 0.5;
@@ -227,21 +229,13 @@ fn check_the_slope_interval(fit_variance: bool, seed: u64) {
             .expect("a correction");
         normal_two_sided_probability((slope - 1.0).abs() / (variance + correction[[0, 0]]).sqrt())
     };
-    let mut p_values: Vec<f64> = (0..COVERAGE_REPLICATIONS).map(replicate).collect();
+    let p_values: Vec<f64> = (0..COVERAGE_REPLICATIONS).map(replicate).collect();
     for level in COVERAGE_NOMINAL_LEVELS {
         let covered = p_values.iter().filter(|&&p| p >= 1.0 - level).count();
         let verdict = audit_coverage(covered, COVERAGE_REPLICATIONS, level);
         assert_eq!(verdict.class, CoverageClass::Calibrated, "{}", verdict.describe());
     }
-    p_values.sort_by(f64::total_cmp);
-    let count = COVERAGE_REPLICATIONS as f64;
-    let distance = p_values.iter().enumerate().fold(0.0_f64, |distance, (i, &p)| {
-        distance.max(p - i as f64 / count).max((i + 1) as f64 / count - p)
-    });
-    let root = count.sqrt();
-    let bound =
-        kolmogorov_upper_quantile(COVERAGE_FALSE_POSITIVE_RATE) / (root + 0.12 + 0.11 / root);
-    assert!(distance <= bound, "the p-values are {distance} from uniform, above {bound}");
+    assert_uniform("the slope", p_values, COVERAGE_FALSE_POSITIVE_RATE);
 }
 
 #[test]

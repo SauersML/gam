@@ -127,7 +127,7 @@ fn least_squares(a: &Array2<f64>, b: &Array1<f64>) -> Option<Array1<f64>> {
 
 /// The shortest `z` that minimizes `‖A z − b‖`, over the directions of `A` whose singular value its
 /// decomposition resolves from zero.
-fn shortest_solution(a: &Array2<f64>, b: &Array1<f64>) -> Option<Array1<f64>> {
+pub fn shortest_solution(a: &Array2<f64>, b: &Array1<f64>) -> Option<Array1<f64>> {
     let (u, singular, vt) = a.svd(true, true).ok()?;
     let band = factor_singular_band(a.nrows(), a.ncols(), singular.iter().copied().fold(0.0, f64::max));
     let mut along = u?.t().dot(b);
@@ -2818,7 +2818,7 @@ mod tests {
         ] {
             let tight = independent_tight_rows(&set, beta.view(), 1e-8).expect("reduce");
             assert_eq!(tight, vec![1]);
-            let steps = set.shifted_to_delta(beta.view()).expect("the set of steps");
+            let steps = set.shifted_to_delta(beta.view(), 1.0).expect("the set of steps");
             assert_eq!(rows_at_origin(&steps), vec![1]);
         }
     }

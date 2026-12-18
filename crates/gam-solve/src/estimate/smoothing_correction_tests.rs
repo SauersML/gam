@@ -2,6 +2,7 @@
 //! with `J = ∂β̂/∂ρ`.
 
 use super::criterion_fixture::CriterionFixture;
+use super::optimizer::ModeInverse;
 use super::smoothing_correction::{first_order_correction, smoothing_correction_gram};
 use super::*;
 use crate::model_types::SmoothingCorrectionMethod;
@@ -50,8 +51,8 @@ fn the_correction_moves_with_the_square_of_the_response() {
         let correction = first_order_correction(
             &state,
             &rho,
-            &rho.mapv(f64::exp),
             solved.as_ref(),
+            &ModeInverse::of(&state, &solved, &rho.mapv(f64::exp)).expect("an inverse"),
             &slope(below),
             judged.as_ref(),
             &[],
@@ -110,8 +111,8 @@ fn the_coefficients_beside_a_bound_follow_the_strength_as_without_it() {
         let correction = first_order_correction(
             &beside,
             &array![rho],
-            &array![rho.exp()],
             at(rho).as_ref(),
+            &ModeInverse::of(&beside, &at(rho), &array![rho.exp()]).expect("an inverse"),
             &array![0.0],
             Some(&array![[1.0]]),
             &[],
@@ -122,6 +123,42 @@ fn the_coefficients_beside_a_bound_follow_the_strength_as_without_it() {
         let (gap, size) = (gap.dot(&gap).sqrt(), moved.dot(&moved).sqrt());
         assert!(gap <= 1e-3 * size, "{family:?}: {} against {moved}", correction.slopes.column(0));
     }
+}
+
+/// Under a Jeffreys prior the coefficients follow the strength through the curvature of the whole
+/// posterior. The rows are separated here, and without the prior's own curvature the slope is 8% off.
+#[test]
+fn separated_coefficients_follow_the_strength_under_a_jeffreys_prior() {
+    let n = 24;
+    let x = Array2::from_shape_fn((n, 3), |(row, column)| {
+        [1.0, (3.0 * row as f64).sin(), (0.2 * row as f64).cos()][column]
+    });
+    let y = Array1::from_shape_fn(n, |row| if x[[row, 1]] > 0.0 { 1.0 } else { 0.0 });
+    let binary =
+        LikelihoodSpec::new(ResponseFamily::Binomial, InverseLink::Standard(StandardLink::Logit));
+    let ridge = BlockwisePenalty::new(1..3, array![[1.0, 0.0], [0.0, 4.0]]);
+    let plain = CriterionFixture::new(x, y, vec![(ridge, 0)], binary.clone());
+    let config = RemlConfig::external(GlmLikelihoodSpec::canonical(binary), 1e-10, true);
+    let with_prior = CriterionFixture { config, ..plain.clone() };
+    let state = with_prior.state();
+    let at = |rho: f64| state.execute_pirls_stateless_for_test(&array![rho]).expect("a fit");
+    let coefficients = |rho: f64| {
+        let fit = at(rho);
+        let turned: &Array1<f64> = fit.beta_transformed.as_ref();
+        fit.reparam_result.qs.dot(turned)
+    };
+    let (rho, step) = (-2.0_f64, 1e-3_f64);
+    let moved = (coefficients(rho + step) - coefficients(rho - step)) / (2.0 * step);
+    let fit = at(rho);
+    let inverse = ModeInverse::of(&state, &fit, &array![rho.exp()]).expect("an inverse");
+    let off = |state: &RemlState<'_>| {
+        let slopes = inverse.slopes(state, &fit).expect("the slopes of the mode");
+        let gap = &slopes.column(0) - &moved;
+        (gap.dot(&gap) / moved.dot(&moved)).sqrt()
+    };
+    assert!(off(&state) < 1e-4, "{} of {moved}", off(&state));
+    let without = off(&plain.state());
+    assert!(without > 1e-2, "the prior does not show here: {without}");
 }
 
 /// Ten smooths, some of them flat, with ten strengths. No number of strengths turns the correction

@@ -98,8 +98,8 @@ impl SurvivalMarginalSlopeFamily {
                     return Ok((row, sensitivity));
                 }
                 let zeta = composition.row(row, 1)?;
-                let mixed = if self.flex_active() {
-                    composition.flex_row_in_scores(row, &zeta)?.own()?
+                let mixed = if let Some(flex) = composition.flex_row_in_scores(row, &zeta)? {
+                    flex.own()?
                 } else {
                     let inputs = rigid_row_inputs(self, block_states, row, CONTEXT)?;
                     in_slope_frame!(self, P, Frame, {
@@ -142,10 +142,8 @@ impl SurvivalMarginalSlopeFamily {
                 let mut sum = zero();
                 for row in range.filter(|&row| self.weights[row] > 0.0) {
                     let zeta = composition.row(row, 1)?;
-                    if self.flex_active() {
-                        composition
-                            .flex_row_in_scores(row, &zeta)?
-                            .law_nodes(|k, mixed| zeta.subtract_score(mixed, &mut sum[k]))?;
+                    if let Some(flex) = composition.flex_row_in_scores(row, &zeta)? {
+                        flex.law_nodes(|k, mixed| zeta.subtract_score(mixed, &mut sum[k]))?;
                         continue;
                     }
                     let inputs = rigid_row_inputs(self, block_states, row, CONTEXT)?;
