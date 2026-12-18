@@ -1021,7 +1021,6 @@ pub(super) struct OrthantRule {
     /// A prime for each of the `q + tangent_dimension` coordinates of a node.
     bases: Vec<usize>,
     replicates: usize,
-    tangent_dimension: usize,
 }
 
 /// The truncated Gaussian, ordered and tilted for the separation of variables.
@@ -1187,7 +1186,6 @@ impl OrthantRule {
             nodes: TiltedFace { face, tilt, tilt_status },
             bases: (2..).filter(|&number| is_prime(number)).take(dimension).collect(),
             replicates,
-            tangent_dimension,
         })
     }
 
