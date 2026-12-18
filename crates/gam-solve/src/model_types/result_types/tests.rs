@@ -397,6 +397,31 @@ fn standard_errors_are_those_of_the_published_covariances() {
     assert_eq!(rounded.beta_standard_errors().expect("errors")[1], 0.0);
 }
 
+/// What is added to the covariances from beside the smoothing parameters leaves the average over them
+/// its mean.
+#[test]
+fn an_added_covariance_leaves_the_average_its_mean() {
+    let (root, shift) = (array![[1.0, 0.0], [0.5, 1.0]], array![0.3, -0.2]);
+    let around = root.dot(&root.t());
+    let column = shift.view().insert_axis(ndarray::Axis(1));
+    let mut fit = assembled(UnifiedFitResultParts {
+        covariance_conditional: Some(Array2::eye(2)),
+        covariance_corrected: Some(&around + &column.dot(&column.t())),
+        ..parts(2, &[0.0])
+    });
+    let law = NormalLaw { shift: Some(shift.clone()), root: Some(root) };
+    fit.artifacts.posterior_center = PosteriorCenter::averaged(law);
+    let correction = array![[0.5, -0.1], [-0.1, 0.25]];
+    fit.add_coefficient_covariance_correction(&correction).expect("the correction fits");
+    let mode = InferenceCovarianceMode::SmoothingCorrected;
+    let (mean, covariance) = fit.posterior_moments(mode).expect("a centre").expect("a covariance");
+    assert_eq!(mean, &fit.beta + &shift);
+    let expected = around + correction;
+    for (found, expected) in covariance.iter().zip(&expected) {
+        assert!((found - expected).abs() <= 1e-14, "{covariance} is not {expected}");
+    }
+}
+
 fn factorized_correction(rows: Array2<f64>) -> FactorizedSmoothingCorrection {
     FactorizedSmoothingCorrection {
         factors: SmoothingFactors::first_order(rows),

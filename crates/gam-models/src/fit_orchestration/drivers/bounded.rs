@@ -1255,14 +1255,22 @@ fn fit_bounded_term_collection_with_design(
     let smoothing_correction = fit.smoothing_correction().map(to_user);
     let smoothing_correction_first_order =
         latent.smoothing_correction_first_order.as_ref().map(to_user);
+    let mut posterior_center = fit.artifacts.posterior_center.clone();
+    posterior_center.carry(
+        |shift| conditioning.backtransform_beta(&(shift * &slopes)),
+        |root| conditioning.left_multiply_by_m(&(root * &slopes.view().insert_axis(Axis(1)))),
+    );
     let covariance_corrected = match (&smoothing_correction, &gaussian) {
         // The correction widens the Gaussian, and the constraints cut that one off.
         (Some(correction), Some(gaussian)) => Some(match &law {
-            Some(law) => law
-                .slope_at_mode(&penalized_hessian, covariance_scale)
-                .and_then(|slope| law.smoothing_corrected(gaussian, correction, &slope))
-                .and_then(|(widened, law)| law.covariance(&widened))
-                .map_err(EstimationError::InvalidInput)?,
+            Some(law) => {
+                let (covariance, averaged) = law
+                    .slope_at_mode(&penalized_hessian, covariance_scale)
+                    .and_then(|slope| law.published_average(gaussian, correction, &slope))
+                    .map_err(EstimationError::InvalidInput)?;
+                posterior_center = gam_solve::model_types::PosteriorCenter::averaged(averaged);
+                covariance
+            }
             None => gaussian + correction,
         }),
         (None, Some(_)) if penalties.is_empty() => covariance_conditional.clone(),
@@ -1338,6 +1346,7 @@ fn fit_bounded_term_collection_with_design(
             criterion_certificate: fit.artifacts.criterion_certificate.clone(),
             coefficient_mode_selection: fit.artifacts.coefficient_mode_selection.clone(),
             jeffreys_arming_evidence: fit.artifacts.jeffreys_arming_evidence.clone(),
+            posterior_center,
             ..Default::default()
         },
         inner_cycles: 0,

@@ -7,7 +7,7 @@ use crate::predict::linalg::{PredictionCovarianceBackend, block_gradient};
 use crate::predict::linear_block::{LinearBlock, second_design, second_predictor};
 use crate::predict::observation::MeanMoments;
 use crate::predict::predictor::{
-    EtaPosterior, Predictor, QUADRATURE, ScoreDerivative, bivariate_expectations,
+    EtaPosterior, Predictor, QUADRATURE, ScoreDerivative, add_to, bivariate_expectations,
     expectations_given_second,
 };
 use gam_models::family_runtime::{ResolvedFamilyStrategy, strategy_for_spec};
@@ -18,6 +18,7 @@ use ndarray::{Array1, Array2, Axis, arr2, concatenate, s, stack};
 use std::ops::Range;
 
 /// The coefficients are `[threshold | log σ | link warp]`.
+#[derive(Clone)]
 pub(crate) struct BinomialLocationScalePredictor {
     pub(crate) beta_threshold: Array1<f64>,
     pub(crate) beta_noise: Array1<f64>,
@@ -185,6 +186,12 @@ impl Predictor for BinomialLocationScalePredictor {
         self.beta_threshold.len()
             + self.beta_noise.len()
             + self.link_wiggle.as_ref().map_or(0, |warp| warp.beta.len())
+    }
+
+    fn moved(&self, shift: &Array1<f64>) -> Box<dyn Predictor> {
+        let mut moved = self.clone();
+        add_to(moved.beta_threshold.iter_mut().chain(&mut moved.beta_noise).chain(moved.link_wiggle.iter_mut().flat_map(|warp| &mut warp.beta)), shift);
+        Box::new(moved)
     }
 
     fn linear_predictor(&self, input: &PredictInput) -> Result<Array1<f64>, EstimationError> {

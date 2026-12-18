@@ -62,9 +62,10 @@
 - **A smooth that the best smoothing parameter flattens keeps the bend that the data still allow.** Predictions and
   their intervals were centred on the curve at the best smoothing parameter. In weak data that is often a
   straight line, while most of the parameters that the data allow leave a bend. Predictions under a straight link,
-  the default intervals of every fit without constraints and `sample()` now have the mean over the smoothing
+  the default intervals of every model and `sample()` now have the mean over the smoothing
   parameters as their centre, and so have the curves of `partial_effect()`, `difference_smooth()`,
-  `variance_share()` and the report. `linear_predictor_plugin`, `mean_plugin` and the summary keep the coefficients
+  `variance_share()` and the report. A fit too wide to store its covariance is still centred on its
+  coefficients. `linear_predictor_plugin`, `mean_plugin` and the summary keep the coefficients
   at the best one. `design_matrix()` gives both centres: `posterior_center_smoothing_corrected` is new.
 - **The average over a smoothing parameter gives the flat limit its share.** The standard deviation that a penalty
   gives a curve is now half-Cauchy, with its median where the term has half of its degrees of freedom. Before,

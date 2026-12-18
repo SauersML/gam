@@ -863,6 +863,11 @@ pub(crate) fn rescale_gaussian_location_scale_to_raw_with_units(
     if let Some(cov) = result.fit.fit.covariance_corrected.as_mut() {
         rescale_covariance_coordinates(cov, &row_factors);
     }
+    let factors = ndarray::ArrayView1::from(&row_factors);
+    result.fit.fit.artifacts.posterior_center.carry(
+        |shift| shift * &factors,
+        |root| root * &factors.insert_axis(ndarray::Axis(1)),
+    );
 
     // A precision transforms the other way, `H_raw = D⁻¹·H_internal·D⁻¹`. Whatever solves a saved
     // `H` against raw design rows, such as ALO, needs both in the same coordinates.
@@ -1643,7 +1648,7 @@ fn survival_unified_fit_result(
         None => ambient_conditional,
     };
     let widths: Vec<_> = solved.iter().map(|one| one.beta.len()).collect();
-    let geometry = gam_solve::estimate::FitGeometry {
+    let mut geometry = gam_solve::estimate::FitGeometry {
         coefficient_gauge: gam_problem::gauge::Gauge::identity(&widths),
         penalized_hessian: gam_problem::dispersion_cov::UnscaledPrecision::wrap(penalized_hessian),
         constrained_posterior,
@@ -1698,6 +1703,14 @@ fn survival_unified_fit_result(
     } else {
         corrected.as_ref().map(|corrected| corrected.covariance.clone())
     };
+    let mut posterior_center = gam_solve::model_types::PosteriorCenter::default();
+    if let Some(corrected) = &corrected {
+        posterior_center =
+            gam_solve::model_types::PosteriorCenter::averaged(corrected.law.clone());
+        let shift = corrected.averaged_shift.clone();
+        geometry.constrained_posterior =
+            geometry.constrained_posterior.map(|law| law.with_averaged_shift(shift));
+    }
     let (smoothing_correction, smoothing_correction_method, smoothing_correction_first_order) =
         corrected.map_or((None, None, None), |corrected| {
             (Some(corrected.correction), Some(corrected.method), corrected.first_order)
@@ -1791,6 +1804,7 @@ fn survival_unified_fit_result(
         max_abs_eta: solved.iter().map(|one| one.summary.max_abs_eta).fold(0.0, f64::max),
         artifacts: gam_solve::estimate::FitArtifacts {
             criterion_certificate,
+            posterior_center,
             ..Default::default()
         },
         inner_cycles: 0,

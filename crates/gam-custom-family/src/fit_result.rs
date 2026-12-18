@@ -249,6 +249,7 @@ pub(crate) fn assemble_fit_at_mode<F: CustomFamily + Clone + Send + Sync + 'stat
                 if outer.rho.len() + outer.psi_dimension > 0 =>
             {
                 let lift = |form: &Array2<f64>| canonical.gauge.lift_covariance(form);
+                let raw = &canonical.gauge.t_full;
                 match certified_smoothing_correction(
                     outer, specs, &inner, v_cond, likelihood, &geometry,
                 )? {
@@ -257,6 +258,10 @@ pub(crate) fn assemble_fit_at_mode<F: CustomFamily + Clone + Send + Sync + 'stat
                             correction: lift(&corrected.correction),
                             first_order: corrected.first_order.as_ref().map(lift),
                             covariance: lift(&corrected.covariance),
+                            law: gam_solve::model_types::NormalLaw {
+                                shift: corrected.law.shift.as_ref().map(|shift| raw.dot(shift)),
+                                root: corrected.law.root.as_ref().map(|root| raw.dot(root)),
+                            },
                             ..corrected
                         }),
                         None,
@@ -266,6 +271,14 @@ pub(crate) fn assemble_fit_at_mode<F: CustomFamily + Clone + Send + Sync + 'stat
             }
             _ => (None, None),
         };
+    let posterior_center = smoothing_corrected.as_ref().map(|corrected| {
+        use gam_solve::model_types::PosteriorCenter;
+        if let Some(law) = geometry.constrained_posterior.take() {
+            let shift = corrected.averaged_shift.clone();
+            geometry.constrained_posterior = Some(law.with_averaged_shift(shift));
+        }
+        PosteriorCenter::averaged(corrected.law.clone())
+    });
     install_reported_posterior_mean(
         family,
         specs,
@@ -311,6 +324,7 @@ pub(crate) fn assemble_fit_at_mode<F: CustomFamily + Clone + Send + Sync + 'stat
         },
         raw_specs,
     )?;
+    fit.artifacts.posterior_center = posterior_center.unwrap_or_default();
     fit.artifacts.coefficient_mode_selection = coefficient_mode_selection;
     fit.artifacts.improper_penalty_null_posterior = improper_penalty_null_posterior;
     fit.artifacts.curvature_beside_penalties = curvature_beside_penalties;

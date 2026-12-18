@@ -674,6 +674,9 @@ pub(crate) fn finalize_survival_location_scale_fit(
     kept.jeffreys_arming_evidence = from.jeffreys_arming_evidence.clone();
     kept.jeffreys_span = from.jeffreys_span.clone();
     kept.curvature_beside_penalties = from.curvature_beside_penalties.clone();
+    kept.posterior_center = from.posterior_center.clone();
+    let to_raw = &finalization_gauge.t_full;
+    kept.posterior_center.carry(|shift| to_raw.dot(shift), |root| to_raw.dot(root));
     Ok(finalized)
 }
 

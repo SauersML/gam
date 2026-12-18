@@ -99,7 +99,8 @@
 
 use gam_math::probability::{normal_logsf, standard_normal_quantile_from_log_cdf};
 use crate::estimate::ParametricColumnConditioning;
-use crate::strength_average::{AveragedCorrection, Walls};
+use crate::model_types::NormalLaw;
+use crate::strength_average::{AveragedCorrection, Walls, root_of};
 use gam_linalg::triangular::{
     back_substitution_lower_transpose_matrix, forward_substitution_lower_matrix,
 };
@@ -624,6 +625,14 @@ pub struct ConstrainedPosteriorGeometry {
     /// Set where the fit's own curvature is negative across its binding constraints and these
     /// moments are those of the raised precision ([`RaisedPrecision`]).
     pub added_curvature: Option<AddedCurvature>,
+    /// How far averaging over the smoothing parameters moves the Gaussian that the constraints cut.
+    averaged_shift: Option<Array1<f64>>,
+}
+
+/// `v·vᵀ`.
+fn outer_square(v: &Array1<f64>) -> Array2<f64> {
+    let column = v.view().insert_axis(Axis(1));
+    column.dot(&column.t())
 }
 
 /// The curvature a constrained posterior was given along its binding normals (gam#4638).
@@ -685,6 +694,7 @@ impl ConstrainedPosteriorGeometry {
             moment_status: ConstrainedPosteriorMomentStatus::Available,
             mode_log_likelihood: None,
             added_curvature: None,
+            averaged_shift: None,
             coefficient_unit: 1.0,
         }
     }
@@ -703,6 +713,7 @@ impl ConstrainedPosteriorGeometry {
             moment_status: ConstrainedPosteriorMomentStatus::Declined(decline),
             mode_log_likelihood: None,
             added_curvature: None,
+            averaged_shift: None,
             coefficient_unit: 1.0,
         }
     }
@@ -721,6 +732,13 @@ impl ConstrainedPosteriorGeometry {
 
     pub fn with_added_curvature(mut self, added: Option<AddedCurvature>) -> Self {
         self.added_curvature = added;
+        self
+    }
+
+    /// `shift` is the mean of the average over the smoothing parameters less the coefficients at the
+    /// fitted ones ([`crate::strength_average`]).
+    pub fn with_averaged_shift(mut self, shift: Option<Array1<f64>>) -> Self {
+        self.averaged_shift = shift;
         self
     }
 
@@ -781,6 +799,9 @@ impl ConstrainedPosteriorGeometry {
         if let Some(center) = self.unconstrained_center.as_mut() {
             locate(center);
         }
+        if let Some(shift) = self.averaged_shift.as_mut() {
+            *shift *= scale;
+        }
         if let Some(correction) = self.correction.as_mut() {
             correction.removed_normal_variance *= scale * scale;
             correction.normal_mean_shift *= scale;
@@ -807,6 +828,7 @@ impl ConstrainedPosteriorGeometry {
         let beyond_mean = self.unconstrained_center()? - &self.posterior_mean()?;
         Ok(Self {
             unconstrained_center: Some(beyond_mean * slopes + mean),
+            averaged_shift: self.averaged_shift.map(|shift| shift * slopes),
             correction: self.correction.map(|correction| ConstrainedPosteriorCorrection {
                 lift: correction.lift * &slopes.view().insert_axis(Axis(1)),
                 ..correction
@@ -824,6 +846,9 @@ impl ConstrainedPosteriorGeometry {
         self.mode = conditioning.backtransform_beta(&self.mode);
         if let Some(center) = self.unconstrained_center.as_mut() {
             *center = conditioning.backtransform_beta(center);
+        }
+        if let Some(shift) = self.averaged_shift.as_mut() {
+            *shift = conditioning.backtransform_beta(shift);
         }
         if let Some(correction) = self.correction.as_mut() {
             correction.lift = conditioning.left_multiply_by_m(&correction.lift);
@@ -881,22 +906,50 @@ impl ConstrainedPosteriorGeometry {
         Ok(Self {
             unconstrained_center: Some(center),
             correction,
+            averaged_shift: None,
             ..self.clone()
         })
     }
 
-    /// [`Self::under`] for covariances held as matrices, and the covariance `Σ + C` it is under.
+    /// [`Self::under`] for covariances held as matrices, and the covariance of its Gaussian.
+    ///
+    /// `correction` is about the coefficients at the fitted smoothing parameters. The Gaussian of an
+    /// average over them has its own centre, `s` from those, and the covariance `Σ + C − s·sᵀ` about it.
     pub fn smoothing_corrected(
         &self,
         conditional: &Array2<f64>,
         correction: &Array2<f64>,
         slope: &Array1<f64>,
     ) -> Result<(Array2<f64>, Self), String> {
-        let mut ambient = conditional + correction;
+        let mut added = correction.clone();
+        if let Some(shift) = &self.averaged_shift {
+            added -= &outer_square(shift);
+        }
+        let mut ambient = conditional + &added;
         gam_linalg::matrix::symmetrize_in_place(&mut ambient);
         let normals = ambient.dot(&self.constraints.a.t());
-        let law = self.under(normals.view(), &correction.dot(slope))?;
+        let mut moved = added.dot(slope);
+        if let Some(shift) = &self.averaged_shift {
+            moved += shift;
+        }
+        let law = self.under(normals.view(), &moved)?;
         Ok((ambient, law))
+    }
+
+    /// [`Self::smoothing_corrected`] as a fit publishes it: the covariance about the mean of this
+    /// conditional law, whose coefficients are the published ones, and the normal law that has the
+    /// corrected one's own two moments.
+    pub fn published_average(
+        &self,
+        conditional: &Array2<f64>,
+        correction: &Array2<f64>,
+        slope: &Array1<f64>,
+    ) -> Result<(Array2<f64>, NormalLaw), String> {
+        let (ambient, law) = self.smoothing_corrected(conditional, correction, slope)?;
+        let covariance = law.covariance(&ambient)?;
+        let shift = law.posterior_mean()? - self.posterior_mean()?;
+        let root = root_of(&covariance)?;
+        Ok((covariance + outer_square(&shift), NormalLaw { shift: Some(shift), root: Some(root) }))
     }
 
     /// What averaging over the smoothing parameters adds to `conditional`, the covariance of this

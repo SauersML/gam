@@ -251,16 +251,11 @@ fn withhold_covariance(fit: &mut UnifiedFitResult, unavailable_channel: String) 
     let Some(given_first_stage) = fit.covariance_conditional.take() else {
         return;
     };
-    fit.covariance_corrected = None;
-    if let Some(inference) = fit.inference.as_mut() {
-        inference.factorized_standard_errors = None;
-        inference.smoothing_correction_factorized = None;
-    }
     let declined = gam_solve::estimate::CovarianceDeclined::
         SurvivalMarginalSlopeGeneratedRegressorSensitivityUnavailable {
             unavailable_channel,
             given_first_stage,
         };
     log::debug!("[survival-marginal-slope latent-z] {}", declined.explain());
-    fit.artifacts.covariance_declined = Some(declined);
+    fit.withhold_covariance(declined);
 }

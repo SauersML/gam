@@ -439,6 +439,8 @@ fn a_free_strength_beside_a_constraint_keeps_its_average() {
             let posterior = geometry.constrained_posterior.as_ref().expect("a constraint");
             let slope = posterior.slope_at_mode(&precision, 1.0).expect("a slope");
             let (wide, law) = posterior
+                .clone()
+                .with_averaged_shift(corrected.averaged_shift.clone())
                 .smoothing_corrected(&ambient, &corrected.correction, &slope)
                 .expect("the corrected law");
             let center = law.unconstrained_center().expect("a centre")[0];
@@ -487,7 +489,8 @@ fn constrained(center: f64) -> (Array2<f64>, SmoothingCorrected) {
 
 /// The correction reads the covariance before the truncation, `C = ½²·½`, on both sides of
 /// the bound, and the corrected law is truncated once, at `Σ + C` and with the slope the
-/// density had at the mode. A bound forty standard deviations away changes nothing.
+/// density had at the mode. A bound forty standard deviations away changes nothing. The law has its
+/// own mean, and the published covariance is about the published one.
 #[test]
 fn a_constrained_fit_is_corrected_before_it_is_truncated() {
     let is = |matrix: &Array2<f64>, value: f64| {
@@ -504,7 +507,12 @@ fn a_constrained_fit_is_corrected_before_it_is_truncated() {
     let half_normal = 1.0 - 2.0 / std::f64::consts::PI;
     is(&reported, half_normal * 0.5);
     is(&active.correction, 0.125);
-    is(&active.covariance, half_normal * 0.625);
+    let further = (2.0 / std::f64::consts::PI).sqrt() * (0.625_f64.sqrt() - 0.5_f64.sqrt());
+    let shift = active.law.shift.as_ref().expect("a mean of its own")[0];
+    assert!((shift - further).abs() <= 1e-13, "{shift} is not {further}");
+    let root = active.law.root.as_ref().expect("a covariance of its own");
+    is(&root.dot(&root.t()), half_normal * 0.625);
+    is(&active.covariance, half_normal * 0.625 + further * further);
 
     // One unit past the wall the slope is `2·(−1 − 0)`, so `C` moves the centre by `−1/4`.
     let (_, past) = constrained(-1.0);
@@ -518,5 +526,6 @@ fn a_constrained_fit_is_corrected_before_it_is_truncated() {
     let expected = law
         .truncated_covariance_psd(&ambient, &constraints)
         .expect("a truncated variance");
-    is(&past.covariance, expected[[0, 0]]);
+    let root = past.law.root.as_ref().expect("a covariance of its own");
+    is(&root.dot(&root.t()), expected[[0, 0]]);
 }

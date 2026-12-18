@@ -9,7 +9,8 @@ use crate::predict::linalg::{PredictionCovarianceBackend, block_gradient};
 use crate::predict::linear_block::second_design;
 use crate::predict::observation::MeanMoments;
 use crate::predict::predictor::{
-    EtaPosterior, Predictor, ScoreDerivative, bivariate_expectations, law_mean, law_moments,
+    EtaPosterior, Predictor, ScoreDerivative, add_to, bivariate_expectations, law_mean,
+    law_moments,
 };
 use crate::predict::{BernoulliMarginalSlopePredictor, PredictInput};
 use gam_linalg::matrix::DesignMatrix;
@@ -115,6 +116,14 @@ impl Predictor for BernoulliMarginalSlopePredictor {
 
     fn coefficients(&self) -> usize {
         self.theta().len()
+    }
+
+    fn moved(&self, shift: &Array1<f64>) -> Box<dyn Predictor> {
+        let mut moved = self.clone();
+        let others = [&mut moved.beta_residual, &mut moved.beta_score_warp, &mut moved.beta_link_dev];
+        let others = others.into_iter().flatten().flatten();
+        add_to(moved.beta_marginal.iter_mut().chain(&mut moved.beta_slope).chain(others), shift);
+        Box::new(moved)
     }
 
     fn linear_predictor(&self, input: &PredictInput) -> Result<Array1<f64>, EstimationError> {

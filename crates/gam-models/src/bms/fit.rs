@@ -1333,14 +1333,8 @@ fn through_estimated_law(
 
 /// Takes the covariance of a fit away and says why.
 fn withhold_covariance(fit: &mut UnifiedFitResult, declined: CovarianceDeclined) {
-    fit.covariance_conditional = None;
-    fit.covariance_corrected = None;
-    if let Some(inference) = fit.inference.as_mut() {
-        inference.factorized_standard_errors = None;
-        inference.smoothing_correction_factorized = None;
-    }
     log::debug!("[BMS latent-z] {}", declined.explain());
-    fit.artifacts.covariance_declined = Some(declined);
+    fit.withhold_covariance(declined);
 }
 
 /// A finite latent law in the score's standard units `(m, s)` (gam#3231).

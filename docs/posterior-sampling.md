@@ -74,7 +74,8 @@ The default survival model stays with `"hmc"` though its time coefficients are
 constrained: every draw has an increasing cumulative hazard.
 
 All of them hold the smoothing parameters at their estimates. For ordinary models
-the draws then also carry the smoothing uncertainty where the fit has it;
+the draws then get the mean and the covariance of the average over the smoothing
+parameters where the fit has it, like the default intervals of `predict`;
 see `posterior.covariance_source`. Whatever else the fit estimated stays fixed too:
 the dispersion or shape of the family, and the parameters of a learned link.
 
