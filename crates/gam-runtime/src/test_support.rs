@@ -1,49 +1,22 @@
-//! Test-side backend for the diagnostics production already emits.
+//! A stderr backend for the `log::debug!` diagnostics of the solvers.
 //!
-//! Production instruments its solvers through the `log` facade — the BMS
-//! intercept-solve counters, the GL-ladder rung histogram, the cell-moment cache
-//! stats, the certificate-bound discriminator. Every one of those is a
-//! `log::debug!`, and **the `log` facade drops every record until some binary
-//! installs a backend**. No test binary in this workspace installed one, so all
-//! of that instrumentation has been running and producing nothing, in unit tests
-//! and integration tests alike. Two lanes independently spent hours re-deriving
-//! facts these lines already carried (#2472's non-terminating marginal-slope
-//! cluster; the `[CERTIFICATE-BOUND]` discriminator). This module is the missing
-//! half.
+//! The `log` facade drops every record until some binary installs a backend, so without
+//! [`install_diagnostic_logger`] a test sees none of the counters that production emits.
 //!
-//! It lives in `gam-runtime` rather than `gam-test-support` for the reason that
-//! crate's own header gives: a helper owning no model-layer type belongs in a
-//! leaf, so depending on it does not drag the solver stack into an unrelated
-//! test build. `gam-runtime` already owns the observability modules (`span`,
-//! `loop_progress`) and already depends on `log`.
-//! `gam-test-support` re-exports it for consumers that use that path.
-//!
-//! Following the workspace convention for `test_support` modules, this is a
-//! plain always-compiled `pub mod`: a `cfg(test)` gate would make it invisible
-//! to exactly the downstream integration binaries that need it.
+//! It lives in this leaf crate so that depending on it does not pull the solver stack into an
+//! unrelated test build; `gam-test-support` re-exports it. The module is always compiled: a
+//! `cfg(test)` gate would hide it from downstream integration binaries.
 
 use std::io::Write;
 use std::sync::Once;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Records that could not be written to stderr.
-///
-/// A logger that silently fails to emit is the exact defect this module exists
-/// to remove, so the failures are counted rather than discarded — panicking
-/// inside `log::Log::log` is not an option (it runs from arbitrary call sites,
-/// including ones holding locks), but going quiet is what got us here.
-/// [`diagnostic_write_failures`] lets a caller assert its diagnostics actually
-/// reached the stream.
+/// Records that could not be written to stderr. They are counted because `log::Log::log` must
+/// not panic (its callers may hold locks) and must not lose a line in silence.
 static WRITE_FAILURES: AtomicUsize = AtomicUsize::new(0);
 
-/// Writes every record at or above `Debug` straight to stderr, one line at a
-/// time, flushing each.
-///
-/// Per-record flushing is the whole point rather than an inefficiency: the
-/// diagnostics worth reading belong to runs that do not finish. A test killed at
-/// the per-test cap, or a fit abandoned after hours, must leave its trace
-/// behind — buffering it into a summary that never prints is how 17 core-hours
-/// produced zero lines.
+/// Writes every record at or above `Debug` to stderr and flushes each one: the diagnostics worth
+/// reading belong to runs that are killed, where a buffered line is a lost line.
 struct StderrDiagnosticLogger;
 
 impl log::Log for StderrDiagnosticLogger {
@@ -57,8 +30,6 @@ impl log::Log for StderrDiagnosticLogger {
         }
         let mut stderr = std::io::stderr().lock();
         let written = writeln!(stderr, "[{}] {}", record.level(), record.args());
-        // Flush per record: the diagnostics worth reading belong to runs that do
-        // not finish, so a buffered line is a lost line.
         let flushed = stderr.flush();
         if written.is_err() || flushed.is_err() {
             WRITE_FAILURES.fetch_add(1, Ordering::Relaxed);
@@ -75,18 +46,13 @@ impl log::Log for StderrDiagnosticLogger {
 static DIAGNOSTIC_LOGGER: StderrDiagnosticLogger = StderrDiagnosticLogger;
 static INSTALL_ONCE: Once = Once::new();
 
-/// Install the stderr diagnostic backend for this process, once.
+/// Install the stderr backend for this process, once.
 ///
-/// Call it from any test that wants to read production's `log::debug!` output.
-/// It is safe to call from every test in a binary and from several binaries at
-/// once: `log::set_logger` may only be called once per process, so the work is
-/// behind a [`Once`], and a losing call is treated as success — some other
-/// backend is already receiving the records, which is the outcome the caller
-/// wanted.
+/// Any test may call it. `log::set_logger` works once per process; if another backend came
+/// first, it receives the records and its level stays.
 ///
-/// The level is chosen in code (`Debug`) and is deliberately not configurable
-/// from the environment: the workspace bans environment-dependent behaviour, and
-/// a diagnostic you have to know an env var to see is one nobody sees.
+/// The level (`Debug`) is not configurable from the environment: the workspace bans behaviour
+/// that depends on it.
 pub fn install_diagnostic_logger() {
     INSTALL_ONCE.call_once(|| {
         if log::set_logger(&DIAGNOSTIC_LOGGER).is_ok() {
@@ -95,32 +61,21 @@ pub fn install_diagnostic_logger() {
     });
 }
 
-/// How many records this backend failed to write.
-///
-/// Nonzero means diagnostics were lost, which for a run being read for its
-/// instrumentation is a failed measurement rather than a cosmetic problem.
+/// How many records this backend failed to write. Above zero, a run read for its diagnostics is
+/// a failed measurement.
 pub fn diagnostic_write_failures() -> usize {
     WRITE_FAILURES.load(Ordering::Relaxed)
 }
 
-/// Replay a cgroup-constrained memory environment without needing the machine
-/// to be in it.
+/// The memory of a process under a cgroup limit, without being in one.
 ///
-/// The two knobs are deliberately the two that #2684 conflated:
+/// * `cgroup_limit_bytes` is the job's hard limit, its CAPACITY, fixed at launch.
+/// * `cgroup_current_bytes` is the part of it charged now, the load. Page cache fills whatever
+///   is free, so on a cgroup that has done file I/O it sits near the limit.
 ///
-/// * `cgroup_limit_bytes` is the job's hard ceiling — the CAPACITY. It is a
-///   property of how the process was launched and does not move while it runs.
-/// * `cgroup_current_bytes` is how much of that ceiling is charged RIGHT NOW —
-///   the load. It moves continuously, and on any cgroup that has done file I/O
-///   it sits near the ceiling because page cache fills whatever is free.
-///
-/// Holding the first fixed while sweeping the second is what lets a test ask
-/// "does this decision depend on ambient load?" as an assertion instead of an
-/// argument.
-///
-/// The host numbers are taken as parameters too, because the host's own free
-/// memory is the other half of the conflation: the incident this exists for had
-/// hundreds of GB free on the host while the job's cgroup reported kilobytes.
+/// A test holds the first fixed and sweeps the second to assert that a decision does not depend
+/// on load (#2684). The host's figures are parameters too, because a host can have hundreds of
+/// GB free while the job's cgroup has none.
 pub fn simulated_cgroup_memory_environment(
     host_available_bytes: u64,
     host_total_bytes: u64,

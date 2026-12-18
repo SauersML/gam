@@ -1,24 +1,9 @@
-/// A validated, finite, ordered ρ (log-λ) seed interval `[lo, hi]`.
+/// An interval `[lo, hi]` of `ρ = log λ` in which outer seeds are placed: finite, with `lo ≤ hi`.
 ///
-/// Every seed clamp in the outer-optimizer prepass and the candidate lattice
-/// derives a trial ρ and pins it into a single uniform box assembled from two
-/// *independently-owned* constants — the outer ρ lower wall
-/// (`options.rho_lower_bound`) and an over-smoothing ceiling (`RHO_BOUND` or an
-/// effective-df crossing). When those constants drift apart the interval inverts
-/// (`lo > hi`): the #2370 disease, where an edf-ceiling that used to equal
-/// `-rho_lower_bound` was moved by #2356 and the emitted upper bound dropped
-/// below the lower one. The historical response — *silently swapping* the pair
-/// (`normalize_seed_bounds`) — does not make the fit correct; it makes the
-/// optimizer solve a *different, silently substituted* box and return a model as
-/// if nothing were wrong. That is strictly worse than the panic it replaced: a
-/// panic is loud, a silently-wrong λ-box is not.
-///
-/// This type makes the inverted state unrepresentable. It is constructed only
-/// through [`OrderedRhoBounds::new`], which refuses an inverted or non-finite
-/// interval with the same typed `EstimationError::InvalidInput` the outer
-/// entry (`run_outer_uncertified`) now enforces (#2379 / #2370). Every downstream
-/// clamp then operates on an interval that is ordered *by construction*, so
-/// `f64::clamp`'s `min <= max` precondition can never be violated.
+/// Its two ends come from different places, the outer lower wall (`options.rho_lower_bound`) and an
+/// over-smoothing ceiling (such as an effective-df crossing), so they can cross. Swapping them
+/// would fit a different box than the one asked for and say nothing. [`OrderedRhoBounds::new`]
+/// refuses instead (#2370, #2379), and [`Self::clamp`] can then never meet `f64::clamp`'s panic.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OrderedRhoBounds {
     lo: f64,
@@ -26,9 +11,11 @@ pub struct OrderedRhoBounds {
 }
 
 impl OrderedRhoBounds {
-    /// Validate and wrap a `[lo, hi]` ρ interval. Refuses (rather than silently
-    /// reorders) an inverted (`lo > hi`) or non-finite interval, naming both
-    /// endpoints. `lo == hi` is a valid degenerate single-point box.
+    /// `lo == hi` is a valid box of one point.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput`, naming both ends, when one is not finite or `lo > hi`.
     pub fn new(lo: f64, hi: f64) -> Result<Self, crate::estimation_error::EstimationError> {
         if !lo.is_finite() || !hi.is_finite() || lo > hi {
             return Err(crate::estimation_error::EstimationError::InvalidInput(
@@ -43,31 +30,26 @@ impl OrderedRhoBounds {
         Ok(Self { lo, hi })
     }
 
-    /// The (validated) lower endpoint.
     #[inline]
     pub fn lower(self) -> f64 {
         self.lo
     }
 
-    /// The (validated) upper endpoint.
     #[inline]
     pub fn upper(self) -> f64 {
         self.hi
     }
 
-    /// Clamp `value` into `[lo, hi]`. Infallible: the interval is ordered by
-    /// construction, so `f64::clamp`'s `min <= max` precondition always holds.
+    /// `value`, moved into `[lo, hi]`.
     #[inline]
     pub fn clamp(self, value: f64) -> f64 {
         value.clamp(self.lo, self.hi)
     }
 
-    /// The smallest interval holding every coordinate's declared domain: the
-    /// minimum lower face and the maximum upper face. A seed lattice built in one
-    /// scalar box then never clamps a coordinate onto a face its own domain does
-    /// not have, and the caller projects each seed per coordinate afterwards
-    /// (#2902 row 9). A domain with no coordinates is the supported log-strength
-    /// domain, on which `exp(ρ)` is evaluated exactly.
+    /// The smallest interval that holds every coordinate's domain. Seeds placed in this one box are
+    /// never moved onto a bound that their own coordinate does not have; the caller then projects
+    /// each seed per coordinate (#2902). Without coordinates it is the supported log-strength
+    /// domain.
     pub fn envelope(
         lower: impl IntoIterator<Item = f64>,
         upper: impl IntoIterator<Item = f64>,

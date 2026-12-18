@@ -18,11 +18,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::Path;
 
-/// The type of a column's values, whatever dictionaries they are stored in.
-///
-/// Dictionary encoding is a *storage* detail, not a semantic type: pyarrow
-/// dictionary-encodes low-cardinality columns by default, including numeric
-/// ones (integer factor levels, small enums stored as ints).
+/// The type of a column's values, whatever dictionaries they are stored in. A dictionary says
+/// nothing about the kind: pyarrow uses them for low-cardinality columns, numeric ones included.
 fn value_type(data_type: &DataType) -> &DataType {
     match data_type {
         DataType::Dictionary(_, values) => value_type(values),
@@ -47,10 +44,9 @@ fn reads_of(data_type: &DataType, is_factor: bool) -> Reads<'static> {
     }
 }
 
-/// Encode one column of a batch into the `cells` of its row block. A missing
-/// cell is NaN in either kind of column: which columns the model reads is not
-/// known here, and the fit and prediction boundaries refuse a missing value in
-/// one it does.
+/// Encode one column of a batch into the `cells` of its row block. A missing cell is NaN in either
+/// kind of column: which columns the model reads is not known here, and the fit and prediction
+/// boundaries refuse a missing value in one it does.
 fn encode_column<'v>(
     column: &ArrayRef,
     name: &str,
@@ -102,8 +98,7 @@ fn encode_column<'v>(
                     };
                 }
             } else {
-                // A non-finite value is kept as it is, so the fit boundary can
-                // name `inf` as every other source's does.
+                // A non-finite value stays as it is, so the fit boundary can name `inf`.
                 for ((_, cell), value) in cells.zip(numbers) {
                     let value = value.unwrap_or(f64::NAN);
                     if value.is_finite() {
@@ -147,13 +142,11 @@ fn encode_batch(
     Ok(block)
 }
 
-/// Infer and encode an Arrow record-batch stream into gam's native dataset.
+/// Infer and encode an Arrow record-batch stream.
 ///
-/// `headers` supplies the already-normalized public column names in record-
-/// batch column order. The Arrow schema supplies only physical types: integer,
-/// unsigned integer, floating-point, decimal and boolean columns remain
-/// numeric, while `Utf8`, `LargeUtf8`, `Utf8View` (Polars' string layout), and
-/// string-valued dictionaries become categorical.
+/// `headers` are the normalized public names in the order of the columns. Arrow's schema supplies
+/// only the types: integer, floating-point, decimal and boolean columns are numeric, and `Utf8`,
+/// `LargeUtf8`, `Utf8View` (Polars' strings) and dictionaries of strings are categorical.
 pub fn encode_arrow_record_batch_reader_with_inferred_schema(
     reader: &mut dyn RecordBatchReader,
     headers: Vec<String>,
