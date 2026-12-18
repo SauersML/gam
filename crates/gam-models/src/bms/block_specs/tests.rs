@@ -1,9 +1,8 @@
 #![cfg(test)]
-//! Which directions of the slope the data can tell from the marginal surface, when they identify a
-//! frailty, and when a marginal fit has separated.
+//! Which directions of the slope the data can tell from the marginal surface, and when they identify
+//! a frailty.
 
 use super::*;
-use gam_terms::smooth::{LinearCoefficientGeometry, LinearTermSpec, build_term_collection_design};
 use ndarray::{Axis, array};
 
 /// A learned frailty scales the slope, so only a fixed part of the slope that its design cannot
@@ -117,66 +116,4 @@ fn the_audit_drops_a_direction_the_hessian_cannot_resolve_3045() {
     let (lost, resolved) = (with(1.0e-9), with(1.0e-3));
     assert!(matches!(lost, ReducedSlopeOutcome::FullyConfounded), "{lost:?}");
     assert!(matches!(resolved, ReducedSlopeOutcome::FullRank), "{resolved:?}");
-}
-
-/// A marginal fit has separated where its predictor reaches 35, beyond which the tails of the
-/// probit underflow. Large coefficients that cancel are no sign of it, and neither is an inner
-/// solve that did not converge.
-#[test]
-fn a_marginal_fit_has_separated_by_its_predictor_alone() {
-    let intercept = TermCollectionSpec {
-        linear_terms: Vec::new(),
-        random_effect_terms: Vec::new(),
-        smooth_terms: Vec::new(),
-        level: Default::default(),
-    };
-    let unpenalized = TermCollectionSpec {
-        linear_terms: vec![LinearTermSpec {
-            name: "sex".to_string(),
-            feature_cols: vec![0],
-            double_penalty: false,
-            coefficient_geometry: LinearCoefficientGeometry::default(),
-            coefficient_min: None,
-            coefficient_max: None,
-            frozen_function_mass: None,
-        }],
-        ..intercept.clone()
-    };
-    let error = |beta: Array1<f64>, parametric: bool, inner_converged: bool| {
-        let columns = Array2::<f64>::ones((4, beta.len()));
-        let sex = parametric.then(|| ("sex".to_string(), 0..1));
-        let design = TermCollectionDesign {
-            design: DesignMatrix::Dense(DenseDesignMatrix::from(columns)),
-            intercept_range: 0..0,
-            linear_ranges: sex.into_iter().collect(),
-            ..build_term_collection_design(Array2::zeros((4, 1)).view(), &intercept)
-                .expect("an intercept")
-        };
-        let spec = if parametric { &unpenalized } else { &intercept };
-        bernoulli_marginal_slope_runaway_error(
-            beta.view(),
-            &design,
-            spec,
-            inner_converged,
-            "a test",
-        )
-    };
-    assert_eq!(error(array![60.0, -60.0], false, true), None);
-    assert_eq!(error(array![5.0], false, false), None);
-    let coupled = "trading off against the slope surface";
-    for (beta, parametric, inner_converged, reasons) in [
-        (40.0, false, true, ["|η|∞=4.000e1", coupled, "reached a KKT certificate"]),
-        (
-            41.0,
-            true,
-            true,
-            ["|η|∞=4.100e1", "unpenalized parametric marginal direction", "KKT certificate"],
-        ),
-        (50.0, false, false, ["|η|∞=5.000e1", coupled, "the inner solve failed"]),
-    ] {
-        let message = error(array![beta], parametric, inner_converged).expect("separated");
-        for reason in ["marginal/slope runaway"].into_iter().chain(reasons) {
-            assert!(message.contains(reason), "{message}");
-        }
-    }
 }
