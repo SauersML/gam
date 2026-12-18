@@ -226,6 +226,12 @@ impl FaceModel {
         self.rhs.dot(delta) - 0.5 * delta.dot(&hessian.dot(delta))
     }
 
+    /// How far `F` falls along `delta`, where `downhill` is `−∇F` at its end: the mean of the
+    /// slopes at both ends.
+    pub(crate) fn fall_by_slopes(&self, delta: &Array1<f64>, downhill: &Array1<f64>) -> f64 {
+        0.5 * (self.rhs.dot(delta) + downhill.dot(delta))
+    }
+
     /// The length of `delta` in the trust metric.
     pub(crate) fn length(&self, delta: &Array1<f64>) -> f64 {
         joint_trust_region_metric_step_norm(delta, &self.metric)
