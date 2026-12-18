@@ -4294,6 +4294,9 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         if let Some(note) = asymptote_rail_note {
             summary = format!("{summary}; asymptote-rail declined: {note}");
         }
+        if let Some(two_solutions) = terminal_evidence.likelier_optimum.as_ref() {
+            summary = format!("{summary}; {two_solutions}");
+        }
         return Err(outer_nonconvergence_error(
             context,
             &summary,
