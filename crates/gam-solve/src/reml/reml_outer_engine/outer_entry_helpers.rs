@@ -38,14 +38,10 @@ pub struct RemlLamlResult {
     /// when extended derivative coordinates required them.
     pub ext_mode_response_cols: Option<Array2<f64>>,
     /// The inner mode's fold record along its softest direction ([`InnerModeFold`], gam#2765,
-    /// gam#3173), on the path that VALIDATED.
-    ///
-    /// A refused evaluation carries the same record through [`RemlLamlError::InnerModeFold`],
-    /// which is the only place it used to go. That left the record unreadable exactly where it is
-    /// load-bearing: a mode whose Laplace series' leading correction is not below the term it
-    /// corrects is admitted, and it is admitted BECAUSE its curvature is still resolved — but it
-    /// sits close enough to the saddle bounding its basin that another basin is within one solve.
-    /// `None` when the mode response names no span to grade.
+    /// gam#3173) of an evaluation that validated. A refused one carries the same record through
+    /// [`RemlLamlError::InnerModeFold`]. It is needed here too: a mode is admitted because its
+    /// curvature is resolved, and may still sit so close to the saddle bounding its basin that
+    /// another basin is within one solve. `None` when the mode response names no span to grade.
     pub inner_mode_fold: Option<InnerModeFold>,
     /// WHY this evaluation carries no outer Hessian.
     ///
@@ -102,26 +98,22 @@ impl RemlLamlResult {
 /// `c = 5t₃²/(24σ³) − t₄/(8σ²)`.
 ///
 /// The one refusal is the rounding band: at or below the span spectrum's band `σ` is not resolved
-/// from zero, so the normalizer has no curvature to integrate and the trial point is refused
-/// before anything is priced. The cubic share `5t₃²/(24σ³)` is a RECORD, not a refusal. It
-/// measures how non-Gaussian the posterior is along `v` at one point, which does not tell a mode
-/// folding along the search path (`σ → 0`) from a well-conditioned mode with a large third
-/// derivative. Refusing on it was measured wrong: a mode at `σ = 2`, `t₃ = 8.5`
-/// (share 1.875) was refused; on the #2894 repro 122 of 387 graded evaluations refused, 80 of them
-/// at `σ ≥ 0.1`; and six custom-family pins went red. A fold test compares the fold distance
-/// `σ/|t₃|` with the inner mode's motion along `v`, and is its own derivation.
+/// from zero, the normalizer has no curvature to integrate, and the trial point is refused before
+/// anything is priced. The cubic share `5t₃²/(24σ³)` is a record and never a refusal: it can't tell
+/// a mode that folds along the search path (`σ → 0`) from a well-conditioned mode with a large
+/// third derivative.
 ///
 /// `t₃ = vᵀ D_β M[v] v` prices the complete operator the mode response inverts: the drift of the
 /// log-determinant operator (`HessianDerivativeProvider::hessian_derivative_correction`) plus the
 /// motion of the stationarity operator's difference from it
 /// (`HessianDerivativeProvider::mode_response_rhs_correction`), which that hook's contract omits
 /// exactly when the difference is constant. Where the difference moves without its derivatives the
-/// record says so ([`CompletionShare::NotSupplied`]). The quartic share is not priced: the verdict
-/// refuses on the cubic share and the rounding band, which is sufficient for invalidity. Grading
-/// the softest eigenpair alone describes one direction: a stiffer direction with a much larger
-/// `t₃`, and mixed third derivatives coupling `v` to stiff directions, also enter the multivariate
-/// correction. Every quantity is un-scaled by the operator's uniform curvature scale, and the share
-/// is invariant to rescaling `v`, so the record describes the objective.
+/// record says so ([`CompletionShare::NotSupplied`]). The quartic share is not priced.
+///
+/// The softest eigenpair alone describes one direction: a stiffer one with a much larger `t₃`, and
+/// mixed third derivatives, also enter the multivariate correction. Every quantity is un-scaled by
+/// the operator's uniform curvature scale, and the share doesn't change when `v` is rescaled, so
+/// the record describes the objective.
 #[derive(Clone, Debug)]
 pub struct InnerModeFold {
     /// The softest eigenvalue `σ` on the span the mode response inverts, un-scaled.
@@ -160,20 +152,13 @@ impl InnerModeFold {
         self.sigma > self.rounding_band
     }
 
-    /// Whether the Laplace series' leading correction along `v` is NOT below the term it corrects:
+    /// Whether the Laplace series' leading correction along `v` is not below the term it corrects:
     /// the cubic share `5t₃²/(24σ³)` at or above one (gam#3173).
     ///
-    /// The share equals `5/(36·ΔF)` for the barrier `ΔF = (2/3)σ³/t₃²` the cubic model puts
-    /// between this minimum and the saddle beyond it, so the condition reads "the barrier is below
-    /// `5/36` in log-likelihood units". It has no constant of its own: a correction at or above
-    /// the term it corrects is not a correction, and that is the whole of it.
-    ///
-    /// This is a DISCOVERY condition and never a refusal. Refusing on the same share was measured
-    /// wrong (a mode at `σ = 2`, `t₃ = 8.5` refused; 122 of 387 graded
-    /// evaluations refused on the #2894 repro, 80 of them at `σ ≥ 0.1`; six custom-family pins
-    /// red), and that measurement stands — a well-conditioned mode with a large third derivative
-    /// is not at a fold. What the share does say is where looking for another basin is worth one
-    /// solve. `false` where `t₃` was not priced.
+    /// The share equals `5/(36·ΔF)` for the barrier `ΔF = (2/3)σ³/t₃²` the cubic model puts between
+    /// this minimum and the saddle beyond it, so the condition reads "the barrier is below `5/36`
+    /// in log-likelihood units". It says where looking for another basin is worth one solve and is
+    /// never a refusal, see [`InnerModeFold`]. `false` where `t₃` was not priced.
     pub fn barrier_is_below_its_own_correction(&self) -> bool {
         self.cubic_correction.is_some_and(|share| share >= 1.0)
     }
@@ -949,22 +934,12 @@ pub struct ParticularFaceSolution {
 
 /// Rank-revealing affine geometry of a non-empty active constraint face.
 ///
-/// A reduced-face solve needs three things from one face: its numerical row
-/// rank, an orthonormal basis of `null(A)`, and a particular solution of the
-/// affine system `A δ = rhs`. Deciding those from three different
-/// factorizations — which is what the physical reduced face used to do, taking
-/// the rank from a Gram–Schmidt scan of `A`, the tangent from an SVD of `A`,
-/// and the particular solution from an SVD of the trust-whitened `A D^{-1/2}`
-/// — lets one face be simultaneously full rank and singular. That is exactly
-/// how gam#2600 refused: `A` was accepted as 39 independent rows while the
-/// whitened block reported `σ_min = 4.8e-18` against a `1.1e-13` floor, and
-/// the trust metric's dynamic range, not the geometry, decided it.
-///
-/// This type carries ONE factorization of the row-normalized block and answers
-/// all three from it. The trust metric is not involved: it selects *which*
-/// solution of an underdetermined face is smallest, which is a separate
-/// projection the caller applies afterwards, and it must not be allowed to
-/// decide whether the face has a solution at all.
+/// A solve on the face needs its numerical row rank, an orthonormal basis of `null(A)` and a
+/// particular solution of `A δ = rhs`. All three come from one factorization of the row-normalized
+/// block, because three factorizations let one face be full rank and singular at once (gam#2600).
+/// The trust metric takes no part: it selects which solution of an underdetermined face is the
+/// smallest, a projection the caller applies afterwards, and must not decide whether the face has a
+/// solution.
 #[derive(Debug)]
 pub struct ActiveConstraintFaceGeometry {
     rank: usize,
