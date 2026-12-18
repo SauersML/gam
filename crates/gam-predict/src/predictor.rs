@@ -307,6 +307,8 @@ pub struct CredibleBand {
     pub standard_error: Array1<f64>,
     pub lower: Array1<f64>,
     pub upper: Array1<f64>,
+    /// [`MeanMoments::complement`].
+    pub complement: Array1<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -495,6 +497,7 @@ impl Posterior<'_> {
                     &mut band.standard_error,
                     &mut band.lower,
                     &mut band.upper,
+                    &mut band.complement,
                 ] {
                     values[row] = f64::NAN;
                 }
@@ -591,6 +594,7 @@ impl Posterior<'_> {
                 standard_error: moments.variance.mapv(f64::sqrt),
                 lower,
                 upper,
+                complement: moments.complement,
             },
             observation,
         ))

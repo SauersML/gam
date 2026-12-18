@@ -405,7 +405,7 @@ fn fresh_response_law(
         None => {
             let response = model.likelihood().response;
             let moments = MeanMoments {
-                complement: mean.mapv(|mean| 1.0 - mean),
+                complement: Array1::from(prediction.mean_complement.clone()),
                 variance: standard_error.mapv(|error| error * error),
                 mean: mean.clone(),
             };
