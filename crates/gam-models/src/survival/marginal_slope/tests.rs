@@ -2134,13 +2134,27 @@ fn current_scalars_use_the_vector_covariance_scale_at_k_two_2473() {
 }
 
 /// On a law compressed from the scores, moving one score also moves the nodes every row is
-/// anchored on, and `rigid_score_zeta_sensitivity` is the whole derivative of the β-score
-/// (gam#2484). Without the law's compression record it refuses.
+/// anchored on, and `score_zeta_sensitivity` is the whole derivative of the β-score (gam#2484), also
+/// of a row with a score warp and a link deviation. Without the law's compression record it refuses.
 #[test]
 fn score_sensitivity_follows_the_law_compressed_from_the_scores_2484() {
+    for flexible in [false, true] {
+        check_score_sensitivity(flexible);
+    }
+}
+
+fn check_score_sensitivity(flexible: bool) {
     let n = 40;
+    let deviations = if flexible {
+        vec![test_deviation_runtime(), test_link_deviation_runtime()]
+    } else {
+        Vec::new()
+    };
+    let width = 2 + deviations.iter().map(|runtime| runtime.basis_dim()).sum::<usize>();
     let at = |scores: &Array1<f64>| {
         let mut family = make_block_psi_test_family(n);
+        family.score_warp = deviations.first().cloned();
+        family.link_dev = deviations.last().cloned();
         family.z = Arc::new(scores.clone().insert_axis(Axis(1)));
         family.gaussian_frailty_sd = Some(0.6);
         family.entry_at_origin = Arc::new(Array1::from_shape_fn(n, |row| row % 4 == 0));
@@ -2153,7 +2167,11 @@ fn score_sensitivity_follows_the_law_compressed_from_the_scores_2484() {
         .expect("compress the scores");
         let kind = crate::bms::LatentMeasureKind::GlobalEmpirical { grid: build.grid.clone() };
         family.latent_law = SurvivalLatentLaw::from_kind(&kind, n).expect("law").map(Arc::new);
-        let states = block_psi_test_block_states(&family, 0.3, 1.4);
+        let mut states = block_psi_test_block_states(&family, 0.3, 1.4);
+        states.extend(deviations.iter().map(|runtime| ParameterBlockState {
+            beta: Array1::from_shape_fn(runtime.basis_dim(), |j| 0.04 - 0.03 * (j % 3) as f64),
+            eta: Array1::zeros(n),
+        }));
         (family, states, build)
     };
     let score = |scores: &Array1<f64>| {
@@ -2164,9 +2182,9 @@ fn score_sensitivity_follows_the_law_compressed_from_the_scores_2484() {
     let scores = make_block_psi_test_family(n).z.column(0).mapv(|z| (1.3 * z).exp() - 1.2);
     let (family, states, build) = at(&scores);
     let (sensitivity, influence) = family
-        .rigid_score_zeta_sensitivity(&states, 2, Some(&build))
+        .score_zeta_sensitivity(&states, width, Some(&build))
         .expect("the law's record makes it differentiable");
-    assert!(influence.is_some_and(|influence| influence.dim() == (n, 2)));
+    assert!(influence.is_some_and(|influence| influence.dim() == (n, width)));
     let h = 1e-4;
     for row in 0..n {
         let moved = |step: f64| {
@@ -2175,13 +2193,13 @@ fn score_sensitivity_follows_the_law_compressed_from_the_scores_2484() {
             score(&scores)
         };
         let difference = (moved(h) - moved(-h)) / (2.0 * h);
-        for a in 0..2 {
-            let label = format!("d(score_{a})/dζ_{row}");
+        for a in 0..width {
+            let label = format!("flexible {flexible}: d(score_{a})/dζ_{row}");
             let tolerance = 1e-5 * (1.0 + difference[a].abs());
             assert_close(sensitivity[[row, a]], difference[a], tolerance, &label);
         }
     }
-    assert!(family.rigid_score_zeta_sensitivity(&states, 2, None).is_err());
+    assert!(family.score_zeta_sensitivity(&states, width, None).is_err());
 }
 
 /// `rigid_row_primary_mixed_in_z` must equal a central finite difference of the

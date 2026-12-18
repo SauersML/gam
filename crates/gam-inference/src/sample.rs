@@ -626,8 +626,7 @@ fn sample_standard(
     let weights = saved_prior_weights(model, data, col_map)?;
     let dense_design_hmc = design
         .design
-        .try_to_dense_governed("saved standard model HMC design")
-        .map_err(|error| error.to_string())?;
+        .try_to_dense_governed("saved standard model HMC design")?;
     let link = model.saved_link_wiggle().map_err(|error| error.to_string())?;
     let knots = link.as_ref().map(|link| Array1::from_vec(link.knots.clone()));
     let degree = link.as_ref().map(|link| link.degree);

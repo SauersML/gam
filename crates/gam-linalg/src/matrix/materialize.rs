@@ -3,8 +3,8 @@
 use super::MatrixError;
 use super::operator::DenseDesignOperator;
 use gam_runtime::resource::{
-    Governed, MaterializationPolicy, MatrixMaterializationError, MemoryGovernor, ResourcePolicy,
-    dense_f64_bytes, rows_for_target_bytes,
+    MaterializationPolicy, MatrixMaterializationError, MemoryGovernor, MemoryReservation,
+    ResourcePolicy, dense_f64_bytes, rows_for_target_bytes,
 };
 use ndarray::{Array2, s};
 
@@ -35,108 +35,62 @@ pub(super) fn dense_operator_to_dense_by_chunks<O: DenseDesignOperator + ?Sized>
     Ok(out)
 }
 
-/// Fallible full materialization whose process-wide reservation lives exactly
-/// as long as the returned matrix.
-pub(super) fn governed_dense_operator_to_dense_by_chunks<O: DenseDesignOperator + ?Sized>(
-    op: &O,
-    policy: &MaterializationPolicy,
-    context: &'static str,
-) -> Result<Governed<Array2<f64>>, MatrixMaterializationError> {
-    let effective_policy =
-        merge_operator_materialization_policies(Some(policy.clone()), op.materialization_policy())
-            .expect("caller policy is always present");
-    if !effective_policy.allow_operator_materialization {
-        return Err(MatrixMaterializationError::Forbidden {
-            context,
-            mode: gam_runtime::resource::DerivativeStorageMode::AnalyticOperatorRequired,
-        });
-    }
-    let bytes = dense_f64_bytes(op.nrows(), op.ncols()).unwrap_or(usize::MAX);
-    if bytes > effective_policy.max_single_dense_bytes {
-        return Err(MatrixMaterializationError::TooLarge {
-            context,
-            nrows: op.nrows(),
-            ncols: op.ncols(),
-            bytes,
-            limit_bytes: effective_policy.max_single_dense_bytes,
-        });
-    }
-    let reservation =
-        MemoryGovernor::global().try_reserve_dense_f64(op.nrows(), op.ncols(), context)?;
-    dense_operator_to_dense_by_chunks(op).map(|matrix| reservation.bind(matrix))
-}
-
-fn checked_dense_nbytes(nrows: usize, ncols: usize, context: &str) -> Result<usize, String> {
-    nrows
-        .checked_mul(ncols)
-        .and_then(|cells| cells.checked_mul(std::mem::size_of::<f64>()))
-        .ok_or_else(|| {
-            MatrixError::DimensionMismatch {
-                reason: format!("{context}: dense size overflow for {nrows}x{ncols}"),
-            }
-            .into()
-        })
-}
-
-pub(super) fn panic_or_error_if_large_scale_mode_and_to_dense_called_with_policy(
+/// Every row of `design`, beside the ledger charge for the copy. The charge is taken before the
+/// allocation, so copies that would each fit cannot exceed the budget together. It is to live as
+/// long as the copy; an owned matrix that is handed out can only be charged while it is written.
+pub(super) fn charged_dense<O: DenseDesignOperator + ?Sized>(
+    design: &O,
     context: &str,
-    n: usize,
-    p: usize,
+) -> Result<(MemoryReservation, Array2<f64>), String> {
+    let charge = charge_dense(design.nrows(), design.ncols(), context)?;
+    let dense = dense_operator_to_dense_by_chunks(design)
+        .map_err(|error| format!("{context}: the rows of a design cannot be formed: {error}"))?;
+    Ok((charge, dense))
+}
+
+pub(super) fn charge_dense(n: usize, p: usize, context: &str) -> Result<MemoryReservation, String> {
+    MemoryGovernor::global()
+        .try_reserve_dense_f64(n, p, context)
+        .map_err(|error| refusal(n, p, context, &error.to_string()))
+}
+
+fn refusal(n: usize, p: usize, context: &str, reason: &str) -> String {
+    let reason = format!("{context}: refusing to densify {n}x{p} design: {reason}");
+    MatrixError::DensificationRefused { reason }.into()
+}
+
+/// Refuses a dense copy that the caller's policy, or the one `design` was built under, forbids.
+///
+/// A refusal by size names both numbers, in exact bytes. A limit near zero is not a large design:
+/// the governor fails closed when it cannot read the memory limit of its environment, and that is
+/// mended at the probe (gam#2684).
+pub(super) fn allow_dense<O: DenseDesignOperator + ?Sized>(
+    design: &O,
     policy: &ResourcePolicy,
+    context: &str,
 ) -> Result<(), String> {
-    // Strict-operator mode: refuse any dense materialization, regardless of
-    // size.  Callers in this mode have committed to operator-only math; any
-    // dense fallback (cache or otherwise) violates that contract and would
-    // silently turn an analytic-operator path into a hidden dense path at
-    // large scale.
-    if matches!(
-        policy.derivative_storage_mode,
-        gam_runtime::resource::DerivativeStorageMode::AnalyticOperatorRequired
-    ) {
-        return Err(MatrixError::DensificationRefused {
-            reason: format!(
-                "{context}: refusing to densify operator-backed design {n}x{p} under \
-             AnalyticOperatorRequired policy; provide an operator-form path"
-            ),
+    let (n, p) = (design.nrows(), design.ncols());
+    let bytes = dense_f64_bytes(n, p).unwrap_or(usize::MAX);
+    for policy in [Some(policy.material_policy()), design.materialization_policy()].into_iter().flatten() {
+        if !policy.allow_operator_materialization {
+            return Err(refusal(n, p, context, "its policy requires that it is streamed"));
         }
-        .into());
-    }
-    let dense_bytes = checked_dense_nbytes(n, p, context)?;
-    let limit = policy.max_single_materialization_bytes;
-    if dense_bytes > limit {
-        // Report BOTH operands, in exact bytes as well as GiB. The comparison
-        // that produced this refusal is `dense_bytes > limit`, and the old
-        // message printed only `dense_bytes` — the innocent half. A reader who
-        // saw `300x12 (~0.00 GiB); use matrix-free or chunked code` could not
-        // tell whether a real ceiling had been reached or the ceiling was
-        // itself ~0, which are opposite problems with opposite fixes (gam#2684).
-        //
-        // The GiB rendering is kept because it is what makes a genuinely large
-        // refusal readable, but it is no longer alone: at 28,800 bytes it
-        // rounds to `0.00 GiB` and hides the very number that would have made
-        // the refusal obviously wrong.
-        //
-        // A `limit` at or near zero is not necessarily a defect here. The
-        // governor deliberately fails closed to a zero budget when an active
-        // cgroup controller cannot be parsed exactly — "it never silently
-        // inherits host capacity" — so a zero ceiling is a correct, typed
-        // outcome of an unreadable environment, and the fix for it lives at the
-        // probe, not at this call site. Naming the limit is what lets the next
-        // reader tell those cases apart instead of guessing.
-        let gib = dense_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-        let limit_gib = limit as f64 / (1024.0 * 1024.0 * 1024.0);
-        return Err(MatrixError::DensificationRefused {
-            reason: format!(
-                "{context}: refusing to densify operator-backed design {n}x{p} \
-                 (~{gib:.2} GiB, {dense_bytes} bytes) because it exceeds the single-materialization \
-                 cap (~{limit_gib:.2} GiB, {limit} bytes); use matrix-free or chunked code. \
-                 A cap at or near zero means the process could not size a memory budget — \
-                 check the governor's detected availability rather than this allocation"
-            ),
+        let limit = policy.max_single_dense_bytes;
+        if bytes > limit {
+            let reason = format!(
+                "its {bytes} bytes exceed the limit of {limit} bytes for one matrix (a limit near \
+                 zero means that no memory budget could be measured)"
+            );
+            return Err(refusal(n, p, context, &reason));
         }
-        .into());
     }
     Ok(())
+}
+
+/// The dense copy that a caller without a `Result` has committed to.
+pub(super) fn required<T>(dense: Result<T, String>) -> T {
+    // SAFETY: an accessor that returns a dense matrix is only called where one is allowed.
+    dense.unwrap_or_else(|reason| std::panic::panic_any(reason))
 }
 
 pub(super) fn merge_operator_materialization_policies(
@@ -151,42 +105,6 @@ pub(super) fn merge_operator_materialization_policies(
                 .min(right.max_single_dense_bytes),
             allow_operator_materialization: left.allow_operator_materialization
                 && right.allow_operator_materialization,
-            allow_diagnostic_materialization: left.allow_diagnostic_materialization
-                && right.allow_diagnostic_materialization,
         }),
     }
-}
-
-pub(super) fn enforce_operator_materialization_policy(
-    op: &dyn DenseDesignOperator,
-    context: &str,
-) -> Result<(), String> {
-    let Some(policy) = op.materialization_policy() else {
-        return Ok(());
-    };
-    if !policy.allow_operator_materialization {
-        return Err(MatrixError::DensificationRefused {
-            reason: format!(
-                "{context}: refusing to densify {}x{} operator-backed design because its \
-                 construction policy requires streamed storage",
-                op.nrows(),
-                op.ncols(),
-            ),
-        }
-        .into());
-    }
-    let bytes = checked_dense_nbytes(op.nrows(), op.ncols(), context)?;
-    if bytes > policy.max_single_dense_bytes {
-        return Err(MatrixError::DensificationRefused {
-            reason: format!(
-                "{context}: refusing to densify {}x{} operator-backed design ({bytes} bytes); \
-                 its construction-policy limit is {} bytes",
-                op.nrows(),
-                op.ncols(),
-                policy.max_single_dense_bytes,
-            ),
-        }
-        .into());
-    }
-    Ok(())
 }

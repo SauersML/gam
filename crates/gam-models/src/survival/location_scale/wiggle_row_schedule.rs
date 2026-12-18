@@ -52,10 +52,6 @@ impl SlsWiggleOrder2Scratch {
     }
 }
 
-fn stack_is_zero(stack: &[f64; 5]) -> bool {
-    stack.iter().all(|value| *value == 0.0)
-}
-
 /// Add `scale·v·vᵀ` to the row-major `kw × kw` buffer, visiting only the nonzero
 /// components of `v`.
 fn add_outer(out: &mut [f64], kw: usize, scale: f64, v: &[f64]) {
@@ -107,52 +103,11 @@ pub(crate) fn sls_wiggle_row_order2(
 ) {
     let pw = betaw.len();
     let kw = SLS_ROW_K + pw;
-    let entry = [
-        kernel.log_s0,
-        -kernel.r0,
-        -kernel.dr0,
-        -kernel.ddr0,
-        -kernel.dddr0,
-    ];
-    let exit = [
-        kernel.log_s1,
-        -kernel.r1,
-        -kernel.dr1,
-        -kernel.ddr1,
-        -kernel.dddr1,
-    ];
-    let pdf = [
-        kernel.logphi1,
-        kernel.dlogphi1,
-        kernel.d2logphi1,
-        kernel.d3logphi1,
-        kernel.d4logphi1,
-    ];
-    let rate = [
-        kernel.log_g,
-        kernel.d_log_g,
-        kernel.d2_log_g,
-        kernel.d3_log_g,
-        kernel.d4_log_g,
-    ];
-    let censored_weight = kernel.w * (1.0 - kernel.d);
-    let event_weight = kernel.w * kernel.d;
-    let entry_active = !stack_is_zero(&entry);
-    let censored_active = censored_weight != 0.0 && !stack_is_zero(&exit);
-    let pdf_active = event_weight != 0.0 && !stack_is_zero(&pdf);
-    let rate_active = event_weight != 0.0 && !stack_is_zero(&rate);
-    let (f0_first, f0_second) = (kernel.w * entry[1], kernel.w * entry[2]);
-    let mut f1_first = 0.0;
-    let mut f1_second = 0.0;
-    if censored_active {
-        f1_first -= censored_weight * exit[1];
-        f1_second -= censored_weight * exit[2];
-    }
-    if pdf_active {
-        f1_first -= event_weight * pdf[1];
-        f1_second -= event_weight * pdf[2];
-    }
-    let (f2_first, f2_second) = (-event_weight * rate[1], -event_weight * rate[2]);
+    let [entry_active, exit_active, rate_active] =
+        [&kernel.u0, &kernel.u1, &kernel.g].map(|part| !stack_is_exactly_zero(part));
+    let [_, f0_first, f0_second, ..] = kernel.u0;
+    let [_, f1_first, f1_second, ..] = kernel.u1;
+    let [_, f2_first, f2_second, ..] = kernel.g;
 
     let s7 = (-p[7]).exp();
     let q0 = -p[4] * s7;
@@ -236,7 +191,7 @@ pub(crate) fn sls_wiggle_row_order2(
             add_symmetric(hessian, kw, SLS_ROW_K + j, 7, -f0_first * b0d1[j] * q0);
         }
     }
-    if censored_active || pdf_active {
+    if exit_active {
         add_scaled(gradient, f1_first, grad_exit);
         add_outer(hessian, kw, f1_second, grad_exit);
         // F1′·∇²u1w, the same form over (x3, x6).
@@ -253,8 +208,8 @@ pub(crate) fn sls_wiggle_row_order2(
     }
     if rate_active {
         add_scaled(gradient, f2_first, grad_rate);
-        // `log(du1/dt) = log g − x6` puts `event_weight·x6` in the NLL (#2695).
-        gradient[6] += event_weight;
+        // `log(du1/dt) = log g − x6` (#2695).
+        gradient[6] += kernel.log_scale;
         add_outer(hessian, kw, f2_second, grad_rate);
         // F2′·∇²g, ∇²g = qdot0·∇²m1 + (∇m1∇qdot0ᵀ + ∇qdot0∇m1ᵀ) + m1·∇²qdot0.
         // First qdot0·∇²m1, ∇²m1 = a1pp·∇q1∇q1ᵀ + a1p·∇²q1 + Σ_j B1″_j·(e_j∇q1ᵀ + ∇q1e_jᵀ).
@@ -549,59 +504,10 @@ pub(crate) fn sls_wiggle_row_third(
 ) {
     let pw = betaw.len();
     let kw = SLS_ROW_K + pw;
-    let entry_stack = [
-        kernel.log_s0,
-        -kernel.r0,
-        -kernel.dr0,
-        -kernel.ddr0,
-        -kernel.dddr0,
-    ];
-    let exit_stack = [
-        kernel.log_s1,
-        -kernel.r1,
-        -kernel.dr1,
-        -kernel.ddr1,
-        -kernel.dddr1,
-    ];
-    let pdf_stack = [
-        kernel.logphi1,
-        kernel.dlogphi1,
-        kernel.d2logphi1,
-        kernel.d3logphi1,
-        kernel.d4logphi1,
-    ];
-    let rate_stack = [
-        kernel.log_g,
-        kernel.d_log_g,
-        kernel.d2_log_g,
-        kernel.d3_log_g,
-        kernel.d4_log_g,
-    ];
-    let censored_weight = kernel.w * (1.0 - kernel.d);
-    let event_weight = kernel.w * kernel.d;
-    let entry_active = !stack_is_zero(&entry_stack);
-    let censored_active = censored_weight != 0.0 && !stack_is_zero(&exit_stack);
-    let pdf_active = event_weight != 0.0 && !stack_is_zero(&pdf_stack);
-    let rate_active = event_weight != 0.0 && !stack_is_zero(&rate_stack);
-    let entry_outer = [
-        kernel.w * entry_stack[1],
-        kernel.w * entry_stack[2],
-        kernel.w * entry_stack[3],
-    ];
-    let mut exit_outer = [0.0; 3];
-    for k in 0..3 {
-        if censored_active {
-            exit_outer[k] -= censored_weight * exit_stack[k + 1];
-        }
-        if pdf_active {
-            exit_outer[k] -= event_weight * pdf_stack[k + 1];
-        }
-    }
-    let rate_outer = [
-        -event_weight * rate_stack[1],
-        -event_weight * rate_stack[2],
-        -event_weight * rate_stack[3],
-    ];
+    let [entry_active, exit_active, rate_active] =
+        [&kernel.u0, &kernel.u1, &kernel.g].map(|part| !stack_is_exactly_zero(part));
+    let [entry_outer, exit_outer, rate_outer]: [[f64; 3]; 3] =
+        [&kernel.u0, &kernel.u1, &kernel.g].map(|part| std::array::from_fn(|k| part[k + 1]));
 
     let s7 = (-p[7]).exp();
     let q0 = -p[4] * s7;
@@ -653,7 +559,7 @@ pub(crate) fn sls_wiggle_row_third(
         );
         add_composition_third(third, kw, entry_outer, entry, dir, hess_dir);
     }
-    if censored_active || pdf_active {
+    if exit_active {
         warp_tower(
             kw,
             Some((1, t1)),
@@ -1065,51 +971,10 @@ pub(crate) fn sls_wiggle_row_fourth(
 ) {
     let pw = betaw.len();
     let kw = SLS_ROW_K + pw;
-    let entry_stack = [
-        kernel.log_s0,
-        -kernel.r0,
-        -kernel.dr0,
-        -kernel.ddr0,
-        -kernel.dddr0,
-    ];
-    let exit_stack = [
-        kernel.log_s1,
-        -kernel.r1,
-        -kernel.dr1,
-        -kernel.ddr1,
-        -kernel.dddr1,
-    ];
-    let pdf_stack = [
-        kernel.logphi1,
-        kernel.dlogphi1,
-        kernel.d2logphi1,
-        kernel.d3logphi1,
-        kernel.d4logphi1,
-    ];
-    let rate_stack = [
-        kernel.log_g,
-        kernel.d_log_g,
-        kernel.d2_log_g,
-        kernel.d3_log_g,
-        kernel.d4_log_g,
-    ];
-    let censored_weight = kernel.w * (1.0 - kernel.d);
-    let event_weight = kernel.w * kernel.d;
-    let entry_active = !stack_is_zero(&entry_stack);
-    let censored_active = censored_weight != 0.0 && !stack_is_zero(&exit_stack);
-    let pdf_active = event_weight != 0.0 && !stack_is_zero(&pdf_stack);
-    let rate_active = event_weight != 0.0 && !stack_is_zero(&rate_stack);
-    let entry_outer: [f64; 4] = std::array::from_fn(|k| kernel.w * entry_stack[k + 1]);
-    let mut exit_outer = [0.0; 4];
-    for k in 0..4 {
-        if censored_active {
-            exit_outer[k] -= censored_weight * exit_stack[k + 1];
-        }
-        if pdf_active {
-            exit_outer[k] -= event_weight * pdf_stack[k + 1];
-        }
-    }
-    let rate_outer: [f64; 4] = std::array::from_fn(|k| -event_weight * rate_stack[k + 1]);
+    let [entry_active, exit_active, rate_active] =
+        [&kernel.u0, &kernel.u1, &kernel.g].map(|part| !stack_is_exactly_zero(part));
+    let [entry_outer, exit_outer, rate_outer]: [[f64; 4]; 3] =
+        [&kernel.u0, &kernel.u1, &kernel.g].map(|part| std::array::from_fn(|k| part[k + 1]));
 
     let s7 = (-p[7]).exp();
     let q0 = -p[4] * s7;
@@ -1158,7 +1023,7 @@ pub(crate) fn sls_wiggle_row_fourth(
         );
         add_composition_fourth(fourth, kw, entry_outer, entry, u, v, work);
     }
-    if censored_active || pdf_active {
+    if exit_active {
         warp_pair(
             kw,
             Some((1, t1)),

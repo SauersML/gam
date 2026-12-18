@@ -59,7 +59,7 @@ use super::{BoundedProbability, Correlation, density};
 use crate::double_double::SMALLEST_SUBNORMAL;
 use crate::probability::{
     NORMAL_CDF_RELATIVE_ERROR, NORMAL_CDF_UNDERFLOW_FLOOR, NORMAL_SCALED_TAIL_RELATIVE_ERROR, normal_cdf_and_pdf,
-    normal_pdf_bounded, normal_scaled_tail,
+    SQRT_2_OVER_PI, normal_pdf_bounded, normal_scaled_tail,
 };
 use crate::roundoff::{UNIT_ROUNDOFF, accumulation_growth as growth, inflated};
 use crate::special::{CertifiedGaussLegendreRule, gauss_legendre_certified};
@@ -74,9 +74,6 @@ const LOG_RADIUS: f64 = 1.543_404_638_418_208_5;
 
 /// `√(2π)`, the double nearest.
 const SQRT_2PI: f64 = 2.506_628_274_631_000_2;
-
-/// `√(2/π) = μ(0)`, the mean excess at zero, the double nearest.
-const SQRT_2_OVER_PI: f64 = 0.797_884_560_802_865_4;
 
 /// The certified rules computed so far, indexed by order.
 static CERTIFIED_RULES: RwLock<Vec<Option<Arc<CertifiedGaussLegendreRule>>>> = RwLock::new(Vec::new());
@@ -443,9 +440,8 @@ fn edge(h: f64, k: f64, correlation: Correlation) -> BoundedProbability {
 /// continued back past the apex along `w ∈ [−V, 0]`, `V = (k − apex)/√c`, to the edge `Y = k`.
 ///
 /// With `s = −w` and the apex's `a = −(h + τ·apex)/√c`, `b = −(apex + τh)/√c`, the mass is
-/// `c·φ₂(h, apex)·J` with `J = ∫₀^V g`, `g(s) = e^{bs − s²/2} R(a − τs)`. The ray ends at
-/// `a − τV = −n₁/√c ≥ 0`, so `R`'s argument never goes below it: `R` decreases along the ray, and
-/// nothing cancels.
+/// `c·φ₂(h, apex)·J` with `J = ∫₀^V g`, `g(s) = e^{bs − s²/2} R(a − τs)`. `R`'s argument falls
+/// along the ray, down to `a − τV = −n₁/√c ≥ 0` at its end, and nothing cancels.
 /// - **Floor.** `R(a − τs) ≥ R(a)`, so `J ≥ R(a)·G` with `G = ∫₀^V e^{bs − s²/2} ds`. The
 ///   integrand is least at an end, so `G ≥ V·min(1, e^{bV − V²/2})`, and
 ///   `G = √(2π) e^{b²/2} P(−b ≤ Z ≤ V − b)`; the floor is the larger of the two.

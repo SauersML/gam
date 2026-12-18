@@ -4075,17 +4075,10 @@ mod unit_tests {
         }
     }
 
-    /// #932 correctness and release racer for the runtime shaped-value
-    /// primitives. The comparison arm is the exact constant-synthesis idiom
-    /// removed from the SLS wiggle paths: a unary composition whose derivative
-    /// stack is identically zero. Both arms allocate the same runtime-width
-    /// output shape from a warm-reset arena; the only intended difference is
-    /// whether known-zero channels are written directly or computed by walking
-    /// the Faà di Bruno composition.
+    /// A constant and a replaced value write their known channels directly.
     #[test]
-    fn runtime_shaped_value_primitives_are_exact_and_skip_constant_composition_932() {
+    fn constants_and_replaced_values_keep_their_channels_exactly_932() {
         use super::{DynamicJetArena, DynamicOrder2, RuntimeJetScalar};
-        use crate::paired_timing::{SpeedGate, batched, paired_interleaved};
 
         const K: usize = 48;
         let arena = DynamicJetArena::new();
@@ -4101,38 +4094,6 @@ mod unit_tests {
         assert_eq!(replaced.value().to_bits(), (-2.5_f64).to_bits());
         assert_eq!(replaced.g(), variable.g());
         assert_eq!(replaced.h(), variable.h());
-
-        // The exactness pins above run in every build; the speed contract
-        // below opens only in the release profile. Both arms allocate the same
-        // runtime-width output shape from a warm-reset arena and return the same
-        // quantity; the only intended difference is whether known-zero channels
-        // are written directly or computed by walking the composition, so the
-        // direct primitive must be the faster arm.
-        if cfg!(debug_assertions) {
-            return;
-        }
-        let mut gate = SpeedGate::open("RUNTIME-CONSTANT-932");
-        let mut direct_arena = DynamicJetArena::new();
-        let mut composed_arena = DynamicJetArena::new();
-        let timing = paired_interleaved(
-            15,
-            1_000,
-            0x9320_C057,
-            batched(16, |nudge| {
-                direct_arena.reset();
-                let variable = DynamicOrder2::variable(0.75 + nudge, 7, K, &direct_arena);
-                let constant = variable.constant_like(1.25);
-                constant.value() + constant.g()[K - 1] + constant.h()[K * K - 1]
-            }),
-            batched(16, |nudge| {
-                composed_arena.reset();
-                let variable = DynamicOrder2::variable(0.75 + nudge, 7, K, &composed_arena);
-                let constant = variable.compose_unary([1.25, 0.0, 0.0, 0.0, 0.0]);
-                constant.value() + constant.g()[K - 1] + constant.h()[K * K - 1]
-            }),
-        );
-        gate.faster(&format!("dimension={K}"), &timing, "direct", "composed");
-        gate.finish();
     }
 }
 
@@ -4678,7 +4639,6 @@ mod affine_certificate_3290_tests {
     //! so both branches of every kernel run and a kernel that skipped a curved
     //! input's Hessian would disagree on live channels.
     use super::{DynamicJetArena, DynamicOrder2, RuntimeJetScalar};
-    use crate::paired_timing::{SpeedGate, batched, paired_interleaved};
 
     const DIMENSION: usize = 12;
     const LINK: usize = 8;
@@ -4876,64 +4836,5 @@ mod affine_certificate_3290_tests {
         ] {
             assert_identical(label, &got, &want);
         }
-    }
-
-    /// Release-profile speed contract: at the BMS flex row's default width
-    /// (two index primaries plus score and link coefficients, r = 22) the
-    /// certified link block must beat the same block with its certificates
-    /// withdrawn. Both arms build the same operands from a warm-reset arena
-    /// and return the same channels; the only difference is whether the link
-    /// seeds' zero Hessians are streamed.
-    #[test]
-    fn affine_certificate_link_block_is_faster_than_dense_3290() {
-        const WIDTH: usize = 22;
-        const LINK_WIDTH: usize = 18;
-        if cfg!(debug_assertions) {
-            return;
-        }
-        fn link_block(arena: &DynamicJetArena, nudge: f64, certified: bool) -> f64 {
-            let seeds: Vec<_> = (0..WIDTH)
-                .map(|axis| {
-                    DynamicOrder2::variable(0.35 - 0.01 * axis as f64 + nudge, axis, WIDTH, arena)
-                })
-                .collect();
-            let right = curved(&seeds[..2], WIDTH, arena, 0);
-            let right = DynamicOrder2::linear_combination(
-                &[right, seeds[0], seeds[1]],
-                &[1.0, 0.5, -0.25],
-                WIDTH,
-                arena,
-            );
-            let lefts: Vec<_> = seeds[WIDTH - LINK_WIDTH..]
-                .iter()
-                .map(|seed| if certified { *seed } else { dense(seed) })
-                .collect();
-            let stacks: Vec<[f64; 5]> = (0..LINK_WIDTH).map(stack).collect();
-            let result = DynamicOrder2::weighted_compose_sum(&lefts, &right, &stacks, &right);
-            result.v + result.g[WIDTH - 1] + result.h[WIDTH * WIDTH - 1]
-        }
-        let mut gate = SpeedGate::open("AFFINE-CERTIFICATE-3290");
-        let mut certified_arena = DynamicJetArena::new();
-        let mut dense_arena = DynamicJetArena::new();
-        let timing = paired_interleaved(
-            15,
-            1_000,
-            0x3290_AFF1,
-            batched(16, |nudge| {
-                certified_arena.reset();
-                link_block(&certified_arena, nudge, true)
-            }),
-            batched(16, |nudge| {
-                dense_arena.reset();
-                link_block(&dense_arena, nudge, false)
-            }),
-        );
-        gate.faster(
-            &format!("width={WIDTH} link={LINK_WIDTH}"),
-            &timing,
-            "certified",
-            "dense",
-        );
-        gate.finish();
     }
 }

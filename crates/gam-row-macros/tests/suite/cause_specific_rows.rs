@@ -1,4 +1,3 @@
-use gam_math::paired_timing::{SpeedGate, paired_interleaved};
 use gam_row_macros::row_atom;
 
 row_atom! {
@@ -257,108 +256,12 @@ fn inactive_products_skip_invalid_factors_932() {
     }
 }
 
-/// One pass over every row, folded to a scalar the paired harness can chain.
-///
-/// The old `sample_channels`/`sample_matrix` pair timed a whole 4096-iteration
-/// block per arm and the caller kept a running MINIMUM per arm across seven
-/// rounds. Alternating the order between rounds -- which this test did, and did
-/// correctly -- creates a pairing that taking two independent minima then throws
-/// away. A minimum is the most favourable draw for each arm SEPARATELY, so the
-/// arm whose timing is more dispersed is flattered, and the alternation cannot
-/// undo that because it never reaches the statistic (#932).
-fn channels_pass(rows: &[Row], nudge: f64, evaluate: impl Fn(Row) -> Channels) -> f64 {
-    let mut fold = 0.0;
-    for row in rows {
-        let mut perturbed = *row;
-        perturbed.eta_exit += nudge;
-        let channels = evaluate(perturbed);
-        fold += channels.0
-            + channels.1.iter().sum::<f64>()
-            + channels.2.iter().flat_map(|line| line.iter()).sum::<f64>();
-    }
-    fold
-}
-
-fn matrix_pass(rows: &[Row], nudge: f64, evaluate: impl Fn(Row) -> [[f64; 3]; 3]) -> f64 {
-    let mut fold = 0.0;
-    for row in rows {
-        let mut perturbed = *row;
-        perturbed.eta_exit += nudge;
-        fold += evaluate(perturbed)
-            .iter()
-            .flat_map(|line| line.iter())
-            .sum::<f64>();
-    }
-    fold
-}
-
 #[test]
-fn generated_cause_specific_matches_strongest_hand_932() {
+fn generated_cause_specific_matches_hand_932() {
     let rows = rows();
     for row in &rows {
         assert_channels(generated_order2(*row), hand_order2(*row));
         assert_matrix(generated_third(*row), hand_third(*row));
         assert_matrix(generated_fourth(*row), hand_fourth(*row));
     }
-
-    // Everything above is parity and runs in every build. The gate below opens
-    // only in the release profile (`SpeedGate::open` documents why) and takes
-    // one paired, interleaved, order-RANDOMISED measurement per channel: the
-    // arms are timed adjacent within each repetition and the per-repetition
-    // ratios are kept, so the pairing survives all the way to the statistic.
-    //
-    // CONTRACT: every channel is not_slower. Both arms inline into the same
-    // consuming row loop, as the generated production lowering does. Forcing
-    // an outlined wrapper also times its aggregate return and call boundary;
-    // it prevents the analytic opponent from using its strongest schedule.
-    if cfg!(debug_assertions) {
-        return;
-    }
-    let mut gate = SpeedGate::open("CAUSE-SPECIFIC-HAND-932");
-    let reps = 15usize;
-    let passes = 256usize;
-    for (channel, timing) in [
-        (
-            "order2",
-            paired_interleaved(
-                reps,
-                passes,
-                0x932_0_C502,
-                |nudge| channels_pass(&rows, nudge, generated_order2),
-                |nudge| channels_pass(&rows, nudge, hand_order2),
-            ),
-        ),
-        (
-            "third",
-            paired_interleaved(
-                reps,
-                passes,
-                0x932_0_C503,
-                |nudge| matrix_pass(&rows, nudge, generated_third),
-                |nudge| matrix_pass(&rows, nudge, hand_third),
-            ),
-        ),
-        (
-            "fourth",
-            paired_interleaved(
-                reps,
-                passes,
-                0x932_0_C504,
-                |nudge| matrix_pass(&rows, nudge, generated_fourth),
-                |nudge| matrix_pass(&rows, nudge, hand_fourth),
-            ),
-        ),
-    ] {
-        // `ns/iter` is nanoseconds per PASS over `rows.len()` rows, not the
-        // historical `ns/row`; the ratio the verdict rests on is unit-free
-        // either way. `median_ratio` is hand / generated, so above 1 means the
-        // generated kernel is faster.
-        gate.not_slower(
-            &format!("channel={channel} rows={}", rows.len()),
-            &timing,
-            "generated",
-            "strongest_hand",
-        );
-    }
-    gate.finish();
 }

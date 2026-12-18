@@ -6,7 +6,6 @@ pub use gam_problem::dispersion_cov;
 pub mod difference_smooth;
 pub mod draws;
 pub mod effects;
-pub mod fisher_rao;
 pub mod glm_posterior;
 pub mod interval_reference;
 mod mixing;
@@ -19,8 +18,8 @@ pub use gam_models::inference::{
 };
 pub use gam_terms::inference::formula_dsl;
 pub mod probability;
-pub mod quadrature;
 pub use gam_solve::inference::riesz;
+pub use gam_solve::quadrature;
 pub mod sample;
 pub mod shared_precision;
 pub mod term_reports;

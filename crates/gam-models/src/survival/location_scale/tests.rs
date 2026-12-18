@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::custom_family::BlockWorkingSet;
-use gam_problem::SasLinkSpec;
-use gam_solve::mixture_link::{state_from_beta_logisticspec, state_from_sasspec};
+use gam_problem::{LinkComponent, MixtureLinkSpec, SasLinkSpec};
+use gam_solve::mixture_link::{state_from_beta_logisticspec, state_from_sasspec, state_fromspec};
 use ndarray::{Array1, array};
 
 fn survival_exact_newton_test_family() -> SurvivalLocationScaleFamily {
@@ -606,20 +606,19 @@ fn survival_ls_monotonicity_floors_near_cancellation_negative_velocity() {
     // `log(guard)` — the whole point of the continuation is that leaving the
     // feasible region costs something instead of being free — and it is the
     // guarded channel's own value at this `g`, not at a different one.
-    let expected =
-        SurvivalLocationScaleFamily::log_with_derivatives_guarded(state.g, guard).0;
+    let expected = guarded_log_jet(state.g, guard)[0];
+    // The row has the weight and the event indicator one.
+    let log_g = -kernel.g[0];
     assert!(
-        kernel.log_g.is_finite() && (kernel.log_g - expected).abs() <= 1e-12,
+        log_g.is_finite() && (log_g - expected).abs() <= 1e-12,
         "a near-cancellation negative velocity must be admitted with the guarded \
-         channel's own value: log_g={}, expected {expected}",
-        kernel.log_g,
+         channel's own value: log_g={log_g}, expected {expected}",
     );
     assert!(
-        kernel.log_g < guard.ln(),
+        log_g < guard.ln(),
         "the continued branch must charge for g={} being below guard={guard}: \
-         log_g={} is not below log(guard)={}",
+         log_g={log_g} is not below log(guard)={}",
         state.g,
-        kernel.log_g,
         guard.ln(),
     );
 
@@ -2012,7 +2011,7 @@ fn survival_ls_wiggle_kernel_value_matches_direct_loglik_932() {
             let direct_ll = family
                 .exact_row_kernel(row, state)
                 .expect("exact row kernel")
-                .map_or(0.0, |kernel| kernel.log_likelihood_at(&state));
+                .map_or(0.0, |kernel| kernel.log_likelihood);
             // kernel value is the row NLL = -log_likelihood; equality proves the
             // reconstructed single warp == the geometry's single warp.
             assert!(
@@ -3263,17 +3262,11 @@ fn a_row_entering_at_the_origin_carries_no_entry_factor_2695() {
             .exact_row_kernel(row, state)
             .expect("row kernel")
             .expect("positive-weight row");
-        let entry_stack = [
-            kernel.log_s0,
-            kernel.r0,
-            kernel.dr0,
-            kernel.ddr0,
-            kernel.dddr0,
-        ];
         assert_eq!(
-            entry_stack.iter().all(|value| *value == 0.0),
+            stack_is_exactly_zero(&kernel.u0),
             !on,
-            "row {row}: entry stack {entry_stack:?} with entry_active={on}"
+            "row {row}: entry part {:?} with entry_active={on}",
+            kernel.u0
         );
     }
 }

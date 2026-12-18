@@ -65,8 +65,7 @@ use gam_linalg::matrix::{
 };
 
 use gam_solve::mixture_link::{
-    inverse_link_jet_for_inverse_link, inverse_link_pdffourth_derivative_for_inverse_link,
-    inverse_link_pdfthird_derivative_for_inverse_link,
+    inverse_link_jet_for_inverse_link, inverse_link_pdfthird_derivative_for_inverse_link,
 };
 
 use gam_solve::pirls::LinearInequalityConstraints;
@@ -94,8 +93,6 @@ use ndarray::{Array1, Array2, ArrayView1, Axis, s};
 
 use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
 
-use rayon::slice::ParallelSliceMut;
-
 use std::sync::Arc;
 
 mod numeric_guards;
@@ -116,13 +113,14 @@ mod dense_linalg;
 mod error;
 mod family;
 mod family_solver;
+mod far_tail;
 mod fit;
 mod moments;
-pub mod paired_stacks;
 mod predict;
 mod prepare;
 mod residual_dist;
 mod row_kernel;
+mod row_terms;
 mod saved_posterior;
 mod spec;
 mod time_block;
@@ -155,6 +153,7 @@ pub(crate) use prepare::*;
 pub use residual_dist::*;
 pub use row_kernel::*;
 pub use saved_posterior::SurvivalLocationScalePosterior;
+pub(crate) use row_terms::*;
 pub use spec::*;
 pub use time_block::*;
 pub(crate) use truncated_moments::*;

@@ -323,6 +323,10 @@ fn validate_known_options_lists_valid_option_names_for_unknown_parameter() {
         err.contains("Valid options: ["),
         "error should list valid option names, got: {err}"
     );
+    let letter = BTreeMap::from([("e".to_string(), "2".to_string())]);
+    let err = validate_known_options("matern", &letter, &["centers", "length_scale"])
+        .expect_err("unknown smooth option should be rejected");
+    assert!(!err.contains("Did you mean"), "one letter hints at no option, got: {err}");
     // No name is let through because of how it is spelled.
     let underscored = BTreeMap::from([("__default_sizing_rows".to_string(), "2".to_string())]);
     validate_known_options("matern", &underscored, &["centers"])
@@ -1842,12 +1846,10 @@ fn canonical_penalty_partition_agrees_with_declared_nullity_across_families_2469
 /// real but below `1e-12` keeps its exact range instead of the same box.
 #[test]
 fn col_minmax_refuses_a_constant_column_and_keeps_a_tiny_real_range_2469() {
-    assert!(
-        col_minmax(array![2.5, 2.5, 2.5].view()).is_err(),
-        "a constant column has no knot range"
-    );
+    let err = col_minmax("dose", array![2.5, 2.5, 2.5].view()).unwrap_err();
+    assert!(err.contains("`dose` is constant"), "{err}");
     let tiny = array![1.0, 1.0 + 4.0e-13, 1.0 + 2.0e-13];
-    assert_eq!(col_minmax(tiny.view()), Ok((1.0, 1.0 + 4.0e-13)));
+    assert_eq!(col_minmax("dose", tiny.view()), Ok((1.0, 1.0 + 4.0e-13)));
 }
 
 /// #2469: how many directions a penalty has is decided in one place, the spectrum's rounding band.

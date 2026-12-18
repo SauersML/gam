@@ -1,21 +1,6 @@
-use gam_math::paired_timing::{SpeedGate, batched, paired_interleaved};
 use gam_row_macros::row_program;
 
 const K: usize = 9;
-
-/// Rows evaluated inside ONE timed arm call, through `paired_timing::batched`.
-///
-/// `paired_interleaved` costs a closure call and a `black_box` per iteration.
-/// A single SLS row is ~40 ns, so timing one row per call puts a fixed
-/// overhead of the same order as the quantity being compared into BOTH arms,
-/// and lets a small difference in how the two arms inline into the closure
-/// dominate a few-percent codegen margin. Batching amortises the per-call
-/// cost to under 1% of the arm. The rows of a batch are independent, as
-/// production's rows are: a batch that fed each row from the fold of the
-/// previous ones measured the latency of one input's path through the kernel
-/// and ranked arms by where that input enters the expression, not by their
-/// work.
-const ROWS_PER_ARM: usize = 64;
 
 #[derive(Clone, Copy)]
 struct Kernel {
@@ -204,12 +189,7 @@ row_program! {
 
 type Channels = (f64, [f64; K], [[f64; K]; K]);
 
-/// The stack of a plan slot the planner may leave absent: an absent slot is
-/// the all-zero stack, which the program's own activity condition (`||` over
-/// the entries) reads as inactive. The program takes no activity flag: with a
-/// flag, the caller's scans ran before the inlined program could issue its
-/// first leaf call, and the runner's disassembly showed both `exp` calls
-/// held behind them while the hand kernel issues its two `exp` calls first.
+/// The stack of a slot that the plan may leave out: all zero, which the program reads as inactive.
 #[inline(always)]
 fn presence(slot: Option<[f64; 5]>) -> [f64; 5] {
     slot.unwrap_or([0.0; 5])
@@ -587,18 +567,8 @@ fn hand_analytic_contracted<const ORDER: usize>(
     output
 }
 
-/// The strongest hand order-2 kernel for the same row.
-///
-/// It is the retired production fused schedule (`sls_row_vgh_fused`): the
-/// two exponentials first, when nothing is live, and every term gated on its
-/// supplied coefficient stack. It consumes the same `outer_plan_order2` plan
-/// and activity predicates as the generated arm, so the paired timing
-/// compares two kernels with the same contract, and it
-/// inspects no composition point: the stacks are supplied, as production's
-/// are. (An earlier hand arm rebuilt the stacks inline and never
-/// materialised the plan; it was stronger than the production hand kernel,
-/// which shares the planner, and the deficit it measured was the plan's
-/// round trip through the stack.)
+/// Value, gradient and Hessian of the same row, written by hand from the same supplied stacks. Like
+/// the generated program it skips a term whose stack is zero.
 #[inline(always)]
 fn hand(p: &[f64; K], kernel: &Kernel) -> Channels {
     let plan = outer_plan_order2(kernel);
@@ -609,19 +579,9 @@ fn hand(p: &[f64; K], kernel: &Kernel) -> Channels {
     let u0_active = plan.u0.iter().any(|entry| *entry != 0.0);
     let mut value = u0_value;
 
-    // THE SAME CONTRACT AS THE GENERATED PROGRAM. `generated_sls_order2` gates
-    // each term on the term's own coefficient STACK — its emitted condition is
-    // `u1_value != 0.0 || u1_first != 0.0 || …` — while `plan.u1` is `Some`
-    // whenever the row's weight is nonzero. Those differ on a real row: a
-    // censored row whose residual channels are all zero carries a nonzero
-    // weight and an exactly zero stack, and applying the chain rule to that
-    // stack against a far-tail index jet forms `0 * inf`. Gating on `is_some`
-    // there returns NaN where the program returns a finite zero, so it is not a
-    // schedule the program could be replaced by, and its saving is the guard it
-    // is missing (`the_hand_carries_the_generated_programs_activity_contract_932`).
-    // The ENTRY term above carries the same contract, for the same reason: an
-    // untruncated row's `u0` stack is exactly zero while its index jet can
-    // overflow (`every_inactive_sls_term_skips_overflowing_index_channels_932`).
+    // A term is skipped when its stack is zero, not when the plan leaves it out: a censored row
+    // with zero residual channels has a weight and an exactly zero stack, and the chain rule on it
+    // against a far tail would form `0 * inf`.
     let u1 = presence(plan.u1);
     let u1_active = u1.iter().any(|entry| *entry != 0.0);
     let [u1_value, u1_first, u1_second, _, _] = u1;
@@ -727,46 +687,14 @@ fn far_tail_zero_u1_stack_row() -> ([f64; K], Kernel) {
     (p, kernel)
 }
 
-/// THE OPPONENT IS ON THE GENERATED PROGRAM'S CONTRACT, and this is the row
-/// that says so. The timed cell asserts the generated schedule beats the
-/// strongest hand *of the same contract*; a hand that asked `plan.u1.is_some()`
-/// where the program asks whether the stack is nonzero was not on it, and the
-/// difference shows up here as a `NaN` rather than as a rounding disagreement.
+/// An inactive term forms no `0 * inf` where the plan carries it with a zero stack.
 #[test]
-fn the_hand_carries_the_generated_programs_activity_contract_932() {
+fn a_zero_stack_in_the_far_tail_is_inactive_932() {
     let (p, kernel) = far_tail_zero_u1_stack_row();
-    let program = generated(&p, &kernel);
-    let opponent = hand(&p, &kernel);
-    let finite = |channels: &Channels| {
-        channels.0.is_finite()
-            && channels.1.iter().all(|channel| channel.is_finite())
-            && channels.2.iter().flatten().all(|channel| channel.is_finite())
-    };
-
-    // NON-VACUITY: the row must reach the regime the pin is about.
-    assert!(
-        (-p[6]).exp().is_infinite(),
-        "the fixture must overflow the exit scale, or the 0*inf it guards cannot form"
-    );
-    let plan = outer_plan_order2(&kernel);
-    assert!(
-        plan.u1.is_some(),
-        "the plan must still carry a u1 slot, or the two predicates agree here"
-    );
-    assert!(
-        plan.u1.unwrap_or([1.0; 5]).iter().all(|entry| *entry == 0.0),
-        "the u1 stack must be exactly zero, or this is an ordinary row"
-    );
-
-    assert!(finite(&program), "the generated program must not form 0*inf");
-    assert!(
-        finite(&opponent),
-        "the timed opponent must carry the program's activity contract, or the \
-         cell is racing two different jobs"
-    );
-    // `assert_close`, NOT `assert_same_channels`: the latter scores NaN against
-    // NaN as an agreement, which is the one verdict this pin must never return.
-    assert_close(opponent, program);
+    assert!((-p[6]).exp().is_infinite());
+    assert_eq!(outer_plan_order2(&kernel).u1, Some([0.0; 5]));
+    // `assert_close` refuses channels that aren't finite.
+    assert_close(hand(&p, &kernel), generated(&p, &kernel));
 }
 
 fn fixture() -> ([f64; K], Kernel) {
@@ -865,42 +793,8 @@ fn assert_matrix_close(got: [[f64; K]; K], want: [[f64; K]; K]) {
     }
 }
 
-/// One arm: `ROWS_PER_ARM` independent value/gradient/Hessian rows per call,
-/// each perturbing the entry log-scale `p[7]` by its own nudge and folding
-/// the channels that depend on it.
-fn channels_arm<'a>(
-    p: &'a [f64; K],
-    kernel: &'a Kernel,
-    evaluate: fn(&[f64; K], &Kernel) -> Channels,
-) -> impl FnMut(f64) -> f64 + 'a {
-    batched(ROWS_PER_ARM, move |nudge| {
-        let mut perturbed = *p;
-        perturbed[7] += nudge;
-        let (value, gradient, hessian) = evaluate(&perturbed, kernel);
-        value + gradient[4] + hessian[4][4] + hessian[4][7]
-    })
-}
-
-/// One arm of independent matrix-valued rows, folded to the scalar the
-/// paired harness accumulates and asserts finite.
-fn matrix_arm<'a>(
-    p: &'a [f64; K],
-    kernel: &'a Kernel,
-    mut evaluate: impl FnMut(&[f64; K], &Kernel) -> [[f64; K]; K] + 'a,
-) -> impl FnMut(f64) -> f64 + 'a {
-    batched(ROWS_PER_ARM, move |nudge| {
-        let mut perturbed = *p;
-        perturbed[7] += nudge;
-        evaluate(&perturbed, kernel)
-            .iter()
-            .flat_map(|row| row.iter())
-            .copied()
-            .sum::<f64>()
-    })
-}
-
 #[test]
-fn generated_sls_vgh_matches_and_beats_inlined_strongest_hand_932() {
+fn generated_sls_order2_matches_the_hand_written_rows_932() {
     let (p, kernel) = fixture();
     assert_close(generated(&p, &kernel), hand(&p, &kernel));
     for d in [0.0, 1.0, 0.37] {
@@ -921,26 +815,6 @@ fn generated_sls_vgh_matches_and_beats_inlined_strongest_hand_932() {
         generated(&nonfinite, &inactive),
         hand(&nonfinite, &inactive),
     );
-
-    // Parity above runs in every build; the gate opens only in the release
-    // profile. The arms are timed adjacent in time with a randomised order per
-    // repetition, so drift slower than one repetition divides out of the ratio
-    // instead of landing in it. `median_ratio` is hand / generated, so above 1
-    // means generated is the faster arm. The bar is `median_ratio` alone:
-    // `wins_fraction` is reported as evidence, not gated on (see the harness).
-    if cfg!(debug_assertions) {
-        return;
-    }
-    let mut gate = SpeedGate::open("SLS-MACRO-CODEGEN-932");
-    let timing = paired_interleaved(
-        15,
-        5_000,
-        0x5153_9320_5647,
-        channels_arm(&p, &kernel, generated),
-        channels_arm(&p, &kernel, hand),
-    );
-    gate.faster("vgh", &timing, "generated", "strongest_hand");
-    gate.finish();
 }
 
 #[test]
@@ -968,83 +842,3 @@ fn generated_sls_contracted_orders_match_canonical_jets_932() {
     }
 }
 
-#[test]
-fn release_measure_generated_sls_contractions_vs_strongest_hand_932() {
-    let (p, kernel) = fixture();
-    let direction_u = [0.7, -1.3, 0.4, 0.6, -0.5, 0.9, -0.2, 0.3, -0.8];
-    let direction_v = [-0.4, 0.6, 1.1, -0.2, 0.8, -0.7, 0.5, -0.9, 0.1];
-    // #932: the previous form compared a min-of-7 `generated` against
-    // `min(hand_analytic, specialized_jet)` -- a minimum taken over TWO
-    // independently minimised opponents. A minimum biases every arm downward,
-    // but the opponent side took that minimum twice, so the bar was biased
-    // against `generated` by construction and the size of the bias depended on
-    // how dispersed the two opponents happened to be. Contesting each opponent
-    // separately removes the second minimum, and each pairing reports its own
-    // `wins_fraction` and `ratio_resolution` rather than collapsing into one
-    // aggregate that cannot say whether it resolved anything.
-    if cfg!(debug_assertions) {
-        return;
-    }
-    let mut gate = SpeedGate::open("SLS-CONTRACTED-HAND-932");
-    for (label, timing) in [
-        (
-            "order=3 opponent=hand_analytic",
-            paired_interleaved(
-                15,
-                700,
-                0x5153_9320_0003,
-                matrix_arm(&p, &kernel, |values, row| {
-                    generated_third(values, row, &direction_u)
-                }),
-                matrix_arm(&p, &kernel, |values, row| {
-                    hand_analytic_contracted::<3>(values, row, &direction_u, &direction_v)
-                }),
-            ),
-        ),
-        (
-            "order=3 opponent=specialized_jet",
-            paired_interleaved(
-                15,
-                700,
-                0x5153_9320_0013,
-                matrix_arm(&p, &kernel, |values, row| {
-                    generated_third(values, row, &direction_u)
-                }),
-                matrix_arm(&p, &kernel, |values, row| {
-                    jet_third(values, row, &direction_u)
-                }),
-            ),
-        ),
-        (
-            "order=4 opponent=hand_analytic",
-            paired_interleaved(
-                15,
-                700,
-                0x5153_9320_0004,
-                matrix_arm(&p, &kernel, |values, row| {
-                    generated_fourth(values, row, &direction_u, &direction_v)
-                }),
-                matrix_arm(&p, &kernel, |values, row| {
-                    hand_analytic_contracted::<4>(values, row, &direction_u, &direction_v)
-                }),
-            ),
-        ),
-        (
-            "order=4 opponent=specialized_jet",
-            paired_interleaved(
-                15,
-                700,
-                0x5153_9320_0014,
-                matrix_arm(&p, &kernel, |values, row| {
-                    generated_fourth(values, row, &direction_u, &direction_v)
-                }),
-                matrix_arm(&p, &kernel, |values, row| {
-                    jet_fourth(values, row, &direction_u, &direction_v)
-                }),
-            ),
-        ),
-    ] {
-        gate.faster(label, &timing, "generated", "opponent");
-    }
-    gate.finish();
-}

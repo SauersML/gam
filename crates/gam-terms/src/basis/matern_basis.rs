@@ -218,63 +218,6 @@ pub(crate) fn build_matern_basis_seeded(
     })
 }
 
-pub(crate) fn gram_and_psi_derivatives_from_operator(
-    d: &Array2<f64>,
-    d_psi: &Array2<f64>,
-    d_psi_psi: &Array2<f64>,
-) -> (Array2<f64>, Array2<f64>, Array2<f64>) {
-    //   S = DᵀD,  S' = DᵀD' + (DᵀD')ᵀ,  S'' = P + Pᵀ with P = DᵀD'' + D'ᵀD'.
-    let first = fast_atb(d, d_psi);
-    let second = fast_atb(d, d_psi_psi) + fast_ata(d_psi);
-    (fast_ata(d), &first + &first.t(), &second + &second.t())
-}
-
-/// `∂²(S/‖S‖_F)/∂ψ_a∂ψ_b` from the raw penalty `S` and its raw derivatives.
-///
-/// With `c = ‖S‖_F`, `u = S/c`, `u_a = S_a/c`, `u_b = S_b/c` and `u_ab = S_ab/c`:
-///
-///   u_ab − ⟨u,u_a⟩·u_b − ⟨u,u_b⟩·u_a + (3⟨u,u_a⟩⟨u,u_b⟩ − ⟨u_a,u_b⟩ − ⟨u,u_ab⟩)·u.
-///
-/// Only ratios to `c` enter. The Gram of a derivative operator decays like
-/// `exp(−2κr)`, and the powers of `c` in the expanded quotient rule leave the range of
-/// `f64` long before `S` does. An exactly zero penalty has no direction to follow.
-pub(crate) fn normalize_penalty_cross_psi_derivative(
-    s: &Array2<f64>,
-    s_a: &Array2<f64>,
-    s_b: &Array2<f64>,
-    s_ab: &Array2<f64>,
-) -> Array2<f64> {
-    let c = stable_euclidean_norm(s.iter().copied());
-    if c == 0.0 {
-        return Array2::<f64>::zeros(s.raw_dim());
-    }
-    let [u, u_a, u_b, u_ab] = [s, s_a, s_b, s_ab].map(|m| m.mapv(|v| v / c));
-    let (along_a, along_b) = ((&u * &u_a).sum(), (&u * &u_b).sum());
-    let along = 3.0 * along_a * along_b - (&u_a * &u_b).sum() - (&u * &u_ab).sum();
-    u_ab - u_b * along_a - u_a * along_b + u * along
-}
-
-/// The Frobenius-normalized penalty `S/c`, its first and second ψ-derivative, and `c`.
-///
-/// The value follows [`normalize_penalty`], so an exactly zero penalty keeps scale 1. Its
-/// derivatives are zero.
-pub(crate) fn normalize_penaltywith_psi_derivatives(
-    s: &Array2<f64>,
-    s_psi: &Array2<f64>,
-    s_psi_psi: &Array2<f64>,
-) -> (Array2<f64>, Array2<f64>, Array2<f64>, f64) {
-    let (u, c) = normalize_penalty(s);
-    if u.iter().all(|&v| v == 0.0) {
-        let zero = Array2::<f64>::zeros(s.raw_dim());
-        return (u, zero.clone(), zero, c);
-    }
-    let u_psi = s_psi.mapv(|v| v / c);
-    let along = (&u * &u_psi).sum();
-    let first = u_psi - &u * along;
-    let second = normalize_penalty_cross_psi_derivative(s, s_psi, s_psi, s_psi_psi);
-    (u, first, second, c)
-}
-
 pub(crate) fn build_matern_design_psi_derivatives(
     data: ArrayView2<'_, f64>,
     centers: ArrayView2<'_, f64>,
@@ -456,6 +399,119 @@ pub fn build_matern_basis_log_kappa_aniso_derivatives(
     Ok(result)
 }
 
+/// Drop redundant Matérn centers when an over-specified `centers=K` exceeds the
+/// kernel's numerical rank on the data cloud (#755).
+///
+/// The Matérn kernel has a fixed `length_scale` (default 1.0 on standardized
+/// inputs), so packing too many centers into a tight data cloud produces
+/// overlapping, near-identical radial basis functions. The realized kernel
+/// design `K(data, centers)` then carries exactly linearly-dependent columns,
+/// which the downstream identifiability audit hard-FATALs as intra-block rank
+/// deficiency. (Duchon is scale-free and never hits this.)
+///
+/// We detect the deficiency on the *realized* kernel design block (the same
+/// matrix the audit RRQRs, before the identifiability transform) via a
+/// column-pivoted rank-revealing QR at the crate-standard rank tolerance, so
+/// the reduction fires exactly when — and only when — the audit would have
+/// FATAL'd. When `rank < K`, we keep the leading `rank` pivoted centers
+/// (restored to ascending original order so the basis layout stays
+/// deterministic) and drop the redundant remainder. Returning a full-rank
+/// center subset keeps the design, penalty, and identifiability machinery
+/// mutually consistent because they are all rebuilt from the same centers.
+pub(crate) fn matern_rank_reduce_centers(
+    data: ArrayView2<'_, f64>,
+    centers: &Array2<f64>,
+    length_scale: f64,
+    nu: MaternNu,
+    aniso_log_scales: Option<&[f64]>,
+) -> Result<Array2<f64>, BasisError> {
+    let k = centers.nrows();
+    let n = data.nrows();
+    // A 0/1-center basis can never be internally deficient.  Otherwise always
+    // inspect the realized n × K kernel block, including the low-n / K > n
+    // case: its column rank is at most n, and leaving all K centers in place
+    // simply defers the inevitable rank-deficiency to the fit audit.
+    if k <= 1 {
+        return Ok(centers.clone());
+    }
+    let mut kernel_block = Array2::<f64>::zeros((n, k));
+    let axis_scales = aniso_log_scales.map(aniso_axis_scales);
+    let centers_view = centers.view();
+    kernel_block
+        .axis_iter_mut(Axis(0))
+        .into_par_iter()
+        .enumerate()
+        .try_for_each(|(i, mut row)| {
+            for j in 0..k {
+                let r = if let Some(scales) = axis_scales.as_deref() {
+                    aniso_distance_rows_with_scales(data, i, centers_view, j, scales)
+                } else {
+                    euclidean_distance_rows(data, i, centers_view, j)
+                };
+                row[j] = matern_kernel_from_distance(r, length_scale, nu)?;
+            }
+            Ok::<(), BasisError>(())
+        })?;
+    let rrqr = rrqr_with_permutation(&kernel_block).map_err(BasisError::LinalgError)?;
+    if rrqr.rank >= k {
+        return Ok(centers.clone());
+    }
+    // Rank 0 means the realized kernel design has no numerically independent
+    // columns at all: every center collapses to the same (near-constant) radial
+    // response on this data cloud at the chosen `length_scale`, so the Matérn
+    // term carries no usable signal. Emitting a 0-center basis here would leave a
+    // degenerate term whose 0-column design desyncs against its identifiability
+    // transform and silently corrupts the fit (#1090). Fail loudly with an
+    // actionable message instead — a length_scale this large relative to the data
+    // spread (or a near-degenerate coordinate cloud) needs the user to widen the
+    // domain, shrink the length scale, or drop the term.
+    if rrqr.rank == 0 {
+        crate::bail_invalid_basis!(
+            "Matérn smooth has data-supported numerical rank 0: all {k} center(s) are \
+             numerically collinear at length_scale={length_scale} on this data cloud, so the \
+             kernel basis is degenerate (no independent columns). Reduce length_scale, spread \
+             the coordinate cloud, or drop this term (#1090/#755)."
+        );
+    }
+    let mut keep = rrqr.column_permutation[..rrqr.rank].to_vec();
+    keep.sort_unstable();
+    log::debug!(
+        "Matérn centers reduced from {k} to {} (data-supported numerical rank): \
+         requested centers exceed the kernel's rank at length_scale={length_scale}, so \
+         {} collinear basis column(s) were dropped to keep the basis full-rank (#755).",
+        rrqr.rank,
+        k - rrqr.rank,
+    );
+    let mut reduced = Array2::<f64>::zeros((keep.len(), centers.ncols()));
+    for (new_row, &old_row) in keep.iter().enumerate() {
+        reduced.row_mut(new_row).assign(&centers.row(old_row));
+    }
+    Ok(reduced)
+}
+
+/// The Matérn centers a cold forward build realizes over `data`: the selected
+/// centers reduced to the kernel's data-supported numerical rank (#755), with
+/// the rank Gram under the anisotropy contrasts the forward design resolves for
+/// `aniso_seed_mode`.
+pub(crate) fn matern_realized_centers(
+    data: ArrayView2<'_, f64>,
+    selected_centers: &Array2<f64>,
+    length_scale: f64,
+    nu: MaternNu,
+    aniso_seed_mode: AnisoSeedMode,
+    aniso_log_scales: Option<&[f64]>,
+) -> Result<Array2<f64>, BasisError> {
+    let reduce_aniso =
+        resolve_matern_forward_aniso(aniso_seed_mode, selected_centers.view(), aniso_log_scales);
+    matern_rank_reduce_centers(
+        data,
+        selected_centers,
+        length_scale,
+        nu,
+        reduce_aniso.as_deref(),
+    )
+}
+
 #[cfg(test)]
 mod matern_rough_kernel_log_kappa_alignment_tests {
     use super::*;
@@ -583,37 +639,216 @@ mod matern_rough_kernel_log_kappa_alignment_tests {
 }
 
 #[cfg(test)]
-mod penalty_normalization_tests {
+mod matern_basis_size_tests {
     use super::*;
-    use ndarray::array;
 
-    /// The normalized penalty does not depend on the scale of the raw one, so neither do
-    /// its derivatives, down to scales whose square and cube are not representable.
-    #[test]
-    fn normalized_penalty_derivatives_do_not_depend_on_the_raw_scale() {
-        let s = array![[2.0, 0.3, 0.1], [0.3, 1.5, -0.4], [0.1, -0.4, 0.7]];
-        let s_a = array![[-1.0, 0.2, 0.5], [0.2, 0.9, 0.3], [0.5, 0.3, -0.6]];
-        let s_b = array![[0.4, -0.7, 0.2], [-0.7, 0.1, 0.8], [0.2, 0.8, 1.3]];
-        let s_ab = array![[0.6, 0.1, -0.9], [0.1, -1.1, 0.2], [-0.9, 0.2, 0.5]];
-        let jets = |scale: f64| {
-            let [s, s_a, s_b, s_ab] = [&s, &s_a, &s_b, &s_ab].map(|m| m * scale);
-            let (value, first, second, _) = normalize_penaltywith_psi_derivatives(&s, &s_a, &s_ab);
-            let cross = normalize_penalty_cross_psi_derivative(&s, &s_a, &s_b, &s_ab);
-            [value, first, second, cross]
-        };
-        let unit = jets(1.0);
-        for scale in [1e-90, 1e-110, 1e-150, 1e-160, 1e-200, 1e150] {
-            for (order, (scaled, unit)) in jets(scale).iter().zip(&unit).enumerate() {
-                for (got, want) in scaled.iter().zip(unit) {
-                    assert!(
-                        (got - want).abs() <= 1e-12,
-                        "scale {scale:e}, jet {order}: {got:e} against {want:e}"
-                    );
-                }
+    /// Deterministic n×2 standardized-style cloud, matching the issue's setup
+    /// (standardized inputs, default length_scale ≈ 1.0). A low-discrepancy
+    /// additive-recurrence sequence in [0,1)² is pushed through the inverse
+    /// standard-normal CDF so the marginals are ~N(0,1): most mass sits in a
+    /// tight ±2 core where centers pack densely. No RNG seeds. This is the cloud
+    /// on which the FIXED-length-scale kernel goes numerically collinear as `k`
+    /// grows (the #1731 cap), exactly as it does on real standardized data.
+    fn standardized_2d_cloud(n: usize) -> Array2<f64> {
+        // Acklam's rational approximation to the inverse standard-normal CDF.
+        // Accurate to ~1e-9 over (0,1); plenty for generating a test cloud.
+        fn inv_norm_cdf(p: f64) -> f64 {
+            let a = [
+                -3.969_683_028_665_376e1,
+                2.209_460_984_245_205e2,
+                -2.759_285_104_469_687e2,
+                1.383_577_518_672_690e2,
+                -3.066_479_806_614_716e1,
+                2.506_628_277_459_239e0,
+            ];
+            let b = [
+                -5.447_609_879_822_406e1,
+                1.615_858_368_580_409e2,
+                -1.556_989_798_598_866e2,
+                6.680_131_188_771_972e1,
+                -1.328_068_155_288_572e1,
+            ];
+            let c = [
+                -7.784_894_002_430_293e-3,
+                -3.223_964_580_411_365e-1,
+                -2.400_758_277_161_838e0,
+                -2.549_732_539_343_734e0,
+                4.374_664_141_464_968e0,
+                2.938_163_982_698_783e0,
+            ];
+            let d = [
+                7.784_695_709_041_462e-3,
+                3.224_671_290_700_398e-1,
+                2.445_134_137_142_996e0,
+                3.754_408_661_907_416e0,
+            ];
+            let plow = 0.024_25;
+            let phigh = 1.0 - plow;
+            if p < plow {
+                let q = (-2.0 * p.ln()).sqrt();
+                (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5])
+                    / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0)
+            } else if p <= phigh {
+                let q = p - 0.5;
+                let r = q * q;
+                (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q
+                    / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0)
+            } else {
+                let q = (-2.0 * (1.0 - p).ln()).sqrt();
+                -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5])
+                    / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0)
             }
         }
-        let zero = Array2::<f64>::zeros((3, 3));
-        let (_, first, second, scale) = normalize_penaltywith_psi_derivatives(&zero, &s_a, &s_ab);
-        assert_eq!((first, second, scale), (zero.clone(), zero, 1.0));
+        let mut data = Array2::<f64>::zeros((n, 2));
+        let g1 = 0.754_877_666_246_692_8_f64;
+        let g2 = 0.569_840_290_998_021_2_f64;
+        for i in 0..n {
+            let t = (i + 1) as f64;
+            let u1 = (t * g1).fract().clamp(1e-6, 1.0 - 1e-6);
+            let u2 = (t * g2).fract().clamp(1e-6, 1.0 - 1e-6);
+            data[[i, 0]] = inv_norm_cdf(u1);
+            data[[i, 1]] = inv_norm_cdf(u2);
+        }
+        data
+    }
+
+    /// A `k`-point quasi-uniform grid of centers over the standardized core
+    /// `[-2.5, 2.5]²`. Using an explicit center grid (rather than
+    /// `FarthestPoint`, which can never select more centers than data rows) lets
+    /// us request center counts that genuinely stress the kernel's numerical
+    /// rank at a fixed length scale — the exact regime of #1731.
+    fn center_grid(k: usize) -> Array2<f64> {
+        let side = (k as f64).sqrt().ceil() as usize;
+        let mut pts = Vec::with_capacity(k);
+        let lo = -2.5_f64;
+        let hi = 2.5_f64;
+        'outer: for i in 0..side {
+            for j in 0..side {
+                if pts.len() == k {
+                    break 'outer;
+                }
+                let fx = if side <= 1 {
+                    0.5
+                } else {
+                    i as f64 / (side - 1) as f64
+                };
+                let fy = if side <= 1 {
+                    0.5
+                } else {
+                    j as f64 / (side - 1) as f64
+                };
+                pts.push([lo + fx * (hi - lo), lo + fy * (hi - lo)]);
+            }
+        }
+        let mut out = Array2::<f64>::zeros((pts.len(), 2));
+        for (r, p) in pts.iter().enumerate() {
+            out[[r, 0]] = p[0];
+            out[[r, 1]] = p[1];
+        }
+        out
+    }
+
+    /// Centers surviving `matern_rank_reduce_centers` for a dense `k`-center
+    /// grid over the data cloud `data`, evaluated at `length_scale`. This is the
+    /// realized basis width before identifiability (the column count the design
+    /// carries), so it is the quantity #1731 reports as "basis_cols".
+    fn surviving_centers(data: ArrayView2<'_, f64>, k: usize, length_scale: f64) -> usize {
+        let centers = center_grid(k);
+        matern_rank_reduce_centers(data, &centers, length_scale, MaternNu::FiveHalves, None)
+            .map(|reduced| reduced.nrows())
+            .expect("rank reduce succeeds")
+    }
+
+    /// Regression for #1731: requesting more Matérn centers must realize more
+    /// (numerically independent) basis columns.
+    ///
+    /// At a FIXED length scale the realized basis saturates in numerical rank and
+    /// then *decreases* as `k` grows (the centers pack denser than the kernel can
+    /// resolve, so `matern_rank_reduce_centers` drops them) — `k` becomes a
+    /// no-op or even anti-helpful. The density-adaptive auto length scale
+    /// (`auto_initial_length_scale_for_centers`) shrinks with the center spacing,
+    /// so a richer `k` keeps producing more independent columns.
+    ///
+    /// This test FAILS before the fix (fixed-scale cap) and PASSES after
+    /// (density-adaptive seed grows monotonically with `k`).
+    #[test]
+    fn matern_basis_grows_with_requested_k() {
+        let n = 500;
+        let data = standardized_2d_cloud(n);
+        let ks = [20usize, 40, 60, 100, 150];
+
+        // Fixed-length-scale baseline (the bug): a scale several times the
+        // standardized data extent — the over-smoothed regime #1731 describes. At
+        // this fixed scale the realized basis SATURATES in numerical rank and
+        // then DECREASES as k grows (k becomes a no-op / anti-helpful).
+        let fixed_ls = 40.0;
+        let fixed: Vec<usize> = ks
+            .iter()
+            .map(|&k| surviving_centers(data.view(), k, fixed_ls))
+            .collect();
+
+        // Sanity: the fixed scale really does exhibit the bug on this cloud —
+        // the realized basis caps well below the requested k (so a test that
+        // relied on the fixed scale would FAIL the "grows with k" contract
+        // below). This is the pre-fix behavior the density-adaptive seed fixes.
+        let fixed_last_dbg = *fixed.last().unwrap();
+        assert!(
+            fixed_last_dbg < *ks.last().unwrap(),
+            "expected the FIXED length scale to cap the basis below k (the #1731 bug); \
+             got fixed={fixed:?} for ks={ks:?}"
+        );
+
+        // Density-adaptive auto length scale: this is the fix. It is derived from
+        // the center grid's own range/density, exactly as `matern(.., k=K)` now
+        // seeds the kernel through the planner's auto-init.
+        let adaptive: Vec<usize> = ks
+            .iter()
+            .map(|&k| {
+                let centers = center_grid(k);
+                let ls = crate::smooth::auto_initial_length_scale_for_centers(
+                    centers.view(),
+                    &[0, 1],
+                    k,
+                );
+                surviving_centers(data.view(), k, ls)
+            })
+            .collect();
+
+        eprintln!(
+            "MATERN_BASIS_COLS ks={ks:?} FIXED_LS={fixed_ls} fixed={fixed:?} adaptive={adaptive:?}"
+        );
+
+        // The discriminating contract: the adaptive basis grows monotonically.
+        for w in adaptive.windows(2) {
+            assert!(
+                w[1] >= w[0],
+                "adaptive Matérn basis must not shrink as k grows: {ks:?} -> {adaptive:?}"
+            );
+        }
+
+        // Each adaptive width must reach ≥ 0.9·min(k, n_limit): up to the data
+        // cloud's own support the density-adaptive seed realizes nearly the full
+        // requested center count instead of the fixed-scale cap.
+        for (&k, &c) in ks.iter().zip(adaptive.iter()) {
+            let ceiling = k.min(n);
+            let target = (ceiling as f64 * 0.9).floor() as usize;
+            assert!(
+                c >= target,
+                "adaptive Matérn basis for k={k} realized only {c} centers, expected ≥ {target} \
+                 (adaptive={adaptive:?} for ks={ks:?})"
+            );
+        }
+
+        // The fix must strictly beat the fixed-scale cap in the over-specified
+        // band. At k=150 the fixed scale has saturated/decreased well below k,
+        // while the adaptive scale keeps (nearly) all requested centers.
+        let k_last = *ks.last().unwrap();
+        let fixed_last = *fixed.last().unwrap();
+        let adaptive_last = *adaptive.last().unwrap();
+        assert!(
+            adaptive_last > fixed_last,
+            "density-adaptive seed must realize MORE centers than the fixed-scale cap at \
+             k={k_last}: fixed={fixed_last} adaptive={adaptive_last}"
+        );
     }
 }

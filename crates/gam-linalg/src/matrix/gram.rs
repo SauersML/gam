@@ -27,6 +27,18 @@ const SPARSE_PRODUCT_CHUNK_ROWS: usize = 512;
 /// Rows of `Xv` one task computes from a sparse design.
 const SPARSE_MATVEC_CHUNK_ROWS: usize = 16_384;
 
+/// The ascending columns and the values stored in one row.
+pub(super) fn sparse_row(x: &SparseRowMat<usize, f64>, row: usize) -> (&[usize], &[f64]) {
+    let entries = x.symbolic().row_ptr()[row]..x.symbolic().row_ptr()[row + 1];
+    (&x.symbolic().col_idx()[entries.clone()], &x.val()[entries])
+}
+
+/// The ascending rows and the values stored in one column.
+pub(super) fn sparse_column(x: &SparseColMat<usize, f64>, column: usize) -> (&[usize], &[f64]) {
+    let entries = x.symbolic().col_range(column);
+    (&x.symbolic().row_idx()[entries.clone()], &x.val()[entries])
+}
+
 /// Validate a row-weight diagonal before any output buffer is allocated or
 /// mutated.  The linear weighted operators in this module are defined for all
 /// finite signed weights; `NaN` and infinities have no linear-operator meaning
@@ -160,7 +172,6 @@ pub(super) fn subtract_sparse_product(
     x: &SparseRowMat<usize, f64>,
     b: ArrayView2<'_, f64>,
 ) {
-    let (row_ptr, col_idx, vals) = (x.symbolic().row_ptr(), x.symbolic().col_idx(), x.val());
     target
         .axis_chunks_iter_mut(Axis(0), SPARSE_PRODUCT_CHUNK_ROWS)
         .into_par_iter()
@@ -168,8 +179,9 @@ pub(super) fn subtract_sparse_product(
         .for_each(|(chunk, mut rows)| {
             for (within, mut row) in rows.rows_mut().into_iter().enumerate() {
                 let i = chunk * SPARSE_PRODUCT_CHUNK_ROWS + within;
-                for entry in row_ptr[i]..row_ptr[i + 1] {
-                    row.scaled_add(-vals[entry], &b.row(col_idx[entry]));
+                let (columns, values) = sparse_row(x, i);
+                for (&column, &value) in columns.iter().zip(values) {
+                    row.scaled_add(-value, &b.row(column));
                 }
             }
         });
@@ -185,12 +197,11 @@ fn sum_sparse_rows(
     add_row: impl Fn(&mut [f64], usize, &[usize], &[f64]) + Sync,
 ) -> Vec<f64> {
     let n = x.nrows();
-    let (row_ptr, col_idx, vals) = (x.symbolic().row_ptr(), x.symbolic().col_idx(), x.val());
     let sum_rows = |rows: Range<usize>| {
         let mut acc = vec![0.0_f64; cells];
         for i in rows {
-            let entries = row_ptr[i]..row_ptr[i + 1];
-            add_row(&mut acc, i, &col_idx[entries.clone()], &vals[entries]);
+            let (columns, values) = sparse_row(x, i);
+            add_row(&mut acc, i, columns, values);
         }
         acc
     };
@@ -219,16 +230,14 @@ fn sparse_pass_is_parallel(x: &SparseColMat<usize, f64>) -> bool {
 
 /// `X·v`. Each task reads its rows out of every column, so no row-major copy of
 /// the design is needed.
-pub(super) fn sparse_matvec(x: &SparseColMat<usize, f64>, v: &Array1<f64>) -> Array1<f64> {
-    let (col_ptr, row_idx, vals) = (x.symbolic().col_ptr(), x.symbolic().row_idx(), x.val());
+pub(super) fn sparse_matvec(x: &SparseColMat<usize, f64>, v: ArrayView1<'_, f64>) -> Array1<f64> {
     let mut out = vec![0.0_f64; x.nrows()];
     let fill = |start: usize, part: &mut [f64]| {
         for col in 0..x.ncols() {
-            let first = col_ptr[col];
-            let rows = &row_idx[first..col_ptr[col + 1]];
+            let (rows, values) = sparse_column(x, col);
             let lo = rows.partition_point(|&row| row < start);
             let hi = rows.partition_point(|&row| row < start + part.len());
-            for (&row, &value) in rows[lo..hi].iter().zip(&vals[first + lo..first + hi]) {
+            for (&row, &value) in rows[lo..hi].iter().zip(&values[lo..hi]) {
                 part[row - start] += value * v[col];
             }
         }
@@ -236,7 +245,7 @@ pub(super) fn sparse_matvec(x: &SparseColMat<usize, f64>, v: &Array1<f64>) -> Ar
     // Every task searches every column for its rows, which pays only while it
     // finds several entries there.
     let searches = x.nrows().div_ceil(SPARSE_MATVEC_CHUNK_ROWS) * x.ncols();
-    if sparse_pass_is_parallel(x) && vals.len() >= 8 * searches {
+    if sparse_pass_is_parallel(x) && x.val().len() >= 8 * searches {
         out.par_chunks_mut(SPARSE_MATVEC_CHUNK_ROWS)
             .enumerate()
             .for_each(|(chunk, part)| fill(chunk * SPARSE_MATVEC_CHUNK_ROWS, part));
@@ -251,12 +260,10 @@ pub(super) fn sparse_transpose_matvec(
     x: &SparseColMat<usize, f64>,
     r: impl Fn(usize) -> f64 + Sync,
 ) -> Array1<f64> {
-    let (col_ptr, row_idx, vals) = (x.symbolic().col_ptr(), x.symbolic().row_idx(), x.val());
     let column = |col: usize| {
-        let entries = col_ptr[col]..col_ptr[col + 1];
-        row_idx[entries.clone()]
-            .iter()
-            .zip(&vals[entries])
+        let (rows, values) = sparse_column(x, col);
+        rows.iter()
+            .zip(values)
             .fold(0.0_f64, |sum, (&row, &value)| sum + value * r(row))
     };
     let out: Vec<f64> = if sparse_pass_is_parallel(x) {
@@ -283,8 +290,8 @@ pub(super) fn filled_sparse_gram(
     if n > 0 && 4 * (x.val().len() / n) < p {
         return None;
     }
-    Some(match x.try_to_dense_governed("sparse design Gram") {
-        Ok(dense) => fast_xt_diag_x_with_parallelism(&**dense, weights, pool_parallelism()),
+    Some(match x.try_to_dense_arc("sparse design Gram") {
+        Ok(dense) => fast_xt_diag_x_with_parallelism(dense.as_ref(), weights, pool_parallelism()),
         Err(_) => streamed_sparse_gram(x, weights),
     })
 }
@@ -292,7 +299,6 @@ pub(super) fn filled_sparse_gram(
 /// `Xᵀ·diag(w)·X` with one chunk of dense rows in memory at a time.
 pub(super) fn streamed_sparse_gram(x: &SparseColMat<usize, f64>, weights: &Array1<f64>) -> Array2<f64> {
     let (n, p) = (x.nrows(), x.ncols());
-    let (col_ptr, row_idx, vals) = (x.symbolic().col_ptr(), x.symbolic().row_idx(), x.val());
     let chunk_rows = dense_materialization_chunk_rows(n, p);
     let mut out = Array2::<f64>::zeros((p, p));
     let mut chunk = Array2::<f64>::zeros((chunk_rows, p));
@@ -300,10 +306,9 @@ pub(super) fn streamed_sparse_gram(x: &SparseColMat<usize, f64>, weights: &Array
         let end = (start + chunk_rows).min(n);
         chunk.fill(0.0);
         for col in 0..p {
-            let entries = col_ptr[col]..col_ptr[col + 1];
-            let rows = &row_idx[entries.clone()];
+            let (rows, values) = sparse_column(x, col);
             let within = rows.partition_point(|&row| row < start)..rows.partition_point(|&row| row < end);
-            for (&row, &value) in rows[within.clone()].iter().zip(&vals[entries][within]) {
+            for (&row, &value) in rows[within.clone()].iter().zip(&values[within]) {
                 chunk[[row - start, col]] += value;
             }
         }

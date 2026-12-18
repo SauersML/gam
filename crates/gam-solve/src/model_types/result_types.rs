@@ -1281,11 +1281,9 @@ pub enum CovarianceDeclined {
     ///
     /// Same contract as the variant above and for the same reason: the naive
     /// covariance treats the generated regressor `zeta` as known, so it omits
-    /// the first-stage uncertainty and is too narrow. The two shapes that reach
-    /// this are a score-warp / link-deviation block (the latent score enters the
-    /// row a second time through a basis evaluated at it, so the rigid mixed
-    /// derivative is not the row's) and `K > 1` (the shared-slope kernel sees
-    /// only `z_sum`, so a per-coordinate sensitivity is not separable).
+    /// the first-stage uncertainty and is too narrow. What reaches this is `K > 1`
+    /// (the shared-slope kernel sees only `z_sum`, so a per-coordinate sensitivity
+    /// is not separable) and a law of the scores without a derivative in them.
     ///
     /// Point estimation is unaffected and IS published.
     SurvivalMarginalSlopeGeneratedRegressorSensitivityUnavailable {
