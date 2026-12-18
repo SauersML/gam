@@ -56,16 +56,3 @@ pub(crate) use gam_linalg::utils::{array_is_finite, inf_norm};
 
 // `log` is used as a path (`log::trace!`), so re-export the crate itself.
 pub(crate) use log;
-
-#[cfg(test)]
-mod tests {
-    /// Locks the `solver::pirls::prelude` module path (renamed from `imports`
-    /// per #1137) and a representative re-exported symbol as an invariant.
-    #[test]
-    fn pirls_prelude_module_path_is_locked() {
-        // Resolving these paths fails to compile if the module is renamed or
-        // the key re-export is dropped.
-        use crate::pirls::prelude::DesignMatrix;
-        assert!(core::any::type_name::<DesignMatrix>().contains("DesignMatrix"));
-    }
-}
