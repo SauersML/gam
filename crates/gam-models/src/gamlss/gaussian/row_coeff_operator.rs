@@ -3,9 +3,10 @@
 // so `use super::*;` makes the sibling-concern symbols this module references
 // resolve through the parent namespace.
 use super::*;
-use gam_linalg::faer_ndarray::fast_joint_hessian_2x2;
+use gam_linalg::faer_ndarray::{fast_atb, fast_joint_hessian_2x2, fast_xt_diag_x};
 use gam_linalg::matrix::LinearOperator;
 use ndarray::{CowArray, Ix2};
+use smallvec::SmallVec;
 use std::ops::Range;
 
 /// The most rows that a product with a matrix of coefficients holds at once.
@@ -217,8 +218,9 @@ impl RowCoeffOperator {
     ///
     /// The channels that read the same coefficients form a block. A pair of blocks takes one
     /// product for each channel of the smaller one, against the sum of the other's weighted
-    /// designs, over so few rows at a time that they stay in cache. The result does not depend
-    /// on the number of threads.
+    /// designs, over so few rows at a time that they stay in cache. A channel that its block
+    /// pairs only with itself takes half of one, for its product is symmetric. The result does
+    /// not depend on the number of threads.
     fn full_channels_to_dense(&self, full: &[bool]) -> Array2<f64> {
         let mut blocks: Vec<(Range<usize>, Vec<usize>)> = Vec::new();
         for (c, channel) in self.channels.iter().enumerate().filter(|&(c, _)| full[c]) {
@@ -265,29 +267,33 @@ impl RowCoeffOperator {
         for (at, (left_range, lefts)) in blocks.iter().enumerate() {
             for (to, (right_range, rights)) in blocks.iter().enumerate().skip(at) {
                 for (place, &a) in lefts.iter().enumerate() {
-                    let mut weighted = Array2::<f64>::zeros((rows.len(), right_range.len()));
-                    let mut used = false;
-                    for (other, &b) in rights.iter().enumerate() {
-                        if at == to && other < place {
-                            continue;
+                    let first = if at == to { place } else { 0 };
+                    let partners = rights.iter().enumerate().skip(first).filter_map(|(other, &b)| {
+                        let weights = coefficients[a * self.channels.len() + b]?;
+                        Some((other, b, weights.slice(s![rows.clone()])))
+                    });
+                    let partners: SmallVec<[_; 4]> = partners.collect();
+                    let product = match partners.as_slice() {
+                        [] => continue,
+                        [(_, b, weights)] if *b == a => {
+                            fast_xt_diag_x(&designs[at][place], &weights.mapv(|weight| 0.5 * weight))
                         }
-                        let Some(weights) = coefficients[a * self.channels.len() + b] else {
-                            continue;
-                        };
-                        let share = if a == b { 0.5 } else { 1.0 };
-                        let lines = weighted.rows_mut().into_iter().zip(designs[to][other].rows());
-                        for ((mut line, design), &weight) in
-                            lines.zip(weights.slice(s![rows.clone()]))
-                        {
-                            line.scaled_add(share * weight, &design);
+                        partners => {
+                            let mut weighted =
+                                Array2::<f64>::zeros((rows.len(), right_range.len()));
+                            for (other, b, weights) in partners {
+                                let share = if *b == a { 0.5 } else { 1.0 };
+                                let lines = weighted.rows_mut().into_iter();
+                                let lines = lines.zip(designs[to][*other].rows()).zip(weights);
+                                for ((mut line, design), &weight) in lines {
+                                    line.scaled_add(share * weight, &design);
+                                }
+                            }
+                            fast_atb(&designs[at][place], &weighted)
                         }
-                        used = true;
-                    }
-                    if used {
-                        let mut block =
-                            half.slice_mut(s![left_range.clone(), right_range.clone()]);
-                        block += &gam_linalg::faer_ndarray::fast_atb(&designs[at][place], &weighted);
-                    }
+                    };
+                    let mut block = half.slice_mut(s![left_range.clone(), right_range.clone()]);
+                    block += &product;
                 }
             }
         }
@@ -409,7 +415,7 @@ impl gam_problem::HyperOperator for RowCoeffOperator {
             }
             for ((ch, design), weighted) in self.channels.iter().zip(&designs).zip(&weighted) {
                 let mut block = out.slice_mut(s![ch.range.clone(), ..]);
-                block += &gam_linalg::faer_ndarray::fast_atb(design, weighted);
+                block += &fast_atb(design, weighted);
             }
         }
         out
