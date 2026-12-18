@@ -9,9 +9,10 @@ pub fn build_matern_basis(
     build_matern_basis_seeded(data, spec, AnisoSeedMode::AutoSeedFromGeometry, true)
 }
 
-/// `k(|A(x − c)|)` for one data row and one center, `A = diag(e^{η_a})` when
-/// contrasts `η` are given.
+/// `value` at `|A(x − c)|` for one data row and one center, `A = diag(e^{η_a})` when contrasts `η`
+/// are given.
 fn matern_row_kernel(
+    value: MaternValue,
     length_scale: f64,
     nu: MaternNu,
     aniso_log_scales: Option<&[f64]>,
@@ -24,8 +25,7 @@ fn matern_row_kernel(
             ),
             None => stable_euclidean_norm(x.iter().zip(center).map(|(x, c)| x - c)),
         };
-        matern_kernel_from_distance(r, length_scale, nu)
-            .expect("validated Matérn inputs should not fail")
+        value(r, length_scale, nu).expect("validated Matérn inputs should not fail")
     }
 }
 
@@ -132,7 +132,8 @@ pub(crate) fn build_matern_basis_seeded(
             crate::bail_invalid_basis!("aniso_log_scales must contain finite values");
         }
     }
-    let kernel = matern_row_kernel(length_scale, spec.nu, aniso.as_deref());
+    let (value, _) = matern_value(z_opt.as_ref().map(|z| z.view()));
+    let kernel = matern_row_kernel(value, length_scale, spec.nu, aniso.as_deref());
     let operator = ChunkedKernelDesignOperator::new(
         Arc::new(data.to_owned()),
         Arc::new(centers.clone()),
