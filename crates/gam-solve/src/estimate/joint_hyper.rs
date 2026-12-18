@@ -237,7 +237,6 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
             p,
             Arc::clone(&config),
             Some(active_nullspace_dims.clone()),
-            None,
             conditioning.transform_linear_constraints_to_internal(
                 opts.fit.linear_constraints.clone(),
             ),
@@ -366,7 +365,6 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
             Arc::new(canonical),
             p,
             active_nullspace_dims,
-            None,
             constraints,
         )?;
         self.reml_state.setwarm_start_original_beta(warm_start_beta);
@@ -442,16 +440,15 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
     /// builders, which multiply implicit storage in place, and densifying them
     /// cost one `n × p` materialization per ψ pair on every evaluation,
     /// gradient-only ones included (#2735). A first derivative keeps its storage
-    /// only when dense copies of the directions would not fit the resource
-    /// policy; below that, dense rows are the cheaper product.
+    /// only when dense copies of the directions would not fit the memory
+    /// budget; below that, dense rows are the cheaper product.
     fn condition_hyper_dirs(&self, hyper_dirs: &mut [DirectionalHyperParam]) {
         let keep_implicit_first = hyper_dirs.iter().find_map(|dir| {
             dir.implicit_axis_count_hint().map(|axes| {
-                gam_terms::basis::should_use_implicit_operators_with_policy(
+                gam_terms::basis::should_use_implicit_operators(
                     dir.x_tau_original.nrows(),
                     dir.x_tau_original.ncols(),
                     axes,
-                    &gam_runtime::resource::ResourcePolicy::default_library(),
                 )
             })
         }) == Some(true);

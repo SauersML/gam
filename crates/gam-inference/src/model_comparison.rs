@@ -14,7 +14,7 @@ use gam_problem::types::{
 use gam_solve::estimate::{EstimationError, UnifiedFitResult};
 use gam_solve::inference::information_criteria::{CorrectedEdf, information_criteria};
 use gam_solve::pirls::evaluate_full_log_likelihood_from_eta;
-use gam_solve::psis::{WeightTailShape, pareto_smooth_weights};
+use gam_solve::psis::{WeightTailShape, weight_tail};
 use ndarray::ArrayView1;
 
 /// How well a fit predicts the rows left out of it.
@@ -103,10 +103,10 @@ fn alo_elpd(
     // A common factor does not change the shape of the tail.
     let largest = log_ratios.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let ratios: Vec<f64> = log_ratios.iter().map(|ratio| (ratio - largest).exp()).collect();
-    let tail = pareto_smooth_weights(&ratios);
+    let tail = weight_tail(&ratios);
     let n_k_bad = match &tail {
         Some(tail) if matches!(tail.shape, WeightTailShape::Pareto(k_hat) if k_hat > 0.7) => {
-            tail.tail_count
+            tail.count
         }
         _ => 0,
     };

@@ -1,19 +1,13 @@
-"""A Matern smooth beside a group: the search for its length goes on while its steps still earn something.
+"""A Matern smooth beside a group: the search for its length goes on while its steps earn something.
 
 On these two tables the last steps of the search were kept short and each lowered the criterion by
 less than its own rounding there. Two of them in a row were taken for a standstill, and the fit was
 refused although the full step promised more.
 """
 
-from __future__ import annotations
-
-import importlib
-from typing import Any
-
-pytest: Any = importlib.import_module("pytest")
-np = pytest.importorskip("numpy")
-pd = pytest.importorskip("pandas")
-pytest.importorskip("gamfit._rust")
+import numpy as np
+import pandas as pd
+import pytest
 
 import gamfit
 

@@ -434,7 +434,7 @@ mod tests {
                     "input",
                 ),
                 (
-                    FitFailure::from(EstimationError::InvalidSpecification("bad".to_string())),
+                    FitFailure::from(EstimationError::BasisError(gam::basis::BasisError::DegenerateKnots)),
                     py.get_type::<FormulaError>(),
                     "input",
                 ),

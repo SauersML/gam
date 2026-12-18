@@ -692,9 +692,6 @@ pub enum EstimationError {
         lower: f64,
         upper: f64,
     },
-
-    #[error("Invalid specification: {0}")]
-    InvalidSpecification(String),
 }
 
 /// The open interval `(lower, upper)` of a link's linear predictor as an inequality. An endpoint
@@ -858,8 +855,7 @@ impl EstimationError {
             | Self::PirlsRowGeometryUnrepresentable { .. }
             | Self::ExactTweedieSeriesWorkLimit { .. }
             | Self::DenseMaterializationRefused { .. }
-            | Self::LogStrengthDomainViolation { .. }
-            | Self::InvalidSpecification { .. } => false,
+            | Self::LogStrengthDomainViolation { .. } => false,
         }
     }
 
@@ -994,8 +990,7 @@ impl EstimationError {
             | Self::InvalidInput(_)
             | Self::ProfiledResidualUnresolved { .. }
             // The size of the caller's data.
-            | Self::DenseMaterializationRefused { .. }
-            | Self::InvalidSpecification(_) => FailureCategory::Input,
+            | Self::DenseMaterializationRefused { .. } => FailureCategory::Input,
             Self::LinearSystemSolveFailed(_)
             | Self::EigendecompositionFailed(_)
             | Self::InnerSolveUnresolvedAtRho { .. }
@@ -1019,9 +1014,7 @@ impl EstimationError {
     pub fn error_category(&self) -> crate::ErrorCategory {
         let decisive = self.innermost_estimation_error();
         match decisive {
-            Self::InvalidSpecification(_) | Self::InvalidStabilization(_) | Self::BasisError(_) => {
-                crate::ErrorCategory::Formula
-            }
+            Self::InvalidStabilization(_) | Self::BasisError(_) => crate::ErrorCategory::Formula,
             Self::CustomFamily(err) => err.error_category(),
             _ => decisive.failure_category().error_category(),
         }
@@ -1118,7 +1111,6 @@ impl EstimationError {
             Self::LogStrengthDomainViolation { .. } => {
                 "EstimationError::LogStrengthDomainViolation"
             }
-            Self::InvalidSpecification(_) => "EstimationError::InvalidSpecification",
         }
     }
 }
@@ -1145,13 +1137,11 @@ mod advice_policy_tests {
         let advice = conditioning.advice().expect("conditioning advice");
         assert!(advice.contains("collinear"), "{advice}");
 
-        let basis = EstimationError::BasisError(BasisError::duchon_smoothness_insufficient(
-            "hybrid diagonal",
-            0,
-            3,
-            1,
-            0.5,
-        ));
+        let basis = EstimationError::BasisError(BasisError::DuchonSmoothnessInsufficient {
+            dimension: 3,
+            nullspace_order: 1,
+            power: 0.5,
+        });
         let advice = basis.advice().expect("basis advice");
         assert!(advice.contains("power"), "{advice}");
 

@@ -116,7 +116,6 @@ impl Coins {
             config,
             Some(free),
             None,
-            None,
         )
         .expect("the criterion of a logistic fit");
         state.set_rho_prior(fit.rho_prior);

@@ -660,7 +660,6 @@ impl<'a> RemlState<'a> {
         p: usize,
         config: &'a RemlConfig,
         nullspace_dims: Option<Vec<usize>>,
-        coefficient_lower_bounds: Option<Array1<f64>>,
         linear_constraints: Option<crate::pirls::LinearInequalityConstraints>,
     ) -> Result<Self, EstimationError>
     where
@@ -675,7 +674,6 @@ impl<'a> RemlState<'a> {
             p,
             Arc::new(config.clone()),
             nullspace_dims,
-            coefficient_lower_bounds,
             linear_constraints,
         )
     }
@@ -689,7 +687,6 @@ impl<'a> RemlState<'a> {
         p: usize,
         config: Arc<RemlConfig>,
         nullspace_dims: Option<Vec<usize>>,
-        coefficient_lower_bounds: Option<Array1<f64>>,
         linear_constraints: Option<crate::pirls::LinearInequalityConstraints>,
     ) -> Result<Self, EstimationError>
     where
@@ -735,7 +732,6 @@ impl<'a> RemlState<'a> {
             runtime_mixture_link_state,
             runtime_beta_logistic_state,
             nullspace_dims,
-            coefficient_lower_bounds,
             linear_constraints,
             rho_prior: RhoPrior::Flat,
             cache_manager: EvalCacheManager::new(pirls_cache_budget),
@@ -803,7 +799,6 @@ impl<'a> RemlState<'a> {
         canonical_penalties: Arc<Vec<gam_terms::construction::CanonicalPenalty>>,
         p: usize,
         nullspace_dims: Vec<usize>,
-        coefficient_lower_bounds: Option<Array1<f64>>,
         linear_constraints: Option<crate::pirls::LinearInequalityConstraints>,
     ) -> Result<(), EstimationError>
     where
@@ -830,7 +825,6 @@ impl<'a> RemlState<'a> {
         self.p = p;
         self.nullspace_dims = nullspace_dims;
         self.block_corrections = Default::default();
-        self.coefficient_lower_bounds = coefficient_lower_bounds;
         self.linear_constraints = linear_constraints;
         // The Gaussian-fixed cache is keyed to (X, y, w, offset); replacing the
         // design invalidates it. The new surface will repopulate it on demand.
@@ -1017,9 +1011,7 @@ impl<'a> RemlState<'a> {
     ///
     /// The model's declaration of inequality rows decides it, active or not, at profiled or fixed
     /// dispersion: a term switched on when a row activates would trade one jump for another.
-    /// Coefficient lower bounds are such rows. P-IRLS merges them into the one transformed system
-    /// (`merge_linear_constraints`), so both declarations are read, the pair `select_reml_geometry`
-    /// reads.
+    /// A bound on a coefficient is such a row.
     ///
     /// Firth bias reduction is no exception. Its inner objective is `E = −ℓ + ½βᵀS_λβ − Φ`, and
     /// both things the term reads belong to it: `PirlsResult::penalized_gradient_transformed` is
@@ -1028,19 +1020,8 @@ impl<'a> RemlState<'a> {
     /// ([`Self::prepare_dense_eval_bundlewithkey`]). Only the inner-KKT envelope kernel is not the
     /// Firth objective's, so `inner_kkt_residual_original_basis` declines there (gam#1821), as it
     /// does at a constrained mode.
-    ///
     pub(crate) fn fit_prices_constrained_laplace(&self) -> bool {
-        let declares_rows = self
-            .linear_constraints
-            .as_ref()
-            .is_some_and(|lin| lin.a.nrows() > 0);
-        // A bound is a row only where it is finite, which is the same test the transformed
-        // system is built under.
-        let declares_bounds = self
-            .coefficient_lower_bounds
-            .as_ref()
-            .is_some_and(|bounds| bounds.iter().any(|bound| bound.is_finite()));
-        declares_rows || declares_bounds
+        self.linear_constraints.as_ref().is_some_and(|lin| lin.a.nrows() > 0)
     }
 
     /// [`Self::fit_prices_constrained_laplace`] at one inner mode, which additionally carries the
@@ -1595,7 +1576,6 @@ impl<'a> RemlState<'a> {
         family_ok
             && link_ok
             && !self.config.firth_bias_reduction
-            && self.coefficient_lower_bounds.is_none()
             && self.linear_constraints.is_none()
     }
 
@@ -1823,7 +1803,7 @@ impl<'a> RemlState<'a> {
     ) -> Result<Option<EvalShared>, EstimationError> {
         // Routing excludes constraints before choosing this backend. Refuse
         // misuse here too: its Hessian contains no constraint curvature.
-        if self.linear_constraints.is_some() || self.coefficient_lower_bounds.is_some() {
+        if self.linear_constraints.is_some() {
             crate::bail_invalid_estim!("sparse exact geometry does not support coefficient constraints");
         }
         let (pirls_result, rows) = self.execute_pirls_if_needed(rho, rows)?;
@@ -2054,7 +2034,6 @@ impl<'a> RemlState<'a> {
                 canonical_penalties: &self.canonical_penalties,
                 reparam_invariant: Some(&self.reparam_invariant),
                 p: self.p,
-                coefficient_lower_bounds: self.coefficient_lower_bounds.as_ref(),
                 linear_constraints_original: self.linear_constraints.as_ref(),
             };
             let pirls_start = std::time::Instant::now();
@@ -2237,7 +2216,6 @@ mod stateless_pirls_tests {
                 canonical_penalties: &self.canonical_penalties,
                 reparam_invariant: Some(&self.reparam_invariant),
                 p: self.p,
-                coefficient_lower_bounds: self.coefficient_lower_bounds.as_ref(),
                 linear_constraints_original: self.linear_constraints.as_ref(),
             };
 

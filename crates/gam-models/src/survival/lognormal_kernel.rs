@@ -10,8 +10,7 @@
 
 use crate::model_types::EstimationError;
 use crate::quadrature::{
-    LogSurvivalJet, LogSurvivalSignedValue, QuadratureContext, log_survival_jet,
-    lognormal_laplace_unit_log_term_shared,
+    LogSurvivalJet, LogSurvivalSignedValue, QuadratureContext, log_survival, log_survival_jet,
 };
 use gam_runtime::resource::{MemoryGovernor, MemoryReservation};
 use serde::{Deserialize, Serialize};
@@ -460,8 +459,7 @@ impl LogLognormalKernelBundle<'_> {
             if m == 0.0 {
                 return prefix;
             }
-            let (log_laplace, _) =
-                lognormal_laplace_unit_log_term_shared(self.quadctx, shifted_mu, sigma);
+            let log_laplace = log_survival(self.quadctx, shifted_mu, sigma);
             if log_laplace.is_finite() {
                 prefix + log_laplace
             } else {
@@ -641,14 +639,9 @@ impl<'a> RowKernels<'a> {
     }
 }
 
-// `LatentCLogLogJet5` + `latent_cloglog_jet5` / `latent_cloglog_inverse_link_jet`
-// moved DOWN to `crate::quadrature` (#1135), co-located with their analytic
-// backend, so the `solver` link layer names them without importing up into
-// `families::survival`. Re-exported here so the in-family callers (e.g.
-// `family_runtime`) keep resolving.
-pub use crate::quadrature::{
-    LatentCLogLogJet5, latent_cloglog_inverse_link_jet, latent_cloglog_jet5,
-};
+// The derivatives of the latent complementary log-log link stand beside their analytic
+// backend, where the links of a fit read them too.
+pub use crate::quadrature::{LatentCLogLogJet5, latent_cloglog_jet5};
 
 // ─── Latent survival sufficient statistics ───────────────────────────────────
 

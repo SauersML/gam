@@ -156,7 +156,6 @@ mod smoothing_correction_scale_tests {
                 &cfg,
                 Some(vec![1]),
                 None,
-                None,
             )
             .expect("build RemlState");
 

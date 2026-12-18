@@ -51,11 +51,12 @@ pub(crate) struct BasisCacheContext {
 }
 
 impl BasisCacheContext {
-    pub(crate) fn with_policy(policy: &gam_runtime::resource::ResourcePolicy) -> Self {
+    /// Copies of the data are kept up to `owned_data_bytes`.
+    fn new(owned_data_bytes: usize) -> Self {
         Self {
             constraint_nullspace: ConstraintNullspaceCache::default(),
             owned_data: gam_runtime::resource::ByteLruCache::with_max_entries(
-                policy.max_owned_data_cache_bytes,
+                owned_data_bytes,
                 gam_runtime::resource::OWNED_DATA_CACHE_MAX_ENTRIES,
             ),
         }
@@ -64,46 +65,38 @@ impl BasisCacheContext {
 
 impl Default for BasisCacheContext {
     fn default() -> Self {
-        Self::with_policy(&gam_runtime::resource::ResourcePolicy::default_library())
+        let memory = gam_runtime::resource::MemoryGovernor::global();
+        Self::new(memory.single_materialization_cap_bytes())
     }
 }
 
 /// The caches that the bases of one run share. They live as long as the caller keeps this, and
 /// there is no global state.
 ///
-/// The copies of the data are limited in bytes by the [`gam_runtime::resource::ResourcePolicy`]
-/// given to [`BasisWorkspace::with_policy`]. A single one can have gigabytes.
+/// The copies of the data are limited in bytes, since a single one can have gigabytes.
 #[derive(Debug)]
 pub struct BasisWorkspace {
     pub(crate) cache: BasisCacheContext,
-    pub(crate) policy: gam_runtime::resource::ResourcePolicy,
+    /// The most bytes a design may take as a matrix. A larger one is streamed.
+    pub(crate) dense_limit: usize,
 }
 
 impl BasisWorkspace {
+    /// Under the memory budget of the process.
     pub fn new() -> Self {
-        Self::default()
+        let memory = gam_runtime::resource::MemoryGovernor::global();
+        Self::with_dense_limit(memory.single_materialization_cap_bytes())
     }
 
-    pub fn with_policy(policy: gam_runtime::resource::ResourcePolicy) -> Self {
-        Self {
-            cache: BasisCacheContext::with_policy(&policy),
-            policy,
-        }
-    }
-
-    pub fn default_library() -> Self {
-        Self::with_policy(gam_runtime::resource::ResourcePolicy::default_library())
-    }
-
-    /// The policy this workspace was made with.
-    pub fn policy(&self) -> &gam_runtime::resource::ResourcePolicy {
-        &self.policy
+    /// A workspace that streams every design of more than `bytes`.
+    pub fn with_dense_limit(bytes: usize) -> Self {
+        Self { cache: BasisCacheContext::new(bytes), dense_limit: bytes }
     }
 }
 
 impl Default for BasisWorkspace {
     fn default() -> Self {
-        Self::default_library()
+        Self::new()
     }
 }
 
@@ -346,8 +339,7 @@ pub fn auto_streaming_chunk_size_for_dense(n_rows: usize, n_basis_cols: usize) -
     if n_rows == 0 || n_basis_cols == 0 {
         return None;
     }
-    let ceiling = gam_runtime::resource::ResourcePolicy::default_library()
-        .max_single_materialization_bytes;
+    let ceiling = gam_runtime::resource::MemoryGovernor::global().single_materialization_cap_bytes();
     (dense_design_bytes(n_rows, n_basis_cols) > ceiling)
         .then(|| gam_runtime::resource::byte_balanced_row_chunk(n_basis_cols, n_rows))
 }

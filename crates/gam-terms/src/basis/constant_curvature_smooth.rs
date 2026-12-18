@@ -410,8 +410,7 @@ pub(crate) fn constant_curvature_chart_radius2(
         | CenterStrategy::DuchonSpectral { .. }
         | CenterStrategy::EqualMass { .. }
         | CenterStrategy::EqualMassCovarRepresentative { .. }
-        | CenterStrategy::FarthestPoint { .. }
-        | CenterStrategy::KMeans { .. } => 0.0,
+        | CenterStrategy::FarthestPoint { .. } => 0.0,
     };
     f64::max(farthest_row, farthest_center)
 }

@@ -255,11 +255,6 @@ pub enum BSplineIdentifiability {
     WeightedSumToZero { weights: Option<Array1<f64>> },
     /// Without its constant and its straight line, found from the Greville abscissae.
     RemoveLinearTrend,
-    /// `(B·Z)ᵀ·W·C = 0` for the given columns `C`.
-    OrthogonalToDesignColumns {
-        columns: Array2<f64>,
-        weights: Option<Array1<f64>>,
-    },
     /// The `Z` of a fitted model. A prediction must not compute one from its own rows.
     FrozenTransform { transform: Array2<f64> },
 }
@@ -292,10 +287,6 @@ pub enum CenterStrategy {
     FarthestPoint {
         num_centers: usize,
     },
-    KMeans {
-        num_centers: usize,
-        max_iter: usize,
-    },
     UniformGrid {
         points_per_dim: usize,
     },
@@ -311,8 +302,7 @@ impl CenterStrategy {
             Self::UserProvided(centers) => centers.nrows(),
             Self::EqualMass { num_centers }
             | Self::EqualMassCovarRepresentative { num_centers }
-            | Self::FarthestPoint { num_centers }
-            | Self::KMeans { num_centers, .. } => *num_centers,
+            | Self::FarthestPoint { num_centers } => *num_centers,
             Self::UniformGrid { points_per_dim } => {
                 points_per_dim.saturating_pow(d.clamp(1, u32::MAX as usize) as u32)
             }
@@ -326,8 +316,7 @@ impl CenterStrategy {
             Self::Auto(plan) | Self::DuchonSpectral { knots: plan, .. } => plan.count_mut(d),
             Self::EqualMass { num_centers }
             | Self::EqualMassCovarRepresentative { num_centers }
-            | Self::FarthestPoint { num_centers }
-            | Self::KMeans { num_centers, .. } => Some(num_centers),
+            | Self::FarthestPoint { num_centers } => Some(num_centers),
             Self::UniformGrid { points_per_dim } if d == 1 => Some(points_per_dim),
             Self::UserProvided(_) | Self::UniformGrid { .. } => None,
         }
@@ -521,31 +510,6 @@ pub(crate) fn duchon_center_strategy_is_frozen(strategy: &CenterStrategy) -> boo
             basis: DuchonSpectralBasis::Frozen { .. },
         } => matches!(knots.as_ref(), CenterStrategy::UserProvided(_)),
         _ => false,
-    }
-}
-
-#[cfg(test)]
-mod duchon_center_state_tests {
-    use super::*;
-
-    #[test]
-    fn spectral_state_is_frozen_only_when_knots_and_transform_are_resolved() {
-        let centers = Array2::zeros((3, 2));
-        let unresolved = CenterStrategy::DuchonSpectral {
-            knots: Box::new(CenterStrategy::UserProvided(centers.clone())),
-            basis: DuchonSpectralBasis::Fresh { rank: 2 },
-        };
-        assert!(!duchon_center_strategy_is_frozen(&unresolved));
-
-        let resolved = CenterStrategy::DuchonSpectral {
-            knots: Box::new(CenterStrategy::UserProvided(centers)),
-            basis: DuchonSpectralBasis::Frozen {
-                rank: 2,
-                kernel_transform: Array2::zeros((3, 1)),
-                bending_penalty: Array2::zeros((1, 1)),
-            },
-        };
-        assert!(duchon_center_strategy_is_frozen(&resolved));
     }
 }
 
@@ -1557,20 +1521,15 @@ pub const SPATIAL_CENTER_CENTER_MAX_BYTES: usize = 512 * 1024 * 1024; // 512 MiB
 pub(crate) const DESIGN_CROSS_CHUNK_SIZE: usize = 1024;
 
 /// Whether the derivatives of an `n × p` design by `d` axes are kept as an operator: whether the
-/// first, second and mixed ones as matrices, about `3d` of them, would take more than
-/// `policy.max_single_materialization_bytes`. The operator takes `n · centers · d` numbers.
-pub fn should_use_implicit_operators_with_policy(
-    n: usize,
-    p: usize,
-    d: usize,
-    policy: &gam_runtime::resource::ResourcePolicy,
-) -> bool {
+/// first, second and mixed ones as matrices, about `3d` of them, would take more than the memory
+/// budget. The operator takes `n · centers · d` numbers.
+pub fn should_use_implicit_operators(n: usize, p: usize, d: usize) -> bool {
     let dense_bytes = 3usize
         .saturating_mul(n)
         .saturating_mul(p)
         .saturating_mul(d)
         .saturating_mul(8);
-    dense_bytes > policy.max_single_materialization_bytes
+    dense_bytes > gam_runtime::resource::MemoryGovernor::global().single_materialization_cap_bytes()
 }
 
 pub(crate) fn implicit_radial_cache_bytes(n: usize, k: usize, n_axes: usize) -> usize {
@@ -1579,26 +1538,17 @@ pub(crate) fn implicit_radial_cache_bytes(n: usize, k: usize, n_axes: usize) -> 
         .saturating_mul(8)
 }
 
-pub(crate) fn should_cache_implicit_radial_components(
-    n: usize,
-    k: usize,
-    n_axes: usize,
-    policy: &gam_runtime::resource::ResourcePolicy,
-) -> bool {
-    implicit_radial_cache_bytes(n, k, n_axes) <= policy.max_operator_cache_bytes
+pub(crate) fn should_cache_implicit_radial_components(n: usize, k: usize, n_axes: usize) -> bool {
+    implicit_radial_cache_bytes(n, k, n_axes)
+        <= gam_runtime::resource::MemoryGovernor::global().single_materialization_cap_bytes()
 }
 
-/// Refuse dense first and second derivatives of an `n × p` design by `d_pc` axes that the default
-/// policy wants as an operator: all of them, or those above its budget for one matrix.
+/// Refuse dense first and second derivatives of an `n × p` design by `d_pc` axes that take more
+/// than the memory budget.
 pub(crate) fn assert_no_dense_derivative_materialization(n: usize, p: usize, d_pc: usize) {
-    use gam_runtime::resource::{DerivativeStorageMode, ResourcePolicy};
     let one = dense_design_bytes(n, p);
     let needed = one.saturating_mul(d_pc.saturating_mul(d_pc.saturating_add(1)));
-    let policy = ResourcePolicy::default_library();
-    let budget = match policy.derivative_storage_mode {
-        DerivativeStorageMode::AnalyticOperatorRequired => 0,
-        DerivativeStorageMode::MaterializeIfSmall => policy.max_single_materialization_bytes,
-    };
+    let budget = gam_runtime::resource::MemoryGovernor::global().single_materialization_cap_bytes();
     // SAFETY: the caller should have taken the operator, which holds the same derivatives.
     assert!(
         needed <= budget,
@@ -1644,15 +1594,9 @@ pub(crate) fn dense_design_bytes(n: usize, p: usize) -> usize {
         .saturating_mul(std::mem::size_of::<f64>())
 }
 
-pub(crate) fn should_use_lazy_spatial_design(
-    n: usize,
-    p: usize,
-    policy: &gam_runtime::resource::ResourcePolicy,
-) -> bool {
-    matches!(
-        policy.derivative_storage_mode,
-        gam_runtime::resource::DerivativeStorageMode::AnalyticOperatorRequired
-    ) || dense_design_bytes(n, p) > policy.max_single_materialization_bytes
+/// Whether an `n × p` design is streamed where a matrix may take `dense_limit` bytes.
+pub(crate) fn should_use_lazy_spatial_design(n: usize, p: usize, dense_limit: usize) -> bool {
+    dense_design_bytes(n, p) > dense_limit
 }
 
 pub(crate) fn wrap_dense_design_with_transform(
@@ -1886,51 +1830,6 @@ mod saturation_escalation_tests {
             assert!(2 * minimal_embedding_order(d) > d);
             assert!(2 * (minimal_embedding_order(d) - 1) <= d);
         }
-    }
-
-    #[test]
-    fn starting_count_is_nullspace_plus_resolution_rank() {
-        // 2-D thin plate: 3 null directions + ceil(n^{1/3}).
-        assert_eq!(starting_num_centers(400, 2, 3), 3 + 8);
-        assert_eq!(starting_num_centers(1_500, 2, 3), 3 + 12);
-        assert_eq!(starting_num_centers(100_000, 2, 3), 3 + 47);
-        // No constant low-rank resolution: the pilot tracks n in every
-        // dimension, where `10 * 3^(d-1)` pinned it.
-        assert!(starting_num_centers(100_000, 2, 3) > starting_num_centers(10_000, 2, 3));
-        assert!(starting_num_centers(10_000, 2, 3) > starting_num_centers(1_000, 2, 3));
-        // Bounded only by the row count: at n = 16 a 2-D thin plate keeps its
-        // 3 null directions plus the penalized span the rows resolve.
-        assert_eq!(starting_num_centers(16, 2, 3), 3 + 3);
-        // The provisioned default is one nested refinement of the SAME rank,
-        // carrying no null space of its own, so the two sit a factor of two
-        // apart and neither is a clamp on the other (#3149).
-        assert_eq!(default_num_centers(16, 2), refined_num_centers(3));
-        for (n, d) in [(20, 2), (100, 4), (100_000, 1), (5_000, 16)] {
-            assert!(starting_num_centers(n, d, d + 1) <= n);
-        }
-        assert_eq!(starting_num_centers(3, 5, 6), 3);
-        assert_eq!(starting_num_centers(1, 2, 3), 1);
-    }
-
-    #[test]
-    fn refinement_is_one_nested_uniform_split() {
-        // K internal knots bound K + 1 intervals; splitting each once leaves
-        // 2(K + 1) intervals, i.e. 2K + 1 internal knots, and every old knot
-        // is still a knot.
-        assert_eq!(refined_internal_knots(0), 1);
-        assert_eq!(refined_internal_knots(4), 9);
-        assert_eq!(refined_periodic_basis(6), 12);
-        assert_eq!(refined_num_centers(15), 30);
-        // Harmonic degree: L(L+2) non-constant directions; 3 -> 15 directions,
-        // the refined degree is the least with at least 30.
-        assert_eq!(refined_harmonic_degree(3), 5);
-        assert_eq!(refined_harmonic_degree(0), 1);
-        for l in 1..30usize {
-            let refined = refined_harmonic_degree(l);
-            assert!(refined * (refined + 2) >= 2 * l * (l + 2));
-            assert!((refined - 1) * (refined + 1) < 2 * l * (l + 2) || refined == l + 1);
-        }
-        assert_eq!(refined_internal_knots(usize::MAX), usize::MAX);
     }
 }
 

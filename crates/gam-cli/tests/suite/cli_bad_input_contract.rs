@@ -183,15 +183,22 @@ fn every_way_to_predict_keeps_the_data_refusal_category_and_remedy() {
     }
 }
 
-/// The tables of `gam fit-events` have their own reader, with the same categories.
+/// The tables of `gam fit-events` have their own reader, with the same categories: a cell that
+/// can't be read and a history that can't be are the data's fault, a wrong formula is the call's.
 #[test]
-fn an_event_table_that_cannot_be_read_is_a_data_refusal() {
+fn an_event_table_that_cannot_be_used_is_a_data_refusal() {
     let scratch = Scratch::new();
-    scratch.write("subjects.csv", "id,entry,exit\na,0,4\nb,0,soon\n");
     scratch.write("events.csv", "id,time,mark\na,1,visit\n");
     let tables = ["fit-events", "--subjects", "subjects.csv", "--events", "events.csv"];
-    let error = scratch.refusal(&[&tables[..], &["--formula", "1"]].concat(), Data);
+    let fit = |formula: &'static str| [&tables[..], &["--formula", formula]].concat();
+    scratch.write("subjects.csv", "id,entry,exit\na,0,4\nb,0,soon\n");
+    let error = scratch.refusal(&fit("1"), Data);
     assert!(error.contains("subjects.csv: exit \"soon\" is not a number"), "{error}");
+    scratch.write("subjects.csv", "id,entry,exit\na,0,0.5\nb,0,4\n");
+    let error = scratch.refusal(&fit("1"), Data);
+    assert!(error.contains("has an event at 1, after its exit 0.5"), "{error}");
+    scratch.write("subjects.csv", "id,entry,exit\na,0,4\nb,0,4\n");
+    scratch.refusal(&fit("s(time"), Formula);
 }
 
 #[test]

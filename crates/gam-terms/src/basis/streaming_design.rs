@@ -327,7 +327,7 @@ impl BandedRowsDesign {
     }
 
     /// `Xᵀ·columns`.
-    pub(crate) fn cross(&self, columns: ArrayView2<'_, f64>) -> Array2<f64> {
+    fn cross(&self, columns: ArrayView2<'_, f64>) -> Array2<f64> {
         let raw = self.accumulate(
             (self.rows.ncols(), columns.ncols()),
             |index, first, row, total| {
@@ -344,14 +344,14 @@ impl BandedRowsDesign {
         }
     }
 
-    /// `Xᵀ·diag(weights)·X`, with unit weights when none are given.
-    pub(crate) fn gram(&self, weights: Option<ArrayView1<'_, f64>>) -> Array2<f64> {
+    /// `Xᵀ·diag(weights)·X`.
+    fn gram(&self, weights: ArrayView1<'_, f64>) -> Array2<f64> {
         // Entry `(c, o)` collects the products of function `c` with the one `o`
         // columns after it.
         let bands = self.accumulate(
             (self.rows.ncols(), self.rows.support()),
             |index, first, row, total| {
-                let weight = weights.map_or(1.0, |weights| weights[index]);
+                let weight = weights[index];
                 for (offset, &value) in row.iter().enumerate() {
                     let mut band = total.row_mut(self.rows.column(first, offset));
                     for (entry, &later) in band.iter_mut().zip(&row[offset..]) {
@@ -459,7 +459,7 @@ impl LinearOperator for BandedRowsDesign {
         }
         gam_linalg::matrix::FiniteSignedWeightsView::try_from_array(weights)
             .map_err(|reason| format!("BandedRowsDesign diag_xtw_x: {reason}"))?;
-        Ok(self.gram(Some(weights.view())))
+        Ok(self.gram(weights.view()))
     }
 }
 
@@ -494,7 +494,7 @@ mod banded_rows_design_tests {
     /// rotated against its in-memory design.
     #[test]
     fn operator_products_are_those_of_the_dense_design() {
-        let knots = internal::generate_full_knot_vector((0.0, 1.0), 3, 3).unwrap();
+        let knots = generate_full_knot_vector((0.0, 1.0), 3, 3).unwrap();
         let bases: [Arc<dyn BandedRows>; 2] = [
             Arc::new(BsplineRows::new(knots.view(), 3, 0).unwrap().into_owned()),
             Arc::new(PeriodicBsplineRows::new(0.1, 0.8, 3, 4, 0).unwrap()),

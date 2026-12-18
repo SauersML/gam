@@ -43,7 +43,6 @@ fn standardize_resolved_centers(
         CenterStrategy::EqualMass { .. }
         | CenterStrategy::EqualMassCovarRepresentative { .. }
         | CenterStrategy::FarthestPoint { .. }
-        | CenterStrategy::KMeans { .. }
         | CenterStrategy::UniformGrid { .. } => {}
     }
 }

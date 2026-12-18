@@ -33,8 +33,7 @@ fn marginal_and_slope_on_one_basis_resolve_by_priority_292() {
         ];
         let audit = audit_identifiability(&specs).expect("audit");
         assert_eq!(audit.fatal, fatal, "{}", audit.summary);
-        let total: usize = audit.blocks.iter().map(|block| block.effective_dim).sum();
-        assert_eq!(total, kept, "{}", audit.summary);
+        assert_eq!(audit.rank, kept, "{}", audit.summary);
         if !fatal {
             for dropped in &audit.dropped_columns {
                 assert_eq!(dropped.block, "slope_surface", "{}", audit.summary);

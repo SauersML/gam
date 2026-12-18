@@ -11,7 +11,7 @@
 //! mismatch: got 11x11, expected 10x10". Every location-scale family now takes its
 //! designs from the specs it is handed, and no family residualizes its log-σ design: the
 //! binomial likelihood identifies a log-σ column the threshold spans whenever the
-//! threshold varies (`location_scale_log_sigma_design`), and the residualization had
+//! threshold varies (`location_scale_blocks`), and the residualization had
 //! erased that scale effect.
 //!
 //! The pins fit gamfit's reproduction (issue #3015) with the shared noise column, and

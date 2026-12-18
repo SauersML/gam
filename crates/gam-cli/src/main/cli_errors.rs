@@ -99,13 +99,7 @@ impl From<gam_problem::saved_model::SavedModelError> for CliError {
 
 impl From<EventHistoryError> for CliError {
     fn from(error: EventHistoryError) -> Self {
-        let category = match error {
-            EventHistoryError::InvalidInput { .. } => ErrorCategory::Formula,
-            EventHistoryError::NumericalFailure { .. }
-            | EventHistoryError::ReferenceStep { .. }
-            | EventHistoryError::Fit { .. } => ErrorCategory::Convergence,
-        };
-        Self::new(error.to_string(), category)
+        Self::new(error.to_string(), error.error_category())
     }
 }
 

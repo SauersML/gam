@@ -4,16 +4,14 @@ use crate::faer_ndarray::{fast_ab, fast_xt_diag_y};
 use super::dense_design::DenseDesignMatrix;
 use super::design::DesignMatrix;
 use super::gram::certify_signed_weights;
-use super::materialize::{
-    dense_materialization_chunk_rows, merge_operator_materialization_policies,
-};
+use super::materialize::dense_materialization_chunk_rows;
 use super::operator::{
     DenseDesignOperator, LinearOperator, OPERATOR_ROW_CHUNK_SIZE, certified_quadratic_form_diag,
 };
 use super::random_effect::RandomEffectOperator;
 use super::sparse_design::SparseDesignMatrix;
 use super::sparse_factor::SparseFactor;
-use gam_runtime::resource::{MaterializationPolicy, MatrixMaterializationError};
+use gam_runtime::resource::MatrixMaterializationError;
 use ndarray::{Array1, Array2, ArrayView2, ArrayViewMut2, Axis, CowArray, Ix2, s};
 use rayon::iter::{IndexedParallelIterator, ParallelIterator};
 use rayon::slice::ParallelSliceMut;
@@ -52,13 +50,6 @@ impl DesignBlock {
     fn as_dense_ref(&self) -> Option<&Array2<f64>> {
         match self {
             Self::Dense(design) => design.as_dense_ref(),
-            Self::Sparse(_) | Self::RandomEffect(_) | Self::Intercept(_) => None,
-        }
-    }
-
-    fn materialization_policy(&self) -> Option<MaterializationPolicy> {
-        match self {
-            Self::Dense(design) => design.materialization_policy(),
             Self::Sparse(_) | Self::RandomEffect(_) | Self::Intercept(_) => None,
         }
     }
@@ -377,12 +368,6 @@ impl DenseDesignOperator for BlockDesignOperator {
             DesignBlock::Intercept(n) => Some(SparseFactor::ones(*n)),
         });
         Some(SparseFactor::beside(parts.collect::<Option<Vec<_>>>()?))
-    }
-
-    fn materialization_policy(&self) -> Option<MaterializationPolicy> {
-        self.blocks.iter().fold(None, |policy, block| {
-            merge_operator_materialization_policies(policy, block.materialization_policy())
-        })
     }
 
     fn quadratic_form_diag(&self, middle: &Array2<f64>) -> Result<Array1<f64>, String> {

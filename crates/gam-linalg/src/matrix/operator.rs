@@ -6,7 +6,7 @@ use super::materialize::{dense_materialization_chunk_rows, dense_operator_to_den
 use super::sparse_factor::SparseFactor;
 use faer::Accum;
 use faer::linalg::matmul::matmul;
-use gam_runtime::resource::{MaterializationPolicy, MatrixMaterializationError};
+use gam_runtime::resource::MatrixMaterializationError;
 use ndarray::{Array1, Array2, ArrayView2, ArrayViewMut2};
 use std::ops::Range;
 
@@ -212,14 +212,6 @@ pub trait DenseDesignOperator: LinearOperator + Send + Sync {
 
     /// Borrow dense storage when this operator already owns it.
     fn as_dense_ref(&self) -> Option<&Array2<f64>> {
-        None
-    }
-
-    /// Materialization contract captured when this operator-backed design was
-    /// selected. Composite operators propagate the strictest contract of their
-    /// inputs so a later caller using a more permissive default cannot reverse
-    /// an upstream streamed-storage decision.
-    fn materialization_policy(&self) -> Option<MaterializationPolicy> {
         None
     }
 

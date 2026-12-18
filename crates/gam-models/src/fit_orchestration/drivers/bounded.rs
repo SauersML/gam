@@ -143,120 +143,94 @@ fn on_both_sides(
     out
 }
 
-/// One bounded coefficient for posterior sampling: its place among the coefficients and its bounds
-/// on their scale.
-#[derive(Debug, Clone, Copy)]
-pub struct BoundedSampleColumn {
-    pub col_idx: usize,
-    pub min: f64,
-    pub max: f64,
+/// The coordinates a fit with `bounded()` coefficients states its posterior in: along the tangent
+/// of each interval map at the posterior mode, in the unit of the coefficient. The tangent touches
+/// the interval at the reported mean, and it is a linear function of the logit. There the
+/// posterior is close to normal, or to a normal cut off at constraints of other coefficients. A
+/// coefficient without an interval is its own coordinate.
+pub struct BoundedTangent(Vec<TangentColumn>);
+
+struct TangentColumn {
+    term: BoundedLinearTermMeta,
+    /// The reported coefficient and its logit.
+    mean: f64,
+    logit: f64,
+    /// `dβ/dθ` at the mode.
+    slope: f64,
 }
 
-/// Posterior draws for a model with `bounded()` coefficients, one row per draw.
-///
-/// The approximation is normal in the logits `θ`, as in the fit. A normal draw of `β` itself could
-/// leave the bounds, and would lose the skew they cause. So this draws
-/// `θ ~ N(θ̂, sqrt_cov_scale²·H_θ⁻¹)` and maps every draw to `β`. The caller has the mode and the
-/// penalized Hessian in `β`, and with `J = diag(dβ/dθ)` that is `H_θ = J·H_β·J`. Coefficients
-/// without bounds have `J = 1` and are drawn along, with their correlations.
-///
-/// `user_hessian` has unit dispersion. `sqrt_cov_scale²` is the scale of the reported covariance:
-/// `σ̂²` for a profiled Gaussian, 1 where the working weights already hold the dispersion (#1514).
-pub fn sample_bounded_latent_posterior_internal(
-    beta_user: &Array1<f64>,
-    user_hessian: &Array2<f64>,
-    bounded_columns: &[BoundedSampleColumn],
-    n_draws: usize,
-    sqrt_cov_scale: f64,
-    base_seed: u64,
-) -> Result<Array2<f64>, EstimationError> {
-    use gam_linalg::faer_ndarray::FaerCholesky as _;
-    use rand::SeedableRng as _;
-    let p = beta_user.len();
-    if user_hessian.dim() != (p, p) {
-        crate::bail_invalid_estim!(
-            "bounded posterior sampling: {p} coefficients with a Hessian of {}x{}",
-            user_hessian.nrows(),
-            user_hessian.ncols()
-        );
+impl TangentColumn {
+    fn logit_at(&self, coordinate: f64) -> f64 {
+        self.logit + (coordinate - self.mean) / self.slope
     }
-    if beta_user.iter().chain(user_hessian).any(|value| !value.is_finite()) {
-        crate::bail_invalid_estim!("bounded posterior sampling requires a finite mode and Hessian");
-    }
-    if !(sqrt_cov_scale.is_finite() && sqrt_cov_scale >= 0.0) {
-        crate::bail_invalid_estim!(
-            "bounded posterior sampling covariance scale must be finite and non-negative, got {sqrt_cov_scale}"
-        );
-    }
-
-    let mut theta_mode = beta_user.clone();
-    let mut slopes = Array1::<f64>::ones(p);
-    for &BoundedSampleColumn { col_idx, min, max } in bounded_columns {
-        let Some(&beta) = beta_user.get(col_idx) else {
-            crate::bail_invalid_estim!(
-                "bounded posterior sampling: bounded column {col_idx} of {p} coefficients"
-            );
-        };
-        let theta = bounded_user_to_latent(beta, min, max);
-        let [_, slope, ..] = bounded_map(theta, min, max);
-        if !((max - min).is_finite() && min < beta && beta < max && theta.is_finite() && slope > 0.0) {
-            crate::bail_invalid_estim!(
-                "bounded posterior sampling: the coefficient {beta} of column {col_idx} has no \
-                 logit between the bounds ({min}, {max})"
-            );
-        }
-        theta_mode[col_idx] = theta;
-        slopes[col_idx] = slope;
-    }
-    let h_latent = on_both_sides(user_hessian, &slopes, |value, slope| value * slope);
-    let lower = h_latent
-        .cholesky(faer::Side::Lower)
-        .map_err(|error| {
-            EstimationError::InvalidInput(format!(
-                "bounded posterior sampling: Cholesky of the latent penalized Hessian failed: {error:?}"
-            ))
-        })?
-        .lower_triangular();
-
-    let mut draws = Array2::<f64>::zeros((n_draws, p));
-    let mut rng = rand::rngs::StdRng::seed_from_u64(base_seed);
-    for mut draw in draws.rows_mut() {
-        for value in draw.iter_mut() {
-            *value = standard_normal_draw(&mut rng);
-        }
-        // `Lᵀδ = ε`, from the last row up. The covariance of `δ` is `(LLᵀ)⁻¹ = H_θ⁻¹`.
-        for i in (0..p).rev() {
-            let mut rest = draw[i];
-            for j in (i + 1)..p {
-                rest -= lower[[j, i]] * draw[j];
-            }
-            draw[i] = rest / lower[[i, i]];
-        }
-        if draw.iter().any(|value| !value.is_finite()) {
-            crate::bail_invalid_estim!("bounded posterior sampling: a draw is not representable");
-        }
-        for (value, mode) in draw.iter_mut().zip(&theta_mode) {
-            *value = mode + sqrt_cov_scale * *value;
-        }
-        for column in bounded_columns {
-            draw[column.col_idx] = bounded_map(draw[column.col_idx], column.min, column.max)[0];
-        }
-    }
-    Ok(draws)
 }
 
-/// A standard normal number, by Box and Muller.
-#[inline]
-fn standard_normal_draw<R: rand::Rng + ?Sized>(rng: &mut R) -> f64 {
-    use rand::RngExt as _;
-    let u1 = loop {
-        let candidate = rng.random::<f64>();
-        if candidate > 0.0 {
-            break candidate;
+impl BoundedTangent {
+    /// For the bounded terms of `spec`, whose linear columns begin at column `first`.
+    pub fn new(
+        spec: &TermCollectionSpec,
+        first: usize,
+        mode: &Array1<f64>,
+        mean: &Array1<f64>,
+    ) -> Result<Self, String> {
+        let columns = spec.linear_terms.iter().zip(first..).filter_map(|(term, column)| {
+            let LinearCoefficientGeometry::Bounded { min, max, prior } = &term.coefficient_geometry
+            else {
+                return None;
+            };
+            let [min, max, mode, mean] = [*min, *max, mode[column], mean[column]];
+            let logit = bounded_user_to_latent(mean, min, max);
+            let [_, slope, ..] = bounded_map(bounded_user_to_latent(mode, min, max), min, max);
+            Some(if logit.is_finite() && slope.is_finite() && slope > 0.0 {
+                let term = BoundedLinearTermMeta::new(column, min, max, prior.clone());
+                Ok(TangentColumn { term, mean, logit, slope })
+            } else {
+                Err(format!(
+                    "the coefficient {mean} of column {column} has no logit between the bounds \
+                     ({min}, {max})"
+                ))
+            })
+        });
+        Ok(Self(columns.collect::<Result<_, _>>()?))
+    }
+
+    /// The columns of the bounded coefficients.
+    pub fn columns(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.iter().map(|column| column.term.col_idx)
+    }
+
+    /// Replaces `coordinates` by the coefficients there, and returns the slope of each.
+    pub fn to_coefficients(&self, mut coordinates: ndarray::ArrayViewMut1<'_, f64>) -> Array1<f64> {
+        let mut slopes = Array1::ones(coordinates.len());
+        for column in &self.0 {
+            let BoundedLinearTermMeta { col_idx, min, max, .. } = column.term;
+            let [value, slope, ..] = bounded_map(column.logit_at(coordinates[col_idx]), min, max);
+            coordinates[col_idx] = value;
+            slopes[col_idx] = slope / column.slope;
         }
-    };
-    let u2 = rng.random::<f64>();
-    (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+        slopes
+    }
+
+    /// The log prior of the bounded coefficients at `coordinates`, with its slopes added to
+    /// `gradient`. The default prior is the ridge `½·ridges[column]·t²` on the fitted coordinate
+    /// `t`. `None` where a prior cannot be represented.
+    pub fn log_prior(
+        &self,
+        coordinates: &Array1<f64>,
+        ridges: &Array1<f64>,
+        gradient: &mut Array1<f64>,
+    ) -> Option<f64> {
+        let mut sum = 0.0;
+        for column in &self.0 {
+            let index = column.term.col_idx;
+            let logit = column.logit_at(coordinates[index]);
+            let [value, slope, ..] = bounded_log_prior(logit, &column.term.prior).ok()?;
+            let from_center = logit - column.term.latent_center;
+            sum += value - 0.5 * ridges[index] * from_center.powi(2);
+            gradient[index] += (slope - ridges[index] * from_center) / column.slope;
+        }
+        Some(sum)
+    }
 }
 
 /// `logit` where the interval map is injective in binary64, and the end of that range beyond it.
@@ -877,9 +851,11 @@ impl gam_problem::ExactNewtonJointPsiWorkspace for AlongDispersion {
 /// to rounding, so that there is no dispersion to choose.
 ///
 /// The model at its priors' centres, with the best intercept, pays for no prior and no penalty. So
-/// whatever `φ` is, the chosen coefficients leave at most the residual `rss` of that model. The
-/// criterion is stationary near `φ = RSS/(n − edf)`, which is at most `rss/(n − p)`. The lower
-/// bound is the rounding of the response, where the fit is exact.
+/// whatever `φ` is, the chosen coefficients leave at most the residual `rss` of that model. Its
+/// `free` coefficients are zero, or the nearest point to zero that the constraints allow, where a
+/// ridge charges no less for any other allowed one. The criterion is stationary near
+/// `φ = RSS/(n − edf)`, which is at most `rss/(n − p)`. The lower bound is the rounding of the
+/// response, where the fit is exact.
 ///
 /// No coefficients, bounded or not, leave less than the least squares on all columns do. So a
 /// search ends at no smaller dispersion than that residual over `n`, and with the upper bound this
@@ -892,8 +868,9 @@ fn bounded_log_dispersion_domain(
     design: &Array2<f64>,
     intercept: std::ops::Range<usize>,
     terms: &[BoundedLinearTermMeta],
+    free: &Array1<f64>,
 ) -> Result<Option<gam_problem::custom_family::OuterParameterDomain>, String> {
-    let mut residual = &y - &offset;
+    let mut residual = &y - &offset - &design.dot(free);
     for term in terms {
         let centre = match bounded_prior_shapes(&term.prior)? {
             Some((a, b)) => (a / b).ln(),
@@ -1084,11 +1061,6 @@ fn fit_bounded_term_collection_with_design(
             family.response.name()
         );
     }
-    if design.linear_constraints.is_some() {
-        crate::bail_invalid_estim!(
-            "bounded() terms are not yet compatible with explicit linear constraints"
-        );
-    }
 
     // The intercept takes up the means of the centred columns. Without one, a bounded column of
     // ones would be taken for it, and its bounds hold for its own coefficient only.
@@ -1120,6 +1092,12 @@ fn fit_bounded_term_collection_with_design(
         bounded_terms.push(BoundedLinearTermMeta::new(column, min * scale, max * scale, prior));
     }
     let fit_design = conditioning.transform_matrix_columnswith_a(&design.design.to_dense_arc());
+    let constraints = design.linear_constraints.as_ref().map(|rows| {
+        gam_solve::pirls::LinearInequalityConstraints {
+            a: conditioning.transform_matrix_columnswith_a(&rows.a),
+            b: rows.b.clone(),
+        }
+    });
     // The only penalty on one of the conditioned columns is the ridge of a bounded coefficient,
     // which acts on its logit. So no penalty changes with the columns.
     let penalties = &design.penalties;
@@ -1159,7 +1137,13 @@ fn fit_bounded_term_collection_with_design(
     // units of y.
     let intercept = design.intercept_range.clone();
     let log_dispersion = if profiled {
-        bounded_log_dispersion_domain(y, weights, offset, &fit_design, intercept, &bounded_terms)
+        let zeros = Array1::zeros(p);
+        let free = match &constraints {
+            Some(rows) => gam_solve::active_set::nearest_feasible_point(&zeros, rows)?,
+            None => zeros,
+        };
+        let terms = &bounded_terms;
+        bounded_log_dispersion_domain(y, weights, offset, &fit_design, intercept, terms, &free)
             .map_err(EstimationError::InvalidInput)?
     } else {
         None
@@ -1187,6 +1171,7 @@ fn fit_bounded_term_collection_with_design(
         initial_log_lambdas,
         initial_beta: Some(Array1::zeros(p)),
         jacobian_callback: Some(Arc::new(family.clone())),
+        linear_constraints: constraints,
         ..ParameterBlockSpec::defaults()
     };
     let fit_options = BlockwiseFitOptions {
@@ -1235,29 +1220,74 @@ fn fit_bounded_term_collection_with_design(
         },
     )?;
 
+    // Constraints cut the posterior off. The fit then reports its mean, and its curvature is that
+    // at the mode. A response without noise has no dispersion, and its posterior is the mode alone.
+    let law = fit.geometry.as_ref().and_then(|geometry| geometry.constrained_posterior.clone());
+    let mut law = match law {
+        Some(law) if profiled && family.log_dispersion.is_none() => {
+            let (rows, center) = (law.constraints, law.mode.clone());
+            Some(ConstrainedPosteriorGeometry::with_moments(rows, law.mode, center, None))
+        }
+        law => law,
+    };
+    let mean = match &law {
+        Some(law) => law.posterior_mean().map_err(EstimationError::InvalidInput)?,
+        None => fit.block_states[0].beta.clone(),
+    };
+    let mode = law.as_ref().map_or(&mean, |law| &law.mode);
+    let point = family.point(mode).map_err(EstimationError::InvalidInput)?;
+    let penalty = weighted_blockwise_penalty_sum(penalties, &lambdas, p);
     // The precision is the curvature at the fitted dispersion times that dispersion, so the prior
     // of a bounded coefficient keeps the weight the fit gave it.
-    let latent = &fit.block_states[0].beta;
-    let point = family.point(latent).map_err(EstimationError::InvalidInput)?;
-    let curvature = fitted_family
-        .point(latent)
-        .map_err(EstimationError::InvalidInput)?
-        .hessian_along(&[], &mut Vec::new());
-    let penalty = weighted_blockwise_penalty_sum(penalties, &lambdas, p);
-    let latent_precision = curvature * phi + &penalty;
+    let latent_precision = match (&law, &fit.geometry) {
+        // This one leaves out a negative curvature across a constraint that holds the mode.
+        (Some(_), Some(geometry)) => geometry.penalized_hessian.as_array() * phi,
+        _ => {
+            let curvature = fitted_family
+                .point(mode)
+                .map_err(EstimationError::InvalidInput)?
+                .hessian_along(&[], &mut Vec::new());
+            curvature * phi + &penalty
+        }
+    };
     let gam_solve::estimate::EdfBundle {
         edf_total,
         edf_by_block,
         penalty_block_trace,
         rank_bound: edf_rank_bound,
-    } = exact_bounded_edf(penalties, &lambdas, &latent_precision)?;
+    } = match (&law, &fit.inference) {
+        // Counted along the directions that the active constraints leave free, as in every other
+        // fit. `λ` and `H` were both divided by `φ` there, which leaves the traces as they are.
+        (Some(_), Some(counted)) => gam_solve::estimate::EdfBundle {
+            edf_total: counted.edf_total,
+            edf_by_block: counted.edf_by_block.clone(),
+            penalty_block_trace: counted.penalty_block_trace.clone(),
+            rank_bound: counted.edf_rank_bound.clone(),
+        },
+        _ => exact_bounded_edf(penalties, &lambdas, &latent_precision)?,
+    };
 
     // To the user's scale: `J⁻¹·H·J⁻¹` for the bounds with `J = diag(dβ/dθ)`, then the
     // conditioning. That one adds the intercept's row and column in different orders on the two
     // triangles, so it is mirrored here (#4350).
-    let beta_internal: Array1<f64> = point.maps.iter().map(|map| map[0]).collect();
     let slopes: Array1<f64> = point.maps.iter().map(|map| map[1]).collect();
-    let beta = conditioning.backtransform_beta(&beta_internal);
+    let values =
+        |at: &BoundedPoint<'_>| -> Array1<f64> { at.maps.iter().map(|map| map[0]).collect() };
+    let at_mean = law
+        .as_ref()
+        .map(|_| family.point(&mean))
+        .transpose()
+        .map_err(EstimationError::InvalidInput)?;
+    let reported = at_mean.as_ref().unwrap_or(&point);
+    let mut beta = conditioning.backtransform_beta(&values(reported));
+    law = law
+        .map(|law| law.along_tangent(&slopes, values(&point), &values(reported)))
+        .transpose()
+        .map_err(EstimationError::InvalidInput)?;
+    if let Some(law) = &mut law {
+        law.rebase(&conditioning);
+        gam_solve::constrained_posterior::CoefficientBounds::of(&law.constraints).hold(&mut beta);
+    }
     let mut penalized_hessian = conditioning.backtransform_penalized_hessian(&on_both_sides(
         &latent_precision,
         &slopes,
@@ -1267,7 +1297,7 @@ fn fit_bounded_term_collection_with_design(
 
     let deviance = gam_solve::pirls::calculate_deviance_from_eta(
         y,
-        &point.eta,
+        &reported.eta,
         &likelihood,
         &likelihood.spec.link,
         weights,
@@ -1288,7 +1318,7 @@ fn fit_bounded_term_collection_with_design(
     let standard_deviation = dispersion.phi().sqrt();
     let (log_likelihood, log_likelihood_normalization) = gam_solve::pirls::fitted_log_likelihood(
         y,
-        point.eta.view(),
+        reported.eta.view(),
         &likelihood,
         standard_deviation,
         weights,
@@ -1299,10 +1329,16 @@ fn fit_bounded_term_collection_with_design(
     let covariance_scale = likelihood
         .coefficient_covariance_scale(dispersion.phi())
         .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-    let covariance_conditional = if options.compute_inference {
+    let gaussian = if options.compute_inference {
         Some(certified_bounded_posterior_covariance(&penalized_hessian)? * covariance_scale)
     } else {
         None
+    };
+    let covariance_conditional = match (&law, &gaussian) {
+        (Some(law), Some(gaussian)) => {
+            Some(law.covariance(gaussian).map_err(EstimationError::InvalidInput)?)
+        }
+        _ => gaussian.clone(),
     };
     // `fit_custom_family` made the corrections for the chosen strengths on the latent
     // coefficients. They take the covariance's own way, `M·J·C·J·Mᵀ`, and no dispersion, at which
@@ -1317,9 +1353,17 @@ fn fit_bounded_term_collection_with_design(
         .as_ref()
         .and_then(|inference| inference.smoothing_correction_first_order.as_ref())
         .map(to_user);
-    let covariance_corrected = match (&smoothing_correction, &covariance_conditional) {
-        (Some(correction), Some(conditional)) => Some(conditional + correction),
-        (None, Some(conditional)) if penalties.is_empty() => Some(conditional.clone()),
+    let covariance_corrected = match (&smoothing_correction, &gaussian) {
+        // The correction widens the Gaussian, and the constraints cut that one off.
+        (Some(correction), Some(gaussian)) => Some(match &law {
+            Some(law) => law
+                .slope_at_mode(&penalized_hessian, covariance_scale)
+                .and_then(|slope| law.smoothing_corrected(gaussian, correction, &slope))
+                .and_then(|(widened, law)| law.covariance(&widened))
+                .map_err(EstimationError::InvalidInput)?,
+            None => gaussian + correction,
+        }),
+        (None, Some(_)) if penalties.is_empty() => covariance_conditional.clone(),
         _ => None,
     };
     let smoothing_correction_absence = match covariance_corrected {
@@ -1346,7 +1390,7 @@ fn fit_bounded_term_collection_with_design(
         log_likelihood,
         deviance,
         reml_score: criterion,
-        stable_penalty_term: latent.dot(&penalty.dot(latent)),
+        stable_penalty_term: mean.dot(&penalty.dot(&mean)),
         penalized_objective: criterion,
         outer_iterations: fit.outer_iterations,
         // `fit_custom_family` returns only a fit whose searches both ended with a certificate.
@@ -1377,11 +1421,11 @@ fn fit_bounded_term_collection_with_design(
         fitted_link: gam_solve::estimate::FittedLinkState::from(likelihood.spec.link.clone()),
         likelihood_scale: likelihood.scale,
         likelihood_family: Some(likelihood.spec),
-        max_abs_eta: point.eta.iter().fold(0.0_f64, |largest, eta| largest.max(eta.abs())),
+        max_abs_eta: reported.eta.iter().fold(0.0_f64, |largest, eta| largest.max(eta.abs())),
         geometry: Some(gam_solve::estimate::FitGeometry {
             coefficient_gauge: gam_problem::gauge::Gauge::identity(&[beta.len()]),
             penalized_hessian: penalized_hessian.into(),
-            constrained_posterior: None,
+            constrained_posterior: law,
             working: Some(gam_solve::estimate::WorkingGeometry {
                 weights: point.rows.expected,
                 response: point.rows.response,
@@ -1393,6 +1437,7 @@ fn fit_bounded_term_collection_with_design(
             pirls: None,
             criterion_certificate: fit.artifacts.criterion_certificate.clone(),
             coefficient_mode_selection: fit.artifacts.coefficient_mode_selection.clone(),
+            jeffreys_arming_evidence: fit.artifacts.jeffreys_arming_evidence.clone(),
             ..Default::default()
         },
         inner_cycles: 0,

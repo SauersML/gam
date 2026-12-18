@@ -50,12 +50,6 @@ pub struct GaussianFrozenRows {
     /// Score/Hessian weights `w ≡ priorweights` — shared by `finalweights`
     /// and `solveweights`.
     pub weights: ArcArray1<f64>,
-    /// `dμ/dη` at `η=offset`.
-    pub solve_dmu_deta: ArcArray1<f64>,
-    /// `d²μ/dη²` at `η=offset`.
-    pub solve_d2mu_deta2: ArcArray1<f64>,
-    /// `d³μ/dη³` at `η=offset`.
-    pub solve_d3mu_deta3: ArcArray1<f64>,
     /// `dW_H/dη` at `η=offset`.
     pub solve_c_array: ArcArray1<f64>,
     /// `d²W_H/dη²` at `η=offset`.
@@ -79,14 +73,13 @@ impl GaussianFrozenRows {
         inverse_link: &InverseLink,
     ) -> Result<Self, EstimationError> {
         let eta_owned = offset.to_owned();
-        let (solve_c_array, solve_d_array, solve_dmu_deta, solve_d2mu_deta2, solve_d3mu_deta3) =
-            computeworkingweight_derivatives_from_eta(
-                likelihood,
-                inverse_link,
-                y,
-                &eta_owned,
-                weights,
-            )?;
+        let (solve_c_array, solve_d_array) = computeworkingweight_derivatives_from_eta(
+            likelihood,
+            inverse_link,
+            y,
+            &eta_owned,
+            weights,
+        )?;
         let deviance = calculate_deviance_from_eta(
             y.view(),
             &eta_owned,
@@ -107,9 +100,6 @@ impl GaussianFrozenRows {
             eta: eta_owned.into_shared(),
             z: y.to_owned().into_shared(),
             weights: weights.to_owned().into_shared(),
-            solve_dmu_deta: solve_dmu_deta.into_shared(),
-            solve_d2mu_deta2: solve_d2mu_deta2.into_shared(),
-            solve_d3mu_deta3: solve_d3mu_deta3.into_shared(),
             solve_c_array: solve_c_array.into_shared(),
             solve_d_array: solve_d_array.into_shared(),
             log_likelihood,

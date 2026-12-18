@@ -32,7 +32,7 @@ use crate::coefficient_law::{
 };
 use gam_solve::pirls::LinearInequalityConstraints;
 use gam_solve::quadrature::{
-    QuadratureContext, lognormal_laplace_unit_log_term_shared, normal_expectation_nd_adaptive_result,
+    QuadratureContext, log_survival, normal_expectation_nd_adaptive_result,
 };
 
 /// Gauss-Legendre points per panel of the cumulative-incidence integral. A panel holds no
@@ -984,7 +984,7 @@ impl IndexLaw {
     /// `E[S]` from the lognormal Laplace transform, and `Var[S]` as a centred Gauss-Hermite sum.
     fn survival(&self, context: &QuadratureContext) -> Result<PosteriorMoment, SurvivalPredictError> {
         let sd = self.variance.sqrt();
-        let mean = lognormal_laplace_unit_log_term_shared(context, self.mean, sd).0.exp();
+        let mean = log_survival(context, self.mean, sd).exp();
         let spread: PosteriorMoment = normal_expectation_nd_adaptive_result::<1, _, _, String>(
             context,
             [self.mean],
@@ -1006,13 +1006,9 @@ impl IndexLaw {
     fn event_density(&self, context: &QuadratureContext) -> (f64, f64) {
         let sd = self.variance.sqrt();
         let log_tilted = |power: f64| {
-            let log_survival = lognormal_laplace_unit_log_term_shared(
-                context,
-                self.mean + power * self.variance,
-                sd,
-            )
-            .0;
-            power * self.mean + 0.5 * power * power * self.variance + log_survival
+            power * self.mean
+                + 0.5 * power * power * self.variance
+                + log_survival(context, self.mean + power * self.variance, sd)
         };
         let [first, second] = [1.0, 2.0].map(log_tilted);
         let density = self.rate * first.exp()

@@ -54,15 +54,13 @@ pub(super) fn linear_function_mass(
 pub fn build_planned_term_collection_design(
     data: ArrayView2<'_, f64>,
     spec: &TermCollectionSpec,
-    policy: &gam_runtime::resource::ResourcePolicy,
 ) -> Result<TermCollectionDesign, BasisError> {
-    build_planned_term_collection(data, spec, policy, SmoothPenaltyDemand::Realize)
+    build_planned_term_collection(data, spec, SmoothPenaltyDemand::Realize)
 }
 
 fn build_planned_term_collection(
     data: ArrayView2<'_, f64>,
     spec: &TermCollectionSpec,
-    policy: &gam_runtime::resource::ResourcePolicy,
     demand: SmoothPenaltyDemand,
 ) -> Result<TermCollectionDesign, BasisError> {
     use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
@@ -76,7 +74,7 @@ fn build_planned_term_collection(
             spec.smooth_terms
                 .par_iter()
                 .map(|term| -> Result<_, BasisError> {
-                    let mut workspace = crate::basis::BasisWorkspace::with_policy(policy.clone());
+                    let mut workspace = crate::basis::BasisWorkspace::new();
                     build_single_local_smooth_term_for(data, term, &mut workspace, demand)
                 })
                 .collect::<Result<Vec<_>, _>>()
@@ -340,19 +338,7 @@ pub fn build_term_collection_design(
     data: ArrayView2<'_, f64>,
     spec: &TermCollectionSpec,
 ) -> Result<TermCollectionDesign, BasisError> {
-    let policy = gam_runtime::resource::ResourcePolicy::default_library();
-    build_term_collection_design_with_policy(data, spec, &policy)
-}
-
-/// Policy-aware counterpart to [`build_term_collection_design`]. Center
-/// planning is identical; only the basis workspace's materialization contract
-/// differs.
-pub fn build_term_collection_design_with_policy(
-    data: ArrayView2<'_, f64>,
-    spec: &TermCollectionSpec,
-    policy: &gam_runtime::resource::ResourcePolicy,
-) -> Result<TermCollectionDesign, BasisError> {
-    build_planned_term_collection_design(data, &with_planned_centers(data, spec)?, policy)
+    build_planned_term_collection_design(data, &with_planned_centers(data, spec)?)
 }
 
 /// `spec`, checked against the rows it is built on, with its spatial centers chosen.
@@ -376,11 +362,9 @@ pub fn build_term_collection_prediction_design(
     data: ArrayView2<'_, f64>,
     spec: &TermCollectionSpec,
 ) -> Result<TermCollectionPredictionDesign, BasisError> {
-    let policy = gam_runtime::resource::ResourcePolicy::default_library();
     let full = build_planned_term_collection(
         data,
         &with_planned_centers(data, spec)?,
-        &policy,
         SmoothPenaltyDemand::DesignOnly,
     )?;
     let layout = full.column_layout();

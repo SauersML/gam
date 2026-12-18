@@ -160,7 +160,7 @@ pub use gam_problem::{
     ErrorCategory, FailureCategory, InverseLink, StandardLink,
     TerminalInnerModeEvidence, checked_exp_log_strength, checked_log_strength,
 };
-pub use gam_runtime::resource::{MatrixMaterializationError, ResourcePolicy};
+pub use gam_runtime::resource::MatrixMaterializationError;
 pub use geometry::{
     CircleManifold, EuclideanManifold, GeometryError, GeometryResult, ProductManifold,
     RiemannianManifold, SpdManifold, SphereManifold, StiefelManifold, TorusManifold,

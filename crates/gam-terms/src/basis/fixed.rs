@@ -126,21 +126,6 @@ impl FixedBasis {
         }
     }
 
-    /// Whether the design has a derivative at every point. A straight piece ends in a kink, and a
-    /// kernel can have a cone point or a pole at its center.
-    pub fn is_differentiable(&self) -> bool {
-        match self {
-            Self::BSpline { degree, .. } | Self::ClosedBSpline { degree, .. } => *degree > 1,
-            Self::CubicRegression(_) => true,
-            Self::Tensor(margins) => margins.iter().all(Self::is_differentiable),
-            Self::Duchon(basis) => basis.is_differentiable(),
-            Self::Matern { nu, .. } => !matches!(nu, MaternNu::Half),
-            Self::Sphere { spec, .. } => {
-                spec.method == SphereMethod::Harmonic || spec.penalty_order > 1
-            }
-        }
-    }
-
     /// The matrix `S` for which `βᵀSβ` is the roughness of the function with the coefficients `β`.
     pub fn penalty(&self) -> Result<Array2<f64>, BasisError> {
         match self {
@@ -350,10 +335,8 @@ mod tests {
 
     fn bases() -> Vec<FixedBasis> {
         let open = |degree: usize| {
-            let mut knots = vec![0.0; degree + 1];
-            knots.extend([0.3, 0.6]);
-            knots.extend(vec![1.0; degree + 1]);
-            FixedBasis::bspline(Array1::from(knots), degree, 2).expect("an open spline")
+            let knots = clamped_knots((0.0, 1.0), [0.3, 0.6], degree);
+            FixedBasis::bspline(knots, degree, 2).expect("an open spline")
         };
         let closed =
             || FixedBasis::closed_bspline((-0.1, 1.4), 6, 3, 2).expect("a closed spline");

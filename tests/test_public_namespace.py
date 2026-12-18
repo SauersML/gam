@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib
 import pathlib
+import re
 import subprocess
 import sys
 import typing
@@ -112,6 +113,14 @@ def test_every_module_imports_first_in_a_fresh_interpreter() -> None:
         if proc.returncode != 0:
             failures[name] = err.strip().splitlines()[-1]
     assert not failures
+
+
+def test_a_build_names_its_commit() -> None:
+    """Engines with one version number can then be told apart (#3007)."""
+    info = gamfit.build_info()
+    assert info["available"] is True and info["module"] == "gamfit._rust"
+    assert re.fullmatch("[0-9a-f]{40}", info["commit"]), info
+    assert isinstance(info["dirty"], bool) and info["model_payload_version"] >= 29, info
 
 
 def test_a_plot_without_matplotlib_names_the_extra(monkeypatch: typing.Any) -> None:

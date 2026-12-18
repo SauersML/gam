@@ -152,7 +152,20 @@ pub(super) trait LatentRowFamily: Sync {
     /// joint-Newton accept test depends on that: it compares this at a trial point with that at the
     /// base point (#2714).
     fn summed_log_likelihood(&self, block_states: &[ParameterBlockState]) -> Result<f64, String> {
-        let rows = self.loss_rows(block_states, |_| smallvec![SmallVec::new()])?;
+        self.sum_of(&self.loss_rows(block_states, |_| smallvec![SmallVec::new()])?)
+    }
+
+    /// The log-likelihood and its gradient, from one evaluation of every row.
+    fn log_likelihood_and_gradient(
+        &self,
+        block_states: &[ParameterBlockState],
+    ) -> Result<(f64, Array1<f64>), String> {
+        let loss = self.negative_log_likelihood(block_states)?;
+        Ok((self.sum_of(&loss.rows)?, -loss.gradient()?))
+    }
+
+    /// The log-likelihood that `rows` add up to.
+    fn sum_of(&self, rows: &[LatentRow<'_>]) -> Result<f64, String> {
         let value = |row: &LatentRow<'_>| -> RowResult<f64> {
             match &row.likelihood {
                 Some((weight, likelihood)) => Ok(-(likelihood.value()? * weight)),
