@@ -267,6 +267,7 @@ pub(crate) struct MaternOperators {
     aniso_log_scales: Option<Vec<f64>>,
     weights: Vec<f64>,
     decay: f64,
+    kernel: MaternValue,
 }
 
 impl MaternOperators {
@@ -295,6 +296,7 @@ impl MaternOperators {
             weights: aniso_log_scales
                 .map_or_else(|| vec![1.0; d], centered_aniso_metric_weights),
             decay,
+            kernel: matern_value(transform.map(|z| z.view())).0,
         })
     }
 
@@ -380,7 +382,10 @@ impl MaternOperators {
                         .collect();
                     let ladder =
                         MaternLadder::new(r, self.length_scale, self.nu, self.decay(order))?;
-                    let pair = KernelPair::new(&ladder, order, r, &h, &self.weights);
+                    let mut pair = KernelPair::new(&ladder, order, r, &h, &self.weights);
+                    if order == 0 {
+                        pair.rungs[0] = (self.kernel)(r, self.length_scale, self.nu)?;
+                    }
                     for (row, (axes, multiplicity)) in axes.iter().enumerate() {
                         for (side, &along) in moves.iter().enumerate() {
                             rows[[row, side * p + j]] = multiplicity * pair.entry(axes, along);
@@ -595,6 +600,28 @@ mod tests {
                     assert_near(place.entry(&axes, KernelMove::Stay), expected, 1e-8, &what);
                     axes.pop();
                 }
+            }
+        }
+    }
+
+    /// `φ − 1` keeps its digits where `φ` has none of it, and is the same function elsewhere.
+    #[test]
+    fn a_long_kernel_keeps_the_digits_of_its_distance_from_one() {
+        for r in [1e-12, 1e-8, 1e-4, 0.1, 0.9, 3.0] {
+            let less_one = matern_kernel_less_one(r, 1.0, MaternNu::Half).expect("a value");
+            let expected = (-r).exp_m1();
+            assert!((less_one / expected - 1.0).abs() < 1e-14, "r={r}: {less_one} {expected}");
+        }
+        for nu in EVERY_NU.into_iter().filter(|nu| !matches!(nu, MaternNu::Half)) {
+            // `φ − 1 = −ν/(2ν − 2)·(r/ℓ)²` to first order, where `ν > 1`.
+            let (r, order) = (1e-7, nu.half_integer_value());
+            let expected = -order / (2.0 * order - 2.0) * r * r;
+            let less_one = matern_kernel_less_one(r, 1.0, nu).expect("a value");
+            assert!((less_one / expected - 1.0).abs() < 1e-6, "nu={nu:?}: {less_one} {expected}");
+            for r in [0.2, 0.3, 0.5, 2.0] {
+                let kernel = matern_kernel_from_distance(r, 1.0, nu).expect("a value");
+                let less_one = matern_kernel_less_one(r, 1.0, nu).expect("a value");
+                assert_near(less_one, kernel - 1.0, 4.0 * f64::EPSILON, "less one");
             }
         }
     }
