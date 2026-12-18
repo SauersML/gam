@@ -6,81 +6,6 @@ use super::*;
 use crate::fit_orchestration::FitFailure;
 use gam_problem::FailureCategory;
 
-#[derive(Clone, Copy)]
-pub(crate) struct GamlssLambdaLayout {
-    pub(crate) k_mean: usize,
-    pub(crate) k_noise: usize,
-    pub(crate) kwiggle: usize,
-}
-
-impl GamlssLambdaLayout {
-    pub(crate) fn two_block(k_mean: usize, k_noise: usize) -> Self {
-        Self {
-            k_mean,
-            k_noise,
-            kwiggle: 0,
-        }
-    }
-
-    pub(crate) fn withwiggle(k_mean: usize, k_noise: usize, kwiggle: usize) -> Self {
-        Self {
-            k_mean,
-            k_noise,
-            kwiggle,
-        }
-    }
-
-    pub(crate) fn total(self) -> usize {
-        self.k_mean + self.k_noise + self.kwiggle
-    }
-
-    pub(crate) fn noise_start(self) -> usize {
-        self.k_mean
-    }
-
-    pub(crate) fn noise_end(self) -> usize {
-        self.k_mean + self.k_noise
-    }
-
-    pub(crate) fn wiggle_start(self) -> usize {
-        self.k_mean + self.k_noise
-    }
-
-    pub(crate) fn wiggle_end(self) -> usize {
-        self.k_mean + self.k_noise + self.kwiggle
-    }
-
-    pub(crate) fn validate_theta_len(self, theta_len: usize, context: &str) -> Result<(), String> {
-        let needed = self.total();
-        if theta_len < needed {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "{context} theta too short: got {}, need at least {}",
-                    theta_len, needed
-                ),
-            }
-            .into());
-        }
-        Ok(())
-    }
-
-    pub(crate) fn mean_from(self, theta: &Array1<f64>) -> Array1<f64> {
-        theta.slice(s![0..self.k_mean]).to_owned()
-    }
-
-    pub(crate) fn noise_from(self, theta: &Array1<f64>) -> Array1<f64> {
-        theta
-            .slice(s![self.noise_start()..self.noise_end()])
-            .to_owned()
-    }
-
-    pub(crate) fn wiggle_from(self, theta: &Array1<f64>) -> Array1<f64> {
-        theta
-            .slice(s![self.wiggle_start()..self.wiggle_end()])
-            .to_owned()
-    }
-}
-
 pub(crate) const LINK_WIGGLE_GAUGE_PRIORITY: u8 = 80;
 
 pub(crate) fn initial_log_lambdas_orzeros(
@@ -119,91 +44,45 @@ fn fitted_log_lambdas(lambdas: &Array1<f64>, context: &str) -> Result<Array1<f64
         .map(Array1::from_vec)
 }
 
-/// The GAMLSS exact-joint ρ seed in `[mean | noise | extra]` penalty order: the
-/// extra coordinates take their own seeds and every penalty coordinate starts at
-/// unit strength.
-pub(crate) fn two_block_rho_seed(
-    mean_penalties: usize,
-    noise_penalties: usize,
-    extra_rho0: &[f64],
-) -> Array1<f64> {
-    let mut rho0vec = Array1::<f64>::zeros(mean_penalties + noise_penalties + extra_rho0.len());
-    for (i, &rho_init) in extra_rho0.iter().enumerate() {
-        rho0vec[mean_penalties + noise_penalties + i] = rho_init;
-    }
-    rho0vec
-}
-
-/// The certified mode of a pilot fit whose model the refit nests (#2940).
+/// The mode of a fitted model that the refit nests (#2940).
 ///
-/// The Gaussian link-wiggle refit adds a third block to the pilot's
-/// (mean, log σ) model, and at wiggle coefficients zero its likelihood is the
-/// pilot's, so the pilot's certified (ρ, β) of the shared blocks is the nested
-/// optimum of the refit's criterion restricted to the wiggle-free face. The
-/// refit enters its single outer start (`outer_start_point`) there instead of at
-/// unit strength on every shared coordinate.
+/// The Gaussian link-wiggle refit adds a third block to the pilot's (mean, log σ) model, and at
+/// wiggle coefficients zero its likelihood is the pilot's. So the pilot's (ρ, β) is the optimum of
+/// the refit's criterion on the wiggle-free face, and the refit enters its one outer start there
+/// instead of at unit strengths.
 pub(crate) struct LocationScaleNestedStart {
-    /// The pilot's log-strengths in `[mean | noise]` penalty order.
+    /// The pilot's log strengths, `[mean | noise]`.
     log_lambdas: Array1<f64>,
-    mean_beta: Array1<f64>,
-    noise_beta: Array1<f64>,
+    betas: [Array1<f64>; 2],
 }
 
 impl LocationScaleNestedStart {
-    /// The start carried by a Gaussian location-scale pilot. Its blocks are the
-    /// engine's own, so a pilot missing one is an engine defect.
-    pub(crate) fn from_gaussian_pilot(pilot: &BlockwiseTermFitResult) -> Result<Self, FitFailure> {
-        let block_beta = |index: usize, name: &str| {
-            pilot
-                .fit
-                .block_states
-                .get(index)
-                .map(|state| state.beta.clone())
-                .ok_or_else(|| {
-                    assembly_failure(format!("pilot Gaussian fit is missing its {name} block"))
-                })
-        };
+    pub(crate) fn from_pilot(pilot: &BlockwiseTermFitResult) -> Result<Self, FitFailure> {
         Ok(Self {
             log_lambdas: pilot.fit.log_lambdas.clone(),
-            mean_beta: block_beta(GaussianLocationScaleFamily::BLOCK_MU, "mean")?,
-            noise_beta: block_beta(GaussianLocationScaleFamily::BLOCK_LOG_SIGMA, "log-sigma")?,
+            betas: primary_states(&pilot.fit)?.map(|state| state.beta.clone()),
         })
     }
 
-    /// Overwrite the shared `[mean | noise]` coordinates of `rho_seed` with the
-    /// pilot's certified values, leaving the refit's own extra coordinates (the
-    /// wiggle's) at their seed.
+    /// `rho_seed` with the pilot's values in its first coordinates; the wiggle's keep their seed.
     ///
-    /// A pilot coordinate on a face of the refit's resolvability interval
-    /// `[ln(√ε γ_min), ln(γ_max/√ε)]` (#2812) keeps its seed: on either face the
-    /// penalized direction is resolved to zero or left unpenalized to working
-    /// precision, so the criterion's gradient in that coordinate is flat to
-    /// resolution and a start there carries no information the search can move
-    /// on. Only the pilot's interior coordinates are informative starts.
+    /// A pilot coordinate on a face of the refit's resolvability interval `[ln(√ε γ_min),
+    /// ln(γ_max/√ε)]` (#2812) keeps its seed too. On either face the penalized direction is
+    /// resolved to zero or left unpenalized to working precision, so the criterion is flat there
+    /// and a search that starts on it has nothing to move on.
     fn warm_rho_seed(
         &self,
         mut rho_seed: Array1<f64>,
-        shared_len: usize,
+        shared: usize,
         rho_lower: &Array1<f64>,
         rho_upper: &Array1<f64>,
     ) -> Result<Array1<f64>, FitFailure> {
-        if self.log_lambdas.len() != shared_len
-            || rho_seed.len() < shared_len
-            || rho_lower.len() != rho_seed.len()
-            || rho_upper.len() != rho_seed.len()
-        {
-            return Err(FitFailure::raised(
-                FailureCategory::Invariant,
-                format!(
-                    "nested location-scale start carries {} log-strengths for {} shared \
-                     coordinates of a {}-coordinate seed (domain {}/{})",
-                    self.log_lambdas.len(),
-                    shared_len,
-                    rho_seed.len(),
-                    rho_lower.len(),
-                    rho_upper.len()
-                ),
-            ));
+        if self.log_lambdas.len() != shared {
+            return Err(assembly_failure(format!(
+                "nested location-scale start carries {} log-strengths for {shared} shared \
+                 coordinates",
+                self.log_lambdas.len()
+            )));
         }
         for (i, &rho) in self.log_lambdas.iter().enumerate() {
             if rho > rho_lower[i] && rho < rho_upper[i] {
@@ -214,50 +93,72 @@ impl LocationScaleNestedStart {
     }
 }
 
-pub(crate) fn build_two_block_exact_joint_setup(
-    data: ArrayView2<'_, f64>,
-    meanspec: &TermCollectionSpec,
-    noisespec: &TermCollectionSpec,
-    rho0: Array1<f64>,
-    rho_lower: Array1<f64>,
-    rho_upper: Array1<f64>,
-) -> Result<ExactJointHyperSetup, gam_terms::basis::BasisError> {
-    // Per-block log(kappa) seed/bounds and exact-joint assembly, with the two
-    // linear predictors (mean, noise) in theta order and the ρ domain the caller
-    // derived over the realized blocks.
-    build_location_scale_exact_joint_setup(
-        data,
-        &[meanspec, noisespec],
-        rho0,
-        rho_lower,
-        rho_upper,
+/// The states of the location block and of the scale block, which every location-scale fit has
+/// first.
+fn primary_states(fit: &UnifiedFitResult) -> Result<[&ParameterBlockState; 2], FitFailure> {
+    match fit.block_states.as_slice() {
+        [mean, noise, ..] => Ok([mean, noise]),
+        states => Err(assembly_failure(format!(
+            "a location-scale fit has {} block states, but needs its location and its scale",
+            states.len()
+        ))),
+    }
+}
+
+/// Total output count for every two-block location-scale family in this
+/// module (mu/log_sigma or threshold/log_sigma). The wiggle variants add a
+/// third zero-channel block but still drive only two output channels.
+pub(crate) const LOCATION_SCALE_N_OUTPUTS: usize = 2;
+
+/// `block` with the callback that names the output channel it drives, 0 for the location and 1 for
+/// the scale. The identifiability audit needs it (#319).
+pub(crate) fn driving_output(
+    mut block: ParameterBlockSpec,
+    output: usize,
+) -> Result<ParameterBlockSpec, String> {
+    let design = Arc::new(block.effective_design(&block.name)?);
+    block.jacobian_callback = Some(Arc::new(AdditiveBlockJacobian {
+        design,
+        own_output: output,
+        n_family_outputs: LOCATION_SCALE_N_OUTPUTS,
+    }));
+    Ok(block)
+}
+
+/// The coefficients of `block` whose predictor is nearest to `target`, by weighted and penalized
+/// least squares.
+pub(super) fn project_into_block(
+    block: &ParameterBlockSpec,
+    target: &Array1<f64>,
+    weights: &Array1<f64>,
+) -> Result<Array1<f64>, String> {
+    // The log-σ block of a binomial model with an offset alone has no column, since its constant
+    // is a gauge.
+    if block.design.ncols() == 0 {
+        return Ok(Array1::zeros(0));
+    }
+    solve_penalizedweighted_projection(
+        &block.design,
+        &block.offset,
+        target,
+        weights,
+        &block.penalties,
+        &block.initial_log_lambdas,
+        1e-10,
     )
 }
 
-pub(crate) fn gaussian_location_scalewarm_start(
-    y: &Array1<f64>,
-    weights: &Array1<f64>,
-    mu_block: &ParameterBlockSpec,
-    log_sigma_block: &ParameterBlockSpec,
-    ridge_floor: f64,
-    mean_beta_hint: Option<&Array1<f64>>,
-    noise_beta_hint: Option<&Array1<f64>>,
-) -> Result<(Array1<f64>, Array1<f64>, f64), String> {
-    let betamu = if let Some(beta) = mean_beta_hint {
-        beta.clone()
-    } else {
-        solve_penalizedweighted_projection(
-            &mu_block.design,
-            &mu_block.offset,
-            y,
-            weights,
-            &mu_block.penalties,
-            &mu_block.initial_log_lambdas,
-            ridge_floor,
-        )?
-    };
-    let mut mu_hat = mu_block.solver_design().matrixvectormultiply(&betamu);
-    mu_hat += mu_block.solver_offset();
+/// The start of a Gaussian model: the penalized regression of `y` on the mean's terms, and the
+/// logarithm of its residual scale as a constant.
+fn gaussian_location_scale_start(
+    spec: &LocationScaleTermSpec,
+    mean: &ParameterBlockSpec,
+    noise: &ParameterBlockSpec,
+) -> Result<[Array1<f64>; 2], String> {
+    let (y, weights) = (&spec.y, &spec.weights);
+    let mean_beta = project_into_block(mean, y, weights)?;
+    let mut mu_hat = mean.solver_design().matrixvectormultiply(&mean_beta);
+    mu_hat += mean.solver_offset();
     let mut weighted_ss = 0.0;
     let mut weight_sum = 0.0;
     for i in 0..y.len() {
@@ -284,333 +185,35 @@ pub(crate) fn gaussian_location_scalewarm_start(
              spread (σ̂ = {sigma_hat:.3e}), so there is no noise scale to start from"
         ));
     }
-    let beta_log_sigma = if let Some(beta) = noise_beta_hint {
-        beta.clone()
-    } else {
-        let eta_sigma = sigma_hat.ln();
-        let sigma_target = Array1::from_elem(y.len(), eta_sigma);
-        solve_penalizedweighted_projection(
-            &log_sigma_block.design,
-            &log_sigma_block.offset,
-            &sigma_target,
-            weights,
-            &log_sigma_block.penalties,
-            &log_sigma_block.initial_log_lambdas,
-            ridge_floor,
-        )?
-    };
-    Ok((betamu, beta_log_sigma, sigma_hat))
+    let log_sigma = Array1::from_elem(y.len(), sigma_hat.ln());
+    Ok([mean_beta, project_into_block(noise, &log_sigma, weights)?])
 }
 
-/// Total output count for every two-block location-scale family in this
-/// module (mu/log_sigma or threshold/log_sigma). The wiggle variants add a
-/// third zero-channel block but still drive only two output channels.
-pub(crate) const LOCATION_SCALE_N_OUTPUTS: usize = 2;
-
-/// Construct a fully wired location-scale parameter block.
-///
-/// This is the **only** way to build a LocationScale `ParameterBlockSpec` in
-/// this module, so no block reaches the identifiability audit without the
-/// callback that names its output channel (#319).
-///
-/// `own_output` is the zero-based output channel this block drives
-/// (e.g. 0 for `mu`/`threshold`, 1 for `log_sigma`). `n_family_outputs` is
-/// fixed at [`LOCATION_SCALE_N_OUTPUTS`] for every two-block family here
-/// but is exposed so the helper composes cleanly with any future
-/// k-block extension.
-pub(crate) fn build_location_scale_block(
-    name: impl Into<String>,
-    design: DesignMatrix,
-    offset: Array1<f64>,
-    penalties: Vec<PenaltyMatrix>,
-    nullspace_dims: Vec<usize>,
-    initial_log_lambdas: Array1<f64>,
-    initial_beta: Option<Array1<f64>>,
-    own_output: usize,
-    n_family_outputs: usize,
-    caller: &str,
-) -> Result<ParameterBlockSpec, String> {
-    if own_output >= n_family_outputs {
-        return Err(format!(
-            "{caller}: own_output={own_output} >= n_family_outputs={n_family_outputs}"
-        ));
-    }
-    let mut spec = ParameterBlockSpec {
-        name: name.into(),
-        design,
-        offset,
-        penalties,
-        nullspace_dims,
-        initial_log_lambdas,
-        initial_beta,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        ..ParameterBlockSpec::defaults()
-    };
-    let dense = spec.effective_design(caller)?;
-    spec.jacobian_callback = Some(std::sync::Arc::new(AdditiveBlockJacobian {
-        design: std::sync::Arc::new(dense),
-        own_output,
-        n_family_outputs,
-    }));
-    Ok(spec)
-}
-
-/// Construct the wiggle block that accompanies a two-block location-scale
-/// family. The wiggle modulates the inverse link nonlinearly and
-/// contributes no linear effective Jacobian — the installed callback
-/// therefore exposes a zero `(n × p_w)` design under
-/// `n_family_outputs = LOCATION_SCALE_N_OUTPUTS`.
-pub(crate) fn build_location_scale_wiggle_block(
-    name: impl Into<String>,
-    design: DesignMatrix,
-    offset: Array1<f64>,
-    penalties: Vec<PenaltyMatrix>,
-    nullspace_dims: Vec<usize>,
-    initial_log_lambdas: Array1<f64>,
-    initial_beta: Option<Array1<f64>>,
-    n_rows: usize,
-) -> Result<ParameterBlockSpec, String> {
-    let p_w = design.ncols();
-    let mut spec = ParameterBlockSpec {
-        name: name.into(),
-        design,
-        offset,
-        penalties,
-        nullspace_dims,
-        initial_log_lambdas,
-        initial_beta,
-        gauge_priority: 100,
-        jacobian_callback: None,
-        ..ParameterBlockSpec::defaults()
-    };
-    spec.jacobian_callback = Some(std::sync::Arc::new(AdditiveBlockJacobian {
-        design: std::sync::Arc::new(ndarray::Array2::<f64>::zeros((n_rows, p_w))),
-        own_output: 0,
-        n_family_outputs: LOCATION_SCALE_N_OUTPUTS,
-    }));
-    Ok(spec)
-}
-
-/// The log-σ design of a location-scale family: the noise formula's design, raw,
-/// for every likelihood.
-///
-/// Residualizing it against the location design, `X_σ → (I − P_{X_μ}) X_σ`, imposes a
-/// constraint the likelihood does not carry, for Gaussian and binomial alike:
-///
-/// * Gaussian, `L(μ, η) = ½ Σ_i [(y_i − μ_i)² e^{−2η_i} + 2η_i]`: β_μ and β_σ enter
-///   through different sufficient statistics (residual and residual²), so a shared
-///   basis is identified.
-/// * Binomial, `q = −η_t·e^{−η_σ}`: the likelihood sees the blocks only through `q`,
-///   whose tangent null space is `{(δη_t, δη_σ) : δη_t = η_t·δη_σ}`. A log-σ direction
-///   `f` is unidentified only where `η_t·f` lies in the threshold span. For the
-///   intercept that holds at every β (the exact gauge `pseudo_logdet_mode` names),
-///   which is why the binomial log-σ design carries no intercept
-///   ([`binomial_log_sigma_gauge_spec`]). For any other `f` it holds only at a constant threshold, so a log-σ column the
-///   threshold also spans is identified whenever the threshold varies.
-///
-/// The residualization zeroed every scale column in the location span, so the scale
-/// effect it carried could not be fitted. The identifiability audit then dropped the
-/// zero column beside a family that kept the full width, and every seed was refused
-/// (#3015: noise `x3` beside `duchon(x2, x3)`, truth `σ = e^{0.3·x3}`). Survival
-/// location-scale keeps its scale design raw for the same reason.
-pub(crate) fn location_scale_log_sigma_design(
-    location_design: &DesignMatrix,
-    log_sigma_design: &DesignMatrix,
-) -> Result<DesignMatrix, String> {
-    if location_design.nrows() != log_sigma_design.nrows() {
-        return Err(GamlssError::DimensionMismatch {
-            reason: format!(
-                "location-scale log-sigma design row mismatch: location rows={}, log_sigma rows={}",
-                location_design.nrows(),
-                log_sigma_design.nrows()
-            ),
-        }
-        .into());
-    }
-    Ok(log_sigma_design.clone())
-}
-
-/// Build the (mean, log-σ) parameter-block pair for a Gaussian location-scale
-/// family. Shared verbatim by the non-wiggle and wiggle Gaussian builders so the
-/// scale-block construction — prepared log-σ design, formula-native penalties,
-/// and the joint Gaussian warm start — lives in exactly one place. Callers
-/// supply the per-block log-λ vectors sliced from their own layout (two-block vs
-/// with-wiggle) and append any extra blocks.
-pub(crate) fn build_gaussian_mean_and_scale_blocks(
-    y: &Array1<f64>,
-    weights: &Array1<f64>,
-    mean_design: &TermCollectionDesign,
-    noise_design: &TermCollectionDesign,
-    mean_offset: &Array1<f64>,
-    noise_offset: &Array1<f64>,
-    mean_log_lambdas: Array1<f64>,
-    noise_log_lambdas: Array1<f64>,
-    mean_beta_hint: Option<Array1<f64>>,
-    noise_beta_hint: Option<Array1<f64>>,
-    context: &str,
-) -> Result<(ParameterBlockSpec, ParameterBlockSpec), String> {
-    let mean_offset = mean_design
-        .compose_offset(mean_offset.view(), &format!("{context}: mu"))
-        .map_err(|error| error.to_string())?;
-    let noise_offset = noise_design
-        .compose_offset(noise_offset.view(), &format!("{context}: log_sigma"))
-        .map_err(|error| error.to_string())?;
-    let mut meanspec = build_location_scale_block(
-        "mu",
-        mean_design.design.clone(),
-        mean_offset,
-        mean_design.penalties_as_penalty_matrix(),
-        mean_design.nullspace_dims.clone(),
-        mean_log_lambdas,
-        mean_beta_hint,
-        0,
-        LOCATION_SCALE_N_OUTPUTS,
-        &format!("{context}: mu"),
-    )?;
-    let prepared_noise_design =
-        location_scale_log_sigma_design(&mean_design.design, &noise_design.design)?;
-    // The formula-native penalty topology is authoritative. Smooth terms carry
-    // their own REML-selected null-space penalty when `double_penalty=true`
-    // (the default), while an explicit `double_penalty=false` remains a real
-    // opt-out. In particular the global log-σ intercept is likelihood-identified
-    // and must stay unpenalized: adding a Gaussian-only projector over the joint
-    // null space placed a data-scale-dependent prior on the overall σ level and
-    // introduced an extra smoothing coordinate absent from the formula (#1561).
-    let mut noisespec = build_location_scale_block(
-        "log_sigma",
-        prepared_noise_design,
-        noise_offset,
-        noise_design.penalties_as_penalty_matrix(),
-        noise_design.nullspace_dims.clone(),
-        noise_log_lambdas,
-        noise_beta_hint,
-        1,
-        LOCATION_SCALE_N_OUTPUTS,
-        &format!("{context}: log_sigma"),
-    )?;
-    meanspec.linear_constraints = mean_design.linear_constraints.clone();
-    noisespec.linear_constraints = noise_design.linear_constraints.clone();
-    if meanspec.initial_beta.is_none() || noisespec.initial_beta.is_none() {
-        let (betamu0, beta_ls0, _) = gaussian_location_scalewarm_start(
-            y,
-            weights,
-            &meanspec,
-            &noisespec,
-            1e-10,
-            meanspec.initial_beta.as_ref(),
-            noisespec.initial_beta.as_ref(),
-        )?;
-        if meanspec.initial_beta.is_none() {
-            meanspec.initial_beta = Some(betamu0);
-        }
-        if noisespec.initial_beta.is_none() {
-            noisespec.initial_beta = Some(beta_ls0);
-        }
-    }
-    Ok((meanspec, noisespec))
-}
-
-/// Build the (threshold, log-σ) parameter-block pair for a Binomial
-/// location-scale family. Shared by the non-wiggle and wiggle Binomial builders;
-/// mirrors [`build_gaussian_mean_and_scale_blocks`], with the same raw log-σ
-/// design ([`location_scale_log_sigma_design`]), the link-aware joint warm
-/// start, and only the log-σ formula's own penalties.
-///
-/// The log-σ design reaching this builder carries no free constant: the
-/// `q = −η_t·e^{−η_σ}` gauge is pinned structurally by
-/// [`binomial_log_sigma_gauge_spec`] (σ = 1 at the reference), so no ridge on
-/// the raw log-σ coefficients is needed to hold it.
-pub(crate) fn build_binomial_threshold_and_scale_blocks(
-    y: &Array1<f64>,
-    weights: &Array1<f64>,
+/// The start of a binomial model: the constant threshold that gives the weighted prevalence, and
+/// `σ = 1`.
+fn binomial_location_scale_start(
     link_kind: &InverseLink,
-    mean_design: &TermCollectionDesign,
-    noise_design: &TermCollectionDesign,
-    mean_offset: &Array1<f64>,
-    noise_offset: &Array1<f64>,
-    mean_log_lambdas: Array1<f64>,
-    noise_log_lambdas: Array1<f64>,
-    mean_beta_hint: Option<Array1<f64>>,
-    noise_beta_hint: Option<Array1<f64>>,
-    context: &str,
-) -> Result<(ParameterBlockSpec, ParameterBlockSpec), String> {
-    let mean_offset = mean_design
-        .compose_offset(mean_offset.view(), &format!("{context}: threshold"))
-        .map_err(|error| error.to_string())?;
-    let noise_offset = noise_design
-        .compose_offset(noise_offset.view(), &format!("{context}: log_sigma"))
-        .map_err(|error| error.to_string())?;
-    // The invariant above, checked rather than assumed. `q = -eta_t*e^{-eta_s}`
-    // is unchanged by `(beta_t, b_0) -> (c*beta_t, b_0 + ln c)`, so a log-sigma
-    // intercept is an exact likelihood gauge, and the threshold penalty, which
-    // scales as `c^2`, drives it to `sigma -> 0`. Both callers pass their spec
-    // through `binomial_log_sigma_gauge_spec`; a third that forgot would
-    // otherwise fit that collapse silently instead of being named here.
-    if !noise_design.intercept_range.is_empty() {
-        return Err(GamlssError::UnsupportedConfiguration {
-            reason: format!(
-                "{context}: the binomial log_sigma design carries an intercept, which is the \
-                 exact scale gauge of q = -threshold / sigma; build it from \
-                 binomial_log_sigma_gauge_spec"
-            ),
-        }
-        .into());
+    spec: &LocationScaleTermSpec,
+    threshold: &ParameterBlockSpec,
+    log_sigma: &ParameterBlockSpec,
+) -> Result<[Array1<f64>; 2], String> {
+    let (y, weights) = (&spec.y, &spec.weights);
+    let weight_sum: f64 = weights.iter().sum();
+    if !(weight_sum > 0.0) {
+        return Err(
+            "binomial location-scale warm start requires positive total weight".to_string(),
+        );
     }
-    let raw_log_sigma_design =
-        location_scale_log_sigma_design(&mean_design.design, &noise_design.design)?;
-    let mut thresholdspec = build_location_scale_block(
-        "threshold",
-        mean_design.design.clone(),
-        mean_offset,
-        mean_design.penalties_as_penalty_matrix(),
-        mean_design.nullspace_dims.clone(),
-        mean_log_lambdas,
-        mean_beta_hint,
-        0,
-        LOCATION_SCALE_N_OUTPUTS,
-        &format!("{context}: threshold"),
+    let successes: f64 = y.iter().zip(weights).map(|(&yi, &wi)| wi * yi).sum();
+    let eta_t = binomial_location_scale_threshold_from_probability(
+        link_kind,
+        successes / weight_sum,
     )?;
-    let mut log_sigmaspec = build_location_scale_block(
-        "log_sigma",
-        raw_log_sigma_design,
-        noise_offset,
-        noise_design.penalties_as_penalty_matrix(),
-        noise_design.nullspace_dims.clone(),
-        noise_log_lambdas,
-        noise_beta_hint,
-        1,
-        LOCATION_SCALE_N_OUTPUTS,
-        &format!("{context}: log_sigma"),
-    )?;
-    if thresholdspec.initial_beta.is_none() || log_sigmaspec.initial_beta.is_none() {
-        let (beta_t0, beta_ls0) = binomial_location_scalewarm_start(
-            y,
-            weights,
-            link_kind,
-            &thresholdspec,
-            &log_sigmaspec,
-            thresholdspec.initial_beta.as_ref(),
-            log_sigmaspec.initial_beta.as_ref(),
-        )?;
-        if thresholdspec.initial_beta.is_none() {
-            thresholdspec.initial_beta = Some(beta_t0);
-        }
-        if log_sigmaspec.initial_beta.is_none() {
-            log_sigmaspec.initial_beta = Some(beta_ls0);
-        }
-    }
-    Ok((thresholdspec, log_sigmaspec))
-}
-
-/// Convert a wiggle block's `PenaltySpec`s into the `PenaltyMatrix` list the
-/// location-scale wiggle block expects. Shared by the Gaussian and Binomial
-/// wiggle builders, which previously inlined the identical match.
-pub(crate) fn wiggle_block_penalty_matrices(
-    wiggle_block: &ParameterBlockInput,
-) -> Vec<PenaltyMatrix> {
-    let p_wiggle = wiggle_block.design.ncols();
-    wiggle_block.penalties.iter().map(|spec| spec.to_penalty_matrix(p_wiggle)).collect()
+    let constant = |eta: f64| Array1::from_elem(y.len(), eta);
+    Ok([
+        project_into_block(threshold, &constant(eta_t), weights)?,
+        project_into_block(log_sigma, &constant(0.0), weights)?,
+    ])
 }
 
 /// The unit-scale threshold `eta_t` whose fitted probability is `probability`.
@@ -706,102 +309,6 @@ mod warm_start_prevalence_tests {
     }
 }
 
-pub(crate) fn weighted_binomial_prevalence(
-    y: &Array1<f64>,
-    weights: &Array1<f64>,
-) -> Result<f64, String> {
-    if y.len() != weights.len() {
-        return Err(GamlssError::DimensionMismatch { reason: format!(
-            "binomial location-scale warm start dimension mismatch: y has length {}, weights have length {}",
-            y.len(),
-            weights.len()
-        ) }.into());
-    }
-    let mut weight_sum = 0.0;
-    let mut success_sum = 0.0;
-    for (&yi, &wi) in y.iter().zip(weights.iter()) {
-        if !yi.is_finite() {
-            return Err(GamlssError::NonFinite {
-                reason: format!(
-                    "binomial location-scale warm start encountered non-finite response {yi}"
-                ),
-            }
-            .into());
-        }
-        if !wi.is_finite() || wi < 0.0 {
-            return Err(GamlssError::InvalidInput {
-                reason: format!(
-                    "binomial location-scale warm start requires finite non-negative weights; weight={wi}"
-                ),
-            }
-            .into());
-        }
-        if wi > 0.0 {
-            weight_sum += wi;
-            success_sum += wi * yi;
-        }
-    }
-    if !weight_sum.is_finite() || weight_sum <= 0.0 {
-        return Err(
-            "binomial location-scale warm start requires positive total weight".to_string(),
-        );
-    }
-    Ok(success_sum / weight_sum)
-}
-
-pub(crate) fn project_constant_eta_into_block(
-    block: &ParameterBlockSpec,
-    weights: &Array1<f64>,
-    eta: f64,
-) -> Result<Array1<f64>, String> {
-    // A zero-width block (the intercept-only binomial log-σ once its gauge
-    // constant is removed) has no coefficient to project onto.
-    if block.design.ncols() == 0 {
-        return Ok(Array1::zeros(0));
-    }
-    let target_eta = Array1::from_elem(block.design.nrows(), eta);
-    solve_penalizedweighted_projection(
-        &block.design,
-        &block.offset,
-        &target_eta,
-        weights,
-        &block.penalties,
-        &block.initial_log_lambdas,
-        1e-10,
-    )
-}
-
-// Deterministic warm start for the binomial location-scale model. This stays
-// out of the optimizer: it projects a prevalence-matched threshold and neutral
-// log-sigma value into the actual penalized block spaces.
-pub(crate) fn binomial_location_scalewarm_start(
-    y: &Array1<f64>,
-    weights: &Array1<f64>,
-    link_kind: &InverseLink,
-    threshold_block: &ParameterBlockSpec,
-    log_sigma_block: &ParameterBlockSpec,
-    mean_beta_hint: Option<&Array1<f64>>,
-    noise_beta_hint: Option<&Array1<f64>>,
-) -> Result<(Array1<f64>, Array1<f64>), String> {
-    if let (Some(mean_beta), Some(noise_beta)) = (mean_beta_hint, noise_beta_hint) {
-        return Ok((mean_beta.clone(), noise_beta.clone()));
-    }
-
-    let beta_threshold = match mean_beta_hint {
-        Some(beta) => beta.clone(),
-        None => {
-            let prevalence = weighted_binomial_prevalence(y, weights)?;
-            let eta_t = binomial_location_scale_threshold_from_probability(link_kind, prevalence)?;
-            project_constant_eta_into_block(threshold_block, weights, eta_t)?
-        }
-    };
-    let beta_log_sigma = match noise_beta_hint {
-        Some(beta) => beta.clone(),
-        None => project_constant_eta_into_block(log_sigma_block, weights, 0.0)?,
-    };
-    Ok((beta_threshold, beta_log_sigma))
-}
-
 #[derive(Clone)]
 pub struct GaussianLocationScaleTermSpec {
     pub y: Array1<f64>,
@@ -813,19 +320,6 @@ pub struct GaussianLocationScaleTermSpec {
 }
 
 #[derive(Clone)]
-pub(crate) struct GaussianLocationScaleWiggleTermSpec {
-    pub y: Array1<f64>,
-    pub weights: Array1<f64>,
-    pub meanspec: TermCollectionSpec,
-    pub log_sigmaspec: TermCollectionSpec,
-    pub mean_offset: Array1<f64>,
-    pub log_sigma_offset: Array1<f64>,
-    pub wiggle_knots: Array1<f64>,
-    pub wiggle_degree: usize,
-    pub wiggle_block: ParameterBlockInput,
-}
-
-#[derive(Clone)]
 pub struct BinomialLocationScaleTermSpec {
     pub y: Array1<f64>,
     pub weights: Array1<f64>,
@@ -834,20 +328,6 @@ pub struct BinomialLocationScaleTermSpec {
     pub log_sigmaspec: TermCollectionSpec,
     pub threshold_offset: Array1<f64>,
     pub log_sigma_offset: Array1<f64>,
-}
-
-#[derive(Clone)]
-pub(crate) struct BinomialLocationScaleWiggleTermSpec {
-    pub y: Array1<f64>,
-    pub weights: Array1<f64>,
-    pub link_kind: InverseLink,
-    pub thresholdspec: TermCollectionSpec,
-    pub log_sigmaspec: TermCollectionSpec,
-    pub threshold_offset: Array1<f64>,
-    pub log_sigma_offset: Array1<f64>,
-    pub wiggle_knots: Array1<f64>,
-    pub wiggle_degree: usize,
-    pub wiggle_block: ParameterBlockInput,
 }
 
 #[derive(Clone, Debug)]
@@ -1079,196 +559,238 @@ fn mean_wiggle_specs(
     ])
 }
 
-pub(crate) trait LocationScaleFamilyBuilder {
+/// What every location-scale model is made of, whatever its likelihood: a response with its prior
+/// weights, and a formula with its offset for the location and for the scale. The scale is on its
+/// logarithm; a dispersion family has the logarithm of the precision there.
+pub(crate) struct LocationScaleTermSpec {
+    pub(crate) y: Array1<f64>,
+    pub(crate) weights: Array1<f64>,
+    pub(crate) meanspec: TermCollectionSpec,
+    pub(crate) noisespec: TermCollectionSpec,
+    pub(crate) mean_offset: Array1<f64>,
+    pub(crate) noise_offset: Array1<f64>,
+}
+
+/// A solver for the blocks of `F`.
+pub(crate) type FitBlocks<F> = fn(
+    &F,
+    &[ParameterBlockSpec],
+    &BlockwiseFitOptions,
+) -> Result<UnifiedFitResult, CustomFamilyError>;
+
+/// What a likelihood adds to the two formulas of a [`LocationScaleTermSpec`].
+pub(crate) trait LocationScaleLikelihood {
     type Family: CustomFamily + Clone + Send + Sync + 'static;
 
-    fn meanspec(&self) -> &TermCollectionSpec;
-    fn noisespec(&self) -> &TermCollectionSpec;
+    /// The names of the location block and of the scale block.
+    const BLOCK_NAMES: [&'static str; 2];
 
-    fn build_blocks(
+    /// Whether a constant on the scale block leaves the likelihood unchanged. Its formula must then
+    /// have no intercept ([`binomial_log_sigma_gauge_spec`]).
+    const SCALE_LEVEL_IS_GAUGE: bool = false;
+
+    /// `fit_custom_family`, or `fit_custom_family_arming_on_evidence` for a family with a
+    /// Jeffreys/Firth prior (#979).
+    const FIT: FitBlocks<Self::Family>;
+
+    /// The family over the realized designs of the location and of the scale.
+    fn family(&self, spec: &LocationScaleTermSpec, designs: [&DesignMatrix; 2]) -> Self::Family;
+
+    /// The coefficients at which the first fit of both blocks starts.
+    fn start(
         &self,
-        theta: &Array1<f64>,
-        mean_design: &TermCollectionDesign,
-        noise_design: &TermCollectionDesign,
-        mean_beta_hint: Option<Array1<f64>>,
-        noise_beta_hint: Option<Array1<f64>>,
-    ) -> Result<Vec<ParameterBlockSpec>, String>;
+        spec: &LocationScaleTermSpec,
+        mean: &ParameterBlockSpec,
+        noise: &ParameterBlockSpec,
+    ) -> Result<[Array1<f64>; 2], String>;
 
-    fn build_family(
-        &self,
-        mean_design: &TermCollectionDesign,
-        noise_design: &TermCollectionDesign,
-    ) -> Self::Family;
-
-    /// Fit this builder's family over `blocks` at the caller's options. A family
-    /// whose Jeffreys/Firth prior arms on evidence overrides this with
-    /// `fit_custom_family_arming_on_evidence` (#979). The solver's
-    /// `CustomFamilyError` is carried whole (#2937).
-    fn fit_blocks(
-        &self,
-        family: &Self::Family,
-        blocks: &[ParameterBlockSpec],
-        options: &BlockwiseFitOptions,
-    ) -> Result<UnifiedFitResult, FitFailure> {
-        fit_custom_family(family, blocks, options).map_err(FitFailure::from)
-    }
-
-    /// The link-wiggle block this model carries after its two primary blocks.
-    fn wiggle_block(&self) -> Option<&ParameterBlockInput> {
+    /// The link wiggle, the model's third block.
+    fn wiggle(&self) -> Option<&SelectedWiggleBasis> {
         None
-    }
-
-    /// The certified pilot mode a refit of a nested model enters from (#2940).
-    fn nested_start(&self) -> Option<&LocationScaleNestedStart> {
-        None
-    }
-
-    /// Each block's spatial ψ derivatives. The wiggle block contributes none of
-    /// its own: ψ moves it only through the realized mean and noise designs, which
-    /// perturb the index and so the basis `B(q)`, and the families' joint ψ hooks
-    /// rebuild that from the two primary payloads.
-    fn build_psiderivative_blocks(
-        &self,
-        data: ndarray::ArrayView2<'_, f64>,
-        meanspec: &TermCollectionSpec,
-        noisespec: &TermCollectionSpec,
-        mean_design: &TermCollectionDesign,
-        noise_design: &TermCollectionDesign,
-    ) -> Result<Vec<Vec<CustomFamilyBlockPsiDerivative>>, String> {
-        let mut blocks = vec![
-            build_block_spatial_psi_derivatives(data, meanspec, mean_design)?
-                .ok_or("missing location-scale mean spatial psi derivatives")?,
-            build_block_spatial_psi_derivatives(data, noisespec, noise_design)?
-                .ok_or("missing location-scale noise spatial psi derivatives")?,
-        ];
-        blocks.extend(self.wiggle_block().map(|_| Vec::new()));
-        Ok(blocks)
     }
 }
 
-/// Append the link-wiggle block to a model's two primary blocks.
+/// The blocks of a location-scale model at the log strengths `rho`, in the order
+/// `[location | scale | wiggle]` for both. They start at `mode` if one is known, else where the
+/// likelihood puts them.
 ///
-/// The dynamic monotone wiggle basis is regenerated at full raw width every inner
-/// iteration and asserts `x.ncols() == spec.design.ncols()` in `block_geometry`, so
-/// it cannot tolerate a canonical-gauge column drop. The level direction the
-/// I-spline shares with the primary blocks is therefore routed onto them: their
-/// static designs are column-reducible and lifted back via the canonical per-block
-/// transform `T`. Both get a lower gauge priority than the wiggle block's, which
-/// `build_location_scale_wiggle_block` fixes at 100.
-fn append_link_wiggle_block(
-    (mut mean, mut noise): (ParameterBlockSpec, ParameterBlockSpec),
-    wiggle: &ParameterBlockInput,
-    log_lambdas: Array1<f64>,
+/// The scale block takes its formula's design raw. Residualizing it against the location design,
+/// `X_σ → (I − P_{X_μ}) X_σ`, would impose a constraint that the likelihood does not carry:
+///
+/// * Gaussian, `L(μ, η) = ½ Σ_i [(y_i − μ_i)² e^{−2η_i} + 2η_i]`: β_μ and β_σ enter
+///   through different sufficient statistics (residual and residual²), so a shared
+///   basis is identified.
+/// * Binomial, `q = −η_t·e^{−η_σ}`: the likelihood sees the blocks only through `q`,
+///   whose tangent null space is `{(δη_t, δη_σ) : δη_t = η_t·δη_σ}`. A log-σ direction
+///   `f` is unidentified only where `η_t·f` lies in the threshold span. For the
+///   intercept that holds at every β ([`LocationScaleLikelihood::SCALE_LEVEL_IS_GAUGE`]). For any
+///   other `f` it holds only at a constant threshold, so a log-σ column the threshold also spans is
+///   identified whenever the threshold varies.
+///
+/// A scale column in the location's span would become zero, and its effect could not be fitted
+/// (#3015: noise `x3` beside `duchon(x2, x3)`, truth `σ = e^{0.3·x3}`).
+///
+/// Both blocks carry their formula's own penalties and no other. A likelihood that identifies the
+/// scale's intercept leaves it unpenalized: a ridge on it, or on the whole block, would be a prior on
+/// the level of σ in the units of the data, and a smoothing coordinate that the formula does not
+/// have (#1561).
+pub(crate) fn location_scale_blocks<L: LocationScaleLikelihood>(
+    spec: &LocationScaleTermSpec,
+    likelihood: &L,
+    rho: &Array1<f64>,
+    designs: [&TermCollectionDesign; 2],
+    mode: Option<[Array1<f64>; 2]>,
 ) -> Result<Vec<ParameterBlockSpec>, String> {
+    // `q = -eta_t*e^{-eta_s}` is unchanged by `(beta_t, b_0) -> (c*beta_t, b_0 + ln c)`, and the
+    // threshold's penalty, which scales as `c^2`, drives such an intercept to `sigma -> 0`. A
+    // caller that forgot the gauge would fit that collapse in silence.
+    if L::SCALE_LEVEL_IS_GAUGE && !designs[1].intercept_range.is_empty() {
+        return Err(GamlssError::UnsupportedConfiguration {
+            reason: format!(
+                "the {} design carries an intercept, which is the exact scale gauge of \
+                 q = -threshold / sigma; build it from binomial_log_sigma_gauge_spec",
+                L::BLOCK_NAMES[1]
+            ),
+        }
+        .into());
+    }
+    let wiggle = likelihood.wiggle().map(|wiggle| &wiggle.block);
+    let [k_mean, k_noise] = designs.map(|design| design.penalties.len());
+    let primary = k_mean + k_noise;
+    let expected = primary + wiggle.map_or(0, |block| block.penalties.len());
+    if rho.len() != expected {
+        return Err(GamlssError::DimensionMismatch {
+            reason: format!(
+                "location-scale blocks with {expected} penalties got {} log strengths",
+                rho.len()
+            ),
+        }
+        .into());
+    }
+    let block = |output: usize,
+                 offset: &Array1<f64>,
+                 log_lambdas: ArrayView1<'_, f64>|
+     -> Result<ParameterBlockSpec, String> {
+        let (name, design) = (L::BLOCK_NAMES[output], designs[output]);
+        driving_output(
+            ParameterBlockSpec {
+                name: name.to_string(),
+                design: design.design.clone(),
+                offset: design
+                    .compose_offset(offset.view(), name)
+                    .map_err(|error| error.to_string())?,
+                penalties: design.penalties_as_penalty_matrix(),
+                nullspace_dims: design.nullspace_dims.clone(),
+                initial_log_lambdas: log_lambdas.to_owned(),
+                linear_constraints: design.linear_constraints.clone(),
+                ..ParameterBlockSpec::defaults()
+            },
+            output,
+        )
+    };
+    let mut mean = block(0, &spec.mean_offset, rho.slice(s![..k_mean]))?;
+    let mut noise = block(1, &spec.noise_offset, rho.slice(s![k_mean..primary]))?;
+    let [mean_beta, noise_beta] = match mode {
+        Some(mode) => mode,
+        None => likelihood.start(spec, &mean, &noise)?,
+    };
+    mean.initial_beta = Some(mean_beta);
+    noise.initial_beta = Some(noise_beta);
+    let Some(wiggle) = wiggle else {
+        return Ok(vec![mean, noise]);
+    };
+
+    // The dynamic monotone wiggle basis is regenerated at full raw width every inner iteration and
+    // asserts `x.ncols() == spec.design.ncols()` in `block_geometry`, so it cannot tolerate a
+    // canonical-gauge column drop. The level direction the I-spline shares with the primary blocks
+    // is therefore routed onto them: their static designs are column-reducible and lifted back via
+    // the canonical per-block transform `T`. Both get a lower gauge priority than the wiggle's.
     mean.gauge_priority = LINK_WIGGLE_GAUGE_PRIORITY;
     noise.gauge_priority = LINK_WIGGLE_GAUGE_PRIORITY;
-    let wiggle = build_location_scale_wiggle_block(
-        "wiggle",
-        wiggle.design.clone(),
-        wiggle.offset.clone(),
-        wiggle_block_penalty_matrices(wiggle),
-        wiggle.nullspace_dims.clone(),
-        log_lambdas,
-        wiggle.initial_beta.clone(),
-        mean.design.nrows(),
-    )?;
+    let mut wiggle = ParameterBlockInput {
+        initial_log_lambdas: Some(rho.slice(s![primary..]).to_owned()),
+        ..wiggle.clone()
+    }
+    .intospec("wiggle")?;
+    // The wiggle bends the inverse link and has no linear effect of its own on either output.
+    wiggle.jacobian_callback = Some(Arc::new(AdditiveBlockJacobian {
+        design: Arc::new(Array2::zeros((mean.design.nrows(), wiggle.design.ncols()))),
+        own_output: 0,
+        n_family_outputs: LOCATION_SCALE_N_OUTPUTS,
+    }));
     Ok(vec![mean, noise, wiggle])
 }
 
-pub(crate) fn fit_location_scale_terms<B: LocationScaleFamilyBuilder>(
+/// Fits a location-scale model: its coefficients, its smoothing strengths and the length scales it
+/// learns. A refit starts at `nested_start`, the mode of the model it nests.
+pub(crate) fn fit_location_scale_terms<L: LocationScaleLikelihood>(
     data: ndarray::ArrayView2<'_, f64>,
-    builder: B,
+    spec: LocationScaleTermSpec,
+    likelihood: L,
+    nested_start: Option<LocationScaleNestedStart>,
     options: &BlockwiseFitOptions,
     kappa_options: &SpatialLengthScaleOptimizationOptions,
 ) -> Result<BlockwiseTermFitResult, FitFailure> {
-    // Large-n location-scale fits keep the caller's explicit Hessian request.
-    // The unified REML evaluator chooses a dense or matrix-free exact
-    // representation from the realized (n, p, K) work model, so there is no
-    // large-scale downgrade to BFGS here.
+    // The mode that the next fit of the coefficients starts from.
+    let last_mode = std::cell::RefCell::new(nested_start.as_ref().map(|start| start.betas.clone()));
+    // The wiggle block is the engine's own, so a refusal here is an engine defect.
+    let wiggle_rho0 = likelihood
+        .wiggle()
+        .map_or_else(|| Ok(Array1::zeros(0)), |wiggle| initial_log_lambdas_orzeros(&wiggle.block))
+        .map_err(assembly_failure)?;
 
-    // A refit of a nested model starts its coefficients at the pilot's mode.
-    let nested_start = builder.nested_start();
-    let mean_beta_hint =
-        std::cell::RefCell::new(nested_start.map(|start| start.mean_beta.clone()));
-    let noise_beta_hint =
-        std::cell::RefCell::new(nested_start.map(|start| start.noise_beta.clone()));
-    // The only extra seeds are the selected link-wiggle block's, which the
-    // engine built itself, so a refusal here is an engine defect.
-    let extra_rho0 = builder
-        .wiggle_block()
-        .map_or_else(|| Ok(Array1::zeros(0)), initial_log_lambdas_orzeros)
-        .map_err(|reason| FitFailure::raised(FailureCategory::Invariant, reason))?;
-
-    let mean_boot_design = build_term_collection_design(data, builder.meanspec())?;
-    let noise_boot_design = build_term_collection_design(data, builder.noisespec())?;
-    let mean_penalty_count = mean_boot_design.penalties.len();
-    let noise_penalty_count = noise_boot_design.penalties.len();
-
-    // The exact path evaluates the full profiled/Laplace objective over
-    // theta = [rho, psi] with the joint Hessian ARC and the mint require.
-    let rho_seed = two_block_rho_seed(
-        mean_penalty_count,
-        noise_penalty_count,
-        extra_rho0.as_slice().unwrap_or(&[]),
-    );
-    // The blocks realized at the seed: every block that owns a ρ
-    // coordinate, the noise ridge and the link wiggle included. The search
-    // takes its ρ domain from them by the #2812 law `fit_custom_family`
-    // applies to the same blocks (#2902 item 15). It doesn't depend on ρ:
-    // it is a function of each block's design and penalties only.
-    let seed_blocks = builder
-        .build_blocks(
-            &rho_seed,
-            &mean_boot_design,
-            &noise_boot_design,
-            mean_beta_hint.borrow().clone(),
-            noise_beta_hint.borrow().clone(),
-        )
-        .map_err(|reason| FitFailure::raised(FailureCategory::Invariant, reason))?;
-    let (rho_lower, rho_upper) =
-        crate::fit_orchestration::drivers::realized_blocks_rho_domain(
-            &seed_blocks,
-            options,
-            rho_seed.len(),
-        )?;
-    let rho_seed = match builder.nested_start() {
-        Some(start) => start.warm_rho_seed(
-            rho_seed,
-            mean_penalty_count + noise_penalty_count,
-            &rho_lower,
-            &rho_upper,
-        )?,
+    let mean_boot_design = build_term_collection_design(data, &spec.meanspec)?;
+    let noise_boot_design = build_term_collection_design(data, &spec.noisespec)?;
+    let shared = mean_boot_design.penalties.len() + noise_boot_design.penalties.len();
+    // Every penalty of the two formulas starts at unit strength.
+    let mut rho_seed = Array1::<f64>::zeros(shared + wiggle_rho0.len());
+    rho_seed.slice_mut(s![shared..]).assign(&wiggle_rho0);
+    // The search takes its ρ domain from the blocks realized at the seed, every block that owns a ρ
+    // coordinate, by the #2812 law `fit_custom_family` applies to the same blocks (#2902 item 15).
+    // It doesn't depend on ρ: it is a function of each block's design and penalties only.
+    let seed_blocks = location_scale_blocks(
+        &spec,
+        &likelihood,
+        &rho_seed,
+        [&mean_boot_design, &noise_boot_design],
+        last_mode.borrow().clone(),
+    )
+    .map_err(assembly_failure)?;
+    let (rho_lower, rho_upper) = crate::fit_orchestration::drivers::realized_blocks_rho_domain(
+        &seed_blocks,
+        options,
+        rho_seed.len(),
+    )?;
+    let rho_seed = match &nested_start {
+        Some(start) => start.warm_rho_seed(rho_seed, shared, &rho_lower, &rho_upper)?,
         None => rho_seed,
     };
-    let joint_setup = build_two_block_exact_joint_setup(
+    let joint_setup = build_location_scale_exact_joint_setup(
         data,
-        builder.meanspec(),
-        builder.noisespec(),
+        &[&spec.meanspec, &spec.noisespec],
         rho_seed,
         rho_lower,
         rho_upper,
     )?;
-    let mean_terms = spatial_length_scale_term_indices(builder.meanspec());
-    let noise_terms = spatial_length_scale_term_indices(builder.noisespec());
-    // The blocks at ρ, entered from the last mode; the first blocks' own starts
-    // become the hints where nothing better is known yet.
-    let hinted_blocks = |rho: &Array1<f64>,
-                         designs: &[TermCollectionDesign]|
+    let term_specs = [spec.meanspec.clone(), spec.noisespec.clone()];
+    let spatial_terms = term_specs.each_ref().map(spatial_length_scale_term_indices);
+
+    // The blocks at ρ, entered from the last mode; the first blocks' own start is the first mode.
+    let blocks_at = |rho: &Array1<f64>,
+                     designs: &[TermCollectionDesign]|
      -> Result<Vec<ParameterBlockSpec>, String> {
-        let blocks = builder.build_blocks(
-            rho,
-            &designs[0],
-            &designs[1],
-            mean_beta_hint.borrow().clone(),
-            noise_beta_hint.borrow().clone(),
-        )?;
-        for (hint, block) in [&mean_beta_hint, &noise_beta_hint].into_iter().zip(&blocks) {
-            let mut hint = hint.borrow_mut();
-            if hint.is_none() {
-                hint.clone_from(&block.initial_beta);
-            }
+        let known = last_mode.borrow().clone();
+        let first = known.is_none();
+        let blocks =
+            location_scale_blocks(&spec, &likelihood, rho, [&designs[0], &designs[1]], known)?;
+        if first {
+            let started = blocks[0].initial_beta.clone().zip(blocks[1].initial_beta.clone());
+            *last_mode.borrow_mut() = started.map(|(mean, noise)| [mean, noise]);
         }
         Ok(blocks)
+    };
+    let family_at = |designs: &[TermCollectionDesign]| {
+        likelihood.family(&spec, [&designs[0].design, &designs[1].design])
     };
     // Every evaluation starts from the certified mode of the accepted outer iterate, never from
     // the last trial's: a trial the optimizer rejected would otherwise choose the inner mode of
@@ -1279,87 +801,36 @@ pub(crate) fn fit_location_scale_terms<B: LocationScaleFamilyBuilder>(
     );
     let mut solved = optimize_spatial_length_scale_exact_joint_typed(
         data,
-        &[builder.meanspec().clone(), builder.noisespec().clone()],
-        &[mean_terms, noise_terms],
+        &term_specs,
+        &spatial_terms,
         kappa_options,
         &joint_setup,
         true,
         Some(walk_signals),
-        // The final coefficient fit: the solver's error is carried whole
-        // (#2937). Its blocks are built from designs the engine built
-        // from a validated spec, so failing to build them, or a fit
-        // missing its own blocks, is an engine defect.
-        |theta,
-         specs: &[TermCollectionSpec],
-         designs: &[TermCollectionDesign],
-         provenance| {
-            assert_eq!(
-                specs.len(),
-                2,
-                "joint spatial closure expects exactly two block specs (mean, noise); got {}",
-                specs.len(),
-            );
-            assert_eq!(
-                designs.len(),
-                2,
-                "joint spatial closure expects exactly two block designs (mean, noise); got {}",
-                designs.len(),
-            );
+        // The final coefficient fit: the solver's error is carried whole (#2937). Its blocks are
+        // built from designs the engine built from a validated spec, so failing to build them is an
+        // engine defect.
+        |theta, _: &[TermCollectionSpec], designs: &[TermCollectionDesign], provenance| {
             let rho = theta.slice(s![..joint_setup.rho_dim()]).to_owned();
-            let fit = {
-                let blocks = hinted_blocks(&rho, designs)
-                    .map_err(|reason| FitFailure::raised(FailureCategory::Invariant, reason))?;
-                let family = builder.build_family(&designs[0], &designs[1]);
-                // Branch on whether the κ optimizer drives rho.
-                //
-                // * `log_kappa_dim() > 0 && kappa_options.enabled` ⇒
-                //   the outer (ρ, ψ) optimizer is active and
-                //   passes each candidate ρ to this closure;
-                //   the inner fit must hold log-lambdas fixed
-                //   at the supplied ρ so the outer derivative
-                //   has a well-defined directional gradient.
-                //
-                // * Otherwise (κ disabled via the locked-κ
-                //   short-circuit, or no spatial terms at all)
-                //   the fast path in
-                //   `optimize_spatial_length_scale_exact_joint_typed`
-                //   calls this closure exactly once at
-                //   `theta = theta0`; ρ must still be optimized
-                //   from data because the user never pinned it.
-                //   `fit_custom_family` performs the joint
-                //   ρ + coefficient REML fit at the user's
-                //   (now-fixed) kernel scale, which is the
-                //   intended behaviour when `length_scale=…` is
-                //   set on every spatial term.
-                if joint_setup.log_kappa_dim() > 0 && kappa_options.enabled {
-                    let (certified_outer, mode) = match provenance {
-                        SpatialFitProvenance::Certified { outer, mode } => (outer, mode),
-                        SpatialFitProvenance::NoOuterOptimization => {
-                            return Err(FitFailure::raised(
-                                FailureCategory::Invariant,
-                                "active GAMLSS spatial optimization returned no certified outer provenance",
-                            ));
-                        }
-                    };
-                    fit_custom_family_fixed_log_lambdas_from_owned_mode(
-                        &family,
-                        &blocks,
-                        options,
-                        mode,
-                        theta,
-                        certified_outer,
-                    )?
-                } else {
-                    builder.fit_blocks(&family, &blocks, options)?
-                }
+            let blocks = blocks_at(&rho, designs).map_err(assembly_failure)?;
+            let family = family_at(designs);
+            // With length scales to learn, the outer search over (ρ, ψ) has chosen ρ, and the fit
+            // holds it. Without, this runs once, at the seed, and the fit still has to choose ρ.
+            let fit = if joint_setup.log_kappa_dim() > 0 && kappa_options.enabled {
+                let SpatialFitProvenance::Certified { outer, mode } = provenance else {
+                    return Err(assembly_failure(
+                        "active GAMLSS spatial optimization returned no certified outer provenance"
+                            .to_string(),
+                    ));
+                };
+                fit_custom_family_fixed_log_lambdas_from_owned_mode(
+                    &family, &blocks, options, mode, theta, outer,
+                )?
+            } else {
+                (L::FIT)(&family, &blocks, options)?
             };
-            // Every location-scale family orders its blocks [mean, noise, ...].
-            for (index, hint) in [&mean_beta_hint, &noise_beta_hint].into_iter().enumerate() {
-                let state = fit.block_states.get(index).ok_or_else(|| {
-                    assembly_failure(format!("location-scale fit is missing block {index}"))
-                })?;
-                *hint.borrow_mut() = Some(state.beta.clone());
-            }
+            let found = primary_states(&fit)?.map(|state| state.beta.clone());
+            *last_mode.borrow_mut() = Some(found);
             Ok(fit)
         },
         |theta,
@@ -1369,17 +840,10 @@ pub(crate) fn fit_location_scale_terms<B: LocationScaleFamilyBuilder>(
          _| {
             use gam_problem::EvalMode;
             let rho = theta.slice(s![..joint_setup.rho_dim()]).to_owned();
-            let blocks = hinted_blocks(&rho, designs)?;
-            let family = builder.build_family(&designs[0], &designs[1]);
-            let psiderivative_blocks = builder.build_psiderivative_blocks(
-                data,
-                &specs[0],
-                &specs[1],
-                &designs[0],
-                &designs[1],
-            )?;
+            let blocks = blocks_at(&rho, designs)?;
+            let family = family_at(designs);
             let hyper_layout = crate::custom_family::CustomFamilyHyperLayout::new(
-                psiderivative_blocks,
+                location_scale_psi_blocks(data, specs, designs, likelihood.wiggle().is_some())?,
                 Vec::new(),
                 theta.slice(s![joint_setup.rho_dim()..]).to_owned(),
             )?;
@@ -1434,6 +898,28 @@ pub(crate) fn fit_location_scale_terms<B: LocationScaleFamilyBuilder>(
     .map_err(assembly_failure)
 }
 
+/// Each block's spatial ψ derivatives. The wiggle block contributes none of its own: ψ moves it
+/// only through the realized mean and noise designs, which perturb the index and so the basis
+/// `B(q)`, and the families' joint ψ hooks rebuild that from the two primary payloads.
+fn location_scale_psi_blocks(
+    data: ndarray::ArrayView2<'_, f64>,
+    specs: &[TermCollectionSpec],
+    designs: &[TermCollectionDesign],
+    has_wiggle: bool,
+) -> Result<Vec<Vec<CustomFamilyBlockPsiDerivative>>, String> {
+    let mut blocks = Vec::with_capacity(3);
+    for ((spec, design), name) in specs.iter().zip(designs).zip(["location", "scale"]) {
+        blocks.push(
+            build_block_spatial_psi_derivatives(data, spec, design)?
+                .ok_or_else(|| format!("missing {name} spatial psi derivatives"))?,
+        );
+    }
+    if has_wiggle {
+        blocks.push(Vec::new());
+    }
+    Ok(blocks)
+}
+
 /// A fit result that failed its own assembly checks (finiteness, block count,
 /// shapes against its designs): an engine defect (#2937).
 pub(crate) fn assembly_failure(reason: String) -> FitFailure {
@@ -1452,341 +938,185 @@ pub(crate) fn wiggle_basis_failure(reason: String) -> FitFailure {
     FitFailure::raised(FailureCategory::Input, reason)
 }
 
-pub(crate) struct GaussianLocationScaleTermBuilder {
-    pub(crate) y: Array1<f64>,
-    pub(crate) weights: Array1<f64>,
-    /// σ floor of the fitted response, `gaussian_resolution_sigma_floor(y, weights)`.
+/// `σ = sigma_floor + e^{η}` around a mean on the response's scale. The floor is that of the fitted
+/// response, `gaussian_resolution_sigma_floor(y, weights)`.
+pub(crate) struct GaussianLocationScale {
     pub(crate) sigma_floor: f64,
-    pub(crate) meanspec: TermCollectionSpec,
-    pub(crate) noisespec: TermCollectionSpec,
-    pub(crate) mean_offset: Array1<f64>,
-    pub(crate) noise_offset: Array1<f64>,
 }
 
-impl LocationScaleFamilyBuilder for GaussianLocationScaleTermBuilder {
+impl LocationScaleLikelihood for GaussianLocationScale {
     type Family = GaussianLocationScaleFamily;
+    const BLOCK_NAMES: [&'static str; 2] = ["mu", "log_sigma"];
+    const FIT: FitBlocks<Self::Family> = fit_custom_family;
 
-    fn meanspec(&self) -> &TermCollectionSpec {
-        &self.meanspec
-    }
-
-    fn noisespec(&self) -> &TermCollectionSpec {
-        &self.noisespec
-    }
-
-    fn build_blocks(
+    fn family(
         &self,
-        theta: &Array1<f64>,
-        mean_design: &TermCollectionDesign,
-        noise_design: &TermCollectionDesign,
-        mean_beta_hint: Option<Array1<f64>>,
-        noise_beta_hint: Option<Array1<f64>>,
-    ) -> Result<Vec<ParameterBlockSpec>, String> {
-        let layout = GamlssLambdaLayout::two_block(
-            mean_design.penalties.len(),
-            noise_design.penalties.len(),
-        );
-        layout.validate_theta_len(theta.len(), "gaussian location-scale")?;
-        let (meanspec, noisespec) = build_gaussian_mean_and_scale_blocks(
-            &self.y,
-            &self.weights,
-            mean_design,
-            noise_design,
-            &self.mean_offset,
-            &self.noise_offset,
-            layout.mean_from(theta),
-            layout.noise_from(theta),
-            mean_beta_hint,
-            noise_beta_hint,
-            "GaussianLocationScale::build_blocks",
-        )?;
-        Ok(vec![meanspec, noisespec])
-    }
-
-    fn build_family(
-        &self,
-        mean_design: &TermCollectionDesign,
-        noise_design: &TermCollectionDesign,
+        spec: &LocationScaleTermSpec,
+        [mean, noise]: [&DesignMatrix; 2],
     ) -> Self::Family {
-        let preparednoise_design =
-            location_scale_log_sigma_design(&mean_design.design, &noise_design.design)
-                .expect("the location-scale log-sigma design should match block construction");
         GaussianLocationScaleFamily {
-            y: self.y.clone(),
-            weights: self.weights.clone(),
-            mu_design: Some(mean_design.design.clone()),
-            log_sigma_design: Some(preparednoise_design),
+            y: spec.y.clone(),
+            weights: spec.weights.clone(),
+            mu_design: Some(mean.clone()),
+            log_sigma_design: Some(noise.clone()),
             sigma_floor: self.sigma_floor,
             cached_row_scalars: std::sync::RwLock::new(None),
         }
     }
+
+    fn start(
+        &self,
+        spec: &LocationScaleTermSpec,
+        mean: &ParameterBlockSpec,
+        noise: &ParameterBlockSpec,
+    ) -> Result<[Array1<f64>; 2], String> {
+        gaussian_location_scale_start(spec, mean, noise)
+    }
 }
 
-pub(crate) struct GaussianLocationScaleWiggleTermBuilder {
-    pub(crate) y: Array1<f64>,
-    pub(crate) weights: Array1<f64>,
-    /// σ floor of the fitted response, `gaussian_resolution_sigma_floor(y, weights)`.
+/// [`GaussianLocationScale`] with a link wiggle on the mean.
+pub(crate) struct GaussianLocationScaleWiggle {
     pub(crate) sigma_floor: f64,
-    pub(crate) meanspec: TermCollectionSpec,
-    pub(crate) noisespec: TermCollectionSpec,
-    pub(crate) mean_offset: Array1<f64>,
-    pub(crate) noise_offset: Array1<f64>,
-    pub(crate) wiggle_knots: Array1<f64>,
-    pub(crate) wiggle_degree: usize,
-    pub(crate) wiggle_block: ParameterBlockInput,
-    /// The wiggle-free pilot's certified mode, which this model nests.
-    pub(crate) nested_start: LocationScaleNestedStart,
+    pub(crate) wiggle: SelectedWiggleBasis,
 }
 
-impl LocationScaleFamilyBuilder for GaussianLocationScaleWiggleTermBuilder {
+impl LocationScaleLikelihood for GaussianLocationScaleWiggle {
     type Family = GaussianLocationScaleWiggleFamily;
+    const BLOCK_NAMES: [&'static str; 2] = GaussianLocationScale::BLOCK_NAMES;
+    const FIT: FitBlocks<Self::Family> =
+        crate::custom_family::fit_custom_family_arming_on_evidence;
 
-    fn fit_blocks(
+    fn family(
         &self,
-        family: &Self::Family,
-        blocks: &[ParameterBlockSpec],
-        options: &BlockwiseFitOptions,
-    ) -> Result<UnifiedFitResult, FitFailure> {
-        crate::custom_family::fit_custom_family_arming_on_evidence(family, blocks, options)
-            .map_err(FitFailure::from)
-    }
-
-    fn meanspec(&self) -> &TermCollectionSpec {
-        &self.meanspec
-    }
-
-    fn noisespec(&self) -> &TermCollectionSpec {
-        &self.noisespec
-    }
-
-    fn wiggle_block(&self) -> Option<&ParameterBlockInput> {
-        Some(&self.wiggle_block)
-    }
-
-    fn nested_start(&self) -> Option<&LocationScaleNestedStart> {
-        Some(&self.nested_start)
-    }
-
-    fn build_blocks(
-        &self,
-        theta: &Array1<f64>,
-        mean_design: &TermCollectionDesign,
-        noise_design: &TermCollectionDesign,
-        mean_beta_hint: Option<Array1<f64>>,
-        noise_beta_hint: Option<Array1<f64>>,
-    ) -> Result<Vec<ParameterBlockSpec>, String> {
-        let layout = GamlssLambdaLayout::withwiggle(
-            mean_design.penalties.len(),
-            noise_design.penalties.len(),
-            self.wiggle_block.penalties.len(),
-        );
-        layout.validate_theta_len(theta.len(), "gaussian location-scale wiggle")?;
-        let primary = build_gaussian_mean_and_scale_blocks(
-            &self.y,
-            &self.weights,
-            mean_design,
-            noise_design,
-            &self.mean_offset,
-            &self.noise_offset,
-            layout.mean_from(theta),
-            layout.noise_from(theta),
-            mean_beta_hint,
-            noise_beta_hint,
-            "GaussianLocationScaleWiggle::build_blocks",
-        )?;
-        append_link_wiggle_block(primary, &self.wiggle_block, layout.wiggle_from(theta))
-    }
-
-    fn build_family(
-        &self,
-        mean_design: &TermCollectionDesign,
-        noise_design: &TermCollectionDesign,
+        spec: &LocationScaleTermSpec,
+        [mean, noise]: [&DesignMatrix; 2],
     ) -> Self::Family {
-        let preparednoise_design =
-            location_scale_log_sigma_design(&mean_design.design, &noise_design.design).expect(
-                "the location-scale log-sigma design should match wiggle block construction",
-            );
         GaussianLocationScaleWiggleFamily {
-            y: self.y.clone(),
-            weights: self.weights.clone(),
-            mu_design: Some(mean_design.design.clone()),
-            log_sigma_design: Some(preparednoise_design),
+            y: spec.y.clone(),
+            weights: spec.weights.clone(),
+            mu_design: Some(mean.clone()),
+            log_sigma_design: Some(noise.clone()),
             sigma_floor: self.sigma_floor,
-            wiggle_knots: self.wiggle_knots.clone(),
-            wiggle_degree: self.wiggle_degree,
+            wiggle_knots: self.wiggle.knots.clone(),
+            wiggle_degree: self.wiggle.degree,
             jeffreys_armed: true,
         }
     }
+
+    fn start(
+        &self,
+        spec: &LocationScaleTermSpec,
+        mean: &ParameterBlockSpec,
+        noise: &ParameterBlockSpec,
+    ) -> Result<[Array1<f64>; 2], String> {
+        gaussian_location_scale_start(spec, mean, noise)
+    }
+
+    fn wiggle(&self) -> Option<&SelectedWiggleBasis> {
+        Some(&self.wiggle)
+    }
 }
 
-pub(crate) struct BinomialLocationScaleTermBuilder {
-    pub(crate) y: Array1<f64>,
-    pub(crate) weights: Array1<f64>,
+/// A response in `[0, 1]` with probability `F(−threshold / σ)`.
+pub(crate) struct BinomialLocationScale {
     pub(crate) link_kind: InverseLink,
-    pub(crate) meanspec: TermCollectionSpec,
-    pub(crate) noisespec: TermCollectionSpec,
-    pub(crate) mean_offset: Array1<f64>,
-    pub(crate) noise_offset: Array1<f64>,
 }
 
-impl LocationScaleFamilyBuilder for BinomialLocationScaleTermBuilder {
+impl LocationScaleLikelihood for BinomialLocationScale {
     type Family = BinomialLocationScaleFamily;
+    const BLOCK_NAMES: [&'static str; 2] = ["threshold", "log_sigma"];
+    const SCALE_LEVEL_IS_GAUGE: bool = true;
+    const FIT: FitBlocks<Self::Family> =
+        crate::custom_family::fit_custom_family_arming_on_evidence;
 
-    fn fit_blocks(
+    fn family(
         &self,
-        family: &Self::Family,
-        blocks: &[ParameterBlockSpec],
-        options: &BlockwiseFitOptions,
-    ) -> Result<UnifiedFitResult, FitFailure> {
-        crate::custom_family::fit_custom_family_arming_on_evidence(family, blocks, options)
-            .map_err(FitFailure::from)
-    }
-
-    fn meanspec(&self) -> &TermCollectionSpec {
-        &self.meanspec
-    }
-
-    fn noisespec(&self) -> &TermCollectionSpec {
-        &self.noisespec
-    }
-
-    fn build_blocks(
-        &self,
-        theta: &Array1<f64>,
-        mean_design: &TermCollectionDesign,
-        noise_design: &TermCollectionDesign,
-        mean_beta_hint: Option<Array1<f64>>,
-        noise_beta_hint: Option<Array1<f64>>,
-    ) -> Result<Vec<ParameterBlockSpec>, String> {
-        let layout = GamlssLambdaLayout::two_block(
-            mean_design.penalties.len(),
-            noise_design.penalties.len(),
-        );
-        layout.validate_theta_len(theta.len(), "binomial location-scale")?;
-        let (thresholdspec, log_sigmaspec) = build_binomial_threshold_and_scale_blocks(
-            &self.y,
-            &self.weights,
-            &self.link_kind,
-            mean_design,
-            noise_design,
-            &self.mean_offset,
-            &self.noise_offset,
-            layout.mean_from(theta),
-            layout.noise_from(theta),
-            mean_beta_hint,
-            noise_beta_hint,
-            "BinomialLocationScale::build_blocks",
-        )?;
-        Ok(vec![thresholdspec, log_sigmaspec])
-    }
-
-    fn build_family(
-        &self,
-        mean_design: &TermCollectionDesign,
-        noise_design: &TermCollectionDesign,
+        spec: &LocationScaleTermSpec,
+        [threshold, log_sigma]: [&DesignMatrix; 2],
     ) -> Self::Family {
-        let raw_log_sigma_design =
-            location_scale_log_sigma_design(&mean_design.design, &noise_design.design)
-                .expect("the location-scale log-sigma design should match block construction");
         BinomialLocationScaleFamily {
-            y: self.y.clone(),
-            weights: self.weights.clone(),
+            y: spec.y.clone(),
+            weights: spec.weights.clone(),
             link_kind: self.link_kind.clone(),
-            threshold_design: Some(mean_design.design.clone()),
-            log_sigma_design: Some(raw_log_sigma_design),
+            threshold_design: Some(threshold.clone()),
+            log_sigma_design: Some(log_sigma.clone()),
             jeffreys_armed: false,
         }
     }
+
+    fn start(
+        &self,
+        spec: &LocationScaleTermSpec,
+        mean: &ParameterBlockSpec,
+        noise: &ParameterBlockSpec,
+    ) -> Result<[Array1<f64>; 2], String> {
+        binomial_location_scale_start(&self.link_kind, spec, mean, noise)
+    }
 }
 
-pub(crate) struct BinomialLocationScaleWiggleTermBuilder {
-    pub(crate) y: Array1<f64>,
-    pub(crate) weights: Array1<f64>,
+/// [`BinomialLocationScale`] with a link wiggle on `−threshold / σ`.
+pub(crate) struct BinomialLocationScaleWiggle {
     pub(crate) link_kind: InverseLink,
-    pub(crate) meanspec: TermCollectionSpec,
-    pub(crate) noisespec: TermCollectionSpec,
-    pub(crate) mean_offset: Array1<f64>,
-    pub(crate) noise_offset: Array1<f64>,
-    pub(crate) wiggle_knots: Array1<f64>,
-    pub(crate) wiggle_degree: usize,
-    pub(crate) wiggle_block: ParameterBlockInput,
+    pub(crate) wiggle: SelectedWiggleBasis,
 }
 
-impl LocationScaleFamilyBuilder for BinomialLocationScaleWiggleTermBuilder {
+impl LocationScaleLikelihood for BinomialLocationScaleWiggle {
     type Family = BinomialLocationScaleWiggleFamily;
+    const BLOCK_NAMES: [&'static str; 2] = BinomialLocationScale::BLOCK_NAMES;
+    const SCALE_LEVEL_IS_GAUGE: bool = true;
+    const FIT: FitBlocks<Self::Family> =
+        crate::custom_family::fit_custom_family_arming_on_evidence;
 
-    fn fit_blocks(
+    fn family(
         &self,
-        family: &Self::Family,
-        blocks: &[ParameterBlockSpec],
-        options: &BlockwiseFitOptions,
-    ) -> Result<UnifiedFitResult, FitFailure> {
-        crate::custom_family::fit_custom_family_arming_on_evidence(family, blocks, options)
-            .map_err(FitFailure::from)
-    }
-
-    fn meanspec(&self) -> &TermCollectionSpec {
-        &self.meanspec
-    }
-
-    fn noisespec(&self) -> &TermCollectionSpec {
-        &self.noisespec
-    }
-
-    fn wiggle_block(&self) -> Option<&ParameterBlockInput> {
-        Some(&self.wiggle_block)
-    }
-
-    fn build_blocks(
-        &self,
-        theta: &Array1<f64>,
-        mean_design: &TermCollectionDesign,
-        noise_design: &TermCollectionDesign,
-        mean_beta_hint: Option<Array1<f64>>,
-        noise_beta_hint: Option<Array1<f64>>,
-    ) -> Result<Vec<ParameterBlockSpec>, String> {
-        let layout = GamlssLambdaLayout::withwiggle(
-            mean_design.penalties.len(),
-            noise_design.penalties.len(),
-            self.wiggle_block.penalties.len(),
-        );
-        layout.validate_theta_len(theta.len(), "wiggle location-scale")?;
-        let primary = build_binomial_threshold_and_scale_blocks(
-            &self.y,
-            &self.weights,
-            &self.link_kind,
-            mean_design,
-            noise_design,
-            &self.mean_offset,
-            &self.noise_offset,
-            layout.mean_from(theta),
-            layout.noise_from(theta),
-            mean_beta_hint,
-            noise_beta_hint,
-            "BinomialLocationScaleWiggle::build_blocks",
-        )?;
-        append_link_wiggle_block(primary, &self.wiggle_block, layout.wiggle_from(theta))
-    }
-
-    fn build_family(
-        &self,
-        mean_design: &TermCollectionDesign,
-        noise_design: &TermCollectionDesign,
+        spec: &LocationScaleTermSpec,
+        [threshold, log_sigma]: [&DesignMatrix; 2],
     ) -> Self::Family {
-        let raw_log_sigma_design =
-            location_scale_log_sigma_design(&mean_design.design, &noise_design.design)
-                .expect("the location-scale log-sigma design should match block construction");
         BinomialLocationScaleWiggleFamily {
-            y: self.y.clone(),
-            weights: self.weights.clone(),
+            y: spec.y.clone(),
+            weights: spec.weights.clone(),
             link_kind: self.link_kind.clone(),
-            threshold_design: Some(mean_design.design.clone()),
-            log_sigma_design: Some(raw_log_sigma_design),
-            wiggle_knots: self.wiggle_knots.clone(),
-            wiggle_degree: self.wiggle_degree,
+            threshold_design: Some(threshold.clone()),
+            log_sigma_design: Some(log_sigma.clone()),
+            wiggle_knots: self.wiggle.knots.clone(),
+            wiggle_degree: self.wiggle.degree,
             jeffreys_armed: false,
         }
     }
+
+    fn start(
+        &self,
+        spec: &LocationScaleTermSpec,
+        mean: &ParameterBlockSpec,
+        noise: &ParameterBlockSpec,
+    ) -> Result<[Array1<f64>; 2], String> {
+        binomial_location_scale_start(&self.link_kind, spec, mean, noise)
+    }
+
+    fn wiggle(&self) -> Option<&SelectedWiggleBasis> {
+        Some(&self.wiggle)
+    }
+}
+
+/// The Gaussian spec as [`fit_location_scale_terms`] takes it, checked, with the σ floor of its
+/// response.
+fn gaussian_terms(
+    data: ndarray::ArrayView2<'_, f64>,
+    spec: GaussianLocationScaleTermSpec,
+    context: &str,
+) -> Result<(LocationScaleTermSpec, f64), FitFailure> {
+    validate_gaussian_location_scale_termspec(data, &spec, context).map_err(input_failure)?;
+    let sigma_floor = gaussian_resolution_sigma_floor(spec.y.view(), spec.weights.view())
+        .map_err(input_failure)?;
+    let terms = LocationScaleTermSpec {
+        y: spec.y,
+        weights: spec.weights,
+        meanspec: spec.meanspec,
+        noisespec: spec.log_sigmaspec,
+        mean_offset: spec.mean_offset,
+        noise_offset: spec.log_sigma_offset,
+    };
+    Ok((terms, sigma_floor))
 }
 
 pub(crate) fn fit_gaussian_location_scale_terms(
@@ -1795,59 +1125,9 @@ pub(crate) fn fit_gaussian_location_scale_terms(
     options: &BlockwiseFitOptions,
     kappa_options: &SpatialLengthScaleOptimizationOptions,
 ) -> Result<BlockwiseTermFitResult, FitFailure> {
-    validate_gaussian_location_scale_termspec(data, &spec, "fit_gaussian_location_scale_terms")
-        .map_err(input_failure)?;
-    let sigma_floor = gaussian_resolution_sigma_floor(spec.y.view(), spec.weights.view())
-        .map_err(input_failure)?;
-    fit_location_scale_terms(
-        data,
-        GaussianLocationScaleTermBuilder {
-            y: spec.y,
-            weights: spec.weights,
-            sigma_floor,
-            meanspec: spec.meanspec,
-            noisespec: spec.log_sigmaspec,
-            mean_offset: spec.mean_offset,
-            noise_offset: spec.log_sigma_offset,
-        },
-        options,
-        kappa_options,
-    )
-}
-
-pub(crate) fn fit_gaussian_location_scalewiggle_terms(
-    data: ndarray::ArrayView2<'_, f64>,
-    spec: GaussianLocationScaleWiggleTermSpec,
-    nested_start: LocationScaleNestedStart,
-    options: &BlockwiseFitOptions,
-    kappa_options: &SpatialLengthScaleOptimizationOptions,
-) -> Result<BlockwiseTermFitResult, FitFailure> {
-    validate_gaussian_location_scalewiggle_termspec(
-        data,
-        &spec,
-        "fit_gaussian_location_scalewiggle_terms",
-    )
-    .map_err(input_failure)?;
-    let sigma_floor = gaussian_resolution_sigma_floor(spec.y.view(), spec.weights.view())
-        .map_err(input_failure)?;
-    fit_location_scale_terms(
-        data,
-        GaussianLocationScaleWiggleTermBuilder {
-            y: spec.y,
-            weights: spec.weights,
-            sigma_floor,
-            meanspec: spec.meanspec,
-            noisespec: spec.log_sigmaspec,
-            mean_offset: spec.mean_offset,
-            noise_offset: spec.log_sigma_offset,
-            wiggle_knots: spec.wiggle_knots,
-            wiggle_degree: spec.wiggle_degree,
-            wiggle_block: spec.wiggle_block,
-            nested_start,
-        },
-        options,
-        kappa_options,
-    )
+    let (terms, sigma_floor) = gaussian_terms(data, spec, "fit_gaussian_location_scale_terms")?;
+    let likelihood = GaussianLocationScale { sigma_floor };
+    fit_location_scale_terms(data, terms, likelihood, None, options, kappa_options)
 }
 
 pub(crate) fn select_gaussian_location_scale_link_wiggle_basis_from_pilot(
@@ -1855,16 +1135,8 @@ pub(crate) fn select_gaussian_location_scale_link_wiggle_basis_from_pilot(
     wiggle_cfg: &WiggleBlockConfig,
     wiggle_penalty_orders: &[usize],
 ) -> Result<SelectedWiggleBasis, FitFailure> {
-    let q_seed = pilot
-        .fit
-        .block_states
-        .first()
-        .ok_or_else(|| {
-            assembly_failure("pilot Gaussian wiggle fit is missing mean block".to_string())
-        })?
-        .eta
-        .view();
-    select_wiggle_basis_from_seed(q_seed, wiggle_cfg, wiggle_penalty_orders)
+    let [mean, _] = primary_states(&pilot.fit)?;
+    select_wiggle_basis_from_seed(mean.eta.view(), wiggle_cfg, wiggle_penalty_orders)
         .map_err(wiggle_basis_failure)
 }
 
@@ -1875,40 +1147,19 @@ pub(crate) fn fit_gaussian_location_scale_terms_with_selected_wiggle(
     data: ndarray::ArrayView2<'_, f64>,
     spec: GaussianLocationScaleTermSpec,
     pilot: &BlockwiseTermFitResult,
-    selected_wiggle_basis: SelectedWiggleBasis,
+    wiggle: SelectedWiggleBasis,
     options: &BlockwiseFitOptions,
     kappa_options: &SpatialLengthScaleOptimizationOptions,
 ) -> Result<BlockwiseTermWiggleFitResult, FitFailure> {
-    let nested_start = LocationScaleNestedStart::from_gaussian_pilot(pilot)?;
-    let SelectedWiggleBasis {
-        knots: wiggle_knots,
-        degree: wiggle_degree,
-        block: wiggle_block,
-        ..
-    } = selected_wiggle_basis;
-    let solved = fit_gaussian_location_scalewiggle_terms(
-        data,
-        GaussianLocationScaleWiggleTermSpec {
-            y: spec.y,
-            weights: spec.weights,
-            meanspec: spec.meanspec,
-            log_sigmaspec: spec.log_sigmaspec,
-            mean_offset: spec.mean_offset,
-            log_sigma_offset: spec.log_sigma_offset,
-            wiggle_knots: wiggle_knots.clone(),
-            wiggle_degree,
-            wiggle_block,
-        },
-        nested_start,
-        options,
-        kappa_options,
-    )?;
-
-    Ok(BlockwiseTermWiggleFitResult {
-        fit: solved,
-        wiggle_knots,
-        wiggle_degree,
-    })
+    let context = "fit_gaussian_location_scale_terms_with_selected_wiggle";
+    let start = LocationScaleNestedStart::from_pilot(pilot)?;
+    validate_selected_wiggle(spec.y.len(), &wiggle, context).map_err(input_failure)?;
+    let (terms, sigma_floor) = gaussian_terms(data, spec, context)?;
+    let (wiggle_knots, wiggle_degree) = (wiggle.knots.clone(), wiggle.degree);
+    let likelihood = GaussianLocationScaleWiggle { sigma_floor, wiggle };
+    let fit =
+        fit_location_scale_terms(data, terms, likelihood, Some(start), options, kappa_options)?;
+    Ok(BlockwiseTermWiggleFitResult { fit, wiggle_knots, wiggle_degree })
 }
 
 /// Pin the exact likelihood gauge of the binomial location-scale predictor in
@@ -1944,61 +1195,34 @@ pub(crate) fn binomial_log_sigma_gauge_spec(mut spec: TermCollectionSpec) -> Ter
     spec
 }
 
+/// The binomial spec as [`fit_location_scale_terms`] takes it, checked, with its scale's gauge
+/// pinned.
+fn binomial_terms(
+    data: ndarray::ArrayView2<'_, f64>,
+    spec: BinomialLocationScaleTermSpec,
+    context: &str,
+) -> Result<(LocationScaleTermSpec, InverseLink), FitFailure> {
+    validate_binomial_location_scale_termspec(data, &spec, context).map_err(input_failure)?;
+    let terms = LocationScaleTermSpec {
+        y: spec.y,
+        weights: spec.weights,
+        meanspec: spec.thresholdspec,
+        noisespec: binomial_log_sigma_gauge_spec(spec.log_sigmaspec),
+        mean_offset: spec.threshold_offset,
+        noise_offset: spec.log_sigma_offset,
+    };
+    Ok((terms, spec.link_kind))
+}
+
 pub(crate) fn fit_binomial_location_scale_terms(
     data: ndarray::ArrayView2<'_, f64>,
     spec: BinomialLocationScaleTermSpec,
     options: &BlockwiseFitOptions,
     kappa_options: &SpatialLengthScaleOptimizationOptions,
 ) -> Result<BlockwiseTermFitResult, FitFailure> {
-    validate_binomial_location_scale_termspec(data, &spec, "fit_binomial_location_scale_terms")
-        .map_err(input_failure)?;
-    let noisespec = binomial_log_sigma_gauge_spec(spec.log_sigmaspec);
-    fit_location_scale_terms(
-        data,
-        BinomialLocationScaleTermBuilder {
-            y: spec.y,
-            weights: spec.weights,
-            link_kind: spec.link_kind,
-            meanspec: spec.thresholdspec,
-            noisespec,
-            mean_offset: spec.threshold_offset,
-            noise_offset: spec.log_sigma_offset,
-        },
-        options,
-        kappa_options,
-    )
-}
-
-pub(crate) fn fit_binomial_location_scalewiggle_terms(
-    data: ndarray::ArrayView2<'_, f64>,
-    spec: BinomialLocationScaleWiggleTermSpec,
-    options: &BlockwiseFitOptions,
-    kappa_options: &SpatialLengthScaleOptimizationOptions,
-) -> Result<BlockwiseTermFitResult, FitFailure> {
-    validate_binomial_location_scalewiggle_termspec(
-        data,
-        &spec,
-        "fit_binomial_location_scalewiggle_terms",
-    )
-    .map_err(input_failure)?;
-    let noisespec = binomial_log_sigma_gauge_spec(spec.log_sigmaspec);
-    fit_location_scale_terms(
-        data,
-        BinomialLocationScaleWiggleTermBuilder {
-            y: spec.y,
-            weights: spec.weights,
-            link_kind: spec.link_kind,
-            meanspec: spec.thresholdspec,
-            noisespec,
-            mean_offset: spec.threshold_offset,
-            noise_offset: spec.log_sigma_offset,
-            wiggle_knots: spec.wiggle_knots,
-            wiggle_degree: spec.wiggle_degree,
-            wiggle_block: spec.wiggle_block,
-        },
-        options,
-        kappa_options,
-    )
+    let (terms, link_kind) = binomial_terms(data, spec, "fit_binomial_location_scale_terms")?;
+    let likelihood = BinomialLocationScale { link_kind };
+    fit_location_scale_terms(data, terms, likelihood, None, options, kappa_options)
 }
 
 pub(crate) fn select_binomial_location_scale_link_wiggle_basis_from_pilot(
@@ -2006,22 +1230,9 @@ pub(crate) fn select_binomial_location_scale_link_wiggle_basis_from_pilot(
     wiggle_cfg: &WiggleBlockConfig,
     wiggle_penalty_orders: &[usize],
 ) -> Result<SelectedWiggleBasis, FitFailure> {
-    let eta_t = pilot
-        .fit
-        .block_states
-        .first()
-        .ok_or_else(|| assembly_failure("pilot fit is missing threshold block".to_string()))?
-        .eta
-        .view();
-    let eta_ls = pilot
-        .fit
-        .block_states
-        .get(1)
-        .ok_or_else(|| assembly_failure("pilot fit is missing log_sigma block".to_string()))?
-        .eta
-        .view();
-    let sigma = eta_ls.mapv(safe_exp);
-    let q_seed = Array1::from_iter(eta_t.iter().zip(sigma.iter()).map(|(&t, &s)| -t / s));
+    let [threshold, log_sigma] = primary_states(&pilot.fit)?;
+    let index = threshold.eta.iter().zip(&log_sigma.eta).map(|(&t, &eta)| -t / safe_exp(eta));
+    let q_seed = Array1::from_iter(index);
     select_wiggle_basis_from_seed(q_seed.view(), wiggle_cfg, wiggle_penalty_orders)
         .map_err(wiggle_basis_failure)
 }
@@ -2029,39 +1240,22 @@ pub(crate) fn select_binomial_location_scale_link_wiggle_basis_from_pilot(
 pub(crate) fn fit_binomial_location_scale_terms_with_selected_wiggle(
     data: ndarray::ArrayView2<'_, f64>,
     spec: BinomialLocationScaleTermSpec,
-    selected_wiggle_basis: SelectedWiggleBasis,
+    wiggle: SelectedWiggleBasis,
     options: &BlockwiseFitOptions,
     kappa_options: &SpatialLengthScaleOptimizationOptions,
 ) -> Result<BlockwiseTermWiggleFitResult, FitFailure> {
-    let SelectedWiggleBasis {
-        knots: wiggle_knots,
-        degree: wiggle_degree,
-        block: wiggle_block,
-        ..
-    } = selected_wiggle_basis;
-    let solved = fit_binomial_location_scalewiggle_terms(
-        data,
-        BinomialLocationScaleWiggleTermSpec {
-            y: spec.y,
-            weights: spec.weights,
-            link_kind: spec.link_kind,
-            thresholdspec: spec.thresholdspec,
-            log_sigmaspec: spec.log_sigmaspec,
-            threshold_offset: spec.threshold_offset,
-            log_sigma_offset: spec.log_sigma_offset,
-            wiggle_knots: wiggle_knots.clone(),
-            wiggle_degree,
-            wiggle_block,
-        },
-        options,
-        kappa_options,
-    )?;
-
-    Ok(BlockwiseTermWiggleFitResult {
-        fit: solved,
-        wiggle_knots,
-        wiggle_degree,
-    })
+    let context = "fit_binomial_location_scale_terms_with_selected_wiggle";
+    gam_terms::inference::formula_dsl::require_binomial_inverse_link_supports_joint_wiggle(
+        &spec.link_kind,
+        context,
+    )
+    .map_err(input_failure)?;
+    validate_selected_wiggle(spec.y.len(), &wiggle, context).map_err(input_failure)?;
+    let (terms, link_kind) = binomial_terms(data, spec, context)?;
+    let (wiggle_knots, wiggle_degree) = (wiggle.knots.clone(), wiggle.degree);
+    let likelihood = BinomialLocationScaleWiggle { link_kind, wiggle };
+    let fit = fit_location_scale_terms(data, terms, likelihood, None, options, kappa_options)?;
+    Ok(BlockwiseTermWiggleFitResult { fit, wiggle_knots, wiggle_degree })
 }
 
 pub(crate) fn select_binomial_mean_link_wiggle_basis_from_pilot(

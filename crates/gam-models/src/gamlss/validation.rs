@@ -2,10 +2,8 @@
 //! lengths, finiteness, response domains, and wiggle degree and knot count.
 
 use super::{
-    BinomialLocationScaleTermSpec, BinomialLocationScaleWiggleTermSpec, GamlssError,
-    GaussianLocationScaleTermSpec, GaussianLocationScaleWiggleTermSpec,
+    BinomialLocationScaleTermSpec, GamlssError, GaussianLocationScaleTermSpec, SelectedWiggleBasis,
 };
-use crate::parameter_block::ParameterBlockInput;
 use gam_terms::smooth::TermCollectionSpec;
 use ndarray::Array1;
 
@@ -45,31 +43,6 @@ pub(super) fn validate_binomial_response(y: &Array1<f64>, context: &str) -> Resu
         }
     }
     Ok(())
-}
-
-#[inline]
-pub(super) fn minimum_monotone_wiggle_knot_count(degree: usize) -> Result<usize, String> {
-    degree
-        .checked_add(1)
-        .and_then(|order| order.checked_mul(2))
-        .ok_or_else(|| "monotone wiggle knot-count overflow".to_string())
-}
-
-pub(super) fn validate_blockrows(
-    name: &str,
-    n: usize,
-    block: &ParameterBlockInput,
-) -> Result<(), String> {
-    validate_len_match(
-        &format!("block '{name}' offset vs response"),
-        n,
-        block.offset.len(),
-    )?;
-    validate_len_match(
-        &format!("block '{name}' design rows vs response"),
-        n,
-        block.design.nrows(),
-    )
 }
 
 pub(super) fn validate_term_datarows(
@@ -113,29 +86,27 @@ pub(super) fn validate_term_offset(
     Ok(())
 }
 
-/// Shared degree/knot-count guard for the location-scale *wiggle* term specs.
-///
-/// Both `validate_gaussian_location_scalewiggle_termspec` and
-/// `validate_binomial_location_scalewiggle_termspec` enforce the identical
-/// invariant — `wiggle_degree >= 2` and at least
-/// `minimum_monotone_wiggle_knot_count(degree)` knots — with byte-for-byte
-/// identical error strings. This is the single home for that check.
-pub(super) fn validate_wiggle_degree_and_knots(
+/// A link wiggle for `n` rows: its realized basis has one row for each, its degree is at least 2 and
+/// its knots reach at least from end to end.
+pub(super) fn validate_selected_wiggle(
+    n: usize,
+    wiggle: &SelectedWiggleBasis,
     context: &str,
-    wiggle_degree: usize,
-    wiggle_knots_len: usize,
 ) -> Result<(), String> {
-    if wiggle_degree < 2 {
+    validate_len_match("block 'wiggle' offset vs response", n, wiggle.block.offset.len())?;
+    validate_len_match("block 'wiggle' design rows vs response", n, wiggle.block.design.nrows())?;
+    let (degree, knots) = (wiggle.degree, wiggle.knots.len());
+    if degree < 2 {
         return Err(GamlssError::ConstraintViolation {
-            reason: format!("{context}: wiggle_degree must be >= 2, got {wiggle_degree}"),
+            reason: format!("{context}: wiggle_degree must be >= 2, got {degree}"),
         }
         .into());
     }
-    let minimum_knots = minimum_monotone_wiggle_knot_count(wiggle_degree)?;
-    if wiggle_knots_len < minimum_knots {
+    let minimum = 2 * (degree + 1);
+    if knots < minimum {
         return Err(GamlssError::DimensionMismatch {
             reason: format!(
-                "{context}: wiggle_knots must have at least {minimum_knots} entries for degree {wiggle_degree}, got {wiggle_knots_len}"
+                "{context}: wiggle_knots must have at least {minimum} entries for degree {degree}, got {knots}"
             ),
         }
         .into());
@@ -153,19 +124,6 @@ pub(super) fn validate_gaussian_location_scale_termspec(
     validate_term_offset(spec.y.len(), &spec.log_sigma_offset, "log_sigma_offset")
 }
 
-pub(super) fn validate_gaussian_location_scalewiggle_termspec(
-    data: ndarray::ArrayView2<'_, f64>,
-    spec: &GaussianLocationScaleWiggleTermSpec,
-    context: &str,
-) -> Result<(), String> {
-    let n = spec.y.len();
-    validate_term_weights(data, n, &spec.weights, context)?;
-    validate_term_offset(n, &spec.mean_offset, "mean_offset")?;
-    validate_term_offset(n, &spec.log_sigma_offset, "log_sigma_offset")?;
-    validate_blockrows("wiggle", n, &spec.wiggle_block)?;
-    validate_wiggle_degree_and_knots(context, spec.wiggle_degree, spec.wiggle_knots.len())
-}
-
 pub(super) fn validate_binomial_location_scale_termspec(
     data: ndarray::ArrayView2<'_, f64>,
     spec: &BinomialLocationScaleTermSpec,
@@ -177,25 +135,6 @@ pub(super) fn validate_binomial_location_scale_termspec(
     validate_binomial_response(&spec.y, context)?;
     validate_binomial_log_sigma_identifiable(&spec.log_sigmaspec, &spec.log_sigma_offset, context)?;
     Ok(())
-}
-
-pub(super) fn validate_binomial_location_scalewiggle_termspec(
-    data: ndarray::ArrayView2<'_, f64>,
-    spec: &BinomialLocationScaleWiggleTermSpec,
-    context: &str,
-) -> Result<(), String> {
-    let n = spec.y.len();
-    validate_term_weights(data, n, &spec.weights, context)?;
-    validate_term_offset(n, &spec.threshold_offset, "threshold_offset")?;
-    validate_term_offset(n, &spec.log_sigma_offset, "log_sigma_offset")?;
-    validate_binomial_response(&spec.y, context)?;
-    validate_binomial_log_sigma_identifiable(&spec.log_sigmaspec, &spec.log_sigma_offset, context)?;
-    validate_blockrows("wiggle", n, &spec.wiggle_block)?;
-    gam_terms::inference::formula_dsl::require_binomial_inverse_link_supports_joint_wiggle(
-        &spec.link_kind,
-        context,
-    )?;
-    validate_wiggle_degree_and_knots(context, spec.wiggle_degree, spec.wiggle_knots.len())
 }
 
 /// What Bernoulli data identify of log-σ: `q = −η_t·e^{−η_σ}` fixes a parametric

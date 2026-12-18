@@ -9,23 +9,19 @@ use super::likelihood_rows::{
     jeffreys_information_hooks, joint_hessian_hooks,
 };
 use super::{
-    BlockwiseTermFitResult, GamlssLambdaLayout, LOCATION_SCALE_N_OUTPUTS,
-    LocationScaleFamilyBuilder, build_location_scale_block, fit_location_scale_terms,
-    input_failure, solve_penalizedweighted_projection, spatial_length_scale_term_indices,
+    BlockwiseTermFitResult, FitBlocks, LocationScaleLikelihood, LocationScaleTermSpec,
+    fit_location_scale_terms, input_failure, project_into_block, spatial_length_scale_term_indices,
 };
 use crate::fit_orchestration::FitFailure;
 use crate::block_layout::block_count::validate_block_count;
 use crate::custom_family::{
-    BlockWorkingSet, BlockwiseFitOptions, CustomFamily, CustomFamilyBlockPsiDerivative,
-    ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, FamilyEvaluation,
-    ParameterBlockSpec, ParameterBlockState,
+    BlockWorkingSet, BlockwiseFitOptions, CustomFamily, ExactNewtonJointGradientEvaluation,
+    ExactNewtonJointHessianWorkspace, FamilyEvaluation, ParameterBlockSpec,
+    ParameterBlockState,
 };
 use crate::gamlss::GamlssError;
-use crate::model_types::UnifiedFitResult;
-use gam_linalg::matrix::LinearOperator;
-use gam_terms::smooth::{
-    SpatialLengthScaleOptimizationOptions, TermCollectionDesign, TermCollectionSpec,
-};
+use gam_linalg::matrix::{DesignMatrix, LinearOperator};
+use gam_terms::smooth::{SpatialLengthScaleOptimizationOptions, TermCollectionSpec};
 use gam_row_macros::row_program;
 use gam_math::special::{ln_1p_and_remainder, log1p_minus_x};
 use ndarray::{Array1, Array2};
@@ -40,7 +36,7 @@ use std::sync::Arc;
 // The genuine-dispersion mean families — NegativeBinomial, Gamma, Beta and
 // Tweedie — were mean-only with a single scalar dispersion. This module adds a
 // SINGLE generic two-block family that routes all four through the existing
-// blockwise REML engine and the shared `LocationScaleFamilyBuilder` /
+// blockwise REML engine and the shared `LocationScaleLikelihood` /
 // `fit_location_scale_terms` plumbing, so the κ-coordinate assembly, warm
 // start, shrinkage-penalised scale block and result extraction are reused
 // verbatim. A family is added by supplying only its per-row log-likelihood and
@@ -1677,16 +1673,6 @@ pub struct DispersionGlmLocationScaleTermSpec {
     pub log_disp_offset: Array1<f64>,
 }
 
-pub(crate) struct DispersionGlmLocationScaleTermBuilder {
-    pub(crate) kind: DispersionFamilyKind,
-    pub(crate) y: Array1<f64>,
-    pub(crate) weights: Array1<f64>,
-    pub(crate) meanspec: TermCollectionSpec,
-    pub(crate) noisespec: TermCollectionSpec,
-    pub(crate) mean_offset: Array1<f64>,
-    pub(crate) noise_offset: Array1<f64>,
-}
-
 /// Warm start for a dispersion location-scale fit: each channel's target is the
 /// iteratively reweighted least-squares working response of its link, projected
 /// onto the channel's block; the block-cyclic IRLS then refines both jointly.
@@ -1711,14 +1697,11 @@ pub(crate) struct DispersionGlmLocationScaleTermBuilder {
 /// `1/(1 + φ)`), refused outside `0 < ϕ̄ < 1`.
 pub(crate) fn dispersion_location_scale_warm_start(
     kind: DispersionFamilyKind,
-    y: &Array1<f64>,
-    weights: &Array1<f64>,
+    spec: &LocationScaleTermSpec,
     mean_block: &ParameterBlockSpec,
     disp_block: &ParameterBlockSpec,
-    mean_beta_hint: Option<&Array1<f64>>,
-    disp_beta_hint: Option<&Array1<f64>>,
-) -> Result<(Array1<f64>, Array1<f64>), String> {
-    let ridge_floor = 1e-10;
+) -> Result<[Array1<f64>; 2], String> {
+    let (y, weights) = (&spec.y, &spec.weights);
     let tag = kind.family_tag();
     // Rows with zero prior weight are exempt from the support check, so they enter
     // no moment, and their targets take the pooled value so they stay finite.
@@ -1736,291 +1719,127 @@ pub(crate) fn dispersion_location_scale_warm_start(
         ));
     }
     let pooled_mean = weighted_response / weight_sum;
-    let mean_beta = if let Some(beta) = mean_beta_hint {
-        beta.clone()
+    let target = if kind.mean_is_logit() {
+        let pooled_logit = (pooled_mean / (1.0 - pooled_mean)).ln();
+        Array1::from_shape_fn(y.len(), |i| {
+            if weights[i] > 0.0 {
+                (y[i] / (1.0 - y[i])).ln()
+            } else {
+                pooled_logit
+            }
+        })
     } else {
-        let target = if kind.mean_is_logit() {
-            let pooled_logit = (pooled_mean / (1.0 - pooled_mean)).ln();
-            Array1::from_shape_fn(y.len(), |i| {
-                if weights[i] > 0.0 {
-                    (y[i] / (1.0 - y[i])).ln()
-                } else {
-                    pooled_logit
-                }
-            })
+        if !(pooled_mean > 0.0) {
+            return Err(format!(
+                "{tag}: the weighted mean response is {pooled_mean}, so the log mean has no \
+                 finite seed"
+            ));
+        }
+        let log_pooled_mean = pooled_mean.ln();
+        // The working response at the pooled mean for a zero count.
+        let zero_count_target = log_pooled_mean + (0.0 - pooled_mean) / pooled_mean;
+        Array1::from_shape_fn(y.len(), |i| {
+            if !(weights[i] > 0.0) {
+                log_pooled_mean
+            } else if y[i] > 0.0 {
+                y[i].ln()
+            } else {
+                zero_count_target
+            }
+        })
+    };
+    let mean_beta = project_into_block(mean_block, &target, weights)?;
+    let mean_eta = mean_block.design.apply(&mean_beta) + &mean_block.offset;
+    let mut moment = Array1::<f64>::zeros(y.len());
+    let mut weighted_moment = 0.0_f64;
+    for i in 0..y.len() {
+        if !(weights[i] > 0.0) {
+            continue;
+        }
+        let mu = if kind.mean_is_logit() {
+            gam_math::special::logistic(mean_eta[i])
         } else {
-            if !(pooled_mean > 0.0) {
+            mean_eta[i].exp()
+        };
+        let e2 = (y[i] - mu) * (y[i] - mu);
+        let d = match kind {
+            DispersionFamilyKind::NegativeBinomial => (e2 - mu) / (mu * mu),
+            DispersionFamilyKind::Gamma => e2 / (mu * mu),
+            DispersionFamilyKind::Tweedie { p } => e2 / mu.powf(p),
+            DispersionFamilyKind::Beta => e2 / (mu * (1.0 - mu)),
+        };
+        if !d.is_finite() {
+            return Err(format!(
+                "{tag}: the dispersion moment is not representable at row {i} (seeded mean \
+                 {mu:e}, response {})",
+                y[i]
+            ));
+        }
+        moment[i] = d;
+        weighted_moment += weights[i] * d;
+    }
+    let pooled_dispersion = weighted_moment / weight_sum;
+    let target = match kind {
+        DispersionFamilyKind::Beta => {
+            if !(pooled_dispersion > 0.0 && pooled_dispersion < 1.0) {
                 return Err(format!(
-                    "{tag}: the weighted mean response is {pooled_mean}, so the log mean has no \
+                    "{tag}: the pooled moment e²/(μ(1 − μ)) about the seeded mean is \
+                     {pooled_dispersion}, outside (0, 1), so the Beta precision has no \
                      finite seed"
                 ));
             }
-            let log_pooled_mean = pooled_mean.ln();
-            // The working response at the pooled mean for a zero count.
-            let zero_count_target = log_pooled_mean + (0.0 - pooled_mean) / pooled_mean;
-            Array1::from_shape_fn(y.len(), |i| {
-                if !(weights[i] > 0.0) {
-                    log_pooled_mean
-                } else if y[i] > 0.0 {
-                    y[i].ln()
-                } else {
-                    zero_count_target
-                }
-            })
-        };
-        solve_penalizedweighted_projection(
-            &mean_block.design,
-            &mean_block.offset,
-            &target,
-            weights,
-            &mean_block.penalties,
-            &mean_block.initial_log_lambdas,
-            ridge_floor,
-        )?
-    };
-    let disp_beta = if let Some(beta) = disp_beta_hint {
-        beta.clone()
-    } else {
-        let mean_eta = mean_block.design.apply(&mean_beta) + &mean_block.offset;
-        let mut moment = Array1::<f64>::zeros(y.len());
-        let mut weighted_moment = 0.0_f64;
-        for i in 0..y.len() {
-            if !(weights[i] > 0.0) {
-                continue;
-            }
-            let mu = if kind.mean_is_logit() {
-                gam_math::special::logistic(mean_eta[i])
-            } else {
-                mean_eta[i].exp()
-            };
-            let e2 = (y[i] - mu) * (y[i] - mu);
-            let d = match kind {
-                DispersionFamilyKind::NegativeBinomial => (e2 - mu) / (mu * mu),
-                DispersionFamilyKind::Gamma => e2 / (mu * mu),
-                DispersionFamilyKind::Tweedie { p } => e2 / mu.powf(p),
-                DispersionFamilyKind::Beta => e2 / (mu * (1.0 - mu)),
-            };
-            if !d.is_finite() {
+            Array1::from_elem(y.len(), (1.0 / pooled_dispersion - 1.0).ln())
+        }
+        _ => {
+            if !(pooled_dispersion > 0.0) {
                 return Err(format!(
-                    "{tag}: the dispersion moment is not representable at row {i} (seeded mean \
-                     {mu:e}, response {})",
-                    y[i]
+                    "{tag}: the pooled dispersion moment about the seeded mean is \
+                     {pooled_dispersion}; with no variance beyond the member's variance \
+                     function the precision has no finite seed"
                 ));
             }
-            moment[i] = d;
-            weighted_moment += weights[i] * d;
+            let log_pooled = pooled_dispersion.ln();
+            Array1::from_shape_fn(y.len(), |i| {
+                if weights[i] > 0.0 {
+                    -(log_pooled + (moment[i] - pooled_dispersion) / pooled_dispersion)
+                } else {
+                    -log_pooled
+                }
+            })
         }
-        let pooled_dispersion = weighted_moment / weight_sum;
-        let target = match kind {
-            DispersionFamilyKind::Beta => {
-                if !(pooled_dispersion > 0.0 && pooled_dispersion < 1.0) {
-                    return Err(format!(
-                        "{tag}: the pooled moment e²/(μ(1 − μ)) about the seeded mean is \
-                         {pooled_dispersion}, outside (0, 1), so the Beta precision has no \
-                         finite seed"
-                    ));
-                }
-                Array1::from_elem(y.len(), (1.0 / pooled_dispersion - 1.0).ln())
-            }
-            _ => {
-                if !(pooled_dispersion > 0.0) {
-                    return Err(format!(
-                        "{tag}: the pooled dispersion moment about the seeded mean is \
-                         {pooled_dispersion}; with no variance beyond the member's variance \
-                         function the precision has no finite seed"
-                    ));
-                }
-                let log_pooled = pooled_dispersion.ln();
-                Array1::from_shape_fn(y.len(), |i| {
-                    if weights[i] > 0.0 {
-                        -(log_pooled + (moment[i] - pooled_dispersion) / pooled_dispersion)
-                    } else {
-                        -log_pooled
-                    }
-                })
-            }
-        };
-        solve_penalizedweighted_projection(
-            &disp_block.design,
-            &disp_block.offset,
-            &target,
-            weights,
-            &disp_block.penalties,
-            &disp_block.initial_log_lambdas,
-            ridge_floor,
-        )?
     };
-    Ok((mean_beta, disp_beta))
+    let disp_beta = project_into_block(disp_block, &target, weights)?;
+    Ok([mean_beta, disp_beta])
 }
 
-impl LocationScaleFamilyBuilder for DispersionGlmLocationScaleTermBuilder {
+impl LocationScaleLikelihood for DispersionFamilyKind {
     type Family = DispersionGlmLocationScaleFamily;
+    const BLOCK_NAMES: [&'static str; 2] = ["mu", "log_precision"];
+    const FIT: FitBlocks<Self::Family> =
+        crate::custom_family::fit_custom_family_arming_on_evidence;
 
-    fn fit_blocks(
-        &self,
-        family: &Self::Family,
-        blocks: &[crate::custom_family::ParameterBlockSpec],
-        options: &crate::custom_family::BlockwiseFitOptions,
-    ) -> Result<UnifiedFitResult, FitFailure> {
-        crate::custom_family::fit_custom_family_arming_on_evidence(family, blocks, options)
-            .map_err(FitFailure::from)
-    }
-
-    fn meanspec(&self) -> &TermCollectionSpec {
-        &self.meanspec
-    }
-
-    fn noisespec(&self) -> &TermCollectionSpec {
-        &self.noisespec
-    }
-
-    fn build_blocks(
-        &self,
-        theta: &Array1<f64>,
-        mean_design: &TermCollectionDesign,
-        noise_design: &TermCollectionDesign,
-        mean_beta_hint: Option<Array1<f64>>,
-        noise_beta_hint: Option<Array1<f64>>,
-    ) -> Result<Vec<ParameterBlockSpec>, String> {
-        let layout = GamlssLambdaLayout::two_block(
-            mean_design.penalties.len(),
-            noise_design.penalties.len(),
-        );
-        layout.validate_theta_len(theta.len(), "dispersion location-scale")?;
-
-        let mean_offset = mean_design
-            .compose_offset(self.mean_offset.view(), "dispersion location-scale mean")
-            .map_err(|error| error.to_string())?;
-        let noise_offset = noise_design
-            .compose_offset(
-                self.noise_offset.view(),
-                "dispersion location-scale log-precision",
-            )
-            .map_err(|error| error.to_string())?;
-        let mut meanspec = build_location_scale_block(
-            "mu",
-            mean_design.design.clone(),
-            mean_offset,
-            mean_design.penalties_as_penalty_matrix(),
-            mean_design.nullspace_dims.clone(),
-            layout.mean_from(theta),
-            mean_beta_hint,
-            0,
-            LOCATION_SCALE_N_OUTPUTS,
-            "DispersionLocationScale::build_blocks: mu",
-        )?;
-
-        // SPEC-5: the log-precision block is penalized by its formula-native
-        // function-space penalties only (a smooth term carries its own
-        // REML-selected function-metric null-space shrinkage when
-        // `double_penalty=true`, the default). The previous full-span
-        // `identity_penalty` ridge was a basis-dependent coefficient-space prior
-        // that double-penalized the range space and shrank the fitted dispersion
-        // surface toward its coordinate origin — the exact over-shrinkage the
-        // Gaussian location-scale path dropped in `de5599435` (#1561). Mirroring
-        // that path here removes the extra REML smoothing coordinate the ridge
-        // introduced, so the coupled inner solve no longer optimizes the
-        // dispersion smoothing against a phantom full-span penalty.
-        let disp_penalties = noise_design.penalties_as_penalty_matrix();
-        let disp_nullspace = noise_design.nullspace_dims.clone();
-        let mut dispspec = build_location_scale_block(
-            "log_precision",
-            noise_design.design.clone(),
-            noise_offset,
-            disp_penalties,
-            disp_nullspace,
-            layout.noise_from(theta),
-            noise_beta_hint,
-            1,
-            LOCATION_SCALE_N_OUTPUTS,
-            "DispersionLocationScale::build_blocks: log_precision",
-        )?;
-        meanspec.linear_constraints = mean_design.linear_constraints.clone();
-        dispspec.linear_constraints = noise_design.linear_constraints.clone();
-
-        if meanspec.initial_beta.is_none() || dispspec.initial_beta.is_none() {
-            let (mean_beta0, disp_beta0) = dispersion_location_scale_warm_start(
-                self.kind,
-                &self.y,
-                &self.weights,
-                &meanspec,
-                &dispspec,
-                meanspec.initial_beta.as_ref(),
-                dispspec.initial_beta.as_ref(),
-            )?;
-            if meanspec.initial_beta.is_none() {
-                meanspec.initial_beta = Some(mean_beta0);
-            }
-            if dispspec.initial_beta.is_none() {
-                dispspec.initial_beta = Some(disp_beta0);
-            }
-        }
-
-        Ok(vec![meanspec, dispspec])
-    }
-
-    fn build_family(
-        &self,
-        mean_design: &TermCollectionDesign,
-        noise_design: &TermCollectionDesign,
-    ) -> Self::Family {
-        // The family stores y/weights/kind directly and does not need the
-        // designs at construction time, but the row geometry of the offered
-        // designs is the only cross-check that ties this family back to the
-        // builder's data — assert it before handing the family to the engine
-        // so a misaligned design surfaces here rather than downstream in the
-        // inner solver.
-        assert_eq!(
-            mean_design.design.nrows(),
-            self.y.len(),
-            "DispersionGlmLocationScale::build_family: mean design row count must match y"
-        );
-        assert_eq!(
-            noise_design.design.nrows(),
-            self.y.len(),
-            "DispersionGlmLocationScale::build_family: noise design row count must match y"
+    fn family(&self, spec: &LocationScaleTermSpec, designs: [&DesignMatrix; 2]) -> Self::Family {
+        // The family reads the designs of the blocks it is handed and stores none, so this is the
+        // one place that compares their rows with the response.
+        assert!(
+            designs.iter().all(|design| design.nrows() == spec.y.len()),
+            "a dispersion location-scale design has another row count than the response"
         );
         DispersionGlmLocationScaleFamily {
-            kind: self.kind,
-            y: self.y.clone(),
-            weights: self.weights.clone(),
+            kind: *self,
+            y: spec.y.clone(),
+            weights: spec.weights.clone(),
             jeffreys_armed: true,
         }
     }
 
-    fn build_psiderivative_blocks(
+    fn start(
         &self,
-        data: ndarray::ArrayView2<'_, f64>,
-        meanspec: &TermCollectionSpec,
-        noisespec: &TermCollectionSpec,
-        mean_design: &TermCollectionDesign,
-        noise_design: &TermCollectionDesign,
-    ) -> Result<Vec<Vec<CustomFamilyBlockPsiDerivative>>, String> {
-        // The dispersion location-scale families do not expose the complete
-        // coupled higher-order calculus needed for analytic spatial psi
-        // derivatives. The public fit boundary rejects enabled κ/ψ requests;
-        // if a future caller bypasses that boundary, return a real diagnostic
-        // rather than a sentinel. Include the exact data/design shape so the
-        // invalid call is diagnosable from the error string alone.
-        Err(format!(
-            "dispersion location-scale ({:?}) does not implement analytic spatial \
-             psi derivatives; the κ/ψ joint optimizer must be explicitly disabled before \
-             this builder is consulted. Called with data {n_rows}×{n_cols}, mean \
-             spec (linear={mean_lin}, random={mean_re}, smooth={mean_sm}), noise \
-             spec (linear={noise_lin}, random={noise_re}, smooth={noise_sm}), \
-             mean design cols={mean_p}, noise design cols={noise_p}",
-            self.kind,
-            n_rows = data.nrows(),
-            n_cols = data.ncols(),
-            mean_lin = meanspec.linear_terms.len(),
-            mean_re = meanspec.random_effect_terms.len(),
-            mean_sm = meanspec.smooth_terms.len(),
-            noise_lin = noisespec.linear_terms.len(),
-            noise_re = noisespec.random_effect_terms.len(),
-            noise_sm = noisespec.smooth_terms.len(),
-            mean_p = mean_design.design.ncols(),
-            noise_p = noise_design.design.ncols(),
-        ))
+        spec: &LocationScaleTermSpec,
+        mean: &ParameterBlockSpec,
+        noise: &ParameterBlockSpec,
+    ) -> Result<[Array1<f64>; 2], String> {
+        dispersion_location_scale_warm_start(*self, spec, mean, noise)
     }
 }
 
@@ -2174,20 +1993,15 @@ pub fn fit_dispersion_glm_location_scale_terms(
     // requires.
     let mut options = options.clone();
     options.compute_covariance = true;
-    fit_location_scale_terms(
-        data,
-        DispersionGlmLocationScaleTermBuilder {
-            kind: spec.kind,
-            y: spec.y,
-            weights: spec.weights,
-            meanspec: spec.meanspec,
-            noisespec: spec.log_dispspec,
-            mean_offset: spec.mean_offset,
-            noise_offset: spec.log_disp_offset,
-        },
-        &options,
-        kappa_options,
-    )
+    let terms = LocationScaleTermSpec {
+        y: spec.y,
+        weights: spec.weights,
+        meanspec: spec.meanspec,
+        noisespec: spec.log_dispspec,
+        mean_offset: spec.mean_offset,
+        noise_offset: spec.log_disp_offset,
+    };
+    fit_location_scale_terms(data, terms, spec.kind, None, &options, kappa_options)
 }
 
 #[cfg(test)]
