@@ -104,8 +104,15 @@ pub(crate) struct Probe {
 }
 
 impl Probe {
-    /// On a state of its own, so that no point is answered from what was solved at another.
-    fn read(&self, at: &[f64], mode: EvalMode) -> (f64, Array1<f64>, Option<Array2<f64>>) {
+    /// The strengths are read on `held`: where a skewed direction is integrated, the first point
+    /// read chooses the nodes and all others keep them (#2748). A state for each point would be a
+    /// criterion for each point. Another likelihood needs a state of its own.
+    fn read(
+        &self,
+        held: &RemlState<'_>,
+        at: &[f64],
+        mode: EvalMode,
+    ) -> (f64, Array1<f64>, Option<Array2<f64>>) {
         let (rho, shape) = at.split_at(self.fit.penalties.len());
         let rho = Array1::from(rho.to_vec());
         let Some(searched) = self.searched else {
@@ -114,8 +121,7 @@ impl Probe {
                 EvalMode::ValueAndGradient => OuterEvalOrder::ValueAndGradient,
                 EvalMode::ValueGradientHessian => OuterEvalOrder::ValueGradientHessian,
             };
-            let read = self.fit.state().compute_outer_eval_with_order(&rho, order);
-            let read = read.expect("the criterion");
+            let read = held.compute_outer_eval_with_order(&rho, order).expect("the criterion");
             return (read.cost, read.gradient, read.hessian);
         };
         let mut fit = self.fit.clone();
@@ -130,10 +136,11 @@ impl Probe {
     /// show.
     pub fn check(&self) {
         let (name, at, dim) = (&self.name, &self.at, self.at.len());
+        let held = self.fit.state();
         let beside = |axis: usize, step: f64, mode| {
             let mut at = at.clone();
             at[axis] += step;
-            self.read(&at, mode)
+            self.read(&held, &at, mode)
         };
         let strengths = self.fit.penalties.len();
         let blocks = [0..strengths, strengths..dim].into_iter().filter(|block| !block.is_empty());
@@ -143,7 +150,7 @@ impl Probe {
             Some(_) => EvalMode::ValueGradientHessian,
             None => EvalMode::ValueAndGradient,
         };
-        let (_, gradient, hessian) = self.read(at, mode);
+        let (_, gradient, hessian) = self.read(&held, at, mode);
         assert_eq!(gradient.len(), dim, "{name}: a coordinate has no slope");
         let (step, bar) = self.gradient;
         let slopes = Array1::from_shape_fn(dim, |axis| {
