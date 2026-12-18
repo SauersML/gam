@@ -237,7 +237,8 @@ impl ModeInverse {
             };
             let held = self.free(self.penalized(index));
             traces.push(square_sum(&held));
-            bands.push(self.rounding * rank as f64);
+            // Every row of `Q_k` is rounded, one along a held direction too.
+            bands.push(self.rounding * penalty.rank() as f64);
             ranks.push(rank);
             bounds.push(if structural || held.is_empty() {
                 EdfRankBound::Certified(EdfRankCertificate::Structural)

@@ -1,7 +1,7 @@
 //! A score that depends on the covariates is standardised by an estimate of that dependence, and
 //! the errors of the fit must carry what the estimate adds (gam#3452). The parts of the correction
-//! are tested for themselves in `empirical_grid_sampling_3452_tests` and
-//! `first_stage_variance_stage_tests`; this is the whole fit.
+//! are tested for themselves in `empirical_measure_sensitivity` and `conditional_calibration`; this
+//! is the whole fit.
 
 use crate::bms::*;
 use gam_math::probability::normal_cdf;

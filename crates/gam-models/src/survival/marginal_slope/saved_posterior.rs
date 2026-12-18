@@ -86,103 +86,121 @@ mod tests {
         SurvivalPredictEstimand, SurvivalPredictRequest, fitted_survival_rows,
     };
 
-    /// Rows that enter late, are censored, weigh differently and carry offsets: for a normal
-    /// score, for one whose law the fit takes from the data, for a slope that changes along
-    /// follow-up, with a warp of the score and a deviation of the link, and for two scores. The rows
-    /// leave-one-out reads add up to the gradient of the likelihood.
-    #[test]
-    fn saved_survival_marginal_slope_posterior_has_the_slope_and_curvature_of_the_fit() {
-        for (formula, slope_formula, skewed, slope_time_k) in [
-            ("Surv(entry, exit, event) ~ x", "x", false, None),
-            ("Surv(entry, exit, event) ~ x", "1", true, None),
-            ("Surv(entry, exit, event) ~ x", "1", false, Some(4)),
-            (
-                "Surv(entry, exit, event) ~ x + linkwiggle(internal_knots=2)",
-                "1 + linkwiggle(internal_knots=2)",
-                false,
-                None,
-            ),
-            ("Surv(entry, exit, event) ~ x", "slope(z, x) + slope(z2, 1)", true, None),
-        ] {
-            let name = format!("{formula}, slope {slope_formula} over {slope_time_k:?}, {skewed}");
-            let rows = (0..400).map(|i| {
-                let at = f64::from(i);
-                let uniform = |step: f64| (0.5 + step * at).fract();
-                let normal = |step: f64| {
-                    standard_normal_quantile(uniform(step)).expect("a probability inside (0, 1)")
-                };
-                let x = -1.0 + at / 200.0;
-                let score = normal(0.618_033_988_75);
-                let z = if skewed { (0.8 * score).exp() } else { score };
-                let z2 = 0.6 * score + 0.8 * normal(0.707_106_781_19);
-                let [offset, slope_offset] = [0.2 * f64::from(i % 3), 0.1 * f64::from(i % 2)];
-                let index = 0.4 * x + offset + (0.4 + slope_offset) * score + 0.2 * z2;
-                let failure = (1.1 - index - normal(0.754_877_666_25)).exp();
-                let window = 1.0 + 9.0 * uniform(0.569_840_290_99);
-                let exit = failure.min(window).max(1e-3);
-                let entry = if i % 4 == 0 { 0.3 * exit } else { 0.0 };
-                let event = f64::from(u8::from(failure <= window));
-                [entry, exit, event, x, z, z2, f64::from(1 + i % 2), offset, slope_offset]
-                    .map(|value| format!("{value:.17e}"))
-                    .to_vec()
-                    .into()
-            });
-            let headers = ["entry", "exit", "event", "x", "z", "z2", "w", "o", "os"];
-            let data = gam_data::encode_recordswith_inferred_schema(
-                headers.map(str::to_string).to_vec(),
-                rows.collect(),
-            )
-            .expect("encoded rows");
-            let config = FitConfig {
-                survival_likelihood: Some("marginal-slope".to_string()),
-                z_column: Some("z".to_string()),
-                slope_formula: Some(slope_formula.to_string()),
-                slope_time_k,
-                time_num_internal_knots: 3,
-                weight_column: Some("w".to_string()),
-                offset_column: Some("o".to_string()),
-                noise_offset_column: Some("os".to_string()),
-                ..FitConfig::default()
+    /// Rows that enter late, are censored, weigh differently and carry offsets: the posterior has the
+    /// slope and the curvature of their fit, and the rows leave-one-out reads add up to the gradient
+    /// of the likelihood.
+    fn check(formula: &str, slope_formula: &str, skewed: bool, slope_time_k: Option<usize>) {
+        let name = format!("{formula}, slope {slope_formula} over {slope_time_k:?}, {skewed}");
+        let rows = (0..400).map(|i| {
+            let at = f64::from(i);
+            let uniform = |step: f64| (0.5 + step * at).fract();
+            let normal = |step: f64| {
+                standard_normal_quantile(uniform(step)).expect("a probability inside (0, 1)")
             };
-            let payload = fit_formula_to_payload(formula.to_string(), &data, &config)
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
-            let model = FittedModel::from_payload(payload);
-            let columns = data.column_map();
-            let column = |name: &str| data.values.column(columns[name]).to_owned();
-            let rows = fitted_survival_rows(&SurvivalPredictRequest {
-                model: &model,
-                data: data.values.view(),
-                col_map: &columns,
-                training_headers: model.training_headers.as_ref(),
-                primary_offset: &column("o"),
-                noise_offset: &column("os"),
-                time_grid: None,
-                with_uncertainty: false,
-                estimand: SurvivalPredictEstimand::Plugin,
-            })
-            .expect("the rows of the fit");
-            let posterior = SurvivalMarginalSlopePosterior::of_saved(
-                &model,
-                rows,
-                &column("event"),
-                &column("w"),
-            )
+            let x = -1.0 + at / 200.0;
+            let score = normal(0.618_033_988_75);
+            let z = if skewed { (0.8 * score).exp() } else { score };
+            let z2 = 0.6 * score + 0.8 * normal(0.707_106_781_19);
+            let [offset, slope_offset] = [0.2 * f64::from(i % 3), 0.1 * f64::from(i % 2)];
+            let index = 0.4 * x + offset + (0.4 + slope_offset) * score + 0.2 * z2;
+            let failure = (1.1 - index - normal(0.754_877_666_25)).exp();
+            let window = 1.0 + 9.0 * uniform(0.569_840_290_99);
+            let exit = failure.min(window).max(1e-3);
+            let entry = if i % 4 == 0 { 0.3 * exit } else { 0.0 };
+            let event = f64::from(u8::from(failure <= window));
+            [entry, exit, event, x, z, z2, f64::from(1 + i % 2), offset, slope_offset]
+                .map(|value| format!("{value:.17e}"))
+                .to_vec()
+                .into()
+        });
+        let headers = ["entry", "exit", "event", "x", "z", "z2", "w", "o", "os"];
+        let data = gam_data::encode_recordswith_inferred_schema(
+            headers.map(str::to_string).to_vec(),
+            rows.collect(),
+        )
+        .expect("encoded rows");
+        let config = FitConfig {
+            survival_likelihood: Some("marginal-slope".to_string()),
+            z_column: Some("z".to_string()),
+            slope_formula: Some(slope_formula.to_string()),
+            slope_time_k,
+            time_num_internal_knots: 3,
+            weight_column: Some("w".to_string()),
+            offset_column: Some("o".to_string()),
+            noise_offset_column: Some("os".to_string()),
+            ..FitConfig::default()
+        };
+        let payload = fit_formula_to_payload(formula.to_string(), &data, &config)
             .unwrap_or_else(|error| panic!("{name}: {error}"));
-            let fit = model.unified().expect("a saved fit");
-            assert_posterior_of_fit(&name, fit, |beta, gradient| {
-                posterior.log_density(beta, gradient)
-            });
+        let model = FittedModel::from_payload(payload);
+        let columns = data.column_map();
+        let column = |name: &str| data.values.column(columns[name]).to_owned();
+        let rows = fitted_survival_rows(&SurvivalPredictRequest {
+            model: &model,
+            data: data.values.view(),
+            col_map: &columns,
+            training_headers: model.training_headers.as_ref(),
+            primary_offset: &column("o"),
+            noise_offset: &column("os"),
+            time_grid: None,
+            with_uncertainty: false,
+            estimand: SurvivalPredictEstimand::Plugin,
+        })
+        .expect("the rows of the fit");
+        let posterior = SurvivalMarginalSlopePosterior::of_saved(
+            &model,
+            rows,
+            &column("event"),
+            &column("w"),
+        )
+        .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let fit = model.unified().expect("a saved fit");
+        assert_posterior_of_fit(&name, fit, |beta, gradient| {
+            posterior.log_density(beta, gradient)
+        });
 
-            let (_, gradient) = posterior.log_likelihood(&fit.beta).expect("a likelihood");
-            let by_row = row_program(posterior.family.clone(), posterior.at_fit.clone())
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
-            let mut summed = Array1::<f64>::zeros(gradient.len());
-            for row in 0..data.values.nrows() {
-                summed -= &(by_row.row)(row).expect("a row").nll_score;
-            }
-            for (rows, joint) in summed.iter().zip(&gradient) {
-                approx::assert_relative_eq!(*rows, *joint, epsilon = 1e-7, max_relative = 1e-7);
-            }
+        let (_, gradient) = posterior.log_likelihood(&fit.beta).expect("a likelihood");
+        let by_row = row_program(posterior.family.clone(), posterior.at_fit.clone())
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let mut summed = Array1::<f64>::zeros(gradient.len());
+        for row in 0..data.values.nrows() {
+            summed -= &(by_row.row)(row).expect("a row").nll_score;
         }
+        for (rows, joint) in summed.iter().zip(&gradient) {
+            approx::assert_relative_eq!(*rows, *joint, epsilon = 1e-7, max_relative = 1e-7);
+        }
+    }
+
+    #[test]
+    fn saved_survival_marginal_slope_posterior_of_a_normal_score() {
+        check("Surv(entry, exit, event) ~ x", "x", false, None);
+    }
+
+    /// The fit takes the law of the score from the data.
+    #[test]
+    fn saved_survival_marginal_slope_posterior_of_a_skewed_score() {
+        check("Surv(entry, exit, event) ~ x", "1", true, None);
+    }
+
+    #[test]
+    fn saved_survival_marginal_slope_posterior_of_a_slope_along_follow_up() {
+        check("Surv(entry, exit, event) ~ x", "1", false, Some(4));
+    }
+
+    #[test]
+    fn saved_survival_marginal_slope_posterior_with_a_warp_and_a_link_deviation() {
+        let wiggle = "linkwiggle(internal_knots=2)";
+        let formula = format!("Surv(entry, exit, event) ~ x + {wiggle}");
+        check(&formula, &format!("1 + {wiggle}"), false, None);
+    }
+
+    #[test]
+    fn saved_survival_marginal_slope_posterior_of_two_normal_scores() {
+        check("Surv(entry, exit, event) ~ x", "slope(z, x) + slope(z2, 1)", false, None);
+    }
+
+    #[test]
+    fn saved_survival_marginal_slope_posterior_of_two_scores_with_an_estimated_law() {
+        check("Surv(entry, exit, event) ~ x", "slope(z, x) + slope(z2, 1)", true, None);
     }
 }

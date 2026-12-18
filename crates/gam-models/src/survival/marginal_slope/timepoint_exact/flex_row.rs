@@ -539,6 +539,22 @@ impl Nodes {
         local
     }
 
+    /// Adds `Σ_n e_n·∇η_n + c_n·∇χ_n`, `[e_n, c_n] = weights(node)`, in the variables after the
+    /// intercept: the slope `b` and the coefficients of the warp and of the link deviation.
+    fn add_gradients(&self, b: f64, weights: impl Fn(&Node) -> [f64; 2], out: &mut [f64]) {
+        for (n, node) in self.nodes.iter().enumerate() {
+            let [by_eta, by_chi] = weights(node).map(|weight| weight * self.scale);
+            let [_, w1, w2, ..] = node.link;
+            out[0] += by_eta * (node.z * (1.0 + w1) + node.warp) + by_chi * node.z * w2;
+            for (sum, value) in out[1..].iter_mut().zip(self.warp_basis(n)) {
+                *sum += by_eta * b * value;
+            }
+            for (sum, stack) in out[1 + self.warps..].iter_mut().zip(self.link_basis(n)) {
+                *sum += by_eta * stack[0] + by_chi * stack[1];
+            }
+        }
+    }
+
     /// `F` and, where asked for, `∂F/∂a`, both over the target. `F`'s value is left out.
     fn calibration<T: Along>(
         &self,
@@ -696,20 +712,36 @@ impl Timepoint {
         let density = density.map(|jet| jet.on_primaries(&root, g));
         TimepointJets { eta, chi, density, root: root.gradient }
     }
+
+    /// Adds the gradient of `G = e·η + c·χ + d·D` in the primaries, `[e, c, d] = by` and `D = ∂F/∂a`.
+    ///
+    /// The intercept moves by `∂_aF·da = φ(q)·dq − ∂_xF·dx`. With `λ = −∂_aG/∂_aF` the gradient is
+    /// therefore that of `G + λF` with the intercept held, less `λ·φ(q)` in `q`: one number stands for
+    /// the intercept's motion in all primaries, and one sum over the nodes gives them all.
+    fn add_gradient(&self, by: [f64; 3], out: &mut [f64]) {
+        let [by_eta, by_chi, by_density] = by;
+        let scale = self.calibration.scale;
+        let chi = |node: &Node| scale * (1.0 + node.link[1]);
+        let bend = |node: &Node| scale * node.link[2];
+        let observed = &self.observed.nodes[0];
+        let mut by_intercept = by_eta * chi(observed) + by_chi * bend(observed);
+        if by_density != 0.0 {
+            let moved = |node: &Node| node.density * (bend(node) - node.eta * chi(node) * chi(node));
+            by_intercept += by_density * self.calibration.nodes.iter().map(moved).sum::<f64>();
+        }
+        let hold = -by_intercept / self.slope;
+        out[self.q_axis] -= hold * self.target_density;
+        let out = &mut out[self.slope_axis..];
+        self.observed.add_gradients(self.b, |_| [by_eta, by_chi], out);
+        let held = |node: &Node| {
+            [hold - by_density * node.eta * chi(node), by_density].map(|by| by * node.density)
+        };
+        self.calibration.add_gradients(self.b, held, out);
+    }
 }
 
-/// Where a flexible row is read: the marginal indices `[q₀, q₁, q̇₁]`, the slope, and the score
-/// warp's and the link deviation's coefficients.
-#[derive(Clone, Copy)]
-pub(crate) struct FlexRowPoint<'a> {
-    pub(crate) q: [f64; 3],
-    pub(crate) slope: f64,
-    pub(crate) beta_h: Option<&'a Array1<f64>>,
-    pub(crate) beta_w: Option<&'a Array1<f64>>,
-}
-
-/// A flexible row at one point: its value, gradient and Hessian in its primaries, and the
-/// contractions of its higher derivatives.
+/// A flexible row at one point: its value, and its nodes, from which every derivative in its
+/// primaries is read.
 pub(crate) struct FlexRow {
     /// `None` for a row that enters at the time origin (gam#2336).
     entry: Option<Timepoint>,
@@ -723,8 +755,6 @@ pub(crate) struct FlexRow {
     /// The derivatives of the row's terms in `η₀`, `η₁`, `χ₁`, `D₁` and `q̇₁`.
     stacks: [[f64; 6]; 5],
     value: f64,
-    gradient: Array1<f64>,
-    hessian: Array2<f64>,
 }
 
 impl FlexRow {
@@ -732,12 +762,23 @@ impl FlexRow {
         self.value
     }
 
+    /// `∇ℓ`, without any second derivative.
     pub(crate) fn gradient(&self) -> Array1<f64> {
-        self.gradient.clone()
+        let [entry_stack, exit_stack, chi_stack, density_stack, rate_stack] = &self.stacks;
+        let mut out = vec![0.0; self.exit.primaries];
+        if let Some(entry) = &self.entry {
+            entry.add_gradient([entry_stack[1], 0.0, 0.0], &mut out);
+        }
+        self.exit.add_gradient([exit_stack[1], chi_stack[1], density_stack[1]], &mut out);
+        out[self.q1_axis] += self.marginal_stack()[1];
+        out[self.qd1_axis] += rate_stack[1];
+        out.into()
     }
 
+    /// `∇²ℓ`.
     pub(crate) fn hessian(&self) -> Array2<f64> {
-        self.hessian.clone()
+        let (p, lower) = (self.exit.primaries, self.jet::<f64>(&[]).hessian);
+        Array2::from_shape_fn((p, p), |(i, j)| lower[at(i.max(j), i.min(j))])
     }
 
     /// `∇³ℓ[u]`.
@@ -848,25 +889,39 @@ pub(super) fn require_positive_chi(row: usize, chi: f64) -> Result<(), String> {
 }
 
 impl SurvivalMarginalSlopeFamily {
-    /// Row `row` at its entry or its exit, whichever `slot` names.
-    fn flex_timepoint(
+    /// Refuses a row whose marginal index does not rise at its exit.
+    pub(super) fn require_rising_index(&self, row: usize, qd1: f64) -> Result<(), String> {
+        if survival_derivative_guard_violated(qd1, self.derivative_guard) {
+            return Err(SurvivalMarginalSlopeError::MonotonicityViolation {
+                reason: format!(
+                    "survival marginal-slope monotonicity violated at row {row}: qd1={qd1:.3e} < guard={:.3e}",
+                    self.derivative_guard
+                ),
+            }
+            .into());
+        }
+        Ok(())
+    }
+}
+
+impl FlexRows<'_> {
+    /// Row `row` at its entry or its exit, whichever `slot` names, with the marginal index `q` there.
+    fn timepoint(
         &self,
         row: usize,
-        primary: &FlexPrimarySlices,
-        point: &FlexRowPoint<'_>,
+        q: f64,
+        b: f64,
         slot: SurvivalInterceptSlotKind,
         with_density: bool,
     ) -> Result<Timepoint, String> {
-        let (q, q_axis) = match slot {
-            SurvivalInterceptSlotKind::Entry => (point.q[0], primary.q0),
-            SurvivalInterceptSlotKind::Exit => (point.q[1], primary.q1),
+        let primary = &self.primary;
+        let q_axis = match slot {
+            SurvivalInterceptSlotKind::Entry => primary.q0,
+            SurvivalInterceptSlotKind::Exit => primary.q1,
         };
-        let FlexRowPoint { slope: b, beta_h, beta_w, .. } = *point;
-        let (a, _) =
-            self.solve_row_survival_intercept_with_slot(q, b, beta_h, beta_w, Some((row, slot)))?;
-        let deviations = self.flex_deviations(beta_h, beta_w)?;
-        let index = deviations.at_slope(b);
-        let grid = self.flex_law_grid(Some(row))?;
+        let (a, _) = self.intercept(q, b, Some((row, slot)))?;
+        let index = self.deviations.at_slope(b);
+        let grid = self.family.flex_law_grid(Some(row))?;
         if let (None, Some(link)) = (grid, index.link)
             && link.runtime.degree() < LINK_DEGREE
         {
@@ -907,71 +962,22 @@ impl SurvivalMarginalSlopeFamily {
             target_density: (-0.5 * (q * q + std::f64::consts::TAU.ln()) - log_target).exp(),
             slope,
             calibration,
-            observed: Nodes::observed(&index, a, self.observed_score_projection(row))?,
+            observed: Nodes::observed(&index, a, self.family.observed_score_projection(row))?,
             with_density,
         })
     }
 
-    /// Row `row` at the fit's current states and the marginal indices `q`.
-    pub(crate) fn flex_row(
-        &self,
-        row: usize,
-        block_states: &[ParameterBlockState],
-        primary: &FlexPrimarySlices,
-        q: [f64; 3],
-    ) -> Result<FlexRow, String> {
-        self.flex_row_at(row, primary, &self.flex_row_point(row, block_states, q)?)
-    }
-
-    /// Where row `row` is read at the fit's current states and the marginal indices `q`.
-    pub(super) fn flex_row_point<'a>(
-        &self,
-        row: usize,
-        block_states: &'a [ParameterBlockState],
-        q: [f64; 3],
-    ) -> Result<FlexRowPoint<'a>, String> {
-        Ok(FlexRowPoint {
-            q,
-            slope: block_states[2].eta[row],
-            beta_h: self.flex_score_beta(block_states)?,
-            beta_w: self.flex_link_beta(block_states)?,
-        })
-    }
-
-    /// Refuses a row whose marginal index does not rise at its exit.
-    pub(super) fn require_rising_index(&self, row: usize, qd1: f64) -> Result<(), String> {
-        if survival_derivative_guard_violated(qd1, self.derivative_guard) {
-            return Err(SurvivalMarginalSlopeError::MonotonicityViolation {
-                reason: format!(
-                    "survival marginal-slope monotonicity violated at row {row}: qd1={qd1:.3e} < guard={:.3e}",
-                    self.derivative_guard
-                ),
-            }
-            .into());
-        }
-        Ok(())
-    }
-
-    /// [`Self::flex_row`] at an explicit point.
-    pub(crate) fn flex_row_at(
-        &self,
-        row: usize,
-        primary: &FlexPrimarySlices,
-        point: &FlexRowPoint<'_>,
-    ) -> Result<FlexRow, String> {
-        let [_, q1, qd1] = point.q;
-        self.require_rising_index(row, qd1)?;
-        let entry_weight = self.entry_weight(row);
-        let event = self.weights[row] * self.event[row];
-        let censored = self.weights[row] * (1.0 - self.event[row]);
+    /// Row `row` at its marginal indices `q = [q₀, q₁, q̇₁]` and its slope.
+    pub(crate) fn at(&self, row: usize, q: [f64; 3], slope: f64) -> Result<FlexRow, String> {
+        let (family, primary, [q0, q1, qd1]) = (self.family, &self.primary, q);
+        family.require_rising_index(row, qd1)?;
+        let entry_weight = family.entry_weight(row);
+        let event = family.weights[row] * family.event[row];
+        let censored = family.weights[row] * (1.0 - family.event[row]);
         let entry = (entry_weight != 0.0)
-            .then(|| {
-                let slot = SurvivalInterceptSlotKind::Entry;
-                self.flex_timepoint(row, primary, point, slot, false)
-            })
+            .then(|| self.timepoint(row, q0, slope, SurvivalInterceptSlotKind::Entry, false))
             .transpose()?;
-        let slot = SurvivalInterceptSlotKind::Exit;
-        let exit = self.flex_timepoint(row, primary, point, slot, event != 0.0)?;
+        let exit = self.timepoint(row, q1, slope, SurvivalInterceptSlotKind::Exit, event != 0.0)?;
 
         let mut stacks = [[0.0; 6]; 5];
         if let Some(entry) = &entry {
@@ -981,7 +987,7 @@ impl SurvivalMarginalSlopeFamily {
         if censored != 0.0 {
             stacks[1] = survival_stack(observed.eta)?.map(|d| -censored * d);
         }
-        let mut constant = 0.0;
+        let mut value = 0.0;
         if event != 0.0 {
             let (eta, chi) = (observed.eta, exit.observed.scale * (1.0 + observed.link[1]));
             require_positive_chi(row, chi)?;
@@ -992,11 +998,11 @@ impl SurvivalMarginalSlopeFamily {
             stacks[3] = ln_stack(exit.slope).map(|d| event * d);
             stacks[4] = ln_stack(qd1).map(|d| -event * d);
             // The density normalization is read over its target `Φ(−|q₁|)`.
-            constant = event
-                * (std::f64::consts::TAU.ln() + crate::probability::normal_logcdf(-q1.abs()));
+            let log_target = crate::probability::normal_logcdf(-q1.abs());
+            value = event * (0.5 * q1 * q1 + std::f64::consts::TAU.ln() + log_target);
         }
-        let p = primary.total;
-        let mut out = FlexRow {
+        value += stacks.iter().map(|stack| stack[0]).sum::<f64>();
+        Ok(FlexRow {
             entry,
             exit,
             q1,
@@ -1005,26 +1011,7 @@ impl SurvivalMarginalSlopeFamily {
             qd1_axis: primary.qd1,
             event,
             stacks,
-            value: 0.0,
-            gradient: Array1::zeros(p),
-            hessian: Array2::zeros((p, p)),
-        };
-        let jet = out.jet::<f64>(&[]);
-        out.value = jet.value + constant;
-        out.gradient = jet.gradient.into();
-        out.hessian = Array2::from_shape_fn((p, p), |(i, j)| jet.hessian[at(i.max(j), i.min(j))]);
-        Ok(out)
-    }
-
-    /// A flexible row's value, primary gradient and primary Hessian.
-    pub(crate) fn compute_row_flex_primary_gradient_hessian_exact(
-        &self,
-        row: usize,
-        block_states: &[ParameterBlockState],
-        q: &SurvivalMarginalSlopeDynamicRowValues,
-        primary: &FlexPrimarySlices,
-    ) -> Result<(f64, Array1<f64>, Array2<f64>), String> {
-        let row = self.flex_row(row, block_states, primary, [q.q0, q.q1, q.qd1])?;
-        Ok((row.value, row.gradient, row.hessian))
+            value,
+        })
     }
 }

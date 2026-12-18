@@ -1053,7 +1053,7 @@ fn fit(
     )
 }
 
-/// A fit in sparse storage ends where `Xᵀ[(μ − y)μ′/V] + Sβ` vanishes, and hands on the Hessian
+/// A fit in sparse storage ends where `Xᵀ[(μ − y)μ′/(φV)] + Sβ` vanishes, and hands on the Hessian
 /// `XᵀWX + S` of that point. In the first problem the observed weights `μ(2μ − y)` are negative at
 /// the start, so the first factorization fails and the damping has to rise. In the second two
 /// penalties lie `e^24` apart, for which the solve goes through a root that once had no sparse form
@@ -1112,8 +1112,10 @@ fn a_sparse_fit_ends_at_a_stationary_point() {
             s.scaled_add(log_strength.exp(), &penalty.local);
         }
         let beta = result.beta_transformed.as_ref();
-        let slopes = Array1::from_shape_fn(y.len(), |i| row(y[i], result.finalmu[i]).0);
-        let weights = Array1::from_shape_fn(y.len(), |i| row(y[i], result.finalmu[i]).1);
+        // The noise variance is held where the solve began, and divides the whole data term.
+        let phi = result.likelihood.estimated_scale().expect("a resolved scale").unwrap_or(1.0);
+        let slopes = Array1::from_shape_fn(y.len(), |i| row(y[i], result.finalmu[i]).0 / phi);
+        let weights = Array1::from_shape_fn(y.len(), |i| row(y[i], result.finalmu[i]).1 / phi);
         let pull = s.dot(beta);
         let gradient = x.t().dot(&slopes) + &pull;
         let size = x.t().dot(&slopes.mapv(f64::abs));
@@ -1422,6 +1424,25 @@ fn a_solve_that_runs_out_is_judged_by_its_last_state() {
     near.rise = 1.0;
     let end = near.solve(array![0.0], 5, 4, None);
     assert_eq!(end.status, PirlsStatus::LmStepSearchExhausted, "{} steps", end.iterations);
+}
+
+/// The last undamped step is judged by the slope it leaves where two values are too coarse. Here
+/// the value at its end is 1e-12 too high, far beyond its band. A slope of zero says that the step
+/// went to the minimum. A slope uphill, back toward the start, says that it went past.
+#[test]
+fn a_last_step_is_judged_by_its_slope_where_the_values_are_noise() {
+    for (left, status) in
+        [(0.0, PirlsStatus::Converged), (-9e-8, PirlsStatus::LmStepSearchExhausted)]
+    {
+        let mut model = Objective::new(|beta: &Array1<f64>| {
+            let arrived = beta[0].abs() < 1e-8;
+            let (value, slope) = if arrived { (1.0 + 1e-12, left) } else { (1.0, 1e-7) };
+            Point { scale: 1.0, ..incline(value, slope) }
+        });
+        model.rise = 1.0;
+        let end = model.solve(array![1e-7], 5, 4, None);
+        assert_eq!(end.status, status, "a slope of {left:e} is left");
+    }
 }
 
 /// At a bound that holds the point the slope is a multiplier, and the solve is done.

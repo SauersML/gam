@@ -1,8 +1,8 @@
 name: warm-target
 description: >
   Set up the pinned toolchain and the newest target directory main built, so a
-  build repeats only the crates whose files changed since. It exports the flags
-  main built with: with other RUSTFLAGS or incremental builds nothing is reused.
+  build repeats only the crates whose files changed since. Main builds without
+  RUSTFLAGS and without incremental builds: with either, nothing is reused.
   Linux only, on the image main built on (ubuntu-24.04).
 inputs:
   kinds:
@@ -17,7 +17,6 @@ runs:
     - shell: bash
       run: |
         rustup toolchain install "$(sed -nE 's/^channel = "([^"]+)"/\1/p' rust-toolchain.toml)" --profile minimal --component clippy
-        echo "RUSTFLAGS=-D warnings" >> "$GITHUB_ENV"
         echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
     - uses: actions/cache/restore@v4
       if: contains(inputs.kinds, 'check')

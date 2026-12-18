@@ -772,8 +772,8 @@ pub(crate) fn payload_for_survival_marginal_slope(
     let z_column = setting(&fit_config.z_column, "z_column")?;
     result.latent_law_consumed.require_recorded("survival marginal-slope payload")?;
     let conditional = result.persisted_latent_z_calibrations()?;
-    let score_covariance = result.persistable_score_covariance()?;
-    let score_covariance = score_covariance.rows().into_iter().map(|row| row.to_vec()).collect();
+    let score_covariance =
+        result.score_covariance.rows().into_iter().map(|row| row.to_vec()).collect();
     let mut payload = new_survival_payload(
         formula,
         royston_parmar(
@@ -1125,10 +1125,7 @@ mod joint_latent_law_save_tests {
         let law = |maps: Vec<Option<LatentZConditionalCalibration>>| {
             crate::survival::marginal_slope::SurvivalJointLatentLaw {
                 score_dim: 2,
-                residual_nodes: vec![vec![-1.0, 0.0], vec![0.0, 1.0], vec![1.0, -1.0]],
-                weights: vec![0.25, 0.5, 0.25],
-                score_mean: vec![0.0, 0.0],
-                pooled_factor: vec![vec![1.0, 0.0], vec![0.0, 1.0]],
+                finite: None,
                 conditional: None,
                 score_location: vec![0.0, 0.0],
                 score_scale: vec![1.0, 1.0],

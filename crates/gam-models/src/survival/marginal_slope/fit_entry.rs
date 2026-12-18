@@ -278,7 +278,6 @@ fn solve_once(
         latent_z_calibrations: latent.calibration.per_score,
         latent_conditioning_reproducible,
         score_covariance: latent.covariance.pooled_covariance().to_dense(),
-        conditional_score_covariance: latent.covariance.model().cloned(),
         joint_latent_law: latent.joint,
         time_block_penalties_len: spec.time_block.penalties.len(),
         time_wiggle_degree: spec.timewiggle_block.as_ref().map(|wiggle| wiggle.degree),

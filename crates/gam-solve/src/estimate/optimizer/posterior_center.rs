@@ -40,8 +40,12 @@ const VARIANCE_STEPS: usize = 60;
 /// over a law as wide as the mode's can be past the range of `f64`, where a level has no events.
 const WIDEST_AT_START: f64 = 2.0;
 
-/// Up to this spread the nodes of a row are even in `η` whatever its score does.
+/// Up to this spread, in units in which a link bends, the nodes of a row are even in `η` whatever its
+/// score does.
 const EVEN_UP_TO: f64 = 8.0;
+
+/// The nodes of a wide row end this many deviations from its centre.
+const WIDE_REACH: f64 = 9.0;
 
 /// Dense matrices of the coefficients' size that are alive at once in the search for a covariance.
 const NORMAL_WORKSPACES: usize = 9;
@@ -128,15 +132,46 @@ impl<'f> NearestLaw<'f> {
     }
 }
 
-/// Whether the score of a row grows as fast as `e^η`. Beside a wall at zero it doesn't.
-fn grows_steeply(family: &gam_problem::LikelihoodSpec) -> bool {
-    use gam_problem::{InverseLink, StandardLink};
-    let exponential = matches!(
-        family.link,
-        InverseLink::Standard(StandardLink::Log | StandardLink::CLogLog | StandardLink::LogLog)
-            | InverseLink::LatentCLogLog(_)
-    );
-    exponential && family.eta_feasibility() == EtaFeasibility::Unrestricted
+/// How the score of a row changes along `η`, which the nodes of its average have to resolve.
+#[derive(Clone, Copy)]
+enum Bends {
+    /// As fast as `e^η`.
+    Steeply,
+    /// From one straight line to another around `middle`, no turn within much less than a unit of
+    /// `per_eta·η`.
+    Around { middle: f64, per_eta: f64 },
+}
+
+impl Bends {
+    /// Those of the logit, and nearly those of every other link without a shape.
+    const LOGISTIC: Self = Self::Around { middle: 0.0, per_eta: 1.0 };
+
+    fn of(family: &gam_problem::LikelihoodSpec, link: &InverseLink) -> Self {
+        use gam_problem::StandardLink;
+        let exponential = matches!(
+            family.link,
+            InverseLink::Standard(StandardLink::Log | StandardLink::CLogLog | StandardLink::LogLog)
+                | InverseLink::LatentCLogLog(_)
+        );
+        match link {
+            // Beside a wall at zero no score grows like that.
+            _ if exponential && family.eta_feasibility() == EtaFeasibility::Unrestricted => {
+                Self::Steeply
+            }
+            InverseLink::BetaLogistic(state) => Self::of_logit_beta(state.law()),
+            _ => Self::LOGISTIC,
+        }
+    }
+
+    /// With uneven shapes one unit of `η` can hold hundreds of `x`. With large ones it holds less than
+    /// one, and the link bends as slowly as a normal law.
+    fn of_logit_beta(law: &gam_math::logit_beta::LogitBeta) -> Self {
+        if law.scale() > 1.0 {
+            Self::Around { middle: law.middle_of_the_bends(), per_eta: law.scale() }
+        } else {
+            Self::LOGISTIC
+        }
+    }
 }
 
 /// What the data of a fit amount to, in the unit that limits it.
@@ -221,13 +256,14 @@ pub(super) fn nearest_law<'f>(
     }
     let weights_at_mode = pirls.finalweights.to_owned();
     let family = &pirls.likelihood.spec;
-    let steeply = grows_steeply(family);
+    let bends = Bends::of(family, &link);
+    let steeply = matches!(bends, Bends::Steeply);
     // At a covariance, by its products: its centre, and every row's averaged curvature there.
     let centre = |spread: Array1<f64>,
                   from: Array1<f64>,
                   of_prior: Option<(&JeffreysPrior, &PriorLaw)>,
                   covariance: &dyn Fn(&Array1<f64>) -> Result<Array1<f64>, EstimationError>| {
-        let law = RowLaw::new(spread, steeply, family.eta_feasibility());
+        let law = RowLaw::new(spread, bends, family.eta_feasibility());
         shift_to_center(
             from,
             |shift| {
@@ -569,8 +605,8 @@ fn newton_step(
 struct RowLaw {
     spread: Array1<f64>,
     feasibility: EtaFeasibility,
-    /// Whether the nodes are even in `asinh η`.
-    curved: bool,
+    /// Where the nodes are even in `asinh(per_eta·(η − middle))`: those two.
+    curved: Option<[f64; 2]>,
     /// The distance between two nodes, in standard deviations.
     step: f64,
     /// The nodes on either side of the centre.
@@ -579,19 +615,28 @@ struct RowLaw {
 
 impl RowLaw {
     /// The trapezoidal rule. Nodes a standard deviation apart give a smooth average eight digits.
-    /// A mean bends over one or two units of `η`, which the nodes of a wide row must resolve, and
-    /// under `e^η` the mass moves out by the spread itself. A wall cuts the law off within a standard
-    /// deviation, the unit in which a mean bends beside it.
+    /// A mean bends over one or two units of `per_eta·η`, which the nodes of a wide row must resolve,
+    /// and under `e^η` the mass moves out by the spread itself. A wall cuts the law off within a
+    /// standard deviation, the unit in which a mean bends beside it.
     ///
-    /// Where no score grows `steeply`, as `e^η` does, the nodes of a very wide row are even in
-    /// `asinh η` instead, and there are fewer of them. A row without a spread enters by its score at
-    /// the centre itself.
-    fn new(spread: Array1<f64>, steeply: bool, feasibility: EtaFeasibility) -> Self {
+    /// Where no score grows like `e^η`, the nodes of a very wide row are even in the `asinh` of its
+    /// distance from the bends instead, and there are fewer of them. A row without a spread enters by
+    /// its score at the centre itself.
+    fn new(spread: Array1<f64>, bends: Bends, feasibility: EtaFeasibility) -> Self {
+        /// At [`WIDE_REACH`] deviations from the bends one deviation is a ninth of a unit of `asinh`.
+        const CURVED_STEP: f64 = 0.125;
         let widest = spread.fold(0.0_f64, |widest, &spread| widest.max(spread));
         let walled = feasibility != EtaFeasibility::Unrestricted;
-        let curved = !steeply && !walled && widest > EVEN_UP_TO;
+        let (per_eta, curved) = match bends {
+            Bends::Steeply => (1.0, None),
+            Bends::Around { middle, per_eta } => {
+                let wide = !walled && widest * per_eta > EVEN_UP_TO;
+                (per_eta, wide.then_some([middle, per_eta]))
+            }
+        };
         let (step, reach) = match feasibility {
-            EtaFeasibility::Unrestricted => (f64::min(1.0, 1.5 / widest), 4.5 + widest),
+            _ if curved.is_some() => (CURVED_STEP, (WIDE_REACH * widest * per_eta).asinh()),
+            EtaFeasibility::Unrestricted => (f64::min(1.0, 1.5 / (widest * per_eta)), 4.5 + widest),
             EtaFeasibility::Positive | EtaFeasibility::Negative => (0.25, 5.5),
         };
         Self { spread, feasibility, curved, step, side: (reach / step).ceil() as i32 }
@@ -620,8 +665,8 @@ impl RowLaw {
             EtaFeasibility::Negative => -1.0,
         };
         let walled = self.feasibility != EtaFeasibility::Unrestricted;
-        if self.curved {
-            return self.averages_of_wide_rows(center, value);
+        if let Some(bends) = self.curved {
+            return self.averages_of_wide_rows(bends, center, value);
         }
         if walled && center.iter().any(|&eta| inward * eta <= 0.0) {
             crate::bail_invalid_estim!("a linear predictor leaves the domain of the link");
@@ -659,19 +704,18 @@ impl RowLaw {
         Ok(sums.averages())
     }
 
-    /// The averages where a row is too wide for even nodes. The value bends within a unit of `η = 0`
-    /// and is nearly straight elsewhere, the density bends over the row's own spread. Nodes that are
-    /// even in `asinh η` resolve both, at any spread.
+    /// The averages where a row is too wide for even nodes. The value bends within a few units of
+    /// `per_eta·(η − middle)` around zero and is nearly straight elsewhere, the density bends over the
+    /// row's own spread. Nodes that are even in the `asinh` of that resolve both, at any spread.
     fn averages_of_wide_rows(
         &self,
+        [middle, per_eta]: [f64; 2],
         center: &Array1<f64>,
         value: impl Fn(&Array1<f64>) -> Result<Array1<f64>, EstimationError>,
     ) -> Result<[Array1<f64>; 2], EstimationError> {
-        const SIDE: i32 = 80;
-        const REACH: f64 = 9.0;
         let mut sums = Sums::new(center.len());
-        for node in -SIDE..=SIDE {
-            let share = 0.5 + 0.5 * f64::from(node) / f64::from(SIDE);
+        for node in -self.side..=self.side {
+            let share = 0.5 + 0.5 * f64::from(node) / f64::from(self.side);
             let mut eta = center.clone();
             let mut weight = Array1::<f64>::ones(center.len());
             let mut pull = Array1::<f64>::zeros(center.len());
@@ -681,10 +725,12 @@ impl RowLaw {
                 .and(&self.spread)
                 .par_for_each(|eta, weight, pull, &spread| {
                     if spread > 0.0 {
-                        let [low, high] = [-REACH, REACH].map(|z| (*eta + z * spread).asinh());
-                        let at = (low + share * (high - low)).sinh();
+                        let [low, high] = [-WIDE_REACH, WIDE_REACH]
+                            .map(|z| (per_eta * (*eta + z * spread - middle)).asinh());
+                        let away = (low + share * (high - low)).sinh();
+                        let at = middle + away / per_eta;
                         let z = (at - *eta) / spread;
-                        *weight = normal_pdf(z) * at.hypot(1.0);
+                        *weight = normal_pdf(z) * away.hypot(1.0);
                         *pull = z / spread;
                         *eta = at;
                     }
@@ -740,7 +786,7 @@ mod tests {
     }
 
     fn unrestricted(spread: Array1<f64>) -> RowLaw {
-        RowLaw::new(spread, true, EtaFeasibility::Unrestricted)
+        RowLaw::new(spread, Bends::Steeply, EtaFeasibility::Unrestricted)
     }
 
     fn averages(
@@ -903,7 +949,7 @@ mod tests {
         for (feasibility, inward) in
             [(EtaFeasibility::Positive, 1.0), (EtaFeasibility::Negative, -1.0)]
         {
-            let law = RowLaw::new(spread.clone(), false, feasibility);
+            let law = RowLaw::new(spread.clone(), Bends::LOGISTIC, feasibility);
             let at = |shift: f64| {
                 averages(&law, &((&center + &(&spread * shift)) * inward), |eta| inward / eta)
             };
@@ -928,7 +974,7 @@ mod tests {
     fn a_probability_is_averaged_at_any_spread() {
         let spread = array![0.0, 0.3, 9.0, 40.0, 40.0, 1e3, 1e6];
         let center = array![-0.7, 2.0, -3.0, 0.0, -200.0, 1.5, 2e6];
-        let law = RowLaw::new(spread.clone(), false, EtaFeasibility::Unrestricted);
+        let law = RowLaw::new(spread.clone(), Bends::LOGISTIC, EtaFeasibility::Unrestricted);
         let cdf = gam_math::probability::normal_cdf;
         let [means, turned] = averages(&law, &center, cdf);
         let softplus = |eta: f64| eta.max(0.0) + (-eta.abs()).exp().ln_1p();
@@ -966,7 +1012,7 @@ mod tests {
         }
         let p = chance(mode);
         let variance = 1.0 / (rows * p * (1.0 - p) + precision);
-        let law = RowLaw::new(row(variance.sqrt()), false, EtaFeasibility::Unrestricted);
+        let law = RowLaw::new(row(variance.sqrt()), Bends::LOGISTIC, EtaFeasibility::Unrestricted);
         let averaged = |at: f64| averages(&law, &row(at), chance).map(|value| value[0]);
         let looks = std::cell::Cell::new(0);
         let (shift, _) = shift_to_center(
@@ -986,6 +1032,42 @@ mod tests {
         let ([at_mode, _], [found, _]) = (averaged(mode), averaged(mode + shift[0]));
         assert!(variance > 100.0 && at_mode > 0.2, "{variance}, {at_mode}");
         assert!((1.0e-4..4.0e-4).contains(&found), "{found}");
+    }
+
+    /// Under uneven shapes a beta-logistic link turns within a small part of a unit of `η`, and away
+    /// from zero. Nodes a deviation apart stepped over the turn, and the slope they gave belonged to
+    /// no average.
+    #[test]
+    fn a_link_that_turns_sharply_is_averaged_where_it_turns() {
+        let widths = array![0.03, 0.1, 0.4, 3.0];
+        for (epsilon, log_delta) in [(-2.2_f64, -5.3_f64), (-5.07, 1.44), (0.8, -5.3), (3.0, 2.0)] {
+            let (a, b) = ((log_delta - epsilon).exp(), (log_delta + epsilon).exp());
+            let link = gam_math::logit_beta::LogitBeta::new(a, b);
+            // The slope of the log probability of an event.
+            let score = |eta: f64| {
+                let (event, _, density) = link.log_probabilities(link.standardized(eta));
+                link.scale() * (density - event).exp()
+            };
+            for &width in &widths {
+                let bends = Bends::of_logit_beta(&link);
+                let law = RowLaw::new(row(width), bends, EtaFeasibility::Unrestricted);
+                for center in [-1.0, 0.0, 0.7] {
+                    let [mean, slope] = averages(&law, &row(center), score).map(|found| found[0]);
+                    let (mut total, mut pulled, mut mass) = (0.0, 0.0, 0.0);
+                    for node in -20_000..=20_000 {
+                        let z = f64::from(node) / 2_000.0;
+                        let part = normal_pdf(z) * score(center + z * width);
+                        (total, pulled) = (total + part, pulled + part * z / width);
+                        mass += normal_pdf(z);
+                    }
+                    let (wanted, wanted_slope) = (total / mass, pulled / mass);
+                    let what = format!("({epsilon}, {log_delta}), {width} around {center}");
+                    assert!((mean / wanted - 1.0).abs() < 1e-3, "{what}: {mean} for {wanted}");
+                    let off = (slope - wanted_slope).abs() * width;
+                    assert!(off < 1e-3 * wanted, "{what}: a slope of {slope} for {wanted_slope}");
+                }
+            }
+        }
     }
 
     /// The nearest normal of one level under a normal prior, whose rows all share the predictor `η`:
@@ -1009,7 +1091,8 @@ mod tests {
         let look = |root: Array2<f64>, from: &Array1<f64>| {
             looks.set(looks.get() + 1.0);
             let variance = root[[0, 0]].powi(2);
-            let law = RowLaw::new(row(variance.sqrt()), steeply, EtaFeasibility::Unrestricted);
+            let bends = if steeply { Bends::Steeply } else { Bends::LOGISTIC };
+            let law = RowLaw::new(row(variance.sqrt()), bends, EtaFeasibility::Unrestricted);
             let (shift, weights) = shift_to_center(
                 from.clone(),
                 |shift| {

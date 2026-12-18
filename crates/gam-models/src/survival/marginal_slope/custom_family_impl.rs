@@ -616,7 +616,7 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         // basis of block `block_idx`, so the block must exist in the supplied
         // state vector and the rows must be exactly as wide as its coefficient
         // vector; otherwise the projector downstream would silently constrain
-        // the wrong columns. `shift_linear_constraints_to_delta` enforces the
+        // the wrong columns. The step model of the solver enforces the
         // same width later — this reports it where the mismatch is created.
         let beta_dim = block_states
             .get(block_idx)

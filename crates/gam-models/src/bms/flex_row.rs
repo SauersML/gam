@@ -442,10 +442,11 @@ struct Node {
 struct Cell {
     score: usize,
     link: usize,
-    /// The score at `t = 0`: the left end of the score span, and `centre` without a score warp.
+    /// The score at `t = 0`: the left end of the score span, and `centre` where the span is one
+    /// constant.
     left: f64,
-    /// A score inside the cell. About a point far outside it, the powers through the row's degree
-    /// are large and cancel in those of `σ`.
+    /// A node in the middle of the cell's. About a point far from them, the powers through the
+    /// row's degree are large and cancel in those of `σ`.
     centre: f64,
     h: [f64; TERMS],
     w: [f64; TERMS],
@@ -688,6 +689,11 @@ pub(super) struct FlexRow<'a> {
     b: f64,
     beta_h: &'a [f64],
     beta_w: &'a [f64],
+    /// The score that `z`, the nodes and the cells are measured from once the row is built: the
+    /// law's mean under `φ(η)`. The model is the same about any score. In a tail the law's mass is
+    /// far from zero, and a derivative in `b` about zero is a difference of large powers.
+    origin: f64,
+    /// `u` at `origin`.
     a: f64,
     scale: f64,
     z: f64,
@@ -740,6 +746,7 @@ impl<'a> FlexRow<'a> {
             b,
             beta_h,
             beta_w,
+            origin: 0.0,
             a,
             scale: index.scale,
             z,
@@ -783,7 +790,35 @@ impl<'a> FlexRow<'a> {
             sign * stack[3],
             stack[4],
         ];
+        row.measure_from_the_mean();
         Ok(row)
+    }
+
+    /// Moves `origin` from zero to the law's mean under `φ(η)`, and `a` with it.
+    fn measure_from_the_mean(&mut self) {
+        let (mut mass, mut first) = (0.0, 0.0);
+        for Cell { centre, moments, .. } in &self.cells {
+            mass += moments[0];
+            first += moments[0] * centre + moments[1];
+        }
+        let origin = first / mass;
+        if !origin.is_finite() {
+            return;
+        }
+        self.origin = origin;
+        self.a += self.b * origin;
+        self.z -= origin;
+        self.observed_spans[0].left -= origin;
+        for cell in &mut self.cells {
+            cell.left -= origin;
+            cell.centre -= origin;
+        }
+        for node in &mut self.nodes {
+            node.z -= origin;
+        }
+        for kink in &mut self.kinks {
+            kink.z -= origin;
+        }
     }
 
     /// The index in `cells` of the one holding `piece`. The pieces are visited in the order of
@@ -798,12 +833,14 @@ impl<'a> FlexRow<'a> {
         let link = Span::enter(&mut self.link_spans, link_dev, self.a + self.b * z)?;
         if !self.cells.last().is_some_and(|cell| cell.score == score && cell.link == link) {
             let first = self.nodes.len();
-            let left = if score_warp.is_some() { self.score_spans[score].left } else { z };
+            let centre = piece.nodes.get(piece.nodes.len() / 2).map_or(z, |&(node, _)| node);
+            let span = &self.score_spans[score];
+            let left = if span.terms > 1 { span.left } else { centre };
             self.cells.push(Cell {
                 score,
                 link,
                 left,
-                centre: z,
+                centre,
                 h: piece.warp.coefficients,
                 w: piece.link.coefficients,
                 nodes: first..first,
@@ -1927,8 +1964,10 @@ impl BernoulliMarginalSlopeFamily {
                     *entry = order2.hessian[i.min(j) * lowered.r + i.max(j)];
                 }
             }
-            let slope = &order2.intercept_gradient;
-            self.cache_row_intercept_predictor(row, row_ctx.intercept, q, b, beta_h, beta_w, slope);
+            // `u` at the row's origin is `a + b·origin`.
+            let mut a_x = order2.intercept_gradient;
+            a_x[1] -= lowered.origin;
+            self.cache_row_intercept_predictor(row, row_ctx.intercept, q, b, beta_h, beta_w, &a_x);
             lowered.neglog()
         })
     }

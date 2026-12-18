@@ -22,6 +22,7 @@
 use super::fit_from_formula;
 use super::request::{FitConfig, FitResult, StandardFitResult};
 use gam_data::EncodedDataset;
+use gam_problem::jeffreys_arming::JeffreysArmingEvidence;
 use ndarray::Array1;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -144,6 +145,33 @@ fn separated_and_rare_event_smooths_have_a_proper_posterior() {
             assert!(eta.is_finite() && mean > 0.0 && mean < 1.0, "{label}: η={eta} μ={mean}");
         }
     }
+}
+
+/// None of the 20 rows with `z = 1` has an event, and most others have. The maximum likelihood of
+/// that coefficient is minus infinity, and the fit without a prior stopped somewhere on the way
+/// there. Counting half a row more in each cell, as the prior does, puts it near −4.
+#[test]
+fn a_level_without_events_is_fitted_under_the_jeffreys_prior() {
+    let data = EncodedDataset::from_rows(
+        ["x", "z", "y"],
+        (0..200).map(|i| {
+            let level = i % 10 == 3;
+            let x = 2.0 * (f64::from(i + 1) * 2.0_f64.sqrt()).fract() - 1.0;
+            [x, f64::from(level), f64::from(!level && i % 2 == 0)]
+        }),
+    );
+    let fit = fit(&data, "binomial", "y ~ x + z", false).fit;
+    assert!(fit.artifacts.firth_bias_reduction);
+    let reason = &fit.artifacts.jeffreys_arming_evidence;
+    let named = matches!(
+        reason,
+        Some(JeffreysArmingEvidence::PrefitLinearSeparation { column_indices })
+            if column_indices[..] == [2]
+    );
+    assert!(named, "{reason:?}");
+    let error = fit.beta_standard_errors().expect("a fit has a posterior covariance")[2];
+    assert!((-6.0..-1.0).contains(&fit.beta[2]), "{} ± {error}", fit.beta[2]);
+    assert!(error > 0.0 && error < 4.0, "{} ± {error}", fit.beta[2]);
 }
 
 /// The Jeffreys prior moves the estimate of a Firth fit, but its tests are about the data. They
