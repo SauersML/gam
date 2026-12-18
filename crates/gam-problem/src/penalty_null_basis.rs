@@ -173,11 +173,6 @@ impl PenaltyNullBasis {
         &self.basis
     }
 
-    /// Bound on the distance between the basis and the exact null subspace.
-    pub fn subspace_error(&self) -> f64 {
-        self.subspace_error
-    }
-
     /// The certified nullity of `TᵀST` for a `transform` `T` (`p × r`, `r ≤ p`) with orthonormal
     /// columns: `m − rank((I − TTᵀ)N)`, counting the singular values above their error band. It is
     /// 0 when that band is too wide to certify, so it is a lower bound.
@@ -521,7 +516,7 @@ mod tests {
         let t2 = &t2 / t2.dot(&t2).sqrt();
         let n = basis.basis();
         let residual = &t2 - &n.dot(&n.t().dot(&t2));
-        assert!(residual.dot(&residual).sqrt() <= basis.subspace_error());
+        assert!(residual.dot(&residual).sqrt() <= basis.subspace_error);
     }
 
     #[test]

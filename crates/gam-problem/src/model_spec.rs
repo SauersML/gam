@@ -1253,26 +1253,6 @@ impl GenericEdmCell {
             Self::BinomialLog => "Binomial Log",
         }
     }
-
-    #[inline]
-    pub const fn link(self) -> StandardLink {
-        match self {
-            Self::GaussianLog => StandardLink::Log,
-            Self::GaussianSqrt => StandardLink::Sqrt,
-            Self::GaussianInverseSquared => StandardLink::InverseSquared,
-            Self::PoissonIdentity => StandardLink::Identity,
-            Self::PoissonSqrt => StandardLink::Sqrt,
-            Self::PoissonInverse => StandardLink::Inverse,
-            Self::PoissonInverseSquared => StandardLink::InverseSquared,
-            Self::GammaIdentity => StandardLink::Identity,
-            Self::GammaSqrt => StandardLink::Sqrt,
-            Self::GammaInverseSquared => StandardLink::InverseSquared,
-            Self::InverseGaussianIdentity => StandardLink::Identity,
-            Self::InverseGaussianSqrt => StandardLink::Sqrt,
-            Self::InverseGaussianInverse => StandardLink::Inverse,
-            Self::BinomialLog => StandardLink::Log,
-        }
-    }
 }
 
 /// The legal cells of [`LikelihoodSpec`], one variant each, for naming, predicates and dispatch.
@@ -1378,11 +1358,6 @@ impl FamilySpecKind {
     #[inline]
     pub(crate) const fn is_gaussian_identity(&self) -> bool {
         matches!(self, Self::GaussianIdentity)
-    }
-
-    #[inline]
-    pub(crate) const fn is_royston_parmar(&self) -> bool {
-        matches!(self, Self::RoystonParmar)
     }
 
     #[inline]
@@ -1718,11 +1693,6 @@ impl LikelihoodSpec {
     #[inline]
     pub fn is_gaussian_identity(&self) -> bool {
         self.kind().is_gaussian_identity()
-    }
-
-    #[inline]
-    pub fn is_royston_parmar(&self) -> bool {
-        self.kind().is_royston_parmar()
     }
 
     #[inline]
