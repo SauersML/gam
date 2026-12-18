@@ -964,7 +964,7 @@ pub(crate) fn build_duchon_basis_designwithworkspace(
     radial_reparam: Option<&Array2<f64>>,
     spectral_kernel_transform: Option<&Array2<f64>>,
     workspace: &mut BasisWorkspace,
-) -> Result<DuchonBasisDesign, BasisError> {
+) -> Result<Array2<f64>, BasisError> {
     let n = data.nrows();
     let d = data.ncols();
     let k = centers.nrows();
@@ -1236,7 +1236,7 @@ pub(crate) fn build_duchon_basis_designwithworkspace(
         basis = transform_leading_columns(basis, v)?;
     }
 
-    Ok(DuchonBasisDesign { basis })
+    Ok(basis)
 }
 
 /// Generic Duchon builder returning design + penalty list.
