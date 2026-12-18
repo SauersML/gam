@@ -70,8 +70,9 @@ pub(crate) fn coordinate_parts<'e>(
 ///     `V`'s units ([`InnerResidualCharge`]): the iterative inner Newton's own
 ///     final penalized gradient, or a direct solve's normal-equation residual
 ///     `(XᵀWX + S_λ)β̂ − XᵀWz`, including the moving-Hessian log-det response
-///     where the IFT correction formed it. Where the evaluation can form no
-///     residual, no verdict is taken;
+///     where the IFT correction formed it. A deviance read off the factorization of a direct solve
+///     adds its rounding, which grows with the coefficients and which `B_channels` doesn't see.
+///     Where the evaluation can form no residual, no verdict is taken;
 ///
 /// `Err` names why no bands can be formed, and the caller's first-order ladder
 /// decides instead: the route declares no problem size (no formation count to
@@ -211,31 +212,22 @@ pub(crate) fn outer_objective_band(
     })
 }
 
-/// The Newton-decrement stationarity verdict at a point whose curvature is in
-/// hand, decided against the bands [`outer_decrement_bands`] forms (#2954):
-/// [`opt::newton_decrement_verdict`] certifies iff `λ̂² + band_λ² ≤
-/// max(τ_stat − band_f, band_f)` ([`DecrementTolerance::value`]).
+/// The Newton-decrement stationarity verdict at a point whose curvature is in hand, decided against
+/// the bands [`outer_decrement_bands`] forms (#2954): [`opt::newton_decrement_verdict`] certifies
+/// iff `λ̂² + band_λ² ≤ max(τ_stat − band_f, band_f)` ([`DecrementTolerance::value`]).
 ///
-/// Every gradient standard the certificate used to apply grew with `n`: the
-/// arithmetic floor `n·√ε`, the declared-scale rung `τ·(1 + n)`, the
-/// point-anchored widening `τ·(1 + |V|)`, and the curvature rung's decrement
-/// tolerance `rel_cost_floor·(1 + |V|)`. At `n = 300,000` the declared band was
-/// `6.0` and a seed certified in zero iterations. The decrement bounds the decrease
-/// left to the minimum, in the criterion's own units, so it needs no
-/// scale anchor; judged against `τ_stat = 1/(2·n_eff)` less the arithmetic's
-/// resolution it is independent of `outer_tol`, of the units of `y` and of any
-/// additive constant in `V` too.
+/// The decrement bounds the decrease left to the minimum in the criterion's own units. Judged
+/// against `τ_stat = 1/(2·n_eff)` it depends neither on `outer_tol`, nor on the units of `y`, nor
+/// on an additive constant in `V`. A bound on the gradient would have to grow with `n` and certify
+/// a start of a large fit without a step.
 ///
-/// Railed coordinates go in the active set, where the projected gradient's sign
-/// decides them: a railed coordinate stays on the face only while its projected
-/// gradient, the inward component the box projection keeps, is within its own
-/// band. One whose inward descent the arithmetic resolves fails its bound's KKT
-/// condition, so it is released and judged free with the rest.
+/// Railed coordinates go in the active set, where the projected gradient's sign decides them: one
+/// stays on the face only while its projected gradient, the inward component the box projection
+/// keeps, is within its own band. One whose inward descent the arithmetic resolves fails its
+/// bound's KKT condition, so it is released and judged free with the rest.
 ///
-/// `Err` is [`outer_decrement_bands`]'s, or `band_f` past `τ_stat`: the evaluator cannot
-/// resolve a statistically meaningful decrease at all there, so no verdict is taken (T1;
-/// #3192 makes it a hard typed failure once the running-error band replaces the a priori
-/// one).
+/// `Err` is [`outer_decrement_bands`]'s, or `band_f` past `τ_stat`: there the evaluator can't
+/// resolve a statistically meaningful decrease, so no verdict is taken (#3192).
 pub(crate) fn outer_decrement_verdict(
     config: &OuterConfig,
     hessian: &Array2<f64>,

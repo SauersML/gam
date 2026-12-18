@@ -139,7 +139,9 @@ fn survival_location_scale_penalized_edf_below_ncoef_2106() {
     };
     let fit = fit("Surv(time, event) ~ s(x, k=8)", &data, config);
     let total: f64 = fit.blocks.iter().map(|block| block.edf).sum();
-    assert!(total > 0.0 && total < fit.beta.len() as f64 - 1.0, "{total} of {}", fit.beta.len());
+    // A coefficient that identification removes is not free. The Hessian has a row for each other.
+    let solved = fit.geometry.as_ref().expect("the fit's geometry").penalized_hessian.dim().0;
+    assert!(total > 0.0 && total < solved as f64 - 1.0, "{total} of {solved}");
     for role in [BlockRole::Threshold, BlockRole::Scale] {
         let block = fit.block_by_role(role).expect("a block");
         let columns = block.beta.len() as f64;

@@ -91,7 +91,7 @@ def test_the_certificate_can_be_checked_from_its_own_numbers(model):
     assert summary.convergence["certified"] is True
     assert summary.convergence["inner_status"]
     outer = summary.convergence["outer"]
-    assert outer["kind"] in {"analytic_gradient", "fixed_point", "asymptote_rail"}
+    assert outer["kind"] in {"analytic_gradient", "asymptote_rail"}
     assert 0.0 <= outer["projected_gradient_norm"] <= outer["gradient_norm"] + 1e-12
     assert outer["projected_gradient_norm"] <= outer["stationarity_bound"]
     assert set(outer["lambdas_railed"]) <= set(range(len(summary.lambdas)))

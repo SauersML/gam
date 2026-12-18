@@ -167,7 +167,7 @@ pub use result_types::{
     RailTailEvidence,
     PosteriorCenter, RailedCoordinateFact, RankConstancyNotEvaluated,
     SmoothingCorrectionAbsence,
-    SmoothingCorrectionMethod, UnifiedFitResult, UnifiedFitResultParts, WorkingGeometry,
+    SmoothingCorrectionMethod, SmoothingFactors, UnifiedFitResult, UnifiedFitResultParts, WorkingGeometry,
     ensure_finite_scalar, is_zero_dispersion_boundary,
     saved_latent_cloglog_state_from_fit, saved_mixture_state_from_fit, saved_sas_state_from_fit,
     training_response_fingerprint, weighted_row_count,

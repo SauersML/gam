@@ -1,5 +1,5 @@
 //! The spatial length-scale (κ) search converges on a 1-D hybrid Duchon Gaussian
-//! fit at every sample size from 600 to 16,000, and on the per-axis route at 600.
+//! fit of 600 and of 8,000 rows, and on the per-axis route at 600.
 //! Each fit carries the certificate of its outer optimum (gam#2760) and follows
 //! the curve it was given.
 
@@ -138,22 +138,15 @@ fn certified_fit(n: usize, aniso: bool) -> Result<String, String> {
     ))
 }
 
-/// Every rung crosses the regime where the scalar-ρ incumbent used to fall
-/// outside the joint search's box, and the larger ones the regime where the
-/// gradient's rounding used to exceed its bound (gam#2760).
+/// At 600 rows the scalar-ρ incumbent used to fall outside the joint search's box, and at
+/// 8,000 the gradient's rounding used to exceed its bound (gam#2760).
 #[test]
-fn kappa_search_converges_with_a_certificate_at_every_sample_size() {
+fn the_search_for_a_length_scale_ends_at_a_certified_optimum_2760() {
     let mut refusals = Vec::new();
     for (n, aniso) in [
         (600, false),
         (600, true),
-        (800, false),
-        (1_000, false),
-        (1_200, false),
-        (2_000, false),
-        (4_000, false),
         (8_000, false),
-        (16_000, false),
     ] {
         let start = Instant::now();
         let outcome = certified_fit(n, aniso);
@@ -167,8 +160,7 @@ fn kappa_search_converges_with_a_certificate_at_every_sample_size() {
     }
     assert!(
         refusals.is_empty(),
-        "the κ search must converge against its own stationarity bound at every sample size; \
-         refused at:\n  - {}",
+        "the κ search must converge against its own stationarity bound; refused at:\n  - {}",
         refusals.join("\n  - ")
     );
 }

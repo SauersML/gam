@@ -397,7 +397,7 @@ pub fn evaluate_custom_family_joint_hyper_best_mode_shared<
         start: selected_candidate,
         refusals,
     } = evaluate_lowest_mode(
-        family, specs, rho_current, &starts, 0, eval_mode, certify, price,
+        family, specs, rho_current, &starts, eval_mode, certify, price,
     )?;
 
     if !matches!(eval_mode, EvalMode::ValueOnly) {

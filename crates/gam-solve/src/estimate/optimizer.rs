@@ -43,7 +43,7 @@ use inference::{
     AcceptedFit, CoefficientCovariance, FittedDispersion, ModeFactors, NearestFeasible,
     reserve_inference_memory,
 };
-use search::{Restart, SearchProblem, ShapeSearch, install_shape};
+use search::{SearchProblem, ShapeSearch, install_shape};
 
 /// Fit an external design. `heuristic_log_lambdas` is where the smoothing search
 /// starts, when it has one value for each penalty.
@@ -182,7 +182,7 @@ pub(crate) fn optimize_external_design_with_specs(
     };
 
     let mut cfg = cfg;
-    let mut restart: Option<Restart> = None;
+    let mut restart: Option<Array1<f64>> = None;
     let mut lower_face_probe = None;
     let mut outer = loop {
         let mut outer = match &shape {
@@ -229,10 +229,7 @@ pub(crate) fn optimize_external_design_with_specs(
             )?
             && !search.stays_optimal(&mut outer, &gradient)
         {
-            restart = Some(Restart {
-                rho,
-                curvature: outer.final_hessian,
-            });
+            restart = Some(rho);
             continue;
         }
         break outer;

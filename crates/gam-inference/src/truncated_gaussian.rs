@@ -34,7 +34,7 @@ use std::collections::HashSet;
 
 use ndarray::linalg::general_mat_vec_mul;
 use ndarray::parallel::prelude::*;
-use ndarray::{Array1, Array2, Array3, ArrayViewMut3, Axis};
+use ndarray::{Array1, Array2, Array3, ArrayViewMut3, Axis, s};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
@@ -97,6 +97,25 @@ pub(crate) struct HmcDraws {
 }
 
 impl HmcDraws {
+    /// Draws of a coefficient vector whose parts are independent, from a run for each part.
+    pub(crate) fn of_parts(parts: &[Self]) -> Self {
+        let width = |part: &Self| part.chains.len_of(Axis(2));
+        let (chains, n_samples, _) = parts[0].chains.dim();
+        let coefficients: usize = parts.iter().map(width).sum();
+        let mut joined = Array3::<f64>::zeros((chains, n_samples, coefficients));
+        let mut start = 0;
+        for part in parts {
+            let end = start + width(part);
+            joined.slice_mut(s![.., .., start..end]).assign(&part.chains);
+            start = end;
+        }
+        Self {
+            chains: joined,
+            warmup_transitions: parts.iter().map(|part| part.warmup_transitions).max().unwrap_or(0),
+            accepted: parts.iter().map(|part| part.accepted).sum(),
+        }
+    }
+
     /// The kept draws stacked chain-major as a `(CHAINS·n_samples, p)`
     /// matrix, row `chain·n_samples + draw`.
     pub(crate) fn into_stacked(self) -> Array2<f64> {

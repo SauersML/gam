@@ -31,8 +31,8 @@ use gam_terms::basis::{
     BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotSpec,
     BasisMetadata, BasisOptions, Dense, ISplineBoundary, KnotSource, OneDimensionalBoundary,
     bspline_derivative_penalty_matrix, build_bspline_basis_1d, create_basis,
-    ispline_columns_varying_on, ispline_modelling_interval, ispline_value,
-    ispline_value_and_first_derivative, quantile_knot_support,
+    generate_full_knot_vector_quantile, ispline_columns_varying_on, ispline_modelling_interval,
+    ispline_value, ispline_value_and_first_derivative, quantile_knot_support,
 };
 use gam_terms::inference::formula_dsl::{LinkWiggleFormulaSpec, parse_link_choice};
 use ndarray::{Array1, Array2, Array3, array, s};
@@ -157,39 +157,10 @@ pub(crate) fn fitted_weibull_baseline_from_linear_time_beta(
 pub enum SurvivalTimeBasisConfig {
     None,
     Linear,
-    /// I-spline value rows on the `log(t)` axis with non-negative
-    /// coefficients (`γ ≥ 0`) enforcing structural monotonicity of
-    /// `q(t) = I_basis(log t) · γ`. This replaces the row-wise
-    /// `D β + o ≥ guard` derivative-guard constraints the marginal-slope
-    /// family previously relied on.
-    ///
-    /// The design builder lives below at `_build_time_block`'s
-    /// `SurvivalTimeBasisConfig::ISpline` arm and exposes:
-    ///
-    /// * `x_entry_time` / `x_exit_time` — I-spline value rows on the
-    ///   `log(t)` axis. Non-negative entries plus `γ ≥ 0` give a
-    ///   monotone-non-decreasing `q(t)`, the structural property the
-    ///   marginal-slope family needs.
-    /// * `x_derivative_time` — right-cumulative B-spline-derivative on
-    ///   `log(t)` scaled by `1/t`, again non-negative with `γ ≥ 0`, so
-    ///   `q'(t) ≥ 0` pointwise. The `derivative_guard` constant is added
-    ///   externally by [`add_survival_time_derivative_guard_offset`],
-    ///   leaving the derivative guarantee `q'(t) ≥ guard` exact.
-    /// * the exact `∫(f'')²` roughness Gram of the underlying degree-`(k+1)`
-    ///   B-spline, carried to the I-spline increments by the value-space
-    ///   congruence and filtered through `keep_cols` for identifiability.
-    ///
-    /// Every consuming family treats `γ ≥ 0` as the sole derivative-guard
-    /// mechanism: no row-wise `D β + o ≥ guard` constraints are generated.
-    /// The universal `validate_time_qd1_feasible` check runs regardless.
-    ///
-    /// An earlier iteration proposed a separate C-spline antiderivative
-    /// parameterization that put `q'(t)` in the I-spline space and `q(t)`
-    /// in the integral-of-I-spline space. That was mathematically
-    /// equivalent but a strictly worse fit for the codebase (extra basis
-    /// degree, an extra antiderivative builder, an extra identifiability
-    /// path, an extra penalty); it was removed in favor of the canonical
-    /// I-spline-value path here.
+    /// `q(t) = Σ_k γ_k·I_k(log t)` with I-splines and `γ ≥ 0`, so that `q` never decreases. Every
+    /// family takes `γ ≥ 0` as its derivative guard; a strictly positive slope comes from the
+    /// offset of [`add_survival_time_derivative_guard_offset`]. The penalty is `∫(q″)²` in
+    /// `log t`, on the columns in `keep_cols` that vary on the data.
     ISpline {
         degree: usize,
         knots: Array1<f64>,
@@ -1409,34 +1380,153 @@ pub fn parse_survival_time_basis_config(
 // Time basis construction
 // ---------------------------------------------------------------------------
 
+/// The logarithms of non-negative times, floored at [`SURVIVAL_TIME_FLOOR`].
+fn checked_log_survival_times(times: &Array1<f64>, label: &str) -> Result<Array1<f64>, String> {
+    if let Some(row) = times.iter().position(|t| !t.is_finite()) {
+        return Err(SurvivalConstructionError::DataValidationFailed {
+            reason: format!(
+                "survival time basis requires finite {label} times (row {})",
+                row + 1
+            ),
+        }
+        .into());
+    }
+    if let Some(row) = times.iter().position(|t| *t < 0.0) {
+        return Err(SurvivalConstructionError::DataValidationFailed {
+            reason: format!(
+                "survival time basis requires non-negative {label} times (row {})",
+                row + 1
+            ),
+        }
+        .into());
+    }
+    Ok(times.mapv(|t| t.max(SURVIVAL_TIME_FLOOR).ln()))
+}
+
+/// The log times the knots are placed on: entry and exit times, or the exit times alone when all
+/// rows enter at one instant and the entry times say nothing about the spread.
+fn survival_time_knot_input(log_entry: &Array1<f64>, log_exit: &Array1<f64>) -> Array1<f64> {
+    if log_entry.iter().all(|&t| t == log_entry[0]) {
+        log_exit.clone()
+    } else {
+        log_entry.iter().chain(log_exit).copied().collect()
+    }
+}
+
+/// Knots for an I-spline baseline of `degree`: the clamped knots of the B-splines of degree
+/// `degree + 1`, with no more interior knots than the observed times can inform.
+///
+/// Only the distinct interior times inform the baseline's smoothing parameter. With more knots than
+/// such times, or a dimension near their number, the criterion is flat in that parameter and the
+/// outer search does not end. The dimension therefore stays below a quarter of the distinct times.
+/// A predictor that rebuilds the basis from the same data gets the same knots.
+fn infer_survival_time_knots(
+    log_times: &Array1<f64>,
+    degree: usize,
+    requested_internal_knots: usize,
+) -> Result<Array1<f64>, String> {
+    let mut sorted = log_times.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    // The distinct times strictly between the two extremes.
+    let support = quantile_knot_support(&sorted).len();
+    let dimension_cap = ((support + 2) / 4).saturating_sub(degree).max(1);
+    let internal = requested_internal_knots.min(support).min(dimension_cap);
+    generate_full_knot_vector_quantile(log_times.view(), internal, degree + 1)
+        .map_err(|e| format!("failed to infer survival time knots: {e}"))
+}
+
+/// `d(log Λ)/dt = d(log Λ)/d(log t)·(1/t)` on the kept columns of `d(log Λ)/d(log t)`.
+fn ispline_time_derivative_design(
+    age_exit: &Array1<f64>,
+    log_time_derivative: &Array2<f64>,
+    keep_cols: &[usize],
+) -> Result<DesignMatrix, String> {
+    let n = age_exit.len();
+    let mut triplets = Vec::with_capacity(n * keep_cols.len().min(16));
+    for i in 0..n {
+        let chain = 1.0 / age_exit[i].max(SURVIVAL_TIME_FLOOR);
+        for (column, &full_column) in keep_cols.iter().enumerate() {
+            // A Cox–de Boor value times positive factors: anything negative is a broken
+            // invariant, not rounding (#3288).
+            let value = log_time_derivative[[i, full_column]] * chain;
+            if !(value.is_finite() && value >= 0.0) {
+                return Err(format!(
+                    "survival ispline derivative basis must be finite and non-negative at row {}, \
+                     column {}; found {value:.3e}",
+                    i + 1,
+                    column + 1
+                ));
+            }
+            if value != 0.0 {
+                triplets.push(faer::sparse::Triplet::new(i, column, value));
+            }
+        }
+    }
+    faer::sparse::SparseColMat::try_new_from_triplets(n, keep_cols.len(), &triplets)
+        .map(|design| DesignMatrix::Sparse(SparseDesignMatrix::new(design)))
+        .map_err(|e| format!("failed to assemble the time derivative design: {e:?}"))
+}
+
+/// The curvature penalty of an I-spline baseline on the kept columns of its coefficients `γ`.
+///
+/// `γ` are the increments of the B-spline value coefficients: `c_0 = 0`, `c[1:] = L·γ` with the
+/// lower triangular all-ones `L`. The curvature of the baseline is `cᵀ S_B c` with the Gram
+/// `S_B = ∫ B″B″ᵀ`, so the penalty on `γ` is `S = Lᵀ·S_B[1:,1:]·L`. It vanishes on the increments
+/// of an affine baseline, `γ_k ∝ ξ_{k+1} − ξ_k` with `ξ` the Greville abscissae: level and slope of
+/// `log Λ` against `log t` are left to the data (#1076).
+///
+/// The kept columns are a principal submatrix of the full `S`. `L` couples all increments, so to
+/// drop columns before the congruence gives another, indefinite matrix, on which the penalized
+/// likelihood has no maximum (#979).
+fn ispline_time_penalties(
+    log_exit: &Array1<f64>,
+    knots: &Array1<f64>,
+    bspline_degree: usize,
+    keep_cols: &[usize],
+) -> Result<Vec<Array2<f64>>, String> {
+    /// `M·L`: entry `(i, j)` is `Σ_{k≥j} M[i, k]`.
+    fn suffix_sums(matrix: ndarray::ArrayView2<'_, f64>) -> Array2<f64> {
+        Array2::from_shape_fn(matrix.dim(), |(i, j)| {
+            matrix.slice(s![i, j..]).iter().fold(0.0, |sum, value| sum + value)
+        })
+    }
+
+    let basis = build_bspline_basis_1d(
+        log_exit.view(),
+        &BSplineBasisSpec {
+            degree: bspline_degree,
+            penalty_order: 2,
+            knotspec: BSplineKnotSpec::Provided(knots.clone()),
+            double_penalty: false,
+            identifiability: BSplineIdentifiability::None,
+            boundary: OneDimensionalBoundary::Open,
+            boundary_conditions: BSplineBoundaryConditions::default(),
+        },
+    )
+    .map_err(|e| format!("failed to build ispline smoothing penalty: {e}"))?;
+    let kept = keep_cols.len();
+    Ok(basis
+        .active_penalties
+        .iter()
+        .map(|penalty| {
+            let mut on_values = penalty.matrix.slice(s![1.., 1..]).to_owned();
+            symmetrize_in_place(&mut on_values);
+            let full = suffix_sums(suffix_sums(on_values.view()).t());
+            Array2::from_shape_fn((kept, kept), |(a, b)| {
+                let (i, j) = (keep_cols[a], keep_cols[b]);
+                0.5 * (full[[i, j]] + full[[j, i]])
+            })
+        })
+        .collect())
+}
+
+/// The time transform's designs at entry and exit, its time derivative at exit, and its penalties.
 pub fn build_survival_time_basis(
     age_entry: &Array1<f64>,
     age_exit: &Array1<f64>,
     cfg: SurvivalTimeBasisConfig,
     infer_knots_if_needed: Option<usize>,
 ) -> Result<SurvivalTimeBuildOutput, String> {
-    fn checked_log_survival_times(times: &Array1<f64>, label: &str) -> Result<Array1<f64>, String> {
-        if let Some(row) = times.iter().position(|t| !t.is_finite()) {
-            return Err(SurvivalConstructionError::DataValidationFailed {
-                reason: format!(
-                    "survival time basis requires finite {label} times (row {})",
-                    row + 1
-                ),
-            }
-            .into());
-        }
-        if let Some(row) = times.iter().position(|t| *t < 0.0) {
-            return Err(SurvivalConstructionError::DataValidationFailed {
-                reason: format!(
-                    "survival time basis requires non-negative {label} times (row {})",
-                    row + 1
-                ),
-            }
-            .into());
-        }
-        Ok(times.mapv(|t| t.max(SURVIVAL_TIME_FLOOR).ln()))
-    }
-
     let n = age_entry.len();
     if n != age_exit.len() {
         return Err(SurvivalConstructionError::IncompatibleDimensions {
@@ -1444,134 +1534,21 @@ pub fn build_survival_time_basis(
         }
         .into());
     }
-    for i in 0..n {
-        if age_exit[i] < age_entry[i] {
-            return Err(format!(
-                "survival time basis requires exit times >= entry times (row {})",
-                i + 1
-            ));
-        }
+    if let Some(row) = (0..n).find(|&i| age_exit[i] < age_entry[i]) {
+        return Err(format!(
+            "survival time basis requires exit times >= entry times (row {})",
+            row + 1
+        ));
     }
     let log_entry = checked_log_survival_times(age_entry, "entry")?;
     let log_exit = checked_log_survival_times(age_exit, "exit")?;
-
-    fn survival_time_knot_input(log_entry: &Array1<f64>, log_exit: &Array1<f64>) -> Array1<f64> {
-        let n = log_entry.len();
-        let entry_range = log_entry
-            .iter()
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &v| {
-                (lo.min(v), hi.max(v))
-            });
-        // "Degenerate" means the entry times carry no spread at all: every row
-        // enters at the same instant, so `log_entry` is one value repeated and
-        // the knot input learns nothing from it. That is an exact statement
-        // about the data, `max == min`, and not a distance. Two entry times that
-        // differ at all are two distinct points, and `quantile_knot_support`
-        // below already collapses duplicates and caps the knot count by the
-        // distinct interior points, so a nearly-degenerate entry column needs no
-        // separate handling here.
-        let entry_degenerate = entry_range.0.total_cmp(&entry_range.1).is_eq();
-        if entry_degenerate {
-            log_exit.clone()
-        } else {
-            let mut combined = Array1::<f64>::zeros(2 * n);
-            for i in 0..n {
-                combined[i] = log_entry[i];
-                combined[n + i] = log_exit[i];
-            }
-            combined
-        }
-    }
-
-    /// Cap the requested monotone-baseline internal-knot count to what the
-    /// observed time resolution can actually support.
-    ///
-    /// The survival location-scale baseline is a degree-`d` I-spline with
-    /// `num_internal_knots + d` shape-varying columns. Its smoothing parameter
-    /// is informed *only* by the distinct interior log-time points: with fewer
-    /// distinct interior times than requested knots the baseline is
-    /// rank-deficient, and the REML/LAML profile in the time smoothing
-    /// parameter becomes a flat ridge — the exact-joint outer search then
-    /// probes that ridge indefinitely (each inner constrained Newton burns its
-    /// whole cycle budget without certifying convergence) and the fit never
-    /// terminates. This is the survival analogue of the standard
-    /// "df must not exceed the data resolution" guard (`mgcv` caps `k` at the
-    /// number of unique covariate values; `flexsurv`/`rstpm2` use a handful of
-    /// baseline knots): we never place more interior knots than there are
-    /// distinct interior points, and we keep the total baseline dimension a
-    /// bounded fraction of the sample so the smoothing profile stays curved.
-    ///
-    /// This clamp lives in the shared knot-inference routine so the fit and any
-    /// independent rebuild of the time basis (e.g. a predictor reconstructing
-    /// `design · β` at fresh covariates) resolve to the *same* knot vector from
-    /// the same data — there is no raw/active dimension drift.
-    fn data_capped_internal_knots(
-        combined: &Array1<f64>,
-        degree: usize,
-        requested_internal_knots: usize,
-    ) -> usize {
-        let mut sorted: Vec<f64> = combined.iter().copied().collect();
-        sorted.sort_by(f64::total_cmp);
-        // Knots can only live on the distinct strictly-interior points, the same
-        // support `generate_full_knot_vector_quantile` places them on, so a count
-        // within it always yields strictly increasing quantile knots. With no
-        // interior support the baseline gets no interior knot.
-        let support = quantile_knot_support(&sorted);
-        // Dimension-vs-resolution ceiling: keep the total baseline column count
-        // `cap + degree` below ~1/4 of the distinct sample points so the
-        // smoothing-parameter profile retains curvature (the data must be able
-        // to identify the baseline shape, not just interpolate it). The distinct
-        // points are the interior support plus the two extremes.
-        let dim_cap = ((support.len() + 2) / 4).saturating_sub(degree);
-        requested_internal_knots
-            .min(support.len())
-            .min(dim_cap.max(1))
-    }
-
-    /// Knots for an I-spline baseline of `degree`, and the degree they carry.
-    ///
-    /// The I-spline of degree `d` needs the clamped knots of the B-splines of
-    /// degree `d + 1`, and `build_bspline_basis_1d` lowers that degree when the
-    /// data are too few for it (issue #340: 4 rows cannot carry degree 4).
-    fn infer_survival_time_knots(
-        combined: &Array1<f64>,
-        degree: usize,
-        num_internal_knots: usize,
-    ) -> Result<(Array1<f64>, usize), String> {
-        let built = build_bspline_basis_1d(
-            combined.view(),
-            &BSplineBasisSpec {
-                degree: degree + 1,
-                penalty_order: 2,
-                knotspec: BSplineKnotSpec::Automatic {
-                    num_internal_knots: data_capped_internal_knots(
-                        combined,
-                        degree,
-                        num_internal_knots,
-                    ),
-                    placement: gam_terms::basis::BSplineKnotPlacement::Quantile,
-                    adaptive: false,
-                },
-                double_penalty: false,
-                identifiability: BSplineIdentifiability::None,
-                boundary: OneDimensionalBoundary::Open,
-                boundary_conditions: BSplineBoundaryConditions::default(),
-            },
-        )
-        .map_err(|e| format!("failed to infer survival time knots: {e}"))?;
-        match built.metadata {
-            BasisMetadata::BSpline1D { knots, degree: Some(carried), .. } if carried > 1 => {
-                Ok((knots, carried - 1))
-            }
-            _ => Err("the survival times are too few to carry an I-spline baseline".to_string()),
-        }
-    }
+    let dense = |design: Array2<f64>| DesignMatrix::Dense(DenseDesignMatrix::from(design));
 
     match cfg {
         SurvivalTimeBasisConfig::None => Ok(SurvivalTimeBuildOutput {
-            x_entry_time: DesignMatrix::Dense(DenseDesignMatrix::from(Array2::zeros((n, 0)))),
-            x_exit_time: DesignMatrix::Dense(DenseDesignMatrix::from(Array2::zeros((n, 0)))),
-            x_derivative_time: DesignMatrix::Dense(DenseDesignMatrix::from(Array2::zeros((n, 0)))),
+            x_entry_time: dense(Array2::zeros((n, 0))),
+            x_exit_time: dense(Array2::zeros((n, 0))),
+            x_derivative_time: dense(Array2::zeros((n, 0))),
             penalties: Vec::new(),
             nullspace_dims: Vec::new(),
             basisname: "none".to_string(),
@@ -1579,504 +1556,120 @@ pub fn build_survival_time_basis(
             knots: None,
             keep_cols: None,
         }),
-        SurvivalTimeBasisConfig::Linear => {
-            // Single column `log t` — the Weibull baseline slope (shape). The
-            // constant column `[1, ·]` this basis used to carry (#2301) is the
-            // `−shape·log_scale` location, which is EXACTLY confounded with the
-            // linear-predictor intercept, so it made the converged penalized
-            // Hessian singular (the anchor gauge — the killed EDF trace solve and
-            // the LM crawl were both downstream of that singularity). Dropping it
-            // moves the whole location into the mean intercept and leaves `H`
-            // nonsingular. This is valid ONLY because intercept removal (`~ x - 1`)
-            // is a typed refusal at `formula_dsl.rs:2456` — the covariate block
-            // ALWAYS carries an intercept to absorb the location. If intercept
-            // suppression is ever implemented, the Weibull location becomes
-            // unidentified without this column and the two features MUST be
-            // reconciled here (re-add the constant and pin it, or keep the ban).
-            let mut x_entry_time = Array2::<f64>::zeros((n, 1));
-            let mut x_exit_time = Array2::<f64>::zeros((n, 1));
-            let mut x_derivative_time = Array2::<f64>::zeros((n, 1));
-            for i in 0..n {
-                x_entry_time[[i, 0]] = log_entry[i];
-                x_exit_time[[i, 0]] = log_exit[i];
-                x_derivative_time[[i, 0]] = 1.0 / age_exit[i].max(SURVIVAL_TIME_FLOOR);
-            }
-            Ok(SurvivalTimeBuildOutput {
-                x_entry_time: DesignMatrix::Dense(DenseDesignMatrix::from(x_entry_time)),
-                x_exit_time: DesignMatrix::Dense(DenseDesignMatrix::from(x_exit_time)),
-                x_derivative_time: DesignMatrix::Dense(DenseDesignMatrix::from(x_derivative_time)),
-                penalties: Vec::new(),
-                nullspace_dims: Vec::new(),
-                basisname: "linear".to_string(),
-                degree: None,
-                knots: None,
-                keep_cols: None,
-            })
-        }
+        // `log t` alone: its coefficient is the Weibull shape. A constant column would be the
+        // location `−shape·log_scale`, which the intercept carries already; with both, the penalized
+        // Hessian is singular (#2301). This rests on the formula parser refusing `~ x - 1`: a model
+        // without intercept would need the constant back.
+        SurvivalTimeBasisConfig::Linear => Ok(SurvivalTimeBuildOutput {
+            x_entry_time: dense(Array2::from_shape_fn((n, 1), |(i, _)| log_entry[i])),
+            x_exit_time: dense(Array2::from_shape_fn((n, 1), |(i, _)| log_exit[i])),
+            x_derivative_time: dense(Array2::from_shape_fn((n, 1), |(i, _)| {
+                1.0 / age_exit[i].max(SURVIVAL_TIME_FLOOR)
+            })),
+            penalties: Vec::new(),
+            nullspace_dims: Vec::new(),
+            basisname: "linear".to_string(),
+            degree: None,
+            knots: None,
+            keep_cols: None,
+        }),
         SurvivalTimeBasisConfig::ISpline {
             degree,
             knots,
             keep_cols,
         } => {
-            let requested_bspline_degree = degree
+            let bspline_degree = degree
                 .checked_add(1)
                 .ok_or_else(|| "ispline degree overflow while building knot basis".to_string())?;
-            // Every consumer below -- the derivative basis at `bspline_degree`
-            // and both i-spline bases at `degree` -- is sized from these two
-            // numbers, so they must describe the vector we HAVE rather than the
-            // one we asked for. Inference can shrink the degree on data too
-            // sparse to carry it (4 rows cannot support degree 4), and the
-            // shrunk vector was previously handed to a degree-4 consumer:
-            //
-            //   Insufficient knots for degree 4 spline: need at least 10 knots
-            //   but only 9 were provided.
-            //
-            // An explicit knot vector is the user's own geometry and is never
-            // re-derived, so it keeps the requested degrees.
-            let (knotvec, degree, bspline_degree) = if knots.is_empty() {
-                let num_internal_knots = infer_knots_if_needed.ok_or_else(|| {
+            let knots = if knots.is_empty() {
+                let requested = infer_knots_if_needed.ok_or_else(|| {
                     "internal error: ispline time basis requested without knot source".to_string()
                 })?;
-                let combined = survival_time_knot_input(&log_entry, &log_exit);
-                let (knotvec, degree) =
-                    infer_survival_time_knots(&combined, degree, num_internal_knots)?;
-                (knotvec, degree, degree + 1)
+                let log_times = survival_time_knot_input(&log_entry, &log_exit);
+                infer_survival_time_knots(&log_times, degree, requested)?
             } else {
-                (knots, degree, requested_bspline_degree)
+                knots
             };
 
-            // ONE boundary convention for the baseline value AND its slope
-            // (gam#2705).
-            //
-            // The Royston-Parmar baseline is `log Λ(t) = Σ_k γ_k·I_k(log t)`,
-            // and the likelihood, the hazard and the predictive surface all read
-            // BOTH `I_k` and `I'_k = M_k`. Those two used to be built by
-            // different code paths here: the value by the shared I-spline
-            // evaluator, which holds `I_k` CONSTANT past the boundary knots, and
-            // the slope by a hand-rolled right-cumulative sum of a *clamped*
-            // B-spline first-derivative basis, which returns the BOUNDARY SLOPE
-            // there because a clamped B-spline's value extends linearly. So
-            // outside the fitted knot span the two described different
-            // functions, and a saved fit published a FLAT `Λ(t)` next to a
-            // NONZERO `h(t) = Λ·d(log Λ)/dt` — measured on the #1564 heart-failure
-            // fixture as `Λ ≡ 5.055558` with `t·h(t) ≡ 6.26088` from `t = 285`
-            // out to `t = 2.85e6`, i.e. a surviving log-log slope of `1.23842`
-            // in the derivative that the value does not have. `h = dΛ/dt`, so a
-            // flat `Λ` forces `h = 0`; the two cannot both be the model.
-            //
-            // The convention is `LinearTails` rather than `Saturate` because
-            // that IS the Royston-Parmar model: a *restricted* spline is linear
-            // beyond its boundary knots by construction (Royston & Parmar 2002),
-            // which gives the classical Weibull-shaped extrapolation
-            // `Λ(t) ∝ t^c` used whenever a survival curve is projected past the
-            // observed follow-up. Saturating instead asserts two things the data
-            // never said: that the hazard drops to exactly zero at the last
-            // observed exit time, and — on the lower tail, which
-            // `default_survival_time_grid` reaches on its very first node —
-            // that `Λ(t) → Λ(t_min) > 0` as `t → 0`, i.e. an atom of failures at
-            // time zero and `S(0) < 1`.
-            //
-            // Nothing about a FIT moves: the knot vector is inferred from
-            // `survival_time_knot_input(log_entry, log_exit)`, so every training
-            // row is inside `[left, right]` where the two conventions are
-            // bit-identical, `keep_cols` is inferred from those same interior
-            // rows, and the penalty is built on `log_exit`. What moves is
-            // evaluation OUTSIDE the fitted span — prediction grids, entry times
-            // below the first knot, and any replay at a fresh time.
-            let (x_exit_full, d_exit_log_full) = ispline_value_and_first_derivative(
-                log_exit.view(),
-                knotvec.view(),
-                degree,
-                ISplineBoundary::LinearTails,
-            )
-            .map_err(|e| format!("failed to build ispline exit basis and derivative: {e}"))?;
-            // A row that ENTERS AT THE ORIGIN is not a row whose entry time
-            // sits below the first knot — it is a row with no left truncation
-            // at all, and the likelihood says so: `entry_active` is
-            // `age_entry > ENTRY_AT_ORIGIN_THRESHOLD`, and the `S(entry)` factor
-            // is dropped outright for the rest (`survival/base.rs`). Its entry
-            // design row is therefore never read, and what it holds is a
-            // conditioning choice rather than a model statement.
-            //
-            // `log_entry` for such a row is `ln(SURVIVAL_TIME_FLOOR) = −20.7`,
-            // a NUMERICAL FLOOR and not a datum, so a linear tail evaluated
-            // there would put a large arbitrary constant into a design column
-            // (and into the column-scaling statistics computed from it) purely
-            // as a readout of `1e-9`. The saturating basis got the right answer
-            // here for the wrong reason: every time at or below the first knot
-            // maps to the anchored ZERO row (`I_k(left) = 0` exactly). Keep that
-            // answer, and keep it for the reason that holds — the likelihood's
-            // own origin predicate — so a genuine delayed entry below the first
-            // knot still receives the real extrapolation.
-            let interval = ispline_modelling_interval(knotvec.view(), degree)
-                .map_err(|e| format!("failed to resolve ispline modelling interval: {e}"))?;
-            let mut log_entry_for_basis = log_entry.clone();
-            if let Some((left, _right)) = interval {
-                for i in 0..n {
-                    if age_entry[i] <= crate::survival::base::ENTRY_AT_ORIGIN_THRESHOLD {
-                        log_entry_for_basis[i] = left;
-                    }
-                }
-            }
-            let x_entry_full = ispline_value(
-                log_entry_for_basis.view(),
-                knotvec.view(),
-                degree,
-                ISplineBoundary::LinearTails,
-            )
-            .map_err(|e| format!("failed to build ispline entry basis: {e}"))?;
-
-            let (x_entry_time, x_exit_time, keep_cols, p_time, p_time_full) = {
-                let p_time_full = x_exit_full.ncols();
-                if p_time_full == 0 {
-                    return Err(SurvivalConstructionError::BasisConstructionFailed {
-                        reason: "internal error: empty ispline time basis".to_string(),
-                    }
-                    .into());
-                }
-                if d_exit_log_full.ncols() != p_time_full
-                    || d_exit_log_full.nrows() != x_exit_full.nrows()
-                {
-                    return Err(format!(
-                        "internal error: ispline time derivative basis is {:?} but its value basis \
-                         is {:?}",
-                        d_exit_log_full.dim(),
-                        x_exit_full.dim()
-                    ));
-                }
-
-                // A column is kept iff it takes more than one value on the
-                // times the basis is evaluated at. That is decided from the
-                // knots and the range of those times (#3288), not from the
-                // spread of the evaluated values against an absolute cut-off,
-                // which rounding in a saturated column can cross.
-                let keep_cols = if keep_cols.is_empty() {
-                    let (lo, hi) = log_entry_for_basis
-                        .iter()
-                        .chain(log_exit.iter())
-                        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &x| {
-                            (lo.min(x), hi.max(x))
-                        });
-                    let varies = ispline_columns_varying_on(
-                        knotvec.view(),
-                        degree,
-                        lo,
-                        hi,
-                        ISplineBoundary::LinearTails,
-                    )
-                    .map_err(|e| format!("failed to resolve varying ispline time columns: {e}"))?;
-                    if varies.len() != p_time_full {
-                        return Err(format!(
-                            "internal error: ispline column variation covers {} columns but the \
-                             basis has {p_time_full}",
-                            varies.len()
-                        ));
-                    }
-                    varies
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(j, &kept)| kept.then_some(j))
-                        .collect()
-                } else {
-                    keep_cols
-                };
-                if keep_cols.is_empty() {
-                    return Err(
-                        "internal error: ispline basis has no shape-varying time columns"
-                            .to_string(),
-                    );
-                }
-                if keep_cols.iter().any(|&j| j >= p_time_full) {
-                    return Err(SurvivalConstructionError::MissingColumn {
-                        reason: "saved survival ispline keep_cols exceed basis width".to_string(),
-                    }
-                    .into());
-                }
-
-                let p_time = keep_cols.len();
-                let x_entry_time = x_entry_full.select(ndarray::Axis(1), &keep_cols);
-                let x_exit_time = x_exit_full.select(ndarray::Axis(1), &keep_cols);
-                (x_entry_time, x_exit_time, keep_cols, p_time, p_time_full)
-            };
-            // The full-width VALUE bases are no longer needed; the retained
-            // blocks above own their own storage. The full-width derivative is
-            // still read below, one row at a time, so it stays.
-            drop(x_entry_full);
-            drop(x_exit_full);
-
-            // `d(log Λ)/dt = d(log Λ)/d(log t) · 1/t`. The `d/d(log t)` half is
-            // the M-spline block the value basis was built with, so no second
-            // opinion about the exterior can arise here.
-            // Structural (#2469): a capacity hint only; the triplets are pushed.
-            let mut deriv_triplets = Vec::with_capacity(n * p_time.min(16));
-            let mut found_nonfinite: Option<(usize, usize)> = None;
-            for i in 0..n {
-                let chain = 1.0 / age_exit[i].max(SURVIVAL_TIME_FLOOR);
-                for (j_new, &j_old) in keep_cols.iter().enumerate() {
-                    // `M_k ≥ 0` holds exactly — it is a Cox–de Boor value
-                    // times a positive scale (#3288) — and `chain > 0`, so a
-                    // negative entry is a broken invariant, not rounding.
-                    let v = d_exit_log_full[[i, j_old]] * chain;
-                    if !v.is_finite() {
-                        found_nonfinite = Some((i, j_new));
-                    }
-                    if v < 0.0 {
-                        return Err(format!(
-                            "survival ispline derivative basis must stay non-negative at row {}, column {}; found {:.3e}",
-                            i + 1,
-                            j_new + 1,
-                            v
-                        ));
-                    }
-                    if v != 0.0 {
-                        deriv_triplets.push(faer::sparse::Triplet::new(i, j_new, v));
-                    }
-                }
-            }
-            if let Some((row, col)) = found_nonfinite {
-                return Err(format!(
-                    "survival ispline derivative basis produced non-finite value at row {}, column {}",
-                    row + 1,
-                    col + 1
-                ));
-            }
-            // Every triplet is indexed inside `n × p_time` by construction, so
-            // assembly fails only on allocation, which is an error, not a
-            // reason to build a second (dense) copy of the same matrix.
-            let x_derivative_time = DesignMatrix::Sparse(SparseDesignMatrix::new(
-                faer::sparse::SparseColMat::try_new_from_triplets(n, p_time, &deriv_triplets)
-                    .map_err(|e| format!("failed to assemble the time derivative design: {e:?}"))?,
-            ));
-
-            let penalty_basis = build_bspline_basis_1d(
-                log_exit.view(),
-                &BSplineBasisSpec {
-                    degree: bspline_degree,
-                    penalty_order: 2,
-                    knotspec: BSplineKnotSpec::Provided(knotvec.clone()),
-                    double_penalty: false,
-                    identifiability: BSplineIdentifiability::None,
-                    boundary: OneDimensionalBoundary::Open,
-                    boundary_conditions: BSplineBoundaryConditions::default(),
-                },
-            )
-            .map_err(|e| format!("failed to build ispline smoothing penalty: {e}"))?;
-            if penalty_basis.design.ncols() != p_time_full + 1 {
-                return Err("internal error: ispline penalty dimension mismatch".to_string());
-            }
-            // I-spline curvature penalty in the *value* space of the baseline
-            // log-cumulative-hazard, restricted to the retained (non-dropped)
-            // coefficient block.
-            //
-            // The I-spline coefficient γ is the consecutive increment of the B-spline
-            // value coefficients `c`: `c_0 = 0`, `c_k = Σ_{j<k} γ_j = (L γ)_k`, where
-            // `L` is the `p_time × p_time` lower-triangular cumsum matrix. The
-            // curvature penalty on the B-spline values is the exact function-space
-            // Gram `S_B = ∫ B''B''ᵀ` (the active `penalty_basis` matrix block), not a
-            // coefficient-difference operator. The correct curvature penalty on γ is
-            // the **value-space congruence transform**
-            //
-            //   `S_I = Lᵀ S_B[1:,1:] L`,
-            //
-            // which satisfies `γᵀ S_I γ = (Lγ)ᵀ S_B[1:,1:] (Lγ)`.
-            //
-            // `S_B` annihilates exactly the value coefficients of an affine function,
-            // `c_k = a + b·ξ_k` (ξ the Greville abscissae), so the increments
-            // `γ_k = b·(ξ_{k+1} − ξ_k)` of that affine trend satisfy `γᵀ S_I γ = 0`
-            // (constant γ when the knots are uniform), i.e. the **affine trend lies
-            // in the penalty null space**. REML does not penalize the baseline slope
-            // `d(log Λ)/d(log t)` or the overall level, so it correctly lets the
-            // data determine these quantities without bias. The previous increment-
-            // space form `S_B[1:,1:]` (applied directly to γ instead of Lγ) did NOT
-            // have constant γ in its null space and therefore over-penalized affine
-            // baselines, causing the fitted log-cumulative-hazard to lose its tail
-            // slope to the penalty and fail quality tests (#1076).
-            //
-            // The value-space form has a 1-dimensional null space (span{(1,…,1)}),
-            // declared via `nullspace_dims` so the REML generalized-logdet picks it
-            // up. The penalized inner PIRLS is well-conditioned because the
-            // likelihood Hessian H_lik has O(n_events) curvature along the affine
-            // direction (the overall baseline level is identified by the data);
-            // there is no coefficient ridge in the objective (#2670), so a null
-            // direction the data does not identify is refused, not floored.
-            let mut penalties = Vec::<Array2<f64>>::new();
-            let mut abs_suffix_sums = Vec::<Array2<f64>>::new();
-            for active_penalty in &penalty_basis.active_penalties {
-                let s_mat = &active_penalty.matrix;
-                if s_mat.nrows() != p_time_full + 1 || s_mat.ncols() != p_time_full + 1 {
-                    continue;
-                }
-                // I-spline value-space penalty, computed in the CORRECT order
-                // (gam#979). The B-spline value coefficients are the cumulative
-                // sum of the I-spline increment coefficients, `c = L γ_full`, where
-                // `L` is the FULL `p_time_full × p_time_full` LOWER-triangular
-                // all-ones cumsum matrix (`L[i,j] = 1 iff j ≤ i`, so
-                // `c_i = Σ_{j≤i} γ_j`). The value-space curvature penalty on the
-                // full increment vector is the symmetric congruence
-                //
-                //   `S_I_full = Lᵀ · S_B[1:,1:] · L`,
-                //
-                // which is PSD because `S_B[1:,1:]` is a principal submatrix of the
-                // PSD `S_B = D₂ᵀD₂` and congruence by any matrix preserves PSD.
-                //
-                // CRITICAL ORDERING (the gam#979 indefiniteness bug): the retained
-                // columns `keep_cols` must be selected as a PRINCIPAL SUBMATRIX of
-                // the FULL congruence `S_I_full` — i.e. congruence FIRST, selection
-                // SECOND. The previous code selected `keep_cols` from `S_B[1:,1:]`
-                // first and then applied a `p_time × p_time` cumsum to that
-                // already-reduced block. Because the cumsum `L` couples every
-                // increment, restricting the increment index set BEFORE the cumsum
-                // does NOT commute with it: the reduced operator is a different,
-                // generally INDEFINITE matrix (measured `s0_min_eval = −9.8e7`),
-                // which makes `½γᵀS_Iγ` unbounded below and the penalized survival
-                // NLL diverge (β drifts up the negative-eigenvalue mode, the inner
-                // joint-Newton follows the unbounded objective, the outer REML never
-                // terminates — the #979 hang). Doing the congruence on the full γ
-                // and then taking the `keep_cols` principal submatrix restores the
-                // PSD guarantee (a principal submatrix of a PSD matrix is PSD).
-                let s_increment = s_mat.slice(s![1.., 1..]);
-                if s_increment.nrows() != p_time_full || s_increment.ncols() != p_time_full {
-                    return Err(format!(
-                        "internal error: ispline penalty increment block must be {p_time_full}x{p_time_full}, got {}x{}",
-                        s_increment.nrows(),
-                        s_increment.ncols(),
-                    ));
-                }
-                // Symmetrize the (already-symmetric) source with the shared
-                // matrix utility. The survival builder's value-space
-                // congruence is domain-specific; only the low-level symmetric
-                // cleanup is common with the generic and SAE construction code.
-                let mut s_full = s_increment.to_owned();
-                symmetrize_in_place(&mut s_full);
-                // S_mid = S_B[1:,1:] · L  (right-multiply by lower-triangular
-                // cumsum): (S·L)[i,j] = Σ_k S[i,k]·L[k,j] = Σ_{k≥j} S[i,k]
-                // because L[k,j] = 1 iff j ≤ k.
-                let mut s_mid_full = Array2::<f64>::zeros((p_time_full, p_time_full));
-                for i in 0..p_time_full {
-                    for j in 0..p_time_full {
-                        let mut v = 0.0;
-                        for k in j..p_time_full {
-                            v += s_full[[i, k]];
-                        }
-                        s_mid_full[[i, j]] = v;
-                    }
-                }
-                // S_I_full = Lᵀ · S_mid = Lᵀ · S · L:
-                // (Lᵀ·S_mid)[i,j] = Σ_k Lᵀ[i,k]·S_mid[k,j] = Σ_{k≥i} S_mid[k,j]
-                // because Lᵀ[i,k] = L[k,i] = 1 iff i ≤ k.
-                let mut s_full_congruent = Array2::<f64>::zeros((p_time_full, p_time_full));
-                for i in 0..p_time_full {
-                    for j in 0..p_time_full {
-                        let mut v = 0.0;
-                        for k in i..p_time_full {
-                            v += s_mid_full[[k, j]];
-                        }
-                        s_full_congruent[[i, j]] = v;
-                    }
-                }
-                // The same double suffix sum of `|S_B[1:,1:]|`: the entrywise
-                // majorant the PSD check below reads its assembly band from.
-                let mut abs_suffix = s_full.mapv(f64::abs);
-                for i in 0..p_time_full {
-                    for j in (0..p_time_full.saturating_sub(1)).rev() {
-                        abs_suffix[[i, j]] += abs_suffix[[i, j + 1]];
-                    }
-                }
-                for i in (0..p_time_full.saturating_sub(1)).rev() {
-                    for j in 0..p_time_full {
-                        abs_suffix[[i, j]] += abs_suffix[[i + 1, j]];
-                    }
-                }
-                abs_suffix_sums.push(abs_suffix);
-                // Principal submatrix on the retained (shape-varying) columns.
-                let mut local = Array2::<f64>::zeros((p_time, p_time));
-                for (i_new, &i_old) in keep_cols.iter().enumerate() {
-                    for (j_new, &j_old) in keep_cols.iter().enumerate() {
-                        // Symmetrize on the way out to absorb residual
-                        // floating-point asymmetry.
-                        local[[i_new, j_new]] = 0.5
-                            * (s_full_congruent[[i_old, j_old]] + s_full_congruent[[j_old, i_old]]);
-                    }
-                }
-                penalties.push(local);
-            }
-
-            // PSD contract (gam#979). The value-space congruence Lᵀ S_B[1:,1:] L,
-            // restricted to a principal submatrix, is positive semidefinite by
-            // construction. A negative eigenvalue here means the construction has
-            // regressed to the increment-space / wrong-ordering form that made the
-            // penalized survival NLL unbounded below (the #979 divergence). Verify
-            // it here, at construction, so the defect can never silently reach the
-            // inner solver again.
-            //
-            // The band is derived, not chosen (#3288). An entry of `S_I` is
-            // `Σ_{k≥i} Σ_{l≥j} S_B[k,l]`, two running sums of depth at most
-            // `p_time_full` each, then a symmetrizing average, so it errs by at most
-            // `γ_{2·p_time_full+1}·Σ_{k≥i, l≥j} |S_B[k,l]|`. That error matrix has
-            // spectral norm at most its Frobenius norm. The eigensolver then adds
-            // its own backward error `p·ε·‖S‖₂`
-            // (`symmetric_spectrum_rounding_band`). A negative eigenvalue
-            // inside the sum is roundoff on the genuine null direction. One
-            // outside it is the structural indefiniteness of the wrong ordering.
-            for (idx, s_mat) in penalties.iter().enumerate() {
-                let p = s_mat.nrows();
-                if p == 0 {
-                    continue;
-                }
-                let (evals, _) = gam_linalg::faer_ndarray::FaerEigh::eigh(s_mat, faer::Side::Lower)
+            // `log Λ(t) = Σ_k γ_k·I_k(log t)` is linear in `log t` beyond the boundary knots, as in
+            // the restricted spline of Royston and Parmar (2002): `Λ(t) ∝ t^c`. Constant tails
+            // would say that the hazard is zero after the last exit, and that `Λ(t)` stays positive
+            // as `t → 0`. Value and derivative come from one evaluator, so that `h = dΛ/dt` holds
+            // out there too (#2705).
+            let tails = ISplineBoundary::LinearTails;
+            let (x_exit_full, log_time_derivative) =
+                ispline_value_and_first_derivative(log_exit.view(), knots.view(), degree, tails)
                     .map_err(|e| {
-                        format!("ispline time-block penalty {idx} eigendecomposition failed: {e}")
+                        format!("failed to build ispline exit basis and derivative: {e}")
                     })?;
-                let evals_slice: &[f64] = evals.as_slice().ok_or_else(|| {
-                    "internal error: ispline penalty eigenvalues not contiguous".to_string()
-                })?;
-                let abs_sums = &abs_suffix_sums[idx];
-                let frobenius = keep_cols
-                    .iter()
-                    .flat_map(|&i| keep_cols.iter().map(move |&j| abs_sums[[i, j]]))
-                    .map(|v| v * v)
-                    .sum::<f64>()
-                    .sqrt();
-                let assembly_band =
-                    gam_linalg::roundoff::accumulation_growth(2 * p_time_full + 1) * frobenius;
-                let band =
-                    gam_linalg::roundoff::resolved_eigenvalue_band(evals_slice, assembly_band);
-                let min_ev = evals_slice.iter().copied().fold(f64::INFINITY, f64::min);
-                if min_ev < -band {
-                    return Err(format!(
-                        "internal error (gam#979): assembled ispline time-block penalty {idx} is \
-                         indefinite (min eigenvalue {min_ev:.3e} below the rounding band \
-                         -{band:.3e}); the value-space congruence Lᵀ S_B[1:,1:] L must be PSD"
-                    ));
+
+            // A row that enters at the origin has no left truncation, and the likelihood never reads
+            // its entry design. Its log time is that of the numerical floor, whose linear tail would
+            // put a large arbitrary number into the design and into the column scales taken from it.
+            // At the first knot every column is zero.
+            let mut log_entry_for_basis = log_entry;
+            let interval = ispline_modelling_interval(knots.view(), degree)
+                .map_err(|e| format!("failed to resolve ispline modelling interval: {e}"))?;
+            if let Some((left, _)) = interval {
+                for (log_time, &age) in log_entry_for_basis.iter_mut().zip(age_entry) {
+                    if age <= crate::survival::base::ENTRY_AT_ORIGIN_THRESHOLD {
+                        *log_time = left;
+                    }
                 }
             }
 
-            // The value-space penalty's nullity is structural. `S_B = ∫B''B''ᵀ`
-            // annihilates exactly the affine functions, so `S_I`'s null space is the
-            // one direction `γ*_k = ξ_{k+1} − ξ_k` derived above, with full support
-            // whenever the Greville abscissae strictly increase. The `keep_cols`
-            // principal submatrix keeps it only when no column is dropped (its null
-            // vectors are `S_I`'s supported on the kept columns), so the declared
-            // nullity is 1 on the full basis and 0 on a restricted one. The rank
-            // reads that declaration together with the spectrum
-            // (`gam_problem::structural_penalty_root`, #2954): `S_I` is formed from
-            // the quadrature Gram through running sums of depth `2p`, and that
-            // rounding can leave its structural zero above the eigensolver's Weyl
-            // band (6.17e-16 against 5.87e-16 on the 2929 per-score fixture, all 7
-            // columns kept), where the spectrum alone would count it. The former
-            // `100·p·ε·max(σmax, 1)` count, a threshold of its own with an absolute
-            // floor, is gone (#2469).
-            let structural_nullity = usize::from(keep_cols.len() == p_time_full);
-            let nullspace_dims = vec![structural_nullity; penalties.len()];
+            // A column is kept if it takes more than one value on these times. The knots and the
+            // range of the times decide that; the spread of the evaluated values is subject to
+            // rounding (#3288).
+            let p_full = x_exit_full.ncols();
+            let keep_cols = if keep_cols.is_empty() {
+                let (lo, hi) = log_entry_for_basis
+                    .iter()
+                    .chain(&log_exit)
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &x| {
+                        (lo.min(x), hi.max(x))
+                    });
+                let varies = ispline_columns_varying_on(knots.view(), degree, lo, hi, tails)
+                    .map_err(|e| format!("failed to resolve varying ispline time columns: {e}"))?;
+                (0..p_full).filter(|&column| varies[column]).collect()
+            } else {
+                keep_cols
+            };
+            if keep_cols.is_empty() {
+                return Err(
+                    "internal error: ispline basis has no shape-varying time columns".to_string(),
+                );
+            }
+            if keep_cols.iter().any(|&column| column >= p_full) {
+                return Err(SurvivalConstructionError::MissingColumn {
+                    reason: "saved survival ispline keep_cols exceed basis width".to_string(),
+                }
+                .into());
+            }
+
+            let x_exit_time = dense(x_exit_full.select(ndarray::Axis(1), &keep_cols));
+            drop(x_exit_full);
+            let x_entry_time = dense(
+                ispline_value(log_entry_for_basis.view(), knots.view(), degree, tails)
+                    .map_err(|e| format!("failed to build ispline entry basis: {e}"))?
+                    .select(ndarray::Axis(1), &keep_cols),
+            );
+            let x_derivative_time =
+                ispline_time_derivative_design(age_exit, &log_time_derivative, &keep_cols)?;
+            let penalties = ispline_time_penalties(&log_exit, &knots, bspline_degree, &keep_cols)?;
+            // An affine baseline moves every column, so it is in the penalty's null space only if
+            // none is dropped. The nullity is declared: rounding in the penalty's running sums can
+            // lift the structural zero above the eigensolver's band (#2954).
+            let nullity = usize::from(keep_cols.len() == p_full);
             Ok(SurvivalTimeBuildOutput {
-                x_entry_time: DesignMatrix::Dense(DenseDesignMatrix::from(x_entry_time)),
-                x_exit_time: DesignMatrix::Dense(DenseDesignMatrix::from(x_exit_time)),
+                x_entry_time,
+                x_exit_time,
                 x_derivative_time,
+                nullspace_dims: vec![nullity; penalties.len()],
                 penalties,
-                nullspace_dims,
                 basisname: "ispline".to_string(),
                 degree: Some(degree),
-                knots: Some(knotvec.to_vec()),
+                knots: Some(knots.to_vec()),
                 keep_cols: Some(keep_cols),
             })
         }
@@ -8199,11 +7792,11 @@ mod tests {
 
     /// #3179 item 7: survival places its inferred time knots with the shared
     /// quantile builder on the shared exact support, so tied event times give
-    /// the same knot vector `gam_terms::basis::auto_knot_vector_1d_quantile`
+    /// the same knot vector `gam_terms::basis::generate_full_knot_vector_quantile`
     /// gives, with no interior knot count beyond the distinct interior times.
     #[test]
     fn survival_time_knots_are_the_shared_quantile_placement_on_tied_times_3179() {
-        use gam_terms::basis::{auto_knot_vector_1d_quantile, quantile_knot_support};
+        use gam_terms::basis::{generate_full_knot_vector_quantile, quantile_knot_support};
         // 40 distinct exit times, each observed three times; every entry is at
         // the origin, so the knot input is the log exit times alone.
         let distinct: Vec<f64> = (1..=40)
@@ -8244,12 +7837,12 @@ mod tests {
             "interior knots must increase strictly, got {interior:?}"
         );
 
-        let shared = auto_knot_vector_1d_quantile(log_exit.view(), interior_count, knot_degree)
-            .expect("shared quantile placement");
-        assert!(!shared.shrunk);
+        let shared =
+            generate_full_knot_vector_quantile(log_exit.view(), interior_count, knot_degree)
+                .expect("shared quantile placement");
         assert_eq!(
             knots,
-            shared.knots.to_vec(),
+            shared.to_vec(),
             "survival must place its time knots with the shared quantile builder"
         );
     }

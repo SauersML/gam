@@ -172,8 +172,8 @@ fn a_basis_larger_than_the_data_recovers_the_truth() {
 }
 
 /// A cubic regression spline has one function per value, and was refused if it was asked for
-/// more functions than there are values (#1541, #1542). The default basis was once larger. Two
-/// values are too few for it, and the B-splines in its place keep the size that was asked for.
+/// more functions than there are values (#1541, #1542). The default basis was once larger. On two
+/// values it is a line, which has no roughness and, without the double penalty, no penalty at all.
 #[test]
 fn smooths_over_few_values_recover_the_mean_at_each() {
     let mut rng = TestRng::new(1541);
@@ -196,7 +196,7 @@ fn smooths_over_few_values_recover_the_mean_at_each() {
         ("mirrored", mirrored),
         ("step", step),
     ]);
-    let cases: [(&str, &dyn Fn(usize) -> f64); 7] = [
+    let cases: [(&str, &dyn Fn(usize) -> f64); 9] = [
         ("y ~ s(x)", &|i| mean(x[i])),
         ("y ~ s(x, bs='cr')", &|i| mean(x[i])),
         ("y ~ s(x, bs='cr', k=10)", &|i| mean(x[i])),
@@ -204,6 +204,8 @@ fn smooths_over_few_values_recover_the_mean_at_each() {
         ("mirrored ~ s(x, g, bs='sz', k=10)", &|i| sign[i] * mean(x[i])),
         ("mirrored ~ fs(x, g)", &|i| sign[i] * mean(x[i])),
         ("step ~ s(two, bs='cr', k=10)", &|i| 0.8 * two[i]),
+        ("step ~ s(two, bs='cr')", &|i| 0.8 * two[i]),
+        ("step ~ s(two, bs='cr', double_penalty=false)", &|i| 0.8 * two[i]),
     ];
     for (formula, truth) in cases {
         let fit = fit_standard(formula, &data, &config("gaussian"));

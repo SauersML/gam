@@ -55,7 +55,7 @@ fn pilot_states(specs: &[ParameterBlockSpec]) -> Vec<ParameterBlockState> {
 fn canonicalize_at_pilot<F: CustomFamily + ?Sized>(
     family: &F,
     specs: &[ParameterBlockSpec],
-) -> Result<gam_identifiability::canonical::CanonicalSpecs, CustomFamilyError> {
+) -> Result<crate::identifiability::canonical::CanonicalSpecs, CustomFamilyError> {
     let states = pilot_states(specs);
     let coordinates: Vec<CoefficientCoordinate> = specs
         .iter()
@@ -68,7 +68,7 @@ fn canonicalize_at_pilot<F: CustomFamily + ?Sized>(
             context: "pre-fit identifiability operating scalars",
             reason,
         })?;
-    gam_identifiability::canonical::canonicalize_for_identifiability_with_operating_scalars(
+    crate::identifiability::canonical::canonicalize_for_identifiability_with_operating_scalars(
         specs,
         &coordinates,
         operating_scalars,
@@ -296,27 +296,17 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         options,
         layout: &label_layout,
         rho_prior: &rho_prior,
-        canonical_start: starting_mode.as_ref(),
         hessian_declared,
     };
-    // One complete search from `problem`'s seeds with its own state. The search raises
-    // `force_cold` to leave a stall that its history of modes caused (#2349), and advances
+    // One complete search from `problem`'s seeds with its own state. The search advances
     // `accepted_steps`, so that only an accepted step's mode seeds the next one (#2668).
     let run_search = |family: &F, problem: OuterProblem| {
-        let force_cold = Arc::new(AtomicBool::new(false));
         let accepted_steps = Arc::new(AtomicUsize::new(0));
-        let problem = problem.with_stuck_stall_cold_reeval_signal(
-            Arc::clone(&force_cold),
-            Arc::clone(&accepted_steps),
-        );
+        let problem = problem.with_accepted_step_counter(Arc::clone(&accepted_steps));
         let mut objective = problem
             .build_objective_with_eval_order(
-                CustomOuterState::new_with_cold_signal(
-                    starting_mode.clone(),
-                    force_cold,
-                    accepted_steps,
-                )
-                .with_fixed_starts(fixed_starts.clone()),
+                CustomOuterState::with_accepted_steps(starting_mode.clone(), accepted_steps)
+                    .with_fixed_starts(fixed_starts.clone()),
                 |outer: &mut CustomOuterState, rho: &Array1<f64>| {
                     let eval = criterion.evaluate(family, outer, rho, OuterEvalOrder::Value)?;
                     Ok(eval.cost)
@@ -375,11 +365,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
             },
             Err(error) => (
                 Err(error),
-                CustomOuterState::new_with_cold_signal(
-                    starting_mode.clone(),
-                    Arc::default(),
-                    Arc::default(),
-                ),
+                CustomOuterState::with_accepted_steps(starting_mode.clone(), Arc::default()),
             ),
         }
     } else {
@@ -476,7 +462,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
 /// dropped or rotated column can change the nullity, so that is measured on the result.
 fn pulled_back_joint_penalty_specs<F: CustomFamily + ?Sized>(
     family: &F,
-    canonical: &gam_identifiability::canonical::CanonicalSpecs,
+    canonical: &crate::identifiability::canonical::CanonicalSpecs,
     reduced_total: usize,
 ) -> Result<Vec<gam_problem::JointPenaltySpec>, CustomFamilyError> {
     let t_full = &canonical.gauge.t_full;
@@ -533,7 +519,7 @@ fn criterion_at_given_strengths<F: CustomFamily + Clone + Send + Sync + 'static>
 
 /// A refusal names its descending ray in the coordinates of the caller's blocks (#979).
 fn refusal_in_raw_frame(
-    canonical: &gam_identifiability::canonical::CanonicalSpecs,
+    canonical: &crate::identifiability::canonical::CanonicalSpecs,
     mut refusal: CustomFamilyError,
 ) -> CustomFamilyError {
     refusal.restate_descending_ray(&|ray| {

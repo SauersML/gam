@@ -8,7 +8,6 @@ mod survival_marginal_slope_conditional_latent_2768;
 mod survival_marginal_slope_follow_up_slope_replay_2765;
 mod survival_marginal_slope_shared_smooth;
 mod survival_marginal_slope_stall;
-mod survival_marginal_slope_weibull_n3000_seed_startup_2627;
 mod survival_multi_z_marginal_slope;
 mod owed_1388;
 mod survival_interval_coverage;

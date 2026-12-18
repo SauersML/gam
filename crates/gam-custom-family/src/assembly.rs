@@ -448,9 +448,6 @@ pub(crate) fn joint_outer_evaluate_efs(
         cost: result.cost,
         steps: compute_efs_update(&solution, &coordinates, &gradient)?,
         beta: Some(solution.beta.clone()),
-        psi_gradient: None,
-        psi_indices: None,
-        consecutive_restored_incumbents: None,
     })
 }
 
@@ -458,6 +455,14 @@ pub(crate) fn joint_outer_evaluate_efs(
 /// when no row is active. A fully pinned face keeps the full-space criterion: it has no
 /// tangent to integrate, and its mode response is zero.
 fn criterion_face_tangent(
+    inner: &BlockwiseInnerResult,
+) -> Result<Option<Array2<f64>>, CustomFamilyError> {
+    Ok(free_directions(inner)?.filter(|free| free.ncols() > 0))
+}
+
+/// An orthonormal basis, in its columns, of the directions that the bounds active at the inner mode
+/// leave free. It has no column where they leave none, and is `None` where no bound is active.
+pub(crate) fn free_directions(
     inner: &BlockwiseInnerResult,
 ) -> Result<Option<Array2<f64>>, CustomFamilyError> {
     let Some(active) = inner.active_constraints.as_deref() else {
@@ -468,7 +473,9 @@ fn criterion_face_tangent(
     }
     Ok(match active_constraint_tangent_geometry(&active.a)? {
         ActiveConstraintTangentGeometry::Tangent(z) => Some(z),
-        ActiveConstraintTangentGeometry::FullyPinned => None,
+        ActiveConstraintTangentGeometry::FullyPinned => {
+            Some(Array2::zeros((active.a.ncols(), 0)))
+        }
     })
 }
 
@@ -509,9 +516,6 @@ pub(crate) fn outerobjectiveefs<F: CustomFamily + Clone + Send + Sync + 'static>
             )?,
             steps: vec![0.0; rho.len()],
             beta: None,
-            psi_gradient: None,
-            psi_indices: None,
-            consecutive_restored_incumbents: None,
         };
         return Ok((eval, constrained_warm_start_from_inner(rho, &inner), false, inner));
     }

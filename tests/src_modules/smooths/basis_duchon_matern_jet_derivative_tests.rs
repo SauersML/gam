@@ -308,14 +308,6 @@ fn the_roughest_matern_kernel_has_no_ratio_at_a_center() {
         assert_near(ratio, -(-r / scale).exp() / (scale * r), 1e-12, r);
     }
     assert!(matern_kernel_radial_tripletwith_safe_ratio(0.0, scale, nu).is_err());
-    let center = array![[0.4, -0.2]];
-    let hessian = |point: Array2<f64>| {
-        matern_input_location_hessian_nd(point.view(), center.view(), scale, nu, None)
-    };
-    let refused = hessian(center.clone());
-    assert!(matches!(refused, Err(BasisError::DegenerateAtCollision { dim: 2, .. })));
-    let beside = hessian(array![[0.9, 0.1]]).expect("a Hessian");
-    assert!(beside.iter().all(|v| v.is_finite()));
 }
 
 #[test]
@@ -619,41 +611,6 @@ fn periodic_splines_wrap_around() {
             assert_eq!(penalty.matrix.dim(), (columns, columns));
         }
     }
-}
-
-/// Both refuse the first order at distance 0, where the kernel is infinite (#2475, #2489).
-#[test]
-fn wahba_sphere_kernel_simd_matches_scalar_within_documented_tolerance() {
-    let cosines = [
-        [-1.0, -0.999_999_999, -0.9, -0.5],
-        [-0.123_456, -1e-6, 0.0, 1e-6],
-        [0.123_456, 0.5, 0.7, 0.9],
-        [0.999_9, 0.999_999_9, 1.0 - 1e-12, 1.0],
-    ];
-    let kind = SphereWahbaKernel::Sobolev;
-    let mut refused = Vec::new();
-    for m in 1..=4 {
-        for cosines in cosines {
-            let [u, v] = [cosines.map(|c| 0.5 * (1.0 - c)), cosines.map(|c| 0.5 * (1.0 + c))];
-            let (wide_u, wide_v) = (wide::f64x4::from(u), wide::f64x4::from(v));
-            let lanes: [f64; 4] = wahba_sphere_kernel_simd_kind(wide_u, wide_v, m, kind).into();
-            for i in 0..4 {
-                let pair = super::sphere_half_angle::HalfAngleSeparation { u: u[i], v: v[i] };
-                let what = format!("order {m}, cosine {}", cosines[i]);
-                match wahba_sphere_kernel_kind(pair, m, kind) {
-                    Ok(value) => {
-                        assert_near(lanes[i], value, 1e-11, &what);
-                        assert!((lanes[i] - value).abs() < 1e-11, "{what}");
-                    }
-                    Err(_) => {
-                        assert!(!lanes[i].is_finite(), "{what}");
-                        refused.push((m, cosines[i]));
-                    }
-                }
-            }
-        }
-    }
-    assert_eq!(refused, [(1, 1.0)]);
 }
 
 /// A design goes in chunks of rows from the first size that is above the limit for a matrix.

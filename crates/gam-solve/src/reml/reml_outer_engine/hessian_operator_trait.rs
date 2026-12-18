@@ -482,6 +482,12 @@ pub trait HessianFactorization: Send + Sync {
         None
     }
 
+    /// The size of the rounding in a penalized deviance that was read off this factorization. Zero
+    /// where none was: the deviance of a mode comes from the rows.
+    fn deviance_rounding(&self) -> f64 {
+        0.0
+    }
+
     /// Whether stochastic Hutchinson estimates based on `H⁻¹` are valid for
     /// logdet-gradient / logdet-Hessian trace terms on this backend.
     ///

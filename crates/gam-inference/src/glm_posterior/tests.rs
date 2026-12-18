@@ -4,12 +4,14 @@
 #![cfg(test)]
 
 use super::{
-    GlmFlatInputs, explicit_fit_hessian_for_whitening, jeffreys_log_density_and_gradient,
+    Cone, GlmFlatInputs, explicit_fit_hessian_for_whitening, jeffreys_log_density_and_gradient,
     resolve_hmc_likelihood, sample_glm_posterior,
 };
 use crate::draws::{CHAINS, PosteriorSamples, SamplingConfig};
 use crate::mixing::worst_rhat_and_ess;
 use gam_math::probability::normal_logcdf;
+use gam_models::inference::model::SavedLinkWiggleRuntime;
+use gam_models::wiggle::CentredWarp;
 use gam_problem::types::{
     GlmLikelihoodSpec, InverseLink, LikelihoodScaleMetadata, LikelihoodSpec, LinkComponent,
     LogLikelihoodNormalization, MixtureLinkSpec, ResponseFamily, SasLinkSpec, StandardLink,
@@ -19,6 +21,7 @@ use gam_solve::estimate::{
     UnifiedFitResult, UnifiedFitResultParts, dispersion_from_likelihood,
 };
 use gam_solve::mixture_link::{state_from_sasspec, state_fromspec};
+use gam_solve::pirls::LinearInequalityConstraints;
 use ndarray::{Array1, Array2, Array3, array};
 use statrs::function::gamma::ln_gamma;
 
@@ -41,12 +44,22 @@ struct Case {
     offset: Array1<f64>,
     penalty: Array2<f64>,
     jeffreys: bool,
+    /// The smallest slope the fit allows. It holds the mode.
+    floor: Option<f64>,
     /// One row's log density at `(y, η)`, for a unit weight.
     row: Box<dyn Fn(f64, f64) -> f64>,
 }
 
 impl Case {
     fn log_posterior(&self, beta: [f64; 2]) -> f64 {
+        if self.floor.is_some_and(|floor| beta[1] < floor) {
+            return f64::NEG_INFINITY;
+        }
+        self.log_density(beta)
+    }
+
+    /// The log posterior without the floor, which is smooth.
+    fn log_density(&self, beta: [f64; 2]) -> f64 {
         let n = self.y.len();
         let row = |i: usize| (self.x[[i, 0]], self.x[[i, 1]]);
         let eta = |i: usize| row(i).0 * beta[0] + row(i).1 * beta[1] + self.offset[i];
@@ -76,12 +89,13 @@ impl Case {
         value
     }
 
-    /// The mode and the negative Hessian there, by differences of the log density.
-    fn mode_and_precision(&self) -> ([f64; 2], [[f64; 2]; 2]) {
+    /// The mode, the negative Hessian there and the maximum of that expansion, by differences
+    /// of the log density.
+    fn mode_and_precision(&self) -> ([f64; 2], [[f64; 2]; 2], [f64; 2]) {
         let h = 1e-4;
-        let mut beta = [0.0, 0.0];
+        let mut beta = [0.0, self.floor.unwrap_or(0.0)];
         for _ in 0..200 {
-            let f = |a: f64, b: f64| self.log_posterior([beta[0] + a * h, beta[1] + b * h]);
+            let f = |a: f64, b: f64| self.log_density([beta[0] + a * h, beta[1] + b * h]);
             let center = f(0.0, 0.0);
             let gradient = [
                 (f(1.0, 0.0) - f(-1.0, 0.0)) / (2.0 * h),
@@ -93,17 +107,20 @@ impl Case {
                 / (4.0 * h * h);
             let det = p00 * p11 - p01 * p01;
             assert!(p00 > 0.0 && det > 0.0, "{}: not concave", self.name);
-            let step = [
+            let newton = [
                 (p11 * gradient[0] - p01 * gradient[1]) / det,
                 (p00 * gradient[1] - p01 * gradient[0]) / det,
             ];
+            let step = if self.floor.is_some() { [gradient[0] / p00, 0.0] } else { newton };
             if step[0].hypot(step[1]) < 1e-6 {
-                return (beta, [[p00, p01], [p01, p11]]);
+                assert!(self.floor.is_none() || gradient[1] < 0.0, "{}: a free slope", self.name);
+                let center = [beta[0] + newton[0], beta[1] + newton[1]];
+                return (beta, [[p00, p01], [p01, p11]], center);
             }
             let mut fraction = 1.0;
             let next = loop {
                 let trial = [beta[0] + fraction * step[0], beta[1] + fraction * step[1]];
-                if self.log_posterior(trial) > center - 1e-12 {
+                if self.log_density(trial) > center - 1e-12 {
                     break trial;
                 }
                 fraction *= 0.5;
@@ -114,8 +131,15 @@ impl Case {
         panic!("{}: Newton did not converge", self.name);
     }
 
-    fn draw(&self, mode: [f64; 2], precision: [[f64; 2]; 2], seed: u64) -> PosteriorSamples {
-        let mode = array![mode[0], mode[1]];
+    fn draw(
+        &self,
+        (mode, precision, center): ([f64; 2], [[f64; 2]; 2], [f64; 2]),
+        seed: u64,
+    ) -> PosteriorSamples {
+        let (mode, center) = (Array1::from(mode.to_vec()), Array1::from(center.to_vec()));
+        let constraints = self
+            .floor
+            .map(|floor| LinearInequalityConstraints { a: array![[0.0, 1.0]], b: array![floor] });
         let hessian =
             Array2::from_shape_fn((2, 2), |(i, j)| self.cov_scale * precision[i][j]);
         sample_glm_posterior(
@@ -131,6 +155,10 @@ impl Case {
                 dispersion: self.dispersion,
                 firth_bias_reduction: self.jeffreys,
                 offset: Some(self.offset.view()),
+                cone: constraints
+                    .as_ref()
+                    .map(|constraints| Cone { constraints, center: &center }),
+                warp: None,
             },
             &SamplingConfig {
                 n_samples: DRAWS,
@@ -143,7 +171,8 @@ impl Case {
     /// Compare the mean and spread of β₀, β₁ and β₀ + β₁, and the tails of β₀ and
     /// β₁, with quadrature.
     fn check(&self) {
-        let (mode, precision) = self.mode_and_precision();
+        let expansion = self.mode_and_precision();
+        let (mode, precision, _) = expansion;
         let det = precision[0][0] * precision[1][1] - precision[0][1] * precision[0][1];
         let sd = [
             (precision[1][1] / det).sqrt(),
@@ -208,7 +237,7 @@ impl Case {
         }
         let mut worst = 0.0_f64;
         for seed in [31, 32, 33] {
-            let draws = self.draw(mode, precision, seed);
+            let draws = self.draw(expansion, seed);
             assert!(
                 draws.converged,
                 "{}: rhat {} ess {}",
@@ -287,6 +316,7 @@ fn case(
         offset: Array1::from_shape_fn(n, |i| 0.3 * ((i * 7 % 5) as f64 - 2.0) / 2.0),
         penalty: array![[0.05, 0.02], [0.02, 0.4]],
         jeffreys: false,
+        floor: None,
         row: Box::new(row),
     }
 }
@@ -480,6 +510,172 @@ fn draws_under_learnable_links_match_quadrature() {
             .ln()
         }),
     );
+}
+
+/// A slope held at its lower limit, by data that fall. The mode is an edge between two cells of
+/// the quadrature, so the floor cuts none. A normal distribution cut at the floor is not this
+/// posterior: with two events in ten rows it puts the intercept half a standard deviation too
+/// high, with four fifths of its spread.
+#[test]
+fn draws_above_a_floor_match_quadrature() {
+    let falling: Vec<f64> = COUNTS.iter().rev().copied().collect();
+    let poisson = |y: f64, eta: f64| y * eta - eta.exp();
+    let link = StandardLink::Log;
+    let mut counts = case("falling counts", ResponseFamily::Poisson, link, UNIT, &falling, poisson);
+    counts.floor = Some(0.0);
+    counts.check();
+    let two = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+    let mut few = case("two events", ResponseFamily::Poisson, link, UNIT, &two, poisson);
+    few.floor = Some(0.0);
+    few.penalty.fill(0.0);
+    few.check();
+    let falling: Vec<f64> = BINARY.iter().rev().copied().collect();
+    let mut logit = case(
+        "falling logit",
+        ResponseFamily::Binomial,
+        StandardLink::Logit,
+        UNIT,
+        &falling,
+        |y, eta| y * eta - softplus(eta),
+    );
+    logit.floor = Some(0.0);
+    logit.check();
+}
+
+/// A learned link bends the index `u` to `u + h(u)`. Over one span of knots its warp has one
+/// coefficient, between two walls that keep the link from falling.
+#[test]
+fn draws_of_a_learned_link_match_quadrature() {
+    let knots = vec![-5.0, -3.0, -1.0, 1.0, 3.0, 5.0];
+    let warp = CentredWarp::new(&Array1::from_vec(knots.clone()), 2).expect("a warp");
+    assert_eq!(warp.width(), 1);
+    let link = SavedLinkWiggleRuntime { knots, degree: 2, beta: vec![0.0], centred: true };
+    let walls = link.never_falling().expect("the walls of the warp");
+    let constraints = LinearInequalityConstraints {
+        a: Array2::from_shape_fn((walls.b.len(), 2), |(row, column)| {
+            if column == 1 { walls.a[[row, 0]] } else { 0.0 }
+        }),
+        b: walls.b.clone(),
+    };
+    let bounds = walls.a.column(0).to_owned();
+    let limit = |rising: bool| {
+        let rows = bounds.iter().zip(&walls.b).filter(|(a, _)| (**a > 0.0) == rising);
+        rows.map(|(a, b)| b / a).fold(None, |worst: Option<f64>, bound| {
+            Some(worst.map_or(bound, |w| if rising { w.max(bound) } else { w.min(bound) }))
+        })
+    };
+    let (low, high) = (limit(true).expect("a lower wall"), limit(false).expect("an upper wall"));
+
+    let y = array![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0];
+    let n = y.len();
+    let x = Array2::from_shape_fn((n, 1), |(i, _)| -2.5 + 5.0 * i as f64 / (n - 1) as f64);
+    let penalty = array![[0.5, 0.0], [0.0, 0.1]];
+    let rows = |slope: f64| {
+        let index = x.column(0).mapv(|x| slope * x);
+        let bends = warp.basis(index.view(), 0).expect("the warp").column(0).to_owned();
+        (index, bends)
+    };
+    let density = |(index, bends): &(Array1<f64>, Array1<f64>), slope: f64, bend: f64| -> f64 {
+        let likelihood: f64 = (0..n)
+            .map(|i| index[i] + bend * bends[i])
+            .zip(&y)
+            .map(|(eta, y)| y * eta - softplus(eta))
+            .sum();
+        likelihood - 0.5 * (penalty[[0, 0]] * slope * slope + penalty[[1, 1]] * bend * bend)
+    };
+    let cells = 800;
+    let slope_at = |i: usize| -9.0 + 18.0 * (i as f64 + 0.5) / cells as f64;
+    let bend_at = |j: usize| low + (high - low) * (j as f64 + 0.5) / cells as f64;
+    let mut grid = Array2::<f64>::zeros((cells, cells));
+    for (i, mut line) in grid.rows_mut().into_iter().enumerate() {
+        let slope = slope_at(i);
+        let at = rows(slope);
+        for (j, cell) in line.iter_mut().enumerate() {
+            *cell = density(&at, slope, bend_at(j));
+        }
+    }
+    let ((i, j), &peak) = grid
+        .indexed_iter()
+        .max_by(|one, other| one.1.total_cmp(other.1))
+        .expect("a grid");
+    for edge in [grid.row(0), grid.row(cells - 1)] {
+        assert!(edge.iter().all(|value| value - peak < -14.0), "the grid cuts the posterior");
+    }
+    let mode = array![slope_at(i), bend_at(j)];
+    let h = 1e-3;
+    let near = |a: f64, b: f64| {
+        let slope = mode[0] + a * h;
+        density(&rows(slope), slope, mode[1] + b * h)
+    };
+    let mixed = near(1.0, 1.0) - near(1.0, -1.0) - near(-1.0, 1.0) + near(-1.0, -1.0);
+    let straight = |plus: f64, minus: f64| (2.0 * near(0.0, 0.0) - plus - minus) / (h * h);
+    let hessian = array![
+        [straight(near(1.0, 0.0), near(-1.0, 0.0)), -mixed / (4.0 * h * h)],
+        [-mixed / (4.0 * h * h), straight(near(0.0, 1.0), near(0.0, -1.0))],
+    ];
+
+    let likelihood = GlmLikelihoodSpec {
+        spec: LikelihoodSpec {
+            response: ResponseFamily::Binomial,
+            link: InverseLink::Standard(StandardLink::Logit),
+        },
+        scale: UNIT,
+    };
+    let dispersion = dispersion_from_likelihood(&likelihood, None).expect("a dispersion");
+    let draws = sample_glm_posterior(
+        likelihood.spec,
+        &GlmFlatInputs {
+            x: &x,
+            y: y.view(),
+            weights: Array1::ones(n).view(),
+            penalty_matrix: penalty.view(),
+            mode: mode.view(),
+            hessian: hessian.view(),
+            likelihood_scale: UNIT,
+            dispersion,
+            firth_bias_reduction: false,
+            offset: None,
+            cone: Some(Cone { constraints: &constraints, center: &mode }),
+            warp: Some(&warp),
+        },
+        &SamplingConfig { n_samples: DRAWS, seed: 34 },
+    )
+    .expect("draws of a learned link");
+    assert!(draws.converged, "rhat {} ess {}", draws.rhat, draws.ess);
+    let acceptance = draws.sampler.acceptance_rate().expect("a Metropolis test");
+    assert!(acceptance > 0.6, "acceptance {acceptance}");
+    let inside = |bend: &f64| *bend > low - 1e-9 && *bend < high + 1e-9;
+    assert!(draws.samples.column(1).iter().all(inside), "a draw has a falling link");
+
+    let weights = grid.mapv(|value| (value - peak).exp());
+    let mass = weights.sum();
+    // An edge between two cells.
+    let middle = 0.5 * (low + high);
+    let functionals: [(&str, &dyn Fn(f64, f64) -> f64); 5] = [
+        ("slope", &|slope, _| slope),
+        ("bend", &|_, bend| bend),
+        ("square of the slope", &|slope, _| slope * slope),
+        ("square of the bend", &|_, bend| bend * bend),
+        ("mass of the upper bends", &|_, bend| f64::from(u8::from(bend > middle))),
+    ];
+    for (what, of) in functionals {
+        let average = |of: &dyn Fn(f64, f64) -> f64| {
+            let total: f64 = weights
+                .indexed_iter()
+                .map(|((i, j), weight)| weight * of(slope_at(i), bend_at(j)))
+                .sum();
+            total / mass
+        };
+        let exact = average(of);
+        let spread = average(&|slope, bend| (of(slope, bend) - exact).powi(2)).sqrt();
+        let values = Array3::from_shape_fn((CHAINS, DRAWS, 1), |(c, d, _)| {
+            let row = draws.samples.row(c * DRAWS + d);
+            of(row[0], row[1])
+        });
+        let (_, ess) = worst_rhat_and_ess(values.view());
+        let z = (values.mean().expect("draws") - exact) / (spread / ess.sqrt());
+        assert!(z.abs() < 5.0, "{what}: {z} errors from {exact}, ess {ess}");
+    }
 }
 
 /// The penalty of a profiled Gaussian carries the residual variance that its
@@ -971,6 +1167,8 @@ fn a_jeffreys_prior_without_a_fisher_weight_jet_is_refused() {
             dispersion: Dispersion::UNIT,
             firth_bias_reduction: true,
             offset: None,
+            cone: None,
+            warp: None,
         },
         &cfg,
     ) {
@@ -1016,6 +1214,8 @@ fn too_few_draws_for_the_diagnostics_are_refused() {
                 dispersion: Dispersion::UNIT,
                 firth_bias_reduction: false,
                 offset: None,
+                cone: None,
+                warp: None,
             },
             &cfg,
         )

@@ -46,8 +46,8 @@ pub(crate) fn run_sample(args: SampleArgs) -> CliResult<()> {
     // Each coefficient's posterior mean, standard deviation and central 95% interval.
     let summary: Vec<[f64; 4]> = (0..names.len())
         .map(|j| {
-            let (lower, upper) = draws.posterior_interval_of(|row| row[j], 2.5, 97.5);
-            [draws.posterior_mean_of(|row| row[j]), draws.posterior_std[j], lower, upper]
+            let (lower, upper) = draws.interval(j, 2.5, 97.5);
+            [draws.posterior_mean[j], draws.posterior_std[j], lower, upper]
         })
         .collect();
     let width = names.iter().map(|name| name.chars().count()).fold(5, usize::max);

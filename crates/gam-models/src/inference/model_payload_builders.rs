@@ -109,13 +109,13 @@ fn fitted_inverse_link(state: &FittedLinkState) -> Option<InverseLink> {
 /// Hessian have `p_mean + p_wiggle`. Keep the join here, at the one persistence
 /// boundary that owns both the realized term design and the canonical saved
 /// wiggle semantics, and hand null-space analysis one indivisible topology.
-struct RealizedRawPenaltyTopology {
-    coefficient_dim: usize,
-    penalties: Vec<BlockwisePenalty>,
+pub struct RealizedRawPenaltyTopology {
+    pub coefficient_dim: usize,
+    pub penalties: Vec<BlockwisePenalty>,
 }
 
 impl RealizedRawPenaltyTopology {
-    fn from_standard_fit(
+    pub fn from_standard_fit(
         design: &TermCollectionDesign,
         wiggle_knots: Option<&Array1<f64>>,
         wiggle_degree: Option<usize>,
@@ -2232,7 +2232,8 @@ mod standard_payload_penalty_topology_tests {
 
     /// The mode of a learned link may be held by its monotonicity bounds alone, with negative
     /// curvature across them. The fit has a posterior there: a mean inside the bounds, a covariance
-    /// and a saved precision that is positive definite, and it says that curvature was added.
+    /// and a saved precision that is positive definite, and it says that curvature was added. Its
+    /// degrees of freedom are at least the intercept's one and at most one for each coefficient.
     #[test]
     fn a_link_held_by_its_monotonicity_bounds_has_a_posterior_4638() {
         let formula = "y ~ x1 + x2 + link(type=flexible(probit))";
@@ -2246,6 +2247,9 @@ mod standard_payload_penalty_topology_tests {
                 else {
                     panic!("a learned link is a standard fit");
                 };
+                let edf = result.fit.edf_total().expect("the fit has degrees of freedom");
+                let coefficients = result.fit.beta_flat().len() as f64;
+                assert!((1.0..=coefficients).contains(&edf), "seed {seed}: {edf} of {coefficients}");
                 let posterior = result.fit.geometry.as_ref()?.constrained_posterior.as_ref()?;
                 posterior.added_curvature.is_some().then_some((dataset, result))
             })

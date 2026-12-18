@@ -213,7 +213,7 @@ def test_matern_is_the_closed_form_kernel(nu: float) -> None:
         (BSpline(knots=5, period=-1.0, origin=0.0), (LINE,), "positive period"),
         (Duchon(centers=5), (LINE,), "one row per center"),
         (Matern(centers=CENTERS), PLANE.T, "length_scale"),
-        (Sphere(degree=50), PLANE.T, "cap is 32"),
+        (Sphere(degree=50), PLANE.T, "between 1 and 32"),
         (Sphere(degree=4, centers=CENTERS), PLANE.T, "have no centers"),
         (MeasureJet(centers=CENTERS), PLANE.T, "only in a fit"),
     ],

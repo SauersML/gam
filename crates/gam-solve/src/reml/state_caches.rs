@@ -213,72 +213,36 @@ pub(crate) fn reml_fixed_glm_dispersion(
     }
 }
 
-// `MIN_IMPORTANCE_ESS_FRACTION = 0.10` used to live here: the minimum
-// importance-sampling effective-sample fraction below which the #784 block-local
-// sampled marginalization was declined, on the stated grounds that a smaller
-// fraction meant "the Monte-Carlo estimate would be noisier than the Laplace
-// error it corrects".
-//
-// That reasoning was right and the quantity was wrong. `ESS/S` is a relative
-// EFFICIENCY of the importance weights; the noise of the estimate is
-// `se(Δ_b) = sqrt(1/ESS − 1/S)`, which depends on `S` as well and is what has to
-// be compared against anything. Measured on a `geo_latlon`-shaped fit the weights
-// are near-uniform (`ESS = 508/512`), so the fraction never fired at all, while
-// `se` exceeded `|Δ_b|` outright as the search converged (gam#2584). The gate now
-// tests the paired-rule certificate in `block_local_quadrature_correction_compute`, which
-// needs no fraction: `se ≥ |Δ_b|` is the estimate failing to distinguish its own
-// correction from zero.
-
-/// Block-local non-Gaussian-remainder target for the adaptive Laplace-to-
-/// sampling fallback (issue #784).
+/// The non-Gaussian remainder of the inner objective over one block, the target of the block-local
+/// correction to the Laplace approximation (issue #784).
 ///
-/// Implements the engine-local HMC I/O block target for the standard-GAM
-/// GLM inner loop. The fallback sampler asks this target, for each whitened
-/// block displacement `t` (coordinates in the curvature-heavy H-eigenvector
-/// subspace `V_b`), for the non-Gaussian remainder
+/// For a whitened block displacement `t`, in coordinates of the curvature-heavy eigenvector
+/// subspace `V_b` of `H`, it is
 ///
 ///   ΔF(t) = F(β̂ + δ) − F(β̂) − ½ δᵀ H δ,   δ = V_b t,  s = X δ,
 ///   F(β)  = Σ_i ψ_i(x_iᵀβ) + ½ βᵀ S(ρ) β,   ψ_i = D_i/(2φ),
 ///
-/// with `H = Xᵀ W X + S(ρ)` and `W_i = ψ_i''(η̂_i)`. The penalty is exactly
-/// quadratic, so its curvature cancels against `S(ρ)` in `H` and only its
-/// linear term `(S β̂)·δ` survives. The mode condition `∇F(β̂) = 0` is
-/// `S β̂ = −Xᵀ ψ'(η̂)`, so that linear term is `−ψ'(η̂)·s`, and the remainder is
-/// the per-row Taylor remainder of the likelihood beyond second order:
+/// with `H = Xᵀ W X + S(ρ)` and `W_i = ψ_i''(η̂_i)`. The penalty is exactly quadratic, so only its
+/// linear term `(S β̂)·δ` survives, and at the mode `S β̂ = −Xᵀ ψ'(η̂)`. What is left is the Taylor
+/// remainder of the likelihood beyond second order, row by row:
 ///
 ///   ΔF(t) = Σ_i [ψ_i(η̂_i + s_i) − ψ_i(η̂_i) − ψ_i'(η̂_i) s_i − ½ W_i s_i²].
 ///
-/// On the exact mode this equals the form that keeps `(S β̂)·δ`, and so do its
-/// total ρ-derivatives. The two differ in what they do with the mode's
-/// rounding, and the difference decides whether the outer search can converge.
-/// `(S β̂)·δ` rebuilt from `λ_k (S_k β̂)` is a sum over penalties that the outer
-/// search drives to `λ = e^{27}` and beyond, where `S_k β̂` itself is a
-/// rounding residue of `‖β̂‖`. Measured on a near-separated binomial CV fold
-/// (n = 160, `y ~ s(x) + s(z)`): `λ = 8.4e11` times a residue near `3e-15`
-/// put a spurious linear term of `±4e-4` along a block direction whose
-/// curvature is `0.035`, while the inner solve's own KKT residual along that
-/// direction was `1e-12` to `1e-17`. The quadrature's first-order response to a
-/// linear term is `−E_p[t]`, about 1.66 there, so `Δ_b` moved by up to `1.6e-3`
-/// between evaluations at one ρ, which no line search can descend through;
-/// the fit ended with `|Pg| = 3e-2` and `StepSizeTooSmall`. The row form is a
-/// sum over bounded per-row terms with no `λ` in it, so it has no such channel.
+/// At the exact mode this equals the form that keeps `(S β̂)·δ`, and so do its total ρ-derivatives.
+/// The row form is used because of rounding: `λ_k (S_k β̂)` multiplies a rounding residue by a λ
+/// the search drives to `e^{27}` and beyond, which moves `Δ_b` between two evaluations at one ρ by
+/// more than a line search can descend through. The row form has no λ in it.
 ///
-/// Firth: the Jeffreys term `J = −½ log|I(β)|` is part of `F`, so the mode
-/// condition carries `∇J`, and `H` carries `∇²J`. Its linear and quadratic
-/// Taylor terms cancel in `ΔF` exactly as the penalty's do. What this target
-/// leaves out is the Jeffreys remainder beyond second order, which is
-/// `O(n^{-3/2})` next to the likelihood remainder's `O(n^{-1/2})`. The
-/// penalty-score form instead left out `∇J·δ`, a first-order term, and
-/// measured `Δ_b ≈ 9.3` on the same fold's Firth retry.
+/// Firth: the Jeffreys term `J = −½ log|I(β)|` is part of `F`, so its linear and quadratic Taylor
+/// terms cancel in `ΔF` as the penalty's do. Left out is its remainder beyond second order,
+/// `O(n^{-3/2})` next to the likelihood remainder's `O(n^{-1/2})`.
 ///
-/// The rows of a canonical one-parameter family and of a probit are read in closed
-/// form ([`ClosedRows`]). Every other family's `D/2` and η-score come from one
-/// fallible row oracle, as do the rows of a node that leaves the closed form's
-/// range; `φ = 1` for families whose reported deviance already carries the likelihood scale
-/// (including fixed-scale Gaussian and Beta), and is the EDM dispersion for
-/// unscaled Gamma/Tweedie deviance. With δ held fixed in coefficient space ρ
-/// does not appear in `ΔF` explicitly: it enters only through the mode `β̂(ρ)`
-/// (via `η̂`, `ψ'(η̂)` and `W`), which the mode-motion channel differentiates.
+/// The rows of a canonical one-parameter family and of a probit are read in closed form
+/// ([`ClosedRows`]). Every other family's `D/2` and η-score come from one fallible row oracle, as
+/// do the rows of a node that leaves the closed form's range. `φ = 1` for families whose reported
+/// deviance already carries the likelihood scale (including fixed-scale Gaussian and Beta), and is
+/// the dispersion for unscaled Gamma and Tweedie deviances. With δ fixed in coefficient space ρ
+/// enters `ΔF` only through the mode `β̂(ρ)`, which the mode-motion channel differentiates.
 pub(crate) struct Gam784BlockTarget<'t> {
     /// `X_t` (transformed-basis dense design, matching `h_total`/`solve_c_array`).
     pub(crate) x_transformed: &'t Array2<f64>,

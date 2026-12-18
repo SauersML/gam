@@ -880,9 +880,9 @@ pub(crate) fn build_joint_latent_law(
 /// The arithmetic the joint anchor's implicit derivatives and the anchored
 /// pullback are formed in: `f64` for the order-two lowering, and [`Rate`] — a
 /// value with its derivative along one fixed direction — for the directional
-/// derivative of the row Hessian. Carrying the same formulas in `Rate` is the
-/// chain rule taken one order further, at the same `O(M·K²)` per row whatever
-/// the number of scores.
+/// derivatives of the row Hessian. Carrying the same formulas in `Rate` is the
+/// chain rule taken one order further, and in `Rate<Rate>` two, at the same
+/// `O(M·K²)` per row whatever the number of scores.
 pub(crate) trait AnchorScalar:
     Copy
     + std::fmt::Debug
@@ -922,17 +922,18 @@ impl AnchorScalar for f64 {
     }
 }
 
-/// A value `v` and its derivative `t` along one fixed direction: `ε² = 0`.
+/// A value `v` and its derivative `t` along one fixed direction: `ε² = 0`. `Rate<Rate>`
+/// carries two directions, and the derivative along both in `t.t`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Rate {
-    pub(crate) v: f64,
-    pub(crate) t: f64,
+pub(crate) struct Rate<T = f64> {
+    pub(crate) v: T,
+    pub(crate) t: T,
 }
 
-impl std::ops::Add for Rate {
-    type Output = Rate;
+impl<T: AnchorScalar> std::ops::Add for Rate<T> {
+    type Output = Self;
     #[inline(always)]
-    fn add(self, o: Rate) -> Rate {
+    fn add(self, o: Self) -> Self {
         Rate {
             v: self.v + o.v,
             t: self.t + o.t,
@@ -940,10 +941,10 @@ impl std::ops::Add for Rate {
     }
 }
 
-impl std::ops::Sub for Rate {
-    type Output = Rate;
+impl<T: AnchorScalar> std::ops::Sub for Rate<T> {
+    type Output = Self;
     #[inline(always)]
-    fn sub(self, o: Rate) -> Rate {
+    fn sub(self, o: Self) -> Self {
         Rate {
             v: self.v - o.v,
             t: self.t - o.t,
@@ -951,10 +952,10 @@ impl std::ops::Sub for Rate {
     }
 }
 
-impl std::ops::Mul for Rate {
-    type Output = Rate;
+impl<T: AnchorScalar> std::ops::Mul for Rate<T> {
+    type Output = Self;
     #[inline(always)]
-    fn mul(self, o: Rate) -> Rate {
+    fn mul(self, o: Self) -> Self {
         Rate {
             v: self.v * o.v,
             t: self.v * o.t + self.t * o.v,
@@ -962,10 +963,10 @@ impl std::ops::Mul for Rate {
     }
 }
 
-impl std::ops::Neg for Rate {
-    type Output = Rate;
+impl<T: AnchorScalar> std::ops::Neg for Rate<T> {
+    type Output = Self;
     #[inline(always)]
-    fn neg(self) -> Rate {
+    fn neg(self) -> Self {
         Rate {
             v: -self.v,
             t: -self.t,
@@ -973,22 +974,25 @@ impl std::ops::Neg for Rate {
     }
 }
 
-impl std::ops::AddAssign for Rate {
+impl<T: AnchorScalar> std::ops::AddAssign for Rate<T> {
     #[inline(always)]
-    fn add_assign(&mut self, o: Rate) {
+    fn add_assign(&mut self, o: Self) {
         self.v += o.v;
         self.t += o.t;
     }
 }
 
-impl AnchorScalar for Rate {
+impl<T: AnchorScalar> AnchorScalar for Rate<T> {
     #[inline(always)]
     fn real(x: f64) -> Self {
-        Rate { v: x, t: 0.0 }
+        Rate {
+            v: T::real(x),
+            t: T::real(0.0),
+        }
     }
     #[inline(always)]
     fn value(self) -> f64 {
-        self.v
+        self.v.value()
     }
     #[inline(always)]
     fn exp(self) -> Self {
@@ -997,7 +1001,7 @@ impl AnchorScalar for Rate {
     }
     #[inline(always)]
     fn recip(self) -> Self {
-        let inv = 1.0 / self.v;
+        let inv = self.v.recip();
         Rate {
             v: inv,
             t: -self.t * inv * inv,
@@ -1005,7 +1009,151 @@ impl AnchorScalar for Rate {
     }
     #[inline(always)]
     fn is_zero(self) -> bool {
-        self.v == 0.0 && self.t == 0.0
+        self.v.is_zero() && self.t.is_zero()
+    }
+}
+
+/// The nine-feature program of one per-score row at its features, with its derivatives past
+/// the Hessian.
+pub(crate) struct FeatureProgram {
+    features: [f64; RIGID_FEATURE_DIMENSION],
+    w: f64,
+    w_entry: f64,
+    d: f64,
+    probit_scale: f64,
+    follow_up_varying: f64,
+}
+
+type FeatureVector<S> = [S; RIGID_FEATURE_DIMENSION];
+type FeatureMatrix<S> = [[S; RIGID_FEATURE_DIMENSION]; RIGID_FEATURE_DIMENSION];
+
+impl FeatureProgram {
+    fn third(&self, direction: &FeatureVector<f64>) -> FeatureMatrix<f64> {
+        rigid_feature_frame_third_contracted(
+            &self.features,
+            self.w,
+            self.w_entry,
+            self.d,
+            self.probit_scale,
+            self.follow_up_varying,
+            direction,
+        )
+    }
+
+    fn fourth(
+        &self,
+        first: &FeatureVector<f64>,
+        second: &FeatureVector<f64>,
+    ) -> FeatureMatrix<f64> {
+        rigid_feature_frame_fourth_contracted(
+            &self.features,
+            self.w,
+            self.w_entry,
+            self.d,
+            self.probit_scale,
+            self.follow_up_varying,
+            first,
+            second,
+        )
+    }
+}
+
+fn feature_dot(left: &FeatureVector<f64>, right: &FeatureVector<f64>) -> f64 {
+    left.iter().zip(right).map(|(l, r)| l * r).sum()
+}
+
+/// An [`AnchorScalar`] that carries the derivatives along `D` directions.
+pub(crate) trait DirectionalScalar<const D: usize>: AnchorScalar {
+    /// A primary: its value, and its rate along each direction.
+    fn primary(value: f64, along: [f64; D]) -> Self;
+    /// The derivative along all `D` directions.
+    fn mixed(self) -> f64;
+    /// The program's gradient and Hessian with their derivatives as `features` moves.
+    fn carry(
+        features: &FeatureVector<Self>,
+        gradient: &FeatureVector<f64>,
+        hessian: &FeatureMatrix<f64>,
+        program: &FeatureProgram,
+    ) -> (FeatureVector<Self>, FeatureMatrix<Self>);
+}
+
+impl DirectionalScalar<1> for Rate {
+    fn primary(value: f64, [along]: [f64; 1]) -> Self {
+        Rate { v: value, t: along }
+    }
+    fn mixed(self) -> f64 {
+        self.t
+    }
+    fn carry(
+        features: &FeatureVector<Self>,
+        gradient: &FeatureVector<f64>,
+        hessian: &FeatureMatrix<f64>,
+        program: &FeatureProgram,
+    ) -> (FeatureVector<Self>, FeatureMatrix<Self>) {
+        let along = features.map(|feature| feature.t);
+        let third = program.third(&along);
+        (
+            std::array::from_fn(|a| Rate {
+                v: gradient[a],
+                t: feature_dot(&hessian[a], &along),
+            }),
+            std::array::from_fn(|a| {
+                std::array::from_fn(|b| Rate {
+                    v: hessian[a][b],
+                    t: third[a][b],
+                })
+            }),
+        )
+    }
+}
+
+impl DirectionalScalar<2> for Rate<Rate> {
+    fn primary(value: f64, [first, second]: [f64; 2]) -> Self {
+        Rate {
+            v: Rate { v: value, t: first },
+            t: Rate { v: second, t: 0.0 },
+        }
+    }
+    fn mixed(self) -> f64 {
+        self.t.t
+    }
+    fn carry(
+        features: &FeatureVector<Self>,
+        gradient: &FeatureVector<f64>,
+        hessian: &FeatureMatrix<f64>,
+        program: &FeatureProgram,
+    ) -> (FeatureVector<Self>, FeatureMatrix<Self>) {
+        let first = features.map(|feature| feature.v.t);
+        let second = features.map(|feature| feature.t.v);
+        let both = features.map(|feature| feature.t.t);
+        let along_first = program.third(&first);
+        let along_second = program.third(&second);
+        let along_both = program.third(&both);
+        let fourth = program.fourth(&first, &second);
+        (
+            std::array::from_fn(|a| Rate {
+                v: Rate {
+                    v: gradient[a],
+                    t: feature_dot(&hessian[a], &first),
+                },
+                t: Rate {
+                    v: feature_dot(&hessian[a], &second),
+                    t: feature_dot(&hessian[a], &both) + feature_dot(&along_first[a], &second),
+                },
+            }),
+            std::array::from_fn(|a| {
+                std::array::from_fn(|b| Rate {
+                    v: Rate {
+                        v: hessian[a][b],
+                        t: along_first[a][b],
+                    },
+                    t: Rate {
+                        v: along_second[a][b],
+                        t: along_both[a][b] + fourth[a][b],
+                    },
+                })
+            }),
+        )
     }
 }
 
@@ -1646,7 +1794,7 @@ pub(crate) fn joint_anchor_root(
     Ok(alpha)
 }
 
-// ── The directional derivative of the per-score row Hessian ─────────────────
+// ── The directional derivatives of the per-score row Hessian ────────────────
 
 /// The law one per-score row integrates against.
 pub(crate) enum PerScoreRowLaw<'a> {
@@ -1662,69 +1810,69 @@ pub(crate) enum PerScoreRowLaw<'a> {
     },
 }
 
-/// Buffers for [`per_score_row_hessian_derivative_into`], sized once per lane.
-pub(crate) struct PerScoreHessianDerivativeWorkspace {
+/// Buffers for [`per_score_row_hessian_derivative_into`], sized once per lane. The ones named
+/// `carried` hold the derivatives along the directions.
+pub(crate) struct PerScoreHessianDerivativeWorkspace<S> {
     score_dim: usize,
     drive: Box<[f64]>,
-    drive_rate: Box<[Rate]>,
+    drive_carried: Box<[S]>,
     moments: JointAnchorMoments,
-    moments_rate: JointAnchorMoments<Rate>,
+    moments_carried: JointAnchorMoments<S>,
     entry: JointAnchorDerivatives,
     exit: JointAnchorDerivatives,
-    entry_rate: JointAnchorDerivatives<Rate>,
-    exit_rate: JointAnchorDerivatives<Rate>,
-    linear_direction: Box<[Rate]>,
-    variance_direction: Box<[Rate]>,
-    jacobian: Box<[Rate]>,
-    derivative_cells: Box<[Rate]>,
-    third: Box<[f64]>,
+    entry_carried: JointAnchorDerivatives<S>,
+    exit_carried: JointAnchorDerivatives<S>,
+    linear_direction: Box<[S]>,
+    variance_direction: Box<[S]>,
+    jacobian: Box<[S]>,
+    derivative_cells: Box<[S]>,
+    derivative: Box<[f64]>,
 }
 
-impl PerScoreHessianDerivativeWorkspace {
+impl<S: AnchorScalar> PerScoreHessianDerivativeWorkspace<S> {
     pub(crate) fn new(score_dim: usize, node_count: usize) -> Self {
         let dimension = 3 + score_dim;
-        let zero = Rate::real(0.0);
+        let zero = S::real(0.0);
         Self {
             score_dim,
             drive: vec![0.0; node_count].into_boxed_slice(),
-            drive_rate: vec![zero; node_count].into_boxed_slice(),
+            drive_carried: vec![zero; node_count].into_boxed_slice(),
             moments: JointAnchorMoments::new(score_dim),
-            moments_rate: JointAnchorMoments::new(score_dim),
+            moments_carried: JointAnchorMoments::new(score_dim),
             entry: JointAnchorDerivatives::new(score_dim),
             exit: JointAnchorDerivatives::new(score_dim),
-            entry_rate: JointAnchorDerivatives::new(score_dim),
-            exit_rate: JointAnchorDerivatives::new(score_dim),
+            entry_carried: JointAnchorDerivatives::new(score_dim),
+            exit_carried: JointAnchorDerivatives::new(score_dim),
             linear_direction: vec![zero; score_dim].into_boxed_slice(),
             variance_direction: vec![zero; score_dim].into_boxed_slice(),
             jacobian: vec![zero; JOINT_ACTIVE_FEATURES.len() * dimension].into_boxed_slice(),
             derivative_cells: vec![zero; dimension + dimension * dimension].into_boxed_slice(),
-            third: vec![0.0; dimension * dimension].into_boxed_slice(),
+            derivative: vec![0.0; dimension * dimension].into_boxed_slice(),
         }
     }
 
-    /// `Σ_c ℓ_abc δ_c` of the last row evaluated, `(3 + K) × (3 + K)`.
-    pub(crate) fn third(&self) -> ArrayView2<'_, f64> {
+    /// The derivative of the last row's Hessian along all its directions, `(3 + K) × (3 + K)`.
+    pub(crate) fn derivative(&self) -> ArrayView2<'_, f64> {
         let dimension = 3 + self.score_dim;
-        ArrayView2::from_shape((dimension, dimension), &self.third)
+        ArrayView2::from_shape((dimension, dimension), &self.derivative)
             .expect("per-score Hessian derivative buffer shape is invariant")
     }
 }
 
-/// `D_p H[δ]` of one per-score row: the derivative along `δ` of the row NLL's
-/// Hessian over the primaries `(q₀, q₁, q̇₁, g₁ … g_K)`, which is the contracted
-/// third `Σ_c ℓ_abc δ_c`, written to [`PerScoreHessianDerivativeWorkspace::third`].
+/// `D_p H[δ]` or `D²_p H[δ, ε]` of one per-score row: the derivative of the row NLL's Hessian
+/// over the primaries `(q₀, q₁, q̇₁, g₁ … g_K)` along the one or two directions that
+/// `primaries` carry, written to [`PerScoreHessianDerivativeWorkspace::derivative`]. These are
+/// the contracted third `Σ_c ℓ_abc δ_c` and fourth `Σ_cd ℓ_abcd δ_c ε_d`.
 ///
-/// Every quantity the order-two pullback reads is formed in [`Rate`]: the
-/// features and the anchor's implicit derivatives carry their derivative along
-/// `δ`, the feature gradient carries `∇²_f ℓ·δf`, and the feature Hessian carries
-/// the nine-feature program's contracted third along `δf`. The pullback the
-/// order-two row lowers then returns the Hessian together with its directional
-/// derivative. The width is a runtime quantity: a row costs `O(M·K²)` on a joint
-/// law and `O(K²)` in closed form, for any number of scores.
-pub(crate) fn per_score_row_hessian_derivative_into(
+/// Every quantity the order-two pullback reads is formed in `S`: the features and the anchor's
+/// implicit derivatives carry their own derivatives along the directions, and the feature
+/// gradient and Hessian those of the nine-feature program ([`DirectionalScalar::carry`]). The
+/// pullback the order-two row lowers then returns the Hessian together with its directional
+/// derivatives. The width is a runtime quantity: a row costs `O(M·K²)` on a joint law and
+/// `O(K²)` in closed form, for any number of scores.
+pub(crate) fn per_score_row_hessian_derivative_into<const D: usize, S: DirectionalScalar<D>>(
     row: usize,
-    primaries: &[f64],
-    direction: &[f64],
+    primaries: &[S],
     z: &[f64],
     w: f64,
     w_entry: f64,
@@ -1732,17 +1880,16 @@ pub(crate) fn per_score_row_hessian_derivative_into(
     derivative_guard: f64,
     probit_scale: f64,
     law: PerScoreRowLaw<'_>,
-    workspace: &mut PerScoreHessianDerivativeWorkspace,
+    workspace: &mut PerScoreHessianDerivativeWorkspace<S>,
 ) -> Result<(), String> {
     let k = workspace.score_dim;
     let dimension = 3 + k;
-    if primaries.len() != dimension || direction.len() != dimension || z.len() != k {
+    if primaries.len() != dimension || z.len() != k {
         return Err(SurvivalMarginalSlopeError::IncompatibleDimensions {
             reason: format!(
-                "survival marginal-slope per-score Hessian derivative row {row} has {} primaries, \
-                 {} direction entries and {} scores for K={k}",
+                "survival marginal-slope per-score Hessian derivative row {row} has {} primaries \
+                 and {} scores for K={k}",
                 primaries.len(),
-                direction.len(),
                 z.len()
             ),
         }
@@ -1751,37 +1898,29 @@ pub(crate) fn per_score_row_hessian_derivative_into(
     let PerScoreHessianDerivativeWorkspace {
         score_dim: _,
         drive,
-        drive_rate,
+        drive_carried,
         moments,
-        moments_rate,
+        moments_carried,
         entry,
         exit,
-        entry_rate,
-        exit_rate,
+        entry_carried,
+        exit_carried,
         linear_direction,
         variance_direction,
         jacobian,
         derivative_cells,
-        third,
+        derivative,
     } = workspace;
+    let zero = S::real(0.0);
     let s = probit_scale;
+    let (q0, q1, qd1) = (primaries[0], primaries[1], primaries[2]);
     let slopes = &primaries[3..];
-    let slope_direction = &direction[3..];
-    let mut linear_value = 0.0;
-    let mut linear_rate = 0.0;
+    let mut linear = zero;
     for i in 0..k {
-        linear_value += slopes[i] * z[i];
-        linear_rate += slope_direction[i] * z[i];
+        linear += slopes[i] * S::real(z[i]);
     }
-    let linear = Rate {
-        v: s * linear_value,
-        t: s * linear_rate,
-    };
-    let qd1 = Rate {
-        v: primaries[2],
-        t: direction[2],
-    };
-    let (features, feature_direction, closed_form_covariance) = match law {
+    let linear = S::real(s) * linear;
+    let (features, closed_form_covariance) = match law {
         PerScoreRowLaw::ClosedForm { covariance } => {
             if covariance.dim() != (k, k) {
                 return Err(SurvivalMarginalSlopeError::IncompatibleDimensions {
@@ -1792,41 +1931,19 @@ pub(crate) fn per_score_row_hessian_derivative_into(
                 }
                 .into());
             }
-            let mut variance = 0.0;
-            let mut variance_rate = 0.0;
+            let mut variance = zero;
             for i in 0..k {
-                let mut sigma_g = 0.0;
-                let mut sigma_delta = 0.0;
+                let mut sigma_g = zero;
                 for j in 0..k {
-                    sigma_g += covariance[[i, j]] * slopes[j];
-                    sigma_delta += covariance[[i, j]] * slope_direction[j];
+                    sigma_g += S::real(covariance[[i, j]]) * slopes[j];
                 }
                 variance += slopes[i] * sigma_g;
-                variance_rate += 2.0 * slope_direction[i] * sigma_g;
-                linear_direction[i] = Rate::real(s * z[i]);
-                // ∂V/∂g = 2Σg, the one feature-Jacobian row that moves along δ.
-                variance_direction[i] = Rate {
-                    v: 2.0 * sigma_g,
-                    t: 2.0 * sigma_delta,
-                };
+                linear_direction[i] = S::real(s * z[i]);
+                // ∂V/∂g = 2Σg, the one feature-Jacobian row that moves with the slopes.
+                variance_direction[i] = S::real(2.0) * sigma_g;
             }
             (
-                static_slope_feature_frame(
-                    primaries[0],
-                    primaries[1],
-                    primaries[2],
-                    linear.v,
-                    variance,
-                    0.0,
-                ),
-                static_slope_feature_frame(
-                    direction[0],
-                    direction[1],
-                    direction[2],
-                    linear.t,
-                    variance_rate,
-                    0.0,
-                ),
+                static_slope_feature_frame(q0, q1, qd1, linear, variance, zero),
                 Some(covariance),
             )
         }
@@ -1850,21 +1967,16 @@ pub(crate) fn per_score_row_hessian_derivative_into(
             }
             for m in 0..m_count {
                 let node = &nodes[m * k..(m + 1) * k];
-                let mut value = 0.0;
-                let mut rate = 0.0;
+                let mut value = zero;
                 for i in 0..k {
-                    value += slopes[i] * node[i];
-                    rate += slope_direction[i] * node[i];
+                    value += slopes[i] * S::real(node[i]);
                 }
-                drive[m] = s * value;
-                drive_rate[m] = Rate {
-                    v: s * value,
-                    t: s * rate,
-                };
+                drive_carried[m] = S::real(s) * value;
+                drive[m] = drive_carried[m].value();
             }
             joint_anchor_formulas(
                 alpha_entry,
-                primaries[0],
+                q0.value(),
                 nodes,
                 &drive[..],
                 log_weights,
@@ -1873,87 +1985,81 @@ pub(crate) fn per_score_row_hessian_derivative_into(
             )?;
             joint_anchor_formulas(
                 alpha_exit,
-                primaries[1],
+                q1.value(),
                 nodes,
                 &drive[..],
                 log_weights,
                 moments,
                 exit,
             )?;
-            // dα = α_q·δq + α_r·(s·δg): the anchor's own rate along δ, which
-            // every implicit derivative below is differentiated through.
-            let lift = |anchor: &JointAnchorDerivatives, q_rate: f64| -> Rate {
-                let mut rate = anchor.a_q * q_rate;
+            // The anchor's own change, which every implicit derivative below is
+            // differentiated through: its expansion to second order in `(q, r)`. Each
+            // direction squares to 0, so that is exact along one direction and along two.
+            let moved = |x: S| x - S::real(x.value());
+            let lift = |anchor: &JointAnchorDerivatives, q: S| -> S {
+                let dq = moved(q);
+                let mut change = S::real(anchor.a_q) * dq;
+                let mut bend = S::real(anchor.a_qq) * dq * dq;
                 for i in 0..k {
-                    rate += anchor.a_r[i] * s * slope_direction[i];
+                    let dr = S::real(s) * moved(slopes[i]);
+                    let mut row = S::real(2.0 * anchor.a_qr[i]) * dq;
+                    for j in 0..k {
+                        row += S::real(s * anchor.a_rr[i * k + j]) * moved(slopes[j]);
+                    }
+                    change += S::real(anchor.a_r[i]) * dr;
+                    bend += row * dr;
                 }
-                Rate {
-                    v: anchor.alpha,
-                    t: rate,
-                }
+                S::real(anchor.alpha) + change + S::real(0.5) * bend
             };
-            let alpha0 = lift(entry, direction[0]);
-            let alpha1 = lift(exit, direction[1]);
+            let alpha0 = lift(entry, q0);
+            let alpha1 = lift(exit, q1);
             joint_anchor_formulas(
                 alpha0,
-                Rate {
-                    v: primaries[0],
-                    t: direction[0],
-                },
+                q0,
                 nodes,
-                &drive_rate[..],
+                &drive_carried[..],
                 log_weights,
-                moments_rate,
-                entry_rate,
+                moments_carried,
+                entry_carried,
             )?;
             joint_anchor_formulas(
                 alpha1,
-                Rate {
-                    v: primaries[1],
-                    t: direction[1],
-                },
+                q1,
                 nodes,
-                &drive_rate[..],
+                &drive_carried[..],
                 log_weights,
-                moments_rate,
-                exit_rate,
+                moments_carried,
+                exit_carried,
             )?;
-            let rate_feature = exit_rate.a_q * qd1;
+            let rate_feature = exit_carried.a_q * qd1;
             (
-                [
-                    alpha0.v,
-                    alpha1.v,
-                    rate_feature.v,
-                    linear.v,
-                    linear.v,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                ],
-                [
-                    alpha0.t,
-                    alpha1.t,
-                    rate_feature.t,
-                    linear.t,
-                    linear.t,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                ],
+                [alpha0, alpha1, rate_feature, linear, linear, zero, zero, zero, zero],
                 None,
             )
         }
     };
     let anchored = closed_form_covariance.is_none();
-    let follow_up_varying = if anchored {
-        follow_up_varying_flag::<STATIC_SLOPE_PRIMARIES, AnchoredStaticSlopeGeometry>()
-    } else {
-        follow_up_varying_flag::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>()
+    let program = FeatureProgram {
+        features: features.map(S::value),
+        w,
+        w_entry,
+        d,
+        probit_scale: s,
+        follow_up_varying: if anchored {
+            follow_up_varying_flag::<STATIC_SLOPE_PRIMARIES, AnchoredStaticSlopeGeometry>()
+        } else {
+            follow_up_varying_flag::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>()
+        },
     };
-    let (_, feature_gradient, feature_hessian, [neg_eta0, neg_eta1, adjusted_derivative]) =
-        rigid_feature_frame_order2(&features, w, w_entry, d, s, follow_up_varying);
+    let (_, gradient, hessian, [neg_eta0, neg_eta1, adjusted_derivative]) =
+        rigid_feature_frame_order2(
+            &program.features,
+            w,
+            w_entry,
+            d,
+            s,
+            program.follow_up_varying,
+        );
     let inputs = RigidRowInputs {
         row,
         wi: w,
@@ -1967,7 +2073,7 @@ pub(crate) fn per_score_row_hessian_derivative_into(
     };
     if anchored {
         validate_rigid_row_admission::<STATIC_SLOPE_PRIMARIES, AnchoredStaticSlopeGeometry>(
-            primaries[2],
+            qd1.value(),
             &inputs,
             neg_eta0,
             neg_eta1,
@@ -1975,62 +2081,37 @@ pub(crate) fn per_score_row_hessian_derivative_into(
         )?;
     } else {
         validate_rigid_row_admission::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>(
-            primaries[2],
+            qd1.value(),
             &inputs,
             neg_eta0,
             neg_eta1,
             adjusted_derivative,
         )?;
     }
-    let feature_third = rigid_feature_frame_third_contracted(
-        &features,
-        w,
-        w_entry,
-        d,
-        s,
-        follow_up_varying,
-        &feature_direction,
-    );
-    let feature_gradient_rate: [Rate; RIGID_FEATURE_DIMENSION] = std::array::from_fn(|a| {
-        let mut rate = 0.0;
-        for b in 0..RIGID_FEATURE_DIMENSION {
-            rate += feature_hessian[a][b] * feature_direction[b];
-        }
-        Rate {
-            v: feature_gradient[a],
-            t: rate,
-        }
-    });
-    let feature_hessian_rate: [[Rate; RIGID_FEATURE_DIMENSION]; RIGID_FEATURE_DIMENSION] =
-        std::array::from_fn(|a| {
-            std::array::from_fn(|b| Rate {
-                v: feature_hessian[a][b],
-                t: feature_third[a][b],
-            })
-        });
+    let (feature_gradient, feature_hessian) = S::carry(&features, &gradient, &hessian, &program);
     match closed_form_covariance {
         Some(covariance) => closed_form_vector_pullback(
-            &feature_gradient_rate,
-            &feature_hessian_rate,
+            &feature_gradient,
+            &feature_hessian,
             &linear_direction[..],
             &variance_direction[..],
             covariance,
             &mut derivative_cells[..],
         ),
         None => anchored_pullback(
-            entry_rate,
-            exit_rate,
+            entry_carried,
+            exit_carried,
             qd1,
             z,
             s,
-            &feature_gradient_rate,
-            &feature_hessian_rate,
+            &feature_gradient,
+            &feature_hessian,
             &mut jacobian[..],
             &mut derivative_cells[..],
         ),
     }
-    for (slot, cell) in third.iter_mut().zip(derivative_cells[dimension..].iter()) {
-        *slot = cell.t;
+    for (slot, cell) in derivative.iter_mut().zip(derivative_cells[dimension..].iter()) {
+        *slot = cell.mixed();
     }
     Ok(())
 }
@@ -2041,7 +2122,8 @@ pub(crate) fn per_score_row_hessian_derivative_into(
 ///
 /// `linear_direction` is `∂L/∂g = s·z` and `variance_direction` is `∂V/∂g = 2Σg`.
 /// In [`Rate`] the latter carries `2Σδg`, the only feature-Jacobian row that
-/// moves along a direction, and the Hessian's `t` part is `D_p H[δ]`.
+/// moves along a direction, and the Hessian's `t` part is `D_p H[δ]`; in
+/// `Rate<Rate>` its `t.t` part is `D²_p H[δ, ε]`.
 fn closed_form_vector_pullback<S: AnchorScalar>(
     feature_gradient: &[S; RIGID_FEATURE_DIMENSION],
     feature_hessian: &[[S; RIGID_FEATURE_DIMENSION]; RIGID_FEATURE_DIMENSION],
@@ -2114,24 +2196,28 @@ fn closed_form_vector_pullback<S: AnchorScalar>(
 }
 
 impl SurvivalMarginalSlopeFamily {
-    /// `D_β H[u]` of the per-score joint Hessian: `Σ_i J_iᵀ T_i[J_i u] J_i`, with
-    /// `T_i[δ] = Σ_c ℓ_abc δ_c` the contracted third of the row program in the
+    /// `D_β H[u]` in [`Rate`], `D²_β H[u, v]` in `Rate<Rate>`, of the per-score joint
+    /// Hessian: `Σ_i J_iᵀ T_i J_i`, with `T_i` the contracted third `Σ_c ℓ_abc (J_i u)_c`
+    /// or fourth `Σ_cd ℓ_abcd (J_i u)_c (J_i v)_d` of the row program in the
     /// primaries `(q₀, q₁, q̇₁, g₁ … g_K)`, closed form or anchored
     /// ([`per_score_row_hessian_derivative_into`]). The Jacobian of the
     /// primaries in `β` is the constant design rows the dense per-score Hessian
     /// lane scatters through, so no design curvature enters.
-    pub(crate) fn exact_newton_joint_hessian_directional_derivative_per_z(
+    pub(crate) fn per_score_joint_hessian_along<const D: usize, S: DirectionalScalar<D>>(
         &self,
         block_states: &[ParameterBlockState],
-        d_beta: &Array1<f64>,
+        directions: [&Array1<f64>; D],
     ) -> Result<Array2<f64>, String> {
         let slices = block_slices(self, block_states);
         let total = slices.total;
-        if d_beta.len() != total {
-            return Err(format!(
-                "survival marginal-slope per-score Hessian direction has {} entries for {total} coefficients",
-                d_beta.len()
-            ));
+        for direction in directions {
+            if direction.len() != total {
+                return Err(format!(
+                    "survival marginal-slope per-score Hessian direction has {} entries for \
+                     {total} coefficients",
+                    direction.len()
+                ));
+            }
         }
         let k = self.score_dim();
         let dim = 3 + k;
@@ -2146,22 +2232,21 @@ impl SurvivalMarginalSlopeFamily {
                 let mut acc = Array2::<f64>::zeros((total, total));
                 let mut slope_workspace = self.slope_row_workspace()?;
                 let node_count = law.map_or(0, JointLatentLawRuntime::node_count);
-                let mut workspace = PerScoreHessianDerivativeWorkspace::new(k, node_count);
+                let mut workspace = PerScoreHessianDerivativeWorkspace::<S>::new(k, node_count);
                 let mut j = Array2::<f64>::zeros((dim, total));
                 let mut contracted = Array2::<f64>::zeros((dim, total));
-                let mut primaries = vec![0.0; dim];
-                let mut direction = vec![0.0; dim];
+                let mut primaries = vec![S::real(0.0); dim];
                 let mut nodes = vec![0.0; node_count * k];
                 let mut drive = vec![0.0; node_count];
                 let mut standardized = vec![0.0; node_count];
                 for row in range {
-                    primaries[0] = self.design_entry.dot_row(row, beta_time)
+                    let q0 = self.design_entry.dot_row(row, beta_time)
                         + self.offset_entry[row]
                         + block_states[1].eta[row];
-                    primaries[1] = self.design_exit.dot_row(row, beta_time)
+                    let q1 = self.design_exit.dot_row(row, beta_time)
                         + self.offset_exit[row]
                         + block_states[1].eta[row];
-                    primaries[2] = self.design_derivative_exit.dot_row(row, beta_time)
+                    let qd1 = self.design_derivative_exit.dot_row(row, beta_time)
                         + self.derivative_offset_exit[row];
                     self.fill_slope_values_for_row(row, block_states, &mut slope_workspace)?;
                     self.design_entry
@@ -2188,9 +2273,15 @@ impl SurvivalMarginalSlopeFamily {
                             .assign(&channel_rows.row(coord));
                     }
                     let slopes = slope_workspace.values();
-                    primaries[3..].copy_from_slice(slopes);
                     for axis in 0..dim {
-                        direction[axis] = j.row(axis).dot(d_beta);
+                        let value = match axis {
+                            0 => q0,
+                            1 => q1,
+                            2 => qd1,
+                            score => slopes[score - 3],
+                        };
+                        let along = directions.map(|direction| j.row(axis).dot(direction));
+                        primaries[axis] = S::primary(value, along);
                     }
                     let z_row = self.z.row(row);
                     let z = z_row
@@ -2208,14 +2299,14 @@ impl SurvivalMarginalSlopeFamily {
                                 drive[m] = probit_scale * value;
                             }
                             let alpha_entry = joint_anchor_root(
-                                primaries[0],
+                                q0,
                                 &drive,
                                 &law.weights,
                                 &law.log_weights,
                                 &mut standardized,
                             )?;
                             let alpha_exit = joint_anchor_root(
-                                primaries[1],
+                                q1,
                                 &drive,
                                 &law.weights,
                                 &law.log_weights,
@@ -2241,7 +2332,6 @@ impl SurvivalMarginalSlopeFamily {
                     per_score_row_hessian_derivative_into(
                         row,
                         &primaries,
-                        &direction,
                         z,
                         self.weights[row],
                         self.entry_weight(row),
@@ -2251,12 +2341,12 @@ impl SurvivalMarginalSlopeFamily {
                         row_law,
                         &mut workspace,
                     )?;
-                    let third = workspace.third();
-                    // Jᵀ T J through one contracted row per primary: O(P²·p + P·p²).
+                    let derivative = workspace.derivative();
+                    // JᵀTJ through one contracted row per primary: O(P²·p + P·p²).
                     contracted.fill(0.0);
                     for a in 0..dim {
                         for b in 0..dim {
-                            let coefficient = third[[a, b]];
+                            let coefficient = derivative[[a, b]];
                             if coefficient == 0.0 {
                                 continue;
                             }
@@ -3350,7 +3440,6 @@ mod joint_latent_law_tests {
             time_wiggle_degree: None,
             time_wiggle_ncols: 0,
             intercept_warm_starts: None,
-            taylor_layout: SharedTaylorLayout::default(),
         };
         let mut beta = Array1::<f64>::zeros(3 + 2 * k);
         beta[0] = 0.15;
@@ -3388,27 +3477,18 @@ mod joint_latent_law_tests {
         Array1::from_shape_fn(len, |c| 0.075 * ((c * 7 + 3) % 5) as f64 - 0.15)
     }
 
-    /// The family publishes no second derivative of its joint Hessian with one slope per score, so
-    /// it declares no outer Hessian and is searched on its gradient.
     #[test]
-    fn a_per_score_family_declares_no_outer_hessian() {
-        use crate::custom_family::{
-            BlockwiseFitOptions, CustomFamily, custom_family_outer_derivatives,
-        };
-        let (family, beta, marginal) = per_score_family(2, 40, false);
-        let states = per_score_states(&marginal, &beta);
-        let direction = per_score_direction(beta.len());
-        let second = family
-            .exact_newton_joint_hessiansecond_directional_derivative(&states, &direction, &direction)
-            .expect("the family answers whether it has the derivative");
-        assert!(second.is_none());
+    fn a_per_score_family_declares_its_outer_hessian() {
+        use crate::custom_family::{BlockwiseFitOptions, custom_family_outer_derivatives};
+        let (mut family, ..) = per_score_family(2, 40, false);
         let specs = [gam_problem::test_support::spec_from_dense("rows", Array2::ones((40, 1)))];
-        let declared =
-            custom_family_outer_derivatives(&family, &specs, &BlockwiseFitOptions::default());
-        assert_eq!(
-            declared,
-            (gam_problem::Derivative::Analytic, gam_problem::DeclaredHessianForm::Unavailable)
-        );
+        let declared = |family: &SurvivalMarginalSlopeFamily| {
+            custom_family_outer_derivatives(family, &specs, &BlockwiseFitOptions::default()).1
+        };
+        assert_eq!(declared(&family), gam_problem::DeclaredHessianForm::Either);
+        // The Jeffreys term needs one derivative more, which a slope per score doesn't have.
+        family.jeffreys_armed = true;
+        assert_eq!(declared(&family), gam_problem::DeclaredHessianForm::Unavailable);
     }
 
     /// gam#2938: a per-score likelihood reads a Gaussian-shift frailty only through the
@@ -3460,7 +3540,7 @@ mod joint_latent_law_tests {
                 let states = per_score_states(&marginal, &beta);
                 let direction = per_score_direction(beta.len());
                 let assembled = family
-                    .exact_newton_joint_hessian_directional_derivative_per_z(&states, &direction)
+                    .per_score_joint_hessian_along::<1, Rate>(&states, [&direction])
                     .expect("width-free per-score dH");
                 let oracle = match 3 + k {
                     5 => family.one_seed_hessian_directional_derivative_per_z::<5>(&states, &direction),
@@ -3491,42 +3571,52 @@ mod joint_latent_law_tests {
         }
     }
 
-    /// At `K = 12`, past every fixed-width frame, the width-free `D_β H[u]` is a
-    /// central difference of the dense per-score joint Hessian along `u`.
+    /// `D_β H[u]` is the central difference of the dense per-score joint Hessian along `u`,
+    /// and `D²_β H[u, v]` that of `D_β H[u]` along `v`, whichever of the two comes first. `K = 12`
+    /// is past every fixed-width frame.
     #[test]
-    fn per_score_hessian_derivative_matches_finite_differences_at_k12() {
-        let k = 12;
-        for anchored in [false, true] {
+    fn per_score_hessian_derivatives_match_finite_differences() {
+        for (k, anchored) in [(2, false), (2, true), (5, true), (12, false), (12, true)] {
             let (family, beta, marginal) = per_score_family(k, 30, anchored);
-            let direction = per_score_direction(beta.len());
-            let assembled = family
-                .exact_newton_joint_hessian_directional_derivative_per_z(
-                    &per_score_states(&marginal, &beta),
-                    &direction,
-                )
-                .expect("width-free per-score dH at K=12");
-            let h = 1e-5;
-            let hessian_at = |step: f64| {
-                let shifted = &beta + &(&direction * step);
+            let u = per_score_direction(beta.len());
+            let v = Array1::from_shape_fn(beta.len(), |c| 0.09 - 0.05 * ((c * 5 + 1) % 4) as f64);
+            let along = |by: &Array1<f64>, at: &dyn Fn(&[ParameterBlockState]) -> Array2<f64>| {
+                let h = 1e-5;
+                let moved = |step: f64| at(&per_score_states(&marginal, &(&beta + &(by * step))));
+                (moved(h) - moved(-h)) / (2.0 * h)
+            };
+            let first = |states: &[ParameterBlockState]| {
                 family
-                    .evaluate_exact_newton_joint_dense_per_z(&per_score_states(&marginal, &shifted))
+                    .per_score_joint_hessian_along::<1, Rate>(states, [&u])
+                    .expect("per-score dH")
+            };
+            let second = |pair: [&Array1<f64>; 2]| {
+                family
+                    .per_score_joint_hessian_along::<2, Rate<Rate>>(
+                        &per_score_states(&marginal, &beta),
+                        pair,
+                    )
+                    .expect("per-score d2H")
+            };
+            let close = |what: &str, exact: &Array2<f64>, other: &Array2<f64>, tolerance: f64| {
+                for ((index, &left), &right) in exact.indexed_iter().zip(other.iter()) {
+                    assert!(
+                        (left - right).abs() <= tolerance * (1.0 + right.abs()),
+                        "K={k} anchored={anchored} {what}{index:?}: {left} against {right}"
+                    );
+                }
+            };
+            let hessian = |states: &[ParameterBlockState]| {
+                family
+                    .evaluate_exact_newton_joint_dense_per_z(states)
                     .expect("dense per-score joint Hessian")
                     .2
             };
-            let fd = (hessian_at(h) - hessian_at(-h)) / (2.0 * h);
-            let scale = fd.iter().fold(0.0_f64, |acc, value| acc.max(value.abs()));
-            let mut worst = 0.0_f64;
-            for ((index, &left), &right) in assembled.indexed_iter().zip(fd.iter()) {
-                let gap = (left - right).abs();
-                worst = worst.max(gap / (1.0 + right.abs()));
-                assert!(
-                    gap <= 1e-5 * (1.0 + right.abs()),
-                    "K=12 anchored={anchored} dH{index:?}: width-free {left} vs central difference {right}"
-                );
-            }
-            eprintln!(
-                "[2929 dH vs FD] K=12 anchored={anchored} max|dH|={scale:.3e} worst relative gap={worst:.3e}"
-            );
+            let exact = second([&u, &v]);
+            assert!(exact.iter().any(|value| value.abs() > 1e-3), "a derivative that is all zero");
+            close("dH", &first(&per_score_states(&marginal, &beta)), &along(&u, &hessian), 1e-5);
+            close("d2H", &exact, &along(&v, &first), 1e-5);
+            close("d2H swapped", &exact, &second([&v, &u]), 1e-10);
         }
     }
 

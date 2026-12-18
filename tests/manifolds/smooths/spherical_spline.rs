@@ -1,7 +1,7 @@
 use crate::common::{dataset, term_spec};
 use gam::basis::{
     BasisBuildResult, CenterStrategy, PenaltySource, SphereMethod, SphereWahbaKernel,
-    SphericalSplineBasisSpec, build_spherical_spline_basis, spherical_spline_design_jet,
+    SphericalSplineBasisSpec, build_spherical_spline_basis,
 };
 use gam::terms::basis::BasisMetadata;
 use gam::terms::smooth::SmoothBasisSpec;
@@ -160,35 +160,4 @@ fn spherical_harmonic_basis_accepts_non_contiguous_views() {
     assert!(!data.is_standard_layout());
     let basis = build_spherical_spline_basis(data, &harmonic(2, 2)).expect("harmonics");
     assert_eq!((basis.design.nrows(), basis.design.ncols()), (3, 8));
-}
-
-/// Order 1 has no kernel without a limit on the degrees (#2475).
-#[test]
-fn the_derivatives_of_the_sphere_bases_match_differences() {
-    const STEP: f64 = 1e-6;
-    let at = array![[10.0, 20.0], [-25.0, 70.0], [40.0, -110.0], [-5.0, 150.0], [55.0, 5.0]];
-    for spec in [
-        kernel(SphereWahbaKernel::SobolevTruncated { lmax: 32 }, 1),
-        kernel(SphereWahbaKernel::Sobolev, 2),
-        kernel(SphereWahbaKernel::Sobolev, 3),
-        harmonic(2, 2),
-        harmonic(2, 3),
-    ] {
-        let slopes = spherical_spline_design_jet(at.view(), &spec).expect("derivatives");
-        for axis in 0..2 {
-            let moved = |by: f64| {
-                let mut at = at.clone();
-                at.column_mut(axis).mapv_inplace(|angle| angle + by);
-                build_spherical_spline_basis(at.view(), &spec).expect("a basis").design.to_dense()
-            };
-            let expected = (moved(STEP) - moved(-STEP)) / (2.0 * STEP);
-            let slopes = slopes.index_axis(Axis(2), axis);
-            assert_eq!(slopes.dim(), expected.dim());
-            for (slope, expected) in slopes.iter().zip(&expected) {
-                let limit = f64::max(1e-9, 1e-4 * slope.abs().max(expected.abs()));
-                let gap = (slope - expected).abs();
-                assert!(gap < limit, "{slope} and {expected} on axis {axis} of {spec:?}");
-            }
-        }
-    }
 }

@@ -6,7 +6,7 @@ use crate::inference::model::{
 };
 use crate::inference::saved_summary::prediction_model_class_label;
 use gam_solve::estimate::{BlockRole, UnifiedFitResult};
-use gam_solve::model_types::PosteriorCenter;
+use gam_solve::model_types::{PosteriorCenter, SmoothingFactors};
 use ndarray::{Array1, Array2, ArrayView2, s};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -674,11 +674,11 @@ fn insert_coefficient_into_saved_fit(
         if let Some(se) = inference.factorized_standard_errors.as_mut() {
             *se = insert_array1(se, index, variance_diag.sqrt());
         }
-        // The new coordinate carries no smoothing-parameter uncertainty, so the
-        // factorized correction `C = B·Bᵀ` gains a zero row in `B` and its
+        // The new coordinate carries no smoothing-parameter uncertainty, so its
         // corrected variance is the prior variance (#3283).
         if let Some(factorized) = inference.smoothing_correction_factorized.as_mut() {
-            factorized.factor = insert_zero_row(&factorized.factor, index)?;
+            let factors = &mut factorized.factors;
+            insert_unsmoothed_level(factors, [index, reduced_index], variance, precision_diag)?;
             factorized.standard_errors =
                 insert_array1(&factorized.standard_errors, index, variance_diag.sqrt());
         }
@@ -727,6 +727,30 @@ fn insert_zero_row(matrix: &Array2<f64>, index: usize) -> Result<Array2<f64>, St
         out.row_mut(new_i).assign(&row);
     }
     Ok(out)
+}
+
+/// A new level of variance `variance` in the published coefficient and the active one at `[index,
+/// active]`. The averaged noise scales the inverse Hessian of all coefficients, and a column of the
+/// spread or of the narrowing takes that back for the new one.
+fn insert_unsmoothed_level(
+    factors: &mut SmoothingFactors,
+    [index, active]: [usize; 2],
+    variance: f64,
+    precision: f64,
+) -> Result<(), String> {
+    factors.spread = insert_zero_row(&factors.spread, index)?;
+    factors.narrowing = insert_zero_row(&factors.narrowing, active)?;
+    let excess = factors.noise - 1.0;
+    let (part, row, square) = if excess > 0.0 {
+        (&mut factors.narrowing, active, excess * precision)
+    } else if excess < 0.0 {
+        (&mut factors.spread, index, -excess * variance)
+    } else {
+        return Ok(());
+    };
+    let mut column = Array1::<f64>::zeros(part.nrows());
+    column[row] = square.sqrt();
+    part.push_column(column.view()).map_err(|error| error.to_string())
 }
 
 fn insert_symmetric_array2(

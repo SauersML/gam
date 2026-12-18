@@ -2,7 +2,7 @@
 //! chains count as mixed.
 
 use gam_solve::model_types::InferenceCovarianceMode;
-use ndarray::{Array1, Array2, ArrayView1, Axis};
+use ndarray::{Array1, Array2, Axis};
 
 /// Chains per sampler run: two, the fewest from which a between-chain variance
 /// exists, which split R-hat needs to tell chains that sample different regions
@@ -163,38 +163,12 @@ impl PosteriorSamples {
         self.samples = samples;
     }
 
-    /// Computes the posterior mean of a function applied to coefficients.
-    /// Returns 0.0 if samples is empty to avoid divide-by-zero.
-    pub fn posterior_mean_of<F>(&self, f: F) -> f64
-    where
-        F: Fn(ArrayView1<f64>) -> f64 + Sync,
-    {
-        let n = self.samples.nrows();
-        if n == 0 {
-            return 0.0;
-        }
-        // Posterior mean of a sample-function: deterministic parallel reduction over rows.
-        // `f: Fn(ArrayView1) -> f64` is shared-access so safe across threads.
-        let sum: f64 = gam_linalg::pairwise_reduce::par_pairwise_sum(n, |i| f(self.samples.row(i)));
-        sum / n as f64
-    }
-
-    /// Computes percentiles of a function applied to coefficients.
-    pub fn posterior_interval_of<F>(&self, f: F, lower_pct: f64, upper_pct: f64) -> (f64, f64)
-    where
-        F: Fn(ArrayView1<f64>) -> f64,
-    {
-        let n = self.samples.nrows();
-        if n == 0 {
-            return (0.0, 0.0);
-        }
-        let mut values: Vec<f64> = (0..n).map(|i| f(self.samples.row(i))).collect();
+    /// The percentiles `lower` and `upper` of the draws of one coefficient.
+    pub fn interval(&self, coefficient: usize, lower: f64, upper: f64) -> (f64, f64) {
+        let mut values = self.samples.column(coefficient).to_vec();
         values.sort_by(f64::total_cmp);
-
-        (
-            gam_math::quantile::quantile_from_sorted(&values, lower_pct / 100.0),
-            gam_math::quantile::quantile_from_sorted(&values, upper_pct / 100.0),
-        )
+        let at = |percent: f64| gam_math::quantile::quantile_from_sorted(&values, percent / 100.0);
+        (at(lower), at(upper))
     }
 }
 
@@ -211,7 +185,7 @@ mod tests {
             InferenceCovarianceMode::Conditional,
         );
 
-        let (lower, upper) = result.posterior_interval_of(|row| row[0], 25.0, 75.0);
+        let (lower, upper) = result.interval(0, 25.0, 75.0);
 
         assert!((lower - 0.75).abs() < 1e-12, "lower = {lower}");
         assert!((upper - 2.25).abs() < 1e-12, "upper = {upper}");

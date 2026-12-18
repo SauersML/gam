@@ -7,13 +7,13 @@
 
 // `#[cfg(test)]` tells clippy that helpers in these modules are test code.
 #[cfg(test)]
-mod arrow_gpu;
-#[cfg(test)]
 mod autodiff;
 #[cfg(test)]
 mod basis_smooth;
 #[cfg(test)]
 mod common;
+#[cfg(test)]
+mod device;
 #[cfg(test)]
 mod glm;
 #[cfg(test)]

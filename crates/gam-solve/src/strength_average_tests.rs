@@ -15,6 +15,19 @@ fn penalty(root: Array2<f64>, first: usize, total_dim: usize) -> CanonicalPenalt
     }
 }
 
+impl QuadraticFit<'_> {
+    fn smoothing_correction(
+        &self,
+        inverse_root: &Array2<f64>,
+        rho_covariance: &Array2<f64>,
+        slopes: &Array2<f64>,
+        walls: Option<&Walls>,
+    ) -> Result<AveragedCorrection, String> {
+        let law = self.law(rho_covariance, slopes, walls).map_err(|error| error.to_string())?;
+        law.correction(inverse_root, walls)
+    }
+}
+
 /// `ln det` of a symmetric positive definite matrix.
 fn log_determinant(matrix: &Array2<f64>) -> f64 {
     let (values, _) = matrix.eigh(Side::Lower).expect("a symmetric matrix");
@@ -658,6 +671,48 @@ fn a_held_coefficient_takes_no_part_in_what_the_others_lose() {
     assert_close(&part(&held), &expected, 1e-10);
 }
 
+/// A fit without a dense covariance keeps `M` and `B`, and solves with `H + M·Mᵀ`. Its covariance is
+/// that of the matrix, with a row that holds a coefficient and without.
+#[test]
+fn the_factors_give_the_same_covariance_as_the_matrix() {
+    let gram = array![[8.0, 1.5, 2.0], [1.5, 6.0, 2.5], [2.0, 2.5, 7.0]];
+    let strengths = array![1e-3, 1.7];
+    let fit = QuadraticFit {
+        gram: &gram,
+        response: &array![3.0, -4.0, 5.0],
+        penalties: &[penalty(array![[1.0]], 2, 3), penalty(array![[1.0]], 1, 3)],
+        strengths: &strengths,
+        noise: NoiseVariance::Known(1.0),
+    };
+    let hessian = &gram + &Array2::from_diag(&array![0.0, strengths[1], strengths[0]]);
+    let inverse = |hessian: &Array2<f64>| {
+        let mut inverse = Array2::<f64>::eye(3);
+        let factor = hessian.cholesky(Side::Lower).expect("a positive definite Hessian");
+        factor.solve_mat_in_place(&mut inverse);
+        inverse
+    };
+    let conditional = inverse(&hessian);
+    let rho_covariance = array![[0.5, 0.1], [0.1, 0.3]];
+    let slopes = array![[0.1, 0.0], [0.2, -0.3], [0.0, 0.4]];
+    let held = Walls {
+        mode: Array1::zeros(3),
+        constrained: vec![false, true, false],
+        free: array![[1.0, 0.0], [0.0, 0.0], [0.0, 1.0]],
+    };
+    for walls in [None, Some(&held)] {
+        let averaged = fit
+            .averaged_correction(&root_of(&conditional), &rho_covariance, &slopes, walls)
+            .expect("no failure")
+            .expect("an average");
+        let law = fit.averaged_law(&rho_covariance, &slopes, walls);
+        let factors = law.expect("no failure").expect("an average").factors(&hessian, walls);
+        assert!(!factors.narrowing.is_empty(), "no direction lost variance");
+        let covariance = inverse(&factors.grown(&hessian)) * factors.noise
+            + factors.spread.dot(&factors.spread.t());
+        assert_close(&covariance, &(&conditional + &averaged.matrix), 1e-10);
+    }
+}
+
 /// The powers of `x` between 1 and 1.01 are almost the same column, and two penalties hold every
 /// coefficient. The response is noise, so each penalty wants to be far stronger than it is. Their
 /// narrowed directions then span the same space twice, and the sum `1 + MᵀH⁻¹M` was rounded to a
@@ -678,21 +733,39 @@ fn columns_that_are_almost_the_same_have_an_average() {
             (&roots[1] * strengths[1].sqrt()).view(),
         );
         let inverse_root = inverse_of_upper(&householder_r(stacked(design.view(), penalized.view())));
-        let correction = QuadraticFit {
+        let fit = QuadraticFit {
             gram: &example.gram,
             response: &example.response,
             penalties: &example.penalties,
             strengths: &strengths,
             noise: NoiseVariance::Known(0.05),
-        }
-        .smoothing_correction(&inverse_root, &Array2::zeros((2, 2)), &Array2::zeros((powers, 2)), None)
-        .expect("an average");
+        };
+        let (rho_covariance, slopes) = (Array2::zeros((2, 2)), Array2::zeros((powers, 2)));
+        let correction = fit
+            .smoothing_correction(&inverse_root, &rho_covariance, &slopes, None)
+            .expect("an average");
         assert_eq!(correction.narrowing.ncols(), 2 * powers, "every direction loses variance");
         let root = correction.covariance_root(&inverse_root);
         let conditional = inverse_root.dot(&inverse_root.t()) * 0.05;
         let size = conditional.diag().iter().fold(0.0_f64, |size, &value| size.max(value));
-        let gap = root.dot(&root.t()) - &conditional - &correction.matrix;
+        let averaged = root.dot(&root.t());
+        let gap = &averaged - &conditional - &correction.matrix;
         let gap = gap.iter().fold(0.0_f64, |gap, value| gap.max(value.abs()));
         assert!(gap <= 1e-9 * size, "{strengths}: {gap:e} beside {size:e}");
+        // The same from the assembled Hessian, for a fit without its inverse. The Hessian alone has
+        // lost the weak directions to rounding here, and `M·Mᵀ` holds them.
+        let hessian = &example.gram + &penalized.t().dot(&penalized);
+        let law = fit.averaged_law(&rho_covariance, &slopes, None).expect("no failure");
+        let factors = law.expect("an average").factors(&hessian, None);
+        let mut inverse = Array2::<f64>::eye(powers);
+        factors
+            .grown(&hessian)
+            .cholesky(Side::Lower)
+            .expect("a positive definite matrix")
+            .solve_mat_in_place(&mut inverse);
+        let gap = inverse * (0.05 * factors.noise) + factors.spread.dot(&factors.spread.t()) - &averaged;
+        let gap = gap.iter().fold(0.0_f64, |gap, value| gap.max(value.abs()));
+        let size = averaged.diag().iter().fold(0.0_f64, |size, &value| size.max(value));
+        assert!(gap <= 1e-7 * size, "{strengths}, without the inverse: {gap:e} beside {size:e}");
     }
 }

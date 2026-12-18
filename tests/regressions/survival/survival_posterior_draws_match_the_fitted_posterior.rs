@@ -17,7 +17,7 @@ use csv::StringRecord;
 use gam::inference::data::EncodedDataset;
 use gam::inference::model::FittedModel;
 use gam::inference::model_payload_builders::fit_formula_to_payload;
-use gam::sample::{PosteriorSampler, SamplingConfig, sample_saved_model};
+use gam::sample::{PosteriorSampler, PosteriorSamples, SamplingConfig, sample_saved_model};
 use gam::{FitConfig, encode_recordswith_inferred_schema, init_parallelism};
 use statrs::function::gamma::digamma;
 
@@ -86,12 +86,7 @@ fn fit(formula: &str, likelihood: &str, dataset: &EncodedDataset) -> FittedModel
     FittedModel::from_payload(payload)
 }
 
-#[test]
-fn weibull_draws_match_the_posterior_integrated_by_quadrature() {
-    init_parallelism();
-    let rows = rows(60, true);
-    let dataset = encode(&rows);
-    let model = fit("Surv(entry, exit, event) ~ 1", "weibull", &dataset);
+fn anchor(model: &FittedModel) -> f64 {
     let anchor = model
         .payload()
         .survival_time_anchor
@@ -100,13 +95,15 @@ fn weibull_draws_match_the_posterior_integrated_by_quadrature() {
         anchor.ln().abs() > 0.1,
         "at the anchor {anchor} an uncentred time basis would go unnoticed"
     );
+    anchor
+}
 
-    // Moments of the shape k and the intercept α.
-    let events: f64 = rows.iter().map(|r| r.weight * r.event).sum();
-    let slope: f64 = rows
-        .iter()
-        .map(|r| r.weight * r.event * (r.exit / anchor).ln())
-        .sum();
+/// Mean and standard deviation of the shape `k` and of the intercept `α`, where the events are
+/// those of type `code`.
+fn exact_weibull(rows: &[Row], anchor: f64, code: f64) -> [(f64, f64); 2] {
+    let of_type = || rows.iter().filter(|r| r.event == code);
+    let events: f64 = of_type().map(|r| r.weight).sum();
+    let slope: f64 = of_type().map(|r| r.weight * (r.exit / anchor).ln()).sum();
     let log_exposure = |k: f64| {
         rows.iter()
             .map(|r| {
@@ -140,34 +137,34 @@ fn weibull_draws_match_the_posterior_integrated_by_quadrature() {
     let trigamma = (digamma(events + 1e-3) - digamma(events - 1e-3)) / 2e-3;
     let shape = expect(&|k, _| k);
     let intercept = expect(&|_, log_g| digamma(events) - log_g);
-    let exact = [
+    [
         (shape, expect(&|k, _| (k - shape).powi(2)).sqrt()),
         (
             intercept,
             (trigamma + expect(&|_, log_g| (digamma(events) - log_g - intercept).powi(2))).sqrt(),
         ),
-    ];
+    ]
+}
 
+fn draw(model: &FittedModel, dataset: &EncodedDataset, n_samples: usize, seed: u64) -> PosteriorSamples {
     let draws = sample_saved_model(
-        &model,
+        model,
         dataset.values.view(),
         &dataset.column_map(),
         Some(&dataset.headers),
-        &SamplingConfig {
-            n_samples: 4000,
-            seed: 11,
-        },
+        &SamplingConfig { n_samples, seed },
     )
-    .expect("sample the Weibull posterior");
-    assert!(matches!(
-        draws.sampler,
-        PosteriorSampler::ReflectiveHmc { .. }
-    ));
+    .expect("sample the survival posterior");
+    assert!(matches!(draws.sampler, PosteriorSampler::ReflectiveHmc { .. }));
     assert!(draws.converged, "rhat {}, ess {}", draws.rhat, draws.ess);
-    assert_eq!(draws.samples.ncols(), 2);
+    draws
+}
+
+fn assert_moments(draws: &PosteriorSamples, exact: &[(f64, f64)]) {
+    assert_eq!(draws.samples.ncols(), exact.len());
     let error = 5.0 / draws.ess.sqrt();
     assert!(error < 0.15, "ess {} is too small to compare", draws.ess);
-    for (j, (mean, sd)) in exact.into_iter().enumerate() {
+    for (j, &(mean, sd)) in exact.iter().enumerate() {
         let (got_mean, got_sd) = (draws.posterior_mean[j], draws.posterior_std[j]);
         println!("coefficient {j}: mean {got_mean} exact {mean}; sd {got_sd} exact {sd}");
         assert!(
@@ -184,6 +181,43 @@ fn weibull_draws_match_the_posterior_integrated_by_quadrature() {
 }
 
 #[test]
+fn weibull_draws_match_the_posterior_integrated_by_quadrature() {
+    init_parallelism();
+    let rows = rows(60, true);
+    let dataset = encode(&rows);
+    let model = fit("Surv(entry, exit, event) ~ 1", "weibull", &dataset);
+    let exact = exact_weibull(&rows, anchor(&model), 1.0);
+    assert_moments(&draw(&model, &dataset, 4000, 11), &exact);
+}
+
+/// Every type of event has the posterior of a model of its own, in which the other types are
+/// censored, and no draw of the one says anything about the other.
+#[test]
+fn weibull_draws_of_two_event_types_match_the_posterior_of_each() {
+    init_parallelism();
+    let mut rows = rows(60, true);
+    for row in rows.iter_mut().step_by(2) {
+        row.event *= 2.0;
+    }
+    let dataset = encode(&rows);
+    let model = fit("Surv(entry, exit, event) ~ 1", "weibull", &dataset);
+    let anchor = anchor(&model);
+    let exact = [1.0, 2.0].map(|code| exact_weibull(&rows, anchor, code)).concat();
+    let draws = draw(&model, &dataset, 4000, 14);
+    assert_moments(&draws, &exact);
+    let deviations = &draws.samples - &draws.posterior_mean;
+    for (one, other) in [(0, 2), (0, 3), (1, 2), (1, 3)] {
+        let covariance = (&deviations.column(one) * &deviations.column(other)).mean();
+        let scale = draws.posterior_std[one] * draws.posterior_std[other];
+        let correlation = covariance.expect("draws") / scale;
+        assert!(
+            correlation.abs() < 5.0 / draws.ess.sqrt(),
+            "coefficients {one} and {other} of two types correlate by {correlation}"
+        );
+    }
+}
+
+#[test]
 fn royston_parmar_draws_stay_in_the_fitted_cone() {
     init_parallelism();
     let dataset = encode(&rows(300, false));
@@ -191,22 +225,7 @@ fn royston_parmar_draws_stay_in_the_fitted_cone() {
     let fit = model.unified().expect("a saved fit").clone();
     let covariates = 2; // the intercept and x
     let time_columns = fit.beta.len() - covariates;
-    let config = SamplingConfig {
-        n_samples: 1000,
-        seed: 12,
-    };
-    let sample = || {
-        sample_saved_model(
-            &model,
-            dataset.values.view(),
-            &dataset.column_map(),
-            Some(&dataset.headers),
-            &config,
-        )
-        .expect("sample the Royston-Parmar posterior")
-    };
-    let draws = sample();
-    assert!(draws.converged, "rhat {}, ess {}", draws.rhat, draws.ess);
+    let draws = draw(&model, &dataset, 1000, 12);
     let lowest = draws
         .samples
         .slice(ndarray::s![.., ..time_columns])
@@ -224,7 +243,8 @@ fn royston_parmar_draws_stay_in_the_fitted_cone() {
             draws.posterior_std[j]
         );
     }
-    assert_eq!(sample().samples, draws.samples, "a seed must reproduce its draws");
+    let again = draw(&model, &dataset, 1000, 12);
+    assert_eq!(again.samples, draws.samples, "a seed must reproduce its draws");
 }
 
 #[test]
@@ -240,17 +260,7 @@ fn competing_risks_draws_stay_in_the_fitted_cone() {
     let model = fit("Surv(entry, exit, event) ~ x", "transformation", &dataset);
     let coefficients = model.unified().expect("a saved fit").beta.len();
     let per_cause = coefficients / 2;
-    let draws = sample_saved_model(
-        &model,
-        dataset.values.view(),
-        &dataset.column_map(),
-        Some(&dataset.headers),
-        &SamplingConfig {
-            n_samples: 500,
-            seed: 13,
-        },
-    )
-    .expect("sample the competing-risks posterior");
+    let draws = draw(&model, &dataset, 500, 13);
     assert_eq!(draws.samples.ncols(), coefficients);
     for cause in 0..2 {
         let start = cause * per_cause;

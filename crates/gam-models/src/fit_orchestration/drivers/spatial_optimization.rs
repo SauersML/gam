@@ -733,7 +733,7 @@ fn exact_joint_spatial_seed(
 /// Anisotropic and isotropic spatial terms drive the *same* joint `[ρ, ψ]`
 /// optimizer: identical outer-Hessian policy, identical
 /// `ExternalJointHyperEvaluator` wiring, identical convergence processing, and
-/// an identical `eval_full / eval_efs / eval_cost`
+/// an identical `eval_full / eval_cost`
 /// inner loop that routes ψ through `try_build_spatial_log_kappa_hyper_dirs`.
 /// The coordinate *kind* distinguishes per-axis log scales (ψ_a) from one
 /// log-κ per term and selects diagnostic labels. It also tells the startup
@@ -759,7 +759,7 @@ impl SpatialHyperKind {
 /// Shared context for the exact joint spatial optimizer's closures. Holds the
 /// realized-design cache and the joint REML evaluator, plus the coordinate
 /// `kind` whose only effect is the diagnostic label routed into the cost-only
-/// evaluation path. The `eval_full / eval_efs / eval_cost` methods are the
+/// evaluation path. The `eval_full / eval_cost` methods are the
 /// single source of truth for both anisotropic and isotropic spatial terms.
 struct SpatialJointContext<'d> {
     data: ArrayView2<'d, f64>,
@@ -834,22 +834,6 @@ impl<'d> SpatialJointContext<'d> {
             self.cache.memo.store_eval(theta, value.clone());
         }
         eval
-    }
-
-    fn eval_efs(&mut self, theta: &Array1<f64>) -> Result<gam_problem::EfsEval, EstimationError> {
-        self.cache.ensure_theta(theta)?;
-        let hyper_dirs = self.cache.hyper_dirs_for_current_design(self.data, self.kind)?;
-        let design_revision = Some(self.cache.design_revision());
-        let warm_beta = self.evaluator.current_beta();
-        evaluate_joint_reml_efs_at_theta(
-            &mut self.evaluator,
-            self.cache.design(),
-            theta,
-            self.rho_dim,
-            hyper_dirs,
-            warm_beta.as_ref().map(|b: &Array1<f64>| b.view()),
-            design_revision,
-        )
     }
 
     /// Cost-only evaluation. BFGS line-search probes route through the
@@ -937,7 +921,6 @@ impl<'d> SpatialJointContext<'d> {
 enum SearchCall {
     Cost,
     Eval(gam_solve::rho_optimizer::OuterEvalOrder),
-    Efs,
 }
 
 /// What one spatial search spends: a `[KAPPA-PHASE]` record per evaluator call
@@ -984,7 +967,6 @@ impl SearchClock {
             SearchCall::Eval(order) => {
                 ("eval_outer", Some(order), &mut spent.eval_calls, &mut spent.eval_total_s)
             }
-            SearchCall::Efs => ("efs", None, &mut spent.efs_calls, &mut spent.efs_total_s),
         };
         *calls += 1;
         *total_s += elapsed_s;
@@ -1011,15 +993,13 @@ impl SearchClock {
             ..self.spent.get()
         };
         log::debug!(
-            "[KAPPA-PHASE-SUMMARY] n_rows={} log_kappa_dim={} n_cost={} cost_total_s={:.4} n_eval={} eval_total_s={:.4} n_efs={} efs_total_s={:.4} design_revision_delta={} optim_total_s={:.4}",
+            "[KAPPA-PHASE-SUMMARY] n_rows={} log_kappa_dim={} n_cost={} cost_total_s={:.4} n_eval={} eval_total_s={:.4} design_revision_delta={} optim_total_s={:.4}",
             self.n_rows,
             spent.log_kappa_dim,
             spent.cost_calls,
             spent.cost_total_s,
             spent.eval_calls,
             spent.eval_total_s,
-            spent.efs_calls,
-            spent.efs_total_s,
             spent.design_revision_delta,
             spent.optim_total_s,
         );
@@ -1137,11 +1117,6 @@ fn run_exact_joint_spatial_optimization(
         } else {
             DeclaredHessianForm::Unavailable
         },
-        // Penalty-like rho plus spatial psi keeps EFS/HybridEFS eligible: the
-        // Wood-Fasiolo PSD structure holds for single-block families with a
-        // β-independent joint H_L. A criterion without a ψ-Hessian keeps the
-        // gradient search.
-        !analytic_outer_hessian_available,
         kappa_options.rel_tol,
         kappa_options.max_outer_iter.max(1),
         // Calibrate the outer to the n-scaled profiled REML/LAML objective for
@@ -1207,12 +1182,12 @@ fn run_exact_joint_spatial_optimization(
         Some(|ctx: &mut &mut SpatialJointContext<'_>| {
             ctx.reset();
         }),
-        Some(|ctx: &mut &mut SpatialJointContext<'_>, theta: &Array1<f64>| {
-            let since = std::time::Instant::now();
-            let eval = ctx.eval_efs(theta);
-            clock.record(SearchCall::Efs, since, theta, ctx.cache.design_revision());
-            eval
-        }),
+        None::<
+            fn(
+                &mut &mut SpatialJointContext<'_>,
+                &Array1<f64>,
+            ) -> Result<gam_problem::EfsEval, EstimationError>,
+        >,
     );
 
     // #2676: publish the criterion's EXACT invariance so the outer certificate
@@ -3061,7 +3036,6 @@ pub(crate) fn exact_joint_outer_problem(
     n_params: usize,
     gradient: gam_problem::Derivative,
     hessian: gam_problem::DeclaredHessianForm,
-    disable_fixed_point: bool,
     tolerance: f64,
     max_iter: usize,
     // `Some((n_obs, p_cols))` declares the profiled REML/LAML criterion's size,
@@ -3107,18 +3081,6 @@ pub(crate) fn exact_joint_outer_problem(
             hessian,
             gam_problem::DeclaredHessianForm::Unavailable
         ))
-        .with_disable_fixed_point(disable_fixed_point)
-        // Re-enable the automatic fallback ladder for exact joint spatial
-        // problems. It was previously `Disabled` to suppress a geo-bench
-        // fallback bug where HybridEFS ψ stagnation degraded silently to
-        // BfgsApprox on a Charbonnier surface. OuterFixedPointBridge now
-        // surfaces `EFS_FIRST_ORDER_FALLBACK_MARKER` when ψ stationarity cannot
-        // be enforced (a nonstationary ψ block at arithmetic resolution, or an
-        // EFS direction no resolvable contraction of which descends), so
-        // the ladder routes correctly
-        // to a joint gradient-based solver instead of grinding HybridEFS
-        // for thousands of iterations.
-        .with_fallback_policy(gam_solve::rho_optimizer::FallbackPolicy::Automatic)
         .with_psi_dim(auxiliary_dim)
         .with_tolerance(tolerance)
         .with_max_iter(max_iter)
@@ -3153,7 +3115,6 @@ mod exact_joint_outer_step_budget_tests {
             2,
             Derivative::Analytic,
             DeclaredHessianForm::Unavailable,
-            true,
             1e-8,
             200,
             None,
@@ -3454,9 +3415,6 @@ where
         } else {
             DeclaredHessianForm::Unavailable
         },
-        // Every family on this driver has a joint Hessian that moves with β, so
-        // the Wood-Fasiolo invariant a fixed point needs fails: no EFS lane.
-        true,
         kappa_options.rel_tol,
         kappa_options.max_outer_iter.max(1),
         // n-scaled profiled-criterion calibration for every family (#1053 /

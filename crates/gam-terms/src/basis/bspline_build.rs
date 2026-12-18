@@ -126,10 +126,6 @@ pub(crate) fn build_bspline_basis_1d_realizing(
         return Err(BasisError::InvalidRange(start, end));
     }
 
-    // Issue #340: a request too large for `n = data.len()` is shrunk when its
-    // knots come from the data; explicit knots and periodic geometry are not.
-    let (spec_owned, auto_shrink_note) = maybe_auto_shrink_bspline_spec(spec, data.len());
-    let spec = &spec_owned;
     let degree = spec.degree;
     let periodic = periodic_bspline_geometry(spec)?;
     let knots = match periodic {
@@ -199,7 +195,6 @@ pub(crate) fn build_bspline_basis_1d_realizing(
             identifiability_transform: transform,
             periodic,
             degree: Some(degree),
-            auto_shrink_note,
             anchor_offset_coeffs,
         },
     })
@@ -1913,96 +1908,6 @@ pub(crate) fn rebuild_null_ridges(candidates: &mut [PenaltyCandidate]) -> Result
         *candidate = normalize_constructive_penalty_candidate(ridge, candidate.source.clone())?;
     }
     Ok(())
-}
-
-/// Auto-shrink a requested B-spline configuration to the largest feasible
-/// `(num_internal_knots, degree)` that the available data can support.
-///
-/// Issue #340: when `n` is small (e.g. `n = 3` with a default cubic + 4
-/// interior knots), the upstream auto-knot placement otherwise errors out and
-/// forces the user to manually downgrade their model. This helper folds the
-/// downgrade decision into the engine so cubic-by-default gracefully degrades
-/// to quadratic / linear, and the interior-knot count shrinks toward zero,
-/// matching what the data can express.
-///
-/// Constraints we must satisfy for the generated clamped knot vector to be
-/// non-degenerate:
-///   * `n >= num_internal_knots + 2`  (one min, one max, one strict interior
-///     value per interior knot in the best case)
-///   * `n >= degree + 1`              (clamped vector covers `degree + 1`
-///     boundary repeats on each side; we need at least that many distinct
-///     evaluation points for the basis to span)
-///
-/// The shrink rule (deterministic, magic-by-default):
-///   1. Cap `num_internal_knots` at `n.saturating_sub(2)`.
-///   2. While `degree + 1 > n` and `degree > 1`, drop the degree by one
-///      (cubic → quadratic → linear).
-///   3. If even linear (`degree = 1`, requiring `n >= 2`) is impossible,
-///      return `None` and let the caller raise a clear "not enough points"
-///      diagnostic.
-///
-/// Returns `(effective_num_internal_knots, effective_degree)` along with a
-/// boolean flagging whether either parameter was actually reduced.
-pub(crate) fn auto_shrink_bspline_config(
-    n: usize,
-    requested_num_internal_knots: usize,
-    requested_degree: usize,
-) -> Option<(usize, usize, bool)> {
-    if n < 2 {
-        return None;
-    }
-    let mut degree = requested_degree.max(1);
-    while degree + 1 > n && degree > 1 {
-        degree -= 1;
-    }
-    if degree + 1 > n {
-        return None;
-    }
-    let max_interior = n.saturating_sub(2);
-    let num_internal_knots = requested_num_internal_knots.min(max_interior);
-    let shrunk =
-        num_internal_knots != requested_num_internal_knots || degree != requested_degree.max(1);
-    Some((num_internal_knots, degree, shrunk))
-}
-
-/// Apply [`auto_shrink_bspline_config`] to a [`BSplineBasisSpec`] when the
-/// caller's `knotspec` is data-driven, returning the (possibly mutated) spec.
-///
-/// Touches only auto / generate-from-range knot specs; `Provided` and
-/// `PeriodicUniform` are pass-through because the caller has already
-/// hard-committed to a specific basis geometry.
-///
-/// When a shrink actually happens, an info-level log message is emitted so
-/// the decision is visible in fit logs and downstream model summaries.
-pub(crate) fn maybe_auto_shrink_bspline_spec(
-    spec: &BSplineBasisSpec,
-    n: usize,
-) -> (BSplineBasisSpec, Option<String>) {
-    let mut shrunk_spec = spec.clone();
-    let requested = match &mut shrunk_spec.knotspec {
-        BSplineKnotSpec::Generate {
-            num_internal_knots, ..
-        }
-        | BSplineKnotSpec::Automatic {
-            num_internal_knots, ..
-        } => num_internal_knots,
-        BSplineKnotSpec::Provided(_)
-        | BSplineKnotSpec::PeriodicUniform { .. }
-        | BSplineKnotSpec::NaturalCubicRegression { .. } => return (shrunk_spec, None),
-    };
-    let Some((interior, degree, true)) = auto_shrink_bspline_config(n, *requested, spec.degree)
-    else {
-        return (shrunk_spec, None);
-    };
-    let note = format!(
-        "auto-shrink (#340): n={n} too small for requested degree={}, interior_knots={requested}; \
-         using degree={degree}, interior_knots={interior}",
-        spec.degree
-    );
-    log::debug!("B-spline {note}");
-    *requested = interior;
-    shrunk_spec.degree = degree;
-    (shrunk_spec, Some(note))
 }
 
 /// The clamped knot vector a [`BSplineKnotSpec::Automatic`] spec realizes on

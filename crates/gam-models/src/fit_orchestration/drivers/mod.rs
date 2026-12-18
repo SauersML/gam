@@ -14,7 +14,7 @@ use gam_terms::basis::{
     SpatialIdentifiability, build_constant_curvature_basis_kappa_derivatives,
     build_matern_basis_log_kappa_aniso_derivatives, build_matern_basis_log_kappa_derivatives,
     build_measure_jet_basis_psi_derivatives,
-    build_thin_plate_basis_log_kappa_derivatives, estimate_penalty_nullity,
+    build_thin_plate_basis_log_kappa_derivatives,
 };
 
 use gam_custom_family::{
@@ -82,8 +82,6 @@ pub struct SpatialLengthScaleOptimizationTiming {
     pub cost_total_s: f64,
     pub eval_calls: usize,
     pub eval_total_s: f64,
-    pub efs_calls: usize,
-    pub efs_total_s: f64,
     pub design_revision_delta: u64,
     pub optim_total_s: f64,
 }

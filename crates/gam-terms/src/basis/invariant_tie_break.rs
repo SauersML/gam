@@ -2,7 +2,7 @@
 //! selectors (#2420).
 //!
 //! Both [`select_thin_plate_knots`](super::duchon_thinplate::select_thin_plate_knots)
-//! and [`select_spherical_farthest_point_centers`](super::workspace_cache::select_spherical_farthest_point_centers)
+//! and [`select_spherical_farthest_point_centers`](super::sphere_centers::select_spherical_farthest_point_centers)
 //! are greedy maximin recursions whose per-step key is a lexicographic composite:
 //! two `O(1)` scalars (a fill-distance extremum and a centrality key) refined, on
 //! an exact tie, by the *sorted pairwise profile* of a row — the multiset

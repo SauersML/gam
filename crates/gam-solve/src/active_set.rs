@@ -4,8 +4,7 @@ use gam_linalg::faer_ndarray::{
     FaerArrayView, FaerCholesky, FaerSvd, col_piv_qr_solve_lstsq,
 };
 use gam_linalg::gram_schmidt::ReorthogonalizedRowBasis;
-use gam_linalg::decompose::pseudo_inverse_solve;
-use gam_linalg::roundoff::resolved_singular_count;
+use gam_linalg::roundoff::{factor_singular_band, resolved_singular_count};
 use gam_linalg::utils::array_is_finite;
 use gam_math::sparse_grid::CompensatedSum;
 use gam_problem::{ConstraintSet, LinearInequalityConstraints};
@@ -113,19 +112,29 @@ fn gradient_inf_norm(gradient: &Array1<f64>) -> f64 {
 /// Least-squares `min_z ‖A z − b‖`: column-pivoted QR, or the minimum-norm
 /// solution of a wide `A`, on which faer's `solve_lstsq` panics.
 fn least_squares(a: &Array2<f64>, b: &Array1<f64>) -> Option<Array1<f64>> {
-    let rhs = b.view().insert_axis(Axis(1));
     let solution = if a.ncols() <= a.nrows() {
+        let rhs = b.view().insert_axis(Axis(1));
         let solved = col_piv_qr_solve_lstsq(
             FaerArrayView::new(a).as_ref(),
             FaerArrayView::new(&rhs).as_ref(),
         );
         Array1::from_shape_fn(a.ncols(), |column| solved[(column, 0)])
     } else {
-        pseudo_inverse_solve(a.view(), rhs)
-            .ok()?
-            .remove_axis(Axis(1))
+        shortest_solution(a, b)?
     };
     array_is_finite(&solution).then_some(solution)
+}
+
+/// The shortest `z` that minimizes `‖A z − b‖`, over the directions of `A` whose singular value its
+/// decomposition resolves from zero.
+fn shortest_solution(a: &Array2<f64>, b: &Array1<f64>) -> Option<Array1<f64>> {
+    let (u, singular, vt) = a.svd(true, true).ok()?;
+    let band = factor_singular_band(a.nrows(), a.ncols(), singular.iter().copied().fold(0.0, f64::max));
+    let mut along = u?.t().dot(b);
+    for (value, &size) in along.iter_mut().zip(&singular) {
+        *value = if size > band { *value / size } else { 0.0 };
+    }
+    Some(vt?.t().dot(&along))
 }
 
 /// How much of a refused stationarity residual `‖grad − Aᵀλ‖∞` a multiplier could close.
@@ -788,9 +797,7 @@ pub(crate) fn feasible_point_for_linear_constraints(
     // Rank tolerance: the `m × m` Gram's own SVD rounding band `m·ε·σ_max`. The candidate is
     // certified feasible below whichever directions this keeps, so no extra factor on the band
     // buys safety (#2469).
-    let dual = pseudo_inverse_solve(gram.view(), constraints.b.view().insert_axis(Axis(1)))
-        .ok()?
-        .remove_axis(Axis(1));
+    let dual = shortest_solution(&gram, &constraints.b)?;
     let beta = constraints.a.t().dot(&dual);
     if beta.len() != p || beta.iter().any(|v| !v.is_finite()) {
         return None;
@@ -3607,6 +3614,17 @@ mod tests {
     #[test]
     fn zero_rows_add_no_direction() {
         assert!(independent_row_positions(Array2::zeros((2, 2)).view()).is_empty());
+    }
+
+    /// Three equations in four unknowns, the third twice the first: the solution fits them and has
+    /// nothing along the two directions the equations do not see.
+    #[test]
+    fn a_wide_system_gets_its_shortest_solution() {
+        let a = array![[1.0, 0.0, 1.0, 0.0], [0.0, 2.0, 0.0, -1.0], [2.0, 0.0, 2.0, 0.0]];
+        let z = least_squares(&a, &array![3.0, 5.0, 6.0]).expect("a solution");
+        for (value, expected) in z.iter().zip([1.5, 2.0, 1.5, -1.0]) {
+            assert!((value - expected).abs() < 1e-12, "{z}");
+        }
     }
 
     #[test]

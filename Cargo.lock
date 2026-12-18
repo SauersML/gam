@@ -954,7 +954,6 @@ dependencies = [
  "gam-event-history",
  "gam-geometry",
  "gam-gpu",
- "gam-identifiability",
  "gam-inference",
  "gam-linalg",
  "gam-math",
@@ -1019,7 +1018,6 @@ version = "0.3.157"
 dependencies = [
  "approx",
  "faer",
- "gam-identifiability",
  "gam-linalg",
  "gam-problem",
  "gam-runtime",
@@ -1100,21 +1098,7 @@ dependencies = [
  "log",
  "ndarray",
  "serde",
- "serde_json",
  "tempfile",
-]
-
-[[package]]
-name = "gam-identifiability"
-version = "0.3.157"
-dependencies = [
- "faer",
- "gam-linalg",
- "gam-problem",
- "gam-workspace-hack",
- "log",
- "ndarray",
- "rayon",
 ]
 
 [[package]]
@@ -1189,7 +1173,6 @@ dependencies = [
  "gam-data",
  "gam-geometry",
  "gam-gpu",
- "gam-identifiability",
  "gam-linalg",
  "gam-linalg-test-support",
  "gam-math",
@@ -1359,7 +1342,6 @@ dependencies = [
  "serde_json",
  "smallvec",
  "statrs",
- "wide 1.5.0",
 ]
 
 [[package]]
@@ -2203,7 +2185,7 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 [[package]]
 name = "opt"
 version = "0.9.0"
-source = "git+https://github.com/SauersML/opt.git?rev=3c7c17354119a378e6ba5f98acfd99d865240fb6#3c7c17354119a378e6ba5f98acfd99d865240fb6"
+source = "git+https://github.com/SauersML/opt.git?rev=6383c81868698d6a9db7892618b21de43626b6b9#6383c81868698d6a9db7892618b21de43626b6b9"
 dependencies = [
  "faer",
  "log",

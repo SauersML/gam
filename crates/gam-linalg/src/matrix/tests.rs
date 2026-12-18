@@ -82,10 +82,6 @@ fn row_reductions_carry_the_same_words_at_every_pool_width() {
     let diagonal = || sparse.diag_gram(&weights).expect("diagonal");
     let forward = || sparse.apply(&beta);
     let backward = || sparse.apply_transpose(&weights);
-    let normal = || {
-        let finite = FiniteSignedWeightsView::try_from_array(&weights).expect("finite weights");
-        sparse.apply_weighted_normal(finite, &beta, None, 0.5)
-    };
     let response = || sparse.compute_xtwy(&weights, &forward()).expect("response");
     assert_pool_width_invariant("sparse gram", gram, matrix_words);
     assert_pool_width_invariant("sparse diagonal", diagonal, vector_words);
@@ -108,7 +104,6 @@ fn row_reductions_carry_the_same_words_at_every_pool_width() {
     near(&forward(), &dense.dot(&beta), "Xv");
     near(&backward(), &dense.t().dot(&weights), "Xᵀv");
     near(&response(), &reference.dot(&beta), "XᵀWy");
-    near(&normal(), &(reference.dot(&beta) + 0.5 * &beta), "normal product");
 }
 
 #[test]
@@ -793,12 +788,6 @@ fn random_effect_weighted_operators_preserve_signed_curvature() {
         .dot(&(&re_dense * &weights.view().insert_axis(Axis(1))));
     assert_eq!(cross, expected_cross);
 
-    let beta = array![4.0, -2.0];
-    let finite = FiniteSignedWeightsView::try_from_array(&weights)
-        .expect("fixture weights are finite and signed-representable");
-    let normal = op.apply_weighted_normal(finite, &beta, None, 0.0);
-    assert_eq!(normal, &expected_diag * &beta);
-
     let y = array![1.0, 2.0, -4.0, 100.0, 0.5];
     let got_xtwy = op
         .compute_xtwy(&weights, &y)
@@ -1180,10 +1169,7 @@ fn sparse_factorized_solve_matches_dense_operator_solve() {
 }
 
 #[test]
-fn policy_solve_answers_the_penalized_normal_equations_on_a_wide_design() {
-    // p = 64 > 3·n with n = 8 Walsh rows: XᵀX has rank 8 and a constant diagonal,
-    // so XᵀX + ½I has at most nine distinct eigenvalues and the CG attempt can
-    // answer within its products. Whichever route answers must solve the system.
+fn the_penalized_normal_equations_are_solved_on_a_wide_design() {
     let (n, p) = (8usize, 64usize);
     let x = Array2::from_shape_fn((n, p), |(i, j)| {
         if (i & j).count_ones() % 2 == 0 { 1.0 } else { -1.0 }

@@ -305,7 +305,6 @@ impl BernoulliMarginalSlopeFamily {
     ) -> Result<Vec<Array2<f64>>, String> {
         let cache = self.build_exact_eval_cache(block_states)?;
         let (slices, primary) = (&cache.slices, &cache.primary);
-        cache.row_primary_hessians.reject_device_cpu_recompute("expected information")?;
         let order = slots.len() + usize::from(all_axes);
         match order {
             0 | 1 => {}
