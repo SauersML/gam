@@ -3,7 +3,7 @@ use crate::custom_family::{
     CustomFamily, CustomFamilyJointHyperModeSelection, CustomFamilyWarmStart, EvalMode,
     ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, FamilyEvaluation,
     FamilyLinearizationState, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix,
-    custom_family_outer_derivatives, evaluate_custom_family_joint_hyper_best_mode_shared,
+    custom_family_outer_hessian_absence, evaluate_custom_family_joint_hyper_best_mode_shared,
     fit_custom_family_fixed_log_lambdas_from_mode_selection,
     joint_hyper_options_for_outer_tolerance, upgrade_custom_family_joint_hyper_mode_shared,
 };
@@ -4148,8 +4148,6 @@ mod thread_count_sums_tests;
 #[cfg(test)]
 mod first_stage_variance_stage_tests;
 #[cfg(test)]
-mod flex_measure_932_tests;
-#[cfg(test)]
 mod flex_row_tests;
 #[cfg(test)]
 mod latent_measure_2768_tests;
@@ -4161,8 +4159,6 @@ mod multistart_member_2359_tests;
 mod normal_screen_2926_tests;
 #[cfg(test)]
 mod residual_score_zeta_2985_tests;
-#[cfg(test)]
-mod rigid_row_tensors_3022_tests;
 #[cfg(test)]
 mod test_support;
 

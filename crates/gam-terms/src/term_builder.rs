@@ -1,8 +1,5 @@
-//! Term construction: bridge from parsed formula terms to `TermCollectionSpec`.
-//!
-//! This module takes the AST produced by `inference::formula_dsl` and a loaded
-//! dataset, resolves column references, infers knot counts and center strategies,
-//! and produces a `TermCollectionSpec` ready for `build_term_collection_design`.
+//! From the terms of a parsed formula (`inference::formula_dsl`) and a dataset to a
+//! [`TermCollectionSpec`]: columns are looked up, and knots and centers chosen.
 
 mod bases;
 mod periodicity;
@@ -55,11 +52,9 @@ pub enum TermBuilderError {
     InvalidTerm { reason: String },
     /// The data say nothing about the term, such as a covariate that never changes.
     DegenerateData { reason: String },
-    /// A term that needs a numeric coordinate (`s(...)`, `te(...)`, the
-    /// continuous operand of `fs`/`sz`, an explicit `linear(...)`) names a
-    /// categorical column. Fitting it would smooth over the arbitrary level
-    /// codes, so the term is refused at formula resolution and the categorical
-    /// alternatives are named instead.
+    /// A term that needs numbers (`s(...)`, `te(...)`, the numeric operand of `fs` and `sz`,
+    /// `linear(...)`) names a column of categories. A fit would smooth over the codes of the
+    /// levels, so it is refused, and the message names the terms for categories.
     CategoricalCoordinate {
         /// The term as written in the formula.
         term: String,
@@ -305,12 +300,8 @@ pub fn column_map_with_alias(
 /// named by `z_column`.
 pub(crate) const MARGINAL_SLOPE_Z_ALIAS: &str = "z";
 
-/// Whether writing `z` in a formula would resolve to `z_column` for this frame.
-///
-/// `column_map_with_alias` inserts with `or_insert`, so a frame that carries its
-/// own real `z` column keeps it and the alias is inert — writing `z` there means
-/// that column, which is legitimate. The alias is live only when `z_column`
-/// exists and `z` does not, and only then does `z` silently denote the score.
+/// Whether `z` in a formula means `z_column`. A frame with a column `z` of its own keeps it, and
+/// then `z` means that one. The alias only stands where `z_column` exists and `z` doesn't.
 pub(crate) fn marginal_slope_z_alias_is_live(
     col_map: &HashMap<String, usize>,
     z_column: &str,
@@ -391,7 +382,7 @@ pub fn build_termspec(
     };
     // A feature in both a smooth and a linear term, nested smooths, or several curves where one
     // surface was meant change what a term means.
-    for warning in crate::smooth::collect_smooth_structure_warnings(&spec, &ds.headers, "model") {
+    for warning in crate::smooth::collect_smooth_structure_warnings(&spec, &ds.headers) {
         inference_notes.advise(warning);
     }
     Ok(spec)
@@ -1153,14 +1144,8 @@ fn factor_smooth_operands(cols: [usize; 2], ds: &Dataset) -> Option<(usize, usiz
     }
 }
 
-/// Refuse a smooth that would use a categorical column as a numeric
-/// coordinate.
-///
-/// A categorical column holds level codes whose order and spacing are
-/// arbitrary, so a smooth over it is meaningless. The only smooths that take
-/// a categorical operand are the factor smooths (`fs`, `sz`), and only
-/// in their factor slot; a categorical `by=` is removed from `vars` before
-/// this runs and stays valid.
+/// Refuse a smooth over the codes of a categorical column, whose order and distances mean nothing.
+/// `fs` and `sz` take one as their factor. A `by=` is no longer in `vars` here.
 fn reject_categorical_smooth_coordinates(
     term: &str,
     kind: SmoothKind,
@@ -1225,12 +1210,10 @@ fn level_code_index(code: f64) -> Option<usize> {
     (code.is_finite() && code >= 0.0 && code.fract() == 0.0).then_some(code as usize)
 }
 
-/// Initialise per-axis anisotropic log-scales on eligible spatial smooth specs.
+/// Give each spatial smooth that can have them a scale for every axis.
 ///
-/// A term whose kernel scale the user pinned (`length_scale=<number>`, i.e.
-/// `MaternLengthScale::Fixed`) is not eligible: per-axis scales are learned
-/// through ψ_a = log κ + η_a with κ one of the coordinates, and a pinned κ is
-/// never searched (gam#3020), so such a term stays isotropic exactly as written.
+/// One with a fixed length scale (`length_scale=<number>`) keeps one scale for all axes: the search
+/// moves `ψ_a = log κ + η_a`, and κ is fixed there (gam#3020).
 pub fn enable_scale_dimensions(spec: &mut TermCollectionSpec) {
     for smooth in spec.smooth_terms.iter_mut() {
         promote_thin_plate_for_scale_dimensions(&mut smooth.basis);
@@ -1353,10 +1336,8 @@ pub(crate) fn col_minmax(
             ),
         });
     }
-    // A covariate with no spread supports no smooth: the basis builders refuse a
-    // zero-width knot range, and boxing it to a made-up width would ship a smooth
-    // whose every row sits at one end of its own basis. Any real spread, however
-    // small in absolute units, is the covariate's range.
+    // A column with one value supports no smooth, and a range made up for it would put every row at
+    // one end of the basis. Any spread at all, however small, is a range.
     if max == min {
         return Err(TermBuilderError::DegenerateData {
             reason: format!(
@@ -1422,10 +1403,8 @@ const PROVISIONED_INTERNAL_KNOTS_FLOOR: usize = 4;
 /// do not inherit the larger open B-spline count.
 const CYCLIC_PROVISIONED_BASIS_DIM: usize = 12;
 
-/// Provisioned default shared-marginal basis dimension of a `bs="fs"`/`"sz"`
-/// factor smooth: a factor smooth shares one marginal across all levels, and a
-/// modest marginal recovers the shared signal without fitting each group's
-/// within-group noise (gam#903).
+/// The functions of the curves of `bs="fs"` and `"sz"` by default. All levels share them, and few
+/// are enough for what the levels have in common without fitting the noise in each (gam#903).
 const FACTOR_SMOOTH_PROVISIONED_BASIS_DIM: usize = 10;
 
 /// Provisioned default center floor of an order-4 Wahba sphere penalty.
@@ -1451,20 +1430,16 @@ pub(crate) fn provisioned_cyclic_basis_dim(col: ArrayView1<'_, f64>, degree: usi
         .min(CYCLIC_PROVISIONED_BASIS_DIM.max(degree + 1))
 }
 
-/// Provisioned default center cap of a Duchon smooth of dimension `d`,
-/// `10 · 3^(d - 1)` (30 in 2-D): Duchon fits rotate their constrained radial
-/// block through its center Gram and several operator penalties, so a default
-/// that no loop grows is held to this low-rank size (#1757).
+/// The most centers of a Duchon smooth of `d` variables by default, `10 · 3^(d − 1)`, 30 for two.
+/// Its work grows with the cube of them, and nothing makes this default grow (#1757).
 fn provisioned_duchon_center_cap(d: usize) -> usize {
     let exponent = u32::try_from(d.saturating_sub(1)).unwrap_or(u32::MAX);
     10usize.saturating_mul(3usize.saturating_pow(exponent))
 }
 
-/// Pilot internal-knot count of a factor smooth's shared degree-`degree`
-/// marginal on `feature_col` grouped by `group_col`: the univariate `s()`
-/// pilot of the least-populated group's row count (every group's curve is fit
-/// from its own rows alone), held to the least per-group distinct-value
-/// support by the rank bound (#3264).
+/// The internal knots that the curves of a factor smooth start with: those of an `s()` on the rows
+/// of the smallest level, since each curve is fitted to its own rows, and no more than the level
+/// with the fewest distinct values supports (#3264).
 pub(crate) fn factor_smooth_pilot_internal_knots(
     feature_col: ArrayView1<'_, f64>,
     group_col: ArrayView1<'_, f64>,
@@ -1478,23 +1453,19 @@ pub(crate) fn factor_smooth_pilot_internal_knots(
     }
 }
 
-/// The size a growing spline of one variable starts at on `n` rows: its unpenalized
-/// functions and `⌈n^(1/3)⌉` more.
+/// The size at which a growing spline of one variable starts on `n` rows: its free functions and
+/// `⌈n^(1/3)⌉` more.
 ///
-/// An optimal fit of a function with `s` derivatives keeps about `n^(1/(2s+1))`
-/// penalized directions, and `s` is not known before the fit. The pilot is sized for the
-/// roughest continuous case, `s = 1`: at the penalty's own order it was too small for a
-/// rougher function, and the basis rather than REML decided the fit (#3331). A basis
-/// that is too large does no harm, since the penalty shrinks what the data do not need.
+/// An optimal fit of a function with `s` derivatives keeps about `n^(1/(2s+1))` penalized
+/// directions, and `s` is unknown. `s = 1` is the roughest continuous case. With the penalty's own
+/// order the start was too small for rougher functions, and the basis decided the fit and not REML
+/// (#3331). One that is too large does no harm, since the penalty shrinks what the data don't need.
 pub(crate) fn pilot_spline_basis_dim(n: usize, nullspace_dim: usize) -> usize {
     nullspace_dim.saturating_add(penalized_resolution_rank(n, 1, minimal_embedding_order(1)))
 }
 
-/// Pilot internal-knot count of a default open degree-`degree` B-spline smooth
-/// with an order-`penalty_order` difference/derivative penalty on `n` rows: the
-/// knot count whose basis dimension `internal + degree + 1` is
-/// [`pilot_spline_basis_dim`] with the penalty's `penalty_order`-dimensional
-/// polynomial null space, never below the zero-knot (single-polynomial) basis.
+/// The internal knots at which an open B-spline of this degree starts on `n` rows: those that give
+/// [`pilot_spline_basis_dim`] functions, and none where that is less than one polynomial has.
 pub(crate) fn pilot_internal_knots(n: usize, degree: usize, penalty_order: usize) -> usize {
     pilot_spline_basis_dim(n, penalty_order).saturating_sub(degree + 1)
 }
@@ -1521,11 +1492,9 @@ pub(crate) fn univariate_spline_basis_dim(col: ArrayView1<'_, f64>) -> usize {
     provisioned_internal_knots_for_column(col).saturating_add(DEFAULT_BSPLINE_DEGREE + 1)
 }
 
-/// #1867 on a route whose loop grows the basis: the pilot open cubic `s(x)`
-/// dimension on `col` (after its distinct-value support cap), the floor under
-/// a 1-D radial smooth's pilot. `sizing_rows` is the row count the competing
-/// `s(x)` pilot is sized from — a by-level's own rows, otherwise every row
-/// (#3179) — so the floor tracks that spline's pilot exactly.
+/// The functions at which `s(x)` starts on `col`, no more than its distinct values support. A
+/// radial smooth of one variable starts with at least as many (#1867). `sizing_rows` are the rows
+/// that this `s(x)` would be sized for, those of the level for a factor `by=` (#3179).
 pub(crate) fn pilot_univariate_spline_basis_dim(
     col: ArrayView1<'_, f64>,
     sizing_rows: usize,
@@ -1542,13 +1511,11 @@ pub(crate) fn pilot_univariate_spline_basis_dim(
     }
 }
 
-/// Default margin sizes of a tensor product of the columns `cols`, for `sizing_rows`
-/// observations.
+/// The default sizes of the margins of a tensor product of `cols` for `sizing_rows` rows.
 ///
-/// The product gets as many functions as any other smooth of these variables, but no
-/// more than the data have distinct points: the penalty sets the smoothness, not the
-/// size. [`tensor_margin_sizes`] splits them, and a margin with few distinct values
-/// leaves its share to the others.
+/// The product gets as many functions as any other smooth of these variables, and no more than the
+/// data have distinct points. [`tensor_margin_sizes`] splits them, and a margin with few distinct
+/// values leaves its share to the others.
 pub(crate) fn default_tensor_margin_sizes(
     data: ArrayView2<'_, f64>,
     cols: &[usize],
@@ -1569,25 +1536,18 @@ fn tensor_margin_min_k() -> usize {
     DEFAULT_BSPLINE_DEGREE + 2
 }
 
-/// The largest basis a default tensor margin on `col` can identify: one
-/// function per distinct covariate value (a cr margin places one value-knot per
-/// function, and a function observed at `u` distinct values has at most `u`
-/// identifiable values), floored at the 2-function linear margin every tensor
-/// axis carries.
+/// The most functions that a tensor margin on `col` can have: one for each distinct value, and at
+/// least the 2 of a line.
 pub(crate) fn tensor_margin_support(col: ArrayView1<'_, f64>) -> usize {
     unique_count_column(col).max(2)
 }
 
-/// Per-margin basis sizes `k_d` whose product stays within `budget`, each
-/// margin inside `[min(min_k, cap_d), cap_d]` (`cap_d` is the margin's
-/// identifiable support, [`tensor_margin_support`]).
+/// Sizes `k_d` of the margins with a product within `budget`, each in `[min(min_k, cap_d), cap_d]`
+/// with the support `cap_d` of the margin ([`tensor_margin_support`]).
 ///
-/// The budget is split geometrically (the integer `d`-th root), then any
-/// headroom left by a margin whose support is below the geometric share goes
-/// to the margins that can still grow, one function at a time toward the axis
-/// with the most remaining support, while `∏ k_d ≤ budget`. The only way the
-/// product exceeds the budget is the per-margin floor, which a tensor margin
-/// cannot go below.
+/// Each gets the integer `d`-th root. What a margin with less support leaves goes to the others,
+/// one function at a time to the one with the most support left. Only the lower limits can take the
+/// product over the budget.
 pub(crate) fn tensor_margin_sizes(caps: &[usize], budget: usize) -> Vec<usize> {
     let d = caps.len().max(1);
     let min_k = tensor_margin_min_k();
@@ -1620,13 +1580,8 @@ pub(crate) fn tensor_margin_sizes(caps: &[usize], budget: usize) -> Vec<usize> {
     k_list
 }
 
-/// Pilot basis dimension of a default degree-`degree` cyclic B-spline on `n`
-/// rows.
-///
-/// A periodic spline has no polynomial null space beyond the constant — the
-/// wrap removes every other polynomial — so its pilot is
-/// [`pilot_spline_basis_dim`] with a one-dimensional null space, never below
-/// the `degree + 1` functions a periodic degree-`degree` basis needs to wrap.
+/// The functions at which a cyclic B-spline of this degree starts on `n` rows. Only the constant is
+/// free there, as no other polynomial closes, and it takes `degree + 1` functions to go around.
 pub(crate) fn pilot_cyclic_basis_dim(n: usize, degree: usize) -> usize {
     pilot_spline_basis_dim(n, 1).max(degree + 1)
 }
@@ -1668,10 +1623,9 @@ fn parse_ps_internal_knots(
     Ok((k - degree - 1, false, degree))
 }
 
-/// Parse `knots=[k0, k1, ...]` (or `c(...)` / `(...)`) into explicit internal
-/// knot positions. Returns `Ok(None)` when `knots` is absent or a scalar count
-/// (handled by [`parse_ps_internal_knots`]); `Ok(Some(positions))` when it is a
-/// non-empty numeric list; and an error for an empty or unparseable list.
+/// The positions in `knots=[k0, k1, ...]`, also as `c(...)` or `(...)`. `None` without `knots` or
+/// with a count ([`parse_ps_internal_knots`]). An empty list, or one that isn't of numbers, is an
+/// error.
 fn parse_explicit_internal_knots(
     options: &BTreeMap<String, String>,
 ) -> Result<Option<Vec<f64>>, String> {
@@ -1700,10 +1654,8 @@ fn parse_explicit_internal_knots(
 /// that asks for any other degree cannot be realized as one.
 pub(crate) const CR_MARGIN_DEGREE: usize = 3;
 
-/// The derivative order the natural cubic regression penalty integrates. Like
-/// [`CR_MARGIN_DEGREE`], this is definitional rather than adjustable: the cr
-/// penalty is the exact integrated squared SECOND derivative of the
-/// interpolating cubic.
+/// The penalty of a natural cubic regression spline is the integral of its squared second
+/// derivative, by definition.
 pub(crate) const CR_MARGIN_PENALTY_ORDER: usize = 2;
 
 /// `knot_placement=`, or `None`: a tensor margin without one is a cubic regression
@@ -1715,24 +1667,18 @@ fn explicit_knot_placement(
     parse_choice(options, "knot_placement", &[("uniform", Uniform), ("quantile", Quantile)])
 }
 
-/// Build the non-periodic 1D B-spline knot spec for the `ps`/`bspline` and
-/// factor-smooth marginal paths, honoring (in priority order):
-///   1. `knots=[...]` explicit internal positions  → [`BSplineKnotSpec::Provided`]
-///   2. an adaptive formula default                → [`BSplineKnotSpec::Automatic`]`{ adaptive: true }`
-///   3. `knot_placement="quantile"`                 → [`BSplineKnotSpec::Automatic`]
-///   4. uniform generation                          → [`BSplineKnotSpec::Generate`]
+/// The knots of an open B-spline smooth, or of the curves of a factor smooth. The first of these
+/// that holds:
+/// 1. `knots=[...]`: those positions, [`BSplineKnotSpec::Provided`].
+/// 2. Nobody chose a count: [`BSplineKnotSpec::Automatic`] with `adaptive: true`, where `n_knots`
+///    is only the start of a search for the size.
+/// 3. `knot_placement="quantile"`: [`BSplineKnotSpec::Automatic`].
+/// 4. Evenly spaced: [`BSplineKnotSpec::Generate`].
 ///
-/// `data` is the covariate column (used to drive quantile placement);
-/// `data_range` is its observed range and `domain` the declared `domain=`
-/// interval, which when present replaces the data range as the span of the
-/// clamped boundary knots. `n_knots` is the resolved internal-knot count from
-/// [`parse_ps_internal_knots`] used for the automatic strategies. `adaptive`
-/// marks the formula default `s(x)`: nobody chose the count, so it is only the
-/// starting resolution that the standard formula workflow refines from the
-/// converged fit's own adequacy evidence. A declared `domain=` pins the knot
-/// span the adaptive spec cannot carry, so it keeps the count fixed. Undeclared
-/// placement follows the rows where the count is the data's too, and is uniform
-/// where the count or the span is given.
+/// `data` is the column and `data_range` its range. A `domain`, from `domain=`, takes the place of
+/// the range, and as the adaptive spec has no place for it, it fixes the count. Where no placement
+/// is given the knots follow the rows if the count comes from the data too, and are evenly spaced
+/// if the count or the span is given.
 fn resolve_nonperiodic_bspline_knotspec(
     options: &BTreeMap<String, String>,
     names: &str,
@@ -1845,12 +1791,9 @@ pub(crate) fn default_duchon_center_count(
         .max(univariate_floor.min(n))
 }
 
-/// The pilot center count of a default Duchon smooth the standard workflow
-/// grows: the rate-derived `starting_num_centers(n, d, polynomial_cols)`, the
-/// polynomial null space plus the penalized resolution rank of the minimal
-/// embedding order at `n` rows, under the same identifiability and #1867
-/// floors as [`default_duchon_center_count`] (`univariate_floor` is the pilot
-/// `s(x)`'s, [`pilot_univariate_spline_basis_dim`]).
+/// The centers at which a growing Duchon smooth starts:
+/// `starting_num_centers(n, d, polynomial_cols)`, with the lower limits of
+/// [`default_duchon_center_count`]. `univariate_floor` is [`pilot_univariate_spline_basis_dim`].
 pub(crate) fn pilot_duchon_center_count(
     n: usize,
     d: usize,
@@ -1889,14 +1832,8 @@ pub(crate) fn parse_penalty_order(
     option_usize(options, "penalty_order")
 }
 
-/// Reject a B-spline-family degree that cannot carry a roughness penalty.
-///
-/// Every B-spline smooth (1-D P-spline, cyclic, factor-smooth marginal,
-/// tensor margin) is penalized by the integrated squared `m`-th derivative of
-/// the fitted function with `m >= 1`. A degree-0 spline is piecewise
-/// constant, so every such derivative is zero almost everywhere and the
-/// smooth would be unpenalized; `degree=0` used to be accepted and then
-/// either collapse the penalty order to 0 or be silently raised to 1.
+/// Refuse a B-spline of degree 0. Every B-spline smooth is penalized by the square of a derivative,
+/// and those of a step function are 0 almost everywhere.
 pub(crate) fn validate_spline_degree(option: &str, degree: usize) -> Result<(), String> {
     if degree == 0 {
         return Err(format!(
@@ -1917,21 +1854,13 @@ pub(crate) enum DegreeReduction {
     DataSupport { requested: usize, unique: usize },
 }
 
-/// Resolve and validate the roughness-penalty order of a B-spline-family
-/// smooth against the degree of the basis actually built.
+/// The order `m` of the roughness penalty of a B-spline smooth of the degree that is built.
 ///
-/// The penalty is the integrated squared `m`-th derivative of the function
-/// (`bspline_derivative_penalty_factor`), which exists only for
-/// `1 <= m <= degree`: `m = 0` penalizes the function's size rather than its
-/// roughness, and the `m`-th derivative of a degree-`d` spline is identically
-/// zero for `m > d`. An explicit order outside that range is therefore a user
-/// error; it used to be clamped to the degree without a word, so
-/// `s(x, degree=1, penalty_order=2)` silently fit a first-derivative penalty.
-/// The default is [`DEFAULT_PENALTY_ORDER`] capped at the degree, so a linear
-/// spline gets the first-derivative penalty.
+/// The penalty is the integral of the squared `m`-th derivative, so `1 <= m <= degree`: with 0 it
+/// would charge the size of the function, and above the degree the derivative is 0. An order
+/// outside is an error. The default is [`DEFAULT_PENALTY_ORDER`], or the degree if that is less.
 ///
-/// `reduced` says why the built degree sits below the requested one, so the
-/// error can name what actually caused the conflict.
+/// `reduced` says why the degree is lower than the one asked for, so that the error can name it.
 pub(crate) fn resolve_spline_penalty_order(
     requested_order: Option<usize>,
     degree: usize,
@@ -2002,17 +1931,13 @@ fn parse_domain_interval(raw: &str, key: &str) -> Result<(f64, f64), String> {
     Ok((lower, upper))
 }
 
-/// Parse the `domain=` option of a B-spline smooth over `dim` coordinates.
+/// The `domain=` of a B-spline smooth of `dim` variables: the interval on which its basis is built,
+/// in place of the range of the data. The outer knots sit at its ends, so all samples from that
+/// interval have the same basis and penalty.
 ///
-/// `domain` fixes the interval the basis is built on instead of the observed
-/// data range: the clamped boundary knots of a B-spline (and the end
-/// value-knots of a cubic regression spline) sit at its bounds, so the basis,
-/// its roughness penalty and uniform interior knots are the same for every
-/// sample drawn from that interval. A one-dimensional smooth takes
-/// `domain=[lower, upper]`; a tensor smooth takes one interval per margin, with
-/// `none` for a margin that keeps its data range (`domain=[[0, 1], none]`).
-///
-/// It is not `bc=`, which sets the conditions at the two ends.
+/// A smooth of one variable takes `domain=[lower, upper]`, a tensor product one interval for each
+/// margin, or `none` to keep the range (`domain=[[0, 1], none]`). The conditions at the ends are
+/// `bc=`.
 fn parse_smooth_domain(
     options: &BTreeMap<String, String>,
     dim: usize,
@@ -2046,13 +1971,9 @@ fn parse_smooth_domain(
         .collect()
 }
 
-/// A declared `domain=` must contain the data the smooth is fitted on.
-///
-/// Fitting rows outside it would put observations where the basis is only
-/// its linear extrapolation and the penalty does not reach, so it is an error
-/// rather than a silent widening. Prediction outside the domain is allowed and
-/// extrapolates linearly, the same rule as predicting past the training range
-/// of a smooth without a domain.
+/// The data of a fit must lie within `domain=`: outside it the basis only goes on as a line, and
+/// the penalty doesn't reach. A prediction may go outside, along that line, as it may for any
+/// smooth.
 fn check_data_inside_domain(
     domain: (f64, f64),
     data_range: (f64, f64),
@@ -2080,10 +2001,9 @@ fn widen_cr_knots_to_domain(knots: &mut Array1<f64>, domain: Option<(f64, f64)>)
     }
 }
 
-/// Quantile-placed B-spline knots, at most one for each distinct value of `data` between its
-/// extremes. Without a domain the placement stays automatic (resolved from the data at basis
-/// construction); with one the interior knots are the data quantiles and the clamped boundary
-/// knots are the domain bounds.
+/// B-spline knots at quantiles, at most one for each distinct value of `data` between its extremes.
+/// With a domain the outer ones are at its ends. Without one they are placed when the basis is
+/// built.
 fn quantile_bspline_knotspec(
     names: &str,
     data: ArrayView1<'_, f64>,

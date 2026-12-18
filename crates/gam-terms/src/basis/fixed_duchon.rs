@@ -134,7 +134,7 @@ impl FixedDuchonBasis {
                 if let Some(length) = axes.circle() {
                     kernel /= length.powi(2 * self.order as i32 - 1);
                 }
-                symmetrize_penalty(&fast_ab(&fast_atb(&self.z, &kernel), &self.z))
+                symmetrize(&fast_ab(&fast_atb(&self.z, &kernel), &self.z))
             }
             Kernel::Radial(kernel) => kernel.bending_penalty(&self.z)?,
         };
@@ -277,7 +277,11 @@ impl FixedDuchonBasis {
 }
 
 /// The derivative of `Π point[a]^exponents[a]` in `axes`.
-fn monomial_partial(exponents: &[usize], point: ArrayView1<'_, f64>, axes: &[usize]) -> f64 {
+pub(super) fn monomial_partial(
+    exponents: &[usize],
+    point: ArrayView1<'_, f64>,
+    axes: &[usize],
+) -> f64 {
     exponents
         .iter()
         .zip(point)

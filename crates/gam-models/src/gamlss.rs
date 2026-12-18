@@ -11,10 +11,9 @@
 //!
 //! - `errors`    — `GamlssError`, module-wide numeric constants and the low-level
 //!                   row-map / design-resolution helpers every family builds on.
-//! - `builders`  — block/penalty construction, term specs, fit-result types,
-//!                   the `LocationScaleFamilyBuilder` strategy + its four builders,
-//!                   and the public `fit_*` entry points (construction &
-//!                   orchestration).
+//! - `builders`  — term specs, fit-result types, the blocks and the fit of every
+//!                   location-scale model, what each likelihood adds to them
+//!                   (`LocationScaleLikelihood`), and the `fit_*` entry points.
 //! - `channel_rows`, `likelihood_rows`, `design_motion` — every derivative of a
 //!                   family's joint criterion from its likelihood row: the chain
 //!                   rule, the joint Hessian with its hooks, and the ψ terms.
@@ -29,7 +28,7 @@
 
 use gam_terms::basis::BasisOptions;
 
-use crate::custom_family::{AdditiveBlockJacobian, BlockWorkingSet, BlockwiseFitOptions, ConstraintSet, CustomFamily, CustomFamilyBlockPsiDerivative, CustomFamilyJointDesignChannel, CustomFamilyJointDesignPairContribution, CustomFamilyJointPsiOperator, ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, FamilyEvaluation, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix, PsiDesignMap, evaluate_custom_family_joint_hyper, evaluate_custom_family_joint_hyper_owned, fit_custom_family, fit_custom_family_fixed_log_lambdas_from_owned_mode, resolve_custom_family_x_psi_map, resolve_custom_family_x_psi_psi_map};
+use crate::custom_family::{AdditiveBlockJacobian, BlockWorkingSet, BlockwiseFitOptions, ConstraintSet, CustomFamily, CustomFamilyBlockPsiDerivative, CustomFamilyError, CustomFamilyJointDesignChannel, CustomFamilyJointDesignPairContribution, CustomFamilyJointPsiOperator, ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, FamilyEvaluation, ParameterBlockSpec, ParameterBlockState, PsiDesignMap, evaluate_custom_family_joint_hyper, evaluate_custom_family_joint_hyper_owned, fit_custom_family, fit_custom_family_fixed_log_lambdas_from_owned_mode, resolve_custom_family_x_psi_map, resolve_custom_family_x_psi_psi_map};
 use gam_problem::{ExactNewtonJointPsiSecondOrderTerms, ExactNewtonJointPsiWorkspace};
 
 use crate::model_types::UnifiedFitResult;
@@ -69,7 +68,7 @@ use gam_solve::mixture_link::inverse_link_jet_for_inverse_link;
 use crate::probability::{normal_logcdf, normal_logsf, standard_normal_quantile};
 
 use crate::fit_orchestration::drivers::{
-    ExactJointEvaluation, ExactJointHyperSetup, SpatialFitProvenance,
+    ExactJointEvaluation, SpatialFitProvenance,
     freeze_term_collection_from_design, optimize_spatial_length_scale_exact_joint_typed,
     spatial_dims_per_term, spatial_length_scale_term_indices,
 };
@@ -107,8 +106,8 @@ use wiggle_basis::MonotoneWiggleFamily;
 
 mod dispersion_family;
 pub use dispersion_family::{
-    DispersionAloRowGeometry, DispersionFamilyKind, DispersionGlmLocationScaleTermSpec,
-    FAMILY_BETA_LOCATION_SCALE, FAMILY_GAMMA_LOCATION_SCALE, FAMILY_NEGBIN_LOCATION_SCALE,
+    DispersionAloRowGeometry, DispersionFamilyKind, FAMILY_BETA_LOCATION_SCALE,
+    FAMILY_GAMMA_LOCATION_SCALE, FAMILY_NEGBIN_LOCATION_SCALE,
     FAMILY_TWEEDIE_LOCATION_SCALE, dispersion_alo_row_geometry,
     fit_dispersion_glm_location_scale_terms,
 };
@@ -120,9 +119,8 @@ use binomial_q_derivs::{
 
 mod validation;
 use validation::{
-    validate_binomial_location_scale_termspec, validate_binomial_location_scalewiggle_termspec,
-    validate_binomial_response, validate_gaussian_location_scale_termspec,
-    validate_gaussian_location_scalewiggle_termspec, validate_term_weights,
+    validate_binomial_location_scale_terms, validate_binomial_response,
+    validate_location_scale_terms, validate_selected_wiggle, validate_term_weights,
 };
 
 pub(crate) mod channel_rows;

@@ -36,12 +36,6 @@ pub(super) fn seed_uncarried_blocks(hints: &mut ThetaHints, start: [Array1<f64>;
     seeded
 }
 
-/// Which exact outer derivatives a member serves at the seed.
-struct OuterDerivatives {
-    gradient: bool,
-    hessian: bool,
-}
-
 /// What an evaluation of the search leaves for the fit.
 enum SolvedModes {
     Best(Box<CustomFamilyJointHyperModeSelection>),
@@ -177,13 +171,12 @@ impl<'a> SurvivalFitSearch<'a> {
         Ok(())
     }
 
-    fn outer_derivatives(
+    /// Whether the member has an exact outer Hessian.
+    fn outer_hessian_available(
         &self,
         family: &SurvivalMarginalSlopeFamily,
-        blocks: &[ParameterBlockSpec],
-    ) -> Result<OuterDerivatives, FitFailure> {
+    ) -> Result<bool, FitFailure> {
         let setup = &self.problem.setup;
-        let (gradient, hessian) = custom_family_outer_derivatives(family, blocks, self.options);
         // The armed completion's explicit σ derivative needs the σ-mixed third
         // information derivative, which has no closed form here. Whether the member
         // arms is known only after the unarmed search, so either member refuses the
@@ -204,10 +197,8 @@ impl<'a> SurvivalFitSearch<'a> {
                 setup.log_kappa_dim(),
                 family.joint_jeffreys_term_required(),
             );
-        Ok(OuterDerivatives {
-            gradient: matches!(gradient, gam_problem::Derivative::Analytic),
-            hessian: hessian.is_analytic() && psi_curvature_served,
-        })
+        Ok(psi_curvature_served
+            && custom_family_outer_hessian_absence(family, self.options).is_none())
     }
 
     fn solve_member(
@@ -260,16 +251,13 @@ impl<'a> SurvivalFitSearch<'a> {
                 TotalRise::new(events, columns, &seed_blocks[..3], start, walk_signals.clone())
             })
             .transpose()?;
-        let derivatives = self.outer_derivatives(&seed_family, &seed_blocks)?;
+        let outer_hessian_available = self.outer_hessian_available(&seed_family)?;
         log::debug!(
-            "[survival-marginal-slope/outer] solve start armed={armed} rho_dim={} log_kappa_dim={} aux_dim={} exact gradient={} hessian={}",
+            "[survival-marginal-slope/outer] solve start armed={armed} rho_dim={} log_kappa_dim={} aux_dim={} outer Hessian={outer_hessian_available}",
             setup.rho_dim(),
             setup.log_kappa_dim(),
             setup.auxiliary_dim(),
-            derivatives.gradient,
-            derivatives.hessian,
         );
-        let outer_policy = seed_family.outer_derivative_policy(&seed_blocks, self.options);
         let mode_branch = RefCell::new(ExactCoefficientModeBranch::new(walk_signals.clone()));
         let last_layout =
             RefCell::new(None::<(Array1<f64>, crate::custom_family::SharedCustomFamilyHyperLayout)>);
@@ -282,10 +270,8 @@ impl<'a> SurvivalFitSearch<'a> {
             ],
             self.kappa_options,
             setup,
-            derivatives.gradient,
-            derivatives.hessian,
+            outer_hessian_available,
             Some(walk_signals.clone()),
-            outer_policy,
             |theta, _: &[TermCollectionSpec], designs: &[TermCollectionDesign], provenance| {
                 let (mut blocks, family) = self
                     .blocks_and_family(theta, [&designs[0], &designs[1]], armed)
@@ -332,19 +318,13 @@ impl<'a> SurvivalFitSearch<'a> {
             |theta,
              specs: &[TermCollectionSpec],
              designs: &[TermCollectionDesign],
-             requested_mode,
+             mode,
              owned_value_mode| {
                 use gam_problem::EvalMode;
                 let started = std::time::Instant::now();
                 let rho = theta.slice(s![..setup.rho_dim()]).to_owned();
                 let (mut blocks, family) = self.blocks_and_family(theta, [&designs[0], &designs[1]], armed)?;
                 family.retreat_seed_into_follow_up_domain(&mut blocks)?;
-                let mode = match requested_mode {
-                    EvalMode::ValueGradientHessian if !derivatives.hessian => {
-                        EvalMode::ValueAndGradient
-                    }
-                    other => other,
-                };
                 let same_point = |last: &Array1<f64>| {
                     last.iter().map(|v| v.to_bits()).eq(theta.iter().map(|v| v.to_bits()))
                 };
@@ -385,7 +365,7 @@ impl<'a> SurvivalFitSearch<'a> {
                     let infeasible = matches!(mode, EvalMode::ValueGradientHessian)
                         && average.hessian.is_none();
                     log::debug!(
-                        "[survival-marginal-slope/outer-eval] average over {} places objective={:.6e} mode={requested_mode:?} infeasible={infeasible} elapsed={:.3}s",
+                        "[survival-marginal-slope/outer-eval] average over {} places objective={:.6e} mode={mode:?} infeasible={infeasible} elapsed={:.3}s",
                         average.modes.len(),
                         average.objective,
                         started.elapsed().as_secs_f64(),
@@ -426,7 +406,7 @@ impl<'a> SurvivalFitSearch<'a> {
                 .map_err(refuse)?;
                 self.refusal_evidence.replace(None);
                 mode_branch.borrow_mut().record_value(
-                    requested_mode,
+                    mode,
                     theta,
                     selection.result.warm_start.clone(),
                     selection.result.inner_converged,
@@ -442,7 +422,7 @@ impl<'a> SurvivalFitSearch<'a> {
                 let infeasible = matches!(mode, EvalMode::ValueGradientHessian)
                     && selection.result.outer_hessian.is_none();
                 log::debug!(
-                    "[survival-marginal-slope/outer-eval] objective={:.6e} mode={requested_mode:?} infeasible={infeasible} elapsed={:.3}s",
+                    "[survival-marginal-slope/outer-eval] objective={:.6e} mode={mode:?} infeasible={infeasible} elapsed={:.3}s",
                     selection.result.objective,
                     started.elapsed().as_secs_f64(),
                 );

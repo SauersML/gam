@@ -115,6 +115,35 @@ fn draws_of_a_bounded_coefficient_follow_its_posterior() {
     }
 }
 
+/// The data pull one slope below zero and the other one has an interval. Each draw respects both,
+/// and the reported slopes are the means of the draws, the second one's in its logit.
+#[test]
+fn draws_respect_a_bound_beside_a_bounded_coefficient() {
+    let formula = "y ~ nonnegative(x) + bounded(z, min=0, max=1)";
+    for family in ["gaussian", "binomial"] {
+        let mut rng = TestRng::new(1510);
+        let [x, z] = [(); 2].map(|()| (0..300).map(|_| 2.0 * rng.unit() - 1.0).collect::<Vec<_>>());
+        let at = x.iter().zip(&z).map(|(x, z)| 0.8 * z - x);
+        let y: Vec<f64> = match family {
+            "gaussian" => at.map(|mean| mean + 0.3 * rng.normal()).collect(),
+            _ => at.map(|mean| f64::from(rng.unit() < logistic(mean))).collect(),
+        };
+        let data = dataset(&[("x", &x), ("z", &z), ("y", &y)]);
+        let model = saved(formula, &data, &config(family));
+        let fit = model.unified().expect("a saved fit");
+        let draws = draws(&model, &data, data.values.view());
+        let [held, inside] = [1, 2].map(|column| draws.column(column).to_owned());
+        assert!(held.iter().all(|&d| d >= -1e-8), "{family}: a draw is below the bound");
+        let ratio = held.mean().expect("draws") / fit.beta[1];
+        assert!((ratio - 1.0).abs() < 0.25, "{family}: the mean is {ratio} of the coefficient");
+        assert!(inside.iter().all(|&d| 0.0 < d && d < 1.0), "{family}: a draw left its interval");
+        let logits = inside.mapv(|p| (p / (1.0 - p)).ln());
+        let centre = (fit.beta[2] / (1.0 - fit.beta[2])).ln();
+        let off = (logits.mean().expect("draws") - centre) / logits.std(1.0);
+        assert!(off.abs() < 0.2, "{family}: the mean is off by {off} of the spread");
+    }
+}
+
 /// The data go up and down, so every shape binds. A sampler that ignored the constraints
 /// gave falling curves in 30% of the draws of a rising smooth (#1509).
 #[test]

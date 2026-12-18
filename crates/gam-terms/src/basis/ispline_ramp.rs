@@ -1,44 +1,29 @@
-//! The monotone I-spline **ramp** basis: one function on all of `ℝ`, for any
-//! knot vector, with every derivative order read off that same function.
+//! I-splines on the whole line, for any knots, as a monotone warp needs them.
 //!
-//! This is the evaluator a monotone *warp* needs. `create_ispline_dense` and
-//! [`create_ispline_derivative_dense`] answer the same question on the interval
-//! where the degree-`bs` B-splines are a partition of unity, and impose `0` /
-//! `1` outside it by convention. On a CLAMPED knot vector that convention is
-//! exactly right and this module reproduces them bit for bit (pinned below).
-//! On any other knot vector it is not: a ramp whose support runs past the
-//! partition-of-unity interval gets truncated mid-rise, and the truncation is a
-//! step.
+//! `create_ispline_dense` and [`create_ispline_derivative_dense`] hold on the interval where the
+//! B-splines sum to 1, and set 0 and 1 outside of it. On clamped knots that is the same function,
+//! bit for bit. On others it cuts a ramp off while it rises, which is a step.
 //!
-//! Why that distinction is worth a module (gam#2695): a clamped boundary knot
-//! has multiplicity `bs + 1`, so the ramp is `C^{-1}` there — `I'_c` steps from
-//! `0` outside to its interior one-sided value inside, and `I''_c` steps by
-//! `2, 6, 12, 20` at public degree `2, 3, 4, 5`. A warp composed onto a
-//! β-dependent index is differentiated three times by the inner objective (the
-//! Firth value `Φ = ½Σ g(λ(Z_JᵀHZ_J))` reads `H`, which reads `w‴`), so a step
-//! at any order `≤ 3` is a step in the OBJECTIVE. The cure is a knot vector
-//! whose ends are SIMPLE — and a simple-ended vector is exactly the case the
-//! partition-of-unity convention cannot evaluate. This evaluator is what makes
-//! such a vector representable.
+//! A warp of an index that depends on `β` needs knots that are not clamped (gam#2695). The fit
+//! takes three derivatives of it: the Firth term `Φ = ½Σ g(λ(Z_JᵀHZ_J))` reads `H`, which reads
+//! `w‴`. At a clamped end, a knot with multiplicity `bs + 1`, `I'` steps from 0 to its value
+//! inside, and `I''` by 2, 6, 12 and 20 at the degrees 2 to 5. A step in any of the three is one in
+//! the objective. With simple knots at the ends there is none.
 
 use super::*;
 
-/// The number of knots added at each end so that every ramp's support lies
-/// strictly inside the padded partition-of-unity interval.
+/// The number of knots added at each end so that the B-splines sum to 1 wherever a ramp rises.
 ///
-/// Ramp `c` is supported on `[t_{c+1}, t_{c+1+bs}]`, whose right end is at most
-/// `t_{len-2}`; the partition of unity of the degree-`bs` B-splines on a padded
-/// vector holds on `[τ_bs, τ_{len_pad-bs-1}]`. Padding by `bs + 1` on each side
-/// puts every support inside that, with one span to spare, and is the smallest
-/// padding that does. Nothing is chosen: it is read off the support.
+/// Ramp `c` rises on `[t_{c+1}, t_{c+1+bs}]`, which ends at `t_{len-2}` at the latest, and the
+/// B-splines of degree `bs` on the longer knots `τ` sum to 1 on `[τ_bs, τ_{len_pad-bs-1}]`.
+/// `bs + 1` is the smallest number that does it with a span to spare.
 #[inline]
 fn ramp_padding(bs_degree: usize) -> usize {
     bs_degree + 1
 }
 
-/// Extend `knot_vector` by [`ramp_padding`] knots at each end, continuing the
-/// first and last POSITIVE span so the padded vector stays strictly usable even
-/// when the original one is clamped (where the boundary span is zero-width).
+/// `knot_vector` with `pad` more knots at each end, at the distance of the first and the last two
+/// knots that differ. At a clamped end the outermost ones don't.
 fn pad_knots(knot_vector: ArrayView1<'_, f64>, pad: usize) -> Result<Array1<f64>, BasisError> {
     let len = knot_vector.len();
     if len < 2 {
@@ -69,23 +54,20 @@ fn pad_knots(knot_vector: ArrayView1<'_, f64>, pad: usize) -> Result<Array1<f64>
     Ok(Array1::from(padded))
 }
 
-/// The I-spline ramp basis and its `derivative_order`-th derivative.
+/// The I-splines on the whole line, or their `derivative_order`-th derivative.
 ///
 /// Column `c` is
 ///
 /// ```text
-///     I_c(x) = ∫_{t_{c+1}}^{x} M_{c+1}(u) du
+/// I_c(x) = ∫_{t_{c+1}}^{x} M_{c+1}(u) du
 /// ```
 ///
-/// the integral of the normalised M-spline of degree `ispline_degree` supported
-/// on `[t_{c+1}, t_{c+1+bs}]` with `bs = ispline_degree + 1`. So every column is
-/// exactly `0` before its support, exactly `1` after it, non-decreasing
-/// throughout, and as smooth as the underlying spline: `C^{bs-1-m}` at a knot of
-/// multiplicity `m`.
+/// for the M-spline of degree `ispline_degree` on `[t_{c+1}, t_{c+1+bs}]`,
+/// `bs = ispline_degree + 1`. It is exactly 0 before that interval and exactly 1 after it, never
+/// falls, and has `bs − 1 − m` continuous derivatives at a knot of multiplicity `m`.
 ///
-/// The column count matches `create_ispline_dense` exactly
-/// (`knots.len() − bs − 2`), and on a clamped knot vector every entry matches it
-/// too — see `the_ramp_reproduces_the_clamped_convention` below.
+/// There are `knots.len() − bs − 2` columns, as in `create_ispline_dense`, and on clamped knots all
+/// values are the same (`the_ramp_reproduces_the_clamped_convention`).
 pub fn ispline_ramp_basis_dense(
     data: ArrayView1<'_, f64>,
     knot_vector: ArrayView1<'_, f64>,
@@ -109,22 +91,11 @@ pub fn ispline_ramp_basis_dense(
     let padded = pad_knots(knot_vector, pad)?;
     let rows = BsplineRows::new(padded.view(), bs_degree, derivative_order)?;
 
-    // The documented endpoint convention, kept (gam#2695).
-    //
-    // `create_ispline_derivative_dense` returns the INTERIOR one-sided slope at
-    // the top of a clamped knot vector, and says why: "`right` is routinely the
-    // largest observed value (knot vectors are built from the data range), and
-    // the transformation-normal shape derivative `h'(y)` must stay positive
-    // there." The padded evaluation below reads the RIGHT-hand limit at that
-    // point instead, which on a clamped vector is `0` — the padding turns the
-    // repeated boundary knot into an interior knot of multiplicity `bs + 1`,
-    // where the ramp's derivative is genuinely two-valued.
-    //
-    // So rows sitting exactly on a REPEATED top knot are read from the original
-    // vector, where the B-spline rows take that same one-sided limit. A
-    // simple-ended (warp) vector has no repeated top knot and never takes this
-    // path: its ramp has settled there, and `0` is the correct value, not a
-    // truncation.
+    // At a repeated last knot the derivative has two values. `create_ispline_derivative_dense`
+    // takes the one from the inside: that knot is often the largest observation, where the slope of
+    // a transformation has to be positive. The longer knots would give the one from the outside, 0.
+    // So a row at such a knot is read from the knots as they were given (gam#2695). At a simple
+    // last knot the ramp has ended, and 0 is right.
     let top = knot_vector[knot_vector.len() - 1];
     let top_is_repeated = knot_vector.len() >= 2 && knot_vector[knot_vector.len() - 2] == top;
     let at_top = if top_is_repeated && derivative_order >= 1 {
@@ -143,10 +114,8 @@ pub fn ispline_ramp_basis_dense(
     } else {
         None
     };
-    // Ramp `c` is `Σ_{l ≥ c+1+pad} B_l` on the padded vector: that sum is
-    // `∫ M_{c+1}` wherever the padded partition of unity holds, which by
-    // construction of `pad` is everywhere inside every ramp's support. A sum
-    // over the whole row, or over more, is the partition of unity itself.
+    // Ramp `c` is `Σ_{l ≥ c+1+pad} B_l` on the longer knots, wherever these sum to 1. A sum over
+    // the whole row, or more, is 1 itself.
     let settled = if derivative_order == 0 { 1.0 } else { 0.0 };
     Ok(matrix_by_rows(data, num_ramps, |entries, points| {
         let mut local = vec![0.0_f64; rows.support()];
@@ -174,17 +143,12 @@ pub fn ispline_ramp_basis_dense(
     }))
 }
 
-/// A knot vector for a monotone WARP: `num_internal_knots + 1` uniform spans
-/// across `[low, high]`, continued by `degree` further spans at the same width
-/// on each side, all knots SIMPLE.
+/// Knots for a monotone warp: `num_internal_knots + 1` equal spans on `[low, high]`, and `degree`
+/// more of the same width on each side.
 ///
-/// The continuation is not padding for numerical comfort — it is what makes the
-/// basis a warp. Ramp `c` is `C^{degree-1}` at both ends of its support only if
-/// the knot there is simple; a clamped vector gives the two outer ramps a
-/// multiplicity-`degree+1` end, which is a step in `I'` (gam#2695). Continuing
-/// the same uniform grid outward is the smallest change that makes every end
-/// simple while leaving the user's `[low, high]` and knot count alone, and the
-/// column count is unchanged: `num_internal_knots + degree` either way.
+/// So every knot is simple, and each ramp has `degree − 1` continuous derivatives at both of its
+/// ends. On clamped knots the two outer ones have a step in `I'` (gam#2695). The number of columns
+/// is the same, `num_internal_knots + degree`.
 pub fn monotone_warp_knots(
     low: f64,
     high: f64,
@@ -215,13 +179,10 @@ pub fn monotone_warp_knots(
     Ok(Array1::from(knots))
 }
 
-/// [`monotone_warp_knots`] over [`seed_knot_range`], the same seed domain
-/// [`initializewiggle_knots_from_seed`] uses.
+/// [`monotone_warp_knots`] on the range of `seed` ([`seed_knot_range`]).
 ///
-/// This is the warp-block entry point; the clamped
-/// [`initializewiggle_knots_from_seed`] stays for consumers whose basis is
-/// evaluated on FIXED data (a response transform, say), where a boundary knot's
-/// multiplicity is invisible because the evaluation point never moves.
+/// [`initializewiggle_knots_from_seed`] gives clamped knots on the same range, for a basis at fixed
+/// points, which never cross a knot.
 pub fn monotone_warp_knots_from_seed(
     seed: ArrayView1<'_, f64>,
     degree: usize,

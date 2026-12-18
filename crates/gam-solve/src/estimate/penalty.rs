@@ -837,84 +837,58 @@ mod factorized_standard_errors_2960_tests {
 }
 
 #[cfg(test)]
-mod weighted_gram_backtransform_tests {
+mod change_of_basis_tests {
     use super::*;
-    use ndarray::{Array1, Array2};
+    use ndarray::Array2;
 
-    /// Build the conditioned (internal-basis) design `X_int` from an
-    /// original-basis design `X_orig` by applying the same per-column
-    /// centering/scaling that `ParametricColumnConditioning` derived from
-    /// `X_orig`. `X_int = X_orig · M` (so `η = X_orig·β_orig = X_int·β_int`).
-    fn condition_design(cond: &ParametricColumnConditioning, x_orig: &Array2<f64>) -> Array2<f64> {
-        let mut x_int = x_orig.clone();
-        let intercept = cond.intercept_idx.map(|idx| x_orig.column(idx).to_owned());
+    /// `X_int = X·M`: every conditioned column centred on the first one and scaled.
+    fn conditioned(cond: &ParametricColumnConditioning, x: &Array2<f64>) -> Array2<f64> {
+        let mut internal = x.clone();
         for &(j, mean, scale) in &cond.columns {
-            let mut col = x_int.column_mut(j);
-            if mean != 0.0
-                && let Some(ic) = intercept.as_ref()
-            {
-                col -= &(ic * mean);
-            }
-            if scale != 1.0 {
-                col.mapv_inplace(|v| v / scale);
-            }
+            let column = (&x.column(j) - &(&x.column(0) * mean)) / scale;
+            internal.column_mut(j).assign(&column);
         }
-        x_int
+        internal
     }
 
-    fn weighted_gram(x: &Array2<f64>, w: &Array1<f64>) -> Array2<f64> {
-        // XᵀWX with W = diag(w).
-        let xw = x * &w.view().insert_axis(ndarray::Axis(1));
-        x.t().dot(&xw)
-    }
-
-    /// The crux of issue #1622: the weighted Gram `X'WX` is a genuine congruence
-    /// object under column-conditioning, transforming by the SAME map as the
-    /// penalized Hessian. Back-transforming the internal-basis Gram with
-    /// `backtransform_penalized_hessian` (`M⁻ᵀ·(·)·M⁻¹`) must reproduce the
-    /// original-basis Gram `X_origᵀ W X_orig` exactly — which is what lets
-    /// `debiased_functional` recover `S(λ)·β` and the WPS correction recover
-    /// `tr(X'WX·Σ_ρ)` for models carrying a parametric term. Before the fix the
-    /// Gram was nulled here, so this identity could never be exercised.
+    /// Covariances, Hessians and influence matrices of a model with a parametric column are
+    /// published through these four maps (#1622, #2672). Each is tested by what it means for
+    /// `X_int = X·M`, with a matrix `B` of no structure.
     #[test]
-    fn backtransformed_internal_gram_equals_original_basis_gram() {
-        // p = 3: intercept (col 0) + two non-constant parametric covariates that
-        // both get centered AND scaled (distinct means / spreads).
-        let n = 40usize;
-        let mut x_orig = Array2::<f64>::ones((n, 3));
-        for i in 0..n {
+    fn each_map_leads_back_to_the_columns_of_the_model() {
+        let x = Array2::from_shape_fn((40, 3), |(i, j)| {
             let t = i as f64;
-            x_orig[[i, 1]] = 3.0 + 0.5 * t; // mean ≈ 12.75, nonzero spread
-            x_orig[[i, 2]] = -7.0 + (t * 0.31).sin() * 4.0;
-        }
-        // Heteroscedastic positive weights so the test is not secretly W = I.
-        let w = Array1::from_shape_fn(n, |i| 0.25 + (i as f64 * 0.137).cos().abs());
-
-        let design = DesignMatrix::from(x_orig.clone());
+            [1.0, 3.0 + 0.5 * t, (0.31 * t).sin() * 4.0 - 7.0][j]
+        });
+        let design = DesignMatrix::from(x.clone());
         let cond = ParametricColumnConditioning::from_column_indices(&design, &[0, 1, 2]);
-        assert!(
-            cond.is_active(),
-            "parametric columns must trigger conditioning"
-        );
-        assert_eq!(cond.intercept_idx, Some(0));
-        assert_eq!(cond.columns.len(), 2, "cols 1 and 2 are conditioned");
-
-        let x_int = condition_design(&cond, &x_orig);
-        let gram_int = weighted_gram(&x_int, &w);
-        let gram_orig_expected = weighted_gram(&x_orig, &w);
-
-        let gram_orig_actual = cond.backtransform_penalized_hessian(&gram_int);
-
-        let max_err = gram_orig_actual
-            .iter()
-            .zip(gram_orig_expected.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f64, f64::max);
-        assert!(
-            max_err < 1e-9,
-            "back-transformed internal Gram must equal X_origᵀWX_orig; max |Δ| = {max_err:e}\n\
-             actual=\n{gram_orig_actual:?}\nexpected=\n{gram_orig_expected:?}"
-        );
+        assert_eq!((cond.intercept_idx, cond.columns.len()), (Some(0), 2));
+        let internal = conditioned(&cond, &x);
+        let b = Array2::from_shape_fn((3, 3), |(i, j)| (1.0 + i as f64 + 3.0 * j as f64).sin());
+        let weighted_gram = |x: &Array2<f64>| {
+            let weighted = Array2::from_shape_fn(x.dim(), |(i, j)| {
+                x[[i, j]] * (0.25 + (0.137 * i as f64).cos().abs())
+            });
+            x.t().dot(&weighted)
+        };
+        let largest = |m: &Array2<f64>| m.iter().fold(0.0_f64, |top, v| top.max(v.abs()));
+        for (what, found, exact) in [
+            ("X·(M·B)", x.dot(&cond.left_multiply_by_m(&b)), internal.dot(&b)),
+            ("X_int·M⁻¹", cond.right_multiply_by_m_inv(&internal), x.clone()),
+            (
+                "(B·Mᵀ)·Xᵀ",
+                cond.right_multiply_by_m_transpose(&b).dot(&x.t()),
+                b.dot(&internal.t()),
+            ),
+            (
+                "M⁻ᵀ·(X_intᵀWX_int)·M⁻¹",
+                cond.backtransform_penalized_hessian(&weighted_gram(&internal)),
+                weighted_gram(&x),
+            ),
+        ] {
+            let gap = largest(&(&found - &exact));
+            assert!(gap <= 1e-11 * largest(&exact), "{what} is off by {gap:e}");
+        }
     }
 
     /// The limits of the search for a ridge's strength are the ratio of its column's sum of squares
@@ -935,225 +909,10 @@ mod weighted_gram_backtransform_tests {
             let PenaltySpec::Block { local, .. } = &specs[0] else {
                 panic!("a block stays a block")
             };
-            let scaled = condition_design(&cond, &x);
+            let scaled = conditioned(&cond, &x);
             assert_eq!(squares(&scaled) / local[[0, 0]], squares(&x) / ridge[[0, 0]], "unit {unit}");
             let size = local[[0, 0]].sqrt();
             assert!((0.7..1.5).contains(&size), "unit {unit}: the size is {size} after scaling");
         }
-    }
-
-    /// Dense inverse of a small square matrix by Gauss–Jordan with partial
-    /// pivoting. Test-local so the identity below is checked against ordinary
-    /// arithmetic rather than against the same factorization the production path
-    /// uses.
-    fn dense_inverse(a: &Array2<f64>) -> Array2<f64> {
-        let n = a.nrows();
-        let mut aug = Array2::<f64>::zeros((n, 2 * n));
-        for i in 0..n {
-            for j in 0..n {
-                aug[[i, j]] = a[[i, j]];
-            }
-            aug[[i, n + i]] = 1.0;
-        }
-        for col in 0..n {
-            let mut pivot = col;
-            for row in (col + 1)..n {
-                if aug[[row, col]].abs() > aug[[pivot, col]].abs() {
-                    pivot = row;
-                }
-            }
-            assert!(aug[[pivot, col]].abs() > 1e-12, "singular matrix in test");
-            if pivot != col {
-                for j in 0..(2 * n) {
-                    let tmp = aug[[col, j]];
-                    aug[[col, j]] = aug[[pivot, j]];
-                    aug[[pivot, j]] = tmp;
-                }
-            }
-            let d = aug[[col, col]];
-            for j in 0..(2 * n) {
-                aug[[col, j]] /= d;
-            }
-            for row in 0..n {
-                if row == col {
-                    continue;
-                }
-                let f = aug[[row, col]];
-                if f == 0.0 {
-                    continue;
-                }
-                for j in 0..(2 * n) {
-                    aug[[row, j]] -= f * aug[[col, j]];
-                }
-            }
-        }
-        let mut inv = Array2::<f64>::zeros((n, n));
-        for i in 0..n {
-            for j in 0..n {
-                inv[[i, j]] = aug[[i, n + j]];
-            }
-        }
-        inv
-    }
-
-    /// #2672: the coefficient influence `F = H⁻¹·X'WX` transforms by SIMILARITY
-    /// under column-conditioning, `F_orig = M·F_int·M⁻¹`, and that map is exactly
-    /// [`ParametricColumnConditioning::left_multiply_by_m`] composed with
-    /// [`ParametricColumnConditioning::right_multiply_by_m_inv`].
-    ///
-    /// This site used to drop `F` on the stated ground that "we do not carry the
-    /// similarity primitive here". Both halves of it are defined on this very
-    /// type, and the drop silently disabled Wood's `edf1` reference — the entire
-    /// #1766 smooth-term LR calibration — for every model carrying a conditioned
-    /// parametric column. The identity is checked against a directly-assembled
-    /// original-basis `F`, not against the production solve.
-    #[test]
-    fn backtransformed_influence_equals_original_basis_influence_2672() {
-        let n = 32usize;
-        let p = 3usize;
-        let mut x_orig = Array2::<f64>::ones((n, p));
-        for i in 0..n {
-            let t = i as f64;
-            x_orig[[i, 1]] = 4.0 + 0.9 * t;
-            x_orig[[i, 2]] = -2.5 + (t * 0.27).sin() * 3.0;
-        }
-        let w = Array1::from_shape_fn(n, |i| 0.4 + (i as f64 * 0.11).cos().abs());
-
-        let design = DesignMatrix::from(x_orig.clone());
-        let cond = ParametricColumnConditioning::from_column_indices(&design, &[0, 1, 2]);
-        assert!(cond.is_active(), "conditioning must be active");
-
-        // `M` and `M⁻¹` materialized from the two primitives themselves, so the
-        // composition below is checked rather than assumed to be inverse.
-        let eye = Array2::<f64>::eye(p);
-        let m = cond.left_multiply_by_m(&eye);
-        let m_inv = cond.right_multiply_by_m_inv(&eye);
-        let round_trip = m.dot(&m_inv);
-        let round_trip_err = round_trip
-            .iter()
-            .zip(eye.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f64, f64::max);
-        assert!(
-            round_trip_err < 1e-12,
-            "left_multiply_by_m and right_multiply_by_m_inv must be mutually \
-             inverse; max |M·M⁻¹ − I| = {round_trip_err:e}"
-        );
-
-        let x_int = condition_design(&cond, &x_orig);
-        let gram_int = weighted_gram(&x_int, &w);
-        let gram_orig = weighted_gram(&x_orig, &w);
-
-        // A non-trivial symmetric PSD penalty in the ORIGINAL basis, pushed into
-        // the internal basis by the congruence `S_int = Mᵀ·S_orig·M` that the
-        // design change induces.
-        let mut s_orig = Array2::<f64>::zeros((p, p));
-        s_orig[[1, 1]] = 2.0;
-        s_orig[[2, 2]] = 5.0;
-        s_orig[[1, 2]] = -0.75;
-        s_orig[[2, 1]] = -0.75;
-        let s_int = m.t().dot(&s_orig).dot(&m);
-
-        let h_orig = &gram_orig + &s_orig;
-        let h_int = &gram_int + &s_int;
-        let f_orig_expected = dense_inverse(&h_orig).dot(&gram_orig);
-        let f_int = dense_inverse(&h_int).dot(&gram_int);
-
-        let f_orig_actual = cond.left_multiply_by_m(&cond.right_multiply_by_m_inv(&f_int));
-
-        let scale = f_orig_expected
-            .iter()
-            .copied()
-            .map(f64::abs)
-            .fold(0.0_f64, f64::max)
-            .max(1.0);
-        let max_err = f_orig_actual
-            .iter()
-            .zip(f_orig_expected.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f64, f64::max);
-        assert!(
-            max_err < 1e-9 * scale,
-            "M·F_int·M⁻¹ must equal H_orig⁻¹·(X'WX)_orig; max |Δ| = {max_err:e} \
-             (scale {scale:e})\nactual=\n{f_orig_actual:?}\nexpected=\n{f_orig_expected:?}"
-        );
-
-        // The EDF channel every downstream consumer reads: tr(F) is a similarity
-        // invariant, so the back-transform cannot move it. This is also the
-        // property that makes the restored `F` agree with `edf_total`.
-        let tr = |a: &Array2<f64>| (0..a.nrows()).map(|i| a[[i, i]]).sum::<f64>();
-        assert!(
-            (tr(&f_orig_actual) - tr(&f_int)).abs() < 1e-9,
-            "tr(F) is similarity-invariant: internal {} vs back-transformed {}",
-            tr(&f_int),
-            tr(&f_orig_actual)
-        );
-
-        // And the consistency identity the whole inference block is tied to,
-        // asserted in the ORIGINAL basis where consumers read it.
-        let hf = h_orig.dot(&f_orig_actual);
-        let identity_err = hf
-            .iter()
-            .zip(gram_orig.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f64, f64::max);
-        let gram_scale = gram_orig
-            .iter()
-            .copied()
-            .map(f64::abs)
-            .fold(0.0_f64, f64::max)
-            .max(1.0);
-        assert!(
-            identity_err < 1e-9 * gram_scale,
-            "H·F = X'WX must survive the back-transform; max |Δ| = {identity_err:e} \
-             (scale {gram_scale:e})"
-        );
-    }
-
-    /// `tr(X'WX · Σ_ρ)` (the WPS corrected-EDF term) is congruence-invariant:
-    /// computing it from the internal-basis Gram with the internal-basis
-    /// covariance gives the identical value as from the back-transformed
-    /// original-basis pair. This is why restoring the Gram cannot perturb the
-    /// corrected EDF for pure-smooth models while finally making it correct for
-    /// parametric ones.
-    #[test]
-    fn wps_trace_is_invariant_under_backtransform() {
-        let n = 24usize;
-        let mut x_orig = Array2::<f64>::ones((n, 3));
-        for i in 0..n {
-            let t = i as f64;
-            x_orig[[i, 1]] = 1.0 + 0.7 * t;
-            x_orig[[i, 2]] = (t * 0.21).cos() * 2.5 - 0.4 * t;
-        }
-        let w = Array1::from_shape_fn(n, |i| 0.5 + (i as f64 * 0.09).sin().abs());
-
-        let design = DesignMatrix::from(x_orig.clone());
-        let cond = ParametricColumnConditioning::from_column_indices(&design, &[0, 1, 2]);
-
-        let x_int = condition_design(&cond, &x_orig);
-        let gram_int = weighted_gram(&x_int, &w);
-
-        // Arbitrary SPD smoothing-uncertainty covariance Σ in the internal
-        // basis; back-transform as a COVARIANCE (M·Σ·Mᵀ) — the companion map to
-        // the Gram's congruence — via left_multiply_by_m / right_multiply_by_m_transpose.
-        let mut sigma_int = Array2::<f64>::eye(3) * 0.3;
-        sigma_int[[1, 2]] = 0.05;
-        sigma_int[[2, 1]] = 0.05;
-
-        let gram_orig = cond.backtransform_penalized_hessian(&gram_int);
-        let sigma_orig = cond.right_multiply_by_m_transpose(&cond.left_multiply_by_m(&sigma_int));
-
-        let trace = |a: &Array2<f64>, b: &Array2<f64>| -> f64 {
-            let k = a.nrows();
-            (0..k)
-                .map(|i| (0..k).map(|j| a[[i, j]] * b[[j, i]]).sum::<f64>())
-                .sum()
-        };
-        let t_int = trace(&gram_int, &sigma_int);
-        let t_orig = trace(&gram_orig, &sigma_orig);
-        assert!(
-            (t_int - t_orig).abs() < 1e-9,
-            "tr(X'WX·Σ) must be congruence-invariant: internal={t_int} original={t_orig}"
-        );
     }
 }

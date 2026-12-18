@@ -227,114 +227,22 @@ macro_rules! latent_family_hooks {
                 .map(Some)
         }
 
-        /// Fixed-β first-order terms of a baseline-chart hyper axis (#2714).
-        fn exact_newton_joint_psi_terms(
+        /// The baseline chart's axes are the only ones that move the rows.
+        fn exact_newton_joint_psi_workspace(
             &self,
             block_states: &[ParameterBlockState],
             specs: &[ParameterBlockSpec],
             hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-            psi_index: usize,
-        ) -> Result<Option<gam_problem::ExactNewtonJointPsiTerms>, String> {
-            require_one_spec_per_state("exact_newton_joint_psi_terms", specs, block_states)?;
-            let (rows, axis) = self.baseline_theta_family_axis(hyper_layout, psi_index)?;
-            self.baseline_theta_psi_terms_dense(block_states, &rows, axis)
-                .map(Some)
-        }
-
-        /// `D_β H_θ[u]` of a baseline-chart hyper axis (#2714).
-        fn exact_newton_joint_psihessian_directional_derivative(
-            &self,
-            block_states: &[ParameterBlockState],
-            specs: &[ParameterBlockSpec],
-            hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-            psi_index: usize,
-            d_beta_flat: &Array1<f64>,
-        ) -> Result<Option<Array2<f64>>, String> {
-            require_one_spec_per_state(
-                "exact_newton_joint_psihessian_directional_derivative",
-                specs,
-                block_states,
-            )?;
-            let (rows, axis) = self.baseline_theta_family_axis(hyper_layout, psi_index)?;
-            self.baseline_theta_hessian_directional_derivative_dense(
-                block_states,
-                &rows,
-                axis,
-                d_beta_flat,
-            )
-            .map(Some)
-        }
-
-        /// Fixed-β second-order terms of a pair of baseline-chart hyper axes (#2677).
-        fn exact_newton_joint_psisecond_order_terms(
-            &self,
-            block_states: &[ParameterBlockState],
-            specs: &[ParameterBlockSpec],
-            hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-            psi_index_i: usize,
-            psi_index_j: usize,
-        ) -> Result<Option<gam_problem::ExactNewtonJointPsiSecondOrderTerms>, String> {
-            require_one_spec_per_state(
-                "exact_newton_joint_psisecond_order_terms",
-                specs,
-                block_states,
-            )?;
-            let (rows, axis_i) = self.baseline_theta_family_axis(hyper_layout, psi_index_i)?;
-            let (_, axis_j) = self.baseline_theta_family_axis(hyper_layout, psi_index_j)?;
-            self.baseline_theta_psisecond_order_terms_dense(block_states, &rows, axis_i, axis_j)
-                .map(Some)
-        }
-
-        /// `{D_β ∂²_{ψ_iψ_j}H[e_a]}` over every coefficient axis (#4510): the
-        /// coefficient motion of [`Self::exact_newton_joint_psisecond_order_terms`]'s
-        /// information derivative. An armed Jeffreys curvature over the chart axes
-        /// differentiates the term it prices, so the pair that supplies `∂²_{ψψ}H` also
-        /// supplies that matrix's β-derivative; a chart whose pairs are exact has no
-        /// axis on which this is unavailable.
-        fn exact_newton_joint_psisecond_order_hessian_directional_derivative_all_beta_axes(
-            &self,
-            block_states: &[ParameterBlockState],
-            specs: &[ParameterBlockSpec],
-            hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-            psi_i: usize,
-            psi_j: usize,
-        ) -> Result<Option<Vec<Array2<f64>>>, String> {
-            require_one_spec_per_state(
-                "exact_newton_joint_psisecond_order_hessian_directional_derivative_all_beta_axes",
-                specs,
-                block_states,
-            )?;
-            let (rows, axis_i) = self.baseline_theta_family_axis(hyper_layout, psi_i)?;
-            let (_, axis_j) = self.baseline_theta_family_axis(hyper_layout, psi_j)?;
-            self.baseline_theta_psisecond_order_hessian_axes_dense(block_states, &rows, axis_i, axis_j)
-                .map(Some)
-        }
-
-        /// `{∂_ψ D²_βH[v, e_a]}` over every coefficient axis (#4510): the mixed third
-        /// information derivative the ψ-moving Jeffreys completion reads, on the same
-        /// chart axis whose first-order terms
-        /// [`Self::exact_newton_joint_psi_terms`] serves.
-        fn exact_newton_joint_psihessian_second_directional_derivative_all_beta_axes(
-            &self,
-            block_states: &[ParameterBlockState],
-            specs: &[ParameterBlockSpec],
-            hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-            psi_index: usize,
-            d_beta_flat: &Array1<f64>,
-        ) -> Result<Option<Vec<Array2<f64>>>, String> {
-            require_one_spec_per_state(
-                "exact_newton_joint_psihessian_second_directional_derivative_all_beta_axes",
-                specs,
-                block_states,
-            )?;
-            let (rows, axis) = self.baseline_theta_family_axis(hyper_layout, psi_index)?;
-            self.baseline_theta_psihessian_second_directional_axes_dense(
-                block_states,
-                &rows,
-                axis,
-                d_beta_flat,
-            )
-            .map(Some)
+        ) -> Result<Option<Arc<dyn gam_problem::ExactNewtonJointPsiWorkspace>>, String> {
+            require_one_spec_per_state("exact_newton_joint_psi_workspace", specs, block_states)?;
+            let axes = (0..hyper_layout.len())
+                .map(|psi| self.baseline_theta_family_axis(hyper_layout, psi))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Some(Arc::new(LatentChartMotion {
+                family: self.clone(),
+                states: block_states.to_vec(),
+                axes,
+            })))
         }
     };
 }

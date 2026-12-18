@@ -8,7 +8,7 @@ use gam_math::roundoff::CompensatedSum;
 
 use crate::chunked_kernel_design::ChunkedKernelDesignOperator;
 use gam_linalg::matrix::{
-    CoefficientTransformOperator, DenseDesignOperator, DesignMatrix, LinearOperator,
+    CoefficientTransformOperator, DenseDesignOperator, DesignMatrix, LinearOperator, symmetrize,
 };
 
 use gam_math::special::{
@@ -17,8 +17,6 @@ use gam_math::special::{
 };
 
 use gam_runtime::resource::MatrixMaterializationError;
-
-use gam_problem::RhoPrior;
 
 use faer::Side;
 
@@ -35,7 +33,7 @@ use rayon::prelude::*;
 
 use serde::{Deserialize, Serialize};
 
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 
 use std::collections::HashMap;
 

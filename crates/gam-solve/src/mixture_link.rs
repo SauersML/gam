@@ -1559,10 +1559,48 @@ fn beta_logistic_latent_tail<const N: usize>(x: f64, a: f64, b: f64) -> (bool, [
     (upper, moments)
 }
 
+/// Terms of [`beta_tail_series`] after which the tail is left to the quadrature, whose nodes cost
+/// about as much as twenty terms each.
+const TAIL_SERIES_TERMS: usize = 256;
+
+/// The lower tail of a Beta(`p`, `q`) variable at `v`, over its density there on the logit scale:
+/// `₂F₁(p + q, 1; p + 1; v)/p`. `None` where it needs more than [`TAIL_SERIES_TERMS`].
+///
+/// Every term is positive, so nothing cancels. Below the mode, `v ≤ p/(p + q)`, the ratio of two
+/// terms is below one and moves to `v` without turning. The larger of the ratio and `v` therefore
+/// bounds every ratio ahead, and with it what the sum leaves out.
+fn beta_tail_series(p: f64, q: f64, v: f64) -> Option<f64> {
+    let (mut term, mut sum) = (1.0, 1.0);
+    for n in 0..TAIL_SERIES_TERMS {
+        let n = n as f64;
+        let ratio = v * (p + q + n) / (p + 1.0 + n);
+        term *= ratio;
+        sum += term;
+        let ahead = ratio.max(v);
+        if term * ahead <= 0.5 * f64::EPSILON * (1.0 - ahead) * sum {
+            return Some(sum / p);
+        }
+    }
+    None
+}
+
+/// The first integral of [`beta_logistic_latent_tail`], by its series where that is short.
+fn beta_logistic_latent_mass(x: f64, a: f64, b: f64) -> (bool, f64) {
+    let upper = x > (a / b).ln();
+    let (p, q, toward_mode) = if upper { (b, a, -x) } else { (a, b, x) };
+    match beta_tail_series(p, q, (1.0 + (-toward_mode).exp()).recip()) {
+        Some(mass) => (upper, mass),
+        None => {
+            let (upper, [mass]) = beta_logistic_latent_tail(x, a, b);
+            (upper, mass)
+        }
+    }
+}
+
 /// `[K, 1 − K]` of the latent kernel. The tail away from the mode is formed and the
 /// other is its complement, so neither loses its digits where it is small.
 fn beta_logistic_latent_probabilities(x: f64, a: f64, b: f64) -> [f64; 2] {
-    let (upper, [mass]) = beta_logistic_latent_tail(x, a, b);
+    let (upper, mass) = beta_logistic_latent_mass(x, a, b);
     let tail = beta_logistic_log_d1(a, b, x).exp() * mass;
     if upper { [1.0 - tail, tail] } else { [tail, 1.0 - tail] }
 }
@@ -1572,7 +1610,7 @@ fn beta_logistic_latent_probabilities(x: f64, a: f64, b: f64) -> [f64; 2] {
 /// `f64` (#2902 row 34).
 pub(crate) fn beta_logistic_latent_log_probabilities(x: f64, a: f64, b: f64) -> (f64, f64, f64) {
     let log_d1 = beta_logistic_log_d1(a, b, x);
-    let (upper, [mass]) = beta_logistic_latent_tail(x, a, b);
+    let (upper, mass) = beta_logistic_latent_mass(x, a, b);
     let log_tail = log_d1 + mass.ln();
     let log_rest = gam_math::special::log_abs_one_minus_exp(log_tail);
     if upper { (log_rest, log_tail, log_d1) } else { (log_tail, log_rest, log_d1) }
@@ -2238,6 +2276,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The series of a tail and its quadrature are two ways to one number, at shapes far below one,
+    /// near one, large and far apart. The points where the series is too long are few.
+    #[test]
+    fn the_series_of_a_beta_tail_is_its_quadrature() {
+        let mut compared = 0;
+        for (a, b) in [(1.0, 1.0), (0.046, 5.6e-4), (0.3, 7.0), (40.0, 2.5), (900.0, 1100.0), (1e-9, 3.0)] {
+            for x in [-700.0_f64, -30.0, -3.0, -0.5, 0.0, 0.7, 4.0, 30.0, 700.0] {
+                let (upper, [wanted]) = beta_logistic_latent_tail(x, a, b);
+                let (p, q, v) = if upper {
+                    (b, a, (1.0 + x.exp()).recip())
+                } else {
+                    (a, b, (1.0 + (-x).exp()).recip())
+                };
+                if let Some(mass) = beta_tail_series(p, q, v) {
+                    compared += 1;
+                    assert!((mass / wanted - 1.0).abs() < 1e-11, "({a}, {b}) at {x}: {mass} for {wanted}");
+                }
+            }
+        }
+        assert!(compared >= 45, "only {compared} of 54 points have a short series");
     }
 
     #[test]

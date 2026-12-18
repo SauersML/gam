@@ -40,11 +40,11 @@ use gam_math::jet_scalar::{JetField, JetScalar, Order2};
 /// times the one before it, so a term that no longer moves the sum ends it.
 const T_SERIES_W_MAX: f64 = 0.25;
 
-/// `[T, T′, T″]` in `w` of `T(w) = atan(√w)/√w | artanh(√−w)/√−w`, for `w > −1`. Each is its own
-/// series near zero; the closed forms follow the recurrence.
-pub(crate) fn t_stacks3(w: f64) -> [f64; 3] {
+/// `T(w) = atan(√w)/√w | artanh(√−w)/√−w` for `w > −1` and its first `N − 1` derivatives. Each is
+/// its own series near zero; the closed forms follow the recurrence.
+pub(crate) fn arc_ratio<const N: usize>(w: f64) -> [f64; N] {
+    let mut t = [0.0; N];
     if w.abs() <= T_SERIES_W_MAX {
-        let mut t = [0.0; 3];
         for (j, slot) in t.iter_mut().enumerate() {
             // a_m = (−1)^m m!/(m−j)! w^{m−j} / (2m+1).
             let mut term = 1.0;
@@ -67,23 +67,21 @@ pub(crate) fn t_stacks3(w: f64) -> [f64; 3] {
             }
             *slot = acc;
         }
-        t
     } else {
-        let t0 = if w > 0.0 {
+        t[0] = if w > 0.0 {
             let r = w.sqrt();
             r.atan() / r
         } else {
             let r = (-w).sqrt();
             r.atanh() / r
         };
-        let mut t = [t0, 0.0, 0.0];
         let mut r_j = 1.0 / (1.0 + w);
-        for j in 0..2 {
+        for j in 0..N - 1 {
             t[j + 1] = (r_j - (2.0 * j as f64 + 1.0) * t[j]) / (2.0 * w);
             r_j *= -((j + 1) as f64) / (1.0 + w);
         }
-        t
     }
+    t
 }
 
 /// The constant-curvature manifold `M_κ` in the κ-stereographic chart.
@@ -453,7 +451,7 @@ pub fn distance_kappa_jet(
     let root = inverse.sqrt();
     let reciprocal = d.compose_unary([inverse, -inverse * inverse, 2.0 * inverse.powi(3), 0.0, 0.0]);
     let argument = KJet::variable(manifold.kappa, 0) * reciprocal * (span * span);
-    let [t, t1, t2] = t_stacks3(argument.v);
+    let [t, t1, t2] = arc_ratio(argument.v);
     let jet = d.compose_unary([
         root,
         -0.5 * root * inverse,
@@ -469,25 +467,27 @@ mod tests {
     use super::*;
     use ndarray::array;
 
-    /// Slot 0 is the closed form and each later slot the derivative of the one before it, on
-    /// both sides of zero and of the switch from the series to the closed forms.
+    /// The first entry is the closed form and each later one the derivative of the one before it,
+    /// on both sides of zero and of the switch from the series to the closed forms.
     #[test]
-    fn the_stack_is_the_function_and_its_derivatives() {
-        let arctangent = |w: f64| {
-            let r = w.abs().sqrt();
-            if w > 0.0 { r.atan() / r } else { r.atanh() / r }
-        };
-        let h = 1.0e-5;
+    fn the_arc_ratio_and_its_derivatives() {
         let is_near = |name: &str, at: f64, got: f64, want: f64, bound: f64| {
             assert!((got - want).abs() <= bound, "{name} at {at}: {got} is not {want}");
         };
-        for w in [-0.8, -0.26, -0.24, -0.1, 1.0e-3, 0.24, 0.26, 3.0] {
-            let t = t_stacks3(w);
-            is_near("T", w, t[0], arctangent(w), 1.0e-14 * t[0]);
-            let (hi, lo) = (t_stacks3(w + h), t_stacks3(w - h));
-            for j in 0..2 {
-                let bound = 1.0e-8 * t[j + 1].abs().max(1.0);
-                is_near("T′", w, t[j + 1], (hi[j] - lo[j]) / (2.0 * h), bound);
+        let at_zero = [1.0, -1.0 / 3.0, 2.0 / 5.0, -6.0 / 7.0];
+        for (got, want) in arc_ratio::<4>(0.0).into_iter().zip(at_zero) {
+            is_near("T", 0.0, got, want, 2.0 * f64::EPSILON);
+        }
+        for w in [-0.8_f64, -0.26, -0.24, -0.1, 1.0e-3, 0.24, 0.26, 3.0, 400.0] {
+            let t = arc_ratio::<4>(w);
+            let r = w.abs().sqrt();
+            let closed = if w > 0.0 { r.atan() / r } else { r.atanh() / r };
+            is_near("T", w, t[0], closed, 1.0e-14 * t[0]);
+            let h = 1.0e-5 * w.max(1.0);
+            let (hi, lo) = (arc_ratio::<4>(w + h), arc_ratio::<4>(w - h));
+            for j in 0..3 {
+                let bound = 1.0e-7 * t[j + 1].abs().max(1.0);
+                is_near("a derivative", w, t[j + 1], (hi[j] - lo[j]) / (2.0 * h), bound);
             }
         }
     }

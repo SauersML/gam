@@ -71,11 +71,7 @@ mod n_block_realization_refusal_2953_tests {
             },
             &joint_setup,
             true,
-            true,
             Some(signals.clone()),
-            gam_problem::custom_family::OuterDerivativePolicy {
-                capability: gam_problem::ExactOuterDerivativeOrder::Second,
-            },
             |_, _, _, provenance| match provenance {
                 SpatialFitProvenance::Certified { mode, .. } => Ok(mode),
                 SpatialFitProvenance::NoOuterOptimization => panic!("the length scales are searched"),

@@ -1,34 +1,24 @@
-//! A scalar coordinate scale for isotropic Euclidean smooths.
+//! The scale by which an isotropic smooth divides its coordinates.
 //!
-//! Isotropic kernels admit one uniform change of coordinate units.  Encoding
-//! that scale as a vector made anisotropic states representable in the frozen
-//! model even though the kernel and its scale contract require one value in
-//! every direction.  `IsotropicScale` makes the geometric invariant explicit:
-//! anisotropy belongs to the separate ARD parameters, never to this frame.
+//! An isotropic kernel allows one change of units, the same in every direction, so this is a number
+//! and not a vector. Anisotropy belongs to the ARD parameters.
 
 use ndarray::Array2;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// A coordinate-valued length in the user's ORIGINAL covariate units.
+/// A length in the units of the covariate.
 ///
-/// A basis that auto-standardizes its Euclidean input divides the coordinates
-/// by an [`IsotropicScale`] before building anything, so its `centers` — and
-/// every radius the kernel evaluates — live in the standardized frame while
-/// the range the user asked for lives here.  Keeping the two frames in
-/// distinct types is what stops a consumer from pairing them: the kernel
-/// range and the radii it is compared against must agree, and getting that
-/// wrong is a silent O(1) relative error in the kernel bandwidth that no
-/// shape or count check can see.
+/// A basis that standardizes its input divides the coordinates by an [`IsotropicScale`] first. Its
+/// `centers` and every radius of its kernel are then in [`StandardizedUnits`], and the range that
+/// the user asked for is in these. To compare the two is an error of O(1) in the bandwidth that no
+/// check of shapes or counts sees; with two types it does not compile.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct OriginalUnits(f64);
 
-/// A coordinate-valued length in the STANDARDIZED frame, i.e. the frame the
-/// auto-standardized `centers` and the kernel radii already live in.
-///
-/// This is the frame every radial kernel evaluation must be denominated in.
+/// A length in the units of the standardized `centers`, which are those of the kernel's radii.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -39,8 +29,7 @@ impl OriginalUnits {
         Self(value)
     }
 
-    /// The scalar, named for its frame so a bare extraction that feeds
-    /// standardized-frame math reads wrong at the call site.
+    /// The number. The name says its units, so that it reads wrong among standardized ones.
     pub const fn original_value(self) -> f64 {
         self.0
     }
@@ -51,7 +40,7 @@ impl StandardizedUnits {
         Self(value)
     }
 
-    /// The scalar, named for its frame; see [`OriginalUnits::original_value`].
+    /// The number; see [`OriginalUnits::original_value`].
     pub const fn standardized_value(self) -> f64 {
         self.0
     }
@@ -71,8 +60,7 @@ impl fmt::Display for StandardizedUnits {
 
 /// A positive, finite scalar whose reciprocal is also representable.
 ///
-/// The field is private so construction, deserialization, and every frozen
-/// replay path enforce the same invariant.
+/// The field is private, so that a scale read from a saved model is checked like a new one.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "f64", into = "f64")]
@@ -101,24 +89,13 @@ impl IsotropicScale {
         self.0.to_bits()
     }
 
-    /// Convert a coordinate-valued length from original to standardized units.
-    ///
-    /// This is the ONLY conversion between the two frames.  Because it
-    /// consumes an [`OriginalUnits`] and produces a [`StandardizedUnits`],
-    /// applying it to a value that is already standardized — the
-    /// double-divide that silently halves or doubles a kernel bandwidth — is
-    /// a type error rather than a comment for the next reader to remember.
+    /// The same length in standardized units. This is the only conversion between the two, and a
+    /// length that has been through it does not fit into it again.
     pub fn to_standardized_units(self, value: OriginalUnits) -> StandardizedUnits {
         StandardizedUnits(value.original_value() * self.reciprocal())
     }
 
-    /// The inverse of [`Self::to_standardized_units`]: express a standardized
-    /// length back in the user's original coordinate units.
-    pub fn to_original_units(self, value: StandardizedUnits) -> OriginalUnits {
-        OriginalUnits(value.standardized_value() * self.0)
-    }
-
-    /// Apply the uniform coordinate pullback in place.
+    /// Divide the coordinates by the scale.
     pub fn standardize(self, coordinates: &mut Array2<f64>) {
         let reciprocal = self.reciprocal();
         coordinates.mapv_inplace(|value| value * reciprocal);
@@ -172,12 +149,11 @@ mod tests {
     }
 
     #[test]
-    fn the_two_frames_round_trip_through_the_only_conversion() {
+    fn a_length_is_converted_by_the_scale() {
         let scale = IsotropicScale::new(4.0).unwrap();
         let original = OriginalUnits::new(500.0);
         let standardized = scale.to_standardized_units(original);
         assert_eq!(standardized, StandardizedUnits::new(125.0));
-        assert_eq!(scale.to_original_units(standardized), original);
         // The frame tag is what distinguishes the two, not the magnitude:
         // a bare `125.0` carries no evidence of which side it came from,
         // which is precisely the hazard the tags remove.

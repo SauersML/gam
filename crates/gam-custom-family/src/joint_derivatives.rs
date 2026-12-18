@@ -1,7 +1,5 @@
-//! Joint second-derivative correction, the `HessianDerivativeProvider`
-//! implementations (borrowed / owned / Jeffreys-aware), scaled hyper-
-//! operators, and the ext-coord bundle, split out of `outer_objective.rs`
-//! by concern (#1145). Re-exported via `custom_family`.
+//! The derivatives of the joint Hessian that the outer criterion reads: along the coefficients'
+//! response to a strength, and along the hyperparameters.
 
 use super::*;
 use gam_solve::estimate::reml::reml_outer_engine::second_formed_and_applied;
@@ -193,7 +191,7 @@ impl StationarityRemainder {
 }
 
 /// `vectors` as the columns of one matrix with `dim` rows.
-fn as_columns<'v>(
+pub(crate) fn as_columns<'v>(
     dim: usize,
     vectors: impl ExactSizeIterator<Item = &'v Array1<f64>>,
 ) -> Array2<f64> {
@@ -403,6 +401,19 @@ impl CriterionJeffreysDrifts {
         self.on_scale(self.drifts.second(pairs, self.completion_priced))
     }
 
+    /// The traces of [`Self::second_order`] against the factor of the log-determinant's kernel.
+    fn second_traces(
+        &self,
+        factor: &Array2<f64>,
+        triples: &[PairResponse],
+    ) -> Result<Option<Vec<f64>>, String> {
+        if self.completion_priced {
+            return Ok(None);
+        }
+        let traces = self.drifts.second_traces(factor, triples).map_err(|error| error.to_string())?;
+        Ok(traces.map(|traces| traces.into_iter().map(|trace| trace * self.scale).collect()))
+    }
+
     /// `D[u_kl] + D²[v_k, v_l]` of each triple.
     fn second_order(&self, triples: &[PairResponse]) -> Result<Vec<Array2<f64>>, String> {
         let deltas: Vec<_> = triples.iter().map(|(_, _, u_kl)| u_kl.clone()).collect();
@@ -467,7 +478,8 @@ impl HessianDerivativeProvider for JeffreysAwareJointDerivatives<'_> {
             .collect())
     }
 
-    /// The inner provider's traces from its rows, plus the traces of the formed `H_Φ` drifts.
+    /// The inner provider's traces from its rows, plus those of `H_Φ`: contracted where the family
+    /// has them and the criterion prices no completion beside it, and otherwise of the formed drifts.
     fn second_traces(
         &self,
         factor: &Array2<f64>,
@@ -476,9 +488,17 @@ impl HessianDerivativeProvider for JeffreysAwareJointDerivatives<'_> {
         let Some(mut traces) = self.inner.second_traces(factor, pairs)? else {
             return Ok(None);
         };
-        let drifts = self.jeffreys.second_order(pairs)?;
-        for (trace, drift) in traces.iter_mut().zip(&drifts) {
-            *trace += (factor * &gam_linalg::faer_ndarray::fast_ab(drift, factor)).sum();
+        let own = match self.jeffreys.second_traces(factor, pairs)? {
+            Some(own) => own,
+            None => self
+                .jeffreys
+                .second_order(pairs)?
+                .iter()
+                .map(|drift| (factor * &gam_linalg::faer_ndarray::fast_ab(drift, factor)).sum())
+                .collect(),
+        };
+        for (trace, own) in traces.iter_mut().zip(own) {
+            *trace += own;
         }
         Ok(Some(traces))
     }
@@ -736,6 +756,15 @@ mod jeffreys_drift_composition_tests {
                 .iter()
                 .map(|(u, v)| Array2::from_diag(&(u * v * weight)))
                 .collect())
+        }
+
+        fn second_traces(
+            &self,
+            factor: &Array2<f64>,
+            triples: &[PairResponse],
+        ) -> Result<Option<Vec<f64>>, CustomFamilyError> {
+            let leverage = (factor * factor).sum_axis(ndarray::Axis(1));
+            Ok(Some(triples.iter().map(|(u, v, w)| leverage.dot(&(w + &(u * v)))).collect()))
         }
 
         fn completion_action(

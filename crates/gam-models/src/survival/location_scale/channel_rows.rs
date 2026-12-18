@@ -13,7 +13,6 @@ use crate::gamlss::likelihood_rows::{
     ChannelDesign, ChannelRowFamily, LikelihoodRows, PointDerivatives, PointRows,
 };
 use gam_linalg::pairwise_reduce::pairwise_sum;
-use gam_runtime::resource::ResourcePolicy;
 
 /// The exit and the entry channel of the location and of log σ, where the block does not
 /// vary with time and both read one design. The exit channel then stands for both.
@@ -124,15 +123,10 @@ impl SurvivalLocationScaleFamily {
         specs: &[ParameterBlockSpec],
         hyper_layout: &CustomFamilyHyperLayout,
     ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
-        let policy = &self.policy;
         if self.has_wiggle() {
-            design_motion::workspace::<SLS_WIGGLE_K, _>(
-                self, policy, block_states, specs, hyper_layout,
-            )
+            design_motion::workspace::<SLS_WIGGLE_K, _>(self, block_states, specs, hyper_layout)
         } else {
-            design_motion::workspace::<SLS_ROW_K, _>(
-                self, policy, block_states, specs, hyper_layout,
-            )
+            design_motion::workspace::<SLS_ROW_K, _>(self, block_states, specs, hyper_layout)
         }
     }
 
@@ -204,10 +198,10 @@ impl SurvivalLocationScaleFamily {
         if self.has_wiggle() {
             let wiggles = self.wiggles(dynamic)?;
             let rows = self.wiggle_rows(dynamic, &wiggles, parts);
-            Ok(self.reading::<SLS_WIGGLE_K, _>(&self.wiggle_designs(wiggles, &self.policy), rows))
+            Ok(self.reading::<SLS_WIGGLE_K, _>(&self.wiggle_designs(wiggles), rows))
         } else {
             let rows = self.plain_rows(dynamic, parts);
-            Ok(self.reading::<SLS_ROW_K, _>(&self.plain_designs(&self.policy), rows))
+            Ok(self.reading::<SLS_ROW_K, _>(&self.plain_designs(), rows))
         }
     }
 
@@ -273,7 +267,7 @@ impl SurvivalLocationScaleFamily {
     /// The designs of the location and of log σ, each at exit, at entry and of its rate. A
     /// tied entry channel has none, and neither has the rate of a block that does not vary
     /// with time.
-    fn covariate_designs(&self, policy: &ResourcePolicy) -> Vec<ChannelDesign> {
+    fn covariate_designs(&self) -> Vec<ChannelDesign> {
         let location = [
             Some(&self.x_threshold),
             self.x_threshold_entry.as_ref(),
@@ -293,7 +287,7 @@ impl SurvivalLocationScaleFamily {
                 // read through the design's own products.
                 let design = match design {
                     Some(design) => design
-                        .try_to_dense_arc_with_policy("survival location-scale channel", policy)
+                        .try_to_dense_arc("survival location-scale channel")
                         .map_or_else(|_| SharedDesign::new(design), SharedDesign::new),
                     None => SharedDesign::new(Array2::zeros((self.n, 0))),
                 };
@@ -317,11 +311,7 @@ impl SurvivalLocationScaleFamily {
 
     /// The designs of the channels of a [`SurvivalLsWiggleRow`]. A wiggle that the family
     /// doesn't have brings channels without coefficients.
-    fn wiggle_designs(
-        &self,
-        [time, link]: [Option<BentRows>; 2],
-        policy: &ResourcePolicy,
-    ) -> Vec<ChannelDesign> {
+    fn wiggle_designs(&self, [time, link]: [Option<BentRows>; 2]) -> Vec<ChannelDesign> {
         let taylor = |wiggle: Option<BentRows>, block: usize, first: usize| {
             let bases = match wiggle {
                 Some(wiggle) => wiggle.bases,
@@ -340,7 +330,7 @@ impl SurvivalLocationScaleFamily {
         let mut designs = Vec::with_capacity(SLS_WIGGLE_K);
         designs.extend(self.time_designs());
         designs.extend(taylor(time, Self::BLOCK_TIME, self.time_wiggle_range().start));
-        designs.extend(self.covariate_designs(policy));
+        designs.extend(self.covariate_designs());
         designs.extend(taylor(link, link_block, 0));
         designs
     }
@@ -379,8 +369,8 @@ impl SurvivalLocationScaleFamily {
         rows.collect()
     }
 
-    fn plain_designs(&self, policy: &ResourcePolicy) -> Vec<ChannelDesign> {
-        self.time_designs().into_iter().chain(self.covariate_designs(policy)).collect()
+    fn plain_designs(&self) -> Vec<ChannelDesign> {
+        self.time_designs().into_iter().chain(self.covariate_designs()).collect()
     }
 }
 
@@ -419,11 +409,10 @@ impl ChannelRowFamily<SLS_ROW_K> for SurvivalLocationScaleFamily {
         &self,
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
-        policy: &ResourcePolicy,
     ) -> Result<Vec<ChannelDesign>, String> {
         assert_eq!(block_states.len(), specs.len(), "one state per block");
         self.validate_joint_specs(specs, "SurvivalLocationScaleFamily design motion")?;
-        Ok(self.plain_designs(policy))
+        Ok(self.plain_designs())
     }
 
     fn likelihood_rows(
@@ -448,11 +437,10 @@ impl ChannelRowFamily<SLS_WIGGLE_K> for SurvivalLocationScaleFamily {
         &self,
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
-        policy: &ResourcePolicy,
     ) -> Result<Vec<ChannelDesign>, String> {
         self.validate_joint_specs(specs, "SurvivalLocationScaleFamily design motion")?;
         let wiggles = self.wiggles(&self.build_dynamic_geometry(block_states)?)?;
-        Ok(self.wiggle_designs(wiggles, policy))
+        Ok(self.wiggle_designs(wiggles))
     }
 
     /// The rows are as deep for one direction as for two.

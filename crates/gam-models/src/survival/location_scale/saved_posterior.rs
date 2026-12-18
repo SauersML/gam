@@ -8,7 +8,6 @@ use crate::survival::construction::{
 };
 use crate::survival::predict::{FittedSurvivalBlocks, FittedSurvivalRows, LocationScaleRows};
 use gam_linalg::utils::stack_offsets;
-use gam_runtime::resource::ResourcePolicy;
 
 /// The log posterior in the saved coefficients: those of the time transform, of the location, of
 /// the log scale and of the link wiggle, in this order.
@@ -41,11 +40,8 @@ impl SurvivalLocationScalePosterior {
         let inverse_link = runtime
             .inverse_link
             .ok_or("the saved location-scale model has no inverse link")?;
-        let policy = ResourcePolicy::default_library();
 
-        let dense = |design: &DesignMatrix| {
-            design.try_to_dense_arc_with_policy("saved time transform", &policy)
-        };
+        let dense = |design: &DesignMatrix| design.try_to_dense_arc("saved time transform");
         let [x_time_entry, x_time_exit, x_time_deriv] =
             [dense(&time.entry)?, dense(&time.exit)?, dense(&time.exit_rate)?];
         let warp = runtime.link_wiggle;
@@ -81,7 +77,6 @@ impl SurvivalLocationScalePosterior {
             // A fit without a time transform has `-log t` in the offsets of its location.
             location_log_time: None,
             entry_active,
-            policy,
             jeffreys_armed: false,
             baseline_theta_tangents: None,
         };
@@ -166,11 +161,12 @@ mod tests {
     /// block that a fit can have.
     #[test]
     fn saved_survival_location_scale_posterior_has_the_slope_and_curvature_of_the_fit() {
-        for (terms, noise_formula, threshold_time_k) in [
-            ("x", "1", None),
-            ("s(x)", "x", None),
-            ("s(x) + linkwiggle(internal_knots=3)", "x", None),
-            ("x", "x", Some(4)),
+        for (terms, noise_formula, threshold_time_k, sigma_time_k) in [
+            ("x", "1", None, None),
+            ("s(x)", "x", None, None),
+            ("s(x) + linkwiggle(internal_knots=3)", "x", None, None),
+            ("x", "x", Some(4), None),
+            ("x", "1", None, Some(4)),
         ] {
             let formula = format!("Surv(entry, exit, event) ~ {terms}");
             let rows = (0..400).map(|i| {
@@ -202,6 +198,7 @@ mod tests {
                 survival_distribution: "gaussian".to_string(),
                 noise_formula: Some(noise_formula.to_string()),
                 threshold_time_k,
+                sigma_time_k,
                 weight_column: Some("w".to_string()),
                 offset_column: Some("o".to_string()),
                 noise_offset_column: Some("on".to_string()),
@@ -228,7 +225,8 @@ mod tests {
                 SurvivalLocationScalePosterior::of_saved(&model, rows, column("event"), column("w"))
                     .expect("its posterior");
             let fit = model.unified().expect("a saved fit");
-            let name = format!("{terms}, along follow-up: {threshold_time_k:?}");
+            let name =
+                format!("{terms}, along follow-up: {threshold_time_k:?} and {sigma_time_k:?}");
             assert_posterior_of_fit(&name, fit, |beta, gradient| {
                 posterior.log_density(beta, gradient)
             });

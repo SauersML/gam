@@ -22,10 +22,11 @@ use gam_custom_family::{
 };
 
 use gam_solve::estimate::{
-    EstimationError, ExternalOptimOptions, FitInference, FitOptions, PenaltySpec,
-    UnifiedFitResult, UnifiedFitResultParts, fit_gamwith_heuristic_log_lambdas,
+    EstimationError, ExternalOptimOptions, FitInference, FitOptions, UnifiedFitResult,
+    UnifiedFitResultParts, fit_gamwith_heuristic_log_lambdas,
 };
 
+use gam_solve::constrained_posterior::ConstrainedPosteriorGeometry;
 use gam_solve::estimate::reml::DirectionalHyperParam;
 
 // #1521: `freeze_term_collection_from_design` relocated DOWN into gam_terms::smooth
@@ -82,6 +83,8 @@ pub struct FittedTermCollectionWithSpec {
 }
 
 include!("design_construction.rs");
+// Coefficients held between two bounds: the family they are fitted with and the fit itself.
+include!("bounded.rs");
 include!("spatial_optimization.rs");
 // #2458: the κ-profile derivative jet, kept out of the 9k-line driver file.
 include!("constant_curvature_kappa_jet.rs");
@@ -170,6 +173,7 @@ include!("design_assembly_constraint_tests.rs");
 // here where its `build_term_collection_design` / freeze / link-state /
 // joint-hyper FD deps resolve post-#1521 carve. Self-contained `#[cfg(test)] mod`.
 include!("adaptive_bounded_duchon_tests.rs");
+include!("bounded_beside_constraints_tests.rs");
 
 // #2458: FD gates for the constant-curvature κ profile derivative jet. The
 // second derivative feeds a stationarity CERTIFICATE, so a wrong one is silent

@@ -1,14 +1,8 @@
 use super::*;
 
+/// `α` of a coefficient of the partial fractions of index `m_or_n`, which is a constant times
+/// `κ^α`: its derivatives by `ln κ` are `α` and `α²` times itself.
 pub(crate) fn duchon_coeff_exponents(p_order: usize, s_order: usize, m_or_n: usize) -> f64 {
-    // In the partial fractions
-    //   1 / (z^p (z + kappa^2)^s)
-    // = Σ a_m(kappa) / z^m + Σ b_n(kappa) / (z + kappa^2)^n,
-    // both a_m and b_n are pure powers of kappa:
-    //   c(kappa) = C * kappa^{-2(p+s-index)}.
-    // With psi = log(kappa), that gives c_psi = alpha c and
-    // c_psipsi = alpha^2 c with alpha below. This is the exact coefficient
-    // derivative rule from the Duchon spectral factorization.
     -2.0 * (p_order + s_order - m_or_n) as f64
 }
 
@@ -17,84 +11,8 @@ pub(crate) fn duchon_scaling_exponent(p_order: usize, s_order: usize, k_dim: usi
     k_dim as f64 - 2.0 * (p_order + s_order) as f64
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct DuchonMaternDerivativeTerm {
-    pub(crate) coeff: f64,
-    pub(crate) kappa_power: usize,
-    pub(crate) r_power: f64,
-    pub(crate) bessel_order: f64,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct DuchonRadialJets {
-    pub(crate) phi: f64,
-    pub(crate) phi_r: f64,
-    pub(crate) phi_rr: f64,
-    pub(crate) q: f64,
-    pub(crate) q_r: f64,
-    pub(crate) q_rr: f64,
-    pub(crate) lap: f64,
-    pub(crate) lap_r: f64,
-    pub(crate) lap_rr: f64,
-    /// R-operator radial scalar: t = R²φ = (φ'' - q) / r² = q' / r.
-    /// At collision (r = 0): t = φ''''(0) / 3, computed via assembled
-    /// fourth-derivative collision limits of the partial-fraction blocks.
-    pub(crate) t: f64,
-    /// First radial derivative of t:
-    ///   t_r = dt/dr = (q_rr - t) / r  for r > 0.
-    /// At collision, the exact radial limit is t_r(0) = 0.
-    pub(crate) t_r: f64,
-    /// Second radial derivative of t:
-    ///   t_rr = d²t/dr² = [lap_rr + 2 t - (d + 4) q_rr] / r²  for r > 0,
-    /// using Delta phi = d q + r² t.
-    ///
-    /// At collision, the exact radial limit is
-    ///   t_rr(0) = φ⁽⁶⁾(0) / 15.
-    pub(crate) t_rr: f64,
-}
-
-impl DuchonRadialJets {
-    pub(crate) fn is_finite(&self) -> bool {
-        let Self { phi, phi_r, phi_rr, q, q_r, q_rr, lap, lap_r, lap_rr, t, t_r, t_rr } = *self;
-        [phi, phi_r, phi_rr, q, q_r, q_rr, lap, lap_r, lap_rr, t, t_r, t_rr]
-            .iter()
-            .all(|value| value.is_finite())
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct DuchonRegularizedOperatorCore {
-    pub(crate) q: f64,
-    pub(crate) t: f64,
-    pub(crate) t_r: f64,
-    pub(crate) t_rr: f64,
-}
-
-#[inline(always)]
-pub(crate) fn duchon_operator_jets_from_primary_core(
-    core: DuchonRegularizedOperatorCore,
-    r: f64,
-    d: f64,
-) -> DuchonRadialJets {
-    let r2 = r * r;
-    let mut out = DuchonRadialJets {
-        q: core.q,
-        t: core.t,
-        t_r: core.t_r,
-        t_rr: core.t_rr,
-        ..DuchonRadialJets::default()
-    };
-    out.q_r = r * out.t;
-    out.q_rr = out.t + r * out.t_r;
-    out.lap = d * out.q + r2 * out.t;
-    out.lap_r = (d + 2.0) * r * out.t + r2 * out.t_r;
-    out.lap_rr = (d + 2.0) * out.t + (d + 4.0) * r * out.t_r + r2 * out.t_rr;
-    out.phi_r = r * out.q;
-    out.phi_rr = out.q + r2 * out.t;
-
-    out
-}
-
+/// The first and second derivative by `ln κ` of `F(r) = κ^a G(κr)`, for the exponent `a`:
+/// `aF + rF'` and `a²F + (2a + 1)rF' + r²F''`.
 #[inline(always)]
 pub(crate) fn scaled_log_kappa_derivatives(
     value: f64,
@@ -103,23 +21,6 @@ pub(crate) fn scaled_log_kappa_derivatives(
     exponent: f64,
     r: f64,
 ) -> (f64, f64) {
-    // Scaling-law differentiation template
-    // For any radial quantity of the form
-    //   F(r; kappa) = kappa^a G(kappa r),
-    // with psi = log(kappa), one has d/dpsi = kappa d/dkappa.
-    //
-    // Writing t = kappa r,
-    //   F_psi
-    //   = kappa d/dkappa [kappa^a G(t)]
-    //   = a kappa^a G(t) + kappa^a (kappa r) G'(t)
-    //   = a F + r F_r.
-    //
-    // Differentiating again,
-    //   F_psipsi
-    //   = d/dpsi [a F + r F_r]
-    //   = a F_psi + r (F_r)_psi
-    //   = a (a F + r F_r) + r d/dr(F_psi)
-    //   = a^2 F + (2a + 1) r F_r + r^2 F_rr.
     let first = exponent * value + r * radial_first;
     let second = exponent * exponent * value
         + (2.0 * exponent + 1.0) * r * radial_first
@@ -127,25 +28,12 @@ pub(crate) fn scaled_log_kappa_derivatives(
     (first, second)
 }
 
-/// The outer coordinate a Duchon ψ-derivative differentiates (gam#2735).
+/// The direction of a derivative by the logarithms of the scales.
 ///
-/// The anisotropic Duchon metric is `u² = Σ_a exp(2 ψ_a) h_a²`, and the ψ
-/// coordinates the outer REML solve owns are the **raw** `ψ_a`: each one
-/// decodes simultaneously into the global scale `κ = exp(mean ψ)` and the
-/// centered contrast `η_a = ψ_a − mean ψ`, so
-///
-/// ```text
-///     ∂ log κ / ∂ψ_a = 1/d           ∂η_b / ∂ψ_a = δ_ab − 1/d
-/// ```
-///
-/// `Global` is the all-ones direction of that frame — moving every `ψ_a` by the
-/// same amount leaves every contrast fixed and multiplies `κ`. That is not a
-/// convention, it is an identity, and it is what
-/// `duchon_axis_log_kappa_derivatives` reproduces by construction:
-/// summing its first derivative over `a`, and its second over `(a, b)`, gives
-/// `scaled_log_kappa_derivatives` exactly. The isotropic route is therefore a
-/// contraction of the anisotropic one rather than a parallel derivation that
-/// could drift from it.
+/// The squared distance with scales is `Σ_a exp(2ψ_a) h_a²`. The search moves the `ψ_a` themselves:
+/// each one changes the inverse length scale `κ = exp(mean ψ)` and all contrasts
+/// `η_a = ψ_a − mean ψ`, by `1/d` and by `δ_ab − 1/d`. All `ψ_a` together, `Global`, change `κ`
+/// alone (gam#2735).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DuchonPsiDirection {
     /// `ψ = log κ`. Every contrast is constant along this direction.
@@ -154,29 +42,18 @@ pub enum DuchonPsiDirection {
     Axis(usize),
 }
 
-/// Per-axis ψ derivatives of a radial scalar `F(r; κ) = κ^E G(κ r)`.
+/// The first derivative by `ψ_a` and the second by `ψ_a` twice of `F(r) = κ^E G(κr)`.
 ///
-/// `axis_share[a] = s_a / r²` where `s_a = exp(2 η_a) h_a²` is the per-axis
-/// weighted squared displacement; the shares are non-negative and sum to one. Writing
-///
-/// ```text
-///     A = r F_r                 B = r² F_rr − r F_r                 c = E/d
-/// ```
-///
-/// the exact chain rule through `(κ, η)` collapses to
+/// With the share `σ_a` of the axis in the squared distance ([`duchon_axis_shares`]), `A = rF'`,
+/// `B = r²F'' − rF'` and `c = E/d`:
 ///
 /// ```text
-///     ∂F/∂ψ_a        = c F + A σ_a
-///     ∂²F/∂ψ_a∂ψ_b   = B σ_a σ_b + c A (σ_a + σ_b) + 2 A σ_a δ_ab + c² F
+/// ∂F/∂ψ_a       = cF + Aσ_a
+/// ∂²F/∂ψ_a∂ψ_b  = Bσ_aσ_b + cA(σ_a + σ_b) + 2Aσ_a δ_ab + c²F
 /// ```
 ///
-/// `A` and `B` are exactly the two combinations `scaled_log_kappa_derivatives`
-/// already forms, so the per-axis jet needs no radial quantity the isotropic
-/// jet does not, and — crucially — it is finite at collision: `σ` is bounded by
-/// 1 and both `A` and `B` vanish with `r`, so no `1/r` ever appears.
-///
-/// Contracting over the all-ones direction returns the isotropic jet:
-/// `Σ_a first = E F + r F_r` and `Σ_{a,b} second = E² F + (2E+1) r F_r + r² F_rr`.
+/// Nothing is divided by `r`, so both are finite at a center. The sums over all axes are the
+/// derivatives of [`scaled_log_kappa_derivatives`], because the `σ_a` sum to 1.
 #[inline(always)]
 pub(crate) fn duchon_axis_log_kappa_derivatives(
     value: f64,
@@ -204,11 +81,7 @@ pub(crate) fn duchon_axis_log_kappa_derivatives(
     (first, second)
 }
 
-/// First and second ψ derivatives of a radial scalar along `direction`.
-///
-/// The single dispatch point between the isotropic and per-axis routes: every
-/// Duchon penalty assembly consumes this and nothing else, so a route can only
-/// differ from another by its `direction`.
+/// The first and second derivative of a function of the distance along `direction`.
 #[inline(always)]
 pub(crate) fn duchon_direction_derivatives(
     direction: DuchonPsiDirection,
@@ -241,13 +114,8 @@ pub(crate) fn duchon_direction_derivatives(
     }
 }
 
-/// Normalized per-axis shares `σ_a = s_a / r²` of the anisotropic squared
-/// distance, with the symmetric convention `σ_a = 1/d` at collision.
-///
-/// At `r = 0` both `A = r F_r` and `B = r² F_rr − r F_r` vanish for every
-/// radial scalar the Duchon jets produce, so the share is multiplied by zero
-/// and the convention only has to keep `Σ_a σ_a = 1` — which is what makes the
-/// isotropic contraction identity hold at collision too.
+/// The share `σ_a` of each axis in the squared distance, from its parts. At distance 0, where the
+/// derivatives have no use for it, every axis has `1/d`, so that the shares still sum to 1.
 #[inline(always)]
 pub(crate) fn duchon_axis_shares(components: &[f64], r: f64) -> Vec<f64> {
     let d = components.len().max(1);
@@ -258,28 +126,12 @@ pub(crate) fn duchon_axis_shares(components: &[f64], r: f64) -> Vec<f64> {
     components.iter().map(|&s| s / r2).collect()
 }
 
-/// Resolve the FROZEN radial chart that every Duchon ψ-derivative is taken in.
+/// The frame `Z·V` of the kernel columns in which every derivative by the scales is taken.
 ///
-/// `build_duchon_basis` ADOPTS a data-metric radial reparameterization `V`
-/// whenever the constrained kernel block has columns and the spec carries no
-/// frozen one (#1355), then freezes it into
-/// `BasisMetadata::Duchon::radial_reparam`. The design and the penalties are
-/// assembled in `Z·V`, and every
-/// ψ-derivative on this path is a FROZEN-chart derivative: `V` is held at the
-/// cold build and replayed onto the spec at each trial κ, which is exactly what
-/// the κ-optimizer does before asking for one.
-///
-/// A spec that reaches a derivative builder WITHOUT a frozen `V` therefore does
-/// not describe the penalty its own forward build would ship — that build would
-/// compute a fresh `V(ψ)` — so differentiating in the raw `Z` chart returns the
-/// exact derivative of a DIFFERENT matrix. Nothing downstream can notice: the
-/// shapes agree and the numbers are finite. That is how three finite-difference
-/// gates came to report the chart mismatch as a 10×–290× error in the analytic
-/// derivative itself, when the derivative is exact to 1.1e-7 against a
-/// same-chart difference (#2638). Refuse instead of returning it.
-///
-/// This is the ONE place the three fold sites decide the chart, so a missing
-/// `V` cannot be absorbed silently at any of them.
+/// A fit works out the rotation `V` ([`DuchonKernel::rotation`]) once and then moves the scales
+/// with `V` held. A spec without `V` would get another one at every scale, and derivatives in the
+/// frame `Z` belong to none of those matrices: their shapes fit, their numbers are finite, and they
+/// were wrong by factors from 10 to 290 (#2638). So such a spec is refused.
 pub(crate) fn duchon_frozen_radial_chart(
     z_kernel: Array2<f64>,
     spec: &DuchonBasisSpec,
@@ -287,8 +139,6 @@ pub(crate) fn duchon_frozen_radial_chart(
 ) -> Result<Array2<f64>, BasisError> {
     let Some(v) = spec.radial_reparam.as_ref() else {
         if z_kernel.ncols() == 0 {
-            // No constrained radial columns ⇒ the forward build has nothing to
-            // rotate and adopts no `V` either, so the raw chart IS its chart.
             return Ok(z_kernel);
         }
         crate::bail_invalid_basis!(
@@ -320,12 +170,9 @@ mod end_to_end_1604_tests {
     use super::*;
     use gam_linalg::faer_ndarray::FaerEigh;
 
-    /// gam#1604 — end-to-end: a 1-D hybrid Duchon smooth with power ≥ 2 must
-    /// build successfully through the public `build_duchon_basis` path and emit
-    /// numerically-PSD penalties. Before the half-integer-ν Taylor-degree fix the
-    /// corrupted collision diagonal made the constrained native penalty
-    /// indefinite, so the build's PSD guard rejected it outright — the issue's
-    /// "any d=1 Duchon smooth with power ≥ 2 currently cannot be fitted".
+    /// A smooth of one covariate with a length scale and a power of 2 or more can be fitted, and
+    /// its penalties are not negative. The kernel's value at its center was once wrong for these,
+    /// and the build refused every one of them (gam#1604).
     #[test]
     fn d1_hybrid_duchon_power_ge_2_builds_psd() {
         // A clustered + spread 1-D sample so center spacing is non-trivial.
@@ -355,7 +202,7 @@ mod end_to_end_1604_tests {
                 "d=1 hybrid Duchon power={power} produced no penalty"
             );
             for (k, penalty) in result.active_penalties.iter().enumerate() {
-                let sym = symmetrize_penalty(&penalty.matrix);
+                let sym = symmetrize(&penalty.matrix);
                 let (evals, _) =
                     FaerEigh::eigh(&sym, faer::Side::Lower).expect("symmetric eigendecomposition");
                 let lam_min = evals.iter().copied().fold(f64::INFINITY, f64::min);
