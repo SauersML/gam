@@ -58,7 +58,6 @@ impl RemlConfig {
             // Caller (the REML runtime) populates this hint just before
             // each `execute_pirls_if_needed` call from the cached final
             // λ of the previous successful PIRLS solve.
-            initial_lm_lambda: None,
         }
     }
 }

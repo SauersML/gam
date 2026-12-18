@@ -1758,7 +1758,7 @@ fn omitted_log_likelihood_row(
 
 /// Every row's deviance geometry, on the measure `e^{log_measure_scale}`, with its
 /// log-likelihood without response-only constants.
-fn log_likelihood_rows(
+pub(super) fn log_likelihood_rows(
     y: ArrayView1<f64>,
     eta: &Array1<f64>,
     likelihood: &GlmLikelihoodSpec,
@@ -2199,6 +2199,23 @@ pub fn evaluate_full_log_likelihood_from_eta(
     let total = stable_finite_signed_sum(&rows, "full log-likelihood reduction")?;
     let pointwise = Array1::from_vec(rows);
     Ok(FullLogLikelihoodEvaluation { pointwise, total })
+}
+
+/// The normalized log-likelihood a fit reports at `eta`. A profiled Gaussian has no variance of its
+/// own (#2096), so it is read at the square of the fitted `standard_deviation`.
+pub fn fitted_log_likelihood(
+    y: ArrayView1<'_, f64>,
+    eta: ArrayView1<'_, f64>,
+    likelihood: &GlmLikelihoodSpec,
+    standard_deviation: f64,
+    priorweights: ArrayView1<'_, f64>,
+) -> Result<f64, EstimationError> {
+    use gam_problem::LikelihoodScaleMetadata as Scale;
+    let mut at_scale = likelihood.clone();
+    if matches!(at_scale.scale, Scale::ProfiledGaussian) {
+        at_scale.scale = Scale::FixedDispersion { phi: standard_deviation * standard_deviation };
+    }
+    evaluate_full_log_likelihood_from_eta(y, eta, &at_scale, priorweights).map(|value| value.total())
 }
 
 /// Exact compound-Poisson–gamma density in log-mean coordinates. A finite work

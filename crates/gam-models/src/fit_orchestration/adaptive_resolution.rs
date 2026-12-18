@@ -16,9 +16,9 @@ use rayon::prelude::*;
 /// that the working model of the current fit needs ([`needed_sizes`]), but for what all
 /// smooths may give up together ([`LOSS_PER_DEGREE_OF_FREEDOM`]). A smooth without a
 /// score proposes the next one
-/// ([`gam_terms::smooth::refined_adaptive_resolution`]). A tensor smooth
-/// proposes a split only where the residuals follow the columns it adds
-/// ([`residuals_want`]): a refit takes longer than the fit in hand. The
+/// ([`gam_terms::smooth::refined_adaptive_resolution`]). A tensor smooth and one with
+/// centers do so only where the residuals follow the columns it adds
+/// ([`residuals_follow`]): a refit takes longer than the fit in hand. The
 /// refit's REML/LAML evidence decides whether to keep a size, and only through
 /// a comparison that is valid:
 ///
@@ -132,6 +132,9 @@ fn complete_fit(
             let complete = FitConfig {
                 evidence_only: false,
                 start_log_strengths: standard.log_strengths(),
+                start_lengths: (0..standard.resolvedspec.smooth_terms.len())
+                    .map(|term| standard.learned_length(term))
+                    .collect(),
                 ..config.clone()
             };
             fit_once(formula, data, &complete)
@@ -259,16 +262,35 @@ fn certified_refinement(
     Ok(None)
 }
 
-/// The p-value of a tensor's lack-of-fit test below which its residuals ask for more columns.
+/// The p-value of a smooth's lack-of-fit test below which its residuals ask for more columns.
 ///
 /// The refit's evidence decides about the size, and this test only spares refits that would seldom
 /// be kept. So it is far above the level at which a note tells the user that a basis is too small:
-/// at that level, 0.001, 54 of 82 simulated surfaces with 400 rows that a larger basis fits better
-/// stayed at their first one.
+/// at that level, 0.001, 54 of 82 simulated surfaces with 400 rows that a larger tensor fits better
+/// stayed at their first one. Matérn smooths of six simulated surfaces were as accurate with the
+/// test as without it, and planes and bowls had a quarter of the refits.
 const REFIT_LEVEL: f64 = 0.3;
 
+/// Whether the residuals of the converged `result` follow the columns that `larger`, one of its
+/// smooths at a larger size, adds to it and to `given`. Residuals that leave no test count as a
+/// reason for more columns: the refit then decides.
+fn residuals_follow(
+    result: &StandardFitResult,
+    given: Option<&DesignMatrix>,
+    larger: &DesignMatrix,
+) -> bool {
+    let p_value = crate::fit_orchestration::drivers::refinement_lack_of_fit(
+        &result.design.design,
+        given,
+        larger,
+        &result.fit,
+    );
+    p_value.is_none_or(|p_value| p_value < REFIT_LEVEL)
+}
+
 /// The design of the level and of smooth `term` with this `basis` at `size`, without the model's
-/// other terms. `None` where the data do not carry it.
+/// other terms. Its kernel has the length that `result` learned for it. `None` where the data do
+/// not carry it.
 fn smooth_alone(
     result: &StandardFitResult,
     basis: &gam_terms::smooth::SmoothBasisSpec,
@@ -279,7 +301,7 @@ fn smooth_alone(
     let values = data.values.view();
     let mut basis = basis.clone();
     gam_terms::smooth::apply_adaptive_resolution(&mut basis, values, size).ok()?;
-    let alone = TermCollectionSpec {
+    let mut alone = TermCollectionSpec {
         linear_terms: Vec::new(),
         random_effect_terms: Vec::new(),
         smooth_terms: vec![gam_terms::smooth::SmoothTermSpec {
@@ -289,6 +311,9 @@ fn smooth_alone(
         }],
         level: result.resolvedspec.level.clone(),
     };
+    if let Some(length) = result.learned_length(term) {
+        gam_terms::smooth::set_spatial_length_scale(&mut alone, 0, length).ok()?;
+    }
     gam_terms::smooth::build_term_collection_design(values, &alone).ok()
 }
 
@@ -298,8 +323,8 @@ fn smooth_alone(
 /// Every split margin multiplies the coefficients by two, and a surface is often rough along one
 /// covariate only. So a margin is split only if the residuals also follow what its split adds to
 /// the splits of the others. Where that holds for no margin the residuals cannot tell them apart,
-/// and all are split. A design that cannot be built and residuals that leave no test count as a
-/// reason to split: the refit then decides.
+/// and all are split. A design that cannot be built counts as a reason to split: the refit then
+/// decides.
 fn margins_asked_for(
     result: &StandardFitResult,
     basis: &gam_terms::smooth::SmoothBasisSpec,
@@ -315,15 +340,7 @@ fn margins_asked_for(
     let Some(finest) = design(all) else {
         return Some(all.to_vec());
     };
-    let asked = |given: Option<&DesignMatrix>| {
-        let p_value = crate::fit_orchestration::drivers::refinement_lack_of_fit(
-            &result.design.design,
-            given,
-            &finest.design,
-            &result.fit,
-        );
-        p_value.is_none_or(|p_value| p_value < REFIT_LEVEL)
-    };
+    let asked = |given: Option<&DesignMatrix>| residuals_follow(result, given, &finest.design);
     if !asked(None) {
         return None;
     }
@@ -1024,10 +1041,16 @@ fn adaptive_refinements(
                 }
             }
         } else {
-            use AdaptiveResolution::TensorIntervals;
+            use AdaptiveResolution::{Centers, TensorIntervals};
             level = chain_proposal(&current, &support, directions, spare_rank, width);
             if level.is_none() {
                 open[term_index] = 0;
+            }
+            if let Some((larger @ Centers(_), _)) = &level
+                && smooth_alone(result, basis, term_index, data, larger)
+                    .is_some_and(|larger| !residuals_follow(result, None, &larger.design))
+            {
+                level = None;
             }
             if let (TensorIntervals(now), Some((TensorIntervals(all), _))) = (&current, &level) {
                 level = margins_asked_for(result, basis, term_index, data, now, all).map(|asked| {
@@ -1637,6 +1660,18 @@ mod adaptive_spatial_resolution_tests {
         assert_eq!(across[0], across[1]);
         assert_eq!(along_z[1], across[1]);
         assert!(along_z[0] < across[0], "{along_z:?} and {across:?}");
+    }
+
+    #[test]
+    fn only_a_surface_the_centers_cannot_follow_asks_for_a_refit() {
+        let noise = |i: f64| {
+            let turns = (0.618_033_988_749_895 * i * i).fract();
+            0.3 * (std::f64::consts::TAU * turns).sin()
+        };
+        let plane = wanted("y ~ matern(x, z)", None, noise, |x, z| x - 0.5 * z);
+        assert!(plane.is_empty(), "{plane:?}");
+        let waves = wanted("y ~ matern(x, z)", None, noise, |x, z| (20.0 * x).sin() * (20.0 * z).cos());
+        assert!(matches!(waves[..], [AdaptiveResolution::Centers(_)]), "{waves:?}");
     }
 
     #[test]

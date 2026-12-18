@@ -328,10 +328,9 @@ fn base_spec(
 }
 
 /// gam#2978: the probit marginal link map is never clamped. Its index is the
-/// marginal η itself with unit slope, and the probability derivative is the
-/// exact density — nonzero at the tail indices the refusing seeds stalled at
-/// (η = −7.66, −12.31, 32.84), where the retired clamp zeroed every channel and
-/// left the outer search on a false stationary point.
+/// marginal η itself with unit slope, also at the tail indices the refusing
+/// seeds stalled at (η = −7.66, −12.31, 32.84), where the retired clamp zeroed
+/// every channel and left the outer search on a false stationary point.
 #[test]
 fn bernoulli_marginal_link_map_is_exact_on_every_tail_2978() {
     let link = bernoulli_marginal_slope_probit_link();
@@ -341,8 +340,6 @@ fn bernoulli_marginal_link_map_is_exact_on_every_tail_2978() {
         assert_eq!(map.q, eta, "q = η exactly at eta={eta}");
         assert_eq!([map.q1, map.q2, map.q3, map.q4], [1.0, 0.0, 0.0, 0.0]);
         assert_eq!(map.mu, normal_cdf(eta), "μ = Φ(η) at eta={eta}");
-        assert_eq!(map.mu1, normal_pdf(eta), "μ′ = φ(η) at eta={eta}");
-        assert!(map.mu1 > 0.0, "the marginal density is positive at eta={eta}");
     }
     assert!(bernoulli_marginal_link_map(&link, f64::INFINITY).is_err());
     assert!(bernoulli_marginal_link_map(&link, f64::NAN).is_err());

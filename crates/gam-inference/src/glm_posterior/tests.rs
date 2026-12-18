@@ -4,12 +4,15 @@
 #![cfg(test)]
 
 use super::{
-    Cone, GlmFlatInputs, explicit_fit_hessian_for_whitening, jeffreys_log_density_and_gradient,
-    resolve_hmc_likelihood, sample_glm_posterior,
+    GlmFlatInputs, GlmPosterior, explicit_fit_hessian_for_whitening,
+    jeffreys_log_density_and_gradient, resolve_hmc_likelihood,
 };
-use crate::draws::{CHAINS, PosteriorSamples, SamplingConfig};
+use crate::draws::{CHAINS, PosteriorSampler, PosteriorSamples, SamplingConfig};
 use crate::mixing::worst_rhat_and_ess;
+use crate::truncated_gaussian::{GaussianReference, sample_reflective_hmc};
 use gam_math::probability::normal_logcdf;
+use gam_models::inference::model::SavedLinkWiggleRuntime;
+use gam_models::wiggle::CentredWarp;
 use gam_problem::types::{
     GlmLikelihoodSpec, InverseLink, LikelihoodScaleMetadata, LikelihoodSpec, LinkComponent,
     LogLikelihoodNormalization, MixtureLinkSpec, ResponseFamily, SasLinkSpec, StandardLink,
@@ -28,6 +31,33 @@ fn softplus(eta: f64) -> f64 {
 }
 
 const DRAWS: usize = 4000;
+
+/// Draws of a posterior from its mode, around the expansion `N(center, cov_scale·H⁻¹)`.
+pub(super) fn draw(
+    posterior: &GlmPosterior<'_>,
+    [mode, center]: [&Array1<f64>; 2],
+    hessian: &Array2<f64>,
+    constraints: Option<&LinearInequalityConstraints>,
+    config: &SamplingConfig,
+) -> Result<PosteriorSamples, String> {
+    let draws = sample_reflective_hmc(
+        &GaussianReference {
+            center,
+            penalized_hessian: hessian,
+            sqrt_scale: posterior.cov_scale.sqrt(),
+        },
+        mode,
+        constraints,
+        Some(&|| posterior.log_density()),
+        config.n_samples,
+        config.seed,
+    )?;
+    let sampler = PosteriorSampler::ReflectiveHmc {
+        accepted: draws.accepted,
+        proposals: CHAINS * config.n_samples,
+    };
+    Ok(draws.into_result(sampler))
+}
 
 struct Case {
     name: &'static str,
@@ -140,28 +170,24 @@ impl Case {
             .map(|floor| LinearInequalityConstraints { a: array![[0.0, 1.0]], b: array![floor] });
         let hessian =
             Array2::from_shape_fn((2, 2), |(i, j)| self.cov_scale * precision[i][j]);
-        sample_glm_posterior(
+        GlmPosterior::new(
             self.likelihood.spec.clone(),
-            &GlmFlatInputs {
+            GlmFlatInputs {
                 x: &self.x,
                 y: self.y.view(),
                 weights: self.weights.view(),
                 penalty_matrix: self.penalty.view(),
-                mode: mode.view(),
-                hessian: hessian.view(),
                 likelihood_scale: self.likelihood.scale,
                 dispersion: self.dispersion,
                 firth_bias_reduction: self.jeffreys,
                 offset: Some(self.offset.view()),
-                cone: constraints
-                    .as_ref()
-                    .map(|constraints| Cone { constraints, center: &center }),
-            },
-            &SamplingConfig {
-                n_samples: DRAWS,
-                seed,
+                warp: None,
             },
         )
+        .and_then(|posterior| {
+            let config = SamplingConfig { n_samples: DRAWS, seed };
+            draw(&posterior, [&mode, &center], &hessian, constraints.as_ref(), &config)
+        })
         .unwrap_or_else(|error| panic!("{}: {error}", self.name))
     }
 
@@ -537,6 +563,142 @@ fn draws_above_a_floor_match_quadrature() {
     );
     logit.floor = Some(0.0);
     logit.check();
+}
+
+/// A learned link bends the index `u` to `u + h(u)`. Over one span of knots its warp has one
+/// coefficient, between two walls that keep the link from falling.
+#[test]
+fn draws_of_a_learned_link_match_quadrature() {
+    let knots = vec![-5.0, -3.0, -1.0, 1.0, 3.0, 5.0];
+    let warp = CentredWarp::new(&Array1::from_vec(knots.clone()), 2).expect("a warp");
+    assert_eq!(warp.width(), 1);
+    let link = SavedLinkWiggleRuntime { knots, degree: 2, beta: vec![0.0], centred: true };
+    let walls = link.never_falling().expect("the walls of the warp");
+    let constraints = LinearInequalityConstraints {
+        a: Array2::from_shape_fn((walls.b.len(), 2), |(row, column)| {
+            if column == 1 { walls.a[[row, 0]] } else { 0.0 }
+        }),
+        b: walls.b.clone(),
+    };
+    let bounds = walls.a.column(0).to_owned();
+    let limit = |rising: bool| {
+        let rows = bounds.iter().zip(&walls.b).filter(|(a, _)| (**a > 0.0) == rising);
+        rows.map(|(a, b)| b / a).fold(None, |worst: Option<f64>, bound| {
+            Some(worst.map_or(bound, |w| if rising { w.max(bound) } else { w.min(bound) }))
+        })
+    };
+    let (low, high) = (limit(true).expect("a lower wall"), limit(false).expect("an upper wall"));
+
+    let y = array![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0];
+    let n = y.len();
+    let x = Array2::from_shape_fn((n, 1), |(i, _)| -2.5 + 5.0 * i as f64 / (n - 1) as f64);
+    let penalty = array![[0.5, 0.0], [0.0, 0.1]];
+    let rows = |slope: f64| {
+        let index = x.column(0).mapv(|x| slope * x);
+        let bends = warp.basis(index.view(), 0).expect("the warp").column(0).to_owned();
+        (index, bends)
+    };
+    let density = |(index, bends): &(Array1<f64>, Array1<f64>), slope: f64, bend: f64| -> f64 {
+        let likelihood: f64 = (0..n)
+            .map(|i| index[i] + bend * bends[i])
+            .zip(&y)
+            .map(|(eta, y)| y * eta - softplus(eta))
+            .sum();
+        likelihood - 0.5 * (penalty[[0, 0]] * slope * slope + penalty[[1, 1]] * bend * bend)
+    };
+    let cells = 800;
+    let slope_at = |i: usize| -9.0 + 18.0 * (i as f64 + 0.5) / cells as f64;
+    let bend_at = |j: usize| low + (high - low) * (j as f64 + 0.5) / cells as f64;
+    let mut grid = Array2::<f64>::zeros((cells, cells));
+    for (i, mut line) in grid.rows_mut().into_iter().enumerate() {
+        let slope = slope_at(i);
+        let at = rows(slope);
+        for (j, cell) in line.iter_mut().enumerate() {
+            *cell = density(&at, slope, bend_at(j));
+        }
+    }
+    let ((i, j), &peak) = grid
+        .indexed_iter()
+        .max_by(|one, other| one.1.total_cmp(other.1))
+        .expect("a grid");
+    for edge in [grid.row(0), grid.row(cells - 1)] {
+        assert!(edge.iter().all(|value| value - peak < -14.0), "the grid cuts the posterior");
+    }
+    let mode = array![slope_at(i), bend_at(j)];
+    let h = 1e-3;
+    let near = |a: f64, b: f64| {
+        let slope = mode[0] + a * h;
+        density(&rows(slope), slope, mode[1] + b * h)
+    };
+    let mixed = near(1.0, 1.0) - near(1.0, -1.0) - near(-1.0, 1.0) + near(-1.0, -1.0);
+    let straight = |plus: f64, minus: f64| (2.0 * near(0.0, 0.0) - plus - minus) / (h * h);
+    let hessian = array![
+        [straight(near(1.0, 0.0), near(-1.0, 0.0)), -mixed / (4.0 * h * h)],
+        [-mixed / (4.0 * h * h), straight(near(0.0, 1.0), near(0.0, -1.0))],
+    ];
+
+    let likelihood = GlmLikelihoodSpec {
+        spec: LikelihoodSpec {
+            response: ResponseFamily::Binomial,
+            link: InverseLink::Standard(StandardLink::Logit),
+        },
+        scale: UNIT,
+    };
+    let dispersion = dispersion_from_likelihood(&likelihood, None).expect("a dispersion");
+    let ones = Array1::ones(n);
+    let posterior = GlmPosterior::new(
+        likelihood.spec,
+        GlmFlatInputs {
+            x: &x,
+            y: y.view(),
+            weights: ones.view(),
+            penalty_matrix: penalty.view(),
+            likelihood_scale: UNIT,
+            dispersion,
+            firth_bias_reduction: false,
+            offset: None,
+            warp: Some(&warp),
+        },
+    )
+    .expect("the posterior of a learned link");
+    let config = SamplingConfig { n_samples: DRAWS, seed: 34 };
+    let draws = draw(&posterior, [&mode, &mode], &hessian, Some(&constraints), &config)
+        .expect("draws of a learned link");
+    assert!(draws.converged, "rhat {} ess {}", draws.rhat, draws.ess);
+    let acceptance = draws.sampler.acceptance_rate().expect("a Metropolis test");
+    assert!(acceptance > 0.6, "acceptance {acceptance}");
+    let inside = |bend: &f64| *bend > low - 1e-9 && *bend < high + 1e-9;
+    assert!(draws.samples.column(1).iter().all(inside), "a draw has a falling link");
+
+    let weights = grid.mapv(|value| (value - peak).exp());
+    let mass = weights.sum();
+    // An edge between two cells.
+    let middle = 0.5 * (low + high);
+    let functionals: [(&str, &dyn Fn(f64, f64) -> f64); 5] = [
+        ("slope", &|slope, _| slope),
+        ("bend", &|_, bend| bend),
+        ("square of the slope", &|slope, _| slope * slope),
+        ("square of the bend", &|_, bend| bend * bend),
+        ("mass of the upper bends", &|_, bend| f64::from(u8::from(bend > middle))),
+    ];
+    for (what, of) in functionals {
+        let average = |of: &dyn Fn(f64, f64) -> f64| {
+            let total: f64 = weights
+                .indexed_iter()
+                .map(|((i, j), weight)| weight * of(slope_at(i), bend_at(j)))
+                .sum();
+            total / mass
+        };
+        let exact = average(of);
+        let spread = average(&|slope, bend| (of(slope, bend) - exact).powi(2)).sqrt();
+        let values = Array3::from_shape_fn((CHAINS, DRAWS, 1), |(c, d, _)| {
+            let row = draws.samples.row(c * DRAWS + d);
+            of(row[0], row[1])
+        });
+        let (_, ess) = worst_rhat_and_ess(values.view());
+        let z = (values.mean().expect("draws") - exact) / (spread / ess.sqrt());
+        assert!(z.abs() < 5.0, "{what}: {z} errors from {exact}, ess {ess}");
+    }
 }
 
 /// The penalty of a profiled Gaussian carries the residual variance that its
@@ -1005,32 +1167,23 @@ fn a_jeffreys_prior_without_a_fisher_weight_jet_is_refused() {
     let y = array![1.0, 2.0, 0.0, 3.0];
     let w = array![1.0, 1.0, 1.0, 1.0];
     let penalty = array![[0.2, 0.0], [0.0, 0.4]];
-    let mode = array![0.0, 0.0];
-    let hessian = array![[1.5, 0.1], [0.1, 1.2]];
-    let cfg = SamplingConfig {
-        n_samples: 20,
-        seed: 111,
-    };
 
-    let err = match sample_glm_posterior(
+    let err = match GlmPosterior::new(
         LikelihoodSpec {
             response: ResponseFamily::Poisson,
             link: InverseLink::Standard(StandardLink::Log),
         },
-        &GlmFlatInputs {
+        GlmFlatInputs {
             x: &x,
             y: y.view(),
             weights: w.view(),
             penalty_matrix: penalty.view(),
-            mode: mode.view(),
-            hessian: hessian.view(),
             likelihood_scale: LikelihoodScaleMetadata::FixedDispersion { phi: 1.0 },
             dispersion: Dispersion::UNIT,
             firth_bias_reduction: true,
             offset: None,
-            cone: None,
+            warp: None,
         },
-        &cfg,
     ) {
         Ok(_) => panic!("Poisson Firth should be rejected explicitly"),
         Err(err) => err,
@@ -1045,40 +1198,9 @@ fn a_jeffreys_prior_without_a_fisher_weight_jet_is_refused() {
 #[test]
 fn too_few_draws_for_the_diagnostics_are_refused() {
     // #399: split R-hat and ESS need four draws per chain.
-    let x = array![[1.0], [1.0], [1.0]];
-    let y = array![0.5, -0.5, 1.0];
-    let weights = array![1.0, 1.0, 1.0];
-    let penalty = array![[0.25]];
-    let mode = array![0.0];
-    let hessian = array![[1.25]];
-
     for bad_samples in [0usize, 1, 2, 3] {
-        let cfg = SamplingConfig {
-            n_samples: bad_samples,
-            seed: 222,
-        };
-
-        let err = sample_glm_posterior(
-            LikelihoodSpec {
-                response: ResponseFamily::Gaussian,
-                link: InverseLink::Standard(StandardLink::Identity),
-            },
-            &GlmFlatInputs {
-                x: &x,
-                y: y.view(),
-                weights: weights.view(),
-                penalty_matrix: penalty.view(),
-                mode: mode.view(),
-                hessian: hessian.view(),
-                likelihood_scale: UNIT,
-                dispersion: Dispersion::UNIT,
-                firth_bias_reduction: false,
-                offset: None,
-                cone: None,
-            },
-            &cfg,
-        )
-        .expect_err("too-few samples must be rejected before sampling");
+        let cfg = SamplingConfig { n_samples: bad_samples, seed: 222 };
+        let err = cfg.validate().expect_err("too few draws must be refused");
 
         assert!(
             err.contains("n_samples must be >= 4"),

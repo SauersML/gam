@@ -2,7 +2,7 @@
 // derivative jet, in BOTH outer coordinates `ψ = (κ, η)` with `η = ln ℓ`.
 //
 // The κ profile is the route #2458 is about: it was declaring
-// `DeclaredHessianForm::Unavailable` and being held to a raw gradient band with
+// `Derivative::Unavailable` and being held to a raw gradient band with
 // no derivation, while the routes that could supply curvature ran a derived,
 // far more permissive criterion. It now supplies an exact Hessian, and an
 // incorrect second derivative here would not produce a wrong fit — it would

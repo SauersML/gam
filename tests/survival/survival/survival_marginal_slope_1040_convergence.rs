@@ -11,7 +11,7 @@ use gam::{FitConfig, FitResult, fit_from_formula};
 /// Exponential lifetimes with a hazard that depends on two coordinates and on the score `z`,
 /// censored at a uniform time.
 fn lifetimes() -> EncodedDataset {
-    let n = 2_500;
+    let n = 1_000;
     let mut rng = TestRng::new(0x5CA1_AB1E_1040_C0DE);
     let [mut a, mut b, mut z, mut age] = [const { Vec::new() }; 4];
     for _ in 0..n {

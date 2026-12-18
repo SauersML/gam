@@ -15,7 +15,7 @@ use super::*;
 pub(crate) struct InnerProgressFeedback {
     /// Count of accepted outer steps observed via the `OuterAcceptObserver`
     /// plugged into `opt`'s solver. Routes that see trial-and-rejection probing
-    /// (ARC dense, matrix-free TR) count only accepted steps here; the
+    /// (ARC) count only accepted steps here; the
     /// custom-family joint path reads it to key its warm start (#2668).
     pub accepted_iter: Arc<AtomicUsize>,
     pub last_iters: Arc<AtomicUsize>,

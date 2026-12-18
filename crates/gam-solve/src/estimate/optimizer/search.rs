@@ -2,7 +2,7 @@
 //! parameters of a flexible link or of the likelihood.
 
 use super::*;
-use crate::estimate::evaluation::materialize_link_outer_hessian;
+use crate::estimate::evaluation::link_outer_hessian;
 use crate::estimate::external_options::resolved_external_inverse_link;
 use crate::estimate::reml::reml_outer_engine::EvalMode;
 use crate::estimate::rho_domain::{PenaltyRangeGrams, ResolvabilityDomain, precision_box};
@@ -11,7 +11,7 @@ use crate::rho_optimizer::{
     InnerProgressFeedback, OuterEvalOrder, OuterProblem, OuterResult, SeedOutcome,
     probe_face_for_a_lower_basin,
 };
-use gam_problem::{DeclaredHessianForm, Derivative, EfsEval, HessianValue, OrderedRhoBounds, OuterEval};
+use gam_problem::{Derivative, EfsEval, OrderedRhoBounds, OuterEval};
 use std::sync::atomic::AtomicUsize;
 
 /// What every search of one fit reads.
@@ -48,7 +48,7 @@ impl SearchProblem<'_> {
             .with_psi_dim(tail)
             .with_preliminary(self.preliminary)
             .with_gradient(Derivative::Analytic)
-            .with_hessian(DeclaredHessianForm::Either)
+            .with_hessian(Derivative::Analytic)
             // The EFS step models the penalty traces of the gradient. The
             // constrained Laplace term adds a part that is no penalty trace, so
             // its fixed point belongs to another criterion (gam#2765).
@@ -261,7 +261,7 @@ impl SearchProblem<'_> {
                     Ok(OuterEval {
                         cost: result.cost,
                         gradient,
-                        hessian: HessianValue::Dense(materialize_link_outer_hessian(
+                        hessian: Some(link_outer_hessian(
                             result.hessian,
                             dim,
                         )?),

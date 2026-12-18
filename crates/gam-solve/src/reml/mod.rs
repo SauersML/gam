@@ -51,7 +51,7 @@ mod tests {
     use gam_problem::{
         GlmLikelihoodSpec, InverseLink, LikelihoodSpec, ResponseFamily, StandardLink,
     };
-    use gam_problem::{HessianValue, OuterEval};
+    use gam_problem::OuterEval;
     use gam_terms::basis::ImplicitDesignPsiDerivative;
     use ndarray::{Array1, Array2, array, s};
     use std::sync::Arc;
@@ -632,14 +632,11 @@ mod tests {
         Ok((
             cost,
             gradient,
-            hessian
-                .materialize_dense()
-                .map_err(|error| EstimationError::RemlOptimizationFailed(error.to_string()))?
-                .ok_or_else(|| {
-                    EstimationError::RemlOptimizationFailed(
-                        "joint hyper Hessian requested but unavailable".to_string(),
-                    )
-                })?,
+            hessian.ok_or_else(|| {
+                EstimationError::RemlOptimizationFailed(
+                    "joint hyper Hessian requested but unavailable".to_string(),
+                )
+            })?,
         ))
     }
 
@@ -751,7 +748,7 @@ mod tests {
         let eval = OuterEval {
             cost: 3.5,
             gradient: array![1.0, -2.0],
-            hessian: HessianValue::Unavailable,
+            hessian: None,
             inner_beta_hint: None,
         };
 
@@ -762,7 +759,7 @@ mod tests {
             .expect("first-order outer eval should be cached");
         assert_eq!(cached.cost, eval.cost);
         assert_eq!(cached.gradient, eval.gradient);
-        assert!(matches!(cached.hessian, HessianValue::Unavailable));
+        assert!(cached.hessian.is_none());
 
         cache.invalidate_eval_bundle();
         assert!(
@@ -782,7 +779,7 @@ mod tests {
         let eval = OuterEval {
             cost: 3.5,
             gradient: array![1.0, -2.0],
-            hessian: HessianValue::Unavailable,
+            hessian: None,
             inner_beta_hint: None,
         };
         let criterion = capture::CertificateCriterion {
@@ -843,7 +840,7 @@ mod tests {
         let make_eval = |seed: f64| OuterEval {
             cost: (seed * std::f64::consts::PI).sin() / 3.0 - seed,
             gradient: array![seed, -seed * 2.0, seed.recip()],
-            hessian: HessianValue::Unavailable,
+            hessian: None,
             inner_beta_hint: Some(array![seed + 0.5, seed - 0.5]),
         };
         let bits_eq = |a: &OuterEval, b: &OuterEval| -> bool {
@@ -1562,7 +1559,7 @@ mod tests {
             )
             .expect("outer Hessian eval should succeed");
         assert!(
-            outer.hessian.is_analytic(),
+            outer.hessian.is_some(),
             "outer planner should request and return an analytic Hessian"
         );
         let bundle = state.obtain_eval_bundle(&rho).expect("exact firth bundle");
@@ -1658,8 +1655,8 @@ mod tests {
             )
             .expect("analytic Hessian eval");
         let h = match eval.hessian {
-            HessianValue::Dense(hessian) => hessian,
-            HessianValue::Operator(_) | HessianValue::Unavailable => {
+            Some(hessian) => hessian,
+            None => {
                 panic!("expected dense analytic Hessian")
             }
         };
@@ -2241,12 +2238,7 @@ mod tests {
             let result = state
                 .evaluate_unified_with_psi_ext(&array![theta[0]], None, mode, &hyper_dirs)
                 .expect("criterion");
-            let hessian = result.hessian.materialize_dense().expect("dense Hessian");
-            (
-                result.cost,
-                result.gradient.expect("gradient"),
-                hessian,
-            )
+            (result.cost, result.gradient.expect("gradient"), result.hessian)
         }
 
         fn assert_derivatives_match_central_differences(&self, theta: [f64; 3], label: &str) {
@@ -4507,8 +4499,8 @@ pub(crate) struct PirlsLruCache {
     // Stored tuple: (compacted result, last-touched clock, estimated bytes).
     pub(crate) map: HashMap<Vec<u64>, (Arc<PirlsResult>, u64, usize)>,
     /// The entries of `map` that are seed-independent solves, each with the
-    /// inner problem it solved (#4595): a cold solve, from no warm start, no
-    /// damping hint and no first-step Gram, that reached a certified minimum.
+    /// inner problem it solved (#4595): a cold solve, from no warm start and no
+    /// first-step Gram, that reached a certified minimum.
     /// Such a solve is a function of its key and that problem alone, so an outer
     /// restart that forgets the search path may keep it (see
     /// [`Self::retain_seed_independent`]).
@@ -5314,19 +5306,6 @@ pub(crate) struct RemlState<'a> {
     /// Default 0 / false.
     pub(crate) last_inner_iters: Arc<AtomicUsize>,
     pub(crate) last_inner_converged: Arc<AtomicBool>,
-
-    /// Persisted Levenberg-Marquardt damping coefficient from the most
-    /// recent successful PIRLS solve, bit-packed into an `AtomicU64`
-    /// (`f64::to_bits` low 64 bits). Read at the start of
-    /// `execute_pirls_if_needed` and written into the
-    /// `PirlsConfig::initial_lm_lambda` hint so the inner Newton seeds
-    /// `λ_LM` near the damping the previous solve discovered, instead
-    /// of cold-starting at `1e-6` and burning 4-6 halving steps to
-    /// recover. `0` (the default) signals "no hint"; the inner solver
-    /// clamps any positive hint into `[1e-6, 1e-3]` so a stale value
-    /// cannot destabilize the next solve. Reset on `reset_surface` and
-    /// on failed solves.
-    pub(crate) last_pirls_lm_lambda: Arc<AtomicU64>,
 
     /// The negative-binomial `θ` every inner solve holds, bit-packed `f64`
     /// (`f64::to_bits`), `0` before it is set: the inner solve must not move a `θ`

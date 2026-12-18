@@ -26,8 +26,8 @@ use super::{
     ORTHANT_MOMENT_RELATIVE_TOLERANCE, ORTHANT_MOMENT_REPLICATES, log1mexp_of_log_removed_mass,
     scalar_truncated_moments,
 };
-use gam_linalg::faer_ndarray::{FaerArrayView, FaerLu, array1_to_col_matmut};
-use gam_linalg::triangular::{CholeskyGuard, cholesky_factor_in_place};
+use faer::Side;
+use gam_linalg::faer_ndarray::{FaerArrayView, FaerCholesky, FaerLu, array1_to_col_matmut};
 use gam_linalg::utils::splitmix64_hash;
 use gam_math::probability::{
     normal_cdf_and_pdf, normal_logsf, standard_normal_quantile_from_log_cdf,
@@ -631,8 +631,9 @@ fn ordered_face(
     covariance: &Array2<f64>,
 ) -> Result<OrderedFace, String> {
     let q = mean.len();
-    let Some(root) = cholesky_factor_in_place(covariance.view(), CholeskyGuard::FiniteStrict) else {
-        return Err("the constraint-normal covariance is not positive definite".to_string());
+    let root = match covariance.cholesky(Side::Lower) {
+        Ok(factor) if factor.diag().iter().all(|pivot| pivot.is_finite()) => factor.lower_triangular(),
+        _ => return Err("the constraint-normal covariance is not positive definite".to_string()),
     };
     let axes = Array2::<f64>::eye(q);
     let normals = ndarray::concatenate![Axis(0), axes.view(), walls.a.view()];

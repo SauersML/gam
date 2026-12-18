@@ -9,6 +9,9 @@ use gam_linalg::faer_ndarray::{
 use gam_linalg::matrix::array2_bits_fingerprint;
 
 use gam_linalg::roundoff::{UNIT_ROUNDOFF, accumulation_growth};
+use gam_linalg::triangular::{
+    back_substitution_lower_transpose_matrix, forward_substitution_lower_matrix,
+};
 use gam_problem::StationarityStandard;
 use gam_terms::construction::CanonicalPenalty;
 use gam_terms::smooth::BlockwisePenalty;
@@ -518,10 +521,7 @@ impl GaussianRemlBlocksProfile {
         let mut hessian_magnitude = Array2::<f64>::zeros((f_blocks, f_blocks));
         for k in 0..f_blocks {
             for j in 0..f_blocks {
-                let trace_pair = gam_linalg::utils::trace_of_product(
-                    rp_matrices[k].view(),
-                    rp_matrices[j].view(),
-                );
+                let trace_pair = gam_linalg::dense::trace_product(&rp_matrices[k], &rp_matrices[j]);
                 let beta_pk_r_pj_beta = p_betas[k].dot(&inverse.dot(&p_betas[j]));
                 let diagonal_trace = if k == j { t_values[k] } else { 0.0 };
                 let diagonal_energy = if k == j { b_values[k] } else { 0.0 };
@@ -3309,7 +3309,7 @@ pub(crate) fn gaussian_reml_eigen_cache_from_lower(
             natural_eigenvectors[[row, col]] * natural_eigenvalues[col].sqrt()
         }
     });
-    let whitened_root = solve_lower_triangular_matrix(&lower, &root_transpose)?;
+    let whitened_root = forward_substitution_lower_matrix(&lower, &root_transpose);
     let (_, singular, vt) = whitened_root
         .t()
         .svd(false, true)
@@ -3345,7 +3345,7 @@ pub(crate) fn gaussian_reml_eigen_cache_from_lower(
     penalty_eigenvalues.slice_mut(s![..nullity]).fill(0.0);
     let logdet_penalty_positive = natural_eigenvalues.iter().skip(nullity)
         .map(|value| value.ln()).sum();
-    let coefficient_basis = solve_upper_triangular_matrix(&lower.t().to_owned(), &eigenvectors)?;
+    let coefficient_basis = back_substitution_lower_transpose_matrix(&lower, &eigenvectors);
 
     Ok(GaussianRemlEigenCache {
         penalty_eigenvalues,
@@ -4686,71 +4686,6 @@ fn evaluate_reml_parts(
     eval
 }
 
-fn solve_lower_triangular_matrix(
-    lower: &Array2<f64>,
-    rhs: &Array2<f64>,
-) -> Result<Array2<f64>, EstimationError> {
-    let n = lower.nrows();
-    if lower.ncols() != n || rhs.nrows() != n {
-        crate::bail_invalid_estim!("lower-triangular solve dimension mismatch");
-    }
-    if let Some(out) = gam_gpu::try_solve_lower_triangular_matrix(lower.view(), rhs.view()) {
-        return Ok(out);
-    }
-    let mut out = Array2::<f64>::zeros(rhs.dim());
-    for col in 0..rhs.ncols() {
-        for i in 0..n {
-            let mut value = rhs[[i, col]];
-            for k in 0..i {
-                value -= lower[[i, k]] * out[[k, col]];
-            }
-            let diag = lower[[i, i]];
-            if !(diag.is_finite() && diag.abs() > 0.0) {
-                return Err(EstimationError::SingularFactorPivot {
-                    context: "lower-triangular solve",
-                    index: i,
-                    pivot: diag,
-                });
-            }
-            out[[i, col]] = value / diag;
-        }
-    }
-    Ok(out)
-}
-
-fn solve_upper_triangular_matrix(
-    upper: &Array2<f64>,
-    rhs: &Array2<f64>,
-) -> Result<Array2<f64>, EstimationError> {
-    let n = upper.nrows();
-    if upper.ncols() != n || rhs.nrows() != n {
-        crate::bail_invalid_estim!("upper-triangular solve dimension mismatch");
-    }
-    if let Some(out) = gam_gpu::try_solve_upper_triangular_matrix(upper.view(), rhs.view()) {
-        return Ok(out);
-    }
-    let mut out = Array2::<f64>::zeros(rhs.dim());
-    for col in 0..rhs.ncols() {
-        for i_rev in 0..n {
-            let i = n - 1 - i_rev;
-            let mut value = rhs[[i, col]];
-            for k in (i + 1)..n {
-                value -= upper[[i, k]] * out[[k, col]];
-            }
-            let diag = upper[[i, i]];
-            if !(diag.is_finite() && diag.abs() > 0.0) {
-                return Err(EstimationError::SingularFactorPivot {
-                    context: "upper-triangular solve",
-                    index: i,
-                    pivot: diag,
-                });
-            }
-            out[[i, col]] = value / diag;
-        }
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5785,7 +5720,7 @@ mod tests {
         penalty: &Array2<f64>,
     ) -> (GaussianRemlEigenCache, Array2<f64>, Array1<f64>) {
         let lower = gram.cholesky(Side::Lower).unwrap().lower_triangular();
-        let head = solve_lower_triangular_matrix(&lower, rhs).unwrap();
+        let head = forward_substitution_lower_matrix(&lower, rhs);
         let cache = gaussian_reml_eigen_cache_from_lower(
             lower,
             penalty.view(),
@@ -6298,12 +6233,8 @@ mod tests {
                 let rhs = fast_xt_diag_y(design, &weight, &y);
                 let ridge = Array2::<f64>::eye(p_block) * lambda;
                 let hessian = canonicalize_penalty((&gram + &ridge).view());
-                let lower = hessian
-                    .cholesky(Side::Lower)
-                    .expect("the block Hessian factors")
-                    .lower_triangular();
-                let forward = solve_lower_triangular_matrix(&lower, &rhs).unwrap();
-                let beta = solve_upper_triangular_matrix(&lower.t().to_owned(), &forward).unwrap();
+                let factor = hessian.cholesky(Side::Lower).expect("the block Hessian factors");
+                let beta = factor.solve_mat(&rhs);
                 explained += (&rhs * &beta).sum();
             }
             let subtraction = ywy - explained;
@@ -6409,6 +6340,18 @@ mod tests {
         Coefficient(usize, usize),
         Fitted(usize, usize),
         Edf,
+    }
+
+    impl ForwardScalar {
+        fn of(self, fit: &GaussianRemlMultiResult) -> f64 {
+            match self {
+                Self::Lambda => fit.lambda,
+                Self::RemlScore => fit.reml_score,
+                Self::Coefficient(row, col) => fit.coefficients[[row, col]],
+                Self::Fitted(row, col) => fit.fitted[[row, col]],
+                Self::Edf => fit.edf,
+            }
+        }
     }
 
     fn finite_difference_design() -> Array2<f64> {
@@ -6589,13 +6532,7 @@ mod tests {
             None,
         )
         .ok()?;
-        Some(match target {
-            ForwardScalar::Lambda => fit.lambda,
-            ForwardScalar::RemlScore => fit.reml_score,
-            ForwardScalar::Coefficient(row, col) => fit.coefficients[[row, col]],
-            ForwardScalar::Fitted(row, col) => fit.fitted[[row, col]],
-            ForwardScalar::Edf => fit.edf,
-        })
+        Some(target.of(&fit))
     }
 
     fn one_hot_objective(
@@ -7034,36 +6971,42 @@ mod tests {
             ForwardScalar::Fitted(4, 0),
             ForwardScalar::Edf,
         ];
-        for target in targets {
+        // One fit at a shifted table gives all targets, so the fits of one direction are kept.
+        let differences = |shifted: &dyn Fn(f64) -> [Array2<f64>; 2], weight_step: f64| {
+            let mut fits = std::collections::HashMap::new();
+            targets.map(|target| {
+                adaptive_central_difference(|delta| {
+                    let fit = fits.entry(delta.to_bits()).or_insert_with(|| {
+                        let [x, y] = shifted(delta);
+                        let weights = &weights + &(&w_direction * (weight_step * delta));
+                        gaussian_reml_multi_closed_form_with_cache(
+                            x.view(),
+                            y.view(),
+                            penalty.view(),
+                            Some(weights.view()),
+                            Some(0.85),
+                            None,
+                        )
+                        .expect("finite-difference forward fit")
+                    });
+                    target.of(fit)
+                })
+            })
+        };
+        let by_x = differences(&|delta| [&x + &(&x_direction * delta), y.clone()], 0.0);
+        let by_y = differences(&|delta| [x.clone(), &y + &(&y_direction * delta)], 0.0);
+        let by_weight = differences(&|_| [x.clone(), y.clone()], 1.0);
+        for (k, target) in targets.into_iter().enumerate() {
             let backward =
                 one_hot_backward(x.view(), y.view(), penalty.view(), weights.view(), target);
-            let fd_x = adaptive_central_difference(|delta| {
-                let candidate = &x + &(&x_direction * delta);
-                one_hot_objective(candidate.view(), y.view(), penalty.view(), weights.view(), target)
-            });
-            assert_fd_close(
-                &format!("p>n target={target:?} X direction"),
-                (&backward.grad_x * &x_direction).sum(),
-                fd_x,
-            );
-            let fd_y = adaptive_central_difference(|delta| {
-                let candidate = &y + &(&y_direction * delta);
-                one_hot_objective(x.view(), candidate.view(), penalty.view(), weights.view(), target)
-            });
-            assert_fd_close(
-                &format!("p>n target={target:?} y direction"),
-                (&backward.grad_y * &y_direction).sum(),
-                fd_y,
-            );
-            let fd_w = adaptive_central_difference(|delta| {
-                let candidate = &weights + &(&w_direction * delta);
-                one_hot_objective(x.view(), y.view(), penalty.view(), candidate.view(), target)
-            });
-            assert_fd_close(
-                &format!("p>n target={target:?} weight direction"),
-                backward.grad_weights.dot(&w_direction),
-                fd_w,
-            );
+            for (what, analytic, difference) in [
+                ("X", (&backward.grad_x * &x_direction).sum(), by_x[k]),
+                ("y", (&backward.grad_y * &y_direction).sum(), by_y[k]),
+                ("weight", backward.grad_weights.dot(&w_direction), by_weight[k]),
+            ] {
+                let label = format!("p>n target={target:?} {what} direction");
+                assert_fd_close(&label, analytic, difference);
+            }
         }
     }
 
@@ -7887,7 +7830,7 @@ pub fn gaussian_reml_fit_blocks_backward_analytic(
     for i in 0..f_blocks {
         for j in 0..f_blocks {
             trace_pairs[[i, j]] =
-                gam_linalg::utils::trace_of_product(rp_matrices[i].view(), rp_matrices[j].view());
+                gam_linalg::dense::trace_product(&rp_matrices[i], &rp_matrices[j]);
         }
     }
 

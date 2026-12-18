@@ -347,7 +347,7 @@ pub(crate) fn joint_outer_evaluate(
         Some("gradient")
     } else {
         match &result.hessian {
-            gam_problem::HessianValue::Dense(hessian)
+            Some(hessian)
                 if hessian.iter().any(|value| !value.is_finite()) =>
             {
                 Some("Hessian")
@@ -360,13 +360,13 @@ pub(crate) fn joint_outer_evaluate(
             reason: format!("joint outer evaluation produced a non-finite {quantity}"),
         });
     }
-    if gradient.len() != dimension || result.hessian.dim().is_some_and(|dim| dim != dimension) {
+    if gradient.len() != dimension || result.hessian.as_ref().is_some_and(|h| h.nrows() != dimension) {
         return Err(CustomFamilyError::DimensionMismatch {
             reason: format!(
                 "joint outer evaluation returned {} gradient and {:?} Hessian coordinates, \
                  expected {dimension}",
                 gradient.len(),
-                result.hessian.dim()
+                result.hessian.as_ref().map(|h| h.nrows())
             ),
         });
     }

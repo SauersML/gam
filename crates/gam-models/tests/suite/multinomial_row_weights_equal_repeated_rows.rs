@@ -14,7 +14,7 @@ use gam_custom_family::{
     evaluate_custom_family_joint_hyper,
 };
 use gam_models::MultinomialFamily;
-use gam_problem::{EvalMode, HessianValue, PenaltyMatrix};
+use gam_problem::{EvalMode, PenaltyMatrix};
 use ndarray::{Array1, Array2, array};
 use std::sync::Arc;
 
@@ -129,7 +129,7 @@ fn check_weights_equal_repeated_rows(armed: bool) {
                 r.gradient[axis]
             );
         }
-        let (HessianValue::Dense(wh), HessianValue::Dense(rh)) = (&w.outer_hessian, &r.outer_hessian)
+        let (Some(wh), Some(rh)) = (&w.outer_hessian, &r.outer_hessian)
         else {
             panic!("small multinomial must supply dense exact outer curvature");
         };

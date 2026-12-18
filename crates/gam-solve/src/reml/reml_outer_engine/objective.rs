@@ -122,7 +122,7 @@ pub(crate) fn reml_laml_evaluate(
         ift_residual_energy,
         inner_polish_step,
         gradient: None,
-        hessian: gam_problem::HessianValue::Unavailable,
+        hessian: None,
         hessian_absence: Some(OuterHessianAbsence::NotRequested),
         ext_mode_response_cols: None,
         inner_mode_fold,
@@ -236,7 +236,7 @@ pub(crate) fn reml_laml_evaluate(
         mode_kernel.dim(),
         started.elapsed().as_secs_f64(),
     );
-    result.hessian = gam_problem::HessianValue::Dense(hessian);
+    result.hessian = Some(hessian);
     result.hessian_absence = None;
     Ok(result)
 }

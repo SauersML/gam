@@ -245,21 +245,20 @@ class LargeScaleRunnerTests(unittest.TestCase):
             stderr = (
                 "[HEARTBEAT] elapsed=1.2s cmd='gam ...' pid=42 cpu=10% mem=2%\n"
                 "[OUTER] reml outer: n_params=6, gradient=Analytic, hessian=Analytic"
-                " -> solver=Arc, search_hessian_source=Analytic"
-                " [solver=Arc;hessian=Analytic;matrix-free=true]\n"
+                " -> solver=Arc, search_hessian_source=Analytic\n"
                 "some unrelated stderr noise mentioning solver=Cheese\n"
                 "[OUTER] aux outer: n_params=2, gradient=Analytic, hessian=Unavailable"
                 " -> solver=Bfgs, search_hessian_source=BfgsApprox"
-                " [solver=Bfgs;hessian=BfgsApprox;matrix-free=false] [no Hessian: BFGS approximation]\n"
+                " [no Hessian: BFGS approximation]\n"
             )
             _RUNNER._append_routing_lines(tmp, stderr)
             captured = tmp.read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(captured), 2, captured)
             self.assertIn(
-                "solver=Arc;hessian=Analytic;matrix-free=true", captured[0]
+                "solver=Arc, search_hessian_source=Analytic", captured[0]
             )
             self.assertIn(
-                "solver=Bfgs;hessian=BfgsApprox;matrix-free=false", captured[1]
+                "solver=Bfgs, search_hessian_source=BfgsApprox", captured[1]
             )
             self.assertNotIn("HEARTBEAT", "\n".join(captured))
             self.assertNotIn("Cheese", "\n".join(captured))

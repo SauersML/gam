@@ -9,4 +9,3 @@ mod lognormal_frailty_kernel;
 mod multinomial_uncertainty;
 mod periodic_and_boundary_bases;
 mod scale_predictor_se;
-mod subsampled_outer_score;

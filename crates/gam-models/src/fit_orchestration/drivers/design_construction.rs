@@ -3021,6 +3021,7 @@ fn fit_bounded_term_collection_with_design(
         );
     }
 
+    let family = gam_solve::estimate::with_link_state(family, options)?;
     let glm_likelihood = gam_problem::GlmLikelihoodSpec::canonical(family);
     let resolved_likelihood_scale = glm_likelihood
         .resolved_scale()
@@ -3178,8 +3179,8 @@ fn fit_bounded_term_collection_with_design(
         .map_err(EstimationError::InvalidInput)?;
     let beta_user = conditioning.backtransform_beta(&beta_user_internal);
 
-    // `eta_state` is read at unit dispersion (deviance and working weights on
-    // the unscaled contract); the precision is the fitted curvature lifted back
+    // `eta_state` is read at unit dispersion (working weights on the unscaled
+    // contract); the precision is the fitted curvature lifted back
     // to unit dispersion, so a bounded prior's log-density keeps the weight the
     // fit gave it.
     let (eta_state, _, _, _) = family_adapter
@@ -3251,7 +3252,13 @@ fn fit_bounded_term_collection_with_design(
     // quadratic form unchanged, and a latent shrinkage ridge reads the latent
     // coordinate it is centred on.
     let penalty_term = latent_beta.dot(&s_lambda_internal.dot(&latent_beta));
-    let deviance = -2.0 * eta_state.log_likelihood;
+    let deviance = gam_solve::pirls::calculate_deviance_from_eta(
+        y,
+        &eta_state.eta,
+        &glm_likelihood,
+        &glm_likelihood.spec.link,
+        weights,
+    )?;
 
     // Dispersion. The bounded fit's working weight is scale-free for a profiled
     // Gaussian (`W = priorweights`), so the unscaled penalized Hessian carries
@@ -3285,6 +3292,14 @@ fn fit_bounded_term_collection_with_design(
         profiled_gaussian_standard_deviation,
     )?;
     let standard_deviation = dispersion.phi().sqrt();
+    let log_likelihood = gam_solve::pirls::fitted_log_likelihood(
+        y,
+        eta_state.eta.view(),
+        &glm_likelihood,
+        standard_deviation,
+        weights,
+    )?;
+    let fitted_link = gam_solve::estimate::FittedLinkState::from(glm_likelihood.spec.link.clone());
     let cov_scale = glm_likelihood
         .coefficient_covariance_scale(dispersion.phi())
         .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
@@ -3411,8 +3426,8 @@ fn fit_bounded_term_collection_with_design(
                 lambdas,
                 likelihood_scale: glm_likelihood.scale,
                 likelihood_family: Some(glm_likelihood.spec),
-                log_likelihood_normalization: gam_problem::LogLikelihoodNormalization::UserProvided,
-                log_likelihood: eta_state.log_likelihood,
+                log_likelihood_normalization: gam_problem::LogLikelihoodNormalization::Full,
+                log_likelihood,
                 deviance,
                 reml_score: fit_objective,
                 stable_penalty_term: penalty_term,
@@ -3425,7 +3440,7 @@ fn fit_bounded_term_collection_with_design(
                 covariance_conditional,
                 covariance_corrected,
                 inference: Some(inf),
-                fitted_link: gam_solve::estimate::FittedLinkState::Standard(None),
+                fitted_link,
                 geometry,
                 block_states: Vec::new(),
                 pirls_status: pirls_status_val,
@@ -3739,7 +3754,7 @@ fn evaluate_joint_reml_outer_eval_at_theta(
     warm_start_beta: Option<ArrayView1<'_, f64>>,
     order: gam_solve::rho_optimizer::OuterEvalOrder,
     design_revision: Option<u64>,
-) -> Result<(f64, Array1<f64>, gam_problem::HessianValue), EstimationError> {
+) -> Result<(f64, Array1<f64>, Option<Array2<f64>>), EstimationError> {
     evaluator.evaluate_with_order(
         &design.design,
         &design.penalties,
@@ -3936,8 +3951,7 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
             // and the same cost (−138.0325036) gave ∂V/∂ψ = −2.949e4 here
             // against +0.2253 from the composed chart (central differences
             // +0.2249), and the line search walked uphill for 50 attempts. The
-            // Duchon arm below already replays its chart from metadata; the
-            // measure-jet per-axis arm was fixed the same way (597003f2e).
+            // Duchon arm below already replays its chart from metadata.
             if let BasisMetadata::Matern {
                 identifiability_transform: Some(transform),
                 ..
@@ -3948,49 +3962,6 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
                 };
             }
             build_matern_basis_log_kappa_aniso_derivatives(x.view(), &spec_operator)
-                .map_err(EstimationError::from)?
-        }
-        // Measure-jet: the grouped dial coordinates ride the same per-axis
-        // carrier. The producer runs on the FROZEN spec (the driver runs
-        // post-freeze), so per-trial rebuilds move only the dials; the
-        // coordinate layout, zero design drift, and shared candidate
-        // normalization are owned by `build_measure_jet_basis_psi_derivatives`.
-        //
-        // The chart the jets are built in is the FITTED one. The incremental
-        // realizer hands this builder a spec whose identifiability the freeze
-        // wrote in the TERM-LOCAL chart `z_local` (gam#2760, #3001) so that a design
-        // REBUILD can apply the collection gauge's fixed `T0` itself. A ψ-jet
-        // must differentiate the design the criterion is built on, and that
-        // design lives in the composition `z_local · T0` the realized term's
-        // metadata records — the same frozen chart the Duchon arm below replays
-        // from its metadata. Built on `z_local` alone, every jet came out as wide
-        // as the local build against a `coeff_range` one gauge rank narrower,
-        // the width check below declined the term, and the whole measure-jet ψ
-        // search aborted at revision 0 (`failed to build anisotropic hyper_dirs
-        // at current psi` on the 3-D/5-D helix and the 1-D formula fixtures).
-        // The collection's fixed row-space projection is applied afterwards,
-        // where every arm's jets receive it.
-        SmoothBasisSpec::MeasureJet {
-            feature_cols,
-            spec,
-            input_scale,
-        } => {
-            let mut x = select_columns(data, feature_cols).map_err(EstimationError::from)?;
-            if let Some(scale) = input_scale {
-                scale.standardize(&mut x);
-            }
-            let mut spec_fitted_chart = spec.clone();
-            if let BasisMetadata::MeasureJet {
-                constraint_transform: Some(transform),
-                ..
-            } = &smooth_term.metadata
-            {
-                spec_fitted_chart.identifiability =
-                    gam_terms::basis::MeasureJetIdentifiability::FrozenTransform {
-                        transform: transform.clone(),
-                    };
-            }
-            build_measure_jet_basis_psi_derivatives(x.view(), &spec_fitted_chart)
                 .map_err(EstimationError::from)?
         }
         // gam#2735 — the hybrid Duchon's per-axis η, on the SAME frozen chart
@@ -4096,9 +4067,8 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
     // realized design keeps only the survivors of `filter_penalty_candidates`,
     // and `ActivePenaltyInfo::original_index` is the map between them. Zipping
     // the emitted blocks positionally against `penalty_start + j` was correct
-    // only while nothing was ever dropped — a measure-jet term genuinely loses
-    // its null-component candidate at a long representer range, and the fit
-    // then aborted with `penalty_index for dir 0 out of bounds: 1 >= 1`.
+    // only while nothing was ever dropped: once a term lost its null-component
+    // candidate at a long range, the fit aborted with `penalty_index for dir 0 out of bounds: 1 >= 1`.
     // Selecting the survivors here, once, keeps every downstream zip positional.
     //
     // The Duchon producer is the exception, and deliberately: its penalty

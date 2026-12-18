@@ -204,6 +204,14 @@ impl StandardFitResult {
                 .collect()
         })
     }
+
+    /// The length that the fit learned for the kernel of smooth `term`.
+    pub(super) fn learned_length(&self, term: usize) -> Option<f64> {
+        use gam_terms::smooth::{get_spatial_length_scale, spatial_term_supports_hyper_optimization};
+        spatial_term_supports_hyper_optimization(&self.resolvedspec, term)
+            .then(|| get_spatial_length_scale(&self.resolvedspec, term))
+            .flatten()
+    }
 }
 
 /// The basis of every smooth term of `spec` that carries an adaptive
@@ -557,6 +565,9 @@ pub struct FitConfig {
     /// The strengths that loop's last fit ended at
     /// ([`FitOptions::start_log_strengths`]).
     pub start_log_strengths: Option<Vec<f64>>,
+    /// The length that the kernel of each smooth had in that fit, where it was learned: the
+    /// search for it starts there. Empty without such a fit.
+    pub start_lengths: Vec<Option<f64>>,
     /// Whether the fit computes and publishes a coefficient covariance (and the
     /// standard errors derived from it). `None` keeps each family's own
     /// default, which for every path that reaches this field today is "yes";
@@ -637,6 +648,7 @@ impl Default for FitConfig {
             adaptive_resolution: None,
             evidence_only: false,
             start_log_strengths: None,
+            start_lengths: Vec::new(),
         }
     }
 }

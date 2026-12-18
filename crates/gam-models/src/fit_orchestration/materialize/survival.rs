@@ -434,6 +434,25 @@ impl<'a> SurvivalModel<'a, '_> {
         )
     }
 
+    /// The baseline's chart over the prepared time offsets; `None` for the linear baseline.
+    fn baseline_chart(
+        &self,
+        scale: BaselineOffsetScale,
+        stack: &PreparedSurvivalTimeStack,
+    ) -> Result<Option<SurvivalBaselineOffsetChart>, String> {
+        SurvivalBaselineOffsetChart::new(
+            &self.rows.entry,
+            &self.rows.exit,
+            None,
+            &self.baseline,
+            scale,
+            &stack.eta_offset_entry,
+            &stack.eta_offset_exit,
+            &stack.derivative_offset_exit,
+            &Array1::zeros(self.rows.exit.len()),
+        )
+    }
+
     fn transformation(self, notes: &mut FitNotes) -> Result<SurvivalFitRequest<'a>, WorkflowError> {
         let config = self.config;
         let weibull_seed = if self.mode == SurvivalLikelihoodMode::Weibull {
@@ -576,19 +595,12 @@ impl<'a> SurvivalModel<'a, '_> {
         let threshold_offset = self.offset(config.offset_column.as_deref())?;
         let log_sigma_offset = self.offset(config.noise_offset_column.as_deref())?;
         let stack = self.time_stack(&self.rows.exit, &time_build, Some(&inverse_link), None)?;
-        let target = self.baseline.target;
-        let baseline_chart = match target {
-            SurvivalBaselineTarget::Linear => None,
-            _ => Some(SurvivalLocationScaleBaselineChart::new(
-                &self.rows.entry,
-                &self.rows.exit,
-                &self.baseline,
-                &inverse_link,
-                &stack.eta_offset_entry,
-                &stack.eta_offset_exit,
-                &stack.derivative_offset_exit,
-            )?),
+        let scale = if location_scale_uses_probit_survival_baseline(Some(&inverse_link)) {
+            BaselineOffsetScale::Probit
+        } else {
+            HazardLoading::Full.into()
         };
+        let baseline_chart = self.baseline_chart(scale, &stack)?;
         let request = SurvivalLocationScaleFitRequest {
             data: self.data.values.view(),
             spec: SurvivalLocationScaleTermSpec {
@@ -744,19 +756,10 @@ impl<'a> SurvivalModel<'a, '_> {
         let slope_template =
             self.time_margin(config.slope_time_k, config.slope_time_degree, "slope")?;
         let stack = self.time_stack(&self.rows.exit, &time_build, None, None)?;
-        let baseline_hyper = match self.baseline.target {
-            SurvivalBaselineTarget::Linear => SurvivalMarginalSlopeBaselineHyperSpec::Linear {
+        let baseline_hyper = match self.baseline_chart(BaselineOffsetScale::Probit, &stack)? {
+            Some(chart) => SurvivalMarginalSlopeBaselineHyperSpec::Nonlinear { chart },
+            None => SurvivalMarginalSlopeBaselineHyperSpec::Linear {
                 config: self.baseline.clone(),
-            },
-            _ => SurvivalMarginalSlopeBaselineHyperSpec::Nonlinear {
-                chart: SurvivalMarginalSlopeFrozenOffsetChart::new(
-                    &self.rows.entry,
-                    &self.rows.exit,
-                    &self.baseline,
-                    &stack.eta_offset_entry,
-                    &stack.eta_offset_exit,
-                    &stack.derivative_offset_exit,
-                )?,
             },
         };
         let request = SurvivalMarginalSlopeFitRequest {

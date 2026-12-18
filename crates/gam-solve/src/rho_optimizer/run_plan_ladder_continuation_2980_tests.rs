@@ -51,7 +51,7 @@ fn run_well(
 ) -> (Result<OuterResult, EstimationError>, Vec<(OuterEvalOrder, f64)>) {
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .with_prefer_gradient_only(prefer_gradient_only)
         .with_fallback_policy(fallback)
         .with_bounds(array![-6.0], array![6.0])
@@ -64,9 +64,9 @@ fn run_well(
         gradient: array![well_derivative(rho[0])],
         hessian: match order {
             OuterEvalOrder::ValueGradientHessian => {
-                HessianValue::Dense(array![[well_curvature(rho[0])]])
+                Some(array![[well_curvature(rho[0])]])
             }
-            OuterEvalOrder::Value | OuterEvalOrder::ValueAndGradient => HessianValue::Unavailable,
+            OuterEvalOrder::Value | OuterEvalOrder::ValueAndGradient => None,
         },
         inner_beta_hint: None,
     };

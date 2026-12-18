@@ -21,9 +21,7 @@ mod cuda_impl {
     use crate::driver::{array_from_row_major, from_col_major, to_col_major, to_i32, to_row_major};
 
     use super::super::device_runtime::GpuRuntime;
-    use cudarc::cublas::sys::{
-        cublasDiagType_t, cublasFillMode_t, cublasOperation_t, cublasSideMode_t, cublasStatus_t,
-    };
+    use cudarc::cublas::sys::{cublasOperation_t, cublasSideMode_t, cublasStatus_t};
     use cudarc::cublas::{CudaBlas, Gemm, GemmConfig};
     use cudarc::driver::{CudaSlice, CudaStream, DevicePtr, DevicePtrMut};
     use std::sync::Arc;
@@ -32,8 +30,7 @@ mod cuda_impl {
     /// ordinal. This is the per-ordinal entry point used by multi-GPU fan-out
     /// (`super::super::pool::scatter_batched` workers): the worker thread has
     /// already bound that ordinal's context, and the stream/handle created here
-    /// target the same device. The single-device helper below is the
-    /// primary-ordinal specialization.
+    /// target the same device.
     #[inline]
     pub(crate) fn stream_and_blas_for(ordinal: usize) -> Option<(Arc<CudaStream>, CudaBlas)> {
         let stream = super::super::device_runtime::cuda_context_for(ordinal)?
@@ -41,11 +38,6 @@ mod cuda_impl {
             .ok()?;
         let blas = CudaBlas::new(stream.clone()).ok()?;
         Some((stream, blas))
-    }
-
-    #[inline]
-    fn stream_and_blas(runtime: &GpuRuntime) -> Option<(Arc<CudaStream>, CudaBlas)> {
-        stream_and_blas_for(runtime.device.ordinal)
     }
 
     #[inline]
@@ -351,63 +343,11 @@ mod cuda_impl {
         mirror_upper_to_lower(&mut out);
         Some(out)
     }
-
-    #[inline]
-    pub(crate) fn trsm_cuda(
-        runtime: &GpuRuntime,
-        triangular: ArrayView2<'_, f64>,
-        rhs: ArrayView2<'_, f64>,
-        upper: bool,
-    ) -> Option<Array2<f64>> {
-        let (n, n2) = triangular.dim();
-        if n == 0 || n != n2 || rhs.nrows() != n {
-            return None;
-        }
-        let nrhs = rhs.ncols();
-        let (stream, blas) = stream_and_blas(runtime)?;
-        let tri_col = to_col_major(&triangular);
-        let rhs_col = to_col_major(&rhs);
-        let tri_dev = stream.clone_htod(&*tri_col).ok()?;
-        let mut rhs_dev = stream.clone_htod(&*rhs_col).ok()?;
-        let alpha = 1.0_f64;
-        let handle = *blas.handle();
-        {
-            let (tri_ptr, _tri_record) = tri_dev.device_ptr(&stream);
-            let (rhs_ptr, _rhs_record) = rhs_dev.device_ptr_mut(&stream);
-            // SAFETY: triangular is n×n and rhs is n×nrhs in column-major device
-            // buffers. cublasDtrsm overwrites rhs with A^{-1} rhs.
-            let status = unsafe {
-                cudarc::cublas::sys::cublasDtrsm_v2(
-                    handle,
-                    cublasSideMode_t::CUBLAS_SIDE_LEFT,
-                    if upper {
-                        cublasFillMode_t::CUBLAS_FILL_MODE_UPPER
-                    } else {
-                        cublasFillMode_t::CUBLAS_FILL_MODE_LOWER
-                    },
-                    cublasOperation_t::CUBLAS_OP_N,
-                    cublasDiagType_t::CUBLAS_DIAG_NON_UNIT,
-                    to_i32(n)?,
-                    to_i32(nrhs)?,
-                    &alpha,
-                    tri_ptr as *const f64,
-                    to_i32(n)?,
-                    rhs_ptr as *mut f64,
-                    to_i32(n)?,
-                )
-            };
-            if status != cublasStatus_t::CUBLAS_STATUS_SUCCESS {
-                return None;
-            }
-        };
-        let out_col = stream.clone_dtoh(&rhs_dev).ok()?;
-        from_col_major(&out_col, n, nrhs)
-    }
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) use cuda_impl::{
-    gemm_cuda, gemm_on_ordinal_cuda, joint_hessian_2x2_cuda, trsm_cuda,
+    gemm_cuda, gemm_on_ordinal_cuda, joint_hessian_2x2_cuda,
 };
 // Cross-crate cuBLAS entry points (gam-models BMS Hessian paths call these
 // directly): the #1521 carve promoted the sibling solver/GEMM entry points to

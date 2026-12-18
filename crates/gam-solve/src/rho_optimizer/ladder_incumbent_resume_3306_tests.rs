@@ -28,7 +28,7 @@ fn valley_eval(rho: &Array1<f64>) -> OuterEval {
     OuterEval {
         cost: 0.5 * WALL * u * u + 0.5 * (r1 - TARGET) * (r1 - TARGET),
         gradient: array![WALL * u, cross * u + (r1 - TARGET)],
-        hessian: HessianValue::Dense(array![
+        hessian: Some(array![
             [WALL, cross],
             [cross, WALL * (4.0 * r1 * r1 - 2.0 * u) + 1.0],
         ]),
@@ -57,7 +57,7 @@ fn the_exact_curvature_retry_resumes_the_gradient_only_incumbent_3306() {
     let seed = array![3.0, -1.0];
     let problem = OuterProblem::new(2)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .with_prefer_gradient_only(true)
         .with_bounds(Array1::from_elem(2, -20.0), Array1::from_elem(2, 20.0))
         .with_initial_rho(seed.clone())
@@ -128,7 +128,7 @@ fn bowl_eval(rho: &Array1<f64>) -> OuterEval {
     OuterEval {
         cost: 0.25 * gap * gap,
         gradient: array![0.5 * gap],
-        hessian: HessianValue::Dense(array![[0.5]]),
+        hessian: Some(array![[0.5]]),
         inner_beta_hint: None,
     }
 }
@@ -176,7 +176,7 @@ fn a_walled_incumbent_is_resumed_when_the_derived_start_certifies_nothing_3400()
     let seed = array![-3.0];
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Dense)
+        .with_hessian(Derivative::Analytic)
         .with_prefer_gradient_only(true)
         .with_bounds(Array1::from_elem(1, -20.0), Array1::from_elem(1, 20.0))
         .with_initial_rho(seed.clone());

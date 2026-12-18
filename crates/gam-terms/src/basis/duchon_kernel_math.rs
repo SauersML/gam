@@ -2432,25 +2432,6 @@ pub(crate) fn aniso_distance_with_scales(data_row: &[f64], center: &[f64], scale
     stable_euclidean_norm((0..data_row.len()).map(|a| scales[a] * (data_row[a] - center[a])))
 }
 
-/// [`aniso_distance_and_components`] with precomputed scales, writing the
-/// per-axis squared scaled components into `s_vec` instead of allocating them.
-#[inline]
-pub(crate) fn aniso_distance_and_components_with_scales(
-    data_row: &[f64],
-    center: &[f64],
-    scales: &[f64],
-    s_vec: &mut [f64],
-) -> f64 {
-    assert_eq!(data_row.len(), center.len());
-    assert_eq!(data_row.len(), scales.len());
-    assert_eq!(data_row.len(), s_vec.len());
-    for a in 0..data_row.len() {
-        let scaled_h_a = scales[a] * (data_row[a] - center[a]);
-        s_vec[a] = scaled_h_a * scaled_h_a;
-    }
-    stable_euclidean_norm((0..data_row.len()).map(|a| scales[a] * (data_row[a] - center[a])))
-}
-
 #[inline(always)]
 pub(crate) fn euclidean_distance_rows(
     lhs: ArrayView2<'_, f64>,

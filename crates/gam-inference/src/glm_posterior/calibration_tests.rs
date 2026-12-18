@@ -6,11 +6,11 @@
 
 #![cfg(test)]
 
-use super::{GlmFlatInputs, sample_glm_posterior};
+use super::{GlmFlatInputs, GlmPosterior, tests::draw};
 use crate::draws::{PosteriorSamples, SamplingConfig};
 use crate::truncated_gaussian::standard_normal;
 use gam_linalg::faer_ndarray::FaerCholesky;
-use gam_linalg::triangular::{back_substitution_lower_transpose, cholesky_solve_vector};
+use gam_linalg::triangular::back_substitution_lower_transpose;
 use gam_problem::types::{
     GlmLikelihoodSpec, InverseLink, LikelihoodScaleMetadata, LikelihoodSpec, ResponseFamily,
     StandardLink,
@@ -60,8 +60,7 @@ impl Model {
             let eta = self.x.dot(&beta) + &self.offset;
             let weights = eta.mapv(|eta| self.cumulant(eta).2).insert_axis(Axis(1));
             let hessian = self.x.t().dot(&(&self.x * &weights)) + &self.penalty;
-            let lower = hessian.cholesky(faer::Side::Lower).expect("concave").lower_triangular();
-            let mut step = cholesky_solve_vector(&lower, &gradient);
+            let mut step = hessian.cholesky(faer::Side::Lower).expect("concave").solvevec(&gradient);
             if gradient.dot(&step) < 1e-16 {
                 return (beta, hessian);
             }
@@ -103,23 +102,25 @@ impl Model {
             },
             scale: LikelihoodScaleMetadata::FixedDispersion { phi: 1.0 },
         };
-        sample_glm_posterior(
+        let ones = Array1::ones(y.len());
+        GlmPosterior::new(
             likelihood.spec.clone(),
-            &GlmFlatInputs {
+            GlmFlatInputs {
                 x: &self.x,
                 y: y.view(),
-                weights: Array1::ones(y.len()).view(),
+                weights: ones.view(),
                 penalty_matrix: self.penalty.view(),
-                mode: mode.view(),
-                hessian: hessian.view(),
                 likelihood_scale: likelihood.scale,
                 dispersion: dispersion_from_likelihood(&likelihood, None).expect("dispersion"),
                 firth_bias_reduction: false,
                 offset: Some(self.offset.view()),
-                cone: None,
+                warp: None,
             },
-            &SamplingConfig { n_samples, seed },
         )
+        .and_then(|posterior| {
+            let config = SamplingConfig { n_samples, seed };
+            draw(&posterior, [&mode, &mode], &hessian, None, &config)
+        })
         .unwrap_or_else(|error| panic!("{}: {error}", self.name))
     }
 

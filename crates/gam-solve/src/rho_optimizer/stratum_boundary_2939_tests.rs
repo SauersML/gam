@@ -55,7 +55,7 @@ impl StratumFixture {
         OuterEval {
             cost,
             gradient: array![g0, d1],
-            hessian: HessianValue::Unavailable,
+            hessian: None,
             inner_beta_hint: None,
         }
     }
@@ -98,7 +98,7 @@ impl OuterObjective for RecordingStratum {
     fn capability(&self) -> OuterCapability {
         OuterCapability {
             gradient: Derivative::Analytic,
-            hessian: DeclaredHessianForm::Unavailable,
+            hessian: Derivative::Unavailable,
             n_params: 2,
             psi_dim: 0,
             fixed_point_available: false,
@@ -139,7 +139,7 @@ impl OuterObjective for RecordingStratum {
 fn stratum_problem() -> OuterProblem {
     OuterProblem::new(2)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Unavailable)
+        .with_hessian(Derivative::Unavailable)
         .with_prefer_gradient_only(true)
         .with_problem_size(STRATUM_ROWS, KEPT_RANK_INSIDE)
         .with_tolerance(OuterConfig::default().tolerance)

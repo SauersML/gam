@@ -46,15 +46,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use faer::sparse::{SparseColMat, SymbolicSparseColMat};
+use gam_linalg::faer_ndarray::{FaerCholeskyFactor, definite_cholesky};
 use gam_linalg::packed_symmetric_spectrum::{
     packed_symmetric_spectrum_with_probe, packed_upper_len, packed_upper_row_offset,
 };
-use gam_linalg::roundoff::accumulation_growth;
 use gam_linalg::sparse_exact::{
     SparseExactFactor, SparseFactorPlan, factorize_sparse_spd_strict, logdet_from_factor,
     solve_sparse_spd,
 };
-use ndarray::{Array1, ArrayView1};
+use ndarray::{Array1, Array2, ArrayView1};
 
 use crate::gaussian_reml::reml_log_lambda_of_spectrum;
 
@@ -323,7 +323,7 @@ pub struct ResidualCascadeDesign {
     col_idx: Vec<u32>,
     vals: Vec<f64>,
     /// Cholesky factor of the polynomial block of `X'WX`.
-    null_chol: Vec<f64>,
+    null_chol: FaerCholeskyFactor,
     /// Coefficients of the least-squares fit of the polynomial layer alone.
     trend: Vec<f64>,
     /// `X'W(y − trend)`.
@@ -503,45 +503,6 @@ impl std::fmt::Display for ResidualCascadeError {
 
 impl std::error::Error for ResidualCascadeError {}
 
-/// Cholesky factor `L` of a row-major `p × p` matrix, in its lower triangle.
-fn cholesky_in_place(a: &mut [f64], p: usize) -> Result<(), String> {
-    for j in 0..p {
-        let diagonal = a[j * p + j];
-        let subtracted: f64 = (0..j).map(|t| a[j * p + t].powi(2)).sum();
-        let pivot = diagonal - subtracted;
-        // One product and one subtraction per term: a pivot within their rounding is not told
-        // from zero (#2469). Points on a line in the plane end here.
-        let band = accumulation_growth(2 * j + 1) * (diagonal.abs() + subtracted);
-        if !(pivot.is_finite() && pivot > band) {
-            return Err(format!(
-                "residual cascade: the points do not span every direction, so the polynomial layer \
-                 is not determined (pivot {pivot} of column {j})"
-            ));
-        }
-        let root = pivot.sqrt();
-        a[j * p + j] = root;
-        for i in j + 1..p {
-            let product: f64 = (0..j).map(|t| a[i * p + t] * a[j * p + t]).sum();
-            a[i * p + j] = (a[i * p + j] - product) / root;
-        }
-    }
-    Ok(())
-}
-
-/// Solve `LL'x = b` with the factor of [`cholesky_in_place`].
-fn cholesky_solve(l: &[f64], p: usize, b: &[f64]) -> Vec<f64> {
-    let mut x = b.to_vec();
-    for i in 0..p {
-        let known: f64 = (0..i).map(|t| l[i * p + t] * x[t]).sum();
-        x[i] = (x[i] - known) / l[i * p + i];
-    }
-    for i in (0..p).rev() {
-        let known: f64 = (i + 1..p).map(|t| l[t * p + i] * x[t]).sum();
-        x[i] = (x[i] - known) / l[i * p + i];
-    }
-    x
-}
-
 /// The profiled REML score of a design as a function of λ alone: the positive
 /// eigenvalues `θ_i` of the whitened Schur complement and the response's squared
 /// coordinates `p_i²` in its eigenbasis.
@@ -657,20 +618,24 @@ impl ResidualCascadeDesign {
                 data.z.len()
             ));
         }
-        let mut gram = vec![0.0; m * m];
+        let mut gram = Array2::<f64>::zeros((m, m));
         let (mut row_ptr, mut col_idx, mut vals) = (vec![0], Vec::new(), Vec::new());
         for (z, weight) in data.z.iter().zip(&data.w) {
             let row = geometry.basis_row(z);
             for &(a, left) in &row {
                 for &(b, right) in &row {
-                    gram[a * m + b] += weight * left * right;
+                    gram[[a, b]] += weight * left * right;
                 }
                 col_idx.push(a as u32);
                 vals.push(left);
             }
             row_ptr.push(col_idx.len());
         }
-        cholesky_in_place(&mut gram, m)?;
+        // Points on a line in the plane end here (#2469).
+        let null_chol = definite_cholesky(&gram).ok_or(
+            "residual cascade: the points do not span every direction, so the polynomial layer is \
+             not determined",
+        )?;
         let widest = geometry.z_range[..dim].iter().copied().fold(0.0, f64::max);
         let mut design = ResidualCascadeDesign {
             geometry: Arc::new(geometry),
@@ -681,7 +646,7 @@ impl ResidualCascadeDesign {
             row_ptr,
             col_idx,
             vals,
-            null_chol: gram,
+            null_chol,
             trend: vec![0.0; m],
             rhs: Vec::new(),
             pen_diag: vec![0.0; m],
@@ -691,7 +656,7 @@ impl ResidualCascadeDesign {
         // of the response from zero.
         for _ in 0..2 {
             let moments = design.moments(&design.residuals(&design.trend));
-            let correction = cholesky_solve(&design.null_chol, m, &moments);
+            let correction = design.null_chol.solvevec(&Array1::from(moments));
             for (coefficient, correction) in design.trend.iter_mut().zip(correction) {
                 *coefficient += correction;
             }
@@ -940,20 +905,15 @@ impl ResidualCascadeDesign {
             .zip(&self.pen_diag[q..])
             .map(|(&moment, &precision)| moment / precision.sqrt())
             .collect();
-        let mut eliminated = vec![0.0_f64; q * rank];
-        for j in 0..rank {
-            let column: Vec<f64> = (0..q).map(|k| cross[k * rank + j]).collect();
-            for (k, value) in cholesky_solve(&self.null_chol, q, &column).into_iter().enumerate() {
-                eliminated[k * rank + j] = value;
-            }
-        }
+        let mut eliminated = Array2::from_shape_fn((q, rank), |(k, j)| cross[k * rank + j]);
+        self.null_chol.solve_mat_in_place(&mut eliminated);
         // `B = D^{−1/2}(G₁₁ − G₁₀G₀₀⁻¹G₀₁)D^{−1/2}` in place.
         for i in 0..rank {
             let diagonal = packed_upper_row_offset(rank, i);
             for j in i..rank {
                 let mut value = schur[diagonal + (j - i)];
                 for k in 0..q {
-                    value -= cross[k * rank + i] * eliminated[k * rank + j];
+                    value -= cross[k * rank + i] * eliminated[[k, j]];
                 }
                 schur[diagonal + (j - i)] =
                     value / (self.pen_diag[q + i] * self.pen_diag[q + j]).sqrt();
@@ -2071,17 +2031,16 @@ mod tests {
         for log_lambda in [-4.0_f64, -1.0, 2.0] {
             let fit = design.fit_at(log_lambda).expect("fit");
             let ridge = log_lambda.exp() * wider.pen_diag[design.m];
-            let mut schur = vec![0.0; width * width];
+            let mut schur = Array2::<f64>::eye(width);
             for a in 0..width {
                 let solved = solve_sparse_spd(&fit.factor, &cross[a]).expect("solve");
                 for b in 0..width {
                     let projected = cross[b].dot(&solved);
-                    schur[a * width + b] = (inner[a * width + b] - projected) / ridge;
+                    schur[[a, b]] += (inner[a * width + b] - projected) / ridge;
                 }
-                schur[a * width + a] += 1.0;
             }
-            cholesky_in_place(&mut schur, width).expect("Schur complement");
-            let occam: f64 = (0..width).map(|a| 2.0 * schur[a * width + a].ln()).sum();
+            let factor = definite_cholesky(&schur).expect("Schur complement");
+            let occam: f64 = factor.diag().iter().map(|root| 2.0 * root.ln()).sum();
             let wider_fit = wider.fit_at(log_lambda).expect("wider fit");
             let comparison = level_evidence(&fit, &wider_fit).expect("comparison");
             assert!(

@@ -26,7 +26,7 @@
 
 use super::*;
 use crate::custom_family::{CustomFamilyBlockPsiDerivative, PsiDesignMap};
-use crate::survival::construction::SurvivalMarginalSlopeOffsetGeometry;
+use crate::survival::construction::SurvivalBaselineOffsetGeometry;
 use super::timepoint_exact::flex_row::trace::{LANES, Pairs, TraceFrame, TracedMarginal};
 
 /// z-block positions of the entry index, the exit index and the raw derivative index; the
@@ -403,21 +403,20 @@ pub(crate) fn unit_vectors(dimension: usize) -> impl Iterator<Item = Array1<f64>
     })
 }
 
-/// `out += scale·Lᵀ v` for one row, where column `c` of `L` is `images[c]`.
-fn add_pulled_back(images: &[ZetaImage], values: &Array1<f64>, scale: f64, out: &mut Array1<f64>) {
+/// `out += Lᵀ v` for one row, where column `c` of `L` is `images[c]`.
+fn add_pulled_back(images: &[ZetaImage], values: &Array1<f64>, out: &mut Array1<f64>) {
     for (c, image) in images.iter().enumerate() {
         for &(zeta, weight) in image.entries() {
-            out[c] += scale * weight * values[zeta];
+            out[c] += weight * values[zeta];
         }
     }
 }
 
-/// `acc += scale·Lᵀ Φ R` for one row, where column `c` of `L` is `left[c]` and column `c` of `R`
+/// `acc += Lᵀ Φ R` for one row, where column `c` of `L` is `left[c]` and column `c` of `R`
 /// is `right[c]`; `scratch` holds `Φ R`. An axis that leaves `Ã` fixed has no images, and adds
 /// nothing.
 fn add_zeta_sandwich(
     phi: &Array2<f64>,
-    scale: f64,
     left: &[ZetaImage],
     right: &[ZetaImage],
     scratch: &mut Array2<f64>,
@@ -436,34 +435,33 @@ fn add_zeta_sandwich(
     for (c, image) in left.iter().enumerate() {
         let mut row = acc.row_mut(c);
         for &(zeta, weight) in image.entries() {
-            row.scaled_add(scale * weight, &scratch.row(zeta));
+            row.scaled_add(weight, &scratch.row(zeta));
         }
     }
 }
 
-/// `acc += scale·(Lᵀ Φ R + Rᵀ Φ L)` for a symmetric `Φ`.
+/// `acc += Lᵀ Φ R + Rᵀ Φ L` for a symmetric `Φ`.
 fn add_symmetrized(
     phi: &Array2<f64>,
-    scale: f64,
     left: &[ZetaImage],
     right: &[ZetaImage],
     scratch: &mut Array2<f64>,
     acc: &mut Array2<f64>,
 ) {
-    add_zeta_sandwich(phi, scale, left, right, scratch, acc);
-    add_zeta_sandwich(phi, scale, right, left, scratch, acc);
+    add_zeta_sandwich(phi, left, right, scratch, acc);
+    add_zeta_sandwich(phi, right, left, scratch, acc);
 }
 
 /// Per-ζ-axis derivatives with the images that combine them into one coefficient axis.
 type SweepPart<'t> = (&'t [Array2<f64>], &'t [ZetaImage]);
 
-/// `Φ = scale·Σ_parts Σ_{(ζ, w)∈image[c]} w·Φ_ζ`, or `false` where coefficient `c` reaches none.
-fn combine_sweep(parts: &[SweepPart<'_>], c: usize, scale: f64, phi: &mut Array2<f64>) -> bool {
+/// `Φ = Σ_parts Σ_{(ζ, w)∈image[c]} w·Φ_ζ`, or `false` where coefficient `c` reaches none.
+fn combine_sweep(parts: &[SweepPart<'_>], c: usize, phi: &mut Array2<f64>) -> bool {
     phi.fill(0.0);
     let mut reached = false;
     for (axes, images) in parts {
         for &(zeta, weight) in images.get(c).map_or(&[][..], ZetaImage::entries) {
-            phi.scaled_add(scale * weight, &axes[zeta]);
+            phi.scaled_add(weight, &axes[zeta]);
             reached = true;
         }
     }
@@ -554,24 +552,23 @@ impl ZetaRow<'_> {
         phi
     }
 
-    /// `score += scale·∂_β` of a row function with the primary gradient `gradient`.
-    pub(crate) fn add_score(&self, scale: f64, gradient: &Array1<f64>, score: &mut Array1<f64>) {
-        add_pulled_back(&self.images, &self.order_one(gradient), scale, score);
+    /// `score -= ∂_β` of a row function with the primary gradient `gradient`.
+    pub(crate) fn subtract_score(&self, gradient: &Array1<f64>, score: &mut Array1<f64>) {
+        add_pulled_back(&self.images, &-self.order_one(gradient), score);
     }
 
-    /// `sum += scale·` the value, coefficient score and coefficient Hessian of a row function with
+    /// Adds to `sum` the value, coefficient score and coefficient Hessian of a row function with
     /// the primary value, gradient and Hessian `terms`.
     fn add_terms(
         &self,
-        scale: f64,
         (value, gradient, hessian): &JointTerms,
         scratch: &mut Array2<f64>,
         sum: &mut JointTerms,
     ) {
-        sum.0 += scale * value;
-        self.add_score(scale, gradient, &mut sum.1);
+        sum.0 += value;
+        add_pulled_back(&self.images, &self.order_one(gradient), &mut sum.1);
         let phi = self.order_two(gradient, hessian);
-        add_zeta_sandwich(&phi, scale, &self.images, &self.images, scratch, &mut sum.2);
+        add_zeta_sandwich(&phi, &self.images, &self.images, scratch, &mut sum.2);
     }
 }
 
@@ -875,7 +872,7 @@ impl<T: RowSum> RowSum for Vec<T> {
 enum Mover<'a> {
     Coefficients(&'a Array1<f64>),
     Design(usize, PsiDesignMap),
-    BaselineChart(&'a SurvivalMarginalSlopeOffsetGeometry, usize),
+    BaselineChart(&'a SurvivalBaselineOffsetGeometry, usize),
 }
 
 /// The axes of one derivative, and the second design motion where two design hyperparameters move
@@ -1132,22 +1129,20 @@ impl<'f> RowComposition<'f> {
         })
     }
 
-    /// `Σ_row visit(row, weight)` under the row measure of `options`, in an order that depends on
-    /// the row count alone. `visit` also gets a `Φ R` buffer for [`add_zeta_sandwich`].
+    /// `Σ_row visit(row)`, in an order that depends on the row count alone. `visit` also gets a
+    /// `Φ R` buffer for [`add_zeta_sandwich`].
     fn sum_rows<T: RowSum>(
         &self,
-        options: &BlockwiseFitOptions,
         zero: impl Fn() -> T + Sync,
-        visit: impl Fn(usize, f64, &mut Array2<f64>, &mut T) -> Result<(), String> + Sync,
+        visit: impl Fn(usize, &mut Array2<f64>, &mut T) -> Result<(), String> + Sync,
     ) -> Result<T, String> {
-        let rows = crate::marginal_slope_shared::outer_weighted_rows(options, self.family.n);
         let sum = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
-            rows.len(),
+            self.family.n,
             |range| -> Result<T, String> {
                 let mut sum = zero();
                 let mut scratch = Array2::<f64>::zeros((self.layout.width, self.slices.total));
-                for row in &rows[range] {
-                    visit(row.index, row.weight, &mut scratch, &mut sum)?;
+                for row in range {
+                    visit(row, &mut scratch, &mut sum)?;
                 }
                 Ok(sum)
             },
@@ -1168,12 +1163,11 @@ impl<'f> RowComposition<'f> {
     /// primary value, gradient and Hessian.
     pub(crate) fn sum_primary_terms(
         &self,
-        options: &BlockwiseFitOptions,
         row_terms: impl Fn(usize, &ZetaRow<'_>) -> Result<JointTerms, String> + Sync,
     ) -> Result<JointTerms, String> {
-        self.sum_rows(options, || self.zero_terms(), |row, weight, scratch, sum| {
+        self.sum_rows(|| self.zero_terms(), |row, scratch, sum| {
             let zeta = self.row(row, 2)?;
-            zeta.add_terms(weight, &row_terms(row, &zeta)?, scratch, sum);
+            zeta.add_terms(&row_terms(row, &zeta)?, scratch, sum);
             Ok(())
         })
     }
@@ -1183,27 +1177,26 @@ impl<'f> RowComposition<'f> {
     pub(crate) fn sum_primary_drift(
         &self,
         direction: &Array1<f64>,
-        options: &BlockwiseFitOptions,
         row_terms: impl Fn(usize, &Array1<f64>) -> Result<(Array1<f64>, Array2<f64>, Array2<f64>), String>
         + Sync,
     ) -> Result<Array2<f64>, String> {
         let p = self.slices.total;
-        self.sum_rows(options, || Array2::zeros((p, p)), |row, weight, scratch, sum| {
+        self.sum_rows(|| Array2::zeros((p, p)), |row, scratch, sum| {
             let zeta = self.row(row, 3)?;
             let x = zeta_image_of(&zeta.images, direction, self.layout.width);
             let j = self.layout.primary_image(&zeta.jq, &x);
             let (gradient, hessian, third) = row_terms(row, &j)?;
             let along = zeta.along(&x, hessian.dot(&j), third, j);
             let phi = zeta.order_three(&gradient, &hessian, &along);
-            add_zeta_sandwich(&phi, weight, &zeta.images, &zeta.images, scratch, sum);
+            add_zeta_sandwich(&phi, &zeta.images, &zeta.images, scratch, sum);
             Ok(())
         })
     }
 
     /// The log-likelihood, its coefficient gradient, and the coefficient Hessian of its negative.
-    pub(crate) fn joint(&self, options: &BlockwiseFitOptions) -> Result<JointTerms, String> {
+    pub(crate) fn joint(&self) -> Result<JointTerms, String> {
         let (value, score, hessian) =
-            self.sum_primary_terms(options, |row, zeta| self.primary_terms(row, zeta))?;
+            self.sum_primary_terms(|row, zeta| self.primary_terms(row, zeta))?;
         Ok((-value, -score, hessian))
     }
 
@@ -1212,7 +1205,7 @@ impl<'f> RowComposition<'f> {
         let zeta = self.row(row, 2)?;
         let mut terms = self.zero_terms();
         let mut scratch = Array2::<f64>::zeros((self.layout.width, self.slices.total));
-        zeta.add_terms(1.0, &self.primary_terms(row, &zeta)?, &mut scratch, &mut terms);
+        zeta.add_terms(&self.primary_terms(row, &zeta)?, &mut scratch, &mut terms);
         Ok((terms.1, terms.2))
     }
 
@@ -1235,7 +1228,7 @@ impl<'f> RowComposition<'f> {
                         (nll, gradient)
                     };
                     value -= nll;
-                    zeta.add_score(-1.0, &primary_gradient, &mut gradient);
+                    zeta.subtract_score(&primary_gradient, &mut gradient);
                 }
                 Ok((value, gradient))
             },
@@ -1360,18 +1353,14 @@ impl<'f> RowComposition<'f> {
     /// The derivatives of the joint negative log-likelihood, its score and its Hessian along each of
     /// `axes`, `∇·w`, `Ã_xᵀ∇ + Ãᵀ∇²w` and `Ãᵀ∇³[w]Ã + Ã_xᵀ∇²Ã + Ãᵀ∇²Ã_x` per row, or `None` where a
     /// design hyperparameter moves no block.
-    pub(crate) fn terms(
-        &self,
-        axes: &[JointAxis<'f>],
-        options: &BlockwiseFitOptions,
-    ) -> Result<Option<Vec<JointTerms>>, String> {
+    pub(crate) fn terms(&self, axes: &[JointAxis<'f>]) -> Result<Option<Vec<JointTerms>>, String> {
         let movers: Option<Vec<_>> =
             axes.iter().map(|&axis| self.mover(axis)).collect::<Result<_, _>>()?;
         let Some(movers) = movers else {
             return Ok(None);
         };
         let zero = || movers.iter().map(|_| self.zero_terms()).collect::<Vec<_>>();
-        self.sum_rows(options, zero, |row, weight, scratch, sums| {
+        self.sum_rows(zero, |row, scratch, sums| {
             let calculus = self.calculus(row, 3)?;
             let images = &calculus.zeta.images;
             let first = calculus.zeta.order_one(&calculus.gradient);
@@ -1379,11 +1368,11 @@ impl<'f> RowComposition<'f> {
             for (mover, sum) in movers.iter().zip(sums) {
                 let motion = self.motion(mover, row, images)?;
                 let third = calculus.order_three(&calculus.along(&motion.w)?);
-                sum.0 += weight * first.dot(&motion.w);
-                add_pulled_back(&motion.images, &first, weight, &mut sum.1);
-                add_pulled_back(images, &second.dot(&motion.w), weight, &mut sum.1);
-                add_zeta_sandwich(&third, weight, images, images, scratch, &mut sum.2);
-                add_symmetrized(&second, weight, &motion.images, images, scratch, &mut sum.2);
+                sum.0 += first.dot(&motion.w);
+                add_pulled_back(&motion.images, &first, &mut sum.1);
+                add_pulled_back(images, &second.dot(&motion.w), &mut sum.1);
+                add_zeta_sandwich(&third, images, images, scratch, &mut sum.2);
+                add_symmetrized(&second, &motion.images, images, scratch, &mut sum.2);
             }
             Ok(())
         })
@@ -1391,12 +1380,8 @@ impl<'f> RowComposition<'f> {
     }
 
     /// [`Self::terms`] along one axis.
-    pub(crate) fn axis_terms(
-        &self,
-        axis: JointAxis<'f>,
-        options: &BlockwiseFitOptions,
-    ) -> Result<Option<JointTerms>, String> {
-        Ok(self.terms(&[axis], options)?.and_then(|mut terms| terms.pop()))
+    pub(crate) fn axis_terms(&self, axis: JointAxis<'f>) -> Result<Option<JointTerms>, String> {
+        Ok(self.terms(&[axis])?.and_then(|mut terms| terms.pop()))
     }
 
     /// `tr(Fᵀ·(D_βH[uᵢ] + D²_βH[d_a, d_b])·F)` for each `i`, with `uᵢ` the `i`-th column of
@@ -1408,9 +1393,8 @@ impl<'f> RowComposition<'f> {
         second_modes: &Array2<f64>,
         directions: &Array2<f64>,
         pairs: &[(usize, usize)],
-        options: &BlockwiseFitOptions,
     ) -> Result<Array1<f64>, String> {
-        self.sum_rows(options, || Array1::zeros(pairs.len()), |row, weight, _, sums| {
+        self.sum_rows(|| Array1::zeros(pairs.len()), |row, _, sums| {
             let calculus = self.calculus(row, 4)?;
             let zeta = &calculus.zeta;
             let image = |columns: &Array2<f64>| {
@@ -1440,7 +1424,7 @@ impl<'f> RowComposition<'f> {
                         let frame = TraceFrame { weight: &against, moved: &moved, slope };
                         let traces = flex.traces(&frame, &zeta.geometry.traced(&against, &moved));
                         for (lane, trace) in traces.iter().enumerate().take(pairs.len()) {
-                            sums[first + lane] += weight * trace;
+                            sums[first + lane] += trace;
                         }
                     }
                 }
@@ -1454,7 +1438,7 @@ impl<'f> RowComposition<'f> {
                         let (x, y) = (&moves[a], &moves[b]);
                         let pair = calculus.pair(x, y, calculus.fourth(&x.j, &y.j)?)?;
                         let phi = calculus.order_four(x, y, &pair) + calculus.order_three(mode);
-                        *sum += weight * (&phi * &against).sum();
+                        *sum += (&phi * &against).sum();
                     }
                 }
             }
@@ -1470,12 +1454,11 @@ impl<'f> RowComposition<'f> {
     pub(crate) fn pair_terms(
         &self,
         axes: [JointAxis<'f>; 2],
-        options: &BlockwiseFitOptions,
     ) -> Result<Option<JointTerms>, String> {
         let Some(movers) = self.movers(&axes)? else {
             return Ok(None);
         };
-        self.sum_rows(options, || self.zero_terms(), |row, weight, scratch, sum| {
+        self.sum_rows(|| self.zero_terms(), |row, scratch, sum| {
             let calculus = self.calculus(row, 4)?;
             let zeta = &calculus.zeta;
             let images = &zeta.images;
@@ -1489,21 +1472,21 @@ impl<'f> RowComposition<'f> {
             let (third_x, third_y) = (calculus.order_three(&along_x), calculus.order_three(&along_y));
             let mut inner = calculus.order_four(&along_x, &along_y, &pair);
             let mut score = third_x.dot(&y.w);
-            sum.0 += weight * x.w.dot(&second.dot(&y.w));
+            sum.0 += x.w.dot(&second.dot(&y.w));
             if let Some(both) = &both {
-                sum.0 += weight * first.dot(&both.w);
+                sum.0 += first.dot(&both.w);
                 score += &second.dot(&both.w);
                 inner += &calculus.order_three(&calculus.along(&both.w)?);
-                add_pulled_back(&both.images, &first, weight, &mut sum.1);
-                add_symmetrized(&second, weight, &both.images, images, scratch, &mut sum.2);
+                add_pulled_back(&both.images, &first, &mut sum.1);
+                add_symmetrized(&second, &both.images, images, scratch, &mut sum.2);
             }
-            add_pulled_back(images, &score, weight, &mut sum.1);
-            add_pulled_back(&x.images, &second.dot(&y.w), weight, &mut sum.1);
-            add_pulled_back(&y.images, &second.dot(&x.w), weight, &mut sum.1);
-            add_zeta_sandwich(&inner, weight, images, images, scratch, &mut sum.2);
-            add_symmetrized(&third_y, weight, &x.images, images, scratch, &mut sum.2);
-            add_symmetrized(&third_x, weight, &y.images, images, scratch, &mut sum.2);
-            add_symmetrized(&second, weight, &x.images, &y.images, scratch, &mut sum.2);
+            add_pulled_back(images, &score, &mut sum.1);
+            add_pulled_back(&x.images, &second.dot(&y.w), &mut sum.1);
+            add_pulled_back(&y.images, &second.dot(&x.w), &mut sum.1);
+            add_zeta_sandwich(&inner, images, images, scratch, &mut sum.2);
+            add_symmetrized(&third_y, &x.images, images, scratch, &mut sum.2);
+            add_symmetrized(&third_x, &y.images, images, scratch, &mut sum.2);
+            add_symmetrized(&second, &x.images, &y.images, scratch, &mut sum.2);
             Ok(())
         })
         .map(Some)
@@ -1516,18 +1499,14 @@ impl<'f> RowComposition<'f> {
     /// `Ãᵀ(∇⁵[w_x, w_y, z] + ∇⁴[w_xy, z] + ∇⁴[w_y, z_x] + ∇⁴[w_x, z_y] + ∇³[z_xy])Ã`,
     /// `Ã_xᵀ(∇⁴[w_y, z] + ∇³[z_y])Ã` and `Ã_yᵀ(∇⁴[w_x, z] + ∇³[z_x])Ã` with their transposes,
     /// and `Ã_xyᵀ∇³[z]Ã + Ã_xᵀ∇³[z]Ã_y` with theirs.
-    pub(crate) fn sweep(
-        &self,
-        axes: &[JointAxis<'f>],
-        options: &BlockwiseFitOptions,
-    ) -> Result<Option<Vec<Array2<f64>>>, String> {
+    pub(crate) fn sweep(&self, axes: &[JointAxis<'f>]) -> Result<Option<Vec<Array2<f64>>>, String> {
         let Some(movers) = self.movers(axes)? else {
             return Ok(None);
         };
         let p = self.slices.total;
         let width = self.layout.width;
         let zeros = || vec![Array2::<f64>::zeros((p, p)); p];
-        self.sum_rows(options, zeros, |row, weight, scratch, sum| {
+        self.sum_rows(zeros, |row, scratch, sum| {
             let sweep = RowSweep::new(self.calculus(row, 3 + axes.len())?)?;
             let images = sweep.calculus.zeta.images.as_slice();
             let (motions, both) = self.motions(&movers, row, images)?;
@@ -1580,12 +1559,12 @@ impl<'f> RowComposition<'f> {
 
             let mut phi = Array2::<f64>::zeros((width, width));
             for (c, out) in sum.iter_mut().enumerate() {
-                if combine_sweep(&whole, c, weight, &mut phi) {
-                    add_zeta_sandwich(&phi, 1.0, images, images, scratch, out);
+                if combine_sweep(&whole, c, &mut phi) {
+                    add_zeta_sandwich(&phi, images, images, scratch, out);
                 }
                 for (left, right, middle) in &crossed {
-                    if combine_sweep(middle, c, weight, &mut phi) {
-                        add_symmetrized(&phi, 1.0, left, right, scratch, out);
+                    if combine_sweep(middle, c, &mut phi) {
+                        add_symmetrized(&phi, left, right, scratch, out);
                     }
                 }
             }

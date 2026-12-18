@@ -863,6 +863,7 @@ pub(crate) struct BlockwiseTermWiggleFitResult {
     pub fit: BlockwiseTermFitResult,
     pub wiggle_knots: Array1<f64>,
     pub wiggle_degree: usize,
+    pub wiggle_penalty_metadata: WigglePenaltyMetadata,
 }
 
 pub(crate) struct BinomialMeanWiggleTermFitResult {
@@ -1011,6 +1012,7 @@ pub struct BinomialLocationScaleFitResult {
     pub fit: BlockwiseTermFitResult,
     pub wiggle_knots: Option<Array1<f64>>,
     pub wiggle_degree: Option<usize>,
+    pub wiggle_penalty_metadata: Option<WigglePenaltyMetadata>,
     pub beta_link_wiggle: Option<Vec<f64>>,
 }
 
@@ -1018,6 +1020,7 @@ pub struct GaussianLocationScaleFitResult {
     pub fit: BlockwiseTermFitResult,
     pub wiggle_knots: Option<Array1<f64>>,
     pub wiggle_degree: Option<usize>,
+    pub wiggle_penalty_metadata: Option<WigglePenaltyMetadata>,
     pub beta_link_wiggle: Option<Vec<f64>>,
     /// Response standardization factor applied internally during fitting.
     ///
@@ -1484,7 +1487,7 @@ pub(crate) fn fit_location_scale_terms<B: LocationScaleFamilyBuilder>(
                 );
             }
             if matches!(eval_mode, EvalMode::ValueGradientHessian)
-                && !owned.result.outer_hessian.is_analytic()
+                && owned.result.outer_hessian.is_none()
             {
                 return Err(
                     "exact two-block spatial objective requires a full joint [rho, psi] hessian"
@@ -1994,7 +1997,7 @@ pub(crate) fn fit_gaussian_location_scale_terms_with_selected_wiggle(
         knots: wiggle_knots,
         degree: wiggle_degree,
         block: wiggle_block,
-        ..
+        penalty_metadata: wiggle_penalty_metadata,
     } = selected_wiggle_basis;
     let solved = fit_gaussian_location_scalewiggle_terms(
         data,
@@ -2018,6 +2021,7 @@ pub(crate) fn fit_gaussian_location_scale_terms_with_selected_wiggle(
         fit: solved,
         wiggle_knots,
         wiggle_degree,
+        wiggle_penalty_metadata,
     })
 }
 
@@ -2147,7 +2151,7 @@ pub(crate) fn fit_binomial_location_scale_terms_with_selected_wiggle(
         knots: wiggle_knots,
         degree: wiggle_degree,
         block: wiggle_block,
-        ..
+        penalty_metadata: wiggle_penalty_metadata,
     } = selected_wiggle_basis;
     let solved = fit_binomial_location_scalewiggle_terms(
         data,
@@ -2171,6 +2175,7 @@ pub(crate) fn fit_binomial_location_scale_terms_with_selected_wiggle(
         fit: solved,
         wiggle_knots,
         wiggle_degree,
+        wiggle_penalty_metadata,
     })
 }
 
@@ -2329,7 +2334,7 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
             Array1<f64>,
             f64,
             Array1<f64>,
-            gam_problem::HessianValue,
+            Option<Array2<f64>>,
             crate::custom_family::CustomFamilyWarmStart,
         )>,
     }
@@ -2372,7 +2377,7 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
     };
 
     use crate::model_types::EstimationError;
-    use gam_problem::{DeclaredHessianForm, Derivative, OuterEval};
+    use gam_problem::{Derivative, OuterEval};
     use gam_solve::rho_optimizer::OuterEvalOrder;
 
     // Exact first-order AND second-order [rho, psi] calculus is available
@@ -2393,7 +2398,7 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
         // encodings, so the statistical resolution counts Σw, not rows (#3192).
         .with_information_count(weights.sum())
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Either)
+        .with_hessian(Derivative::Analytic)
         // #2359: the family gradient consumes derivatives through order three;
         // reserve its order-four Hessian for the terminal mint certificate.
         .with_prefer_gradient_only(true)
@@ -2414,10 +2419,7 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
             &state.last_eval
             && cached_theta == theta
             && (!matches!(order, OuterEvalOrder::ValueGradientHessian)
-                || matches!(
-                    cached_hess,
-                    gam_problem::HessianValue::Dense(_) | gam_problem::HessianValue::Operator(_)
-                ))
+                || cached_hess.is_some())
         {
             state.warm_cache = Some(cached_warm.clone());
             return Ok(OuterEval {

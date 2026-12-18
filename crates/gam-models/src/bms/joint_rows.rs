@@ -1,5 +1,5 @@
 //! Sums over the rows at one coefficient point: the log-likelihood, the score, the
-//! joint Hessian, its derivatives, its products and its diagonal.
+//! joint Hessian and its derivatives.
 //!
 //! A flexible row enters through its derivatives in the primaries
 //! `(q, slope, score warp, link deviation)`. The first two pull back through the
@@ -13,7 +13,7 @@ use super::hessian_paths::*;
 use super::residual_repair_kernel::{ResidualDriveKernel, residual_hessian_dense};
 use super::row_kernel::*;
 use super::*;
-use crate::row_kernel::{RowKernelCache, RowSet};
+use crate::row_kernel::RowKernelCache;
 use gam_linalg::pairwise_reduce::par_deterministic_try_block_fold_by_work;
 use std::ops::Range;
 
@@ -231,8 +231,8 @@ impl BernoulliMarginalSlopeFamily {
         cache: &RowKernelCache<K>,
     ) -> ExactNewtonJointGradientEvaluation {
         ExactNewtonJointGradientEvaluation {
-            log_likelihood: row_kernel_log_likelihood(cache, &RowSet::All),
-            gradient: -row_kernel_gradient(kernel, cache, &RowSet::All),
+            log_likelihood: row_kernel_log_likelihood(cache),
+            gradient: -row_kernel_gradient(kernel, cache),
         }
     }
 
@@ -243,7 +243,7 @@ impl BernoulliMarginalSlopeFamily {
     ) -> Result<ExactNewtonJointFusedDenseEvaluation, String> {
         if self.residual_active() {
             let kernel = ResidualDriveKernel::new(self.clone(), block_states.to_vec())?;
-            let cache = build_row_kernel_cache(&kernel, &RowSet::All)?;
+            let cache = build_row_kernel_cache(&kernel)?;
             return Ok(ExactNewtonJointFusedDenseEvaluation {
                 gradient: Self::row_kernel_joint_gradient(&kernel, &cache),
                 hessian: residual_hessian_dense(&kernel, &cache)?,
@@ -251,10 +251,10 @@ impl BernoulliMarginalSlopeFamily {
         }
         if !self.effective_flex_active(block_states)? {
             let kernel = BernoulliRigidRowKernel::new(self.clone(), block_states.to_vec());
-            let cache = build_row_kernel_cache(&kernel, &RowSet::All)?;
+            let cache = build_row_kernel_cache(&kernel)?;
             return Ok(ExactNewtonJointFusedDenseEvaluation {
                 gradient: Self::row_kernel_joint_gradient(&kernel, &cache),
-                hessian: row_kernel_hessian_dense(&kernel, &cache, &RowSet::All)?,
+                hessian: row_kernel_hessian_dense(&kernel, &cache)?,
             });
         }
         let cache = self.build_exact_eval_cache(block_states)?;
@@ -285,80 +285,6 @@ impl BernoulliMarginalSlopeFamily {
                 })
                 .collect(),
         })
-    }
-
-    /// `H·v` for a flexible fit's joint Hessian, in one row pass.
-    pub(super) fn joint_hessian_product(
-        &self,
-        direction: &Array1<f64>,
-        block_states: &[ParameterBlockState],
-        cache: &BernoulliMarginalSlopeExactEvalCache,
-    ) -> Result<Array1<f64>, String> {
-        let (slices, r) = (&cache.slices, cache.primary.total);
-        fold_rows(
-            self.y.len(),
-            1,
-            || Array1::<f64>::zeros(slices.total),
-            |rows, product| {
-                let mut scratch = BernoulliMarginalSlopeFlexRowScratch::new(r);
-                let (mut primary, mut action) = (Array1::<f64>::zeros(r), Array1::<f64>::zeros(r));
-                for row in rows {
-                    let state = self.row_order_two(row, block_states, cache, true, &mut scratch)?;
-                    self.row_primary_direction_into(row, slices, direction.view(), &mut primary);
-                    ndarray::linalg::general_mat_vec_mul(
-                        1.0,
-                        &state.hessian,
-                        &primary,
-                        0.0,
-                        &mut action,
-                    );
-                    self.pullback_primary_vector_add_into(
-                        row,
-                        slices,
-                        action.view(),
-                        &mut product.view_mut(),
-                    )?;
-                }
-                Ok(())
-            },
-            |left, right| *left += &right,
-        )
-    }
-
-    /// The diagonal of a flexible fit's joint Hessian.
-    pub(super) fn joint_hessian_diagonal(
-        &self,
-        block_states: &[ParameterBlockState],
-        cache: &BernoulliMarginalSlopeExactEvalCache,
-    ) -> Result<Array1<f64>, String> {
-        let slices = &cache.slices;
-        fold_rows(
-            self.y.len(),
-            1,
-            || Array1::<f64>::zeros(slices.total),
-            |rows, diagonal| {
-                let mut scratch = BernoulliMarginalSlopeFlexRowScratch::new(cache.primary.total);
-                for row in rows {
-                    let state = self.row_order_two(row, block_states, cache, true, &mut scratch)?;
-                    let curvature = state.hessian.diag();
-                    self.marginal_design.squared_axpy_row_into(
-                        row,
-                        curvature[0],
-                        &mut diagonal.slice_mut(s![slices.marginal.clone()]),
-                    )?;
-                    self.slope_design.squared_axpy_row_into(
-                        row,
-                        curvature[1],
-                        &mut diagonal.slice_mut(s![slices.slope.clone()]),
-                    )?;
-                    diagonal
-                        .slice_mut(s![slices.deviations()])
-                        .scaled_add(1.0, &curvature.slice(s![2..]));
-                }
-                Ok(())
-            },
-            |left, right| *left += &right,
-        )
     }
 
     fn row_primary_directions(

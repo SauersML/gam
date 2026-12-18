@@ -67,10 +67,7 @@ pub(crate) use gam_solve::model_types::{
 // --- lower-crate imports -------------------------------------------------
 pub(crate) use faer::Side;
 pub(crate) use gam_linalg::faer_ndarray::FaerEigh;
-pub(crate) use gam_linalg::matrix::{
-    DesignMatrix,
-    LinearOperator,
-};
+pub(crate) use gam_linalg::matrix::{DesignMatrix, LinearOperator, symmetrize_in_place};
 pub(crate) use ndarray::{Array1, Array2, ArrayView1, ArrayViewMut1, s};
 pub(crate) use std::any::Any;
 pub(crate) use std::sync::atomic::{AtomicUsize, Ordering};
@@ -153,7 +150,10 @@ pub(crate) use blockwise_solve::*;
 pub(crate) use covariance::*;
 // Public beside the crate's own glob above: what the relocated families call, and the corrected
 // law a fit's parts carry.
-pub use covariance::{SmoothingCorrected, projected_linear_constraint_stationarity_vector};
+pub use covariance::{
+    LikelihoodQuadratic, OuterOptimum, SmoothingCorrected,
+    projected_linear_constraint_stationarity_vector, smoothing_corrected,
+};
 pub use fit::*;
 pub use fit_result::*;
 pub(crate) use inner_blockwise_fit::*;

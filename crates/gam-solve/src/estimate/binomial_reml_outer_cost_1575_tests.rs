@@ -658,8 +658,7 @@ fn binomial_logit_outer_objective_is_a_function_of_rho_1575() {
 /// A rho displacement of 1e-7 from a converged mode is not a hard inner
 /// problem. What differs between the two calls is everything the inner solve
 /// carries across calls: the warm-start beta, the recorded warm-start rho and
-/// its IFT extrapolation, and the Levenberg-Marquardt damping hint seeded from
-/// the previous solve's `final_lm_lambda`. This probe runs the SAME trial rho
+/// its IFT extrapolation. This probe runs the SAME trial rho
 /// twice — once through the ordinary stateful path, once through
 /// `execute_pirls_stateless_for_test`, which by construction threads none
 /// of that state — and prints both. If the stateless solve converges where the
@@ -733,10 +732,9 @@ fn binomial_logit_inner_solve_refusal_is_carried_state_1575() {
     let describe = |result: Result<std::sync::Arc<crate::pirls::PirlsResult>, EstimationError>| {
         match result {
             Ok(pr) => format!(
-                "OK iters={} |g_inner|={:.3e} lm_lambda={:.3e} dev={:.9e} edf={:.6} status={:?}",
+                "OK iters={} |g_inner|={:.3e} dev={:.9e} edf={:.6} status={:?}",
                 pr.iteration,
                 pr.lastgradient_norm,
-                pr.final_lm_lambda,
                 pr.deviance,
                 pr.edf,
                 pr.status,
@@ -787,7 +785,7 @@ fn binomial_logit_inner_solve_refusal_is_carried_state_1575() {
     assert_eq!(
         stateless_refusals, 0,
         "the stateless inner solve also refuses, so these trial points are \
-         genuinely hard and the carried warm-start/LM state is not the lead.\n{summary}"
+         genuinely hard and the carried warm start is not the lead.\n{summary}"
     );
     assert_eq!(
         stateful_refusals, 0,
@@ -797,22 +795,18 @@ fn binomial_logit_inner_solve_refusal_is_carried_state_1575() {
     );
 }
 
-/// #2519/#2614: WHICH carried datum makes the stateful inner solve refuse.
+/// #2519/#2614: the outer objective is feasible at solvable trial points, with a
+/// warm start and without one.
 ///
-/// Run 30455350636 settled that the trial points are not hard: at five rho
-/// displacements from 1e-1 to 1e-12 the STATELESS inner solve converged 5/5, in
-/// 5 iterations each, to an inner gradient of ~1e-14, while the ordinary
-/// stateful path refused 3 of the same 5 with `+inf`. Two things differ between
-/// those calls — the warm-start beta the inner solve begins from, and the
-/// Levenberg-Marquardt damping seeded from the previous solve's
-/// `final_lm_lambda` (the stateless solve cold-started at 4.115e-9 every time,
-/// while the stateful one carried 1.111e-7 and 1.235e-8 forward).
+/// The trial points are not hard: at five rho displacements from 1e-1 to 1e-12 the
+/// STATELESS inner solve converged 5/5, in 5 iterations each, to an inner gradient
+/// of ~1e-14, while the ordinary stateful path once refused 3 of the same 5 with
+/// `+inf`. The warm-start beta is what an inner solve takes over from the one before.
 ///
-/// This walks the identical ladder on three independent states — untouched, LM
-/// hint cleared before every evaluation, warm start disabled — and counts the
-/// refusals in each. Whichever arm goes to 0/5 names the datum.
+/// This walks the identical ladder on two independent states, one untouched and one
+/// with the warm start disabled, and counts the refusals in each.
 #[test]
-fn binomial_logit_inner_refusal_names_its_carried_datum_1575() {
+fn the_outer_objective_is_feasible_with_and_without_a_warm_start_1575() {
     fn ladder_refusals(
         y: &Array1<f64>,
         w: &Array1<f64>,
@@ -823,7 +817,6 @@ fn binomial_logit_inner_refusal_names_its_carried_datum_1575() {
         p: usize,
         cfg: &RemlConfig,
         rho0: &Array1<f64>,
-        clear_lm_hint: bool,
         disable_warm_start: bool,
     ) -> (usize, String) {
         let mut state = RemlState::newwith_offset(
@@ -860,11 +853,6 @@ fn binomial_logit_inner_refusal_names_its_carried_datum_1575() {
         let mut refusals = 0usize;
         let mut detail = String::new();
         for alpha in [1.0e-1_f64, 1.0e-4, 1.0e-7, 1.0e-9, 1.0e-12] {
-            if clear_lm_hint {
-                state
-                    .last_pirls_lm_lambda
-                    .store(0, std::sync::atomic::Ordering::Relaxed);
-            }
             let trial = rho0 + &d.mapv(|v| v * alpha);
             let text = match state
                 .compute_outer_eval_with_order(&trial, crate::rho_optimizer::OuterEvalOrder::Value)
@@ -909,7 +897,7 @@ fn binomial_logit_inner_refusal_names_its_carried_datum_1575() {
         &specs,
         &ext.fit.nullspace_dims,
         p,
-        "binomial_logit_inner_refusal_names_its_carried_datum_1575",
+        "the_outer_objective_is_feasible_with_and_without_a_warm_start_1575",
     )
     .expect("the three P-spline penalties canonicalize");
     let conditioning = ParametricColumnConditioning::for_fit(&x_dm, &mut specs.clone());
@@ -920,14 +908,12 @@ fn binomial_logit_inner_refusal_names_its_carried_datum_1575() {
     ]);
 
     let arms = [
-        ("as-is", false, false),
-        ("lm-hint cleared", true, false),
-        ("warm start off", false, true),
-        ("both removed", true, true),
+        ("as-is", false),
+        ("warm start off", true),
     ];
     let mut report = String::new();
     let mut counts: Vec<(&str, usize)> = Vec::new();
-    for (label, clear_lm_hint, disable_warm_start) in arms {
+    for (label, disable_warm_start) in arms {
         let (refusals, detail) = ladder_refusals(
             &y,
             &weights,
@@ -938,7 +924,6 @@ fn binomial_logit_inner_refusal_names_its_carried_datum_1575() {
             p,
             &cfg,
             &rho0,
-            clear_lm_hint,
             disable_warm_start,
         );
         counts.push((label, refusals));
@@ -949,12 +934,8 @@ fn binomial_logit_inner_refusal_names_its_carried_datum_1575() {
         format!("#1575/#2519 which carried datum makes the inner solve refuse{report}");
     eprintln!("{summary}");
 
-    // The attribution this probe was written to make is recorded above and in
-    // the commit that fixed it: as-is 3/5, LM hint cleared 3/5, warm start off
-    // 0/5. What it GUARDS now is the repair -- the outer objective must be
-    // feasible at every one of these trial points under every initializer,
-    // because a criterion whose value depends on which beta the inner solve
-    // started from is not a function of rho and cannot be line-searched.
+    // A criterion whose value depends on which beta the inner solve started from
+    // is not a function of rho and cannot be line-searched.
     let worst = counts
         .iter()
         .map(|(_, refusals)| *refusals)

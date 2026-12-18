@@ -2686,6 +2686,20 @@ impl Default for FittedLinkState {
     }
 }
 
+/// The link a fit ended with, before the uncertainty of its shape is known.
+impl From<InverseLink> for FittedLinkState {
+    fn from(link: InverseLink) -> Self {
+        let covariance = None;
+        match link {
+            InverseLink::Standard(_) => Self::Standard(None),
+            InverseLink::LatentCLogLog(state) => Self::LatentCLogLog { state },
+            InverseLink::Sas(state) => Self::Sas { state, covariance },
+            InverseLink::BetaLogistic(state) => Self::BetaLogistic { state, covariance },
+            InverseLink::Mixture(state) => Self::Mixture { state, covariance },
+        }
+    }
+}
+
 pub fn saved_mixture_state_from_fit(fit: &UnifiedFitResult) -> Option<MixtureLinkState> {
     match &fit.fitted_link {
         FittedLinkState::Mixture { state, .. } => Some(state.clone()),

@@ -36,7 +36,7 @@ use crate::term_builder::{
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum AdaptiveResolution {
     /// Requested center count of an auto-sized radial basis (thin-plate,
-    /// Duchon, constant-curvature, measure-jet, Wahba sphere).
+    /// Duchon, constant-curvature, Wahba sphere).
     Centers(usize),
     /// Internal-knot count of an open formula-default B-spline, or of the
     /// shared marginal of a factor smooth.
@@ -150,11 +150,11 @@ fn radial_center_strategy_any(basis: &SmoothBasisSpec) -> Option<(&CenterStrateg
         B::Sphere { feature_cols, spec } if matches!(spec.method, SphereMethod::Wahba) => {
             Some((&spec.center_strategy, feature_cols.as_slice()))
         }
-        // Matérn's learned range changes both its basin and its realized
-        // kernel rank as centers move; it has no validated saturation
-        // contract, so the resolution loop does not claim it. A measure-jet
-        // moves every center to the middle of the rows nearest to it, so more
-        // centers move the ones it has and no size contains a smaller one.
+        // Each size has the length that suits it best. Its evidence is still that of one prior on
+        // the same rows, because a Matérn smooth leaves no function unpenalized.
+        B::Matern {
+            feature_cols, spec, ..
+        } => Some((&spec.center_strategy, feature_cols.as_slice())),
         _ => None,
     }
 }
@@ -168,6 +168,9 @@ fn radial_center_strategy_mut(
             feature_cols, spec, ..
         } => Some((&mut spec.center_strategy, feature_cols.clone())),
         B::Duchon {
+            feature_cols, spec, ..
+        } => Some((&mut spec.center_strategy, feature_cols.clone())),
+        B::Matern {
             feature_cols, spec, ..
         } => Some((&mut spec.center_strategy, feature_cols.clone())),
         B::ConstantCurvature { feature_cols, spec } => {
@@ -510,8 +513,8 @@ const SCORED_SPLINE_START: usize = 7;
 ///   smallest group's covariate resolution;
 /// * radial centers: the polynomial null space plus the penalized resolution
 ///   rank of the minimal embedding order (a 1-D Duchon also at least the pilot
-///   `s(x)`, #1867); a 1-D thin-plate or curvature smooth starts at its
-///   formula default;
+///   `s(x)`, #1867); a Matérn smooth and a 1-D thin-plate or curvature smooth
+///   start at their formula default;
 /// * Wahba sphere centers: the constant plus the order-`m` rank on the 2-D
 ///   sphere;
 /// * harmonic degree: the least degree whose span holds the order-`m` rank.
@@ -617,9 +620,8 @@ pub fn starting_resolution(
 
 /// A bound on the bends of a basis at its [`starting_resolution`], from what a built basis says of
 /// itself: `rows` observations never start it with more, beside the functions its penalties leave
-/// free. `None` for a basis whose size stays as it was asked for, for the sphere, a curved space
-/// and a measure jet, and for a factor smooth: the random curves of `fs` keep their whole prior
-/// as it is.
+/// free. `None` for a basis whose size stays as it was asked for, for the sphere and a
+/// curved space, and for a factor smooth: the random curves of `fs` keep their whole prior as it is.
 pub fn starting_bends(metadata: &BasisMetadata, rows: usize) -> Option<usize> {
     let resolved = |covariates| {
         penalized_resolution_rank(rows, covariates, minimal_embedding_order(covariates))

@@ -1,16 +1,26 @@
 ## Unreleased
 
+- **A default `matern(x, z)` has as many centers as its surface needs.** It kept its first size, 14 for
+  300 rows, where `duchon(x, z)` and `s(x, z)` grow. On one period of a sine wave across a cosine, with a
+  noise of 0.15, its error was 0.14, three times that of `duchon(x, z)`. It now doubles its centers while its
+  residuals follow the ones it would add and the evidence is better with them, in up to three
+  variables. `centers=` still sets the number.
+- **`mjs()` is gone; use `duchon()`.** The measure-jet smooth was for points near a curve or a sheet in a
+  larger space. On five such shapes, a plane and a line, `matern()` with a suitable number of centers came
+  closer to the truth every time, and the default `mjs()` missed the spiral, the rolled sheet and the plane
+  by at least twice as much as the default `duchon()`. A formula with `mjs` is refused with the name to use
+  instead, `gamfit.smooth.MeasureJet` no longer exists, and a saved model with such a term has to be
+  refitted.
 - **`sample()` draws from the exact posterior of a competing-risks model.** The default and the Weibull
   survival models did so with one event type and drew from a normal approximation with several. The
   types are independent given the smoothing, so each now has its own run of the same sampler, and
   `method` is `"hmc"`. A fit whose events are separated by a covariate keeps the approximation. An event
   code the model was not fitted to is refused.
-- **`sample()` draws from the exact posterior of a GLM with constraints.** A model with a shape constraint
-  or a slope kept in a range by `min=` or `max=` drew from a normal distribution cut at the constraint,
-  unless it was Gaussian, where that is exact. All of them now draw from their own likelihood and
-  report `method == "hmc"`. With few events the difference is large: for two events in ten rows, the
-  old draws put the intercept half a standard deviation too high, with four fifths of its spread. A
-  `flexible(...)` link still draws from the normal approximation.
+- **`sample()` draws from the exact posterior of a GLM with constraints or a learned link.** A model with
+  a shape constraint, a slope kept in a range by `min=` or `max=`, or a `flexible(...)` link drew from a
+  normal distribution cut at the constraint, unless it was Gaussian, where that is exact. All of them
+  now draw from their own likelihood and report `method == "hmc"`. With few events the difference is large: for two events in ten rows, the
+  old draws put the intercept half a standard deviation too high, with four fifths of its spread.
 - **A learned link has a sensible number of degrees of freedom.** For a link much steeper than the
   probit the total was -26, and `summary()` refused it. The count read a curvature that can be
   negative, both across a bound that holds the link up and through a term with the sign of the

@@ -29,7 +29,7 @@ fn quadratic_bowl_objective(
             Ok(OuterEval {
                 cost: 0.5 * d.dot(&d),
                 gradient: d,
-                hessian: HessianValue::Dense(Array2::eye(theta.len())),
+                hessian: Some(Array2::eye(theta.len())),
                 inner_beta_hint: None,
             })
         },
@@ -52,7 +52,7 @@ fn outer_search_follows_one_trajectory_from_one_start() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let problem = OuterProblem::new(3)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Either)
+        .with_hessian(Derivative::Analytic)
         .with_initial_rho(start.clone())
         .with_max_iter(64);
     let mut obj = quadratic_bowl_objective(&problem, center.clone(), Arc::clone(&seen));
@@ -88,7 +88,7 @@ fn outer_search_enters_from_the_projected_heuristic_start() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let problem = OuterProblem::new(2)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Either)
+        .with_hessian(Derivative::Analytic)
         .with_bounds(array![-2.0, -2.0], array![2.0, 2.0])
         .with_heuristic_log_lambdas(vec![1.5, 9.0])
         .with_max_iter(64);
@@ -108,7 +108,7 @@ fn run_starts_solver_with_direct_startup_eval() {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Either)
+        .with_hessian(Derivative::Analytic)
         .with_max_iter(1);
     let mut obj = problem.build_objective(
         (),
@@ -126,7 +126,7 @@ fn run_starts_solver_with_direct_startup_eval() {
                 Ok(OuterEval {
                     cost: theta[0] * theta[0],
                     gradient: array![2.0 * theta[0]],
-                    hessian: HessianValue::Dense(array![[2.0]]),
+                    hessian: Some(array![[2.0]]),
                     inner_beta_hint: None,
                 })
             }
@@ -155,7 +155,7 @@ fn run_starts_solver_with_direct_startup_eval() {
 fn run_rejects_invalid_theta_layout() {
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Unavailable)
+        .with_hessian(Derivative::Unavailable)
         .with_psi_dim(2)
         .with_initial_rho(Array1::zeros(1))
         .with_max_iter(1);
@@ -166,7 +166,7 @@ fn run_rejects_invalid_theta_layout() {
             Ok(OuterEval {
                 cost: 0.0,
                 gradient: Array1::zeros(1),
-                hessian: HessianValue::Unavailable,
+                hessian: None,
                 inner_beta_hint: None,
             })
         },
@@ -187,7 +187,7 @@ fn run_arc_projects_seed_before_seed_validation_eval() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Either)
+        .with_hessian(Derivative::Analytic)
         .with_bounds(array![0.0], array![1.0])
         .with_initial_rho(array![2.0])
         // The subject is WHICH point the first evaluation sees, and that is
@@ -213,7 +213,7 @@ fn run_arc_projects_seed_before_seed_validation_eval() {
                 Ok(OuterEval {
                     cost: (theta[0] - 0.25).powi(2),
                     gradient: array![2.0 * (theta[0] - 0.25)],
-                    hessian: HessianValue::Dense(array![[2.0]]),
+                    hessian: Some(array![[2.0]]),
                     inner_beta_hint: None,
                 })
             }
@@ -236,7 +236,7 @@ fn run_bfgs_projects_seed_before_seed_validation_eval() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Unavailable)
+        .with_hessian(Derivative::Unavailable)
         .with_bounds(array![0.0], array![1.0])
         .with_initial_rho(array![2.0])
         .with_max_iter(1);
@@ -252,7 +252,7 @@ fn run_bfgs_projects_seed_before_seed_validation_eval() {
                 Ok(OuterEval {
                     cost: (theta[0] - 0.25).powi(2),
                     gradient: array![2.0 * (theta[0] - 0.25)],
-                    hessian: HessianValue::Unavailable,
+                    hessian: None,
                     inner_beta_hint: None,
                 })
             }

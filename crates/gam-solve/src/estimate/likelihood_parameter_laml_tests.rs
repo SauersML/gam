@@ -317,7 +317,7 @@ fn outer_hessian_matches_finite_difference_of_the_gradient() {
     const STEP: f64 = 1.0e-4;
     for probe in probes() {
         let dim = probe.at.len();
-        let gam_problem::HessianValue::Dense(analytic) = probe
+        let Some(analytic) = probe
             .evaluate(
                 &probe.at,
                 crate::estimate::reml::reml_outer_engine::EvalMode::ValueGradientHessian,

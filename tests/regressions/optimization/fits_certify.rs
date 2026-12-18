@@ -3,7 +3,7 @@
 
 use crate::common::covariance::assert_corrected;
 use crate::common::{
-    config, dataset, fit_standard, grid, numbers, prediction_input, saved, table,
+    config, dataset, eta_at, fit_standard, grid, numbers, prediction_input, saved, table,
 };
 use gam::data::EncodedDataset;
 use gam::pirls::PirlsStatus;
@@ -12,7 +12,7 @@ use gam::test_support::reference::{pearson, rmse};
 use gam::test_support::rng::{Distributions, TestRng};
 use gam::{FitConfig, StandardFitResult, load_csvwith_inferred_schema};
 use gam_math::special::logistic;
-use ndarray::{Array1, ArrayView1};
+use ndarray::{Array1, ArrayView1, Axis};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use rand_distr::{Bernoulli, Distribution, Normal, Poisson, Uniform};
@@ -35,7 +35,8 @@ fn load(file: &str) -> EncodedDataset {
 
 /// Training folds of small samples. In the nearly separated ones the block correction
 /// multiplied a rounding error by a huge penalty, so the criterion was noise. The odds of the
-/// last two are lines, so the penalty of their curvature grows without a limit (#3305).
+/// two lines have no curvature, so its penalty grows without a limit (#3305). In the blobs the
+/// directions of the correction changed places, and the criterion jumped (#3113).
 #[test]
 fn small_binomial_samples_certify_3239() {
     let cancer = "y ~ s(age) + s(year) + s(nodes)";
@@ -48,10 +49,87 @@ fn small_binomial_samples_certify_3239() {
         ("haberman_fold0", "y ~ s(age, k=20) + s(year, k=20) + s(nodes, k=20)"),
         ("line_slope2_n200", "y ~ s(x)"),
         ("line_slope2_5_n200", "y ~ s(x)"),
+        ("blobs_n21", "y ~ x + z"),
     ] {
         eprintln!("{file}");
         certifies(formula, &load(&format!("pygam_outer_certify/{file}.csv")), "binomial");
     }
+}
+
+/// Three of four patients. The criterion falls without an end along one penalty, and the search
+/// was refused at the limit of its range (#1561).
+#[test]
+fn a_penalty_that_grows_without_a_limit_certifies_1561() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("bench/datasets/prostate.csv");
+    let mut data = load_csvwith_inferred_schema(&path).expect("the patients");
+    let rows: Vec<usize> = (0..data.values.nrows()).filter(|row| row % 4 != 0).collect();
+    data.values = data.values.select(Axis(0), &rows);
+    certifies("y ~ s(pc1, k=5) + s(pc2, k=5)", &data, "binomial");
+}
+
+/// Two groups of places. The search for the range of the kernel started far from it and took
+/// more steps than it had (#1066).
+#[test]
+fn surfaces_over_two_groups_of_places_certify_1066() {
+    let mut rng = StdRng::seed_from_u64(0x1066_2026);
+    let mut columns = [const { Vec::new() }; 3];
+    for _ in 0..2000 {
+        let west = rng.random::<f64>() < 0.5;
+        let center: [f64; 2] = if west { [-1.0, -0.7] } else { [1.0, 0.8] };
+        let [a, b] = center.map(|at| at + rng.random_range(-0.9_f64..0.9));
+        let odds = 0.9 * (0.8 * a).sin() + 0.6 * (0.7 * b).cos() - 0.3 * a * b;
+        let hit = f64::from(rng.random::<f64>() < logistic(odds));
+        columns.iter_mut().zip([a, b, hit]).for_each(|(column, value)| column.push(value));
+    }
+    let [a, b, y] = &columns;
+    let data = dataset(&[("a", a), ("b", b), ("y", y)]);
+    for centers in [12, 24] {
+        certifies(&format!("y ~ matern(a, b, centers={centers})"), &data, "binomial");
+    }
+}
+
+/// The criterion is corrected for skewness along several directions. That was once a sum over a
+/// grid of all of them, and a fit like this one did not end in a quarter of an hour.
+#[test]
+fn a_tensor_product_of_counts_certifies() {
+    let mut rng = StdRng::seed_from_u64(0);
+    let unit = Uniform::new(0.0_f64, 1.0).expect("uniform");
+    let [mut x, mut z, mut count] = [const { Vec::new() }; 3];
+    for i in 0..2000 {
+        x.push(unit.sample(&mut rng));
+        z.push(unit.sample(&mut rng));
+        let rate = (0.5 + 0.7 * (TAU * x[i]).sin() * (TAU * z[i]).cos()).exp();
+        count.push(Poisson::new(rate).expect("a rate").sample(&mut rng));
+    }
+    let data = dataset(&[("x", &x), ("z", &z), ("y", &count)]);
+    certifies("y ~ te(x, z, k=7)", &data, "poisson");
+}
+
+/// One penalty for the trends along `x`, along `z` and of both together took most of the one
+/// that is there, along `x`. The error was then 0.24, and 0.17 without that penalty (#1561).
+#[test]
+fn a_tensor_product_keeps_the_trend_that_is_there_1561() {
+    let data = load("poisson_tensor_1561.csv");
+    let fit = certifies("y ~ te(x, z, k=[6, 6])", &data, "poisson");
+    let fitted = fit.design.design.dot(&fit.fit.beta).mapv(f64::exp);
+    let truth = data.values.column(data.column_map()["truth"]).to_vec();
+    let error = rmse(&fitted.to_vec(), &truth);
+    assert!(error < 0.2, "the error is {error}");
+}
+
+/// A spline that is level at both ends. Every start of its search was once refused for a
+/// rounding error in that condition, and later the fit was nearly flat (#500).
+#[test]
+fn a_clamped_spline_follows_a_wave_500() {
+    let noise = Normal::new(0.0, 0.1).expect("normal");
+    let data = curve(7, 300, true, |x, rng| (TAU * x).sin() + noise.sample(rng));
+    let inside: Vec<f64> = grid(101).iter().map(|u| 0.1 + 0.8 * u).collect();
+    let truth: Vec<f64> = inside.iter().map(|x| (TAU * x).sin()).collect();
+    let [free, clamped] = ["", ", bc=clamped"].map(|ends| {
+        let fit = certifies(&format!("y ~ s(x, k=12{ends})"), &data, "gaussian");
+        rmse(&eta_at(&fit, 2, &[(0, &inside)]), &truth)
+    });
+    assert!(clamped <= 0.1 && clamped <= 5.0 * free, "the error is {clamped}, free ends {free}");
 }
 
 /// The directions that the block correction integrates were once chosen again at every
