@@ -779,6 +779,14 @@ fn recolor_to_smoothing_corrected_covariance(
     Ok(())
 }
 
+/// `(TᵀT)⁻¹Tᵀ`, which takes saved coefficients `Tθ` back to `θ`.
+fn left_inverse(map: &Array2<f64>) -> Result<Array2<f64>, String> {
+    let factor = map.t().dot(map).cholesky(Side::Lower).map_err(|error| {
+        format!("posterior draws: the map to the saved coefficients loses some: {error:?}")
+    })?;
+    Ok(factor.solve_mat(&map.t().to_owned()))
+}
+
 fn symmetric_eigh(
     matrix: &Array2<f64>,
     context: &str,
@@ -958,21 +966,34 @@ fn sample_bent_posterior<'a>(
     // Diagnosed where the chains move. A coefficient without a coordinate is constant among the
     // saved ones, and has no R-hat.
     let mut result = draws.into_result(sampler);
-    let mut samples = match &lift {
-        Some(lift) => result.samples.dot(&lift.t()) + origin,
-        None => &result.samples + origin,
+    let to_saved = |active: &Array2<f64>| match &lift {
+        Some(lift) => active.dot(&lift.t()) + origin,
+        None => active + origin,
     };
+    let mut samples = to_saved(&result.samples);
     to_coefficients(samples.view_mut());
     validate_all_finite("posterior draws", samples.iter().copied())?;
-    result.set_samples(samples);
-    // The correction is a linear map, which would carry draws across a constraint (#3184).
+    // The correction is a linear map, which would carry draws across a constraint (#3184). It acts
+    // on `θ`, because a saved coefficient without a coordinate has no variance.
     if law.is_none() {
+        let back = lift.as_ref().map(left_inverse).transpose()?;
+        let active = |covariance: &Array2<f64>| match &back {
+            Some(back) => back.dot(covariance).dot(&back.t()),
+            None => covariance.clone(),
+        };
+        samples -= origin;
+        result.set_samples(match &back {
+            Some(back) => samples.dot(&back.t()),
+            None => samples,
+        });
         recolor_to_smoothing_corrected_covariance(
             &mut result,
-            fit.beta_covariance(),
-            fit.beta_covariance_corrected(),
+            fit.beta_covariance().map(active).as_ref(),
+            fit.beta_covariance_corrected().map(active).as_ref(),
         )?;
+        samples = to_saved(&result.samples);
     }
+    result.set_samples(samples);
     Ok(result)
 }
 

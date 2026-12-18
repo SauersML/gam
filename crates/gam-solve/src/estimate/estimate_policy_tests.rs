@@ -661,7 +661,7 @@ fn a_solve_beside_the_search_holds_its_precision_2632() {
     let (y, w, x, cfg) = shares();
     let state = state(&y, &w, &x, &cfg);
     let held = 11.0_f64;
-    state.frozen_beta_phi.store(held.to_bits(), Ordering::Relaxed);
+    state.frozen_scale.store(held.to_bits(), Ordering::Relaxed);
     let result = state.execute_pirls_stateless_for_test(&array![0.0]).expect("a Beta fit");
     match result.likelihood.resolved_scale().expect("a Beta scale") {
         gam_problem::ResolvedLikelihoodScale::BetaPrecision { precision, estimated: false } => {
@@ -688,7 +688,7 @@ fn the_held_precision_does_not_depend_on_a_start_2363() {
         freeze_lambda_search_nuisance_at_canonical_anchor(&state, &scale, 1, log_lambda, 0)
             .expect("a precision at the anchor");
         let beta = state.current_original_basis_beta().expect("a start for the search");
-        (f64::from_bits(state.frozen_beta_phi.load(Ordering::Relaxed)), beta.to_vec())
+        (f64::from_bits(state.frozen_scale.load(Ordering::Relaxed)), beta.to_vec())
     };
     let cold = held(None, None);
     assert!(cold.0.is_finite() && cold.0 > 0.0, "precision {}", cold.0);

@@ -303,41 +303,17 @@ pub trait HessianFactorization: Send + Sync {
     /// block at large scale.
     fn xt_logdet_kernel_x_diagonal(&self, x: &DesignMatrix) -> Array1<f64> {
         assert!(self.logdet_traces_match_hinv_kernel());
-        let n = x.nrows();
-        let p = x.ncols();
-
-        let block = gam_runtime::resource::byte_balanced_row_chunk(p, n);
-
-        let mut h = Array1::<f64>::zeros(n);
-        let mut start = 0usize;
-        while start < n {
-            let end = (start + block).min(n);
-            let rows = x.try_row_chunk(start..end).unwrap_or_else(|err| {
-                // SAFETY: `try_row_chunk` only fails on operator implementation
-                // bugs — the `start..end` range is constructed from
-                // `0..n = 0..x.nrows()` with `end = (start+block).min(n)`,
-                // so it is always a valid sub-range of `x`. A failure here
-                // means the operator violated its row-chunk contract.
-                // SAFETY: row range built from 0..x.nrows(); failure means operator broke its contract.
-                reml_contract_panic(format!(
-                    "xt_logdet_kernel_x_diagonal: row chunk failed: {err}"
-                ))
-            });
-            let chunk_t = rows.t().to_owned();
-            let z_chunk = self.solve_multi(&chunk_t);
-            for (i, (row, z_col)) in rows
-                .outer_iter()
-                .zip(z_chunk.columns().into_iter())
-                .enumerate()
-            {
+        let mut h = Array1::<f64>::zeros(x.nrows());
+        for_each_row_chunk(x, x.ncols(), |rows, start| {
+            let solved = self.solve_multi(&rows.t().to_owned());
+            for (i, (row, z)) in rows.outer_iter().zip(solved.columns()).enumerate() {
                 let mut acc = 0.0;
-                for (row_value, z_value) in row.iter().copied().zip(z_col.iter().copied()) {
+                for (row_value, z_value) in row.iter().zip(z) {
                     acc += row_value * z_value;
                 }
                 h[start + i] = acc;
             }
-            start = end;
-        }
+        });
         h
     }
 

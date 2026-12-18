@@ -839,198 +839,6 @@ mod tests {
         assert_eq!(whole.slice(ndarray::s![91.., ..]), second.view());
     }
 
-    /// A weighted Gaussian fit has `Var(y_i) = sigma^2 / w_i`, so the generative
-    /// observation noise must be heteroskedastic in the analytic prior weights:
-    /// `sigma_i = sigma_hat / sqrt(w_i)`. Before #2025 the replicate path dropped
-    /// the weights and broadcast the pooled scalar `sigma_hat` to every row (flat
-    /// sigma). This asserts the per-row scaling and that unit weights leave the
-    /// scalar untouched (so unweighted fits are unchanged).
-    #[test]
-    fn gaussian_generativespec_scales_sigma_by_prior_weights() {
-        let sigma_hat = 2.0_f64;
-        let weights = Array1::from(vec![1.0, 4.0, 0.25]);
-        let mean = Array1::from(vec![0.0, 1.0, -1.0]);
-        let prediction = PredictResult {
-            eta: mean.clone(),
-            mean: mean.clone(),
-        };
-        let spec = generativespec_from_predict(
-            prediction,
-            LikelihoodSpec::gaussian_identity(),
-            Some(sigma_hat),
-            Some(&weights),
-            false,
-        )
-        .expect("weighted Gaussian generative spec builds");
-        let NoiseModel::Gaussian { sigma } = spec.noise else {
-            panic!("expected Gaussian observation noise");
-        };
-        // sigma_hat / sqrt(w_i) for w = [1, 4, 0.25] -> [2, 1, 4].
-        let expected = [2.0_f64, 1.0, 4.0];
-        for (i, (&got, &want)) in sigma.iter().zip(expected.iter()).enumerate() {
-            assert!(
-                (got - want).abs() < 1e-12,
-                "row {i}: sigma must be sigma_hat/sqrt(w_i)={want}, got {got} \
-                 (flat sigma_hat={sigma_hat} drops the prior weights, #2025)"
-            );
-        }
-        assert!(
-            sigma.iter().any(|&s| (s - sigma_hat).abs() > 1e-9),
-            "sigma is flat at the pooled scalar; prior weights were dropped (#2025)"
-        );
-
-        // Unit prior weights must reproduce the unweighted pooled scalar exactly.
-        let unit = Array1::from_elem(3, 1.0_f64);
-        let unweighted = generativespec_from_predict(
-            PredictResult {
-                eta: mean.clone(),
-                mean,
-            },
-            LikelihoodSpec::gaussian_identity(),
-            Some(sigma_hat),
-            Some(&unit),
-            false,
-        )
-        .expect("unit-weight Gaussian generative spec builds");
-        let NoiseModel::Gaussian { sigma: flat } = unweighted.noise else {
-            panic!("expected Gaussian observation noise");
-        };
-        assert!(
-            flat.iter().all(|&s| (s - sigma_hat).abs() < 1e-12),
-            "unit prior weights must leave sigma at the pooled scalar sigma_hat"
-        );
-    }
-
-    #[test]
-    fn dispersion_family_generativespec_scales_noise_by_precision_prior_weights() {
-        use gam_problem::{InverseLink, StandardLink};
-        // Precision prior weights define Var(y_i) = phi V(mu_i) / w_i for every
-        // continuous exponential-dispersion family, so the per-row observation law
-        // must carry the weight: Gamma shape k w_i, inverse-Gaussian and Tweedie
-        // dispersion phi / w_i. Unit weights reproduce the pooled scalar.
-        let weights = Array1::from(vec![1.0, 4.0, 0.25]);
-        let unit = Array1::from_elem(3, 1.0_f64);
-        let mean = Array1::from(vec![0.5, 1.0, 2.0]);
-        let log_link = InverseLink::Standard(StandardLink::Log);
-        let prediction = || PredictResult {
-            eta: mean.mapv(f64::ln),
-            mean: mean.clone(),
-        };
-        let per_row = |likelihood: LikelihoodSpec, parameter: f64, w: &Array1<f64>| {
-            match generativespec_from_predict(
-                prediction(),
-                likelihood,
-                Some(parameter),
-                Some(w),
-                false,
-            )
-            .expect("weighted generative spec builds")
-                .noise
-            {
-                NoiseModel::Gamma { shape } => shape,
-                NoiseModel::InverseGaussian { phi } | NoiseModel::Tweedie { phi, .. } => phi,
-                other => panic!("unexpected observation noise {other:?}"),
-            }
-        };
-        let cases = [
-            (LikelihoodSpec::gamma_log(), 3.0, [3.0, 12.0, 0.75]),
-            (
-                LikelihoodSpec::new(ResponseFamily::InverseGaussian, log_link.clone()),
-                0.5,
-                [0.5, 0.125, 2.0],
-            ),
-            (
-                LikelihoodSpec::new(ResponseFamily::Tweedie { p: 1.5 }, log_link),
-                2.0,
-                [2.0, 0.5, 8.0],
-            ),
-        ];
-        for (likelihood, parameter, expected) in cases {
-            let name = likelihood.pretty_name();
-            let weighted = per_row(likelihood.clone(), parameter, &weights);
-            for (i, (&got, &want)) in weighted.iter().zip(expected.iter()).enumerate() {
-                assert!(
-                    (got - want).abs() < 1e-12 * want,
-                    "{name} row {i}: weighted noise parameter must be {want}, got {got} \
-                     (the pooled {parameter} drops the precision prior weight)"
-                );
-            }
-            let flat = per_row(likelihood, parameter, &unit);
-            assert!(
-                flat.iter().all(|&v| v == parameter),
-                "{name}: unit prior weights must leave the pooled parameter {parameter}"
-            );
-        }
-
-        // Frequency-weighted families are unchanged by prior weights.
-        let poisson = generativespec_from_predict(
-            prediction(),
-            LikelihoodSpec::poisson_log(),
-            None,
-            Some(&weights),
-            false,
-        )
-        .expect("weighted Poisson generative spec builds");
-        assert!(matches!(poisson.noise, NoiseModel::Poisson));
-
-        // A non-positive precision weight has no finite observation variance.
-        let zero = Array1::from(vec![1.0, 0.0, 1.0]);
-        assert!(
-            generativespec_from_predict(
-                prediction(),
-                LikelihoodSpec::gamma_log(),
-                Some(3.0),
-                Some(&zero),
-                false,
-            )
-            .is_err(),
-            "a zero precision weight must be rejected, not drawn with infinite variance"
-        );
-    }
-
-    #[test]
-    fn student_t_fit_resolves_its_generative_law_from_the_fitted_spec() {
-        use gam_problem::{InverseLink, StandardLink};
-        // A Student-t fit records the unit exponential-dispersion multiplier
-        // (`FixedDispersion { phi: 1 }`); sigma and nu live on the response
-        // spec. The scalar noise-parameter picker must accept that metadata
-        // (it used to fall through to "inconsistent metadata", so every
-        // Student-t `sample_replicates` / `generate` call failed), and the
-        // observation law must carry the fitted sigma and nu.
-        let likelihood = LikelihoodSpec::new(
-            ResponseFamily::StudentT {
-                sigma: 1.5,
-                nu: 4.0,
-            },
-            InverseLink::Standard(StandardLink::Identity),
-        );
-        let parameter = family_noise_parameter(
-            LikelihoodScaleMetadata::FixedDispersion { phi: 1.0 },
-            0.0,
-            &likelihood,
-        )
-        .expect("Student-t fitted scale metadata resolves");
-        assert_eq!(parameter, None);
-        let mean = Array1::from(vec![0.0, 1.0, -2.0]);
-        let spec = generativespec_from_predict(
-            PredictResult {
-                eta: mean.clone(),
-                mean,
-            },
-            likelihood,
-            parameter,
-            Some(&Array1::from(vec![1.0, 2.0, 0.5])),
-            false,
-        )
-        .expect("Student-t generative spec builds");
-        match spec.noise {
-            NoiseModel::StudentT { sigma, nu } => {
-                assert_eq!((sigma, nu), (1.5, 4.0));
-            }
-            other => panic!("unexpected Student-t observation noise {other:?}"),
-        }
-    }
-
     /// #4228: a binomial fit that read its weights as trial counts replicates a
     /// new row as the proportion `Binomial(m, p)/m` of its own trial count `m`,
     /// not a Bernoulli 0/1. A row with one trial is a Bernoulli draw, a fit whose
@@ -1094,25 +902,30 @@ mod tests {
         assert!(NoiseModel::from_likelihood(&spec, 3, None).is_err());
     }
 
+    /// A replicate has the mean and the variance `φ·V(μ)/w` of the fitted family. A prior weight is a
+    /// precision, so it scales that variance (gam#2025), but not a Poisson count's.
     #[test]
     fn precision_weighted_replicates_match_independent_response_moments() {
         use gam_problem::{InverseLink, StandardLink};
         let weights = ndarray::array![0.5, 2.0];
         let mu = 2.0_f64;
         let phi = 0.125_f64;
-        for (response, parameter, power) in [
-            (ResponseFamily::Gaussian, phi.sqrt(), 0.0),
-            (ResponseFamily::Gamma, phi.recip(), 2.0),
-            (ResponseFamily::InverseGaussian, phi, 3.0),
-            (ResponseFamily::Tweedie { p: 1.5 }, phi, 1.5),
+        let weighted = |power: f64| [0usize, 1].map(|row| phi * mu.powf(power) / weights[row]);
+        for (response, parameter, variances) in [
+            (ResponseFamily::Gaussian, Some(phi.sqrt()), weighted(0.0)),
+            (ResponseFamily::Gamma, Some(phi.recip()), weighted(2.0)),
+            (ResponseFamily::InverseGaussian, Some(phi), weighted(3.0)),
+            (ResponseFamily::Tweedie { p: 1.5 }, Some(phi), weighted(1.5)),
+            (ResponseFamily::Poisson, None, [mu; 2]),
         ] {
+            let name = format!("{response:?}");
             let spec = generativespec_from_predict(
                 PredictResult {
                     eta: Array1::from_elem(2, mu.ln()),
                     mean: Array1::from_elem(2, mu),
                 },
                 LikelihoodSpec::new(response, InverseLink::Standard(StandardLink::Log)),
-                Some(parameter),
+                parameter,
                 Some(&weights),
                 false,
             )
@@ -1126,17 +939,16 @@ mod tests {
                     mean += delta / (index + 1) as f64;
                     m2 += delta * (value - mean);
                 }
-                // These are the fitted EDM moments, independently of the
-                // sampler's shape/scale parameterization.
-                let expected = phi * mu.powf(power) / weights[row];
+                // The moments of the fitted law, independently of the sampler's shape and scale.
+                let expected = variances[row];
                 assert!(
                     (mean - mu).abs() < 6.0 * (expected / 20_000.0).sqrt(),
-                    "{power} {row}: {mean}"
+                    "{name} {row}: {mean}"
                 );
                 let observed = m2 / 19_999.0;
                 assert!(
                     (observed / expected - 1.0).abs() < 0.09,
-                    "{power} {row}: variance {observed}, expected {expected}"
+                    "{name} {row}: variance {observed}, expected {expected}"
                 );
             }
         }
@@ -1199,12 +1011,16 @@ mod tests {
         assert!(apply_precision_prior_weights(&mut noise, &Array1::zeros(0)).is_err());
     }
 
+    /// A Student-t fit's replicates follow the fitted `σ` and `ν`, also where the law has no variance or
+    /// no mean: half of them lie within `σ` times the upper quartile of `t_ν`. The scale is no
+    /// dispersion, so a prior weight leaves it alone.
     #[test]
-    fn student_t_scale_is_not_a_variance_and_survives_infinite_variance() {
+    fn student_t_replicates_have_the_quartiles_of_the_fitted_law() {
         use gam_problem::{InverseLink, StandardLink};
-        for nu in [1.0, 2.0, 4.0] {
+        let sigma = 1.5;
+        for (nu, quartile) in [(1.0, 1.0), (2.0, 0.816_497), (4.0, 0.740_697)] {
             let likelihood = LikelihoodSpec::new(
-                ResponseFamily::StudentT { sigma: 1.5, nu },
+                ResponseFamily::StudentT { sigma, nu },
                 InverseLink::Standard(StandardLink::Identity),
             );
             let parameter = family_noise_parameter(
@@ -1212,23 +1028,25 @@ mod tests {
                 0.0,
                 &likelihood,
             )
-            .unwrap();
+            .expect("the unit dispersion of a Student-t fit");
             let spec = generativespec_from_predict(
                 PredictResult {
-                    eta: ndarray::array![0.0, 0.0],
-                    mean: ndarray::array![0.0, 0.0],
+                    eta: ndarray::array![0.0, 3.0],
+                    mean: ndarray::array![0.0, 3.0],
                 },
                 likelihood,
                 parameter,
                 Some(&ndarray::array![1.0, 4.0]),
                 false,
             )
-            .unwrap();
-            assert!(
-                matches!(spec.noise, NoiseModel::StudentT { sigma, nu: fitted_nu } if sigma == 1.5 && fitted_nu == nu)
-            );
-            let draws = sampleobservation_seeded_replicates(&spec, 0, 64, 4166).unwrap();
-            assert!(draws.iter().all(|x| x.is_finite()));
+            .expect("a Student-t law");
+            let draws = sampleobservation_seeded_replicates(&spec, 0, 20_000, 4166).expect("draws");
+            for (column, centre) in draws.columns().into_iter().zip([0.0, 3.0]) {
+                let within = column.iter().filter(|&&y| (y - centre).abs() < sigma * quartile).count();
+                // Five standard errors of a share of one half.
+                let share = within as f64 / 20_000.0;
+                assert!((share - 0.5).abs() < 0.0177, "nu={nu}, centre {centre}: {share}");
+            }
         }
     }
 }

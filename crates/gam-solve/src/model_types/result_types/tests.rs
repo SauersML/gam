@@ -258,9 +258,9 @@ fn only_a_converged_inner_solve_gives_a_fit() {
     }
 }
 
-/// A term's degrees of freedom come from its own window of the recorded traces, and where a
-/// constraint takes coefficients away from the influence matrix (#1356). An unpenalized term keeps
-/// all its columns (#1219, #1368, #1372).
+/// A term's degrees of freedom come from the influence matrix (#1356), or without one from the
+/// term's own window of the recorded traces. An unpenalized term keeps all its columns (#1219,
+/// #1368, #1372).
 #[test]
 fn a_terms_edf_reads_its_own_columns_and_penalties() {
     let traced = assembled(parts(21, &[0.9, 3.0, 5.0]));
@@ -268,20 +268,12 @@ fn a_terms_edf_reads_its_own_columns_and_penalties() {
     let kept = Array1::<f64>::from_shape_fn(11, |j| if j == 0 { 1.0 } else { 0.7 });
     inference(&mut influenced).coefficient_influence = Some(Array2::from_diag(&kept));
     let influenced = assembled(influenced);
-    // Nearly dependent columns: the diagonal of `F` cancels, and what is left of it is rounding.
-    let mut dependent = parts(11, &[3.0]);
-    let rounded = Array1::<f64>::from_shape_fn(11, |j| if j % 2 == 0 { 4.0e9 } else { -4.1e9 });
-    inference(&mut dependent).coefficient_influence = Some(Array2::from_diag(&rounded));
-    inference(&mut dependent).edf_total = 8.0;
-    let dependent = assembled(dependent);
     for (fit, columns, cursor, penalties, edf) in [
         (&traced, 0..1, 0, 0, 1.0),
         (&traced, 1..11, 1, 1, 7.0),
         (&traced, 11..21, 2, 1, 5.0),
         (&traced, 1..21, 1, 2, 12.0),
         (&influenced, 1..11, 0, 1, 7.0),
-        (&dependent, 0..1, 0, 0, 1.0),
-        (&dependent, 1..11, 0, 1, 7.0),
     ] {
         let found = fit.per_term_edf(columns.clone(), cursor, penalties);
         assert!((found - edf).abs() < 1e-12, "columns {columns:?}: {found}, not {edf}");

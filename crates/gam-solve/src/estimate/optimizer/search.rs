@@ -497,21 +497,22 @@ pub(crate) fn freeze_lambda_search_nuisance_at_canonical_anchor(
     heuristic_log_lambdas: Option<&[f64]>,
     external_hyper_count: usize,
 ) -> Result<(), EstimationError> {
-    let (frozen, family) = match resolved_likelihood_scale {
+    let family = match resolved_likelihood_scale {
         gam_problem::ResolvedLikelihoodScale::Gamma {
             estimated: true, ..
-        } => (&reml_state.frozen_gamma_shape, "gamma shape"),
+        } => "gamma shape",
         gam_problem::ResolvedLikelihoodScale::Tweedie {
             estimated: true, ..
-        } => (&reml_state.frozen_tweedie_phi, "tweedie dispersion"),
+        } => "tweedie dispersion",
         gam_problem::ResolvedLikelihoodScale::BetaPrecision {
             estimated: true, ..
-        } => (&reml_state.frozen_beta_phi, "beta precision"),
+        } => "beta precision",
         gam_problem::ResolvedLikelihoodScale::Dispersion {
             estimated: true, ..
-        } => (&reml_state.frozen_dispersion_phi, "dispersion"),
+        } => "dispersion",
         _ => return Ok(()),
     };
+    let frozen = &reml_state.frozen_scale;
     if k == 0 || frozen.load(Ordering::Relaxed) != 0 {
         return Ok(());
     }
