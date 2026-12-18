@@ -419,10 +419,22 @@ fn sizes_within(choices: &[Vec<ScoredSize>], allowance: f64) -> Vec<usize> {
 /// more is enough: that one gets a refit, and the scores start again from there.
 const SIZES_LOOKED_AHEAD: usize = 2;
 
+/// The most work, rows times the square of the columns, that a second look ahead may take. It is
+/// under a second on four cores. Larger tables look one size ahead: 50,000 rows with 432 centers
+/// take five times as long, and most smooths need no larger size at all.
+const WORK_OF_A_SECOND_LOOK: f64 = 2e9;
+
+/// How many sizes in a row a table with `rows` may score without a gain, `next` being the last.
+fn sizes_looked_ahead(rows: usize, next: &AdaptiveResolution) -> usize {
+    let columns = next.scalar().map_or(f64::INFINITY, |columns| columns as f64);
+    if rows as f64 * columns * columns <= WORK_OF_A_SECOND_LOOK { SIZES_LOOKED_AHEAD } else { 1 }
+}
+
 /// Whether the `scores` of a smooth's sizes so far, from its first one up, leave a reason to score
-/// the next. A gain that the fit may give up ([`LOSS_PER_DEGREE_OF_FREEDOM`]) is none, because a
-/// score takes up to eight times as long as that of the size before it.
-fn asks_for_a_larger_size(scores: &[gam_terms::smooth::SmoothScore]) -> bool {
+/// the next, `ahead` of the first one at most. A gain that the fit may give up
+/// ([`LOSS_PER_DEGREE_OF_FREEDOM`]) is none, because a score takes up to eight times as long as
+/// that of the size before it.
+fn asks_for_a_larger_size(scores: &[gam_terms::smooth::SmoothScore], ahead: usize) -> bool {
     let mut better = 0;
     for (size, score) in scores.iter().enumerate() {
         let last = &scores[better];
@@ -430,7 +442,7 @@ fn asks_for_a_larger_size(scores: &[gam_terms::smooth::SmoothScore]) -> bool {
             better = size;
         }
     }
-    scores.len() <= better + if better == 0 { SIZES_LOOKED_AHEAD } else { 1 }
+    scores.len() <= better + if better == 0 { ahead } else { 1 }
 }
 
 /// The sizes of a smooth with this `basis` up to the one it needs by the evidence of its working
@@ -460,7 +472,10 @@ fn needed_sizes(
     let mut scored: Vec<(AdaptiveResolution, gam_terms::smooth::SmoothScore)> = Vec::new();
     let mut next = Some(current).filter(|size| size.scalar().is_some());
     let mut scores = Vec::new();
-    while let Some(size) = next.filter(|_| asks_for_a_larger_size(&scores)) {
+    let rows = data.values.nrows();
+    while let Some(size) =
+        next.filter(|next| asks_for_a_larger_size(&scores, sizes_looked_ahead(rows, next)))
+    {
         let score = match alone(&size) {
             Some(design) => gam_terms::smooth::smooth_score(&design, working)?,
             None => None,
@@ -1054,8 +1069,9 @@ mod adaptive_spatial_resolution_tests {
         AdaptiveRefinement, AdaptiveResolution, Dataset, FitConfig, FormulaFitResult,
         OuterCriterionCertificate, OuterStationarityCertificate, ScoredSize, StandardFitResult,
         adaptive_refinements, asks_for_a_larger_size, chain_proposal, complete_fit,
-        criterion_bounds, fit_once, growth_directions, joint_refinement_prefix, partial_response, refit_start, sizes_within,
-        smooth_alone, standard_result, working_data, working_scale,
+        criterion_bounds, fit_once, growth_directions, joint_refinement_prefix, partial_response,
+        refit_start, sizes_looked_ahead, sizes_within, smooth_alone, standard_result, working_data,
+        working_scale, SIZES_LOOKED_AHEAD,
     };
     use csv::StringRecord;
     use gam_solve::rho_optimizer::{CriterionErrorBound, CurvatureEvidence};
@@ -1157,7 +1173,8 @@ mod adaptive_spatial_resolution_tests {
                 met: false,
             };
             let scores: Vec<_> = scores.iter().map(score).collect();
-            (0..scores.len()).take_while(|&size| asks_for_a_larger_size(&scores[..size])).count()
+            let asks = |size: &usize| asks_for_a_larger_size(&scores[..*size], SIZES_LOOKED_AHEAD);
+            (0..scores.len()).take_while(asks).count()
         };
         let slow = [
             (-558.3813, 4.0),
@@ -1179,6 +1196,9 @@ mod adaptive_spatial_resolution_tests {
             (-395.0, 240.0),
         ];
         assert_eq!(looked_at(&hidden), 6);
+        // A second look is for tables where it is cheap.
+        let ahead = |rows, centers| sizes_looked_ahead(rows, &AdaptiveResolution::Centers(centers));
+        assert_eq!([ahead(3_000, 512), ahead(50_000, 216), ahead(50_000, 432)], [2, 1, 1]);
     }
 
     /// A trial size under constraints is judged by its evidence and forms no moments, whatever
