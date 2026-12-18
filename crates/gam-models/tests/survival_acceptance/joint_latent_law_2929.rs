@@ -154,7 +154,8 @@ struct Fitted {
     exit_index: Vec<f64>,
     pooled_covariance: Array2<f64>,
     marginal_design: Array2<f64>,
-    joint_law_present: bool,
+    /// The index is anchored on a finite joint law of the scores, not in closed form.
+    finite_law: bool,
     latent_law_consumed: LatentLawConsumed,
 }
 
@@ -188,7 +189,7 @@ fn fit(data: &gam_data::EncodedDataset, formula: &str, config: &FitConfig) -> Fi
         exit_index: fit.fitted_exit_index.to_vec(),
         pooled_covariance: fit.score_covariance.clone(),
         marginal_design: fit.marginal_design.design.to_dense(),
-        joint_law_present: fit.joint_latent_law.is_some(),
+        finite_law: fit.joint_latent_law.as_ref().is_some_and(|law| law.finite.is_some()),
         latent_law_consumed: fit.latent_law_consumed.clone(),
     }
 }
@@ -210,7 +211,7 @@ fn anchored_joint_law_is_calibrated_where_the_pooled_closed_form_is_not_2929() {
     // Without a covariate in the formula one covariance serves every row. The scores are Gaussian,
     // so the declaration has nothing to warn about.
     let pooled = fit(&fixture.data, "Surv(time, event) ~ 1", &config("standard-normal"));
-    assert!(!pooled.joint_law_present);
+    assert!(!pooled.finite_law);
     let LatentLawConsumed::DeclaredGaussian { adequacy: None, residual: None, .. } =
         &pooled.latent_law_consumed
     else {
@@ -391,7 +392,7 @@ fn joint_law_is_persisted_and_replayed_at_prediction_2929() {
     let config = config("global-empirical");
     let formula = "Surv(time, event) ~ x + x2";
     let fitted = fit(&fixture.data, formula, &config);
-    assert!(fitted.joint_law_present);
+    assert!(fitted.finite_law);
     let payload = fit_formula_to_payload(formula.to_string(), &fixture.data, &config)
         .expect("fit the anchored K=2 model to a saved payload");
     let law = payload
@@ -399,6 +400,7 @@ fn joint_law_is_persisted_and_replayed_at_prediction_2929() {
         .clone()
         .expect("the saved K=2 model must carry its joint latent law");
     assert_eq!(law.score_dim, 2);
+    let finite = law.finite.as_ref().expect("an estimated law is finite");
     assert_eq!(
         payload.z_columns,
         ["z0", "z1"],
@@ -425,18 +427,18 @@ fn joint_law_is_persisted_and_replayed_at_prediction_2929() {
             None => {
                 for i in 0..k {
                     for j in 0..k {
-                        factor[[i, j]] = law.pooled_factor[i][j];
+                        factor[[i, j]] = finite.pooled_factor[i][j];
                     }
                 }
             }
         }
-        let drive: Vec<f64> = law
+        let drive: Vec<f64> = finite
             .residual_nodes
             .iter()
             .map(|epsilon| {
                 (0..k)
                     .map(|i| {
-                        let node = law.score_mean[i]
+                        let node = finite.score_mean[i]
                             + (0..=i).map(|j| factor[[i, j]] * epsilon[j]).sum::<f64>();
                         fitted.standardized_slopes[i] * node
                     })
@@ -449,7 +451,7 @@ fn joint_law_is_persisted_and_replayed_at_prediction_2929() {
             let mid = 0.5 * (low + high);
             let survival: f64 = drive
                 .iter()
-                .zip(law.weights.iter())
+                .zip(finite.weights.iter())
                 .map(|(d, w)| w * normal_cdf(-(mid + d)))
                 .sum();
             if survival > target {
@@ -480,7 +482,7 @@ fn joint_law_is_persisted_and_replayed_at_prediction_2929() {
     eprintln!(
         "[2929 replay] n={FEW} nodes={} conditional transport={} | max |η̂_saved − anchor of the \
          persisted law| = {worst_gap:.3e} | max |η̂_saved − η̂_json_roundtrip| = {worst_roundtrip:.3e}",
-        law.residual_nodes.len(),
+        finite.residual_nodes.len(),
         law.conditional.is_some(),
     );
     assert!(
@@ -495,6 +497,50 @@ fn joint_law_is_persisted_and_replayed_at_prediction_2929() {
         worst_roundtrip, 0.0,
         "a JSON round trip of the payload must predict bit for bit what the payload did"
     );
+}
+
+/// Scores that count as normal have their index in closed form, `q·√(1 + bᵀΣb) + bᵀz`. The saved
+/// model gives it, where one covariance serves every row and where it moves with the covariates.
+#[test]
+fn normal_scores_are_saved_with_the_covariance_of_each_row_2929() {
+    install();
+    let fixture = build_fixture_with(FEW, 0x2929_0000_0005, |e, _| e);
+    let config = config("standard-normal");
+    for (terms, moves) in [("1", false), ("x + x2", true)] {
+        let formula = format!("Surv(time, event) ~ {terms}");
+        let fitted = fit(&fixture.data, &formula, &config);
+        assert!(!fitted.finite_law, "{formula}: normal by declaration");
+        let payload = fit_formula_to_payload(formula.clone(), &fixture.data, &config)
+            .unwrap_or_else(|error| panic!("{formula}: {error}"));
+        assert_eq!(payload.z_columns, ["z0", "z1"]);
+        let saved = serde_json::to_string(&payload).expect("a saved model");
+        let read = serde_json::from_str(&saved).expect("the model read back");
+        let read = FittedModel::from_payload(read);
+        let law = read.survival_marginal_slope_joint_latent_law.as_ref().expect("a joint law");
+        assert_eq!((law.finite.is_some(), law.conditional.is_some()), (false, moves), "{formula}");
+        let predicted = predict_at_training_rows(&read, &fixture.data).linear_predictor;
+        let slopes = Array1::from_iter(fitted.slopes);
+        for row in 0..FEW {
+            let covariance = match &law.conditional {
+                None => fitted.pooled_covariance.clone(),
+                Some(model) => {
+                    let mut factor = Array2::zeros((2, 2));
+                    model
+                        .factor_into(fitted.marginal_design.row(row), &mut factor)
+                        .expect("the row's covariance");
+                    factor.dot(&factor.t())
+                }
+            };
+            let scale = (1.0 + slopes.dot(&covariance.dot(&slopes))).sqrt();
+            let [z0, z1] = fixture.scores[row];
+            let index = fitted.exit_index[row] * scale + slopes[0] * z0 + slopes[1] * z1;
+            assert!(
+                (predicted[row] - index).abs() <= 1e-9 * (1.0 + index.abs()),
+                "{formula}, row {row}: {} against {index}",
+                predicted[row]
+            );
+        }
+    }
 }
 
 /// gam#2949: the default where a score's conditional mean moves. The first score is
@@ -569,7 +615,7 @@ fn default_on_several_scores_certifies_its_closed_form_on_the_joint_law_2926() {
         LatentLawConsumed::EstimatedGlobalByResidual { residual: test, .. } => (test, true),
         other => panic!("no decision: {other:?}"),
     };
-    assert_eq!(fit.joint_law_present, solved_again);
+    assert_eq!(fit.finite_law, solved_again);
     assert_eq!(test.closed_form_chosen, !solved_again, "{test:?}");
     assert_eq!(test.null_p_value < CLOSED_FORM_CERTIFICATE_ALPHA, solved_again, "{test:?}");
     let error = |(&q, &time): (&f64, &f64)| (normal_cdf(-q) - normal_cdf(-planted_index(time))).abs();
