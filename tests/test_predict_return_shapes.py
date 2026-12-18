@@ -59,6 +59,8 @@ def test_a_table_comes_back_in_the_library_of_the_new_rows(fitted) -> None:
         (new, pd.DataFrame),
         (pl.DataFrame(columns), pl.DataFrame),
         (pa.table(columns), pa.Table),
+        # An array has no names, so the table is one with named fields.
+        (new[["x"]].to_numpy(), np.ndarray),
         # A dict names no library, so it is the one of the training data.
         (columns, pd.DataFrame),
     ):

@@ -137,6 +137,16 @@ def test_the_columns_name_what_they_estimate(family: str) -> None:
     assert gap == 0.0 if family == "gaussian" else gap > 1e-6
 
 
+def test_the_probabilities_add_up_to_the_events() -> None:
+    """An average over the coefficients around their mode is closer to one half than the mode, for
+    every row, and the sum was off. The centre of the posterior is where this cancels."""
+    rng = np.random.default_rng(11)
+    x = rng.uniform(-3.0, 3.0, 2000)
+    data = {"x": x, "y": rng.binomial(1, _expit(0.5 * np.sin(x))).astype(float)}
+    model = gamfit.fit(data, "y ~ s(x)", family="binomial")
+    np.testing.assert_allclose(np.sum(model.predict(data)), data["y"].sum(), rtol=1e-3)
+
+
 def test_an_estimated_scale_gives_an_interval_of_student_t() -> None:
     model = gamfit.fit(_simulate("gaussian", seed=7, n=60), "y ~ s(x, k=10)", family="gaussian")
     out = _predict(model, {"x": np.linspace(0.02, 0.98, 25)})

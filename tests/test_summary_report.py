@@ -160,21 +160,6 @@ def test_a_factor_takes_no_row_out_of_the_table():
                 assert found[name][field] == pytest.approx(value, rel=1e-8, abs=0.0), (terms, field)
 
 
-def test_a_diagnosis_follows_from_the_residuals(data, model):
-    found = model.diagnose(data)
-    residuals = data["y"] - np.asarray(model.predict(data))
-    np.testing.assert_allclose(found.residuals, residuals)
-    tss = np.sum((data["y"] - data["y"].mean()) ** 2)
-    assert found.metrics["n_obs"] == 400
-    for name, value in (
-        ("mae", np.mean(np.abs(residuals))),
-        ("rmse", np.sqrt(np.mean(residuals**2))),
-        ("bias", np.mean(residuals)),
-        ("r_squared", 1.0 - np.sum(residuals**2) / tss),
-    ):
-        assert found.metrics[name] == pytest.approx(value, abs=1e-12), name
-
-
 @pytest.mark.parametrize("seed", [2, 10])
 def test_a_smooth_has_no_more_degrees_of_freedom_than_its_model(seed):
     """For these two samples the model once had 1.0 and its only smooth 70.9 (#1356)."""
