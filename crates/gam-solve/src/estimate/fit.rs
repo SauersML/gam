@@ -140,7 +140,6 @@ fn fit_penalized_design(
         block_states: Vec::new(),
         pirls_status: result.pirls_status,
         max_abs_eta: result.max_abs_eta,
-        constraint_kkt: None,
         // The accept fit is the inner solve the result reports.
         inner_cycles: result
             .artifacts

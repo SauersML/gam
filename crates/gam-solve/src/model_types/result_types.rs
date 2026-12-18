@@ -2002,7 +2002,6 @@ pub struct UnifiedFitResultParts {
     // Terminal state of the inner solve.
     pub pirls_status: crate::pirls::PirlsStatus,
     pub max_abs_eta: f64,
-    pub constraint_kkt: Option<crate::pirls::ConstraintKktDiagnostics>,
     pub artifacts: FitArtifacts,
     pub inner_cycles: usize,
 }
@@ -2297,8 +2296,6 @@ pub struct UnifiedFitResult {
     pub beta: Array1<f64>,
     /// Maximum absolute linear predictor value at convergence.
     pub max_abs_eta: f64,
-    /// Constraint KKT diagnostics (monotone-constrained fits).
-    pub constraint_kkt: Option<crate::pirls::ConstraintKktDiagnostics>,
     /// Solver artifacts (e.g. cached PIRLS result for ALO).
     pub artifacts: FitArtifacts,
     /// Inner iterations of the final certified inner solve at the reported
@@ -2874,7 +2871,6 @@ impl UnifiedFitResult {
             geometry: parts.geometry,
             block_states: parts.block_states,
             max_abs_eta: parts.max_abs_eta,
-            constraint_kkt: parts.constraint_kkt,
             artifacts: parts.artifacts,
             inner_cycles: parts.inner_cycles,
             // The external REML fit path (`fit.rs`) fills both in from the optimizer's counters

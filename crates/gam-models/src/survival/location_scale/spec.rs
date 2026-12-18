@@ -778,7 +778,6 @@ pub fn survival_fit_from_parts(
         block_states: Vec::new(),
         pirls_status: gam_solve::pirls::PirlsStatus::Converged,
         max_abs_eta: 0.0,
-        constraint_kkt: None,
         artifacts: crate::model_types::FitArtifacts {
             pirls: None,
             null_space_logdet: None,

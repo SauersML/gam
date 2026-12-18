@@ -78,7 +78,6 @@ fn fit_of(
         block_states: Vec::new(),
         pirls_status: PirlsStatus::Converged,
         max_abs_eta: 0.0,
-        constraint_kkt: None,
         artifacts: FitArtifacts::default(),
         inner_cycles: 0,
     })

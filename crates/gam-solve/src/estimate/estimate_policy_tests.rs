@@ -520,7 +520,6 @@ fn searched() -> UnifiedFitResultParts {
         block_states: Vec::new(),
         pirls_status: PirlsStatus::Converged,
         max_abs_eta: 1.25,
-        constraint_kkt: None,
         artifacts: FitArtifacts {
             criterion_certificate: Some(OuterCriterionCertificate {
                 stationarity: OuterStationarityCertificate::AnalyticGradient {

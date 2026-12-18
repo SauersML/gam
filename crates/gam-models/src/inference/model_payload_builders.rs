@@ -1757,7 +1757,6 @@ mod survival_payload_decline_tests {
             block_states: Vec::new(),
             pirls_status: PirlsStatus::Converged,
             max_abs_eta: 0.0,
-            constraint_kkt: None,
             artifacts: FitArtifacts {
                 pirls: None,
                 ..Default::default()

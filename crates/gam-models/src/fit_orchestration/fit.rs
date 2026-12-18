@@ -1779,7 +1779,6 @@ fn survival_unified_fit_result(
         block_states: Vec::new(),
         pirls_status,
         max_abs_eta: solved.iter().map(|one| one.summary.max_abs_eta).fold(0.0, f64::max),
-        constraint_kkt: None,
         artifacts: gam_solve::estimate::FitArtifacts {
             criterion_certificate,
             ..Default::default()

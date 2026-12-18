@@ -540,7 +540,6 @@ fn deterministic_gaussian_standard_fit(
             block_states: Vec::new(),
             pirls_status: gam_solve::pirls::PirlsStatus::Converged,
             max_abs_eta,
-            constraint_kkt: None,
             artifacts: Default::default(),
             inner_cycles: 0,
         },

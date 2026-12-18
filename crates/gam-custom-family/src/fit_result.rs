@@ -725,7 +725,6 @@ pub fn blockwise_fit_from_parts(
         block_states,
         pirls_status: gam_solve::pirls::PirlsStatus::Converged,
         max_abs_eta: 0.0,
-        constraint_kkt: None,
         artifacts: FitArtifacts {
             pirls: None,
             criterion_certificate,

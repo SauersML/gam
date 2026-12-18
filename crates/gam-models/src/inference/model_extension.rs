@@ -828,7 +828,6 @@ mod unseen_level_prior_scale_tests {
             block_states: vec![],
             pirls_status: PirlsStatus::Converged,
             max_abs_eta: 0.0,
-            constraint_kkt: None,
             artifacts: FitArtifacts {
                 pirls: None,
                 posterior_center: Default::default(),

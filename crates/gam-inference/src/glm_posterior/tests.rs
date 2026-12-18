@@ -807,7 +807,6 @@ fn hmc_test_fit(
         block_states: Vec::new(),
         pirls_status: gam_solve::pirls::PirlsStatus::Converged,
         max_abs_eta: 0.0,
-        constraint_kkt: None,
         artifacts: Default::default(),
         inner_cycles: 0,
     })
@@ -923,7 +922,6 @@ fn hmc_whitening_rejects_covariance_only_fit_without_synthesizing_hessian() {
         block_states: Vec::new(),
         pirls_status: gam_solve::pirls::PirlsStatus::Converged,
         max_abs_eta: 0.0,
-        constraint_kkt: None,
         artifacts: Default::default(),
         inner_cycles: 0,
     })
