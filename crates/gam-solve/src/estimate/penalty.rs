@@ -872,6 +872,7 @@ mod factorized_standard_errors_2960_tests {
             normal_mean_shift: array![0.1],
             rows: vec![0],
             walls: gam_problem::LinearInequalityConstraints { a: Array2::zeros((0, 1)), b: Array1::zeros(0) },
+            nearest: None,
         };
 
         // The fixture moves the intercept row: its internal-coordinate

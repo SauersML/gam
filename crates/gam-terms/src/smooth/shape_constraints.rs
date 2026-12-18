@@ -21,7 +21,7 @@ use crate::basis::{
 };
 use crate::inference::formula_dsl::{option_entries, option_list};
 use gam_problem::LinearInequalityConstraints;
-use ndarray::{Array1, Array2, ArrayView1, s};
+use ndarray::{Array1, Array2, ArrayView1, Axis, s};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -516,6 +516,42 @@ pub(super) fn shape_constraint_rows(
         return Err(fail("produced a cone whose width does not match the term's coefficients"));
     }
     Ok(Some(rows))
+}
+
+/// The mean square of a spline curve about its mean, over the range of its knots, as a quadratic form
+/// of the coefficients. Where a coefficient vector gives a constant curve, the mean is not taken out.
+/// `None` for a basis that is no open B-spline of one covariate.
+pub fn spline_mean_square(metadata: &BasisMetadata) -> Result<Option<Array2<f64>>, BasisError> {
+    use gam_linalg::faer_ndarray::FaerCholesky;
+
+    /// The part of the constant curve outside the span of the basis, relative to it, that counts as
+    /// rounding.
+    const CONSTANT: f64 = 1e-8;
+    let BasisMetadata::BSpline1D {
+        knots,
+        degree: Some(degree),
+        periodic: None,
+        identifiability_transform,
+        ..
+    } = metadata
+    else {
+        return Ok(None);
+    };
+    let length = knots[knots.len() - 1 - degree] - knots[*degree];
+    let raw = crate::basis::bspline_function_gram(knots, *degree)? / length;
+    // The basis functions add up to one.
+    let mean = raw.sum_axis(Axis(1));
+    let (square, mean) = match identifiability_transform {
+        Some(chart) => (chart.t().dot(&raw).dot(chart), chart.t().dot(&mean)),
+        None => (raw, mean),
+    };
+    let factor = square.cholesky(faer::Side::Lower).map_err(BasisError::LinalgError)?;
+    let constant = mean.dot(&factor.solvevec(&mean));
+    if 1.0 - constant <= CONSTANT {
+        return Ok(Some(square));
+    }
+    let column = mean.insert_axis(Axis(1));
+    Ok(Some(square - column.dot(&column.t())))
 }
 
 fn normalize_constraint_rows(
