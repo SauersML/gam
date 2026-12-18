@@ -3,11 +3,9 @@
 //! arming lifecycle around them.
 
 use super::fit_problem::SurvivalFitProblem;
-use super::total_rise::{HeldModes, TotalRise};
+use super::total_rise::TotalRise;
 use super::*;
-use crate::custom_family::{
-    average_of_held_modes, fit_custom_family_fixed_log_lambdas_from_owned_mode,
-};
+use crate::custom_family::fit_custom_family_fixed_log_lambdas_from_owned_mode;
 use crate::exact_mode_branch::{ExactCoefficientModeBranch, OuterWalkSignals};
 use crate::fit_orchestration::FitFailure;
 use std::cell::Cell;
@@ -34,13 +32,6 @@ pub(super) fn seed_uncarried_blocks(hints: &mut ThetaHints, start: [Array1<f64>;
         }
     }
     seeded
-}
-
-/// What an evaluation of the search leaves for the fit.
-enum SolvedModes {
-    Best(Box<CustomFamilyJointHyperModeSelection>),
-    /// The modes of an average over the total rise, and its criterion.
-    Averaged(HeldModes, f64),
 }
 
 pub(super) struct SurvivalFitSearch<'a> {
@@ -225,7 +216,7 @@ impl<'a> SurvivalFitSearch<'a> {
             .into());
         }
         let walk_signals = OuterWalkSignals::default();
-        // Without a hold the pilot has no mode to find where the total rise is open.
+        // The pilot's objective has no mode where the total rise is open.
         if !self.pilot_is_moot.get() && problem.events_of_an_open_rise.is_none() {
             self.run_pilot(armed)?;
         }
@@ -246,9 +237,7 @@ impl<'a> SurvivalFitSearch<'a> {
             .events_of_an_open_rise
             .map(|events| {
                 let columns = seed_blocks[0].design.ncols() - problem.time_wiggle_ncols;
-                let hints = self.hints.borrow();
-                let start = hints.time_beta.as_ref().map(|beta| beta.slice(s![..columns]).sum());
-                TotalRise::new(events, columns, &seed_blocks[..3], start, walk_signals.clone())
+                TotalRise::new(events, columns, &seed_blocks[..3])
             })
             .transpose()?;
         let outer_hessian_available = self.outer_hessian_available(&seed_family)?;
@@ -261,6 +250,26 @@ impl<'a> SurvivalFitSearch<'a> {
         let mode_branch = RefCell::new(ExactCoefficientModeBranch::new(walk_signals.clone()));
         let last_layout =
             RefCell::new(None::<(Array1<f64>, crate::custom_family::SharedCustomFamilyHyperLayout)>);
+        let layout_at = |theta: &Array1<f64>,
+                         specs: &[TermCollectionSpec],
+                         designs: &[TermCollectionDesign]| {
+            let same_point = |last: &Array1<f64>| {
+                last.iter().map(|v| v.to_bits()).eq(theta.iter().map(|v| v.to_bits()))
+            };
+            let cached = last_layout
+                .borrow()
+                .as_ref()
+                .filter(|(last, _)| same_point(last))
+                .map(|(_, layout)| Arc::clone(layout));
+            if let Some(layout) = cached {
+                return Ok::<_, String>(layout);
+            }
+            let layout = problem.hyper_layout(self.data, theta, specs, designs)?;
+            last_layout.replace(Some((theta.clone(), Arc::clone(&layout))));
+            Ok(layout)
+        };
+        let tolerances =
+            joint_hyper_options_for_outer_tolerance(self.options, self.kappa_options.rel_tol);
         optimize_spatial_length_scale_exact_joint_typed(
             self.data,
             &[problem.marginal_spec.clone(), problem.slope_spec.clone()],
@@ -272,7 +281,7 @@ impl<'a> SurvivalFitSearch<'a> {
             setup,
             outer_hessian_available,
             Some(walk_signals.clone()),
-            |theta, _: &[TermCollectionSpec], designs: &[TermCollectionDesign], provenance| {
+            |theta, specs: &[TermCollectionSpec], designs: &[TermCollectionDesign], provenance| {
                 let (mut blocks, family) = self
                     .blocks_and_family(theta, [&designs[0], &designs[1]], armed)
                     .map_err(FitFailure::invariant)?;
@@ -282,33 +291,35 @@ impl<'a> SurvivalFitSearch<'a> {
                     .retreat_seed_into_follow_up_domain(&mut blocks)
                     .map_err(FitFailure::numerical)?;
                 let fit = match provenance {
+                    // Never with an open rise, whose strengths this driver always searches.
                     SpatialFitProvenance::NoOuterOptimization => {
                         inner_fit(&family, &blocks, self.options)?
                     }
-                    SpatialFitProvenance::Certified { outer, mode: SolvedModes::Best(mode) } => {
-                        inner_fit_from_certified_outer(
+                    SpatialFitProvenance::Certified { outer, mode } => match &total_rise {
+                        None => inner_fit_from_certified_outer(
                             &family,
                             &blocks,
                             self.options,
-                            *mode,
+                            mode,
                             theta,
                             outer,
-                        )?
-                    }
-                    SpatialFitProvenance::Certified {
-                        outer,
-                        mode: SolvedModes::Averaged(modes, objective),
-                    } => {
-                        let modes = modes.into_iter().map(|(_, held)| held).collect();
-                        fit_custom_family_fixed_log_lambdas_from_owned_mode(
-                            &family,
-                            &blocks,
-                            self.options,
-                            average_of_held_modes(&family, &blocks, modes, objective)?,
-                            theta,
-                            outer,
-                        )?
-                    }
+                        )?,
+                        Some(rise) => {
+                            let rho = theta.slice(s![..setup.rho_dim()]).to_owned();
+                            let layout =
+                                layout_at(theta, specs, designs).map_err(FitFailure::invariant)?;
+                            let average =
+                                rise.average(&family, &blocks, &tolerances, &rho, &layout, &mode)?;
+                            fit_custom_family_fixed_log_lambdas_from_owned_mode(
+                                &family,
+                                &blocks,
+                                self.options,
+                                average,
+                                theta,
+                                outer,
+                            )?
+                        }
+                    },
                 };
                 self.pilot_is_moot.set(true);
                 self.hints
@@ -324,25 +335,17 @@ impl<'a> SurvivalFitSearch<'a> {
                 let started = std::time::Instant::now();
                 let rho = theta.slice(s![..setup.rho_dim()]).to_owned();
                 let (mut blocks, family) = self.blocks_and_family(theta, [&designs[0], &designs[1]], armed)?;
+                if let Some(rise) = &total_rise {
+                    rise.raise_the_start(&mut blocks);
+                }
                 family.retreat_seed_into_follow_up_domain(&mut blocks)?;
-                let same_point = |last: &Array1<f64>| {
-                    last.iter().map(|v| v.to_bits()).eq(theta.iter().map(|v| v.to_bits()))
+                let layout = layout_at(theta, specs, designs)?;
+                let outer_options = match &total_rise {
+                    Some(rise) => rise
+                        .with_its_volume(&tolerances, &blocks)
+                        .map_err(ExactJointRefusal::from)?,
+                    None => tolerances.clone(),
                 };
-                let cached = last_layout
-                    .borrow()
-                    .as_ref()
-                    .filter(|(last, _)| same_point(last))
-                    .map(|(_, layout)| Arc::clone(layout));
-                let layout = match cached {
-                    Some(layout) => layout,
-                    None => {
-                        let layout = problem.hyper_layout(self.data, theta, specs, designs)?;
-                        last_layout.replace(Some((theta.clone(), Arc::clone(&layout))));
-                        layout
-                    }
-                };
-                let outer_options =
-                    joint_hyper_options_for_outer_tolerance(self.options, self.kappa_options.rel_tol);
                 // The refusal travels typed: the outer startup restores the seed from its
                 // certificate and the arming lifecycle reads it (gam#2695, gam#3467).
                 let refuse = |error: gam_problem::CustomFamilyError| {
@@ -353,43 +356,19 @@ impl<'a> SurvivalFitSearch<'a> {
                     self.refusal_evidence.replace(error.jeffreys_arming_evidence());
                     ExactJointRefusal::from(error)
                 };
-                if let Some(total_rise) = total_rise.as_ref() {
-                    let solved = match owned_value_mode {
-                        Some(SolvedModes::Averaged(modes, _)) => modes,
-                        Some(SolvedModes::Best(_)) | None => Vec::new(),
-                    };
-                    let average = total_rise
-                        .evaluate(&family, &blocks, &outer_options, [theta, &rho], &layout, solved, mode)
-                        .map_err(refuse)?;
-                    self.refusal_evidence.replace(None);
-                    let infeasible = matches!(mode, EvalMode::ValueGradientHessian)
-                        && average.hessian.is_none();
-                    log::debug!(
-                        "[survival-marginal-slope/outer-eval] average over {} places objective={:.6e} mode={mode:?} infeasible={infeasible} elapsed={:.3}s",
-                        average.modes.len(),
-                        average.objective,
-                        started.elapsed().as_secs_f64(),
-                    );
-                    return Ok(ExactJointEvaluation {
-                        objective: if infeasible { f64::INFINITY } else { average.objective },
-                        gradient: average.gradient,
-                        hessian: average.hessian,
-                        mode: SolvedModes::Averaged(average.modes, average.objective),
-                    });
-                }
                 let selection = match owned_value_mode {
-                    Some(SolvedModes::Best(value_selection)) => {
+                    Some(value_selection) => {
                         upgrade_custom_family_joint_hyper_mode_shared(
                             &family,
                             &blocks,
                             &outer_options,
                             &rho,
                             layout,
-                            *value_selection,
+                            value_selection,
                             mode,
                         )
                     }
-                    Some(SolvedModes::Averaged(..)) | None => {
+                    None => {
                         let (_, candidates) =
                             mode_branch.borrow_mut().candidates(mode, theta, &rho);
                         evaluate_custom_family_joint_hyper_best_mode_shared(
@@ -434,7 +413,7 @@ impl<'a> SurvivalFitSearch<'a> {
                     },
                     gradient: selection.result.gradient.clone(),
                     hessian: selection.result.outer_hessian.clone(),
-                    mode: SolvedModes::Best(Box::new(selection)),
+                    mode: selection,
                 })
             },
         )

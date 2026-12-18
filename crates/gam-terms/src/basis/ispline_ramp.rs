@@ -198,13 +198,6 @@ mod tests {
     use super::*;
     use ndarray::{Array1, array};
 
-    fn clamped(degree: usize, internal: &[f64], low: f64, high: f64) -> Array1<f64> {
-        let mut knots = vec![low; degree + 1];
-        knots.extend_from_slice(internal);
-        knots.extend(std::iter::repeat_n(high, degree + 1));
-        Array1::from(knots)
-    }
-
     /// The ramp evaluator is a strict generalisation: on a clamped knot vector —
     /// the only kind the shipped I-spline convention can express — it agrees
     /// with `create_ispline_dense` and `create_ispline_derivative_dense`
@@ -212,7 +205,7 @@ mod tests {
     #[test]
     fn the_ramp_reproduces_the_clamped_convention() {
         for ispline_degree in 1..=4usize {
-            let knots = clamped(ispline_degree + 1, &[0.0, 1.0], -1.0, 2.0);
+            let knots = clamped_knots((-1.0, 2.0), [0.0, 1.0], ispline_degree + 1);
             let x = Array1::linspace(-3.0, 4.0, 71);
             let ramp = ispline_ramp_basis_dense(x.view(), knots.view(), ispline_degree, 0)
                 .expect("ramp value");
@@ -237,7 +230,7 @@ mod tests {
     #[test]
     fn a_clamped_top_knot_still_reports_its_interior_one_sided_slope() {
         for ispline_degree in 1..=4usize {
-            let knots = clamped(ispline_degree + 1, &[0.0, 1.0], -1.0, 2.0);
+            let knots = clamped_knots((-1.0, 2.0), [0.0, 1.0], ispline_degree + 1);
             let at_top = array![2.0];
             let inside = array![2.0 - 1.0e-9];
             let ramp_at_top =
@@ -350,7 +343,7 @@ mod tests {
     #[test]
     fn the_clamped_vector_steps_at_order_two_at_every_degree() {
         for degree in 2..=5usize {
-            let knots = clamped(degree, &[0.0, 1.0], -1.0, 2.0);
+            let knots = clamped_knots((-1.0, 2.0), [0.0, 1.0], degree);
             let gap = |h: f64| -> f64 {
                 let x = array![2.0 - h, 2.0 + h];
                 let table = ispline_ramp_basis_dense(x.view(), knots.view(), degree - 1, 2)
@@ -375,14 +368,12 @@ mod tests {
     fn the_warp_knot_vector_keeps_the_clamped_column_count() {
         for degree in 2..=5usize {
             for internal in 0..=4usize {
-                let internal_knots: Vec<f64> = (1..=internal)
-                    .map(|i| -1.0 + 3.0 * (i as f64) / ((internal + 1) as f64))
-                    .collect();
-                let clamped_knots = clamped(degree, &internal_knots, -1.0, 2.0);
+                let clamped =
+                    generate_full_knot_vector((-1.0, 2.0), internal, degree).expect("knots");
                 let warp_knots = monotone_warp_knots(-1.0, 2.0, degree, internal).expect("knots");
                 let cols = |knots: &Array1<f64>| knots.len() - degree - 2;
                 assert_eq!(
-                    cols(&clamped_knots),
+                    cols(&clamped),
                     cols(&warp_knots),
                     "degree {degree}, {internal} internal knots"
                 );

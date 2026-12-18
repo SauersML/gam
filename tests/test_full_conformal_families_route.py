@@ -1,25 +1,11 @@
-"""Full conformal for non-Gaussian families through the public predict route.
+"""Prediction sets that hold their level without a word about the law of the response.
 
-``model.predict(interval="conformal", training_data=...)`` and ``gam predict
---conformal --training-data`` used to refuse every family except
-Gaussian-identity, so a binomial, Poisson, negative-binomial or Gamma GAM had
-no distribution-free prediction set, and any fit with an offset refused too.
-The route now builds the full-conformal set of the augmented penalized GLM at
-the fitted smoothing parameters (``gam_models::inference::full_conformal_glm``):
-
-* binomial: exact enumeration of ``{0, 1}``;
-* Poisson / negative binomial: a certified walk in the test-score coordinate
-  up to a data-derived tail beyond which no count can conform;
-* Gamma: a certified walk on the Pearson score ``|y / mu - 1|``.
-
-Discrete ties are randomized with a seed drawn from the data, so the set is
-exact (coverage ``1 - alpha`` on average) rather than conservative. A
-prior-weighted fit has no exchangeable augmented problem, so it refuses with a
-typed error that names split conformal. Rows of a smooth binomial fit with a
-single smoothing parameter re-select it on the augmented rows
-(``conformal_certificate`` 1); ``s(x)`` carries a null-space penalty beside its
-bending penalty, so a default smooth binomial fit reports -1 (multi_penalty)
-and the other smooth GLM fits -7 (glm_frozen_penalty).
+``interval="conformal"`` with the labeled rows gives the set of all responses that would not stand
+out among them. Labels are tried one by one, counts are walked up to a tail in which none can fit,
+and a gamma response is searched by its relative error. Ties are broken at random with a seed from
+the data, so the level is exact and not only a lower limit. Rows with weights cannot be exchanged,
+and there the error names the split that works. ``conformal_certificate`` says whether the
+strengths were chosen again with each candidate (1) or kept (below zero).
 """
 
 from __future__ import annotations

@@ -443,16 +443,16 @@ pub(crate) fn monotone_wiggle_basis_from_knots(
     monotone_wiggle_basis_with_derivative_order(seed, knots, degree, 0)
 }
 
-/// A monotone warp basis and every derivative order of it, as ONE function on
+/// A monotone warp basis and every derivative order of it, as one function on
 /// all of `ℝ`.
 ///
 /// # What a warp needs that a shape basis does not (gam#2695)
 ///
-/// A shape basis is evaluated on fixed data: its evaluation point never moves,
-/// so how smooth it is at a knot is invisible. A WARP is composed onto the
-/// model's own index — `q = q₀ + Σ_j βw_j·I_j(q₀)` with
-/// `q₀ = −η_t·e^{−η_ls}` — so `q₀` moves with β while the knots stay where the
-/// seed put them, and the inner objective differentiates the composition:
+/// A shape basis is evaluated on fixed data, so how smooth it is at a knot is
+/// invisible. A warp is composed onto the model's own index,
+/// `q = q₀ + Σ_j βw_j·I_j(q₀)` with `q₀ = −η_t·e^{−η_ls}`, so `q₀` moves with β
+/// while the knots stay where the seed put them, and the inner objective
+/// differentiates the composition:
 ///
 /// ```text
 ///     ℓ            reads  w′        (the event Jacobian q̇ = (1 + w′)·r)
@@ -461,25 +461,17 @@ pub(crate) fn monotone_wiggle_basis_from_knots(
 ///     ∇Φ = ∂H/∂β   reads  w⁗
 /// ```
 ///
-/// `Φ` is part of the objective the trust region accepts on, so a STEP in any
+/// `Φ` is part of the objective the trust region accepts on, so a step in any
 /// of `w′ … w‴` is a step in the objective, and `actual/predicted` cannot
 /// approach `1` at any step size. The warp must therefore be `C³`, and each
 /// column is `C^{degree−1−m}` at a knot of multiplicity `m`.
 ///
-/// # Why this is one line now
-///
-/// It used to be the clamped I-spline inside its knot hull plus a hand-written
-/// linear tail outside it, because `create_ispline_dense` is constant outside
-/// the hull and a constant-extended I-spline has a corner there. The tail moved
-/// the corner from order 1 to order 2 and no further, and it could not move it
-/// further: at a clamped edge most columns have `I′ = 0` and `I″ ≠ 0`, and a
-/// monotone `C²` extension of a column with `I′(e) = 0 > I″(e)` does not exist
-/// (`I′` would have to go negative immediately). The corner is the boundary
-/// knot's MULTIPLICITY, not the extrapolation rule, and the cure is a knot
-/// vector whose ends are simple — [`gam_terms::basis::monotone_warp_knots`] —
-/// evaluated by [`gam_terms::basis::ispline_ramp_basis_dense`], which is the
-/// same ramp on all of `ℝ` and reproduces the clamped convention bit for bit
-/// wherever that convention was right.
+/// No extrapolation rule outside a clamped hull can give that: at a clamped edge
+/// most columns have `I′ = 0` and `I″ ≠ 0`, and where `I″ < 0` a monotone `C²`
+/// extension does not exist. The corner is the boundary knot's multiplicity, so
+/// the ends of the knot vector are simple
+/// ([`gam_terms::basis::monotone_warp_knots`]) and
+/// [`gam_terms::basis::ispline_ramp_basis_dense`] is the same ramp on all of `ℝ`.
 pub fn monotone_wiggle_basis_with_derivative_order(
     seed: ArrayView1<'_, f64>,
     knots: &Array1<f64>,
@@ -924,20 +916,13 @@ mod tests {
         lo / hi.max(f64::MIN_POSITIVE)
     }
 
-    /// gam#2647, stated as the invariant rather than as one fixture.
-    ///
-    /// A monotone link warp is composed onto a free index, so any function
-    /// direction the assembled penalty set leaves unpenalized is a
-    /// reparameterization the index can absorb for free — the penalized
-    /// criterion then has no minimiser and the inner solve diverges along the
-    /// orbit. The invariant is therefore: **for every configuration this crate
-    /// can emit, the assembled set has a trivial joint null space.** Checked in
-    /// the function metric so the verdict cannot be manufactured by a coefficient
-    /// rescale.
-    ///
-    /// Before the fix, every `double_penalty = false` row here (and every
-    /// `[2]`/`[2,3]` row regardless) had a joint null space of dimension ≥ 1,
-    /// i.e. a margin at machine zero.
+    /// gam#2647. A monotone link warp is composed onto a free index, so any
+    /// function direction the assembled penalty set leaves unpenalized is a
+    /// reparameterization the index absorbs for free: the penalized criterion then
+    /// has no minimiser and the inner solve diverges along the orbit. So for every
+    /// configuration this crate can emit, the assembled set has a trivial joint null
+    /// space, checked in the function metric so that a coefficient rescale cannot
+    /// make the verdict.
     #[test]
     fn wiggle_penalty_set_always_closes_its_own_null_space_2647() {
         let seed = Array1::linspace(0.0, 1.0, 60);

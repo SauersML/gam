@@ -2,8 +2,10 @@
 //! its cache, the skewness diagnostic that picks the directions, the integral over them axis by
 //! axis with the mixed-axis part ([`MixedAxisRule`]), and the channels of its exact gradient.
 
+use super::block_axes::BlockAxes;
 use super::block_quadrature::{BlockQuadrature, hermite_axis_marginal_correction};
 use super::*;
+use gam_problem::estimation_error::BlockQuadratureCorrectionStage;
 use gam_problem::laplace_sampler_contract::{
     LaplaceMarginalCorrector, select_block_quadrature_orders,
 };
@@ -36,11 +38,10 @@ impl<'a> RemlState<'a> {
     /// # The criterion must stay one function of ρ
     ///
     /// The admission belongs to the model. It is latched once
-    /// ([`RemlState::block_correction_admission`]), with the positions of its directions in the
-    /// spectrum ([`BlockQuadratureLatch::block_positions`]). A threshold tested at each ρ would
-    /// switch the whole remainder on and off. The criterion would jump by `Δ_b`, and a descent is
-    /// drawn to such a jump and never passes it (#2748). The gradient differentiates `Δ_b` at a
-    /// fixed block.
+    /// ([`RemlState::block_correction_admission`]), with the functionals that its directions move
+    /// ([`BlockQuadratureLatch::functionals`]). A threshold tested at each ρ would switch the whole
+    /// remainder on and off. The criterion would jump by `Δ_b`, and a descent is drawn to such a jump
+    /// and never passes it (#2748). The gradient differentiates `Δ_b` at a fixed block.
     ///
     /// A search decides the admission at its certified Laplace optimum
     /// ([`RemlState::block_correction_decision`], #1082). Decided at the first evaluation, the
@@ -234,7 +235,6 @@ impl<'a> RemlState<'a> {
         own_value_band: f64,
         corrector: &dyn LaplaceMarginalCorrector,
     ) -> Result<(CriterionCorrection, f64), EstimationError> {
-        use gam_problem::estimation_error::BlockQuadratureCorrectionStage;
         use gam_problem::laplace_sampler_contract::laplace_trustworthiness_from_skewness;
 
         let n_rho = self.canonical_penalties.len();
@@ -393,87 +393,73 @@ impl<'a> RemlState<'a> {
             return Ok((zero(), 0.0));
         }
 
-        // The directions of the block V_b. At admission they are those of positive curvature whose
-        // |γ_r| clears `τ`. Afterwards they are those at the same POSITIONS in the spectrum, and
-        // not a set chosen again at this ρ (#2748).
-        //
-        // A set defined by a threshold changes its size as ρ moves, and every change adds or takes
-        // a direction's whole contribution to `Δ_b`. A ranking by |γ_r| keeps the size and still
-        // jumps where two directions' |γ| cross: one axis takes another's place, with an order it
-        // was never certified on. In one fuzzed binomial fit (m = 5) `Δ_b` took exactly two values,
-        // 4.660e-2 and 5.797e-2, across the trial points of a line search at |g| = 1.4e-4.
-        //
-        // The eigenvector at a fixed position is continuous in ρ away from a coincidence with its
-        // neighbour, and the frame channel (c) below differentiates its motion. It is not uniformly
-        // smooth: near an avoided crossing it turns over a width in ρ about the size of the
-        // relative gap (down to 7e-4 on that data), and `Δ_b` moves as steeply there.
-        //
-        // A position is a rank in ASCENDING eigenvalue order, not an index into `evals`, whose
-        // order is that of the decomposition they come from.
-        let ascending = ascending_spectral_order(&evals);
-        let latched_quadrature = self
-            .block_correction_axis_orders
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-            .filter(|latch| Some(latch.block_positions.len()) == latched_block_dim);
-        let mut block_cols: Vec<usize> = match (&latched_quadrature, latched_block_dim) {
-            (Some(latch), _) => {
-                // The spectrum's dimension is the model's, so a latched position
-                // outside it is a broken latch at every ρ, not a trial point.
-                let Some(cols) = latch
-                    .block_positions
-                    .iter()
-                    .map(|&k| ascending.get(k).copied())
-                    .collect::<Option<Vec<usize>>>()
-                else {
-                    return Err(EstimationError::BlockQuadratureCorrectionRefused {
+        // The block. At admission it is the directions of positive curvature whose |γ_r| clears `τ`.
+        // Afterwards it is the part of the posterior that moves the `m` functionals fixed there
+        // ([`BlockAxes`]), and not a set chosen again at this ρ. A set that changes with ρ, by the
+        // threshold, by a ranking of |γ_r| or by the rank of a curvature, exchanges one direction's
+        // whole contribution to `Δ_b` for another's, and a certificate beside that step says nothing
+        // (#2748, #3113). On 300 yes/no rows with events at both ends of the covariate, `Δ_b` stepped
+        // by 0.58 where two curvatures crossed, and a search certified a point of slope 0.52.
+        let qs = match pirls_result.coordinate_frame {
+            pirls::PirlsCoordinateFrame::TransformedQs => Some(&pirls_result.reparam_result.qs),
+            pirls::PirlsCoordinateFrame::Original => None,
+        };
+        // The admission and its block are latched together below, and the coefficients'
+        // dimension is the model's, so an admission without its block, or with one of
+        // another shape, is a broken latch at every ρ, not a trial point. The correction
+        // declines wherever the design moves, so a latch never outlives its columns.
+        let latched_quadrature = match latched_block_dim {
+            None => None,
+            Some(m) => Some(
+                self.block_correction_axis_orders
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+                    .filter(|latch| latch.functionals.dim() == (p, m))
+                    .ok_or(EstimationError::BlockQuadratureCorrectionRefused {
                         stage: BlockQuadratureCorrectionStage::LatchedBlockUnavailable {
-                            block_dim: latch.block_positions.len(),
-                            spectrum_dim: evals.len(),
+                            block_dim: m,
+                            coefficient_dim: p,
                         },
-                    });
-                };
-                // The block is whitened by `√λ_r`, so a latched direction whose
-                // curvature is not positive at this ρ has no block marginal. That
-                // is a fact about this trial point, which the outer search backs
-                // away from (#3113).
-                if let Some(&r) = cols
+                    })?,
+            ),
+        };
+        let functionals = match &latched_quadrature {
+            Some(latch) => match qs {
+                Some(qs) => qs.t().dot(&*latch.functionals),
+                None => (*latch.functionals).clone(),
+            },
+            None => {
+                let mut block_cols: Vec<usize> = verdict
+                    .untrustworthy_directions
                     .iter()
-                    .find(|&&r| !(curvatures[r].is_finite() && curvatures[r] > 0.0))
-                {
-                    return Err(EstimationError::BlockQuadratureCorrectionRefused {
-                        stage: BlockQuadratureCorrectionStage::NonPositivePenalizedCurvature {
-                            min_eigenvalue: evals[r],
-                        },
-                    });
+                    .copied()
+                    .filter(|&r| r < evals.len() && evals[r] > 0.0)
+                    .collect();
+                if block_cols.is_empty() {
+                    return Ok((zero(), 0.0));
                 }
-                cols
+                order_block_axes_by_curvature(&mut block_cols, &evals);
+                require_determined_directions(&sym_h, &evals, &evecs, &curvatures, &block_cols)?;
+                admitted_functionals(&evecs, &evals, &directional, &block_cols)
             }
-            // The admission and its block are latched together below, so an
-            // admission without its block is a broken latch, not a model.
-            (None, Some(m)) => {
-                return Err(EstimationError::BlockQuadratureCorrectionRefused {
-                    stage: BlockQuadratureCorrectionStage::LatchedBlockUnavailable {
-                        block_dim: m,
-                        spectrum_dim: evals.len(),
-                    },
-                });
-            }
-            (None, None) => verdict
-                .untrustworthy_directions
+        };
+        // The mode's motion and the axes both read `H⁻¹`. A mode without it is a fact
+        // about this trial point, which the outer search backs away from.
+        if curvatures.iter().any(|&s| !(s > 0.0)) {
+            // A NaN eigenvalue is reported as the minimum rather than skipped.
+            let min_eigenvalue = curvatures
                 .iter()
                 .copied()
-                .filter(|&r| r < evals.len() && evals[r] > 0.0)
-                .collect(),
-        };
-        order_block_axes_by_curvature(&mut block_cols, &evals);
-        if block_cols.is_empty() {
-            return Ok((zero(), 0.0));
+                .fold(f64::INFINITY, |min, s| if s.is_nan() || s < min { s } else { min });
+            return Err(EstimationError::BlockQuadratureCorrectionRefused {
+                stage: BlockQuadratureCorrectionStage::NonPositivePenalizedCurvature {
+                    min_eigenvalue,
+                },
+            });
         }
-        let m = block_cols.len();
-        let (block_vecs, block_lambdas) =
-            oriented_block_axes(&evecs, &evals, &directional, &block_cols);
+        let m = functionals.ncols();
+        let axes = BlockAxes::at(&functionals, &curvatures, &evecs)?;
 
         // Penalty scores S_k β̂ in the TRANSFORMED frame, that of `pirls_result.beta_transformed`,
         // and λ_k = e^{ρ_k}. So the penalties are those of `reparam_result.canonical_transformed`.
@@ -550,9 +536,9 @@ impl<'a> RemlState<'a> {
         .map(Arc::new);
         let target = Gam784BlockTarget {
             x_transformed: x_dense.as_ref(),
-            block_design: Gam784BlockDesign::new(x_dense.as_ref(), &block_vecs),
-            block_vecs,
-            block_lambdas,
+            block_design: Gam784BlockDesign::new(x_dense.as_ref(), &axes.frame),
+            block_vecs: axes.frame.clone(),
+            block_lambdas: Array1::ones(m),
             eta_hat,
             weights_obs,
             weights_obs_log_abs,
@@ -762,7 +748,10 @@ impl<'a> RemlState<'a> {
             };
             let channels = block_target_channel_moments(piece_target, &moments, c_weights, 1.0)?;
             pieces.push(BlockPieceQuadrature {
-                resolution_target: quadrature.value.abs().min(resolution_band),
+                resolution_target: match composite_nodes {
+                    Some(_) => resolution_band,
+                    None => quadrature.value.abs().min(resolution_band),
+                },
                 quadrature,
                 channels,
                 composite_nodes,
@@ -774,15 +763,12 @@ impl<'a> RemlState<'a> {
             Some(latch) => Arc::clone(&latch.coupled),
             // The derivatives at the mode do not see the end of a truncated axis.
             None if !every_axis_open => Arc::new(CoupledSets::all(m)),
-            None => {
-                let inv_sqrt = target.block_lambdas.mapv(|lambda| lambda.sqrt().recip());
-                Arc::new(CoupledSets::of_rows(
-                    &(&target.block_design.product * &inv_sqrt),
-                    c_weights,
-                    &pirls_result.solve_d_array.to_owned(),
-                    resolution_band,
-                ))
-            }
+            None => Arc::new(CoupledSets::of_rows(
+                &target.block_design.product,
+                c_weights,
+                &pirls_result.solve_d_array.to_owned(),
+                resolution_band,
+            )),
         };
         let mixed = if coupled.sets.is_empty() {
             None
@@ -851,18 +837,18 @@ impl<'a> RemlState<'a> {
         // the block together with its quadrature. An admission without its block is refused where
         // the block is chosen.
         if latched_block_dim.is_none() {
-            let mut rank_of = vec![0; ascending.len()];
-            for (k, &r) in ascending.iter().enumerate() {
-                rank_of[r] = k;
-            }
-            let block_positions: Vec<usize> = block_cols.iter().map(|&r| rank_of[r]).collect();
+            // Kept in the coefficients' own frame: the working one turns with ρ.
+            let functionals = Arc::new(match qs {
+                Some(qs) => qs.dot(&functionals),
+                None => functionals,
+            });
             self.block_correction_admission
                 .store(m + 1, std::sync::atomic::Ordering::Relaxed);
             *self
                 .block_correction_axis_orders
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(BlockQuadratureLatch {
-                block_positions: block_positions.clone(),
+                functionals,
                 pieces: piece_rules,
                 coupled: Arc::clone(&coupled),
             });
@@ -873,8 +859,7 @@ impl<'a> RemlState<'a> {
             drop(decision);
             log::debug!(
                 "[#784] block-local correction ADMITTED for this fit: block dimension m={m}, \
-                 spectral positions {block_positions:?} and axis orders \
-                 {:?} are now the model's, and the tau={:.3} activation no longer switches \
+                 its functionals and axis orders {:?} are now the model's, and the tau={:.3} activation no longer switches \
                  the criterion on and off along the outer search (#2748, #2623)",
                 axis_orders,
                 verdict.threshold,
@@ -904,40 +889,32 @@ impl<'a> RemlState<'a> {
         //
         // ── Exact gradient channels (a)–(d) ─────────────────────────────
         //
-        // `quadrature.rho_gradient` is (a) alone. The fixed nodes `t_s = z_s/√λ_r(ρ)` also move
-        // with the block eigenvalues (node rescale, (b)), the block eigenvectors (frame rotation,
-        // (c)) and the mode β̂ (mode motion, (d)), and without them the gradient does not belong to
-        // the value (#752, #748, #901):
+        // `quadrature.rho_gradient` is (a) alone. The fixed nodes `δ_s = D(ρ)·z_s` also move with the
+        // block's axes `D` ((b)+(c), the node rescale and the turning of the frame in one) and with
+        // the mode β̂ ((d)), and without them the gradient does not belong to the value (#752, #748,
+        // #901):
         //
         //   d(cost)/dρ_j = E_p[dΔF/dρ_j]
         //                = (a) E_p[∂ΔF/∂ρ_j]
-        //                + (b)+(c) tr(Ḣ_j · (Q_b + Q_c))
+        //                + (b)+(c) ⟨R, Ḋ_j⟩ = tr(Ḣ_j·Q),   R = E_p[∂ΔF/∂δ·zᵀ]
         //                + (d) g_dᵀ · dβ̂/dρ_j.
         //
         // ρ reaches the row remainder `ΔF` only through β̂, so (a) is identically zero and its
         // content lives in (d). The total drift is `Ḣ_j = λ_j S_j − C[v_j]` with
-        // `C[v] = Xᵀ diag(c ⊙ Xv) X`, the mode responds by `dβ̂/dρ_j = −v_j = −H⁻¹ λ_j S_j β̂`, and
+        // `C[v] = Xᵀ diag(c ⊙ Xv) X`, the mode responds by `dβ̂/dρ_j = −v_j = −H⁻¹ λ_j S_j β̂`, and `Q`
+        // comes from [`BlockAxes::curvature_weight`].
         //
-        //   Q_b = Σ_r (M_r/λ_r) u_r u_rᵀ                       (rank m)
-        //   Q_c = sym( Σ_r Σ_{q≠r} u_q (R̃_{q r}/(λ_r − σ_q)) u_rᵀ )
-        //   M_r = E_p[(∂ΔF/∂t)_r · (−½ t_r)],   R̃ = Uᵀ E_p[t_r ∂ΔF/∂δ].
-        //
-        // Split by axis, each piece supplies its own column of R and entry of M (piece r depends on
-        // the block only through (λ_r, u_r)) and its own g_d, which add. Ψ integrates the whole
-        // block's excess at t_r = z_r/√λ_r, so its channels are the tensor rule's under the signed
-        // node measure ω (∂(−Ψ) = Σ_z ω ∂ΔF), over every axis; they add to the pieces'.
-        //
-        // At `λ_r ≈ σ_q` the eigenframe is not differentiable, and the correction is declined there
-        // rather than clamped.
+        // Split by axis, each piece supplies its own column of R and its own g_d, which add. Ψ
+        // integrates the whole block's excess at the same nodes, so its channels are the tensor rule's
+        // under the signed node measure ω (∂(−Ψ) = Σ_z ω ∂ΔF), over every axis; they add to the
+        // pieces'.
         let n_rows = x.nrows();
         let mut g_d = Array1::<f64>::zeros(p);
         let mut r_mat = Array2::<f64>::zeros((p, m));
-        let mut m_vec = Array1::<f64>::zeros(m);
         let mut explicit_gradient = Array1::<f64>::zeros(n_rho);
         for (k, piece) in pieces.iter().enumerate() {
             g_d += &piece.channels.g_d;
             r_mat.column_mut(k).assign(&piece.channels.r_mat.column(0));
-            m_vec[k] = piece.channels.m_vec[0];
             for (total, &value) in explicit_gradient
                 .iter_mut()
                 .zip(piece.quadrature.rho_gradient.iter())
@@ -948,79 +925,10 @@ impl<'a> RemlState<'a> {
         if let Some(term) = mixed.as_ref() {
             g_d += &term.channels.g_d;
             r_mat += &term.channels.r_mat;
-            m_vec += &term.channels.m_vec;
-        }
-
-        // Eigenframe assembly. `block_vecs` are the `block_cols` columns of
-        // `evecs`, so `Q_b`/`Q_c` are built from the same spectrum as the
-        // draws — one source of truth for "the direction λ_r".
-        if curvatures.iter().any(|&s| !(s > 0.0)) {
-            // A NaN eigenvalue is reported as the minimum rather than skipped.
-            let min_eigenvalue = curvatures
-                .iter()
-                .copied()
-                .fold(f64::INFINITY, |min, s| if s.is_nan() || s < min { s } else { min });
-            return Err(EstimationError::BlockQuadratureCorrectionRefused {
-                stage: BlockQuadratureCorrectionStage::NonPositivePenalizedCurvature {
-                    min_eigenvalue,
-                },
-            });
-        }
-        // When is `λ_r − σ_q` a measurement and not a rounding residue?
-        //
-        // `‖H v_r − λ_r v_r‖` is a backward error of that eigenpair, and by Weyl the eigenvalue is
-        // uncertain by at most that much. So a gap is a measurement when it exceeds the errors of
-        // its own two pairs. At a genuine crossing the eigenframe is not differentiable and the
-        // splice declines.
-        //
-        // The bound is per pair and not the maximum over the spectrum, nor relative to `max|λ|`:
-        // `H_pen` spans the whole range of λ the outer search drives, and the error at a railed
-        // penalty direction says nothing about a direction at the small end (#2748). Each residual
-        // is certified against its own evaluation error, which bounds one that rounds to zero.
-        let pair_resolution =
-            match crate::estimate::smoothing_correction::eigenpair_residual_bounds(
-                &sym_h, &evals, &evecs,
-            ) {
-                Ok(bounds) => bounds,
-                Err(reason) => {
-                    return Err(EstimationError::BlockQuadratureCorrectionRefused {
-                        stage: BlockQuadratureCorrectionStage::EigenpairResolutionUnavailable {
-                            reason: reason.to_string(),
-                        },
-                    });
-                }
-            };
-        let r_tilde = evecs.t().dot(&r_mat); // p × m
-        let mut g_mat = Array2::<f64>::zeros((p, m));
-        for (jr, &col_r) in block_cols.iter().enumerate() {
-            let lam_r = target.block_lambdas[jr];
-            for q in 0..p {
-                if q == col_r {
-                    continue;
-                }
-                let gap = lam_r - curvatures[q];
-                // Each eigenvalue carries its own uncertainty, so the gap's is
-                // the sum of the two. `<=` declines an exactly degenerate pair at zero
-                // resolution, whose eigenframe derivative would divide by zero (#2469).
-                let degeneracy_tol = pair_resolution[col_r] + pair_resolution[q];
-                if gap.abs() <= degeneracy_tol {
-                    return Err(EstimationError::BlockQuadratureCorrectionRefused {
-                        stage: BlockQuadratureCorrectionStage::EigenframeNearDegeneracy {
-                            block_eigenvalue: lam_r,
-                            other_eigenvalue: evals[q],
-                            gap: gap.abs(),
-                            tolerance: degeneracy_tol,
-                        },
-                    });
-                }
-                g_mat[(q, jr)] = r_tilde[(q, jr)] / gap;
-            }
         }
 
         // The exact ρ-Hessian of `−Δ_b` on the same eigensystem, nodes and
-        // mode: every pair is resolved above, so the eigenframe is twice
-        // differentiable here. An evaluation that does not ask for the Hessian
-        // does not pay for it.
+        // mode. An evaluation that does not ask for the Hessian does not pay for it.
         let cost_hessian = if want_hessian {
             let piece_rules: Vec<super::block_correction_hessian::PieceRule<'_>> = pieces
                 .iter()
@@ -1040,7 +948,7 @@ impl<'a> RemlState<'a> {
                     mixed: mixed.as_ref().map(|term| (&term.rule, &term.posterior)),
                     evals: &curvatures,
                     evecs: &evecs,
-                    block_cols: &block_cols,
+                    axes: &axes,
                     c: c_weights,
                     d: &pirls_result.solve_d_array.to_owned(),
                 },
@@ -1058,17 +966,7 @@ impl<'a> RemlState<'a> {
         } else {
             None
         };
-        let q_c_raw = evecs.dot(&g_mat).dot(&target.block_vecs.t()); // p × p
-        let mut q_mat = 0.5 * (&q_c_raw + &q_c_raw.t());
-        for jr in 0..m {
-            let u_r = target.block_vecs.column(jr);
-            let scale = m_vec[jr] / target.block_lambdas[jr];
-            for a in 0..p {
-                for b in 0..p {
-                    q_mat[(a, b)] += scale * u_r[a] * u_r[b];
-                }
-            }
-        }
+        let q_mat = axes.curvature_weight(&r_mat, &curvatures, &evecs); // p × p
 
         // rowq_i = x_iᵀ Q x_i (for tr(C[v] Q) = Σ_i (c ⊙ Xv)_i rowq_i).
         let xq = x.dot(&q_mat); // n × p
@@ -1081,7 +979,7 @@ impl<'a> RemlState<'a> {
                     quadrature_error,
                     node_count,
                     axis_orders,
-                    block_cols: block_cols.clone(),
+                    block_dim: m,
                     truncated_pieces,
                     composite_pieces,
                 });
@@ -1155,42 +1053,68 @@ fn block_correction_design_admission(
     Ok(())
 }
 
-/// The eigen indices of `evals` in ascending order of curvature, ties broken by
-/// index: `order[k]` is the index of the rank-`k` eigenpair. The spectrum's own
-/// index order is not a rank (it is ascending for `eigh` and descending for the
-/// stacked-root SVD, see `order_block_axes_by_curvature`), so a block latched
-/// by spectral position (#3113) is resolved through this order.
-fn ascending_spectral_order(evals: &Array1<f64>) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..evals.len()).collect();
-    order.sort_by(|&a, &b| evals[a].total_cmp(&evals[b]).then(a.cmp(&b)));
-    order
-}
-
-/// The block axes `V_b` and their curvatures, each axis oriented so its standardized
-/// skewness is positive.
+/// The functionals `G = U√Λ` of an admitted block, whose posterior variances are one
+/// at the admission, each oriented so its axis's standardized skewness is positive.
 ///
 /// An eigenvector's sign is the eigensolver's, not the model's, and `γ_r` is odd in
 /// it, so `γ_r > 0` names one of the two directions from (H, γ) alone. A latched
-/// composite partition is a rule in this oriented axis: in the solver's sign it would
-/// be carried onto the mirror image of the integrand whenever the eigensolver flips
-/// the vector between two ρ (#784). The gradient's eigenframe term `V G V_bᵀ` carries
-/// the sign in both `G`'s column and `V_b`'s, so it is unchanged.
-fn oriented_block_axes(
+/// composite partition is a rule in this oriented axis (#784).
+fn admitted_functionals(
     evecs: &Array2<f64>,
     evals: &Array1<f64>,
     directional: &Array1<f64>,
     block_cols: &[usize],
-) -> (Array2<f64>, Array1<f64>) {
-    let mut block_vecs = Array2::<f64>::zeros((evecs.nrows(), block_cols.len()));
-    let mut block_lambdas = Array1::<f64>::zeros(block_cols.len());
-    for (j, &r) in block_cols.iter().enumerate() {
+) -> Array2<f64> {
+    let mut functionals = evecs.select(ndarray::Axis(1), block_cols);
+    for (mut functional, &r) in functionals.columns_mut().into_iter().zip(block_cols) {
         let orientation = if directional[r] < 0.0 { -1.0 } else { 1.0 };
-        block_vecs
-            .column_mut(j)
-            .assign(&evecs.column(r).mapv(|v| orientation * v));
-        block_lambdas[j] = evals[r];
+        functional *= orientation * evals[r].sqrt();
     }
-    (block_vecs, block_lambdas)
+    functionals
+}
+
+/// Refuse an admission whose directions the spectrum does not determine: one whose
+/// curvature another's equals to the resolution of the two.
+///
+/// `‖H v_r − λ_r v_r‖` is a backward error of that eigenpair, and by Weyl the eigenvalue
+/// is uncertain by at most that much, so a gap is a measurement when it exceeds the
+/// errors of its own two pairs. The bound is per pair and not the maximum over the
+/// spectrum, nor relative to `max|λ|`: `H` spans the whole range of λ the outer search
+/// drives, and the error at a railed penalty direction says nothing about one at the
+/// small end (#2748). After the admission no direction is read off a spectrum again.
+fn require_determined_directions(
+    sym_h: &Array2<f64>,
+    evals: &Array1<f64>,
+    evecs: &Array2<f64>,
+    curvatures: &Array1<f64>,
+    block_cols: &[usize],
+) -> Result<(), EstimationError> {
+    let refused = |stage| Err(EstimationError::BlockQuadratureCorrectionRefused { stage });
+    let resolution =
+        match crate::estimate::smoothing_correction::eigenpair_residual_bounds(sym_h, evals, evecs)
+        {
+            Ok(bounds) => bounds,
+            Err(reason) => {
+                return refused(BlockQuadratureCorrectionStage::EigenpairResolutionUnavailable {
+                    reason: reason.to_string(),
+                });
+            }
+        };
+    for &r in block_cols {
+        for q in (0..evals.len()).filter(|&q| q != r) {
+            let gap = (evals[r] - curvatures[q]).abs();
+            let tolerance = resolution[r] + resolution[q];
+            if gap <= tolerance {
+                return refused(BlockQuadratureCorrectionStage::EigenframeNearDegeneracy {
+                    block_eigenvalue: evals[r],
+                    other_eigenvalue: evals[q],
+                    gap,
+                    tolerance,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The block's eigendirections in ascending order of curvature, ties broken by index.
@@ -1198,8 +1122,7 @@ fn oriented_block_axes(
 /// The latched orders are bound to axis *positions*, so a direction's position must not come from
 /// the decomposition that produced it. Ordered by index, two axes once traded their orders between
 /// two evaluations of one search: `Δ_b` stepped by 1.2e-5 where its smooth variation is 1e-7, and
-/// the line search failed on the step (#2644). The latch records its block positions by the same
-/// comparison.
+/// the line search failed on the step (#2644). It orders an admission. Later ρ keep the numbers.
 fn order_block_axes_by_curvature(block_cols: &mut [usize], evals: &Array1<f64>) {
     block_cols.sort_by(|&a, &b| evals[a].total_cmp(&evals[b]).then(a.cmp(&b)));
 }
@@ -1208,8 +1131,9 @@ fn order_block_axes_by_curvature(block_cols: &mut [usize], evals: &Array1<f64>) 
 /// rule, or one axis of it under the split, with its gradient channels.
 struct BlockPieceQuadrature {
     quadrature: gam_problem::laplace_sampler_contract::BlockQuadratureMarginal,
-    /// `min(|Δ_piece|, band_f)`, the error the piece's rule must resolve: its own
-    /// value or the certificate's value resolution, whichever is smaller (#3004).
+    /// The error the piece's rule must resolve: `min(|Δ_piece|, band_f)`, its own value
+    /// or the certificate's value resolution, whichever is smaller (#3004). The composite
+    /// rule has held its error to its value as far as rounding goes, so `band_f` is left.
     resolution_target: f64,
     channels: BlockTargetChannels,
     /// A composite piece's nodes, which its second-order pass differentiates;
@@ -1218,12 +1142,11 @@ struct BlockPieceQuadrature {
 }
 
 /// The cost-side gradient-channel moments of one block target, over that
-/// target's own axes: `g_d = E_p[∂ΔF/∂β̂]` (p), `R[:,r] = E_p[t_r ∂ΔF/∂δ]`
-/// (p × width) and `M_r = E_p[(∂ΔF/∂t)_r (−½ t_r)]` (width).
+/// target's own axes: `g_d = E_p[∂ΔF/∂β̂]` (p) and `R[:,r] = E_p[t_r ∂ΔF/∂δ]`
+/// (p × width).
 struct BlockTargetChannels {
     g_d: Array1<f64>,
     r_mat: Array2<f64>,
-    m_vec: Array1<f64>,
 }
 
 /// Contract a block target's quadrature moments into the channel moments the
@@ -1277,17 +1200,7 @@ fn block_target_channel_moments(
     }
     r_mat -= &x.t().dot(&w_xv_ett);
 
-    // Channel (b) moment: M_r = E_p[(∂ΔF/∂t)_r (−½ t_r)] via
-    // ∂ΔF/∂t = (XV)ᵀ (ngs_disp − ngs_base − W ⊙ s).
-    let xvt_etngs = xv.t().dot(&moments.e_t_neg_score); // width × width
-    let base_score_block = xv.t().dot(&ngs_base); // width
-    let xvt_w_xv_ett = xv.t().dot(&w_xv_ett); // width × width
-    let mut m_vec = Array1::<f64>::zeros(width);
-    for r in 0..width {
-        m_vec[r] = -0.5
-            * (xvt_etngs[(r, r)] - base_score_block[r] * moments.e_t[r] - xvt_w_xv_ett[(r, r)]);
-    }
-    Ok(BlockTargetChannels { g_d, r_mat, m_vec })
+    Ok(BlockTargetChannels { g_d, r_mat })
 }
 
 /// The block target restricted to its axis `r`: the same excess `ΔF`, with the
@@ -2181,16 +2094,15 @@ mod block_axis_order_tests {
         let evals = Array1::from(vec![0.5, 1.5, 2.5, 3.5]);
         let directional = Array1::from(vec![0.9, -1.4, 0.2, -0.05]);
         let block_cols = [1usize, 3, 0];
-        let (reference, lambdas) = oriented_block_axes(&evecs, &evals, &directional, &block_cols);
+        let reference = admitted_functionals(&evecs, &evals, &directional, &block_cols);
         for flipped in 0..4 {
             let mut evecs_flipped = evecs.clone();
             evecs_flipped.column_mut(flipped).mapv_inplace(|v| -v);
             let mut directional_flipped = directional.clone();
             directional_flipped[flipped] = -directional_flipped[flipped];
-            let (vecs, flipped_lambdas) =
-                oriented_block_axes(&evecs_flipped, &evals, &directional_flipped, &block_cols);
-            assert_eq!(vecs, reference, "flipping column {flipped} moved the block axes");
-            assert_eq!(flipped_lambdas, lambdas);
+            let functionals =
+                admitted_functionals(&evecs_flipped, &evals, &directional_flipped, &block_cols);
+            assert_eq!(functionals, reference, "flipping column {flipped} moved the block");
         }
         // Every oriented axis has positive skewness: γ of the output is |γ|.
         for (j, &r) in block_cols.iter().enumerate() {

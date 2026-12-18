@@ -1,17 +1,8 @@
 use crate::custom_family::{
     BlockEffectiveJacobian, BlockWorkingSet, BlockwiseFitOptions,
-    CustomFamily, CustomFamilyJointHyperModeSelection, CustomFamilyWarmStart, EvalMode,
+    CustomFamily, CustomFamilyWarmStart, EvalMode,
     ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, FamilyEvaluation,
     FamilyLinearizationState, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix,
-    custom_family_outer_hessian_absence, evaluate_custom_family_joint_hyper_best_mode_shared,
-    fit_custom_family_fixed_log_lambdas_from_mode_selection,
-    joint_hyper_options_for_outer_tolerance, upgrade_custom_family_joint_hyper_mode_shared,
-};
-use crate::exact_mode_branch::ExactCoefficientModeBranch;
-use crate::fit_orchestration::drivers::{
-    ExactJointEvaluation, ExactJointHyperSetup, SpatialFitProvenance,
-    build_term_collection_designs_and_freeze_joint, optimize_spatial_length_scale_exact_joint_typed,
-    spatial_length_scale_term_indices,
 };
 use crate::inference::model::SavedLatentZNormalization;
 use crate::inference::predict_io::FittedLatentScoreMap;
@@ -29,36 +20,30 @@ use crate::row_kernel::{
     RowKernel, RowKernelHessianWorkspace, build_row_kernel_cache, row_kernel_gradient,
     row_kernel_hessian_dense, row_kernel_log_likelihood,
 };
-use crate::spatial_psi_bridge::{
-    CoefficientSpatialPsiBlockTransform, build_block_spatial_psi_derivatives,
-    build_block_spatial_psi_derivatives_with_transform,
-};
-use crate::survival::lognormal_kernel::{FrailtyScale, FrailtySpec};
+use crate::survival::lognormal_kernel::FrailtySpec;
 use gam_linalg::matrix::{DesignMatrix, SymmetricMatrix};
 use gam_problem::{
     ExactNewtonJointPsiSecondOrderTerms, ExactNewtonJointPsiTerms, ExactNewtonJointPsiWorkspace,
     HyperOperator, InverseLink, StandardLink, WigglePenaltyConfig,
 };
 use gam_solve::pirls::LinearInequalityConstraints;
-use gam_terms::smooth::{
-    SpatialLengthScaleOptimizationOptions, SpatialLogKappaCoords, TermCollectionDesign,
-    TermCollectionSpec,
-};
+use gam_terms::smooth::{TermCollectionDesign, TermCollectionSpec};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayViewMut1, s};
 use rayon::iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 mod alo_replay;
 pub mod deviation_runtime;
+mod saved_posterior;
 pub use alo_replay::BernoulliMarginalSlopeSavedAloReplay;
 pub(crate) use alo_replay::{
-    BernoulliMarginalSlopeSavedAloReplayInput, replay_saved_bernoulli_marginal_slope_alo,
+    BernoulliMarginalSlopeSavedRows, replay_saved_bernoulli_marginal_slope_alo,
 };
 pub use deviation_runtime::DeviationRuntime;
 pub use moving_law_rule::{MovingLawArm, MovingLawArmScore, MovingLawCertificate};
+pub use saved_posterior::BernoulliMarginalSlopePosterior;
 
 #[derive(Clone, Debug)]
 pub struct DeviationBlockConfig {
@@ -2430,18 +2415,20 @@ fn conditional_calibration_ridge_system(
     (penalty, normal)
 }
 
-/// Weighted mean of a slice of values.
-pub(crate) fn weighted_mean(
-    values: &[f64],
+/// The weighted mean `Σ w·v / W` and variance `Σ w·(v − mean)² / W` at the total weight `W`.
+pub(crate) fn weighted_mean_and_variance(
+    values: ArrayView1<'_, f64>,
     weights: ArrayView1<'_, f64>,
     total_weight: f64,
-) -> f64 {
-    values
+) -> (f64, f64) {
+    let mean = values.iter().zip(weights.iter()).map(|(&v, &w)| w * v).sum::<f64>() / total_weight;
+    let variance = values
         .iter()
         .zip(weights.iter())
-        .map(|(&v, &w)| w * v)
+        .map(|(&v, &w)| w * (v - mean) * (v - mean))
         .sum::<f64>()
-        / total_weight
+        / total_weight;
+    (mean, variance)
 }
 
 /// What the statistic `D` of a robust score test is read against. `D` cannot exceed the
@@ -2771,18 +2758,7 @@ pub(crate) fn fit_conditional_latent_calibration(
     if z.iter().any(|v| !v.is_finite()) || a_block.iter().any(|v| !v.is_finite()) {
         return Err("conditional latent calibration needs a finite score and span".to_string());
     }
-    let z_mean = z
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * zi)
-        .sum::<f64>()
-        / total_weight;
-    let global_var = z
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * (zi - z_mean) * (zi - z_mean))
-        .sum::<f64>()
-        / total_weight;
+    let (_, global_var) = weighted_mean_and_variance(z.view(), weights.view(), total_weight);
     if !(global_var.is_finite() && global_var > 0.0) {
         return Err(format!(
             "conditional latent calibration needs a score with positive variance, got {global_var}"
@@ -2847,19 +2823,8 @@ pub(crate) fn fit_conditional_latent_calibration(
     // calibrated score is the fitted score map's (gam#3016).
     let calibrated = FittedLatentScoreMap::conditional_only(&calibration)
         .calibrate(z.view(), Some(a_block))?;
-    let post_mean = weighted_mean(
-        calibrated
-            .as_slice()
-            .expect("the fitted score map returns an owned standard-layout 1-D array"),
-        weights.view(),
-        total_weight,
-    );
-    let post_var = calibrated
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * (zi - post_mean) * (zi - post_mean))
-        .sum::<f64>()
-        / total_weight;
+    let (post_mean, post_var) =
+        weighted_mean_and_variance(calibrated.view(), weights.view(), total_weight);
     calibration.post_mean = post_mean;
     calibration.post_sd = post_var.max(0.0).sqrt();
 
@@ -3417,15 +3382,10 @@ fn normal_screen_bounds(n: f64) -> Result<NormalScreenBounds, String> {
 /// decreasing survival function.
 fn kolmogorov_upper_quantile(alpha: f64) -> f64 {
     // `P(K > λ) = 2 Σ_{j≥1} (−1)^{j−1} e^{−2j²λ²}` alternates with strictly
-    // decreasing terms, so the tail after term `j` is bounded by term `j + 1`.
-    // The series is therefore summed to COMPLETION rather than truncated at a
-    // chosen size: once a term no longer resolves against the partial sum it
-    // would be added to, the addition is the identity and every later term is
-    // smaller still, so the computed sum cannot move again. `e^{−2j²λ²}` falls
-    // under that bar at a finite `j` for every `λ > 0`, which is what
-    // terminates the loop; the bisection below only ever evaluates this on
-    // `(0.2, 5)`. The former fixed term count did the same job by accident and
-    // silently truncated whenever the bar was not reached inside it.
+    // decreasing terms, so the tail after term `j` is bounded by term `j + 1`,
+    // and the series is summed until a term no longer resolves against the
+    // partial sum: every later one is smaller still. `e^{−2j²λ²}` gets there at a
+    // finite `j` for every `λ > 0`; the bisection below evaluates it on `(0.2, 5)`.
     let survival = |lambda: f64| {
         let mut sum = 0.0_f64;
         let mut j = 1_u32;
@@ -3494,18 +3454,7 @@ pub(crate) fn latent_z_normal_adequacy(
                 .to_string(),
         );
     }
-    let mean = z
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * zi)
-        .sum::<f64>()
-        / weight_sum;
-    let var = z
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * (zi - mean) * (zi - mean))
-        .sum::<f64>()
-        / weight_sum;
+    let (mean, var) = weighted_mean_and_variance(z.view(), weights.view(), weight_sum);
     let sd = var.sqrt();
     // Every bound depends only on the effective sample size, so they are formed
     // before the degeneracy check and stated once for both exits.
@@ -3684,6 +3633,7 @@ pub(crate) mod estimated_latent_law;
 pub(crate) mod exact_eval_cache;
 mod expected_information;
 pub(crate) mod family;
+pub(crate) mod fit;
 pub(crate) mod gradient_paths;
 pub(crate) mod hessian_paths;
 pub(crate) mod install_flex;
@@ -4162,8 +4112,7 @@ mod residual_score_zeta_2985_tests;
 #[cfg(test)]
 mod test_support;
 
-pub(crate) use block_specs::finite_law_in_standard_units;
-pub(crate) use block_specs::fit_bernoulli_marginal_slope_terms;
+pub(crate) use fit::{finite_law_in_standard_units, fit_bernoulli_marginal_slope_terms};
 pub use conditional_score_covariance::{
     ConditionalScoreCoordinate, ConditionalScoreCovariance, ScoreCovarianceField,
 };

@@ -595,13 +595,6 @@ mod tests {
         beta
     }
 
-    fn clamped_knots(interior: &[f64], degree: usize, a: f64, b: f64) -> Array1<f64> {
-        let mut v = vec![a; degree + 1];
-        v.extend_from_slice(interior);
-        v.extend(std::iter::repeat_n(b, degree + 1));
-        Array1::from(v)
-    }
-
     /// Convert B-spline coefficients for an anchored function (`b[0] = 0`)
     /// into the cumulative I-spline chart `b = C alpha`.
     fn anchored_bspline_to_ispline_coefficients(b: &Array1<f64>) -> Array1<f64> {
@@ -672,15 +665,10 @@ mod tests {
     fn open_penalty_of_fixed_cubic_is_knot_invariant() {
         let degree = 3usize;
         let knot_sets: Vec<Array1<f64>> = vec![
-            clamped_knots(&[0.5], degree, 0.0, 1.0),
-            clamped_knots(&[0.2, 0.4, 0.6, 0.8], degree, 0.0, 1.0),
-            clamped_knots(&[0.05, 0.1, 0.35, 0.4, 0.41, 0.8, 0.97], degree, 0.0, 1.0),
-            clamped_knots(
-                &Array1::linspace(0.025, 0.975, 39).to_vec(),
-                degree,
-                0.0,
-                1.0,
-            ),
+            clamped_knots((0.0, 1.0), [0.5], degree),
+            clamped_knots((0.0, 1.0), [0.2, 0.4, 0.6, 0.8], degree),
+            clamped_knots((0.0, 1.0), [0.05, 0.1, 0.35, 0.4, 0.41, 0.8, 0.97], degree),
+            clamped_knots((0.0, 1.0), Array1::linspace(0.025, 0.975, 39), degree),
         ];
         for knots in &knot_sets {
             let s = bspline_derivative_penalty_matrix(knots.view(), degree, 2).unwrap();
@@ -720,7 +708,7 @@ mod tests {
             a + 0.86 * width,
         ];
         for degree in 1..=4usize {
-            let knots = clamped_knots(&interior, degree, a, b);
+            let knots = clamped_knots((a, b), interior, degree);
             let shifted_knots = knots.mapv(|knot| knot - a);
             for order in 1..=degree {
                 let s = bspline_derivative_penalty_matrix(knots.view(), degree, order).unwrap();
@@ -760,18 +748,8 @@ mod tests {
         let width = b - a;
         let value_degree = 3usize;
         let ispline_degree = value_degree - 1;
-        let knots = clamped_knots(
-            &[
-                a + 0.03 * width,
-                a + 0.21 * width,
-                a + 0.22 * width,
-                a + 0.68 * width,
-                a + 0.94 * width,
-            ],
-            value_degree,
-            a,
-            b,
-        );
+        let interior = [0.03, 0.21, 0.22, 0.68, 0.94].map(|share| a + share * width);
+        let knots = clamped_knots((a, b), interior, value_degree);
         let shifted_knots = knots.mapv(|knot| knot - a);
 
         for order in 1..=value_degree {
@@ -830,7 +808,7 @@ mod tests {
         let value_degree = 4usize;
         let ispline_degree = value_degree - 1;
         let order = 3usize;
-        let knots = clamped_knots(&[0.04, 0.19, 0.2, 0.61, 0.91], value_degree, 0.0, 1.0);
+        let knots = clamped_knots((0.0, 1.0), [0.04, 0.19, 0.2, 0.61, 0.91], value_degree);
         let built = ispline_function_penalties(knots.view(), ispline_degree, order, false).unwrap();
         let alpha = Array1::from_iter(
             (0..built.roughness.nrows()).map(|index| (0.37 + 1.91 * index as f64).sin()),
@@ -880,7 +858,7 @@ mod tests {
         let value_degree = 3usize;
         let ispline_degree = value_degree - 1;
         let order = 2usize;
-        let coarse_knots = clamped_knots(&[0.16, 0.53, 0.88], value_degree, 0.0, 1.0);
+        let coarse_knots = clamped_knots((0.0, 1.0), [0.16, 0.53, 0.88], value_degree);
         let coarse_b = array![0.0, 0.7, -0.4, 1.6, 0.2, 1.1, -0.3];
         let (fine_knots, fine_b) = insert_knot_once(&coarse_knots, &coarse_b, value_degree, 0.37);
         let coarse_alpha = anchored_bspline_to_ispline_coefficients(&coarse_b);
@@ -929,7 +907,7 @@ mod tests {
     fn ispline_null_shrinkage_is_metric_exact_and_reparameterization_covariant() {
         let value_degree = 3usize;
         let ispline_degree = value_degree - 1;
-        let knots = clamped_knots(&[0.08, 0.31, 0.73, 0.95], value_degree, 0.0, 1.0);
+        let knots = clamped_knots((0.0, 1.0), [0.08, 0.31, 0.73, 0.95], value_degree);
         let built = ispline_function_penalties(knots.view(), ispline_degree, 2, true).unwrap();
         let ridge = built
             .nullspace_shrinkage
@@ -1003,7 +981,7 @@ mod tests {
     #[test]
     fn open_penalty_null_space_is_exact_polynomials() {
         let degree = 3usize;
-        let knots = clamped_knots(&[0.13, 0.4, 0.55, 0.72, 0.9], degree, 0.0, 1.0);
+        let knots = clamped_knots((0.0, 1.0), [0.13, 0.4, 0.55, 0.72, 0.9], degree);
         for order in 1..=degree {
             let s = bspline_derivative_penalty_matrix(knots.view(), degree, order).unwrap();
             for r in 0..order {
@@ -1035,7 +1013,7 @@ mod tests {
     fn open_penalty_is_invariant_under_exact_knot_insertion() {
         let degree = 3usize;
         let order = 2usize;
-        let coarse_knots = clamped_knots(&[0.2, 0.55, 0.8], degree, 0.0, 1.0);
+        let coarse_knots = clamped_knots((0.0, 1.0), [0.2, 0.55, 0.8], degree);
         let coarse_beta = array![0.3, -1.2, 0.7, 2.1, -0.4, 0.9, -0.2];
         let (fine_knots, fine_beta) = insert_knot_once(&coarse_knots, &coarse_beta, degree, 0.37);
 
@@ -1079,13 +1057,13 @@ mod tests {
     #[test]
     fn open_penalty_handles_valid_repeats_and_rejects_non_sobolev_multiplicity() {
         let degree = 3usize;
-        let valid = clamped_knots(&[0.25, 0.5, 0.5, 0.75], degree, 0.0, 1.0);
+        let valid = clamped_knots((0.0, 1.0), [0.25, 0.5, 0.5, 0.75], degree);
         let s = bspline_derivative_penalty_matrix(valid.view(), degree, 2).unwrap();
         assert_symmetric_psd_with_nullity(&s, 2);
         let cubic = monomial_coefficients(valid.view(), degree, 3);
         assert!((cubic.dot(&s.dot(&cubic)) - 12.0).abs() < 1e-9);
 
-        let invalid = clamped_knots(&[0.25, 0.5, 0.5, 0.5, 0.75], degree, 0.0, 1.0);
+        let invalid = clamped_knots((0.0, 1.0), [0.25, 0.5, 0.5, 0.5, 0.75], degree);
         let error = bspline_derivative_penalty_matrix(invalid.view(), degree, 2).unwrap_err();
         assert!(matches!(error, BasisError::InvalidKnotVector(_)));
     }
@@ -1094,7 +1072,7 @@ mod tests {
     fn open_penalty_is_affine_coordinate_covariant() {
         let degree = 3usize;
         let order = 2usize;
-        let knots = clamped_knots(&[0.15, 0.4, 0.8], degree, 0.0, 1.0);
+        let knots = clamped_knots((0.0, 1.0), [0.15, 0.4, 0.8], degree);
         let unit = bspline_derivative_penalty_matrix(knots.view(), degree, order).unwrap();
         for (translation, coordinate_scale) in [(-8.25_f64, 3.75_f64), (4.5, 1.0), (0.0, 1e-13)] {
             let transformed_knots = knots.mapv(|knot| translation + coordinate_scale * knot);
@@ -1121,7 +1099,7 @@ mod tests {
     #[test]
     fn quadrature_point_count_is_exact_not_approximate() {
         let degree = 3usize;
-        let knots = clamped_knots(&[0.1, 0.42, 0.43, 0.7], degree, 0.0, 1.0);
+        let knots = clamped_knots((0.0, 1.0), [0.1, 0.42, 0.43, 0.7], degree);
         for order in 1..=degree {
             let s = bspline_derivative_penalty_matrix(knots.view(), degree, order).unwrap();
             let num_basis = knots.len() - degree - 1;
@@ -1159,7 +1137,7 @@ mod tests {
     #[test]
     fn order_above_degree_is_rejected() {
         let degree = 1usize;
-        let knots = clamped_knots(&[0.2, 0.4, 0.6, 0.8], degree, 0.0, 1.0);
+        let knots = clamped_knots((0.0, 1.0), [0.2, 0.4, 0.6, 0.8], degree);
         let err = bspline_derivative_penalty_matrix(knots.view(), degree, 2).unwrap_err();
         assert!(matches!(
             err,

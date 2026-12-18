@@ -28,6 +28,7 @@ mod bspline_eval;
 mod bspline_rows;
 mod center_selection;
 mod cubic_regression;
+mod curve;
 mod curve_penalties;
 mod derivative_penalty;
 mod duchon_kernel;
@@ -43,9 +44,8 @@ mod implicit_psi_derivative;
 mod radial_pairs;
 pub mod ispline_boundary;
 pub mod ispline_ramp;
-mod internal;
 mod invariant_tie_break;
-pub mod matern_gradient;
+mod knots;
 mod matern_kernel;
 mod duchon_penalties;
 mod matern_basis;
@@ -63,8 +63,13 @@ pub mod radial_profile;
 
 // ---- Flat re-exports: preserve the external `basis::X` path surface ----
 
-pub use internal::{
-    generate_full_knot_vector, generate_full_knot_vector_quantile, quantile_knot_support, quantile_knots,
+pub use knots::{
+    generate_full_knot_vector, generate_full_knot_vector_quantile, quantile_knot_support,
+    quantile_knots,
+};
+pub(crate) use knots::{
+    automatic_knot_vector, clamped_knot_vector_from_internal_positions, clamped_knots,
+    select_cr_knots,
 };
 
 pub use constant_curvature_smooth::{
@@ -90,8 +95,8 @@ pub(crate) use bspline_rows::{
     BandedRows, BsplineRows, PeriodicBsplineRows, ROWS_PER_TASK, matrix_by_rows,
 };
 pub(crate) use center_selection::*;
-pub use cubic_regression::CubicRegressionBasis;
-pub(crate) use cubic_regression::{natural_cubic_chart, select_cr_knots};
+pub(crate) use cubic_regression::natural_cubic_chart;
+pub use curve::CurveFunctions;
 pub(crate) use curve_penalties::{CurvePenalties, with_placed_curve_ridge};
 pub use derivative_penalty::*;
 pub use duchon_kernel::*;

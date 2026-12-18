@@ -1517,18 +1517,20 @@ pub enum BlockQuadratureCorrectionStage {
     /// The corrector returned no gradient moments for a non-empty block. Its contract allows
     /// that only for an empty one, so this is a defect at every rho.
     CorrectorReturnedNoMoments { block_dim: usize },
-    /// The admission latched a block dimension without the block's spectral positions, or with
-    /// positions outside this rho's spectrum. The two latch together, so this is a defect at
-    /// every rho.
-    LatchedBlockUnavailable { block_dim: usize, spectrum_dim: usize },
+    /// The admission latched a block dimension without the block's functionals, or with ones of
+    /// another coefficient dimension. The two latch together, so this is a defect at every rho.
+    LatchedBlockUnavailable { block_dim: usize, coefficient_dim: usize },
+    /// At this rho the admitted block's functionals are not told apart by the posterior, so the
+    /// axes that move them are not determined.
+    BlockFunctionalsDependent { smallest_spread: f64, resolution: f64 },
     /// The penalized Hessian at this rho's mode has a non-positive or non-finite eigenvalue, so
     /// the implicit mode response the exact gradient channels contract against is undefined.
     NonPositivePenalizedCurvature { min_eigenvalue: f64 },
-    /// The per-eigenpair residual bounds that decide whether an eigenvalue gap is measured could
-    /// not be computed at this rho.
+    /// At admission the per-eigenpair residual bounds that decide whether an eigenvalue gap is
+    /// measured could not be computed.
     EigenpairResolutionUnavailable { reason: String },
-    /// A block eigenvalue and another eigenvalue of the penalized Hessian lie within the sum of
-    /// their measured resolutions at this rho, where the eigenframe is not differentiable.
+    /// At admission a flagged eigenvalue and another one of the penalized Hessian lie within the
+    /// sum of their measured resolutions, where the directions to integrate are not determined.
     EigenframeNearDegeneracy {
         block_eigenvalue: f64,
         other_eigenvalue: f64,
@@ -1550,6 +1552,7 @@ impl BlockQuadratureCorrectionStage {
             Self::OrderSearchRefused(_)
             | Self::UnresolvedAtAdmission { .. }
             | Self::NonPositivePenalizedCurvature { .. }
+            | Self::BlockFunctionalsDependent { .. }
             | Self::EigenpairResolutionUnavailable { .. }
             | Self::EigenframeNearDegeneracy { .. }
             | Self::WithoutObservedCurvature { .. } => true,
@@ -1582,13 +1585,15 @@ impl std::fmt::Display for BlockQuadratureCorrectionStage {
                 "the corrector returned no gradient moments for a {block_dim}-direction block; \
                  its contract reserves absent moments for the empty block"
             ),
-            Self::LatchedBlockUnavailable {
-                block_dim,
-                spectrum_dim,
-            } => write!(
+            Self::LatchedBlockUnavailable { block_dim, coefficient_dim } => write!(
                 f,
-                "the admission latched a {block_dim}-direction block whose spectral positions are \
-                 absent or outside this rho's {spectrum_dim}-dimensional spectrum"
+                "the admission latched a {block_dim}-direction block whose functionals are absent \
+                 or not over this fit's {coefficient_dim} coefficients"
+            ),
+            Self::BlockFunctionalsDependent { smallest_spread, resolution } => write!(
+                f,
+                "the admitted block's functionals are not told apart at this rho: their smallest \
+                 spread {smallest_spread:.3e} is within its resolution {resolution:.3e}"
             ),
             Self::NonPositivePenalizedCurvature { min_eigenvalue } => write!(
                 f,
@@ -1609,8 +1614,8 @@ impl std::fmt::Display for BlockQuadratureCorrectionStage {
             } => write!(
                 f,
                 "block eigenvalue {block_eigenvalue:.6e} and eigenvalue {other_eigenvalue:.6e} \
-                 differ by {gap:.3e}, within their summed resolution {tolerance:.3e}, where the \
-                 eigenframe is not differentiable"
+                 differ by {gap:.3e}, within their summed resolution {tolerance:.3e}, so the \
+                 directions to integrate are not determined"
             ),
             Self::WithoutObservedCurvature { block_dim } => write!(
                 f,

@@ -335,29 +335,12 @@ pub(crate) fn with_placed_curve_ridge(
     if !spec.double_penalty {
         return Ok(candidates);
     }
-    let (penalties, transform) = match metadata {
-        BasisMetadata::BSpline1D {
-            knots,
-            identifiability_transform: Some(transform),
-            periodic,
-            degree,
-            ..
-        } => {
-            let (degree, order) = (degree.unwrap_or(spec.degree), spec.penalty_order);
-            let penalties = match *periodic {
-                Some((_, period, num_basis)) => {
-                    CurvePenalties::cyclic(degree, order, period, num_basis, true)?
-                }
-                None => CurvePenalties::open(knots, degree, order, true, None)?,
-            };
-            (penalties, transform)
-        }
-        BasisMetadata::CubicRegression1D {
-            knots,
-            identifiability_transform: Some(transform),
-        } => (CurvePenalties::natural_cubic(knots, true)?, transform),
-        _ => return Ok(candidates),
+    let BasisMetadata::Curve { functions, identifiability_transform: Some(transform), .. } =
+        metadata
+    else {
+        return Ok(candidates);
     };
+    let penalties = functions.penalties(spec.penalty_order, true)?;
     let roughness = penalties.roughness_in_chart(Some(transform))?;
     let ridge = penalties.ridge_in_chart(&roughness, Some(transform))?;
     for candidate in &mut candidates {
@@ -429,13 +412,8 @@ mod tests {
             // The same smooth on a fine grid.
             spec.identifiability = BSplineIdentifiability::FrozenTransform {
                 transform: match &built.metadata {
-                    BasisMetadata::BSpline1D {
-                        identifiability_transform: Some(transform),
-                        ..
-                    }
-                    | BasisMetadata::CubicRegression1D {
-                        identifiability_transform: Some(transform),
-                        ..
+                    BasisMetadata::Curve {
+                        identifiability_transform: Some(transform), ..
                     } => transform.clone(),
                     other => panic!("{label}: unexpected metadata {other:?}"),
                 },

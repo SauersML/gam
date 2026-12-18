@@ -8,7 +8,7 @@ fn format_alo_coordinates(values: &Array1<f64>) -> String {
         .join(", ")
 }
 
-fn print_multicoordinate_alo(alo: &gam_predict::SavedModelAloDiagnostics) {
+fn print_multicoordinate_alo(alo: &gam_inference::predict::SavedModelAloDiagnostics) {
     let diagnostics = &alo.diagnostics;
     let mut rows = (0..diagnostics.leverage.len()).collect::<Vec<_>>();
     rows.sort_by(|&left, &right| {
@@ -43,10 +43,10 @@ fn print_multicoordinate_alo(alo: &gam_predict::SavedModelAloDiagnostics) {
 pub(crate) fn run_diagnose(args: DiagnoseArgs) -> CliResult<()> {
     let model = load_formula_model(&args.model, "diagnose")?;
     let ds = load_datasetwith_model_schema_for_diagnostics(&args.data, &model)?;
-    let observed = gam_predict::SavedAloObservations::read(&model, &ds)?;
-    let input = gam_predict::saved_alo_input(&model, &ds)
+    let observed = gam_inference::predict::SavedAloObservations::read(&model, &ds)?;
+    let input = gam_inference::predict::saved_alo_input(&model, &ds)
         .map_err(|error| CliError::from(error).context("diagnose cannot replay this model"))?;
-    let alo = gam_predict::compute_saved_model_alo(&model, &input, &observed)
+    let alo = gam_inference::predict::compute_saved_model_alo(&model, &input, &observed)
         .map_err(|error| CliError::from(error).context("saved-model ALO failed"))?;
     print_multicoordinate_alo(&alo);
 

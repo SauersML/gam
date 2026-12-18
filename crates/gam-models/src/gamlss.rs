@@ -1,13 +1,8 @@
-//! Multi-parameter GAMLSS family stack, organized into real concern modules.
+//! The families with more than one linear predictor.
 //!
-//! The historical single-file module was split textually with `include!`; this
-//! is the genuine module decomposition. The fitting math is one tightly-coupled
-//! namespace (families share layouts, the likelihood-row machinery, and the
-//! numeric foundation), so the concern submodules each open with
-//! `use super::*;` and this parent re-exports their cross-concern items flat via
-//! `pub(crate) use <module>::*`. That keeps every intra-stack reference resolving
-//! without a web of explicit per-symbol imports, while each file now holds a
-//! single concern:
+//! They share layouts, the likelihood-row machinery and the numeric foundation, so
+//! each module opens with `use super::*;` and this parent re-exports their items
+//! flat via `pub(crate) use <module>::*`:
 //!
 //! - `errors`    — `GamlssError`, module-wide numeric constants and the low-level
 //!                   row-map / design-resolution helpers every family builds on.
@@ -22,9 +17,7 @@
 //!                   `RowCoeffOperator` every joint Hessian is.
 //! - `binomial`  — the binomial location-scale rows and their numeric kernel,
 //!                   and the binomial location-scale / wiggle families.
-//!
-//! Pre-existing leaf concerns keep their own modules: `dispersion_family`,
-//! `binomial_q_derivs` and `validation`.
+//! - `dispersion_family`, `binomial_q_derivs`, `validation` — one concern each.
 
 use gam_terms::basis::BasisOptions;
 
@@ -95,11 +88,6 @@ use std::hash::{Hash, Hasher};
 
 use std::sync::Arc;
 
-// ---------------------------------------------------------------------------
-// Leaf concern modules (pre-existing real modules; their public surface is
-// folded into the flat gamlss namespace here so the family code can name them
-// unqualified, exactly as it did under the prior `include!` layout).
-// ---------------------------------------------------------------------------
 
 mod wiggle_basis;
 use wiggle_basis::MonotoneWiggleFamily;

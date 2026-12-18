@@ -220,7 +220,7 @@ fn descending_ray_reading(
             penalties.push((block.unwrap_or(0), rho_first, 1, slope));
             rho_first += 1;
         }
-        // A held direction has no strength to raise.
+        // A held direction has no strength to raise, nor has a volume, which comes as one.
         if let Some(held) = bundle.held() {
             let off_place = held.direction.dot(start) - held.place;
             penalties.push((0, rho_first, 0, held.strength * off_place * held.direction.dot(delta)));
@@ -965,6 +965,10 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
         }
         refresh_all_block_etas(self.family, self.specs, &mut states)?;
         let penalty = self.roots.value(&states);
+        // A volume has no value where its size is not positive.
+        if !penalty.value.is_finite() {
+            return Ok(Err(Refusal::Feasibility));
+        }
         let mut information = None;
         if at.information.is_some()
             && let Some(basis) = self.jeffreys_basis.as_ref()
@@ -1207,6 +1211,11 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
     };
     let (ranges, s_lambdas) = (problem.ranges.as_slice(), problem.roots.s_lambdas());
     let start = problem.iterate(states, None, None)?;
+    if !start.penalty.value.is_finite() {
+        return Err(CustomFamilyError::trial_point(
+            "the coefficient solve starts where the volume beside its penalties has no size",
+        ));
+    }
     let hessian = problem.hessian(&start)?;
     joint_hessian_finite_check(&hessian)?;
     let mut at = problem.with_curvature(start, hessian)?;
@@ -1234,9 +1243,12 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         // ---- the model at this iterate
         let objective = at.objective.value;
         let beta = flatten_state_betas(&at.states, specs);
+        // The curvature of a volume beside the penalties moves with the iterate.
+        let joint_here = joint_bundle.map(|bundle| bundle.at(beta.view()));
+        let joint_here = joint_here.as_deref();
         let block_constraints = collect_block_linear_constraints(family, &at.states, specs)?;
         let constraints = assemble_joint_linear_constraints(&block_constraints, ranges, total_p)?;
-        let penalty_score = joint_penalty_gradient(ranges, s_lambdas, &beta, joint_bundle);
+        let penalty_score = joint_penalty_gradient(ranges, s_lambdas, &beta, joint_here);
         rhs = &at.gradient - &penalty_score;
         let likelihood = match at.hessian.take() {
             Some(hessian) => hessian,
@@ -1262,7 +1274,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         );
         let rounding_band = if gradient_inf.is_finite() {
             let band = assembled_band.clone();
-            inf_norm(&stationarity_bands(band, s_lambdas, &beta, joint_bundle, None)?)
+            inf_norm(&stationarity_bands(band, s_lambdas, &beta, joint_here, None)?)
         } else {
             0.0
         };
@@ -1292,10 +1304,10 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             &likelihood.diag().to_owned(),
             ranges,
             s_lambdas,
-            joint_bundle,
+            joint_here,
         );
         let mut hessian = likelihood.clone();
-        add_joint_penalty_to_matrix(&mut hessian, ranges, s_lambdas, joint_bundle);
+        add_joint_penalty_to_matrix(&mut hessian, ranges, s_lambdas, joint_here);
         if let Some(jeffreys) = jeffreys.as_ref() {
             hessian += &jeffreys.term.curvature;
             hessian += &jeffreys.completion;
@@ -1305,7 +1317,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
             row_bands + predictor_rounding_bands(&likelihood, &beta),
             s_lambdas,
             &beta,
-            joint_bundle,
+            joint_here,
             jeffreys.as_ref().map(|jeffreys| &jeffreys.term.score_rounding_band),
         )?;
         let model = FaceModel::new(
@@ -1399,7 +1411,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
                     ranges,
                     s_lambdas,
                     specs,
-                    joint_bundle,
+                    joint_bundle.map(|bundle| bundle.at(step.from.view())).as_deref(),
                     step.decrease,
                     objective_tol,
                 )

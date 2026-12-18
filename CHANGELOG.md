@@ -1,11 +1,21 @@
 ## Unreleased
 
+- **The errors of a yes/no marginal slope belong to the length scale it ended on.** When the score depends on the
+  covariates, the errors carry what its standardisation adds. That part was computed on the columns the search
+  for a length scale had started from. It now uses those of the finished fit. Fits without such a search are
+  unchanged.
 - **A marginal slope with residual columns no longer promises a second derivative it lacks.** Under the
   Jeffreys prior its search was told that the criterion has an exact Hessian, and each point that asked
   for one was refused. The search now runs on the exact gradient there.
 - **A yes/no fit with a noise formula knows which directions its penalties leave free.** It read them off
   the eigenvalues of the stored penalty, where rounding can make a free direction look penalized. It now takes
   the number known from the construction, as every other fit with a noise formula does.
+- **The criterion of a skewed fit no longer steps where two directions of the posterior swap places.** A
+  yes/no, count or other non-Gaussian fit with few events integrates its most skewed directions exactly.
+  While the smoothing changed, they were followed by the order of their curvatures. On 300 rows with
+  events at both ends, the criterion stepped by 0.58 where two curvatures crossed, and the fit was reported
+  as converged on a slope. The directions are now fixed once and followed continuously. Smoothing and
+  `reml_score` of such fits can change (#2748).
 - **A bent link no longer refines its starting point at great cost.** The first fit under `linkwiggle()`, and
   the one before a search over length scales, only say where the next search starts. They still corrected their
   criterion for the shape of the posterior, and the result was thrown away. For a yes/no answer with 3,000
@@ -34,6 +44,8 @@
   splines, survival predictions and several likelihoods, so the last digits of many fits can change.
 - **Rust: `ResourcePolicy` is gone, and with it `resource_policy` in `FitConfig` and `FitOptions`.** Its limits
   were the memory budget of the process, which now refuses a matrix that is too large by itself.
+- **Rust: the crate `gam-predict` is now the module `gam_inference::predict`.** Its paths through `gam` stay
+  the same.
 - **A smooth whose columns are nearly dependent shows its real degrees of freedom.** They were read
   from the diagonal of the influence matrix, where such columns leave only rounding. The summary of
   `y ~ matern(x)` on 20,000 rows could give 0.0 for a curve that followed a wave. The matrix now
@@ -104,6 +116,10 @@
   draw from their own likelihood, with `method == "hmc"`. With few rows the approximation put the spread too
   low, because its center ignores what the mean took from the residuals. A fit whose outcomes are
   separated by a covariate keeps the approximation, and so does a joint expectile fit.
+- **`sample()` draws from the exact posterior of a marginal-slope model of a yes/no response.** The
+  draws came from a normal approximation, cut at the constraints of a warp or of a link deviation.
+  They now come from the model's own likelihood, with `method == "hmc"`. Without such constraints
+  they carry the uncertainty of the score's estimated law, as before.
 - **`sample()` draws from the exact posterior of the latent survival models.** With
   `survival_likelihood="latent"` or `"latent-binary"` the draws came from a normal approximation. They
   now come from the model's own likelihood, with `method == "hmc"`. A fit whose events are separated by

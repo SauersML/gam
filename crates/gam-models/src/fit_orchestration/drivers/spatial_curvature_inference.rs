@@ -668,15 +668,12 @@ mod curvature_profile_score_tests {
         assert!(error.contains("non-stationary"), "{error}");
     }
 
-    /// gam#3453: this layer used to re-test κ̂ against its own bar
-    /// `|V_p'| ≤ max(rt, √ε)·(1 + |V_p|)`, which is in raw gradient units and
-    /// scales with the ADDITIVE level of the criterion — so it refused κ̂ values
-    /// the outer κ solve had already certified, and its verdict changed when a
-    /// constant was added to `V_p`. Every check is now a predicted DECREASE in
-    /// the criterion judged against the criterion's own resolution, which no
-    /// additive constant moves. The reproducer's point is pinned at three levels
-    /// spanning seven orders, together with the two shapes that must still be
-    /// refused at every level.
+    /// gam#3453: every check of κ̂ is a predicted decrease in the criterion, judged
+    /// against the criterion's own resolution. A bar in raw gradient units that scales
+    /// with the additive level of `V_p` refuses values the outer κ solve certified, and
+    /// changes its verdict when a constant is added. The reproducer's point is pinned at
+    /// three levels spanning seven orders, together with the two shapes that must still
+    /// be refused at every level.
     #[test]
     fn an_outer_certified_kappa_hat_is_accepted_at_the_decrement_resolution_3453() {
         let kappa_hat = -1.1759;

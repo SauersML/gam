@@ -71,10 +71,6 @@ pub fn select_centers_by_strategy(
         CenterStrategy::FarthestPoint { num_centers } => {
             select_thin_plate_knots(data, *num_centers)
         }
-        CenterStrategy::KMeans {
-            num_centers,
-            max_iter,
-        } => select_kmeans_centers(data, *num_centers, *max_iter),
         CenterStrategy::UniformGrid { points_per_dim } => {
             select_uniform_grid_centers(data, *points_per_dim)
         }
@@ -96,32 +92,11 @@ pub(crate) fn build_bspline_basis_1d_realizing(
     spec: &BSplineBasisSpec,
     realize_penalties: bool,
 ) -> Result<BasisBuildResult, BasisError> {
-    // A natural cubic regression spline is parameterized by its values at the
-    // knots and carries its own metadata.
-    if let BSplineKnotSpec::NaturalCubicRegression { knots } = &spec.knotspec {
-        return build_cubic_regression_basis_1d(data, spec, knots, realize_penalties);
-    }
-    if let OneDimensionalBoundary::Cyclic { start, end } = spec.boundary
-        && end <= start
-    {
-        return Err(BasisError::InvalidRange(start, end));
-    }
-
-    let degree = spec.degree;
-    let periodic = periodic_bspline_geometry(spec)?;
-    let knots = match periodic {
-        Some((start, period, num_basis)) => {
-            cyclic_uniform_knot_vector(start, start + period, degree, num_basis)
-        }
-        None => bspline_knot_vector(data, spec)?,
-    };
-    let rows: Arc<dyn BandedRows> = match periodic {
-        Some((start, period, num_basis)) => Arc::new(PeriodicBsplineRows::new(
-            start, period, degree, num_basis, 0,
-        )?),
-        None => Arc::new(BsplineRows::new(knots.view(), degree, 0)?.into_owned()),
-    };
-    let raw = BandedRowsDesign::new(data, rows);
+    let functions = CurveFunctions::place(data, spec)?;
+    let degree = functions.degree();
+    let (knots, natural) = functions.splines()?;
+    let rows = functions.rows(&knots, 0)?;
+    let raw = BandedRowsDesign::new(data, rows).in_chart(natural.as_ref())?;
 
     // The endpoint conditions `C·β = c` leave `β = β_p + Z·γ`: `Z` starts the
     // chart of the free coefficients and `B·β_p` is a fixed offset (#2297). A
@@ -155,14 +130,9 @@ pub(crate) fn build_bspline_basis_1d_realizing(
     };
 
     let filtered = if realize_penalties {
-        let (order, double_penalty) = (spec.penalty_order, spec.double_penalty);
-        match periodic {
-            Some((_, period, num_basis)) => {
-                CurvePenalties::cyclic(degree, order, period, num_basis, double_penalty)?
-            }
-            None => CurvePenalties::open(&knots, degree, order, double_penalty, None)?,
-        }
-        .in_chart(transform.as_ref())?
+        functions
+            .penalties(spec.penalty_order, spec.double_penalty)?
+            .in_chart(transform.as_ref())?
     } else {
         filter_penalty_candidates(Vec::new())?
     };
@@ -171,149 +141,10 @@ pub(crate) fn build_bspline_basis_1d_realizing(
         affine_offset,
         active_penalties: filtered.active,
         dropped_penalties: filtered.dropped,
-        metadata: BasisMetadata::BSpline1D {
-            knots,
+        metadata: BasisMetadata::Curve {
+            functions,
             identifiability_transform: transform,
-            periodic,
-            degree: Some(degree),
             anchor_offset_coeffs,
-        },
-    })
-}
-
-/// `(start, period, number of functions)` of a smooth on a circle, `None` on an
-/// interval.
-fn periodic_bspline_geometry(
-    spec: &BSplineBasisSpec,
-) -> Result<Option<(f64, f64, usize)>, BasisError> {
-    let boundary = spec.boundary.period().map(|(start, end, _)| (start, end));
-    let (start, end, num_basis) = match (&spec.knotspec, boundary) {
-        (
-            BSplineKnotSpec::PeriodicUniform {
-                data_range,
-                num_basis,
-                ..
-            },
-            boundary,
-        ) => {
-            if let Some((start, end)) = boundary {
-                let tol = 1e-12 * (end - start).abs().max(1.0);
-                if (data_range.0 - start).abs() > tol || (data_range.1 - end).abs() > tol {
-                    crate::bail_invalid_basis!(
-                        "periodic B-spline knot range ({}, {}) conflicts with cyclic boundary ({start}, {end})",
-                        data_range.0,
-                        data_range.1
-                    );
-                }
-            }
-            (data_range.0, data_range.1, *num_basis)
-        }
-        (_, None) => return Ok(None),
-        (
-            BSplineKnotSpec::Generate {
-                num_internal_knots, ..
-            }
-            | BSplineKnotSpec::Automatic {
-                num_internal_knots, ..
-            },
-            Some((start, end)),
-        ) => (start, end, num_internal_knots + spec.degree + 1),
-        (BSplineKnotSpec::Provided(knots), Some((start, end))) => {
-            (start, end, knots.len().saturating_sub(spec.degree + 1))
-        }
-        (BSplineKnotSpec::NaturalCubicRegression { knots }, Some((start, end))) => {
-            (start, end, knots.len())
-        }
-    };
-    if spec.degree < 1 {
-        crate::bail_invalid_basis!(
-            "cyclic P-splines require degree >= 1, got degree={}",
-            spec.degree
-        );
-    }
-    if !spec.boundary_conditions.is_free() {
-        crate::bail_invalid_basis!(
-            "periodic B-splines cannot also declare endpoint boundary conditions"
-        );
-    }
-    Ok(Some((start, end - start, num_basis)))
-}
-
-/// The full knot vector a spec realizes on `data`.
-fn bspline_knot_vector(
-    data: ArrayView1<'_, f64>,
-    spec: &BSplineBasisSpec,
-) -> Result<Array1<f64>, BasisError> {
-    match &spec.knotspec {
-        BSplineKnotSpec::Generate {
-            data_range,
-            num_internal_knots,
-        } => internal::generate_full_knot_vector(*data_range, *num_internal_knots, spec.degree),
-        BSplineKnotSpec::Automatic {
-            num_internal_knots,
-            placement,
-            ..
-        } => automatic_knot_vector(data, *num_internal_knots, *placement, spec.degree),
-        BSplineKnotSpec::Provided(knots) | BSplineKnotSpec::NaturalCubicRegression { knots } => {
-            Ok(knots.clone())
-        }
-        BSplineKnotSpec::PeriodicUniform {
-            data_range,
-            num_basis,
-            ..
-        } => Ok(cyclic_uniform_knot_vector(
-            data_range.0,
-            data_range.1,
-            spec.degree,
-            *num_basis,
-        )),
-    }
-}
-
-/// A natural cubic regression spline (`bs="cr"`, #1074).
-///
-/// It is a cubic B-spline smooth in the chart of [`natural_cubic_chart`]: its coefficients are its
-/// values at the knots, and the stored `identifiability_transform` maps from those. `bs="cs"`
-/// differs by `spec.double_penalty` alone.
-pub(crate) fn build_cubic_regression_basis_1d(
-    data: ArrayView1<'_, f64>,
-    spec: &BSplineBasisSpec,
-    knots: &Array1<f64>,
-    realize_penalties: bool,
-) -> Result<BasisBuildResult, BasisError> {
-    if matches!(
-        spec.identifiability,
-        BSplineIdentifiability::RemoveLinearTrend
-    ) {
-        crate::bail_invalid_basis!(
-            "natural cubic regression spline (bs=\"cr\"/\"cs\") does not support \
-             RemoveLinearTrend identifiability; use the default sum-to-zero centering"
-        );
-    }
-    if !spec.boundary_conditions.is_free() {
-        crate::bail_invalid_basis!(
-            "natural cubic regression splines do not support additional endpoint boundary conditions; their natural second-derivative conditions are structural"
-        );
-    }
-
-    let (spline_knots, chart) = natural_cubic_chart(knots)?;
-    let rows = Arc::new(BsplineRows::new(spline_knots.view(), 3, 0)?.into_owned());
-    let values = BandedRowsDesign::new(data, rows).in_chart(Some(&chart))?;
-    let transform =
-        bspline_identifiability_transform(&values, &spline_knots, 3, &spec.identifiability)?;
-    let filtered = if realize_penalties {
-        CurvePenalties::natural_cubic(knots, spec.double_penalty)?.in_chart(transform.as_ref())?
-    } else {
-        filter_penalty_candidates(Vec::new())?
-    };
-    Ok(BasisBuildResult {
-        design: values.in_chart(transform.as_ref())?.into_design_matrix(),
-        affine_offset: None,
-        active_penalties: filtered.active,
-        dropped_penalties: filtered.dropped,
-        metadata: BasisMetadata::CubicRegression1D {
-            knots: knots.clone(),
-            identifiability_transform: transform,
         },
     })
 }
@@ -420,41 +251,27 @@ fn bspline_identifiability_transform(
     degree: usize,
     identifiability: &BSplineIdentifiability,
 ) -> Result<Option<Array2<f64>>, BasisError> {
-    let n = basis.nrows();
-    let or_ones = |weights: &Option<Array1<f64>>| match weights {
-        Some(weights) if weights.len() != n => Err(BasisError::WeightsDimensionMismatch {
-            expected: n,
-            found: weights.len(),
-        }),
-        Some(weights) => Ok(weights.clone()),
-        None => Ok(Array1::ones(n)),
-    };
     Ok(match identifiability {
         BSplineIdentifiability::None => None,
-        BSplineIdentifiability::WeightedSumToZero { weights } => Some(sum_to_zero_transform(
-            &basis.apply_transpose(&or_ones(weights)?),
-        )?),
+        BSplineIdentifiability::WeightedSumToZero { weights } => {
+            let n = basis.nrows();
+            let sums = match weights {
+                Some(weights) if weights.len() != n => {
+                    return Err(BasisError::WeightsDimensionMismatch {
+                        expected: n,
+                        found: weights.len(),
+                    });
+                }
+                Some(weights) => basis.apply_transpose(weights),
+                None => basis.apply_transpose(&Array1::ones(n)),
+            };
+            Some(sum_to_zero_transform(&sums)?)
+        }
         BSplineIdentifiability::RemoveLinearTrend => Some(compute_geometric_constraint_transform(
             knots,
             degree,
             basis.chart(),
         )?),
-        BSplineIdentifiability::OrthogonalToDesignColumns { columns, weights } => {
-            if columns.nrows() != n {
-                return Err(BasisError::ConstraintMatrixRowMismatch {
-                    basisrows: n,
-                    constraintrows: columns.nrows(),
-                });
-            }
-            if columns.ncols() == 0 {
-                return Ok(Some(Array2::eye(basis.ncols())));
-            }
-            let weighted = columns * &or_ones(weights)?.insert_axis(Axis(1));
-            Some(orthogonality_transform_from_cross_and_gram(
-                &basis.cross(weighted.view()),
-                &basis.gram(None),
-            )?)
-        }
         BSplineIdentifiability::FrozenTransform { transform } => Some(transform.clone()),
     })
 }
@@ -928,28 +745,6 @@ pub fn bspline_function_gram(
     Ok(fast_ata(&bspline_mass_factor(knots.view(), degree)?))
 }
 
-/// Exact L² Gram of the natural cubic regression basis indexed by `knots`.
-pub(crate) fn cubic_regression_function_gram(
-    knots: &Array1<f64>,
-) -> Result<Array2<f64>, BasisError> {
-    let (spline_knots, chart) = natural_cubic_chart(knots)?;
-    let gram = bspline_function_gram(&spline_knots, 3)?;
-    Ok(fast_atb(&chart, &fast_ab(&gram, &chart)))
-}
-
-/// Exact L² Gram of a periodic cardinal B-spline basis over one full period.
-pub(crate) fn periodic_bspline_function_gram(
-    start: f64,
-    end: f64,
-    degree: usize,
-    num_basis: usize,
-) -> Result<Array2<f64>, BasisError> {
-    if !(start.is_finite() && end.is_finite() && end > start) {
-        return Err(BasisError::InvalidRange(start, end));
-    }
-    Ok(fast_ata(&cyclic_mass_factor(degree, num_basis, end - start)?))
-}
-
 /// The free functions of a penalty as columns of coefficients that are orthonormal in the positive
 /// definite `metric`. They solve `S v = μ H v` for `μ = 0`. The eigenvalues `μ` don't change with
 /// the scale of the coefficients, as those of `S` alone do.
@@ -1406,52 +1201,6 @@ fn curvature_and_null_ridges(
     Ok(sum(PenaltySource::is_curvature)?.zip(sum(is_null_ridge)?))
 }
 
-/// The clamped knot vector a [`BSplineKnotSpec::Automatic`] spec realizes on
-/// `data`: the one place each [`BSplineKnotPlacement`] becomes knots.
-pub(crate) fn automatic_knot_vector(
-    data: ArrayView1<'_, f64>,
-    num_internal_knots: usize,
-    placement: BSplineKnotPlacement,
-    degree: usize,
-) -> Result<Array1<f64>, BasisError> {
-    match placement {
-        BSplineKnotPlacement::Uniform => internal::generate_full_knot_vector(
-            finite_data_range(data)?,
-            num_internal_knots,
-            degree,
-        ),
-        BSplineKnotPlacement::Quantile => {
-            internal::generate_full_knot_vector_quantile(data, num_internal_knots, degree)
-        }
-        BSplineKnotPlacement::Fullest => internal::generate_full_knot_vector_fullest(
-            data,
-            finite_data_range(data)?,
-            num_internal_knots,
-            degree,
-        ),
-    }
-}
-
-pub(crate) fn finite_data_range(data: ArrayView1<'_, f64>) -> Result<(f64, f64), BasisError> {
-    if data.is_empty() {
-        crate::bail_invalid_basis!("cannot infer knot range from empty data");
-    }
-    if data.iter().any(|v| !v.is_finite()) {
-        crate::bail_invalid_basis!("automatic knot placement requires finite data values");
-    }
-    let mut minv = f64::INFINITY;
-    let mut maxv = f64::NEG_INFINITY;
-    for &x in data {
-        if x < minv {
-            minv = x;
-        }
-        if x > maxv {
-            maxv = x;
-        }
-    }
-    Ok((minv, maxv))
-}
-
 pub fn expand_periodic_centers(
     centers: &Array2<f64>,
     periodic: Option<&[Option<f64>]>,
@@ -1849,7 +1598,7 @@ mod anchor_offset_tests {
     use super::*;
 
     fn cubic_knots() -> Array1<f64> {
-        internal::generate_full_knot_vector((0.0, 1.0), 5, 3).expect("cubic knot vector")
+        generate_full_knot_vector((0.0, 1.0), 5, 3).expect("cubic knot vector")
     }
 
     /// The minimum-norm particular solution reproduces the endpoint pin exactly:

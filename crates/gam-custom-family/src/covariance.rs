@@ -29,6 +29,7 @@ pub(crate) fn joint_penalty_gradient(
         );
     }
     if let Some(bundle) = joint_full_width {
+        let bundle = bundle.at(beta.view());
         bundle.add_curvature_into(beta.view(), &mut out);
         bundle.add_pull_into(&mut out);
     }
@@ -412,13 +413,14 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
     let mode = flatten_state_betas(states, specs);
     let p = mode.len();
     let certified = inner.certified_curvature()?;
+    let joint = options.joint_penalties.as_deref().map(|bundle| bundle.at(mode.view()));
     // Not `precision − H`: that carries `ε·‖H‖`, which can hide the null space of `S_λ`.
     let mut penalty = Array2::<f64>::zeros((p, p));
     add_joint_penalty_to_matrix(
         &mut penalty,
         &ranges,
         inner.penalties.s_lambdas(),
-        options.joint_penalties.as_deref(),
+        joint.as_deref(),
     );
     symmetrize_in_place(&mut penalty);
     let mut gram = certified.likelihood.clone();

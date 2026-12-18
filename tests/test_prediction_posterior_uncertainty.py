@@ -1,32 +1,18 @@
-"""Prediction uncertainty is the posterior of η and of μ = g⁻¹(η), for every
-family (pyGAM audit robustness F5 / inference G3).
+"""The errors and the bands of a prediction are those of the posterior.
 
-``Model.predict(interval=...)`` reports
-
-* ``linear_predictor_standard_error`` — the posterior SD of η,
-  ``√diag(G V Gᵀ)`` under the covariance the band names;
-* ``posterior_mean_standard_error`` — the posterior SD of μ, from the same
-  Gaussian η integral as the ``posterior_mean`` point (the delta method
-  ``|dμ/dη|·SE(η)`` collapses to zero wherever the inverse link saturates,
-  while the posterior of μ stays wide);
-* ``posterior_mean_lower`` / ``posterior_mean_upper`` — the inverse link of the
-  η credible quantiles.
-
-All of them stand on the centre of the posterior, not on its mode η̂.
-
-``Model.sample`` draws carry the smoothing-parameter uncertainty for every
-family (non-Gaussian draws used to be conditional on ρ̂), and its μ draws are
-the inverse link of its η draws.
+The error of the linear predictor is ``sqrt(diag(G V G'))`` under the covariance that the table
+names. The error of the mean is that of the inverse link over the same posterior and not the slope
+of the link times the other error, which vanishes where a probability is close to 0 or 1. A band is
+the inverse link of the quantiles of the predictor around the centre of its posterior. Draws carry
+the uncertainty of the strengths too.
 """
 
 from __future__ import annotations
 
-import importlib
 from typing import Any
 
-pytest: Any = importlib.import_module("pytest")
-np = pytest.importorskip("numpy")
-pytest.importorskip("gamfit._rust")
+import numpy as np
+import pytest
 
 import gamfit
 

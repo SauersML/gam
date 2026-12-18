@@ -425,8 +425,12 @@ pub(crate) fn labeled_options_for_rho<'a>(
         joint_log_lambdas,
         total_compiled,
     )?;
-    if let Some(held) = options.joint_penalties.as_deref().and_then(|bundle| bundle.held()) {
+    let given = options.joint_penalties.as_deref();
+    if let Some(held) = given.and_then(|given| given.held()) {
         bundle = bundle.holding(held.clone())?;
+    }
+    if let Some(volume) = given.and_then(|given| given.volume()) {
+        bundle = bundle.beside(volume.clone())?;
     }
     let mut owned = options.clone();
     owned.joint_penalties = Some(std::sync::Arc::new(bundle));

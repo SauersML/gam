@@ -22,8 +22,8 @@ use gam::inference::model::{FittedFamily, FittedModel, SAVED_MODEL_KIND};
 use gam::inference::model_extension::ExtendGroupRequest;
 use gam::report::render_html;
 use gam::types::ResponseFamily;
-use gam_predict::model_report::saved_model_report;
-use gam_predict::response_geometry::SAVED_RESPONSE_GEOMETRY_KIND;
+use gam_inference::predict::model_report::saved_model_report;
+use gam_inference::predict::response_geometry::SAVED_RESPONSE_GEOMETRY_KIND;
 use gam_problem::saved_model::{saved_model_header, write_saved_model};
 use ndarray::Array2;
 use numpy::PyArray2;
@@ -177,9 +177,9 @@ impl PyFittedModel {
         &self.model.training_table_kind
     }
 
-    /// See [`gam_predict::model_frame::positional_headers`].
+    /// See [`gam_inference::predict::model_frame::positional_headers`].
     fn positional_headers(&self, width: usize) -> PyResult<Vec<String>> {
-        gam_predict::model_frame::model_positional_headers(&self.model, width)
+        gam_inference::predict::model_frame::model_positional_headers(&self.model, width)
             .map_err(frame_error_to_pyerr)
     }
 
@@ -237,7 +237,7 @@ impl PyFittedModel {
         let Some(name) = self.response_name() else {
             return Err(py_value_error(format!(
                 "{:?} has no single response column to compare predictions with; score a survival \
-                 model with SurvivalPrediction.concordance",
+                 model with SurvivalPrediction.metrics",
                 self.model.payload().formula
             )));
         };

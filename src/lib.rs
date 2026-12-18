@@ -135,7 +135,7 @@ pub use gam_models as families;
 pub use gam_models::fit_request as config_resolve;
 pub use gam_models::report;
 /// Prediction, uncertainty propagation, posterior bands, and conformal calibration.
-pub use gam_predict as predict;
+pub use gam_inference::predict;
 pub use gam_problem::types;
 pub use gam_runtime::{parallel, resource};
 pub use gam_solve::{model_types, psis};

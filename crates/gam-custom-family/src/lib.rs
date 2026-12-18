@@ -43,6 +43,7 @@ pub(crate) use gam_solve::estimate::reml::reml_outer_engine::{
     PenalizedCurvature,
     PenaltyLogdetDerivs,
     PenaltySubspaceTrace,
+    VolumeAtMode,
     active_constraint_tangent_geometry,
     factor_penalized_curvature,
     positive_eigenvalue_threshold,
@@ -129,7 +130,7 @@ pub use covariance::{
 };
 pub use fit::*;
 pub use fit_result::*;
-pub use held_average::{HeldMode, average_of_held_modes};
+pub use held_average::{HeldMode, average_of_held_modes, extent_along};
 pub(crate) use inner_blockwise_fit::*;
 pub use jeffreys_arming::{
     JeffreysArming, arm_on_evidence, fit_custom_family_arming_on_evidence,

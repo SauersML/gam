@@ -56,6 +56,7 @@ use gam_models::fit_orchestration::drivers::BoundedTangent;
 use gam_models::gamlss::{LocationScalePosterior, SavedRows};
 use gam_models::transformation_normal::TransformationNormalPosterior;
 use gam_models::inference::model::FittedEstimator;
+use gam_models::inference::predict_input::build_predict_input_for_model;
 use gam_models::inference::model_payload_builders::RealizedRawPenaltyTopology;
 use gam_models::wiggle::{
     CentredWarp, buildwiggle_block_input_from_orders, split_wiggle_penalty_orders,
@@ -208,8 +209,8 @@ fn saved_event_codes(
 ///   coefficients of a link wiggle inside their constraints.
 /// * Transformation-normal models run it on theirs, inside the cone where the transformation
 ///   rises.
-/// * Bernoulli marginal-slope models draw the Laplace posterior, truncated to the persisted
-///   coefficient cone whenever the fit certified one.
+/// * Bernoulli marginal-slope models run it on theirs, with the law of the score that the fit
+///   used, inside the cone where a warp of the score or a deviation of the link rises.
 pub fn sample_saved_model(
     model: &SavedModel,
     data: ArrayView2<'_, f64>,
@@ -231,16 +232,8 @@ pub fn sample_saved_model(
         | PredictModelClass::DispersionLocationScale => {
             sample_location_scale(model, data, col_map, training_headers, cfg)
         }
-        // This class has no exact sampler and draws from the Laplace
-        // (Gaussian) approximation of the posterior around the fitted
-        // joint mode, using the saved penalised Hessian. This is the
-        // standard "Bayesian credible interval" surface used by mgcv
-        // and similar packages: it drops higher-order posterior shape
-        // but lets every downstream consumer (credible intervals,
-        // posterior predictive, etc.) keep working uniformly across
-        // model classes.
         PredictModelClass::BernoulliMarginalSlope => {
-            sample_approximation(model, cfg, "bernoulli marginal-slope posterior")
+            sample_marginal_slope(model, data, col_map, training_headers, cfg)
         }
         PredictModelClass::TransformationNormal => {
             sample_transformation_normal(model, data, col_map, training_headers, cfg)
@@ -489,6 +482,39 @@ fn sample_transformation_normal(
     let chain = || -> LogDensity<'_> {
         Box::new(|beta, gradient| posterior.log_density(beta, gradient))
     };
+    sample_saved_posterior(&fit, cfg, Some(&chain))
+}
+
+/// Draws of a Bernoulli marginal-slope model from its own likelihood. A fit that armed its
+/// Jeffreys prior stays with the approximation, since the density has no such term.
+fn sample_marginal_slope(
+    model: &SavedModel,
+    data: ArrayView2<'_, f64>,
+    col_map: &HashMap<String, usize>,
+    training_headers: Option<&Vec<String>>,
+    cfg: &SamplingConfig,
+) -> Result<PosteriorSamples, String> {
+    const CONTEXT: &str = "marginal-slope posterior";
+    let fit = fit_result_from_saved_model_for_prediction(model)?;
+    if fit.artifacts.jeffreys_arming_evidence.is_some() {
+        return sample_approximation(model, cfg, CONTEXT);
+    }
+    saved_cone(model, &fit).map_err(|reason| format!("{CONTEXT}: {reason}"))?;
+    let rows = saved_rows(model, data, col_map, training_headers)?;
+    let input = build_predict_input_for_model(
+        model,
+        data,
+        col_map,
+        training_headers,
+        &rows.offset,
+        &rows.offset_noise,
+        model.noise_offset_column.is_some(),
+    )?;
+    let posterior = model
+        .bernoulli_marginal_slope_predictor()?
+        .saved_posterior(&fit, &input, &rows.response, &rows.prior_weights)
+        .map_err(|reason| format!("{CONTEXT}: {reason}"))?;
+    let chain = || -> LogDensity<'_> { Box::new(posterior.log_density()) };
     sample_saved_posterior(&fit, cfg, Some(&chain))
 }
 
@@ -953,11 +979,13 @@ fn sample_bent_posterior<'a>(
             })
         }
     });
+    let penalized_hessian = explicit_fit_hessian_for_whitening(fit, p, CONTEXT)?;
+    let sqrt_scale = sampling_sqrt_covariance_scale(fit, CONTEXT)?;
     let draws = sample_reflective_hmc(
         &GaussianReference {
             center: &center,
-            penalized_hessian: explicit_fit_hessian_for_whitening(fit, p, CONTEXT)?,
-            sqrt_scale: sampling_sqrt_covariance_scale(fit, CONTEXT)? / unit,
+            penalized_hessian,
+            sqrt_scale: sqrt_scale / unit,
         },
         &start,
         constraints.as_ref(),
@@ -979,6 +1007,9 @@ fn sample_bent_posterior<'a>(
     let mut result = draws.into_result(sampler);
     // The correction is a linear map, which would carry draws across a constraint (#3184). It acts
     // where the chains move, because a saved coefficient without a coordinate has no variance.
+    // It starts from the covariance that the likelihood and the penalties give the draws. The
+    // published conditional one can hold more: that of a marginal slope holds the uncertainty of
+    // the score's estimated law (#2484).
     let drawn = bend.filter(|_| law.is_none()).map(|_| result.samples.clone());
     if law.is_none() {
         let back = lift.as_ref().map(left_inverse).transpose()?;
@@ -986,11 +1017,22 @@ fn sample_bent_posterior<'a>(
             Some(back) => back.dot(covariance).dot(&back.t()),
             None => covariance.clone(),
         };
-        recolor_to_smoothing_corrected_covariance(
-            &mut result,
-            fit.beta_covariance().map(active).as_ref(),
-            fit.beta_covariance_corrected().map(active).as_ref(),
-        )?;
+        let corrected = fit.beta_covariance_corrected();
+        if let Some(published) = corrected.or(fit.beta_covariance()) {
+            let spread = penalized_hessian
+                .cholesky(Side::Lower)
+                .map_err(|error| format!("posterior draws: the saved curvature: {error:?}"))?
+                .solve_mat(&(Array2::eye(p) * sqrt_scale.powi(2)));
+            let published = active(published);
+            recolor_to_smoothing_corrected_covariance(
+                &mut result,
+                Some(&spread),
+                Some(&published),
+            )?;
+        }
+        if corrected.is_none() {
+            result.covariance = InferenceCovarianceMode::Conditional;
+        }
     }
     let to_saved = |active: &Array2<f64>| {
         let mut samples = match &lift {
@@ -1626,6 +1668,30 @@ mod tests {
         let payload =
             fit_formula_to_payload(formula.to_string(), &data, &config).expect("a fitted model");
         (SavedModel::from_payload(payload), data)
+    }
+
+    /// The draws take on a variance that was added to the published covariance, as that of a
+    /// marginal slope's estimated score law is (#2484). Three times the covariance on top of it
+    /// doubles the spread.
+    #[test]
+    fn draws_carry_a_variance_added_to_the_published_covariance() {
+        let rows: Vec<[f64; 2]> = (0..40)
+            .map(|i| {
+                let x = f64::from(i) / 20.0 - 1.0;
+                [x, x + 0.3 * (7.0 * f64::from(i)).sin()]
+            })
+            .collect();
+        let (model, data) = location_scale_model("y ~ x", &rows);
+        let mut payload = model.payload().clone();
+        let fit = payload.fit_result.as_mut().expect("a fitted state");
+        let published = fit.beta_covariance_corrected().or(fit.beta_covariance());
+        let added = published.expect("a covariance") * 3.0;
+        fit.add_coefficient_covariance_correction(&added).expect("a covariance");
+        let [plain, widened] = [model, SavedModel::from_payload(payload)]
+            .map(|model| draws_of(&model, &data, 500).posterior_std);
+        for (plain, widened) in plain.iter().zip(&widened) {
+            approx::assert_relative_eq!(*widened, 2.0 * plain, max_relative = 1e-8);
+        }
     }
 
     /// Thirty lives, some of them censored. The cone holds the time coefficients alone, so along

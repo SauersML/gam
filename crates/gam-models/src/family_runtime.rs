@@ -405,8 +405,7 @@ mod log_link_public_jet_tests {
             for link in [StandardLink::Inverse, StandardLink::InverseSquared] {
                 let strategy = standard_strategy(response.clone(), link);
                 let expected =
-                    reciprocal_link_posterior_meanvariance(link.as_link_function(), eta, se)
-                        .unwrap();
+                    reciprocal_link_posterior_meanvariance(link, eta, se).unwrap();
                 assert_eq!(
                     strategy.posterior_meanvariance(&quadctx, eta, se).unwrap(),
                     expected

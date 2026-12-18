@@ -177,6 +177,21 @@ mod spatial_psi_bound_coordinate_tests {
         spatial_term_psi_bounds(data.view(), &spec, 0).expect("finite spatial ψ bounds")
     }
 
+    #[test]
+    fn a_contrast_without_a_representable_weight_is_refused() {
+        let mut spec = TermCollectionSpec {
+            linear_terms: Vec::new(),
+            random_effect_terms: Vec::new(),
+            smooth_terms: Vec::new(),
+            level: Default::default(),
+        };
+        for eta in [vec![400.0, -400.0], vec![-400.0, 400.0]] {
+            let err = set_spatial_aniso_log_scales(&mut spec, 0, eta)
+                .expect_err("exp(2ψ) is outside the doubles");
+            assert!(err.to_string().contains("no representable metric weight"), "{err}");
+        }
+    }
+
     fn assert_close(left: f64, right: f64) {
         assert!(
             (left - right).abs() <= 1e-12,

@@ -112,9 +112,10 @@ pub enum BlockQuadratureRefusal {
         upper_z: f64,
         cell_error: f64,
     },
-    /// The one-axis composite rule is unresolved, but every cell's error share is inside its own
-    /// rounding band: the spread that the arithmetic of the node masses and the target's excess can
-    /// leave. The estimate is then noise, and bisecting would chase it without end (#784).
+    /// The one-axis composite rule misses what its caller resolves, but every cell's error share
+    /// is inside its own rounding band: the spread that the arithmetic of the node masses and the
+    /// target's excess can leave. The estimate is then noise, and bisecting would chase it without
+    /// end (#784).
     /// `rounding_floor` is the sum of the cells' bands.
     CompositeRoundingFloor { cells: usize, rounding_floor: f64 },
     /// Any other failure: non-positive curvature, infeasible nodes, non-finite output, a malformed

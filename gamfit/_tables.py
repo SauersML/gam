@@ -107,9 +107,7 @@ def _column_payload(name: str, values: Any) -> Any:
     Returns an ``int64`` or ``uint64`` ndarray for whole numbers, so that a large
     ID keeps its digits, a ``float64`` one for other numbers and booleans, a
     ``(codes, levels)`` tuple for a pandas categorical, or a list or object array
-    of raw values for everything else. Reads declared dtypes only; a declared dtype that is neither numbers nor cells (datetime, timedelta,
-    complex) is refused for the whole column, as the Arrow reader refuses an
-    unsupported Arrow type, because its values would cast to meaningless floats.
+    of raw values for everything else. Reads declared dtypes only.
     """
     import numpy as np
 
@@ -142,9 +140,12 @@ def _column_payload(name: str, values: Any) -> Any:
 
 
 def _reject_unsupported_dtype(name: str, dtype: Any) -> None:
+    """Refuse a column that is declared as neither numbers nor cells (datetime, timedelta,
+    complex), as the Arrow reader refuses an unsupported Arrow type: its values would cast to
+    meaningless floats."""
     if dtype.kind not in _NUMERIC_DTYPE_KINDS + _CELL_DTYPE_KINDS:
         raise DataError(
-            f"column '{name}' has the dtype {dtype}, which a formula cannot read; convert it to "
+            f"column '{name}' has the dtype {dtype}, which is neither numbers nor text; convert it to "
             "numbers (a date to days since a start date) or strings, or drop it from the data"
         )
 
