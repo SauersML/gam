@@ -3,7 +3,7 @@
 //! evaluation of them. A family supplies its rows; [`joint_hessian_hooks`] writes
 //! the rest of the exact-Newton interface.
 
-use super::channel_rows::Channels;
+use super::channel_rows::{Channels, RowLoss};
 use super::*;
 use gam_problem::HyperOperator;
 use std::sync::OnceLock;
@@ -89,6 +89,9 @@ pub(crate) trait PointDerivatives: Send + Sync {
         basis: ArrayView2<'_, f64>,
     ) -> Result<Array2<f64>, String>;
 
+    /// `D_a M` for every coefficient `a`, with that `M`.
+    fn along_each(&self, fixed: &[&Array1<f64>]) -> Result<Vec<Array2<f64>>, String>;
+
     /// `⟨D_a D_u H, W_b⟩` for every coefficient `a` and each `W_b` of `weights`, one matrix for
     /// every `u` of `directions`.
     fn along_each_against(
@@ -99,12 +102,12 @@ pub(crate) trait PointDerivatives: Send + Sync {
 }
 
 /// The rows of a loss and the channels that they read the coefficients through.
-pub(crate) struct PointRows<const K: usize, R: ChannelRow<K>> {
+pub(crate) struct PointRows<const K: usize, R: RowLoss<K>> {
     pub(crate) channels: Channels,
     pub(crate) rows: Vec<R>,
 }
 
-impl<const K: usize, R: ChannelRow<K> + Send + Sync> PointDerivatives for PointRows<K, R> {
+impl<const K: usize, R: RowLoss<K> + Send + Sync> PointDerivatives for PointRows<K, R> {
     fn gradient(&self) -> Result<Array1<f64>, String> {
         self.channels.gradient::<K, R>(&self.rows)
     }
@@ -137,6 +140,15 @@ impl<const K: usize, R: ChannelRow<K> + Send + Sync> PointDerivatives for PointR
         basis: ArrayView2<'_, f64>,
     ) -> Result<Array2<f64>, String> {
         self.channels.along_each_within::<K, R>(fixed, basis, &self.rows)
+    }
+
+    fn along_each(&self, fixed: &[&Array1<f64>]) -> Result<Vec<Array2<f64>>, String> {
+        let p = self.channels.coefficient_count();
+        let axes = self.along_each_within(fixed, Array2::eye(p).view())?;
+        let axis = |row: ArrayView1<'_, f64>| {
+            row.to_owned().into_shape_with_order((p, p)).expect("p² entries to a row")
+        };
+        Ok(axes.outer_iter().map(axis).collect())
     }
 
     fn along_each_against(
@@ -339,7 +351,7 @@ impl<const K: usize, F: ChannelRowFamily<K>> ExactNewtonJointHessianWorkspace
         let (channels, rows) = &self.value;
         Ok(Some(gam_linalg::roundoff::GradientAccumulation {
             accumulation_depth: rows.len(),
-            absolute_sums: channels.score_term_sums::<K, F::Row>(rows),
+            absolute_sums: channels.score_term_sums::<K, F::Row>(rows)?,
         }))
     }
 
@@ -618,13 +630,7 @@ macro_rules! jeffreys_information_forms {
                 u: &Array1<f64>,
                 v: &Array1<f64>,
             ) -> Result<Option<Vec<Array2<f64>>>, String> {
-                let p = u.len();
-                let rows = self.jeffreys_information(block_states, specs, 3)?;
-                let rows = rows.along_each_within(&[u, v], Array2::eye(p).view())?;
-                let axis = |row: ndarray::ArrayView1<'_, f64>| {
-                    row.to_owned().into_shape_with_order((p, p)).expect("p² entries to a row")
-                };
-                Ok(Some(rows.outer_iter().map(axis).collect()))
+                self.jeffreys_information(block_states, specs, 3)?.along_each(&[u, v]).map(Some)
             }
 
             fn third_directional_rotated_all_axes(

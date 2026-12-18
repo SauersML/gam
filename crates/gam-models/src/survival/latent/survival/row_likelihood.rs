@@ -3,8 +3,8 @@
 //! [`LatentLift::log_likelihood`] is the row's only expression. It reads the row's primaries
 //! `x = (q_entry, q_exit, q̇_exit, q_right, μ, ln σ)` and the log scale `ln m` of its unloaded
 //! background. [`LatentRowPoint::along`] differentiates it along up to three seeds and returns that
-//! derivative with its gradient and its information over the primaries, so one function gives a
-//! pass everything from the likelihood to its fifth derivative.
+//! derivative with its gradient and its Hessian over the primaries, so one function gives
+//! everything from the likelihood to its fifth derivative.
 
 use super::*;
 
@@ -38,12 +38,6 @@ pub(super) enum LatentSeed {
     Background,
 }
 
-impl LatentSeed {
-    pub(super) fn primary(index: usize) -> Self {
-        Self::Primaries(primary_axis(index))
-    }
-}
-
 pub(super) fn primary_axis(index: usize) -> [f64; PRIMARIES] {
     std::array::from_fn(|a| if a == index { 1.0 } else { 0.0 })
 }
@@ -73,7 +67,6 @@ impl LatentOutcome {
 /// One latent row at one point of its primaries.
 #[derive(Clone, Copy)]
 pub(super) struct LatentRowPoint<'a> {
-    pub(super) row_idx: usize,
     pub(super) kernels: RowKernels<'a>,
     pub(super) row: LatentSurvivalRow,
     pub(super) point: LatentSurvivalPrimaryPoint,
@@ -83,26 +76,18 @@ pub(super) struct LatentRowPoint<'a> {
 }
 
 impl LatentRowPoint<'_> {
-    /// `(∂ℓ, ∇∂ℓ, −∇²∂ℓ)` over the primaries, where `∂` differentiates the row's log-likelihood `ℓ`
-    /// along each of `seeds`, at most three.
-    pub(super) fn along(&self, seeds: &[LatentSeed]) -> RowResult<LatentChannels> {
-        let (value, gradient, hessian) = match seeds.len() {
+    /// `∂ℓ` with its gradient and its Hessian over the primaries, where `∂` differentiates the row's
+    /// log-likelihood `ℓ` along each of `seeds`, at most three.
+    pub(super) fn along(&self, seeds: &[LatentSeed]) -> RowResult<Order2<PRIMARIES>> {
+        match seeds.len() {
             0 => self.lifted::<1, 4>(seeds, 2),
             1 => self.lifted::<2, 8>(seeds, 3),
             2 => self.lifted::<4, 16>(seeds, 4),
-            _ => self.lifted::<8, 32>(seeds, 5),
-        }?
-        .into_channels();
-        Ok((
-            value,
-            Array1::from_iter(gradient),
-            Array2::from_shape_fn((PRIMARIES, PRIMARIES), |(a, b)| -hessian[a][b]),
-        ))
-    }
-
-    /// `−∇²∂ℓ` of [`Self::along`].
-    pub(super) fn information_along(&self, seeds: &[LatentSeed]) -> RowResult<Array2<f64>> {
-        self.along(seeds).map(|(_, _, information)| information)
+            3 => self.lifted::<8, 32>(seeds, 5),
+            count => Err(LatentSurvivalError::BlockMismatch {
+                reason: format!("a latent row has no derivative along {count} seeds and two primaries"),
+            }),
+        }
     }
 
     /// `ℓ`, equal in every bit to the value [`Self::along`] returns without a seed (#2714). It asks

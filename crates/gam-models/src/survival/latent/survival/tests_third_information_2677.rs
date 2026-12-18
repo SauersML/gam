@@ -123,18 +123,18 @@ fn stress_survival_family(n: usize) -> LatentSurvivalFamily {
                 0.0
             }
         })),
-        x_time_entry: Array2::from_shape_fn((n, 4), |(i, j)| {
+        x_time_entry: Arc::new(Array2::from_shape_fn((n, 4), |(i, j)| {
             0.2 + 0.03 * ((i + 2 * j) % 9) as f64 - if j == 1 { 0.12 } else { 0.0 }
-        }),
-        x_time_exit: Array2::from_shape_fn((n, 4), |(i, j)| {
+        })),
+        x_time_exit: Arc::new(Array2::from_shape_fn((n, 4), |(i, j)| {
             0.35 + 0.025 * ((2 * i + j) % 10) as f64 - if j == 2 { 0.08 } else { 0.0 }
-        }),
-        x_time_derivative_exit: Array2::from_shape_fn((n, 4), |(i, j)| {
+        })),
+        x_time_derivative_exit: Arc::new(Array2::from_shape_fn((n, 4), |(i, j)| {
             0.45 + 0.015 * ((i + 3 * j) % 8) as f64
-        }),
-        x_time_right: Array2::from_shape_fn((n, 4), |(i, j)| {
+        })),
+        x_time_right: Arc::new(Array2::from_shape_fn((n, 4), |(i, j)| {
             0.35 + 0.025 * ((2 * i + j) % 10) as f64 - if j == 2 { 0.08 } else { 0.0 }
-        }),
+        })),
         time_offset_right: Array1::zeros(n),
         unloaded_mass_right: Array1::zeros(n),
         x_mean: DesignMatrix::Dense(DenseDesignMatrix::from(Array2::from_shape_fn((n, 3), |(i, j)| {
@@ -190,11 +190,8 @@ fn latent_survival_third_information_derivative_matches_difference_of_second_267
     let direction_v = array![-0.07, 0.12, 0.15, -0.09, 0.06, -0.11, 0.08, 0.05];
     let states = survival_states(&family, &beta);
     let exact = family
-        .exact_newton_joint_hessian_third_directional_derivative_all_axes_dense(
-            &states,
-            &direction_u,
-            &direction_v,
-        )
+        .negative_log_likelihood(&states)
+        .and_then(|loss| loss.along_each(&[&direction_u, &direction_v]))
         .expect("latent survival third directional derivative");
     assert_eq!(exact.len(), beta.len());
     for (axis, exact_axis) in exact.iter().enumerate() {
@@ -203,11 +200,8 @@ fn latent_survival_third_information_derivative_matches_difference_of_second_267
                 let mut moved = beta.clone();
                 moved[axis] += t;
                 family
-                    .exact_newton_joint_hessian_second_directional_derivative_dense(
-                        &survival_states(&family, &moved),
-                        &direction_u,
-                        &direction_v,
-                    )
+                    .negative_log_likelihood(&survival_states(&family, &moved))
+                    .and_then(|loss| loss.hessian_along_both(&direction_u, &direction_v))
                     .expect("latent survival second directional derivative at a moved beta")
             },
             DIFFERENCE_STEP,
@@ -229,8 +223,8 @@ fn binary_family() -> LatentBinaryFamily {
         hazard_loading: HazardLoading::LoadedVsUnloaded,
         unloaded_mass_entry: array![0.02, 0.03, 0.025],
         unloaded_mass_exit: array![0.05, 0.08, 0.06],
-        x_time_entry: array![[1.0, -0.2], [0.4, 0.7], [0.6, 0.3]],
-        x_time_exit: array![[1.3, 0.1], [0.9, 1.0], [1.1, 0.5]],
+        x_time_entry: Arc::new(array![[1.0, -0.2], [0.4, 0.7], [0.6, 0.3]]),
+        x_time_exit: Arc::new(array![[1.3, 0.1], [0.9, 1.0], [1.1, 0.5]]),
         x_mean: DesignMatrix::Dense(DenseDesignMatrix::from(array![[1.0, -0.3], [0.2, 0.9], [0.5, 0.4]])),
         time_derivative_guard_rows: None,
         kernels: Arc::new(KernelStore::new(64)),
@@ -273,11 +267,8 @@ fn latent_binary_third_information_derivative_matches_difference_of_second_2677(
     let direction_v = array![-0.07, 0.12, 0.15, -0.09];
     let states = binary_states(&family, &beta);
     let exact = family
-        .exact_newton_joint_hessian_third_directional_derivative_all_axes_dense(
-            &states,
-            &direction_u,
-            &direction_v,
-        )
+        .negative_log_likelihood(&states)
+        .and_then(|loss| loss.along_each(&[&direction_u, &direction_v]))
         .expect("latent binary third directional derivative");
     assert_eq!(exact.len(), beta.len());
     for (axis, exact_axis) in exact.iter().enumerate() {
@@ -286,11 +277,8 @@ fn latent_binary_third_information_derivative_matches_difference_of_second_2677(
                 let mut moved = beta.clone();
                 moved[axis] += t;
                 family
-                    .exact_newton_joint_hessian_second_directional_derivative_dense(
-                        &binary_states(&family, &moved),
-                        &direction_u,
-                        &direction_v,
-                    )
+                    .negative_log_likelihood(&binary_states(&family, &moved))
+                    .and_then(|loss| loss.hessian_along_both(&direction_u, &direction_v))
                     .expect("latent binary second directional derivative at a moved beta")
             },
             DIFFERENCE_STEP,
