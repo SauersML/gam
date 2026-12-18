@@ -373,13 +373,8 @@ pub struct QuadratureMarginalAudit {
     pub axis_quadrature_errors: Vec<f64>,
     /// The activation evidence: `max|γ_r|` over curvature directions.
     pub max_abs_skewness: f64,
-    /// Which `H` eigenvector indices form the integrated block, ascending.
-    ///
-    /// An FD stencil must compare this ACROSS its points. The block is selected
-    /// by a threshold on a per-direction diagnostic, so a stencil that changes
-    /// block membership is differencing two different functions and its
-    /// quotient is not a derivative of either.
-    pub block_cols: Vec<usize>,
+    /// How many axes the integrated block has.
+    pub block_dim: usize,
     /// Per separately integrated piece, whether it was integrated on a feasible
     /// interval with at least one finite end
     /// (`BlockExcessTarget::axis_truncation`), so its ends, transported nodes

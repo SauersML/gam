@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **The criterion of a skewed fit no longer steps where two directions of the posterior swap places.** A
+  yes/no, count or other non-Gaussian fit with few events integrates its most skewed directions exactly.
+  While the smoothing changed, they were followed by the order of their curvatures. On 300 rows with
+  events at both ends, the criterion stepped by 0.58 where two curvatures crossed, and the fit was reported
+  as converged on a slope. The directions are now fixed once and followed continuously. Smoothing and
+  `reml_score` of such fits can change (#2748).
 - **`gamfit.reml.gaussian_reml_fit_blocks` takes several responses.** The columns of `y` share the smoothing
   parameters and each has its own variance, as in `gaussian_reml_fit`. The gradients in `state` cover them
   all.

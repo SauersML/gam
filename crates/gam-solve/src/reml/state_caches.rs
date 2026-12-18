@@ -246,7 +246,7 @@ pub(crate) fn reml_fixed_glm_dispersion(
 pub(crate) struct Gam784BlockTarget<'t> {
     /// `X_t` (transformed-basis dense design, matching `h_total`/`solve_c_array`).
     pub(crate) x_transformed: &'t Array2<f64>,
-    /// Block eigenvectors `V_b` (columns), shape `p × m`.
+    /// The block's axes `V_b` (columns), shape `p × m`.
     pub(crate) block_vecs: Array2<f64>,
     /// `X_t·V_b` (n × m) and `|X_t|·|V_b|`, formed once per target from the two
     /// fields above. A node `t` moves the rows by `s = X_t V_b t`, so every node
@@ -254,7 +254,7 @@ pub(crate) struct Gam784BlockTarget<'t> {
     /// (`n·p` per node), and so do the moment channels and the axis truncation;
     /// the magnitude is the design term of the excess's rounding band.
     pub(crate) block_design: Gam784BlockDesign,
-    /// Block curvatures `λ_r` (the `H_total` eigenvalues), length `m`.
+    /// The curvature `v_rᵀHv_r` along each axis, length `m`: one, for axes of the criterion.
     pub(crate) block_lambdas: Array1<f64>,
     /// Mode linear predictor η̂ = X_t β̂.
     pub(crate) eta_hat: Array1<f64>,

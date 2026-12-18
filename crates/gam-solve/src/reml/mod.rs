@@ -4222,17 +4222,13 @@ pub(crate) enum BlockCorrectionDecision {
 /// later evaluation integrates on these rules, so the criterion is one fixed rule's value at every ρ and its
 /// gradient is that rule's derivative (#2748).
 ///
-/// The block itself is latched as its SPECTRAL POSITIONS: the ranks, in the
-/// ascending eigenvalue order of the penalized Hessian, of the directions the
-/// admission integrated (a rank, so it does not depend on which order the
-/// criterion's eigensolver returns its pairs in). Each later ρ takes the eigenvectors at those
-/// positions, so axis `r`'s rule stays attached to the direction it was
-/// certified on, and the block moves with ρ as continuously as the
-/// eigenvectors at those positions do (continuously away from an eigenvalue
-/// coincidence with a neighbouring position, steeply near an avoided one).
+/// The block itself is latched as the `m` functionals `Gᵀβ` of the coefficients that the
+/// admission integrated over, in the coefficients' own frame. Each later ρ takes the axes
+/// that move them (`block_axes`), so axis `r`'s rule stays with functional `r`, and
+/// the criterion is continuous in ρ whatever order the curvatures sort into.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct BlockQuadratureLatch {
-    pub(crate) block_positions: Vec<usize>,
+    pub(crate) functionals: Arc<Array2<f64>>,
     pub(crate) pieces: Vec<LatchedPieceRule>,
     pub(crate) coupled: Arc<outer_eval::CoupledSets>,
 }

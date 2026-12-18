@@ -33,6 +33,8 @@ pub(crate) use ndarray::{Array1, Array2, ArrayView1};
 pub(crate) use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 pub(crate) use std::sync::Arc;
 
+#[path = "block_axes.rs"]
+mod block_axes;
 #[path = "block_correction_hessian.rs"]
 mod block_correction_hessian;
 #[path = "block_quadrature.rs"]
