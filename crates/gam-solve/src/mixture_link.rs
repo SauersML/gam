@@ -2846,6 +2846,8 @@ mod tests {
         assert!(LikelihoodSpec::new(ResponseFamily::Binomial, blend.clone()).supports_firth());
         let h = 1.0e-4;
         for (link, etas) in [
+            (InverseLink::Standard(StandardLink::Logit), [-3.0, -0.7, 0.6, 3.0]),
+            (InverseLink::Standard(StandardLink::Probit), [-3.0, -0.5, 0.3, 1.5]),
             (InverseLink::Standard(StandardLink::CLogLog), [-3.0, -0.5, 0.4, 1.5]),
             (InverseLink::Standard(StandardLink::LogLog), [-1.5, -0.4, 0.5, 3.0]),
             (InverseLink::Standard(StandardLink::Cauchit), [-3.0, -0.7, 0.6, 3.0]),
