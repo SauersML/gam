@@ -15,10 +15,9 @@ include!("prelude.rs");
 // ---- Manifold / geometric smooth specifications and kernels ----
 mod constant_curvature_smooth;
 mod cyclic;
-mod sphere_half_angle;
+mod sphere_centers;
 mod sphere_kernels;
 mod sphere_spec;
-mod sphere_spectral;
 
 // ---- Measure-jet smooth (V0 / V∞) ----
 mod measure_jet_predict;
@@ -134,12 +133,6 @@ mod tests;
 
 #[cfg(test)]
 mod zz_measure_2445_tests;
-
-#[cfg(test)]
-mod zz_measure_2475_tests;
-
-#[cfg(test)]
-mod zz_measure_2489_tests;
 
 #[cfg(test)]
 mod zz_basis_is_capacity_determined_2684_tests;

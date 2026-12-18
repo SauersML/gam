@@ -886,17 +886,6 @@ pub enum SpatialIdentifiability {
     FrozenTransform { transform: Array2<f64> },
 }
 
-pub(crate) use sphere_half_angle::{
-    SphereTrig, half_angle_partials, half_angle_second_partials, half_angle_separation,
-    half_angle_separation_scalar,
-};
-
-pub(crate) use sphere_kernels::{
-    wahba_sphere_kernel_derivative_dhav_kind, wahba_sphere_kernel_hessian_exists_at_coincidence,
-    wahba_sphere_kernel_kind, wahba_sphere_kernel_second_derivative_dhav_kind,
-    wahba_sphere_kernel_simd_kind,
-};
-
 /// User intent and resolved numeric state for a Matérn kernel length scale.
 ///
 /// `Auto` remains auto-owned after the planner resolves its data-dependent
