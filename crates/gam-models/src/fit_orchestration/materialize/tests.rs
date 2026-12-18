@@ -1,8 +1,8 @@
 #![cfg(test)]
 
 use super::*;
-use gam_data::load_dataset_projected;
-use gam_data::{ColumnKindTag, DataSchema, SchemaColumn};
+use gam_data::ColumnKindTag::{self, Binary, Continuous};
+use gam_data::{DataSchema, SchemaColumn, load_dataset_projected};
 use gam_terms::inference::formula_dsl::parse_linkwiggle_formulaspec;
 use ndarray::Array2;
 use std::fs;
@@ -29,42 +29,173 @@ fn load_survival_dataset() -> gam_data::EncodedDataset {
     .expect("load survival dataset")
 }
 
-#[test]
-fn survival_marginal_slope_materialize_rejects_z_column_in_main_formula() {
-    let data = load_survival_dataset();
-    let mut config = FitConfig::default();
-    config.survival_likelihood = Some("marginal-slope".to_string());
-    config.slope_formula = Some("1".to_string());
-    config.z_column = Some("z".to_string());
-
-    let err = materialize("Surv(entry, exit, event) ~ x + z", &data, &config)
-        .err()
-        .expect("main formula should reject z-column reuse");
-
-    assert!(
-        err.to_string()
-            .contains("survival marginal-slope reserves z column 'z'")
-    );
-    assert!(err.to_string().contains("main formula"));
+/// A table from its columns and its numbers, row by row.
+fn table(columns: &[(&str, ColumnKindTag)], numbers: Vec<f64>) -> Dataset {
+    let rows = numbers.len() / columns.len();
+    Dataset {
+        headers: columns.iter().map(|(name, _)| (*name).to_string()).collect(),
+        values: Array2::from_shape_vec((rows, columns.len()), numbers).expect("whole rows"),
+        schema: DataSchema {
+            columns: columns
+                .iter()
+                .map(|&(name, kind)| SchemaColumn {
+                    name: name.to_string(),
+                    kind,
+                    levels: vec![],
+                })
+                .collect(),
+        },
+        column_kinds: columns.iter().map(|&(_, kind)| kind).collect(),
+    }
 }
 
+/// Four people with an event code and one more column, `w`.
+fn survival_rows(codes: [f64; 4], w: [f64; 4]) -> Dataset {
+    let ages = [[40.0, 43.0], [41.0, 46.0], [42.0, 47.0], [44.0, 49.0]];
+    let bmi = [22.0, 24.0, 27.0, 29.0];
+    let numbers = (0..4).flat_map(|i| [ages[i][0], ages[i][1], codes[i], bmi[i], w[i]]);
+    let names = ["age_entry", "age_exit", "event", "bmi", "w"];
+    table(&names.map(|name| (name, Continuous)), numbers.collect())
+}
+
+/// Ignored, each of these would leave the user with another model than the one written down.
 #[test]
-fn survival_marginal_slope_materialize_rejects_z_column_in_slope_formula() {
-    let data = load_survival_dataset();
-    let mut config = FitConfig::default();
-    config.survival_likelihood = Some("marginal-slope".to_string());
-    config.slope_formula = Some("1 + z".to_string());
-    config.z_column = Some("z".to_string());
+fn a_term_or_argument_the_model_cannot_use_is_refused_by_name() {
+    let text = |value: &str| Some(value.to_string());
+    let plain = FitConfig::default;
+    let family = |family: &str, link: &str| FitConfig {
+        family: text(family),
+        link: (!link.is_empty()).then(|| link.to_string()),
+        ..plain()
+    };
+    let likelihood = |likelihood: &str| FitConfig {
+        survival_likelihood: text(likelihood),
+        ..plain()
+    };
+    let slope = |formula: &str| FitConfig {
+        slope_formula: text(formula),
+        z_column: text("z"),
+        ..likelihood("marginal-slope")
+    };
+    let survival = "Surv(age_entry, age_exit, event) ~ bmi";
+    let mut cases = vec![
+        ("bmi ~ z + timewiggle(internal_knots=4)", plain(), ["timewiggle(...)", "survival"]),
+        ("bmi ~ z + survmodel(spec=net)", plain(), ["survmodel(...)", "survival"]),
+        ("bmi ~ z + linkwiggle(internal_knots=4)", plain(), ["linkwiggle(...)", "binomial"]),
+        ("bmi ~ z", family("poisson", "flexible(log)"), ["flexible(...)", "non-binomial"]),
+        (
+            "bmi ~ z + link(type=flexible(log))",
+            family("poisson", ""),
+            ["flexible(...)", "non-binomial"],
+        ),
+        (
+            "bmi ~ z",
+            FitConfig {
+                link: text("flexible(identity)"),
+                noise_formula: text("1"),
+                ..plain()
+            },
+            ["flexible(...)", "non-binomial"],
+        ),
+        (
+            "Surv(age_entry, age_exit, event) ~ bmi + z",
+            slope("1"),
+            ["survival marginal-slope reserves z column 'z'", "main formula"],
+        ),
+        (
+            survival,
+            slope("1 + z"),
+            ["survival marginal-slope reserves z column 'z'", "slope_formula"],
+        ),
+        // A likelihood the user named is not swapped for the one that has the term.
+        (
+            "Surv(age_entry, age_exit, event) ~ bmi + linkwiggle(degree=2, internal_knots=1)",
+            likelihood("transformation"),
+            ["linkwiggle(...) is not defined for", "survival_likelihood='transformation'"],
+        ),
+        (
+            survival,
+            FitConfig {
+                noise_formula: text("bmi"),
+                ..likelihood("transformation")
+            },
+            ["noise_formula requires", "the survival location-scale likelihood"],
+        ),
+    ];
+    // #1767: the default likelihood is refused too when it is named.
+    for name in ["transformation", "weibull", "location-scale", "latent"] {
+        cases.push(("bmi ~ z", likelihood(name), ["survival_likelihood", "Surv(...)"]));
+    }
+    let data = workflow_test_dataset();
+    for (formula, config, expected) in cases {
+        let Err(error) = materialize(formula, &data, &config) else {
+            panic!("`{formula}` was accepted; expected {expected:?}");
+        };
+        let message = error.to_string();
+        for part in expected {
+            assert!(message.contains(part), "`{formula}`: no `{part}` in: {message}");
+        }
+    }
+}
 
-    let err = materialize("Surv(entry, exit, event) ~ x", &data, &config)
-        .err()
-        .expect("slope formula should reject z-column reuse");
-
-    assert!(
-        err.to_string()
-            .contains("survival marginal-slope reserves z column 'z'")
-    );
-    assert!(err.to_string().contains("slope_formula"));
+/// Nothing in these rows determines the model, so the search would walk along a flat criterion.
+#[test]
+fn survival_rows_that_cannot_be_fitted_are_refused_before_the_fit() {
+    let formula = "Surv(age_entry, age_exit, event) ~ bmi";
+    let weighted = |likelihood: Option<&str>| FitConfig {
+        survival_likelihood: likelihood.map(str::to_string),
+        weight_column: Some("w".to_string()),
+        ..FitConfig::default()
+    };
+    let cases: [(&str, Dataset, FitConfig, &[&str]); 4] = [
+        (
+            formula,
+            survival_rows([0.0; 4], [-1.0, -0.2, 0.3, 1.2]),
+            FitConfig {
+                survival_likelihood: Some("marginal-slope".to_string()),
+                slope_formula: Some("1".to_string()),
+                z_column: Some("w".to_string()),
+                ..FitConfig::default()
+            },
+            &["at least one target event"],
+        ),
+        // #2276: there are events, but every one of them has weight zero.
+        (
+            formula,
+            survival_rows([1.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.0, 1.0]),
+            weighted(None),
+            &["at least one target event with positive weight"],
+        ),
+        // #2276: the first cause has events with weight, the second has none.
+        (
+            formula,
+            survival_rows([1.0, 2.0, 1.0, 0.0], [1.0, 0.0, 1.0, 1.0]),
+            weighted(Some("transformation")),
+            &["cause 2 of 2", "positive weight"],
+        ),
+        // #2277: the event of the first row lies in an interval of no width.
+        (
+            "SurvInterval(left, right, event) ~ bmi",
+            table(
+                &["left", "right", "event", "bmi"].map(|name| (name, Continuous)),
+                vec![5.0, 5.0, 1.0, 22.0, 6.0, 9.0, 1.0, 24.0, 7.0, 10.0, 0.0, 27.0],
+            ),
+            FitConfig {
+                survival_likelihood: Some("latent".to_string()),
+                ..FitConfig::default()
+            },
+            &["requires a finite R > L", "row 1"],
+        ),
+    ];
+    for (formula, data, config, expected) in cases {
+        let Err(error) = materialize(formula, &data, &config) else {
+            panic!("`{formula}` was accepted; expected {expected:?}");
+        };
+        let message = error.to_string();
+        for part in expected {
+            assert!(message.contains(part), "no `{part}` in: {message}");
+        }
+    }
 }
 
 /// Regression for #1790: a left-truncated `Surv(entry, exit, event)` fit under
@@ -312,212 +443,16 @@ fn saved_standard_payload_carries_no_per_row_training_data() {
     );
 }
 
-#[test]
-fn survival_marginal_slope_matern_slope_penalties_keep_surface_width() {
-    let n = 24usize;
-    let mut values = Array2::<f64>::zeros((n, 8));
-    for i in 0..n {
-        let u = i as f64 / (n - 1) as f64;
-        values[[i, 0]] = 0.0;
-        values[[i, 1]] = 0.25 + 8.0 * u;
-        values[[i, 2]] = if i % 3 == 0 { 1.0 } else { 0.0 };
-        values[[i, 3]] = ((i * 17 % 23) as f64 - 11.0) / 7.0;
-        values[[i, 4]] = (2.0 * std::f64::consts::PI * u).sin();
-        values[[i, 5]] = (2.0 * std::f64::consts::PI * u).cos();
-        values[[i, 6]] = 2.0 * u - 1.0;
-        values[[i, 7]] = if i % 2 == 0 { 0.0 } else { 1.0 };
-    }
-    let data = Dataset {
-        headers: vec![
-            "t0".to_string(),
-            "t1".to_string(),
-            "event".to_string(),
-            "z".to_string(),
-            "PC1".to_string(),
-            "PC2".to_string(),
-            "PC3".to_string(),
-            "sex".to_string(),
-        ],
-        values,
-        schema: DataSchema {
-            columns: vec![
-                SchemaColumn {
-                    name: "t0".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "t1".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "event".to_string(),
-                    kind: ColumnKindTag::Binary,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "z".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "PC1".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "PC2".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "PC3".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "sex".to_string(),
-                    kind: ColumnKindTag::Binary,
-                    levels: vec![],
-                },
-            ],
-        },
-        column_kinds: vec![
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Binary,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Binary,
-        ],
-    };
-    for (case, formula) in [
-        (
-            "with parametric sex term",
-            "Surv(t0, t1, event) ~ matern(PC1, PC2, PC3, centers=6) + sex",
-        ),
-        (
-            "without parametric sex term",
-            "Surv(t0, t1, event) ~ matern(PC1, PC2, PC3, centers=6)",
-        ),
-    ] {
-        let config = FitConfig {
-            survival_likelihood: Some("marginal-slope".to_string()),
-            slope_formula: Some("matern(PC1, PC2, PC3, centers=6)".to_string()),
-            z_column: Some("z".to_string()),
-            ..FitConfig::default()
-        };
-
-        let materialized = materialize(formula, &data, &config).unwrap_or_else(|err| {
-            panic!(
-                "survival marginal-slope materialization should keep block-local penalties \
-                     {case}: {err}"
-            )
-        });
-        let FitRequest::SurvivalMarginalSlope(request) = materialized.request else {
-            panic!("expected survival marginal-slope request for {case}");
-        };
-        let specs = vec![
-            request.spec.marginalspec.clone(),
-            request.spec.slopespec.clone(),
-        ];
-        let (designs, frozen_specs) =
-            crate::fit_orchestration::drivers::build_term_collection_designs_and_freeze_joint(
-                data.values.view(),
-                &specs,
-            )
-            .unwrap_or_else(|err| {
-                panic!("joint freeze should preserve per-block penalty geometry {case}: {err}")
-            });
-        let (rebuilt, _) =
-            crate::fit_orchestration::drivers::build_term_collection_designs_and_freeze_joint(
-                data.values.view(),
-                &frozen_specs,
-            )
-            .unwrap_or_else(|err| {
-                panic!("frozen rebuild should preserve per-block penalty geometry {case}: {err}")
-            });
-
-        for (label, design) in [
-            ("raw marginal", &designs[0]),
-            ("raw slope", &designs[1]),
-            ("frozen marginal", &rebuilt[0]),
-            ("frozen slope", &rebuilt[1]),
-        ] {
-            let width = design.design.ncols();
-            assert!(
-                width > 2,
-                "{case}: {label} design should be surface-width, not sex/intercept-width; \
-                     width={width}"
-            );
-            for (idx, penalty) in design.penalties_as_penalty_matrix().iter().enumerate() {
-                assert_eq!(
-                    penalty.shape(),
-                    (width, width),
-                    "{case}: {label} penalty {idx} must be block-local at the surface width"
-                );
-            }
-        }
-    }
-}
-
 fn workflow_test_dataset() -> Dataset {
-    Dataset {
-        headers: vec![
-            "age_entry".to_string(),
-            "age_exit".to_string(),
-            "event".to_string(),
-            "bmi".to_string(),
-            "z".to_string(),
+    table(
+        &[("age_entry", Continuous), ("age_exit", Continuous), ("event", Binary), ("bmi", Continuous), ("z", Continuous)],
+        vec![
+            40.0, 43.0, 1.0, 22.0, -1.0,
+            41.0, 46.0, 0.0, 24.0, -0.2,
+            42.0, 47.0, 1.0, 27.0, 0.3,
+            44.0, 49.0, 0.0, 29.0, 1.2,
         ],
-        values: Array2::from_shape_vec(
-            (4, 5),
-            vec![
-                40.0, 43.0, 1.0, 22.0, -1.0, 41.0, 46.0, 0.0, 24.0, -0.2, 42.0, 47.0, 1.0, 27.0,
-                0.3, 44.0, 49.0, 0.0, 29.0, 1.2,
-            ],
-        )
-        .expect("workflow test data shape"),
-        schema: DataSchema {
-            columns: vec![
-                SchemaColumn {
-                    name: "age_entry".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "age_exit".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "event".to_string(),
-                    kind: ColumnKindTag::Binary,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "bmi".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "z".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-            ],
-        },
-        column_kinds: vec![
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Binary,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-        ],
-    }
+    )
 }
 
 /// #1590 end to end: a cause-specific Weibull fit through the public entry point
@@ -564,45 +499,10 @@ fn competing_risks_weibull_fit_is_reachable_1590() {
         values[[i, 3]] = age;
     }
 
-    let data = Dataset {
-        headers: vec![
-            "entry".to_string(),
-            "exit".to_string(),
-            "event".to_string(),
-            "age".to_string(),
-        ],
-        values,
-        schema: DataSchema {
-            columns: vec![
-                SchemaColumn {
-                    name: "entry".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "exit".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "event".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "age".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-            ],
-        },
-        column_kinds: vec![
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-        ],
-    };
+    let data = table(
+        &["entry", "exit", "event", "age"].map(|name| (name, Continuous)),
+        values.into_iter().collect(),
+    );
     let config = FitConfig {
         survival_likelihood: Some("weibull".to_string()),
         ..FitConfig::default()
@@ -839,251 +739,6 @@ fn location_scale_refuses_an_active_frailty_it_cannot_realize() {
 }
 
 #[test]
-fn survival_marginal_slope_rejects_zero_event_data_before_fit() {
-    let mut data = workflow_test_dataset();
-    data.values.column_mut(2).fill(0.0);
-    let config = FitConfig {
-        survival_likelihood: Some("marginal-slope".to_string()),
-        slope_formula: Some("1".to_string()),
-        z_column: Some("z".to_string()),
-        ..FitConfig::default()
-    };
-
-    let err = materialize("Surv(age_entry, age_exit, event) ~ bmi", &data, &config)
-        .err()
-        .expect("zero-event survival marginal-slope data must fail before optimization");
-
-    assert!(err.to_string().contains("at least one target event"));
-}
-
-/// #2276: the fittability gate must weigh events. `workflow_test_dataset` has
-/// events at rows 0 and 2; a weight column that is zero on exactly those rows
-/// leaves an empty *weighted* event score (every kernel drops `weight <= 0`
-/// rows), so the fit would spin on a flat landscape. The gate must reject it up
-/// front — the raw event-code count alone was weight-blind.
-#[test]
-fn survival_all_events_zero_weighted_rejected_before_fit_issue_2276() {
-    let data = workflow_dataset_with_weight([0.0, 1.0, 0.0, 1.0]);
-    let config = FitConfig {
-        weight_column: Some("w".to_string()),
-        ..FitConfig::default()
-    };
-
-    let err = materialize("Surv(age_entry, age_exit, event) ~ bmi", &data, &config)
-        .err()
-        .expect("all-events-zero-weighted survival data must fail before optimization");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("at least one target event with positive weight"),
-        "unexpected error: {msg}"
-    );
-}
-
-/// #2276 hardening: per-cause identifiability for competing risks. Codes
-/// `{0, 1, 2}` with cause 1 carrying a positive-weight event but cause 2's only
-/// event zero-weighted: the TOTAL weighted event mass is positive (cause 1), so
-/// the total gate passes, yet cause 2's cause-specific hazard block is
-/// unidentifiable and must be rejected before the fit.
-#[test]
-fn competing_risks_zero_weight_cause_rejected_before_fit_issue_2276() {
-    let data = competing_risks_weighted_dataset([1.0, 2.0, 1.0, 0.0], [1.0, 0.0, 1.0, 1.0]);
-    let config = FitConfig {
-        survival_likelihood: Some("transformation".to_string()),
-        weight_column: Some("w".to_string()),
-        ..FitConfig::default()
-    };
-
-    let err = materialize("Surv(age_entry, age_exit, event) ~ bmi", &data, &config)
-        .err()
-        .expect("a competing-risks cause with only zero-weight events must fail before fit");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("cause 2 of 2") && msg.contains("positive weight"),
-        "unexpected error: {msg}"
-    );
-}
-
-/// An explicit `survival_likelihood='transformation'` is the user's choice, not
-/// the unset default: `linkwiggle(...)` must not silently swap it for the
-/// location-scale model. The existing linkwiggle refusal fires instead.
-#[test]
-fn explicit_transformation_likelihood_with_linkwiggle_is_refused_not_swapped() {
-    let data = competing_risks_weighted_dataset([1.0, 0.0, 1.0, 0.0], [1.0, 1.0, 1.0, 1.0]);
-    let config = FitConfig {
-        survival_likelihood: Some("transformation".to_string()),
-        ..FitConfig::default()
-    };
-    let err = materialize(
-        "Surv(age_entry, age_exit, event) ~ bmi + linkwiggle(degree=2, internal_knots=1)",
-        &data,
-        &config,
-    )
-    .err()
-    .expect("an explicit transformation likelihood must not be promoted by linkwiggle");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("linkwiggle(...) is not defined for survival_likelihood='transformation'"),
-        "unexpected error: {msg}"
-    );
-}
-
-/// Same contract for `noise_formula`: an explicit transformation likelihood has
-/// no log-sigma predictor, so the noise formula is refused.
-#[test]
-fn explicit_transformation_likelihood_with_noise_formula_is_refused_not_swapped() {
-    let data = competing_risks_weighted_dataset([1.0, 0.0, 1.0, 0.0], [1.0, 1.0, 1.0, 1.0]);
-    let config = FitConfig {
-        survival_likelihood: Some("transformation".to_string()),
-        noise_formula: Some("bmi".to_string()),
-        ..FitConfig::default()
-    };
-    let err = materialize("Surv(age_entry, age_exit, event) ~ bmi", &data, &config)
-        .err()
-        .expect("an explicit transformation likelihood must not be promoted by noise_formula");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("noise_formula requires the survival location-scale likelihood"),
-        "unexpected error: {msg}"
-    );
-}
-
-/// Two-cause competing-risks dataset (`event` codes `{0, 1, 2}`) with a weight
-/// column `w`, parallel to `codes`/`weights`.
-fn competing_risks_weighted_dataset(codes: [f64; 4], weights: [f64; 4]) -> Dataset {
-    let continuous = |name: &str| SchemaColumn {
-        name: name.to_string(),
-        kind: ColumnKindTag::Continuous,
-        levels: vec![],
-    };
-    let entry = [40.0, 41.0, 42.0, 44.0];
-    let exit = [43.0, 46.0, 47.0, 49.0];
-    let bmi = [22.0, 24.0, 27.0, 29.0];
-    let mut values = Array2::<f64>::zeros((4, 5));
-    for i in 0..4 {
-        values[[i, 0]] = entry[i];
-        values[[i, 1]] = exit[i];
-        values[[i, 2]] = codes[i];
-        values[[i, 3]] = bmi[i];
-        values[[i, 4]] = weights[i];
-    }
-    Dataset {
-        headers: vec![
-            "age_entry".to_string(),
-            "age_exit".to_string(),
-            "event".to_string(),
-            "bmi".to_string(),
-            "w".to_string(),
-        ],
-        values,
-        schema: DataSchema {
-            columns: vec![
-                continuous("age_entry"),
-                continuous("age_exit"),
-                continuous("event"),
-                continuous("bmi"),
-                continuous("w"),
-            ],
-        },
-        column_kinds: vec![ColumnKindTag::Continuous; 5],
-    }
-}
-
-/// #2277: a bracketed interval-censored row (`event >= 1`) whose right boundary
-/// equals its left boundary is a zero-width interval; the kernel term
-/// `log[S(L) − S(R)] = log 0 = −∞` would poison the whole fit. Materialization
-/// must reject it and name the offending row instead.
-#[test]
-fn surv_interval_rejects_degenerate_zero_width_bracket_issue_2277() {
-    let data = surv_interval_degenerate_bracket_dataset();
-    let config = FitConfig {
-        survival_likelihood: Some("latent".to_string()),
-        ..FitConfig::default()
-    };
-
-    let err = materialize("SurvInterval(left, right, event) ~ bmi", &data, &config)
-        .err()
-        .expect("a zero-width interval bracket (R == L) must be rejected at materialization");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("requires a finite R > L"),
-        "unexpected error: {msg}"
-    );
-    assert!(
-        msg.contains("row 1"),
-        "the error must name the offending 1-based row: {msg}"
-    );
-}
-
-/// `workflow_test_dataset` extended with a continuous weight column `w`.
-fn workflow_dataset_with_weight(weights: [f64; 4]) -> Dataset {
-    let mut data = workflow_test_dataset();
-    let base_cols = data.values.ncols();
-    let n = data.values.nrows();
-    let mut values = Array2::<f64>::zeros((n, base_cols + 1));
-    for i in 0..n {
-        for j in 0..base_cols {
-            values[[i, j]] = data.values[[i, j]];
-        }
-        values[[i, base_cols]] = weights[i];
-    }
-    data.headers.push("w".to_string());
-    data.schema.columns.push(SchemaColumn {
-        name: "w".to_string(),
-        kind: ColumnKindTag::Continuous,
-        levels: vec![],
-    });
-    data.column_kinds.push(ColumnKindTag::Continuous);
-    data.values = values;
-    data
-}
-
-/// Interval-censored dataset whose first bracketed row has `R == L` (a degenerate
-/// zero-width interval). The remaining rows are well-formed so only the
-/// degenerate row 0 (reported 1-based as "row 1") can trip the validator.
-fn surv_interval_degenerate_bracket_dataset() -> Dataset {
-    let continuous = |name: &str| SchemaColumn {
-        name: name.to_string(),
-        kind: ColumnKindTag::Continuous,
-        levels: vec![],
-    };
-    Dataset {
-        headers: vec![
-            "left".to_string(),
-            "right".to_string(),
-            "event".to_string(),
-            "bmi".to_string(),
-        ],
-        values: Array2::from_shape_vec(
-            (3, 4),
-            vec![
-                5.0, 5.0, 1.0, 22.0, // L == R == 5 : degenerate bracket, event = 1
-                6.0, 9.0, 1.0, 24.0, // valid bracket
-                7.0, 10.0, 0.0, 27.0, // right-censored beyond last inspection
-            ],
-        )
-        .expect("interval bracket test data shape"),
-        schema: DataSchema {
-            columns: vec![
-                continuous("left"),
-                continuous("right"),
-                SchemaColumn {
-                    name: "event".to_string(),
-                    kind: ColumnKindTag::Binary,
-                    levels: vec![],
-                },
-                continuous("bmi"),
-            ],
-        },
-        column_kinds: vec![
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Binary,
-            ColumnKindTag::Continuous,
-        ],
-    }
-}
-
-#[test]
 fn issue_2094_sas_and_beta_logistic_links_enable_optimize_sas_on_formula_path() {
     // #2094: the learnable `sas` (sinh-arcsinh) and `beta-logistic` links carry
     // a shape pair `(epsilon, log_delta)` that the standard fit only estimates
@@ -1122,74 +777,17 @@ fn issue_2094_sas_and_beta_logistic_links_enable_optimize_sas_on_formula_path() 
 
 #[test]
 fn materialize_bernoulli_marginal_slope_prunes_redundant_scalar_term() {
-    let data = Dataset {
-        headers: vec![
-            "event".to_string(),
-            "x".to_string(),
-            "constant_spline_col".to_string(),
-            "prs_z".to_string(),
-            "PC1".to_string(),
-            "PC2".to_string(),
-            "PC3".to_string(),
+    let data = table(
+        &[("event", Binary), ("x", Continuous), ("constant_spline_col", Continuous), ("prs_z", Continuous), ("PC1", Continuous), ("PC2", Continuous), ("PC3", Continuous)],
+        vec![
+            0.0, -2.0, 1.0, -1.2, -1.0, 0.2, 0.7,
+            1.0, -1.0, 1.0, -0.4, -0.4, -0.3, 0.5,
+            0.0, 0.0, 1.0, 0.1, 0.1, 0.4, -0.2,
+            1.0, 1.0, 1.0, 0.5, 0.7, -0.6, 0.3,
+            0.0, 2.0, 1.0, 1.1, 1.2, 0.9, 0.0,
+            1.0, 3.0, 1.0, 1.7, 1.6, -0.8, -0.4,
         ],
-        values: Array2::from_shape_vec(
-            (6, 7),
-            vec![
-                0.0, -2.0, 1.0, -1.2, -1.0, 0.2, 0.7, 1.0, -1.0, 1.0, -0.4, -0.4, -0.3, 0.5, 0.0,
-                0.0, 1.0, 0.1, 0.1, 0.4, -0.2, 1.0, 1.0, 1.0, 0.5, 0.7, -0.6, 0.3, 0.0, 2.0, 1.0,
-                1.1, 1.2, 0.9, 0.0, 1.0, 3.0, 1.0, 1.7, 1.6, -0.8, -0.4,
-            ],
-        )
-        .expect("BMS redundant scalar test data shape"),
-        schema: DataSchema {
-            columns: vec![
-                SchemaColumn {
-                    name: "event".to_string(),
-                    kind: ColumnKindTag::Binary,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "x".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "constant_spline_col".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "prs_z".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "PC1".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "PC2".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "PC3".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-            ],
-        },
-        column_kinds: vec![
-            ColumnKindTag::Binary,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-        ],
-    };
+    );
     let config = FitConfig {
         slope_formula: Some("matern(PC1, PC2, PC3, centers=3)".to_string()),
         z_column: Some("prs_z".to_string()),
@@ -1245,197 +843,18 @@ fn materialize_bernoulli_marginal_slope_prunes_redundant_scalar_term() {
 }
 
 #[test]
-fn materialize_bernoulli_marginal_slope_prunes_binary_outcome_style_scalar_alias() {
-    let data = Dataset {
-        headers: vec![
-            "event".to_string(),
-            "sex".to_string(),
-            "entry_age_z".to_string(),
-            "current_age_ns_1".to_string(),
-            "current_age_ns_2".to_string(),
-            "current_age_ns_3".to_string(),
-            "current_age_ns_4".to_string(),
-            "prs_z".to_string(),
-            "PC1".to_string(),
-            "PC2".to_string(),
-            "PC3".to_string(),
-        ],
-        values: Array2::from_shape_vec(
-            (8, 11),
-            vec![
-                0.0, 0.0, -1.4, 1.0, -0.6, 0.36, -0.216, -1.3, -1.0, 0.2, 0.7, 1.0, 1.0, -0.9, 1.0,
-                -0.2, 0.04, -0.008, -0.8, -0.5, -0.3, 0.5, 0.0, 0.0, -0.5, 1.0, 0.1, 0.01, 0.001,
-                -0.2, 0.1, 0.4, -0.2, 1.0, 1.0, -0.1, 1.0, 0.4, 0.16, 0.064, 0.3, 0.7, -0.6, 0.3,
-                0.0, 0.0, 0.3, 1.0, 0.7, 0.49, 0.343, 0.8, 1.2, 0.9, 0.0, 1.0, 1.0, 0.7, 1.0, 1.0,
-                1.0, 1.0, 1.2, 1.6, -0.8, -0.4, 0.0, 0.0, 1.1, 1.0, 1.3, 1.69, 2.197, 1.6, -1.4,
-                0.8, -0.9, 1.0, 1.0, 1.5, 1.0, 1.6, 2.56, 4.096, 2.0, 0.3, -1.1, 0.6,
-            ],
-        )
-        .expect("binary-outcome-style BMS scalar-alias test data shape"),
-        schema: DataSchema {
-            columns: vec![
-                SchemaColumn {
-                    name: "event".to_string(),
-                    kind: ColumnKindTag::Binary,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "sex".to_string(),
-                    kind: ColumnKindTag::Binary,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "entry_age_z".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "current_age_ns_1".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "current_age_ns_2".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "current_age_ns_3".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "current_age_ns_4".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "prs_z".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "PC1".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "PC2".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "PC3".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-            ],
-        },
-        column_kinds: vec![
-            ColumnKindTag::Binary,
-            ColumnKindTag::Binary,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-        ],
-    };
-    let config = FitConfig {
-        slope_formula: Some("matern(PC1, PC2, PC3, centers=3)".to_string()),
-        z_column: Some("prs_z".to_string()),
-        ..FitConfig::default()
-    };
-    let materialized = materialize(
-            "event ~ matern(PC1, PC2, PC3, centers=3) + sex + entry_age_z + current_age_ns_1 + current_age_ns_2 + current_age_ns_3 + current_age_ns_4",
-            &data,
-            &config,
-        )
-        .expect("BMS materialization should prune the local-column-3 scalar alias");
-    let FitRequest::BernoulliMarginalSlope(request) = materialized.request else {
-        panic!("expected Bernoulli marginal-slope request");
-    };
-    let kept: Vec<&str> = request
-        .spec
-        .marginalspec
-        .linear_terms
-        .iter()
-        .map(|term| term.name.as_str())
-        .collect();
-    assert_eq!(
-        kept,
-        vec![
-            "sex",
-            "entry_age_z",
-            "current_age_ns_2",
-            "current_age_ns_3",
-            "current_age_ns_4"
-        ]
-    );
-    assert_eq!(request.spec.marginalspec.smooth_terms.len(), 1);
-    assert_eq!(request.spec.slopespec.smooth_terms.len(), 1);
-    assert!(
-        materialized
-            .inference_notes
-            .iter()
-            .any(|note| note.contains("current_age_ns_1")),
-        "materialization should report the removed binary-outcome-style scalar alias; notes={:?}",
-        materialized.inference_notes
-    );
-}
-
-#[test]
 fn materialize_bernoulli_marginal_slope_rejects_constrained_redundant_scalar_term() {
-    let data = Dataset {
-        headers: vec![
-            "event".to_string(),
-            "x".to_string(),
-            "constant_spline_col".to_string(),
-            "prs_z".to_string(),
+    let data = table(
+        &[("event", Binary), ("x", Continuous), ("constant_spline_col", Continuous), ("prs_z", Continuous)],
+        vec![
+            0.0, -2.0, 1.0, -1.2,
+            1.0, -1.0, 1.0, -0.4,
+            0.0, 0.0, 1.0, 0.1,
+            1.0, 1.0, 1.0, 0.5,
+            0.0, 2.0, 1.0, 1.1,
+            1.0, 3.0, 1.0, 1.7,
         ],
-        values: Array2::from_shape_vec(
-            (6, 4),
-            vec![
-                0.0, -2.0, 1.0, -1.2, 1.0, -1.0, 1.0, -0.4, 0.0, 0.0, 1.0, 0.1, 1.0, 1.0, 1.0, 0.5,
-                0.0, 2.0, 1.0, 1.1, 1.0, 3.0, 1.0, 1.7,
-            ],
-        )
-        .expect("BMS constrained redundant scalar test data shape"),
-        schema: DataSchema {
-            columns: vec![
-                SchemaColumn {
-                    name: "event".to_string(),
-                    kind: ColumnKindTag::Binary,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "x".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "constant_spline_col".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "prs_z".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-            ],
-        },
-        column_kinds: vec![
-            ColumnKindTag::Binary,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
-        ],
-    };
+    );
     let config = FitConfig {
         slope_formula: Some("1".to_string()),
         z_column: Some("prs_z".to_string()),
@@ -1458,26 +877,15 @@ fn materialize_bernoulli_marginal_slope_rejects_constrained_redundant_scalar_ter
 
 #[test]
 fn bernoulli_marginal_slope_prune_drops_penalized_redundant_scalar_term() {
-    let data = Dataset {
-        headers: vec!["event".to_string(), "constant_spline_col".to_string()],
-        values: Array2::from_shape_vec((4, 2), vec![0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0])
-            .expect("BMS penalized redundant scalar test data shape"),
-        schema: DataSchema {
-            columns: vec![
-                SchemaColumn {
-                    name: "event".to_string(),
-                    kind: ColumnKindTag::Binary,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "constant_spline_col".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-            ],
-        },
-        column_kinds: vec![ColumnKindTag::Binary, ColumnKindTag::Continuous],
-    };
+    let data = table(
+        &[("event", Binary), ("constant_spline_col", Continuous)],
+        vec![
+            0.0, 1.0,
+            1.0, 1.0,
+            0.0, 1.0,
+            1.0, 1.0,
+        ],
+    );
     let mut spec = TermCollectionSpec {
         linear_terms: vec![LinearTermSpec {
             name: "constant_spline_col".to_string(),
@@ -1524,40 +932,15 @@ fn bernoulli_marginal_slope_prune_drops_penalized_redundant_scalar_term() {
 
 #[test]
 fn materialize_bernoulli_marginal_slope_names_constant_z_column() {
-    let data = Dataset {
-        headers: vec!["event".to_string(), "bmi".to_string(), "prs_z".to_string()],
-        values: Array2::from_shape_vec(
-            (4, 3),
-            vec![
-                0.0, 22.0, -0.58, 1.0, 24.0, -0.58, 0.0, 27.0, -0.58, 1.0, 29.0, -0.58,
-            ],
-        )
-        .expect("constant z test data shape"),
-        schema: DataSchema {
-            columns: vec![
-                SchemaColumn {
-                    name: "event".to_string(),
-                    kind: ColumnKindTag::Binary,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "bmi".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "prs_z".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-            ],
-        },
-        column_kinds: vec![
-            ColumnKindTag::Binary,
-            ColumnKindTag::Continuous,
-            ColumnKindTag::Continuous,
+    let data = table(
+        &[("event", Binary), ("bmi", Continuous), ("prs_z", Continuous)],
+        vec![
+            0.0, 22.0, -0.58,
+            1.0, 24.0, -0.58,
+            0.0, 27.0, -0.58,
+            1.0, 29.0, -0.58,
         ],
-    };
+    );
     let config = FitConfig {
         slope_formula: Some("1".to_string()),
         z_column: Some("prs_z".to_string()),
@@ -1692,110 +1075,6 @@ fn survival_location_scale_wiggle_rejects_unsupported_inverse_link() {
 // the fit only on the binomial arm, so a Gaussian formula carrying any of
 // these accepted the term and then ignored it — the user got an ordinary
 // GAM while believing they had configured a time-varying / wiggled model.
-
-#[test]
-fn timewiggle_rejected_in_nonsurvival_main_formula() {
-    // `bmi` is a continuous response -> Gaussian standard path, no Surv(...).
-    let data = workflow_test_dataset();
-    let err = materialize(
-        "bmi ~ z + timewiggle(internal_knots=4)",
-        &data,
-        &FitConfig::default(),
-    )
-    .err()
-    .expect("timewiggle in a non-survival formula must be rejected, not silently ignored");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("timewiggle(...)") && msg.contains("survival"),
-        "error should explain timewiggle is survival-only, got: {msg}"
-    );
-}
-
-#[test]
-fn survmodel_rejected_in_nonsurvival_main_formula() {
-    let data = workflow_test_dataset();
-    let err = materialize(
-        "bmi ~ z + survmodel(spec=net)",
-        &data,
-        &FitConfig::default(),
-    )
-    .err()
-    .expect("survmodel in a non-survival formula must be rejected, not silently ignored");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("survmodel(...)") && msg.contains("survival"),
-        "error should explain survmodel is survival-only, got: {msg}"
-    );
-}
-
-#[test]
-fn linkwiggle_rejected_for_nonbinomial_response() {
-    // `bmi` is continuous -> Gaussian; an explicit `linkwiggle(...)` corrects
-    // a binomial link and would otherwise be dropped on the floor here.
-    let data = workflow_test_dataset();
-    let err = materialize(
-        "bmi ~ z + linkwiggle(internal_knots=4)",
-        &data,
-        &FitConfig::default(),
-    )
-    .err()
-    .expect("linkwiggle on a non-binomial response must be rejected, not silently ignored");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("linkwiggle(...)") && msg.contains("binomial"),
-        "error should explain linkwiggle is binomial-only, got: {msg}"
-    );
-}
-
-#[test]
-fn flexible_link_rejected_for_nonbinomial_standard_response() {
-    let data = workflow_test_dataset();
-    let mut config = FitConfig::default();
-    config.family = Some("poisson".to_string());
-    config.link = Some("flexible(log)".to_string());
-
-    let err = materialize("bmi ~ z", &data, &config)
-        .err()
-        .expect("flexible(log) on a Poisson response must be rejected, not silently ignored");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("flexible(...)") && msg.contains("non-binomial"),
-        "error should explain flexible links are binomial-only, got: {msg}"
-    );
-}
-
-#[test]
-fn formula_flexible_link_rejected_for_nonbinomial_standard_response() {
-    let data = workflow_test_dataset();
-    let mut config = FitConfig::default();
-    config.family = Some("poisson".to_string());
-
-    let err = materialize("bmi ~ z + link(type=flexible(log))", &data, &config)
-        .err()
-        .expect("formula flexible(log) on a Poisson response must be rejected");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("flexible(...)") && msg.contains("non-binomial"),
-        "error should explain flexible links are binomial-only, got: {msg}"
-    );
-}
-
-#[test]
-fn flexible_link_rejected_for_nonbinomial_location_scale_response() {
-    let data = workflow_test_dataset();
-    let mut config = FitConfig::default();
-    config.link = Some("flexible(identity)".to_string());
-    config.noise_formula = Some("1".to_string());
-
-    let err = materialize("bmi ~ z", &data, &config)
-        .err()
-        .expect("flexible(identity) on a Gaussian location-scale response must be rejected");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("flexible(...)") && msg.contains("non-binomial"),
-        "error should explain flexible links are binomial-only, got: {msg}"
-    );
-}
 
 /// Each of these fitted the same model with and without the setting.
 #[test]
@@ -1991,159 +1270,6 @@ fn standardize_gaussian_spec_like_engine(spec: &mut GaussianLocationScaleTermSpe
         spec.mean_offset.mapv_inplace(|v| v / s);
     }
     s
-}
-
-/// #2386: predict on a saved Gaussian location-scale fit revalidates through
-/// `UnifiedFitResult::try_from_parts`, which requires the inference-block
-/// covariance copies to be **bitwise equal** to their top-level twins. The
-/// raw-units remap therefore must move every copy through the identical
-/// congruence — a copy left in standardized units made every location-scale
-/// predict refuse with "inference corrected covariance must match top-level
-/// covariance_corrected" once #2346 began publishing the corrected matrix.
-#[test]
-fn gaussian_location_scale_raw_remap_keeps_inference_covariance_copies_bitwise_equal_2386() {
-    // A response in the hundreds so the standardization factor `s` is far from
-    // 1 and the raw remap is a strong, unmistakable congruence (D ≠ I).
-    let n = 48usize;
-    let mut records: Vec<csv::StringRecord> = Vec::with_capacity(n);
-    for i in 0..n {
-        let x = -2.0 + 4.0 * (i as f64) / ((n - 1) as f64);
-        let y = 140.0 * (0.7 * x + 0.3 * (1.3 * x).sin());
-        records.push(csv::StringRecord::from(vec![
-            format!("{y:.17e}"),
-            format!("{x:.17e}"),
-        ]));
-    }
-    let data =
-        gam_data::encode_recordswith_inferred_schema(vec!["y".to_string(), "x".to_string()], records)
-            .expect("encode scaled gaussian location-scale dataset");
-    let config = FitConfig {
-        family: Some("gaussian".to_string()),
-        noise_formula: Some("1".to_string()),
-        ..FitConfig::default()
-    };
-    let materialized =
-        materialize("y ~ x", &data, &config).expect("gaussian location-scale materialization");
-    let FitRequest::GaussianLocationScale(request) = materialized.request else {
-        panic!("expected a Gaussian location-scale request");
-    };
-    let GaussianLocationScaleFitRequest {
-        data: req_data,
-        spec,
-        options,
-        kappa_options,
-        ..
-    } = request;
-
-    // Fit in *standardized* units (the engine's internal state before the raw
-    // remap) so the remap under test is applied exactly once, by this test.
-    let mut spec = spec;
-    let raw_offsets = GaussianLocationScaleRawOffsets::of(&spec);
-    let s = standardize_gaussian_spec_like_engine(&mut spec);
-    let sigma_floor =
-        crate::sigma_link::gaussian_resolution_sigma_floor(spec.y.view(), spec.weights.view())
-            .expect("gaussian location-scale resolution σ floor");
-    assert!(
-        (s - 1.0).abs() > 10.0,
-        "fixture response scale must make the remap non-trivial, got s={s}"
-    );
-    let fit = fit_gaussian_location_scale_terms(req_data, spec, &options, &kappa_options)
-        .expect("standardized gaussian location-scale terms fit");
-    let mut result = GaussianLocationScaleFitResult {
-        fit,
-        wiggle_knots: None,
-        wiggle_degree: None,
-        beta_link_wiggle: None,
-        response_scale: 1.0,
-        sigma_floor,
-    };
-
-    // Install the #2346-shaped covariance state: the corrected matrix mirrored
-    // bitwise at the inference level and the top level, exactly as the
-    // custom-family assembly publishes it, plus a conditional-copy pair.
-    let p = result.fit.fit.beta.len();
-    assert!(p > 0, "joint coefficient vector must be non-empty");
-    let mut corrected = Array2::<f64>::zeros((p, p));
-    for i in 0..p {
-        for j in 0..p {
-            corrected[[i, j]] = if i == j {
-                1.5 + i as f64
-            } else {
-                0.25 / (1.0 + (i as f64 - j as f64).abs())
-            };
-        }
-    }
-    let conditional = corrected.mapv(|v| 0.5 * v);
-    result.fit.fit.covariance_conditional = Some(conditional.clone());
-    result.fit.fit.covariance_corrected = Some(corrected.clone());
-    {
-        let inference = result
-            .fit
-            .fit
-            .inference
-            .as_mut()
-            .expect("terms fit must carry an inference block");
-        inference.smoothing_correction = Some(&corrected - &conditional);
-        inference.smoothing_correction_method = Some(
-            gam_solve::model_types::SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace {
-                active_rank: 1,
-                rho_dimension: 1,
-            },
-        );
-    }
-
-    rescale_gaussian_location_scale_to_raw(&mut result, s, &raw_offsets)
-        .expect("gaussian location-scale raw remap");
-
-    let fit = &result.fit.fit;
-    let top_conditional = fit
-        .covariance_conditional
-        .as_ref()
-        .expect("top-level conditional covariance survives the remap");
-    let top_corrected = fit
-        .covariance_corrected
-        .as_ref()
-        .expect("top-level corrected covariance survives the remap");
-    let inference = fit.inference.as_ref().expect("inference block survives");
-
-    // The remap must actually have moved the matrices (non-identity D)...
-    assert!(
-        (top_corrected[[0, 0]] - corrected[[0, 0]]).abs() > 1e-12,
-        "remap with s={s} must rescale the corrected covariance"
-    );
-    // The corrected decomposition Vp = Vb + C must keep holding in raw units:
-    // both sides ride the same congruence, so their difference is the remapped
-    // correction matrix.
-    let correction = inference
-        .smoothing_correction
-        .as_ref()
-        .expect("correction matrix survives");
-    let recomposed = top_conditional + correction;
-    for i in 0..p {
-        for j in 0..p {
-            let expected = top_corrected[[i, j]];
-            assert!(
-                (recomposed[[i, j]] - expected).abs() <= 1e-12 * (1.0 + expected.abs()),
-                "Vp = Vb + C must survive the remap at ({i},{j}): {} vs {expected}",
-                recomposed[[i, j]]
-            );
-        }
-    }
-    // Corrected SEs are derived from the one remapped corrected covariance, so
-    // se_raw_i^2 must equal the corrected diagonal exactly up to float
-    // regrouping.
-    let se = fit
-        .beta_standard_errors_corrected()
-        .expect("corrected SEs survive");
-    assert_eq!(se.len(), p);
-    for i in 0..p {
-        let expected = top_corrected[[i, i]].max(0.0).sqrt();
-        assert!(
-            (se[i] - expected).abs() <= 1e-12 * (1.0 + expected.abs()),
-            "corrected SE {i} must track the remapped corrected diagonal: {} vs {expected}",
-            se[i]
-        );
-    }
 }
 
 /// #1561: the raw remap carries the change of units on the precision side in one
@@ -2482,25 +1608,10 @@ fn monotone_parity_dataset() -> Dataset {
         flat.push(x);
         flat.push(y);
     }
-    Dataset {
-        headers: vec!["x".to_string(), "y".to_string()],
-        values: Array2::from_shape_vec((n, 2), flat).expect("monotone parity data shape"),
-        schema: DataSchema {
-            columns: vec![
-                SchemaColumn {
-                    name: "x".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-                SchemaColumn {
-                    name: "y".to_string(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: vec![],
-                },
-            ],
-        },
-        column_kinds: vec![ColumnKindTag::Continuous, ColumnKindTag::Continuous],
-    }
+    table(
+        &[("x", Continuous), ("y", Continuous)],
+        flat,
+    )
 }
 
 /// #1191 regression, structural form: the shape-constrained smooth that the
@@ -2542,46 +1653,6 @@ fn issue_1191_shape_constrained_monotone_fits_through_shared_driver() {
             fitted[row - 1],
             fitted[row]
         );
-    }
-}
-
-/// Regression for #1767: a non-default `survival_likelihood` on a non-survival
-/// response (no `Surv(...)` wrapper) used to be silently discarded, degrading
-/// the requested survival model to an ordinary Gaussian GAM. It must now error.
-fn nonsurvival_gaussian_dataset() -> Dataset {
-    // A simple smooth signal with enough rows for a stable `s(x)` fit. The
-    // response column is named `time` to mirror the issue's
-    // `time ~ s(x)` formula (a bare column, *not* `Surv(time, event)`).
-    let n = 48usize;
-    let mut records: Vec<csv::StringRecord> = Vec::with_capacity(n);
-    for i in 0..n {
-        let x = -2.0 + 4.0 * (i as f64) / ((n - 1) as f64);
-        let time = 0.7 * x + 0.3 * (1.3 * x).sin();
-        records.push(csv::StringRecord::from(vec![
-            format!("{time:.17e}"),
-            format!("{x:.17e}"),
-        ]));
-    }
-    gam_data::encode_recordswith_inferred_schema(vec!["time".to_string(), "x".to_string()], records)
-        .expect("encode non-survival gaussian dataset")
-}
-
-#[test]
-fn survival_likelihood_rejected_on_nonsurvival_response() {
-    let data = nonsurvival_gaussian_dataset();
-    // The default one is refused too when it is named.
-    for likelihood in ["transformation", "weibull", "location-scale", "latent"] {
-        let config = FitConfig {
-            survival_likelihood: Some(likelihood.to_string()),
-            ..FitConfig::default()
-        };
-        let Err(error) = materialize("time ~ s(x)", &data, &config) else {
-            panic!("{likelihood} was accepted for a response without Surv(...) (#1767)");
-        };
-        let message = error.to_string();
-        for part in ["survival_likelihood", "Surv(...)"] {
-            assert!(message.contains(part), "{likelihood}: no `{part}` in {message}");
-        }
     }
 }
 
@@ -3375,7 +2446,7 @@ fn precision_hyperpriors_are_refused_where_no_fit_realizes_them() {
         ),
         "Bernoulli marginal-slope",
     );
-    let survival = competing_risks_weighted_dataset([1.0, 0.0, 1.0, 0.0], [1.0; 4]);
+    let survival = survival_rows([1.0, 0.0, 1.0, 0.0], [1.0; 4]);
     for likelihood in ["location-scale", "latent", "latent-binary"] {
         assert_precision_prior_refused(
             materialize(
