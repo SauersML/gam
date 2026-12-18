@@ -1891,10 +1891,6 @@ impl CustomFamily for MultinomialFamily {
         PseudoLogdetMode::PositiveDefinite
     }
 
-    fn has_explicit_joint_hessian(&self) -> bool {
-        true
-    }
-
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
         let eta = self.collect_eta_matrix(block_states)?;
         let (log_lik, fisher, grad_eta_logl) = self.evaluate_row_kernels(eta.view())?;

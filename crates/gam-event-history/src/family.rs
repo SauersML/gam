@@ -1064,10 +1064,6 @@ impl CustomFamily for EventHistoryFamily {
         true
     }
 
-    fn has_explicit_joint_hessian(&self) -> bool {
-        true
-    }
-
     fn inner_coefficient_objective_is_globally_convex(&self) -> bool {
         false
     }

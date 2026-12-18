@@ -1,7 +1,9 @@
 ## Unreleased
 
-- **Rust: a custom family has six methods fewer, and the curvature's derivatives have eight instead of
-  fifteen.** `CustomFamily` loses the flags `inner_coefficient_hessian_hvp_available`,
+- **Rust: a custom family has nine methods fewer, and the curvature's derivatives have eight instead of
+  fifteen.** A `CustomFamily` with coupled blocks supplies its joint Hessian or its fit is refused by name:
+  `exact_newton_joint_hessian` no longer defaults to a matrix without the terms between blocks, and the marker
+  `has_explicit_joint_hessian` is gone. The trait also loses the flags `inner_coefficient_hessian_hvp_available`,
   `inner_joint_workspace_gradient_available`, `inner_joint_workspace_log_likelihood_available` and
   `outer_hyper_hessian_hvp_available`, and the two workspace methods ending in `_with_options`; the solver asks
   the workspace what it holds. `outer_hyper_hessian_dense_available` is now `outer_hessian_available`. A

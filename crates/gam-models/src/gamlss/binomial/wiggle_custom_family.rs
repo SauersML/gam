@@ -195,10 +195,6 @@ impl CustomFamily for BinomialLocationScaleWiggleFamily {
         )
     }
 
-    fn has_explicit_joint_hessian(&self) -> bool {
-        true
-    }
-
     joint_hessian_hooks!(stored: threshold_design, log_sigma_design);
 
     fn joint_jeffreys_information_with_specs(
