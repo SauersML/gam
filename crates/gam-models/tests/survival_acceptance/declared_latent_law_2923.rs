@@ -15,7 +15,10 @@ use gam_test_support::calibration::standard_normal_quantile;
 use gam_test_support::rng::TestRng;
 use ndarray::Array1;
 
-const N: usize = 2_400;
+/// Rows of a test that looks at the accuracy of a fit.
+const MANY: usize = 2_400;
+/// Rows of a test that holds one fit against itself, where their number means nothing.
+const FEW: usize = 600;
 /// Large, because the error of the closed form grows with the slope.
 const SLOPE: f64 = 1.6;
 const FORMULA: &str = "Surv(time, event) ~ 1";
@@ -87,7 +90,7 @@ struct Sample {
 
 /// Rows with the marginal index `−1.15 + 0.95 ln t`. A Gaussian score is continuous and gets the
 /// sample moments 0 and 1, which the closed form assumes. Any other law gives the scores its nodes.
-fn sample(law: Law, gaussian: bool, seed: u64) -> Sample {
+fn sample(n: usize, law: Law, gaussian: bool, seed: u64) -> Sample {
     let mut rng = TestRng::new(seed);
     let mut draw = || {
         let u = rng.unit();
@@ -102,11 +105,11 @@ fn sample(law: Law, gaussian: bool, seed: u64) -> Sample {
         });
         *found.map_or(&law.nodes[law.nodes.len() - 1], |(node, _)| node)
     };
-    let mut scores: Vec<f64> = (0..N).map(|_| draw()).collect();
+    let mut scores: Vec<f64> = (0..n).map(|_| draw()).collect();
     if gaussian {
-        scores = Law::standardized(scores, vec![1.0; N]).nodes;
+        scores = Law::standardized(scores, vec![1.0; n]).nodes;
     }
-    let mut index = Vec::with_capacity(N);
+    let mut index = Vec::with_capacity(n);
     let records = scores.iter().map(|z| {
         let survival = rng.unit().clamp(1e-6, 1.0 - 1e-6);
         let anchor = -standard_normal_quantile(survival) - SLOPE * z;
@@ -186,7 +189,7 @@ fn rmse(one: &[f64], other: &[f64]) -> f64 {
 #[test]
 fn anchored_fit_on_a_gaussian_law_reproduces_the_closed_form_2923() {
     install();
-    let rows = sample(Law::gaussian(), true, 0x2923_0000_0001);
+    let rows = sample(FEW, Law::gaussian(), true, 0x2923_0000_0001);
     let closed = fit(&rows.data, &measure("standard-normal"));
     let anchored = fit(&rows.data, &declared(&rows.law));
     assert!(closed.law.is_none() && anchored.law.is_some(), "the declared law is not used");
@@ -210,7 +213,7 @@ fn anchored_fit_on_a_gaussian_law_reproduces_the_closed_form_2923() {
 #[test]
 fn only_a_fit_on_the_skewed_law_is_calibrated_2923_2926() {
     install();
-    let rows = sample(Law::skewed(), false, 0x2923_0000_0002);
+    let rows = sample(MANY, Law::skewed(), false, 0x2923_0000_0002);
     let Err(refusal) = fit_from_formula(FORMULA, &rows.data, &measure("gaussian")) else {
         panic!("the score is taken for Gaussian");
     };
@@ -234,7 +237,7 @@ fn only_a_fit_on_the_skewed_law_is_calibrated_2923_2926() {
             .zip(&truth)
             .map(|((&q, &z), truth)| (law.survival(q, fit.slope, z) - truth).abs())
             .collect();
-        (errors.sum() / N as f64, errors.std(1.0) / (N as f64).sqrt())
+        (errors.sum() / MANY as f64, errors.std(1.0) / (MANY as f64).sqrt())
     };
     // The closed form, within the error of a sum over 65 nodes.
     let closed = fit(&rows.data, &declared(&Law::gaussian()));
@@ -267,7 +270,7 @@ fn saved_law(payload: &FittedModelPayload) -> (&[f64], &[f64]) {
 #[test]
 fn declared_law_is_persisted_and_replayed_at_prediction_2923() {
     install();
-    let rows = sample(Law::skewed(), false, 0x2923_0000_0003);
+    let rows = sample(FEW, Law::skewed(), false, 0x2923_0000_0003);
     let config = declared(&rows.law);
     let Fitted { index, slope, .. } = fit(&rows.data, &config);
     let payload =
@@ -292,17 +295,17 @@ fn declared_law_is_persisted_and_replayed_at_prediction_2923() {
 #[test]
 fn many_atom_declared_law_is_compressed_persisted_and_replayed_bitwise_2928() {
     install();
-    let rows = sample(Law::skewed(), false, 0x2928_0000_0001);
-    let node = |k: usize| standard_normal_quantile((k as f64 + 0.5) / N as f64);
-    let atoms = (0..N).map(|k| (0.32 * node(k)).exp()).collect();
-    let law = Law::standardized(atoms, vec![1.0; N]);
+    let rows = sample(FEW, Law::skewed(), false, 0x2928_0000_0001);
+    let node = |k: usize| standard_normal_quantile((k as f64 + 0.5) / FEW as f64);
+    let atoms = (0..FEW).map(|k| (0.32 * node(k)).exp()).collect();
+    let law = Law::standardized(atoms, vec![1.0; FEW]);
     let payload = fit_formula_to_payload(FORMULA.to_string(), &rows.data, &declared(&law))
         .expect("a model");
     let saved = payload.declared_latent_law.as_ref().expect("the declared law");
     assert_eq!((&saved.nodes, &saved.weights), (&law.nodes, &law.weights));
     let ledger = payload.declared_latent_law_compression.as_ref().expect("a compression");
-    assert_eq!((ledger.atoms, ledger.nodes), (N, saved_law(&payload).0.len()));
-    assert!(2 * ledger.nodes <= N, "{} of {N} nodes are left", ledger.nodes);
+    assert_eq!((ledger.atoms, ledger.nodes), (FEW, saved_law(&payload).0.len()));
+    assert!(2 * ledger.nodes <= FEW, "{} of {FEW} nodes are left", ledger.nodes);
     assert_eq!(ledger.anchors_meeting_target, ledger.anchors_checked);
     for shares in [ledger.certified_error_over_target, ledger.measured_error_over_certified] {
         assert!(shares.iter().all(|share| share.is_some_and(|share| share <= 1.0)), "{shares:?}");
@@ -324,7 +327,7 @@ fn many_atom_declared_law_is_compressed_persisted_and_replayed_bitwise_2928() {
 #[test]
 fn follow_up_varying_slope_default_records_its_certificate_decision_2926() {
     install();
-    let rows = sample(Law::gaussian(), true, 0x2926_71E5_0000_0001);
+    let rows = sample(MANY, Law::gaussian(), true, 0x2926_71E5_0000_0001);
     let moving = FitConfig { slope_time_k: Some(4), ..config() };
     let fit = fit_from_formula(FORMULA, &rows.data, &moving).expect("a fit");
     let FitResult::SurvivalMarginalSlope(fit) = fit else {
@@ -336,7 +339,7 @@ fn follow_up_varying_slope_default_records_its_certificate_decision_2926() {
             assert!(test.closed_form_chosen && passes(test.null_p_value), "{test:?}");
             let index = fit.fitted_exit_index.iter().zip(&rows.index);
             let errors = index.map(|(q, truth)| (normal_cdf(-q) - normal_cdf(-truth)).abs());
-            let error = errors.sum::<f64>() / N as f64;
+            let error = errors.sum::<f64>() / MANY as f64;
             assert!(error < 0.02, "the marginal survival is off by {error}");
         }
         LatentLawConsumed::GaussianUncertified { certificate: Some(test), missing, .. } => {

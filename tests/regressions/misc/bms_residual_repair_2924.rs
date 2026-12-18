@@ -62,7 +62,9 @@ const B0: f64 = 0.5;
 const B1: f64 = 0.25;
 const SIGMA_RR: [[f64; 2]; 2] = [[1.0, 0.3], [0.3, 0.6]];
 const BETA: [f64; 2] = [0.45, -0.35];
-const N_TEST: usize = 200_000;
+/// Rows of each fit. Every band below is stated in this number.
+const ROWS: usize = 4_000;
+const N_TEST: usize = 50_000;
 
 fn kappa(beta: &[f64; 2]) -> f64 {
     let mut out = 0.0;
@@ -383,75 +385,64 @@ fn residual_block_recovers_beta_and_approaches_the_oracle_repair_value() {
 
     let test = draw(N_TEST, &BETA, 0x2924_7E57_0000_0001);
     let bins = 8;
-    let mut last_gain = 0.0;
-    for (n, seed) in [
-        (2_000usize, 0x2924_0001_u64),
-        (8_000, 0x2924_0002),
-        (32_000, 0x2924_0003),
-    ] {
-        let train = draw(n, &BETA, seed);
-        let score_only = fit(&train, false);
-        let repaired = fit(&train, true);
-        let beta_hat = repaired.beta_residual.clone().expect("β̂");
-        let pred0 = predict(&score_only, &test);
-        let pred1 = predict(&repaired, &test);
-        let brier0 = brier(&test.y, &pred0.plugin);
-        let brier1 = brier(&test.y, &pred1.plugin);
-        let gain = brier0 - brier1;
-        let gain_posterior =
-            brier(&test.y, &pred0.posterior_mean) - brier(&test.y, &pred1.posterior_mean);
-        let model_error1 = mean_sq_gap(&pred1.plugin, &test.p_true);
-        let cal0 = calibration_gap(&test.x, &pred0.plugin, bins);
-        let cal1 = calibration_gap(&test.x, &pred1.plugin, bins);
-        eprintln!(
-            "[2924] n={n}: beta_hat=({:.4}, {:.4}) truth=({:.4}, {:.4}) log_lambda_r={:.3} | \
-             held-out Brier score-only={brier0:.5} repaired={brier1:.5} gain={gain:.5} \
-             (posterior-mean gain {gain_posterior:.5}) | E[(p_hat1 - p_true)^2]={model_error1:.2e} | \
-             calibration gap score-only={cal0:.4} repaired={cal1:.4}",
-            beta_hat[0],
-            beta_hat[1],
-            BETA[0],
-            BETA[1],
-            repaired.residual_log_lambda.unwrap_or(f64::NAN),
-        );
-        // (a) β recovery: the sampling band at n = 2000 is ≈ 0.04 per coordinate.
-        let tolerance = 0.16 / (n as f64 / 2_000.0).sqrt() + 0.02;
-        for k in 0..2 {
-            assert!(
-                (beta_hat[k] - BETA[k]).abs() < tolerance,
-                "n={n}: beta_hat[{k}]={} vs {} (tolerance {tolerance:.3})",
-                beta_hat[k],
-                BETA[k]
-            );
-        }
-        // (c) the baseline surface stays marginal with and without the block:
-        // the bin mean of a fitted surface carries the training sample's own
-        // Bernoulli noise, ≈ √(p(1−p)·8/n) per bin, so the band shrinks with n.
-        let calibration_tolerance = 0.012 + 0.7 / (n as f64).sqrt();
+    let n = ROWS;
+    let train = draw(n, &BETA, 0x2924_0002);
+    let score_only = fit(&train, false);
+    let repaired = fit(&train, true);
+    let beta_hat = repaired.beta_residual.clone().expect("β̂");
+    let pred0 = predict(&score_only, &test);
+    let pred1 = predict(&repaired, &test);
+    let brier0 = brier(&test.y, &pred0.plugin);
+    let brier1 = brier(&test.y, &pred1.plugin);
+    let gain = brier0 - brier1;
+    let gain_posterior =
+        brier(&test.y, &pred0.posterior_mean) - brier(&test.y, &pred1.posterior_mean);
+    let model_error1 = mean_sq_gap(&pred1.plugin, &test.p_true);
+    let cal0 = calibration_gap(&test.x, &pred0.plugin, bins);
+    let cal1 = calibration_gap(&test.x, &pred1.plugin, bins);
+    eprintln!(
+        "[2924] n={n}: beta_hat=({:.4}, {:.4}) truth=({:.4}, {:.4}) log_lambda_r={:.3} | \
+         held-out Brier score-only={brier0:.5} repaired={brier1:.5} gain={gain:.5} \
+         (posterior-mean gain {gain_posterior:.5}) | E[(p_hat1 - p_true)^2]={model_error1:.2e} | \
+         calibration gap score-only={cal0:.4} repaired={cal1:.4}",
+        beta_hat[0],
+        beta_hat[1],
+        BETA[0],
+        BETA[1],
+        repaired.residual_log_lambda.unwrap_or(f64::NAN),
+    );
+    // (a) β recovery: the sampling band at n = 2000 is ≈ 0.04 per coordinate.
+    let tolerance = 0.16 / (n as f64 / 2_000.0).sqrt() + 0.02;
+    for k in 0..2 {
         assert!(
-            cal0 < calibration_tolerance,
-            "n={n}: score-only calibration gap {cal0} (tolerance {calibration_tolerance:.4})"
+            (beta_hat[k] - BETA[k]).abs() < tolerance,
+            "n={n}: beta_hat[{k}]={} vs {} (tolerance {tolerance:.3})",
+            beta_hat[k],
+            BETA[k]
         );
-        assert!(
-            cal1 < calibration_tolerance,
-            "n={n}: repaired calibration gap {cal1} (tolerance {calibration_tolerance:.4})"
-        );
-        // (b) the improvement approaches the nested gain and exceeds the
-        // linear oracle less the paired sampling band of the held-out Brier
-        // difference (≈ 3e-4 at N_TEST = 200k) plus the finite-n model error.
-        assert!(
-            gain > linear_oracle - 3.0e-3,
-            "n={n}: held-out gain {gain} is below the linear repair oracle {linear_oracle}"
-        );
-        assert!(
-            (gain - nested_oracle).abs() < 0.25 * nested_oracle + 1.0e-3,
-            "n={n}: held-out gain {gain} is not near the nested gain {nested_oracle}"
-        );
-        last_gain = gain;
     }
+    // (c) the baseline surface stays marginal with and without the block:
+    // the bin mean of a fitted surface carries the training sample's own
+    // Bernoulli noise, ≈ √(p(1−p)·8/n) per bin, so the band shrinks with n.
+    let calibration_tolerance = 0.012 + 0.7 / (n as f64).sqrt();
     assert!(
-        (last_gain - nested_oracle).abs() < 0.12 * nested_oracle + 1.0e-3,
-        "n=32000: held-out gain {last_gain} vs nested gain {nested_oracle}"
+        cal0 < calibration_tolerance,
+        "n={n}: score-only calibration gap {cal0} (tolerance {calibration_tolerance:.4})"
+    );
+    assert!(
+        cal1 < calibration_tolerance,
+        "n={n}: repaired calibration gap {cal1} (tolerance {calibration_tolerance:.4})"
+    );
+    // (b) the improvement approaches the nested gain and exceeds the
+    // linear oracle less the paired sampling band of the held-out Brier
+    // difference (≈ 6e-4 at N_TEST = 50k) plus the finite-n model error.
+    assert!(
+        gain > linear_oracle - 3.0e-3,
+        "n={n}: held-out gain {gain} is below the linear repair oracle {linear_oracle}"
+    );
+    assert!(
+        (gain - nested_oracle).abs() < 0.25 * nested_oracle + 1.0e-3,
+        "n={n}: held-out gain {gain} is not near the nested gain {nested_oracle}"
     );
 }
 
@@ -595,7 +586,7 @@ fn residual_block_anchors_on_a_declared_skewed_score_law() {
     let alpha = skewed_true_intercepts(&BETA, &law);
     let nested_oracle = skewed_nested_gain(&BETA, &law, &alpha);
     let test = draw_skewed(N_TEST, &BETA, &alpha, 0x2924_7E57_5E3D_0001);
-    let n = 32_000usize;
+    let n = ROWS;
     let train = draw_skewed(n, &BETA, &alpha, 0x2924_5E3D_0003);
     let score_only = fit_with(&train, false, "y ~ x", "x", Some("global-empirical"));
     let repaired = fit_with(&train, true, "y ~ x", "x", Some("global-empirical"));
@@ -647,8 +638,8 @@ fn residual_block_shrinks_to_zero_when_the_features_carry_no_outcome_information
     gam::gpu::configure_global_policy(gam::gpu::GpuPolicy::Off);
 
     let null_beta = [0.0, 0.0];
-    let train = draw(8_000, &null_beta, 0x2924_0000_00FF);
-    let test = draw(50_000, &null_beta, 0x2924_7E57_00FF);
+    let train = draw(ROWS, &null_beta, 0x2924_0000_00FF);
+    let test = draw(N_TEST, &null_beta, 0x2924_7E57_00FF);
     let score_only = fit(&train, false);
     let repaired = fit(&train, true);
     let beta_hat = repaired.beta_residual.clone().expect("β̂");

@@ -1098,7 +1098,6 @@ dependencies = [
  "log",
  "ndarray",
  "serde",
- "serde_json",
  "tempfile",
 ]
 
