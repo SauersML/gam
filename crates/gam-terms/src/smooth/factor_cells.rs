@@ -433,8 +433,8 @@ pub fn build_random_effect_block(
         );
     }
     let named = spec.named_cells(&frozen.cells);
-    let policy = gam_runtime::resource::ResourcePolicy::default_library();
-    spec.fits_in(policy.max_single_materialization_bytes, frozen.cells.len(), named.len())?;
+    let budget = gam_runtime::resource::MemoryGovernor::global().single_materialization_cap_bytes();
+    spec.fits_in(budget, frozen.cells.len(), named.len())?;
     let effects = spec.effects(&frozen.cells, &named);
     Ok(RandomEffectBlock { cell_of_row, width: named.len(), named, frozen, product, effects })
 }

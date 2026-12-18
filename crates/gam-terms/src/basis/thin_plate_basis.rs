@@ -104,7 +104,7 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
     let reduced_kernel_transform = fast_ab(&internal_kernel_transform, &radial_reparam);
     let base_cols = reduced_kernel_transform.ncols() + poly_cols;
     let dense_bytes = dense_design_bytes(data.nrows(), base_cols);
-    let use_lazy = should_use_lazy_spatial_design(data.nrows(), base_cols, workspace.policy());
+    let use_lazy = should_use_lazy_spatial_design(data.nrows(), base_cols, workspace.dense_limit);
     if use_lazy {
         // log::debug! — deliberate memory-saving choice, not an anomaly.
         log::debug!(
@@ -147,7 +147,6 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
                 reduced_kernel_transform.clone(),
             ]))),
             Some(Arc::new(poly_block)),
-            workspace.policy().material_policy(),
         )
         .map_err(BasisError::InvalidInput)?;
         let base_design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(

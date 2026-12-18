@@ -49,7 +49,7 @@ pub use term_design::{
     build_term_collection_derivative_design, build_term_collection_design,
     build_term_collection_prediction_design, build_term_prediction_columns,
     build_planned_term_collection_design,
-    build_term_collection_design_with_policy, frozen_term_collection_layout,
+    frozen_term_collection_layout,
     orthogonality_relative_residual_for_design, place_smooth_term,
     term_collection_has_global_intercept, term_collection_has_nonzero_anchor,
 };

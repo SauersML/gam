@@ -50,8 +50,7 @@ impl RadialPairs {
             );
         }
         let axes = if per_axis { dim } else { 1 };
-        let policy = gam_runtime::resource::ResourcePolicy::default_library();
-        if !should_cache_implicit_radial_components(n, k, axes, &policy) {
+        if !should_cache_implicit_radial_components(n, k, axes) {
             return Ok(Self::Formed(RadialSource {
                 data: Arc::new(data.to_owned()),
                 centers: Arc::new(centers.to_owned()),

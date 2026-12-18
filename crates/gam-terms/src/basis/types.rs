@@ -1525,20 +1525,15 @@ pub const SPATIAL_CENTER_CENTER_MAX_BYTES: usize = 512 * 1024 * 1024; // 512 MiB
 pub(crate) const DESIGN_CROSS_CHUNK_SIZE: usize = 1024;
 
 /// Whether the derivatives of an `n × p` design by `d` axes are kept as an operator: whether the
-/// first, second and mixed ones as matrices, about `3d` of them, would take more than
-/// `policy.max_single_materialization_bytes`. The operator takes `n · centers · d` numbers.
-pub fn should_use_implicit_operators_with_policy(
-    n: usize,
-    p: usize,
-    d: usize,
-    policy: &gam_runtime::resource::ResourcePolicy,
-) -> bool {
+/// first, second and mixed ones as matrices, about `3d` of them, would take more than the memory
+/// budget. The operator takes `n · centers · d` numbers.
+pub fn should_use_implicit_operators(n: usize, p: usize, d: usize) -> bool {
     let dense_bytes = 3usize
         .saturating_mul(n)
         .saturating_mul(p)
         .saturating_mul(d)
         .saturating_mul(8);
-    dense_bytes > policy.max_single_materialization_bytes
+    dense_bytes > gam_runtime::resource::MemoryGovernor::global().single_materialization_cap_bytes()
 }
 
 pub(crate) fn implicit_radial_cache_bytes(n: usize, k: usize, n_axes: usize) -> usize {
@@ -1547,26 +1542,17 @@ pub(crate) fn implicit_radial_cache_bytes(n: usize, k: usize, n_axes: usize) -> 
         .saturating_mul(8)
 }
 
-pub(crate) fn should_cache_implicit_radial_components(
-    n: usize,
-    k: usize,
-    n_axes: usize,
-    policy: &gam_runtime::resource::ResourcePolicy,
-) -> bool {
-    implicit_radial_cache_bytes(n, k, n_axes) <= policy.max_operator_cache_bytes
+pub(crate) fn should_cache_implicit_radial_components(n: usize, k: usize, n_axes: usize) -> bool {
+    implicit_radial_cache_bytes(n, k, n_axes)
+        <= gam_runtime::resource::MemoryGovernor::global().single_materialization_cap_bytes()
 }
 
-/// Refuse dense first and second derivatives of an `n × p` design by `d_pc` axes that the default
-/// policy wants as an operator: all of them, or those above its budget for one matrix.
+/// Refuse dense first and second derivatives of an `n × p` design by `d_pc` axes that take more
+/// than the memory budget.
 pub(crate) fn assert_no_dense_derivative_materialization(n: usize, p: usize, d_pc: usize) {
-    use gam_runtime::resource::{DerivativeStorageMode, ResourcePolicy};
     let one = dense_design_bytes(n, p);
     let needed = one.saturating_mul(d_pc.saturating_mul(d_pc.saturating_add(1)));
-    let policy = ResourcePolicy::default_library();
-    let budget = match policy.derivative_storage_mode {
-        DerivativeStorageMode::AnalyticOperatorRequired => 0,
-        DerivativeStorageMode::MaterializeIfSmall => policy.max_single_materialization_bytes,
-    };
+    let budget = gam_runtime::resource::MemoryGovernor::global().single_materialization_cap_bytes();
     // SAFETY: the caller should have taken the operator, which holds the same derivatives.
     assert!(
         needed <= budget,
@@ -1612,15 +1598,9 @@ pub(crate) fn dense_design_bytes(n: usize, p: usize) -> usize {
         .saturating_mul(std::mem::size_of::<f64>())
 }
 
-pub(crate) fn should_use_lazy_spatial_design(
-    n: usize,
-    p: usize,
-    policy: &gam_runtime::resource::ResourcePolicy,
-) -> bool {
-    matches!(
-        policy.derivative_storage_mode,
-        gam_runtime::resource::DerivativeStorageMode::AnalyticOperatorRequired
-    ) || dense_design_bytes(n, p) > policy.max_single_materialization_bytes
+/// Whether an `n × p` design is streamed where a matrix may take `dense_limit` bytes.
+pub(crate) fn should_use_lazy_spatial_design(n: usize, p: usize, dense_limit: usize) -> bool {
+    dense_design_bytes(n, p) > dense_limit
 }
 
 pub(crate) fn wrap_dense_design_with_transform(

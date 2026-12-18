@@ -4,15 +4,13 @@ use crate::faer_ndarray::{
     fast_atv, fast_av, fast_xt_diag_x_with_parallelism, pool_parallelism,
 };
 use super::gram::{certify_signed_weights, dense_diag_gram};
-use super::materialize::{allow_dense, charged_dense, required};
+use super::materialize::{charged_dense, required};
 use super::operator::{
     DenseDesignOperator, LinearOperator, quadratic_form_diag_by_rows, sequential_matmul_into,
 };
 use super::sparse_design::SparseDesignMatrix;
 use super::sparse_factor::SparseFactor;
-use gam_runtime::resource::{
-    Governed, MaterializationPolicy, MatrixMaterializationError, ResourcePolicy,
-};
+use gam_runtime::resource::{Governed, MatrixMaterializationError};
 use ndarray::{Array1, Array2, ArrayView2, ArrayViewMut2, s};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
@@ -39,10 +37,9 @@ impl LazyDense {
         Arc::as_ptr(&self.op) as *const () as usize
     }
 
-    /// The shared dense copy. A refusal says that it is not allowed, or does not fit beside what
-    /// the process holds right now: the caller then works on chunks of rows or with products.
-    fn try_dense(&self, policy: &ResourcePolicy, context: &str) -> Result<Arc<Array2<f64>>, String> {
-        allow_dense(self.op.as_ref(), policy, context)?;
+    /// The shared dense copy. A refusal says that it does not fit beside what the process holds
+    /// right now: the caller then works on chunks of rows or with products.
+    fn try_dense(&self, context: &str) -> Result<Arc<Array2<f64>>, String> {
         if let Some(memo) = self.dense_memo.get() {
             return Ok(Arc::clone(memo.as_ref()));
         }
@@ -191,15 +188,10 @@ impl DenseDesignMatrix {
     pub fn to_dense(&self) -> Array2<f64> {
         match self {
             Self::Materialized(matrix) => matrix.as_ref().clone(),
-            Self::Lazy(lazy) => {
-                let context = "DenseDesignMatrix::to_dense";
-                let policy = ResourcePolicy::default_library();
-                required(allow_dense(lazy.op.as_ref(), &policy, context));
-                match lazy.dense_memo.get() {
-                    Some(memo) => memo.as_ref().as_ref().clone(),
-                    None => required(charged_dense(lazy.op.as_ref(), context)).1,
-                }
-            }
+            Self::Lazy(lazy) => match lazy.dense_memo.get() {
+                Some(memo) => memo.as_ref().as_ref().clone(),
+                None => required(charged_dense(lazy.op.as_ref(), "DenseDesignMatrix::to_dense")).1,
+            },
         }
     }
 
@@ -210,18 +202,9 @@ impl DenseDesignMatrix {
     /// The dense copy, where its own size allows one. The size of the problem has no say: a
     /// design of 100,000 rows and four columns takes three megabytes.
     pub fn try_to_dense_arc(&self, context: &str) -> Result<Arc<Array2<f64>>, String> {
-        self.try_to_dense_arc_with_policy(context, &ResourcePolicy::default_library())
-    }
-
-    /// [`Self::try_to_dense_arc`] under the caller's own limit.
-    pub(crate) fn try_to_dense_arc_with_policy(
-        &self,
-        context: &str,
-        policy: &ResourcePolicy,
-    ) -> Result<Arc<Array2<f64>>, String> {
         match self {
             Self::Materialized(matrix) => Ok(Arc::clone(matrix)),
-            Self::Lazy(lazy) => lazy.try_dense(policy, context),
+            Self::Lazy(lazy) => lazy.try_dense(context),
         }
     }
 
@@ -322,13 +305,6 @@ impl DenseDesignOperator for DenseDesignMatrix {
 
     fn as_dense_ref(&self) -> Option<&Array2<f64>> {
         DenseDesignMatrix::as_dense_ref(self)
-    }
-
-    fn materialization_policy(&self) -> Option<MaterializationPolicy> {
-        match self {
-            Self::Materialized(_) => None,
-            Self::Lazy(lazy) => lazy.op.materialization_policy(),
-        }
     }
 
     fn row_chunk_into(

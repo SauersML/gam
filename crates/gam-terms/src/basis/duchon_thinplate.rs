@@ -2,8 +2,7 @@ use super::*;
 
 use super::invariant_tie_break::resolve_sorted_profile_tie;
 
-/// The key of the process-wide memo of Duchon bases: a hash of the data, the spec and the storage
-/// mode.
+/// The key of the process-wide memo of Duchon bases: a hash of the data and the spec.
 ///
 /// A basis does not read the response. Many models over the same rows and covariates, such as one
 /// for each outcome of a cohort, therefore share one, and building it is the expensive part. A hit
@@ -13,10 +12,10 @@ type DuchonBasisCacheKey = (u64, u64);
 #[derive(Clone)]
 struct CachedDuchonBasis {
     result: BasisBuildResult,
-    /// Whether the policy it was built under streams a design of this shape.
+    /// Whether the limit it was built under streams a design of this shape.
     ///
     /// This is not part of the key: a memory limit does not say which basis it is (#2684). A hit is
-    /// served where the asking policy takes the same route ([`route_matches_policy`]).
+    /// served where the asking workspace takes the same route ([`route_matches`]).
     route_lazy: bool,
 }
 
@@ -64,7 +63,6 @@ fn duchon_basis_cache()
 fn duchon_basis_fingerprint(
     data: ArrayView2<'_, f64>,
     spec: &DuchonBasisSpec,
-    policy: &gam_runtime::resource::ResourcePolicy,
 ) -> Option<DuchonBasisCacheKey> {
     let spec_bytes = serde_json::to_vec(spec).ok()?;
     let mut lo = DefaultHasher::new();
@@ -88,35 +86,24 @@ fn duchon_basis_fingerprint(
     for h in [&mut lo, &mut hi] {
         spec_bytes.len().hash(h);
         spec_bytes.hash(h);
-        let storage_mode = match policy.derivative_storage_mode {
-            gam_runtime::resource::DerivativeStorageMode::AnalyticOperatorRequired => 0_u8,
-            gam_runtime::resource::DerivativeStorageMode::MaterializeIfSmall => 1_u8,
-        };
-        storage_mode.hash(h);
     }
     Some((lo.finish(), hi.finish()))
 }
 
-/// Whether `policy` streams a design of this shape.
+/// Whether a design of this shape is streamed where a matrix may take `dense_limit` bytes.
 ///
 /// Insertion and lookup both ask this about the finished design. The builder decided on the width
 /// before the identifiability transform, and a lookup that asked about that one could miss forever.
-fn realized_route_is_lazy(
-    result: &BasisBuildResult,
-    policy: &gam_runtime::resource::ResourcePolicy,
-) -> bool {
-    should_use_lazy_spatial_design(result.design.nrows(), result.design.ncols(), policy)
+fn realized_route_is_lazy(result: &BasisBuildResult, dense_limit: usize) -> bool {
+    should_use_lazy_spatial_design(result.design.nrows(), result.design.ncols(), dense_limit)
 }
 
-/// Whether `policy` carries this basis as the cached one is carried.
+/// Whether a workspace with this limit carries the basis as the cached one is carried.
 ///
-/// It does not ask whether `policy` is at least as permissive, for then a caller would get a dense
-/// or a streamed design according to who came first.
-fn route_matches_policy(
-    cached: &CachedDuchonBasis,
-    policy: &gam_runtime::resource::ResourcePolicy,
-) -> bool {
-    realized_route_is_lazy(&cached.result, policy) == cached.route_lazy
+/// It does not ask whether the limit is at least as high, for then a caller would get a dense or a
+/// streamed design according to who came first.
+fn route_matches(cached: &CachedDuchonBasis, dense_limit: usize) -> bool {
+    realized_route_is_lazy(&cached.result, dense_limit) == cached.route_lazy
 }
 
 pub fn build_duchon_basiswithworkspace(
@@ -124,14 +111,14 @@ pub fn build_duchon_basiswithworkspace(
     spec: &DuchonBasisSpec,
     workspace: &mut BasisWorkspace,
 ) -> Result<BasisBuildResult, BasisError> {
-    if let Some(key) = duchon_basis_fingerprint(data, spec, workspace.policy()) {
+    if let Some(key) = duchon_basis_fingerprint(data, spec) {
         if let Some(hit) = duchon_basis_cache().get(&key) {
-            if route_matches_policy(&hit, workspace.policy()) {
+            if route_matches(&hit, workspace.dense_limit) {
                 return Ok(hit.result);
             }
         }
         let result = build_duchon_basis_uncached(data, spec, workspace)?;
-        let route_lazy = realized_route_is_lazy(&result, workspace.policy());
+        let route_lazy = realized_route_is_lazy(&result, workspace.dense_limit);
         duchon_basis_cache().insert(
             key,
             CachedDuchonBasis {
@@ -402,7 +389,7 @@ fn build_duchon_basis_uncached(
     };
     let mut radial_reparam = spec.radial_reparam.clone();
     let needs_rotation = spectral_basis.is_none() && radial_reparam.is_none();
-    let use_lazy = should_use_lazy_spatial_design(data.nrows(), base_cols, workspace.policy());
+    let use_lazy = should_use_lazy_spatial_design(data.nrows(), base_cols, workspace.dense_limit);
     let (design, identifiability_transform) = if use_lazy {
         // log::debug! — deliberate memory-saving choice, not an anomaly.
         log::debug!(
@@ -426,7 +413,6 @@ fn build_duchon_basis_uncached(
                 evaluator.clone(),
                 Some(Arc::new(gam_problem::Gauge::from_block_transforms(&[transform]))),
                 Some(polynomials.clone()),
-                workspace.policy().material_policy(),
             )
             .map_err(BasisError::InvalidInput)
         };

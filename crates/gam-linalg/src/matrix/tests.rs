@@ -1,11 +1,10 @@
 //! Every design is held to one law: its products are those of the matrix it stands for.
 
 use crate::faer_ndarray::fast_xt_diag_y;
-use super::materialize::allow_dense;
 use super::operator::{certified_quadratic_form_diag, sequential_matmul_into};
 use super::*;
 use faer::sparse::{SparseColMat, SymbolicSparseColMat, Triplet};
-use gam_runtime::resource::{MaterializationPolicy, MatrixMaterializationError, ResourcePolicy};
+use gam_runtime::resource::MatrixMaterializationError;
 use ndarray::{Array1, Array2, ArrayViewMut2, Axis, array, concatenate, s};
 use std::ops::Range;
 use std::sync::Arc;
@@ -400,16 +399,15 @@ fn conditioned_gram_keeps_its_digits_when_a_mean_dwarfs_the_spread() {
 /// Counts what is asked of a design whose dense form must never be asked for.
 struct Counting {
     values: Array2<f64>,
-    policy: Option<MaterializationPolicy>,
     forward: AtomicUsize,
     backward: AtomicUsize,
     chunks: AtomicUsize,
 }
 
 impl Counting {
-    fn new(values: Array2<f64>, policy: Option<MaterializationPolicy>) -> Arc<Self> {
+    fn new(values: Array2<f64>) -> Arc<Self> {
         let [forward, backward, chunks] = [0; 3].map(AtomicUsize::new);
-        Arc::new(Self { values, policy, forward, backward, chunks })
+        Arc::new(Self { values, forward, backward, chunks })
     }
 
     /// The forward products, the transposed ones and the row chunks since the last question.
@@ -443,10 +441,6 @@ impl LinearOperator for Counting {
 }
 
 impl DenseDesignOperator for Counting {
-    fn materialization_policy(&self) -> Option<MaterializationPolicy> {
-        self.policy.clone()
-    }
-
     fn row_chunk_into(
         &self,
         rows: Range<usize>,
@@ -468,7 +462,7 @@ impl DenseDesignOperator for Counting {
 
 #[test]
 fn a_composed_design_asks_its_parts_for_no_more_than_it_needs() {
-    let part = Counting::new(matrix(6, 3, 1.0), None);
+    let part = Counting::new(matrix(6, 3, 1.0));
     let lazy = || DenseDesignMatrix::from(Arc::clone(&part));
 
     let blocks =
@@ -502,11 +496,10 @@ fn a_composed_design_asks_its_parts_for_no_more_than_it_needs() {
     assert!(stored.as_dense_ref().is_some());
 }
 
-/// A design is written out in row chunks, only within the byte limit, and never where the policy
-/// it was built under wants it streamed.
+/// A design is written out in row chunks, and only within the memory of the process.
 #[test]
-fn a_design_is_written_out_within_its_policy() {
-    let large = Counting::new(matrix(11_000, 128, 1.0), None);
+fn a_design_is_written_out_within_the_memory() {
+    let large = Counting::new(matrix(11_000, 128, 1.0));
     let lazy = || DenseDesignMatrix::from(Arc::clone(&large));
     let chunked = DesignMatrix::Dense(lazy()).try_to_dense_by_chunks("test").expect("dense");
     assert_eq!(chunked, large.values);
@@ -516,32 +509,12 @@ fn a_design_is_written_out_within_its_policy() {
     assert!(large.asked()[2] > 1, "written out in one piece");
     assert!(lazy.as_dense_ref().is_some(), "written out twice");
 
-    let streamed = ResourcePolicy::analytic_operator_required();
-    let part = Counting::new(matrix(32, 2, 1.0), Some(streamed.material_policy()));
-    let transformed =
-        CoefficientTransformOperator::new(DenseDesignMatrix::from(Arc::clone(&part)), Array2::eye(2))
-            .expect("transform");
-    let block = DesignBlock::Dense(DenseDesignMatrix::from(Arc::new(transformed)));
-    let nested = DenseDesignMatrix::from(Arc::new(BlockDesignOperator::new(vec![block]).expect("block")));
-    let refused = nested.try_to_dense_arc("test").expect_err("a streamed design");
-    assert!(refused.contains("requires that it is streamed"), "{refused}");
-    assert_eq!(part.asked(), [0, 0, 0]);
-    let small = DenseDesignMatrix::from(matrix(300, 12, 1.0));
-    let refused = allow_dense(&small, &streamed, "Some::design").unwrap_err();
-    assert!(refused.contains("Some::design") && refused.contains("streamed"), "{refused}");
-
-    // #2684: a refusal states both numbers exactly.
-    let limit = |bytes: usize| ResourcePolicy {
-        max_single_materialization_bytes: bytes,
-        ..ResourcePolicy::default_library()
-    };
-    allow_dense(&small, &limit(28_800), "test").expect("exactly the limit");
-    let refused = allow_dense(&small, &limit(28_799), "test").unwrap_err();
-    assert!(refused.contains("28800") && refused.contains("28799"), "{refused}");
-
     // 2^49 bytes: over the memory of any machine, and refused before they are allocated.
     let empty = SparseColMat::try_new_from_triplets(1usize << 44, 4, &[]).expect("no entries");
     let refused = SparseDesignMatrix::new(empty).try_to_dense_arc("test").unwrap_err();
+    assert!(refused.contains("refusing to densify"), "{refused}");
+    let ones = BlockDesignOperator::new(vec![DesignBlock::Intercept(1 << 46)]).expect("block");
+    let refused = DenseDesignMatrix::from(Arc::new(ones)).try_to_dense_arc("test").unwrap_err();
     assert!(refused.contains("refusing to densify"), "{refused}");
 }
 
