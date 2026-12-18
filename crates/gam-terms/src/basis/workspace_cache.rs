@@ -159,8 +159,8 @@ pub(crate) fn shared_owned_data_matrix(
 /// count), regardless of the polynomial null-space dimension.
 ///
 /// This is the step that absorbs the full `C(d+r, r)`-dimensional polynomial
-/// null space.  The subsequent `spatial_parametric_constraint_block` step only
-/// removes the intercept.
+/// null space.  [`SpatialIdentifiability::transform`] then only removes the
+/// intercept.
 pub(crate) fn kernel_constraint_nullspace(
     centers: ArrayView2<'_, f64>,
     order: DuchonNullspaceOrder,
