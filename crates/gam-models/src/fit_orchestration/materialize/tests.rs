@@ -1,1497 +1,748 @@
+//! A formula, a table and a configuration become the request that is fitted, or a refusal that names
+//! what the model cannot use.
 #![cfg(test)]
 
 use super::*;
-use gam_data::ColumnKindTag::{self, Binary, Continuous};
-use gam_data::{DataSchema, SchemaColumn, load_dataset_projected};
-use gam_terms::inference::formula_dsl::parse_linkwiggle_formulaspec;
-use ndarray::Array2;
-use std::fs;
-use tempfile::tempdir;
+use crate::fit_orchestration::fit_from_formula;
+use crate::survival::lognormal_kernel::{FrailtyScale, FrailtySpec, HazardLoading};
+use gam_problem::{BlockRole, FailureCategory};
+use gam_terms::inference::formula_dsl::{LinkMode, parse_formula};
+use ndarray::{Array1, Array2, array};
 
-fn load_survival_dataset() -> gam_data::EncodedDataset {
-    let td = tempdir().expect("tempdir");
-    let data_path = td.path().join("survival.csv");
-    fs::write(
-        &data_path,
-        "entry,exit,event,x,z\n0.0,1.0,1,0.2,-0.4\n0.3,1.6,0,-0.1,0.6\n",
-    )
-    .expect("write survival csv");
-    load_dataset_projected(
-        &data_path,
-        &[
-            "entry".to_string(),
-            "exit".to_string(),
-            "event".to_string(),
-            "x".to_string(),
-            "z".to_string(),
-        ],
-    )
-    .expect("load survival dataset")
-}
-
-/// A table from its columns and its numbers, row by row.
-fn table(columns: &[(&str, ColumnKindTag)], numbers: Vec<f64>) -> Dataset {
-    let rows = numbers.len() / columns.len();
-    Dataset {
-        headers: columns.iter().map(|(name, _)| (*name).to_string()).collect(),
-        values: Array2::from_shape_vec((rows, columns.len()), numbers).expect("whole rows"),
-        schema: DataSchema {
-            columns: columns
-                .iter()
-                .map(|&(name, kind)| SchemaColumn {
-                    name: name.to_string(),
-                    kind,
-                    levels: vec![],
-                })
-                .collect(),
-        },
-        column_kinds: columns.iter().map(|&(_, kind)| kind).collect(),
-    }
-}
-
-/// Four people with an event code and one more column, `w`.
-fn survival_rows(codes: [f64; 4], w: [f64; 4]) -> Dataset {
+/// Four people with an event code and one more column, `z`.
+fn people_with(codes: [f64; 4], z: [f64; 4]) -> Dataset {
     let ages = [[40.0, 43.0], [41.0, 46.0], [42.0, 47.0], [44.0, 49.0]];
     let bmi = [22.0, 24.0, 27.0, 29.0];
-    let numbers = (0..4).flat_map(|i| [ages[i][0], ages[i][1], codes[i], bmi[i], w[i]]);
-    let names = ["age_entry", "age_exit", "event", "bmi", "w"];
-    table(&names.map(|name| (name, Continuous)), numbers.collect())
+    let rows = (0..4).map(|i| [ages[i][0], ages[i][1], codes[i], bmi[i], z[i]]);
+    Dataset::from_rows(["age_entry", "age_exit", "event", "bmi", "z"], rows)
 }
 
-/// Ignored, each of these would leave the user with another model than the one written down.
-#[test]
-fn a_term_or_argument_the_model_cannot_use_is_refused_by_name() {
-    let text = |value: &str| Some(value.to_string());
-    let plain = FitConfig::default;
-    let family = |family: &str, link: &str| FitConfig {
-        family: text(family),
-        link: (!link.is_empty()).then(|| link.to_string()),
-        ..plain()
-    };
-    let likelihood = |likelihood: &str| FitConfig {
-        survival_likelihood: text(likelihood),
-        ..plain()
-    };
-    let slope = |formula: &str| FitConfig {
+fn people() -> Dataset {
+    people_with([1.0, 0.0, 1.0, 0.0], [-1.0, -0.2, 0.3, 1.2])
+}
+
+/// Forty people followed from the time zero.
+fn follow_up() -> Dataset {
+    let rows = (0..40_u32).map(|row| {
+        let (event, t) = (row % 3 != 0, f64::from(row));
+        [0.0, 0.5 + 0.25 * t, f64::from(event), (0.7 * t).sin(), (1.9 * t).cos()]
+    });
+    Dataset::from_rows(["entry", "exit", "event", "x", "z"], rows)
+}
+
+/// Uniform numbers in [0, 1), the same on every machine.
+fn uniform(mut state: u64) -> impl FnMut() -> f64 {
+    move || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (state >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+fn text(value: &str) -> Option<String> {
+    Some(value.to_string())
+}
+
+fn likelihood(name: &str) -> FitConfig {
+    FitConfig { survival_likelihood: text(name), ..FitConfig::default() }
+}
+
+fn family(name: &str) -> FitConfig {
+    FitConfig { family: text(name), ..FitConfig::default() }
+}
+
+fn link(name: &str) -> FitConfig {
+    FitConfig { link: text(name), ..FitConfig::default() }
+}
+
+/// A marginal slope of the score `z`.
+fn slope(formula: &str) -> FitConfig {
+    FitConfig {
         slope_formula: text(formula),
         z_column: text("z"),
-        ..likelihood("marginal-slope")
-    };
-    let survival = "Surv(age_entry, age_exit, event) ~ bmi";
-    let mut cases = vec![
-        ("bmi ~ z + timewiggle(internal_knots=4)", plain(), ["timewiggle(...)", "survival"]),
-        ("bmi ~ z + survmodel(spec=net)", plain(), ["survmodel(...)", "survival"]),
-        ("bmi ~ z + linkwiggle(internal_knots=4)", plain(), ["linkwiggle(...)", "binomial"]),
-        ("bmi ~ z", family("poisson", "flexible(log)"), ["flexible(...)", "non-binomial"]),
-        (
-            "bmi ~ z + link(type=flexible(log))",
-            family("poisson", ""),
-            ["flexible(...)", "non-binomial"],
-        ),
-        (
-            "bmi ~ z",
-            FitConfig {
-                link: text("flexible(identity)"),
-                noise_formula: text("1"),
-                ..plain()
-            },
-            ["flexible(...)", "non-binomial"],
-        ),
-        (
-            "Surv(age_entry, age_exit, event) ~ bmi + z",
-            slope("1"),
-            ["survival marginal-slope reserves z column 'z'", "main formula"],
-        ),
-        (
-            survival,
-            slope("1 + z"),
-            ["survival marginal-slope reserves z column 'z'", "slope_formula"],
-        ),
-        // A likelihood the user named is not swapped for the one that has the term.
-        (
-            "Surv(age_entry, age_exit, event) ~ bmi + linkwiggle(degree=2, internal_knots=1)",
-            likelihood("transformation"),
-            ["linkwiggle(...) is not defined for", "survival_likelihood='transformation'"],
-        ),
-        (
-            survival,
-            FitConfig {
-                noise_formula: text("bmi"),
-                ..likelihood("transformation")
-            },
-            ["noise_formula requires", "the survival location-scale likelihood"],
-        ),
-    ];
-    // #1767: the default likelihood is refused too when it is named.
-    for name in ["transformation", "weibull", "location-scale", "latent"] {
-        cases.push(("bmi ~ z", likelihood(name), ["survival_likelihood", "Surv(...)"]));
+        ..FitConfig::default()
     }
-    let data = workflow_test_dataset();
+}
+
+/// The request of a Gaussian model `y ~ x` with a formula for its noise.
+fn location_scale<'a>(data: &'a Dataset, noise: &str) -> GaussianLocationScaleFitRequest<'a> {
+    let config = FitConfig { noise_formula: text(noise), ..family("gaussian") };
+    let model = materialize("y ~ x", data, &config).expect("a mean and a noise");
+    let FitRequest::GaussianLocationScale(request) = model.request else {
+        panic!("a noise formula asks for a location-scale fit");
+    };
+    request
+}
+
+fn assert_refused(data: &Dataset, cases: &[(&str, FitConfig, &[&str])]) {
     for (formula, config, expected) in cases {
-        let Err(error) = materialize(formula, &data, &config) else {
+        let Err(error) = materialize(formula, data, config) else {
             panic!("`{formula}` was accepted; expected {expected:?}");
         };
+        assert_eq!(error.failure_category(), FailureCategory::Input, "`{formula}`: {error}");
         let message = error.to_string();
-        for part in expected {
+        for part in expected.iter() {
             assert!(message.contains(part), "`{formula}`: no `{part}` in: {message}");
         }
     }
 }
 
+/// Ignored, each of these would leave the user with another model than the one written down.
+#[test]
+fn a_term_or_argument_the_model_cannot_use_is_refused_by_name() {
+    let survival = "Surv(age_entry, age_exit, event) ~ bmi";
+    let survival_slope = |formula: &str| FitConfig {
+        survival_likelihood: text("marginal-slope"),
+        ..slope(formula)
+    };
+    let noise = |formula: &str, config: FitConfig| FitConfig {
+        noise_formula: text(formula),
+        ..config
+    };
+    let scale = || FrailtyScale::Fixed { sigma: 0.5 };
+    let shifted = |config: FitConfig| FitConfig {
+        frailty: FrailtySpec::GaussianShift { scale: scale() },
+        ..noise("1", config)
+    };
+    let multiplied = |config: FitConfig| FitConfig {
+        frailty: FrailtySpec::HazardMultiplier { scale: scale(), loading: HazardLoading::Full },
+        ..noise("1", config)
+    };
+    let prior = |config: FitConfig| FitConfig {
+        penalty_block_gamma_priors: vec![("bmi".to_string(), 2.0, 1.0)],
+        ..config
+    };
+    let wiggled_slope = "1 + linkwiggle(degree=2, internal_knots=3)";
+    assert_refused(&people(), &[
+        ("bmi ~ z + timewiggle(internal_knots=4)", FitConfig::default(), &["timewiggle(...)", "survival"]),
+        ("bmi ~ z + survmodel(spec=net)", FitConfig::default(), &["survmodel(...)", "survival"]),
+        ("bmi ~ z + linkwiggle(internal_knots=4)", FitConfig::default(), &["linkwiggle(...)", "binomial"]),
+        (
+            "bmi ~ z",
+            FitConfig { family: text("poisson"), ..link("flexible(log)") },
+            &["flexible(...)", "non-binomial"],
+        ),
+        ("bmi ~ z + link(type=flexible(log))", family("poisson"), &["flexible(...)", "non-binomial"]),
+        ("bmi ~ z", noise("1", link("flexible(identity)")), &["flexible(...)", "non-binomial"]),
+        (
+            "Surv(age_entry, age_exit, event) ~ bmi + z",
+            survival_slope("1"),
+            &["survival marginal-slope reserves z column 'z'", "main formula"],
+        ),
+        (
+            survival,
+            survival_slope("1 + z"),
+            &["survival marginal-slope reserves z column 'z'", "slope_formula"],
+        ),
+        // A likelihood the user named is not swapped for the one that has the term.
+        (
+            "Surv(age_entry, age_exit, event) ~ bmi + linkwiggle(degree=2, internal_knots=1)",
+            likelihood("transformation"),
+            &["linkwiggle(...) is not defined for", "survival_likelihood='transformation'"],
+        ),
+        (
+            survival,
+            noise("bmi", likelihood("transformation")),
+            &["noise_formula requires", "the survival location-scale likelihood"],
+        ),
+        // #1767: the default likelihood is refused too when it is named.
+        ("bmi ~ z", likelihood("transformation"), &["survival_likelihood", "Surv(...)"]),
+        ("bmi ~ z", likelihood("weibull"), &["survival_likelihood", "Surv(...)"]),
+        ("bmi ~ z", likelihood("location-scale"), &["survival_likelihood", "Surv(...)"]),
+        ("bmi ~ z", likelihood("latent"), &["survival_likelihood", "Surv(...)"]),
+        // #789
+        (
+            "event ~ bmi",
+            FitConfig { family: text("transformation-normal"), ..slope("1") },
+            &["transformation-normal", "marginal-slope family controls"],
+        ),
+        // #384: the bend of a marginal slope's score or link is a cubic.
+        ("event ~ bmi", slope(wiggled_slope), &["score-warp", "degree must be 3"]),
+        ("event ~ bmi + linkwiggle(degree=4, internal_knots=3)", slope("1"), &["degree must be 3"]),
+        // The removed link names the one that learns the same properties.
+        ("event ~ bmi + link(type=sas)", FitConfig::default(), &["`sas`; use `beta-logistic`"]),
+        ("event ~ bmi + link(type=flexible(sas))", FitConfig::default(), &["`sas`; use `beta-logistic`"]),
+        ("event ~ bmi", link("sas"), &["`sas`; use `beta-logistic`"]),
+        (survival, link("sas"), &["`sas`; use `beta-logistic`"]),
+        // #3014: two links that disagree.
+        ("event ~ bmi + link(type=probit)", link("logit"), &["link(type=probit)", "link=\"logit\""]),
+        (
+            "event ~ bmi + link(type=flexible(probit))",
+            link("cloglog"),
+            &["link(type=flexible(probit))", "link=\"cloglog\""],
+        ),
+        (
+            "event ~ bmi + link(type=logit)",
+            link("blended(logit,probit)"),
+            &["link(type=logit)", "link=\"blended(logit,probit)\""],
+        ),
+        ("event ~ bmi + link(type=flexible(beta-logistic))", FitConfig::default(), &["flexible"]),
+        // #2999: a marginal slope is a probit model.
+        ("event ~ bmi + link(type=logit)", slope("1"), &["requires link(type=probit)"]),
+        ("event ~ bmi + link(type=flexible(logit))", slope("1"), &["requires link(type=probit)"]),
+        (
+            "event ~ bmi + link(type=blended(logit,probit,cloglog), rho=\"0.4,-0.1\")",
+            slope("1"),
+            &["requires link(type=probit)"],
+        ),
+        (
+            "event ~ bmi + link(type=probit)",
+            FitConfig { link: text("logit"), ..slope("1") },
+            &["the link argument names 'logit'"],
+        ),
+        (
+            "event ~ bmi",
+            FitConfig { link: text("flexible(logit)"), ..slope("1") },
+            &["the link argument names 'flexible(logit)'"],
+        ),
+        (
+            survival,
+            FitConfig { link: text("logit"), ..survival_slope("1") },
+            &["survival marginal-slope", "the link argument names 'logit'"],
+        ),
+        ("bmi ~ age_entry", shifted(FitConfig::default()), &["frailty is not supported for location-scale"]),
+        ("bmi ~ age_entry", multiplied(FitConfig::default()), &["frailty is not supported for location-scale"]),
+        ("event ~ bmi", shifted(family("binomial")), &["frailty is not supported for location-scale"]),
+        ("event ~ bmi", multiplied(family("binomial")), &["frailty is not supported for location-scale"]),
+        (
+            "bmi ~ age_entry",
+            prior(noise("age_entry", FitConfig::default())),
+            &["precision_hyperpriors is not supported for", "location-scale"],
+        ),
+        (
+            "bmi ~ s(age_entry, k=4)",
+            prior(family("transformation-normal")),
+            &["precision_hyperpriors is not supported for", "transformation-normal"],
+        ),
+        (
+            "event ~ bmi",
+            prior(slope("1")),
+            &["precision_hyperpriors is not supported for", "Bernoulli marginal-slope"],
+        ),
+        (
+            survival,
+            prior(likelihood("location-scale")),
+            &["precision_hyperpriors is not supported for", "survival_likelihood='location-scale'"],
+        ),
+        (
+            survival,
+            prior(likelihood("latent")),
+            &["precision_hyperpriors is not supported for", "survival_likelihood='latent'"],
+        ),
+        (
+            survival,
+            prior(likelihood("latent-binary")),
+            &["precision_hyperpriors is not supported for", "survival_likelihood='latent-binary'"],
+        ),
+    ]);
+}
+
 /// Nothing in these rows determines the model, so the search would walk along a flat criterion.
 #[test]
-fn survival_rows_that_cannot_be_fitted_are_refused_before_the_fit() {
-    let formula = "Surv(age_entry, age_exit, event) ~ bmi";
-    let weighted = |likelihood: Option<&str>| FitConfig {
-        survival_likelihood: likelihood.map(str::to_string),
-        weight_column: Some("w".to_string()),
-        ..FitConfig::default()
-    };
-    let cases: [(&str, Dataset, FitConfig, &[&str]); 4] = [
-        (
-            formula,
-            survival_rows([0.0; 4], [-1.0, -0.2, 0.3, 1.2]),
-            FitConfig {
-                survival_likelihood: Some("marginal-slope".to_string()),
-                slope_formula: Some("1".to_string()),
-                z_column: Some("w".to_string()),
-                ..FitConfig::default()
-            },
-            &["at least one target event"],
-        ),
-        // #2276: there are events, but every one of them has weight zero.
-        (
-            formula,
-            survival_rows([1.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.0, 1.0]),
-            weighted(None),
-            &["at least one target event with positive weight"],
-        ),
-        // #2276: the first cause has events with weight, the second has none.
-        (
-            formula,
-            survival_rows([1.0, 2.0, 1.0, 0.0], [1.0, 0.0, 1.0, 1.0]),
-            weighted(Some("transformation")),
-            &["cause 2 of 2", "positive weight"],
-        ),
-        // #2277: the event of the first row lies in an interval of no width.
-        (
-            "SurvInterval(left, right, event) ~ bmi",
-            table(
-                &["left", "right", "event", "bmi"].map(|name| (name, Continuous)),
-                vec![5.0, 5.0, 1.0, 22.0, 6.0, 9.0, 1.0, 24.0, 7.0, 10.0, 0.0, 27.0],
-            ),
-            FitConfig {
-                survival_likelihood: Some("latent".to_string()),
-                ..FitConfig::default()
-            },
-            &["requires a finite R > L", "row 1"],
-        ),
-    ];
-    for (formula, data, config, expected) in cases {
-        let Err(error) = materialize(formula, &data, &config) else {
-            panic!("`{formula}` was accepted; expected {expected:?}");
-        };
-        let message = error.to_string();
-        for part in expected {
-            assert!(message.contains(part), "no `{part}` in: {message}");
-        }
-    }
+fn rows_that_cannot_be_fitted_are_refused_before_the_fit() {
+    let survival = "Surv(age_entry, age_exit, event) ~ bmi";
+    let weighted = |config: FitConfig| FitConfig { weight_column: text("z"), ..config };
+    assert_refused(&people_with([0.0; 4], [-1.0, -0.2, 0.3, 1.2]), &[(
+        survival,
+        FitConfig { survival_likelihood: text("marginal-slope"), ..slope("1") },
+        &["at least one target event"],
+    )]);
+    // #2276: there are events, but every one of them has weight zero.
+    assert_refused(&people_with([1.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.0, 1.0]), &[(
+        survival,
+        weighted(FitConfig::default()),
+        &["at least one target event with positive weight"],
+    )]);
+    // #2276: the first cause has events with weight, the second has none.
+    assert_refused(&people_with([1.0, 2.0, 1.0, 0.0], [1.0, 0.0, 1.0, 1.0]), &[(
+        survival,
+        weighted(likelihood("transformation")),
+        &["cause 2 of 2", "positive weight"],
+    )]);
+    assert_refused(&people_with([0.0, 1.0, 0.0, 1.0], [-0.58; 4]), &[(
+        "event ~ bmi",
+        slope("1"),
+        &["z_column 'z' has zero weighted variance", "all 4 values ~= -0.580000", "a constant score"],
+    )]);
+    // #2277: the event of the first row lies in an interval of no width.
+    let intervals = Dataset::from_rows(
+        ["left", "right", "event", "bmi"],
+        [[5.0, 5.0, 1.0, 22.0], [6.0, 9.0, 1.0, 24.0], [7.0, 10.0, 0.0, 27.0]],
+    );
+    assert_refused(&intervals, &[(
+        "SurvInterval(left, right, event) ~ bmi",
+        likelihood("latent"),
+        &["requires a finite R > L", "row 1"],
+    )]);
 }
-
-/// Regression for #1790: a left-truncated `Surv(entry, exit, event)` fit under
-/// the DEFAULT `transformation` (Royston-Parmar) likelihood must center its
-/// baseline time basis at the robust interior median-exit anchor, NOT the
-/// earliest entry age.
-///
-/// Anchoring at the earliest entry under genuine left truncation
-/// (`entry > 0`) leaves the centered baseline linear-trend column
-/// `X(exit) − X(anchor)` large and one-signed across all rows — the unpenalized
-/// polynomial null space of the time penalty — which inflates the time-block
-/// seed score by orders of magnitude and rails the transformation-survival
-/// smoothing selection into a degenerate, covariate-flat baseline (predicted
-/// cumulative hazard ~10³× too large, survival collapsing to 0, covariate
-/// dependence erased). The marginal-slope path already anchors at the median
-/// exit for exactly this reason (#751); the fix extends that robust anchor to
-/// every time-basis-carrying likelihood whenever the data is left-truncated.
-///
-/// This asserts the resolved `time_anchor` equals the median exit (a robust
-/// interior time) rather than the earliest entry age. Before the fix it was the
-/// earliest entry (0.5); after, the median exit (3.0).
-#[test]
-fn survival_transformation_left_truncated_uses_median_exit_anchor() {
-    let td = tempdir().expect("tempdir");
-    let data_path = td.path().join("left_truncated.csv");
-    // Constant entry = 0.5 (genuine left truncation), five spread exits with an
-    // odd count so the median exit is exactly the middle value 3.0.
-    fs::write(
-        &data_path,
-        "entry,exit,event,x\n\
-         0.5,1.0,1,-0.8\n\
-         0.5,2.0,0,0.4\n\
-         0.5,3.0,1,-0.2\n\
-         0.5,4.0,1,0.7\n\
-         0.5,5.0,0,0.1\n",
-    )
-    .expect("write left-truncated csv");
-    let data = load_dataset_projected(
-        &data_path,
-        &[
-            "entry".to_string(),
-            "exit".to_string(),
-            "event".to_string(),
-            "x".to_string(),
-        ],
-    )
-    .expect("load left-truncated dataset");
-
-    // `FitConfig::default()` leaves `survival_likelihood` unset (`None`), and
-    // every frontend resolves the one canonical default `"transformation"`
-    // (Royston-Parmar) at the `resolved_survival_likelihood` seam (#2301).
-    // Request it explicitly here so the test pins the mode independently of
-    // that seam.
-    let mut config = FitConfig::default();
-    config.survival_likelihood = Some("transformation".to_string());
-
-    let materialized = materialize("Surv(entry, exit, event) ~ x", &data, &config)
-        .expect("left-truncated transformation survival should materialize");
-    let FitRequest::SurvivalTransformation(request) = materialized.request else {
-        panic!("expected a survival transformation request under the default likelihood");
-    };
-
-    let anchor = request.spec.time_anchor;
-    // Median of {1,2,3,4,5} exits.
-    let median_exit = 3.0_f64;
-    let earliest_entry = 0.5_f64;
-    assert!(
-        (anchor - median_exit).abs() < 1e-9,
-        "left-truncated transformation fit must center at the robust median-exit \
-         anchor ({median_exit}), got {anchor}; the earliest-entry anchor \
-         ({earliest_entry}) is the #1790 defect that rails the smoothing selection"
-    );
-    assert!(
-        (anchor - earliest_entry).abs() > 1e-6,
-        "anchor must not fall back to the earliest entry age under left truncation"
-    );
-}
-
-/// #2470 round trip: the survival time basis a payload persists must be the one
-/// the fit was materialized with, never a second derivation from the same
-/// `FitConfig`.
-///
-/// `materialize_survival` switches the time anchor to the robust interior
-/// median exit whenever the data is left-truncated (#751/#1790), for EVERY
-/// time-basis-carrying likelihood. The save path used to re-derive the anchor
-/// with `resolve_survival_time_anchor_value`, which unconditionally takes the
-/// earliest entry — so a left-truncated location-scale model persisted an
-/// anchor its own fit never centered at, and `survival::predict` (which
-/// re-centers the design at the persisted anchor for `LocationScale`) then
-/// evaluated the basis in a different affine frame than the coefficients were
-/// fitted in.
-///
-/// `MaterializedModel::survival_time_basis` carries the realised snapshot so
-/// the two cannot disagree. Here the anchor must be the median exit (5.0), not
-/// the earliest entry (0.5).
-#[test]
-fn materialized_survival_time_basis_carries_the_left_truncated_anchor_2470() {
-    let td = tempdir().expect("tempdir");
-    let data_path = td.path().join("left_truncated_locscale.csv");
-    // Constant entry = 0.5 (genuine left truncation); nine spread exits so the
-    // median exit is exactly the middle value 5.0 and differs sharply from the
-    // earliest entry.
-    fs::write(
-        &data_path,
-        "entry,exit,event,x\n\
-         0.5,1.0,1,-0.8\n\
-         0.5,2.0,0,0.4\n\
-         0.5,3.0,1,-0.2\n\
-         0.5,4.0,1,0.7\n\
-         0.5,5.0,0,0.1\n\
-         0.5,6.0,1,-0.5\n\
-         0.5,7.0,1,0.9\n\
-         0.5,8.0,0,-0.3\n\
-         0.5,9.0,1,0.2\n",
-    )
-    .expect("write left-truncated csv");
-    let data = load_dataset_projected(
-        &data_path,
-        &[
-            "entry".to_string(),
-            "exit".to_string(),
-            "event".to_string(),
-            "x".to_string(),
-        ],
-    )
-    .expect("load left-truncated dataset");
-
-    // A `linkwiggle(...)` term routes the survival formula to the
-    // location-scale request — the variant whose save path carried the defect.
-    let materialized = materialize(
-        "Surv(entry, exit, event) ~ x + linkwiggle(degree=2, internal_knots=1)",
-        &data,
-        &FitConfig::default(),
-    )
-    .expect("left-truncated survival location-scale should materialize");
-    assert!(
-        matches!(
-            materialized.request,
-            FitRequest::SurvivalLocationScale(_)
-        ),
-        "linkwiggle(...) must route to the survival location-scale request"
-    );
-
-    let carried = materialized
-        .survival_time_basis
-        .expect("a survival materialization must carry its realised time basis");
-    let median_exit = 5.0_f64;
-    let earliest_entry = 0.5_f64;
-    assert!(
-        (carried.anchor - median_exit).abs() < 1e-9,
-        "the carried time basis must record the robust median-exit anchor \
-         ({median_exit}) the fit centered at, got {}",
-        carried.anchor
-    );
-    assert!(
-        (carried.anchor - earliest_entry).abs() > 1e-6,
-        "the carried anchor must not be the earliest entry ({earliest_entry}) — that \
-         is the re-derived value the save path used to persist"
-    );
-}
-
-/// Speed F6: a saved standard GAM carries only O(p²) state and term metadata,
-/// never per-row training data, so its size does not grow with the training
-/// rows. The same formula is fit at two training sizes; the longest array
-/// anywhere in the serialized payload must be the same length at both, and the
-/// exact full-conformal field must hold only the p × p frozen penalty. Before
-/// the fix the payload persisted the training design and response for the
-/// conformal set and the final PIRLS working weights and response (twice, once
-/// under `unified` and once under `fit_result`), each of length n.
-#[test]
-fn saved_standard_payload_carries_no_per_row_training_data() {
-    use crate::inference::model_payload_builders::fit_formula_to_payload;
-
-    fn longest_array(value: &serde_json::Value) -> usize {
-        match value {
-            serde_json::Value::Array(items) => items
-                .iter()
-                .map(longest_array)
-                .max()
-                .unwrap_or(0)
-                .max(items.len()),
-            serde_json::Value::Object(fields) => {
-                fields.values().map(longest_array).max().unwrap_or(0)
-            }
-            _ => 0,
-        }
-    }
-
-    let td = tempdir().expect("tempdir");
-    let formula = "y ~ s(x1, k=6) + s(x2, k=6)".to_string();
-    let fit_at = |n: u32| {
-        let data_path = td.path().join(format!("rows_{n}.csv"));
-        let mut csv = String::from("y,x1,x2\n");
-        for i in 0..n {
-            let t = f64::from(i) / f64::from(n);
-            let x1 = t * 10.0;
-            let x2 = f64::from((i * 7) % 40) / 4.0;
-            let y = (x1 * 0.7).sin() * 2.0 + (x2 * 0.4).cos() + 0.3 * (f64::from(i) * 1.7).sin();
-            csv.push_str(&format!("{y:.6},{x1:.6},{x2:.6}\n"));
-        }
-        fs::write(&data_path, csv).expect("write training csv");
-        let data = load_dataset_projected(
-            &data_path,
-            &["y".to_string(), "x1".to_string(), "x2".to_string()],
-        )
-        .expect("load training dataset");
-        let payload = fit_formula_to_payload(formula.clone(), &data, &FitConfig::default())
-            .expect("gaussian fit should materialize and fit");
-        serde_json::to_value(&payload).expect("payload serializes")
-    };
-    let small_rows = 400u32;
-    let large_rows = 4 * small_rows;
-    let small = fit_at(small_rows);
-    let large = fit_at(large_rows);
-
-    let conformal = large
-        .get("full_conformal")
-        .and_then(serde_json::Value::as_object)
-        .expect("an eligible gaussian fit persists its exact full-conformal penalty");
-    // The field holds the p × p frozen penalty, the fit's smoothing-parameter
-    // count (a scalar, gam#3296) and no component blocks: no labeled rows.
-    assert_eq!(
-        conformal.keys().collect::<Vec<_>>(),
-        vec!["components", "penalty_count", "s_lambda"],
-        "the exact full-conformal field must persist only the frozen penalty and its count"
-    );
-    assert_eq!(conformal["components"], serde_json::json!([]));
-    assert_eq!(
-        conformal.get("penalty_count").and_then(serde_json::Value::as_u64),
-        Some(4),
-        "the conformal penalty count is the fit's four smoothing parameters \
-         (two smooths, each carrying a wiggliness and a null-space penalty under \
-         the default double penalty)"
-    );
-    assert!(
-        longest_array(&large) < small_rows as usize,
-        "a saved standard payload must hold no array as long as the training rows \
-         (longest array {} at n={large_rows})",
-        longest_array(&large)
-    );
-    assert_eq!(
-        longest_array(&small),
-        longest_array(&large),
-        "the longest array in the saved payload must not depend on the training rows"
-    );
-}
-
-fn workflow_test_dataset() -> Dataset {
-    table(
-        &[("age_entry", Continuous), ("age_exit", Continuous), ("event", Binary), ("bmi", Continuous), ("z", Continuous)],
-        vec![
-            40.0, 43.0, 1.0, 22.0, -1.0,
-            41.0, 46.0, 0.0, 24.0, -0.2,
-            42.0, 47.0, 1.0, 27.0, 0.3,
-            44.0, 49.0, 0.0, 29.0, 1.2,
-        ],
-    )
-}
-
-/// #1590 end to end: a cause-specific Weibull fit through the public entry point
-/// must converge on the real `x_exit` time-basis geometry, whose dead columns the
-/// identifiability step must leave to their penalty.
-#[test]
-fn competing_risks_weibull_fit_is_reachable_1590() {
-    let n = 320usize;
-    // Deterministic synthetic competing-risks data (LCG, no external RNG dep) of
-    // the same shape as the issue repro: two cause-specific exponential hazards
-    // depending on a centered age covariate plus independent censoring.
-    let mut state: u64 = 0x9E3779B97F4A7C15;
-    let mut unif = || {
-        // SplitMix64 → (0, 1).
-        state = state.wrapping_add(0x9E3779B97F4A7C15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
-        z ^= z >> 31;
-        ((z >> 11) as f64 + 0.5) / (1u64 << 53) as f64
-    };
-    let mut values = Array2::<f64>::zeros((n, 4)); // entry, exit, event, age
-    for i in 0..n {
-        let age = 40.0 + 35.0 * unif();
-        let x = (age - 55.0) / 10.0;
-        // Cause-specific exponential event times via inverse-CDF (-ln(u)/rate)
-        // plus independent exponential censoring, matching the issue repro.
-        let rate1 = (-3.0 + 0.25 * x).exp();
-        let rate2 = (-3.2 - 0.20 * x).exp();
-        let t1 = -unif().ln() / rate1;
-        let t2 = -unif().ln() / rate2;
-        let c = -unif().ln() * 22.0;
-        let exit = t1.min(t2).min(c) + 0.1;
-        let event = if t1 < t2 && t1 < c {
-            1.0
-        } else if t2 < t1 && t2 < c {
-            2.0
-        } else {
-            0.0
-        };
-        values[[i, 0]] = 0.0;
-        values[[i, 1]] = exit;
-        values[[i, 2]] = event;
-        values[[i, 3]] = age;
-    }
-
-    let data = table(
-        &["entry", "exit", "event", "age"].map(|name| (name, Continuous)),
-        values.into_iter().collect(),
-    );
-    let config = FitConfig {
-        survival_likelihood: Some("weibull".to_string()),
-        ..FitConfig::default()
-    };
-
-    let result = crate::fit_orchestration::fit_from_formula(
-        "Surv(entry, exit, event) ~ age",
-        &data,
-        &config,
-    );
-    let fit_result = match result {
-        Ok(r) => r,
-        Err(e) => {
-            let err = e.to_string();
-            assert!(
-                !err.contains("beta length mismatch"),
-                "competing-risks Weibull fit must not abort on a reduced-width/raw-width beta \
-                 mismatch (#1590); got: {err}"
-            );
-            panic!("competing-risks Weibull fit failed (#1590): {err}");
-        }
-    };
-
-    // The fit must not merely complete — it must actually estimate. Recover the
-    // per-cause coefficient blocks and verify the cause-specific structure was
-    // learned, not left at the pooled seed (the pre-fix failure mode kept every
-    // coefficient pinned at its initial value behind a singular dead-column
-    // Hessian).
-    let FitResult::SurvivalTransformation(surv) = fit_result else {
-        panic!("competing-risks Weibull fit must return a SurvivalTransformation result (#1590)");
-    };
-    assert_eq!(
-        surv.fit.blocks.len(),
-        2,
-        "two competing causes must yield two coefficient blocks"
-    );
-    // Layout per cause: [β0 = Weibull shape (slope on log t), β1 = covariate
-    // intercept (baseline level), β2 = age]. The linear time basis is the single
-    // column `log t`: its former constant column was exactly confounded with the
-    // covariate intercept and is no longer built (#2301), so there is no dead
-    // coefficient left to pin. The data-generating cause-specific log-rates are
-    // +0.25·(age−55)/10 for cause 1 and −0.20·(age−55)/10 for cause 2, i.e. the
-    // raw-age coefficient is +0.025 for cause 1 and −0.020 for cause 2.
-    let beta1 = &surv.fit.blocks[0].beta;
-    let beta2 = &surv.fit.blocks[1].beta;
-    assert_eq!(
-        beta1.len(),
-        3,
-        "cause 1 must carry [shape, intercept, age] (#1590, #2301)"
-    );
-    assert_eq!(
-        beta2.len(),
-        3,
-        "cause 2 must carry [shape, intercept, age] (#1590, #2301)"
-    );
-    // Shape recovered near 1 (exponential cause-specific hazards).
-    for (c, b) in [beta1, beta2].iter().enumerate() {
-        assert!(
-            b[0] > 0.5 && b[0] < 1.6,
-            "cause {} Weibull shape β0 must be ~1 for exponential data, got {}",
-            c + 1,
-            b[0]
-        );
-    }
-    // The qualitative cause-specific effect must be recovered: cause 1's hazard
-    // RISES with age, cause 2's FALLS — opposite-signed age coefficients.
-    assert!(
-        beta1[2] > 0.0,
-        "cause 1 age effect must be positive (hazard rises with age), got {}",
-        beta1[2]
-    );
-    assert!(
-        beta2[2] < 0.0,
-        "cause 2 age effect must be negative (hazard falls with age), got {}",
-        beta2[2]
-    );
-    // And the two causes must be genuinely DISTINCT fits, not a degenerate copy.
-    assert!(
-        (beta1[2] - beta2[2]).abs() > 0.01,
-        "cause-specific age effects must differ (distinct fits), got {} vs {}",
-        beta1[2],
-        beta2[2]
-    );
-}
-
-/// #1561 incidental bug: the Gaussian location-scale joint fit must not abort
-/// (panic or hard-error) when the scale smooth is requested at a larger basis
-/// size (`bs='tps', k>=20`). The owner's #1561 investigation reported a
-/// joint-Newton refusal there — a robustness failure that is independent of
-/// the (research-grade) scale-block λ-selection metric. A valid model spec
-/// must always either fit or return a catchable error, never panic. This
-/// reproduction fits the #1561 heteroscedastic-sinusoid fixture with the scale
-/// formula at k = 20, 25 and 30 and asserts that every fit succeeds.
-#[test]
-fn issue_1561_locscale_large_scale_basis_does_not_crash_joint_newton() {
-    let n = 200usize;
-    let two_pi = 2.0 * std::f64::consts::PI;
-
-    // Same seed-42 LCG fixture as the gating metric test, reproduced tool-free.
-    let mut state: u64 = 42;
-    let mut next_unit = || -> f64 {
-        state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        ((state >> 11) as f64) / ((1u64 << 53) as f64)
-    };
-    let mut x: Vec<f64> = (0..n).map(|_| next_unit()).collect();
-    x.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    let mut z: Vec<f64> = Vec::with_capacity(n);
-    while z.len() < n {
-        let u1 = next_unit().max(1e-300);
-        let u2 = next_unit();
-        let r = (-2.0 * u1.ln()).sqrt();
-        z.push(r * (two_pi * u2).cos());
-        if z.len() < n {
-            z.push(r * (two_pi * u2).sin());
-        }
-    }
-    let mu_true = |t: f64| (two_pi * t).sin();
-    let sigma_true = |t: f64| 0.1 + 0.2 * (two_pi * t).sin();
-    let y: Vec<f64> = (0..n)
-        .map(|i| mu_true(x[i]) + sigma_true(x[i]) * z[i])
-        .collect();
-
-    let td = tempdir().expect("tempdir");
-    let data_path = td.path().join("locscale.csv");
-    let mut csv = String::from("x,y\n");
-    for i in 0..n {
-        csv.push_str(&format!("{:.17e},{:.17e}\n", x[i], y[i]));
-    }
-    fs::write(&data_path, csv).expect("write locscale csv");
-    let data = load_dataset_projected(&data_path, &["x".to_string(), "y".to_string()])
-        .expect("load locscale dataset");
-
-    // Sweep the scale-basis size across and above the k>=20 boundary the owner
-    // reported as the joint-Newton crash region.
-    for k in [20usize, 25, 30] {
-        let config = FitConfig {
-            family: Some("gaussian".to_string()),
-            noise_formula: Some(format!("1 + s(x, bs='tps', k={k})")),
-            ..FitConfig::default()
-        };
-
-        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::fit_orchestration::fit_from_formula("y ~ s(x, bs='tps')", &data, &config)
-        }));
-        let result = caught.unwrap_or_else(|payload| {
-            // The payload IS the evidence: without it this reports only that
-            // something unwound, which is the least useful half of the finding.
-            let detail = payload
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| payload.downcast_ref::<&str>().copied())
-                .unwrap_or("<panic payload was not a string>");
-            panic!(
-                "#1561: location-scale fit with a k={k} scale smooth PANICKED inside the \
-                 joint-Newton solver; a valid model spec must fit or return a catchable error, \
-                 never unwind: {detail}"
-            )
-        });
-        match result {
-            Ok(_) => {}
-            Err(error) => {
-                panic!("#1561: location-scale fit with a k={k} scale smooth failed: {error}")
-            }
-        }
-    }
-}
-
-#[test]
-fn issue_789_transformation_normal_rejects_marginal_slope_controls_before_dispatch() {
-    let data = workflow_test_dataset();
-    let config = FitConfig {
-        family: Some("transformation-normal".to_string()),
-        slope_formula: Some("1".to_string()),
-        z_column: Some("z".to_string()),
-        ..FitConfig::default()
-    };
-
-    let err = materialize("event ~ bmi", &data, &config).err();
-    assert!(
-        matches!(
-            err,
-            Some(WorkflowError::TransformationNormalConflict {
-                conflict: TransformationNormalConflict::MarginalSlopeControls,
-            })
-        ),
-        "transformation_normal must not steal marginal-slope fits: the refusal must be the typed \
-         marginal-slope conflict, got {:?}",
-        err.map(|error| error.to_string())
-    );
-}
-
-#[test]
-fn location_scale_refuses_an_active_frailty_it_cannot_realize() {
-    use crate::survival::lognormal_kernel::{FrailtyScale, FrailtySpec, HazardLoading};
-    let data = workflow_test_dataset();
-    let frailties = [
-        FrailtySpec::GaussianShift {
-            scale: FrailtyScale::Fixed { sigma: 0.5 },
-        },
-        FrailtySpec::HazardMultiplier {
-            scale: FrailtyScale::Fixed { sigma: 0.5 },
-            loading: HazardLoading::Full,
-        },
-    ];
-    for (formula, family) in [("bmi ~ age_entry", None), ("event ~ bmi", Some("binomial"))] {
-        for frailty in frailties.clone() {
-            let config = FitConfig {
-                family: family.map(str::to_string),
-                noise_formula: Some("1".to_string()),
-                frailty,
-                ..FitConfig::default()
-            };
-            let err = materialize(formula, &data, &config).err();
-            assert!(
-                matches!(&err, Some(WorkflowError::InvalidConfig { reason })
-                    if reason.contains("frailty is not supported for location-scale")),
-                "{formula}: a location-scale fit must refuse a frailty it would drop, got {:?}",
-                err.map(|error| error.to_string())
-            );
-        }
-    }
-    // Without a frailty the same requests still materialize.
-    for (formula, family) in [("bmi ~ age_entry", None), ("event ~ bmi", Some("binomial"))] {
-        let config = FitConfig {
-            family: family.map(str::to_string),
-            noise_formula: Some("1".to_string()),
-            ..FitConfig::default()
-        };
-        materialize(formula, &data, &config)
-            .unwrap_or_else(|error| panic!("{formula}: location-scale without frailty: {error}"));
-    }
-}
-
-/// A formula's beta-logistic link is fitted with its two shape parameters. Without both options it
-/// silently stayed the logit (#2094).
-#[test]
-fn a_formula_asks_for_the_shape_of_a_beta_logistic_link_2094() {
-    let formula = "event ~ bmi + link(type=beta-logistic)";
-    let data = workflow_test_dataset();
-    let materialized = materialize(formula, &data, &FitConfig::default())
-        .unwrap_or_else(|error| panic!("{formula}: {error}"));
-    let FitRequest::Standard(request) = materialized.request else {
-        panic!("expected a standard fit request");
-    };
-    assert!(request.options.beta_logistic.is_some());
-    assert!(request.options.optimize_beta_logistic);
-}
-
-/// The `sas` link is gone, and its refusal names the link that learns the same properties, for a
-/// formula, for the `link` argument and for a survival fit.
-#[test]
-fn the_removed_sas_link_names_its_replacement() {
-    let data = workflow_test_dataset();
-    let argument = FitConfig { link: Some("sas".to_string()), ..FitConfig::default() };
-    for (formula, config) in [
-        ("event ~ bmi + link(type=sas)", FitConfig::default()),
-        ("event ~ bmi + link(type=flexible(sas))", FitConfig::default()),
-        ("event ~ bmi", argument.clone()),
-        ("Surv(age_entry, age_exit, event) ~ bmi", argument),
-    ] {
-        let error = match materialize(formula, &data, &config) {
-            Ok(_) => panic!("`{formula}` must be refused"),
-            Err(error) => error.to_string(),
-        };
-        assert!(error.contains("unknown link `sas`; use `beta-logistic`"), "`{formula}`: {error}");
-    }
-}
-
-#[test]
-fn materialize_bernoulli_marginal_slope_prunes_redundant_scalar_term() {
-    let data = table(
-        &[("event", Binary), ("x", Continuous), ("constant_spline_col", Continuous), ("prs_z", Continuous), ("PC1", Continuous), ("PC2", Continuous), ("PC3", Continuous)],
-        vec![
-            0.0, -2.0, 1.0, -1.2, -1.0, 0.2, 0.7,
-            1.0, -1.0, 1.0, -0.4, -0.4, -0.3, 0.5,
-            0.0, 0.0, 1.0, 0.1, 0.1, 0.4, -0.2,
-            1.0, 1.0, 1.0, 0.5, 0.7, -0.6, 0.3,
-            0.0, 2.0, 1.0, 1.1, 1.2, 0.9, 0.0,
-            1.0, 3.0, 1.0, 1.7, 1.6, -0.8, -0.4,
-        ],
-    );
-    let config = FitConfig {
-        slope_formula: Some("matern(PC1, PC2, PC3, centers=3)".to_string()),
-        z_column: Some("prs_z".to_string()),
-        ..FitConfig::default()
-    };
-    let materialized = materialize(
-        "event ~ matern(PC1, PC2, PC3, centers=3) + x + constant_spline_col",
-        &data,
-        &config,
-    )
-    .expect("BMS materialization should prune the redundant scalar term");
-    let MaterializedModel {
-        request,
-        inference_notes,
-        unidentified_scalar_terms,
-        ..
-    } = materialized;
-    let FitRequest::BernoulliMarginalSlope(request) = request else {
-        panic!("expected Bernoulli marginal-slope request");
-    };
-    let kept: Vec<&str> = request
-        .spec
-        .marginalspec
-        .linear_terms
-        .iter()
-        .map(|term| term.name.as_str())
-        .collect();
-    assert_eq!(kept, vec!["x"]);
-    assert_eq!(request.spec.marginalspec.smooth_terms.len(), 1);
-    assert_eq!(request.spec.slopespec.smooth_terms.len(), 1);
-    assert!(
-        inference_notes
-            .iter()
-            .any(|note| note.contains("constant_spline_col")),
-        "materialization should report the removed redundant scalar term; notes={inference_notes:?}"
-    );
-    // #2627: the removal is published as a typed record naming the formula, the
-    // term and the residual that decided it, not only as note text.
-    assert_eq!(
-        unidentified_scalar_terms
-            .iter()
-            .map(|removed| (removed.formula.as_str(), removed.term.as_str()))
-            .collect::<Vec<_>>(),
-        vec![("bernoulli marginal-slope marginal formula", "constant_spline_col")],
-        "the removed scalar term must be published as a typed record"
-    );
-    assert!(
-        unidentified_scalar_terms
-            .iter()
-            .all(|removed| removed.residual_norm <= removed.tolerance),
-        "each record carries the residual that fell inside its rank tolerance: {unidentified_scalar_terms:?}"
-    );
-}
-
-#[test]
-fn materialize_bernoulli_marginal_slope_rejects_constrained_redundant_scalar_term() {
-    let data = table(
-        &[("event", Binary), ("x", Continuous), ("constant_spline_col", Continuous), ("prs_z", Continuous)],
-        vec![
-            0.0, -2.0, 1.0, -1.2,
-            1.0, -1.0, 1.0, -0.4,
-            0.0, 0.0, 1.0, 0.1,
-            1.0, 1.0, 1.0, 0.5,
-            0.0, 2.0, 1.0, 1.1,
-            1.0, 3.0, 1.0, 1.7,
-        ],
-    );
-    let config = FitConfig {
-        slope_formula: Some("1".to_string()),
-        z_column: Some("prs_z".to_string()),
-        ..FitConfig::default()
-    };
-    let err = match materialize(
-        "event ~ x + linear(constant_spline_col, min=0.0)",
-        &data,
-        &config,
-    ) {
-        Ok(_) => panic!("constrained duplicate scalar term must be rejected, not pruned"),
-        Err(err) => err,
-    };
-    let msg = err.to_string();
-    assert!(
-        msg.contains("constrained linear term 'constant_spline_col' is redundant"),
-        "error should explain that the constrained duplicate scalar cannot be pruned: {msg}"
-    );
-}
-
-#[test]
-fn bernoulli_marginal_slope_prune_drops_penalized_redundant_scalar_term() {
-    let data = table(
-        &[("event", Binary), ("constant_spline_col", Continuous)],
-        vec![
-            0.0, 1.0,
-            1.0, 1.0,
-            0.0, 1.0,
-            1.0, 1.0,
-        ],
-    );
-    let mut spec = TermCollectionSpec {
-        linear_terms: vec![LinearTermSpec {
-            name: "constant_spline_col".to_string(),
-            feature_cols: vec![1],
-            double_penalty: true,
-            coefficient_geometry: gam_terms::smooth::LinearCoefficientGeometry::Unconstrained,
-            coefficient_min: None,
-            coefficient_max: None,
-            frozen_function_mass: None,
-        }],
-        random_effect_terms: vec![],
-        smooth_terms: vec![],
-        level: Default::default(),
-    };
-    let mut notes = crate::fit_orchestration::FitNotes::default();
-    let removed = prune_unidentified_linear_terms_for_marginal_slope(
-        &mut spec,
-        &data,
-        "test BMS formula",
-        &mut notes,
-    )
-    .expect("a ridge-carrying duplicate scalar term is pruned like an unpenalized one");
-    assert_eq!(
-        removed
-            .iter()
-            .map(|record| (record.formula.as_str(), record.term.as_str()))
-            .collect::<Vec<_>>(),
-        vec![("test BMS formula", "constant_spline_col")],
-        "the prune returns the typed record of what it removed"
-    );
-    assert!(
-        spec.linear_terms.is_empty(),
-        "the duplicate scalar direction must be pruned, not left for its ridge to identify: {:?}",
-        spec.linear_terms
-            .iter()
-            .map(|term| term.name.as_str())
-            .collect::<Vec<_>>()
-    );
-    assert!(
-        notes.iter().any(|note| note.contains("constant_spline_col")),
-        "materialization should report the pruned ridge-carrying term; notes={notes:?}"
-    );
-}
-
-#[test]
-fn materialize_bernoulli_marginal_slope_names_constant_z_column() {
-    let data = table(
-        &[("event", Binary), ("bmi", Continuous), ("prs_z", Continuous)],
-        vec![
-            0.0, 22.0, -0.58,
-            1.0, 24.0, -0.58,
-            0.0, 27.0, -0.58,
-            1.0, 29.0, -0.58,
-        ],
-    );
-    let config = FitConfig {
-        slope_formula: Some("1".to_string()),
-        z_column: Some("prs_z".to_string()),
-        ..FitConfig::default()
-    };
-
-    let err = match materialize("event ~ bmi", &data, &config) {
-        Ok(_) => panic!("constant z_column should be rejected before BMS integration"),
-        Err(err) => err,
-    };
-    let msg = err.to_string();
-    assert!(
-        msg.contains("z_column 'prs_z' has zero weighted variance"),
-        "error should name the constant z_column and diagnose weighted variance: {msg}"
-    );
-    assert!(
-        msg.contains("all 4 values ~= -0.580000"),
-        "error should summarize the observed constant value: {msg}"
-    );
-    assert!(
-        msg.contains("weighted_sd=0.000000e0") && msg.contains("n=4"),
-        "error should report weighted_sd and n: {msg}"
-    );
-    assert!(
-            msg.contains(
-                "bernoulli-marginal-slope cannot identify a covariate-varying slope from a constant score"
-            ),
-            "error should explain why the input is invalid: {msg}"
-        );
-    assert!(
-        !msg.contains("requires z with positive finite weighted standard deviation"),
-        "workflow should surface the input-style message instead of the generic BMS normalization error: {msg}"
-    );
-}
-
-#[test]
-fn linkwiggle_noncubic_degree_is_rejected_at_the_routing_boundary_issue_384() {
-    // #384: the score-warp / link-deviation block is realized by a structurally
-    // *cubic* I-spline runtime, so only `degree == 3` is realizable. The shared
-    // parser stays general (it also feeds the arbitrary-degree `timewiggle` /
-    // location-scale monotone basis), so a non-cubic `linkwiggle(degree=k)`
-    // parses fine — the cubic-only contract must be enforced UP FRONT at the
-    // marginal-slope routing boundary, not deep inside the fit where it
-    // surfaced as a cryptic "structural deviation runtime is cubic; degree must
-    // be 3" IntegrationError after expensive setup.
-    use crate::fit_orchestration::route_marginal_slope_deviation_blocks;
-
-    for deg in [1usize, 2, 4, 10] {
-        let mut options = std::collections::BTreeMap::new();
-        options.insert("degree".to_string(), deg.to_string());
-        options.insert("internal_knots".to_string(), "3".to_string());
-        let raw = format!("linkwiggle(degree={deg}, internal_knots=3)");
-        let spec = parse_linkwiggle_formulaspec(&options, &raw)
-            .expect("non-cubic wiggle degree must still parse at the shared layer");
-        assert_eq!(
-            spec.degree, deg,
-            "parser must carry the degree through verbatim"
-        );
-
-        // slope_formula = linkwiggle(...) is the score-warp route the Python
-        // marginal-slope path uses.
-        let err = route_marginal_slope_deviation_blocks(None, Some(&spec))
-            .err()
-            .expect("non-cubic linkwiggle must be rejected before any fit");
-        assert!(
-            err.contains("degree must be 3"),
-            "rejection must name the cubic-only contract, got: {err}"
-        );
-        assert!(
-            err.contains("score-warp"),
-            "rejection must identify the score-warp / link-deviation block, got: {err}"
-        );
-
-        // The main-formula link-deviation route is gated identically.
-        let err_main = route_marginal_slope_deviation_blocks(Some(&spec), None)
-            .err()
-            .expect("non-cubic link-deviation must be rejected before any fit");
-        assert!(err_main.contains("degree must be 3"));
-    }
-
-    // The realizable cubic degree routes successfully (no false rejection).
-    let mut cubic_opts = std::collections::BTreeMap::new();
-    cubic_opts.insert("degree".to_string(), "3".to_string());
-    cubic_opts.insert("internal_knots".to_string(), "3".to_string());
-    let cubic = parse_linkwiggle_formulaspec(&cubic_opts, "linkwiggle(degree=3, internal_knots=3)")
-        .expect("cubic linkwiggle parses");
-    let routing = route_marginal_slope_deviation_blocks(None, Some(&cubic))
-        .expect("cubic degree must route without error");
-    assert!(routing.score_warp.is_some());
-    assert_eq!(routing.score_warp.unwrap().degree, 3);
-}
-
-#[test]
-fn survival_location_scale_wiggle_rejects_unsupported_inverse_link() {
-    let data = workflow_test_dataset();
-    let materialized = materialize(
-            "Surv(age_entry, age_exit, event) ~ bmi + linkwiggle(degree=4, internal_knots=3, penalty_order=1)",
-            &data,
-            &FitConfig::default(),
-        )
-        .expect("workflow materialization should succeed");
-
-    let MaterializedModel { request, .. } = materialized;
-    let FitRequest::SurvivalLocationScale(mut request) = request else {
-        panic!("expected survival location-scale request");
-    };
-    request.spec.inverse_link =
-        InverseLink::BetaLogistic(BetaLogisticState::at(0.1, 0.0));
-
-    // Through the fit boundary: the refusal keeps its category (#2937).
-    let err = match fit_model(FitRequest::SurvivalLocationScale(request)) {
-        Ok(_) => panic!("survival link wiggle should reject unsupported inverse links"),
-        Err(e) => e,
-    };
-    assert_eq!(err.failure_category(), gam_problem::FailureCategory::Input, "{err}");
-    assert_eq!(err.variant_name(), "FitFailure::Input", "{err}");
-    let err = err.to_string();
-
-    assert!(err.contains("survival link wiggle"));
-    assert!(err.contains("does not support"));
-}
-
-// #371: survival-only / binomial-only DSL controls must be *rejected* in a
-// non-survival main formula, not parsed-and-silently-dropped. The bug was
-// that `parsed.timewiggle` / `parsed.survivalspec` are consumed only by
-// `materialize_survival`, and an explicit `linkwiggle(...)` is wired into
-// the fit only on the binomial arm, so a Gaussian formula carrying any of
-// these accepted the term and then ignored it — the user got an ordinary
-// GAM while believing they had configured a time-varying / wiggled model.
 
 /// Each of these fitted the same model with and without the setting.
 #[test]
 fn a_survival_setting_the_fit_does_not_read_is_refused() {
-    let rows = (0..40)
-        .map(|row| {
-            let exit = 0.5 + 0.25 * f64::from(row);
-            let fields = [0.0, exit, f64::from(row % 3 != 0), (f64::from(row) * 0.7).sin()];
-            csv::StringRecord::from(fields.map(|value| value.to_string()).to_vec())
-        })
-        .collect();
-    let headers = ["entry", "exit", "event", "x"].map(str::to_string).to_vec();
-    let data = gam_data::encode_recordswith_inferred_schema(headers, rows).expect("encode the rows");
-    let survival = |likelihood: &str| FitConfig {
-        survival_likelihood: Some(likelihood.to_string()),
-        ..FitConfig::default()
-    };
+    let data = follow_up();
     let law = |config: FitConfig| FitConfig {
         survival_distribution: "gumbel".to_string(),
         ..config
     };
-    let plain = "Surv(entry, exit, event) ~ x";
-    let gompertz = |config: FitConfig| FitConfig {
-        baseline_target: "gompertz".to_string(),
+    let baseline = |target: &str, config: FitConfig| FitConfig {
+        baseline_target: target.to_string(),
         ..config
     };
-    let cases = [
-        (plain, law(survival("transformation")), "a residual distribution"),
-        (plain, law(survival("weibull")), "a residual distribution"),
+    let plain = "Surv(entry, exit, event) ~ x";
+    let warped = "Surv(entry, exit, event) ~ x + timewiggle(internal_knots=2)";
+    let instead_of_a_warp = "let the scale vary with noise_formula";
+    assert_refused(&data, &[
+        (plain, law(likelihood("transformation")), &["a residual distribution"]),
+        (plain, law(likelihood("weibull")), &["a residual distribution"]),
         (
             "Surv(entry, exit, event) ~ x + survmodel(distribution=gaussian)",
-            survival("transformation"),
-            "a residual distribution",
+            likelihood("transformation"),
+            &["a residual distribution"],
         ),
         (
             plain,
-            FitConfig {
-                link: Some("logit".to_string()),
-                ..law(survival("location-scale"))
-            },
-            "a link already fixes the residual law",
+            FitConfig { link: text("logit"), ..law(likelihood("location-scale")) },
+            &["a link already fixes the residual law"],
         ),
-        (plain, gompertz(survival("weibull")), "supports only baseline_target"),
+        (plain, baseline("gompertz", likelihood("weibull")), &["supports only baseline_target"]),
         (
             plain,
-            FitConfig {
-                baseline_rate: Some(0.1),
-                ..survival("weibull")
-            },
-            "does not use baseline_rate",
+            FitConfig { baseline_rate: Some(0.1), ..likelihood("weibull") },
+            &["does not use baseline_rate"],
         ),
         (
             plain,
-            FitConfig {
-                baseline_scale: Some(2.0),
-                ..survival("transformation")
-            },
-            "'linear' does not use baseline parameters",
+            FitConfig { baseline_scale: Some(2.0), ..likelihood("transformation") },
+            &["'linear' does not use baseline parameters"],
         ),
         (
             plain,
             FitConfig {
                 baseline_makeham: Some(0.1),
-                ..gompertz(survival("transformation"))
+                ..baseline("gompertz", likelihood("transformation"))
             },
-            "'gompertz' does not use baseline_scale or baseline_makeham",
+            &["'gompertz' does not use baseline_scale or baseline_makeham"],
         ),
         (
             plain,
-            FitConfig {
-                time_num_internal_knots: 4,
-                ..survival("weibull")
-            },
-            "time_num_internal_knots would be ignored",
+            FitConfig { time_num_internal_knots: 4, ..likelihood("weibull") },
+            &["time_num_internal_knots would be ignored"],
         ),
         (
             "Surv(entry, exit, event) ~ 1 + timewiggle(internal_knots=2)",
             FitConfig {
                 time_degree: 2,
-                z_column: Some("x".to_string()),
-                ..gompertz(survival("marginal-slope"))
+                z_column: text("x"),
+                ..baseline("gompertz", likelihood("marginal-slope"))
             },
-            "time_degree would be ignored",
+            &["time_degree would be ignored"],
         ),
-    ];
-    for (formula, config, expected) in cases {
-        let message = match materialize(formula, &data, &config) {
-            Ok(_) => panic!("`{formula}` was accepted; expected `{expected}`"),
-            Err(error) => error.to_string(),
-        };
-        assert!(message.contains(expected), "expected `{expected}`, got: {message}");
-    }
-    let read = [
-        law(survival("location-scale")),
-        FitConfig {
-            baseline_scale: Some(2.0),
-            baseline_shape: Some(1.2),
-            baseline_target: "weibull".to_string(),
-            ..survival("weibull")
-        },
-        FitConfig {
-            baseline_rate: Some(0.1),
-            time_num_internal_knots: 4,
-            ..gompertz(survival("transformation"))
-        },
-    ];
-    for config in read {
-        materialize(plain, &data, &config)
+        (
+            warped,
+            baseline("weibull", likelihood("transformation")),
+            &["not defined for survival_likelihood='transformation'", "a penalized monotone spline"],
+        ),
+        (
+            warped,
+            baseline("weibull", likelihood("weibull")),
+            &["not defined for survival_likelihood='weibull'", "use survival_likelihood='transformation'"],
+        ),
+        (
+            warped,
+            baseline("weibull", likelihood("location-scale")),
+            &["not defined for survival_likelihood='location-scale'", instead_of_a_warp],
+        ),
+        (
+            warped,
+            FitConfig {
+                noise_formula: text("x"),
+                ..baseline("weibull", likelihood("location-scale"))
+            },
+            &["not defined for survival_likelihood='location-scale'", instead_of_a_warp],
+        ),
+    ]);
+    for (formula, config) in [
+        (plain, law(likelihood("location-scale"))),
+        (
+            plain,
+            FitConfig {
+                baseline_scale: Some(2.0),
+                baseline_shape: Some(1.2),
+                ..baseline("weibull", likelihood("weibull"))
+            },
+        ),
+        (
+            plain,
+            FitConfig {
+                baseline_rate: Some(0.1),
+                time_num_internal_knots: 4,
+                ..baseline("gompertz", likelihood("transformation"))
+            },
+        ),
+        (
+            warped,
+            FitConfig {
+                z_column: text("z"),
+                ..baseline("weibull", likelihood("marginal-slope"))
+            },
+        ),
+    ] {
+        materialize(formula, &data, &config)
             .unwrap_or_else(|error| panic!("a setting this fit reads was refused: {error}"));
     }
 }
 
+/// A refusal inside the fit reaches Python as the exception of its category (#2937).
 #[test]
-fn timewiggle_is_refused_where_the_survival_fit_has_no_time_warp() {
-    let data = load_survival_dataset();
-    let request = |likelihood: &str, noise: Option<&str>, z: Option<&str>| {
-        let config = FitConfig {
-            survival_likelihood: Some(likelihood.to_string()),
-            baseline_target: "weibull".to_string(),
-            noise_formula: noise.map(str::to_string),
-            z_column: z.map(str::to_string),
-            ..FitConfig::default()
-        };
-        materialize(
-            "Surv(entry, exit, event) ~ x + timewiggle(internal_knots=2)",
-            &data,
-            &config,
-        )
-        .map(|model| matches!(model.request, FitRequest::SurvivalMarginalSlope(_)))
-        .map_err(|err| err.to_string())
+fn a_refusal_inside_a_survival_fit_keeps_its_category() {
+    let data = follow_up();
+    let latent = |name: &str| FitConfig {
+        baseline_target: "weibull".to_string(),
+        frailty: FrailtySpec::HazardMultiplier {
+            scale: FrailtyScale::Fixed { sigma: 0.5 },
+            loading: HazardLoading::Full,
+        },
+        ..likelihood(name)
     };
-    for (likelihood, noise, instead) in [
-        ("transformation", None, "already carries a penalized monotone spline"),
-        ("weibull", None, "use survival_likelihood='transformation'"),
-        ("location-scale", None, "let the scale vary with noise_formula"),
-        ("location-scale", Some("x"), "let the scale vary with noise_formula"),
+    let plain = "Surv(entry, exit, event) ~ x";
+    let wiggled = "Surv(entry, exit, event) ~ x + linkwiggle(degree=3, internal_knots=3)";
+    for (formula, config) in [
+        (plain, FitConfig { z_column: text("z"), ..likelihood("marginal-slope") }),
+        (plain, latent("latent")),
+        (plain, latent("latent-binary")),
+        (wiggled, likelihood("location-scale")),
     ] {
-        let err =
-            request(likelihood, noise, None).expect_err("a term the fit does not read is refused");
-        assert!(
-            err.contains(&format!("not defined for survival_likelihood='{likelihood}'"))
-                && err.contains(instead),
-            "{err}"
-        );
-    }
-    assert_eq!(request("marginal-slope", None, Some("z")), Ok(true));
-}
-
-fn gaussian_location_scale_dataset() -> Dataset {
-    // A mildly heteroscedastic, monotone-in-x signal with enough rows for a
-    // stable mean+scale fit and a small wiggle basis.
-    let n = 48usize;
-    let mut records: Vec<csv::StringRecord> = Vec::with_capacity(n);
-    for i in 0..n {
-        let x = -2.0 + 4.0 * (i as f64) / ((n - 1) as f64);
-        // Deterministic, smooth response; the σ-model is intercept-only so
-        // the test stays small while still exercising both blocks.
-        let y = 0.7 * x + 0.3 * (1.3 * x).sin();
-        records.push(csv::StringRecord::from(vec![
-            format!("{y:.17e}"),
-            format!("{x:.17e}"),
-        ]));
-    }
-    gam_data::encode_recordswith_inferred_schema(vec!["y".to_string(), "x".to_string()], records)
-        .expect("encode gaussian location-scale dataset")
-}
-
-fn small_wiggle_cfg() -> LinkWiggleFormulaSpec {
-    LinkWiggleFormulaSpec {
-        degree: 3,
-        num_internal_knots: 3,
-        // Keep this orchestration-parity fixture on the full-rank anchored
-        // order-one function metric. An order-two penalty has an affine null
-        // space, making posterior propriety an unrelated fixture precondition.
-        penalty_orders: vec![1],
-        double_penalty: false,
+        let name = config.survival_likelihood.clone();
+        let mut request = materialize(formula, &data, &config)
+            .unwrap_or_else(|error| panic!("{name:?}: {error}"))
+            .request;
+        match &mut request {
+            FitRequest::SurvivalMarginalSlope(request) => request.spec.weights[0] = -1.0,
+            FitRequest::LatentSurvival(request) => request.spec.weights[0] = -1.0,
+            FitRequest::LatentBinary(request) => request.spec.weights[0] = -1.0,
+            // A link that its wiggle cannot bend.
+            FitRequest::SurvivalLocationScale(request) => {
+                request.spec.inverse_link =
+                    InverseLink::BetaLogistic(BetaLogisticState::at(0.1, 0.0));
+            }
+            _ => panic!("{name:?} has a request of its own"),
+        }
+        let Err(error) = fit_model(request) else {
+            panic!("{name:?}: the fit accepted what it cannot use");
+        };
+        assert_eq!(error.failure_category(), FailureCategory::Input, "{name:?}: {error}");
     }
 }
 
-/// Standardize a Gaussian location-scale spec by the same response factor the
-/// engine applies internally (`fit_gaussian_location_scale_model`): fit on
-/// `y / s` and `mean_offset / s` so the fixed log-σ soft floor is scale-relative
-/// (#884). Returns the factor `s` used (1.0 ⇒ no standardization needed).
-///
-/// This lets the reference flow exercise the *identical* model contract as the
-/// engine — both standardize, fit the longhand pilot/refit terms, then rescale
-/// back to raw units — so the engine-vs-reference equivalence stays an honest
-/// orchestration check rather than comparing two different σ-floor models.
-fn standardize_gaussian_spec_like_engine(spec: &mut LocationScaleTermSpec) -> f64 {
-    let s = gaussian_response_sample_std(spec.y.view()).max(1e-6);
-    if s != 1.0 {
-        spec.y.mapv_inplace(|v| v / s);
-        spec.mean_offset.mapv_inplace(|v| v / s);
-    }
-    s
-}
-
-/// #1561: the raw remap carries the change of units on the precision side in one
-/// of two representations of one saved state. It either rescales the precision
-/// (the gauge's active coordinates are the saved coordinates) or composes the unit
-/// map into the gauge and leaves the precision as solved (a reduced active frame).
-/// Forced onto one identity-gauge fit, the two must agree on every quantity a
-/// consumer reads, or one representation is wrong.
+/// A link stands in the formula or in the argument, and `flexible(...)` counts in either
+/// (#2999, #3014).
 #[test]
-fn gaussian_location_scale_raw_remap_representations_agree_1561() {
-    let n = 48usize;
-    let mut records: Vec<csv::StringRecord> = Vec::with_capacity(n);
-    for i in 0..n {
-        let x = -2.0 + 4.0 * (i as f64) / ((n - 1) as f64);
-        let y = 140.0 * (0.7 * x + 0.3 * (1.3 * x).sin());
-        records.push(csv::StringRecord::from(vec![
-            format!("{y:.17e}"),
-            format!("{x:.17e}"),
-        ]));
+fn a_link_is_read_in_the_formula_and_in_the_argument() {
+    use gam_problem::LinkFunction::{Logit, Probit};
+    for (term, argument, expected) in [
+        ("", None, None),
+        (" + link(type=probit)", None, Some((Probit, false))),
+        ("", Some("probit"), Some((Probit, false))),
+        (" + link(type=probit)", Some("probit"), Some((Probit, false))),
+        (" + link(type=flexible(probit))", None, Some((Probit, true))),
+        ("", Some("flexible(probit)"), Some((Probit, true))),
+        (" + link(type=probit)", Some("flexible(probit)"), Some((Probit, true))),
+        (" + link(type=flexible(probit))", Some("probit"), Some((Probit, true))),
+        ("", Some("logit"), Some((Logit, false))),
+        (" + link(type=flexible(logit))", None, Some((Logit, true))),
+    ] {
+        let parsed = parse_formula(&format!("y ~ x{term}")).expect("a formula");
+        let read = |choice: LinkChoice| (choice.link, matches!(choice.mode, LinkMode::Flexible));
+        let choice = super::validation::resolve_link_spellings(parsed.linkspec.as_ref(), argument)
+            .unwrap_or_else(|error| panic!("{term} {argument:?}: {error}"));
+        assert_eq!(choice.map(read), expected, "{term} {argument:?}");
+        if expected.is_none_or(|(link, _)| link == Probit) {
+            let (base, choice) = super::marginal_slope::resolve_marginal_slope_link(
+                parsed.linkspec.as_ref(),
+                argument,
+                "bernoulli marginal-slope",
+            )
+            .unwrap_or_else(|error| panic!("{term} {argument:?}: {error}"));
+            assert_eq!(base, InverseLink::Standard(StandardLink::Probit));
+            assert_eq!(choice.map(read), expected, "marginal slope: {term} {argument:?}");
+        }
     }
-    let data =
-        gam_data::encode_recordswith_inferred_schema(vec!["y".to_string(), "x".to_string()], records)
-            .expect("encode scaled gaussian location-scale dataset");
-    let config = FitConfig {
-        family: Some("gaussian".to_string()),
-        noise_formula: Some("1".to_string()),
-        ..FitConfig::default()
+}
+
+/// A flexible link is the default link deviation of a marginal slope. A `linkwiggle(...)` with its
+/// own settings goes before it (#2999).
+#[test]
+fn a_flexible_link_is_the_link_deviation_of_a_marginal_slope() {
+    let data = people();
+    for (response, likelihood) in [
+        ("event", None),
+        ("Surv(age_entry, age_exit, event)", text("marginal-slope")),
+    ] {
+        let deviation = |terms: &str, link: Option<&str>| {
+            let config = FitConfig {
+                link: link.map(str::to_string),
+                survival_likelihood: likelihood.clone(),
+                ..slope("1")
+            };
+            let model = materialize(&format!("{response} ~ bmi{terms}"), &data, &config)
+                .unwrap_or_else(|error| panic!("{response}{terms} {link:?}: {error}"));
+            let deviation = match model.request {
+                FitRequest::BernoulliMarginalSlope(request) => request.spec.link_dev,
+                FitRequest::SurvivalMarginalSlope(request) => request.spec.link_dev,
+                _ => panic!("{response} asks for a marginal slope"),
+            };
+            deviation.map(|config| format!("{config:?}"))
+        };
+        assert_eq!(deviation("", None), None);
+        assert_eq!(deviation("", Some("probit")), None);
+        let default = deviation(" + linkwiggle()", None);
+        assert!(default.is_some());
+        assert_eq!(deviation("", Some("flexible(probit)")), default);
+        let own = " + linkwiggle(degree=3, internal_knots=9, penalty_order=1)";
+        assert_ne!(deviation(own, None), default);
+        assert_eq!(deviation(own, Some("flexible(probit)")), deviation(own, None));
+    }
+}
+
+/// Both options are needed: without them the link silently stayed the logit (#2094).
+#[test]
+fn a_formula_asks_for_the_shape_of_a_beta_logistic_link() {
+    let data = people();
+    let formula = "event ~ bmi + link(type=beta-logistic)";
+    let model = materialize(formula, &data, &FitConfig::default()).expect("a learned link");
+    let FitRequest::Standard(request) = model.request else {
+        panic!("expected a standard fit request");
     };
-    let materialized =
-        materialize("y ~ x", &data, &config).expect("gaussian location-scale materialization");
-    let FitRequest::GaussianLocationScale(request) = materialized.request else {
-        panic!("expected a Gaussian location-scale request");
+    assert!(request.options.beta_logistic.is_some() && request.options.optimize_beta_logistic);
+}
+
+/// A column that repeats the level is left out and reported (#2627). With a bound it says something
+/// the level does not, so it is refused.
+#[test]
+fn a_marginal_slope_leaves_out_a_column_that_repeats_the_level() {
+    let rows = (0..6_u32).map(|row| {
+        let t = f64::from(row);
+        [f64::from(row % 2), t - 2.0, 1.0, 0.6 * t - 1.2]
+    });
+    let data = Dataset::from_rows(["event", "x", "same", "z"], rows);
+    let model = materialize("event ~ x + same", &data, &slope("1")).expect("a marginal slope");
+    let FitRequest::BernoulliMarginalSlope(request) = model.request else {
+        panic!("expected a Bernoulli marginal-slope request");
     };
-    let GaussianLocationScaleFitRequest {
-        data: req_data,
-        spec,
-        options,
-        kappa_options,
-        ..
-    } = request;
-    let mut spec = spec;
-    let raw_offsets = GaussianLocationScaleRawOffsets::of(&spec);
-    let s = standardize_gaussian_spec_like_engine(&mut spec);
-    let sigma_floor =
-        crate::sigma_link::gaussian_resolution_sigma_floor(spec.y.view(), spec.weights.view())
-            .expect("gaussian location-scale resolution σ floor");
-    assert!(
-        (s - 1.0).abs() > 10.0,
-        "fixture response scale must make the remap non-trivial, got s={s}"
-    );
-    // The production workflow (`fit_location_scale_with_optional_wiggle`) fits with
-    // `compute_covariance = true`, so the remap always meets a published covariance.
-    let mut options = options;
-    options.compute_covariance = true;
-    let fit = fit_gaussian_location_scale_terms(req_data, spec, &options, &kappa_options)
-        .expect("standardized gaussian location-scale terms fit");
-    assert!(
-        fit.fit
-            .geometry
-            .as_ref()
-            .expect("terms fit carries saved geometry")
-            .coefficient_gauge
-            .is_identity(),
-        "the equivalence fixture must be an identity-gauge fit"
-    );
-    let wrap = |fit| GaussianLocationScaleFitResult {
-        fit,
+    let kept = &request.spec.marginalspec.linear_terms;
+    assert_eq!(kept.iter().map(|term| term.name.as_str()).collect::<Vec<_>>(), ["x"]);
+    assert!(model.inference_notes.iter().any(|note| note.contains("same")));
+    let [removed] = model.unidentified_scalar_terms.as_slice() else {
+        panic!("one record: {:?}", model.unidentified_scalar_terms);
+    };
+    assert_eq!(removed.formula, "bernoulli marginal-slope marginal formula");
+    assert_eq!(removed.term, "same");
+    assert!(removed.residual_norm <= removed.tolerance);
+    assert_refused(&data, &[(
+        "event ~ x + linear(same, min=0.0)",
+        slope("1"),
+        &["constrained linear term 'same' is redundant"],
+    )]);
+}
+
+/// Centred at the earliest entry, the linear column of the time basis has one sign in all rows, and
+/// the survival curve collapsed (#1790). The saved model has the centre of the fit, not one derived
+/// a second time (#2470).
+#[test]
+fn a_left_truncated_fit_is_centred_at_the_median_exit() {
+    let rows = (1..=9_u32).map(|row| {
+        let exit = f64::from(row);
+        [0.5, exit, f64::from(row % 3 != 2), (0.9 * exit).sin()]
+    });
+    let data = Dataset::from_rows(["entry", "exit", "event", "x"], rows);
+    for terms in ["x", "x + linkwiggle(degree=2, internal_knots=1)"] {
+        let formula = format!("Surv(entry, exit, event) ~ {terms}");
+        let model = materialize(&formula, &data, &FitConfig::default())
+            .unwrap_or_else(|error| panic!("{formula}: {error}"));
+        let saved = model.survival_time_basis.expect("the time basis of the fit").anchor;
+        let fitted = match &model.request {
+            FitRequest::SurvivalTransformation(request) => request.spec.time_anchor,
+            FitRequest::SurvivalLocationScale(_) => saved,
+            _ => panic!("{formula}: expected a transformation or a location-scale fit"),
+        };
+        assert!((fitted - 5.0).abs() < 1e-9 && saved == fitted, "{formula}: {fitted}, {saved}");
+    }
+}
+
+/// The longest list in a saved model has the same length for 400 rows and for 1,600, so no list
+/// holds a number per row. The training design, the response and the working weights once did.
+#[test]
+fn a_saved_model_does_not_grow_with_the_training_rows() {
+    fn longest_list(value: &serde_json::Value) -> usize {
+        match value {
+            serde_json::Value::Array(items) => {
+                items.iter().map(longest_list).max().unwrap_or(0).max(items.len())
+            }
+            serde_json::Value::Object(fields) => fields.values().map(longest_list).max().unwrap_or(0),
+            _ => 0,
+        }
+    }
+    let [small, large] = [400_u32, 1600].map(|rows| {
+        let rows = (0..rows).map(|row| {
+            let x1 = 10.0 * f64::from(row) / f64::from(rows);
+            let x2 = f64::from((row * 7) % 40) / 4.0;
+            let noise = 0.3 * (1.7 * f64::from(row)).sin();
+            [2.0 * (0.7 * x1).sin() + (0.4 * x2).cos() + noise, x1, x2]
+        });
+        let data = Dataset::from_rows(["y", "x1", "x2"], rows);
+        let formula = "y ~ s(x1, k=6) + s(x2, k=6)".to_string();
+        let saved = crate::inference::model_payload_builders::fit_formula_to_payload(
+            formula,
+            &data,
+            &FitConfig::default(),
+        )
+        .expect("a Gaussian fit");
+        let saved = serde_json::to_value(&saved).expect("a saved model");
+        assert!(saved["full_conformal"].is_object(), "conformal intervals need their penalty");
+        longest_list(&saved)
+    });
+    assert!(small == large && large < 400, "{small} against {large}");
+}
+
+/// The time basis of a Weibull fit has columns without data. The fit of two causes stopped at them
+/// (#1590); their coefficients belong to the penalty.
+#[test]
+fn a_weibull_fit_of_two_causes_finds_the_effect_on_each() {
+    let mut uniform = uniform(7);
+    let mut wait = |rate: f64| -uniform().max(1e-300).ln() / rate;
+    let rows = (0..320_u32).map(|row| {
+        let age = 40.0 + 35.0 * f64::from(row) / 319.0;
+        let x = (age - 55.0) / 10.0;
+        let first = wait((-3.0 + 0.5 * x).exp());
+        let second = wait((-3.2 - 0.5 * x).exp());
+        let censored = wait(1.0 / 22.0);
+        let exit = first.min(second).min(censored);
+        let event = if exit == first { 1.0 } else if exit == second { 2.0 } else { 0.0 };
+        [0.0, exit + 0.1, event, age]
+    });
+    let data = Dataset::from_rows(["entry", "exit", "event", "age"], rows);
+    let formula = "Surv(entry, exit, event) ~ age";
+    let fit = fit_from_formula(formula, &data, &likelihood("weibull"))
+        .unwrap_or_else(|error| panic!("{error}"));
+    let FitResult::SurvivalTransformation(fit) = fit else {
+        panic!("expected a transformation fit");
+    };
+    assert_eq!(fit.fit.blocks.len(), 2, "one block for each cause");
+    for (block, effect) in fit.fit.blocks.iter().zip([0.05, -0.05]) {
+        // The shape, the level and the effect of a year.
+        assert_eq!(block.beta.len(), 3);
+        assert!((0.5..1.6).contains(&block.beta[0]), "shape {}", block.beta[0]);
+        assert!((block.beta[2] - effect).abs() < 0.035, "{} against {effect}", block.beta[2]);
+    }
+}
+
+/// A smooth of the noise with twenty or more functions stopped the joint fit (#1561).
+#[test]
+fn a_noise_smooth_may_have_many_functions() {
+    let mut uniform = uniform(42);
+    let mut x: Vec<f64> = (0..200).map(|_| uniform()).collect();
+    x.sort_by(f64::total_cmp);
+    let turn = std::f64::consts::TAU;
+    let rows = x.chunks(2).flat_map(|pair| {
+        let radius = (-2.0 * uniform().max(1e-300).ln()).sqrt();
+        let angle = turn * uniform();
+        let row = |x: f64, z: f64| [x, (turn * x).sin() + (0.1 + 0.2 * (turn * x).sin()) * z];
+        [row(pair[0], radius * angle.cos()), row(pair[1], radius * angle.sin())]
+    });
+    let data = Dataset::from_rows(["x", "y"], rows);
+    for functions in [20, 25, 30] {
+        let config = FitConfig {
+            noise_formula: Some(format!("1 + s(x, bs='tps', k={functions})")),
+            ..family("gaussian")
+        };
+        if let Err(error) = fit_from_formula("y ~ s(x, bs='tps')", &data, &config) {
+            panic!("k={functions}: {error}");
+        }
+    }
+}
+
+/// `y / s` with `log σ` lowered by `ln s` is the model of `y`. Without a level in the noise formula
+/// no coefficient can take the shift, and the published σ was that of `y / s`.
+#[test]
+fn a_noise_formula_without_a_level_is_fitted_in_the_units_of_the_response() {
+    let rows = (0..48_u32).map(|row| {
+        let x = -2.0 + 4.0 * f64::from(row) / 47.0;
+        [x, 0.7 * x + 0.3 * (1.3 * x).sin()]
+    });
+    let data = Dataset::from_rows(["x", "y"], rows);
+    let units = 25.0_f64;
+    let mut raw = location_scale(&data, "0 + x");
+    raw.spec.y *= units;
+    let mut lowered = location_scale(&data, "0 + x");
+    lowered.spec.noise_offset -= units.ln();
+    let [raw, lowered] = [raw, lowered]
+        .map(|request| fit_gaussian_location_scale_model(request).expect("a fit without a level"));
+    assert_eq!(raw.fit.fit.blocks.len(), 2);
+    for (raw, lowered) in raw.fit.fit.blocks.iter().zip(&lowered.fit.fit.blocks) {
+        let factor = if matches!(raw.role, BlockRole::Scale) { 1.0 } else { units };
+        for (raw, lowered) in raw.beta.iter().zip(&lowered.beta) {
+            let expected = factor * lowered;
+            let error = (raw - expected).abs();
+            assert!(error <= 1e-5 * (1.0 + expected.abs()), "{raw} against {expected}");
+        }
+    }
+}
+
+/// The change of units goes into the precision or into the gauge in front of it. Both are the same
+/// fit: the same coefficients and covariances, and precisions that the gauge carries into each other
+/// (#1561, #2623). The mode of a constrained fit follows its coefficients.
+#[test]
+fn both_ways_to_carry_the_units_give_one_fit() {
+    let units = 140.0_f64;
+    let rows = (0..48_u32).map(|row| {
+        let x = -2.0 + 4.0 * f64::from(row) / 47.0;
+        [x, 0.7 * x + 0.3 * (1.3 * x).sin()]
+    });
+    let data = Dataset::from_rows(["x", "y"], rows);
+    let mut request = location_scale(&data, "1");
+    request.options.compute_covariance = true;
+    let offsets = GaussianLocationScaleRawOffsets::of(&request.spec);
+    let fit = fit_gaussian_location_scale_terms(
+        request.data,
+        request.spec,
+        &request.options,
+        &request.kappa_options,
+    )
+    .expect("a mean and a noise");
+    let result = || GaussianLocationScaleFitResult {
+        fit: fit.clone(),
         wiggle: None,
         response_scale: 1.0,
-        sigma_floor,
+        sigma_floor: 0.0,
     };
-    let mut rescaled = wrap(fit.clone());
-    let mut composed = wrap(fit.clone());
-    let mut constrained = wrap(fit);
-    rescale_gaussian_location_scale_to_raw_with_units(
-        &mut rescaled,
-        s,
-        ActiveFrameUnits::RescalePrecision,
-        &raw_offsets,
-    )
-    .expect("rescaled representation");
-    rescale_gaussian_location_scale_to_raw_with_units(
-        &mut composed,
-        s,
-        ActiveFrameUnits::ComposeIntoGauge,
-        &raw_offsets,
-    )
-    .expect("composed representation");
-    let (a, b) = (&rescaled.fit.fit, &composed.fit.fit);
+    let [rescaled, composed] = [ActiveFrameUnits::RescalePrecision, ActiveFrameUnits::ComposeIntoGauge]
+        .map(|way| {
+            let mut result = result();
+            rescale_gaussian_location_scale_to_raw_with_units(&mut result, units, way, &offsets)
+                .unwrap_or_else(|error| panic!("{way:?}: {error}"));
+            result.fit.fit
+        });
+    assert_eq!(rescaled.beta, composed.beta);
+    assert!(rescaled.covariance_conditional.is_some() && rescaled.beta_standard_errors().is_some());
+    assert_eq!(rescaled.covariance_conditional, composed.covariance_conditional);
+    assert_eq!(rescaled.covariance_corrected, composed.covariance_corrected);
+    assert_eq!(rescaled.beta_standard_errors(), composed.beta_standard_errors());
 
-    // Raw coefficients, raw covariance and SE bands: what predictions and
-    // intervals read. The conditional covariance and SEs must be published, so
-    // their agreement is not `None == None`.
-    assert_eq!(a.blocks.len(), b.blocks.len());
-    for (block_a, block_b) in a.blocks.iter().zip(&b.blocks) {
-        assert_eq!(
-            block_a.beta, block_b.beta,
-            "raw coefficients must not depend on the representation"
-        );
-    }
-    let covariance_a = a
-        .covariance_conditional
-        .as_ref()
-        .expect("the terms fit publishes a conditional covariance");
-    assert_eq!(Some(covariance_a), b.covariance_conditional.as_ref());
-    assert_eq!(a.covariance_corrected, b.covariance_corrected);
-    assert!(
-        a.beta_standard_errors().is_some(),
-        "the terms fit publishes conditional standard errors"
-    );
-    assert_eq!(a.beta_standard_errors(), b.beta_standard_errors());
-    assert_eq!(
-        a.beta_standard_errors_corrected(),
-        b.beta_standard_errors_corrected()
-    );
-
-    // Predictions on the fitted rows: each channel's linear predictor
-    // `affine_offset + X·β` and its conditional SE band `sqrt(diag(X·V·Xᵀ))`.
-    let covariance_b = b
-        .covariance_conditional
-        .as_ref()
-        .expect("composed conditional covariance");
-    let mut start = 0usize;
-    for (block_a, block_b) in a.blocks.iter().zip(&b.blocks) {
-        let width = block_a.beta.len();
-        let (design_a, design_b) = if matches!(block_a.role, gam_problem::BlockRole::Scale) {
-            (&rescaled.fit.noise_design, &composed.fit.noise_design)
-        } else {
-            (&rescaled.fit.mean_design, &composed.fit.mean_design)
-        };
-        let x_a = design_a.design.to_dense();
-        let x_b = design_b.design.to_dense();
-        assert_eq!(x_a.ncols(), width, "block design width must match its coefficients");
-        let eta_a = &design_a.affine_offset + &x_a.dot(&block_a.beta);
-        let eta_b = &design_b.affine_offset + &x_b.dot(&block_b.beta);
-        assert_eq!(
-            eta_a, eta_b,
-            "fitted linear predictors must not depend on the representation"
-        );
-        let block = ndarray::s![start..start + width, start..start + width];
-        let band_a = x_a
-            .dot(&covariance_a.slice(block))
-            .dot(&x_a.t())
-            .diag()
-            .mapv(f64::sqrt);
-        let band_b = x_b
-            .dot(&covariance_b.slice(block))
-            .dot(&x_b.t())
-            .diag()
-            .mapv(f64::sqrt);
-        assert!(
-            band_a.iter().all(|se| se.is_finite() && *se > 0.0),
-            "each fitted row carries a positive finite SE band"
-        );
-        assert_eq!(
-            band_a, band_b,
-            "SE bands must not depend on the representation"
-        );
-        start += width;
-    }
-    assert_eq!(start, covariance_a.nrows(), "the blocks tile the joint covariance");
-
-    // The two representations: the rescaled precision on an identity gauge, and
-    // the as-solved precision on the composed section β_raw = D·β_internal + a.
-    let geom_a = a.geometry.as_ref().expect("rescaled geometry");
-    let geom_b = b.geometry.as_ref().expect("composed geometry");
-    let inf_a = a.inference.as_ref().expect("rescaled inference block");
-    let inf_b = b.inference.as_ref().expect("composed inference block");
-    assert!(geom_a.coefficient_gauge.is_identity());
-    assert!(!geom_b.coefficient_gauge.is_identity());
-    assert!(
-        geom_a.penalized_hessian == inf_a.penalized_hessian
-            && geom_b.penalized_hessian == inf_b.penalized_hessian,
-        "each representation keeps its geometry and inference precision copies equal"
-    );
-    let lift = &geom_b.coefficient_gauge.t_full;
-    let p = lift.nrows();
-    assert_eq!(
-        lift.dim(),
-        (p, p),
-        "an identity gauge composed with the unit map stays square"
-    );
-
-    // The raw precision pulled back through the composed gauge is the rescaled
-    // precision.
-    let h_a = &geom_a.penalized_hessian.0;
-    let h_theta = &geom_b.penalized_hessian.0;
-    let inverse_lift: Vec<f64> = (0..p).map(|i| 1.0 / lift[[i, i]]).collect();
-    let scale = h_a.iter().fold(0.0_f64, |acc, v| acc.max(v.abs())).max(1.0);
-    for i in 0..p {
-        for j in 0..p {
-            let pulled_back = inverse_lift[i] * h_theta[[i, j]] * inverse_lift[j];
-            assert!(
-                (pulled_back - h_a[[i, j]]).abs() <= 1e-12 * scale,
-                "raw precision [{i},{j}]: pulled back {pulled_back:e} against rescaled {:e}",
-                h_a[[i, j]]
-            );
-        }
+    let [direct, through] = [&rescaled, &composed]
+        .map(|fit| fit.geometry.as_ref().expect("the geometry of the fit"));
+    assert!(direct.coefficient_gauge.is_identity() && !through.coefficient_gauge.is_identity());
+    let lift = &through.coefficient_gauge.t_full;
+    let carried = lift.t().dot(&direct.penalized_hessian.0).dot(lift);
+    let largest = carried.iter().fold(0.0_f64, |largest, value| largest.max(value.abs()));
+    for (carried, solved) in carried.iter().zip(&through.penalized_hessian.0) {
+        assert!((carried - solved).abs() <= 1e-12 * largest, "{carried} against {solved}");
     }
 
-    // #2623: raw directions N restrict the saved precision as NᵀH_raw N. Through the
-    // gauge, C = T⁻¹N restricts H_θ as CᵀH_θC. Both representations must price the
-    // same restricted curvature.
-    let directions =
-        Array2::from_shape_fn((p, 2), |(i, k)| (0.37 * (i + 1) as f64 + 1.3 * k as f64).sin());
-    let restricted_a = directions.t().dot(&h_a.dot(&directions));
-    let pulled = Array2::from_shape_fn((p, 2), |(i, k)| inverse_lift[i] * directions[[i, k]]);
-    let restricted_b = pulled.t().dot(&h_theta.dot(&pulled));
-    let restricted_scale = restricted_a
-        .iter()
-        .fold(0.0_f64, |acc, v| acc.max(v.abs()))
-        .max(1.0);
-    for r in 0..2 {
-        for c in 0..2 {
-            assert!(
-                (restricted_a[[r, c]] - restricted_b[[r, c]]).abs() <= 1e-12 * restricted_scale,
-                "restricted curvature [{r},{c}]: rescaled {:e} against composed {:e}",
-                restricted_a[[r, c]],
-                restricted_b[[r, c]]
-            );
-        }
-    }
-
-    // A constrained posterior is stated on the active coordinates, so the choice between the
-    // two representations must keep its mode the preimage of the saved coefficients.
-    let geometry = constrained.fit.fit.geometry.as_mut().expect("saved geometry");
+    let mut constrained = result();
+    let geometry = constrained.fit.fit.geometry.as_mut().expect("the geometry of the fit");
     let mode = constrained.fit.fit.beta.clone();
-    let floor = gam_problem::LinearInequalityConstraints::new(Array2::eye(p), &mode - 1.0)
-        .expect("one floor per coefficient");
+    let floor =
+        gam_problem::LinearInequalityConstraints::new(Array2::eye(mode.len()), &mode - 1.0)
+            .expect("one floor per coefficient");
     geometry.constrained_posterior = Some(
         gam_solve::constrained_posterior::ConstrainedPosteriorGeometry::with_moments(
             floor,
@@ -1500,1044 +751,153 @@ fn gaussian_location_scale_raw_remap_representations_agree_1561() {
             None,
         ),
     );
-    rescale_gaussian_location_scale_to_raw(&mut constrained, s, &raw_offsets)
-        .expect("the remap of a constrained fit");
-    let geometry = constrained.fit.fit.geometry.as_ref().expect("remapped geometry");
-    let posterior = geometry.constrained_posterior.as_ref().expect("remapped posterior");
-    assert_eq!(
-        geometry.coefficient_gauge.t_full.dot(&posterior.mode)
-            + &geometry.coefficient_gauge.affine_shift,
-        constrained.fit.fit.beta,
-        "the constrained mode must lift to the saved coefficients"
-    );
+    rescale_gaussian_location_scale_to_raw(&mut constrained, units, &offsets)
+        .expect("the units of a constrained fit");
+    let fit = &constrained.fit.fit;
+    let geometry = fit.geometry.as_ref().expect("the geometry of the fit");
+    let mode = &geometry.constrained_posterior.as_ref().expect("a constrained posterior").mode;
+    let gauge = &geometry.coefficient_gauge;
+    assert_eq!(gauge.t_full.dot(mode) + &gauge.affine_shift, fit.beta);
 }
 
+/// Where a monotone link wiggle holds some of its coefficients at zero, the criterion prices the
+/// determinant of that face. There its gradient is the derivative of its value (#2894), and its
+/// Hessian that of its gradient (#3228). Two points on different faces have different criteria, so
+/// a difference between them does not count.
 #[test]
-fn resolve_family_accepts_parenthesized_family_link_syntax() {
-    // A family may carry its link as `family(link)` — `binomial(logit)`,
-    // `gaussian(identity)`, `Binomial(Probit)`. Three tests in-repo pass
-    // `family: Some("binomial(logit)".to_string())` straight through to the
-    // resolver (`sphere_logit_predict_finite_at_pole`, `sphere_binomial_*`),
-    // and would otherwise be rejected as `unknown family`.
-    use crate::fit_orchestration::resolve_family;
-    use gam_problem::{
-        InverseLink, LinkFunction, ResponseColumnKind, ResponseFamily, StandardLink,
-    };
-    let y = ndarray::array![0.0, 1.0, 0.0, 1.0, 1.0, 0.0];
-    for raw in [
-        "binomial(logit)",
-        "Binomial(Logit)",
-        "binomial(LOGIT)",
-        "binomial( logit )",
-    ] {
-        let spec = resolve_family(
-            Some(raw),
-            None,
-            None,
-            y.view(),
-            ResponseColumnKind::Numeric,
-            "y",
-        )
-        .unwrap_or_else(|err| panic!("resolve_family({raw:?}) failed: {err}"));
-        assert!(
-            matches!(spec.response, ResponseFamily::Binomial),
-            "{raw}: expected Binomial response"
-        );
-        assert_eq!(
-            spec.link.link_function(),
-            LinkFunction::Logit,
-            "{raw}: expected logit link"
-        );
-    }
-    let probit = resolve_family(
-        Some("binomial(probit)"),
-        None,
-        None,
-        y.view(),
-        ResponseColumnKind::Numeric,
-        "y",
-    )
-    .expect("binomial(probit) resolves");
-    assert_eq!(probit.link.link_function(), LinkFunction::Probit);
-    let cloglog = resolve_family(
-        Some("Binomial(CLogLog)"),
-        None,
-        None,
-        y.view(),
-        ResponseColumnKind::Numeric,
-        "y",
-    )
-    .expect("binomial(cloglog) resolves");
-    assert_eq!(cloglog.link.link_function(), LinkFunction::CLogLog);
-    let nb = resolve_family(
-        Some("negative-binomial(log)"),
-        None,
-        None,
-        ndarray::array![0.0, 1.0, 2.0, 3.0].view(),
-        ResponseColumnKind::Numeric,
-        "y",
-    )
-    .expect("negative-binomial(log) resolves");
-    assert!(matches!(
-        nb.response,
-        ResponseFamily::NegativeBinomial { .. }
-    ));
-    assert!(matches!(nb.link, InverseLink::Standard(StandardLink::Log)));
-}
-
-/// A strictly-increasing 1-D Gaussian dataset — the #1191 reproduce shape
-/// (`y = sqrt(x) + small noise`) on which `s(x, shape=monotone_increasing)`
-/// must fit. Deterministic (no RNG) so the parity assertion is exact.
-fn monotone_parity_dataset() -> Dataset {
-    let n = 60usize;
-    let mut flat = Vec::with_capacity(n * 2);
-    for i in 0..n {
-        let x = (i as f64 + 0.5) / n as f64; // (0,1), strictly increasing
-        // Deterministic tiny wiggle so the data is not perfectly smooth but
-        // is unambiguously increasing; keeps the monotone constraint feasible.
-        let y = x.sqrt() + 0.01 * ((7 * i) % 5) as f64 / 5.0;
-        flat.push(x);
-        flat.push(y);
-    }
-    table(
-        &[("x", Continuous), ("y", Continuous)],
-        flat,
-    )
-}
-
-/// #1191 regression, structural form: the shape-constrained smooth that the
-/// CLI fit but `gamfit.fit` rejected must now fit through the SHARED driver
-/// (`materialize` + `fit_model`) that the Python path uses — no "no candidate
-/// seeds passed outer startup validation" ALO-NaN rejection. Because the CLI
-/// and Python now share this exact driver, a pass here is a pass for both.
-#[test]
-fn issue_1191_shape_constrained_monotone_fits_through_shared_driver() {
-    let data = monotone_parity_dataset();
-    let config = FitConfig::default();
-    let formula = "y ~ s(x, shape=monotone_increasing)";
-
-    let materialized = materialize(formula, &data, &config)
-        .expect("monotone shape-constrained smooth materializes");
-    let result = fit_model(materialized.request)
-        .expect("monotone shape-constrained smooth fits through the shared driver (#1191)");
-    let FitResult::Standard(standard) = result else {
-        panic!("expected a standard fit result");
-    };
-    // A genuine converged fit, not a degenerate seed-rejection escape.
-    let beta = standard
-        .fit
-        .block_by_role(gam_problem::BlockRole::Mean)
-        .expect("fitted mean block")
-        .beta
-        .clone();
-    assert!(
-        beta.iter().all(|b| b.is_finite()),
-        "fitted coefficients must be finite (no ALO-NaN seed rejection)"
-    );
-    let fitted = standard.design.design.to_dense().dot(&beta);
-    for row in 1..fitted.len() {
-        assert!(
-            fitted[row] + 1e-10 >= fitted[row - 1],
-            "monotone-increasing fit decreased between sorted rows {} and {}: {} -> {}",
-            row - 1,
-            row,
-            fitted[row - 1],
-            fitted[row]
-        );
-    }
-}
-
-/// gam#2894 bar 4: the Gaussian location-scale link-wiggle family on an ACTIVE monotonicity face.
-///
-/// The response is linear for `x < 0` and convex beyond, so the monotone wiggle keeps some of its
-/// nonnegative coefficients at the cone boundary and grows others. The refit therefore lands on a
-/// proper face, where the criterion prices `½·log|Zᵀ M Z|` with its kernel on the face tangent.
-/// Within one active set its analytic ρ-gradient must be the derivative of its value. The seed
-/// probe checks this at the seed and at the returned optimum, against central differences of the
-/// criterion. A stencil whose points change the pinned set differences two criteria, so that
-/// coordinate is reported and not graded.
-#[test]
-fn gaussian_location_scale_wiggle_face_criterion_gradient_matches_central_differences_2894() {
+fn a_criterion_on_a_face_has_the_derivatives_it_reports() {
     use gam_solve::estimate::outer_eval_capture::{
         OuterSeedOrder, OuterSeedProbe, observe_next_outer_seed,
     };
     use std::sync::{Arc, Mutex};
 
-    let n = 72usize;
-    let mut records: Vec<csv::StringRecord> = Vec::with_capacity(n);
-    for i in 0..n {
-        let x = -2.0 + 4.0 * (i as f64) / ((n - 1) as f64);
-        let y = 0.7 * x + 0.5 * x.max(0.0).powi(2) + 0.05 * (7.3 * x).sin();
-        records.push(csv::StringRecord::from(vec![
-            format!("{y:.17e}"),
-            format!("{x:.17e}"),
-        ]));
-    }
-    let data =
-        gam_data::encode_recordswith_inferred_schema(vec!["y".to_string(), "x".to_string()], records)
-            .expect("encode the face fixture");
-    let config = FitConfig {
-        family: Some("gaussian".to_string()),
-        noise_formula: Some("1".to_string()),
-        ..FitConfig::default()
+    // A line for x < 0 and a parabola beyond: one part of the wiggle grows, the other is held.
+    let rows = (0..72_u32).map(|row| {
+        let x = -2.0 + 4.0 * f64::from(row) / 71.0;
+        [x, 0.7 * x + 0.5 * x.max(0.0).powi(2) + 0.05 * (7.3 * x).sin()]
+    });
+    let data = Dataset::from_rows(["x", "y"], rows);
+    let mut request = location_scale(&data, "1");
+    let spread = gaussian_response_sample_std(request.spec.y.view());
+    request.spec.y /= spread;
+    let wiggle = LinkWiggleFormulaSpec {
+        degree: 3,
+        num_internal_knots: 3,
+        penalty_orders: vec![1],
+        double_penalty: false,
     };
-    let materialized =
-        materialize("y ~ x", &data, &config).expect("gaussian location-scale materialization");
-    let FitRequest::GaussianLocationScale(request) = materialized.request else {
-        panic!("expected a Gaussian location-scale request");
-    };
-    let GaussianLocationScaleFitRequest {
-        data: req_data,
-        mut spec,
-        options,
-        kappa_options,
-        ..
-    } = request;
-    standardize_gaussian_spec_like_engine(&mut spec);
-    let wiggle_cfg = small_wiggle_cfg();
-    let pilot = fit_gaussian_location_scale_terms(req_data, spec.clone(), &options, &kappa_options)
-        .expect("face fixture pilot");
-    let refit = |spec: LocationScaleTermSpec| {
+    let pilot = fit_gaussian_location_scale_terms(
+        request.data,
+        request.spec.clone(),
+        &request.options,
+        &request.kappa_options,
+    )
+    .expect("the fit without the wiggle");
+    let fit = || {
         let basis = select_gaussian_location_scale_link_wiggle_basis_from_pilot(
             &pilot,
-            &WiggleBlockConfig::from(&wiggle_cfg),
-            &wiggle_cfg.penalty_orders,
+            &WiggleBlockConfig::from(&wiggle),
+            &wiggle.penalty_orders,
         )
-        .expect("face fixture wiggle basis selection");
+        .expect("the functions of the wiggle");
         fit_gaussian_location_scale_terms_with_selected_wiggle(
-            req_data,
-            spec,
+            request.data,
+            request.spec.clone(),
             &pilot,
             basis,
-            &options,
-            &kappa_options,
+            &request.options,
+            &request.kappa_options,
         )
     };
-    let solved = refit(spec.clone()).expect("face fixture wiggle refit");
-    // The published coefficients are the truncated posterior's mean (gam#2921),
-    // which is strictly inside the cone; the face the criterion prices is the
-    // mode's, which the constrained-posterior geometry keeps (gam#3228).
-    let published = &solved.fit.block_states[2].beta;
-    let wiggle_width = published.len();
-    let bound = 1.0e-10;
-    assert!(
-        published.iter().all(|&value| value >= -bound),
-        "the published wiggle leaves its nonnegative cone: {published:?}"
-    );
-    let mode = &solved
-        .fit
-        .geometry
-        .as_ref()
-        .and_then(|geometry| geometry.constrained_posterior.as_ref())
-        .expect("a refit on a face publishes its constrained posterior")
-        .mode;
-    let wiggle = mode.slice(ndarray::s![mode.len() - wiggle_width..]).to_owned();
-    let pinned_at_optimum = wiggle.iter().filter(|value| value.abs() <= bound).count();
-    assert!(
-        pinned_at_optimum >= 1 && pinned_at_optimum < wiggle_width,
-        "the fixture must land on a proper face: {pinned_at_optimum} of {wiggle_width} wiggle \
-         coefficients pinned ({wiggle:?})"
-    );
-    let optimum = solved.fit.log_lambdas.clone();
 
-    type Grade = (&'static str, usize, f64, f64, f64, bool);
-    let captured: Arc<Mutex<Option<Result<Vec<Grade>, String>>>> = Arc::new(Mutex::new(None));
-    let sink = Arc::clone(&captured);
+    let solved = fit().expect("the fit on a face").fit;
+    let published = &solved.block_states[2].beta;
+    assert!(published.iter().all(|value| *value >= -1e-10), "outside the cone: {published}");
+    let functions = published.len();
+    let free = move |beta: &Array1<f64>| -> Vec<bool> {
+        beta.iter().skip(beta.len() - functions).map(|value| value.abs() > 1e-10).collect()
+    };
+    let geometry = solved.geometry.as_ref().expect("the geometry of the fit");
+    let posterior = geometry.constrained_posterior.as_ref().expect("a constrained posterior");
+    let face = free(&posterior.mode);
+    assert!(face.contains(&true) && face.contains(&false), "not a proper face: {face:?}");
+
+    let points = [
+        ("the optimum", Some(solved.log_lambdas.clone())),
+        ("the seed", None),
+        ("where a Newton step was declined", Some(array![1.1339, -1.5634])),
+    ];
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
     observe_next_outer_seed(
         0,
-        Box::new(
-            move |probe: &mut dyn OuterSeedProbe| -> Result<(), gam_solve::estimate::EstimationError> {
-                let outcome = (|| -> Result<Vec<Grade>, String> {
-                    let layout = probe.layout().clone();
-                    if optimum.len() != layout.seed.len() {
-                        return Err(format!(
-                            "the returned optimum has {} coordinates, the seed {}",
-                            optimum.len(),
-                            layout.seed.len()
-                        ));
+        Box::new(move |probe: &mut dyn OuterSeedProbe| {
+            let layout = probe.layout().clone();
+            for (place, point) in points {
+                let mut theta = point.unwrap_or_else(|| layout.seed.clone());
+                for (j, value) in theta.iter_mut().enumerate() {
+                    *value = value.clamp(layout.lower[j], layout.upper[j]);
+                }
+                let at = probe.evaluate(&theta, OuterSeedOrder::ValueGradientHessian)?;
+                let face = free(&at.selected_mode.expect("a mode").0);
+                let gradient = at.gradient.expect("a gradient");
+                let hessian = at.hessian.expect("a Hessian");
+                for j in 0..theta.len() {
+                    let room = (theta[j] - layout.lower[j]).min(layout.upper[j] - theta[j]);
+                    let mut step = (0.01 * (1.0 + theta[j].abs())).min(0.5 * room);
+                    if step <= 0.0 {
+                        continue;
                     }
-                    let pinned = |beta: &ndarray::Array1<f64>| -> Vec<usize> {
-                        let start = beta.len() - wiggle_width;
-                        (0..wiggle_width).filter(|&k| beta[start + k].abs() <= bound).collect()
-                    };
-                    let clamp = |theta: ndarray::Array1<f64>| {
-                        ndarray::Array1::from_shape_fn(theta.len(), |i| {
-                            theta[i].clamp(layout.lower[i], layout.upper[i])
-                        })
-                    };
-                    let mut grades = Vec::new();
-                    for (point, theta) in
-                        [("seed", layout.seed.clone()), ("optimum", clamp(optimum.clone()))]
-                    {
-                        let at = probe
-                            .evaluate(&theta, OuterSeedOrder::ValueAndGradient)
-                            .map_err(|error| format!("{point}: {error}"))?;
-                        let gradient = at
-                            .gradient
-                            .ok_or_else(|| format!("{point}: no analytic gradient"))?;
-                        let (beta, _) = at
-                            .selected_mode
-                            .ok_or_else(|| {
-                                format!(
-                                    "{point}: no selected mode (criterion components published: {})",
-                                    at.criterion_components.is_some()
-                                )
-                            })?;
-                        let face = pinned(&beta);
-                        for j in 0..theta.len() {
-                            let room = (theta[j] - layout.lower[j])
-                                .min(layout.upper[j] - theta[j])
-                                .max(0.0);
-                            let mut step = (1.0e-2 * (1.0 + theta[j].abs())).min(0.5 * room);
-                            if !(step > 0.0) {
-                                continue;
+                    // The differences of the value and of each entry of the gradient.
+                    let mut rungs = Vec::new();
+                    for _ in 0..6 {
+                        let mut difference = Array1::<f64>::zeros(theta.len() + 1);
+                        let mut same_face = true;
+                        for sign in [1.0_f64, -1.0] {
+                            let mut moved = theta.clone();
+                            moved[j] += sign * step;
+                            let there = probe.evaluate(&moved, OuterSeedOrder::ValueAndGradient)?;
+                            same_face &= free(&there.selected_mode.expect("a mode").0) == face;
+                            let gradient = there.gradient.expect("a gradient");
+                            for (k, value) in
+                                std::iter::once(&there.cost).chain(&gradient).enumerate()
+                            {
+                                difference[k] += sign * value / (2.0 * step);
                             }
-                            let mut estimates: Vec<(f64, f64, bool)> = Vec::new();
-                            for _ in 0..6 {
-                                let mut same_face = true;
-                                let mut values = [0.0_f64; 2];
-                                for (slot, sign) in [(0usize, 1.0_f64), (1, -1.0)] {
-                                    let mut displaced = theta.clone();
-                                    displaced[j] += sign * step;
-                                    let evaluation = probe
-                                        .evaluate(&displaced, OuterSeedOrder::Value)
-                                        .map_err(|error| format!("{point}: {error}"))?;
-                                    let (displaced_beta, _) = evaluation
-                                        .selected_mode
-                                        .ok_or_else(|| format!("{point}: no displaced mode"))?;
-                                    same_face &= pinned(&displaced_beta) == face;
-                                    values[slot] = evaluation.cost;
-                                }
-                                estimates.push((step, (values[0] - values[1]) / (2.0 * step), same_face));
-                                step *= 0.5;
-                            }
-                            let (index, settle) = (1..estimates.len())
-                                .map(|i| (i, (estimates[i].1 - estimates[i - 1].1).abs()))
-                                .min_by(|left, right| left.1.total_cmp(&right.1))
-                                .expect("the ladder has six rungs");
-                            let on_face =
-                                !face.is_empty() && estimates[index].2 && estimates[index - 1].2;
-                            grades.push((point, j, gradient[j], estimates[index].1, settle, on_face));
                         }
+                        rungs.push((same_face, difference));
+                        step *= 0.5;
                     }
-                    Ok(grades)
-                })();
-                *sink.lock().expect("the observer sink lock is not poisoned") = Some(outcome);
-                Ok(())
-            },
-        ),
-    );
-    let refit_with_probe = refit(spec);
-    let grades = captured
-        .lock().expect("the observer sink lock is not poisoned")
-        .take()
-        .unwrap_or_else(|| {
-            panic!(
-                "the outer runner lent no seed probe: {:?}",
-                refit_with_probe.err()
-            )
-        })
-        .unwrap_or_else(|reason| panic!("the seed probe refused: {reason}"));
-    let mut graded_on_face = 0usize;
-    for (point, coordinate, analytic, difference, settle, on_face) in &grades {
-        eprintln!(
-            "[2894-WIGGLE-FACE] point={point} coordinate={coordinate} analytic={analytic:.9e} \
-             difference={difference:.9e} settle={settle:e} on_face={on_face}"
-        );
-        let scale = analytic.abs().max(1.0);
-        if !on_face || *settle > 1.0e-4 * scale {
-            continue;
-        }
-        graded_on_face += 1;
-        assert!(
-            (analytic - difference).abs() <= 1.0e-4 * scale + 10.0 * settle,
-            "{point} coordinate {coordinate}: analytic {analytic:e} vs central difference {difference:e} on an active face"
-        );
-    }
-    assert!(
-        graded_on_face >= 1,
-        "no coordinate was graded on a stable active face: {grades:?}"
-    );
-}
-
-/// gam#3228: the outer HESSIAN of the #2894 face fixture at the point its polish declined,
-/// `ρ = [1.1339, −1.5634]`, against central differences of the analytic GRADIENT.
-///
-/// There the polish's full Newton step raised the criterion by 7.307e-1 where its model promised
-/// −½λ̂² = −4.988e-1: a model falsified at unit step, so the Hessian or the gradient it is built
-/// from is wrong at that point. #2894 grades the gradient against the value; this grades each
-/// Hessian column against the gradient on a halving ladder, the bar being the ladder's own settled
-/// disagreement. A rung whose stencil changes the pinned face differences two criteria and is
-/// reported, not graded.
-#[test]
-fn gaussian_location_scale_wiggle_face_hessian_matches_its_gradient_3228() {
-    use gam_solve::estimate::outer_eval_capture::{
-        OuterSeedOrder, OuterSeedProbe, observe_next_outer_seed,
-    };
-    use std::sync::{Arc, Mutex};
-
-    let n = 72usize;
-    let mut records: Vec<csv::StringRecord> = Vec::with_capacity(n);
-    for i in 0..n {
-        let x = -2.0 + 4.0 * (i as f64) / ((n - 1) as f64);
-        let y = 0.7 * x + 0.5 * x.max(0.0).powi(2) + 0.05 * (7.3 * x).sin();
-        records.push(csv::StringRecord::from(vec![
-            format!("{y:.17e}"),
-            format!("{x:.17e}"),
-        ]));
-    }
-    let data =
-        gam_data::encode_recordswith_inferred_schema(vec!["y".to_string(), "x".to_string()], records)
-            .expect("encode the face fixture");
-    let config = FitConfig {
-        family: Some("gaussian".to_string()),
-        noise_formula: Some("1".to_string()),
-        ..FitConfig::default()
-    };
-    let materialized =
-        materialize("y ~ x", &data, &config).expect("gaussian location-scale materialization");
-    let FitRequest::GaussianLocationScale(request) = materialized.request else {
-        panic!("expected a Gaussian location-scale request");
-    };
-    let GaussianLocationScaleFitRequest {
-        data: req_data,
-        mut spec,
-        options,
-        kappa_options,
-        ..
-    } = request;
-    standardize_gaussian_spec_like_engine(&mut spec);
-    let wiggle_cfg = small_wiggle_cfg();
-    let pilot = fit_gaussian_location_scale_terms(req_data, spec.clone(), &options, &kappa_options)
-        .expect("face fixture pilot");
-    let basis = select_gaussian_location_scale_link_wiggle_basis_from_pilot(
-        &pilot,
-        &WiggleBlockConfig::from(&wiggle_cfg),
-        &wiggle_cfg.penalty_orders,
-    )
-    .expect("face fixture wiggle basis selection");
-    let wiggle_width = basis.block.design.ncols();
-    let bound = 1.0e-10;
-
-    // (row, column, analytic, difference, settle, on_face)
-    type Grade = (usize, usize, f64, f64, f64, bool);
-    let captured: Arc<Mutex<Option<Result<Vec<Grade>, String>>>> = Arc::new(Mutex::new(None));
-    let sink = Arc::clone(&captured);
-    observe_next_outer_seed(
-        0,
-        Box::new(
-            move |probe: &mut dyn OuterSeedProbe| -> Result<(), gam_solve::estimate::EstimationError> {
-                let outcome = (|| -> Result<Vec<Grade>, String> {
-                    let layout = probe.layout().clone();
-                    let declined = [1.1339_f64, -1.5634];
-                    if layout.seed.len() != declined.len() {
-                        return Err(format!(
-                            "the fixture's outer coordinate has {} entries, the declined point {}",
-                            layout.seed.len(),
-                            declined.len()
-                        ));
-                    }
-                    let theta = ndarray::Array1::from_shape_fn(declined.len(), |i| {
-                        declined[i].clamp(layout.lower[i], layout.upper[i])
-                    });
-                    let pinned = |beta: &ndarray::Array1<f64>| -> Vec<usize> {
-                        let start = beta.len() - wiggle_width;
-                        (0..wiggle_width).filter(|&k| beta[start + k].abs() <= bound).collect()
-                    };
-                    let at = probe
-                        .evaluate(&theta, OuterSeedOrder::ValueGradientHessian)
-                        .map_err(|error| format!("declined point: {error}"))?;
-                    let hessian = at.hessian.ok_or("no analytic outer Hessian")?;
-                    let (beta, _) = at.selected_mode.ok_or("no selected mode")?;
-                    let face = pinned(&beta);
-                    let mut grades = Vec::new();
-                    for column in 0..theta.len() {
-                        let room = (theta[column] - layout.lower[column])
-                            .min(layout.upper[column] - theta[column])
-                            .max(0.0);
-                        let mut step = (1.0e-2 * (1.0 + theta[column].abs())).min(0.5 * room);
-                        if !(step > 0.0) {
-                            continue;
-                        }
-                        let mut estimates: Vec<(ndarray::Array1<f64>, bool)> = Vec::new();
-                        for _ in 0..6 {
-                            let mut same_face = true;
-                            let mut gradients = Vec::with_capacity(2);
-                            for sign in [1.0_f64, -1.0] {
-                                let mut displaced = theta.clone();
-                                displaced[column] += sign * step;
-                                let evaluation = probe
-                                    .evaluate(&displaced, OuterSeedOrder::ValueAndGradient)
-                                    .map_err(|error| format!("column {column}: {error}"))?;
-                                let (displaced_beta, _) =
-                                    evaluation.selected_mode.ok_or("no displaced mode")?;
-                                same_face &= pinned(&displaced_beta) == face;
-                                gradients.push(evaluation.gradient.ok_or("no displaced gradient")?);
-                            }
-                            estimates.push(((&gradients[0] - &gradients[1]) / (2.0 * step), same_face));
-                            step *= 0.5;
-                        }
-                        for row in 0..theta.len() {
-                            let (index, settle) = (1..estimates.len())
-                                .map(|i| (i, (estimates[i].0[row] - estimates[i - 1].0[row]).abs()))
-                                .min_by(|left, right| left.1.total_cmp(&right.1))
-                                .expect("the ladder has six rungs");
-                            let on_face = estimates[index].1 && estimates[index - 1].1;
-                            grades.push((
-                                row,
-                                column,
-                                hessian[[row, column]],
-                                estimates[index].0[row],
-                                settle,
-                                on_face,
+                    let column = hessian.column(j);
+                    for (k, reported) in std::iter::once(&gradient[j]).chain(&column).enumerate() {
+                        let settled = rungs
+                            .windows(2)
+                            .filter(|pair| pair[0].0 && pair[1].0)
+                            .map(|pair| (pair[1].1[k], (pair[1].1[k] - pair[0].1[k]).abs()))
+                            .min_by(|a, b| a.1.total_cmp(&b.1));
+                        if let Some((difference, settled)) = settled {
+                            sink.lock().expect("the list").push((
+                                place, k, j, *reported, difference, settled,
                             ));
                         }
                     }
-                    Ok(grades)
-                })();
-                *sink.lock().expect("the observer sink lock is not poisoned") = Some(outcome);
-                Ok(())
-            },
-        ),
-    );
-    // The fit itself declines at this fixture on main (#3228); the probe runs at its seed first.
-    let fit = fit_gaussian_location_scale_terms_with_selected_wiggle(
-        req_data,
-        spec,
-        &pilot,
-        basis,
-        &options,
-        &kappa_options,
-    );
-    let grades = captured
-        .lock()
-        .expect("the observer sink lock is not poisoned")
-        .take()
-        .unwrap_or_else(|| panic!("the outer runner lent no seed probe: {:?}", fit.err()))
-        .unwrap_or_else(|reason| panic!("the seed probe refused: {reason}"));
-    let mut graded = 0usize;
-    let mut misses = Vec::new();
-    for (row, column, analytic, difference, settle, on_face) in &grades {
-        eprintln!(
-            "[3228-HESSIAN] H[{row},{column}] analytic={analytic:.9e} difference={difference:.9e} \
-             settle={settle:e} on_face={on_face}"
-        );
-        if !on_face {
-            continue;
-        }
-        graded += 1;
-        if (analytic - difference).abs() > 10.0 * settle {
-            misses.push(format!(
-                "H[{row},{column}]: analytic {analytic:e} vs {difference:e} (settle {settle:e})"
-            ));
-        }
-    }
-    assert!(graded >= 1, "no Hessian entry was graded on a stable face: {grades:?}");
-    assert!(
-        misses.is_empty(),
-        "the analytic outer Hessian is not the derivative of the analytic gradient at the \
-         declined point: {misses:?}"
-    );
-}
-
-#[test]
-fn marginal_slope_base_link_accepts_only_probit() {
-    let parsed = gam_terms::inference::formula_dsl::parse_formula("y ~ x + link(type=probit)")
-        .expect("main formula");
-    let (resolved, _) = super::marginal_slope::resolve_marginal_slope_link(
-        parsed.linkspec.as_ref(),
-        None,
-        "bernoulli marginal-slope",
-    )
-    .expect("explicit probit base link");
-    assert_eq!(resolved, InverseLink::Standard(StandardLink::Probit));
-
-    for formula in [
-        "y ~ x + link(type=logit)",
-        "y ~ x + link(type=beta-logistic, beta_logistic_init=\"0.3,0.7\")",
-        "y ~ x + link(type=blended(logit,probit,cloglog), rho=\"0.4,-0.1\")",
-        "y ~ x + link(type=flexible(logit))",
-        "y ~ x + link(type=log)",
-    ] {
-        let parsed =
-            gam_terms::inference::formula_dsl::parse_formula(formula).expect("main formula");
-        let err = super::marginal_slope::resolve_marginal_slope_link(
-            parsed.linkspec.as_ref(),
-            None,
-            "bernoulli marginal-slope",
-        )
-        .expect_err("non-probit marginal-slope link should be rejected");
-        assert!(
-            matches!(
-                err,
-                WorkflowError::MarginalSlopeLink {
-                    context: "bernoulli marginal-slope",
-                    refusal: MarginalSlopeLinkRefusal::NonProbit,
                 }
-            ),
-            "unexpected error for {formula}: {err:?}"
-        );
-    }
-}
-
-/// gam#2999: the request's `link` argument is read, never dropped. A non-probit link there is refused
-/// by the argument's name, and a flexible probit link, in either place, comes back as
-/// a flexible choice for the default link deviation.
-#[test]
-fn marginal_slope_link_arguments_are_honoured_or_refused_by_name_2999() {
-    use gam_terms::inference::formula_dsl::LinkMode;
-    let resolve = |formula: &str, link: Option<&str>| {
-        let parsed =
-            gam_terms::inference::formula_dsl::parse_formula(formula).expect("main formula");
-        super::marginal_slope::resolve_marginal_slope_link(
-            parsed.linkspec.as_ref(),
-            link,
-            "bernoulli marginal-slope",
-        )
-    };
-    let mode = |formula: &str, link: Option<&str>| {
-        let (base, choice) =
-            resolve(formula, link).unwrap_or_else(|err| panic!("{formula} link={link:?}: {err}"));
-        assert_eq!(base, InverseLink::Standard(StandardLink::Probit));
-        choice.map(|choice| {
-            assert_eq!(choice.link, LinkFunction::Probit);
-            matches!(choice.mode, LinkMode::Flexible)
-        })
-    };
-    assert_eq!(mode("y ~ x", None), None);
-    assert_eq!(mode("y ~ x", Some("probit")), Some(false));
-    assert_eq!(mode("y ~ x + link(type=probit)", Some("probit")), Some(false));
-    for (formula, link) in [
-        ("y ~ x", Some("flexible(probit)")),
-        ("y ~ x + link(type=flexible(probit))", None),
-        ("y ~ x + link(type=probit)", Some("flexible(probit)")),
-    ] {
-        assert_eq!(
-            mode(formula, link),
-            Some(true),
-            "{formula} link={link:?} must ask for the link deviation"
-        );
-    }
-    for (formula, link) in [
-        ("y ~ x", "logit"),
-        ("y ~ x", "cloglog"),
-        ("y ~ x", "cauchit"),
-        ("y ~ x", "flexible(logit)"),
-        ("y ~ x + link(type=probit)", "logit"),
-    ] {
-        let err = resolve(formula, Some(link))
-            .expect_err("a non-probit link argument must be refused");
-        assert!(
-            matches!(
-                &err,
-                WorkflowError::MarginalSlopeLink {
-                    context: "bernoulli marginal-slope",
-                    refusal: MarginalSlopeLinkRefusal::NonProbitArgument { link: named },
-                } if named == link
-            ),
-            "{formula} link={link}: {err:?}"
-        );
-        assert!(
-            err.to_string().contains(&format!("the link argument names '{link}'")),
-            "the refusal must name the argument and its value: {err}"
-        );
-    }
-}
-
-/// gam#2999: through materialization, `link="flexible(probit)"` gives the Bernoulli
-/// marginal-slope fit the link deviation the formula's `linkwiggle()` gives, an explicit `linkwiggle(...)` still wins, and `link="logit"` is refused.
-#[test]
-fn bernoulli_marginal_slope_reads_the_link_arguments_2999() {
-    let data = workflow_test_dataset();
-    let link_dev = |formula: &str, link: Option<&str>| {
-        let config = FitConfig {
-            slope_formula: Some("1".to_string()),
-            z_column: Some("z".to_string()),
-            link: link.map(str::to_string),
-            ..FitConfig::default()
-        };
-        let materialized = materialize(formula, &data, &config)
-            .unwrap_or_else(|err| panic!("{formula} link={link:?}: {err}"));
-        let FitRequest::BernoulliMarginalSlope(request) = materialized.request else {
-            panic!("expected a Bernoulli marginal-slope request");
-        };
-        request.spec.link_dev.map(|config| format!("{config:?}"))
-    };
-    let formula_default = link_dev("event ~ bmi + linkwiggle()", None)
-        .expect("linkwiggle() builds the link deviation");
-    assert_eq!(link_dev("event ~ bmi", None), None);
-    assert_eq!(link_dev("event ~ bmi", Some("probit")), None);
-    assert_eq!(link_dev("event ~ bmi", Some("flexible(probit)")), Some(formula_default));
-    let explicit = "event ~ bmi + linkwiggle(degree=3, internal_knots=9, penalty_order=1)";
-    assert_eq!(
-        link_dev(explicit, Some("flexible(probit)")),
-        link_dev(explicit, None),
-        "an explicit linkwiggle(...) wins over a flexible link"
-    );
-    let config = FitConfig {
-        slope_formula: Some("1".to_string()),
-        z_column: Some("z".to_string()),
-        link: Some("logit".to_string()),
-        ..FitConfig::default()
-    };
-    let err = match materialize("event ~ bmi", &data, &config) {
-        Ok(_) => panic!("link=\"logit\" must be refused"),
-        Err(err) => err,
-    };
-    assert!(
-        matches!(
-            &err,
-            WorkflowError::MarginalSlopeLink {
-                context: "bernoulli marginal-slope",
-                refusal: MarginalSlopeLinkRefusal::NonProbitArgument { link },
-            } if link == "logit"
-        ),
-        "link=\"logit\" must be the named link-argument refusal, got {err:?}"
-    );
-}
-
-/// gam#2999: survival marginal-slope reads the link arguments too. Its main-formula
-/// `linkwiggle()` is its link deviation, so a flexible link builds that block, and
-/// `link="logit"` is refused by the argument's name.
-#[test]
-fn survival_marginal_slope_reads_the_link_arguments_2999() {
-    let data = workflow_test_dataset();
-    let link_dev = |formula: &str, link: Option<&str>| {
-        let config = FitConfig {
-            survival_likelihood: Some("marginal-slope".to_string()),
-            slope_formula: Some("1".to_string()),
-            z_column: Some("z".to_string()),
-            link: link.map(str::to_string),
-            ..FitConfig::default()
-        };
-        let materialized = materialize(formula, &data, &config)
-            .unwrap_or_else(|err| panic!("{formula} link={link:?}: {err}"));
-        let FitRequest::SurvivalMarginalSlope(request) = materialized.request else {
-            panic!("expected a survival marginal-slope request");
-        };
-        request.spec.link_dev.map(|config| format!("{config:?}"))
-    };
-    let formula = "Surv(age_entry, age_exit, event) ~ bmi";
-    let formula_default = link_dev(&format!("{formula} + linkwiggle()"), None)
-        .expect("linkwiggle() builds the link deviation");
-    assert_eq!(link_dev(formula, None), None);
-    assert_eq!(link_dev(formula, Some("probit")), None);
-    assert_eq!(link_dev(formula, Some("flexible(probit)")), Some(formula_default));
-
-    let config = FitConfig {
-        survival_likelihood: Some("marginal-slope".to_string()),
-        slope_formula: Some("1".to_string()),
-        z_column: Some("z".to_string()),
-        link: Some("logit".to_string()),
-        ..FitConfig::default()
-    };
-    let err = match materialize("Surv(age_entry, age_exit, event) ~ bmi", &data, &config) {
-        Ok(_) => panic!("link=\"logit\" must be refused on survival marginal-slope"),
-        Err(err) => err,
-    };
-    assert!(
-        matches!(
-            &err,
-            WorkflowError::MarginalSlopeLink {
-                context: "survival marginal-slope",
-                refusal: MarginalSlopeLinkRefusal::NonProbitArgument { link },
-            } if link == "logit"
-        ),
-        "link=\"logit\" must be the named link-argument refusal, got {err:?}"
-    );
-}
-
-/// #2937: a survival marginal-slope, latent or latent-binary fit refused by its
-/// own input validation raises that category through `fit_model`. All three
-/// routes handed back text, which `fit_model` recorded as
-/// `FitFailure::Unclassified`, so Python raised the bare `FitError`.
-#[test]
-fn survival_marginal_slope_and_latent_refusals_raise_their_category_2937() {
-    use crate::fit_orchestration::request::FitRequest;
-    use crate::survival::lognormal_kernel::{FrailtyScale, FrailtySpec, HazardLoading};
-
-    let td = tempdir().expect("tempdir");
-    let data_path = td.path().join("survival_refusal_category_2937.csv");
-    fs::write(
-        &data_path,
-        "entry,exit,event,x,z\n\
-         0.0,0.4,1,-0.9,0.3\n\
-         0.0,0.7,0,-0.6,-1.1\n\
-         0.0,0.9,1,-0.3,0.8\n\
-         0.0,1.2,1,-0.1,-0.4\n\
-         0.0,1.5,0,0.2,1.3\n\
-         0.0,1.8,1,0.4,-0.7\n\
-         0.0,2.2,0,0.6,0.1\n\
-         0.0,2.6,1,0.8,-1.5\n\
-         0.0,3.1,1,0.9,0.6\n\
-         0.0,3.7,0,-0.4,-0.2\n\
-         0.0,4.2,1,0.1,1.0\n\
-         0.0,4.8,0,-0.7,-0.9\n",
-    )
-    .expect("write survival refusal category csv");
-    let data = load_dataset_projected(
-        &data_path,
-        &[
-            "entry".to_string(),
-            "exit".to_string(),
-            "event".to_string(),
-            "x".to_string(),
-            "z".to_string(),
-        ],
-    )
-    .expect("load survival refusal category dataset");
-
-    for mode in ["marginal-slope", "latent", "latent-binary"] {
-        let config = if mode == "marginal-slope" {
-            FitConfig {
-                survival_likelihood: Some(mode.to_string()),
-                z_column: Some("z".to_string()),
-                ..FitConfig::default()
             }
-        } else {
-            FitConfig {
-                survival_likelihood: Some(mode.to_string()),
-                baseline_target: "weibull".to_string(),
-                frailty: FrailtySpec::HazardMultiplier {
-                    scale: FrailtyScale::Fixed { sigma: 0.5 },
-                    loading: HazardLoading::Full,
-                },
-                ..FitConfig::default()
-            }
-        };
-        let mut request = materialize("Surv(entry, exit, event) ~ x", &data, &config)
-            .unwrap_or_else(|error| panic!("{mode} should materialize: {error}"))
-            .request;
-        // A negative prior weight, which each route's own validator refuses.
-        match &mut request {
-            FitRequest::SurvivalMarginalSlope(request) => request.spec.weights[0] = -1.0,
-            FitRequest::LatentSurvival(request) => request.spec.weights[0] = -1.0,
-            FitRequest::LatentBinary(request) => request.spec.weights[0] = -1.0,
-            _ => panic!("{mode} must materialize its own request"),
-        }
-        let err = match fit_model(request) {
-            Ok(_) => panic!("#2937: {mode} must refuse a negative prior weight"),
-            Err(err) => err,
-        };
-        assert_eq!(
-            err.failure_category(),
-            gam_problem::FailureCategory::Input,
-            "{mode}: {err}"
-        );
-        assert_eq!(err.variant_name(), "FitFailure::Input", "{mode}: {err}");
-    }
-}
-
-/// gam#3014: on the standard, location-scale and survival paths every link spelling
-/// is read. A `flexible(...)` in either place makes the choice flexible, and a `link`
-/// argument naming a different base link from the formula's is refused by name.
-#[test]
-fn every_link_spelling_is_read_and_a_disagreeing_link_argument_is_refused_3014() {
-    use gam_terms::inference::formula_dsl::LinkMode;
-    let resolve = |formula: &str, link: Option<&str>| {
-        let parsed =
-            gam_terms::inference::formula_dsl::parse_formula(formula).expect("main formula");
-        super::validation::resolve_link_spellings(parsed.linkspec.as_ref(), link)
-    };
-    let choice = |formula: &str, link: Option<&str>| {
-        resolve(formula, link)
-            .unwrap_or_else(|err| panic!("{formula} link={link:?}: {err}"))
-            .map(|choice| (choice.link, matches!(choice.mode, LinkMode::Flexible)))
-    };
-    assert_eq!(choice("y ~ x", None), None);
-    for (formula, link, expected) in [
-        ("y ~ x + link(type=probit)", None, (LinkFunction::Probit, false)),
-        ("y ~ x + link(type=flexible(logit))", None, (LinkFunction::Logit, true)),
-        ("y ~ x + link(type=probit)", Some("probit"), (LinkFunction::Probit, false)),
-        ("y ~ x + link(type=probit)", Some("flexible(probit)"), (LinkFunction::Probit, true)),
-        ("y ~ x + link(type=flexible(probit))", Some("probit"), (LinkFunction::Probit, true)),
-        ("y ~ x", Some("logit"), (LinkFunction::Logit, false)),
-        ("y ~ x", Some("flexible(logit)"), (LinkFunction::Logit, true)),
-    ] {
-        assert_eq!(choice(formula, link), Some(expected), "{formula} link={link:?}");
-    }
-    for (formula, link) in [
-        ("y ~ x + link(type=probit)", "logit"),
-        ("y ~ x + link(type=probit)", "flexible(logit)"),
-        ("y ~ x + link(type=flexible(probit))", "cloglog"),
-        ("y ~ x + link(type=logit)", "blended(logit,probit)"),
-    ] {
-        let err = resolve(formula, Some(link))
-            .expect_err("a link argument that disagrees with the formula must be refused");
-        let message = err.to_string();
-        assert!(
-            matches!(err, WorkflowError::InvalidConfig { .. })
-                && message.contains("link(type=")
-                && message.contains(&format!("link=\"{link}\"")),
-            "{formula} link={link}: {message}"
-        );
-    }
-    // A link the joint wiggle cannot flex is refused.
-    assert!(resolve("y ~ x + link(type=flexible(beta-logistic))", None).is_err());
-}
-
-fn with_precision_hyperprior(config: FitConfig) -> FitConfig {
-    FitConfig {
-        penalty_block_gamma_priors: vec![("bmi".to_string(), 2.0, 1.0)],
-        ..config
-    }
-}
-
-fn assert_precision_prior_refused<T>(result: Result<T, WorkflowError>, model: &str) {
-    let err = result
-        .err()
-        .unwrap_or_else(|| panic!("{model}: a precision hyperprior the fit cannot use must be refused"));
-    let message = err.to_string();
+            Ok(())
+        }),
+    );
+    let refit = fit().err();
+    let seen = seen.lock().expect("the list");
     assert!(
-        matches!(err, WorkflowError::InvalidConfig { .. })
-            && message.contains("precision_hyperpriors is not supported for")
-            && message.contains(model),
-        "{model}: {message}"
+        seen.iter().any(|entry| entry.1 == 0) && seen.iter().any(|entry| entry.1 > 0),
+        "nothing was compared: {seen:?}, {refit:?}"
     );
-}
-
-#[test]
-fn precision_hyperpriors_are_refused_where_no_fit_realizes_them() {
-    let data = workflow_test_dataset();
-    assert_precision_prior_refused(
-        materialize(
-            "bmi ~ age_entry",
-            &data,
-            &with_precision_hyperprior(FitConfig {
-                noise_formula: Some("age_entry".to_string()),
-                ..FitConfig::default()
-            }),
-        ),
-        "location-scale",
-    );
-    assert_precision_prior_refused(
-        materialize(
-            "bmi ~ s(age_entry, k=4)",
-            &data,
-            &with_precision_hyperprior(FitConfig {
-                family: Some("transformation-normal".to_string()),
-                ..FitConfig::default()
-            }),
-        ),
-        "transformation-normal",
-    );
-    assert_precision_prior_refused(
-        materialize(
-            "event ~ bmi",
-            &data,
-            &with_precision_hyperprior(FitConfig {
-                family: Some("bernoulli-marginal-slope".to_string()),
-                slope_formula: Some("1".to_string()),
-                z_column: Some("z".to_string()),
-                ..FitConfig::default()
-            }),
-        ),
-        "Bernoulli marginal-slope",
-    );
-    let survival = survival_rows([1.0, 0.0, 1.0, 0.0], [1.0; 4]);
-    for likelihood in ["location-scale", "latent", "latent-binary"] {
-        assert_precision_prior_refused(
-            materialize(
-                "Surv(age_entry, age_exit, event) ~ bmi",
-                &survival,
-                &with_precision_hyperprior(FitConfig {
-                    survival_likelihood: Some(likelihood.to_string()),
-                    ..FitConfig::default()
-                }),
-            ),
-            &format!("survival_likelihood='{likelihood}'"),
-        );
-    }
-}
-
-/// A log-σ formula without an intercept has no column to carry the raw
-/// remap's `+ln(s)` shift. Dividing a raw response by its scale `s` is the
-/// same model with the log-σ offset lowered by `ln s`:
-/// `y ~ N(μ, exp(Xβ))` is `y/s ~ N(μ/s, exp(Xβ − ln s))`. So the fit of the
-/// raw response must publish the log-σ coefficients of the pre-standardized
-/// fit that carries that offset, and mean coefficients `s` times its own.
-/// Before the fix the raw fit solved `log σ_raw = ln(s) + Xβ` instead and
-/// published σ in standardized units.
-#[test]
-fn gaussian_location_scale_no_intercept_noise_formula_fits_the_raw_model() {
-    let data = gaussian_location_scale_dataset();
-    let config = FitConfig {
-        family: Some("gaussian".to_string()),
-        noise_formula: Some("0 + x".to_string()),
-        ..FitConfig::default()
-    };
-    let materialized =
-        materialize("y ~ x", &data, &config).expect("gaussian location-scale materialization");
-    let FitRequest::GaussianLocationScale(request) = materialized.request else {
-        panic!("expected a Gaussian location-scale request");
-    };
-    let GaussianLocationScaleFitRequest {
-        data: req_data,
-        mut spec,
-        options,
-        kappa_options,
-        ..
-    } = request;
-    assert!(
-        !gam_terms::smooth::term_collection_has_global_intercept(&spec.noisespec),
-        "`0 + x` must realize a log-σ design without a global intercept"
-    );
-    // Put the response far from unit spread so the standardization matters.
-    spec.y.mapv_inplace(|v| 25.0 * v);
-    let s = gaussian_response_sample_std(spec.y.view());
-    assert!(s > 5.0, "response scale {s}");
-
-    let raw = fit_gaussian_location_scale_model(GaussianLocationScaleFitRequest {
-        data: req_data,
-        spec: spec.clone(),
-        wiggle: None,
-        options: options.clone(),
-        kappa_options: kappa_options.clone(),
-    })
-    .expect("raw-response no-intercept log-σ fit");
-
-    let mut standardized = spec.clone();
-    standardized.y.mapv_inplace(|v| v / s);
-    standardized.mean_offset.mapv_inplace(|v| v / s);
-    standardized.noise_offset.mapv_inplace(|v| v - s.ln());
-    let reference = fit_gaussian_location_scale_model(GaussianLocationScaleFitRequest {
-        data: req_data,
-        spec: standardized,
-        wiggle: None,
-        options,
-        kappa_options,
-    })
-    .expect("pre-standardized no-intercept log-σ fit");
-
-    let block_beta = |fit: &GaussianLocationScaleFitResult, roles: &[gam_problem::BlockRole]| {
-        fit.fit
-            .fit
-            .blocks
-            .iter()
-            .find(|block| roles.contains(&block.role))
-            .map(|block| block.beta.clone())
-            .expect("fitted block")
-    };
-    let scale_roles = [gam_problem::BlockRole::Scale];
-    let mean_roles = [gam_problem::BlockRole::Location, gam_problem::BlockRole::Mean];
-    let close = |a: f64, b: f64| (a - b).abs() <= 1e-5 * (1.0 + a.abs().max(b.abs()));
-    let raw_scale = block_beta(&raw, &scale_roles);
-    let ref_scale = block_beta(&reference, &scale_roles);
-    assert_eq!(raw_scale.len(), ref_scale.len());
-    for (j, (&a, &b)) in raw_scale.iter().zip(ref_scale.iter()).enumerate() {
+    for (place, k, j, reported, difference, settled) in seen.iter() {
+        let allowed = 1e-4 * reported.abs().max(1.0) + 10.0 * settled;
         assert!(
-            close(a, b),
-            "log-σ coefficient {j}: raw fit {a:e} against the equivalent standardized fit {b:e}"
-        );
-    }
-    let raw_mean = block_beta(&raw, &mean_roles);
-    let ref_mean = block_beta(&reference, &mean_roles);
-    assert_eq!(raw_mean.len(), ref_mean.len());
-    for (j, (&a, &b)) in raw_mean.iter().zip(ref_mean.iter()).enumerate() {
-        assert!(
-            close(a, s * b),
-            "mean coefficient {j}: raw fit {a:e} against s × standardized fit {:e}",
-            s * b
+            *settled < 1e-2 * reported.abs().max(1.0) && (reported - difference).abs() <= allowed,
+            "{place}, entry {k} (0 is the gradient) of direction {j}: {reported} against \
+             {difference}, settled to {settled}"
         );
     }
 }
