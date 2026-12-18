@@ -1,4 +1,3 @@
-mod block_correction;
 mod equal_penalties;
 mod few_inner_fits;
 mod finite_at_the_start_only;
@@ -11,6 +10,7 @@ mod linear_algebra;
 mod many_rows;
 mod penalty_candidates;
 mod rounding_in_the_criterion;
+mod skewness_correction;
 mod steps_of_a_logistic_fit;
 mod stored_products;
 mod thread_counts;

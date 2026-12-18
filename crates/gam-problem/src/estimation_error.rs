@@ -412,16 +412,13 @@ pub enum EstimationError {
     #[error("{reason}")]
     TrialPointRefused { reason: String },
 
-    /// The block-local quadrature correction (#784) refused at `stage`.
+    /// The integral over skewed directions (#784) could not be formed.
     ///
-    /// Most stages are facts about this trial point, and the outer search backs away from it. The
-    /// others break a contract at every rho and are fatal; see
-    /// [`BlockQuadratureCorrectionStage::is_trial_point_local`]. The refusal must not become a
-    /// correction of zero, which would score the rho as if it needed none.
-    #[error("#784 block-local quadrature correction refused: {stage}")]
-    BlockQuadratureCorrectionRefused {
-        stage: BlockQuadratureCorrectionStage,
-    },
+    /// Most reasons are facts about this trial point, and the outer search backs away from it; see
+    /// [`SkewnessRefusal::is_trial_point_local`]. A correction of zero in its place would score the
+    /// rho as if it needed none.
+    #[error("the integral over skewed directions was refused: {reason}")]
+    SkewnessCorrectionRefused { reason: SkewnessRefusal },
 
     #[error("Fatal outer-objective evaluation failure ({context}): {source}")]
     OuterObjectiveEvaluationFailed {
@@ -803,7 +800,7 @@ impl EstimationError {
         match self {
             Self::CustomFamily(err) => err.is_trial_point_infeasible(),
             Self::TrialPointRefused { .. } => true,
-            Self::BlockQuadratureCorrectionRefused { stage } => stage.is_trial_point_local(),
+            Self::SkewnessCorrectionRefused { reason } => reason.is_trial_point_local(),
             // The inner problem at this rho is too hard to evaluate (#2593).
             Self::InnerSolveUnresolvedAtRho { .. }
             | Self::PerfectSeparationDetected { .. }
@@ -960,8 +957,8 @@ impl EstimationError {
                 .map_or(FailureCategory::Unclassified, Self::failure_category),
             // A stage local to its rho is a refusal like `TrialPointRefused`; the others break an
             // invariant of the engine.
-            Self::BlockQuadratureCorrectionRefused { stage } => {
-                if stage.is_trial_point_local() {
+            Self::SkewnessCorrectionRefused { reason } => {
+                if reason.is_trial_point_local() {
                     FailureCategory::Convergence
                 } else {
                     FailureCategory::Invariant
@@ -1079,9 +1076,7 @@ impl EstimationError {
             Self::RemlOptimizationFailed(_) => "EstimationError::RemlOptimizationFailed",
             Self::StartupSeedsRefused(_) => "EstimationError::StartupSeedsRefused",
             Self::TrialPointRefused { .. } => "EstimationError::TrialPointRefused",
-            Self::BlockQuadratureCorrectionRefused { .. } => {
-                "EstimationError::BlockQuadratureCorrectionRefused"
-            }
+            Self::SkewnessCorrectionRefused { .. } => "EstimationError::SkewnessCorrectionRefused",
             Self::OuterObjectiveEvaluationFailed { .. } => {
                 "EstimationError::OuterObjectiveEvaluationFailed"
             }
@@ -1448,29 +1443,20 @@ mod tests {
         assert!(!message.contains("within 42 iterations"), "{message}");
     }
 
-    /// A stage that is a fact about the trial point backs the outer search off it
-    /// (#784). A corrector that breaks its contract does so at every ρ.
+    /// A refusal that is a fact about the trial point backs the outer search off it (#784).
+    /// Functionals of another design are the fit's own fault at every rho.
     #[test]
-    fn block_quadrature_correction_refusals_back_off_only_at_rho_local_stages_784() {
-        use BlockQuadratureCorrectionStage as Stage;
-        for (stage, local, category) in [
+    fn a_refused_skewness_correction_backs_off_only_where_the_point_is_at_fault_784() {
+        for (reason, local, category) in [
+            (SkewnessRefusal::NoConditionalMode { direction: 1 }, true, FailureCategory::Convergence),
+            (SkewnessRefusal::WithoutObservedCurvature, true, FailureCategory::Convergence),
             (
-                Stage::NonPositivePenalizedCurvature { min_eigenvalue: -1e-3 },
-                true,
-                FailureCategory::Convergence,
-            ),
-            (
-                Stage::WithoutObservedCurvature { block_dim: 2 },
-                true,
-                FailureCategory::Convergence,
-            ),
-            (
-                Stage::CorrectorReturnedNoMoments { block_dim: 3 },
+                SkewnessRefusal::AnotherDesign { chosen_for: 3, coefficients: 4 },
                 false,
                 FailureCategory::Invariant,
             ),
         ] {
-            let error = EstimationError::BlockQuadratureCorrectionRefused { stage };
+            let error = EstimationError::SkewnessCorrectionRefused { reason };
             assert_eq!(error.is_trial_point_infeasible(), local, "{error}");
             assert_eq!(error.failure_category(), category, "{error}");
         }
@@ -1509,106 +1495,63 @@ fn unidentified_eigenvalue_motion(largest: Option<f64>, reachable: Option<f64>) 
     }
 }
 
-/// Where the block-local quadrature correction (#784) refused, with what it measured there.
+/// Why the integral over skewed directions (#784) could not be formed, with what was measured.
 #[derive(Clone, Debug)]
-pub enum BlockQuadratureCorrectionStage {
-    /// The order search could not resolve every block axis at this rho.
-    OrderSearchRefused(crate::block_quadrature_refusal::BlockQuadratureOrderRefusal),
-    /// The corrector returned no gradient moments for a non-empty block. Its contract allows
-    /// that only for an empty one, so this is a defect at every rho.
-    CorrectorReturnedNoMoments { block_dim: usize },
-    /// The admission latched a block dimension without the block's functionals, or with ones of
-    /// another coefficient dimension. The two latch together, so this is a defect at every rho.
-    LatchedBlockUnavailable { block_dim: usize, coefficient_dim: usize },
-    /// At this rho the admitted block's functionals are not told apart by the posterior, so the
-    /// axes that move them are not determined.
-    BlockFunctionalsDependent { smallest_spread: f64, resolution: f64 },
-    /// The penalized Hessian at this rho's mode has a non-positive or non-finite eigenvalue, so
-    /// the implicit mode response the exact gradient channels contract against is undefined.
+pub enum SkewnessRefusal {
+    /// The directions were chosen for a design with another number of coefficients.
+    AnotherDesign { chosen_for: usize, coefficients: usize },
+    /// The posterior at this rho doesn't tell the directions apart.
+    DependentDirections { smallest_spread: f64, resolution: f64 },
+    /// The penalized Hessian at this rho's mode has a non-positive or non-finite eigenvalue.
     NonPositivePenalizedCurvature { min_eigenvalue: f64 },
-    /// At admission the per-eigenpair residual bounds that decide whether an eigenvalue gap is
-    /// measured could not be computed.
-    EigenpairResolutionUnavailable { reason: String },
-    /// At admission a flagged eigenvalue and another one of the penalized Hessian lie within the
-    /// sum of their measured resolutions, where the directions to integrate are not determined.
-    EigenframeNearDegeneracy {
-        block_eigenvalue: f64,
-        other_eigenvalue: f64,
-        gap: f64,
-        tolerance: f64,
-    },
-    /// The inner solve at this rho could not certify the observed curvature. The block marginal's
-    /// mixed-axis term and its derivatives need the Hessian weights to be the likelihood's own
-    /// second derivative.
-    WithoutObservedCurvature { block_dim: usize },
+    /// With this direction held somewhere, the search for the mode of the other coefficients failed.
+    NoConditionalMode { direction: usize },
+    /// The inner solve at this rho could not certify the observed curvature, and the integrals need
+    /// the likelihood's own second derivative.
+    WithoutObservedCurvature,
 }
 
-impl BlockQuadratureCorrectionStage {
-    /// Whether the stage is a fact about its trial point, which the outer search can back away
+impl SkewnessRefusal {
+    /// Whether the reason is a fact about its trial point, which the outer search can back away
     /// from. No wildcard arm, as in [`EstimationError::is_trial_point_infeasible`].
     #[must_use]
     pub fn is_trial_point_local(&self) -> bool {
         match self {
-            Self::OrderSearchRefused(_)
+            Self::DependentDirections { .. }
             | Self::NonPositivePenalizedCurvature { .. }
-            | Self::BlockFunctionalsDependent { .. }
-            | Self::EigenpairResolutionUnavailable { .. }
-            | Self::EigenframeNearDegeneracy { .. }
-            | Self::WithoutObservedCurvature { .. } => true,
-            Self::CorrectorReturnedNoMoments { .. } | Self::LatchedBlockUnavailable { .. } => {
-                false
-            }
+            | Self::NoConditionalMode { .. }
+            | Self::WithoutObservedCurvature => true,
+            Self::AnotherDesign { .. } => false,
         }
     }
 }
 
-impl std::fmt::Display for BlockQuadratureCorrectionStage {
+impl std::fmt::Display for SkewnessRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::OrderSearchRefused(refusal) => {
-                write!(f, "the order search refused at this rho: {refusal}")
-            }
-            Self::CorrectorReturnedNoMoments { block_dim } => write!(
+            Self::AnotherDesign { chosen_for, coefficients } => write!(
                 f,
-                "the corrector returned no gradient moments for a {block_dim}-direction block; \
-                 its contract reserves absent moments for the empty block"
+                "its directions were chosen for {chosen_for} coefficients, and the fit has \
+                 {coefficients}"
             ),
-            Self::LatchedBlockUnavailable { block_dim, coefficient_dim } => write!(
+            Self::DependentDirections { smallest_spread, resolution } => write!(
                 f,
-                "the admission latched a {block_dim}-direction block whose functionals are absent \
-                 or not over this fit's {coefficient_dim} coefficients"
-            ),
-            Self::BlockFunctionalsDependent { smallest_spread, resolution } => write!(
-                f,
-                "the admitted block's functionals are not told apart at this rho: their smallest \
-                 spread {smallest_spread:.3e} is within its resolution {resolution:.3e}"
+                "its directions are not told apart at this rho: their smallest spread \
+                 {smallest_spread:.3e} is within its resolution {resolution:.3e}"
             ),
             Self::NonPositivePenalizedCurvature { min_eigenvalue } => write!(
                 f,
                 "the penalized Hessian at this rho's mode has the non-positive eigenvalue \
-                 {min_eigenvalue:.4e}, so the implicit mode response is undefined"
+                 {min_eigenvalue:.4e}"
             ),
-            Self::EigenpairResolutionUnavailable { reason } => {
-                write!(
-                    f,
-                    "the eigenpair residual bounds are unavailable at this rho: {reason}"
-                )
-            }
-            Self::EigenframeNearDegeneracy {
-                block_eigenvalue,
-                other_eigenvalue,
-                gap,
-                tolerance,
-            } => write!(
+            Self::NoConditionalMode { direction } => write!(
                 f,
-                "block eigenvalue {block_eigenvalue:.6e} and eigenvalue {other_eigenvalue:.6e} \
-                 differ by {gap:.3e}, within their summed resolution {tolerance:.3e}, so the \
-                 directions to integrate are not determined"
+                "with direction {direction} held, the other coefficients have no mode that was \
+                 found"
             ),
-            Self::WithoutObservedCurvature { block_dim } => write!(
+            Self::WithoutObservedCurvature => write!(
                 f,
-                "the {block_dim}-direction block marginal needs the observed curvature, which this \
-                 rho's inner solve could not certify"
+                "this rho's inner solve could not certify the observed curvature"
             ),
         }
     }

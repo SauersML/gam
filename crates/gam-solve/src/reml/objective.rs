@@ -784,10 +784,10 @@ impl<'a> RemlState<'a> {
         }
     }
 
-    /// Evaluate `assembly` with the ρ-prior and the adaptive block-local
-    /// quadrature of issue #784, which replaces the Laplace summary in the
-    /// curvature directions it does not fit. Every evaluation passes through
-    /// here, so every search optimizes one criterion.
+    /// Evaluate `assembly` with the ρ-prior and the integrals along the skewed
+    /// directions of the posterior (#784), which Laplace's parabola does not
+    /// fit. Every evaluation passes through here, so every search optimizes one
+    /// criterion.
     fn evaluate_corrected(
         &self,
         rho: &Array1<f64>,
@@ -816,14 +816,14 @@ impl<'a> RemlState<'a> {
         )
         .map_err(|error| Self::refused_trial_point(error, mode, "evaluation"))?;
         let laplace = LaplaceValue::of(&result, self.y.len(), solution.beta.len());
-        let block = self.block_local_quadrature_correction(
+        let correction = self.skewness_correction(
             rho,
             bundle,
             ext_len,
             mode == super::reml_outer_engine::EvalMode::ValueGradientHessian,
             laplace,
         )?;
-        let result = self.add_correction(result, "block quadrature", &block)?;
+        let result = self.add_correction(result, "skewness", &correction)?;
         Ok((solution, result))
     }
 

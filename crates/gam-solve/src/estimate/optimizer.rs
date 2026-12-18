@@ -140,9 +140,9 @@ pub(crate) fn optimize_external_design_with_specs(
         state.canonical_penalties(),
     )?;
     state.set_rho_prior(opts.fit.rho_prior.clone());
-    // The #784 correction's admission is decided once, at the certified Laplace
-    // optimum, so no evaluation before that can latch it (#1082).
-    state.defer_block_correction_admission();
+    // The directions to integrate are chosen once, at the certified optimum of Laplace's
+    // criterion (#1082).
+    state.set_skewed_directions(super::reml::outer_eval::SkewedDirections::Deferred);
     let scale = cfg
         .likelihood
         .resolved_scale()
@@ -216,24 +216,15 @@ pub(crate) fn optimize_external_design_with_specs(
                 outer
             }
         };
-        // An admitted correction changes the criterion, so the search goes on
-        // under it from this optimum (#1082), unless the optimum is that of the
-        // corrected criterion too (#4595). The band the certificate judged the
-        // criterion in is what the correction is resolved to (#3004). A fit that only
-        // starts another search leaves the correction to that one.
+        // Integrated directions change the criterion, so the search goes on under it from this
+        // optimum (#1082), unless that is the optimum of the new one too (#4595). A fit that only
+        // starts another search leaves the directions to that one.
         let rho = outer.rho.slice(s![..k]).to_owned();
         if !(opts.fit.evidence_only || opts.fit.preliminary)
-            && shape.as_ref().is_none_or(ShapeSearch::takes_block_correction)
+            && shape.as_ref().is_none_or(ShapeSearch::takes_skewness_correction)
             && certified_optimum(&outer)
-            && state.block_correction_admission_deferred()
-            && let Some((_, gradient)) = state.decide_block_correction_admission(
-                &rho,
-                outer
-                    .criterion_certificate
-                    .as_ref()
-                    .and_then(|certificate| certificate.criterion_error)
-                    .map(|error| error.value_band),
-            )?
+            && state.skewed_directions_deferred()
+            && let Some((_, gradient)) = state.choose_skewed_directions(&rho)?
             && !search.stays_optimal(&mut outer, &gradient)
         {
             restart = Some(rho);
