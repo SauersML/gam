@@ -1622,8 +1622,8 @@ row_program! {
         // The marginal-link stack `[q, q1, q2, q3, q4]` is supplied: the map's
         // constructor evaluated it at the same `eta` the program composes at.
         supplied_link => supplied,
-        observed_scale => rigid_observed_scale_stack => rigid_observed_scale_stack_cuda => rigid_observed_scale_stack_fifth,
-        signed_probit => signed_probit_neglog_unary_stack => signed_probit_neglog_unary_stack_cuda => signed_probit_neglog_unary_stack_fifth,
+        observed_scale => rigid_observed_scale_stack => rigid_observed_scale_stack_fifth,
+        signed_probit => signed_probit_neglog_unary_stack => signed_probit_neglog_unary_stack_fifth,
     }
     // The signed margin is the one intermediate a caller must inspect (a NaN or
     // `-inf` margin is a domain error, not a curvature to erase), so the program
