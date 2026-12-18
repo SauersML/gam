@@ -1,8 +1,7 @@
 //! B-splines and their derivatives, inside and outside the domain.
 
 use gam::terms::basis::{
-    BasisOptions, Dense, KnotSource, PeriodicBSplineBasisSpec, Sparse,
-    build_periodic_bspline_basis_1d, create_basis, periodic_bspline_derivative_nd,
+    BasisOptions, Dense, FixedBasis, KnotSource, Sparse, create_basis,
 };
 use ndarray::{Array1, Array2, ArrayView1, Axis, array, s};
 
@@ -118,16 +117,14 @@ fn periodic_bsplines_close_with_their_derivatives() {
     for (degree, columns, period, origin) in
         [(3, 12, 1.0, 0.0), (3, 16, std::f64::consts::TAU, -1.2), (4, 11, 4.7, -0.35)]
     {
-        let spec = PeriodicBSplineBasisSpec::new(degree, columns, period, origin, 2);
-        let values = |x: &Array1<f64>| {
-            build_periodic_bspline_basis_1d(x.view(), &spec).expect("values")
+        let basis = FixedBasis::closed_bspline((origin, origin + period), columns, degree, 2)
+            .expect("a closed spline");
+        let derivative = |x: &Array1<f64>, order: usize| {
+            let x = x.view().insert_axis(Axis(1));
+            basis.partials(x, order).expect("derivatives").index_axis_move(Axis(2), 0)
         };
-        let slopes = |x: &Array1<f64>| {
-            let x = x.clone().insert_axis(Axis(1));
-            let range = (origin, origin + period);
-            let jet = periodic_bspline_derivative_nd(x.view(), range, degree, columns, 1);
-            jet.expect("derivatives").index_axis_move(Axis(2), 0)
-        };
+        let values = |x: &Array1<f64>| derivative(x, 0);
+        let slopes = |x: &Array1<f64>| derivative(x, 1);
         let phase = array![0.0, 1e-10, 0.031, 0.123_456, 0.25, 0.47, 0.777, 0.999, 1.0 - 1e-10];
         let x = phase.mapv(|u| origin + period * u);
         let (base, slope) = (values(&x), slopes(&x));
