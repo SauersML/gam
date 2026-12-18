@@ -720,7 +720,7 @@ fn a_changed_inner_problem_is_not_replayed_across_a_reset_4595() {
     let before = evaluate();
     state.frozen_scale.store(1.5_f64.to_bits(), Ordering::Relaxed);
     state.reset_outer_seed_state();
-    let kept = state.cache_manager.pirls_cache.read().expect("no writer panicked").entries.len();
+    let kept = super::held(&state.cache_manager.pirls_cache).entries.len();
     assert_eq!(kept, 0, "a solve of the previous problem must not survive the reset");
     state.frozen_scale.store(0, Ordering::Relaxed);
     assert_eq!(evaluate(), before + 1);

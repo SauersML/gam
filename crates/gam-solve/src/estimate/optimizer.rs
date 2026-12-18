@@ -529,11 +529,7 @@ fn accept_fit(
     rho: &Array1<f64>,
 ) -> Result<PirlsResult, EstimationError> {
     // The search's last mode is at this ρ.
-    let mode = state
-        .warm_start_beta
-        .read()
-        .expect("warm-start beta lock poisoned")
-        .clone();
+    let mode = crate::estimate::reml::held(&state.warm_start_beta).clone();
     fit_from(state, cfg, constraints, y, w, offset, rho, mode.as_ref())
 }
 
