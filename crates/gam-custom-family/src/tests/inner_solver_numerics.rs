@@ -4,76 +4,6 @@
 use super::*;
 use gam_solve::active_set::solve_quadratic_with_linear_constraints;
 
-/// `ℓ(β) = −½(β − c)ᵀH(β − c)` over blocks of any widths, with every coefficient at or above
-/// `lower` where there is one.
-#[derive(Clone)]
-struct Quadratic {
-    center: Array1<f64>,
-    curvature: Array2<f64>,
-    lower: Option<f64>,
-}
-
-impl CustomFamily for Quadratic {
-    fn evaluate(&self, states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        let beta: Array1<f64> = states.iter().flat_map(|state| state.beta.to_vec()).collect();
-        let gap = &self.center - &beta;
-        let score = self.curvature.dot(&gap);
-        let mut end = 0;
-        let blockworking_sets = states
-            .iter()
-            .map(|state| {
-                let start = end;
-                end += state.beta.len();
-                exact_newton_block(
-                    score.slice(s![start..end]).to_owned(),
-                    self.curvature.slice(s![start..end, start..end]).to_owned(),
-                )
-            })
-            .collect();
-        Ok(FamilyEvaluation { log_likelihood: -0.5 * gap.dot(&score), blockworking_sets })
-    }
-
-    fn has_explicit_joint_hessian(&self) -> bool {
-        true
-    }
-
-    fn exact_newton_joint_hessian(
-        &self,
-        states: &[ParameterBlockState],
-    ) -> Result<Option<Array2<f64>>, String> {
-        assert_joint_dim(states, self.center.len(), "the quadratic's Hessian");
-        Ok(Some(self.curvature.clone()))
-    }
-
-    fn exact_newton_joint_hessian_directional_derivative(
-        &self,
-        states: &[ParameterBlockState],
-        direction: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        assert_joint_direction(states, direction, "the quadratic's drift");
-        Ok(Some(Array2::zeros(self.curvature.dim())))
-    }
-
-    fn block_linear_constraints(
-        &self,
-        states: &[ParameterBlockState],
-        block: usize,
-        spec: &ParameterBlockSpec,
-    ) -> Result<Option<ConstraintSet>, String> {
-        let Some(lower) = self.lower else {
-            return Ok(None);
-        };
-        let width = spec.design.ncols();
-        block_face(states, block, spec, Array2::eye(width), Array1::from_elem(width, lower))
-    }
-}
-
-/// A block of `start.len()` coefficients with an identity design and no penalty.
-fn free_block(name: &str, start: Array1<f64>) -> ParameterBlockSpec {
-    let design = Array2::eye(start.len());
-    ParameterBlockSpec { initial_beta: Some(start), ..spec_from_dense(name, design) }
-}
-
 fn fit<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     spec: ParameterBlockSpec,
@@ -147,9 +77,8 @@ fn the_outer_gradient_is_the_objectives_derivative_also_on_a_face_2366() {
     assert_outer_gradient("rows", &OneBlockGaussianFamily { y }, &[gaussian], array![0.1]);
 
     let on_a_face = |curvature: Array2<f64>| Quadratic {
-        center: array![1.0, -0.5],
-        curvature,
         lower: Some(0.0),
+        ..Quadratic::new(array![1.0, -0.5], curvature)
     };
     let coupling = ParameterBlockSpec {
         penalties: vec![PenaltyMatrix::Dense(array![[2.0, -1.0], [-1.0, 2.0]])],
@@ -169,9 +98,8 @@ fn the_outer_gradient_is_the_objectives_derivative_also_on_a_face_2366() {
 #[test]
 fn a_coupled_quadratic_takes_one_step() {
     let family = Quadratic {
-        center: array![0.8, 0.8],
-        curvature: array![[1.0, 0.25], [0.25, 1.0]],
         lower: Some(0.0),
+        ..Quadratic::new(array![0.8, 0.8], array![[1.0, 0.25], [0.25, 1.0]])
     };
     let specs = ["first", "second"].map(|name| free_block(name, array![0.0]));
     let options = BlockwiseFitOptions { inner_max_cycles: 1, ..Default::default() };
@@ -185,27 +113,6 @@ fn a_coupled_quadratic_takes_one_step() {
     assert!(inner.active_constraints.is_none());
 }
 
-/// A solve whose residual never moves returns its last iterate as not converged and without a
-/// certificate, so that the search refuses the strengths and goes on. It uses up a small budget
-/// and leaves long before the end of a large one, although the objective falls in every cycle
-/// (#979, #1794).
-#[test]
-fn a_residual_that_never_moves_ends_the_solve_979() {
-    let specs = ["first", "second"].map(|name| free_block(name, array![0.0]));
-    let strengths = [Array1::zeros(0), Array1::zeros(0)];
-    let large = DEFAULT_CUSTOM_FAMILY_INNER_MAX_CYCLES;
-    for (inner_max_cycles, most) in [(1, 1), (large, large / 10)] {
-        let options =
-            BlockwiseFitOptions { inner_max_cycles, inner_tol: 1e-12, ..Default::default() };
-        let family = TwoBlockPersistentGradientFamily;
-        let inner = inner_blockwise_fit(&family, &specs, &strengths, &options, None)
-            .expect("the last iterate and no error");
-        assert!(!inner.converged);
-        assert!((1..=most).contains(&inner.cycles), "{} of {inner_max_cycles}", inner.cycles);
-        assert!(inner.kkt_residual.is_none());
-    }
-}
-
 /// Blocks may differ in length, as a survival model's stacked time block and its scale block do.
 #[test]
 fn blocks_of_different_length_each_reach_their_optimum() {
@@ -213,8 +120,7 @@ fn blocks_of_different_length_each_reach_their_optimum() {
         initial_beta: Some(array![1.0, 1.0]),
         ..spec_from_dense(name, Array2::ones((rows, 2)))
     };
-    let family =
-        Quadratic { center: Array1::from_elem(4, 0.1), curvature: Array2::eye(4), lower: None };
+    let family = Quadratic::new(Array1::from_elem(4, 0.1), Array2::eye(4));
     let specs = [block("long", 30), block("short", 10)];
     let strengths = [Array1::zeros(0), Array1::zeros(0)];
     let options = BlockwiseFitOptions::default();
@@ -229,13 +135,14 @@ fn blocks_of_different_length_each_reach_their_optimum() {
 /// solve refuses it by name before it takes a step on it.
 #[test]
 fn a_constrained_block_refuses_a_non_finite_hessian_by_name_1088() {
-    let spec = ParameterBlockSpec {
-        initial_beta: Some(array![0.0]),
-        ..spec_from_dense("exact_block", array![[1.0]])
+    let family = Quadratic {
+        lower: Some(0.0),
+        model: f64::NAN,
+        ..Quadratic::new(array![0.0], array![[1.0]])
     };
     let refusal = inner_blockwise_fit(
-        &OneBlockConstrainedNaNHessianFamily,
-        &[spec],
+        &family,
+        &[free_block("exact_block", array![0.0])],
         &[Array1::zeros(0)],
         &BlockwiseFitOptions::default(),
         None,
@@ -297,7 +204,7 @@ fn an_unpenalized_criterion_is_half_the_log_determinant() {
         (array![0.0, 0.0], array![[2.0, 0.1], [3.0, 2.0]], 4.0 - 1.55 * 1.55),
     ] {
         let start = Array1::zeros(center.len());
-        let family = Quadratic { center, curvature, lower: None };
+        let family = Quadratic::new(center, curvature);
         let fit = fit(&family, free_block("free", start)).expect("a fit");
         let criterion = fit.penalized_objective().expect("the fit has a criterion");
         assert!((criterion - 0.5 * determinant.ln()).abs() < 1e-8, "{determinant}: {criterion}");
@@ -308,7 +215,7 @@ fn an_unpenalized_criterion_is_half_the_log_determinant() {
 /// differentiates `H`, so it is refused (#748).
 #[test]
 fn an_indefinite_hessian_is_refused_748() {
-    let family = Quadratic { center: array![0.0], curvature: array![[-1.0]], lower: None };
+    let family = Quadratic::new(array![0.0], array![[-1.0]]);
     let refusal = fit(&family, free_block("saddle", array![0.0])).expect_err("no minimum");
     assert!(refusal.to_string().contains("resolvable_negative_curvature=true"), "{refusal}");
 }
@@ -357,7 +264,7 @@ fn a_family_supplies_the_terms_of_its_hyperparameter() {
     let still = || Array2::zeros((1, 1));
     let parameter =
         CustomFamilyBlockPsiDerivative::new(None, still(), still(), None, None, None, None);
-    let family = Quadratic { center: array![0.0], curvature: array![[1.0]], lower: None };
+    let family = Quadratic::new(array![0.0], array![[1.0]]);
     let result = evaluate_custom_family_joint_hyper(
         &WithParameter(family),
         &[free_block("moved", array![0.0])],
@@ -372,23 +279,45 @@ fn a_family_supplies_the_terms_of_its_hyperparameter() {
     assert!((result.gradient[0] - 3.5).abs() < 1e-12, "{}", result.gradient[0]);
 }
 
-/// A constrained fit reports the mean of its truncated posterior, and keeps the mode on the bound
-/// beside it. A standard normal cut off at one has the mean `φ(1)/(1 − Φ(1))`.
+/// A constrained fit reports the mean and the covariance of its truncated posterior and the
+/// log-likelihood at that mean. The mode on the bound and its log-likelihood stay beside them
+/// (#2921).
+///
+/// The posterior is a standard normal around −1 cut off at zero. With the hazard
+/// `h = φ(1)/(1 − Φ(1))` its mean is `h − 1` and its variance `1 − h(h − 1)`.
 #[test]
-fn a_constrained_fit_reports_the_mean_of_its_truncated_posterior() {
-    let family = Quadratic { center: array![0.0], curvature: array![[1.0]], lower: Some(1.0) };
-    let fit = fit(&family, free_block("bounded", array![1.5])).expect("a fit");
-    let beta = &fit.block_states[0].beta;
-    assert!((beta[0] - 1.525_135_276_160_981_2).abs() < 1e-9, "{beta}");
-    let posterior = fit
-        .geometry
-        .as_ref()
-        .and_then(|geometry| geometry.constrained_posterior.as_ref())
-        .expect("a constrained fit keeps its posterior");
-    assert!((posterior.mode[0] - 1.0).abs() < 1e-8, "{}", posterior.mode);
-    let center = posterior.unconstrained_center().expect("its center");
-    assert!(center[0].abs() < 1e-8, "{center}");
-    assert_eq!(*beta, posterior.posterior_mean().expect("its mean"));
+fn a_constrained_fit_reports_its_truncated_posterior_2921() {
+    let family =
+        Quadratic { lower: Some(0.0), ..Quadratic::new(array![-1.0], array![[1.0]]) };
+    let specs = [free_block("bounded", array![0.0])];
+    let options = BlockwiseFitOptions { compute_covariance: true, ..Default::default() };
+    let hazard = 1.525_135_276_160_981_3_f64;
+    for (name, fit) in [
+        ("fixed", fit_custom_family_fixed_log_lambdas(&family, &specs, &options)),
+        ("searched", fit_custom_family(&family, &specs, &options)),
+    ] {
+        let fit = fit.unwrap_or_else(|error| panic!("{name}: {error}"));
+        let posterior = fit
+            .geometry
+            .as_ref()
+            .and_then(|geometry| geometry.constrained_posterior.as_ref())
+            .expect("a constrained fit keeps its posterior");
+        let beta = &fit.block_states[0].beta;
+        assert_eq!(*beta, posterior.posterior_mean().expect("its mean"), "{name}");
+        assert_eq!(*beta, fit.blocks[0].beta, "{name}");
+        let covariance = fit.covariance_conditional.as_ref().expect("the covariance asked for");
+        let center = posterior.unconstrained_center().expect("its center");
+        for (part, found, exact) in [
+            ("mean", beta[0], hazard - 1.0),
+            ("variance", covariance[[0, 0]], 1.0 - hazard * (hazard - 1.0)),
+            ("mode", posterior.mode[0], 0.0),
+            ("center", center[0], -1.0),
+            ("log-likelihood", fit.log_likelihood, -0.5 * hazard * hazard),
+            ("log-likelihood at the mode", fit.log_likelihood_at_mode(), -0.5),
+        ] {
+            assert!((found - exact).abs() < 1e-9, "{name}, {part}: {found}, not {exact}");
+        }
+    }
 }
 
 /// The minimizer of `½β'Hβ − r'β` on `Aβ ≥ b` and the rows it sits on, from a start that names some

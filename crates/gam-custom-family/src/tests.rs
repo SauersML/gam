@@ -202,6 +202,164 @@ fn penalized_line(name: &str) -> ParameterBlockSpec {
     }
 }
 
+/// `ℓ(β) = −½(β − c)ᵀH(β − c)` over blocks of any widths, with every coefficient at or above
+/// `lower` where there is one. The family may be wrong about itself: it reports `score` times its
+/// score and `model` times its curvature.
+#[derive(Clone)]
+struct Quadratic {
+    center: Array1<f64>,
+    curvature: Array2<f64>,
+    lower: Option<f64>,
+    score: f64,
+    model: f64,
+}
+
+impl Quadratic {
+    fn new(center: Array1<f64>, curvature: Array2<f64>) -> Self {
+        Self { center, curvature, lower: None, score: 1.0, model: 1.0 }
+    }
+}
+
+impl CustomFamily for Quadratic {
+    fn evaluate(&self, states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
+        let beta: Array1<f64> = states.iter().flat_map(|state| state.beta.to_vec()).collect();
+        let gap = &self.center - &beta;
+        let score = self.curvature.dot(&gap);
+        let mut end = 0;
+        let blockworking_sets = states
+            .iter()
+            .map(|state| {
+                let start = end;
+                end += state.beta.len();
+                exact_newton_block(
+                    &score.slice(s![start..end]) * self.score,
+                    &self.curvature.slice(s![start..end, start..end]) * self.model,
+                )
+            })
+            .collect();
+        Ok(FamilyEvaluation { log_likelihood: -0.5 * gap.dot(&score), blockworking_sets })
+    }
+
+    fn has_explicit_joint_hessian(&self) -> bool {
+        true
+    }
+
+    fn exact_newton_joint_hessian(
+        &self,
+        states: &[ParameterBlockState],
+    ) -> Result<Option<Array2<f64>>, String> {
+        assert_joint_dim(states, self.center.len(), "the quadratic's Hessian");
+        Ok(Some(&self.curvature * self.model))
+    }
+
+    fn exact_newton_joint_hessian_directional_derivative(
+        &self,
+        states: &[ParameterBlockState],
+        direction: &Array1<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        assert_joint_direction(states, direction, "the quadratic's drift");
+        Ok(Some(Array2::zeros(self.curvature.dim())))
+    }
+
+    fn block_linear_constraints(
+        &self,
+        states: &[ParameterBlockState],
+        block: usize,
+        spec: &ParameterBlockSpec,
+    ) -> Result<Option<ConstraintSet>, String> {
+        let Some(lower) = self.lower else {
+            return Ok(None);
+        };
+        let width = spec.design.ncols();
+        block_face(states, block, spec, Array2::eye(width), Array1::from_elem(width, lower))
+    }
+}
+
+/// A block of `start.len()` coefficients with an identity design and no penalty.
+fn free_block(name: &str, start: Array1<f64>) -> ParameterBlockSpec {
+    let design = Array2::eye(start.len());
+    ParameterBlockSpec { initial_beta: Some(start), ..spec_from_dense(name, design) }
+}
+
+/// `F = ½d² + ½(2d²/t² − 1)y² + ½y⁴` with `d = x − t`. From the origin one Newton step lands on the
+/// saddle `(t, 0)`, between the modes at `y = ±1/√2`.
+#[derive(Clone)]
+struct SaddleOnTheWay {
+    t: f64,
+    lower: Option<f64>,
+}
+
+impl SaddleOnTheWay {
+    fn specs() -> Vec<ParameterBlockSpec> {
+        ["x", "y"].map(|name| free_block(name, array![0.0])).into()
+    }
+
+    /// `d`, `y` and `2/t²`.
+    fn at(&self, states: &[ParameterBlockState]) -> [f64; 3] {
+        assert_joint_dim(states, 2, "the saddle");
+        [states[0].beta[0] - self.t, states[1].beta[0], 2.0 / (self.t * self.t)]
+    }
+}
+
+impl CustomFamily for SaddleOnTheWay {
+    fn evaluate(&self, states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
+        let [d, y, c] = self.at(states);
+        let shape = c * d * d - 1.0;
+        Ok(FamilyEvaluation {
+            log_likelihood: -0.5 * (d * d + shape * y * y + y.powi(4)),
+            blockworking_sets: vec![
+                exact_newton_block(array![-d * (1.0 + c * y * y)], array![[1.0 + c * y * y]]),
+                exact_newton_block(
+                    array![-(shape * y + 2.0 * y.powi(3))],
+                    array![[shape + 6.0 * y * y]],
+                ),
+            ],
+        })
+    }
+
+    fn has_explicit_joint_hessian(&self) -> bool {
+        true
+    }
+
+    fn exact_newton_joint_hessian(
+        &self,
+        states: &[ParameterBlockState],
+    ) -> Result<Option<Array2<f64>>, String> {
+        let [d, y, c] = self.at(states);
+        let across = 2.0 * c * d * y;
+        let corner = c * d * d - 1.0 + 6.0 * y * y;
+        Ok(Some(array![[1.0 + c * y * y, across], [across, corner]]))
+    }
+
+    fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
+        true
+    }
+
+    fn exact_newton_joint_hessian_directional_derivative(
+        &self,
+        states: &[ParameterBlockState],
+        direction: &Array1<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        assert_joint_direction(states, direction, "the saddle's drift");
+        let ([d, y, c], dx, dy) = (self.at(states), direction[0], direction[1]);
+        let across = 2.0 * c * (dx * y + d * dy);
+        let corner = 2.0 * c * d * dx + 12.0 * y * dy;
+        Ok(Some(array![[2.0 * c * y * dy, across], [across, corner]]))
+    }
+
+    fn block_linear_constraints(
+        &self,
+        states: &[ParameterBlockState],
+        block: usize,
+        spec: &ParameterBlockSpec,
+    ) -> Result<Option<ConstraintSet>, String> {
+        match self.lower {
+            Some(lower) => block_face(states, block, spec, array![[1.0]], array![lower]),
+            None => Ok(None),
+        }
+    }
+}
+
 /// The derivatives of a likelihood whose curvature does not move with `β`, as a provider that
 /// supplies none.
 fn curvature_without_drift() -> JointDerivProvider {
@@ -2030,1033 +2188,6 @@ fn infeasible_warm_seed_is_seated_inside_this_evaluations_constraints_2714() {
     );
 }
 
-#[derive(Clone)]
-pub(crate) struct OneBlockConstrainedExactFamily {
-    pub(crate) target: f64,
-    pub(crate) lower: f64,
-}
-
-impl CustomFamily for OneBlockConstrainedExactFamily {
-    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        let beta = block_states
-            .first()
-            .ok_or_else(|| "missing block 0".to_string())?
-            .beta
-            .first()
-            .copied()
-            .ok_or_else(|| "missing coefficient".to_string())?;
-        let g = self.target - beta;
-        let ll = -0.5 * (beta - self.target) * (beta - self.target);
-        Ok(FamilyEvaluation {
-            log_likelihood: ll,
-            blockworking_sets: vec![exact_newton_block(array![g], array![[1.0]])],
-        })
-    }
-
-    fn block_linear_constraints(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_idx: usize,
-        block_spec: &ParameterBlockSpec,
-    ) -> Result<Option<ConstraintSet>, String> {
-        if block_idx != 0 {
-            return Ok(None);
-        }
-        block_face(block_states, block_idx, block_spec, array![[1.0]], array![self.lower])
-    }
-}
-
-#[test]
-pub(crate) fn fixed_constrained_fit_reports_truncated_mean_and_retains_boundary_mode() {
-    let family = OneBlockConstrainedExactFamily {
-        target: -1.0,
-        lower: 0.0,
-    };
-    let specs = vec![ParameterBlockSpec {
-        initial_beta: Some(array![0.0]),
-        ..spec_from_dense("lower_bounded_quadratic", array![[1.0]])
-    }];
-    let fit = fit_custom_family_fixed_log_lambdas(
-        &family,
-        &specs,
-        &BlockwiseFitOptions {
-            compute_covariance: true,
-            ..BlockwiseFitOptions::default()
-        },
-    )
-    .expect("certified lower-truncated quadratic fit");
-    let constrained = fit
-        .geometry
-        .as_ref()
-        .and_then(|geometry| geometry.constrained_posterior.as_ref())
-        .expect("saved exact constrained-posterior geometry");
-    assert_eq!(constrained.mode, array![0.0]);
-    assert_eq!(
-        constrained
-            .unconstrained_center()
-            .expect("available constrained posterior centre"),
-        array![-1.0]
-    );
-    assert!(
-        fit.blocks[0].beta[0] > 0.0,
-        "reported coefficient must be the interior posterior mean, got {}",
-        fit.blocks[0].beta[0],
-    );
-    assert_eq!(
-        fit.blocks[0].beta,
-        constrained
-            .posterior_mean()
-            .expect("available constrained posterior mean"),
-        "the saved coefficient and persisted posterior identity must agree",
-    );
-    let variance = fit
-        .covariance_conditional
-        .as_ref()
-        .expect("requested truncated covariance")[[0, 0]];
-    assert!(
-        variance > 0.0 && variance < 1.0,
-        "an inequality cannot become either a zero-variance equality or an ignored ambient \
-         direction, got {variance}",
-    );
-    assert_published_mean_log_likelihood_identity(&family, &fit, "fixed-smoothing constrained fit");
-}
-
-/// gam#2921: a constrained fit publishes its truncated posterior mean as the
-/// coefficients, so the reported log-likelihood must be the family's
-/// log-likelihood at the returned states, and the mode's log-likelihood must be
-/// kept beside the mode on the constrained-posterior geometry.
-fn assert_published_mean_log_likelihood_identity(
-    family: &OneBlockConstrainedExactFamily,
-    fit: &gam_solve::model_types::UnifiedFitResult,
-    label: &str,
-) {
-    let constrained = fit
-        .geometry
-        .as_ref()
-        .and_then(|geometry| geometry.constrained_posterior.as_ref())
-        .unwrap_or_else(|| panic!("{label}: no constrained-posterior geometry"));
-    let at_returned = family
-        .log_likelihood_only(&fit.block_states)
-        .expect("log-likelihood at the returned states");
-    assert_eq!(
-        fit.log_likelihood.to_bits(),
-        at_returned.to_bits(),
-        "{label}: reported log-likelihood {} is not the one at the returned states {}",
-        fit.log_likelihood,
-        at_returned,
-    );
-    let mode_states = vec![ParameterBlockState {
-        beta: constrained.mode.clone(),
-        eta: constrained.mode.clone(),
-    }];
-    let at_mode = family
-        .log_likelihood_only(&mode_states)
-        .expect("log-likelihood at the mode");
-    assert_eq!(
-        constrained.mode_log_likelihood.map(f64::to_bits),
-        Some(at_mode.to_bits()),
-        "{label}: the kept mode log-likelihood {:?} is not the one at the mode {}",
-        constrained.mode_log_likelihood,
-        at_mode,
-    );
-    assert_eq!(fit.log_likelihood_at_mode().to_bits(), at_mode.to_bits());
-    assert!(
-        at_returned < at_mode,
-        "{label}: the interior posterior mean must score below the boundary mode, got {at_returned} vs {at_mode}",
-    );
-}
-
-#[test]
-fn no_smoothing_constrained_fit_reports_log_likelihood_at_published_mean_2921() {
-    let family = OneBlockConstrainedExactFamily {
-        target: -1.0,
-        lower: 0.0,
-    };
-    let specs = vec![ParameterBlockSpec {
-        initial_beta: Some(array![0.0]),
-        ..spec_from_dense("lower_bounded_quadratic", array![[1.0]])
-    }];
-    let fit = fit_custom_family(
-        &family,
-        &specs,
-        &BlockwiseFitOptions {
-            compute_covariance: true,
-            ..BlockwiseFitOptions::default()
-        },
-    )
-    .expect("certified lower-truncated quadratic fit without smoothing parameters");
-    assert_published_mean_log_likelihood_identity(&family, &fit, "no-smoothing constrained fit");
-}
-
-#[derive(Clone)]
-pub(crate) struct OneBlockConstrainedNaNHessianFamily;
-
-impl CustomFamily for OneBlockConstrainedNaNHessianFamily {
-    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        // The NaN curvature below is the fixture's whole point; the *mode* it
-        // is reported at must still be finite, or the test would not be
-        // isolating the curvature defect.
-        assert_states_finite(block_states, "NaN-Hessian family evaluate");
-        Ok(FamilyEvaluation {
-            log_likelihood: 0.0,
-            blockworking_sets: vec![exact_newton_block(array![0.0], array![[f64::NAN]])],
-        })
-    }
-
-    fn block_linear_constraints(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_idx: usize,
-        block_spec: &ParameterBlockSpec,
-    ) -> Result<Option<ConstraintSet>, String> {
-        if block_idx != 0 {
-            return Ok(None);
-        }
-        block_face(block_states, block_idx, block_spec, array![[1.0]], array![0.0])
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct TwoBlockPersistentGradientFamily;
-
-impl CustomFamily for TwoBlockPersistentGradientFamily {
-    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        let beta0 = block_states[0].beta[0];
-        let beta1 = block_states[1].beta[0];
-        Ok(FamilyEvaluation {
-            log_likelihood: beta0 + beta1,
-            blockworking_sets: vec![
-                exact_newton_block(array![1.0], array![[1.0]]),
-                exact_newton_block(array![1.0], array![[1.0]]),
-            ],
-        })
-    }
-
-    fn exact_newton_joint_hessian(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<Option<Array2<f64>>, String> {
-        let hessian = array![[1.0, 0.25], [0.25, 1.0]];
-        assert_joint_dim(
-            block_states,
-            hessian.nrows(),
-            "persistent-gradient joint Hessian",
-        );
-        Ok(Some(hessian))
-    }
-
-    fn exact_newton_joint_hessian_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        assert_joint_direction(
-            block_states,
-            d_beta_flat,
-            "persistent-gradient joint Hessian drift",
-        );
-        Ok(Some(Array2::zeros((2, 2))))
-    }
-
-    fn has_explicit_joint_hessian(&self) -> bool {
-        true
-    }
-}
-
-/// Two coupled coefficients whose gradient is exact but whose Newton model
-/// carries four times the objective's curvature. Each step then removes only a
-/// quarter of the error, and the model's Newton decrement is a quarter of the
-/// exact one. So the decrement certificate marks convergence while the
-/// stationarity residual is still orders of magnitude above its target, the
-/// shape of event-history's Louis-quadrature plateau (#2627).
-#[derive(Clone)]
-struct TwoBlockInexactNewtonModelFamily {
-    target: [f64; 2],
-    /// The Newton model's curvature as a multiple of the objective's own.
-    model_scale: f64,
-    /// A lower bound on the second coefficient, which routes every tentative
-    /// convergence through the constrained settlement.
-    lower_bound: Option<f64>,
-    /// The sign the family reports its score with. `-1.0` reports the score
-    /// reversed, so every Newton correction climbs the objective and the line
-    /// search rejects it.
-    score_sign: f64,
-}
-
-impl TwoBlockInexactNewtonModelFamily {
-    const CURVATURE: [[f64; 2]; 2] = [[1.0, 0.25], [0.25, 1.0]];
-
-    fn curvature_times_error(&self, block_states: &[ParameterBlockState]) -> [f64; 2] {
-        let e = [
-            block_states[0].beta[0] - self.target[0],
-            block_states[1].beta[0] - self.target[1],
-        ];
-        let c = Self::CURVATURE;
-        [
-            c[0][0] * e[0] + c[0][1] * e[1],
-            c[1][0] * e[0] + c[1][1] * e[1],
-        ]
-    }
-
-    fn stationarity_residual_inf(&self, block_states: &[ParameterBlockState]) -> f64 {
-        let ce = self.curvature_times_error(block_states);
-        ce[0].abs().max(ce[1].abs())
-    }
-}
-
-impl CustomFamily for TwoBlockInexactNewtonModelFamily {
-    fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        let e = [
-            block_states[0].beta[0] - self.target[0],
-            block_states[1].beta[0] - self.target[1],
-        ];
-        let ce = self.curvature_times_error(block_states);
-        let c = Self::CURVATURE;
-        Ok(FamilyEvaluation {
-            log_likelihood: -0.5 * (e[0] * ce[0] + e[1] * ce[1]),
-            blockworking_sets: vec![
-                exact_newton_block(
-                    array![-self.score_sign * ce[0]],
-                    array![[self.model_scale * c[0][0]]],
-                ),
-                exact_newton_block(
-                    array![-self.score_sign * ce[1]],
-                    array![[self.model_scale * c[1][1]]],
-                ),
-            ],
-        })
-    }
-
-    fn exact_newton_joint_hessian(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<Option<Array2<f64>>, String> {
-        let c = Self::CURVATURE;
-        let hessian = array![
-            [self.model_scale * c[0][0], self.model_scale * c[0][1]],
-            [self.model_scale * c[1][0], self.model_scale * c[1][1]]
-        ];
-        assert_joint_dim(block_states, hessian.nrows(), "inexact-model joint Hessian");
-        Ok(Some(hessian))
-    }
-
-    fn exact_newton_joint_hessian_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        assert_joint_direction(block_states, d_beta_flat, "inexact-model joint Hessian drift");
-        Ok(Some(Array2::zeros((2, 2))))
-    }
-
-    fn has_explicit_joint_hessian(&self) -> bool {
-        true
-    }
-
-    fn block_linear_constraints(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_idx: usize,
-        block_spec: &ParameterBlockSpec,
-    ) -> Result<Option<ConstraintSet>, String> {
-        let Some(bound) = self.lower_bound else {
-            return Ok(None);
-        };
-        if block_idx != 1 {
-            return Ok(None);
-        }
-        block_face(block_states, block_idx, block_spec, array![[1.0]], array![bound])
-    }
-}
-
-/// #2627: the cycle budget can end an inner solve but never certify one.
-///
-/// Starting 1e-2 from the mode, the 3/4-per-cycle contraction leaves the
-/// residual near 1e-3 after twelve cycles, far above the 1e-6 target. The
-/// decrement certificate marks convergence on every late cycle. Before the fix,
-/// the mark made on the last allowed cycle was never settled: the budget break
-/// ran first, and the solve returned `converged = true` at that residual.
-#[test]
-fn a_count_capped_inner_solve_never_publishes_a_certificate_above_its_target_2627() {
-    // Every face: no bound, an inactive bound, and the mode on its bound. With
-    // `y >= -0.2` the mode sits at x = 0.375, and the start is 1e-2 off in the free
-    // coordinate.
-    for (lower_bound, start, bound_active) in [
-        (None, [0.41, -0.29], false),
-        (Some(-10.0), [0.41, -0.29], false),
-        (Some(-0.2), [0.385, -0.2], true),
-    ] {
-        let family = TwoBlockInexactNewtonModelFamily {
-            target: [0.4, -0.3],
-            model_scale: 4.0,
-            lower_bound,
-            score_sign: 1.0,
-        };
-        let spec = |name: &str, beta: f64| ParameterBlockSpec {
-            initial_beta: Some(array![beta]),
-            ..spec_from_dense(name, array![[1.0]])
-        };
-        let specs = [spec("first", start[0]), spec("second", start[1])];
-        let options = BlockwiseFitOptions {
-            inner_max_cycles: 12,
-            inner_tol: 1e-6,
-            ..BlockwiseFitOptions::default()
-        };
-        let result = inner_blockwise_fit(
-            &family,
-            &specs,
-            &[Array1::zeros(0), Array1::zeros(0)],
-            &options,
-            None,
-        )
-        .expect("a count-capped solve ends with an inner result, not a refusal");
-        // On the bound only the free coordinate's stationarity is a residual.
-        let ce = family.curvature_times_error(&result.block_states);
-        let residual = if bound_active {
-            ce[0].abs()
-        } else {
-            ce[0].abs().max(ce[1].abs())
-        };
-        println!(
-            "[2627] capped inexact-model solve (bound {lower_bound:?}): converged={} cycles={} residual={residual:.3e}",
-            result.converged, result.cycles
-        );
-        assert!(
-            !result.converged || residual <= 2e-6,
-            "#2627: a count-capped inner solve must not report convergence above its stationarity target (bound {lower_bound:?})"
-        );
-    }
-}
-
-/// #2627: a Newton decrement at the step floor does not certify a mode whose
-/// stationarity residual is above its target.
-///
-/// With a model curvature 1e8 times the objective's, the proposal from a point
-/// 1e-2 off the mode sits at the step floor, and the model decrement is far
-/// below the objective tolerance. The residual is still about 1e-2. The
-/// returned-mode certificate used to accept that state through its step-floor
-/// disjunct within a few cycles, as event-history's `cycles=3/1200` exits at
-/// residual 3.07e-4 against 1.4e-6 did.
-#[test]
-fn a_decrement_at_the_step_floor_never_certifies_a_mode_above_its_target_2627() {
-    let family = TwoBlockInexactNewtonModelFamily {
-        target: [0.4, -0.3],
-        model_scale: 1e8,
-        lower_bound: None,
-        score_sign: 1.0,
-    };
-    let spec = |name: &str, beta: f64| ParameterBlockSpec {
-        initial_beta: Some(array![beta]),
-        ..spec_from_dense(name, array![[1.0]])
-    };
-    let specs = [spec("first", 0.41), spec("second", -0.29)];
-    let options = BlockwiseFitOptions {
-        inner_max_cycles: 6,
-        inner_tol: 1e-6,
-        ..BlockwiseFitOptions::default()
-    };
-    let result = inner_blockwise_fit(
-        &family,
-        &specs,
-        &[Array1::zeros(0), Array1::zeros(0)],
-        &options,
-        None,
-    )
-    .expect("a step-floor solve ends with an inner result, not a refusal");
-    let residual = family.stationarity_residual_inf(&result.block_states);
-    println!(
-        "[2627] step-floor inexact-model solve: converged={} cycles={} residual={residual:.3e}",
-        result.converged, result.cycles
-    );
-    assert!(
-        !result.converged || residual <= 2e-6,
-        "#2627: a decrement at the step floor must not certify a mode above its stationarity target"
-    );
-}
-
-/// #2627: neither head settles a state above its residual target, even with the
-/// decrement at the objective's resolution.
-///
-/// With a model curvature 1e12 times the objective's, the model decrement 1e-2
-/// off the mode is about 1.25e-16, below the objective's rounding (about 1.4e-14),
-/// while the residual is still about 1e-2 against a target near 1e-6. Only the
-/// residual conjunct of the settlement predicate refuses this state, so the pin
-/// isolates it at the unconstrained head and, with an inactive bound, at the
-/// constrained head.
-#[test]
-fn a_head_never_settles_above_its_residual_target_at_decrement_resolution_2627() {
-    for lower_bound in [None, Some(-10.0)] {
-        let family = TwoBlockInexactNewtonModelFamily {
-            target: [0.4, -0.3],
-            model_scale: 1e12,
-            lower_bound,
-            score_sign: 1.0,
-        };
-        let spec = |name: &str, beta: f64| ParameterBlockSpec {
-            initial_beta: Some(array![beta]),
-            ..spec_from_dense(name, array![[1.0]])
-        };
-        let specs = [spec("first", 0.41), spec("second", -0.29)];
-        let options = BlockwiseFitOptions {
-            inner_max_cycles: 6,
-            inner_tol: 1e-6,
-            ..BlockwiseFitOptions::default()
-        };
-        let result = inner_blockwise_fit(
-            &family,
-            &specs,
-            &[Array1::zeros(0), Array1::zeros(0)],
-            &options,
-            None,
-        )
-        .expect("a solve at decrement resolution ends with an inner result, not a refusal");
-        let residual = family.stationarity_residual_inf(&result.block_states);
-        println!(
-            "[2627] residual-conjunct solve (bound {lower_bound:?}): converged={} cycles={} residual={residual:.3e}",
-            result.converged, result.cycles
-        );
-        assert!(
-            !result.converged || residual <= 2e-6,
-            "#2627: a head must not settle a state above its residual target at decrement resolution (bound {lower_bound:?})"
-        );
-    }
-}
-
-/// #2627: a settlement the head revokes is followed by the correction it promised.
-///
-/// Started 5e-7 off the mode with an exact Newton model, the solve is inside its
-/// stationarity target (about 1e-6) with the proposal at the step floor, while its
-/// Newton decrement (1.25e-13) is still about nine times the objective's rounding.
-/// A pre-line-search exit marked that state converged, the head revoked it, and
-/// the next cycle marked it again, so the correction never ran. sas_2904's
-/// constrained probes read residual 3.197e-6 bit-identical from cycle 1137 to the
-/// budget. The correction must be applied on every face:
-/// without a bound, with an inactive bound, and with the mode on its bound, where
-/// the head certifies on the face tangent. After one exact Newton step the free
-/// residual is at rounding, so any bar between rounding and the start's 5e-7
-/// separates the two outcomes; half the start is used.
-#[test]
-fn a_revoked_settlement_is_never_re_marked_without_a_step_2627() {
-    let start_residual = 5e-7;
-    // With `y >= -0.2` the mode sits on the bound: the free coordinate's
-    // stationarity `(x - 0.4) + 0.25 * (y + 0.3) = 0` puts it at x = 0.375.
-    for (lower_bound, start, bound_active) in [
-        (None, [0.4 + start_residual, -0.3], false),
-        (Some(-10.0), [0.4 + start_residual, -0.3], false),
-        (Some(-0.2), [0.375 + start_residual, -0.2], true),
-    ] {
-        let family = TwoBlockInexactNewtonModelFamily {
-            target: [0.4, -0.3],
-            model_scale: 1.0,
-            lower_bound,
-            score_sign: 1.0,
-        };
-        let spec = |name: &str, beta: f64| ParameterBlockSpec {
-            initial_beta: Some(array![beta]),
-            ..spec_from_dense(name, array![[1.0]])
-        };
-        let specs = [spec("first", start[0]), spec("second", start[1])];
-        let options = BlockwiseFitOptions {
-            inner_max_cycles: 40,
-            inner_tol: 1e-6,
-            ..BlockwiseFitOptions::default()
-        };
-        let result = inner_blockwise_fit(
-            &family,
-            &specs,
-            &[Array1::zeros(0), Array1::zeros(0)],
-            &options,
-            None,
-        )
-        .expect("a convex quadratic started near its mode returns an inner result");
-        // On the bound only the free coordinate's stationarity is a residual; the
-        // bound's multiplier carries the other component.
-        let ce = family.curvature_times_error(&result.block_states);
-        let residual = if bound_active {
-            ce[0].abs()
-        } else {
-            ce[0].abs().max(ce[1].abs())
-        };
-        println!(
-            "[2627] revoked-settlement solve (bound {lower_bound:?}): converged={} cycles={} residual={residual:.3e}",
-            result.converged, result.cycles
-        );
-        assert!(
-            result.converged,
-            "#2627: a revoked settlement must take its correction and certify (bound {lower_bound:?})"
-        );
-        assert!(
-            residual <= 0.5 * start_residual,
-            "#2627: the certified mode must lie past the correction the start promised (bound {lower_bound:?})"
-        );
-    }
-}
-
-/// #2627: a correction the line search rejects is refused, never certified in
-/// place.
-///
-/// The family reports its score reversed. From 5e-7 off the mode the reported
-/// residual is inside its target, the proposal sits at the step floor, and the
-/// decrement is about nine times the objective's rounding, but the correction
-/// climbs the objective and every trial is rejected. Nothing moves, so the solve
-/// must end non-converged or refuse. Before #2627 the budget break published the
-/// unchanged start as converged.
-#[test]
-fn a_correction_the_line_search_rejects_is_refused_not_certified_at_an_unchanged_iterate_2627() {
-    let family = TwoBlockInexactNewtonModelFamily {
-        target: [0.4, -0.3],
-        model_scale: 1.0,
-        lower_bound: None,
-        score_sign: -1.0,
-    };
-    let spec = |name: &str, beta: f64| ParameterBlockSpec {
-        initial_beta: Some(array![beta]),
-        ..spec_from_dense(name, array![[1.0]])
-    };
-    let specs = [spec("first", 0.4 + 5e-7), spec("second", -0.3)];
-    let options = BlockwiseFitOptions {
-        inner_max_cycles: 30,
-        inner_tol: 1e-6,
-        ..BlockwiseFitOptions::default()
-    };
-    let outcome = inner_blockwise_fit(
-        &family,
-        &specs,
-        &[Array1::zeros(0), Array1::zeros(0)],
-        &options,
-        None,
-    );
-    let certified_in_place = match &outcome {
-        Ok(result) => {
-            let residual = family.stationarity_residual_inf(&result.block_states);
-            println!(
-                "[2627] rejected-correction solve: converged={} cycles={} residual={residual:.3e}",
-                result.converged, result.cycles
-            );
-            result.converged
-        }
-        Err(error) => {
-            println!("[2627] rejected-correction solve refused: {error}");
-            false
-        }
-    };
-    assert!(
-        !certified_in_place,
-        "#2627: a correction the line search rejects must not be certified at the unchanged iterate"
-    );
-}
-
-/// #2627: a mode marked converged without a step is settled on its own residual.
-///
-/// Started exactly at the mode, the first trust-region trial has nothing to
-/// resolve, so the mark can come from an exit that runs before any post-step
-/// measurement: the trust-floor accept or a rejected-cycle certificate. A head
-/// that read the post-step record found no residual there and revoked the same
-/// state until the budget. sas_2904's constrained probes read `residual=inf/NaN,
-/// decrement=1.022e-19` for 1200 cycles. The mark now records its
-/// state's residual and target, so the solve settles well before the budget, at
-/// both heads.
-#[test]
-fn a_mode_marked_without_a_step_is_settled_on_its_own_residual_2627() {
-    for lower_bound in [None, Some(-10.0)] {
-        let family = TwoBlockInexactNewtonModelFamily {
-            target: [0.4, -0.3],
-            model_scale: 1.0,
-            lower_bound,
-            score_sign: 1.0,
-        };
-        let spec = |name: &str, beta: f64| ParameterBlockSpec {
-            initial_beta: Some(array![beta]),
-            ..spec_from_dense(name, array![[1.0]])
-        };
-        let specs = [spec("first", 0.4), spec("second", -0.3)];
-        let options = BlockwiseFitOptions {
-            inner_max_cycles: 40,
-            inner_tol: 1e-6,
-            ..BlockwiseFitOptions::default()
-        };
-        let result = inner_blockwise_fit(
-            &family,
-            &specs,
-            &[Array1::zeros(0), Array1::zeros(0)],
-            &options,
-            None,
-        )
-        .expect("a solve started at its mode returns an inner result");
-        let residual = family.stationarity_residual_inf(&result.block_states);
-        println!(
-            "[2627] at-mode solve (bound {lower_bound:?}): converged={} cycles={} residual={residual:.3e}",
-            result.converged, result.cycles
-        );
-        assert!(
-            result.converged && result.cycles < options.inner_max_cycles,
-            "#2627: a mode marked without a step must settle before the budget (bound {lower_bound:?})"
-        );
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct OneStepReturnedSaddleFamily {
-    pub(crate) target: f64,
-    pub(crate) evaluations: Arc<AtomicUsize>,
-    /// An inactive lower bound `y ≥ bound` on the second block. It routes a
-    /// tentative convergence through the constrained settlement (#2627).
-    pub(crate) lower_bound_on_y: Option<f64>,
-}
-
-pub(crate) struct ReturnedModeSaddleWorkspace {
-    pub(crate) hessian: Array2<f64>,
-}
-
-impl ExactNewtonJointHessianWorkspace for ReturnedModeSaddleWorkspace {
-    fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
-        Ok(Some(self.hessian.clone()))
-    }
-
-    fn directional_derivative(
-        &self,
-        direction: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        assert_eq!(
-            direction.len(),
-            self.hessian.nrows(),
-            "returned-saddle workspace direction must span the joint coefficient space"
-        );
-        Ok(None)
-    }
-}
-
-impl OneStepReturnedSaddleFamily {
-    pub(crate) fn new(target: f64) -> Self {
-        Self {
-            target,
-            evaluations: Arc::new(AtomicUsize::new(0)),
-            lower_bound_on_y: None,
-        }
-    }
-
-    pub(crate) fn with_lower_bound_on_y(target: f64, bound: f64) -> Self {
-        Self {
-            lower_bound_on_y: Some(bound),
-            ..Self::new(target)
-        }
-    }
-
-    pub(crate) fn coordinates(&self, states: &[ParameterBlockState]) -> Result<(f64, f64), String> {
-        let x = states
-            .first()
-            .and_then(|state| state.beta.first())
-            .copied()
-            .ok_or_else(|| "returned-saddle fixture missing x coefficient".to_string())?;
-        let y = states
-            .get(1)
-            .and_then(|state| state.beta.first())
-            .copied()
-            .ok_or_else(|| "returned-saddle fixture missing y coefficient".to_string())?;
-        Ok((x, y))
-    }
-
-    pub(crate) fn hessian(&self, x: f64, y: f64) -> Array2<f64> {
-        let displacement = x - self.target;
-        let target_squared = self.target * self.target;
-        let shape = -1.0 + 2.0 * displacement * displacement / target_squared;
-        array![
-            [
-                1.0 + 2.0 * y * y / target_squared,
-                4.0 * displacement * y / target_squared
-            ],
-            [4.0 * displacement * y / target_squared, shape + 6.0 * y * y],
-        ]
-    }
-}
-
-impl CustomFamily for OneStepReturnedSaddleFamily {
-    fn evaluate(&self, states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        self.evaluations.fetch_add(1, Ordering::Relaxed);
-        let (x, y) = self.coordinates(states)?;
-        let displacement = x - self.target;
-        let target_squared = self.target * self.target;
-        let shape = -1.0 + 2.0 * displacement * displacement / target_squared;
-        let score_x = -displacement * (1.0 + 2.0 * y * y / target_squared);
-        let score_y = -(shape * y + 2.0 * y.powi(3));
-        let negative_log_likelihood =
-            0.5 * displacement * displacement + 0.5 * shape * y * y + 0.5 * y.powi(4);
-        let hessian = self.hessian(x, y);
-        Ok(FamilyEvaluation {
-            log_likelihood: -negative_log_likelihood,
-            blockworking_sets: vec![
-                exact_newton_block(array![score_x], array![[hessian[(0, 0)]]]),
-                exact_newton_block(array![score_y], array![[hessian[(1, 1)]]]),
-            ],
-        })
-    }
-
-    fn exact_newton_joint_hessian(
-        &self,
-        states: &[ParameterBlockState],
-    ) -> Result<Option<Array2<f64>>, String> {
-        let (x, y) = self.coordinates(states)?;
-        Ok(Some(self.hessian(x, y)))
-    }
-
-    /// Exact directional derivative of `hessian(x, y)` along `(dx, dy)` —
-    /// required because this fixture declares a β-dependent explicit joint
-    /// Hessian, and the β-dependent LAML value carries the gam#1395
-    /// moving-Hessian IFT log-det response, which consumes dH even for
-    /// value-only outer evaluations.
-    fn exact_newton_joint_hessian_directional_derivative(
-        &self,
-        states: &[ParameterBlockState],
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let (x, y) = self.coordinates(states)?;
-        if d_beta_flat.len() != 2 {
-            return Err(format!(
-                "returned-saddle dH direction must have length 2, got {}",
-                d_beta_flat.len()
-            ));
-        }
-        let (dx, dy) = (d_beta_flat[0], d_beta_flat[1]);
-        let displacement = x - self.target;
-        let target_squared = self.target * self.target;
-        let off_diagonal = 4.0 * (dx * y + dy * displacement) / target_squared;
-        Ok(Some(array![
-            [4.0 * dy * y / target_squared, off_diagonal],
-            [
-                off_diagonal,
-                4.0 * dx * displacement / target_squared + 12.0 * dy * y
-            ],
-        ]))
-    }
-
-    fn exact_newton_joint_hessian_workspace(
-        &self,
-        states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-    ) -> Result<Option<Arc<dyn ExactNewtonJointHessianWorkspace>>, String> {
-        assert_specs_consistent(specs, "returned-saddle workspace construction");
-        let (x, y) = self.coordinates(states)?;
-        Ok(Some(Arc::new(ReturnedModeSaddleWorkspace {
-            hessian: self.hessian(x, y),
-        })))
-    }
-
-    fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
-        true
-    }
-
-    fn has_explicit_joint_hessian(&self) -> bool {
-        true
-    }
-
-    fn block_linear_constraints(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_idx: usize,
-        block_spec: &ParameterBlockSpec,
-    ) -> Result<Option<ConstraintSet>, String> {
-        let Some(bound) = self.lower_bound_on_y else {
-            return Ok(None);
-        };
-        if block_idx != 1 {
-            return Ok(None);
-        }
-        block_face(block_states, block_idx, block_spec, array![[1.0]], array![bound])
-    }
-}
-
-pub(crate) fn one_step_returned_saddle_specs() -> Vec<ParameterBlockSpec> {
-    ["x", "y"]
-        .into_iter()
-        .map(|name| ParameterBlockSpec {
-            initial_beta: Some(array![0.0]),
-            ..spec_from_dense(name, array![[1.0]])
-        })
-        .collect()
-}
-
-#[test]
-pub(crate) fn joint_newton_rejects_one_step_stationary_strict_saddle_at_returned_beta() {
-    let family = OneStepReturnedSaddleFamily::new(0.125);
-    let specs = one_step_returned_saddle_specs();
-    let result = inner_blockwise_fit(
-        &family,
-        &specs,
-        &[Array1::zeros(0), Array1::zeros(0)],
-        &BlockwiseFitOptions {
-            inner_max_cycles: 1,
-            ..BlockwiseFitOptions::default()
-        },
-        None,
-    )
-    .expect("a capped solve reports the point it stopped at");
-    assert_refused_as_saddle(&family, &result);
-}
-
-/// `¼(x² − 1)²` from its saddle at zero, where every trial farther than `1e-9` is refused until
-/// one near step is accepted. The radius those refusals leave is too small for an escape to show
-/// in the objective, and it says nothing about the point reached, which is no mode.
-#[test]
-pub(crate) fn a_radius_left_by_refusals_does_not_certify_a_saddle() {
-    #[derive(Clone)]
-    struct DoubleWell {
-        near_step_taken: Arc<std::sync::atomic::AtomicBool>,
-    }
-
-    impl CustomFamily for DoubleWell {
-        fn evaluate(&self, states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-            let x = states[0].beta[0];
-            if x.abs() > 1.0e-9 && !self.near_step_taken.load(Ordering::Relaxed) {
-                return Err("too far from the start".to_string());
-            }
-            if x != 0.0 {
-                self.near_step_taken.store(true, Ordering::Relaxed);
-            }
-            Ok(FamilyEvaluation {
-                log_likelihood: -0.25 * (x * x - 1.0).powi(2),
-                blockworking_sets: vec![exact_newton_block(
-                    array![x - x.powi(3)],
-                    array![[3.0 * x * x - 1.0]],
-                )],
-            })
-        }
-    }
-
-    let result = inner_blockwise_fit(
-        &DoubleWell { near_step_taken: Arc::default() },
-        &[spec_from_dense("x", array![[1.0]])],
-        &[Array1::zeros(0)],
-        &BlockwiseFitOptions::default(),
-        None,
-    )
-    .expect("the solve returns the point it stopped at");
-    let x = result.block_states[0].beta[0];
-    assert!(result.converged, "x={x}: {:?}", result.terminal_convergence_state);
-    assert!((x.abs() - 1.0).abs() <= 1.0e-4, "the solve ended at x={x}");
-}
-
-/// `F' = −gap − x²/2 + x³/(6a)` had a mode at 0 until the gap opened, and has its only one near
-/// `3a`. From -1 the residual first contracts toward the vanished mode for a dozen cycles, then
-/// the walk crosses negative curvature up to `2a` and arrives in the basin of the mode with a
-/// residual far above the first ones. That is no stall: the mode is a few Newton steps away.
-#[test]
-fn a_walk_past_a_vanished_mode_reaches_the_other_one_4592() {
-    #[derive(Clone)]
-    struct VanishedMode {
-        gap: f64,
-        a: f64,
-    }
-
-    impl CustomFamily for VanishedMode {
-        fn evaluate(&self, states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-            let Self { gap, a } = *self;
-            let x = states[0].beta[0];
-            Ok(FamilyEvaluation {
-                log_likelihood: gap * x + x.powi(3) / 6.0 - x.powi(4) / (24.0 * a),
-                blockworking_sets: vec![exact_newton_block(
-                    array![gap + x * x / 2.0 - x.powi(3) / (6.0 * a)],
-                    array![[x * x / (2.0 * a) - x]],
-                )],
-            })
-        }
-
-        fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
-            true
-        }
-    }
-
-    for (gap, a) in [(1.0e-6, 10.0), (1.0e-8, 10.0), (1.0e-6, 100.0), (1.0e-8, 100.0)] {
-        let result = inner_blockwise_fit(
-            &VanishedMode { gap, a },
-            &[ParameterBlockSpec {
-                initial_beta: Some(array![-1.0]),
-                ..spec_from_dense("x", array![[1.0]])
-            }],
-            &[Array1::zeros(0)],
-            &BlockwiseFitOptions::default(),
-            None,
-        )
-        .expect("the solve returns the point it stopped at");
-        let x = result.block_states[0].beta[0];
-        assert!(
-            result.converged,
-            "gap {gap:e}, a {a}: stopped at x={x}: {:?}",
-            result.terminal_convergence_state
-        );
-        assert!((x - 3.0 * a).abs() <= 1.0e-5 * a, "gap {gap:e}, a {a}: the mode is at x={x}");
-        assert!(result.cycles > 16, "the walk must outlast one window of the rate");
-    }
-}
-
-/// The solve stopped on the fixture's saddle `(target, 0)`, says so, and does not
-/// call it a mode.
-fn assert_refused_as_saddle(family: &OneStepReturnedSaddleFamily, result: &BlockwiseInnerResult) {
-    assert!(!result.converged, "a strict saddle is not a coefficient mode");
-    assert!(
-        matches!(
-            result.terminal_convergence_state,
-            Some(gam_problem::InnerConvergenceTerminalState::JointNewton {
-                resolvable_negative_curvature: true,
-                ..
-            })
-        ),
-        "the refusal must name the negative curvature: {:?}",
-        result.terminal_convergence_state,
-    );
-    let (x, y) = family
-        .coordinates(&result.block_states)
-        .expect("both coordinates are retained");
-    assert!((x - family.target).abs() <= 1.0e-12, "x={x}");
-    assert_eq!(y, 0.0, "no escape is applied past the budget");
-}
-
-#[test]
-pub(crate) fn joint_newton_recovers_from_returned_strict_saddle_with_remaining_cycles() {
-    let family = OneStepReturnedSaddleFamily::new(0.125);
-    let specs = one_step_returned_saddle_specs();
-    let options = BlockwiseFitOptions::default();
-    let result = inner_blockwise_fit(
-        &family,
-        &specs,
-        &[Array1::zeros(0), Array1::zeros(0)],
-        &options,
-        None,
-    )
-    .expect("negative curvature at a stationary point gives an escape step");
-
-    assert!(result.converged);
-    assert!(result.cycles > 1, "the first step lands on the saddle");
-    let (x, y) = family
-        .coordinates(&result.block_states)
-        .expect("recovered mode should retain both coordinates");
-    assert!((x - family.target).abs() <= 1.0e-12, "x={x}");
-    assert!(
-        (y.abs() - std::f64::consts::FRAC_1_SQRT_2).abs() <= 1.0e-8,
-        "y={y}",
-    );
-}
-
-/// #2627: past the cycle budget the solve certifies and never steps. With an
-/// inactive lower bound on `y` the constrained certificate finds the saddle, and no
-/// cycle remains to escape it.
-#[test]
-fn a_capped_constrained_saddle_is_refused_not_escaped_past_the_budget_2627() {
-    let family = OneStepReturnedSaddleFamily::with_lower_bound_on_y(0.125, -10.0);
-    let specs = one_step_returned_saddle_specs();
-    let result = inner_blockwise_fit(
-        &family,
-        &specs,
-        &[Array1::zeros(0), Array1::zeros(0)],
-        &BlockwiseFitOptions {
-            inner_max_cycles: 1,
-            ..BlockwiseFitOptions::default()
-        },
-        None,
-    )
-    .expect("a capped solve reports the point it stopped at");
-    assert_refused_as_saddle(&family, &result);
-}
-
 pub(crate) fn certified_test_outer(
     theta: Array1<f64>,
     objective: f64,
@@ -3330,8 +2461,8 @@ pub(crate) fn rejected_outer_trial_never_displaces_the_incumbent_mode_2668() {
 
 #[test]
 pub(crate) fn returned_mode_finalizer_rejects_another_certificate() {
-    let family = OneStepReturnedSaddleFamily::new(0.125);
-    let specs = one_step_returned_saddle_specs();
+    let family = SaddleOnTheWay { t: 0.125, lower: None };
+    let specs = SaddleOnTheWay::specs();
     let options = BlockwiseFitOptions { compute_covariance: true, ..Default::default() };
     let refusal = |theta: Array1<f64>, certified_theta: Array1<f64>, objective_shift: f64| {
         let selection = evaluate_custom_family_joint_hyper_best_mode_shared(
@@ -3366,6 +2497,7 @@ pub(crate) fn returned_mode_finalizer_rejects_another_certificate() {
     );
 }
 
+mod certified_modes;
 mod inner_solver_numerics;
 
 mod resolvability_rho_domain_2812;
