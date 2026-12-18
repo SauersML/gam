@@ -602,6 +602,49 @@ fn timewiggle_joint_third_information_matches_differenced_second_directional_289
     }
 }
 
+/// The outer Hessian's correction traces, read off one fixed matrix per row, are the traces of the
+/// matrices `D_βH[uᵢ] + D²_βH[d_a, d_b]` they stand for, on every composition frame and for more
+/// pairs than one pass carries.
+#[test]
+fn second_correction_traces_match_the_formed_matrices() {
+    let options = BlockwiseFitOptions::default();
+    for frame in CompositionFrame::ALL {
+        let family = frame.family();
+        let beta = composition_beta(&family);
+        let states = composition_states(&family, &beta);
+        let composition = family.row_composition(&states).expect("row composition");
+        let p = beta.len();
+        let wave = |scale: f64, i: usize, j: usize| (scale * (3 * i + 5 * j + 1) as f64).sin();
+        let factor = Array2::from_shape_fn((p, 3), |(i, j)| wave(0.7, i, j));
+        let directions = Array2::from_shape_fn((p, 4), |(i, j)| 0.5 * wave(1.1, i, j));
+        let pairs: Vec<(usize, usize)> = (0..4).flat_map(|b| (0..=b).map(move |a| (a, b))).collect();
+        let modes = Array2::from_shape_fn((p, pairs.len()), |(i, j)| 0.3 * wave(1.9, i, j));
+        let traces = composition
+            .second_correction_traces(&factor, &modes, &directions, &pairs, &options)
+            .expect("second correction traces");
+        for (i, &(a, b)) in pairs.iter().enumerate() {
+            let [mode, x, y] =
+                [modes.column(i), directions.column(a), directions.column(b)].map(|v| v.to_owned());
+            let first = composition
+                .axis_terms(JointAxis::Coefficients(&mode), &options)
+                .expect("D_beta H")
+                .expect("a coefficient axis moves the rows");
+            let second = composition
+                .pair_terms([&x, &y].map(JointAxis::Coefficients), &options)
+                .expect("D2_beta H")
+                .expect("a pair of coefficient axes moves the rows");
+            let formed = [&first.2, &second.2].map(|h| factor.t().dot(h).dot(&factor).diag().sum());
+            let scale = formed[0].abs() + formed[1].abs();
+            let gap = (traces[i] - formed[0] - formed[1]).abs();
+            assert!(
+                gap <= 1e-10 * scale,
+                "{frame:?}, pair ({a}, {b}): trace {}, formed {formed:?}, gap {gap:e}",
+                traces[i]
+            );
+        }
+    }
+}
+
 /// The frames the row composition serves, one row each: the rigid program beside a time wiggle,
 /// with a time-constant slope, a follow-up-varying slope and a declared latent law, and without a
 /// wiggle; and the flexible program with a score warp, and with a score warp and a link deviation,

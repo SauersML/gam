@@ -74,7 +74,7 @@ unwrap_used = "deny"
 # solves the ARC subproblem to its rounding on every spectrum (opt#19). This is
 # opt main; opt carries no other branch. Pinning the source commit makes the
 # line-search semantics reproducible.
-opt = { version = "=0.9.0", git = "https://github.com/SauersML/opt.git", rev = "3c7c17354119a378e6ba5f98acfd99d865240fb6" }
+opt = { version = "=0.9.0", git = "https://github.com/SauersML/opt.git", rev = "6383c81868698d6a9db7892618b21de43626b6b9" }
 cudarc = { version = "0.19.8", default-features = false, features = ["std", "driver", "runtime", "nvrtc", "cublas", "fallback-dynamic-loading", "cuda-12000"] }
 
 [lints]
@@ -89,7 +89,6 @@ gam-runtime = { path = "crates/gam-runtime", version = "=0.3.157" }
 gam-linalg = { path = "crates/gam-linalg", version = "=0.3.157" }
 gam-geometry = { path = "crates/gam-geometry", version = "=0.3.157" }
 gam-gpu = { path = "crates/gam-gpu", version = "=0.3.157" }
-gam-identifiability = { path = "crates/gam-identifiability", version = "=0.3.157" }
 gam-terms = { path = "crates/gam-terms", version = "=0.3.157" }
 gam-solve = { path = "crates/gam-solve", version = "=0.3.157" }
 gam-models = { path = "crates/gam-models", version = "=0.3.157" }
@@ -136,11 +135,6 @@ harness = false
 [[bench]]
 name = "non_affine_cell_hv_shape"
 path = "bench/cargo_benches/non_affine_cell_hv_shape.rs"
-harness = false
-
-[[bench]]
-name = "cell_moment_lru_large_scale_shape"
-path = "bench/cargo_benches/cell_moment_lru_large_scale_shape.rs"
 harness = false
 
 [[bench]]

@@ -28,10 +28,9 @@ use std::sync::Arc;
 /// A sign-honest weight diagonal whose entries have all been certified finite.
 ///
 /// The distinction from [`SignedWeightsView`] is operational rather than
-/// algebraic: matrix-free normal products are evaluated many times inside PCG,
-/// so they must certify the row diagonal once at the solve boundary instead of
-/// rescanning it on every matvec.  Negative and signed-zero values are retained
-/// exactly; only `NaN` and infinities are rejected.
+/// algebraic: a Gram matrix with a non-finite weight has no meaning, so its
+/// weights are certified once, before the rows are read. Negative and signed-zero
+/// values are retained exactly; only `NaN` and infinities are rejected.
 #[derive(Copy, Clone)]
 #[repr(transparent)]
 pub struct FiniteSignedWeightsView<'a>(ArrayView1<'a, f64>);

@@ -116,6 +116,7 @@ impl Model {
                 dispersion: dispersion_from_likelihood(&likelihood, None).expect("dispersion"),
                 firth_bias_reduction: false,
                 offset: Some(self.offset.view()),
+                cone: None,
             },
             &SamplingConfig { n_samples, seed },
         )

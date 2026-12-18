@@ -258,8 +258,9 @@ pub fn run_per_atom_efs(
     let mut final_step_inf = f64::INFINITY;
     let mut last_cost = f64::INFINITY;
     let mut converged = false;
-    // The progress certificate (#2817, #3176): an evaluation that bought no resolved improvement and no smaller
-    // step ends the walk as a stall, instead of the iteration count.
+    // The progress certificate (#2817, #3176): an evaluation that bought no
+    // resolved improvement and no smaller step ends the walk as a stall, instead
+    // of the iteration count.
     let mut progress = crate::rho_optimizer::FixedPointProgress::new();
 
     for _ in 0..cfg.max_iter.max(1) {

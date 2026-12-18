@@ -5,7 +5,7 @@ use crate::inference::model_payload_builders::standard_fit_comparable_reml_score
 use gam_linalg::matrix::{DesignMatrix, LinearOperator};
 use gam_problem::FailureCategory;
 use gam_runtime::resource::ResourcePolicy;
-use gam_solve::rho_optimizer::{OuterCriterionCertificate, OuterStationarityCertificate};
+use gam_solve::rho_optimizer::OuterCriterionCertificate;
 use gam_terms::smooth::{AdaptiveResolution, NeededSizes, ScoredSize};
 use rayon::prelude::*;
 
@@ -1068,14 +1068,16 @@ fn adaptive_refinements(
 mod adaptive_spatial_resolution_tests {
     use super::{
         AdaptiveRefinement, AdaptiveResolution, Dataset, FitConfig, FitResult, FormulaFitResult,
-        OuterCriterionCertificate, OuterStationarityCertificate, ScoredSize, StandardFitResult,
-        adaptive_refinements, asks_for_a_larger_size, certified_gain, chain_proposal, complete_fit,
+        OuterCriterionCertificate, ScoredSize, StandardFitResult, adaptive_refinements,
+        asks_for_a_larger_size, certified_gain, chain_proposal, complete_fit,
         criterion_bounds, excess_scale, fit_criterion_bounds, fit_once, joint_refinement_prefix,
         partial_response, refit_start, sizes_within, smooth_alone, standard_result, working_data,
         working_scale,
     };
     use csv::StringRecord;
-    use gam_solve::rho_optimizer::{CriterionErrorBound, CurvatureEvidence};
+    use gam_solve::rho_optimizer::{
+        CriterionErrorBound, CurvatureEvidence, OuterStationarityCertificate,
+    };
 
     fn width(resolution: &AdaptiveResolution) -> usize {
         match resolution {

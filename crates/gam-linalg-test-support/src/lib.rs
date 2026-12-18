@@ -8,9 +8,7 @@
 //!
 //! `gam-linalg`'s own unit tests cannot use this crate: a crate's unit tests
 //! compile the crate itself separately, and a fixture built against the normal
-//! `gam-linalg` returns types that are not the unit-test build's. The one lock
-//! those tests share (`with_global_parallelism_serialized`) therefore stays in
-//! `gam-linalg` under `cfg(test)`.
+//! `gam-linalg` returns types that are not the unit-test build's.
 //!
 //! [`fd_checker`] carries the central-difference derivative checks: `ndarray`
 //! in, `ndarray` out, no model-layer type.
@@ -28,37 +26,6 @@
 
 pub mod fd_checker;
 pub mod numeric_derivative;
-
-/// Assert that a central difference of an array-producing function matches the
-/// analytical derivative.
-///
-/// Expands `approx::assert_abs_diff_eq!` at the call site, so the caller needs
-/// `approx` in scope; it deliberately does not force that dependency on this
-/// crate's non-test build.
-///
-/// `#[macro_export]` puts this at the crate root, so the call path is
-/// `gam_linalg_test_support::assert_central_difference_array!`. Its only
-/// callers are `#[cfg(test)]` code, which is why it lives in this dev-only
-/// crate: the #1440 production-FD ban reads a central-difference macro in a
-/// production crate as production finite differencing.
-#[macro_export]
-macro_rules! assert_central_difference_array {
-    ($x:expr, $h:expr, |$var:ident| $eval:expr, $analytical:expr, $tol:expr) => {
-        let f_plus = {
-            let $var = $x + $h;
-            $eval
-        };
-        let f_minus = {
-            let $var = $x - $h;
-            $eval
-        };
-        assert_eq!(f_plus.len(), $analytical.len());
-        for j in 0..$analytical.len() {
-            let fd = (f_plus[j] - f_minus[j]) / (2.0 * $h);
-            approx::assert_abs_diff_eq!(fd, $analytical[j], epsilon = $tol);
-        }
-    };
-}
 
 use faer::sparse::{SparseColMat, Triplet};
 use gam_linalg::matrix::{DenseDesignMatrix, DenseDesignOperator, DesignMatrix, LinearOperator};

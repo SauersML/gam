@@ -38,8 +38,9 @@ beside the new one. A fit that gam refuses counts as a failure of gam. Where the
 column `kind` is filled in, gam also learns the link function (`flexible(probit)`) or fits a marginal
 slope; mgcv has no such model, so gam runs alone.
 
-`--slow` runs the fits that open issues call slow, as large as in the issue and typed the way an
-ordinary user would, gam alone. To hold a build against a release, run it once in an environment
+`--slow` runs the fits that open issues call slow, typed the way an ordinary user would, gam alone.
+Some of them take longer than the default limit of 300 s; without `--limit 1800` the table shows only
+that. To hold a build against a release, run it once in an environment
 with each and compare the two reports. `where.py --only NAME` shows where such a fit spends its
 time: the share of every engine function with its callers, and how often each step runs.
 

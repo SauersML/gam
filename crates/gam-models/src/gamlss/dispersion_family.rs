@@ -17,7 +17,7 @@ use crate::custom_family::{
 };
 use crate::gamlss::GamlssError;
 use crate::model_types::UnifiedFitResult;
-use gam_linalg::matrix::LinearOperator;
+use gam_linalg::matrix::{DesignMatrix, LinearOperator};
 use gam_terms::smooth::{
     SpatialLengthScaleOptimizationOptions, TermCollectionDesign, TermCollectionSpec,
 };
@@ -1657,6 +1657,138 @@ pub(crate) struct DispersionGlmLocationScaleFamily {
 impl DispersionGlmLocationScaleFamily {
     pub(crate) const BLOCK_MEAN: usize = 0;
     pub(crate) const BLOCK_DISP: usize = 1;
+
+    /// Both predictors `(η_μ, η_d)`: one value per response row, every row inside the member's domain.
+    fn predictors<'a>(
+        &self,
+        block_states: &'a [ParameterBlockState],
+        what: &str,
+    ) -> Result<(&'a Array1<f64>, &'a Array1<f64>), String> {
+        validate_block_count::<GamlssError>(self.kind.family_tag(), 2, block_states.len())?;
+        let eta_mu = &block_states[Self::BLOCK_MEAN].eta;
+        let eta_d = &block_states[Self::BLOCK_DISP].eta;
+        let n = self.y.len();
+        if eta_mu.len() != n || eta_d.len() != n || self.weights.len() != n {
+            return Err(format!(
+                "{} {what} row-count mismatch: y={n}, eta_mu={}, eta_d={}, weights={}",
+                self.kind.family_tag(),
+                eta_mu.len(),
+                eta_d.len(),
+                self.weights.len()
+            ));
+        }
+        for i in 0..n {
+            validate_dispersion_row_geometry_inputs(
+                self.kind,
+                i,
+                self.y[i],
+                eta_mu[i],
+                eta_d[i],
+                self.weights[i],
+            )?;
+        }
+        Ok((eta_mu, eta_d))
+    }
+
+    /// `row(i)` for every row, in row order. A row reads nothing of another and nothing is summed here,
+    /// so one thread and many give the same bits.
+    fn map_rows<T: Send>(&self, row: impl Fn(usize) -> T + Sync) -> Vec<T> {
+        let n = self.y.len();
+        if gam_runtime::parallel::at_top_level() && n > DISPERSION_PARALLEL_ROW_THRESHOLD {
+            use rayon::iter::{IntoParallelIterator, ParallelIterator};
+            gam_runtime::parallel::fan_out(|| (0..n).into_par_iter().map(&row).collect())
+        } else {
+            (0..n).map(&row).collect()
+        }
+    }
+
+    /// Both designs `(X_μ, X_d)`, with one row per response.
+    fn designs<'a>(
+        &self,
+        specs: &'a [ParameterBlockSpec],
+        what: &str,
+    ) -> Result<(&'a DesignMatrix, &'a DesignMatrix), String> {
+        if specs.len() != 2 {
+            return Err(format!(
+                "{} {what} expects 2 specs, got {}",
+                self.kind.family_tag(),
+                specs.len()
+            ));
+        }
+        let mean = &specs[Self::BLOCK_MEAN].design;
+        let disp = &specs[Self::BLOCK_DISP].design;
+        let n = self.y.len();
+        if mean.nrows() != n || disp.nrows() != n {
+            return Err(format!(
+                "{} {what} design row mismatch: y={n}, mean rows={}, precision rows={}",
+                self.kind.family_tag(),
+                mean.nrows(),
+                disp.nrows()
+            ));
+        }
+        Ok((mean, disp))
+    }
+
+    /// The motion `(X_μ u_μ, X_d u_d)` of the predictors along the coefficient direction `u`. The offsets
+    /// do not depend on the coefficients.
+    fn predictor_motion(
+        &self,
+        (mean, disp): (&DesignMatrix, &DesignMatrix),
+        direction: &Array1<f64>,
+        what: &str,
+    ) -> Result<(Array1<f64>, Array1<f64>), String> {
+        let p_mean = mean.ncols();
+        let total = p_mean + disp.ncols();
+        if direction.len() != total {
+            return Err(format!(
+                "{} {what} direction length mismatch: got {}, expected {total}",
+                self.kind.family_tag(),
+                direction.len()
+            ));
+        }
+        let u_mu = direction.slice(s![0..p_mean]).to_owned();
+        let u_d = direction.slice(s![p_mean..total]).to_owned();
+        Ok((mean.apply(&u_mu), disp.apply(&u_d)))
+    }
+
+    /// `Xᵀ diag(·) X` over both blocks in `[mean | log-precision]` order. `row(i)` gives the row's mean,
+    /// cross and precision entry; `names` names the three in the error for an entry that is not finite.
+    fn joint_matrix(
+        &self,
+        (mean, disp): (&DesignMatrix, &DesignMatrix),
+        (eta_mu, eta_d): (&Array1<f64>, &Array1<f64>),
+        names: [&'static str; 3],
+        row: impl Fn(usize) -> (f64, f64, f64) + Sync,
+    ) -> Result<Array2<f64>, String> {
+        let rows = self.map_rows(row);
+        for (i, &(h_mm, h_md, h_dd)) in rows.iter().enumerate() {
+            for (name, eta, value) in [
+                (names[0], eta_mu[i], h_mm),
+                (names[1], eta_mu[i], h_md),
+                (names[2], eta_d[i], h_dd),
+            ] {
+                if !value.is_finite() {
+                    return Err(GamlssError::row_geometry_unrepresentable(i, name, eta, value));
+                }
+            }
+        }
+        let n = rows.len();
+        let mean_block = xt_diag_x_design(mean, &Array1::from_shape_fn(n, |i| rows[i].0))?;
+        let cross_block = xt_diag_y_design(mean, &Array1::from_shape_fn(n, |i| rows[i].1), disp)?;
+        let disp_block = xt_diag_x_design(disp, &Array1::from_shape_fn(n, |i| rows[i].2))?;
+        let p_mean = mean.ncols();
+        let total = p_mean + disp.ncols();
+        let mut joint = Array2::<f64>::zeros((total, total));
+        joint.slice_mut(s![0..p_mean, 0..p_mean]).assign(&mean_block);
+        joint
+            .slice_mut(s![0..p_mean, p_mean..total])
+            .assign(&cross_block);
+        joint
+            .slice_mut(s![p_mean..total, p_mean..total])
+            .assign(&disp_block);
+        mirror_upper_to_lower(&mut joint);
+        Ok(joint)
+    }
 }
 
 impl crate::custom_family::JeffreysArming for DispersionGlmLocationScaleFamily {
@@ -1756,70 +1888,12 @@ impl CustomFamily for DispersionGlmLocationScaleFamily {
     }
 
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
-        validate_block_count::<GamlssError>(self.kind.family_tag(), 2, block_states.len())?;
-        let eta_mu = &block_states[Self::BLOCK_MEAN].eta;
-        let eta_d = &block_states[Self::BLOCK_DISP].eta;
-        let n = self.y.len();
-        if eta_mu.len() != n || eta_d.len() != n || self.weights.len() != n {
-            return Err(format!(
-                "{} row-count mismatch: y={n}, eta_mu={}, eta_d={}, weights={}",
-                self.kind.family_tag(),
-                eta_mu.len(),
-                eta_d.len(),
-                self.weights.len()
-            ));
-        }
-        for i in 0..n {
-            validate_dispersion_row_geometry_inputs(
-                self.kind,
-                i,
-                self.y[i],
-                eta_mu[i],
-                eta_d[i],
-                self.weights[i],
-            )?;
-        }
-        // `dispersion_row_kernel` is a pure, row-independent map — each row reads
-        // only `y[i]`/`eta_mu[i]`/`eta_d[i]`/`weights[i]` and writes nothing
-        // shared — and it is transcendental-heavy (per-row digamma/trigamma
-        // derivative stacks), so the per-row evaluation is embarrassingly
-        // row-parallel. Materialize the per-row kernels (in parallel for large
-        // `n` when at top level; mirrors the
-        // `row_coeff_operator` guard), then reduce SERIALLY in index order so
-        // the log-likelihood sum is bit-identical to the old serial loop — no
-        // float reassociation. The reduction touches no transcendentals, so the
-        // parallel kernel map captures essentially all the savings.
-        let kernels: Vec<DispersionRowKernel> =
-            if gam_runtime::parallel::at_top_level() && n > DISPERSION_PARALLEL_ROW_THRESHOLD {
-                use rayon::iter::{IntoParallelIterator, ParallelIterator};
-                gam_runtime::parallel::fan_out(|| {
-                    (0..n)
-                        .into_par_iter()
-                        .map(|i| {
-                            dispersion_row_kernel(
-                                self.kind,
-                                self.y[i],
-                                eta_mu[i],
-                                eta_d[i],
-                                self.weights[i],
-                            )
-                        })
-                        .collect()
-                })
-            } else {
-                (0..n)
-                    .map(|i| {
-                        dispersion_row_kernel(
-                            self.kind,
-                            self.y[i],
-                            eta_mu[i],
-                            eta_d[i],
-                            self.weights[i],
-                        )
-                    })
-                    .collect()
-            };
+        let (eta_mu, eta_d) = self.predictors(block_states, "evaluation")?;
+        let kernels = self.map_rows(|i| {
+            dispersion_row_kernel(self.kind, self.y[i], eta_mu[i], eta_d[i], self.weights[i])
+        });
 
+        // The sum runs in row order on one thread, so its bits do not depend on the threads above.
         // The objective is the honest sum: with support/weight validation at
         // the public boundary and zero-weight rows short-circuited in the
         // kernel, a non-finite row term means the likelihood genuinely
@@ -1852,70 +1926,12 @@ impl CustomFamily for DispersionGlmLocationScaleFamily {
     }
 
     fn log_likelihood_only(&self, block_states: &[ParameterBlockState]) -> Result<f64, String> {
-        validate_block_count::<GamlssError>(self.kind.family_tag(), 2, block_states.len())?;
-        let eta_mu = &block_states[Self::BLOCK_MEAN].eta;
-        let eta_d = &block_states[Self::BLOCK_DISP].eta;
-        let n = self.y.len();
-        if eta_mu.len() != n || eta_d.len() != n || self.weights.len() != n {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "{} log-likelihood row-count mismatch: y={n}, eta_mu={}, eta_d={}, weights={}",
-                    self.kind.family_tag(),
-                    eta_mu.len(),
-                    eta_d.len(),
-                    self.weights.len()
-                ),
-            }
-            .into());
-        }
-        for i in 0..n {
-            validate_dispersion_row_geometry_inputs(
-                self.kind,
-                i,
-                self.y[i],
-                eta_mu[i],
-                eta_d[i],
-                self.weights[i],
-            )?;
-        }
-        // #1591 prune: the objective needs only the row log-likelihood, so each
-        // row evaluates the value channel alone (`to_bits`-identical to
-        // `dispersion_row_kernel(..).loglik`), skipping every gradient/Hessian
-        // and digamma/trigamma derivative-stack evaluation. That value-only map
-        // is still a pure, row-independent per-row `ln_gamma` evaluation, so it
-        // is row-parallel; fan it out (large `n`, at top level) into a
-        // per-row buffer, then sum SERIALLY in index order to keep the objective
-        // bit-identical to the serial loop (no float reassociation).
-        let per_row: Vec<f64> =
-            if gam_runtime::parallel::at_top_level() && n > DISPERSION_PARALLEL_ROW_THRESHOLD {
-                use rayon::iter::{IntoParallelIterator, ParallelIterator};
-                gam_runtime::parallel::fan_out(|| {
-                    (0..n)
-                        .into_par_iter()
-                        .map(|i| {
-                            dispersion_row_loglik(
-                                self.kind,
-                                self.y[i],
-                                eta_mu[i],
-                                eta_d[i],
-                                self.weights[i],
-                            )
-                        })
-                        .collect()
-                })
-            } else {
-                (0..n)
-                    .map(|i| {
-                        dispersion_row_loglik(
-                            self.kind,
-                            self.y[i],
-                            eta_mu[i],
-                            eta_d[i],
-                            self.weights[i],
-                        )
-                    })
-                    .collect()
-            };
+        let (eta_mu, eta_d) = self.predictors(block_states, "log-likelihood")?;
+        // The value channel alone (#1591): the same bits as `dispersion_row_kernel(..).loglik` without any
+        // derivative stack.
+        let per_row = self.map_rows(|i| {
+            dispersion_row_loglik(self.kind, self.y[i], eta_mu[i], eta_d[i], self.weights[i])
+        });
         // Honest sum — see `evaluate`: non-finite row terms signal genuine
         // divergence and must reach the caller, not be silently dropped.
         let mut ll = 0.0;
@@ -1971,129 +1987,35 @@ impl CustomFamily for DispersionGlmLocationScaleFamily {
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
     ) -> Result<Option<Array2<f64>>, String> {
-        validate_block_count::<GamlssError>(self.kind.family_tag(), 2, block_states.len())?;
-        if specs.len() != 2 {
-            return Err(format!(
-                "{} exact joint Hessian expects 2 specs, got {}",
-                self.kind.family_tag(),
-                specs.len()
-            ));
-        }
-        let eta_mu = &block_states[Self::BLOCK_MEAN].eta;
-        let eta_d = &block_states[Self::BLOCK_DISP].eta;
-        let n = self.y.len();
-        if eta_mu.len() != n || eta_d.len() != n || self.weights.len() != n {
-            return Err(format!(
-                "{} exact joint Hessian row-count mismatch: y={n}, eta_mu={}, eta_d={}, weights={}",
-                self.kind.family_tag(),
-                eta_mu.len(),
-                eta_d.len(),
-                self.weights.len()
-            ));
-        }
-        for i in 0..n {
-            validate_dispersion_row_geometry_inputs(
-                self.kind,
-                i,
-                self.y[i],
-                eta_mu[i],
-                eta_d[i],
-                self.weights[i],
-            )?;
-        }
-
-        // Per-row observed `(∂²/∂η_μ², ∂²/∂η_μ∂η_d, ∂²/∂η_d²)` weights, one
-        // row-program second-order evaluation each. Row-independent, so fan it
-        // out for large `n` (at top level) into a per-row buffer —
-        // index-ordered, no reduction, so byte-identical to the serial map.
-        let observed: Vec<(f64, f64, f64)> =
-            if gam_runtime::parallel::at_top_level() && n > DISPERSION_PARALLEL_ROW_THRESHOLD {
-                use rayon::iter::{IntoParallelIterator, ParallelIterator};
-                gam_runtime::parallel::fan_out(|| {
-                    (0..n)
-                        .into_par_iter()
-                        .map(|i| {
-                            dispersion_row_observed_hessian_weights(
-                                self.kind,
-                                self.y[i],
-                                eta_mu[i],
-                                eta_d[i],
-                                self.weights[i],
-                            )
-                        })
-                        .collect()
-                })
-            } else {
-                (0..n)
-                    .map(|i| {
-                        dispersion_row_observed_hessian_weights(
-                            self.kind,
-                            self.y[i],
-                            eta_mu[i],
-                            eta_d[i],
-                            self.weights[i],
-                        )
-                    })
-                    .collect()
-            };
-        for (i, &(h_mm, h_md, h_dd)) in observed.iter().enumerate() {
-            for (quantity, eta, value) in [
-                ("dispersion-family observed mean curvature", eta_mu[i], h_mm),
-                (
-                    "dispersion-family observed cross curvature",
-                    eta_mu[i],
-                    h_md,
-                ),
-                (
-                    "dispersion-family observed precision curvature",
-                    eta_d[i],
-                    h_dd,
-                ),
-            ] {
-                if !value.is_finite() {
-                    return Err(GamlssError::row_geometry_unrepresentable(i, quantity, eta, value));
-                }
-            }
-        }
-        let mean_weights = Array1::from_shape_fn(n, |i| observed[i].0);
-        let cross_weights = Array1::from_shape_fn(n, |i| observed[i].1);
-        let disp_weights = Array1::from_shape_fn(n, |i| observed[i].2);
-        let mean_spec = &specs[Self::BLOCK_MEAN];
-        let disp_spec = &specs[Self::BLOCK_DISP];
-        if mean_spec.design.nrows() != n || disp_spec.design.nrows() != n {
-            return Err(format!(
-                "{} exact joint Hessian design row mismatch: y={n}, mean rows={}, precision rows={}",
-                self.kind.family_tag(),
-                mean_spec.design.nrows(),
-                disp_spec.design.nrows()
-            ));
-        }
-        let p_mean = mean_spec.design.ncols();
-        let p_disp = disp_spec.design.ncols();
+        let what = "exact joint Hessian";
+        let eta = self.predictors(block_states, what)?;
+        let designs = self.designs(specs, what)?;
+        let (p_mean, p_disp) = (designs.0.ncols(), designs.1.ncols());
         if block_states[Self::BLOCK_MEAN].beta.len() != p_mean
             || block_states[Self::BLOCK_DISP].beta.len() != p_disp
         {
             return Err(format!(
-                "{} exact joint Hessian beta/design mismatch: mean beta {} vs cols {}, precision beta {} vs cols {}",
+                "{} {what} beta/design mismatch: mean beta {} vs cols {p_mean}, precision beta {} vs cols {p_disp}",
                 self.kind.family_tag(),
                 block_states[Self::BLOCK_MEAN].beta.len(),
-                p_mean,
-                block_states[Self::BLOCK_DISP].beta.len(),
-                p_disp
+                block_states[Self::BLOCK_DISP].beta.len()
             ));
         }
-
-        let h_mean = xt_diag_x_design(&mean_spec.design, &mean_weights)?;
-        let h_cross = xt_diag_y_design(&mean_spec.design, &cross_weights, &disp_spec.design)?;
-        let h_disp = xt_diag_x_design(&disp_spec.design, &disp_weights)?;
-        let total = p_mean + p_disp;
-        let mut h = Array2::<f64>::zeros((total, total));
-        h.slice_mut(s![0..p_mean, 0..p_mean]).assign(&h_mean);
-        h.slice_mut(s![0..p_mean, p_mean..total]).assign(&h_cross);
-        h.slice_mut(s![p_mean..total, p_mean..total])
-            .assign(&h_disp);
-        mirror_upper_to_lower(&mut h);
-        Ok(Some(h))
+        let names = [
+            "dispersion-family observed mean curvature",
+            "dispersion-family observed cross curvature",
+            "dispersion-family observed precision curvature",
+        ];
+        self.joint_matrix(designs, eta, names, |i| {
+            dispersion_row_observed_hessian_weights(
+                self.kind,
+                self.y[i],
+                eta.0[i],
+                eta.1[i],
+                self.weights[i],
+            )
+        })
+        .map(Some)
     }
 
     /// Exact β-directional derivative of the observed joint Hessian,
@@ -2119,133 +2041,27 @@ impl CustomFamily for DispersionGlmLocationScaleFamily {
         specs: &[ParameterBlockSpec],
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        validate_block_count::<GamlssError>(self.kind.family_tag(), 2, block_states.len())?;
-        if specs.len() != 2 {
-            return Err(format!(
-                "{} joint Hessian directional derivative expects 2 specs, got {}",
-                self.kind.family_tag(),
-                specs.len()
-            ));
-        }
-        let eta_mu = &block_states[Self::BLOCK_MEAN].eta;
-        let eta_d = &block_states[Self::BLOCK_DISP].eta;
-        let n = self.y.len();
-        if eta_mu.len() != n || eta_d.len() != n || self.weights.len() != n {
-            return Err(format!(
-                "{} joint Hessian directional derivative row-count mismatch: y={n}, eta_mu={}, eta_d={}, weights={}",
-                self.kind.family_tag(),
-                eta_mu.len(),
-                eta_d.len(),
-                self.weights.len()
-            ));
-        }
-        for i in 0..n {
-            validate_dispersion_row_geometry_inputs(
+        let what = "joint Hessian directional derivative";
+        let eta = self.predictors(block_states, what)?;
+        let designs = self.designs(specs, what)?;
+        let (du_mu, du_d) = self.predictor_motion(designs, d_beta_flat, what)?;
+        let names = [
+            "dispersion-family directional mean curvature drift",
+            "dispersion-family directional cross curvature drift",
+            "dispersion-family directional precision curvature drift",
+        ];
+        self.joint_matrix(designs, eta, names, |i| {
+            dispersion_row_observed_hessian_directional(
                 self.kind,
-                i,
                 self.y[i],
-                eta_mu[i],
-                eta_d[i],
+                eta.0[i],
+                eta.1[i],
                 self.weights[i],
-            )?;
-        }
-        let mean_spec = &specs[Self::BLOCK_MEAN];
-        let disp_spec = &specs[Self::BLOCK_DISP];
-        if mean_spec.design.nrows() != n || disp_spec.design.nrows() != n {
-            return Err(format!(
-                "{} joint Hessian directional derivative design row mismatch: y={n}, mean rows={}, precision rows={}",
-                self.kind.family_tag(),
-                mean_spec.design.nrows(),
-                disp_spec.design.nrows()
-            ));
-        }
-        let p_mean = mean_spec.design.ncols();
-        let p_disp = disp_spec.design.ncols();
-        if d_beta_flat.len() != p_mean + p_disp {
-            return Err(format!(
-                "{} joint Hessian directional derivative direction length mismatch: got {}, expected {}",
-                self.kind.family_tag(),
-                d_beta_flat.len(),
-                p_mean + p_disp
-            ));
-        }
-        let u_mu = d_beta_flat.slice(s![0..p_mean]).to_owned();
-        let u_d = d_beta_flat.slice(s![p_mean..p_mean + p_disp]).to_owned();
-        // η-motion of the direction: the offset is β-independent, so
-        // `dη_b = X_b u_b` exactly.
-        let du_mu = mean_spec.design.apply(&u_mu);
-        let du_d = disp_spec.design.apply(&u_d);
-        let directional: Vec<(f64, f64, f64)> =
-            if gam_runtime::parallel::at_top_level() && n > DISPERSION_PARALLEL_ROW_THRESHOLD {
-                use rayon::iter::{IntoParallelIterator, ParallelIterator};
-                gam_runtime::parallel::fan_out(|| {
-                    (0..n)
-                        .into_par_iter()
-                        .map(|i| {
-                            dispersion_row_observed_hessian_directional(
-                                self.kind,
-                                self.y[i],
-                                eta_mu[i],
-                                eta_d[i],
-                                self.weights[i],
-                                du_mu[i],
-                                du_d[i],
-                            )
-                        })
-                        .collect()
-                })
-            } else {
-                (0..n)
-                    .map(|i| {
-                        dispersion_row_observed_hessian_directional(
-                            self.kind,
-                            self.y[i],
-                            eta_mu[i],
-                            eta_d[i],
-                            self.weights[i],
-                            du_mu[i],
-                            du_d[i],
-                        )
-                    })
-                    .collect()
-            };
-        for (i, &(d_mm, d_md, d_dd)) in directional.iter().enumerate() {
-            for (quantity, eta, value) in [
-                (
-                    "dispersion-family directional mean curvature drift",
-                    eta_mu[i],
-                    d_mm,
-                ),
-                (
-                    "dispersion-family directional cross curvature drift",
-                    eta_mu[i],
-                    d_md,
-                ),
-                (
-                    "dispersion-family directional precision curvature drift",
-                    eta_d[i],
-                    d_dd,
-                ),
-            ] {
-                if !value.is_finite() {
-                    return Err(GamlssError::row_geometry_unrepresentable(i, quantity, eta, value));
-                }
-            }
-        }
-        let mean_drift = Array1::from_shape_fn(n, |i| directional[i].0);
-        let cross_drift = Array1::from_shape_fn(n, |i| directional[i].1);
-        let disp_drift = Array1::from_shape_fn(n, |i| directional[i].2);
-        let dh_mean = xt_diag_x_design(&mean_spec.design, &mean_drift)?;
-        let dh_cross = xt_diag_y_design(&mean_spec.design, &cross_drift, &disp_spec.design)?;
-        let dh_disp = xt_diag_x_design(&disp_spec.design, &disp_drift)?;
-        let total = p_mean + p_disp;
-        let mut dh = Array2::<f64>::zeros((total, total));
-        dh.slice_mut(s![0..p_mean, 0..p_mean]).assign(&dh_mean);
-        dh.slice_mut(s![0..p_mean, p_mean..total]).assign(&dh_cross);
-        dh.slice_mut(s![p_mean..total, p_mean..total])
-            .assign(&dh_disp);
-        mirror_upper_to_lower(&mut dh);
-        Ok(Some(dh))
+                du_mu[i],
+                du_d[i],
+            )
+        })
+        .map(Some)
     }
 
     /// Exact second β-directional derivative of the observed joint Hessian,
@@ -2266,120 +2082,28 @@ impl CustomFamily for DispersionGlmLocationScaleFamily {
         d_beta_u_flat: &Array1<f64>,
         d_betav_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        validate_block_count::<GamlssError>(self.kind.family_tag(), 2, block_states.len())?;
-        if specs.len() != 2 {
-            return Err(format!(
-                "{} joint Hessian second directional derivative expects 2 specs, got {}",
-                self.kind.family_tag(),
-                specs.len()
-            ));
-        }
-        let eta_mu = &block_states[Self::BLOCK_MEAN].eta;
-        let eta_d = &block_states[Self::BLOCK_DISP].eta;
-        let n = self.y.len();
-        if eta_mu.len() != n || eta_d.len() != n || self.weights.len() != n {
-            return Err(format!(
-                "{} joint Hessian second directional derivative row-count mismatch: y={n}, eta_mu={}, eta_d={}, weights={}",
-                self.kind.family_tag(),
-                eta_mu.len(),
-                eta_d.len(),
-                self.weights.len()
-            ));
-        }
-        for i in 0..n {
-            validate_dispersion_row_geometry_inputs(
-                self.kind,
-                i,
-                self.y[i],
-                eta_mu[i],
-                eta_d[i],
-                self.weights[i],
-            )?;
-        }
-        let mean_spec = &specs[Self::BLOCK_MEAN];
-        let disp_spec = &specs[Self::BLOCK_DISP];
-        if mean_spec.design.nrows() != n || disp_spec.design.nrows() != n {
-            return Err(format!(
-                "{} joint Hessian second directional derivative design row mismatch: y={n}, mean rows={}, precision rows={}",
-                self.kind.family_tag(),
-                mean_spec.design.nrows(),
-                disp_spec.design.nrows()
-            ));
-        }
-        let p_mean = mean_spec.design.ncols();
-        let p_disp = disp_spec.design.ncols();
-        let total = p_mean + p_disp;
-        if d_beta_u_flat.len() != total || d_betav_flat.len() != total {
-            return Err(format!(
-                "{} joint Hessian second directional derivative direction length mismatch: got {} and {}, expected {total}",
-                self.kind.family_tag(),
-                d_beta_u_flat.len(),
-                d_betav_flat.len()
-            ));
-        }
-        // η-motions of both directions: the offsets are β-independent, so
-        // `dη_b = X_b u_b` exactly.
-        let motion = |direction: &Array1<f64>| {
-            let mean = direction.slice(s![0..p_mean]).to_owned();
-            let disp = direction.slice(s![p_mean..total]).to_owned();
-            (mean_spec.design.apply(&mean), disp_spec.design.apply(&disp))
-        };
-        let (du_mu, du_d) = motion(d_beta_u_flat);
-        let (dv_mu, dv_d) = motion(d_betav_flat);
-        let row = |i: usize| {
+        let what = "joint Hessian second directional derivative";
+        let eta = self.predictors(block_states, what)?;
+        let designs = self.designs(specs, what)?;
+        let (du_mu, du_d) = self.predictor_motion(designs, d_beta_u_flat, what)?;
+        let (dv_mu, dv_d) = self.predictor_motion(designs, d_betav_flat, what)?;
+        let names = [
+            "dispersion-family second directional mean curvature drift",
+            "dispersion-family second directional cross curvature drift",
+            "dispersion-family second directional precision curvature drift",
+        ];
+        self.joint_matrix(designs, eta, names, |i| {
             dispersion_row_observed_hessian_second_directional(
                 self.kind,
                 self.y[i],
-                eta_mu[i],
-                eta_d[i],
+                eta.0[i],
+                eta.1[i],
                 self.weights[i],
                 [du_mu[i], du_d[i]],
                 [dv_mu[i], dv_d[i]],
             )
-        };
-        let second: Vec<(f64, f64, f64)> =
-            if gam_runtime::parallel::at_top_level() && n > DISPERSION_PARALLEL_ROW_THRESHOLD {
-                use rayon::iter::{IntoParallelIterator, ParallelIterator};
-                gam_runtime::parallel::fan_out(|| (0..n).into_par_iter().map(row).collect())
-            } else {
-                (0..n).map(row).collect()
-            };
-        for (i, &(d_mm, d_md, d_dd)) in second.iter().enumerate() {
-            for (quantity, eta, value) in [
-                (
-                    "dispersion-family second directional mean curvature drift",
-                    eta_mu[i],
-                    d_mm,
-                ),
-                (
-                    "dispersion-family second directional cross curvature drift",
-                    eta_mu[i],
-                    d_md,
-                ),
-                (
-                    "dispersion-family second directional precision curvature drift",
-                    eta_d[i],
-                    d_dd,
-                ),
-            ] {
-                if !value.is_finite() {
-                    return Err(GamlssError::row_geometry_unrepresentable(i, quantity, eta, value));
-                }
-            }
-        }
-        let mean_drift = Array1::from_shape_fn(n, |i| second[i].0);
-        let cross_drift = Array1::from_shape_fn(n, |i| second[i].1);
-        let disp_drift = Array1::from_shape_fn(n, |i| second[i].2);
-        let d2h_mean = xt_diag_x_design(&mean_spec.design, &mean_drift)?;
-        let d2h_cross = xt_diag_y_design(&mean_spec.design, &cross_drift, &disp_spec.design)?;
-        let d2h_disp = xt_diag_x_design(&disp_spec.design, &disp_drift)?;
-        let mut d2h = Array2::<f64>::zeros((total, total));
-        d2h.slice_mut(s![0..p_mean, 0..p_mean]).assign(&d2h_mean);
-        d2h.slice_mut(s![0..p_mean, p_mean..total]).assign(&d2h_cross);
-        d2h.slice_mut(s![p_mean..total, p_mean..total])
-            .assign(&d2h_disp);
-        mirror_upper_to_lower(&mut d2h);
-        Ok(Some(d2h))
+        })
+        .map(Some)
     }
 
     /// The joint likelihood Hessian is NOT block-diagonal for any member:

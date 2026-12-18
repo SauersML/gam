@@ -1454,8 +1454,8 @@ impl SummaryEstimator {
 #[derive(Serialize)]
 pub struct SummaryOuterCertificate {
     /// Which stationarity equation was certified: `"analytic_gradient"` or
-    /// `"asymptote_rail"`. The residual means a different thing in each, so the
-    /// kind travels with the numbers.
+    /// `"asymptote_rail"`. The residual means different things in the two, so
+    /// the kind travels with the numbers.
     pub kind: String,
     /// Unprojected residual norm (gradient norm, or the interior projected
     /// gradient for an asymptote rail).

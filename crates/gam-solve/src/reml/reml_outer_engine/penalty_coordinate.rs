@@ -619,8 +619,8 @@ impl PenaltyEnergies {
         let mut rho_rates = Vec::with_capacity(coords.len());
         let mut scores = Vec::with_capacity(coords.len());
         for (idx, (coord, &lambda)) in coords.iter().zip(lambdas).enumerate() {
-            let rate = 0.5 * lambda * coord.shifted_quadratic(beta, 1.0);
-            let score = coord.apply_shifted_penalty(beta, lambda);
+            let rate = 0.5 * lambda * coord.quadratic(beta, 1.0);
+            let score = coord.apply_penalty(beta, lambda);
             if !rate.is_finite() || score.iter().any(|value| !value.is_finite()) {
                 return Err(format!(
                     "penalty coordinate {idx} at lambda {lambda} has a non-finite energy or score"

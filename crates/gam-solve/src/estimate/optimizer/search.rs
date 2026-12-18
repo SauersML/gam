@@ -35,14 +35,6 @@ pub(super) struct SearchProblem<'a> {
     pub(super) preliminary: bool,
 }
 
-/// The certified Laplace optimum a search continues from under the #784
-/// correction admitted there (#1082).
-pub(super) struct Restart {
-    pub(super) rho: Array1<f64>,
-    /// The exact outer Hessian there, for the corrected search's BFGS.
-    pub(super) curvature: Option<Array2<f64>>,
-}
-
 impl SearchProblem<'_> {
     /// The search over ρ and, behind it, the coordinates of `shape`.
     fn outer_problem(&self, state: &RemlState<'_>, shape: Option<&ShapeSearch>) -> OuterProblem {
@@ -83,22 +75,16 @@ impl SearchProblem<'_> {
 
     /// Search ρ from one start, then from the least-penalized face when the
     /// criterion there is below the certified optimum (#1561). A continued
-    /// search starts at a certified optimum and is not probed.
+    /// search starts at `restart`, the certified Laplace optimum, under the #784
+    /// correction admitted there (#1082), and is not probed.
     pub(super) fn over_rho(
         &self,
         state: &mut RemlState<'_>,
-        restart: Option<&Restart>,
+        restart: Option<&Array1<f64>>,
     ) -> Result<(OuterResult, Option<FaceProbe>), EstimationError> {
         let domain = &self.domain;
         let corrected = restart.is_some();
-        let mut problem = self.outer_problem(state, None);
-        if let Some(Restart {
-            rho,
-            curvature: Some(hessian),
-        }) = restart
-        {
-            problem = problem.with_initial_curvature(rho.clone(), hessian.clone());
-        }
+        let problem = self.outer_problem(state, None);
         let first = problem
             .clone()
             .with_initial_rho(self.start_rho(state, restart)?);
@@ -178,14 +164,14 @@ impl SearchProblem<'_> {
     fn start_rho(
         &self,
         state: &RemlState<'_>,
-        restart: Option<&Restart>,
+        restart: Option<&Array1<f64>>,
     ) -> Result<Array1<f64>, EstimationError> {
         let domain = &self.domain;
         let window = OrderedRhoBounds::envelope(
             domain.lower.iter().copied(),
             domain.upper.iter().copied(),
         )?;
-        let given = restart.map(|restart| restart.rho.view()).or(self.heuristic);
+        let given = restart.map(|rho| rho.view()).or(self.heuristic);
         if let Some(given) = given.filter(|given| given.iter().all(|value| value.is_finite())) {
             return Ok(given.mapv(|value| window.clamp(value)));
         }

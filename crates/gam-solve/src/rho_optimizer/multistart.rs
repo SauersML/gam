@@ -742,48 +742,8 @@ impl OuterObjective for ReleasableSeed<'_> {
         self.inner.owns_terminal_coefficient_mode()
     }
 
-    fn begin_exact_polish(&mut self) -> bool {
-        self.inner.begin_exact_polish()
-    }
-
     fn seed_inner_state(&mut self, beta: &Array1<f64>) -> Result<SeedOutcome, EstimationError> {
         self.inner.seed_inner_state(beta)
-    }
-
-    fn outer_domain_upper_bound(&self) -> Result<Option<Array1<f64>>, EstimationError> {
-        self.inner.outer_domain_upper_bound()
-    }
-
-    fn outer_domain_lower_bound(&self) -> Result<Option<Array1<f64>>, EstimationError> {
-        self.inner.outer_domain_lower_bound()
-    }
-
-    fn reactive_domain_scalar_contract(
-        &self,
-    ) -> Result<Option<crate::continuation_path::ContinuationScalarContract>, EstimationError> {
-        self.inner.reactive_domain_scalar_contract()
-    }
-
-    fn install_reactive_domain_scalar_state(
-        &mut self,
-        state: &crate::continuation_path::ContinuationScalarState,
-    ) -> Result<(), EstimationError> {
-        self.inner.install_reactive_domain_scalar_state(state)
-    }
-
-    fn begin_reactive_domain_waypoint(&mut self) -> Result<(), EstimationError> {
-        self.inner.begin_reactive_domain_waypoint()
-    }
-
-    fn commit_reactive_domain_waypoint(
-        &mut self,
-        rho: &Array1<f64>,
-    ) -> Result<(), EstimationError> {
-        self.inner.commit_reactive_domain_waypoint(rho)
-    }
-
-    fn rollback_reactive_domain_waypoint(&mut self) -> Result<(), EstimationError> {
-        self.inner.rollback_reactive_domain_waypoint()
     }
 
     fn terminal_eval_order(&self) -> Option<OuterEvalOrder> {

@@ -1,0 +1,53 @@
+name: Answers
+run-name: Answers ${{ inputs.machine }}
+
+# Keeps one runner with a warm test build and answers questions about any commit on it, one
+# after another (.github/scripts/answer.py says how a question and its answer look). It ends
+# after 20 minutes without a question. For what takes longer than 15 minutes: gha-run.yml.
+#
+# The repository is public, and so are questions and answers: they come only from public
+# sources, never keys, credentials or private data.
+
+on:
+  workflow_dispatch:
+    inputs:
+      machine:
+        description: "1, or 2 for a second runner beside the first"
+        default: "1"
+
+concurrency:
+  group: answers-${{ inputs.machine }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write # answers are refs under refs/ask
+
+jobs:
+  answer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: SauersML/gam/.github/actions/warm-target@main
+        with:
+          kinds: test
+      - name: A user for the questions, without sudo and without a view of the token
+        run: |
+          sudo useradd --create-home question
+          sudo chmod o-rwx "$HOME"/*
+          sudo chmod o+x "$HOME" "$HOME/work" "$RUNNER_TEMP/.." "$RUNNER_TEMP"
+          sudo chown -R question "$GITHUB_WORKSPACE" "$HOME/.cargo" "$HOME/.rustup"
+          cp .github/scripts/answer.py "$RUNNER_TEMP/"
+      - name: Answer
+        env:
+          TOKEN: ${{ github.token }}
+          QUESTIONS_AS: question
+          CARGO_HOME: /home/runner/.cargo
+          RUSTUP_HOME: /home/runner/.rustup
+          # This runner builds again and again, so it keeps what each crate's last build learned.
+          CARGO_INCREMENTAL: "1"
+        # The token goes in on standard input and is in nobody's environment.
+        run: exec env -u TOKEN python3 -u "$RUNNER_TEMP/answer.py" <<< "$TOKEN"

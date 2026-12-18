@@ -271,39 +271,6 @@ impl Gauge {
         }
     }
 
-    /// The sum-to-zero (centering) section as a first-class single-block
-    /// gauge. `z` is the `(k × (k−1))` reparametrisation matrix returned by
-    /// `terms::basis::duchon_thinplate::sum_to_zero_transform`
-    /// (an orthonormal basis for `null(cᵀ)`, `c = Bᵀw` the weighted column
-    /// sums): the constrained design is `B_c = B · z`, so on the model
-    /// `η = B · β_raw = B_c · θ = B · z · θ` the raw coefficients lift back
-    /// from the reduced (centred) coefficients by exactly `β_raw = z · θ`.
-    ///
-    /// That is the one Gauge convention with `T = z` over a single block, so
-    /// the centring constraint stops being a special-cased outside-the-object
-    /// transform and becomes a `Gauge` section like every other reduction:
-    /// the covariance of the centred fit pushes forward to the raw basis
-    /// through the SAME `z` via [`Gauge::lift_covariance`]. A raw-coordinate
-    /// Hessian or penalty instead pulls back to the centred coordinates as
-    /// `zᵀ H z` via [`Gauge::restrict_penalty`].
-    ///
-    /// `z` is taken as the section itself (rather than recomputed from a basis)
-    /// because the constraint matrix is the only gauge-relevant artifact — the
-    /// basis the column sums were taken over is irrelevant to the lift. The
-    /// only requirement is the structural one of a centring section:
-    /// `z.ncols() < z.nrows()` (at least one direction is removed); an identity
-    /// `z` would be `Gauge::identity` and is rejected so callers do not silently
-    /// treat an unconstrained block as centred.
-    pub fn sum_to_zero(z: Array2<f64>) -> Self {
-        let (k, r) = z.dim();
-        assert!(
-            k > 0 && r < k,
-            "Gauge::sum_to_zero: z must be a tall reparametrisation ({k}×{r}); \
-             a centring section removes at least one direction (r < k)",
-        );
-        Self::from_block_transforms(&[z])
-    }
-
     /// Wrap an already-assembled global `T` given the per-block raw and
     /// reduced width partitions.
     pub fn from_t(t_full: Array2<f64>, raw_widths: &[usize], reduced_widths: &[usize]) -> Self {
@@ -514,25 +481,6 @@ impl Gauge {
             && self.block_starts_raw == self.block_starts_reduced
             && self.affine_shift.iter().all(|&value| value == 0.0)
             && self.t_full_is_identity()
-    }
-
-    /// Compose a raw design and offset with the affine section:
-    /// `X_raw · (Tθ + a) + o_raw = (X_raw · T)θ + (o_raw + X_raw · a)`.
-    pub fn restrict_design_and_offset<S: Data<Elem = f64>>(
-        &self,
-        raw_design: &ArrayBase<S, Ix2>,
-        raw_offset: &Array1<f64>,
-    ) -> (Array2<f64>, Array1<f64>) {
-        assert_eq!(
-            raw_design.nrows(),
-            raw_offset.len(),
-            "Gauge::restrict_design_and_offset: design rows {} != offset len {}",
-            raw_design.nrows(),
-            raw_offset.len(),
-        );
-        let reduced_design = self.restrict_design(raw_design);
-        let reduced_offset = raw_offset + &raw_design.dot(&self.affine_shift);
-        (reduced_design, reduced_offset)
     }
 
     /// Pull a raw-coordinate quadratic form (including a penalty or Hessian)
@@ -977,9 +925,9 @@ mod tests {
 
     #[test]
     fn push_forward_quadratic_form_refuses_a_rectangular_or_singular_section_3346() {
-        let rectangular = Gauge::sum_to_zero(
+        let rectangular = Gauge::from_block_transforms(&[
             Array2::from_shape_vec((3, 2), vec![1.0, 0.0, 0.0, 1.0, -1.0, -1.0]).unwrap(),
-        );
+        ]);
         assert!(
             rectangular
                 .push_forward_quadratic_form(&Array2::eye(2))
@@ -997,12 +945,12 @@ mod tests {
         // for the identity (it removes a direction).
         let z =
             Array2::<f64>::from_shape_vec((3, 2), vec![1.0, 0.0, 0.0, 1.0, -1.0, -1.0]).unwrap();
-        let gauge = Gauge::sum_to_zero(z);
+        let gauge = Gauge::from_block_transforms(&[z]);
         assert!(!gauge.t_full_is_identity());
     }
 
     #[test]
-    fn affine_gauge_lifts_betas_and_restricts_offsets() {
+    fn affine_gauge_shifts_betas_and_not_the_covariance() {
         let t = Array2::from_shape_vec((3, 1), vec![2.0, -1.0, 0.5]).unwrap();
         let shift = Array1::from(vec![0.25, 1.5, -0.75]);
         let gauge = Gauge::from_block_transform_with_shift(t.clone(), shift.clone());
@@ -1012,18 +960,6 @@ mod tests {
         let raw = gauge.lift_block_betas(&[theta.clone()]);
         let expected_raw = t.dot(&theta) + &shift;
         assert_eq!(raw[0], expected_raw);
-
-        let x = Array2::from_shape_vec((2, 3), vec![1.0, 0.0, 2.0, -1.0, 3.0, 0.5]).unwrap();
-        let offset = Array1::from(vec![0.1, -0.2]);
-        let (x_reduced, offset_reduced) = gauge.restrict_design_and_offset(&x, &offset);
-        assert_eq!(x_reduced, x.dot(&t));
-        assert_eq!(offset_reduced, &offset + &x.dot(&shift));
-
-        let eta_raw = x.dot(&expected_raw) + &offset;
-        let eta_reduced = x_reduced.dot(&theta) + &offset_reduced;
-        for i in 0..eta_raw.len() {
-            assert!((eta_raw[i] - eta_reduced[i]).abs() < 1e-14);
-        }
 
         let cov_reduced = Array2::from_elem((1, 1), 3.0);
         let lifted_cov = gauge.lift_covariance(&cov_reduced);
@@ -1192,13 +1128,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    #[should_panic(expected = "removes at least one direction")]
-    fn sum_to_zero_rejects_identity_section() {
-        // A square z removes no direction — that is not a centring section.
-        drop(Gauge::sum_to_zero(Array2::<f64>::eye(3)));
     }
 
     #[test]

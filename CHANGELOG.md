@@ -1,5 +1,17 @@
 ## Unreleased
 
+- **`sample()` draws from the exact posterior of a GLM with constraints.** A model with a shape constraint
+  or a slope kept in a range by `min=` or `max=` drew from a normal distribution cut at the constraint,
+  unless it was Gaussian, where that is exact. All of them now draw from their own likelihood and
+  report `method == "hmc"`. With few events the difference is large: for two events in ten rows, the
+  old draws put the intercept half a standard deviation too high, with four fifths of its spread. A
+  `flexible(...)` link still draws from the normal approximation.
+- **A learned link has a sensible number of degrees of freedom.** For a link much steeper than the
+  probit the total was -26, and `summary()` refused it. The count read a curvature that can be
+  negative, both across a bound that holds the link up and through a term with the sign of the
+  residuals. It now reads the curvature that the smoothing is chosen by. In every joint fit with
+  bounds, also with a `noise_formula` or two flexible blocks, the total counts only the directions the
+  bounds leave free, as in all other fits.
 - **A B-spline smooth has the size asked for, also with fewer rows than that.** `s(x, k=20)` on 12 rows
   was built with fewer functions and `k=10` on 3 rows with a lower degree as well, without a warning.
   The penalty decides what the data can't, as for every other model with more functions than rows. Two
@@ -219,6 +231,7 @@ posterior diagnostic, and in `gamfit.reml` `gaussian_reml_fit_formula`, `init_la
 - p-values of expectile fits were too small.
 - Forecasts of rare events in event histories were too high, and two latent factors on one mark got a wrong likelihood.
 - Latent survival models left out the hazard before time 1e-9 for people without delayed entry. With a very small Weibull shape that is most of it.
+- Survival location-scale fits counted some coefficients as free that are not: those that the model fixes to be identified, and those held by a bound. Their degrees of freedom and AIC were too high.
 - Survival marginal-slope models with a score warp or link deviation predicted another function than the fitted one.
 - `sample()` on a survival fit drew from another model than the fitted one.
 - `sample()` on a marginal-slope fit that withholds its covariance, because the score was estimated from the same data, returned draws that were too narrow, without a warning. It now ends with an error that gives the fit's reason, as `predict` does for an interval.

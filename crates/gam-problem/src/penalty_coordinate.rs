@@ -159,28 +159,9 @@ pub fn penalty_root_gram(root: ArrayView2<'_, f64>) -> Array2<f64> {
 /// in the joint basis. For exact-joint multi-block paths that scaling is
 /// wasteful: the root is naturally block-local. This enum lets the unified
 /// evaluator consume both forms through one interface.
-///
-/// Every variant's penalty energy is `‖R_k β_block − c_k‖²`, and the variants
-/// differ only in how the anchor `c_k` is held: zero (`DenseRoot`,
-/// `BlockRoot`) or a root-space offset with no coefficient-space preimage
-/// (`DenseRootOffset`). The anchor enters only the shifted channels
-/// ([`Self::shifted_quadratic`], [`Self::apply_shifted_penalty`]); every other
-/// operator is the curvature `S_k = R_kᵀR_k`, which the anchor does not change.
 #[derive(Clone, Debug)]
 pub enum PenaltyCoordinate {
     DenseRoot(Array2<f64>),
-    /// `‖R β − c‖²` with `c` (length `rank`) held in the root's range space.
-    ///
-    /// This is what a penalty becomes when it is restricted onto an affine
-    /// constraint face ([`Self::project_into_subspace`]): the restricted
-    /// energy `‖R z β_f + R β_⊥‖²` has a root `R z` whose range need not
-    /// contain `R β_⊥`, so no coefficient-space anchor reproduces it — the
-    /// best one, `−(R z)⁺ R β_⊥`, drops a `λ`-scaled constant whose
-    /// `ρ`-derivative the outer gradient needs (gam#4170).
-    DenseRootOffset {
-        root: Array2<f64>,
-        root_offset: Array1<f64>,
-    },
     BlockRoot {
         root: Array2<f64>,
         start: usize,
@@ -192,21 +173,6 @@ pub enum PenaltyCoordinate {
 impl PenaltyCoordinate {
     pub fn from_dense_root(root: Array2<f64>) -> Self {
         Self::DenseRoot(root)
-    }
-
-    /// The penalty `‖R β − c‖²` with root-space offset `c`; a zero offset is
-    /// the plain `DenseRoot`.
-    pub fn from_dense_root_with_offset(root: Array2<f64>, root_offset: Array1<f64>) -> Self {
-        assert_eq!(
-            root.nrows(),
-            root_offset.len(),
-            "penalty root-space offset length must match the root's row count"
-        );
-        if root_offset.iter().all(|&value| value == 0.0) {
-            Self::DenseRoot(root)
-        } else {
-            Self::DenseRootOffset { root, root_offset }
-        }
     }
 
     pub fn from_block_root(root: Array2<f64>, start: usize, end: usize, total_dim: usize) -> Self {
@@ -230,15 +196,13 @@ impl PenaltyCoordinate {
 
     pub fn rank(&self) -> usize {
         match self {
-            Self::DenseRoot(root)
-            | Self::DenseRootOffset { root, .. }
-            | Self::BlockRoot { root, .. } => root.nrows(),
+            Self::DenseRoot(root) | Self::BlockRoot { root, .. } => root.nrows(),
         }
     }
 
     pub fn dim(&self) -> usize {
         match self {
-            Self::DenseRoot(root) | Self::DenseRootOffset { root, .. } => root.ncols(),
+            Self::DenseRoot(root) => root.ncols(),
             Self::BlockRoot { total_dim, .. } => *total_dim,
         }
     }
@@ -254,9 +218,7 @@ impl PenaltyCoordinate {
     /// squared Gram `RᵀR`, which can promote roundoff in a structural zero.
     pub fn block_local_root(&self) -> Option<(&Array2<f64>, usize, usize)> {
         match self {
-            Self::DenseRoot(root) | Self::DenseRootOffset { root, .. } => {
-                Some((root, 0, root.ncols()))
-            }
+            Self::DenseRoot(root) => Some((root, 0, root.ncols())),
             Self::BlockRoot {
                 root, start, end, ..
             } => Some((root, *start, *end)),
@@ -297,22 +259,11 @@ impl PenaltyCoordinate {
     /// direction straddles blocks the projected root genuinely is not
     /// block-local and a dense coordinate is returned.
     ///
-    /// A `DenseRootOffset` coordinate is refused: its anchor lives in root
-    /// space, so there is no coefficient-space `Πβ` form of it, and it exists
-    /// only as the output of the constraint-face restriction, which runs after
-    /// this projection.
-    ///
     /// Returns `self` unchanged when `N` has no columns.
     pub fn project_out_null_directions(&self, null_basis: ArrayView2<'_, f64>) -> Self {
         if null_basis.ncols() == 0 {
             return self.clone();
         }
-        assert!(
-            !matches!(self, Self::DenseRootOffset { .. }),
-            "PenaltyCoordinate::project_out_null_directions: a root-space offset has no \
-             coefficient-space preimage to project; apply the null split before the \
-             constraint-face restriction"
-        );
         assert_eq!(
             null_basis.nrows(),
             self.dim(),
@@ -345,75 +296,10 @@ impl PenaltyCoordinate {
         }
     }
 
-    /// Restrict this penalty coordinate onto the active constraint face through
-    /// `face_point`, parameterized by the orthonormal columns of `z` (shape
-    /// `p × m`, `m ≤ p`, `zᵀz = I`) spanning the face's directions.
-    ///
-    /// When a linear-inequality active set is non-empty, the inner solve and the
-    /// penalized Hessian are reduced to the face coordinate `β_f = zᵀβ` of
-    /// dimension `m = p − active_set_size`. Every point of the face is
-    /// `β = z β_f + β_⊥` with the same `β_⊥ = (I − z zᵀ) face_point`, which is
-    /// non-zero whenever an active constraint has a non-zero right-hand side.
-    /// The penalty must move in lockstep, and its energy on the face is
-    ///
-    /// ```text
-    ///     ‖R_k β − c_k‖² = ‖R_k z β_f − c_k'‖²,
-    ///     c_k' = c_k − R_k β_⊥
-    /// ```
-    ///
-    /// (`c_k` zero where the coordinate carries none). The reduced root is
-    /// `R_k z` (for a block-local root on `β[start..end]`, `R_k ·
-    /// z[start..end, :]`: the block structure does not survive an arbitrary
-    /// face rotation), and the anchor `c_k'` is a ROOT-SPACE offset: it lies
-    /// in `range(R_k z)` only when `β_⊥` does not reach the constraint
-    /// normals through `S_k`, so it cannot be rewritten as a coefficient-space
-    /// anchor without dropping a `λ_k`-scaled constant from the value and a
-    /// `λ_k zᵀS_k(I − z zᵀ)β̂` term from the gradient (gam#4170). The reduced
-    /// coordinate evaluated at `zᵀβ` reproduces the full penalty at `β`
-    /// exactly, its shifted score is `zᵀ S_k β`, and its curvature is
-    /// `zᵀ S_k z`.
-    ///
-    /// This keeps `dim()` equal to the reduced `beta.len()`, which
-    /// `InnerAssembly::build` asserts.
-    pub fn project_into_subspace(&self, z: &Array2<f64>, face_point: ArrayView1<'_, f64>) -> Self {
-        assert_eq!(
-            z.nrows(),
-            self.dim(),
-            "PenaltyCoordinate::project_into_subspace: free-basis row count {} does not match coordinate dimension {}",
-            z.nrows(),
-            self.dim()
-        );
-        assert_eq!(
-            face_point.len(),
-            self.dim(),
-            "PenaltyCoordinate::project_into_subspace: face point length {} does not match coordinate dimension {}",
-            face_point.len(),
-            self.dim()
-        );
-        let (root, start, end, root_offset) = match self {
-            Self::DenseRoot(root) => (root, 0, root.ncols(), None),
-            Self::DenseRootOffset { root, root_offset } => {
-                (root, 0, root.ncols(), Some(root_offset))
-            }
-            Self::BlockRoot {
-                root, start, end, ..
-            } => (root, *start, *end, None),
-        };
-        // `β_⊥ = (I − z zᵀ) face_point`, the component every face point shares.
-        let off_face = &face_point - &z.dot(&z.t().dot(&face_point));
-        let anchor = -off_face.slice(ndarray::s![start..end]).to_owned();
-        let mut offset = root.dot(&anchor);
-        if let Some(existing) = root_offset {
-            offset += existing;
-        }
-        let z_block = z.slice(ndarray::s![start..end, ..]);
-        Self::from_dense_root_with_offset(root.dot(&z_block), offset)
-    }
-
     pub(crate) fn apply_root(&self, beta: &Array1<f64>) -> Array1<f64> {
         assert_eq!(beta.len(), self.dim());
         match self {
-            Self::DenseRoot(root) | Self::DenseRootOffset { root, .. } => root.dot(beta),
+            Self::DenseRoot(root) => root.dot(beta),
             Self::BlockRoot {
                 root, start, end, ..
             } => root.dot(&beta.slice(ndarray::s![*start..*end])),
@@ -451,7 +337,7 @@ impl PenaltyCoordinate {
             return;
         }
         match self {
-            Self::DenseRoot(root) | Self::DenseRootOffset { root, .. } => {
+            Self::DenseRoot(root) => {
                 let mut root_beta = Array1::<f64>::zeros(root.nrows());
                 dense::matvec_into(root, beta, root_beta.view_mut());
                 dense::transpose_matvec_scaled_add_into(
@@ -481,34 +367,9 @@ impl PenaltyCoordinate {
         scale * root_beta.dot(&root_beta)
     }
 
-    pub fn apply_shifted_penalty(&self, beta: &Array1<f64>, scale: f64) -> Array1<f64> {
-        match self {
-            Self::DenseRootOffset { root, root_offset } => {
-                let residual = root.dot(beta) - root_offset;
-                let mut out = root.t().dot(&residual);
-                out *= scale;
-                out
-            }
-            // Anchored at the origin: the shifted channel IS the plain one.
-            // Listed rather than caught by `_` so a new variant has to declare
-            // which side of the anchor it falls on.
-            Self::DenseRoot(_) | Self::BlockRoot { .. } => self.apply_penalty(beta, scale),
-        }
-    }
-
-    pub fn shifted_quadratic(&self, beta: &Array1<f64>, scale: f64) -> f64 {
-        match self {
-            Self::DenseRootOffset { root, root_offset } => {
-                let residual = root.dot(beta) - root_offset;
-                scale * residual.dot(&residual)
-            }
-            Self::DenseRoot(_) | Self::BlockRoot { .. } => self.quadratic(beta, scale),
-        }
-    }
-
     pub fn scaled_dense_matrix(&self, scale: f64) -> Array2<f64> {
         match self {
-            Self::DenseRoot(root) | Self::DenseRootOffset { root, .. } => {
+            Self::DenseRoot(root) => {
                 let mut out = penalty_root_gram(root.view());
                 out *= scale;
                 out
@@ -534,7 +395,7 @@ impl PenaltyCoordinate {
     /// For DenseRoot (full-rank, no block structure), returns (matrix, 0, p).
     pub fn scaled_block_local(&self, scale: f64) -> (Array2<f64>, usize, usize) {
         match self {
-            Self::DenseRoot(root) | Self::DenseRootOffset { root, .. } => {
+            Self::DenseRoot(root) => {
                 let mut out = penalty_root_gram(root.view());
                 out *= scale;
                 let p = out.nrows();
@@ -572,9 +433,7 @@ impl PenaltyCoordinate {
         }
         let sqrt_scale = scale.sqrt();
         match self {
-            Self::DenseRoot(root) | Self::DenseRootOffset { root, .. } => {
-                Some((root * sqrt_scale, 0, root.ncols()))
-            }
+            Self::DenseRoot(root) => Some((root * sqrt_scale, 0, root.ncols())),
             Self::BlockRoot {
                 root, start, end, ..
             } => Some((root * sqrt_scale, *start, *end)),
@@ -585,7 +444,7 @@ impl PenaltyCoordinate {
     /// For BlockRoot: extracts v[start..end], multiplies by local S_k, embeds result.
     pub fn scaled_matvec(&self, v: &Array1<f64>, scale: f64) -> Array1<f64> {
         match self {
-            Self::DenseRoot(root) | Self::DenseRootOffset { root, .. } => {
+            Self::DenseRoot(root) => {
                 let root_v = root.dot(v);
                 let mut out = root.t().dot(&root_v);
                 out *= scale;
@@ -645,9 +504,7 @@ impl PenaltyCoordinate {
         };
 
         match self {
-            Self::DenseRoot(root)
-            | Self::DenseRootOffset { root, .. }
-            | Self::BlockRoot { root, .. } => {
+            Self::DenseRoot(root) | Self::BlockRoot { root, .. } => {
                 // Tag the rooted family uniformly: placement (start/end/total)
                 // is deliberately excluded so a block that moves between term
                 // orders keeps its key. The spectrum of Sₖ = RₖᵀRₖ is the
@@ -695,7 +552,7 @@ impl PenaltyCoordinate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ndarray::{Array1, Array2, array};
+    use ndarray::{Array2, array};
 
     fn identity_root(n: usize) -> Array2<f64> {
         Array2::<f64>::eye(n)
@@ -708,22 +565,6 @@ mod tests {
         let root = identity_root(3);
         let pc = PenaltyCoordinate::from_dense_root(root);
         assert!(matches!(pc, PenaltyCoordinate::DenseRoot(_)));
-    }
-
-    #[test]
-    fn from_dense_root_with_zero_offset_degrades_to_dense_root() {
-        let root = identity_root(2);
-        let offset = Array1::<f64>::zeros(2);
-        let pc = PenaltyCoordinate::from_dense_root_with_offset(root, offset);
-        assert!(matches!(pc, PenaltyCoordinate::DenseRoot(_)));
-    }
-
-    #[test]
-    fn from_dense_root_with_nonzero_offset_creates_offset_variant() {
-        let root = identity_root(2);
-        let offset = array![1.0_f64, 0.0];
-        let pc = PenaltyCoordinate::from_dense_root_with_offset(root, offset);
-        assert!(matches!(pc, PenaltyCoordinate::DenseRootOffset { .. }));
     }
 
     #[test]
@@ -1017,144 +858,5 @@ mod tests {
             .iter()
             .fold(0.0_f64, |acc, value| acc.max(value.abs()));
         assert!((moved - dense_moved).abs() <= 1e-15);
-    }
-
-    // ─── gam#4170: constraint-face restriction keeps the face offset ────────
-
-    /// The face `aᵀβ = 0.9` (`a = (e0 + e1)/√2`), its orthonormal directions
-    /// `z`, and a face point whose off-face component `0.9 a` is non-zero.
-    fn affine_face_fixture() -> (Array2<f64>, Array1<f64>) {
-        let h = 1.0_f64 / 2.0_f64.sqrt();
-        let z = array![
-            [h, 0.0, 0.0],
-            [-h, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [0.0, 0.0, 1.0]
-        ];
-        let normal = array![h, h, 0.0, 0.0];
-        let face_point = z.dot(&array![0.5_f64, -1.2, 0.8]) + &(&normal * 0.9);
-        (z, face_point)
-    }
-
-    fn max_abs_gap(left: &Array1<f64>, right: &Array1<f64>) -> f64 {
-        (left - right)
-            .iter()
-            .fold(0.0_f64, |acc, value| acc.max(value.abs()))
-    }
-
-    /// Check that the face-reduced coordinate evaluated at `zᵀβ̂` reproduces
-    /// the full coordinate's shifted value, shifted score (through `zᵀ`) and
-    /// curvature `zᵀSz` exactly.
-    fn assert_face_reduction_is_exact(
-        full: &PenaltyCoordinate,
-        z: &Array2<f64>,
-        face_point: &Array1<f64>,
-    ) {
-        let reduced = full.project_into_subspace(z, face_point.view());
-        assert_eq!(reduced.dim(), z.ncols());
-        let beta_face = z.t().dot(face_point);
-        let scale = 2.5_f64;
-
-        let full_value = full.shifted_quadratic(face_point, scale);
-        let reduced_value = reduced.shifted_quadratic(&beta_face, scale);
-        assert!(
-            (reduced_value - full_value).abs() <= 1e-12 * full_value.abs().max(1.0),
-            "face-reduced shifted value {reduced_value:.15e} must equal the full \
-             penalty at the face point {full_value:.15e}"
-        );
-
-        let full_score = z.t().dot(&full.apply_shifted_penalty(face_point, scale));
-        let reduced_score = reduced.apply_shifted_penalty(&beta_face, scale);
-        let score_gap = max_abs_gap(&reduced_score, &full_score);
-        assert!(
-            score_gap <= 1e-12 * full_score.iter().fold(1.0_f64, |a, v| a.max(v.abs())),
-            "face-reduced shifted score {reduced_score:?} must equal zᵀ of the full \
-             shifted score {full_score:?} (gap {score_gap:e})"
-        );
-
-        let full_curvature = z.t().dot(&full.scaled_dense_matrix(1.0)).dot(z);
-        let curvature_gap = (&reduced.scaled_dense_matrix(1.0) - &full_curvature)
-            .iter()
-            .fold(0.0_f64, |acc, value| acc.max(value.abs()));
-        assert!(curvature_gap <= 1e-12, "curvature gap {curvature_gap:e}");
-    }
-
-    #[test]
-    fn face_reduction_of_a_dense_penalty_is_exact() {
-        let (z, face_point) = affine_face_fixture();
-        let root = array![
-            [1.0_f64, 2.0, 0.0, 0.5],
-            [0.0, 1.0, -1.0, 0.0],
-            [0.3, 0.0, 1.0, 2.0]
-        ];
-        let full = PenaltyCoordinate::from_dense_root(root);
-
-        // The fixture must exercise the term a coefficient-space anchor drops:
-        // `zᵀ S (I − z zᵀ) β̂` is the gradient piece gam#4170 lost.
-        let s = full.scaled_dense_matrix(1.0);
-        let off_face = &face_point - &z.dot(&z.t().dot(&face_point));
-        let dropped = z.t().dot(&s.dot(&off_face));
-        assert!(
-            dropped.iter().any(|value| value.abs() > 1e-2),
-            "fixture must couple the off-face component into the face score"
-        );
-
-        assert!(matches!(
-            full.project_into_subspace(&z, face_point.view()),
-            PenaltyCoordinate::DenseRootOffset { .. }
-        ));
-        assert_face_reduction_is_exact(&full, &z, &face_point);
-    }
-
-    #[test]
-    fn face_reduction_of_a_block_penalty_is_exact() {
-        // The same face embedded in a five-coefficient model, the block on
-        // `β[1..3)` straddling the constraint normal's support.
-        let h = 1.0_f64 / 2.0_f64.sqrt();
-        let z = array![
-            [0.0_f64, 1.0, 0.0, 0.0],
-            [h, 0.0, 0.0, 0.0],
-            [-h, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0]
-        ];
-        let normal = array![0.0_f64, h, h, 0.0, 0.0];
-        let face_point = z.dot(&array![0.5_f64, -0.3, 1.1, -0.4]) + &(&normal * -0.6);
-        // A block penalty on a face through a non-zero right-hand side
-        // acquires an offset: `β_⊥` alone moves the anchor.
-        let full =
-            PenaltyCoordinate::from_block_root(array![[1.0_f64, 0.25], [0.5, -2.0]], 1, 3, 5);
-        assert!(matches!(
-            full.project_into_subspace(&z, face_point.view()),
-            PenaltyCoordinate::DenseRootOffset { .. }
-        ));
-        assert_face_reduction_is_exact(&full, &z, &face_point);
-    }
-
-    /// A face through the origin (every active right-hand side zero) leaves the
-    /// penalty unanchored: the restriction is the plain `R z`.
-    #[test]
-    fn face_reduction_through_the_origin_is_the_plain_root() {
-        let z = array![[1.0_f64, 0.0], [0.0, 0.0], [0.0, 1.0]];
-        let face_point = array![0.7_f64, 0.0, -1.9];
-        let root = array![[1.0_f64, 2.0, -0.5], [0.0, 1.5, 3.0]];
-        let reduced = PenaltyCoordinate::from_dense_root(root.clone())
-            .project_into_subspace(&z, face_point.view());
-        let PenaltyCoordinate::DenseRoot(reduced_root) = &reduced else {
-            panic!("a zero face offset must yield a plain dense root, got {reduced:?}");
-        };
-        assert_eq!(reduced_root, &root.dot(&z));
-    }
-
-    /// The null split must run before the face restriction; a root-space
-    /// offset has no coefficient-space mean for `Π` to act on.
-    #[test]
-    #[should_panic(expected = "root-space offset")]
-    fn null_split_refuses_a_face_offset_coordinate() {
-        let coord =
-            PenaltyCoordinate::from_dense_root_with_offset(array![[1.0_f64, 0.0]], array![0.5]);
-        let n = 1.0_f64 / 2.0_f64.sqrt();
-        let projected = coord.project_out_null_directions(array![[n], [n]].view());
-        panic!("null split unexpectedly returned {projected:?}");
     }
 }

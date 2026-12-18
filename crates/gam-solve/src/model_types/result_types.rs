@@ -939,8 +939,8 @@ pub struct NewtonPolishRail {
 }
 
 impl OuterCriterionCertificate {
-    /// First-order (KKT) stationarity: the projected analytic gradient or
-    /// root-equivalent fixed-point residual clears its declared bound.
+    /// First-order (KKT) stationarity: the projected analytic gradient clears
+    /// its declared bound.
     pub fn is_stationary(&self) -> bool {
         self.stationarity.projected_norm().is_finite()
             && self.stationarity.projected_norm() <= self.stationarity.bound()

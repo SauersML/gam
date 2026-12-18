@@ -263,7 +263,7 @@ fn record_penalty_energy(solution: &InnerSolution<'_>, lambdas: &[f64]) {
     record_rho_penalty_energy(PenaltyEnergyAudit {
         stable: solution.penalty_quadratic,
         block_sum: penalties
-            .map(|(&lambda, coord)| lambda * coord.shifted_quadratic(&solution.beta, 1.0))
+            .map(|(&lambda, coord)| lambda * coord.quadratic(&solution.beta, 1.0))
             .sum(),
     });
 }
