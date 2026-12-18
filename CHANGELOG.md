@@ -55,12 +55,18 @@
 - **A yes/no fit with a noise formula knows which directions its penalties leave free.** It read them off
   the eigenvalues of the stored penalty, where rounding can make a free direction look penalized. It now takes
   the number known from the construction, as every other fit with a noise formula does.
-- **The criterion of a skewed fit no longer steps where two directions of the posterior swap places.** A
-  yes/no, count or other non-Gaussian fit with few events integrates its most skewed directions exactly.
-  While the smoothing changed, they were followed by the order of their curvatures. On 300 rows with
-  events at both ends, the criterion stepped by 0.58 where two curvatures crossed, and the fit was reported
-  as converged on a slope. The directions are now fixed once and followed continuously. Smoothing and
-  `reml_score` of such fits can change (#2748).
+- **With few events, the smoothing is chosen by a more exact criterion.** Where the posterior of a yes/no or
+  count fit is skewed, its most skewed directions are integrated instead of taken as normal. All other
+  coefficients now follow along each of these directions; so far they stood still. The directions are chosen
+  once per fit, so the criterion no longer steps where two of them swap places. On 300 rows with events at
+  both ends it had stepped by 0.58, and the fit was reported as converged on a slope. Smoothing and
+  `reml_score` of such fits can change (#2748). It holds for yes/no answers with a logit, probit, cloglog or
+  loglog link, and for counts, negative binomial, Gamma and Tweedie with a log link.
+- **Some models no longer correct the smoothing for a skewed posterior.** The new integrals need a likelihood
+  with one peak along every line. These models had the old correction and now use the usual normal
+  approximation: Gamma with an inverse link; inverse Gaussian; yes/no answers with a cauchit, log or identity
+  link; counts with a square-root or identity link; a normal response with a log or inverse link; Student
+  noise with a fixed shape; and every fit with linear constraints on its coefficients.
 - **A bent link no longer refines its starting point at great cost.** The first fit under `linkwiggle()`, and
   the one before a search over length scales, only say where the next search starts. They still corrected their
   criterion for the shape of the posterior, and the result was thrown away. For a yes/no answer with 3,000

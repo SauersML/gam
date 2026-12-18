@@ -68,8 +68,8 @@ impl SearchProblem<'_> {
 
     /// Search ρ from one start, then from the least-penalized face when the
     /// criterion there is below the certified optimum (#1561). A continued
-    /// search starts at `restart`, the certified Laplace optimum, under the #784
-    /// correction admitted there (#1082), and is not probed.
+    /// search starts at `restart`, the certified Laplace optimum, with the directions
+    /// chosen there (#1082), and is not probed.
     pub(super) fn over_rho(
         &self,
         state: &mut RemlState<'_>,
@@ -387,10 +387,10 @@ impl ShapeSearch {
         })
     }
 
-    /// Whether the #784 correction is derived for this likelihood. It is admitted at
-    /// the joint optimum, and the search under it moves `ρ` alone: `θ` stays where the
-    /// uncorrected criterion put it.
-    pub(super) fn takes_block_correction(&self) -> bool {
+    /// Whether the skewness correction (#784) is derived for this likelihood. Its directions are
+    /// chosen at the joint optimum, and the search under it moves `ρ` alone: `θ` stays where
+    /// Laplace's criterion put it.
+    pub(super) fn takes_skewness_correction(&self) -> bool {
         matches!(self, Self::NegativeBinomial(_))
     }
 

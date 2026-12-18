@@ -44,7 +44,6 @@ pub mod psi_terms;
 pub mod roundoff;
 pub mod saved_model;
 pub mod serde_finite;
-pub mod block_quadrature_refusal;
 pub mod row_reduction;
 #[cfg(test)]
 mod hyper_operator_tests;
