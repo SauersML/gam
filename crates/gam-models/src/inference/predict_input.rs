@@ -452,10 +452,7 @@ pub fn build_predict_input_for_model(
                 })?
                 * score_sd;
             let local = build_marginal_slope_local_auxiliary_matrix(model, data, col_map)?;
-            let span = match &model.latent_conditioning_spec {
-                None => None,
-                spec => Some(surface(spec, "latent_conditioning_spec")?.design.to_dense()),
-            };
+            let span = model.latent_conditioning_span(design_input, col_map, training_headers)?;
             let residual = model.residual_repair.as_ref().map(|geometry| {
                 build_residual_repair_feature_matrix(geometry, data, col_map)
             });
@@ -500,9 +497,7 @@ impl FittedModel {
     /// the conditional law absorbs.
     ///
     /// Both marginal-slope hosts read ζ from the same two pieces their predictors
-    /// read: the score column (`ctn::latent_scores`) and the design of the marginal
-    /// surface the score was conditioned on. That surface holds covariates alone, so
-    /// no survival time column is needed.
+    /// read: the score column (`ctn::latent_scores`) and the columns it was conditioned on.
     pub fn latent_conditional_residual(
         &self,
         data: ndarray::ArrayView2<'_, f64>,
@@ -521,26 +516,38 @@ impl FittedModel {
         }
         let z_raw = crate::inference::ctn::latent_scores(self, data, col_map)
             .map_err(|reason| PredictInputError::InvalidInput { reason })?;
-        let (spec, label) = match self.predict_model_class() {
-            PredictModelClass::Survival => (&self.resolved_termspec, "resolved_termspec"),
-            _ => (&self.latent_conditioning_spec, "latent_conditioning_spec"),
-        };
+        let span = self.latent_conditioning_span(data, col_map, self.training_headers.as_ref())?;
+        let span = span.as_ref().map(|span| span.view());
+        self.fitted_latent_score(&z_raw, span, "latent conditional residual").map(Some)
+    }
+
+    /// The columns `a` on which the law of the latent scores was conditioned, at the rows of
+    /// `data`: the design of the marginal surface the fit started from, which holds covariates
+    /// alone. `None` where nothing was conditioned.
+    pub(crate) fn latent_conditioning_span(
+        &self,
+        data: ndarray::ArrayView2<'_, f64>,
+        col_map: &HashMap<String, usize>,
+        training_headers: Option<&Vec<String>>,
+    ) -> Result<Option<Array2<f64>>, PredictInputError> {
+        let spec = &self.latent_conditioning_spec;
+        if spec.is_none() {
+            return Ok(None);
+        }
         let clipped = self.axis_clip_to_training_ranges(data, col_map);
         let rows = clipped.as_ref().map_or(data, |rows| rows.view());
-        let design = surface_design(spec, label, rows, col_map, self.training_headers.as_ref())?;
-        self.fitted_latent_score(&z_raw, &design.design, "latent conditional residual")
-            .map(Some)
+        surface_design(spec, "latent_conditioning_spec", rows, col_map, training_headers)
+            .map(|design| Some(design.design.to_dense()))
     }
 
     /// Each row's fitted latent score (gam#3016): `z_raw` through the map this saved
     /// marginal-slope model applied to its latent score before any kernel read it, the
     /// saved normalisation and then the conditional location-scale calibration if the
-    /// fit has one, which reads `a` as the whole of `conditioning`. A host that replays
-    /// the fitted model on rows of its own, as the saved-model ALO does, reads the score here instead of composing the maps itself.
-    pub fn fitted_latent_score(
+    /// fit has one, which reads the rows of [`Self::latent_conditioning_span`].
+    pub(crate) fn fitted_latent_score(
         &self,
         z_raw: &Array1<f64>,
-        conditioning: &DesignMatrix,
+        span: Option<ndarray::ArrayView2<'_, f64>>,
         context: &str,
     ) -> Result<Array1<f64>, PredictInputError> {
         let normalization = self.latent_z_normalization.as_ref().ok_or_else(|| {
@@ -549,9 +556,8 @@ impl FittedModel {
             }
         })?;
         let conditional = self.latent_z_conditional_calibration.as_ref();
-        let span = conditional.map(|_| conditioning.to_dense());
-        let map = FittedLatentScoreMap { normalization, conditional };
-        map.apply(z_raw, span.as_ref().map(|span| span.view()), context)
+        FittedLatentScoreMap { normalization, conditional }
+            .apply(z_raw, span, context)
             .map_err(|error| PredictInputError::InvalidInput { reason: error.to_string() })
     }
 }
