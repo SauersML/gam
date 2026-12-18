@@ -1,43 +1,37 @@
 //! Gauss-Hermite–Lagrange representation of one subject's latent chain.
 //!
-//! The latent state at every node is a set of unit-variance atoms, independent
-//! before any event is seen. Every density or likelihood-weighted function on the
-//! state is carried as its values on an adaptive product Gauss-Hermite grid whose
-//! centre and axes follow the predicted mean and covariance. The two operators
-//! the chain needs — predict forward across a gap and condition backward
-//! across a gap — are Gaussian convolutions. The product of the transition
-//! kernel and a Gaussian is again a Gaussian, so each convolution is an
-//! expectation under a Gaussian of an interpolated residual, evaluated by
-//! Gauss-Hermite quadrature at inner points; this holds for gaps of any size,
-//! including gaps far shorter than the grid spacing where direct kernel
-//! quadrature fails.
+//! The latent state at every node is a set of unit-variance atoms, independent before any
+//! event is seen. Every density or likelihood-weighted function on the state is carried as
+//! its values on an adaptive product Gauss-Hermite grid whose centre and axes follow the
+//! predicted mean and covariance. The two operators the chain needs, predicting forward and
+//! conditioning backward across a gap, are Gaussian convolutions. The product of the
+//! transition kernel and a Gaussian is again a Gaussian, so each convolution is an
+//! expectation under a Gaussian of an interpolated residual, evaluated by Gauss-Hermite
+//! quadrature at inner points. This holds for gaps of any size, also for gaps far shorter
+//! than the grid spacing, where direct kernel quadrature fails.
 //!
-//! Both operators interpolate a logarithm. Forward ([`ForwardKernel`]), the
-//! operand is a density, carried by its logarithm: `ln(density / envelope)`
-//! is interpolated by the tensor Lagrange polynomial on the nodes (which gives
-//! way, over one node gap past the hull, to the quadratic through the end nodes),
-//! held to the bounds below, and exponentiated at the inner points, so every predicted density is
-//! a sum of positive terms and exact for any Gaussian density. Backward, the
-//! operand is the logarithm of a smoother residual, bounded and smooth, carried
-//! by the not-a-knot cubic spline through the nodes, continued linearly beyond
-//! the hull with the end slope. No density is ever a signed interpolant, so
-//! neither pass can lose positivity at any order.
+//! Both operators interpolate a logarithm, so no density is ever a signed interpolant and
+//! neither pass can lose positivity at any order. Forward ([`ForwardKernel`]), it is
+//! `ln(density / envelope)`, by the tensor Lagrange polynomial on the nodes (which gives way,
+//! over one node gap past the hull, to the quadratic through the end nodes), held to the
+//! bounds below and exponentiated at the inner points: a sum of positive terms, exact for any
+//! Gaussian density no wider than the stationary law. Backward, it is the logarithm of a
+//! smoother residual, bounded and smooth, by the not-a-knot cubic spline through the nodes,
+//! continued linearly beyond the hull with the end slope.
 //!
-//! On Hermite nodes the interpolating polynomial's error grows like `e^{x²/2}`
-//! towards the hull edge. A density falls like `e^{−x²}`, so an error of that
-//! size in a carried function is harmless, but in the logarithm of a density
-//! it is exponentiated, and a tail that comes back too heavy makes the filter
-//! diverge (gam#4594). The density has a shape that rules this out. Every
-//! chain starts at the stationary law `γ` of the atoms and every node factor
+//! On Hermite nodes the interpolating polynomial's error grows like `e^{x²/2}` towards the
+//! hull edge. A density falls like `e^{−x²}`, so an error of that size in a carried function
+//! is harmless, but in the logarithm of a density it is exponentiated, and a tail that comes
+//! back too heavy makes the filter diverge (gam#4594). The shape of the density rules this
+//! out. Every chain starts at the stationary law `γ` of the atoms and every node factor
 //! `y η − Δ e^η` is concave in the state. The Ornstein-Uhlenbeck transition maps
-//! `h = density / γ` to `∫ h(φz + √q u) γ(u) du`, which keeps a log-concave `h`
-//! log-concave (Prékopa). So `ln h` is concave, which bounds it between its
-//! nodal values from both sides ([`ConcaveBounds`]). The interpolant is spectral
-//! where the grid resolves the density, and the bounds hold it where it does not.
+//! `h = density / γ` to `∫ h(φz + √q u) γ(u) du`, which keeps a log-concave `h` log-concave
+//! (Prékopa). So `ln h` is concave, which bounds it between its nodal values from both sides
+//! ([`ConcaveBounds`]). The interpolant is spectral where the grid resolves the density, and
+//! the bounds hold it where it does not.
 //!
-//! Everything is generic over a [`JetField`] scalar so the same code yields
-//! the value, one directional derivative, or a mixed second directional
-//! derivative of every quantity downstream.
+//! Everything is generic over a [`JetField`] scalar, so the same code yields the value and
+//! the directional derivatives of every quantity downstream.
 
 use super::cohort::EventHistoryError;
 use super::scalar::{Jet, add_real, div, exp, ln, recip, sqrt, square};
@@ -121,10 +115,9 @@ impl GaussHermite {
                 ),
             });
         }
-        // Cardinal not-a-knot cubic splines: one tridiagonal solve per node.
-        // The third derivative is continuous at the second and second-to-last
-        // nodes, which keeps fourth-order accuracy up to the boundary (a
-        // natural spline's zero end curvature is only second-order there).
+        // Cardinal not-a-knot cubic splines: one tridiagonal solve per node. The third
+        // derivative is continuous at the second and second-to-last nodes, which keeps
+        // fourth-order accuracy up to the boundary (a natural spline is second-order there).
         let mut spline_second = vec![0.0; order * order];
         if order >= 4 {
             let h: Vec<f64> = nodes.windows(2).map(|w| w[1] - w[0]).collect();
@@ -134,7 +127,8 @@ impl GaussHermite {
                 // Unknowns M_1 ..= M_{order-2}; M_0 and M_last are eliminated
                 // through the not-a-knot conditions
                 //   M_0 = M_1 (1 + h_0/h_1) − M_2 h_0/h_1,
-                //   M_last = M_{last-1} (1 + h_{last-1}/h_{last-2}) − M_{last-2} h_{last-1}/h_{last-2}.
+                //   M_last = M_{last-1} (1 + h_{last-1}/h_{last-2})
+                //            − M_{last-2} h_{last-1}/h_{last-2}.
                 let interior = order - 2;
                 let mut lower = vec![0.0; interior];
                 let mut diagonal = vec![0.0; interior];
@@ -188,11 +182,10 @@ impl GaussHermite {
     /// The rounding noise `operators` forward kernels over `axes` interpolated
     /// axes leave in the square root of a density, relative to its peak.
     ///
-    /// Each kernel rounds its nodal values by a relative `ε` and interpolates
-    /// them. Its inner weights are a convex combination, which amplifies
-    /// nothing, and the filter renormalises after every kernel, so the
-    /// contributions add along the chain. The noise in the logarithm of a density
-    /// that stands at `f` of its peak is this over `√f`.
+    /// Each kernel rounds its nodal values by a relative `ε` and interpolates them. Its inner
+    /// weights are a convex combination, which amplifies nothing, and the filter renormalises
+    /// after every kernel, so the contributions add along the chain. The noise in the logarithm
+    /// of a density at `f` of its peak is this over `√f`.
     pub(crate) fn rounding_noise(&self, axes: usize, operators: usize) -> f64 {
         (0..axes).fold(f64::EPSILON * operators as f64, |noise, _| noise * self.interpolation_norm)
     }
@@ -227,8 +220,8 @@ impl GaussHermite {
     ///
     /// After `m` points the error is `m!/(2m)! · spread^{2m}` times the function's
     /// derivative of order `2m`. The rule is the shortest that leaves no more than
-    /// this one does at unit spread, and no more than a rounding. Three points are
-    /// the fewest that integrate the degree-four innovation moments.
+    /// this one does at unit spread, and no more than a rounding. The degree-four
+    /// innovation moments need at least three points.
     pub(crate) fn normal_rule(&self, spread: f64) -> (&[f64], &[f64]) {
         if spread == 0.0 {
             return (&[0.0], &[1.0]);
@@ -242,22 +235,16 @@ impl GaussHermite {
         (nodes, weights)
     }
 
-    /// Cardinal not-a-knot cubic spline basis: `Σ_j S_j(x) f_j` is the not-a-knot
-    /// cubic spline through `(x_j, f_j)`, continued linearly beyond the hull with
-    /// the spline's end slope. The table is laid out as [`Self::lagrange_basis`]'s.
+    /// Cardinal not-a-knot cubic spline basis: `Σ_j S_j(x) f_j` is the `C²` cubic spline through
+    /// `(x_j, f_j)`, continued linearly beyond the hull with the spline's end slope. The table is
+    /// laid out as [`Self::lagrange_basis`]'s.
     ///
-    /// This serves the interpolation of a smoother residual (`log β`), a
-    /// smooth but non-polynomial function whose degree-`G−1` Lagrange
-    /// interpolant on Hermite nodes overshoots by the Lebesgue constant
-    /// (thousands, at the orders the certificate reaches) and whose
-    /// immediate exponential factors are evaluated exactly elsewhere. A
-    /// cubic spline can overshoot the nodal range too, but only by a
-    /// bounded factor: the operator norm of cubic spline interpolation is a
-    /// small constant independent of the node count (the tests measure it
-    /// below three on these nodes), where the Lagrange operator's grows
-    /// exponentially. It converges like `h⁴` and is a fixed linear map of
-    /// the nodal values, piecewise cubic and `C²`: the pieces agree in value,
-    /// slope and curvature at the nodes.
+    /// It interpolates a smoother residual (`log β`), smooth but not polynomial. The Lagrange
+    /// interpolant of degree `G−1` on Hermite nodes overshoots such a function by the Lebesgue
+    /// constant, which grows exponentially with the node count (thousands, at the orders the
+    /// certificate reaches). The operator norm of cubic spline interpolation is a small constant
+    /// independent of the node count (the tests measure it below three on these nodes). The
+    /// spline converges like `h⁴` and is a fixed linear map of the nodal values.
     pub(crate) fn spline_basis(&self, xs: &[f64], order: usize) -> Vec<f64> {
         let (g, points) = (self.order, xs.len());
         let mut basis = vec![0.0; (order + 1) * g * points];
@@ -272,9 +259,8 @@ impl GaussHermite {
                 put(0, 0, 1.0);
                 continue;
             }
-            // Linear continuation beyond the hull with the spline's end slope:
-            // S'(x_0) = (f_1 − f_0)/h − h (2 M_0 + M_1) / 6, and the mirror image
-            // at the top.
+            // Beyond the hull the end slope is
+            // S'(x_0) = (f_1 − f_0)/h − h (2 M_0 + M_1) / 6, and the mirror image at the top.
             if x <= self.nodes[0] || x >= self.nodes[g - 1] {
                 let (edge, inner, sign) = if x <= self.nodes[0] { (0, 1, 1.0) } else { (g - 1, g - 2, -1.0) };
                 let h = (self.nodes[inner] - self.nodes[edge]).abs();
@@ -318,19 +304,18 @@ impl GaussHermite {
         product_basis(&self.nodes, &self.lagrange_weights, xs, order)
     }
 
-    /// The forward kernel's basis at `x`: the Lagrange basis inside the
-    /// hull `[x_0, x_{G−1}]` and, beyond it, the cardinal basis of the
-    /// quadratic through the three end nodes on that side.
+    /// The forward kernel's basis at `x`: the Lagrange basis inside the hull `[x_0, x_{G−1}]`
+    /// and, beyond it, the cardinal basis of the quadratic through the three end nodes on that
+    /// side.
     ///
-    /// The forward inner points reach up to `√2·x_{G−1}`, past the last node,
-    /// where the degree-`G−1` interpolant is an extrapolation whose overshoot
-    /// grows like the leading coefficient times the distance to the power
-    /// `G−1`. The end quadratic reads three nodal values with bounded
-    /// coefficients, so it is exact for every quadratic (every Gaussian
-    /// `ln r`). Over one node gap past the edge the basis passes from the first piece
-    /// to the second with two continuous derivatives. An inner point crosses the edge
-    /// as the coefficients move, and a basis with a kink there leaves a step in the
-    /// slope of the marginal likelihood that no Newton solve gets below.
+    /// The forward inner points reach up to `√2·x_{G−1}`. Past the last node the degree-`G−1`
+    /// interpolant is an extrapolation whose overshoot grows like the distance to the power
+    /// `G−1`. The end quadratic has bounded coefficients and is exact for a Gaussian density,
+    /// whose `ln r` is quadratic.
+    /// Over one node gap past the edge the basis passes from the first piece to the second with
+    /// two continuous derivatives: an inner point crosses the edge as the coefficients move, and
+    /// a kink there would leave a step in the slope of the marginal likelihood that no Newton
+    /// solve gets below.
     pub(crate) fn forward_basis(&self, xs: &[f64], order: usize) -> Vec<f64> {
         let (g, points) = (self.order, xs.len());
         let mut basis = self.lagrange_basis(xs, order);
@@ -388,12 +373,11 @@ impl GaussHermite {
 /// `L_i(x) = w_i Π_{m≠i} (x − x_m)` with `w_i = weights[i] = 1 / Π_{m≠i} (x_i − x_m)`,
 /// through prefix and suffix products.
 ///
-/// Every coefficient is a sum of products of the factors `x − x_m`, so nothing
-/// cancels catastrophically when `x` lies within roundoff of a node — the
-/// barycentric quotient is stable in value there but its derivatives are
-/// differences of terms of size `1/(x − x_m)²`, and adaptive grids put points
-/// exactly on nodes. The points run innermost: every loop over them is a plain
-/// vector operation.
+/// Every coefficient is a sum of products of the factors `x − x_m`, so nothing cancels
+/// catastrophically when `x` lies within roundoff of a node, where adaptive grids do put
+/// points. The barycentric quotient is stable in value there, but its derivatives are
+/// differences of terms of size `1/(x − x_m)²`. The points run innermost, so that every loop
+/// over them is a plain vector operation.
 fn product_basis(nodes: &[f64], weights: &[f64], xs: &[f64], order: usize) -> Vec<f64> {
     let (terms, points) = (order + 1, xs.len());
     // `p(t) ← (x − x_m + t) p(t)` at every point.
@@ -503,10 +487,8 @@ impl<S: JetField> States<'_, S> {
     }
 }
 
-/// The atoms in the order a grid's axes take them: static atoms first, each group
-/// in its own order. A static atom's state is known across a gap, and with those
-/// axes first the others are conditioned on it by substitution
-/// ([`SourceGivenTarget`]).
+/// The atoms in the order a grid's axes take them: static atoms first, each group in its own
+/// order, because [`SourceGivenTarget`] conditions the others on them by substitution.
 pub(crate) fn axis_order<S: JetField>(rates: &[S]) -> Vec<usize> {
     let mut atoms: Vec<usize> = (0..rates.len()).collect();
     atoms.sort_by_key(|&k| rates[k].value() != 0.0);
@@ -588,14 +570,12 @@ pub(crate) fn precision_factor<S: JetField>(precision: &[S], width: usize) -> Ve
 /// `N(μ, F Fᵀ)`: `z = μ + √2 F x` over the product of the rule's nodes, axis 0
 /// fastest.
 ///
-/// The axes follow the joint covariance because the atoms' own axes can miss the
-/// density altogether. Marks see the atoms through weighted sums `a · z`, so two
-/// atoms that load on one mark are pinned in one direction and free in the other,
-/// and their joint law is a ridge. On axes of the atoms' marginal spreads the
-/// ridge is narrower than the node spacing: nothing between the nodes holds the
-/// interpolant, its error compounds along the chain, and a likelihood of a few
-/// dozen nats came out wrong by hundreds, worse at order 21 than at order 11
-/// (gam#4594).
+/// The axes follow the joint covariance because the atoms' own axes can miss the density
+/// altogether. Marks see the atoms through weighted sums `a · z`, so two atoms that load on
+/// one mark are pinned in one direction and free in the other, and their joint law is a
+/// ridge. On axes of the atoms' marginal spreads the ridge is narrower than the node spacing:
+/// nothing between the nodes holds the interpolant, and its error compounds along the chain
+/// and can grow with the order (gam#4594).
 #[derive(Clone, Debug)]
 pub(crate) struct Grid<S> {
     /// `μ`, by atom.
@@ -658,7 +638,6 @@ impl<S: JetField> Grid<S> {
         Self::new(gh, centre, product(&self.factor, &law.spread, axes), self.atoms.clone(), &self.weights[0])
     }
 
-    /// This grid moved to `centre`.
     pub fn recentred(&self, gh: &GaussHermite, centre: Vec<S>) -> Self {
         Self::new(gh, centre, self.factor.clone(), self.atoms.clone(), &self.weights[0])
     }
@@ -702,7 +681,6 @@ impl<S: JetField> Grid<S> {
         self.weights.len()
     }
 
-    /// Atom `k`'s coordinate at flat point `flat`.
     #[inline]
     pub fn coordinate(&self, flat: usize, k: usize) -> &S {
         &self.points[k * self.size() + flat]
@@ -743,6 +721,13 @@ impl<S: JetField> AtomTransition<S> {
     }
 }
 
+/// Whether no atom moves across a gap. A density carried unchanged keeps the factors of
+/// every node it was conditioned on; a model without atoms has nothing to keep them for,
+/// so it does not count as standing still.
+pub(crate) fn stands_still<S: JetField>(transitions: &[AtomTransition<S>]) -> bool {
+    !transitions.is_empty() && transitions.iter().all(|t| t.innovation.value() == 0.0)
+}
+
 /// `ln √(2π)`.
 pub(crate) const LOG_SQRT_TWO_PI: f64 = 0.918_938_533_204_672_8;
 
@@ -771,8 +756,8 @@ pub(crate) fn predicted_covariance<S: JetField>(covariance: &[S], transitions: &
         .collect()
 }
 
-/// `√q`, and an exact zero where the atom does not move: the root has no
-/// derivative there, and none is needed.
+/// `√q`, and an exact zero where the atom does not move, since the root has no derivative
+/// there.
 fn innovation_root<S: JetField>(transition: &AtomTransition<S>) -> S {
     let q = &transition.innovation;
     if q.value() == 0.0 { q.constant_like(0.0) } else { sqrt(q) }
@@ -782,11 +767,10 @@ fn innovation_root<S: JetField>(transition: &AtomTransition<S>) -> S {
 /// whitened coordinates `y` of the earlier state's Gaussian law `z = μ + F y`,
 /// `y ~ N(0, I)`: `y | z' ~ N(gain (z' − Φμ), M Mᵀ)`.
 ///
-/// With `A = Q^{−1/2} Φ F` the precision of `y` given `z'` is `I + AᵀA`, whose
-/// inverse is factored without cancellation however short the gap. An atom that
-/// does not move (`q = 0`) gives its own state away. Its axes come first
-/// ([`axis_order`]), so those coordinates follow by substitution, have no
-/// spread, and the moving atoms are conditioned on what is left.
+/// With `A = Q^{−1/2} Φ F` the precision of `y` given `z'` is `I + AᵀA`, whose inverse is
+/// factored without cancellation however short the gap. An atom that does not move (`q = 0`)
+/// gives its own state away. Its axes come first ([`axis_order`]), so those coordinates
+/// follow by substitution without spread, and the moving atoms are conditioned on the rest.
 pub(crate) struct SourceGivenTarget<S> {
     /// Axes by atoms.
     pub gain: Vec<S>,
@@ -849,9 +833,8 @@ impl<S: JetField> SourceGivenTarget<S> {
 /// `centre + M x` in the grid's standardised coordinates for each of some centres, `x`
 /// over the product of one rule per axis. The centre runs fastest, then axis 0.
 ///
-/// `M` is lower triangular, so axis `c`'s coordinate depends on `x_0 … x_c`
-/// alone. The axes are contracted in that order, which costs `O(G^{K+1})` a
-/// reading and never forms the `G^K × G^K` map.
+/// `M` is lower triangular, so axis `c`'s coordinate depends on `x_0 … x_c` alone. The axes
+/// are contracted in that order, at `O(G^{K+1})` a reading, without the `G^K × G^K` map.
 pub(crate) struct InnerPoints<S> {
     order: usize,
     centres: usize,
@@ -887,10 +870,10 @@ impl<S: Jet> InnerPoints<S> {
     /// `values` at the points. With `curvature`, `values` is the log ratio of a
     /// log-concave density and every reading is held to [`ConcaveBounds`].
     ///
-    /// A point is its value plus a nilpotent offset `δ`, so a reading is the finite
-    /// sum `Σ_k δ^k Σ_i b_{ki} f_i` with real `b_{ki}`: one product of jets per
-    /// order, where a basis held in jets takes four per node. `δ^k` leaves of its
-    /// factor the channels of order up to `ORDER − k`, and only those are summed.
+    /// A point is its value plus a nilpotent offset `δ`, so a reading is the finite sum
+    /// `Σ_k δ^k Σ_i b_{ki} f_i` with real `b_{ki}`: one product of jets per order, where a
+    /// basis held in jets takes four per node. `δ^k` leaves only the channels of order up to
+    /// `ORDER − k` of its factor, and only those are summed.
     fn read(&self, nodes: &[f64], values: &[S], curvature: Option<&[S]>) -> Vec<S> {
         let zero = values[0].constant_like(0.0);
         let mut current = values.to_vec();
@@ -999,35 +982,23 @@ fn inner_rules<'a, S: JetField>(gh: &'a GaussHermite, factor: &[S], axes: usize)
 ///
 /// an expectation under the Gaussian of [`SourceGivenTarget`].
 ///
-/// The source density arrives split ([`SplitDensity`]) as `ln α = s + f`,
-/// with `f` the node log-likelihood factors conditioned on since the last
-/// gap. `f` is not polynomial in `z`: past an event with a large loading its
-/// compensator `−Δ e^{a z}` is a wall that falls by orders of magnitude
-/// across the hull, and the polynomial through the nodes oscillates between
-/// them by as much (on a unit grid at order 21 with `a = 2`, `Δ e^{b} = 0.3`,
-/// one event and `φ = e^{−0.4}`, interpolating `ln α` whole puts the largest
-/// `ln p̂` at `+164`, where no predicted density can exceed
-/// `sup α / φ = e^{0.18}`). `f` is an explicit formula, so it is evaluated
-/// exactly at every inner point; only `ln r = s − ln e` is interpolated.
+/// The source density arrives split ([`SplitDensity`]) as `ln α = s + f`, with `f` the node
+/// log-likelihood factors conditioned on since the last gap. `f` is not polynomial in `z`:
+/// past an event with a large loading its compensator `−Δ e^{a z}` is a wall that falls by
+/// orders of magnitude across the hull. The polynomial through the nodes oscillates between
+/// them by as much, and would lift `p̂` far above `sup α / φ`, which no predicted density
+/// can exceed. So `f` is evaluated exactly at every inner point, and only
+/// `ln r = s − ln e` is interpolated, by the tensor product of
+/// [`GaussHermite::forward_basis`] within the bounds of [`ConcaveBounds`].
 ///
-/// The ratio enters through its logarithm: `ln r` is carried on the nodes of
-/// `from` by the tensor product of [`GaussHermite::forward_basis`], `f` is
-/// added at the inner points, and the sum is exponentiated there. Every inner
-/// weight is then positive, the predicted density is a log-sum-exp of them, and
-/// the representation cannot lose positivity at any order. Inside the hull the
-/// basis is the Lagrange interpolant, exact whenever `ln r` is a polynomial of
-/// degree below the order. The inner points reach past the last node, and there
-/// each axis continues by the quadratic through its three end nodes instead of
-/// extrapolating the degree-`G−1` polynomial. Everywhere the interpolant is held
-/// to the bounds the log-concavity of the density puts on it
-/// ([`ConcaveBounds`]). The prediction is exact for every Gaussian `α` no wider
-/// than the stationary law (`ln r` is then quadratic), whatever its centre and
-/// covariance relative to the grid.
+/// The predicted density is a log-sum-exp over the inner points. It is exact for every
+/// Gaussian `α` no wider than the stationary law (`ln r` is then quadratic), whatever its
+/// centre and covariance relative to the grid.
 ///
-/// Normalising the inner weights of target point `z'_j` gives `ŵ_{jl}`, the
-/// quadrature rule of the law of `z` given `z'_j` and the data so far
-/// ([`KernelRows`]). Nothing of size `|to| × |from|` is formed on a large grid: the
-/// targets' rows are built, used and dropped a [`batch`] at a time.
+/// Normalising the inner weights of target point `z'_j` gives `ŵ_{jl}`, the quadrature rule
+/// of the law of `z` given `z'_j` and the data so far ([`KernelRows`]). The targets' rows are
+/// built, used and dropped a [`batch`] at a time, so nothing of size `|to| × |from|` is
+/// formed on a large grid.
 pub(crate) struct ForwardKernel<'a, S> {
     gh: &'a GaussHermite,
     /// `ln r` on the points of `from`.
@@ -1083,18 +1054,18 @@ impl<S: Jet> KernelRows<S> {
 /// The bounds a log-concave density puts on its interpolated log ratio, at one
 /// inner point and for every line of one axis.
 ///
-/// `ln h = ln(α/γ)` is concave (see the module docs). Along one axis, at `x`
-/// between the nodes `x_i` and `x_{i+1}`, it lies on or above their chord and on
-/// or below the lines through the two node pairs beside them; beyond an end node
-/// it lies on or below the line through the end pair. Over the node gap past the end,
-/// where the extrapolated polynomial still has a share
-/// ([`GaussHermite::forward_basis`]), it is also kept from falling further under that
-/// line than the next pair's line is above it, twice what a quadratic does. A line of
-/// readings that falls without bound leaves the next axis nodal values that are not
-/// concave, and an end pair among them may point upwards as steeply. The kernel interpolates
-/// `ln r = ln h + ln(γ/e)`, and along axis `c` `ln(γ/e)` is a quadratic with
-/// coefficient `κ = 1 − Σ_k F_{kc}²` in the standardised coordinate, so in terms
-/// of `ln r` the line through a pair becomes the parabola
+/// `ln h = ln(α/γ)` is concave (see the module docs). Along one axis, at `x` between the
+/// nodes `x_i` and `x_{i+1}`, it lies on or above their chord and on or below the lines
+/// through the two node pairs beside them. Beyond an end node it lies on or below the line
+/// through the end pair. Over the node gap past the end, where the extrapolated polynomial
+/// still has a share ([`GaussHermite::forward_basis`]), it is also kept from falling further
+/// under that line than the next pair's line is above it, twice what a quadratic does:
+/// readings that fall without bound leave the next axis nodal values that are not concave,
+/// and an end pair among them may point upwards as steeply.
+///
+/// The kernel interpolates `ln r = ln h + ln(γ/e)`, and along axis `c` `ln(γ/e)` is a
+/// quadratic with coefficient `κ = 1 − Σ_k F_{kc}²` in the standardised coordinate. In terms
+/// of `ln r` the line through a pair is therefore the parabola
 /// `line(x) + κ (x − x_i)(x − x_{i+1})`. A concave function restricted to a line is
 /// concave, so the bounds hold at every stage of an axis-by-axis interpolation.
 struct ConcaveBounds<'a, S> {
@@ -1166,19 +1137,16 @@ impl<'a, S: JetField> ConcaveBounds<'a, S> {
         f(pair).add(&rise.mul(&left)).add(&self.curvature.mul(&left).mul(&right))
     }
 
-    /// The interpolant's `reading` of the nodal values `f`, held to its bounds: itself
-    /// up to `√ε` past a bound, and from there on bent towards the bound
-    /// ([`hold_below`]) by a tenth of the room between the bounds at most. The reading
-    /// keeps two continuous derivatives as a point meets a bound; cut off at the bound,
-    /// it would leave a step in the slope of the marginal likelihood, as at the hull's
-    /// edge ([`GaussHermite::forward_basis`]).
+    /// The interpolant's `reading` of the nodal values `f`, held to its bounds: itself up to
+    /// `√ε` past a bound, and from there on bent towards the bound ([`hold_below`]) by a tenth
+    /// of the room between the bounds at most. The reading keeps two continuous derivatives as
+    /// a point meets a bound, for the reason given at [`GaussHermite::forward_basis`].
     ///
-    /// The margin keeps the derivative channels of a resolved value. A function
-    /// that is linear along the axis meets its bounds with equality, and there
-    /// rounding alone would trade the interpolant's curvature for a line's. An
-    /// atom of zero loading is such a function, and its curvature in the loading
-    /// is what the rank decision reads. The margin is fixed because the rounding
-    /// grows like `e^{x²/2}` towards the hull edge, where the bounds are needed.
+    /// The margin keeps the derivative channels of a resolved value. A function that is linear
+    /// along the axis, such as an atom of zero loading, meets its bounds with equality, and
+    /// there rounding alone would trade the interpolant's curvature for a line's; the rank
+    /// decision reads that atom's curvature in the loading. The margin is fixed because the
+    /// rounding grows like `e^{x²/2}` towards the hull edge, where the bounds are needed.
     fn hold<'f>(&self, f: impl Fn(usize) -> &'f S, reading: S) -> S
     where
         S: 'f,
@@ -1277,17 +1245,14 @@ pub(crate) struct LogFactor<S> {
 }
 
 impl<S: JetField> LogFactor<S> {
-    /// The factor that is identically zero.
     pub fn zero(like: &S) -> Self {
         Self { marks: Vec::new(), constant: like.constant_like(0.0) }
     }
 
-    /// This factor plus the constant `c`.
     pub fn shifted(&self, c: &S) -> Self {
         Self { marks: self.marks.clone(), constant: self.constant.add(c) }
     }
 
-    /// The sum of this factor and `other`.
     pub fn joined(&self, other: &Self) -> Self {
         let mut marks = self.marks.clone();
         marks.extend(other.marks.iter().cloned());
@@ -1313,10 +1278,10 @@ impl<S: JetField> LogFactor<S> {
     }
 }
 
-/// A [`LogFactor`] on one set of points around a centre still to be given. Every
-/// target of a kernel sees the same inner points around its own centre, so a
-/// mark's log rate there is a number of the target plus a number of the point, and
-/// its compensator one exponential per target times one per point.
+/// A [`LogFactor`] on one set of points around a centre still to be given. Every target of a
+/// kernel sees the same inner points around its own centre, so a mark's log rate is a number
+/// of the target plus one of the point, and its compensator one exponential per target times
+/// one per point.
 pub(crate) struct FactorAround<S> {
     marks: Vec<MarkAround<S>>,
     constant: S,
@@ -1381,10 +1346,9 @@ impl<S: JetField> FactorAround<S> {
 /// `−½ (residual_r − a_r · z)²` and a constant to the log-likelihood, with
 /// `residual = (y − c)/σ`.
 ///
-/// Together they are Gaussian in `z`. Every Gaussian law they meet is therefore
-/// updated exactly ([`GivenReadings`]) before anything is integrated by a rule: a
-/// precise reading leaves a law far narrower than the prediction, which no rule
-/// spread like the prediction resolves.
+/// Together they are Gaussian in `z`, so every Gaussian law they meet is updated exactly
+/// ([`GivenReadings`]) before a rule integrates anything: a precise reading leaves a law far
+/// narrower than the prediction, which no rule spread like the prediction resolves.
 #[derive(Clone, Debug)]
 pub(crate) struct Readings<S> {
     pub residuals: Vec<S>,
@@ -1413,10 +1377,9 @@ impl<S: JetField> Readings<S> {
     }
 }
 
-/// The law `N(m, F Fᵀ)` of a state given [`Readings`] of it, for any mean `m`. In
-/// the whitened coordinates `y` of `z = m + F y` it is `N(shift, M Mᵀ)` with
-/// `M Mᵀ = (I + BᵀB)⁻¹` and `B = A F`, which has no difference that a precise
-/// reading could cancel.
+/// The law `N(m, F Fᵀ)` of a state given [`Readings`] of it, for any mean `m`. In the
+/// whitened coordinates `y` of `z = m + F y` it is `N(shift, M Mᵀ)` with
+/// `M Mᵀ = (I + BᵀB)⁻¹` and `B = A F`, where a precise reading cancels nothing.
 struct GivenReadings<'a, S> {
     readings: &'a Readings<S>,
     /// `B`, readings by axes.
@@ -1466,11 +1429,9 @@ impl<'a, S: JetField> GivenReadings<'a, S> {
     }
 }
 
-/// A filtered log density split as `ln α(z) = s(z) + f(z)`: a smooth part
-/// `s` carried by its values on the density's grid, and the node
-/// log-likelihood factors `f` conditioned on since the last gap, kept as the
-/// explicit function they are. The forward kernel interpolates only `s`;
-/// `f` is evaluated exactly wherever the kernel needs it.
+/// A filtered log density split as `ln α(z) = s(z) + f(z)`: a smooth part `s` carried by its
+/// values on the density's grid, and the node log-likelihood factors `f` conditioned on since
+/// the last gap, kept as explicit functions. The forward kernel interpolates only `s`.
 #[derive(Clone, Debug)]
 pub(crate) struct SplitDensity<S> {
     /// `s` at the points of the density's grid.
@@ -1505,11 +1466,10 @@ impl<'a, S: Jet> ForwardKernel<'a, S> {
             .collect();
         let SourceGivenTarget { gain, factor: given } = SourceGivenTarget::new(&from.factor, &from.atoms, transitions);
         let state_factor = product(&from.factor, &given, axes);
-        // The standardised innovation is `u = √q (T⁻¹ d)` on average, with
-        // `d = z' − Φμ`, and falls by `φ/√q` for every unit the source state
-        // rises. Forming `z' − φz` as a difference would cancel to roundoff at
-        // small `q` (a short gap or a slow atom), and dividing by `√q` would
-        // amplify that roundoff without bound.
+        // The standardised innovation is `u = √q (T⁻¹ d)` on average, with `d = z' − Φμ`,
+        // and falls by `φ/√q` for every unit the source state rises. The difference
+        // `z' − φz` would cancel to roundoff at small `q` (a short gap or a slow atom),
+        // and the division by `√q` would amplify that without bound.
         let roots: Vec<S> = transitions.iter().map(innovation_root).collect();
         let innovation_slopes = (0..axes * axes)
             .map(|at| {
@@ -1627,8 +1587,8 @@ impl<'a, S: Jet> ForwardKernel<'a, S> {
 /// The transition across one gap seen from its start: the inner points
 /// `ζ = φz + √(2q) x` of a state `z`, read on the grid `to` at the gap's end.
 ///
-/// The function read there is the logarithm of a smoother residual, carried by
-/// the not-a-knot cubic spline through the nodes of `to`, linear beyond its hull.
+/// The function read there is the logarithm of a smoother residual, interpolated by
+/// [`GaussHermite::spline_basis`].
 ///
 /// Where the state is read at the gap's end, the inner points are those of its law
 /// given the readings too, and every term carries their predictive density.
@@ -1785,15 +1745,9 @@ impl<'a, S: Jet> BackwardKernel<'a, S> {
 
 /// `ln Σ exp(terms)`, stabilised by the largest value.
 ///
-/// A sum of no mass is `-inf`, and it is returned as one. Stabilising by the
-/// largest value divides through by `exp(shift)`, which is the identity only
-/// while `shift` is finite: when every term is `-inf` the shift is `-inf` too,
-/// `t - shift` is `inf - inf`, and the stabilised sum is NaN. That NaN then
-/// travels — a filter's log normaliser, a predicted log density, a smoothed
-/// marginal's mass — and every consumer downstream reports it instead of the
-/// condition that produced it, which is a node whose whole grid holds no mass.
-/// Returning the value the sum has removes the NaN and leaves that condition
-/// to be reported by whoever cares that it is not finite.
+/// A sum of no mass is returned as the `-inf` it is. The stabilised form would give NaN
+/// there (`-inf` minus a shift of `-inf`), and every consumer downstream would report the NaN
+/// instead of its cause, a node whose whole grid holds no mass.
 pub(crate) fn log_sum_exp<S: JetField>(terms: &[S]) -> S {
     log_sum_exp_of(terms, 1)
 }
@@ -1809,11 +1763,10 @@ fn log_sum_exp_of<S: JetField>(terms: &[S], step: usize) -> S {
         .iter()
         .step_by(step)
         .map(|t| t.value())
-        .fold(f64::NEG_INFINITY, f64::max);
+        // `f64::max` would skip a NaN, and a broken number would read as no mass.
+        .fold(f64::NEG_INFINITY, |top, value| if value > top || value.is_nan() { value } else { top });
     if !shift.is_finite() {
-        // Every term is `-inf` (no mass), or one is `+inf` or NaN and the sum
-        // is that. Either way the stabilised form cannot be formed and the
-        // answer is the shift itself.
+        // There is no mass, or a term is `+inf` or NaN: the answer is the shift itself.
         return terms[0].constant_like(shift);
     }
     let sum = terms
@@ -1865,5 +1818,15 @@ mod tests {
             (both - exact).abs() <= 2.0 * accumulation_growth(4) * (1.0 + exact.abs()),
             "ln(e^{a} + e^{b}) reads {both}, against {exact}"
         );
+    }
+
+    #[test]
+    fn a_nan_among_the_terms_of_a_log_sum_exp_is_not_read_as_no_mass() {
+        for other in [f64::NAN, f64::NEG_INFINITY, -3.25, f64::INFINITY] {
+            for terms in [[f64::NAN, other], [other, f64::NAN]] {
+                let sum = log_sum_exp(&terms);
+                assert!(sum.is_nan(), "the sum of {terms:?} reads {sum}");
+            }
+        }
     }
 }
