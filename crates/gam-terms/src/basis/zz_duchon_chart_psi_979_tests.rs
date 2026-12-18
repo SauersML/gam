@@ -354,7 +354,7 @@ fn operator_penalty_gaps(
                     ops_no_v.d0.ncols(),
                     kc,
                     ops_no_v.polynomial_block_cols,
-                    ops_no_v.kernel_nullspace_transform.as_ref().map(|t| t.dim()),
+                    ops_no_v.kernel_nullspace_transform.dim(),
                     frobenius(&(&kernel_builder - &kernel_rebuilt)) / frobenius(&kernel_builder).max(1e-300),
                     frobenius(&kernel_builder),
                     frobenius(&kernel_rebuilt),

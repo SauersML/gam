@@ -28,7 +28,7 @@ use ndarray::parallel::prelude::*;
 
 use ndarray::{
     Array, Array1, Array2, Array3, ArrayView1, ArrayView2, ArrayViewMut1, ArrayViewMut2, Axis,
-    ShapeBuilder, s,
+    s,
 };
 
 use rayon::prelude::*;

@@ -2155,17 +2155,12 @@ fn partition_owner_keeps_todays_ranks_where_they_are_correct_and_resolves_the_re
         [row / side, row % side][axis] as f64 / (side - 1) as f64
     });
     for (length_scale, gram_resolves_all) in [(0.25, true), (5.0, false)] {
-        let ops = crate::basis::build_matern_collocation_operator_matrices(
-            centers.view(),
-            None,
-            length_scale,
-            crate::basis::MaternNu::FiveHalves,
-            false,
-            None,
-            None,
-        )
-        .expect("collocation operators");
-        let partition = factor_rank_partition(&ops.d0, 0.0).expect("mass factor partition");
+        let nu = crate::basis::MaternNu::FiveHalves;
+        let mass =
+            crate::basis::MaternOperators::new(centers.view(), length_scale, nu, false, None, None)
+                .and_then(|operators| operators.value(0))
+                .expect("the mass operator");
+        let partition = factor_rank_partition(&mass, 0.0).expect("mass factor partition");
         assert_eq!(
             partition.rank, dim,
             "ℓ={length_scale}: the collocation factor resolves every mass mode"
