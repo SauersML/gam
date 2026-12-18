@@ -1978,19 +1978,13 @@ fn add_symmetric_weighted_cross(
     c: &Array1<f64>,
     b: &Array2<f64>,
 ) {
-    let cols = a.ncols();
-    for i in 0..a.nrows() {
-        let ci = c[i];
-        if ci == 0.0 {
+    for (r, column) in a.columns().into_iter().enumerate() {
+        if column.iter().all(|&value| value == 0.0) {
             continue;
         }
-        for r in 0..cols {
-            let ar = a[[i, r]];
-            let br = b[[i, r]];
-            for s in 0..cols {
-                target[[r, s]] += ci * (ar * b[[i, s]] + br * a[[i, s]]);
-            }
-        }
+        let row = b.t().dot(&(&column * c));
+        target.row_mut(r).scaled_add(1.0, &row);
+        target.column_mut(r).scaled_add(1.0, &row);
     }
 }
 
@@ -2101,20 +2095,7 @@ impl CustomFamily for BoundedLinearFamily {
         }
 
         let mut dhessian = xt_diag_x_dense(x_eff.view(), d_neghess_eta.view())?;
-        let mut wxdx = Array2::<f64>::zeros((x_eff.ncols(), x_eff.ncols()));
-        for i in 0..x_eff.nrows() {
-            let wi = obs.neghessian_eta[i];
-            if wi == 0.0 {
-                continue;
-            }
-            for a in 0..x_eff.ncols() {
-                let xa = x_eff[[i, a]];
-                for b in 0..x_eff.ncols() {
-                    wxdx[[a, b]] += wi * (dx_eff[[i, a]] * x_eff[[i, b]] + xa * dx_eff[[i, b]]);
-                }
-            }
-        }
-        dhessian += &wxdx;
+        add_symmetric_weighted_cross(&mut dhessian, &dx_eff, &obs.neghessian_eta, &x_eff);
 
         let d_score = -&obs.neghessian_eta * &deta;
         for term in &self.bounded_terms {
