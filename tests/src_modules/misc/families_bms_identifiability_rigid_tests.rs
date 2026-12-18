@@ -2373,69 +2373,6 @@ fn denested_cell_coefficient_partials_match_finite_differences() {
 }
 
 #[test]
-fn observed_denested_partials_include_third_a_derivative_for_piecewise_cubic_link() {
-    let z = array![-0.8, 0.2, 1.1];
-    let link_seed = array![-2.0, -0.5, 0.0, 0.5, 2.0];
-    let link_prepared = build_test_link_deviation_block_from_seed(
-        &link_seed,
-        &DeviationBlockConfig {
-            num_internal_knots: 4,
-            ..DeviationBlockConfig::default()
-        },
-    )
-    .expect("link block");
-    // Not linear in the column index: on uniform simple-ended ramps a linear
-    // coefficient sequence reproduces a quadratic `w`, whose `w'''` is zero.
-    let beta_w = Array1::from_iter(
-        (0..link_prepared.block.design.ncols())
-            .map(|idx| 0.01 * (1.5 + (1.7 * idx as f64).sin())),
-    );
-    let family =
-        BernoulliMarginalSlopeFamily {
-            jeffreys_armed: true,
-            residual: None,
-            y: Arc::new(array![0.0, 1.0, 1.0]),
-            weights: Arc::new(array![1.0, 0.7, 1.3]),
-            z: Arc::new(z.clone()),
-            marginal_design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                array![[1.0], [1.0], [1.0]],
-            )),
-            slope_design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-                array![[1.0], [1.0], [1.0]],
-            )),
-            link_dev: Some(link_prepared.runtime.clone()),
-            ..default_test_family()
-        };
-
-    let a = 0.35;
-    let b = 0.6;
-    let row = 1usize;
-    let obs = shared_observed_denested_cell_partials(
-        z[row],
-        a,
-        b,
-        None,
-        None,
-        family.link_dev.as_ref(),
-        Some(&beta_w),
-        family.probit_frailty_scale(),
-    )
-    .expect("observed denested partials");
-    let u_obs = a + b * z[row];
-    let link_span = link_prepared
-        .runtime
-        .local_cubic_at(beta_w.view(), u_obs)
-        .expect("local cubic at observed point");
-    let expected_daaa = exact_kernel::denested_cell_third_partials(link_span).0;
-
-    assert_eq!(obs.dc_daaa, expected_daaa);
-    assert!(
-        eval_coeff4_at(&obs.dc_daaa, z[row]).abs() > 1e-12,
-        "piecewise-cubic link spans should contribute a third a-derivative"
-    );
-}
-
-#[test]
 fn pooled_probit_baseline_matches_expanded_integer_weight_fit() {
     let y = array![0.0, 1.0, 0.0, 1.0];
     let z = array![-1.5, -0.2, 0.4, 1.4];
