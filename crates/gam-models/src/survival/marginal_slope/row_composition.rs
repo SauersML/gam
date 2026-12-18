@@ -27,6 +27,7 @@
 use super::*;
 use crate::custom_family::{CustomFamilyBlockPsiDerivative, PsiDesignMap};
 use crate::survival::construction::SurvivalMarginalSlopeOffsetGeometry;
+use super::timepoint_exact::flex_row::trace::{LANES, Pairs, TraceFrame, TracedMarginal};
 
 /// z-block positions of the entry index, the exit index and the raw derivative index; the
 /// wiggle coefficients follow.
@@ -200,6 +201,51 @@ impl IndexGeometry {
             fill(&mut qd1, ZETA_H1, gamma, self.moved_rate_basis(dirs, 2, l));
         }
         [q0, q1, qd1]
+    }
+
+    /// `q₀`, `q₁` and `q̇₁` along the motion `moved` of ζ, against `weight`.
+    fn traced(&self, weight: &Array2<f64>, moved: &[Pairs]) -> [TracedMarginal; 3] {
+        let gammas = || (0..self.gamma_width).map(|l| (l, ZETA_GAMMA + l));
+        let powers = [ENTRY, EXIT].map(|side| moved[side].powers());
+        // `B⁽ᵏ⁾_l(h)` and `m_k` there.
+        let basis = |side: usize, k: usize, l: usize| {
+            let term = |sum: Pairs, j: usize| {
+                sum + powers[side][j].scale(self.sides[side].basis[k + j][l])
+            };
+            (0..3).fold(Pairs::ZERO, term)
+        };
+        let m = |side: usize, k: usize| {
+            let held = |order: usize| {
+                gammas().fold(Pairs::constant(self.sides[side].m[order]), |sum, (l, gamma)| {
+                    sum + moved[gamma].scale(self.sides[side].basis[order][l])
+                })
+            };
+            (0..3).fold(Pairs::ZERO, |sum, j| sum + held(k + j) * powers[side][j])
+        };
+        let marginal = |side: usize| {
+            let mut gradient = vec![(side, m(side, 1))];
+            let mut trace = m(side, 2).scale(weight[[side, side]]);
+            for (l, gamma) in gammas() {
+                gradient.push((gamma, basis(side, 0, l)));
+                trace = trace + basis(side, 1, l).scale(2.0 * weight[[side, gamma]]);
+            }
+            let value = Pairs::constant(self.sides[side].h) + moved[side] + m(side, 0);
+            TracedMarginal::new(weight, value, gradient, trace)
+        };
+        let dr = Pairs::constant(self.dr) + moved[ZETA_DR];
+        let [m1, m2, m3] = [1, 2, 3].map(|k| m(EXIT, k));
+        let mut gradient = vec![(ZETA_H1, m2 * dr), (ZETA_DR, m1)];
+        let mut trace = (m3 * dr).scale(weight[[ZETA_H1, ZETA_H1]])
+            + m2.scale(2.0 * weight[[ZETA_H1, ZETA_DR]]);
+        for (l, gamma) in gammas() {
+            let (first, second) = (basis(EXIT, 1, l), basis(EXIT, 2, l));
+            gradient.push((gamma, first * dr));
+            trace = trace
+                + (second * dr).scale(2.0 * weight[[ZETA_H1, gamma]])
+                + first.scale(2.0 * weight[[ZETA_DR, gamma]]);
+        }
+        let rate = TracedMarginal::new(weight, m1 * dr, gradient, trace);
+        [marginal(ENTRY), marginal(EXIT), rate]
     }
 }
 
@@ -811,7 +857,7 @@ impl RowSum for JointTerms {
     }
 }
 
-impl RowSum for Array2<f64> {
+impl<D: ndarray::Dimension> RowSum for ndarray::Array<f64, D> {
     fn add(&mut self, other: Self) {
         *self += &other;
     }
@@ -1351,6 +1397,69 @@ impl<'f> RowComposition<'f> {
         options: &BlockwiseFitOptions,
     ) -> Result<Option<JointTerms>, String> {
         Ok(self.terms(&[axis], options)?.and_then(|mut terms| terms.pop()))
+    }
+
+    /// `tr(Fᵀ·(D_βH[uᵢ] + D²_βH[d_a, d_b])·F)` for each `i`, with `uᵢ` the `i`-th column of
+    /// `second_modes`, `(a, b) = pairs[i]` and `d_a` the `a`-th column of `directions`. A row reads
+    /// them all against the one matrix `(ÃF)(ÃF)ᵀ`.
+    pub(crate) fn second_correction_traces(
+        &self,
+        factor: &Array2<f64>,
+        second_modes: &Array2<f64>,
+        directions: &Array2<f64>,
+        pairs: &[(usize, usize)],
+        options: &BlockwiseFitOptions,
+    ) -> Result<Array1<f64>, String> {
+        self.sum_rows(options, || Array1::zeros(pairs.len()), |row, weight, _, sums| {
+            let calculus = self.calculus(row, 4)?;
+            let zeta = &calculus.zeta;
+            let image = |columns: &Array2<f64>| {
+                let mut out = Array2::<f64>::zeros((self.layout.width, columns.ncols()));
+                for (image, values) in zeta.images.iter().zip(columns.rows()) {
+                    for &(index, entry) in image.entries() {
+                        out.row_mut(index).scaled_add(entry, &values);
+                    }
+                }
+                out
+            };
+            let loads = image(factor);
+            let against = loads.dot(&loads.t());
+            let (modes, moves) = (image(second_modes), image(directions));
+            match &calculus.program {
+                RowProgram::Flex(flex) => {
+                    for (block, pairs) in pairs.chunks(LANES).enumerate() {
+                        let first = block * LANES;
+                        let mut moved = vec![Pairs::ZERO; self.layout.width];
+                        for (index, moved) in moved.iter_mut().enumerate() {
+                            for (lane, &(a, b)) in pairs.iter().enumerate() {
+                                let mode = modes[[index, first + lane]];
+                                moved.set_lane(lane, [moves[[index, a]], moves[[index, b]], mode]);
+                            }
+                        }
+                        let slope = self.zeta_of(self.primary.g);
+                        let frame = TraceFrame { weight: &against, moved: &moved, slope };
+                        let traces = flex.traces(&frame, &zeta.geometry.traced(&against, &moved));
+                        for (lane, trace) in traces.iter().enumerate().take(pairs.len()) {
+                            sums[first + lane] += weight * trace;
+                        }
+                    }
+                }
+                RowProgram::Rigid { .. } => {
+                    let along = |columns: &Array2<f64>| {
+                        let columns = columns.columns().into_iter();
+                        columns.map(|x| calculus.along(&x.to_owned())).collect::<Result<Vec<_>, _>>()
+                    };
+                    let (modes, moves) = (along(&modes)?, along(&moves)?);
+                    for ((sum, mode), &(a, b)) in sums.iter_mut().zip(&modes).zip(pairs) {
+                        let (x, y) = (&moves[a], &moves[b]);
+                        let pair = calculus.pair(x, y, calculus.fourth(&x.j, &y.j)?)?;
+                        let phi = calculus.order_four(x, y, &pair) + calculus.order_three(mode);
+                        *sum += weight * (&phi * &against).sum();
+                    }
+                }
+            }
+            Ok(())
+        })
     }
 
     /// The second derivative of the joint negative log-likelihood, its score and its Hessian along
