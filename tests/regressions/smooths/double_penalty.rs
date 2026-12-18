@@ -201,6 +201,53 @@ fn a_wave_between_equal_ends_keeps_its_height() {
     assert!(squares[0] < 1.1 * squares[1], "{squares:?}");
 }
 
+/// With a Tweedie law the fit was 2.4 times too high at the right end, and its error twice that of
+/// a cubic regression spline or of the fit without the second penalty (#1477). Some fits used
+/// nearly every function of the basis (#1426).
+#[test]
+fn a_tweedie_mean_is_recovered_up_to_its_ends_1477() {
+    let truth = |x: f64| (0.9 * (TAU * x).sin() + 0.4).exp();
+    let at = grid(101);
+    let means: Vec<f64> = at.iter().map(|&x| truth(x)).collect();
+    let mut errors = [const { Vec::new() }; 2];
+    for seed in 481_001..=481_006 {
+        let mut rng = TestRng::new(seed);
+        let (x, y): (Vec<f64>, Vec<f64>) = (0..600)
+            .map(|_| {
+                let x = rng.unit();
+                (x, rng.tweedie(truth(x), 1.5, 0.6))
+            })
+            .unzip();
+        let data = dataset(&[("x", &x), ("y", &y)]);
+        let [both, one, cubic] = ["bs=ps", "bs=ps, double_penalty=false", "bs=cr"].map(|basis| {
+            let formula = format!("y ~ s(x, k=10, {basis})");
+            let fit = fit_standard(&formula, &data, &config("tweedie(p=1.5)"));
+            let found = eta_at(&fit, 2, &[(0, &at)]);
+            let found: Vec<f64> = found.iter().map(|eta| eta.exp()).collect();
+            let edf = fit.fit.edf_total().expect("the degrees of freedom");
+            (rmse(&found, &means), found[100] / means[100], edf)
+        });
+        for (_, end, _) in [both, one] {
+            assert!((0.55..1.6).contains(&end), "seed {seed}: {end} times the mean at the end");
+        }
+        let (error, _, edf) = both;
+        let least = f64::min(1.8 * cubic.0, 1.5 * one.0);
+        assert!(error <= least, "seed {seed}: an error of {error}, not {} or {}", cubic.0, one.0);
+        assert!(edf < 8.5 && edf <= one.2 + 1.5, "seed {seed}: {edf} degrees, {} with one", one.2);
+        errors[0].push(error);
+        errors[1].push(cubic.0);
+    }
+    let worse = errors[0].iter().zip(&errors[1]).filter(|(both, cubic)| both > cubic).count();
+    assert!(worse <= 3, "worse than the cubic regression spline in {worse} of 6: {errors:?}");
+    let [middle, cubic] = errors.map(|mut errors| {
+        errors.sort_by(f64::total_cmp);
+        errors[3]
+    });
+    assert!(middle <= 1.4 * cubic, "a middle error of {middle}, not {cubic}");
+    let height = truth(0.25) - truth(0.75);
+    assert!(middle <= 0.3 * height, "a middle error of {middle} for a wave of {height}");
+}
+
 /// The ranks of the values, as even points from 0 to 1.
 pub(crate) fn rank_to_unit(values: &[f64]) -> Vec<f64> {
     let mut order: Vec<usize> = (0..values.len()).collect();

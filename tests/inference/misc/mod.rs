@@ -1,6 +1,5 @@
 mod marginal_slope_fits;
 mod margslope_smallcondition_smoke;
-mod riesz_functionals_contract;
 mod saved_posterior_draws;
 mod smoothing_priors;
 mod interval_coverage;

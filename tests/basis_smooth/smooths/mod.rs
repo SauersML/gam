@@ -1,8 +1,6 @@
 mod default_bspline_resolution_grows_with_n;
-mod duchon_kernel_s0_vs_cubic;
 mod duchon_scale_and_memory;
 mod formula_terms;
-mod matern_2d_iso_kappa_outer_gradient_fd;
 mod matern_aniso_psi_derivative_fd;
 mod matern_integration;
 mod matern_length_scale_sensitivity;

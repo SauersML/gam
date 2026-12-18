@@ -10,6 +10,7 @@ use gam::inference::model_payload_builders::fit_formula_to_payload;
 use gam::sample::sample_saved_model;
 use gam::test_support::rng::TestRng;
 use gam_math::probability::{normal_cdf, normal_pdf};
+use std::f64::consts::TAU;
 
 fn from_minus_one_to_one(n: usize) -> Vec<f64> {
     (0..n).map(|i| 2.0 * i as f64 / (n as f64 - 1.0) - 1.0).collect()
@@ -190,6 +191,29 @@ fn a_penalized_coefficient_can_be_at_its_limit_360() {
     for term in ["nonnegative(x)", "linear(x, min=0)"] {
         let slope = slope(term, &data);
         assert!((0.0..0.5).contains(&slope), "{term}: {slope}");
+    }
+}
+
+/// What is left of the gradient at the optimum grows with the rows and with the response: 5.8e-5
+/// on 400 rows, 0.22 on 1,500 rows of a response a thousand times larger. A limit of 5e-6 on it
+/// refused both (#989).
+#[test]
+fn a_limit_beside_a_free_slope_holds_at_every_size_of_the_response_989() {
+    for (rows, size) in [(400, 1.0), (1500, 1000.0)] {
+        // Scattered points. The least-squares slope of the wave is negative.
+        let [x, z] = [(5.0_f64.sqrt() - 1.0) / 2.0, 2.0_f64.sqrt()]
+            .map(|step| (1..=rows).map(|k| (f64::from(k) * step).fract()).collect::<Vec<f64>>());
+        let y: Vec<f64> =
+            x.iter().zip(&z).map(|(x, z)| size * ((TAU * x).sin() + 0.5 * z)).collect();
+        let fit = fit("nonnegative(x) + z", &dataset(&[("x", &x), ("z", &z), ("y", &y)])).fit;
+        let geometry = fit.geometry.as_ref().expect("a geometry");
+        let posterior = geometry.constrained_posterior.as_ref().expect("the truncated law");
+        let [mode, held, free] =
+            [posterior.mode[1], fit.beta[1], fit.beta[2]].map(|slope| slope / size);
+        assert!(mode.abs() <= 1e-8, "{rows} rows: the mode is {mode}, not 0");
+        // The mean of what the limit leaves of the law.
+        assert!(0.0 < held && held < 0.05, "{rows} rows: the slope at its limit is {held}");
+        assert!((free - 0.5).abs() < 0.05, "{rows} rows: the free slope is {free}, not 0.5");
     }
 }
 
