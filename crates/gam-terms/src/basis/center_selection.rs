@@ -27,35 +27,24 @@ pub(crate) fn count_unique_coordinate_rows(values: ArrayView2<'_, f64>, cols: &[
     unique
 }
 
+/// The derivatives of a Duchon smooth's basis functions at points, one matrix for each order.
 #[derive(Debug, Clone)]
 pub struct CollocationOperatorMatrices {
     pub d0: Array2<f64>,
     pub d1: Array2<f64>,
     pub d2: Array2<f64>,
-    /// Energy factor of the collocated third-derivative operator `D₃ = ∂³φ/∂x_a∂x_b∂x_c`, in the
-    /// same coefficient chart as `d0`–`d2` (identifiability-projected, intercept-padded): the
-    /// triangular `R` with `RᵀR = D₃ᵀD₃`, not the operator's `C(d+2, 3)` rows per point.
-    /// Present exactly when the kernel admits the third-order operator penalty
-    /// (Matérn with ν ≥ 5/2 under either metric, [`MaternNu::admits_third_order_operator`]).
-    /// `None` for Duchon.
-    pub d3: Option<Array2<f64>>,
-    /// Kernel-constraint nullspace transform `Z` applied internally to the
-    /// raw kernel-basis K×K operator matrices (Some for Duchon, None for
-    /// Matérn which uses a different basis).
-    pub kernel_nullspace_transform: Option<Array2<f64>>,
-    /// Polynomial block columns appended after the kernel block (Duchon
-    /// polynomial null space). Zero for Matérn.
+    /// The transform `Z` that keeps the kernel's coefficients orthogonal to the polynomials. The
+    /// kernel columns carry it.
+    pub kernel_nullspace_transform: Array2<f64>,
+    /// The columns of the polynomials, after those of the kernel.
     pub polynomial_block_cols: usize,
     /// The kernel chart amplitude `α` the collocation blocks carry (gam#979).
     ///
     /// The shipped Duchon design is `α·K` (`duchon_kernel_chart`), so the
     /// operator quadratures of that basis are `α·D_q`; the closed-form Grams
     /// that replace a quadrature must be scaled by `α²` to sit in the same
-    /// chart. `1.0` for Matérn and for every un-amplified kernel.
+    /// chart. `1.0` for an un-amplified kernel.
     pub kernel_amplification: f64,
-    /// `d1` and `d3` of a Matérn kernel are the operators times `exp(decay)`: they leave out the
-    /// decay to the nearest center, which can be too small for `f64`. Zero for Duchon.
-    pub decay: f64,
 }
 
 pub(crate) fn validate_center_count(num_centers: usize) -> Result<(), BasisError> {

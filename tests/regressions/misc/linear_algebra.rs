@@ -4,7 +4,7 @@ use faer::Side;
 use gam::faer_ndarray::{FaerEigh, fast_xt_diag_y};
 use gam::linalg::faer_ndarray::{array1_to_col_matmut, factorize_signed_symmetric};
 use gam::linalg::pairwise_reduce::{BASE_CHUNK, pairwise_sum};
-use gam::linalg::sparse_exact::{assemble_sparse_factor_h_dense, factorize_sparse_spd};
+use gam::linalg::sparse_exact::factorize_sparse_spd;
 use gam::test_support::dense_to_upper_csc;
 use ndarray::{Array1, Array2, Axis, arr1, arr2};
 
@@ -60,7 +60,7 @@ fn a_sparse_factor_rebuilds_the_matrix() {
         _ => 0.0,
     });
     let factor = factorize_sparse_spd(&dense_to_upper_csc(&matrix)).expect("a positive matrix");
-    let gap = assemble_sparse_factor_h_dense(&factor).expect("the product") - matrix;
+    let gap = factor.assemble_dense() - matrix;
     assert!(gap.iter().all(|gap| gap.abs() <= 1e-12), "{gap:e}");
 }
 

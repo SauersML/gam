@@ -7,8 +7,8 @@ use gam::estimate::outer_eval_capture::{
     QuadratureMarginalAudit, enable_rho_outer_audit, take_rho_outer_audit,
 };
 use gam::estimate::{
-    ExternalJointHyperEvaluator, ExternalOptimOptions, FitOptions, evaluate_externalcost,
-    evaluate_externalgradient, optimize_external_designwith_heuristic_log_lambdas,
+    ExternalOptimOptions, FitOptions, evaluate_externalcost, evaluate_externalgradient,
+    optimize_external_designwith_heuristic_log_lambdas,
 };
 use gam::matrix::DesignMatrix;
 use gam::smooth::{BlockwisePenalty, build_term_collection_design};
@@ -16,7 +16,6 @@ use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use gam::{FitRequest, materialize};
 use gam_problem::estimation_error::EstimationError;
 use ndarray::{Array1, Array2};
-use std::time::Instant;
 
 pub(crate) struct Problem {
     x: DesignMatrix,
@@ -100,39 +99,6 @@ impl Problem {
             &self.options,
             &Array1::from(rho.to_vec()),
         )
-    }
-
-    /// The least number of seconds for a value of the criterion at one of the `points`, for an
-    /// evaluator that has seen the design before.
-    pub(crate) fn seconds_per_value(&self, points: &[Vec<f64>]) -> f64 {
-        let mut evaluator = ExternalJointHyperEvaluator::new(
-            self.y.view(),
-            self.weights.view(),
-            &self.x,
-            self.offset.view(),
-            &self.penalties,
-            &self.options,
-            "values over ρ",
-        )
-        .expect("the evaluator");
-        let mut seconds = |rho: &[f64]| {
-            let start = Instant::now();
-            let value = evaluator.evaluate_cost_only(
-                &self.x,
-                &self.penalties,
-                &self.options.fit.nullspace_dims,
-                self.options.fit.linear_constraints.as_ref(),
-                &Array1::from(rho.to_vec()),
-                self.penalties.len(),
-                None,
-                "a value over ρ",
-                Some(0),
-            );
-            assert!(value.expect("the criterion").is_finite());
-            start.elapsed().as_secs_f64()
-        };
-        seconds(&self.everywhere(0.0));
-        points.iter().map(|rho| seconds(rho)).fold(f64::INFINITY, f64::min)
     }
 
     /// The criterion, and the block correction in it if there is one.

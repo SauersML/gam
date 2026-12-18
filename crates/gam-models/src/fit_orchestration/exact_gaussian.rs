@@ -673,8 +673,7 @@ fn exact_gaussian_coefficients(
             &rhs,
             "deterministic Gaussian normal equations",
         )
-        .ok()?
-        .into_solution();
+        .ok()?;
         match basis {
             Some(z) => z.dot(&reduced_beta),
             None => reduced_beta,
@@ -784,7 +783,7 @@ fn a_row_refutes_an_exact_fit(
     let Ok(rhs) = design.compute_xtwy(weights, adjusted_response) else {
         return false;
     };
-    let Ok(solution) = gam_linalg::utils::certified_symmetric_solve(
+    let Ok(beta) = gam_linalg::utils::certified_symmetric_solve(
         &gram,
         gam_linalg::roundoff::SymmetricAssembly::Mirrored,
         &rhs,
@@ -792,7 +791,6 @@ fn a_row_refutes_an_exact_fit(
     ) else {
         return false;
     };
-    let beta = solution.into_solution();
     let (n, p) = (design.nrows(), design.ncols());
     let gamma = gam_linalg::roundoff::accumulation_growth(p + 1);
     let solve_error = (f64::EPSILON * gram.diag().sum() * beta.dot(&beta)).sqrt();

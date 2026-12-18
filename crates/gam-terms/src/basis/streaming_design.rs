@@ -86,9 +86,14 @@ impl RadialScalarKind {
     pub fn eval_design_triplet(&self, r: f64) -> Result<(f64, f64, f64), BasisError> {
         match self {
             RadialScalarKind::Matern { length_scale, nu } => {
-                let (phi, q, t, _, _) =
-                    matern_aniso_extended_radial_scalars(r, *length_scale, *nu, 0.0)?;
-                Ok((phi, q, t))
+                let ladder = MaternLadder::new(r, *length_scale, *nu, 0.0)?;
+                // A ratio without a limit at a center is only ever multiplied by a displacement,
+                // which is zero there.
+                let ratio = |k: usize| {
+                    let ratio = ladder.rung(k, 2 * k);
+                    if r == 0.0 && ratio.is_infinite() { 0.0 } else { ratio }
+                };
+                Ok((ladder.rung(0, 0), ratio(1), ratio(2)))
             }
             RadialScalarKind::Duchon {
                 length_scale,

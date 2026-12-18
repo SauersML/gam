@@ -282,7 +282,7 @@ fn operator_penalty_gaps(
                 &mut BasisWorkspace::default(),
             )
             .expect("forward collocation blocks");
-            let (s_builder, _) = normalize_penalty(&symmetrize_penalty(&centered_design_gram(&ops.d0)));
+            let (s_builder, _) = normalize_penalty(&fast_ata(&centered_columns(&ops.d0)));
             // Finer split: the builder's D0 without the frozen radial chart
             // against a chart-free rebuild (raw kernel · Z | poly), per block.
             let ops_no_v = build_duchon_collocation_operator_matriceswithworkspace(
@@ -354,7 +354,7 @@ fn operator_penalty_gaps(
                     ops_no_v.d0.ncols(),
                     kc,
                     ops_no_v.polynomial_block_cols,
-                    ops_no_v.kernel_nullspace_transform.as_ref().map(|t| t.dim()),
+                    ops_no_v.kernel_nullspace_transform.dim(),
                     frobenius(&(&kernel_builder - &kernel_rebuilt)) / frobenius(&kernel_builder).max(1e-300),
                     frobenius(&kernel_builder),
                     frobenius(&kernel_rebuilt),

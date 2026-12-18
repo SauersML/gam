@@ -129,20 +129,21 @@ impl MaternNu {
         }
     }
 
-    /// Whether the kernel carries the collocated third-derivative operator
-    /// penalty `Σ_abc (∂³f/∂x_a∂x_b∂x_c)²` ([`PenaltySource::OperatorThirdOrder`]).
+    /// The orders of the derivatives whose energies a Matérn smooth penalizes, 0 being its value.
     ///
-    /// The RKHS of a Matérn-ν kernel in `d` dimensions is the Sobolev space
-    /// `H^m`, `m = ν + d/2`, so derivative energies through order `m` belong to
-    /// its norm, and `m ≥ 3` for every ν ≥ 5/2. The collocated third derivatives
-    /// must also exist at a coincident center: `φ(r)` of ν = 3/2 carries an `r³`
-    /// term whose third derivative changes sign across `r = 0` (ν = 1/2 has a
-    /// cusp), while ν ≥ 5/2 is `C⁴` there.
-    pub const fn admits_third_order_operator(self) -> bool {
-        matches!(
-            self,
-            MaternNu::FiveHalves | MaternNu::SevenHalves | MaternNu::NineHalves
-        )
+    /// The kernel's space is the Sobolev space `H^m` with `m = ν + d/2`, whose norm holds the
+    /// derivatives up to the order `m`. A penalty of a higher one would charge for a roughness the
+    /// kernel allows, and one that is missing leaves too many effective degrees of freedom. In
+    /// every dimension `m ≥ 2` from ν = 3/2 on and `m ≥ 3` from ν = 5/2 on.
+    ///
+    /// The derivatives must also exist at a center. ν = 1/2 has a cusp there and keeps the value
+    /// alone (#707), and the third derivative of ν = 3/2 changes its sign there.
+    pub(crate) fn penalty_orders(self) -> std::ops::RangeInclusive<usize> {
+        match self {
+            MaternNu::Half => 0..=0,
+            MaternNu::ThreeHalves => 0..=2,
+            MaternNu::FiveHalves | MaternNu::SevenHalves | MaternNu::NineHalves => 0..=3,
+        }
     }
 }
 
@@ -1214,8 +1215,7 @@ impl Default for DuchonOperatorPenaltySpec {
         // roughness `Σ‖∇f‖²`) — are active here, collocated on a density-blind
         // data-support sample. REML deselects any the data don't support (SPEC:
         // recover the null by default, opt INTO overfitting). Stiffness (`D2`)
-        // stays off — `Primary` is the exact, superior curvature. (The Matérn
-        // collocation overlay picks its dials with `matern_for_smoothness`; SAE
+        // stays off — `Primary` is the exact, superior curvature. (SAE
         // atoms, which ship only `Primary`, use `all_disabled()`.)
         Self {
             mass: OperatorPenaltySpec::Active {
@@ -1237,46 +1237,6 @@ impl DuchonOperatorPenaltySpec {
             mass: OperatorPenaltySpec::Disabled,
             tension: OperatorPenaltySpec::Disabled,
             stiffness: OperatorPenaltySpec::Disabled,
-        }
-    }
-
-    /// Operator-penalty dials appropriate for a Matérn-ν kernel in dimension `d`.
-    ///
-    /// The Matérn-ν RKHS is the Sobolev space `H^m` with `m = ν + d/2`: its
-    /// squared norm controls the order-`j` derivative in L2 exactly when
-    /// `j ≤ m`. The collocation overlay penalizes the squared L2 norms of the
-    /// value (mass, `D0`, j=0), gradient (tension, `D1`, j=1) and Hessian
-    /// (stiffness, `D2`, j=2). Activating a penalty whose derivative order
-    /// exceeds the RKHS smoothness (`j > m`) imposes a roughness constraint the
-    /// true kernel does NOT — it over-smooths the reduced-rank fit relative to
-    /// the exact GP (mgcv `bs="gp"`, GpGp).
-    ///
-    /// The ν=1/2 Ornstein–Uhlenbeck kernel is the sole exception: its cusp at a
-    /// center makes the collocated gradient/Hessian undefined, so it retains
-    /// mass only (#707). Every differentiable order uses the inclusive Sobolev
-    /// boundary. In particular ν=3/2 in d=1 has `m=2`, and its finite `D2`
-    /// stiffness energy belongs to H². Omitting that block leaves the rough
-    /// kernel with only mass+tension, inflates EDF, and changes the REML model
-    /// class relative to its stated RKHS.
-    pub(crate) fn matern_for_smoothness(nu: MaternNu, d: usize) -> Self {
-        // `m` and every gated order are small half-integers, which f64 represents
-        // exactly, so the inclusive `j ≤ m` boundary is an exact comparison.
-        let m = nu.half_integer_value() + 0.5 * d as f64;
-        let active = || OperatorPenaltySpec::Active {
-            initial_log_lambda: 0.0,
-            prior: None,
-        };
-        let gate = |order: f64| {
-            if !matches!(nu, MaternNu::Half) && m >= order {
-                active()
-            } else {
-                OperatorPenaltySpec::Disabled
-            }
-        };
-        Self {
-            mass: active(),
-            tension: gate(1.0),
-            stiffness: gate(2.0),
         }
     }
 }
@@ -1505,7 +1465,7 @@ pub enum PenaltySource {
     OperatorStiffness,
     /// Collocated third-derivative energy `Σ_abc (∂³f/∂x_a∂x_b∂x_c)²` of a
     /// Matérn smooth whose kernel admits it, under the isotropic or an
-    /// anisotropic metric ([`MaternNu::admits_third_order_operator`]): the order-3 term of the
+    /// anisotropic metric ([`MaternNu::penalty_orders`]): the order-3 term of the
     /// kernel's Sobolev norm, which mass, tension and stiffness do not control.
     OperatorThirdOrder,
     /// One per input axis `a` of a multivariate Duchon smooth: the gradient

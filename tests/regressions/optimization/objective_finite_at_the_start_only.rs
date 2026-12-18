@@ -1,4 +1,3 @@
-use gam::solver::estimate::EstimationError;
 use gam::solver::rho_optimizer::{Derivative, OuterEval, OuterProblem};
 use ndarray::{Array1, array};
 

@@ -1419,7 +1419,7 @@ fn exact_bounded_edf(
         let solved = factor
             .solve(&Array1::from_vec(values.to_vec()))
             .map_err(|error| invalid(error.to_string()))?;
-        for (slot, value) in values.iter_mut().zip(solved.solution()) {
+        for (slot, value) in values.iter_mut().zip(&solved) {
             *slot = *value;
         }
         Ok(())
@@ -1543,7 +1543,6 @@ fn certified_bounded_posterior_covariance(
         gam_linalg::roundoff::SymmetricAssembly::Mirrored,
         label,
     )
-    .map(gam_linalg::utils::CertifiedSpdInverse::into_inverse)
     .map_err(|error| {
         EstimationError::InvalidInput(format!(
             "bounded posterior covariance requires an exact SPD precision: {error}"

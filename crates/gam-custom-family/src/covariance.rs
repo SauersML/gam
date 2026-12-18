@@ -273,7 +273,6 @@ fn spd_covariance_from_precision(
         gam_linalg::roundoff::SymmetricAssembly::Mirrored,
         face,
     )
-        .map(|certified| certified.into_inverse())
         .map_err(|error| CustomFamilyError::trial_point(format!(
             "joint posterior precision is non-PD at the converged optimum or its inverse could not be certified on the {face}: {error}"
         )))

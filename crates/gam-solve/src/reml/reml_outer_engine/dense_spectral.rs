@@ -31,9 +31,6 @@ pub struct DenseSpectralOperator {
     /// Precomputed: W = U diag(1/√r_ε(σ)) for efficient traces.
     /// trace(H⁻¹ A) = Σ (AW ⊙ W)
     pub(crate) w_factor: Array2<f64>,
-    /// Precomputed kernel K_ab = 1 / (r_a r_b) for exact H⁻¹ cross traces in
-    /// the eigenbasis.
-    pub(crate) hinv_cross_kernel: Array2<f64>,
     /// Precomputed: G = U diag(1/√(√(σ² + 4ε²))) for logdet gradient traces.
     /// trace(G_ε(H) A) = Σ (AG ⊙ G) where G_ε uses φ'(σ) = 1/√(σ² + 4ε²).
     pub(crate) g_factor: Array2<f64>,
@@ -330,20 +327,6 @@ impl DenseSpectralOperator {
             }
         }
 
-        let mut hinv_cross_kernel = Array2::zeros((n, n));
-        for a in 0..n {
-            if !active[a] {
-                continue;
-            }
-            let inv_ra = 1.0 / reg_eigenvalues[a];
-            for b in 0..n {
-                if !active[b] {
-                    continue;
-                }
-                hinv_cross_kernel[[a, b]] = inv_ra / reg_eigenvalues[b];
-            }
-        }
-
         // Build G factor for logdet gradient traces: G[:, j] = u_j / sqrt(√(σ_j² + 4ε²))
         // φ'(σ) = 1/√(σ² + 4ε²), so we need 1/√(φ'(σ)) = (σ² + 4ε²)^{1/4}
         // Actually: tr(G_ε A) = Σ_j φ'(σ_j) u_jᵀ A u_j = Σ (AG ⊙ G)
@@ -415,7 +398,6 @@ impl DenseSpectralOperator {
             active_mask: active,
             eigenvectors,
             w_factor,
-            hinv_cross_kernel,
             g_factor,
             logdet_hessian_kernel,
             cached_logdet,
@@ -750,76 +732,6 @@ impl DenseSpectralOperator {
             }
         }
         fused
-    }
-
-    #[inline]
-    pub(crate) fn trace_hinv_product_cross_rotated(
-        &self,
-        a_rot: &Array2<f64>,
-        b_rot: &Array2<f64>,
-    ) -> f64 {
-        let mut result = 0.0;
-        for ((kernel_row, a_row), b_col) in self
-            .hinv_cross_kernel
-            .rows()
-            .into_iter()
-            .zip(a_rot.rows().into_iter())
-            .zip(b_rot.columns().into_iter())
-        {
-            for ((kernel, a_value), b_value) in kernel_row
-                .iter()
-                .copied()
-                .zip(a_row.iter().copied())
-                .zip(b_col.iter().copied())
-            {
-                result += kernel * a_value * b_value;
-            }
-        }
-        result
-    }
-
-    #[inline]
-    pub(crate) fn trace_hinv_product_cross_dense(&self, a: &Array2<f64>, b: &Array2<f64>) -> f64 {
-        let a_rot = self.rotate_to_eigenbasis(a);
-        if std::ptr::eq(a, b) {
-            return self.trace_hinv_product_cross_rotated(&a_rot, &a_rot);
-        }
-        let b_rot = self.rotate_to_eigenbasis(b);
-        self.trace_hinv_product_cross_rotated(&a_rot, &b_rot)
-    }
-
-    #[inline]
-    pub(crate) fn projected_operator(
-        &self,
-        factor: &Array2<f64>,
-        op: &dyn HyperOperator,
-    ) -> Array2<f64> {
-        if log::log_enabled!(log::Level::Debug) {
-            let start = std::time::Instant::now();
-            let result = op.projected_matrix_cached(factor, &self.projected_factor_cache);
-            let signature = format!(
-                "DenseSpectralOperator::projected_operator dim={} rank={} implicit={}",
-                self.n_dim,
-                factor.ncols(),
-                op.is_implicit(),
-            );
-            dense_spectral_stage_log(&signature, start.elapsed().as_secs_f64());
-            result
-        } else {
-            op.projected_matrix_cached(factor, &self.projected_factor_cache)
-        }
-    }
-
-    #[inline]
-    pub(crate) fn trace_projected_cross(&self, left: &Array2<f64>, right: &Array2<f64>) -> f64 {
-        let mut result = 0.0;
-        for (left_row, right_col) in left.rows().into_iter().zip(right.columns().into_iter()) {
-            for (left_value, right_value) in left_row.iter().copied().zip(right_col.iter().copied())
-            {
-                result += left_value * right_value;
-            }
-        }
-        result
     }
 
     #[inline]
@@ -1260,10 +1172,6 @@ impl HessianFactorization for DenseSpectralOperator {
         self.eigenvectors.dot(&projected)
     }
 
-    fn trace_hinv_product_cross(&self, a: &Array2<f64>, b: &Array2<f64>) -> f64 {
-        self.trace_hinv_product_cross_dense(a, b)
-    }
-
     fn trace_hinv_operator(&self, op: &dyn HyperOperator) -> f64 {
         if log::log_enabled!(log::Level::Debug) {
             let start = std::time::Instant::now();
@@ -1279,50 +1187,6 @@ impl HessianFactorization for DenseSpectralOperator {
             result
         } else {
             op.trace_projected_factor_cached(&self.w_factor, &self.projected_factor_cache)
-        }
-    }
-
-    fn trace_hinv_matrix_operator_cross(
-        &self,
-        matrix: &Array2<f64>,
-        op: &dyn HyperOperator,
-    ) -> f64 {
-        let left = self.w_factor.t().dot(matrix).dot(&self.w_factor);
-        let right = self.projected_operator(&self.w_factor, op);
-        self.trace_projected_cross(&left, &right)
-    }
-
-    fn trace_hinv_operator_cross(
-        &self,
-        left: &dyn HyperOperator,
-        right: &dyn HyperOperator,
-    ) -> f64 {
-        if log::log_enabled!(log::Level::Debug) {
-            let start = std::time::Instant::now();
-            let left_proj = self.projected_operator(&self.w_factor, left);
-            let result = if std::ptr::addr_eq(left, right) {
-                self.trace_projected_cross(&left_proj, &left_proj)
-            } else {
-                let right_proj = self.projected_operator(&self.w_factor, right);
-                self.trace_projected_cross(&left_proj, &right_proj)
-            };
-            let signature = format!(
-                "DenseSpectralOperator::trace_hinv_operator_cross dim={} rank={} left_implicit={} right_implicit={}",
-                self.n_dim,
-                self.w_factor.ncols(),
-                left.is_implicit(),
-                right.is_implicit(),
-            );
-            dense_spectral_stage_log(&signature, start.elapsed().as_secs_f64());
-            result
-        } else {
-            let left_proj = self.projected_operator(&self.w_factor, left);
-            if std::ptr::addr_eq(left, right) {
-                self.trace_projected_cross(&left_proj, &left_proj)
-            } else {
-                let right_proj = self.projected_operator(&self.w_factor, right);
-                self.trace_projected_cross(&left_proj, &right_proj)
-            }
         }
     }
 
