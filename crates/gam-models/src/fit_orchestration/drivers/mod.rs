@@ -11,9 +11,8 @@ use crate::fit_orchestration::FitFailure;
 use gam_terms::basis::{
     BasisError, BasisMetadata, BasisPsiDerivativeResult, BasisPsiSecondDerivativeResult,
     BasisWorkspace, CenterStrategy, FixedRowSpaceProjector, MaternIdentifiability,
-    SpatialIdentifiability, build_constant_curvature_basis_kappa_derivatives,
+    build_constant_curvature_basis_kappa_derivatives,
     build_matern_basis_log_kappa_aniso_derivatives, build_matern_basis_log_kappa_derivatives,
-    build_thin_plate_basis_log_kappa_derivatives,
 };
 
 use gam_custom_family::{

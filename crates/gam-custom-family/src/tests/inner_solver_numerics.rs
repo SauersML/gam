@@ -261,9 +261,7 @@ fn a_family_supplies_the_terms_of_its_hyperparameter() {
             }))
         }
     }
-    let still = || Array2::zeros((1, 1));
-    let parameter =
-        CustomFamilyBlockPsiDerivative::new(None, still(), None, None, None);
+    let parameter = CustomFamilyBlockPsiDerivative::default();
     let family = Quadratic::new(array![0.0], array![[1.0]]);
     let result = evaluate_custom_family_joint_hyper(
         &WithParameter(family),
@@ -549,8 +547,7 @@ fn the_penalty_gradient_sums_block_and_joint_penalties() {
 #[test]
 fn an_empty_psi_design_is_the_zero_map_without_an_allocation() {
     let (n, p) = (320_000, 101);
-    let empty = || Array2::<f64>::zeros((0, 0));
-    let deriv = CustomFamilyBlockPsiDerivative::new(None, empty(), None, None, None);
+    let deriv = CustomFamilyBlockPsiDerivative::default();
     let map = resolve_custom_family_x_psi_map(&deriv, n, p, 0..n, "empty")
         .expect("an empty design derivative");
     assert!(matches!(map, PsiDesignMap::Zero { nrows, ncols } if (nrows, ncols) == (n, p)));
@@ -561,15 +558,14 @@ fn an_empty_psi_design_is_the_zero_map_without_an_allocation() {
 #[test]
 fn two_isotropic_smooths_have_no_design_derivative_across_the_pair() {
     let (n, p) = (3, 4);
-    let empty = || Array2::<f64>::zeros((0, 0));
     let smooth = |second: &Array2<f64>, columns: std::ops::Range<usize>| {
-        let mut deriv =
-            CustomFamilyBlockPsiDerivative::new(None, empty(), None, None, None);
-        deriv.implicit_operator = Some(
+        let operator =
             build_embedded_dense_psi_operator(&(second * 2.0), second, None, columns, p, 0)
-                .expect("dense operator"),
-        );
-        deriv
+                .expect("dense operator");
+        CustomFamilyBlockPsiDerivative {
+            implicit_operator: Some(operator),
+            ..CustomFamilyBlockPsiDerivative::default()
+        }
     };
     let second_a = array![[0.5, 1.0], [1.5, 2.0], [2.5, 3.0]];
     let second_b = array![[-1.0, 0.25], [-1.5, 0.5], [-2.0, 0.75]];

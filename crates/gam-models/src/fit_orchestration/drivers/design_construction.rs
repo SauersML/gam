@@ -2498,9 +2498,7 @@ fn try_build_spatial_term_log_kappa_derivativeinfo(
     let penalty_indices = (0..s_psi_components_local.len())
         .map(|j| penalty_start + j)
         .collect::<Vec<_>>();
-    let penalty_index = penalty_indices[0];
     Ok(Some(SpatialPsiDerivative {
-        penalty_index,
         penalty_indices,
         global_range,
         total_p,
@@ -2907,7 +2905,6 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
         };
 
         entries.push(SpatialPsiDerivative {
-            penalty_index: penalty_indices[0],
             penalty_indices: penalty_indices.clone(),
             global_range: global_range.clone(),
             total_p: p_total,

@@ -1122,15 +1122,10 @@ fn duchon_psi_component_report(label: &str, n: usize, axis: usize) -> DuchonPsiC
         assert!(tr_gap < 1e-10, "{label}: transpose disagrees with materialized ∂X/∂ψ by {tr_gap:.3e}");
         assert!(chunk_gap < 1e-10, "{label}: row_chunk disagrees with materialized ∂X/∂ψ by {chunk_gap:.3e}");
     }
-    // The spatial bridge emits the penalty ψ-derivatives as dense per-penalty
-    // components (`s_psi_components`); the `PenaltyMatrix` form is only
-    // populated by the transformation-normal assembler.
     let penalty_components: Vec<(usize, Array2<f64>)> = deriv
-        .s_psi_components
-        .as_ref()
-        .expect("dense penalty psi components from the spatial bridge")
+        .penalties
         .iter()
-        .map(|(idx, component)| (*idx, component.matrix.clone()))
+        .map(|(idx, component)| (*idx, component.whole().matrix))
         .collect();
     assert!(!penalty_components.is_empty(), "{label}: at least one penalty ψ block");
 

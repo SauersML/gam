@@ -1,7 +1,7 @@
 use crate::estimate::EstimationError;
 use crate::quadrature::{latent_cloglog_d6, latent_cloglog_jet5};
 use gam_math::{
-    jet_tower::Tower2,
+    jet_scalar::{JetField, JetScalar, Order2},
     probability::{normal_cdf, normal_pdf},
     special::{digamma, trigamma},
 };
@@ -1734,23 +1734,22 @@ pub fn beta_logistic_inverse_link_jet(
 /// `dᵏμ/dηᵏ = sᵏ·K⁽ᵏ⁾(x)`, and `K⁽ᵏ⁾` is `K′` times a polynomial in
 /// `a(1 − u) − b·u` and the derivatives of `u` (see
 /// [`beta_logistic_density_ratios`]).
-fn beta_logistic_shape_towers(eta: f64, log_shape_center: f64, epsilon: f64) -> [Tower2<2>; 5] {
-    let negated = |tower: Tower2<2>| tower.scale(-1.0);
-    let epsilon = Tower2::variable(epsilon, 0);
-    let center = Tower2::variable(log_shape_center, 1);
-    let a = (center + negated(epsilon)).exp();
+fn beta_logistic_shape_towers(eta: f64, log_shape_center: f64, epsilon: f64) -> [Order2<2>; 5] {
+    let epsilon = Order2::<2>::variable(epsilon, 0);
+    let center = Order2::<2>::variable(log_shape_center, 1);
+    let a = (center - epsilon).exp();
     let b = (center + epsilon).exp();
     let c = a + b;
     // Entry `k` of `[lnΓ, ψ, ψ₁, ψ₂, ψ₃]` at a shape.
-    let gamma = |shape: Tower2<2>| {
+    let gamma = |shape: Order2<2>| {
         let [psi, psi1, psi2, psi3, _] = gam_math::special::polygamma_stack(shape.v, 4);
         let stack = [statrs::function::gamma::ln_gamma(shape.v), psi, psi1, psi2, psi3];
-        move |k: usize| shape.compose_unary([stack[k], stack[k + 1], stack[k + 2]])
+        move |k: usize| shape.compose_unary([stack[k], stack[k + 1], stack[k + 2], 0.0, 0.0])
     };
     let (gamma_a, gamma_b) = (gamma(a), gamma(b));
-    let minus_log_beta = gamma(c)(0) + negated(gamma_a(0) + gamma_b(0));
+    let minus_log_beta = gamma(c)(0) - (gamma_a(0) + gamma_b(0));
     let scale = ((gamma_a(2) + gamma_b(2)) * (0.5 / trigamma(1.0))).sqrt();
-    let latent = gamma_a(1) + negated(gamma_b(1)) + scale * eta;
+    let latent = gamma_a(1) - gamma_b(1) + scale * eta;
 
     let LogisticU { u, one_minus_u, ln_u, ln_one_minus_u, du: u1 } =
         logistic_uwith_derivatives(latent.v);
@@ -1758,9 +1757,9 @@ fn beta_logistic_shape_towers(eta: f64, log_shape_center: f64, epsilon: f64) -> 
     let u2 = u1 * one_minus_2u;
     let u3 = u2 * one_minus_2u - 2.0 * u1 * u1;
     let u4 = u3 * one_minus_2u - 6.0 * u1 * u2;
-    let of_latent = |stack: [f64; 3]| latent.compose_unary(stack);
+    let of_latent = |[f, f1, f2]: [f64; 3]| latent.compose_unary([f, f1, f2, 0.0, 0.0]);
     let log_d1 = beta_logistic_log_d1(a.v, b.v, latent.v);
-    let exp_from = |mut log_density: Tower2<2>| {
+    let exp_from = |mut log_density: Order2<2>| {
         log_density.v = log_d1;
         log_density.exp()
     };
@@ -1769,7 +1768,7 @@ fn beta_logistic_shape_towers(eta: f64, log_shape_center: f64, epsilon: f64) -> 
             + b * of_latent([ln_one_minus_u, -u, -u1])
             + minus_log_beta,
     );
-    let slope = a * of_latent([one_minus_u, -u1, -u2]) + negated(b * of_latent([u, u1, u2]));
+    let slope = a * of_latent([one_minus_u, -u1, -u2]) - b * of_latent([u, u1, u2]);
     let slope_squared = slope * slope;
     let curvature = c * of_latent([u1, u2, u3]);
     let third = c * of_latent([u2, u3, u4]);
@@ -1778,7 +1777,7 @@ fn beta_logistic_shape_towers(eta: f64, log_shape_center: f64, epsilon: f64) -> 
     let fixed_density = exp_from(a * ln_u + b * ln_one_minus_u + minus_log_beta);
     let (upper, [mass, by_a, by_b, by_aa, by_ab, by_bb]) =
         beta_logistic_latent_tail(latent.v, a.v, b.v);
-    let mut tail = Tower2::constant(mass);
+    let mut tail = Order2::<2>::constant(mass);
     for i in 0..2 {
         tail.g[i] = by_a * a.g[i] + by_b * b.g[i];
         for j in 0..2 {
@@ -1790,7 +1789,7 @@ fn beta_logistic_shape_towers(eta: f64, log_shape_center: f64, epsilon: f64) -> 
         }
     }
     tail = fixed_density * tail;
-    let mut mean = if upper { negated(tail) + 1.0 } else { tail };
+    let mut mean = if upper { -tail + 1.0 } else { tail };
     for i in 0..2 {
         mean.g[i] += density.v * latent.g[i];
         for j in i..2 {
@@ -1805,10 +1804,10 @@ fn beta_logistic_shape_towers(eta: f64, log_shape_center: f64, epsilon: f64) -> 
         mean,
         scale * density,
         scale_squared * (density * slope),
-        scale_squared * scale * (density * (slope_squared + negated(curvature))),
+        scale_squared * scale * (density * (slope_squared - curvature)),
         scale_squared
             * scale_squared
-            * (density * (slope * (slope_squared + curvature * -3.0) + negated(third))),
+            * (density * (slope * (slope_squared + curvature * -3.0) - third)),
     ]
 }
 

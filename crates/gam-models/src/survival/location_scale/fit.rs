@@ -354,14 +354,9 @@ pub(crate) fn fit_survival_location_scale_terms(
         .baseline_chart
         .as_ref()
         .map_or_else(|| Array1::zeros(0), |chart| chart.initial_theta().clone());
-    let analytic_joint_hessian_available = link_shape0.is_empty()
-        && baseline_theta0.is_empty()
-        && threshold_boot_derivs
-            .as_ref()
-            .is_some_and(|derivs| survival_psi_derivatives_support_exact_joint_hessian(derivs))
-        && log_sigma_boot_derivs
-            .as_ref()
-            .is_some_and(|derivs| survival_psi_derivatives_support_exact_joint_hessian(derivs));
+    let analytic_joint_hessian_available = analytic_joint_gradient_available
+        && link_shape0.is_empty()
+        && baseline_theta0.is_empty();
 
     // Without a warp the time block has no smoothing parameter, here as in
     // `prepare_survival_location_scale_model` (#736).

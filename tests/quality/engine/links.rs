@@ -6,6 +6,7 @@ use gam::mixture_link::{
     InverseLinkJet, beta_logistic_inverse_link_jet, mixture_inverse_link_jet, state_fromspec,
 };
 use gam::types::{LinkComponent, MixtureLinkSpec};
+use gam_math::jet_scalar::{JetField, JetScalar};
 use gam_math::jet_tower::Tower4;
 use gam_math::probability::{normal_cdf, normal_pdf};
 use gam_math::special::{digamma, trigamma};
