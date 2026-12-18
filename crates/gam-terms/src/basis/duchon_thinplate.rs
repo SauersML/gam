@@ -155,20 +155,10 @@ struct DuchonSpectralKernelChart {
 }
 
 fn duchon_spectral_kernel_chart(
-    centers: ArrayView2<'_, f64>,
-    length_scale: Option<f64>,
-    power: f64,
-    nullspace_order: DuchonNullspaceOrder,
-    aniso_log_scales: Option<&[f64]>,
+    kernel: &DuchonKernel,
     rank: usize,
 ) -> Result<DuchonSpectralKernelChart, BasisError> {
-    let (center_kernel, kernel_amp) = duchon_center_kernel_value_matrix(
-        centers,
-        length_scale,
-        power,
-        nullspace_order,
-        aniso_log_scales,
-    )?;
+    let center_kernel = kernel.between_centers()?;
     // The whole spectrum: an isotropic kernel on a grid has repeated eigenvalues,
     // and a Krylov space from one start vector holds one eigenvector of each.
     let (eigenvalues, eigenvectors) =
@@ -178,8 +168,7 @@ fn duchon_spectral_kernel_chart(
     leading.truncate(rank);
     let selected = eigenvectors.select(Axis(1), &leading);
 
-    let polynomial =
-        polynomial_block_from_order(from_mean_of(centers, centers).view(), nullspace_order);
+    let polynomial = kernel.polynomials(kernel.centers.view());
     let polynomial_in_eigenspace = fast_atb(&selected, &polynomial);
     let spectral_constraint =
         kernel_constraint_nullspace_from_matrix(polynomial_in_eigenspace.view())?;
@@ -189,7 +178,7 @@ fn duchon_spectral_kernel_chart(
         &fast_atb(&spectral_constraint, &diagonal),
         &spectral_constraint,
     )
-    .mapv(|value| value * kernel_amp * kernel_amp);
+    .mapv(|value| value * kernel.chart.scale * kernel.chart.scale);
     Ok(DuchonSpectralKernelChart {
         kernel_transform,
         bending_penalty: symmetrize_penalty(&reduced),
@@ -209,17 +198,13 @@ mod duchon_spectral_basis_tests {
         let centers = Array2::from_shape_fn((side * side, 2), |(row, axis)| {
             (if axis == 0 { row / side } else { row % side }) as f64 / (side - 1) as f64
         });
+        let kernel =
+            DuchonKernel::new(centers.view(), None, 0.0, DuchonNullspaceOrder::Linear, None)
+                .expect("the kernel");
         for rank in [6, 10] {
-            let transform = duchon_spectral_kernel_chart(
-                centers.view(),
-                None,
-                0.0,
-                DuchonNullspaceOrder::Linear,
-                None,
-                rank,
-            )
-            .expect("low-rank chart")
-            .kernel_transform;
+            let transform = duchon_spectral_kernel_chart(&kernel, rank)
+                .expect("low-rank chart")
+                .kernel_transform;
             let projector = transform.dot(&transform.t());
             let swapped = |row: usize| (row % side) * side + row / side;
             for i in 0..side * side {
@@ -243,24 +228,13 @@ mod duchon_spectral_basis_tests {
     fn spectral_transform_has_requested_rank_is_deterministic_and_obeys_side_condition() {
         let centers = asymmetric_centers();
         let rank = 6;
-        let chart = duchon_spectral_kernel_chart(
-            centers.view(),
-            None,
-            1.5,
-            DuchonNullspaceOrder::Zero,
-            None,
-            rank,
-        )
-        .expect("small asymmetric cloud has a certifiable spectral basis");
-        let replay = duchon_spectral_kernel_chart(
-            centers.view(),
-            None,
-            1.5,
-            DuchonNullspaceOrder::Zero,
-            None,
-            rank,
-        )
-        .expect("deterministic replay");
+        let kernel =
+            DuchonKernel::new(centers.view(), None, 1.5, DuchonNullspaceOrder::Zero, None)
+                .expect("the kernel");
+        let chart = duchon_spectral_kernel_chart(&kernel, rank)
+            .expect("small asymmetric cloud has a certifiable spectral basis");
+        let replay = duchon_spectral_kernel_chart(&kernel, rank)
+            .expect("deterministic replay");
 
         // rank includes the single constant null-space column.
         assert_eq!(chart.kernel_transform.dim(), (centers.nrows(), rank - 1));
@@ -316,7 +290,9 @@ fn build_duchon_basis_uncached(
     // `r^(2p − d)` of a thin plate. A formula without a power has been given `(d − 1)/2`, which
     // makes the kernel `r³`, before it comes here (`duchon_cubic_default`).
     ensure_centers_beyond_polynomials(centers.view(), spec.nullspace_order)?;
-    let p_order = duchon_p_from_nullspace_order(spec.nullspace_order);
+    if data.iter().chain(&centers).any(|value| !value.is_finite()) {
+        crate::bail_invalid_basis!("a Duchon spline needs finite covariates and centers");
+    }
     // Contrasts of zero are taken as they are. The search crosses them, and starting values from
     // the centers in their place would make the criterion jump there.
     let aniso = centered_aniso_contrasts(spec.aniso_log_scales.as_deref());
@@ -325,8 +301,14 @@ fn build_duchon_basis_uncached(
     // `r² ln r` in two dimensions has no second derivative at a center.
     //
     // A fractional power is refused with a length scale, not rounded (#3541, #750).
-    validate_duchon_kernel_orders(hybrid_length_scale, p_order, spec.power, data.ncols())?;
-    let poly_cols = polynomial_block_from_order(data, spec.nullspace_order).ncols();
+    let kernel = DuchonKernel::new(
+        centers.view(),
+        hybrid_length_scale,
+        spec.power,
+        spec.nullspace_order,
+        aniso.as_deref(),
+    )?;
+    let poly_cols = spec.nullspace_order.polynomials(data.ncols());
     let spectral_basis = center_strategy_spectral_basis(&spec.center_strategy);
     if let Some(spectral) = spectral_basis {
         let rank = spectral.rank();
@@ -352,7 +334,7 @@ fn build_duchon_basis_uncached(
     }
     let mut realized_spectral_basis = None;
     let mut spectral_bending_penalty = None;
-    let mut kernel_transform = if let Some(spectral) = spectral_basis {
+    let z = if let Some(spectral) = spectral_basis {
         let rank = spectral.rank();
         let chart = match (spectral.kernel_transform(), spectral.bending_penalty()) {
             (Some(frozen), Some(frozen_penalty)) => {
@@ -379,14 +361,7 @@ fn build_duchon_basis_uncached(
                     bending_penalty: frozen_penalty.clone(),
                 }
             }
-            (None, None) => duchon_spectral_kernel_chart(
-                centers.view(),
-                hybrid_length_scale,
-                spec.power,
-                spec.nullspace_order,
-                aniso.as_deref(),
-                rank,
-            )?,
+            (None, None) => duchon_spectral_kernel_chart(&kernel, rank)?,
             _ => crate::bail_invalid_basis!(
                 "Duchon frozen spectral state must contain both transform and bending penalty"
             ),
@@ -405,147 +380,63 @@ fn build_duchon_basis_uncached(
             &mut workspace.cache,
         )?
     };
-    let base_cols = kernel_transform.ncols() + poly_cols;
-    let dense_bytes = dense_design_bytes(data.nrows(), base_cols);
-    let use_lazy = should_use_lazy_spatial_design(data.nrows(), base_cols, workspace.policy());
+    let kernel_cols = z.ncols();
+    let base_cols = kernel_cols + poly_cols;
     // The rotation `V` of the kernel columns into the metric of the data (#1355). It is saved with
     // the smooth, and a spec that carries one gets the same columns again, for a prediction or at
     // another length scale.
-    let mut frozen_radial_reparam: Option<Array2<f64>> = None;
-    if let Some(v) = spec.radial_reparam.as_ref() {
-        if v.nrows() != kernel_transform.ncols() {
-            crate::bail_dim_basis!(
-                "Duchon frozen radial reparam shape {:?} does not match constrained kernel dimension {}",
-                v.dim(),
-                kernel_transform.ncols()
-            );
-        }
-        kernel_transform = fast_ab(&kernel_transform, v);
-        frozen_radial_reparam = Some(v.clone());
+    if let Some(v) = &spec.radial_reparam
+        && v.nrows() != kernel_cols
+    {
+        crate::bail_dim_basis!(
+            "Duchon frozen radial reparam shape {:?} does not match constrained kernel dimension \
+             {kernel_cols}",
+            v.dim()
+        );
     }
+    let rotated = |v: &Option<Array2<f64>>| match v {
+        Some(v) => fast_ab(&z, v),
+        None => z.clone(),
+    };
+    let mut radial_reparam = spec.radial_reparam.clone();
+    let needs_rotation = spectral_basis.is_none() && radial_reparam.is_none();
+    let use_lazy = should_use_lazy_spatial_design(data.nrows(), base_cols, workspace.policy());
     let (design, identifiability_transform) = if use_lazy {
         // log::debug! — deliberate memory-saving choice, not an anomaly.
         log::debug!(
-            "Duchon basis switching to lazy chunked design: n={} p={} ({:.1} MiB dense)",
+            "Duchon basis switching to lazy chunked design: n={} p={base_cols} ({:.1} MiB dense)",
             data.nrows(),
-            base_cols,
-            dense_bytes as f64 / (1024.0 * 1024.0),
+            dense_design_bytes(data.nrows(), base_cols) as f64 / (1024.0 * 1024.0),
         );
-        let d = data.ncols();
         let shared_data = shared_owned_data_matrix(data, &workspace.cache);
-        let p_order = duchon_p_from_nullspace_order(spec.nullspace_order);
-        let s_order: f64 = spec.power;
-        let length_scale = hybrid_length_scale;
-        let s_order_int = length_scale
-            .map(|_| duchon_hybrid_s_order(s_order))
-            .transpose()?;
-        let coeffs = length_scale
-            .map(|ls| {
-                duchon_inverse_length_scale(ls, "Duchon thin-plate basis").map(|kappa| {
-                    duchon_partial_fraction_coeffs(
-                        p_order,
-                        s_order_int.expect("hybrid Duchon requires integer power"),
-                        kappa,
-                    )
-                })
-            })
-            .transpose()?;
-        let pure_poly_coeff = if length_scale.is_none() {
-            Some(PolyharmonicBlockCoeff::new(
-                pure_duchon_block_order(p_order, s_order),
-                d,
-            ))
-        } else {
-            None
-        };
-        let poly_block = polynomial_block_from_order(
-            from_mean_of(centers.view(), data).view(),
-            spec.nullspace_order,
-        );
-        let kernel_amp = duchon_kernel_amplification(
-            centers.view(),
-            length_scale,
-            p_order,
-            duchon_power_to_usize(s_order),
-            d,
-            aniso.as_deref(),
-            coeffs.as_ref(),
-            pure_poly_coeff.as_ref(),
-        );
-        // One kernel for the pass that sums the Gram matrix and one for the design.
-        let make_kernel = || {
-            let coeffs = coeffs.clone();
-            let pure_poly_coeff = pure_poly_coeff;
-            let axis_scales = aniso.as_deref().map(aniso_axis_scales);
-            Arc::new(move |data_row: &[f64], center_row: &[f64]| -> f64 {
-                let r = stable_euclidean_norm((0..d).map(|axis| {
-                    let step = data_row[axis] - center_row[axis];
-                    axis_scales.as_ref().map_or(step, |scales| scales[axis] * step)
-                }));
-                let raw = if let Some(ppc) = pure_poly_coeff {
-                    ppc.eval(r)
-                } else {
-                    duchon_matern_kernel_general_from_distance(
-                        r,
-                        length_scale,
-                        p_order,
-                        s_order_int.expect("hybrid Duchon requires integer power"),
-                        d,
-                        coeffs.as_ref(),
-                    )
+        let polynomials = Arc::new(kernel.polynomials(data));
+        let streamed = Arc::new(kernel.clone());
+        let evaluator: Arc<dyn crate::chunked_kernel_design::SpatialKernelEvaluator> =
+            Arc::new(move |x: &[f64], center: &[f64]| -> f64 {
+                streamed
+                    .value(ArrayView1::from(x), ArrayView1::from(center))
                     .expect("validated Duchon inputs should not fail")
-                };
-                raw * kernel_amp
-            }) as Arc<dyn crate::chunked_kernel_design::SpatialKernelEvaluator>
-        };
-        // The same rotation as in the dense path, from a Gram matrix that is summed over blocks of
-        // rows.
-        if spectral_basis.is_none() && frozen_radial_reparam.is_none() {
-            let raw_gauge = Arc::new(gam_problem::Gauge::from_block_transforms(&[
-                kernel_transform.clone(),
-            ]));
-            let raw_op = ChunkedKernelDesignOperator::new(
+            });
+        let operator = |transform: Array2<f64>| {
+            ChunkedKernelDesignOperator::new(
                 shared_data.clone(),
-                Arc::new(centers.clone()),
-                make_kernel(),
-                Some(raw_gauge),
-                Some(Arc::new(poly_block.clone())),
+                kernel.centers.clone(),
+                evaluator.clone(),
+                Some(Arc::new(gam_problem::Gauge::from_block_transforms(&[transform]))),
+                Some(polynomials.clone()),
                 workspace.policy().material_policy(),
             )
-            .map_err(BasisError::InvalidInput)?;
-            let ones = Array1::<f64>::ones(raw_op.nrows());
-            let raw_gram = raw_op.diag_xtw_x(&ones).map_err(BasisError::InvalidInput)?;
-            let kernel_cols = kernel_transform.ncols();
-            let design_gram =
-                symmetrize_penalty(&raw_gram.slice(s![..kernel_cols, ..kernel_cols]).to_owned());
-            let omega_constrained = duchon_constrained_bending_penalty(
-                centers.view(),
-                hybrid_length_scale,
-                spec.power,
-                spec.nullspace_order,
-                aniso.as_deref(),
-                &kernel_transform,
-            )?;
-            let (v, _mu) = thin_plate_radial_reparam_data_metric(&omega_constrained, &design_gram)?;
-            if v.ncols() > 0 {
-                kernel_transform = fast_ab(&kernel_transform, &v);
-                frozen_radial_reparam = Some(v);
-            }
+            .map_err(BasisError::InvalidInput)
+        };
+        if needs_rotation {
+            let raw = operator(z.clone())?;
+            let ones = Array1::<f64>::ones(raw.nrows());
+            let gram = raw.diag_xtw_x(&ones).map_err(BasisError::InvalidInput)?;
+            let gram = symmetrize_penalty(&gram.slice(s![..kernel_cols, ..kernel_cols]).to_owned());
+            radial_reparam = kernel.rotation(&z, &gram)?;
         }
-        let kernel_gauge = Arc::new(gam_problem::Gauge::from_block_transforms(&[
-            kernel_transform.clone(),
-        ]));
-        let base_op = ChunkedKernelDesignOperator::new(
-            shared_data,
-            Arc::new(centers.clone()),
-            make_kernel(),
-            Some(kernel_gauge),
-            Some(Arc::new(poly_block)),
-            workspace.policy().material_policy(),
-        )
-        .map_err(BasisError::InvalidInput)?;
         let base_design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-            Arc::new(base_op),
+            Arc::new(operator(rotated(&radial_reparam))?),
         ));
         let identifiability_transform =
             spec.identifiability.transform(base_design.ncols(), "Duchon", || {
@@ -558,46 +449,16 @@ fn build_duchon_basis_uncached(
         };
         (design, identifiability_transform)
     } else {
-        // A spec without a rotation gets one here ([`duchon_resolve_radial_chart`]), whatever
-        // penalties it has. Without it the penalty's spectrum falls smoothly to zero, and REML
-        // takes too many or too few degrees of freedom: 30 of 49 for a single bump in two
-        // dimensions, or a straight line (#1355).
-        //
-        // The design comes with it, so the kernel is evaluated once (#1718).
-        let mut prebuilt_raw_basis: Option<Array2<f64>> = None;
-        if spectral_basis.is_none()
-            && frozen_radial_reparam.is_none()
-            && kernel_transform.ncols() > 0
-        {
-            let resolved = duchon_resolve_radial_chart(
-                data,
-                centers.view(),
-                spec,
-                aniso.as_deref(),
-                &kernel_transform,
-                workspace,
-            )?;
-            if let Some(v) = resolved.reparam {
-                kernel_transform = fast_ab(&kernel_transform, &v);
-                frozen_radial_reparam = Some(v);
-            }
-            prebuilt_raw_basis = Some(resolved.basis);
+        // `(K·Z)·V` and not `K·(Z·V)`, so that a fit evaluates the kernel once (#1718) and a
+        // prediction has its columns to the last bit.
+        let raw = kernel.design(data, &z)?;
+        if needs_rotation {
+            let gram = data_metric_design_gram(raw.slice(s![.., ..kernel_cols]));
+            radial_reparam = kernel.rotation(&z, &gram)?;
         }
-        let basis = match prebuilt_raw_basis {
-            Some(basis) => basis,
-            None => build_duchon_basis_designwithworkspace(
-                data,
-                centers.view(),
-                hybrid_length_scale,
-                spec.power,
-                spec.nullspace_order,
-                aniso.as_deref(),
-                frozen_radial_reparam.as_ref(),
-                realized_spectral_basis
-                    .as_ref()
-                    .and_then(DuchonSpectralBasis::kernel_transform),
-                workspace,
-            )?,
+        let basis = match &radial_reparam {
+            Some(v) => transform_leading_columns(raw, v)?,
+            None => raw,
         };
         let identifiability_transform =
             spec.identifiability.transform(basis.ncols(), "Duchon", || {
@@ -616,13 +477,9 @@ fn build_duchon_basis_uncached(
     };
     // Each penalty has its own λ: the norm of the kernel (`Primary`), the slopes of the polynomials
     // (`DoublePenaltyNullspace`) and the lower orders.
-    let mut candidates = duchon_native_penalty_candidates_with_curvature(
-        centers.view(),
-        hybrid_length_scale,
-        spec.power,
-        spec.nullspace_order,
-        aniso.as_deref(),
-        &kernel_transform,
+    let mut candidates = duchon_native_penalty_candidates(
+        &kernel,
+        &rotated(&radial_reparam),
         identifiability_transform.as_ref(),
         spectral_bending_penalty.as_ref(),
     )?;
@@ -636,7 +493,7 @@ fn build_duchon_basis_uncached(
             spec.nullspace_order,
             aniso.is_some(),
             identifiability_transform.as_ref(),
-            frozen_radial_reparam.as_ref(),
+            radial_reparam.as_ref(),
             workspace,
         )?);
     }
@@ -657,7 +514,7 @@ fn build_duchon_basis_uncached(
             identifiability_transform,
             input_scale: crate::IsotropicScale::ONE,
             aniso_log_scales: aniso,
-            radial_reparam: frozen_radial_reparam,
+            radial_reparam,
             spectral_basis: realized_spectral_basis,
         },
     })
@@ -1112,72 +969,6 @@ pub(crate) fn thin_plate_radial_reparam_data_metric(
     let v_full = fast_ab(&w, &p_mat); // k×m, G_c-orthonormal columns
     let keep = thin_plate_retained_radial_indices(&mu);
     Ok((v_full.select(Axis(1), &keep), mu.select(Axis(0), &keep)))
-}
-
-/// What [`duchon_resolve_radial_chart`] finds: the rotation of the kernel columns and the design in
-/// it.
-pub(crate) struct DuchonResolvedRadialChart {
-    /// `V`, or `None` when no kernel column is left to rotate.
-    pub(crate) reparam: Option<Array2<f64>>,
-    /// `[K·Z·V | P]`, or `[K·Z | P]` without a `V`, before the identifiability transform.
-    pub(crate) basis: Array2<f64>,
-}
-
-/// The rotation `V` ([`thin_plate_radial_reparam_data_metric`], #1355) for a spec that carries
-/// none, and the design in it.
-///
-/// Every column and every penalty of a Duchon spline is in the frame `Z·V`. A derivative in the
-/// frame `Z` belongs to a matrix that no fit uses, and it is wrong by a factor of up to 242
-/// (#2638). So whoever needs the frame of `(data, spec)` asks here. The kernel is evaluated once:
-/// the design is `(K·Z)·V` (#1718).
-pub(crate) fn duchon_resolve_radial_chart(
-    data: ArrayView2<'_, f64>,
-    centers: ArrayView2<'_, f64>,
-    spec: &DuchonBasisSpec,
-    aniso: Option<&[f64]>,
-    kernel_transform: &Array2<f64>,
-    workspace: &mut BasisWorkspace,
-) -> Result<DuchonResolvedRadialChart, BasisError> {
-    let hybrid_length_scale = spec.hybrid_length_scale()?;
-    let raw = build_duchon_basis_designwithworkspace(
-        data,
-        centers,
-        hybrid_length_scale,
-        spec.power,
-        spec.nullspace_order,
-        aniso,
-        None,
-        None,
-        workspace,
-    )?;
-    let kernel_cols = kernel_transform.ncols();
-    if kernel_cols == 0 {
-        return Ok(DuchonResolvedRadialChart {
-            reparam: None,
-            basis: raw,
-        });
-    }
-    let kernel_block = raw.slice(s![.., 0..kernel_cols]);
-    let design_gram = data_metric_design_gram(kernel_block);
-    let omega_constrained = duchon_constrained_bending_penalty(
-        centers,
-        hybrid_length_scale,
-        spec.power,
-        spec.nullspace_order,
-        aniso,
-        kernel_transform,
-    )?;
-    let (v, _mu) = thin_plate_radial_reparam_data_metric(&omega_constrained, &design_gram)?;
-    if v.ncols() == 0 {
-        return Ok(DuchonResolvedRadialChart {
-            reparam: None,
-            basis: raw,
-        });
-    }
-    Ok(DuchonResolvedRadialChart {
-        basis: transform_leading_columns(raw, &v)?,
-        reparam: Some(v),
-    })
 }
 
 pub(crate) fn thin_plate_radial_reparam_from_centers(

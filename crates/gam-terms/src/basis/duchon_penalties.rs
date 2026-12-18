@@ -43,167 +43,33 @@ pub fn duchon_cubic_default(dim: usize) -> (DuchonNullspaceOrder, f64) {
     (DuchonNullspaceOrder::Linear, (dim as f64 - 1.0) / 2.0)
 }
 
-/// The bending energy `Ω = α²·ZᵀKZ` in the coefficients of the kernel columns, `K` the kernel at
-/// the pairs of centers and `α` the factor of those columns in the design: the squared norm of the
-/// native space, as in mgcv's `bs="ds"`.
-///
-/// Its exact spectrum is not negative, because the density of the kernel is not. A matrix with a
-/// negative eigenvalue beyond rounding comes from kernel values without digits, and is refused
-/// (#1424).
-pub(crate) fn duchon_constrained_bending_penalty(
-    centers: ArrayView2<'_, f64>,
-    length_scale: Option<f64>,
-    power: f64,
-    nullspace_order: DuchonNullspaceOrder,
-    aniso_log_scales: Option<&[f64]>,
-    kernel_transform: &Array2<f64>,
-) -> Result<Array2<f64>, BasisError> {
-    let (center_kernel, kernel_amp) = duchon_center_kernel_matrix(
-        centers,
-        length_scale,
-        power,
-        nullspace_order,
-        aniso_log_scales,
-        DuchonCenterKernelForm::NullspaceReduced,
-    )?;
-    let bending = fast_ab(&fast_atb(kernel_transform, &center_kernel), kernel_transform);
-    let bending = symmetrize_penalty(&(bending * (kernel_amp * kernel_amp)));
-    // The radial chart drops a mode that is not positive, so it would hide such a matrix. A Cholesky
-    // factor of the matrix lifted by less than the tolerance shows that there is none, for a small
-    // part of the price of the spectrum. The spectrum decides where there is no factor.
-    let largest = bending.diag().iter().copied().fold(0.0_f64, f64::max);
-    let mut lifted = bending.clone();
-    lifted
-        .diag_mut()
-        .mapv_inplace(|value| value + SPECTRAL_NOISE_RELATIVE_TOLERANCE * largest);
-    if gam_linalg::faer_ndarray::FaerCholesky::cholesky(&lifted, Side::Lower).is_err() {
-        duchon_curvature_factor(&bending, bending.nrows())?;
-    }
-    Ok(bending)
-}
-
-/// Which form of the center-pair kernel a consumer needs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DuchonCenterKernelForm {
-    /// The kernel's value, `K_CC[i][j] = φ(r_ij)`: what a Nyström chart of the
-    /// kernel OPERATOR reads, and what the forward design multiplies by `α`.
-    Value,
-    /// The value with the polynomial head the Duchon constraint null space
-    /// annihilates removed in closed form: what `Ω_c = α² Zᵀ K_CC Z` reads.
-    /// The two forms are identical under `Zᵀ · Z` in exact arithmetic, and the
-    /// reduced one is the only one that survives the projection in binary64 at
-    /// a long length scale — see
-    /// [`duchon_hybrid_kernel_nullspace_reduced`] (gam#4558).
-    NullspaceReduced,
-}
-
-/// Exact center-pair kernel values and the chart amplification applied by the
-/// Duchon design. Keeping this assembly in one place guarantees that native
-/// roughness and function-metric penalties see precisely the same center chart.
-pub(crate) fn duchon_center_kernel_value_matrix(
-    centers: ArrayView2<'_, f64>,
-    length_scale: Option<f64>,
-    power: f64,
-    nullspace_order: DuchonNullspaceOrder,
-    aniso_log_scales: Option<&[f64]>,
-) -> Result<(Array2<f64>, f64), BasisError> {
-    duchon_center_kernel_matrix(
-        centers,
-        length_scale,
-        power,
-        nullspace_order,
-        aniso_log_scales,
-        DuchonCenterKernelForm::Value,
-    )
-}
-
-/// [`duchon_center_kernel_value_matrix`] in the caller's choice of form. The
-/// chart amplification `α` is the same object in both: it is the forward
-/// design's amplitude, read from the kernel's VALUE at the frozen reference
-/// pair, and the penalty lives in the coefficient frame that amplitude defines.
-pub(crate) fn duchon_center_kernel_matrix(
-    centers: ArrayView2<'_, f64>,
-    length_scale: Option<f64>,
-    power: f64,
-    nullspace_order: DuchonNullspaceOrder,
-    aniso_log_scales: Option<&[f64]>,
-    form: DuchonCenterKernelForm,
-) -> Result<(Array2<f64>, f64), BasisError> {
-    let dim = centers.ncols();
-    if dim == 0 {
-        crate::bail_invalid_basis!(
-            "Duchon center kernel requires centers with at least one column"
-        );
-    }
-    let k = centers.nrows();
-    let p_order = duchon_p_from_nullspace_order(nullspace_order);
-    let s_int = match length_scale {
-        Some(_) => duchon_hybrid_s_order(power)?,
-        None => duchon_power_to_usize(power),
-    };
-    let pure_poly_coeff = if length_scale.is_none() {
-        Some(PolyharmonicBlockCoeff::new(
-            pure_duchon_block_order(p_order, power),
-            dim,
-        ))
-    } else {
-        None
-    };
-    let coeffs = length_scale
-        .map(|ls| {
-            duchon_inverse_length_scale(ls, "Duchon center kernel")
-                .map(|kappa| duchon_partial_fraction_coeffs(p_order, s_int, kappa))
-        })
-        .transpose()?;
-    let kernel_amp = duchon_kernel_amplification(
-        centers,
-        length_scale,
-        p_order,
-        s_int,
-        dim,
-        aniso_log_scales,
-        coeffs.as_ref(),
-        pure_poly_coeff.as_ref(),
-    );
-    let axis_scales = aniso_log_scales.map(aniso_axis_scales);
-    // The value of the other orders comes from the radial profile, already without `φ(0)`.
-    let reduced = form == DuchonCenterKernelForm::NullspaceReduced
-        && !duchon_hybrid_stable_integral_applies(p_order, s_int, dim);
-
-    // K_CC: kernel value at every center pair (anisotropic distance when set).
-    let mut center_kernel = Array2::<f64>::zeros((k, k));
-    fill_symmetric_from_row_kernel(&mut center_kernel, |i, j| {
-        let r = if let Some(scales) = axis_scales.as_deref() {
-            aniso_distance_rows_with_scales(centers, i, centers, j, scales)
-        } else {
-            euclidean_distance_rows(centers, i, centers, j)
-        };
-        if let Some(ppc) = pure_poly_coeff.as_ref() {
-            // The pure polyharmonic kernel is a single monomial `c·r^{2m−d}`
-            // (times `ln r` in the log case). It carries no origin constant to
-            // lose, so the projection reads it at full relative precision and
-            // there is nothing for the reduction to remove.
-            Ok(ppc.eval(r))
-        } else if let (true, Some(length_scale), Some(coeffs)) =
-            (reduced, length_scale, coeffs.as_ref())
-        {
-            duchon_hybrid_kernel_nullspace_reduced(r, length_scale, p_order, s_int, dim, coeffs)
-        } else {
-            duchon_matern_kernel_general_from_distance(
-                r,
-                length_scale,
-                p_order,
-                s_int,
-                dim,
-                coeffs.as_ref(),
-            )
+impl DuchonKernel {
+    /// The bending energy `Ω = α²·ZᵀKZ` in the coefficients of the kernel columns: the squared norm
+    /// of the native space, as in mgcv's `bs="ds"`.
+    ///
+    /// Its exact spectrum is not negative, because the density of the kernel is not. A matrix with
+    /// a negative eigenvalue beyond rounding comes from kernel values without digits, and is refused
+    /// (#1424).
+    pub(crate) fn bending_penalty(&self, z: &Array2<f64>) -> Result<Array2<f64>, BasisError> {
+        let bending = fast_ab(&fast_atb(z, &self.between_centers_reduced()?), z);
+        let bending = symmetrize_penalty(&(bending * (self.chart.scale * self.chart.scale)));
+        // The rotation of the columns drops a mode that is not positive, so it would hide such a
+        // matrix. A Cholesky factor of the matrix lifted by less than the tolerance shows that there
+        // is none, for a small part of the price of the spectrum. The spectrum decides where there
+        // is no factor.
+        let largest = bending.diag().iter().copied().fold(0.0_f64, f64::max);
+        let mut lifted = bending.clone();
+        lifted
+            .diag_mut()
+            .mapv_inplace(|value| value + SPECTRAL_NOISE_RELATIVE_TOLERANCE * largest);
+        if gam_linalg::faer_ndarray::FaerCholesky::cholesky(&lifted, Side::Lower).is_err() {
+            duchon_curvature_factor(&bending, bending.nrows())?;
         }
-    })?;
-
-    Ok((center_kernel, kernel_amp))
+        Ok(bending)
+    }
 }
 
-/// `A` with `AᵀA = Ω` for the bending energy `omega` ([`duchon_constrained_bending_penalty`]),
+/// `A` with `AᵀA = Ω` for the bending energy `omega` ([`DuchonKernel::bending_penalty`]),
 /// whose small eigenvalues are lifted to [`duchon_range_floor`].
 ///
 /// Without the lift the least curved kernel columns of an ill-conditioned `Ω` count as free, no
@@ -309,14 +175,11 @@ struct NativePenaltyChart<'a> {
 
 impl<'a> NativePenaltyChart<'a> {
     fn new(
-        centers: ArrayView2<'_, f64>,
-        nullspace_order: DuchonNullspaceOrder,
+        kernel: &DuchonKernel,
         z: &'a Array2<f64>,
         identifiability: Option<&'a Array2<f64>>,
     ) -> Self {
-        let polynomials =
-            polynomial_block_from_order(from_mean_of(centers, centers).view(), nullspace_order);
-        Self { z, polynomials, identifiability }
+        Self { z, polynomials: kernel.polynomials(kernel.centers.view()), identifiability }
     }
 
     /// Kernel columns and polynomials, before the identifiability transform.
@@ -399,62 +262,26 @@ fn affine_ridge(size: f64) -> f64 {
     DUCHON_AFFINE_NATIVE_RIDGE_REL * if size > 0.0 { size } else { 1.0 }
 }
 
+/// The penalties of the kernel and of the polynomials' slopes. `bending` is the curvature `Ω` of the
+/// kernel columns `z` when it is known already.
 pub(crate) fn duchon_native_penalty_candidates(
-    centers: ArrayView2<'_, f64>,
-    length_scale: Option<f64>,
-    power: f64,
-    nullspace_order: DuchonNullspaceOrder,
-    aniso_log_scales: Option<&[f64]>,
-    kernel_transform: &Array2<f64>,
+    kernel: &DuchonKernel,
+    z: &Array2<f64>,
     outer_identifiability: Option<&Array2<f64>>,
+    bending: Option<&Array2<f64>>,
 ) -> Result<Vec<PenaltyCandidate>, BasisError> {
-    duchon_native_penalty_candidates_with_curvature(
-        centers,
-        length_scale,
-        power,
-        nullspace_order,
-        aniso_log_scales,
-        kernel_transform,
-        outer_identifiability,
-        None,
-    )
-}
-
-pub(crate) fn duchon_native_penalty_candidates_with_curvature(
-    centers: ArrayView2<'_, f64>,
-    length_scale: Option<f64>,
-    power: f64,
-    nullspace_order: DuchonNullspaceOrder,
-    aniso_log_scales: Option<&[f64]>,
-    kernel_transform: &Array2<f64>,
-    outer_identifiability: Option<&Array2<f64>>,
-    reduced_curvature: Option<&Array2<f64>>,
-) -> Result<Vec<PenaltyCandidate>, BasisError> {
-    if centers.ncols() == 0 {
-        crate::bail_invalid_basis!(
-            "duchon_native_penalty_candidates: centers must have at least one column"
-        );
-    }
-    let n_kernel = kernel_transform.ncols();
-    let omega = match reduced_curvature {
-        Some(curvature) if curvature.dim() != (n_kernel, n_kernel) => {
+    let omega = match bending {
+        Some(bending) if bending.dim() != (z.ncols(), z.ncols()) => {
             crate::bail_dim_basis!(
-                "Duchon reduced spectral curvature has shape {:?}; expected ({n_kernel}, {n_kernel})",
-                curvature.dim()
+                "Duchon reduced spectral curvature has shape {:?}; expected ({1}, {1})",
+                bending.dim(),
+                z.ncols()
             );
         }
-        Some(curvature) => curvature.clone(),
-        None => duchon_constrained_bending_penalty(
-            centers,
-            length_scale,
-            power,
-            nullspace_order,
-            aniso_log_scales,
-            kernel_transform,
-        )?,
+        Some(bending) => bending.clone(),
+        None => kernel.bending_penalty(z)?,
     };
-    let chart =
-        NativePenaltyChart::new(centers, nullspace_order, kernel_transform, outer_identifiability);
+    let chart = NativePenaltyChart::new(kernel, z, outer_identifiability);
     let curvature = duchon_curvature_factor(&omega, chart.columns())?;
     let mut out = vec![chart.primary_of_factor(&curvature)?];
     if !chart.slopes().is_empty() {
@@ -482,15 +309,8 @@ pub(crate) fn build_duchon_native_penalty_psi_derivatives_in_directions(
     workspace: &mut BasisWorkspace,
     directions: &[DuchonPsiDirection],
 ) -> Result<Vec<PenaltyDerivatives>, BasisError> {
-    let length_scale = spec.hybrid_length_scale()?.ok_or_else(|| {
-        BasisError::InvalidInput(
-            "exact Duchon native penalty log-kappa derivatives require hybrid Duchon with \
-             length_scale"
-                .to_string(),
-        )
-    })?;
-    let p_order = duchon_p_from_nullspace_order(spec.nullspace_order);
-    let s_order = spec.hybrid_s_order()?;
+    let (duchon, blended) = DuchonKernel::in_search(centers, spec)?;
+    let exponent = blended.scaling_exponent();
     let (count, dim) = centers.dim();
     // The kernel columns of the design are rotated, so those of the penalty are too (#1355).
     let z = duchon_frozen_radial_chart(
@@ -498,45 +318,19 @@ pub(crate) fn build_duchon_native_penalty_psi_derivatives_in_directions(
         spec,
         "native penalty",
     )?;
-    let kappa = duchon_inverse_length_scale(length_scale, "Duchon native penalty")?;
-    let coeffs = duchon_partial_fraction_coeffs(p_order, s_order, kappa);
-    let aniso = spec.aniso_log_scales.as_deref();
-    let amplification = duchon_kernel_amplification(
-        centers,
-        Some(length_scale),
-        p_order,
-        s_order,
-        dim,
-        aniso,
-        Some(&coeffs),
-        None,
-    );
-
-    let scales = aniso.map(aniso_axis_scales);
     let zero = Array2::<f64>::zeros((count, count));
     let mut kernel = zero.clone();
     let mut kernel_derivatives = vec![[zero.clone(), zero]; directions.len()];
     for i in 0..count {
         for j in i..count {
-            let r = match &scales {
-                Some(scales) => aniso_distance_rows_with_scales(centers, i, centers, j, scales),
-                None => euclidean_distance_rows(centers, i, centers, j),
-            };
-            let squares: Vec<f64> = (0..dim)
-                .map(|axis| {
-                    let scale = scales.as_ref().map_or(1.0, |scales| scales[axis]);
-                    let step = scale * (centers[[i, axis]] - centers[[j, axis]]);
-                    step * step
-                })
-                .collect();
-            let shares = duchon_axis_shares(&squares, r);
-            let core =
-                duchon_radial_core_value_jet(r, length_scale, p_order, s_order, dim, &coeffs)?;
-            kernel[[i, j]] = core.value;
-            kernel[[j, i]] = core.value;
+            let r = duchon.distance(centers.row(i), centers.row(j));
+            let shares = duchon_axis_shares(&duchon.squared_steps(i, j), r);
+            let jets = blended.jets(r)?;
+            kernel[[i, j]] = jets.phi;
+            kernel[[j, i]] = jets.phi;
             for (&direction, [first, second]) in directions.iter().zip(&mut kernel_derivatives) {
                 let (slope, bend) = duchon_direction_derivatives(
-                    direction, core.value, core.first, core.second, core.exponent, r, dim, &shares,
+                    direction, jets.phi, jets.phi_r, jets.phi_rr, exponent, r, dim, &shares,
                 );
                 first[[i, j]] = slope;
                 first[[j, i]] = slope;
@@ -547,19 +341,15 @@ pub(crate) fn build_duchon_native_penalty_psi_derivatives_in_directions(
     }
 
     let kept = filter_penalty_candidates(duchon_native_penalty_candidates(
-        centers,
-        Some(length_scale),
-        spec.power,
-        spec.nullspace_order,
-        aniso,
+        &duchon,
         &z,
         identifiability_transform,
+        None,
     )?)?
     .active;
-    let chart =
-        NativePenaltyChart::new(centers, spec.nullspace_order, &z, identifiability_transform);
+    let chart = NativePenaltyChart::new(&duchon, &z, identifiability_transform);
     let kernel_gauge = gam_problem::Gauge::from_block_transforms(&[z.clone()]);
-    let squared_amplification = amplification * amplification;
+    let squared_amplification = duchon.chart.scale * duchon.chart.scale;
     let curvature = |kernel: &Array2<f64>| {
         kernel_gauge.restrict_penalty(kernel).mapv(|value| value * squared_amplification)
     };
@@ -871,8 +661,10 @@ mod native_penalty_tests {
         let z = kernel_constraint_nullspace(centers.view(), order, &mut workspace.cache)
             .expect("kernel constraint nullspace must build");
         let n_kernel = z.ncols();
+        let kernel =
+            DuchonKernel::new(centers.view(), None, 0.0, order, None).expect("the kernel");
         let candidates =
-            duchon_native_penalty_candidates(centers.view(), None, 0.0, order, None, &z, None)
+            duchon_native_penalty_candidates(&kernel, &z, None, None)
                 .expect("native Duchon penalties must build");
         let primary = candidates
             .iter()
@@ -912,8 +704,10 @@ mod native_penalty_tests {
         let z = kernel_constraint_nullspace(centers.view(), order, &mut workspace.cache)
             .expect("kernel constraint nullspace");
         let n_kernel = z.ncols();
+        let kernel =
+            DuchonKernel::new(centers.view(), None, 0.0, order, None).expect("the kernel");
         let candidates =
-            duchon_native_penalty_candidates(centers.view(), None, 0.0, order, None, &z, None)
+            duchon_native_penalty_candidates(&kernel, &z, None, None)
                 .expect("native Duchon penalties");
         let ridge = candidates
             .iter()
@@ -921,10 +715,9 @@ mod native_penalty_tests {
             .expect("affine Duchon basis must emit a trend ridge");
         let ridge = ridge.matrix.dense() * ridge.normalization_scale;
 
-        let (center_kernel, amplification) =
-            duchon_center_kernel_value_matrix(centers.view(), None, 0.0, order, None)
-                .expect("center kernel");
-        let center_kernel_design = fast_ab(&center_kernel, &z).mapv(|value| value * amplification);
+        let center_kernel = kernel.between_centers().expect("center kernel");
+        let center_kernel_design =
+            fast_ab(&center_kernel, &z).mapv(|value| value * kernel.chart.scale);
         let centered = from_mean_of(centers.view(), centers.view());
         let poly = polynomial_block_from_order(centered.view(), order);
         let mut center_design = Array2::<f64>::zeros((centers.nrows(), n_kernel + poly.ncols()));
@@ -1033,15 +826,9 @@ mod hybrid_high_dim_psd_tests {
         let poly_block = polynomial_block_from_order(centers.view(), nullspace);
         let z = kernel_constraint_nullspace_from_matrix(poly_block.view())
             .expect("kernel null-space basis must build");
-        let omega = duchon_constrained_bending_penalty(
-            centers.view(),
-            Some(1.0),
-            s_order as f64,
-            nullspace,
-            None,
-            &z,
-        )
-        .expect("hybrid constrained bending penalty must build and pass the PSD check");
+        let omega = DuchonKernel::new(centers.view(), Some(1.0), s_order as f64, nullspace, None)
+            .and_then(|kernel| kernel.bending_penalty(&z))
+            .expect("hybrid constrained bending penalty must build and pass the PSD check");
         let sym = symmetrize(&omega);
         let (evals, _) = FaerEigh::eigh(&sym, Side::Lower).expect("eigh");
         let max_abs = evals.iter().copied().fold(0.0_f64, |a, v| a.max(v.abs()));
@@ -1145,28 +932,20 @@ mod hybrid_high_dim_psd_tests {
             let min = evals.iter().copied().fold(f64::INFINITY, f64::min);
             (min, spectral_tolerance(&evals))
         };
-        let (pure_kernel, pure_amp) = duchon_center_kernel_value_matrix(
-            centers.view(),
-            None,
-            s_order as f64,
-            linear,
-            None,
-        )
-        .expect("pure centre kernel must build");
+        let kernel_at = |length_scale: Option<f64>| {
+            let kernel =
+                DuchonKernel::new(centers.view(), length_scale, s_order as f64, linear, None)
+                    .expect("the kernel");
+            (kernel.between_centers().expect("its values between the centers"), kernel.chart.scale)
+        };
+        let (pure_kernel, pure_amp) = kernel_at(None);
         let pure_magnitude = pure_amp * max_abs(&pure_kernel);
         let incumbent_psi_bar = -11.5135_f64;
         let trial_psi_bar = -16.8665_f64;
         let mut restored_at_trial = None;
         for psi_bar in [0.0_f64, -4.0, -8.0, incumbent_psi_bar, -14.19, -15.52825, trial_psi_bar] {
             let length_scale = (-psi_bar).exp();
-            let (raw_kernel, amp) = duchon_center_kernel_value_matrix(
-                centers.view(),
-                Some(length_scale),
-                s_order as f64,
-                linear,
-                None,
-            )
-            .expect("hybrid centre kernel must build");
+            let (raw_kernel, amp) = kernel_at(Some(length_scale));
             let kernel = raw_kernel.mapv(|v| v * amp);
             let omega = project(&kernel);
             let (min_ev, cutoff) = min_eigenvalue_and_cutoff(&omega);
