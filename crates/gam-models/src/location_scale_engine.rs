@@ -1,14 +1,11 @@
-//! Generic exact-joint location-scale machinery shared by the multi-block
-//! families (GAMLSS two-block mean/noise, survival location-scale
-//! threshold/log-sigma, …).
+//! The exact-joint setup of every family with several linear predictors: the
+//! location-scale families (mean and noise, threshold and log-sigma) and the
+//! marginal slopes (marginal index and slope).
 //!
-//! Every location-scale family with several linear predictors needs the same
-//! structural setup for the exact-joint spatial optimizer: concatenate the
-//! per-block anisotropic `log κ` seeds, lower/upper data-aware bounds, project
-//! the seed onto those bounds, and assemble the [`ExactJointHyperSetup`] over
-//! `theta = [rho, psi]`. Only the row likelihood and the meaning of each block
-//! differ across families — the κ-coordinate assembly does not. This module is
-//! the single home for that assembly so improvements to it land once.
+//! The spatial optimizer walks `theta = [rho, psi]`. The seeds and data-aware
+//! bounds of `psi` are those of the predictors one after the other, the seed
+//! projected onto the bounds. Families differ in the row likelihood and in what
+//! a predictor means, not in this.
 
 use crate::fit_orchestration::drivers::{
     ExactJointHyperSetup, spatial_length_scale_term_indices,

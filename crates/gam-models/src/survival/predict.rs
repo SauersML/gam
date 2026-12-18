@@ -11,8 +11,8 @@ use ndarray::{Array1, Array2, ArrayView2, s};
 
 use crate::fit_orchestration::prepare_survival_time_stack;
 use crate::inference::model::{
-    FittedModel as SavedModel, SavedBaselineTimeWiggleRuntime, load_survival_time_basis_config_from_model,
-    survival_baseline_config_from_model,
+    FittedModel as SavedModel, FittedModelError, SavedBaselineTimeWiggleRuntime,
+    load_survival_time_basis_config_from_model, survival_baseline_config_from_model,
 };
 use gam_data::EncodedDataset;
 use crate::model_types::{BlockRole, FittedLinkState, UnifiedFitResult};
@@ -146,7 +146,7 @@ pub enum SurvivalPredictError {
     /// source error keeps its own payload/schema category.
     ModelPayload {
         context: &'static str,
-        source: crate::inference::model::FittedModelError,
+        source: FittedModelError,
     },
 }
 
@@ -1793,16 +1793,15 @@ fn remap_term_collectionspec_columns(
 /// Canonical saved fit result for prediction.
 pub fn fit_result_from_saved_model_for_prediction(
     model: &SavedModel,
-) -> Result<UnifiedFitResult, String> {
+) -> Result<UnifiedFitResult, FittedModelError> {
     saved_fit_result(model).cloned()
 }
 
 /// Borrow the saved canonical fit result, for readers that need no owned copy.
-pub fn saved_fit_result(model: &SavedModel) -> Result<&UnifiedFitResult, String> {
-    model
-        .fit_result
-        .as_ref()
-        .ok_or_else(|| "model is missing canonical fit_result payload; refit".to_string())
+pub fn saved_fit_result(model: &SavedModel) -> Result<&UnifiedFitResult, FittedModelError> {
+    model.fit_result.as_ref().ok_or_else(|| FittedModelError::MissingField {
+        reason: "model is missing canonical fit_result payload; refit".to_string(),
+    })
 }
 
 /// Resolve the saved survival location-scale fit result.

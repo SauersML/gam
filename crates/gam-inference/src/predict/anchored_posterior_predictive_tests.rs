@@ -18,8 +18,8 @@
 
 use crate::predict::test_support::init_parallelism;
 use crate::predict::{
-    BandRequest, FittedModelPredictExt, InferenceCovarianceMode, PosteriorPrediction, PredictInput,
-    RowTerms, with_posterior,
+    BandRequest, InferenceCovarianceMode, PosteriorPrediction, PredictInput, RowTerms,
+    with_posterior,
 };
 use gam_data::encode_recordswith_inferred_schema;
 use gam_linalg::faer_ndarray::FaerEigh;

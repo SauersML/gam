@@ -7,8 +7,7 @@
 
 use crate::inference::coefficient_layout::coefficient_names;
 use crate::inference::model::{
-    FittedFamily, FittedModel, FittedModelError, GroupMetadata, PredictModelClass,
-    SavedDeploymentExtension,
+    FittedFamily, FittedModel, GroupMetadata, PredictModelClass, SavedDeploymentExtension,
 };
 use crate::survival::predict::{fit_result_from_saved_model_for_prediction, saved_fit_result};
 use crate::report::{
@@ -83,30 +82,20 @@ fn representative_data_from_ranges(
     data
 }
 
-/// Build the mgcv-style per-smooth significance table for the FFI summary.
+/// The mgcv-style per-smooth significance table for the FFI summary.
 ///
-/// This is marshalling, not a second summary: the table comes from
-/// `gam_solve::estimate::smooth_term_summary_rows`, the one walk of the
-/// fit's penalty layout that the in-process CLI summary also uses (#2470).
+/// The rows come from `gam_solve::estimate::smooth_term_summary_rows`, the one walk
+/// of the fit's penalty layout, which the in-process CLI summary also uses (#2470).
 /// Every row carries the variance-component score test of its term
 /// (`gam_terms::inference::smooth_score_test`), or the typed reason it cannot be
 /// computed.
 ///
-/// The "Mirrors `main.rs::build_model_summary`'s smooth-term loop" this
-/// sentence used to open with was accurate and was the problem: a comment
-/// asserting parity between two implementations is the marker for a wiring that
-/// should have had one.
-///
-/// `Ok(rows)` is the table (empty exactly when the model has no smooth or
-/// random-effect terms). `Err(reason)` is every other way the table can be
-/// absent — a model saved without `resolved_termspec` or training feature
-/// ranges, a frozen spec that fails validation, or a frozen-basis design
-/// replay that fails — and the caller publishes that reason as
-/// `smooth_terms_unavailable` next to the empty table. `summary()` still
-/// succeeds; what it no longer does is report an absence without its reason.
-/// The replay failure in particular used to be swallowed to an empty vector,
-/// which is how a categorical main effect erased every co-fitted `s(x)` row
-/// (#2787): the table looked exactly like "no smooth terms".
+/// `Ok(rows)` is the table, empty exactly when the model has no smooth or
+/// random-effect terms. `Err(reason)` is every other way it can be absent: a model
+/// saved without `resolved_termspec` or training feature ranges, a frozen spec that
+/// fails validation, or a frozen-basis design replay that fails. The caller publishes
+/// the reason as `smooth_terms_unavailable` next to the empty table, because an empty
+/// table alone reads as "no smooth terms" (#2787).
 ///
 /// The parametric rows come from the same replayed designs, through
 /// `gam_solve::estimate::parametric_term_summary_rows`, which the CLI summary
@@ -773,7 +762,7 @@ fn summary_information_criteria(
 /// convergence certificate.
 ///
 /// The error keeps the category of the step that refused: a saved payload this
-/// binary cannot read is a [`FittedModelError`] (a data refusal), a dispersion
+/// binary cannot read is a data refusal, a dispersion
 /// or criterion the engine cannot form is the engine's own [`EstimationError`],
 /// and a fit whose recorded evidence contradicts itself is a fit-result
 /// invariant. Front ends classify the failure from that category (gam#4471).
@@ -781,8 +770,7 @@ pub fn saved_model_summary(model: &FittedModel) -> Result<SummaryPayload, Estima
     if let Some((feature_columns, fit)) = model.saved_residual_cascade()? {
         return Ok(residual_cascade_summary(model, feature_columns, &fit));
     }
-    let fit = fit_result_from_saved_model_for_prediction(model)
-        .map_err(|reason| FittedModelError::MissingField { reason })?;
+    let fit = fit_result_from_saved_model_for_prediction(model)?;
     let tables = summary_term_tables(model, &fit);
     let (parametric_terms, parametric_terms_unavailable) = match tables.parametric {
         Ok(rows) => (rows, None),
@@ -1287,13 +1275,10 @@ pub struct SummaryPayload {
     /// absence names itself in `smooth_terms_unavailable`.
     pub smooth_terms: Vec<SummarySmoothTermRow>,
     /// Why `smooth_terms` could not be built: the model was saved without
-    /// `resolved_termspec` / training feature ranges, the frozen spec failed
-    /// validation, or the frozen-basis design replay failed. Present iff the
-    /// table was omitted for one of those reasons, so an absence is never
-    /// reported without its reason — the same contract as
-    /// `reml_score_unavailable`. A replay failure used to be swallowed into an
-    /// empty table indistinguishable from "no smooth terms", which is how a
-    /// categorical main effect erased every co-fitted `s(x)` row (#2787).
+    /// `resolved_termspec` or training feature ranges, the frozen spec failed
+    /// validation, or the frozen-basis design replay failed. Present iff the table was
+    /// omitted for one of those reasons, as with `reml_score_unavailable`: an empty
+    /// table alone reads as "no smooth terms" (#2787).
     pub smooth_terms_unavailable: Option<String>,
     /// Fitted curvature estimates for any `curv(...)` constant-curvature smooths
     /// (#944). Empty when the model has no constant-curvature term. κ̂ is the

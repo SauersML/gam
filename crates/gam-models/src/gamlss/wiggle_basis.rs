@@ -31,6 +31,24 @@ pub(crate) trait MonotoneWiggleFamily {
         self.wiggle_basiswith_options(q0, BasisOptions::value())
     }
 
+    /// The warp's block at `q0`: its columns are the basis there, on no offset, where `spec` keeps
+    /// them at the index the fit started from.
+    fn warp_geometry(
+        &self,
+        spec: &ParameterBlockSpec,
+        q0: ArrayView1<'_, f64>,
+    ) -> Result<(DesignMatrix, Array1<f64>), String> {
+        let design = self.wiggle_design(q0)?;
+        let (got, expected) = (design.dim(), (spec.design.nrows(), spec.design.ncols()));
+        if got != expected {
+            return Err(GamlssError::DimensionMismatch {
+                reason: format!("the warp's design is {got:?}, its block expects {expected:?}"),
+            }
+            .into());
+        }
+        Ok((DesignMatrix::from(design), Array1::zeros(got.0)))
+    }
+
     /// The bases `B, B′, …` through derivative `channels − 1`, and at every row
     /// the derivatives of `q` in `q0` of orders one to `channels`, zero past them.
     fn wiggle_taylor(

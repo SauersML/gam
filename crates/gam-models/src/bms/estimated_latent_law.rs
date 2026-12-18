@@ -126,18 +126,7 @@ pub(crate) fn conditional_law_evidence(
             "conditional latent-law test requires positive finite total weight".to_string(),
         );
     }
-    let mean = z
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * zi)
-        .sum::<f64>()
-        / total_weight;
-    let var = z
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * (zi - mean) * (zi - mean))
-        .sum::<f64>()
-        / total_weight;
+    let (mean, var) = weighted_mean_and_variance(z.view(), weights.view(), total_weight);
     if !(var.is_finite() && var > 0.0) {
         // A constant score has no conditional law to move; whatever consumes it
         // refuses it for what it is.

@@ -54,52 +54,8 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 /// A file is read only at exactly this version; any other version, and any
 /// document that is not a `gam` envelope, is refused by name and must be
 /// refitted. Bump it whenever the on-wire shape or the meaning of any saved
-/// field changes, so that a reader never decodes a file it would misread.
-/// Since 42 a file states each fact once, and an unknown field is refused. 43
-/// has no exact spline scan any more. 44 records where the posterior of a
-/// curved-link fit is centred (`FitArtifacts::posterior_center`) and no longer
-/// stores `rho_posterior`. 45 stores a residual cascade as its basis, its
-/// coefficients and the sparse posterior precision. 46 changes several things
-/// at once:
-/// * a constrained fit's smoothing-corrected law is one Gaussian of covariance
-///   `Σ + C`, truncated once, in place of a mixture of truncated laws;
-/// * a multiscale measure-jet smooth has an affine head, whose rows stand below
-///   those of the centers in its saved transform;
-/// * a fit's deviance is stored in place of the penalized residual, and
-///   `used_device`, which was false in every fit, no longer is;
-/// * a standard fit's learned link is kept in the coefficients of a
-///   [`CentredWarp`], without a shift of its index;
-/// * the influence columns of a survival marginal-slope fit are no longer stored;
-/// * the pooled `floor` of a local latent law is stored beside its `bandwidth`,
-///   without a choice of rule.
-///
-/// 47 stores every constraint row that a truncated law reaches: the rows beside
-/// the retained ones are walls `c·u ≥ t` on their coordinates. It has one kind of term for
-/// all effects of factor levels and their combinations, and the coefficients of a smooth in
-/// the coordinates its own chart gives them. The working model of a Gaussian location-scale fit
-/// has the expected information.
-///
-/// 48 keeps a root of each covariance beside it (`FitArtifacts::covariance_roots`).
-///
-/// 49 stores for how many smoothing parameters the correction is only of first order.
-///
-/// 50 stores what the posterior's nearest normal adds to the covariances beside its centre.
-///
-/// 51 keeps roots of the covariances of the posterior's nearest normal instead.
-///
-/// 52 stores the curvature that a constrained posterior was given across its bounds
-/// (`added_curvature`), and no boundary-mode approximation.
-///
-/// 53 stores which bounds hold the mode of a constrained fit.
-///
-/// 54 has no anchor correction beside a score warp or a link deviation, which no fit made.
-///
-/// 55 keeps a score warp and a link deviation as the tables the fit evaluates, of any degree.
-///
-/// 56 averages over the smoothing parameters of a fit without a dense covariance too, and keeps what
-/// that narrows beside what it widens (`SmoothingFactors`).
-///
-/// 57 has no `sas` link and keeps a beta-logistic one as its two parameters.
+/// field changes, so that a reader never decodes a file it would misread. A file
+/// states each fact once, and an unknown field is refused.
 pub const MODEL_PAYLOAD_VERSION: u32 = 57;
 
 /// Exact topology required to replay a saved survival location-scale fit.
@@ -3641,12 +3597,10 @@ mod tests {
         payload
     }
 
-    /// #1064 regression: a dispersion location-scale (#913) payload must be
-    /// classified as `DispersionLocationScale` at every predict-path entry —
-    /// both `from_payload` (load) and `predict_model_class` (runtime) — and never
-    /// fall through to the binomial threshold-scale class. Before the fix the
-    /// non-Gaussian `else` arm mis-routed every dispersion model to
-    /// `BinomialLocationScale`, predicting the wrong family/link.
+    /// #1064: a dispersion location-scale (#913) payload is classified as
+    /// `DispersionLocationScale` at both predict-path entries, `from_payload`
+    /// (load) and `predict_model_class` (runtime), never as the binomial
+    /// threshold-scale class.
     #[test]
     fn dispersion_location_scale_payload_is_not_classified_binomial() {
         let model = FittedModel::from_payload(gamma_dispersion_location_scale_payload());
@@ -3743,9 +3697,7 @@ mod tests {
     /// treatment wherever it sits: on the mean surface, on the noise/scale
     /// surface, or wrapped in a numeric `by=`. Longitude is periodic and is
     /// never clipped; latitude is clipped to the manifold bounds `[-90, 90]`,
-    /// not to the sampled latitude range. The periodic and latitude collectors
-    /// used to read only the bare mean-surface smooths, so a noise-surface or
-    /// `by=`-wrapped sphere had both axes clamped to the training box.
+    /// not to the sampled latitude range.
     #[test]
     fn axis_clip_treats_noise_and_by_wrapped_sphere_like_a_mean_sphere() {
         use gam_terms::basis::SphericalSplineBasisSpec;

@@ -49,13 +49,15 @@ use gam_models::survival::predict::{
 };
 use gam_models::survival::{
     LatentSurvivalPosterior, PenaltyBlock, PenaltyBlocks, SurvivalBaselineOffsets,
-    SurvivalLocationScalePosterior, SurvivalTimeCovarInputs, WorkingModelSurvival,
-    covariate_penalty_blocks, survival_event_code_from_value,
+    SurvivalLocationScalePosterior, SurvivalMarginalSlopePosterior, SurvivalTimeCovarInputs,
+    WorkingModelSurvival, covariate_penalty_blocks, survival_event_code_from_value,
 };
 use gam_models::fit_orchestration::drivers::BoundedTangent;
+use gam_models::fit_orchestration::{FitFailure, WorkflowError};
 use gam_models::gamlss::{LocationScalePosterior, SavedRows};
 use gam_models::transformation_normal::TransformationNormalPosterior;
 use gam_models::inference::model::FittedEstimator;
+use gam_models::inference::predict_input::build_predict_input_for_model;
 use gam_models::inference::model_payload_builders::RealizedRawPenaltyTopology;
 use gam_models::wiggle::{
     CentredWarp, buildwiggle_block_input_from_orders, split_wiggle_penalty_orders,
@@ -70,14 +72,16 @@ use gam_terms::term_builder::resolve_role_col;
 fn sampling_sqrt_covariance_scale(
     fit: &UnifiedFitResult,
     context: &str,
-) -> Result<f64, String> {
-    let scale = fit
-        .coefficient_covariance_scale()
-        .map_err(|err| format!("{context}: cannot resolve coefficient-covariance scale: {err}"))?;
+) -> Result<f64, FitFailure> {
+    let scale = fit.coefficient_covariance_scale().map_err(|err| {
+        FitFailure::input(format!(
+            "{context}: cannot resolve coefficient-covariance scale: {err}"
+        ))
+    })?;
     if !(scale.is_finite() && scale > 0.0) {
-        return Err(format!(
+        return Err(FitFailure::input(format!(
             "{context}: posterior sampling requires a finite strictly-positive coefficient-covariance scale, got {scale}"
-        ));
+        )));
     }
     Ok(scale.sqrt())
 }
@@ -85,24 +89,29 @@ fn sampling_sqrt_covariance_scale(
 fn resolved_fit_dispersion(
     fit: &UnifiedFitResult,
     context: &str,
-) -> Result<gam_problem::Dispersion, String> {
+) -> Result<gam_problem::Dispersion, FitFailure> {
     if let Some(dispersion) = fit.dispersion() {
         return Ok(dispersion);
     }
     let family = fit.likelihood_family.as_ref().ok_or_else(|| {
-        format!("{context}: fit has no engine-level family and no scalar dispersion")
+        FitFailure::input(format!(
+            "{context}: fit has no engine-level family and no scalar dispersion"
+        ))
     })?;
+    let invalid_scale = |err: gam_problem::InvalidLikelihoodScale| {
+        FitFailure::input(format!("{context}: invalid fitted likelihood scale: {err}"))
+    };
     let likelihood = gam_problem::GlmLikelihoodSpec::try_new(family.clone(), fit.likelihood_scale)
-        .map_err(|err| format!("{context}: invalid fitted likelihood scale: {err}"))?;
+        .map_err(invalid_scale)?;
     let profiled_standard_deviation = matches!(
-        likelihood
-            .resolved_scale()
-            .map_err(|err| format!("{context}: invalid fitted likelihood scale: {err}"))?,
+        likelihood.resolved_scale().map_err(invalid_scale)?,
         gam_problem::ResolvedLikelihoodScale::ProfiledGaussian
     )
     .then_some(fit.standard_deviation);
     gam_solve::estimate::dispersion_from_likelihood(&likelihood, profiled_standard_deviation)
-        .map_err(|err| format!("{context}: cannot resolve fitted dispersion: {err}"))
+        .map_err(|err| {
+            FitFailure::from(err).context(format!("{context}: cannot resolve fitted dispersion"))
+        })
 }
 
 /// Resolve the fitted prior-weights column for saved-model sampling.
@@ -115,15 +124,16 @@ fn saved_prior_weights(
     model: &SavedModel,
     data: ArrayView2<'_, f64>,
     col_map: &HashMap<String, usize>,
-) -> Result<Array1<f64>, String> {
+) -> Result<Array1<f64>, WorkflowError> {
     match model.weight_column.as_deref() {
         Some(name) => {
             let idx = resolve_role_col(col_map, name, "weights")?;
             let w = data.column(idx).to_owned();
             if !w.iter().all(|v| v.is_finite() && *v >= 0.0) {
-                return Err(format!(
-                    "sample: prior-weights column '{name}' contains negative or non-finite values"
-                ));
+                return Err(WorkflowError::InvalidData {
+                    column: name.to_string(),
+                    problem: "holds the prior weights, which must be finite and not negative".to_string(),
+                });
             }
             Ok(w)
         }
@@ -140,7 +150,7 @@ fn saved_offset(
     column: Option<&str>,
     data: ArrayView2<'_, f64>,
     col_map: &HashMap<String, usize>,
-) -> Result<Option<Array1<f64>>, String> {
+) -> Result<Option<Array1<f64>>, WorkflowError> {
     match column {
         Some(name) => {
             let idx = resolve_role_col(col_map, name, "offset")?;
@@ -155,8 +165,8 @@ fn saved_offsets(
     model: &SavedModel,
     data: ArrayView2<'_, f64>,
     col_map: &HashMap<String, usize>,
-) -> Result<[Array1<f64>; 2], String> {
-    let offset = |column: &Option<String>| -> Result<Array1<f64>, String> {
+) -> Result<[Array1<f64>; 2], WorkflowError> {
+    let offset = |column: &Option<String>| -> Result<Array1<f64>, WorkflowError> {
         Ok(saved_offset(column.as_deref(), data, col_map)?
             .unwrap_or_else(|| Array1::zeros(data.nrows())))
     };
@@ -170,21 +180,23 @@ fn saved_event_codes(
     data: ArrayView2<'_, f64>,
     col_map: &HashMap<String, usize>,
     causes: usize,
-) -> Result<Array1<u8>, String> {
+) -> Result<Array1<u8>, WorkflowError> {
     let name = model
         .survival_event
         .as_ref()
-        .ok_or("survival model missing event column metadata")?;
+        .ok_or_else(|| FitFailure::input("survival model missing event column metadata"))?;
     let events = data
         .column(resolve_role_col(col_map, name, "event")?)
         .iter()
         .enumerate()
         .map(|(row, &value)| survival_event_code_from_value(value, row))
-        .collect::<Result<Array1<u8>, _>>()?;
+        .collect::<Result<Array1<u8>, _>>()
+        .map_err(FitFailure::input)?;
     if let Some(code) = events.iter().find(|&&code| usize::from(code) > causes) {
-        return Err(format!(
+        return Err(FitFailure::input(format!(
             "the event column has an event of type {code}, but the model was fitted to {causes}"
-        ));
+        ))
+        .into());
     }
     Ok(events)
 }
@@ -202,21 +214,21 @@ fn saved_event_codes(
 ///   the coefficients of a learned link.
 /// * `Survival`: a Royston-Parmar or Weibull fit runs reflective HMC on its exact
 ///   posterior, inside the cone its time coefficients were fitted on, once for each
-///   event type. So do a location-scale and a latent fit on their own. Marginal-slope
-///   survival models draw the Laplace posterior.
+///   event type. So do a location-scale, a latent and a marginal-slope fit on their own. A
+///   marginal slope with several scores draws the Laplace posterior.
 /// * Location-scale models run the same sampler on their exact posterior, with the
 ///   coefficients of a link wiggle inside their constraints.
 /// * Transformation-normal models run it on theirs, inside the cone where the transformation
 ///   rises.
-/// * Bernoulli marginal-slope models draw the Laplace posterior, truncated to the persisted
-///   coefficient cone whenever the fit certified one.
+/// * Bernoulli marginal-slope models run it on theirs, with the law of the score that the fit
+///   used, inside the cone where a warp of the score or a deviation of the link rises.
 pub fn sample_saved_model(
     model: &SavedModel,
     data: ArrayView2<'_, f64>,
     col_map: &HashMap<String, usize>,
     training_headers: Option<&Vec<String>>,
     cfg: &SamplingConfig,
-) -> Result<PosteriorSamples, String> {
+) -> Result<PosteriorSamples, WorkflowError> {
     // Every model class refuses the same draw counts, before any sampler runs (#399).
     cfg.validate()?;
     match model.predict_model_class() {
@@ -231,16 +243,8 @@ pub fn sample_saved_model(
         | PredictModelClass::DispersionLocationScale => {
             sample_location_scale(model, data, col_map, training_headers, cfg)
         }
-        // This class has no exact sampler and draws from the Laplace
-        // (Gaussian) approximation of the posterior around the fitted
-        // joint mode, using the saved penalised Hessian. This is the
-        // standard "Bayesian credible interval" surface used by mgcv
-        // and similar packages: it drops higher-order posterior shape
-        // but lets every downstream consumer (credible intervals,
-        // posterior predictive, etc.) keep working uniformly across
-        // model classes.
         PredictModelClass::BernoulliMarginalSlope => {
-            sample_approximation(model, cfg, "bernoulli marginal-slope posterior")
+            sample_marginal_slope(model, data, col_map, training_headers, cfg)
         }
         PredictModelClass::TransformationNormal => {
             sample_transformation_normal(model, data, col_map, training_headers, cfg)
@@ -255,9 +259,11 @@ pub fn sample_saved_model(
 fn refuse_withheld_covariance(
     fit: &UnifiedFitResult,
     rationale: &str,
-) -> Result<(), String> {
+) -> Result<(), FitFailure> {
     match fit.artifacts.covariance_declined.as_ref() {
-        Some(declined) => Err(format!("{rationale}: {}", declined.explain())),
+        Some(declined) => {
+            Err(FitFailure::input(format!("{rationale}: {}", declined.explain())))
+        }
         None => Ok(()),
     }
 }
@@ -281,18 +287,19 @@ pub(crate) fn sample_normal_approximation(
     model: &SavedModel,
     cfg: &SamplingConfig,
     rationale: &'static str,
-) -> Result<PosteriorSamples, String> {
+) -> Result<PosteriorSamples, WorkflowError> {
     let fit = fit_result_from_saved_model_for_prediction(model)?;
     refuse_withheld_covariance(&fit, rationale)?;
     let mut mode = fit.beta.clone();
-    if let Some(shift) = fit.posterior_shift().map_err(|error| error.to_string())? {
+    if let Some(shift) = fit.posterior_shift()? {
         mode += shift;
     }
     let p = mode.len();
     if p == 0 {
-        return Err(format!(
+        return Err(FitFailure::input(format!(
             "{rationale}: cannot sample from an empty coefficient vector"
-        ));
+        ))
+        .into());
     }
     // The draws must describe the SAME posterior that `summary()` and the
     // default `predict(interval=...)` publish (gam#2777). A REML fit with a
@@ -313,13 +320,15 @@ pub(crate) fn sample_normal_approximation(
     let published = |covariance: &Array2<f64>, source: InferenceCovarianceMode| {
         let label = source.as_str();
         if covariance.dim() != (p, p) {
-            return Err(format!(
+            return Err(FitFailure::input(format!(
                 "{rationale}: {label} covariance is {:?}, expected {p}x{p}",
                 covariance.dim()
-            ));
+            )));
         }
         let factor = covariance.cholesky(Side::Lower).map_err(|err| {
-            format!("{rationale}: Cholesky factorisation of the {label} covariance failed: {err:?}")
+            FitFailure::numerical(format!(
+                "{rationale}: Cholesky factorisation of the {label} covariance failed: {err:?}"
+            ))
         })?;
         Ok((factor.lower_triangular(), source))
     };
@@ -337,10 +346,10 @@ pub(crate) fn sample_normal_approximation(
         (None, Some(conditional)) => published(conditional, InferenceCovarianceMode::Conditional)?,
         (None, None) => {
             let h = fit.penalized_hessian().ok_or_else(|| {
-                format!(
-                    "{rationale}: posterior fallback requires the explicit penalised Hessian; \
-                     refit with exact geometry export to enable posterior sampling for this class."
-                )
+                FitFailure::input(format!(
+                    "{rationale}: the fit saved neither a covariance nor the penalised Hessian; \
+                     refit the model"
+                ))
             })?;
             // `penalized_hessian` is stored unscaled. To draw Laplace
             // approximations of `N(mode, cov_scale·H⁻¹)` the draw is
@@ -359,18 +368,19 @@ pub(crate) fn sample_normal_approximation(
             // bounded-coefficient path (gam#1514).
             let sqrt_cov_scale = sampling_sqrt_covariance_scale(&fit, rationale)?;
             if h.nrows() != p || h.ncols() != p {
-                return Err(format!(
+                return Err(FitFailure::input(format!(
                     "{rationale}: penalised Hessian is {}x{}, expected {}x{}",
                     h.nrows(),
                     h.ncols(),
                     p,
                     p
-                ));
+                ))
+                .into());
             }
             let chol = h.cholesky(Side::Lower).map_err(|err| {
-                format!(
+                FitFailure::numerical(format!(
                     "{rationale}: Cholesky factorisation of the penalised Hessian failed: {err:?}"
-                )
+                ))
             })?;
             let lower = chol.lower_triangular();
             // A squared pivot within the rounding of the sum it was subtracted
@@ -379,10 +389,11 @@ pub(crate) fn sample_normal_approximation(
             if let Some(free) = lower.rows().into_iter().enumerate().position(|(i, row)| {
                 row[i] * row[i] <= p as f64 * f64::EPSILON * row.dot(&row)
             }) {
-                return Err(format!(
+                return Err(FitFailure::input(format!(
                     "{rationale}: the penalised Hessian does not determine coefficient {free} \
                      given the ones before it, so the posterior has no finite spread along it"
-                ));
+                ))
+                .into());
             }
             let root =
                 back_substitution_lower_transpose_matrix(&lower, &Array2::eye(p)) * sqrt_cov_scale;
@@ -416,7 +427,7 @@ pub(crate) fn sample_normal_approximation(
 fn saved_cone<'a>(
     model: &SavedModel,
     fit: &'a UnifiedFitResult,
-) -> Result<Option<&'a ConstrainedPosteriorGeometry>, String> {
+) -> Result<Option<&'a ConstrainedPosteriorGeometry>, FitFailure> {
     let saved = fit.geometry.as_ref().and_then(|geometry| geometry.constrained_posterior.as_ref());
     let declared = model.has_link_wiggle()
         || model.resolved_termspec.as_ref().is_some_and(|spec| {
@@ -426,11 +437,10 @@ fn saved_cone<'a>(
                 || spec.smooth_terms.iter().any(|term| !term.shape.is_none())
         });
     if declared && saved.is_none() {
-        return Err(
+        return Err(FitFailure::input(
             "the model constrains its coefficients but its fit saved no posterior cut to the \
-             constraints, and draws that ignore them would leave them; refit the model"
-                .to_string(),
-        );
+             constraints, and draws that ignore them would leave them; refit the model",
+        ));
     }
     Ok(saved)
 }
@@ -441,9 +451,9 @@ fn sample_approximation(
     model: &SavedModel,
     cfg: &SamplingConfig,
     rationale: &'static str,
-) -> Result<PosteriorSamples, String> {
+) -> Result<PosteriorSamples, WorkflowError> {
     let fit = fit_result_from_saved_model_for_prediction(model)?;
-    match saved_cone(model, &fit).map_err(|reason| format!("{rationale}: {reason}"))? {
+    match saved_cone(model, &fit).map_err(|failure| failure.context(rationale))? {
         Some(_) => sample_saved_posterior(&fit, cfg, None),
         None => sample_normal_approximation(model, cfg, rationale),
     }
@@ -459,17 +469,17 @@ fn sample_location_scale(
     col_map: &HashMap<String, usize>,
     training_headers: Option<&Vec<String>>,
     cfg: &SamplingConfig,
-) -> Result<PosteriorSamples, String> {
+) -> Result<PosteriorSamples, WorkflowError> {
     let fit = fit_result_from_saved_model_for_prediction(model)?;
     if *model.estimator() != FittedEstimator::Likelihood
         || fit.artifacts.jeffreys_arming_evidence.is_some()
     {
         return sample_approximation(model, cfg, "location-scale posterior");
     }
-    saved_cone(model, &fit).map_err(|reason| format!("location-scale posterior: {reason}"))?;
+    saved_cone(model, &fit).map_err(|failure| failure.context("location-scale posterior"))?;
     let rows = saved_rows(model, data, col_map, training_headers)?;
     let posterior = LocationScalePosterior::of_saved(model, rows)
-        .map_err(|reason| format!("location-scale posterior: {reason}"))?;
+        .map_err(|reason| FitFailure::input(format!("location-scale posterior: {reason}")))?;
     let chain = || -> LogDensity<'_> {
         Box::new(|beta, gradient| posterior.log_density(beta, gradient))
     };
@@ -483,14 +493,50 @@ fn sample_transformation_normal(
     col_map: &HashMap<String, usize>,
     training_headers: Option<&Vec<String>>,
     cfg: &SamplingConfig,
-) -> Result<PosteriorSamples, String> {
+) -> Result<PosteriorSamples, WorkflowError> {
     let fit = fit_result_from_saved_model_for_prediction(model)?;
     let rows = saved_rows(model, data, col_map, training_headers)?;
     let posterior = TransformationNormalPosterior::of_saved(model, rows)
-        .map_err(|reason| format!("transformation-normal posterior: {reason}"))?;
+        .map_err(|reason| {
+            FitFailure::input(format!("transformation-normal posterior: {reason}"))
+        })?;
     let chain = || -> LogDensity<'_> {
         Box::new(|beta, gradient| posterior.log_density(beta, gradient))
     };
+    sample_saved_posterior(&fit, cfg, Some(&chain))
+}
+
+/// Draws of a Bernoulli marginal-slope model from its own likelihood. A fit that armed its
+/// Jeffreys prior stays with the approximation, since the density has no such term.
+fn sample_marginal_slope(
+    model: &SavedModel,
+    data: ArrayView2<'_, f64>,
+    col_map: &HashMap<String, usize>,
+    training_headers: Option<&Vec<String>>,
+    cfg: &SamplingConfig,
+) -> Result<PosteriorSamples, WorkflowError> {
+    const CONTEXT: &str = "marginal-slope posterior";
+    let fit = fit_result_from_saved_model_for_prediction(model)?;
+    if fit.artifacts.jeffreys_arming_evidence.is_some() {
+        return sample_approximation(model, cfg, CONTEXT);
+    }
+    saved_cone(model, &fit).map_err(|failure| failure.context(CONTEXT))?;
+    let rows = saved_rows(model, data, col_map, training_headers)?;
+    let input = build_predict_input_for_model(
+        model,
+        data,
+        col_map,
+        training_headers,
+        &rows.offset,
+        &rows.offset_noise,
+        model.noise_offset_column.is_some(),
+    )?;
+    let posterior = model
+        .bernoulli_marginal_slope_predictor()
+        .map_err(FitFailure::input)?
+        .saved_posterior(&fit, &input, &rows.response, &rows.prior_weights)
+        .map_err(|error| FitFailure::from(error).context(CONTEXT))?;
+    let chain = || -> LogDensity<'_> { Box::new(posterior.log_density()) };
     sample_saved_posterior(&fit, cfg, Some(&chain))
 }
 
@@ -500,7 +546,7 @@ fn saved_rows<'a>(
     data: ArrayView2<'a, f64>,
     col_map: &'a HashMap<String, usize>,
     training_headers: Option<&'a Vec<String>>,
-) -> Result<SavedRows<'a>, String> {
+) -> Result<SavedRows<'a>, WorkflowError> {
     let response = parse_formula(&model.formula)?.response;
     let response = data.column(resolve_role_col(col_map, &response, "response")?).to_owned();
     let [offset, offset_noise] = saved_offsets(model, data, col_map)?;
@@ -523,15 +569,15 @@ fn sample_survival_location_scale(
     col_map: &HashMap<String, usize>,
     training_headers: Option<&Vec<String>>,
     cfg: &SamplingConfig,
-) -> Result<PosteriorSamples, String> {
+) -> Result<PosteriorSamples, WorkflowError> {
     const CONTEXT: &str = "location-scale survival posterior";
     let fit = fit_result_from_saved_model_for_prediction(model)?;
     if fit.artifacts.jeffreys_arming_evidence.is_some() {
         return sample_approximation(model, cfg, CONTEXT);
     }
-    saved_cone(model, &fit).map_err(|reason| format!("{CONTEXT}: {reason}"))?;
+    saved_cone(model, &fit).map_err(|failure| failure.context(CONTEXT))?;
     let posterior = survival_location_scale_posterior(model, data, col_map, training_headers)
-        .map_err(|reason| format!("{CONTEXT}: {reason}"))?;
+        .map_err(|error| FitFailure::from(error).context(CONTEXT))?;
     let chain = || -> LogDensity<'_> {
         Box::new(|beta, gradient| posterior.log_density(beta, gradient))
     };
@@ -543,11 +589,12 @@ fn survival_location_scale_posterior(
     data: ArrayView2<'_, f64>,
     col_map: &HashMap<String, usize>,
     training_headers: Option<&Vec<String>>,
-) -> Result<SurvivalLocationScalePosterior, String> {
+) -> Result<SurvivalLocationScalePosterior, WorkflowError> {
     let rows = saved_survival_rows(model, data, col_map, training_headers)?;
     let events = saved_event_codes(model, data, col_map, 1)?.mapv(f64::from);
     let weights = saved_prior_weights(model, data, col_map)?;
     SurvivalLocationScalePosterior::of_saved(model, rows, events, weights)
+        .map_err(|reason| FitFailure::input(reason).into())
 }
 
 /// Draws of a latent survival model from its own likelihood. A fit that armed its Jeffreys prior
@@ -558,18 +605,49 @@ fn sample_latent_survival(
     col_map: &HashMap<String, usize>,
     training_headers: Option<&Vec<String>>,
     cfg: &SamplingConfig,
-) -> Result<PosteriorSamples, String> {
+) -> Result<PosteriorSamples, WorkflowError> {
     const CONTEXT: &str = "latent survival posterior";
     let fit = fit_result_from_saved_model_for_prediction(model)?;
     if fit.artifacts.jeffreys_arming_evidence.is_some() {
         return sample_approximation(model, cfg, CONTEXT);
     }
-    saved_cone(model, &fit).map_err(|reason| format!("{CONTEXT}: {reason}"))?;
+    saved_cone(model, &fit).map_err(|failure| failure.context(CONTEXT))?;
     let rows = saved_survival_rows(model, data, col_map, training_headers)?;
     let events = saved_event_codes(model, data, col_map, 1)?;
     let weights = saved_prior_weights(model, data, col_map)?;
     let posterior = LatentSurvivalPosterior::of_saved(model, rows, events, weights)
-        .map_err(|reason| format!("{CONTEXT}: {reason}"))?;
+        .map_err(|reason| FitFailure::input(format!("{CONTEXT}: {reason}")))?;
+    let chain = || -> LogDensity<'_> {
+        Box::new(|beta, gradient| posterior.log_density(beta, gradient))
+    };
+    sample_saved_posterior(&fit, cfg, Some(&chain))
+}
+
+/// Draws of a marginal-slope survival model from its own likelihood.
+///
+/// Two kinds of fit stay with the approximation. One armed its Jeffreys prior, a term the density
+/// does not have. The other is anchored on the joint law of several scores, and its rows are not
+/// rebuilt from a saved model (#2929).
+fn sample_survival_marginal_slope(
+    model: &SavedModel,
+    data: ArrayView2<'_, f64>,
+    col_map: &HashMap<String, usize>,
+    training_headers: Option<&Vec<String>>,
+    cfg: &SamplingConfig,
+) -> Result<PosteriorSamples, WorkflowError> {
+    const CONTEXT: &str = "survival marginal-slope posterior";
+    let fit = fit_result_from_saved_model_for_prediction(model)?;
+    if fit.artifacts.jeffreys_arming_evidence.is_some()
+        || model.survival_marginal_slope_joint_latent_law.is_some()
+    {
+        return sample_approximation(model, cfg, CONTEXT);
+    }
+    saved_cone(model, &fit).map_err(|failure| failure.context(CONTEXT))?;
+    let rows = saved_survival_rows(model, data, col_map, training_headers)?;
+    let events = saved_event_codes(model, data, col_map, 1)?.mapv(f64::from);
+    let weights = saved_prior_weights(model, data, col_map)?;
+    let posterior = SurvivalMarginalSlopePosterior::of_saved(model, rows, &events, &weights)
+        .map_err(|reason| FitFailure::input(format!("{CONTEXT}: {reason}")))?;
     let chain = || -> LogDensity<'_> {
         Box::new(|beta, gradient| posterior.log_density(beta, gradient))
     };
@@ -582,7 +660,7 @@ fn saved_survival_rows(
     data: ArrayView2<'_, f64>,
     col_map: &HashMap<String, usize>,
     training_headers: Option<&Vec<String>>,
-) -> Result<FittedSurvivalRows, String> {
+) -> Result<FittedSurvivalRows, WorkflowError> {
     let [primary_offset, noise_offset] = saved_offsets(model, data, col_map)?;
     fitted_survival_rows(&SurvivalPredictRequest {
         model,
@@ -595,7 +673,7 @@ fn saved_survival_rows(
         with_uncertainty: false,
         estimand: SurvivalPredictEstimand::Plugin,
     })
-    .map_err(|error| error.to_string())
+    .map_err(WorkflowError::from)
 }
 
 fn sample_standard(
@@ -604,14 +682,16 @@ fn sample_standard(
     col_map: &HashMap<String, usize>,
     training_headers: Option<&Vec<String>>,
     cfg: &SamplingConfig,
-) -> Result<PosteriorSamples, String> {
+) -> Result<PosteriorSamples, WorkflowError> {
     let fit = fit_result_from_saved_model_for_prediction(model)?;
     let saved_spec = model.resolved_termspec.as_ref().ok_or_else(|| {
-        "standard posterior sampling requires a frozen fitted term specification; refit".to_string()
+        FitFailure::input(
+            "standard posterior sampling requires a frozen fitted term specification; refit",
+        )
     })?;
     let has_bounded = saved_spec.has_bounded_linear_terms();
     let cone = saved_cone(model, &fit)
-        .map_err(|reason| format!("standard constrained-coefficient posterior: {reason}"))?;
+        .map_err(|failure| failure.context("standard constrained-coefficient posterior"))?;
     let constrained = cone.is_some();
     let is_gaussian = model.likelihood().is_gaussian_identity();
     let is_normal = is_gaussian && !has_bounded && !constrained;
@@ -627,7 +707,8 @@ fn sample_standard(
              covariance, which has no inequality-truncated or bounded-coefficient sampler; \
              this fit's constrained coefficients would be drawn from the Gaussian working \
              likelihood instead"
-        ));
+        )
+        .into());
     }
     if is_normal {
         return sample_normal_approximation(model, cfg, "standard gaussian posterior");
@@ -647,19 +728,22 @@ fn sample_standard(
         "resolved_termspec",
     )?;
     let design = build_term_collection_design(data, &spec)
-        .map_err(|e| format!("failed to build term collection design: {e}"))?;
+        .map_err(|e| FitFailure::from(e).context("failed to build term collection design"))?;
 
     // Its exact posterior over the raw design, under the same prior weights the fit optimized
     // (#2245 finding 16).
     let weights = saved_prior_weights(model, data, col_map)?;
     let dense_design_hmc = design
         .design
-        .try_to_dense_governed("saved standard model HMC design")?;
-    let link = model.saved_link_wiggle().map_err(|error| error.to_string())?;
+        .try_to_dense_governed("saved standard model HMC design")
+        .map_err(FitFailure::input)?;
+    let link = model.saved_link_wiggle()?;
     let knots = link.as_ref().map(|link| Array1::from_vec(link.knots.clone()));
     let degree = link.as_ref().map(|link| link.degree);
     let warp = match (&knots, degree) {
-        (Some(knots), Some(degree)) => Some(CentredWarp::new(knots, degree)?),
+        (Some(knots), Some(degree)) => {
+            Some(CentredWarp::new(knots, degree).map_err(FitFailure::input)?)
+        }
         _ => None,
     };
     let topology = RealizedRawPenaltyTopology::from_standard_fit(
@@ -667,7 +751,8 @@ fn sample_standard(
         knots.as_ref(),
         degree,
         model.linkwiggle_penalty_metadata.as_ref(),
-    )?;
+    )
+    .map_err(FitFailure::input)?;
     let p = topology.coefficient_dim;
     // The fit records the parameters it estimated (negative-binomial θ, beta φ,
     // Student-t σ and ν) on its own family; the model's family holds the fitted link.
@@ -675,29 +760,34 @@ fn sample_standard(
     likelihood.response = fit
         .likelihood_family
         .as_ref()
-        .ok_or("standard posterior sampling requires the fitted family; refit")?
+        .ok_or_else(|| {
+            FitFailure::input("standard posterior sampling requires the fitted family; refit")
+        })?
         .response
         .clone();
     if fit.beta.len() != p {
-        return Err(format!(
+        return Err(FitFailure::input(format!(
             "standard sample: saved model has {} coefficients but rebuilt design has {} columns",
             fit.beta.len(),
             p,
-        ));
+        ))
+        .into());
     }
     if fit.lambdas.len() != topology.penalties.len() {
-        return Err(format!(
+        return Err(FitFailure::input(format!(
             "standard sample: saved model has {} lambdas but rebuilt design has {} penalties",
             fit.lambdas.len(),
             topology.penalties.len(),
-        ));
+        ))
+        .into());
     }
     let penalty = weighted_blockwise_penalty_sum(&topology.penalties, &fit.lambdas.to_vec(), p);
     // The warp's penalties are matrix products, symmetric up to their rounding.
     let mut penalty = (&penalty + &penalty.t()) / 2.0;
     // The only penalty on a bounded coefficient is a ridge on its logit.
     let mode = cone.map_or(&fit.beta, |law| &law.mode);
-    let bounded = BoundedTangent::new(&spec, design.intercept_range.end, mode, &fit.beta)?;
+    let bounded = BoundedTangent::new(&spec, design.intercept_range.end, mode, &fit.beta)
+        .map_err(FitFailure::input)?;
     let mut ridges = Array1::<f64>::zeros(p);
     for column in bounded.columns() {
         ridges[column] = std::mem::take(&mut penalty[[column, column]]);
@@ -708,7 +798,7 @@ fn sample_standard(
         saved_offset_vec.unwrap_or_else(|| Array1::<f64>::zeros(design.design.nrows()));
     let offset_vec = design
         .compose_offset(base_offset.view(), "saved standard model sampling")
-        .map_err(|error| error.to_string())?;
+        .map_err(FitFailure::from)?;
     let posterior = GlmPosterior::new(
         likelihood,
         GlmFlatInputs {
@@ -722,7 +812,8 @@ fn sample_standard(
             offset: Some(offset_vec.view()),
             warp: warp.as_ref(),
         },
-    )?;
+    )
+    .map_err(FitFailure::input)?;
     if has_bounded {
         sample_bounded(&fit, cfg, &bounded, &ridges, &posterior)
     } else {
@@ -759,31 +850,33 @@ fn recolor_to_smoothing_corrected_covariance(
     result: &mut PosteriorSamples,
     conditional: Option<&Array2<f64>>,
     corrected: Option<&Array2<f64>>,
-) -> Result<(), String> {
+) -> Result<(), FitFailure> {
     const CONTEXT: &str = "standard posterior smoothing-parameter correction";
     let Some(corrected) = corrected else {
         return Ok(());
     };
     let conditional = conditional.ok_or_else(|| {
-        format!("{CONTEXT}: the fit publishes a corrected covariance but no conditional one")
+        FitFailure::input(format!(
+            "{CONTEXT}: the fit publishes a corrected covariance but no conditional one"
+        ))
     })?;
     let p = result.samples.ncols();
     for (name, matrix) in [("conditional", conditional), ("corrected", corrected)] {
         if matrix.nrows() != p || matrix.ncols() != p {
-            return Err(format!(
+            return Err(FitFailure::input(format!(
                 "{CONTEXT}: {name} covariance is {}x{}, expected {p}x{p}",
                 matrix.nrows(),
                 matrix.ncols(),
-            ));
+            )));
         }
     }
     if !std::ptr::eq(conditional, corrected) {
         let factor = conditional
             .cholesky(Side::Lower)
             .map_err(|error| {
-                format!(
+                FitFailure::numerical(format!(
                     "{CONTEXT}: the conditional covariance is not positive definite: {error:?}"
-                )
+                ))
             })?
             .lower_triangular();
         let half = forward_substitution_lower_matrix(&factor, corrected);
@@ -796,16 +889,16 @@ fn recolor_to_smoothing_corrected_covariance(
         let largest = inner_values.iter().fold(0.0_f64, |acc, &value| acc.max(value.abs()));
         let round_off = p as f64 * f64::EPSILON * largest;
         if let Some(value) = inner_values.iter().find(|value| **value < -round_off) {
-            return Err(format!(
+            return Err(FitFailure::numerical(format!(
                 "{CONTEXT}: corrected covariance has eigenvalue {value:e} below the round-off \
                  band -{round_off:e}; it is not a covariance"
-            ));
+            )));
         }
         let inner_root = symmetric_function(&inner_values, &inner_vectors, |v| v.max(0.0).sqrt());
         let centre = result
             .samples
             .mean_axis(ndarray::Axis(0))
-            .ok_or_else(|| format!("{CONTEXT}: sampler returned no draws"))?;
+            .ok_or_else(|| FitFailure::invariant(format!("{CONTEXT}: sampler returned no draws")))?;
         let centred = &result.samples - &centre;
         let white = forward_substitution_lower_matrix(&factor, &centred.t());
         result.set_samples(factor.dot(&inner_root).dot(&white).t().to_owned() + &centre);
@@ -815,9 +908,11 @@ fn recolor_to_smoothing_corrected_covariance(
 }
 
 /// `(TᵀT)⁻¹Tᵀ`, which takes saved coefficients `Tθ` back to `θ`.
-fn left_inverse(map: &Array2<f64>) -> Result<Array2<f64>, String> {
+fn left_inverse(map: &Array2<f64>) -> Result<Array2<f64>, FitFailure> {
     let factor = map.t().dot(map).cholesky(Side::Lower).map_err(|error| {
-        format!("posterior draws: the map to the saved coefficients loses some: {error:?}")
+        FitFailure::numerical(format!(
+            "posterior draws: the map to the saved coefficients loses some: {error:?}"
+        ))
     })?;
     Ok(factor.solve_mat(&map.t().to_owned()))
 }
@@ -826,11 +921,13 @@ fn symmetric_eigh(
     matrix: &Array2<f64>,
     context: &str,
     name: &str,
-) -> Result<(Array1<f64>, Array2<f64>), String> {
+) -> Result<(Array1<f64>, Array2<f64>), FitFailure> {
     let symmetric = (matrix + &matrix.t()) * 0.5;
-    symmetric
-        .eigh(Side::Lower)
-        .map_err(|err| format!("{context}: eigendecomposition of the {name} covariance failed: {err}"))
+    symmetric.eigh(Side::Lower).map_err(|err| {
+        FitFailure::numerical(format!(
+            "{context}: eigendecomposition of the {name} covariance failed: {err}"
+        ))
+    })
 }
 
 /// `U f(Λ) Uᵀ` for a symmetric matrix with eigendecomposition `U Λ Uᵀ`.
@@ -853,7 +950,7 @@ fn sample_bounded(
     bounded: &BoundedTangent,
     ridges: &Array1<f64>,
     posterior: &GlmPosterior<'_>,
-) -> Result<PosteriorSamples, String> {
+) -> Result<PosteriorSamples, WorkflowError> {
     let ridges = ridges / sampling_sqrt_covariance_scale(fit, "bounded coefficients")?.powi(2);
     let log_density = || -> LogDensity<'_> {
         let mut of_coefficients = posterior.log_density();
@@ -894,12 +991,13 @@ fn sample_saved_posterior<'a>(
     fit: &UnifiedFitResult,
     cfg: &SamplingConfig,
     log_density: Option<&dyn Fn() -> LogDensity<'a>>,
-) -> Result<PosteriorSamples, String> {
+) -> Result<PosteriorSamples, WorkflowError> {
     let cut = fit.geometry.as_ref().is_some_and(|saved| saved.constrained_posterior.is_some());
     if !cut && log_density.is_none() {
-        return Err(
-            "posterior draws: the fit saved no posterior cut to its constraints; refit".to_string()
-        );
+        return Err(FitFailure::input(
+            "posterior draws: the fit saved no posterior cut to its constraints; refit",
+        )
+        .into());
     }
     sample_bent_posterior(fit, cfg, log_density, None)
 }
@@ -914,21 +1012,26 @@ fn sample_bent_posterior<'a>(
     cfg: &SamplingConfig,
     log_density: Option<&dyn Fn() -> LogDensity<'a>>,
     bend: Option<&dyn Fn(ArrayViewMut2<'_, f64>)>,
-) -> Result<PosteriorSamples, String> {
+) -> Result<PosteriorSamples, WorkflowError> {
     const CONTEXT: &str = "posterior draws";
     refuse_withheld_covariance(fit, CONTEXT)?;
     let geometry = fit
         .geometry
         .as_ref()
-        .ok_or("posterior draws: the fit saved no curvature at its coefficients; refit")?;
+        .ok_or_else(|| {
+            FitFailure::input(
+                "posterior draws: the fit saved no curvature at its coefficients; refit",
+            )
+        })?;
     let gauge = &geometry.coefficient_gauge;
-    gauge.validate().map_err(|reason| format!("posterior draws: {reason}"))?;
+    gauge.validate().map_err(|reason| FitFailure::input(format!("posterior draws: {reason}")))?;
     if gauge.raw_total() != fit.beta.len() {
-        return Err(format!(
+        return Err(FitFailure::input(format!(
             "posterior draws: the fit saved {} coefficients and a map to {}",
             fit.beta.len(),
             gauge.raw_total(),
-        ));
+        ))
+        .into());
     }
     let law = geometry.constrained_posterior.as_ref();
 
@@ -963,11 +1066,14 @@ fn sample_bent_posterior<'a>(
             })
         }
     });
+    let penalized_hessian = explicit_fit_hessian_for_whitening(fit, p, CONTEXT)
+        .map_err(FitFailure::input)?;
+    let sqrt_scale = sampling_sqrt_covariance_scale(fit, CONTEXT)?;
     let draws = sample_reflective_hmc(
         &GaussianReference {
             center: &center,
-            penalized_hessian: explicit_fit_hessian_for_whitening(fit, p, CONTEXT)?,
-            sqrt_scale: sampling_sqrt_covariance_scale(fit, CONTEXT)? / unit,
+            penalized_hessian,
+            sqrt_scale: sqrt_scale / unit,
         },
         &start,
         constraints.as_ref(),
@@ -975,7 +1081,7 @@ fn sample_bent_posterior<'a>(
         cfg.n_samples,
         chain_stream_seed(cfg.seed, 0, 0x0F65_83B2_BC71_4D9E),
     )
-    .map_err(|error| format!("posterior draws: {error}"))?;
+    .map_err(|error| FitFailure::numerical(format!("posterior draws: {error}")))?;
     let sampler = match (log_density, law) {
         (Some(_), _) => PosteriorSampler::ReflectiveHmc {
             accepted: draws.accepted,
@@ -989,6 +1095,9 @@ fn sample_bent_posterior<'a>(
     let mut result = draws.into_result(sampler);
     // The correction is a linear map, which would carry draws across a constraint (#3184). It acts
     // where the chains move, because a saved coefficient without a coordinate has no variance.
+    // It starts from the covariance that the likelihood and the penalties give the draws. The
+    // published conditional one can hold more: that of a marginal slope holds the uncertainty of
+    // the score's estimated law (#2484).
     let drawn = bend.filter(|_| law.is_none()).map(|_| result.samples.clone());
     if law.is_none() {
         let back = lift.as_ref().map(left_inverse).transpose()?;
@@ -996,11 +1105,24 @@ fn sample_bent_posterior<'a>(
             Some(back) => back.dot(covariance).dot(&back.t()),
             None => covariance.clone(),
         };
-        recolor_to_smoothing_corrected_covariance(
-            &mut result,
-            fit.beta_covariance().map(active).as_ref(),
-            fit.beta_covariance_corrected().map(active).as_ref(),
-        )?;
+        let corrected = fit.beta_covariance_corrected();
+        if let Some(published) = corrected.or(fit.beta_covariance()) {
+            let spread = penalized_hessian
+                .cholesky(Side::Lower)
+                .map_err(|error| {
+                    FitFailure::numerical(format!("posterior draws: the saved curvature: {error:?}"))
+                })?
+                .solve_mat(&(Array2::eye(p) * sqrt_scale.powi(2)));
+            let published = active(published);
+            recolor_to_smoothing_corrected_covariance(
+                &mut result,
+                Some(&spread),
+                Some(&published),
+            )?;
+        }
+        if corrected.is_none() {
+            result.covariance = InferenceCovarianceMode::Conditional;
+        }
     }
     let to_saved = |active: &Array2<f64>| {
         let mut samples = match &lift {
@@ -1023,7 +1145,8 @@ fn sample_bent_posterior<'a>(
             samples.row_mut(row).assign(&kept);
         }
     }
-    validate_all_finite("posterior draws", samples.iter().copied())?;
+    validate_all_finite("posterior draws", samples.iter().copied())
+        .map_err(FitFailure::numerical)?;
     result.set_samples(samples);
     Ok(result)
 }
@@ -1049,7 +1172,7 @@ fn sample_survival(
     col_map: &HashMap<String, usize>,
     training_headers: Option<&Vec<String>>,
     cfg: &SamplingConfig,
-) -> Result<PosteriorSamples, String> {
+) -> Result<PosteriorSamples, WorkflowError> {
     let likelihood_mode = require_saved_survival_likelihood_mode(model)?;
     let weibull = match likelihood_mode {
         SurvivalLikelihoodMode::Transformation => false,
@@ -1061,7 +1184,7 @@ fn sample_survival(
             return sample_latent_survival(model, data, col_map, training_headers, cfg);
         }
         SurvivalLikelihoodMode::MarginalSlope => {
-            return sample_approximation(model, cfg, "survival posterior");
+            return sample_survival_marginal_slope(model, data, col_map, training_headers, cfg);
         }
     };
     let fit = fit_result_from_saved_model_for_prediction(model)?;
@@ -1074,14 +1197,16 @@ fn sample_survival(
     if let Some(spec) = model.survivalspec.as_deref()
         && !spec.eq_ignore_ascii_case(expected_spec)
     {
-        return Err(format!(
+        return Err(FitFailure::input(format!(
             "saved survival spec '{spec}' is not '{expected_spec}', which a fit with {causes} \
              event types has; refit the model"
-        ));
+        ))
+        .into());
     }
 
     let n = data.nrows();
-    let time_cols = resolve_saved_survival_time_columns(model, col_map)?;
+    let time_cols =
+        resolve_saved_survival_time_columns(model, col_map).map_err(FitFailure::input)?;
     let mut age_entry = Array1::<f64>::zeros(n);
     let mut age_exit = Array1::<f64>::zeros(n);
     for i in 0..n {
@@ -1089,7 +1214,8 @@ fn sample_survival(
             time_cols.row_entry_time(data, i),
             data[[i, time_cols.exit_col]],
             i,
-        )?;
+        )
+        .map_err(FitFailure::input)?;
     }
     let events = saved_event_codes(model, data, col_map, causes)?;
 
@@ -1102,14 +1228,15 @@ fn sample_survival(
     let clipped = model.axis_clip_to_training_ranges(data, col_map);
     let covariates =
         build_term_collection_design(clipped.as_ref().map_or(data, |c| c.view()), &termspec)
-            .map_err(|e| format!("failed to build survival design: {e}"))?;
+            .map_err(|e| FitFailure::from(e).context("failed to build survival design"))?;
     let p_cov = covariates.design.ncols();
 
     let time_cfg = load_survival_time_basis_config_from_model(model)?;
-    let mut time_build = build_survival_time_basis(&age_entry, &age_exit, time_cfg, None)?;
+    let mut time_build = build_survival_time_basis(&age_entry, &age_exit, time_cfg, None)
+        .map_err(FitFailure::input)?;
     let anchor = model
         .survival_time_anchor
-        .ok_or("saved survival model missing survival_time_anchor")?;
+        .ok_or_else(|| FitFailure::input("saved survival model missing survival_time_anchor"))?;
     let p_base = time_build.x_exit_time.ncols();
     if p_base > 0 {
         let resolved = resolved_survival_time_basis_config_from_build(
@@ -1117,12 +1244,16 @@ fn sample_survival(
             time_build.degree,
             time_build.knots.as_ref(),
             time_build.keep_cols.as_ref(),
-        )?;
+        )
+        .map_err(FitFailure::input)?;
+        let at_anchor =
+            evaluate_survival_time_basis_row(anchor, &resolved).map_err(FitFailure::input)?;
         center_survival_time_designs_at_anchor(
             &mut time_build.x_entry_time,
             &mut time_build.x_exit_time,
-            &evaluate_survival_time_basis_row(anchor, &resolved)?,
-        )?;
+            &at_anchor,
+        )
+        .map_err(FitFailure::input)?;
     }
     // A Weibull fit without a time wiggle carries its whole baseline in its
     // coefficients. The scale and shape it saves describe them.
@@ -1144,10 +1275,13 @@ fn sample_survival(
             &baseline_cfg,
             likelihood_mode,
             None,
-        )?;
+        )
+        .map_err(FitFailure::input)?;
 
     let dense = |design: &gam_linalg::matrix::DesignMatrix, what: &str| {
-        design.try_to_dense_by_chunks(&format!("saved survival {what} design"))
+        design
+            .try_to_dense_by_chunks(&format!("saved survival {what} design"))
+            .map_err(FitFailure::input)
     };
     let mut time_entry = dense(&time_build.x_entry_time, "entry-time")?;
     let mut time_exit = dense(&time_build.x_exit_time, "exit-time")?;
@@ -1198,13 +1332,14 @@ fn sample_survival(
         .map(|column| p_time + column)
         .filter(|level| penalties.iter().all(|(_, range, _)| !range.contains(level)));
     if fit.lambdas.len() != causes * strengths || fit.beta.len() != causes * p {
-        return Err(format!(
+        return Err(FitFailure::input(format!(
             "the saved survival model has {} smoothing parameters and {} coefficients, but its \
              specification rebuilds {strengths} penalties and {p} coefficients for each of \
              {causes} event types; refit it",
             fit.lambdas.len(),
             fit.beta.len(),
-        ));
+        ))
+        .into());
     }
     let penalties = penalties
         .into_iter()
@@ -1243,17 +1378,19 @@ fn sample_survival(
         },
         PenaltyBlocks::new(penalties),
     )
-    .map_err(|e| format!("failed to construct survival model: {e}"))?;
+    .map_err(|e| FitFailure::input(format!("failed to construct survival model: {e}")))?;
     if !weibull && p_time > 0 {
         survival
             .set_structural_monotonicity(p_time)
-            .map_err(|e| format!("failed to enable structural monotonicity: {e}"))?;
+            .map_err(|e| {
+                FitFailure::invariant(format!("failed to enable structural monotonicity: {e}"))
+            })?;
         if fit.geometry.as_ref().is_none_or(|geometry| geometry.constrained_posterior.is_none()) {
-            return Err(
+            return Err(FitFailure::input(
                 "the fit holds its time coefficients at or above zero but saved no posterior cut \
-                 there; refit the model"
-                    .to_string(),
-            );
+                 there; refit the model",
+            )
+            .into());
         }
     }
 
@@ -1266,15 +1403,18 @@ fn sample_survival(
             let mut hazard = hazard.with_events(own);
             hazard
                 .set_penalty_lambdas(&lambdas[cause * strengths..(cause + 1) * strengths])
-                .map_err(|e| format!("saved survival smoothing parameters: {e}"))?;
+                .map_err(|e| {
+                    FitFailure::from(e).context("saved survival smoothing parameters")
+                })?;
             Ok(hazard)
         })
-        .collect::<Result<Vec<_>, String>>()?;
+        .collect::<Result<Vec<_>, FitFailure>>()?;
     let hazards = hazards
         .iter()
         .zip(fit.beta.exact_chunks(p))
         .map(|(hazard, center)| LinearExposure::at(hazard, level, &center.to_owned()))
-        .collect::<Result<Vec<_>, String>>()?;
+        .collect::<Result<Vec<_>, String>>()
+        .map_err(FitFailure::input)?;
     let log_density = || -> LogDensity<'_> {
         let mut own_gradient = Array1::<f64>::zeros(p);
         let mut parts: Vec<_> =
@@ -1310,12 +1450,16 @@ fn saved_timewiggle_penalties(
     model: &SavedModel,
     eta_entry: &Array1<f64>,
     eta_exit: &Array1<f64>,
-) -> Result<Vec<(Array2<f64>, usize)>, String> {
+) -> Result<Vec<(Array2<f64>, usize)>, WorkflowError> {
     let saved = model
-        .saved_baseline_time_wiggle()
-        .map_err(|e| e.to_string())?
-        .ok_or("saved baseline-timewiggle model missing baseline-timewiggle metadata")?;
-    let (primary_order, extra_orders) = split_wiggle_penalty_orders(2, &saved.penalty_orders)?;
+        .saved_baseline_time_wiggle()?
+        .ok_or_else(|| {
+            FitFailure::input(
+                "saved baseline-timewiggle model missing baseline-timewiggle metadata",
+            )
+        })?;
+    let (primary_order, extra_orders) =
+        split_wiggle_penalty_orders(2, &saved.penalty_orders).map_err(FitFailure::input)?;
     let orders: Vec<usize> = std::iter::once(primary_order).chain(extra_orders).collect();
     // The gauge-closure coordinate is decided from what the whole set of orders
     // leaves unpenalized, so they are assembled in one call (gam#2647).
@@ -1326,7 +1470,9 @@ fn saved_timewiggle_penalties(
         &orders,
         saved.double_penalty,
     )
-    .map_err(|e| format!("baseline-timewiggle penalty reconstruction failed: {e}"))?;
+    .map_err(|e| {
+        FitFailure::input(format!("baseline-timewiggle penalty reconstruction failed: {e}"))
+    })?;
     let width = block.design.ncols();
     Ok(block
         .penalties
@@ -1471,14 +1617,14 @@ mod tests {
             Some(&indefinite),
         )
         .expect_err("an indefinite corrected matrix is not a covariance");
-        assert!(err.contains("not a covariance"), "{err}");
+        assert!(err.to_string().contains("not a covariance"), "{err}");
         let err = recolor_to_smoothing_corrected_covariance(
             &mut result,
             Some(&indefinite),
             Some(&identity),
         )
         .expect_err("an indefinite conditional matrix is not a covariance");
-        assert!(err.contains("not positive definite"), "{err}");
+        assert!(err.to_string().contains("not positive definite"), "{err}");
         let wrong_shape = Array2::<f64>::eye(3);
         assert!(
             recolor_to_smoothing_corrected_covariance(&mut result, Some(&identity), Some(&wrong_shape))
@@ -1549,7 +1695,7 @@ mod tests {
                     },
             );
             let error = draw(payload).expect_err("a withheld covariance gives no draws");
-            assert!(error.contains("the test took it away"), "wiggle {wiggle}: {error}");
+            assert!(error.to_string().contains("the test took it away"), "wiggle {wiggle}: {error}");
         }
     }
 
@@ -1612,7 +1758,8 @@ mod tests {
         let config = SamplingConfig::default();
         let error = sample_approximation(&SavedModel::from_payload(payload), &config, "draws")
             .expect_err("a wiggle without its cone");
-        assert!(error.contains("saved no posterior cut to the constraints"), "{error}");
+        assert_eq!(error.error_category(), gam_problem::ErrorCategory::Data);
+        assert!(error.to_string().contains("saved no posterior cut to the constraints"), "{error}");
     }
 
     /// A Gaussian location-scale model of `rows`, pairs of `x` and `y`, with its data.
@@ -1636,6 +1783,30 @@ mod tests {
         let payload =
             fit_formula_to_payload(formula.to_string(), &data, &config).expect("a fitted model");
         (SavedModel::from_payload(payload), data)
+    }
+
+    /// The draws take on a variance that was added to the published covariance, as that of a
+    /// marginal slope's estimated score law is (#2484). Three times the covariance on top of it
+    /// doubles the spread.
+    #[test]
+    fn draws_carry_a_variance_added_to_the_published_covariance() {
+        let rows: Vec<[f64; 2]> = (0..40)
+            .map(|i| {
+                let x = f64::from(i) / 20.0 - 1.0;
+                [x, x + 0.3 * (7.0 * f64::from(i)).sin()]
+            })
+            .collect();
+        let (model, data) = location_scale_model("y ~ x", &rows);
+        let mut payload = model.payload().clone();
+        let fit = payload.fit_result.as_mut().expect("a fitted state");
+        let published = fit.beta_covariance_corrected().or(fit.beta_covariance());
+        let added = published.expect("a covariance") * 3.0;
+        fit.add_coefficient_covariance_correction(&added).expect("a covariance");
+        let [plain, widened] = [model, SavedModel::from_payload(payload)]
+            .map(|model| draws_of(&model, &data, 500).posterior_std);
+        for (plain, widened) in plain.iter().zip(&widened) {
+            approx::assert_relative_eq!(*widened, 2.0 * plain, max_relative = 1e-8);
+        }
     }
 
     /// Thirty lives, some of them censored. The cone holds the time coefficients alone, so along

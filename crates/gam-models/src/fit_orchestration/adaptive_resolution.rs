@@ -1679,15 +1679,19 @@ mod adaptive_spatial_resolution_tests {
 
     /// A model gives a smooth other coefficients, orthogonal to the constant and scaled by the
     /// rows. The functions stay, and so does the score. Two of these smooths make the constant
-    /// themselves, the others stand beside it.
+    /// themselves, the others stand beside it. With 600 functions the matrices are badly
+    /// conditioned: a penalized function that rounding takes for a free one changes the value, and
+    /// a failed factorization leaves no score.
     #[test]
     fn a_score_does_not_depend_on_the_coefficients() {
         let noise = |i: f64| if i % 2.0 == 0.0 { 0.3 } else { -0.3 };
         let wave = |x: f64, z: f64| (std::f64::consts::TAU * 2.0 * x).sin() * (3.0 * z).cos();
+        let mut apart = Vec::new();
         for formula in [
             "y ~ s(x, z, bs=tps)",
             "y ~ duchon(x, z)",
             "y ~ sphere(x, z, method=sobolev, radians=true)",
+            "y ~ curv(x, z, kappa=1)",
             "y ~ cyclic(x, period=1, origin=0)",
         ] {
             let (data, outcome) = fitted(formula, None, noise, wave);
@@ -1695,23 +1699,33 @@ mod adaptive_spatial_resolution_tests {
             let (response, _) = partial_response(fit, 0).expect("a working response");
             let working = working_data(fit, &response).expect("working data");
             let basis = fit.adaptive_bases[0].as_ref().expect("a default size");
-            let size = gam_terms::smooth::adaptive_resolution_of(basis).expect("a size");
-            let model = model_alone(fit, basis, 0, &data, &size).expect("a model");
-            let alone = LoneSmooth::build(data.values.view(), &model).expect("a smooth");
-            let design = smooth_alone(fit, basis, 0, &data, &size).expect("a design");
-            let mut placed = alone.clone();
-            placed.smooth.design = design.smooth.term_designs[0].clone();
-            placed.smooth.active_penalties = design.smooth.terms[0].active_penalties.clone();
-            let [own, placed] = [&alone, &placed].map(|smooth| {
-                let score = gam_terms::smooth::smooth_score(smooth, &working).expect("finite rows");
-                score.unwrap_or_else(|| panic!("{formula} has no score"))
-            });
-            let near = 1e-6 + 4.0 * own.resolution.max(placed.resolution);
-            assert!((own.value - placed.value).abs() < near, "{formula}: {own:?}, {placed:?}");
-            assert!((own.edf - placed.edf).abs() < 1e-3, "{formula}: {own:?}, {placed:?}");
-            let strengths = own.log_strength - placed.log_strength;
-            assert!(strengths.abs() < 1e-3, "{formula}: {own:?}, {placed:?}");
+            let start = gam_terms::smooth::adaptive_resolution_of(basis).expect("a size");
+            let large = match start {
+                AdaptiveResolution::PeriodicBasis(_) => AdaptiveResolution::PeriodicBasis(600),
+                _ => AdaptiveResolution::Centers(600),
+            };
+            for size in [start, large] {
+                let model = model_alone(fit, basis, 0, &data, &size).expect("a model");
+                let alone = LoneSmooth::build(data.values.view(), &model).expect("a smooth");
+                let design = smooth_alone(fit, basis, 0, &data, &size).expect("a design");
+                let mut placed = alone.clone();
+                placed.smooth.design = design.smooth.term_designs[0].clone();
+                placed.smooth.active_penalties = design.smooth.terms[0].active_penalties.clone();
+                let scores = [&alone, &placed].map(|smooth| {
+                    gam_terms::smooth::smooth_score(smooth, &working).expect("finite rows")
+                });
+                let same = matches!(&scores, [Some(own), Some(placed)] if {
+                    let near = 1e-6 + 4.0 * own.resolution.max(placed.resolution);
+                    (own.value - placed.value).abs() < near
+                        && (own.edf - placed.edf).abs() < 1e-3
+                        && (own.log_strength - placed.log_strength).abs() < 1e-3
+                });
+                if !same {
+                    apart.push(format!("{formula}, {size}: {scores:?}"));
+                }
+            }
         }
+        assert!(apart.is_empty(), "{}", apart.join("\n"));
     }
 
     /// Smooths whose rows are not banded get their size the same way: a wave their first basis

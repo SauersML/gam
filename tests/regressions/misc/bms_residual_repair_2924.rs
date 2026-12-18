@@ -50,7 +50,7 @@ use gam::families::survival::predict::fit_result_from_saved_model_for_prediction
 use gam::inference::model::FittedModel;
 use gam::inference::model_payload_builders::fit_formula_to_payload;
 use gam::predict::input::build_predict_input_for_model;
-use gam::predict::{FittedModelPredictExt, RowTerms, with_posterior};
+use gam::predict::{RowTerms, with_posterior};
 use gam::probability::{normal_cdf, normal_pdf};
 use gam::test_support::rng::TestRng;
 use gam::{FitConfig, encode_recordswith_inferred_schema, init_parallelism};

@@ -31,7 +31,7 @@ use gam_terms::smooth::{TermCollectionSpec, build_term_collection_design};
 use gam_terms::term_builder::resolve_role_col;
 use ndarray::{Array1, Array2, arr1, arr2, s};
 
-use crate::predict::{FittedModelPredictExt, PredictInput, PredictOptions};
+use crate::predict::{PredictInput, PredictOptions};
 
 mod survival;
 
@@ -141,7 +141,8 @@ pub fn saved_alo_input(
             noise_offset,
             model.noise_offset_column.is_some(),
         )
-        .map(SavedModelAloInput::Affine),
+        .map(SavedModelAloInput::Affine)
+        .map_err(String::from),
     }
 }
 

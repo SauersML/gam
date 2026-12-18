@@ -7,15 +7,13 @@ every other module in the package is private (underscore-prefixed).
 
 from __future__ import annotations
 
-import importlib
 import pathlib
 import re
 import subprocess
 import sys
 import typing
 
-pytest = typing.cast(typing.Any, importlib.import_module("pytest"))
-pytest.importorskip("gamfit._rust")
+import pytest
 
 import gamfit
 

@@ -1096,9 +1096,10 @@ fn the_information_behind_jeffreys_prior_matches_its_derivatives() {
     let contracted = Array2::from_shape_fn((2, 2), |(a, b)| (&weight * &second(&beta, &axes[a], &axes[b])).sum());
     let largest_gap = (&trace(&beta) - &contracted).iter().fold(0.0_f64, |most, x| most.max(x.abs()));
     assert!(largest_gap < 1e-12 * trace(&beta).sum().abs(), "{} against {contracted}", trace(&beta));
+    let third = family.jeffreys_third_information_derivative().expect("supplied");
     let completion = family.jeffreys_completion_outer_derivatives().expect("supplied");
     let along = |at: &Array1<f64>| {
-        read(completion.contracted_trace_hessian_directional(&states(at), &specs, &weight, &u))
+        read(third.contracted_trace_hessian_directional(&states(at), &specs, &weight, &u))
     };
     check("trace, first", &along(&beta), &trace, &u);
     let twice = read(completion.contracted_trace_hessian_second_directional(&states(&beta), &specs, &weight, &u, &v));

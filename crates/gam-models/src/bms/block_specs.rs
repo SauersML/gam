@@ -1100,12 +1100,10 @@ mod runaway_tests {
     use gam_terms::smooth::{LinearCoefficientGeometry, LinearTermSpec};
 
     // The raw-vs-effective counterexample. With q=g=0, s=1: c_i=1 (so M_eff=M)
-    // and f_i=z_i (so G_eff=diag(z)·G). Pick M=[1,1,1]ᵀ and a two-column slope
-    // G whose RAW columns are both linearly independent of M (raw orthogonalising
-    // [M|G] would keep BOTH — the old code returned None, no reduction), but whose
-    // first EFFECTIVE column diag(z)·G[:,0] equals M_eff exactly. The effective
-    // audit must therefore drop exactly one direction (r=1), proving it removes
-    // the joint-Hessian rank-soft direction the raw audit could not see.
+    // and f_i=z_i (so G_eff=diag(z)·G). M=[1,1,1]ᵀ and a two-column slope G whose
+    // RAW columns are both linearly independent of M, while its first EFFECTIVE
+    // column diag(z)·G[:,0] equals M_eff exactly. The effective audit must drop
+    // exactly one direction (r=1), which a raw one could not see.
     #[test]
     pub(crate) fn effective_reduction_drops_score_weighted_confound_raw_audit_misses() {
         // G col0 = [1,2,3], col1 = [1,2,9]  (row-major rows: [1,1],[2,2],[3,9]).
@@ -1442,12 +1440,9 @@ mod runaway_tests {
         }
     }
 
-    /// Regression lock for the false-positive fix: an ill-conditioned
-    /// non-orthonormal basis (two identical/collinear columns) with a large
-    /// cancelling coefficient `β=[60,-60]` yields `Xβ ≡ 0` — a perfectly
-    /// bounded fitted predictor. The guard MUST NOT fire even though raw
-    /// `|β|∞=60` is far above the old `40.0` coefficient threshold. This is the
-    /// exact pathology that aborted valid biobank fits.
+    /// An ill-conditioned non-orthonormal basis (two identical columns) with a
+    /// large cancelling coefficient `β=[60,-60]` yields `Xβ ≡ 0`, a bounded
+    /// fitted predictor: the guard MUST NOT fire, however large raw `|β|∞` is.
     #[test]
     pub(crate) fn runaway_guard_silent_when_huge_beta_cancels_to_bounded_eta() {
         // Two identical columns ⇒ Xβ = (β0+β1)·col; β=[60,-60] ⇒ Xβ ≡ 0.
@@ -1564,18 +1559,11 @@ mod runaway_tests {
         ));
     }
 
-    /// Regression lock for gam#370: the pre-fit identifiability audit evaluates
-    /// every block's effective Jacobian at the empty/zero β with
-    /// `family_scalars: None`. The BMS marginal and slope blocks own the
-    /// slope design + offset, so `g_i = offset_s[i]` (the fitted slope
-    /// baseline, generically nonzero) at β = 0 — and the old code hard-errored
-    /// ("requires BmsFamilyScalars when beta != 0 … got family_scalars: None")
-    /// because it read `any_nonzero_g` and demanded a caller-supplied scalar it
-    /// could in fact reconstruct itself. Both blocks must now self-compute the
-    /// closed-form `c_i = sqrt(1 + (s·g_i)²)` (and the slope factor) from
-    /// owned data and return a finite Jacobian, NOT an error. This makes every
-    /// `slope_formula` / `linkwiggle(...)` BMS fit reachable through the
-    /// Python `gamfit.fit` API (the audit no longer aborts before the fit).
+    /// gam#370: the pre-fit identifiability audit evaluates every block's
+    /// effective Jacobian at zero β with `family_scalars: None`. The BMS marginal
+    /// and slope blocks own the slope design and offset, so there `g_i = offset_s[i]`,
+    /// generically nonzero, and both must compute `c_i = sqrt(1 + (s·g_i)²)` (and
+    /// the slope factor) from their own data and return a finite Jacobian.
     #[test]
     pub(crate) fn bms_block_jacobians_self_compute_at_audit_empty_beta_nonzero_slope_baseline() {
         use std::sync::Arc;
@@ -1841,10 +1829,9 @@ mod deviation_penalty_layout_tests {
 
     #[test]
     fn composed_score_link_rho_layout_advances_by_emitted_counts_2315() {
-        // Deliberately use unequal component counts and disjoint sentinels. A
-        // length-only assertion cannot detect the old bug: link_dev received the
-        // right-looking slice, but failing to advance the cursor made the following
-        // consumer silently reuse link_dev's first rho coordinate.
+        // Unequal component counts and disjoint sentinels: a length-only assertion cannot detect a
+        // cursor that link_dev fails to advance, after which the next consumer reuses link_dev's
+        // first rho coordinate.
         let score_warp = prepared_with_penalty_orders(vec![1, 2]);
         let link_dev = prepared_with_penalty_orders(vec![1, 2, 3]);
         assert_eq!(score_warp.block.penalties.len(), 2);
