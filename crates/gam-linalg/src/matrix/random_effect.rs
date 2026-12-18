@@ -1,11 +1,8 @@
 //! Random-intercept design held as group labels.
 
 use super::gram::certify_signed_weights;
-use super::operator::{
-    DenseDesignOperator, LinearOperator, add_penalty, certified_quadratic_form_diag,
-};
+use super::operator::{DenseDesignOperator, LinearOperator, certified_quadratic_form_diag};
 use super::sparse_factor::SparseFactor;
-use super::weights::FiniteSignedWeightsView;
 use gam_runtime::resource::MatrixMaterializationError;
 use ndarray::{Array1, Array2, ArrayViewMut2};
 use std::ops::Range;
@@ -14,8 +11,8 @@ use std::sync::Arc;
 /// Implicit design operator for random-intercept effects.
 ///
 /// Instead of materializing an n × q one-hot matrix, stores only the O(n)
-/// integer group-label vector.  All matvecs, Gram assembly, and
-/// weighted-normal products operate in O(n) time and O(n + q) memory.
+/// integer group-label vector.  All matvecs and Gram assembly operate in O(n)
+/// time and O(n + q) memory.
 #[derive(Clone)]
 pub struct RandomEffectOperator {
     /// For each observation, the column index of its group (0..num_groups),
@@ -162,25 +159,6 @@ impl LinearOperator for RandomEffectOperator {
             }
         }
         Ok(diag)
-    }
-
-    /// One pass over the groups: `(XᵀWX)·v` is each group's weight sum times `v`.
-    fn apply_weighted_normal(
-        &self,
-        weights: FiniteSignedWeightsView<'_>,
-        vector: &Array1<f64>,
-        penalty: Option<&Array2<f64>>,
-        ridge: f64,
-    ) -> Array1<f64> {
-        assert_eq!(weights.len(), self.n, "weighted normal product weight length mismatch");
-        let mut out = Array1::<f64>::zeros(self.num_groups);
-        for (group, &weight) in self.group_ids.iter().zip(weights.view()) {
-            if let Some(group) = *group {
-                out[group] += weight;
-            }
-        }
-        out *= vector;
-        add_penalty(out, vector, penalty, ridge)
     }
 }
 

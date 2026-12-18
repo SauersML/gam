@@ -318,35 +318,6 @@ pub(crate) fn fast_atv_into<S1: Data<Elem = f64>, S2: Data<Elem = f64>>(
     );
 }
 
-/// Compute `Aᵀ·diag(w)·A·v`, in one pass over a row-major `A`: the words of
-/// [`fast_av`] followed by [`fast_atv`], without a vector as long as the rows.
-pub(crate) fn fast_normal_av(
-    a: &Array2<f64>,
-    w: ArrayView1<'_, f64>,
-    v: &Array1<f64>,
-) -> Array1<f64> {
-    assert_eq!(w.len(), a.nrows(), "one weight per row");
-    assert_eq!(v.len(), a.ncols(), "vector length must match A cols");
-    let (Some(rows), Some(w), Some(v_slice)) = (a.as_slice(), w.as_slice(), v.as_slice()) else {
-        return fast_atv(a, &(fast_av(a, v) * w));
-    };
-    let mut out = Array1::zeros(v.len());
-    if a.is_empty() {
-        return out;
-    }
-    let out_slice = out.as_slice_mut().expect("a new vector is contiguous");
-    sum_row_blocks(rows, out_slice, |start, rows, sum| {
-        let mut products = [0.0; ATV_BLOCK_ROWS];
-        let products = &mut products[..rows.len() / v_slice.len()];
-        dot_rows(rows, v_slice, products);
-        for (product, &weight) in products.iter_mut().zip(&w[start..]) {
-            *product *= weight;
-        }
-        add_weighted_rows(rows, products, sum);
-    });
-    out
-}
-
 // ── Matrix times matrix ─────────────────────────────────────────────────────
 
 /// Compute `A·B`.

@@ -26,7 +26,6 @@ mod weights;
 #[cfg(test)]
 mod tests;
 
-pub use crate::utils::PcgSolveInfo;
 pub use block_design::{BlockDesignOperator, DesignBlock};
 pub use coefficient_transform::CoefficientTransformOperator;
 pub use conditioned::ConditionedDesign;
