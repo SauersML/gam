@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **A separated yes/no fit averages its predictions over its own posterior.** Such a fit has the Jeffreys
+  prior, and its predictions were averaged over the normal at the mode. With the last 12 of 300 rows as the
+  events, the predicted probabilities added up to 17.8. They are now averaged over the normal nearest to the
+  posterior, as in every other fit with a curved mean, and the prior counts in it.
 - **`gamfit.reml.gaussian_reml_fit_blocks` takes several responses.** The columns of `y` share the smoothing
   parameters and each has its own variance, as in `gaussian_reml_fit`. The gradients in `state` cover them
   all.
