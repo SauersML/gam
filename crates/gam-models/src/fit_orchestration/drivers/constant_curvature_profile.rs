@@ -980,13 +980,11 @@ mod profile_model_contract_tests {
 
     #[test]
     fn curvature_and_range_profiles_require_the_actual_model() {
-        let headers=["x","z","y"].into_iter().map(String::from).collect();
-        let rows=(0..80).map(|i| {
+        let data=gam_data::EncodedDataset::from_rows(["x","z","y"],(0..80).map(|i| {
             let x=0.25*(i as f64*0.71).sin();
             let z=0.25*(i as f64*0.53).cos();
-            csv::StringRecord::from(vec![x.to_string(),z.to_string(),(x*z+0.1*z).to_string()])
-        }).collect();
-        let data=gam_data::encode_recordswith_inferred_schema(headers,rows).unwrap();
+            [x,z,x*z+0.1*z]
+        }));
         let config=FitConfig {family:Some("gaussian".into()),..FitConfig::default()};
         for (formula,accepted) in [
             ("y ~ curv(x, z, centers=20)",true),
@@ -1042,11 +1040,7 @@ mod kappa_recovery_1464_tests {
     }
 
     fn encode(rows: impl Iterator<Item = ([f64; 2], f64)>) -> gam_data::EncodedDataset {
-        let rows = rows
-            .map(|([u, v], y)| csv::StringRecord::from(vec![y.to_string(), u.to_string(), v.to_string()]))
-            .collect();
-        let headers = ["y", "x1", "x2"].into_iter().map(String::from).collect();
-        gam_data::encode_recordswith_inferred_schema(headers, rows).expect("encode")
+        gam_data::EncodedDataset::from_rows(["y", "x1", "x2"], rows.map(|([u, v], y)| [y, u, v]))
     }
 
     /// The disc sample with response `response(x) + noise`.

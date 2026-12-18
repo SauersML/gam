@@ -186,18 +186,14 @@ mod residual_cascade_geometry_tests {
     fn scattered_2d(n: usize) -> Dataset {
         let golden = 0.618_033_988_749_894_9_f64;
         let root2 = std::f64::consts::SQRT_2.fract();
-        let rows = (0..n)
-            .map(|i| {
-                let a = ((i + 1) as f64 * golden).fract();
-                let b = ((i + 1) as f64 * root2).fract();
-                let u = ((i + 3) as f64 * golden).fract();
-                let y = (std::f64::consts::TAU * a).sin() * (std::f64::consts::TAU * b).cos()
-                    + 0.1 * (u - 0.5);
-                csv::StringRecord::from(vec![a.to_string(), b.to_string(), y.to_string()])
-            })
-            .collect();
-        let headers = ["x1", "x2", "y"].into_iter().map(String::from).collect();
-        gam_data::encode_recordswith_inferred_schema(headers, rows).expect("encode fixture")
+        let rows = (0..n).map(|i| {
+            let a = ((i + 1) as f64 * golden).fract();
+            let b = ((i + 1) as f64 * root2).fract();
+            let u = ((i + 3) as f64 * golden).fract();
+            let y = (std::f64::consts::TAU * a).sin() * (std::f64::consts::TAU * b).cos();
+            [a, b, y + 0.1 * (u - 0.5)]
+        });
+        Dataset::from_rows(["x1", "x2", "y"], rows)
     }
 
     fn gaussian(scale_dimensions: bool) -> FitConfig {
