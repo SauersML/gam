@@ -477,8 +477,8 @@ fn iso_kappa_spec(label: &str) -> TermCollectionSpec {
                 },
                 length_scale: Some(gam_terms::basis::MaternLengthScale::auto_resolved(1.0)),
                 // gam#979 — the label can move the hybrid's two integer orders
-                // off the historical `(Linear, 1)` pair. `bench/large_scale`'s
-                // shared CTN preprocessor ships `duchon(pc1..pc16, order=0,
+                // off the historical `(Linear, 1)` pair. Transformation-normal
+                // fits on 16 principal components use `duchon(pc1..pc16, order=0,
                 // power=9, length_scale=1)`, i.e. `(Zero, 9)`: a Matérn-blend
                 // whose polynomial null space is the constant alone. Every
                 // Duchon ψ gate in this file and in `gam-terms` was pinned at
