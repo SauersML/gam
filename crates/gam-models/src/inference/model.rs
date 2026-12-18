@@ -131,15 +131,7 @@ pub struct SavedResidualCascade {
     pub state: gam_solve::residual_cascade::ResidualCascadeState,
 }
 
-/// Typed error surface for `src/inference/model.rs` saved-model code.
-///
-/// Every variant carries a free-form `reason: String` payload; `Display`
-/// emits exactly that payload, so converting a `FittedModelError` into
-/// `String` (via the `From` impl below) is byte-equivalent to the pre-
-/// refactor `Err(format!(...))` / `Err("...".to_string())` strings that
-/// the same call sites produced. This lets external callers keep using
-/// `?` against `Result<_, String>` without source changes — the typed
-/// enum is purely an in-module discipline gain.
+/// Why a saved model is refused. `Display` gives the `reason` alone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FittedModelError {
     /// Saved payload structure / shape / version disagrees with what the
@@ -173,6 +165,22 @@ gam_linalg::impl_reason_error_boilerplate! {
 }
 
 impl FittedModelError {
+    fn mismatch(reason: impl Into<String>) -> Self {
+        Self::SchemaMismatch { reason: reason.into() }
+    }
+
+    fn corrupt(reason: impl Into<String>) -> Self {
+        Self::PayloadCorrupt { reason: reason.into() }
+    }
+
+    fn missing(reason: impl Into<String>) -> Self {
+        Self::MissingField { reason: reason.into() }
+    }
+
+    fn incompatible(reason: impl Into<String>) -> Self {
+        Self::IncompatibleConfig { reason: reason.into() }
+    }
+
     /// Who has to act on a saved model this binary refuses: the one category
     /// every front end classifies it by. Each variant refuses the saved
     /// payload's own contents (its schema, bytes, fields, options or values),
@@ -2897,147 +2905,101 @@ impl FittedModel {
                 .clone(),
             residual_repair: self.payload().residual_repair.clone(),
         };
-        if matches!(
-            runtime.model_class,
+        let fit = || {
+            self.fit_result
+                .as_ref()
+                .ok_or_else(|| FittedModelError::missing("model is missing its fit_result payload; refit"))
+        };
+        match runtime.model_class {
             PredictModelClass::GaussianLocationScale
-                | PredictModelClass::BinomialLocationScale
-                | PredictModelClass::DispersionLocationScale
-        ) {
-            let fit = self.payload().fit_result.as_ref().ok_or_else(|| {
-                FittedModelError::MissingField {
-                    reason: "location-scale model is missing canonical fit_result payload"
-                        .to_string(),
+            | PredictModelClass::BinomialLocationScale
+            | PredictModelClass::DispersionLocationScale => {
+                validate_location_scale_saved_fit(
+                    fit()?,
+                    runtime.model_class,
+                    runtime.link_wiggle.as_ref(),
+                )?;
+                if matches!(runtime.model_class, PredictModelClass::GaussianLocationScale) {
+                    gaussian_location_scale_saved_sigma_floor(self.payload())?;
+                    gaussian_location_scale_saved_response_scale(self.payload())?;
                 }
-            })?;
-            validate_location_scale_saved_fit(
-                fit,
-                runtime.model_class,
-                runtime.link_wiggle.as_ref(),
-            )?;
-            if matches!(runtime.model_class, PredictModelClass::GaussianLocationScale) {
-                gaussian_location_scale_saved_sigma_floor(self.payload())?;
-                gaussian_location_scale_saved_response_scale(self.payload())?;
             }
-        } else if matches!(runtime.model_class, PredictModelClass::Survival)
-            && self
-                .payload()
-                .survival_likelihood()
-                .is_some_and(|value| value.eq_ignore_ascii_case("location-scale"))
-        {
-            validate_survival_location_scale_saved_fit(
-                self.payload(),
-                runtime.link_wiggle.as_ref(),
-            )?;
-        } else if matches!(
-            runtime.model_class,
-            PredictModelClass::BernoulliMarginalSlope
-        ) {
-            let fit =
-                self.payload()
-                    .fit_result
-                    .as_ref()
-                    .ok_or_else(|| FittedModelError::MissingField {
-                        reason: "marginal-slope model is missing its fit_result payload; refit"
-                            .to_string(),
-                    })?;
-            validate_marginal_slope_saved_fit(
-                fit,
+            PredictModelClass::BernoulliMarginalSlope => validate_marginal_slope_saved_fit(
+                fit()?,
                 runtime.residual_repair.as_ref(),
                 runtime.score_warp.as_ref(),
                 runtime.link_deviation.as_ref(),
                 "fit_result",
-            )?;
-        } else if matches!(runtime.model_class, PredictModelClass::Survival)
-            && self
-                .payload()
-                .survival_likelihood()
-                .is_some_and(|value| value.eq_ignore_ascii_case("marginal-slope"))
-        {
-            let fit = self.payload().fit_result.as_ref().ok_or_else(|| {
-                FittedModelError::MissingField {
-                    reason: "survival marginal-slope model is missing canonical fit_result payload"
-                        .to_string(),
-                }
-            })?;
-            validate_survival_marginal_slope_saved_fit(self.payload(), fit, "fit_result")?;
+            )?,
+            PredictModelClass::Survival if self.has_survival_likelihood("location-scale") => {
+                validate_survival_location_scale_saved_fit(
+                    self.payload(),
+                    runtime.link_wiggle.as_ref(),
+                )?
+            }
+            PredictModelClass::Survival if self.has_survival_likelihood("marginal-slope") => {
+                validate_survival_marginal_slope_saved_fit(self.payload(), fit()?, "fit_result")?
+            }
+            _ => {}
         }
         Ok(runtime)
     }
 
+    fn has_survival_likelihood(&self, name: &str) -> bool {
+        self.survival_likelihood().is_some_and(|value| value.eq_ignore_ascii_case(name))
+    }
+
     pub fn saved_sas_state(&self) -> Result<Option<SasLinkState>, FittedModelError> {
-        let payload = self.payload();
-        let raw = match &payload.family_state {
-            FittedFamily::Standard {
-                likelihood,
-                sas_state,
-                ..
-            } if likelihood.is_binomial_sas() => {
-                (*sas_state).ok_or_else(|| FittedModelError::MissingField {
-                    reason: "binomial-sas model is missing state in family_state.sas_state"
-                        .to_string(),
-                })?
-            }
-            FittedFamily::LocationScale {
-                likelihood,
-                base_link,
-            } if likelihood.is_binomial_sas() => match base_link {
-                Some(InverseLink::Sas(state)) => *state,
-                _ => {
-                    return Err(FittedModelError::MissingField {
-                        reason: "binomial-sas location-scale model is missing SAS base_link state"
-                            .to_string(),
-                    });
-                }
+        self.saved_two_parameter_state(
+            "binomial-sas",
+            LikelihoodSpec::is_binomial_sas,
+            |link| match link {
+                InverseLink::Sas(state) => Some(*state),
+                _ => None,
             },
-            _ => return Ok(None),
-        };
-        state_from_sasspec(SasLinkSpec {
-            initial_epsilon: raw.epsilon,
-            initial_log_delta: raw.log_delta,
-        })
-        .map(Some)
-        .map_err(|e| FittedModelError::PayloadCorrupt {
-            reason: format!("invalid saved SAS link state: {e}"),
-        })
+            state_from_sasspec,
+        )
     }
 
     pub(crate) fn saved_beta_logistic_state(&self) -> Result<Option<SasLinkState>, FittedModelError> {
-        let payload = self.payload();
-        let raw = match &payload.family_state {
-            FittedFamily::Standard {
-                likelihood,
-                sas_state,
-                ..
-            } if likelihood.is_binomial_beta_logistic() => {
-                (*sas_state).ok_or_else(|| FittedModelError::MissingField {
-                    reason:
-                        "binomial-beta-logistic model is missing state in family_state.sas_state"
-                            .to_string(),
-                })?
-            }
-            FittedFamily::LocationScale {
-                likelihood,
-                base_link,
-            } if likelihood.is_binomial_beta_logistic() => match base_link {
-                Some(InverseLink::BetaLogistic(state)) => *state,
-                _ => {
-                    return Err(FittedModelError::MissingField {
-                        reason:
-                            "binomial-beta-logistic location-scale model is missing beta-logistic base_link state"
-                                .to_string(),
-                    });
-                }
+        self.saved_two_parameter_state(
+            "binomial-beta-logistic",
+            LikelihoodSpec::is_binomial_beta_logistic,
+            |link| match link {
+                InverseLink::BetaLogistic(state) => Some(*state),
+                _ => None,
             },
+            state_from_beta_logisticspec,
+        )
+    }
+
+    /// The link state of a model whose likelihood `is_family` accepts, made again by
+    /// `state_from_spec` from its two saved parameters; `None` for any other model.
+    fn saved_two_parameter_state<E: std::fmt::Display>(
+        &self,
+        family: &str,
+        is_family: fn(&LikelihoodSpec) -> bool,
+        state_of_link: fn(&InverseLink) -> Option<SasLinkState>,
+        state_from_spec: fn(SasLinkSpec) -> Result<SasLinkState, E>,
+    ) -> Result<Option<SasLinkState>, FittedModelError> {
+        let saved = match &self.family_state {
+            FittedFamily::Standard { likelihood, sas_state, .. } if is_family(likelihood) => {
+                *sas_state
+            }
+            FittedFamily::LocationScale { likelihood, base_link } if is_family(likelihood) => {
+                base_link.as_ref().and_then(state_of_link)
+            }
             _ => return Ok(None),
         };
-        state_from_beta_logisticspec(SasLinkSpec {
-            initial_epsilon: raw.epsilon,
-            initial_log_delta: raw.log_delta,
+        let saved = saved.ok_or_else(|| {
+            FittedModelError::missing(format!("{family} model is missing its link state; refit"))
+        })?;
+        state_from_spec(SasLinkSpec {
+            initial_epsilon: saved.epsilon,
+            initial_log_delta: saved.log_delta,
         })
         .map(Some)
-        .map_err(|e| FittedModelError::PayloadCorrupt {
-            reason: format!("invalid saved Beta-Logistic link state: {e}"),
-        })
+        .map_err(|e| FittedModelError::corrupt(format!("invalid saved {family} link state: {e}")))
     }
 
     pub(crate) fn saved_mixture_state(&self) -> Result<Option<MixtureLinkState>, FittedModelError> {
@@ -3089,8 +3051,9 @@ impl FittedModel {
         }
     }
 
-    pub fn resolved_inverse_link(&self) -> Result<Option<InverseLink>, FittedModelError> {
-        let stateful = if let Some(state) = self.saved_mixture_state()? {
+    /// The saved link of a likelihood whose link has a state of its own.
+    fn saved_stateful_link(&self) -> Result<Option<InverseLink>, FittedModelError> {
+        Ok(if let Some(state) = self.saved_mixture_state()? {
             Some(InverseLink::Mixture(state))
         } else if let Some(state) = self.saved_latent_cloglog_state()? {
             Some(InverseLink::LatentCLogLog(state))
@@ -3098,7 +3061,11 @@ impl FittedModel {
             Some(InverseLink::BetaLogistic(state))
         } else {
             self.saved_sas_state()?.map(InverseLink::Sas)
-        };
+        })
+    }
+
+    pub fn resolved_inverse_link(&self) -> Result<Option<InverseLink>, FittedModelError> {
+        let stateful = self.saved_stateful_link()?;
         match &self.payload().family_state {
             FittedFamily::LocationScale { base_link, .. } => Ok(base_link.clone().or(stateful)),
             FittedFamily::Standard { link, .. } => {
@@ -3261,430 +3228,278 @@ impl FittedModel {
         )
     }
 
+    /// Refuses a model that could be written, or was read, but could not predict.
     pub fn validate_for_persistence(&self) -> Result<(), FittedModelError> {
-        if self.score_transform.is_none() && self.score_crossfit_folds.is_some() {
-            return Err(FittedModelError::SchemaMismatch { reason: "CTN folds require a saved score transform".into() });
-        }
-        if let Some(payload) = self.score_transform.as_ref() {
-            if !matches!(self.predict_model_class(), PredictModelClass::BernoulliMarginalSlope | PredictModelClass::Survival)
-                || self.z_columns != ["__gamfit_ctn_score"] {
-                return Err(FittedModelError::SchemaMismatch { reason: "saved CTN requires its marginal-slope outcome score input".into() });
+        let require = |present: bool, field: &str| {
+            if present {
+                return Ok(());
             }
-            let transform = FittedModel::from_payload((**payload).clone());
-            if transform.score_transform.is_some()
-                || transform.predict_model_class() != PredictModelClass::TransformationNormal {
-                return Err(FittedModelError::SchemaMismatch { reason: "score_transform must be a standalone CTN".into() });
-            }
-            transform.validate_for_persistence()?;
-        }
-        let (expectile_family_tag, joint_expectile_family_tag) = {
-            let family = self.family.trim().to_ascii_lowercase();
-            (
-                family == "expectile" || family.starts_with("expectile("),
-                family == JOINT_EXPECTILE_FAMILY_TAG,
-            )
+            Err(FittedModelError::missing(format!("model is missing {field}; refit")))
         };
-        match &self.estimator {
-            FittedEstimator::Likelihood if expectile_family_tag || joint_expectile_family_tag => {
-                return Err(FittedModelError::SchemaMismatch {
-                    reason:
-                        "saved family is tagged expectile but estimator metadata says likelihood"
-                            .to_string(),
-                });
-            }
-            FittedEstimator::Likelihood => {}
-            FittedEstimator::Expectile { tau } => {
-                let tau = *tau;
-                if !tau.is_finite() || tau <= 0.0 || tau >= 1.0 {
-                    return Err(FittedModelError::SchemaMismatch {
-                        reason: format!(
-                            "saved expectile estimator requires finite tau strictly in (0, 1), got {tau}"
-                        ),
-                    });
-                }
-                let gaussian_identity_standard = matches!(self.family_state, FittedFamily::Standard { .. })
-                    && matches!(
-                        &self.family_state,
-                        FittedFamily::Standard { likelihood, .. }
-                            if likelihood == &LikelihoodSpec::gaussian_identity()
-                    );
-                if !gaussian_identity_standard || !expectile_family_tag {
-                    return Err(FittedModelError::SchemaMismatch {
-                        reason: format!(
-                            "saved expectile estimator requires an expectile-tagged standard \
-                             Gaussian-identity fit; got a {:?} model, family={:?}, likelihood={:?}",
-                            self.predict_model_class(),
-                            self.family,
-                            self.family_state.likelihood(),
-                        ),
-                    });
-                }
-            }
-            FittedEstimator::ExpectileLocationScale {
-                levels,
-                standardized_expectiles,
-            } => {
-                let gaussian_identity_location_scale = matches!(self.family_state, FittedFamily::LocationScale { .. })
-                    && matches!(
-                        &self.family_state,
-                        FittedFamily::LocationScale { likelihood, .. }
-                            if likelihood == &LikelihoodSpec::gaussian_identity()
-                    );
-                if !gaussian_identity_location_scale || !joint_expectile_family_tag {
-                    return Err(FittedModelError::SchemaMismatch {
-                        reason: format!(
-                            "saved joint expectile estimator requires a \
-                             `{JOINT_EXPECTILE_FAMILY_TAG}`-tagged Gaussian location-scale fit; \
-                             got a {:?} model, family={:?}, likelihood={:?}",
-                            self.predict_model_class(),
-                            self.family,
-                            self.family_state.likelihood(),
-                        ),
-                    });
-                }
-                if levels.len() < 2 || levels.len() != standardized_expectiles.len() {
-                    return Err(FittedModelError::SchemaMismatch {
-                        reason: format!(
-                            "saved joint expectile estimator needs at least two levels, each with \
-                             one standardized expectile; got {} levels and {} expectiles",
-                            levels.len(),
-                            standardized_expectiles.len()
-                        ),
-                    });
-                }
-                if levels.iter().any(|tau| !tau.is_finite() || *tau <= 0.0 || *tau >= 1.0)
-                    || levels.windows(2).any(|pair| !(pair[0] < pair[1]))
-                {
-                    return Err(FittedModelError::SchemaMismatch {
-                        reason: format!(
-                            "saved joint expectile levels must be strictly increasing and \
-                             strictly inside (0, 1), got {levels:?}"
-                        ),
-                    });
-                }
-                if standardized_expectiles.iter().any(|c| !c.is_finite())
-                    || standardized_expectiles
-                        .windows(2)
-                        .any(|pair| !(pair[0] < pair[1]))
-                {
-                    return Err(FittedModelError::SchemaMismatch {
-                        reason: format!(
-                            "saved joint expectile standardized expectiles must be finite and \
-                             strictly increasing (the non-crossing guarantee), got \
-                             {standardized_expectiles:?}"
-                        ),
-                    });
-                }
-            }
+        self.validate_score_transform()?;
+        self.validate_estimator()?;
+        require(!self.training_table_kind.trim().is_empty(), "training_table_kind")?;
+        match self.residual_cascade.as_ref() {
+            Some(cascade) => self.validate_residual_cascade(cascade)?,
+            None => require(self.fit_result.is_some(), "its canonical fit_result payload")?,
         }
-        if self.training_table_kind.trim().is_empty() {
-            return Err(FittedModelError::MissingField {
-                reason: "saved model training_table_kind must be non-empty".to_string(),
-            });
-        }
-        if let Some(cascade) = self.residual_cascade.as_ref() {
-            // Residual-cascade representation (#1032): a multilevel
-            // Wendland-frame model for a scattered d ∈ {2,3} Gaussian smooth.
-            // Exclusive with the dense representation.
-            if self.fit_result.is_some() {
-                return Err(FittedModelError::SchemaMismatch {
-                    reason: "residual-cascade model must not also carry a dense fit_result \
-                             payload; the representations are mutually exclusive"
-                        .to_string(),
-                });
-            }
-            if !matches!(self.family_state, FittedFamily::Standard { .. })
-                || self.family_state.likelihood() != LikelihoodSpec::gaussian_identity()
-            {
-                return Err(FittedModelError::SchemaMismatch {
-                    reason: format!(
-                        "residual-cascade representation requires a standard Gaussian-identity \
-                         model; got a {:?} model, likelihood={:?}",
-                        self.predict_model_class(),
-                        self.family_state.likelihood()
-                    ),
-                });
-            }
-            if cascade.feature_columns.is_empty()
-                || !(2..=3).contains(&cascade.feature_columns.len())
-            {
-                return Err(FittedModelError::MissingField {
-                    reason: format!(
-                        "residual-cascade model needs 2 or 3 feature columns; got {}; refit",
-                        cascade.feature_columns.len()
-                    ),
-                });
-            }
-            gam_solve::residual_cascade::ResidualCascadeFit::from_state(&cascade.state)
-                .map_err(|reason| FittedModelError::PayloadCorrupt { reason })?;
-            if self.data_schema.is_none() {
-                return Err(FittedModelError::MissingField {
-                    reason: "residual-cascade model is missing data_schema; refit".to_string(),
-                });
-            }
-            if self.training_headers.is_none() {
-                return Err(FittedModelError::MissingField {
-                    reason: "residual-cascade model is missing training_headers; refit".to_string(),
-                });
-            }
+        require(self.data_schema.is_some(), "data_schema")?;
+        require(self.training_headers.is_some(), "training_headers")?;
+        if self.residual_cascade.is_some() {
             return Ok(());
-        } else if self.fit_result.is_none() {
-            return Err(FittedModelError::MissingField {
-                reason: "model is missing canonical fit_result payload; refit".to_string(),
-            });
         }
-        if self.data_schema.is_none() {
-            return Err(FittedModelError::MissingField {
-                reason: "model is missing data_schema; refit".to_string(),
-            });
-        }
-        if self.training_headers.is_none() {
-            return Err(FittedModelError::MissingField {
-                reason: "model is missing training_headers; refit to guarantee stable feature mapping at prediction time"
-                    .to_string(),
-            });
-        }
-        let spec = self.resolved_termspec.as_ref().ok_or_else(|| {
-            FittedModelError::MissingField {
-                reason: "model is missing resolved_termspec; refit to guarantee train/predict design consistency"
-                    .to_string(),
-            }
-        })?;
-        validate_frozen_term_collectionspec(spec, "resolved_termspec")?;
 
-        if self.formula_noise.is_some() && self.resolved_termspec_noise.is_none() {
-            return Err(FittedModelError::MissingField {
-                reason: "model defines formula_noise but is missing resolved_termspec_noise; refit"
-                    .to_string(),
-            });
-        }
-        if let Some(spec_noise) = self.resolved_termspec_noise.as_ref() {
-            validate_frozen_term_collectionspec(spec_noise, "resolved_termspec_noise")?;
-        }
-        if matches!(self.family_state, FittedFamily::TransformationNormal { .. }) {
-            self.transformation_chart
-                .as_ref()
-                .ok_or_else(|| FittedModelError::MissingField {
-                    reason: "transformation-normal model is missing transformation_chart; refit"
-                        .to_string(),
-                })?
-                .validate()
-                .map_err(|reason| FittedModelError::PayloadCorrupt { reason })?;
-        }
-        if let FittedFamily::MarginalSlope { frailty, .. } = &self.family_state {
-            self.validate_marginal_slope_state("marginal-slope model", frailty)?;
-            if self.marginal_baseline.is_none() {
-                return Err(FittedModelError::MissingField {
-                    reason: "marginal-slope model is missing marginal_baseline; refit".to_string(),
-                });
+        require(self.resolved_termspec.is_some(), "resolved_termspec")?;
+        require(
+            self.formula_noise.is_none() || self.resolved_termspec_noise.is_some(),
+            "resolved_termspec_noise for its formula_noise",
+        )?;
+        for (spec, label) in [
+            (&self.resolved_termspec, "resolved_termspec"),
+            (&self.resolved_termspec_noise, "resolved_termspec_noise"),
+        ] {
+            if let Some(spec) = spec {
+                validate_frozen_term_collectionspec(spec, label)?;
             }
         }
 
-        if let FittedFamily::Survival {
-            survival_likelihood,
-            frailty,
-            ..
-        } = &self.family_state
-        {
-            if matches!(
-                survival_likelihood.as_deref(),
-                Some("latent") | Some("latent-binary")
-            ) {
-                return Err(FittedModelError::SchemaMismatch {
-                    reason: "latent hazard-window models must persist explicit family_state metadata, not generic survival metadata"
-                        .to_string(),
-                });
-            }
-            if survival_likelihood.as_deref() == Some("marginal-slope") {
-                self.validate_marginal_slope_state("survival marginal-slope model", frailty)?;
-            } else if !matches!(frailty, FrailtySpec::None) {
-                return Err(FittedModelError::IncompatibleConfig {
-                    reason:
-                        "non-marginal survival models do not currently persist a frailty modifier"
-                            .to_string(),
-                });
-            }
-            // Non-latent survival predict reconstructs the baseline-time
-            // basis via `load_survival_time_basis_config_from_model` and
-            // anchors that basis at `survival_time_anchor`; both are
-            // required for the saved model to be loadable. The CLI's
-            // marginal-slope+time-wiggle save path previously dropped one or
-            // the other on partial-write, producing models that loaded but
-            // would panic at the first predict. Enforce both before persisting.
-            if self.survival_time_basis.is_none() {
-                return Err(FittedModelError::MissingField {
-                    reason: "survival model is missing survival_time_basis; refit to persist the baseline-time basis configuration".to_string(),
-                });
-            }
-            if self.survival_time_anchor.is_none() {
-                return Err(FittedModelError::MissingField {
-                    reason: "survival model is missing survival_time_anchor; refit to persist the baseline-time anchor".to_string(),
-                });
-            }
-        }
-        if let FittedFamily::LatentSurvival { frailty } = &self.family_state {
-            match frailty {
-                FrailtySpec::HazardMultiplier {
-                    scale: FrailtyScale::Fixed { .. },
-                    ..
-                } => {}
-                FrailtySpec::HazardMultiplier {
-                    scale: FrailtyScale::Learned { .. },
-                    ..
-                } => {
-                    return Err(FittedModelError::IncompatibleConfig {
-                        reason: "latent survival model requires a fixed HazardMultiplier sigma in family_state.frailty"
-                            .to_string(),
-                    });
+        match &self.family_state {
+            FittedFamily::Standard { .. } => {}
+            FittedFamily::LocationScale { likelihood, .. } => {
+                if likelihood.is_latent_cloglog() {
+                    return Err(FittedModelError::incompatible(
+                        "latent-cloglog-binomial is not supported for location-scale saved models",
+                    ));
                 }
-                FrailtySpec::GaussianShift { .. } | FrailtySpec::None => {
-                    return Err(FittedModelError::IncompatibleConfig {
-                        reason: "latent survival model requires a fixed HazardMultiplier frailty specification"
-                            .to_string(),
-                    });
+            }
+            FittedFamily::TransformationNormal { .. } => {
+                require(self.transformation_chart.is_some(), "transformation_chart")?;
+                if let Some(chart) = self.transformation_chart.as_ref() {
+                    chart.validate().map_err(FittedModelError::corrupt)?;
+                }
+            }
+            FittedFamily::MarginalSlope { frailty, .. } => {
+                self.validate_marginal_slope_state("marginal-slope model", frailty)?;
+                require(self.marginal_baseline.is_some(), "marginal_baseline")?;
+            }
+            FittedFamily::Survival { survival_likelihood, frailty, .. } => {
+                match survival_likelihood.as_deref() {
+                    Some("latent" | "latent-binary") => {
+                        return Err(FittedModelError::mismatch(
+                            "latent hazard-window models must persist explicit family_state \
+                             metadata, not generic survival metadata",
+                        ));
+                    }
+                    Some("marginal-slope") => {
+                        self.validate_marginal_slope_state("survival marginal-slope model", frailty)?;
+                    }
+                    _ if !matches!(frailty, FrailtySpec::None) => {
+                        return Err(FittedModelError::incompatible(
+                            "non-marginal survival models do not currently persist a frailty \
+                             modifier",
+                        ));
+                    }
+                    _ => {}
+                }
+                // Prediction builds the baseline-time basis from the first and anchors it at the
+                // second.
+                require(self.survival_time_basis.is_some(), "survival_time_basis")?;
+                require(self.survival_time_anchor.is_some(), "survival_time_anchor")?;
+                require(survival_likelihood.is_some(), "survival_likelihood")?;
+            }
+            FittedFamily::LatentSurvival { frailty } | FittedFamily::LatentBinary { frailty } => {
+                if !matches!(
+                    frailty,
+                    FrailtySpec::HazardMultiplier { scale: FrailtyScale::Fixed { .. }, .. }
+                ) {
+                    return Err(FittedModelError::incompatible(format!(
+                        "a latent survival or latent binary model requires a HazardMultiplier \
+                         frailty with a fixed sigma, got {frailty:?}"
+                    )));
                 }
             }
         }
-        if let FittedFamily::LatentBinary { frailty } = &self.family_state {
-            match frailty {
-                FrailtySpec::HazardMultiplier {
-                    scale: FrailtyScale::Fixed { .. },
-                    ..
-                } => {}
-                FrailtySpec::HazardMultiplier {
-                    scale: FrailtyScale::Learned { .. },
-                    ..
-                } => {
-                    return Err(FittedModelError::IncompatibleConfig {
-                        reason: "latent binary model requires a fixed HazardMultiplier sigma in family_state.frailty"
-                            .to_string(),
-                    });
-                }
-                FrailtySpec::GaussianShift { .. } | FrailtySpec::None => {
-                    return Err(FittedModelError::IncompatibleConfig {
-                        reason: "latent binary model requires a fixed HazardMultiplier frailty specification"
-                            .to_string(),
-                    });
-                }
-            }
-        }
+        self.saved_stateful_link()?;
 
-        let family_likelihood = match &self.family_state {
-            FittedFamily::Standard { likelihood, .. }
-            | FittedFamily::LocationScale { likelihood, .. }
-            | FittedFamily::MarginalSlope { likelihood, .. }
-            | FittedFamily::Survival { likelihood, .. }
-            | FittedFamily::TransformationNormal { likelihood, .. } => Some(likelihood),
-            FittedFamily::LatentSurvival { .. } | FittedFamily::LatentBinary { .. } => None,
-        };
-        let is_standard_or_location_scale = matches!(
-            self.family_state,
-            FittedFamily::Standard { .. } | FittedFamily::LocationScale { .. }
-        );
-        if is_standard_or_location_scale
-            && family_likelihood.is_some_and(LikelihoodSpec::is_binomial_sas)
+        let survival_location_scale = self.has_survival_likelihood("location-scale");
+        let survival_marginal_slope = self.has_survival_likelihood("marginal-slope");
+        if !survival_location_scale && self.survival_location_scale_structure.is_some() {
+            return Err(FittedModelError::mismatch(
+                "non-location-scale model carries location-scale replay structure",
+            ));
+        }
+        let fit = self.fit_result.as_ref().expect("checked above");
+        let link_wiggle = self.saved_link_wiggle()?;
+        if link_wiggle.is_none()
+            && (self.linkwiggle_knots.is_some()
+                || self.linkwiggle_degree.is_some()
+                || self.linkwiggle_penalty_metadata.is_some()
+                || fit.block_by_role(BlockRole::LinkWiggle).is_some())
         {
-            self.saved_sas_state()?;
+            return Err(FittedModelError::mismatch(
+                "saved model has incomplete link-wiggle state; expected metadata and coefficients",
+            ));
         }
-        if is_standard_or_location_scale
-            && family_likelihood.is_some_and(LikelihoodSpec::is_binomial_beta_logistic)
+        require(
+            !matches!(self.family_state, FittedFamily::Standard { .. })
+                || link_wiggle.is_none()
+                || self.linkwiggle_penalty_metadata.is_some(),
+            "canonical penalty metadata for its link wiggle",
+        )?;
+        if self.saved_baseline_time_wiggle()?.is_some()
+            && !(survival_location_scale || survival_marginal_slope)
         {
-            self.saved_beta_logistic_state()?;
+            return Err(FittedModelError::incompatible(
+                "saved model carries a timewiggle(...), which only the marginal-slope and \
+                 location-scale survival fits define; refit without it",
+            ));
         }
-        if is_standard_or_location_scale
-            && family_likelihood.is_some_and(LikelihoodSpec::is_binomial_mixture)
-        {
-            self.saved_mixture_state()?;
-        }
-        if matches!(self.family_state, FittedFamily::Standard { .. })
-            && family_likelihood.is_some_and(LikelihoodSpec::is_latent_cloglog)
-        {
-            self.saved_latent_cloglog_state()?;
-        }
-        if matches!(self.family_state, FittedFamily::LocationScale { .. })
-            && family_likelihood.is_some_and(LikelihoodSpec::is_latent_cloglog)
-        {
-            return Err(FittedModelError::IncompatibleConfig {
-                reason: "latent-cloglog-binomial is not supported for location-scale saved models"
-                    .to_string(),
-            });
-        }
-        if matches!(self.family_state, FittedFamily::Survival { .. })
-            && self.survival_likelihood().is_none()
-        {
-            return Err(FittedModelError::MissingField {
-                reason: "saved survival model is missing survival_likelihood metadata; refit"
-                    .to_string(),
-            });
-        }
-        let is_survival_location_scale = matches!(self.family_state, FittedFamily::Survival { .. })
-            && self
-                .survival_likelihood()
-                .is_some_and(|value| value.eq_ignore_ascii_case("location-scale"));
-        if !is_survival_location_scale && self.survival_location_scale_structure.is_some() {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: "non-location-scale model carries location-scale replay structure"
-                    .to_string(),
-            });
-        }
-        let has_any_saved_link_wiggle = self.linkwiggle_knots.is_some()
-            || self.linkwiggle_degree.is_some()
-            || self.linkwiggle_penalty_metadata.is_some()
-            || self
-                .fit_result
-                .as_ref()
-                .and_then(|fit| fit.block_by_role(BlockRole::LinkWiggle))
-                .is_some();
-        let saved_link_wiggle = self.saved_link_wiggle()?;
-        if has_any_saved_link_wiggle && saved_link_wiggle.is_none() {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: "saved model has incomplete link-wiggle state; expected metadata and coefficients"
-                    .to_string(),
-            });
-        }
-        if matches!(self.family_state, FittedFamily::Standard { .. })
-            && saved_link_wiggle.is_some()
-            && self.linkwiggle_penalty_metadata.is_none()
-        {
-            return Err(FittedModelError::MissingField {
-                reason: "standard link-wiggle model is missing canonical penalty metadata; refit"
-                    .to_string(),
-            });
-        }
-        let defines_time_wiggle = is_survival_location_scale
-            || self.survival_likelihood() == Some("marginal-slope");
-        if self.saved_baseline_time_wiggle()?.is_some() && !defines_time_wiggle {
-            return Err(FittedModelError::IncompatibleConfig {
-                reason: "saved model carries a timewiggle(...), which only the marginal-slope and \
-                         location-scale survival fits define; refit without it"
-                    .to_string(),
-            });
-        }
-        if is_survival_location_scale {
-            validate_survival_location_scale_saved_fit(self.payload(), saved_link_wiggle.as_ref())?;
+        if survival_location_scale {
+            validate_survival_location_scale_saved_fit(self.payload(), link_wiggle.as_ref())?;
         }
         self.validate_required_posterior_mean_state()?;
-
         if matches!(self.family_state, FittedFamily::MarginalSlope { .. }) {
             validate_marginal_slope_saved_fit(
-                self.fit_result.as_ref().expect("checked above"),
+                fit,
                 self.residual_repair.as_ref(),
                 self.score_warp_runtime.as_ref(),
                 self.link_deviation_runtime.as_ref(),
                 "fit_result",
             )?;
         }
-        if self
-            .survival_likelihood()
-            .is_some_and(|value| value.eq_ignore_ascii_case("marginal-slope"))
-        {
-            validate_survival_marginal_slope_saved_fit(
-                self,
-                self.fit_result.as_ref().expect("checked above"),
-                "fit_result",
-            )?;
+        if survival_marginal_slope {
+            validate_survival_marginal_slope_saved_fit(self, fit, "fit_result")?;
         }
+        Ok(())
+    }
 
+    /// A saved score transform is a conditional transformation model of its own, and feeds the one
+    /// score of a marginal-slope outcome.
+    fn validate_score_transform(&self) -> Result<(), FittedModelError> {
+        let Some(payload) = self.score_transform.as_ref() else {
+            if self.score_crossfit_folds.is_some() {
+                return Err(FittedModelError::mismatch("CTN folds require a saved score transform"));
+            }
+            return Ok(());
+        };
+        if !matches!(
+            self.predict_model_class(),
+            PredictModelClass::BernoulliMarginalSlope | PredictModelClass::Survival
+        ) || self.z_columns != ["__gamfit_ctn_score"]
+        {
+            return Err(FittedModelError::mismatch(
+                "saved CTN requires its marginal-slope outcome score input",
+            ));
+        }
+        let transform = FittedModel::from_payload((**payload).clone());
+        if transform.score_transform.is_some()
+            || transform.predict_model_class() != PredictModelClass::TransformationNormal
+        {
+            return Err(FittedModelError::mismatch("score_transform must be a standalone CTN"));
+        }
+        transform.validate_for_persistence()
+    }
+
+    /// The estimator, the family's tag and the fitted likelihood name the same estimand.
+    fn validate_estimator(&self) -> Result<(), FittedModelError> {
+        let tag = self.family.trim().to_ascii_lowercase();
+        let expectile_tag = tag == "expectile" || tag.starts_with("expectile(");
+        let joint_expectile_tag = tag == JOINT_EXPECTILE_FAMILY_TAG;
+        let gaussian = self.family_state.likelihood() == LikelihoodSpec::gaussian_identity();
+        let wrong_fit = |wanted: &str| {
+            Err(FittedModelError::mismatch(format!(
+                "saved expectile estimator requires {wanted}; got a {:?} model, family={:?}, \
+                 likelihood={:?}",
+                self.predict_model_class(),
+                self.family,
+                self.family_state.likelihood(),
+            )))
+        };
+        let is_level = |tau: &f64| tau.is_finite() && *tau > 0.0 && *tau < 1.0;
+        let increasing = |values: &[f64]| values.windows(2).all(|pair| pair[0] < pair[1]);
+        match &self.estimator {
+            FittedEstimator::Likelihood => {
+                if expectile_tag || joint_expectile_tag {
+                    return Err(FittedModelError::mismatch(
+                        "saved family is tagged expectile but estimator metadata says likelihood",
+                    ));
+                }
+            }
+            FittedEstimator::Expectile { tau } => {
+                if !is_level(tau) {
+                    return Err(FittedModelError::mismatch(format!(
+                        "saved expectile estimator requires finite tau strictly in (0, 1), got {tau}"
+                    )));
+                }
+                let standard = matches!(self.family_state, FittedFamily::Standard { .. });
+                if !(standard && gaussian && expectile_tag) {
+                    return wrong_fit("an expectile-tagged standard Gaussian-identity fit");
+                }
+            }
+            FittedEstimator::ExpectileLocationScale { levels, standardized_expectiles } => {
+                let location_scale = matches!(self.family_state, FittedFamily::LocationScale { .. });
+                if !(location_scale && gaussian && joint_expectile_tag) {
+                    return wrong_fit(&format!(
+                        "a `{JOINT_EXPECTILE_FAMILY_TAG}`-tagged Gaussian location-scale fit"
+                    ));
+                }
+                if levels.len() < 2 || levels.len() != standardized_expectiles.len() {
+                    return Err(FittedModelError::mismatch(format!(
+                        "saved joint expectile estimator needs at least two levels, each with one \
+                         standardized expectile; got {} levels and {} expectiles",
+                        levels.len(),
+                        standardized_expectiles.len()
+                    )));
+                }
+                if !levels.iter().all(is_level) || !increasing(levels) {
+                    return Err(FittedModelError::mismatch(format!(
+                        "saved joint expectile levels must be strictly increasing and strictly \
+                         inside (0, 1), got {levels:?}"
+                    )));
+                }
+                if !standardized_expectiles.iter().all(|c| c.is_finite())
+                    || !increasing(standardized_expectiles)
+                {
+                    return Err(FittedModelError::mismatch(format!(
+                        "saved joint expectile standardized expectiles must be finite and strictly \
+                         increasing (the non-crossing guarantee), got {standardized_expectiles:?}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A residual cascade (#1032), a multilevel Wendland-frame model of one scattered Gaussian
+    /// smooth, stands in place of the dense fit.
+    fn validate_residual_cascade(
+        &self,
+        cascade: &SavedResidualCascade,
+    ) -> Result<(), FittedModelError> {
+        if self.fit_result.is_some() {
+            return Err(FittedModelError::mismatch(
+                "residual-cascade model must not also carry a dense fit_result payload; the \
+                 representations are mutually exclusive",
+            ));
+        }
+        if !matches!(self.family_state, FittedFamily::Standard { .. })
+            || self.family_state.likelihood() != LikelihoodSpec::gaussian_identity()
+        {
+            return Err(FittedModelError::mismatch(format!(
+                "residual-cascade representation requires a standard Gaussian-identity model; got \
+                 a {:?} model, likelihood={:?}",
+                self.predict_model_class(),
+                self.family_state.likelihood()
+            )));
+        }
+        if !(2..=3).contains(&cascade.feature_columns.len()) {
+            return Err(FittedModelError::missing(format!(
+                "residual-cascade model needs 2 or 3 feature columns; got {}; refit",
+                cascade.feature_columns.len()
+            )));
+        }
+        gam_solve::residual_cascade::ResidualCascadeFit::from_state(&cascade.state)
+            .map_err(FittedModelError::corrupt)?;
         Ok(())
     }
 
