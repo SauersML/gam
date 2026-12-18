@@ -996,12 +996,14 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
         }
     }
 
-    /// What the solve returns at its last iterate, where `∇F` is `gradient`. A certified mode
-    /// comes with the residual target it met.
+    /// What the solve returns at its last iterate, where `∇F` is `gradient`, and `residual`
+    /// without the multipliers of its constraints. A certified mode comes with the residual target
+    /// it met.
     fn result(
         self,
         at: Iterate,
         gradient: Array1<f64>,
+        residual: Array1<f64>,
         certified: Option<(f64, CertifiedCurvature, Option<JeffreysTerm>)>,
         terminal_convergence_state: Option<gam_problem::InnerConvergenceTerminalState>,
         cycles: usize,
@@ -1024,20 +1026,14 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
             jeffreys = term;
             let active_rows = active_constraints.as_ref().map_or(0, |face| face.a.nrows());
             kkt_residual = Some(
-                exact_newton_joint_kkt_residual_for_ift(
-                    gradient.clone(),
-                    &at.states,
-                    &block_constraints,
-                )?
-                .with_metadata(residual_tol, self.total_p.saturating_sub(active_rows)),
+                ProjectedKktResidual::from_active_projected(residual)
+                    .with_metadata(residual_tol, self.total_p.saturating_sub(active_rows)),
             );
         } else {
-            let projected =
-                projected_stationarity(gradient.clone(), &at.states, &block_constraints);
             terminal_carrying_block = self
                 .ranges
                 .iter()
-                .map(|&(start, end)| inf_norm(&projected.slice(s![start..end]).to_owned()))
+                .map(|&(start, end)| inf_norm(&residual.slice(s![start..end]).to_owned()))
                 .zip(self.specs)
                 .max_by(|(left, _), (right, _)| left.total_cmp(right))
                 .map(|(_, spec)| spec.name.clone());
@@ -1179,8 +1175,9 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
     let mut terminal: Option<gam_problem::InnerConvergenceTerminalState> = None;
     let mut reason = Reason::CycleBudget;
     let mut saddle = false;
-    // `−∇F` at the iterate.
-    let mut rhs = at.gradient.clone();
+    // `−∇F` at the iterate, and without the multipliers of its constraints.
+    let mut downhill = at.gradient.clone();
+    let mut along_the_face = downhill.clone();
     let mut certified = None;
     let mut cycles = 0usize;
 
@@ -1235,11 +1232,12 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         // What of the gradient its rounding does not explain. The decrements below are judged by
         // the same rounding, so together they say whether the mode is as good as it can be told.
         let residual = if let Some(model) = &model {
-            rhs = model.downhill();
-            let resolved = -model.resolved_downhill();
-            inf_norm(&projected_stationarity(resolved, &at.states, &block_constraints))
+            downhill = model.downhill();
+            along_the_face = model.along_the_face();
+            inf_norm(&model.resolved_along_the_face())
         } else {
-            rhs.assign(&slope);
+            downhill.assign(&slope);
+            along_the_face.assign(&slope);
             inf_norm(&slope)
         };
         let stationarity_scale = gradient_inf.max(inf_norm(&problem.penalty.gradient(&beta)));
@@ -1404,5 +1402,5 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
          best_residual={best_residual:.3e} state={terminal:?}",
         certified.is_some(),
     );
-    problem.result(at, -rhs, certified, terminal, cycles)
+    problem.result(at, -downhill, -along_the_face, certified, terminal, cycles)
 }

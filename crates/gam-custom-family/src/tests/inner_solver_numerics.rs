@@ -522,44 +522,6 @@ fn a_non_finite_hessian_drift_is_refused() {
     assert!(error.to_string().contains("non-finite"), "{error}");
 }
 
-/// The certificate removes exactly the nonnegative multipliers of the rows tight at `β`. A
-/// slack row (#3513), a multiplier of the wrong sign (#979) and a free coordinate keep
-/// their residual, and so does a block without constraints beside it.
-#[test]
-fn the_stationarity_certificate_removes_only_the_multipliers_of_tight_rows() {
-    let rows = |a, b| ConstraintSet::Dense(LinearInequalityConstraints { a, b });
-    let bound = || rows(array![[1.0, 0.0]], array![0.0]);
-    let sum = || rows(array![[1.0, 1.0]], array![1.0]);
-    let mut repeated = Array2::<f64>::zeros((4096, 2));
-    repeated.column_mut(0).fill(1.0);
-    for (constraints, beta, residual, expected) in [
-        (bound(), [0.0, 2.0], [0.5, -0.1], [0.0, -0.1]),
-        (bound(), [0.0, 2.0], [-0.2, 0.0], [-0.2, 0.0]),
-        (bound(), [1.5, 2.0], [0.4, 0.0], [0.4, 0.0]),
-        (bound(), [0.004, 2.0], [2.0, 0.0], [2.0, 0.0]),
-        (rows(Array2::eye(2), array![0.0, -f64::INFINITY]), [0.0, 2.0], [0.5, -0.1], [0.0, -0.1]),
-        (rows(Array2::eye(2), Array1::zeros(2)), [0.0, 0.0], [626.0, -5.0], [0.0, -5.0]),
-        (rows(repeated, Array1::zeros(4096)), [0.0, 0.0], [2.0, -3.0], [0.0, -3.0]),
-        (sum(), [0.25, 0.75], [3.0, 3.0], [0.0, 0.0]),
-        (sum(), [0.25, 0.75], [-3.0, -3.0], [-3.0, -3.0]),
-        (sum(), [0.75, 0.75], [3.0, 3.0], [3.0, 3.0]),
-    ] {
-        let states = [array![9.0], Array1::from(beta.to_vec())].map(|beta| ParameterBlockState {
-            eta: beta.clone(),
-            beta,
-        });
-        let constraints = [None, Some(constraints)];
-        let residual = array![7.0, residual[0], residual[1]];
-        let projected = projected_stationarity(residual.clone(), &states, &constraints);
-        for (&value, expected) in projected.iter().zip([7.0, expected[0], expected[1]]) {
-            assert_relative_eq!(value, expected, epsilon = 1e-10);
-        }
-        let for_ift = exact_newton_joint_kkt_residual_for_ift(residual, &states, &constraints)
-            .expect("a finite residual");
-        assert_eq!(for_ift.as_array(), &projected);
-    }
-}
-
 /// The penalty's gradient reads every block penalty and the full-width joint one.
 #[test]
 fn the_penalty_gradient_sums_block_and_joint_penalties() {

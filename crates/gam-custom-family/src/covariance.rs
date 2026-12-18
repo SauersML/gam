@@ -111,34 +111,6 @@ pub fn projected_linear_constraint_stationarity_vector(
     .map(|(projected, _active)| projected)
 }
 
-/// The gradient `residual` of the penalized objective without the multipliers of each
-/// block's tight rows.
-///
-/// At a minimum over `Aβ ≥ b` that gradient is `Aᵀλ` with `λ ≥ 0` and `λᵢ(Aᵢβ − bᵢ) = 0`,
-/// so the part it removes is no convergence defect. A block whose projection fails keeps
-/// its raw gradient, which is the stricter reading (#1025).
-pub(crate) fn projected_stationarity(
-    mut residual: Array1<f64>,
-    states: &[ParameterBlockState],
-    block_constraints: &[Option<ConstraintSet>],
-) -> Array1<f64> {
-    let mut start = 0;
-    for (state, constraints) in states.iter().zip(block_constraints) {
-        let end = start + state.beta.len();
-        if let Some(constraints) = constraints
-            && let Some(projected) = projected_linear_constraint_stationarity_vector(
-                &residual.slice(s![start..end]).to_owned(),
-                &state.beta,
-                constraints,
-            )
-        {
-            residual.slice_mut(s![start..end]).assign(&projected);
-        }
-        start = end;
-    }
-    residual
-}
-
 /// The joint log-likelihood score `∇ℓ` that per-block working sets hold.
 ///
 /// A diagonal working set stores `z = η + (∂ℓ/∂η)/w`, so its block's score is
@@ -192,22 +164,6 @@ pub(crate) fn exact_newton_joint_gradient_from_eval(
         score.extend(block_score);
     }
     Ok(Array1::from_vec(score))
-}
-
-/// The gradient `residual` of the penalized objective at a mode, projected
-/// ([`projected_stationarity`]) for the implicit-function correction.
-pub(crate) fn exact_newton_joint_kkt_residual_for_ift(
-    residual: Array1<f64>,
-    states: &[ParameterBlockState],
-    block_constraints: &[Option<ConstraintSet>],
-) -> Result<ProjectedKktResidual, CustomFamilyError> {
-    let residual = projected_stationarity(residual, states, block_constraints);
-    if let Some((index, value)) = residual.indexed_iter().find(|(_, value)| !value.is_finite()) {
-        return Err(CustomFamilyError::NumericalFailure {
-            reason: format!("the projected KKT residual has {value} at coefficient {index}"),
-        });
-    }
-    Ok(ProjectedKktResidual::from_active_projected(residual))
 }
 
 /// Positive-definite gate + exact inverse of a converged posterior precision.

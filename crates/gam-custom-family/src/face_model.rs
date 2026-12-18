@@ -76,8 +76,9 @@ pub(crate) struct FaceModel {
     slopes: Array2<f64>,
     hessian: Array2<f64>,
     rhs: Array1<f64>,
-    /// How far rounding can move each entry of `rhs`.
-    band: Array1<f64>,
+    /// `rhs` without the multipliers of the pinned rows, and how far rounding can move each entry.
+    tangent: Array1<f64>,
+    tangent_band: Array1<f64>,
     pinned: Vec<usize>,
     /// The curvature before the projection, when rows are pinned.
     unprojected: Option<Array2<f64>>,
@@ -151,16 +152,27 @@ impl FaceModel {
             Some(constraints) => pinned_rows(constraints, beta, &rhs, &slopes)?,
             None => (Vec::new(), Array2::zeros((0, p))),
         };
-        let mut tangent_rhs = rhs.clone();
+        let (mut tangent, mut tangent_band) = (rhs.clone(), band.clone());
         let unprojected = if pinned.is_empty() {
             None
         } else {
             let full = hessian.clone();
-            project_onto_tangent(&mut hessian, &mut tangent_rhs, &normals)?;
+            project_onto_tangent(&mut hessian, &mut tangent, &mut tangent_band, &normals)?;
             Some(full)
         };
-        let spectrum = WhitenedHessianSpectrum::decompose(&hessian, &tangent_rhs, &band)?;
-        Ok(Self { steps, slopes, hessian, rhs, band, pinned, unprojected, spectrum })
+        // The modes lie in the tangent, so the band of the whole right-hand side bounds theirs.
+        let spectrum = WhitenedHessianSpectrum::decompose(&hessian, &tangent, &band)?;
+        Ok(Self {
+            steps,
+            slopes,
+            hessian,
+            rhs,
+            tangent,
+            tangent_band,
+            pinned,
+            unprojected,
+            spectrum,
+        })
     }
 
     /// `−∇F` in the coefficients.
@@ -168,11 +180,18 @@ impl FaceModel {
         self.steps.t().dot(&self.rhs)
     }
 
-    /// The part of `−∇F` that its rounding does not explain, judged along each coordinate: a norm
-    /// would let one settle on another's rounding (#2976).
-    pub(crate) fn resolved_downhill(&self) -> Array1<f64> {
-        let resolved = ndarray::Zip::from(&self.rhs)
-            .and(&self.band)
+    /// `−∇F` in the coefficients without the multipliers of the pinned rows, which are no defect
+    /// of a constrained mode. The multipliers are taken off here and not in the coefficients: there
+    /// the rounding of a strong penalty would enter them, and so the directions it leaves free.
+    pub(crate) fn along_the_face(&self) -> Array1<f64> {
+        self.steps.t().dot(&self.tangent)
+    }
+
+    /// The part of [`Self::along_the_face`] that its rounding does not explain, judged along each
+    /// coordinate: a norm would let one settle on another's rounding (#2976).
+    pub(crate) fn resolved_along_the_face(&self) -> Array1<f64> {
+        let resolved = ndarray::Zip::from(&self.tangent)
+            .and(&self.tangent_band)
             .map_collect(|&value, &band| (value.abs() - band).max(0.0).copysign(value));
         self.steps.t().dot(&resolved)
     }
@@ -428,10 +447,12 @@ fn pinned_rows(
     Ok((pinned, normals.select(ndarray::Axis(0), &face)))
 }
 
-/// `H ← P H P + QQᵀ` and `rhs ← P rhs`, with `Q` spanning the rows of `normals`.
+/// `H ← P H P + QQᵀ` and `rhs ← P rhs` with its rounding `band`, with `Q` spanning the rows of
+/// `normals`.
 fn project_onto_tangent(
     hessian: &mut Array2<f64>,
     rhs: &mut Array1<f64>,
+    band: &mut Array1<f64>,
     normals: &Array2<f64>,
 ) -> Result<(), CustomFamilyError> {
     let p = rhs.len();
@@ -460,6 +481,9 @@ fn project_onto_tangent(
     symmetrize_in_place(hessian);
     let across = q.dot(&q.t().dot(&*rhs));
     *rhs -= &across;
+    let sizes = q.mapv(f64::abs);
+    let across = sizes.dot(&sizes.t().dot(&*band));
+    *band += &across;
     Ok(())
 }
 
@@ -872,10 +896,71 @@ mod tests {
         let end = at(&step);
         assert!(end.spectrum.newton_decrement() < 1e-12);
         assert!(end.spectrum.decrement_rounding_bands().identified < 1e-12);
-        assert!(largest(end.resolved_downhill()) < 1e-12);
+        assert!(largest(end.resolved_along_the_face()) < 1e-12);
         // Beside the mode, along a direction the penalty leaves free.
         let beside = at(&(&step + &(array![1.0, 2.0, 0.0] * 1e-6)));
-        assert!(largest(beside.resolved_downhill()) > 1e-7);
+        assert!(largest(beside.resolved_along_the_face()) > 1e-7);
+    }
+
+    /// At a mode on a wall the gradient is the wall's multiplier, also beside a penalty whose
+    /// rounding along the wall is as large. Nothing is left of it on the face.
+    #[test]
+    fn a_wall_beside_a_strong_penalty_leaves_no_residual() {
+        let curvature = array![[2.0, 1.0, 0.0], [1.0, 3.0, 0.5], [0.0, 0.5, 1.0]];
+        let set = walls(array![[1.0, 0.0, 0.0]], array![0.0]);
+        let penalty = PenaltyRows {
+            root: array![[2.0, -1.0, 2.0]] * (37.0_f64.exp().sqrt() / 3.0),
+            place: Array1::zeros(1),
+        };
+        // On the wall, and in the penalty's kernel up to its rounding. The slope is the wall's
+        // multiplier and `along` that kernel.
+        let beta = array![0.0, 0.6, 0.3];
+        let at = |along: f64| {
+            let at = Expansion {
+                curvature: &curvature,
+                slope: &array![-3.0, 2.0 * along, along],
+                slope_band: &Array1::zeros(3),
+                scale: curvature.diag(),
+                penalty: &penalty,
+            };
+            FaceModel::new(at, &beta, Some(&set)).expect("model")
+        };
+        let largest = |values: Array1<f64>| values.iter().fold(0.0_f64, |max, v| max.max(v.abs()));
+        let model = at(0.0);
+        assert_eq!(model.pinned, vec![0]);
+        assert!(largest(model.downhill()) > 2.0, "the multiplier");
+        assert!(largest(model.resolved_along_the_face()) < 1e-12);
+        assert!(model.spectrum.newton_decrement() < 1e-12);
+        assert!(largest(at(1e-6).resolved_along_the_face()) > 1e-7);
+    }
+
+    /// What a model leaves of `−∇F` on its face lacks exactly the nonnegative multipliers of the
+    /// rows tight at `β`. A slack row (#3513), a multiplier of the wrong sign (#979) and a free
+    /// coordinate keep their slope.
+    #[test]
+    fn the_face_lacks_only_the_multipliers_of_tight_rows() {
+        let bound = || walls(array![[1.0, 0.0]], array![0.0]);
+        let sum = || walls(array![[1.0, 1.0]], array![1.0]);
+        let both = walls(Array2::eye(2), Array1::zeros(2));
+        let mut repeated = Array2::<f64>::zeros((4096, 2));
+        repeated.column_mut(0).fill(1.0);
+        let repeated = walls(repeated, Array1::zeros(4096));
+        for (set, beta, gradient, expected) in [
+            (bound(), array![0.0, 2.0], array![0.5, -0.1], [0.0, -0.1]),
+            (bound(), array![0.0, 2.0], array![-0.2, 0.0], [-0.2, 0.0]),
+            (bound(), array![1.5, 2.0], array![0.4, 0.0], [0.4, 0.0]),
+            (bound(), array![0.004, 2.0], array![2.0, 0.0], [2.0, 0.0]),
+            (both, array![0.0, 0.0], array![626.0, -5.0], [0.0, -5.0]),
+            (repeated, array![0.0, 0.0], array![2.0, -3.0], [0.0, -3.0]),
+            (sum(), array![0.25, 0.75], array![3.0, 3.0], [0.0, 0.0]),
+            (sum(), array![0.25, 0.75], array![-3.0, -3.0], [-3.0, -3.0]),
+            (sum(), array![0.75, 0.75], array![3.0, 3.0], [3.0, 3.0]),
+        ] {
+            let ones = Array1::ones(2);
+            let model = unpenalized(&Array2::eye(2), &-&gradient, &ones, &beta, Some(&set))
+                .expect("model");
+            assert_close(&-model.along_the_face(), &expected, 1e-10);
+        }
     }
 
     /// Two columns of a design add up to the third, and a penalty curves another direction. The
