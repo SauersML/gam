@@ -615,7 +615,10 @@ pub(crate) fn binomial_location_scale_observed_psi_motion_is_not_the_expected_in
         "the family supplies no expected-information psi motion, so the explicit-psi Jeffreys terms refuse it"
     );
     let observed = family
-        .exact_newton_joint_psi_terms(&states, &specs, &hyper_layout, 0)
+        .exact_newton_joint_psi_workspace(&states, &specs, &hyper_layout)
+        .expect("psi workspace")
+        .expect("the design moves")
+        .first_order_terms(0)
         .expect("observed psi terms")
         .expect("the design axis publishes psi terms");
     let observed = match observed.hessian_psi_operator.as_ref() {
@@ -1669,8 +1672,15 @@ pub(crate) fn gaussian_location_scale_joint_hessian_is_observed_and_psi_layers_m
 
         // (B) 1st-order ψ builder == central FD of the dense observed H.
         let layout = test_design_hyper_layout(&derivative_blocks);
-        let psi = family
-            .exact_newton_joint_psi_terms(&states, &specs, &layout, 0)
+        let motion_at = |states: &[ParameterBlockState]| {
+            family
+                .exact_newton_joint_psi_workspace(states, &specs, &layout)
+                .expect("psi workspace")
+                .expect("the design moves")
+        };
+        let motion = motion_at(&states);
+        let psi = motion
+            .first_order_terms(0)
             .expect("psi terms call")
             .expect("gaussian psi terms present");
         let h_psi = materialize(&psi.hessian_psi, psi.hessian_psi_operator.as_deref(), total);
@@ -1684,8 +1694,8 @@ pub(crate) fn gaussian_location_scale_joint_hessian_is_observed_and_psi_layers_m
         );
 
         // (C) 2nd-order ψ builder == second central FD.
-        let psi2 = family
-            .exact_newton_joint_psisecond_order_terms(&states, &specs, &layout, 0, 0)
+        let psi2 = motion
+            .second_order_terms(0, 0)
             .expect("psi 2nd-order call")
             .expect("gaussian psi 2nd-order present");
         let h_psi2 = materialize(
@@ -1715,16 +1725,17 @@ pub(crate) fn gaussian_location_scale_joint_hessian_is_observed_and_psi_layers_m
             }
             st[0].eta = xmu.dot(&st[0].beta);
             st[1].eta = xls.dot(&st[1].beta);
-            let psi_t = family
-                .exact_newton_joint_psi_terms(&st, &specs, &layout, 0)
+            let psi_t = motion_at(&st)
+                .first_order_terms(0)
                 .expect("perturbed psi terms call")
                 .expect("perturbed psi terms present");
             materialize(&psi_t.hessian_psi, psi_t.hessian_psi_operator.as_deref(), total)
         };
-        let mixed = family
-            .exact_newton_joint_psihessian_directional_derivative(&states, &specs, &layout, 0, &d_beta)
+        let mixed = motion
+            .hessian_directional_derivative(0, &d_beta)
             .expect("psi mixed-drift call")
-            .expect("gaussian psi mixed-drift present");
+            .expect("gaussian psi mixed-drift present")
+            .into_dense();
         assert_eq!(mixed.dim(), (total, total));
         let hb = 1e-5;
         let fdm = (&psi_h_at_beta(hb) - &psi_h_at_beta(-hb)) / (2.0 * hb);
@@ -1828,8 +1839,15 @@ pub(crate) fn gaussian_location_scale_joint_hessian_is_observed_and_psi_layers_m
 
         // 1st-order ψ builder == central FD.
         let layout = test_design_hyper_layout(&derivative_blocks);
-        let psi = family
-            .exact_newton_joint_psi_terms(&states, &specs, &layout, 0)
+        let motion_at = |states: &[ParameterBlockState]| {
+            family
+                .exact_newton_joint_psi_workspace(states, &specs, &layout)
+                .expect("psi workspace")
+                .expect("the design moves")
+        };
+        let motion = motion_at(&states);
+        let psi = motion
+            .first_order_terms(0)
             .expect("wiggle psi terms call")
             .expect("wiggle psi terms present");
         let h_psi = materialize(&psi.hessian_psi, psi.hessian_psi_operator.as_deref(), total);
@@ -1843,8 +1861,8 @@ pub(crate) fn gaussian_location_scale_joint_hessian_is_observed_and_psi_layers_m
         );
 
         // 2nd-order ψ builder == second central FD.
-        let psi2 = family
-            .exact_newton_joint_psisecond_order_terms(&states, &specs, &layout, 0, 0)
+        let psi2 = motion
+            .second_order_terms(0, 0)
             .expect("wiggle psi 2nd-order call")
             .expect("wiggle psi 2nd-order present");
         let h_psi2 = materialize(
@@ -1882,16 +1900,17 @@ pub(crate) fn gaussian_location_scale_joint_hessian_is_observed_and_psi_layers_m
                 .wiggle_design(st[0].eta.view())
                 .expect("perturbed-β wiggle basis at q0")
                 .dot(&st[2].beta);
-            let psi_t = family
-                .exact_newton_joint_psi_terms(&st, &specs, &layout, 0)
+            let psi_t = motion_at(&st)
+                .first_order_terms(0)
                 .expect("perturbed-β wiggle psi terms call")
                 .expect("perturbed-β wiggle psi terms present");
             materialize(&psi_t.hessian_psi, psi_t.hessian_psi_operator.as_deref(), total)
         };
-        let mixed = family
-            .exact_newton_joint_psihessian_directional_derivative(&states, &specs, &layout, 0, &d_beta)
+        let mixed = motion
+            .hessian_directional_derivative(0, &d_beta)
             .expect("wiggle psi mixed-drift call")
-            .expect("wiggle psi mixed-drift present");
+            .expect("wiggle psi mixed-drift present")
+            .into_dense();
         assert_eq!(mixed.dim(), (total, total));
         let hb = 1e-5;
         let fdm = (&psi_h_at_beta(hb) - &psi_h_at_beta(-hb)) / (2.0 * hb);

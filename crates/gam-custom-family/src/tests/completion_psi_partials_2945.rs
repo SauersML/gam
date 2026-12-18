@@ -151,10 +151,6 @@ impl CustomFamily for ScaledRows {
             eta: block_states[0].eta.clone(),
         })))
     }
-
-    fn exact_newton_joint_psi_workspace_for_first_order_terms(&self) -> bool {
-        true
-    }
 }
 
 impl JeffreysThirdInformationDerivative for ScaledRows {

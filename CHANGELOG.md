@@ -7,13 +7,16 @@
 - **The rows of a survival marginal slope are always computed on the processor.** A graphics card could save at
   most 2% of such a fit. The matrix products still use one, and `config={"gpu": "required"}` no longer
   refuses a survival slope that varies along follow-up or has a declared law of the score.
-- **Rust: a custom family has nine methods fewer, and the curvature's derivatives have eight instead of
+- **Rust: a custom family has far fewer methods, and the curvature's derivatives have eight instead of
   fifteen.** A `CustomFamily` with coupled blocks supplies its joint Hessian or its fit is refused by name:
   `exact_newton_joint_hessian` no longer defaults to a matrix without the terms between blocks, and the marker
   `has_explicit_joint_hessian` is gone. The trait also loses the flags `inner_coefficient_hessian_hvp_available`,
   `inner_joint_workspace_gradient_available`, `inner_joint_workspace_log_likelihood_available` and
   `outer_hyper_hessian_hvp_available`, and the two workspace methods ending in `_with_options`; the solver asks
-  the workspace what it holds. `outer_hyper_hessian_dense_available` is now `outer_hessian_available`. A
+  the workspace what it holds. Whether the search uses the exact Hessian of the criterion is the option
+  `use_outer_hessian` alone. The derivatives of a Hessian block are gone; the joint Hessian's serve every
+  family. Derivatives in hyperparameters come only from `exact_newton_joint_psi_workspace`: the six methods
+  beside it, such as `exact_newton_joint_psi_terms`, and their switch are gone. A
   workspace gives its Hessian as one matrix and no longer as products. A `HessianDerivativeProvider` that
   leaves out how the mode's response moves with the coefficients is refused where that is needed, instead of
   being read as constant.

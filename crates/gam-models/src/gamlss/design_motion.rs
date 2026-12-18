@@ -241,8 +241,7 @@ impl<const K: usize, F: ChannelRowFamily<K>> ExactNewtonJointPsiWorkspace
     }
 }
 
-/// The ψ hooks of a [`ChannelRowFamily`] with a `policy` field. A gradient-only
-/// evaluation uses the workspace too: it evaluates the rows once for all ψ.
+/// The ψ hook of a [`ChannelRowFamily`] with a `policy` field.
 macro_rules! design_motion_hooks {
     () => {
         fn exact_newton_joint_psi_workspace(
@@ -252,10 +251,6 @@ macro_rules! design_motion_hooks {
             hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
         ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
             design_motion::workspace(self, &self.policy, block_states, specs, hyper_layout)
-        }
-
-        fn exact_newton_joint_psi_workspace_for_first_order_terms(&self) -> bool {
-            true
         }
     };
 }

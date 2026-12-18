@@ -1090,13 +1090,14 @@ pub(crate) fn gaussian_log_sigma_psi_second_order_terms_match_autodiff_scalar_ob
     ];
 
     let psi2_terms = family
-        .exact_newton_joint_psisecond_order_terms(
+        .exact_newton_joint_psi_workspace(
             &states,
             &specs,
             &test_design_hyper_layout(&derivative_blocks),
-            0,
-            0,
         )
+        .expect("psi workspace")
+        .expect("the design moves")
+        .second_order_terms(0, 0)
         .expect("joint psi psi terms")
         .expect("expected gaussian psi psi terms");
 

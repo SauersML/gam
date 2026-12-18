@@ -1339,6 +1339,10 @@ pub(crate) fn ctn_scop_curvature_producers_match_exact_derivatives_of_the_likeli
             "the exact {label} is flat, so comparing with it shows nothing"
         );
     };
+    let motion = family
+        .exact_newton_joint_psi_workspace(&states, &specs, &layout)
+        .expect("psi workspace")
+        .expect("the design moves");
     assert_not_flat("likelihood", exact.value[0], score, hessian);
     assert_not_flat("dH[u]", exact.value[1], &exact.score[1], hessian_u);
     assert_not_flat("d2H[u,v]", exact.value[3], &exact.score[3], hessian_uv);
@@ -1352,15 +1356,15 @@ pub(crate) fn ctn_scop_curvature_producers_match_exact_derivatives_of_the_likeli
             );
             assert_not_flat("psi", exact.value[1], &exact.score[1], &exact.hessian[1]);
             assert_not_flat("psi-psi", exact.value[3], &exact.score[3], &exact.hessian[3]);
-            let first = family
-                .exact_newton_joint_psi_terms(&states, &specs, &layout, i)
+            let first = motion
+                .first_order_terms(i)
                 .expect("psi terms")
                 .expect("psi terms present");
             assert_close(&format!("V_{i}"), first.objective_psi, exact.value[1]);
             assert_vector(&format!("g_{i}"), &first.score_psi, &exact.score[1]);
             assert_matrix(&format!("H_{i}"), &first.hessian_psi, &exact.hessian[1]);
-            let second = family
-                .exact_newton_joint_psisecond_order_terms(&states, &specs, &layout, i, j)
+            let second = motion
+                .second_order_terms(i, j)
                 .expect("psi-psi terms")
                 .expect("psi-psi terms present");
             assert_close(&format!("V_{i}{j}"), second.objective_psi_psi, exact.value[3]);
@@ -1373,11 +1377,11 @@ pub(crate) fn ctn_scop_curvature_producers_match_exact_derivatives_of_the_likeli
             [&beta, &still, &u],
         );
         assert_not_flat("psi drift", exact.value[3], &exact.score[3], &exact.hessian[3]);
-        let drift = family
-            .exact_newton_joint_psihessian_directional_derivative(&states, &specs, &layout, i, &u)
+        let drift = motion
+            .hessian_directional_derivative(i, &u)
             .expect("psi Hessian drift")
             .expect("psi Hessian drift present");
-        assert_matrix(&format!("dH_{i}[u]"), &drift, &exact.hessian[3]);
+        assert_matrix(&format!("dH_{i}[u]"), &drift.into_dense(), &exact.hessian[3]);
     }
 }
 

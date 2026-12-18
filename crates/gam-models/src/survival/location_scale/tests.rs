@@ -141,11 +141,7 @@ fn baseline_theta_joint_psi_terms_match_offset_finite_difference_3413() {
                 .expect("baseline θ psi terms")
                 .expect("baseline θ axis");
             let drift = family
-                .baseline_theta_joint_psihessian_directional_derivative(
-                    &states,
-                    axis,
-                    direction.as_slice().expect("contiguous direction"),
-                )
+                .baseline_theta_joint_psihessian_directional_derivative(&states, axis, &direction)
                 .expect("baseline θ mixed drift")
                 .expect("baseline θ axis");
             let (plus, minus) = (shifted(axis, h), shifted(axis, -h));

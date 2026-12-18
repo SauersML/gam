@@ -195,3 +195,75 @@ pub(super) trait LatentChartPasses: LatentRowFamily {
 }
 
 impl<F: LatentRowFamily> LatentChartPasses for F {}
+
+/// A latent family's motion along its ψ axes, all of them axes of its baseline chart.
+pub(super) struct LatentChartMotion<F> {
+    pub(super) family: F,
+    pub(super) states: Vec<ParameterBlockState>,
+    /// The chart and the axis in it that each ψ stands for.
+    pub(super) axes: Vec<(Arc<SurvivalBaselineOffsetGeometry>, usize)>,
+}
+
+impl<F: LatentRowFamily> gam_problem::ExactNewtonJointPsiWorkspace for LatentChartMotion<F> {
+    fn first_order_terms(
+        &self,
+        psi: usize,
+    ) -> Result<Option<gam_problem::ExactNewtonJointPsiTerms>, String> {
+        let (chart, axis) = &self.axes[psi];
+        self.family.baseline_theta_psi_terms_dense(&self.states, chart, *axis).map(Some)
+    }
+
+    fn second_order_terms(
+        &self,
+        psi_i: usize,
+        psi_j: usize,
+    ) -> Result<Option<gam_problem::ExactNewtonJointPsiSecondOrderTerms>, String> {
+        let ((chart, i), (_, j)) = (&self.axes[psi_i], &self.axes[psi_j]);
+        self.family
+            .baseline_theta_psisecond_order_terms_dense(&self.states, chart, *i, *j)
+            .map(Some)
+    }
+
+    fn hessian_directional_derivative(
+        &self,
+        psi: usize,
+        direction: &Array1<f64>,
+    ) -> Result<Option<gam_problem::DriftDerivResult>, String> {
+        let (chart, axis) = &self.axes[psi];
+        self.family
+            .baseline_theta_hessian_directional_derivative_dense(
+                &self.states,
+                chart,
+                *axis,
+                direction,
+            )
+            .map(|drift| Some(gam_problem::DriftDerivResult::Dense(drift)))
+    }
+
+    fn hessian_second_directional_derivative_all_beta_axes(
+        &self,
+        psi: usize,
+        direction: &Array1<f64>,
+    ) -> Result<Option<Vec<Array2<f64>>>, String> {
+        let (chart, axis) = &self.axes[psi];
+        self.family
+            .baseline_theta_psihessian_second_directional_axes_dense(
+                &self.states,
+                chart,
+                *axis,
+                direction,
+            )
+            .map(Some)
+    }
+
+    fn second_order_hessian_directional_derivative_all_beta_axes(
+        &self,
+        psi_i: usize,
+        psi_j: usize,
+    ) -> Result<Option<Vec<Array2<f64>>>, String> {
+        let ((chart, i), (_, j)) = (&self.axes[psi_i], &self.axes[psi_j]);
+        self.family
+            .baseline_theta_psisecond_order_hessian_axes_dense(&self.states, chart, *i, *j)
+            .map(Some)
+    }
+}
