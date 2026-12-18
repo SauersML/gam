@@ -1,4 +1,3 @@
-use crate::cubic_cell_kernel as exact_kernel;
 use gam_runtime::span::span_index_for_breakpoints;
 use gam_linalg::faer_ndarray::{FaerEigh, fast_ab};
 use gam_solve::pirls::LinearInequalityConstraints;
@@ -150,19 +149,32 @@ impl TryFrom<DeviationTables> for DeviationRuntime {
     }
 }
 
-/// `Σ_m coefficients[m]·(x − left)^m`: a deviation, or one of its basis functions, on the span from
-/// `left` to `right`. Coefficients above the deviation's degree are zero.
+/// `Σ_m coefficients[m]·(x − left)^m`: a deviation, or one of its basis functions, on the span that
+/// starts at `left`. Coefficients above the deviation's degree are zero.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LocalPolynomial<const N: usize> {
     pub(crate) left: f64,
-    pub(crate) right: f64,
     pub(crate) coefficients: [f64; N],
 }
 
-impl From<LocalPolynomial<4>> for exact_kernel::LocalSpanCubic {
-    fn from(local: LocalPolynomial<4>) -> Self {
-        let LocalPolynomial { left, right, coefficients: [c0, c1, c2, c3] } = local;
-        Self { left, right, c0, c1, c2, c3 }
+impl<const N: usize> LocalPolynomial<N> {
+    /// The polynomial and its first `D − 1` derivatives at `x`.
+    #[inline]
+    pub(crate) fn derivatives<const D: usize>(&self, x: f64) -> [f64; D] {
+        let t = x - self.left;
+        let mut taylor = [0.0; D];
+        for &c in self.coefficients.iter().rev() {
+            for k in (1..D).rev() {
+                taylor[k] = taylor[k] * t + taylor[k - 1];
+            }
+            taylor[0] = taylor[0] * t + c;
+        }
+        let mut factorial = 1.0;
+        for (k, term) in taylor.iter_mut().enumerate().skip(2) {
+            factorial *= k as f64;
+            *term *= factorial;
+        }
+        taylor
     }
 }
 
@@ -178,7 +190,6 @@ impl<const N: usize> SpanRows<'_, N> {
     pub(super) fn read(&self, entry: impl Fn(&ArrayView1<'_, f64>) -> f64) -> LocalPolynomial<N> {
         LocalPolynomial {
             left: self.left,
-            right: self.right,
             coefficients: self.powers.each_ref().map(|row| row.as_ref().map_or(0.0, &entry)),
         }
     }
@@ -722,19 +733,6 @@ impl DeviationRuntime {
 
     // ── local polynomials ──
 
-    fn check_basis_index(&self, basis_idx: usize) -> Result<(), String> {
-        if basis_idx < self.basis_dim {
-            return Ok(());
-        }
-        Err(DeviationRuntimeError::InvalidInput {
-            reason: format!(
-                "deviation basis index {basis_idx} out of range for {} coefficients",
-                self.basis_dim
-            ),
-        }
-        .into())
-    }
-
     /// The tables' rows on span `span_idx`, refused where `N` coefficients don't hold the degree.
     pub(super) fn rows_on_span<const N: usize>(
         &self,
@@ -796,35 +794,6 @@ impl DeviationRuntime {
             }
         }
         Ok(())
-    }
-
-    pub fn basis_span_cubic(
-        &self,
-        span_idx: usize,
-        basis_idx: usize,
-    ) -> Result<exact_kernel::LocalSpanCubic, String> {
-        self.check_basis_index(basis_idx)?;
-        Ok(self.rows_on_span::<4>(span_idx)?.read(|row| row[basis_idx]).into())
-    }
-
-    /// One basis function's cubic at `value`.
-    pub fn basis_cubic_at(
-        &self,
-        basis_idx: usize,
-        value: f64,
-    ) -> Result<exact_kernel::LocalSpanCubic, String> {
-        self.check_basis_index(basis_idx)?;
-        Ok(self.rows_at::<4>(value)?.read(|row| row[basis_idx]).into())
-    }
-
-    /// [`Self::for_each_basis_polynomial_at`] for a cubic deviation.
-    pub(crate) fn for_each_basis_cubic_at<F>(&self, value: f64, mut visit: F) -> Result<(), String>
-    where
-        F: FnMut(usize, exact_kernel::LocalSpanCubic) -> Result<(), String>,
-    {
-        self.for_each_basis_polynomial_at::<4>(value, |basis_idx, local| {
-            visit(basis_idx, local.into())
-        })
     }
 
     // ── tail value helpers ──

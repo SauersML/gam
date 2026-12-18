@@ -28,7 +28,7 @@
 //!
 //! A law is a list of weighted nodes. A finite law brings its own. The standard
 //! normal's are the Gauss–Legendre nodes of its cells, as many on each as its integrand
-//! needs to be exact to rounding ([`exact_kernel::visit_polynomial_log_quadrature`]).
+//! needs to be exact to rounding ([`visit_polynomial_log_quadrature`]).
 //! A cell sums its nodes once, at the row's root, into the moments `E[φ(η)·t^k]/N`;
 //! its index is a polynomial in `t`, so every table above, at every order of
 //! differentiation, is algebra on those moments ([`FlexRow::cell_law`]).
@@ -43,13 +43,15 @@
 //! is [`FlexRow::third_trace`].
 
 use super::exact_eval_cache::BernoulliMarginalSlopeExactEvalCache;
-use super::exact_kernel;
 use super::family::{BernoulliMarginalLinkMap, BernoulliMarginalSlopeFamily};
 use super::flex_index::score_edges;
 use super::hessian_paths::{
     BernoulliMarginalSlopeFlexRowScratch, BernoulliMarginalSlopeRowExactContext,
 };
 use super::{DeviationRuntime, EmpiricalZGrid};
+use crate::index_quadrature::{
+    interval_probe_point, shifted_polynomial, visit_polynomial_log_quadrature,
+};
 use crate::latent_anchor::CalibrationUnit;
 use gam_problem::ParameterBlockState;
 use ndarray::{Array1, Array2};
@@ -834,7 +836,7 @@ impl<'a> FlexRow<'a> {
             deviations.map(|runtime| runtime.into_iter().flat_map(DeviationRuntime::breakpoints));
         for ends in score_edges(warp, link, self.a, self.b).windows(2) {
             let ends = [ends[0], ends[1]];
-            let inside = exact_kernel::interval_probe_point(ends[0], ends[1])?;
+            let inside = interval_probe_point(ends[0], ends[1])?;
             let cell = self.enter(deviations, inside)?;
             if let Some(before) = before
                 && self.cells[before].link != self.cells[cell].link
@@ -842,7 +844,7 @@ impl<'a> FlexRow<'a> {
                 let [third_before, third] = [before, cell].map(|cell| {
                     let cell = &self.cells[cell];
                     let at = self.a + self.b * ends[0] - self.link_spans[cell.link].left;
-                    6.0 * exact_kernel::shifted_polynomial(cell.w, at)[3]
+                    6.0 * shifted_polynomial(cell.w, at)[3]
                 });
                 let log_density = -0.5 * (ends[0] * ends[0] + std::f64::consts::TAU.ln());
                 let density = unit.weighted_density(log_density, self.index(cell, ends[0]));
@@ -856,8 +858,8 @@ impl<'a> FlexRow<'a> {
             let left = self.score_spans[*score].left;
             let index = self.cell_point(cell, *h, *w, self.a, self.b).index(self.scale);
             // From powers of `t = z − left` to powers of `z`.
-            let index = exact_kernel::shifted_polynomial(index, -left).map(|c| sign * c);
-            exact_kernel::visit_polynomial_log_quadrature(ends, index, self.degree, |z, log_weight| {
+            let index = shifted_polynomial(index, -left).map(|c| sign * c);
+            visit_polynomial_log_quadrature(ends, index, self.degree, |z, log_weight| {
                 self.add_node(cell, unit, z, log_weight);
             })?;
         }
