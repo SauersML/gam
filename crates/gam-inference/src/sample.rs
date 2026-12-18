@@ -842,7 +842,7 @@ fn sample_saved_posterior<'a>(
         },
         &start,
         constraints.as_ref(),
-        evaluator.as_ref().map(|make| make as &dyn Fn() -> LogDensity<'_>),
+        evaluator.as_ref().map(|make| make as &dyn Fn() -> _),
         cfg.n_samples,
         chain_stream_seed(cfg.seed, 0, 0x0F65_83B2_BC71_4D9E),
     )
