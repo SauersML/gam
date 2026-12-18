@@ -158,6 +158,24 @@ fn fit_on_bulk_grid(formula: &str, x: &[f64], y: &[f64], grid: &[f64]) -> (Vec<f
     (predicted.to_vec(), edf)
 }
 
+/// Waves of one length along a skewed covariate reach into its thin tail, where the chain comes
+/// last. The fit changes to even knots there and is as good as one that has them from the start.
+#[test]
+fn a_smooth_that_bends_in_a_thin_tail_changes_to_even_knots() {
+    let mut rng = StdRng::seed_from_u64(20);
+    let normal = Normal::new(0.0_f64, 1.0).expect("a positive spread");
+    let x: Vec<f64> = (0..3000).map(|_| (1.2 * normal.sample(&mut rng)).exp()).collect();
+    let truth = |x: f64| (0.5 * std::f64::consts::PI * x).sin();
+    let y: Vec<f64> = x.iter().map(|&x| truth(x) + 0.3 * normal.sample(&mut rng)).collect();
+    let error = |formula: &str| {
+        let (fitted, _) = fit_on_bulk_grid(formula, &x, &y, &x);
+        let squares = fitted.iter().zip(&x).map(|(fitted, &x)| (fitted - truth(x)).powi(2));
+        (squares.sum::<f64>() / x.len() as f64).sqrt()
+    };
+    let (default, even) = (error("y ~ s(x)"), error("y ~ s(x, knot_placement=uniform)"));
+    assert!(default < 1.1 * even, "{default} beside {even} with even knots");
+}
+
 #[test]
 fn default_smooth_resolves_the_bulk_behind_an_outlier_3993() {
     (0..8).for_each(resolves_the_bulk);

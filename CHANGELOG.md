@@ -1,11 +1,8 @@
 ## Unreleased
 
-- **Integrals by the Gauss-Legendre rule are right in their last digits, and so move there.** Near the ends of
-  the interval the weights were wrong by up to 2e-15 with 16 points, 3e-13 with 128 and 3e-12 with 384. Up to
-  384 points, all of them are now within 1.5e-16 of their exact values. The rule integrates penalties of
-  splines, survival predictions and several likelihoods, so the last digits of many fits can change.
-- **Rust: `ResourcePolicy` is gone, and with it `resource_policy` in `FitConfig` and `FitOptions`.** Its limits
-  were the memory budget of the process, which now refuses a matrix that is too large by itself.
+- **A marginal slope with residual columns no longer promises a second derivative it lacks.** Under the
+  Jeffreys prior its search was told that the criterion has an exact Hessian, and each point that asked
+  for one was refused. The search now runs on the exact gradient there.
 - **A bent link no longer refines its starting point at great cost.** The first fit under `linkwiggle()`, and
   the one before a search over length scales, only say where the next search starts. They still corrected their
   criterion for the shape of the posterior, and the result was thrown away. For a yes/no answer with 3,000
@@ -28,6 +25,12 @@
   workspace gives its Hessian as one matrix and no longer as products. A `HessianDerivativeProvider` that
   leaves out how the mode's response moves with the coefficients is refused where that is needed, instead of
   being read as constant.
+- **Integrals by the Gauss-Legendre rule are right in their last digits, and so move there.** Near the ends of
+  the interval the weights were wrong by up to 2e-15 with 16 points, 3e-13 with 128 and 3e-12 with 384. Up to
+  384 points, all of them are now within 1.5e-16 of their exact values. The rule integrates penalties of
+  splines, survival predictions and several likelihoods, so the last digits of many fits can change.
+- **Rust: `ResourcePolicy` is gone, and with it `resource_policy` in `FitConfig` and `FitOptions`.** Its limits
+  were the memory budget of the process, which now refuses a matrix that is too large by itself.
 - **A smooth whose columns are nearly dependent shows its real degrees of freedom.** They were read
   from the diagonal of the influence matrix, where such columns leave only rounding. The summary of
   `y ~ matern(x)` on 20,000 rows could give 0.0 for a curve that followed a wave. The matrix now
@@ -152,7 +155,9 @@
 - **The knots of `s(x)` without a size go where the rows are.** The first ones were spread evenly over
   the range, so a skewed variable had nearly all of them in its thin tail, and the fit had to try many
   larger sizes. Now each knot splits the interval that holds the most different values. Evenly spread
-  data get almost the same knots as before. `knot_placement=uniform` now keeps even knots at every size.
+  data get almost the same knots as before. A curve that bends in the thin tail as well would need very
+  many of them, so a smooth that grows takes even knots where fewer of those do as well.
+  `knot_placement=uniform` now keeps even knots at every size.
 
 - **A learned link beside smooths of default size is no longer fitted several times over.** The whole
   model was fitted again for every size that a smooth might need, and once more at the size chosen.
