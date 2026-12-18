@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **`scale_dimensions=` of `gamfit.fit` and `--scale-dimensions` of `gam fit` are gone.** Ask for one length scale
+  per axis in the term: `gamfit.fit(data, "y ~ matern(x, z, scale_dims=true)")` instead of
+  `gamfit.fit(data, "y ~ matern(x, z)", scale_dimensions=True)`. Thin plates of several covariates take it too, as in
+  `tps(x, z, scale_dims=true)`: the term becomes the Duchon spline with the same kernel and polynomials and one
+  gradient penalty per axis, as with the old switch. Beside it, a thin plate refuses `length_scale=` and
+  `double_penalty=`, which the switch ignored without a word. A thin plate of one covariate refuses `scale_dims=true`.
 - **`frozen_score` is gone; `latent_measure` says the same.** Write
   `config={"latent_measure": "gaussian"}` instead of `config={"frozen_score": True}`. A score made by a first
   stage (`ctn_stage1`) is still taken as Gaussian, and another `latent_measure` beside it is refused.
@@ -376,7 +382,8 @@ Fit saved models again: files from older versions are refused.
 
 ### Changed names
 
-An old name in a formula or an option is refused, and the error gives the new one.
+An old name in a formula or of a family is refused, and the error gives the new one. An old argument of
+`gamfit.fit` is refused as an unexpected keyword, without the new name.
 
 | Before | Now |
 | --- | --- |
