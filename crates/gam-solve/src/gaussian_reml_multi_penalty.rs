@@ -1123,7 +1123,7 @@ mod tests {
             "test penalized normal matrix",
         )
         .expect("the fixture's penalized normal matrix is SPD");
-        let inverse_trace = inverse.inverse().diag().sum();
+        let inverse_trace = inverse.diag().sum();
         let design_energy = frobenius_norm(x.view()).powi(2);
         let gram_norm = gram.iter().fold(0.0_f64, |acc, value| acc.max(value.abs())) * p as f64;
         let delta_max = old
@@ -1463,8 +1463,7 @@ mod tests {
                 SymmetricAssembly::Mirrored,
                 "planted ρ̂ information",
             )
-            .expect("the planted fit's information is SPD")
-            .into_inverse();
+            .expect("the planted fit's information is SPD");
             (fit.evaluation.rho, covariance)
         };
         let ratio_sd = |covariance: &Array2<f64>| {
@@ -1610,8 +1609,7 @@ mod tests {
             SymmetricAssembly::Mirrored,
             "test design Gram",
         )
-        .expect("the cosine design has full column rank")
-        .into_inverse();
+        .expect("the cosine design has full column rank");
         let orthogonal = &draws - &fast_ab(&x, &fast_ab(&gram_inverse, &fast_atb(&x, &draws)));
         let null_coefficients = Array2::from_shape_fn((p, m), |(row, col)| {
             if row < 2 {

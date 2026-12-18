@@ -3170,9 +3170,11 @@ mod flex_primary_hessian_oracle_tests {
             "link-deviation z-sensitivity must not be zero-filled"
         );
 
-        let coefficient = family
-            .flex_score_zeta_sensitivity(&states, cache.slices.total)
+        let channels = family
+            .flex_score_zeta_channels(&states, cache.slices.total)
             .expect("full coefficient score-zeta sensitivity");
+        assert_eq!(channels.node.nrows(), 0, "a fixed law has no nodes to move");
+        let coefficient = channels.direct;
         assert_eq!(coefficient.dim(), (n, cache.slices.total));
         for range in [
             cache.slices.h.as_ref().expect("score-warp beta range"),
@@ -3193,12 +3195,93 @@ mod flex_primary_hessian_oracle_tests {
             .checked_sub(1)
             .expect("nonempty coefficient frame");
         let error = family
-            .flex_score_zeta_sensitivity(&states, wrong_width)
+            .flex_score_zeta_channels(&states, wrong_width)
+            .map(|channels| channels.direct.dim())
             .expect_err("partial Murphy-Topel covariance frame must be rejected");
         assert!(
             error.contains("covariance/frame mismatch"),
             "unexpected partial-frame error: {error}"
         );
+    }
+
+    /// A flexible fit's score in the nodes of an estimated law (gam#2484): against central
+    /// differences of the score with every intercept solved again, and at zero deviations, where the
+    /// row is the ordinary one, against the ordinary fit's own formula.
+    #[test]
+    fn a_flexible_score_moves_with_the_nodes_of_its_law_2484() {
+        let (family, mut states) = make_flex_oracle_family(12);
+        for (state, factor) in states[2..].iter_mut().zip([20.0, 15.0]) {
+            state.beta *= factor;
+        }
+        // Neither even nor equally weighted, so no symmetry hides a term.
+        let grid = EmpiricalZGrid {
+            nodes: vec![-1.9, -0.8, -0.1, 0.45, 1.2, 2.3],
+            weights: vec![0.1, 0.25, 0.2, 0.2, 0.15, 0.1],
+        };
+        let on = |grid: &EmpiricalZGrid| BernoulliMarginalSlopeFamily {
+            latent_measure: LatentMeasureKind::GlobalEmpirical { grid: grid.clone() },
+            ..family.clone()
+        };
+        let score = |grid: &EmpiricalZGrid| {
+            let family = on(grid);
+            let cache = family.build_exact_eval_cache(&states).expect("row intercepts");
+            family.flex_joint_gradient(&states, &cache).expect("score").gradient
+        };
+        let width = score(&grid).len();
+        let node = on(&grid).flex_score_zeta_channels(&states, width).expect("channels").node;
+        assert_eq!(node.dim(), (grid.nodes.len(), width));
+        let largest = node.iter().fold(0.0_f64, |largest, value| largest.max(value.abs()));
+        let h = 1e-5;
+        for (k, analytic) in node.rows().into_iter().enumerate() {
+            let moved = |by: f64| {
+                let mut grid = grid.clone();
+                grid.nodes[k] += by;
+                score(&grid)
+            };
+            let difference = (moved(h) - moved(-h)) / (2.0 * h);
+            for (j, (analytic, difference)) in analytic.iter().zip(&difference).enumerate() {
+                assert!(
+                    (analytic - difference).abs() <= 1e-6 * largest,
+                    "node {k}, coefficient {j}: {analytic:e} against {difference:e}"
+                );
+            }
+        }
+        // The deviations' coefficients are the last ones.
+        assert!(
+            node.slice(s![.., 4..]).iter().any(|value| value.abs() > 1e-3 * largest),
+            "no node moves a deviation's score"
+        );
+
+        for state in &mut states[2..] {
+            state.beta.fill(0.0);
+        }
+        let flexible = on(&grid).flex_score_zeta_channels(&states, width).expect("channels");
+        let dense = |design: &DesignMatrix| design.try_to_dense_arc("test").expect("dense design");
+        let (marginal, slope) = (dense(&family.marginal_design), dense(&family.slope_design));
+        let ordinary = super::empirical_measure_sensitivity::rigid_empirical_score_zeta_channels(
+            &family.base_link,
+            &states[0].eta,
+            &states[1].eta,
+            &family.z,
+            &family.y,
+            &family.weights,
+            family.probit_frailty_scale(),
+            &grid,
+            marginal.view(),
+            slope.view(),
+            4,
+        )
+        .expect("the ordinary fit's channels");
+        for (name, flexible, ordinary) in [
+            ("own score", &flexible.direct, &ordinary.direct),
+            ("nodes", &flexible.node, &ordinary.node),
+        ] {
+            let largest = ordinary.iter().fold(0.0_f64, |largest, value| largest.max(value.abs()));
+            let apart = (&flexible.slice(s![.., ..4]) - ordinary)
+                .iter()
+                .fold(0.0_f64, |apart, value| apart.max(value.abs()));
+            assert!(apart <= 1e-9 * largest, "{name}: {apart:e} apart, largest {largest:e}");
+        }
     }
 
     /// The flex row's primary Hessian must equal the central finite difference of the flex gradient at every fixture row.

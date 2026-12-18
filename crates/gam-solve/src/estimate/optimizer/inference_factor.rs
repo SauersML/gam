@@ -40,8 +40,7 @@ pub(super) fn certify_factorized_inference_solve(
         EstimationError::RemlOptimizationFailed(format!(
             "exact factorized inference solve did not certify: {error}"
         ))
-    })?;
-    Ok(())
+    })
 }
 
 /// The accepted inference factor of the transformed penalized Hessian: its
@@ -279,7 +278,7 @@ impl<'a> OriginalBasisHessianFactor<'a> {
         rhs: &Array2<f64>,
     ) -> Result<Array2<f64>, gam_linalg::utils::CertifiedSymmetricSolveError> {
         match self {
-            Self::Strict(factor) => factor.solve_matrix(rhs).map(|solved| solved.0),
+            Self::Strict(factor) => factor.solve_matrix(rhs),
             Self::Identified {
                 hessian,
                 inverse,
@@ -290,9 +289,7 @@ impl<'a> OriginalBasisHessianFactor<'a> {
 
     pub(super) fn inverse(&self) -> Result<Array2<f64>, gam_linalg::utils::CertifiedSymmetricSolveError> {
         match self {
-            Self::Strict(factor) => factor
-                .inverse()
-                .map(gam_linalg::utils::CertifiedSpdInverse::into_inverse),
+            Self::Strict(factor) => factor.inverse(),
             Self::Identified {
                 hessian,
                 inverse,

@@ -946,15 +946,6 @@ impl Smooth<'_> {
             Some(nu) => parse_matern_nu(nu)?,
             None => DEFAULT_MATERN_NU,
         };
-        if matches!(nu, MaternNu::Half) && self.dim() >= 2 {
-            return Err(TermBuilderError::unsupported_feature(format!(
-                "matern() with nu=1/2 is not supported for d>=2 (got {} variables): the Laplacian \
-                 of its kernel is infinite where two centers meet, and the penalty needs it; use \
-                 nu=3/2 or more",
-                self.dim()
-            ))
-            .to_string());
-        }
         let length_scale = self.length_scale()?;
         let choices = [
             ("none", MaternIdentifiability::None),

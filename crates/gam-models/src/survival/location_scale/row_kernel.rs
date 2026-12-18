@@ -4783,10 +4783,6 @@ mod index_derivative_lowering_tests {
         }
     }
 
-    fn flatten(channels: SlsIndexDerivativeChannels) -> [f64; 3] {
-        channels.gradient
-    }
-
     fn analytic_index_nll(point: [f64; 3], d: f64) -> f64 {
         W * (log_survival(point[0])
             - (1.0 - d) * log_survival(point[1])

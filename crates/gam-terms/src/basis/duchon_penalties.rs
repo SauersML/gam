@@ -43,21 +43,13 @@ pub fn duchon_cubic_default(dim: usize) -> (DuchonNullspaceOrder, f64) {
     (DuchonNullspaceOrder::Linear, (dim as f64 - 1.0) / 2.0)
 }
 
-/// Build the **analytic** Duchon penalty for a non-periodic Euclidean Duchon
-/// basis: the native reproducing-norm Gram `ω = α²·Zᵀ K_CC Z` (the kernel
-/// evaluated at center pairs, projected through the polynomial-constraint null
-/// space `Z`) plus an analytic null-space shrinkage ridge. This is the exact
-/// `(m+s)`-order Duchon seminorm — pure closed form, no quadrature — the same
-/// object mgcv `bs="ds"` uses, mirroring the Matérn `double_penalty` path. The
-/// design scales its kernel columns by the underflow amplification `α`, so the
-/// coefficient-space penalty scales by `α²`. The null-space ridge penalizes the
-/// affine trend's slope (mean-free: the constant is absorbed by the model
-/// intercept) so the trend is not left fully unpenalized.
-/// The constrained native bending penalty `Ω_c = α² · Zᵀ K_CC Z` (m×m, in the
-/// kernel-coefficient frame, pre-identifiability). This is exactly the `omega`
-/// block that `duchon_native_penalty_candidates` builds; it is exposed so the
-/// data-metric radial reparameterization (#1355) can solve the generalized
-/// eigenproblem `Ω_c v = μ G_c v` against the realized design Gram `G_c`.
+/// The bending energy `Ω = α²·ZᵀKZ` in the coefficients of the kernel columns, `K` the kernel at
+/// the pairs of centers and `α` the factor of those columns in the design: the squared norm of the
+/// native space, as in mgcv's `bs="ds"`.
+///
+/// Its exact spectrum is not negative, because the density of the kernel is not. A matrix with a
+/// negative eigenvalue beyond rounding comes from kernel values without digits, and is refused
+/// (#1424).
 pub(crate) fn duchon_constrained_bending_penalty(
     centers: ArrayView2<'_, f64>,
     length_scale: Option<f64>,
@@ -74,7 +66,20 @@ pub(crate) fn duchon_constrained_bending_penalty(
         aniso_log_scales,
         DuchonCenterKernelForm::NullspaceReduced,
     )?;
-    duchon_constrained_bending_penalty_from_kernel(&center_kernel, kernel_amp, kernel_transform)
+    let bending = fast_ab(&fast_atb(kernel_transform, &center_kernel), kernel_transform);
+    let bending = symmetrize_penalty(&(bending * (kernel_amp * kernel_amp)));
+    // The radial chart drops a mode that is not positive, so it would hide such a matrix. A Cholesky
+    // factor of the matrix lifted by less than the tolerance shows that there is none, for a small
+    // part of the price of the spectrum. The spectrum decides where there is no factor.
+    let largest = bending.diag().iter().copied().fold(0.0_f64, f64::max);
+    let mut lifted = bending.clone();
+    lifted
+        .diag_mut()
+        .mapv_inplace(|value| value + SPECTRAL_NOISE_RELATIVE_TOLERANCE * largest);
+    if gam_linalg::faer_ndarray::FaerCholesky::cholesky(&lifted, Side::Lower).is_err() {
+        duchon_curvature_factor(&bending, bending.nrows())?;
+    }
+    Ok(bending)
 }
 
 /// Which form of the center-pair kernel a consumer needs.
@@ -214,93 +219,50 @@ pub(crate) fn duchon_center_kernel_matrix(
     Ok((center_kernel, kernel_amp))
 }
 
-fn duchon_constrained_bending_penalty_from_kernel(
-    center_kernel: &Array2<f64>,
-    kernel_amp: f64,
-    kernel_transform: &Array2<f64>,
-) -> Result<Array2<f64>, BasisError> {
-    let amp2 = kernel_amp * kernel_amp;
-    let zt_k = fast_atb(kernel_transform, center_kernel);
-    let omega = fast_ab(&zt_k, kernel_transform).mapv(|value| value * amp2);
-
-    // gam#1424 — the hybrid (Duchon–Matérn) kernel's exact spectral density
-    // `ρ^{-2p}(κ²+ρ²)^{-s}` is nonnegative, so the constrained bending Gram
-    // `Ω_c = α²·Zᵀ K_CC Z` is positive semidefinite in exact arithmetic. The
-    // historical failure was numerical: `duchon_matern_kernel_general_from_distance`
-    // assembled the kernel from an ALTERNATING partial-fraction expansion
-    // (polyharmonic `r^{2m−d}` minus Matérn `r^ν K_ν(κr)` blocks) whose
-    // individually-enormous terms cancel to the float noise floor at high
-    // dimension / spectral power (d=16, s=7: largest block ~1e3, true value
-    // ~1e-13), pushing λ_min to ≈ −0.26 after normalization. That kernel
-    // evaluation now routes through the cancellation-free single-integral form
-    // (`duchon_hybrid_kernel_stable_integral`), so the constrained spectrum is
-    // genuinely nonnegative to machine precision. Rather than silently
-    // projecting (which would mask a true loss of positive-definiteness), we
-    // REJECT a materially-negative spectrum and only clamp float-noise
-    // negatives — per gam#1424's required PSD check before normalization.
-    reject_nonpsd_then_clamp_noise(&symmetrize_penalty(&omega))
-}
-
-/// Enforce the PSD contract on a constrained Duchon bending penalty before
-/// normalization (gam#1424).
+/// `A` with `AᵀA = Ω` for the bending energy `omega` ([`duchon_constrained_bending_penalty`]),
+/// whose small eigenvalues are lifted to [`duchon_range_floor`].
 ///
-/// The kernel's spectral density is nonnegative, so the constrained Gram must
-/// be PSD in exact arithmetic. A genuinely PSD matrix only ever carries
-/// negative eigenvalues at the float noise floor; those are clamped to zero. A
-/// *materially* negative eigenvalue means the numerical kernel has stopped
-/// representing the stated kernel — that is rejected with a clear, actionable
-/// error rather than masked, because clamping a −0.26 mode silently fabricates
-/// a different penalty.
-fn reject_nonpsd_then_clamp_noise(matrix: &Array2<f64>) -> Result<Array2<f64>, BasisError> {
-    use faer::Side;
-    use gam_linalg::faer_ndarray::FaerEigh;
-    let sym = symmetrize_penalty(matrix);
-    let n = sym.nrows();
-    if n == 0 || n != sym.ncols() {
-        return Ok(sym);
+/// Without the lift the least curved kernel columns of an ill-conditioned `Ω` count as free, no
+/// strength shrinks them, and the smooth cannot become a plane (#1815). The floor is read at
+/// `embedded_penalty_dim`, the dimension in which the rank of the finished penalty is counted.
+///
+/// A negative eigenvalue is rounding up to [`spectral_noise_tolerance`]. A larger one says that the
+/// values of the kernel do not come from its density any more, and is refused: a lift would make up
+/// another penalty (#1424).
+pub(crate) fn duchon_curvature_factor(
+    omega: &Array2<f64>,
+    embedded_penalty_dim: usize,
+) -> Result<Array2<f64>, BasisError> {
+    let columns = omega.nrows();
+    if columns == 0 {
+        return Ok(Array2::zeros((0, 0)));
     }
-    let (evals, _) = FaerEigh::eigh(&sym, Side::Lower)
-        .map_err(|e| BasisError::InvalidInput(format!("Duchon penalty PSD check failed: {e}")))?;
-    if evals.is_empty() {
-        return Ok(sym);
-    }
-    let max_abs_ev = evals
-        .iter()
-        .copied()
-        .fold(0.0_f64, |acc, v| acc.max(v.abs()));
-    let min_ev = evals.iter().copied().fold(f64::INFINITY, f64::min);
-    // Noise-floor tolerance in eigenvalue units, so uniform scaling of the
-    // penalty does not change the PSD decision. Read from the canonical NOISE
-    // cutoff, which is the question this site asks: is `λ_min < 0` roundoff, or
-    // real negative curvature worth refusing on? It used to read the RANK
-    // cutoff, on the argument that a PSD verdict taken against a private copy of
-    // the rank formula could disagree with the rank later assigned. That
-    // argument does not survive gam#4057: the rank cutoff is now the
-    // eigensolver's own band `p·ε·max|λ|`, four decades tighter, and gam#1619
-    // measured this kernel's assembly roundoff at about `1e-11` relative — so
-    // moving with the rank cutoff would turn ordinary assembly noise into an
-    // `IndefinitePenalty` refusal on PSD penalties. The two never had to agree:
-    // a direction inside the rank band and outside the noise band is not a
-    // disagreement, it is two questions with different answers.
-    let tol = spectral_noise_tolerance(&evals);
-    if min_ev < -tol {
-        // Typed like the Matérn kernel penalty's refusal. The incremental κ realizer
-        // retreats from `IndefinitePenalty` at a trial ψ and aborts the fit on any other
-        // basis error, so an `InvalidInput` here killed a joint ψ search at a trial
-        // point it had merely proposed (gam#2735).
+    let (values, vectors) =
+        FaerEigh::eigh(&symmetrize_penalty(omega), Side::Lower).map_err(BasisError::LinalgError)?;
+    let least = values.iter().copied().fold(f64::INFINITY, f64::min);
+    let largest = values.iter().fold(0.0_f64, |largest, value| largest.max(value.abs()));
+    let tolerance = spectral_noise_tolerance(&values);
+    if least < -tolerance {
+        // The search over a length scale steps back from this error, and ends at any other (#2735).
         return Err(BasisError::IndefinitePenalty {
             context: "Duchon constrained bending penalty".to_string(),
-            min_eigenvalue: min_ev,
-            tolerance: tol,
+            min_eigenvalue: least,
+            tolerance,
             guidance: format!(
-                "λ_max={max_abs_ev:.6e}. The hybrid kernel's spectral density is nonnegative, so a \
-                 materially-negative mode indicates the kernel evaluation lost \
-                 positive-definiteness numerically (see gam#1424)."
+                "The largest eigenvalue is {largest:.6e}. The density of the kernel is not \
+                 negative, so its values have lost their digits at these centers."
             ),
         });
     }
-    // λ_min is at the noise floor: clamp the harmless negative residue to zero.
-    project_penalty_to_psd_cone(&sym, "Duchon constrained bending penalty")
+    if largest == 0.0 {
+        return Ok(Array2::zeros((0, columns)));
+    }
+    let floor = duchon_range_floor(embedded_penalty_dim.max(columns), &values);
+    let mut factor = vectors.reversed_axes();
+    for (mut row, value) in factor.rows_mut().into_iter().zip(&values) {
+        row *= value.max(floor).sqrt();
+    }
+    Ok(factor)
 }
 
 /// The STRUCTURAL null frame of the Duchon curvature seminorm, in the chart
@@ -352,7 +314,7 @@ pub(crate) fn duchon_structural_trend_null_frame(
 }
 
 /// How the kernel at the centers becomes the native penalties. The penalties and their derivatives
-/// go through the same steps, because every one of them is linear in the kernel or in a Gram.
+/// go through the same steps.
 struct NativePenaltyChart<'a> {
     /// Spans the kernel coefficients orthogonal to the polynomials at the centers.
     z: &'a Array2<f64>,
@@ -382,64 +344,79 @@ impl<'a> NativePenaltyChart<'a> {
         self.z.ncols() + self.polynomials.ncols()
     }
 
-    /// The penalty with this curvature on the kernel columns and `ridge` on the polynomials other
-    /// than the constant, which stays free.
+    /// The polynomials other than the constant, which every penalty leaves free.
+    fn slopes(&self) -> std::ops::Range<usize> {
+        self.z.ncols() + 1..self.columns()
+    }
+
+    /// The penalty with this curvature on the kernel columns and `ridge` on the slopes.
     fn primary(&self, curvature: &Array2<f64>, ridge: f64) -> Array2<f64> {
         let (kernel, columns) = (self.z.ncols(), self.columns());
         let mut penalty = Array2::<f64>::zeros((columns, columns));
         penalty.slice_mut(s![..kernel, ..kernel]).assign(curvature);
-        for slope in kernel + 1..columns {
+        for slope in self.slopes() {
             penalty[[slope, slope]] = ridge;
         }
         project_penalty_matrix(&penalty, self.identifiability)
     }
 
-    /// The kernel columns at the centers, and zeros in place of the polynomials.
-    fn kernel_design(&self, kernel: &Array2<f64>, amplification: f64) -> Array2<f64> {
-        let mut design = Array2::<f64>::zeros((kernel.nrows(), self.columns()));
-        design
-            .slice_mut(s![.., ..self.z.ncols()])
-            .assign(&fast_ab(kernel, self.z).mapv(|value| value * amplification));
-        design
-    }
-
-    /// All columns at the centers. Their Gram is the metric of the functions, whatever number of
-    /// rows the data has at a place.
-    fn design(&self, kernel: &Array2<f64>, amplification: f64) -> Array2<f64> {
-        let mut design = self.kernel_design(kernel, amplification);
-        design.slice_mut(s![.., self.z.ncols()..]).assign(&self.polynomials);
-        design
-    }
-
-    /// `N(NᵀGN)Nᵀ` for a Gram `G` of the columns, where `N` spans the polynomials other than the
-    /// constant. The projector `GN(NᵀGN)⁻¹NᵀG` would penalize the constant too (gam#2372).
+    /// [`Self::primary`] with the curvature `AᵀA` of the factor `A`.
     ///
-    /// The identifiability transform comes last. A frame chosen after it is another functional and
-    /// can keep a penalty that the collection of all terms eliminates (#2433).
-    fn trend(&self, gram: &Array2<f64>) -> Result<Array2<f64>, BasisError> {
-        let slopes = self.polynomials.ncols().saturating_sub(1);
-        let mut frame = Array2::<f64>::zeros((self.columns(), slopes));
-        for slope in 0..slopes {
-            frame[[self.z.ncols() + 1 + slope, slope]] = 1.0;
+    /// The polynomials are declared free. The rank of a matrix that holds the ridge on the slopes
+    /// cannot say so, and the ridge of the null space is rebuilt on this frame (#2445).
+    fn primary_of_factor(&self, curvature: &Array2<f64>) -> Result<PenaltyCandidate, BasisError> {
+        let (modes, kernel) = curvature.dim();
+        let slopes = self.slopes();
+        let mut factor = Array2::<f64>::zeros((modes + slopes.len(), self.columns()));
+        factor.slice_mut(s![..modes, ..kernel]).assign(curvature);
+        let size = curvature.iter().map(|a| a * a).sum::<f64>() / kernel.max(1) as f64;
+        for (row, slope) in slopes.enumerate() {
+            factor[[modes + row, slope]] = affine_ridge(size).sqrt();
         }
-        let ridge = function_space_subspace_trend_ridge(&frame, &symmetrize(gram))?;
-        Ok(project_penalty_matrix(&ridge, self.identifiability))
+        let mut primary = self.penalty_of_factor(factor, PenaltySource::Primary)?;
+        primary.matrix = primary.matrix.with_structural_null_frame(
+            duchon_structural_trend_null_frame(kernel, self.columns(), self.identifiability)?,
+            "Duchon primary structural null declaration",
+        )?;
+        Ok(primary)
+    }
+
+    /// The energy of the slopes at the centers, `N(NᵀGN)Nᵀ` for the Gram `G` of all columns there,
+    /// where `N` spans the slopes. The projector `GN(NᵀGN)⁻¹NᵀG` would penalize the constant too
+    /// (#2372). It does not depend on the kernel, so a length scale does not move it.
+    fn trend(&self) -> Result<PenaltyCandidate, BasisError> {
+        let slopes = self.polynomials.slice(s![.., 1..]).to_owned();
+        let energy = ConstructiveQuadratic::try_from_dense_psd(fast_ata(&slopes), "Duchon trend")?;
+        let mut factor = Array2::<f64>::zeros((energy.factor().nrows(), self.columns()));
+        factor.slice_mut(s![.., self.slopes()]).assign(energy.factor());
+        self.penalty_of_factor(factor, PenaltySource::DoublePenaltyNullspace)
+    }
+
+    /// The normalized penalty `AᵀA`. The identifiability transform goes onto the factor `A`, so
+    /// nothing is decomposed again, and it comes last: a frame chosen after it is another functional
+    /// and can keep a penalty that the collection of all terms eliminates (#2433).
+    fn penalty_of_factor(
+        &self,
+        factor: Array2<f64>,
+        source: PenaltySource,
+    ) -> Result<PenaltyCandidate, BasisError> {
+        let factor = match self.identifiability {
+            Some(transform) => fast_ab(&factor, transform),
+            None => factor,
+        };
+        let quadratic = ConstructiveQuadratic::from_energy_factor(factor, "Duchon penalty")?;
+        normalize_constructive_penalty_candidate(quadratic, source)
     }
 }
 
 fn mean_diagonal(matrix: &Array2<f64>) -> f64 {
-    let count = matrix.nrows();
-    if count == 0 {
-        return 0.0;
-    }
-    (0..count).map(|i| matrix[[i, i]]).sum::<f64>() / count as f64
+    matrix.diag().mean().unwrap_or(0.0)
 }
 
-/// [`DUCHON_AFFINE_NATIVE_RIDGE_REL`] relative to the mean diagonal of the curvature. A curvature
-/// of zero has no size, and the slopes still need a positive ridge.
-fn affine_ridge(curvature: &Array2<f64>) -> f64 {
-    let scale = mean_diagonal(curvature);
-    DUCHON_AFFINE_NATIVE_RIDGE_REL * if scale > 0.0 { scale } else { 1.0 }
+/// [`DUCHON_AFFINE_NATIVE_RIDGE_REL`] relative to `size`, the mean diagonal of the curvature. A
+/// curvature of zero has no size, and the slopes still need a positive ridge.
+fn affine_ridge(size: f64) -> f64 {
+    DUCHON_AFFINE_NATIVE_RIDGE_REL * if size > 0.0 { size } else { 1.0 }
 }
 
 pub(crate) fn duchon_native_penalty_candidates(
@@ -478,73 +455,30 @@ pub(crate) fn duchon_native_penalty_candidates_with_curvature(
             "duchon_native_penalty_candidates: centers must have at least one column"
         );
     }
-    let z = kernel_transform;
-    let n_kernel = z.ncols();
-
-    // ω = α² · Zᵀ K_CC Z, embedded in the kernel block of the
-    // (n_kernel + poly) pre-identifiability frame (polynomial columns carry no
-    // native roughness), then mapped through the outer identifiability `T`.
-    // `Z` annihilates the kernel's polynomial head exactly, so the penalty is
-    // assembled from the reduced form, which is the same object and the only
-    // one that keeps its digits through the projection (gam#4558).
-    let (center_kernel, kernel_amp) = duchon_center_kernel_matrix(
-        centers,
-        length_scale,
-        power,
-        nullspace_order,
-        aniso_log_scales,
-        DuchonCenterKernelForm::NullspaceReduced,
-    )?;
+    let n_kernel = kernel_transform.ncols();
     let omega = match reduced_curvature {
-        Some(curvature) => {
-            if curvature.dim() != (n_kernel, n_kernel) {
-                crate::bail_dim_basis!(
-                    "Duchon reduced spectral curvature has shape {:?}; expected ({n_kernel}, {n_kernel})",
-                    curvature.dim()
-                );
-            }
-            reject_nonpsd_then_clamp_noise(&symmetrize_penalty(curvature))?
+        Some(curvature) if curvature.dim() != (n_kernel, n_kernel) => {
+            crate::bail_dim_basis!(
+                "Duchon reduced spectral curvature has shape {:?}; expected ({n_kernel}, {n_kernel})",
+                curvature.dim()
+            );
         }
-        None => duchon_constrained_bending_penalty_from_kernel(&center_kernel, kernel_amp, z)?,
+        Some(curvature) => curvature.clone(),
+        None => duchon_constrained_bending_penalty(
+            centers,
+            length_scale,
+            power,
+            nullspace_order,
+            aniso_log_scales,
+            kernel_transform,
+        )?,
     };
-    let chart = NativePenaltyChart::new(centers, nullspace_order, z, outer_identifiability);
-    // Range-floor the ill-conditioned curvature spectrum so its numerical null
-    // space is exactly the polynomial null space (#1815): without this, the
-    // Duchon Gram's low-curvature tail sits below `analyze_penalty_block`'s
-    // rank cutoff and those retained kernel modes are classed
-    // UNPENALIZED, so no `λ` collapses them and the smooth cannot reach the null
-    // on an irrelevant covariate. The chart's columns are the penalty dimension the
-    // assembled block is later scored against.
-    //
-    // That cutoff was `nrows·1e-10·λmax` when this was written and is now the
-    // eigensolver's own band `dim·ε·λmax` (`0f72c1e70e`, #2901), five decades
-    // tighter, so the tail this floor exists to lift has five decades less room
-    // to fall into. The floor is NOT removed on that reading alone: whether the
-    // #1815 modes still land under the band is a measurement nobody has taken
-    // (#1561).
-    let omega = duchon_range_floor_curvature(&omega, chart.columns())?;
-    let primary = chart.primary(&omega, affine_ridge(&omega));
-    let mut out = Vec::new();
-    let mut primary_candidate = normalize_penalty_candidate(primary, PenaltySource::Primary)?;
-    // Declare the seminorm's structural null frame on the shipped Primary
-    // (#2445): the polynomial block is null by theorem, and the `√ε` affine
-    // conditioning ridge deliberately present in the matrix must not be able
-    // to move that decision. The frame is what the metric-consistent
-    // double-penalty rebuild consumes instead of a rank test, both in the
-    // frozen-chart replay below and at the term-collection chokepoint.
-    let structural_frame =
-        duchon_structural_trend_null_frame(n_kernel, chart.columns(), outer_identifiability)?;
-    primary_candidate.matrix = primary_candidate.matrix.with_structural_null_frame(
-        structural_frame,
-        "Duchon primary structural null declaration",
-    )?;
-    out.push(primary_candidate);
-    if chart.polynomials.ncols() > 1 {
-        let design = chart.design(&center_kernel, kernel_amp);
-        out.push(normalize_penalty_candidate(
-            chart.trend(&fast_ata(&design))?,
-            PenaltySource::DoublePenaltyNullspace,
-        )?);
+    let chart =
+        NativePenaltyChart::new(centers, nullspace_order, kernel_transform, outer_identifiability);
+    let curvature = duchon_curvature_factor(&omega, chart.columns())?;
+    let mut out = vec![chart.primary_of_factor(&curvature)?];
+    if !chart.slopes().is_empty() {
+        out.push(chart.trend()?);
     }
     // A frozen chart can have taken the last free direction of the primary penalty. The ridge
     // then goes here as it did in the fit (#2433).
@@ -649,25 +583,7 @@ pub(crate) fn build_duchon_native_penalty_psi_derivatives_in_directions(
     let curvature = |kernel: &Array2<f64>| {
         kernel_gauge.restrict_penalty(kernel).mapv(|value| value * squared_amplification)
     };
-    // The penalty of the trend is rebuilt on the null space that the primary penalty declares. That
-    // space stays where it is as the kernel moves, so the derivatives go through the same frame. A
-    // null space found by a rank test would turn with the ridge on the slopes (#2445).
-    let frame = duchon_structural_trend_null_frame(
-        z.ncols(),
-        chart.columns(),
-        identifiability_transform,
-    )?;
-    let trend = |gram: Array2<f64>| -> Result<Array2<f64>, BasisError> {
-        let trend = chart.trend(&gram)?;
-        if frame.ncols() == 0 {
-            return Ok(Array2::<f64>::zeros(trend.raw_dim()));
-        }
-        let on_frame = frame.t().dot(&trend).dot(&frame);
-        Ok(symmetrize(&frame.dot(&on_frame).dot(&frame.t())))
-    };
     let kernel_curvature = curvature(&kernel);
-    let design = chart.design(&kernel, amplification);
-    let trend_value = trend(fast_ata(&design))?;
 
     kernel_derivatives
         .iter()
@@ -680,38 +596,25 @@ pub(crate) fn build_duchon_native_penalty_psi_derivatives_in_directions(
                 &curvature(second),
                 chart.columns(),
             )?;
-            let has_size = mean_diagonal(&floored.value) > 0.0;
+            let size = mean_diagonal(&floored.value);
             let moved_ridge = |curvature: &Array2<f64>| {
-                if has_size {
-                    DUCHON_AFFINE_NATIVE_RIDGE_REL * mean_diagonal(curvature)
-                } else {
-                    0.0
-                }
+                if size > 0.0 { DUCHON_AFFINE_NATIVE_RIDGE_REL * mean_diagonal(curvature) } else { 0.0 }
             };
             let (_, primary_first, primary_second, _) = normalize_penaltywith_psi_derivatives(
-                &chart.primary(&floored.value, affine_ridge(&floored.value)),
+                &chart.primary(&floored.value, affine_ridge(size)),
                 &chart.primary(&floored.first, moved_ridge(&floored.first)),
                 &chart.primary(&floored.second, moved_ridge(&floored.second)),
             );
-
-            let design_first = chart.kernel_design(first, amplification);
-            let design_second = chart.kernel_design(second, amplification);
-            let gram_first = fast_atb(&design_first, &design) + fast_atb(&design, &design_first);
-            let gram_second = fast_atb(&design_second, &design)
-                + fast_atb(&design_first, &design_first).mapv(|value| 2.0 * value)
-                + fast_atb(&design, &design_second);
-            let (_, trend_first, trend_second, _) = normalize_penaltywith_psi_derivatives(
-                &trend_value,
-                &trend(gram_first)?,
-                &trend(gram_second)?,
-            );
+            // The trend's penalty holds the polynomials alone, and the null space it is rebuilt on is
+            // declared, not found by a rank test (#2445). Neither moves with the kernel.
+            let still = Array2::<f64>::zeros(primary_first.raw_dim());
 
             let mut derivatives = PenaltyDerivatives::default();
             for penalty in &kept {
                 let source = &penalty.info.source;
                 let (first, second) = match source {
                     PenaltySource::Primary => (&primary_first, &primary_second),
-                    PenaltySource::DoublePenaltyNullspace => (&trend_first, &trend_second),
+                    PenaltySource::DoublePenaltyNullspace => (&still, &still),
                     other => crate::bail_invalid_basis!(
                         "unexpected Duchon native penalty source in derivative path: {other:?}"
                     ),
@@ -844,41 +747,33 @@ pub(crate) fn duchon_operator_penalty_candidates(
     )?;
     // `D_q` already carries `Z`, the polynomial columns, the identifiability
     // transform and the chart amplitude; the exact penalty is given the same.
-    let kernel_nullspace = ops.kernel_nullspace_transform.as_ref().ok_or_else(|| {
-        BasisError::InvalidInput("Duchon collocation operators carry no constraint basis".into())
-    })?;
     let amplification = ops.kernel_amplification * ops.kernel_amplification;
-    let roughness = |kernel: Option<DuchonPairKernel>, design: &Array2<f64>| match kernel {
+    let quadrature = |factor: Array2<f64>, source: PenaltySource| {
+        let quadratic = ConstructiveQuadratic::from_energy_factor(factor, "Duchon operator")?;
+        normalize_constructive_penalty_candidate(quadratic, source)
+    };
+    let roughness = |kernel: Option<DuchonPairKernel>, design: &Array2<f64>, source| match kernel {
         Some(kernel) => {
             let [gram] = kernel.penalties(
                 centers,
-                kernel_nullspace,
+                &ops.kernel_nullspace_transform,
                 ops.polynomial_block_cols,
                 identifiability_transform,
             );
-            amplification * gram
+            normalize_penalty_candidate(amplification * gram, source)
         }
-        None => symmetrize(&fast_ata(design)),
+        None => quadrature(design.clone(), source),
     };
     let mut candidates = Vec::new();
     if want_mass {
         // Centered over the collocation points, so constants are not penalized.
-        candidates.push(normalize_penalty_candidate(
-            symmetrize(&centered_design_gram(&ops.d0)),
-            PenaltySource::OperatorMass,
-        )?);
+        candidates.push(quadrature(centered_columns(&ops.d0), PenaltySource::OperatorMass)?);
     }
     if want_tension && !split_tension {
-        candidates.push(normalize_penalty_candidate(
-            roughness(tension, &ops.d1),
-            PenaltySource::OperatorTension,
-        )?);
+        candidates.push(roughness(tension, &ops.d1, PenaltySource::OperatorTension)?);
     }
     if want_stiffness {
-        candidates.push(normalize_penalty_candidate(
-            roughness(stiffness, &ops.d2),
-            PenaltySource::OperatorStiffness,
-        )?);
+        candidates.push(roughness(stiffness, &ops.d2, PenaltySource::OperatorStiffness)?);
     }
     if split_tension {
         for axis in 0..dim {
@@ -1312,20 +1207,16 @@ mod hybrid_high_dim_psd_tests {
         // The incremental κ realizer retreats from `IndefinitePenalty` and aborts the
         // fit on any other basis error, so the variant is the contract this refusal owes.
         let indefinite = Array2::from_diag(&ndarray::arr1(&[1.0, 0.5, -0.25]));
-        let refused = reject_nonpsd_then_clamp_noise(&indefinite);
+        let refused = duchon_curvature_factor(&indefinite, 3);
         assert!(
             matches!(refused, Err(BasisError::IndefinitePenalty { .. })),
             "a materially-negative mode must be refused as IndefinitePenalty, got {refused:?}"
         );
-        // Control: a negative mode inside the noise floor dim·1e-10·λ_max is clamped.
+        // Control: a negative mode inside the noise floor dim·1e-10·λ_max is lifted to the floor.
         let noise = Array2::from_diag(&ndarray::arr1(&[1.0, 0.5, -1e-12]));
-        let clamped = reject_nonpsd_then_clamp_noise(&noise)
-            .expect("a noise-floor negative mode is clamped, not refused");
-        let (evals, _) = FaerEigh::eigh(&clamped, Side::Lower).expect("eigh");
-        assert!(
-            evals.iter().all(|&v| v >= -3.0 * f64::EPSILON),
-            "clamped spectrum {evals:?}"
-        );
+        let factor = duchon_curvature_factor(&noise, 3).expect("rounding is not refused");
+        let lifted = fast_ata(&factor)[[2, 2]];
+        assert!(lifted > 0.0 && lifted < 1e-10, "the mode of rounding became {lifted:e}");
     }
 
     /// gam#2735: at the stress fixture's order (`d = 6`, `Linear` so `p = 2`,

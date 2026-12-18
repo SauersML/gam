@@ -1,40 +1,33 @@
-//! Exact supported domain for logarithmic penalty strengths.
+//! The domain `[-700, 700]` of a log penalty strength `ρ`, with `λ = exp(ρ)`.
 //!
-//! Every smoothing precision has the form `lambda = exp(rho)`.  The value,
-//! gradient, and Hessian with respect to `rho` agree only while that
-//! exponentiation is evaluated exactly: clamping `rho` or flooring/ceilinging
-//! `lambda` creates a constant tail with a fictitious nonzero derivative.
-//! The inclusive `[-700, 700]` interval deliberately stays inside binary64's
-//! finite, normal exponential range: its lower face avoids subnormal-strength
-//! arithmetic and its upper face leaves overflow guard margin.  It is a solver
-//! policy domain, not a claim about the widest representable binary64 input.
-//! This module owns the single domain used by all penalty implementations.
+//! The criterion's value, gradient and Hessian in `ρ` agree only while `λ` is exactly `exp(ρ)`.
+//! Clamping `ρ` or `λ` would make a flat tail with a nonzero derivative, so a value outside is
+//! refused. The interval keeps `λ` a normal finite number: no subnormal arithmetic at the lower
+//! end, room before overflow at the upper. It is the solver's choice, not the widest that `f64`
+//! allows.
 
-/// `ln √ε`: the log of the relative resolution of a criterion gradient carried
-/// through an inverse whose conditioning is the strength ratio itself. Per
-/// direction the ρ-gradient is the effective degrees of freedom `γ/(γ+λ)`
-/// through `(H+λS)⁻¹`, whose condition in that direction is `λ/γ` once the
-/// penalty dominates; a quantity through an inverse of condition `κ` holds
-/// relative error `εκ`, and value and error cross at `λ/γ = 1/√ε`. Every
-/// derived ρ-domain edge (#2812) is this many e-folds from the spectrum.
+/// `ln √ε`, the distance in e-folds from the spectrum to every derived edge of a ρ-domain (#2812).
+///
+/// In one direction the ρ-gradient is the effective degree of freedom `γ/(γ+λ)`, through
+/// `(H+λS)⁻¹`, whose condition there is `λ/γ` once the penalty dominates. An inverse of condition
+/// `κ` gives a relative error `εκ`, so value and error cross at `λ/γ = 1/√ε`.
 pub fn log_gradient_resolution() -> f64 {
     0.5 * f64::EPSILON.ln()
 }
 
-/// The precision box `[ln √ε, ln(1/√ε)]` around unit strength: the domain of
-/// a coordinate whose penalty geometry cannot be projected, and the envelope a
-/// seed is placed in before the domain is derived.
+/// The box `[ln √ε, ln(1/√ε)]` around unit strength: the domain of a coordinate whose penalty
+/// geometry cannot be projected, and where seeds are placed before a domain is derived.
 pub fn precision_box() -> (f64, f64) {
     (log_gradient_resolution(), -log_gradient_resolution())
 }
 
-/// Smallest supported logarithmic strength (inclusive).
+/// Inclusive.
 pub const LOG_STRENGTH_MIN: f64 = -700.0;
 
-/// Largest supported logarithmic strength (inclusive).
+/// Inclusive.
 pub const LOG_STRENGTH_MAX: f64 = 700.0;
 
-/// A logarithmic strength is outside the exact supported solver contract.
+/// `value` is not finite or outside `[LOG_STRENGTH_MIN, LOG_STRENGTH_MAX]`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LogStrengthDomainError {
     pub value: f64,
@@ -69,8 +62,7 @@ impl std::fmt::Display for PhysicalStrengthDomainError {
 
 impl std::error::Error for PhysicalStrengthDomainError {}
 
-/// Coordinate-aware failure returned when validating a vector of logarithmic
-/// strengths.
+/// [`LogStrengthDomainError`] with the first coordinate that is at fault.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct IndexedLogStrengthDomainError {
     pub coordinate: usize,
@@ -100,7 +92,7 @@ impl From<IndexedLogStrengthDomainError> for crate::EstimationError {
     }
 }
 
-/// Validate a logarithmic strength without changing it.
+/// Check that a log strength is in the domain.
 #[inline]
 pub fn validate_log_strength(log_strength: f64) -> Result<(), LogStrengthDomainError> {
     if log_strength.is_finite() && (LOG_STRENGTH_MIN..=LOG_STRENGTH_MAX).contains(&log_strength) {
@@ -112,8 +104,7 @@ pub fn validate_log_strength(log_strength: f64) -> Result<(), LogStrengthDomainE
     }
 }
 
-/// Validate a complete vector, reporting the deterministic smallest invalid
-/// coordinate before any caller-visible computation begins.
+/// Check a whole vector; the error names its first invalid coordinate.
 pub fn validate_log_strengths(
     values: impl IntoIterator<Item = f64>,
 ) -> Result<(), IndexedLogStrengthDomainError> {
@@ -124,7 +115,7 @@ pub fn validate_log_strengths(
     Ok(())
 }
 
-/// Convert a complete vector atomically on the exact supported domain.
+/// `exp` of every value, or the first invalid coordinate and no result.
 pub fn checked_exp_log_strengths(
     values: impl IntoIterator<Item = f64>,
 ) -> Result<Vec<f64>, IndexedLogStrengthDomainError> {
@@ -138,19 +129,15 @@ pub fn checked_exp_log_strengths(
     Ok(strengths)
 }
 
-/// Exponentiate a logarithmic strength on the exact closed solver domain.
-///
-/// No input is clamped and no output is floored or capped.  Thus the returned
-/// value is exactly the one whose first and second `rho` derivatives are both
-/// `exp(rho)`.
+/// `exp(ρ)` inside the domain, never clamped, so its first and second derivative in `ρ` are the
+/// value itself.
 #[inline]
 pub fn checked_exp_log_strength(log_strength: f64) -> Result<f64, LogStrengthDomainError> {
     validate_log_strength(log_strength)?;
     Ok(log_strength.exp())
 }
 
-/// Recover a canonical logarithmic coordinate without flooring or ceilinging
-/// a physical strength.
+/// `ln λ`; an error when `λ` is not positive and finite or its log is outside the domain.
 pub fn checked_log_strength(strength: f64) -> Result<f64, PhysicalStrengthDomainError> {
     if !(strength.is_finite() && strength > 0.0) {
         return Err(PhysicalStrengthDomainError { value: strength });

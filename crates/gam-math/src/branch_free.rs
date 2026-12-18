@@ -1,9 +1,9 @@
-//! Row loops that compile to packed instructions, and `e^x − 1`, `e^x`,
-//! `ln(1 + x)` and `ln Φ` without branches or tables for them to inline.
+//! Row loops that compile to packed instructions, and `e^x − 1`, `e^x`, `ln(1 + x)` and `ln Φ`
+//! without branches or tables for them to inline: a call to the library function keeps a loop
+//! scalar.
 //!
-//! The library functions are calls, which keep a loop scalar. Every polynomial
-//! but [`SCALED_TAIL`] is the function's own Taylor series, cut where its next term is below
-//! half a unit roundoff on the reduced argument.
+//! Every polynomial but [`SCALED_TAIL`] is the function's own Taylor series, cut where its next
+//! term is below half a unit roundoff on the reduced argument.
 
 /// Rows evaluated together.
 const LANES: usize = 8;
@@ -40,12 +40,11 @@ impl Compensated {
     }
 }
 
-/// Run `K` over every row, writing the outputs in place, and return the
-/// compensated sums of its terms. All slices have one length.
+/// Run `K` over every row, writing the outputs in place, and return the compensated sums of its
+/// terms. All slices have one length.
 ///
-/// On x86-64 the sweep is compiled for `fma,avx2` too and that copy is picked
-/// where the CPU has them. The words are the same either way: an FMA is an FMA,
-/// and the lanes keep their order.
+/// On x86-64 the sweep is compiled for `fma,avx2` too and that copy is picked where the CPU has
+/// them. The words are the same either way: an FMA is an FMA, and the lanes keep their order.
 pub fn sweep_rows<K, const P: usize, const I: usize, const O: usize, const S: usize>(
     parameters: [f64; P],
     inputs: [&[f64]; I],

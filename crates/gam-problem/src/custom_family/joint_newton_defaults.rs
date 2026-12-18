@@ -14,9 +14,7 @@ pub(crate) fn joint_hessian_has_cross_block_coupling(
         .map(|state| state.beta.len())
         .sum::<usize>();
     if hessian.nrows() != total || hessian.ncols() != total {
-        // Shape disagreement is handled (loudly) by the symmetrizer/consumers;
-        // here we only answer the coupling question and must not claim coupling
-        // for a malformed matrix.
+        // The consumers report a wrong shape; it is no evidence of coupling.
         return false;
     }
     let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(block_states.len());
@@ -175,21 +173,11 @@ pub(crate) fn exact_newton_joint_hessian_directional_derivative_from_blocks<
     })
 }
 
-/// Block-diagonal aggregator for the joint second directional derivative.
+/// The joint second directional derivative of the Hessian, block-diagonal from each block's
+/// `D²H_b[u_b, v_b]`; zero when the joint Hessian does not depend on β.
 ///
-/// Mirrors `exact_newton_joint_hessian_directional_derivative_from_blocks`:
-/// for a beta-independent joint Hessian the answer is identically zero;
-/// otherwise we ask each block for `D²H_b[u_b, v_b]` via
-/// `exact_newton_hessian_second_directional_derivative` and place those
-/// per-block contributions on the joint diagonal.
-///
-/// The previous default returned `Some(zeros)` for beta-independent and
-/// `None` (no aggregation at all) for beta-dependent families, silently
-/// dropping the per-block `d²H` overrides that families like
-/// `OneBlockQuarticExactFamily` provide for the outer Hessian's drift
-/// contribution.  Aggregating here mirrors the first-derivative path so
-/// outer REML receives the curvature term whenever the per-block
-/// `exact_newton_hessian_second_directional_derivative` is implemented.
+/// A block's `D²H` moves the curvature of the outer criterion, so one that a family supplies must
+/// not be dropped here.
 pub(crate) fn exact_newton_joint_hessiansecond_directional_derivative_from_blocks<
     F: CustomFamily + ?Sized,
 >(

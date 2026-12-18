@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       machine:
-        description: "1, or 2 for a second runner beside the first"
+        description: "Which runner: 1, or 2 to 4 beside it when many questions wait"
         default: "1"
 
 concurrency:

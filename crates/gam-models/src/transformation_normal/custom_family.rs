@@ -147,7 +147,7 @@ impl CustomFamily for TransformationNormalFamily {
         // derivatives of the joint Hessian, called three times per inner
         // cycle (head-KKT gradient, joint Newton step RHS, post-step KKT
         // residual) and once per outer evaluation. At large scale —
-        // `bench/large_scale` `rust_margslope_aniso_duchon16d_*` with
+        // a Duchon smooth of 16 columns with
         // `p=144`, `n=20000` — that single source dominates each inner
         // cycle (~230 s/cycle observed in CI; ~5 700 cycles × 5.7 min
         // ⇒ multi-hour hang) and exhausts the 40-minute CI budget before

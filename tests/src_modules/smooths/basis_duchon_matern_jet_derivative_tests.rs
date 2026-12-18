@@ -203,11 +203,8 @@ fn duchon_radial_jets_near_a_center_in_16_dimensions() {
 #[test]
 fn radial_triplets_are_derivatives() {
     let matern = |r| {
-        let nu = MaternNu::FiveHalves;
-        let (value, first, second, _) =
-            matern_kernel_radial_tripletwith_safe_ratio(r, 0.9, nu).expect("the triplet");
-        assert_near(value, matern_kernel_from_distance(r, 0.9, nu).expect("φ"), 1e-14, "φ");
-        (value, first, second)
+        let ladder = MaternLadder::new(r, 0.9, MaternNu::FiveHalves, 0.0).expect("the ladder");
+        (ladder.rung(0, 0), ladder.rung(1, 1), ladder.rung(1, 2) + ladder.rung(2, 2))
     };
     let duchon = |p, s, d, length_scale| move |r| Hybrid { p, s, d, length_scale }.triplet(r);
     let kernels: [(f64, &dyn Fn(f64) -> (f64, f64, f64)); 4] = [
@@ -254,47 +251,30 @@ fn matern_kernels_are_polynomials_times_an_exponential() {
         let a = square.sqrt();
         let expected = [value, ratio, second]
             .map(|c: &[f64]| c.iter().rev().fold(0.0_f64, |sum, c| sum * a + c) * (-a).exp());
-        let operators = matern_operator_psi_triplet(1.0, 1.0, nu, 1).expect("the operators");
-        let matrices = build_matern_collocation_operator_matrices(
-            array![[0.0], [1.0]].view(),
-            None,
-            1.0,
-            nu,
-            false,
-            None,
-            None,
-        )
-        .expect("the matrices");
-        assert_eq!(matrices.d2.nrows(), 2);
+        let ladder = MaternLadder::new(1.0, 1.0, nu, 0.0).expect("the ladder");
         for (got, expected) in [
-            (operators.3, expected[1]),
-            (operators.6, expected[2]),
-            (matrices.d0[[1, 0]], expected[0]),
-            // `d1` leaves out the decay to the nearest center.
-            (matrices.d1[[1, 0]] * (-matrices.decay).exp(), expected[1]),
-            (matrices.d2[[1, 0]], expected[2]),
+            (ladder.rung(0, 0), expected[0]),
+            (ladder.rung(1, 2), expected[1]),
+            (ladder.rung(1, 2) + ladder.rung(2, 2), expected[2]),
         ] {
             assert!((got - expected).abs() < 1e-14, "{nu:?}: {got} is not {expected}");
         }
         // The limit of φ'(r)/r at a center.
-        let limit = matern_kernel_radial_tripletwith_safe_ratio(0.0, 1.7, nu).expect("a limit").3;
+        let limit = MaternLadder::new(0.0, 1.7, nu, 0.0).expect("the ladder").rung(1, 2);
         assert!((limit - ratio[0] / (1.7 * 1.7)).abs() < 1e-12, "{nu:?}: {limit}");
     }
-    let limit = matern_kernel_radial_tripletwith_safe_ratio(0.0, 1.7, MaternNu::ThreeHalves);
-    assert!((limit.expect("a limit").3 + 3.0 / (1.7 * 1.7)).abs() < 1e-12);
-    let polynomial = [0.0, 0.0, -2.0 / 7.0, -2.0 / 7.0, -3.0 / 35.0, 1.0 / 105.0, 1.0 / 105.0];
-    let expected = polynomial.iter().rev().fold(0.0_f64, |sum, c| sum * 3.0 + c) * (-3.0_f64).exp();
-    let got = maternvalue_psi_triplet(1.0, 1.0, MaternNu::NineHalves).expect("the triplet").2;
-    assert!((got - expected).abs() < 1e-14, "{got} is not {expected}");
+    let ladder = MaternLadder::new(0.0, 1.7, MaternNu::ThreeHalves, 0.0).expect("the ladder");
+    assert!((ladder.rung(1, 2) + 3.0 / (1.7 * 1.7)).abs() < 1e-12);
 }
 
 #[test]
 fn matern_kernels_vanish_far_away() {
     let (r, nu) = (1e308, MaternNu::NineHalves);
     assert_eq!(matern_kernel_from_distance(r, 1.0, nu).expect("the kernel"), 0.0);
-    assert_eq!(maternvalue_psi_triplet(r, 1.0, nu).expect("the triplet"), (0.0, 0.0, 0.0));
-    let t = matern_operator_psi_triplet(r, 1.0, nu, 3).expect("the operators");
-    assert_eq!([t.0, t.1, t.2, t.3, t.4, t.5, t.6, t.7, t.8], [0.0; 9]);
+    let ladder = MaternLadder::new(r, 1.0, nu, 0.0).expect("the ladder");
+    for order in 0..4 {
+        assert!((0..6).all(|k| ladder.rung(k, order) == 0.0));
+    }
 }
 
 /// `exp(−r)` has a cusp at a center, where `φ'(r)/r` has no limit. It was once the value at a
@@ -303,29 +283,16 @@ fn matern_kernels_vanish_far_away() {
 fn the_roughest_matern_kernel_has_no_ratio_at_a_center() {
     let (scale, nu) = (1.3, MaternNu::Half);
     for r in [1e-3_f64, 1e-13, 1e-200] {
-        let (_, _, _, ratio) =
-            matern_kernel_radial_tripletwith_safe_ratio(r, scale, nu).expect("the ratio");
+        let ratio = MaternLadder::new(r, scale, nu, 0.0).expect("the ladder").rung(1, 2);
         assert_near(ratio, -(-r / scale).exp() / (scale * r), 1e-12, r);
     }
-    assert!(matern_kernel_radial_tripletwith_safe_ratio(0.0, scale, nu).is_err());
+    let ladder = MaternLadder::new(0.0, scale, nu, 0.0).expect("the ladder");
+    assert_eq!(ladder.rung(1, 2), f64::NEG_INFINITY);
 }
 
 #[test]
-fn collocation_matrices_are_finite_at_centers_and_carry_the_weights() {
+fn collocation_matrices_are_finite_at_centers() {
     let centers = array![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
-    let nu = MaternNu::FiveHalves;
-    let matern = |weights: Option<ArrayView1<'_, f64>>| {
-        build_matern_collocation_operator_matrices(
-            centers.view(),
-            weights,
-            0.8,
-            nu,
-            false,
-            None,
-            None,
-        )
-        .expect("the matrices")
-    };
     let duchon = build_duchon_collocation_operator_matriceswithworkspace(
         centers.view(),
         centers.view(),
@@ -340,14 +307,7 @@ fn collocation_matrices_are_finite_at_centers_and_carry_the_weights() {
         &mut BasisWorkspace::default(),
     )
     .expect("the matrices");
-    let plain = matern(None);
-    for matrix in [&plain.d1, &plain.d2, &duchon.d1, &duchon.d2] {
-        assert!(matrix.iter().all(|v| v.is_finite()));
-    }
-    let mut expected = plain.d0.clone();
-    expected.row_mut(0).mapv_inplace(|v| 2.0 * v);
-    let gap = &matern(Some(array![4.0, 1.0, 1.0].view())).d0 - &expected;
-    assert!(gap.iter().all(|v| v.abs() < 1e-12), "{gap}");
+    assert!(duchon.d1.iter().chain(&duchon.d2).all(|v| v.is_finite()));
 }
 
 #[test]

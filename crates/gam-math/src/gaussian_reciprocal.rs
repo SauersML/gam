@@ -1,42 +1,36 @@
 //! Gaussian expectations of the reciprocal-power inverse links.
 //!
-//! For `η ~ N(m, s²)` neither `1/η` nor `η^{-1/2}` has a Lebesgue expectation
-//! over the whole line: `1/η` is not integrable at `0`, and `η^{-1/2}` is not
-//! real on `η < 0`. Both are defined here as the real part of the boundary
-//! value `E[g⁻¹(η + i0)]`:
+//! For `η ~ N(m, s²)` neither `1/η` nor `η^{-1/2}` has a Lebesgue expectation over the whole line:
+//! `1/η` is not integrable at `0`, and `η^{-1/2}` is not real on `η < 0`. Both are defined here as
+//! the real part of the boundary value `E[g⁻¹(η + i0)]`:
 //!
-//! - `1/(η + i0) = PV(1/η) − iπδ(η)`, so the mean of `1/η` is the Cauchy
-//!   principal value `PV E[1/η] = (√2/s)·F(m/(√2 s))`, with `F` Dawson's
-//!   integral;
-//! - `(η + i0)^{-1/2}` is purely imaginary on `η < 0`, so the mean of
-//!   `η^{-1/2}` is `∫₀^∞ x^{-1/2} φ_s(x − m) dx`.
+//! - `1/(η + i0) = PV(1/η) − iπδ(η)`, so the mean of `1/η` is the Cauchy principal value
+//!   `PV E[1/η] = (√2/s)·F(m/(√2 s))`, with `F` Dawson's integral;
+//! - `(η + i0)^{-1/2}` is purely imaginary on `η < 0`, so the mean of `η^{-1/2}` is
+//!   `∫₀^∞ x^{-1/2} φ_s(x − m) dx`.
 //!
-//! Each reduces to the plug-in `g⁻¹(m)` at `s = 0` and agrees, to every order
-//! in `s/m`, with the moment expansion of `g⁻¹` about `m`
-//! (`1/m + s²/m³ + 3s⁴/m⁵ + …` for the inverse link). Every routine returns
-//! the value and its first three derivatives in `m`.
+//! Each reduces to the plug-in `g⁻¹(m)` at `s = 0` and agrees, to every order in `s/m`, with the
+//! moment expansion of `g⁻¹` about `m` (`1/m + s²/m³ + 3s⁴/m⁵ + …` for the inverse link). Every
+//! routine returns the value and its first three derivatives in `m`.
 //!
-//! Near the pole neither is the mean of a law on `η > 0`, whose mass is less than one
-//! there. [`crate::half_line_normal`] builds that law's moments from them.
+//! Near the pole neither is the mean of a law on `η > 0`, whose mass is less than one there.
+//! [`crate::half_line_normal`] builds that law's moments from them.
 
 use std::f64::consts::{FRAC_2_SQRT_PI, FRAC_PI_2, SQRT_2};
 use std::sync::OnceLock;
 
 use crate::special::gauss_legendre;
 
-/// `1/√π`.
 const FRAC_1_SQRT_PI: f64 = 0.5 * FRAC_2_SQRT_PI;
-/// `1/√(2π)`.
 const FRAC_1_SQRT_2PI: f64 = 0.5 * FRAC_2_SQRT_PI / SQRT_2;
 
-/// Below this `|x|` Dawson's Maclaurin series converges in a handful of terms
-/// and avoids the cancellation Rybicki's symmetric sum suffers near `x = 0`.
+/// Below this `|x|` Dawson's Maclaurin series converges in a handful of terms and avoids the
+/// cancellation of Rybicki's symmetric sum near `x = 0`.
 const DAWSON_SERIES_MAX: f64 = 0.2;
 
-/// From this `|x|` the asymptotic series `F(x) ~ Σ (2k−1)!!/(2^{k+1} x^{2k+1})`
-/// is used. Its optimally truncated error is of order `e^{-x²}`, which at
-/// `x = 7` is `5·10⁻²²` relative to `F`, below double precision even after
-/// three derivatives; the Rybicki branch below it would lose digits to the
+/// From this `|x|` the asymptotic series `F(x) ~ Σ (2k−1)!!/(2^{k+1} x^{2k+1})` is used. Its
+/// optimally truncated error is of order `e^{-x²}`, at `x = 7` `5·10⁻²²` relative to `F`, below
+/// double precision even after three derivatives. The Rybicki branch loses digits to the
 /// cancellation in `F' = 1 − 2xF` as `x` grows.
 const DAWSON_ASYMPTOTIC_MIN: f64 = 7.0;
 
@@ -79,8 +73,7 @@ fn dawson_jet_n<const N: usize>(x: f64) -> [f64; N] {
     jet
 }
 
-/// `F(x) = Σ_k (−2x²)^k x/(2k+1)!!`, summed until a term no longer changes
-/// the sum.
+/// `F(x) = Σ_k (−2x²)^k x/(2k+1)!!`, summed until a term does not change the sum.
 fn dawson_maclaurin(x: f64) -> f64 {
     let ratio = -2.0 * x * x;
     let mut term = x;
@@ -94,12 +87,11 @@ fn dawson_maclaurin(x: f64) -> f64 {
     sum
 }
 
-/// Rybicki's sampling sum `F(x) ≈ π^{-1/2} Σ_{n odd} e^{-(x − nh)²}/n`,
-/// recentred on the even multiple `n₀h` of `h` nearest `x`.
+/// Rybicki's sampling sum `F(x) ≈ π^{-1/2} Σ_{n odd} e^{-(x − nh)²}/n`, recentred on the even
+/// multiple `n₀h` of `h` nearest `x`.
 ///
-/// The discretisation error is of order `e^{-(π/(2h))²}`; `h` is chosen so
-/// that exponent is `ln ε²`, far below double precision. The sum runs outward
-/// from the peak until a new pair of terms no longer changes it.
+/// The discretisation error is of order `e^{-(π/(2h))²}`; `h` is chosen so that it is `ε²`. The sum
+/// runs outward from the peak until a new pair of terms does not change it.
 fn dawson_rybicki(x: f64) -> f64 {
     let h = FRAC_PI_2 / (-2.0 * f64::EPSILON.ln()).sqrt();
     let n0 = 2.0 * (x / (2.0 * h)).round();
@@ -119,20 +111,18 @@ fn dawson_rybicki(x: f64) -> f64 {
     FRAC_1_SQRT_PI * sum
 }
 
-/// The inverse-moment series `Σ_k (2k−1)!!·r^k·m^{-(2k+1)}` and its first
-/// `N − 1` `m`-derivatives (`N ≤ 5`), for a signed ratio `r` with
-/// `|r| ≤ 1/(2·DAWSON_ASYMPTOTIC_MIN²)`.
+/// The inverse-moment series `Σ_k (2k−1)!!·r^k·m^{-(2k+1)}` and its first `N − 1` `m`-derivatives
+/// (`N ≤ 5`), for a signed ratio `r` with `|r| ≤ 1/(2·DAWSON_ASYMPTOTIC_MIN²)`.
 ///
-/// `r = s²/m²` is the moment expansion of `E[1/η]`, `η ~ N(m, s²)`. `r = −σ/m²`
-/// is the expansion of the half-line integral `∫₀^∞ e^{−mt − σt²/2} dt`
-/// ([`half_line_gaussian_log_jet`]), the same function continued to `σ = −s²`.
-/// The series is asymptotic: its terms fall until `k ≈ 1/(2|r|)` and then
-/// grow. It is summed until the terms stop changing the sums, or truncated at
-/// the smallest term, whose size is of order `e^{-1/(2|r|)}`.
+/// `r = s²/m²` is the moment expansion of `E[1/η]`, `η ~ N(m, s²)`. `r = −σ/m²` is the expansion of
+/// the half-line integral `∫₀^∞ e^{−mt − σt²/2} dt` ([`half_line_gaussian_log_jet`]), the same
+/// function continued to `σ = −s²`. The series is asymptotic: its terms fall until `k ≈ 1/(2|r|)`
+/// and then grow. It is summed until the terms do not change the sums, or truncated at the smallest
+/// term, whose size is of order `e^{-1/(2|r|)}`.
 fn reciprocal_moment_series<const N: usize>(m: f64, r: f64) -> [f64; N] {
     let mut sums = [0.0_f64; N];
-    // `t_k = (2k−1)!!·r^k`; the `j`-th derivative carries the rising
-    // factorial `(2k+1)(2k+2)…(2k+j)`.
+    // `t_k = (2k−1)!!·r^k`; the `j`-th derivative carries the rising factorial
+    // `(2k+1)(2k+2)…(2k+j)`.
     let mut t = 1.0_f64;
     let mut k = 0.0_f64;
     let mut previous_top = f64::INFINITY;
@@ -172,14 +162,12 @@ fn reciprocal_moment_series<const N: usize>(m: f64, r: f64) -> [f64; N] {
     })
 }
 
-/// The principal-value mean `PV E[1/η]`, `η ~ N(m, s²)`, and its first three
-/// `m`-derivatives. At `s = 0` this is the plug-in `1/m` and its derivatives.
+/// The principal-value mean `PV E[1/η]`, `η ~ N(m, s²)`, and its first three `m`-derivatives.
 pub(crate) fn principal_value_inverse_normal_jet(m: f64, s: f64) -> [f64; 4] {
     principal_value_inverse_normal_jet_n::<4>(m, s)
 }
 
-/// [`principal_value_inverse_normal_jet`] with its first `N − 1`
-/// `m`-derivatives, `N ≤ 5`.
+/// [`principal_value_inverse_normal_jet`] with its first `N − 1` `m`-derivatives, `N ≤ 5`.
 fn principal_value_inverse_normal_jet_n<const N: usize>(m: f64, s: f64) -> [f64; N] {
     if s == 0.0 {
         let inv = 1.0 / m;
@@ -206,31 +194,29 @@ fn principal_value_inverse_normal_jet_n<const N: usize>(m: f64, s: f64) -> [f64;
     jet
 }
 
-/// `J(μ, σ) = ∫₀^∞ e^{−μt − σt²/2} dt`, the mass a half-line leaves an
-/// exponential-quadratic weight, as `[ln J, κ₁, κ₂, κ₃, κ₄]`.
+/// `J(μ, σ) = ∫₀^∞ e^{−μt − σt²/2} dt`, the mass a half-line leaves an exponential-quadratic
+/// weight, as `[ln J, κ₁, κ₂, κ₃, κ₄]`.
 ///
-/// `κ_k` are the cumulants of `t` under the normalized weight,
-/// `κ_k = (−1)^k ∂^k_μ ln J`, so `∂_μκ_k = −κ_{k+1}`. Since `∂_σ J = −½∂²_μ J`,
-/// the `σ`-rates follow from the same jet: `∂_σ ln J = −½(κ₂ + κ₁²)`.
+/// `κ_k` are the cumulants of `t` under the normalized weight, `κ_k = (−1)^k ∂^k_μ ln J`, so
+/// `∂_μκ_k = −κ_{k+1}`. Since `∂_σ J = −½∂²_μ J`, the `σ`-rates follow from the same jet:
+/// `∂_σ ln J = −½(κ₂ + κ₁²)`.
 ///
-/// For `σ < 0` the integral diverges, and `J` is continued by the principal
-/// value `J(μ, σ) = PV E[1/η]` with `η ~ N(μ, −σ)`. Every branch below
-/// satisfies `σ·∂_μJ = μJ − 1`, and the continuation is the solution of it that
-/// keeps the expansion `J ~ μ⁻¹ Σ_k (2k−1)!!·(−σ/μ²)^k` on both sides of
-/// `σ = 0`. So at `μ > 0`, `J` is smooth through `σ = 0`, where it is the
-/// exponential mass `1/μ`: the Laplace factor of a boundary with multiplier
-/// `μ`, whose normal curvature `σ` of either sign is a correction of relative
-/// order `σ/μ²`.
+/// For `σ < 0` the integral diverges, and `J` is continued by the principal value
+/// `J(μ, σ) = PV E[1/η]` with `η ~ N(μ, −σ)`. Every branch below satisfies `σ·∂_μJ = μJ − 1`, and
+/// the continuation is the solution of it that keeps the expansion `J ~ μ⁻¹ Σ_k (2k−1)!!·(−σ/μ²)^k`
+/// on both sides of `σ = 0`. So at `μ > 0`, `J` is smooth through `σ = 0`, where it is the
+/// exponential mass `1/μ`: the Laplace factor of a boundary with multiplier `μ`, whose normal
+/// curvature `σ` of either sign is a correction of relative order `σ/μ²`.
 ///
 /// The branches all evaluate this one function:
 /// - `σ ≤ 0`: the principal value, through the series and Dawson branches of
 ///   `principal_value_inverse_normal_jet` at `s = √−σ`;
-/// - `σ > 0` with `μ ≥ DAWSON_ASYMPTOTIC_MIN·√(2σ)`: the same series with the
-///   alternating ratio `−σ/μ²`, where the log-normal-CDF form would cancel;
+/// - `σ > 0` with `μ ≥ DAWSON_ASYMPTOTIC_MIN·√(2σ)`: the same series with the alternating ratio
+///   `−σ/μ²`, where the log-normal-CDF form would cancel;
 /// - `σ > 0` otherwise: `J = √(2π/σ)·e^{z²/2}·Φ(z)` with `z = −μ/√σ`.
 ///
-/// Returns `None` where neither the integral nor its continuation is a
-/// positive mass (`μ ≤ 0` with `σ ≤ 0`), or for a non-finite argument.
+/// Returns `None` where neither the integral nor its continuation is a positive mass (`μ ≤ 0` with
+/// `σ ≤ 0`), or for a non-finite argument.
 pub fn half_line_gaussian_log_jet(mu: f64, sigma: f64) -> Option<[f64; 5]> {
     if !(mu.is_finite() && sigma.is_finite()) {
         return None;
@@ -276,15 +262,15 @@ pub fn half_line_gaussian_log_jet(mu: f64, sigma: f64) -> Option<[f64; 5]> {
     jet.iter().all(|value| value.is_finite()).then_some(jet)
 }
 
-/// Half-width, in standard deviations, of the window outside which the
-/// Gaussian kernel `e^{-v²/2}` is dropped: `e^{-L²/2} = ε²`, so even after the
-/// cubic Hermite weight the discarded tail is far below double precision.
+/// Half-width `L`, in standard deviations, of the window outside which the Gaussian kernel
+/// `e^{-v²/2}` is dropped: `e^{-L²/2} = ε²`, far below double precision even after the cubic
+/// Hermite weight.
 pub(crate) fn gaussian_window_half_width() -> f64 {
     (-4.0 * f64::EPSILON.ln()).sqrt()
 }
 
-/// Gauss–Legendre rule for the window `v ∈ [−L, L]` when the singularity of
-/// `(m + s v)^{-1/2}` lies at least `L` beyond it.
+/// Gauss–Legendre rule for the window `v ∈ [−L, L]` when the singularity of `(m + s v)^{-1/2}` lies
+/// at least `L` beyond it.
 pub(crate) fn window_rule() -> &'static (Vec<f64>, Vec<f64>) {
     static RULE: OnceLock<(Vec<f64>, Vec<f64>)> = OnceLock::new();
     RULE.get_or_init(|| gauss_legendre(128))
@@ -296,20 +282,19 @@ fn panel_rule() -> &'static (Vec<f64>, Vec<f64>) {
     RULE.get_or_init(|| gauss_legendre(64))
 }
 
-/// `J(m) = ∫₀^∞ x^{-1/2} φ_s(x − m) dx`, the mean of `η^{-1/2}` over
-/// `η ~ N(m, s²)` restricted to `η > 0`, and its first three `m`-derivatives.
-/// At `s = 0` this is the plug-in `m^{-1/2}` (zero for `m < 0`).
+/// `J(m) = ∫₀^∞ x^{-1/2} φ_s(x − m) dx`, the mean of `η^{-1/2}` over `η ~ N(m, s²)` restricted to
+/// `η > 0`, and its first three `m`-derivatives. At `s = 0` this is the plug-in `m^{-1/2}` (zero
+/// for `m < 0`).
 ///
 /// With `u = m/s`:
 ///
-/// - for `u ≥ 2L` the positive half-line holds the whole window
-///   `η = m + s v`, `|v| ≤ L`, and `(m + s v)^{-1/2-j}` is analytic there, so
-///   the derivatives are taken under the integral and the window is
-///   integrated in `v`;
-/// - otherwise the window reaches the singularity at `η = 0`. Substituting
-///   `x = s t²` gives `J = s^{-1/2} G(u)`, `G(u) = √(2/π) ∫₀^∞ e^{-(t²−u)²/2} dt`,
-///   with a smooth integrand, and `G^{(j)}(u) = √(2/π) ∫₀^∞ He_j(v) e^{-v²/2} dt`
-///   for `v = t² − u`. The `t` range is split at the peak `t = √u`.
+/// - for `u ≥ 2L` the positive half-line holds the whole window `η = m + s v`, `|v| ≤ L`, and
+///   `(m + s v)^{-1/2-j}` is analytic there, so the derivatives are taken under the integral and
+///   the window is integrated in `v`;
+/// - otherwise the window reaches the singularity at `η = 0`. Substituting `x = s t²` gives
+///   `J = s^{-1/2} G(u)`, `G(u) = √(2/π) ∫₀^∞ e^{-(t²−u)²/2} dt`, with a smooth integrand, and
+///   `G^{(j)}(u) = √(2/π) ∫₀^∞ He_j(v) e^{-v²/2} dt` for `v = t² − u`. The `t` range is split at
+///   the peak `t = √u`.
 pub(crate) fn positive_part_inverse_sqrt_normal_jet(m: f64, s: f64) -> [f64; 4] {
     if s == 0.0 {
         if m < 0.0 {
@@ -348,8 +333,8 @@ pub(crate) fn positive_part_inverse_sqrt_normal_jet(m: f64, s: f64) -> [f64; 4] 
             -1.875 * scale * sums[3],
         ];
     }
-    // `t` bounds: the kernel is negligible once `v² − v_min² ≥ L²`, where
-    // `v_min = max(−u, 0)` is the smallest `|v|` on `t ≥ 0`.
+    // `t` bounds: the kernel is negligible once `v² − v_min² ≥ L²`, where `v_min = max(−u, 0)` is
+    // the smallest `|v|` on `t ≥ 0`.
     let peak_sq = u.max(0.0);
     let low_sq = (u - l).max(0.0);
     let high_sq = if u >= 0.0 {

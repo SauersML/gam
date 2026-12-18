@@ -317,7 +317,7 @@ fn active_coordinates(gauge: &Gauge, draws: ArrayView2<'_, f64>) -> Result<Array
         return Ok(draws.to_owned());
     }
     let gram = gauge.t_full.t().dot(&gauge.t_full);
-    let (active, _) = gam_linalg::utils::certified_spd_factorize(
+    let active = gam_linalg::utils::certified_spd_factorize(
         &gram,
         gam_linalg::roundoff::SymmetricAssembly::PsdAccumulation {
             depth: gauge.t_full.nrows(),

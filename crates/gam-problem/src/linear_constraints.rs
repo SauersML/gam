@@ -8,10 +8,8 @@ pub struct LinearInequalityConstraints {
 }
 
 impl LinearInequalityConstraints {
-    /// Construct with the equal-row-count invariant enforced. The dimensions
-    /// `a.nrows() == b.len()` are required by every downstream KKT / active-set
-    /// routine; routing every construction site through this constructor
-    /// eliminates a class of "rows out of sync" bugs at the type boundary.
+    /// The system `Aβ ≥ b`. `a` and `b` must have the same number of rows and finite entries; every
+    /// active-set routine relies on both.
     #[inline]
     pub fn new(a: Array2<f64>, b: Array1<f64>) -> Result<Self, String> {
         if a.nrows() != b.len() {
@@ -31,24 +29,19 @@ impl LinearInequalityConstraints {
         Ok(Self { a, b })
     }
 
-    /// Canonicalize the system `Aβ ≥ b` into the scale-free form every
-    /// downstream tolerance assumes, PRESERVING row count and order (so cached
-    /// active-set row indices and warm-start hints remain valid):
+    /// The same half-spaces with rows of unit norm, on which every later tolerance is a distance.
+    /// The number and order of the rows stay, so cached active-set indices remain valid.
     ///
-    /// * non-finite entries are rejected (a NaN row compares as neither
-    ///   feasible nor infeasible and silently evades active-set logic);
-    /// * an exactly-zero row `0ᵀβ ≥ b_i` is INFEASIBLE for `b_i > 0`
-    ///   (rejected loudly); for `b_i ≤ 0` it is vacuous and kept verbatim —
-    ///   its geometric slack is `+∞`, so it can never activate downstream;
-    /// * every nonzero row is normalized to unit norm, `(a_i, b_i)/‖a_i‖`, so
-    ///   `b_i` becomes the signed distance of the constraint hyperplane from
-    ///   the origin and every absolute slack / violation / rank tolerance
-    ///   applied later is automatically scale-relative: `1e-20·β ≥ 1e-20` and
-    ///   `β ≥ 1` canonicalize to the same row, as they are the same
-    ///   half-space. The norm is taken after dividing the row by its largest
-    ///   magnitude, so squaring cannot underflow a finite nonzero row to a
-    ///   vacuous zero row or overflow it to a zero unit normal; a bound whose
-    ///   unit-scale value `b_i/‖a_i‖` leaves the finite range is rejected.
+    /// * A nonzero row becomes `(a_i, b_i)/‖a_i‖`, and `b_i` the signed distance of its hyperplane
+    ///   from the origin. `1e-20·β ≥ 1e-20` and `β ≥ 1` give the same row. The row is divided by
+    ///   its largest entry before the norm is taken, so squaring neither underflows nor overflows.
+    /// * A zero row `0ᵀβ ≥ b_i` with `b_i ≤ 0` is vacuous and stays as it is; its slack is `+∞`, so
+    ///   it is never active.
+    ///
+    /// # Errors
+    ///
+    /// For a non-finite entry, for a zero row with `b_i > 0` (no `β` satisfies it), and for a bound
+    /// that leaves the finite range after scaling.
     pub fn canonicalized(&self) -> Result<Self, String> {
         let m = self.a.nrows();
         if self.b.len() != m {
@@ -87,10 +80,8 @@ impl LinearInequalityConstraints {
         Ok(Self { a, b })
     }
 
-    /// Build the per-coordinate `β_i >= lower_bounds[i]` inequality system.
-    /// Non-finite entries are treated as "no bound" and skipped; returns
-    /// `None` when every entry is non-finite so callers can short-circuit
-    /// the no-constraint case without allocating the empty A/b pair.
+    /// The system `β_i ≥ lower_bounds[i]`. A non-finite entry means no bound; `None` when no entry
+    /// is finite.
     pub fn from_per_coordinate_lower_bounds(lower_bounds: &Array1<f64>) -> Option<Self> {
         let active_rows: Vec<usize> = (0..lower_bounds.len())
             .filter(|&i| lower_bounds[i].is_finite())
@@ -108,8 +99,8 @@ impl LinearInequalityConstraints {
         Some(Self { a, b })
     }
 
-    /// The rows of `blocks`, each written on its own coefficients from the given column on, as one
-    /// system on `width` coefficients. `None` when no block has a row.
+    /// The rows of `blocks` as one system on `width` coefficients, each block starting at its given
+    /// column. `None` when no block has a row.
     pub fn embed_blocks<'a>(
         width: usize,
         blocks: impl IntoIterator<Item = (usize, &'a Self)>,
@@ -131,15 +122,16 @@ impl LinearInequalityConstraints {
         Some(Self { a, b })
     }
 
-    /// The contract-feasible ratio test on the dense system — the identical
-    /// rule `crate::ConstraintSet::max_contract_feasible_step` applies,
-    /// reached without wrapping (and therefore cloning) `A` into a
-    /// [`crate::ConstraintSet`].
+    /// The largest part of the step `direction` from `beta` that stays feasible at
+    /// [`crate::PRIMAL_FEASIBILITY_TOL`], in the unit-row metric.
     ///
-    /// A dense system a caller already holds and the `ConstraintSet::Dense`
-    /// that wraps it must give bit-identical answers, or the barrier hook and
-    /// the QP that enforce the same constraint would disagree about which
-    /// steps are admissible.
+    /// With `slack = (a·β − b)/‖a‖` and `drift = a·δ/‖a‖`, a row with `slack + drift ≥ −tol` does
+    /// not limit the step. Any other row allows the fraction `max(slack, 0)/(−drift)`, which stops
+    /// at the constraint itself, not at the tolerance beyond it.
+    ///
+    /// # Errors
+    ///
+    /// When a precondition fails: see [`crate::ContractFeasibleStepError`].
     pub fn max_contract_feasible_step(
         &self,
         beta: ndarray::ArrayView1<'_, f64>,

@@ -1394,24 +1394,8 @@ fn bspline_null_ridge_request(
 /// A smooth term's penalty set in its collection's coefficient chart: the active
 /// blocks, and the dropped ones following `local_dropped`.
 ///
-/// A Matérn term's penalties are re-derived from `placed_metadata`, its metadata
-/// with the collection's chart composed in, instead of congruencing the
-/// term-local blocks. Those blocks are PSD reconstructions that drop
-/// eigen-directions below their spectral tolerance, and a collection chart far
-/// from orthogonal amplifies what they dropped. On the gam#2895 fixture a
-/// `Residualize` chart with max|T0| = 5.4e6 and ‖T0ᵀT0 − I‖_F = 8.4e13 turned a
-/// rel 9.0e-10 difference in the tension block into rel 0.56.
-/// The triplet applies the chart to the collocation operators before forming
-/// each Gram, and it is the builder the ψ-derivative reads, so the criterion and
-/// its gradient see the same blocks.
-///
-/// A non-periodic, non-spectral Duchon term's penalty set is re-derived the same
-/// way, through the builder its ψ-derivative reads, with the operator orders its spec
-/// requests. Congruencing its local
-/// blocks left the primary penalty's structural null space carrying 4.2e-10
-/// beside a top eigenvalue of 0.86 on gam#2959's single-block cache fixture,
-/// where the same block built in the composed chart has exact nulls (6e-19); the
-/// re-derived set agrees with that build to 4.2e-16 in every block.
+/// A block's factor goes through the chart, not its matrix. Where the chart is far from orthogonal,
+/// what rounding took from a matrix came back as an error of 0.56 (#2895).
 fn penalties_in_collection_chart(
     termspec: &SmoothTermSpec,
     active_penalties: Vec<ActivePenalty>,
@@ -1422,45 +1406,6 @@ fn penalties_in_collection_chart(
     let Some(transform) = transform else {
         return Ok((active_penalties, local_dropped));
     };
-    // Both sets below are what the term's own build filtered, so its dropped blocks are
-    // theirs and are not counted twice.
-    if matches!(placed_metadata, BasisMetadata::Matern { .. }) {
-        let filtered = matern_operator_penalty_triplet_from_metadata(placed_metadata)?;
-        return Ok((filtered.active, filtered.dropped));
-    }
-    if let (
-        BasisMetadata::Duchon {
-            centers,
-            length_scale,
-            periodic: None,
-            power,
-            nullspace_order,
-            identifiability_transform,
-            input_scale,
-            aniso_log_scales,
-            operator_collocation_points,
-            radial_reparam,
-            spectral_basis: None,
-        },
-        SmoothBasisSpec::Duchon { spec, .. },
-    ) = (placed_metadata, &termspec.basis)
-    {
-        let filtered = crate::basis::duchon_penalty_set_at_length_scale(
-            centers.view(),
-            identifiability_transform.as_ref(),
-            operator_collocation_points.as_ref().map(|points| points.view()),
-            &spec.operator_penalties,
-            *power,
-            *nullspace_order,
-            aniso_log_scales.as_deref(),
-            radial_reparam.as_ref(),
-            length_scale
-                .clone()
-                .map(|length| input_scale.to_standardized_units(length).standardized_value()),
-            &mut crate::basis::BasisWorkspace::default(),
-        )?;
-        return Ok((filtered.active, filtered.dropped));
-    }
     let gauge = gam_problem::Gauge::from_block_transforms(&[transform.clone()]);
     let candidates = penalty_candidates_under_collection_gauge(&active_penalties, &gauge)?;
     // The ridge of a one-dimensional smooth belongs to the chart it is placed in,

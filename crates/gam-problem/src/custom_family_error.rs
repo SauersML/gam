@@ -1,4 +1,5 @@
-//! Custom-family error type and its String conversions.
+//! Why a custom-family fit failed, what its inner solve last measured, and the conversions from
+//! text.
 
 use thiserror::Error;
 
@@ -13,10 +14,9 @@ pub enum JointNewtonTerminalReason {
         joint_trust_radius: f64,
         rejection_counts: [usize; 4],
     },
-    /// The residual was still contracting (`rate_per_cycle < 1` over the
-    /// window), but too slowly to reach tolerance with the cycles left, and the
-    /// accepted step descended no ray. A slow rate alone does not say that the
-    /// objective has no minimizer.
+    /// The residual still contracted over the window (`rate_per_cycle < 1`), but too slowly for
+    /// the cycles left, and the accepted step descended no ray. A slow rate alone does not say
+    /// that the objective has no minimizer.
     SlowGeometricRate {
         rate_per_cycle: f64,
         window_cycles: usize,
@@ -24,35 +24,29 @@ pub enum JointNewtonTerminalReason {
         residual: f64,
         residual_tol: f64,
     },
-    /// Over the projection window the residual did not contract
-    /// (`rate_per_cycle >= 1`, or no positive starting residual), and the
-    /// accepted step descended no ray a penalty strength could close. The
-    /// solve is not converging slowly. It is not converging (#2902).
+    /// The residual did not contract over the window (`rate_per_cycle >= 1`, or no positive
+    /// starting residual), and the accepted step descended no ray that a penalty strength could
+    /// close. The solve is not slow, it does not converge (#2902).
     ResidualNotContracting {
         rate_per_cycle: f64,
         window_cycles: usize,
         residual: f64,
         residual_tol: f64,
     },
-    /// The solve could not reach a mode with the cycles left, and its last
-    /// accepted step still descended a direction that a named block's penalty
-    /// opposes but does not close (gam#2695). The seed is under-penalized, not
-    /// failed, and the outer search raises that block's strengths.
+    /// The cycles ran out while the last accepted step descended a direction that a block's
+    /// penalty opposes but does not close (#2695). The seed is under-penalized, not failed: the
+    /// outer search raises that block's strengths.
     StalledOnDescendingRay {
         residual: f64,
         residual_tol: f64,
         cycles: usize,
         ray: RayRestoration,
     },
-    /// The solve could not reach a mode with the cycles left, and its last
-    /// accepted step `δ` still descended the penalized objective,
-    /// `∇(−ℓ)·δ + (S_λβ)·δ < 0`, and no block's penalty rose along it: every
-    /// penalized block's `(λ_b S_b β)·δ ≤ 0`. Raising any strength then adds
-    /// nothing that resists the step, so no ρ closes this ray; the objective
-    /// has no finite minimizer in reach at this ρ (gam#4592).
-    ///
-    /// Distinct from [`Self::StalledOnDescendingRay`], whose ray a named block's
-    /// penalty closes.
+    /// The cycles ran out while the last accepted step `δ` descended the penalized objective,
+    /// `∇(−ℓ)·δ + (S_λβ)·δ < 0`, and no block's penalty rose along it: `(λ_b S_b β)·δ ≤ 0` for
+    /// every penalized block. No strength resists the step, so no ρ closes this ray, unlike
+    /// [`Self::StalledOnDescendingRay`], and the objective has no finite minimizer in reach at
+    /// this ρ (#4592).
     StalledOnUnpenalizedRay {
         residual: f64,
         residual_tol: f64,
@@ -64,23 +58,19 @@ pub enum JointNewtonTerminalReason {
         /// `‖δ‖∞`.
         step_inf: f64,
     },
-    /// The residual does not contract, and the penalized Hessian has `nullity`
-    /// null directions on the face the iterate is pressed against, so the score
-    /// along them has no curvature to stop at.
+    /// The residual does not contract, and the penalized Hessian has `nullity` null directions on
+    /// the face the iterate is pressed against. The score has no curvature to stop at along them.
     NullPenalizedHessian {
         residual: f64,
         residual_tol: f64,
         nullity: usize,
     },
-    /// The joint Hessian source carried a non-finite entry at `cycle`, after
-    /// the solve had moved β (gam#1088), so the penalized Hessian and its
-    /// spectrum are degenerate and no certificate exists at this iterate.
+    /// The joint Hessian had a non-finite entry at `cycle`, after the solve had moved β, so no
+    /// certificate exists at this iterate (#1088).
     NonFiniteCurvature {
         cycle: usize,
     },
-    /// The inner state went non-finite (the gam#554 divergence guard). The
-    /// three values are carried as they stood, so the message names which of
-    /// them diverged.
+    /// The inner state became non-finite (#554). The three values say which of them did.
     NonFiniteInnerState {
         residual: f64,
         objective: f64,
@@ -88,40 +78,36 @@ pub enum JointNewtonTerminalReason {
     },
 }
 
-/// The block-level reading of a ray the joint Newton was descending when it
-/// stopped: along the last accepted step `δ`, the likelihood term slopes
-/// down by `likelihood_slope = ∇(−ℓ)·δ` over the whole step while block
-/// `block`'s penalty slopes up by only `penalty_slope = (λ_b S_b β)·δ > 0`.
-/// Scaling that block's strength by `r` changes only its own term, so the
-/// penalized objective is stationary along `δ` at
-/// `r = −(likelihood_slope + Σ_{c≠b} P_c) / penalty_slope > 1`, with `P_c` the
-/// other blocks' penalty slopes, and raising every log strength of that block
-/// by `log_strength_ratio = ln r` closes the ray at the iterate the solve
-/// stopped on (gam#4592: a coupled step's descent can sit in an unpenalized
-/// block while another block's penalty is the one that rises). The ratio is
-/// read off slopes the solve already had; nothing here is a step size.
+/// A ray that the joint Newton was descending when it stopped, read for one block.
+///
+/// Along the last accepted step `δ` the likelihood term slopes down by
+/// `likelihood_slope = ∇(−ℓ)·δ`, and block `b` opposes it by `penalty_slope = (λ_b S_b β)·δ > 0`.
+/// Scaling that block's strengths by `r` changes only its own term, so with the other blocks'
+/// penalty slopes `P_c` the penalized objective is stationary along `δ` at
+/// `r = −(likelihood_slope + Σ_{c≠b} P_c) / penalty_slope > 1`. Raising every log strength of the
+/// block by `log_strength_ratio = ln r` closes the ray at the iterate where the solve stopped.
+/// The slopes are those of the whole coupled step, because the descent can sit in an unpenalized
+/// block while another block's penalty is the one that rises (#4592).
 #[derive(Clone, Debug, PartialEq)]
 pub struct RayRestoration {
-    /// Index of the parameter block carrying the ray. For a penalty that spans the
-    /// blocks, the one it rises in most.
+    /// The parameter block that carries the ray. For a penalty that spans blocks, the one it rises
+    /// in most.
     pub block: usize,
-    /// The log strengths that rise, each once. The solve counts them block by block,
-    /// then the penalties across blocks. A search with tied or fixed strengths counts
-    /// its own coordinates, and there the list can be empty.
+    /// The log strengths to raise, each once. The solve counts them block by block and then the
+    /// penalties across blocks. A search with tied or fixed strengths counts its own coordinates,
+    /// and there the list can be empty.
     pub rho_indices: Vec<usize>,
-    /// `ln r`, the amount every one of `rho_indices` has to rise.
+    /// `ln r`, how much each of `rho_indices` has to rise.
     pub log_strength_ratio: f64,
-    /// `∇(−ℓ)·δ` along the accepted step (negative: the likelihood descends).
+    /// `∇(−ℓ)·δ`, negative.
     pub likelihood_slope: f64,
-    /// `(λ_b S_b β)·δ` along the accepted step (positive: the penalty resists).
+    /// `(λ_b S_b β)·δ`, positive.
     pub penalty_slope: f64,
     /// `‖δ_b‖∞`, the block's share of the accepted step.
     pub block_step_inf: f64,
-    /// The accepted step `δ = β_new − β_old` over the joint coefficients: the
-    /// direction the solve was still descending. It is in the inner solve's
-    /// reduced coordinates where the refusal is raised, and in raw joint order
-    /// once the refusal leaves the fit, which lifts it through the
-    /// identifiability gauge (#979).
+    /// The accepted step `δ = β_new − β_old` over the joint coefficients. Where the refusal is
+    /// raised it is in the inner solve's reduced coordinates; when the refusal leaves the fit,
+    /// the identifiability gauge lifts it to raw joint order (#979).
     pub direction: std::sync::Arc<[f64]>,
 }
 
@@ -143,15 +129,13 @@ impl std::fmt::Display for RayRestoration {
     }
 }
 
-/// How an inner joint Newton that stopped while descending a direction with no
-/// finite minimizer in reach reports that direction, read off its typed terminal
-/// reason (see [`CustomFamilyError::descending_ray_exit`]).
+/// What an inner joint Newton that stopped on a descending ray says about it; see
+/// [`CustomFamilyError::descending_ray_exit`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DescendingRayExit<'a> {
-    /// A block's penalty opposes the ray, and raising that block's log
-    /// strengths by [`RayRestoration::log_strength_ratio`] closes it.
+    /// Raising the block's log strengths by [`RayRestoration::log_strength_ratio`] closes it.
     Closable(&'a RayRestoration),
-    /// No block's penalty opposes the accepted step, so no `rho` closes the ray.
+    /// No block's penalty opposes the step, so no `rho` closes the ray.
     Unpenalized,
 }
 
@@ -253,67 +237,48 @@ impl std::fmt::Display for JointNewtonTerminalReason {
     }
 }
 
-/// The stationarity residual denominated the way its own gate denominates it.
+/// The stationarity residual on the scale of its own gate.
 ///
-/// The inner joint-Newton gate is `R ≤ inner_tol · (1 + scale)` with
-/// `scale = max(‖∇L‖∞, ‖Sβ‖∞, ‖∇Φ‖∞)`, so dividing through by `(1 + scale)`
-/// gives the single scalar the gate actually tests against one fixed number:
+/// The gate of the inner joint Newton is `R ≤ inner_tol · (1 + scale)` with
+/// `scale = max(‖∇L‖∞, ‖Sβ‖∞, ‖∇Φ‖∞)`, so
 ///
 /// ```text
 /// relative_stationarity(R, scale) = R / (1 + scale) ≤ inner_tol   ⟺   gate accepts
 /// ```
 ///
-/// Two properties make this — and not `R`, and not `R/residual_tol` — the
-/// column to rank a population of refusals on (gam#2713):
+/// Rank refusals by this value (#2713). `R` alone does not compare solves, because `scale` spans
+/// many orders of magnitude: `R = 5.3` is stationary to one part in a million at `scale = 5.3e6`
+/// and not at all at `scale = 1`. `R/residual_tol` does not either, because `inner_tol` has two
+/// values, the default `1e-6` and `1e-11` for solves whose derivatives are taken. The `1 +`
+/// matters as `scale → 0`: the test becomes the absolute `R ≤ inner_tol`, where `R/scale` would
+/// divide by zero.
 ///
-/// * It is comparable across solves. `R` alone is not: a single suite spans a
-///   `1.18e10` range of `scale`, so an absolute `R = 5.3` at `scale = 5.3e6` is
-///   stationary to one part in a million while `R = 5.3` at `scale = 1` is not
-///   stationary at all. `R/residual_tol` is not either: it divides by
-///   `inner_tol` as well, and `inner_tol` takes two different values in this
-///   code (the `1e-6` default and the `1e-11` derivative-lane floor), so rows
-///   from the two lanes are on axes that differ by five orders of magnitude.
-/// * It handles the scale-free end explicitly rather than by accident. The
-///   `1 +` is not cosmetic: at `scale → 0` there is no relative scale to speak
-///   of and the criterion must degrade to the ABSOLUTE `R ≤ inner_tol`, which
-///   is exactly what this expression does. A bare `R/scale` would instead
-///   divide by zero and rank a perfectly-converged small-scale solve at
-///   infinity. For `scale ≫ 1` the two agree to within `1/scale`.
-///
-/// Deliberately NOT applied to `best_stationarity_residual`: that value was
-/// computed at a different iterate, whose `scale` this state does not carry.
-/// Rescaling it by the terminal `scale` would produce a number that is neither
-/// the best relative stationarity nor anything else.
+/// Do not apply it to `best_stationarity_residual`, which comes from another iterate whose
+/// `scale` is not kept.
 #[must_use]
 pub fn relative_stationarity(stationarity_residual: f64, stationarity_scale: f64) -> f64 {
     stationarity_residual / (1.0 + stationarity_scale)
 }
 
-/// An inner loop's terminal decision variables — the quantities its
-/// convergence verdict is actually taken on.
+/// The quantities on which an inner loop's last convergence verdict was taken.
 ///
-/// The loop certifies with
-/// `max_accepted_step <= step_tol && objective_change <= objective_tol`, and then
-/// `joint_stationarity_ok || max_proposed_step <= step_tol`. Here
-/// `joint_stationarity_ok` is `true` only for a joint residual that was
-/// MEASURED and passed (a family without exact joint curvature measures none,
-/// so it is `false` there), and `max_proposed_step` is the block updates'
-/// step BEFORE trust-region truncation, which vanishes exactly at a fixed
-/// point of the block map. The truncated step is not reported: a collapsed
-/// trust radius drives it to zero at a non-stationary iterate. Reporting only
-/// the cycle count cannot say which of those four conjuncts failed, and they
-/// have different causes: steps still large means the solve needs more cycles,
-/// accepted steps tiny while the proposed step is large means the line search
-/// or trust region stalled short of a stationary point, and an
-/// `objective_change` above tolerance means the iterate is still moving.
-/// This is deliberately NOT a KKT residual:
-/// `BlockwiseInnerResult::kkt_residual` is `None` off a converged iterate on
-/// purpose, because no caller may trust an IFT correction there, so the honest
-/// diagnostic is the decision variables themselves rather than a residual
-/// recomputed at a non-KKT point.
+/// The blockwise loop certifies when
+/// `max_accepted_step <= step_tol && objective_change <= objective_tol` and also
+/// `joint_stationarity_ok || max_proposed_step <= step_tol`. `joint_stationarity_ok` is `true`
+/// only for a joint residual that was measured and passed; a family without exact joint curvature
+/// measures none. `max_proposed_step` is the step before the trust region truncates it, which
+/// vanishes exactly at a fixed point of the block map. A truncated step proves nothing: a
+/// collapsed trust radius makes it zero anywhere.
+///
+/// The conjunct that failed tells the cause. Large steps: more cycles are needed. Tiny accepted
+/// steps with a large proposed one: the line search or trust region stalled short of a stationary
+/// point. `objective_change` above its tolerance: the iterate still moves.
+///
+/// None of this is a KKT residual. `BlockwiseInnerResult::kkt_residual` is `None` off a converged
+/// iterate, because no caller may trust an implicit-function correction there.
 #[derive(Debug, Clone, PartialEq)]
 pub enum InnerConvergenceTerminalState {
-    /// The blockwise Gauss-Seidel route's terminal cycle.
+    /// The last cycle of the blockwise Gauss-Seidel route.
     Blockwise {
         cycle: usize,
         max_accepted_step: f64,
@@ -323,55 +288,23 @@ pub enum InnerConvergenceTerminalState {
         objective_tol: f64,
         joint_stationarity_ok: bool,
     },
-    /// The exact joint-Newton route's terminal cycle. This route DOES have a
-    /// genuine stationarity residual (the blockwise one does not, off a
-    /// converged iterate), and it has a third outcome the other lacks:
-    /// `resolvable_negative_curvature` marks a first-order stationary STRICT
-    /// SADDLE, where the score and the Newton proposal both vanish but the exact
-    /// penalized Hessian has resolvable negative curvature. That refuses
-    /// convergence deliberately, and it is nothing like exhausting a budget.
+    /// The last cycle of the exact joint-Newton route, which has a true stationarity residual.
+    /// `resolvable_negative_curvature` marks a strict saddle: the score and the Newton proposal
+    /// vanish, but the exact penalized Hessian has negative curvature beyond its resolution.
+    /// Convergence is then refused whatever the budget.
     JointNewton {
         cycle: usize,
         stationarity_residual: f64,
         residual_tol: f64,
-        /// The magnitude the stationarity residual is denominated against:
-        /// `max(‖∇L‖∞, ‖Sβ‖∞, ‖∇Φ‖∞)` at the terminal iterate, i.e. the `scale`
-        /// in `residual_tol = inner_tol · (1 + scale)`.
-        ///
-        /// Carried because WITHOUT it the message cannot be ranked (gam#2713).
-        /// The natural thing to do with a printed `residual (tol=…)` pair is to
-        /// form `R/T` and read it as "N× over tolerance"; that ratio is
-        /// `≈ (R/scale)/inner_tol`, so it mixes two different tolerances (the
-        /// `1e-6` default and the derivative lane's `1e-11`
-        /// `JOINT_LAML_DERIV_INNER_TOL_FLOOR`) and it is ANTI-correlated with
-        /// convergence across part of the range. Measured over 41 refusal pairs
-        /// from one survival sweep: a row printing `R/T = 238×` was stationary
-        /// to `R/scale = 2.4e-9` — converged to nine digits — while a row
-        /// printing `R/T = 1.4e3×` sat at `R/scale = 1.4e-3`, a million times
-        /// less converged. Ranking on `R/T` sends triage to the first row.
-        ///
-        /// The comparable column is [`relative_stationarity`], printed below,
-        /// which is the gate's own quantity: the gate accepts exactly when it
-        /// is `≤ inner_tol`, so it is `0` at the optimum, `~1` where the
-        /// residual has collapsed onto one of its own terms, and directly
-        /// comparable across both `inner_tol` regimes.
+        /// `max(‖∇L‖∞, ‖Sβ‖∞, ‖∇Φ‖∞)` at the terminal iterate, the `scale` in
+        /// `residual_tol = inner_tol · (1 + scale)`. [`relative_stationarity`] needs it.
         stationarity_scale: f64,
         step_inf: f64,
         step_tol: f64,
         resolvable_negative_curvature: bool,
-        /// The smallest stationarity residual this solve actually computed, and
-        /// how many cycles have passed since it last improved.
-        ///
-        /// The terminal residual alone cannot separate a solve that never got
-        /// close from one that reached a near-tolerance point and then walked
-        /// away from it, and those are different defects with different fixes.
-        /// Measured on the transformation-normal wine arm (#2600): the terminal
-        /// residual is `1.906e0` while the smallest this same solve computed is
-        /// `1.578e-3` — 1200x better, within 1.9x of `residual_tol`, and reached
-        /// 27 cycles earlier, after which every accepted step raised the
-        /// residual again. Read from the terminal value alone that solve looks
-        /// like it never approached stationarity; read with the best value it
-        /// is a solve that drifted off a point it had essentially reached.
+        /// The smallest stationarity residual of this solve, and the cycles since it was reached.
+        /// They tell a solve that never came close from one that came within reach of its tolerance
+        /// and then drifted away (#2600).
         best_stationarity_residual: f64,
         cycles_since_best_residual: usize,
         termination_reason: JointNewtonTerminalReason,
@@ -425,17 +358,9 @@ impl std::fmt::Display for InnerConvergenceTerminalState {
     }
 }
 
-/// Render the projected-KKT comparison in the inner-refusal message.
-///
-/// The pair used to be printed as `|r|_inf={:?} against tol={:?}`, which on the
-/// common path renders `|r|_inf=None against tol=None` — **two absences laid out
-/// as a comparison**. That reads as a measurement that was taken and came out
-/// unfavourable, and it is the opposite: nothing was measured. It cost real time
-/// on gam#2600, where the phrase sat in every refusal while the actual decision
-/// variables (which the `[{terminal}]` block does carry) said something quite
-/// different. A missing value has to say it is missing, and which side is
-/// missing, because "the solver emitted no KKT diagnostic on this path" and "the
-/// residual is 4e5x its tolerance" call for different next steps.
+/// The projected KKT residual against its tolerance, for a refusal's message. A missing value
+/// says that it is missing, and which one: "no diagnostic on this path" and "far above the
+/// tolerance" call for different next steps (#2600).
 fn render_projected_kkt_comparison(residual: Option<f64>, tol: Option<f64>) -> String {
     match (residual, tol) {
         (Some(residual), Some(tol)) => {
@@ -457,9 +382,8 @@ fn render_projected_kkt_comparison(residual: Option<f64>, tol: Option<f64>) -> S
 }
 
 impl JointNewtonTerminalReason {
-    /// A stable snake_case label for this verdict, for language boundaries that
-    /// need to branch on the reason without parsing its rendered text. The
-    /// match is exhaustive so a new reason must be named when it is added.
+    /// A stable snake_case name, for language bindings that branch on the reason. The match has no
+    /// wildcard arm, so a new reason has to be named.
     #[must_use]
     pub fn label(&self) -> &'static str {
         match self {
@@ -477,8 +401,7 @@ impl JointNewtonTerminalReason {
 }
 
 impl InnerConvergenceTerminalState {
-    /// The stable label of the verdict this terminal state records: the
-    /// joint-Newton termination reason, or the blockwise route's own exit.
+    /// The label of the verdict: the joint-Newton reason, or the blockwise route's own exit.
     #[must_use]
     pub fn reason_label(&self) -> &'static str {
         match self {
@@ -490,29 +413,27 @@ impl InnerConvergenceTerminalState {
     }
 }
 
-/// The facts a fit-ending non-convergence carries, read from its terminal
-/// refusal for language boundaries (gam#2943). Every field is typed data; the
-/// rendered message is built from the same facts.
+/// The facts of a fit that ended without convergence, for language bindings (#2943). The message
+/// is built from the same facts.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TerminalInnerModeEvidence<'a> {
-    /// Spec name of the block holding the largest unresolved KKT residual.
+    /// Name of the block with the largest unresolved KKT residual.
     pub carrying_block: Option<&'a str>,
     /// Cycles the terminal inner solve ran.
     pub cycles: usize,
-    /// The inner cycle budget it ran against, where the producer recorded one.
+    /// The cycle budget of that solve, if its producer recorded one.
     pub cycle_budget: Option<usize>,
     /// Sup-norm of the projected KKT residual at the terminal iterate.
     pub kkt_residual: Option<f64>,
-    /// The stationarity tolerance that residual was compared against.
+    /// The stationarity tolerance of that residual.
     pub kkt_tol: Option<f64>,
-    /// [`InnerConvergenceTerminalState::reason_label`] of the terminal verdict.
+    /// [`InnerConvergenceTerminalState::reason_label`] of the last verdict.
     pub terminal_reason: Option<&'static str>,
 }
 
-/// The message of [`CustomFamilyError::FitEndedWithoutCertifiedInnerMode`],
-/// built from the terminal refusal's facts. It never reuses that refusal's own
-/// text, which says the outer search may step away: untrue once the fit has
-/// ended (gam#2943).
+/// The message of [`CustomFamilyError::FitEndedWithoutCertifiedInnerMode`]. It does not reuse the
+/// refusal's own text, which says that the outer search may step away: that is untrue once the
+/// fit has ended (#2943).
 fn render_fit_ended_without_certified_inner_mode(refusal: &CustomFamilyError) -> String {
     let CustomFamilyError::InnerSolveNotConverged {
         cycles,
@@ -565,20 +486,10 @@ pub enum CustomFamilyError {
     ConstraintViolation { reason: String },
     #[error("{reason}")]
     UnsupportedConfiguration { reason: String },
-    /// The inner solve did not reach its KKT condition at THIS trial
-    /// point, so the analytic outer gradient/Hessian cannot be exposed
-    /// (they require `F_beta(beta, theta) = 0`).
+    /// The inner solve did not reach its KKT condition at this trial point. The analytic outer
+    /// gradient and Hessian need `F_beta(beta, theta) = 0`, so they cannot be given out.
     ///
-    /// This is a statement about one `theta`, not about the problem: the
-    /// outer search should treat the trial as infeasible, back off, and
-    /// continue. It previously travelled as
-    /// [`UnsupportedConfiguration`](Self::UnsupportedConfiguration) — a
-    /// variant that *means* the configuration is structurally
-    /// unsupported, i.e. fatal — with the real distinction encoded only
-    /// in the message text. Downstream then had to recover it by
-    /// substring-matching that text, and two call sites reached opposite
-    /// verdicts on the same error (#2553). Choosing the variant that says
-    /// what happened removes the need to guess.
+    /// It is a statement about one `theta`, and the outer search backs off and goes on (#2553).
     #[error(
         "custom-family inner solve did not converge after {cycles} cycle(s) [{}] \
          ({}); \
@@ -595,149 +506,91 @@ pub enum CustomFamilyError {
     )]
     InnerSolveNotConverged {
         cycles: usize,
-        /// The decision variables the inner loop's verdict was taken on. See
-        /// [`InnerConvergenceTerminalState`] — a cycle count alone cannot say
-        /// which conjunct of the convergence test failed.
+        /// What the inner loop's verdict was taken on.
         terminal: Option<InnerConvergenceTerminalState>,
-        /// Sup-norm of the projected KKT residual at the terminal inner iterate,
-        /// i.e. the quantity this refusal was decided against. A cycle count
-        /// alone cannot distinguish a solve that ran out of budget one order
-        /// from its tolerance — where the budget is the thing to look at — from
-        /// one sitting many orders away, which is a stalled or diverging solve
-        /// and a different defect entirely. `None` when the producing solver
-        /// path emits no typed KKT diagnostic (blockwise NR fallback,
-        /// eager-stop), which is itself worth seeing in the refusal.
+        /// Sup-norm of the projected KKT residual at the last inner iterate. Near its tolerance the
+        /// budget was too small; many orders above it the solve stalled or diverged. `None` when
+        /// the solver path measures none (blockwise fallback, early stop).
         kkt_residual: Option<f64>,
-        /// The stationarity tolerance `kkt_residual` was compared against.
+        /// The stationarity tolerance of `kkt_residual`.
         kkt_tol: Option<f64>,
         theta_dim: usize,
         rho_dim: usize,
         psi_dim: usize,
-        /// The inner cycle budget the solve ran against (`inner_max_cycles`),
-        /// recorded where the refusal is built, or `None` where the producer
-        /// had no budget in hand. A fit-ending boundary reads it here because
-        /// it has no uniform handle on the options (gam#2943).
+        /// The cycle budget of the inner solve (`inner_max_cycles`), or `None` where the producer
+        /// did not know it. The boundary that ends a fit reads it here, since it has no handle on
+        /// the options (#2943).
         cycle_budget: Option<usize>,
-        /// The spec name of the block holding the largest unresolved projected
-        /// KKT residual, where that residual is laid out in joint coefficient
-        /// order; `None` where no such layout exists (gam#2943).
+        /// Name of the block with the largest unresolved projected KKT residual; `None` where that
+        /// residual is not laid out in joint coefficient order (#2943).
         carrying_block: Option<String>,
     },
-    /// The fit ENDED without a certified inner mode, so no model was assembled.
+    /// The fit ended without a certified inner mode, so there is no model (#2943).
     ///
-    /// [`Self::InnerSolveNotConverged`] rejects one trial point that the outer
-    /// search may step away from; this variant says that nothing stepped away
-    /// and the fit is over. `refusal` is that terminal `InnerSolveNotConverged`
-    /// record, held whole, so there is one field list for cycles, budget,
-    /// carrying block and verdict. It is built only by
-    /// [`CustomFamilyError::fit_ended_without_certified_inner_mode`], at the
-    /// boundary that hands a fit to its caller, never inside a trial (gam#2943).
+    /// [`Self::InnerSolveNotConverged`] rejects one trial point that the outer search may step
+    /// away from. Here nothing stepped away. `refusal` is that last `InnerSolveNotConverged`,
+    /// whole. Only [`CustomFamilyError::fit_ended_without_certified_inner_mode`] builds it, at
+    /// the boundary that hands a fit to its caller.
     ///
-    /// It carries no Jeffreys arming evidence. It is minted above every arming
-    /// consumer, and it may wrap the search's whole-search inner-refusal record,
-    /// which arming never reads (#979, #2943).
+    /// It is no evidence for arming the Jeffreys prior: it is made above everything that arms
+    /// (#979).
     #[error("{}", render_fit_ended_without_certified_inner_mode(refusal))]
     FitEndedWithoutCertifiedInnerMode { refusal: Box<CustomFamilyError> },
     #[error("{reason}")]
     BasisDecompositionFailed { reason: String },
-    /// Pre-fit cross-block identifiability audit refused the fit. The
-    /// joint design across `ParameterBlockSpec`s carries a rank
-    /// deficiency: two or more blocks contribute the same direction,
-    /// or a structural >2-way alias was detected without per-pair
-    /// attribution. The full `IdentifiabilityAudit` is held so
-    /// consumers (logs, structured-error sinks, the seed driver's
-    /// classifier) can extract the alias pairs and the summary string
-    /// without reparsing.
+    /// The identifiability audit before the fit refused it: across the `ParameterBlockSpec`s two
+    /// or more blocks contribute the same direction, or more than two are aliased together with no
+    /// pair to blame. `audit` holds the alias pairs and the summary.
     #[error("identifiability audit refused the fit: {}", audit.summary)]
     IdentifiabilityFailure { audit: IdentifiabilityAudit },
-    /// A numerical verdict the inner solve reached AT ONE TRIAL POINT: no
-    /// Laplace mode here, this active face's curvature refuses certification
-    /// here, this quadratic subproblem is degenerate here.
+    /// A numerical verdict at one trial point: there is no Laplace mode here, or the curvature
+    /// on this active face is not certified, or this quadratic subproblem is degenerate.
     ///
-    /// Like [`Self::InnerSolveNotConverged`] this is a statement about one
-    /// `theta`, not about the problem — an indefinite coefficient point at one
-    /// rho is an ordinary Laplace mode at another — so the outer search should
-    /// reject the trial and step away, which is what the inner solver's own
-    /// logs say should happen. It is a separate variant because
-    /// `InnerSolveNotConverged` carries a fixed cycles/theta_dim/rho_dim/psi_dim
-    /// shape and a message specifically about refusing to expose profile
-    /// derivatives; reusing it for a curvature refusal would state something
-    /// untrue.
+    /// Like [`Self::InnerSolveNotConverged`] it concerns one `theta`, and the outer search steps
+    /// away: an indefinite point at one rho is an ordinary mode at another. That variant's fields
+    /// and message are about a KKT condition, which would be untrue here.
     #[error("inner solve refused this trial point: {reason}")]
     TrialPointRefused { reason: String },
-    /// The family proves that the fitted point is not the optimum of its
-    /// objective: the objective falls below it along a boundary the coefficient
-    /// space approaches without reaching (gam#3003). Another point may still be a
-    /// proper optimum below that boundary, so this is no verdict on the data
-    /// (gam#3209). Its own variant because a caller acting on the verdict reads
-    /// the type, not the text (gam#4577).
+    /// The family proves that the fitted point is not the optimum of its objective, which falls
+    /// below it along a boundary that the coefficients approach without reaching (#3003).
+    /// Another point may still be a proper optimum below that boundary, so this is no verdict on
+    /// the data (#3209, #4577).
     #[error("the fitted point is not the optimum: {reason}")]
     ModeNotIdentified { reason: String },
-    /// The outer smoothing search ended without a certified optimum after
-    /// every strategy fallback, so no fit was assembled.
+    /// The outer smoothing search ended without a certified optimum after every fallback, so no
+    /// fit was assembled.
     ///
-    /// `last_refusal` is the typed refusal of the search's last objective
-    /// evaluation, or `None` when that evaluation did not refuse. It used to
-    /// travel only inside [`Self::Optimization`]'s text, so a caller that acts
-    /// on WHY the fit refused could only substring-match the message. The
-    /// Jeffreys arming lifecycle is one: it arms on a descending ray, a null
-    /// penalized Hessian or a divergent inner state (#979). The rendered message
-    /// is the one that `Optimization` printed for this context.
+    /// `last_refusal` is the refusal of the search's last evaluation, or `None` if that one did
+    /// not refuse. `search_inner_refusal` is the most recent `InnerSolveNotConverged` of any
+    /// evaluation, which a later finite trial does not clear.
     ///
-    /// `search_inner_refusal` is the most recent uncertified inner solve
-    /// (`InnerSolveNotConverged`) that any evaluation of the search raised. A
-    /// later finite trial clears `last_refusal` but not this record, so the fit
-    /// boundary (`FitFailure::ending_the_fit`) can name the inner solve that
-    /// decided the fit (gam#2943). Nothing else reads it. Jeffreys arming reads
-    /// `last_refusal`, because the search stepped away from every earlier refusal.
+    /// The boundary that ends the fit (`FitFailure::ending_the_fit`) names the inner solve that
+    /// decided it from these (#2943). Jeffreys arming reads `last_refusal` first and the other
+    /// only when that one proves nothing; see [`Self::jeffreys_arming_evidence`].
     #[error("custom-family optimization error in fit_custom_family outer smoothing: {reason}")]
     OuterSmoothingFailed {
         reason: String,
         last_refusal: Option<Box<CustomFamilyError>>,
         search_inner_refusal: Option<Box<CustomFamilyError>>,
-        /// The outer search's own typed verdict, which `reason` renders. It is
-        /// what decides the failure's category: a search whose every seed was
-        /// refused and one that started and did not converge render into the
+        /// The outer search's own verdict, which `reason` renders. It decides the failure's
+        /// category: a search whose every seed was refused and one that did not converge have the
         /// same sentence here (#2937).
         outer_error: std::sync::Arc<crate::EstimationError>,
     },
 }
 
 impl CustomFamilyError {
-    /// A numerical refusal raised while evaluating at one trial point.
-    ///
-    /// The named constructor exists so a boundary that *knows* it is reporting
-    /// a rho-local failure can say so, rather than leaning on the blanket
-    /// `From<String>` below and hoping its default is right.
+    /// A numerical refusal at one trial point. Prefer it to the `From<String>` below, which only
+    /// assumes that this is what the text means.
     pub fn trial_point(reason: impl Into<String>) -> Self {
         Self::TrialPointRefused {
             reason: reason.into(),
         }
     }
 
-    /// Grade an already-typed error rho-local WITHOUT re-wrapping one that
-    /// already says so.
-    ///
-    /// A boundary whose whole contract is "evaluate at this rho" answers the
-    /// trial-point question for everything that crosses it (see the
-    /// [`From<String>`] rationale below and gam#2590). Doing that with
-    /// [`Self::trial_point`] on a value that is *already* a
-    /// [`Self::TrialPointRefused`] renders the inner error to text and prefixes
-    /// it a second time, which is how
-    ///
-    /// ```text
-    /// inner solve refused this trial point: inner solve refused this trial
-    ///   point: synthetic outer objective failure: block[0] evaluate()
-    /// ```
-    ///
-    /// reached a user (gam#2667). The doubled prefix was cosmetic; the loss it
-    /// made visible is not, because rendering to `String` discards the variant
-    /// and only [`From<String>`]'s default put a classification back.
-    ///
-    /// So: keep the error untouched when it already answers the question
-    /// (`is_trial_point_infeasible()`), and only render one that does not --
-    /// which is the single case where the classification is genuinely being
-    /// *changed* rather than restated.
+    /// The same error as a refusal of the trial point, for a boundary that evaluates at one rho
+    /// (#2590). An error that already says so stays untouched: rendering it again would lose its
+    /// variant and prefix its text twice (#2667).
     #[must_use]
     pub fn into_trial_point(self) -> Self {
         if self.is_trial_point_infeasible() {
@@ -749,16 +602,12 @@ impl CustomFamilyError {
         }
     }
 
-    /// The ray the inner joint Newton was still descending when it stopped, or
-    /// `None` for every other refusal.
+    /// The ray the inner joint Newton was still descending when it stopped, or `None` for every
+    /// other refusal. Either kind says that the objective has no finite minimizer in reach along
+    /// that direction at this `rho` (#979). The outer seed loop closes a
+    /// [`DescendingRayExit::Closable`] ray by raising the strengths it names.
     ///
-    /// The outer seed loop restores a [`DescendingRayExit::Closable`] ray by
-    /// raising the named strengths. Either kind says the objective the solve
-    /// minimized has no finite minimizer in reach along that direction at this
-    /// `rho` (#979).
-    ///
-    /// The match is exhaustive, so a new terminal reason must be classified when
-    /// it is added.
+    /// The match has no wildcard arm, so a new terminal reason has to be classified.
     #[must_use]
     pub fn descending_ray_exit(&self) -> Option<DescendingRayExit<'_>> {
         let Self::InnerSolveNotConverged {
@@ -791,32 +640,15 @@ impl CustomFamilyError {
 }
 
 impl From<String> for CustomFamilyError {
-    /// # Why this lands on `TrialPointRefused` and not `InvalidInput`
+    /// A text cannot say whether the failure concerns the trial point or the problem, so the
+    /// conversion has to assume one, and the two mistakes do not cost the same (#2590):
     ///
-    /// A `String` cannot carry the one bit the outer smoothing search needs —
-    /// is this failure a property of the trial point, or of the problem? — so
-    /// any conversion from it must answer by default. This one used to answer
-    /// `InvalidInput`, the variant [`Self::is_trial_point_infeasible`] returns
-    /// `false` for, and gam-custom-family's inner solver reports *every*
-    /// refusal as `Err(String)`. So "there is no Laplace mode at this rho", a
-    /// verdict about one rho, was graded fatal and killed the whole fit at the
-    /// first probe, at an optimizer whose seed loop has the correct branch one
-    /// line above the one it took (gam#2590).
+    /// * A structural failure taken for a local one comes back at every rho. The seed loop runs
+    ///   out and the fit fails with the same reason, after a bounded number of cheap failures.
+    /// * A local refusal taken for a structural one ends a fit that would have worked one rho
+    ///   away (#2553).
     ///
-    /// The default is not a coin flip, because the two mistakes are not
-    /// comparable:
-    ///
-    /// * A structural failure graded rho-local recurs at every probed rho. The
-    ///   seed loop exhausts, the run still fails, and it fails quoting this
-    ///   same reason — after a bounded number of cheap, identical inner
-    ///   failures.
-    /// * A rho-local refusal graded structural aborts a fit that was
-    ///   perfectly fittable one rho away. Measured twice: #2553, #2590.
-    ///
-    /// So where the type system forces a guess, the guess must be
-    /// "trial point". Where a caller knows better in either direction, it
-    /// should construct the variant it means — [`Self::trial_point`] or the
-    /// structural variant — instead of routing through here.
+    /// So it assumes a trial point. A caller that knows better builds the variant it means.
     fn from(value: String) -> Self {
         Self::TrialPointRefused { reason: value }
     }
@@ -1119,29 +951,16 @@ mod tests {
 }
 
 impl CustomFamilyError {
-    /// Whether a failure of this kind invalidates the whole outer run or
-    /// only the trial point it was produced at.
-    ///
-    /// The producer's judgement, made once against the variant. It
-    /// replaces a downstream substring match on the rendered message that
-    /// classified one variant two different ways depending on which call
-    /// site it crossed (#2553).
-    ///
-    /// The match is deliberately exhaustive with no wildcard arm: a new
-    /// variant must be classified when it is added, rather than
-    /// defaulting to whichever answer happens to be listed last.
+    /// Whether this failure concerns only the trial point it was raised at, or the whole outer
+    /// run. The variant decides, never the text (#2553), and the match has no wildcard arm, so
+    /// whoever adds a variant has to decide.
     #[must_use]
     pub fn is_trial_point_infeasible(&self) -> bool {
         match self {
-            // The inner solve missed its KKT condition at THIS theta. The
-            // outer search can step away; the problem is fine.
             Self::InnerSolveNotConverged { .. } => true,
-            // Likewise rho-local: a numerical refusal evaluated at one trial
-            // point, which becomes true or false by moving theta (gam#2590).
+            // The refusal becomes true or false by moving theta (#2590).
             Self::TrialPointRefused { .. } | Self::ModeNotIdentified { .. } => true,
-            // Everything else is a property of the configuration, the
-            // data, or the numerics, and does not become true or false by
-            // moving theta.
+            // Facts about the configuration, the data or the numerics at every theta.
             Self::InvalidInput { .. }
             | Self::Optimization { .. }
             | Self::DimensionMismatch { .. }
@@ -1150,36 +969,31 @@ impl CustomFamilyError {
             | Self::UnsupportedConfiguration { .. }
             | Self::BasisDecompositionFailed { .. }
             | Self::IdentifiabilityFailure { .. }
-            // The whole search refused; its last refusal is carried for the
-            // caller to read, not re-graded here.
+            // The whole search refused. Its last refusal is there to be read, not graded again.
             | Self::OuterSmoothingFailed { .. }
-            // Minted only where a fit ends, so no outer search remains that
-            // could step away (gam#2943).
+            // The fit is over: no search is left that could step away (#2943).
             | Self::FitEndedWithoutCertifiedInnerMode { .. } => false,
         }
     }
 
-    /// The fixed category of this failure (#2937). Exhaustive with no wildcard
-    /// arm, for the reason [`Self::is_trial_point_infeasible`] is.
+    /// The fixed category of this failure (#2937). No wildcard arm, as in
+    /// [`Self::is_trial_point_infeasible`].
     #[must_use]
     pub fn failure_category(&self) -> crate::FailureCategory {
         use crate::FailureCategory;
         match self {
-            // "custom-family optimization error in {context}": the outer or
-            // inner optimizer of a context ended without its certificate.
+            // An optimizer ended without its certificate.
             Self::Optimization { .. }
             | Self::InnerSolveNotConverged { .. }
-            // The fit ended holding an uncertified inner solve (gam#2943).
             | Self::FitEndedWithoutCertifiedInnerMode { .. }
-            // Reaching the boundary, a trial-point refusal means the search
-            // never found a point it could evaluate.
+            // At this boundary a refused trial point means that the search never found one
+            // it could evaluate.
             | Self::TrialPointRefused { .. }
             | Self::ModeNotIdentified { .. } => FailureCategory::Convergence,
             Self::OuterSmoothingFailed { outer_error, .. } => outer_error.failure_category(),
             Self::InvalidInput { .. }
             | Self::UnsupportedConfiguration { .. }
-            // Its producers refuse block specifications (duplicate names, bound
-            // layouts) before any solve.
+            // Refused block specifications: duplicate names, bound layouts.
             | Self::ConstraintViolation { .. }
             | Self::IdentifiabilityFailure { .. } => FailureCategory::Input,
             Self::DimensionMismatch { .. } => FailureCategory::Invariant,
@@ -1189,10 +1003,8 @@ impl CustomFamilyError {
         }
     }
 
-    /// Who has to act on this failure: the [`crate::ErrorCategory`] every
-    /// front end classifies it by. A configuration the family does not
-    /// implement is a defect of the request; everything else follows its
-    /// [`Self::failure_category`].
+    /// Who has to act on this failure, as every front end asks. A configuration that the family
+    /// does not implement is a defect of the request; the rest follows [`Self::failure_category`].
     #[must_use]
     pub fn error_category(&self) -> crate::ErrorCategory {
         match self {
@@ -1202,9 +1014,8 @@ impl CustomFamilyError {
         }
     }
 
-    /// The `Enum::Variant` name of this error, the one a front end prints
-    /// beside the message (#2937). A whole-search refusal is named by the
-    /// outer search's verdict it carries.
+    /// The `Enum::Variant` name that a front end prints beside the message (#2937). A refusal of
+    /// the whole search is named by the outer verdict it carries.
     #[must_use]
     pub fn variant_name(&self) -> &'static str {
         match self {
@@ -1226,17 +1037,11 @@ impl CustomFamilyError {
         }
     }
 
-    /// Mark the terminal refusal of a fit that ended without a certified inner
-    /// mode.
+    /// The error of a fit that ended on `refusal`: an [`Self::InnerSolveNotConverged`] is wrapped
+    /// whole as [`Self::FitEndedWithoutCertifiedInnerMode`], any other refusal stays as it is.
     ///
-    /// This is the only constructor of
-    /// [`Self::FitEndedWithoutCertifiedInnerMode`]. It wraps an
-    /// [`Self::InnerSolveNotConverged`] whole and returns any other refusal
-    /// unchanged, so the wrapped refusal always carries the cycles, budget,
-    /// carrying block and verdict. Call it only where a fit is handed to its
-    /// caller: inside a trial the same refusal must stay
-    /// `InnerSolveNotConverged`, which the outer search steps away from
-    /// (gam#2943).
+    /// Call it only where a fit is handed to its caller. Inside a trial the refusal must stay
+    /// `InnerSolveNotConverged`, which the outer search steps away from (#2943).
     #[must_use]
     pub fn fit_ended_without_certified_inner_mode(refusal: CustomFamilyError) -> CustomFamilyError {
         match refusal {
@@ -1249,8 +1054,7 @@ impl CustomFamilyError {
         }
     }
 
-    /// The typed facts of a fit that ended without a certified inner mode, read
-    /// from its terminal refusal, or `None` for every other error.
+    /// The facts of a fit that ended without a certified inner mode; `None` for every other error.
     #[must_use]
     pub fn terminal_inner_mode_evidence(&self) -> Option<TerminalInnerModeEvidence<'_>> {
         let Self::FitEndedWithoutCertifiedInnerMode { refusal } = self else {

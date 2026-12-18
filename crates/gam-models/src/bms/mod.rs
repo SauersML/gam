@@ -15,9 +15,7 @@ use crate::fit_orchestration::drivers::{
 };
 use crate::inference::predict_io::FittedLatentScoreMap;
 use crate::marginal_slope_shared::{
-    first_parameter_directional_order2_terms, first_parameter_order2_terms,
-    probit_frailty_scale,
-    psi_derivative_location, second_parameter_order2_terms,
+    LogFrailtyDerivative, probit_frailty_scale, psi_derivative_location,
 };
 use crate::model_types::UnifiedFitResult;
 use crate::parameter_block::ParameterBlockInput;
@@ -2320,13 +2318,12 @@ pub(crate) fn preconditioned_normal_pseudoinverse(
         }
     }
     // Symmetrized, then scaled by the commutative `scale[i]·scale[j]`: mirrored.
-    let mut pinv = gam_linalg::utils::rank_certified_psd_pseudoinverse(
+    let (_, mut pinv) = gam_linalg::utils::rank_certified_psd_pseudoinverse(
         &m_scaled,
         gam_linalg::roundoff::SymmetricAssembly::Mirrored,
         jacobi_scaled_normal_relative_cutoff(rows, p),
     )
-    .map_err(|e| format!("stacked first-stage sandwich pseudo-inverse failed: {e}"))?
-    .into_pseudoinverse();
+    .map_err(|e| format!("stacked first-stage sandwich pseudo-inverse failed: {e}"))?;
     for i in 0..p {
         for j in 0..p {
             pinv[[i, j]] *= scale[i] * scale[j];
@@ -2677,14 +2674,12 @@ pub(crate) fn robust_score_contributions_pvalue(
         / omega_max_diagonal
         + r as f64 * f64::EPSILON;
     // `fast_ata` accumulates one triangle and mirrors it.
-    let omega_geometry = gam_linalg::utils::rank_certified_psd_pseudoinverse(
+    let (rank, omega_pinv) = gam_linalg::utils::rank_certified_psd_pseudoinverse(
         &omega,
         gam_linalg::roundoff::SymmetricAssembly::Mirrored,
         relative_cutoff,
     )
     .map_err(|e| format!("conditional score test pseudo-inverse failed: {e}"))?;
-    let rank = omega_geometry.rank();
-    let omega_pinv = omega_geometry.into_pseudoinverse();
     if rank == 0 {
         return Ok(None);
     }

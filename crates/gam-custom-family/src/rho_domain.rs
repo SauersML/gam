@@ -3,7 +3,8 @@
 
 use super::*;
 
-pub use gam_solve::estimate::rho_domain::{penalty_range_gammas_from_gram, resolvability_interval};
+pub(crate) use gam_solve::estimate::rho_domain::penalty_range_gammas_from_gram;
+use gam_solve::estimate::rho_domain::resolvability_interval;
 
 /// The ρ at which one penalized term is switched off to the gradient's resolution —
 /// the upper edge of its resolvability interval — for a caller that seeds a

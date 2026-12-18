@@ -63,7 +63,7 @@
 //! summing the diagonal of `H⁻¹ M` is cheap, or when a backend has a
 //! structure-aware exact path (e.g. the Takahashi-selected inverse for sparse
 //! Cholesky), that path is taken: every concrete `HessianFactorization` impl
-//! overrides `trace_hinv_operator` and the cross-trace family natively.
+//! overrides `trace_hinv_operator` and the logdet cross traces natively.
 //!
 //! The operator-trace defaults of [`HessianFactorization`] densify the drift.
 //! Every backend that holds a factor overrides them with an exact projected

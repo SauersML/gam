@@ -303,11 +303,9 @@ pub(crate) fn build_duchon_collocation_operator_matriceswithworkspace(
         d0,
         d1,
         d2,
-        d3: None,
-        kernel_nullspace_transform: Some(z),
+        kernel_nullspace_transform: z,
         polynomial_block_cols: poly_cols,
         kernel_amplification,
-        decay: 0.0,
     })
 }
 

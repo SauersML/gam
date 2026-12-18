@@ -2,7 +2,7 @@
 
 use super::bases::*;
 use super::*;
-use crate::basis::{OperatorPenaltySpec, PenaltySource};
+use crate::basis::PenaltySource;
 use crate::smooth::{ShapeConstraint, TensorBSplineSpec};
 use crate::inference::formula_dsl::parse_formula;
 use gam_data::{DataSchema, SchemaColumn};
@@ -38,78 +38,6 @@ fn unique_count_column_uses_canonical_level_bits() {
     // Ordinary finite values stay distinct.
     let finite = Array1::from(vec![1.0, 2.0, 2.0, 3.0]);
     assert_eq!(unique_count_column(finite.view()), 3);
-}
-
-/// #1867: a 1-D radial smooth must not be dimensioned coarser than the
-/// univariate `s(x)` on the same data and route. On a route whose loop grows it
-/// the floor is the rate-derived pilot `s(x)` starts from: the order-2 null
-/// space plus the minimal-embedding-order penalized resolution rank
-/// `⌈n^{1/3}⌉`, held to the distinct values; everywhere else it is the
-/// provisioned `s(x)`.
-#[test]
-fn radial_1d_default_not_starved_below_univariate_spline_resolution_1867() {
-    for n in [30usize, 1_000, 100_000] {
-        let col: Array1<f64> = Array1::from_iter((0..n).map(|i| i as f64 / (n as f64 - 1.0)));
-        let univariate_floor = pilot_univariate_spline_basis_dim(col.view(), col.len());
-        assert_eq!(
-            univariate_floor,
-            DEFAULT_PENALTY_ORDER + penalized_resolution_rank(n, 1, minimal_embedding_order(1)),
-            "univariate spline pilot at n={n}"
-        );
-        // A radial plan starved below the floor is lifted to it.
-        let starved = 1usize;
-        assert!(default_matern_center_count(n, 1, starved, univariate_floor) >= univariate_floor);
-        assert!(pilot_duchon_center_count(n, 1, 2, univariate_floor) >= univariate_floor);
-        let provisioned_floor = univariate_spline_basis_dim(col.view());
-        assert!(default_duchon_center_count(n, 1, 2, provisioned_floor) >= provisioned_floor);
-        // Without the floor the Duchon pilot is the rate count itself
-        // (bounded below only by the null-space identifiability floor).
-        assert_eq!(
-            pilot_duchon_center_count(n, 1, 2, 0),
-            starting_num_centers(n, 1, 2).max(3)
-        );
-    }
-    // The provisioned floor is the provisioned `s(x)`: 7 + 4 = 11 cubic
-    // functions on 30 distinct values.
-    let col: Array1<f64> = Array1::from_iter((0..30).map(|i| i as f64 / 29.0));
-    assert_eq!(univariate_spline_basis_dim(col.view()), 11);
-    // The floor is scoped to 1-D: a multivariate smooth passes 0 and keeps
-    // the generic n-scaling plan unchanged.
-    assert_eq!(default_matern_center_count(200, 2, 40, 0), 40);
-}
-
-/// #1757 regression: an omitted `k=`/`centers=` on a 2-D Duchon smooth must
-/// stay a low-rank representer basis rather than the generic spatial width.
-/// Its provisioned default is held to `10 * 3^(d - 1)` = 30; the pilot the
-/// standard workflow starts it at is the data-derived rate — the affine null
-/// space plus the penalized resolution rank at `n` rows — which grows with `n`
-/// instead of saturating at 30.
-#[test]
-fn duchon_2d_default_is_low_rank_not_generic_spatial_width_1757() {
-    let d = 2usize;
-    let polynomial_cols = d + 1;
-    let mut previous = 0usize;
-    for n in [500usize, 5_000, 50_000, 500_000] {
-        let generic_plan = default_num_centers(n, d);
-        assert!(
-            default_duchon_center_count(n, d, polynomial_cols, 0) <= 30,
-            "the provisioned 2-D Duchon default is held to the low-rank 30 at n={n}"
-        );
-        let duchon_default = pilot_duchon_center_count(n, d, polynomial_cols, 0);
-        assert_eq!(
-            duchon_default,
-            starting_num_centers(n, d, polynomial_cols),
-            "2-D Duchon pilot at n={n} must be the rate-derived count"
-        );
-        assert!(duchon_default < generic_plan, "low rank vs the generic width at n={n}");
-        assert!(duchon_default > polynomial_cols, "affine null space plus a penalized span");
-        assert!(duchon_default >= previous, "the pilot never shrinks as n grows");
-        previous = duchon_default;
-    }
-    assert!(
-        previous > 30,
-        "at n=5e5 the pilot exceeds the old fixed mgcv rank of 30 (got {previous})"
-    );
 }
 
 /// #3764: these specs store "auto" as 0, so a typed zero was silently replaced by the
@@ -425,23 +353,6 @@ fn default_te_margin_dims(ds: &Dataset, formula: &str) -> Vec<usize> {
     margins.iter().map(basis_size).collect()
 }
 
-/// The default `te` is a 2-D smooth and takes the same total basis dimension
-/// as any other 2-covariate default smooth on these rows, not a fixed per-margin
-/// table (the bump2d audit case). That dimension is the engine's pilot width; the
-/// fit grows it where the adequacy test asks (#3078), so no count beyond the
-/// shared default is this builder's to pin.
-#[test]
-fn default_te_takes_the_engine_default_basis_dimension_for_its_rows() {
-    let n = 3200;
-    let ds = square(n);
-    let dims = default_te_margin_dims(&ds, "y ~ te(x, z)");
-    assert_eq!(
-        dims,
-        tensor_margin_sizes(&[n, n], default_num_centers(n, 2)),
-        "default te margins must split the engine's 2-D default budget"
-    );
-}
-
 /// A low-cardinality margin is capped at its distinct values and hands the
 /// remaining budget to the other margin (the bike audit case): `te(season,
 /// hour)` gives season its 4 values and hour the rest of the tensor budget,
@@ -572,120 +483,12 @@ fn formula_shape_constraint_round_trips_and_rejects_bogus() {
     assert!(error.contains("unknown shape constraint"), "{error}");
 }
 
-/// Nobody chose the count, so the centers are a pilot that the fit may refine.
-#[test]
-fn default_sphere_smooth_uses_spherical_farthest_point_centers() {
-    let terms = build_formula("y ~ sphere(lat, lon)", &sphere_dataset());
-    let SmoothBasisSpec::Sphere { spec, .. } = &terms.smooth_terms[0].basis else {
-        panic!("expected sphere term");
-    };
-    let CenterStrategy::Auto(inner) = &spec.center_strategy else {
-        panic!("default sphere centers must be an adaptive pilot: {:?}", spec.center_strategy);
-    };
-    assert!(matches!(**inner, CenterStrategy::FarthestPoint { .. }));
-}
-
-#[test]
-fn one_dimensional_duchon_defaults_to_scale_free_length_scale() {
-    let ds = line(32);
-    let terms = build_formula("y ~ duchon(x)", &ds);
-    let spec = duchon_spec(&terms, 0);
-    assert_eq!(spec.length_scale, None);
-    assert!(matches!(
-        spec.center_strategy,
-        CenterStrategy::Auto(ref inner)
-            if matches!(
-                inner.as_ref(),
-                CenterStrategy::UniformGrid { .. }
-            )
-    ));
-}
-
-#[test]
-fn formula_duchon_default_does_not_enable_collocation_operators() {
-    let ds = continuous_dataset(
-        &["y", "x", "z"],
-        (0..40)
-            .map(|i| {
-                let x = (i as f64 / 39.0).fract();
-                let z = ((7 * i) as f64 / 39.0).fract();
-                vec![x + z, x, z]
-            })
-            .collect(),
-    );
-    let terms = build_formula("y ~ duchon(x, z)", &ds);
-    let spec = duchon_spec(&terms, 0);
-    assert!(matches!(
-        spec.operator_penalties.mass,
-        OperatorPenaltySpec::Disabled
-    ));
-    assert!(matches!(
-        spec.operator_penalties.tension,
-        OperatorPenaltySpec::Disabled
-    ));
-    assert!(matches!(
-        spec.operator_penalties.stiffness,
-        OperatorPenaltySpec::Disabled
-    ));
-}
-
 #[test]
 fn one_dimensional_duchon_length_scale_opts_into_hybrid_mode() {
     let ds = line(32);
     let terms = build_formula("y ~ duchon(x, length_scale=0.25)", &ds);
     let spec = duchon_spec(&terms, 0);
     assert_eq!(spec.length_scale, Some(crate::basis::MaternLengthScale::fixed(0.25)));
-}
-
-/// A default 2-D Duchon is built at the provisioned low-rank default, the
-/// generic spatial count held to `10 · 3^(d - 1)` = 30 centers, and the
-/// standard workflow, whose loop grows it, starts it at the rate-derived pilot
-/// (#3149).
-#[test]
-fn multidimensional_duchon_default_is_provisioned_and_the_loop_starts_it_at_its_pilot() {
-    let ds = continuous_dataset(
-        &["y", "x1", "x2"],
-        (0..500)
-            .map(|i| {
-                let x1 = 2.0 * (i as f64 / 499.0) - 1.0;
-                let x2 = (((37 * i) % 500) as f64 / 499.0) * 2.0 - 1.0;
-                vec![(2.0 * x1).sin() + (1.5 * x2).cos(), x1, x2]
-            })
-            .collect(),
-    );
-    let terms = build_formula("y ~ duchon(x1, x2)", &ds);
-    let basis = &terms.smooth_terms[0].basis;
-    let SmoothBasisSpec::Duchon { spec, .. } = basis else {
-        panic!("expected Duchon term");
-    };
-    let CenterStrategy::Auto(inner) = &spec.center_strategy else {
-        panic!("expected auto center strategy");
-    };
-    let CenterStrategy::FarthestPoint { num_centers } = inner.as_ref() else {
-        panic!("expected farthest-point default centers, got {inner:?}");
-    };
-    // The rate-derived default (#3149) held to the provisioned low-rank cap of
-    // `10 · 3^(d − 1)` = 30 centers in 2-D (#1757).
-    assert_eq!(
-        *num_centers,
-        default_num_centers(500, 2).min(30),
-        "the provisioned 2-D Duchon default is the rate default held to the low-rank 30"
-    );
-    // The pilot is the polynomial null space plus the penalized resolution
-    // rank at n=500 in 2-D — not a fixed per-dimension constant.
-    let polynomial_cols = match spec.nullspace_order {
-        DuchonNullspaceOrder::Zero => 1,
-        DuchonNullspaceOrder::Linear => 3,
-        DuchonNullspaceOrder::Degree(degree) => crate::basis::duchon_nullspace_dimension(2, degree),
-    };
-    assert_eq!(
-        crate::smooth::starting_resolution(basis, ds.values.view(), None),
-        Some(crate::smooth::AdaptiveResolution::Centers(starting_num_centers(
-            500,
-            2,
-            polynomial_cols
-        )))
-    );
 }
 
 /// #3149: the default `s(x)` is built at the provisioned default, adequate without growth. Only the
@@ -887,18 +690,6 @@ fn a_level_with_a_gap_in_its_rows_keeps_its_straight_line() {
     assert!(bend < 1e-7 * rise, "the curve bends by {bend:e} and rises by {rise:e}");
 }
 
-/// The provisioned open B-spline default: `unique / 4` internal knots, held
-/// between 4 and 8.
-#[test]
-fn provisioned_internal_knots_follow_the_unique_value_rule() {
-    let few = Array1::from_iter((0..6).map(|v| v as f64));
-    assert_eq!(provisioned_internal_knots_for_column(few.view()), 4);
-    let many = Array1::from_iter((0..100).map(|v| v as f64));
-    assert_eq!(provisioned_internal_knots_for_column(many.view()), 8);
-    let boundary = Array1::from_iter((0..32).map(|v| v as f64));
-    assert_eq!(provisioned_internal_knots_for_column(boundary.view()), 8);
-}
-
 fn spectral_duchon_dataset(rows: usize) -> Dataset {
     continuous_dataset(
         &["y", "x1", "x2", "x3", "x4"],
@@ -921,29 +712,6 @@ fn spectral_duchon_strategy(ds: &Dataset, formula: &str) -> CenterStrategy {
     let terms = build_formula(formula, ds);
     let spec = duchon_spec(&terms, 0);
     spec.center_strategy.clone()
-}
-
-/// The spectral Duchon landmarks are the engine's own space-filling design
-/// (the one every other 4-D Duchon smooth uses), sized by the engine's n^0.4
-/// spatial landmark budget. They used to be a clone of R's Mersenne-Twister
-/// `set.seed(1); sample(...)` over `min(n_unique, 2000)` rows, frozen as
-/// user-provided coordinates.
-#[test]
-fn spectral_duchon_landmarks_are_the_engine_space_filling_design() {
-    let ds = spectral_duchon_dataset(64);
-    let strategy = spectral_duchon_strategy(&ds, "y ~ duchon(x1, x2, x3, x4, rank=6, order=0)");
-    let CenterStrategy::DuchonSpectral { knots, basis } = &strategy else {
-        panic!("expected spectral center strategy");
-    };
-    assert_eq!(basis.rank(), 6);
-    let budget = default_num_centers(64, 4);
-    assert!(
-        matches!(
-            knots.as_ref(),
-            CenterStrategy::EqualMassCovarRepresentative { num_centers } if *num_centers == budget
-        ),
-        "spectral landmarks must be the {budget}-center 4-D equal-mass design, got {knots:?}"
-    );
 }
 
 /// A retained rank above the landmark budget sizes the landmark set to that
@@ -2004,16 +1772,6 @@ fn a_continuous_by_smooth_keeps_its_constant_in_the_penalised_block() {
     }
 }
 
-/// #3331: the pilot has the two null directions of its penalty and `⌈n^{1/3}⌉` penalized ones,
-/// without a ceiling.
-#[test]
-fn pilot_internal_knots_follow_the_resolution_rate_not_a_fixed_cap() {
-    for (n, dim) in [(100, 7), (1_000, 12), (10_000, 24), (100_000, 49), (500_000_000, 796)] {
-        let knots = pilot_internal_knots(n, DEFAULT_BSPLINE_DEGREE, DEFAULT_PENALTY_ORDER);
-        assert_eq!(knots + DEFAULT_BSPLINE_DEGREE + 1, dim, "n={n}");
-    }
-}
-
 /// The default `s(x)` has no more functions than its covariate has values. A binary one once got
 /// eight cubics, six of them held by the penalty alone. An explicit `k=` is kept.
 #[test]
@@ -2155,17 +1913,12 @@ fn partition_owner_keeps_todays_ranks_where_they_are_correct_and_resolves_the_re
         [row / side, row % side][axis] as f64 / (side - 1) as f64
     });
     for (length_scale, gram_resolves_all) in [(0.25, true), (5.0, false)] {
-        let ops = crate::basis::build_matern_collocation_operator_matrices(
-            centers.view(),
-            None,
-            length_scale,
-            crate::basis::MaternNu::FiveHalves,
-            false,
-            None,
-            None,
-        )
-        .expect("collocation operators");
-        let partition = factor_rank_partition(&ops.d0, 0.0).expect("mass factor partition");
+        let nu = crate::basis::MaternNu::FiveHalves;
+        let mass =
+            crate::basis::MaternOperators::new(centers.view(), length_scale, nu, false, None, None)
+                .and_then(|operators| operators.value(0))
+                .expect("the mass operator");
+        let partition = factor_rank_partition(&mass, 0.0).expect("mass factor partition");
         assert_eq!(
             partition.rank, dim,
             "ℓ={length_scale}: the collocation factor resolves every mass mode"

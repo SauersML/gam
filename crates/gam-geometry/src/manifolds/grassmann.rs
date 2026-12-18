@@ -14,13 +14,8 @@ pub struct GrassmannManifold {
 }
 
 impl GrassmannManifold {
-    /// Construct the Grassmannian `Gr(k, n)`, the set of `k`-dimensional
-    /// subspaces of `ℝⁿ`. This object exists only for `1 ≤ k ≤ n`: with
-    /// `k > n` there is no `k`-dimensional subspace of `ℝⁿ`, the dimension
-    /// `k(n − k)` would be negative (and `n − k` underflows in `usize`), and
-    /// the QR orthonormalization cannot produce a rank-`k` basis. The domain is
-    /// rejected here, before any dimension, projection, exponential, or
-    /// curvature computation can run on a nonexistent manifold.
+    /// The Grassmannian `Gr(k, n)` of `k`-dimensional subspaces of `ℝⁿ`. It exists only for
+    /// `1 ≤ k ≤ n`; any other pair is refused here, or `n − k` would underflow.
     pub fn new(k: usize, n: usize) -> GeometryResult<Self> {
         if k == 0 || n == 0 || k > n {
             return Err(GeometryError::InvalidPoint(
@@ -30,19 +25,11 @@ impl GrassmannManifold {
         Ok(Self { k, n })
     }
 
-    /// For `k == 1` the Grassmannian `Gr(1, n)` is real projective space
-    /// `ℝP^{n-1}`, whose orientation double cover is the unit sphere
-    /// `S^{n-1}` (a single unit column is a point of the sphere, and the flat
-    /// ambient coordinates coincide). Within the injectivity radius `π/2` the
-    /// two share the same geodesics, exponential, logarithm, parallel
-    /// transport, and (constant `+1`) sectional curvature, so we reuse the
-    /// [`SphereManifold`] formulas — exactly as `St(n, 1)` does in
-    /// [`StiefelManifold`](crate::manifolds::stiefel::StiefelManifold). This is
-    /// essential at the principal-angle-`π/2` cut-locus boundary, where the
-    /// `(YᵀZ)⁻¹` form used by the general-`k` `log_map` is singular but the
-    /// sphere logarithm (denominator `1 + Y·Z`) is well defined, so e.g.
-    /// transporting `e₂` from `e₁` to `e₂` correctly yields `-e₁` instead of
-    /// failing.
+    /// `Gr(1, n)` is the real projective space `ℝP^{n-1}`, whose double cover is the unit sphere
+    /// `S^{n-1}` in the same flat coordinates. Within the injectivity radius `π/2` the two share
+    /// geodesics, exponential and logarithm, so the sphere's formulas serve for `k == 1`. At a
+    /// right angle the `(YᵀZ)⁻¹` of the general logarithm is singular; `log_map` treats that case
+    /// by itself.
     fn as_sphere(&self) -> Option<SphereManifold> {
         (self.k == 1).then(|| SphereManifold::new(self.n - 1))
     }
@@ -58,8 +45,6 @@ impl RiemannianManifold for GrassmannManifold {
     }
 
     fn tangent_basis(&self, point: ArrayView1<'_, f64>) -> GeometryResult<Array2<f64>> {
-        // Caller-side shape validation (see `projected_standard_basis_tangent`,
-        // which documents that each caller keeps its own input validation).
         from_flat(point, self.n, self.k)?;
         projected_standard_basis_tangent(self, point, self.n, self.k)
     }
@@ -72,21 +57,13 @@ impl RiemannianManifold for GrassmannManifold {
         if let Some(sphere) = self.as_sphere() {
             return sphere.exp_map(point, tangent_vec);
         }
-        // For the horizontal tangent Δ = (I−YYᵀ)Z and A = ΔᵀΔ, the
-        // usual compact-SVD geodesic
+        // For the horizontal tangent Δ = (I−YYᵀ)Z and A = ΔᵀΔ the compact-SVD geodesic
         //
-        //   Y V cos(Σ) Vᵀ + U sin(Σ) Vᵀ
+        //   Y V cos(Σ) Vᵀ + U sin(Σ) Vᵀ   is   Y cos(√A) + Δ sinc(√A).
         //
-        // is equivalently the gauge-free primary-matrix-function form
-        //
-        //   Y cos(√A) + Δ sinc(√A).
-        //
-        // This avoids differentiating singular vectors, remains analytic at
-        // repeated/zero principal angles, and costs only the same k×k Gram
-        // eigendecomposition as the prior SVD implementation. Since the two
-        // terms are exactly orthonormal in exact arithmetic, no QR gauge change
-        // is applied to the result; that would be a different map whose
-        // backward would also have to differentiate the QR convention.
+        // The second form has no singular vectors to differentiate and is analytic at repeated and
+        // zero principal angles. Its result is orthonormal in exact arithmetic. A QR of it would be
+        // a different map, whose backward would have to differentiate the QR convention too.
         use gam_linalg::faer_ndarray::{fast_ab, fast_atb};
         let y = from_flat(point, self.n, self.k)?;
         let raw = from_flat(tangent_vec, self.n, self.k)?;
@@ -103,24 +80,13 @@ impl RiemannianManifold for GrassmannManifold {
         p_to: ArrayView1<'_, f64>,
     ) -> GeometryResult<Array1<f64>> {
         if let Some(sphere) = self.as_sphere() {
-            // Gr(1,n) = ℝP^{n-1}: the line span(p_to) is represented equally by
-            // ±p_to, so before applying the sphere logarithm we pick the
-            // representative in p_from's hemisphere (p_from·q ≥ 0). Without this
-            // the sphere would report distance π−ε for two nearly-identical
-            // lines that are ε apart. At the projective cut locus p_from·p_to=0
-            // (principal angle π/2) the log is not unique, so we reject it —
-            // mirroring the (YᵀZ)⁻¹ singularity of the general-k branch below.
-            // At the projective cut locus p_from·p_to = 0 (principal angle
-            // pi/2) the minimal geodesic is non-unique, but the cut-locus
-            // distance is exactly pi/2 and at least one minimal geodesic always
-            // exists: it leaves p_from along the unit direction in span(p_to)
-            // orthogonal to p_from. Rather than abort — which strands an
-            // otherwise well-defined Frechet mean whenever two responses happen
-            // to be orthogonal lines — return that canonical length-pi/2
-            // tangent. It is a genuine Riemannian log (correct magnitude,
-            // tangent at p_from), so exp∘log round-trips and the Karcher descent
-            // converges; only the arbitrary choice among equivalent minimizers
-            // is fixed.
+            // ±p_to span the same line, so the sphere's logarithm takes the one in p_from's
+            // hemisphere; otherwise two lines ε apart would be π−ε apart. Orthogonal lines are the
+            // cut locus, at distance π/2 with more than one shortest geodesic. The one along the
+            // direction of p_to is the logarithm here, because a Fréchet mean exists also where two
+            // responses happen to be orthogonal lines.
+            check_len("Grassmann log_map base", p_from.len(), self.n)?;
+            check_len("Grassmann log_map target", p_to.len(), self.n)?;
             let c = dot(p_from, p_to);
             let n = p_from.len();
             let scale = (dot(p_from, p_from) * dot(p_to, p_to)).sqrt();
@@ -146,8 +112,7 @@ impl RiemannianManifold for GrassmannManifold {
         use gam_linalg::faer_ndarray::{fast_ab, fast_atb};
         let y = from_flat(p_from, self.n, self.k)?;
         let z = from_flat(p_to, self.n, self.k)?;
-        // YᵀZ (k×n · n×k), the normal Z − Y(YᵀZ) and M = normal·(YᵀZ)⁻¹ (n×k · k×k),
-        // and MᵀM (k×n · n×k): all carry n, GPU-dispatched via fast_atb/fast_ab.
+        // The normal Z − Y(YᵀZ), and M = normal·(YᵀZ)⁻¹.
         let yt_z = fast_atb(&y, &z);
         let inv = inverse(&yt_z)?;
         let normal = z - fast_ab(&y, &yt_z);
@@ -155,7 +120,7 @@ impl RiemannianManifold for GrassmannManifold {
         let gram = fast_atb(&m, &m);
         let (_, v) = symmetric_eigen(&gram)?;
         let mut sigma = Array1::<f64>::zeros(self.k);
-        // U = M·V scaled column-wise by 1/tan(σ_j) (M·V is n×k · k×k, carrying n).
+        // U = M·V, scaled column-wise by 1/tan(σ_j).
         let m_v = fast_ab(&m, &v);
         let mut u = Array2::<f64>::zeros((self.n, self.k));
         for j in 0..self.k {
@@ -178,7 +143,7 @@ impl RiemannianManifold for GrassmannManifold {
         for i in 0..self.k {
             diag[[i, i]] = sigma[i];
         }
-        // Δ = U·Σ·Vᵀ: n×k · k×k · k×k, GPU-dispatched.
+        // Δ = U·Σ·Vᵀ.
         Ok(flatten(&gam_linalg::faer_ndarray::fast_abt(
             &fast_ab(&u, &diag),
             &v,
@@ -190,8 +155,7 @@ impl RiemannianManifold for GrassmannManifold {
         Ok(identity(self.ambient_dim()))
     }
 
-    /// The canonical metric is the embedded Frobenius one, so `G·v = v`: `O(nk)`
-    /// where the dense tensor holds `(nk)²` doubles.
+    /// The metric is the embedded Frobenius one: `G·v = v`.
     fn metric_product(
         &self,
         point: ArrayView1<'_, f64>,
@@ -210,8 +174,7 @@ impl RiemannianManifold for GrassmannManifold {
         use gam_linalg::faer_ndarray::{fast_ab, fast_atb};
         let y = from_flat(point, self.n, self.k)?;
         let z = from_flat(vec, self.n, self.k)?;
-        // Z − Y(YᵀZ): YᵀZ (k×n · n×k) and Y·(YᵀZ) (n×k · k×k) both carry n,
-        // GPU-dispatched via fast_atb/fast_ab.
+        // Z − Y(YᵀZ).
         let projected = &z - &fast_ab(&y, &fast_atb(&y, &z));
         Ok(flatten(&projected))
     }
@@ -231,9 +194,7 @@ impl RiemannianManifold for GrassmannManifold {
         check_len("Grassmann exp_map_vjp grad", grad_output.len(), m)?;
         use gam_linalg::faer_ndarray::{fast_ab, fast_abt, fast_atb};
 
-        // Recompute the exact gauge-free forward factorization used by
-        // `exp_map`: Δ=(I−YYᵀ)Z, A=ΔᵀΔ,
-        // R=Y cos(√A)+Δ sinc(√A).
+        // The forward factors, as in `exp_map`.
         let y = from_flat(point, self.n, self.k)?;
         let z = from_flat(tangent_vec, self.n, self.k)?;
         let g = from_flat(grad_output, self.n, self.k)?;
@@ -246,11 +207,9 @@ impl RiemannianManifold for GrassmannManifold {
         let c_bar = fast_atb(&y, &g);
         let s_bar = fast_atb(&delta, &g);
 
-        // C=cos(√A), S=sinc(√A). Primary functions of symmetric A have
-        // self-adjoint Fréchet derivatives under the Frobenius pairing. Their
-        // divided differences below are analytic at repeated and zero angles,
-        // so the pullback is invariant to the arbitrary eigenbasis of a
-        // clustered eigenspace.
+        // C=cos(√A), S=sinc(√A). The Fréchet derivatives of functions of a symmetric A are
+        // self-adjoint. Their divided differences are analytic at repeated and zero angles, so the
+        // pullback does not depend on the eigenbasis of a clustered eigenspace.
         let a_bar =
             &spectral_pullback(&vecs, &evals, cos_sqrt_divided_difference, &sym(&c_bar))
                 + &spectral_pullback(
@@ -260,8 +219,7 @@ impl RiemannianManifold for GrassmannManifold {
                     &sym(&s_bar),
                 );
 
-        // A=ΔᵀΔ contributes 2Δ·sym(Ā); S is symmetric, so the
-        // direct Δ pullback is G·S.
+        // A=ΔᵀΔ contributes 2Δ·sym(Ā); the direct Δ pullback is G·S.
         let delta_bar = &fast_ab(&g, &sinc_sqrt) + &(2.0 * fast_ab(&delta, &sym(&a_bar)));
 
         // Adjoint of Δ = Z − Y(YᵀZ):
@@ -274,10 +232,8 @@ impl RiemannianManifold for GrassmannManifold {
     }
 }
 
-/// Spectral factors for the gauge-free Grassmann exponential
-/// `Y cos(√A) + Δ sinc(√A)`, `A=ΔᵀΔ`. Eigenvalues of a Gram
-/// matrix are non-negative analytically; tiny negative round-off is clamped to
-/// zero.
+/// Eigensystem of `A=ΔᵀΔ` with `cos(√A)` and `sinc(√A)`. Negative round-off in the eigenvalues of
+/// the Gram matrix is clamped to zero.
 fn grassmann_exp_factors(
     delta: &Array2<f64>,
 ) -> GeometryResult<(Array1<f64>, Array2<f64>, Array2<f64>, Array2<f64>)> {
@@ -294,25 +250,20 @@ fn sinc(x: f64) -> f64 {
     if x == 0.0 { 1.0 } else { x.sin() / x }
 }
 
-/// Divided difference of `c(λ)=cos(√λ)`. With `x=√a`, `y=√b`,
-/// the subtraction-free identity
-/// `c[a,b] = −½ sinc((x+y)/2) sinc((x−y)/2)` includes the repeated and
-/// zero-angle limits directly.
+/// Divided difference of `c(λ)=cos(√λ)`, free of subtraction and right at repeated and zero angles:
+/// `c[a,b] = −½ sinc((x+y)/2) sinc((x−y)/2)` with `x=√a`, `y=√b`.
 fn cos_sqrt_divided_difference(a: f64, b: f64) -> f64 {
     let (x, y) = (a.sqrt(), b.sqrt());
     -0.5 * sinc(0.5 * (x + y)) * sinc(0.5 * (x - y))
 }
 
-/// Divided difference of `s(λ)=sinc(√λ)`. Near zero, evaluate the
-/// entire power series
+/// Divided difference of `s(λ)=sinc(√λ)`. Near zero it is the power series
 ///
-/// `s[a,b] = Σ_{m≥1} (−1)^m h_{m−1}(a,b)/(2m+1)!`
+/// `s[a,b] = Σ_{m≥1} (−1)^m h_{m−1}(a,b)/(2m+1)!`,
 ///
-/// until adding the next term cannot change the f64 result. Away from zero the
-/// trigonometric identity in `(u,v)=((√a+√b)/2,(√a−√b)/2)` avoids
-/// subtracting values at clustered angles. Both forms contain the repeated
-/// eigenvalue derivative analytically; no eigen-gap cutoff or finite difference
-/// is used.
+/// summed until a term no longer changes the result. Away from zero a trigonometric identity in
+/// `(u,v)=((√a+√b)/2,(√a−√b)/2)` avoids subtracting values at clustered angles. Both contain the
+/// derivative at a repeated eigenvalue.
 fn sinc_sqrt_divided_difference(a: f64, b: f64) -> f64 {
     if a.max(b) <= 1.0 {
         let mut m = 1_usize;
@@ -335,9 +286,8 @@ fn sinc_sqrt_divided_difference(a: f64, b: f64) -> f64 {
         }
     }
 
-    // If one angle is at machine zero while the other is not small, the direct
-    // quotient is well conditioned (its denominator is the large eigenvalue)
-    // and avoids a 0/0-shaped u,v expression.
+    // With one angle at zero and the other not small, the plain quotient is well conditioned (its
+    // denominator is the large eigenvalue), while the u,v expression would be near 0/0.
     if a.min(b) <= f64::EPSILON * a.max(b) {
         return (sinc(a.sqrt()) - sinc(b.sqrt())) / (a - b);
     }
@@ -399,6 +349,27 @@ mod tests {
             for (got, want) in back.iter().zip(v.iter()) {
                 assert!((got - want).abs() < bound, "scale {scale:e}: {got} is not {want}");
             }
+        }
+    }
+
+    /// Orthogonal lines are the cut locus, at the distance `π/2`; the logarithm leads to the line.
+    #[test]
+    fn orthogonal_lines_have_a_logarithm_of_length_half_pi() {
+        let lines = GrassmannManifold::new(1, 3).expect("Gr(1,3)");
+        let (from, to) = (Array1::from(vec![1.0, 0.0, 0.0]), Array1::from(vec![0.0, 0.6, 0.8]));
+        let log = lines.log_map(from.view(), to.view()).expect("log");
+        assert!((log.dot(&log).sqrt() - std::f64::consts::FRAC_PI_2).abs() < 1e-14);
+        let back = lines.exp_map(from.view(), log.view()).expect("exp");
+        assert!((back.dot(&to).abs() - 1.0).abs() < 1e-14, "{back} is another line than {to}");
+    }
+
+    #[test]
+    fn a_line_in_another_space_is_refused() {
+        let lines = GrassmannManifold::new(1, 3).expect("Gr(1,3)");
+        let (three, two) = (Array1::from(vec![1.0, 0.0, 0.0]), Array1::from(vec![0.6, 0.8]));
+        for (from, to) in [(&three, &two), (&two, &three), (&two, &two)] {
+            let refused = lines.log_map(from.view(), to.view());
+            assert!(matches!(refused, Err(GeometryError::DimensionMismatch { .. })), "{refused:?}");
         }
     }
 

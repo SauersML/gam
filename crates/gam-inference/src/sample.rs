@@ -504,6 +504,20 @@ fn sample_survival_location_scale(
         return sample_approximation(model, cfg, CONTEXT);
     }
     saved_cone(model, &fit).map_err(|reason| format!("{CONTEXT}: {reason}"))?;
+    let posterior = survival_location_scale_posterior(model, data, col_map, training_headers)
+        .map_err(|reason| format!("{CONTEXT}: {reason}"))?;
+    let chain = || -> LogDensity<'_> {
+        Box::new(|beta, gradient| posterior.log_density(beta, gradient))
+    };
+    sample_saved_posterior(&fit, cfg, Some(&chain))
+}
+
+fn survival_location_scale_posterior(
+    model: &SavedModel,
+    data: ArrayView2<'_, f64>,
+    col_map: &HashMap<String, usize>,
+    training_headers: Option<&Vec<String>>,
+) -> Result<SurvivalLocationScalePosterior, String> {
     let [primary_offset, noise_offset] = saved_offsets(model, data, col_map)?;
     let rows = fitted_survival_rows(&SurvivalPredictRequest {
         model,
@@ -516,15 +530,10 @@ fn sample_survival_location_scale(
         with_uncertainty: false,
         estimand: SurvivalPredictEstimand::Plugin,
     })
-    .map_err(|error| format!("{CONTEXT}: {error}"))?;
+    .map_err(|error| error.to_string())?;
     let events = saved_event_codes(model, data, col_map, 1)?.mapv(f64::from);
     let weights = saved_prior_weights(model, data, col_map)?;
-    let posterior = SurvivalLocationScalePosterior::of_saved(model, rows, events, weights)
-        .map_err(|reason| format!("{CONTEXT}: {reason}"))?;
-    let chain = || -> LogDensity<'_> {
-        Box::new(|beta, gradient| posterior.log_density(beta, gradient))
-    };
-    sample_saved_posterior(&fit, cfg, Some(&chain))
+    SurvivalLocationScalePosterior::of_saved(model, rows, events, weights)
 }
 
 fn sample_standard(
@@ -1507,6 +1516,65 @@ mod tests {
         let payload =
             fit_formula_to_payload(formula.to_string(), &data, &config).expect("a fitted model");
         (SavedModel::from_payload(payload), data)
+    }
+
+    /// Thirty lives, some of them censored. The cone holds the time coefficients alone, so along
+    /// every other coefficient the slope of the log density averages to zero over its own draws.
+    #[test]
+    fn survival_location_scale_draws_are_from_the_likelihood_of_the_fit() {
+        use gam_models::fit_orchestration::{FitConfig, fit_formula_to_payload};
+
+        let mut rng = rand::rngs::StdRng::seed_from_u64(30);
+        let records = (0..30)
+            .map(|i| {
+                let x = f64::from(i) / 14.5 - 1.0;
+                let life = (0.5 * x + 0.6 * standard_normal(&mut rng)).exp();
+                let censoring = 1.0 + 0.1 * f64::from(i % 10);
+                [life.min(censoring), f64::from(u8::from(life <= censoring)), x]
+                    .map(|value| format!("{value:.17e}"))
+                    .to_vec()
+                    .into()
+            })
+            .collect();
+        let headers = ["time", "event", "x"].map(str::to_string).to_vec();
+        let data = gam_data::encode_recordswith_inferred_schema(headers, records).expect("encode");
+        let config = FitConfig {
+            survival_likelihood: Some("location-scale".to_string()),
+            survival_distribution: "gaussian".to_string(),
+            noise_formula: Some("1".to_string()),
+            ..FitConfig::default()
+        };
+        let formula = "Surv(time, event) ~ linear(x, double_penalty=false)".to_string();
+        let payload = fit_formula_to_payload(formula, &data, &config).expect("a fitted model");
+        let model = SavedModel::from_payload(payload);
+        let columns = data.column_map();
+        let posterior = survival_location_scale_posterior(
+            &model,
+            data.values.view(),
+            &columns,
+            model.training_headers.as_ref(),
+        )
+        .expect("the density");
+        let fit = fit_result_from_saved_model_for_prediction(&model).expect("saved fit");
+        let time_columns = fit.blocks[0].beta.len();
+        assert!(fit.beta.len() > time_columns + 1, "a location and a scale beside the time");
+
+        let draws = draws_of(&model, &data, 2000);
+        assert!(draws.sampler.acceptance_rate().is_some(), "the draws follow a density");
+        let mut slopes = Array2::<f64>::zeros(draws.samples.dim());
+        for (draw, mut slope) in draws.samples.rows().into_iter().zip(slopes.rows_mut()) {
+            let mut gradient = Array1::zeros(draw.len());
+            posterior
+                .log_density(&draw.to_owned(), &mut gradient)
+                .expect("a density at every draw");
+            slope.assign(&gradient);
+        }
+        for j in time_columns..fit.beta.len() {
+            let slope = slopes.column(j);
+            let mean = slope.mean().expect("draws");
+            let error = slope.std(1.0) / draws.ess.sqrt();
+            assert!(mean.abs() <= 5.0 * error, "coefficient {j}: mean slope {mean}, error {error}");
+        }
     }
 
     fn draws_of(

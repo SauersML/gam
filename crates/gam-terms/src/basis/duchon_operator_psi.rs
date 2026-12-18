@@ -732,3 +732,18 @@ pub(crate) fn operator_penalty_candidates_from_derivative_candidates(
         })
         .collect()
 }
+
+#[inline(always)]
+fn hessian_operator_entry(
+    q: f64,
+    t: f64,
+    h_b: f64,
+    h_c: f64,
+    w_b: f64,
+    w_c: f64,
+    axis_b: usize,
+    axis_c: usize,
+) -> f64 {
+    let diagonal = if axis_b == axis_c { w_b * q } else { 0.0 };
+    diagonal + (w_b * h_b) * (w_c * h_c) * t
+}

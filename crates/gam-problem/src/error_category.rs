@@ -1,37 +1,28 @@
-//! The one user-facing error taxonomy shared by every engine front end.
+//! The five kinds of failure a user can meet.
 //!
-//! Every error type that can reach a user (data ingestion, formula
-//! resolution, term construction, estimation, workflow orchestration)
-//! reports exactly one [`ErrorCategory`]. The Python bindings map the
-//! category 1:1 onto `gamfit.errors.FormulaError` / `DataError` /
-//! `ConvergenceError` / `NotFittedError` / `InternalError`, and the CLI maps
-//! it onto its process exit code, so the two front ends classify every
-//! failure identically without inspecting message text.
+//! Every error type that can reach a user reports exactly one [`ErrorCategory`]. The Python
+//! bindings map it to `gamfit.errors.FormulaError`, `DataError`, `ConvergenceError`,
+//! `NotFittedError` or `InternalError`, and the CLI to its exit code, so both agree without reading
+//! message text.
 
 use std::fmt;
 
 /// Who has to act on a failure, and how.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ErrorCategory {
-    /// The request itself is invalid: the formula, a term option, a family /
-    /// link / configuration choice, a path the call names, or a column the
-    /// formula names that the data does not have. Fixed by changing the call,
-    /// not the data.
+    /// The call is invalid: the formula, a term option, a family, link or configuration choice, a
+    /// path it names, or a column the data does not have. Fixed by changing the call.
     Formula,
-    /// The request is well formed but the supplied data cannot support it:
-    /// unparseable or non-finite values, schema mismatches between training
-    /// and prediction frames, degenerate columns, separation, or a design too
-    /// rank-deficient to identify. Fixed by changing the data.
+    /// The call is well formed but the data cannot support it: unparseable or non-finite values, a
+    /// schema that differs between training and prediction, degenerate columns, separation, or a
+    /// design too rank-deficient to identify. Fixed by changing the data.
     Data,
-    /// The inputs are valid but the numerical solver did not reach a usable
-    /// optimum (non-convergence, failed factorizations, integration or root
-    /// finding failures, exhausted startup seeds).
+    /// The inputs are valid but the solver did not reach a usable optimum: no convergence, a failed
+    /// factorization, integration or root search, no startup seed left.
     Convergence,
-    /// A fitted-state operation (predict, summary, ...) was requested from an
-    /// estimator that has not been fitted.
+    /// A fit was needed (predict, summary, …) and there is none.
     NotFitted,
-    /// An engine invariant was violated. Never the user's fault; always a bug
-    /// to report.
+    /// An engine invariant is violated: a bug to report, never the user's fault.
     Internal,
 }
 
@@ -56,12 +47,8 @@ impl ErrorCategory {
         }
     }
 
-    /// Process exit code the CLI reports for a failure of this category.
-    ///
-    /// `2` matches the usage-error code the argument parser already uses for
-    /// malformed invocations, so every "fix the request" failure shares one
-    /// code. `70` is `EX_SOFTWARE` from `sysexits.h` ("internal software
-    /// error"). The remaining categories take the next free small codes.
+    /// The CLI's exit code. `2` is what the argument parser uses for a malformed call, and `70` is
+    /// `EX_SOFTWARE` of `sysexits.h`.
     pub const fn exit_code(self) -> u8 {
         match self {
             Self::Formula => 2,

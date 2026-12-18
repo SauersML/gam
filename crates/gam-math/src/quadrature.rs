@@ -1,49 +1,42 @@
-//! Deterministic quadrature primitives shared across model and solver crates.
+//! Deterministic quadrature rules.
 //!
-//! Gaussian quadrature needs only the eigenvalues of a symmetric tridiagonal
-//! Jacobi matrix and the first component of each eigenvector.  Carrying a full
-//! dense eigenvector matrix makes an `n`-node rule consume `O(n²)` storage,
-//! while embedding that tridiagonal in a dense matrix adds an avoidable
-//! `O(n³)` eigendecomposition.  The implicit-shift QL routine here carries only
-//! the first row of the accumulated eigenvector matrix: `O(n²)` arithmetic and
-//! `O(n)` storage.
+//! A Gaussian rule needs only the eigenvalues of a symmetric tridiagonal Jacobi matrix and the
+//! first component of each eigenvector. The implicit-shift QL routine here carries only that
+//! first row: `O(n²)` arithmetic and `O(n)` storage, where a dense eigendecomposition takes
+//! `O(n³)` and `O(n²)`.
 
 use std::fmt;
 
 /// A failure to construct a deterministic quadrature rule.
 #[derive(Clone, Debug, PartialEq)]
 pub enum QuadratureError {
-    /// A symmetric tridiagonal has `n` diagonal and exactly `n - 1`
-    /// off-diagonal entries.
+    /// The entry counts are not `n` diagonal and `n - 1` off-diagonal.
     InvalidTridiagonalShape {
         diagonal: usize,
         off_diagonal: usize,
     },
-    /// Eigenvalue iteration requires finite matrix entries.
+    /// A matrix entry was not finite.
     NonFiniteEntry {
         diagonal: bool,
         index: usize,
         value: f64,
     },
-    /// A probe carried through the eigenvector rotations has one entry per
-    /// row of the tridiagonal.
+    /// The probe does not have one entry per row of the tridiagonal.
     InvalidProbeLength { dimension: usize, probe: usize },
-    /// The carried probe must be finite.
+    /// A probe entry was not finite.
     NonFiniteProbeEntry { index: usize, value: f64 },
-    /// An eigenvalue or rotated probe component left the finite `f64` range
-    /// when restored to the caller's units.
+    /// An eigenvalue or rotated probe component left the finite `f64` range in the caller's units.
     SpectrumNotRepresentable,
-    /// The implicit-shift QL iteration exhausted its dimension-derived sweep
-    /// budget before deflating this eigenvalue.
+    /// The QL iteration ran out of its sweeps before deflating this eigenvalue.
     EigenIterationDidNotConverge {
         eigenvalue: usize,
         iterations: usize,
     },
-    /// A Gauss-Hermite rule must contain at least one node.
+    /// A Gauss-Hermite rule of zero nodes was asked for.
     EmptyGaussHermiteRule,
     /// Golub-Welsch produced weights that cannot represent the Hermite mass.
     InvalidGaussHermiteMass { mass: f64 },
-    /// A Gauss-Kronrod pair must extend a Gauss rule of at least one node.
+    /// A Gauss-Kronrod pair over a Gauss rule of zero nodes was asked for.
     EmptyGaussKronrodRule,
     /// Laurie's recurrence produced a Jacobi matrix whose Kronrod extension is
     /// not a real positive rule interleaving the Gauss nodes on `(-1, 1)`.
@@ -119,22 +112,18 @@ impl From<QuadratureError> for String {
     }
 }
 
-/// Sweeps the implicit-shift QL iteration may spend on an `n × n` symmetric
-/// tridiagonal, per unit of dimension, before it reports non-convergence
-/// rather than returning an unconverged diagonal.
+/// Sweeps the implicit-shift QL iteration may spend on an `n × n` symmetric tridiagonal, per unit
+/// of dimension, before it reports non-convergence.
 ///
-/// LAPACK `dsteqr` bounds its whole decomposition by the same `30·n` sweeps
-/// (`MAXIT = 30`, `NMAXIT = N·MAXIT`). The Wilkinson-shifted iteration
-/// converges cubically and spends two or three sweeps per eigenvalue, so
-/// exhausting this budget is a failure to report, never a tolerance to widen.
+/// LAPACK `dsteqr` bounds its decomposition by the same `30·n` sweeps (`MAXIT = 30`,
+/// `NMAXIT = N·MAXIT`). The Wilkinson-shifted iteration converges cubically and spends two or
+/// three sweeps per eigenvalue, so exhausting this budget is a failure, never a tolerance to
+/// widen.
 const QL_SWEEPS_PER_DIMENSION: usize = 30;
 
-/// Eigenvalues and first eigenvector components of a symmetric tridiagonal.
-///
-/// For `T = Q diag(lambda) Q'`, the returned vectors contain `lambda_i` and
-/// `Q[0, i]` in matching (not necessarily sorted) order.  This is precisely the
-/// spectral information used by Golub-Welsch and Lanczos quadrature: it is
-/// [`symmetric_tridiagonal_eigen_with_probe`] with the probe `e₁`.
+/// Eigenvalues and first eigenvector components of a symmetric tridiagonal
+/// `T = Q diag(lambda) Q'`: `lambda_i` and `Q[0, i]` in matching, not necessarily sorted, order.
+/// It is [`symmetric_tridiagonal_eigen_with_probe`] with the probe `e₁`.
 pub fn symmetric_tridiagonal_eigen_first_components(
     diagonal: &[f64],
     off_diagonal: &[f64],
@@ -148,27 +137,23 @@ pub fn symmetric_tridiagonal_eigen_first_components(
     Ok((eigenvalues, first_components))
 }
 
-/// Eigenvalues of a symmetric tridiagonal `T = W diag(lambda) Wᵀ` together
-/// with `Wᵀ probe`, by implicit-shift QL with Wilkinson shifts.
+/// Eigenvalues of a symmetric tridiagonal `T = W diag(lambda) Wᵀ` together with `Wᵀ probe`, by
+/// implicit-shift QL with Wilkinson shifts.
 ///
-/// Every Givens rotation is applied to the single vector `probe` instead of an
-/// `n × n` accumulator: `O(n²)` arithmetic and `O(n)` storage.  With
-/// `probe = e₁` this is Golub-Welsch (the first row of `W`); with a general
-/// vector it is that vector's coordinates in the eigenbasis, which is what
-/// `gam_linalg::packed_symmetric_spectrum` needs after its Householder
-/// reduction.
+/// Every Givens rotation is applied to the vector `probe` instead of an `n × n` accumulator. With
+/// `probe = e₁` this is Golub-Welsch (the first row of `W`); a general vector gives its
+/// coordinates in the eigenbasis, which `gam_linalg::packed_symmetric_spectrum` needs after its
+/// Householder reduction.
 ///
-/// On return `probe[i]` is the coordinate of the entry vector along the unit
-/// eigenvector belonging to the returned `lambda[i]`; the eigenvalues are in
-/// the (unsorted) order the iteration deflates them into.  Eigenvector sign is
-/// not determined, so only sign-independent functionals of `probe` (squares,
-/// sums of them) are reproducible.
+/// On return `probe[i]` is the coordinate of the entry vector along the unit eigenvector of the
+/// returned `lambda[i]`, in the (unsorted) order of deflation. An eigenvector's sign is not
+/// determined, so only sign-independent functionals of `probe` are reproducible.
 ///
 /// # Errors
 ///
-/// A shape mismatch between `diagonal`, `off_diagonal` and `probe`; a
-/// non-finite entry; an eigenvalue or rotated probe component outside the
-/// finite `f64` range; non-convergence within `30·n` sweeps.
+/// A shape mismatch between `diagonal`, `off_diagonal` and `probe`; a non-finite entry; an
+/// eigenvalue or rotated probe component outside the finite `f64` range; non-convergence within
+/// `30·n` sweeps.
 pub fn symmetric_tridiagonal_eigen_with_probe(
     diagonal: &[f64],
     off_diagonal: &[f64],
@@ -221,11 +206,9 @@ pub fn symmetric_tridiagonal_eigen_with_probe(
         return Ok(Vec::new());
     }
 
-    // Positive rescaling preserves the eigenvectors. Iterating at unit entry
-    // scale keeps the sums of adjacent diagonal magnitudes, the norm below and
-    // the shift arithmetic inside the exponent range whatever `T`'s magnitude
-    // is, so diag=(1e308,1e308) cannot deflate merely because two magnitudes
-    // sum to infinity.
+    // Positive rescaling preserves the eigenvectors. At unit entry scale the sums of adjacent
+    // diagonal magnitudes, the norm below and the shift arithmetic stay inside the exponent range:
+    // diag=(1e308,1e308) must not deflate because two magnitudes sum to infinity.
     let entry_scale = diagonal
         .iter()
         .chain(off_diagonal.iter())
@@ -238,9 +221,8 @@ pub fn symmetric_tridiagonal_eigen_with_probe(
         .iter()
         .map(|value| value / entry_scale)
         .collect::<Vec<_>>();
-    // The implicit QL recurrence reads one sentinel beyond the physical
-    // off-diagonal.  Keeping that zero explicitly removes boundary branches
-    // from the rotations.
+    // The recurrence reads one zero beyond the physical off-diagonal, so the rotations need no
+    // boundary branch.
     let mut off = vec![0.0; dimension];
     for (slot, value) in off.iter_mut().zip(off_diagonal) {
         *slot = value / entry_scale;
@@ -248,25 +230,20 @@ pub fn symmetric_tridiagonal_eigen_with_probe(
 
     // Absolute deflation floor: `eps · ‖T‖_∞`.
     //
-    // THE RELATIVE TEST ALONE DOES NOT TERMINATE, and the failure is not
-    // exotic — it is what a rank-deficient Gram produces every time. On
-    // `F Fᵀ` with `F` of `296 × 148` standard normals, `‖T‖ ≈ 9·10²` while the
-    // 148 null directions arrive as `d ≈ 10⁻¹³`, `e ≈ 10⁻¹³`. The classical
-    // criterion asks `|e_i| ⩽ ε(|d_i| + |d_{i+1}|) ≈ 4·10⁻²⁹` there, which the
-    // plane rotations cannot reach: every sweep re-injects rounding of order
-    // `ε‖T‖ ≈ 2·10⁻¹³`. The sweep count then runs out on an eigenvalue that was
-    // already correct to every digit the arithmetic holds.
+    // The relative test alone does not terminate on a rank-deficient Gram. For `F Fᵀ` with `F` of
+    // `296 × 148` standard normals, `‖T‖ ≈ 9·10²` and the 148 null directions arrive as
+    // `d ≈ 10⁻¹³`, `e ≈ 10⁻¹³`. The classical criterion asks
+    // `|e_i| ⩽ ε(|d_i| + |d_{i+1}|) ≈ 4·10⁻²⁹` there, while every sweep re-injects rounding of
+    // order `ε‖T‖ ≈ 2·10⁻¹³`.
     //
-    // Deflating at `ε‖T‖` perturbs `T` by exactly the amount its own
-    // factorization already carries, so the eigenvalues move by no more than
-    // the accuracy any backward-stable dense method delivers. What it forfeits
-    // is RELATIVE accuracy on eigenvalues below that floor, which this routine
-    // never promised: a Gauss rule's nodes are absolute quantities, and the
-    // certified packed-spectrum consumer discards every mode inside its own
-    // `ε·rank·θ_max` floor, a floor `rank` times WIDER than this one.
+    // Deflating at `ε‖T‖` perturbs `T` by the amount its own factorization already carries, so the
+    // eigenvalues keep the accuracy of a backward-stable dense method. It forfeits RELATIVE
+    // accuracy on eigenvalues below that floor. A Gauss rule's nodes are absolute quantities, and
+    // the certified packed-spectrum consumer discards every mode inside its own `ε·rank·θ_max`
+    // floor, `rank` times wider than this one.
     //
-    // The classical relative test is kept beside it: where two adjacent
-    // diagonal magnitudes sum past `‖T‖_∞` it is the looser of the two.
+    // The relative test stays beside it: where two adjacent diagonal magnitudes sum past `‖T‖_∞`
+    // it is the looser of the two.
     let mut norm = 0.0_f64;
     for index in 0..dimension {
         let previous = if index > 0 { off[index - 1].abs() } else { 0.0 };
@@ -315,8 +292,8 @@ pub fn symmetric_tridiagonal_eigen_with_probe(
                 radius = rotated_off.hypot(shift_coordinate);
                 off[index + 1] = radius;
                 if radius == 0.0 {
-                    // An exactly-zero rotation radius splits the block here;
-                    // recover the shift and restart the sweep.
+                    // An exactly-zero rotation radius splits the block here: restore the diagonal
+                    // and restart the sweep.
                     eigenvalues[index + 1] -= diagonal_correction;
                     off[split] = 0.0;
                     deflated_inside_sweep = true;
@@ -331,8 +308,7 @@ pub fn symmetric_tridiagonal_eigen_with_probe(
                 eigenvalues[index + 1] = shift_coordinate + diagonal_correction;
                 shift_coordinate = cosine * radius - preserved_off;
 
-                // Carry the probe through the same rotation instead of an
-                // n x n eigenvector accumulator.
+                // Carry the probe through the same rotation.
                 rotated_off = probe[index + 1];
                 probe[index + 1] = sine * probe[index] + cosine * rotated_off;
                 probe[index] = cosine * probe[index] - sine * rotated_off;
@@ -398,9 +374,9 @@ pub fn gauss_hermite_rule(node_count: usize) -> Result<GaussHermiteRule, Quadrat
     })
 }
 
-/// Gauss-Hermite rule for the standard normal weight, as `(node, weight)` pairs. The nodes
-/// are `√2·x_i` and the weights `w_i/√π` of the physicists' rule, so the weights sum to one
-/// and the rule integrates polynomials of degree `2n−1` exactly against `N(0,1)`.
+/// Gauss-Hermite rule for the standard normal weight, as `(node, weight)` pairs: nodes `√2·x_i` and
+/// weights `w_i/√π` of the physicists' rule. The weights sum to one, and the rule integrates
+/// polynomials of degree `2n−1` exactly against `N(0,1)`.
 pub fn standard_normal_gauss_hermite_rule(
     node_count: usize,
 ) -> Result<Vec<(f64, f64)>, QuadratureError> {
@@ -414,27 +390,21 @@ pub fn standard_normal_gauss_hermite_rule(
         .collect())
 }
 
-/// Whether [`standard_normal_gauss_hermite_rule`] of `order` builds with every weight
-/// positive (#784). A block quadrature refuses an order this rejects, so an order search
-/// that raises one order at a time asks this of the next order before it raises.
-///
-/// One rule build, the same one the block quadrature performs at that order, so asking it
-/// costs no more than the step it guards.
+/// Whether [`standard_normal_gauss_hermite_rule`] of `order` builds with every weight positive
+/// (#784). A block quadrature refuses an order this rejects, so a search that raises one order at a
+/// time asks it of the next order first. It costs one rule build.
 pub fn standard_normal_gauss_hermite_order_is_representable(order: usize) -> bool {
     standard_normal_gauss_hermite_rule(order)
         .is_ok_and(|rule| rule.iter().all(|&(_, weight)| weight > 0.0))
 }
 
-/// The largest order whose [`standard_normal_gauss_hermite_rule`] builds with every weight
-/// positive, where every lower order does too (#784): the order at which a search that
-/// raises one order at a time and asks
-/// [`standard_normal_gauss_hermite_order_is_representable`] of the next order stops.
+/// The largest order up to which every [`standard_normal_gauss_hermite_rule`] builds with every
+/// weight positive (#784): where a search that raises one order at a time stops.
 ///
-/// Measured by scanning every order from one, so no order ceiling is chosen. The scan ends
-/// because the extreme weight of an `n`-node rule decays like `e^{−2n}` and underflows at a
-/// few hundred nodes. The scan builds every rule up to that order, which costs most of a
-/// second, so no fit calls it: it is the reference an order search's stop is checked
-/// against.
+/// Found by scanning every order from one. The scan ends because the extreme weight of an `n`-node
+/// rule decays like `e^{−2n}` and underflows at a few hundred nodes. It builds every rule on the
+/// way, which costs most of a second, so no fit calls it: it is the reference an order search's
+/// stop is checked against.
 pub fn max_representable_standard_normal_gauss_hermite_order() -> usize {
     static MAX_REPRESENTABLE_ORDER: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *MAX_REPRESENTABLE_ORDER.get_or_init(|| {
@@ -451,11 +421,10 @@ pub fn max_representable_standard_normal_gauss_hermite_order() -> usize {
 
 /// A Gauss-Legendre rule and its Kronrod extension on `[-1, 1]` sharing nodes (#784).
 ///
-/// `nodes` holds the `2n+1` Kronrod nodes ascending. `kronrod_weights` integrates
-/// polynomials through degree `3n+1` exactly; `gauss_weights` is aligned with `nodes`, zero
-/// at the `n+1` Kronrod-only nodes and the `n`-node Gauss-Legendre weight at the rest, so
-/// both estimates come from one set of integrand values and their difference measures
-/// the Gauss estimate's error.
+/// `nodes` holds the `2n+1` Kronrod nodes ascending. `kronrod_weights` integrates polynomials
+/// through degree `3n+1` exactly. `gauss_weights` is aligned with `nodes`, zero at the `n+1`
+/// Kronrod-only nodes, so both estimates come from one set of integrand values and their difference
+/// measures the Gauss estimate's error.
 #[derive(Clone, Debug)]
 pub struct GaussKronrodRule {
     pub nodes: Vec<f64>,
@@ -465,12 +434,10 @@ pub struct GaussKronrodRule {
 
 /// The `(2n+1)`-node Gauss-Kronrod-Legendre rule extending the `n`-node Gauss rule.
 ///
-/// Laurie's algorithm (Math. Comp. 66, 1997, in the form of Gautschi's `r_kronrod`)
-/// turns the Legendre recurrence into the Jacobi matrix of the Kronrod rule; Golub-Welsch
-/// then reads its nodes and weights from [`symmetric_tridiagonal_eigen_first_components`],
-/// the same `O(n²)` path as the Gauss-Hermite rules here. The Gauss weights come from
-/// [`crate::special::gauss_legendre`]; the Gauss nodes are the Kronrod nodes at the odd
-/// sorted positions, which the construction checks.
+/// Laurie's algorithm (Math. Comp. 66, 1997, in the form of Gautschi's `r_kronrod`) turns the
+/// Legendre recurrence into the Jacobi matrix of the Kronrod rule, and Golub-Welsch reads its nodes
+/// and weights. The Gauss weights come from [`crate::special::gauss_legendre`]; the Gauss nodes are
+/// the Kronrod nodes at the odd sorted positions, which the construction checks.
 pub fn gauss_kronrod_legendre_rule(
     gauss_nodes: usize,
 ) -> Result<GaussKronrodRule, QuadratureError> {
@@ -586,26 +553,24 @@ pub fn gauss_kronrod_legendre_rule(
     })
 }
 
-/// The standard normal restricted to `(lower, upper)`, `lower < 0 < upper`, and the
-/// map that transports a standard-normal rule onto it.
+/// The standard normal restricted to `(lower, upper)`, `lower < 0 < upper`, and the map that
+/// transports a standard-normal rule onto it.
 ///
-/// With `Z = Φ(upper) − Φ(lower)`, the map `u ↦ ψ(u)` solves
-/// `Φ(ψ) = Φ(lower) + Z·Φ(u)`. It pushes `N(0,1)` forward onto the normal truncated to
-/// the interval, so for any `f`
+/// With `Z = Φ(upper) − Φ(lower)`, the map `u ↦ ψ(u)` solves `Φ(ψ) = Φ(lower) + Z·Φ(u)`. It pushes
+/// `N(0,1)` forward onto the normal truncated to the interval, so for any `f`
 ///
 /// ```text
 /// ∫_lower^upper φ(x) f(x) dx = Z · E_{u∼N(0,1)}[ f(ψ(u)) ],
 /// ```
 ///
-/// and a Gauss–Hermite rule on the right is a rule for the left. `ψ` is analytic on
-/// the whole line and reaches the ends only as `u → ±∞`, so an integrand with a root
-/// or a jump at an end of the interval becomes smooth in `u`, where Gauss–Hermite
-/// converges geometrically in its order instead of algebraically.
+/// and a Gauss–Hermite rule on the right is a rule for the left. `ψ` is analytic on the whole line
+/// and reaches the ends only as `u → ±∞`, so an integrand with a root or a jump at an end of the
+/// interval becomes smooth in `u`, where Gauss–Hermite converges geometrically in its order instead
+/// of algebraically.
 ///
-/// A node with `u ≤ 0` is inverted through the lower tail `Φ(lower) + Z·Φ(u)` and a
-/// node with `u > 0` through the upper tail `(1 − Φ(upper)) + Z·(1 − Φ(u))`, each in
-/// log space. Both probabilities are below `3/4`, so neither inversion reads a
-/// probability that has rounded toward one.
+/// A node with `u ≤ 0` is inverted through the lower tail `Φ(lower) + Z·Φ(u)` and a node with
+/// `u > 0` through the upper tail `(1 − Φ(upper)) + Z·(1 − Φ(u))`, each in log space. Both
+/// probabilities are below `3/4`, so neither has rounded toward one.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TruncatedNormalTransport {
     lower: f64,
@@ -616,16 +581,15 @@ pub struct TruncatedNormalTransport {
 }
 
 impl TruncatedNormalTransport {
-    /// The transport onto `(lower, upper)`. Either end may be infinite; the interval
-    /// must contain zero in its interior.
+    /// The transport onto `(lower, upper)`. Either end may be infinite; zero must lie inside.
     pub fn new(lower: f64, upper: f64) -> Result<Self, String> {
         if !(lower < 0.0 && upper > 0.0) {
             return Err(format!(
                 "a truncated-normal transport needs lower < 0 < upper, got ({lower}, {upper})"
             ));
         }
-        // Z = ½(erf(upper/√2) + erf(−lower/√2)): both terms are positive, so the
-        // mass is formed without cancellation however close either end is to zero.
+        // Z = ½(erf(upper/√2) + erf(−lower/√2)): both terms are positive, so nothing cancels
+        // however close either end is to zero.
         let mass = 0.5
             * (libm::erf(upper / std::f64::consts::SQRT_2)
                 + libm::erf(-lower / std::f64::consts::SQRT_2));

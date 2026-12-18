@@ -1,7 +1,6 @@
 //! The outer objective and the exact derivative order that a custom family declares.
 
-/// Highest exact outer derivative order a family wants to expose at the
-/// current realized problem scale.
+/// The highest outer derivative a family offers in exact form at this problem's size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ExactOuterDerivativeOrder {
     Zeroth,

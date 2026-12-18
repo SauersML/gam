@@ -514,70 +514,6 @@ pub(crate) fn symmetrize_penalty(penalty: &Array2<f64>) -> Array2<f64> {
     gam_linalg::matrix::symmetrize(penalty)
 }
 
-/// Project a (nearly-)symmetric PSD matrix to the PSD cone by clamping its
-/// roundoff-level negative eigenvalues to zero. A PenaltyMatrix is by
-/// definition PSD; this enforces that contract against the f64 noise floor so
-/// callers downstream (PIRLS, REML/LAML, outer-Hessian assembly) never see a
-/// quadratic form that goes negative on legitimate β.
-///
-/// Only the noise floor is clamped. A negative eigenvalue below
-/// `−spectral_noise_tolerance` is genuine negative curvature — the matrix is
-/// not the roughness functional it claims to be — and is refused as
-/// [`BasisError::IndefinitePenalty`] rather than silently replaced by a
-/// different PSD penalty (which would also make every later
-/// `try_from_dense_psd` refusal unreachable). An eigensolver failure is
-/// propagated, never answered with the unprojected matrix.
-pub(crate) fn project_penalty_to_psd_cone(
-    matrix: &Array2<f64>,
-    context: &str,
-) -> Result<Array2<f64>, BasisError> {
-    let n = matrix.nrows();
-    if n != matrix.ncols() {
-        crate::bail_dim_basis!(
-            "{context}: penalty must be square for the PSD projection, got {}x{}",
-            n,
-            matrix.ncols()
-        );
-    }
-    let (sym, evals, evecs) = spectral_summary(matrix)?;
-    if n == 0 {
-        return Ok(sym);
-    }
-    let min_ev = evals.iter().copied().fold(f64::INFINITY, f64::min);
-    if min_ev >= 0.0 {
-        return Ok(sym);
-    }
-    let noise = spectral_noise_tolerance(&evals);
-    if min_ev < -noise {
-        return Err(BasisError::IndefinitePenalty {
-            context: context.to_string(),
-            min_eigenvalue: min_ev,
-            tolerance: noise,
-            guidance: "a PSD roughness penalty has no negative curvature beyond the \
-                       eigensolver's noise floor; the assembled matrix is not the \
-                       functional it claims to be"
-                .to_string(),
-        });
-    }
-    // `Σ_{λ_k > 0} λ_k v_k v_kᵀ` as one GEMM over the kept eigenvectors.
-    let kept: Vec<usize> = (0..evals.len()).filter(|&k| evals[k] > 0.0).collect();
-    let kept_vecs = evecs.select(ndarray::Axis(1), &kept);
-    let mut weighted = kept_vecs.clone();
-    for (mut column, &k) in weighted.columns_mut().into_iter().zip(&kept) {
-        column *= evals[k];
-    }
-    let mut clamped = gam_linalg::faer_ndarray::fast_ab(&weighted, &kept_vecs.t());
-    // Final symmetrize to wipe any reconstruction asymmetry at the noise floor.
-    for i in 0..n {
-        for j in 0..i {
-            let v = 0.5 * (clamped[[i, j]] + clamped[[j, i]]);
-            clamped[[i, j]] = v;
-            clamped[[j, i]] = v;
-        }
-    }
-    Ok(clamped)
-}
-
 /// The relative width of the penalty-spectrum cutoff below which a NEGATIVE
 /// eigenvalue is read as roundoff rather than as genuine negative curvature.
 ///
@@ -1627,46 +1563,6 @@ pub(crate) fn constructive_nullspace_basis(
     }
 }
 
-/// Complementary function-space trend ridge for an explicitly identified
-/// coefficient subspace.
-///
-/// `frame` `N` spans the target trend subspace (e.g. Duchon's NON-constant
-/// polynomial null-space directions). With `G` the basis Gram under the domain
-/// measure, this returns
-///
-/// `R = N (Nᵀ G N) Nᵀ`.
-///
-/// Unlike the metric PROJECTOR `G N (Nᵀ G N)⁻¹ Nᵀ G` (see
-/// [`function_space_subspace_shrinkage_derivatives`]), whose range is `span(GN)` and
-/// therefore LEAKS onto every direction the metric couples to the trend — in
-/// particular the constant, which then gets spuriously penalized — this ridge
-/// has range exactly `span(N)`. It annihilates every coefficient orthogonal to
-/// the frame (the constant and the kernel block), so the constant function
-/// stays in the joint null space, while still charging each trend direction its
-/// function L² energy through `NᵀGN`. This is the same complementary-ridge form
-/// the constrained-chart double-penalty rebuild uses (#2372); the Duchon
-/// Hilbert-scale trend block must use it on BOTH the scale-free and hybrid
-/// paths so `null(Σ λ_k S_k) = span{1}` holds (gam#2372).
-pub(crate) fn function_space_subspace_trend_ridge(
-    frame: &Array2<f64>,
-    gram: &Array2<f64>,
-) -> Result<Array2<f64>, BasisError> {
-    if gram.nrows() != gram.ncols() || frame.nrows() != gram.nrows() {
-        crate::bail_dim_basis!(
-            "function-space trend ridge: frame is {}x{} but Gram is {}x{}",
-            frame.nrows(),
-            frame.ncols(),
-            gram.nrows(),
-            gram.ncols()
-        );
-    }
-    if frame.ncols() == 0 {
-        return Ok(Array2::<f64>::zeros(gram.raw_dim()));
-    }
-    let c = frame.t().dot(gram).dot(frame);
-    Ok(symmetrize_penalty(&fast_abt(&fast_ab(frame, &c), frame)))
-}
-
 fn strict_metric_inverse(matrix: &Array2<f64>) -> Result<Array2<f64>, BasisError> {
     let (sym, evals, evecs) = spectral_summary(matrix)?;
     let tol = generalized_spectral_tolerance(&evals, &sym);
@@ -2587,80 +2483,6 @@ mod anchor_offset_tests {
             max_abs < 1e-9,
             "min-norm offset should be orthogonal to Z, got {max_abs}"
         );
-    }
-}
-
-#[cfg(test)]
-mod psd_cone_projection_tests {
-    use super::project_penalty_to_psd_cone;
-    use super::BasisError;
-    use gam_linalg::faer_ndarray::FaerEigh;
-    use ndarray::Array2;
-
-    const N: usize = 7;
-
-    /// A symmetric matrix with a known orthonormal eigenbasis and the given
-    /// spectrum.
-    fn build(values: &[f64]) -> Array2<f64> {
-        let seed = Array2::from_shape_fn((N, N), |(i, j)| {
-            ((i * 13 + j * 7) % 11) as f64 - 5.0 + if i == j { 3.0 } else { 0.0 }
-        });
-        let (_, basis) = FaerEigh::eigh(&(&seed + &seed.t()), faer::Side::Lower).unwrap();
-        let mut out = Array2::<f64>::zeros((N, N));
-        for (k, &value) in values.iter().enumerate() {
-            let v = basis.column(k);
-            for i in 0..N {
-                for j in 0..N {
-                    out[[i, j]] += value * v[i] * v[j];
-                }
-            }
-        }
-        out
-    }
-
-    /// Noise-floor negative residue is clamped: the projection is exactly the
-    /// positive-part reconstruction `Σ_{λ_k > 0} λ_k v_k v_kᵀ`, symmetric, and
-    /// a PSD input comes back unchanged. The residue here (`−1e-10`, `−1e-9`
-    /// against `λ_max = 4`) sits inside the noise band `7·1e-10·4 = 2.8e-9`,
-    /// and its reconstruction (~1e-9 per entry) is well above the 1e-12 check,
-    /// so the test sees whether it was removed.
-    #[test]
-    fn clamps_exactly_the_noise_floor_negative_residue() {
-        let spectrum = [4.0, 2.5, 1.0, 0.5, 0.0, -1e-10, -1e-9];
-        let noisy = build(&spectrum);
-        let expected = build(&spectrum.map(|value: f64| value.max(0.0)));
-        let projected = project_penalty_to_psd_cone(&noisy, "noise-floor fixture")
-            .expect("noise-floor residue is clamped, not refused");
-        for (got, want) in projected.iter().zip(expected.iter()) {
-            assert!((got - want).abs() < 1e-12, "{got} vs {want}");
-        }
-        for i in 0..N {
-            for j in 0..N {
-                assert_eq!(projected[[i, j]], projected[[j, i]]);
-            }
-        }
-        let psd = build(&[3.0, 2.0, 1.0, 1.0, 0.5, 0.25, 0.1]);
-        let sym = (&psd + &psd.t()) * 0.5;
-        let unchanged = project_penalty_to_psd_cone(&psd, "PSD fixture").expect("PSD input");
-        for (got, want) in unchanged.iter().zip(sym.iter()) {
-            assert!((got - want).abs() < 1e-14, "{got} vs {want}");
-        }
-    }
-
-    /// Genuine negative curvature is refused (#3673). Clamping `−0.3` and
-    /// `−1.2` would hand the caller a different penalty than the one it
-    /// assembled, and would leave `try_from_dense_psd`'s own refusal nothing
-    /// to see.
-    #[test]
-    fn refuses_material_negative_curvature() {
-        let indefinite = build(&[4.0, 2.5, 1.0, 0.5, 0.0, -0.3, -1.2]);
-        match project_penalty_to_psd_cone(&indefinite, "indefinite fixture") {
-            Err(BasisError::IndefinitePenalty { min_eigenvalue, tolerance, .. }) => {
-                assert!((min_eigenvalue + 1.2).abs() < 1e-12, "min eigenvalue {min_eigenvalue}");
-                assert!(tolerance > 0.0 && tolerance < 1e-6, "noise tolerance {tolerance}");
-            }
-            other => panic!("expected IndefinitePenalty, got {other:?}"),
-        }
     }
 }
 
