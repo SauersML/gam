@@ -419,6 +419,21 @@ fn row_scale(
     }
 }
 
+/// The working rows of a `fit` that keeps them with its geometry and not in a P-IRLS state.
+fn geometry_rows(
+    fit: &UnifiedFitResult,
+    design: &TermCollectionDesign,
+    offset: ArrayView1<'_, f64>,
+) -> Option<crate::gamlss::WorkingRows> {
+    let geometry = fit.geometry.as_ref().filter(|_| fit.artifacts.pirls.is_none())?;
+    let working = geometry.working.as_ref()?;
+    let eta = design.design.apply(&fit.beta) + &design.affine_offset + &offset;
+    Some(crate::gamlss::WorkingRows {
+        missed: &working.response - &eta,
+        weights: working.weights.clone(),
+    })
+}
+
 /// Record the working linear model the summary's score tests read, on the fit's
 /// own rows at its penalized mode, in the frame of the design's columns.
 fn record_working_model(
@@ -558,6 +573,7 @@ pub(crate) fn fit_standard_model(
     }
     let mut result = StandardFitResult {
         row_scale: row_scale(&fitted.fit, &request.family, request.weights.view()),
+        working_rows: geometry_rows(&fitted.fit, &fitted.design, request.offset.view()),
         saved_link_state: fitted.fit.fitted_link.clone(),
         fit: fitted.fit,
         design: fitted.design,
@@ -569,7 +585,6 @@ pub(crate) fn fit_standard_model(
         wiggle_knots: None,
         wiggle_degree: None,
         wiggle_penalty_metadata: None,
-        learned_link_rows: None,
     };
 
     let Some(wiggle) = request.wiggle else {
@@ -650,7 +665,7 @@ pub(crate) fn fit_standard_model(
     result.wiggle_knots = Some(solved.wiggle_knots);
     result.wiggle_degree = Some(solved.wiggle_degree);
     result.wiggle_penalty_metadata = Some(wiggle_penalty_metadata);
-    result.learned_link_rows = Some(solved.index_rows);
+    result.working_rows = Some(solved.index_rows);
     Ok(result)
 }
 

@@ -165,14 +165,15 @@ pub struct StandardFitResult {
     /// scale of its own. A row of several trials varies at most once more for each of them, and
     /// does where all agree. A yes/no row is one trial, and a Poisson count the limit of ever more.
     pub row_scale: gam_terms::smooth::Scale,
-    /// The rows of a learned link's fit in its index.
-    pub learned_link_rows: Option<crate::gamlss::WorkingRows>,
+    /// The working rows of a fit that keeps no P-IRLS state: those of a learned link in its
+    /// index, and those beside a bounded slope.
+    pub working_rows: Option<crate::gamlss::WorkingRows>,
 }
 
 impl StandardFitResult {
     /// What each row's working response lies above the linear predictor by.
     pub(super) fn working_misses(&self) -> Option<Array1<f64>> {
-        if let Some(rows) = &self.learned_link_rows {
+        if let Some(rows) = &self.working_rows {
             return Some(rows.missed.clone());
         }
         let mode = self.fit.artifacts.pirls.as_ref()?;
@@ -181,7 +182,7 @@ impl StandardFitResult {
 
     /// The weight of each row beside [`Self::working_misses`].
     pub(super) fn working_weights(&self) -> Option<ArrayView1<'_, f64>> {
-        if let Some(rows) = &self.learned_link_rows {
+        if let Some(rows) = &self.working_rows {
             return Some(rows.weights.view());
         }
         Some(self.fit.artifacts.pirls.as_ref()?.solveweights.view())
