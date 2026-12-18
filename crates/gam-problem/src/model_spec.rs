@@ -1976,9 +1976,8 @@ pub enum LikelihoodScaleMetadata {
     /// `Var(y) = mu(1-mu)/(1+phi)`: a larger `phi` means less noise.
     EstimatedBetaPhi { phi: f64 },
     /// Beta precision `phi`, held fixed while λ is searched (#2369). It enters every expression as
-    /// `EstimatedBetaPhi` does, but the inner solver does not refresh it
-    /// (`beta_phi_is_estimated()` is false). Only `with_scale_held` makes it; the reported fit
-    /// refreshes `phi` and records `EstimatedBetaPhi`.
+    /// `EstimatedBetaPhi` does, but the inner solver does not refresh it. Only `with_scale_held`
+    /// makes it; the reported fit refreshes `phi` and records `EstimatedBetaPhi`.
     FixedBetaPhi { phi: f64 },
     /// Tweedie dispersion `phi`, estimated (#771). `Var(yᵢ) = phi · μᵢ^p / wᵢ`, since prior weights
     /// are precisions. The estimator is the Pearson moment
@@ -2041,35 +2040,12 @@ impl LikelihoodScaleMetadata {
         }
     }
 
-    /// Whether the Beta precision is estimated.
-    #[inline]
-    pub(crate) const fn beta_phi_is_estimated(self) -> bool {
-        matches!(self, Self::EstimatedBetaPhi { .. })
-    }
-
-    /// Whether the Tweedie dispersion is estimated.
-    #[inline]
-    pub(crate) const fn tweedie_phi_is_estimated(self) -> bool {
-        matches!(self, Self::EstimatedTweediePhi { .. })
-    }
-
-    /// Whether the generic dispersion ([`Self::EstimatedDispersion`]) is estimated.
-    #[inline]
-    pub const fn dispersion_phi_is_estimated(self) -> bool {
-        matches!(self, Self::EstimatedDispersion { .. })
-    }
-
     #[inline]
     pub const fn gamma_shape(self) -> Option<f64> {
         match self {
             Self::FixedGammaShape { shape } | Self::EstimatedGammaShape { shape } => Some(shape),
             _ => None,
         }
-    }
-
-    #[inline]
-    pub(crate) const fn gamma_shape_is_estimated(self) -> bool {
-        matches!(self, Self::EstimatedGammaShape { .. })
     }
 
     /// Whether the dispersion `φ` in the coefficient covariance was estimated from this fit's own
