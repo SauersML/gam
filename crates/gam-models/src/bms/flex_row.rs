@@ -39,8 +39,9 @@
 //! `f64` it is the row's order two. At a truncated scalar seeded along directions
 //! `d` of the primaries it is exact forward differentiation of that same Hessian:
 //! [`OneSeed`] carries `∂³ℓ[d, ·, ·]` and [`TwoSeed`] carries `∂⁴ℓ[d, d′, ·, ·]`,
-//! several directions at once. The third derivative traced against a Gram matrix
-//! is [`FlexRow::third_trace`].
+//! several directions at once. [`Traced`] carries `Σ_d ∂⁴ℓ[d, d, ·, ·]` alone, at
+//! half the work. The third derivative traced against a Gram matrix is
+//! [`FlexRow::third_trace`].
 
 use super::exact_eval_cache::BernoulliMarginalSlopeExactEvalCache;
 use super::family::BernoulliMarginalSlopeFamily;
@@ -131,40 +132,69 @@ struct TwoSeed<const L: usize> {
     st: [f64; L],
 }
 
+/// `v + Σ_l ε_l·d[l]` with the sum `trace` of its second derivatives along the `L` directions. A
+/// product's trace reads only its factors' traces and first derivatives, so no direction's own
+/// second derivative is kept.
+#[derive(Clone, Copy)]
+struct Traced<const L: usize> {
+    v: f64,
+    d: [f64; L],
+    trace: [f64; 1],
+}
+
 #[inline(always)]
 fn lanes<const L: usize>(f: impl Fn(usize) -> f64) -> [f64; L] {
     std::array::from_fn(f)
 }
 
-impl<const L: usize> Add for OneSeed<L> {
-    type Output = Self;
-    #[inline(always)]
-    fn add(self, o: Self) -> Self {
-        Self {
-            v: self.v + o.v,
-            d: lanes(|l| self.d[l] + o.d[l]),
+/// What a seeded scalar does in every part alike, its value and each array of lanes. Its product and
+/// its composition are its own.
+macro_rules! linear_in_parts {
+    ($scalar:ident { $($part:ident),+ }) => {
+        impl<const L: usize> Add for $scalar<L> {
+            type Output = Self;
+            #[inline(always)]
+            fn add(self, o: Self) -> Self {
+                Self { v: self.v + o.v, $($part: lanes(|l| self.$part[l] + o.$part[l])),+ }
+            }
         }
-    }
+
+        impl<const L: usize> Sub for $scalar<L> {
+            type Output = Self;
+            #[inline(always)]
+            fn sub(self, o: Self) -> Self {
+                Self { v: self.v - o.v, $($part: lanes(|l| self.$part[l] - o.$part[l])),+ }
+            }
+        }
+
+        impl<const L: usize> Mul<f64> for $scalar<L> {
+            type Output = Self;
+            #[inline(always)]
+            fn mul(self, c: f64) -> Self {
+                Self { v: self.v * c, $($part: lanes(|l| self.$part[l] * c)),+ }
+            }
+        }
+
+        impl<const L: usize> Neg for $scalar<L> {
+            type Output = Self;
+            #[inline(always)]
+            fn neg(self) -> Self {
+                self * -1.0_f64
+            }
+        }
+
+        impl<const L: usize> AddAssign for $scalar<L> {
+            #[inline(always)]
+            fn add_assign(&mut self, o: Self) {
+                *self = *self + o;
+            }
+        }
+    };
 }
 
-impl<const L: usize> Sub for OneSeed<L> {
-    type Output = Self;
-    #[inline(always)]
-    fn sub(self, o: Self) -> Self {
-        Self {
-            v: self.v - o.v,
-            d: lanes(|l| self.d[l] - o.d[l]),
-        }
-    }
-}
-
-impl<const L: usize> Neg for OneSeed<L> {
-    type Output = Self;
-    #[inline(always)]
-    fn neg(self) -> Self {
-        self * -1.0_f64
-    }
-}
+linear_in_parts!(OneSeed { d });
+linear_in_parts!(TwoSeed { s, t, st });
+linear_in_parts!(Traced { d, trace });
 
 impl<const L: usize> Mul for OneSeed<L> {
     type Output = Self;
@@ -174,24 +204,6 @@ impl<const L: usize> Mul for OneSeed<L> {
             v: self.v * o.v,
             d: lanes(|l| self.v * o.d[l] + self.d[l] * o.v),
         }
-    }
-}
-
-impl<const L: usize> Mul<f64> for OneSeed<L> {
-    type Output = Self;
-    #[inline(always)]
-    fn mul(self, c: f64) -> Self {
-        Self {
-            v: self.v * c,
-            d: lanes(|l| self.d[l] * c),
-        }
-    }
-}
-
-impl<const L: usize> AddAssign for OneSeed<L> {
-    #[inline(always)]
-    fn add_assign(&mut self, o: Self) {
-        *self = *self + o;
     }
 }
 
@@ -221,40 +233,6 @@ impl<const L: usize> RowScalar for OneSeed<L> {
     }
 }
 
-impl<const L: usize> Add for TwoSeed<L> {
-    type Output = Self;
-    #[inline(always)]
-    fn add(self, o: Self) -> Self {
-        Self {
-            v: self.v + o.v,
-            s: lanes(|l| self.s[l] + o.s[l]),
-            t: lanes(|l| self.t[l] + o.t[l]),
-            st: lanes(|l| self.st[l] + o.st[l]),
-        }
-    }
-}
-
-impl<const L: usize> Sub for TwoSeed<L> {
-    type Output = Self;
-    #[inline(always)]
-    fn sub(self, o: Self) -> Self {
-        Self {
-            v: self.v - o.v,
-            s: lanes(|l| self.s[l] - o.s[l]),
-            t: lanes(|l| self.t[l] - o.t[l]),
-            st: lanes(|l| self.st[l] - o.st[l]),
-        }
-    }
-}
-
-impl<const L: usize> Neg for TwoSeed<L> {
-    type Output = Self;
-    #[inline(always)]
-    fn neg(self) -> Self {
-        self * -1.0_f64
-    }
-}
-
 impl<const L: usize> Mul for TwoSeed<L> {
     type Output = Self;
     #[inline(always)]
@@ -267,26 +245,6 @@ impl<const L: usize> Mul for TwoSeed<L> {
                 self.v * o.st[l] + self.s[l] * o.t[l] + self.t[l] * o.s[l] + self.st[l] * o.v
             }),
         }
-    }
-}
-
-impl<const L: usize> Mul<f64> for TwoSeed<L> {
-    type Output = Self;
-    #[inline(always)]
-    fn mul(self, c: f64) -> Self {
-        Self {
-            v: self.v * c,
-            s: lanes(|l| self.s[l] * c),
-            t: lanes(|l| self.t[l] * c),
-            st: lanes(|l| self.st[l] * c),
-        }
-    }
-}
-
-impl<const L: usize> AddAssign for TwoSeed<L> {
-    #[inline(always)]
-    fn add_assign(&mut self, o: Self) {
-        *self = *self + o;
     }
 }
 
@@ -312,6 +270,53 @@ impl<const L: usize> RowScalar for TwoSeed<L> {
             s: lanes(|l| stack[1] * self.s[l]),
             t: lanes(|l| stack[1] * self.t[l]),
             st: lanes(|l| stack[1] * self.st[l] + stack[2] * self.s[l] * self.t[l]),
+        }
+    }
+    #[inline(always)]
+    fn seeds(self) -> Self {
+        Self { v: 0.0, ..self }
+    }
+}
+
+/// `Σ_l left[l]·right[l]`.
+#[inline(always)]
+fn dot_lanes<const L: usize>(left: &[f64; L], right: &[f64; L]) -> f64 {
+    (0..L).map(|l| left[l] * right[l]).sum()
+}
+
+impl<const L: usize> Mul for Traced<L> {
+    type Output = Self;
+    #[inline(always)]
+    fn mul(self, o: Self) -> Self {
+        let across = 2.0 * dot_lanes(&self.d, &o.d);
+        Self {
+            v: self.v * o.v,
+            d: lanes(|l| self.v * o.d[l] + self.d[l] * o.v),
+            trace: [self.v * o.trace[0] + across + self.trace[0] * o.v],
+        }
+    }
+}
+
+impl<const L: usize> RowScalar for Traced<L> {
+    const ORDER: usize = 2;
+    #[inline(always)]
+    fn constant(value: f64) -> Self {
+        Self {
+            v: value,
+            d: [0.0; L],
+            trace: [0.0],
+        }
+    }
+    #[inline(always)]
+    fn value(self) -> f64 {
+        self.v
+    }
+    #[inline(always)]
+    fn compose(self, stack: [f64; 3]) -> Self {
+        Self {
+            v: stack[0],
+            d: lanes(|l| stack[1] * self.d[l]),
+            trace: [stack[1] * self.trace[0] + stack[2] * dot_lanes(&self.d, &self.d)],
         }
     }
     #[inline(always)]
@@ -1344,10 +1349,14 @@ impl<'a> FlexRow<'a> {
             .collect();
         let mut sum = vec![0.0; self.r * self.r];
         for chunk in columns.chunks(LANES) {
-            let pairs: Vec<_> = chunk.iter().map(|column| (column, column)).collect();
-            let jet = self.fourth_lanes::<LANES>(&pairs);
+            let seed = |axis: usize| Traced::<LANES> {
+                v: 0.0,
+                d: lanes(|l| chunk.get(l).map_or(0.0, |column| column[axis])),
+                trace: [0.0],
+            };
+            let jet = self.derivatives(&self.point(seed, Traced::constant(self.z)), true);
             for (sum, entry) in sum.iter_mut().zip(&jet.hessian) {
-                *sum += entry.st.iter().sum::<f64>();
+                *sum += entry.trace[0];
             }
         }
         self.symmetric(|index| sum[index])
