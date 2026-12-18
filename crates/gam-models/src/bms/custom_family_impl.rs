@@ -2,10 +2,11 @@ use super::exact_eval_cache::*;
 use super::expected_information::InformationSlot;
 use super::family::*;
 use super::residual_repair_kernel::{
-    ResidualDriveKernel, residual_hessian_directional_derivative,
+    ResidualDriveKernel, residual_gradient, residual_hessian_directional_derivative,
     residual_hessian_directional_derivative_all_axes,
     residual_hessian_second_directional_derivative,
     residual_hessian_second_directional_derivative_all_axes,
+    residual_rows_to_second_order,
 };
 use super::hessian_paths::*;
 use super::row_kernel::*;
@@ -149,12 +150,12 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
         })?;
         self.validate_exact_monotonicity(block_states)?;
         let gradient = if self.residual_active() {
-            // The tangent Jacobian's `v` row is `2Σ_rrβ`, so the generic
-            // gradient pullback is exact; only the Hessian channels carry the
-            // curvature of `v`.
             let kernel = ResidualDriveKernel::new(self.clone(), block_states.to_vec())?;
-            let cache = build_row_kernel_cache(&kernel)?;
-            Self::row_kernel_joint_gradient(&kernel, &cache)
+            let (log_likelihood, rows) = residual_rows_to_second_order(&kernel)?;
+            ExactNewtonJointGradientEvaluation {
+                log_likelihood,
+                gradient: -residual_gradient(&kernel, &rows),
+            }
         } else if self.effective_flex_active(block_states)? {
             let cache = self.build_exact_eval_cache(block_states)?;
             self.flex_joint_gradient(block_states, &cache)?

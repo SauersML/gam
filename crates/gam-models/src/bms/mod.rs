@@ -24,9 +24,6 @@ use crate::probability::{
     normal_two_sided_probability,
     signed_probit_logcdf_and_mills_ratio, standard_normal_quantile,
 };
-use crate::row_kernel::{
-    RowKernel, build_row_kernel_cache, row_kernel_gradient, row_kernel_log_likelihood,
-};
 use crate::spatial_psi_bridge::{
     CoefficientSpatialPsiBlockTransform, build_block_spatial_psi_derivatives,
     build_block_spatial_psi_derivatives_with_transform,

@@ -7,10 +7,11 @@
 //! a global-empirical law, the grid and its build record.
 
 use super::residual_repair::{ResidualBlockRuntime, ResidualRepairSpec};
-use super::residual_repair_kernel::ResidualDriveKernel;
+use super::residual_repair_kernel::{
+    ResidualDriveKernel, ResidualDriveRows, residual_gradient, residual_rows_to_second_order,
+};
 use super::*;
 use super::family::BernoulliMarginalSlopeFamily;
-use crate::row_kernel::{RowKernel, build_row_kernel_cache, row_kernel_gradient};
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
 use gam_problem::{InverseLink, StandardLink};
 use ndarray::{Array1, Array2};
@@ -149,8 +150,8 @@ impl Fixture {
     /// The production β-score `∇_β log L` of the kernel over `family`.
     fn score(&self, family: BernoulliMarginalSlopeFamily) -> Array1<f64> {
         let kernel = ResidualDriveKernel::new(family, self.states()).expect("residual kernel");
-        let cache = build_row_kernel_cache(&kernel).expect("row cache");
-        -row_kernel_gradient(&kernel, &cache)
+        let (_, rows) = residual_rows_to_second_order(&kernel).expect("the rows");
+        -residual_gradient(&kernel, &rows)
     }
 
     /// Rows spread over the sample whose nearest neighbour in `ζ` is far

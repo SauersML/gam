@@ -50,7 +50,6 @@ pub(crate) mod multinomial_reml;
 pub use multinomial_reml::{MultinomialFamily, MultinomialLogitRowProgram};
 pub mod parameter_block;
 pub mod penalized_projection;
-pub(crate) mod row_kernel;
 pub mod scale_design;
 pub mod sigma_link;
 pub mod spatial_psi_bridge;
