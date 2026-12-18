@@ -1,5 +1,6 @@
 use crate::double_double::SMALLEST_SUBNORMAL;
 use crate::roundoff::{CompensatedSum, UNIT_ROUNDOFF, accumulation_growth, inflated};
+use crate::special::{HALF_LN_TWO_PI, log1p_minus_x};
 use libm::erfc;
 
 mod normal_table;
@@ -919,40 +920,15 @@ fn temme_table() -> &'static TemmeTable {
     })
 }
 
-/// `ln(1 + μ) − μ` for `μ > −1`, without cancellation near `μ = 0`. With `t = μ / (2 + μ)`,
-/// `ln(1 + μ) = 2 artanh t = 2 Σ_{n odd} tⁿ/n` and `μ = 2t / (1 − t) = 2 Σ_{n≥1} tⁿ`, so
-/// `ln(1 + μ) − μ = −Σ_{n≥2} c_n tⁿ` with `c_n = 2` for even `n` and `2 − 2/n` for odd `n`.
-/// Since `0 < c_n ≤ 2`, the tail after `tⁿ` is at most `2|t|^{n+1}/(1 − |t|)` for either sign of
-/// `t`: the sum stops on that bound. For `|t| > ½` (`μ` outside `(−⅔, 2)`)
-/// the direct form subtracts unequal magnitudes and is used.
-fn ln_1p_minus(mu: f64) -> f64 {
-    let t = mu / (2.0 + mu);
-    if t.abs() > 0.5 {
-        return mu.ln_1p() - mu;
-    }
-    let mut power = t;
-    let mut sum = 0.0;
-    let mut n = 1_u32;
-    loop {
-        n += 1;
-        power *= t;
-        let c = if n % 2 == 0 { 2.0 } else { 2.0 - 2.0 / f64::from(n) };
-        sum += c * power;
-        if 2.0 * (power * t).abs() <= f64::EPSILON * sum.abs() * (1.0 - t.abs()) {
-            return -sum;
-        }
-    }
-}
-
 /// `a·h ≥ 0`, `h = λ − 1 − ln λ` at `λ = x / a`: the exponent of the gamma prefactor. Near
 /// `λ = 1` it is `−a·(ln(1 + μ) − μ)` from `μ = (x − a)/a` (an exact subtraction there by
-/// Sterbenz) through [`ln_1p_minus`]. Away from it, `(x − a) − a·ln λ`, whose logarithm keeps
+/// Sterbenz) through [`log1p_minus_x`]. Away from it, `(x − a) − a·ln λ`, whose logarithm keeps
 /// its relative accuracy however small `λ` is. Where `λ` itself leaves the floating range (a
 /// subnormal `a`), `ln λ = ln x − ln a`.
 fn gamma_exponent(a: f64, x: f64) -> f64 {
     let lambda = x / a;
     if (1.0 / 3.0..=3.0).contains(&lambda) {
-        -a * ln_1p_minus((x - a) / a)
+        -a * log1p_minus_x((x - a) / a)
     } else {
         let ln_lambda = if lambda.is_normal() {
             lambda.ln()
@@ -1791,10 +1767,9 @@ pub fn normal_left_tail_ratios(x: f64, x_rounding: f64) -> Result<NormalLeftTail
 #[inline]
 fn normal_logcdf_derivatives_right_tail(x: f64) -> [f64; 5] {
     assert!(x.is_finite() && x >= 8.0);
-    const LOG_SQRT_2PI: f64 = 0.918_938_533_204_672_7;
     let log_cdf = normal_logcdf(x);
     let u = x / std::f64::consts::SQRT_2;
-    let log_lambda = -u * u - LOG_SQRT_2PI - log_cdf;
+    let log_lambda = -u * u - HALF_LN_TWO_PI - log_cdf;
     let log_x = x.ln();
     let inv_x2 = x.recip() * x.recip();
 
