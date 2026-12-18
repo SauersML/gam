@@ -17,7 +17,8 @@ use faer::Side;
 mod drift;
 mod spectral;
 pub use drift::{
-    JeffreysDirectionFrame, JeffreysHphiDriftBase, JeffreysRotated, JeffreysRotatedAxes,
+    JeffreysCurvatureTrace, JeffreysDirectionFrame, JeffreysHphiDriftBase, JeffreysRotated,
+    JeffreysRotatedAxes,
 };
 use gam_linalg::faer_ndarray::FaerEigh;
 use gam_linalg::matrix::symmetrize_in_place;

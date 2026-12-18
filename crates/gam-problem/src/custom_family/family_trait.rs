@@ -196,6 +196,29 @@ pub trait JeffreysThirdInformationDerivative {
             None => Ok(None),
         }
     }
+
+    /// The vector `{Σ_a ⟨Uᵀ D²H[e_c, e_a] U, W_a⟩}` over the coefficients `c`, and the matrix
+    /// `{Σ_a ⟨Uᵀ D³H[u_k, u_l, e_a] U, W_a⟩}` over the columns `u_k` of `directions`, with `W_a`
+    /// the symmetric `r × r` matrix in row `a` of `weights`. A row kernel contracts its derivatives
+    /// with the weights once per row, and every pair of an outer Hessian reads its trace off these
+    /// two. `None` where the family has no such kernel and the drifts are formed.
+    fn traced_axis_derivatives(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        basis: ndarray::ArrayView2<'_, f64>,
+        weights: &Array2<f64>,
+        directions: &Array2<f64>,
+    ) -> Result<Option<(Array1<f64>, Array2<f64>)>, String> {
+        let (p, r) = basis.dim();
+        assert!(
+            block_states.len() == specs.len()
+                && weights.dim() == (p, r * r)
+                && directions.nrows() == p,
+            "traced axis derivatives take one weight in the basis per coefficient"
+        );
+        Ok(None)
+    }
 }
 
 /// The β-derivatives of a family's contracted trace Hessian `⟨W, D²I_J[e_a, e_b]⟩`. A criterion
