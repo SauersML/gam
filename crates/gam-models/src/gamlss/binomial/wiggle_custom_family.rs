@@ -195,60 +195,6 @@ impl CustomFamily for BinomialLocationScaleWiggleFamily {
         )
     }
 
-    /// Outer-only log-likelihood with optional row subsample.
-    ///
-    /// When `options.outer_score_subsample` is `Some`, only the sampled rows
-    /// contribute; each row's per-row log-likelihood term is multiplied by
-    /// `WeightedOuterRow.weight`, the Horvitz–Thompson inverse-inclusion
-    /// factor 1/π_i (uniform or stratified sampling both supported), so the
-    /// partial sum is an unbiased estimator of the full-data log-likelihood.
-    /// When `None`, this returns the full-data `log_likelihood_only`. Inner
-    /// PIRLS line searches never install the subsample option, so they
-    /// continue to score the exact full-data log-likelihood.
-    fn log_likelihood_only_with_options(
-        &self,
-        block_states: &[ParameterBlockState],
-        options: &BlockwiseFitOptions,
-    ) -> Result<f64, String> {
-        let Some(subsample) = options.outer_score_subsample.as_ref() else {
-            return self.log_likelihood_only(block_states);
-        };
-        let (_n, eta_t, eta_ls, etaw) = self.validated_block_etas(block_states)?;
-        let link_kind = &self.link_kind;
-        let rows = &subsample.rows;
-        let ll = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
-            rows.len(),
-            |range| -> Result<f64, String> {
-                let mut acc = 0.0_f64;
-                for k in range {
-                    let row = &rows[k];
-                    let i = row.index;
-                    let wi = self.weights[i];
-                    if wi == 0.0 {
-                        continue;
-                    }
-                    let SigmaJet1 { sigma, .. } = exp_sigma_jet1_scalar(eta_ls[i]);
-                    let q0 = binomial_location_scale_q0(eta_t[i], sigma);
-                    let q = q0 + etaw[i];
-                    let mu = if matches!(link_kind, InverseLink::Standard(StandardLink::Probit)) {
-                        0.5
-                    } else {
-                        let jet = inverse_link_jet_for_inverse_link(link_kind, q).map_err(|e| {
-                            format!("location-scale inverse-link evaluation failed: {e}")
-                        })?;
-                        jet.mu
-                    };
-                    let term =
-                        binomial_location_scale_log_likelihood(self.y[i], wi, q, link_kind, mu)?;
-                    acc += row.weight * term;
-                }
-                Ok(acc)
-            },
-            |a, b| Ok(a + b),
-        )?;
-        Ok(ll.unwrap_or(0.0))
-    }
-
     fn has_explicit_joint_hessian(&self) -> bool {
         true
     }

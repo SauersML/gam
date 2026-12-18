@@ -301,61 +301,6 @@ impl CustomFamily for GaussianLocationScaleFamily {
         Ok(ll)
     }
 
-    /// Outer-only log-likelihood with optional row subsample.
-    ///
-    /// When `options.outer_score_subsample` is `Some`, only the sampled rows
-    /// contribute; each row's per-row log-likelihood term is multiplied by
-    /// `WeightedOuterRow.weight`, the Horvitz–Thompson inverse-inclusion
-    /// factor 1/π_i (uniform or stratified sampling both supported), so the
-    /// partial sum is an unbiased estimator of the full-data log-likelihood.
-    /// When `None`, this returns the full-data `log_likelihood_only`. Inner
-    /// PIRLS line searches never install the subsample option, so they
-    /// continue to score the exact full-data log-likelihood.
-    fn log_likelihood_only_with_options(
-        &self,
-        block_states: &[ParameterBlockState],
-        options: &BlockwiseFitOptions,
-    ) -> Result<f64, String> {
-        let Some(subsample) = options.outer_score_subsample.as_ref() else {
-            return self.log_likelihood_only(block_states);
-        };
-        validate_block_count::<GamlssError>("GaussianLocationScaleFamily", 2, block_states.len())?;
-        let n = self.y.len();
-        let etamu = &block_states[Self::BLOCK_MU].eta;
-        let eta_log_sigma = &block_states[Self::BLOCK_LOG_SIGMA].eta;
-        if etamu.len() != n || eta_log_sigma.len() != n || self.weights.len() != n {
-            return Err(GamlssError::DimensionMismatch {
-                reason: "GaussianLocationScaleFamily input size mismatch".to_string(),
-            }
-            .into());
-        }
-        let ln2pi = (2.0 * std::f64::consts::PI).ln();
-        let mut ll = 0.0;
-        for sampled in subsample.rows.iter() {
-            let i = sampled.index;
-            let row_ll = gaussian_diagonal_row_kernel(
-                i,
-                self.y[i],
-                etamu[i],
-                eta_log_sigma[i],
-                self.weights[i],
-                self.sigma_floor,
-                ln2pi,
-            )?
-            .log_likelihood;
-            let contribution = scaled_signed_product3(sampled.weight, row_ll, 1.0);
-            ll += contribution;
-            if !contribution.is_finite() || !ll.is_finite() {
-                return Err(GamlssError::row_geometry_unrepresentable(i, "Gaussian subsampled log likelihood", eta_log_sigma[i], if contribution.is_finite() {
-                        ll
-                    } else {
-                        contribution
-                    }));
-            }
-        }
-        Ok(ll)
-    }
-
     fn has_explicit_joint_hessian(&self) -> bool {
         true
     }

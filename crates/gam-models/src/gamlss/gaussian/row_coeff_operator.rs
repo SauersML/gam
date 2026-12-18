@@ -159,20 +159,6 @@ impl RowCoeffOperator {
         }
     }
 
-    /// Put the operator on an outer-subsample row measure: scale every pair
-    /// coefficient by the per-row Horvitz–Thompson factor from
-    /// [`outer_subsample_row_factor`]. The operator is row-linear in its pair
-    /// coefficients, so this is exactly the subsampled sum. `None` (no
-    /// subsample) returns the operator unchanged.
-    pub(crate) fn with_row_factor(mut self, row_factor: Option<&Array1<f64>>) -> Self {
-        if let Some(factor) = row_factor {
-            for pair in &mut self.pair_coeffs {
-                pair.coeff *= factor;
-            }
-        }
-        self
-    }
-
     pub(crate) fn acquire_scratch(&self) -> RowCoeffScratch {
         self.scratch_pool
             .lock()
@@ -490,23 +476,6 @@ impl gam_problem::HyperOperator for RowCoeffOperator {
     fn is_implicit(&self) -> bool {
         true
     }
-}
-
-/// Dense per-row Horvitz–Thompson factor of an outer-row subsample: the
-/// inverse-inclusion weight `1/π_i` on every sampled row and `0` on every other
-/// row. A joint-Hessian workspace keeps it so that the value Hessian and its
-/// β-directional derivatives `D_βH[u]` and `D²_βH[u,v]` all sum over one row
-/// measure. Every one of them is row-linear in its row coefficients, so
-/// scaling those coefficients by this factor is exactly the subsampled sum.
-pub(crate) fn outer_subsample_row_factor(
-    rows: &[crate::outer_subsample::WeightedOuterRow],
-    n: usize,
-) -> Array1<f64> {
-    let mut factor = Array1::<f64>::zeros(n);
-    for r in rows {
-        factor[r.index] = r.weight;
-    }
-    factor
 }
 
 #[cfg(test)]
