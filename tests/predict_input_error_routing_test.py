@@ -11,6 +11,7 @@ inside the design build without naming its column's training levels.
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 
 import gamfit
@@ -107,6 +108,16 @@ def test_check_names_what_predict_refuses(frame, column, cells, kind):
     with pytest.raises(DataError) as refused:
         model.predict(bad)
     assert check.issues[0].message in str(refused.value)
+    with pytest.raises(SchemaMismatchError):
+        check.raise_for_error()
+
+
+def test_a_null_of_arrow_is_a_missing_value(label_model):
+    rows = pa.table({"x": pa.array([0.1, None]), "g": ["L0", "L1"]})
+    issues = label_model.check(rows).issues
+    assert [(issue.kind, issue.column) for issue in issues] == [("non_finite", "x")]
+    with pytest.raises(DataError, match="column 'x'"):
+        label_model.predict(rows)
 
 
 def test_a_random_effect_may_have_an_unknown_level(frame):
