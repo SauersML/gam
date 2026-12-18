@@ -229,9 +229,8 @@ pub fn assemble_reparameterized_inner<'dp>(
     // ── Joint penalty pseudo-logdet (single W-factor eigendecomposition) ────
     // log|S_λ|₊ with S_λ = Σₖ λₖ Sₖ. Frame-invariant, so computed on the raw
     // (embedded) Sₖ; the W-factor path stacks scaled roots and never squares
-    // the conditioning. `ridge = 0.0`: any stabilization ridge is one of the
-    // Sₖ blocks (R5 forbids a hidden shrinkage ridge on this seam).
-    let pld = PenaltyPseudologdet::from_components(ctx.penalties_embedded, ctx.lambdas, 0.0)
+    // the conditioning. A stabilization ridge is one of the Sₖ blocks.
+    let pld = PenaltyPseudologdet::from_components(ctx.penalties_embedded, ctx.lambdas)
         .map_err(|e| format!("reparameterized inner: joint penalty logdet failed: {e}"))?;
     let (det1, det2) = pld.rho_derivatives(ctx.penalties_embedded, ctx.lambdas)?;
     let penalty_logdet = PenaltyLogdetDerivs {
@@ -455,7 +454,7 @@ mod tests {
         let mut per_block_det1 = Array1::<f64>::zeros(2);
         for (k, s_k) in penalties.iter().enumerate() {
             let pld_k =
-                PenaltyPseudologdet::from_components(&[s_k.clone()], &[lambdas[k]], 0.0).unwrap();
+                PenaltyPseudologdet::from_components(&[s_k.clone()], &[lambdas[k]]).unwrap();
             let (d1_k, _) = pld_k.rho_derivatives(&[s_k.clone()], &[lambdas[k]]).unwrap();
             per_block_value += pld_k.value();
             per_block_det1[k] = d1_k[0];
@@ -531,7 +530,7 @@ mod tests {
         let mut assembled = Array2::<f64>::zeros((p, p));
         assembled.scaled_add(lambdas[0], &s_block);
         assembled.scaled_add(lambdas[1], &s_ridge);
-        let ref_assembled = PenaltyPseudologdet::from_assembled(assembled, None)
+        let ref_assembled = PenaltyPseudologdet::from_components(&[assembled], &[1.0])
             .unwrap()
             .value();
         assert!(
@@ -540,10 +539,10 @@ mod tests {
         );
 
         // Per-block (WRONG) convention: log|λ0 S_block|₊ + log|λ1 I|₊.
-        let v_block = PenaltyPseudologdet::from_components(&[s_block], &[lambdas[0]], 0.0)
+        let v_block = PenaltyPseudologdet::from_components(&[s_block], &[lambdas[0]])
             .unwrap()
             .value();
-        let v_ridge = PenaltyPseudologdet::from_components(&[s_ridge], &[lambdas[1]], 0.0)
+        let v_ridge = PenaltyPseudologdet::from_components(&[s_ridge], &[lambdas[1]])
             .unwrap()
             .value();
         let per_block_sum = v_block + v_ridge;
