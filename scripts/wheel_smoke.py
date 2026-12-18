@@ -298,6 +298,34 @@ def check() -> None:
     if prob.shape != (7,) or not np.all((prob > 0.0) & (prob < 1.0)):
         raise SystemExit(f"binomial predict returned {prob!r}")
 
+    # The other kinds of model, each on one small table.
+    steps = np.arange(1, n + 1)
+    x, z, e = (np.mod(g * steps, 1.0) for g in (0.6180339887498949, 0.7548776662466927, 0.5698402909980532))
+    signal = np.sin(6.0 * x)
+    wait = -np.log1p(-e) * np.exp(-0.5 * signal)
+    table = {
+        "x": x,
+        "z": z,
+        "y": signal + 0.5 * z + e - 0.5,
+        "label": np.array(["a", "b", "c"])[np.clip((3.0 * x + e - 0.5).astype(int), 0, 2)],
+        "time": np.minimum(wait, 2.0),
+        "dead": (wait < 2.0).astype(float),
+    }
+    rows = {name: column[:7] for name, column in table.items()}
+    for formula in ("y ~ te(x, z)", "y ~ bounded(z, min=0, max=1) + s(x)"):
+        mean = np.asarray(gamfit.fit(table, formula).predict(rows), dtype=float)
+        if mean.shape != (7,) or not np.all(np.isfinite(mean)):
+            raise SystemExit(f"{formula}: predict returned {mean!r}")
+    classes = gamfit.fit(table, "label ~ s(x)", family="multinomial").predict(rows)
+    classes = np.asarray(classes, dtype=float)
+    if classes.shape != (7, 3) or not np.allclose(classes.sum(axis=1), 1.0):
+        raise SystemExit(f"multinomial predict returned {classes!r}")
+    alive = gamfit.fit(table, "Surv(time, dead) ~ s(x)").predict(rows).survival_at([0.5, 1.0])
+    alive = np.asarray(alive, dtype=float)
+    falls = alive.shape == (7, 2) and np.all((1.0 > alive[:, 0]) & (alive[:, 0] > alive[:, 1]))
+    if not falls or not np.all(alive > 0.0):
+        raise SystemExit(f"survival predict returned {alive!r}")
+
     print(
         f"gamfit {gamfit.__version__} OK on Python {sys.version.split()[0]} "
         f"({sys.platform}) with numpy {np.__version__}; installed: {sorted(installed)}"
